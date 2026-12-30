@@ -5711,7 +5711,7 @@ fn the_selection_edge_reads_on_the_lane_and_on_every_clip_colour() {
 /// it is painted by one body fill (the covered part in other colours, inside the range only), and
 /// the edge marks the range. With transparency on, a translucent fill painted twice would read
 /// differently from a clip the selection covers whole.
-fn partly_selected_clip_case(transparent: bool) {
+fn partly_selected_clip_case(transparent: bool, inverted_muted: bool) {
     let mut engine = soundcraft_engine::demo::demo_engine();
     if transparent {
         engine.session_mut().edit.flags.insert("view.clip.transparency".into());
@@ -5720,6 +5720,14 @@ fn partly_selected_clip_case(transparent: bool) {
     let mut h = harness_with(engine);
     let (clip, lane) = clip_on_screen(&h, |a, b| b - a > 200.0);
     let tid = h.state().engine.session().find_clip(clip.id).unwrap().0;
+    if inverted_muted {
+        let app = h.state_mut();
+        let track = app.engine.session_mut().track_mut(tid).unwrap();
+        track.playlists.iter_mut().flat_map(|playlist| &mut playlist.clips).find(|c| c.id == clip.id).unwrap().muted = true;
+        app.run("ui.theme", json!({"mode": "light"})).unwrap();
+        app.run("ui.theme.adjust", json!({"setting": "custom_appearance", "value": true})).unwrap();
+        app.run("ui.theme.adjust", json!({"setting": "light_clip_inversion", "value": true})).unwrap();
+    }
     let (start, end) = (clip.start.saturating_sub(1_000), clip.start + clip.length / 2);
     h.state_mut().engine.execute("edit.select", &json!({"tracks": [tid.0], "start": start, "end": end})).unwrap();
     h.run_steps(2);
@@ -5745,6 +5753,12 @@ fn partly_selected_clip_case(transparent: bool) {
     assert_eq!(inside.len(), 1, "the covered part is painted by one body fill: {inside:?}");
     assert_eq!(outside.len(), 1, "the part past the range is painted by one body fill: {outside:?}");
     assert_ne!(inside, outside, "the covered part is drawn in its selected colours");
+    if inverted_muted {
+        assert!(
+            crate::theme::relative_luminance(inside[0]) < crate::theme::relative_luminance(outside[0]),
+            "in Light, the selected part of a muted clip has a darker body"
+        );
+    }
     let covered = bodies.iter().find(|(_, fill, _)| *fill == inside[0]).map(|b| b.2).unwrap_or(Rect::NOTHING);
     assert!(covered.min.x >= sx0.max(r.min.x) - 1.0 && covered.max.x <= sx1 + 1.0, "the selected colours stay inside the range: {covered:?}");
     // The veil keeps to the empty lane: under a translucent clip it would show through.
@@ -5793,12 +5807,17 @@ fn edge_lines_in(h: &Harness<SoundApp>, edge: Color32) -> Vec<Pos2> {
 
 #[test]
 fn a_time_selection_paints_covered_clip_parts_and_an_edge_instead_of_a_wash() {
-    partly_selected_clip_case(false);
+    partly_selected_clip_case(false, false);
 }
 
 #[test]
 fn with_transparency_a_partly_selected_clip_is_painted_once_per_point() {
-    partly_selected_clip_case(true);
+    partly_selected_clip_case(true, false);
+}
+
+#[test]
+fn light_inversion_darkens_the_selected_span_of_a_muted_clip() {
+    partly_selected_clip_case(false, true);
 }
 
 /// A narrow selection still gets an edge on its track, in the middle of the view and where it

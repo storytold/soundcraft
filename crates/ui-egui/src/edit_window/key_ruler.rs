@@ -127,7 +127,7 @@ fn stop_at(stops: &[Stop], p: egui::Pos2) -> Option<&Stop> {
 
 pub(super) fn key_ruler(app: &mut SoundApp, ui: &mut Ui, painter: &egui::Painter, s: &Session, place: &RulerRow) {
     let RulerRow { tl, row, .. } = *place;
-    painter.rect_filled(row, 0.0, ROW);
+    painter.rect_filled(row, 0.0, crate::look::shade_surface(ROW, app.ui.theme_adjustments.surfaces().ruler));
     let stops = stops(painter, s, place);
     for stop in &stops {
         let Some(area) = stop.area else { continue };

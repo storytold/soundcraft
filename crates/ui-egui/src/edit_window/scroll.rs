@@ -88,7 +88,7 @@ fn middle_pan(app: &mut SoundApp, ui: &Ui, tl: Rect) {
                     if delta.x != 0.0 {
                         pan(app, -f64::from(delta.x));
                     }
-                    app.edit_layout.scroll_by(-delta.y, tl.height());
+                    pan_vertical(app, -delta.y, tl.height());
                     app.edit_layout.middle_pan = Some(pos);
                 }
                 if matches!(event, egui::Event::PointerButton { .. }) {
@@ -235,7 +235,7 @@ fn pinch(app: &mut SoundApp, ui: &Ui, area: Rect, tl: Rect) {
     }
     if factor != 1.0 && by_finger {
         let x = middle.clamp(tl.min.x, tl.max.x) - tl.min.x;
-        let _ = app.engine.execute("view.zoom_by", &json!({"factor": factor, "x": x}));
+        let _ = app.execute_with_zoom_granularity("view.zoom_by", &json!({"factor": factor, "x": x}));
     }
 }
 
@@ -355,12 +355,12 @@ pub(super) fn scroll_and_zoom(app: &mut SoundApp, ui: &Ui, area: Rect, tl: Rect)
         if delta.y != 0.0 {
             // In f64 and bounded, so one large frame is a large finite step the engine clamps, not an infinite one.
             let factor = f64::from(zoom_speed * delta.y).clamp(-50.0, 50.0).exp();
-            let _ = app.engine.execute("view.zoom_by", &json!({"factor": factor, "width_px": tl.width()}));
+            let _ = app.execute_with_zoom_granularity("view.zoom_by", &json!({"factor": factor, "width_px": tl.width()}));
         }
         return;
     }
     if zoom != 1.0 {
-        let _ = app.engine.execute("view.zoom_by", &json!({"factor": zoom, "x": p.x.clamp(tl.min.x, tl.max.x) - tl.min.x}));
+        let _ = app.execute_with_zoom_granularity("view.zoom_by", &json!({"factor": zoom, "x": p.x.clamp(tl.min.x, tl.max.x) - tl.min.x}));
     }
     // A Shift pan latched mid-gesture turns the movement sideways, whatever axis the swipe settled on.
     let horizontal = shift_pan || swipe.x > swipe.y;
@@ -372,12 +372,23 @@ pub(super) fn scroll_and_zoom(app: &mut SoundApp, ui: &Ui, area: Rect, tl: Rect)
             // Nor does the scroll area around a low window scroll.
             ui.input_mut(|i| i.smooth_scroll_delta.y = 0.0);
         } else {
-            app.edit_layout.scroll_by(-delta.y, tl.height());
+            pan_vertical(app, -delta.y, tl.height());
         }
     }
 }
 
+pub(super) fn pan_vertical(app: &mut SoundApp, dy: f32, height: f32) {
+    let dy = app.manual_scroll_delta(true, f64::from(dy)) as f32;
+    if dy != 0.0 {
+        app.edit_layout.scroll_by(dy, height);
+    }
+}
+
 fn pan(app: &mut SoundApp, px: f64) {
+    let px = app.manual_scroll_delta(false, px);
+    if px == 0.0 {
+        return;
+    }
     let z = app.engine.session().edit.zoom;
     let want = (z.scroll as f64 + app.edit_layout.scroll_carry + px * z.samples_per_px).clamp(0.0, soundcraft_engine::cmd::MAX_POSITION as f64);
     if want.is_nan() {

@@ -274,6 +274,12 @@ fn name_plate(app: &mut SoundApp, ui: &mut Ui, track: &Track, head: Rect, select
         (false, true) => t.text_dim,
         _ => name_color,
     };
+    let name_color = if !selected && app.ui.theme_adjustments.surfaces().tcp != 0 {
+        let background = if track.is_folder() { shade(head_bg, FOLDER_TAB_LIGHTEN) } else { head_bg };
+        crate::waveform_appearance::ensure_contrast(name_color, background)
+    } else {
+        name_color
+    };
     // Measures the number and fits the name to the plate; the italic galley below is laid out at this size.
     let font = bold(12.5);
     let number_w = if number.is_empty() { 0.0 } else { ui.painter().layout_no_wrap(number.clone(), font.clone(), name_color).size().x };
@@ -869,7 +875,7 @@ pub(super) fn header_column(app: &mut SoundApp, ui: &mut Ui, track: &Track, col:
                 app.store_track_comments(track.id, &c);
             }
         }
-        _ => plugin_column(app, ui, track, col, r),
+        _ => plugin_column(app, ui, track, col, r, head_bg),
     }
 }
 
@@ -878,7 +884,8 @@ pub(super) fn header_column(app: &mut SoundApp, ui: &mut Ui, track: &Track, col:
 fn io_column(app: &mut SoundApp, ui: &mut Ui, track: &Track, r: Rect) {
     let t = Tokens::current();
     let id = track.id;
-    ui.painter().rect_filled(r, 0.0, t.slot_well);
+    let fill = crate::look::shade_surface(t.slot_well, app.ui.theme_adjustments.surfaces().tcp);
+    ui.painter().rect_filled(r, 0.0, fill);
     let ui = column_ui(ui, "io", r);
     // Screen coordinates can measure slightly short during fractional scrolling.
     let height = super::layout::track_height(&app.engine, track);
@@ -974,12 +981,11 @@ fn io_column(app: &mut SoundApp, ui: &mut Ui, track: &Track, r: Rect) {
     let readouts = if midi && !compact { row(57.0, 30.0) } else { stacked_readouts.or(compact_readouts) };
     if let Some(vr) = readouts.map(|vr| vr.shrink2(vec2(1.0, 0.0))) {
         ui.painter().rect_filled(vr, 2.0, Color32::from_gray(15));
-        ui.painter().rect_filled(vr.shrink(1.5), 1.5, Color32::BLACK);
+        let (ink, fill) = app.ui.theme_adjustments.track_palette().pair(Tokens::DARK.counter_text, Color32::BLACK);
+        ui.painter().rect_filled(vr.shrink(1.5), 1.5, fill);
         let m = &track.mixer;
         let has_pan = !m.pan.is_empty() && soundcraft_mix::has_pan_and_sends(track.kind);
         let pan = m.pan.first().filter(|_| has_pan).map_or("-".into(), |p| crate::widgets::pan_text(*p));
-        // The readout is black in both themes, so it takes the dark palette's green.
-        let ink = Tokens::DARK.counter_text;
         // The two rows are buttons: a click opens a fader or pan sliders, an Alt-click resets.
         // The Mix window's strip has no stereo pan for a master, a VCA or a track on a multichannel output (it shows a surround panner), so the pan stays text.
         // ponytail: surround-panned tracks are placed in the Mix window. Upgrade: `widgets::surround_panner` in the pan popup.
@@ -1189,9 +1195,12 @@ fn slot_rows(height: f32) -> usize {
 /// A track's inserts as one scrolling list over its `cols` insert columns, `r`: as many rows as the track is tall, but
 /// no more than the columns need together to show every slot, or on tracks too short for three rows, rows of five
 /// squares, again no more than the columns need.
-pub(super) fn insert_list_columns(app: &mut SoundApp, ui: &mut Ui, track: &Track, cols: usize, r: Rect) {
+pub(super) fn insert_list_columns(app: &mut SoundApp, ui: &mut Ui, track: &Track, cols: usize, r: Rect, head_bg: Color32) {
     let t = Tokens::current();
-    ui.painter().rect_filled(r, 0.0, t.slot_well);
+    let tint = head_bg.lerp_to_gamma(crate::theme::rgb(track.color), 0.65);
+    let fill = app.ui.theme_adjustments.insert_send_background(t.slot_well, tint);
+    let background = (fill != t.slot_well).then_some(fill);
+    ui.painter().rect_filled(r, 0.0, fill);
     // What the height allows decides between cells and squares; the cap on the rows comes after.
     let fit = slot_rows(r.height());
     let short = fit < 3;
@@ -1209,15 +1218,21 @@ pub(super) fn insert_list_columns(app: &mut SoundApp, ui: &mut Ui, track: &Track
     let cells = |col: isize, row: isize| Rect::from_min_size(at(col, row), vec2(w - 8.0, 15.0));
     let area = r.with_max_y((r.min.y + rows as f32 * 18.0).min(r.max.y));
     let bar = Rect::from_min_max(pos2(r.max.x - 2.5, area.min.y), pos2(r.max.x - 0.5, area.max.y));
-    let place = ListPlace { area, cols, per: if short { rows * 5 } else { rows }, cell: if short { &squares } else { &cells }, bar };
+    let place = ListPlace { area, cols, per: if short { rows * 5 } else { rows }, cell: if short { &squares } else { &cells }, bar, background };
     insert_list(app, ui, track, &place);
 }
 
 /// Inserts, sends or the instrument, laid out as Pro Tools does: 15-point cells every 18 points
 /// on a neutral well, or on tracks too short for three of them, a row of squares.
-fn plugin_column(app: &mut SoundApp, ui: &mut Ui, track: &Track, col: &str, r: Rect) {
+fn plugin_column(app: &mut SoundApp, ui: &mut Ui, track: &Track, col: &str, r: Rect, head_bg: Color32) {
     let t = Tokens::current();
-    ui.painter().rect_filled(r, 0.0, t.slot_well);
+    let fill = if col == "instruments" {
+        crate::look::shade_surface(t.slot_well, app.ui.theme_adjustments.surfaces().tcp)
+    } else {
+        let tint = head_bg.lerp_to_gamma(crate::theme::rgb(track.color), 0.65);
+        app.ui.theme_adjustments.insert_send_background(t.slot_well, tint)
+    };
+    ui.painter().rect_filled(r, 0.0, fill);
     let rows = slot_rows(r.height());
     let cell = |row: usize| Rect::from_min_size(pos2(r.min.x + 4.0, r.min.y + 1.0 + row as f32 * 18.0), vec2(r.width() - 8.0, 15.0));
     let square = |i: usize, row: usize| Rect::from_min_size(cell(row).min + vec2(i as f32 * 14.0, 0.0), vec2(10.0, 15.0));
@@ -1250,17 +1265,18 @@ fn plugin_column(app: &mut SoundApp, ui: &mut Ui, track: &Track, col: &str, r: R
     let inserts = soundcraft_engine::cmd::INSERT_SECTIONS.iter().find(|s| s.id == col);
     let off = inserts.map_or(if col == "sends_ae" { 0 } else { 5 }, |s| s.first);
     let slot = if inserts.is_some() { crate::mix_window::insert_slot } else { crate::mix_window::send_slot };
+    let background = (fill != t.slot_well).then_some(fill);
     let n = match rows {
         0 => 0,
         1 | 2 => 5,
         _ => rows.min(5),
     };
     for i in 0..n {
-        slot(app, &mut ui, track, off + i, if rows < 3 { square(i, 0) } else { cell(i) });
+        slot(app, &mut ui, track, off + i, if rows < 3 { square(i, 0) } else { cell(i) }, background);
     }
     if rows == 2 {
         for i in 0..5 {
-            ui.painter().rect_filled(square(i, 1), 1.5, t.slot_empty);
+            ui.painter().rect_filled(square(i, 1), 1.5, crate::mix_window::empty_slot_fill(t.slot_empty, background));
         }
     }
 }

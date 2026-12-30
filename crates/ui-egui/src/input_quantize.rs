@@ -32,6 +32,18 @@ fn is_on(app: &SoundApp) -> bool {
 
 /// The switch, Grid, Strength and Swing. Returns the switch, which comes first, the Grid list's button, and whether that list was open.
 fn settings(app: &mut SoundApp, ui: &mut Ui) -> (egui::Response, egui::Response, bool) {
+    let palette = app.ui.theme_adjustments.toolbar_palette();
+    let visuals = ui.visuals_mut();
+    let panel_fill = visuals.window_fill();
+    for widget in [&mut visuals.widgets.inactive, &mut visuals.widgets.hovered, &mut visuals.widgets.active, &mut visuals.widgets.open] {
+        let fill = palette.color(widget.weak_bg_fill);
+        widget.fg_stroke.color = palette.ink_on(widget.fg_stroke.color, crate::theme::composite(fill, panel_fill));
+        widget.weak_bg_fill = fill;
+        widget.bg_fill = palette.color(widget.bg_fill);
+    }
+    let (ink, fill) = palette.pair(visuals.selection.stroke.color, visuals.selection.bg_fill);
+    visuals.selection.stroke.color = ink;
+    visuals.selection.bg_fill = fill;
     let (mut on, grid, mut strength, mut swing) = {
         let s = app.engine.session();
         // Rounded as the sliders show them, so that only an edit, and not opening the settings, changes the session.
@@ -132,22 +144,23 @@ fn focus_ring(ui: &Ui, resp: &egui::Response, t: &Tokens) {
 /// The toolbar group: a key that switches Input Quantize, and its grid, which opens the settings.
 pub fn toolbar_group(app: &mut SoundApp, ui: &mut Ui) {
     let t = Tokens::current();
+    let palette = app.ui.theme_adjustments.toolbar_palette();
     let on = is_on(app);
     toolbar::section(ui, group_width(ui), |ui, r| {
-        let r = toolbar::readout(ui, r, toolbar::TWO_LINES[0], toolbar::TWO_LINES[1]);
+        let r = toolbar::readout(ui, r, toolbar::TWO_LINES[0], toolbar::TWO_LINES[1], palette);
 
         let cell = Rect::from_min_max(pos2(r.min.x + 6.0, r.min.y + 5.0), pos2(r.max.x - 6.0, r.min.y + 20.0));
         let name = crate::localization::text("Input Quantize");
         let button = toolbar::keys::button(ui.scope_id().with("input_quantize"), name)
             .tooltip(crate::localization::text("Put MIDI notes on the grid as they are recorded"));
-        if toolbar::keys::readout_key(ui, button, cell, cell, name, 11.0, on).clicked() {
+        if toolbar::keys::readout_key(ui, button, cell, cell, name, 11.0, (on, palette)).clicked() {
             let _ = app.run(COMMAND, json!({"enabled": !on}));
         }
 
         let cell = Rect::from_min_max(pos2(r.min.x + 6.0, r.min.y + 24.0), pos2(r.max.x - 4.0, r.min.y + 43.0));
         let resp = ui.interact(cell, ui.scope_id().with("input_quantize_grid"), Sense::click());
         let grid = grid_label(app.engine.session());
-        paint_numerals(ui.painter(), pos2(cell.max.x - 14.0, cell.center().y), &grid, 11.0, t.counter_text);
+        paint_numerals(ui.painter(), pos2(cell.max.x - 14.0, cell.center().y), &grid, 11.0, palette.pair(t.counter_text, t.counter_bg).0);
         icons::draw(ui.painter(), Rect::from_center_size(pos2(cell.max.x - 6.0, cell.center().y), vec2(10.0, 10.0)), "triangle_down", t.text_dim);
         focus_ring(ui, &resp, &t);
         menu(app, ui, resp, &grid);

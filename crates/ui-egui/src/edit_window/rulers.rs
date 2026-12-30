@@ -37,7 +37,8 @@ pub fn ruler_height(id: &str) -> f32 {
 /// The tempo editor: a graph of tempo over time. Click adds a change, Alt-click removes the nearest.
 fn tempo_editor(app: &mut SoundApp, ui: &mut Ui, painter: &egui::Painter, s: &Session, tl: Rect, row: Rect) {
     let sr = s.sample_rate;
-    painter.rect_filled(row, 0.0, Color32::from_rgb(24, 40, 32));
+    let fill = crate::look::shade_surface(Color32::from_rgb(24, 40, 32), app.ui.theme_adjustments.surfaces().ruler);
+    painter.rect_filled(row, 0.0, fill);
     let (lo, hi) = s.tempo.tempos().iter().fold((f64::MAX, f64::MIN), |(a, b), e| (a.min(e.bpm), b.max(e.bpm)));
     let (lo, hi) = ((lo - 20.0).max(20.0), (hi + 20.0).min(400.0));
     let y_of = |bpm: f64| row.max.y - 4.0 - ((bpm - lo) / (hi - lo).max(1.0)) as f32 * (row.height() - 8.0);
@@ -78,6 +79,12 @@ fn tempo_editor(app: &mut SoundApp, ui: &mut Ui, painter: &egui::Painter, s: &Se
 /// dialog, dragging a flag moves its change, Alt-click removes it.
 fn tempo_ruler(app: &mut SoundApp, ui: &mut Ui, painter: &egui::Painter, s: &Session, tl: Rect, row: Rect) {
     let t = Tokens::current();
+    let brightness = app.ui.theme_adjustments.surfaces().ruler;
+    let ink = if brightness == 0 {
+        t.marker_text
+    } else {
+        crate::waveform_appearance::ensure_contrast(t.marker_text, crate::look::shade_surface(t.tempo_ruler, brightness))
+    };
     let sr = s.sample_rate;
     let mut last_label = f32::MIN;
     // Where each change after the first can be grabbed: its flag and its tempo.
@@ -93,13 +100,8 @@ fn tempo_ruler(app: &mut SoundApp, ui: &mut Ui, painter: &egui::Painter, s: &Ses
         let mut right = x + 9.0;
         if x - last_label > 46.0 {
             last_label = x;
-            let label = painter.text(
-                pos2(x + 10.0, row.center().y),
-                Align2::LEFT_CENTER,
-                format!("{}", (ev.bpm * 100.0).round() / 100.0),
-                bold(11.0),
-                t.marker_text,
-            );
+            let label =
+                painter.text(pos2(x + 10.0, row.center().y), Align2::LEFT_CENTER, format!("{}", (ev.bpm * 100.0).round() / 100.0), bold(11.0), ink);
             right = label.max.x;
         }
         if ev.tick > 0 {
@@ -744,7 +746,13 @@ fn named_ruler(ui: &Ui, row: Rect, at: egui::Id, id: &str) -> egui::Response {
 
 /// Draw each enabled ruler and handle its clicks and double-clicks against the visible sample range.
 pub(super) fn draw_rulers(app: &mut SoundApp, ui: &mut Ui, area: Rect, tl: Rect, rulers: &[String]) {
-    let t = Tokens::current();
+    let mut t = Tokens::current();
+    let brightness = app.ui.theme_adjustments.surfaces().ruler;
+    if brightness != 0 {
+        t.ruler_bg = crate::look::shade_surface(t.ruler_bg, brightness);
+        t.ruler_text = crate::waveform_appearance::ensure_contrast(t.ruler_text, t.ruler_bg);
+        t.ruler_tick = crate::waveform_appearance::ensure_contrast(t.ruler_tick, t.ruler_bg);
+    }
     let s = app.engine.session_arc();
     ui.painter().rect_filled(area, 0.0, t.ruler_bg);
     let view = Range::new(sample_at(&s, tl, tl.min.x), sample_at(&s, tl, tl.max.x));
@@ -770,20 +778,16 @@ pub(super) fn draw_rulers(app: &mut SoundApp, ui: &mut Ui, area: Rect, tl: Rect,
         let fmt = TimeFormat::from_id(id);
         match id.as_str() {
             "tempo" => {
-                painter.rect_filled(row.shrink2(vec2(0.0, 1.0)), 0.0, t.tempo_ruler);
+                painter.rect_filled(row.shrink2(vec2(0.0, 1.0)), 0.0, crate::look::shade_surface(t.tempo_ruler, brightness));
                 tempo_ruler(app, ui, &painter, &s, tl, row);
             }
             "meter" => {
-                painter.rect_filled(row.shrink2(vec2(0.0, 1.0)), 0.0, t.meter_ruler);
+                let fill = crate::look::shade_surface(t.meter_ruler, brightness);
+                painter.rect_filled(row.shrink2(vec2(0.0, 1.0)), 0.0, fill);
+                let ink = if brightness == 0 { t.marker_text } else { crate::waveform_appearance::ensure_contrast(t.marker_text, fill) };
                 for ev in s.tempo.meters() {
                     let x = x_of(&s, tl, s.tempo.tick_to_samples(ev.tick, sr));
-                    painter.text(
-                        pos2(x + 6.0, row.center().y),
-                        Align2::LEFT_CENTER,
-                        format!("{}/{}", ev.numerator, ev.denominator),
-                        bold(11.0),
-                        t.marker_text,
-                    );
+                    painter.text(pos2(x + 6.0, row.center().y), Align2::LEFT_CENTER, format!("{}/{}", ev.numerator, ev.denominator), bold(11.0), ink);
                 }
             }
             "tempo_editor" => {
@@ -799,7 +803,7 @@ pub(super) fn draw_rulers(app: &mut SoundApp, ui: &mut Ui, area: Rect, tl: Rect,
                 } else {
                     soundcraft_time::FrameRate::Fps25
                 };
-                timebase_ruler(&painter, &s, &RulerRow { tl, row, view, bottom: i + 1 == rulers.len() }, TimeFormat::Timecode, alt);
+                timebase_ruler(&painter, &s, &RulerRow { tl, row, view, bottom: i + 1 == rulers.len() }, TimeFormat::Timecode, alt, &t);
                 let resp = named_ruler(ui, row, ui.scope_id().with(("ruler", id.as_str())), id);
                 locate_or_select(app, ui, &s, tl, &resp);
             }
@@ -808,7 +812,7 @@ pub(super) fn draw_rulers(app: &mut SoundApp, ui: &mut Ui, area: Rect, tl: Rect,
             }
             _ => {
                 if let Some(f) = fmt {
-                    timebase_ruler(&painter, &s, &RulerRow { tl, row, view, bottom: i + 1 == rulers.len() }, f, s.frame_rate);
+                    timebase_ruler(&painter, &s, &RulerRow { tl, row, view, bottom: i + 1 == rulers.len() }, f, s.frame_rate, &t);
                     let resp = named_ruler(ui, row, ui.scope_id().with(("ruler", id.as_str())), id);
                     locate_or_select(app, ui, &s, tl, &resp);
                 }
@@ -938,7 +942,8 @@ fn marker_ruler(app: &mut SoundApp, ui: &mut Ui, painter: &egui::Painter, s: &Se
     let RulerRow { tl, row, .. } = *place;
     let t = Tokens::current();
     let lane = marker_lane(id).unwrap_or(1);
-    painter.rect_filled(row, 0.0, if id == "chords" { Color32::from_rgb(40, 56, 60) } else { t.marker_ruler });
+    let fill = if id == "chords" { Color32::from_rgb(40, 56, 60) } else { t.marker_ruler };
+    painter.rect_filled(row, 0.0, crate::look::shade_surface(fill, app.ui.theme_adjustments.surfaces().ruler));
     let session_end = super::universe::content_end(app, ui.ctx());
     let stops = marker_stops(&s.markers, lane, session_end);
     let xs: Vec<f32> = stops.iter().map(|stop| x_of(s, tl, stop.markers[0].start)).collect();
@@ -1351,9 +1356,8 @@ pub(super) fn first_ruler_bar(first: i64, every: i64) -> i64 {
     i64::try_from(aligned).unwrap_or(first)
 }
 
-fn timebase_ruler(painter: &egui::Painter, s: &Session, place: &RulerRow, f: TimeFormat, rate: soundcraft_time::FrameRate) {
+fn timebase_ruler(painter: &egui::Painter, s: &Session, place: &RulerRow, f: TimeFormat, rate: soundcraft_time::FrameRate, t: &Tokens) {
     let RulerRow { tl, row, view, bottom } = *place;
-    let t = Tokens::current();
     let sr = s.sample_rate;
     let spp = s.edit.zoom.samples_per_px;
     let mut marks: Vec<(Samples, bool)> = Vec::new();

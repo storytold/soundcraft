@@ -465,6 +465,10 @@ fn meter_marks(bar: Rect) -> impl Iterator<Item = (f32, f32)> {
 /// Vertical peak meter as Pro Tools draws it: a clip light above a bar that lights green, yellow
 /// and red over dark tints of those zones, ruled at the scale's marks. Values are linear peaks.
 pub fn meter(ui: &Ui, r: Rect, level: f32, hold: f32, clip: bool) {
+    meter_with_low_color(ui, r, level, hold, clip, Tokens::current().meter_green);
+}
+
+pub(crate) fn meter_with_low_color(ui: &Ui, r: Rect, level: f32, hold: f32, clip: bool, low_color: Color32) {
     let t = Tokens::current();
     let p = ui.painter();
     p.rect_filled(Rect::from_min_max(r.min, pos2(r.max.x, r.min.y + 3.0)), 1.0, if clip { t.meter_red } else { t.meter_clip_off });
@@ -472,7 +476,7 @@ pub fn meter(ui: &Ui, r: Rect, level: f32, hold: f32, clip: bool) {
     let bar = meter_bar(r);
     let y = |pos: f32| bar.max.y - bar.height() * pos;
     let (amber, red) = (meter_pos(-12.0), meter_pos(-3.0));
-    let zones = [(0.0, amber, t.meter_green), (amber, red, t.meter_yellow), (red, 1.0, t.meter_red)];
+    let zones = [(0.0, amber, low_color), (amber, red, t.meter_yellow), (red, 1.0, t.meter_red)];
     let lit = level_pos(level);
     let unlit = if t.meter_bg.intensity() > 0.5 { 0.08 } else { 0.18 };
     let mut mesh = Mesh::default();

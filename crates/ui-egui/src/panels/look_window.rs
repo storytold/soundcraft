@@ -15,7 +15,8 @@ use std::collections::BTreeMap;
 /// What the window keeps between frames: the section on show, colours being typed and the last refusal.
 #[derive(Debug, Clone, Default)]
 pub struct LookWindowState {
-    section: usize,
+    section: Option<usize>,
+    raise: bool,
     /// Hex text typed into a colour's field and not yet applied, by the mode it was typed for and token path, so a
     /// draft applies to the mode whose field took it even after the mode on show changes.
     drafts: BTreeMap<(DraftMode, &'static str), String>,
@@ -41,27 +42,26 @@ impl DraftMode {
 }
 
 /// `window.ui_customization {value, section}`: opens, closes or toggles the window, and with `section` (an id of
-/// `look::SECTIONS`) shows that section.
+/// `look::SECTIONS`, or `basics`) shows that section.
 pub(crate) fn command(app: &mut SoundApp, p: &serde_json::Value) -> Result<serde_json::Value, String> {
-    let section = match crate::look::optional_str(p, "section")? {
-        None => None,
-        Some(id) => Some(SECTIONS.iter().position(|s| s.id == id).ok_or_else(|| {
-            let ids: Vec<&str> = SECTIONS.iter().map(|s| s.id).collect();
-            format!("unknown section `{id}` ({})", ids.join(", "))
-        })?),
-    };
+    let requested = crate::look::optional_str(p, "section")?;
+    let section = requested
+        .filter(|id| *id != "basics")
+        .map(|id| SECTIONS.iter().position(|s| s.id == id).ok_or_else(|| format!("unknown section `{id}` (basics, general, edit)")))
+        .transpose()?;
     let value = match p.get("value") {
         None => None,
         Some(serde_json::Value::Bool(b)) => Some(*b),
         Some(other) => return Err(format!("`value` must be true or false, not {other}")),
     };
     let open = &mut app.extra.show_ui_customization;
-    *open = value.unwrap_or(section.is_some() || !*open);
-    if let Some(i) = section {
-        app.extra.look.section = i;
+    *open = value.unwrap_or(requested.is_some() || !*open);
+    app.extra.look.raise = *open;
+    if requested.is_some() {
+        app.extra.look.section = section;
         app.extra.look.error = None;
     }
-    let shown = SECTIONS[app.extra.look.section.min(SECTIONS.len() - 1)].id;
+    let shown = app.extra.look.section.map_or("basics", |i| SECTIONS[i].id);
     Ok(json!({"value": app.extra.show_ui_customization, "section": shown}))
 }
 
@@ -73,13 +73,25 @@ pub(crate) fn show(app: &mut SoundApp, ctx: &egui::Context) -> bool {
         return false;
     }
     let mut held = false;
+    ctx.data_mut(|d| d.insert_temp(egui::Id::unique("appearance-pinned"), app.ui.pin_appearance));
     let (size, min) = (vec2(700.0, 540.0), vec2(520.0, 380.0));
     let window = egui::Window::new(RichText::new(text("Appearance")).font(bold(13.0)))
         .id(egui::Id::unique("Appearance"))
         .default_size(size)
         .min_size(min)
         .resizable(true);
+    let raise = std::mem::take(&mut app.extra.look.raise);
+    let native = crate::os_dialog::native(ctx);
+    if raise && !native {
+        ctx.move_to_top(egui::LayerId::new(egui::Order::Middle, egui::Id::unique("Appearance")));
+    }
+    let pinned = app.ui.pin_appearance;
+    let window = if pinned && !native { window.order(egui::Order::Foreground) } else { window };
     crate::os_dialog::tool(ctx, window, &mut open, "Appearance", crate::os_dialog::Size::Free(size, min), |ui| {
+        if native && raise {
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Focus);
+        }
         held = ui.input(|i| i.focused && i.pointer.any_down());
         body(app, ui);
     });
@@ -88,37 +100,168 @@ pub(crate) fn show(app: &mut SoundApp, ctx: &egui::Context) -> bool {
 }
 
 fn body(app: &mut SoundApp, ui: &mut egui::Ui) {
-    let section = app.extra.look.section.min(SECTIONS.len() - 1);
+    let mut section = app.extra.look.section;
     // The sidebar, the footer and the colour rows are the way back from a look that is hard to read, so they keep
     // SoundCraft's own colours; the preview, General's settings and the rest of the app show the look.
     let own = crate::theme::builtin_visuals(crate::look::showing());
     let own_panel = egui::Frame::side_top_panel(ui.style()).fill(own.panel_fill);
     egui::Panel::bottom("look_footer").frame(own_panel).show(ui, |ui| {
         *ui.visuals_mut() = own.clone();
-        footer(app, ui, &SECTIONS[section]);
+        footer(app, ui, section.map(|i| &SECTIONS[i]));
     });
     egui::Panel::left("look_sections").resizable(false).exact_size(150.0).frame(own_panel).show(ui, |ui| {
-        *ui.visuals_mut() = own;
+        *ui.visuals_mut() = own.clone();
         sidebar(app, ui, section);
     });
+    section = app.extra.look.section;
     egui::CentralPanel::default().show(ui, |ui| {
-        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| section_body(app, ui, &SECTIONS[section]));
+        egui::ScrollArea::vertical().id_salt(("appearance", section)).auto_shrink([false, false]).show(ui, |ui| {
+            if let Some(i) = section {
+                section_body(app, ui, &SECTIONS[i]);
+            } else {
+                *ui.visuals_mut() = own;
+                basic_settings(app, ui);
+            }
+        });
     });
 }
 
-fn sidebar(app: &mut SoundApp, ui: &mut egui::Ui, current: usize) {
+fn sidebar(app: &mut SoundApp, ui: &mut egui::Ui, current: Option<usize>) {
     ui.add_space(4.0);
+    ui.checkbox(&mut app.ui.pin_appearance, text("Keep on top"));
+    ui.separator();
     ui.with_layout(egui::Layout::top_down_justified(egui::Align::Min), |ui| {
+        if ui.selectable_label(current.is_none(), text("Basic adjustments")).clicked() && commit_drafts(app, ui.ctx()) {
+            app.extra.look.section = None;
+            app.extra.look.error = None;
+        }
+        ui.add_space(6.0);
+        ui.label(text("Advanced"));
         for (i, s) in SECTIONS.iter().enumerate() {
-            if ui.selectable_label(i == current, text(s.label)).clicked() {
-                app.extra.look.section = i;
+            if ui.selectable_label(current == Some(i), text(s.label)).clicked() {
+                app.extra.look.section = Some(i);
                 app.extra.look.error = None;
             }
         }
     });
 }
 
-fn footer(app: &mut SoundApp, ui: &mut egui::Ui, section: &LookSection) {
+fn basic_settings(app: &mut SoundApp, ui: &mut egui::Ui) {
+    ui.spacing_mut().slider_width = 96.0;
+    ui.heading(text("Timeline"));
+    egui::Grid::new("basic_track_tint").num_columns(3).max_col_width(184.0).spacing(vec2(12.0, 6.0)).show(ui, |ui| {
+        adjustment_row(app, ui, "custom_appearance", "Customize timeline and clips");
+        adjustment_row(app, ui, "track_tint", "Track tint in the Edit window");
+    });
+    let customize = app.ui.waveform_appearance.appearance().is_some();
+    ui.add_enabled_ui(customize, |ui| {
+        egui::Grid::new("basic_timeline").num_columns(3).max_col_width(184.0).spacing(vec2(12.0, 6.0)).show(ui, |ui| {
+            adjustment_row(app, ui, "grid_opacity", "Grid line visibility");
+            adjustment_row(app, ui, "bar_opacity", "Bar line visibility");
+            adjustment_row(app, ui, "hide_grid_over_waveform", "Hide Grid Over Waveform");
+            if !app.ui.waveform_appearance.appearance().is_some_and(|values| values.folder_tint_only()) {
+                adjustment_row(app, ui, "timeline_color", "Timeline tint color");
+            }
+            adjustment_row(app, ui, "timeline_mix", "Timeline tint strength");
+            adjustment_row(app, ui, "folder_timeline_tint", "Use folder colors only");
+            adjustment_row(app, ui, "timeline_brightness", "Timeline background brightness");
+        });
+        ui.separator();
+        ui.heading(text("Clips"));
+        egui::Grid::new("basic_clips").num_columns(3).max_col_width(184.0).spacing(vec2(12.0, 6.0)).show(ui, |ui| {
+            adjustment_row(app, ui, "light_clip_inversion", "Invert clip colors in Light theme");
+            adjustment_row(app, ui, "clip_tint", "Clip background color strength");
+            adjustment_row(app, ui, "selected_clip_tint", "Selected background color strength");
+            adjustment_row(app, ui, "clip_overlay_color", "Clip overlay color");
+            adjustment_row(app, ui, "clip_overlay_mix", "Clip overlay strength");
+            adjustment_row(app, ui, "waveform_tint", "Clip color on waveform");
+            adjustment_row(app, ui, "clip_brightness", "Clip color brightness");
+            adjustment_row(app, ui, "selected_clip_brightness", "Selected clip brightness");
+            adjustment_row(app, ui, "selection_strength", "Selection inversion strength");
+        });
+    });
+    ui.separator();
+    ui.heading(text("Waveform Appearance"));
+    egui::Grid::new("basic_waveform").num_columns(3).max_col_width(184.0).spacing(vec2(12.0, 6.0)).show(ui, |ui| {
+        adjustment_row(app, ui, "original_rendering", "Use Original Rendering");
+    });
+    app.ui.waveform_appearance.render_controls(ui, false);
+    ui.separator();
+    ui.heading(text("Mixer"));
+    egui::Grid::new("basic_mixer").num_columns(3).spacing(vec2(12.0, 6.0)).show(ui, |ui| {
+        adjustment_row(app, ui, "insert_tint", "Inserts and Sends background tint");
+        adjustment_row(app, ui, "active_slot_brightness", "Active insert and send brightness");
+    });
+    ui.separator();
+    ui.heading(text("Backgrounds"));
+    egui::Grid::new("basic_backgrounds").num_columns(3).max_col_width(184.0).spacing(vec2(12.0, 6.0)).show(ui, |ui| {
+        adjustment_row(app, ui, "inserts_brightness", "Inserts and Sends brightness");
+        adjustment_row(app, ui, "ruler_brightness", "Ruler brightness");
+        adjustment_row(app, ui, "tcp_background_brightness", "Track panel brightness");
+        adjustment_row(app, ui, "toolbar_background_brightness", "Transport and toolbar brightness");
+    });
+    for (id, title, keys) in [
+        ("toolbar_palette", "Transport and toolbar", ["toolbar_hue", "toolbar_saturation", "toolbar_lightness", "toolbar_contrast"]),
+        ("tcp_palette", "Track panel volume and pan", ["tcp_hue", "tcp_saturation", "tcp_lightness", "tcp_contrast"]),
+    ] {
+        ui.separator();
+        ui.heading(text(title));
+        egui::Grid::new(id).num_columns(3).spacing(vec2(12.0, 6.0)).show(ui, |ui| {
+            for (setting, label) in keys.into_iter().zip(["Hue", "Saturation", "Lightness", "Contrast"]) {
+                adjustment_row(app, ui, setting, label);
+            }
+        });
+    }
+}
+
+fn adjustment_row(app: &mut SoundApp, ui: &mut egui::Ui, setting: &str, label: &'static str) {
+    let name = text(label);
+    let label = ui.label(name);
+    let state = match crate::look::adjustment(app, setting, None) {
+        Ok(state) => state,
+        Err(error) => {
+            report(app, ui.ctx(), Err(error), "");
+            ui.end_row();
+            return;
+        }
+    };
+    let current = &state["value"];
+    let value = if let (Some(mut number), Some(min), Some(max)) = (current.as_i64(), state["min"].as_i64(), state["max"].as_i64()) {
+        let suffix = if setting.ends_with("_hue") { "°" } else { "%" };
+        let response = ui.add(egui::Slider::new(&mut number, min..=max).suffix(suffix)).labelled_by(label.id);
+        response.changed().then(|| json!(number))
+    } else if let Some(mut on) = current.as_bool() {
+        ui.checkbox(&mut on, "").labelled_by(label.id).changed().then(|| json!(on))
+    } else if let Some(original) = current.as_str().and_then(crate::look::parse_color) {
+        let mut color = original;
+        let swatch = color_swatch(ui, &mut color, egui::color_picker::Alpha::Opaque).labelled_by(label.id);
+        let _ = swatch.ctx.accesskit_node_builder(swatch.id, |node| node.set_label(name));
+        (swatch.changed() && color != original).then(|| json!(hex(color)))
+    } else {
+        None
+    };
+    if let Some(value) = value
+        && let Err(error) = app.run("ui.theme.adjust", json!({"setting": setting, "value": value}))
+    {
+        report(app, ui.ctx(), Err(error), "");
+    }
+    let reset = ui.button(text("Reset"));
+    let reset_name = if setting.starts_with("toolbar_") {
+        crate::localized_format!("Reset, {} for transport and toolbar", name)
+    } else if setting.starts_with("tcp_") {
+        crate::localized_format!("Reset, {} for track panel volume and pan", name)
+    } else {
+        crate::localized_format!("Reset, {}", name)
+    };
+    reset.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), &reset_name));
+    if reset.clicked() {
+        let result = app.run("ui.theme.adjust", json!({"setting": setting, "value": null}));
+        report(app, ui.ctx(), result, &crate::localized_format!("{} reset", name));
+    }
+    ui.end_row();
+}
+
+fn footer(app: &mut SoundApp, ui: &mut egui::Ui, section: Option<&LookSection>) {
     ui.add_space(4.0);
     // Here rather than under the colours, where it could be scrolled out of sight.
     if let Some(e) = &app.extra.look.error {
@@ -131,11 +274,16 @@ fn footer(app: &mut SoundApp, ui: &mut egui::Ui, section: &LookSection) {
     } else {
         "Clears the Dark look's colors. Light keeps its own colors."
     };
-    // General's Reset, and Reset all with it, reaches two settings that are not colours.
-    let settings_tip =
-        [reset_tip, "Also sets Interface scale to 100 % and Reduce visual effects to Never.", "Also shows Insert slots in sections of five."]
-            .map(text)
-            .join("\n");
+    let general_tip = ["Also sets Interface scale to 100 % and Reduce visual effects to Never.", "Also shows Insert slots in sections of five."];
+    let settings_tip = [reset_tip, general_tip[0], general_tip[1]].map(text).join("\n");
+    let reset_all_tip = [
+        "Clears the colors of both the Light and Dark looks.",
+        general_tip[0],
+        general_tip[1],
+        "Also resets Basic adjustments, Waveform Appearance and Zoom and Scroll.",
+    ]
+    .map(text)
+    .join("\n");
     ui.horizontal(|ui| {
         let import =
             file_button(ui, "Import…", app.services.pick_open.is_some(), "No file chooser here: import a look with the ui.theme.import command");
@@ -152,25 +300,28 @@ fn footer(app: &mut SoundApp, ui: &mut egui::Ui, section: &LookSection) {
         if export.clicked()
             && commit_drafts(app, ui.ctx())
             && let Some(pick) = &app.services.pick_save
-            && let Some(path) = pick("ui.theme.export", std::path::Path::new("SoundCraft look.json"))
+            && let Some(path) = pick("ui.theme.export", std::path::Path::new("SoundCraft skin.json"))
         {
-            let result = app.run("ui.theme.export", json!({"path": path.display().to_string()}));
+            let result = app.run("ui.theme.export", json!({"path": path.display().to_string(), "colors_only": false}));
             report(app, ui.ctx(), result, "Look exported");
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if ui.button(text("Reset all")).on_hover_text(&settings_tip).clicked() && commit_drafts(app, ui.ctx()) {
-                let result = app.run("ui.theme.reset", json!({"mode": crate::look::mode_id(mode)}));
-                reset_general_settings(app);
+            if ui.button(text("Reset all")).on_hover_text(&reset_all_tip).clicked() && commit_drafts(app, ui.ctx()) {
+                let result = app.run("ui.theme.reset", json!({"settings": true}));
                 report(app, ui.ctx(), result, "Every section reset");
             }
-            let section_tip = if section.id == "general" { settings_tip.as_str() } else { text(reset_tip) };
-            if ui.button(text("Reset section")).on_hover_text(section_tip).clicked() && commit_drafts(app, ui.ctx()) {
-                let result = app.run("ui.theme.reset", json!({"section": section.id, "mode": crate::look::mode_id(mode)}));
-                if section.id == "general" {
-                    reset_general_settings(app);
+            if let Some(section) = section {
+                let section_tip = if section.id == "general" { &settings_tip } else { text(reset_tip) };
+                if ui.button(text("Reset section")).on_hover_text(section_tip).clicked() && commit_drafts(app, ui.ctx()) {
+                    let result = app.run(
+                        "ui.theme.reset",
+                        json!({
+                            "section": section.id, "mode": crate::look::mode_id(mode), "settings": section.id == "general"
+                        }),
+                    );
+                    let done = crate::localized_format!("{} reset", text(section.label));
+                    report(app, ui.ctx(), result, &done);
                 }
-                let done = crate::localized_format!("{} reset", text(section.label));
-                report(app, ui.ctx(), result, &done);
             }
         });
     });
@@ -218,14 +369,6 @@ pub(crate) fn drop_drafts(app: &mut SoundApp) {
     app.extra.look.drafts.clear();
 }
 
-/// General's settings back to their defaults, as the window's Reset did before it had sections, except Theme: it picks
-/// the look on show, so changing it would turn the next press of Reset on the other mode's colours.
-fn reset_general_settings(app: &mut SoundApp) {
-    let _ = app.run("ui.interface_scale", json!({"scale": 1.0}));
-    let _ = app.run("ui.reduce_visual_effects", json!({"mode": "never"}));
-    let _ = app.run("ui.insert_slots", json!({"layout": "sections"}));
-}
-
 /// Announce a change the user did not make in a focused field, or keep the refusal to show it.
 fn report(app: &mut SoundApp, ctx: &egui::Context, result: Result<serde_json::Value, String>, done: &str) {
     app.extra.look.drafts.clear();
@@ -246,6 +389,10 @@ fn section_body(app: &mut SoundApp, ui: &mut egui::Ui, section: &LookSection) {
     ui.label(RichText::new(text(section.label)).font(bold(15.0)).color(t.text));
     ui.add_space(4.0);
     preview(ui, section, &t);
+    if section.id == "edit" {
+        let preset_grid = crate::look::uses_preset_grid(app);
+        ui.collapsing(text("Waveform Appearance"), |ui| app.ui.waveform_appearance.controls(ui, preset_grid));
+    }
     ui.add_space(6.0);
     if section.id == "general" {
         general_settings(app, ui);
@@ -657,6 +804,9 @@ mod tests {
     /// The app with the window open, and the palette held by the caller for the whole test: other tests change the mode.
     fn customization_window(mut app: SoundApp) -> Harness<'static, SoundApp> {
         app.extra.show_ui_customization = true;
+        if app.extra.look.section.is_none() {
+            app.extra.look.section = Some(0);
+        }
         let mut h = Harness::builder()
             .with_context_setup(crate::framework::install_headless)
             .with_size(vec2(1600.0, 1000.0))
@@ -685,7 +835,75 @@ mod tests {
     }
 
     #[test]
-    fn the_reset_buttons_clear_the_mode_on_show_and_keep_the_other() {
+    fn basic_adjustments_open_first_and_reset_only_the_named_setting() {
+        let _palette = lock_test_palette();
+        let _builtin = BuiltinAfter;
+        let mut app = both_modes_customized();
+        let opened = app.run("window.ui_customization", json!({"value": true})).unwrap();
+        assert_eq!(opened["section"], "basics");
+        app.run("ui.theme.adjust", json!({"setting": "custom_appearance", "value": true})).unwrap();
+        let default_grid = app.run("ui.theme.adjust", json!({"setting": "grid_opacity"})).unwrap();
+        for (setting, value) in [("grid_opacity", 12), ("timeline_mix", 34)] {
+            app.run("ui.theme.adjust", json!({"setting": setting, "value": value})).unwrap();
+        }
+        let layout = serde_json::to_value(&app.ui).unwrap();
+        app.ui = serde_json::from_value(layout).unwrap();
+        let mut h = customization_window(app);
+        h.get_by_label("Basic adjustments").click();
+        h.run_steps(3);
+        h.get_by_role_and_label(Role::Button, "Reset, Grid line visibility").click();
+        h.run_steps(3);
+        let app = h.state_mut();
+        assert_eq!(app.run("ui.theme.adjust", json!({"setting": "grid_opacity"})).unwrap(), default_grid);
+        assert_eq!(app.run("ui.theme.adjust", json!({"setting": "timeline_mix"})).unwrap()["value"], 34);
+        app.run("ui.theme.adjust", json!({"setting": "insert_tint", "value": 72})).unwrap();
+        app.ui.waveform_appearance = serde_json::from_value(json!({"original": true, "zoom": {"mode": "Coarse"}})).unwrap();
+        h.run_steps(2);
+        h.get_by_role_and_label(Role::Button, "Reset all").click();
+        h.run_steps(3);
+        let app = h.state_mut();
+        assert_eq!(app.ui.custom_look, Default::default());
+        assert_eq!(app.run("ui.theme.adjust", json!({"setting": "insert_tint"})).unwrap()["custom"], false);
+        assert_eq!(
+            serde_json::to_value(&app.ui.waveform_appearance).unwrap(),
+            serde_json::to_value(crate::waveform_appearance::WaveformAppearance::default()).unwrap()
+        );
+    }
+
+    #[test]
+    fn appearance_menu_raises_an_open_window() {
+        let _palette = lock_test_palette();
+        let _builtin = BuiltinAfter;
+        let mut app = both_modes_customized();
+        for _ in 0..2 {
+            crate::menus::invoke_menu(&mut app, "window.ui_customization", "Window > UI Customization");
+            assert!(app.extra.show_ui_customization && app.extra.look.raise);
+            app.extra.look.raise = false;
+        }
+        app.run("window.ui_customization", json!({"value":false})).unwrap();
+        assert!(!app.extra.show_ui_customization);
+    }
+    #[test]
+    fn waveform_controls_switch_renderers_without_changing_theme_colors() {
+        let _palette = lock_test_palette();
+        let _builtin = BuiltinAfter;
+        let mut app = both_modes_customized();
+        app.run("window.ui_customization", json!({"value":true,"section":"edit"})).unwrap();
+        let colors = serde_json::to_value(&app.ui.custom_look).unwrap();
+        let mut h = customization_window(app);
+        h.get_by_label("Waveform Appearance").click();
+        h.run_steps(5);
+        for expected in [true, false] {
+            h.get_by_role_and_label(Role::CheckBox, "Use Original Rendering").click();
+            h.run_steps(3);
+            assert_eq!(h.state().ui.waveform_appearance.render_style().is_some(), expected);
+            assert!(h.state().ui.waveform_appearance.appearance().is_none());
+            assert_eq!(serde_json::to_value(&h.state().ui.custom_look).unwrap(), colors);
+        }
+    }
+
+    #[test]
+    fn reset_section_keeps_the_other_mode_and_reset_all_clears_both() {
         let _palette = lock_test_palette();
         let _builtin = BuiltinAfter;
         for button in ["Reset section", "Reset all"] {
@@ -694,7 +912,7 @@ mod tests {
                 app.run("ui.theme", json!({"mode": shown})).unwrap();
                 let before = app.ui.custom_look.clone();
                 let mut h = customization_window(app);
-                // Twice: the second press must not reach the other mode either.
+                // Repeating either reset does not change its scope.
                 for _ in 0..2 {
                     h.get_by_role_and_label(Role::Button, button).click();
                     h.run_steps(3);
@@ -704,7 +922,11 @@ mod tests {
                     if on_show_is_dark { (&look.dark, &look.light, &before.light) } else { (&look.light, &look.dark, &before.dark) };
                 assert!(!cleared.contains_key("surface.panel"), "{button} in {shown} clears that mode's Panels");
                 assert_eq!(cleared.is_empty(), button == "Reset all", "{button} in {shown}: only Reset all reaches the other section");
-                assert_eq!(kept, kept_before, "{button} in {shown} must keep the other mode's colors");
+                if button == "Reset all" {
+                    assert!(kept.is_empty(), "Reset all clears the other mode's colors too");
+                } else {
+                    assert_eq!(kept, kept_before, "Reset section keeps the other mode's colors");
+                }
             }
         }
     }

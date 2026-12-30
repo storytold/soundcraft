@@ -39,6 +39,14 @@ pub(super) fn folder_depth(s: &Session, track: &Track) -> usize {
     depth
 }
 
+pub(super) fn timeline_folder_color(s: &Session, track: &Track) -> Option<[u8; 3]> {
+    if track.is_folder() {
+        Some(track.color)
+    } else {
+        track.folder.and_then(|id| s.track(id)).filter(|folder| folder.is_folder()).map(|folder| folder.color)
+    }
+}
+
 /// Width of the band each enclosing folder adds left of a nested track's colour strip.
 const NEST_BAND_W: f32 = 3.0;
 
@@ -345,6 +353,13 @@ pub(super) fn track_row(app: &mut SoundApp, ui: &mut Ui, id: TrackId, row: Rect,
     let head_w = tl.min.x - row.min.x - cols.iter().map(|c| c.3).sum::<f32>();
     let head = Rect::from_min_max(row.min, pos2(row.min.x + head_w, row.max.y));
     let (head_bg, lane_bg) = crate::theme::track_backgrounds(track.color, selected, app.ui.track_tint);
+    let head_bg = crate::look::shade_surface(head_bg, app.ui.theme_adjustments.surfaces().tcp);
+    let values = app.ui.waveform_appearance.appearance();
+    let lane_bg = values.map_or(lane_bg, |values| {
+        let base = if values.folder_tint_only() { if selected { t.playlist_alt } else { t.playlist_bg } } else { lane_bg };
+        values.track_timeline_background(base, timeline_folder_color(&s, track))
+    });
+    let grid_style = values.map(|values| values.grid(crate::look::uses_preset_grid(app)));
     let mut x = head.max.x;
     let list = app.ui.insert_slots == crate::mix_window::InsertLayout::List;
     let mut inserts = cols.iter().filter(|c| list && is_insert_column(c.0)).count();
@@ -352,7 +367,8 @@ pub(super) fn track_row(app: &mut SoundApp, ui: &mut Ui, id: TrackId, row: Rect,
         if list && is_insert_column(col) {
             // One list over all the insert columns, drawn with the first.
             if inserts > 0 {
-                insert_list_columns(app, ui, track, inserts, Rect::from_min_size(pos2(x, row.min.y), vec2(w * inserts as f32, row.height())));
+                let columns = Rect::from_min_size(pos2(x, row.min.y), vec2(w * inserts as f32, row.height()));
+                insert_list_columns(app, ui, track, inserts, columns, head_bg);
             }
             inserts = 0;
             x += w;
@@ -387,7 +403,7 @@ pub(super) fn track_row(app: &mut SoundApp, ui: &mut Ui, id: TrackId, row: Rect,
     let s = app.engine.session_arc();
     // Shown grid lines go over the clips; otherwise the bar lines stay behind them.
     if !s.edit.grid_lines {
-        grid.draw(&painter, lane);
+        grid.draw(&painter, lane, &[], grid_style);
     }
     let view = Range::new(sample_at(&s, tl, tl.min.x), sample_at(&s, tl, tl.max.x));
     if let Some((preview, preview_view)) = &folder {
@@ -439,8 +455,14 @@ pub(super) fn track_row(app: &mut SoundApp, ui: &mut Ui, id: TrackId, row: Rect,
     let clip_list = ui.scope_id().with(("timeline_clips", id.0));
     let show_playlists = track.view == "playlists";
     let playlist_name = if show_playlists { track.playlist().map(|playlist| playlist.name.as_str()) } else { None };
+    let mask_grid = s.edit.grid_lines && !track.is_folder() && grid_style.is_some_and(|style| style.hide_over_waveform);
+    let grid_positions = if mask_grid { &grid.positions[..] } else { &[] };
+    let mut grid_coverage = Vec::new();
     for clip in &drawn {
-        draw_clip(&lane_clips, clip, cut_of(clip), auto_view.is_some());
+        let coverage = draw_clip(&lane_clips, clip, cut_of(clip), auto_view.is_some(), grid_positions);
+        if mask_grid {
+            grid_coverage.push(coverage);
+        }
         // The temporary trim preview shares its clip ID with the settled clip.
         if preview.as_ref().is_none_or(|(transient, _)| !std::ptr::eq(*clip, transient)) {
             super::clips::describe_settled_clip(&lane_clips, ui, clip_list, playlist_name, clip);
@@ -460,11 +482,11 @@ pub(super) fn track_row(app: &mut SoundApp, ui: &mut Ui, id: TrackId, row: Rect,
         let ghost_lane =
             ClipLane { app, painter: &ghost, s: &s, track, clips: &moving_refs, on_top: None, sorted: true, tl, lane, backdrop: lane_bg };
         for clip in &moving {
-            draw_clip(&ghost_lane, clip, ClipCut::default(), auto_view.is_some());
+            draw_clip(&ghost_lane, clip, ClipCut::default(), auto_view.is_some(), &[]);
         }
     }
     if s.edit.grid_lines {
-        grid.draw(&painter, lane);
+        grid.draw(&painter, lane, &grid_coverage, grid_style);
     }
     if let Some(p) = super::automation::shown_automation(track) {
         let stroke = match &app.gesture {
@@ -485,10 +507,10 @@ pub(super) fn track_row(app: &mut SoundApp, ui: &mut Ui, id: TrackId, row: Rect,
     let marker_h = marker_lane_height(&s, track);
     if marker_h > 0.0 {
         let y = row.min.y + main_h;
-        marker_lane(app, ui, track, Rect::from_min_max(pos2(tl.min.x, y), pos2(tl.max.x, y + marker_h)), tl);
+        marker_lane(app, ui, track, Rect::from_min_max(pos2(tl.min.x, y), pos2(tl.max.x, y + marker_h)), tl, grid);
     }
     if show_playlists {
-        playlist_lanes(app, ui, track, row, main_h + marker_h, tl);
+        playlist_lanes(app, ui, track, row, main_h + marker_h, tl, grid);
     }
 }
 
@@ -575,7 +597,7 @@ fn draw_selection_veil(painter: &egui::Painter, t: &Tokens, lane: Rect, (x0, x1)
 }
 
 /// Alternate playlists as lanes under the main one; dragging across one, or clicking a clip, promotes that part (comping).
-fn playlist_lanes(app: &mut SoundApp, ui: &mut Ui, track: &Track, row: Rect, main_h: f32, tl: Rect) {
+fn playlist_lanes(app: &mut SoundApp, ui: &mut Ui, track: &Track, row: Rect, main_h: f32, tl: Rect, grid: &GridLines) {
     let t = Tokens::current();
     let s = app.engine.session_arc();
     let mut y = row.min.y + main_h;
@@ -590,7 +612,10 @@ fn playlist_lanes(app: &mut SoundApp, ui: &mut Ui, track: &Track, row: Rect, mai
         }
         let lane = Rect::from_min_max(pos2(tl.min.x, y), pos2(tl.max.x, y + LANE_H));
         let head = Rect::from_min_max(pos2(row.min.x + 12.0, y), pos2(tl.min.x, y + LANE_H));
-        ui.painter().rect_filled(lane, 0.0, t.playlist_lane);
+        let values = app.ui.waveform_appearance.appearance();
+        let backdrop = values.map_or(t.playlist_lane, |values| values.track_timeline_background(t.playlist_lane, timeline_folder_color(&s, track)));
+        let grid_style = values.map(|values| values.grid(crate::look::uses_preset_grid(app)));
+        ui.painter().rect_filled(lane, 0.0, backdrop);
         // A file dragged in from outside and released on an alternate lane lands on its track's active playlist.
         app.file_drops.alternate_lane(track, lane);
         ui.painter().text(pos2(head.min.x + 4.0, head.center().y), Align2::LEFT_CENTER, &pl.name, regular(10.5), t.text_dim);
@@ -616,12 +641,20 @@ fn playlist_lanes(app: &mut SoundApp, ui: &mut Ui, track: &Track, row: Rect, mai
             );
         }
         let clips: Vec<&Clip> = pl.clips.iter().collect();
-        let clip_lane = ClipLane { app, painter: &painter, s: &s, track, clips: &clips, on_top: None, sorted, tl, lane, backdrop: t.playlist_lane };
+        let clip_lane = ClipLane { app, painter: &painter, s: &s, track, clips: &clips, on_top: None, sorted, tl, lane, backdrop };
         // Alternate lanes use their existing playlist slots; the main lane keeps its track ID.
         let clip_list = ui.scope_id().with(("timeline_clips", track.id.0, i));
+        let mut coverage = Vec::new();
+        let positions = if s.edit.grid_lines && grid_style.is_some_and(|style| style.hide_over_waveform) { &grid.positions[..] } else { &[] };
         for c in pl.clips.iter().filter(|c| c.range().overlaps(&view)) {
-            draw_clip(&clip_lane, c, cut_of(c), other);
+            let mask = draw_clip(&clip_lane, c, cut_of(c), other, positions);
+            if !positions.is_empty() {
+                coverage.push(mask);
+            }
             super::clips::describe_settled_clip(&clip_lane, ui, clip_list, Some(&pl.name), c);
+        }
+        if s.edit.grid_lines && grid_style.is_some() {
+            grid.draw(&painter, lane, &coverage, grid_style);
         }
         if let Some(span) = span {
             draw_selection_edge(&painter, &t, lane, span);

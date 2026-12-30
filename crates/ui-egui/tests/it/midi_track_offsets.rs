@@ -255,15 +255,15 @@ fn the_windows_own_row_opens_it_without_a_menu_path() {
     }
 }
 
-/// A menu item that has its own path keeps toggling: Window > UI Customization closes the window it opened.
+/// The menu can bring an obscured Appearance window forward.
 #[test]
-fn a_menu_item_with_its_own_path_still_toggles_its_window() {
+fn selecting_ui_customization_twice_keeps_the_window_open() {
     let (mut h, ..) = window();
     let shown = |h: &App<'_>| h.state().extra.show_ui_customization;
     assert!(!shown(&h));
-    for expected in [true, false] {
+    for _ in 0..2 {
         menus::invoke_menu(h.state_mut(), "window.ui_customization", "Window > UI Customization");
-        assert_eq!(shown(&h), expected);
+        assert!(shown(&h));
     }
 }
 

@@ -1,9 +1,9 @@
 use super::plugin_menu::{MenuSearch, menu_row};
 use super::routing::{free_bus_name, output_name, output_path_choices, route_name};
-use super::slots::{COMPACT_SLOT, Mark, dimmed, empty_slot, level_icon, used_slot};
+use super::slots::{COMPACT_SLOT, Mark, brighten_active_slot, dimmed, empty_slot, level_icon, used_slot};
 use super::{
-    Align2, Rect, Route, Sense, SoundApp, Stroke, StrokeKind, Tokens, Track, TrackId, Ui, db_text, fader, json, pan_knob, pan_text, pos2, regular,
-    text_toggle, vec2,
+    Align2, Color32, Rect, Route, Sense, SoundApp, Stroke, StrokeKind, Tokens, Track, TrackId, Ui, db_text, fader, json, pan_knob, pan_text, pos2,
+    regular, text_toggle, vec2,
 };
 use crate::widgets::show_focus;
 use craft_ui::contract::{Politeness, announce};
@@ -53,7 +53,7 @@ const LETTER_WIDTH: f32 = 10.5;
 /// Draw one send slot: the letter picks a destination or removes the send, while the name and
 /// level icon open or edit the send level. Cmd-click (Mac) or Ctrl-click (Windows) anywhere on a
 /// used slot toggles that send's mute.
-pub(crate) fn send_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, slot: usize, r: Rect) {
+pub(crate) fn send_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, slot: usize, r: Rect, background: Option<Color32>) {
     let t = Tokens::current();
     let id = track.id;
     let enabled = ui.is_enabled() && !track.inactive;
@@ -99,6 +99,8 @@ pub(crate) fn send_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, slot: us
             // A send that cannot be used keeps its mute colour, dimmed.
             let faces = t.slot_face.map(|f| dimmed(f, t.slot_empty, enabled));
             let color = dimmed(if muted { t.mute } else { t.text }, t.text_dim, enabled);
+            let (faces, color) =
+                if enabled && !muted { brighten_active_slot(faces, color, app.ui.theme_adjustments.surfaces().active_slots) } else { (faces, color) };
             used_slot(ui.painter(), r, faces, mark, &name, color, Some(level));
             let shown = app.ui.send_window == Some((id, slot));
             let level_sense = if enabled { Sense::click_and_drag() } else { Sense::hover() };
@@ -157,7 +159,7 @@ pub(crate) fn send_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, slot: us
                 level_resp.context_menu(|ui| send_options_menu(app, ui, id, slot, s, shown_db));
             }
         }
-        None => empty_slot(ui.painter(), r, enabled && ui.rect_contains_pointer(r), mark),
+        None => empty_slot(ui.painter(), r, enabled && ui.rect_contains_pointer(r), mark, background),
     }
     if !enabled {
         return;
@@ -1438,7 +1440,7 @@ mod tests {
                 }
                 let track = app.engine.session().track(*kick).cloned().unwrap();
                 let r = Rect::from_min_size(ui.max_rect().min + vec2(20.0, 20.0), vec2(120.0, 24.0));
-                send_slot(app, ui, &track, 0, r);
+                send_slot(app, ui, &track, 0, r, None);
             },
             (app, kick),
         );
@@ -1486,7 +1488,7 @@ mod tests {
                 }
                 let track = app.engine.session().track(*kick).cloned().unwrap();
                 let r = Rect::from_min_size(ui.max_rect().min + vec2(20.0, 20.0), vec2(120.0, 24.0));
-                send_slot(app, ui, &track, 0, r);
+                send_slot(app, ui, &track, 0, r, None);
             },
             (app, kick),
         );
@@ -1705,7 +1707,7 @@ mod tests {
                     }
                     let track = app.engine.session().track(*id).cloned().unwrap();
                     let r = Rect::from_min_size(ui.max_rect().min + vec2(20.0, 20.0), vec2(120.0, 24.0));
-                    send_slot(app, ui, &track, 0, r);
+                    send_slot(app, ui, &track, 0, r, None);
                 },
                 (app, id),
             );

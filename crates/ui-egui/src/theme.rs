@@ -994,6 +994,8 @@ pub fn wants_light(mode: ThemeMode, os: Option<egui::Theme>) -> bool {
     }
 }
 
+pub(crate) const DEFAULT_TRACK_TINT: f32 = 0.5;
+
 /// A track's header and lane backgrounds in the Edit window, tinted with its colour by `tint` (0..1).
 pub fn track_backgrounds(color: [u8; 3], selected: bool, tint: f32) -> (Color32, Color32) {
     let t = Tokens::current();
@@ -1013,6 +1015,10 @@ pub fn track_backgrounds(color: [u8; 3], selected: bool, tint: f32) -> (Color32,
 /// Unselected clips are muted; selected ones show the clip's own colour at full strength with a
 /// dark waveform, in both themes. A colour too dark for that waveform to read on is lifted first.
 pub fn clip_colors(rgb: [u8; 3], selected: bool) -> (Color32, Color32, Color32) {
+    clip_colors_in_mode(rgb, selected, is_light())
+}
+
+pub(crate) fn clip_colors_in_mode(rgb: [u8; 3], selected: bool, light: bool) -> (Color32, Color32, Color32) {
     let [r, g, b] = rgb;
     let shade = |k: f32| Color32::from_rgb((f32::from(r) * k) as u8, (f32::from(g) * k) as u8, (f32::from(b) * k) as u8);
     let tint = |k: f32| {
@@ -1023,7 +1029,7 @@ pub fn clip_colors(rgb: [u8; 3], selected: bool) -> (Color32, Color32, Color32) 
     if selected {
         return (lift_to_luminance(rgb, SELECTED_BODY_LUMINANCE, |c| c), bar, SELECTED_WAVE);
     }
-    if is_light() {
+    if light {
         // A paler body and a waveform in a deep shade of the clip's own colour.
         return (tint(0.45), bar, shade(0.32));
     }
@@ -1045,7 +1051,7 @@ const SELECTED_WAVE: Color32 = Color32::from_rgb(16, 16, 18);
 const SELECTED_BODY_LUMINANCE: f32 = 0.2;
 
 /// WCAG relative luminance of an sRGB colour (0 black, 1 white).
-fn relative_luminance(c: Color32) -> f32 {
+pub(crate) fn relative_luminance(c: Color32) -> f32 {
     let lin = |v: u8| {
         let v = f32::from(v) / 255.0;
         if v <= 0.040_45 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }

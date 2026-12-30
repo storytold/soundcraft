@@ -31,6 +31,225 @@ pub struct CustomLook {
     pub light: BTreeMap<String, String>,
 }
 
+/// Appearance preferences that do not belong to the editable theme palette.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct ThemeAdjustments {
+    pub(crate) selection_strength: u8,
+    pub(crate) light_clip_inversion: bool,
+    pub(crate) waveform_tint: u8,
+    pub(crate) insert_tint: u8,
+    track_display: Option<[u8; 3]>,
+    transport_display: Option<[u8; 3]>,
+    track_palette: Option<DisplayPalette>,
+    transport_palette: Option<DisplayPalette>,
+    dark_surfaces: SurfaceBrightness,
+    light_surfaces: SurfaceBrightness,
+}
+
+#[derive(Clone, Copy, Debug, Default, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub(crate) struct SurfaceBrightness {
+    pub(crate) inserts: i8,
+    pub(crate) active_slots: i8,
+    pub(crate) ruler: i8,
+    pub(crate) tcp: i8,
+    pub(crate) toolbar: i8,
+}
+
+pub(crate) fn shade_surface(base: Color32, brightness: i8) -> Color32 {
+    if brightness == 0 {
+        return base;
+    }
+    let target = if brightness < 0 { Color32::BLACK } else { Color32::WHITE };
+    base.lerp_to_gamma(target, f32::from(brightness.clamp(-100, 100)).abs() / 100.0)
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub(crate) struct DisplayPalette {
+    hue: i16,
+    saturation: i8,
+    lightness: i8,
+    contrast: i8,
+}
+
+impl DisplayPalette {
+    // Keep the individual hues of active mode buttons. Hue rotates the entire palette together.
+    pub(crate) fn color(self, base: Color32) -> Color32 {
+        if base.a() == 0 || (self.hue == 0 && self.saturation == 0 && self.lightness == 0) {
+            return base;
+        }
+        let mut hsv = egui::ecolor::Hsva::from(base);
+        hsv.h = (hsv.h + f32::from(self.hue) / 360.0).rem_euclid(1.0);
+        let saturation = f32::from(self.saturation.clamp(-100, 100)) / 100.0;
+        if hsv.s > 0.0 {
+            hsv.s = if saturation < 0.0 { hsv.s * (1.0 + saturation) } else { hsv.s + (1.0 - hsv.s) * saturation };
+        }
+        let lightness = f32::from(self.lightness.clamp(-100, 100)) / 100.0;
+        let color = Color32::from(hsv);
+        let target = if lightness < 0.0 { Color32::from_black_alpha(base.a()) } else { Color32::from_white_alpha(base.a()) };
+        color.lerp_to_gamma(target, lightness.abs())
+    }
+
+    pub(crate) fn pair(self, ink: Color32, fill: Color32) -> (Color32, Color32) {
+        let fill = self.color(fill);
+        (self.ink_on(ink, fill), fill)
+    }
+
+    /// Use a real surface colour when a display shares a surface with regular controls.
+    pub(crate) fn ink_on(self, ink: Color32, fill: Color32) -> Color32 {
+        if self == Self::default() {
+            return ink;
+        }
+        let ink = self.color(ink);
+        let black = crate::theme::contrast_ratio(Color32::BLACK, fill);
+        let white = crate::theme::contrast_ratio(Color32::WHITE, fill);
+        let limit = if black >= white { Color32::BLACK } else { Color32::WHITE };
+        let contrast = f32::from(self.contrast.clamp(-100, 100)) / 100.0;
+        let target = if contrast < 0.0 { fill } else { limit };
+        let adjusted = ink.lerp_to_gamma(target, contrast.abs());
+        crate::waveform_appearance::ensure_contrast(adjusted, fill)
+    }
+
+    fn from_legacy(base: Color32, tint: [u8; 3]) -> Self {
+        let base = egui::ecolor::Hsva::from(base);
+        let tint = egui::ecolor::Hsva::from(crate::theme::rgb(tint));
+        let hue = if tint.s == 0.0 { 0 } else { (((tint.h - base.h + 0.5).rem_euclid(1.0) - 0.5) * 360.0).round() as i16 };
+        let relative = |from: f32, to: f32| {
+            let span = if to < from { from } else { 1.0 - from };
+            ((to - from) / span.max(f32::EPSILON) * 100.0).round() as i8
+        };
+        Self { hue, saturation: relative(base.s, tint.s), lightness: relative(base.v, tint.v), contrast: 0 }
+    }
+
+    fn adjust(&mut self, name: &str, value: Option<&Value>) -> Result<Value, String> {
+        match name {
+            "hue" => adjust_percent(&mut self.hue, 0, -180..=180, value),
+            "saturation" => adjust_percent(&mut self.saturation, 0, -100..=100, value),
+            "lightness" => adjust_percent(&mut self.lightness, 0, -100..=100, value),
+            "contrast" => adjust_percent(&mut self.contrast, 0, -100..=100, value),
+            _ => Err(format!("unknown display adjustment `{name}`")),
+        }
+    }
+}
+
+impl Default for ThemeAdjustments {
+    fn default() -> Self {
+        Self {
+            selection_strength: 100,
+            light_clip_inversion: false,
+            waveform_tint: 0,
+            insert_tint: 0,
+            track_display: None,
+            transport_display: None,
+            track_palette: None,
+            transport_palette: None,
+            dark_surfaces: SurfaceBrightness::default(),
+            light_surfaces: SurfaceBrightness::default(),
+        }
+    }
+}
+
+impl ThemeAdjustments {
+    pub(crate) fn toolbar_palette(&self) -> DisplayPalette {
+        self.transport_palette.unwrap_or_else(|| {
+            self.transport_display
+                .map_or_else(DisplayPalette::default, |tint| DisplayPalette::from_legacy(crate::theme::Tokens::DARK.counter_text, tint))
+        })
+    }
+
+    pub(crate) fn track_palette(&self) -> DisplayPalette {
+        self.track_palette.unwrap_or_else(|| {
+            self.track_display.map_or_else(DisplayPalette::default, |tint| DisplayPalette::from_legacy(crate::theme::Tokens::DARK.counter_text, tint))
+        })
+    }
+
+    fn surfaces_mut(&mut self, mode: Mode) -> &mut SurfaceBrightness {
+        if mode == Mode::Light { &mut self.light_surfaces } else { &mut self.dark_surfaces }
+    }
+
+    pub(crate) fn surfaces(&self) -> SurfaceBrightness {
+        if showing() == Mode::Light { self.light_surfaces } else { self.dark_surfaces }
+    }
+
+    pub(crate) fn insert_send_background(&self, base: Color32, tint: Color32) -> Color32 {
+        let fill = if self.insert_tint == 0 { base } else { base.lerp_to_gamma(tint, f32::from(self.insert_tint.min(100)) * 0.006) };
+        shade_surface(fill, self.surfaces().inserts)
+    }
+}
+
+pub(crate) fn adjustment(app: &mut SoundApp, setting: &str, value: Option<&Value>) -> Result<Value, String> {
+    let preset_grid = uses_preset_grid(app);
+    let adjustments = &mut app.ui.theme_adjustments;
+    let defaults = ThemeAdjustments::default();
+    match setting {
+        "track_tint" => {
+            let mut percent = (app.ui.track_tint.clamp(0.0, 1.0) * 100.0).round() as u8;
+            let default = (crate::theme::DEFAULT_TRACK_TINT * 100.0).round() as u8;
+            let result = adjust_percent(&mut percent, default, 0..=100, value)?;
+            if value.is_some() {
+                app.ui.track_tint = f32::from(percent) / 100.0;
+            }
+            Ok(result)
+        }
+        "selection_strength" => adjust_percent(&mut adjustments.selection_strength, defaults.selection_strength, 0..=100, value),
+        "light_clip_inversion" => {
+            if let Some(value) = value {
+                adjustments.light_clip_inversion =
+                    if value.is_null() { defaults.light_clip_inversion } else { value.as_bool().ok_or("value must be true, false, or null")? };
+            }
+            Ok(json!({"value": adjustments.light_clip_inversion, "custom": adjustments.light_clip_inversion != defaults.light_clip_inversion}))
+        }
+        "waveform_tint" => adjust_percent(&mut adjustments.waveform_tint, defaults.waveform_tint, 0..=100, value),
+        "insert_tint" => adjust_percent(&mut adjustments.insert_tint, defaults.insert_tint, 0..=100, value),
+        "inserts_brightness" => adjust_percent(&mut adjustments.surfaces_mut(showing()).inserts, 0, -100..=100, value),
+        "active_slot_brightness" => adjust_percent(&mut adjustments.surfaces_mut(showing()).active_slots, 0, -100..=100, value),
+        "ruler_brightness" => adjust_percent(&mut adjustments.surfaces_mut(showing()).ruler, 0, -100..=100, value),
+        "tcp_background_brightness" => adjust_percent(&mut adjustments.surfaces_mut(showing()).tcp, 0, -100..=100, value),
+        "toolbar_background_brightness" => adjust_percent(&mut adjustments.surfaces_mut(showing()).toolbar, 0, -100..=100, value),
+        _ if setting.starts_with("toolbar_") || setting.starts_with("tcp_") => {
+            let (mut palette, saved, name) = if let Some(name) = setting.strip_prefix("toolbar_") {
+                (adjustments.toolbar_palette(), &mut adjustments.transport_palette, name)
+            } else {
+                (adjustments.track_palette(), &mut adjustments.track_palette, setting.trim_start_matches("tcp_"))
+            };
+            let result = palette.adjust(name, value)?;
+            if value.is_some() {
+                *saved = Some(palette);
+            }
+            Ok(result)
+        }
+        _ => app.ui.waveform_appearance.adjust(setting, value, preset_grid),
+    }
+}
+
+pub(crate) fn adjust_percent<T: Copy + Into<i64> + TryFrom<i64>>(
+    current: &mut T,
+    default: T,
+    range: std::ops::RangeInclusive<i64>,
+    value: Option<&Value>,
+) -> Result<Value, String> {
+    if let Some(value) = value {
+        *current = if value.is_null() {
+            default
+        } else {
+            value
+                .as_i64()
+                .filter(|v| range.contains(v))
+                .and_then(|v| T::try_from(v).ok())
+                .ok_or_else(|| format!("value must be an integer from {} to {}, or null", range.start(), range.end()))?
+        };
+    }
+    let number: i64 = (*current).into();
+    let default: i64 = default.into();
+    Ok(json!({"value": number, "custom": number != default, "min": range.start(), "max": range.end()}))
+}
+
+pub(crate) fn opaque_color(value: &Value) -> Result<Color32, String> {
+    value.as_str().and_then(parse_color).filter(|c| c.is_opaque()).ok_or_else(|| "value must be an opaque color such as #33cc99, or null".into())
+}
+
 /// The accent colour's token path before craft-theme renamed it, which saved looks and scripts still use.
 const OLD_ACCENT: &str = "accent.solid";
 
@@ -304,6 +523,10 @@ pub(crate) fn taken_from(app: &SoundApp) -> Option<&'static Preset> {
     PRESETS.iter().find(|p| Some(p.id) == app.ui.look_id.as_deref())
 }
 
+pub(crate) fn uses_preset_grid(app: &SoundApp) -> bool {
+    taken_from(app).or_else(|| preset_of(&app.ui.custom_look)).is_some_and(|preset| preset.id != "soundcraft")
+}
+
 /// The colours `custom` stands for: the user's own in force, else the ones a preset last replaced.
 fn own_look(app: &SoundApp) -> Option<&CustomLook> {
     let in_force = taken_from(app).is_none().then_some(&app.ui.custom_look);
@@ -428,16 +651,27 @@ pub(crate) fn params_doc(id: &str) -> Option<&'static str> {
             "null goes back to SoundCraft's, and without `color` it reads. ui.theme.colors lists the tokens. `mode` is the one ",
             "on screen when left out. Reply: {token, mode, color, custom: bool, warnings: [{with, ratio, minimum}]}"
         ),
+        "ui.theme.adjust" => concat!(
+            "{setting: \"grid_opacity\"|\"bar_opacity\"|\"timeline_color\"|\"timeline_mix\"|\"timeline_brightness\"|\"folder_timeline_tint\"|\"track_tint\"|",
+            "\"clip_brightness\"|\"selected_clip_brightness\"|\"clip_tint\"|\"selected_clip_tint\"|\"clip_overlay_color\"|\"clip_overlay_mix\"|\"waveform_tint\"|",
+            "\"light_clip_inversion\"|\"selection_strength\"|\"insert_tint\"|\"toolbar_hue\"|\"toolbar_saturation\"|\"toolbar_lightness\"|",
+            "\"toolbar_contrast\"|\"tcp_hue\"|\"tcp_saturation\"|\"tcp_lightness\"|\"tcp_contrast\"|",
+            "\"inserts_brightness\"|\"active_slot_brightness\"|\"ruler_brightness\"|\"tcp_background_brightness\"|\"toolbar_background_brightness\", ",
+            "Additional settings: custom_appearance, hide_grid_over_waveform, original_rendering, waveform_thickness. ",
+            "value?: integer|boolean|\"#rrggbb\"|null} — read, set, or reset one appearance setting. Reply: {value, custom, min?, max?}"
+        ),
         "ui.insert_slots" => concat!(
             "{layout?: \"sections\"|\"list\"} — show each track's insert slots in sections of five, or in one list that ",
             "scrolls. Without `layout` it reads."
         ),
         "ui.theme.reset" => concat!(
-            "{section?: \"general\"|\"edit\", mode?: \"dark\"|\"light\"} — clear custom colours: every section without `section`, ",
-            "both modes without `mode`. Reply: {reset: n}"
+            "{section?: \"general\"|\"edit\", mode?: \"dark\"|\"light\", settings?: bool} — clear custom colours: every section without `section`, ",
+            "both modes without `mode`. With settings, also restore appearance preferences for the requested section or all sections. Reply: {reset: n}"
         ),
-        "ui.theme.export" => "{path} — write the look to a theme file (JSON). Reply: {path}",
-        "ui.theme.import" => "{path} — replace the look with a theme file's colours. Reply: {path, colors: n}",
+        "ui.theme.export" => {
+            "{path, colors_only?: bool} — export a portable color theme by default. Set colors_only to false for a full SoundCraft skin. Reply: {path}"
+        }
+        "ui.theme.import" => "{path} — load a complete SoundCraft skin or a portable color theme. Reply: {path, colors: n, settings: bool}",
         "ui.theme.look" => concat!(
             "{id?: string} — replace the custom colours with a ready-made look, or with \"custom\", your own colours as they ",
             "were before; without `id` it reads. Reply: {id, looks: [{id, name}]}, where `looks` lists the ids to take",
@@ -450,7 +684,7 @@ pub(crate) fn params_doc(id: &str) -> Option<&'static str> {
         ),
         "ui.interface_scale" => "{scale?: 0.75..1.5} — set the interface scale (1 is 100 %); without `scale` it reads. Reply: {scale}",
         "window.ui_customization" => concat!(
-            "{value?: bool, section?: \"general\"|\"edit\"} — open (true) or close (false) the window; `section` shows that section, ",
+            "{value?: bool, section?: \"basics\"|\"general\"|\"edit\"} — open (true) or close (false) the window; `section` shows that section, ",
             "and opens the window without `value`. With neither, toggle it. Reply: {value, section}"
         ),
         _ => return None,
@@ -461,7 +695,14 @@ pub(crate) fn params_doc(id: &str) -> Option<&'static str> {
 pub fn command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<Value, String>> {
     let ours = matches!(
         id,
-        "ui.theme.colors" | "ui.theme.color" | "ui.theme.reset" | "ui.theme.export" | "ui.theme.import" | "ui.theme.look" | "ui.interface_scale"
+        "ui.theme.colors"
+            | "ui.theme.color"
+            | "ui.theme.adjust"
+            | "ui.theme.reset"
+            | "ui.theme.export"
+            | "ui.theme.import"
+            | "ui.theme.look"
+            | "ui.interface_scale"
     );
     // Parameters are named, so anything but an object is a mistake: an array or a string read as "no scope" would
     // make `ui.theme.reset` clear every colour. The control channel passes `{}` when a request has no parameters.
@@ -471,6 +712,9 @@ pub fn command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<Value, 
     Some(match id {
         "ui.theme.colors" => Ok(colors(app)),
         "ui.theme.color" => set_color(app, p),
+        "ui.theme.adjust" => optional_str(p, "setting")
+            .and_then(|setting| setting.ok_or_else(|| "ui.theme.adjust needs a setting".into()))
+            .and_then(|setting| adjustment(app, setting, p.get("value"))),
         "ui.theme.reset" => reset(app, p),
         "ui.theme.export" => export(app, p),
         "ui.theme.import" => import(app, p),
@@ -546,7 +790,9 @@ fn set_color(app: &mut SoundApp, p: &Value) -> Result<Value, String> {
 
 fn reset(app: &mut SoundApp, p: &Value) -> Result<Value, String> {
     let modes = mode_param(p)?.map_or_else(|| vec![Mode::Dark, Mode::Light], |m| vec![m]);
-    let tokens: Vec<ColorToken> = match optional_str(p, "section")? {
+    let section = optional_str(p, "section")?;
+    let settings = optional_bool(p, "settings")?;
+    let tokens: Vec<ColorToken> = match section {
         None => editable().collect(),
         Some(id) => {
             let section = SECTIONS.iter().find(|s| s.id == id).ok_or_else(|| {
@@ -565,7 +811,33 @@ fn reset(app: &mut SoundApp, p: &Value) -> Result<Value, String> {
             }
         }
     }
+    if settings {
+        let defaults = crate::UiState::default();
+        if section != Some("edit") {
+            app.ui.reduce_visual_effects = defaults.reduce_visual_effects;
+            app.ui.insert_slots = defaults.insert_slots;
+            app.ui.ui_scale = defaults.ui_scale;
+            app.extra.ui_scale = defaults.ui_scale;
+        }
+        if section != Some("general") {
+            app.ui.waveform_appearance = defaults.waveform_appearance;
+            app.ui.theme_adjustments = defaults.theme_adjustments;
+            app.ui.track_tint = defaults.track_tint;
+        }
+        if section.is_none() {
+            app.ui.pin_appearance = defaults.pin_appearance;
+            if modes.len() == 2 {
+                app.ui.custom_look = defaults.custom_look;
+                app.ui.kept_look = None;
+                app.ui.look_id = None;
+            }
+        }
+    }
     Ok(json!({"reset": tokens.len() * modes.len()}))
+}
+
+fn optional_bool(params: &Value, key: &str) -> Result<bool, String> {
+    params.get(key).map_or(Ok(false), |value| value.as_bool().ok_or_else(|| format!("`{key}` must be true or false")))
 }
 
 /// `ui.interface_scale {scale}`: the interface scale, 0.75 to 1.5 (1 is 100 %); without `scale` it reads.
@@ -581,24 +853,100 @@ fn path_param(p: &Value, id: &str) -> Result<std::path::PathBuf, String> {
     p.get("path").and_then(Value::as_str).filter(|s| !s.trim().is_empty()).map(std::path::PathBuf::from).ok_or_else(|| format!("{id} needs a `path`"))
 }
 
-/// Writes SoundCraft's theme with the app's look as a craft-design-theme file. It reads the app's look rather than
-/// the theme in force, which catches up only at the start of the next frame.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct SkinFile {
+    schema: String,
+    version: u8,
+    look: CustomLook,
+    look_id: Option<String>,
+    mode: crate::theme::ThemeMode,
+    adjustments: ThemeAdjustments,
+    waveform: crate::waveform_appearance::WaveformAppearance,
+    track_tint: f32,
+    interface_scale: f32,
+    pin_appearance: bool,
+    insert_slots: crate::mix_window::InsertLayout,
+    reduce_visual_effects: crate::preferences::ReduceVisualEffects,
+}
+
+const SKIN_SCHEMA: &str = "soundcraft-skin";
+
+impl SkinFile {
+    fn from_app(app: &SoundApp) -> Self {
+        let ui = &app.ui;
+        Self {
+            schema: SKIN_SCHEMA.into(),
+            version: 1,
+            look: ui.custom_look.clone(),
+            look_id: ui.look_id.clone(),
+            mode: ui.theme,
+            adjustments: ui.theme_adjustments.clone(),
+            waveform: ui.waveform_appearance.clone(),
+            track_tint: ui.track_tint,
+            interface_scale: app.extra.ui_scale,
+            pin_appearance: ui.pin_appearance,
+            insert_slots: ui.insert_slots,
+            reduce_visual_effects: ui.reduce_visual_effects,
+        }
+    }
+
+    fn apply(self, app: &mut SoundApp) {
+        let ui = &mut app.ui;
+        ui.custom_look = self.look;
+        ui.look_id = self.look_id.filter(|id| PRESETS.iter().any(|preset| preset.id == id.as_str()));
+        ui.theme = self.mode;
+        ui.theme_adjustments = self.adjustments;
+        ui.waveform_appearance = self.waveform;
+        ui.track_tint = self.track_tint.clamp(0.0, 1.0);
+        ui.ui_scale = self.interface_scale.clamp(0.75, 1.5);
+        ui.pin_appearance = self.pin_appearance;
+        ui.insert_slots = self.insert_slots;
+        ui.reduce_visual_effects = self.reduce_visual_effects;
+        app.extra.ui_scale = ui.ui_scale;
+    }
+}
+
 fn export(app: &SoundApp, p: &Value) -> Result<Value, String> {
     let path = path_param(p, "ui.theme.export")?;
-    let theme = theme_with(crate::theme::builtin_theme(), &app.ui.custom_look);
-    let text = format::to_file(&theme).and_then(|f| format::write(&f)).map_err(|e| e.to_string())?;
+    let colors_only = if p.get("colors_only").is_some() { optional_bool(p, "colors_only")? } else { true };
+    let text = if colors_only {
+        let theme = theme_with(crate::theme::builtin_theme(), &app.ui.custom_look);
+        format::to_file(&theme).and_then(|f| format::write(&f)).map_err(|e| e.to_string())?
+    } else {
+        serde_json::to_string_pretty(&SkinFile::from_app(app)).map_err(|e| e.to_string())?
+    };
+    if text.len() as u64 > format::MAX_THEME_BYTES as u64 {
+        return Err("the skin exceeds the theme file size limit".into());
+    }
     soundcraft_engine::io::write_file(&path.to_string_lossy(), text.as_bytes()).map_err(|e| e.to_string())?;
     Ok(json!({"path": path.display().to_string()}))
 }
 
-/// The theme in the file at `path`.
-fn read_theme(path: &std::path::Path) -> Result<ThemeDef, String> {
+enum ImportedLook {
+    Skin(Box<SkinFile>),
+    Colors(CustomLook),
+}
+
+fn read_theme(path: &std::path::Path) -> Result<ImportedLook, String> {
     soundcraft_engine::file_access::check_read(path)?;
     let file = std::fs::File::open(path).map_err(|e| format!("could not read {}: {e}", path.display()))?;
     let mut bytes = Vec::new();
     // One byte past the limit, so the parser reports a file that is too large instead of reading all of it.
     file.take(format::MAX_THEME_BYTES as u64 + 1).read_to_end(&mut bytes).map_err(|e| format!("could not read {}: {e}", path.display()))?;
-    Ok(format::parse(&bytes).map_err(|e| format!("{} is not a theme file SoundCraft can read: {e}", path.display()))?.theme)
+    if bytes.len() as u64 > format::MAX_THEME_BYTES as u64 {
+        return Err(format!("{} exceeds the theme file size limit", path.display()));
+    }
+    if let Ok(json) = serde_json::from_slice::<Value>(&bytes)
+        && json["schema"].as_str() == Some(SKIN_SCHEMA)
+    {
+        if json["version"].as_u64() != Some(1) {
+            return Err(format!("{} uses an unsupported SoundCraft skin version", path.display()));
+        }
+        let skin = serde_json::from_value(json).map_err(|e| format!("could not read skin {}: {e}", path.display()))?;
+        return Ok(ImportedLook::Skin(Box::new(skin)));
+    }
+    let theme = format::parse(&bytes).map_err(|e| format!("{} is not a theme file SoundCraft can read: {e}", path.display()))?.theme;
+    Ok(ImportedLook::Colors(look_of(&theme)))
 }
 
 fn import(app: &mut SoundApp, p: &Value) -> Result<Value, String> {
@@ -615,11 +963,20 @@ fn import(app: &mut SoundApp, p: &Value) -> Result<Value, String> {
             read_theme(&path)?
         }
     };
-    let look = look_of(&theme);
-    let taken = look.dark.len() + look.light.len();
-    app.ui.custom_look = look;
-    app.ui.look_id = None;
-    Ok(json!({"path": path.display().to_string(), "colors": taken}))
+    let applied_settings = match theme {
+        ImportedLook::Skin(skin) => {
+            skin.apply(app);
+            true
+        }
+        ImportedLook::Colors(look) => {
+            app.ui.custom_look = look;
+            app.ui.look_id = None;
+            false
+        }
+    };
+    crate::panels::look_window::drop_drafts(app);
+    let taken = app.ui.custom_look.dark.len() + app.ui.custom_look.light.len();
+    Ok(json!({"path": path.display().to_string(), "colors": taken, "settings": applied_settings}))
 }
 
 impl SoundApp {
@@ -652,6 +1009,26 @@ mod tests {
 
     fn app() -> SoundApp {
         SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default())
+    }
+
+    #[test]
+    fn preset_grid_defaults_follow_the_look_and_manual_overrides_survive_a_switch() {
+        let mut app = app();
+        let preset = PRESETS.iter().find(|p| p.id != "soundcraft").unwrap();
+        let grid = |app: &mut SoundApp, setting: &str, value: Option<&Value>| adjustment(app, setting, value).unwrap()["value"].as_i64().unwrap();
+        let standard_grid = grid(&mut app, "grid_opacity", None);
+        let standard_bars = grid(&mut app, "bar_opacity", None);
+        choose_look(&mut app, &json!({"id": preset.id})).unwrap();
+        assert!(grid(&mut app, "grid_opacity", None) < standard_grid);
+        assert!(grid(&mut app, "bar_opacity", None) > standard_bars);
+        let manual = json!(standard_grid);
+        grid(&mut app, "grid_opacity", Some(&manual));
+        let saved = serde_json::to_value(&app.ui).unwrap();
+        app.ui = serde_json::from_value(saved).unwrap();
+        choose_look(&mut app, &json!({"id": "soundcraft"})).unwrap();
+        choose_look(&mut app, &json!({"id": preset.id})).unwrap();
+        assert_eq!(grid(&mut app, "grid_opacity", None), standard_grid);
+        assert!(grid(&mut app, "grid_opacity", Some(&Value::Null)) < standard_grid);
     }
 
     /// An export writes every colour, so a file from before Dim text changed in Dark holds the old one.
@@ -893,7 +1270,7 @@ mod tests {
     }
 
     #[test]
-    fn an_exported_look_imports_back_and_stays_inside_an_agents_folders() {
+    fn an_exported_skin_brings_back_appearance_settings_and_respects_file_roots() {
         let dir = std::env::temp_dir().join(format!("soundcraft-look-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join("look.json");
@@ -901,18 +1278,33 @@ mod tests {
         let mut app = app();
         app.run("ui.theme.color", json!({"token": "accent.solid", "color": "#c04000", "mode": "dark"})).unwrap();
         app.run("ui.theme.color", json!({"token": "overlay.grid", "color": "#10203080", "mode": "light"})).unwrap();
+        app.run("ui.theme.adjust", json!({"setting": "timeline_mix", "value": 31})).unwrap();
+        app.run("ui.theme.adjust", json!({"setting": "toolbar_background_brightness", "value": -38})).unwrap();
+        app.run("ui.interface_scale", json!({"scale": 1.2})).unwrap();
+        let settings = serde_json::to_value(SkinFile::from_app(&app)).unwrap();
         let ours = app.ui.custom_look.clone();
-        app.run("ui.theme.export", json!({"path": path})).unwrap();
+        app.run("ui.theme.export", json!({"path": path, "colors_only": false})).unwrap();
         // Written as other exports are, never into the old file: one with a second name is refused.
         let (twice, other_name) = (dir.join("twice.json"), dir.join("kept.json"));
         std::fs::write(&twice, "the old look").unwrap();
         std::fs::hard_link(&twice, &other_name).unwrap();
         assert!(app.run("ui.theme.export", json!({"path": twice})).is_err());
         assert_eq!(std::fs::read_to_string(&other_name).unwrap(), "the old look");
-        app.run("ui.theme.reset", json!({})).unwrap();
+        app.run("ui.theme.reset", json!({"settings": true})).unwrap();
+        assert_ne!(serde_json::to_value(SkinFile::from_app(&app)).unwrap(), settings);
+        app.ui.show_transport = true;
         let imported = app.run("ui.theme.import", json!({"path": path})).unwrap();
         assert_eq!(app.ui.custom_look, ours, "the file brings back exactly the custom colours");
         assert_eq!(imported["colors"], 2);
+        assert_eq!(imported["settings"], true);
+        assert_eq!(serde_json::to_value(SkinFile::from_app(&app)).unwrap(), settings);
+        assert!(app.ui.show_transport, "import leaves open windows alone");
+        let portable = dir.join("portable.json");
+        app.run("ui.theme.export", json!({"path": portable, "colors_only": true})).unwrap();
+        app.run("ui.theme.adjust", json!({"setting": "timeline_mix", "value": 55})).unwrap();
+        let imported = app.run("ui.theme.import", json!({"path": portable})).unwrap();
+        assert_eq!(imported["settings"], false);
+        assert_eq!(app.run("ui.theme.adjust", json!({"setting": "timeline_mix"})).unwrap()["value"], 55);
         // An agent confined to no folders can neither write nor read a look.
         let none = soundcraft_engine::file_access::AutomationRoots::none();
         assert!(soundcraft_engine::file_access::confine(Some(&none), || app.run("ui.theme.export", json!({"path": path}))).is_err());

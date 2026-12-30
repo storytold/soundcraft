@@ -81,7 +81,8 @@ use universe::universe;
 pub fn show(app: &mut SoundApp, ui: &mut Ui) {
     let t = Tokens::current();
     drive_drag(app, ui.ctx());
-    egui::Panel::top("edit_toolbar").exact_size(toolbar::HEIGHT).frame(egui::Frame::NONE.fill(t.toolbar_bg)).show(ui, |ui| toolbar::show(app, ui));
+    let toolbar_fill = crate::look::shade_surface(t.toolbar_bg, app.ui.theme_adjustments.surfaces().toolbar);
+    egui::Panel::top("edit_toolbar").exact_size(toolbar::HEIGHT).frame(egui::Frame::NONE.fill(toolbar_fill)).show(ui, |ui| toolbar::show(app, ui));
     crate::panels::lost_output::show(app, ui, crate::MainWindow::Edit);
     status_bar(app, ui);
     egui::Panel::bottom("lower_dock_tabs").exact_size(22.0).frame(egui::Frame::NONE.fill(t.panel_bg2)).show(ui, |ui| dock_tabs(app, ui));
@@ -316,6 +317,15 @@ fn main_area_content(app: &mut SoundApp, ui: &mut Ui) {
     let clip_rect = Rect::from_min_max(pos2(full.min.x, tl.min.y), pos2(full.max.x, tl.max.y));
     let grid = clips::GridLines::new(app.engine.session(), tl);
     let grid_revision = app.engine.revision;
+    if let Some(values) = app.ui.waveform_appearance.appearance() {
+        let painter = ui.painter().with_clip_rect(tl);
+        painter.rect_filled(tl, 0.0, values.timeline_background(t.window_bg));
+        // Track lanes draw their own grid over this background.
+        let empty = Rect::from_min_max(pos2(tl.min.x, y.max(tl.min.y)), tl.max);
+        if empty.is_positive() {
+            grid.draw(&painter, empty, &[], Some(values.grid(crate::look::uses_preset_grid(app))));
+        }
+    }
     app.edit_layout.marker_lines = overlay::MarkerLines::new(app.engine.session(), tl);
     app.edit_layout.marker_lines.draw(&ui.painter().with_clip_rect(tl), tl);
     let rows = app.edit_layout.rows.clone();
@@ -371,7 +381,7 @@ fn main_area_content(app: &mut SoundApp, ui: &mut Ui) {
         resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::ScrollBar, true, crate::localization::text("Scroll the tracks")));
         ui.painter().rect_filled(thumb, 3.0, t.scroll_thumb(t.panel_bg, resp.hovered() || resp.dragged()));
         if resp.dragged() {
-            app.edit_layout.scroll_by(bar_drag(&resp).y / frac, tl.height());
+            scroll::pan_vertical(app, bar_drag(&resp).y / frac, tl.height());
         }
     }
 }

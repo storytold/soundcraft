@@ -7,6 +7,8 @@ use super::{
 };
 use crate::spot::recorded_at;
 use crate::theme::selected_body_over;
+use crate::waveform::{self, WavePaint};
+use crate::waveform_appearance::{GridStyle, WaveformStyle, grid_mask::GridMask};
 use soundcraft_time::{FrameRate, GridScale, SampleRate, Timecode};
 use std::borrow::Borrow;
 use std::sync::Arc;
@@ -35,6 +37,7 @@ pub(super) fn draw_strip_silence(painter: &egui::Painter, s: &Session, tl: Rect,
 pub(super) struct GridLines {
     bars: Vec<f32>,
     grid: Vec<f32>,
+    pub(super) positions: Vec<f32>,
 }
 
 impl GridLines {
@@ -53,16 +56,55 @@ impl GridLines {
             let visible_columns = tl.width().ceil().clamp(1.0, 16_384.0) as usize;
             lines.grid = visible_grid(s, view, visible_columns).into_iter().map(|at| x_of(s, tl, at)).collect();
         }
+        lines.positions.extend(lines.bars.iter().chain(&lines.grid).copied());
+        lines.positions.sort_unstable_by(f32::total_cmp);
+        lines.positions.dedup();
         lines
     }
 
-    /// Draw the prepared lines on one lane, preserving bar and grid colors and stacking order.
-    pub(super) fn draw(&self, painter: &egui::Painter, lane: Rect) {
+    /// Draw the grid, cutting gaps where the topmost clip paints a waveform.
+    pub(super) fn draw(&self, painter: &egui::Painter, lane: Rect, clips: &[GridCoverage], style: Option<GridStyle>) {
         let t = Tokens::current();
-        for (positions, color) in [(&self.bars, t.bar_line), (&self.grid, t.grid_line)] {
-            let col = grid_veil(color, t.playlist_bg);
+        let layers = [(&self.bars, t.bar_line, true), (&self.grid, t.grid_line, false)];
+        for (positions, color, bar) in layers {
+            let veil = grid_veil(color, t.playlist_bg);
+            let stroke = style.map_or(Stroke::new(1.0, veil), |style| {
+                let (color, opacity, width) = if bar {
+                    (style.bar_color, style.bars, style.bar_width)
+                } else {
+                    (style.subdivision_color, style.subdivisions, style.subdivision_width)
+                };
+                let ink = color.map_or(veil, |c| Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), veil.a()));
+                Stroke::new(width, ink.gamma_multiply(opacity))
+            });
+            if stroke.is_empty() {
+                continue;
+            }
             for &x in positions {
-                painter.line_segment([pos2(x, lane.min.y), pos2(x, lane.max.y)], Stroke::new(1.0, col));
+                let line = [pos2(x, lane.min.y), pos2(x, lane.max.y)];
+                let holes = clips
+                    .iter()
+                    .rev()
+                    .find(|clip| x >= clip.rect.min.x && x < clip.rect.max.x)
+                    .and_then(|clip| clip.mask.as_ref())
+                    .map_or(&[][..], |mask| mask.at(x));
+                if holes.is_empty() {
+                    painter.line_segment(line, stroke);
+                    continue;
+                }
+                // Clip one full-height stroke into bands to keep its original caps and alignment.
+                let band = |min_y, max_y| {
+                    if max_y > min_y {
+                        let band = Rect::from_x_y_ranges(lane.x_range(), min_y..=max_y);
+                        painter.with_clip_rect(painter.clip_rect().intersect(band)).line_segment(line, stroke);
+                    }
+                };
+                let mut y = lane.min.y;
+                for hole in holes {
+                    band(y, *hole.start());
+                    y = *hole.end();
+                }
+                band(y, lane.max.y);
             }
         }
     }
@@ -362,7 +404,7 @@ pub(super) fn draw_live_midi_take(app: &SoundApp, painter: &egui::Painter, s: &S
         // The notes that ended, and the keys still down up to where the pass would stop now.
         let notes: [&[soundcraft_midi::Note]; 2] = [&take.take.sequence().notes, &take.held];
         let pitches = midi_pitch_span(notes.iter().copied().flatten());
-        draw_midi_notes(canvas, r, Range::new(live.start, live.shown.end), &notes, pitches, wave, false);
+        draw_midi_notes(canvas, r, Range::new(live.start, live.shown.end), &notes, pitches, wave);
     }
 }
 
@@ -549,7 +591,13 @@ fn clip_selected(s: &Session, track: &Track, clip: &Clip) -> bool {
 }
 
 /// `cut`: how the clip meets its neighbours in its playlist (see [`clip_cuts`]).
-pub(super) fn draw_clip(cl: &ClipLane<'_>, clip: &Clip, cut: ClipCut, dim: bool) {
+/// The clip and the waveform it paints, used to mask the grid in stacking order.
+pub(super) struct GridCoverage {
+    rect: Rect,
+    mask: Option<GridMask>,
+}
+
+pub(super) fn draw_clip(cl: &ClipLane<'_>, clip: &Clip, cut: ClipCut, dim: bool, grid_positions: &[f32]) -> GridCoverage {
     let ClipLane { app, painter, s, track, tl, lane, backdrop, .. } = *cl;
     let r = clip_rect(s, tl, lane, clip);
     let (x0, x1) = (r.min.x, r.max.x);
@@ -557,20 +605,72 @@ pub(super) fn draw_clip(cl: &ClipLane<'_>, clip: &Clip, cut: ClipCut, dim: bool)
     let selected = s.edit.selected_clips.contains(&clip.id) || range.is_some_and(|sel| sel.start <= clip.start && sel.end >= clip.end());
     let greyed = clip.muted || dim;
     let color = clip.color.unwrap_or(track.color);
-    let paint = |selected: bool| {
-        let (mut body, _, mut wave) = clip_colors(color, selected);
+    let options = &app.ui.waveform_appearance;
+    let audio = !track.is_folder() && matches!(clip.content, ClipContent::Audio { .. });
+    let appearance = options.appearance().filter(|_| audio);
+    let paint_appearance = options.appearance().filter(|_| !dim && !track.is_folder() && !matches!(clip.content, ClipContent::Video { .. }));
+    let adjustments = &app.ui.theme_adjustments;
+    let light_inversion = paint_appearance.is_some() && adjustments.light_clip_inversion && crate::theme::is_light();
+    let wave_tint = f32::from(adjustments.waveform_tint.min(100)) / 100.0;
+    let base_colors = |selected: bool| {
+        let (mut body, _, mut wave) = if light_inversion {
+            // In Light, the selected style takes the dark body and light waveform of an ordinary Dark clip.
+            crate::theme::clip_colors_in_mode(color, false, !selected)
+        } else {
+            clip_colors(color, selected)
+        };
         if greyed {
-            body = body.gamma_multiply(0.45);
-            wave = Color32::from_rgb(70, 70, 70);
+            if light_inversion {
+                let soften = |ink: Color32| ink.lerp_to_gamma(Color32::from_gray((ink.intensity() * 255.0).round() as u8), 0.65);
+                body = soften(body);
+                wave = soften(wave);
+            } else {
+                body = body.gamma_multiply(0.45);
+                wave = Color32::from_gray(70);
+            }
         }
         // See-through, a selected body is lifted against the lane under it, so its waveform
         // still reads on what shows.
         let body = match s.edit.flag("view.clip.transparency") {
-            true if selected && !greyed => selected_body_over(color, backdrop, CLIP_TRANSPARENCY),
+            true if selected && !greyed && !light_inversion => selected_body_over(color, backdrop, CLIP_TRANSPARENCY),
             true => body.gamma_multiply(CLIP_TRANSPARENCY),
             false => body,
         };
         (body, wave)
+    };
+    let paint = |selected: bool| {
+        let (mut body, mut wave) = base_colors(selected);
+        let outline = Stroke::new(1.0, CLIP_OUTLINE);
+        if let Some(values) = paint_appearance {
+            let colors = values.clip(selected);
+            body = colors.body(body);
+            let strength = adjustments.selection_strength.min(100);
+            if selected && strength < 100 {
+                let (normal_body, _) = base_colors(false);
+                let mix = f32::from(strength) / 100.0;
+                body = values.clip(false).body(normal_body).lerp_to_gamma(body, mix);
+            }
+            let fixed_polarity = light_inversion || (selected && (!clip.muted || strength < 100 || wave_tint > 0.0));
+            wave = if light_inversion || clip.muted {
+                colors.preset_wave(wave)
+            } else if fixed_polarity || wave_tint > 0.0 {
+                colors.raw_wave(wave, color)
+            } else {
+                colors.wave(wave, color, body, backdrop)
+            };
+            if wave_tint > 0.0 {
+                let mix = if clip.muted { wave_tint * 0.35 } else { wave_tint };
+                wave = wave.lerp_to_gamma(crate::theme::rgb(color), mix);
+            }
+            if fixed_polarity {
+                (body, wave) = crate::waveform_appearance::clip_with_wave_polarity(body, wave, backdrop, light_inversion && selected);
+            } else if wave_tint > 0.0 {
+                wave = crate::waveform_appearance::ensure_contrast(wave, crate::theme::composite(body, backdrop));
+            }
+            (body, wave, if !greyed && appearance.is_some() { colors.border() } else { outline })
+        } else {
+            (body, wave, outline)
+        }
     };
     // The body is the whole clip: the name is a small pill drawn over it (see `draw_clip_pills`).
     let body_r = r;
@@ -582,14 +682,14 @@ pub(super) fn draw_clip(cl: &ClipLane<'_>, clip: &Clip, cut: ClipCut, dim: bool)
         ClipContent::Midi { sequence } => sequence.notes.iter(),
         _ => [].iter(),
     });
-    let (body, wave) = paint(selected);
+    let (body, wave, border) = paint(selected);
     let mut g =
         ClipGeom { r, body_r, vis, x0, x1, body, wave, selected, dim, fade_in, fade_out, prev, cut, pitches, covered: None, covered_body: body };
     // A clip the selection covers only in part is drawn in up to three side-by-side parts, the
     // covered one in the selected colours, so every point of it is painted once: it looks the
-    // same as a clip the selection covers whole, transparency included. Muted and dimmed clips keep
-    // their grey look; the selection's edge marks them.
-    let part = range.filter(|sel| !selected && !greyed && sel.overlaps(&clip.range())).map(|sel| {
+    // same as a clip the selection covers whole, transparency included.
+    let show_selection = !greyed || (clip.muted && paint_appearance.is_some() && (light_inversion || adjustments.selection_strength < 100));
+    let part = range.filter(|sel| !selected && show_selection && sel.overlaps(&clip.range())).map(|sel| {
         // Both neighbours clip at the same physical pixel, so they meet with no seam or overlap.
         let ppp = painter.ctx().pixels_per_point();
         let snap = |x: f32| (x * ppp).round() / ppp;
@@ -600,9 +700,17 @@ pub(super) fn draw_clip(cl: &ClipLane<'_>, clip: &Clip, cut: ClipCut, dim: bool)
             g.covered_body = paint(true).0;
             Some((a, b))
         }
-        _ if selected && !greyed => Some((x0, x1)),
+        _ if selected && show_selection => Some((x0, x1)),
         _ => None,
     };
+    let mut mask = appearance.filter(|values| values.hide_grid_over_waveform()).and_then(|values| {
+        let shown = r.intersect(painter.clip_rect());
+        (!grid_positions.is_empty() && shown.is_positive()).then(|| {
+            let half_width = values.grid_mask_half_width(painter.pixels_per_point());
+            GridMask::new(grid_positions, shown, half_width)
+        })
+    });
+    let style = audio.then(|| options.render_style()).flatten();
     match part {
         Some((a, b)) if b > a => {
             for (from, to, covered) in [(x0, a, false), (a, b, true), (b, x1, false)] {
@@ -611,21 +719,25 @@ pub(super) fn draw_clip(cl: &ClipLane<'_>, clip: &Clip, cut: ClipCut, dim: bool)
                 }
                 let seg = Rect::from_x_y_ranges(from..=to, r.y_range());
                 let clipped = painter.with_clip_rect(painter.clip_rect().intersect(seg));
-                let (body, wave) = paint(covered);
-                draw_clip_body(&clipped, r, cut, body);
+                let (body, wave, border) = paint(covered);
+                draw_clip_body(&clipped, r, cut, body, border);
                 let cl = ClipLane { painter: &clipped, ..*cl };
-                draw_clip_content(&cl, clip, &ClipGeom { vis: vis.intersect(seg), body, wave, selected: covered, ..g });
+                draw_clip_content(&cl, clip, &ClipGeom { vis: vis.intersect(seg), body, wave, selected: covered, ..g }, style, mask.as_mut());
             }
         }
         _ => {
-            draw_clip_body(painter, r, cut, body);
-            draw_clip_content(cl, clip, &g);
+            draw_clip_body(painter, r, cut, body, border);
+            draw_clip_content(cl, clip, &g, style, mask.as_mut());
         }
     }
-    draw_crossfade_tail(cl, &g);
+    draw_crossfade_tail(cl, &g, style, mask.as_mut());
+    if let Some(mask) = &mut mask {
+        mask.finish();
+    }
     draw_gain_line(cl, clip, &g);
     draw_fades(cl, clip, &g);
-    draw_clip_overlays(cl, clip, &g);
+    draw_clip_overlays(cl, clip, &g, border);
+    GridCoverage { rect: r, mask }
 }
 
 /// How opaque a clip body is with Clip Transparency on.
@@ -633,13 +745,12 @@ pub(super) const CLIP_TRANSPARENCY: f32 = 0.55;
 
 /// The clip's filled body and outline. With a cut on the right, the single line between the two
 /// clips is drawn by the next one.
-fn draw_clip_body(painter: &egui::Painter, r: Rect, cut: ClipCut, body: Color32) {
+fn draw_clip_body(painter: &egui::Painter, r: Rect, cut: ClipCut, body: Color32, outline: Stroke) {
     let corners = cut.corners();
-    let outline = Stroke::new(1.0, CLIP_OUTLINE);
     if cut.right {
         // Stroke past our right edge and clip it away.
         painter.rect_filled(r, corners, body);
-        let past = Rect::from_min_max(r.min, pos2(r.max.x + 2.0, r.max.y));
+        let past = Rect::from_min_max(r.min, pos2(r.max.x + outline.width + 1.0, r.max.y));
         painter.with_clip_rect(painter.clip_rect().intersect(r)).rect_stroke(past, corners, outline, StrokeKind::Inside);
     } else {
         painter.rect(r, corners, body, outline, StrokeKind::Inside);
@@ -647,9 +758,9 @@ fn draw_clip_body(painter: &egui::Painter, r: Rect, cut: ClipCut, body: Color32)
 }
 
 /// The clip body: waveform, MIDI notes or the offline notice.
-fn draw_clip_content(cl: &ClipLane<'_>, clip: &Clip, g: &ClipGeom<'_>) {
+fn draw_clip_content(cl: &ClipLane<'_>, clip: &Clip, g: &ClipGeom<'_>, style: Option<WaveformStyle>, mask: Option<&mut GridMask>) {
     let ClipLane { painter, s, track, tl, .. } = *cl;
-    let ClipGeom { body_r, vis, body, wave, selected, fade_in, fade_out, .. } = *g;
+    let ClipGeom { body_r, vis, body, wave, fade_in, fade_out, .. } = *g;
     match &clip.content {
         _ if track.view == "blocks" => {}
         ClipContent::Audio { source, .. } => {
@@ -663,13 +774,13 @@ fn draw_clip_content(cl: &ClipLane<'_>, clip: &Clip, g: &ClipGeom<'_>) {
                         preview = Clip { fade_in, fade_out, ..clip.clone() };
                         &preview
                     };
-                    crate::waveform::draw(
-                        crate::waveform::Canvas { painter: &painter.with_clip_rect(vis), s, tl },
+                    waveform::draw_with_paint(
+                        waveform::Canvas { painter: &painter.with_clip_rect(vis), s, tl },
                         shown,
                         audio,
                         track.channels(),
                         body_r,
-                        wave,
+                        WavePaint { color: wave, style, mask },
                     );
                     let n = track.channels().min(crate::waveform::lanes(audio)).max(1);
                     for k in 1..n {
@@ -691,7 +802,7 @@ fn draw_clip_content(cl: &ClipLane<'_>, clip: &Clip, g: &ClipGeom<'_>) {
         ClipContent::Video { .. } => {} // thumbnails: video_track::draw_lane
         ClipContent::Midi { sequence } => {
             let canvas = crate::waveform::Canvas { painter: &painter.with_clip_rect(vis), s, tl };
-            draw_midi_notes(canvas, body_r, clip.range(), &[&sequence.notes], g.pitches, wave, selected);
+            draw_midi_notes(canvas, body_r, clip.range(), &[&sequence.notes], g.pitches, wave);
         }
     }
 }
@@ -706,7 +817,6 @@ fn draw_midi_notes(
     notes: &[&[soundcraft_midi::Note]],
     (lo, hi): (u8, u8),
     wave: Color32,
-    selected: bool,
 ) {
     let crate::waveform::Canvas { painter: p, s, tl } = canvas;
     let vis = p.clip_rect();
@@ -730,22 +840,13 @@ fn draw_midi_notes(
         }
         let y = body_r.max.y - 3.0 - (f32::from(n.pitch.saturating_sub(lo)) / range) * (body_r.height() - 6.0);
         let nh = ((body_r.height() - 6.0) / range).clamp(1.5, 6.0);
-        let vcol = if crate::theme::is_light() {
-            Color32::from_rgb(20, 20 + n.velocity, 40)
-        } else {
-            wave.gamma_multiply(0.5 + f32::from(n.velocity) / 254.0)
-        };
-        p.rect_filled(
-            Rect::from_min_max(pos2(nx0, y - nh * 0.5), pos2(nx1, y + nh * 0.5)),
-            1.0,
-            if selected { Color32::from_rgb(16, 16, 16) } else { vcol },
-        );
+        p.rect_filled(Rect::from_min_max(pos2(nx0, y - nh * 0.5), pos2(nx1, y + nh * 0.5)), 1.0, wave);
     }
 }
 
 /// The waveform of the clip this one crossfades with, drawn over the overlap.
-fn draw_crossfade_tail(cl: &ClipLane<'_>, g: &ClipGeom<'_>) {
-    let ClipLane { painter, s, track, tl, .. } = *cl;
+fn draw_crossfade_tail(cl: &ClipLane<'_>, g: &ClipGeom<'_>, style: Option<WaveformStyle>, mut mask: Option<&mut GridMask>) {
+    let ClipLane { app, painter, s, track, tl, backdrop, .. } = *cl;
     let ClipGeom { body_r, vis, x0, x1, dim, prev, .. } = *g;
     if s.edit.flag("waveform.overlapped_crossfades")
         && track.view != "blocks"
@@ -754,15 +855,28 @@ fn draw_crossfade_tail(cl: &ClipLane<'_>, g: &ClipGeom<'_>) {
         && let Some(audio) = s.pool.get(*source)
     {
         let xf = Rect::from_min_max(pos2(x0, body_r.min.y), pos2(x_of(s, tl, prev.end()).min(x1), body_r.max.y)).intersect(vis);
+        let light_inversion =
+            app.ui.waveform_appearance.appearance().is_some() && app.ui.theme_adjustments.light_clip_inversion && crate::theme::is_light() && !dim;
+        let clip_color = prev.color.unwrap_or(track.color);
         let tail = |selected: bool| {
-            if prev.muted || dim { Color32::from_rgb(70, 70, 70) } else { crate::theme::crossfade_tail(prev.color.unwrap_or(track.color), selected) }
+            if light_inversion {
+                let (_, _, tint) = crate::theme::clip_colors_in_mode(clip_color, false, !selected);
+                let ink = if prev.muted { tint.lerp_to_gamma(Color32::from_gray(70), 0.35) } else { tint };
+                let body = if selected { g.covered_body } else { g.body };
+                crate::waveform_appearance::wave_with_polarity(ink, crate::theme::composite(body, backdrop), selected)
+            } else if prev.muted || dim {
+                Color32::from_gray(70)
+            } else {
+                crate::theme::crossfade_tail(clip_color, selected)
+            }
         };
         // The tail takes the colours of the part of this clip it lies over.
         for (from, to, selected) in g.spans() {
             let part = Rect::from_x_y_ranges(from.max(xf.min.x)..=to.min(xf.max.x), xf.y_range());
             if part.width() > 0.0 {
                 let canvas = crate::waveform::Canvas { painter: &painter.with_clip_rect(painter.clip_rect().intersect(part)), s, tl };
-                crate::waveform::draw(canvas, prev, audio, track.channels(), body_r, tail(selected));
+                let color = tail(selected);
+                waveform::draw_with_paint(canvas, prev, audio, track.channels(), body_r, WavePaint { color, style, mask: mask.as_deref_mut() });
             }
         }
     }
@@ -905,7 +1019,7 @@ fn draw_fades(cl: &ClipLane<'_>, clip: &Clip, g: &ClipGeom<'_>) {
 }
 
 /// Optional clip overlays (View › Clip).
-fn draw_clip_overlays(cl: &ClipLane<'_>, clip: &Clip, g: &ClipGeom<'_>) {
+fn draw_clip_overlays(cl: &ClipLane<'_>, clip: &Clip, g: &ClipGeom<'_>, border: Stroke) {
     let ClipLane { painter, s, clips, sorted, tl, lane, on_top, .. } = *cl;
     let ClipGeom { r, cut, dim, .. } = *g;
     // Optional clip overlays (View › Clip).
@@ -959,9 +1073,9 @@ fn draw_clip_overlays(cl: &ClipLane<'_>, clip: &Clip, g: &ClipGeom<'_>) {
     if !clip.is_video() {
         draw_clip_labels(painter, s, tl, lane, clip);
     }
-    if cut.left {
+    if cut.left && !border.is_empty() {
         // The cut's one line, on top of the waveform so it runs the full height.
-        painter.rect_filled(Rect::from_min_size(r.min, vec2(1.0, r.height())), 0.0, CLIP_OUTLINE);
+        painter.rect_filled(Rect::from_min_size(r.min, vec2(border.width.min(r.width()), r.height())), 0.0, border.color);
     }
 }
 

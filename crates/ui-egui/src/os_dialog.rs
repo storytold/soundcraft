@@ -90,6 +90,8 @@ pub(crate) fn show(ctx: &Context, window: egui::Window<'_>, title: &str, modal: 
         return false;
     }
     let viewport = ViewportId::from_hash_of(("soundcraft.dialog", title));
+    let appearance = title == "Appearance";
+    let pinned = appearance && ctx.data(|d| d.get_temp::<bool>(Id::unique("appearance-pinned")).unwrap_or(false));
     let title = crate::localization::text(title);
     if modal {
         note_modal(ctx, viewport);
@@ -119,8 +121,8 @@ pub(crate) fn show(ctx: &Context, window: egui::Window<'_>, title: &str, modal: 
     // (`WindowLevel::standing`): a press on a blocked window leaves it in front, not raised again after. With the app
     // away it is an ordinary window, behind the other app's.
     let active = ctx.input(|input| input.raw.viewports.values().any(|info| info.focused == Some(true)));
-    if modal {
-        builder = builder.with_window_level(if active { egui::WindowLevel::AlwaysOnTop } else { egui::WindowLevel::Normal });
+    if modal || appearance {
+        builder = builder.with_window_level(if active && (modal || pinned) { egui::WindowLevel::AlwaysOnTop } else { egui::WindowLevel::Normal });
     }
     if let Size::Free(_, min) = size {
         builder = builder.with_min_inner_size(min);

@@ -24,7 +24,7 @@ pub(crate) fn instrument_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, r:
     let color = if enabled { t.text } else { t.text_dim };
     match shown {
         Some(name) => used_slot(ui.painter(), r, faces, Mark::Dot, name, color, None),
-        None => empty_slot(ui.painter(), r, enabled && resp.hovered(), Mark::Dot),
+        None => empty_slot(ui.painter(), r, enabled && resp.hovered(), Mark::Dot, None),
     }
     if !enabled {
         egui::Popup::close_id(ui.ctx(), egui::Popup::default_response_id(&resp));
@@ -123,6 +123,17 @@ pub(super) fn dimmed(c: Color32, to: Color32, enabled: bool) -> Color32 {
     if enabled { c } else { c.lerp_to_gamma(to, 0.55) }
 }
 
+/// Adjust the drawn face of an active slot and keep its label readable against the new gradient.
+pub(super) fn brighten_active_slot(faces: [Color32; 2], ink: Color32, brightness: i8) -> ([Color32; 2], Color32) {
+    if brightness == 0 {
+        return (faces, ink);
+    }
+    let faces = faces.map(|fill| crate::look::shade_surface(fill, brightness));
+    let background = faces[0].lerp_to_gamma(faces[1], 0.5);
+    let ink = crate::waveform_appearance::ensure_contrast(ink, background);
+    (faces, ink)
+}
+
 /// The width of a slot's mark, left of its groove: an insert's dot is a button of its own there.
 const DOT_WIDTH: f32 = 10.5;
 
@@ -157,10 +168,19 @@ fn draw_mark(p: &egui::Painter, r: Rect, mark: Mark, color: Color32) {
     }
 }
 
-pub(super) fn empty_slot(p: &egui::Painter, r: Rect, hovered: bool, mark: Mark) {
+pub(crate) fn empty_slot_fill(base: Color32, background: Option<Color32>) -> Color32 {
+    background.map_or(base, |background| base.lerp_to_gamma(background, 0.65))
+}
+
+pub(super) fn empty_slot(p: &egui::Painter, r: Rect, hovered: bool, mark: Mark, background: Option<Color32>) {
     let t = Tokens::current();
-    p.rect_filled(r, 2.0, if hovered { shade(t.slot_empty, 0.06) } else { t.slot_empty });
-    let color = if matches!(mark, Mark::Send { letter: Some(_), .. }) { t.slot_mark.lerp_to_gamma(t.text, 0.55) } else { t.slot_mark };
+    let fill = empty_slot_fill(t.slot_empty, background);
+    let fill = if hovered { shade(fill, 0.06) } else { fill };
+    p.rect_filled(r, 2.0, fill);
+    let mut color = if matches!(mark, Mark::Send { letter: Some(_), .. }) { t.slot_mark.lerp_to_gamma(t.text, 0.55) } else { t.slot_mark };
+    if background.is_some() {
+        color = crate::waveform_appearance::ensure_contrast(color, fill);
+    }
     draw_mark(p, r, mark, color);
 }
 
@@ -207,7 +227,7 @@ pub(super) fn level_icon(r: Rect) -> Rect {
 /// that window when it shows this slot; Shift-click keeps an extra window. With the keys in
 /// [modifiers::BYPASS] a click, a drag or Enter bypasses plugins instead. A plain click on its dot or
 /// a right-click opens the plugin list.
-pub(crate) fn insert_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, slot: usize, r: Rect) {
+pub(crate) fn insert_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, slot: usize, r: Rect, background: Option<Color32>) {
     let t = Tokens::current();
     let id = track.id;
     let ins = track.mixer.inserts.get(slot).cloned().flatten();
@@ -224,10 +244,15 @@ pub(crate) fn insert_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, slot: 
         w
     });
     match &ins {
-        None => empty_slot(ui.painter(), r, enabled && resp.hovered(), Mark::Dot),
+        None => empty_slot(ui.painter(), r, enabled && resp.hovered(), Mark::Dot, background),
         Some(i) => {
             let faces = if i.bypass { t.slot_bypassed } else { t.slot_face }.map(|f| dimmed(f, t.slot_empty, enabled));
             let color = if enabled { t.text } else { t.text_dim };
+            let (faces, color) = if enabled && i.active && !i.bypass {
+                brighten_active_slot(faces, color, app.ui.theme_adjustments.surfaces().active_slots)
+            } else {
+                (faces, color)
+            };
             slot_face(ui.painter(), r, faces, Mark::Dot, (name, !i.active), color, None);
         }
     }

@@ -74,6 +74,7 @@ pub(crate) struct ListPlace<'a> {
     pub cell: &'a dyn Fn(isize, isize) -> Rect,
     /// Where the position bar goes when the chain is longer than the view.
     pub bar: Rect,
+    pub background: Option<egui::Color32>,
 }
 
 impl ListPlace<'_> {
@@ -244,7 +245,7 @@ pub(crate) fn insert_list(app: &mut SoundApp, ui: &mut Ui, track: &Track, place:
         let in_view = (0..per * place.cols as isize).contains(&at);
         // Empty but finite: a menu opened from a hidden slot is placed by this.
         ui.set_clip_rect(if in_view { clip } else { Rect::from_min_max(clip.min, clip.min - vec2(1.0, 1.0)) });
-        insert_slot(app, &mut ui, track, slot, cell(at));
+        insert_slot(app, &mut ui, track, slot, cell(at), place.background);
         let ids = [("ins", track.id.0, slot), ("ins-dot", track.id.0, slot)].map(|id| ui.scope_id().with(id));
         if let Some(id) = ui.memory(|m| m.focused()).filter(|id| ids.contains(id)) {
             focus = Some((id, slot));
@@ -303,7 +304,7 @@ mod tests {
     use super::*;
 
     fn place(cols: usize, per: usize) -> ListPlace<'static> {
-        ListPlace { area: Rect::NOTHING, cols, per, cell: &|_, _| Rect::NOTHING, bar: Rect::NOTHING }
+        ListPlace { area: Rect::NOTHING, cols, per, cell: &|_, _| Rect::NOTHING, bar: Rect::NOTHING, background: None }
     }
 
     /// The list scrolls only once the chain no longer leaves an empty slot in view, and then ends one empty slot past it.

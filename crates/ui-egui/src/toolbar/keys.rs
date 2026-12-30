@@ -149,10 +149,18 @@ pub(super) fn show_unpainted(ui: &mut Ui, button: IconButton<'_>, hit: Rect) -> 
 
 /// The green key of a readout, showing its name in `size` points at `r`. `button` is its craft-ui button, which takes the
 /// presses in `hit`.
-pub(crate) fn readout_key(ui: &mut Ui, button: IconButton<'_>, hit: Rect, r: Rect, name: &str, size: f32, on: bool) -> ButtonOutput {
+pub(crate) fn readout_key(
+    ui: &mut Ui,
+    button: IconButton<'_>,
+    hit: Rect,
+    r: Rect,
+    name: &str,
+    size: f32,
+    (on, palette): (bool, crate::look::DisplayPalette),
+) -> ButtonOutput {
     let resp = show_unpainted(ui, button.selected(on), hit);
     let t = Tokens::current();
-    let (fill, ink) = if on { (t.mode_on, t.mode_on_text) } else { (t.counter_off, t.mode_off_text) };
+    let (ink, fill) = if on { palette.pair(t.mode_on_text, t.mode_on) } else { palette.pair(t.mode_off_text, t.counter_off) };
     solid_face(ui.painter(), r, &resp, fill);
     ui.painter().text(r.center(), Align2::CENTER_CENTER, name, bold(size), ink);
     show_focus(ui.painter(), r, &resp);
