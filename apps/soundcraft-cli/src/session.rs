@@ -1,4 +1,5 @@
 use super::args::{CmdSpec, EngineArgs, RunArgs, ScriptArgs, TimeArg};
+use super::devices::Devices;
 use super::error::{CliError, unicode};
 use super::output::print_json;
 use serde_json::{Value, json};
@@ -6,9 +7,13 @@ use soundcraft_engine::{Engine, EngineError};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-/// Runs one command. A command only the open window can carry out (`window.plugin` or
-/// `transport.record`, say) says it needs the window, rather than that it is unknown or `{}`.
-fn execute(e: &mut Engine, id: &str, params: &Value) -> Result<Value, EngineError> {
+/// Runs one command. Those that play, record or list devices go to `devices`. One only the open
+/// window can carry out (`window.plugin`, say) says it needs the window, rather than that it is
+/// unknown or `{}`.
+fn execute(e: &mut Engine, devices: &mut Devices, id: &str, params: &Value) -> Result<Value, EngineError> {
+    if let Some(done) = devices.execute(e, id, params) {
+        return done;
+    }
     if soundcraft_engine::cmd::needs_window(id) {
         return Err(EngineError::Disabled(
             id.to_owned(),
@@ -145,9 +150,10 @@ pub(crate) fn run_cmds(args: &RunArgs, settings: Option<&Path>, out: &mut dyn Wr
 }
 
 fn each_cmd(e: &mut Engine, args: &RunArgs, out: &mut dyn Write, err: &mut dyn Write) -> Result<(), CliError> {
+    let mut devices = super::devices::new();
     for CmdSpec { id, params } in &args.cmd {
         let before = e.messages_total();
-        let result = execute(e, id, params);
+        let result = execute(e, &mut devices, id, params);
         warn_messages(e, before, err);
         match result {
             Ok(v) => outln!(out, "{id}: {v}"),
@@ -172,6 +178,7 @@ pub(crate) fn script(args: &ScriptArgs, settings: Option<&Path>, out: &mut dyn W
 /// Whether a line failed that `--keep-going` went past.
 fn each_line(e: &mut Engine, args: &ScriptArgs, text: &str, out: &mut dyn Write, err: &mut dyn Write) -> Result<bool, CliError> {
     let path = &args.file;
+    let mut devices = super::devices::new();
     let keep = args.keep_going;
     let mut failed = false;
     for (n, line) in text.lines().enumerate() {
@@ -182,7 +189,7 @@ fn each_line(e: &mut Engine, args: &ScriptArgs, text: &str, out: &mut dyn Write,
         let (id, p) = line.split_once(char::is_whitespace).unwrap_or((line, "{}"));
         let params = serde_json::from_str::<Value>(p.trim()).map_err(|source| CliError::ScriptJson { path: path.clone(), line: n + 1, source })?;
         let before = e.messages_total();
-        let result = execute(e, id, &params);
+        let result = execute(e, &mut devices, id, &params);
         warn_messages(e, before, err);
         match result {
             Ok(v) => outln!(out, "{id}: {v}"),

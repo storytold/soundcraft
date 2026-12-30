@@ -54,12 +54,29 @@ Synth to other tracks. The WAV contains the resulting session mix. With neither 
 release or effects to decay, add `--start 0 --end 12.5`, replacing `12.5` with an end time in seconds
 that extends far enough past the last note.
 
+## Play and record MIDI without the window
+
+`setup.midi_input_devices` lists the MIDI devices of this computer. `transport.record` records them
+onto the record-enabled MIDI and instrument tracks, and `transport.play` plays the session through the
+default audio output. Nobody can press Stop here, so both need `seconds`: how long to run.
+
+```sh
+soundcraft-cli run --cmd setup.midi_input_devices
+soundcraft-cli run --cmd 'track.new={"name":"Keys","kind":"instrument","format":"stereo"}' \
+  --cmd 'mix.record_arm={"value":true}' --cmd 'transport.record={"seconds":30}' --save take.scraft
+soundcraft-cli run --in take.scraft --cmd 'transport.play={"seconds":30}'
+```
+
+The [MIDI input guide](midi-input.md#5-without-the-window) has the details. Recording audio needs the
+open window. On Linux this uses the ALSA library; a `soundcraft-cli` built with
+`--no-default-features` does without it, and without these commands.
+
 ## Commands that need the open window
 
-There is no audio device here, so nothing can play or record. The commands that start playback or
-recording (`transport.play`, `transport.record`, `edit.play_timeline` and so on) fail and say they need
-the open window, as `window.plugin` does. `soundcraft-cli app` sends them to a running app. To render
-a session without the window, use `--bounce`.
+The other commands that start playback or recording (`edit.play_timeline`, `transport.toggle` and so
+on) fail and say they need the open window, as `window.plugin` does, and so do `transport.play` and
+`transport.record` without `seconds`. `soundcraft-cli app` sends them to a running app. To render a
+session without the window, use `--bounce`.
 
 ## Output and exit codes
 

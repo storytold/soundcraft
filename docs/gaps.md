@@ -135,8 +135,10 @@ When you close a gap, delete its entry (or shrink it) in the same PR, and bump t
   measured. See [MIDI input verification](midi-input.md#midi-input-verification). Current hardware checks and
   Windows record-and-playback verification are still needed.
 - **Done (2026-11-25):** in the app, `setup.midi_input_devices` switches the devices themselves, as
-  the Playback Engine's switches do, and replies with each device's state (#1753). Headless, it
-  still only stores the names in the session and replies `applied: false`.
+  the Playback Engine's switches do, and replies with each device's state (#1753).
+- **Done (2026-12-25):** without the window, `soundcraft-cli` and headless MCP list and switch the
+  devices with the same command, and play and record MIDI for a given time (`transport.play` and
+  `transport.record` with `seconds`, `crates/playback/src/headless.rs`).
 - **Missing:** MIDI output (external synths, MIDI tracks without an instrument), MIDI clock/MTC
   out, loop and merge recording (a MIDI take replaces what it covers; a loop pass piles every
   pass into one clip), audition from the MIDI editor (`midi_editor.rs:288`), MIDI

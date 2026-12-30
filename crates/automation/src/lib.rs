@@ -39,9 +39,19 @@ pub trait Backend {
     fn describe(&self) -> String;
 }
 
+/// Runs the commands that need the machine's audio and MIDI devices for a [`Headless`] engine.
+pub trait DeviceCommands {
+    /// `None` for a command that needs no devices.
+    fn execute(&mut self, e: &mut Engine, id: &str, p: &Value) -> Option<Result<Value, String>>;
+
+    /// The session is over, as its client is gone: the last chance to keep what `e` holds.
+    fn session_ends(&mut self, _e: &Engine) {}
+}
+
 /// An in-process engine (no UI).
 pub struct Headless {
     pub engine: Engine,
+    devices: Option<Box<dyn DeviceCommands>>,
     roots: Option<Arc<AutomationRoots>>,
     /// Plain `soundcraft-cli mcp` went headless: a method that needs the window says there is none
     /// here rather than how to start one by hand.
@@ -59,7 +69,14 @@ with it, the ArtCraft Launcher's Settings › AI agents switch), then restart th
 
 impl Headless {
     pub fn new(engine: Engine) -> Self {
-        Headless { engine, roots: None, no_window: false }
+        Headless { engine, devices: None, roots: None, no_window: false }
+    }
+
+    /// Give the session the machine's audio and MIDI devices. Without them the commands that play
+    /// or record say they need the window.
+    pub fn with_devices(mut self, devices: Box<dyn DeviceCommands>) -> Self {
+        self.devices = Some(devices);
+        self
     }
 
     /// Plain `mcp`'s headless session: the window's methods say this session has none.
@@ -79,6 +96,10 @@ impl Headless {
         match method {
             "engine.execute" | "command" => {
                 let id = params.get("command").or_else(|| params.get("id")).and_then(Value::as_str).ok_or("`command` required")?;
+                let none = json!({});
+                if let Some(done) = self.devices.as_mut().and_then(|d| d.execute(&mut self.engine, id, params.get("params").unwrap_or(&none))) {
+                    return done;
+                }
                 if soundcraft_engine::cmd::needs_window(id) {
                     return Err(format!("`{id}` {}", if self.no_window { NO_WINDOW } else { NEEDS_APP }));
                 }
@@ -97,6 +118,14 @@ impl Headless {
             agents::FOLDERS_METHOD => Ok(agents::folders_answer(self.roots.as_deref())),
             m if m.starts_with("ui.") => Err(format!("`{m}` {}", if self.no_window { NO_WINDOW } else { NEEDS_APP })),
             other => Err(format!("unknown method `{other}`")),
+        }
+    }
+}
+
+impl Drop for Headless {
+    fn drop(&mut self) {
+        if let Some(devices) = &mut self.devices {
+            devices.session_ends(&self.engine);
         }
     }
 }
@@ -570,6 +599,22 @@ mod tests {
         // A typo is not a window command: it stays an unknown command.
         let e = h.call("engine.execute", json!({"command": "window.plguin"})).unwrap_err();
         assert!(e.contains("unknown command"), "{e}");
+    }
+
+    /// The devices answer before a command is said to need the window; what they leave goes on as before.
+    #[test]
+    fn a_session_with_devices_runs_their_commands() {
+        struct Recorder;
+        impl DeviceCommands for Recorder {
+            fn execute(&mut self, _: &mut Engine, id: &str, p: &Value) -> Option<Result<Value, String>> {
+                (id == "transport.record").then(|| Ok(p.clone()))
+            }
+        }
+        let mut h = Headless::new(Engine::default()).with_devices(Box::new(Recorder));
+        let mut run = |id: &str| h.call("engine.execute", json!({"command": id, "params": {"seconds": 2}}));
+        assert_eq!(run("transport.record"), Ok(json!({"seconds": 2})));
+        assert!(run("transport.toggle").unwrap_err().contains("needs the open SoundCraft window"));
+        assert!(run("engine.commands").is_ok());
     }
 
     #[test]
