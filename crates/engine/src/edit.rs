@@ -2464,6 +2464,8 @@ pub(crate) fn paste_curve(
 
 /// The copied breakpoints of `lane` for a Shuffle paste at `at`, which made `room`: those of a MIDI clip in `copied` stay
 /// with its notes, which are in the same place of `pasted` now, and on a track in bars and beats all others keep their beat.
+/// On a track in samples the rest behind the last clip stays behind it, and a rest between two clips keeps its place, but
+/// for the part that a longer clip covers now.
 pub(crate) fn shuffled_points(
     s: &Session,
     track: TrackId,
@@ -2487,7 +2489,25 @@ pub(crate) fn shuffled_points(
         fitted(&lane.points, 0, Range::new(0, room))
     } else {
         let clips: Vec<_> = copied.iter().zip(pasted).filter(|(c, _)| midi(c)).collect();
-        let mut out: Vec<_> = lane.points.iter().filter(|p| !clips.iter().any(|(was, _)| was.range().contains(p.at))).copied().collect();
+        let end = |clips: &[Clip]| clips.iter().map(Clip::end).max().unwrap_or(0);
+        let (was_end, now_end) = (end(copied), end(pasted));
+        let covered = |at| clips.iter().any(|(_, now)| now.range().contains(at));
+        let mut out = Vec::new();
+        for p in lane.points.iter().filter(|p| !clips.iter().any(|(was, _)| was.range().contains(p.at))) {
+            if p.at >= was_end {
+                out.push(AutomationPoint { at: p.at - was_end + now_end, value: p.value });
+            } else if !covered(p.at) {
+                out.push(*p);
+            }
+        }
+        // What is left of a rest starts at the level it had there.
+        for (was, now) in &clips {
+            let at = now.end();
+            let gone = |p: &AutomationPoint| (was.end()..at).contains(&p.at);
+            if at < was_end && !covered(at) && lane.points.iter().any(gone) && !out.iter().any(|p| p.at == at) {
+                out.push(AutomationPoint { at, value: lane.value_at(at, 0.0) });
+            }
+        }
         for (was, now) in clips {
             let inside = lane.points.iter().filter(|p| was.range().contains(p.at));
             let inside: Vec<_> = inside.map(|p| AutomationPoint { at: p.at - was.start, value: p.value }).collect();
