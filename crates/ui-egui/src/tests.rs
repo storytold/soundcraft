@@ -246,6 +246,40 @@ fn a_new_selection_after_pause_is_where_play_starts() {
 }
 
 #[test]
+fn locating_after_pause_plays_the_pre_roll() {
+    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    app.run("options.pre_roll", json!({"length": 48_000})).unwrap();
+    if !app.engine.session().edit.pre_post_roll {
+        app.run("options.pre_post_roll", json!({})).unwrap();
+    }
+    app.run("transport.play", json!({"from": 48_000})).unwrap();
+    app.handle_transport(0.5);
+    app.run("transport.toggle", json!({})).unwrap();
+    app.handle_transport(0.0);
+    assert!(app.engine.is_paused());
+    app.run("transport.locate", json!({"at": 480_000})).unwrap();
+    app.handle_transport(0.0);
+    assert!(!app.engine.is_paused(), "a locate onto the selection start ends the pause");
+    app.run("transport.toggle", json!({})).unwrap();
+    app.handle_transport(0.0);
+    assert!(app.is_playing());
+    assert!(app.position() < 480_000, "play starts before the located point, with the pre-roll");
+    // Inside a range that stays selected, the pause goes on from the new place.
+    app.run("transport.toggle", json!({})).unwrap();
+    app.handle_transport(0.0);
+    app.run("edit.select", json!({"start": 96_000, "end": 960_000})).unwrap();
+    app.run("transport.play", json!({})).unwrap();
+    app.handle_transport(0.25);
+    app.run("transport.toggle", json!({})).unwrap();
+    app.handle_transport(0.0);
+    assert!(app.engine.is_paused());
+    app.run("transport.locate", json!({"at": 480_000})).unwrap();
+    app.handle_transport(0.0);
+    assert!(app.engine.is_paused());
+    assert_eq!(app.position(), 480_000);
+}
+
+#[test]
 fn pause_follows_the_stop_options_for_the_insertion() {
     let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
     app.run("options.insertion_follows_playback", json!({"value": true})).unwrap();

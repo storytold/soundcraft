@@ -411,7 +411,7 @@ fn recall_marker(e: &mut Engine, p: &Value) -> Result<Value> {
 }
 
 fn step_marker(e: &mut Engine, dir: i64) -> Result<Value> {
-    let cur = e.session().edit.selection.start;
+    let cur = e.transport_position();
     let s = e.session();
     let target = if dir > 0 {
         s.markers.iter().map(|m| m.start).filter(|t| *t > cur).min()

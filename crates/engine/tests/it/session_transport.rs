@@ -56,6 +56,23 @@ fn add_marker_uses_the_paused_playhead() {
 }
 
 #[test]
+fn next_and_previous_marker_step_from_the_paused_playhead() {
+    let mut engine = paused_at(1_440_000);
+    for at in [480_000, 2_400_000] {
+        engine.execute("markers.add", &json!({"name": "M", "at": at})).unwrap();
+    }
+    assert_eq!(engine.session().edit.selection.start, 0);
+    engine.execute("markers.next", &json!({})).unwrap();
+    assert_eq!(engine.transport_requests, vec![TransportRequest::Locate(2_400_000)]);
+    let mut engine = paused_at(1_440_000);
+    for at in [480_000, 2_400_000] {
+        engine.execute("markers.add", &json!({"name": "M", "at": at})).unwrap();
+    }
+    engine.execute("markers.previous", &json!({})).unwrap();
+    assert_eq!(engine.transport_requests, vec![TransportRequest::Locate(480_000)]);
+}
+
+#[test]
 fn a_pause_ends_when_the_selection_changes() {
     let mut engine = paused_at(1_440_000);
     assert!(engine.is_paused());

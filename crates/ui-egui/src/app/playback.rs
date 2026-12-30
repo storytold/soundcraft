@@ -539,9 +539,17 @@ impl SoundApp {
                         self.last_write_at = i64::MIN;
                     }
                     self.engine.transport.position = at;
-                    // A locate moves the selection with it: a pause goes on from the new place.
+                    // A locate moves the selection with it. When it landed on the selection start,
+                    // the pause ends: Play starts there in the normal way, with pre-roll and loop.
+                    // Inside a range that stayed selected, the pause goes on from the new place.
                     if self.engine.transport.paused {
-                        self.engine.transport.paused_selection = Some(self.engine.session().edit.selection);
+                        let sel = self.engine.session().edit.selection;
+                        if sel.start == at {
+                            self.engine.transport.paused = false;
+                            self.engine.transport.paused_selection = None;
+                        } else {
+                            self.engine.transport.paused_selection = Some(sel);
+                        }
                     }
                 }
                 TransportRequest::PlaySelection => {
