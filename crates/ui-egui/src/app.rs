@@ -31,7 +31,8 @@ pub(crate) use plugins::{editor_changes, editor_states_due, failed_plugin_status
 
 impl SoundApp {
     /// Whether fonts installed from the system are used besides the bundled ones (on by default).
-    /// Takes effect only before the first frame installs the fonts.
+    /// Set it before the first frame installs the fonts: after that a change waits for a language switch, which installs
+    /// them again.
     pub fn set_system_fonts(&mut self, on: bool) {
         self.system_fonts = on;
     }
@@ -438,17 +439,15 @@ impl SoundApp {
         if self.font_language != self.ui.language {
             self.font_language = self.ui.language;
             self.fonts_installed = false;
-            self.fonts_ready = false;
         }
-        // Fonts set now take effect next frame, so draw only from the frame after.
-        if !self.fonts_ready {
-            if self.fonts_installed {
-                self.fonts_ready = true;
-            } else {
-                fonts::install(ctx, self.system_fonts);
-                self.fonts_installed = true;
-                ctx.request_repaint();
-            }
+        // Fonts set now take effect next frame, so the first frame draws only after them. A later install keeps drawing:
+        // the old fonts are still valid, and a pass under way is repeated with the new ones.
+        if !self.fonts_installed {
+            fonts::install(ctx, self.system_fonts);
+            self.fonts_installed = true;
+            ctx.request_repaint();
+        } else if !self.fonts_ready {
+            self.fonts_ready = true;
         }
         // A logic-only tick while hidden gets no fresh events: `ctx.input` still says what the last
         // completed pass saw. Do not let that stale pointer/keyboard state keep writing automation

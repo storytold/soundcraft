@@ -6755,23 +6755,29 @@ fn the_recovery_offer_warns_when_its_session_file_was_saved_after_the_autosave()
 }
 
 /// A language switch reorders the CJK font fallbacks, so the fonts must be installed again rather
-/// than keeping the order the first install froze. `fonts_ready` drops for the reinstall pass and
-/// recovers the pass after, exactly as on the first install.
+/// than keeping the order the first install froze. `fonts_ready` stays set through it, so the
+/// interface is still laid out in the pass that reinstalls them.
 #[test]
 fn a_language_switch_reinstalls_the_fonts() {
     let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
     let ctx = egui::Context::default();
-    let raw = egui::RawInput::default();
-    // First pass installs, second settles: fonts are ready and stay ready while the language holds.
-    let _ = ctx.run_logic(&raw, |ctx| app.logic(ctx));
-    let _ = ctx.run_logic(&raw, |ctx| app.logic(ctx));
+    let pass = |app: &mut SoundApp| {
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| app.logic(ui.ctx()));
+        out.textures_delta.clear();
+    };
+    pass(&mut app);
+    pass(&mut app);
     assert!(app.fonts_ready, "fonts settle after the first two passes");
-    let _ = ctx.run_logic(&raw, |ctx| app.logic(ctx));
-    assert!(app.fonts_ready, "an unchanged language keeps the fonts ready");
-    // Switching the language triggers a reinstall: not ready this pass, ready again the next.
+    // A face no install gives: it lasts exactly as long as the definitions it was added to.
+    const MARKER: &str = "test-marker";
+    let marked = || ctx.fonts(|fonts| fonts.definitions().font_data.contains_key(MARKER));
+    let face = egui::FontDefinitions::default().font_data.values().next().map(|face| (**face).clone()).expect("egui's default faces");
+    ctx.add_font(egui::FontInsert::new(MARKER, face, Vec::new()));
+    pass(&mut app);
+    assert!(marked(), "an unchanged language keeps the installed fonts");
     app.ui.language = crate::localization::Language::SimplifiedChinese;
-    let _ = ctx.run_logic(&raw, |ctx| app.logic(ctx));
-    assert!(!app.fonts_ready, "a language switch reinstalls the fonts (ready drops for that pass)");
-    let _ = ctx.run_logic(&raw, |ctx| app.logic(ctx));
-    assert!(app.fonts_ready, "the reinstalled fonts settle on the following pass");
+    pass(&mut app);
+    assert!(app.fonts_ready, "the interface is still drawn while the fonts are installed again");
+    pass(&mut app);
+    assert!(!marked(), "a language switch installs the fonts again");
 }
