@@ -92,6 +92,7 @@ impl SoundApp {
             audio_problem: None,
             presses_after_panels: Vec::new(),
             before_first_frame: true,
+            unavailable_output: None,
             signal: Default::default(),
             midi_inputs: None,
             midi_scan_at: 0.0,
@@ -239,6 +240,8 @@ impl SoundApp {
             held_auditions: Vec::new(),
             shown_plugin_windows: Vec::new(),
             last_gen_count: 0,
+            applied_midi_sync: None,
+            sync_migration_pending: true,
             fonts_ready: false,
             fonts_installed: false,
             font_language: crate::localization::Language::default(),
@@ -367,6 +370,8 @@ impl SoundApp {
             self.player = Some(player);
             // The new player's MIDI output starts with no ports.
             self.applied_midi_output = None;
+            self.applied_midi_sync = None;
+            self.service_midi_sync();
         }
     }
 
@@ -551,6 +556,8 @@ impl SoundApp {
         if let Some(left) = self.poll_take_tail() {
             ctx.request_repaint_after(left);
         }
+        self.migrate_midi_sync();
+        self.service_midi_sync();
         self.watch_output();
         self.watch_input();
         self.watch_signal();
@@ -774,6 +781,7 @@ impl SoundApp {
         }
         // Here and not in the Edit window, which isn't drawn while the Mix window is shown.
         crate::waveform::sweep(&ctx);
+        self.show_output_warning(ui);
         // With the Mix window in its own native window, the main window keeps Edit.
         if !self.ui.mix_separate && self.ui.window != MainWindow::Edit {
             ctx.input(|i| self.edit_layout.release_presses(i));

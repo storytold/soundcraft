@@ -212,7 +212,8 @@ struct PreferencesDraft {
     plugin_skin: Look,
     reduce_visual_effects: ReduceVisualEffects,
     undo_levels: usize,
-    midi_note_compensation: bool,
+    compensation: crate::midi_sync::Compensation,
+    compensation_edited: [bool; 3],
     sends_default: SendsDefault,
     src_quality: soundcraft_dsp::offline::SrcQuality,
     loop_record_new_playlists: bool,
@@ -222,7 +223,6 @@ struct PreferencesDraft {
     plugin_skin_edited: bool,
     reduce_visual_effects_edited: bool,
     undo_levels_edited: bool,
-    midi_note_compensation_edited: bool,
     sends_default_edited: bool,
     src_quality_edited: bool,
     loop_record_new_playlists_edited: bool,
@@ -237,7 +237,8 @@ impl PreferencesDraft {
             plugin_skin: app.ui.plugin_skins.preferred(),
             reduce_visual_effects: app.ui.reduce_visual_effects,
             undo_levels: app.ui.undo_levels,
-            midi_note_compensation: app.ui.midi_sync.compensation.notes,
+            compensation: app.ui.midi_sync.compensation,
+            compensation_edited: [false; 3],
             sends_default: app.ui.sends_default,
             src_quality: src_quality(&app.ui.src_quality),
             loop_record_new_playlists: app.ui.loop_record_new_playlists,
@@ -246,7 +247,6 @@ impl PreferencesDraft {
             plugin_skin_edited: false,
             reduce_visual_effects_edited: false,
             undo_levels_edited: false,
-            midi_note_compensation_edited: false,
             sends_default_edited: false,
             src_quality_edited: false,
             loop_record_new_playlists_edited: false,
@@ -256,6 +256,16 @@ impl PreferencesDraft {
 
     /// Pulls in scripted setting changes while retaining fields edited in this window.
     fn sync_unedited_from_live(&mut self, app: &SoundApp) {
+        let c = app.ui.midi_sync.compensation;
+        if !self.compensation_edited[0] {
+            self.compensation.beat_clock = c.beat_clock;
+        }
+        if !self.compensation_edited[1] {
+            self.compensation.mtc = c.mtc;
+        }
+        if !self.compensation_edited[2] {
+            self.compensation.notes = c.notes;
+        }
         if !self.theme_edited {
             self.theme = app.ui.theme;
         }
@@ -267,9 +277,6 @@ impl PreferencesDraft {
         }
         if !self.undo_levels_edited {
             self.undo_levels = app.ui.undo_levels;
-        }
-        if !self.midi_note_compensation_edited {
-            self.midi_note_compensation = app.ui.midi_sync.compensation.notes;
         }
         if !self.sends_default_edited {
             self.sends_default = app.ui.sends_default;
@@ -287,10 +294,12 @@ impl PreferencesDraft {
 
     /// Remembers which values the user changed during the current UI frame.
     fn remember_user_edits(&mut self, before: Self) {
+        self.compensation_edited[0] |= self.compensation.beat_clock != before.compensation.beat_clock;
+        self.compensation_edited[1] |= self.compensation.mtc != before.compensation.mtc;
+        self.compensation_edited[2] |= self.compensation.notes != before.compensation.notes;
         self.theme_edited |= self.theme != before.theme;
         self.reduce_visual_effects_edited |= self.reduce_visual_effects != before.reduce_visual_effects;
         self.undo_levels_edited |= self.undo_levels != before.undo_levels;
-        self.midi_note_compensation_edited |= self.midi_note_compensation != before.midi_note_compensation;
         self.sends_default_edited |= self.sends_default != before.sends_default;
         self.src_quality_edited |= self.src_quality != before.src_quality;
         self.loop_record_new_playlists_edited |= self.loop_record_new_playlists != before.loop_record_new_playlists;
@@ -339,6 +348,7 @@ enum Control {
     LoopRecordNewPlaylists,
     GlobalMidiOffset,
     MidiNoteCompensation,
+    BeatClockCompensation,
 }
 
 impl Control {
@@ -360,6 +370,7 @@ impl Control {
             Self::LoopRecordNewPlaylists => "Create New Playlists when Loop Recording",
             Self::GlobalMidiOffset => "Global MIDI Playback Offset",
             Self::MidiNoteCompensation => "MIDI Notes and Controllers",
+            Self::BeatClockCompensation => "MIDI Beat Clock",
         }
     }
 
@@ -381,6 +392,7 @@ impl Control {
             Self::MidiNoteCompensation => Some(
                 "Delay MIDI and instrument tracks' external MIDI output by the audio output latency and the mixer's plug-in delay, so it sounds with the audio.",
             ),
+            Self::BeatClockCompensation => Some("Include the reported audio output lead and the mixer's compensated plug-in delay."),
             _ => None,
         }
     }
@@ -833,7 +845,7 @@ const MIDI: &[Section] = &[
     Section { title: "Note Display", controls: &[Control::Radios("Middle C", &["C3", "C4", "MIDI Note 60"])] },
     Section {
         title: "Delay Compensation for External Devices",
-        controls: &[Control::Check("MIDI Beat Clock"), Control::Check("MIDI Timecode"), Control::MidiNoteCompensation],
+        controls: &[Control::BeatClockCompensation, Control::Check("MIDI Timecode"), Control::MidiNoteCompensation],
     },
     Section { title: "MIDI / Score Editor Display", controls: &[Control::Value("Additional Empty Bars in the Score Editor", "8")] },
 ];
@@ -1055,6 +1067,7 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
             app.preferences.search = search;
         }
         Some(Action::Apply) => {
+            app.ui.midi_sync.compensation = draft.compensation;
             let _ = app.run("ui.theme", json!({"mode": draft.theme.id()}));
             // Only a look that was picked here: one from a later SoundCraft shows as Metal and stays as it is.
             if draft.plugin_skin_edited {
@@ -1062,7 +1075,6 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
             }
             let _ = app.run("ui.reduce_visual_effects", json!({"mode": draft.reduce_visual_effects.id()}));
             let _ = app.run("ui.undo_levels", json!({"levels": draft.undo_levels}));
-            let _ = app.run("ui.midi_output_compensation", json!({"value": draft.midi_note_compensation}));
             let _ = app.run("ui.sends_default", json!({"level": draft.sends_default.id()}));
             let _ = app.run("ui.src_quality", json!({"quality": draft.src_quality.id()}));
             let _ = app.run("ui.loop_record_new_playlists", json!({"value": draft.loop_record_new_playlists}));
@@ -1399,7 +1411,7 @@ fn control_ui(ui: &mut egui::Ui, page: PreferencesPage, section: &str, index: us
             });
         }
         Control::MidiNoteCompensation => {
-            ui.checkbox(&mut draft.midi_note_compensation, label("MIDI Notes and Controllers"));
+            ui.checkbox(&mut draft.compensation.notes, label("MIDI Notes and Controllers"));
         }
         Control::SendsDefault => {
             egui::ComboBox::new(id, label("Sends Default to")).selected_text(crate::localization::text(draft.sends_default.label())).show_ui(
@@ -1410,6 +1422,9 @@ fn control_ui(ui: &mut egui::Ui, page: PreferencesPage, section: &str, index: us
                     }
                 },
             );
+        }
+        Control::BeatClockCompensation => {
+            ui.checkbox(&mut draft.compensation.beat_clock, label("MIDI Beat Clock"));
         }
         Control::SrcQuality => {
             egui::ComboBox::new(id, label("Sample Rate Conversion Quality"))
@@ -1561,7 +1576,7 @@ mod tests {
     fn external_midi_note_compensation_is_a_working_checkbox_on_the_midi_page() {
         let app = SoundApp::new(Engine::default(), None, crate::Services::default());
         let draft = PreferencesDraft::from_live(&app);
-        assert!(draft.midi_note_compensation, "on by default");
+        assert!(draft.compensation.notes, "on by default");
         let mut harness =
             Harness::builder().with_context_setup(crate::framework::install_headless).with_size(egui::vec2(1000., 1200.)).build_ui_state(
                 |ui, (app, draft, unavailable): &mut (SoundApp, PreferencesDraft, bool)| {
@@ -1574,10 +1589,9 @@ mod tests {
         assert!(!node.accesskit_node().is_disabled());
         node.click();
         harness.run_steps(2);
-        assert!(!harness.state().1.midi_note_compensation);
-        harness.state_mut().2 = true;
-        harness.run_steps(2);
-        assert!(harness.get_by_label("MIDI Beat Clock").accesskit_node().is_disabled(), "the clock options are not available yet");
+        assert!(!harness.state().1.compensation.notes);
+        assert!(harness.state().1.compensation.beat_clock, "the Beat Clock choice is separate");
+        assert!(!harness.get_by_label("MIDI Beat Clock").accesskit_node().is_disabled());
     }
 
     /// Whether a preference value is a plain number or unit amount that needs no translation.

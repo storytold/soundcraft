@@ -1,9 +1,14 @@
-//! Presentation timestamps shared by every external MIDI output encoder.
+//! Presentation timestamps shared by every external MIDI output encoder (track notes and the
+//! synchronization protocols).
 use crate::{Range, Session};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+pub(crate) const RELAUNCH_PULSES: i64 = 6;
+pub(crate) const BACKWARD_TOLERANCE_PULSES: i64 = 1;
+pub(crate) const CATCH_UP_SPACING: Duration = Duration::from_millis(1);
 
 #[derive(Clone, Copy)]
 pub(crate) struct DeviceTiming {
@@ -242,6 +247,12 @@ impl Timeline {
     pub(crate) fn mixer_delay(&self) -> Option<(soundcraft_time::SampleRate, usize, f64)> {
         self.blocks.back().map(|block| (block.sample_rate, block.system_delay_samples, block.samples_per_second))
     }
+    /// The callback that would publish the Stop is not running any more: playback ends at the last block.
+    pub(crate) fn end_playback(&mut self) {
+        if let Some(block) = self.blocks.back_mut() {
+            block.playing = false;
+        }
+    }
     pub(crate) fn transport_state(&self) -> Option<(u64, bool)> {
         self.blocks.back().map(|block| (block.pass, block.playing))
     }
@@ -353,7 +364,7 @@ impl Publisher {
         self.origin = Some(at);
     }
 }
-/// An output protocol on the shared worker, such as the track note output. Return the next
+/// An output protocol on the shared worker, such as the track note output or Beat Clock. Return the next
 /// required wake time. A disconnected port resets its encoders before the next transport
 /// snapshot. Future events are queued per port (up to 256) until their requested deadline;
 /// equal timestamps retain emission order, and a full queue never evicts a note release.
@@ -380,5 +391,11 @@ pub trait SyncEncoder: Send {
     fn remap(&mut self, _old: &Session, _new: &Session) {}
     fn error(&self) -> Option<&'static str> {
         None
+    }
+    fn take_catchups(&mut self) -> u64 {
+        0
+    }
+    fn take_stale_dropped(&mut self) -> u64 {
+        0
     }
 }

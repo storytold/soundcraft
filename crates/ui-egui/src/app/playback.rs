@@ -2245,6 +2245,9 @@ impl SoundApp {
             }
             self.last_write_at = i64::MIN;
             self.write_start = at;
+        } else if let Some(p) = &self.player {
+            // A stopped player still owns the Beat Clock output: it announces the new position.
+            p.locate(at);
         }
         if ended.is_some() {
             self.play_loop = None;
@@ -3621,6 +3624,21 @@ mod tests {
             assert!(after_notice.starts_with(&notice), "{after_notice}");
             assert!(!later.contains("take") && !later.contains("Something else"), "{later}");
         }
+    }
+
+    /// The output coming back takes its own line away, not what Stop said about a take that waits.
+    #[test]
+    fn an_output_that_comes_back_leaves_the_notice_of_a_waiting_take() {
+        let (mut app, dir) = app_whose_take_waits("output-back-while-waiting", true);
+        let notice = app.ui.status.clone();
+        app.report_output_trouble(crate::app::OutputTrouble::Gone, "Interface".into(), 0);
+        let lost = app.ui.status.clone();
+        app.clear_recovered_output();
+        let back = app.ui.status.clone();
+        app.close_autosave();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(lost.contains("“Interface” is unavailable"), "{lost}");
+        assert_eq!(back, notice);
     }
 
     /// A device lost again while the notice shows replaces the line of the one lost before: the status doesn't
@@ -7976,6 +7994,20 @@ mod tests {
         assert!(app.engine.session().track(track).unwrap().clips().is_empty(), "nothing is placed");
         assert!(!exists, "the unused take file is removed");
         assert!(app.ui.status.contains("punch-in"), "the status names the punch-in: {}", app.ui.status);
+    }
+
+    #[test]
+    fn stopped_locate_reaches_the_playback_cursor_that_drives_beat_clock() {
+        // Beat Clock announces a stopped locate with one SPP from the player's cursor.
+        let engine = soundcraft_engine::Engine::default();
+        let player = soundcraft_playback::Player::new(engine.session_arc());
+        let mut app = SoundApp::new(engine, Some(player), crate::Services::default());
+        app.run("transport.locate", serde_json::json!({"at": 240_000})).unwrap();
+        app.handle_transport(0.);
+        let player = app.player.as_ref().unwrap();
+        assert!(!player.is_playing());
+        assert_eq!(player.position(), 240_000);
+        assert_eq!(app.position(), 240_000);
     }
 
     /// A take the record offset moves wholly before the record start places nothing, and the

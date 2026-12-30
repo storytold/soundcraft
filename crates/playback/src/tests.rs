@@ -1029,6 +1029,8 @@ fn a_lost_or_stalled_device_is_reported_once() {
     assert!(!fault.works() && fault.trouble(stalled).is_none(), "told once, and still stalled");
     fault.beats.fetch_add(1, Ordering::Relaxed);
     assert!(!fault.works(), "stays lost until a reconnect");
+    fault.gone.store(true, Ordering::Relaxed);
+    assert_eq!(fault.trouble(stalled), Some(OutputTrouble::Gone), "a device lost after a stall is still told");
     let fault = Fault::default();
     fault.gone.store(true, Ordering::Relaxed);
     assert_eq!((fault.trouble(None), fault.trouble(stalled)), (Some(OutputTrouble::Gone), None));
@@ -4275,6 +4277,29 @@ fn monitor_session(session_rate: u32, device_rate: u32) -> (AudioState, Sender<C
     let ring = record::InputRing::new(1, device_rate);
     tx.send(Cmd::Input(Arc::clone(&ring), false)).unwrap();
     (st, tx, ring, s, t)
+}
+
+/// A locate while stopped goes on playing what is heard live, with the automation of the new place.
+#[test]
+fn a_locate_while_stopped_moves_what_is_heard_live_to_the_automation_there() {
+    use soundcraft_model::{AutoParam, AutomationPoint};
+    let (mut st, tx, ring, mut s, t) = monitor_session(48_000, 48_000);
+    let track = s.track_mut(t).unwrap();
+    track.mixer.input_monitor = true;
+    track.lane_mut(&AutoParam::Mute).points = vec![AutomationPoint { at: 0, value: 0.0 }, AutomationPoint { at: 48_000, value: 1.0 }];
+    tx.send(Cmd::Session(Arc::new(s), Vec::new(), None)).unwrap();
+    let mut heard = |at| {
+        tx.send(Cmd::Locate(at)).unwrap();
+        let mut out = vec![0.0f32; 4096];
+        for _ in 0..4 {
+            ring.push(&[0.5; 2048]);
+            st.fill(&mut out, 2);
+        }
+        out[2048..].iter().fold(0.0f32, |a, x| a.max(x.abs()))
+    };
+    assert!(heard(0) > 0.1, "the input is heard where the track is not muted");
+    assert!(heard(96_000) < 1e-6, "and not where it is");
+    assert!(heard(0) > 0.1, "and again back there");
 }
 
 /// Loop Record with the input left to the interface: every round, also across the callback in which the loop goes round,
@@ -8178,7 +8203,9 @@ fn opened_output(closed: &Arc<AtomicBool>) -> (Tried, Receiver<Cmd>, Sender<Vec<
         #[cfg(all(windows, feature = "asio"))]
         asio_device: None,
         #[cfg(all(windows, feature = "asio"))]
-        recovery: None,
+        asio_recovery: None,
+        #[cfg(target_os = "windows")]
+        wasapi_recovery: None,
     };
     (Tried::Opened(Box::new(output)), rx, gtx)
 }

@@ -6957,6 +6957,7 @@ dependencies = [
  "coreaudio-rs",
  "cpal",
  "craft-audio",
+ "craft-midi",
  "log",
  "midir",
  "objc2-core-foundation",

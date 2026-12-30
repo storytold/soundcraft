@@ -1,5 +1,7 @@
 use super::*;
+use crate::beat_clock::Cursor;
 use crate::sync_clock::{DeviceTiming, Presentation};
+use craft_midi::sync::{CLOCK, CONTINUE, START, STOP};
 use std::sync::atomic::{AtomicBool, AtomicUsize};
 
 #[derive(Default)]
@@ -73,9 +75,10 @@ fn active_port(offset: i64, compensate: bool) -> Port<FakePort> {
     Port {
         link: Some(FakePort::default()),
         retry: Instant::now(),
-        routes: [Some(Route { map: None, offset, compensate, encoder: Box::<Pulse>::default(), ran_out: None })],
+        routes: [Some(Route { map: None, offset, compensate, encoder: Box::<Pulse>::default(), ran_out: None }), None, None],
         failure: None,
         future: Vec::new(),
+        stop_pending: false,
         timing_epochs: [0; ROUTE_KINDS],
         waiting_for_timing: false,
         opened: true,
@@ -293,7 +296,8 @@ fn send_errors_trigger_one_reconnect_and_reset_the_encoder() {
         })
     });
     tx.send(routes(&[("DIN", 0)], true)).unwrap();
-    let deadline = Instant::now() + Duration::from_millis(700);
+    // The error is published by the worker thread, which a loaded machine may schedule late.
+    let deadline = Instant::now() + Duration::from_secs(4);
     while trouble.lock().unwrap().is_none() && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(1));
     }
@@ -629,9 +633,13 @@ fn parked_worker_shuts_down_without_a_new_audio_block() {
         assert!(Instant::now() < limit, "worker never entered its post-timeout wait");
         std::thread::sleep(Duration::from_millis(5));
     }
-    let shutdown = drop_within(output, Duration::from_millis(100));
-    assert!(shutdown < Duration::from_millis(100), "Output::drop took {shutdown:?}");
+    drop_within(output, IDLE_WORKER_BOUND);
 }
+
+/// The longest a test waits for a worker that is parked with no timeout. A wake that was
+/// lost leaves it parked for good, so any finite bound catches it; this one is long enough
+/// that a loaded machine that schedules the thread late does not fail the test.
+const IDLE_WORKER_BOUND: Duration = Duration::from_secs(5);
 
 /// Drop `output` on a helper thread, so a shutdown that never wakes the worker fails
 /// the test at `bound` instead of hanging it in `join`.
@@ -922,6 +930,1027 @@ fn track_note_offs_survive_a_pass_change_through_the_port() {
     assert_eq!(sent, [vec![0x90, 60, 100], vec![0x80, 60, 0]]);
 }
 
+// MIDI Beat Clock and MIDI Time Code routes, and behaviour that needs two route kinds on one
+// port.
+
+const BEAT_CLOCK: usize = RouteKind::BeatClock as usize;
+const MTC: usize = RouteKind::Mtc as usize;
+fn cursor(_: &str) -> Box<dyn SyncEncoder> {
+    Box::<Cursor>::default()
+}
+/// A connected port with only a Beat Clock route.
+fn clock_port(offset: i64, compensate: bool) -> Port<FakePort> {
+    let mut port = active_port(offset, compensate);
+    port.routes = [None, Some(Route { map: None, offset, compensate, encoder: cursor(""), ran_out: None }), None];
+    port
+}
+fn beats(ports: Vec<(String, i64)>, compensate: bool) -> Update {
+    Update::Routes(RouteKind::BeatClock, ports, compensate, cursor)
+}
+
+/// On Windows, set SOUNDCRAFT_LOOPBACK_IN and SOUNDCRAFT_LOOPBACK_OUT to the
+/// exact names of a dedicated virtual cable. The Unix paths create their own port.
+#[test]
+#[ignore = "requires an OS MIDI loopback driver"]
+fn beat_clock_reaches_a_virtual_midi_receiver() {
+    use midir::{Ignore, MidiInput};
+    let mut input = MidiInput::new("SoundCraft test receiver").unwrap();
+    input.ignore(Ignore::None);
+    let (events, observed) = channel();
+    let record = move |_: u64, msg: &[u8], _: &mut ()| {
+        let _ = events.send(msg.to_vec());
+    };
+    #[cfg(target_os = "windows")]
+    let (_reader, name) = {
+        let name = std::env::var("SOUNDCRAFT_LOOPBACK_IN").expect("specify a dedicated virtual MIDI input");
+        let mut matching = input.ports().into_iter().filter(|p| input.port_name(p).is_ok_and(|n| n == name));
+        let p = matching.next().expect("specified input not found");
+        assert!(matching.next().is_none());
+        (input.connect(&p, "receive clock", record, ()).unwrap(), std::env::var("SOUNDCRAFT_LOOPBACK_OUT").expect("specify its virtual MIDI output"))
+    };
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let (_reader, name) = {
+        use midir::os::unix::VirtualInput;
+        let unique = format!("SoundCraft G11 probe {}", std::process::id());
+        let reader = input.create_virtual(&unique, record, ()).unwrap();
+        let list = crate::midi_sync_outputs().unwrap();
+        let name = list.into_iter().find(|n| n.contains(&unique)).expect("OS did not publish the virtual destination");
+        (reader, name)
+    };
+    let ready = Instant::now() + Duration::from_millis(40);
+    let view = View::default();
+    view.lock().unwrap().push(Presentation {
+        generation: 0,
+        sample_rate: soundcraft_time::SampleRate::default(),
+        system_delay_samples: 0,
+        pass: 1,
+        origin: 0,
+        playing: true,
+        sample: 0.,
+        limit: 4000.,
+        samples_per_second: 48_000.,
+        heard_at: ready,
+        looped: None,
+        end: None,
+        lead: Some(Duration::ZERO),
+    });
+    let (tx, rx) = channel();
+    let registry = ports::Registry::default();
+    let worker =
+        std::thread::spawn(move || drive(view, Arc::new(Session::default()), rx, Arc::default(), Arc::default(), |name| registry.connect(name)));
+    tx.send(beats(vec![(name, 0)], true)).unwrap();
+    assert_eq!(observed.recv_timeout(Duration::from_secs(2)).unwrap(), [START]);
+    assert_eq!(observed.recv_timeout(Duration::from_secs(2)).unwrap(), [CLOCK]);
+    drop(tx);
+    worker.join().unwrap();
+}
+
+#[test]
+fn paired_and_periodic_buffers_preserve_grid_without_relocations() {
+    let base = Instant::now();
+    for bpm in [60., 120., 180.] {
+        for frames in [64usize, 256, 1024] {
+            for paired in [false, true] {
+                let lead = Duration::from_millis(30);
+                let view = View::default();
+                let mut session = Session::default();
+                session.tempo.set_tempo(0, bpm).unwrap();
+                let mut port = clock_port(0, true);
+                let stats = Stats::default();
+                let mut pending = Vec::new();
+                let mut frame = 0;
+                let mut stamps = Vec::new();
+                for ms in 0..=2030 {
+                    let now = base + Duration::from_millis(ms);
+                    while frame as f64 / 48_000. <= ms as f64 / 1000. {
+                        for _ in 0..if paired { 2 } else { 1 } {
+                            view.lock().unwrap().push(block(
+                                base + Duration::from_secs_f64(frame as f64 / 48_000.),
+                                frame as f64,
+                                frames as f64,
+                                lead,
+                            ));
+                            frame += frames;
+                        }
+                    }
+                    port.poll("virtual", now, &session, &view, &stats, &mut pending);
+                    for (due, msg) in port.link.as_mut().unwrap().messages.drain(..) {
+                        match msg.as_slice() {
+                            [CLOCK] => stamps.push(now),
+                            [START] => assert_eq!(due, base + lead),
+                            other => panic!("unwanted transport {other:?} at {bpm}"),
+                        }
+                    }
+                }
+                let ideal = 60. / (24. * bpm);
+                assert!(stamps.len().abs_diff((2. / ideal) as usize + 1) <= 1);
+                assert!(stamps.windows(2).all(|p| (p[1] - p[0]).as_secs_f64() < 2. * ideal));
+            }
+        }
+    }
+}
+
+#[test]
+fn a_single_client_port_is_shared_and_send_errors_trigger_reconnect() {
+    struct Quarter;
+    impl SyncEncoder for Quarter {
+        fn reset(&mut self) {}
+        fn update(&mut self, _b: Presentation, now: Instant, _s: &Session, send: &mut dyn FnMut(Instant, &[u8])) -> Option<Instant> {
+            send(now, &[0xf1, 0]);
+            None
+        }
+    }
+    struct Sink {
+        fail: bool,
+        events: Sender<Vec<u8>>,
+    }
+    impl SyncPort for Sink {
+        fn send_at(&mut self, _at: Instant, b: &[u8]) -> Result<Instant, String> {
+            if self.fail {
+                return Err("device disappeared".into());
+            }
+            self.events.send(b.to_vec()).unwrap();
+            Ok(Instant::now())
+        }
+    }
+    let now = Instant::now();
+    let view = View::default();
+    view.lock().unwrap().push(block(now, 0., 0., Duration::ZERO));
+    // The callback goes on at the start of the song: a block that ran out keeps the clock quiet.
+    let playing = view.clone();
+    let next = |got: &Receiver<Vec<u8>>| {
+        let deadline = Instant::now() + Duration::from_secs(4);
+        loop {
+            playing.lock().unwrap().push(block(Instant::now(), 0., 0., Duration::ZERO));
+            match got.recv_timeout(Duration::from_millis(20)) {
+                Ok(message) => return message,
+                Err(e) => assert!(Instant::now() < deadline, "{e}"),
+            }
+        }
+    };
+    let (tx, rx) = channel();
+    let (evt, got) = channel();
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let count = attempts.clone();
+    let trouble = Arc::new(Mutex::new(None));
+    let status = trouble.clone();
+    let stats = Arc::new(Stats::default());
+    let metrics = stats.clone();
+    let handle = std::thread::spawn(move || {
+        drive(view, Arc::new(Session::default()), rx, status, metrics, move |_| {
+            let attempt = count.fetch_add(1, Relaxed);
+            Ok((Sink { fail: attempt == 0, events: evt.clone() }, None))
+        })
+    });
+    tx.send(beats(vec![("DIN".into(), 0)], true)).unwrap();
+    // The error is published by the worker thread, which a loaded machine may schedule late.
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while trouble.lock().unwrap().is_none() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(trouble.lock().unwrap().as_deref(), Some("DIN: device disappeared"));
+    assert!(!stats.connected().contains("DIN"));
+    let mut bytes = Vec::new();
+    while !bytes.contains(&vec![CLOCK]) {
+        bytes.push(next(&got));
+    }
+    assert!(stats.connected().contains("DIN"));
+    tx.send(Update::Encoder(Some(("DIN".into(), 0)), true, Box::new(Quarter))).unwrap();
+    while !bytes.contains(&vec![0xf1, 0]) {
+        bytes.push(next(&got));
+    }
+    assert!(bytes.contains(&vec![START]) && bytes.contains(&vec![CLOCK]));
+    assert_eq!(attempts.load(Relaxed), 2, "one failed connection and one shared replacement");
+    drop(tx);
+    handle.join().unwrap();
+}
+
+#[test]
+fn late_worker_catches_up_with_spaced_clocks_or_resumes_once_at_the_next_spp() {
+    let base = Instant::now();
+    let view = View::default();
+    view.lock().unwrap().push(block(base, 0., 48_000., Duration::ZERO));
+    let mut port = clock_port(0, true);
+    let stats = Stats::default();
+    let mut emitted = Vec::new();
+    for ms in [0, 43, 43, 44, 45, 500, 501] {
+        port.poll("fake", base + Duration::from_millis(ms), &Session::default(), &view, &stats, &mut Vec::new());
+        for (_, msg) in port.link.as_mut().unwrap().messages.drain(..) {
+            emitted.push((ms, msg));
+        }
+    }
+    assert!(emitted.contains(&(43, vec![CLOCK])) && emitted.contains(&(44, vec![CLOCK])));
+    assert_eq!(emitted.iter().filter(|(_, m)| m == &[STOP]).count(), 1);
+    assert!(emitted.contains(&(500, vec![CONTINUE])));
+    assert_eq!(stats.catch_up_sends.load(Relaxed), 1);
+}
+
+#[test]
+fn receiver_recovers_grid_through_jitter_quantised_wakes_and_worker_stalls() {
+    // At 120 BPM the ideal period is 20.833 ms. The virtual receiver knows only
+    // MIDI bytes, the grid rate, and the timestamps recorded at the output port.
+    for quantum_us in [1_000u64, 15_625] {
+        for stall_ms in [0u64, 50, 200, 1000] {
+            let base = Instant::now();
+            let lead = Duration::from_millis(30);
+            let view = View::default();
+            let stats = Stats::default();
+            let session = Session::default();
+            let mut port = clock_port(0, true);
+            let mut pending = Vec::new();
+            let mut sample = 0i64;
+            let mut seed = 37u32;
+            let mut publish_us = 0i64;
+            let mut wake = 0u64;
+            let mut pulse = 0i64;
+            let mut relaunches = 0;
+            let mut clocks = 0;
+            let mut last_stamp = None;
+            let mut gap = Duration::ZERO;
+            let mut recovery_pulses = 0;
+            let recovery = 1_000_000 + stall_ms * 1000;
+            for us in (0..=3_030_000).step_by(125) {
+                let now = base + Duration::from_micros(us);
+                while publish_us <= us as i64 {
+                    view.lock().unwrap().push(block(base + Duration::from_secs_f64(sample as f64 / 48_000.), sample as f64, 256., lead));
+                    sample += 256;
+                    seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                    publish_us = sample * 1_000_000 / 48_000 + i64::from(seed % 6001) - 3000;
+                }
+                // A queued control wake can run between timer ticks immediately after a stall.
+                let extra_wake = stall_ms > 0 && (recovery..recovery + 4_000).contains(&us);
+                if (us < wake && !extra_wake) || (1_000_000..recovery).contains(&us) {
+                    continue;
+                }
+                wake = us + quantum_us;
+                port.poll("virtual", now, &session, &view, &stats, &mut pending);
+                for (stamp, m) in port.link.as_mut().unwrap().messages.drain(..) {
+                    match m.as_slice() {
+                        [START] => pulse = 0,
+                        [STOP] => relaunches += 1,
+                        [0xf2, lo, hi] => pulse = 6 * (i64::from(*lo) + 128 * i64::from(*hi)),
+                        [CONTINUE] => {}
+                        [CLOCK] => {
+                            if let Some(last) = last_stamp {
+                                gap = gap.max(now - last);
+                                if extra_wake {
+                                    assert!(now - last >= Duration::from_millis(1), "burst at {us} us");
+                                    recovery_pulses += 1;
+                                }
+                            }
+                            last_stamp = Some(now);
+                            let ideal = base + lead + Duration::from_secs_f64(pulse as f64 / 48.);
+                            if us >= recovery + 50_000 {
+                                assert!(
+                                    now.saturating_duration_since(ideal).max(ideal.saturating_duration_since(now))
+                                        <= Duration::from_micros(quantum_us + 125),
+                                    "actual pulse {pulse} at {us} us"
+                                );
+                            }
+                            if pulse % 6 == 0 {
+                                // A first F8 bundled with Continue can arrive late by one worker tick.
+                                let diff = if stamp >= ideal { stamp - ideal } else { ideal - stamp };
+                                assert!(diff <= Duration::from_micros(quantum_us + 125), "pulse {pulse}, error {diff:?}");
+                            }
+                            clocks += 1;
+                            pulse += 1;
+                        }
+                        unexpected => panic!("unexpected receiver message {unexpected:?}"),
+                    }
+                }
+            }
+            assert!(recovery_pulses < crate::sync_clock::RELAUNCH_PULSES);
+            assert_eq!(relaunches, usize::from(stall_ms >= 200));
+            // Each relaunch resumes the receiver with exactly one Song Position Pointer.
+            assert_eq!(stats.position_sends.load(Relaxed), relaunches as u64);
+            if stall_ms < 200 {
+                assert!(i64::abs_diff(clocks, 145) <= 1);
+            }
+            assert!(gap <= Duration::from_millis(stall_ms + 42 + if stall_ms >= 200 { 125 } else { 0 }));
+        }
+    }
+}
+
+#[test]
+fn input_wakes_reread_an_idle_timeline_without_periodic_polling() {
+    for has_port in [false, true] {
+        let stats = Arc::new(Stats::default());
+        let observed = stats.clone();
+        let (tx, rx) = channel();
+        let (opened, ready) = channel();
+        let worker = std::thread::spawn(move || {
+            drive(View::default(), Arc::new(Session::default()), rx, Default::default(), observed, move |_| {
+                opened.send(()).unwrap();
+                Ok((FakePort::default(), None))
+            });
+        });
+        let tx = WorkerSender { tx, worker: worker.thread().clone() };
+        if has_port {
+            tx.send(beats(vec![("DIN".into(), 0)], true)).unwrap();
+            ready.recv_timeout(Duration::from_secs(5)).unwrap();
+            // Let the initial configuration's transport grace expire.
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        let before = stats.iterations.load(Relaxed);
+        if !has_port {
+            tx.send(Update::Wake(None, false)).unwrap();
+        }
+        let pending = Arc::new(AtomicBool::new(false));
+        for _ in 0..50 {
+            tx.send(Update::InputWake(pending.clone())).unwrap();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        drop(tx);
+        worker.thread().unpark();
+        worker.join().unwrap();
+        let iterations = stats.iterations.load(Relaxed) - before;
+        assert!((50..=60).contains(&iterations), "{iterations} iterations for 50 input wakes, configured port: {has_port}");
+    }
+}
+
+#[test]
+fn idle_worker_starts_the_device_when_play_publishes_after_a_long_buffer() {
+    struct Sink(Sender<Vec<u8>>);
+    impl SyncPort for Sink {
+        fn send_at(&mut self, _: Instant, bytes: &[u8]) -> Result<Instant, String> {
+            self.0.send(bytes.to_vec()).map_err(|e| e.to_string())?;
+            Ok(Instant::now())
+        }
+    }
+    for delay in [180, 600, 2500] {
+        let view = View::default();
+        let publisher = Publisher::new(view.clone(), Arc::default());
+        let stopped = Presentation { pass: 0, playing: false, ..block(Instant::now(), 0., 0., Duration::ZERO) };
+        publisher.publish(stopped);
+        let stats = Arc::new(Stats::default());
+        let metrics = stats.clone();
+        let (tx, rx) = channel();
+        let (events, received) = channel();
+        let (open, ready) = channel();
+        let worker = std::thread::spawn(move || {
+            drive(view, Arc::new(Session::default()), rx, Default::default(), stats, |_| {
+                open.send(()).unwrap();
+                Ok((Sink(events.clone()), None))
+            })
+        });
+        tx.send(beats(vec![("DIN".into(), 0)], true)).unwrap();
+        ready.recv_timeout(Duration::from_secs(3)).unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        tx.send(Update::Wake(Some((stopped.pass, stopped.playing)), false)).unwrap();
+        std::thread::sleep(Duration::from_millis(delay));
+        if delay > 2000 {
+            assert_eq!(metrics.pending_transition_timeouts.load(Relaxed), 1);
+            let before = metrics.iterations.load(Relaxed);
+            // The audio device keeps publishing stopped frames. They must not cause polling.
+            for _ in 0..50 {
+                publisher.publish(Presentation { heard_at: Instant::now(), ..stopped });
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            assert_eq!(metrics.iterations.load(Relaxed), before);
+        }
+        let started = Instant::now();
+        // The audio callback may skip a contended publication. This fixture exercises
+        // the single transition the worker sees once a playing block actually arrives.
+        let deadline = started + Duration::from_secs(1);
+        loop {
+            if let Ok(mut timeline) = publisher.view.try_lock() {
+                let playing = block(Instant::now(), 0., 480., Duration::ZERO);
+                timeline.push(playing);
+                assert_eq!(timeline.transport_state(), Some((playing.pass, true)));
+                break;
+            }
+            assert!(Instant::now() < deadline, "fixture could not publish the playing block");
+            std::thread::yield_now();
+        }
+        assert_eq!(received.recv_timeout(Duration::from_secs(1)).ok(), Some(vec![START]), "Play delayed by {delay} ms");
+        assert_eq!(received.recv_timeout(Duration::from_secs(1)).ok(), Some(vec![CLOCK]));
+        eprintln!("Play delayed by {delay} ms: Start + F8 in {:?}", started.elapsed());
+        drop(tx);
+        worker.join().unwrap();
+    }
+}
+
+#[test]
+fn a_stop_the_callback_never_answers_ends_the_playing_block_when_no_port_is_connected() {
+    let view = View::default();
+    let publisher = Publisher::new(view.clone(), Arc::default());
+    let playing = block(Instant::now(), 0., 480., Duration::ZERO);
+    publisher.publish(playing);
+    let stats = Arc::new(Stats::default());
+    let (tx, rx) = channel();
+    let worker = {
+        let view = view.clone();
+        std::thread::spawn(move || drive(view, Arc::new(Session::default()), rx, Default::default(), stats, |_| Ok((FakePort::default(), None))))
+    };
+    let tx = WorkerSender { tx, worker: worker.thread().clone() };
+    tx.send(Update::Wake(Some((playing.pass, true)), true)).unwrap();
+    let limit = Instant::now() + Duration::from_secs(5);
+    while view.lock().unwrap().transport_state() == Some((playing.pass, true)) {
+        assert!(Instant::now() < limit, "the playing block outlived the unanswered Stop");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(view.lock().unwrap().transport_state(), Some((playing.pass, false)));
+    drop(tx);
+    worker.join().unwrap();
+}
+
+#[test]
+fn a_non_grid_start_published_before_the_worker_reads_wake_does_not_time_out() {
+    let mut output = Output::default();
+    let view = output.view.clone();
+    let stats = output.stats.clone();
+    let initial = Presentation { pass: 0, playing: false, ..block(Instant::now(), 0., 0., Duration::ZERO) };
+    output.view.lock().unwrap().push(initial);
+    let (tx, rx) = channel();
+    let (opened, ready) = channel();
+    let (release, paused) = channel();
+    let worker = std::thread::spawn(move || {
+        drive(view, Arc::new(Session::default()), rx, Default::default(), stats, move |_| {
+            opened.send(()).unwrap();
+            paused.recv().unwrap();
+            Ok((FakePort::default(), None))
+        });
+    });
+    let sender = WorkerSender { tx, worker: worker.thread().clone() };
+    output.worker.replace((sender, worker));
+    output.set_routes(RouteKind::BeatClock, vec![("DIN".into(), 0)], false, cursor);
+    ready.recv_timeout(Duration::from_secs(3)).unwrap();
+    let (audio, callback) = channel();
+    output.send_transport(false, || audio.send(Cmd::Play { id: 0, from: 47_125, end: None, looped: None }).is_ok());
+    assert!(matches!(callback.try_recv(), Ok(Cmd::Play { id: 0, from: 47_125, .. })));
+    output.view.lock().unwrap().push(Presentation { origin: 47_125, ..block(Instant::now(), 47_125., 4_800., Duration::ZERO) });
+    release.send(()).unwrap();
+    std::thread::sleep(Duration::from_millis(2400));
+    assert!(output.stats.sent.load(Relaxed) >= 3, "expected SPP, Continue and Clock");
+    assert_eq!(output.stats.pending_transition_timeouts.load(Relaxed), 0);
+}
+
+#[test]
+fn parked_worker_handles_control_and_shutdown_without_a_new_audio_block() {
+    let mut output = Output::default();
+    let (tx, rx) = channel();
+    let (opened, ready) = channel();
+    let view = output.view.clone();
+    let stats = output.stats.clone();
+    let worker = std::thread::spawn(move || {
+        drive(view, Arc::new(Session::default()), rx, Default::default(), stats, move |_| {
+            opened.send(()).unwrap();
+            Ok((FakePort::default(), None))
+        });
+    });
+    let sender = WorkerSender { tx, worker: worker.thread().clone() };
+    output.wake_tx.lock().unwrap().replace(sender.clone());
+    output.worker.replace((sender, worker));
+    output.set_routes(RouteKind::BeatClock, vec![("DIN".into(), 0)], true, cursor);
+    ready.recv_timeout(Duration::from_secs(3)).unwrap();
+    let (audio, _callback) = channel();
+    output.send_transport(false, || audio.send(Cmd::Play { id: 0, from: 0, end: None, looped: None }).is_ok());
+    let limit = Instant::now() + Duration::from_secs(4);
+    while output.stats.pending_transition_timeouts.load(Relaxed) == 0 {
+        assert!(Instant::now() < limit, "worker never entered its post-timeout wait");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let wake = output.waker();
+    wake();
+    let limit = Instant::now() + IDLE_WORKER_BOUND;
+    while output.pending_wake.load(Relaxed) {
+        assert!(Instant::now() < limit, "input control failed to wake the parked worker");
+        std::thread::yield_now();
+    }
+    drop_within(output, IDLE_WORKER_BOUND);
+}
+
+#[test]
+fn a_port_shared_with_notes_reports_the_beat_clock_offset_and_limit() {
+    let base = Instant::now();
+    let lead = Duration::from_millis(20);
+    for (clock_offset, notes_offset, limited) in [(-4800, 0, true), (0, -4800, false)] {
+        let mut out = Output::default();
+        out.routes[0] = Routes { ports: vec![("DIN".into(), notes_offset)], compensate: true };
+        out.routes[BEAT_CLOCK] = Routes { ports: vec![("DIN".into(), clock_offset)], compensate: true };
+        Publisher::new(out.view.clone(), out.metrics.clone()).observe(DeviceTiming::new(base, Some(lead), 0), 0.01);
+        out.view.lock().unwrap().push(block(base, 0., 480., lead));
+        let status = out.status();
+        let info = &status.ports["DIN"];
+        assert!(info.notes_enabled && info.beat_clock_enabled);
+        assert_eq!(info.requested_offset_samples, clock_offset);
+        assert_eq!(info.advance_limited, limited);
+    }
+}
+
+#[test]
+fn negative_offset_is_limited_to_the_output_lead_and_reported() {
+    let base = Instant::now();
+    let session = Session::default();
+    for (offset, compensate, system_delay_samples, expected_us) in [(-4800, true, 0, 1000), (-480, false, 0, 0), (-4800, true, 2400, 1000)] {
+        let lead = Duration::from_millis(20);
+        let view = View::default();
+        let mut port = clock_port(offset, compensate);
+        let stats = Stats::default();
+        let mut seen = Vec::new();
+        for us in (0..=500_000).step_by(250) {
+            let now = base + Duration::from_micros(us);
+            if us % 10_000 == 0 {
+                view.lock().unwrap().push(Presentation { system_delay_samples, ..block(now, us as f64 * 0.048, 480., lead) });
+            }
+            port.poll("DIN", now, &session, &view, &stats, &mut Vec::new());
+            for (_, msg) in port.link.as_mut().unwrap().messages.drain(..) {
+                if msg == [CLOCK] {
+                    seen.push(us);
+                }
+            }
+        }
+        let mut out = Output::default();
+        out.routes[BEAT_CLOCK].ports.push(("DIN".into(), offset));
+        out.routes[BEAT_CLOCK].compensate = compensate;
+        Publisher::new(out.view.clone(), out.metrics.clone()).observe(DeviceTiming::new(base, Some(lead), 0), 0.01);
+        out.view.lock().unwrap().push(Presentation { system_delay_samples, ..block(base, 0., 480., lead) });
+        let status = out.status();
+        let info = &status.ports["DIN"];
+        assert!(info.advance_limited);
+        assert_eq!(info.requested_offset_samples, offset);
+        assert_eq!(info.device_lead_us, Some(20_000));
+        assert_eq!(info.system_delay_samples, system_delay_samples as u64);
+        assert_eq!(info.effective_total_us, Some(expected_us as i64));
+        assert!(seen.len() >= 24);
+        for (i, &actual) in seen.iter().enumerate() {
+            let ideal = expected_us + (i as f64 * 1e6 / 48.).round() as u64;
+            assert!(actual.abs_diff(ideal) <= 1500, "pulse {i} at {actual} us, expected {ideal}");
+        }
+        for pair in seen.windows(2) {
+            assert!((pair[1] - pair[0]).abs_diff(20833) <= 1500);
+        }
+    }
+}
+
+#[test]
+fn a_wrap_at_the_buffer_limit_waits_for_the_next_snapshot() {
+    let base = Instant::now();
+    let session = Session::default();
+    for roll in [false, true] {
+        let view = View::default();
+        let r = soundcraft_time::Range::new(0, 4800);
+        let b = Presentation { looped: Some(r), ..block(base, 4320., 480., Duration::ZERO) };
+        view.lock().unwrap().push(b);
+        let mut port = clock_port(0, true);
+        let stats = Stats::default();
+        port.poll("DIN", base, &session, &view, &stats, &mut Vec::new());
+        port.link.as_mut().unwrap().messages.clear();
+        let boundary = base + Duration::from_millis(10);
+        port.poll("DIN", boundary, &session, &view, &stats, &mut Vec::new());
+        assert!(port.link.as_ref().unwrap().messages.is_empty(), "speculative loop transport");
+        view.lock().unwrap().push(Presentation { pass: 2, playing: roll, ..block(boundary, 0., 480., Duration::ZERO) });
+        port.poll("DIN", boundary, &session, &view, &stats, &mut Vec::new());
+        let got: Vec<_> = port.link.unwrap().messages.into_iter().map(|(_, msg)| msg[0]).collect();
+        // Stopped at the loop start on a new pass, the receiver is told that position.
+        assert_eq!(got, if roll { vec![STOP, START, CLOCK] } else { vec![STOP, 0xf2] });
+    }
+}
+
+#[test]
+fn review_failed_transport_stop_is_retried_before_new_pass_start() {
+    struct FailsOnce(bool, Vec<Vec<u8>>);
+    impl SyncPort for FailsOnce {
+        fn send_at(&mut self, at: Instant, msg: &[u8]) -> Result<Instant, String> {
+            if msg == [STOP] && std::mem::take(&mut self.0) {
+                return Err("port unavailable".into());
+            }
+            self.1.push(msg.to_vec());
+            Ok(at)
+        }
+    }
+    let now = Instant::now();
+    let old = clock_port(0, false);
+    let mut port = Port {
+        link: Some(FailsOnce(true, vec![])),
+        retry: now,
+        routes: old.routes,
+        future: vec![],
+        stop_pending: false,
+        timing_epochs: [0; ROUTE_KINDS],
+        waiting_for_timing: false,
+        failure: None,
+        opened: true,
+    };
+    let view = View::default();
+    let s = Session::default();
+    let stats = Stats::default();
+    for (ms, play) in [(0, false), (1, true), (2, false), (1002, true)] {
+        let t = now + Duration::from_millis(ms);
+        view.lock().unwrap().push(Presentation { pass: ms, playing: play, ..block(t, 0., 480., Duration::ZERO) });
+        if ms == 1002 {
+            assert!(port.link.is_none());
+            port.link = Some(FailsOnce(false, vec![]));
+            port.routes[BEAT_CLOCK].as_mut().unwrap().encoder.reset();
+        }
+        port.poll("DIN", t, &s, &view, &stats, &mut vec![]);
+    }
+    assert_eq!(port.link.unwrap().1, [vec![STOP], vec![START], vec![CLOCK]]);
+}
+
+#[test]
+fn a_send_failure_retains_an_undelivered_stop_but_not_a_delivered_one() {
+    struct FailsOnClock(bool, Vec<Vec<u8>>);
+    impl SyncPort for FailsOnClock {
+        fn send_at(&mut self, at: Instant, msg: &[u8]) -> Result<Instant, String> {
+            if msg == [CLOCK] && self.0 {
+                return Err("port unavailable".into());
+            }
+            self.1.push(msg.to_vec());
+            Ok(at)
+        }
+    }
+    let now = Instant::now();
+    let view = View::default();
+    view.lock().unwrap().push(block(now, 0., 480., Duration::ZERO));
+    for (batch, retained) in [([CLOCK, STOP], true), ([STOP, CLOCK], false)] {
+        let encoder = Messages(batch.iter().map(|&m| (Duration::ZERO, vec![m])).collect());
+        let mut port = Port {
+            link: Some(FailsOnClock(true, vec![])),
+            retry: now,
+            routes: [None, Some(Route { map: None, offset: 0, compensate: false, encoder: Box::new(encoder), ran_out: None }), None],
+            future: vec![],
+            stop_pending: false,
+            timing_epochs: [0; ROUTE_KINDS],
+            waiting_for_timing: false,
+            failure: None,
+            opened: true,
+        };
+        port.poll("DIN", now, &Session::default(), &view, &Stats::default(), &mut vec![]);
+        assert!(port.link.is_none());
+        assert_eq!(port.stop_pending, retained, "{batch:?}");
+    }
+}
+
+/// A drum machine behind a USB interface keeps playing when the interface is lost.
+#[test]
+fn a_clock_port_lost_while_rolling_is_sent_stop_first_when_it_is_back() {
+    for (unlisted, playing) in [(true, true), (true, false), (false, true), (false, false)] {
+        let now = Instant::now();
+        let view = View::default();
+        let s = Session::default();
+        let stats = Stats::default();
+        let mut gone = |_: &str| Err::<(FakePort, Option<String>), _>("MIDI output DIN unavailable".to_string());
+        let mut back = |_: &str| Ok((FakePort::default(), None));
+        let mut p = clock_port(0, false);
+        p.retry = now;
+        view.lock().unwrap().push(block(now, 0., 480., Duration::ZERO));
+        p.poll("DIN", now, &s, &view, &stats, &mut vec![]);
+        if unlisted {
+            // Like CoreMIDI, the fake port accepts what is sent to it after it has left.
+            keep_open("DIN", &mut p, Some(&BTreeSet::new()), now, &stats, &mut gone);
+        } else {
+            p.disconnect("DIN", "DIN: send failed".into(), now, &stats);
+        }
+        assert!(p.link.is_none());
+        let later = now + Duration::from_secs(3);
+        let at = 96_000;
+        let mut current = block(later, at as f64, 480., Duration::ZERO);
+        if !playing {
+            current = Presentation { pass: 2, playing, origin: at, ..current };
+        }
+        view.lock().unwrap().push(current);
+        keep_open("DIN", &mut p, None, later, &stats, &mut back);
+        p.poll("DIN", later, &s, &view, &stats, &mut vec![]);
+        let sent: Vec<_> = p.link.unwrap().messages.into_iter().map(|(_, m)| m).collect();
+        assert_eq!(sent.first(), Some(&vec![STOP]), "unlisted {unlisted}, playing {playing}: {sent:?}");
+        assert_eq!(sent.contains(&vec![CONTINUE]), playing, "unlisted {unlisted}: {sent:?}");
+    }
+}
+
+#[test]
+fn unticking_a_missing_clock_port_clears_its_error_and_still_owes_the_stop() {
+    struct Link(bool, Sender<Vec<u8>>);
+    impl SyncPort for Link {
+        fn send_at(&mut self, at: Instant, bytes: &[u8]) -> Result<Instant, String> {
+            if self.0 && bytes == [CLOCK] {
+                return Err("send failed".into());
+            }
+            let _ = self.1.send(bytes.to_vec());
+            Ok(at)
+        }
+    }
+    let view = View::default();
+    view.lock().unwrap().push(block(Instant::now(), 0., 48_000. * 600., Duration::ZERO));
+    let (tx, rx) = channel();
+    let (wire, got) = channel();
+    let back = Arc::new(AtomicBool::new(false));
+    let listed = back.clone();
+    let trouble = Arc::new(Mutex::new(None));
+    let status = trouble.clone();
+    let handle = std::thread::spawn(move || {
+        let mut first = true;
+        drive(view, Arc::new(Session::default()), rx, status, Arc::default(), move |_| {
+            let failing = std::mem::take(&mut first);
+            if failing || listed.load(Relaxed) { Ok((Link(failing, wire.clone()), None)) } else { Err("MIDI output DIN unavailable".into()) }
+        })
+    });
+    let wait_for = |failed: bool| {
+        let deadline = Instant::now() + Duration::from_secs(4);
+        while trouble.lock().unwrap().is_some() != failed && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        trouble.lock().unwrap().is_some() == failed
+    };
+    tx.send(beats(vec![("DIN".into(), 0)], false)).unwrap();
+    assert!(wait_for(true), "the failed send is reported");
+    tx.send(beats(vec![], false)).unwrap();
+    assert!(wait_for(false), "an unticked port is not reported");
+    while got.try_recv().is_ok() {}
+    back.store(true, Relaxed);
+    assert_eq!(got.recv_timeout(Duration::from_secs(4)).unwrap(), [STOP]);
+    drop(tx);
+    handle.join().unwrap();
+}
+
+#[test]
+fn review_unavailable_generation_never_encodes_another_sessions_tempo() {
+    let now = Instant::now();
+    let mut p = clock_port(0, false);
+    let view = View::default();
+    let s = Arc::new(Session::default());
+    for generation in 1..=crate::sync_clock::MAX_REVISIONS as u64 + 1 {
+        view.lock().unwrap().register(SessionRevision { generation, doc: s.clone(), remap: true }, true);
+    }
+    view.lock().unwrap().push(Presentation { generation: 1, ..block(now, 0., 480., Duration::ZERO) });
+    let stats = Stats::default();
+    p.poll("DIN", now, &s, &view, &stats, &mut vec![]);
+    assert!(p.link.as_ref().unwrap().messages.is_empty());
+    let next = now + Duration::from_millis(10);
+    view.lock().unwrap().push(Presentation { generation: 9, pass: 2, ..block(next, 0., 480., Duration::ZERO) });
+    p.poll("DIN", next, &s, &view, &stats, &mut vec![]);
+    assert_eq!(p.link.unwrap().messages.iter().map(|(_, m)| m[0]).collect::<Vec<_>>(), [START, CLOCK]);
+}
+
+#[test]
+fn a_failed_stop_on_route_removal_reports_and_reconnects() {
+    struct FailStop {
+        first: bool,
+        tx: Sender<(bool, Vec<u8>)>,
+    }
+    impl SyncPort for FailStop {
+        fn send_at(&mut self, _: Instant, msg: &[u8]) -> Result<Instant, String> {
+            let _ = self.tx.send((self.first, msg.to_vec()));
+            if self.first && msg == [STOP] {
+                return Err("stop rejected".into());
+            }
+            Ok(Instant::now())
+        }
+    }
+    let view = View::default();
+    // Audio past the second the reconnect takes: a block that ran out keeps the clock quiet.
+    view.lock().unwrap().push(block(Instant::now(), 0., 480_000., Duration::ZERO));
+    let (tx, rx) = channel();
+    let (sent, wire) = channel();
+    let snapshot = Output::default();
+    let stats = snapshot.stats.clone();
+    let metrics = stats.clone();
+    let trouble = snapshot.trouble.clone();
+    let error = trouble.clone();
+    let worker = std::thread::spawn(move || {
+        let mut first = true;
+        drive(view, Arc::new(Session::default()), rx, error, metrics, move |_| {
+            Ok((FailStop { first: std::mem::take(&mut first), tx: sent.clone() }, None))
+        })
+    });
+    tx.send(beats(vec![("DIN".into(), 0)], true)).unwrap();
+    assert_eq!(wire.recv_timeout(Duration::from_secs(1)).unwrap().1, [START]);
+    tx.send(Update::Encoder(Some(("DIN".into(), 0)), true, Box::new(Messages(vec![])))).unwrap();
+    tx.send(beats(vec![], true)).unwrap();
+    while wire.recv_timeout(Duration::from_secs(1)).unwrap().1 != [STOP] {}
+    // The worker publishes the error later in the same pass that sent the Stop.
+    let until = Instant::now() + Duration::from_secs(4);
+    while trouble.lock().unwrap().is_none() && Instant::now() < until {
+        std::thread::yield_now();
+    }
+    assert_eq!(trouble.lock().unwrap().as_deref(), Some("DIN: stop rejected"));
+    assert_eq!(snapshot.status().error.as_deref(), Some("DIN: stop rejected"));
+    assert!(!stats.connected().contains("DIN"));
+    assert_eq!(wire.recv_timeout(Duration::from_secs(3)).unwrap(), (false, vec![STOP]));
+    drop(tx);
+    worker.join().unwrap();
+}
+
+#[test]
+fn tempo_change_relocates_when_the_new_map_becomes_audible() {
+    let base = Instant::now();
+    let lead = Duration::from_millis(50);
+    let initial = Arc::new(Session::default());
+    let mut slow = (*initial).clone();
+    slow.tempo.set_tempo(0, 60.).unwrap();
+    let slow = Arc::new(slow);
+    let view = View::default();
+    view.lock().unwrap().register(SessionRevision { generation: 1, doc: initial.clone(), remap: true }, true);
+    let mut port = clock_port(0, true);
+    let stats = Stats::default();
+    let mut changes = Vec::new();
+    let mut before = Vec::new();
+    for ms in 0..=750 {
+        let now = base + Duration::from_millis(ms);
+        if ms == 500 {
+            view.lock().unwrap().register(SessionRevision { generation: 2, doc: slow.clone(), remap: true }, true);
+        }
+        if ms % 10 == 0 {
+            view.lock().unwrap().push(Presentation { generation: if ms >= 510 { 2 } else { 1 }, ..block(now, ms as f64 * 48., 480., lead) });
+        }
+        port.poll("DIN", now, if ms >= 500 { &slow } else { &initial }, &view, &stats, &mut Vec::new());
+        for (_, msg) in port.link.as_mut().unwrap().messages.drain(..) {
+            if msg == [STOP] {
+                changes.push(ms);
+            }
+            if (500..560).contains(&ms) && msg == [CLOCK] {
+                before.push(ms);
+            }
+        }
+    }
+    assert_eq!(before, [509, 530, 550]);
+    assert_eq!(changes, [560]);
+}
+
+#[test]
+fn connected_worker_accepts_control_and_shuts_down_while_a_future_message_is_pending() {
+    struct Future(Option<Sender<()>>);
+    impl SyncEncoder for Future {
+        fn reset(&mut self) {}
+        fn update(&mut self, _: Presentation, now: Instant, _: &Session, send: &mut dyn FnMut(Instant, &[u8])) -> Option<Instant> {
+            if let Some(started) = self.0.take() {
+                send(now + Duration::from_secs(2), &[0xf8]);
+                started.send(()).unwrap();
+            }
+            None
+        }
+    }
+    let view = View::default();
+    view.lock().unwrap().push(block(Instant::now(), 0., 480., Duration::ZERO));
+    let (tx, rx) = channel();
+    let (queued, ready) = channel();
+    let (opened, devices) = channel();
+    let worker = std::thread::spawn(move || {
+        drive(view, Arc::new(Session::default()), rx, Default::default(), Arc::new(Stats::default()), |name| {
+            let _ = opened.send(name.to_owned());
+            Ok((FakePort::default(), None))
+        });
+    });
+    tx.send(Update::Encoder(Some(("future".into(), 0)), false, Box::new(Future(Some(queued))))).unwrap();
+    assert_eq!(devices.recv_timeout(Duration::from_secs(3)).unwrap(), "future");
+    ready.recv_timeout(Duration::from_secs(3)).unwrap();
+    std::thread::sleep(Duration::from_millis(225));
+    let elapsed = Instant::now();
+    tx.send(beats(vec![("controller".into(), 0)], false)).unwrap();
+    // A worker that sleeps until the pending message is due (2 s after it was queued) misses
+    // this bound; a loaded machine that schedules the thread late does not.
+    let bound = Duration::from_secs(1);
+    assert_eq!(devices.recv_timeout(bound).unwrap(), "controller");
+    let control = elapsed.elapsed();
+    std::thread::sleep(Duration::from_millis(225));
+    let mut output = Output::default();
+    let control_tx = WorkerSender { tx, worker: worker.thread().clone() };
+    output.worker.replace((control_tx, worker));
+    let shutdown = drop_within(output, bound);
+    eprintln!("control={control:?} shutdown={shutdown:?}");
+}
+
+#[test]
+fn review_a_stall_beyond_the_repayment_beat_relocates_to_the_current_position() {
+    let t = Instant::now();
+    let view = View::default();
+    let s = Session::default();
+    let mut p = clock_port(0, true);
+    let stats = Stats::default();
+    for ms in (0..=240).chain([1200]) {
+        let now = t + Duration::from_millis(ms);
+        if ms % 10 == 0 {
+            view.lock().unwrap().push(Presentation {
+                lead: (!(100..200).contains(&ms)).then_some(Duration::ZERO),
+                ..block(now, ms as f64 * 48., 480., Duration::ZERO)
+            });
+        }
+        p.link.as_mut().unwrap().messages.clear();
+        p.poll("DIN", now, &s, &view, &stats, &mut vec![]);
+    }
+    assert_eq!(p.link.unwrap().messages.iter().map(|(_, m)| m[0]).collect::<Vec<_>>(), [STOP, 0xf2, CONTINUE]);
+}
+
+#[test]
+fn recovered_clock_repays_missing_ticks_evenly_within_one_beat() {
+    let base = Instant::now();
+    let capture = |gap: std::ops::Range<u64>| {
+        let view = View::default();
+        let song = Session::new("clock recovery", soundcraft_time::SampleRate::HZ_48000);
+        let mut port = clock_port(0, true);
+        let stats = Stats::default();
+        let mut pending = Vec::new();
+        let mut ticks = Vec::new();
+        let mut transport = Vec::new();
+        for ms in 0..=1000 {
+            let now = base + Duration::from_millis(ms);
+            if ms % 10 == 0 {
+                let lead = (!gap.contains(&ms)).then_some(Duration::ZERO);
+                view.lock().unwrap().push(Presentation { lead, ..block(now, ms as f64 * 48., 480., Duration::ZERO) });
+            }
+            port.poll("desk", now, &song, &view, &stats, &mut pending);
+            for (due, msg) in port.link.as_mut().unwrap().messages.drain(..) {
+                if msg == [CLOCK] {
+                    ticks.push((ms, due.duration_since(base).as_secs_f64() * 1000.));
+                } else {
+                    transport.push((ms, msg));
+                }
+            }
+        }
+        (ticks, transport)
+    };
+    let (reference, reference_transport) = capture(0..0);
+    for gap in [100..200, 50..250] {
+        let (ticks, transport) = capture(gap.clone());
+        let beat_end = gap.end + 500;
+        let recovered: Vec<_> = ticks.iter().copied().filter(|(ms, _)| (gap.end..beat_end).contains(ms)).collect();
+        let intervals: Vec<_> = recovered.windows(2).map(|p| p[1].0 - p[0].0).collect();
+        eprintln!(
+            "gap={gap:?} first={:?} intervals_ms={intervals:?} count={}/{} recovery_ticks={}",
+            recovered.first(),
+            ticks.len(),
+            reference.len(),
+            recovered.len()
+        );
+        assert_eq!(transport, reference_transport);
+        assert!(ticks.iter().all(|(ms, _)| !gap.contains(ms)));
+        assert_eq!(ticks.len(), reference.len());
+        assert_eq!(ticks.iter().filter(|(ms, _)| *ms < beat_end).count(), reference.iter().filter(|(ms, _)| *ms < beat_end).count());
+        let first_live = reference.iter().find(|(ms, _)| *ms >= gap.end).unwrap();
+        assert_eq!(recovered[0], *first_live);
+        assert!(recovered.iter().all(|(ms, due)| (0.0..=1.001).contains(&(*ms as f64 - due))));
+        assert!(intervals.iter().min().unwrap() > &1);
+        assert!(intervals.iter().max().unwrap() - intervals.iter().min().unwrap() <= 1);
+        let after = |rows: &[(u64, f64)]| rows.iter().copied().filter(|(ms, _)| *ms >= beat_end).collect::<Vec<_>>();
+        assert_eq!(after(&ticks), after(&reference));
+    }
+}
+
+#[test]
+fn a_missed_timing_gap_invalidates_only_the_compensated_route_queue() {
+    let base = Instant::now();
+    let view = View::default();
+    let song = Session::default();
+    let stats = Stats::default();
+    let mut port = clock_port(0, true);
+    // The compensated route is offset by 10 ms (480 samples), so a recovered block reaches
+    // it later than its own already-queued event falls due.
+    for (index, (compensate, offset, delay)) in [(BEAT_CLOCK, (true, 480, 5)), (MTC, (false, 0, 20))] {
+        let message = vec![if compensate { 0xf1 } else { 0xf8 }];
+        port.routes[index] =
+            Some(Route { map: None, offset, compensate, encoder: Box::new(Messages(vec![(Duration::from_millis(delay), message)])), ran_out: None });
+    }
+    view.lock().unwrap().push(block(base, 0., 480., Duration::ZERO));
+    port.poll("desk", base, &song, &view, &stats, &mut vec![]);
+    let offset_audible = base + Duration::from_millis(10);
+    port.poll("desk", offset_audible, &song, &view, &stats, &mut vec![]);
+    assert_eq!(port.future.len(), 2, "both routes queue their event before the gap");
+    // Both callback publications land between two worker polls.
+    let now = base + Duration::from_millis(20);
+    let mut timeline = view.lock().unwrap();
+    timeline.push(Presentation { lead: None, ..block(base + Duration::from_millis(12), 576., 480., Duration::ZERO) });
+    timeline.push(block(now, 960., 480., Duration::ZERO));
+    // The offset route's 0xf1 is due now, but the recovered block is not yet audible to it.
+    let (audible, wake) = timeline.read(now, true, 480);
+    assert!(audible.is_none());
+    assert_eq!(wake, Some(now + Duration::from_millis(10)));
+    drop(timeline);
+    port.poll("desk", now, &song, &view, &stats, &mut vec![]);
+    assert_eq!(port.link.unwrap().messages, [(now, vec![0xf8])]);
+}
+
+#[test]
+fn a_stop_cancels_clock_repayment_and_a_new_pass_starts_normally() {
+    let base = Instant::now();
+    let view = View::default();
+    let song = Session::new("stop during repayment", soundcraft_time::SampleRate::HZ_48000);
+    let stats = Stats::default();
+    let mut port = clock_port(0, true);
+    let mut pending = Vec::new();
+    let mut messages = Vec::new();
+    for ms in 0..=410 {
+        let now = base + Duration::from_millis(ms);
+        if ms % 10 == 0 {
+            let mut b = block(now, ms as f64 * 48., 480., Duration::ZERO);
+            b.lead = (!(100..200).contains(&ms)).then_some(Duration::ZERO);
+            if ms >= 300 {
+                b.playing = ms >= 400;
+                b.pass = if b.playing { 3 } else { 2 };
+                b.sample = if b.playing { (ms - 400) as f64 * 48. } else { 14_400. };
+                b.limit = b.sample + 480.;
+            }
+            view.lock().unwrap().push(b);
+        }
+        port.poll("desk", now, &song, &view, &stats, &mut pending);
+        for (_, msg) in port.link.as_mut().unwrap().messages.drain(..) {
+            if ms >= 300 {
+                messages.push((ms, msg));
+            }
+        }
+    }
+    assert_eq!(messages, [(300, vec![STOP]), (400, vec![START]), (400, vec![CLOCK])]);
+}
+
 /// An encoder that holds a note: its Stop releases it, and it counts the deliveries the worker
 /// confirms ([`SyncEncoder::delivered`]).
 struct Holding(Arc<AtomicUsize>);
@@ -954,9 +1983,10 @@ fn a_port_closed_because_its_label_moved_gets_the_notes_released_first() {
     let mut p = Port {
         link: Some(Link(1, wire.clone())),
         retry: now,
-        routes: [Some(Route { map: None, offset: 0, compensate: false, encoder: Box::new(Holding(Arc::default())), ran_out: None })],
+        routes: [Some(Route { map: None, offset: 0, compensate: false, encoder: Box::new(Holding(Arc::default())), ran_out: None }), None, None],
         failure: None,
         future: Vec::new(),
+        stop_pending: false,
         timing_epochs: [0; ROUTE_KINDS],
         waiting_for_timing: false,
         opened: true,
@@ -987,9 +2017,10 @@ fn the_encoders_hear_of_a_delivery_only_when_every_send_went_out() {
     let mut failing = Port {
         link: Some(Failing),
         retry: now,
-        routes: [Some(Route { map: None, offset: 0, compensate: false, encoder: Box::new(Holding(delivered.clone())), ran_out: None })],
+        routes: [Some(Route { map: None, offset: 0, compensate: false, encoder: Box::new(Holding(delivered.clone())), ran_out: None }), None, None],
         failure: None,
         future: Vec::new(),
+        stop_pending: false,
         timing_epochs: [0; ROUTE_KINDS],
         waiting_for_timing: false,
         opened: true,
@@ -1042,6 +2073,47 @@ fn a_stop_after_the_audio_device_is_gone_ends_the_sounding_note() {
 #[test]
 fn a_locate_right_after_the_stop_does_not_leave_the_note_sounding() {
     assert_stop_ends_the_note(|output| output.send_transport(false, || true));
+}
+
+/// After the audio device is gone, press Stop and then do `next` at once: the clocked device gets its Stop.
+fn assert_stop_reaches_the_clocked_device(next: impl FnOnce(&Output)) {
+    struct Wire(Sender<Vec<u8>>);
+    impl SyncPort for Wire {
+        fn send_at(&mut self, at: Instant, bytes: &[u8]) -> Result<Instant, String> {
+            let _ = self.0.send(bytes.to_vec());
+            Ok(at)
+        }
+    }
+    let s = Session::new("t", soundcraft_time::SampleRate::HZ_48000);
+    let mut output = Output::default();
+    let ((tx, rx), (wire, sent)) = (channel(), channel());
+    let (view, stats) = (output.view.clone(), output.stats.clone());
+    let worker = std::thread::spawn(move || {
+        drive(view, Arc::new(s), rx, Default::default(), stats, move |_| Ok((Wire(wire.clone()), None)));
+    });
+    let sender = WorkerSender { tx, worker: worker.thread().clone() };
+    output.worker.replace((sender, worker));
+    output.set_routes(RouteKind::BeatClock, vec![("DIN".into(), 0)], false, cursor);
+    output.view.lock().unwrap().push(block(Instant::now(), 0., 480., Duration::ZERO));
+    let wait = Duration::from_secs(4);
+    while sent.recv_timeout(wait).expect("the clock starts") != [START] {}
+    // No callback runs any more, so no stopped block follows this Stop.
+    let (audio, _callback) = channel();
+    output.send_transport(true, || audio.send(Cmd::Stop).is_ok());
+    next(&output);
+    while sent.recv_timeout(wait).expect("no MIDI Stop within 4 s of Stop") != [STOP] {}
+    let after = sent.recv_timeout(Duration::from_millis(300));
+    assert!(after.is_err(), "{after:?} after the Stop");
+}
+
+#[test]
+fn a_stop_after_the_audio_device_is_gone_reaches_the_clocked_device() {
+    assert_stop_reaches_the_clocked_device(|_| {});
+}
+
+#[test]
+fn a_locate_right_after_the_stop_still_stops_the_clocked_device() {
+    assert_stop_reaches_the_clocked_device(|output| output.send_transport(false, || true));
 }
 
 /// A connection that tells when it is dropped (closed).

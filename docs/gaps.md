@@ -16,7 +16,7 @@ When you close a gap, delete its entry (or shrink it) in the same PR, and bump t
 | # | Gap | Dimension | Doc | Est. (h) |
 |---|---|---|---|---:|
 | G-01 | **Alpha blocker.** Output routing to named paths within the main mix's width on every system, and to every interface output on Core Audio, and on WASAPI through further output devices; no input mapping or duplex low-latency path (device, rate and buffer choice done; ASIO opt-in) | Hardware | [hardware-parity.md](hardware-parity.md) | 15–25 |
-| G-02 | **Alpha blocker.** MIDI devices: virtual input tested; physical record/playback checks on current macOS and Windows builds remain; tracks play to external MIDI ports (checked on macOS with a hardware synth, and on Windows with virtual ports and a TASCAM Model 12 over USB). No thru to gear, clock or loop/merge recording | Hardware / MIDI | [hardware-parity.md](hardware-parity.md) | 8–15 |
+| G-02 | **Alpha blocker.** MIDI devices: virtual input tested; physical record/playback checks on current macOS and Windows builds remain; tracks play to external MIDI ports (checked on macOS with a hardware synth, and on Windows with virtual ports and a TASCAM Model 12 over USB). No thru to gear or loop/merge recording | Hardware / MIDI | [hardware-parity.md](hardware-parity.md) | 8–15 |
 | G-03 | **Alpha blocker.** Session exchange remains incomplete (AAF import of external WAV, linked MXF and embedded PCM; OMF import of embedded PCM; no AAF/OMF export or `.ptx`) | File formats | [file-format-parity.md](file-format-parity.md) | 50–90 |
 | G-04 | Open correctness bugs in features counted as done (~25 issues) | Stability | this file | 25–40 |
 | G-05 | (Entitlement part: alpha blocker for the mix row) Third-party VST3s blocked in the signed macOS build | Ecosystem | [plugin-parity.md](plugin-parity.md) | 5–10 |
@@ -25,7 +25,7 @@ When you close a gap, delete its entry (or shrink it) in the same PR, and bump t
 | G-08 | Built-in plugin catalogue thin and unverified | Features | [plugin-parity.md](plugin-parity.md) | 80–120 |
 | G-09 | English-first UI with pt-BR and zh-Hans catalogs (neither native-reviewed); all fixed UI strings covered, CJK fallback ships, no other Pro Tools languages and no RTL/complex-script shaping | Localization | [localization-parity.md](localization-parity.md) | 55–90 |
 | G-10 | No control surfaces (HUI/MCU, EUCON) | Hardware | [hardware-parity.md](hardware-parity.md) | 40–70 |
-| G-11 | No external sync (MTC, LTC, MIDI clock, video reference) | Hardware | [hardware-parity.md](hardware-parity.md) | 15–25 |
+| G-11 | External MIDI sync, LTC and video reference | Hardware | [hardware-parity.md](hardware-parity.md) | TBD |
 | G-12 | Immersive delivery: no Dolby Atmos/ADM BWF, MPEG-H, binaural | Features | [file-format-parity.md](file-format-parity.md) | 50–80 |
 | G-13 | Sidechain inputs, ARA, out-of-process plugin sandboxing | Ecosystem | [plugin-parity.md](plugin-parity.md) | 30–50 |
 | G-14 | Windows/Linux/Web exercised only lightly at runtime; tests on Windows and macOS run only for some PRs | Platforms / Stability | this file | 20–40 |
@@ -215,16 +215,16 @@ When you close a gap, delete its entry (or shrink it) in the same PR, and bump t
   Linux yet.
 - **Missing:** MIDI Thru to external gear, note chasing, a default program and bank per track,
   several destinations per track, MIDI mute and solo on instrument tracks, the Global MIDI
-  Playback Offset, MIDI clock/MTC out, loop and merge recording (a MIDI take replaces what it covers; a loop pass piles every
+  Playback Offset, loop and merge recording (a MIDI take replaces what it covers; a loop pass piles every
   pass into one clip), audition from the MIDI editor (`midi_editor.rs:288`), MIDI
   input on FreeBSD and the web. `setup.midi_input_devices` switches the devices in the app. Setup › MIDI › MIDI Studio opens Audio MIDI Setup
   on macOS, whose device names SoundCraft lists, as in Pro Tools (Reference Guide p.196); Windows
   and Linux have no MIDI Studio Setup window (custom names for MIDI ports and instruments, p.201–203)
   and the item says so; `setup.midi_studio`'s `devices` list is still only names in the session.
 - **Impact:** you can play and record a keyboard and play hardware synths from tracks, but not
-  play them live through SoundCraft or sync other gear.
-- **Estimate:** ≈ 8–15 h (thru, note chasing and default programs, clock out, merge/loop takes,
-  controller path).
+  play them live through SoundCraft. See G-11 for device synchronization.
+- **Estimate:** ≈ 8–15 h (thru, note chasing and default programs, merge/loop takes, controller
+  path).
 
 ### G-03. Session interchange with Pro Tools
 
@@ -353,8 +353,10 @@ switch. ≈ 40–70 h for HUI/MCU plus a mapping layer; hardware needed to verif
 
 ### G-11. Sync
 
-No MTC/LTC chase or generation, no MIDI Beat Clock (`setup.midi_beat_clock` stores a flag only),
-no video reference or word clock awareness, no Satellite-style linking. ≈ 15–25 h after G-01/G-02.
+- MIDI Beat Clock output follows session tempo and supports calibrated destinations. See [hardware parity](hardware-parity.md#sync-and-video-hardware).
+- MTC generation and chase are open.
+- Following external MIDI Beat Clock is open.
+- LTC, video reference, word clock and Satellite-style linking remain open.
 
 ### G-12. Immersive delivery
 

@@ -348,8 +348,10 @@ the selector reads "(unavailable)". Port names are the labels `ui.inspect` lists
   MIDI output), `midi_outputs` (each routed track: `track`, `name`, `output`, `connected`, null
   while the port list is unknown), `midi_output_error` (every failing port, joined with "; ") and
   `midi_output_status` (the output worker's diagnostics: messages `sent`, lateness percentiles in
-  microseconds, the output lead and, per port, `connected`, `notes_enabled` and
-  `notes_total_us`, the delay applied).
+  microseconds, the output lead and, per port, `connected`, and for each kind of output on it
+  `notes_enabled`, `beat_clock_enabled`, `mtc_enabled` with `notes_total_us`,
+  `beat_clock_total_us`, `mtc_total_us`, the delay applied); `setup.midi_sync_status` returns the
+  same diagnostics.
 
 Note audition: `midi.audition {"track":"Keys","note":60,"on":true}` plays one note on a MIDI or
 instrument track's instrument, as pressing a piano key, a fret or a note in the MIDI Editor does; the

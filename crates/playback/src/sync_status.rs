@@ -40,7 +40,12 @@ pub struct MidiSyncStatus {
     /// `"MIDI output <port> unavailable"`) joined with `"; "`, or a worker startup
     /// error. `None` while every destination works.
     pub error: Option<String>,
+    /// Position messages delivered to a port: Song Position Pointer (F2) and
+    /// System Exclusive (F0, the MTC full-frame message) sends.
+    pub position_sends: u64,
     pub session_backlog_drops: u64,
+    pub catch_up_sends: u64,
+    pub stale_dropped: u64,
     pub lateness_buckets: [u64; 7],
     pub lateness_p50_us: u64,
     pub lateness_p95_us: u64,
@@ -67,4 +72,8 @@ pub struct PortTiming {
     /// MIDI or instrument tracks play their clips to this port.
     pub notes_enabled: bool,
     pub notes_total_us: Option<i64>,
+    pub beat_clock_enabled: bool,
+    pub mtc_enabled: bool,
+    pub beat_clock_total_us: Option<i64>,
+    pub mtc_total_us: Option<i64>,
 }

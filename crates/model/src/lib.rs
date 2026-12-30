@@ -6,6 +6,7 @@
 
 mod instrument;
 mod live;
+mod midi_beat_clock;
 mod midi_input;
 mod midi_output;
 mod palette;
@@ -13,6 +14,7 @@ mod palette;
 pub use craft_scraft_format::*;
 pub use instrument::{INSTRUMENT_AUTO_SLOT, TrackPlugins, auto_param_label, parse_auto_param};
 pub use live::{LivePlugins, LiveSlot};
+pub use midi_beat_clock::MidiBeatClock;
 pub use midi_input::{MidiInput, is_control_port};
 pub use midi_output::MidiOutput;
 pub use palette::{PALETTE_COLUMNS, PALETTE_LEN, PALETTE_ROWS, palette_color, palette_index_color};

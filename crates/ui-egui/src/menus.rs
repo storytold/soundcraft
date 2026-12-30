@@ -244,6 +244,7 @@ const DIALOG_COMMANDS: &[&str] = &[
     "edit.fades_create",
     "setup.session",
     "setup.midi_input_filter",
+    "setup.midi_beat_clock",
     "event.add_key_change",
     "setup.current_timecode",
     "setup.current_feet_frames",
@@ -927,6 +928,11 @@ pub fn invoke_menu(app: &mut SoundApp, id: &str, path: &str) {
         app.ui.audiosuite = p.get("process").and_then(Value::as_str).map(str::to_string);
         return;
     }
+    if id == "setup.midi_beat_clock" {
+        app.migrate_midi_sync();
+        app.dialogs.open_beat_clock(&app.ui.midi_sync);
+        return;
+    }
     if id == "event.meter" {
         let s = app.engine.session();
         let tick = s.tempo.samples_to_ticks(s.edit.selection.start, s.sample_rate);
@@ -1060,6 +1066,10 @@ pub fn invoke_shortcut_dialog(app: &mut SoundApp, id: &str) -> bool {
     if refuse_while_recording(app, id).is_some() {
         return true;
     }
+    if id == "setup.midi_beat_clock" {
+        app.migrate_midi_sync();
+        return app.dialogs.open_beat_clock(&app.ui.midi_sync);
+    }
     if id == "setup.preferences" {
         if preferences_menu_enabled(app) {
             let _ = app.run(id, json!({"value": true}));
@@ -1105,8 +1115,8 @@ fn plugin_slot_command(app: &mut SoundApp, p: &Value) -> Result<Value, String> {
     Ok(json!({"value": true, "track": track.0, "slot": slot}))
 }
 
-/// The commands that are kept beside the window they act on: a plugin's window and thumbnail, the Video window, and Keyboard
-/// Shortcuts with `ui.shortcut`; and `ui.src_quality`. `None` for any other id.
+/// The commands that are kept beside the window they act on: a plugin's window and thumbnail, the Video window, Keyboard
+/// Shortcuts with `ui.shortcut`, and MIDI Beat Clock; and `ui.src_quality`. `None` for any other id.
 fn window_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<Value, String>> {
     if id == "ui.plugin_thumbnail" {
         return Some(crate::plugin_thumbnails::command(app, p));
@@ -1115,6 +1125,7 @@ fn window_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<Valu
         .or_else(|| crate::video_window::command(app, id, p))
         .or_else(|| crate::panels::keyboard_shortcuts::command(app, id, p))
         .or_else(|| (id == "ui.shortcut").then(|| crate::keymap::command(app, p)))
+        .or_else(|| matches!(id, "setup.midi_beat_clock" | "setup.midi_sync_status").then(|| app.sync_command(id, p)))
         .or_else(|| (id == "ui.src_quality").then(|| src_quality_command(app, p)))
 }
 

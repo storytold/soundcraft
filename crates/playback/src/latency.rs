@@ -658,6 +658,12 @@ impl ReportedLatency {
         self.lost.store(true, Relaxed);
     }
 
+    /// Whether the stream that plays now is lost, after another one was opened beside it or took its place.
+    #[cfg(any(target_os = "windows", test))]
+    pub(crate) fn follow(&self, lost: bool) {
+        self.lost.store(lost, Relaxed);
+    }
+
     /// The last plausible report, or `None` before the stream reported one or after it was lost.
     pub fn get(&self) -> Option<Duration> {
         if self.lost.load(Relaxed) {
@@ -1274,6 +1280,15 @@ mod tests {
         assert_eq!(latency.get(), None, "a callback after the error does not bring them back");
         assert_eq!(latency.recent(), None);
         assert_eq!(latency.last_report(), Some(Duration::from_micros(6750)), "timing keeps the last report");
+    }
+
+    #[test]
+    fn a_stream_that_takes_over_from_a_lost_one_shows_its_latency() {
+        let latency = ReportedLatency::default();
+        latency.lose();
+        latency.follow(false);
+        latency.observe(Some(Duration::from_micros(6750)), 480, 48_000);
+        assert_eq!(latency.get(), Some(Duration::from_micros(6750)));
     }
 
     #[test]

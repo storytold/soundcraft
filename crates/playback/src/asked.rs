@@ -102,6 +102,8 @@ mod tests {
                 plays: AtomicU64::new(0),
                 side: Arc::new(Mutex::new(Side::new(48_000.0, channel().1))),
                 _stream: None,
+                #[cfg(target_os = "windows")]
+                wasapi_recovery: None,
                 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
                 sync_output: Mutex::default(),
                 late: Mutex::new(None),

@@ -183,3 +183,18 @@ fn the_instruments_view_holds_an_instrument_tracks_midi_output() {
     assert_eq!(output(&h, "Bass").as_deref(), Some("MIDI:1:IAC Bus 1"));
     assert_eq!(selector_value(&h, "Bass"), "IAC Bus 1 ch 1");
 }
+
+/// A track too short for the MIDI output row and the moved readouts keeps its volume and pan readouts,
+/// as an audio track of that height does; a taller one has both.
+#[test]
+fn a_mid_height_midi_track_keeps_its_volume_readout() {
+    let mut h = harness(MainWindow::Edit);
+    for (height, selector_shown) in [(80.0, false), (120.0, true)] {
+        h.state_mut().run("track.height", json!({"tracks": ["Synth", "Bass", "Vox"], "height": height})).unwrap();
+        h.run_steps(4);
+        for name in ["Synth", "Bass", "Vox"] {
+            assert!(h.query_by_label_contains(&format!("{name} volume")).is_some(), "{name} at {height} points shows its volume readout");
+        }
+        assert_eq!(h.query_by_label("MIDI output for Synth").is_some(), selector_shown, "MIDI output selector at {height} points");
+    }
+}

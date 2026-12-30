@@ -40,7 +40,7 @@ pub fn loops(range: Range) -> bool {
 /// Input width at the selected rate without opening a recording stream: the width the
 /// recorder would open, for the routing menus and new-track defaults.
 pub fn input_channels(cfg: &AudioConfig) -> usize {
-    devices::candidates(cfg, false)
+    devices::candidates(cfg, false, None)
         .0
         .into_iter()
         .find_map(|device| record::input_config(&device, cfg).ok())
@@ -48,6 +48,8 @@ pub fn input_channels(cfg: &AudioConfig) -> usize {
 }
 
 mod asked;
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+mod beat_clock;
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 pub mod sync_clock;
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
@@ -61,8 +63,12 @@ pub use sync_status::{MidiSyncStatus, OutputLeadSource, OutputTimingIssue};
 pub fn max_sync_offset_samples(sr: soundcraft_time::SampleRate) -> i64 {
     sr.samples(0.25)
 }
-/// Labels of the MIDI output ports a track can play to. Two ports with the same name get
-/// numbered labels ("DIN", "DIN (2)").
+/// Named destinations offered by the native MIDI Beat Clock setup dialog.
+pub fn midi_clock_outputs() -> Result<Vec<String>, String> {
+    midi_sync_outputs()
+}
+/// Labels of the MIDI output ports a track or a sync protocol can send to. Two ports with the
+/// same name get numbered labels ("DIN", "DIN (2)").
 pub fn midi_sync_outputs() -> Result<Vec<String>, String> {
     Ok(midi_sync_output_ids(&BTreeMap::new())?.into_keys().collect())
 }
@@ -148,6 +154,8 @@ mod preview;
 mod priority;
 mod queue;
 mod stream;
+#[cfg(target_os = "windows")]
+mod stream_recovery;
 
 use callback::{AudioState, Fault, PublicationSlot, Side, take_meter_snapshot};
 #[cfg(test)]
@@ -157,8 +165,8 @@ use callback::{guarded_block, stalled};
 #[cfg(test)]
 use stream::{NoneWorked, first_open, pick_output_config, pick_wider_output_config, requested_rates, throwaway_read};
 use stream::{
-    Opened, Output, OutputAttempt, RATE_SETTLE, ReturnedOnDrop, Source, Throwaway, build_format, first_started, first_working, output_attempts,
-    output_config, probe_config, running_buffer, settle_rate_switch, start_stream, throwaway_output,
+    Opened, Output, OutputAttempt, RATE_SETTLE, ReturnedOnDrop, Throwaway, first_started, first_working, output_attempts, output_config,
+    probe_config, running_buffer, settle_rate_switch, start_stream, throwaway_output,
 };
 
 /// The highest peak of each channel of the AFL/PFL listen bus (an array this wide has no `Default`).
@@ -442,6 +450,9 @@ pub struct Player {
     plays: AtomicU64,
     side: Arc<Mutex<Side>>,
     _stream: Option<Held>,
+    /// Goes with the stream: it holds the audio state too.
+    #[cfg(target_os = "windows")]
+    wasapi_recovery: Option<stream_recovery::Recovery>,
     /// The output device's answer when it had not come within [`OPEN_LIMIT`] (see
     /// [`Player::late_output`]), or the open that has yet to ask for it; `None` once the answer was
     /// taken, and when it came in time.
@@ -588,7 +599,10 @@ struct OpenOutput {
     asio_device: Option<cpal::Device>,
     /// What reopens an idle ASIO stream that ran slow or whose device was away.
     #[cfg(all(windows, feature = "asio"))]
-    recovery: Option<asio_recovery::native::Recovery>,
+    asio_recovery: Option<asio_recovery::native::Recovery>,
+    /// What replaces a WASAPI stream whose output timing went stale.
+    #[cfg(target_os = "windows")]
+    wasapi_recovery: Option<stream_recovery::Recovery>,
 }
 
 /// An output device's answer that did not come within the time limit.
@@ -626,7 +640,14 @@ impl Player {
     /// [`Player::with_config`] for a session whose plugin slots have state generations already
     /// (see [`Player::update_session`]), so its instances aren't made again on the next update.
     pub fn with_generations(session: Arc<Session>, gens: &StateGenerations, cfg: &AudioConfig) -> Player {
-        Player::start(session, gens, cfg, false)
+        Player::start(session, gens, cfg, None, false)
+    }
+
+    /// [`Player::with_generations`] for reconnecting the named physical output (one the user chose by name; with the
+    /// system default chosen, the app reopens with `with_generations` instead). If it is still unavailable, use the
+    /// silent clock. An explicit device change belongs to Setup > Playback Engine.
+    pub fn reconnect_output(session: Arc<Session>, gens: &StateGenerations, cfg: &AudioConfig, name: &str) -> Player {
+        Player::start(session, gens, cfg, Some(name), false)
     }
 
     /// [`Player::with_config`] for a reopen after the device asked for it (a reset). It asks the
@@ -643,11 +664,11 @@ impl Player {
     /// [`Player::reopened_after_reset`] for a session whose plugin slots have state generations
     /// already (see [`Player::with_generations`]).
     pub fn reopened_after_reset_with_generations(session: Arc<Session>, gens: &StateGenerations, cfg: &AudioConfig) -> Player {
-        Player::start(session, gens, cfg, true)
+        Player::start(session, gens, cfg, None, true)
     }
 
-    fn start(session: Arc<Session>, gens: &StateGenerations, cfg: &AudioConfig, keep_device_rate: bool) -> Player {
-        let mut p = Player::open(Arc::clone(&session), cfg, keep_device_rate);
+    fn start(session: Arc<Session>, gens: &StateGenerations, cfg: &AudioConfig, required_output: Option<&str>, keep_device_rate: bool) -> Player {
+        let mut p = Player::open(Arc::clone(&session), cfg, required_output, keep_device_rate);
         p.keeps_device_rate = keep_device_rate;
         p.started(session, gens)
     }
@@ -841,6 +862,18 @@ impl Player {
         self.fault.stalled_at.load(Ordering::Relaxed) == self.fault.beats.load(Ordering::Relaxed).wrapping_add(1)
     }
 
+    /// Service a stopped transport's output timing recovery. The caller includes any
+    /// pending transport starts and active recording in the safety check. `true` when the output was
+    /// replaced: the session goes to it again ([`Player::update_session`]), as a lost one takes none.
+    pub fn service_output_recovery(&mut self, safe_to_switch: bool) -> bool {
+        #[cfg(target_os = "windows")]
+        if let Some(recovery) = &mut self.wasapi_recovery {
+            return recovery.service(safe_to_switch, &self.shared, &mut self._stream, &mut self.fault);
+        }
+        let _ = safe_to_switch;
+        false
+    }
+
     /// How the realtime path has kept up since the output opened or the last
     /// [`Player::take_health`]: callbacks, device-reported underruns, late callbacks and the
     /// worst callback load.
@@ -868,15 +901,15 @@ impl Player {
     /// session rate when the device cannot be opened, has not answered within [`OPEN_LIMIT`], or is
     /// not asked yet ([`MAX_STUCK_OPENS`]). `keep_device_rate`: see [`Player::reopened_after_reset`].
     #[cfg(not(target_arch = "wasm32"))]
-    fn open(session: Arc<Session>, cfg: &AudioConfig, keep_device_rate: bool) -> Player {
-        let (for_open, cfg) = (Arc::clone(&session), cfg.clone());
-        Player::open_within(session, OPEN_LIMIT, &STUCK_OPENS, move || try_output(&for_open, &cfg, keep_device_rate))
+    fn open(session: Arc<Session>, cfg: &AudioConfig, required_output: Option<&str>, keep_device_rate: bool) -> Player {
+        let (for_open, cfg, required) = (Arc::clone(&session), cfg.clone(), required_output.map(str::to_owned));
+        Player::open_within(session, OPEN_LIMIT, &STUCK_OPENS, move || try_output(&for_open, &cfg, required.as_deref(), keep_device_rate))
     }
 
     /// The browser has one thread, and its audio answers at once or not at all.
     #[cfg(target_arch = "wasm32")]
-    fn open(session: Arc<Session>, cfg: &AudioConfig, keep_device_rate: bool) -> Player {
-        Player::on(try_output(&session, cfg, keep_device_rate), &session)
+    fn open(session: Arc<Session>, cfg: &AudioConfig, required_output: Option<&str>, keep_device_rate: bool) -> Player {
+        Player::on(try_output(&session, cfg, required_output, keep_device_rate), &session)
     }
 
     /// Run `open` on a thread of its own and build the player on what it comes to. The audio
@@ -967,7 +1000,9 @@ impl Player {
                 #[cfg(all(windows, feature = "asio"))]
                 asio_device: None,
                 #[cfg(all(windows, feature = "asio"))]
-                recovery: None,
+                asio_recovery: None,
+                #[cfg(target_os = "windows")]
+                wasapi_recovery: None,
             }))
         };
         // A count of its own: tests that hold their answers back don't make one another wait.
@@ -1081,7 +1116,9 @@ impl Player {
                     #[cfg(all(windows, feature = "asio"))]
                     asio_device,
                     #[cfg(all(windows, feature = "asio"))]
-                    recovery,
+                    asio_recovery,
+                    #[cfg(target_os = "windows")]
+                    wasapi_recovery,
                 } = *output;
                 let player = Player {
                     keeps_device_rate: false,
@@ -1095,6 +1132,8 @@ impl Player {
                     plays: AtomicU64::new(0),
                     side: Arc::new(Mutex::new(new_side(grx).with_device_channels(usize::from(config.channels)))),
                     _stream: Some(stream),
+                    #[cfg(target_os = "windows")]
+                    wasapi_recovery,
                     #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
                     sync_output: Mutex::default(),
                     #[cfg(not(target_arch = "wasm32"))]
@@ -1107,7 +1146,7 @@ impl Player {
                     #[cfg(all(windows, feature = "asio"))]
                     asio_watch: Mutex::new(None),
                     #[cfg(all(windows, feature = "asio"))]
-                    asio_recovery: recovery,
+                    asio_recovery,
                     device_name: name,
                     audio_system,
                     device_id: id,
@@ -1207,6 +1246,8 @@ impl Player {
             plays: AtomicU64::new(0),
             side,
             _stream: None,
+            #[cfg(target_os = "windows")]
+            wasapi_recovery: None,
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
             sync_output: Mutex::default(),
             #[cfg(all(windows, feature = "asio"))]
@@ -1583,6 +1624,27 @@ impl Player {
         None
     }
 
+    /// Active machine-configured destinations and their signed external latency offsets in samples.
+    pub fn set_beat_clock_outputs(&self, ports: Vec<(String, i64)>, compensate: bool) {
+        self.try_set_beat_clock_outputs(ports, compensate);
+    }
+
+    /// Whether the worker accepted these settings. A transient startup failure can be retried.
+    pub fn try_set_beat_clock_outputs(&self, ports: Vec<(String, i64)>, compensate: bool) -> bool {
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+        {
+            self.sync_output
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .set_routes(sync_output::RouteKind::BeatClock, ports, compensate, |_| Box::<beat_clock::Cursor>::default())
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+        {
+            let _ = compensate;
+            ports.is_empty()
+        }
+    }
+
     /// The MIDI output ports that MIDI and instrument tracks play their clips to (each track's
     /// port and channel are in the session, `soundcraft_model::MidiOutput`). `compensate` delays
     /// them by the audio output latency and the mixer's plug-in delay, so the notes sound with
@@ -1619,6 +1681,27 @@ impl Player {
         }
     }
 
+    /// Send MIDI Time Code to `port` (or to none) through `encoder`, on the same MIDI worker and
+    /// port pool as the other outputs.
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+    pub fn set_sync_encoder(&self, port: Option<(String, i64)>, compensate: bool, encoder: Box<dyn sync_clock::SyncEncoder>) {
+        self.sync_output.lock().unwrap_or_else(PoisonError::into_inner).encoder(port, compensate, encoder);
+    }
+    /// Notify the sync worker of external transport activity from a MIDI input
+    /// thread. The handle does not retain the player and coalesces pending wakes.
+    /// Reserved for single-read notifications from a future input backend. No current backend
+    /// uses this hook. Transport commands use a bounded wait for the corresponding audio block.
+    pub fn sync_waker(&self) -> Arc<dyn Fn() + Send + Sync> {
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+        {
+            self.sync_output.lock().unwrap_or_else(PoisonError::into_inner).waker()
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+        {
+            Arc::new(|| {})
+        }
+    }
+
     pub fn midi_sync_status(&self) -> MidiSyncStatus {
         #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
         {
@@ -1627,6 +1710,17 @@ impl Player {
         #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
         {
             MidiSyncStatus::default()
+        }
+    }
+    /// Number of fresh hardware lead reports observed on this output stream.
+    pub fn reported_output_timing_count(&self) -> u64 {
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+        {
+            self.sync_output.lock().unwrap_or_else(PoisonError::into_inner).reported_timing_count()
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+        {
+            0
         }
     }
 
@@ -1654,6 +1748,16 @@ impl Player {
         {
             None
         }
+    }
+
+    pub fn presented_position(&self) -> Samples {
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+        if self.is_playing()
+            && let Some(sample) = self.sync_output.lock().unwrap_or_else(PoisonError::into_inner).presented()
+        {
+            return sample;
+        }
+        self.position()
     }
 
     /// Current MIDI output errors: every failing destination joined with `"; "`, or a worker
@@ -1858,11 +1962,14 @@ impl Player {
         let _ = self.tx.send(Cmd::ResetLoudness);
     }
 
-    /// Move to `at`. Like [`Player::stop`], it cancels the auditions sent before it.
+    /// Move to `at`. While playing it cancels the auditions sent before it, like [`Player::stop`]; stopped, it only
+    /// moves the playhead, and what sounds goes on.
     pub fn locate(&self, at: Samples) {
         let mut side = self.side();
         side.seal_publication();
-        let _ = self.tx.send(Cmd::CutAuditions(self.shared.audition.cut()));
+        if self.is_playing() {
+            let _ = self.tx.send(Cmd::CutAuditions(self.shared.audition.cut()));
+        }
         self.send_transport(false, || self.asked.ask(&self.tx, None, Some(at), Cmd::Locate(at)));
     }
 
@@ -2067,19 +2174,20 @@ impl LivePlugins for PlayerLive {
 /// (`output_attempts`, `devices::buffer_attempts`). On Core Audio, a device at another rate than
 /// the picked configuration is switched first (`settle_rate_switch`). When the system default
 /// device cannot open or start, the fallback outputs are tried (see [`devices::fallback_devices`]).
+/// With `required_output` only that device is tried.
 ///
 /// `keep_device_rate` (a reopen after a device reset, [`Player::reopened_after_reset`]): the devices
 /// are asked for the rate the first one runs at now and no other, so a device that another
 /// application set to its own rate is left there and the mix resamples. When that rate cannot be
 /// read, the open is the normal one.
-fn try_output(session: &Arc<Session>, cfg: &AudioConfig, keep_device_rate: bool) -> Tried {
+fn try_output(session: &Arc<Session>, cfg: &AudioConfig, required_output: Option<&str>, keep_device_rate: bool) -> Tried {
     let want = session.sample_rate.hz();
     let present = keep_device_rate.then(|| stream::present_output_rate(cfg)).flatten();
     let want_ch = u16::try_from(main_channels(session)).unwrap_or(2);
     let shared = Shared::new();
     // The audio system every candidate is found on. It does not depend on the device's own id.
     let host_name = devices::host(cfg).id().name();
-    let (candidates, is_default, expected) = devices::candidates(cfg, true);
+    let (candidates, is_default, expected) = devices::candidates(cfg, true, required_output);
     let opened = first_working(
         candidates,
         |device| {
@@ -2153,14 +2261,17 @@ fn try_output(session: &Arc<Session>, cfg: &AudioConfig, keep_device_rate: bool)
                     // An ASIO output keeps its audio state apart from the stream, so that the idle
                     // recovery can open a new stream on it.
                     #[cfg(all(windows, feature = "asio"))]
-                    let (stream, recovery) = if let Some(id) = asio_recovery::native::asio_id(device) {
+                    let (stream, asio_recovery, wasapi_recovery) = if let Some(id) = asio_recovery::native::asio_id(device) {
                         let recovery = asio_recovery::native::Recovery::new(id, config, attempt.format, state, &out);
-                        (recovery.build(device, &out)?, Some(recovery))
+                        (recovery.build(device, &out)?, Some(recovery), None)
                     } else {
-                        (build_format(device, config, attempt.format, Source::Own(state), &out, |_| {})?, None)
+                        let (stream, recovery) = stream_recovery::open(device, config, attempt.format, state, &out)?;
+                        (stream, None, recovery)
                     };
-                    #[cfg(not(all(windows, feature = "asio")))]
-                    let stream = build_format(device, config, attempt.format, Source::Own(state), &out, |_| {})?;
+                    #[cfg(all(windows, not(feature = "asio")))]
+                    let (stream, wasapi_recovery) = stream_recovery::open(device, config, attempt.format, state, &out)?;
+                    #[cfg(not(windows))]
+                    let stream = stream::build_format(device, config, attempt.format, stream::Source::Own(state), &out, |_| {})?;
                     Ok((
                         Opened {
                             stream,
@@ -2170,7 +2281,9 @@ fn try_output(session: &Arc<Session>, cfg: &AudioConfig, keep_device_rate: bool)
                             load,
                             returned,
                             #[cfg(all(windows, feature = "asio"))]
-                            recovery,
+                            asio_recovery,
+                            #[cfg(target_os = "windows")]
+                            wasapi_recovery,
                         },
                         extras,
                     ))
@@ -2219,7 +2332,9 @@ fn try_output(session: &Arc<Session>, cfg: &AudioConfig, keep_device_rate: bool)
         load,
         returned,
         #[cfg(all(windows, feature = "asio"))]
-        recovery,
+        asio_recovery,
+        #[cfg(target_os = "windows")]
+        wasapi_recovery,
     } = opened;
     #[cfg(not(target_arch = "wasm32"))]
     let stream: Held = Box::new(stream);
@@ -2250,7 +2365,9 @@ fn try_output(session: &Arc<Session>, cfg: &AudioConfig, keep_device_rate: bool)
         #[cfg(all(windows, feature = "asio"))]
         asio_device,
         #[cfg(all(windows, feature = "asio"))]
-        recovery,
+        asio_recovery,
+        #[cfg(target_os = "windows")]
+        wasapi_recovery,
     }))
 }
 
@@ -2277,6 +2394,9 @@ impl Drop for Player {
     /// earlier (the device went away) has waited here until now, with its editors still usable.
     fn drop(&mut self) {
         self.close_editors();
+        // Its share of the audio state, and a stream it may be trying out.
+        #[cfg(target_os = "windows")]
+        drop(self.wasapi_recovery.take());
         // Its thread ends by itself, once it sees this.
         self.stop_preview();
         // Stops the stream: the taken value is a temporary, dropped at the end of the statement.

@@ -815,7 +815,7 @@ impl Recorder {
     /// as it is when the chosen device isn't there and the default opens instead; a chosen device
     /// that is there has no fallback. The error is the first device's.
     pub fn open_with(audio: &crate::AudioConfig) -> Result<Recorder, String> {
-        let (candidates, is_default, expected) = crate::devices::candidates(audio, false);
+        let (candidates, is_default, expected) = crate::devices::candidates(audio, false, None);
         let (i, device, ((stream, shared, monitor, config), buffer_range)) = crate::stream::first_open(
             candidates,
             |device| {

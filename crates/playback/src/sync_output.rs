@@ -1,5 +1,5 @@
-//! One native worker owns every external MIDI output route (today the track note output) and
-//! one connection per destination label, each bound to the saved native port ID it was opened
+//! One native worker owns every external MIDI output route (track notes, MIDI Beat Clock and
+//! MIDI Time Code) and one connection per destination label, each bound to the saved native port ID it was opened
 //! with. A port carries one route of each [`RouteKind`], so several kinds of traffic share one
 //! connection (a WinMM port can usually be opened only once).
 use crate::sync_clock::{SessionRevision, delivery_offset};
@@ -13,7 +13,7 @@ use midir::MidiOutputConnection;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{
     Arc, Mutex,
-    atomic::{AtomicU64, Ordering::Relaxed},
+    atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
     mpsc::{Receiver, Sender, channel},
 };
 use std::time::{Duration, Instant};
@@ -40,10 +40,14 @@ impl SyncPort for MidiOutputConnection {
 pub(crate) enum RouteKind {
     /// Clip notes and controllers of the MIDI and instrument tracks routed to the port.
     Notes,
+    /// MIDI Beat Clock with Song Position Pointer, one `beat_clock::Cursor` per port.
+    BeatClock,
+    /// MIDI Time Code, on at most one port, with the encoder its caller supplies.
+    Mtc,
 }
-const ROUTE_KINDS: usize = 1;
+pub(crate) const ROUTE_KINDS: usize = 3;
 impl RouteKind {
-    const ALL: [RouteKind; ROUTE_KINDS] = [RouteKind::Notes];
+    const ALL: [RouteKind; ROUTE_KINDS] = [RouteKind::Notes, RouteKind::BeatClock, RouteKind::Mtc];
     fn index(self) -> usize {
         self as usize
     }
@@ -69,6 +73,9 @@ struct Stats {
     sent: AtomicU64,
     pending_transition_timeouts: AtomicU64,
     oversized_dropped: AtomicU64,
+    position_sends: AtomicU64,
+    catch_up_sends: AtomicU64,
+    stale_dropped: AtomicU64,
     session_backlog_drops: AtomicU64,
     buckets: [AtomicU64; 7],
     max: AtomicU64,
@@ -138,6 +145,8 @@ pub(crate) struct Output {
     routes: [Routes; ROUTE_KINDS],
     stats: Arc<Stats>,
     trouble: Arc<Mutex<Option<String>>>,
+    wake_tx: Arc<Mutex<Option<WorkerSender>>>,
+    pending_wake: Arc<AtomicBool>,
     worker: Option<(WorkerSender, std::thread::JoinHandle<()>)>,
     retry_spawn_at: Option<Instant>,
 }
@@ -145,11 +154,14 @@ enum Update {
     Session(Arc<Session>),
     /// Replace the ports of one route kind. Each newly routed port gets its own encoder.
     Routes(RouteKind, Vec<(String, i64)>, bool, fn(&str) -> Box<dyn SyncEncoder>),
+    /// Route MIDI Time Code to at most one port with this encoder.
+    Encoder(Option<(String, i64)>, bool, Box<dyn SyncEncoder>),
     /// Send these messages now on every connected port (All MIDI Notes Off).
     Panic(fn(&mut dyn FnMut(&[u8]))),
     /// The callback was sent a transport command: what it had published last before that, and
     /// whether the command is a Stop.
     Wake(Option<(u64, bool)>, bool),
+    InputWake(Arc<AtomicBool>),
 }
 impl Output {
     pub(crate) fn restore_port_ids(&self, ids: &BTreeMap<String, String>) {
@@ -191,6 +203,7 @@ impl Output {
             {
                 Ok(thread) => {
                     let tx = WorkerSender { tx, worker: thread.thread().clone() };
+                    *self.wake_tx.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(tx.clone());
                     self.worker = Some((tx, thread));
                 }
                 Err(e) => {
@@ -204,6 +217,7 @@ impl Output {
         let queued = self.worker.as_ref().is_some_and(|(tx, _)| tx.send(u).is_ok());
         if !queued {
             self.worker = None;
+            *self.wake_tx.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         }
         queued
     }
@@ -224,6 +238,29 @@ impl Output {
         }
         *routes = next.clone();
         (next.ports.is_empty() && self.worker.is_none()) || self.send(Update::Routes(kind, next.ports, compensate, make))
+    }
+    /// Route MIDI Time Code to `port` (or to none) through `encoder`. Whether the worker accepted
+    /// it.
+    pub(crate) fn encoder(&mut self, port: Option<(String, i64)>, compensate: bool, encoder: Box<dyn SyncEncoder>) -> bool {
+        self.routes[RouteKind::Mtc.index()] = Routes { ports: port.clone().into_iter().collect(), compensate };
+        self.send(Update::Encoder(port, compensate, encoder))
+    }
+    /// A wake for MIDI input threads: the worker rechecks the presentation once. At most one
+    /// wake is queued at a time.
+    pub(crate) fn waker(&self) -> Arc<dyn Fn() + Send + Sync> {
+        let dest = self.wake_tx.clone();
+        let pending = self.pending_wake.clone();
+        Arc::new(move || {
+            if pending.load(Relaxed) {
+                return;
+            }
+            if let Some(tx) = dest.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_ref()
+                && !pending.swap(true, Relaxed)
+                && tx.send(Update::InputWake(pending.clone())).is_err()
+            {
+                pending.store(false, Relaxed);
+            }
+        })
     }
     /// Send `messages` at once on every connected port. Returns how many ports are connected.
     pub(crate) fn panic(&mut self, messages: fn(&mut dyn FnMut(&[u8]))) -> usize {
@@ -251,6 +288,10 @@ impl Output {
     pub(crate) fn trouble(&self) -> Option<String> {
         self.trouble.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
     }
+    pub(crate) fn presented(&self) -> Option<i64> {
+        let now = Instant::now();
+        self.view.lock().unwrap_or_else(std::sync::PoisonError::into_inner).read(now, true, 0).0.map(|b| b.sample_index_at(now))
+    }
     /// The audio device has not reported its output timing since it was opened, so compensated
     /// output could not be timed.
     pub(crate) fn timing_unknown(&self) -> bool {
@@ -265,6 +306,9 @@ impl Output {
             (None, crate::OutputLeadSource::Unknown) => Some(crate::OutputTimingIssue::Unknown),
             _ => None,
         }
+    }
+    pub(crate) fn reported_timing_count(&self) -> u64 {
+        self.metrics.fresh_lead_reports.load(Relaxed)
     }
     pub(crate) fn status(&self) -> MidiSyncStatus {
         let buckets = self.stats.buckets.each_ref().map(|v| v.load(Relaxed));
@@ -289,6 +333,10 @@ impl Output {
                 advance_limited: delay.is_some_and(|(_, limited)| limited),
                 effective_total_us: delay.map(|(total, _)| (total * 1e6).round() as i64),
                 notes_total_us: None,
+                beat_clock_enabled: false,
+                mtc_enabled: false,
+                beat_clock_total_us: None,
+                mtc_total_us: None,
             }
         };
         let mut ports = BTreeMap::new();
@@ -297,12 +345,30 @@ impl Output {
             for (name, offset) in &routes.ports {
                 let t = timing(name, *offset, routes.compensate);
                 let (total, limited) = (t.effective_total_us, t.advance_limited);
+                let (requested, effective) = (t.requested_offset_samples, t.offset_samples);
                 let entry = ports.entry(name.clone()).or_insert(t);
-                entry.advance_limited |= limited;
+                // The Beat Clock dialog reads the offset fields and the limit, so on a port shared
+                // with the tracks' notes or MTC they describe the Beat Clock route alone.
+                if kind == RouteKind::BeatClock {
+                    entry.requested_offset_samples = requested;
+                    entry.offset_samples = effective;
+                    entry.advance_limited = limited;
+                    entry.effective_total_us = total;
+                } else if !entry.beat_clock_enabled {
+                    entry.advance_limited |= limited;
+                }
                 match kind {
                     RouteKind::Notes => {
                         entry.notes_enabled = true;
                         entry.notes_total_us = total;
+                    }
+                    RouteKind::BeatClock => {
+                        entry.beat_clock_enabled = true;
+                        entry.beat_clock_total_us = total;
+                    }
+                    RouteKind::Mtc => {
+                        entry.mtc_enabled = true;
+                        entry.mtc_total_us = total;
                     }
                 }
             }
@@ -313,6 +379,9 @@ impl Output {
             oversized_dropped: self.stats.oversized_dropped.load(Relaxed),
             error: self.trouble(),
             session_backlog_drops: self.stats.session_backlog_drops.load(Relaxed),
+            position_sends: self.stats.position_sends.load(Relaxed),
+            catch_up_sends: self.stats.catch_up_sends.load(Relaxed),
+            stale_dropped: self.stats.stale_dropped.load(Relaxed),
             lateness_buckets: buckets,
             lateness_p50_us: percentile(buckets, 50, max),
             lateness_p95_us: percentile(buckets, 95, max),
@@ -333,6 +402,7 @@ impl Output {
 }
 impl Drop for Output {
     fn drop(&mut self) {
+        self.wake_tx.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
         if let Some((tx, worker)) = self.worker.take() {
             drop(tx);
             worker.thread().unpark();
@@ -359,6 +429,9 @@ struct Port<C> {
     opened: bool,
     routes: [Option<Route>; ROUTE_KINDS],
     future: Vec<Event>,
+    /// A Beat Clock Stop that was not, or may not have been, delivered; sent first once the
+    /// port is open again.
+    stop_pending: bool,
     timing_epochs: [u64; ROUTE_KINDS],
     waiting_for_timing: bool,
     failure: Option<String>,
@@ -398,6 +471,18 @@ impl<C: SyncPort> Port<C> {
         let Some(port) = &mut self.link else { return Some(self.retry) };
         let mut next = None;
         let mut soon = |at: Instant| next = Some(next.map_or(at, |t: Instant| t.min(at)));
+        if self.stop_pending {
+            match port.send_at(now, &[craft_midi::sync::STOP]) {
+                Ok(handed) => {
+                    stats.record(now, handed);
+                    self.stop_pending = false;
+                }
+                Err(error) => {
+                    self.disconnect(name, error, now, stats);
+                    return Some(self.retry);
+                }
+            }
+        }
         pending.clear();
         self.future.retain(|event| {
             if event.at <= now {
@@ -519,15 +604,31 @@ impl<C: SyncPort> Port<C> {
                 }) {
                     soon(at);
                 }
+                let catchups = r.encoder.take_catchups();
+                if catchups != 0 {
+                    stats.catch_up_sends.fetch_add(catchups, Relaxed);
+                }
+                let stale = r.encoder.take_stale_dropped();
+                if stale != 0 {
+                    stats.stale_dropped.fetch_add(stale, Relaxed);
+                }
             }
         }
         // A stable sort keeps the emission order of equal deadlines.
         pending.sort_by_key(|m| m.at);
-        for e in pending.iter() {
+        for (index, e) in pending.iter().enumerate() {
             match port.send_at(e.at, &e.bytes[..e.len]) {
-                Ok(handed) => stats.record(e.at, handed),
+                Ok(handed) => {
+                    stats.record(e.at, handed);
+                    if matches!(e.bytes[0], 0xf0 | 0xf2) {
+                        stats.position_sends.fetch_add(1, Relaxed);
+                    }
+                }
                 Err(err) => {
                     // Reopening resets the encoders, which release what the device may still hold.
+                    // A Beat Clock Stop that was not delivered from the failed packet onward must
+                    // be sent after reconnecting.
+                    self.stop_pending |= pending[index..].iter().any(|e| e.bytes[..e.len] == [craft_midi::sync::STOP]);
                     self.disconnect(name, format!("{name}: {err}"), now, stats);
                     return Some(self.retry);
                 }
@@ -545,6 +646,7 @@ fn set_route<C: SyncPort>(map: &mut BTreeMap<String, Port<C>>, index: usize, nam
         retry: Instant::now(),
         routes: std::array::from_fn(|_| None),
         future: Vec::new(),
+        stop_pending: false,
         timing_epochs: [0; ROUTE_KINDS],
         waiting_for_timing: false,
         failure: None,
@@ -566,7 +668,16 @@ fn send_now<C: SyncPort>(name: &str, port: &mut Port<C>, msg: &[u8], stats: &Sta
 fn clear_route<C: SyncPort>(name: &str, port: &mut Port<C>, index: usize, stats: &Stats) {
     port.future.retain(|event| event.route != index);
     if let Some(mut route) = port.routes[index].take() {
-        route.encoder.stop(&mut |msg| send_now(name, port, msg, stats));
+        route.encoder.stop(&mut |msg| {
+            // A Beat Clock Stop that cannot be delivered now is sent once the port is open again.
+            let stop = msg == [craft_midi::sync::STOP];
+            if port.link.is_none() {
+                port.stop_pending |= stop;
+                return;
+            }
+            send_now(name, port, msg, stats);
+            port.stop_pending |= stop && port.link.is_none();
+        });
     }
 }
 /// How long past the end of the last block's audio (as heard without the port offset) a playing
@@ -626,12 +737,13 @@ fn wait_for_update(rx: &Receiver<Update>, next: Option<Instant>, connected: bool
     Ok(update)
 }
 
-/// Names every failing destination, not only the first, so several unavailable
-/// ports all appear in the status line and diagnostics. Reuses `buffer` so the
-/// worker loop does not allocate while the failures stay the same.
+/// Names every failing destination that still has a route, not only the first, so several
+/// unavailable ports all appear in the status line and diagnostics. A port kept only to deliver
+/// its pending Stop is not named. Reuses `buffer` so the worker loop does not allocate while the
+/// failures stay the same.
 fn join_failures<'a, C>(ports: &BTreeMap<String, Port<C>>, buffer: &'a mut String) -> Option<&'a str> {
     buffer.clear();
-    for p in ports.values() {
+    for p in ports.values().filter(|p| p.routes.iter().any(Option::is_some)) {
         let Some(err) = p.failure.as_deref().or_else(|| p.routes.iter().flatten().find_map(|r| r.encoder.error())) else { continue };
         if !buffer.split(FAILURE_SEPARATOR).any(|known| known == err) {
             if !buffer.is_empty() {
@@ -646,12 +758,69 @@ fn join_failures<'a, C>(ports: &BTreeMap<String, Port<C>>, buffer: &'a mut Strin
 /// How often the worker looks for a port that is being opened.
 const OPENING_POLL: Duration = Duration::from_millis(2);
 
+/// Apply one control message from the [`Output`] to the worker's ports and state.
+fn apply_update<C: SyncPort>(
+    u: Update,
+    ports: &mut BTreeMap<String, Port<C>>,
+    session: &mut Arc<Session>,
+    transition: &mut Option<(Option<(u64, bool)>, Instant, bool)>,
+    now: Instant,
+    stats: &Stats,
+) {
+    match u {
+        Update::Session(s) => *session = s,
+        Update::Routes(kind, dest, c, make) => {
+            let index = kind.index();
+            for (name, p) in ports.iter_mut() {
+                if !dest.iter().any(|(n, _)| n == name) {
+                    clear_route(name, p, index, stats);
+                }
+            }
+            for (n, o) in dest {
+                if ports.get(&n).and_then(|p| p.routes[index].as_ref()).is_some_and(|r| r.offset == o && r.compensate == c) {
+                    continue;
+                }
+                if let Some(p) = ports.get_mut(&n) {
+                    clear_route(&n, p, index, stats);
+                }
+                let encoder = make(&n);
+                set_route(ports, index, n, Route { map: None, offset: o, compensate: c, encoder, ran_out: None });
+            }
+        }
+        Update::Encoder(dest, c, encoder) => {
+            let index = RouteKind::Mtc.index();
+            for (name, p) in ports.iter_mut() {
+                clear_route(name, p, index, stats);
+            }
+            if let Some((n, o)) = dest {
+                set_route(ports, index, n, Route { map: None, offset: o, compensate: c, encoder, ran_out: None });
+            }
+        }
+        Update::Panic(messages) => {
+            for (name, p) in ports.iter_mut() {
+                release_held(name, p, stats);
+                messages(&mut |msg| send_now(name, p, msg, stats));
+            }
+        }
+        Update::Wake(before, stop) => {
+            // A Stop the callback has not answered yet still ends the notes, by its own
+            // deadline, when another command follows it.
+            let unanswered = transition.filter(|&(_, _, stopping)| stopping).map(|(_, deadline, _)| deadline);
+            *transition = Some((before, unanswered.unwrap_or(now + Duration::from_secs(2)), stop || unanswered.is_some()));
+        }
+        Update::InputWake(pending) => pending.store(false, Relaxed),
+    }
+}
+
 /// Once a second, close an open port that is no longer `listed` (when the list is known); open a
 /// closed one when its retry is due, resetting its encoders. A port closed because its label is
 /// now bound to another port may still be there: its encoders release their notes on it first
 /// (sent to a port that is gone, they go nowhere). The reopen still quiets what they played: at
 /// the encoder's next update or, when the last playing block's audio ran out (the audio went with
 /// the port, say), at once, as for the loss itself.
+/// A device that follows the clock keeps playing when its port is lost, so a Beat Clock Stop
+/// sent to an unlisted port, or never sent by a clock still rolling at the reopen, is owed and
+/// goes out first on the reopened port.
 fn keep_open<C: SyncPort>(
     name: &str,
     p: &mut Port<C>,
@@ -665,7 +834,12 @@ fn keep_open<C: SyncPort>(
             p.future.clear();
             let mut routes = std::mem::replace(&mut p.routes, std::array::from_fn(|_| None));
             for r in routes.iter_mut().flatten() {
-                r.encoder.stop(&mut |msg| send_now(name, p, msg, stats));
+                r.encoder.stop(&mut |msg| {
+                    // CoreMIDI drops what is sent to a port that is gone without an error, so
+                    // the Stop is owed however this send ends.
+                    p.stop_pending |= msg == [craft_midi::sync::STOP];
+                    send_now(name, p, msg, stats);
+                });
             }
             p.routes = routes;
             p.disconnect(name, format!("MIDI output {name} unavailable"), now, stats);
@@ -692,6 +866,12 @@ fn keep_open<C: SyncPort>(
                 p.link = Some(out);
                 p.opened = true;
                 p.failure = warn;
+                // A clock still rolling never sent its Stop: note it before the reset forgets.
+                // The Stop is not sent from here; `poll` sends it ahead of the new position.
+                if let Some(clock) = &mut p.routes[RouteKind::BeatClock.index()] {
+                    let owed = &mut p.stop_pending;
+                    clock.encoder.stop(&mut |msg| *owed |= msg == [craft_midi::sync::STOP]);
+                }
                 for r in p.routes.iter_mut().flatten() {
                     r.encoder.reset();
                     // A block whose audio ran out has not ended the notes on this connection:
@@ -714,7 +894,7 @@ fn keep_open<C: SyncPort>(
     }
 }
 
-/// Drop the ports no route uses any more, and close what was opened for a port no longer routed
+/// Drop the ports no route uses any more (once a Stop owed to one is sent), and close what was opened for a port no longer routed
 /// (or already open). Asks to be woken (`soon`) to look again while such an open is in progress,
 /// even with no port left to time.
 fn drop_unrouted<C: SyncPort>(
@@ -725,7 +905,7 @@ fn drop_unrouted<C: SyncPort>(
     soon: &mut impl FnMut(Instant),
 ) {
     ports.retain(|name, p| {
-        let keep = p.routes.iter().any(Option::is_some);
+        let keep = p.stop_pending || p.routes.iter().any(Option::is_some);
         if !keep {
             stats.connected().remove(name);
         }
@@ -788,43 +968,13 @@ fn drive_ports<C: SyncPort>(
         stats.iterations.fetch_add(1, Relaxed);
         let now = Instant::now();
         if let Some(u) = update.take() {
-            // Local transport and setup commands may precede the callback that publishes
-            // their new timeline.
-            awake = now + Duration::from_millis(150);
-            match u {
-                Update::Session(s) => session = s,
-                Update::Routes(kind, dest, c, make) => {
-                    let index = kind.index();
-                    for (name, p) in &mut ports {
-                        if !dest.iter().any(|(n, _)| n == name) {
-                            clear_route(name, p, index, &stats);
-                        }
-                    }
-                    for (n, o) in dest {
-                        if ports.get(&n).and_then(|p| p.routes[index].as_ref()).is_some_and(|r| r.offset == o && r.compensate == c) {
-                            continue;
-                        }
-                        if let Some(p) = ports.get_mut(&n) {
-                            clear_route(&n, p, index, &stats);
-                        }
-                        let encoder = make(&n);
-                        set_route(&mut ports, index, n, Route { map: None, offset: o, compensate: c, encoder, ran_out: None });
-                    }
-                }
-                Update::Panic(messages) => {
-                    for (name, p) in &mut ports {
-                        release_held(name, p, &stats);
-                        messages(&mut |msg| send_now(name, p, msg, &stats));
-                    }
-                }
-                Update::Wake(before, stop) => {
-                    // A Stop the callback has not answered yet still ends the notes, by its own
-                    // deadline, when another command follows it.
-                    let unanswered = transition.filter(|&(_, _, stopping)| stopping).map(|(_, deadline, _)| deadline);
-                    transition = Some((before, unanswered.unwrap_or(now + Duration::from_secs(2)), stop || unanswered.is_some()));
-                }
+            // Input wakes recheck the presentation once. Local transport and setup
+            // commands may precede the callback that publishes their new timeline.
+            if !matches!(u, Update::InputWake(_)) {
+                awake = now + Duration::from_millis(150);
             }
-            ports.retain(|_, p| p.routes.iter().any(Option::is_some));
+            apply_update(u, &mut ports, &mut session, &mut transition, now, &stats);
+            ports.retain(|_, p| p.stop_pending || p.routes.iter().any(Option::is_some));
             stats.connected().retain(|n| ports.contains_key(n));
         }
         let mut next = None;
@@ -867,7 +1017,18 @@ fn drive_ports<C: SyncPort>(
         drop_unrouted(&mut ports, &stats, &mut open, now, &mut soon);
         let connected = ports.values().any(|p| p.link.is_some());
         if let Some((previous, deadline, stop)) = transition {
-            if !connected || observed_state != previous {
+            if observed_state != previous {
+                transition = None;
+            } else if !connected {
+                // No port is open to send the Stop to, and the callback may never answer it: the
+                // stale playing block would start a port that opens again. Mark the playback
+                // ended now, unless the callback published since.
+                if stop {
+                    let mut timeline = view.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if timeline.transport_state() == previous {
+                        timeline.end_playback();
+                    }
+                }
                 transition = None;
             } else if now >= deadline {
                 let mut timeline = view.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -875,9 +1036,13 @@ fn drive_ports<C: SyncPort>(
                     stats.pending_transition_timeouts.fetch_add(1, Relaxed);
                     timeline.late_transport_waiter = Some(std::thread::current());
                     wait_for_late_block = true;
-                    drop(timeline);
                     // The callback may never answer (the audio device went away): the notes
-                    // that sound end all the same.
+                    // that sound end all the same, and a device that follows the clock gets its Stop.
+                    if stop {
+                        timeline.end_playback();
+                        soon(now);
+                    }
+                    drop(timeline);
                     if stop {
                         for (name, p) in &mut ports {
                             release_held(name, p, &stats);

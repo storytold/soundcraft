@@ -768,6 +768,8 @@ fn main() -> eframe::Result {
         app.dialogs.template_dir = env.config_dir.as_ref().map(|d| d.join("Templates"));
         app.extra.ui_scale = prefs.ui_scale;
         app.set_ui_state(prefs);
+        // A settings recovery notice must survive the Nightly health message and the files opened below.
+        let recovered_settings = std::mem::take(&mut app.ui.status);
         // The Nightly window has no control server: no inherited port, no stable token file.
         if let Some(port) = control_port.filter(|_| !launch_profile::current().is_nightly()) {
             let rx = control_server::start(port, cc.egui_ctx.clone(), env.config_dir.as_deref());
@@ -793,8 +795,15 @@ fn main() -> eframe::Result {
         {
             app.services.at_exit = Some(Box::new(finish_at_exit));
         }
+        let health_notice = std::mem::take(&mut app.ui.status);
         for f in &files {
             dialogs::open_path(&mut app, f);
+        }
+        if !health_notice.is_empty() {
+            if !app.ui.status.is_empty() {
+                app.ui.status.push(' ');
+            }
+            app.ui.status.push_str(&health_notice);
         }
         #[cfg(target_os = "windows")]
         if software_notice.get() {
@@ -807,7 +816,7 @@ fn main() -> eframe::Result {
         // Last, so nothing written to the status line after it breaks the match with what screen
         // readers hear. A file given at launch that is still loading replaces the status line when it
         // is done, so the notice is kept to be put back then.
-        let mut settings_notice = settings_notice;
+        let mut settings_notice = settings_notice.or_else(|| (!recovered_settings.is_empty()).then_some(recovered_settings));
         if let Some(notice) = &settings_notice {
             say_notice(&mut app.ui, notice);
             if !launch_files_busy(&app) {

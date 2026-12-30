@@ -33,9 +33,9 @@ Legend: ✅ works · 🟡 partial · ❌ missing.
 | Feature | Pro Tools | SoundCraft (all platforms) |
 |---|---|---|
 | MIDI input devices (keyboards, pads) | ✅ | 🟡 Linux (ALSA sequencer) and macOS (CoreMIDI) through `midir`, Windows (WinMM) through `soundcraft-winmm-midi`: every input port is opened, hot-plugged devices are picked up, ports can be switched off in Setup › Playback Engine or with `setup.midi_input_devices`; each MIDI/instrument track chooses a device and channel at its input selector. Devices are listed by the names the system gives them; on macOS those are set in Audio MIDI Setup, which Setup › MIDI › MIDI Studio opens (no MIDI Studio Setup window for custom names on Windows or Linux). Notes are recorded into MIDI clips with controllers, pitch bend and aftertouch. Linux hardware live play and virtual recording checked; macOS virtual recording and saved-clip playback checked; earlier Windows virtual recording checked. See [MIDI input verification](midi-input.md#midi-input-verification). No MIDI input on FreeBSD or the web |
-| MIDI output to external gear | ✅ | 🟡 MIDI and instrument tracks play their clips to one port and channel each ([midi-output.md](midi-output.md)): track offsets, delay compensation, controller and program chase on start and locate, Note-Offs then All Notes Off on Stop, mute and solo on MIDI tracks, All MIDI Notes Off. Played on macOS (USB MIDI interface to a hardware synth, IAC bus), Windows (virtual port, TASCAM Model 12 over USB) and Linux (to `aseqdump`, an ALSA sequencer client; no hardware synth yet). No note chasing, default program per track, multiple destinations, or MIDI mute on instrument tracks |
+| MIDI track playback to external gear | ✅ | 🟡 MIDI and instrument tracks play their clips to one port and channel each ([midi-output.md](midi-output.md)): track offsets, delay compensation, controller and program chase on start and locate, Note-Offs then All Notes Off on Stop, mute and solo on MIDI tracks, All MIDI Notes Off. Played on macOS (USB MIDI interface to a hardware synth, IAC bus), Windows (virtual port, TASCAM Model 12 over USB) and Linux (to `aseqdump`, an ALSA sequencer client; no hardware synth yet). No note chasing, default program per track, multiple destinations, or MIDI mute on instrument tracks |
 | MIDI Thru, input filter | ✅ | 🟡 record-enabled and input-monitored MIDI/instrument tracks play the keyboard through their instrument (notes, the sustain pedal, controllers, pitch bend, aftertouch and program changes); the input filter keeps the filtered kinds out of recordings. No thru to external gear |
-| MIDI Beat Clock out, MTC generate/chase | ✅ | ❌ |
+| MIDI synchronization | ✅ | See [Sync and video hardware](#sync-and-video-hardware) for transport and timecode support |
 | MIDI learn / controller mapping | ✅ (via surfaces and plug-in maps) | ❌ |
 | Virtual MIDI keyboard | ✅ (MIDI Keyboard window) | 🟡 clicked keys play record-enabled and monitored instruments through the live MIDI path and are recorded in a MIDI pass, also with no MIDI device; while stopped a click step-enters the note into the selected MIDI clip. Clicks play at a fixed velocity (100); no computer-keyboard keys, octave or velocity keys; no thru to external MIDI outputs |
 
@@ -52,9 +52,11 @@ Legend: ✅ works · 🟡 partial · ❌ missing.
 
 | Feature | Pro Tools | SoundCraft |
 |---|---|---|
+| MTC generate | ✅ | ❌ |
 | LTC / MTC chase, 9-pin machine control | ✅ (Ultimate) | ❌ |
 | Word clock / video reference awareness | ✅ via interface | ❌ |
 | Video output to a second display or video card | ✅ | ❌ (video window only) |
+| MIDI Beat Clock out | ✅ | 🟡 [Per-port routing and sample offsets](midi-input.md#send-midi-beat-clock-to-external-hardware). USB/DIN output measured on Windows (TASCAM Model 12 → Roland UM-ONE) and timing on macOS (CoreMIDI virtual port) before the merge with track MIDI output; not yet run on Linux. |
 | Satellite linking of systems | ✅ | ❌ |
 
 ## Performance

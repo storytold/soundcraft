@@ -941,9 +941,15 @@ impl AudioState {
                     self.heard_from = at;
                     self.wrapped = false;
                     self.started = (at, self.laps);
-                    self.drop_waiting();
-                    self.rendered_since_reset = false;
-                    self.mix.reset();
+                    // Stopped, a locate only moves the cursor (and the Beat Clock position it
+                    // announces): what is played live goes on sounding, with the automation there.
+                    if self.playing {
+                        self.drop_waiting();
+                        self.rendered_since_reset = false;
+                        self.mix.reset();
+                    } else {
+                        self.next = at;
+                    }
                 }
             }
         }

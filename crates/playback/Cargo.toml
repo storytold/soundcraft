@@ -36,6 +36,7 @@ cpal = { workspace = true, features = ["wasm-bindgen"] }
 # close safely (#1890). Elsewhere there is no MIDI input (midi.rs) or output (sync_output.rs).
 [target.'cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))'.dependencies]
 midir.workspace = true
+craft-midi.workspace = true
 # Raises the MIDI output worker's scheduling priority where the host allows it.
 thread-priority = "3.1.1"
 

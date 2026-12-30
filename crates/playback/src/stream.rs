@@ -26,13 +26,15 @@ pub(crate) fn running_buffer(stream: &impl cpal::traits::StreamTrait) -> Option<
 /// A built output stream and the channels and fault flag its callback shares with the player.
 pub(crate) struct Opened {
     #[cfg(all(windows, feature = "asio"))]
-    pub(crate) recovery: Option<crate::asio_recovery::native::Recovery>,
+    pub(crate) asio_recovery: Option<crate::asio_recovery::native::Recovery>,
     pub(crate) stream: cpal::Stream,
     pub(crate) tx: Sender<Cmd>,
     pub(crate) grx: Receiver<Vec<Box<dyn Plugin>>>,
     pub(crate) fault: Arc<Fault>,
     pub(crate) load: Arc<LoadMeter>,
     pub(crate) returned: Receiver<AudioState>,
+    #[cfg(target_os = "windows")]
+    pub(crate) wasapi_recovery: Option<crate::stream_recovery::Recovery>,
 }
 
 /// The audio state as the stream callback owns it. cpal drops the callback on its own thread:
@@ -186,6 +188,25 @@ impl Access<'_> {
     }
 }
 
+/// What an output stream's callback renders from.
+pub(crate) trait RenderGraph {
+    /// Draw with the audio state. `false` when this stream has none to draw with, or cannot have it
+    /// without waiting: it plays silence for this block.
+    fn render(&mut self, draw: impl FnOnce(&mut AudioState)) -> bool;
+    /// A callback at `_now` reported a usable presentation time (`_valid`), or none.
+    #[cfg(target_os = "windows")]
+    fn report(&self, _now: std::time::Instant, _valid: bool) {}
+}
+
+impl RenderGraph for Source {
+    fn render(&mut self, draw: impl FnOnce(&mut AudioState)) -> bool {
+        let Some(mut access) = self.access() else { return false };
+        let Some(state) = access.state() else { return false };
+        draw(state);
+        true
+    }
+}
+
 /// Build and start the attempts in order; the first that builds and starts wins. A build error or
 /// a stream that will not start is logged, and the next attempt is tried. `None` when none works.
 pub(crate) fn first_started<A: std::fmt::Debug, S, E: std::fmt::Display>(
@@ -231,15 +252,15 @@ pub(crate) fn build_format(
     device: &cpal::Device,
     config: cpal::StreamConfig,
     format: cpal::SampleFormat,
-    state: Source,
+    graph: impl RenderGraph + Send + 'static,
     out: &Output,
     begin: impl FnMut(usize) + Send + 'static,
 ) -> Result<cpal::Stream, cpal::Error> {
     match format {
-        cpal::SampleFormat::I32 => build_output::<i32>(device, config, state, out, begin),
-        cpal::SampleFormat::I24 => build_output::<cpal::I24>(device, config, state, out, begin),
-        cpal::SampleFormat::I16 => build_output::<i16>(device, config, state, out, begin),
-        _ => build_output::<f32>(device, config, state, out, begin),
+        cpal::SampleFormat::I32 => build_output::<i32>(device, config, graph, out, begin),
+        cpal::SampleFormat::I24 => build_output::<cpal::I24>(device, config, graph, out, begin),
+        cpal::SampleFormat::I16 => build_output::<i16>(device, config, graph, out, begin),
+        _ => build_output::<f32>(device, config, graph, out, begin),
     }
 }
 
@@ -249,7 +270,7 @@ pub(crate) fn build_format(
 pub(crate) fn build_output<T>(
     device: &cpal::Device,
     config: cpal::StreamConfig,
-    mut state: Source,
+    mut graph: impl RenderGraph + Send + 'static,
     out: &Output,
     mut begin: impl FnMut(usize) + Send + 'static,
 ) -> Result<cpal::Stream, cpal::Error>
@@ -260,11 +281,8 @@ where
     let (channels, rate) = (out.channels, out.rate);
     let frame = channels.max(1);
     let (width, feeds) = (out.width.max(frame), out.feeds.clone());
-    if let Some(mut access) = state.access()
-        && let Some(state) = access.state()
-    {
-        state.set_outputs(width, frame);
-    }
+    // A stream that only probes a device doesn't have the state: it opens as the one before it did, with as many channels.
+    graph.render(|state| state.set_outputs(width, frame));
     let mut scratch = vec![0.0f32; 8192 * width];
     let chunk = 8192 * frame;
     #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
@@ -296,42 +314,49 @@ where
             #[cfg(not(target_arch = "wasm32"))]
             priority.ask(data.len() / frame, hz);
             let report = crate::latency::output_report(info);
-            guard.output_latency.observe(crate::latency::report_of(host, report), data.len() / frame, hz);
-            // A stream opened in place of a slow one never waits on the retiring callback (see
-            // [`Source::access`]): it plays silence for that block.
-            let Some(mut access) = state.access() else {
-                data.fill(T::EQUILIBRIUM);
-                return;
-            };
-            let Some(state) = access.state() else { return };
             #[cfg(not(target_arch = "wasm32"))]
             let started = std::time::Instant::now();
+            let clock = crate::latency::clock_still_usable(shared_clock, device_latency, moved.load(std::sync::atomic::Ordering::Relaxed));
+            let playback_clock = crate::latency::playback_clock(info, device_latency, clock);
             // When this buffer is heard, for the external MIDI outputs' presentation timeline.
             // It keeps every host's report, WASAPI's too: without one, compensated MIDI output
             // would go out uncompensated (`compensation` in the UI's `midi_sync`).
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
-            let mut timing = stream_lead.observe(std::time::Instant::now(), report);
+            let now = std::time::Instant::now();
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+            let mut timing = stream_lead.observe(now, report);
             let frames = data.len() / frame;
-            // `std::time::Instant::now` panics on wasm32-unknown-unknown (WebAudio): there the
-            // callback is not timed, so no heard moment is stamped and takes are placed by the
-            // record offset alone.
-            #[cfg(not(target_arch = "wasm32"))]
-            {
-                state.callback_at = Some(std::time::Instant::now());
-            }
-            let clock = crate::latency::clock_still_usable(shared_clock, device_latency, moved.load(std::sync::atomic::Ordering::Relaxed));
-            state.playback_clock = crate::latency::playback_clock(info, device_latency, clock);
-            for (index, out) in data.chunks_mut(chunk).enumerate() {
-                #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+            #[cfg(target_os = "windows")]
+            graph.report(now, !timing.clamped);
+            // A stream opened in place of another one never waits on the retiring callback (see
+            // [`Source::access`]): it plays silence for that block.
+            let rendered = graph.render(|state| {
+                guard.output_latency.observe(crate::latency::report_of(host, report), frames, hz);
+                // `std::time::Instant::now` panics on wasm32-unknown-unknown (WebAudio): there the
+                // callback is not timed, so no heard moment is stamped and takes are placed by the
+                // record offset alone.
+                #[cfg(not(target_arch = "wasm32"))]
                 {
-                    timing.frame_offset = index * (chunk / frame);
-                    state.device_timing = Some(timing);
-                    state.device_buffer_frames = frames;
+                    state.callback_at = Some(std::time::Instant::now());
                 }
-                state.chunk_offset = index * (chunk / frame);
-                let Some(s) = scratch.get_mut(..out.len() / frame * width) else { return };
-                guarded_block(&failed, &guard, s, |d| state.fill_part(d, width, frames));
-                share(s, width, out, frame, &feeds);
+                state.playback_clock = playback_clock;
+                for (index, out) in data.chunks_mut(chunk).enumerate() {
+                    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+                    {
+                        timing.frame_offset = index * (chunk / frame);
+                        state.device_timing = Some(timing);
+                        state.device_buffer_frames = frames;
+                    }
+                    state.chunk_offset = index * (chunk / frame);
+                    let Some(s) = scratch.get_mut(..out.len() / frame * width) else { return };
+                    guarded_block(&failed, &guard, s, |d| state.fill_part(d, width, frames));
+                    share(s, width, out, frame, &feeds);
+                }
+            });
+            if !rendered {
+                // Not the stream that plays: it counts for no meter either.
+                data.fill(T::EQUILIBRIUM);
+                return;
             }
             #[cfg(not(target_arch = "wasm32"))]
             {
@@ -635,7 +660,7 @@ fn default_output_config(
 /// rate would set it back on a system that changes the hardware rate with the stream (Core Audio).
 pub(crate) fn present_output_rate(cfg: &AudioConfig) -> Option<u32> {
     use cpal::traits::DeviceTrait;
-    let (mut candidates, ..) = devices::candidates(cfg, true);
+    let (mut candidates, ..) = devices::candidates(cfg, true, None);
     let device = candidates.next()?;
     device.default_output_config().ok().map(|c| c.sample_rate())
 }
