@@ -165,6 +165,10 @@ const NOT_TUNING: usize = usize::MAX;
 
 struct Shared {
     armed: AtomicBool,
+    /// Set while a take is disarmed and an input callback that took it as armed may still be
+    /// bringing its block into the ring: the take writer goes on until it is cleared, so its last
+    /// read of the ring has that block (see [`Recorder::disarm`]).
+    ending: AtomicBool,
     ring: CaptureRing,
     /// Samples lost while the ring was full.
     dropped: AtomicUsize,
@@ -205,6 +209,12 @@ struct Shared {
     /// Times a disarming looked for an input callback still running ([`Self::await_callback`]).
     #[cfg(test)]
     awaited: AtomicUsize,
+    /// The take writer has read the ring for the last time.
+    #[cfg(test)]
+    written: AtomicBool,
+    /// How long [`Self::await_callback`] waits, in milliseconds, when not the usual 20.
+    #[cfg(test)]
+    callback_wait: AtomicU64,
     /// The device channel the tuner hears, [`NOT_TUNING`] for none, and its sound not yet taken.
     tuning: AtomicUsize,
     tuned: Mutex<std::collections::VecDeque<f32>>,
@@ -218,6 +228,7 @@ impl Shared {
         let (beats, fault, failed) = (AtomicU64::new(0), AtomicU8::new(0), Mutex::new(None));
         Shared {
             armed: AtomicBool::new(false),
+            ending: AtomicBool::new(false),
             ring,
             dropped: AtomicUsize::new(0),
             beats,
@@ -240,6 +251,10 @@ impl Shared {
             inside: AtomicU64::new(0),
             #[cfg(test)]
             awaited: AtomicUsize::new(0),
+            #[cfg(test)]
+            written: AtomicBool::new(false),
+            #[cfg(test)]
+            callback_wait: AtomicU64::new(20),
         }
     }
 
@@ -386,8 +401,11 @@ impl Shared {
         self.awaited.fetch_add(1, Ordering::Relaxed);
         let running = self.inside.load(Ordering::SeqCst);
         let start = Instant::now();
+        let wait = Duration::from_millis(20);
+        #[cfg(test)]
+        let wait = Duration::from_millis(self.callback_wait.load(Ordering::Relaxed));
         while running % 2 == 1 && self.inside.load(Ordering::SeqCst) == running {
-            if start.elapsed() >= Duration::from_millis(20) {
+            if start.elapsed() >= wait {
                 return Some(running);
             }
             std::hint::spin_loop();
@@ -594,6 +612,10 @@ pub struct Recorder {
     /// disarmed (as an arming tried again, or as a take ended): no arming arms the input before it
     /// has ended, also after the takes that waited for it were given up.
     stalled: Option<u64>,
+    /// The take was ended while an input callback that took it as armed was still running, after
+    /// the wait for it ([`Recorder::disarm`]): that callback's block is not in it, which
+    /// [`Self::finish`] reports.
+    cut_short: bool,
 }
 
 /// What [`Recorder::arm`] and [`Recorder::retry_arm`] did.
@@ -945,6 +967,7 @@ impl Recorder {
             take_inputs: Vec::new(),
             arming: None,
             stalled: None,
+            cut_short: false,
             speed: 1.0,
         })
     }
@@ -975,6 +998,7 @@ impl Recorder {
             take_inputs: Vec::new(),
             arming: None,
             stalled: None,
+            cut_short: false,
         }
     }
 
@@ -1044,6 +1068,7 @@ impl Recorder {
             take_inputs: Vec::new(),
             arming: None,
             stalled: None,
+            cut_short: false,
             speed: 1.0,
         })
     }
@@ -1279,6 +1304,7 @@ impl Recorder {
             take_inputs: Vec::new(),
             arming: None,
             stalled: None,
+            cut_short: false,
         }
     }
 
@@ -1367,6 +1393,7 @@ impl Recorder {
             seen: (0, Instant::now()),
             arming: None,
             stalled: None,
+            cut_short: false,
         }
     }
 
@@ -1408,13 +1435,23 @@ impl Recorder {
     /// Disarm the input. An input callback that took it as armed and does not end within a little
     /// while ([`Shared::await_callback`]) still holds its block: it is kept in `stalled`, so the
     /// next arming waits for it. Nothing is waited for when the input was not armed.
+    ///
+    /// Stopping the input is apart from the take writer's last read of the ring: the writer goes on
+    /// (`ending`) until the callback that took the input as armed has ended, and so has brought its
+    /// block into the ring, or the wait for it is over. A take ended without that block says so
+    /// ([`Self::finish`]).
     fn disarm(&mut self) {
+        // Before `armed` (one order, `SeqCst`): a writer that sees the input unarmed sees this too.
+        self.shared.ending.store(true, Ordering::SeqCst);
         if self.shared.armed.swap(false, Ordering::SeqCst)
             && let Some(stalled) = self.shared.await_callback()
         {
             log::info!("recording: an input callback still runs as the take ends; the next arming waits for it");
             self.stalled = Some(stalled);
+            self.cut_short |= self.writer.as_ref().is_some_and(|(_, takes)| !takes.is_empty());
         }
+        // What the callback brought into the ring is there for the writer from here on.
+        self.shared.ending.store(false, Ordering::SeqCst);
     }
 
     pub fn finish(&mut self) -> Takes {
@@ -1436,11 +1473,16 @@ impl Recorder {
         });
         // `problem` says it: a failure in the last moment isn't reported a second time.
         *self.shared.failed.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        let cut = std::mem::take(&mut self.cut_short).then(|| {
+            let ms = self.shared.period.load(Ordering::Relaxed).saturating_mul(1000) / u64::from(self.sample_rate.max(1));
+            let what = if ms > 0 { format!("up to {ms} ms of input") } else { "the last block of input".into() };
+            format!("{what} at the end of the take is missing: the audio input did not finish its last callback in time")
+        });
         self.silent_in_take = silent.into_iter().filter(|&channel| channel < self.channels).collect();
         let lost = self.shared.dropped.swap(0, Ordering::Relaxed) / self.channels.max(1);
         let slow =
             (lost > 0).then(|| format!("{} ms of input lost: the disk was too slow", lost.saturating_mul(1000) / self.sample_rate.max(1) as usize));
-        (takes, problem.or(slow))
+        (takes, problem.or(cut).or(slow))
     }
 }
 
@@ -1468,7 +1510,8 @@ fn give_up(takes: Vec<TakeWriter>) -> String {
 fn write_takes(shared: &Shared, mut takes: Vec<TakeWriter>, channels: usize) -> (Takes, Vec<usize>) {
     let (mut block, mut header_written, mut reported) = (Vec::new(), Instant::now(), false);
     loop {
-        let stopping = !shared.armed.load(Ordering::Acquire);
+        // The input is unarmed and no callback that took it as armed is still bringing its block in.
+        let stopping = !shared.armed.load(Ordering::SeqCst) && !shared.ending.load(Ordering::SeqCst);
         // The ring holds interleaved samples and a pop can end mid-frame: write whole frames and
         // keep the remainder for the next pop, so channels never shift.
         shared.ring.pop_all(&mut block);
@@ -1480,6 +1523,8 @@ fn write_takes(shared: &Shared, mut takes: Vec<TakeWriter>, channels: usize) -> 
             reported = true;
         }
         if stopping {
+            #[cfg(test)]
+            shared.written.store(true, Ordering::SeqCst);
             break;
         }
         if header_written.elapsed() >= Duration::from_secs(1) {
@@ -2058,6 +2103,7 @@ mod tests {
             take_inputs: Vec::new(),
             arming: None,
             stalled: None,
+            cut_short: false,
         }
     }
 
@@ -2397,7 +2443,9 @@ mod tests {
         // A callback starts, takes the input as armed and is held up.
         shared.inside.fetch_add(1, Ordering::SeqCst);
         assert!(shared.armed.load(Ordering::SeqCst));
-        assert_eq!(r.finish(), (Vec::new(), None));
+        let (done, cut) = r.finish();
+        assert!(done.is_empty());
+        assert!(cut.is_some_and(|c| c.contains("missing")), "the take ended without that block");
         assert!(!shared.armed.load(Ordering::SeqCst));
         let waits = shared.awaited.load(Ordering::Relaxed);
         assert_eq!(r.finish(), (Vec::new(), None), "a second finish");
@@ -2432,6 +2480,63 @@ mod tests {
         shared.inside.fetch_add(1, Ordering::SeqCst);
         assert_eq!(r.retry_arm(&|| 7_000), Ok(Armed::At(7_000)));
         r.finish();
+    }
+
+    /// An input callback that took the take as armed and brings its block in while the take is
+    /// stopped, within the wait for it: the block is in the take. The writer's last read of the
+    /// ring comes after the callback, not as soon as the input is unarmed.
+    #[test]
+    fn the_block_of_a_callback_that_ends_as_the_take_stops_is_in_the_take() {
+        let dir = std::env::temp_dir().join(format!("soundcraft-last-block-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut r = Recorder::without_device(48_000, 1);
+        assert_eq!(r.arm(vec![(TrackId(1), vec![0], dir.join("Take.wav"))], ONE_FILE, &|| 0), Ok(Armed::At(0)));
+        r.feed(&[0.25; 480]);
+        let shared = Arc::clone(&r.shared);
+        // Room for the writer to finish first, as it did without the wait for the callback.
+        shared.callback_wait.store(1_000, Ordering::Relaxed);
+        // A callback starts and takes the input as armed. It brings its block in once the input is
+        // unarmed and the writer has read the ring for the last time, or 300 ms on.
+        shared.inside.fetch_add(1, Ordering::SeqCst);
+        let callback = std::thread::spawn(move || {
+            while shared.armed.load(Ordering::SeqCst) {
+                std::hint::spin_loop();
+            }
+            let since = Instant::now();
+            while !shared.written.load(Ordering::SeqCst) && since.elapsed() < Duration::from_millis(300) {
+                std::hint::spin_loop();
+            }
+            shared.take_in(&[0.5; 480], 1, &mut 0);
+            shared.inside.fetch_add(1, Ordering::SeqCst);
+        });
+        r.stop_capture();
+        callback.join().unwrap();
+        let (done, problem) = r.finish();
+        assert_eq!(problem, None);
+        let take = craft_audio::decode(&std::fs::read(&done[0].1).unwrap(), None).unwrap().1;
+        assert_eq!(take.channels[0].len(), 960, "both blocks are in the take");
+        assert_eq!(take.channels[0][959], 0.5);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A callback that took the take as armed and is still running when the wait for it is over:
+    /// the take ends without its block, and says so, once.
+    #[test]
+    fn a_take_ended_without_the_block_of_a_held_up_callback_says_so() {
+        let dir = std::env::temp_dir().join(format!("soundcraft-cut-short-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut r = Recorder::without_device(48_000, 1);
+        assert_eq!(r.arm(vec![(TrackId(1), vec![0], dir.join("Take.wav"))], ONE_FILE, &|| 0), Ok(Armed::At(0)));
+        r.feed(&[0.25; 480]);
+        r.shared.inside.fetch_add(1, Ordering::SeqCst);
+        r.stop_capture();
+        let (done, problem) = r.finish();
+        assert_eq!(done.len(), 1, "what was taken in is kept");
+        let problem = problem.unwrap_or_default();
+        assert!(problem.contains("10 ms") && problem.contains("missing"), "{problem}");
+        r.shared.inside.fetch_add(1, Ordering::SeqCst);
+        assert_eq!(r.finish().1, None, "said once");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Takes that wait to be armed record nothing yet: their channels are not watched for silence
