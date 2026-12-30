@@ -610,6 +610,13 @@ impl Outcome {
         }
         self
     }
+
+    /// Whether the next start may use this without reading the file again. A clean refusal may not: it can come from a
+    /// missing dependency, which the user may install later without changing the plugin file. Nor may a helper that
+    /// could not be started, which says nothing about the file.
+    fn is_kept(&self) -> bool {
+        !matches!(self, Self::Failed(_) | Self::NotStarted(_))
+    }
 }
 
 /// What the helper's marked line says.
@@ -986,6 +993,24 @@ fn run_helper(mut cmd: Command, bundle: &Path) -> Outcome {
     }
 }
 
+/// How often a running scan saves what it read so far.
+const SAVE_EVERY: Duration = Duration::from_secs(2);
+
+/// Saves what a scan read so far into the cache at `path`, beside the entries it holds for the other files, so an app that is
+/// killed during a long scan reads only the rest again at its next start. `read` is in the order the helpers ended. Crashes since
+/// the last file that was read well are left out: when the computer shuts down, the helpers may be ended before the app, and
+/// that says nothing about their plugins.
+fn save_so_far(path: &Path, read: &[(usize, Outcome)], bundles: &[PathBuf], stamps: &[Option<Stamp>]) {
+    let mut entries = read_cache(path);
+    let sure = read.iter().rposition(|(_, o)| matches!(o, Outcome::Found(_))).map_or(0, |last| last.saturating_add(1));
+    for (i, outcome) in read.iter().take(sure).filter(|(_, o)| o.is_kept()) {
+        if let (Some(bundle), Some(Some(stamp))) = (bundles.get(*i), stamps.get(*i)) {
+            entries.insert(bundle.clone(), CacheEntry { path: NativePath(bundle.clone()), stamp: *stamp, outcome: outcome.clone() });
+        }
+    }
+    write_cache(path, entries.into_values().collect());
+}
+
 /// How a scan uses the cache on disk.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CacheUse {
@@ -1044,6 +1069,18 @@ pub(crate) fn scan_each(bundles: &[PathBuf], cache_use: CacheUse) -> Vec<Result<
     let workers = workers().min(todo.len());
     let next = AtomicUsize::new(0);
     let fresh: Mutex<Vec<(usize, Outcome)>> = Mutex::new(Vec::new());
+    let saved = Mutex::new(Instant::now());
+    let save = || {
+        let Some(path) = config.cache.as_ref().filter(|_| cache_use != CacheUse::None) else { return };
+        // One worker saves, the others go on reading.
+        let Ok(mut last) = saved.try_lock() else { return };
+        if last.elapsed() < SAVE_EVERY {
+            return;
+        }
+        let read = fresh.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        save_so_far(path, &read, bundles, &stamps);
+        *last = Instant::now();
+    };
     std::thread::scope(|s| {
         let work = || {
             while let Some(&i) = todo.get(next.fetch_add(1, Ordering::Relaxed)) {
@@ -1060,6 +1097,7 @@ pub(crate) fn scan_each(bundles: &[PathBuf], cache_use: CacheUse) -> Vec<Result<
                 }
                 fresh.lock().unwrap_or_else(PoisonError::into_inner).push((i, o));
                 step_progress();
+                save();
             }
         };
         for _ in 0..workers {
@@ -1120,9 +1158,7 @@ pub(crate) fn scan_each(bundles: &[PathBuf], cache_use: CacheUse) -> Vec<Result<
                 results.push(Err(why));
             }
         }
-        // A clean refusal is not kept: it can come from a missing dependency, which the user may
-        // install later without changing the plugin file, so the next launch tries it again.
-        if matches!(outcome, Outcome::Failed(_)) {
+        if !outcome.is_kept() {
             continue;
         }
         if let Some(stamp) = stamp {
@@ -1273,6 +1309,28 @@ mod tests {
         assert!(outcomes[0].is_some() && outcomes[1].is_none());
         let (_, todo) = from_cache(&bundles[..1], &cache, &stamps[..1]);
         assert!(todo.is_empty(), "a scan the cache answers reads nothing");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// What a running scan saves holds the files it read, a crash included, beside the ones it didn't get to. A clean
+    /// refusal isn't kept, as at a scan's end.
+    #[test]
+    fn a_running_scan_saves_what_it_read_beside_the_rest() {
+        let dir = std::env::temp_dir().join(format!("soundcraft-vst3-running-scan-{}", std::process::id()));
+        let cache = dir.join("cache.json");
+        let bundles: Vec<PathBuf> = ["read", "unread", "crashed", "refused"].map(PathBuf::from).to_vec();
+        let stamps = vec![Some(Stamp { size: 1, modified_ns: 2 }); bundles.len()];
+        let found = |id: &str, i: usize| Outcome::Found(vec![descriptor(id, &bundles[i])]);
+        save_so_far(&cache, &[(0, found("old", 0)), (1, found("kept", 1))], &bundles, &stamps);
+        let read = [(2, Outcome::Crashed("signal 11".into())), (3, Outcome::Failed("no library".into())), (0, found("new", 0))];
+        save_so_far(&cache, &read[..2], &bundles, &stamps);
+        assert_eq!(read_cache(&cache).len(), 2, "a crash with nothing read well after it may be the computer shutting down");
+        save_so_far(&cache, &read, &bundles, &stamps);
+        let (outcomes, todo) = from_cache(&bundles, &read_cache(&cache), &stamps);
+        let id = |i: usize| matches!(&outcomes[i], Some(Outcome::Found(d)) if d[0].name == ["new", "kept"][i]);
+        assert!(id(0) && id(1), "{outcomes:?}");
+        assert!(matches!(outcomes[2], Some(Outcome::Crashed(_))), "{outcomes:?}");
+        assert_eq!(todo, [3], "only the refused file is read again");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
