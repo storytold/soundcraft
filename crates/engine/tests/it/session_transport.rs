@@ -30,7 +30,7 @@ fn failed_new_session_keeps_the_current_transport() {
 }
 
 /// #1969: Down/Up put the left and right locators at the playhead, the play position while playing
-/// and the insertion point while stopped. Each moves on its own, even past the other. They are not
+/// and where Play starts while stopped (the insertion point while linked). Each moves on its own, even past the other. They are not
 /// the timeline selection: with the timeline linked to the edit selection (the default), selecting
 /// moves neither, and setting them moves no selection.
 #[test]
@@ -54,6 +54,18 @@ fn locators_go_to_the_playhead_one_at_a_time_apart_from_the_selections() {
     engine.execute("edit.left_locator_at_playhead", &json!({})).unwrap();
     assert_eq!(locators(&engine), (10_000, 144_000), "stopped, L goes to the insertion point");
     assert_eq!((engine.session().edit.selection, engine.session().edit.timeline_selection), (edit, timeline), "and moves no selection");
+}
+
+/// #1969: with the timeline unlinked, Play starts at the timeline selection, so a stopped playhead's
+/// locator goes there, not to the edit insertion point.
+#[test]
+fn stopped_and_unlinked_a_locator_goes_where_play_starts() {
+    let mut engine = Engine::default();
+    engine.execute("options.link_timeline_edit", &json!({"value": false})).unwrap();
+    engine.execute("edit.select", &json!({"start": 48_000, "timeline": true})).unwrap();
+    engine.execute("edit.select", &json!({"start": 10_000})).unwrap();
+    engine.execute("edit.left_locator_at_playhead", &json!({})).unwrap();
+    assert_eq!(soundcraft_engine::cmd::locators(&engine.session().edit), (48_000, 0));
 }
 
 /// #1969: setting a locator is no undo step, so Undo and Redo of an earlier edit leave it where it is.

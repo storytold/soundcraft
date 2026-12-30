@@ -1030,10 +1030,10 @@ pub(crate) fn set_locator_values(edit: &mut EditState, values: [Option<f64>; 2])
     }
 }
 
-/// Moves the left locator (or the `right` one) to the playhead: the play position while playing, the
-/// insertion point while stopped. Only that locator moves.
+/// Moves the left locator (or the `right` one) to the playhead: the play position while playing, where
+/// Play starts while stopped ([`crate::playback_range`]). Only that locator moves.
 fn locator_at_playhead(e: &mut Engine, right: bool) -> Result<Value> {
-    let at = if e.transport.playing { e.transport.position } else { e.session().edit.selection.start }.max(0);
+    let at = if e.transport.playing { e.transport.position } else { crate::playback_range(e.session()).start }.max(0);
     let edit = &mut e.session_mut().edit;
     edit.values.insert((if right { RIGHT_LOCATOR } else { LEFT_LOCATOR }).into(), at as f64);
     let (left, right) = locators(edit);

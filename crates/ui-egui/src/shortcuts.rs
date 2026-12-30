@@ -2370,8 +2370,8 @@ mod tests {
         }
     }
 
-    /// #1969: Down puts the left locator and Up the right one at the playhead, stopped (the
-    /// insertion point) or playing (the play position), and the edit selection never moves.
+    /// #1969: Down puts the left locator and Up the right one at the playhead, stopped (where Play
+    /// starts) or playing (the play position), and the edit selection never moves.
     #[test]
     fn down_and_up_put_the_locators_at_the_playhead_without_touching_the_edit_selection() {
         let mut app = app_with_selection();

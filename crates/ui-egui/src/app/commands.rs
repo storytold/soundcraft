@@ -898,8 +898,8 @@ impl SoundApp {
         self.ui.announce_status();
     }
 
-    /// The zoom commands centre the playhead while playing, else the insertion point, on the timeline, whose width
-    /// only the window knows.
+    /// The zoom commands centre the playhead while playing, else the insertion point (or keep in the middle what
+    /// `view.zoom_in` says stays there), on the timeline, whose width only the window knows.
     fn add_timeline_width(&self, id: &str, params: &mut Value) {
         let [x0, _, x1, _] = self.edit_layout.timeline;
         if matches!(id, "view.zoom_in" | "view.zoom_out" | "view.zoom_by")

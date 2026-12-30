@@ -222,6 +222,37 @@ fn keyboard_zoom_keeps_the_centred_selection_edge_in_place() {
     }
 }
 
+/// #1969: keyboard zoom keeps the locator that Left/Right brought to the middle there, also when the
+/// edit selection is somewhere else.
+#[test]
+fn keyboard_zoom_keeps_a_centred_locator_away_from_the_selection_in_place() {
+    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let ctx = egui::Context::default();
+    soundcraft_ui_egui::framework::install_headless(&ctx);
+    for _ in 0..3 {
+        app_frame(&ctx, &mut app, vec![]);
+    }
+    let (l, r) = (100_000, 200_000);
+    for (at, id) in [(l, "edit.left_locator_at_playhead"), (r, "edit.right_locator_at_playhead")] {
+        app.run("edit.select", json!({"start": at})).unwrap();
+        app.run(id, json!({})).unwrap();
+    }
+    app.run("edit.select", json!({"start": 0})).unwrap();
+
+    for (arrow_key, locator) in [(Key::ArrowLeft, l), (Key::ArrowRight, r)] {
+        for zoom_key in [Key::T, Key::R] {
+            app.run("view.zoom_set", json!({"samples_per_px": 10.0})).unwrap();
+            app_frame(&ctx, &mut app, arrow(arrow_key));
+            let (before_x, middle) = x_and_middle(&app, locator);
+            assert!((before_x - middle).abs() < 1.0, "{arrow_key:?}: locator at {before_x}, middle at {middle}");
+            app_frame(&ctx, &mut app, arrow(zoom_key));
+            assert_ne!(app.engine.session().edit.zoom.samples_per_px, 10.0, "{zoom_key:?} zooms");
+            let (after_x, _) = x_and_middle(&app, locator);
+            assert!((after_x - before_x).abs() < 1.0, "{arrow_key:?} then {zoom_key:?}: locator moved from {before_x} to {after_x}");
+        }
+    }
+}
+
 #[test]
 fn held_r_keeps_the_selection_end_centred_with_a_fractional_timeline_width() {
     let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
