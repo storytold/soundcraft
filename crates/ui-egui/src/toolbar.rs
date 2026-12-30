@@ -1,27 +1,63 @@
 //! The Edit window toolbar.
 
 use crate::keymap::{given_away, tip, tip_of_keys, tip_with};
-use crate::theme::{Tokens, bold, mono, regular};
-use crate::widgets::{acts_on_release, icon_button, key, key_fill, key_unfocused, show_focus};
+use crate::theme::{Tokens, bold, paint_numerals, regular};
+use crate::widgets::{expose_menu_button, expose_toggle, show_focus};
 use crate::{SoundApp, icons};
+use craft_ui::buttons::ButtonOutput;
+use craft_ui::contract::{Props as _, Show as _};
 use egui::{Align2, Color32, CornerRadius, Painter, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
 use serde_json::json;
 use soundcraft_engine::edit::{SHUFFLE_LOCK, SNAP_TO_GRID};
 use soundcraft_model::{EditMode, EditState, Session, Tool};
 use soundcraft_time::{FeetFramesValue, GridScale, GridValue, NoteValue, TimeFormat, TimecodeValue, format_length};
 
-pub const HEIGHT: f32 = 78.0;
+pub(crate) mod keys;
 
-fn group(ui: &mut Ui, w: f32, h: f32, add: impl FnOnce(&mut Ui, Rect)) {
-    let t = Tokens::current();
-    let (r, _) = ui.allocate_exact_size(vec2(w, h), Sense::hover());
-    ui.painter().rect(r, CornerRadius::same(4), t.toolbar_group, Stroke::new(1.0, t.group_border), StrokeKind::Inside);
-    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(r.shrink(5.0)).layout(egui::Layout::left_to_right(egui::Align::Min)));
-    add(&mut child, r);
+use keys::{face, frame_face, icon_key, lit_fill, off_fill, preset_key, readout_key, solid_face, text_key};
+
+pub const HEIGHT: f32 = 85.0;
+
+/// The height of the sections, in the middle of the toolbar: what is left below is for the scroll bar.
+const SECTION: f32 = 71.0;
+/// The space on both sides of a section. Narrow: with wider ones they do not fit a 13-inch MacBook's window (#2605).
+const PAD: f32 = 9.0;
+/// Where the row of large keys starts in a section, and how high it is.
+const LARGE: [f32; 2] = [6.0, 30.0];
+/// The same of the row of small keys under it.
+const SMALL: [f32; 2] = [48.0, 19.0];
+/// A small key.
+const SMALL_KEY: egui::Vec2 = vec2(31.0, SMALL[1]);
+/// From the left edge of a small or transport key to that of the next.
+const PITCH: f32 = 35.0;
+
+/// A section `w` wide with a divider after it, as high as the toolbar. `add` gets the place for its controls.
+pub(crate) fn section(ui: &mut Ui, w: f32, add: impl FnOnce(&mut Ui, Rect)) {
+    let (r, _) = ui.allocate_exact_size(vec2(section_width(w), SECTION), Sense::hover());
+    // The panel's own edge takes a point of the height. The bar cuts off what is painted in its padding, so clip anew.
+    let top = (r.center().y - (HEIGHT - 1.0) / 2.0).round();
+    let whole = egui::Rangef::new(top, top + HEIGHT - 1.0);
+    let mut p = ui.painter().clone();
+    p.set_clip_rect(Rect::from_x_y_ranges(p.clip_rect().x_range(), whole));
+    p.vline(r.max.x - 0.5, whole, Stroke::new(1.0, Tokens::current().group_border));
+    add(ui, r.shrink2(vec2(PAD, 0.0)));
 }
 
-/// Between the groups. Narrow: with wider gaps they do not fit a 13-inch MacBook's window (#2605).
-pub(crate) const GAP: f32 = 4.0;
+/// How much of the toolbar a [`section`] `w` wide takes.
+pub(crate) fn section_width(w: f32) -> f32 {
+    w + 2.0 * PAD
+}
+
+/// The box of a readout, as wide as `r`, from `y` below its top and `h` high.
+pub(crate) fn readout(ui: &Ui, r: Rect, y: f32, h: f32) -> Rect {
+    let t = Tokens::current();
+    let r = Rect::from_min_size(r.min + vec2(0.0, y), vec2(r.width(), h));
+    ui.painter().rect(r, CornerRadius::same(2), t.counter_bg, Stroke::new(1.0, t.counter_border), StrokeKind::Inside);
+    r
+}
+
+/// The place of the box of two lines that the grid and Input Quantize have: from the section's top, and its height.
+pub(crate) const TWO_LINES: [f32; 2] = [12.0, 46.0];
 
 pub fn show(app: &mut SoundApp, ui: &mut Ui) {
     let t = Tokens::current();
@@ -37,31 +73,34 @@ pub fn show(app: &mut SoundApp, ui: &mut Ui) {
     // craft-ui's tool bar: the toolbar role and name, and a row too long for the window scrolls under an overlay bar.
     use craft_ui::bars::{Bar, BarKind};
     use craft_ui::contract::ShowContainer as _;
-    Bar::new(crate::localization::text("Edit toolbar"), BarKind::Tool).show(ui, |ui, _| {
-        ui.spacing_mut().item_spacing.x = GAP;
-        let start = ui.cursor().min.x;
-        let mut quantize_width = 0.0;
-        let mut quantize = |app: &mut SoundApp, ui: &mut Ui| {
-            let before = ui.cursor().min.x;
-            crate::input_quantize::toolbar_group(app, ui);
-            quantize_width = ui.cursor().min.x - before;
-        };
-        edit_modes(app, ui);
-        zoom_group(app, ui);
-        tools(app, ui);
-        counters(app, ui);
-        grid_nudge(app, ui);
-        if fits {
-            quantize(app, ui);
-        }
-        transport(app, ui);
-        if behind {
-            quantize(app, ui);
-        }
-        tempo_meter(app, ui);
-        output_meter(app, ui);
-        // Without the gap behind the last group, and with the 12 the bar's padding at both ends takes.
-        now = ui.cursor().min.x - start - quantize_width - GAP + 12.0;
+    let bar = Bar::new(crate::localization::text("Edit toolbar"), BarKind::Tool).tab_stops();
+    keys::scope(ui, |ui| {
+        bar.show(ui, |ui, _| {
+            ui.spacing_mut().item_spacing.x = 0.0;
+            let start = ui.cursor().min.x;
+            let mut quantize_width = 0.0;
+            let mut quantize = |app: &mut SoundApp, ui: &mut Ui| {
+                let before = ui.cursor().min.x;
+                crate::input_quantize::toolbar_group(app, ui);
+                quantize_width = ui.cursor().min.x - before;
+            };
+            edit_modes(app, ui);
+            zoom_group(app, ui);
+            tools(app, ui);
+            counters(app, ui);
+            grid_nudge(app, ui);
+            if fits {
+                quantize(app, ui);
+            }
+            transport(app, ui);
+            if behind {
+                quantize(app, ui);
+            }
+            tempo_meter(app, ui);
+            output_meter(app, ui);
+            // With the 12 the bar's padding at both ends takes.
+            now = ui.cursor().min.x - start - quantize_width + 12.0;
+        })
     });
     if (now - others).abs() > 0.5 || !others.is_finite() {
         ui.data_mut(|d| d.insert_temp(others_id, now));
@@ -90,21 +129,23 @@ fn edit_mode_tooltip(m: EditMode, locked: bool, cmd: &str, fkey: &str) -> String
 fn draw_mode_cell(p: &egui::Painter, cell: Rect, resp: &egui::Response, t: &Tokens, m: EditMode, state: &ModeCellState, label: &str) {
     let on = state.cur == m || (m == EditMode::Grid && state.cur == EditMode::GridRelative);
     // `on` means `cur == m`, or Grid showing Relative Grid: the active colour is always cur's.
-    key_unfocused(p, cell, resp, if on { t.edit_mode_on(state.cur) } else { t.mode_off });
+    solid_face(p, cell, resp, if on { t.edit_mode_on(state.cur) } else { t.mode_off });
     let fg = if on { t.mode_on_text } else { t.mode_off_text };
     if m == EditMode::Grid && state.snap {
         // The Snap to Grid outline wears the Grid colour, so it never reads as the green of Slip.
         let grid = t.edit_mode_on(if state.cur.is_grid() { state.cur } else { EditMode::Grid });
-        p.rect_stroke(cell, 1.0, Stroke::new(1.5, grid), StrokeKind::Inside);
+        p.rect_stroke(cell, 0.0, Stroke::new(1.5, grid), StrokeKind::Inside);
     }
     if m == EditMode::Shuffle && state.locked {
         icons::draw(p, Rect::from_center_size(cell.center(), vec2(15.0, 15.0)), "lock", fg);
     } else {
-        let txt = if m == EditMode::Grid && state.cur == EditMode::GridRelative { "REL GRID" } else { label };
-        p.text(cell.center(), Align2::CENTER_CENTER, crate::localization::text(txt), bold(10.5), fg);
+        p.text(cell.center(), Align2::CENTER_CENTER, crate::localization::text(mode_text(m, state.cur, label)), bold(10.5), fg);
     }
-    // Last, over the Snap to Grid outline.
-    show_focus(p, cell, resp);
+}
+
+/// The English word on the cell of mode `m` while `cur` is the edit mode: Grid's cell tells Relative Grid apart.
+fn mode_text(m: EditMode, cur: EditMode, label: &str) -> &str {
+    if m == EditMode::Grid && cur == EditMode::GridRelative { "REL GRID" } else { label }
 }
 
 /// The Shuffle, Spot, Slip and Grid mode selector with its keyboard hints and relative-grid state.
@@ -125,22 +166,40 @@ fn edit_modes(app: &mut SoundApp, ui: &mut Ui) {
         .chain(["REL GRID"])
         .map(|l| ui.painter().layout_no_wrap(crate::localization::text(l).into(), bold(10.5), t.text).size().x)
         .fold(0.0, f32::max);
-    group(ui, 2.0 * widest + 44.0, 52.0, |ui, r| {
-        let inner = r.shrink(6.0);
-        let cw = inner.width() / 2.0;
-        let ch = inner.height() / 2.0;
+    // The cells' faces, a point apart, in a frame 2 wide with 5 around it.
+    let face = vec2((widest + 12.0).ceil(), 15.0);
+    let size = 2.0 * face + vec2(15.0, 15.0);
+    section(ui, size.x, |ui, r| {
+        let r = Rect::from_min_size(r.min + vec2(0.0, (SECTION - size.y) / 2.0), size);
+        ui.painter().rect(r, 4.0, t.toolbar_group, Stroke::new(1.0, t.group_border), StrokeKind::Inside);
+        ui.painter().rect_filled(r.shrink(5.0), 2.0, t.group_border);
+        // Each cell with its border, which it shares with the next.
+        let cells = r.shrink(6.0);
+        let middle = cells.min + face + vec2(1.0, 1.0);
+        let mut drawn = Vec::with_capacity(4);
         for (m, cx, cy, label, keys) in modes {
-            let cell = Rect::from_min_size(pos2(inner.min.x + cw * cx as f32, inner.min.y + ch * cy as f32), vec2(cw, ch)).shrink(1.0);
-            let resp = ui.interact(cell, ui.scope_id().with(("mode", label)), Sense::click());
-            draw_mode_cell(ui.painter(), cell, &resp, &t, m, &state, label);
+            let xs = if cx == 0 { cells.min.x..=middle.x + 1.0 } else { middle.x..=cells.max.x };
+            let ys = if cy == 0 { cells.min.y..=middle.y + 1.0 } else { middle.y..=cells.max.y };
+            let cell = Rect::from_x_y_ranges(xs, ys);
             let on = state.cur == m || (m == EditMode::Grid && state.cur == EditMode::GridRelative);
-            resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, true, on, label));
+            // The first of its keys that was not given to another command, or a dash.
+            let key = keys.into_iter().find(|k| !given_away(k)).unwrap_or("–");
+            // The word on the cell, in the interface language; the id stays with the English one.
+            let name = crate::localization::text(mode_text(m, state.cur, label));
+            let button = keys::button(ui.scope_id().with(("mode", label)), name).selected(on).tooltip(edit_mode_tooltip(m, state.locked, &cmd, key));
+            let resp = button.show_at(ui, cell).response;
+            draw_mode_cell(ui.painter(), cell, &resp, &t, m, &state, label);
+            // One of four, where craft-ui's button is a switch.
+            resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, true, on, name));
             if resp.clicked() {
                 mode_click(app, m, ui.input(|i| i.modifiers));
             }
-            // The first of its keys that was not given to another command, or a dash.
-            let key = keys.into_iter().find(|k| !given_away(k)).unwrap_or("–");
-            resp.on_hover_text(edit_mode_tooltip(m, state.locked, &cmd, key));
+            // Inside the Snap to Grid outline, whose colour the focus would not stand out from.
+            drawn.push((if m == EditMode::Grid && state.snap { cell.shrink(2.0) } else { cell }, resp));
+        }
+        // Last, over the borders the cells share.
+        for (cell, resp) in &drawn {
+            show_focus(ui.painter(), *cell, resp);
         }
     });
 }
@@ -164,115 +223,155 @@ fn mode_click(app: &mut SoundApp, m: EditMode, mods: egui::Modifiers) {
     };
 }
 
+/// A row of keys in the section `r`, at `y` below its top and `h` high. The keys are placed without gaps.
+fn key_row(ui: &mut Ui, r: Rect, [y, h]: [f32; 2]) -> Ui {
+    let rect = Rect::from_min_size(r.min + vec2(0.0, y), vec2(r.width(), h));
+    let mut row = ui.new_child(egui::UiBuilder::new().max_rect(rect).layout(egui::Layout::left_to_right(egui::Align::Center)));
+    row.spacing_mut().item_spacing.x = 0.0;
+    row
+}
+
+/// The line between the two rows of keys of the section `r`.
+fn row_divider(ui: &Ui, r: Rect) {
+    ui.painter().hline(
+        r.x_range(),
+        (r.min.y + (LARGE[0] + LARGE[1] + SMALL[0]) / 2.0).floor() + 0.5,
+        Stroke::new(1.0, Tokens::current().group_border),
+    );
+}
+
+/// Shows the focus of joined keys again, over the border of the key drawn after each.
+fn show_joined_focus(ui: &Ui, keys: &[ButtonOutput]) {
+    for key in keys {
+        show_focus(ui.painter(), key.rect, key);
+    }
+}
+
 fn zoom_group(app: &mut SoundApp, ui: &mut Ui) {
     let mac = ui.ctx().os().is_mac();
-    group(ui, 128.0, 52.0, |ui, _| {
-        ui.vertical(|ui| {
-            ui.spacing_mut().item_spacing = vec2(2.0, 3.0);
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 2.0;
-                if icon_button(ui, vec2(28.0, 22.0), "minus", false, &tip("Zoom out (Cmd+[)", "view.zoom_out", mac)).clicked() {
-                    let _ = app.run("view.zoom_out", json!({}));
-                }
-                if icon_button(ui, vec2(30.0, 22.0), "wave", false, tip_of_keys("Waveform zoom in (Cmd+Alt+])", &["Cmd+Alt+]"])).clicked() {
-                    let _ = app.run("view.waveform_zoom", json!({"factor": 2.0}));
-                }
-                if icon_button(ui, vec2(28.0, 22.0), "plus", false, &tip("Zoom in (Cmd+])", "view.zoom_in", mac)).clicked() {
-                    let _ = app.run("view.zoom_in", json!({}));
-                }
-                if icon_button(ui, vec2(28.0, 22.0), "zoom", false, &tip("Fill window with session (Alt+A)", "view.zoom_fit", mac)).clicked() {
-                    let w = ui.ctx().content_rect().width() - 420.0;
-                    let _ = app.run("view.zoom_fit", json!({"width_px": w}));
-                }
-            });
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 2.0;
-                for i in 1..=5 {
-                    let r = crate::widgets::text_toggle(
-                        ui,
-                        vec2(22.0, 18.0),
-                        &i.to_string(),
-                        false,
-                        Color32::GRAY,
-                        crate::localization::text("Zoom preset (click to recall, Cmd-click to store)"),
-                    );
-                    if r.clicked() {
-                        let store = ui.input(|x| x.modifiers.command);
-                        let _ = app.run("view.zoom_preset", json!({"preset": i, "store": store}));
-                    }
-                }
-            });
-        });
+    // Each key shares a border with the next: a row's widths, less a point for each shared border, make 90.
+    section(ui, 90.0, |ui, r| {
+        let mut top = key_row(ui, r, LARGE);
+        let mut drawn = Vec::with_capacity(9);
+        let fit = ui.ctx().content_rect().width() - 420.0;
+        for (i, (icon, width, tip, command, params)) in [
+            ("minus", 15.0, tip("Zoom out (Cmd+[)", "view.zoom_out", mac), "view.zoom_out", json!({})),
+            ("wave", 32.0, tip_of_keys("Waveform zoom in (Cmd+Alt+])", &["Cmd+Alt+]"]).into(), "view.waveform_zoom", json!({"factor": 2.0})),
+            ("zoom", 31.0, tip("Fill window with session (Alt+A)", "view.zoom_fit", mac), "view.zoom_fit", json!({"width_px": fit})),
+            ("plus", 15.0, tip("Zoom in (Cmd+])", "view.zoom_in", mac), "view.zoom_in", json!({})),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            if i > 0 {
+                top.add_space(-1.0);
+            }
+            let resp = icon_key(&mut top, vec2(width, LARGE[1]), icon, None, &tip);
+            if resp.clicked() {
+                let _ = app.run(command, params);
+            }
+            drawn.push(resp);
+        }
+        row_divider(ui, r);
+        let mut presets = key_row(ui, r, SMALL);
+        for (i, width) in [(1, 19.0), (2, 19.0), (3, 18.0), (4, 19.0), (5, 19.0)] {
+            if i > 1 {
+                presets.add_space(-1.0);
+            }
+            let tip = "Zoom preset (click to recall, Cmd-click to store)";
+            // Each preset is named by its number, so the five are told apart.
+            let name = format!("{} {i}", crate::localization::text("Zoom Preset"));
+            let resp = preset_key(&mut presets, vec2(width, SMALL[1]), &i.to_string(), &name, tip);
+            if resp.clicked() {
+                let store = ui.input(|x| x.modifiers.command);
+                let _ = app.run("view.zoom_preset", json!({"preset": i, "store": store}));
+            }
+            drawn.push(resp);
+        }
+        show_joined_focus(ui, &drawn);
     });
 }
 
 /// The tool selector, including Smart-tool membership and Zoom Toggle.
 fn tools(app: &mut SoundApp, ui: &mut Ui) {
+    const KEY: egui::Vec2 = vec2(38.0, LARGE[1]);
+    /// Where the row of tools starts: Zoom Toggle, then the joined keys.
+    const TOGGLE: f32 = 18.0;
+    const KEYS: f32 = 54.0;
+    /// The Smart Tool frame: how far it shows beside its three keys, and above them.
+    const FRAME: egui::Vec2 = vec2(7.0, LARGE[0]);
+    /// Where the second half of the options starts, and the divider before it.
+    const EDITING: f32 = 174.0;
+    const DIVIDER: f32 = 156.5;
+
     let t = Tokens::current();
     let cur = app.engine.session().edit.tool;
-    // 7 buttons of 36 + 6 gaps of 2 + the group's 2 x 5 padding: no dead strip on the right (#704).
-    // ponytail: still a hand-counted width, stale if a button is added; upgrade: size the group from its content.
-    group(ui, 7.0 * 36.0 + 6.0 * 2.0 + 10.0, 52.0, |ui, r| {
-        ui.vertical(|ui| {
-            ui.spacing_mut().item_spacing = vec2(2.0, 3.0);
-            let row = ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 2.0;
-                let toggled = app.engine.session().edit.zoom_toggle.is_some();
-                let name = tip("Zoom Toggle (E)", "view.zoom_toggle", ui.ctx().os().is_mac());
-                if icon_button(ui, vec2(36.0, 26.0), "zoom_toggle", toggled, &name).clicked() {
-                    crate::edit_window::zoom_toggle(app);
-                }
-                for (tool, icon) in [
-                    (Tool::Zoom, "zoom"),
-                    (Tool::Trim, "trim"),
-                    (Tool::Selector, "selector"),
-                    (Tool::Grabber, "grabber"),
-                    (Tool::Scrubber, "scrubber"),
-                    (Tool::Pencil, "pencil"),
-                ] {
-                    let smart_member = cur == Tool::Smart && matches!(tool, Tool::Trim | Tool::Selector | Tool::Grabber);
-                    let key = crate::shortcuts::tool_shortcut(tool).map(|k| crate::shortcuts::display_shortcut(k, ui.ctx().os().is_mac()));
-                    let tip = format!("{}{}", crate::localization::text(tool.label()), key.map(|k| format!(" ({k})")).unwrap_or_default());
-                    if icon_button(ui, vec2(36.0, 26.0), icon, cur == tool || smart_member, &tip).clicked() {
-                        let _ = app.run("edit.tool", json!({"tool": tool.id()}));
-                    }
-                }
-            });
-            // Smart tool bracket above Trim/Selector/Grabber.
-            let rr = row.response.rect;
-            let bx0 = rr.min.x + 76.0;
-            let bx1 = bx0 + 38.0 * 3.0 - 2.0;
-            let bracket = Rect::from_min_max(pos2(bx0 - 2.0, r.min.y + 1.0), pos2(bx1 + 2.0, r.min.y + 5.0));
-            let resp = ui.interact(bracket.expand2(vec2(0.0, 2.0)), ui.scope_id().with("smart"), Sense::click());
-            ui.painter().rect_filled(bracket, 1.0, if cur == Tool::Smart { t.accent } else { t.tool_bracket_off });
-            // All four sides of it: the toolbar cuts off what sticks out at the top.
-            show_focus(ui.painter(), resp.rect.intersect(ui.clip_rect()), &resp);
-            if resp.on_hover_text(tip_of_keys("Smart Tool (F6+F7 / F7+F8)", &["F6", "F7", "F8"])).clicked() {
-                let _ = app.run("edit.tool", json!({"tool": "smart"}));
+    let mac = ui.ctx().os().is_mac();
+    // Six keys sharing borders, except where the frame shows between them.
+    section(ui, KEYS + 6.0 * KEY.x - 3.0 + 2.0 * FRAME.x, |ui, r| {
+        // Three keys, each sharing a border with the next, in the frame that selects the Smart Tool.
+        let keys = Rect::from_min_size(pos2(r.min.x + KEYS + KEY.x + FRAME.x, r.min.y + LARGE[0]), vec2(3.0 * KEY.x - 2.0, KEY.y));
+        let frame = Rect::from_min_max(keys.min - FRAME, pos2(keys.max.x + FRAME.x, keys.max.y));
+        let lip = Rect::from_min_max(pos2(frame.min.x, r.min.y), pos2(frame.max.x, keys.min.y));
+        let smart = ui.interact(lip, ui.scope_id().with("smart"), Sense::click());
+        frame_face(ui.painter(), frame, &smart, if cur == Tool::Smart { lit_fill(&t) } else { t.tool_bracket_off });
+
+        let mut top = key_row(ui, r, LARGE);
+        top.add_space(TOGGLE);
+        let toggled = app.engine.session().edit.zoom_toggle.is_some();
+        if icon_key(&mut top, SMALL_KEY, "zoom_toggle", toggled, &tip("Zoom Toggle (E)", "view.zoom_toggle", mac)).clicked() {
+            crate::edit_window::zoom_toggle(app);
+        }
+        top.add_space(KEYS - TOGGLE - SMALL_KEY.x);
+        let mut drawn = Vec::with_capacity(6);
+        // Each tool, its icon and the space before its key: the frame's side, or the border shared with the key before.
+        for (tool, icon, before) in [
+            (Tool::Zoom, "zoom", 0.0),
+            (Tool::Trim, "trim", FRAME.x),
+            (Tool::Selector, "selector", -1.0),
+            (Tool::Grabber, "grabber", -1.0),
+            (Tool::Scrubber, "scrubber", FRAME.x),
+            (Tool::Pencil, "pencil", -1.0),
+        ] {
+            top.add_space(before);
+            let smart_member = cur == Tool::Smart && matches!(tool, Tool::Trim | Tool::Selector | Tool::Grabber);
+            let key = crate::shortcuts::tool_shortcut(tool).map(|k| crate::shortcuts::display_shortcut(k, mac));
+            let tip = format!("{}{}", crate::localization::text(tool.label()), key.map(|k| format!(" ({k})")).unwrap_or_default());
+            let resp = icon_key(&mut top, KEY, icon, cur == tool || smart_member, &tip);
+            if resp.clicked() {
+                let _ = app.run("edit.tool", json!({"tool": tool.id()}));
             }
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 2.0;
-                let e = app.engine.session().edit.clone();
-                for (id, icon, on, tip) in option_toggles(&e) {
-                    if icon_button(ui, vec2(36.0, 18.0), icon, on, tip).clicked() {
-                        let _ = app.run(id, json!({}));
-                    }
-                }
-                let focus = e.keyboard_focus == "commands";
-                if crate::widgets::text_toggle(
-                    ui,
-                    vec2(36.0, 18.0),
-                    "a-z",
-                    focus,
-                    t.accent,
-                    crate::localization::text("Commands Keyboard Focus (single-key editing)"),
-                )
-                .clicked()
-                {
-                    let _ = app.run("options.keyboard_focus", json!({}));
-                }
-            });
-        });
+            drawn.push(resp);
+        }
+        show_joined_focus(ui, &drawn);
+        expose_toggle(&smart, crate::localization::text("Smart Tool"), cur == Tool::Smart);
+        // All four sides of it: the toolbar cuts off what sticks out at the top.
+        show_focus(ui.painter(), smart.rect.intersect(ui.clip_rect()), &smart);
+        if smart.on_hover_text(tip_of_keys("Smart Tool (F6+F7 / F7+F8)", &["F6", "F7", "F8"])).clicked() {
+            let _ = app.run("edit.tool", json!({"tool": "smart"}));
+        }
+
+        row_divider(ui, r);
+        let mut options = key_row(ui, r, SMALL);
+        let e = app.engine.session().edit.clone();
+        for (i, (id, icon, on, tip)) in option_toggles(&e).into_iter().enumerate() {
+            // Following and linking the selection on the left, the other editing options on the right.
+            if i == 4 {
+                let x = r.min.x + DIVIDER;
+                options.painter().vline(x, r.min.y + SMALL[0]..=r.min.y + SMALL[0] + SMALL[1], Stroke::new(1.0, t.group_border));
+                options.add_space(EDITING - 3.0 * PITCH - SMALL_KEY.x);
+            } else if i > 0 {
+                options.add_space(PITCH - SMALL_KEY.x);
+            }
+            if icon_key(&mut options, SMALL_KEY, icon, on, tip).clicked() {
+                let _ = app.run(id, json!({}));
+            }
+        }
+        options.add_space(PITCH - SMALL_KEY.x);
+        let focus = e.keyboard_focus == "commands";
+        if text_key(&mut options, SMALL_KEY, "a-z", focus, "Commands Keyboard Focus (single-key editing)").clicked() {
+            let _ = app.run("options.keyboard_focus", json!({}));
+        }
     });
 }
 
@@ -301,81 +400,86 @@ fn counters(app: &mut SoundApp, ui: &mut Ui) {
         (s.edit.main_counter, s.edit.sub_counter.unwrap_or(TimeFormat::Samples), s.edit.selection)
     };
     let pos = app.engine.counter_position();
-    let (whole, _) = ui.allocate_exact_size(vec2(318.0 + SOLO_COLUMN, 64.0), Sense::hover());
-    ui.painter().rect(whole, CornerRadius::same(4), t.counter_bg, Stroke::new(1.0, t.counter_border), StrokeKind::Inside);
-    // The readouts keep their places; the clear-solos key takes a column at the right edge.
-    let r = Rect::from_min_max(whole.min, pos2(whole.max.x - SOLO_COLUMN, whole.max.y));
-    clear_solos_key(app, ui, Rect::from_min_size(pos2(r.max.x, whole.min.y + 6.0), vec2(SOLO_COLUMN - 6.0, 20.0)));
-    let main_r = Rect::from_min_max(r.min, pos2(r.min.x + 180.0, r.min.y + 44.0));
-    let txt = fmt_pos(app, pos, main_fmt);
-    ui.painter().text(pos2(main_r.max.x - 18.0, main_r.center().y), Align2::RIGHT_CENTER, txt, mono(26.0), t.counter_text);
-    let resp = ui.interact(main_r, ui.scope_id().with("main_counter"), Sense::click());
-    icons::draw(ui.painter(), Rect::from_center_size(pos2(main_r.max.x - 9.0, main_r.center().y), vec2(10.0, 10.0)), "triangle_down", t.text_dim);
-    show_focus(ui.painter(), main_r, &resp);
-    format_menu(app, &resp, main_fmt, "view.main_counter");
-    // Start / End / Length.
-    let s = app.engine.session();
-    let rows = [
-        ("Start", fmt_pos(app, sel.start, main_fmt)),
-        ("End", fmt_pos(app, sel.end, main_fmt)),
-        ("Length", format_length(sel.start, sel.len(), main_fmt, s.sample_rate, &s.tempo, s.frame_rate)),
-    ];
-    for (i, (label, val)) in rows.iter().enumerate() {
-        let y = r.min.y + 10.0 + i as f32 * 13.0;
-        ui.painter().text(pos2(r.min.x + 214.0, y), Align2::RIGHT_CENTER, crate::localization::text(label), regular(11.0), t.counter_label);
-        ui.painter().text(pos2(r.max.x - 8.0, y), Align2::RIGHT_CENTER, val, mono(11.0), t.counter_text);
-    }
-    // Sub counter row.
-    let y = r.max.y - 11.0;
-    ui.painter().line_segment([pos2(r.min.x + 6.0, r.max.y - 21.0), pos2(r.max.x - 6.0, r.max.y - 21.0)], Stroke::new(1.0, t.counter_rule));
-    ui.painter().text(pos2(r.min.x + 10.0, y), Align2::LEFT_CENTER, crate::localization::text("Sub"), regular(11.0), t.counter_label);
-    ui.painter().text(pos2(r.min.x + 150.0, y), Align2::RIGHT_CENTER, fmt_pos(app, pos, sub_fmt), mono(11.0), t.counter_text);
-    let sub_r = Rect::from_min_max(pos2(r.min.x + 6.0, r.max.y - 20.0), pos2(r.min.x + 164.0, r.max.y - 2.0));
-    let sub_resp = ui.interact(sub_r, ui.scope_id().with("sub_counter"), Sense::click());
-    icons::draw(ui.painter(), Rect::from_center_size(pos2(r.min.x + 158.0, y), vec2(8.0, 8.0)), "triangle_down", t.text_dim);
-    show_focus(ui.painter(), sub_r, &sub_resp);
-    format_menu(app, &sub_resp, sub_fmt, "view.sub_counter");
-    let st = if app.engine.is_dirty() { "modified" } else { "saved" };
-    let dev = app.player().map_or("no audio engine", |p| if p.silent { "silent clock" } else { "audio on" });
-    ui.painter().text(
-        pos2(r.max.x - 8.0, y),
-        Align2::RIGHT_CENTER,
-        format!("{} · {}", crate::localization::text(st), crate::localization::text(dev)),
-        regular(10.0),
-        t.text_dim,
-    );
+    section(ui, 313.0 + SOLO_COLUMN, |ui, r| {
+        let whole = readout(ui, r, 0.0, SECTION);
+        // The readouts keep their places; the clear-solos key takes a column at the right edge.
+        let r = Rect::from_min_max(whole.min, pos2(whole.max.x - SOLO_COLUMN, whole.max.y));
+        clear_solos_key(app, ui, Rect::from_min_size(pos2(r.max.x, whole.min.y + 6.0), vec2(SOLO_COLUMN - 6.0, SMALL[1])));
+        // Down to the rule above the sub counter, so the counter is centred in its space.
+        let main_r = Rect::from_min_max(r.min, pos2(r.min.x + 178.0, r.max.y - 23.0));
+        let txt = fmt_pos(app, pos, main_fmt);
+        paint_numerals(ui.painter(), pos2(main_r.max.x - 18.0, main_r.center().y), txt, 24.0, t.counter_text);
+        let resp = ui.interact(main_r, ui.scope_id().with("main_counter"), Sense::click());
+        icons::draw(ui.painter(), Rect::from_center_size(pos2(main_r.max.x - 9.0, main_r.center().y), vec2(10.0, 10.0)), "triangle_down", t.text_dim);
+        show_focus(ui.painter(), main_r, &resp);
+        expose_menu_button(&resp, crate::localization::text("Main Counter"));
+        format_menu(app, &resp, main_fmt, "view.main_counter");
+        ui.painter().vline(r.min.x + 177.5, r.min.y + 6.0..=r.min.y + 44.0, Stroke::new(1.0, t.counter_rule));
+        // Start / End / Length.
+        let s = app.engine.session();
+        let rows = [
+            ("Start", fmt_pos(app, sel.start, main_fmt)),
+            ("End", fmt_pos(app, sel.end, main_fmt)),
+            ("Length", format_length(sel.start, sel.len(), main_fmt, s.sample_rate, &s.tempo, s.frame_rate)),
+        ];
+        for (i, (label, val)) in rows.iter().enumerate() {
+            let y = r.min.y + 12.5 + i as f32 * 12.0;
+            ui.painter().text(pos2(r.min.x + 219.0, y), Align2::RIGHT_CENTER, crate::localization::text(label), regular(11.0), t.counter_label);
+            paint_numerals(ui.painter(), pos2(r.max.x - 8.0, y), val, 10.5, t.counter_text);
+        }
+        // Sub counter row.
+        let y = r.max.y - 12.0;
+        ui.painter().line_segment([pos2(r.min.x + 6.0, r.max.y - 22.0), pos2(r.max.x - 6.0, r.max.y - 22.0)], Stroke::new(1.0, t.counter_rule));
+        ui.painter().text(pos2(r.min.x + 10.0, y), Align2::LEFT_CENTER, crate::localization::text("Sub"), regular(11.0), t.counter_label);
+        paint_numerals(ui.painter(), pos2(r.min.x + 150.0, y), fmt_pos(app, pos, sub_fmt), 11.0, t.counter_text);
+        let sub_r = Rect::from_min_max(pos2(r.min.x + 6.0, r.max.y - 21.0), pos2(r.min.x + 164.0, r.max.y - 3.0));
+        let sub_resp = ui.interact(sub_r, ui.scope_id().with("sub_counter"), Sense::click());
+        icons::draw(ui.painter(), Rect::from_center_size(pos2(r.min.x + 158.0, y), vec2(8.0, 8.0)), "triangle_down", t.text_dim);
+        show_focus(ui.painter(), sub_r, &sub_resp);
+        expose_menu_button(&sub_resp, crate::localization::text("Sub Counter"));
+        format_menu(app, &sub_resp, sub_fmt, "view.sub_counter");
+        let st = if app.engine.is_dirty() { "modified" } else { "saved" };
+        let dev = app.player().map_or("no audio engine", |p| if p.silent { "silent clock" } else { "audio on" });
+        ui.painter().text(
+            pos2(r.max.x - 8.0, y),
+            Align2::RIGHT_CENTER,
+            format!("{} · {}", crate::localization::text(st), crate::localization::text(dev)),
+            regular(10.0),
+            t.text_dim,
+        );
+    });
 }
 
 /// The width of the counters' clear-solos column.
-const SOLO_COLUMN: f32 = 30.0;
+const SOLO_COLUMN: f32 = 26.0;
 
-/// The counters' solo key: lit while any track is soloed, and a click or Space/Enter clears every solo (#2002).
+/// The counters' solo key: lit while any track is soloed (a basic folder has no audio path, so a
+/// solo flag stored on one doesn't count), and a click or Space/Enter clears every solo (#2002).
 fn clear_solos_key(app: &mut SoundApp, ui: &mut Ui, r: Rect) {
     let t = Tokens::current();
-    let lit = app.engine.session().tracks.iter().any(|tr| tr.mixer.solo);
+    let lit = app.engine.session().tracks.iter().any(|tr| tr.mixer.solo && tr.kind != soundcraft_model::TrackKind::BasicFolder);
     let tip = crate::localization::text("Clear All Solos");
     // The visible letter leads the name, in every language.
     let name = crate::localization::text("S, Solo: Clear All Solos");
-    let resp = ui.interact(r, ui.scope_id().with("clear_solos"), Sense::click());
-    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), lit, name));
+    let resp = keys::button(ui.scope_id().with("clear_solos"), name).selected(lit).tooltip(tip).show_at(ui, r).response;
     let (fill, ink) = solo_key_colours(&t, lit, resp.hovered());
-    key_unfocused(ui.painter(), r, &resp, fill);
+    face(ui.painter(), r, &resp, fill);
     ui.painter().text(r.center() - vec2(0.0, 1.0), Align2::CENTER_CENTER, "S", bold(11.0), ink);
     // Not colour alone: a lit key also underlines its letter.
     if let Some(bar) = solo_key_cue(r, lit) {
         ui.painter().rect_filled(bar, 0.0, ink);
     }
     if resp.has_focus() {
-        ui.painter().rect_stroke(r.expand(1.0), 3.0, Stroke::new(1.5, t.accent), StrokeKind::Outside);
+        ui.painter().rect_stroke(r.expand(1.0), 0.0, Stroke::new(1.5, t.accent), StrokeKind::Outside);
     }
-    if resp.on_hover_text(tip).clicked() {
+    if resp.clicked() {
         let _ = app.run("mix.clear_solos", json!({}));
     }
 }
 
 /// The solo key's face and letter: solo yellow while any track is soloed, else a plain key.
 fn solo_key_colours(t: &Tokens, lit: bool, hovered: bool) -> (Color32, Color32) {
-    if lit { (t.solo, t.text_dark) } else { (if hovered { t.button_hi } else { t.button }, t.text) }
+    if lit { (t.solo, t.text_dark) } else { (off_fill(t, hovered), t.text) }
 }
 
 /// The bar under the solo key's letter, drawn only while any track is soloed.
@@ -402,46 +506,48 @@ fn grid_nudge(app: &mut SoundApp, ui: &mut Ui) {
         let e = &app.engine.session().edit;
         (e.grid, e.nudge, e.grid_lines, e.grid_follow_main, e.nudge_follow_main, e.grid_clips_markers)
     };
-    let (r, _) = ui.allocate_exact_size(vec2(170.0, 64.0), Sense::hover());
-    ui.painter().rect(r, CornerRadius::same(4), t.counter_bg, Stroke::new(1.0, t.counter_border), StrokeKind::Inside);
-    let gl = Rect::from_min_size(pos2(r.min.x + 6.0, r.min.y + 8.0), vec2(48.0, 16.0));
-    let resp = ui.interact(gl, ui.scope_id().with("grid_lines"), Sense::click());
-    key(ui.painter(), gl, &resp, if lines { t.mode_on } else { t.counter_off });
-    ui.painter().text(
-        gl.center(),
-        Align2::CENTER_CENTER,
-        crate::localization::text("Grid"),
-        bold(11.0),
-        if lines { t.mode_on_text } else { t.mode_off_text },
-    );
-    if resp.on_hover_text(crate::localization::text("Show grid lines")).clicked() {
-        let _ = app.run("view.grid_lines", json!({}));
-    }
-    let gr = Rect::from_min_max(pos2(r.min.x + 60.0, r.min.y + 6.0), pos2(r.max.x - 4.0, r.min.y + 26.0));
-    let grid_label = if clips_markers { GridScale::ClipsMarkers.label().to_string() } else { compact_grid_label(app.engine.session(), grid) };
-    if !clips_markers {
-        draw_compact_note_icon(ui.painter(), gr, grid, t.counter_text);
-    }
-    ui.painter().text(pos2(gr.max.x - 14.0, gr.center().y), Align2::RIGHT_CENTER, crate::localization::text(&grid_label), mono(11.0), t.counter_text);
-    let gresp = ui.interact(gr, ui.scope_id().with("grid_value"), Sense::click());
-    show_focus(ui.painter(), gr, &gresp);
-    value_menu(app, &gresp, "view.grid", grid, grid_follow, clips_markers, true);
-    ui.painter().text(pos2(r.min.x + 10.0, r.min.y + 44.0), Align2::LEFT_CENTER, crate::localization::text("Nudge"), regular(11.0), t.counter_label);
-    let nr = Rect::from_min_max(pos2(r.min.x + 60.0, r.min.y + 34.0), pos2(r.max.x - 4.0, r.min.y + 54.0));
-    draw_compact_note_icon(ui.painter(), nr, nudge, t.counter_text);
-    ui.painter().text(
-        pos2(nr.max.x - 14.0, nr.center().y),
-        Align2::RIGHT_CENTER,
-        compact_grid_label(app.engine.session(), nudge),
-        mono(11.0),
-        t.counter_text,
-    );
-    let nresp = ui.interact(nr, ui.scope_id().with("nudge_value"), Sense::click());
-    show_focus(ui.painter(), nr, &nresp);
-    value_menu(app, &nresp, "view.nudge", nudge, nudge_follow, false, false);
-    for rr in [gr, nr] {
-        icons::draw(ui.painter(), Rect::from_center_size(pos2(rr.max.x - 6.0, rr.center().y), vec2(10.0, 10.0)), "triangle_down", t.text_dim);
-    }
+    section(ui, 148.0, |ui, r| {
+        let r = readout(ui, r, TWO_LINES[0], TWO_LINES[1]);
+        let gl = Rect::from_min_size(pos2(r.min.x + 6.0, r.min.y + 6.0), vec2(40.0, 13.0));
+        let name = crate::localization::text("Grid");
+        let button = keys::button(ui.scope_id().with("grid_lines"), name).tooltip(crate::localization::text("Show grid lines"));
+        if readout_key(ui, button, gl, gl, name, 11.0, lines).clicked() {
+            let _ = app.run("view.grid_lines", json!({}));
+        }
+        let gr = Rect::from_min_max(pos2(r.min.x + 50.0, r.min.y + 3.0), pos2(r.max.x - 4.0, r.min.y + 22.0));
+        let grid_label = if clips_markers { GridScale::ClipsMarkers.label().to_string() } else { compact_grid_label(app.engine.session(), grid) };
+        if !clips_markers {
+            draw_compact_note_icon(ui.painter(), gr, grid, t.counter_text);
+        }
+        let grid_text = crate::localization::text(&grid_label);
+        paint_numerals(ui.painter(), pos2(gr.max.x - 14.0, gr.center().y), grid_text, 11.0, t.counter_text);
+        let gresp = ui.interact(gr, ui.scope_id().with("grid_value"), Sense::click());
+        show_focus(ui.painter(), gr, &gresp);
+        expose_menu_button(&gresp, crate::localization::text("Grid Value"));
+        // The value is only painted: a screen reader gets it as the description.
+        gresp.ctx.accesskit_node_builder(gresp.id, |node| node.set_description(grid_text));
+        value_menu(app, &gresp, "view.grid", grid, grid_follow, clips_markers, true);
+        ui.painter().text(
+            pos2(r.min.x + 8.0, r.min.y + 33.5),
+            Align2::LEFT_CENTER,
+            crate::localization::text("Nudge"),
+            regular(11.0),
+            t.counter_label,
+        );
+        let nr = Rect::from_min_max(pos2(r.min.x + 50.0, r.min.y + 24.0), pos2(r.max.x - 4.0, r.min.y + 43.0));
+        draw_compact_note_icon(ui.painter(), nr, nudge, t.counter_text);
+        let nudge_text = compact_grid_label(app.engine.session(), nudge);
+        paint_numerals(ui.painter(), pos2(nr.max.x - 14.0, nr.center().y), &nudge_text, 11.0, t.counter_text);
+        ui.painter().hline(r.min.x + 6.0..=r.max.x - 6.0, r.min.y + 22.5, Stroke::new(1.0, t.counter_rule));
+        let nresp = ui.interact(nr, ui.scope_id().with("nudge_value"), Sense::click());
+        show_focus(ui.painter(), nr, &nresp);
+        expose_menu_button(&nresp, crate::localization::text("Nudge Value"));
+        nresp.ctx.accesskit_node_builder(nresp.id, |node| node.set_description(nudge_text));
+        value_menu(app, &nresp, "view.nudge", nudge, nudge_follow, false, false);
+        for rr in [gr, nr] {
+            icons::draw(ui.painter(), Rect::from_center_size(pos2(rr.max.x - 6.0, rr.center().y), vec2(10.0, 10.0)), "triangle_down", t.text_dim);
+        }
+    });
 }
 
 /// Formats a Grid/Nudge increment in the compact counter style for its time scale.
@@ -690,21 +796,28 @@ fn play_click_modifiers(resp: &egui::Response) -> egui::Modifiers {
     })
 }
 
-/// The Edit toolbar and floating Transport share the same Play gestures and menu.
-pub(crate) fn play_button(app: &mut SoundApp, ui: &mut Ui, size: egui::Vec2) {
+/// Paints a key's face and names the fill it has while it is off: the toolbar and the Transport window differ.
+pub(crate) struct KeyFace {
+    pub paint: fn(&Painter, Rect, &egui::Response, Color32),
+    pub off: fn(&egui::Response) -> Color32,
+}
+
+/// The Edit toolbar and floating Transport share the same Play gestures and menu. Not craft-ui's button, which
+/// reports no secondary click: Play has a menu, and macOS can deliver its Control-click as one.
+pub(crate) fn play_button(app: &mut SoundApp, ui: &mut Ui, size: egui::Vec2, face: KeyFace) {
     let t = Tokens::current();
     let playing = app.is_playing();
     let mut looped = app.engine.session().edit.loop_playback;
     let (r, resp) = ui.allocate_exact_size(size, Sense::click());
     let name = crate::localization::text(if looped { "Play (Loop Playback)" } else { "Play" });
     resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), playing, name));
-    key_unfocused(ui.painter(), r, &resp, if playing { Color32::from_rgb(40, 90, 50) } else { key_fill(&resp) });
+    (face.paint)(ui.painter(), r, &resp, if playing { Color32::from_rgb(40, 90, 50) } else { (face.off)(&resp) });
     let ink = if playing { Color32::from_rgb(120, 255, 140) } else { t.counter_text };
     if looped {
         icons::draw(ui.painter(), r, "loop", ink);
         icons::draw(ui.painter(), Rect::from_center_size(r.center(), vec2(12.0, 10.0)), "play", ink);
     } else {
-        icons::draw(ui.painter(), r.shrink(5.0), "play", ink);
+        icons::draw(ui.painter(), r.shrink(3.0), "play", ink);
     }
     if resp.has_focus() {
         ui.painter().rect_stroke(r.expand(1.0), 3.0, Stroke::new(1.5, t.accent), StrokeKind::Outside);
@@ -762,53 +875,52 @@ fn transport(app: &mut SoundApp, ui: &mut Ui) {
     let recording = app.engine.transport.recording;
     let looped = app.engine.session().edit.loop_playback;
     let mac = ui.ctx().os().is_mac();
-    // 4 buttons of 38 + 3 gaps of 3 + the group's 2 x 5 padding (ponytail: hand-counted, as in `tools`).
-    group(ui, 4.0 * 38.0 + 3.0 * 3.0 + 10.0, 64.0, |ui, g| {
-        ui.vertical(|ui| {
-            ui.spacing_mut().item_spacing = vec2(3.0, 4.0);
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 3.0;
-                if icon_button(ui, vec2(38.0, 28.0), "loop", looped, &tip("Loop Playback (Cmd+Shift+L)", "options.loop_playback", mac)).clicked() {
-                    let _ = app.run("options.loop_playback", json!({}));
-                }
-                let (r, resp) = ui.allocate_exact_size(vec2(38.0, 28.0), Sense::click());
-                key(ui.painter(), r, &resp, key_fill(&resp));
-                icons::draw(ui.painter(), r.shrink(5.0), "stop", if playing { t.text } else { t.accent });
-                if resp.on_hover_text(&*tip("Stop (Space)", "transport.stop", mac)).clicked() {
-                    let _ = app.run("transport.stop", json!({}));
-                }
-                play_button(app, ui, vec2(38.0, 28.0));
-                let (r, resp) = ui.allocate_exact_size(vec2(38.0, 28.0), Sense::click());
-                key(ui.painter(), r, &resp, if recording { Color32::from_rgb(110, 30, 30) } else { key_fill(&resp) });
-                icons::draw(ui.painter(), r.shrink(5.0), "record", t.rec);
-                // macOS gives Cmd+Space to Spotlight unless the user frees it, so name F12 first.
-                let resp = resp.on_hover_text(&*tip_with("Record (F12 or Cmd+Space)", "transport.record", Some("F12"), mac));
-                if let Some(why) = app.record_hint() {
-                    // Below the whole group, so the hint covers none of its buttons.
-                    let below = Rect::from_min_max(r.min, pos2(r.max.x, g.max.y));
-                    egui::Tooltip::always_open(ui.ctx().clone(), resp.layer_id, resp.id, below).show(|ui| ui.label(why));
-                }
-                if resp.clicked() {
-                    let _ = app.run("transport.record", json!({}));
-                }
-            });
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 3.0;
-                for (icon, cmd, name) in [
-                    ("rtz", "transport.rtz", "Return to Zero (Home)"),
-                    ("rewind", "transport.rewind", "Rewind"),
-                    ("ffwd", "transport.fast_forward", "Fast Forward"),
-                    ("end", "transport.go_to_end", "Go to End (End)"),
-                ] {
-                    let resp = icon_button(ui, vec2(38.0, 22.0), icon, false, &tip(name, cmd, mac));
-                    // Rewind and Fast Forward act once when let go, even after a long hold.
-                    let acts = if matches!(cmd, "transport.rewind" | "transport.fast_forward") { acts_on_release(&resp) } else { resp.clicked() };
-                    if acts {
-                        let _ = app.run(cmd, json!({}));
-                    }
-                }
-            });
-        });
+    const KEY: egui::Vec2 = vec2(SMALL_KEY.x, LARGE[1]);
+    section(ui, 3.0 * PITCH + KEY.x, |ui, g| {
+        let mut top = key_row(ui, g, LARGE);
+        top.spacing_mut().item_spacing.x = PITCH - KEY.x;
+        if icon_key(&mut top, KEY, "loop", looped, &tip("Loop Playback (Cmd+Shift+L)", "options.loop_playback", mac)).clicked() {
+            let _ = app.run("options.loop_playback", json!({}));
+        }
+        let (id, r) = top.allocate_space(KEY);
+        let resp = keys::button(id, &tip("Stop (Space)", "transport.stop", mac)).show_at(&mut top, r).response;
+        face(ui.painter(), r, &resp, off_fill(&t, resp.hovered()));
+        show_focus(ui.painter(), r, &resp);
+        icons::draw(ui.painter(), r.shrink(3.0), "stop", if playing { t.text } else { t.accent });
+        if resp.clicked() {
+            let _ = app.run("transport.stop", json!({}));
+        }
+        play_button(app, &mut top, KEY, KeyFace { paint: face, off: |resp| off_fill(&Tokens::current(), resp.hovered()) });
+        let (id, r) = top.allocate_space(KEY);
+        // macOS gives Cmd+Space to Spotlight unless the user frees it, so name F12 first.
+        let name = tip_with("Record (F12 or Cmd+Space)", "transport.record", Some("F12"), mac);
+        let resp = keys::button(id, &name).selected(recording).show_at(&mut top, r).response;
+        face(ui.painter(), r, &resp, if recording { Color32::from_rgb(110, 30, 30) } else { off_fill(&t, resp.hovered()) });
+        show_focus(ui.painter(), r, &resp);
+        icons::draw(ui.painter(), r.shrink(3.0), "record", t.rec);
+        if let Some(why) = app.record_hint() {
+            // Below the whole group, so the hint covers none of its buttons.
+            let below = Rect::from_min_max(r.min, pos2(r.max.x, g.max.y));
+            egui::Tooltip::always_open(ui.ctx().clone(), resp.layer_id, resp.id, below).show(|ui| ui.label(why));
+        }
+        if resp.clicked() {
+            let _ = app.run("transport.record", json!({}));
+        }
+        row_divider(ui, g);
+        let mut bottom = key_row(ui, g, SMALL);
+        bottom.spacing_mut().item_spacing.x = PITCH - KEY.x;
+        for (icon, cmd, name) in [
+            ("rtz", "transport.rtz", "Return to Zero (Home)"),
+            ("rewind", "transport.rewind", "Rewind"),
+            ("ffwd", "transport.fast_forward", "Fast Forward"),
+            ("end", "transport.go_to_end", "Go to End (End)"),
+        ] {
+            let resp = icon_key(&mut bottom, SMALL_KEY, icon, None, &tip(name, cmd, mac));
+            // Once when let go, also after a long hold, which `clicked` leaves out.
+            if resp.clicks > 0 {
+                let _ = app.run(cmd, json!({}));
+            }
+        }
     });
 }
 
@@ -825,53 +937,55 @@ fn tempo_meter(app: &mut SoundApp, ui: &mut Ui) {
         let m = s.tempo.meter_at_tick(tick);
         (s.tempo.tempo_at_tick(tick), format!("{}/{}", m.numerator, m.denominator), s.edit.countoff, s.edit.click, s.edit.countoff_bars)
     };
-    let (r, _) = ui.allocate_exact_size(vec2(150.0, 64.0), Sense::hover());
-    ui.painter().rect(r, CornerRadius::same(4), t.counter_bg, Stroke::new(1.0, t.counter_border), StrokeKind::Inside);
-    let co = Rect::from_min_size(pos2(r.min.x + 6.0, r.min.y + 6.0), vec2(64.0, 15.0));
-    let resp = ui.interact(co.expand(NEAR), ui.scope_id().with("countoff"), Sense::click());
-    key(ui.painter(), co, &resp, if countoff { t.mode_on } else { t.counter_off });
-    ui.painter().text(
-        co.center(),
-        Align2::CENTER_CENTER,
-        crate::localization::text("Count Off"),
-        bold(10.0),
-        if countoff { t.mode_on_text } else { t.mode_off_text },
-    );
-    if resp.clicked() {
-        let _ = app.run("options.countoff", json!({}));
-    }
-    ui.painter().text(
-        pos2(r.max.x - 8.0, co.center().y),
-        Align2::RIGHT_CENTER,
-        crate::localized_format!("{bars} bars", bars = bars),
-        mono(11.0),
-        t.counter_text,
-    );
-    ui.painter().text(pos2(r.min.x + 70.0, r.min.y + 32.0), Align2::RIGHT_CENTER, crate::localization::text("Meter"), regular(11.0), t.counter_label);
-    ui.painter().text(pos2(r.max.x - 8.0, r.min.y + 32.0), Align2::RIGHT_CENTER, meter, mono(11.0), t.counter_text);
-    ui.painter().text(pos2(r.min.x + 70.0, r.min.y + 48.0), Align2::RIGHT_CENTER, crate::localization::text("Tempo"), regular(11.0), t.counter_label);
-    icons::draw(ui.painter(), Rect::from_center_size(pos2(r.min.x + 82.0, r.min.y + 48.0), vec2(13.0, 13.0)), "note", t.counter_text);
-    tempo_value(app, ui, r.max.x - 8.0, r.min.y + 48.0, bpm);
-    tap_key(app, ui, Rect::from_min_size(pos2(r.min.x + 76.0, r.min.y + 25.0), vec2(28.0, 13.0)));
-    let clk = Rect::from_min_size(pos2(r.min.x + 6.0, r.min.y + 40.0), vec2(18.0, 18.0));
-    icons::draw(ui.painter(), clk, "click", if click { t.counter_text } else { t.text_dim });
-    let resp = ui.interact(clk.expand(NEAR), ui.scope_id().with("click"), Sense::click());
-    show_focus(ui.painter(), clk.expand(1.0), &resp);
-    if resp.on_hover_text(crate::localization::text("Click")).clicked() {
-        let _ = app.run("options.click", json!({}));
-    }
+    section(ui, 142.0, |ui, place| {
+        let r = readout(ui, place, 0.0, 45.0);
+        let co = Rect::from_min_size(pos2(r.min.x + 6.0, r.min.y + 4.0), vec2(56.0, 13.0));
+        let name = crate::localization::text("Count Off");
+        let button = keys::button(ui.scope_id().with("countoff"), name);
+        if readout_key(ui, button, co.expand(NEAR), co, name, 10.0, countoff).clicked() {
+            let _ = app.run("options.countoff", json!({}));
+        }
+        paint_numerals(ui.painter(), pos2(r.max.x - 8.0, co.center().y), crate::localized_format!("{bars} bars", bars = bars), 11.0, t.counter_text);
+        ui.painter().text(
+            pos2(r.min.x + 60.0, r.min.y + 23.0),
+            Align2::RIGHT_CENTER,
+            crate::localization::text("Meter"),
+            regular(11.0),
+            t.counter_label,
+        );
+        paint_numerals(ui.painter(), pos2(r.max.x - 8.0, r.min.y + 23.0), meter, 11.0, t.counter_text);
+        ui.painter().text(
+            pos2(r.min.x + 60.0, r.min.y + 35.0),
+            Align2::RIGHT_CENTER,
+            crate::localization::text("Tempo"),
+            regular(11.0),
+            t.counter_label,
+        );
+        icons::draw(ui.painter(), Rect::from_center_size(pos2(r.min.x + 71.0, r.min.y + 35.0), vec2(13.0, 13.0)), "note", t.counter_text);
+        tempo_value(app, ui, r.max.x - 8.0, r.min.y + 35.0, bpm);
+        let mut keys = key_row(ui, place, SMALL);
+        if icon_key(&mut keys, SMALL_KEY, "click", click, "Click").clicked() {
+            let _ = app.run("options.click", json!({}));
+        }
+        tap_key(app, ui, Rect::from_min_size(place.min + vec2(PITCH, SMALL[0]), SMALL_KEY));
+    });
 }
 
 /// The tempo in effect at the playhead, right-aligned at `right`: drag it (Shift for fine steps),
 /// or click and type.
 fn tempo_value(app: &mut SoundApp, ui: &mut Ui, right: f32, y: f32, bpm: f64) {
     let t = Tokens::current();
-    let w = ui.painter().layout_no_wrap(format!("{bpm:.4}"), mono(11.0), t.counter_text).size().x;
+    // Measured with every digit a 4, Inter's widest: the box must not change width as the digits do.
+    let widest = format!("{bpm:.4}").replace(|c: char| c.is_ascii_digit(), "4");
+    let w = ui.painter().layout_no_wrap(widest, regular(11.0), t.counter_text).size().x;
     // Up to the group's edge: craft-ui's bar takes a press just beside a field, which egui alone would give to the field,
     // and a selection often starts right of the last digit.
     let rect = Rect::from_min_max(pos2(right - w - 8.0, y - 10.0), pos2(right + 8.0, y + 10.0));
-    let mut c = ui.new_child(egui::UiBuilder::new().max_rect(rect));
-    c.style_mut().override_font_id = Some(mono(11.0));
+    // The value fills the box and ends at `right`, under the numbers above it, however narrow its digits are.
+    let layout = egui::Layout::centered_and_justified(egui::Direction::LeftToRight).with_main_align(egui::Align::Max);
+    let mut c = ui.new_child(egui::UiBuilder::new().max_rect(rect).layout(layout));
+    c.spacing_mut().button_padding.x = 8.0;
+    c.style_mut().override_font_id = Some(regular(11.0));
     let v = c.visuals_mut();
     v.override_text_color = Some(t.counter_text);
     for w in [&mut v.widgets.inactive, &mut v.widgets.hovered, &mut v.widgets.active] {
@@ -881,7 +995,7 @@ fn tempo_value(app: &mut SoundApp, ui: &mut Ui, right: f32, y: f32, bpm: f64) {
     v.widgets.hovered.bg_stroke = Stroke::new(1.0, t.counter_border);
     let mut value = bpm;
     let resp = c
-        .add_sized(rect.size(), egui::DragValue::new(&mut value).speed(0.1).range(5.0..=1000.0).fixed_decimals(4))
+        .add(egui::DragValue::new(&mut value).speed(0.1).range(5.0..=1000.0).fixed_decimals(4))
         .accessible_name(crate::localization::text("Tempo (BPM)"));
     let step = "toolbar_tempo";
     if resp.changed() {
@@ -899,16 +1013,16 @@ fn tempo_value(app: &mut SoundApp, ui: &mut Ui, right: f32, y: f32, bpm: f64) {
 /// clicks (`event.tap_tempo`).
 fn tap_key(app: &mut SoundApp, ui: &mut Ui, rect: Rect) {
     let t = Tokens::current();
-    // Not further down: the tempo field starts right below, and a press there is no tap.
-    let hit = Rect::from_min_max(rect.min - vec2(NEAR, 3.0), rect.max + vec2(NEAR, 0.0));
-    let resp = ui.interact(hit, ui.scope_id().with("tap_tempo"), Sense::click());
-    key_unfocused(ui.painter(), rect, &resp, t.counter_off);
-    ui.painter().text(rect.center(), Align2::CENTER_CENTER, crate::localization::text("Tap"), bold(10.0), t.mode_off_text);
+    // Not to the left, where the Click key is, nor up to the tempo field: a press there is no tap.
+    let hit = Rect::from_min_max(rect.min, rect.max + vec2(NEAR, NEAR));
+    let button = keys::button(ui.scope_id().with("tap_tempo"), crate::localization::text("Tap Tempo"));
+    let resp = keys::show_unpainted(ui, button.tooltip(crate::localization::text("Click on the beat to set the tempo")), hit).response;
+    face(ui.painter(), rect, &resp, off_fill(&t, resp.hovered()));
+    ui.painter().text(rect.center(), Align2::CENTER_CENTER, crate::localization::text("Tap"), bold(10.0), t.text);
     // Keyboard users see which control Enter will activate, as on the other toolbar keys.
     if resp.has_focus() {
-        ui.painter().rect_stroke(rect.expand(1.0), 3.0, Stroke::new(1.5, t.accent), StrokeKind::Outside);
+        ui.painter().rect_stroke(rect.expand(1.0), 0.0, Stroke::new(1.5, t.accent), StrokeKind::Outside);
     }
-    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, crate::localization::text("Tap Tempo")));
     // A mouse tap counts when the button goes down, on the beat, however long it is held; a keyboard or
     // accessibility activation, which has no press of its own, counts when it comes. A click pressed and released
     // in one frame is no longer down on the key but counts as its press.
@@ -917,12 +1031,11 @@ fn tap_key(app: &mut SoundApp, ui: &mut Ui, rect: Rect) {
     if (pressed && (resp.is_pointer_button_down_on() || mouse_click)) || (resp.clicked() && !mouse_click) {
         let _ = app.run("event.tap_tempo", json!({"time_ms": now, "at": app.position()}));
     }
-    resp.on_hover_text(crate::localization::text("Click on the beat to set the tempo"));
 }
 
 /// Draws the compact stereo main-output meter.
 fn output_meter(app: &mut SoundApp, ui: &mut Ui) {
-    let (r, _) = ui.allocate_exact_size(vec2(26.0, 64.0), Sense::hover());
+    let (r, _) = ui.allocate_exact_size(vec2(26.0, SECTION), Sense::hover());
     let m = app.main_meter;
     let w = (r.width() - 6.0) / 2.0;
     for c in 0..2 {
@@ -979,7 +1092,7 @@ mod tests {
         for (name, t) in [("dark", Tokens::DARK), ("light", Tokens::LIGHT)] {
             assert_ne!(solo_key_colours(&t, true, false).0, solo_key_colours(&t, false, false).0, "{name}: lit and unlit look alike");
             // The underline, in the letter's colour, marks the lit key without relying on colour.
-            let r = Rect::from_min_size(pos2(0.0, 0.0), vec2(SOLO_COLUMN - 6.0, 20.0));
+            let r = Rect::from_min_size(pos2(0.0, 0.0), vec2(SOLO_COLUMN - 6.0, SMALL[1]));
             assert!(solo_key_cue(r, true).is_some_and(|bar| r.contains_rect(bar)), "{name}: the lit key has its underline inside it");
             assert!(solo_key_cue(r, false).is_none(), "{name}: an unlit key has no underline");
             for (lit, hovered) in [(true, false), (true, true), (false, false), (false, true)] {

@@ -128,3 +128,31 @@ fn a_refused_edit_is_explained_in_the_io_setup_window() {
     assert!(h.query_by_label_contains("bad parameters").is_none());
     assert!(!h.state().ui.status.contains("bad parameters"), "{}", h.state().ui.status);
 }
+
+/// An output path takes every format the mixer carries; the main output, which is narrower, stops at 16 channels.
+#[test]
+fn an_output_path_offers_higher_order_ambisonics_and_the_main_output_does_not() {
+    use soundcraft_model::ChannelFormat;
+    let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+    app.run("setup.io", json!({"action": "create_output", "name": "Dome", "first_channel": 2})).unwrap();
+    menus::invoke_menu(&mut app, "window.io_setup", "Setup > I/O...");
+    let mut h =
+        Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(vec2(1600.0, 1000.0)).build_ui_state(
+            |ui, app: &mut SoundApp| {
+                let ctx = ui.ctx().clone();
+                app.logic(&ctx);
+                app.ui(ui);
+            },
+            app,
+        );
+    h.run_steps(3);
+    for (list, wide) in [("Main output", false), ("Format", true)] {
+        h.get_by_role_and_label(egui::accesskit::Role::ComboBox, list).click();
+        h.run_steps(3);
+        let offered = |h: &Harness<'_, SoundApp>, order| h.query_all_by_label(ChannelFormat::Ambisonics(order).label()).count() > 0;
+        assert!(offered(&h, 3), "{list}");
+        assert_eq!([4, 5, 6, 7].map(|order| offered(&h, order)), [wide; 4], "{list}");
+        h.key_press(egui::Key::Escape);
+        h.run_steps(3);
+    }
+}

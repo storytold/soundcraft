@@ -1,6 +1,7 @@
 use soundcraft_model::{Fade, FadeShape};
 
 use super::{Bound, Clip, ClipContent, Plugin, Range, Samples, Session, db_to_gain};
+use soundcraft_model::ClipId;
 
 /// Clip Effects: an EQ and a compressor per clip, configured from `edit.values`
 /// (`clip_fx.<clip>.eq.<param>`, `clip_fx.<clip>.comp.<param>`, `clip_fx.<clip>.gain`).
@@ -18,6 +19,8 @@ pub(crate) struct ClipFx {
     fed: Option<Samples>,
     /// Where the clip lay when it was read last.
     place: Option<Range>,
+    /// Not used since it was made or reset.
+    pub(crate) starting: bool,
 }
 
 /// The longest a clip's effects can read ahead ([`ClipFx::render`]), in seconds: the top of the
@@ -33,6 +36,23 @@ pub(crate) fn clip_fx_params(s: &Session, clip: u64) -> Option<impl Iterator<Ite
         return None;
     }
     stored_clip_fx_params(s, clip)
+}
+
+/// Whether the clip's own gain, its gain line included, is bypassed: kept, but not heard.
+pub fn clip_gain_bypassed(s: &Session, clip: ClipId) -> bool {
+    !s.edit.flags.is_empty() && Key::new(format_args!("clip_gain.bypass.{}", clip.0)).is_some_and(|k| s.edit.flag(k.as_str()))
+}
+
+/// What an audio clip whose gain is bypassed sounds and looks like: the clip without its gain, or None when its gain
+/// counts. Allocates nothing, so the audio thread can use it.
+pub fn without_bypassed_gain(s: &Session, clip: &Clip) -> Option<Clip> {
+    let ClipContent::Audio { source, offset } = clip.content else { return None };
+    if !clip_gain_bypassed(s, clip.id) {
+        return None;
+    }
+    let mut plain = Clip::audio(clip.id, "", source, offset, clip.start, clip.length);
+    (plain.fade_in, plain.fade_out, plain.stretch, plain.muted) = (clip.fade_in, clip.fade_out, clip.stretch, clip.muted);
+    Some(plain)
 }
 
 /// Clip-effect parameters the session holds for a clip, bypassed or not. None when it has none.
@@ -95,7 +115,7 @@ impl std::fmt::Write for Key {
 
 impl ClipFx {
     pub(crate) fn new(sr: f32, ch: usize) -> ClipFx {
-        ClipFx { eq: None, comp: None, gain_db: 0.0, sr, ch, played: false, fed: None, place: None }
+        ClipFx { eq: None, comp: None, gain_db: 0.0, sr, ch, played: false, fed: None, place: None, starting: true }
     }
     /// With the modules asked for made already.
     pub(crate) fn with_modules(sr: f32, ch: usize, (eq, comp): (bool, bool)) -> ClipFx {
@@ -130,11 +150,13 @@ impl ClipFx {
         }
         self.played |= other.played;
         if other.played {
-            (self.fed, self.place) = (other.fed, other.place);
+            (self.fed, self.place, self.starting) = (other.fed, other.place, other.starting);
         }
     }
-    /// Clear filter, detector and lookahead history (transport stop / locate).
+    /// Clear filter, detector and lookahead history and end every glide (transport stop / locate, and once a
+    /// clip that starts has its settings).
     pub(crate) fn reset(&mut self) {
+        self.starting = true;
         if !std::mem::take(&mut self.played) {
             return;
         }
@@ -196,10 +218,6 @@ impl ClipFx {
             }
         }
         changed
-    }
-    /// Whether the EQ or compressor is on: only they carry parameters that settle (a gain does not).
-    pub(crate) fn has_smoothed_modules(&self) -> bool {
-        self.eq.is_some() || self.comp.is_some()
     }
     /// How many samples ahead of what they put out the modules need the clip's audio.
     pub(crate) fn lookahead(&self) -> Samples {
@@ -292,6 +310,8 @@ fn render_clip_hinted(s: &Session, clip: &Clip, pos: Samples, frames: usize, buf
     let stretch = if clip.stretch.is_finite() && clip.stretch > 0.0 { clip.stretch } else { 1.0 };
     let i0 = usize::try_from(isect.start - pos).unwrap_or(0);
     let i1 = usize::try_from(isect.end - pos).unwrap_or(0).min(frames);
+    let plain = without_bypassed_gain(s, clip);
+    let clip = plain.as_ref().unwrap_or(clip);
     let span = Span { clip, pos, i0, i1, offset, stretch };
     let first = (offset as f64 + isect.start.saturating_sub(clip.start) as f64 / stretch).floor() as i64;
     let streamed = crate::stream::render_streamed(

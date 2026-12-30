@@ -3,6 +3,9 @@ use egui_kittest::kittest::Queryable;
 use serde_json::json;
 use soundcraft_ui_egui::{Services, SoundApp, theme::ThemeMode};
 
+/// The theme is one for the whole process, and the tests of this file run at the same time.
+static PALETTE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[derive(Debug)]
 struct Slot {
     rect: Rect,
@@ -92,6 +95,7 @@ fn press_and_release(harness: &mut egui_kittest::Harness<'_, SoundApp>, at: egui
 /// light, dark and system modes, and a plugin change leaves the rest of the session and audio pool intact.
 #[test]
 fn populated_mix_instrument_uses_readable_palette_in_real_frames() {
+    let _palette = PALETTE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
     assert_eq!(app.ui.theme, ThemeMode::Dark);
     // Keep demo audio loaded for the preservation check while isolating the new strips.
@@ -225,6 +229,7 @@ fn header_field(output: &FullOutput, label: &str) -> [Color32; 2] {
 /// The id that stands for the name of a plugin that isn't installed is text like any other.
 #[test]
 fn the_id_of_a_plugin_that_is_not_installed_reads_in_its_slot() {
+    let _palette = PALETTE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
     app.run("track.new", json!({"kind": "instrument", "name": "Keys"})).unwrap();
     let missing = |id: &str| Some(soundcraft_model::Insert::new(id));

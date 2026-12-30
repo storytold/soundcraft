@@ -179,6 +179,7 @@ fn trim_block(e: &mut Engine, p: &Value) -> Result<Value> {
         for c in trimmed(&s, &block, is_start, to).map_err(|why| bad(CMD, why))? {
             let Some((track, _)) = s.find_clip(c.id).filter(|(_, old)| old.range() != c.range()) else { continue };
             ops::trim_kept_performance(&mut s, c.id, c.start);
+            ops::trim_kept_swing(&mut s, c.id, c.start);
             let Some(playlist) = s.track_mut(track).and_then(|t| t.playlist_mut()) else { continue };
             // As worked out above: a second trim would stop at the first of two clips stacked on one track.
             if let Some(old) = playlist.clip_mut(c.id) {

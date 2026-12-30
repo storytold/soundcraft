@@ -143,7 +143,8 @@ fn tab_passes_what_only_the_pointer_works() {
     for (role, name) in [
         (Role::Label, "Bars|Beats"),
         (Role::Label, "Min:Secs"),
-        (Role::Label, "Key"),
+        // Its keys are Tab stops of their own, in a group with the ruler's name.
+        (Role::Group, "Key"),
         (Role::ScrollBar, "Scroll the timeline"),
         (Role::ScrollBar, "Scroll the tracks"),
     ] {
@@ -154,8 +155,8 @@ fn tab_passes_what_only_the_pointer_works() {
 
     soundcraft_ui_egui::menus::invoke_menu(h.state_mut(), "setup.preferences", "Setup > Preferences...");
     h.run_steps(4);
-    assert!(h.query_by_role_and_label(Role::Window, "SoundCraft Preferences").is_some());
-    assert!(!silent_stop_at(&h, pos2(2.0, 998.0)), "behind Preferences");
+    assert!(h.query_by_role_and_label(Role::Window, "Settings").is_some());
+    assert!(!silent_stop_at(&h, pos2(2.0, 998.0)), "behind Settings");
 
     let mut h = harness();
     h.state_mut().run("window.mix", json!({"value": true})).unwrap();
@@ -201,7 +202,8 @@ fn a_plugin_setting_says_the_value_drawn_beside_it() {
     }
     let level = info.params.iter().find(|p| p.unit == soundcraft_dsp::Unit::Db).expect("a level");
     set(&mut h, level.id, level.min);
-    assert_eq!(value(&h, Role::Slider, level.name), level.format(level.min), "with its unit");
+    // The decimal separator is the system's: a comma on a Dutch Mac.
+    assert_eq!(value(&h, Role::Slider, level.name).replace(',', "."), level.format(level.min), "with its unit");
 }
 
 #[test]
