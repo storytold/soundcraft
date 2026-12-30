@@ -192,13 +192,20 @@ fn the_picker_and_its_wrapping_caption_share_the_column() {
 
 #[test]
 fn a_radio_group_uses_the_same_compact_height_as_other_fields() {
+    use craft_ui::contract::{Bind, Props as _, Show as _};
     use egui_kittest::{Harness, kittest::Queryable};
     let mut h = Harness::builder().with_context_setup(crate::framework::install_headless).build_ui(|ui| {
         super::options(ui, "Mode", &mut 1u8, [(1u8, "Choice"), (2u8, "Loop")]);
+        craft_ui::text::TextField::new("Compact", Bind::given(String::new())).size(craft_theme::ControlSize::Sm).show(ui);
+        craft_ui::choice::Radio::new(3u8).label("Regular").show(ui);
     });
     h.run();
+    let compact = h.get_by_role_and_label(egui::accesskit::Role::TextInput, "Compact").rect().height();
+    let regular = h.get_by_role_and_label(egui::accesskit::Role::RadioButton, "Regular").rect().height();
+    assert!(compact < regular, "compact height ({compact}) should be shorter than regular ({regular})");
     for name in ["Choice", "Loop"] {
-        assert_eq!(h.get_by_role_and_label(egui::accesskit::Role::RadioButton, name).rect().height(), 20.);
+        let height = h.get_by_role_and_label(egui::accesskit::Role::RadioButton, name).rect().height();
+        assert!((height - compact).abs() < 0.5, "{name} height {height} should match compact field height {compact}");
     }
 }
 
@@ -244,4 +251,136 @@ fn short_preset_names_keep_the_same_left_edge_when_selected() {
             assert!((text - left).abs() < 0.5, "{selected:?} {text} instead of {left}");
         }
     }
+}
+
+#[test]
+fn an_offscreen_selected_choice_keeps_its_selected_state() {
+    use egui::accesskit::{Role, Toggled};
+    use egui_kittest::{
+        Harness,
+        kittest::{NodeT as _, Queryable as _},
+    };
+    let mut h = Harness::builder().with_context_setup(crate::framework::install_headless).with_size(vec2(160.0, 100.0)).build_ui(|ui| {
+        egui::ScrollArea::horizontal().horizontal_scroll_offset(400.0).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.choice(true, "Sorted");
+                ui.choice(false, "Other");
+                ui.add_space(500.0);
+                ui.caption("Tail");
+            });
+        });
+    });
+    h.run_steps(3);
+    assert!(
+        !h.output().shapes.iter().any(|s| matches!(&s.shape, Shape::Text(t) if matches!(t.galley.text(), "Sorted" | "Other"))),
+        "choices scrolled past the viewport skip painting"
+    );
+    assert_eq!(h.get_by_role_and_label(Role::Button, "Sorted").accesskit_node().toggled(), Some(Toggled::True));
+    assert_eq!(h.get_by_role_and_label(Role::Button, "Other").accesskit_node().toggled(), Some(Toggled::False));
+}
+
+#[test]
+fn popup_buttons_keep_their_frame_outside_real_menus() {
+    let _palette = crate::theme::lock_test_palette();
+    let ctx = Context::default();
+    crate::framework::install_headless(&ctx);
+    crate::theme::apply(&ctx, false);
+
+    let mut plain_rect = Rect::NOTHING;
+    let mut custom_kind_rect = Rect::NOTHING;
+    let mut menu_rect = Rect::NOTHING;
+    let mut out = egui::FullOutput::default();
+    for _ in 0..3 {
+        out = ctx.run_ui(RawInput::default(), |ui| {
+            let a = ui.action("Open Popup");
+            egui::Popup::from_response(&a).open(true).show(|ui| {
+                plain_rect = ui.action("Popup Action").rect;
+            });
+            let b = ui.action("Open Custom Popup");
+            egui::Popup::new(
+                egui::Id::unique("custom_menu_kind_popup"),
+                ui.ctx().clone(),
+                egui::PopupAnchor::Position(b.rect.left_bottom()),
+                ui.layer_id(),
+            )
+            .kind(egui::PopupKind::Menu)
+            .open(true)
+            .show(|ui| {
+                custom_kind_rect = ui.action("Custom Popup Action").rect;
+            });
+            let c = ui.action("Open Menu");
+            egui::Popup::menu(&c).open(true).show(|ui| {
+                menu_rect = ui.action("Menu Action").rect;
+            });
+        });
+        out.textures_delta.clear();
+    }
+    let has_frame = |rect: Rect| {
+        out.shapes.iter().any(|s| match &s.shape {
+            Shape::Rect(r) => {
+                r.rect.contains(rect.center())
+                    && r.rect.width() <= rect.width() + 4.0
+                    && r.rect.height() <= rect.height() + 4.0
+                    && (r.fill.a() > 0 || (r.stroke.width > 0.0 && r.stroke.color.a() > 0))
+            }
+            _ => false,
+        })
+    };
+    assert!(has_frame(plain_rect), "non-menu popup button must paint a button frame");
+    assert!(has_frame(custom_kind_rect), "custom PopupKind::Menu popup without menu_style must paint a button frame");
+    assert!(!has_frame(menu_rect), "idle menu row must stay frameless");
+    crate::theme::apply(&ctx, false);
+}
+
+#[test]
+fn a_disabled_compact_or_wide_action_dims_its_label() {
+    let _palette = crate::theme::lock_test_palette();
+    let ctx = Context::default();
+    crate::framework::install_headless(&ctx);
+    let contrast = |ink: egui::Color32, bg: egui::Color32| {
+        let luma = |c: egui::Color32| 0.2126 * f32::from(c.r()) + 0.7152 * f32::from(c.g()) + 0.0722 * f32::from(c.b());
+        (luma(ink) - luma(bg)).abs() * (f32::from(ink.a()) / 255.0)
+    };
+    for light in [false, true] {
+        crate::theme::apply(&ctx, light);
+        let mode = if light { craft_theme::Mode::Light } else { craft_theme::Mode::Dark };
+        let mut rects = [Rect::NOTHING; 4];
+        let mut out = egui::FullOutput::default();
+        for _ in 0..3 {
+            let root = craft_ui::runtime::env::RootEnv::new().library_theme(crate::theme::shared_theme()).mode(mode);
+            craft_ui::shell::embed::before_input(&ctx, |_| craft_ui::runtime::frame::FrameInput::new(root.clone()));
+            out = ctx.run_ui(RawInput::default(), |ui| {
+                rects[0] = ui.add_enabled_control(true, Action::new("Wide On").min_size(vec2(120., 24.))).rect;
+                rects[1] = ui.add_enabled_control(false, Action::new("Wide Off").min_size(vec2(120., 24.))).rect;
+                rects[2] = ui.add_enabled_control(true, Action::new("Small On").small()).rect;
+                rects[3] = ui.add_enabled_control(false, Action::new("Small Off").small()).rect;
+            });
+            out.textures_delta.clear();
+        }
+        let inspect = |label: &str, rect: Rect| {
+            let fill = out
+                .shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    Shape::Rect(r) if r.rect.contains(rect.center()) && r.fill.a() > 0 => Some(r.fill),
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("missing frame for {label}"));
+            let ink = out
+                .shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    Shape::Text(t) if t.galley.text() == label => {
+                        let section = t.galley.job.sections[0].format.color;
+                        Some(t.override_text_color.unwrap_or(if section == egui::Color32::PLACEHOLDER { t.fallback_color } else { section }))
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("missing {label}"));
+            contrast(ink, fill)
+        };
+        assert!(inspect("Wide Off", rects[1]) < inspect("Wide On", rects[0]), "light={light}: disabled wide action should dim its label");
+        assert!(inspect("Small Off", rects[3]) < inspect("Small On", rects[2]), "light={light}: disabled compact action should dim its label");
+    }
+    crate::theme::apply(&ctx, false);
 }

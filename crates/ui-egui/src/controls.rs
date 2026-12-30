@@ -59,7 +59,7 @@ impl EditorUi for Ui {
     }
 
     fn caption(&mut self, text: impl Into<WidgetText>) -> Response {
-        caption(self, text.into(), self.wrap_mode())
+        caption(self, text.into(), self.wrap_mode(), true)
     }
 
     fn action(&mut self, text: impl Into<WidgetText>) -> Response {
@@ -89,8 +89,15 @@ impl EditorUi for Ui {
         if let Some(response) = web_link_wrapped(self, &label, &url) {
             return response;
         }
+        let truncate = self.wrap_mode() == TextWrapMode::Truncate;
         let mut link = craft_ui::buttons::Link::new(label.clone());
-        let size = link.measure_in(self, craft_behavior::Proposal::Ideal);
+        if truncate {
+            link = link.wrap(craft_ui::primitives::Wrap::Elide);
+        }
+        let mut size = link.measure_in(self, craft_behavior::Proposal::Ideal);
+        if truncate {
+            size.x = size.x.min(self.available_width().max(0.0));
+        }
         let (id, rect) = self.allocate_space(size);
         if craft_ui::runtime::measure::active(self.ctx()) || (!self.is_rect_visible(rect) && !self.memory(|m| m.has_focus(id))) {
             let response = self.interact(rect, id, egui::Sense::click());
@@ -138,25 +145,35 @@ pub fn report_text(text: impl Into<WidgetText>) -> egui::Label {
 
 /// Resolve existing typography roles, including font overrides and coloured
 /// document runs, without flattening data and prose to the same face.
-pub struct Caption(WidgetText, Option<TextWrapMode>);
+pub struct Caption {
+    text: WidgetText,
+    wrap: Option<TextWrapMode>,
+    show_tooltip_when_elided: bool,
+}
 impl Caption {
     pub fn new(text: impl Into<WidgetText>) -> Self {
-        Self(text.into(), None)
+        Self { text: text.into(), wrap: None, show_tooltip_when_elided: true }
     }
-    pub fn truncate(self) -> Self {
-        Self(self.0, Some(TextWrapMode::Truncate))
+    pub fn truncate(mut self) -> Self {
+        self.wrap = Some(TextWrapMode::Truncate);
+        self
     }
-    pub fn wrap(self) -> Self {
-        Self(self.0, Some(TextWrapMode::Wrap))
+    pub fn wrap(mut self) -> Self {
+        self.wrap = Some(TextWrapMode::Wrap);
+        self
+    }
+    pub fn show_tooltip_when_elided(mut self, show: bool) -> Self {
+        self.show_tooltip_when_elided = show;
+        self
     }
 }
 impl Widget for Caption {
     fn ui(self, ui: &mut Ui) -> Response {
-        caption(ui, self.0, self.1.unwrap_or_else(|| ui.wrap_mode()))
+        caption(ui, self.text, self.wrap.unwrap_or_else(|| ui.wrap_mode()), self.show_tooltip_when_elided)
     }
 }
 
-fn caption(ui: &mut Ui, text: WidgetText, mode: TextWrapMode) -> Response {
+fn caption(ui: &mut Ui, text: WidgetText, mode: TextWrapMode, show_tooltip_when_elided: bool) -> Response {
     let galley = text.into_galley(ui, Some(mode), ui.available_width(), TextStyle::Body);
     let (id, rect) = ui.allocate_space(galley.size());
     let rect = ui.layout().align_size_within_rect(galley.size(), rect);
@@ -165,7 +182,7 @@ fn caption(ui: &mut Ui, text: WidgetText, mode: TextWrapMode) -> Response {
     if craft_ui::runtime::measure::active(ui.ctx()) || !ui.is_rect_visible(rect) {
         return response;
     }
-    if galley.elided {
+    if show_tooltip_when_elided && galley.elided {
         let job = egui::text::LayoutJob {
             sections: galley.job.sections.clone(),
             text: galley.job.text.clone(),
@@ -298,10 +315,6 @@ impl Action {
     pub fn choice(selected: bool, label: impl Into<WidgetText>) -> Self {
         Self { selected: Some(selected), ..Self::new(label) }
     }
-    pub fn selected(mut self, selected: bool) -> Self {
-        self.selected = Some(selected);
-        self
-    }
     pub fn frame(mut self, frame: bool) -> Self {
         self.frame = frame;
         self
@@ -390,6 +403,22 @@ impl MenuChoices {
     }
 }
 
+/// The theme's disabled text colour, matching Craft's own disabled buttons and fields.
+fn disabled_text_color(ui: &Ui) -> Color32 {
+    let [r, g, b, a] = craft_ui::runtime::env::Env::of(ui).tokens.color.text.disabled.0;
+    Color32::from_rgba_unmultiplied(r, g, b, a)
+}
+
+/// Whether `ui` is a menu or picker list whose rows draw without a button frame until pointed at or focused.
+/// Plain popups keep their normal button visuals and draw framed Craft buttons even though egui's `is_in_menu`
+/// returns `true` for every popup.
+fn is_menu_list(ui: &Ui) -> bool {
+    ui.stack().iter().any(|s| s.info.tags.contains("picker_rows"))
+        || (egui::containers::menu::is_in_menu(ui)
+            && ui.visuals().widgets.inactive.weak_bg_fill == Color32::TRANSPARENT
+            && ui.visuals().widgets.inactive.bg_stroke == egui::Stroke::NONE)
+}
+
 impl Widget for Action {
     fn ui(self, ui: &mut Ui) -> Response {
         self.show_in(ui, None)
@@ -440,7 +469,7 @@ impl Action {
     }
 
     fn show_in(self, ui: &mut Ui, choices: Option<&MenuChoices>) -> Response {
-        let in_menu = choices.is_some() || egui::containers::menu::is_in_menu(ui);
+        let in_menu = choices.is_some() || is_menu_list(ui);
         let menu = self.key.is_some();
         let mut pad = ui.spacing().button_padding;
         if self.small {
@@ -450,7 +479,7 @@ impl Action {
         // a layout, so let Craft handle the button and paint that layout once.
         let formatted = !matches!(&self.label, WidgetText::Text(_));
         let label = self.label.text().to_owned();
-        let styled = if formatted && !ui.is_enabled() { self.label.color(ui.visuals().weak_text_color()) } else { self.label };
+        let styled = if formatted && !ui.is_enabled() { self.label.color(disabled_text_color(ui)) } else { self.label };
         // A plain choice reuses its Craft layout for painting. The menu supplies
         // hover and selection colours after hit testing.
         let shortcut = self.key.as_ref().filter(|k| !k.text().is_empty()).map_or(0., |k| {
@@ -488,9 +517,12 @@ impl Action {
         if in_menu && !menu {
             return Self::show_in_menu(ui, id, rect, pad, &label, text, self.selected);
         }
-        if !ui.is_rect_visible(rect) {
+        if !ui.is_rect_visible(rect) && !ui.memory(|m| m.has_focus(id)) {
             let response = ui.interact(rect, id, egui::Sense::click());
-            response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), &label));
+            response.widget_info(|| match self.selected {
+                Some(selected) => egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), selected, &label),
+                None => egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), &label),
+            });
             return response;
         }
         if menu {
@@ -510,7 +542,7 @@ impl Action {
                     egui::Event::Key{key:egui::Key::Enter | egui::Key::Space, pressed:true,repeat:false,modifiers,..} if modifiers.is_none())
                 });
             if formatted {
-                let ink = ui.visuals().text_color();
+                let ink = if ui.is_enabled() { ui.visuals().text_color() } else { disabled_text_color(ui) };
                 let face = craft_ui::primitives::FacePaint::new(id.value(), move |cx, area| {
                     let start = egui::pos2(area.left(), rect.center().y - text.size().y * 0.5);
                     cx.painter.with_clip_rect(rect).galley(start, text.clone(), ink);
@@ -548,7 +580,8 @@ impl Action {
             }
             if formatted || selected {
                 let start = if self.minimum.x > 0. { text_start(ui, text.size()) } else { rect.center() - text.size() * 0.5 };
-                ui.painter().with_clip_rect(rect).galley(start, text, style.fg_stroke.color);
+                let ink = if ui.is_enabled() { style.fg_stroke.color } else { disabled_text_color(ui) };
+                ui.painter().with_clip_rect(rect).galley(start, text, ink);
             }
             response
         } else {
@@ -569,7 +602,8 @@ impl Action {
             let mut response = button.show_at(ui, rect).response;
             if paint_label {
                 let start = text_start(ui, text.size());
-                ui.painter().with_clip_rect(rect).galley(start, text, ui.style().interact(&response).text_color());
+                let ink = if ui.is_enabled() { ui.style().interact(&response).text_color() } else { disabled_text_color(ui) };
+                ui.painter().with_clip_rect(rect).galley(start, text, ink);
             }
             if self.frame && response.has_focus() {
                 // The default accent ring disappears on the primary button's accent fill.

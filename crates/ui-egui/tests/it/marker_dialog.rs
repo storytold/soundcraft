@@ -1031,9 +1031,17 @@ fn memory_locations_show_how_long_a_selection_is() {
     }
 }
 
-/// The list is scrolled while a name is typed: the name is kept once something else is clicked.
+/// The list is scrolled while a name is typed: the name is kept once something else is clicked, also after a visit to
+/// another app.
 #[test]
 fn a_name_typed_in_memory_locations_survives_a_scroll() {
+    for other_app in [false, true] {
+        let names = names_after_typing_and_scrolling(other_app);
+        assert_eq!(names[1], "Door slam", "the typed name is kept, another app was in front: {other_app}: {names:?}");
+    }
+}
+
+fn names_after_typing_and_scrolling(other_app: bool) -> Vec<String> {
     let mut app = SoundApp::new(engine(), None, Services::default());
     for i in 2..60 {
         app.run("markers.add", json!({"name": format!("Loc {i}"), "at": i * 48_000})).unwrap();
@@ -1064,9 +1072,15 @@ fn a_name_typed_in_memory_locations_survives_a_scroll() {
     let (unit, phase, source) = (egui::MouseWheelUnit::Point, egui::TouchPhase::Move, egui::MouseWheelSource::Unknown);
     h.event(Event::MouseWheel { unit, delta: vec2(0.0, -600.0), phase, source, modifiers });
     h.run_steps(20);
+    if other_app {
+        for focused in [false, true] {
+            h.input_mut().focused = focused;
+            h.event(Event::WindowFocused(focused));
+            h.run_steps(3);
+        }
+    }
     click(&mut h, at);
-    let names: Vec<_> = h.state().engine.session().markers.iter().map(|m| m.name.clone()).collect();
-    assert_eq!(names[1], "Door slam", "the typed name is kept: {names:?}");
+    h.state().engine.session().markers.iter().map(|m| m.name.clone()).collect()
 }
 
 /// Scrolling Memory Locations across row boundaries moves rows steadily without jumping or overlapping.
@@ -1138,4 +1152,25 @@ fn memory_locations_columns_stay_aligned_with_a_long_selection() {
         let x3 = edit_x("Edit #3 Long");
         assert!((x1 - x2).abs() < 0.5 && (x1 - x3).abs() < 0.5, "{format:?}: action column shifted: Verse={x1}, Short={x2}, Long={x3}");
     }
+}
+
+/// Marker numbers with five or more digits keep the Name and action columns lined up across every row.
+#[test]
+fn memory_locations_columns_stay_aligned_with_large_marker_numbers() {
+    let mut app = SoundApp::new(engine(), None, Services::default());
+    app.run("ui.dock", json!({"operation": "open", "panel": "memory"})).unwrap();
+    app.run("markers.add", json!({"number": 10_000, "name": "TenK", "at": 48_000 * 2})).unwrap();
+    app.run("markers.add", json!({"number": 123_456, "name": "Big", "at": 48_000 * 4})).unwrap();
+    let mut h = harness(app);
+    h.run_steps(3);
+    let name_xs: Vec<f32> = h.query_all_by_role_and_label(Role::TextInput, "Name").map(|n| n.rect().left()).collect();
+    assert_eq!(name_xs.len(), 3, "three marker rows shown: {name_xs:?}");
+    for x in &name_xs[1..] {
+        assert!((name_xs[0] - x).abs() < 0.5, "name column shifted for large marker number: {name_xs:?}");
+    }
+    let edit_x = |label: &str| h.get_by_role_and_label(Role::Button, label).rect().left();
+    let x1 = edit_x("Edit #1 Verse");
+    let x2 = edit_x("Edit #10000 TenK");
+    let x3 = edit_x("Edit #123456 Big");
+    assert!((x1 - x2).abs() < 0.5 && (x1 - x3).abs() < 0.5, "action column shifted: Verse={x1}, TenK={x2}, Big={x3}");
 }

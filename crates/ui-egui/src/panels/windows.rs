@@ -424,7 +424,10 @@ fn event_list(app: &mut SoundApp, ctx: &egui::Context) {
                             let mut v = i64::from(n.velocity);
                             let velocity =
                                 ui.add(egui::DragValue::new(&mut v).range(1..=127)).accessible_name(crate::localization::text("Note velocity"));
-                            focused |= crate::widgets::follow_focus(&velocity);
+                            focused |= crate::widgets::follow_focus(&velocity)
+                                || velocity.dragged()
+                                || velocity.drag_stopped()
+                                || velocity.is_pointer_button_down_on();
                             if velocity.changed() {
                                 actions.push(EventListAction::EditVelocity { index: i, velocity: v });
                             }
@@ -1851,15 +1854,13 @@ fn io_setup_body(app: &mut SoundApp, ui: &mut egui::Ui) {
     let main = app.engine.session().main_format();
     ui.horizontal(|ui| {
         let main_label = ui.caption(crate::localization::text("Main output"));
-        let format =
-            crate::controls::Picker::new("main_output_format").selected_text(crate::localization::text(main.label())).show_ui(ui, |ui| {
-                for f in soundcraft_model::ChannelFormat::ALL.into_iter().filter(|f| (2..=soundcraft_mix::MAX_MAIN_CHANNELS).contains(&f.channels()))
-                {
-                    if ui.choice(f == main, crate::localization::text(f.label())).clicked() && f != main {
-                        let _ = io_run(app, ui.ctx(), "setup.main_format", json!({"format": f.label()}));
-                    }
+        let format = crate::controls::Picker::new("main_output_format").selected_text(crate::localization::text(main.label())).show_ui(ui, |ui| {
+            for f in soundcraft_model::ChannelFormat::ALL.into_iter().filter(|f| (2..=soundcraft_mix::MAX_MAIN_CHANNELS).contains(&f.channels())) {
+                if ui.choice(f == main, crate::localization::text(f.label())).clicked() && f != main {
+                    let _ = io_run(app, ui.ctx(), "setup.main_format", json!({"format": f.label()}));
                 }
-            });
+            }
+        });
         format.response.labelled_by(main_label.id);
         ui.caption(egui::RichText::new(crate::localized_format!("{n} ch", n = main.channels())).small());
     });

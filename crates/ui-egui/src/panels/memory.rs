@@ -63,14 +63,12 @@ fn column_widths(ui: &mut Ui, s: &soundcraft_model::Session, avail: f32) -> Colu
         }
     }
 
-    let num_sample = if max_num >= 1000 {
-        "9999"
-    } else if max_num >= 100 {
-        "999"
-    } else {
-        "99"
-    };
-    let num = header_w("#").max(measure_btn(num_sample));
+    let digits = (max_num.checked_ilog10().unwrap_or(0) as usize + 1).max(2);
+    let btn_font = egui::TextStyle::Button.resolve(ui.style());
+    let widest_digit =
+        ('0'..='9').max_by(|a, b| ui.fonts_mut(|f| f.glyph_width(&btn_font, *a).total_cmp(&f.glyph_width(&btn_font, *b)))).unwrap_or('9');
+    let num_sample: String = std::iter::repeat_n(widest_digit, digits).collect();
+    let num = header_w("#").max(measure_btn(&num_sample));
 
     // Representative width for the active counter format, widened for any longer position or selection in the session.
     let counter = s.edit.main_counter;

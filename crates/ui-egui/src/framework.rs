@@ -104,13 +104,16 @@ pub(crate) fn hold_scripted_button(ctx: &egui::Context, button: Option<egui::Poi
     }
 }
 
-/// Desktop windows send held Enter and Space presses with `repeat: false`, and egui marks repeats only after
+/// Desktop windows send held Enter, Space and Escape presses with `repeat: false`, and egui marks repeats only after
 /// Craft's runtime has copied raw events into `pass_events`. Mark any second press without an intervening release
-/// before the runtime reads the raw input, so held keys never confirm destructive dialogs.
+/// before the runtime reads the raw input, so held keys never confirm destructive dialogs. egui is told that the key is
+/// down too: it never saw a first press a shared control took, and would take the next one for a fresh press, which
+/// runs a shortcut or closes a window behind the dialog the key has just answered.
 #[derive(Default)]
 struct ConfirmKeyRepeats {
     enter: bool,
     space: bool,
+    escape: bool,
 }
 
 impl egui::Plugin for ConfirmKeyRepeats {
@@ -118,24 +121,24 @@ impl egui::Plugin for ConfirmKeyRepeats {
         "soundcraft.confirm_key_repeats"
     }
 
-    fn input_hook(&mut self, _ctx: &egui::Context, input: &mut egui::RawInput) {
+    fn input_hook(&mut self, ctx: &egui::Context, input: &mut egui::RawInput) {
         if !input.focused && input.viewports.values().all(|v| v.focused == Some(false)) {
-            self.enter = false;
-            self.space = false;
+            *self = Self::default();
         }
         for event in &mut input.events {
             match event {
-                egui::Event::WindowFocused(false) => {
-                    self.enter = false;
-                    self.space = false;
-                }
+                egui::Event::WindowFocused(false) => *self = Self::default(),
                 egui::Event::Key { key, pressed, repeat, .. } => {
                     let held = match key {
                         egui::Key::Enter => &mut self.enter,
                         egui::Key::Space => &mut self.space,
+                        egui::Key::Escape => &mut self.escape,
                         _ => continue,
                     };
-                    *repeat |= *pressed && *held;
+                    if *pressed && *held {
+                        *repeat = true;
+                        ctx.input_mut_for(input.viewport_id, |i| i.keys_down.insert(*key));
+                    }
                     *held = *pressed;
                 }
                 _ => {}

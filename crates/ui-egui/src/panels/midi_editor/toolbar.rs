@@ -759,7 +759,7 @@ fn actions(app: &SoundApp, ui: &mut Ui, r: Rect) -> Option<Run> {
         ui.rule();
         // These change the selected notes only, so they wait for a selection.
         for (label, add) in [(text("Vel −10"), -10), (text("Vel +10"), 10)] {
-            let resp = ui.add_enabled_control(has_selection, crate::controls::Action::new(label));
+            let resp = ui.add_enabled(has_selection, crate::controls::Action::new(label));
             if resp.on_disabled_hover_text(text("Select notes to change their velocity")).clicked() {
                 run = Some(Run::Velocity { label, add });
             }

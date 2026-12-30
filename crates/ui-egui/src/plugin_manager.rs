@@ -801,7 +801,8 @@ fn table(ui: &mut Ui, t: &Tokens, view: &TableView<'_>, height: f32, asks: &mut 
                         _ if new => (crate::localization::text("New").to_string(), t.text),
                         _ => (crate::localization::text("Scanned").to_string(), t.text),
                     };
-                    let shown = crate::controls::Caption::new(egui::RichText::new(&label).font(regular(12.0)).color(colour));
+                    let shown =
+                        crate::controls::Caption::new(egui::RichText::new(&label).font(regular(12.0)).color(colour)).show_tooltip_when_elided(false);
                     ui.add(shown).on_hover_text(&label);
                 });
                 row.col(|ui| {
@@ -1120,5 +1121,39 @@ mod tests {
         assert!(Column::Status.key(&shown_new, true) < Column::Status.key(&scanned, false));
         let off = Row::from_value(&json!({"id": "x", "name": "x", "status": "disabled"})).expect("row");
         assert!(Column::Status.key(&scanned, false) < Column::Status.key(&off, true), "a switched-off format stays last");
+    }
+
+    /// Hovering a cut-off failed status shows the full error text in a single tooltip, never duplicated.
+    #[test]
+    fn a_cut_off_failed_status_shows_only_one_tooltip() {
+        let reason = "plugin scanner timed out while loading the audio processor entry point from disk";
+        let full = format!("Failed: {reason}");
+        let row = Row::failed(&json!({"path": "/plugins/Broken.vst3", "format": "vst3", "reason": reason}));
+        let mut h = egui_kittest::Harness::builder()
+            .with_context_setup(|ctx| {
+                crate::framework::install_headless(ctx);
+                crate::fonts::install(ctx, true);
+            })
+            .with_step_dt(0.25)
+            .with_size(egui::vec2(1000.0, 260.0))
+            .build_ui(|ui| {
+                let view = super::TableView { shown: &[&row], new_here: &Default::default(), sort: Column::Format, descending: false };
+                super::table(ui, &crate::theme::Tokens::current(), &view, 200.0, &mut Vec::new());
+            });
+        h.run_steps(3);
+        let cell_rect = h
+            .output()
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.job.text == full && t.galley.elided => Some(s.clip_rect),
+                _ => None,
+            })
+            .expect("long failed status is elided in its table cell");
+        h.hover_at(cell_rect.center());
+        h.run_steps(5);
+        let tooltip_count =
+            h.output().shapes.iter().filter(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.job.text == full && !t.galley.elided)).count();
+        assert_eq!(tooltip_count, 1, "elided failed status should paint its full text in exactly one tooltip");
     }
 }

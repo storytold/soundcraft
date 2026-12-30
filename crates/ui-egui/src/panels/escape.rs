@@ -29,8 +29,13 @@ fn state_id() -> Id {
 pub(crate) fn begin(app: &SoundApp, ctx: &Context) {
     let last: State = ctx.data(|d| d.get_temp(state_id())).unwrap_or_default();
     // On a slow frame the key can come up and go down again in one pass: that press is its own.
-    let pressed_anew = |e: &egui::Event| matches!(e, egui::Event::Key { key: egui::Key::Escape, pressed: true, repeat: false, .. });
-    let repeat = last.held && !ctx.input(|i| i.raw.events.iter().any(pressed_anew));
+    let pressed = |again: bool| {
+        ctx.input(|i| {
+            i.raw.events.iter().any(|e| matches!(e, egui::Event::Key { key: egui::Key::Escape, pressed: true, repeat, .. } if *repeat == again))
+        })
+    };
+    // A dialog's shared control may have taken the first press, so `held` alone doesn't tell.
+    let repeat = (last.held || pressed(true)) && !pressed(false);
     // The notice of a crash closes on Escape too, and is drawn after these windows.
     let on_top = !app.plugin_crash_notices.is_empty() || crate::framework::overlay_open(app, ctx) || crate::framework::any_popup_open(ctx);
     let taken = last.busy || last.dragging || repeat || ctx.dragged_id().is_some() || on_top;

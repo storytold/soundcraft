@@ -280,8 +280,8 @@ pub(crate) fn close_button_size(ui: &Ui) -> egui::Vec2 {
 }
 
 /// A long list in `area` that builds only the rows in sight, each `height` high. `add` draws a row and says whether the
-/// keyboard focus is in it. That row and its neighbors are built out of sight too: Tab goes on through the whole list,
-/// and scrolling doesn't take the focus from a field while something is typed there.
+/// keyboard focus or a drag is in it. That row and its neighbors are built out of sight too: Tab goes on through the
+/// whole list, and scrolling doesn't take a field away while something is typed there or its value is dragged.
 pub(crate) fn long_list(ui: &mut Ui, area: egui::ScrollArea, height: f32, count: usize, mut add: impl FnMut(&mut Ui, usize) -> bool) {
     let gap = ui.spacing().item_spacing.y;
     area.show_viewport(ui, |ui, view| {
@@ -310,12 +310,13 @@ pub(crate) fn long_list(ui: &mut Ui, area: egui::ScrollArea, height: f32, count:
     });
 }
 
-/// A control the keyboard moves to is scrolled into view, sideways too. Says whether it has the focus.
+/// A control the keyboard moves to is scrolled into view, sideways too. Says whether it has the focus, also while
+/// another app is in front: a field in a [`long_list`] keeps what was typed until the focus moves on.
 pub(crate) fn follow_focus(resp: &Response) -> bool {
     if resp.gained_focus() {
         resp.scroll_to_me(None);
     }
-    resp.has_focus()
+    resp.ctx.memory(|m| m.has_focus(resp.id))
 }
 
 /// The button that carries out a dialog (OK, Recover): the accent, with text that reads on it.

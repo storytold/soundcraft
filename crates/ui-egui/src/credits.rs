@@ -512,6 +512,7 @@ fn table(ui: &mut egui::Ui, sort_key: SortCacheKey, list: &[&'static Contributor
                 header.col(|ui| {
                     let r = aligned(ui, k != SortKey::Name, |ui| ui.choice(v.key == k, header_text(k)))
                         .on_hover_text(crate::localization::text(k.label().0));
+                    crate::widgets::follow_focus(&r);
 
                     if r.clicked() {
                         if v.key == k {
@@ -524,20 +525,68 @@ fn table(ui: &mut egui::Ui, sort_key: SortCacheKey, list: &[&'static Contributor
                 });
             }
         })
-        .body(|body| {
-            body.rows(h, list.len(), |mut row| {
-                let index = row.index();
+        .body(|mut body| {
+            let widths = body.widths().to_vec();
+            let ui = body.ui_mut();
+            let spacing = ui.spacing().item_spacing;
+            let step = h + spacing.y;
+            let total_w = widths.iter().sum::<f32>() + spacing.x * widths.len().saturating_sub(1) as f32;
+            let total_h = (step * list.len() as f32 - spacing.y).max(0.0);
+            let (_, area) = ui.allocate_space(egui::vec2(total_w, total_h));
+            let key = ui.scope_id().with("focused_rows");
+            let view = ui.clip_rect();
+            let first = ((view.min.y - area.top()) / step).floor().max(0.0) as usize;
+            let last = (((view.max.y - area.top()) / step).ceil().max(0.0) as usize + 1).min(list.len());
+            let mut rows: Vec<usize> = (first.min(last)..last).collect();
+            // Keep the focused link and its neighbors built out of sight so Tab and Shift+Tab reach every row.
+            for row in ui.data(|d| d.get_temp::<Vec<usize>>(key)).unwrap_or_default() {
+                rows.extend(row.saturating_sub(1)..row.saturating_add(2).min(list.len()));
+            }
+            rows.sort_unstable();
+            rows.dedup();
+            let mut focused = Vec::new();
+            for index in rows {
                 let c = list[index];
                 let cells = &cached.rows[index];
-                row.col(|ui| {
-                    aligned(ui, false, |ui| ui.web_link(c.name(names), format!("https://github.com/{}", c.login))).on_hover_text(c.summary());
+                let y = area.top() + index as f32 * step;
+                let row_rect = egui::Rect::from_min_size(egui::pos2(area.left(), y), egui::vec2(total_w, h));
+                if index.is_multiple_of(2) && ui.is_rect_visible(row_rect) {
+                    let stripe = egui::emath::GuiRounding::round_ui(row_rect.expand2(0.5 * spacing));
+                    ui.painter().rect_filled(stripe, egui::CornerRadius::ZERO, ui.visuals().faint_bg_color);
+                }
+                let mut x = area.left();
+                let mut draw_cell = |col: usize, add: &mut dyn FnMut(&mut egui::Ui)| {
+                    let Some(&w) = widths.get(col) else { return };
+                    let rect = egui::Rect::from_min_size(egui::pos2(x, y), egui::vec2(w, h));
+                    let mut child = ui.new_child(
+                        egui::UiBuilder::new()
+                            .scope_id(ui.scope_id().with((index, col)))
+                            .ui_stack_info(egui::UiStackInfo::new(egui::UiKind::TableCell))
+                            .max_rect(rect),
+                    );
+                    child.shrink_clip_rect(rect);
+                    if !child.is_sizing_pass() {
+                        child.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+                    }
+                    add(&mut child);
+                    x += w + spacing.x;
+                };
+                let mut row_focused = false;
+                draw_cell(0, &mut |ui| {
+                    let link =
+                        aligned(ui, false, |ui| ui.web_link(c.name(names), format!("https://github.com/{}", c.login))).on_hover_text(c.summary());
+                    row_focused |= crate::widgets::follow_focus(&link);
                 });
-                for text in cells {
-                    row.col(|ui| {
+                for (offset, text) in cells.iter().enumerate() {
+                    draw_cell(offset + 1, &mut |ui| {
                         aligned(ui, true, |ui| ui.caption(text.as_str()));
                     });
                 }
-            });
+                if row_focused {
+                    focused.push(index);
+                }
+            }
+            ui.data_mut(|d| if focused.is_empty() { d.remove::<Vec<usize>>(key) } else { _ = d.insert_temp(key, focused) });
         });
 }
 
@@ -831,5 +880,92 @@ mod tests {
         let fourth = run(&ctx, sort_key, scale, font_bump);
         assert_eq!(fourth.0, resized.0, "scale change keeps sorted list");
         assert_ne!(fourth.1, resized.1, "scale change rebuilds measured widths");
+    }
+
+    #[test]
+    fn tab_reaches_every_name_in_the_contributors_table() {
+        use egui::{Key, Modifiers, accesskit::Role};
+        use egui_kittest::{Harness, kittest::Queryable};
+
+        let people: Vec<&'static Contributor> = (0..30)
+            .map(|i| {
+                let login: &'static str = Box::leak(format!("person-{i:02}").into_boxed_str());
+                &*Box::leak(Box::new(c(login, None, None, i as u64 + 1, 0, "2026-01-01T00:00:00Z")))
+            })
+            .collect();
+        let sort_key = SortCacheKey { names: NameMode::Username, key: SortKey::Name, ascending: true };
+        let mut h = Harness::builder().with_context_setup(crate::framework::install_headless).with_size(egui::vec2(820.0, 140.0)).build_ui_state(
+            move |ui, view: &mut View| {
+                egui::ScrollArea::horizontal().auto_shrink([false, false]).show(ui, |ui| {
+                    table(ui, sort_key, &people, view);
+                });
+            },
+            View::default(),
+        );
+        h.run_steps(4);
+
+        let initial_links = h.query_all_by_role(Role::Link).count();
+        assert!(initial_links > 0 && initial_links < 30, "only visible rows are built initially, built {initial_links} of 30");
+
+        h.get_by_role_and_label(Role::Link, "@person-00").focus();
+        h.run_steps(3);
+        assert!(h.get_by_role_and_label(Role::Link, "@person-00").is_focused());
+
+        for i in 1..30 {
+            h.key_press(Key::Tab);
+            h.run_steps(3);
+            let label = format!("@person-{i:02}");
+            assert!(h.query_by_role_and_label(Role::Link, label.as_str()).is_some_and(|n| n.is_focused()), "Tab should reach row {i} ({label})");
+        }
+        for i in (0..29).rev() {
+            h.key_press_modifiers(Modifiers::SHIFT, Key::Tab);
+            h.run_steps(3);
+            let label = format!("@person-{i:02}");
+            assert!(
+                h.query_by_role_and_label(Role::Link, label.as_str()).is_some_and(|n| n.is_focused()),
+                "Shift+Tab should reach row {i} ({label})"
+            );
+        }
+    }
+
+    #[test]
+    fn narrow_name_column_truncates_long_contributor_name_with_ellipsis() {
+        use egui::accesskit::Role;
+        use egui_kittest::{Harness, kittest::Queryable};
+
+        let full = "Ada Byron Lovelace Countess of Lovelace";
+        let person: &'static Contributor = Box::leak(Box::new(c("adalovelace", Some(full), None, 10, 0, "2026-01-01T00:00:00Z")));
+        let list: Vec<&'static Contributor> = vec![person];
+        let sort_key = SortCacheKey { names: NameMode::DisplayName, key: SortKey::Name, ascending: true };
+        let view = View { names: NameMode::DisplayName, ..View::default() };
+        // Narrow enough that Name (the only growing column) shrinks below the full display name.
+        let mut h = Harness::builder().with_context_setup(crate::framework::install_headless).with_size(egui::vec2(520.0, 140.0)).build_ui_state(
+            move |ui, view: &mut View| {
+                egui::ScrollArea::horizontal().auto_shrink([false, false]).show(ui, |ui| {
+                    table(ui, sort_key, &list, view);
+                });
+            },
+            view,
+        );
+        h.run_steps(4);
+
+        let link = h.get_by_role_and_label(Role::Link, full);
+        let painted = h
+            .output()
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if link.rect().contains(t.visual_bounding_rect().center()) => {
+                    Some((t.galley.text().to_owned(), t.visual_bounding_rect()))
+                }
+                _ => None,
+            })
+            .expect("contributor link paints its name");
+        assert!(
+            painted.0.ends_with('…') && painted.0.len() < full.len(),
+            "narrow Name column should truncate with ellipsis, painted {:?}",
+            painted.0
+        );
+        assert!(painted.1.right() <= link.rect().right() + 1.0, "elided link {:?} should fit inside {:?}", painted.1, link.rect());
     }
 }

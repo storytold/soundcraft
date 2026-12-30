@@ -248,3 +248,31 @@ fn picker_returns_focus_after_keyboard_close_even_when_opened_by_mouse_and_expos
     assert!(!h.get_by_role(Role::ComboBox).is_focused(), "pointer click leaves focus alone");
     assert!(h.ctx.memory(|m| m.focused()).is_none(), "no stale focus remains after pointer pick");
 }
+
+#[test]
+fn truncated_web_link_fits_its_column_and_ends_with_an_ellipsis() {
+    let full = "Ada Byron Lovelace Countess of Lovelace";
+    let column_width = 90.0;
+    let mut h = Harness::builder().with_context_setup(crate::framework::install_headless).with_size(egui::vec2(240., 120.)).build_ui(move |ui| {
+        ui.allocate_ui(egui::vec2(column_width, 40.0), |ui| {
+            ui.set_max_width(column_width);
+            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+            ui.web_link(full, "https://example.org/ada");
+        });
+    });
+    h.run_steps(3);
+    let link = h.get_by_role_and_label(Role::Link, full);
+    assert_eq!(link.accesskit_node().data().url(), Some("https://example.org/ada"));
+    assert!(link.rect().width() <= column_width + 0.5, "link rect {:?} exceeds column width {column_width}", link.rect());
+    let (shown, bounds) = h
+        .output()
+        .shapes
+        .iter()
+        .find_map(|s| match &s.shape {
+            egui::Shape::Text(t) if t.galley.text().starts_with("Ada") => Some((t.galley.text().to_owned(), t.visual_bounding_rect())),
+            _ => None,
+        })
+        .expect("truncated link paints its text");
+    assert!(shown.ends_with('…') && shown.len() < full.len(), "expected ellipsis truncation, got {shown:?}");
+    assert!(bounds.width() <= column_width + 0.5, "painted link {bounds:?} exceeds column width {column_width}");
+}

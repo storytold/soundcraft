@@ -239,3 +239,68 @@ fn a_refused_humanize_leaves_the_status_line_when_humanize_succeeds() {
     apply(&mut h);
     assert!(h.state().ui.status.is_empty(), "the refusal stayed after Humanize succeeded: {}", h.state().ui.status);
 }
+
+/// Apply and New Variation in the Humanize popup stay framed buttons (not frameless menu rows) and dim when every
+/// amount is 0.
+#[test]
+fn apply_in_humanize_popup_keeps_a_button_frame_and_dims_while_disabled() {
+    let (mut h, _) = harness();
+    {
+        let ops = &mut h.state_mut().ops;
+        (ops.humanize_velocity, ops.humanize_timing, ops.humanize_duration) = (0, 0, 0);
+    }
+    h.get_by_role_and_label(Role::Button, "Humanize…").click();
+    // Move the pointer off the popup so Apply and New Variation are idle (neither hovered nor focused).
+    h.event(egui::Event::PointerMoved(egui::pos2(0.0, 0.0)));
+    h.run_steps(3);
+
+    let inspect = |h: &Harness<'_, SoundApp>, label: &str| {
+        let rect = h.get_by_role_and_label(Role::Button, label).rect();
+        let fill = h.output().shapes.iter().find_map(|s| match &s.shape {
+            egui::Shape::Rect(r)
+                if r.rect.contains(rect.center())
+                    && r.rect.width() <= rect.width() + 4.0
+                    && r.rect.height() <= rect.height() + 4.0
+                    && (r.fill.a() > 0 || (r.stroke.width > 0.0 && r.stroke.color.a() > 0)) =>
+            {
+                Some(r.fill)
+            }
+            _ => None,
+        });
+        let ink = h
+            .output()
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text() == label && rect.contains(t.visual_bounding_rect().center()) => {
+                    let section = t.galley.job.sections[0].format.color;
+                    Some(t.override_text_color.unwrap_or(if section == egui::Color32::PLACEHOLDER { t.fallback_color } else { section }))
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("{label} paints its label"));
+        (fill, ink)
+    };
+    let contrast = |ink: egui::Color32, bg: egui::Color32| {
+        let luma = |c: egui::Color32| 0.2126 * f32::from(c.r()) + 0.7152 * f32::from(c.g()) + 0.0722 * f32::from(c.b());
+        (luma(ink) - luma(bg)).abs() * (f32::from(ink.a()) / 255.0)
+    };
+
+    let mut disabled = Vec::new();
+    for label in ["Apply", "New Variation"] {
+        let (fill, ink) = inspect(&h, label);
+        let fill = fill.unwrap_or_else(|| panic!("disabled {label} in Humanize popup must paint a button frame"));
+        disabled.push((label, fill, ink));
+    }
+
+    h.state_mut().ops.humanize_velocity = 10;
+    h.run_steps(3);
+    for (label, disabled_fill, disabled_ink) in disabled {
+        let (enabled_fill, enabled_ink) = inspect(&h, label);
+        let enabled_fill = enabled_fill.unwrap_or_else(|| panic!("enabled {label} in Humanize popup must paint a button frame"));
+        assert!(
+            contrast(disabled_ink, disabled_fill) < contrast(enabled_ink, enabled_fill),
+            "disabled {label} must have lower ink contrast than enabled {label}: disabled={disabled_ink:?} on {disabled_fill:?}, enabled={enabled_ink:?} on {enabled_fill:?}"
+        );
+    }
+}

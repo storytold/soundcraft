@@ -6,11 +6,15 @@ use soundcraft_ui_egui::{Services, SoundApp};
 
 /// The MIDI Event List of a clip with two notes.
 fn event_list() -> Harness<'static, SoundApp> {
+    event_list_of(2)
+}
+
+fn event_list_of(notes: u64) -> Harness<'static, SoundApp> {
     let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
     app.run("track.new", json!({"kind": "midi", "name": "Keys"})).unwrap();
-    let clip = app.run("midi.new_clip", json!({"track": "Keys", "start": 0, "end": 96_000})).unwrap()["clip"].clone();
-    for start in [0, 960] {
-        app.run("midi.note_add", json!({"clip": clip, "pitch": 60, "start_ticks": start, "velocity": 100})).unwrap();
+    let clip = app.run("midi.new_clip", json!({"track": "Keys", "start": 0, "end": notes * 48_000})).unwrap()["clip"].clone();
+    for n in 0..notes {
+        app.run("midi.note_add", json!({"clip": clip, "pitch": 60, "start_ticks": n * 960, "velocity": 100})).unwrap();
     }
     app.run("edit.select", json!({"clips": [clip]})).unwrap();
     app.run("window.event_list", json!({})).unwrap();
@@ -73,6 +77,38 @@ fn a_velocity_dragged_in_the_event_list_is_one_undo_step() {
         undo(&mut h);
         assert_eq!(velocities(&h), before);
     }
+}
+
+/// The wheel scrolls the row of a dragged velocity out of sight: the value goes on following the pointer, and the drag
+/// is a step of its own.
+#[test]
+fn a_velocity_drag_goes_on_while_its_row_is_scrolled_away() {
+    let mut h = event_list_of(40);
+    let modifiers = Modifiers::NONE;
+    let wheel = |h: &mut Harness<'_, SoundApp>, y| {
+        let (unit, phase, source) = (egui::MouseWheelUnit::Point, egui::TouchPhase::Move, egui::MouseWheelSource::Unknown);
+        h.event(Event::MouseWheel { unit, delta: vec2(0.0, y), phase, source, modifiers });
+        h.run_steps(20);
+    };
+    let at = h.get_all_by_role_and_label(Role::SpinButton, "Note velocity").next().unwrap().rect().center();
+    let button = |pos, pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers };
+    h.event(Event::PointerMoved(at));
+    h.event(button(at, true));
+    h.event(Event::PointerMoved(at - vec2(20.0, 0.0)));
+    h.run_steps(3);
+    let begun = velocities(&h)[0];
+    assert!(begun < 100, "the drag has begun: {begun}");
+    wheel(&mut h, -600.0);
+    h.event(Event::PointerMoved(at - vec2(40.0, 0.0)));
+    h.event(button(at - vec2(40.0, 0.0), false));
+    h.run_steps(3);
+    let dragged = velocities(&h);
+    assert!(dragged[0] < begun, "the value follows the pointer from {begun}: {}", dragged[0]);
+    wheel(&mut h, 5000.0);
+    press(&mut h, 0, 10);
+    assert!(velocities(&h)[0] < dragged[0], "dragged once more: {}", velocities(&h)[0]);
+    undo(&mut h);
+    assert_eq!(velocities(&h), dragged);
 }
 
 #[test]
