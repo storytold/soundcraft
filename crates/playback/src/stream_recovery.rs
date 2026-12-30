@@ -1,6 +1,7 @@
 //! Recovery of a shared WASAPI output whose presentation timestamps went stale.
+use crate::extra::Feed;
 use crate::load::LoadMeter;
-use crate::stream::{Output, RenderGraph, ReturnedOnDrop, build_format, start_stream};
+use crate::stream::{Output, RenderGraph, ReturnedOnDrop, Source, build_format, start_stream};
 use crate::{AudioState, Fault, Held, Shared};
 use cpal::traits::{DeviceTrait, HostTrait};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -177,7 +178,12 @@ struct SharedGraph {
 impl RenderGraph for SharedGraph {
     fn render(&mut self, draw: impl FnOnce(&mut AudioState)) -> bool {
         let mut drawn = false;
-        self.route.render(&self.graph, |graph| drawn = graph.render(draw)) && drawn
+        self.route.render(&self.graph, |graph| {
+            if let Some(state) = graph.state() {
+                draw(state);
+                drawn = true;
+            }
+        }) && drawn
     }
     fn report(&self, now: Instant, valid: bool) {
         self.route.reports.write(now, valid);
@@ -211,6 +217,9 @@ pub(crate) struct Recovery {
     format: cpal::SampleFormat,
     graph: Arc<Mutex<ReturnedOnDrop>>,
     load: Arc<LoadMeter>,
+    /// The mix's hardware outputs, and the further devices' feeds (see [`Output`]).
+    width: usize,
+    feeds: Vec<Arc<Feed>>,
     current: Arc<Route>,
     candidate: Option<Candidate>,
     retry: Retry,
@@ -228,15 +237,26 @@ pub(crate) fn open(
     out: &Output,
 ) -> Result<(cpal::Stream, Option<Recovery>), cpal::Error> {
     let Some(endpoint) = recoverable_endpoint(device.id().ok()) else {
-        // ASIO keeps the original single-owner callback; an exclusive driver cannot
-        // safely probe a second stream alongside the first.
-        return build_format(device, config, format, state, out).map(|s| (s, None));
+        // An exclusive driver (ASIO has its own recovery) cannot safely probe a second stream
+        // alongside the first.
+        return build_format(device, config, format, Source::Own(state), out, |_| {}).map(|s| (s, None));
     };
     let graph = Arc::new(Mutex::new(state));
     let current = Route::new(true, Instant::now());
     let render = SharedGraph { graph: graph.clone(), route: current.clone() };
-    let stream = build_format(device, config, format, render, out)?;
-    let recovery = Recovery { endpoint, config, format, graph, load: Arc::clone(out.load), current, candidate: None, retry: Retry::default() };
+    let stream = build_format(device, config, format, render, out, |_| {})?;
+    let recovery = Recovery {
+        endpoint,
+        config,
+        format,
+        graph,
+        load: Arc::clone(out.load),
+        width: out.width,
+        feeds: out.feeds.clone(),
+        current,
+        candidate: None,
+        retry: Retry::default(),
+    };
     Ok((stream, Some(recovery)))
 }
 
@@ -252,6 +272,8 @@ impl Recovery {
             Decision::Adopt => return self.adopt(shared, stream, fault),
             Decision::Discard => {
                 self.candidate.take();
+                // The candidate's own error is not the playing stream's.
+                shared.output_latency.follow(fault.gone.load(Ordering::Acquire));
             }
             Decision::Wait => {}
         }
@@ -270,8 +292,8 @@ impl Recovery {
         let render = SharedGraph { graph: self.graph.clone(), route: route.clone() };
         let fault = Arc::new(Fault::default());
         let (channels, rate) = (usize::from(self.config.channels), f64::from(self.config.sample_rate));
-        let out = Output { channels, rate, fault: &fault, shared, load: &self.load };
-        match build_format(&device, self.config, self.format, render, &out) {
+        let out = Output { channels, rate, fault: &fault, shared, load: &self.load, width: self.width, feeds: self.feeds.clone() };
+        match build_format(&device, self.config, self.format, render, &out, |_| {}) {
             Ok(stream) if start_stream(&stream) => self.candidate = Some(Candidate { stream, fault, route }),
             Err(error) => log::warn!("Cannot probe the original WASAPI output: {error}"),
             Ok(_) => {}
@@ -293,6 +315,8 @@ impl Recovery {
         self.current = candidate.route;
         *fault = candidate.fault;
         *stream = Some(Box::new(candidate.stream));
+        // The lost stream is gone with its last callback: this one's latency shows again.
+        shared.output_latency.follow(fault.gone.load(Ordering::Acquire));
         self.retry.next = None;
         log::info!("Restored original WASAPI output from fresh presentation timestamps");
         true
@@ -410,7 +434,7 @@ mod tests {
         current.render(&graph, |_| fault.failed.store(true, Ordering::Relaxed));
         assert!(!current.hand_over(&next, &graph, &running, &fault.failed, now));
         assert!(!next.selected.load(Ordering::Acquire));
-        assert_eq!(fault.trouble(false), Some(crate::OutputTrouble::Bug));
+        assert_eq!(fault.trouble(None), Some(crate::OutputTrouble::Bug));
         assert!(current.hand_over(&next, &graph, &running, &AtomicBool::new(false), now));
     }
 

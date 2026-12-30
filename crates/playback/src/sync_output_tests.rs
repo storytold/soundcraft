@@ -2,7 +2,7 @@ use super::*;
 use crate::beat_clock::Cursor;
 use crate::sync_clock::{DeviceTiming, Presentation};
 use craft_midi::sync::{CLOCK, CONTINUE, START, STOP};
-use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicBool, AtomicUsize};
 
 #[derive(Default)]
 struct FakePort {
@@ -75,7 +75,7 @@ fn active_port(offset: i64, compensate: bool) -> Port<FakePort> {
     Port {
         link: Some(FakePort::default()),
         retry: Instant::now(),
-        routes: [Some(Route { map: None, offset, compensate, encoder: Box::<Pulse>::default() }), None, None],
+        routes: [Some(Route { map: None, offset, compensate, encoder: Box::<Pulse>::default(), ran_out: None }), None, None],
         failure: None,
         future: Vec::new(),
         stop_pending: false,
@@ -383,6 +383,83 @@ fn a_port_that_leaves_the_list_is_named_unavailable_and_reopened_with_a_reset_wh
     handle.join().unwrap();
 }
 
+/// One cable carries the audio and the MIDI, and is pulled during a long note: the releases sent
+/// when the audio runs out go nowhere. Plugged back in while no block has come since, the port
+/// is quieted on its new connection all the same.
+#[test]
+fn a_port_reopened_after_the_audio_ran_out_is_quieted_without_a_new_block() {
+    use soundcraft_model::{ChannelFormat, Clip, MidiOutput, TrackKind};
+    /// Each message sent, and whether it arrived.
+    struct Link {
+        deaf: Arc<AtomicBool>,
+        wire: Sender<(bool, Vec<u8>)>,
+    }
+    impl SyncPort for Link {
+        fn send_at(&mut self, at: Instant, bytes: &[u8]) -> Result<Instant, String> {
+            // Like CoreMIDI for a removed destination: sending never fails.
+            let _ = self.wire.send((!self.deaf.load(Relaxed), bytes.to_vec()));
+            Ok(at)
+        }
+    }
+    struct Cable {
+        listed: Arc<AtomicBool>,
+        deaf: Arc<AtomicBool>,
+        wire: Sender<(bool, Vec<u8>)>,
+    }
+    impl ports::Connect<Link> for Cable {
+        fn open(&mut self, label: &str) -> Option<Result<(Link, Option<String>), String>> {
+            if !self.listed.load(Relaxed) {
+                return Some(Err(format!("MIDI output {label} unavailable")));
+            }
+            Some(Ok((Link { deaf: self.deaf.clone(), wire: self.wire.clone() }, None)))
+        }
+        fn lists(&self) -> bool {
+            true
+        }
+        fn listed(&mut self, labels: &BTreeSet<String>) -> Option<BTreeSet<String>> {
+            Some(if self.listed.load(Relaxed) { labels.clone() } else { BTreeSet::new() })
+        }
+    }
+    let mut s = Session::new("t", soundcraft_time::SampleRate::HZ_48000);
+    let t = s.add_track(TrackKind::Midi, ChannelFormat::Stereo, None);
+    let note = soundcraft_midi::Note { pitch: 60, velocity: 100, release_velocity: 64, channel: 0, start: 0, length: 480_000 };
+    let seq = soundcraft_midi::Sequence { notes: vec![note], ..Default::default() };
+    let id = s.new_clip_id();
+    s.track_mut(t).unwrap().playlist_mut().unwrap().clips.push(Clip::midi(id, "m", 0, 480_000, seq));
+    MidiOutput::store(&mut s.edit, t, Some(MidiOutput { device: "DIN", channel: 0 }));
+    let view = View::default();
+    let ((tx, rx), (wire, got)) = (channel(), channel());
+    let (listed, deaf) = (Arc::new(AtomicBool::new(true)), Arc::new(AtomicBool::new(false)));
+    let cable = Cable { listed: listed.clone(), deaf: deaf.clone(), wire };
+    let stats = Arc::new(Stats::default());
+    let handle = {
+        let (view, stats) = (view.clone(), stats.clone());
+        std::thread::spawn(move || drive_ports(view, Arc::new(s), rx, Arc::default(), stats, cable))
+    };
+    tx.send(Update::Routes(RouteKind::Notes, vec![("DIN".into(), 0)], false, crate::track_midi::TrackMidi::boxed)).unwrap();
+    // The only block: the note starts in it, and no other block follows.
+    view.lock().unwrap().push(block(Instant::now(), 0., 480., Duration::ZERO));
+    let wait = Duration::from_secs(4);
+    let expect = |arrived: bool, message: [u8; 3]| while got.recv_timeout(wait).expect("a message") != (arrived, message.to_vec()) {};
+    expect(true, [0x90, 60, 100]);
+    // The cable is out, the port not yet missed: it takes the releases of the run-out audio.
+    deaf.store(true, Relaxed);
+    expect(false, [0xbf, 120, 0]);
+    listed.store(false, Relaxed);
+    let deadline = Instant::now() + wait;
+    while stats.connected().contains("DIN") && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(!stats.connected().contains("DIN"));
+    deaf.store(false, Relaxed);
+    listed.store(true, Relaxed);
+    expect(true, [0xb0, 64, 0]);
+    expect(true, [0xb0, 123, 0]);
+    drop(tx);
+    handle.thread().unpark();
+    handle.join().unwrap();
+}
+
 /// Opening a port can keep the MIDI system busy for a while (a device still starting up). The
 /// worker that times every port hands the opening to another thread and keeps sending to the
 /// ports already open.
@@ -550,7 +627,7 @@ fn parked_worker_shuts_down_without_a_new_audio_block() {
     output.set_routes(RouteKind::Notes, vec![("DIN".into(), 0)], true, Pulse::boxed);
     ready.recv_timeout(Duration::from_secs(3)).unwrap();
     let (audio, _callback) = channel();
-    output.send_transport(false, || audio.send(Cmd::Play { from: 0, end: None, looped: None }).is_ok());
+    output.send_transport(false, || audio.send(Cmd::Play { id: 0, from: 0, end: None, looped: None }).is_ok());
     let limit = Instant::now() + Duration::from_secs(4);
     while output.stats.pending_transition_timeouts.load(Relaxed) == 0 {
         assert!(Instant::now() < limit, "worker never entered its post-timeout wait");
@@ -586,7 +663,7 @@ fn repeating_route_settings_starts_a_worker_that_failed_to_start() {
     let ports = vec![("DIN".into(), 0)];
     output.set_routes(RouteKind::Notes, ports.clone(), true, Pulse::boxed);
     assert!(output.worker.is_none());
-    output.configure(&Arc::new(Session::default()), &channel().0);
+    output.configure(&Arc::new(Session::default()), &crate::queue::channel().0);
     output.set_routes(RouteKind::Notes, ports, true, Pulse::boxed);
     assert!(output.worker.is_some());
 }
@@ -659,7 +736,8 @@ fn future_messages_wait_in_the_port_queue_without_blocking_other_ports() {
     let now = Instant::now();
     let later = Duration::from_secs(2);
     let view = View::default();
-    view.lock().unwrap().push(block(now, 0., 480., Duration::ZERO));
+    // Audio rendered past `later`: a block whose audio ran out would end what waits.
+    view.lock().unwrap().push(block(now, 0., 48_000. * 3., Duration::ZERO));
     let s = Session::default();
     let stats = Stats::default();
     let mut port = active_port(0, false);
@@ -679,7 +757,7 @@ fn a_full_deadline_queue_never_evicts_a_release() {
     let now = Instant::now();
     let later = Duration::from_secs(1);
     let view = View::default();
-    view.lock().unwrap().push(block(now, 0., 480., Duration::ZERO));
+    view.lock().unwrap().push(block(now, 0., 48_000. * 3., Duration::ZERO)); // Audio rendered past the second poll.
     let mut port = active_port(0, false);
     // More future events than the queue holds, every other one a Note-Off.
     let events: Vec<_> = (0..=QUEUE + 1).map(|i| (later, if i % 2 == 0 { vec![0x80, 60, 0] } else { vec![0xb0, 1, 1] })).collect();
@@ -707,7 +785,7 @@ fn a_deadline_queue_full_of_releases_takes_no_more_than_releases() {
     let now = Instant::now();
     let later = Duration::from_secs(1);
     let view = View::default();
-    view.lock().unwrap().push(block(now, 0., 480., Duration::ZERO));
+    view.lock().unwrap().push(block(now, 0., 48_000. * 3., Duration::ZERO)); // Audio rendered past the second poll.
     let mut port = active_port(0, false);
     // A full queue of releases, then a Note-On and a controller: no room for them.
     let mut events: Vec<_> = (0..QUEUE).map(|i| (later, vec![0x80, (i % 128) as u8, 0])).collect();
@@ -792,7 +870,7 @@ fn the_mixer_delay_passes_at_the_playback_speed() {
 #[test]
 fn unavailable_session_generations_are_ineligible_and_report_backlog_drops() {
     use crate::sync_clock::MAX_REVISIONS;
-    let (cmd, _rx) = channel();
+    let (cmd, _rx) = crate::queue::channel();
     let mut out = Output::default();
     out.stats.connected().insert("DIN".into());
     let s = Arc::new(Session::default());
@@ -863,7 +941,7 @@ fn cursor(_: &str) -> Box<dyn SyncEncoder> {
 /// A connected port with only a Beat Clock route.
 fn clock_port(offset: i64, compensate: bool) -> Port<FakePort> {
     let mut port = active_port(offset, compensate);
-    port.routes = [None, Some(Route { map: None, offset, compensate, encoder: cursor("") }), None];
+    port.routes = [None, Some(Route { map: None, offset, compensate, encoder: cursor(""), ran_out: None }), None];
     port
 }
 fn beats(ports: Vec<(String, i64)>, compensate: bool) -> Update {
@@ -1286,8 +1364,8 @@ fn a_non_grid_start_published_before_the_worker_reads_wake_does_not_time_out() {
     output.set_routes(RouteKind::BeatClock, vec![("DIN".into(), 0)], false, cursor);
     ready.recv_timeout(Duration::from_secs(3)).unwrap();
     let (audio, callback) = channel();
-    output.send_transport(false, || audio.send(Cmd::Play { from: 47_125, end: None, looped: None }).is_ok());
-    assert!(matches!(callback.try_recv(), Ok(Cmd::Play { from: 47_125, .. })));
+    output.send_transport(false, || audio.send(Cmd::Play { id: 0, from: 47_125, end: None, looped: None }).is_ok());
+    assert!(matches!(callback.try_recv(), Ok(Cmd::Play { id: 0, from: 47_125, .. })));
     output.view.lock().unwrap().push(Presentation { origin: 47_125, ..block(Instant::now(), 47_125., 4_800., Duration::ZERO) });
     release.send(()).unwrap();
     std::thread::sleep(Duration::from_millis(2400));
@@ -1314,7 +1392,7 @@ fn parked_worker_handles_control_and_shutdown_without_a_new_audio_block() {
     output.set_routes(RouteKind::BeatClock, vec![("DIN".into(), 0)], true, cursor);
     ready.recv_timeout(Duration::from_secs(3)).unwrap();
     let (audio, _callback) = channel();
-    output.send_transport(false, || audio.send(Cmd::Play { from: 0, end: None, looped: None }).is_ok());
+    output.send_transport(false, || audio.send(Cmd::Play { id: 0, from: 0, end: None, looped: None }).is_ok());
     let limit = Instant::now() + Duration::from_secs(4);
     while output.stats.pending_transition_timeouts.load(Relaxed) == 0 {
         assert!(Instant::now() < limit, "worker never entered its post-timeout wait");
@@ -1478,7 +1556,7 @@ fn a_send_failure_retains_an_undelivered_stop_but_not_a_delivered_one() {
         let mut port = Port {
             link: Some(FailsOnClock(true, vec![])),
             retry: now,
-            routes: [None, Some(Route { map: None, offset: 0, compensate: false, encoder: Box::new(encoder) }), None],
+            routes: [None, Some(Route { map: None, offset: 0, compensate: false, encoder: Box::new(encoder), ran_out: None }), None],
             future: vec![],
             stop_pending: false,
             timing_epochs: [0; ROUTE_KINDS],
@@ -1807,7 +1885,7 @@ fn a_missed_timing_gap_invalidates_only_the_compensated_route_queue() {
     for (index, (compensate, offset, delay)) in [(BEAT_CLOCK, (true, 480, 5)), (MTC, (false, 0, 20))] {
         let message = vec![if compensate { 0xf1 } else { 0xf8 }];
         port.routes[index] =
-            Some(Route { map: None, offset, compensate, encoder: Box::new(Messages(vec![(Duration::from_millis(delay), message)])) });
+            Some(Route { map: None, offset, compensate, encoder: Box::new(Messages(vec![(Duration::from_millis(delay), message)])), ran_out: None });
     }
     view.lock().unwrap().push(block(base, 0., 480., Duration::ZERO));
     port.poll("desk", base, &song, &view, &stats, &mut vec![]);
@@ -1892,7 +1970,7 @@ fn a_port_closed_because_its_label_moved_gets_the_notes_released_first() {
     let mut p = Port {
         link: Some(Link(1, wire.clone())),
         retry: now,
-        routes: [Some(Route { map: None, offset: 0, compensate: false, encoder: Box::new(Holding(Arc::default())) }), None, None],
+        routes: [Some(Route { map: None, offset: 0, compensate: false, encoder: Box::new(Holding(Arc::default())), ran_out: None }), None, None],
         failure: None,
         future: Vec::new(),
         stop_pending: false,
@@ -1926,7 +2004,7 @@ fn the_encoders_hear_of_a_delivery_only_when_every_send_went_out() {
     let mut failing = Port {
         link: Some(Failing),
         retry: now,
-        routes: [Some(Route { map: None, offset: 0, compensate: false, encoder: Box::new(Holding(delivered.clone())) }), None, None],
+        routes: [Some(Route { map: None, offset: 0, compensate: false, encoder: Box::new(Holding(delivered.clone())), ran_out: None }), None, None],
         failure: None,
         future: Vec::new(),
         stop_pending: false,
@@ -2023,4 +2101,337 @@ fn a_stop_after_the_audio_device_is_gone_reaches_the_clocked_device() {
 #[test]
 fn a_locate_right_after_the_stop_still_stops_the_clocked_device() {
     assert_stop_reaches_the_clocked_device(|output| output.send_transport(false, || true));
+}
+
+/// A connection that tells when it is dropped (closed).
+struct Tracked(String, Sender<String>);
+impl SyncPort for Tracked {
+    fn send_at(&mut self, at: Instant, _: &[u8]) -> Result<Instant, String> {
+        Ok(at)
+    }
+}
+impl Drop for Tracked {
+    fn drop(&mut self) {
+        let _ = self.1.send(self.0.clone());
+    }
+}
+
+/// An [`ports::Opener`] whose opens of the labels in `gated` wait for a message on the returned
+/// sender, one per open, and which counts every open.
+fn gated_opener(gated: &'static [&'static str], fail: bool) -> (ports::Opener<Tracked>, Sender<()>, Receiver<String>, Arc<AtomicUsize>) {
+    let (closed_tx, closed) = channel();
+    let (release, gate) = channel::<()>();
+    let gate = Mutex::new(gate);
+    let opens = Arc::new(AtomicUsize::new(0));
+    let counted = opens.clone();
+    let opener = ports::Opener::new(move |label: &str| {
+        counted.fetch_add(1, Relaxed);
+        if gated.contains(&label) {
+            let _ = gate.lock().unwrap().recv();
+        }
+        if fail {
+            return Err(format!("MIDI output {label}: refused"));
+        }
+        Ok((Tracked(label.to_owned(), closed_tx.clone()), None))
+    });
+    (opener, release, closed, opens)
+}
+
+fn start_worker(opener: ports::Opener<Tracked>) -> (Sender<Update>, std::thread::JoinHandle<()>, Arc<Stats>) {
+    let view = View::default();
+    view.lock().unwrap().push(block(Instant::now(), 0., 48_000. * 600., Duration::ZERO));
+    let (tx, rx) = channel();
+    let stats = Arc::<Stats>::default();
+    let worker_stats = stats.clone();
+    let handle = std::thread::spawn(move || drive_ports(view, Arc::new(Session::default()), rx, Arc::default(), worker_stats, opener));
+    (tx, handle, stats)
+}
+
+fn stop_worker(tx: Sender<Update>, handle: std::thread::JoinHandle<()>) {
+    drop(tx);
+    handle.thread().unpark();
+    handle.join().unwrap();
+}
+
+/// Wait until the worker has opened `label`.
+fn wait_connected(stats: &Stats, label: &str) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        if stats.connected().contains(label) {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    false
+}
+
+/// A port whose route is removed while it is being opened is closed as soon as the open
+/// completes, not held until some other port opens: a port that takes one client at a time is
+/// then free for other programs.
+#[test]
+fn a_port_whose_route_is_removed_while_it_opens_is_closed_once_the_open_completes() {
+    let (opener, release, closed, opens) = gated_opener(&["A"], false);
+    let (tx, handle, stats) = start_worker(opener);
+    tx.send(routes(&[("A", 0)], false)).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while opens.load(Relaxed) == 0 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(opens.load(Relaxed), 1, "the open has started");
+    tx.send(routes(&[], false)).unwrap();
+    std::thread::sleep(Duration::from_millis(50));
+    release.send(()).unwrap();
+    let at = Instant::now();
+    assert_eq!(closed.recv_timeout(Duration::from_secs(2)).ok().as_deref(), Some("A"), "the connection nobody asks for any more is closed");
+    assert!(at.elapsed() < Duration::from_millis(500), "and closed promptly: {:?}", at.elapsed());
+    assert!(!stats.connected().contains("A"), "it was never taken as connected");
+    stop_worker(tx, handle);
+}
+
+/// Removed and routed again before the open completes: the one open in flight is taken, not
+/// closed, and the port is not opened a second time.
+#[test]
+fn a_route_removed_and_added_again_while_its_port_opens_takes_that_open() {
+    let (opener, release, closed, opens) = gated_opener(&["A"], false);
+    let (tx, handle, stats) = start_worker(opener);
+    tx.send(routes(&[("A", 0)], false)).unwrap();
+    std::thread::sleep(Duration::from_millis(50));
+    tx.send(routes(&[], false)).unwrap();
+    std::thread::sleep(Duration::from_millis(50));
+    tx.send(routes(&[("A", 0)], false)).unwrap();
+    std::thread::sleep(Duration::from_millis(50));
+    release.send(()).unwrap();
+    assert!(wait_connected(&stats, "A"), "the port opens for the route that came back");
+    assert!(closed.recv_timeout(Duration::from_millis(300)).is_err(), "and its connection stays open");
+    assert_eq!(opens.load(Relaxed), 1, "with one open only");
+    stop_worker(tx, handle);
+    assert_eq!(closed.recv_timeout(Duration::from_secs(1)).ok().as_deref(), Some("A"), "closed when the worker ends");
+}
+
+/// Two ports open at once and one loses its route: only that one is closed; the other opens.
+#[test]
+fn removing_one_of_two_opening_ports_closes_only_that_one() {
+    let (opener, release, closed, _) = gated_opener(&["A", "B"], false);
+    let (tx, handle, stats) = start_worker(opener);
+    tx.send(routes(&[("A", 0), ("B", 0)], false)).unwrap();
+    std::thread::sleep(Duration::from_millis(50));
+    tx.send(routes(&[("B", 0)], false)).unwrap();
+    std::thread::sleep(Duration::from_millis(50));
+    release.send(()).unwrap();
+    release.send(()).unwrap();
+    assert_eq!(closed.recv_timeout(Duration::from_secs(2)).ok().as_deref(), Some("A"), "A, no longer routed, is closed");
+    assert!(wait_connected(&stats, "B"), "B opens");
+    assert!(!stats.connected().contains("A"));
+    assert!(closed.recv_timeout(Duration::from_millis(300)).is_err(), "and B stays open");
+    stop_worker(tx, handle);
+}
+
+/// An open that fails after its route went away leaves nothing behind: routing the port again
+/// opens it again.
+#[test]
+fn a_failed_open_for_a_removed_route_is_dropped_and_a_new_route_opens_again() {
+    let (opener, release, _, opens) = gated_opener(&["A"], true);
+    let (tx, handle, _) = start_worker(opener);
+    tx.send(routes(&[("A", 0)], false)).unwrap();
+    std::thread::sleep(Duration::from_millis(50));
+    tx.send(routes(&[], false)).unwrap();
+    release.send(()).unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    tx.send(routes(&[("A", 0)], false)).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while opens.load(Relaxed) < 2 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(opens.load(Relaxed), 2, "the new route asks for a new open");
+    release.send(()).unwrap();
+    stop_worker(tx, handle);
+}
+
+/// An open that never completes, for a route that went away, holds up neither the other ports
+/// nor the worker's shutdown.
+#[test]
+fn an_open_that_never_completes_holds_up_neither_other_ports_nor_shutdown() {
+    let (opener, _release, _, _) = gated_opener(&["A"], false);
+    let (tx, handle, stats) = start_worker(opener);
+    tx.send(routes(&[("A", 0)], false)).unwrap();
+    std::thread::sleep(Duration::from_millis(50));
+    tx.send(routes(&[("B", 0)], false)).unwrap();
+    assert!(wait_connected(&stats, "B"), "B opens while A's open hangs");
+    let at = Instant::now();
+    stop_worker(tx, handle);
+    assert!(at.elapsed() < Duration::from_secs(1), "and the worker ends: {:?}", at.elapsed());
+}
+
+/// By hand, on a real port: `SC_REAP_PORT=<part of an output port's name>`; without it a virtual
+/// destination made by this test is used (not on Windows). A route removed while its port
+/// opens: once the open completes, the connection is closed and another client opens the port.
+#[test]
+#[ignore = "opens a real MIDI port"]
+fn hardware_a_real_port_opened_for_a_removed_route_is_free_again() {
+    struct Real(MidiOutputConnection, Sender<String>);
+    impl SyncPort for Real {
+        fn send_at(&mut self, at: Instant, bytes: &[u8]) -> Result<Instant, String> {
+            self.0.send_at(at, bytes)
+        }
+    }
+    impl Drop for Real {
+        fn drop(&mut self) {
+            let _ = self.1.send("closed".to_owned());
+        }
+    }
+    fn connect(client: &str, part: &str) -> Result<MidiOutputConnection, String> {
+        let midi = midir::MidiOutput::new(client).map_err(|e| e.to_string())?;
+        let port = midi
+            .ports()
+            .into_iter()
+            .find(|p| midi.port_name(p).is_ok_and(|n| n.contains(part)))
+            .ok_or_else(|| format!("no output port named like {part}"))?;
+        midi.connect(&port, client).map_err(|e| e.to_string())
+    }
+    let (got_tx, got) = channel::<Vec<u8>>();
+    #[cfg(not(unix))]
+    drop(got_tx);
+    #[cfg(unix)]
+    let virtual_in = std::env::var("SC_REAP_PORT").is_err().then(|| {
+        use midir::os::unix::VirtualInput;
+        let input = midir::MidiInput::new("SoundCraft reap test in").unwrap();
+        input.create_virtual("SCReapTest", move |_, bytes, _| drop(got_tx.send(bytes.to_vec())), ()).unwrap()
+    });
+    let part = std::env::var("SC_REAP_PORT").unwrap_or_else(|_| "SCReapTest".to_owned());
+    // Whether the port takes one client at a time: then a connection left open blocks others.
+    let exclusive = {
+        let first = connect("SoundCraft reap probe 1", &part).expect("the port opens");
+        let second = connect("SoundCraft reap probe 2", &part);
+        drop(first);
+        second.is_err()
+    };
+    eprintln!("port {part}: takes one client at a time: {exclusive}");
+    let (closed_tx, closed) = channel();
+    let (release, gate) = channel::<()>();
+    let gate = Mutex::new(gate);
+    let (started_tx, started) = channel();
+    let opened_part = part.clone();
+    let opener = ports::Opener::new(move |label: &str| {
+        let _ = started_tx.send(());
+        let _ = gate.lock().unwrap().recv();
+        connect("SoundCraft reap test", &opened_part).map(|c| (Real(c, closed_tx.clone()), None)).map_err(|e| format!("MIDI output {label}: {e}"))
+    });
+    let view = View::default();
+    view.lock().unwrap().push(block(Instant::now(), 0., 48_000. * 600., Duration::ZERO));
+    let (tx, rx) = channel();
+    let handle = std::thread::spawn(move || drive_ports(view, Arc::new(Session::default()), rx, Arc::default(), Arc::default(), opener));
+    tx.send(routes(&[("REAP", 0)], false)).unwrap();
+    started.recv_timeout(Duration::from_secs(3)).expect("the open started");
+    tx.send(routes(&[], false)).unwrap();
+    std::thread::sleep(Duration::from_millis(100));
+    release.send(()).unwrap();
+    let at = Instant::now();
+    assert!(closed.recv_timeout(Duration::from_secs(2)).is_ok(), "the connection for the removed route is closed");
+    eprintln!("closed {:?} after the open was let go (includes the open itself)", at.elapsed());
+    let mut other = connect("SoundCraft reap other client", &part).expect("another client opens the port");
+    other.send(&[0x90, 60, 100]).unwrap();
+    other.send(&[0x80, 60, 0]).unwrap();
+    #[cfg(unix)]
+    if virtual_in.is_some() {
+        assert_eq!(got.recv_timeout(Duration::from_secs(2)).ok(), Some(vec![0x90, 60, 100]), "and plays through it");
+    }
+    let _ = &got;
+    eprintln!("another client opened {part} and sent a note");
+    drop(tx);
+    handle.thread().unpark();
+    handle.join().unwrap();
+}
+
+/// The audio device goes away during a long note, the way a real unplug reports it: the
+/// callback stops publishing and its thread ends, dropping the command receiver (cpal's WASAPI
+/// thread after a device error), and the app has not seen the failure yet (`watch_output` sees
+/// a device that stopped asking for audio only after 2 s, and a lost one on its next UI pass).
+/// The worker ends the note on its own: Note-Off, then sustain up, All Notes Off and All Sound
+/// Off on every channel, well within a second and a half.
+#[test]
+fn the_note_ends_when_the_audio_stops_coming_before_the_app_sees_the_failure() {
+    use soundcraft_model::{ChannelFormat, Clip, MidiOutput, TrackKind};
+    struct Wire(Sender<(Instant, Vec<u8>)>);
+    impl SyncPort for Wire {
+        fn send_at(&mut self, at: Instant, bytes: &[u8]) -> Result<Instant, String> {
+            let _ = self.0.send((Instant::now(), bytes.to_vec()));
+            Ok(at)
+        }
+    }
+    let mut s = Session::new("t", soundcraft_time::SampleRate::HZ_48000);
+    let t = s.add_track(TrackKind::Midi, ChannelFormat::Stereo, None);
+    let note = soundcraft_midi::Note { pitch: 60, velocity: 100, release_velocity: 64, channel: 0, start: 0, length: 480_000 };
+    let seq = soundcraft_midi::Sequence { notes: vec![note], ..Default::default() };
+    let id = s.new_clip_id();
+    s.track_mut(t).unwrap().playlist_mut().unwrap().clips.push(Clip::midi(id, "m", 0, 480_000, seq));
+    MidiOutput::store(&mut s.edit, t, Some(MidiOutput { device: "DIN", channel: 0 }));
+    let mut output = Output::default();
+    let ((tx, rx), (wire, sent)) = (channel(), channel());
+    let (view, stats) = (output.view.clone(), output.stats.clone());
+    let worker = std::thread::spawn(move || {
+        drive(view, Arc::new(s), rx, Default::default(), stats, move |_| Ok((Wire(wire.clone()), None)));
+    });
+    let sender = WorkerSender { tx, worker: worker.thread().clone() };
+    output.worker.replace((sender, worker));
+    // Compensated, as on WASAPI with a reported output latency.
+    output.set_routes(RouteKind::Notes, vec![("DIN".into(), 0)], true, crate::track_midi::TrackMidi::boxed);
+    // The callback: a 10 ms buffer every 10 ms, heard 10 ms after it is rendered, for 300 ms;
+    // then the device is gone and its thread ends with its command receiver.
+    let (audio, commands) = channel::<Cmd>();
+    let feed = output.view.clone();
+    let callback = std::thread::spawn(move || {
+        let start = Instant::now();
+        for i in 0..30u32 {
+            let at = start + Duration::from_millis(10) * i;
+            sleep_until(at);
+            feed.lock().unwrap().push(block(at, 480. * f64::from(i), 480., Duration::from_millis(10)));
+        }
+        drop(commands);
+    });
+    let wait = Duration::from_secs(4);
+    while sent.recv_timeout(wait).expect("the note starts").1 != [0x90, 60, 100] {}
+    callback.join().unwrap();
+    let gone = Instant::now();
+    // The Stop the transport gets once the failure is seen goes nowhere: no callback runs.
+    output.send_transport(true, || audio.send(Cmd::Stop).is_ok());
+    let mut got = Vec::new();
+    while let Ok((at, m)) = sent.recv_timeout(Duration::from_millis(1500).saturating_sub(gone.elapsed())) {
+        assert!(at.duration_since(gone) < Duration::from_millis(1500));
+        got.push(m);
+    }
+    let off = got.iter().position(|m| m[..] == [0x80, 60, 0]).expect("a Note-Off for the sounding note within 1.5 s");
+    for channel in 0..16u8 {
+        for controller in [64, 123, 120] {
+            let at = got.iter().position(|m| m[..] == [0xb0 | channel, controller, 0]);
+            assert!(at.is_some_and(|at| at > off), "controller {controller} 0 on channel {} after the Note-Off: {got:02x?}", channel + 1);
+        }
+    }
+    assert!(!got.iter().any(|m| m[0] & 0xf0 == 0x90 && m[2] > 0), "no note starts again on the stale timeline: {got:02x?}");
+    // A callback that comes back (here from the start again) plays on from its block.
+    output.view.lock().unwrap().push(Presentation { pass: 2, ..block(Instant::now(), 0., 960., Duration::ZERO) });
+    while sent.recv_timeout(Duration::from_millis(500)).expect("the worker wakes for the new block").1 != [0x90, 60, 100] {}
+    drop(output);
+}
+
+/// A locate behind the loop end while the loop plays: the audio goes on from the loop start, and so
+/// does what the MIDI outputs are told, from the first callback after it.
+#[test]
+fn a_locate_behind_the_loop_end_is_presented_at_the_loop_start() {
+    use crate::sync_clock::{DeviceTiming, Publisher, View};
+    let (_, mut state, tx, _) = crate::tests::spike_session(0);
+    let view = View::default();
+    tx.send(crate::Cmd::Clock(Some(Publisher::new(view.clone(), Arc::default())))).unwrap();
+    tx.send(crate::Cmd::Play { id: 0, from: 0, end: None, looped: Some(soundcraft_time::Range::new(0, 9_600)) }).unwrap();
+    let start = Instant::now();
+    let frames = 256;
+    state.device_timing = Some(DeviceTiming::new(start, Some(Duration::ZERO), 0));
+    state.fill(&mut vec![0.0; 2 * frames], 2);
+    // Ten loop lengths and a bit behind the end: a position that wraps to the middle of the loop.
+    tx.send(crate::Cmd::Locate(100_000)).unwrap();
+    state.device_timing = Some(DeviceTiming::new(start, Some(Duration::ZERO), frames));
+    state.fill(&mut vec![0.0; 2 * frames], 2);
+    let at = start + Duration::from_secs_f64((frames as f64 + 0.5) / 48_000.0);
+    let block = view.lock().unwrap().read(at, true, 0).0.unwrap().current(at);
+    let sample = block.sample_heard_at(at);
+    assert!((0.0..frames as f64).contains(&sample), "presented at {sample}, not at the loop start");
 }

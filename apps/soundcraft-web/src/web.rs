@@ -183,8 +183,9 @@ impl WebShell {
         }
     }
 
-    /// Imports one file; true when it was MIDI whose tempo or meter replaced the session's.
-    fn handle(&mut self, purpose: Purpose, name: String, bytes: Vec<u8>) -> bool {
+    /// Imports one file; true when it was MIDI whose tempo or meter replaced the session's. What an audio import could
+    /// not do is added to `warnings`, for the caller to say once the whole batch is in.
+    fn handle(&mut self, purpose: Purpose, name: String, bytes: Vec<u8>, warnings: &mut Vec<String>) -> bool {
         let _language = localization::enter(self.app.ui.language);
         let e = &mut self.app.engine;
         let at = e.session().edit.selection.start.max(0);
@@ -198,9 +199,17 @@ impl WebShell {
             // Imports are edits: one undo step each, like the import commands.
             Purpose::Audio => {
                 let before = e.session_arc();
-                io::import_audio_bytes(e, &name, &bytes, None, None, at).map(|_| {
+                io::import_audio_bytes(e, &name, &bytes, None, None, at).map(|placed| {
                     e.push_undo(localization::text("Import Audio"), before);
-                    localized_format!("Imported {name}", name = name)
+                    // What the import could not do, as the desktop app says it.
+                    placed["warning"].as_str().map_or_else(
+                        || localized_format!("Imported {name}", name = name),
+                        |why| {
+                            let why = localization::error_text(why);
+                            warnings.push(why.clone());
+                            why
+                        },
+                    )
                 })
             }
             Purpose::Midi => {
@@ -223,8 +232,23 @@ impl eframe::App for WebShell {
         self.take_path_prompt(ctx);
         let pending = std::mem::take(&mut *self.inbox.borrow_mut());
         let mut tempo_replaced = false;
+        let mut warnings = Vec::new();
         for (purpose, name, bytes) in pending {
-            tempo_replaced |= self.handle(purpose, name, bytes);
+            tempo_replaced |= self.handle(purpose, name, bytes, &mut warnings);
+        }
+        if !warnings.is_empty() {
+            // A later file of the batch must not hide what an earlier one could not do: the status line has the latest
+            // file's, then the earlier warnings (compared whole: the name of one file can end like another's). It is said
+            // as it now reads, for screen readers.
+            let mut line = self.app.ui.status.clone();
+            let mut said: Vec<&str> = Vec::new();
+            for w in &warnings {
+                if *w != self.app.ui.status && !said.contains(&w.as_str()) {
+                    said.push(w);
+                    line = format!("{line} · {w}");
+                }
+            }
+            self.app.ui.say(line);
         }
         if tempo_replaced {
             // #1702: say so when a MIDI file's tempo or meter replaced the session's, as the desktop app does.

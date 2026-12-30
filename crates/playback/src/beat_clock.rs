@@ -616,7 +616,7 @@ mod tests {
         let shared = super::super::Shared::new();
         let session = Arc::new(Session::default());
         let (tx, rx) = channel();
-        let mut audio = super::super::callback::AudioState::new(rx, Arc::clone(&shared), session.clone(), 48_000., channel().0);
+        let mut audio = super::super::callback::AudioState::new(rx, Arc::clone(&shared), session.clone(), 48_000., crate::queue::channel().0);
         let view = View::default();
         tx.send(Cmd::Clock(Some(Publisher::new(view.clone(), Arc::default())))).unwrap();
         let mut out = [0.; 256];
@@ -629,7 +629,7 @@ mod tests {
             cursor.follow(b, b.sample.floor() as i64, 0, false, &session, |m| bytes.push(m.to_vec()));
             bytes
         };
-        tx.send(Cmd::Play { from: 0, end: None, looped: None }).unwrap();
+        tx.send(Cmd::Play { id: 0, from: 0, end: None, looped: None }).unwrap();
         assert!(poll().is_empty());
         audio.fill(&mut out, 2);
         assert_eq!(poll(), [vec![START], vec![CLOCK]]);
