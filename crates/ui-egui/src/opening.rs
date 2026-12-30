@@ -307,6 +307,15 @@ fn spawn(engine: &soundcraft_engine::Engine, job: &Job) -> Option<Worker> {
 /// Stops opening the session, also one that is read and asked about: the open one stays. False
 /// when none is being opened.
 pub fn cancel(app: &mut SoundApp) -> bool {
+    let stopped = stop(app);
+    if stopped {
+        app.ui.say(cancelled().into());
+    }
+    stopped
+}
+
+/// [`cancel`] without a word, for when the status line says something that matters more.
+pub(crate) fn stop(app: &mut SoundApp) -> bool {
     if let Some(job) = app.opening.job.take() {
         job.progress.cancel();
         app.opening.stopping.extend(job.worker);
@@ -317,7 +326,6 @@ pub fn cancel(app: &mut SoundApp) -> bool {
     }
     // They were for the session that no longer opens.
     app.opening.after.clear();
-    app.ui.say(cancelled().into());
     true
 }
 
@@ -605,6 +613,51 @@ mod tests {
         app.run("edit.undo", json!({})).unwrap();
         let opened = run(&mut app, "session.open", json!({"path": saved.song()})).unwrap();
         assert_ne!(opened["missing"], json!([]), "what was read for the question was used");
+    }
+
+    /// The save before opening or quitting couldn't copy a file: the open session stays, with the warning on screen,
+    /// whatever was being opened and whatever files waited for it.
+    #[test]
+    fn a_save_with_a_warning_keeps_the_session_and_its_warning() {
+        let saved = Saved::new("warned");
+        let other = Saved::new("warned-other");
+        let wav = extra(&saved);
+        let bytes = std::fs::read(&wav).unwrap();
+        let away = other.0.join("away.wav");
+        for quitting in [false, true] {
+            std::fs::write(&away, &bytes).unwrap();
+            let mut app = app();
+            app.run("file.import_audio", json!({"paths": [away], "link": true})).unwrap();
+            app.run("session.save_as", json!({"path": other.0.join(format!("Kept{quitting}/Kept.scraft"))})).unwrap();
+            // The link names another network share, which the saved session can't open.
+            let share = r"\\studio-nas\loops\away.wav";
+            let disk = soundcraft_mix::open_streamed(&away, 48_000, 0).unwrap().expect("a WAV plays from disk");
+            let s = app.engine.session_mut();
+            s.sources[0].path = share.into();
+            let id = s.sources[0].id;
+            s.pool.insert(id, disk);
+            std::fs::OpenOptions::new().write(true).open(&away).unwrap().set_len(1 << 10).unwrap();
+
+            let tx = start(&mut app, &saved.song());
+            app.run("track.new", json!({"name": "Mine"})).unwrap();
+            crate::dialogs::open_path(&mut app, &wav);
+            let mut h = harness(app);
+            if quitting {
+                h.run_steps(2);
+                h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Q);
+                h.run_steps(2);
+            }
+            tx.send(saved.read()).unwrap();
+            step(h.state_mut());
+            assert_eq!(h.state().dialogs.open_name(), Some("save_changes"));
+            h.run_steps(3);
+            h.key_press(egui::Key::Enter);
+            h.run_steps(4);
+            let app = h.state_mut();
+            settle(app);
+            assert!(app.engine.session().track_by_name("Mine").is_some(), "the session was replaced, quitting: {quitting}");
+            assert!(app.ui.status.starts_with(share), "quitting: {quitting}: {}", app.ui.status);
+        }
     }
 
     #[test]

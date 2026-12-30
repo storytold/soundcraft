@@ -26,6 +26,13 @@ pub struct Late {
 }
 
 impl StripMeter {
+    /// An empty meter of `channels`, with room for any number of them: a track that gets wider needs no other.
+    pub fn with_channels(channels: usize) -> Self {
+        let mut peaks = Vec::with_capacity(crate::MAX_CHANNELS.max(channels));
+        peaks.resize(channels, 0.0);
+        StripMeter { peaks, ..Default::default() }
+    }
+
     /// Copy another meter without reallocating once the channel count is stable.
     pub fn copy_from(&mut self, o: &StripMeter) {
         self.peak = o.peak;

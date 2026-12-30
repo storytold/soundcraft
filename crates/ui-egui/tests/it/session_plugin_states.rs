@@ -262,3 +262,40 @@ fn the_note_stays_after_the_save_dialog_closes() {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+/// Save, chosen because the session is about to close, keeps it open when a plugin didn't hand over its settings, or
+/// nobody would see the note. Closing again goes through without a question: the session is saved.
+#[test]
+fn a_close_that_saved_older_plugin_settings_waits_until_that_was_said() {
+    use egui_kittest::kittest::Queryable;
+    let dir = std::env::temp_dir().join(format!("soundcraft-session-plugin-states-close-{}", std::process::id()));
+    let mut app = with_a_silent_plugin(&dir);
+    app.run("mix.mute", json!({"track": "Vox"})).unwrap();
+    let mut h = egui_kittest::Harness::builder()
+        .with_context_setup(soundcraft_ui_egui::framework::install_headless)
+        .with_size(egui::vec2(1600.0, 1000.0))
+        .build_ui_state(
+            |ui, app: &mut SoundApp| {
+                app.logic(ui.ctx());
+                app.ui(ui);
+            },
+            app,
+        );
+    let close = |h: &mut egui_kittest::Harness<'_, SoundApp>| {
+        soundcraft_ui_egui::menus::invoke_menu(h.state_mut(), "session.close", "File > Close Session");
+        h.run_steps(4);
+    };
+    close(&mut h);
+    assert_eq!(h.state().dialogs.open_name(), Some("save_changes"));
+    h.get_by_label("Save").click();
+    h.run_steps(4);
+    let app = h.state();
+    assert!(told(app), "{:?}", app.ui.status);
+    assert_eq!(app.engine.session().tracks.len(), 1, "the session stays open");
+    assert!(app.dialogs.open_name().is_none() && !app.engine.is_dirty());
+
+    close(&mut h);
+    assert!(h.state().dialogs.open_name().is_none(), "nothing left to ask");
+    assert!(h.state().engine.session().tracks.is_empty(), "closed");
+    let _ = std::fs::remove_dir_all(&dir);
+}
