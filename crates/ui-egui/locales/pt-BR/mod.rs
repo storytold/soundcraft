@@ -105,9 +105,19 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Columns beside the track headers: inserts, sends, I/O…" => "Colunas ao lado dos cabeçalhos das faixas: inserts, envios, E/S…",
         "Composer" => "Compositor",
         "Create" => "Criar",
+        "Create 1 new" => "Criar 1 nova",
+        "Create next to current track" => "Criar ao lado da faixa atual",
         "Curve" => "Curva",
         "Delay (ticks)" => "Atraso (ticks)",
         "Delay compensation" => "Compensação de atraso",
+        "Memory: SoundCraft {}; session audio in memory {:.1} MB; disk read-ahead {:.1} MB" => {
+            "Memória: SoundCraft {}; áudio da sessão na memória {:.1} MB; leitura antecipada do disco {:.1} MB"
+        }
+        "{:.0} MB" => "{:.0} MB",
+        "Disk: {} files played from disk; {} samples read late, {} reads failed" => {
+            "Disco: {} arquivos reproduzidos do disco; {} amostras lidas com atraso, {} leituras com falha"
+        }
+        "not reported" => "não informada",
         "Delete" => "Excluir",
         "Delete Group" => "Excluir grupo",
         "Delete Unused..." => "Excluir não usados...",
@@ -158,6 +168,8 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Level" => "Nível",
         "Load and edit sounds in the plugin's own editor." => "Carregue e edite sons no editor próprio do plugin.",
         "Load Sample…" => "Carregar amostra…",
+        "Fit to Grid" => "Encaixar na grade",
+        "{n} clip(s) were not looped: {reason}" => "{n} clipe(s) não foram repetidos: {reason}",
         "Loop Length" => "Duração do loop",
         "Loop Until End of Session or Next Clip" => "Repetir até o fim da sessão ou o próximo clipe",
         "Main output" => "Saída principal",
@@ -174,6 +186,7 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "new" => "novo",
         "New Bus" => "Novo bus",
         "new bus..." => "novo bus...",
+        "new track..." => "nova faixa...",
         "new mono bus" => "novo bus mono",
         "new stereo bus" => "novo bus estéreo",
         "New Configuration…" => "Nova configuração…",
@@ -260,6 +273,7 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Select a MIDI clip." => "Selecione um clipe MIDI.",
         "Select an audio clip." => "Selecione um clipe de áudio.",
         "Select an instrument track" => "Selecione uma faixa de instrumento",
+        "Make the track active to use its instrument" => "Ative a faixa para usar o instrumento",
         "Select Tracks in Group" => "Selecionar faixas do grupo",
         "Semitones" => "Semitons",
         "Sensitivity" => "Sensibilidade",
@@ -292,8 +306,8 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Text for naming the clips that editing makes from the selected clips:" => {
             "Texto para nomear os clipes criados ao editar os clipes selecionados:"
         }
-        "The mix runs in 512-sample blocks; the buffer size sets the device's own latency." => {
-            "A mixagem é processada em blocos de 512 amostras; o tamanho do buffer define a latência do dispositivo."
+        "Mix blocks follow the device callback at the session sample rate, up to 512 samples. Larger callbacks are handled in multiple blocks." => {
+            "Os blocos de mixagem seguem o callback do dispositivo na taxa de amostragem da sessão, até 512 amostras. Callbacks maiores são processados em vários blocos."
         }
         "Theme" => "Tema",
         "Thin All" => "Simplificar tudo",
@@ -306,6 +320,8 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Title" => "Título",
         "Track Color" => "Cor da faixa",
         "Track Height" => "Altura da faixa",
+        "Track height" => "Altura da faixa",
+        "Track height for {name}" => "Altura da faixa {name}",
         "Track options" => "Opções da faixa",
         "Track tint in the Edit window" => "Tonalidade das faixas na janela Edit",
         "Tracks" => "Faixas",
@@ -350,6 +366,33 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         }
         "No engine" => "Sem mecanismo de áudio",
         "default buffer" => "buffer padrão",
+        "MIDI inputs" => "Entradas MIDI",
+        "No audio engine, so MIDI devices are not opened." => "Sem mecanismo de áudio, os dispositivos MIDI não são abertos.",
+        "No MIDI input device found. Plug one in: it shows up here by itself." => {
+            "Nenhum dispositivo de entrada MIDI encontrado. Conecte um: ele aparece aqui sozinho."
+        }
+        "{} MIDI event(s) arrived faster than they could be played and were dropped; held notes of that device were released." => {
+            "{} evento(s) MIDI chegaram mais rápido do que podiam ser tocados e foram descartados; as notas sustentadas desse dispositivo foram liberadas."
+        }
+        "{} (message {} of all devices)" => "{} (mensagem {} de todos os dispositivos)",
+        "Play and record from this device" => "Tocar e gravar a partir deste dispositivo",
+        "connected" => "conectado",
+        "could not be opened" => "não pôde ser aberto",
+        "Test" => "Testar",
+        "Show what arrives from this device" => "Mostrar o que chega deste dispositivo",
+        "yes" => "sim",
+        "no" => "não",
+        "Enabled: {}, open: {}" => "Ativado: {}, aberto: {}",
+        "Last received: {}" => "Último recebido: {}",
+        "Last received: nothing yet" => "Último recebido: nada ainda",
+        "note {} on, velocity {}, channel {}" => "nota {} ligada, velocidade {}, canal {}",
+        "note {} off, channel {}" => "nota {} desligada, canal {}",
+        "aftertouch {} on note {}, channel {}" => "aftertouch {} na nota {}, canal {}",
+        "controller {} = {}, channel {}" => "controlador {} = {}, canal {}",
+        "program {}, channel {}" => "programa {}, canal {}",
+        "aftertouch {}, channel {}" => "aftertouch {}, canal {}",
+        "pitch bend {}, channel {}" => "pitch bend {}, canal {}",
+        "message {}" => "mensagem {}",
         "Device default ({} samples)" => "Padrão do dispositivo ({} amostras)",
         "The audio settings were changed outside this window; your unapplied changes were replaced." => {
             "As configurações de áudio foram alteradas fora desta janela; suas alterações não aplicadas foram substituídas."
@@ -637,6 +680,13 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         "MIDI Live Mode" => "Modo MIDI ao vivo",
         "MIDI Operations Window" => "Janela de operações MIDI",
         "MIDI Studio..." => "Estúdio MIDI...",
+        "MIDI Studio is not available on this system yet: SoundCraft lists MIDI devices by the names the system gives them." => {
+            "O Estúdio MIDI ainda não está disponível neste sistema: o SoundCraft lista os dispositivos MIDI pelos nomes que o sistema lhes dá."
+        }
+        "{} opened: name your MIDI devices in its MIDI Studio window (Window > Show MIDI Studio). SoundCraft lists MIDI ports by the names the system reports." => {
+            "{} aberto: dê nomes aos seus dispositivos MIDI na janela MIDI Studio (Window > Show MIDI Studio). O SoundCraft lista as portas MIDI pelos nomes que o sistema informa."
+        }
+        "Could not open the system's MIDI studio setup: {}" => "Não foi possível abrir a configuração de estúdio MIDI do sistema: {}",
         "MIDI Thru" => "MIDI Thru",
         "MIDI Track Offsets" => "Deslocamentos de faixa MIDI",
         "MIDI..." => "MIDI...",
@@ -1000,6 +1050,21 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         "change velocity" => "alterar velocidade",
         "flatten performance" => "consolidar execução",
         "restore performance" => "restaurar execução",
+        "humanize" => "humanizar",
+        "Humanize" => "Humanizar",
+        "Humanize…" => "Humanizar…",
+        "Humanize all notes in the clip" => "Humanizar todas as notas do clipe",
+        "Humanize 1 selected note" => "Humanizar 1 nota selecionada",
+        "Humanize {n} selected notes" => "Humanizar {n} notas selecionadas",
+        "Humanized 1 note." => "1 nota humanizada.",
+        "Humanized {n} notes." => "{n} notas humanizadas.",
+        "New Variation" => "Nova variação",
+        "Try another random pattern with the same amounts" => "Experimentar outro padrão aleatório com as mesmas quantidades",
+        "Set velocity, timing or duration above 0." => "Defina velocidade, tempo ou duração acima de 0.",
+        "Add random variation to velocity, timing and duration" => "Adicionar variação aleatória à velocidade, ao tempo e à duração",
+        "Timing" => "Tempo",
+        " ticks" => " ticks",
+        "960 ticks = one quarter note" => "960 ticks = uma semínima",
         "start bpm " => "andamento inicial ",
         "end bpm " => "andamento final ",
         "Identify beat bars" => "Compassos para identificar a batida",
@@ -1090,8 +1155,12 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         "minute" => "minuto",
         "hour" => "hora",
         "day" => "dia",
-        "{n} {unit} ago" => "há {n} {unit}",
-        "{n} {unit}s ago" => "há {n} {unit}s",
+        "{n} minute ago" => "há {n} minuto",
+        "{n} minutes ago" => "há {n} minutos",
+        "{n} hour ago" => "há {n} hora",
+        "{n} hours ago" => "há {n} horas",
+        "{n} day ago" => "há {n} dia",
+        "{n} days ago" => "há {n} dias",
         // Command, menu and dialog labels. The menus, the command palette and the Keyboard
         // Shortcuts window all read these, so one entry serves every surface.
         "Add Automation Breakpoint" => "Adicionar ponto de automação",
@@ -1193,6 +1262,7 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         "New Memory Location" => "Nova localização de memória",
         "New Session" => "Nova sessão",
         "New Tracks" => "Novas faixas",
+        "New Track" => "Nova faixa",
         "New Tracks…" => "Novas faixas…",
         "Nudge Clip Gain Down" => "Reduzir ganho do clipe por deslocamento",
         "Nudge Clip Gain Up" => "Aumentar ganho do clipe por deslocamento",
@@ -1326,8 +1396,8 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         "59.94 Drop" => "59,94 Drop",
         "A bounce is already running" => "Já há um bounce em execução",
         "Audio files" => "Arquivos de áudio",
-        "Audio input: {what} {then}" => "Entrada de áudio: {what} {then}",
-        "Audio output: {cause} {then}" => "Saída de áudio: {cause} {then}",
+        "Audio input: {what}. {then}" => "Entrada de áudio: {what}. {then}",
+        "Audio output: {cause}. {then}" => "Saída de áudio: {cause}. {then}",
         "Automation mode" => "Modo de automação",
         "Bit depth" => "Profundidade de bits",
         "Bounce cancelled" => "Bounce cancelado",
@@ -1355,6 +1425,12 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         "GRID" => "GRADE",
         "GROUPS" => "GRUPOS",
         "Hide" => "Ocultar",
+        "Hide Others" => "Ocultar outros",
+        "Hide SoundCraft" => "Ocultar SoundCraft",
+        "Quit SoundCraft" => "Sair do SoundCraft",
+        "Services" => "Serviços",
+        "Settings..." => "Configurações...",
+        "Show All" => "Mostrar tudo",
         "INSERTS A-E" => "INSERÇÕES A-E",
         "INSERTS F-J" => "INSERÇÕES F-J",
         "INSTRUMENT" => "INSTRUMENTO",
@@ -1379,7 +1455,7 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         "Number of Places" => "Número de casas",
         "On" => "Ativado",
         "PREAMP" => "PRÉ-AMP",
-        "Playback stopped: {cause} {then}" => "Reprodução interrompida: {cause} {then}",
+        "Playback stopped: {cause}. {then}" => "Reprodução interrompida: {cause}. {then}",
         "Preset name" => "Nome do preset",
         "Processes the selected clips and replaces them with rendered audio." => {
             "Processa os clipes selecionados e os substitui por áudio renderizado."
@@ -1389,8 +1465,10 @@ fn menu_translate(source: &str) -> Option<&'static str> {
             "Reconecte-o e use Reconectar dispositivo de áudio em Configurar › Mecanismo de reprodução."
         }
         "Recording from “{name}”: the default audio input did not open." => "Gravando de “{name}”: a entrada de áudio padrão não abriu.",
-        "Recording stopped: {cause} The take is kept up to there. {then}" => "Gravação interrompida: {cause} A gravação foi mantida até aqui. {then}",
-        "Recording stopped: {what} The take is kept up to there. {then}" => "Gravação interrompida: {what} A gravação foi mantida até aqui. {then}",
+        "Recording stopped: {cause}. The take is kept up to there. {then}" => {
+            "Gravação interrompida: {cause}. A gravação foi mantida até aqui. {then}"
+        }
+        "Recording stopped: {what}. The take is kept up to there. {then}" => "Gravação interrompida: {what}. A gravação foi mantida até aqui. {then}",
         "Remove configuration" => "Remover configuração",
         "Render Clip Gain" => "Renderizar ganho do clipe",
         "SENDS A-E" => "ENVIOS A-E",
@@ -1421,6 +1499,15 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         "Without a name, the clips keep their names." => "Sem nome, os clipes mantêm seus nomes.",
         "audio on" => "áudio ativado",
         "is unavailable" => "está indisponível",
+        "stopped providing audio at its configured rate" => "parou de fornecer áudio na taxa configurada",
+        "asked to be reopened" => "pediu para ser reaberto",
+        "SoundCraft reopened it." => "O SoundCraft o reabriu.",
+        "SoundCraft reopened the device. The input opens again when you record or monitor." => {
+            "O SoundCraft reabriu o dispositivo. A entrada abre novamente ao gravar ou monitorar."
+        }
+        "SoundCraft reopens it in a moment." => "O SoundCraft o reabrirá em instantes.",
+        "is available again" => "está disponível novamente",
+        "SoundCraft reopens it when it is back." => "O SoundCraft o reabrirá quando ele voltar.",
         "marker" => "marcador",
         "modified" => "modificado",
         "movie offline" => "filme indisponível",
@@ -1435,6 +1522,11 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         "silent clock" => "relógio silencioso",
         "stop recording before changing the audio device" => "pare a gravação antes de alterar o dispositivo de áudio",
         "stopped asking for audio" => "parou de solicitar áudio",
+        "“{name}” stopped asking for audio." => "“{name}” parou de solicitar áudio.",
+        "“{name}” stopped asking for audio again after Reconnect." => "“{name}” parou de solicitar áudio de novo depois de Reconectar.",
+        "Unplug the interface and plug it back in (or switch it off and on), then use Reconnect audio device in Setup › Playback Engine." => {
+            "Desconecte a interface e conecte-a de novo (ou desligue-a e ligue-a), depois use Reconectar dispositivo de áudio em Configurar › Mecanismo de reprodução."
+        }
         "the audio engine hit an internal error (see the log)" => "o mecanismo de áudio encontrou um erro interno (veja o registro)",
         "Equal Power" => "Potência igual",
         "Exponential" => "Exponencial",
@@ -1622,7 +1714,15 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         "invert" => "Inverter",
         "{sr} Hz{note}" => "{sr} Hz{note}",
         "Autosave failed: {e}" => "Falha ao salvar automaticamente: {e}",
-        "Bounced {} (peak {:.1} dBFS, {:.1} LUFS)" => "Bounce concluído: {} (pico {:.1} dBFS, {:.1} LUFS)",
+        "Bounced {} (peak {:.1} dBFS, {:.1} LUFS, true peak {:.1} dBTP)" => {
+            "Bounce concluído: {} (pico {:.1} dBFS, {:.1} LUFS, pico real {:.1} dBTP)"
+        }
+        "Cannot play: “{name}” is not running. Use Reconnect audio device in Setup › Playback Engine." => {
+            "Não foi possível reproduzir: “{name}” não está em execução. Use Reconectar dispositivo de áudio em Configurar › Mecanismo de reprodução."
+        }
+        "Cannot record: “{name}” is not running. Use Reconnect audio device in Setup › Playback Engine." => {
+            "Não foi possível gravar: “{name}” não está em execução. Use Reconectar dispositivo de áudio em Configurar › Mecanismo de reprodução."
+        }
         "Cannot record: {err}" => "Não foi possível gravar: {err}",
         "Cannot record: no MIDI input device is connected (Setup > Playback Engine lists them)" => {
             "Não foi possível gravar: nenhum dispositivo de entrada MIDI está conectado (Configuração > Mecanismo de reprodução mostra a lista)"
@@ -1632,6 +1732,9 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         }
         "MIDI input was dropped during the take: it is incomplete, and notes held at that point end there" => {
             "Parte da entrada MIDI foi perdida durante o take: ele está incompleto, e as notas que estavam pressionadas terminam nesse ponto"
+        }
+        "SysEx messages were dropped during the take (too large, broken, or not finished when recording stopped): it is incomplete" => {
+            "Mensagens SysEx foram descartadas durante o take (grandes demais, corrompidas ou não terminadas quando a gravação parou): ele está incompleto"
         }
         "The audio engine did not answer when the pass ended: the last MIDI notes played may be missing from the take" => {
             "O mecanismo de áudio não respondeu quando a passagem terminou: as últimas notas MIDI tocadas podem estar faltando no take"
@@ -1645,6 +1748,14 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         "All devices" => "Todos os dispositivos",
         "No MIDI input device found" => "Nenhum dispositivo de entrada MIDI encontrado",
         "{name} (not connected)" => "{name} (não conectado)",
+        "MIDI input {name} was disconnected. Notes held on it were released." => {
+            "A entrada MIDI {name} foi desconectada. As notas mantidas nela foram liberadas."
+        }
+        "MIDI inputs {names} were disconnected. Notes held on them were released." => {
+            "As entradas MIDI {names} foram desconectadas. As notas mantidas nelas foram liberadas."
+        }
+        "MIDI input {name} is connected again." => "A entrada MIDI {name} está conectada novamente.",
+        "MIDI inputs {names} are connected again." => "As entradas MIDI {names} estão conectadas novamente.",
         "Click to add a MIDI clip to {name} at the insertion point." => "Clique para adicionar um clipe MIDI a {name} no ponto de inserção.",
         "Could not open {path}: {e}" => "Não foi possível abrir {path}: {e}",
         "Couldn't recover “{name}”: {e}" => "Não foi possível recuperar “{name}”: {e}",
@@ -1858,11 +1969,13 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         "Enable GPU Processing" => "Ativar o processamento por GPU",
         "Enable Session File Auto Backup" => "Ativar o backup automático do arquivo da sessão",
         "Enable Track Notes Dialog" => "Ativar o diálogo de notas da pista",
+        "Czech" => "Tcheco",
         "English" => "Inglês",
         "Portuguese (Brazil)" => "Português (Brasil)",
         "French" => "Francês",
         "Spanish" => "Espanhol",
         "Simplified Chinese" => "Chinês simplificado",
+        "German" => "Alemão",
         "Finnish" => "Finlandês",
         "key:Space" => "Espaço",
         "key:Up" => "Cima",
@@ -2161,8 +2274,10 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         "Send {which} to {name}: {db} dB\nClick for the send fader · drag vertically to adjust · {fine_drag} or Shift-drag for fine control · Alt-click for 0 dB · {mute_key}-click to mute · right-click for options" => {
             "Envio {which} para {name}: {db} dB\nClique para abrir o fader do envio · arraste na vertical para ajustar · {fine_drag} ou Shift-arraste para controle fino · Alt-clique para 0 dB · clique com {mute_key} para silenciar · clique com o botão direito para opções"
         }
-        "1 {what}" => "1 {what}",
-        "{n} {what}s" => "{n} {what}s",
+        "1 clip" => "1 clipe",
+        "{n} clips" => "{n} clipes",
+        "1 file" => "1 arquivo",
+        "{n} files" => "{n} arquivos",
         "the clip \"{name}\"" => "o clipe \"{name}\"",
         "the file \"{name}\"" => "o arquivo \"{name}\"",
         "{clips} and {files}" => "{clips} e {files}",
@@ -2214,6 +2329,9 @@ error_templates! {
     "MIDI file: more than {n} tracks" => "arquivo MIDI: mais de {n} pistas",
     "MIDI track {n}: longer than 24 hours" => "pista MIDI {n}: mais longa que 24 horas",
     "none of the requested tracks hold MIDI" => "nenhuma das pistas pedidas contém MIDI",
+    "MIDI is not available: {why}" => "MIDI não está disponível: {why}",
+    "the system's MIDI service failed" => "o serviço MIDI do sistema falhou",
+    "MIDI devices are not supported on this system yet" => "dispositivos MIDI ainda não são suportados neste sistema",
     "Clips/Markers is available only for Grid" => "Clipes/Marcadores só está disponível para Grade",
     "Grid mode always snaps" => "o modo Grade sempre alinha",
     "Shuffle is locked" => "o Shuffle está bloqueado",
@@ -2281,7 +2399,7 @@ error_templates! {
     "`{k}` must be a whole number from 0 to {max}" => "`{k}` deve ser um número inteiro de 0 a {max}",
     "`{k}` must be text" => "`{k}` deve ser texto",
     "`{name}` is a hosted plugin; AudioSuite runs built-in plugins only (engine.plugins)" => "`{name}` é um plugin hospedado; o AudioSuite só executa plugins internos (engine.plugins)",
-    "`{path}` has no track named `{n}`" => "`{path}` não tem uma pista chamada `{n}`",
+    "`{path}` has no track named `{name}`" => "`{path}` não tem uma pista chamada `{name}`",
     "`{plugin}` has no parameter `{k}`" => "`{plugin}` não tem o parâmetro `{k}`",
     "`{plugin}` is not an instrument" => "`{plugin}` não é um instrumento",
     "`{name}` has more than a day of clips to scan" => "`{name}` tem mais de um dia de clipes para analisar",

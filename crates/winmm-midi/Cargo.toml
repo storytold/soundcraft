@@ -1,0 +1,28 @@
+[package]
+name = "soundcraft-winmm-midi"
+description = "SoundCraft MIDI input on Windows (WinMM): opens input ports and closes them without leaving a handle open or freeing what its callback still uses"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+# The WinMM MIDI input calls. windows-sys 0.61 is already in the tree (soundcraft-clap-host).
+# Elsewhere the crate is only its close decisions, for their tests.
+[target.'cfg(windows)'.dependencies]
+log.workspace = true
+windows-sys = { version = "0.61", features = ["Win32_Media_Audio", "Win32_Media_Multimedia"] }
+
+# An isolated unsafe crate like soundcraft-clap-host: it opts out of the workspace
+# `unsafe_code = "forbid"` for itself only. It denies unsafe everywhere and allows it solely on the
+# Windows FFI module (`src/ffi.rs`). The rest mirrors `[workspace.lints]`.
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+cognitive_complexity = "deny"
+wildcard_imports = "deny"
+dbg_macro = "warn"
+todo = "warn"
+too_many_arguments = "deny"
+type_complexity = "allow"

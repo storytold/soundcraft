@@ -1,6 +1,6 @@
 //! Escape closes the topmost floating tool window, one per press, unless a menu, a text field, a drag, a dialog,
-//! Preferences or Search takes it. Every such window calls [`window`] after its `show`: one that doesn't would let
-//! Escape close a window behind it.
+//! Preferences, Search or the notice of a crash takes it. Every such window calls [`window`] after its `show`: one
+//! that doesn't would let Escape close a window behind it.
 
 use crate::SoundApp;
 use egui::{Context, Id, InnerResponse, LayerId};
@@ -8,8 +8,8 @@ use egui::{Context, Id, InnerResponse, LayerId};
 /// What the floating windows' pass keeps in the context between passes.
 #[derive(Clone, Default)]
 struct State {
-    /// A menu or a text field held the keyboard at the end of the last pass. egui closes them on Escape before the
-    /// windows draw, so this pass can no longer see that the Escape was theirs.
+    /// A menu (the Input Quantize menu too) or a text field held the keyboard at the end of the last pass. They close
+    /// on Escape before the windows draw, so this pass can no longer see that the Escape was theirs.
     busy: bool,
     /// The same for a drag, which egui ends on Escape.
     dragging: bool,
@@ -31,7 +31,9 @@ pub(crate) fn begin(app: &SoundApp, ctx: &Context) {
     // On a slow frame the key can come up and go down again in one pass: that press is its own.
     let pressed_anew = |e: &egui::Event| matches!(e, egui::Event::Key { key: egui::Key::Escape, pressed: true, repeat: false, .. });
     let repeat = last.held && !ctx.input(|i| i.raw.events.iter().any(pressed_anew));
-    let taken = last.busy || last.dragging || repeat || ctx.dragged_id().is_some() || crate::framework::overlay_open(app, ctx);
+    // The notice of a crash closes on Escape too, and is drawn after these windows.
+    let on_top = !app.plugin_crash_notices.is_empty() || crate::framework::overlay_open(app, ctx);
+    let taken = last.busy || last.dragging || repeat || ctx.dragged_id().is_some() || on_top;
     let target = if !taken && crate::framework::escape_pressed(ctx) { topmost(ctx, &last.layers) } else { None };
     ctx.data_mut(|d| d.insert_temp(state_id(), State { target, ..State::default() }));
 }
@@ -52,7 +54,7 @@ pub(crate) fn window<R>(ctx: &Context, shown: &Option<InnerResponse<R>>, open: &
 
 /// End of the pass: whether a menu, a text field or a drag takes the next Escape, and whether Escape is still down.
 pub(crate) fn end(ctx: &Context) {
-    let busy = egui::Popup::is_any_open(ctx) || ctx.text_edit_focused();
+    let busy = egui::Popup::is_any_open(ctx) || ctx.text_edit_focused() || crate::input_quantize::menu_open(ctx);
     let dragging = ctx.dragged_id().is_some();
     let held = ctx.input(|i| i.key_down(egui::Key::Escape));
     ctx.data_mut(|d| {

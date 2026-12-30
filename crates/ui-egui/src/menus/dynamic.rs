@@ -99,6 +99,8 @@ pub fn submenus(app: &mut SoundApp) -> [Contents; 2] {
 /// no longer has selected, or to a MIDI track that has since been left with its instrument only in an insert, and
 /// the status line says so.
 pub fn run(app: &mut SoundApp, action: &Action) {
+    // As in [`super::invoke_menu`].
+    let _no_wait = soundcraft_mix::TryWaiting::set(false);
     if app.ui.show_preferences {
         return;
     }
@@ -139,8 +141,8 @@ pub fn run(app: &mut SoundApp, action: &Action) {
 /// Which plugin scans the native menu bar started and that have not finished yet.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct MenuScans {
-    clap: bool,
-    vst3: bool,
+    pub(crate) clap: bool,
+    pub(crate) vst3: bool,
 }
 
 /// Once per frame: forgets a scan once it stops running (its list cached, or none if it failed,
@@ -402,6 +404,7 @@ mod tests {
         assert!(enabled);
         assert!(matches!(entries.as_slice(), [Entry::Item { enabled: false, action: None, .. }]), "only a disabled note");
         app.ui.recent_sessions = vec!["/nowhere/Song.scraft".into()];
+        app.finish_recent_check();
         let [Contents { entries, .. }, _] = submenus(&mut app);
         assert!(
             entries
@@ -421,6 +424,7 @@ mod tests {
         let _ = std::fs::remove_file(&path);
         app.ui.recent_sessions = vec![path.to_string_lossy().into_owned()];
         let enabled = |app: &mut SoundApp| {
+            app.finish_recent_check();
             let [Contents { entries, .. }, _] = submenus(app);
             entries.iter().any(|e| matches!(e, Entry::Item { action: Some(Action::OpenRecent(_)), enabled: true, .. }))
         };
@@ -461,7 +465,7 @@ mod tests {
         run(&mut app, &action);
         assert!(app.engine.transport.recording, "the take goes on");
         assert!(app.dialogs.open.is_none(), "no save question");
-        assert!(app.ui.status.contains("stop recording first"), "{}", app.ui.status);
+        assert_eq!(app.ui.status, "Stop recording first");
         app.engine.transport.recording = false;
         assert!(entry(&mut app).1);
         run(&mut app, &action);
@@ -522,7 +526,7 @@ mod tests {
         app.run("edit.select", json!({"tracks": [first]})).unwrap();
         let [_, Contents { entries, .. }] = submenus(&mut app);
         let sampler = picks(&entries).into_iter().find(|p| p.0 == "Sampler").map(|p| p.2.clone()).unwrap();
-        app.run("session.new", json!({})).unwrap();
+        app.run("session.new", json!({"replace": true})).unwrap();
         let second = app.run("track.new", json!({"kind": "instrument"})).unwrap()["tracks"][0].as_u64().unwrap();
         assert_eq!(second, first, "the new session reuses the id, so only the session tells them apart");
         app.run("edit.select", json!({"tracks": [second]})).unwrap();

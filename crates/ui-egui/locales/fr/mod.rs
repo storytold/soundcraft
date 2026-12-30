@@ -310,6 +310,14 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Delay (ticks)" => "Retard (ticks)",
         "Delay Compensation" => "Compensation du délai",
         "Delay compensation" => "Compensation du délai",
+        "Memory: SoundCraft {}; session audio in memory {:.1} MB; disk read-ahead {:.1} MB" => {
+            "Mémoire : SoundCraft {} ; audio de la session en mémoire {:.1} Mo ; lecture anticipée du disque {:.1} Mo"
+        }
+        "{:.0} MB" => "{:.0} Mo",
+        "Disk: {} files played from disk; {} samples read late, {} reads failed" => {
+            "Disque : {} fichiers lus depuis le disque ; {} échantillons lus en retard, {} lectures échouées"
+        }
+        "not reported" => "non indiqué",
         "Delete" => "Supprimer",
         "Delete Group" => "Supprimer le groupe",
         "Delete Memory Location" => "Supprimer l'emplacement mémoire",
@@ -384,6 +392,7 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "end bpm " => "bpm fin ",
         "End to Fill Selection" => "Fin pour remplir la sélection",
         "End to Insertion" => "Fin au point d'insertion",
+        "Czech" => "Tchèque",
         "English" => "Anglais",
         "EQ" => "EQ",
         "EQ 1-Band" => "EQ 1-Band",
@@ -489,6 +498,12 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Hide All Floating Windows" => "Masquer toutes les fenêtres flottantes",
         "Hide automation" => "Masquer l'automation",
         "Hide Track" => "Masquer la piste",
+        "Hide Others" => "Masquer les autres",
+        "Hide SoundCraft" => "Masquer SoundCraft",
+        "Quit SoundCraft" => "Quitter SoundCraft",
+        "Services" => "Services",
+        "Settings..." => "Réglages...",
+        "Show All" => "Tout afficher",
         "High Freq" => "Fréq aiguës",
         "High Gain" => "Gain aiguës",
         "Highest Key" => "Note la plus haute",
@@ -1073,6 +1088,7 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Select All" => "Tout sélectionner",
         "Select an audio clip." => "Sélectionnez un clip audio.",
         "Select an instrument track" => "Sélectionnez une piste d'instrument",
+        "Make the track active to use its instrument" => "Activez la piste pour utiliser son instrument",
         "Select Playlist" => "Sélectionner la playlist",
         "Select Tracks in Group" => "Sélectionner les pistes du groupe",
         "Select/Split Notes..." => "Sélectionner/scinder des notes...",
@@ -1191,6 +1207,7 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Space Clips…" => "Espacer les clips…",
         "Spanish" => "Espagnol",
         "Simplified Chinese" => "Chinois simplifié",
+        "German" => "Allemand",
         "Finnish" => "Finnois",
         "Speed Ramp" => "Speed Ramp",
         "Splice" => "Splice",
@@ -1255,8 +1272,8 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
             "Le disque est trop lent : cette prise a déjà perdu {lost} ms d'entrée."
         }
         "the file \"{name}\"" => "le fichier « {name} »",
-        "The mix runs in 512-sample blocks; the buffer size sets the device's own latency." => {
-            "Le mixage fonctionne par blocs de 512 échantillons ; la taille du tampon fixe la latence propre du périphérique."
+        "Mix blocks follow the device callback at the session sample rate, up to 512 samples. Larger callbacks are handled in multiple blocks." => {
+            "Les blocs de mixage suivent l'appel du périphérique à la fréquence d'échantillonnage de la session, jusqu'à 512 échantillons. Les appels plus grands sont traités en plusieurs blocs."
         }
         "Theme" => "Thème",
         "Thin" => "Alléger",
