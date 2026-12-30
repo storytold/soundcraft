@@ -730,7 +730,7 @@ impl Tokens {
 
     /// The active palette, resolved from SoundCraft's craft-theme definition with the user's custom look on top.
     pub fn current() -> Tokens {
-        active().resolved[usize::from(is_light())]
+        OWN.get().unwrap_or_else(|| active().resolved[usize::from(is_light())])
     }
 
     /// Fill of the edit-mode key while `mode` is the active one.
@@ -939,7 +939,42 @@ fn selected_lane(lane: Color32, text: Color32, mode: Mode) -> Color32 {
 
 /// Whether the Light palette is the active one.
 pub fn is_light() -> bool {
-    LIGHT_THEME.load(Ordering::Relaxed)
+    LIGHT_THEME.load(Ordering::Relaxed) && !IN_DARK.get()
+}
+
+thread_local! {
+    /// Set while a dark display draws itself in a light window.
+    static IN_DARK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The colours of a window that has its own, while it draws itself.
+    static OWN: std::cell::Cell<Option<Tokens>> = const { std::cell::Cell::new(None) };
+}
+
+/// Runs `draw` with `t` in place of the theme's colours, in `ui`'s own controls too.
+pub(crate) fn in_colors<R>(ui: &mut egui::Ui, t: Tokens, draw: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    struct Before(Option<Tokens>);
+    impl Drop for Before {
+        fn drop(&mut self) {
+            OWN.set(self.0);
+        }
+    }
+    let own = visuals(&t, is_light());
+    let v = ui.visuals_mut();
+    (v.widgets, v.extreme_bg_color, v.window_fill, v.panel_fill) = (own.widgets, own.extreme_bg_color, own.window_fill, own.panel_fill);
+    let _before = Before(OWN.replace(Some(t)));
+    draw(ui)
+}
+
+/// Runs `draw` with SoundCraft's own Dark palette whatever the theme.
+pub(crate) fn in_dark<R>(draw: impl FnOnce() -> R) -> R {
+    struct Before(bool, Option<Tokens>);
+    impl Drop for Before {
+        fn drop(&mut self) {
+            IN_DARK.set(self.0);
+            OWN.set(self.1);
+        }
+    }
+    let _before = Before(IN_DARK.replace(true), OWN.replace(Some(builtin_tokens(Mode::Dark))));
+    draw()
 }
 
 /// The OS theme Follow System uses: the one `reported` for the coming pass, or with none reported (Linux) the

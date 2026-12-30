@@ -3148,6 +3148,62 @@ fn a_state_given_on_purpose_replaces_the_live_instance_even_when_it_held_those_b
     assert_eq!(side.capture_states(), vec![(t, 0, a)], "the next read stores the copy's state, not B");
 }
 
+/// A plugin that was still being tried in a helper process when the session was sent is made the next time it is.
+#[test]
+fn a_plugin_that_was_being_tried_is_made_the_next_time() {
+    use soundcraft_model::{ChannelFormat, Insert, TrackKind};
+    clap_fixture::fixture_dir();
+    let mut side = Side::new(48_000.0, channel().1);
+    let mut s = soundcraft_model::Session::default();
+    let t = s.add_track(TrackKind::Audio, ChannelFormat::Stereo, None);
+    s.track_mut(t).unwrap().mixer.inserts[0] = Some(Insert::new("clap:org.soundcraft.test.gain"));
+    // As the player leaves the slot when the plugin isn't there yet.
+    side.shadow.insert((t, 0), ("clap:org.soundcraft.test.gain".into(), 2, false));
+    side.waiting.insert((t, 0));
+    let gens = StateGenerations::new();
+    assert_eq!(side.generation((t, 0)), None);
+    assert_eq!(side.prepare(&s, &gens).len(), 1, "made though nothing in the session changed");
+    assert!(side.generation((t, 0)).is_some());
+    assert!(side.prepare(&s, &gens).is_empty(), "and then kept");
+}
+
+/// Opening a session full of plugins makes one of them per turn of the window's thread. What the user puts in or
+/// changes meanwhile isn't put off.
+#[test]
+fn a_session_full_of_plugins_is_loaded_one_plugin_per_turn() {
+    use soundcraft_model::{ChannelFormat, Insert, TrackKind};
+    clap_fixture::fixture_dir();
+    let mut side = Side::new(48_000.0, channel().1);
+    (side.by_turns, side.replaced) = (true, true);
+    let mut s = soundcraft_model::Session::default();
+    let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+    for slot in 0..3 {
+        s.track_mut(t).unwrap().mixer.inserts[slot] = Some(Insert::new("clap:org.soundcraft.test.gain"));
+    }
+    let gens = StateGenerations::new();
+    let mut made = Vec::new();
+    for _ in 0..3 {
+        soundcraft_dsp::load_turn::begin();
+        made.push(side.prepare(&s, &gens).len());
+        assert!(side.prepare(&s, &gens).is_empty(), "not another one in the same turn");
+    }
+    assert_eq!((made, side.waiting.len()), (vec![1, 1, 1], 0));
+    for slot in 3..5 {
+        s.track_mut(t).unwrap().mixer.inserts[slot] = Some(Insert::new("clap:org.soundcraft.test.gain"));
+    }
+    soundcraft_dsp::load_turn::begin();
+    assert_eq!(side.prepare(&s, &gens).len(), 2, "new ones are made at once");
+    s.track_mut(t).unwrap().format = ChannelFormat::Stereo;
+    soundcraft_dsp::load_turn::begin();
+    assert_eq!(side.prepare(&s, &gens).len(), 5, "live ones are replaced at once");
+    // Another session with the same plugins in the same slots.
+    side.replaced = true;
+    let gens = (0..5).map(|slot| ((t, slot), 1)).collect();
+    soundcraft_dsp::load_turn::begin();
+    assert_eq!(side.prepare(&s, &gens).len(), 1);
+    assert_eq!(side.waiting.len(), 4);
+}
+
 /// A slot given a new state whose new instance can't be made: the audio thread, which still runs
 /// an instance of the same plugin there, is told to stop playing it.
 #[test]
@@ -4393,13 +4449,19 @@ fn a_midi_keyboard_plays_and_records_through_a_record_enabled_instrument() {
     tx.send(Cmd::Play { id: 0, from: 48_000, end: None, looped: None }).unwrap();
     let mut out = vec![0.0f32; 2048];
     st.fill(&mut out, 2);
+    // The callback takes each in a microsecond after it arrived.
+    feed.set_clock(2);
     feed.receive(0, &[0x90, 64, 90]);
+    feed.set_clock(3);
     st.fill(&mut out, 2);
+    feed.set_clock(4);
     feed.receive(0, &[0x80, 64, 0]);
+    feed.set_clock(5);
     st.fill(&mut out, 2);
     st.fill(&mut out, 2);
     feed.take_recorded(&mut rec);
     assert_eq!(rec.iter().map(|e| (e.status, e.data1)).collect::<Vec<_>>(), [(0x90, 64), (0x80, 64)]);
+    assert_eq!((rec[0].arrived, rec[1].arrived), (2, 4), "when each arrived, not when it was written down");
     // One callback is 1024 frames; each event arrived as its callback started, when the player
     // had heard the frame before it.
     assert_eq!((rec[0].at, rec[1].at), (48_000 + 1023, 48_000 + 2047));
@@ -7792,6 +7854,7 @@ fn opened_output(closed: &Arc<AtomicBool>) -> (Tried, Receiver<Cmd>, Sender<Vec<
         fault: Arc::default(),
         load: Arc::default(),
         name: "Slow Interface".into(),
+        audio_system: None,
         id: "slow".into(),
         extras: Default::default(),
         config: cpal::StreamConfig { channels: 2, sample_rate: 48_000, buffer_size: cpal::BufferSize::Default },

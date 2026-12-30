@@ -828,12 +828,12 @@ fn a_disc_at_the_edge_of_the_graph_takes_no_click_from_a_button_above_it() {
     let above = |r: &Rect| plot.x_range().contains(r.center().x) && r.bottom() <= plot.top();
     let button = h.query_all_by_label("Bypass").map(|button| button.rect()).rfind(above).unwrap();
     // The band whose disc is among the widest, at the top of the graph and right under the button.
-    let inner = node(&h, "LMF").width() / 2.0;
+    let inner = node(&h, "HMF").width() / 2.0;
     let share = (button.center().x - plot.left() - inner) / (plot.width() - 2.0 * inner);
-    let set = json!({"low_mid_freq": 20.0 * 1000f32.powf(share), "low_mid_gain": 24.0});
+    let set = json!({"high_mid_freq": 20.0 * 1000f32.powf(share), "high_mid_gain": 24.0});
     h.state_mut().engine.execute("mix.insert_params", &json!({"track": track.0, "slot": SLOT, "params": set})).unwrap();
     h.run_steps(3);
-    assert!((node(&h, "LMF").center().x - button.center().x).abs() < 2.0);
+    assert!((node(&h, "HMF").center().x - button.center().x).abs() < 2.0);
     let bypassed = |h: &Harness<'_, SoundApp>| h.state().engine.session().track(track).unwrap().mixer.inserts[SLOT].as_ref().unwrap().bypass;
     let edge = egui::pos2(button.center().x, button.bottom() - 0.5);
     move_to(&mut h, edge);

@@ -52,24 +52,26 @@ pub(crate) use import::{MAX_IMPORT_SAMPLES, Placed, at_rate, new_track_format, p
 pub use import::{decode_into, decode_link};
 pub use midi::{export_midi, import_midi_bytes};
 pub use midi_take::{
-    MAX_MIDI_TAKE_EVENTS, MAX_RETRO_EVENTS, MidiPass, MidiRecordInput, MidiTake, MidiTakeBuilder, MidiTakeData, MidiTakeEvent, add_midi_recording,
-    add_midi_recording_from, add_midi_take, add_retro_recording, midi_inputs_of, midi_record_inputs, records_midi,
+    MAX_MIDI_TAKE_EVENTS, MAX_RETRO_EVENTS, MidiPass, MidiRecordInput, MidiTake, MidiTakeBuilder, MidiTakeData, MidiTakeEvent, MidiTakePart,
+    add_midi_recording, add_midi_recording_from, add_midi_recording_parts, add_midi_take, add_retro_recording, midi_inputs_of, midi_record_inputs,
+    records_midi,
 };
 pub use open::{LoadedSession, OpenProgress, OpenRequest};
 #[cfg(test)]
 pub(crate) use record::{FAIL_TAKE_READ_OF, FAIL_TAKE_READS, REFUSE_PUBLICATION};
 pub use record::{
-    PlacedRecording, Recording, Take, TakePlan, add_loop_playlists, add_recording, delete_takes, finish_recording, finish_recording_keeping,
-    live_span, place_recording, record_folder, refused_takes, take_file_samples, take_header, take_inputs, take_into, take_part,
+    PlacedRecording, Recording, Take, TakePlan, add_loop_playlists, add_recording, delete_takes, finish_recording, finish_recording_cut_off,
+    finish_recording_keeping, live_span, place_recording, record_folder, refused_takes, take_file_samples, take_header, take_inputs, take_into,
+    take_part,
 };
 pub(crate) use record::{deleted_from_connected_folder, place_recording_reporting, take_file};
 pub use render::{
-    FailedPlugin, MissingAudio, NAMED_MISSING_AUDIO, commit_track, consolidate, fit_name, merge_to_stereo, name_part, refuse_longer,
+    FailedPlugin, MissingAudio, MissingPlugin, NAMED_MISSING_AUDIO, commit_track, consolidate, fit_name, merge_to_stereo, name_part, refuse_longer,
     render_clip_gain, render_limit, sanitize_name,
 };
 pub(crate) use render::{
-    add_rendered, begin_rendered, end_rendered, missing_audio, note_failed_plugins, refuse_missing_clip, render_track_checked, report_failed_plugins,
-    report_missing_audio, with_ending,
+    add_rendered, begin_rendered, end_rendered, missing_audio, note_failed_plugins, note_missing_plugins, refuse_missing_clip, render_track_checked,
+    report_failed_plugins, report_missing_audio, report_missing_plugins, with_ending,
 };
 #[cfg(test)]
 pub(crate) use session::StreamThreshold;
@@ -1038,6 +1040,8 @@ pub struct Bounced {
     pub loudness: Option<LoudnessOutcome>,
     /// The plugins missing from part of it.
     pub failed_plugins: Vec<FailedPlugin>,
+    /// The plugins that could not be loaded: the file is without them.
+    pub missing_plugins: Vec<MissingPlugin>,
     /// The audio it was rendered without, because the file is missing.
     pub missing_audio: Vec<MissingAudio>,
 }
@@ -1182,6 +1186,11 @@ impl Bounce {
 
     pub fn range(&self) -> Range {
         self.range
+    }
+
+    /// The session as it was when the bounce started.
+    pub fn session(&self) -> &Session {
+        &self.session
     }
 
     /// How far along the bounce is, from 0 to 1.
@@ -1428,6 +1437,8 @@ impl Bounce {
     }
 
     fn finish(&mut self, live: Option<&Engine>) -> Result<Option<Bounced>> {
+        let mut missing_plugins = Vec::new();
+        note_missing_plugins(&mut missing_plugins, &self.session, &self.render.missing_plugins(&self.session));
         // The second pass measures what was written: check it before calling the target reached.
         self.meter.flush_true_peak();
         let (lufs, true_peak) = (self.meter.integrated_lufs(), self.meter.true_peak_db());
@@ -1451,6 +1462,7 @@ impl Bounce {
             gain_db: self.gain_db,
             loudness: self.outcome,
             failed_plugins: std::mem::take(&mut self.failed_plugins),
+            missing_plugins,
             missing_audio: std::mem::take(&mut self.missing_audio),
         };
         let Some(enc) = self.enc.take() else { return Ok(Some(done)) };
@@ -1903,6 +1915,7 @@ mod bounce_publication_tests {
                 gain_db: 0.0,
                 loudness: None,
                 failed_plugins: Vec::new(),
+                missing_plugins: Vec::new(),
                 missing_audio: Vec::new(),
             })
         }));
@@ -2124,7 +2137,7 @@ fn may_send_while_muted(s: &Session, t: &soundcraft_model::Track, start: Samples
 
 /// Whether the main mix of `s`, in time with `alignment`, plays anything at all over `r`. Renders it up to the first
 /// sound. A part that can't be read plays as silence, so silence with a failed read is an error, which names `stem`.
-/// Silence for want of a missing file or of a plugin that dropped out is noted in `out`, as there is no stem to name
+/// Silence for want of a missing file or of a plugin that could not be loaded or dropped out is noted in `out`, as there is no stem to name
 /// them with.
 fn plays_sound(s: &Session, r: Range, alignment: soundcraft_mix::Alignment, stem: &str, out: &mut Stems) -> Result<bool> {
     let before = soundcraft_mix::read_failures_by_source(s);
@@ -2139,6 +2152,7 @@ fn plays_sound(s: &Session, r: Range, alignment: soundcraft_mix::Alignment, stem
         return Err(EngineError::Io(format!("{stem}: a streamed source could not be read")));
     }
     note_failed_plugins(&mut out.failed_plugins, s, &render.failed_plugins(s));
+    note_missing_plugins(&mut out.missing_plugins, s, &render.missing_plugins(s));
     out.note_missing_audio(missing_audio(s, &render.tracks_heard(s), r));
     Ok(false)
 }
@@ -2209,6 +2223,8 @@ pub struct Stems {
     pub failed_plugins: Vec<FailedPlugin>,
     /// The audio a stem was rendered without, because the file is missing.
     pub missing_audio: Vec<MissingAudio>,
+    /// The plugins that could not be loaded: a stem is without them.
+    pub missing_plugins: Vec<MissingPlugin>,
 }
 
 impl Stems {
@@ -2358,6 +2374,11 @@ impl StemBounce {
                 }
             }
         }
+        for m in done.missing_plugins {
+            if !self.out.missing_plugins.contains(&m) {
+                self.out.missing_plugins.push(m);
+            }
+        }
         self.out.note_missing_audio(done.missing_audio);
         self.out.files.push(path.to_string_lossy().into_owned());
         self.written.push(path);
@@ -2373,6 +2394,7 @@ impl StemBounce {
         let mut reply = serde_json::json!({"files": self.out.files});
         report_missing_audio(&mut reply, &self.out.missing_audio);
         report_failed_plugins(&mut reply, &self.out.failed_plugins);
+        report_missing_plugins(&mut reply, &self.out.missing_plugins);
         reply
     }
 }
