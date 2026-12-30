@@ -1076,6 +1076,18 @@ fn a_single_client_port_is_shared_and_send_errors_trigger_reconnect() {
     let now = Instant::now();
     let view = View::default();
     view.lock().unwrap().push(block(now, 0., 0., Duration::ZERO));
+    // The callback goes on at the start of the song: a block that ran out keeps the clock quiet.
+    let playing = view.clone();
+    let next = |got: &Receiver<Vec<u8>>| {
+        let deadline = Instant::now() + Duration::from_secs(4);
+        loop {
+            playing.lock().unwrap().push(block(Instant::now(), 0., 0., Duration::ZERO));
+            match got.recv_timeout(Duration::from_millis(20)) {
+                Ok(message) => return message,
+                Err(e) => assert!(Instant::now() < deadline, "{e}"),
+            }
+        }
+    };
     let (tx, rx) = channel();
     let (evt, got) = channel();
     let attempts = Arc::new(AtomicUsize::new(0));
@@ -1100,12 +1112,12 @@ fn a_single_client_port_is_shared_and_send_errors_trigger_reconnect() {
     assert!(!stats.connected().contains("DIN"));
     let mut bytes = Vec::new();
     while !bytes.contains(&vec![CLOCK]) {
-        bytes.push(got.recv_timeout(Duration::from_secs(4)).unwrap());
+        bytes.push(next(&got));
     }
     assert!(stats.connected().contains("DIN"));
     tx.send(Update::Encoder(Some(("DIN".into(), 0)), true, Box::new(Quarter))).unwrap();
     while !bytes.contains(&vec![0xf1, 0]) {
-        bytes.push(got.recv_timeout(Duration::from_secs(4)).unwrap());
+        bytes.push(next(&got));
     }
     assert!(bytes.contains(&vec![START]) && bytes.contains(&vec![CLOCK]));
     assert_eq!(attempts.load(Relaxed), 2, "one failed connection and one shared replacement");
@@ -1686,7 +1698,8 @@ fn a_failed_stop_on_route_removal_reports_and_reconnects() {
         }
     }
     let view = View::default();
-    view.lock().unwrap().push(block(Instant::now(), 0., 480., Duration::ZERO));
+    // Audio past the second the reconnect takes: a block that ran out keeps the clock quiet.
+    view.lock().unwrap().push(block(Instant::now(), 0., 480_000., Duration::ZERO));
     let (tx, rx) = channel();
     let (sent, wire) = channel();
     let snapshot = Output::default();
