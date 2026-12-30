@@ -167,7 +167,9 @@ fn event_sample(s: &Session, clip: &Clip, tick: i64) -> Samples {
 /// notes played live on the same instrument, on its first channel. Instruments end notes by
 /// pitch, so a clip note-off there is not sent while a live key holds that pitch: the key's own
 /// release ends it. A note-off held back that way is told to `live`: when the key goes up earlier
-/// in the same block, the note still lasts until the clip's note-off.
+/// in the same block, the note still lasts until the clip's note-off. `live` is also told where in
+/// the block the clips strike and end pitches on that channel, so a key that goes up before a clip
+/// strikes its pitch still ends its own note.
 // The block, the instrument, its held and live notes, and whether this block chases: one call per
 // block from `render_instrument`, so a struct would only repack these.
 #[allow(clippy::too_many_arguments)]
@@ -222,30 +224,24 @@ pub(crate) fn schedule_notes(
                     if pass == 2 && ((on >= pos && on < end) || (chase && on < pos && off > pos)) {
                         let at = frame(on);
                         inst.plugin.note_on_channel(at, channel, pitch, velocity);
+                        if held_channel == 0 {
+                            live.clip_note(pitch, at, true);
+                        }
                         if instant {
-                            if held_channel == 0 && live.holds(pitch) {
-                                live.clip_off_held_back(pitch, at);
-                            } else {
-                                inst.plugin.note_off_channel(at, channel, pitch);
-                            }
+                            end_clip_note(inst, live, held_channel, channel, pitch, at);
                         }
                         update_clip_held(&mut latest, held, held_channel, pitch, at, !instant);
                     }
                     if pass == 0 && off_here && !instant {
                         let at = frame(off);
-                        if held_channel == 0 && live.holds(pitch) {
-                            live.clip_off_held_back(pitch, at);
-                        } else {
-                            inst.plugin.note_off_channel(at, channel, pitch);
-                        }
+                        end_clip_note(inst, live, held_channel, channel, pitch, at);
                         update_clip_held(&mut latest, held, held_channel, pitch, at, false);
                     }
                 }
                 ClipEvent::Ctrl { at, tick, message } => {
                     // A pedal down on the tick where such a note ends comes after the note's
                     // note-off (pass 3), not before its note-on: the pedal must not sustain it.
-                    let pedal_down = message[0] & 0xF0 == 0xB0 && message[1] == 64 && message[2] >= 64;
-                    if (pass == 3) == (pedal_down && ends_instant_note(s, t, tick, multichannel.then_some(channel))) {
+                    if (pass == 3) == follows_instant_note(s, t, message, tick, multichannel.then_some(channel)) {
                         inst.plugin.midi(frame(at), on_channel(message, channel));
                     }
                 }
@@ -253,7 +249,22 @@ pub(crate) fn schedule_notes(
         });
         if pass == 0 {
             release_lost(inst, held, live, before, covered);
+            let ([before, ..], [covered, ..]) = (before, covered);
+            live.set_clip_start(pitches(before & covered));
         }
+    }
+}
+
+/// End a clip's note at sample `at` of the block. On the first channel (`held_channel` 0) a pitch a
+/// live key holds is left to that key, and `live` is told either way.
+fn end_clip_note(inst: &mut PluginSlot, live: &mut LiveNotes, held_channel: usize, channel: u8, pitch: u8, at: usize) {
+    if held_channel == 0 && live.holds(pitch) {
+        live.clip_off_held_back(pitch, at);
+        return;
+    }
+    inst.plugin.note_off_channel(at, channel, pitch);
+    if held_channel == 0 {
+        live.clip_note(pitch, at, false);
     }
 }
 
@@ -297,7 +308,12 @@ pub(crate) fn release_moved(s: &Session, t: &Track, pos: Samples, inst: &mut Plu
 /// Tell `live` which pitches the clips hold on the channel it plays.
 pub(crate) fn tell_clip_notes(held: &[u128; 16], live: &mut LiveNotes) {
     let [first, ..] = *held;
-    live.set_clip_notes((0..128u8).filter(|note| first & (1u128 << note) != 0));
+    live.set_clip_notes(pitches(first));
+}
+
+/// The pitches of a bit per pitch.
+fn pitches(bits: u128) -> impl Iterator<Item = u8> {
+    (0..128u8).filter(move |note| bits & (1u128 << note) != 0)
 }
 
 fn update_clip_held(latest: &mut [[usize; 128]; 16], held: &mut [u128; 16], channel: usize, pitch: u8, offset: usize, sounding: bool) {
@@ -310,9 +326,17 @@ fn update_clip_held(latest: &mut [[usize; 128]; 16], held: &mut [u128; 16], chan
     }
 }
 
+/// Whether the controller `message` at the tick `abs` (from the session start) goes out after the
+/// other controllers and the note-ons of its sample: a pedal down on the tick where a note struck
+/// and released on one sample ends ([`instant_note`], on `channel` when that is given).
+fn follows_instant_note(s: &Session, t: &Track, message: [u8; 3], abs: i64, channel: Option<u8>) -> bool {
+    let pedal_down = message[0] & 0xF0 == 0xB0 && message[1] == 64 && message[2] >= 64;
+    pedal_down && instant_note(s, t, channel, |start, stop| start < abs && abs <= stop)
+}
+
 /// Whether the clips of `t` have a note struck and released on one sample (see [`schedule_notes`])
-/// that ends at the tick `abs` (ticks from the session start), on `channel` when that is given.
-fn ends_instant_note(s: &Session, t: &Track, abs: i64, channel: Option<u8>) -> bool {
+/// whose start and end ticks (from the session start) `ticks` picks, on `channel` when that is given.
+fn instant_note(s: &Session, t: &Track, channel: Option<u8>, ticks: impl Fn(i64, i64) -> bool) -> bool {
     let sr = s.sample_rate;
     let (dur, delay) = (rtp_duration(s, t.id), rtp_delay(s, t.id));
     t.clips().iter().filter(|c| !c.muted).any(|c| {
@@ -321,10 +345,7 @@ fn ends_instant_note(s: &Session, t: &Track, abs: i64, channel: Option<u8>) -> b
         sequence.notes.iter().filter(|n| channel.is_none_or(|channel| n.channel == channel)).any(|n| {
             let start = base.saturating_add(delayed_tick(n.start, delay));
             let stop = start.saturating_add(((n.length as f64 * dur) as i64).max(1));
-            start < abs
-                && abs <= stop
-                && event_sample(s, c, start) < c.end()
-                && s.tempo.tick_to_samples(stop, sr).min(c.end()) <= event_sample(s, c, start)
+            ticks(start, stop) && event_sample(s, c, start) < c.end() && s.tempo.tick_to_samples(stop, sr).min(c.end()) <= event_sample(s, c, start)
         })
     })
 }
@@ -358,6 +379,10 @@ const PROGRAM_BANK_MSB: usize = 131;
 const PROGRAM_BANK_LSB: usize = 132;
 const CHASE_PER_CHANNEL: usize = PROGRAM_BANK_LSB + 1;
 const CHASE_SLOTS: usize = 16 * CHASE_PER_CHANNEL;
+
+/// Set in [`ChaseEvent::order`] of an event that playback sends after the others of its sample
+/// ([`follows_instant_note`]).
+const AFTER_NOTES: usize = 1 << (usize::BITS - 1);
 
 #[derive(Clone, Copy, Default)]
 pub(crate) struct ChaseEvent {
@@ -476,7 +501,8 @@ pub(crate) enum Chase {
 }
 
 /// Reconcile the clip controllers at `pos`. Channels specified by [`Chase::Reset`] receive a
-/// reset, then their latest values and recorded resets in playback order. Shared or omni
+/// reset, then their latest values and recorded resets in playback order (on one sample too, see
+/// [`follows_instant_note`]). Shared or omni
 /// receivers therefore hear the latest event regardless of its MIDI channel.
 ///
 /// A hosted instrument's other channels are not reset, but their latest bend, channel pressure and
@@ -542,8 +568,9 @@ pub(crate) fn chase_controllers(
                     if kept & (1 << c.channel) != 0 && !replays_without_reset(c.kind) && chase_slot(c.kind) != Some(121) {
                         return None;
                     }
-                    let at = event_sample(s, clip, base.saturating_add(delayed_tick(c.tick, delay)));
-                    (at < until).then_some((c, at))
+                    let tick = base.saturating_add(delayed_tick(c.tick, delay));
+                    let at = event_sample(s, clip, tick);
+                    (at < until).then_some((c, tick, at))
                 }))
             })
             .flatten()
@@ -551,7 +578,9 @@ pub(crate) fn chase_controllers(
     };
     const HOLDING_PEDALS: [usize; 3] = [64, 66, 69];
     let mut skipped_pedal_ups = [[false; HOLDING_PEDALS.len()]; 16];
-    for (order, (c, at)) in candidates() {
+    // Without such a note no pedal down is sent late: asked once, not for every pedal down.
+    let has_instant_notes = instant_note(s, t, None, |_, _| true);
+    for (order, (c, tick, at)) in candidates() {
         let Some(slot) = chase_slot(c.kind) else { continue };
         let channel = usize::from(state_channel(c.channel, slot));
         if played_to.is_some_and(|from| from <= at)
@@ -562,10 +591,13 @@ pub(crate) fn chase_controllers(
             }
         }
         let index = channel * CHASE_PER_CHANNEL + slot;
+        let message = ctrl_message(c.kind, c.value, 0);
+        let late = has_instant_notes && follows_instant_note(s, t, message, tick, multichannel.then_some(c.channel));
+        let order = order.saturating_add(1) | if late { AFTER_NOTES } else { 0 };
         if let Some(event) = last.get_mut(index)
-            && (event.order == 0 || at >= event.time)
+            && (event.order == 0 || (at, order) > (event.time, event.order))
         {
-            *event = ChaseEvent { time: at, order: order.saturating_add(1), message: on_channel(ctrl_message(c.kind, c.value, 0), c.channel) };
+            *event = ChaseEvent { time: at, order, message: on_channel(message, c.channel) };
         }
     }
     for (channel, (row, pedals)) in
@@ -617,7 +649,7 @@ pub(crate) fn chase_controllers(
         }
     }
     if needs_bank.iter().flatten().any(|&needed| needed) {
-        for (order, (c, at)) in candidates() {
+        for (order, (c, _, at)) in candidates() {
             let (component, slot) = match c.kind {
                 CtrlKind::Cc(0) => (0, PROGRAM_BANK_MSB),
                 CtrlKind::Cc(32) => (1, PROGRAM_BANK_LSB),

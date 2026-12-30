@@ -2062,6 +2062,74 @@ fn a_moved_offset_skips_note_killing_messages_when_live_controllers_are_restored
     }
 }
 
+/// A pedal down that playback sends after a one-sample note of its sample comes after a reset on that sample too, where
+/// the offset moves past both and where a seek sends them again.
+#[test]
+fn a_chased_pedal_down_after_a_one_sample_note_follows_the_reset_of_its_sample() {
+    // 1000 BPM at 8 kHz is half a sample a tick: ticks 1 and 2 are both sample 1.
+    let mut s = Session { sample_rate: soundcraft_time::SampleRate::new(8_000).unwrap(), ..Session::default() };
+    s.tempo.set_tempo(0, 1000.0).unwrap();
+    let t = s.add_track(TrackKind::Instrument, ChannelFormat::Stereo, None);
+    s.track_mut(t).unwrap().instrument = Some(Insert::new("clap:test.wire"));
+    let mut seq = soundcraft_midi::Sequence::default();
+    seq.notes.push(soundcraft_midi::Note { pitch: 60, velocity: 100, release_velocity: 64, channel: 0, start: 1, length: 1 });
+    let ctrls = [(0, CtrlKind::Cc(64), 127), (2, CtrlKind::Cc(64), 127), (2, CtrlKind::Cc(121), 0)];
+    seq.ctrls.extend(ctrls.map(|(tick, kind, value)| soundcraft_midi::CtrlEvent { tick, channel: 0, kind, value }));
+    let cid = s.new_clip_id();
+    s.track_mut(t).unwrap().playlist_mut().unwrap().clips.push(Clip::midi(cid, "m", 0, 8_000, seq));
+    let block = Arc::new(std::sync::atomic::AtomicI64::new(0));
+    let heard = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let engine = || {
+        let wire = Wire { inner: soundcraft_dsp::create("gain").unwrap(), block: Arc::clone(&block), heard: Arc::clone(&heard) };
+        let mut eng = MixEngine::new(8_000.0, 512);
+        eng.set_external_instances(true);
+        eng.adopt(vec![PreparedInstance { track: t, slot: INSTRUMENT_SLOT, id: "clap:test.wire".into(), ch: 2, plugin: Box::new(wire) }]);
+        eng
+    };
+
+    // The first block ends just before sample 1, and the change skips it.
+    set_offset(&mut s, 511.0);
+    let mut eng = engine();
+    render_block(&mut eng, &s, 0);
+    heard.lock().unwrap().clear();
+    set_offset(&mut s, 509.0);
+    block.store(512, std::sync::atomic::Ordering::Relaxed);
+    render_block(&mut eng, &s, 512);
+    assert_eq!(std::mem::take(&mut *heard.lock().unwrap()), [(512, [0xB0, 64, 0]), (512, [0xB0, 64, 127])]);
+
+    // A start past them.
+    set_offset(&mut s, 0.0);
+    render_block(&mut engine(), &s, 512);
+    let heard = heard.lock().unwrap();
+    let last = heard.iter().rev().find(|(_, [status, cc, _])| *status == 0xB0 && matches!(cc, 64 | 121));
+    assert_eq!(last.map(|(_, message)| *message), Some([0xB0, 64, 127]), "{heard:?}");
+}
+
+/// A live key that goes up before the clips strike its pitch later in the block ends its own note there, whether the
+/// offset moved the strike into the block or not, and when the track stops listening.
+#[test]
+fn a_live_release_before_the_clips_strike_the_pitch_ends_the_live_note() {
+    // 60 sounds from sample 1000 to 3000. (the change, the block of the release, the release, the clip's new place)
+    for (change, block, released, moved) in [("offset", 3 * 512, 3 * 512 + 50, 800), ("key", 512, 512 + 50, 0), ("input", 512, 512, 0)] {
+        let s = one_midi_clip(&[(60, 40, 80)], &[]);
+        let mut heard = heard_from(s, "clap:test.wire", block, |pos, s, eng| {
+            s.tracks[0].mixer.input_monitor = change != "input" || pos < block;
+            if pos == 0 {
+                eng.midi.push(LiveMidi { offset: 0, port: 0, status: 0x90, data1: 60, data2: 90 });
+            }
+            if pos == block && change == "offset" {
+                set_offset(s, 800.0);
+            }
+            if pos == block && change != "input" {
+                eng.midi.push(LiveMidi { offset: 50, port: 0, status: 0x80, data1: 60, data2: 0 });
+            }
+        });
+        heard.sort_by_key(|(at, _)| *at);
+        let expected = [(released, [0x80, 60, 0]), (1000 + moved, [0x90, 60, 100]), (3000 + moved, [0x80, 60, 0])];
+        assert_eq!(heard, expected, "{change}");
+    }
+}
+
 /// A clip deleted while its note sounds takes the note's end with it.
 #[test]
 fn a_clip_deleted_while_its_note_sounds_ends_the_note() {

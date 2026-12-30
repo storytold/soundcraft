@@ -346,8 +346,14 @@ fn kept_by_reset(msg: &LiveMidi) -> u8 {
 }
 
 /// Clip note-offs a strip can hold back in one block ([`LiveNotes::clip_off_held_back`]); past
-/// that a live release in the same block ends the note where the key went up.
+/// that a live release in the same block ends the note where the key went up, unless the clips hold
+/// the pitch at the block's end.
 const MAX_CLIP_OFFS: usize = 16;
+
+/// Clip note-ons and note-offs on the first channel a strip keeps the places of in one block
+/// ([`LiveNotes::clip_note`]); past that a live release is weighed against what the clips hold at
+/// the end of the block.
+const MAX_CLIP_EVENTS: usize = 128;
 
 /// Per-strip state of the live notes, by owner.
 #[derive(Debug)]
@@ -373,11 +379,19 @@ pub(crate) struct LiveNotes {
     /// block's live events are all played ([`Self::settle_clip_offs`]).
     clip_offs: [(u8, usize, usize); MAX_CLIP_OFFS],
     clip_offs_len: usize,
+    /// Where in this block the clips strike and end pitches on the first channel: `(pitch, sample
+    /// offset, whether it sounds from there)`, in the order they were sent.
+    clip_events: [(u8, usize, bool); MAX_CLIP_EVENTS],
+    /// How many there were. More than the table takes means it does not tell the whole block (also
+    /// set when a note-off could not be held back).
+    clip_events_len: usize,
+    /// Pitches the clips hold at the start of this block, before [`Self::clip_events`].
+    clip_start: NoteSet,
     /// Which of [`KEPT_BY_RESET`] a live source that is gone had set: the next reset of the
     /// instrument's controllers does not undo that ([`Self::restore_defaults`]).
     defaults_owed: u8,
-    /// Pitches the track's clips hold on the instrument's first channel, the one live input plays,
-    /// right now ([`Self::set_clip_notes`]).
+    /// Pitches the track's clips hold on the instrument's first channel, the one live input plays:
+    /// as of the end of the last block that was scheduled ([`Self::set_clip_notes`]).
     clip: NoteSet,
     /// Pitches the editor auditions on this track ([`Self::audition`]).
     audition: NoteSet,
@@ -407,6 +421,9 @@ impl Default for LiveNotes {
             kept_last: [None; 2],
             clip_offs: [(0, 0, usize::MAX); MAX_CLIP_OFFS],
             clip_offs_len: 0,
+            clip_events: [(0, 0, false); MAX_CLIP_EVENTS],
+            clip_events_len: 0,
+            clip_start: NoteSet::default(),
             defaults_owed: 0,
             clip: NoteSet::default(),
             audition: NoteSet::default(),
@@ -449,9 +466,11 @@ impl LiveNotes {
         any
     }
 
-    /// A new block starts: no clip note-off is held back yet.
+    /// A new block starts: no clip note-off is held back yet, and none of the clips' note-ons and
+    /// note-offs are known.
     pub(crate) fn begin_block(&mut self) {
         self.clip_offs_len = 0;
+        self.clip_events_len = 0;
     }
 
     /// The clips' note-off for `pitch` at sample `offset` of this block was not sent, as a live
@@ -460,15 +479,61 @@ impl LiveNotes {
         if let Some(slot) = self.clip_offs.get_mut(self.clip_offs_len) {
             *slot = (pitch, offset, usize::MAX);
             self.clip_offs_len += 1;
+            self.clip_note(pitch, offset, false);
+        } else {
+            // This note-off is not sent later, so a release must not wait for it: the clips count
+            // as they end the block.
+            self.clip_events_len = MAX_CLIP_EVENTS.saturating_add(1);
         }
     }
 
-    /// The last live owner let go of `note` at sample `at`: the note ends, unless a clip still
-    /// holds it. When note-offs of the clips for it were held back in this block, where it ends
+    /// The pitches the clips hold on the first channel where this block starts, before the note-ons
+    /// and note-offs it has of them ([`Self::clip_note`]).
+    pub(crate) fn set_clip_start(&mut self, held: impl IntoIterator<Item = u8>) {
+        self.clip_start = NoteSet::default();
+        for note in held {
+            self.clip_start.set(note & 0x7F, true);
+        }
+    }
+
+    /// A clip strikes (`sounding`) or ends `pitch` on the first channel at sample `offset` of this
+    /// block.
+    pub(crate) fn clip_note(&mut self, pitch: u8, offset: usize, sounding: bool) {
+        if let Some(slot) = self.clip_events.get_mut(self.clip_events_len) {
+            *slot = (pitch, offset, sounding);
+        }
+        self.clip_events_len = self.clip_events_len.saturating_add(1);
+    }
+
+    /// Whether the clips hold `note` at sample `at` of the block: as its last note-on or note-off up
+    /// to there leaves it (on one sample, the one sent last).
+    fn clip_holds_at(&self, note: u8, at: usize) -> bool {
+        let Some(events) = self.clip_events.get(..self.clip_events_len) else { return self.clip.has(note) };
+        let mut of_note = events.iter().filter(|(pitch, ..)| *pitch == note).peekable();
+        if of_note.peek().is_none() {
+            return self.clip.has(note);
+        }
+        let last = of_note.filter(|(_, offset, _)| *offset <= at).max_by_key(|(_, offset, _)| *offset);
+        last.map_or(self.clip_start.has(note), |&(.., sounding)| sounding)
+    }
+
+    /// Whether a live release of `note` at sample `at` still needs its own note-off, where note-offs
+    /// of the clips were held back in this block: the clips don't hold the pitch there, and none of
+    /// those note-offs comes later (`ended_later`), or it ends a note the clips strike only after `at`.
+    fn release_is_due(&self, note: u8, at: usize, ended_later: bool) -> bool {
+        let struck_later = || {
+            let events = self.clip_events.get(..self.clip_events_len).unwrap_or_default();
+            events.iter().any(|&(pitch, offset, sounding)| pitch == note && sounding && offset > at)
+        };
+        !self.clip_holds_at(note, at) && (!ended_later || struck_later())
+    }
+
+    /// The last live owner let go of `note` at sample `at`: the note ends, unless a clip holds it
+    /// there. When note-offs of the clips for it were held back in this block, where it ends
     /// is settled after the block's live events ([`Self::settle_clip_offs`]): the key may go
     /// down again before the clip's note would have ended.
     fn end_note(&mut self, inst: &mut dyn Plugin, at: usize, note: u8) {
-        if self.sounding(note) {
+        if self.holds(note) {
             return;
         }
         let mut held_back = false;
@@ -476,7 +541,7 @@ impl LiveNotes {
             entry.2 = at;
             held_back = true;
         }
-        if !held_back {
+        if !held_back && !self.clip_holds_at(note, at) {
             inst.note_off(at, note);
         }
     }
@@ -484,9 +549,9 @@ impl LiveNotes {
     /// A live key takes `note` at sample `at`. If no live owner held it since one let go
     /// earlier in the block, what happened in between is settled now: the clips' held back
     /// note-offs of that stretch are sent where they were (the clip's note ended there, and the
-    /// instrument gets to release it before the new press), and when the clips held nothing by
-    /// then, the note ends where the key went up. Held back note-offs that come later stay held
-    /// back: the key is down again.
+    /// instrument gets to release it before the new press), and when the clips held nothing there
+    /// ([`Self::release_is_due`]), the note ends where the key went up. Held back note-offs that
+    /// come later stay held back: the key is down again.
     fn press_settles_clip_offs(&mut self, inst: &mut dyn Plugin, at: usize, note: u8) {
         let n = self.clip_offs_len;
         let Some(released) = self.clip_offs.iter().take(n).filter(|(pitch, ..)| *pitch == note).map(|(.., r)| *r).filter(|r| *r != usize::MAX).max()
@@ -494,34 +559,42 @@ impl LiveNotes {
             return;
         };
         let (mut sent, mut later) = (false, false);
-        for entry in self.clip_offs.iter_mut().take(n).filter(|(pitch, ..)| *pitch == note) {
-            if entry.1 >= released && entry.1 < at {
-                inst.note_off(entry.1, note);
+        let offs = self.clip_offs;
+        for (i, &(_, off, _)) in offs.iter().take(n).enumerate().filter(|(_, (pitch, ..))| *pitch == note) {
+            let due = off >= released && off < at;
+            // The clips may strike the pitch again on that sample.
+            if due && !self.clip_holds_at(note, off) {
+                inst.note_off(off, note);
+            }
+            let Some(entry) = self.clip_offs.get_mut(i) else { continue };
+            if due {
                 // Done with: no pitch has this number.
                 entry.0 = u8::MAX;
                 sent = true;
             } else {
-                later |= entry.1 >= at;
+                later |= off >= at;
                 entry.2 = usize::MAX;
             }
         }
-        if !sent && !later && !self.clip.has(note) {
+        if self.release_is_due(note, released, sent || later) {
             inst.note_off(released, note);
         }
     }
 
     /// The block's live events are played: send the note-offs that go with the clips' held back
-    /// ones. A pitch a live key holds again, or a clip, gets none (that owner ends it). For a
-    /// pitch nobody holds, the clips' note-offs from where the last key went up are sent where
-    /// they were: the clip's note lasts as long as the clip says, and a gap between two clip
-    /// notes stays. When they were all earlier than that, the note ends where the key went up.
+    /// ones. A pitch a live key holds again gets none (that owner ends it). For a pitch no live
+    /// owner holds, the clips' note-offs from where the last key went up are sent where they were,
+    /// unless the clips hold the pitch there: the clip's note lasts as long as the clip says, and a
+    /// gap between two clip notes stays. When they were all earlier than that, or the clips strike
+    /// the pitch only after the key went up, the note ends where the key went up
+    /// ([`Self::release_is_due`]).
     pub(crate) fn settle_clip_offs(&mut self, inst: &mut dyn Plugin) {
         let offs = self.clip_offs;
         let n = std::mem::take(&mut self.clip_offs_len);
         for (i, &(note, _, released)) in offs.iter().take(n).enumerate() {
             // Each pitch once, at its first entry; not one no live owner let go of.
             let first = offs.iter().take(i).all(|(pitch, ..)| *pitch != note);
-            if !first || note == u8::MAX || released == usize::MAX || self.sounding(note) {
+            if !first || note == u8::MAX || released == usize::MAX || self.holds(note) {
                 continue;
             }
             // The last time a live owner let go of it in this block.
@@ -529,10 +602,12 @@ impl LiveNotes {
                 offs.iter().take(n).filter(|(pitch, ..)| *pitch == note).map(|(.., at)| *at).filter(|at| *at != usize::MAX).max().unwrap_or(released);
             let mut any = false;
             for &(_, off, _) in offs.iter().take(n).filter(|(pitch, off, _)| *pitch == note && *off >= released) {
-                inst.note_off(off, note);
+                if !self.clip_holds_at(note, off) {
+                    inst.note_off(off, note);
+                }
                 any = true;
             }
-            if !any {
+            if self.release_is_due(note, released, any) {
                 inst.note_off(released, note);
             }
         }
@@ -701,8 +776,10 @@ impl LiveNotes {
     }
 
     /// The pitches the track's clips hold on the instrument's first channel (the one live input
-    /// plays), told before each block's live events. A live release of such a pitch is not sent on: the clip's note goes on sounding
-    /// and ends with its own note-off.
+    /// plays), told before each block's live events: as of the block's end once its clip notes are
+    /// scheduled. A live release of a pitch a clip holds where the key goes up
+    /// ([`Self::clip_holds_at`]) is not sent on: the clip's note goes on sounding and ends with its
+    /// own note-off.
     pub(crate) fn set_clip_notes(&mut self, held: impl IntoIterator<Item = u8>) {
         self.clip = NoteSet::default();
         for note in held {
@@ -1184,6 +1261,64 @@ mod tests {
         live.begin_block();
         live.play(t, &mut log, &[at(32, 0x80)], None, 512);
         assert_eq!(log.2, [32]);
+    }
+
+    #[test]
+    fn a_live_release_is_weighed_against_what_the_clips_hold_where_the_key_goes_up() {
+        let at = |offset, status| LiveMidi { offset, ..ev(0, status, 60, 100) };
+        let mut s = soundcraft_model::Session::default();
+        s.add_track(soundcraft_model::TrackKind::Instrument, soundcraft_model::ChannelFormat::Stereo, None);
+        let t = &s.tracks[0];
+        // A key holds pitch 60. In this block the clips hold it from the start when `held`, and strike (`true`) or end
+        // it at `clips`; they hold it at the block's end when `ends_held`. The offsets of the note-offs that come of it.
+        let block = |held: bool, clips: &[(usize, bool)], ends_held: bool, events: &[LiveMidi]| {
+            let (mut live, mut log) = (LiveNotes::default(), Log::default());
+            live.set_clip_notes(held.then_some(60));
+            live.play(t, &mut log, &[at(0, 0x90)], None, 512);
+            live.begin_block();
+            live.set_clip_start(held.then_some(60));
+            for &(offset, strike) in clips {
+                if strike {
+                    live.clip_note(60, offset, true);
+                } else {
+                    live.clip_off_held_back(60, offset);
+                }
+            }
+            live.set_clip_notes(ends_held.then_some(60));
+            live.play(t, &mut log, events, None, 512);
+            log.2
+        };
+        // Struck after the key goes up: the key's note ends where it goes up.
+        assert_eq!(block(false, &[(300, true)], true, &[at(50, 0x80)]), [50]);
+        assert_eq!(block(false, &[(300, true)], true, &[at(400, 0x80)]), Vec::<usize>::new());
+        assert_eq!(block(false, &[(300, true), (400, false)], false, &[at(50, 0x80)]), [400, 50]);
+        assert_eq!(block(false, &[(300, true), (400, false)], false, &[at(50, 0x80), at(200, 0x90)]), [50]);
+        // Ended and struck again: the gap between stays.
+        let again = [(100, false), (300, true)];
+        assert_eq!(block(true, &again, true, &[at(50, 0x80)]), [100]);
+        assert_eq!(block(true, &again, true, &[at(150, 0x80)]), [150]);
+        assert_eq!(block(true, &again, true, &[at(400, 0x80)]), Vec::<usize>::new());
+        // Struck again on the sample where it ends: a note-off there would end the new note.
+        let legato = [(100, false), (100, true)];
+        assert_eq!(block(true, &legato, true, &[at(50, 0x80)]), Vec::<usize>::new());
+        assert_eq!(block(true, &legato, true, &[at(200, 0x80)]), Vec::<usize>::new());
+        assert_eq!(block(true, &legato, true, &[at(50, 0x80), at(200, 0x90)]), Vec::<usize>::new());
+        // A block with as many clip note-ons as the table takes is still told apart; with more, the clips count as they
+        // end the block.
+        for (more, expected) in [(0, vec![50]), (1, vec![])] {
+            let mut strikes = vec![(300, true)];
+            strikes.resize(MAX_CLIP_EVENTS + more, (300, true));
+            assert_eq!(block(false, &strikes, true, &[at(50, 0x80)]), expected);
+        }
+        // Past the note-offs that can be held back, a release does not wait for one that is never sent.
+        let (mut live, mut log) = (LiveNotes::default(), Log::default());
+        live.play(t, &mut log, &[at(0, 0x90)], None, 512);
+        live.begin_block();
+        (0..MAX_CLIP_OFFS).for_each(|offset| live.clip_off_held_back(62, offset));
+        live.clip_note(60, 100, true);
+        live.clip_off_held_back(60, 300);
+        live.play(t, &mut log, &[at(200, 0x80)], None, 512);
+        assert_eq!(log.2, [200]);
     }
 
     #[test]
