@@ -46,6 +46,8 @@ move with the sound:
   they do, the mix can still move. When the same clip feeds Main and a separate cue with different
   waits, Commit follows Main. A dry signal and a delayed send can also differ briefly at a change
   because they share one committed clip.
+  If a track monitors a bus and a cue shares device channels with Main, playback can delay Main
+  longer than Commit expects. The committed track can then shift briefly when lookahead changes.
 
 The mixer reads pan in steps of 64 samples, so a moved pan curve matches the mix before the Commit to
 within such a step. A moved curve is cut at the start and the end of the timeline and keeps its value
