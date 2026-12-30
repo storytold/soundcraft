@@ -4,7 +4,7 @@
 
 use egui::{Key, Modifiers, vec2};
 use egui_kittest::Harness;
-use egui_kittest::kittest::Queryable;
+use egui_kittest::kittest::{NodeT, Queryable};
 use serde_json::json;
 use soundcraft_ui_egui::{MainWindow, Services, SoundApp};
 
@@ -14,10 +14,16 @@ fn insert(h: &Harness<SoundApp>, track: &str, slot: usize) -> Option<soundcraft_
 
 /// Alt and `key` on the insert slot named `slot`, with the keyboard on it.
 fn alt_key(h: &mut Harness<SoundApp>, slot: &str, key: Key) {
-    h.get_by_label(slot).focus();
+    let node = h.get_by_label(slot);
+    let (id, _) = node.accesskit_node().locate();
+    node.focus();
     h.run_steps(2);
+    assert_eq!(h.ctx.memory(|m| m.focused()).map(|id| id.accesskit_id()), Some(id), "focus on {slot}");
     h.key_press_modifiers(Modifiers::ALT, key);
     h.run_steps(4);
+    if key == Key::C {
+        assert!(h.state().ui.status.contains("Alt+V"), "Alt+C should take {slot}: {}", h.state().ui.status);
+    }
 }
 
 #[test]

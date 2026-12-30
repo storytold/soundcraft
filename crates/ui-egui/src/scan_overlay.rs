@@ -25,22 +25,18 @@ const CARD_WIDTH: f32 = 340.0;
 /// Draws the card for the scan in progress, if there is one and it has run for a while.
 pub(crate) fn show(ctx: &egui::Context) {
     let started = egui::Id::NULL.with("plugin_scan_started");
-    if !running() {
+    let progress = soundcraft_vst3_host::scan_progress()
+        .filter(|&(_, total)| total > 0 && !soundcraft_vst3_host::scans_in_process() && !soundcraft_vst3_host::scan_done());
+    let Some(progress) = progress else {
         ctx.data_mut(|d| d.remove_temp::<Since>(started));
         return;
-    }
+    };
     // The scan moves on without any input of ours, so keep drawing until it is over.
     ctx.request_repaint_after(REDRAW);
     let since = ctx.data_mut(|d| *d.get_temp_mut_or_default::<Since>(started));
     if since.0.elapsed() >= SHOW_AFTER {
-        card(ctx, soundcraft_vst3_host::isolated::progress());
+        card(ctx, progress);
     }
-}
-
-/// Whether a scan is running now: helper processes are on, they have listed the files to scan, and
-/// no list is ready yet.
-fn running() -> bool {
-    soundcraft_vst3_host::isolated::enabled() && !soundcraft_vst3_host::scan_done() && soundcraft_vst3_host::isolated::progress().1 > 0
 }
 
 /// How much of the scan is done, from 0 to 1.
