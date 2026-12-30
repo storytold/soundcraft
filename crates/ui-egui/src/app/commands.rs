@@ -267,6 +267,8 @@ impl SoundApp {
     fn announce_opened(&mut self, result: &Value, take_note: Option<String>) {
         if let Some(missing) = result["missing"].as_array() {
             self.ui.say(crate::dialogs::opened(&self.engine.session().name, missing.len(), take_note));
+            // The solo mode the session plays in, if it differs, is said after this.
+            self.solo_after_open = true;
         }
     }
 
@@ -778,6 +780,7 @@ impl SoundApp {
                 midi_editor::follow_focused_note(self, focus_before, &v);
                 self.release_autosave_after(id, replacing, keep_take || keep_recovered);
                 self.say_warning(id, &v);
+                self.follow_solo_mode_after(id, &v);
                 if id == "app.quit" {
                     self.request_quit();
                     // Only a quit sent by a request keeps unsaved work: `control` sets this again after.

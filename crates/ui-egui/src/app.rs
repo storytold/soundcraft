@@ -151,6 +151,17 @@ impl SoundApp {
             updates_rt: updates_ui::Runtime::default(),
             meters: HashMap::new(),
             main_meter: MeterDisplay::default(),
+            listen_meter: MeterDisplay::default(),
+            listen_level_closed_by_press: false,
+            solo_seen: None,
+            solo_said_at: 0,
+            solo_frame_mark: 0,
+            solos_cleared: false,
+            solo_after_open: false,
+            focus_afl_pfl_path: false,
+            level_press: None,
+            listen_level_at: None,
+            focus_listen_level: false,
             meter_snapshot: soundcraft_playback::MeterSnapshot::default(),
             gesture: None,
             fader_gesture_in_mix: false,
@@ -304,6 +315,8 @@ impl SoundApp {
         // text only through the running instance.
         app.engine.set_temporary_plugins(false);
         app.set_player(player);
+        // The solo mode it starts in is no news: what changes it is.
+        app.take_solo_mode();
         app
     }
 
@@ -484,6 +497,8 @@ impl SoundApp {
         // Before the drain: a command would end the press's undo step, and what it selects would be replaced.
         edit_window::scroll::undo_pinched_press(self, ctx);
         edit_window::scroll::drain(self, ctx);
+        // A device with more or fewer outputs, or a session no command opened (a recovery).
+        self.follow_solo_frame();
         crate::control::drain(self, ctx);
         #[cfg(target_os = "macos")]
         crate::os_dialog::follow_control(self, ctx);
@@ -870,7 +885,7 @@ impl SoundApp {
             let smooth_scroll = self.is_playing() && self.engine.session().edit.scrolling == "continuous";
             let hz = if self.ui.window == MainWindow::Mix || smooth_scroll { 60 } else { 30 };
             ctx.request_repaint_after(std::time::Duration::from_millis(1000 / hz));
-        } else if self.main_meter.is_moving() || self.meters.values().any(MeterDisplay::is_moving) {
+        } else if self.main_meter.is_moving() || self.listen_meter.is_moving() || self.meters.values().any(MeterDisplay::is_moving) {
             ctx.request_repaint_after(std::time::Duration::from_millis(80));
         } else if !self.pending_shots.is_empty() || !self.synthetic.is_empty() {
             ctx.request_repaint();
