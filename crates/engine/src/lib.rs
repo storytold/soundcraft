@@ -2174,6 +2174,19 @@ impl Engine {
         }
     }
 
+    /// [`Engine::note_pass`] for a take that is placed only after Stop moved the selection to `left`
+    /// ([`Engine::follow_playback`]): its Undo goes back to `covered`, the edit and timeline selections of the pass.
+    pub fn note_late_pass(&mut self, covered: (Range, Range), left: Range) {
+        if self.doc.edit.timeline_selection != left {
+            return self.note_pass();
+        }
+        if let Some(step) = self.undo.last_mut().filter(|step| step.doc.edit.timeline_selection == left) {
+            let edit = &mut Arc::make_mut(&mut step.doc).edit;
+            (edit.selection, edit.timeline_selection) = covered;
+            step.played_to = Some(left);
+        }
+    }
+
     /// Insertion Follows Playback: the insertion point goes where playback stopped, and the timeline selection with it, also
     /// while the two aren't linked, as Play goes on from there.
     pub fn follow_playback(&mut self, at: Samples) {
