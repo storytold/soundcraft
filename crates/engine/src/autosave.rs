@@ -177,6 +177,8 @@ mod history {
         next: u64,
         live: VecDeque<Version>,
         started: Option<std::time::Instant>,
+        #[cfg(test)]
+        pub(super) fixed_elapsed: Option<u64>,
         // Both the flat session and a checkpoint taken over by another
         // project can outlive the numbered versions that share their media.
         mirrored: BTreeSet<String>,
@@ -344,6 +346,8 @@ mod history {
             }
             result?;
             let elapsed = self.started.get_or_insert_with(std::time::Instant::now).elapsed().as_secs();
+            #[cfg(test)]
+            let elapsed = self.fixed_elapsed.unwrap_or(elapsed);
             self.last_submission = Some(submission);
             self.live.push_back(Version { elapsed, dir: committed, digest: sum, media, remaining: None });
             Ok(())
@@ -3679,6 +3683,14 @@ mod tests {
         std::fs::File::options().write(true).open(path).unwrap().set_modified(then).unwrap();
     }
 
+    // These tests need a burst, where rotation retires the oldest checkpoint first.
+    // Slow disk writes can otherwise span enough time to keep it as a restore point.
+    fn burst(root: &Path) -> Autosave {
+        let mut writer = Autosave::create(root, "Song").unwrap();
+        writer.history.fixed_elapsed = Some(0);
+        writer
+    }
+
     fn record(e: &mut Engine, level: f32) {
         let before = e.session_arc();
         let s = e.session_mut();
@@ -6176,7 +6188,7 @@ mod tests {
         let root = dir.path().join("Autosave");
         let wav = dir.path().join("long.wav");
         let (mut e, tone) = streamed_import(&wav);
-        let mut writer = Autosave::create(&root, "Song").unwrap();
+        let mut writer = burst(&root);
         writer.write(e.session(), None, None).unwrap();
         std::fs::write(&wav, b"gone").unwrap();
         assert!(e.undo());
@@ -6459,7 +6471,7 @@ mod tests {
     fn finder_metadata_does_not_prevent_rotation_or_authorize_saved_markers() {
         for marker in [None, Some("saved"), Some(".saved.tmp")] {
             let root = tempfile::tempdir().unwrap();
-            let mut writer = Autosave::create(root.path(), "Song").unwrap();
+            let mut writer = burst(root.path());
             let first = writer.dir.join("version-0000000000000001");
             writer.write(&Session::default(), None, None).unwrap();
             std::fs::write(first.join(".DS_Store"), b"Finder").unwrap();
@@ -6486,7 +6498,7 @@ mod tests {
         use std::os::windows::fs::OpenOptionsExt as _;
         for file in [SESSION, ORIGIN] {
             let root = tempfile::tempdir().unwrap();
-            let mut writer = Autosave::create(root.path(), "Song").unwrap();
+            let mut writer = burst(root.path());
             let mut e = Engine::default();
             writer.write(e.session(), None, None).unwrap();
             let first = writer.dir.join("version-0000000000000001");
@@ -6609,7 +6621,7 @@ mod tests {
     #[test]
     fn inconclusive_mirror_metadata_keeps_the_take_until_replacement() {
         let root = tempfile::tempdir().unwrap();
-        let mut writer = Autosave::create(root.path(), "Song").unwrap();
+        let mut writer = burst(root.path());
         let flat = writer.dir.join(SESSION);
         let blocker = flat.with_extension("tmp");
         std::fs::create_dir(&blocker).unwrap();
@@ -6633,7 +6645,7 @@ mod tests {
     #[test]
     fn a_blocked_first_mirror_does_not_pin_every_new_take() {
         let root = tempfile::tempdir().unwrap();
-        let mut writer = Autosave::create(root.path(), "Song").unwrap();
+        let mut writer = burst(root.path());
         std::fs::create_dir(writer.dir.join(SESSION).with_extension("tmp")).unwrap();
         let mut e = Engine::default();
         record(&mut e, 0.25);
@@ -6652,7 +6664,7 @@ mod tests {
         use std::os::windows::fs::OpenOptionsExt as _;
         for action in ["retry", "close", "replace"] {
             let root = tempfile::tempdir().unwrap();
-            let mut writer = Autosave::create(root.path(), "Song").unwrap();
+            let mut writer = burst(root.path());
             let mut e = Engine::default();
             record(&mut e, 0.25);
             writer.write(e.session(), None, None).unwrap();
@@ -6687,7 +6699,7 @@ mod tests {
         for action in ["discard", "save", "replace"] {
             let dir = tempfile::tempdir().unwrap();
             let root = dir.path().join("Autosave");
-            let mut writer = Autosave::create(&root, "Song").unwrap();
+            let mut writer = burst(&root);
             let mut e = Engine::default();
             record(&mut e, 0.25);
             writer.write(e.session(), None, None).unwrap();
@@ -6728,7 +6740,7 @@ mod tests {
     #[test]
     fn rotation_keeps_audio_for_the_flat_session_until_a_successful_retry() {
         let root = tempfile::tempdir().unwrap();
-        let mut writer = Autosave::create(root.path(), "Song").unwrap();
+        let mut writer = burst(root.path());
         let mut e = Engine::default();
         record(&mut e, 0.25);
         writer.write(e.session(), None, None).unwrap();
@@ -6760,7 +6772,7 @@ mod tests {
     #[test]
     fn versions_rotate_only_after_publication_and_keep_shared_takes() {
         let root = tempfile::tempdir().unwrap();
-        let mut writer = Autosave::create(root.path(), "Song").unwrap();
+        let mut writer = burst(root.path());
         let mut e = Engine::default();
         record(&mut e, 0.25);
         for n in 0..15 {
@@ -7015,7 +7027,7 @@ mod tests {
             for save in [false, true] {
                 let root = tempfile::tempdir().unwrap();
                 let backups = root.path().join("Backups");
-                let mut writer = Autosave::create(&backups, "Song").unwrap();
+                let mut writer = burst(&backups);
                 let mut e = Engine::default();
                 record(&mut e, 0.5);
                 writer.write(e.session(), None, None).unwrap();
