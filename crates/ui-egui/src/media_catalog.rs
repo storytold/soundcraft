@@ -89,7 +89,7 @@ pub fn start(app: &mut SoundApp, ctx: &egui::Context) {
     let refresh = match Refresh::new(&app.engine) {
         Ok(refresh) => refresh,
         Err(e) => {
-            app.ui.status = crate::localization::error_text(&e.to_string());
+            app.ui.say(crate::localization::error_text(&e.to_string()));
             return;
         }
     };
@@ -107,13 +107,13 @@ pub fn start(app: &mut SoundApp, ctx: &egui::Context) {
             app.media.announcement.clear();
             app.media.scan = Some(Scan { stop, rx });
         }
-        Err(e) => app.ui.status = e.to_string(),
+        Err(e) => app.ui.say(e.to_string()),
     }
 }
 
 /// Takes in a finished search. Called once a frame from `logic`.
 pub(crate) fn step(app: &mut SoundApp, ctx: &egui::Context) {
-    if app.bounce.is_some() {
+    if crate::bounce::under_way(app) {
         return;
     }
     // A search that began before the session was opened didn't look for what it is missing.
@@ -353,7 +353,7 @@ pub(crate) fn panel(app: &mut SoundApp, ui: &mut egui::Ui, needle: &str) {
         if let Some(path) = link {
             match path.to_str() {
                 Some(path) => crate::import::start(app, json!({"path": path, "link": true})),
-                None => app.ui.status = crate::localized_format!("{path}: its name isn't valid Unicode", path = path.display()),
+                None => app.ui.say(crate::localized_format!("{path}: its name isn't valid Unicode", path = path.display())),
             }
         }
     });

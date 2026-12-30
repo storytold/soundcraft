@@ -10,6 +10,7 @@ use super::{
     clap_plugin_state, clap_process, read_name,
 };
 use super::{CLAP_RENDER_OFFLINE, CLAP_RENDER_REALTIME, clap_plugin_render};
+use clap_sys::id::CLAP_INVALID_ID;
 use std::mem::ManuallyDrop;
 
 // ---- audio buffers -------------------------------------------------------------------------
@@ -252,6 +253,10 @@ impl Instance {
             // SAFETY: index below the count; `info` is a valid, writable struct.
             if !unsafe { get_info(self.plugin, i, &mut info) } {
                 continue;
+            }
+            if info.id == CLAP_INVALID_ID {
+                // Kept in the list like any other, so nothing else about the plugin changes.
+                log::warn!("clap: parameter {i} ({:?}) reports CLAP_INVALID_ID as its id", read_name(&info.name));
             }
             let (min, max) = (info.min_value, info.max_value);
             if !(min.is_finite() && max.is_finite()) || max < min {
@@ -740,7 +745,7 @@ mod tests {
             sizer.user_resized(500.0, 350.0, |_, _| panic!("the window is left to the teardown"));
             assert_eq!(events(), ["adjust_size returned"], "torn down under adjust_size, or told a size after it");
             assert!(!link.is_open());
-            assert!(link.open("Editor").is_err(), "a dropped instance's editor reopened");
+            assert!(link.open("Fake", "Editor").is_err(), "a dropped instance's editor reopened");
             link.close();
             assert_eq!(events(), ["adjust_size returned"], "a handle destroyed the GUI");
             release_dropped();
@@ -761,7 +766,7 @@ mod tests {
             assert_eq!(events(), ["gui destroyed"], "the plugin went under its GUI");
             release_dropped();
             gone_once(&["gui destroyed", "plugin destroyed"]);
-            assert!(link.open("Editor").is_err(), "a dropped instance's editor reopened");
+            assert!(link.open("Fake", "Editor").is_err(), "a dropped instance's editor reopened");
         });
     }
 
