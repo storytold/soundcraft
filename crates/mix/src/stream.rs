@@ -917,6 +917,7 @@ impl Reader<'_> {
                     let b = st.load(idx);
                     if b.is_none() {
                         st.failed.fetch_add(1, Ordering::Relaxed);
+                        crate::track_bounce::failed_read();
                         STREAM_FAILURES.fetch_add(1, Ordering::Relaxed);
                     }
                     *cur = Some((idx, b));
@@ -1692,6 +1693,56 @@ mod tests {
             pl.clips = clips;
         }
         (s, t)
+    }
+
+    #[test]
+    fn track_bounce_refuses_failed_source_reads_instead_of_delivering_silence() {
+        use crate::track_bounce::{Options, plan, render};
+
+        let dir = Scratch::new("track-bounce-read-fail");
+        let (path, _) = write_wav(&dir.0, BitDepth::Int24, "wav", EncodeFormat::Wav);
+        let stub = open_streamed(&path, 48_000, 0).unwrap().unwrap();
+        let (mut s, track) = session(Arc::clone(&stub));
+        // The generic stream fixture also makes intentionally beyond-EOF clips.
+        // Keep a valid source so export can reach the simulated disk-read failure.
+        s.track_mut(track).unwrap().playlist_mut().unwrap().clips.truncate(1);
+        let start = STREAM_BLOCK as i64;
+        let end = start + 4096;
+        let p = plan(&s, track, Range::new(start, end), end, Options { volume: false, pan: false }).unwrap();
+
+        // A second reader can lose the same source during our render. Restore
+        // the synthetic file before this render needs it and compare every sample.
+        let expected = render(&s, &p).unwrap();
+        let st = streamed(&stub).unwrap();
+        let calls = std::cell::Cell::new(0);
+        let actual = crate::track_bounce::render_with_cancel(&s, &p, || {
+            calls.set(calls.get() + 1);
+            if calls.get() == 2 {
+                clear_cache(&st);
+                *lock(&st.reader) = None;
+                // The stream owns an open handle, so moving the path does not
+                // simulate a short read. Truncate and restore this fixture in place.
+                let bytes = std::fs::read(&path).unwrap();
+                std::fs::OpenOptions::new().write(true).open(&path).unwrap().set_len(4096).unwrap();
+                let before = st.read_failures();
+                std::thread::scope(|scope| {
+                    scope.spawn(|| st.reader(false).at(0, start)).join().unwrap();
+                });
+                std::fs::write(&path, bytes).unwrap();
+                assert!(st.read_failures() > before);
+            }
+            false
+        })
+        .unwrap();
+        assert!(calls.get() >= 2);
+        assert_eq!(actual, expected);
+
+        let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        file.set_len(4096).unwrap();
+        let st = streamed(&stub).unwrap();
+        clear_cache(&st);
+        *lock(&st.reader) = None;
+        assert!(render(&s, &p).unwrap_err().contains("could not read a source file"));
     }
 
     /// Empties a stream's cache and the views the audio thread reads.
