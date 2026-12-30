@@ -52,6 +52,7 @@ pub mod panels;
 pub mod plugin_browser;
 pub mod plugin_manager;
 pub mod plugin_slot;
+pub mod plugin_thumbnails;
 pub mod plugin_windows;
 pub mod preferences;
 pub mod shortcuts;
@@ -59,6 +60,7 @@ pub mod skin;
 pub mod system_usage;
 pub mod theme;
 pub mod toolbar;
+mod track_bounce;
 pub mod updates_ui;
 pub mod video_track;
 pub mod waveform;
@@ -272,6 +274,8 @@ pub struct UiState {
     /// window then always shows Edit.
     pub mix_separate: bool,
     pub show_io_setup: bool,
+    /// The AFL or PFL level window a Command-click on a Solo button opens.
+    pub show_listen_level: bool,
     pub show_shortcuts: bool,
     pub show_clip_effects: bool,
     pub show_beat_detective: bool,
@@ -304,6 +308,8 @@ pub struct UiState {
     pub workspace_volume: f64,
     pub workspace_loop: bool,
     pub workspace_auto_play: bool,
+    /// The folders the user keeps at hand there.
+    pub workspace_favorites: Vec<std::path::PathBuf>,
     pub configurations: Vec<(String, Value)>,
     /// Interface language (`ui.language`).
     pub language: localization::Language,
@@ -441,6 +447,7 @@ impl Default for UiState {
             record_offset: 0,
             mix_separate: false,
             show_io_setup: false,
+            show_listen_level: false,
             show_shortcuts: false,
             show_clip_effects: false,
             show_beat_detective: false,
@@ -465,6 +472,7 @@ impl Default for UiState {
             workspace_volume: 0.0,
             workspace_loop: false,
             workspace_auto_play: false,
+            workspace_favorites: Vec::new(),
             configurations: Vec::new(),
             language: localization::Language::default(),
             theme: theme::ThemeMode::Dark,
@@ -990,6 +998,10 @@ pub struct SoundApp {
     /// Where the takes being recorded go, autosaved with the session so a crash can't lose them.
     /// After Stop, the plan of the takes in a Media Folder it couldn't read, for recovery to place.
     take_plan: Option<soundcraft_engine::io::Recording>,
+    /// The output's dropout count ([`soundcraft_playback::Player::dropouts`]) when the record
+    /// pass began, and whether the audio device skipped during the pass that ended last.
+    pass_dropouts: u64,
+    take_skipped: bool,
     /// Stands in for opening the audio input and making the take files at the next Record.
     #[cfg(test)]
     arm_in_test: Option<ArmInTest>,
@@ -1056,6 +1068,27 @@ pub struct SoundApp {
     pub(crate) updates_rt: updates_ui::Runtime,
     pub meters: HashMap<TrackId, MeterDisplay>,
     pub main_meter: MeterDisplay,
+    /// The AFL/PFL listen bus's meter, with the same fall and peak hold as the others.
+    pub(crate) listen_meter: MeterDisplay,
+    /// The pointer press still going on closed the AFL/PFL level window: the click it ends (a
+    /// Command-click on a Solo button) leaves the window closed rather than opening it again.
+    pub(crate) listen_level_closed_by_press: bool,
+    /// The solo mode the status line last said ([`SoundApp::follow_solo_mode`]), whether a switch
+    /// into PFL just cleared the solos, and whether a session was just opened.
+    pub(crate) solo_seen: Option<crate::panels::io_listen_paths::SoloSeen>,
+    /// The announcement count when the solo mode was last said, and at the end of the last frame:
+    /// its line joins only one said since, not its own.
+    pub(crate) solo_said_at: u64,
+    pub(crate) solo_frame_mark: u64,
+    pub(crate) solos_cleared: bool,
+    pub(crate) solo_after_open: bool,
+    /// The AFL/PFL Path row of I/O Setup takes the keyboard focus the next time it is drawn.
+    pub(crate) focus_afl_pfl_path: bool,
+    /// A Command-press on a Solo button the AFL/PFL level window follows, where it opened, and
+    /// whether its fader takes the keyboard focus next.
+    pub(crate) level_press: Option<crate::panels::io_listen_paths::LevelPress>,
+    pub(crate) listen_level_at: Option<egui::Pos2>,
+    pub(crate) focus_listen_level: bool,
     /// Reused meter snapshot, taken from the player at an adaptive rate by `logic`: the highest
     /// peaks since the previous take. The only reader of the player's meters; windows read this.
     pub(crate) meter_snapshot: soundcraft_playback::MeterSnapshot,
@@ -1239,6 +1272,9 @@ pub struct SoundApp {
     applied_midi_sync: Option<(midi_sync::MidiSync, bool)>,
     fonts_ready: bool,
     fonts_installed: bool,
+    /// The interface language the fonts were installed for; a switch reorders the CJK fallbacks
+    /// (Han before Hangul except under Korean), so the fonts are installed again.
+    font_language: localization::Language,
     /// Whether the system fonts are loaded next to the bundled ones; set before the first frame.
     system_fonts: bool,
     /// The palette last applied to the context (light?, and the custom look's generation), so visuals are set only
@@ -1287,9 +1323,9 @@ pub struct SoundApp {
     write_pass: WritePass,
     /// Plugins changed in their editors whose state the session hasn't taken yet (see `editor_states_due`).
     editor_states: Vec<(TrackId, usize)>,
-    /// Plugins whose edit left their editor but whose state the session doesn't hold: the plugin gave
-    /// none, or the session couldn't store it. Opening another session asks about them (see `opening`).
-    editor_states_unread: Vec<(TrackId, usize)>,
+    /// Plugins whose last change the session doesn't hold: their settings couldn't be read or stored. Leaving the
+    /// session asks about them.
+    unstored_plugins: Vec<(TrackId, usize)>,
     /// The states width changes stored in each plugin slot, oldest first, each with the one it replaced (see
     /// `update_player_session`).
     replaced_states: std::collections::BTreeMap<(TrackId, usize), Vec<(Vec<u8>, Option<Vec<u8>>)>>,
@@ -1339,6 +1375,8 @@ pub struct SoundApp {
     pub video: video_track::VideoPool,
     /// The Bounce Mix in progress, rendered a slice per frame.
     pub bounce: Option<soundcraft_engine::io::Bounce>,
+    #[cfg(not(target_arch = "wasm32"))]
+    track_bounce: Option<track_bounce::Running>,
     /// The Freeze in progress, rendered a slice per frame, and what it was asked for.
     pub(crate) freeze: Option<(soundcraft_engine::freeze::FreezeJob, serde_json::Value)>,
     /// That Freeze is rendered and being stored: the only `track.freeze` that may run beside it.

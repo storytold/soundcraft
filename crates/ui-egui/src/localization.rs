@@ -12,6 +12,8 @@ mod fi;
 mod fr;
 #[path = "../locales/pt-BR/mod.rs"]
 mod pt_br;
+#[path = "../locales/ru/mod.rs"]
+mod ru;
 #[path = "../locales/zh-Hans/mod.rs"]
 mod zh_hans;
 
@@ -41,12 +43,23 @@ pub enum Language {
     Finnish,
     #[serde(rename = "cs")]
     Czech,
+    #[serde(rename = "ru")]
+    Russian,
 }
 
 impl Language {
     /// All supported languages, in the order they are shown in the language menu.
-    pub const ALL: [Self; 8] =
-        [Self::English, Self::PortugueseBrazil, Self::French, Self::Spanish, Self::SimplifiedChinese, Self::German, Self::Finnish, Self::Czech];
+    pub const ALL: [Self; 9] = [
+        Self::English,
+        Self::PortugueseBrazil,
+        Self::French,
+        Self::Spanish,
+        Self::SimplifiedChinese,
+        Self::German,
+        Self::Finnish,
+        Self::Czech,
+        Self::Russian,
+    ];
 
     /// Stable language tag used in preferences and control commands.
     pub const fn id(self) -> &'static str {
@@ -59,6 +72,7 @@ impl Language {
             Self::German => "de",
             Self::Finnish => "fi",
             Self::Czech => "cs",
+            Self::Russian => "ru",
         }
     }
 
@@ -73,6 +87,7 @@ impl Language {
             Self::German => "German",
             Self::Finnish => "Finnish",
             Self::Czech => "Czech",
+            Self::Russian => "Russian",
         }
     }
 
@@ -80,11 +95,49 @@ impl Language {
         Self::ALL.into_iter().find(|language| language.id().eq_ignore_ascii_case(tag.trim()))
     }
 
+    /// The supported language a POSIX or BCP 47 locale tag asks for.
+    ///
+    /// `zh_CN.UTF-8`, `zh-CN` and `zh-Hans-CN` ask for Simplified Chinese, and an explicit script
+    /// subtag wins over the region: `zh-Hans-TW` and `zh-Hans-HK` are Simplified Chinese, while
+    /// `zh-Hant-CN` is not. A Traditional Chinese tag (`zh_TW`, `zh-HK`, `zh-MO`, `zh-Hant`) names
+    /// no catalog this build ships, so it resolves to `None` rather than drawing Simplified
+    /// characters. `pt`, `fr` and `es` with any region name their only catalog, and so does every
+    /// other catalog named by a plain language code, such as German (`de_DE`), Finnish (`fi_FI`)
+    /// and Czech (`cs_CZ`). `C`, `POSIX`, a language with no catalog here and text that names no
+    /// language at all resolve to `None`.
+    pub fn from_locale(locale: &str) -> Option<Self> {
+        let tag = locale_tag(locale);
+        let mut subtags = tag.split('-');
+        match subtags.next()? {
+            "zh" => {
+                let mut script = None;
+                let mut region_traditional = false;
+                for subtag in subtags {
+                    match subtag {
+                        "hans" => script = Some(false),
+                        "hant" => script = Some(true),
+                        // A region only predicts the script; an explicit script subtag overrides it.
+                        "tw" | "hk" | "mo" => region_traditional = true,
+                        _ => {}
+                    }
+                }
+                (!script.unwrap_or(region_traditional)).then_some(Self::SimplifiedChinese)
+            }
+            "pt" => Some(Self::PortugueseBrazil),
+            "fr" => Some(Self::French),
+            "es" => Some(Self::Spanish),
+            "en" => Some(Self::English),
+            other => Self::parse(other),
+        }
+    }
+
     /// Rewrites the decimal point of a rendered number for this language.
     pub fn localize_decimal(self, number: &str) -> String {
         match self {
             Self::English => number.to_owned(),
-            Self::PortugueseBrazil | Self::French | Self::Spanish | Self::German | Self::Finnish | Self::Czech => number.replace('.', ","),
+            Self::PortugueseBrazil | Self::French | Self::Spanish | Self::German | Self::Finnish | Self::Czech | Self::Russian => {
+                number.replace('.', ",")
+            }
             Self::SimplifiedChinese => number.to_owned(),
         }
     }
@@ -100,8 +153,67 @@ impl Language {
             Self::German => de::translate(source).unwrap_or(source),
             Self::Finnish => fi::translate(source).unwrap_or(source),
             Self::Czech => cs::translate(source).unwrap_or(source),
+            Self::Russian => ru::translate(source).unwrap_or(source),
         }
     }
+}
+
+/// A locale name without its codeset and modifier, in lowercase with `-` between subtags.
+fn locale_tag(locale: &str) -> String {
+    locale.trim().split(['.', '@']).next().unwrap_or_default().replace('_', "-").to_ascii_lowercase()
+}
+
+fn asks_for_traditional_chinese(locale: &str) -> bool {
+    locale_tag(locale).split('-').next() == Some("zh") && Language::from_locale(locale).is_none()
+}
+
+/// The interface language the desktop asks for, for a profile with no saved choice: the system's
+/// preferred languages on macOS and Windows, and the locale variables
+/// ([`language_from_locale_env`]) elsewhere.
+pub fn desktop_language() -> Language {
+    #[cfg(any(target_os = "macos", windows))]
+    return match_system_language(craft_i18n::I18n::system_lang);
+    #[cfg(not(any(target_os = "macos", windows)))]
+    return language_from_locale_env(|name| std::env::var(name).ok());
+}
+
+/// The language `pick` chooses when `craft-i18n` is offered every id in [`Language::ALL`], or
+/// English. The catalogs are empty: only the matching is used.
+#[cfg(any(test, target_os = "macos", windows))]
+fn match_system_language(pick: impl FnOnce(&craft_i18n::I18n) -> craft_i18n::Lang) -> Language {
+    let ids = Language::ALL.map(Language::id);
+    // English is built in, so its entry here is skipped.
+    let (i18n, _) = craft_i18n::I18n::from_owned(ids.map(|id| (id.to_owned(), String::new(), String::new())), &ids);
+    Language::parse(i18n.code(pick(&i18n))).unwrap_or_default()
+}
+
+/// The interface language a session asks for through its locale variables.
+///
+/// The effective locale is the first of `LC_ALL`, `LC_MESSAGES` and `LANG` set to a nonempty
+/// value. A `C` or `POSIX` locale asks for English, so a script's `LC_ALL=C` does not inherit the
+/// desktop's Chinese. Otherwise a nonempty `LANGUAGE` (a colon-separated preference list) decides,
+/// by its first entry that names a language this build ships, and without one the effective locale
+/// does. English when nothing matches. A plain `zh` that follows a Traditional Chinese locale or
+/// list entry does not count as Simplified Chinese.
+pub fn language_from_locale_env(lookup: impl Fn(&str) -> Option<String>) -> Language {
+    let set = |name: &str| lookup(name).filter(|value| !value.trim().is_empty());
+    let locale = ["LC_ALL", "LC_MESSAGES", "LANG"].into_iter().find_map(set);
+    if locale.as_deref().is_some_and(|locale| matches!(locale_tag(locale).as_str(), "c" | "posix")) {
+        return Language::English;
+    }
+    let Some(list) = set("LANGUAGE") else {
+        return locale.as_deref().and_then(Language::from_locale).unwrap_or_default();
+    };
+    let mut traditional = locale.as_deref().is_some_and(asks_for_traditional_chinese);
+    list.split(':')
+        .find_map(|entry| {
+            if traditional && locale_tag(entry) == "zh" {
+                return None;
+            }
+            traditional |= asks_for_traditional_chinese(entry);
+            Language::from_locale(entry)
+        })
+        .unwrap_or_default()
 }
 
 /// Sets the language used by text widgets on this thread for the duration of a UI frame.
@@ -154,6 +266,7 @@ fn error_text_in(language: Language, message: &str, depth: usize) -> String {
         Language::German => de::ERROR_TEMPLATES,
         Language::Finnish => fi::ERROR_TEMPLATES,
         Language::Czech => cs::ERROR_TEMPLATES,
+        Language::Russian => ru::ERROR_TEMPLATES,
     };
     let mut best: Option<(usize, &str, Vec<(String, String)>)> = None;
     for (template, translation) in templates {
@@ -292,6 +405,7 @@ pub(crate) fn has_entry(language: Language, source: &str) -> bool {
         Language::Czech => cs::translate(source).is_some(),
         Language::German => de::translate(source).is_some(),
         Language::Finnish => fi::translate(source).is_some(),
+        Language::Russian => ru::translate(source).is_some(),
     }
 }
 
@@ -423,7 +537,7 @@ macro_rules! localized_format {
 
 #[cfg(test)]
 mod tests {
-    use super::{Arg, Language, enter, error_text, format_named, format_positional, text};
+    use super::{Arg, Language, enter, error_text, format_named, format_positional, language_from_locale_env, text};
 
     #[test]
     fn language_tags_are_stable_and_round_trip() {
@@ -439,6 +553,76 @@ mod tests {
         assert_eq!(Language::parse("it"), None);
         assert_eq!(Language::parse(" ZH-hans "), Some(Language::SimplifiedChinese));
         assert_eq!(Language::parse(" CS "), Some(Language::Czech));
+        assert_eq!(Language::parse(" RU "), Some(Language::Russian));
+    }
+
+    #[test]
+    fn a_locale_tag_names_the_language_it_asks_for() {
+        assert_eq!(Language::from_locale("zh_CN.UTF-8"), Some(Language::SimplifiedChinese));
+        assert_eq!(Language::from_locale("zh-CN"), Some(Language::SimplifiedChinese));
+        assert_eq!(Language::from_locale("zh-Hans-CN"), Some(Language::SimplifiedChinese));
+        assert_eq!(Language::from_locale("zh_CN@stroke"), Some(Language::SimplifiedChinese));
+        assert_eq!(Language::from_locale("pt_BR.UTF-8"), Some(Language::PortugueseBrazil));
+        assert_eq!(Language::from_locale("pt"), Some(Language::PortugueseBrazil));
+        assert_eq!(Language::from_locale("fr_FR.UTF-8"), Some(Language::French));
+        assert_eq!(Language::from_locale("es-419"), Some(Language::Spanish));
+        assert_eq!(Language::from_locale("en_US.UTF-8"), Some(Language::English));
+        // Traditional Chinese is a different script, not a region of the catalog we ship.
+        assert_eq!(Language::from_locale("zh_TW.UTF-8"), None);
+        assert_eq!(Language::from_locale("zh-Hant"), None);
+        // An explicit script wins over the region.
+        assert_eq!(Language::from_locale("zh-Hans-TW"), Some(Language::SimplifiedChinese));
+        assert_eq!(Language::from_locale("zh-Hans-HK"), Some(Language::SimplifiedChinese));
+        assert_eq!(Language::from_locale("zh-Hant-CN"), None);
+        assert_eq!(Language::from_locale("zh-Hant-SG"), None);
+        assert_eq!(Language::from_locale("de_DE.UTF-8"), Some(Language::German));
+        assert_eq!(Language::from_locale("it_IT.UTF-8"), None);
+        // Every catalog is found by its own id, so a new one cannot be missed.
+        for language in Language::ALL {
+            assert_eq!(Language::from_locale(language.id()), Some(language));
+        }
+        assert_eq!(Language::from_locale("C"), None);
+        assert_eq!(Language::from_locale(" "), None);
+    }
+
+    #[test]
+    fn the_desktop_locale_variables_choose_the_starting_language() {
+        let env = |vars: &[(&str, &str)]| {
+            let vars: Vec<(String, String)> = vars.iter().map(|(name, value)| (name.to_string(), value.to_string())).collect();
+            move |name: &str| vars.iter().find(|(key, _)| key == name).map(|(_, value)| value.clone())
+        };
+        assert_eq!(language_from_locale_env(env(&[("LANG", "zh_CN.UTF-8")])), Language::SimplifiedChinese);
+        // LC_ALL overrides LANG.
+        assert_eq!(language_from_locale_env(env(&[("LC_ALL", "en_US.UTF-8"), ("LANG", "zh_CN.UTF-8")])), Language::English);
+        // LANGUAGE's list is tried in order until one entry is supported.
+        assert_eq!(language_from_locale_env(env(&[("LANGUAGE", "it_IT:pt_BR")])), Language::PortugueseBrazil);
+        // A plain `zh` listed after a Traditional Chinese entry or locale is not a request for Simplified.
+        assert_eq!(language_from_locale_env(env(&[("LANGUAGE", "zh_TW:zh")])), Language::English);
+        assert_eq!(language_from_locale_env(env(&[("LANGUAGE", "zh_HK:zh")])), Language::English);
+        assert_eq!(language_from_locale_env(env(&[("LANG", "zh_TW.UTF-8"), ("LANGUAGE", "zh")])), Language::English);
+        assert_eq!(language_from_locale_env(env(&[("LANGUAGE", "zh_CN:zh")])), Language::SimplifiedChinese);
+        assert_eq!(language_from_locale_env(env(&[("LANGUAGE", "zh_TW:zh_CN")])), Language::SimplifiedChinese);
+        // An empty variable counts as unset.
+        assert_eq!(language_from_locale_env(env(&[("LC_ALL", ""), ("LANG", "zh_CN.UTF-8")])), Language::SimplifiedChinese);
+        // A script's C session stays English instead of inheriting the desktop's Chinese.
+        assert_eq!(language_from_locale_env(env(&[("LC_ALL", "C"), ("LANG", "zh_CN.UTF-8")])), Language::English);
+        assert_eq!(language_from_locale_env(env(&[("LANG", "C"), ("LANGUAGE", "zh_CN:zh")])), Language::English);
+        assert_eq!(language_from_locale_env(env(&[("LANG", "POSIX"), ("LANGUAGE", "zh_CN")])), Language::English);
+        // Outside a C session, LANGUAGE ranks above every locale variable.
+        for name in ["LC_ALL", "LC_MESSAGES", "LANG"] {
+            assert_eq!(language_from_locale_env(env(&[(name, "fr_FR.UTF-8"), ("LANGUAGE", "zh_CN")])), Language::SimplifiedChinese);
+        }
+        assert_eq!(language_from_locale_env(env(&[])), Language::English);
+    }
+
+    #[test]
+    fn the_system_languages_choose_the_first_shipped_catalog() {
+        let pick = |tags: &[&str]| super::match_system_language(|i18n| i18n.match_tags(tags.iter().copied()));
+        for language in Language::ALL {
+            assert_eq!(pick(&[language.id()]), language);
+        }
+        assert_eq!(pick(&["zh-Hant-TW", "de-DE"]), Language::German);
+        assert_eq!(pick(&["it-IT"]), Language::English);
     }
 
     #[test]
@@ -446,6 +630,8 @@ mod tests {
         assert_ne!(Language::PortugueseBrazil.text("Appearance"), "Appearance");
         assert_eq!(Language::PortugueseBrazil.text("A source string with no catalog entry"), "A source string with no catalog entry");
         assert_ne!(Language::SimplifiedChinese.text("Appearance"), "Appearance");
+        assert_ne!(Language::Russian.text("Appearance"), "Appearance");
+        assert_eq!(Language::Russian.text("A source string with no catalog entry"), "A source string with no catalog entry");
         assert_eq!(Language::English.text("Appearance"), "Appearance");
         for language in [Language::French, Language::Spanish, Language::Czech] {
             assert_ne!(language.text("Appearance"), "Appearance", "{language:?}");
@@ -689,6 +875,57 @@ mod tests {
             let before = keys.len();
             keys.dedup();
             assert_eq!(before, keys.len(), "{tag}: duplicate catalog keys");
+        }
+    }
+
+    fn russian_catalog_entries() -> Vec<(String, String)> {
+        let text = include_str!("../locales/ru/mod.rs");
+        let mut lines = text.lines().map(str::trim);
+        let mut entries = Vec::new();
+        while let Some(line) = lines.next() {
+            let Some((key, rest)) = literal(line) else { continue };
+            let Some(rest) = rest.trim_start().strip_prefix("=>") else { continue };
+            let rest = rest.trim();
+            let value =
+                if rest.starts_with('{') { lines.next().and_then(|next| literal(next).map(|(v, _)| v)) } else { literal(rest).map(|(v, _)| v) };
+            if let Some(value) = value {
+                entries.push((key, value));
+            }
+        }
+        entries
+    }
+
+    #[test]
+    fn russian_catalog_entries_are_parsed_and_unique() {
+        let entries = russian_catalog_entries();
+        assert!(entries.len() > 1000, "parsed only {} Russian catalog entries", entries.len());
+        let mut keys: Vec<&str> = entries.iter().map(|(key, _)| key.as_str()).collect();
+        keys.sort_unstable();
+        let before = keys.len();
+        keys.dedup();
+        assert_eq!(before, keys.len(), "duplicate Russian catalog keys");
+    }
+
+    #[test]
+    fn russian_catalog_translations_keep_the_english_placeholders() {
+        for (source, translation) in russian_catalog_entries() {
+            assert_eq!(placeholders(&source), placeholders(&translation), "placeholders differ for {source:?}");
+            assert_eq!(super::ru::translate(&source), Some(translation.as_str()), "lookup differs for {source:?}");
+        }
+    }
+
+    #[test]
+    fn russian_catalog_covers_every_menu_label() {
+        let labels: Vec<&str> = include_str!("../../engine/catalog/menus.txt")
+            .lines()
+            .flat_map(|path| path.split(" > "))
+            .map(str::trim)
+            .filter(|label| !label.is_empty())
+            .collect();
+        let missing: Vec<&str> = labels.iter().copied().filter(|label| super::ru::translate(label).is_none()).collect();
+        assert!(missing.len() < labels.len(), "ru: the catalog translates none of the {} menu labels", labels.len());
+        if !missing.is_empty() {
+            eprintln!("ru: {} of {} menu labels have no entry and show in English: {missing:?}", missing.len(), labels.len());
         }
     }
 

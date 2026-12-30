@@ -82,7 +82,8 @@ fn tempo_ruler(app: &mut SoundApp, ui: &mut Ui, painter: &egui::Painter, s: &Ses
     let mut last_label = f32::MIN;
     // Where each change after the first can be grabbed: its flag and its tempo.
     let mut flags: Vec<(Rect, Samples)> = Vec::new();
-    for ev in s.tempo.tempos() {
+    let changes = s.tempo.tempos();
+    for (k, ev) in changes.iter().enumerate() {
         let at = s.tempo.tick_to_samples(ev.tick, sr);
         let x = x_of(s, tl, at);
         painter.add(Shape::convex_polygon(
@@ -93,12 +94,18 @@ fn tempo_ruler(app: &mut SoundApp, ui: &mut Ui, painter: &egui::Painter, s: &Ses
         let mut right = x + 9.0;
         if x - last_label > 46.0 {
             last_label = x;
+            let note = Rect::from_center_size(pos2(x + 14.0, row.center().y), vec2(14.0, 14.0));
+            // A change close before another leaves out the note, so the tempo keeps its room.
+            let roomy = changes.get(k + 1).is_none_or(|next| x_of(s, tl, s.tempo.tick_to_samples(next.tick, sr)) - x > 70.0);
+            if roomy {
+                crate::icons::draw(painter, note, "quarter_note", t.text);
+            }
             let label = painter.text(
-                pos2(x + 10.0, row.center().y),
+                pos2(x + if roomy { 21.0 } else { 10.0 }, row.center().y),
                 Align2::LEFT_CENTER,
                 format!("{}", (ev.bpm * 100.0).round() / 100.0),
-                bold(11.0),
-                t.marker_text,
+                bold(RULER_FONT),
+                t.text,
             );
             right = label.max.x;
         }
@@ -742,6 +749,124 @@ fn named_ruler(ui: &Ui, row: Rect, at: egui::Id, id: &str) -> egui::Response {
     resp
 }
 
+/// Where a ruler's name starts, right of the space for its arrow or icon.
+const LABEL_X: f32 = 30.0;
+
+/// The size of the names, numbers and values on the rulers.
+pub(super) const RULER_FONT: f32 = 10.0;
+
+/// Paint a ruler's `name` from `at`, its left centre. A bar in it (`Bars|Beats`) is a thin line as tall as the capitals:
+/// the font's own reaches well above and below them.
+fn ruler_name(painter: &egui::Painter, at: egui::Pos2, name: &str, ink: Color32) {
+    let mut x = at.x;
+    for (k, part) in name.split('|').enumerate() {
+        if k > 0 {
+            painter.vline(x + 1.5, at.y - RULER_FONT * 0.38..=at.y + RULER_FONT * 0.38, Stroke::new(1.0, ink));
+            x += 3.0;
+        }
+        x = painter.text(pos2(x, at.y), Align2::LEFT_CENTER, part, bold(RULER_FONT), ink).max.x;
+    }
+}
+
+/// The width kept at the right of a ruler's name for its + button.
+const ADD_W: f32 = 18.0;
+
+/// A small key beside a ruler's name: `icon` in `rest` with no frame, brighter under the pointer, ringed with the keyboard on it.
+fn label_key(
+    ui: &Ui,
+    r: Rect,
+    id: &str,
+    name: &str,
+    rest: Color32,
+    info: impl Fn(&str) -> egui::WidgetInfo,
+    icon: impl FnOnce(&egui::Painter, Color32),
+) -> egui::Response {
+    let resp = ui.interact(r, ui.scope_id().with(("ruler_key", id, name)), Sense::click());
+    icon(ui.painter(), if resp.hovered() { Tokens::current().text } else { rest });
+    if resp.has_focus() {
+        crate::widgets::focus_ring(ui.painter(), r);
+    }
+    resp.widget_info(|| info(name));
+    resp
+}
+
+/// A timebase ruler's name is a key that makes it the main time scale: the counter, and the grid that follows it.
+fn main_key(app: &mut SoundApp, ui: &Ui, id: &str, r: Rect, is_main: bool) {
+    let name = crate::localization::text(ruler_label(id));
+    let info = |name: &str| egui::WidgetInfo::selected(egui::Role::RadioButton, ui.is_enabled(), is_main, name);
+    let resp = label_key(ui, r, id, name, Color32::TRANSPARENT, info, |_, _| {});
+    if resp.on_hover_text(crate::localization::text("Make this the main time scale")).clicked() && !is_main {
+        let _ = app.run("view.main_counter", json!({"format": id}));
+    }
+}
+
+/// The keys beside ruler `id`'s name: + adds a change or marker at the insertion point, the arrow opens the tempo
+/// editor, and the pin opens the Memory Locations window.
+fn label_controls(app: &mut SoundApp, ui: &Ui, s: &Session, id: &str, lab: Rect, taken: bool) {
+    let rest = Tokens::current().ruler_text;
+    let button = |name: &str| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), name);
+    let left = Rect::from_min_max(pos2(lab.min.x + 6.0, lab.min.y), pos2(lab.min.x + LABEL_X - 4.0, lab.max.y - 1.0));
+    match id {
+        // The ruler selector is there.
+        _ if taken => {}
+        "tempo" => {
+            let open = s.edit.flag("view.ruler.tempo_editor");
+            let c = left.center();
+            let resp = label_key(
+                ui,
+                left,
+                id,
+                crate::localization::text("Tempo Editor"),
+                rest,
+                |name| egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), open, name),
+                |p, ink| crate::mix_window::disclosure(p, c, open, ink),
+            );
+            if resp.on_hover_text(crate::localization::text("Tempo Editor")).clicked() {
+                let _ = app.run("view.ruler_tempo_editor", json!({}));
+            }
+        }
+        "markers" => {
+            let c = left.center();
+            let resp = label_key(ui, left, id, crate::localization::text("Memory Locations"), rest, button, |p, ink| {
+                p.add(Shape::closed_line(pin(c.x, c.y - 5.0, c.y + 5.0), Stroke::new(1.2, ink)));
+            });
+            if resp.on_hover_text(crate::localization::text("Memory Locations")).clicked() {
+                let _ = app.run("window.memory_locations", json!({}));
+            }
+        }
+        _ => {}
+    }
+    let lane = marker_lane(id);
+    let name = match id {
+        "tempo" => "Add Tempo Change",
+        "meter" => "Add Meter Change",
+        "key" => "Add Key Change",
+        _ if lane.is_some() => "Add Marker",
+        _ => return,
+    };
+    // Each marker ruler's key says which ruler it adds to.
+    let name = match (crate::localization::text(name), id) {
+        (name, "tempo" | "meter" | "key" | "markers") => name.to_owned(),
+        (name, _) => format!("{name}: {}", crate::localization::text(ruler_label(id))),
+    };
+    let r = Rect::from_min_max(pos2(lab.max.x - ADD_W, lab.min.y), pos2(lab.max.x - 2.0, lab.max.y - 1.0));
+    let resp =
+        label_key(ui, r, id, &name, rest, button, |p, ink| crate::icons::draw(p, Rect::from_center_size(r.center(), vec2(14.0, 14.0)), "plus", ink));
+    if !resp.on_hover_text(name).clicked() {
+        return;
+    }
+    let at = s.edit.selection.start.max(0);
+    match id {
+        "tempo" => {
+            let bpm = s.tempo.tempo_at_tick(s.tempo.samples_to_ticks(at, s.sample_rate));
+            app.dialogs.set(crate::dialogs::Dialog::TempoChange { at, bpm });
+        }
+        "meter" => crate::menus::invoke_menu(app, "event.meter", ""),
+        "key" => app.dialogs.open_add_key_change(&app.engine, at),
+        _ => app.dialogs.open_new_marker(&app.engine, MarkerKind::Marker, Some(at), lane.unwrap_or(1)),
+    }
+}
+
 /// Draw each enabled ruler and handle its clicks and double-clicks against the visible sample range.
 pub(super) fn draw_rulers(app: &mut SoundApp, ui: &mut Ui, area: Rect, tl: Rect, rulers: &[String]) {
     let t = Tokens::current();
@@ -749,40 +874,51 @@ pub(super) fn draw_rulers(app: &mut SoundApp, ui: &mut Ui, area: Rect, tl: Rect,
     ui.painter().rect_filled(area, 0.0, t.ruler_bg);
     let view = Range::new(sample_at(&s, tl, tl.min.x), sample_at(&s, tl, tl.max.x));
     let sr = s.sample_rate;
-    let head_w = track_header_width(&s);
     // The selection is marked in the main timebase ruler, or in the top one when that is hidden.
     let main = rulers.iter().position(|id| TimeFormat::from_id(id) == Some(s.edit.main_counter)).unwrap_or(0);
     let marker = selection_marker_colour(&t, s.tracks.iter().any(|track| track.mixer.record_arm));
+    let selector = selector_row(&s, rulers);
     let mut y0 = area.min.y + 3.0;
     for (i, id) in rulers.iter().enumerate() {
         let h = ruler_height(id);
         let row = Rect::from_min_max(pos2(tl.min.x, y0), pos2(tl.max.x, y0 + h));
-        let lab = Rect::from_min_max(pos2(area.min.x, y0), pos2(area.min.x + head_w, y0 + h));
+        // The names' side runs over the optional columns too, so the + keys stay beside the timeline.
+        let lab = Rect::from_min_max(pos2(area.min.x, y0), pos2(tl.min.x, y0 + h));
         y0 += h;
         let painter = ui.painter().with_clip_rect(row);
-        ui.painter().text(
-            pos2(lab.max.x - 12.0, lab.center().y),
-            Align2::RIGHT_CENTER,
-            crate::localization::text(ruler_label(id)),
-            bold(11.0),
-            t.ruler_text,
-        );
         let fmt = TimeFormat::from_id(id);
+        // The main timebase's whole row is lit, with brighter text.
+        let is_main = fmt == Some(s.edit.main_counter);
+        ui.painter().rect_filled(lab, 0.0, t.panel_bg);
+        if is_main {
+            ui.painter().rect_filled(lab.union(row), 0.0, t.main_ruler().0);
+        }
+        let named = ui.painter().with_clip_rect(lab.with_max_x(lab.max.x - ADD_W));
+        let ink = if is_main { t.main_ruler().1 } else { t.ruler_text };
+        ruler_name(&named, pos2(lab.min.x + LABEL_X, lab.center().y), crate::localization::text(ruler_label(id)), ink);
+        // Before the row's other keys, so the keyboard comes to it first.
+        if selector == Some(i) {
+            rulers_button(app, ui, lab, rulers, ink);
+        }
+        if fmt.is_some() {
+            main_key(app, ui, id, lab.with_min_x(lab.min.x + LABEL_X - 2.0), is_main);
+        }
+        label_controls(app, ui, &s, id, lab, selector == Some(i));
         match id.as_str() {
             "tempo" => {
-                painter.rect_filled(row.shrink2(vec2(0.0, 1.0)), 0.0, t.tempo_ruler);
+                painter.rect_filled(row, 0.0, t.tempo_ruler);
                 tempo_ruler(app, ui, &painter, &s, tl, row);
             }
             "meter" => {
-                painter.rect_filled(row.shrink2(vec2(0.0, 1.0)), 0.0, t.meter_ruler);
+                painter.rect_filled(row, 0.0, t.meter_ruler);
                 for ev in s.tempo.meters() {
                     let x = x_of(&s, tl, s.tempo.tick_to_samples(ev.tick, sr));
                     painter.text(
                         pos2(x + 6.0, row.center().y),
                         Align2::LEFT_CENTER,
                         format!("{}/{}", ev.numerator, ev.denominator),
-                        bold(11.0),
-                        t.marker_text,
+                        bold(RULER_FONT),
+                        t.text,
                     );
                 }
             }
@@ -790,7 +926,7 @@ pub(super) fn draw_rulers(app: &mut SoundApp, ui: &mut Ui, area: Rect, tl: Rect,
                 tempo_editor(app, ui, &painter, &s, tl, row);
             }
             "key" => {
-                super::key_ruler::key_ruler(app, ui, &painter, &s, &RulerRow { tl, row, view, bottom: false });
+                super::key_ruler::key_ruler(app, ui, &painter, &s, &RulerRow { tl, row, view, bottom: false, main: false });
             }
             "timecode2" => {
                 // A second timecode ruler at 25 fps when the session runs at another rate (or 30 otherwise).
@@ -799,16 +935,16 @@ pub(super) fn draw_rulers(app: &mut SoundApp, ui: &mut Ui, area: Rect, tl: Rect,
                 } else {
                     soundcraft_time::FrameRate::Fps25
                 };
-                timebase_ruler(&painter, &s, &RulerRow { tl, row, view, bottom: i + 1 == rulers.len() }, TimeFormat::Timecode, alt);
+                timebase_ruler(&painter, &s, &RulerRow { tl, row, view, bottom: i + 1 == rulers.len(), main: is_main }, TimeFormat::Timecode, alt);
                 let resp = named_ruler(ui, row, ui.scope_id().with(("ruler", id.as_str())), id);
                 locate_or_select(app, ui, &s, tl, &resp);
             }
             "markers" | "markers2" | "markers3" | "markers4" | "markers5" | "chords" => {
-                marker_ruler(app, ui, &painter, &s, id, &RulerRow { tl, row, view, bottom: false });
+                marker_ruler(app, ui, &painter, &s, id, &RulerRow { tl, row, view, bottom: false, main: false });
             }
             _ => {
                 if let Some(f) = fmt {
-                    timebase_ruler(&painter, &s, &RulerRow { tl, row, view, bottom: i + 1 == rulers.len() }, f, s.frame_rate);
+                    timebase_ruler(&painter, &s, &RulerRow { tl, row, view, bottom: i + 1 == rulers.len(), main: is_main }, f, s.frame_rate);
                     let resp = named_ruler(ui, row, ui.scope_id().with(("ruler", id.as_str())), id);
                     locate_or_select(app, ui, &s, tl, &resp);
                 }
@@ -826,12 +962,8 @@ pub(super) fn draw_rulers(app: &mut SoundApp, ui: &mut Ui, area: Rect, tl: Rect,
             markers.extend(selection_markers(x0, x1, row, marker, t.text_dark));
             roll_flags(app, ui, &s, tl, row);
         }
-        if id == "min_secs" || id == "bars_beats" || id == "timecode" || id == "samples" || id == "feet_frames" {
-            // Main timebase marker (blue tick like a selected ruler).
-            if Some(s.edit.main_counter) == fmt {
-                ui.painter().rect_filled(Rect::from_min_size(pos2(lab.min.x + 6.0, lab.center().y - 3.0), vec2(6.0, 6.0)), 1.0, t.accent);
-            }
-        }
+        // A line under every row, across its name and its ruler.
+        ui.painter().hline(area.min.x..=tl.max.x, row.max.y - 0.5, Stroke::new(1.0, t.border));
     }
     ui.painter().line_segment([pos2(area.min.x, area.max.y - 1.0), pos2(area.max.x, area.max.y - 1.0)], Stroke::new(1.0, t.border));
 }
@@ -903,7 +1035,7 @@ struct RulerName {
 /// `text` in one line, shortened when it is wider than `room`: with an ellipsis, or to the letters
 /// that fit when an ellipsis leaves room for none. Nothing when fewer than two would show.
 fn fit_name(painter: &egui::Painter, text: String, ink: Color32, room: f32) -> Option<std::sync::Arc<egui::Galley>> {
-    let font = bold(11.0);
+    let font = bold(RULER_FONT);
     let whole = painter.layout_no_wrap(text.clone(), font.clone(), ink);
     if whole.size().x <= room {
         return Some(whole);
@@ -981,7 +1113,7 @@ fn marker_ruler(app: &mut SoundApp, ui: &mut Ui, painter: &egui::Painter, s: &Se
             if last_band == Some(i) {
                 // Nothing follows the last band, so it is never narrower than its name, up to the
                 // next pin: a marker near or past the session's end is still one flag, name and band.
-                let name = painter.layout_no_wrap(stop_name(stop), bold(11.0), Color32::BLACK).size().x;
+                let name = painter.layout_no_wrap(stop_name(stop), bold(RULER_FONT), Color32::BLACK).size().x;
                 let next = xs.get(i + 1).map_or(f32::INFINITY, |nx| nx - PIN_HALF_W);
                 x1 = x1.max((x + NAME_INSET + name + NAME_PAD).min(next)).max(x + PIN_HALF_W);
             }
@@ -1334,13 +1466,15 @@ fn marker_menu(app: &mut SoundApp, ui: &mut Ui, s: &Session, m: &MemoryLocation,
     }
 }
 
-/// Where a timebase ruler sits: the timeline, its row and the visible range, and whether it is the bottom ruler.
+/// Where a timebase ruler sits: the timeline, its row and the visible range, and whether it is the bottom ruler
+/// and the main one.
 #[derive(Clone, Copy)]
 pub(super) struct RulerRow {
     pub(super) tl: Rect,
     pub(super) row: Rect,
     view: Range,
     bottom: bool,
+    main: bool,
 }
 
 /// The first ruler bar at or before `first` that lies on the grid of bars `1, 1 + every, ...`; at the
@@ -1352,8 +1486,9 @@ pub(super) fn first_ruler_bar(first: i64, every: i64) -> i64 {
 }
 
 fn timebase_ruler(painter: &egui::Painter, s: &Session, place: &RulerRow, f: TimeFormat, rate: soundcraft_time::FrameRate) {
-    let RulerRow { tl, row, view, bottom } = *place;
+    let RulerRow { tl, row, view, bottom, main } = *place;
     let t = Tokens::current();
+    let ink = if main { t.main_ruler().1 } else { t.ruler_text };
     let sr = s.sample_rate;
     let spp = s.edit.zoom.samples_per_px;
     let mut marks: Vec<(Samples, bool)> = Vec::new();
@@ -1428,7 +1563,7 @@ fn timebase_ruler(painter: &egui::Painter, s: &Session, place: &RulerRow, f: Tim
     for (at, major) in marks {
         let x = x_of(s, tl, at);
         if major {
-            painter.line_segment([pos2(x, row.min.y + 2.0), pos2(x, row.max.y)], Stroke::new(1.0, t.ruler_tick));
+            painter.line_segment([pos2(x, row.min.y), pos2(x, row.max.y)], Stroke::new(1.0, t.ruler_tick));
             let label = match f {
                 TimeFormat::BarsBeats => s.tempo.bar_beat_at(at, sr).bar.to_string(),
                 TimeFormat::MinSecs => {
@@ -1441,7 +1576,7 @@ fn timebase_ruler(painter: &egui::Painter, s: &Session, place: &RulerRow, f: Tim
                 }
                 _ => format_position(at, f, sr, &s.tempo, rate, s.timecode_start, s.feet_frames_start()),
             };
-            painter.text(pos2(x + 3.0, row.center().y), Align2::LEFT_CENTER, label, regular(11.0), t.ruler_text);
+            painter.text(pos2(x + 4.0, row.center().y), Align2::LEFT_CENTER, label, bold(RULER_FONT), ink);
         } else {
             painter.line_segment([pos2(x, row.max.y - 4.0), pos2(x, row.max.y)], Stroke::new(1.0, t.ruler_tick));
         }
@@ -1451,20 +1586,17 @@ fn timebase_ruler(painter: &egui::Painter, s: &Session, place: &RulerRow, f: Tim
     }
 }
 
-/// Captions over the header columns, boxed in their own row under the rulers.
-/// The titles over the optional columns; with `list` the insert columns hold one scrolling list.
+/// The strip under the rulers: room for the view selector over the track headers, then the titles over the optional
+/// columns; with `list` the insert columns hold one scrolling list.
 pub(super) fn column_titles(ui: &Ui, s: &Session, rulers: Rect, cols: &[Column], list: bool) {
-    if cols.is_empty() {
-        return;
-    }
     let t = Tokens::current();
     let line = Stroke::new(1.0, t.border);
     let mut x = rulers.min.x + track_header_width(s);
     let end = x + cols.iter().map(|c| c.3).sum::<f32>();
-    let row = Rect::from_min_max(pos2(x, rulers.max.y - COLUMN_TITLES_H - 3.0), pos2(end, rulers.max.y));
+    let row = strip(rulers).with_max_x(end);
     ui.painter().rect_filled(row, 0.0, t.panel_bg2);
-    ui.painter().hline(rulers.min.x..=end, row.min.y + 0.5, line);
-    ui.painter().hline(rulers.min.x..=end, row.max.y - 0.5, line);
+    ui.painter().hline(strip(rulers).x_range(), row.min.y + 0.5, line);
+    ui.painter().hline(strip(rulers).x_range(), row.max.y - 0.5, line);
     ui.painter().vline(end - 0.5, row.y_range(), line);
     for &(id, _, title, w) in cols {
         // The lists under it scroll per track, so the title can't name their slots.
@@ -1475,18 +1607,102 @@ pub(super) fn column_titles(ui: &Ui, s: &Session, rulers: Rect, cols: &[Column],
     }
 }
 
-/// The Edit window view selector: which columns sit beside the track headers.
-pub(super) fn views_button(app: &mut SoundApp, ui: &mut Ui, rulers: Rect) {
-    let r = Rect::from_min_size(rulers.min + vec2(2.0, 5.0), vec2(54.0, 18.0));
-    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(r));
-    let resp = crate::widgets::selector_box(&mut child, r.width(), r.height(), crate::localization::text("Views"), Tokens::current().text);
-    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::ComboBox, child.is_enabled(), crate::localization::text("Views")));
+/// The ruler whose row holds the ruler selector: the main timebase's, which the selector can't hide, or while a command
+/// has hidden it the first ruler with no key of its own at the left, or else the first one, which then goes without its
+/// key. None with every ruler hidden.
+fn selector_row(s: &Session, rulers: &[String]) -> Option<usize> {
+    let own_key = |id: &String| matches!(id.as_str(), "tempo" | "tempo_editor" | "markers");
+    let main = rulers.iter().position(|id| id == s.edit.main_counter.id());
+    main.or_else(|| rulers.iter().position(|id| !own_key(id))).or(if rulers.is_empty() { None } else { Some(0) })
+}
+
+/// The rulers in the ruler selector, in the groups its lines separate.
+const RULER_GROUPS: [&[&str]; 3] = [
+    &["bars_beats", "min_secs", "timecode", "timecode2", "feet_frames", "samples"],
+    &["tempo", "meter", "key", "chords"],
+    &["markers", "markers2", "markers3", "markers4", "markers5"],
+];
+
+/// A selector at `r` named `name`: the icon `lines` paints, and the arrow of a menu.
+fn selector_key(ui: &Ui, r: Rect, id: &str, name: &str, rest: Color32, lines: impl FnOnce(&egui::Painter, Color32)) -> egui::Response {
+    let info = |name: &str| egui::WidgetInfo::labeled(egui::Role::ComboBox, ui.is_enabled(), name);
+    label_key(ui, r, id, name, rest, info, |p, ink| {
+        lines(p, ink);
+        crate::icons::draw(p, Rect::from_center_size(pos2(r.max.x - 5.0, r.center().y), vec2(10.0, 10.0)), "triangle_down", ink);
+    })
+}
+
+/// The menu of the selector `resp`, which stays open for several choices, where it was opened: a choice that moves the
+/// selector's row leaves the items under the pointer. The selector says whether it is open.
+fn selector_menu(resp: &egui::Response, items: impl FnOnce(&mut Ui)) {
+    let popup = egui::Popup::default_response_id(resp);
+    let opened_at = resp.id.with("menu_opened_at");
+    let mut anchor = resp.clone();
+    if egui::Popup::is_id_open(&resp.ctx, popup) {
+        anchor.interact_rect = resp.ctx.data_mut(|d| *d.get_temp_mut_or(opened_at, resp.interact_rect));
+    } else {
+        resp.ctx.data_mut(|d| d.remove::<Rect>(opened_at));
+    }
+    crate::widgets::button_menu(&anchor, true, egui::PopupCloseBehavior::CloseOnClickOutside, items);
+    let open = egui::Popup::is_id_open(&resp.ctx, popup);
+    resp.ctx.accesskit_node_builder(resp.id, |node| {
+        node.set_has_popup(egui::accesskit::HasPopup::Menu);
+        node.set_expanded(open);
+    });
+}
+
+/// The ruler selector, in `lab` beside the main ruler's name and in its `ink`: which rulers are shown.
+fn rulers_button(app: &mut SoundApp, ui: &Ui, lab: Rect, rulers: &[String], ink: Color32) {
+    let s = app.engine.session_arc();
+    let r = Rect::from_min_size(lab.min + vec2(4.0, 0.0), vec2(LABEL_X - 6.0, RULER_H - 1.0));
+    let resp = selector_key(ui, r, "rulers", crate::localization::text("Rulers"), ink, |p, ink| {
+        for k in 0..3u8 {
+            p.hline(r.min.x + 2.0..=r.min.x + 13.0, r.center().y + (f32::from(k) - 1.0) * 4.0, Stroke::new(1.5, ink));
+        }
+    });
+    let resp = resp.on_hover_text(crate::localization::text("Show or hide rulers"));
+    selector_menu(&resp, |ui| {
+        for (k, group) in RULER_GROUPS.iter().enumerate() {
+            if k > 0 {
+                ui.separator();
+            }
+            for &id in *group {
+                let mut on = rulers.iter().any(|shown| shown == id);
+                // The main ruler stays, and this selector with it.
+                let fixed = on && id == s.edit.main_counter.id();
+                if ui.add_enabled(!fixed, egui::Checkbox::new(&mut on, crate::localization::text(ruler_label(id)))).changed() {
+                    let _ = match id {
+                        "timecode2" | "markers2" | "markers3" | "markers4" | "markers5" => {
+                            app.run(&format!("view.ruler_{id}"), json!({"visible": on}))
+                        }
+                        _ => app.run("view.ruler", json!({"ruler": id, "visible": on})),
+                    };
+                }
+            }
+        }
+    });
+}
+
+/// The strip under the rulers, across the whole Edit window.
+fn strip(rulers: Rect) -> Rect {
+    rulers.with_min_y(rulers.max.y - COLUMN_TITLES_H - 3.0)
+}
+
+/// The Edit window view selector, on the strip above the first track's header: which columns sit beside the headers.
+pub(super) fn views_button(app: &mut SoundApp, ui: &Ui, area: Rect) {
+    let r = Rect::from_min_size(strip(area).min + vec2(4.0, 1.5), vec2(LABEL_X - 6.0, COLUMN_TITLES_H));
+    let resp = selector_key(ui, r, "views", crate::localization::text("Views"), Tokens::current().ruler_text, |p, ink| {
+        for k in 0..4u8 {
+            p.vline(r.min.x + 3.0 + f32::from(k) * 3.5, r.center().y - 4.5..=r.center().y + 4.5, Stroke::new(1.5, ink));
+        }
+    });
     let resp = resp.on_hover_text(crate::localization::text("Columns beside the track headers: inserts, sends, I/O…"));
-    egui::Popup::menu(&resp).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
+    selector_menu(&resp, |ui| {
         let shown = edit_columns(app.engine.session());
         for (id, label, _, _) in columns() {
-            if ui.add(egui::Button::new(label).selected(shown.iter().any(|c| c.0 == id))).clicked() {
-                let _ = app.run(&format!("view.edit_{id}"), json!({}));
+            let mut on = shown.iter().any(|c| c.0 == id);
+            if ui.checkbox(&mut on, crate::localization::text(label)).changed() {
+                let _ = app.run(&format!("view.edit_{id}"), json!({"value": on}));
             }
         }
         ui.separator();

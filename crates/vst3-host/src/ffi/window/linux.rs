@@ -7,7 +7,7 @@ use std::ffi::{CStr, c_char, c_void};
 use std::sync::Arc;
 
 pub use wayland::{Key, Objects, Parent};
-pub use x11::{PLATFORM_TYPE, on_main_thread};
+pub use x11::{PLATFORM_TYPE, capture, on_main_thread};
 
 /// The Wayland window type.
 pub const WAYLAND_TYPE: *const c_char = vst3::Steinberg::kPlatformTypeWaylandSurfaceID;
