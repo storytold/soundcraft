@@ -351,9 +351,10 @@ whole round trip again would count some delays twice.
    Save the profile to replace this computer's last reading, or discard it.
 
 The input is kept in memory for about two seconds. A missing return, clipping,
-two similar peaks, inconsistent polarity or more than 1 ms of spread prevents
-saving. Each search covers up to 400 ms, enough for an 8,192-frame buffer
-in each direction at 44.1 kHz. Returns outside that window go undetected.
+a second distinct match, inconsistent polarity or more than 1 ms of spread
+prevents saving. A quieter echo can still match the shape of the signal.
+Only readings from 0 to 400 ms are accepted. That covers an 8,192-frame
+buffer in each direction at 44.1 kHz.
 Peaks within two samples of the strongest match count as one return.
 A stream error, buffer change or a three-second timeout also stops the
 measurement. Recheck after changing clocks, cables or monitoring. A profile only

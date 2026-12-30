@@ -25,6 +25,12 @@ fn start(route: Route) -> Trial {
 /// The two callbacks only. No device or file, no transport and no recorded take.
 fn cable(rate: u32, period: usize, delay: usize, gain: f32, echo: bool) -> Trial {
     let trial = start(pair(rate, period));
+    let buffers = || {
+        let input = trial.input.action.lock().unwrap();
+        let rx = &input.as_ref().unwrap().1;
+        (rx.samples.as_ptr(), rx.samples.capacity(), rx.times.as_ptr(), rx.times.capacity())
+    };
+    let before = buffers();
     let mut line = VecDeque::from(vec![0.0; delay]);
     let mut second = VecDeque::from(vec![0.0; 31]);
     let mut input = vec![0.0; period * 2];
@@ -52,7 +58,9 @@ fn cable(rate: u32, period: usize, delay: usize, gain: f32, echo: bool) -> Trial
             break;
         }
     }
-    assert_eq!(events, COUNT * WIDTH);
+    assert_eq!(buffers(), before, "the input callbacks must not grow the buffers");
+    let frames_per_pulse = if rate > 96_000 { 508 } else { 254 };
+    assert_eq!(events, COUNT * frames_per_pulse);
     assert_eq!(total, (rate as usize * 2).next_multiple_of(period));
     assert_eq!(trial.run.status.load(Acquire), COMPLETE);
     trial
@@ -80,6 +88,72 @@ fn generated_returns_measure_the_round_trip_across_callback_boundaries() {
     }
 }
 
+// Pass the actual callback pulses through a windowed sinc. The filter is centred on
+// the requested fraction of a sample, without adding its own whole-sample delay.
+fn filtered_return(rate: u32, cutoff: f64, fraction: f64, gain: f32) -> Profile {
+    let t = cable(rate, 64, 900, gain, false);
+    let mut rx = t.input.remove(&t.run).unwrap();
+    let tx = t.output.remove(&t.run).unwrap();
+    let band = 2.0 * cutoff / f64::from(rate);
+    let taps: Vec<_> = (-96..=96)
+        .map(|n| {
+            let x = std::f64::consts::PI * (f64::from(n) - fraction);
+            let sinc = if x == 0.0 { band } else { (band * x).sin() / x };
+            sinc * (0.5 + 0.5 * (x / 98.0).cos())
+        })
+        .collect();
+    let dry = rx.samples.clone();
+    rx.samples.fill(0.0);
+    for (i, &sample) in dry.iter().enumerate().filter(|(_, x)| **x != 0.0) {
+        for (out, &tap) in rx.samples[i - 96..].iter_mut().zip(&taps) {
+            *out += (f64::from(sample) * tap) as f32;
+        }
+    }
+    let report = measure::analyze(t.run.route.clone(), rx, tx).unwrap_or_else(|e| panic!("{rate} Hz at {fraction} samples: {e}"));
+    assert_eq!(report.inverted, gain < 0.0);
+    assert!(report.correlation > 0.70, "{report:?}");
+    report
+}
+
+#[test]
+fn a_clean_half_sample_return_keeps_a_clear_match() {
+    let report = filtered_return(48000, 24000.0, 0.5, 0.5);
+    assert!(report.readings.iter().all(|n| (900..=901).contains(n)));
+}
+
+#[test]
+fn a_band_limited_cable_preserves_the_delay_at_high_rates() {
+    assert_eq!(filtered_return(192000, 20000.0, 0.25, 0.5).readings, [900; COUNT]);
+    assert_eq!(filtered_return(96000, 20000.0, 0.75, -0.5).readings, [901; COUNT]);
+}
+
+#[test]
+fn a_faint_second_return_is_reported_without_comparing_levels() {
+    for (db, refused) in [(-34.0, true), (-40.0, false)] {
+        let t = cable(48000, 128, 900, 0.5, false);
+        let mut rx = t.input.remove(&t.run).unwrap();
+        let tx = t.output.remove(&t.run).unwrap();
+        let dry = rx.samples.clone();
+        let gain = 10.0_f32.powf(db / 20.0);
+        for (out, sample) in rx.samples.iter_mut().skip(300).zip(dry) {
+            *out += gain * sample;
+        }
+        let result = measure::analyze(t.run.route.clone(), rx, tx);
+        if refused {
+            assert!(result.unwrap_err().contains("A second return"));
+        } else {
+            assert_eq!(result.unwrap().readings, [900; COUNT]);
+        }
+    }
+}
+
+#[test]
+fn a_late_peak_cannot_look_like_the_last_allowed_sample() {
+    let limit = 192000 * measure::MAX_RETURN_MS / 1000;
+    assert_eq!(result(&cable(192000, 512, limit, 0.5, false)).unwrap().readings, [limit as u32; COUNT]);
+    assert!(result(&cable(192000, 512, limit + 1, 0.5, false)).is_err());
+}
+
 #[test]
 fn a_full_buffer_each_way_fits_even_at_the_largest_period() {
     for rate in [44_100, 48_000] {
@@ -100,7 +174,7 @@ fn a_second_path_beyond_a_quarter_second_is_still_ambiguous() {
     for (out, sample) in rx.samples.iter_mut().skip(13_000).zip(dry) {
         *out += sample;
     }
-    assert!(measure::analyze(t.run.route.clone(), rx, tx).unwrap_err().contains("similar returns"));
+    assert!(measure::analyze(t.run.route.clone(), rx, tx).unwrap_err().contains("A second return"));
 }
 
 #[test]
@@ -112,7 +186,7 @@ fn late_returns_beyond_the_search_window_do_not_give_a_shorter_reading() {
 #[test]
 fn no_return_two_equal_paths_and_unstable_timing_cannot_produce_a_profile() {
     assert!(result(&cable(48000, 64, 123, 0.0, false)).unwrap_err().contains("No clear"));
-    assert!(result(&cable(48000, 512, 900, 0.5, true)).unwrap_err().contains("similar returns"));
+    assert!(result(&cable(48000, 512, 900, 0.5, true)).unwrap_err().contains("A second return"));
     let t = cable(48000, 512, 900, 0.5, false);
     let rx = t.input.remove(&t.run).unwrap();
     let mut tx = t.output.remove(&t.run).unwrap();
@@ -134,7 +208,7 @@ fn neighbouring_returns_cannot_hide_a_competing_peak_further_back() {
             *out += gain * sample;
         }
     }
-    assert!(measure::analyze(t.run.route.clone(), rx, tx).unwrap_err().contains("similar returns"));
+    assert!(measure::analyze(t.run.route.clone(), rx, tx).unwrap_err().contains("A second return"));
 }
 
 #[test]

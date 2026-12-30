@@ -3,7 +3,7 @@
 mod measure;
 
 use crate::{Player, record::Recorder};
-use measure::{COUNT, WIDTH};
+use measure::COUNT;
 use serde::{Deserialize, Serialize};
 use std::{
     sync::{
@@ -222,7 +222,7 @@ pub(crate) struct Captured {
 }
 
 pub(crate) struct Emitted {
-    codes: [[f32; WIDTH]; COUNT],
+    codes: [Vec<f32>; COUNT],
     times: [Option<Instant>; COUNT],
     frame: usize,
     spacing: usize,
@@ -281,7 +281,7 @@ impl Port<Emitted> {
             }
             let probe = tx.frame / tx.spacing;
             let offset = tx.frame % tx.spacing;
-            if probe < COUNT && offset < WIDTH {
+            if probe < COUNT && offset < tx.codes[probe].len() {
                 if offset == 0 {
                     tx.times[probe] = Some(at);
                 }
@@ -326,9 +326,9 @@ impl Trial {
         // both gaps by a period each, the last 400 ms return ends inside two seconds.
         let blocks = (rate * 2).div_ceil(route.input.period);
         let rx = Captured { samples: Vec::with_capacity(blocks * route.input.period), times: Vec::with_capacity(blocks), blocks };
-        // Keep each search window clear of the next pulse, including its 127 samples.
+        // The 50 ms margin accommodates the entire pulse (at most 508 samples).
         let spacing = (rate * (measure::MAX_RETURN_MS + 50)).div_ceil(1000).next_multiple_of(route.output.period);
-        let tx = Emitted { codes: measure::codes(), times: [None; COUNT], frame: 0, spacing };
+        let tx = Emitted { codes: measure::codes(route.input.rate), times: [None; COUNT], frame: 0, spacing };
         let run = Arc::new(Run { route, start, input_us: AtomicU64::new(0), status: AtomicU8::new(ACTIVE), errors });
         if !input.install(&run, rx) || !output.install(&run, tx) {
             input.remove(&run);
