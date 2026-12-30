@@ -2299,3 +2299,17 @@ fn cut_in_shuffle_leaves_the_level_of_an_aux_after_the_range() {
     let level = |at| e.session().track(aux).unwrap().automation[0].value_at(at, 0.0);
     assert_eq!((level(39_999), level(60_000), level(90_000)), (0.0, -20.0, -20.0));
 }
+
+/// The Sub counter can be put away and shown again in the format it had.
+#[test]
+fn the_sub_counter_is_shown_and_hidden() {
+    let mut e = Engine::default();
+    let mut run = |p| {
+        let r = e.execute("view.sub_counter", &p).unwrap();
+        (r["visible"] == true, r["format"].clone())
+    };
+    let (shown, timecode) = run(json!({"format": "timecode"}));
+    assert!(shown && !timecode.is_null(), "choosing a format shows it");
+    assert_eq!(run(json!({"visible": false})), (false, timecode.clone()));
+    assert_eq!(run(json!({"visible": true})), (true, timecode));
+}

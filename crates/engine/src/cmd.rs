@@ -136,6 +136,7 @@ pub use strip_silence::strip_silence_scan;
 pub use tab::tab_stop_ahead;
 pub use track::{can_create_track, can_merge_to_stereo, duplicate_group_name, group_show_only_available, group_show_only_changes, groups_suspended};
 pub use track_bounce::{TrackBounceJob, track_bounce_job};
+pub use view::SHOW_SUB_COUNTER;
 
 pub type Run = fn(&mut Engine, &Value) -> Result<Value>;
 /// `Err(reason)` = disabled.
