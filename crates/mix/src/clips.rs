@@ -121,7 +121,20 @@ impl std::fmt::Write for Key {
 
 impl ClipFx {
     pub(crate) fn new(sr: f32, ch: usize) -> ClipFx {
-        ClipFx { eq: None, comp: None, gain_db: 0.0, sr, ch, played: false, ringing: 0, quiet: 0, ran_in_block: false, fed: None, place: None, starting: true }
+        ClipFx {
+            eq: None,
+            comp: None,
+            gain_db: 0.0,
+            sr,
+            ch,
+            played: false,
+            ringing: 0,
+            quiet: 0,
+            ran_in_block: false,
+            fed: None,
+            place: None,
+            starting: true,
+        }
     }
     /// With the modules asked for made already.
     pub(crate) fn with_modules(sr: f32, ch: usize, (eq, comp): (bool, bool)) -> ClipFx {

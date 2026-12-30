@@ -25,8 +25,8 @@ fn session(params: &[(&str, f64)]) -> (Session, TrackId) {
 
 #[test]
 fn clip_effects_ring_out_the_same_in_every_block_size() {
-    // An EQ rings, and a lookahead plays the clip's last milliseconds late.
-    for params in [&[("eq.mid_gain", 12.0)][..], &[("comp.lookahead", 5.0), ("comp.threshold", -20.0)]] {
+    // An EQ rings, alone and with a lookahead compressor (whose own lookahead is read ahead so it stays in place).
+    for params in [&[("eq.mid_gain", 12.0)][..], &[("eq.mid_gain", 12.0), ("comp.lookahead", 5.0), ("comp.threshold", -20.0)]] {
         let (s, _) = session(params);
         let range = Range::new(0, 48_000);
         let want = render_range(&s, range, 1024);
