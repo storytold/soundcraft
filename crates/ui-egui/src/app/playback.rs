@@ -1423,7 +1423,17 @@ impl SoundApp {
             self.say_silent_inputs(&silent_inputs);
         }
         // A bus take is made inside the mix: a device that skips leaves no hole in it.
-        if std::mem::take(&mut self.take_skipped) && from_device && !ids.is_empty() {
+        self.say_take_skipped(from_device && !ids.is_empty());
+        // (a take waiting to be placed was written, and waited for, above, with the Stop's mark)
+        if !unasked && !waiting {
+            self.autosave_after_stop();
+        }
+    }
+
+    /// Say that the audio device skipped during the pass, when it did and `placed` (a take from the
+    /// device was placed). The pass's note is cleared either way.
+    fn say_take_skipped(&mut self, placed: bool) {
+        if std::mem::take(&mut self.take_skipped) && placed {
             let note = crate::localization::text("The audio device skipped during this take: what comes after the skip may be out of time.");
             log::warn!("recording: the audio device skipped during the take");
             let before = self.ui.status.clone();
@@ -1432,10 +1442,6 @@ impl SoundApp {
             if self.signal.take_note.as_ref() == Some(&before) {
                 self.signal.take_note = Some(self.ui.status.clone());
             }
-        }
-        // (a take waiting to be placed was written, and waited for, above, with the Stop's mark)
-        if !unasked && !waiting {
-            self.autosave_after_stop();
         }
     }
 
