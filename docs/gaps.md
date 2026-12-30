@@ -214,7 +214,7 @@ When you close a gap, delete its entry (or shrink it) in the same PR, and bump t
   software synth, and on Linux to an ALSA sequencer client (`aseqdump`); no hardware synth on
   Linux yet.
 - **Missing:** MIDI Thru to external gear, note chasing, a default program and bank per track,
-  several destinations per track, MIDI mute and solo on instrument tracks, the Global MIDI
+  several destinations per track, a separate MIDI mute and solo on instrument tracks, the Global MIDI
   Playback Offset, MIDI clock/MTC out, loop and merge recording (a MIDI take replaces what it covers; a loop pass piles every
   pass into one clip), audition from the MIDI editor (`midi_editor.rs:288`), MIDI
   input on FreeBSD and the web. `setup.midi_input_devices` switches the devices in the app. Setup › MIDI › MIDI Studio opens Audio MIDI Setup
