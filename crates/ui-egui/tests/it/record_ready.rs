@@ -48,7 +48,13 @@ fn key(h: &mut Harness<'_, SoundApp>, key: Key, modifiers: Modifiers) {
 }
 
 fn click(h: &mut Harness<'_, SoundApp>, label: &str) {
-    h.get_by_label(label).click();
+    // The Edit toolbar's and the Transport window's Play run the same command.
+    let play = label == "transport.play";
+    if play {
+        h.query_all_by_label("Play").next().unwrap().click()
+    } else {
+        h.get_by_label(label).click()
+    }
     h.run_steps(3);
 }
 
