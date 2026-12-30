@@ -9857,3 +9857,34 @@ fn a_reset_reopened_player_does_not_ask_the_input_for_the_chosen_rate() {
     assert_eq!(opened.input_config(&cfg).sample_rate, cfg.sample_rate);
     opened.stop();
 }
+
+/// A direct ALSA device opens all its outputs. It lists widths and rates apart from each other, so when it refuses them
+/// together the narrower widths are next, down to the stereo it opened before.
+#[test]
+fn a_direct_alsa_device_opens_its_widest_outputs_that_work() {
+    use crate::devices::is_direct;
+    use crate::stream::{OutputAttempt, first_started, full_width_configs, output_attempts};
+    assert!(is_direct("ALSA", "hw:CARD=USB,DEV=0") && is_direct("ALSA", "hw:1,0"));
+    for id in ["default", "pipewire", "plughw:CARD=USB,DEV=0", "dmix:CARD=USB,DEV=0", "sysdefault:CARD=USB", "hw:CARD=Loopback,DEV=0"] {
+        assert!(!is_direct("ALSA", id), "{id}");
+    }
+    let mut interface = Vec::new();
+    for format in [cpal::SampleFormat::I16, cpal::SampleFormat::I32] {
+        for channels in [2, 10, 18] {
+            interface.extend([range(channels, 48_000, 48_000, format), range(channels, 96_000, 96_000, format)]);
+        }
+    }
+    let picked = full_width_configs(&interface, &[96_000, 48_000]).into_iter().map(|(c, _, format)| (c, format, None));
+    let default = range(2, 48_000, 48_000, cpal::SampleFormat::I32).with_max_sample_rate();
+    let attempts = output_attempts(picked, Some((default.config(), default.sample_format(), None)), None);
+    // Which one opens on an interface that has `most` outputs at 96 kHz.
+    let opens = |most: u16| {
+        let works = |a: &OutputAttempt| if a.config.sample_rate == 96_000 && a.config.channels > most { Err("invalid argument") } else { Ok(()) };
+        first_started(attempts.iter().copied(), works, |()| true).map(|(a, ())| (a.config.channels, a.config.sample_rate))
+    };
+    assert_eq!(opens(18), Some((18, 96_000)));
+    assert_eq!(opens(10), Some((10, 96_000)));
+    assert_eq!(opens(2), Some((2, 96_000)));
+    assert_eq!(opens(0), Some((2, 48_000)), "its default is the last resort");
+    assert!(full_width_configs(&interface, &[44_100]).is_empty(), "no chosen rate: the default path resamples");
+}

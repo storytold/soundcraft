@@ -15,7 +15,7 @@ When you close a gap, delete its entry (or shrink it) in the same PR, and bump t
 
 | # | Gap | Dimension | Doc | Est. (h) |
 |---|---|---|---|---:|
-| G-01 | **Alpha blocker.** Output routing to named paths within the main mix's width on every system, and to every interface output on Core Audio, and on WASAPI through further output devices; no input mapping or duplex low-latency path (device, rate and buffer choice done; ASIO opt-in) | Hardware | [hardware-parity.md](hardware-parity.md) | 15–25 |
+| G-01 | **Alpha blocker.** Output routing to named paths within the main mix's width on every system, and to every interface output on Core Audio, on a directly chosen ALSA interface, and on WASAPI through further output devices; no input mapping or duplex low-latency path (device, rate and buffer choice done; ASIO opt-in) | Hardware | [hardware-parity.md](hardware-parity.md) | 15–25 |
 | G-02 | **Alpha blocker.** MIDI devices: virtual input tested; physical record/playback checks on current macOS and Windows builds remain; tracks play to external MIDI ports (checked on macOS with a hardware synth, and on Windows with virtual ports and a TASCAM Model 12 over USB). No thru to gear, clock or loop/merge recording | Hardware / MIDI | [hardware-parity.md](hardware-parity.md) | 8–15 |
 | G-03 | **Alpha blocker.** Session exchange remains incomplete (AAF import of external WAV, linked MXF and embedded PCM; OMF import of embedded PCM; no AAF/OMF export or `.ptx`) | File formats | [file-format-parity.md](file-format-parity.md) | 50–90 |
 | G-04 | Open correctness bugs in features counted as done (~25 issues) | Stability | this file | 25–40 |

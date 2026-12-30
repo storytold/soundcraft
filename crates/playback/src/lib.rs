@@ -2019,7 +2019,7 @@ fn try_output(session: &Arc<Session>, cfg: &AudioConfig, keep_device_rate: bool)
             // A reopen after a reset asks for the first device's present rate, so that device,
             // already at it, is not switched; a fallback device at another rate is switched to it.
             let read = std::cell::Cell::new(None);
-            if let Some((config, format, _)) = *picked {
+            if let Some((config, format, _)) = picked.first().copied() {
                 use cpal::traits::DeviceTrait;
                 let current = || device.default_output_config().ok().map(|c| c.sample_rate());
                 let target = config.sample_rate;
@@ -2034,7 +2034,7 @@ fn try_output(session: &Arc<Session>, cfg: &AudioConfig, keep_device_rate: bool)
             }
             // The device's own buffer by size (`devices::default_buffer`; Core Audio only), read
             // at the picked rate, which a settle that built a throwaway has switched it to.
-            let (probe, format, want) = probe_config(*picked, *default)?;
+            let (probe, format, want) = probe_config(picked.first().copied(), *default)?;
             let read = read.get();
             let device_buffer = devices::default_buffer(device, want, {
                 let device = device.clone();
@@ -2043,10 +2043,10 @@ fn try_output(session: &Arc<Session>, cfg: &AudioConfig, keep_device_rate: bool)
                     None => stream::buffer_now(&device, probe, format),
                 }
             });
-            // The config picked for the chosen rate first, then the device default, each at the
+            // The configs picked for the chosen rate first, then the device default, each at the
             // buffer sizes in order (see `output_attempts`).
             first_started(
-                output_attempts(*picked, *default, device_buffer),
+                output_attempts(picked.iter().copied(), *default, device_buffer),
                 |attempt: &OutputAttempt| -> Result<(Opened, extra::Extras), cpal::Error> {
                     let config = attempt.config;
                     let rate = config.sample_rate;

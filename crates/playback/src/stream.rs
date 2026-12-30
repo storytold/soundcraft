@@ -439,15 +439,19 @@ impl OutputAttempt {
 /// A stream configuration, its sample format and the driver's buffer range for it.
 pub(crate) type OutputConfig = (cpal::StreamConfig, cpal::SampleFormat, Option<(u32, u32)>);
 
-/// The configurations to try, in order: the one picked for the chosen rate, then the device's
+/// The configurations to try, in order: the ones picked for the chosen rate, then the device's
 /// default configuration, each at the buffer sizes of [`devices::buffer_attempts`] (the chosen
 /// fixed size, the device's own size by number when it is known, `device_buffer`, then cpal's
 /// default). The default comes last so a device that refuses the picked rate (or does not settle
 /// at it in time) still plays, resampled, instead of leaving the player on its silent clock. A
 /// configuration already in the list is not tried twice.
-pub(crate) fn output_attempts(picked: Option<OutputConfig>, default: Option<OutputConfig>, device_buffer: Option<u32>) -> Vec<OutputAttempt> {
+pub(crate) fn output_attempts(
+    picked: impl IntoIterator<Item = OutputConfig>,
+    default: Option<OutputConfig>,
+    device_buffer: Option<u32>,
+) -> Vec<OutputAttempt> {
     let mut attempts: Vec<OutputAttempt> = Vec::new();
-    let candidates = picked.map(|p| (p, false)).into_iter().chain(default.map(|d| (d, true)));
+    let candidates = picked.into_iter().map(|p| (p, false)).chain(default.map(|d| (d, true)));
     for ((asked, format, buffer_range), default) in candidates {
         for buffer_size in devices::buffer_attempts(asked.buffer_size, device_buffer) {
             let config = cpal::StreamConfig { buffer_size, ..asked };
@@ -568,12 +572,15 @@ pub(crate) fn probe_config(
 /// the device offers none of the requested rates. The device's default configuration (the mix
 /// resamples to it) is `None` only when there is a picked one to open. Each carries the buffer
 /// range the driver reports for it.
+///
+/// There is more than one picked configuration only for a direct ALSA device ([`devices::is_direct`]), which opens every
+/// output too: see [`full_width_configs`].
 pub(crate) fn output_config(
     device: &cpal::Device,
     want_rate: u32,
     want_ch: u16,
     cfg: &AudioConfig,
-) -> Result<(Option<OutputConfig>, Option<OutputConfig>, String), String> {
+) -> Result<(Vec<OutputConfig>, Option<OutputConfig>, String), String> {
     use cpal::traits::DeviceTrait;
     let name = devices::device_name(device).unwrap_or_else(|| "Audio device".into());
     // Prefer a config at the chosen (else session) rate: up to the width to open, else wider; then
@@ -581,21 +588,50 @@ pub(crate) fn output_config(
     let want_ch = output_width(devices::host(cfg).id().name(), want_ch.max(2));
     let rates = requested_rates(cfg.sample_rate, want_rate);
     let configs: Vec<cpal::SupportedStreamConfigRange> = device.supported_output_configs().map(|configs| configs.collect()).unwrap_or_default();
-    let picked =
-        pick_output_config(&configs, &rates, want_ch).or_else(|| pick_wider_output_config(&configs, &rates)).map(|(mut c, buffers, format)| {
+    let direct = device.id().is_ok_and(|id| devices::is_direct(id.host().name(), id.id()));
+    let mut picked = if direct { full_width_configs(&configs, &rates) } else { Vec::new() };
+    if picked.is_empty() {
+        picked.extend(pick_output_config(&configs, &rates, want_ch).or_else(|| pick_wider_output_config(&configs, &rates)));
+    }
+    let picked: Vec<OutputConfig> = picked
+        .into_iter()
+        .map(|(mut c, buffers, format)| {
             c.buffer_size = devices::buffer_size(devices::runnable_buffer(device, cfg.buffer_size, c.sample_rate), &buffers);
             (c, format, devices::buffer_range(&buffers))
-        });
+        })
+        .collect();
     let default = match default_output_config(device, &configs, want_rate, want_ch, cfg) {
         Ok(d) => Some(d),
         // Without a picked config the default is all there is, so its error is the device's.
-        Err(e) if picked.is_none() => return Err(e),
+        Err(e) if picked.is_empty() => return Err(e),
         Err(e) => {
             log::debug!("no default output configuration to fall back to: {e}");
             None
         }
     };
     Ok((picked, default, name))
+}
+
+/// The configurations to try on an interface whose outputs one device holds, the widest first, at the first of `rates`
+/// it offers and in the best sample format there. ALSA lists widths, rates and formats apart from each other, so an
+/// interface can list 18 outputs and 96 kHz and still refuse them together: the narrower widths follow (and then the
+/// device's default, see [`output_attempts`]), so asking for more outputs never leaves it silent. Empty when it offers
+/// none of `rates`.
+pub(crate) fn full_width_configs(
+    configs: &[cpal::SupportedStreamConfigRange],
+    rates: &[u32],
+) -> Vec<(cpal::StreamConfig, cpal::SupportedBufferSize, cpal::SampleFormat)> {
+    let Some((widest, buffers, format)) = pick_output_config(configs, rates, soundcraft_mix::MAX_HARDWARE_CHANNELS as u16) else {
+        return Vec::new();
+    };
+    let mut narrower: Vec<_> = configs
+        .iter()
+        .filter(|c| c.sample_format() == format && (2..widest.channels).contains(&c.channels()))
+        .filter_map(|c| c.try_with_sample_rate(widest.sample_rate))
+        .collect();
+    narrower.sort_by_key(|c| std::cmp::Reverse(c.channels()));
+    narrower.dedup_by_key(|c| c.channels());
+    std::iter::once((widest, buffers, format)).chain(narrower.into_iter().map(|c| (c.config(), *c.buffer_size(), format))).collect()
 }
 
 /// The device's default output configuration with the chosen buffer size, in a sample format the

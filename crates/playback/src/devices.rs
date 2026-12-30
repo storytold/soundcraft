@@ -118,6 +118,14 @@ fn behind_server(host: &str, id: &str) -> bool {
     host == "ALSA" && !id.contains("CARD=")
 }
 
+/// Whether the device `id` of `host` (cpal's names) is an interface's own outputs with nothing in between that mixes or
+/// spreads channels: ALSA's `hw:` devices. Its other devices (`default`, `plughw:`, `dmix:`) take widths the hardware
+/// doesn't have and fold or copy the channels. The loopback card isn't one either: it takes any width, and the program
+/// that listens at its other end then has to take the same.
+pub(crate) fn is_direct(host: &str, id: &str) -> bool {
+    host == "ALSA" && id.split(':').next() == Some("hw") && !id.contains("Loopback")
+}
+
 /// The shortest buffer a stream runs with behind a sound server at `rate`: 64 frames at 48 kHz.
 /// PipeWire's ALSA plugin takes any size, but wakes its client only once that much is free (or
 /// recorded), while cpal's stream holds two buffers and moves one at a time. With a shorter one
