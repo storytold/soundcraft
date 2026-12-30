@@ -683,7 +683,7 @@ pub(crate) fn track_context_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId, o
                     app.dialogs.return_focus_to(opener);
                 }
             } else {
-                let _ = app.run(cmd, json!({"tracks": selection}));
+                let _ = crate::work::run(app, cmd, json!({"tracks": selection}));
             }
         }
     }

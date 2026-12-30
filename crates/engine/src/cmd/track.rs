@@ -7,6 +7,7 @@ use super::{
 use crate::no_input::NewTrackInputs;
 use crate::{Engine, Result, cmd};
 use serde_json::{Value, json};
+use soundcraft_dsp::follow::part;
 use soundcraft_model::{ChannelFormat, ClipContent, Group, GroupId, Playlist, Route, Session, Track, TrackHeight, TrackId, TrackKind};
 
 /// Returns the track command specifications exposed to UI and automation clients.
@@ -963,7 +964,8 @@ impl Drop for SplitBudget {
         TEST_SPLIT_BUDGET.with(|l| l.set(None));
     }
 }
-fn split_preflight(s: &Session, tracks: &[TrackId]) -> Result<()> {
+/// Refuses a split that would copy too much audio. Returns how many channels it copies.
+fn split_preflight(s: &Session, tracks: &[TrackId]) -> Result<usize> {
     let id = "track.split_into_mono";
     let budget = split_budget();
     let mut seen = std::collections::BTreeSet::new();
@@ -991,7 +993,7 @@ fn split_preflight(s: &Session, tracks: &[TrackId]) -> Result<()> {
             }
         }
     }
-    Ok(())
+    Ok(seen.len())
 }
 
 /// Hands channel `ch` of `audio` to `out` a block at a time.
@@ -1017,7 +1019,7 @@ fn one_channel(audio: &soundcraft_model::SourceAudio, ch: usize, out: &mut crate
 
 fn split_mono(e: &mut Engine, p: &Value) -> Result<Value> {
     let tracks = tracks_required(e, "track.split_into_mono", p)?;
-    split_preflight(e.session(), &tracks)?;
+    let copies = split_preflight(e.session(), &tracks)?.max(1) as f32;
     let folder = crate::io::RenderFolder::for_session(e);
     let s = e.session_mut();
     let mut out = Vec::new();
@@ -1067,7 +1069,8 @@ fn split_mono(e: &mut Engine, p: &Value) -> Result<Value> {
                             let name = format!("{}.{suffix}.wav", original.map_or(c.name.as_str(), |source| source.name.as_str()));
                             let time_reference = original.map_or(0, |source| source.time_reference);
                             let render = crate::io::Render { name: &name, channels: 1, frames, run: &run };
-                            let mono = crate::io::render_audio(s, folder.as_ref(), &render)?;
+                            let done = mono_sources.len() as f32;
+                            let mono = part(done / copies, (done + 1.0) / copies, || crate::io::render_audio(s, folder.as_ref(), &render))?;
                             let id = crate::io::add_rendered(s, &name, mono);
                             if let Some(source) = s.sources.iter_mut().find(|source| source.id == id) {
                                 source.time_reference = time_reference;
@@ -1662,11 +1665,18 @@ fn move_track(e: &mut Engine, p: &Value) -> Result<Value> {
     Ok(json!({"moved": true, "index": index, "folder": folder.map(|f| f.0)}))
 }
 
+/// Whether `track.commit` would play one of the tracks through a hosted plugin.
+pub(crate) fn commit_runs_hosted_plugins(e: &Engine, p: &Value) -> bool {
+    let hosted = |t: &Track| t.mixer.inserts.iter().flatten().chain(&t.instrument).any(|i| soundcraft_mix::is_third_party(&i.plugin));
+    tracks_required(e, "track.commit", p).is_ok_and(|tracks| tracks.iter().filter_map(|t| e.session().track(*t)).any(hosted))
+}
+
 fn commit(e: &mut Engine, p: &Value) -> Result<Value> {
     let tracks = tracks_required(e, "track.commit", p)?;
+    let all = tracks.len().max(1) as f32;
     let mut out = Vec::new();
-    for t in tracks {
-        if let Some(id) = crate::io::commit_track(e, t)? {
+    for (i, t) in tracks.into_iter().enumerate() {
+        if let Some(id) = part(i as f32 / all, (i + 1) as f32 / all, || crate::io::commit_track(e, t))? {
             out.push(id);
         }
     }

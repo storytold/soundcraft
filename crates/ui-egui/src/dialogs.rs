@@ -1119,7 +1119,7 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
     audiosuite_window(app, ctx);
     crate::bounce::show(app, ctx);
     crate::import::show(app, ctx);
-    crate::work::show(app, ctx);
+    let working = crate::work::show(app, ctx);
     // Whichever window shows, closing Strip Silence drops its rectangles and stops their scan.
     if !matches!(app.dialogs.open, Some(Dialog::StripSilence { .. } | Dialog::StripSilenceRename { .. })) {
         app.dialogs.strip_rectangles = StripRectangles::default();
@@ -1169,7 +1169,7 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
     let fresh_enter =
         |i: &egui::InputState| i.events.iter().any(|e| matches!(e, egui::Event::Key { key: egui::Key::Enter, pressed: true, repeat: false, .. }));
     let enter = !first_frame && owns_enter && ctx.input(fresh_enter) && (!crate::framework::widget_has_keyboard(ctx) || ctx.text_edit_focused());
-    let esc = crate::framework::escape_pressed(ctx);
+    let esc = !working && crate::framework::escape_pressed(ctx);
     // The one-value, setup and rename forms and the memory-location dialog are craft-ui's shared parameter dialog, which
     // takes its own Enter and Escape; all but the one-value forms run on the app's dialog host.
     let shared = value_forms::handles(&d) || setup_forms::handles(&d);
@@ -1527,7 +1527,7 @@ fn run_then(app: &mut SoundApp, cmd: &str, params: Value) -> Result<Value, Strin
         open_pending_session(app);
         return Ok(Value::Null);
     }
-    app.run(cmd, params)
+    crate::work::run(app, cmd, params)
 }
 
 /// Cancel/OK row; returns true when OK was pressed (or Enter).

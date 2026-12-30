@@ -1,6 +1,7 @@
 #[cfg(test)]
 use super::import::add_source;
 use super::{Arc, AtomicBool, Clip, EngineError, Ordering, Range, Result, Samples, Session, TrackId};
+use soundcraft_dsp::follow::part;
 
 /// Limit a range used for rendering to the track's material (plus a second), so a huge
 /// selection never renders hours of silence.
@@ -17,8 +18,10 @@ pub fn transients_in(s: &Session, t: TrackId, r: Range, sens: f32) -> Result<Vec
     let r = if r.is_empty() { Range::new(0, s.content_end()) } else { r };
     let r = bounded_to_track(s, t, r);
     let label = s.track(t).map_or("", |x| x.name.as_str());
-    let audio = super::render_track_checked(s, t, r, label, soundcraft_mix::render_clips)?;
-    Ok(soundcraft_dsp::offline::detect_transients(&audio, s.sample_rate.as_f64() as f32, sens).into_iter().map(|i| r.start + i as i64).collect())
+    let audio = part(0.0, 0.4, || super::render_clips_whole(s, t, r, label))?;
+    let hits = part(0.4, 1.0, || soundcraft_dsp::offline::detect_transients(&audio, s.sample_rate.as_f64() as f32, sens));
+    super::go_on(1, 1)?;
+    Ok(hits.into_iter().map(|i| r.start + i as i64).collect())
 }
 
 /// What Strip Silence does with the clips inside the selection once it has found the silence.
@@ -249,7 +252,8 @@ fn non_silent(
             }
             let end = at.saturating_add(window).min(x.end);
             // An unreadable streamed source would scan as silence and have its audio stripped.
-            scan.push(&super::render_track_checked(s, t, Range::new(at, end), &tr.name, soundcraft_mix::render_clips)?);
+            let place = |at: Samples| (at - r.start) as f32 / r.len() as f32;
+            scan.push(&part(place(at), place(end), || super::render_clips_whole(s, t, Range::new(at, end), &tr.name))?);
             at = end;
         }
     }

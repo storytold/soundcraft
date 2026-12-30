@@ -699,7 +699,9 @@ fn separate_at_transients(e: &mut Engine, p: &Value) -> Result<Value> {
     let r = range_param(e, "edit.separate_at_transients", p)?;
     let sens = f32_or(p, "sensitivity", 0.5).clamp(0.0, 1.0);
     // Every track is analysed before any is cut, so a refused read leaves the session as it was.
-    let hits = tracks.iter().map(|t| crate::io::transients_in(e.session(), *t, r, sens)).collect::<Result<Vec<_>>>()?;
+    let all = tracks.len().max(1) as f32;
+    let find = |(i, t): (usize, &TrackId)| part(i as f32 / all, (i + 1) as f32 / all, || crate::io::transients_in(e.session(), *t, r, sens));
+    let hits = tracks.iter().enumerate().map(find).collect::<Result<Vec<_>>>()?;
     let s = e.session_mut();
     let mut n = 0;
     for (t, hits) in tracks.iter().zip(hits) {
@@ -854,8 +856,9 @@ fn strip_silence(e: &mut Engine, p: &Value) -> Result<Value> {
     let s = e.session_mut();
     let mut kept = 0;
     let mut named = 0;
-    for t in &tracks {
-        kept += crate::io::strip_silence(s, *t, r, thr, min_len, (pre, post), mode, names.is_some())?;
+    let all = tracks.len().max(1) as f32;
+    for (i, t) in tracks.iter().enumerate() {
+        kept += part(i as f32 / all, (i + 1) as f32 / all, || crate::io::strip_silence(s, *t, r, thr, min_len, (pre, post), mode, names.is_some()))?;
         if let Some(names) = &names {
             named += crate::io::name_stripped_clips(s, *t, r, names, named);
         }

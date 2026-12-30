@@ -72,6 +72,9 @@ pub fn audio_to_notes(audio: &[f32], sample_rate: f32) -> Vec<DetectedNote> {
     let mut frames: Vec<(usize, Option<u8>, f32)> = Vec::new();
     let mut pos = 0usize;
     while pos + win <= audio.len() && frames.len() < 2_000_000 {
+        if frames.len().is_multiple_of(64) && !crate::follow::at(pos, audio.len()) {
+            return Vec::new();
+        }
         let Some(frame) = audio.get(pos..pos + win) else { break };
         let rms = (frame.iter().map(|x| x * x).sum::<f32>() / win as f32).sqrt();
         let pitch = if rms > 0.01 {

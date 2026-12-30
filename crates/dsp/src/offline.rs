@@ -785,6 +785,9 @@ pub fn detect_transients(ch: &[Vec<f32>], sample_rate: f32, sensitivity: f32) ->
     let mut flux = Vec::with_capacity(frames);
     let mut energy: Vec<f32> = Vec::with_capacity(frames);
     for m in 0..frames {
+        if m % 256 == 0 && !crate::follow::at(m, frames) {
+            return Vec::new();
+        }
         power.iter_mut().for_each(|p| *p = 0.0);
         for c in &ch {
             for (i, b) in buf.iter_mut().enumerate() {

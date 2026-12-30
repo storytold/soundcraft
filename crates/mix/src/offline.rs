@@ -411,6 +411,10 @@ impl PreFaderRender {
                 t.mixer.surround = None;
             } else {
                 t.inactive = true;
+                // Not heard, so its plugins needn't be made either: a hosted one takes long to load,
+                // and may only be made on the main thread.
+                t.mixer.inserts.iter_mut().for_each(|i| *i = None);
+                t.instrument = None;
             }
         }
         let nch = main_channels(&solo);
@@ -422,6 +426,12 @@ impl PreFaderRender {
 
     fn channels(&self) -> usize {
         if self.mono { 1 } else { main_channels(&self.solo) }
+    }
+
+    /// How many plugins it made.
+    #[cfg(test)]
+    pub(crate) fn plugin_count(&self) -> usize {
+        self.render.eng.strips.values().map(|s| s.plugins.iter().flatten().count() + usize::from(s.instrument.is_some())).sum()
     }
 
     /// The next samples of the range, as [`RangeRender::next_block`] gives them.

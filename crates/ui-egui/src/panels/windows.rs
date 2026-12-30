@@ -221,7 +221,7 @@ fn task_manager(app: &mut SoundApp, ctx: &egui::Context) {
         }
         ui.label(
             egui::RichText::new(crate::localization::text(
-                "Bounce Mix, Consolidate and AudioSuite show their progress. Other renders finish before the window answers again.",
+                "Bounce Mix and long edits show their progress. Other renders finish before the window answers again.",
             ))
             .small()
             .color(Tokens::current().text_dim),
