@@ -46,7 +46,8 @@ pub fn finish_once(shared: &Shared, unclean_notice_shown: bool) {
 /// Write `bytes` to `path` through an exclusively created temporary file in the same directory.
 /// The temporary name is never reused and is opened with `create_new`, so an existing file or a
 /// link at either name is replaced rather than followed; a failure leaves `path` untouched.
-fn atomic_write_no_follow(path: &Path, bytes: &[u8]) -> io::Result<()> {
+/// On Windows the rename is retried while another program holds the file.
+pub(crate) fn atomic_write_no_follow(path: &Path, bytes: &[u8]) -> io::Result<()> {
     use std::io::Write as _;
     let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_err(|error| io::Error::other(error.to_string()))?.as_nanos();
     let name = path.file_name().ok_or_else(|| io::Error::other("Nightly session state needs a file name"))?;
@@ -55,7 +56,8 @@ fn atomic_write_no_follow(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let written = (|| -> io::Result<()> {
         file.write_all(bytes)?;
         file.sync_all()?;
-        std::fs::rename(&temporary, path)
+        drop(file);
+        craft_atomic::retry_rename(craft_atomic::RenameRetry::platform(), || std::fs::rename(&temporary, path))
     })();
     if written.is_err() {
         let _ = std::fs::remove_file(&temporary);
