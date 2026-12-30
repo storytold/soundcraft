@@ -223,6 +223,8 @@ impl Back {
             recording: self.recording,
             // Only tracks that are not record-enabled get here: nothing they do depends on it.
             armed_input: ArmedInput::Clips,
+            // Only tracks that hear a bus read it, and those stay on the audio thread.
+            bus_pos: self.pos,
         };
         process_source(&s, t, &mut self.strip, no_busses, &live, Block { pos: self.pos, start: Some(self.start), frames, soloed_out: false });
         self.pos = self.pos.saturating_add(i64::try_from(frames).unwrap_or(i64::MAX));

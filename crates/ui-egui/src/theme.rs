@@ -256,12 +256,61 @@ pub struct Tokens {
     pub fret_note_text: Color32,
     pub fret_cursor: Color32,
     pub fret_cursor_text: Color32,
+    /// The outline of an idle control on a panel, quieter than text but still 3:1 on `panel_bg2`.
+    pub control_outline: Color32,
+    /// The MIDI Editor's notes when they are colored by velocity, from the softest to the loudest.
+    pub midi_velocity: [Color32; 4],
+    /// The same colored by pitch (the first twelve, from C) and by MIDI channel.
+    pub midi_notes: [Color32; 16],
     /// The MIDI Editor's piano roll.
     pub midi: MidiRollTokens,
     /// EQ 7-Band's bands, low to high: a band's circle and area on the graph and its knobs are one colour. `text_on`
     /// gives the text on them.
     pub eq_bands: [Color32; 7],
 }
+
+/// Hues for the MIDI Editor's notes, ordered so that neighbours differ, on the dark roll.
+const MIDI_NOTES: [Color32; 16] = [
+    Color32::from_rgb(240, 98, 88),
+    Color32::from_rgb(96, 190, 236),
+    Color32::from_rgb(246, 166, 62),
+    Color32::from_rgb(128, 138, 248),
+    Color32::from_rgb(238, 222, 84),
+    Color32::from_rgb(196, 122, 240),
+    Color32::from_rgb(158, 214, 78),
+    Color32::from_rgb(244, 118, 186),
+    Color32::from_rgb(70, 194, 118),
+    Color32::from_rgb(206, 138, 96),
+    Color32::from_rgb(64, 206, 192),
+    Color32::from_rgb(188, 176, 236),
+    Color32::from_rgb(214, 214, 214),
+    Color32::from_rgb(150, 160, 104),
+    Color32::from_rgb(250, 186, 166),
+    Color32::from_rgb(140, 156, 176),
+];
+const MIDI_VELOCITY: [Color32; 4] =
+    [Color32::from_rgb(84, 126, 232), Color32::from_rgb(76, 200, 132), Color32::from_rgb(240, 212, 70), Color32::from_rgb(250, 84, 58)];
+/// The same hues in ink dark enough for the light roll.
+const MIDI_NOTES_LIGHT: [Color32; 16] = [
+    Color32::from_rgb(184, 38, 32),
+    Color32::from_rgb(20, 104, 156),
+    Color32::from_rgb(156, 86, 0),
+    Color32::from_rgb(72, 78, 196),
+    Color32::from_rgb(118, 104, 0),
+    Color32::from_rgb(136, 56, 188),
+    Color32::from_rgb(70, 114, 8),
+    Color32::from_rgb(176, 40, 118),
+    Color32::from_rgb(12, 118, 60),
+    Color32::from_rgb(138, 80, 44),
+    Color32::from_rgb(0, 114, 108),
+    Color32::from_rgb(104, 92, 158),
+    Color32::from_rgb(94, 94, 94),
+    Color32::from_rgb(94, 102, 50),
+    Color32::from_rgb(166, 82, 66),
+    Color32::from_rgb(72, 90, 116),
+];
+const MIDI_VELOCITY_LIGHT: [Color32; 4] =
+    [Color32::from_rgb(44, 84, 188), Color32::from_rgb(12, 118, 68), Color32::from_rgb(134, 100, 0), Color32::from_rgb(188, 40, 24)];
 
 /// Colours of the MIDI Editor's piano roll.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -567,6 +616,9 @@ impl Tokens {
         fret_note_text: Color32::from_rgb(255, 255, 255),
         fret_cursor: Color32::from_rgb(236, 186, 40),
         fret_cursor_text: Color32::from_rgb(20, 20, 20),
+        control_outline: Color32::from_rgb(120, 120, 123),
+        midi_velocity: MIDI_VELOCITY,
+        midi_notes: MIDI_NOTES,
         midi: MidiRollTokens {
             row_white: Color32::from_rgb(40, 40, 42),
             row_black: Color32::from_rgb(30, 30, 32),
@@ -700,6 +752,9 @@ impl Tokens {
         fret_note_text: Color32::from_rgb(255, 255, 255),
         fret_cursor: Color32::from_rgb(236, 186, 40),
         fret_cursor_text: Color32::from_rgb(20, 20, 20),
+        control_outline: Color32::from_rgb(116, 119, 125),
+        midi_velocity: MIDI_VELOCITY_LIGHT,
+        midi_notes: MIDI_NOTES_LIGHT,
         midi: MidiRollTokens {
             row_white: Color32::from_rgb(236, 236, 238),
             row_black: Color32::from_rgb(222, 222, 226),
@@ -730,7 +785,7 @@ impl Tokens {
 
     /// The active palette, resolved from SoundCraft's craft-theme definition with the user's custom look on top.
     pub fn current() -> Tokens {
-        active().resolved[usize::from(is_light())]
+        OWN.get().unwrap_or_else(|| active().resolved[usize::from(is_light())])
     }
 
     /// Fill of the edit-mode key while `mode` is the active one.
@@ -939,7 +994,42 @@ fn selected_lane(lane: Color32, text: Color32, mode: Mode) -> Color32 {
 
 /// Whether the Light palette is the active one.
 pub fn is_light() -> bool {
-    LIGHT_THEME.load(Ordering::Relaxed)
+    LIGHT_THEME.load(Ordering::Relaxed) && !IN_DARK.get()
+}
+
+thread_local! {
+    /// Set while a dark display draws itself in a light window.
+    static IN_DARK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The colours of a window that has its own, while it draws itself.
+    static OWN: std::cell::Cell<Option<Tokens>> = const { std::cell::Cell::new(None) };
+}
+
+/// Runs `draw` with `t` in place of the theme's colours, in `ui`'s own controls too.
+pub(crate) fn in_colors<R>(ui: &mut egui::Ui, t: Tokens, draw: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    struct Before(Option<Tokens>);
+    impl Drop for Before {
+        fn drop(&mut self) {
+            OWN.set(self.0);
+        }
+    }
+    let own = visuals(&t, is_light());
+    let v = ui.visuals_mut();
+    (v.widgets, v.extreme_bg_color, v.window_fill, v.panel_fill) = (own.widgets, own.extreme_bg_color, own.window_fill, own.panel_fill);
+    let _before = Before(OWN.replace(Some(t)));
+    draw(ui)
+}
+
+/// Runs `draw` with SoundCraft's own Dark palette whatever the theme.
+pub(crate) fn in_dark<R>(draw: impl FnOnce() -> R) -> R {
+    struct Before(bool, Option<Tokens>);
+    impl Drop for Before {
+        fn drop(&mut self) {
+            IN_DARK.set(self.0);
+            OWN.set(self.1);
+        }
+    }
+    let _before = Before(IN_DARK.replace(true), OWN.replace(Some(builtin_tokens(Mode::Dark))));
+    draw()
 }
 
 /// The OS theme Follow System uses: the one `reported` for the coming pass, or with none reported (Linux) the

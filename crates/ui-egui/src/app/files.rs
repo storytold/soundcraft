@@ -9,6 +9,7 @@ impl SoundApp {
         self.recovery_retention = RecoveryRetention::Normal;
         self.audio_health_report = None;
         self.doc_epoch = self.doc_epoch.wrapping_add(1);
+        self.settle_try_notes("");
         self.pending_send_pre_fader.clear();
         self.editor_instrument_params.clear();
         // The marker a command went to was the old session's.
@@ -38,6 +39,10 @@ impl SoundApp {
         self.plugin_slot.forget_target();
         self.extra.insert_reveals.forget();
         self.pending_open = None;
+        self.loading_plugins = None;
+        if let Some(p) = &self.player {
+            p.session_replaced();
+        }
         // Another session was opened while files waited for a crash notice: that later choice stands.
         self.open_after_crash_notice.clear();
         self.reopening.clear();
@@ -86,7 +91,8 @@ impl SoundApp {
         self.engine.is_dirty() || !self.editor_states.is_empty() || !self.editor_instrument_params.is_empty()
     }
 
-    /// Every two minutes, copy a modified session to the autosave folder (not while recording).
+    /// Every two minutes, copy a modified session, or one with a take waiting to be placed, to the
+    /// autosave folder (not while recording).
     /// Timed by the wall clock: egui's stands still while the window is hidden.
     pub(crate) fn autosave(&mut self) {
         let Some(dir) = self.autosave_dir.clone() else { return };
@@ -94,7 +100,8 @@ impl SoundApp {
         // A freeze under way renders the settings read when it began, and is refused when they change: they
         // are read once it is over. What else changes is still saved within a second ([`Self::autosave_changes`]).
         let busy = self.engine.transport.recording || self.freeze.is_some();
-        if last.elapsed().as_secs() < 120 || !self.has_unsaved_changes() || busy {
+        // A take plan waiting for recovery is written again too, in case its last write failed.
+        if last.elapsed().as_secs() < 120 || (!self.has_unsaved_changes() && self.take_plan.is_none()) || busy {
             return;
         }
         self.last_autosave = Some(std::time::Instant::now());
@@ -143,6 +150,22 @@ impl SoundApp {
         }
     }
 
+    /// Write what a Stop the user asked for left, and wait for it: the autosave of the pass holds
+    /// its plan with no Stop's mark, and a crash before the next write would recover the take as
+    /// one cut off. With nothing to keep, the folder goes.
+    pub(super) fn autosave_after_stop(&mut self) {
+        let Some(root) = self.autosave_dir.clone() else { return };
+        if self.engine.is_dirty() || self.take_plan.is_some() {
+            self.queue_autosave(root);
+        } else {
+            self.autosaved_rev = self.engine.revision;
+            self.release_autosave(false);
+        }
+        if let Some(Err(e)) = self.autosaver.as_ref().map(soundcraft_engine::autosave::Autosaver::flush) {
+            self.ui.status = crate::localized_format!("{status} Autosave failed: {e}", status = self.ui.status, e = e);
+        }
+    }
+
     /// The plan of the take waiting to be placed is on disk after all, once an autosave worked after one that
     /// failed: Stop's notice, while it shows, no longer says to fix the autosave before quitting.
     fn waiting_take_saved(&mut self) {
@@ -177,7 +200,8 @@ impl SoundApp {
     pub(super) fn queue_autosave(&mut self, root: std::path::PathBuf) {
         self.autosaved_rev = self.engine.revision;
         let w = self.autosaver.get_or_insert_with(|| soundcraft_engine::autosave::Autosaver::new(root));
-        w.write(self.engine.session_arc(), self.engine.path.clone(), self.take_plan.clone());
+        let stopped = self.take_plan_stopped && !self.engine.transport.recording;
+        w.write_plan(self.engine.session_arc(), self.engine.path.clone(), self.take_plan.clone(), stopped);
     }
 
     /// Write the session to its own folder under `root` and wait for it, for ever without a `limit`;
@@ -551,7 +575,7 @@ fn recovery_waits_for_the_open_sessions_unplaced_take_even_if_the_session_is_cle
     app.run("session.save_as", json!({"path":dir.path().join("Song.scraft")})).unwrap();
     assert!(!app.has_unsaved_changes());
     let track = app.engine.session().tracks[0].id;
-    let take = Take { track, path: dir.path().join("Vocal_01.wav"), channels: 1 };
+    let take = Take { track, path: dir.path().join("Vocal_01.wav"), channels: 1, bus: false };
     app.take_plan = Some(Recording {
         start: 0,
         pass: None,

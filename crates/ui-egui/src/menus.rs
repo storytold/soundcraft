@@ -138,6 +138,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, Option<&str>)] = &[
     ("ui.theme.export", "Export Look", "", None),
     ("ui.theme.import", "Import Look", "", None),
     ("ui.theme.look", "Choose Look", "", None),
+    ("ui.plugin_skin", "Plugin Skin", "", None),
     ("ui.reduce_visual_effects", "Reduce Visual Effects", "", None),
     ("ui.midi_output_compensation", "Delay Compensation for External MIDI Notes", "", None),
     ("ui.insert_slots", "Insert Slots Layout", "", None),
@@ -355,6 +356,15 @@ pub fn tree() -> Vec<MenuNode> {
         let children = vec![leaf("Set Room Tone"), leaf("Fill Gaps with Room Tone"), leaf("Clear Room Tone")];
         edit.children.insert(at, MenuNode { label: "Room Tone".into(), path: "Edit > Room Tone".into(), children });
     }
+    // Not in the incumbent catalog: they act like Transpose, on the notes selected in the MIDI
+    // Editor or on the selected clips, so they follow it.
+    if let Some(ops) =
+        roots.iter_mut().find(|n| n.path == "Event").and_then(|event| event.children.iter_mut().find(|n| n.path == "Event > MIDI Operations"))
+    {
+        let at = ops.children.iter().position(|n| n.path == "Event > MIDI Operations > Transpose...").map_or(ops.children.len(), |i| i + 1);
+        let leaf = |label: &str| MenuNode { label: label.into(), path: format!("Event > MIDI Operations > {label}"), children: Vec::new() };
+        ops.children.splice(at..at, [leaf("Reverse Notes"), leaf("Invert Pitches")]);
+    }
     // Not in the incumbent catalog, but the only UI path to an empty MIDI clip (#282).
     // It creates a clip rather than acting on the selected ones, so it leads the Clip menu.
     insert_path(&mut roots, "Clip > New MIDI Clip");
@@ -566,6 +576,7 @@ pub fn item_state(app: &SoundApp, path: &str, id: Option<&str>) -> (bool, bool) 
     } else {
         match id {
             Some("setup.preferences") => preferences_menu_enabled(app),
+            Some("edit.undo") if app.undo_takes_back_pick() => true,
             Some(CLIP_GAIN_DIALOG_COMMAND) => crate::dialogs::selected_audio_clip(&app.engine).is_some(),
             // Chosen with nothing selected it says "Select an audio clip." (see `menu_only`), as with some other clips selected.
             Some(i @ "clip.elastic_properties") => !app.engine.blocked_while_recording(i),
@@ -792,6 +803,7 @@ pub(crate) fn track_activation_label(session: &Session, targets: impl IntoIterat
 pub fn live_label(app: &SoundApp, id: Option<&str>) -> Option<String> {
     let e = &app.engine;
     match id? {
+        "edit.undo" if app.undo_takes_back_pick() => Some(crate::localization::text("Stop Waiting for the Plugin").into()),
         "edit.undo" => Some(e.undo_label().map_or_else(
             || crate::localization::text("Can't Undo").into(),
             |l| crate::localized_format!("Undo {l}", l = crate::localization::text(l)),
@@ -833,6 +845,8 @@ pub fn refuse_while_recording(app: &mut SoundApp, id: &str) -> Option<String> {
 /// Menu-style invocation: may open a dialog. A command that waits for the take being recorded is refused
 /// ([`refuse_while_recording`]); a caller that reports to someone checks that first.
 pub fn invoke_menu(app: &mut SoundApp, id: &str, path: &str) {
+    // The macOS menu bar comes here outside an update: the window never stands still for a plugin's try.
+    let _no_wait = soundcraft_mix::TryWaiting::set(false);
     // The native application menu is still accessible during publication. Treat its
     // Quit like a window close, deferring the ordinary save decision until success.
     if id == "app.quit" && crate::bounce::defer_close(app) {
@@ -914,7 +928,9 @@ pub fn invoke_menu(app: &mut SoundApp, id: &str, path: &str) {
         return;
     }
     let params = params_for(path, id);
-    let _ = crate::dialogs::run_or_ask(app, id, params);
+    if !crate::dialogs::ask_to_save(app, id, &params) {
+        app.run_chosen(id, params);
+    }
 }
 
 /// The Time Operations window on `op`: nothing changes until Apply is pressed.
@@ -959,6 +975,13 @@ fn menu_only(app: &mut SoundApp, id: &str) -> bool {
             app.ops.midi_op = "change velocity".into();
             app.ui.show_midi_ops = true;
         }
+        // On the notes selected in the MIDI Editor while it shows them, otherwise on the selected clips.
+        "event.reverse_notes" | "event.invert_pitches" => match crate::panels::midi_editor::selected_notes(app) {
+            Some(selected) => {
+                let _ = app.run(id, selected);
+            }
+            None => return false,
+        },
         // Sized to the track area on screen, as from the toolbar and shortcut; Alt doesn't make it a cancel here.
         "view.zoom_toggle" => crate::edit_window::zoom_toggle_to_track_area(app),
         // How the lengths change is chosen in the MIDI Operations window.
@@ -1022,8 +1045,7 @@ pub(crate) fn wants_dialog(id: &str) -> bool {
 /// `{}` brings it forward aimed at no slot (an insert goes on the selected track's first free slot); `{value: false}` closes it.
 fn plugin_slot_command(app: &mut SoundApp, p: &Value) -> Result<Value, String> {
     if p.get("value").and_then(Value::as_bool) == Some(false) {
-        app.plugin_slot.slot = None;
-        app.ui.show_plugin_slot = false;
+        crate::plugin_slot::SlotPanel::close(app);
         return Ok(json!({"value": false}));
     }
     if p.get("slot").is_none_or(Value::is_null) && p.get("track").is_none() {
@@ -1273,7 +1295,11 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
             toggle(&mut app.ui.show_audio_health)
         }
         "window.about" => toggle(&mut app.ui.show_about),
-        "window.midi_editor" => toggle(&mut app.ui.show_midi_editor),
+        "window.midi_editor" => {
+            let shown = toggle(&mut app.ui.show_midi_editor);
+            crate::midi_editor::patterns::close_name_if_hidden(app);
+            shown
+        }
         "window.midi_front" => {
             app.ui.show_midi_editor = true;
             app.ui.reveal_midi_editor = true;
@@ -1285,6 +1311,7 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
         }
         "window.midi_back" => {
             app.ui.show_midi_editor = false;
+            crate::midi_editor::patterns::close_name(app);
             json!({})
         }
         "window.automation" => toggle(&mut app.ui.show_automation),
@@ -1383,6 +1410,7 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
             app.ui.show_plugins = false;
             app.ui.show_plugin_browser = false;
             app.ui.show_plugin_slot = false;
+            app.plugin_slot.bump_target_gen();
             app.ui.show_session_info = false;
             app.ui.show_audio_health = false;
             app.ui.show_tuner = false;
@@ -1455,6 +1483,7 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
             app.ui.theme = mode;
             json!({"mode": mode.id()})
         }
+        "ui.plugin_skin" => return Some(crate::skin::command(app, p)),
         "ui.reduce_visual_effects" => {
             let Some(mode) = p.get("mode").and_then(Value::as_str) else {
                 return Some(Ok(json!({"mode": app.ui.reduce_visual_effects.id()})));
