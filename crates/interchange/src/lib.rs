@@ -7,7 +7,7 @@ pub mod aaf;
 pub mod level;
 
 use serde::{Deserialize, Serialize};
-use soundcraft_model::{ChannelFormat, Clip, ClipId, MAX_NAME_CHARS, Session, Source, SourceId, Track, TrackId, TrackKind};
+use soundcraft_model::{ChannelFormat, Clip, ClipId, FileFormat, MAX_NAME_CHARS, Session, Source, SourceId, Track, TrackId, TrackKind};
 use soundcraft_time::{FrameRate, MAX_POSITION, SampleRate};
 use std::collections::HashMap;
 
@@ -74,6 +74,9 @@ pub struct Media {
     /// `path` is then only where to look first, and may be empty.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file_reference: Option<soundcraft_model::MediaIdentity>,
+    /// Remember the header seen at preview. Older plans without this field use WAV for copied audio.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub aiff: bool,
     pub key: String,
     pub name: String,
     pub path: String,
@@ -218,7 +221,12 @@ pub fn build_session(plan: Plan) -> Result<Imported> {
             channels: m.channels,
             frames: m.frames,
             sample_rate: m.sample_rate,
-            format: if m.file_reference.is_some() { soundcraft_model::FileFormat::Mxf } else { aaf::pcm_format(std::path::Path::new(&m.path)) },
+            format: match (m.file_reference.is_some(), m.aiff) {
+                (true, false) => FileFormat::Mxf,
+                (false, true) => FileFormat::Aiff,
+                (false, false) => FileFormat::Wav,
+                (true, true) => return Err(invalid("an MXF recording cannot also be an AIFF")),
+            },
             media_identity: m.file_reference.clone(),
             original_media_identity: None,
             reference: Default::default(),
@@ -305,6 +313,7 @@ mod tests {
             warnings: vec![],
             sources: vec![Media {
                 file_reference: None,
+                aiff: false,
                 key: "s".into(),
                 name: "src".into(),
                 path: "a.wav".into(),
@@ -325,6 +334,24 @@ mod tests {
                 }],
             }],
         }
+    }
+    #[test]
+    fn a_wav_plan_keeps_the_old_shape_and_an_mxf_cannot_claim_both_containers() {
+        let mut p = plan();
+        p.sources[0].path = "renamed.aif".into();
+        let wire = serde_json::to_value(&p).unwrap();
+        assert!(wire["sources"][0].get("aiff").is_none());
+        let built = build_session(serde_json::from_value(wire).unwrap()).unwrap();
+        assert_eq!(built.session.sources[0].format, FileFormat::Wav);
+
+        p.sources[0].aiff = true;
+        p.sources[0].file_reference = Some(soundcraft_model::MediaIdentity::Mxf {
+            file_package_umid: [1; 32],
+            aaf_source_slot: None,
+            mxf_track_id: None,
+            material_package_umid: None,
+        });
+        assert!(build_session(p).is_err());
     }
     #[test]
     fn positions_offsets_handles_and_roundtrip() {

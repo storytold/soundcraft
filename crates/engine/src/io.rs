@@ -5729,7 +5729,8 @@ pub struct LocalMedia {
 #[cfg(not(target_arch = "wasm32"))]
 impl soundcraft_interchange::aaf::MediaResolver for LocalMedia {
     fn resolve(&mut self, locator: &Path) -> std::result::Result<soundcraft_interchange::aaf::MediaInfo, soundcraft_interchange::aaf::MediaError> {
-        use soundcraft_interchange::aaf::{MediaError, MediaInfo, pcm_format, wav_info};
+        use soundcraft_interchange::aaf::{MediaError, MediaInfo, wav_info};
+        use std::io::{Read as _, Seek as _};
         let (path, relinked_from) = match &self.media_dir {
             // The locator itself is read: one naming another computer or a device (text from the
             // AAF file) is refused from its text alone, before anything looks it up. One that only
@@ -5787,16 +5788,14 @@ impl soundcraft_interchange::aaf::MediaResolver for LocalMedia {
         }
         // Its real path (on a mapped drive, the share).
         crate::file_access::check_read_canonical(&path).map_err(MediaError::Invalid)?;
-        let file = std::fs::File::open(&path).map_err(|e| MediaError::Invalid(format!("{}: {e}", path.display())))?;
+        let mut file = std::fs::File::open(&path).map_err(|e| MediaError::Invalid(format!("{}: {e}", path.display())))?;
         let invalid = |why: String| MediaError::Invalid(format!("{}: {why}", path.display()));
-        let (channels, frames, sample_rate) = if pcm_format(&path) == FileFormat::Aiff {
-            // Open only uncompressed AIFF. The native reader probes COMM and SSND on the
-            // authorized handle without loading the samples of every file in the turnover.
-            let mut header = [0; 12];
-            craft_audio::ByteSource::read_at(&file, 0, &mut header).map_err(|e| invalid(e.to_string()))?;
-            if !crate::aaf::is_pcm_aiff(&header) {
-                return Err(invalid("Expected a PCM AIFF file".into()));
-            }
+        // The locator names the file. Its header tells us which reader to use.
+        // Start both readers at zero on the same authorized handle, including on Windows.
+        let mut header = [0; 12];
+        file.read_exact(&mut header).and_then(|()| file.rewind()).map_err(|e| invalid(e.to_string()))?;
+        let aiff = crate::aaf::is_pcm_aiff(&header);
+        let (channels, frames, sample_rate) = if aiff {
             let decoder = craft_audio::Decoder::open(file, None, &Default::default()).map_err(|e| invalid(e.to_string()))?;
             let info = decoder.info();
             (info.channels, info.frames, info.sample_rate)
@@ -5804,7 +5803,7 @@ impl soundcraft_interchange::aaf::MediaResolver for LocalMedia {
             let info = wav_info(std::io::BufReader::new(file)).map_err(invalid)?;
             (info.channels, info.frames, info.sample_rate)
         };
-        Ok(MediaInfo { path: path.display().to_string(), relinked_from, channels, frames, sample_rate })
+        Ok(MediaInfo { path: path.display().to_string(), relinked_from, channels, frames, sample_rate, aiff })
     }
 }
 

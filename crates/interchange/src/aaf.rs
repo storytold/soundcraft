@@ -150,16 +150,6 @@ const SF_STRONG_VECTOR: u16 = 0x32;
 const SF_STRONG_SET: u16 = 0x3A;
 const SF_WEAK_REF: u16 = 0x02;
 
-/// Expected container of a copied PCM source. Keep the original WAV rule for
-/// extensionless locators. The host verifies the bytes again when reading the file.
-pub fn pcm_format(path: &Path) -> soundcraft_model::FileFormat {
-    if path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("aif") || ext.eq_ignore_ascii_case("aiff")) {
-        soundcraft_model::FileFormat::Aiff
-    } else {
-        soundcraft_model::FileFormat::Wav
-    }
-}
-
 /// Media properties of one external source, checked by the caller.
 #[derive(Debug, Clone)]
 pub struct MediaInfo {
@@ -171,6 +161,8 @@ pub struct MediaInfo {
     pub channels: u16,
     pub frames: u64,
     pub sample_rate: u32,
+    /// True for a PCM AIFF header, regardless of the locator's extension.
+    pub aiff: bool,
 }
 
 #[derive(Debug)]
@@ -1053,6 +1045,7 @@ impl<F: Read + Seek> Builder<'_, F> {
             channels: info.channels,
             frames: info.frames,
             sample_rate: info.sample_rate,
+            aiff: info.aiff,
         });
         Ok((key, offset))
     }
@@ -1280,7 +1273,7 @@ fn turnover_plan(cut: turnover::Turnover, options: &AafOptions, media: &mut dyn 
     let mut missing = Vec::new();
     for (i, src) in cut.sources.iter().enumerate() {
         let locator = src.locator.as_deref().map(|url| locator_path(url, options.base_dir));
-        let (path, channels, file_reference) = if op_atom(src) {
+        let (path, channels, file_reference, aiff) = if op_atom(src) {
             if src.channels != Some(1) {
                 return Err(fail(format!("{}: only mono MXF recordings can be imported", src.name)));
             }
@@ -1292,7 +1285,7 @@ fn turnover_plan(cut: turnover::Turnover, options: &AafOptions, media: &mut dyn 
             };
             // A locator that can't be followed here is no loss: the file package names the recording.
             let path = locator.and_then(Result::ok).and_then(|p| p.to_str().map(str::to_owned)).unwrap_or_default();
-            (path, 1, Some(identity))
+            (path, 1, Some(identity), false)
         } else {
             let locator = locator.ok_or_else(|| fail(format!("{}: no file locator", src.name)))??;
             if wav_only && src.physical_track.unwrap_or(0) > 1 {
@@ -1331,12 +1324,12 @@ fn turnover_plan(cut: turnover::Turnover, options: &AafOptions, media: &mut dyn 
             if src.physical_track.unwrap_or(0) > 0 && info.channels != 1 {
                 return Err(fail(format!("Physical channel selection unsupported: {file}")));
             }
-            (info.path, info.channels, None)
+            (info.path, info.channels, None, info.aiff)
         };
         let stem = || Path::new(&path).file_stem().and_then(|v| v.to_str()).unwrap_or("Audio").to_owned();
         let name = if src.name.is_empty() { stem() } else { src.name.clone() };
         placed.push(Some(sources.len()));
-        sources.push(Media { file_reference, key: i.to_string(), name, path, channels, frames: src.frames, sample_rate: src.sample_rate });
+        sources.push(Media { file_reference, key: i.to_string(), name, path, channels, frames: src.frames, sample_rate: src.sample_rate, aiff });
     }
     let Some(sample_rate) = sources.first().map(|s| s.sample_rate) else {
         return Err(no_audio_sources(missing.iter().map(|(_, path, _)| path.as_str())));

@@ -3076,7 +3076,7 @@ fn an_aaf_that_ends_like_an_omf_is_still_read_as_aaf() {
 struct AnyMedia;
 impl MediaResolver for AnyMedia {
     fn resolve(&mut self, locator: &std::path::Path) -> Result<MediaInfo, MediaError> {
-        Ok(MediaInfo { path: locator.to_string_lossy().into(), relinked_from: None, channels: 2, frames: 384_000, sample_rate: 48_000 })
+        Ok(MediaInfo { path: locator.to_string_lossy().into(), relinked_from: None, channels: 2, frames: 384_000, sample_rate: 48_000, aiff: false })
     }
 }
 
@@ -3332,7 +3332,7 @@ fn linked_aiff(channels: u32, extension: &str, sample_rate: u32) -> (DocAaf, Pat
     let f = DocAaf::new();
     let folder = f.dir.join("OMFI MediaFiles");
     std::fs::create_dir(&folder).unwrap();
-    let name = format!("Room tone.{extension}");
+    let name = if extension.is_empty() { "Room tone".to_owned() } else { format!("Room tone.{extension}") };
     let path = folder.join(&name);
     let frames = 9600;
     let mut audio = AudioBuffer { sample_rate, channels: vec![vec![0.0; frames]; channels as usize] };
@@ -3407,6 +3407,47 @@ fn linked_aiff_keeps_its_edit_and_plays_after_save_and_reopen() {
         reopened.execute("session.open", &saved).unwrap();
         assert_eq!(reopened.session().sources[0].format, soundcraft_model::FileFormat::Wav);
         assert_eq!(before, check(&reopened));
+    }
+}
+
+#[test]
+fn linked_pcm_header_keeps_a_wav_named_aif_and_refuses_a_later_swap() {
+    let (f, path) = linked_aiff(1, "aif", 48000);
+    let dir = path.parent().unwrap();
+    let original = std::fs::read(&path).unwrap();
+    let audio = AudioBuffer { sample_rate: 48000, channels: vec![vec![-0.5; 9600]] };
+    let wav = craft_audio::encode(&audio, &EncodeOptions::new(craft_audio::EncodeFormat::Wav).with_bit_depth(BitDepth::Int16)).unwrap();
+    std::fs::write(&path, wav).unwrap();
+    let mut e = Engine::default();
+    let p = e.execute("file.preview_aaf", &json!({"path": f.path(), "media_dir": dir})).unwrap();
+    let import = json!({"plan": p["plan"], "media_dir": dir, "selected": [0]});
+    e.execute("file.import_aaf", &import).unwrap();
+    let s = e.session();
+    assert_eq!(s.sources[0].format, soundcraft_model::FileFormat::Wav);
+    assert_eq!(s.pool.get(s.sources[0].id).unwrap().channel(0).unwrap()[193], -0.5);
+
+    // Same name, rate, channel count and length. The container accepted at preview still matters.
+    std::fs::write(&path, original).unwrap();
+    let mut other = existing();
+    let before = other.session().to_json().unwrap();
+    assert!(other.execute("file.import_aaf", &import).unwrap_err().to_string().contains("media changed since analysis"));
+    assert_eq!(other.session().to_json().unwrap(), before);
+}
+
+#[test]
+fn linked_pcm_header_finds_aiff_with_a_wav_suffix_or_no_suffix() {
+    for ext in ["wav", ""] {
+        let (f, path) = linked_aiff(2, ext, 44100);
+        let dir = path.parent().unwrap();
+        let mut e = Engine::default();
+        let p = e.execute("file.preview_aaf", &json!({"path": f.path(), "media_dir": dir})).unwrap();
+        e.execute("file.import_aaf", &json!({"plan": p["plan"], "media_dir": dir, "selected": [0]})).unwrap();
+        let s = e.session();
+        assert_eq!(s.sources[0].format, soundcraft_model::FileFormat::Aiff);
+        let c = &s.tracks[0].clips()[0];
+        assert_eq!((c.start, c.length, c.source_offset()), (5292, 7056, 73));
+        let out = soundcraft_mix::render_range(s, soundcraft_time::Range::new(0, 14000), 64);
+        assert!(out[0][5412] > 0.1 && out[1][5412] < -0.2);
     }
 }
 
