@@ -1790,6 +1790,13 @@ fn a_file_too_long_to_hold_in_memory_is_refused_up_front_for_a_media_folder_copy
     assert!(err.contains("too long to copy into a Media Folder") && err.contains("into the session"), "{err}");
     assert_eq!(files_in(&media), 0);
     drop(_limit);
+    // A session with no room left refuses a short file for that, not for its length, whether or not
+    // the file says how long it is.
+    for short in [flac, unknown_length_flac(&dir, "stream.flac")] {
+        let err = crate::io::decode_into(&short, 48_000, crate::SrcQuality::Better, 0, &e.media_catalog, &media).unwrap_err().to_string();
+        assert!(err.contains("already in the session") && !err.contains("too long"), "{err}");
+    }
+    assert_eq!(files_in(&media), 0);
     let _ = std::fs::remove_dir_all(&dir);
 }
 

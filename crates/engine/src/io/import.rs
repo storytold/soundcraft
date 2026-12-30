@@ -122,8 +122,11 @@ pub(crate) fn decode_whole(bytes: &[u8], ext: Option<&str>, room: u64) -> std::r
 /// `why`, unless `reason`, the decoder's, says that the computer has no memory left for the audio:
 /// then the session's own limit isn't what refuses it.
 fn size_refusal<'a>(reason: &str, why: &'a str) -> &'a str {
-    if reason.starts_with("cannot allocate") { "too large for the memory this computer has left" } else { why }
+    if reason.starts_with("cannot allocate") { NO_MEMORY } else { why }
 }
+
+/// Why audio is refused that the computer has no memory left for.
+const NO_MEMORY: &str = "too large for the memory this computer has left";
 
 #[cfg(test)]
 thread_local! {
@@ -785,7 +788,7 @@ pub fn decode_import_into(path: &str, rate: u32, quality: SrcQuality, room: u64,
             in_place: None,
         }),
         // It turned out longer than its header said: convert it after all.
-        (Err(Decoded::TooLarge(_)), Some(large)) => {
+        (Err(Decoded::TooLong(_) | Decoded::NoRoom(_)), Some(large)) => {
             drop(bytes);
             streamed(false, large)
         }
@@ -840,16 +843,19 @@ fn decode_in_place(path: &str, _: u32, _: SrcQuality, _: Option<String>, _: &dyn
     Err(EngineError::Io(format!("{path}: not played from disk here")))
 }
 
-/// Why an in-memory decode failed: the audio is too long to hold in memory, or anything else.
+/// Why an in-memory decode failed.
 enum Decoded {
-    TooLarge(String),
+    /// The audio is longer than an import holds in memory.
+    TooLong(String),
+    /// The session or the computer has no room left for it.
+    NoRoom(String),
     Failed(EngineError),
 }
 
 impl From<Decoded> for EngineError {
     fn from(d: Decoded) -> EngineError {
         match d {
-            Decoded::TooLarge(why) => EngineError::Io(why),
+            Decoded::TooLong(why) | Decoded::NoRoom(why) => EngineError::Io(why),
             Decoded::Failed(e) => e,
         }
     }
@@ -870,15 +876,20 @@ pub fn decode_into(
     let file = Path::new(path);
     let name = file.file_name().and_then(OsStr::to_str).unwrap_or("Audio");
     // A copy is written whole from memory, so a file too long to hold there is refused up front,
-    // before it is read, and the session import (which converts it to disk) is offered instead.
+    // before it is read, and the session import (which converts it to disk) is offered instead. One
+    // that there is only no room for, in the session or in memory, is refused with that reason.
     let too_long = || EngineError::Io(format!("{name}: too long to copy into a Media Folder; import it into the session instead"));
     let limit = limit_within(room, import_limit(), "");
-    if matches!(length_at(file, rate, limit.0), Length::TooLong) {
-        return Err(too_long());
+    let longer_than = |samples| matches!(length_at(file, rate, samples), Length::TooLong);
+    if longer_than(limit.0) {
+        // (a file too long also for a session holding nothing is not refused for what this one holds)
+        let no_room = limit.1 == NO_ROOM && !longer_than(import_limit());
+        return Err(if no_room { EngineError::Io(format!("{name}: {NO_ROOM}")) } else { too_long() });
     }
     let bytes = read_file(path)?;
     let (info, audio) = decode_in_memory(name, &bytes, rate, quality, limit).map_err(|d| match d {
-        Decoded::TooLarge(_) => too_long(),
+        Decoded::TooLong(_) => too_long(),
+        Decoded::NoRoom(why) => EngineError::Io(why),
         Decoded::Failed(e) => e,
     })?;
     drop(bytes);
@@ -953,10 +964,10 @@ impl PreparedMovie {
     }
 
     /// This movie, whose soundtrack had nowhere to be converted to because of `why`: when it is missing because it is
-    /// too long to hold in memory, its error says so.
+    /// too long to hold in memory, or there is no memory left for it, its error says so.
     pub fn without_a_folder(mut self, why: &str) -> PreparedMovie {
         if let Err(EngineError::Io(e)) = &mut self.audio
-            && e.contains(TOO_LARGE)
+            && (e.contains(TOO_LARGE) || e.contains(NO_MEMORY))
         {
             e.push_str(&format!(" (nowhere to convert it to: {why})"));
         }
@@ -1064,14 +1075,21 @@ fn decode_in_memory(
 ) -> std::result::Result<(craft_audio::AudioInfo, Arc<SourceAudio>), Decoded> {
     let ext = Path::new(name).extension().and_then(OsStr::to_str).map(str::to_ascii_lowercase);
     let opts = craft_audio::DecodeOptions::default().with_max_samples(limit as u64);
-    let (info, buf) = craft_audio::decode_with(bytes, ext.as_deref(), &opts).map_err(|err| match err {
-        craft_audio::AudioError::TooLarge(reason) if !full.is_empty() => Decoded::TooLarge(format!("{name}: {}", size_refusal(&reason, full))),
-        craft_audio::AudioError::TooLarge(_) => Decoded::TooLarge(format!("{name}: {err}")),
+    let (info, buf) = craft_audio::decode_with(bytes, ext.as_deref(), &opts).map_err(|err| match &err {
+        craft_audio::AudioError::TooLarge(reason) => match size_refusal(reason, full) {
+            // Nothing but its length refuses it: the decoder says how long it may be.
+            "" => Decoded::TooLong(format!("{name}: {err}")),
+            why => Decoded::NoRoom(format!("{name}: {why}")),
+        },
         _ => Decoded::Failed(EngineError::Io(format!("{name}: {err}"))),
     })?;
     let buf = at_rate(buf, rate, quality, limit).map_err(|e| {
         let why = format!("{name}: {}", e.message(if full.is_empty() { TOO_LARGE } else { full }));
-        if matches!(e, RateError::Ratio { .. }) { Decoded::Failed(EngineError::Io(why)) } else { Decoded::TooLarge(why) }
+        match e {
+            RateError::Ratio { .. } => Decoded::Failed(EngineError::Io(why)),
+            RateError::TooLarge if full.is_empty() => Decoded::TooLong(why),
+            RateError::TooLarge | RateError::Memory => Decoded::NoRoom(why),
+        }
     })?;
     if buf.frames() == 0 {
         return Err(Decoded::Failed(EngineError::Io(format!("{name}: no audio"))));
@@ -1318,9 +1336,15 @@ fn decode_blocks(
             if sink.is_none() {
                 let frames = held[0].len() + block.first().map_or(0, Vec::len);
                 let fits = hold && frames * width <= limit && holds(frames as f64, width as f64, from, rate, limit);
-                if fits && held.iter_mut().zip(&block).all(|(h, b)| h.try_reserve(b.len()).is_ok()) {
-                    held.iter_mut().zip(block).for_each(|(h, b)| h.extend(b));
-                    continue;
+                if fits {
+                    if held.iter_mut().zip(&block).all(|(h, b)| h.try_reserve(b.len()).is_ok()) {
+                        held.iter_mut().zip(block).for_each(|(h, b)| h.extend(b));
+                        continue;
+                    }
+                    // With nowhere to write it, the lack of memory is what refuses it.
+                    if large.is_none() {
+                        return Err(io(NO_MEMORY.into()));
+                    }
                 }
                 // Too long to hold: write what is held so far, and the rest after it.
                 let large = large.ok_or_else(too_large)?;
