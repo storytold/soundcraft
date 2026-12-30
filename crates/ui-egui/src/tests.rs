@@ -3504,6 +3504,31 @@ fn a_file_dropped_on_an_alternate_playlist_lane_lands_on_its_track() {
     assert_eq!((s.tracks.len(), s.track(audio).unwrap().clips().len()), (1, 1));
 }
 
+/// A file kept online (OneDrive, iCloud) dragged in from outside is read once it is released, not while it hovers.
+/// Only Windows lets a test mark a file as kept online.
+#[cfg(windows)]
+#[test]
+fn a_file_kept_online_is_read_when_it_is_dropped_and_not_while_it_hovers() {
+    use std::io::Write;
+    use std::os::windows::fs::OpenOptionsExt;
+    const FILE_ATTRIBUTE_OFFLINE: u32 = 0x1000;
+    let (ctx, mut app, audio) = drop_app();
+    let here = drop_tone("hover-here.wav");
+    let away = here.with_file_name("hover-away.wav");
+    let _ = std::fs::remove_file(&away);
+    let mut file = std::fs::OpenOptions::new().write(true).create_new(true).attributes(FILE_ATTRIBUTE_OFFLINE).open(&away).unwrap();
+    file.write_all(&std::fs::read(&here).unwrap()).unwrap();
+    drop(file);
+    let p = drop_lane_point(&app, audio);
+    for _ in 0..3 {
+        drop_frame(&mut app, &ctx, Some(p), &[&away], &[]);
+    }
+    assert_eq!(app.file_drops.hover_starts, 0, "hovering doesn't read it");
+    drop_frame(&mut app, &ctx, Some(p), &[], &[&away]);
+    drop_settle(&mut app, &ctx);
+    assert_eq!(app.engine.session().track(audio).unwrap().clips().len(), 1, "releasing it does");
+}
+
 /// A Kick track whose volume rides -10 dB from 0 to 8 s, then up to 0 dB at 16 s, in `mode`.
 /// Returns the app, the track and samples per second.
 fn kick_ride(mode: &str) -> (SoundApp, TrackId, i64) {
