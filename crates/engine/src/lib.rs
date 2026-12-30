@@ -17,6 +17,7 @@ pub mod edit;
 pub mod feature_names;
 pub mod file_access;
 pub mod folders;
+pub mod hosted;
 pub mod inspect;
 pub mod io;
 #[cfg(test)]

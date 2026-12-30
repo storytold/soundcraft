@@ -1667,8 +1667,11 @@ fn move_track(e: &mut Engine, p: &Value) -> Result<Value> {
 
 /// Whether `track.commit` would play one of the tracks through a hosted plugin.
 pub(crate) fn commit_runs_hosted_plugins(e: &Engine, p: &Value) -> bool {
-    let hosted = |t: &Track| t.mixer.inserts.iter().flatten().chain(&t.instrument).any(|i| soundcraft_mix::is_third_party(&i.plugin));
-    tracks_required(e, "track.commit", p).is_ok_and(|tracks| tracks.iter().filter_map(|t| e.session().track(*t)).any(hosted))
+    tracks_required(e, "track.commit", p).is_ok_and(|tracks| tracks.iter().filter_map(|t| e.session().track(*t)).any(has_hosted_plugins))
+}
+
+pub(crate) fn has_hosted_plugins(t: &Track) -> bool {
+    t.mixer.inserts.iter().flatten().chain(&t.instrument).any(|i| soundcraft_mix::is_third_party(&i.plugin))
 }
 
 fn commit(e: &mut Engine, p: &Value) -> Result<Value> {

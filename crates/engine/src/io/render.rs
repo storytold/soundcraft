@@ -168,15 +168,7 @@ pub fn commit_track(e: &mut Engine, t: TrackId) -> Result<Option<TrackId>> {
     let range = Range::new(0, end);
     let name = format!("{}.cm", tr.name);
     let mixer = tr.mixer.clone();
-    let run = |out: &mut RenderOut| {
-        let mut render = soundcraft_mix::PreFaderRender::new(s, t, range);
-        checked_blocks(s, t, range, &tr.name, || {
-            while let Some((block, n)) = render.next_block() {
-                out(block, n)?;
-            }
-            Ok(())
-        })
-    };
+    let run = |out: &mut RenderOut| checked_blocks(s, t, range, &tr.name, || crate::hosted::render_pre_fader(s, t, range, out));
     let audio = render_audio(s, RenderFolder::for_session(e).as_ref(), &Render { name: &name, channels: fmt.channels(), frames, run: &run })?;
     let s = e.session_mut();
     let src = add_rendered(s, &name, audio);
@@ -960,17 +952,53 @@ mod long_render_tests {
         }
     }
 
-    /// A hosted plugin stays on the thread that made it, so a commit through one doesn't leave it.
+    /// A commit through a hosted plugin says that this thread has to render it, and doesn't run without.
     #[test]
-    fn a_commit_through_a_hosted_plugin_does_not_run_apart() {
+    fn a_commit_through_a_hosted_plugin_asks_for_this_thread() {
         let (mut e, t, _) = session_with_a_clip();
         e.execute("track.new", &json!({"format": "stereo"})).unwrap();
         let other = e.session().tracks[1].id;
         e.session_mut().track_mut(other).unwrap().mixer.inserts[1] = Some(soundcraft_model::Insert::new("clap:does.not.exist"));
         for command in ["track.commit", "track.bounce"] {
-            let commit = |tracks: Value| e.work(command, &json!({"tracks": tracks})).is_ok();
-            assert!(commit(json!([t])) && !commit(json!([other.0])) && !commit(json!([t, other.0])), "{command}");
+            let work = |tracks: Value| e.work(command, &json!({"tracks": tracks})).unwrap();
+            let asks = |tracks: Value| work(tracks).hosted().is_some();
+            assert!(!asks(json!([t])) && asks(json!([other.0])) && asks(json!([t, other.0])), "{command}");
+            assert!(work(json!([t])).run().is_ok() && work(json!([other.0])).run().is_err(), "{command}");
         }
+    }
+
+    /// When the disk fills up, the thread with the hosted plugins renders the track again, for memory.
+    #[test]
+    fn a_disk_that_fills_up_has_the_hosted_plugins_play_again() {
+        use super::super::import::BLOCKS_UNTIL_FULL;
+        let dir = Dir::new("hosted-full");
+        let (mut e, t, _) = session_with_a_clip();
+        // (not installed: it stands for one, and lets the sound through)
+        e.session_mut().tracks[0].mixer.inserts[1] = Some(soundcraft_model::Insert::new("clap:does.not.exist"));
+        save_session(&mut e, &dir.session("Song")).unwrap();
+        let files = dir.audio_files("Song").len();
+        let params = json!({"tracks": [t]});
+        let mut work = e.work("track.commit", &params).unwrap();
+        let mut hosted = work.hosted().unwrap();
+        let worker = std::thread::spawn(move || {
+            let _threshold = StreamThreshold::set(1_000);
+            BLOCKS_UNTIL_FULL.set(Some(3));
+            let done = work.run();
+            (done, BLOCKS_UNTIL_FULL.take())
+        });
+        while !worker.is_finished() {
+            hosted.step(|| true);
+            std::thread::yield_now();
+        }
+        let (done, left) = worker.join().unwrap();
+        assert_eq!(left, Some(0), "the render got as far as the full disk");
+        assert!(e.offer_work(done.unwrap()));
+        e.execute("track.commit", &params).unwrap();
+        let made = e.session().sources.last().unwrap().id;
+        assert!(soundcraft_mix::streamed(&audio(&e, made)).is_none());
+        assert_eq!(dir.audio_files("Song").len(), files);
+        let start = &samples(&e, made)[0][..LEN as usize];
+        assert!(start[..4_000].iter().any(|x| x.abs() > 0.5) && start[20_000..].iter().any(|x| x.abs() > 0.5));
     }
 
     /// What a plugin's window, playback or a scroll changes meanwhile is kept, and Undo takes back

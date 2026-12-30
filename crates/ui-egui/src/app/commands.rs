@@ -3,7 +3,7 @@ use soundcraft_engine::cmd::{send_level_target, send_slot_target};
 use soundcraft_model::Session;
 
 /// Whether command `id` saves or renders what the plugins are set to.
-fn stores_plugin_settings(id: &str) -> bool {
+pub(crate) fn stores_plugin_settings(id: &str) -> bool {
     id.starts_with("session.save") || id.starts_with("file.bounce") || matches!(id, "track.save_preset" | "track.commit" | "track.bounce")
 }
 
@@ -130,9 +130,10 @@ impl SoundApp {
                 self.ui.status = crate::localization::text(why).to_string();
                 return Err(why.to_string());
             }
-        } else if stores_plugin_settings(id) {
+        } else if stores_plugin_settings(id) && !self.engine.has_offer() {
             // Third-party plugins keep state the session can't see: store it first, so it is
-            // saved and heard however the command was reached.
+            // saved and heard however the command was reached. (A command that ran in the background
+            // did that when it started, and a session changed now would cost its result.)
             self.capture_plugin_states();
         }
         let mut params = params;

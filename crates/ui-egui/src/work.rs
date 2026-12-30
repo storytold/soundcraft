@@ -4,12 +4,15 @@
 //! it always does ([`soundcraft_engine::Engine::offer_work`]), only putting the result in place: until
 //! then the session is untouched, so Cancel, an error, Quit or a crash leaves it as it was. A command
 //! that is done at once shows no window, and calls from the control channel return when it is done.
+//! Hosted plugins stay on this thread: a Commit through one is rendered here, a slice per frame as
+//! Bounce Mix is, while the worker writes the file ([`HostedRender`]).
 
 use crate::SoundApp;
 use crate::theme::{Tokens, bold};
 use serde_json::Value;
 use soundcraft_dsp::follow::Follow;
 use soundcraft_engine::file_access;
+use soundcraft_engine::hosted::HostedRender;
 use soundcraft_engine::work::Done;
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
@@ -42,7 +45,26 @@ struct Running {
     /// The folders in force when it was asked for: an agent's command stays inside the agent's folders.
     roots: Option<Arc<file_access::AutomationRoots>>,
     follow: Arc<Follow>,
+    /// Renders its hosted plugins, on this thread.
+    hosted: Option<HostedRender>,
     rx: Worker,
+}
+
+impl Running {
+    /// Waits for the command to be done, for `wait` at most, and renders its hosted plugins meanwhile.
+    fn wait(&mut self, wait: Duration) -> Result<Result<Done, String>, mpsc::RecvTimeoutError> {
+        let Some(hosted) = &mut self.hosted else { return self.rx.recv_timeout(wait) };
+        let until = Instant::now() + wait;
+        loop {
+            hosted.step(|| Instant::now() < until);
+            // (in short waits: the worker may ask for the next track)
+            let left = until.saturating_duration_since(Instant::now());
+            match self.rx.recv_timeout(left.min(Duration::from_millis(1))) {
+                Err(mpsc::RecvTimeoutError::Timeout) if !left.is_zero() => {}
+                done => return done,
+            }
+        }
+    }
 }
 
 impl Default for Works {
@@ -78,6 +100,8 @@ impl Works {
     fn stop(&mut self) {
         if let Some(r) = self.running.take() {
             r.follow.cancel();
+            // (its worker may be waiting for audio that no longer comes)
+            drop(r.hosted);
             self.stopping.push(r.rx);
         }
     }
@@ -96,9 +120,12 @@ pub(crate) fn run(app: &mut SoundApp, id: &str, params: Value) -> Result<Value, 
     if now {
         return app.run(id, params);
     }
+    if crate::app::commands::stores_plugin_settings(id) {
+        app.capture_plugin_states();
+    }
     // (when the command isn't available, running it says why)
-    let Ok(work) = app.engine.work(id, &params) else { return app.run(id, params) };
-    let (roots, follow) = (file_access::current(), work.follow());
+    let Ok(mut work) = app.engine.work(id, &params) else { return app.run(id, params) };
+    let (roots, follow, hosted) = (file_access::current(), work.follow(), work.hosted());
     let (tx, rx) = mpsc::channel();
     let confined = roots.clone();
     let job = move || {
@@ -108,8 +135,8 @@ pub(crate) fn run(app: &mut SoundApp, id: &str, params: Value) -> Result<Value, 
         return app.run(id, params);
     }
     let name = name(id, &params);
-    let running = Running { id: id.into(), params, name, roots, follow, rx };
-    match running.rx.recv_timeout(app.work.wait) {
+    let mut running = Running { id: id.into(), params, name, roots, follow, hosted, rx };
+    match running.wait(app.work.wait) {
         Err(mpsc::RecvTimeoutError::Timeout) => {
             app.work.running = Some(running);
             Ok(Value::Null)
@@ -145,12 +172,13 @@ fn finish(app: &mut SoundApp, r: Running, done: Result<Done, String>) -> Result<
 /// Finishes the running command once it is done. Called every frame from `logic`.
 pub(crate) fn step(app: &mut SoundApp, ctx: &egui::Context) {
     app.work.stopping.retain(|rx| matches!(rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
-    let Some(r) = &app.work.running else { return };
+    let Some(r) = &mut app.work.running else { return };
+    let rendering = r.hosted.as_mut().is_some_and(|h| h.step(crate::bounce::slice()));
     let done = match r.rx.try_recv() {
         Ok(done) => done,
         Err(mpsc::TryRecvError::Empty) => {
             // The worker is looked at once a frame.
-            ctx.request_repaint_after(Duration::from_millis(50));
+            ctx.request_repaint_after(if rendering { Duration::ZERO } else { Duration::from_millis(50) });
             return;
         }
         Err(mpsc::TryRecvError::Disconnected) => Err(STOPPED.into()),
@@ -314,6 +342,16 @@ mod tests {
         start(&mut app);
         wait(&mut app);
         assert!(app.engine.can_undo());
+    }
+
+    /// macOS can end the app without Quit, and the plugin hosts shut down right after.
+    #[test]
+    fn the_app_ending_without_quit_stops_what_runs() {
+        let mut app = app_with_a_clip();
+        let before = app.engine.session_arc();
+        start(&mut app);
+        app.stop_background_work();
+        assert!(!app.work.busy() && app.bounce.is_none() && Arc::ptr_eq(&before, &app.engine.session_arc()));
     }
 
     #[test]

@@ -55,14 +55,14 @@ pub fn refuses_session_switch(app: &mut SoundApp) -> bool {
 
 /// Whether to render another block in this call: for 30 ms.
 #[cfg(not(target_arch = "wasm32"))]
-fn slice() -> impl FnMut() -> bool {
+pub(crate) fn slice() -> impl FnMut() -> bool {
     let until = std::time::Instant::now() + std::time::Duration::from_millis(30);
     move || std::time::Instant::now() < until
 }
 
 /// The browser has no `Instant` (it panics there), so a call renders 32 blocks.
 #[cfg(target_arch = "wasm32")]
-fn slice() -> impl FnMut() -> bool {
+pub(crate) fn slice() -> impl FnMut() -> bool {
     let mut blocks = 32;
     move || {
         blocks -= 1;
