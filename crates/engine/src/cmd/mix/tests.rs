@@ -4478,3 +4478,48 @@ fn a_grouped_delay_keeps_its_own_right_side_unless_it_is_linked_itself() {
     });
     assert_eq!(times, [(500.0, 500.0), (500.0, 100.0)]);
 }
+
+#[test]
+fn opening_a_legacy_mod_delay_fills_in_missing_right_settings() {
+    let legacy_session = || {
+        let mut s = Session::default();
+        let t = s.add_track(TrackKind::Audio, ChannelFormat::Stereo, Some("Delay"));
+        let mut ins = soundcraft_model::Insert::new("mod_delay");
+        ins.params = [("time".to_string(), 400.0)].into();
+        s.track_mut(t).unwrap().mixer.inserts[0] = Some(ins);
+        // An insert that already stores `link` is not a pre-PR insert and is left alone.
+        let mut unlinked = soundcraft_model::Insert::new("mod_delay");
+        unlinked.params = [("time".to_string(), 400.0), ("link".to_string(), 0.0)].into();
+        s.track_mut(t).unwrap().mixer.inserts[1] = Some(unlinked);
+        // A missing right id is filled while an existing right id is preserved.
+        let mut partial = soundcraft_model::Insert::new("mod_delay");
+        partial.params = [("time".to_string(), 400.0), ("feedback".to_string(), 55.0), ("right_time".to_string(), 125.0)].into();
+        s.track_mut(t).unwrap().mixer.inserts[2] = Some(partial);
+        (s, t)
+    };
+    let check = |e: &Engine, t: TrackId| {
+        let val = |slot: usize, id: &str| e.session().track(t).unwrap().mixer.inserts[slot].as_ref().unwrap().params.get(id).copied();
+        assert_eq!((val(0, "time"), val(0, "right_time"), val(0, "link")), (Some(400.0), Some(400.0), None));
+        assert_eq!((val(1, "time"), val(1, "right_time"), val(1, "link")), (Some(400.0), None, Some(0.0)));
+        assert_eq!((val(2, "right_time"), val(2, "right_feedback")), (Some(125.0), Some(55.0)));
+    };
+    // Engine::new
+    let (s, t) = legacy_session();
+    let mut e = Engine::new(s);
+    check(&e, t);
+    // Engine::replace_session
+    let (s2, t2) = legacy_session();
+    e.replace_session(s2);
+    check(&e, t2);
+    // file.import_session_data
+    let (donor, _) = legacy_session();
+    let dir = std::env::temp_dir().join(format!("soundcraft-legacy-mod-delay-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("donor.json");
+    std::fs::write(&path, serde_json::to_string(&donor).unwrap()).unwrap();
+    let mut target = Engine::new(Session::default());
+    target.execute("file.import_session_data", &json!({"path": path.to_string_lossy()})).unwrap();
+    let imported = target.session().track_by_name("Delay").unwrap().id;
+    check(&target, imported);
+    let _ = std::fs::remove_dir_all(&dir);
+}
