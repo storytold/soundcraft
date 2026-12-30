@@ -345,10 +345,11 @@ impl SoundApp {
         let Some(p) = &self.player else { return };
         if let Some(track) = p.hanging_track() {
             let name = self.engine.session().track(track).map_or_else(String::new, |t| t.name.clone());
-            self.ui.say(crate::localized_format!(
+            let said = self.after_take_notice(crate::localized_format!(
                 "“{name}” stopped answering and is silent; one core plays the other tracks. Check its plugins, then use Reconnect audio device in Setup › Playback Engine.",
                 name = name
             ));
+            self.ui.say(said);
         }
         let Some(p) = &self.player else { return };
         // While the device is away there is no output stream to run the transport: a Play (or a

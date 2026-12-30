@@ -1026,3 +1026,51 @@ fn another_session_lets_go_of_the_audio_of_the_last_one() {
     give_back(&mut p.ahead);
     assert_eq!(audio.strong_count(), 0, "the closed session's audio is still in memory");
 }
+
+/// Its input is monitored, so it comes back from the helpers. In the next session, a track with the same number stays on
+/// the audio thread as well: nobody uses its lane again.
+#[test]
+fn a_track_that_is_no_longer_with_the_helpers_lets_go_of_the_last_session() {
+    let mut a = Session::default();
+    let id = audio_track(&mut a, 1, &[]);
+    let audio = Arc::downgrade(a.pool.get(SourceId(1001)).unwrap());
+    let a = Arc::new(a);
+    let mut p = Pair::new();
+    p.ahead.keep_on_audio_thread(|plugin| plugin == "eq_7band");
+    for k in 0..20 {
+        p.ahead.render_shared(&a, k * 128, 128, &mut p.outs[1]);
+        p.settle();
+    }
+    let mut monitored = Session::clone(&a);
+    monitored.track_mut(id).unwrap().mixer.input_monitor = true;
+    let monitored = Arc::new(monitored);
+    for k in 20..40 {
+        p.ahead.render_shared(&monitored, k * 128, 128, &mut p.outs[1]);
+        p.settle();
+    }
+    drop((a, monitored));
+    let mut b = Session::default();
+    assert_eq!(audio_track(&mut b, 2, &["eq_7band"]), id);
+    let b = Arc::new(b);
+    for k in 40..60 {
+        p.ahead.render_shared(&b, k * 128, 128, &mut p.outs[1]);
+        p.settle();
+        give_back(&mut p.ahead);
+    }
+    assert_eq!(audio.strong_count(), 0, "the closed session's audio is still in memory");
+}
+
+#[test]
+fn what_a_track_costs_is_measured_only_while_it_plays() {
+    let mut s = Session::default();
+    let track = audio_track(&mut s, 1, &["plate_reverb"]);
+    let s = Arc::new(s);
+    let mut p = Pair::new();
+    for k in 0..20 {
+        assert!(p.same(&s, k * 128, 128));
+    }
+    assert!(p.ahead.meters[&track].cost.audio > 0.0);
+    p.ahead.monitor_only = true;
+    p.ahead.render_shared(&s, 20 * 128, 128, &mut p.outs[1]);
+    assert_eq!(p.ahead.meters[&track].cost.audio, 0.0);
+}

@@ -4,14 +4,27 @@
 use soundcraft_mix::MixEngine;
 #[cfg(not(target_arch = "wasm32"))]
 use soundcraft_mix::{AheadConfig, PartsMaker};
+#[cfg(not(target_arch = "wasm32"))]
+use soundcraft_model::Session;
 use soundcraft_model::TrackId;
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError};
 
-/// Other programs need cores too. Three are enough for about 100 tracks with our own plug-ins, also on a busy computer;
-/// one that is not needed sleeps.
+/// Cores left free on a computer with enough of them: one for the audio thread, one for the system.
 #[cfg(not(target_arch = "wasm32"))]
-const MOST_HELPERS: usize = 6;
+const LEFT_FREE: usize = 2;
+
+/// What a computer with few cores gets, up to one for every two threads it runs at once.
+#[cfg(not(target_arch = "wasm32"))]
+const FEW_HELPERS: usize = 6;
+
+/// As many as were measured. On 16 cores, 200 tracks with nine of our own plug-ins each lost blocks with 6 helpers and
+/// none with 9 to 20; one that is not needed sleeps. The system chooses their cores: keeping 14 of them on one of that
+/// processor's two shared caches was no faster. A computer with several memory (NUMA) nodes was not measured.
+#[cfg(not(target_arch = "wasm32"))]
+const MOST_HELPERS: usize = 20;
 
 /// How many blocks ahead a track is rendered. More brought nothing.
 #[cfg(not(target_arch = "wasm32"))]
@@ -51,10 +64,15 @@ impl OneCore {
 /// How many cores render tracks, or why it is one.
 pub type CoresInUse = Result<usize, OneCore>;
 
-/// Helper threads for a computer with `cores` (as the system counts them).
+/// Helper threads for a computer with `cores` that runs `threads` at once, often two on each core.
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn helpers_for(cores: usize) -> usize {
-    if cores <= 2 { 0 } else { (cores / 2).min(MOST_HELPERS) }
+pub(crate) fn helpers_for(threads: usize, cores: usize) -> usize {
+    if threads <= 2 {
+        return 0;
+    }
+    // The app may have been given only some of the computer's cores.
+    let spare = cores.min(threads).saturating_sub(LEFT_FREE);
+    (threads / 2).min(FEW_HELPERS).max(spare).min(MOST_HELPERS)
 }
 
 /// What the engines of one output play with, and what became of it.
@@ -70,6 +88,9 @@ pub(crate) struct Cores {
     hanging: AtomicU64,
     /// Whether the user has been told.
     told: AtomicBool,
+    /// Sessions the audio thread is done with, to be dropped by the control thread: always with room for more.
+    #[cfg(not(target_arch = "wasm32"))]
+    old: Mutex<Vec<Arc<Session>>>,
 }
 
 impl Default for Cores {
@@ -84,6 +105,8 @@ impl Default for Cores {
             hangs: AtomicBool::new(false),
             hanging: AtomicU64::new(0),
             told: AtomicBool::new(false),
+            #[cfg(not(target_arch = "wasm32"))]
+            old: Mutex::new(MixEngine::room_for_old_sessions()),
         }
     }
 }
@@ -97,13 +120,14 @@ impl Cores {
     /// For a real output device.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn of(one_core: bool) -> Self {
-        let cores = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
-        Cores::with(one_core, cores, soundcraft_mix::helper_priority)
+        let threads = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
+        let cores = soundcraft_mix::physical_cores().unwrap_or(threads / 2);
+        Cores::with(one_core, (threads, cores), soundcraft_mix::helper_priority)
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn with(one_core: bool, cores: usize, raise: soundcraft_mix::Raise) -> Self {
-        let helpers = helpers_for(cores);
+    pub(crate) fn with(one_core: bool, (threads, cores): (usize, usize), raise: soundcraft_mix::Raise) -> Self {
+        let helpers = helpers_for(threads, cores);
         let (wanted, now) = match (one_core, helpers) {
             (true, _) => (None, Err(OneCore::Chosen)),
             (false, 0) => (None, Err(OneCore::SmallComputer)),
@@ -156,6 +180,26 @@ impl Cores {
         maker.set_ahead(self.wanted().filter(|_| self.in_use() != Err(OneCore::NoPriority)).map_or(0, |c| c.blocks.max(1)));
     }
 
+    /// From the audio thread: hands over the sessions `mix` has let go of. They wait there while the control thread is at
+    /// the list, or has not emptied it.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn give_back(&self, mix: &mut MixEngine) {
+        if let Ok(mut old) = self.old.try_lock() {
+            mix.swap_old_sessions(&mut old);
+        }
+    }
+
+    /// Drops them. Not for the audio thread.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn drop_given_back(&self) {
+        let mut old = self.old.lock().unwrap_or_else(PoisonError::into_inner);
+        if !old.is_empty() {
+            let gone = std::mem::replace(&mut *old, MixEngine::room_for_old_sessions());
+            drop(old);
+            drop(gone);
+        }
+    }
+
     /// From the audio thread, after each block of the engine that plays: one for another sample rate starts afresh.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn watch(&self, mix: &MixEngine) {
@@ -190,10 +234,21 @@ impl Cores {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_big_computer_keeps_cores_free_and_a_small_one_still_gets_helpers() {
+        for (threads, cores) in [(8, 8), (18, 18), (32, 16), (256, 128)] {
+            let helpers = helpers_for(threads, cores);
+            assert!(helpers > 0 && helpers + 1 < cores, "{helpers} helpers on {cores} cores");
+        }
+        assert!(helpers_for(32, 16) > helpers_for(12, 6));
+        assert!(helpers_for(4, 2) > 0);
+        assert_eq!(helpers_for(4, 64), helpers_for(4, 4), "the app may use only four of the computer's cores");
+    }
+
     /// A session at another sample rate brings an engine with helpers of its own.
     #[test]
     fn a_new_engine_is_not_blamed_for_the_helper_that_hung_in_the_last_one() {
-        let cores = Cores::with(false, 8, soundcraft_mix::leave_priority);
+        let cores = Cores::with(false, (8, 4), soundcraft_mix::leave_priority);
         let hang = |c: &Cores| {
             c.hanging.store(7, Ordering::Relaxed);
             c.hangs.store(true, Ordering::Release);

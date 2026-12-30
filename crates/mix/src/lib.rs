@@ -149,6 +149,8 @@ pub use routing::{
     can_play_bus, feeds_itself, hears_audio_input, midi_output_muted, plays_its_bus, plays_live_input, reads_bus, returns_behind, solo_mutes,
 };
 pub use stream::disk_trouble;
+#[cfg(not(target_arch = "wasm32"))]
+pub use stream::physical_cores;
 pub use stream::playback_reading;
 #[cfg(not(target_arch = "wasm32"))]
 pub use stream::{MAX_STREAM_CHANNELS, Scan, can_stream, open_streamed_audio, open_streamed_kept, open_streamed_mono};
@@ -174,8 +176,8 @@ pub struct DiskTrouble {
 #[cfg(target_arch = "wasm32")]
 pub use stream::{RecordedOverview, forget_recorded};
 use strip::{
-    ArmedInput, Block, BusAge, BusBuf, LiveInput, SlotCtx, Strip, apply_params, contain_failure, finish_strip, hears_bus, note_insert_latency, process_strip,
-    strip_channels, strip_format,
+    ArmedInput, Block, BusAge, BusBuf, LiveInput, SlotCtx, Strip, apply_params, contain_failure, finish_strip, hears_bus, note_insert_latency,
+    process_strip, strip_channels, strip_format,
 };
 #[cfg(test)]
 use strip::{DelayLine, MAX_LATENCY};
@@ -1862,7 +1864,11 @@ impl MixEngine {
                 copy_with_gain(&[level, ramp], clock, 0..frames, f32::INFINITY, &strip.buf, &mut self.main);
                 let m = self.meters.entry(t.id).or_default();
                 m.measure(&self.main, frames, strip.gr);
-                m.cost.note(stopwatch.seconds(), false, frames, self.sample_rate);
+                if self.monitor_only {
+                    m.cost = Cost::default();
+                } else {
+                    m.cost.note(stopwatch.seconds(), false, frames, self.sample_rate);
+                }
                 m.plugin_failures = strip.failures;
                 m.late = Late { fader: clock.late(), ..Late::default() };
             }
@@ -2293,7 +2299,12 @@ impl MixEngine {
         let frames = blk.frames;
         let m = self.meters.entry(t.id).or_default();
         m.measure(&strip.buf, frames, strip.gr);
-        m.cost.note(strip.spent, strip.away, frames, self.sample_rate);
+        if self.monitor_only {
+            // What the track took while it played is still what the host shows.
+            m.cost = Cost::default();
+        } else {
+            m.cost.note(strip.spent, strip.away, frames, self.sample_rate);
+        }
         m.raise(&strip.input_level);
         m.plugin_failures = strip.failures;
         if strip.direct_monitor {

@@ -294,9 +294,6 @@ pub(crate) struct Publication {
     /// Empty meters for the new tracks, for `unsent` and for the snapshot the UI reads.
     pub(crate) meters: [HashMap<TrackId, StripMeter>; 2],
     old_meters: Vec<StripMeter>,
-    /// Sessions the tracks rendered ahead are done with. Has its room from the control side.
-    #[cfg(not(target_arch = "wasm32"))]
-    old_shared: Vec<Arc<Session>>,
 }
 
 impl Publication {
@@ -341,8 +338,6 @@ impl Publication {
             parts,
             mix,
             meters,
-            #[cfg(not(target_arch = "wasm32"))]
-            old_shared: MixEngine::room_for_old_sessions(),
         }
     }
 }
@@ -475,9 +470,9 @@ pub(crate) struct AudioState {
     /// Ports ([`midi_port_bit`]) that lost events and still have to let go of their notes in
     /// the engine: it is told with the next block it renders.
     midi_lost: u64,
-    /// The audition queue's place of `mix.audition[0]`: the auditions taken for the next block
-    /// are the ones from there on, in order ([`AudioState::take_auditions`]).
-    audition_from: usize,
+    /// The audition queue's place of each of `mix.audition`, the auditions taken for the next block, in order
+    /// ([`AudioState::take_auditions`]).
+    audition_at: Vec<usize>,
     /// Auditions queued before this place were cancelled by a Play, Stop or Locate
     /// ([`Cmd::CutAuditions`]): they are dropped, whether already taken or still queued.
     audition_cut: usize,
@@ -567,6 +562,8 @@ pub(crate) struct AudioState {
     pub(crate) before_capture: Option<Box<dyn FnMut() + Send>>,
     /// After a start or a jump: frames playback may still be held for the tracks rendered ahead.
     hold: i64,
+    /// A track monitors the audio input: it is heard also while playback is held.
+    hears_input: bool,
     /// Another patience with tracks rendered ahead, for tests that must not depend on time.
     #[cfg(test)]
     pub(crate) ahead_patience: Option<std::time::Duration>,
@@ -716,7 +713,7 @@ impl AudioState {
             midi_pending: Vec::with_capacity(MIDI_WAITING),
             midi_delay: 0,
             midi_lost: 0,
-            audition_from: 0,
+            audition_at: Vec::with_capacity(crate::audition::AUDITIONS),
             audition_cut: 0,
             preview: crate::preview::PreviewOut::default(),
             midi_loss_seen: [i64::MIN; 64],
@@ -745,6 +742,7 @@ impl AudioState {
             before_capture: None,
             unsent: MeterSnapshot::with_room(),
             hold: 0,
+            hears_input: false,
             #[cfg(test)]
             ahead_patience: None,
             #[cfg(test)]
@@ -785,10 +783,9 @@ impl AudioState {
                     self.audition_cut = cut;
                     // Those already taken for the next block that were queued before the cut go:
                     // the Play, Stop or Locate after this resets the engine, and they would sound after it.
-                    let d = cut.wrapping_sub(self.audition_from);
-                    let k = if crate::audition::before(self.audition_from, cut) { d.min(self.mix.audition.len()) } else { 0 };
-                    self.mix.audition.drain(..k);
-                    self.audition_from = self.audition_from.wrapping_add(k);
+                    let k = self.audition_at.iter().take_while(|at| crate::audition::before(**at, cut)).count();
+                    self.audition_at.drain(..k);
+                    self.mix.audition.drain(..k.min(self.mix.audition.len()));
                 }
                 Cmd::ResendParam(track, slot, id) => self.mix.resend_param(&self.session, track, slot, id),
                 Cmd::Publish(slot) => self.pending_publication = Some(slot),
@@ -1091,8 +1088,6 @@ impl AudioState {
             self.mix.set_auditions(a);
         }
         self.mix.swap_retired(&mut publication.retired);
-        #[cfg(not(target_arch = "wasm32"))]
-        self.mix.swap_old_sessions(&mut publication.old_shared);
         let Publication { gone, meters: [unsent, _], old_meters, .. } = publication;
         self.unsent.forget(gone, old_meters);
         self.unsent.expect(unsent);
@@ -1475,11 +1470,9 @@ impl AudioState {
             if crate::audition::before(at, self.audition_cut) {
                 continue;
             }
-            if self.mix.audition.is_empty() {
-                self.audition_from = at;
-            }
             if self.mix.audition.len() < self.mix.audition.capacity() {
                 self.mix.audition.push(a);
+                self.audition_at.push(at);
             } else {
                 self.mix.audition_lost = true;
             }
@@ -1487,6 +1480,23 @@ impl AudioState {
         if lost {
             self.mix.audition_lost = true;
         }
+    }
+
+    /// The block played the auditions, except those of a track a helper still had: they stay until it is back, and so
+    /// does the news that some were lost, or a note that is still to start would never end.
+    fn auditions_played(&mut self) {
+        let mut kept = 0;
+        #[cfg(not(target_arch = "wasm32"))]
+        for i in 0..self.mix.audition.len() {
+            if self.mix.audition.get(i).is_some_and(|a| self.mix.audition_waits(&self.session, a)) {
+                self.mix.audition.swap(kept, i);
+                self.audition_at.swap(kept, i);
+                kept += 1;
+            }
+        }
+        self.mix.audition.truncate(kept);
+        self.audition_at.truncate(kept);
+        self.mix.audition_lost &= kept > 0;
     }
 
     /// Hand the engine the live MIDI events due in the next `n` frames, at most [`MIDI_EVENTS`]:
@@ -1716,8 +1726,14 @@ impl AudioState {
             // A recording never waits: what is played starts it.
             if self.hold > 0 && self.playing && !self.recording && !self.mix.prepare_ahead(&self.session, self.next, n, patience * 2 / 3) {
                 self.hold -= n as i64;
-                for c in &mut self.pending {
-                    c.iter_mut().take(n).for_each(|x| *x = 0.0);
+                if self.hears_input {
+                    self.mix.render_held(&self.session, self.next, n, &mut self.pending);
+                    self.publish_meters();
+                } else {
+                    for c in &mut self.pending {
+                        c.iter_mut().take(n).for_each(|x| *x = 0.0);
+                    }
+                    self.mix.clear_hardware_output(n);
                 }
                 self.queue(n);
                 return;
@@ -1738,9 +1754,7 @@ impl AudioState {
         }
         self.record_busses(n);
         self.rendered_since_reset = self.playing;
-        // The block played the auditions.
-        self.mix.audition.clear();
-        self.mix.audition_lost = false;
+        self.auditions_played();
         #[cfg(test)]
         self.send_garbage();
         self.queue(n);
@@ -2016,6 +2030,14 @@ impl AudioState {
             self.install_render_path();
         }
         self.finish_publication_sync();
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            if !self.playing {
+                self.mix.follow_ahead(&self.session);
+            }
+            // Those the last block let go of, too: another publication may never come.
+            self.shared.cores.give_back(&mut self.mix);
+        }
         let next = self.next_heard(speed);
         // A command may have installed a session at another sample rate: the audio is rendered
         // at the rate that is there now, at the same speed.
@@ -2033,6 +2055,7 @@ impl AudioState {
         // A note the editor auditions plays while stopped too, until its tail has rung out.
         let auditioning = !self.mix.audition.is_empty() || self.mix.audition_lost || self.mix.auditioning();
         let audio_monitoring = soundcraft_mix::monitors_audio_input(&self.session, self.input.is_some());
+        self.hears_input = audio_monitoring;
         if !self.playing && !audio_monitoring {
             // Nothing reads the monitor input now. It fills the ring and is dropped there.
             self.input_unread = true;
@@ -2938,6 +2961,8 @@ impl Side {
                 drop(p);
             }
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        self.cores.drop_given_back();
         #[cfg(test)]
         if let Some(rx) = &self.old_sessions {
             rx.try_iter().for_each(drop);

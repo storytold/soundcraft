@@ -5,7 +5,7 @@
 //! with several track counts while other programs keep the computer busy, and prints a table: about 16
 //! minutes with the 20 seconds a run it takes by itself.
 //!
-//! `... -- helpers [seconds]` measures big songs with 2 to 8 helpers, about 10 minutes with 10 seconds.
+//! `... -- helpers [seconds]` measures big songs with 3 to 20 helpers, about 10 minutes with 10 seconds.
 //!
 //! A late block is "only started late" when it would have been in time had the system started it when it was due.
 //! The timer that starts blocks here is coarser than a device's on some systems, so with very short blocks look at
@@ -28,6 +28,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const RATE: usize = 48_000;
+/// Seconds each recording on disk lasts.
+const RECORDED: usize = 600;
 
 fn session(tracks: usize, secs: usize) -> Session {
     let mut s = Session::default();
@@ -50,7 +52,7 @@ fn session(tracks: usize, secs: usize) -> Session {
 
 /// Every track plays its own recording from disk.
 fn from_disk(s: &mut Session, dir: &Path) -> Result<(), String> {
-    let frames = 600 * RATE;
+    let frames = RECORDED * RATE;
     for (i, id) in s.tracks.iter().map(|t| t.id).collect::<Vec<_>>().into_iter().enumerate() {
         let path = dir.join(format!("{i}.wav"));
         if !path.exists() {
@@ -229,6 +231,12 @@ fn one_run(args: &[String]) -> Result<(), String> {
         folder: args.get(7).cloned().filter(|f| f != "-"),
         jump: args.get(8).cloned().unwrap_or_default(),
     };
+    if !(1..=2048).contains(&setup.block) {
+        return Err("a block has 1 to 2048 samples".into());
+    }
+    if setup.folder.is_some() && setup.secs + 2 > RECORDED {
+        return Err(format!("the recordings on disk last {RECORDED} seconds: measure for less"));
+    }
     let o = measure(&setup)?;
     let Setup { tracks, block, helpers, blocks, .. } = setup;
     println!(
@@ -280,8 +288,8 @@ fn keep_busy(secs: usize) {
 fn table(secs: usize) -> Result<(), String> {
     const ROUNDS: usize = 2;
     let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
-    // As many as the player starts.
-    let helpers = (cores / 2).clamp(1, 6);
+    // As many as the player starts on a computer with eight cores or more.
+    let helpers = soundcraft_mix::physical_cores().unwrap_or(cores / 2).saturating_sub(2).clamp(1, 20);
     println!("{} {}, {cores} cores; {helpers} helpers, 4 blocks ahead; {ROUNDS} runs of {secs} s each", std::env::consts::OS, std::env::consts::ARCH);
     println!();
     println!(
@@ -333,7 +341,7 @@ fn helpers_table(secs: usize) -> Result<(), String> {
     );
     println!("|---|---|---|---|---|---|---|---|---|");
     for (tracks, block, busy) in [(24, 32, 0), (100, 128, cores), (160, 128, 4), (160, 128, cores)] {
-        for helpers in [2, 3, 4, 6, 8].into_iter().filter(|h| *h < cores) {
+        for helpers in [3, 6, 9, 14, 20].into_iter().filter(|h| *h < cores) {
             let _others = Busy::start(busy, 2 * (secs + 30))?;
             let (mut late, mut started, mut of, mut slowest, mut silent) = (0, 0, 0, 0.0f64, 0);
             for _ in 0..2 {

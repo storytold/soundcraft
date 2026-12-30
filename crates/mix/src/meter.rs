@@ -38,7 +38,12 @@ impl Cost {
     }
 
     fn add(&mut self, o: &Cost) {
-        *self = Cost { spent: self.spent + o.spent, audio: self.audio + o.audio, peak: self.peak.max(o.peak), helper: o.helper };
+        *self = Cost {
+            spent: self.spent + o.spent,
+            audio: self.audio + o.audio,
+            peak: self.peak.max(o.peak),
+            helper: if o.audio > 0.0 { o.helper } else { self.helper },
+        };
     }
 }
 

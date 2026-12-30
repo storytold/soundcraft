@@ -66,6 +66,9 @@ fn main() -> Result<(), String> {
     let (tracks, block, secs, every) = (n(0, 24), n(1, 128).clamp(1, 2048), n(2, 10).max(1), n(3, 0));
     let dir = args.get(4).map(Path::new);
     let frames = if dir.is_some() { RECORDING } else { (secs + 2) * RATE };
+    if (secs + 2) * RATE > frames {
+        return Err(format!("the recordings on disk last {} seconds: measure for less", RECORDING / RATE));
+    }
     let s = session(tracks, frames, dir)?;
     mark_audio_thread();
     let mut mix = MixEngine::new(RATE as f32, 2048);

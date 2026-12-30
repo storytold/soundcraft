@@ -937,6 +937,7 @@ impl Strip {
         std::mem::swap(&mut self.pre, &mut room.pre);
         std::mem::swap(&mut self.outbuf, &mut room.outbuf);
         std::mem::swap(&mut self.steps, &mut room.steps);
+        std::mem::swap(&mut self.tail, &mut room.tail);
         self.align.move_to(&mut room.align);
         self.align_pre.move_to(&mut room.align_pre);
         self.out_extra.move_to(&mut room.out_extra);

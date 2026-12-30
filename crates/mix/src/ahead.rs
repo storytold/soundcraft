@@ -48,6 +48,9 @@ const GIVE_UP_SECONDS: f64 = 0.5;
 /// Settings that can wait to be sent again. A plug-in that refuses more at once keeps its own.
 const RESENDS: usize = 256;
 
+/// Room for sessions the lanes have let go of. Each is kept once, so this many never wait.
+const OLD_SESSIONS: usize = 64;
+
 /// How much of the longest rest of a block still counts one block later.
 const REST_KEPT: f64 = 0.95;
 
@@ -104,14 +107,15 @@ impl Meta {
         Meta { latency: st.latency, gr: st.gr, pre_age: st.send_pre_age, post_age: st.send_post_age, failures: st.failures, spent: st.spent }
     }
 
-    fn give(self, st: &mut Strip) {
+    /// `share`: how much of the block is used now.
+    fn give(self, st: &mut Strip, share: f32) {
         st.latency = self.latency;
         st.gr = self.gr;
         st.send_pre_age = self.pre_age;
         st.send_post_age = self.post_age;
         st.failures = self.failures;
         // A block put together from two has the cost of both.
-        st.spent += self.spent;
+        st.spent += self.spent * share;
     }
 }
 
@@ -251,14 +255,18 @@ fn silence_notes(st: &mut Strip) {
 impl Lane {
     fn new(blocks: usize) -> Self {
         let slot = || Mutex::new(Slot { epoch: 0, at: 0, frames: 0, buf: Vec::new(), meta: Meta::default() });
-        Lane {
+        let lane = Lane {
             active: AtomicBool::new(false),
             held: AtomicBool::new(false),
             back: Mutex::new(Back::new()),
             slots: (0..blocks).map(|_| slot()).collect(),
             written: AtomicU64::new(0),
             read: AtomicU64::new(0),
-        }
+        };
+        // On macOS a lock takes its memory when it is first taken: here, and not on the audio thread.
+        drop(take(&lane.back));
+        lane.slots.iter().for_each(|s| drop(take(s)));
+        lane
     }
 
     fn slot(&self, n: u64) -> Option<&Mutex<Slot>> {
@@ -278,9 +286,10 @@ impl Lane {
     /// A helper renders one block ahead. False when there was nothing to do or the track is taken.
     /// Nor when the track is still where playback was before a jump (`now`): what it makes there is thrown away, and
     /// the audio thread, which has to tell it where playback is, would find it busy again and again.
-    fn advance(&self, now: &Now, no_busses: &HashMap<BusId, BusBuf>) -> bool {
+    /// Nor when the track lately took longer than `spare`.
+    fn advance(&self, now: &Now, no_busses: &HashMap<BusId, BusBuf>, spare: Option<Duration>) -> bool {
         let Some(mut back) = take(&self.back) else { return false };
-        if !self.wants_more() || now.is_past(&back) {
+        if !self.wants_more() || now.is_past(&back) || spare.is_some_and(|spare| back.takes > spare) {
             return false;
         }
         let frames = back.next_frames();
@@ -386,7 +395,7 @@ impl Shared {
                         return;
                     }
                     if l.wants_more() && l.filled() <= level {
-                        did |= l.advance(&self.now, no_busses);
+                        did |= l.advance(&self.now, no_busses, None);
                     }
                 }
                 if did {
@@ -511,7 +520,7 @@ impl Ahead {
             shared,
             threads,
             session: None,
-            old: Vec::with_capacity(8 * LANES),
+            old: Vec::with_capacity(OLD_SESSIONS),
             no_busses: HashMap::new(),
             epoch: 1,
             at_epoch: 0,
@@ -563,6 +572,14 @@ impl Ahead {
         t.instrument.iter().chain(t.mixer.inserts.iter().flatten()).any(|i| (self.keep)(&i.plugin))
     }
 
+    /// Keeps a session no lane needs any more for the host to drop, once: dropping another reference to it here frees
+    /// nothing.
+    fn let_go(&mut self, s: Option<Arc<Session>>) {
+        if let Some(s) = s.filter(|s| !self.old.iter().any(|o| Arc::ptr_eq(o, s))) {
+            self.old.push(s);
+        }
+    }
+
     /// What was rendered ahead so far belongs elsewhere.
     fn new_epoch(&mut self) {
         self.epoch += 1;
@@ -583,8 +600,9 @@ impl Ahead {
 
     /// Hands the track to the helpers, or takes it back once its ring has played out. With `pause` they don't start on
     /// it yet.
-    fn place(&self, t: &Track, st: &mut Strip, ahead: bool, pause: bool) {
-        let Some(lane) = self.lane(st) else { return };
+    fn place(&mut self, t: &Track, st: &mut Strip, ahead: bool, pause: bool) {
+        let shared = Arc::clone(&self.shared);
+        let Some(lane) = st.lane.and_then(|l| shared.lanes.get(l)) else { return };
         if st.lost {
             return;
         }
@@ -604,8 +622,8 @@ impl Ahead {
             back.last_end = self.last_end;
             back.start = self.start;
             back.at = self.at;
-            // Nothing to render until it is briefed.
-            (back.quantum, back.looped) = (0, None);
+            // Before a helper can take it: the lane may still hold the session and the loop of an earlier playback.
+            self.brief_back(&mut back, 0);
             st.away = true;
             st.gone = false;
             (st.gone_for, st.gone_since) = (0, None);
@@ -618,7 +636,7 @@ impl Ahead {
     }
 
     /// Takes the track back from the helpers, once its ring has played out and none is in the middle of it.
-    fn take_back(&self, lane: &Lane, st: &mut Strip) {
+    fn take_back(&mut self, lane: &Lane, st: &mut Strip) {
         lane.held.store(true, Ordering::Release);
         self.drop_stale(lane);
         if lane.filled() == 0
@@ -630,6 +648,7 @@ impl Ahead {
             }
             st.swap_source(&mut back.strip);
             st.away = false;
+            self.let_go(back.session.take());
         }
     }
 
@@ -667,9 +686,9 @@ impl Ahead {
     fn brief_back(&mut self, back: &mut Back, got: usize) {
         if let Some(s) = &self.session
             && back.session.as_ref().is_none_or(|b| !Arc::ptr_eq(b, s))
-            && let Some(old) = back.session.replace(Arc::clone(s))
         {
-            self.old.push(old);
+            let old = back.session.replace(Arc::clone(s));
+            self.let_go(old);
         }
         back.quantum = self.quantum;
         back.looped = self.looped;
@@ -703,13 +722,17 @@ impl Ahead {
             while st.got < frames && lane.filled() > 0 {
                 let r = lane.read.load(Ordering::Relaxed);
                 let Some(slot) = lane.slot(r).and_then(take) else { break };
+                if slot.epoch != self.epoch {
+                    // A helper finished it just now, for where playback was before a jump.
+                    break;
+                }
                 let now = self.at + st.got as u64;
                 let Some(from) = now.checked_sub(slot.at).and_then(|f| usize::try_from(f).ok()) else { break };
                 let n = slot.frames.saturating_sub(from).min(frames - st.got);
                 for (d, src) in st.buf.iter_mut().zip(&slot.buf) {
                     copy_part(d, st.got, src, from, n);
                 }
-                slot.meta.give(st);
+                slot.meta.give(st, n as f32 / slot.frames.max(1) as f32);
                 let used_up = from + n >= slot.frames;
                 drop(slot);
                 st.got += n;
@@ -741,7 +764,7 @@ impl Ahead {
             for (d, src) in st.buf.iter_mut().zip(&back.strip.buf) {
                 copy_part(d, st.got, src, 0, n);
             }
-            Meta::of(&back.strip).give(st);
+            Meta::of(&back.strip).give(st, 1.0);
             st.got = frames;
             self.stats.fell_back += 1;
             return true;
@@ -884,7 +907,8 @@ impl MixEngine {
     pub fn swap_old_sessions(&mut self, room: &mut Vec<Arc<Session>>) {
         if let Some(a) = &mut self.ahead
             && room.is_empty()
-            && room.capacity() >= a.old.capacity()
+            && room.capacity() >= OLD_SESSIONS
+            && !a.old.is_empty()
         {
             std::mem::swap(&mut a.old, room);
         }
@@ -892,7 +916,29 @@ impl MixEngine {
 
     /// An empty list with room for all sessions one exchange can give back.
     pub fn room_for_old_sessions() -> Vec<Arc<Session>> {
-        Vec::with_capacity(8 * LANES)
+        Vec::with_capacity(OLD_SESSIONS)
+    }
+
+    /// While nothing plays: goes over to `s`, so that the session before it can be dropped now and not at the next
+    /// playback.
+    pub fn follow_ahead(&mut self, s: &Arc<Session>) {
+        let has_it = |a: &Ahead| a.session.as_ref().is_some_and(|c| Arc::ptr_eq(c, s));
+        if self.ahead.as_ref().is_none_or(has_it) || !self.is_synced(s) || self.strips.values().any(|st| st.away) {
+            return;
+        }
+        let Some(a) = &mut self.ahead else { return };
+        let old = a.session.replace(Arc::clone(s));
+        a.let_go(old);
+        let shared = Arc::clone(&a.shared);
+        for l in shared.lanes.iter().take(shared.used.load(Ordering::Relaxed)) {
+            a.let_go(take(&l.back).and_then(|mut b| b.session.take()));
+        }
+    }
+
+    /// Whether the instrument of an audition was with the helpers in the last block, and so has not heard it yet. The
+    /// host leaves it in [`MixEngine::audition`]: that calls the track back.
+    pub fn audition_waits(&self, s: &Session, a: &Audition) -> bool {
+        self.strips.get(&a.track).is_some_and(|st| st.away && !st.lost) && s.track(a.track).is_some_and(is_live)
     }
 
     /// Whether tracks are rendered ahead.
@@ -915,10 +961,9 @@ impl MixEngine {
                 now = Arc::clone(cur);
             }
         }
-        if a.session.as_ref().is_none_or(|c| !Arc::ptr_eq(c, &now))
-            && let Some(old) = a.session.replace(Arc::clone(&now))
-        {
-            a.old.push(old);
+        if a.session.as_ref().is_none_or(|c| !Arc::ptr_eq(c, &now)) {
+            let old = a.session.replace(Arc::clone(&now));
+            a.let_go(old);
         }
         // A jump the loop did not announce: what was rendered ahead belongs elsewhere.
         let wrapped = a.looped.is_some_and(|l| pos == l.start && self.last_end >= l.end);
@@ -959,7 +1004,6 @@ impl MixEngine {
                 super::audition_strip(t.id, st, &held);
             }
             if st.away {
-                a.brief(st);
                 // Room in the ring for the helpers after a jump.
                 a.lane(st).into_iter().for_each(|l| a.drop_stale(l));
             }
@@ -990,8 +1034,9 @@ impl MixEngine {
             let mut ready = synced;
             for st in self.strips.values().filter(|st| st.away) {
                 let Some(lane) = a.lane(st) else { continue };
-                if !a.is_ready(lane) && began.elapsed() < budget {
-                    lane.advance(&a.shared.now, &a.no_busses);
+                let spare = budget.saturating_sub(began.elapsed());
+                if !a.is_ready(lane) && !spare.is_zero() {
+                    lane.advance(&a.shared.now, &a.no_busses, Some(spare));
                 }
                 // Nothing in the ring and nothing to come: playback ends here.
                 ready &= a.is_ready(lane) || take(&lane.back).is_some_and(|mut b| b.epoch == a.epoch && b.next_frames() == 0);
@@ -1007,6 +1052,22 @@ impl MixEngine {
         }
         self.ahead = Some(a);
         ready
+    }
+
+    /// The block of a host that waits after [`MixEngine::prepare_ahead`]: monitored inputs are heard as while stopped,
+    /// and what plays is not. Live notes and auditions wait too, as the first block played silences what sounds.
+    pub fn render_held(&mut self, s: &Arc<Session>, pos: Samples, frames: usize, out: &mut [Vec<f32>]) {
+        let current = self.ahead.as_ref().and_then(|a| a.session.as_ref()).filter(|_| !self.is_synced(s));
+        let now = Arc::clone(current.unwrap_or(s));
+        let (midi, audition) = (std::mem::take(&mut self.midi), std::mem::take(&mut self.audition));
+        let lost = (std::mem::take(&mut self.midi_lost), std::mem::take(&mut self.audition_lost));
+        let monitor_only = std::mem::replace(&mut self.monitor_only, true);
+        self.hold_sync = true;
+        self.render_inner(&now, pos, frames, out, None);
+        self.hold_sync = false;
+        self.monitor_only = monitor_only;
+        (self.midi, self.audition) = (midi, audition);
+        (self.midi_lost, self.audition_lost) = lost;
     }
 
     /// [`MixEngine::render`], with the tracks that need no live input rendered ahead.
@@ -1107,9 +1168,10 @@ impl MixEngine {
 
     /// While nothing is rendered: takes back every track no helper is in the middle of, so the host can reach their plug-ins.
     pub(crate) fn recall_ahead(&mut self) {
-        let Some(a) = &self.ahead else { return };
+        let Some(a) = &mut self.ahead else { return };
+        let shared = Arc::clone(&a.shared);
         for st in self.strips.values_mut().filter(|st| st.away && !st.lost) {
-            if let Some(lane) = a.lane(st) {
+            if let Some(lane) = st.lane.and_then(|l| shared.lanes.get(l)) {
                 a.take_back(lane, st);
             }
         }
@@ -1180,10 +1242,15 @@ impl MixEngine {
         }
         self.sync_now(s);
         swap(&mut self.strips);
-        for ((lane, back), _) in shared.lanes.iter().zip(&mut backs).zip(gone).filter(|(_, gone)| *gone) {
-            if let Some(b) = back {
-                a.old.extend(b.session.take());
+        // A lane whose track is gone, or here now, would keep the last session and all its audio.
+        for (i, b) in backs.iter_mut().enumerate() {
+            if let Some(b) = b
+                && !self.strips.values().any(|st| st.away && st.lane == Some(i))
+            {
+                a.let_go(b.session.take());
             }
+        }
+        for (lane, _) in shared.lanes.iter().zip(gone).filter(|(_, gone)| *gone) {
             lane.active.store(false, Ordering::Release);
             // The next track in this lane must not play what was made ahead for this one.
             lane.read.store(lane.written.load(Ordering::Acquire), Ordering::Release);
@@ -1323,7 +1390,7 @@ mod tests {
             let here = crate::stream::render_round();
             let shared = lanes(&m);
             let helper = || {
-                let made = active(&shared).iter().filter(|l| l.advance(&shared.now, &HashMap::new())).count();
+                let made = active(&shared).iter().filter(|l| l.advance(&shared.now, &HashMap::new(), None)).count();
                 (made, crate::stream::render_round())
             };
             let (made, there) = std::thread::scope(|scope| scope.spawn(helper).join().unwrap());
@@ -1341,16 +1408,16 @@ mod tests {
         let none = HashMap::new();
         m.render_shared(&Arc::new(s.clone()), 0, FRAMES, &mut out);
         let shared = lanes(&m);
-        assert!(active(&shared).iter().all(|l| l.advance(&shared.now, &none)), "before the edit the helpers go on");
+        assert!(active(&shared).iter().all(|l| l.advance(&shared.now, &none, None)), "before the edit the helpers go on");
         add_track(&mut s, 9);
         let now = Arc::new(s);
         let mut a = m.ahead.take().unwrap();
         assert!(m.sync_ahead(&mut a, &now));
-        assert!(active(&shared).iter().all(|l| !l.advance(&shared.now, &none)), "after the edit no helper starts with the old song");
+        assert!(active(&shared).iter().all(|l| !l.advance(&shared.now, &none, None)), "after the edit no helper starts with the old song");
         m.brief_ahead(&mut a, &now, FRAMES as Samples, FRAMES);
         assert_eq!(active(&shared).len(), 4);
         for l in active(&shared) {
-            assert!(l.advance(&shared.now, &none), "told about the new song they go on");
+            assert!(l.advance(&shared.now, &none, None), "told about the new song they go on");
             assert!(take(&l.back).unwrap().session.as_ref().is_some_and(|b| Arc::ptr_eq(b, &now)));
         }
     }
@@ -1446,9 +1513,9 @@ mod tests {
     fn a_start_is_not_ready_with_what_was_made_before_it() {
         let jump = |m: &mut MixEngine| {
             let shared = lanes(m);
-            active(&shared).iter().for_each(|l| assert!(l.advance(&shared.now, &HashMap::new())));
+            active(&shared).iter().for_each(|l| assert!(l.advance(&shared.now, &HashMap::new(), None)));
             m.reset();
-            assert!(active(&shared).iter().all(|l| !l.advance(&shared.now, &HashMap::new())), "nor is more of that made");
+            assert!(active(&shared).iter().all(|l| !l.advance(&shared.now, &HashMap::new(), None)), "nor is more of that made");
         };
         with_a_busy_helper(100, jump, |m, s| assert!(!m.prepare_ahead(s, 20_000, FRAMES, Duration::ZERO)));
     }

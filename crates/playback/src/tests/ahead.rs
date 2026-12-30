@@ -308,10 +308,10 @@ fn the_song_sounds_the_same_on_as_many_cores_as_there_are() {
         }
         (heard, shared.cores.in_use(), st.mix.ahead_stats().ready)
     };
-    let (one, ..) = play(Cores::with(true, 8, leave_priority));
+    let (one, ..) = play(Cores::with(true, (8, 4), leave_priority));
     assert!(one.iter().any(|x| x.abs() > 0.01), "something plays");
     // With helpers the start may wait for the first blocks: the same sound, a little later.
-    let (several, cores, ready) = play(Cores::with(false, 8, leave_priority));
+    let (several, cores, ready) = play(Cores::with(false, (8, 4), leave_priority));
     let first = |x: &[f32]| x.iter().position(|v| *v != 0.0).unwrap();
     let (a, b) = (first(&one), first(&several));
     let n = one.len() - a.max(b);
@@ -319,13 +319,129 @@ fn the_song_sounds_the_same_on_as_many_cores_as_there_are() {
     assert!(cores.is_ok_and(|n| n > 1) && ready > 0, "{cores:?} {ready}");
     let refused = || Err("no".to_string());
     for (cores, why) in [
-        (Cores::with(true, 8, leave_priority), OneCore::Chosen),
-        (Cores::with(false, 1, leave_priority), OneCore::SmallComputer),
-        (Cores::with(false, 2, leave_priority), OneCore::SmallComputer),
-        (Cores::with(false, 8, refused), OneCore::NoPriority),
+        (Cores::with(true, (8, 4), leave_priority), OneCore::Chosen),
+        (Cores::with(false, (1, 1), leave_priority), OneCore::SmallComputer),
+        (Cores::with(false, (2, 2), leave_priority), OneCore::SmallComputer),
+        (Cores::with(false, (8, 4), refused), OneCore::NoPriority),
     ] {
         let (heard, now, ready) = play(cores);
         assert!(heard == one, "{why:?}");
         assert_eq!((now, ready), (Err(why), 0));
     }
+}
+
+/// A synth that plays nothing by itself.
+fn quiet_synth() -> (Session, TrackId) {
+    let mut s = Session::default();
+    s.edit.click = false;
+    let id = s.add_track(TrackKind::Instrument, ChannelFormat::Stereo, None);
+    s.track_mut(id).unwrap().instrument = Some(Insert::new("subtractive_synth"));
+    (s, id)
+}
+
+#[test]
+fn a_note_auditioned_while_the_helpers_have_the_track_is_heard_and_ends() {
+    use soundcraft_mix::{Audition, AuditionEvent};
+    let (s, track) = quiet_synth();
+    let mut p = Pair::new(&s);
+    p.send(|| Cmd::Play { id: 0, from: 0, end: None, looped: None });
+    let peaks = |p: &mut Pair, callbacks: usize| {
+        let mut peak = [0.0f32; 2];
+        for _ in 0..callbacks {
+            for (one, peak) in p.0.iter_mut().zip(&mut peak) {
+                let mut out = vec![0.0f32; 512];
+                one.st.fill(&mut out, 2);
+                *peak = out.iter().fold(*peak, |m, x| m.max(x.abs()));
+            }
+            p.settle();
+        }
+        peak
+    };
+    assert_eq!(peaks(&mut p, 20), [0.0; 2]);
+    assert!(p.0[1].st.mix.ahead_stats().ready > 0, "the helpers have it");
+    let send = |p: &Pair, event| p.each(|one| assert!(one.shared.audition.push(Audition { track, event })));
+    send(&p, AuditionEvent::On { note: 60, velocity: 100 });
+    let heard = peaks(&mut p, 40);
+    assert!(heard.iter().all(|x| *x > 0.001), "{heard:?}");
+    send(&p, AuditionEvent::Off { note: 60 });
+    peaks(&mut p, 2_000);
+    assert!(peaks(&mut p, 10).iter().all(|x| *x < 0.001), "no note hangs");
+    p.each(|one| assert!(one.st.mix.audition.is_empty()));
+}
+
+#[test]
+fn a_note_auditioned_before_a_jump_is_cancelled_also_when_it_still_waits() {
+    use soundcraft_mix::{Audition, AuditionEvent};
+    let (s, track) = quiet_synth();
+    let mut p = Pair::new(&s);
+    p.send(|| Cmd::Play { id: 0, from: 0, end: None, looped: None });
+    (0..20).for_each(|_| assert!(p.play(256).is_some()));
+    let one = &mut p.0[1];
+    let mut out = vec![0.0f32; 512];
+    assert!(one.shared.audition.push(Audition { track, event: AuditionEvent::On { note: 60, velocity: 100 } }));
+    one.st.fill(&mut out, 2);
+    assert_eq!(one.st.mix.audition.len(), 1, "it waits for the track");
+    one.tx.send(Cmd::CutAuditions(one.shared.audition.end())).unwrap();
+    one.tx.send(Cmd::Locate(RATE)).unwrap();
+    for _ in 0..40 {
+        one.st.fill(&mut out, 2);
+        assert!(out.iter().all(|x| *x == 0.0));
+    }
+}
+
+#[test]
+fn the_last_session_is_let_go_of_without_another_edit() {
+    for playing in [true, false] {
+        let (s, _) = song();
+        let mut p = Pair::new(&s);
+        let audio = Arc::downgrade(s.pool.get(SourceId(1000)).unwrap());
+        drop(s);
+        p.send(|| Cmd::Play { id: 0, from: 0, end: None, looped: None });
+        (0..20).for_each(|_| assert!(p.play(256).is_some()));
+        if !playing {
+            p.send(|| Cmd::Stop);
+            (0..20).for_each(|_| assert!(p.play(256).is_some()));
+        }
+        let next = Arc::new(Session::default());
+        p.send(|| Cmd::Session(Arc::clone(&next), Vec::new(), None));
+        for _ in 0..20 {
+            assert!(p.play(256).is_some());
+            p.each(|one| one.shared.cores.drop_given_back());
+        }
+        assert_eq!(audio.strong_count(), 0, "playing: {playing}");
+    }
+}
+
+#[test]
+fn a_monitored_input_is_heard_while_a_start_waits_for_the_other_tracks() {
+    let (mut s, _) = song();
+    let id = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+    let t = s.track_mut(id).unwrap();
+    t.mixer.input = Route::Hardware("In 1".into());
+    t.mixer.input_monitor = true;
+    let mut p = Pair::new(&s);
+    let one = &mut p.0[1];
+    // No time to get anything ready within a callback, so starts wait for the helpers.
+    one.st.ahead_patience = Some(Duration::ZERO);
+    let mut out = vec![0.0f32; 512];
+    let mut fill = |one: &mut One| {
+        one.ring.push(&[0.25; 256]);
+        one.st.fill(&mut out, 2);
+        out.iter().fold(0.0f32, |m, x| m.max(x.abs()))
+    };
+    (0..20).for_each(|_| _ = fill(one));
+    let mut held = 0;
+    for start in 0..20 {
+        let from = 8_000 + start * 1_000;
+        one.shared.position.store(from, Ordering::Relaxed);
+        one.tx.send(Cmd::Play { id: 0, from, end: None, looped: None }).unwrap();
+        for _ in 0..10 {
+            let heard = fill(one);
+            if one.shared.position.load(Ordering::Relaxed) == from {
+                held += 1;
+                assert!(heard > 0.01, "start {start}: silent while it waits");
+            }
+        }
+    }
+    assert!(held > 0, "some starts waited");
 }
