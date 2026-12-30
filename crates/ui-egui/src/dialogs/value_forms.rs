@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 
 /// Whether `d` is drawn here rather than in `dialogs::show`'s own window.
 pub(super) fn handles(d: &Dialog) -> bool {
-    matches!(d, Dialog::Number { .. } | Dialog::TempoChange { .. } | Dialog::Fades { .. } | Dialog::Elastic { .. })
+    matches!(d, Dialog::Number { .. } | Dialog::TempoChange { .. } | Dialog::KeyChange { .. } | Dialog::Fades { .. } | Dialog::Elastic { .. })
 }
 
 /// What one pass of a form came to.
@@ -28,9 +28,17 @@ fn command(d: &Dialog) -> &str {
     match d {
         Dialog::Number { cmd, .. } => cmd,
         Dialog::TempoChange { .. } => "event.tempo",
+        Dialog::KeyChange { .. } => "event.add_key_change",
         Dialog::Elastic { .. } => "clip.elastic_properties",
         _ => "edit.fades_create",
     }
+}
+
+/// "B♭ minor" for `Bb` and minor, in the interface language.
+pub(crate) fn key_name(tonic: &str, minor: bool) -> String {
+    use crate::localization::text;
+    let sign = tonic.get(1..).unwrap_or_default().replace('#', "♯").replace('b', "♭");
+    format!("{}{sign} {}", text(tonic.get(..1).unwrap_or("C")), text(if minor { "minor" } else { "major" }))
 }
 
 /// The form's rows. Labels and units are English keys, shown in the interface language.
@@ -58,6 +66,12 @@ fn params(d: &Dialog, reader: &craft_behavior::Reader) -> Vec<Param> {
                     .unit_label(text("bpm")),
             ]
         }
+        Dialog::KeyChange { key, .. } => {
+            let names = |minor: bool| soundcraft_engine::score::KEY_NAMES.iter().map(move |(a, b)| (if minor { *b } else { *a }, minor));
+            let options = names(false).chain(names(true));
+            let options = options.map(|(tonic, minor)| (format!("{tonic} {}", if minor { "minor" } else { "major" }), key_name(tonic, minor).into()));
+            vec![Param::new("key", text("Key"), ParamKind::choice(options.collect(), Some(key.clone())))]
+        }
         Dialog::Fades { shape } => {
             let options = soundcraft_model::FadeShape::ALL.iter().map(|s| (s.label().to_lowercase(), text(s.label()).into())).collect();
             vec![Param::new("shape", text("Shape"), ParamKind::radio(options, Some(shape.clone())))]
@@ -83,6 +97,7 @@ fn fields(d: &Dialog) -> DialogFields {
     match d {
         Dialog::Number { value, .. } => DialogFields::from_pairs([("value", FieldValue::Number(*value))]),
         Dialog::TempoChange { bpm, .. } => DialogFields::from_pairs([("bpm", FieldValue::Number(*bpm))]),
+        Dialog::KeyChange { key, .. } => DialogFields::from_pairs([("key", FieldValue::Text(key.clone()))]),
         Dialog::Fades { shape } => DialogFields::from_pairs([("shape", FieldValue::Text(shape.clone()))]),
         Dialog::Elastic { ratio: Some(ratio), .. } => DialogFields::from_pairs([("ratio", FieldValue::Number(*ratio))]),
         // Clips that differ: the field is blank until a ratio is typed.
@@ -100,6 +115,11 @@ fn store(d: &mut Dialog, fields: &DialogFields) {
     match d {
         Dialog::Number { value, .. } => *value = fields.number("value").unwrap_or(*value),
         Dialog::TempoChange { bpm, .. } => *bpm = fields.number("bpm").unwrap_or(*bpm),
+        Dialog::KeyChange { key, .. } => {
+            if let Some(k) = fields.text("key") {
+                *key = k.to_owned();
+            }
+        }
         Dialog::Fades { shape } => {
             if let Some(s) = fields.text("shape") {
                 *shape = s.to_owned();
@@ -124,6 +144,7 @@ fn action(d: &Dialog) -> Option<(String, Value)> {
     match d {
         Dialog::Number { cmd, key, value, .. } => Some((cmd.clone(), super::number_params(cmd, key, *value))),
         Dialog::TempoChange { at, bpm } => Some(super::tempo_change_action(*at, *bpm)),
+        Dialog::KeyChange { at, key } => Some(("event.add_key_change".into(), json!({"at": at, "key": key}))),
         Dialog::Fades { shape } => Some(("edit.fades_create".into(), json!({"shape": shape}))),
         // The ratio it opened with, also typed again as the field shows it (six decimals), runs nothing: a warped clip
         // isn't rendered again, and clips that differ stay so.

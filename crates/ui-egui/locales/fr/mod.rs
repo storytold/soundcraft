@@ -1905,6 +1905,31 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
             "Punch de piste : aucune piste n'a été armée pendant la prise, rien n'a donc été gardé."
         }
         "TrackPunch needs normal speed and Loop Playback off." => "Le punch de piste demande la vitesse normale et la lecture en boucle désactivée.",
+        "Main controls" => "Principal",
+        "Group {number}" => "Groupe {number}",
+        "Group track: one fader, inserts and sends for the whole group" => {
+            "Piste de groupe : un fader, des inserts et des départs pour tout le groupe"
+        }
+        "none of the group's tracks plays audio, so nothing would go through its track" => {
+            "aucune piste du groupe ne joue de son, rien ne passerait donc par sa piste"
+        }
+        "MIDI Studio" => "Studio MIDI",
+        "Clock offset" => "Décalage de l'horloge",
+        "Makes up for the delay of the connected device: a positive offset sends the clock earlier" => {
+            "Compense le retard de l'appareil branché : un décalage positif envoie l'horloge plus tôt"
+        }
+        "Plays a note on this output" => "Joue une note sur cette sortie",
+        "The devices that the clock, control surfaces and external recorders can use." => {
+            "Les appareils que l'horloge, les surfaces de contrôle et les enregistreurs externes peuvent utiliser."
+        }
+        "Inputs" => "Entrées",
+        "Key Change" => "Changement de tonalité",
+        "External Timecode Offset" => "Décalage du timecode externe",
+        "Add to the timecode" => "Ajouter au timecode",
+        "select a MIDI clip first" => "sélectionnez d'abord un clip MIDI",
+        "these clips have no kept performance: they are as they were played" => {
+            "ces clips n'ont pas d'interprétation gardée : ils sont tels qu'ils ont été joués"
+        }
         "A bounce is already running" => "Un bounce est déjà en cours",
         "a clip on the timeline, which is removed too." => "un clip de la timeline, qui est aussi retiré.",
         "About" => "À propos",

@@ -291,7 +291,7 @@ mod tests {
         let done = p["implemented"].as_u64().unwrap_or(0);
         // Lower only when entries are taken out of the app on purpose, as Get Info and the Edit window's send columns were.
         assert!(pct >= 25.0, "engine parity regressed: {pct}%");
-        assert!(done >= 381, "engine parity regressed: {done} menu items");
+        assert!(done >= 380, "engine parity regressed: {done} menu items");
     }
 
     /// A placeholder must keep its catalog place (so the floor holds and the menu still lists it)

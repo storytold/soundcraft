@@ -100,6 +100,17 @@ fn harness(app: SoundApp) -> Harness<'static, SoundApp> {
     )
 }
 
+const OWN_TRACK: &str = "Group track: one fader, inserts and sends for the whole group";
+
+/// The dialog with the group's own track unticked, so that it links its members.
+fn linking(app: SoundApp) -> Harness<'static, SoundApp> {
+    let mut h = harness(app);
+    h.run_steps(3);
+    h.get_by_role_and_label(Role::CheckBox, OWN_TRACK).click();
+    h.run_steps(2);
+    h
+}
+
 /// #2230: the group dialog's Attributes choose what the new group links, by pointer or keyboard,
 /// and OK passes them to `track.group`.
 #[test]
@@ -108,15 +119,19 @@ fn group_dialog_attributes_choose_what_the_group_links() {
     let first = app.engine.session().tracks[0].id.0;
     app.run("edit.select", json!({"tracks": [first], "exact": true})).unwrap();
     menus::invoke_menu(&mut app, "track.group", "Track > Group...");
-    let mut h = harness(app);
+    let mut h = linking(app);
     h.run_steps(3);
-    // Every control the engine can link has a named checkbox, and the defaults start ticked.
+    // Every track control has a named checkbox, and the defaults start ticked. The inserts and sends have none.
     for a in soundcraft_engine::cmd::GROUP_ATTRIBUTES {
         let name = a.slot.map_or(a.label.to_string(), |s| a.label.replace("{}", &char::from(b'A' + s as u8).to_string()));
+        if a.slot.is_some() {
+            assert!(h.query_by_role_and_label(Role::CheckBox, &name).is_none(), "`{name}` isn't offered");
+            continue;
+        }
         let on = h.get_by_role_and_label(Role::CheckBox, &name).accesskit_node().toggled() == Some(egui::accesskit::Toggled::True);
         assert_eq!(on, soundcraft_engine::cmd::DEFAULT_GROUP_ATTRIBUTES.contains(&a.id), "`{name}` starts wrong");
     }
-    h.get_by_role_and_label(Role::CheckBox, "Send C pan").click();
+    h.get_by_role_and_label(Role::CheckBox, "Main pan").click();
     h.run_steps(2);
     // By keyboard: focus the box and press Space.
     h.get_by_role_and_label(Role::CheckBox, "Mix record enable").focus();
@@ -126,7 +141,7 @@ fn group_dialog_attributes_choose_what_the_group_links() {
     h.get_by_role_and_label(Role::Button, "OK").click();
     h.run_steps(2);
     let g = h.state().engine.session().groups.last().cloned().expect("OK made no group");
-    assert_eq!(g.attributes, ["volume", "mute", "send_c_pan", "solo"]);
+    assert_eq!(g.attributes, ["volume", "mute", "pan", "solo"]);
 }
 
 /// Modify Group keeps the attributes a group was saved with, also ones this build doesn't know,
@@ -163,7 +178,7 @@ fn group_dialog_attributes_are_reached_by_tab() {
     let first = app.engine.session().tracks[0].id.0;
     app.run("edit.select", json!({"tracks": [first], "exact": true})).unwrap();
     menus::invoke_menu(&mut app, "track.group", "Track > Group...");
-    let mut h = harness(app);
+    let mut h = linking(app);
     h.run_steps(3);
     h.get_by_role_and_label(Role::TextInput, "Name").focus();
     h.run_steps(2);
@@ -202,7 +217,7 @@ fn group_dialog_saves_and_loads_attribute_presets() {
     let first = app.engine.session().tracks[0].id.0;
     app.run("edit.select", json!({"tracks": [first], "exact": true})).unwrap();
     menus::invoke_menu(&mut app, "track.group", "Track > Group...");
-    let mut h = harness(app);
+    let mut h = linking(app);
     h.run_steps(3);
     // Save the defaults without Main volume, under a name of our own.
     h.get_by_role_and_label(Role::CheckBox, "Main volume").click();
@@ -449,4 +464,49 @@ fn tab_to_a_clipped_attribute_scrolls_it_into_view() {
     let _ = std::fs::remove_dir_all(&dir);
     assert!(save_focused(&h), "Tab reaches Save preset");
     assert!(at.top() >= 0.0 && at.bottom() <= ok_top && at.height() >= ok.height() - 0.5, "Save preset scrolled into view: {at:?}, OK at {ok_top}");
+}
+
+/// A group saved with insert or send controls linked, which the dialog no longer shows, has them taken off by OK.
+#[test]
+fn modify_group_takes_off_the_insert_and_send_links_it_does_not_show() {
+    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let first = app.engine.session().tracks[0].id.0;
+    let links = json!({"tracks": [first], "attributes": ["volume", "insert_a_bypass", "send_b_level"]});
+    let g = app.run("track.group", links).unwrap()["group"].as_u64().unwrap();
+    assert!(app.dialogs.open_modify_group(&app.engine, soundcraft_model::GroupId(g)));
+    let mut h = harness(app);
+    h.run_steps(3);
+    h.get_by_role_and_label(Role::Button, "OK").click();
+    h.run_steps(2);
+    assert_eq!(h.state().engine.session().groups[0].attributes, ["volume"]);
+}
+
+/// Create Group also makes the group's own track, which the Edit window and the mixer show like any other.
+#[test]
+fn a_new_group_has_a_track_of_its_own_unless_it_is_unticked() {
+    for own in [true, false] {
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+        app.run("track.new", json!({"count": 2, "format": "mono"})).unwrap();
+        menus::invoke_menu(&mut app, "track.group", "Track > Group...");
+        let mut h = harness(app);
+        h.run_steps(3);
+        if !own {
+            h.get_by_role_and_label(Role::CheckBox, OWN_TRACK).click();
+            h.run_steps(2);
+        }
+        h.get_by_role_and_label(Role::Button, "OK").click();
+        h.run_steps(3);
+        let s = h.state().engine.session();
+        assert_eq!((s.groups.len(), s.tracks.len()), (1, if own { 3 } else { 2 }));
+        if own {
+            h.state_mut().run("window.mix", json!({})).unwrap();
+            h.run_steps(3);
+            h.get_by_label("Group 1 track name");
+            // The members' faders move on their own.
+            let ids: Vec<u64> = h.state().engine.session().tracks.iter().map(|t| t.id.0).collect();
+            h.state_mut().run("mix.volume", json!({"track": ids[0], "db": -9.0})).unwrap();
+            let levels: Vec<f32> = h.state().engine.session().tracks.iter().map(|t| t.mixer.volume_db).collect();
+            assert_eq!(levels, [-9.0, 0.0, 0.0]);
+        }
+    }
 }

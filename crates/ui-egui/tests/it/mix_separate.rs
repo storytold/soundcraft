@@ -388,10 +388,14 @@ fn the_buttons_over_the_strips_detach_the_mix_window_and_put_it_back() {
             app,
         );
     h.run_steps(4);
-    h.get_by_role_and_label(egui::accesskit::Role::Button, "Detach").click();
+    h.get_by_role_and_label(
+        egui::accesskit::Role::Button,
+        "Opens the Mix window in a window of its own, to drag to another monitor; it goes there by itself the first time",
+    )
+    .click();
     h.run_steps(4);
     assert!(h.state().ui.mix_separate);
-    h.get_by_role_and_label(egui::accesskit::Role::Button, "Reattach").click();
+    h.get_by_role_and_label(egui::accesskit::Role::Button, "Puts the Mix window back into the main window").click();
     h.run_steps(4);
     assert!(!h.state().ui.mix_separate);
     assert_eq!(h.state().ui.window, MainWindow::Mix);

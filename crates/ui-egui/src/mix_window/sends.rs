@@ -47,10 +47,10 @@ pub(crate) fn announce_send_pre_fader_changes(app: &mut SoundApp, ctx: &egui::Co
     }
 }
 
-/// The width of a used send's letter, left of its slot's groove (see `used_slot`).
-const LETTER_WIDTH: f32 = 10.5;
+/// The width of a used send's dot, left of its slot's groove (see `used_slot`).
+const DOT_WIDTH: f32 = 10.5;
 
-/// Draw one send slot: the letter picks a destination or removes the send, while the name and
+/// Draw one send slot: the dot picks a destination or removes the send, while the name and
 /// level icon open or edit the send level. Cmd-click (Mac) or Ctrl-click (Windows) anywhere on a
 /// used slot toggles that send's mute.
 pub(crate) fn send_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, slot: usize, r: Rect) {
@@ -64,13 +64,13 @@ pub(crate) fn send_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, slot: us
     let mac = ui.ctx().os().is_mac();
     let mute_mod = ui.input(|i| i.modifiers.command);
     let mute_click = |resp: &egui::Response| mute_mod && resp.clicked();
-    // On a used send the letter opens the destination menu, and the name and the fader icon at
+    // On a used send the dot opens the destination menu, and the name and the fader icon at
     // the right open the send's fader. A short track's square has no name or icon, so all of it
     // is the level.
     let icon_r = level_icon(r).expand2(vec2(3.0, 0.0)).with_min_y(r.min.y).with_max_y(r.max.y);
-    let level_r = if compact { r } else { icon_r.with_min_x(r.min.x + LETTER_WIDTH) };
+    let level_r = if compact { r } else { icon_r.with_min_x(r.min.x + DOT_WIDTH) };
     let route_r = Rect::from_min_max(r.min, pos2((level_r.min.x - 1.0).max(r.min.x), r.max.y));
-    // A used send's letter is also its drag handle (see `send_drag`).
+    // A used send's dot is also its drag handle (see `send_drag`).
     let route_sense = if snd.is_some() { Sense::click_and_drag() } else { Sense::click() };
     let route_resp = ui.interact(if snd.is_some() { route_r } else { r }, ui.scope_id().with(("snd-route", id.0, slot)), route_sense);
     let (letter, which) = ((b'a' + slot as u8) as char, (b'A' + slot as u8) as char);
@@ -82,7 +82,7 @@ pub(crate) fn send_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, slot: us
         };
         egui::WidgetInfo::selected(egui::Role::Button, true, muted, name)
     });
-    let mark = Mark::Send { letter: (!compact).then_some(letter), pre_fader, muted };
+    let mark = Mark::Send { dot: !compact, pre_fader, muted };
     match &snd {
         Some(s) => {
             let name = output_name(app, &s.target);
@@ -1256,7 +1256,7 @@ mod tests {
                 let level_label = if compact { "Send A level for Vox" } else { "Verb, Send A level for Vox" };
                 let level = h.get_by_label(level_label).rect();
                 let route = (!compact).then(|| h.get_by_label(route_label).rect());
-                // The painted letter field extends into the gap between the two hit targets.
+                // The painted dot field extends into the gap between the two hit targets.
                 let mark_area = route.map_or(level, |route| route.union(level));
                 let mark = |h: &Harness<'_, SoundApp>, muted: bool| {
                     let (fill, border) = if muted && !compact { (Color32::BLACK, t.slot_pre_fader) } else { (t.slot_pre_fader, t.accent_dark) };
@@ -1282,16 +1282,14 @@ mod tests {
                 h.run_steps(3);
                 let pre_mark = mark(&h, false).expect("the used pre-fader send has a visible mark inside its existing control");
                 assert_eq!(pre_mark.height() < 5.0, compact);
-                let letter_ink = |h: &Harness<'_, SoundApp>| {
+                let dot_ink = |h: &Harness<'_, SoundApp>| {
                     h.output().shapes.iter().find_map(|shape| match &shape.shape {
-                        Shape::Text(text) if text.galley.text() == "a" && pre_mark.contains(text.visual_bounding_rect().center()) => {
-                            Some(text.override_text_color.unwrap_or(text.galley.job.sections[0].format.color))
-                        }
+                        Shape::Circle(dot) if pre_mark.contains(dot.center) => Some(dot.fill),
                         _ => None,
                     })
                 };
                 if !compact {
-                    assert_eq!(letter_ink(&h), Some(t.text_dark), "the unmuted letter contrasts with the pre-fader field");
+                    assert_eq!(dot_ink(&h), Some(t.text_dark), "the unmuted dot contrasts with the pre-fader field");
                 }
                 assert_eq!(h.get_by_label(level_label).rect(), level);
                 let expected = format!("Pre-fader\n{post_description}");
@@ -1307,12 +1305,12 @@ mod tests {
                 h.run_steps(3);
                 assert_eq!(mark(&h, true), Some(pre_mark), "mute keeps the pre-fader mark in place");
                 if !compact {
-                    let ink = letter_ink(&h).expect("the regular pre-fader letter is visible");
-                    assert_eq!(ink, t.mute, "the regular pre-fader letter shows mute");
+                    let ink = dot_ink(&h).expect("the regular pre-fader dot is visible");
+                    assert_eq!(ink, t.mute, "the regular pre-fader dot shows mute");
                     let [r, g, b, _] = egui::Rgba::from(ink).to_array();
                     let luminance = 0.2126 * r + 0.7152 * g + 0.0722 * b;
                     let contrast = (luminance + 0.05) / 0.05; // The black field has zero luminance.
-                    assert!(contrast >= 4.5, "the muted letter contrast is {contrast:.2} in {theme:?}");
+                    assert!(contrast >= 4.5, "the muted dot contrast is {contrast:.2} in {theme:?}");
                 }
                 assert!(
                     h.output().shapes.iter().any(|shape| match &shape.shape {

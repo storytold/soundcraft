@@ -421,6 +421,8 @@ fn drop_plugin(app: &mut SoundApp, drag: &PluginDrag, target: DropTarget) {
     let note = match result {
         Ok(v) => {
             warnings.extend(reply_warnings(&v));
+            let slot = v["slot"].as_u64().and_then(|slot| usize::try_from(slot).ok());
+            app.defer_open((track, slot.unwrap_or(soundcraft_mix::INSTRUMENT_SLOT)), true, false);
             let note = match replaced {
                 Some(old) => {
                     crate::localized_format!("{plugin} inserted on {track}, replacing {old}", plugin = drag.name, track = name(app, track), old = old)

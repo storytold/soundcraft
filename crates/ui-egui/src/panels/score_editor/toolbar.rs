@@ -239,11 +239,7 @@ fn clef(app: &mut SoundApp, ui: &mut Ui, s: &soundcraft_model::Session) {
 }
 
 fn key(app: &mut SoundApp, ui: &mut Ui, s: &soundcraft_model::Session) {
-    let named = |tonic: &str, minor: bool| {
-        let sign = tonic.get(1..).unwrap_or_default().replace('#', "♯").replace('b', "♭");
-        let note = format!("{}{sign}", text(tonic.get(..1).unwrap_or("C")));
-        format!("{note} {}", text(if minor { "minor" } else { "major" }))
-    };
+    let named = crate::dialogs::key_name;
     let now = app.score.shown.score.bars.first().map(|b| b.key).unwrap_or_default();
     let of = |k: soundcraft_engine::score::Key| {
         let names = KEY_NAMES.get((k.fifths + 7).clamp(0, 14) as usize).copied().unwrap_or(("C", "A"));

@@ -329,7 +329,11 @@ pub(crate) fn content(app: &mut SoundApp, ui: &mut Ui) {
     let body = measured.map_or(MIN_STRIP_H, |m| m + around).max(MIN_STRIP_H);
     let tall = ui.available_height() < body;
     let scroll = egui::ScrollArea::new([true, tall]).auto_shrink([false, false]).vertical_scroll_bar_label(crate::localization::text("Mix"));
-    scroll.show(ui, |ui| {
+    // Where a strip dragged to the window's edge scrolls to.
+    let on_id = ui.scope_id().with("mix_drag_scroll");
+    let on = ui.ctx().data_mut(|d| d.remove_temp::<f32>(on_id));
+    let scroll = if let Some(x) = on { scroll.horizontal_scroll_offset(x) } else { scroll };
+    let out = scroll.show(ui, |ui| {
         // Every strip is the window's height when that leaves room for its measured body.
         let h = if tall { body } else { ui.available_height().max(body) };
         let strips = ui.horizontal_top(|ui| {
@@ -385,12 +389,24 @@ pub(crate) fn content(app: &mut SoundApp, ui: &mut Ui) {
             if rest.width() > 4.0 && ui.interact(rest, ui.scope_id().with("past_strips"), Sense::CLICK).double_clicked() {
                 let _ = crate::dialogs::open_or_refuse(app, "track.new");
             }
-            drawn
+            (drawn, columns)
         });
+        let (drawn, columns) = strips.inner;
         if tall {
-            reveal_focused_control(ui, strips.response.rect, &strips.inner);
+            reveal_focused_control(ui, strips.response.rect, &drawn);
         }
+        columns
     });
+    // The strips are put in order by dragging them, as the tracks in the Edit window. The Master stays at the end.
+    let mut seen = out.inner_rect;
+    if main.is_some() {
+        seen.max.x = (seen.max.x - strip_width(app.ui.narrow_mix)).max(seen.min.x);
+    }
+    let gaps = ids.iter().zip(&out.inner).map(|(id, c)| (*id, c.min.x, c.max.x));
+    let along = (out.state.clamped_offset().x, (out.content_size.x - out.inner_rect.width()).max(0.0));
+    if let Some(offset) = crate::track_reorder::update(app, ui.ctx(), crate::track_reorder::View::Strips, seen, gaps, along) {
+        ui.ctx().data_mut(|d| d.insert_temp(on_id, offset));
+    }
 }
 
 /// Reveal a newly focused Mix control vertically while keeping the horizontal position.
@@ -873,6 +889,13 @@ fn strip(app: &mut SoundApp, ui: &mut Ui, id: TrackId, place: StripPlace, scroll
     // Drawn last so keyboard focus reaches it after the fader and the volume readout, as it sits under them.
     let comments = comments_section(app, ui, &cx);
     fader_select::outline(app, ui, id, column);
+    if track.kind != TrackKind::Master || track.folder.is_some() {
+        let name = ui.scope_id().with(("strip_name", id.0));
+        crate::track_reorder::begin_held(app, ui, id, crate::track_reorder::View::Strips, column, Rect::NOTHING, name);
+    }
+    if crate::track_reorder::is_held(app, ui.ctx(), id, crate::track_reorder::View::Strips) {
+        ui.painter().rect_filled(column, 0.0, t.accent.gamma_multiply(0.3));
+    }
     StripLayout { column, needed, comments }
 }
 
@@ -1844,7 +1867,7 @@ fn name_and_readout(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>) {
     let font = bold(12.0);
     let shown = crate::name_fit::fit_to(ui.painter(), &track.name, &font, text_r.width() - 4.0);
     ui.painter().with_clip_rect(text_r).text(text_r.center(), Align2::CENTER_CENTER, &shown, font, ink);
-    let mut nresp = ui.interact(nr, ui.scope_id().with(("strip_name", id.0)), Sense::click());
+    let mut nresp = ui.interact(nr, ui.scope_id().with(("strip_name", id.0)), Sense::click_and_drag());
     // The name plate is the strip's own node: its name is the track's, its description the folder it sits in and,
     // on a folder's strip, whether it is open.
     nresp.widget_info(|| {
@@ -1874,6 +1897,9 @@ fn name_and_readout(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>) {
         app.dialogs.open_rename_track(id, &track.name);
     }
     nresp.context_menu(|ui| strip_menu(app, ui, id, nresp.id));
+    if track.kind != TrackKind::Master || track.folder.is_some() {
+        crate::track_reorder::begin(app, &nresp, id, crate::track_reorder::View::Strips);
+    }
     // A plugin dropped on the name goes to the track as a whole, as on an Edit window track header.
     crate::plugin_browser::drop_target(app, ui, &nresp, crate::plugin_browser::DropTarget::Track(id));
     ui.painter().line_segment([pos2(column.max.x, column.min.y), column.max], Stroke::new(1.0, t.border));

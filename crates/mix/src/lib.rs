@@ -135,8 +135,8 @@ use parts::{Offered, bus_channels, new_bus, structure_key};
 #[cfg(target_os = "linux")]
 pub use priority::{PriorityRefused, lower_audio_priority, raise_audio_priority};
 pub use routing::{
-    LISTEN_LEVEL, Listen, device_inputs_needed, device_outputs_needed, hardware_inserts, hears_audio_input, listen_mode, plays_live_input, reads_bus,
-    returns_behind, solo_mutes, uses_hardware,
+    GROUP_TRACK, LISTEN_LEVEL, Listen, device_inputs_needed, device_outputs_needed, hardware_inserts, hears_audio_input, listen_mode,
+    plays_live_input, reads_bus, returns_behind, solo_mutes, uses_hardware,
 };
 use routing::{active_vca, processing_order, solo_muted_tracks};
 pub use stream::playback_reading;

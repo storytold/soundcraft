@@ -61,6 +61,8 @@ pub const UI_COMMANDS: &[(&str, &str, &str, Option<&str>)] = &[
     ("window.machine_profiles", "Machine Track Arming Profiles...", "Setup > Machine Track Arming Profiles...", None),
     ("window.click_countoff", "Click/Countoff", "Setup > Click/Countoff...", None),
     ("window.peripherals", "Peripherals", "Setup > Peripherals...", None),
+    ("window.midi_studio", "MIDI Studio...", "Setup > MIDI > MIDI Studio...", None),
+    ("window.midi_beat_clock", "MIDI Beat Clock...", "Setup > MIDI > MIDI Beat Clock...", None),
     ("window.control_surfaces", "Control Surfaces...", "Setup > Control Surfaces...", None),
     ("ui.control_surfaces", "Set Up Control Surfaces", "", None),
     ("window.machine_arming", "Machine Track Arming", "Window > Machine Track Arming", None),
@@ -269,6 +271,8 @@ const DIALOG_COMMANDS: &[&str] = &[
     "setup.current_timecode",
     "setup.current_feet_frames",
     "setup.video_sync_offset",
+    "setup.external_timecode_offset",
+    "event.add_key_change",
     "event.quantize",
     "event.transpose",
     "edit.strip_silence",
@@ -879,6 +883,8 @@ pub(crate) const MENU_WINDOWS: &[(&str, &str)] = &[
     ("Setup > Playback Engine...", "window.playback_engine"),
     ("Setup > MIDI > MIDI Input Devices...", "window.playback_engine"),
     ("Setup > Peripherals...", "window.peripherals"),
+    ("Setup > MIDI > MIDI Studio...", "window.midi_studio"),
+    ("Setup > MIDI > MIDI Beat Clock...", "window.midi_beat_clock"),
     ("Setup > Click/Countoff...", "window.click_countoff"),
     ("Setup > I/O...", "window.io_setup"),
     ("Setup > Disk Allocation...", "window.disk_allocation"),
@@ -1024,6 +1030,8 @@ fn menu_only(app: &mut SoundApp, id: &str) -> bool {
         // Where the song starts, or how much time to insert, is chosen in the Time Operations window. A selection
         // already says how much, so Insert Time takes that.
         "event.move_song_start" => open_time_op(app, "move song start"),
+        "event.meter" => open_time_op(app, "change meter"),
+        "event.identify_beat" => app.ui.show_beat_detective = true,
         "event.insert_time" if app.engine.session().edit.selection.is_empty() => open_time_op(app, "insert"),
         // These ids only exist to open a dialog from the menu. Programmatic `app.run` refuses them.
         "ui.new_tracks_dialog" => {
@@ -1190,6 +1198,8 @@ fn own_command(id: &str) -> Option<fn(&mut SoundApp, &Value) -> Result<Value, St
             Ok(json!({"value": app.click_window}))
         },
         "window.peripherals" => |app, p| Ok(crate::peripherals::open(app, p.get("value").and_then(Value::as_bool))),
+        "window.midi_studio" => |app, _| Ok(crate::peripherals::open_on(app, crate::peripherals::Tab::Midi)),
+        "window.midi_beat_clock" => |app, _| Ok(crate::peripherals::open_on(app, crate::peripherals::Tab::Synchronization)),
         "window.control_surfaces" => |app, p| Ok(crate::surface::window::open(app, p.get("value").and_then(Value::as_bool))),
         #[cfg(not(target_arch = "wasm32"))]
         "window.transcribe" => |app, _| {

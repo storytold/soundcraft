@@ -1,6 +1,6 @@
 use super::modifiers::{self, BypassClick, BypassDrag, OPEN_EXTRA_WINDOW};
 use super::plugin_menu::{hosts_instrument, instrument_menu, plugin_info, plugin_menu, plugin_menu_with_search, quick_menu_many_tracks_hint};
-use super::{Align2, Color32, Rect, Sense, SoundApp, Stroke, StrokeKind, Tokens, Track, Ui, bold, groove, json, pos2, raised_key, shade, vec2};
+use super::{Color32, Rect, Sense, SoundApp, Stroke, StrokeKind, Tokens, Track, Ui, bold, groove, json, pos2, raised_key, shade, vec2};
 use crate::widgets::show_focus;
 use egui::Pos2;
 use soundcraft_model::{INSERT_SLOTS, TrackId};
@@ -102,12 +102,12 @@ pub(crate) fn full_name(plugin: &soundcraft_model::Insert) -> &str {
     plugin_info(&plugin.plugin).map_or(plugin.plugin.as_str(), |info| built_in_text(info, info.name))
 }
 
-/// What a plugin slot shows at its left: a dot for inserts, the send's letter, or an arrow for
+/// What a plugin slot shows at its left: a dot for inserts and sends, or an arrow for
 /// a send on a short track.
 #[derive(Clone, Copy)]
 pub(super) enum Mark {
     Dot,
-    Send { letter: Option<char>, pre_fader: bool, muted: bool },
+    Send { dot: bool, pre_fader: bool, muted: bool },
 }
 
 /// Slots narrower than this are a short track's squares: a mark, no name.
@@ -124,22 +124,21 @@ fn draw_mark(p: &egui::Painter, r: Rect, mark: Mark, color: Color32) {
         Mark::Dot => {
             p.circle_filled(at, 2.0, color);
         }
-        Mark::Send { letter, pre_fader, muted } => {
+        Mark::Send { dot, pre_fader, muted } => {
             let t = Tokens::current();
             if pre_fader {
                 // The compact arrow keeps its mute colour above a separate pre-fader stripe.
-                let field = if letter.is_some() {
+                let field = if dot {
                     r.with_max_x(r.min.x + 10.0)
                 } else {
                     Rect::from_min_max(r.left_bottom() + vec2(1.0, -5.0), r.right_bottom() + vec2(-1.0, -1.5))
                 };
                 // Keep the blue cue as an outline when the mute ink needs a dark field.
-                let (fill, border) = if muted && letter.is_some() { (Color32::BLACK, t.slot_pre_fader) } else { (t.slot_pre_fader, t.accent_dark) };
+                let (fill, border) = if muted && dot { (Color32::BLACK, t.slot_pre_fader) } else { (t.slot_pre_fader, t.accent_dark) };
                 p.rect(field, 1.0, fill, Stroke::new(1.0, border), StrokeKind::Inside);
             }
-            if let Some(letter) = letter {
-                let ink = if pre_fader && !muted { t.text_dark } else { color };
-                p.text(pos2(r.min.x + 2.5, r.center().y), Align2::LEFT_CENTER, letter, bold(NAME_SIZE), ink);
+            if dot {
+                p.circle_filled(at, 2.0, if pre_fader && !muted { t.text_dark } else { color });
             } else {
                 let at = at + vec2(0.0, 0.5);
                 p.rect_filled(Rect::from_min_max(at + vec2(-2.5, -1.5), at + vec2(0.0, 1.5)), 0.0, color);
@@ -152,8 +151,7 @@ fn draw_mark(p: &egui::Painter, r: Rect, mark: Mark, color: Color32) {
 pub(super) fn empty_slot(p: &egui::Painter, r: Rect, hovered: bool, mark: Mark) {
     let t = Tokens::current();
     p.rect_filled(r, 2.0, if hovered { shade(t.slot_empty, 0.06) } else { t.slot_empty });
-    let color = if matches!(mark, Mark::Send { letter: Some(_), .. }) { t.slot_mark.lerp_to_gamma(t.text, 0.55) } else { t.slot_mark };
-    draw_mark(p, r, mark, color);
+    draw_mark(p, r, mark, t.slot_mark);
 }
 
 /// A used slot, a button a point bigger than the empty cell: the mark, a groove, the name

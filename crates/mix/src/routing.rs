@@ -392,9 +392,34 @@ pub fn returns_behind(s: &Session, track: TrackId, range: Range) -> HashSet<Trac
     reached
 }
 
-/// A track's own solo, or the solo of the active VCA master it belongs to: soloing a VCA solos its members.
+/// Starts the name of the [`EditState`](soundcraft_model::EditState) value that holds the id of a group's own track, by
+/// group id.
+pub const GROUP_TRACK: &str = "group.track.";
+
+/// How many groups inside one another a solo reaches through.
+const GROUP_DEPTH: usize = 8;
+
+/// The track of the group that `t` plays into.
+fn group_track_of<'a>(s: &'a Session, t: &Track) -> Option<&'a Track> {
+    use std::ops::Bound::{Included, Unbounded};
+    let Route::Bus(_) = &t.mixer.output else { return None };
+    let named = s.edit.values.range::<str, _>((Included(GROUP_TRACK), Unbounded)).take_while(|(name, _)| name.starts_with(GROUP_TRACK));
+    named.filter_map(|(_, id)| s.track(TrackId(*id as u64))).find(|g| g.id != t.id && !g.inactive && g.mixer.input == t.mixer.output)
+}
+
+/// A track's own solo, or the solo of the active VCA master it belongs to: soloing a VCA solos its members. So does
+/// soloing the track of a group.
 fn soloed(s: &Session, t: &Track) -> bool {
-    t.mixer.solo || active_vca(s, t).is_some_and(|v| v.mixer.solo)
+    let own = |t: &Track| t.mixer.solo || active_vca(s, t).is_some_and(|v| v.mixer.solo);
+    let mut at = Some(t);
+    for _ in 0..GROUP_DEPTH {
+        let Some(t) = at else { return false };
+        if own(t) {
+            return true;
+        }
+        at = group_track_of(s, t);
+    }
+    false
 }
 
 /// `t` makes the solo: it plays and is soloed, by itself or through its VCA. A VCA passes no audio, so it is no source.

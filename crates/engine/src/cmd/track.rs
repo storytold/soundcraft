@@ -29,7 +29,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Group...",
             ["Track"],
             Some("Cmd+G"),
-            "{name?, tracks?, edit?: true, mix?: true, attributes?: [volume|mute|pan|insert_<a..j>_controls|insert_<a..j>_bypass|send_<a..j>_level|send_<a..j>_mute|send_<a..j>_pan|record|input_monitor|solo|automation_mode], default volume, mute, solo, record}",
+            "{name?, tracks?, edit?: true, mix?: true, track?: false — also makes a track the members play into, with the group's own fader, inserts and sends, attributes?: [volume|mute|pan|insert_<a..j>_controls|insert_<a..j>_bypass|send_<a..j>_level|send_<a..j>_mute|send_<a..j>_pan|record|input_monitor|solo|automation_mode], default volume, mute, solo, record, or none with `track`}",
             has_selection,
             group
         ),
@@ -41,7 +41,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Modify Group",
             [],
             None,
-            "{group: id|name, name?, tracks?, edit?, mix?, color?: [r,g,b], attributes?: [names] (replaces the linked controls)}",
+            "{group: id|name, name?, tracks?, edit?, mix?, color?: [r,g,b], track?: true — makes the group's own track when it has none, attributes?: [names] (replaces the linked controls)}",
             always,
             modify_group
         ),
@@ -518,10 +518,18 @@ fn new_track_row(e: &mut Engine, p: &Value, inputs: &mut NewTrackInputs) -> Resu
     Ok(ids)
 }
 
+/// Why a group gets no track of its own.
+const NO_GROUP_TRACK: &str = "none of the group's tracks plays audio, so nothing would go through its track";
+
 fn group(e: &mut Engine, p: &Value) -> Result<Value> {
     let tracks = tracks_required(e, "track.group", p)?;
-    let attributes = super::mix::attributes_param(p, "track.group")?
-        .unwrap_or_else(|| super::mix::DEFAULT_GROUP_ATTRIBUTES.iter().map(|a| a.to_string()).collect());
+    // With a track of its own the group is set there, and its members stay free of each other.
+    let links = if bool_or(p, "track", false) { &[][..] } else { super::mix::DEFAULT_GROUP_ATTRIBUTES };
+    let attributes = super::mix::attributes_param(p, "track.group")?.unwrap_or_else(|| links.iter().map(|a| a.to_string()).collect());
+    let own_track = bool_or(p, "track", false);
+    if own_track && !super::group_track::can_have_group_track(e.session(), &tracks) {
+        return Err(bad("track.group", NO_GROUP_TRACK));
+    }
     let s = e.session_mut();
     let id = GroupId(s.alloc());
     let letter = free_group_letter(s).unwrap_or('z');
@@ -538,7 +546,8 @@ fn group(e: &mut Engine, p: &Value) -> Result<Value> {
         color,
         attributes: attributes.clone(),
     });
-    Ok(json!({"group": id, "attributes": attributes}))
+    let track = own_track.then(|| super::group_track::make(s, id)).flatten();
+    Ok(json!({"group": id, "attributes": attributes, "track": track}))
 }
 
 fn find_group(e: &Engine, p: &Value, cmd: &str) -> Result<GroupId> {
@@ -672,6 +681,11 @@ fn modify_group(e: &mut Engine, p: &Value) -> Result<Value> {
         }
         Some(_) => return Err(bad(CMD, "`color` must be [r,g,b]")),
     };
+    let own_track = bool_or(p, "track", false);
+    let playing = members.as_ref().or(e.session().group(g).map(|g| &g.members));
+    if own_track && !playing.is_some_and(|m| super::group_track::can_have_group_track(e.session(), m)) {
+        return Err(bad(CMD, NO_GROUP_TRACK));
+    }
     let s = e.session_mut();
     let Some(gr) = s.groups.iter_mut().find(|x| x.id == g) else { return Err(bad(CMD, "unknown `group`")) };
     if let Some(n) = name {
@@ -689,7 +703,13 @@ fn modify_group(e: &mut Engine, p: &Value) -> Result<Value> {
     if let Some(a) = attributes {
         gr.attributes = a;
     }
-    Ok(json!({"group": g, "name": gr.name, "tracks": gr.members, "edit": gr.edit, "mix": gr.mix, "color": gr.color, "attributes": gr.attributes}))
+    let mut reply =
+        json!({"group": g, "name": gr.name, "tracks": gr.members, "edit": gr.edit, "mix": gr.mix, "color": gr.color, "attributes": gr.attributes});
+    super::group_track::join(s, g);
+    if own_track {
+        reply["track"] = json!(super::group_track::make(s, g));
+    }
+    Ok(reply)
 }
 
 /// The `format` of a group attribute preset file.
@@ -1718,6 +1738,8 @@ fn delete(e: &mut Engine, p: &Value) -> Result<Value> {
             (!bus_used_beyond_folder(s, bus, &tracks, *folder)).then_some((bus, replacement))
         })
         .collect();
+    let mut removed_busses: Vec<_> = removed_busses;
+    removed_busses.extend(tracks.iter().filter_map(|t| super::group_track::left_behind(s, *t, &tracks)));
     // Promote children of deleted folders and repair only routes that used the deleted
     // folder's own bus. Custom outputs remain untouched.
     let mut promoted = Vec::new();

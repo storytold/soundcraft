@@ -184,18 +184,12 @@ pub(super) fn bar(app: &mut SoundApp, ui: &mut Ui) {
                     let _ = app.run("window.mix_fullscreen", json!({}));
                 }
             }
-            let (icon, label, tip) = if detached {
-                ("attach", "Reattach", "Puts the Mix window back into the main window")
+            let (icon, tip) = if detached {
+                ("attach", "Puts the Mix window back into the main window")
             } else {
-                (
-                    "detach",
-                    "Detach",
-                    "Opens the Mix window in a window of its own, to drag to another monitor; it goes there by itself the first time",
-                )
+                ("detach", "Opens the Mix window in a window of its own, to drag to another monitor; it goes there by itself the first time")
             };
-            let mut clicked = ui.button(text(label)).on_hover_text(text(tip)).clicked();
-            clicked |= icon_button(ui, vec2(24.0, 20.0), icon, false, text(tip)).clicked();
-            if clicked {
+            if icon_button(ui, vec2(24.0, 20.0), icon, false, text(tip)).clicked() {
                 let _ = app.run("window.mix_separate", json!({"value": !detached}));
             }
         });

@@ -42,6 +42,7 @@ pub(crate) mod setup_forms;
 pub mod spot;
 mod value_forms;
 use value_forms::HiddenWhen as _;
+pub(crate) use value_forms::key_name;
 
 #[derive(Debug, Clone)]
 pub enum Dialog {
@@ -134,6 +135,11 @@ pub enum Dialog {
         bpm: f64,
     }, // from double-clicking the tempo ruler
     Spot(crate::spot::Spot),
+    /// Event › Add Key Change, at the cursor or where the key ruler was double-clicked.
+    KeyChange {
+        at: Samples,
+        key: String,
+    },
     Fades {
         shape: String,
     },
@@ -173,6 +179,8 @@ pub enum Dialog {
         members: Vec<(u64, String, bool)>,
         attributes: Vec<bool>,
         attributes_were: Vec<bool>,
+        /// Whether OK makes the group its own track; `None` leaves that out.
+        track: Option<bool>,
     },
     Session {
         frame_rate: String,
@@ -395,6 +403,7 @@ impl Dialogs {
             Dialog::PathPrompt { .. } => "path",
             Dialog::Number { .. } => "number",
             Dialog::TempoChange { .. } => "tempo_change",
+            Dialog::KeyChange { .. } => "key_change",
             Dialog::Spot(_) => "spot",
             Dialog::Fades { .. } => "fades",
             Dialog::Elastic { .. } => "elastic_properties",
@@ -517,8 +526,9 @@ impl Dialogs {
             edit: g.edit,
             mix: g.mix,
             members,
-            attributes_were: attributes.clone(),
+            attributes_were: saved_flags(&g.attributes),
             attributes,
+            track: Some(false),
         });
         true
     }
@@ -528,15 +538,18 @@ impl Dialogs {
     pub fn open_group(&mut self, e: &Engine, tracks: &[TrackId]) {
         let s = e.session();
         let members = s.tracks.iter().map(|t| (t.id.0, t.name.clone(), tracks.contains(&t.id))).collect();
-        let attributes = attribute_flags(soundcraft_engine::cmd::DEFAULT_GROUP_ATTRIBUTES);
+        // Set together by the group's track, the members keep faders of their own.
+        let own = soundcraft_engine::cmd::can_have_group_track(s, tracks);
+        let attributes = attribute_flags(if own { &[] } else { soundcraft_engine::cmd::DEFAULT_GROUP_ATTRIBUTES });
         self.set(Dialog::Group {
             id: None,
-            name: format!("Group {}", s.groups.len() + 1),
+            name: crate::localized_format!("Group {number}", number = s.groups.len() + 1),
             edit: true,
             mix: true,
             members,
             attributes_were: attributes.clone(),
             attributes,
+            track: Some(own),
         });
     }
 
@@ -615,7 +628,16 @@ impl Dialogs {
         let members = s.tracks.iter().map(|t| (t.id.0, t.name.clone(), g.members.contains(&t.id))).collect();
         let name = soundcraft_engine::cmd::duplicate_group_name(s, &g.name);
         let attributes = attribute_flags(&g.attributes);
-        self.set(Dialog::Group { id: None, name, edit: g.edit, mix: g.mix, members, attributes_were: attributes.clone(), attributes });
+        self.set(Dialog::Group {
+            id: None,
+            name,
+            edit: g.edit,
+            mix: g.mix,
+            members,
+            attributes_were: saved_flags(&g.attributes),
+            attributes,
+            track: None,
+        });
         self.duplicate_of = Some(source);
         true
     }
@@ -739,6 +761,11 @@ impl Dialogs {
             "track.scroll_to" if e.session().tracks.is_empty() => return false,
             "track.scroll_to" => Dialog::ScrollToTrack(scroll_to_track::ScrollToTrack::new(e.session())),
             "track.playlist_delete_unused" => return self.open_delete_playlists(e, &e.target_tracks()),
+            "event.add_key_change" => {
+                let s = e.session();
+                let at = s.edit.selection.start.max(0);
+                Dialog::KeyChange { at, key: key_at(s, at) }
+            }
             "markers.add" => Dialog::MemoryLocation(Box::new(memory_location::Location::new(e, soundcraft_model::MarkerKind::Marker, None, 1))),
             "track.new" => Dialog::NewTracks(new_tracks::NewTracks::default()),
             "session.new" => {
@@ -1378,6 +1405,7 @@ fn dialog_title(d: &Dialog) -> &str {
         Dialog::DeletePlaylists { .. } => "Delete Unused Playlists",
         Dialog::PathPrompt { title, .. } | Dialog::Number { title, .. } => title.as_str(),
         Dialog::TempoChange { .. } => "Tempo Change (BPM)",
+        Dialog::KeyChange { .. } => "Key Change",
         Dialog::Spot(spot) if spot.copies() => "Spot Copy",
         Dialog::Spot(_) => "Spot",
         Dialog::Fades { .. } => "Fades",
@@ -1656,6 +1684,7 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
                 }
                 Dialog::Number { .. }
                 | Dialog::TempoChange { .. }
+                | Dialog::KeyChange { .. }
                 | Dialog::Fades { .. }
                 | Dialog::Elastic { .. }
                 | Dialog::Session { .. }
@@ -1692,7 +1721,7 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
                         renamed = Some(names.clone());
                     }
                 }
-                Dialog::Group { id, name, edit, mix, members, attributes, attributes_were } => {
+                Dialog::Group { id, name, edit, mix, members, attributes, attributes_were, track } => {
                     // The form is taller than a short window: it scrolls, and OK below it stays in
                     // view (room is left for the title bar and the OK row).
                     let body = (ui.ctx().content_rect().height() - 140.0).max(120.0);
@@ -1716,6 +1745,9 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
                                 crate::widgets::checkbox(ui, on, n.as_str());
                             }
                         });
+                        if let Some(track) = track {
+                            group_track_box(app, ui, *id, members, track, attributes);
+                        }
                         group_attribute_boxes(ui, attributes);
                         group_attribute_presets(app, ui, attributes);
                         // egui doesn't scroll to a control Tab moves the focus to: bring one of the
@@ -1729,9 +1761,9 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
                     let any = members.iter().any(|m| m.2);
                     // Both commands reject an empty group, so don't offer an OK that can only fail.
                     if buttons_enabled(ui, "OK", enter && !preset_name_focused(ctx), any) {
-                        let duplicate_of = app.dialogs.duplicate_of;
-                        let mut params = group_params(id.is_none() && duplicate_of.is_none(), name, *edit, *mix, members, attributes, attributes_were);
-                        let cmd = group_dialog_command(*id, duplicate_of, &mut params);
+                        let new = id.is_none() && app.dialogs.duplicate_of.is_none();
+                        let mut params = group_params(new, name, *edit, *mix, members, attributes, attributes_were);
+                        let cmd = group_command(app, *id, track.is_some_and(|t| t), members, &mut params);
                         action = Some((cmd.into(), params));
                     }
                 }
@@ -1964,84 +1996,72 @@ fn run_then(app: &mut SoundApp, cmd: &str, params: Value, answering: bool) -> Re
     if answering { crate::opening::answer(app, cmd, params) } else { crate::opening::run(app, cmd, params) }
 }
 
+/// The key the session has at `at`, as `event.add_key_change` names it.
+pub(crate) fn key_at(s: &Session, at: Samples) -> String {
+    s.key_signatures.iter().rfind(|(from, _)| *from <= at).map_or_else(|| "C major".to_owned(), |(_, key)| key.clone())
+}
+
 /// Cancel/OK row; returns true when OK was pressed (or Enter).
-/// One flag per `GROUP_ATTRIBUTES` entry: whether `names` holds it.
+/// The command of the group dialog's OK, with what it needs besides `params`: `track` makes the group its own track.
+fn group_command(app: &SoundApp, id: Option<GroupId>, track: bool, members: &[(u64, String, bool)], params: &mut Value) -> &'static str {
+    if track && group_plays(app, members) {
+        params["track"] = json!(true);
+    }
+    group_dialog_command(id, app.dialogs.duplicate_of, params)
+}
+
+/// Whether one of the ticked `members` plays audio, so that a track of the group's own has something to play.
+fn group_plays(app: &SoundApp, members: &[(u64, String, bool)]) -> bool {
+    let ids: Vec<TrackId> = members.iter().filter(|m| m.2).map(|m| TrackId(m.0)).collect();
+    soundcraft_engine::cmd::can_have_group_track(app.engine.session(), &ids)
+}
+
+/// The group dialog's box for the group's own track, which replaces the links between its members: ticked and fixed once it has one, as the track is deleted like any other.
+fn group_track_box(app: &SoundApp, ui: &mut egui::Ui, id: Option<GroupId>, members: &[(u64, String, bool)], track: &mut bool, links: &mut [bool]) {
+    let name = crate::localization::text("Group track: one fader, inserts and sends for the whole group");
+    let has = id.is_some_and(|g| soundcraft_engine::cmd::group_track(app.engine.session(), g).is_some());
+    let plays = group_plays(app, members);
+    ui.add_enabled_ui(!has && plays, |ui| {
+        let mut shown = has || *track && plays;
+        if crate::widgets::checkbox(ui, &mut shown, name).changed() {
+            *track = shown;
+            for (link, usual) in links.iter_mut().zip(attribute_flags(soundcraft_engine::cmd::DEFAULT_GROUP_ATTRIBUTES)) {
+                if usual {
+                    *link = !shown;
+                }
+            }
+        }
+    });
+}
+
+/// One flag per `GROUP_ATTRIBUTES` entry: whether `names` holds it, among those the dialog offers. The controls of inserts
+/// and sends aren't offered.
 fn attribute_flags<S: AsRef<str>>(names: &[S]) -> Vec<bool> {
+    let offered = soundcraft_engine::cmd::GROUP_ATTRIBUTES.iter().map(|a| a.slot.is_none());
+    saved_flags(names).into_iter().zip(offered).map(|(on, offered)| on && offered).collect()
+}
+
+/// As [`attribute_flags`], with the insert and send controls a group saved earlier links: OK takes those off it.
+fn saved_flags<S: AsRef<str>>(names: &[S]) -> Vec<bool> {
     soundcraft_engine::cmd::GROUP_ATTRIBUTES.iter().map(|a| names.iter().any(|n| n.as_ref() == a.id)).collect()
 }
 
-/// The name a group attribute's checkbox shows and is read by: "Main volume", or for a per-slot
-/// control, its slot's letter in it ("Send C level").
-fn attribute_name(a: &soundcraft_engine::cmd::GroupAttribute) -> String {
-    let Some(slot) = a.slot else { return crate::localization::text(a.label).to_owned() };
-    let letter = char::from(b'A' + slot as u8);
-    match a.label {
-        "Insert {} controls" => crate::localized_format!("Insert {} controls", letter),
-        "Insert {} bypass" => crate::localized_format!("Insert {} bypass", letter),
-        "Send {} level" => crate::localized_format!("Send {} level", letter),
-        "Send {} mute" => crate::localized_format!("Send {} mute", letter),
-        "Send {} pan" => crate::localized_format!("Send {} pan", letter),
-        other => other.replace("{}", &letter.to_string()),
-    }
-}
-
-/// The group attributes shown under `section`, with their index in `GROUP_ATTRIBUTES`.
-fn in_section(section: &str) -> impl Iterator<Item = (usize, &'static soundcraft_engine::cmd::GroupAttribute)> + '_ {
-    soundcraft_engine::cmd::GROUP_ATTRIBUTES.iter().enumerate().filter(move |(_, a)| a.section == section)
-}
-
-/// The group dialog's Attributes: a checkbox per control the group can link, under its section's
-/// heading. Per-slot sections (Inserts A–J, Sends A–J) sit side by side, a row per slot. Each box
-/// is named by its own label, which says the slot and control ("Insert A bypass").
+/// The group dialog's Attributes: a checkbox per control the group can link, under its section's heading.
 fn group_attribute_boxes(ui: &mut egui::Ui, flags: &mut [bool]) {
-    let attrs = soundcraft_engine::cmd::GROUP_ATTRIBUTES;
-    let mut sections: Vec<&'static str> = Vec::new();
-    for a in attrs {
-        if !sections.contains(&a.section) {
-            sections.push(a.section);
-        }
-    }
     ui.add_space(4.0);
     ui.strong(crate::localization::text("Attributes"));
-    let mut i = 0;
-    while let Some(&section) = sections.get(i) {
-        let per_slot = in_section(section).any(|(_, a)| a.slot.is_some());
-        if !per_slot {
-            ui.label(crate::localization::text(section));
-            ui.horizontal_wrapped(|ui| {
-                for (k, a) in in_section(section) {
-                    if let Some(on) = flags.get_mut(k) {
-                        crate::widgets::checkbox(ui, on, &attribute_name(a));
-                    }
+    let offered: Vec<_> = soundcraft_engine::cmd::GROUP_ATTRIBUTES.iter().enumerate().filter(|(_, a)| a.slot.is_none()).collect();
+    for section in offered.chunk_by(|(_, a), (_, b)| a.section == b.section) {
+        if let Some((_, first)) = section.first() {
+            // (alone, "Main" is the name of the main output, which stays as it is)
+            let heading = if first.section == "Main" { "Main controls" } else { first.section };
+            ui.label(crate::localization::text(heading));
+        }
+        ui.horizontal_wrapped(|ui| {
+            for (k, a) in section {
+                if let Some(on) = flags.get_mut(*k) {
+                    crate::widgets::checkbox(ui, on, crate::localization::text(a.label));
                 }
-            });
-            i += 1;
-            continue;
-        }
-        // The per-slot sections that follow each other, side by side.
-        let mut run = Vec::new();
-        while let Some(&next) = sections.get(i).filter(|n| in_section(n).any(|(_, a)| a.slot.is_some())) {
-            run.push(next);
-            i += 1;
-        }
-        ui.horizontal_top(|ui| {
-            for section in run {
-                ui.vertical(|ui| {
-                    ui.label(crate::localization::text(section));
-                    egui::Grid::new(("group_attributes", section)).spacing(vec2(8.0, 2.0)).show(ui, |ui| {
-                        let mut row = None;
-                        for (k, a) in in_section(section) {
-                            if row.is_some() && row != a.slot {
-                                ui.end_row();
-                            }
-                            row = a.slot;
-                            if let Some(on) = flags.get_mut(k) {
-                                crate::widgets::checkbox(ui, on, &attribute_name(a));
-                            }
-                        }
-                        ui.end_row();
-                    });
-                });
             }
         });
     }
@@ -2947,6 +2967,7 @@ mod tests {
             members: vec![(1, "Kick".into(), true)],
             attributes: Vec::new(),
             attributes_were: Vec::new(),
+            track: None,
         });
         app.document_replaced();
         assert!(app.dialogs.open.is_none(), "Create Group must not group tracks of the new session");

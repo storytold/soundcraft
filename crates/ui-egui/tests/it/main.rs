@@ -153,6 +153,7 @@ mod solo_mute_clicks;
 mod spectral_editor;
 mod split_left_out;
 mod step_grid;
+mod strip_order;
 mod strip_silence_dialog;
 mod strip_silence_rectangles;
 mod strip_silence_rename;

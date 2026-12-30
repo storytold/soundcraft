@@ -541,6 +541,13 @@ fn step_input(e: &mut Engine, p: &Value) -> Result<Value> {
 
 fn performance(e: &mut Engine, p: &Value, flatten: bool) -> Result<Value> {
     let clips = midi_clip_ids(e, p);
+    let id = if flatten { "event.flatten_performance" } else { "event.restore_performance" };
+    if clips.is_empty() {
+        return Err(bad(id, "select a MIDI clip first"));
+    }
+    if !flatten && !clips.iter().any(|(_, c)| e.session().midi_originals.contains_key(&c.0)) {
+        return Err(bad(id, "these clips have no kept performance: they are as they were played"));
+    }
     let s = e.session_mut();
     let mut n = 0;
     for (_, cid) in clips {

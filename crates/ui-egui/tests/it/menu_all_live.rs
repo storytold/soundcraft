@@ -231,10 +231,10 @@ fn every_menu_item_that_promises_a_window_shows_something() {
         app.run("edit.select", json!({"clips": [clip.0]})).unwrap();
         let mut h = harness(app);
         let look = |h: &egui_kittest::Harness<'_, SoundApp>| h.query_all(egui_kittest::kittest::By::new()).count();
-        let before = (look(&h), h.state().ui.status.clone(), h.state().engine.revision);
+        let before = (look(&h), h.state().ui.status.clone());
         menus::invoke_menu(h.state_mut(), &id, path);
         h.run_steps(3);
-        if (look(&h), h.state().ui.status.clone(), h.state().engine.revision) == before {
+        if (look(&h), h.state().ui.status.clone()) == before {
             nothing.push(format!("{path}: {id}"));
         }
     }
@@ -246,9 +246,20 @@ fn peripherals_has_a_tab_for_each_kind() {
     let mut h = harness(demo());
     choose(&mut h, "Setup > Peripherals...");
     h.get_by_label("Detect");
-    for (tab, holds) in [("Synchronization", "MIDI Beat Clock"), ("Machine Control", "Device number"), ("MIDI Inputs", "No MIDI input")] {
+    for (tab, holds) in [("Synchronization", "MIDI Beat Clock"), ("Machine Control", "Device number"), ("MIDI Studio", "No MIDI input")] {
         h.get_by_label(tab).click();
         h.run_steps(2);
         h.get_by_label(holds);
     }
+}
+
+#[test]
+fn a_key_change_is_chosen_in_its_window() {
+    let mut h = harness(demo());
+    let had = h.state().engine.session().key_signatures.len();
+    choose(&mut h, "Event > Add Key Change...");
+    assert_eq!(h.state().engine.session().key_signatures.len(), had, "nothing is written before OK");
+    h.get_by_label("OK").click();
+    h.run_steps(3);
+    assert_eq!(h.state().engine.session().key_signatures.last().map(|k| k.1.as_str()), Some("C major"));
 }

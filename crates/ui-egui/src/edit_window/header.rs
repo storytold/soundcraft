@@ -61,7 +61,7 @@ pub(super) fn track_header(app: &mut SoundApp, ui: &mut Ui, track: &Track, head:
     }
     let keys = Rect::from_min_size(head.min + vec2(18.0, 18.0), vec2(107.0, 19.0));
     crate::track_reorder::begin_held(app, ui, id, crate::track_reorder::View::Edit, head, keys, name);
-    if crate::track_reorder::is_held(app, ui.ctx(), id) {
+    if crate::track_reorder::is_held(app, ui.ctx(), id, crate::track_reorder::View::Edit) {
         ui.painter().rect_filled(head, 0.0, Tokens::current().accent.gamma_multiply(0.35));
     }
     // Last, so a slot inside the header takes a drop on it first.

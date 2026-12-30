@@ -10,6 +10,17 @@ pub const DROP_MARKER_WIDTH: f32 = 2.0;
 pub(crate) enum View {
     Tracks(MainWindow),
     Edit,
+    /// The mixer's strips, which run across.
+    Strips,
+}
+
+/// The strips are handled as rows: across becomes down.
+fn flip(p: Pos2) -> Pos2 {
+    pos2(p.y, p.x)
+}
+
+fn flip_rect(r: Rect) -> Rect {
+    Rect::from_min_max(flip(r.min), flip(r.max))
 }
 
 struct TrackDrag {
@@ -30,7 +41,7 @@ impl TrackDrag {
     }
 }
 
-/// How long the button is held on a track header, without moving, to pick the track up.
+/// How long the button is held on a track header or strip, without moving, to pick the track up.
 pub(crate) const HOLD_SECONDS: f64 = 0.35;
 /// The hand's own movement while it holds still.
 const STILL: f32 = 6.0;
@@ -41,7 +52,7 @@ pub(crate) fn begin(app: &SoundApp, response: &Response, track: TrackId, view: V
     }
 }
 
-/// Picks `track` up when the button is held on `head`, its header, but not on `keys`, nor on a control that is dragged itself.
+/// Picks `track` up when the button is held on `head`, its header or strip, but not on `keys`, nor on a control that is dragged itself.
 /// `own` is the name plate, which picks it up as well.
 pub(crate) fn begin_held(app: &SoundApp, ui: &Ui, track: TrackId, view: View, head: Rect, keys: Rect, own: egui::Id) {
     let ctx = ui.ctx();
@@ -73,10 +84,10 @@ pub(crate) fn begin_held(app: &SoundApp, ui: &Ui, track: TrackId, view: View, he
     }
 }
 
-/// Whether `track` is among those in the hand in the Edit window.
-pub(crate) fn is_held(app: &SoundApp, ctx: &Context, track: TrackId) -> bool {
+/// Whether `track` is among those in the hand in `view`.
+pub(crate) fn is_held(app: &SoundApp, ctx: &Context, track: TrackId, view: View) -> bool {
     DragAndDrop::payload::<TrackDrag>(ctx)
-        .is_some_and(|d| d.view == View::Edit && soundcraft_engine::folders::dragged_tracks(app.engine.session(), d.track).contains(&track))
+        .is_some_and(|d| d.view == view && soundcraft_engine::folders::dragged_tracks(app.engine.session(), d.track).contains(&track))
 }
 
 /// The view owns the drag after its source row scrolls away. Preview folder bodies and gap markers
@@ -115,6 +126,9 @@ pub(crate) fn update(
         return None;
     }
 
+    let across = view == View::Strips;
+    let (seen, turned) = (viewport, |r: Rect| if across { flip_rect(r) } else { r });
+    let (p, viewport) = (if across { flip(p) } else { p }, turned(viewport));
     let y = p.y.clamp(viewport.min.y, viewport.max.y);
     let mut marker = viewport.min.y;
     let mut rows = rows.peekable();
@@ -142,7 +156,9 @@ pub(crate) fn update(
             moving.as_ref().is_some_and(|roots| roots.iter().any(|root| *root == *target || soundcraft_engine::folders::is_inside(s, *target, *root)))
         });
         let gap_to = if released && folder_target.is_none() {
-            let gap = before.and_then(|track| s.track_index(track)).unwrap_or(s.tracks.len());
+            // Past the last strip the Master still ends the mixer.
+            let main = || s.tracks.iter().rposition(|t| across && t.kind == soundcraft_model::TrackKind::Master && t.folder.is_none());
+            let gap = before.and_then(|track| s.track_index(track)).or_else(main).unwrap_or(s.tracks.len());
             moving.as_ref().and_then(|tracks| soundcraft_engine::folders::drop_index(s, tracks, gap))
         } else {
             None
@@ -176,12 +192,13 @@ pub(crate) fn update(
 
     let line = marker.clamp(viewport.min.y + 1.0, viewport.max.y - 1.0);
     ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
-    let painter = ctx.layer_painter(LayerId::new(Order::Foreground, egui::Id::unique("track_reorder_marker"))).with_clip_rect(viewport);
+    let painter = ctx.layer_painter(LayerId::new(Order::Foreground, egui::Id::unique("track_reorder_marker"))).with_clip_rect(seen);
     if !invalid_folder {
         if let Some((_, rect)) = folder_target {
-            painter.rect_stroke(rect, 0.0, Stroke::new(DROP_MARKER_WIDTH, Tokens::current().accent), egui::StrokeKind::Inside);
+            painter.rect_stroke(turned(rect), 0.0, Stroke::new(DROP_MARKER_WIDTH, Tokens::current().accent), egui::StrokeKind::Inside);
         } else {
-            painter.line_segment([pos2(viewport.min.x, line), pos2(viewport.max.x, line)], Stroke::new(DROP_MARKER_WIDTH, Tokens::current().accent));
+            let ends = [pos2(viewport.min.x, line), pos2(viewport.max.x, line)];
+            painter.line_segment(if across { ends.map(flip) } else { ends }, Stroke::new(DROP_MARKER_WIDTH, Tokens::current().accent));
         }
     }
 

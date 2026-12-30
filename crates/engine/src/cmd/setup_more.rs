@@ -106,15 +106,6 @@ pub fn specs() -> Vec<CommandSpec> {
                 .collect();
             Ok(json!({"shortcuts": rows}))
         }),
-        cmd!(noundo "setup.midi_studio", "MIDI Studio...", ["Setup", "MIDI"], None, "{devices?: [names]} — the MIDI devices in the studio", always, |e, p| {
-            let s = e.session_mut();
-            if let Some(a) = p.get("devices").and_then(Value::as_array) {
-                let names: Vec<&str> = a.iter().filter_map(Value::as_str).take(64).collect();
-                set_text(&mut s.edit, "midi.studio.devices", Some(&names.join("|")));
-            }
-            let devices: Vec<String> = text(&s.edit, "midi.studio.devices").map(|t| t.split('|').map(str::to_string).collect()).unwrap_or_default();
-            Ok(json!({"devices": devices}))
-        }),
         cmd!(noundo "setup.midi_beat_clock", "MIDI Beat Clock...", ["Setup", "MIDI"], None, "{enabled?: bool, offset?: samples, destination?: name}", always, |e, p| {
             let s = e.session_mut();
             if let Some(v) = p.get("enabled").and_then(Value::as_bool) {

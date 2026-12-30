@@ -1,4 +1,4 @@
-//! Setup's one-value forms: Current Timecode Position, Current Feet+Frames Position and Video Sync Offset, as craft-ui's
+//! Setup's one-value forms: Current Timecode Position, Current Feet+Frames Position, Video Sync Offset and External Timecode Offset, as craft-ui's
 //! shared parameter dialog on the app's dialog host, opened and answered by [`setup_forms`](super::setup_forms). This
 //! module holds their row, value and command.
 
@@ -19,14 +19,16 @@ struct Form {
     label: &'static str,
 }
 
-static FORMS: [Form; 3] = [
+static FORMS: [Form; 4] = [
     Form { command: "setup.current_timecode", title: "Current Timecode Position", key: "timecode", label: "Timecode" },
     Form { command: "setup.current_feet_frames", title: "Current Feet+Frames Position", key: "feet_frames", label: "Feet+Frames" },
     // The label says which way the offset goes: a positive one shows the picture later.
     Form { command: "setup.video_sync_offset", title: "Video Sync Offset", key: "frames", label: "Delay picture by" },
+    // What comes in is taken that much later.
+    Form { command: "setup.external_timecode_offset", title: "External Timecode Offset", key: "frames", label: "Add to the timecode" },
 ];
 
-/// The most frames `setup.video_sync_offset` moves the picture, either way.
+/// The most frames an offset moves, either way.
 const MAX_OFFSET: f64 = 10_000.0;
 
 /// The decimals the offset's field shows.
@@ -55,7 +57,8 @@ pub(super) fn open(s: &Session, id: &str, document_epoch: u64) -> Option<Dialog>
         _ => {
             // As the field shows it, so typing the shown number again is no change.
             let shown = 10_f64.powi(OFFSET_DECIMALS.into());
-            let frames = s.edit.value("video.sync_offset", 0.0) / s.frame_rate.samples_per_frame(s.sample_rate);
+            let stored = if id == "setup.video_sync_offset" { "video.sync_offset" } else { "sync.external_offset" };
+            let frames = s.edit.value(stored, 0.0) / s.frame_rate.samples_per_frame(s.sample_rate);
             FieldValue::Number((frames * shown).round() / shown)
         }
     };
