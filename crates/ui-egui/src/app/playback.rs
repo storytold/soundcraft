@@ -442,7 +442,9 @@ impl SoundApp {
         self.play_end = None;
         self.engine.transport.recording = false;
         if armed {
-            // Nothing played: the selection and the view are not a playback stop's to move.
+            // Nothing played: the selection and the view are not a playback stop's to move. A
+            // selection cued with this Stop (`stop_before`) is not kept for the next one.
+            self.selection_cued = false;
             return false;
         }
         // Snapshot the session flags first: `session_mut` below needs a
@@ -792,9 +794,7 @@ impl SoundApp {
     /// playhead got there, as its input takes do ([`Recorder::lead`]). A pass in a line starts
     /// its takes where the playhead does (`settle_note_lead` moves the plan there).
     fn bus_start(&self, asked: Option<Range>) -> Option<Samples> {
-        if self.note_start.is_none() {
-            return None;
-        }
+        self.note_start?;
         let pass = self.pass_from_stop(asked);
         pass.looped.map(|_| pass.from)
     }
@@ -2283,7 +2283,7 @@ impl SoundApp {
 
     /// Record (`button`: the Record buttons, `transport.record_ready`; otherwise F12, Cmd+Space,
     /// `transport.record`), into `asked` when the Record was asked with another selection than the
-    /// edit selection now. From stop the buttons arm or disarm Record Ready and the keys record at
+    /// one played now. From stop the buttons arm or disarm Record Ready and the keys record at
     /// once; while playing both punch in, and while recording both punch out.
     fn record(&mut self, button: bool, asked: Option<Range>) {
         if self.engine.transport.recording {
@@ -2310,15 +2310,15 @@ impl SoundApp {
         } else {
             self.enter_record_ready();
             if self.record_ready() {
-                self.record_ready_asked = asked.map(|a| (a, self.engine.session().edit.selection));
+                self.record_ready_asked = asked.map(|a| (a, soundcraft_engine::playback_range(self.engine.session())));
             }
         }
     }
 
     /// Where a pass that Record Ready starts records: the selection a Record that only armed was
-    /// asked with, while the edit selection is still the one it saw (see `record_ready_asked`).
+    /// asked with, while the selection played is still the one it saw (see `record_ready_asked`).
     pub(super) fn record_ready_start(&self) -> Option<Range> {
-        self.record_ready_asked.filter(|(_, seen)| *seen == self.engine.session().edit.selection).map(|(asked, _)| asked)
+        self.record_ready_asked.filter(|(_, seen)| *seen == soundcraft_engine::playback_range(self.engine.session())).map(|(asked, _)| asked)
     }
 
     /// A move of the playhead while the transport waits moves where the pass starts, as a new
@@ -8153,6 +8153,23 @@ mod tests {
         app
     }
 
+    /// A loop pass that a note starts records its bus takes from the loop start, with silence
+    /// until the playhead got there, as its input takes; a pass in a line, or one that Play or
+    /// Record starts, records them from where its Play starts.
+    #[test]
+    fn a_loop_pass_that_a_note_starts_records_its_busses_from_the_loop_start() {
+        let mut app = armed("audio");
+        let sel = Range { start: 96_000, end: 192_000 };
+        app.engine.session_mut().edit.selection = sel;
+        app.engine.session_mut().edit.timeline_selection = sel;
+        for (looped, note, start) in [(true, true, Some(96_000)), (false, true, None), (true, false, None)] {
+            app.engine.session_mut().edit.loop_record = looped;
+            app.note_start = note.then_some(0);
+            assert_eq!(app.bus_start(None), start, "loop {looped}, note {note}");
+        }
+        app.note_start = None;
+    }
+
     const THEN: &str = "Reconnect it.";
 
     /// Unplugging a device takes its input and output down a moment apart, in either order: the
@@ -8262,6 +8279,22 @@ mod tests {
         app.handle_transport(1.0 / 60.0);
         assert!(!app.record_ready());
         assert_eq!(app.engine.session().edit.selection, punch);
+    }
+
+    /// Stop in Record Ready with a selection cued in its frame (`stop_before`) leaves nothing
+    /// cued: the next playback's Stop follows the playback with Insertion Follows Playback on.
+    #[test]
+    fn stop_in_record_ready_leaves_no_cued_selection_for_the_next_stop() {
+        let mut app = armed("audio");
+        app.engine.session_mut().edit.insertion_follows_playback = true;
+        app.run("transport.record_ready", json!({})).unwrap();
+        app.handle_transport(1.0 / 60.0);
+        assert!(app.record_ready());
+        app.selection_cued = true;
+        app.run("transport.stop", json!({})).unwrap();
+        app.handle_transport(1.0 / 60.0);
+        assert!(!app.record_ready());
+        assert!(!app.selection_cued);
     }
 
     /// An audio input lost while only MIDI or instrument tracks are armed (the input stayed open

@@ -266,8 +266,7 @@ fn a_record_enabled_basic_folder_does_not_stop_a_midi_pass_after_reopening() {
     arm(&mut h, synth, true);
     // Record enable is live state, not saved: arm the folder as a session holding that state would.
     h.state_mut().engine.session_mut().track_mut(folder).unwrap().mixer.record_arm = true;
-    h.get_by_label("transport.record").click();
-    h.run_steps(3);
+    record(&mut h);
     assert!(h.state().engine.transport.recording, "{}", h.state().ui.status);
     assert!(h.state().recorder.is_none(), "a MIDI pass opens no audio input");
     let _ = std::fs::remove_dir_all(&dir);
@@ -312,8 +311,7 @@ fn a_pass_with_only_a_basic_folder_record_enabled_does_not_blame_the_midi_device
     let folder = s.add_track(soundcraft_model::TrackKind::BasicFolder, soundcraft_model::ChannelFormat::Stereo, Some("Folder"));
     s.track_mut(folder).unwrap().mixer.record_arm = true;
     h.run_steps(2);
-    h.get_by_label("transport.record").click();
-    h.run_steps(3);
+    record(&mut h);
     let status = &h.state().ui.status;
     assert!(!h.state().engine.transport.recording);
     assert!(status.starts_with("Cannot record: ") && status.contains("Basic Folder") && !status.contains("MIDI input device"), "{status}");
@@ -466,16 +464,14 @@ fn the_midi_keyboard_window_counts_as_a_midi_source_for_recording() {
     h.state_mut().ui.show_midi_keyboard = true;
     h.run_steps(3);
     assert!(live(&h), "the audio engine plays what the open window sends");
-    h.get_by_label("transport.record").click();
-    h.run_steps(3);
+    record(&mut h);
     assert!(h.state().engine.transport.recording, "{}", h.state().ui.status);
     h.get_by_label("transport.stop").click();
     h.run_steps(3);
     h.state_mut().ui.show_midi_keyboard = false;
     h.run_steps(3);
     assert!(!live(&h));
-    h.get_by_label("transport.record").click();
-    h.run_steps(3);
+    record(&mut h);
     assert!(!h.state().engine.transport.recording);
     assert!(h.state().ui.status.contains("no MIDI input device is connected"), "{}", h.state().ui.status);
 }
@@ -598,8 +594,7 @@ fn a_key_click_during_a_record_pass_does_not_step_enter() {
     arm(&mut h, synth, true);
     h.state_mut().ui.show_midi_keyboard = true;
     h.run_steps(3);
-    h.get_by_label("transport.record").click();
-    h.run_steps(3);
+    record(&mut h);
     assert!(h.state().engine.transport.recording, "{}", h.state().ui.status);
     let at = keyboard_c2(&h);
     h.event(Event::PointerMoved(at));

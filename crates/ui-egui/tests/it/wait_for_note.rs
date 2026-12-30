@@ -293,6 +293,33 @@ fn while_waiting_the_transport_reports_the_start_point_the_pass_will_start_at() 
     assert!((3 * RATE..3 * RATE + RATE / 2).contains(&at), "{at}");
 }
 
+/// With the timeline and edit selections unlinked, Record from stop records into the timeline
+/// selection: the wait stands at its start, a Record and Return to Zero in one frame keep the one
+/// it was asked with, and a new timeline selection while waiting moves the start point there.
+#[test]
+fn an_unlinked_timeline_selection_is_where_the_wait_stands() {
+    let (mut h, _) = armed();
+    h.state_mut().run("options.wait_for_note", json!({"value": true})).unwrap();
+    h.state_mut().run("options.link_timeline_edit", json!({"value": false})).unwrap();
+    h.state_mut().run("edit.select", json!({"start": RATE, "end": RATE})).unwrap();
+    h.state_mut().run("edit.select", json!({"start": 3 * RATE, "end": 3 * RATE, "timeline": true})).unwrap();
+    h.run_steps(2);
+    h.state_mut().run("transport.record", json!({})).unwrap();
+    h.state_mut().run("transport.rtz", json!({})).unwrap();
+    h.run_steps(3);
+    assert_eq!(state(&mut h), (true, true, false), "{}", h.state().ui.status);
+    let s = h.state_mut().run("transport.status", json!({})).unwrap();
+    assert_eq!(s["position"], 3 * RATE, "at the timeline selection the Record was asked with");
+    h.state_mut().run("edit.select", json!({"start": 5 * RATE, "end": 5 * RATE, "timeline": true})).unwrap();
+    h.run_steps(3);
+    let s = h.state_mut().run("transport.status", json!({})).unwrap();
+    assert_eq!(s["position"], 5 * RATE, "a new timeline selection moves the start point");
+    play(&mut h, "Keys", &[0x90, 60, 100]);
+    assert_eq!(state(&mut h), (false, false, true));
+    let at = h.state().position();
+    assert!((5 * RATE..5 * RATE + RATE / 2).contains(&at), "{at}");
+}
+
 /// Stop and Record again in one frame (a script, or two quick keys): the new wait needs a new
 /// event. A note played during the cancelled wait does not start it.
 #[test]

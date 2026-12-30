@@ -6885,6 +6885,72 @@ fn wait_for_note_puts_the_first_event_at_the_start_and_keeps_what_follows_in_its
     assert!(got[3].2 > got[2].2, "and on from there: {got:?}");
 }
 
+/// Retrospective Record keeps what is played while the transport runs without recording. While
+/// it waits for a note the transport stands still: nothing played then is kept for it, nor the
+/// event that starts the pass, which is the take's. The Play that the event starts leaves its
+/// number in that queue, as every Play does.
+#[test]
+fn wait_for_note_keeps_nothing_for_retrospective_record_and_marks_its_play() {
+    let (mut st, tx, feed, ..) = keyboard_session();
+    let mut out = vec![0.0f32; 2048];
+    let mut ports = [0u64; 16];
+    ports[0] = u64::MAX;
+    feed.wait_for_event(ports, 1 << (0x9 & 7));
+    feed.set_clock(500);
+    feed.receive(0, &[0xB0, 1, 64]);
+    feed.set_clock(1_000);
+    feed.receive(0, &[0x90, 60, 100]);
+    st.fill(&mut out, 2);
+    let at = feed.waited_event().unwrap();
+    feed.set_clock(5_000);
+    feed.begin_pass_on_event(at);
+    tx.send(Cmd::Recording(true, 0)).unwrap();
+    tx.send(Cmd::PlayFromEvent { id: 7, from: 48_000, end: None, looped: None, at }).unwrap();
+    feed.stop_waiting();
+    st.fill(&mut out, 2);
+    feed.set_clock(9_000);
+    feed.receive(0, &[0x80, 60, 0]);
+    st.fill(&mut out, 2);
+    let mut retro = Vec::new();
+    assert_eq!(feed.take_retro(&mut retro), 0);
+    assert_eq!(retro.iter().map(|e| e.play()).collect::<Vec<_>>(), [Some(7)], "only the mark of the Play: {retro:?}");
+    let mut rec = Vec::new();
+    feed.take_recorded(&mut rec);
+    assert_eq!(rec.iter().map(|e| (e.status, e.data1)).collect::<Vec<_>>(), [(0x90, 60), (0x80, 60)], "the take has the key and its release");
+}
+
+/// The pass that a note starts is a playback of its own: it starts the counts of a Play afresh
+/// (the loop rounds, where it started), not going on with those of the playback before it, which
+/// Retrospective Record would place what is played after a punch-out by.
+#[test]
+fn a_pass_that_a_note_starts_counts_its_rounds_from_its_own_start() {
+    let (mut st, tx, feed, ..) = keyboard_session();
+    let mut out = vec![0.0f32; 2048];
+    tx.send(Cmd::Play { id: 1, from: 0, end: None, looped: Some(soundcraft_time::Range::new(0, 9_600)) }).unwrap();
+    for _ in 0..24 {
+        st.fill(&mut out, 2);
+    }
+    let (_, _, laps, _) = st.play_counts();
+    assert!(laps >= 2, "the loop went round: {laps}");
+    tx.send(Cmd::Stop).unwrap();
+    st.fill(&mut out, 2);
+    let mut ports = [0u64; 16];
+    ports[0] = u64::MAX;
+    feed.wait_for_event(ports, 1 << (0x9 & 7));
+    feed.set_clock(1_000);
+    feed.receive(0, &[0x90, 60, 100]);
+    st.fill(&mut out, 2);
+    let at = feed.waited_event().unwrap();
+    feed.begin_pass_on_event(at);
+    tx.send(Cmd::Recording(true, 0)).unwrap();
+    tx.send(Cmd::PlayFromEvent { id: 2, from: 48_000, end: None, looped: None, at }).unwrap();
+    feed.stop_waiting();
+    st.fill(&mut out, 2);
+    let (wrapped, started, laps, retro_lap) = st.play_counts();
+    assert_eq!((wrapped, started.1, laps, retro_lap), (false, 0, 0, 0));
+    assert_eq!(started.0, 48_000, "from its start point");
+}
+
 /// The UI turns recording on and starts the transport with two commands, and a callback can run
 /// between them. What arrives meanwhile (the rest of a chord, the first key's release) is still
 /// held for the pass and written at its place after the first key: nothing is lost.

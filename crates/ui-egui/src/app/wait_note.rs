@@ -134,7 +134,7 @@ impl SoundApp {
         // The transport stands where the pass will start, and says so (`transport.status`): the
         // insertion point or the start of the selection, without a pre-roll. A selection
         // made without locating leaves the transport's own position elsewhere until then.
-        self.engine.transport.position = self.record_ready_start().unwrap_or(self.engine.session().edit.selection).start;
+        self.engine.transport.position = self.record_ready_start().unwrap_or_else(|| soundcraft_engine::playback_range(self.engine.session())).start;
         // Also when Record Ready's own message took its place: a Stop and a Record in one frame
         // arm the transport again while the wait goes on.
         if !was || self.ui.status == crate::localization::text(super::playback::RECORD_READY) {
@@ -327,6 +327,8 @@ mod tests {
             edit.loop_record = looped;
             edit.selection = if looped { Range::new(start, start + pass) } else { Range::point(start) };
             app.recorder = Some(Recorder::without_device(48_000, 1));
+            // Every pass of a loop on a playlist of its own, so each is on the timeline.
+            app.ui.loop_record_new_playlists = true;
             app.note_start = Some(0);
             app.start_recording(None);
             app.note_start = None;
@@ -392,6 +394,8 @@ mod tests {
             edit.loop_record = looped;
             edit.selection = if looped { Range::new(start, start + pass) } else { Range::point(start) };
             app.recorder = Some(Recorder::without_device(48_000, 1));
+            // Every pass of a loop on a playlist of its own, so each is on the timeline.
+            app.ui.loop_record_new_playlists = true;
             // As `start_on_note` does, with an input armed `since` after the event.
             app.note_start = note.then_some(0);
             app.start_recording(None);

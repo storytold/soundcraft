@@ -891,9 +891,9 @@ impl AudioState {
                 #[cfg(test)]
                 Cmd::OldSessions(tx) => self.old_sessions = Some(tx),
                 Cmd::PlayFromEvent { id, from, end, looped, at } => {
-                    // As at a Play: what was played before it is in the queue ahead of its mark
-                    // (a record pass, so nothing of it is kept for Retrospective Record).
-                    self.read_before_mark();
+                    // Numbered as a Play is, for Retrospective Record. The transport stood still
+                    // while it waited: nothing played before it is kept, and the event that
+                    // starts the pass, and what follows, are the take's.
                     if let Some(feed) = &self.midi {
                         feed.retro_mark(i64::try_from(id).unwrap_or(i64::MAX), midi::RetroMidi::PLAY);
                     }
@@ -926,6 +926,11 @@ impl AudioState {
                     self.midi_stopped = None;
                     self.midi_waiting = None;
                     self.midi_hold_from = None;
+                    // A playback of its own, as after a Play.
+                    self.wrapped = false;
+                    self.started = (from, 0);
+                    self.laps = 0;
+                    self.retro_lap = 0;
                     self.playing = true;
                     self.drop_waiting();
                     self.rendered_since_reset = false;
@@ -1043,6 +1048,13 @@ impl AudioState {
                 taken.fetch_add(answered, Ordering::Release);
             }
         }
+    }
+
+    /// The counts a playback keeps from its Play on: whether the loop went round, where it
+    /// started and the rounds since, and the round Retrospective Record last marked.
+    #[cfg(test)]
+    pub(crate) fn play_counts(&self) -> (bool, (Samples, u32), u32, u32) {
+        (self.wrapped, self.started, self.laps, self.retro_lap)
     }
 
     /// Session frames (at normal speed) from `since` to `now`, both on the feed's clock.
@@ -1512,19 +1524,10 @@ impl AudioState {
             // Wait for Note: from the event that starts the pass on, kept for the command that
             // starts it. Once the UI has begun the pass, the time it begun it from counts (the
             // UI may stop waiting before this thread reads the command).
-            if !pass.playing && !pass.running && waited().is_some_and(|w| stamp >= w) {
+            if held_for_wait(&pass, &waited, stamp) {
                 hold(&mut self.midi_held, &mut self.midi_held_lost, stamp, e);
             }
-            // Outside a pass, while the transport runs, it is kept for Retrospective Record where
-            // it was heard. Nothing is kept while the transport stands still.
-            // A round the loop went since the last one kept is marked ahead of it.
-            if !take.within(stamp) && pass.playing && !pass.stopped {
-                let (at, lap) = take.heard_at(take_age);
-                let wraps = u8::try_from(lap.saturating_sub(self.retro_lap).min(2)).unwrap_or(2);
-                if feed.retro(at, &e, wraps, pass.looped.map_or(at, |l| l.end)) {
-                    self.retro_lap = self.retro_lap.max(lap);
-                }
-            }
+            keep_retro(feed, &take, &pass, &mut self.retro_lap, (stamp, take_age), &e);
             // From before its port's loss: its release may be among what was lost.
             if input_lost & midi_port_bit(e.port) != 0 && stamp <= feed.lost_at(e.port) {
                 continue;
@@ -2268,6 +2271,27 @@ impl AudioState {
 fn whole(x: f64) -> f64 {
     let n = x.round();
     if (n - x).abs() < 1e-6 { n } else { x }
+}
+
+/// Outside a pass, while the transport runs, `e` (that arrived at `stamp`, `age` ago) is kept for
+/// Retrospective Record where it was heard. Nothing is kept while the transport stands still,
+/// also while it waits for a note. A round the loop went since the last one kept (`retro_lap`) is
+/// marked ahead of it.
+fn keep_retro(feed: &midi::MidiFeed, take: &TakeWriter<'_>, pass: &Pass, retro_lap: &mut u32, (stamp, age): (i64, i64), e: &LiveMidi) {
+    if !take.within(stamp) && pass.playing && !pass.stopped {
+        let (at, lap) = take.heard_at(age);
+        let wraps = u8::try_from(lap.saturating_sub(*retro_lap).min(2)).unwrap_or(2);
+        if feed.retro(at, e, wraps, pass.looped.map_or(at, |l| l.end)) {
+            *retro_lap = (*retro_lap).max(lap);
+        }
+    }
+}
+
+/// Wait for Note: whether an event that arrived at `stamp` is held for the pass that a note
+/// starts: the transport stands still and the event is not before the one it waited for
+/// (`waited`, read only then).
+fn held_for_wait(pass: &Pass, waited: &impl Fn() -> Option<i64>, stamp: i64) -> bool {
+    !pass.playing && !pass.running && waited().is_some_and(|w| stamp >= w)
 }
 
 /// Wait for Note: keep `e`, stamped `stamp`, for the pass in `held`. Once that is full, or

@@ -107,11 +107,12 @@ pass; Record again or Stop disarms. F12 or Cmd+Space (Ctrl+Space on Windows and 
 once. No audio input is needed for a pass that records MIDI only.
 
 **Wait for Note** (the first button of the Transport window's MIDI controls, View › Transport ›
-MIDI Controls, and the note key beside Count Off in the toolbar) makes the pass wait for you:
+MIDI Controls, and the note key after Click and Tap in the toolbar) makes the pass wait for you:
 with it on, Record (or F12, Cmd+Space / Ctrl+Space) arms the transport and Record, Play and Wait
 for Note flash; the first MIDI event you play starts the pass, and that event is recorded at
-the start point (the insertion point, or the start of the punch or loop range). Don't press
-Play: Play still starts the pass at once.
+the start point (the insertion point, or the start of the punch or loop range; the timeline
+selection's when it is not linked to the edit selection). Don't press Play: Play still starts
+the pass at once.
 
 - What starts it: a note, a controller, pitch bend, aftertouch or a program change from a
   device and channel that a record-enabled MIDI or instrument track listens to, of a kind the
@@ -123,7 +124,12 @@ Play: Play still starts the pass at once.
 - Audio tracks recorded in the same pass keep their timing with the note: their takes start
   where the audio input began, a moment after the note. In a loop pass each round's audio sits
   where it was played in the loop, and the first round opens with that moment as silence;
-  nothing from before the note is kept.
+  nothing from before the note is kept. A bus recorded in the pass lines up the same way.
+- Waiting is not playback: what you play while the transport waits is not kept for
+  [Retrospective Record](#retrospective-record), and the event that starts the pass is the
+  take's. The last playback stays for Retrospective Record while the transport waits, also
+  when Stop or Record cancels the wait; the pass that a note starts empties it, as every record
+  pass does.
 - It cannot be on with Count Off: switching one on switches the other off.
 - Stop or Record again cancels the wait; nothing is recorded. A dialog that opens (New Session,
   Open, a question about unsaved changes, any other window that needs an answer) and a session
@@ -256,7 +262,8 @@ while it plays leaves the loop in the same way; from a place past the loop end, 
 back round the loop, and the clip is still the loop.
 
 Only the last playback is kept: a new Play starts over, whether or not you play anything in it.
-Nothing is kept while the transport stands still. A key still down at Stop gets the shortest note
+Nothing is kept while the transport stands still, also while it waits for a note (Wait for
+Note). A key still down at Stop gets the shortest note
 (a key let go after Stop is not seen). It holds up to 16,384 messages, dropping the oldest
 (Retrospective Record then says that some of what was played was lost, also when it makes no clip). A record pass empties it,
 and so does Retrospective Record once it made a clip, so a second Retrospective Record adds nothing.

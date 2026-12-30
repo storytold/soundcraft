@@ -2039,6 +2039,43 @@ mod tests {
             assert!(clips(&app, keys).is_empty());
         }
 
+        /// Wait for Note: the transport stands still while it waits, so the last playback stays
+        /// for Retrospective Record, also through a wait that Stop cancels. The pass that a note
+        /// starts is a record pass: it lets that playback go, as a Record from stop does.
+        #[test]
+        fn the_last_playback_stays_through_a_wait_for_note_until_a_note_starts_the_pass() {
+            let (mut app, keys, _) = app();
+            app.midi_inputs = Some(soundcraft_playback::midi::MidiInputs::with_port_names(Vec::new(), vec!["Keys".into()]));
+            app.run("options.wait_for_note", json!({"value": true})).unwrap();
+            let ctx = egui::Context::default();
+            let arm = |app: &mut SoundApp| {
+                app.run("transport.record_ready", json!({})).unwrap();
+                app.handle_transport(0.0);
+                app.service_wait_for_note(&ctx);
+                assert!(app.waiting_for_note(), "{}", app.ui.status);
+            };
+            app.retro.begin(0, None);
+            app.retro.keep(&[ev(24_000, 0x90, 60, 100), ev(36_000, 0x80, 60, 0)]);
+            app.retro.end(48_000);
+            arm(&mut app);
+            app.run("transport.stop", json!({})).unwrap();
+            app.handle_transport(0.0);
+            app.service_wait_for_note(&ctx);
+            assert!(!app.record_ready() && !app.retro.is_empty(), "Stop while waiting leaves the last playback");
+            arm(&mut app);
+            let feed = std::sync::Arc::clone(app.midi_inputs.as_ref().unwrap().feed());
+            feed.receive(feed.ports().assign("Keys"), &[0x90, 62, 100]);
+            app.service_wait_for_note(&ctx);
+            assert!(app.engine.transport.recording, "the note starts the pass: {}", app.ui.status);
+            assert!(app.retro.is_empty(), "a record pass lets the last playback go");
+            app.run("transport.stop", json!({})).unwrap();
+            app.handle_transport(0.0);
+            let clips_before = clips(&app, keys).len();
+            let r = app.run("event.retrospective_record", json!({})).unwrap();
+            assert_eq!(r["recorded"], 0, "{r}");
+            assert_eq!(clips(&app, keys).len(), clips_before, "no clip of the earlier playback");
+        }
+
         #[test]
         fn quantize_follows_the_session_grid_and_keeps_notes_inside_the_clip() {
             let (mut app, keys, _) = app();

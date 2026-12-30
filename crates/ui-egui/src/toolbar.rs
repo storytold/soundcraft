@@ -1007,7 +1007,9 @@ fn wait_for_note_key(app: &mut SoundApp, ui: &mut Ui, rect: Rect) {
     let lit = note_wait_lit(app, ui.ctx()).unwrap_or(on);
     // Its state for assistive technology holds while it flashes.
     let button = keys::button(ui.scope_id().with("wait_for_note"), crate::localization::text("Wait for Note")).selected(on);
-    let resp = keys::show_unpainted(ui, button.tooltip(wait_for_note_tip()), rect).response;
+    // The last key of the row: a press just right of it or below it still counts.
+    let hit = Rect::from_min_max(rect.min, rect.max + vec2(NEAR, NEAR));
+    let resp = keys::show_unpainted(ui, button.tooltip(wait_for_note_tip()), hit).response;
     face(ui.painter(), rect, &resp, if lit { lit_fill(&t) } else { off_fill(&t, resp.hovered()) });
     let ink = if lit { lit_ink(&t) } else { t.text };
     icons::draw(ui.painter(), Rect::from_center_size(rect.center(), vec2(13.0, 13.0)), "note", ink);
@@ -1059,8 +1061,9 @@ fn tempo_value(app: &mut SoundApp, ui: &mut Ui, right: f32, y: f32, bpm: f64) {
 /// clicks (`event.tap_tempo`).
 fn tap_key(app: &mut SoundApp, ui: &mut Ui, rect: Rect) {
     let t = Tokens::current();
-    // Not to the left, where the Click key is, nor up to the tempo field: a press there is no tap.
-    let hit = Rect::from_min_max(rect.min, rect.max + vec2(NEAR, NEAR));
+    // Not to the left, where the Click key is, nor to the right, where the Wait for Note key is,
+    // nor up to the tempo field: a press there is no tap.
+    let hit = Rect::from_min_max(rect.min, rect.max + vec2(0.0, NEAR));
     let button = keys::button(ui.scope_id().with("tap_tempo"), crate::localization::text("Tap Tempo"));
     let resp = keys::show_unpainted(ui, button.tooltip(crate::localization::text("Click on the beat to set the tempo")), hit).response;
     face(ui.painter(), rect, &resp, off_fill(&t, resp.hovered()));
