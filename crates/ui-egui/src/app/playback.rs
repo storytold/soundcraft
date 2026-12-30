@@ -3381,6 +3381,7 @@ mod tests {
             });
             app.recover(leftover);
             assert!(app.ui.status.starts_with(own) && app.ui.status.contains("won't be placed"), "{what}: {}", app.ui.status);
+            assert!(app.take_plan.is_none(), "{what}: the take is given up");
         }
         // Work that is gone changes nothing: the take still waits, so nothing is said about it.
         let mut gone = left[0].clone();
