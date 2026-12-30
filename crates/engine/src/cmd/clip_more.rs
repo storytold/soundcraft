@@ -134,9 +134,9 @@ fn same_material(s: &Session, clips: &[Clip], a: &Clip, b: &Clip) -> bool {
     match a.length.abs_diff(b.length) {
         _ if longer(s, a, b) == 0.0 => {
             if same_loop {
-                // As long in samples, but not in beats: an import can do that to a copy, and a cut to a piece of one.
+                // As long in samples, but not in beats: the tempo changed after the loop was made, or one is a piece of a copy.
                 let same_beats = (size(s, a) - size(s, b)).abs() < ROUNDED_TICKS;
-                (same_beats || same_content(a, b)) && !pieces(s, clips, a, b)
+                if same_beats || same_content(a, b) { !pieces(s, clips, a, b) } else { !piece_beside_whole(s, clips, a, b) }
             } else {
                 same_content(a, b)
             }
@@ -145,6 +145,53 @@ fn same_material(s: &Session, clips: &[Clip], a: &Clip, b: &Clip) -> bool {
         1 | 2 => same_loop && same_content(a, b) && !pieces(s, clips, a, b),
         _ => false,
     }
+}
+
+/// Whether MIDI clip `c` has notes that start at tick `from` or later.
+fn has_notes(c: &Clip, from: f64) -> bool {
+    matches!(&c.content, ClipContent::Midi { sequence } if sequence.notes.iter().any(|n| n.start as f64 >= from))
+}
+
+/// Whether MIDI clip `c` has notes past its end. A cut takes the notes behind it out of the first piece, so `c` was not cut
+/// there: it is a whole copy that is too short for its notes since the tempo got slower.
+fn not_cut_at_end(s: &Session, c: &Clip) -> bool {
+    has_notes(c, size(s, c))
+}
+
+/// Whether `long` is only a copy at a faster tempo of what `clip` is a copy of too, not a whole one with `clip` as its part
+/// from tick `from` on: `clip` has notes, and `long` has none there.
+fn only_faster(long: &Clip, clip: &Clip, from: f64) -> bool {
+    has_notes(clip, 0.0) && !has_notes(long, from)
+}
+
+/// Whether the MIDI clip `short` plays the notes that `long` has from tick `from` on, as a piece of a split copy does.
+fn plays_part_of(s: &Session, long: &Clip, short: &Clip, from: f64) -> bool {
+    let (ClipContent::Midi { sequence: whole }, ClipContent::Midi { sequence: part }) = (&long.content, &short.content) else { return false };
+    let (from, len) = (from.round() as i64, size(s, short).round() as i64);
+    let there = whole.notes.iter().filter(|n| (from..from.saturating_add(len)).contains(&n.start));
+    // A split is on a whole tick, so it can be one off.
+    there.clone().count() == part.notes.len()
+        && there.zip(&part.notes).all(|(n, m)| n.pitch == m.pitch && n.start.saturating_sub(from).abs_diff(m.start) <= 1)
+}
+
+/// Whether one of `a` and `b`, which follow each other in one loop at two tempos and are equally long in samples, can be only
+/// a piece of a copy.
+fn piece_beside_whole(s: &Session, clips: &[Clip], a: &Clip, b: &Clip) -> bool {
+    let (first, second) = if a.start <= b.start { (a, b) } else { (b, a) };
+    let by = size(s, first) - size(s, second);
+    if by > 0.0 {
+        // The first piece of a copy lost the notes that the whole one still has behind it.
+        return !not_cut_at_end(s, second) && has_notes(first, size(s, second));
+    }
+    // The last piece plays the end of a whole copy, or the rest of its own copy is before it.
+    let rest = |x: &Clip| {
+        x.end() == first.start
+            && x.loop_id == first.loop_id
+            && size(s, x) + size(s, first) <= size(s, second) + ROUNDED_TICKS
+            && !same_content(x, second)
+            && !not_cut_at_end(s, x)
+    };
+    plays_part_of(s, second, first, -by) || !only_faster(second, first, -by) && clips.iter().any(rest)
 }
 
 /// Whether `a` and `b`, two clips of one loop, are pieces of copies that were split. Pieces can hold the same when a phrase
@@ -164,11 +211,16 @@ fn pieces(s: &Session, clips: &[Clip], a: &Clip, b: &Clip) -> bool {
             return true;
         }
     }
+    let (first, second) = if a.start <= b.start { (a, b) } else { (b, a) };
+    if not_cut_at_end(s, first) {
+        return false;
+    }
     // A split copy leaves pieces that start at different places in it, so a longer clip with the very same material is no whole
     // copy of theirs: it is a copy that was pulled out longer, or one that an import brought to a slower part of the song.
     let rounded = if matches!(a.content, ClipContent::Midi { .. }) { ROUNDED_TICKS } else { 2.0 };
     let whole = size(s, a) + size(s, b) - rounded;
-    clips.iter().any(|x| x.loop_id == a.loop_id && size(s, x) >= whole && !(same_content(a, b) && same_content(a, x)))
+    let faster = |x: &Clip| x.length == a.length && only_faster(x, second, size(s, first));
+    clips.iter().any(|x| x.loop_id == a.loop_id && size(s, x) >= whole && !(same_content(a, b) && same_content(a, x) || faster(x)))
 }
 
 /// Whether `short` is the last iteration of `full`'s loop, cut short at its end. It shares the loop,
