@@ -4,10 +4,12 @@ use craft_theme::{
     Appearance, ColorToken, ColorTokens, Contrast, ContrastIntent, Mode, ModePins, ModeSeeds, Pins, Rgba, SeedOverrides, Seeds, Size, Status,
     TextSize, ThemeDef, ThemeId, Variants,
 };
+use egui::class::HasClasses;
+use egui::widget_style::{CheckboxStyle, StyleArgs, TextEditStyle, WidgetState};
 use egui::{Color32, FontFamily, FontId};
 use soundcraft_model::EditMode;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, LazyLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock, PoisonError, RwLock};
 
 /// Whether the Light palette is active. Dark is the default (the incumbent is dark-only).
 static LIGHT_THEME: AtomicBool = AtomicBool::new(false);
@@ -169,6 +171,10 @@ pub struct Tokens {
     pub auto_write: Color32,
     pub auto_touch: Color32,
     pub auto_latch: Color32,
+    /// Write, Touch and Latch while the pointer is on their selector, whose face is lighter then.
+    pub auto_write_hover: Color32,
+    pub auto_touch_hover: Color32,
+    pub auto_latch_hover: Color32,
     pub meter_green: Color32,
     pub meter_yellow: Color32,
     pub meter_red: Color32,
@@ -237,6 +243,167 @@ pub struct Tokens {
     pub slot_pre_fader: Color32,
     pub slot_bypassed: [Color32; 2],
     pub slot_mark: Color32,
+    /// CleanQ's editor: its own ground and band colours (see [`CleanQColours`]).
+    pub cleanq: CleanQColours,
+    /// The MIDI Editor's Fretboard view: the neck's wood, its metal fret wires, the strings, the
+    /// pearl inlays and nut, the marker of a note written in the clip with its label, and the
+    /// cursor's marker with its label.
+    pub fretboard: Color32,
+    pub fret_wire: Color32,
+    pub fret_string: Color32,
+    pub fret_inlay: Color32,
+    pub fret_note: Color32,
+    pub fret_note_text: Color32,
+    pub fret_cursor: Color32,
+    pub fret_cursor_text: Color32,
+    /// The MIDI Editor's piano roll.
+    pub midi: MidiRollTokens,
+    /// EQ 7-Band's bands, low to high: a band's circle and area on the graph and its knobs are one colour. `text_on`
+    /// gives the text on them.
+    pub eq_bands: [Color32; 7],
+}
+
+/// Colours of the MIDI Editor's piano roll.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MidiRollTokens {
+    /// Rows of white and black keys when no scale is highlighted.
+    pub row_white: Color32,
+    pub row_black: Color32,
+    /// Rows of pitches in the highlighted scale, and outside it: neutral greys, so any track colour
+    /// reads on them, a mild difference that is not the only signal.
+    pub row_in_scale: Color32,
+    pub row_out_scale: Color32,
+    /// The strip marking each in-scale row and the line under the root's rows (at least 3:1
+    /// against the rows they are drawn on).
+    pub scale_mark: Color32,
+    pub key_white: Color32,
+    pub key_black: Color32,
+    /// Note names on white and black keys.
+    pub key_label: Color32,
+    pub key_label_on_black: Color32,
+    /// The line under each C, and the grid's beat and bar lines.
+    pub octave_line: Color32,
+    pub grid_line: Color32,
+    pub bar_line: Color32,
+    /// The velocity lane's background.
+    pub lane_bg: Color32,
+    /// Selected notes and velocity stems, and every note's outline.
+    pub note_selected: Color32,
+    pub note_outline: Color32,
+}
+
+/// The colours of CleanQ's editor. Its graph and cards keep a look of their own, so they have their
+/// own tokens; the Light set keeps the same roles with ink dark enough for a light ground.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CleanQColours {
+    /// The editor's ground.
+    pub ground: Color32,
+    /// The top bar's gradient, top and bottom, and its lit and shaded edges.
+    pub bar: [Color32; 2],
+    pub bar_edge: [Color32; 2],
+    /// The boxes in the bar (Out) and the value fields.
+    pub panel: Color32,
+    pub field: Color32,
+    /// The band card's ground and edge.
+    pub card: Color32,
+    pub card_edge: Color32,
+    pub border: Color32,
+    pub border_hover: Color32,
+    /// The accent (the Q of the title, a lit button) and the ink on it.
+    pub accent: Color32,
+    pub on_accent: Color32,
+    /// Bypass and polarity when lit, the solo ring and the warnings.
+    pub warn: Color32,
+    pub text_bright: Color32,
+    pub text_dim: Color32,
+    pub text_faint: Color32,
+    /// The remove button's cross while hovered.
+    pub danger: Color32,
+    /// The graph's ground, from the bottom to the top.
+    pub graph: [Color32; 3],
+    /// The graph's grid lines and their labels (the lines take a share of it).
+    pub grid: Color32,
+    /// The summed curve.
+    pub sum: Color32,
+    /// The band colours, in turn by band number.
+    pub bands: [Color32; 8],
+    /// The marks of the places: Stereo, Left, Right, Mid, Side.
+    pub places: [Color32; 5],
+}
+
+impl CleanQColours {
+    const fn hex(v: u32) -> Color32 {
+        Color32::from_rgb((v >> 16) as u8, (v >> 8) as u8, v as u8)
+    }
+
+    pub const DARK: CleanQColours = CleanQColours {
+        ground: Self::hex(0x101317),
+        bar: [Self::hex(0x1C2128), Self::hex(0x161A1F)],
+        bar_edge: [Self::hex(0x262C34), Self::hex(0x06080A)],
+        panel: Self::hex(0x12161B),
+        field: Self::hex(0x0E1115),
+        card: Self::hex(0x14181D),
+        card_edge: Self::hex(0x2F3842),
+        // Control edges at 3:1 on the field and the surfaces around it.
+        border: Self::hex(0x657383),
+        border_hover: Self::hex(0x8A98A8),
+        accent: Self::hex(0x5ED1FF),
+        on_accent: Self::hex(0x08121A),
+        warn: Self::hex(0xFFD166),
+        text_bright: Self::hex(0xEEF1F4),
+        text_dim: Self::hex(0x8FA1B3),
+        // Lighter than the FreeDAWm version's faint grey, for 4.5:1 on the ground.
+        text_faint: Self::hex(0x8893A0),
+        danger: Self::hex(0xFFB4B4),
+        graph: [Self::hex(0x1A2530), Self::hex(0x12161B), Self::hex(0x0D1013)],
+        grid: Self::hex(0xFFFFFF),
+        sum: Self::hex(0xF3F6F8),
+        bands: [
+            Self::hex(0x5ED1FF),
+            Self::hex(0xFF7A59),
+            Self::hex(0x8DFF8A),
+            Self::hex(0xFFD166),
+            Self::hex(0xD38CFF),
+            Self::hex(0xFF6FB1),
+            Self::hex(0x5EFFD4),
+            Self::hex(0xFFA94D),
+        ],
+        places: [Self::hex(0xF3F6F8), Self::hex(0x5EA8FF), Self::hex(0xFF6B6B), Self::hex(0x7BE0B0), Self::hex(0xC9A2FF)],
+    };
+
+    pub const LIGHT: CleanQColours = CleanQColours {
+        ground: Self::hex(0xE9EDF1),
+        bar: [Self::hex(0xF4F6F8), Self::hex(0xE2E6EB)],
+        bar_edge: [Self::hex(0xFFFFFF), Self::hex(0xB8C1CB)],
+        panel: Self::hex(0xF7F8FA),
+        field: Self::hex(0xFFFFFF),
+        card: Self::hex(0xFBFCFD),
+        card_edge: Self::hex(0x9AA6B2),
+        border: Self::hex(0x6F7B88),
+        border_hover: Self::hex(0x4E5966),
+        accent: Self::hex(0x006D99),
+        on_accent: Self::hex(0xFFFFFF),
+        // Dark enough for 4.5:1 as text on the graph's lightest-to-darkest ground.
+        warn: Self::hex(0x8A5100),
+        text_bright: Self::hex(0x14181D),
+        text_dim: Self::hex(0x3F4A56),
+        text_faint: Self::hex(0x505B67),
+        danger: Self::hex(0xB3261E),
+        graph: [Self::hex(0xD5DEE7), Self::hex(0xE6EBF0), Self::hex(0xF3F5F8)],
+        grid: Self::hex(0x14181D),
+        sum: Self::hex(0x14181D),
+        bands: [
+            Self::hex(0x006D99),
+            Self::hex(0xC8401A),
+            Self::hex(0x2B7A27),
+            Self::hex(0x8F6800),
+            Self::hex(0x7E36B8),
+            Self::hex(0xB82A68),
+            Self::hex(0x0B7A65),
+            Self::hex(0xB25A08),
+        ],
+        places: [Self::hex(0x2A2F35), Self::hex(0x2D63C2), Self::hex(0xC23535), Self::hex(0x1C7A4F), Self::hex(0x7346BD)],
+    };
 }
 
 impl Tokens {
@@ -252,6 +419,49 @@ impl Tokens {
         best
     }
 
+    /// The thumb of a scroll bar drawn on `bg`: `bg` mixed toward the text colour just far enough to read as a
+    /// control (3:1), and further (4.5:1) while the pointer is on the bar or drags it (`active`). When custom colours
+    /// leave the text too close to `bg`, it mixes toward the better of the theme's light and dark selection edges, or
+    /// of black and white when neither of those is far enough. Both states mix toward the same colour.
+    pub fn scroll_thumb(&self, bg: Color32, active: bool) -> Color32 {
+        const REST: f32 = 3.0;
+        const ACTIVE: f32 = 4.5;
+        let mut ink = self.text;
+        for pair in [[self.selection_edge, self.selection_edge_inner], [Color32::BLACK, Color32::WHITE]] {
+            // Whatever the state is, so that hovering never switches the colour.
+            if contrast_ratio(ink, bg) >= ACTIVE {
+                break;
+            }
+            for c in pair {
+                if contrast_ratio(c, bg) > contrast_ratio(ink, bg) {
+                    ink = c;
+                }
+            }
+        }
+        let target = if active { ACTIVE } else { REST };
+        // Halve toward the least mix that reaches the target.
+        let (mut lo, mut hi) = (0.0_f32, 1.0_f32);
+        for _ in 0..8 {
+            let mid = (lo + hi) / 2.0;
+            if contrast_ratio(bg.lerp_to_gamma(ink, mid), bg) >= target { hi = mid } else { lo = mid }
+        }
+        bg.lerp_to_gamma(ink, hi)
+    }
+
+    /// The text of an error message on a window: the meter red, mixed toward the text colour just
+    /// enough to read at 4.5:1 on `panel_bg2`.
+    pub(crate) fn error_ink(&self) -> Color32 {
+        (0..=20u8)
+            .map(|i| self.meter_red.lerp_to_gamma(self.text, f32::from(i) / 20.0))
+            .find(|c| contrast_ratio(*c, self.panel_bg2) >= 4.5)
+            .unwrap_or(self.text)
+    }
+
+    /// The scroll gutter beside the Tracks and Groups lists: a step off the panel, toward the dim text.
+    pub fn list_gutter(&self) -> Color32 {
+        self.panel_bg.lerp_to_gamma(self.text_dim, 0.15)
+    }
+
     pub const DARK: Tokens = Tokens {
         window_bg: Color32::from_rgb(30, 30, 30),
         panel_bg: Color32::from_rgb(37, 37, 38),
@@ -262,8 +472,8 @@ impl Tokens {
         border_light: Color32::from_rgb(64, 64, 66),
         edge_light: Color32::from_rgba_premultiplied(20, 20, 20, 20),
         text: Color32::from_rgb(214, 214, 214),
-        text_dim: Color32::from_rgb(150, 150, 152),
-        text_dark: Color32::from_rgb(16, 16, 16),
+        text_dim: Color32::from_rgb(178, 178, 180),
+        text_dark: Color32::from_rgb(8, 8, 8),
         header_text: Color32::from_rgb(196, 196, 198),
         counter_bg: Color32::from_rgb(4, 4, 4),
         counter_text: Color32::from_rgb(104, 220, 120),
@@ -283,7 +493,7 @@ impl Tokens {
         ruler_label_bg: Color32::from_rgb(40, 40, 41),
         ruler_text: Color32::from_rgb(178, 178, 180),
         ruler_tick: Color32::from_rgb(96, 96, 98),
-        tempo_ruler: Color32::from_rgb(52, 128, 88),
+        tempo_ruler: Color32::from_rgb(46, 116, 78),
         meter_ruler: Color32::from_rgb(44, 108, 140),
         marker_ruler: Color32::from_rgb(46, 46, 48),
         playlist_bg: Color32::from_rgb(36, 36, 37),
@@ -300,10 +510,13 @@ impl Tokens {
         mute: Color32::from_rgb(232, 148, 40),
         rec: Color32::from_rgb(214, 52, 46),
         input: Color32::from_rgb(70, 170, 90),
-        auto_read: Color32::from_rgb(96, 200, 110),
-        auto_write: Color32::from_rgb(220, 70, 60),
+        auto_read: Color32::from_rgb(136, 226, 150),
+        auto_write: Color32::from_rgb(255, 150, 138),
         auto_touch: Color32::from_rgb(230, 170, 50),
-        auto_latch: Color32::from_rgb(160, 120, 220),
+        auto_latch: Color32::from_rgb(190, 160, 242),
+        auto_write_hover: Color32::from_rgb(255, 172, 162),
+        auto_touch_hover: Color32::from_rgb(240, 188, 84),
+        auto_latch_hover: Color32::from_rgb(206, 182, 248),
         meter_green: Color32::from_rgb(60, 200, 80),
         meter_yellow: Color32::from_rgb(230, 210, 60),
         meter_red: Color32::from_rgb(230, 50, 40),
@@ -341,10 +554,45 @@ impl Tokens {
         section_label: Color32::from_rgb(200, 200, 200),
         slot_well: Color32::from_rgb(43, 43, 43),
         slot_empty: Color32::from_rgb(39, 39, 39),
-        slot_face: [Color32::from_rgb(92, 92, 92), Color32::from_rgb(75, 75, 75)],
+        slot_face: [Color32::from_rgb(74, 74, 74), Color32::from_rgb(58, 58, 58)],
         slot_pre_fader: Color32::from_rgb(132, 190, 231),
         slot_bypassed: [Color32::from_rgb(66, 96, 146), Color32::from_rgb(50, 76, 120)],
         slot_mark: Color32::from_rgb(159, 159, 159),
+        cleanq: CleanQColours::DARK,
+        fretboard: Color32::from_rgb(160, 112, 70),
+        fret_wire: Color32::from_rgb(205, 207, 212),
+        fret_string: Color32::from_rgb(232, 230, 222),
+        fret_inlay: Color32::from_rgb(240, 236, 224),
+        fret_note: Color32::from_rgb(24, 26, 32),
+        fret_note_text: Color32::from_rgb(255, 255, 255),
+        fret_cursor: Color32::from_rgb(236, 186, 40),
+        fret_cursor_text: Color32::from_rgb(20, 20, 20),
+        midi: MidiRollTokens {
+            row_white: Color32::from_rgb(40, 40, 42),
+            row_black: Color32::from_rgb(30, 30, 32),
+            row_in_scale: Color32::from_rgb(44, 44, 48),
+            row_out_scale: Color32::from_rgb(27, 27, 30),
+            scale_mark: Color32::from_rgb(150, 150, 158),
+            key_white: Color32::from_rgb(225, 225, 225),
+            key_black: Color32::from_rgb(20, 20, 20),
+            key_label: Color32::from_rgb(40, 40, 40),
+            key_label_on_black: Color32::from_rgb(232, 232, 232),
+            octave_line: Color32::from_rgb(64, 64, 68),
+            grid_line: Color32::from_rgb(50, 50, 54),
+            bar_line: Color32::from_rgb(80, 80, 86),
+            lane_bg: Color32::from_rgb(28, 28, 30),
+            note_selected: Color32::WHITE,
+            note_outline: Color32::BLACK,
+        },
+        eq_bands: [
+            Color32::from_rgb(163, 174, 189),
+            Color32::from_rgb(169, 150, 245),
+            Color32::from_rgb(85, 168, 247),
+            Color32::from_rgb(63, 203, 176),
+            Color32::from_rgb(240, 184, 73),
+            Color32::from_rgb(247, 127, 99),
+            Color32::from_rgb(211, 163, 187),
+        ],
     };
 
     pub const LIGHT: Tokens = Tokens {
@@ -366,9 +614,9 @@ impl Tokens {
         accent: Color32::from_rgb(62, 116, 180),
         accent_dark: Color32::from_rgb(43, 88, 145),
         on_selection: Color32::from_rgb(255, 255, 255),
-        mode_on: Color32::from_rgb(75, 158, 88),
+        mode_on: Color32::from_rgb(48, 128, 64),
         mode_on_text: Color32::from_rgb(255, 255, 255),
-        mode_off_text: Color32::from_rgb(38, 106, 52),
+        mode_off_text: Color32::from_rgb(20, 84, 34),
         button: Color32::from_rgb(214, 216, 220),
         button_hi: Color32::from_rgb(200, 203, 208),
         button_border: Color32::from_rgb(108, 111, 117),
@@ -395,10 +643,13 @@ impl Tokens {
         mute: Color32::from_rgb(194, 106, 22),
         rec: Color32::from_rgb(190, 42, 38),
         input: Color32::from_rgb(45, 126, 64),
-        auto_read: Color32::from_rgb(52, 142, 68),
-        auto_write: Color32::from_rgb(190, 50, 45),
-        auto_touch: Color32::from_rgb(180, 122, 24),
-        auto_latch: Color32::from_rgb(118, 80, 170),
+        auto_read: Color32::from_rgb(16, 92, 34),
+        auto_write: Color32::from_rgb(160, 30, 26),
+        auto_touch: Color32::from_rgb(116, 72, 0),
+        auto_latch: Color32::from_rgb(98, 62, 150),
+        auto_write_hover: Color32::from_rgb(160, 30, 26),
+        auto_touch_hover: Color32::from_rgb(116, 72, 0),
+        auto_latch_hover: Color32::from_rgb(98, 62, 150),
         meter_green: Color32::from_rgb(36, 160, 58),
         meter_yellow: Color32::from_rgb(190, 162, 20),
         meter_red: Color32::from_rgb(195, 42, 35),
@@ -440,11 +691,46 @@ impl Tokens {
         slot_pre_fader: Color32::from_rgb(151, 200, 237),
         slot_bypassed: [Color32::from_rgb(190, 210, 240), Color32::from_rgb(160, 186, 228)],
         slot_mark: Color32::from_rgb(92, 95, 102),
+        cleanq: CleanQColours::LIGHT,
+        fretboard: Color32::from_rgb(120, 80, 48),
+        fret_wire: Color32::from_rgb(200, 202, 206),
+        fret_string: Color32::from_rgb(232, 230, 222),
+        fret_inlay: Color32::from_rgb(240, 236, 224),
+        fret_note: Color32::from_rgb(24, 26, 32),
+        fret_note_text: Color32::from_rgb(255, 255, 255),
+        fret_cursor: Color32::from_rgb(236, 186, 40),
+        fret_cursor_text: Color32::from_rgb(20, 20, 20),
+        midi: MidiRollTokens {
+            row_white: Color32::from_rgb(236, 236, 238),
+            row_black: Color32::from_rgb(222, 222, 226),
+            row_in_scale: Color32::from_rgb(220, 220, 224),
+            row_out_scale: Color32::from_rgb(242, 242, 243),
+            scale_mark: Color32::from_rgb(112, 112, 120),
+            key_white: Color32::from_rgb(250, 250, 250),
+            key_black: Color32::from_rgb(60, 60, 64),
+            key_label: Color32::from_rgb(60, 60, 60),
+            key_label_on_black: Color32::from_rgb(240, 240, 240),
+            octave_line: Color32::from_rgb(168, 168, 176),
+            grid_line: Color32::from_rgb(200, 200, 208),
+            bar_line: Color32::from_rgb(160, 160, 170),
+            lane_bg: Color32::from_rgb(226, 226, 230),
+            note_selected: Color32::from_rgb(36, 36, 44),
+            note_outline: Color32::from_rgb(40, 40, 48),
+        },
+        eq_bands: [
+            Color32::from_rgb(86, 98, 115),
+            Color32::from_rgb(101, 70, 184),
+            Color32::from_rgb(21, 100, 179),
+            Color32::from_rgb(11, 114, 99),
+            Color32::from_rgb(138, 90, 0),
+            Color32::from_rgb(185, 58, 30),
+            Color32::from_rgb(132, 80, 106),
+        ],
     };
 
-    /// The active palette, resolved from SoundCraft's built-in craft-theme definition.
+    /// The active palette, resolved from SoundCraft's craft-theme definition with the user's custom look on top.
     pub fn current() -> Tokens {
-        RESOLVED[usize::from(is_light())]
+        OWN.get().unwrap_or_else(|| active().resolved[usize::from(is_light())])
     }
 
     /// Fill of the edit-mode key while `mode` is the active one.
@@ -464,7 +750,7 @@ impl Tokens {
 /// The `Tokens` fields that are craft-theme semantic tokens. [`builtin_theme`] pins each token to the field's value
 /// in `Tokens::DARK` / `Tokens::LIGHT`, and [`Tokens::current`] reads the field back from the resolved theme. The
 /// other fields are SoundCraft's own colours, which a theme cannot carry yet, so they keep the tables' values.
-const SEMANTIC: [(ColorToken, fn(&mut Tokens) -> &mut Color32); 16] = [
+pub(crate) const SEMANTIC: [(ColorToken, fn(&mut Tokens) -> &mut Color32); 16] = [
     (ColorToken::SurfaceBackground, |t| &mut t.window_bg),
     (ColorToken::SurfacePanel, |t| &mut t.panel_bg),
     (ColorToken::SurfaceRaised, |t| &mut t.panel_bg2),
@@ -478,33 +764,90 @@ const SEMANTIC: [(ColorToken, fn(&mut Tokens) -> &mut Color32); 16] = [
     (ColorToken::LineControlEdge, |t| &mut t.button_border),
     (ColorToken::TextNormal, |t| &mut t.text),
     (ColorToken::TextMuted, |t| &mut t.text_dim),
-    (ColorToken::AccentSolid, |t| &mut t.accent),
+    (ColorToken::AccentIndicator, |t| &mut t.accent),
     (ColorToken::OverlayGrid, |t| &mut t.grid_line),
     (ColorToken::OverlayCaret, |t| &mut t.insertion),
 ];
 
 /// craft-theme tokens no `Tokens` field names, pinned to the values SoundCraft's entry in craft-theme's suite theme
-/// gave them before SoundCraft had its own theme: accent-coloured text (links, accent-ink buttons) and the text on an
-/// accent fill (key tips), which would otherwise be derived, and change.
+/// gave them before SoundCraft had its own theme: accent-coloured text (links, accent-ink buttons) and the marks on the
+/// accent (check boxes), which would otherwise be derived, and change. Fills with text on them (key tips, menu rows)
+/// stay derived: craft-theme darkens them until white text on them has its contrast.
 fn accent_ink(mode: Mode) -> [(ColorToken, Rgba); 2] {
     let accent_text = if mode == Mode::Light { [0x3b, 0x6e, 0xab, 0xff] } else { [0xc4, 0xd9, 0xed, 0xff] };
-    [(ColorToken::AccentText, Rgba(accent_text)), (ColorToken::TextOnAccent, Rgba([0xff; 4]))]
+    [(ColorToken::AccentText, Rgba(accent_text)), (ColorToken::TextOnAccentIndicator, Rgba([0xff; 4]))]
 }
 
-/// SoundCraft's theme, built once: [`RESOLVED`] reads it, and the craft-ui runtime is handed this one allocation
-/// ([`shared_theme`]), which its token cache finds by pointer.
-static THEME: LazyLock<Arc<ThemeDef>> = LazyLock::new(|| Arc::new(builtin_theme()));
+/// The theme in force and both palettes resolved from it: SoundCraft's built-in theme with a custom look's colours
+/// pinned on top. Rebuilt only when the look changes ([`set_custom_look`]), never per frame: `Tokens::current` runs
+/// many times a frame and resolving derives ramps.
+struct Active {
+    look: crate::look::CustomLook,
+    /// One allocation per look: the craft-ui runtime is handed it ([`shared_theme`]) and its token cache finds the
+    /// theme by pointer, so a new look is a new `Arc` and craft-ui resolves again.
+    theme: Arc<ThemeDef>,
+    resolved: [Tokens; 2],
+    /// Per mode, the contrast pairs the custom look makes fail (those SoundCraft's own theme already reports left
+    /// out), for the window to show next to the colours.
+    warnings: [Vec<craft_theme::ContrastCheck>; 2],
+}
 
-/// Both palettes, resolved once: `Tokens::current` runs many times a frame and resolving derives ramps.
-static RESOLVED: LazyLock<[Tokens; 2]> = LazyLock::new(|| [resolve_tokens(&THEME, Mode::Dark), resolve_tokens(&THEME, Mode::Light)]);
+impl Active {
+    fn of(look: crate::look::CustomLook) -> Self {
+        let theme = Arc::new(crate::look::theme_with(builtin_theme(), &look));
+        let (dark, dark_warnings) = resolve_palette(&theme, Mode::Dark);
+        let (light, light_warnings) = resolve_palette(&theme, Mode::Light);
+        let warnings = [crate::look::new_warnings(Mode::Dark, dark_warnings), crate::look::new_warnings(Mode::Light, light_warnings)];
+        Active { look, theme, resolved: [dark, light], warnings }
+    }
+}
+
+static ACTIVE: LazyLock<RwLock<Arc<Active>>> = LazyLock::new(|| RwLock::new(Arc::new(Active::of(crate::look::CustomLook::default()))));
+
+/// Counts look changes, so the app re-applies egui's visuals (built from the tokens) after one.
+static LOOK_GENERATION: AtomicU64 = AtomicU64::new(0);
+
+fn active() -> Arc<Active> {
+    Arc::clone(&ACTIVE.read().unwrap_or_else(PoisonError::into_inner))
+}
+
+/// Make `look` the custom look in force. Does nothing when it already is.
+pub(crate) fn set_custom_look(look: &crate::look::CustomLook) {
+    if active().look == *look {
+        return;
+    }
+    let next = Arc::new(Active::of(look.clone()));
+    *ACTIVE.write().unwrap_or_else(PoisonError::into_inner) = next;
+    LOOK_GENERATION.fetch_add(1, Ordering::Relaxed);
+}
+
+/// SoundCraft's own palette for `mode`, without the custom look: for what must stay readable whatever the look,
+/// such as the warning that a custom pair is hard to read.
+pub(crate) fn builtin_tokens(mode: Mode) -> Tokens {
+    static BUILTIN: LazyLock<[Tokens; 2]> = LazyLock::new(|| {
+        let theme = builtin_theme();
+        [resolve_palette(&theme, Mode::Dark).0, resolve_palette(&theme, Mode::Light).0]
+    });
+    BUILTIN[usize::from(mode == Mode::Light)]
+}
+
+/// The contrast pairs the look in force makes fail in `mode`; see [`Active::warnings`].
+pub(crate) fn look_warnings(mode: Mode) -> Vec<craft_theme::ContrastCheck> {
+    active().warnings[usize::from(mode == Mode::Light)].clone()
+}
+
+/// Changes on every new custom look; see [`LOOK_GENERATION`].
+pub(crate) fn look_generation() -> u64 {
+    LOOK_GENERATION.load(Ordering::Relaxed)
+}
 
 /// SoundCraft's theme for the craft-ui runtime's root (`RootEnv::library_theme`), so craft-ui's own widgets draw with
-/// the colours [`Tokens::current`] gives SoundCraft's, in both modes.
+/// the colours [`Tokens::current`] gives SoundCraft's, in both modes and with the custom look.
 pub(crate) fn shared_theme() -> Arc<ThemeDef> {
-    Arc::clone(&THEME)
+    Arc::clone(&active().theme)
 }
 
-fn to_rgba(c: Color32) -> Rgba {
+pub(crate) fn to_rgba(c: Color32) -> Rgba {
     Rgba(c.to_srgba_unmultiplied())
 }
 
@@ -530,6 +873,9 @@ pub(crate) fn builtin_theme() -> ThemeDef {
         id: ThemeId::parse("soundcraft").unwrap_or_else(|_| ThemeId::suite_default()),
         name: "SoundCraft".to_owned(),
         version: 1,
+        based_on: None,
+        author: None,
+        description: None,
         seeds: Seeds { neutral: to_rgba(d.panel_bg), accent: to_rgba(d.accent), status: status(&d) },
         mode_seeds: ModeSeeds {
             light: SeedOverrides { neutral: Some(to_rgba(l.panel_bg)), accent: Some(to_rgba(l.accent)), status: light_status.map(|c| Some(*c)) },
@@ -541,26 +887,94 @@ pub(crate) fn builtin_theme() -> ThemeDef {
         high_contrast: ModePins::default(),
         contrast_intent: ContrastIntent::Standard,
         icon_pack: None,
+        app_icons: None,
         apps: Default::default(),
     }
 }
 
-/// `theme` resolved for `mode`: the table's values with each [`SEMANTIC`] field taken from the resolved tokens.
-fn resolve_tokens(theme: &ThemeDef, mode: Mode) -> Tokens {
+/// `theme` resolved for `mode`: the table's values with each [`SEMANTIC`] field taken from the resolved tokens, and
+/// the contrast pairs below their minimum ([`crate::look::failing_pairs`]).
+fn resolve_palette(theme: &ThemeDef, mode: Mode) -> (Tokens, Vec<craft_theme::ContrastCheck>) {
     // Only colours are read, so size and text size do not matter.
     let appearance = Appearance { mode, contrast: Contrast::Standard, size: Size::Compact, text_size: TextSize::Small, reduced_motion: false };
-    let colors: ColorTokens = craft_theme::resolve(theme, appearance, None).tokens.color;
-    let mut t = if mode == Mode::Light { Tokens::LIGHT } else { Tokens::DARK };
+    let resolved = craft_theme::resolve(theme, appearance, None);
+    let colors: ColorTokens = resolved.tokens.color;
+    let table = if mode == Mode::Light { Tokens::LIGHT } else { Tokens::DARK };
+    let mut t = table;
     for (token, field) in SEMANTIC {
         let [r, g, b, a] = colors.get(token).0;
         *field(&mut t) = Color32::from_rgba_unmultiplied(r, g, b, a);
     }
-    t
+    if t.playlist_bg != table.playlist_bg {
+        t.playlist_alt = selected_lane(t.playlist_bg, t.text, mode);
+    }
+    // Text on the accent has no token the look sets, so on a custom accent it is black or white where SoundCraft's own
+    // colour stops reading. A see-through accent shows what is behind it: the panel, or the window's own fill, so the
+    // text is measured against the accent over both and has to read on the worse of the two.
+    let fills = [composite(t.accent, t.panel_bg), composite(t.accent, t.panel_bg2)];
+    let ink = |c| fills.iter().map(|&fill| contrast_ratio(c, fill)).fold(f32::INFINITY, f32::min);
+    if ink(t.on_selection) < 4.5 {
+        t.on_selection = if ink(Color32::BLACK) > ink(Color32::WHITE) { Color32::BLACK } else { Color32::WHITE };
+    }
+    let failing = crate::look::failing_pairs(&resolved);
+    (t, failing)
+}
+
+/// The contrast ratio between a custom lane colour and the selected lane made from it.
+const SELECTED_LANE_STEP: f32 = 1.25;
+
+/// A selected track's lane for a custom lane colour, which no theme token carries: `lane` moved just far enough to
+/// tell the two apart. It moves as SoundCraft's own lanes do, lighter in Dark and darker in Light, unless `text`
+/// would stop reading on it or there is no room that way; then it moves the other way.
+fn selected_lane(lane: Color32, text: Color32, mode: Mode) -> Color32 {
+    let toward =
+        |end: Color32| (1..=100u8).map(|i| lane.lerp_to_gamma(end, f32::from(i) / 100.0)).find(|c| contrast_ratio(*c, lane) >= SELECTED_LANE_STEP);
+    let (usual, other) = if mode == Mode::Light { (Color32::BLACK, Color32::WHITE) } else { (Color32::WHITE, Color32::BLACK) };
+    match (toward(usual), toward(other)) {
+        (Some(u), Some(o)) if contrast_ratio(text, u) < 4.5 && contrast_ratio(text, o) > contrast_ratio(text, u) => o,
+        (Some(c), _) | (None, Some(c)) => c,
+        (None, None) => lane,
+    }
 }
 
 /// Whether the Light palette is the active one.
 pub fn is_light() -> bool {
-    LIGHT_THEME.load(Ordering::Relaxed)
+    LIGHT_THEME.load(Ordering::Relaxed) && !IN_DARK.get()
+}
+
+thread_local! {
+    /// Set while a dark display draws itself in a light window.
+    static IN_DARK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The colours of a window that has its own, while it draws itself.
+    static OWN: std::cell::Cell<Option<Tokens>> = const { std::cell::Cell::new(None) };
+}
+
+/// Runs `draw` with `t` in place of the theme's colours, in `ui`'s own controls too.
+pub(crate) fn in_colors<R>(ui: &mut egui::Ui, t: Tokens, draw: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    struct Before(Option<Tokens>);
+    impl Drop for Before {
+        fn drop(&mut self) {
+            OWN.set(self.0);
+        }
+    }
+    let own = visuals(&t, is_light());
+    let v = ui.visuals_mut();
+    (v.widgets, v.extreme_bg_color, v.window_fill, v.panel_fill) = (own.widgets, own.extreme_bg_color, own.window_fill, own.panel_fill);
+    let _before = Before(OWN.replace(Some(t)));
+    draw(ui)
+}
+
+/// Runs `draw` with SoundCraft's own Dark palette whatever the theme.
+pub(crate) fn in_dark<R>(draw: impl FnOnce() -> R) -> R {
+    struct Before(bool, Option<Tokens>);
+    impl Drop for Before {
+        fn drop(&mut self) {
+            IN_DARK.set(self.0);
+            OWN.set(self.1);
+        }
+    }
+    let _before = Before(IN_DARK.replace(true), OWN.replace(Some(builtin_tokens(Mode::Dark))));
+    draw()
 }
 
 /// The OS theme Follow System uses: the one `reported` for the coming pass, or with none reported (Linux) the
@@ -685,6 +1099,36 @@ pub fn regular(size: f32) -> FontId {
     FontId::new(size, FontFamily::Proportional)
 }
 
+/// The size of the `|` between the numbers of a position, of the digits' size: Inter's bar is far taller than its digits,
+/// and at this size about as tall as they are.
+const BAR_SCALE: f32 = 0.75;
+
+/// Lays `text` out in the interface face with digits of one width, so a running counter does not shift, and with the
+/// `|` between numbers about as tall as the digits.
+pub fn numerals(painter: &egui::Painter, text: impl Into<String>, size: f32, color: Color32) -> std::sync::Arc<egui::Galley> {
+    let mut format = egui::TextFormat::simple(regular(size), color);
+    format.font_features = egui::epaint::text::FontFeatures::new([(b"tnum", 1)]);
+    let bar = egui::TextFormat { font_id: regular(size * BAR_SCALE), valign: egui::Align::Center, ..format.clone() };
+    let mut job = egui::text::LayoutJob::default();
+    for part in text.into().split_inclusive('|') {
+        let digits = part.trim_end_matches('|');
+        if !digits.is_empty() {
+            job.append(digits, 0.0, format.clone());
+        }
+        if digits.len() < part.len() {
+            job.append(&part[digits.len()..], 0.0, bar.clone());
+        }
+    }
+    painter.layout_job(job)
+}
+
+/// Paints `text` as [`numerals`], its right edge and vertical centre at `at`.
+pub fn paint_numerals(painter: &egui::Painter, at: egui::Pos2, text: impl Into<String>, size: f32, color: Color32) {
+    let galley = numerals(painter, text, size, color);
+    let rect = egui::Align2::RIGHT_CENTER.anchor_size(at, galley.size());
+    painter.galley(rect.min, galley, color);
+}
+
 pub fn mono(size: f32) -> FontId {
     FontId::new(size, FontFamily::Monospace)
 }
@@ -692,20 +1136,7 @@ pub fn mono(size: f32) -> FontId {
 /// Make `light` (or dark) the active palette and apply its visuals. Call only when it changes.
 pub fn apply(ctx: &egui::Context, light: bool) {
     LIGHT_THEME.store(light, Ordering::Relaxed);
-    let t = Tokens::current();
-    let mut v = if light { egui::Visuals::light() } else { egui::Visuals::dark() };
-    v.panel_fill = t.panel_bg;
-    v.window_fill = t.panel_bg2;
-    v.extreme_bg_color = t.slot_bg;
-    v.faint_bg_color = t.panel_bg2;
-    v.selection.bg_fill = t.accent;
-    v.widgets.inactive.weak_bg_fill = t.button;
-    v.widgets.inactive.bg_fill = t.button;
-    v.widgets.hovered.weak_bg_fill = t.button_hi;
-    v.widgets.noninteractive.fg_stroke.color = t.text;
-    v.widgets.inactive.fg_stroke.color = t.text;
-    v.window_corner_radius = egui::CornerRadius::same(6);
-    v.menu_corner_radius = egui::CornerRadius::same(4);
+    let v = visuals(&Tokens::current(), light);
     // Keep receiving native OS appearance changes even when our palette is manual. On macOS,
     // pinning egui's theme also pins the window appearance and hides later OS changes.
     ctx.set_theme(egui::ThemePreference::System);
@@ -717,6 +1148,103 @@ pub fn apply(ctx: &egui::Context, light: bool) {
         s.spacing.button_padding = egui::vec2(6.0, 2.0);
         s.interaction.tooltip_delay = 0.4;
     });
+    ctx.replace_widget_theme::<TextEditStyle>(FieldStyle { focus: focus_edge(light) });
+    ctx.replace_widget_theme::<CheckboxStyle>(BoxStyle);
+}
+
+/// egui's visuals in the colours of `t`.
+fn visuals(t: &Tokens, light: bool) -> egui::Visuals {
+    let mut v = if light { egui::Visuals::light() } else { egui::Visuals::dark() };
+    v.panel_fill = t.panel_bg;
+    v.window_fill = t.panel_bg2;
+    v.extreme_bg_color = t.slot_bg;
+    v.faint_bg_color = t.panel_bg2;
+    v.selection.bg_fill = t.accent;
+    v.selection.stroke.color = t.on_selection;
+    v.weak_text_color = Some(t.text_dim);
+    if light {
+        // egui's own light blue is made for a white page.
+        v.hyperlink_color = t.accent_dark;
+    }
+    v.widgets.inactive.weak_bg_fill = t.button;
+    v.widgets.inactive.bg_fill = t.button;
+    v.widgets.hovered.weak_bg_fill = t.button_hi;
+    v.widgets.noninteractive.fg_stroke.color = t.text;
+    v.widgets.inactive.fg_stroke.color = t.text;
+    v.window_corner_radius = egui::CornerRadius::same(6);
+    v.menu_corner_radius = egui::CornerRadius::same(4);
+    v
+}
+
+/// egui's visuals in SoundCraft's own colours for `mode`; see [`builtin_tokens`].
+pub(crate) fn builtin_visuals(mode: Mode) -> egui::Visuals {
+    visuals(&builtin_tokens(mode), mode == Mode::Light)
+}
+
+/// The outline of a control at rest, and a slider's rail: the panel mixed toward the text just far enough to stand
+/// out (3:1) from the panels and from the control's own fill. Taken from the visuals in force, so it also fits a
+/// window that keeps SoundCraft's own colours. When custom colours leave the text too close to the panels, it mixes
+/// toward the gray that stands out most instead: black or white, or one in between where some panels are light and
+/// others dark.
+pub(crate) fn control_edge(v: &egui::Visuals) -> Color32 {
+    const TARGET: f32 = 3.0;
+    let apart = |c: Color32| [v.panel_fill, v.window_fill, v.extreme_bg_color].into_iter().map(|bg| contrast_ratio(c, bg)).fold(f32::MAX, f32::min);
+    // See-through text shows the panel behind it.
+    let mut ink = composite(v.widgets.inactive.fg_stroke.color, v.panel_fill);
+    if apart(ink) < TARGET {
+        ink = (0..=255).step_by(3).map(Color32::from_gray).max_by(|a, b| apart(*a).total_cmp(&apart(*b))).unwrap_or(ink);
+    }
+    // Halve toward the least mix that reaches the target. `hi` always does, if `ink` can.
+    let (mut lo, mut hi) = (0.0_f32, 1.0_f32);
+    for _ in 0..8 {
+        let mid = (lo + hi) / 2.0;
+        if apart(v.panel_fill.lerp_to_gamma(ink, mid)) >= TARGET { hi = mid } else { lo = mid }
+    }
+    v.panel_fill.lerp_to_gamma(ink, hi)
+}
+
+/// The outline of the text field or colour swatch that has the keyboard: egui's own colour, but wider than the
+/// outline at rest, which it would hardly differ from in Light.
+pub(crate) fn focus_edge(light: bool) -> egui::Stroke {
+    let own = if light { egui::Visuals::light() } else { egui::Visuals::dark() };
+    egui::Stroke::new(2.0, own.selection.stroke.color)
+}
+
+/// egui's own tick box style, with an outline where egui draws none.
+struct BoxStyle;
+
+impl egui::theme::StyleProvider<CheckboxStyle> for BoxStyle {
+    fn style(&mut self, args: &StyleArgs<'_>) -> CheckboxStyle {
+        let mut style: CheckboxStyle = egui::theme::DefaultStyle.style(args);
+        if style.checkbox_frame.stroke.width == 0.0 {
+            style.checkbox_frame.fill = args.style.visuals.extreme_bg_color;
+            style.checkbox_frame.stroke = egui::Stroke::new(1.0, control_edge(&args.style.visuals));
+        }
+        style
+    }
+}
+
+/// egui's own text field style, but for its outline. egui draws none at rest, and draws the focused field's in the
+/// colour of text on the selection fill, which reads on the accent and is lost on a panel.
+struct FieldStyle {
+    focus: egui::Stroke,
+}
+
+impl egui::theme::StyleProvider<TextEditStyle> for FieldStyle {
+    fn style(&mut self, args: &StyleArgs<'_>) -> TextEditStyle {
+        let mut style: TextEditStyle = egui::theme::DefaultStyle.style(args);
+        if args.classes.has_class(&egui::TextEdit::CLASS_READ_ONLY) {
+            return style;
+        }
+        let frame = &mut style.atom_layout.frame;
+        if args.state == WidgetState::Active {
+            *frame = frame.apply_stroke_and_expansion_without_layout_shift(self.focus, 0.0);
+        } else if frame.stroke.width == 0.0 {
+            let edge = egui::Stroke::new(1.0, control_edge(&args.style.visuals));
+            *frame = frame.apply_stroke_and_expansion_without_layout_shift(edge, 0.0);
+        }
+        style
+    }
 }
 
 /// The WCAG contrast ratio of two colours.
@@ -760,14 +1288,62 @@ mod tests {
     }
 
     #[test]
+    fn error_text_reads_on_a_window_in_both_palettes() {
+        for t in [Tokens::DARK, Tokens::LIGHT] {
+            assert!(contrast_ratio(t.error_ink(), t.panel_bg2) >= 4.5, "{:?}", t.error_ink());
+        }
+    }
+
+    #[test]
+    fn scroll_thumbs_stand_out_from_their_bar_in_every_palette() {
+        // Custom colours: a panel and text of any brightness, close to each other or the same too.
+        let grays = || (0..=255).step_by(15).map(Color32::from_gray);
+        let custom = grays()
+            .flat_map(|panel_bg| grays().flat_map(move |text| [Tokens::DARK, Tokens::LIGHT].map(|t| Tokens { panel_bg, text, text_dim: text, ..t })));
+        let brightness = |c: Color32| u32::from(c.r()) + u32::from(c.g()) + u32::from(c.b());
+        for t in [Tokens::DARK, Tokens::LIGHT].into_iter().chain(custom) {
+            for bg in [t.panel_bg, t.list_gutter()] {
+                let (rest, active) = (t.scroll_thumb(bg, false), t.scroll_thumb(bg, true));
+                assert!(contrast_ratio(rest, bg) >= 3.0, "{rest:?} on {bg:?}");
+                assert!(contrast_ratio(active, bg) >= 4.5, "{active:?} on {bg:?}");
+                assert!(contrast_ratio(active, bg) > contrast_ratio(rest, bg), "{active:?} must stand out more than {rest:?} on {bg:?}");
+                let lighter = |c| brightness(c) > brightness(bg);
+                assert_eq!(lighter(rest), lighter(active), "hovering turns {rest:?} into {active:?} on {bg:?}");
+            }
+        }
+    }
+
+    #[test]
     fn builtin_theme_resolves_to_todays_tokens() {
         // This departs from AGENTS.md rule 28 (assert relations, not exact values) on purpose: the claim under test is
         // that moving the source to craft-theme left the look unchanged, which is a "did not change" relation between
         // the resolved palette and today's. `Tokens::DARK` / `Tokens::LIGHT` hold today's values; every pinned field
         // must come back from resolution exactly as pinned, in both modes.
         let theme = builtin_theme();
-        assert_eq!(resolve_tokens(&theme, Mode::Dark), Tokens::DARK);
-        assert_eq!(resolve_tokens(&theme, Mode::Light), Tokens::LIGHT);
+        assert_eq!(resolve_palette(&theme, Mode::Dark).0, Tokens::DARK);
+        assert_eq!(resolve_palette(&theme, Mode::Light).0, Tokens::LIGHT);
+    }
+
+    #[test]
+    fn a_custom_lane_colour_shows_on_selected_tracks_too() {
+        let look = |token, mode, color| {
+            let mut look = crate::look::CustomLook::default();
+            look.set(mode, token, Some(color));
+            resolve_palette(&crate::look::theme_with(builtin_theme(), &look), mode).0
+        };
+        for (mode, own) in [(Mode::Dark, Tokens::DARK), (Mode::Light, Tokens::LIGHT)] {
+            assert_eq!(look(ColorToken::SurfacePanel, mode, rgb([64, 80, 96])).playlist_alt, own.playlist_alt, "only a lane colour moves it");
+            for lane in [[255, 0, 0], [0, 0, 0], [255, 255, 255], [32, 48, 64], [128, 128, 128], [250, 240, 200]].map(rgb) {
+                let t = look(ColorToken::SurfaceLane, mode, lane);
+                assert_ne!(t.playlist_alt, own.playlist_alt, "{mode:?} {lane:?}: the selected lane must follow the custom colour");
+                let (ours, apart) = (contrast_ratio(own.playlist_alt, own.playlist_bg), contrast_ratio(t.playlist_alt, t.playlist_bg));
+                assert!(apart > ours, "{mode:?} {lane:?}: selected and unselected lanes must be told apart ({apart:.2} to 1)");
+                if contrast_ratio(t.text, lane) >= 4.5 {
+                    let reads = contrast_ratio(t.text, t.playlist_alt);
+                    assert!(reads >= 4.5, "{mode:?} {lane:?}: text that reads on the lane must read on the selected one ({reads:.2} to 1)");
+                }
+            }
+        }
     }
 
     #[test]
@@ -789,7 +1365,7 @@ mod tests {
             (ColorToken::LineControlEdge, |t| t.button_border),
             (ColorToken::TextNormal, |t| t.text),
             (ColorToken::TextMuted, |t| t.text_dim),
-            (ColorToken::AccentSolid, |t| t.accent),
+            (ColorToken::AccentIndicator, |t| t.accent),
             (ColorToken::OverlayGrid, |t| t.grid_line),
             (ColorToken::OverlayCaret, |t| t.insertion),
         ];
@@ -801,7 +1377,7 @@ mod tests {
         let mut theme = builtin_theme();
         theme.pins = ModePins { light: pins(Mode::Light), dark: pins(Mode::Dark) };
         for mode in [Mode::Dark, Mode::Light] {
-            let resolved = resolve_tokens(&theme, mode);
+            let resolved = resolve_palette(&theme, mode).0;
             for (i, (token, field)) in expected.iter().enumerate() {
                 let [r, g, b, _] = marker(i, mode).0;
                 assert_eq!(field(&resolved), Color32::from_rgb(r, g, b), "{token:?} in {mode:?} must come from craft-theme");
@@ -877,7 +1453,7 @@ mod tests {
     #[test]
     fn craft_ui_accent_ink_reads_as_it_did_in_the_suite_theme() {
         // Before SoundCraft gave craft-ui its own theme, the runtime resolved the suite theme with SoundCraft's entry in
-        // it. Accent-coloured text and the text on an accent fill must read the same with SoundCraft's own theme.
+        // it. Accent-coloured text and the marks on the accent must read the same with SoundCraft's own theme.
         let suite = craft_theme::builtins().iter().find(|t| t.id.as_str() == "craft.artcraft").expect("the suite theme is built in");
         let app = craft_theme::AppId::parse("soundcraft").unwrap();
         let ours = builtin_theme();
@@ -886,7 +1462,7 @@ mod tests {
                 Appearance { mode, contrast: Contrast::Standard, size: Size::Compact, text_size: TextSize::Small, reduced_motion: false };
             let before = craft_theme::resolve(suite, appearance, Some(&app)).tokens.color;
             let now = craft_theme::resolve(&ours, appearance, Some(&app)).tokens.color;
-            for token in [ColorToken::AccentText, ColorToken::TextOnAccent] {
+            for token in [ColorToken::AccentText, ColorToken::TextOnAccentIndicator] {
                 assert_eq!(now.get(token), before.get(token), "{token:?} in {mode:?}");
             }
         }
@@ -1041,11 +1617,16 @@ mod tests {
         assert_eq!(app.run("ui.language", json!({})), Ok(json!({"language": "en"})));
         assert_eq!(app.run("ui.language", json!({"language": "pt-BR"})), Ok(json!({"language": "pt-BR"})));
         assert_eq!(app.ui.language, crate::localization::Language::PortugueseBrazil);
-        assert!(app.run("ui.language", json!({"language": "xx"})).is_err());
+        let error = app.run("ui.language", json!({"language": "xx"})).unwrap_err();
+        for language in crate::localization::Language::ALL {
+            assert!(error.contains(language.id()), "{error} does not list {}", language.id());
+        }
         assert_eq!(app.ui.language, crate::localization::Language::PortugueseBrazil);
         assert!(crate::menus::UI_COMMANDS.iter().any(|command| command.0 == "ui.language"));
         assert_eq!(app.run("ui.language", json!({"language": "zh-Hans"})), Ok(json!({"language": "zh-Hans"})));
         assert_eq!(app.ui.language, crate::localization::Language::SimplifiedChinese);
+        assert_eq!(app.run("ui.language", json!({"language": "cs"})), Ok(json!({"language": "cs"})));
+        assert_eq!(app.ui.language, crate::localization::Language::Czech);
     }
 
     #[test]
@@ -1141,19 +1722,101 @@ mod tests {
     }
 
     #[test]
+    fn the_fretboard_reads_against_the_panel_and_its_markers_against_the_wood() {
+        for (name, t) in [("dark", Tokens::DARK), ("light", Tokens::LIGHT)] {
+            assert!(contrast(t.fretboard, t.panel_bg) >= 3.0, "{name}: the neck against the panel");
+            for (part, c) in [("strings", t.fret_string), ("inlays", t.fret_inlay)] {
+                assert!(contrast(c, t.fretboard) >= 3.0, "{name}: {part} against the wood");
+            }
+            // Markers are ringed in the note colour and the string colour: one of them stands out on the wood.
+            assert!(contrast(t.fret_note, t.fretboard).max(contrast(t.fret_string, t.fretboard)) >= 3.0, "{name}: marker rings");
+            assert!(contrast(t.fret_note_text, t.fret_note) >= 4.5, "{name}: a written note's name");
+            assert!(contrast(t.fret_cursor_text, t.fret_cursor) >= 4.5, "{name}: the cursor's note name");
+        }
+    }
+
+    #[test]
+    fn the_equalizers_band_colours_read_on_the_graph_and_the_panels() {
+        for (name, t) in [("dark", Tokens::DARK), ("light", Tokens::LIGHT)] {
+            for (n, c) in t.eq_bands.into_iter().enumerate() {
+                assert!(contrast(c, t.slot_bg) >= 3.0, "{name}: band {} on the graph", n + 1);
+                assert!(contrast(c, t.panel_bg2) >= 3.0, "{name}: band {} on its panel", n + 1);
+                assert!(contrast(t.text_on(c), c) >= 4.5, "{name}: band {}'s name on its colour", n + 1);
+            }
+        }
+    }
+
+    /// WCAG relative luminance.
+    fn lum(c: Color32) -> f64 {
+        let lin = |v: u8| {
+            let v = f64::from(v) / 255.0;
+            if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+        };
+        0.2126 * lin(c.r()) + 0.7152 * lin(c.g()) + 0.0722 * lin(c.b())
+    }
+
+    /// WCAG contrast ratio.
+    fn contrast(a: Color32, b: Color32) -> f64 {
+        let (a, b) = (lum(a), lum(b));
+        (a.max(b) + 0.05) / (a.min(b) + 0.05)
+    }
+
+    #[test]
+    fn midi_scale_rows_are_marked_by_more_than_their_tint() {
+        let ratio = contrast_ratio;
+        for (name, t) in [("dark", Tokens::DARK), ("light", Tokens::LIGHT)] {
+            let m = t.midi;
+            assert_ne!(m.row_in_scale, m.row_out_scale, "{name}");
+            // The in-scale strip and the root line are drawn on in-scale rows.
+            let mark = ratio(m.scale_mark, m.row_in_scale);
+            assert!(mark >= 3.0, "{name}: scale mark against in-scale rows {mark:.2} is below 3:1");
+            let label = ratio(m.key_label_on_black, m.key_black);
+            assert!(label >= 4.5, "{name}: a root's name on a black key {label:.2} is below 4.5:1");
+        }
+    }
+
+    #[test]
+    fn the_midi_roll_is_readable_in_both_themes() {
+        let ratio = contrast_ratio;
+        for (name, t) in [("dark", Tokens::DARK), ("light", Tokens::LIGHT)] {
+            let m = t.midi;
+            let label = ratio(m.key_label, m.key_white);
+            assert!(label >= 4.5, "{name}: note names on the keys {label:.2} is below 4.5:1");
+            for (row, bg) in [("white", m.row_white), ("black", m.row_black)] {
+                let selected = ratio(m.note_selected, bg);
+                assert!(selected >= 3.0, "{name}: a selected note on a {row}-key row {selected:.2} is below 3:1");
+            }
+        }
+    }
+
+    #[test]
+    fn cleanq_control_edges_stand_out_in_both_palettes() {
+        for (name, c) in [("dark", CleanQColours::DARK), ("light", CleanQColours::LIGHT)] {
+            for (what, ground) in [("field", c.field), ("card", c.card), ("panel", c.panel), ("ground", c.ground)] {
+                for (edge, colour) in [("edge", c.border), ("hovered edge", c.border_hover)] {
+                    let ratio = contrast(colour, ground);
+                    assert!(ratio >= 3.0, "{name}: a control's {edge} on the {what} is {ratio:.2}:1, below 3:1");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn cleanq_text_on_its_graph_reads_in_both_palettes() {
+        for (name, c) in [("dark", CleanQColours::DARK), ("light", CleanQColours::LIGHT)] {
+            for (i, ground) in c.graph.into_iter().enumerate() {
+                for (what, ink) in [("scale label", c.text_faint), ("warning", c.warn)] {
+                    let ratio = contrast(ink, ground);
+                    assert!(ratio >= 4.5, "{name}: a {what} on graph stop {i} is {ratio:.2}:1, below 4.5:1");
+                }
+            }
+            let lit = contrast(c.on_accent, c.warn);
+            assert!(lit >= 4.5, "{name}: a lit warning button's label is {lit:.2}:1");
+        }
+    }
+
+    #[test]
     fn each_edit_mode_has_its_own_readable_active_colour() {
-        // WCAG relative luminance and contrast ratio.
-        fn lum(c: Color32) -> f64 {
-            let lin = |v: u8| {
-                let v = f64::from(v) / 255.0;
-                if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
-            };
-            0.2126 * lin(c.r()) + 0.7152 * lin(c.g()) + 0.0722 * lin(c.b())
-        }
-        fn contrast(a: Color32, b: Color32) -> f64 {
-            let (a, b) = (lum(a), lum(b));
-            (a.max(b) + 0.05) / (a.min(b) + 0.05)
-        }
         let modes = [EditMode::Shuffle, EditMode::Spot, EditMode::Slip, EditMode::Grid, EditMode::GridRelative];
         for (name, t) in [("dark", Tokens::DARK), ("light", Tokens::LIGHT)] {
             for (i, a) in modes.into_iter().enumerate() {
@@ -1181,5 +1844,248 @@ mod tests {
         }
         let light = |c: Color32| u32::from(c.r()) + u32::from(c.g()) + u32::from(c.b());
         assert!(light(Tokens::LIGHT.on_selection) > light(Tokens::LIGHT.accent), "Light puts light text on the accent, not dark");
+    }
+
+    /// The shapes `add` paints with `light`'s visuals, once focus has settled.
+    fn painted(light: bool, mut add: impl FnMut(&mut egui::Ui)) -> Vec<egui::Shape> {
+        let ctx = egui::Context::default();
+        apply(&ctx, light);
+        let mut shapes = Vec::new();
+        for _ in 0..3 {
+            let mut out = ctx.run_ui(egui::RawInput::default(), &mut add);
+            out.textures_delta.clear();
+            shapes = out.shapes.into_iter().map(|s| s.shape).collect();
+        }
+        shapes
+    }
+
+    /// egui's own selected rows (tabs, page lists, menus of choices) in every window.
+    #[test]
+    fn a_selected_rows_text_reads_on_its_fill() {
+        let _palette = lock_test_palette();
+        for light in [false, true] {
+            let shapes = painted(light, |ui| {
+                let _ = ui.selectable_label(true, "Selected");
+            });
+            let text =
+                shapes.iter().find_map(|s| if let egui::Shape::Text(t) = s { Some(t.override_text_color.unwrap_or(t.fallback_color)) } else { None });
+            let ratio = contrast_ratio(text.expect("the row's text"), Tokens::current().accent);
+            assert!(ratio >= 4.5, "light {light}: {ratio:.2}");
+        }
+        apply(&egui::Context::default(), false);
+    }
+
+    /// The button that carries out a dialog: its label on the accent.
+    #[test]
+    fn a_dialogs_ok_reads_on_its_fill() {
+        let _palette = lock_test_palette();
+        for light in [false, true] {
+            let shapes = painted(light, |ui| {
+                ui.add(crate::widgets::primary_button("OK"));
+            });
+            let text =
+                shapes.iter().find_map(|s| if let egui::Shape::Text(t) = s { t.galley.job.sections.first().map(|s| s.format.color) } else { None });
+            let ratio = contrast_ratio(text.expect("the button's text"), Tokens::current().accent);
+            assert!(ratio >= 4.5, "light {light}: {ratio:.2}");
+        }
+        apply(&egui::Context::default(), false);
+    }
+
+    /// Text and the faces SoundCraft paints under it, in both palettes. A face with light from above is measured at
+    /// its middle, where the text sits.
+    #[test]
+    fn small_text_reads_on_the_faces_it_is_painted_on() {
+        for (name, t) in [("dark", Tokens::DARK), ("light", Tokens::LIGHT)] {
+            let slot = t.slot_face[0].lerp_to_gamma(t.slot_face[1], 0.5);
+            let mut pairs = vec![
+                ("dimmed text on a panel", t.text_dim, t.panel_bg2),
+                ("dimmed text on a selected strip", t.text_dim, t.strip_selected),
+                ("dimmed text on a selector", t.text_dim, slot),
+                ("an active counter key", t.mode_on_text, t.mode_on),
+                ("an idle counter key", t.mode_off_text, t.counter_off),
+                ("the tempo ruler", t.marker_text, t.tempo_ruler),
+                ("the meter ruler", t.marker_text, t.meter_ruler),
+            ];
+            for mode in [t.auto_read, t.auto_write, t.auto_touch, t.auto_latch] {
+                pairs.extend([("an automation mode in Edit", mode, slot), ("an automation mode in Mix", mode, t.button)]);
+            }
+            for mode in [t.auto_read, t.auto_write_hover, t.auto_touch_hover, t.auto_latch_hover] {
+                pairs.push(("an automation mode under the pointer", mode, t.button_hi));
+            }
+            for lit in [t.solo, t.mute, t.input, t.accent] {
+                pairs.push(("a lit key", t.text_on(lit), lit));
+            }
+            for (what, ink, fill) in pairs {
+                let ratio = contrast_ratio(ink, fill);
+                assert!(ratio >= 4.5, "{name}, {what}: {ink:?} on {fill:?} is {ratio:.2}");
+            }
+        }
+    }
+
+    #[test]
+    fn text_on_a_custom_accent_reads() {
+        for (mode, own) in [(Mode::Dark, Tokens::DARK), (Mode::Light, Tokens::LIGHT)] {
+            assert_eq!(resolve_palette(&builtin_theme(), mode).0.on_selection, own.on_selection, "SoundCraft's own accent keeps its text");
+            for accent in [[0, 0, 0], [255, 255, 255], [192, 64, 0], [250, 220, 60], [40, 20, 90], [119, 119, 119]].map(rgb) {
+                let mut look = crate::look::CustomLook::default();
+                look.set(mode, ColorToken::AccentIndicator, Some(accent));
+                let t = resolve_palette(&crate::look::theme_with(builtin_theme(), &look), mode).0;
+                let ratio = contrast_ratio(t.on_selection, t.accent);
+                assert!(ratio >= 4.5, "{mode:?} {accent:?}: {ratio:.2} to 1");
+            }
+        }
+    }
+
+    /// An accent the picker made see-through: what shows is the accent over the panel.
+    #[test]
+    fn text_on_a_translucent_accent_reads() {
+        for (mode, accent) in [(Mode::Light, "#3e74b440"), (Mode::Light, "#3e74b480"), (Mode::Light, "#fadc3c80"), (Mode::Dark, "#4084c480")] {
+            let mut look = crate::look::CustomLook::default();
+            look.set(mode, ColorToken::AccentIndicator, crate::look::parse_color(accent));
+            let t = resolve_palette(&crate::look::theme_with(builtin_theme(), &look), mode).0;
+            assert!(t.accent.a() < 255, "{mode:?} {accent}: the accent stays see-through");
+            let ratio = contrast_ratio(t.on_selection, composite(t.accent, t.panel_bg));
+            assert!(ratio >= 4.5, "{mode:?} {accent}: {ratio:.2} to 1");
+        }
+    }
+
+    /// A lit "a-z" or "PRE" key is filled with the accent, and a see-through one shows the panel behind it.
+    #[test]
+    fn a_lit_keys_letters_read_on_a_translucent_accent() {
+        let _palette = lock_test_palette();
+        for (light, mode) in [(false, Mode::Dark), (true, Mode::Light)] {
+            for accent in ["#3e74b440", "#3e74b480", "#fadc3c80", "#000000a0", "#ffffff60"] {
+                let mut look = crate::look::CustomLook::default();
+                look.set(mode, ColorToken::AccentIndicator, crate::look::parse_color(accent));
+                set_custom_look(&look);
+                let shapes = painted(light, |ui| {
+                    crate::widgets::text_toggle(ui, egui::vec2(24.0, 16.0), "a-z", true, Tokens::current().accent, "Focus");
+                });
+                let t = Tokens::current();
+                let ink = shapes.iter().find_map(|s| if let egui::Shape::Text(s) = s { Some(s.fallback_color) } else { None });
+                let fill = composite(t.accent, t.panel_bg);
+                let ratio = contrast_ratio(ink.expect("the key's letters"), fill);
+                let best = [t.text, t.text_dark, t.mode_on_text].map(|c| contrast_ratio(c, fill)).into_iter().fold(0.0, f32::max);
+                set_custom_look(&crate::look::CustomLook::default());
+                assert!(ratio >= best, "{mode:?} {accent}: {ratio:.2} to 1, and {best:.2} is possible");
+            }
+        }
+        apply(&egui::Context::default(), false);
+    }
+
+    /// Selected rows in a window show the accent over the window's fill, not the panel's. With the two far apart no ink
+    /// reads on both, so the text takes the one that reads better on the worse of them.
+    #[test]
+    fn text_on_a_translucent_accent_reads_on_the_window_fill_too() {
+        let mode = Mode::Light;
+        let mut look = crate::look::CustomLook::default();
+        look.set(mode, ColorToken::AccentIndicator, crate::look::parse_color("#b2b2b280"));
+        look.set(mode, ColorToken::SurfacePanel, crate::look::parse_color("#000000"));
+        look.set(mode, ColorToken::SurfaceRaised, crate::look::parse_color("#ffffff"));
+        let t = resolve_palette(&crate::look::theme_with(builtin_theme(), &look), mode).0;
+        assert_eq!((t.panel_bg, t.panel_bg2), (Color32::BLACK, Color32::WHITE), "the look's surfaces apply");
+        let worst =
+            |ink| [t.panel_bg, t.panel_bg2].map(|behind| contrast_ratio(ink, composite(t.accent, behind))).into_iter().fold(f32::INFINITY, f32::min);
+        assert!(worst(t.on_selection) >= worst(Color32::BLACK).max(worst(Color32::WHITE)), "{:?}", t.on_selection);
+        assert_eq!(t.on_selection, Color32::BLACK, "white reads on the panel but not in a window");
+    }
+
+    /// The text colour on the accent is close to the panels' own, so the focused field is not outlined in it.
+    #[test]
+    fn a_focused_text_fields_outline_stands_out() {
+        let _palette = lock_test_palette();
+        for light in [false, true] {
+            let shapes = painted(light, |ui| ui.text_edit_singleline(&mut String::new()).request_focus());
+            let t = Tokens::current();
+            let edge = shapes.iter().find_map(|s| if let egui::Shape::Rect(r) = s { Some(r.stroke.color).filter(|c| c.a() > 0) } else { None });
+            let edge = edge.expect("the field's outline");
+            for behind in [t.panel_bg, t.panel_bg2, t.slot_bg] {
+                assert!(contrast_ratio(edge, behind) >= 3.0, "light {light}: {edge:?} on {behind:?}");
+            }
+        }
+        apply(&egui::Context::default(), false);
+    }
+
+    /// Tick boxes, radio buttons, text fields and sliders at rest, in both looks.
+    #[test]
+    fn a_controls_edge_stands_out_from_the_panels() {
+        type Add = fn(&mut egui::Ui);
+        let controls: [(&str, Add); 4] = [
+            ("tick box", |ui| {
+                ui.checkbox(&mut false, "Hide");
+            }),
+            ("radio button", |ui| {
+                crate::widgets::radio(ui, false, "Fill");
+            }),
+            ("text field", |ui| {
+                ui.text_edit_singleline(&mut String::new());
+            }),
+            ("slider rail", |ui| {
+                crate::widgets::add_slider(ui, egui::Slider::new(&mut 0.5, 0.0..=1.0).show_value(false));
+            }),
+        ];
+        let _palette = lock_test_palette();
+        for light in [false, true] {
+            for (name, add) in controls {
+                // The first visible shape is the box, the field or the rail: its line, or its fill when it has none.
+                let edge = painted(light, add).iter().find_map(|s| {
+                    let (stroke, fill) = match s {
+                        egui::Shape::Rect(r) => (r.stroke, r.fill),
+                        egui::Shape::Circle(c) => (c.stroke, c.fill),
+                        _ => return None,
+                    };
+                    Some(if stroke.width > 0.0 { stroke.color } else { fill }).filter(|c| c.a() > 0)
+                });
+                let edge = edge.expect(name);
+                let t = Tokens::current();
+                for behind in [t.panel_bg, t.panel_bg2] {
+                    let ratio = contrast_ratio(edge, behind);
+                    assert!(ratio >= 3.0, "{name}, light {light}: {edge:?} on {behind:?} is {ratio:.2}");
+                }
+            }
+        }
+        apply(&egui::Context::default(), false);
+    }
+
+    #[test]
+    fn a_controls_edge_stands_out_with_custom_colours() {
+        let grays = || (0..=255).step_by(15).map(Color32::from_gray);
+        for (panel, text) in grays().flat_map(|panel| grays().map(move |text| (panel, text))) {
+            let t = Tokens { panel_bg: panel, panel_bg2: panel, slot_bg: panel, text, ..Tokens::DARK };
+            let edge = control_edge(&visuals(&t, false));
+            assert!(contrast_ratio(edge, panel) >= 3.0, "{edge:?} on {panel:?} with {text:?} text");
+        }
+    }
+
+    /// Panels, windows and fields each have a colour of their own to pick, so one can be light and another dark: then
+    /// neither black nor white shows on all of them, but a gray in between does.
+    #[test]
+    fn a_controls_edge_stands_out_on_light_and_dark_panels_at_once() {
+        let grays = || (0..=255).step_by(15).map(Color32::from_gray);
+        let worst = |c: Color32, on: [Color32; 3]| on.into_iter().map(|bg| contrast_ratio(c, bg)).fold(f32::MAX, f32::min);
+        let mut between = 0;
+        for on in grays().flat_map(|a| grays().flat_map(move |b| [Color32::BLACK, Color32::from_gray(60), Color32::WHITE].map(|c| [a, b, c]))) {
+            let [panel_bg, panel_bg2, slot_bg] = on;
+            if !grays().any(|c| worst(c, on) >= 3.0) {
+                continue;
+            }
+            between += usize::from(worst(Color32::BLACK, on).max(worst(Color32::WHITE, on)) < 3.0);
+            let edge = control_edge(&visuals(&Tokens { panel_bg, panel_bg2, slot_bg, ..Tokens::DARK }, false));
+            assert!(worst(edge, on) >= 3.0, "{edge:?} on {on:?}");
+        }
+        assert!(between > 0);
+    }
+
+    #[test]
+    fn a_controls_edge_stands_out_with_see_through_text() {
+        for (panel, ink) in [(255, 255), (255, 0), (205, 0), (0, 255), (44, 255)] {
+            let panel = Color32::from_gray(panel);
+            for alpha in (0..=255).step_by(15) {
+                let text = Color32::from_rgba_unmultiplied(ink, ink, ink, alpha);
+                let t = Tokens { panel_bg: panel, panel_bg2: panel, slot_bg: panel, text, ..Tokens::DARK };
+                let edge = composite(control_edge(&visuals(&t, false)), panel);
+                assert!(contrast_ratio(edge, panel) >= 3.0, "{edge:?} on {panel:?} with {text:?} text");
+            }
+        }
     }
 }

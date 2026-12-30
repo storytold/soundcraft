@@ -14,9 +14,10 @@ There is no MIDI output on FreeBSD or in the web version: the selector says so.
 
 ## 1. Choose an output
 
-Each MIDI and instrument track has a **MIDI output** selector:
+Each MIDI and instrument track has a **MIDI output**:
 
-- in the Mix window, at the bottom of the I/O section;
+- in the Mix window, in the menu of the track's output selector, on its first line. The selector then shows the port
+  and channel after the audio output, or alone on a MIDI track without an instrument;
 - in the Edit window's I/O column (**View › Edit Window Views › I/O**), under the audio output;
 - for an instrument track, also in the Edit window's Instruments column (**View › Edit Window
   Views › Instruments**), under the instrument, as in an established DAW.
@@ -31,9 +32,10 @@ sending. A new track sends nothing until you choose.
   included (also one connected while that port is open), so the numbers stay with the same ports
   after a restart: with "DIN" unplugged, the other interface stays "DIN (2)" and the tracks on
   "DIN" read (unavailable) rather than playing to it. SoundCraft keeps up to 256 such names: near
-  that limit the other ports' names ("DIN (2)") are saved before the name in use, as they are what
-  keeps it apart; with that many already saved, a name newly used is not saved, so after a restart
-  a port of the same name could take it.
+  that limit the name in use is saved before the other ports' names, and the other ports of the
+  same name ("DIN (2)", "DIN (3)") are then saved even when the list is full, as they are what
+  keeps it apart; only with that many already saved is a name newly used not saved, and then a
+  port of the same name could take it after a restart.
 - Ports are listed by the names the MIDI input list uses: on Linux without the ALSA client prefix
   and sequencer address ("UM-ONE MIDI 1", not "UM-ONE:UM-ONE MIDI 1 24:0"), and the kernel's
   loopback port as "Midi Through" ("Midi Through 0", "Midi Through 1" when there are several).
@@ -63,8 +65,10 @@ sending. A new track sends nothing until you choose.
   it never heard end: on Windows, a device being added or removed can break every open output
   until it is reopened, so the Note-Offs sent meanwhile are lost. If the port fails again before
   that quieting went out, the next reconnect sends it again. While playing, it then carries on
-  from the play position with the controllers and program chased. The log records each port
-  opened, lost and reconnected.
+  from the play position with the controllers and program chased. If the audio stopped coming while playing and has not
+  come back (one cable carried both, say), the reconnected port gets pedal up, All Notes Off and
+  All Sound Off on all 16 channels at once. The log records each port opened, lost and
+  reconnected.
 - When a name is bound to another physical port while it is open (a recalled window
   configuration can do that), the notes and sustain pedals the old port holds, from the clips and
   through MIDI Thru, are released on it before it is closed, then the new port is opened and
@@ -157,10 +161,9 @@ you play it. This is MIDI Thru (Options › MIDI Thru, on by default), as in an 
   sustain pedal is shared the same way: it goes up only when the later of the two lifts it.
 - What you play is recorded as usual whether MIDI Thru is on or off. The MIDI Input Filter acts
   on the recording only.
-- No hardware keyboard: **Window › MIDI Keyboard** (Shift+K) does not play live yet; its clicks
-  step-enter notes into the selected clip. Once it plays through the live MIDI input (#1764),
-  thru sends its notes to the outputs of record-enabled and input-monitored tracks whose MIDI
-  input is All devices, on their output channels, as it does a hardware keyboard's.
+- **Window › MIDI Keyboard** (Shift+K) also plays through MIDI Thru. Record-enabled and
+  input-monitored tracks that listen to All devices or MIDI Keyboard send what it plays
+  to their output ports and channels.
 - **Options › MIDI Thru** switches thru off for every track: the keyboard then plays neither the
   instruments nor the external outputs.
 - Notes you hold through thru are ended (Note-Off, then sustain pedal up) when the track is taken

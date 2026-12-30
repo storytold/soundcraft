@@ -108,6 +108,87 @@ fn double_clicking_the_empty_ruler_opens_a_new_location_there() {
     assert!(start("Bridge") > start("Verse"), "it is where the ruler was double-clicked, right of Verse");
 }
 
+/// #2894: in Grid mode a marker added on the ruler starts on the grid; in Slip mode, where it was clicked.
+#[test]
+fn double_clicking_the_empty_ruler_follows_the_edit_mode() {
+    let start = |mode: &str| {
+        let mut r = Rig::new();
+        r.app.run("edit.mode", json!({"mode": mode})).unwrap();
+        r.frames(2);
+        let flag = r.flag("Verse");
+        r.double_click(flag + vec2(203.0, 0.0));
+        r.key(Key::Enter);
+        let s = r.app.engine.session();
+        assert_eq!(s.markers.len(), 2, "{mode}");
+        let at = s.markers.iter().find(|m| m.name != "Verse").unwrap().start;
+        (at, s.snap_to_grid(at))
+    };
+    let (slip, nearest) = start("slip");
+    assert_ne!(slip, nearest, "this spot is between two grid lines");
+    assert_eq!(start("grid").0, nearest);
+}
+
+// ---- going to a marker ---------------------------------------------------------------------------
+
+/// Where the view starts, and whether `at` is in it.
+fn view(r: &Rig, at: i64) -> (i64, bool) {
+    let z = &r.app.engine.session().edit.zoom;
+    let [x0, _, x1, _] = r.app.edit_layout.timeline;
+    let end = z.scroll + (f64::from(x1 - x0) * z.samples_per_px) as i64;
+    (z.scroll, (z.scroll..end).contains(&at))
+}
+
+/// #2892: a stopped recall shows where it went, and keeps the view when that is in it already.
+#[test]
+fn going_to_a_marker_out_of_view_scrolls_to_it() {
+    let mut r = Rig::new();
+    let far = 48_000 * 600;
+    r.app.run("markers.add", json!({"name": "Outro", "at": far, "number": 9})).unwrap();
+    r.app.run("view.zoom_set", json!({"samples_per_px": 100.0})).unwrap();
+    r.app.run("view.scroll", json!({"to": 0})).unwrap();
+    r.frames(2);
+    assert!(!view(&r, far).1);
+    r.app.run("markers.recall", json!({"number": 9})).unwrap();
+    r.frames(2);
+    let (scroll, shown) = view(&r, far);
+    assert!(shown && scroll < far, "the view starts at {scroll}");
+    r.app.run("view.scroll", json!({"to": far - 5_000})).unwrap();
+    r.app.run("markers.recall", json!({"number": 9})).unwrap();
+    assert_eq!(view(&r, far), (far - 5_000, true), "in view already, so nothing moves");
+
+    // Next and Previous Marker, from their keys.
+    let alt = |key| Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::ALT };
+    r.frame(vec![alt(Key::Comma)]);
+    r.frames(2);
+    assert_eq!(r.app.engine.session().edit.selection, Range::point(96_000));
+    assert!(view(&r, 96_000).1);
+    r.frame(vec![alt(Key::Period)]);
+    r.frames(2);
+    assert_eq!(r.app.engine.session().edit.selection, Range::point(far));
+    assert!(view(&r, far).1);
+
+    // Playing, the scrolling option decides what the view does.
+    r.app.run("view.scroll", json!({"to": far - 5_000})).unwrap();
+    r.app.engine.transport.playing = true;
+    r.app.run("markers.recall", json!({"name": "Verse", "number": 1})).unwrap();
+    assert_eq!(view(&r, far).0, far - 5_000);
+}
+
+/// A script can go to a marker, open another session and move the playhead before the next frame.
+#[test]
+fn a_marker_gone_to_does_not_scroll_the_session_opened_after_it() {
+    let mut r = Rig::new();
+    let far = 48_000 * 600;
+    r.app.run("markers.add", json!({"name": "Outro", "at": far, "number": 9})).unwrap();
+    r.app.run("markers.recall", json!({"number": 9})).unwrap();
+    r.app.run("session.new", json!({"replace": true})).unwrap();
+    r.app.run("view.zoom_set", json!({"samples_per_px": 100.0})).unwrap();
+    r.app.run("view.scroll", json!({"to": 0})).unwrap();
+    r.app.run("transport.locate", json!({"at": far})).unwrap();
+    r.frames(2);
+    assert_eq!(view(&r, far), (0, false));
+}
+
 // ---- the dialog's own widgets, driven through the accessibility tree -----------------------------
 
 fn harness(app: SoundApp) -> Harness<'static, SoundApp> {
@@ -200,6 +281,28 @@ fn cancelling_by_button_or_escape_adds_nothing_to_undo() {
         h.state_mut().run("edit.redo", json!({})).unwrap();
         assert_eq!(markers(&h).iter().map(|m| m.name.as_str()).collect::<Vec<_>>(), ["Verse"]);
     }
+}
+
+#[test]
+fn a_text_pasted_into_the_comments_of_a_new_location_ends_where_a_comment_does() {
+    let mut h = harness(SoundApp::new(engine(), None, Services::default()));
+    add_marker_key(&mut h);
+    h.event(Event::Text("Bridge".into()));
+    h.run_steps(1);
+    h.get_by_role_and_label(Role::MultilineTextInput, "Comments").focus();
+    h.run_steps(1);
+    h.event(Event::Paste("é\n".repeat(3_000)));
+    // The dialog reads the paste back in the second pass, after that pass has drawn the status line.
+    h.run_steps(3);
+    let full = "Comments can hold 4096 characters";
+    assert!(h.query_by_role_and_label(Role::Status, full).is_some(), "a screen reader hears it");
+    // The status line shows the same words, so clear it to leave only the dialog's own line.
+    h.state_mut().ui.status.clear();
+    h.run_steps(1);
+    assert!(h.query_by_role_and_label(Role::Label, full).is_some(), "the dialog says the box is full");
+    enter_on(&mut h, Role::Button, "OK");
+    assert_eq!(h.state().dialogs.open_name(), None, "{}", h.state().ui.status);
+    assert_eq!(named(&h, "Bridge").comments.chars().count(), soundcraft_model::MAX_COMMENT_CHARS);
 }
 
 #[test]
@@ -307,6 +410,20 @@ fn adding_during_playback_keeps_where_the_dialog_opened() {
             assert_eq!(markers(&h).len(), 1);
         }
     }
+}
+
+/// With the selections unlinked, a new marker goes where the counters are, as one added during playback does (#1925).
+#[test]
+fn an_unlinked_new_marker_goes_where_play_starts() {
+    let mut engine = engine();
+    let edit = &mut engine.session_mut().edit;
+    (edit.selection, edit.timeline_selection, edit.link_timeline_edit) = (Range::new(10_000, 30_000), Range::point(50_000), false);
+    let mut app = SoundApp::new(engine, None, Services::default());
+    soundcraft_ui_egui::menus::invoke_shortcut_dialog(&mut app, "markers.add");
+    let mut h = harness(app);
+    click(&mut h, Role::Button, "OK");
+    let m = markers(&h).into_iter().find(|m| m.name != "Verse").expect("added");
+    assert_eq!((m.kind, m.start, m.end), (MarkerKind::Marker, 50_000, 50_000));
 }
 
 #[test]
@@ -895,4 +1012,21 @@ fn a_name_typed_back_in_memory_locations_does_not_undo_a_later_rename() {
     click(&mut h, at);
     click(&mut h, pos2(5.0, 995.0));
     assert_eq!(h.state().engine.session().markers[0].name, "Chorus");
+}
+
+/// Not the position that far from the start of the session, which counts from bar 1 and from its start time.
+#[test]
+fn memory_locations_show_how_long_a_selection_is() {
+    use soundcraft_time::TimeFormat;
+    let mut app = SoundApp::new(engine(), None, Services::default());
+    app.run("ui.dock", json!({"operation": "open", "panel": "memory"})).unwrap();
+    // Two bars at 120 BPM, in a session that starts at one hour.
+    app.run("markers.add", json!({"name": "Chorus", "kind": "selection", "start": 96_000, "end": 288_000})).unwrap();
+    app.engine.session_mut().timecode_start = 3_600 * 48_000;
+    let mut h = harness(app);
+    for (format, length) in [(TimeFormat::BarsBeats, "2| 0| 000"), (TimeFormat::Timecode, "00:00:04:00")] {
+        h.state_mut().engine.session_mut().edit.main_counter = format;
+        h.run_steps(2);
+        assert_eq!(h.query_all_by_label(length).count(), 1, "{format:?}");
+    }
 }

@@ -60,7 +60,7 @@ const BELL_6DB_1K: [(&str, f32); 4] = [("b01_on", 2.0), ("b01_type", 0.0), ("b01
 #[test]
 fn all_off_is_flat() {
     let r = cleanq_response(&[], &[20.0, 1000.0, 20_000.0], SR);
-    assert!(r.iter().all(|v| *v == 0.0), "{r:?}");
+    assert_eq!(r, vec![0.0; 3], "one flat value for each frequency asked");
 }
 
 #[test]
@@ -234,6 +234,45 @@ fn soloing_a_band_before_it_is_switched_on_still_plays_its_region() {
     assert!(p.set_param("b01_on", 2.0));
     let g = gain_db(p.as_mut(), 1000.0, 0.5);
     assert!(g > -1.0, "the soloed band's own centre plays at {g} dB");
+    // And it is the solo filter, not the dry 0 dB bell: a tone far from the band is cut.
+    let low = gain_db(p.as_mut(), 100.0, 0.5);
+    assert!(low < -10.0, "100 Hz, outside the soloed band, plays at {low} dB");
+}
+
+/// A new insert plays its settings from its first sample, as one that has already played does
+/// after a reset: its first block doesn't pass through at the defaults until the first control tick.
+#[test]
+fn a_new_insert_plays_its_settings_from_the_first_sample() {
+    for channels in [1, 2] {
+        let mut p = create("cleanq").unwrap();
+        p.prepare(SR, 512, channels);
+        assert!(p.set_param("output_gain", 12.0));
+        let mut io: Vec<Vec<f32>> = (0..channels).map(|_| vec![0.25; 64]).collect();
+        p.process(&mut io, 64);
+        let first = db(io[0][0] / 0.25);
+        assert!(first > 11.0, "{channels} channel(s): the first sample is at {first} dB");
+    }
+}
+
+#[test]
+fn freeing_the_soloed_band_lets_every_band_play() {
+    // Band 1 a narrow 1 kHz bell, band 2 a 100 Hz shelf; band 1 soloed hides 100 Hz.
+    let mut p = cleanq(&[
+        ("b01_on", 2.0),
+        ("b01_freq", 1000.0),
+        ("b01_q", 4.0),
+        ("b02_on", 2.0),
+        ("b02_type", 1.0),
+        ("b02_freq", 100.0),
+        ("b02_gain", 6.0),
+        ("solo", 1.0),
+    ]);
+    assert!(gain_db(p.as_mut(), 100.0, 0.25) < -20.0, "100 Hz is outside the solo");
+    // Band 1 freed (the off state any path can set) with the solo left on it.
+    assert!(p.set_param("b01_on", 0.0));
+    let mut both = cleanq(&[("b02_on", 2.0), ("b02_type", 1.0), ("b02_freq", 100.0), ("b02_gain", 6.0)]);
+    let (freed, want) = (gain_db(p.as_mut(), 100.0, 0.25), gain_db(both.as_mut(), 100.0, 0.25));
+    assert!((freed - want).abs() < 0.1, "band 2 plays as if nothing were soloed: {freed} dB, not {want} dB");
 }
 
 /// The steady-state gain in dB a tone gets through `p` prepared for one channel (the last half

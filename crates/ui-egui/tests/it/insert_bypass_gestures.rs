@@ -241,6 +241,27 @@ fn a_new_press_in_the_pass_of_a_release_starts_afresh() {
 }
 
 #[test]
+fn a_drag_whose_last_move_comes_with_its_release_and_the_next_press_is_one_undo_step() {
+    let mut h = harness(&[0, 1, 2, 3], &[], &[]);
+    let before = states(&h, 0);
+    let steps = undo_steps(&h);
+    let [a, b, d] = ["A", "B", "D"].map(|l| at(&h, &format!("Insert {l} for One")));
+    press(&mut h, a, CMD);
+    h.run_steps(1);
+    queue(&mut h, Event::PointerMoved(b));
+    h.run_steps(1);
+    release(&mut h, d, CMD);
+    press(&mut h, d, Modifiers::NONE);
+    h.run_steps(1);
+    release(&mut h, d, Modifiers::NONE);
+    h.run_steps(2);
+    assert_eq!(states(&h, 0)[..4], [Some(true); 4]);
+    assert_eq!(undo_steps(&h), steps + 1);
+    h.state_mut().engine.undo();
+    assert_eq!(states(&h, 0), before);
+}
+
+#[test]
 fn two_flip_drags_in_a_row_are_two_undo_steps() {
     let mut h = harness(&[0, 1, 2], &[], &[0]);
     let original = states(&h, 0);
@@ -423,4 +444,116 @@ fn a_drag_across_the_instrument_sections_copy_of_an_insert_reaches_it() {
     h.run_steps(3);
     assert_eq!(bypassed(&h, 0), Some(true), "the pressed slot is bypassed");
     assert_eq!(bypassed(&h, 5), Some(true), "and the drag set F alike through its other copy");
+}
+
+/// Issue 1981: on macOS, Cmd+Ctrl-click makes a plugin inactive, and a second one active again.
+#[test]
+fn cmd_ctrl_click_on_macos_makes_a_plugin_inactive_and_active_again() {
+    const CMD_CTRL: Modifiers = Modifiers { ctrl: true, mac_cmd: true, command: true, alt: false, shift: false };
+    let mut h = harness(&[0, 1], &[0], &[1]);
+    h.ctx.set_os(egui::os::OperatingSystem::Mac);
+    let active = |h: &Harness<SoundApp>| {
+        let tracks = &h.state().engine.session().tracks;
+        [&tracks[0].mixer.inserts[0], &tracks[0].mixer.inserts[1], &tracks[1].mixer.inserts[0]].map(|i| i.as_ref().unwrap().active)
+    };
+    let value = |h: &Harness<SoundApp>, slot: &str| h.get_by_label(slot).accesskit_node().value().unwrap_or_default();
+    let steps = undo_steps(&h);
+    click(&mut h, "Insert B for One", CMD_CTRL);
+    assert_eq!(active(&h), [true, false, true], "only the clicked plugin");
+    assert_eq!(states(&h, 0)[..2], [Some(false), Some(true)], "and it is not bypassed or let go of the bypass");
+    assert_eq!(undo_steps(&h), steps + 1);
+    assert!(value(&h, "Insert B for One").contains("inactive"), "{}", value(&h, "Insert B for One"));
+    assert!(h.state().ui.status.contains("inactive"), "{}", h.state().ui.status);
+    // The keys that count are the ones held at the press.
+    let pos = at(&h, "Insert B for One");
+    press(&mut h, pos, CMD_CTRL);
+    h.run_steps(1);
+    queue(&mut h, Event::ModifiersChanged(Modifiers::NONE));
+    release(&mut h, pos, Modifiers::NONE);
+    h.run_steps(3);
+    assert_eq!(active(&h), [true; 3]);
+    assert!(value(&h, "Insert B for One").contains("bypassed"));
+    // The slot's dot is part of the slot for this, whenever the keys go up: its plugin list stays closed.
+    let pos = at(&h, "Replace Insert B for One");
+    for (keys_up, after) in [(CMD_CTRL, false), (Modifiers::NONE, true)] {
+        press(&mut h, pos, CMD_CTRL);
+        h.run_steps(1);
+        queue(&mut h, Event::ModifiersChanged(keys_up));
+        release(&mut h, pos, keys_up);
+        h.run_steps(3);
+        assert_eq!(active(&h), [true, after, true]);
+        assert!(!egui::Popup::is_any_open(&h.ctx), "no plugin list");
+        if !after {
+            // The plugin was bypassed before: both are said.
+            let said = value(&h, "Insert B for One");
+            assert!(said.contains("inactive") && said.contains("bypassed"), "{said}");
+        }
+    }
+    // A press let go of elsewhere is over: Enter on the dot then opens its list, as ever.
+    press(&mut h, pos, CMD_CTRL);
+    h.run_steps(1);
+    queue(&mut h, Event::ModifiersChanged(Modifiers::NONE));
+    release(&mut h, egui::pos2(pos.x, 1.0), Modifiers::NONE);
+    h.run_steps(3);
+    h.get_by_label("Replace Insert B for One").focus();
+    h.run_steps(2);
+    h.key_press(Key::Enter);
+    h.run_steps(3);
+    assert_eq!(active(&h), [true; 3]);
+    assert!(egui::Popup::is_any_open(&h.ctx), "the plugin list");
+    assert!(h.state().ui.plugin_windows.is_empty(), "and not the plugin");
+    h.key_press(Key::Escape);
+    h.run_steps(3);
+    // So does a plain click on the dot's edge, which is past the slot's.
+    press(&mut h, pos, CMD_CTRL);
+    h.run_steps(1);
+    queue(&mut h, Event::ModifiersChanged(Modifiers::NONE));
+    release(&mut h, egui::pos2(pos.x, 1.0), Modifiers::NONE);
+    h.run_steps(3);
+    let (dot, slot) = (h.get_by_label("Replace Insert B for One").rect(), h.get_by_label("Insert B for One").rect());
+    let edge = egui::pos2((dot.min.x + slot.min.x) / 2.0, pos.y);
+    assert!(dot.contains(edge) && !slot.contains(edge), "{dot:?} against {slot:?}");
+    press(&mut h, edge, Modifiers::NONE);
+    h.run_steps(1);
+    release(&mut h, edge, Modifiers::NONE);
+    h.run_steps(3);
+    assert_eq!(active(&h), [true; 3]);
+    assert!(egui::Popup::is_any_open(&h.ctx), "the plugin list");
+    h.key_press(Key::Escape);
+    h.run_steps(3);
+    // With the keys that edge is the slot's too. What is said is what the slot itself says, bypassed or not.
+    for after in [false, true] {
+        press(&mut h, edge, CMD_CTRL);
+        h.run_steps(1);
+        release(&mut h, edge, CMD_CTRL);
+        h.run_steps(3);
+        assert_eq!(active(&h), [true, after, true]);
+        assert!(h.state().ui.plugin_windows.is_empty(), "the plugin stays closed");
+        assert_eq!(h.state().ui.status, value(&h, "Insert B for One"));
+        assert!(h.state().ui.status.contains("bypassed"), "{}", h.state().ui.status);
+    }
+    // Cmd-click alone still bypasses.
+    click(&mut h, "Insert A for One", CMD);
+    assert_eq!((active(&h), states(&h, 0)[0]), ([true; 3], Some(true)));
+    // From the keyboard, on the focused slot.
+    h.get_by_label("Insert A for One").focus();
+    h.run_steps(2);
+    h.key_press_modifiers(CMD_CTRL, Key::Enter);
+    h.run_steps(3);
+    assert_eq!(active(&h), [false, true, true]);
+}
+
+/// Where there is no such key, the slot's menu has it.
+#[test]
+fn the_slots_menu_makes_a_plugin_inactive_and_active_again() {
+    let mut h = harness(&[0], &[], &[]);
+    let active = |h: &Harness<SoundApp>| h.state().engine.session().tracks[0].mixer.inserts[0].as_ref().unwrap().active;
+    for (item, after) in [("Make Inactive", false), ("Make Active", true)] {
+        h.get_by_label("Insert A for One").click_secondary();
+        h.run_steps(3);
+        h.get_by_label(item).click();
+        h.run_steps(3);
+        assert_eq!(active(&h), after, "{item}");
+        assert!(h.state().ui.status.ends_with(if after { ", active" } else { ", inactive" }), "{}", h.state().ui.status);
+    }
 }

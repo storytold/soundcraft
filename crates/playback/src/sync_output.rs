@@ -175,7 +175,9 @@ enum Update {
     Routes(RouteKind, Vec<(String, i64)>, bool, fn(&str) -> Box<dyn SyncEncoder>),
     /// Send these messages now on every connected port (All MIDI Notes Off).
     Panic(fn(&mut dyn FnMut(&[u8]))),
-    Wake(Option<(u64, bool)>),
+    /// The callback was sent a transport command: what it had published last before that, and
+    /// whether the command is a Stop.
+    Wake(Option<(u64, bool)>, bool),
 }
 impl Output {
     pub(crate) fn restore_port_ids(&self, ids: &BTreeMap<String, String>) {
@@ -184,7 +186,7 @@ impl Output {
     pub(crate) fn opened_port_ids(&self) -> Option<BTreeMap<String, String>> {
         self.port_registry.opened()
     }
-    pub(crate) fn configure(&mut self, s: &Arc<Session>, audio: &Sender<Cmd>) -> u64 {
+    pub(crate) fn configure(&mut self, s: &Arc<Session>, audio: &crate::queue::Sender<Cmd>) -> u64 {
         if self.session.is_none() {
             let _ = audio.send(Cmd::Clock(Some(Publisher::new(self.view.clone(), self.metrics.clone()))));
         }
@@ -273,17 +275,19 @@ impl Output {
         }
         connected
     }
-    pub(crate) fn send_transport(&self, audio: &Sender<Cmd>, command: Cmd) {
+    /// Send a transport command to the callback with `send`, which says whether it went out.
+    pub(crate) fn send_transport(&self, stop: bool, send: impl FnOnce() -> bool) {
         let Some((tx, _)) = &self.worker else {
-            let _ = audio.send(command);
+            send();
             return;
         };
         // The callback may publish before the worker processes this message. Capture
         // its baseline before even enqueueing the corresponding audio command.
         let before = self.view.lock().unwrap_or_else(std::sync::PoisonError::into_inner).transport_state();
-        let already_stopped = matches!(command, Cmd::Stop) && before.is_some_and(|(_, playing)| !playing);
-        if audio.send(command).is_ok() && !already_stopped {
-            let _ = tx.send(Update::Wake(before));
+        let already_stopped = stop && before.is_some_and(|(_, playing)| !playing);
+        // A Stop that no callback gets still ends the notes that sound.
+        if (send() || stop) && !already_stopped {
+            let _ = tx.send(Update::Wake(before, stop));
         }
     }
     pub(crate) fn trouble(&self) -> Option<String> {
@@ -396,6 +400,10 @@ struct Route {
     offset: i64,
     compensate: bool,
     encoder: Box<dyn SyncEncoder>,
+    /// The playing block (by when it is heard) whose audio ran out with no block after it: the
+    /// encoder's notes were ended then, and it waits for a new block. Forgotten when the port is
+    /// reopened, so that the new connection gets the releases too.
+    ran_out: Option<Instant>,
 }
 struct Port<C> {
     link: Option<C>,
@@ -443,6 +451,13 @@ fn thru_holds(keys: &[u128; 16], pedal_down: u16, bytes: &[u8]) -> bool {
     }
     note_off(bytes).is_some_and(|(channel, key)| keys[usize::from(channel)] & (1u128 << key) != 0)
 }
+/// A clip's channel-wide release would also silence any Thru notes on that channel.
+fn thru_holds_channel(keys: &[u128; 16], pedal_down: u16, bytes: &[u8], controllers: &[u8]) -> bool {
+    let [status, controller, ..] = bytes else { return false };
+    let channel = status & 0x0f;
+    status & 0xf0 == 0xb0 && controllers.contains(controller) && (keys[usize::from(channel)] != 0 || pedal_down & (1 << channel) != 0)
+}
+
 /// Most future events a port holds. When full, an event that is not a release makes room; when
 /// every queued event is a release, an event that is not one is dropped. Releases are always
 /// kept.
@@ -534,6 +549,41 @@ impl<C: SyncPort> Port<C> {
                 let keep = |e: &Event| e.route != route_index || e.transport == transport;
                 self.future.retain(keep);
                 pending.retain(keep);
+                if b.playing {
+                    // No block came after this one's audio: the device went away or stopped
+                    // asking for audio, and the Stop the app sends once it sees that reaches no
+                    // callback. End the notes now rather than when the app notices (a stalled
+                    // device only after seconds), and play on only from a new block.
+                    // From the end as heard without the port offset, which may move it earlier.
+                    let offset = Duration::from_secs_f64(r.offset.unsigned_abs() as f64 / b.sample_rate.as_f64());
+                    let ran_out = b.instant_for(b.limit) + AUDIO_RAN_OUT + offset;
+                    if now >= ran_out {
+                        if r.ran_out != Some(b.heard_at) {
+                            r.ran_out = Some(b.heard_at);
+                            self.future.retain(|e| e.route != route_index || releases(&e.bytes[..e.len]));
+                            pending.retain(|e| e.route != route_index || releases(&e.bytes[..e.len]));
+                            log::warn!("MIDI output {name}: no audio for {AUDIO_RAN_OUT:?} while playing; notes ended");
+                            r.encoder.output_lost(&mut |m| {
+                                if !thru_holds_channel(&self.thru_keys, self.thru_pedal, m, &[120, 123]) {
+                                    pending.extend(Event::new(route_index, transport, now, m));
+                                }
+                            });
+                        }
+                        // Woken by the next block, should the callback come back. Armed under
+                        // the lock, then read again: a block published since the read above is
+                        // looked at at once.
+                        let mut timeline = view.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                        timeline.wait_for_block();
+                        if timeline.read(now, r.compensate, r.offset).0.is_none_or(|newer| newer.heard_at != b.heard_at) {
+                            soon(now);
+                        }
+                        drop(timeline);
+                        self.waiting_for_timing = true;
+                        continue;
+                    }
+                    soon(ran_out);
+                }
+                r.ran_out = None;
                 let session = match &r.map {
                     Some(rev) if rev.generation == b.generation => &*rev.doc,
                     None if unversioned && b.generation == 0 => session,
@@ -744,6 +794,30 @@ impl LiveThru {
             thru.follow(session, f.ports(), at, &mut |name, msg| send_thru(ports, name, msg, f, stats, None));
         }
     }
+    /// Maintain the connection and release or quiet notes when the underlying port changes.
+    fn maintain_port<C: SyncPort>(
+        &mut self,
+        name: &str,
+        p: &mut Port<C>,
+        listed: Option<&BTreeSet<String>>,
+        now: Instant,
+        stats: &Stats,
+        open: &mut impl ports::Connect<C>,
+    ) {
+        let was_open = p.link.is_some();
+        // Closed below as no longer listed, or as its label is bound to another port now,
+        // which keep_open may open at once.
+        let leaving = was_open && now >= p.retry && listed.is_some_and(|l| !l.contains(name));
+        if leaving {
+            self.release_leaving(name, p, stats);
+        }
+        keep_open(name, p, listed, now, stats, open);
+        if (leaving || !was_open) && p.link.is_some() {
+            self.reopened(name, p, stats);
+            quiet_clips(name, p, stats);
+        }
+    }
+
     /// The port `name` was opened again: the device may still hold what thru played before it
     /// went. Quiet those channels (the clip encoder does the same for its own).
     /// A send that fails closes the port, and the sends after it go nowhere: then every one of
@@ -781,16 +855,20 @@ fn clear_route<C: SyncPort>(name: &str, port: &mut Port<C>, index: usize, stats:
     port.future.retain(|event| event.route != index);
     if let Some(mut route) = port.routes[index].take() {
         route.encoder.stop(&mut |msg| {
-            if let [status, 123, ..] = msg
-                && status & 0xf0 == 0xb0
-                && (port.thru_keys[usize::from(status & 0x0f)] != 0 || port.thru_pedal & (1 << (status & 0x0f)) != 0)
-            {
+            if thru_holds_channel(&port.thru_keys, port.thru_pedal, msg, &[123]) {
                 return;
             }
             send_now(name, port, msg, stats);
         });
     }
 }
+
+/// How long past the end of the last block's audio (as heard without the port offset) a playing
+/// transport may go without another block before its notes are ended. Longer than the longest
+/// device buffer (8192 frames at 44.1 kHz, 186 ms) and a late or skipped publication; a live
+/// callback publishes the next block before the last one's audio ends.
+const AUDIO_RAN_OUT: Duration = Duration::from_millis(500);
+
 /// The port `name` was opened again: send the clips' quieting now ([`SyncEncoder::quiet`]),
 /// before MIDI Thru plays there. Run after [`LiveThru::reopened`], which lets go of what Thru held.
 /// A send that fails closes the port; the encoders' next [`SyncEncoder::reset`] keeps what was
@@ -802,6 +880,7 @@ fn quiet_clips<C: SyncPort>(name: &str, p: &mut Port<C>, stats: &Stats) {
     }
     p.routes = routes;
 }
+
 /// Below this, the last stretch of a wait is one plain sleep.
 const FINE_SLEEP: Duration = Duration::from_micros(200);
 
@@ -888,7 +967,9 @@ const OPENING_POLL: Duration = Duration::from_millis(2);
 /// Once a second, close an open port that is no longer `listed` (when the list is known); open a
 /// closed one when its retry is due, resetting its encoders. A port closed because its label is
 /// now bound to another port may still be there: its encoders release their notes on it first
-/// (sent to a port that is gone, they go nowhere). The reopen still quiets what they played.
+/// (sent to a port that is gone, they go nowhere). The reopen still quiets what they played: at
+/// the encoder's next update or, when the last playing block's audio ran out (the audio went with
+/// the port, say), at once, as for the loss itself.
 fn keep_open<C: SyncPort>(
     name: &str,
     p: &mut Port<C>,
@@ -931,6 +1012,9 @@ fn keep_open<C: SyncPort>(
                 p.failure = warn;
                 for r in p.routes.iter_mut().flatten() {
                     r.encoder.reset();
+                    // A block whose audio ran out has not ended the notes on this connection:
+                    // with no block after it, only that quiets the port now.
+                    r.ran_out = None;
                 }
             }
             Err(e) => {
@@ -948,6 +1032,28 @@ fn keep_open<C: SyncPort>(
     }
 }
 
+/// Drop the ports no route uses any more, and close what was opened for a port no longer routed
+/// (or already open). Asks to be woken (`soon`) to look again while such an open is in progress,
+/// even with no port left to time.
+fn drop_unrouted<C: SyncPort>(
+    ports: &mut BTreeMap<String, Port<C>>,
+    stats: &Stats,
+    open: &mut impl ports::Connect<C>,
+    now: Instant,
+    soon: &mut impl FnMut(Instant),
+) {
+    ports.retain(|name, p| {
+        let keep = p.routes.iter().any(Option::is_some);
+        if !keep {
+            stats.connected().remove(name);
+        }
+        keep
+    });
+    if let Some(at) = open.reap(now, |label| ports.get(label).is_some_and(|p| p.link.is_none())) {
+        soon(at);
+    }
+}
+
 /// [`drive_ports`] with ports that are opened by `open` and never checked against a port list.
 #[cfg(test)]
 fn drive<C: SyncPort>(
@@ -959,6 +1065,16 @@ fn drive<C: SyncPort>(
     open: impl FnMut(&str) -> Result<(C, Option<String>), String>,
 ) {
     drive_ports(view, session, rx, trouble, stats, open);
+}
+
+/// End what `p` holds on its device now, and drop what was to come but for the releases.
+fn release_held<C: SyncPort>(name: &str, p: &mut Port<C>, stats: &Stats) {
+    p.future.retain(|e| releases(&e.bytes[..e.len]));
+    let mut routes = std::mem::replace(&mut p.routes, std::array::from_fn(|_| None));
+    for r in routes.iter_mut().flatten() {
+        r.encoder.panic(&mut |msg| send_now(name, p, msg, stats));
+    }
+    p.routes = routes;
 }
 
 /// The worker: open each routed port through `open`, keep it open while it is listed, and send
@@ -1012,22 +1128,22 @@ fn drive_ports<C: SyncPort>(
                             clear_route(&n, p, index, &stats);
                         }
                         let encoder = make(&n);
-                        set_route(&mut ports, index, n, Route { map: None, offset: o, compensate: c, encoder });
+                        set_route(&mut ports, index, n, Route { map: None, offset: o, compensate: c, encoder, ran_out: None });
                     }
                 }
                 Update::Panic(messages) => {
                     live.release_all(&mut ports, &stats);
                     for (name, p) in &mut ports {
-                        p.future.retain(|e| releases(&e.bytes[..e.len]));
-                        let mut routes = std::mem::replace(&mut p.routes, std::array::from_fn(|_| None));
-                        for r in routes.iter_mut().flatten() {
-                            r.encoder.panic(&mut |msg| send_now(name, p, msg, &stats));
-                        }
-                        p.routes = routes;
+                        release_held(name, p, &stats);
                         messages(&mut |msg| send_now(name, p, msg, &stats));
                     }
                 }
-                Update::Wake(before) => transition = Some((before, now + Duration::from_secs(2))),
+                Update::Wake(before, stop) => {
+                    // A Stop the callback has not answered yet still ends the notes, by its own
+                    // deadline, when another command follows it.
+                    let unanswered = transition.filter(|&(_, _, stopping)| stopping).map(|(_, deadline, _)| deadline);
+                    transition = Some((before, unanswered.unwrap_or(now + Duration::from_secs(2)), stop || unanswered.is_some()));
+                }
             }
             live.release_closing(&mut ports, &stats);
             ports.retain(|_, p| p.routes.iter().any(Option::is_some));
@@ -1052,18 +1168,7 @@ fn drive_ports<C: SyncPort>(
         let due: BTreeSet<String> = ports.iter().filter(|(_, p)| p.link.is_some() && now >= p.retry).map(|(name, _)| name.clone()).collect();
         let listed = if due.is_empty() { None } else { open.listed(&due) };
         for (name, p) in &mut ports {
-            let was_open = p.link.is_some();
-            // Closed below as no longer listed, or as its label is bound to another port now,
-            // which keep_open may open at once.
-            let leaving = was_open && now >= p.retry && listed.as_ref().is_some_and(|l| !l.contains(name));
-            if leaving {
-                live.release_leaving(name, p, &stats);
-            }
-            keep_open(name, p, listed.as_ref(), now, &stats, &mut open);
-            if (leaving || !was_open) && p.link.is_some() {
-                live.reopened(name, p, &stats);
-                quiet_clips(name, p, &stats);
-            }
+            live.maintain_port(name, p, listed.as_ref(), now, &stats, &mut open);
             if p.link.is_some() && open.lists() {
                 soon(p.retry);
             }
@@ -1087,15 +1192,9 @@ fn drive_ports<C: SyncPort>(
                 *old = err.map(str::to_owned);
             }
         }
-        ports.retain(|name, p| {
-            let keep = p.routes.iter().any(Option::is_some);
-            if !keep {
-                stats.connected().remove(name);
-            }
-            keep
-        });
+        drop_unrouted(&mut ports, &stats, &mut open, now, &mut soon);
         let connected = ports.values().any(|p| p.link.is_some());
-        if let Some((previous, deadline)) = transition {
+        if let Some((previous, deadline, stop)) = transition {
             if !connected || observed_state != previous {
                 transition = None;
             } else if now >= deadline {
@@ -1104,6 +1203,15 @@ fn drive_ports<C: SyncPort>(
                     stats.pending_transition_timeouts.fetch_add(1, Relaxed);
                     timeline.late_transport_waiter = Some(std::thread::current());
                     wait_for_late_block = true;
+                    drop(timeline);
+                    // The callback may never answer (the audio device went away): the notes
+                    // that sound end all the same.
+                    if stop {
+                        live.release_all(&mut ports, &stats);
+                        for (name, p) in &mut ports {
+                            release_held(name, p, &stats);
+                        }
+                    }
                 } else {
                     // The callback published between polling and arming; read it immediately.
                     soon(now);

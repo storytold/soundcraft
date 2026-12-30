@@ -1,15 +1,16 @@
 //! Options › MIDI Thru is on by default and the Options menu shows its check mark, which follows
 //! the option.
-use egui::vec2;
+use egui::accesskit::Toggled;
+use egui::{Event, Modifiers, PointerButton, vec2};
 use egui_kittest::Harness;
-use egui_kittest::kittest::Queryable;
+use egui_kittest::kittest::{NodeT, Queryable};
 use serde_json::json;
 use soundcraft_ui_egui::{Services, SoundApp};
 
 fn harness() -> Harness<'static, SoundApp> {
     let app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
     let mut h =
-        Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(vec2(1600.0, 1400.0)).build_ui_state(
+        Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless_linux).with_size(vec2(1600.0, 1400.0)).build_ui_state(
             |ui, app: &mut SoundApp| {
                 let ctx = ui.ctx().clone();
                 app.logic(&ctx);
@@ -21,15 +22,32 @@ fn harness() -> Harness<'static, SoundApp> {
     h
 }
 
-/// Open the Options menu and say whether its MIDI Thru item is checked. The item's label ends in
-/// a space where a shortcut would go.
+fn step(h: &mut Harness<'_, SoundApp>) {
+    let mut raw = std::mem::take(h.input_mut());
+    let ctx = h.ctx.clone();
+    h.state_mut().raw_input_hook(&ctx, &mut raw);
+    h.state_mut().before_input(&ctx, &raw);
+    *h.input_mut() = raw;
+    h.step();
+}
+
+/// Open the Options menu and read the checked state exposed by the shared menu bar.
 fn checked(h: &mut Harness<'_, SoundApp>) -> bool {
-    h.get_by_label("Options").click();
-    h.run_steps(4);
-    let on = h.query_by_label("✔ MIDI Thru ").is_some();
-    assert!(on || h.query_by_label("MIDI Thru ").is_some(), "the Options menu lists MIDI Thru");
+    let at = h.get_by_label("Options").rect().center();
+    h.event(Event::PointerMoved(at));
+    step(h);
+    for pressed in [true, false] {
+        h.event(Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE });
+        step(h);
+    }
+    for _ in 0..4 {
+        step(h);
+    }
+    let on = h.get_by_label("MIDI Thru").accesskit_node().toggled() == Some(Toggled::True);
     h.key_press(egui::Key::Escape);
-    h.run_steps(4);
+    for _ in 0..4 {
+        step(h);
+    }
     on
 }
 

@@ -310,6 +310,14 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Delay (ticks)" => "Retard (ticks)",
         "Delay Compensation" => "Compensation du délai",
         "Delay compensation" => "Compensation du délai",
+        "Memory: SoundCraft {}; session audio in memory {:.1} MB; disk read-ahead {:.1} MB" => {
+            "Mémoire : SoundCraft {} ; audio de la session en mémoire {:.1} Mo ; lecture anticipée du disque {:.1} Mo"
+        }
+        "{:.0} MB" => "{:.0} Mo",
+        "Disk: {} files played from disk; {} samples read late, {} reads failed" => {
+            "Disque : {} fichiers lus depuis le disque ; {} échantillons lus en retard, {} lectures échouées"
+        }
+        "not reported" => "non indiqué",
         "Delete" => "Supprimer",
         "Delete Group" => "Supprimer le groupe",
         "Delete Memory Location" => "Supprimer l'emplacement mémoire",
@@ -384,6 +392,7 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "end bpm " => "bpm fin ",
         "End to Fill Selection" => "Fin pour remplir la sélection",
         "End to Insertion" => "Fin au point d'insertion",
+        "Czech" => "Tchèque",
         "English" => "Anglais",
         "EQ" => "EQ",
         "EQ 1-Band" => "EQ 1-Band",
@@ -478,6 +487,8 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Hardware..." => "Matériel...",
         "Harmonic" => "Harmonique",
         "Heal Separation" => "Réparer la séparation",
+        "Groups resumed" => "Groupes réactivés",
+        "Groups suspended" => "Groupes suspendus",
         "HEAT" => "HEAT",
         "HF Damping" => "Amortissement HF",
         "HF Freq" => "Fréq HF",
@@ -947,8 +958,8 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         }
         "Recover" => "Récupérer",
         "Recover Unsaved Work" => "Récupérer le travail non enregistré",
-        "Recovered “{name}”, but {n} audio file(s) are missing. Save it to keep the changes." => {
-            "« {name} » récupéré, mais {n} fichier(s) audio manquent. Enregistrez-le pour conserver les modifications."
+        "Recovered “{name}”, but {n} audio file(s) are missing or cut off. Save it to keep the changes." => {
+            "« {name} » récupéré, mais {n} fichier(s) audio manquent ou sont incomplets. Enregistrez-le pour conserver les modifications."
         }
         "Recovered “{name}”. Save it to keep the changes." => "« {name} » récupéré. Enregistrez-le pour conserver les modifications.",
         "Recti-Fi" => "Recti-Fi",
@@ -1071,6 +1082,7 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Select All" => "Tout sélectionner",
         "Select an audio clip." => "Sélectionnez un clip audio.",
         "Select an instrument track" => "Sélectionnez une piste d'instrument",
+        "Make the track active to use its instrument" => "Activez la piste pour utiliser son instrument",
         "Select Playlist" => "Sélectionner la playlist",
         "Select Tracks in Group" => "Sélectionner les pistes du groupe",
         "Select/Split Notes..." => "Sélectionner/scinder des notes...",
@@ -1099,8 +1111,8 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Send to Back" => "Mettre à l'arrière-plan",
         "Send To..." => "Envoyer vers...",
         "Send {which}" => "Départ {which}",
-        "Send {which} to {name}: {db} dB\nClick for the send fader · drag vertically to adjust · Shift-drag for fine control · Alt-click for 0 dB · right-click for options" => {
-            "Départ {which} vers {name} : {db} dB\nCliquez pour le fader du départ · glissez verticalement pour régler · Maj-glisser pour un réglage fin · Alt-clic pour 0 dB · clic droit pour les options"
+        "Send {which} to {name}: {db} dB\nClick for the send fader · drag vertically to adjust · {fine_drag} or Shift-drag for fine control · Alt-click for 0 dB · {mute_key}-click to mute · right-click for options" => {
+            "Départ {which} vers {name} : {db} dB\nCliquez pour le fader du départ · glissez verticalement pour régler · {fine_drag} ou Maj-glisser pour un réglage fin · Alt-clic pour 0 dB · clic {mute_key} pour couper le départ · clic droit pour les options"
         }
         "Send {which} · Choose destination" => "Départ {which} · Choisir la destination",
         "Send {} · {}" => "Départ {} · {}",
@@ -1189,6 +1201,8 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Space Clips…" => "Espacer les clips…",
         "Spanish" => "Espagnol",
         "Simplified Chinese" => "Chinois simplifié",
+        "German" => "Allemand",
+        "Finnish" => "Finnois",
         "Speed Ramp" => "Speed Ramp",
         "Splice" => "Splice",
         "Split into Mono" => "Scinder en mono",
@@ -1223,6 +1237,7 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Surround pan: drag the puck · double-click: front centre · Alt-drag: divergence" => {
             "Pan surround : faites glisser le palet · double-clic : centre avant · Alt-glisser : divergence"
         }
+        "Suspend All Groups" => "Suspendre tous les groupes",
         "Sustain" => "Maintien",
         "Swing %" => "Swing %",
         "Sync Point" => "Point de synchro",
@@ -1251,8 +1266,8 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
             "Le disque est trop lent : cette prise a déjà perdu {lost} ms d'entrée."
         }
         "the file \"{name}\"" => "le fichier « {name} »",
-        "The mix runs in 512-sample blocks; the buffer size sets the device's own latency." => {
-            "Le mixage fonctionne par blocs de 512 échantillons ; la taille du tampon fixe la latence propre du périphérique."
+        "Mix blocks follow the device callback at the session sample rate, up to 512 samples. Larger callbacks are handled in multiple blocks." => {
+            "Les blocs de mixage suivent l'appel du périphérique à la fréquence d'échantillonnage de la session, jusqu'à 512 échantillons. Les appels plus grands sont traités en plusieurs blocs."
         }
         "Theme" => "Thème",
         "Thin" => "Alléger",
