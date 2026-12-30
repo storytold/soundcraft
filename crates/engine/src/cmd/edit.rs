@@ -2001,13 +2001,19 @@ mod tests {
         e.execute("edit.tool", &json!({"tool": "zoom"})).unwrap();
         e.execute("edit.zoom_complete", &json!({})).unwrap();
         assert_eq!(e.session().edit.tool, Tool::Zoom);
+        assert!(e.zoom_return_tool.is_some());
+        let saved = e.session().to_json().unwrap();
 
+        e.execute("edit.tool", &json!({"tool": "trim"})).unwrap();
+        e.execute("edit.tool", &json!({"tool": "zoom"})).unwrap();
         e.execute("edit.zoom_mode", &json!({"mode": "single"})).unwrap();
         assert!(e.execute("edit.zoom_mode", &json!({"mode": "other"})).is_err());
         assert_eq!(e.zoom_mode(), ZoomMode::Single);
-        assert!(e.zoom_return_tool.is_some());
-        // The mode is live Engine state, not part of the saved session: a saved and reopened session starts in Normal.
-        let reopened = Session::from_json(&e.session().to_json().unwrap()).unwrap();
+        assert_eq!(e.zoom_return_tool, Some(Tool::Trim));
+        let resaved = e.session().to_json().unwrap();
+        assert_eq!(resaved, saved);
+
+        let reopened = Session::from_json(&resaved).unwrap();
         e.replace_session(reopened);
         assert_eq!(e.session().edit.tool, Tool::Zoom);
         assert_eq!(e.zoom_mode(), ZoomMode::Normal);
