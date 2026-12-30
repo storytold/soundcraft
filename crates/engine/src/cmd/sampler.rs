@@ -83,7 +83,7 @@ pub(crate) fn attach(e: &mut Engine, t: TrackId, name: &str, bytes: &[u8], path:
     // The file's audio before resampling, which a track preset finds the same file by in a session
     // at another rate (`track_more::file_fingerprint`): kept now, so saving one needn't decode it again.
     let own = super::track_more::file_identity(&buf.channels, buf.sample_rate);
-    let buf = crate::io::at_rate(buf, e.session().sample_rate.hz(), MAX_SAMPLE_VALUES)
+    let buf = crate::io::at_rate(buf, e.session().sample_rate.hz(), e.src_quality(), MAX_SAMPLE_VALUES)
         .map_err(|r| EngineError::Io(format!("{name}: {}", r.message("too long for a sample (ten minutes of 192 kHz stereo at most)"))))?;
     let channels = buf.num_channels();
     let s = e.session_mut();
@@ -103,6 +103,10 @@ pub(crate) fn attach(e: &mut Engine, t: TrackId, name: &str, bytes: &[u8], path:
         for (k, v) in values {
             ins.params.insert(k, v);
         }
+    }
+    if !keep {
+        // What the plugin it replaced still has to say about its state isn't the Sampler's.
+        e.replace_plugin_state(t, soundcraft_mix::INSTRUMENT_SLOT);
     }
     super::track_more::remember_file_audio(e, src, own);
     Ok(json!({"track": t, "source": src, "name": stem, "frames": frames, "channels": channels, "sample_rate": rate}))
@@ -433,6 +437,35 @@ mod tests {
         let _ = std::fs::remove_dir_all(d);
     }
 
+    /// The preset's sample is found in a session that converted the file at any quality, not only
+    /// the one set now.
+    #[test]
+    fn a_preset_sample_is_found_at_any_conversion_quality() {
+        let d = dir("preset-quality");
+        let wav = d.join("tone.wav");
+        tone_wav(&wav, 440.0, 48_000, 0.5, 1);
+        let preset = d.join("seq.json").to_string_lossy().into_owned();
+        let mut a = Engine::default();
+        let t = instrument_track(&mut a);
+        a.execute("mix.sampler_load", &json!({"track": t.0, "path": wav.to_string_lossy()})).unwrap();
+        a.execute("track.save_preset", &json!({"path": preset, "track": t.0})).unwrap();
+        let mut missing = Vec::new();
+        for quality in ["better", "low", "medium", "good", "best"] {
+            let mut b = Engine::default();
+            b.session_mut().sample_rate = soundcraft_time::SampleRate::new(44_100).unwrap();
+            b.execute("setup.src_quality", &json!({"quality": quality})).unwrap();
+            b.execute("file.import_audio", &json!({"path": wav.to_string_lossy()})).unwrap();
+            b.execute("setup.src_quality", &json!({"quality": "better"})).unwrap();
+            let u = instrument_track(&mut b);
+            let r = b.execute("track.load_preset", &json!({"path": preset, "tracks": [u.0]})).unwrap();
+            if r.get("missing_samples").is_some() {
+                missing.push(quality);
+            }
+        }
+        assert_eq!(missing, Vec::<&str>::new(), "the imported file is the preset's sample");
+        let _ = std::fs::remove_dir_all(d);
+    }
+
     /// A sample loaded from bytes (dropped into the browser) keeps its file's identity as one
     /// loaded by path does, so a preset saved from it finds the same file at another rate.
     #[test]
@@ -591,7 +624,9 @@ mod tests {
         let mut e = Engine::default();
         let t = instrument_track(&mut e);
         let steps = e.undo_history().len();
+        let slot_generation = e.state_generation(t, soundcraft_mix::INSTRUMENT_SLOT);
         let r = crate::io::load_sampler_bytes(&mut e, t, "dropped.wav", &bytes).unwrap();
+        assert_ne!(e.state_generation(t, soundcraft_mix::INSTRUMENT_SLOT), slot_generation, "the slot is given another state");
         assert_eq!(r["name"], "dropped");
         assert_eq!(r["frames"], 24_000);
         assert_eq!(e.undo_label(), Some("Load Sampler Sample"));
@@ -599,6 +634,7 @@ mod tests {
         let src = e.session().sources.first().cloned().unwrap();
         assert!(src.unsaved, "written into Audio Files on the next save");
         assert!(e.undo());
+        assert_eq!(e.state_generation(t, soundcraft_mix::INSTRUMENT_SLOT), slot_generation, "Undo brings back the generation of its document");
         assert!(e.session().sources.is_empty());
         assert_eq!(e.session().track(t).unwrap().instrument.as_ref().map(|i| i.plugin.as_str()), Some("subtractive_synth"));
         assert!(crate::io::load_sampler_bytes(&mut e, t, "junk.wav", b"not audio").is_err());

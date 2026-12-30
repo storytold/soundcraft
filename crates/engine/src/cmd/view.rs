@@ -8,9 +8,9 @@ use soundcraft_time::{FeetFramesValue, GridScale, GridValue, MAX_POSITION, NoteV
 /// Returns commands that control saved view, counter, Grid, and Nudge state.
 pub fn specs() -> Vec<CommandSpec> {
     vec![
-        cmd!(view "view.zoom_in", "Zoom In", [], Some("Cmd+]"), "{width_px?: timeline width; the insertion point goes to its middle, unless a selection that starts left of the view ends there}", always, |e, p| zoom(e, 0.5, None, p)),
-        cmd!(view "view.zoom_out", "Zoom Out", [], Some("Cmd+["), "{width_px?: timeline width; the insertion point goes to its middle, unless a selection that starts left of the view ends there}", always, |e, p| zoom(e, 2.0, None, p)),
-        cmd!(view "view.zoom_by", "Zoom By", [], None, "{factor: >1 zooms in, x?: px into the timeline to hold (else as view.zoom_in, with width_px?)}", always, |e, p| {
+        cmd!(view "view.zoom_in", "Zoom In", [], Some("Cmd+]"), "{width_px?: timeline width; the playhead while playing, else the insertion point, goes to its middle, unless (when stopped) a selection that starts left of the view ends there}", always, |e, p| zoom(e, 0.5, None, p)),
+        cmd!(view "view.zoom_out", "Zoom Out", [], Some("Cmd+["), "{width_px?: timeline width; the playhead while playing, else the insertion point, goes to its middle, unless (when stopped) a selection that starts left of the view ends there}", always, |e, p| zoom(e, 2.0, None, p)),
+        cmd!(view "view.zoom_by", "Zoom By", [], None, "{factor: >1 zooms in, x?: px into the timeline to hold (else as view.zoom_in, with width_px?: the playhead while playing, else the insertion point, goes to the middle)}", always, |e, p| {
             let f = p.get("factor").and_then(Value::as_f64).filter(|f| *f > 0.0).ok_or_else(|| bad("view.zoom_by", "factor must be a positive number"))?;
             zoom(e, 1.0 / f, p.get("x").and_then(Value::as_f64), p)
         }),
@@ -59,7 +59,7 @@ pub fn specs() -> Vec<CommandSpec> {
         cmd!(view "view.waveform_zoom", "Waveform Zoom", [], Some("Cmd+Alt+[ / ]"), "{factor?: 2 | value}", always, |e, p| {
             let z = e.zoom_mut();
             let w = if let Some(v) = p.get("value").and_then(Value::as_f64) { v as f32 } else { z.waveform_zoom * f32_or(p, "factor", 2.0) };
-            z.waveform_zoom = if w.is_finite() { w.clamp(0.25, 64.0) } else { 1.0 };
+            z.waveform_zoom = if w.is_finite() { w.clamp(MIN_WAVEFORM_ZOOM, MAX_WAVEFORM_ZOOM) } else { 1.0 };
             Ok(json!({"waveform_zoom": z.waveform_zoom}))
         }),
         cmd!(noundo "view.ruler", "Rulers", ["View", "Rulers"], None, "{ruler: bars_beats|min_secs|timecode|feet_frames|samples|tempo|meter|markers|key|chords, visible?: bool}", always, ruler),
@@ -140,13 +140,16 @@ pub fn specs() -> Vec<CommandSpec> {
     ]
 }
 
-const MIN_SPP: f64 = 0.25;
-const MAX_SPP: f64 = 1_000_000.0;
+pub(crate) const MIN_SPP: f64 = 0.25;
+pub(crate) const MAX_SPP: f64 = 1_000_000.0;
+pub(crate) const MIN_WAVEFORM_ZOOM: f32 = 0.25;
+pub(crate) const MAX_WAVEFORM_ZOOM: f32 = 64.0;
 /// Pixel column the edit cursor is brought to when zooming and the caller gives no `width_px` (half a 1000 px timeline).
 const CURSOR_PX: f64 = 500.0;
 
 fn zoom(e: &mut Engine, f: f64, x: Option<f64>, p: &Value) -> Result<Value> {
     let selection = e.session().edit.selection;
+    let playing_pos = if e.transport.playing { Some(e.transport.position) } else { None };
     let middle = p.get("width_px").and_then(Value::as_f64).filter(|w| w.is_finite() && *w > 0.0).map_or(CURSOR_PX, |w| w / 2.0);
     let z = e.zoom_mut();
     let (old, scroll) = (z.samples_per_px, z.scroll as f64);
@@ -154,13 +157,13 @@ fn zoom(e: &mut Engine, f: f64, x: Option<f64>, p: &Value) -> Result<Value> {
     if let Some(x) = x {
         z.scroll = soundcraft_time::to_samples(scroll + x * (old - new)).clamp(0, MAX_POSITION);
     } else {
-        // Without a pointer the edit cursor is the zoom centre, on screen or off: it goes to the middle of the timeline.
+        // Without a pointer the active playhead or edit cursor is the zoom centre, on screen or off: it goes to the middle of the timeline.
         // The end of a selection that starts left of the view stays there when Right Arrow has brought it to the
         // middle (within a sample: scroll is in whole ones). An end left of the view's start is never "in" the view,
         // however narrow the timeline.
         let to_end = selection.end.saturating_sub(z.scroll);
         let end_is_centred = selection.start < z.scroll && to_end > 0 && to_end.abs_diff(soundcraft_time::to_samples(middle * old)) <= 1;
-        let centre = if end_is_centred { selection.end } else { selection.start };
+        let centre = playing_pos.unwrap_or(if end_is_centred { selection.end } else { selection.start });
         z.scroll = soundcraft_time::to_samples(centre as f64 - middle * new).clamp(0, MAX_POSITION);
     }
     z.samples_per_px = new;
@@ -312,6 +315,44 @@ mod tests {
         assert_eq!(view(&e), (50.0, 78_000 - 300 * 50));
         e.execute("view.zoom_by", &json!({"factor": 0.5, "x": 300.0})).unwrap();
         assert_eq!(view(&e), (100.0, 48_000));
+    }
+
+    #[test]
+    fn zoom_by_with_width_centres_the_insertion_or_playing_playhead() {
+        let mut e = Engine::default();
+        e.execute("view.zoom_set", &json!({"samples_per_px": 100.0})).unwrap();
+        e.execute("edit.select", &json!({"start": 480_000, "end": 480_000})).unwrap();
+        e.execute("view.zoom_by", &json!({"factor": 2.0, "width_px": 1000.0})).unwrap();
+        let (spp, scroll) = view(&e);
+        assert_eq!(spp, 50.0);
+        assert!(((480_000.0 - scroll as f64) / spp - 500.0).abs() < 1.0);
+        e.execute("view.zoom_by", &json!({"factor": 0.5, "width_px": 1000.0})).unwrap();
+        let (spp, scroll) = view(&e);
+        assert_eq!(spp, 100.0);
+        assert!(((480_000.0 - scroll as f64) / spp - 500.0).abs() < 1.0);
+        e.transport.playing = true;
+        e.transport.position = 960_000;
+        e.execute("view.zoom_by", &json!({"factor": 2.0, "width_px": 1000.0})).unwrap();
+        let (spp, scroll) = view(&e);
+        assert!(((960_000.0 - scroll as f64) / spp - 500.0).abs() < 1.0);
+        e.transport.playing = false;
+        e.execute("edit.select", &json!({"start": 100, "end": 100})).unwrap();
+        e.execute("view.zoom_by", &json!({"factor": 0.5, "width_px": 1000.0})).unwrap();
+        assert_eq!(view(&e).1, 0);
+    }
+
+    #[test]
+    fn zoom_in_and_out_centre_the_playing_playhead_not_the_insertion_point() {
+        for id in ["view.zoom_in", "view.zoom_out"] {
+            let mut e = Engine::default();
+            e.execute("view.zoom_set", &json!({"samples_per_px": 100.0})).unwrap();
+            e.execute("edit.select", &json!({"start": 480_000, "end": 480_000})).unwrap();
+            e.transport.playing = true;
+            e.transport.position = 960_000;
+            e.execute(id, &json!({"width_px": 1000.0})).unwrap();
+            let (spp, scroll) = view(&e);
+            assert!(((960_000.0 - scroll as f64) / spp - 500.0).abs() < 1.0, "{id}: playhead not in the middle");
+        }
     }
 
     #[test]
