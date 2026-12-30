@@ -32,6 +32,8 @@ craft-docpath.workspace = true
 blake3 = "1"
 # Compares file names as macOS does, in either Unicode form.
 icu_normalizer = "2"
+# Plugin thumbnails: read, scale and write the PNGs kept in the settings folder.
+image.workspace = true
 
 # Media Folders (`io::managed`) need a file system.
 [target.'cfg(any(unix, windows))'.dependencies]
