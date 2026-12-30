@@ -89,3 +89,37 @@ fn a_tail_cut_short_does_not_come_back_later() {
         }
     }
 }
+
+#[test]
+fn a_clip_compared_without_its_effects_comes_back_as_loud_as_it_was() {
+    // Bypass the effects of a clip, or mute it, while it plays and undo that 40 blocks later: its compressor goes on
+    // with the gain it held, as after an insert's bypass, and not wide open.
+    type Edit = fn(&mut Session, bool);
+    let edits: [(&str, Edit); 2] = [
+        ("mute", |s, on| s.tracks[0].playlist_mut().unwrap().clips[0].muted = on),
+        ("bypass", |s, on| {
+            let id = s.tracks[0].clips()[0].id.0;
+            s.edit.set_flag(&format!("clip_fx.bypass.{id}"), on);
+        }),
+    ];
+    for (name, edit) in edits {
+        let (mut s, _) = session(&[("comp.threshold", -40.0), ("comp.ratio", 20.0), ("comp.makeup", 20.0)]);
+        let mut mixer = MixEngine::new(48_000.0, 64);
+        let mut out = vec![vec![0.0; 64]; 2];
+        let (off, on) = (250, 290);
+        let (mut before, mut after) = (0.0f32, 0.0f32);
+        for block in 0..END / 64 {
+            if block == off || block == on {
+                edit(&mut s, block == off);
+            }
+            mixer.render(&s, (block * 64) as i64, 64, &mut out);
+            let peak = out[0].iter().fold(0.0f32, |a, x| a.max(x.abs()));
+            if (off - 20..off).contains(&block) {
+                before = before.max(peak);
+            } else if block >= on {
+                after = after.max(peak);
+            }
+        }
+        assert!(before > 0.01 && after < before * 1.1, "{name}: {after} after, {before} before");
+    }
+}

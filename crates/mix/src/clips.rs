@@ -294,7 +294,12 @@ impl ClipFx {
     /// out of reach of the block). Otherwise it would come out whenever the clip is back.
     pub(crate) fn end_block(&mut self) {
         if !std::mem::take(&mut self.ran_in_block) && self.ringing > 0 {
-            self.reset();
+            (self.ringing, self.quiet) = (0, 0);
+            (self.fed, self.place) = (None, None);
+            // As after an insert's bypass: the compressor keeps its gain, so it doesn't come back wide open in a clip.
+            for p in self.eq.iter_mut().chain(self.comp.iter_mut()) {
+                p.resume();
+            }
         }
     }
     /// [`ClipFx::render`] in playback, where the effects ring on after the clip (`in_clip` is false for a block
