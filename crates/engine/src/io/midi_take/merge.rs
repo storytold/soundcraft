@@ -4,7 +4,8 @@
 //! overwritten and the existing clip boundaries stay, while new clips are made only for the gaps
 //! between them. MIDI Merge Release mode decides how recorded controllers are written.
 
-use super::{Clip, MergeRelease, Range, Samples, Session, TrackId};
+use super::{MergeRelease, Range, Samples, Session, TrackId, place_recorded_midi, quantize_notes, sequence_empty};
+use soundcraft_midi::ops::QuantizeOptions;
 use soundcraft_midi::{CtrlEvent, CtrlKind, Note, Sequence};
 use soundcraft_model::{ClipContent, ClipId};
 use std::collections::HashMap;
@@ -33,6 +34,40 @@ impl Latch {
     pub(super) fn new(release: MergeRelease) -> Self {
         Self { release, last: HashMap::new() }
     }
+
+    /// Add values carried from earlier rounds and find the ticks the new values write over.
+    fn covered_ticks(&mut self, ctrls: &mut Vec<CtrlEvent>, base: i64, stop: i64) -> HashMap<(u8, u8, u8), (i64, i64)> {
+        // Latch: a controller latched in an earlier round goes on with its last value from the start
+        // of this one, up to its first new value.
+        if self.release == MergeRelease::Latch {
+            for (key, last) in &self.last {
+                let first = ctrls.iter().filter(|c| controller(c) == Some(*key)).map(|c| c.tick).min();
+                if first != Some(base) {
+                    ctrls.push(CtrlEvent { tick: base, ..*last });
+                }
+            }
+            ctrls.sort_by_key(|c| c.tick);
+        }
+        // The span of each controller that the existing events give way to.
+        let mut spans: HashMap<(u8, u8, u8), (i64, i64)> = HashMap::new();
+        for c in ctrls.iter() {
+            if let Some(key) = controller(c) {
+                let e = spans.entry(key).or_insert((c.tick, c.tick));
+                e.0 = e.0.min(c.tick);
+                e.1 = e.1.max(c.tick);
+            }
+        }
+        for (key, span) in &mut spans {
+            if self.release == MergeRelease::Latch {
+                // To the stop: the end tick itself is outside the pass.
+                span.1 = stop.max(span.1.saturating_add(1)).saturating_sub(1);
+                if let Some(last) = ctrls.iter().rev().find(|c| controller(c) == Some(*key)) {
+                    self.last.insert(*key, *last);
+                }
+            }
+        }
+        spans
+    }
 }
 
 /// A clip on the track that the pass merges into.
@@ -49,7 +84,8 @@ struct Host {
 
 /// Merge `seq` (in ticks from the start of `range`) into the MIDI clips of `track`'s playlist that
 /// the range covers, and fill the parts of the range that no such clip covers with new clips
-/// (named `name`) that hold what was played there. `until` is where the pass stopped, for Latch.
+/// (named `name`) that hold what was played there. `until` ends the round for Latch and Input
+/// Quantize. `punched_in` sets the earliest quantized start in the first round of a punch-in.
 /// Returns the clips made and the clips merged into.
 ///
 /// - Each note goes into the clip its start is in (the later-starting clip where they overlap: the
@@ -71,8 +107,8 @@ pub(super) fn merge_take(
     track: TrackId,
     name: &str,
     range: Range,
-    until: Samples,
-    seq: &Sequence,
+    (until, punched_in): (Samples, Option<Samples>),
+    (seq, quantize): (&Sequence, Option<&QuantizeOptions>),
     latch: &mut Latch,
 ) -> (Vec<ClipId>, Vec<ClipId>) {
     let sr = s.sample_rate;
@@ -84,37 +120,9 @@ pub(super) fn merge_take(
     let range_to = ticks(range.end).max(base.saturating_add(1));
     let stop = ticks(until.clamp(range.start, range.end));
     // What was played, on the timeline's ticks.
-    let mut notes: Vec<Note> = seq.notes.iter().map(|n| Note { start: n.start.saturating_add(base), ..*n }).collect();
+
     let mut ctrls: Vec<CtrlEvent> = seq.ctrls.iter().map(|c| CtrlEvent { tick: c.tick.saturating_add(base), ..*c }).collect();
-    // Latch: a controller latched in an earlier round goes on with its last value from the start
-    // of this one, up to its first new value.
-    if latch.release == MergeRelease::Latch {
-        for (key, last) in &latch.last {
-            let first = ctrls.iter().filter(|c| controller(c) == Some(*key)).map(|c| c.tick).min();
-            if first != Some(base) {
-                ctrls.push(CtrlEvent { tick: base, ..*last });
-            }
-        }
-        ctrls.sort_by_key(|c| c.tick);
-    }
-    // The span of each controller that the existing events give way to.
-    let mut spans: HashMap<(u8, u8, u8), (i64, i64)> = HashMap::new();
-    for c in &ctrls {
-        if let Some(key) = controller(c) {
-            let e = spans.entry(key).or_insert((c.tick, c.tick));
-            e.0 = e.0.min(c.tick);
-            e.1 = e.1.max(c.tick);
-        }
-    }
-    for (key, span) in &mut spans {
-        if latch.release == MergeRelease::Latch {
-            // To the stop: the end tick itself is outside the pass.
-            span.1 = stop.max(span.1.saturating_add(1)).saturating_sub(1);
-            if let Some(last) = ctrls.iter().rev().find(|c| controller(c) == Some(*key)) {
-                latch.last.insert(*key, *last);
-            }
-        }
-    }
+    let spans = latch.covered_ticks(&mut ctrls, base, stop);
     let hosts: Vec<Host> = s
         .track(track)
         .map(|t| {
@@ -130,51 +138,6 @@ pub(super) fn merge_take(
                 .collect()
         })
         .unwrap_or_default();
-    // The clips merged into: those that received something and those whose own notes or
-    // controllers gave way to it.
-    let mut merged: Vec<ClipId> = Vec::new();
-    // Existing notes of the same key give way to the new ones, in every clip merged into.
-    for h in &hosts {
-        let Some(hs) = host_sequence(s, h.id) else { continue };
-        let mut gave_way = false;
-        let mut kept = Vec::with_capacity(hs.notes.len());
-        for mut x in hs.notes.drain(..) {
-            x.start = x.start.saturating_add(h.from);
-            let mut keep = true;
-            for n in &mut notes {
-                if n.channel != x.channel || n.pitch != x.pitch || n.start >= x.end() || n.end() <= x.start {
-                    continue;
-                }
-                if x.start == n.start {
-                    // Two that start together are one: the longer stays, as when a sequence's
-                    // duplicates are removed.
-                    if x.length > n.length {
-                        n.length = x.length;
-                    }
-                    keep = false;
-                    gave_way = true;
-                } else if x.start < n.start {
-                    x.length = n.start - x.start;
-                    gave_way = true;
-                } else {
-                    n.length = x.start - n.start;
-                }
-            }
-            if keep {
-                x.start = x.start.saturating_sub(h.from);
-                kept.push(x);
-            }
-        }
-        hs.notes = kept;
-        let ctrls_before = hs.ctrls.len();
-        hs.ctrls.retain(|c| {
-            let at = c.tick.saturating_add(h.from);
-            !controller(c).and_then(|key| spans.get(&key)).is_some_and(|&(a, b)| at >= a && at <= b)
-        });
-        if gave_way || hs.ctrls.len() != ctrls_before {
-            note_merged(&mut merged, h.id);
-        }
-    }
     // The parts of the range no clip merged into covers, and their ticks: what is not merged
     // goes into new clips there.
     let gap_ticks: Vec<(Range, i64, i64)> = gaps(range, hosts.iter().map(|h| h.span))
@@ -191,50 +154,163 @@ pub(super) fn merge_take(
             .max_by_key(|h| (h.from, h.span.start))
             .map(|h| h.id)
     };
+    let destination = |tick| match host_of(tick, true) {
+        Some(id) => Ok(id),
+        None => Err(gap_ticks.iter().position(|&(_, from, to)| tick >= from && tick < to)),
+    };
+    let mut notes = seq.notes.clone();
+    if let Some(opts) = quantize {
+        // A note stays in its destination so Restore Performance can put it back in the same clip.
+        quantize_notes(s, Range::new(range.start, until), opts, &seq.notes, &mut notes, |played, shown| {
+            let shown = shown.saturating_add(base);
+            punched_in.is_none_or(|at| tempo.tick_to_samples(shown, sr) >= at) && destination(played.saturating_add(base)) == destination(shown)
+        });
+    }
+    let moved = notes != seq.notes;
+    notes.iter_mut().for_each(|n| n.start = n.start.saturating_add(base));
+    let mut played: Vec<Note> = if moved || hosts.iter().any(|h| s.midi_originals.contains_key(&h.id.0)) {
+        seq.notes.iter().map(|n| Note { start: n.start.saturating_add(base), ..*n }).collect()
+    } else {
+        Vec::new()
+    };
+    // Existing performances get the same recording edit at the positions the notes were played.
+    let mut performances = HashMap::new();
+    let mut merged = Vec::new();
+    for h in &hosts {
+        let saved = s.midi_originals.get(&h.id.0).cloned();
+        let Some(hs) = host_sequence(s, h.id) else { continue };
+        if let Some(mut original) = saved.or_else(|| moved.then(|| hs.clone())) {
+            give_way(&mut original, h.from, &mut played, &spans);
+            performances.insert(h.id, original);
+        }
+        if give_way(hs, h.from, &mut notes, &spans) {
+            note_merged(&mut merged, h.id);
+        }
+    }
+    let host_at = |tick, note| host_of(tick, note).and_then(|id| hosts.iter().find(|h| h.id == id));
     let mut loose = Sequence::default();
-    for n in notes {
-        match host_of(n.start, true) {
-            Some(id) => {
-                if let Some((hs, from)) = host_sequence(s, id).zip(hosts.iter().find(|h| h.id == id).map(|h| h.from)) {
-                    hs.notes.push(Note { start: n.start - from, ..n });
-                    note_merged(&mut merged, id);
+    let mut loose_played = Vec::new();
+    for (i, n) in notes.into_iter().enumerate() {
+        let original = played.get(i).copied().unwrap_or(n);
+        if let Some(h) = host_at(n.start, true) {
+            if let Some(hs) = host_sequence(s, h.id) {
+                hs.notes.push(Note { start: n.start - h.from, ..n });
+                if let Some(seq) = performances.get_mut(&h.id) {
+                    seq.notes.push(Note { start: original.start - h.from, ..original });
                 }
+                note_merged(&mut merged, h.id);
             }
-            None => loose.notes.push(n),
+        } else {
+            loose.notes.push(n);
+            if !played.is_empty() {
+                loose_played.push(original);
+            }
         }
     }
     for c in ctrls {
-        match host_of(c.tick, false) {
-            Some(id) => {
-                if let Some((hs, from)) = host_sequence(s, id).zip(hosts.iter().find(|h| h.id == id).map(|h| h.from)) {
-                    hs.ctrls.push(CtrlEvent { tick: c.tick - from, ..c });
-                    note_merged(&mut merged, id);
+        if let Some(h) = host_at(c.tick, false) {
+            if let Some(hs) = host_sequence(s, h.id) {
+                let c = CtrlEvent { tick: c.tick - h.from, ..c };
+                hs.ctrls.push(c);
+                if let Some(seq) = performances.get_mut(&h.id) {
+                    seq.ctrls.push(c);
+                }
+                note_merged(&mut merged, h.id);
+            }
+        } else {
+            loose.ctrls.push(c);
+        }
+    }
+    for packet in &seq.sysex {
+        let mut packet = packet.clone();
+        packet.tick = packet.tick.saturating_add(base);
+        if let Some(h) = host_at(packet.tick, false) {
+            if let Some(hs) = host_sequence(s, h.id) {
+                packet.tick -= h.from;
+                if let Some(seq) = performances.get_mut(&h.id) {
+                    seq.sysex.push(packet.clone());
+                }
+                hs.sysex.push(packet);
+                note_merged(&mut merged, h.id);
+            }
+        } else {
+            loose.sysex.push(packet);
+        }
+    }
+    for &id in &merged {
+        if let Some(hs) = host_sequence(s, id) {
+            hs.sort();
+            if let Some(mut original) = performances.remove(&id) {
+                original.sort();
+                if original != *hs || s.midi_originals.contains_key(&id.0) {
+                    s.midi_originals.insert(id.0, original);
                 }
             }
-            None => loose.ctrls.push(c),
         }
     }
-    for h in &hosts {
-        if let Some(hs) = host_sequence(s, h.id) {
-            hs.sort();
-        }
-    }
-    // The rest goes into new clips over the gaps.
+    (place_gaps(s, track, name, &gap_ticks, &loose, &loose_played), merged)
+}
+
+/// The recorded events outside the existing MIDI clips go into new clips over the gaps.
+fn place_gaps(s: &mut Session, track: TrackId, name: &str, gaps: &[(Range, i64, i64)], loose: &Sequence, played: &[Note]) -> Vec<ClipId> {
     let mut made = Vec::new();
-    for &(gap, from, to) in &gap_ticks {
+    for &(gap, from, to) in gaps {
         let inside = |t: i64| t >= from && t < to;
-        let mut piece = Sequence::default();
-        piece.notes.extend(loose.notes.iter().filter(|n| inside(n.start)).map(|n| Note { start: n.start - from, ..*n }));
+        let notes_in =
+            |notes: &[Note]| -> Vec<Note> { notes.iter().filter(|n| inside(n.start)).map(|n| Note { start: n.start - from, ..*n }).collect() };
+        let mut piece = Sequence { notes: notes_in(&loose.notes), ..Sequence::default() };
         piece.ctrls.extend(loose.ctrls.iter().filter(|c| inside(c.tick)).map(|c| CtrlEvent { tick: c.tick - from, ..*c }));
-        if piece.notes.is_empty() && piece.ctrls.is_empty() {
+        piece.sysex.extend(loose.sysex.iter().filter(|p| inside(p.tick)).cloned().map(|mut p| {
+            p.tick -= from;
+            p
+        }));
+        if sequence_empty(&piece) {
             continue;
         }
+        let notes = notes_in(played);
+        let original = (!played.is_empty() && notes != piece.notes).then(|| {
+            let mut original = piece.clone();
+            original.notes = notes;
+            original.sort();
+            original
+        });
         piece.sort();
-        let cid = s.new_clip_id();
-        crate::edit::place_clip(s, track, Clip::midi(cid, name, gap.start, gap.len(), piece));
-        made.push(cid);
+        made.push(place_recorded_midi(s, track, name, gap, piece, original));
     }
-    (made, merged)
+    made
+}
+
+/// Existing notes and continuous controllers give way to the new events in this pass.
+fn give_way(hs: &mut Sequence, from: i64, notes: &mut [Note], spans: &HashMap<(u8, u8, u8), (i64, i64)>) -> bool {
+    let mut gave_way = false;
+    hs.notes.retain_mut(|x| {
+        x.start = x.start.saturating_add(from);
+        let mut keep = true;
+        for n in &mut *notes {
+            if n.channel != x.channel || n.pitch != x.pitch || n.start >= x.end() || n.end() <= x.start {
+                continue;
+            }
+            if x.start == n.start {
+                // Two that start together are one: the longer stays.
+                n.length = n.length.max(x.length);
+                keep = false;
+                gave_way = true;
+            } else if x.start < n.start {
+                x.length = n.start - x.start;
+                gave_way = true;
+            } else {
+                n.length = x.start - n.start;
+            }
+        }
+        x.start = x.start.saturating_sub(from);
+        keep
+    });
+    let ctrls_before = hs.ctrls.len();
+    hs.ctrls.retain(|c| {
+        let at = c.tick.saturating_add(from);
+        !controller(c).and_then(|key| spans.get(&key)).is_some_and(|&(a, b)| at >= a && at <= b)
+    });
+    gave_way || hs.ctrls.len() != ctrls_before
 }
 
 fn note_merged(merged: &mut Vec<ClipId>, id: ClipId) {

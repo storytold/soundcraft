@@ -28,6 +28,9 @@ pub(crate) struct LaunchArgs {
     /// Don't open an audio device
     #[arg(long)]
     pub(crate) no_audio: bool,
+    /// Don't look for an update at the start, nor say what the last one came to
+    #[arg(long)]
+    pub(crate) no_update_check: bool,
     #[command(flatten)]
     control: ControlServerArgs,
     /// The port the control server starts on, from `control` ([`control_port`]).
@@ -128,13 +131,13 @@ mod tests {
 
     #[test]
     fn flags_and_files_are_parsed() {
-        let a = parse_args(&["--demo", "--no-audio", "--control", "50494", "a.scraft", "b.wav"]).unwrap();
-        assert!(a.demo && a.no_audio);
+        let a = parse_args(&["--demo", "--no-audio", "--no-update-check", "--control", "50494", "a.scraft", "b.wav"]).unwrap();
+        assert!(a.demo && a.no_audio && a.no_update_check);
         assert_eq!(a.control_port, Some(50494));
         assert_eq!(a.files, [PathBuf::from("a.scraft"), PathBuf::from("b.wav")]);
         assert!(parse_args(&["--sample"]).unwrap().demo);
         let none = parse_args(&[]).unwrap();
-        assert!(!none.demo && !none.no_audio && none.control_port.is_none() && none.files.is_empty());
+        assert!(!none.demo && !none.no_audio && !none.no_update_check && none.control_port.is_none() && none.files.is_empty());
     }
 
     #[test]

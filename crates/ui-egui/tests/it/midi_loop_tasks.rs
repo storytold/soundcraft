@@ -11,7 +11,7 @@ use egui::{Event, Modifiers, PointerButton, pos2, vec2};
 use egui_kittest::Harness;
 use egui_kittest::kittest::{NodeT, Queryable};
 use serde_json::json;
-use soundcraft_engine::io::{MergeRelease, MidiPass, MidiRecordStyle, MidiTakeEvent, add_midi_recording_with, midi_record_inputs};
+use soundcraft_engine::io::{MergeRelease, MidiPass, MidiRecordStyle, MidiTakeData, MidiTakeEvent, add_midi_recording_with, midi_record_inputs};
 use soundcraft_time::Range;
 use soundcraft_ui_egui::{Services, SoundApp, menus};
 
@@ -136,12 +136,12 @@ fn loop_record_shows_on_both_record_buttons() {
         h.get_by_label(label).accesskit_node().description().is_some_and(|d| d.lines().any(|l| l == "Loop Record mode"))
     };
     // Normal mode shows nothing.
-    assert_eq!((mode(&h, "Record"), mode(&h, "transport.record")), (false, false));
+    assert_eq!((mode(&h, "Record (F12 or Cmd+Space)"), mode(&h, "transport.record")), (false, false));
     h.state_mut().run("options.loop_record", json!({"value": true})).unwrap();
     h.run_steps(2);
     // The toolbar's and the Transport window's Record buttons draw the loop symbol and name the mode.
-    assert_eq!((mode(&h, "Record"), mode(&h, "transport.record")), (true, true));
-    for button in ["Record", "transport.record"] {
+    assert_eq!((mode(&h, "Record (F12 or Cmd+Space)"), mode(&h, "transport.record")), (true, true));
+    for button in ["Record (F12 or Cmd+Space)", "transport.record"] {
         hover(&mut h, button);
         assert_eq!(h.query_all_by_label("Loop Record mode").count(), 1, "{button}'s tooltip names the mode");
         h.event(Event::PointerGone);
@@ -149,7 +149,7 @@ fn loop_record_shows_on_both_record_buttons() {
     }
     h.state_mut().run("options.loop_record", json!({"value": false})).unwrap();
     h.run_steps(2);
-    assert!(!mode(&h, "Record"));
+    assert!(!mode(&h, "Record (F12 or Cmd+Space)"));
 }
 
 const BAR: i64 = 96_000; // 120 bpm 4/4 at 48 kHz
@@ -175,7 +175,7 @@ fn after_loop_record() -> SoundApp {
     let style = MidiRecordStyle { loop_record: true, merge: vec![false], release: MergeRelease::default(), same_pass: false, punched_in: None };
     let inputs = midi_record_inputs(&app.engine);
     let pass = MidiPass::Loop { stopped: Some(BAR + BAR / 2), marked: true };
-    let take = add_midi_recording_with(&mut app.engine, range, pass, &events, &[], &inputs, &style);
+    let take = add_midi_recording_with(&mut app.engine, range, pass, (MidiTakeData { events: &events, sysex: &[] }, &[]), &[], &inputs, &style);
     assert_eq!(take.clips.len(), 3);
     app
 }
