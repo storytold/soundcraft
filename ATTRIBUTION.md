@@ -32,7 +32,7 @@ JetBrains Mono (The JetBrains Mono Project Authors, OFL-1.1, unmodified) in a bu
 `CRAFT_FONTS_DIR` set to a [`storytold/craft-fonts`](https://github.com/storytold/craft-fonts) checkout
 that has it; craft-fonts' `ATTRIBUTION.md` gives its source. Neither file is in this repository.
 
-The one font file here is for the web build, and for native builds with the `bundled-han` feature.
+Of the two font files here, one is for the web build, and for native builds with the `bundled-han` feature; the other is Noto Sans JP for Japanese.
 Behind these faces are the default fonts shipped inside the `egui` crate (Ubuntu-Light: Ubuntu Font
 Licence 1.0; Hack: MIT; Noto Emoji: OFL-1.1; emoji-icon-font: MIT) and, at runtime, the operating
 system's own UI fonts when available (never redistributed).
@@ -44,6 +44,12 @@ Noto Sans SC variable font, pinned at weight 400 and reduced with fontTools to t
 (the zh-Hans catalog, GB 2312 level-1 common characters, ASCII, Latin-1 letters and the UI's
 punctuation, arrows and triangles; about 1.1 MiB). It is SIL Open Font License 1.1 — see
 `assets/fonts/OFL.txt`. Native builds embed it only with the `bundled-han` feature.
+
+The Japanese interface needs kana, which neither egui's faces nor the Simplified Chinese subset
+carry, and Han glyphs with Japanese shapes. `assets/fonts/NotoSansJP-Regular.otf` (Noto Sans JP, the
+`Sans/SubsetOTF/JP` build from https://github.com/notofonts/noto-cjk, Google and Adobe, SIL Open
+Font License 1.1; about 4.5 MB) is therefore compiled into every build (`crates/ui-egui/src/fonts.rs`).
+See `assets/fonts/OFL-NotoSansJP.txt`.
 
 ## Bundled egui font icons
 
@@ -69,6 +75,8 @@ here. The subset uses default_fonts; the parent face uses monochrome_emoji_fonts
 | `docs/brand/artcraft-mark-black.png` | ArtCraft Team | ArtCraft brand assets | ArtCraft brand terms |
 | `assets/fonts/NotoSansSC-SoundCraftSubset.ttf` | Google LLC / Noto Project Authors | Noto Sans SC variable font, subset to the UI glyph set and pinned at weight 400 (generated with fontTools by `docs/i18n/tools/subset_web_font.py`) | SIL Open Font License 1.1 (`assets/fonts/OFL.txt`) |
 | `assets/fonts/OFL.txt` | Noto Project Authors / SIL | SIL Open Font License 1.1 text | OFL-1.1 |
+| `assets/fonts/NotoSansJP-Regular.otf` | The Noto Project Authors (Google, Adobe) | https://github.com/notofonts/noto-cjk (`Sans/SubsetOTF/JP`), unmodified | SIL Open Font License 1.1 (`assets/fonts/OFL-NotoSansJP.txt`) |
+| `assets/fonts/OFL-NotoSansJP.txt` | The Noto Project Authors | https://github.com/notofonts/noto-cjk (`Sans/LICENSE`) | OFL-1.1 (license text) |
 | `assets/app-icon/icon.svg` | SoundCraft contributors | original (hand-placed SVG paths; placeholder app icon) | MIT OR Apache-2.0 |
 | `assets/skins/` (all files) | SoundCraft contributors | original (knobs, faceplates, wear, lever, lamps and screws of the EQ 7-Band window's looks; 3D knobs and textures made by our own scripts, no photos) | MIT OR Apache-2.0 |
 | `packaging/macos/dmg/` (all files) | @XusBadia | original (macOS DMG window background and layout, from the app icon; see `packaging/macos/dmg/README.md`) | MIT OR Apache-2.0 |

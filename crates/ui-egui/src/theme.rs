@@ -1627,6 +1627,8 @@ mod tests {
         assert_eq!(app.ui.language, crate::localization::Language::SimplifiedChinese);
         assert_eq!(app.run("ui.language", json!({"language": "cs"})), Ok(json!({"language": "cs"})));
         assert_eq!(app.ui.language, crate::localization::Language::Czech);
+        assert_eq!(app.run("ui.language", json!({"language": "ja"})), Ok(json!({"language": "ja"})));
+        assert_eq!(app.ui.language, crate::localization::Language::Japanese);
     }
 
     #[test]
