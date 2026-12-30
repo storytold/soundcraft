@@ -35,6 +35,7 @@ mod nightly_session;
 #[cfg(any(windows, test))]
 mod overdue;
 mod process_identity;
+mod start_failure;
 mod switch;
 #[cfg(all(unix, not(target_os = "macos")))]
 mod x11_errors;
@@ -625,6 +626,8 @@ fn main() -> eframe::Result {
     }
     let config::Start { ui: prefs, notice: settings_notice, save } = load_prefs(&env).unwrap_or_default();
     env.keep_settings_file = !save;
+    // The start-up failure dialog speaks the user's language, even when the window never opens.
+    let language = prefs.language;
     #[cfg(any(unix, windows))]
     {
         engine.set_media_catalog(prefs.media_catalog.clone());
@@ -850,6 +853,13 @@ fn main() -> eframe::Result {
     plugin_activity::finish();
     control_server::remove_token();
     nightly_session::finish_once(&nightly_session, unclean_notice_shown.load(std::sync::atomic::Ordering::Relaxed));
+    // Say why instead of exiting silently (`start_failure`). The session has finished first: the
+    // process may be ended from outside while the dialog is up, and the next start should not
+    // then report this one as interrupted. The wait on the dialog is bounded, so a run with no
+    // desktop to show it on still returns the error.
+    if let Err(e) = &result {
+        start_failure::report(e, language);
+    }
     result
 }
 
