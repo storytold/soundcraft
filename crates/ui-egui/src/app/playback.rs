@@ -670,7 +670,10 @@ impl SoundApp {
         // The plan goes in first: a start refused on a lost output stops the pass, and
         // `finish_recording` then consumes the plan instead of it outliving the pass.
         self.plan_recording(takes, looped.map(|l| l.len()));
-        self.record_alignment_pending = self.recorder_on_output_clock();
+        // Only a pass that armed the input has stamps and a frame count of its own: in a MIDI-only
+        // or bus-only pass, the recorder still holds those of an earlier take.
+        let records_input = self.take_plan.as_ref().is_some_and(|p| p.takes.iter().any(|t| !t.bus));
+        self.record_alignment_pending = records_input && self.recorder_on_output_clock();
         self.start_cued(from, end, looped);
         // The start of the pass is no jump within it, for the punch range a Stop inside it ends.
         self.pass_moved = false;
@@ -1276,6 +1279,10 @@ impl SoundApp {
         let looped = if plan.pass.is_none() { play_loop } else { None };
         plan.placement_offset = self.placement_offset(plan.start, looped, record_offset);
         plan.record_offset = record_offset;
+        // Here, once per take: the offset itself is asked for on every frame.
+        if let Some(r) = self.recorder.as_ref().filter(|_| self.record_alignment_pending) {
+            r.log_placement_offset();
+        }
         self.record_alignment_pending = false;
         self.punch_tail_deadline = None;
         // A pass in a line that a locate ended keeps the record start to the press, inside the
@@ -4590,6 +4597,30 @@ mod tests {
         assert!(!all, "a dropped note is reported");
         assert_eq!(pushed, [Some(60)], "nothing is sent after the failed push, so nothing gets in after the release");
         assert_eq!(reqs, [TransportRequest::Stop], "the dropped auditions are gone, the other requests stay");
+    }
+
+    /// The recorder stays open between passes with the last take's stamps and frame count, so a
+    /// pass that doesn't record the input must neither be aligned by them nor wait on them.
+    #[test]
+    fn only_a_pass_that_records_the_input_is_aligned_and_waited_for() {
+        for (case, bus) in [("MIDI only", None), ("bus only", Some(true)), ("input", Some(false))] {
+            let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+            let rate = app.engine.session().sample_rate.hz();
+            let mut player = soundcraft_playback::Player::new(app.engine.session_arc());
+            player.device_rate = rate;
+            app.player = Some(player);
+            let mut recorder = Recorder::without_device(rate, 1);
+            recorder.share_output_clock_for_test();
+            app.recorder = Some(recorder);
+            // Places a take earlier, so a punch has input to wait for.
+            app.ui.record_offset = -480;
+            app.run("edit.select", json!({"start": 0, "end": 48_000})).unwrap();
+            let take = |bus| soundcraft_engine::io::Take { track: TrackId(1), path: std::path::PathBuf::from("take.wav"), channels: 1, bus };
+            app.begin_recording(bus.map(take).into_iter().collect(), None);
+            let input = bus == Some(false);
+            assert_eq!(app.record_alignment_pending, input, "{case}");
+            assert_eq!(app.waiting_for_punch_tail(0.0), input, "{case}");
+        }
     }
 
     #[test]

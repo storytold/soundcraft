@@ -1363,9 +1363,24 @@ impl Recorder {
         let clock = self.shared.clock.as_ref()?;
         let input = self.shared.first_block.read()?;
         let output = clock.first_play.read()?;
-        let offset = crate::record_clock::placement_offset(input, output, self.sample_rate)?;
-        log::debug!("ASIO take timing: rate={} input={input:?} output={output:?} correction={offset}", self.sample_rate);
-        Some(offset)
+        crate::record_clock::placement_offset(input, output, self.sample_rate)
+    }
+
+    /// Log what [`Recorder::placement_offset`] measured and from which callbacks, when it could.
+    pub fn log_placement_offset(&self) {
+        let Some(clock) = &self.shared.clock else { return };
+        if let (Some(input), Some(output), Some(offset)) = (self.shared.first_block.read(), clock.first_play.read(), self.placement_offset()) {
+            log::debug!("ASIO take timing: rate={} input={input:?} output={output:?} correction={offset}", self.sample_rate);
+        }
+    }
+
+    /// Give a [`Recorder::without_device`] an output callback clock, as one that shares the ASIO
+    /// output's driver has. For tests of which passes are aligned by it.
+    #[doc(hidden)]
+    pub fn share_output_clock_for_test(&mut self) {
+        if let Some(shared) = Arc::get_mut(&mut self.shared) {
+            shared.clock = Some(Arc::default());
+        }
     }
 
     /// Frames captured since the take was armed, counted only on a shared ASIO clock.

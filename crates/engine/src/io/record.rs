@@ -1279,8 +1279,9 @@ pub fn live_span(start: Samples, pass: Option<Samples>, punch: Option<Range>, le
 }
 
 /// [`live_span`] for a take placed with a measured `lead` (the take's first sample precedes `start` by
-/// that much, or follows it when negative; see [`Recording::placement_offset`]): just the pass under
-/// way when loop recording in passes of `pass` that start at `start`, within the `punch` range.
+/// that much, or follows it when negative): just the pass under way when loop recording in passes of
+/// `pass` that start at `start`, within the `punch` range. `lead` is [`Recording::placement_offset`],
+/// plus any pre-roll when `start` is a loop's start rather than the record start.
 /// Returns the timeline position of its first captured sample and the span it covers.
 pub fn live_span_placed(start: Samples, lead: Samples, pass: Option<Samples>, punch: Option<Range>, len: Samples) -> Option<(Samples, Range)> {
     let pass = pass.filter(|p| *p > 0);
