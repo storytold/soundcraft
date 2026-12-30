@@ -451,7 +451,7 @@ pub struct MixEngine {
     /// What a send with a moving level taps, with that level.
     send_buf: Vec<Vec<f32>>,
     /// The AFL/PFL listen bus ([`listen`]).
-    listen: listen::Listen,
+    listen: Box<listen::Listen>,
     /// The last block listened in AFL or PFL (rather than soloing in place).
     listened_before: bool,
     /// The engine was reset (a play or a locate): the next block takes the solos' targets at once.
@@ -635,7 +635,7 @@ impl MixEngine {
             start_values: true,
             work: Vec::new(),
             send_buf: vec![vec![0.0; max_block]; MAX_CHANNELS],
-            listen: listen::Listen::default(),
+            listen: Box::default(),
             listened_before: false,
             fresh: false,
         }
