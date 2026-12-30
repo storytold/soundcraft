@@ -566,3 +566,16 @@ fn the_wheel_zooms_around_the_pointer_and_moves_along_the_clip() {
     let (a, b) = turn(&mut app, vec2(-60.0, 0.0), Modifiers::NONE);
     assert!(b.left_tick > a.left_tick && b.x_zoom == a.x_zoom && b.scroll == a.scroll, "{a:?} -> {b:?}");
 }
+
+#[test]
+fn playback_follows_the_zoomed_roll() {
+    let (ctx, mut app, _) = editor();
+    app.run("ui.midi_zoom", json!({"x": 4.0})).unwrap();
+    app.engine.session_mut().edit.scrolling = "page".into();
+    app.engine.transport.playing = true;
+    app.engine.transport.position = 300_000;
+    let before = app.midi.view.left_tick;
+    let raw = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1600.0, 1000.0))), ..Default::default() };
+    ctx.run_ui(raw, |ui| app.ui(ui)).textures_delta.clear();
+    assert!(app.midi.view.left_tick > before, "the roll follows playback beyond its right edge");
+}
