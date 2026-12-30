@@ -1038,6 +1038,7 @@ impl SoundApp {
     fn end_record_pass(&mut self, midi_pass: Option<u64>, cut: bool, unasked: bool) {
         self.engine.transport.recording = false;
         self.stop_note.clear();
+        self.stopped_take = None;
         // A selection to play made during the pass (a drag in the track area, while linked) stays after Stop.
         if self.record_selection.take().is_some_and(|at_start| at_start != soundcraft_engine::playback_range(self.engine.session())) {
             self.selection_cued = true;

@@ -237,16 +237,23 @@ impl SoundApp {
 
     /// The status for an autosave that failed with `e`. While a take waits to be placed, its plan is
     /// what the autosave holds: the status says to fix it before quitting, as Stop did.
+    /// The disk that ended a take is often the autosave's too, so the failure can follow within a second: while the
+    /// status still says that recording stopped and where the take was kept, that stays in front of it.
     fn autosave_failure_status(&self, e: impl std::fmt::Display) -> String {
         let failed = crate::localized_format!("Autosave failed: {e}", e = e);
         // (while it still records, Stop places the take without the autosave)
-        if self.take_plan.is_none() || self.engine.transport.recording {
-            return failed;
+        let said = if self.take_plan.is_none() || self.engine.transport.recording {
+            failed
+        } else {
+            let fix = crate::localization::text(
+                "Its place in the session couldn't be autosaved: fix that before you quit SoundCraft, or the take can't be recovered.",
+            );
+            format!("{fix} {failed}")
+        };
+        match self.stopped_take.as_ref().filter(|stopped| self.ui.status.starts_with(stopped.as_str())) {
+            Some(stopped) => format!("{stopped} {said}"),
+            None => said,
         }
-        let fix = crate::localization::text(
-            "Its place in the session couldn't be autosaved: fix that before you quit SoundCraft, or the take can't be recovered.",
-        );
-        format!("{fix} {failed}")
     }
 
     /// Autosave now, if the app has an autosave folder.
@@ -619,6 +626,30 @@ mod tests {
         app.autosaver.as_ref().unwrap().flush().unwrap();
         assert!(app.latest_autosave().is_some());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A full disk ends a take, and the autosave on it fails right after: the status still says that recording stopped
+    /// and that the take is kept, with one failure behind it however often the autosave fails.
+    #[test]
+    fn a_failed_autosave_leaves_the_message_about_a_stopped_take() {
+        let dir = tempfile::tempdir().unwrap();
+        let blocked = dir.path().join("a file, not a folder");
+        std::fs::write(&blocked, b"x").unwrap();
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        app.autosave_dir = Some(blocked);
+        app.engine.transport.recording = true;
+        app.input_failed(crate::app::Trouble::Disk("The disk is full.".into()));
+        let stopped = app.ui.status.clone();
+        assert!(stopped.starts_with("Recording stopped"), "{stopped}");
+        for _ in 0..2 {
+            assert!(!app.write_autosave());
+            let status = &app.ui.status;
+            assert!(status.starts_with(&stopped) && status.matches("Autosave failed").count() == 1, "{status}");
+        }
+        // Once the user has gone on to something else, the failure is all there is to say.
+        app.ui.status = "Something else".into();
+        assert!(!app.write_autosave());
+        assert!(app.ui.status.starts_with("Autosave failed"), "{}", app.ui.status);
     }
 
     #[test]
