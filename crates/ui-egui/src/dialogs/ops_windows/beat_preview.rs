@@ -25,6 +25,7 @@ struct PreviewSource {
     session_serial: u64,
     revision: u64,
     capture: u32,
+    subdivision: String,
 }
 
 impl PreviewSource {
@@ -35,6 +36,7 @@ impl PreviewSource {
             session_serial: app.engine.session_serial(),
             revision: app.engine.revision,
             capture: app.ops.beat_capture_count,
+            subdivision: app.ops.beat_subdivision.clone(),
         }
     }
 }
@@ -138,7 +140,8 @@ impl BeatPreview {
 }
 
 pub(super) fn controls(ui: &mut egui::Ui, app: &mut SoundApp, range: Option<Bounds>) -> bool {
-    let sensitivity = ui.add(egui::Slider::new(&mut app.ops.beat_sensitivity, 0.0..=1.0).text(text("Sensitivity")));
+    let sensitivity = crate::widgets::add_slider(ui, egui::Slider::new(&mut app.ops.beat_sensitivity, 0.0..=1.0).text(text("Sensitivity")));
+    super::subdivision_menu(ui, &mut app.ops.beat_subdivision);
     crate::widgets::checkbox(ui, &mut app.ops.beat_separate, text("Separate clips at detected beats"));
     crate::widgets::checkbox(ui, &mut app.ops.beat_set_tempo, text("Set the session tempo from the beats"));
 
@@ -237,7 +240,11 @@ fn run_analysis(app: &mut SoundApp, source: &PreviewSource, value: f32) {
 }
 
 fn params(source: &PreviewSource, sensitivity: f32) -> Value {
-    json!({"start": source.bounds.0, "end": source.bounds.1, "tracks": source.tracks.iter().map(|track| track.0).collect::<Vec<_>>(), "sensitivity": sensitivity})
+    let mut params = json!({"start": source.bounds.0, "end": source.bounds.1, "tracks": source.tracks.iter().map(|track| track.0).collect::<Vec<_>>(), "sensitivity": sensitivity});
+    if !source.subdivision.is_empty() {
+        params["subdivision"] = json!(source.subdivision);
+    }
+    params
 }
 
 fn edit_points(ui: &mut egui::Ui, preview: &mut BeatPreview) {
@@ -304,7 +311,8 @@ mod tests {
 
     #[test]
     fn sensitivity_refresh_preserves_a_point_moved_to_a_removed_detection() {
-        let source = PreviewSource { bounds: (0, 12_000), tracks: vec![TrackId(1)], session_serial: 1, revision: 0, capture: 0 };
+        let source =
+            PreviewSource { bounds: (0, 12_000), tracks: vec![TrackId(1)], session_serial: 1, revision: 0, capture: 0, subdivision: String::new() };
         let mut preview = BeatPreview::new(source, 0.7);
         let (p, q, retained) = (2_000, 4_000, 6_000);
         preview.read(0.7, &json!({"beats": [p, q, retained], "count": 3}));

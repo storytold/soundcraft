@@ -48,6 +48,46 @@ fn h264_info_and_exact_frames() {
 }
 
 #[test]
+fn matroska_avc_pictures_seek_and_generate_thumbnails() {
+    let bytes = crate::synth::h264_mkv(0, Some(0)).unwrap();
+    let mut movie = Movie::open(bytes).unwrap();
+    assert!(movie.info().decodable && movie.info().has_audio);
+    assert_eq!(movie.info().frame_count, 3);
+    assert!((movie.info().duration - 0.12).abs() < 1e-9);
+    assert!((movie.info().frame_rate - 25.0).abs() < 1e-9);
+    for (time, index) in [(0.001, 0), (0.041, 1), (0.081, 2), (0.001, 0)] {
+        let frame = movie.frame_at(time).unwrap();
+        assert_eq!(frame.index, index);
+        assert_solid(&frame, expected_rgb(index), 1);
+    }
+    let thumb = movie.thumbnail_at(0.081, 24).unwrap();
+    assert_eq!((thumb.index, thumb.width, thumb.height), (2, 32, 24));
+    assert_solid(&thumb, expected_rgb(2), 1);
+    assert!(movie.frame_at(0.121).is_err());
+
+    let picture_only = Movie::open(crate::synth::h264_mkv(20_000_000, None).unwrap()).unwrap();
+    assert!(!picture_only.info().has_audio);
+    assert_eq!(picture_only.frame_index_at(0.019), None);
+    assert_eq!(picture_only.frame_index_at(0.021), Some(0));
+}
+
+#[test]
+fn matroska_rejects_field_capable_avc_at_open() {
+    // Both fixtures use ordinary AVC frame pictures. The second SPS also allows field coding,
+    // which the pinned 8-bit playback decoder rejects even without container interlace metadata.
+    let progressive = crate::synth::h264_mkv_with_frame_coding(0, Some(0), true).unwrap();
+    assert!(Movie::open(progressive).unwrap().info().decodable);
+    let field_capable = crate::synth::h264_mkv_with_frame_coding(0, Some(0), false).unwrap();
+    assert!(matches!(Movie::open(field_capable), Err(VideoError::Unsupported(why)) if why.contains("interlaced")));
+
+    // 8192×4320 exceeds the provider's default cap but fits Movie's configured decoder cap.
+    // Check the level 6.2 parameter set without allocating a picture.
+    let mut large = crate::synth::sps(512, 270, true);
+    large[3] = 62;
+    assert!(crate::movie::check_matroska_sps(&large).is_ok());
+}
+
+#[test]
 fn h264_random_seeks_decode_from_the_keyframe() {
     let mut m = Movie::open(h264_mp4(40, 20).unwrap()).unwrap();
     m.set_cache_frames(1);
@@ -197,12 +237,13 @@ fn prores_frame_size_is_checked_before_decoding() {
     assert!(matches!(m.frame(0), Err(VideoError::Decode(e)) if e.contains("56x48 frame in a 64x48 track")));
 }
 
-/// In-memory movie bytes, zero-padded up to `len` without storing the padding. Records the
-/// largest read asked of it and refuses reads over 32 MiB (the test movies are much smaller).
+/// In-memory movie bytes, zero-padded up to `len` without storing the padding. Counts
+/// reads, records their largest size, and refuses reads over 32 MiB.
 struct PaddedSource {
     bytes: Vec<u8>,
     len: u64,
     largest: AtomicUsize,
+    reads: AtomicUsize,
 }
 
 impl ByteSource for PaddedSource {
@@ -211,6 +252,7 @@ impl ByteSource for PaddedSource {
     }
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<()> {
         self.largest.fetch_max(buf.len(), Ordering::Relaxed);
+        self.reads.fetch_add(1, Ordering::Relaxed);
         if buf.len() > 32 << 20 {
             return Err(std::io::Error::other("read too large for the test source"));
         }
@@ -230,7 +272,7 @@ fn h264_sample_reads_are_capped() {
     // After the type: version and flags, the constant size (0: one size per sample), the count.
     let field = if bytes[at + 8..at + 12] == [0; 4] { at + 16 } else { at + 8 };
     bytes[field..field + 4].copy_from_slice(&(300u32 << 20).to_be_bytes());
-    let src = Arc::new(PaddedSource { bytes, len: 1 << 30, largest: AtomicUsize::new(0) });
+    let src = Arc::new(PaddedSource { bytes, len: 1 << 30, largest: AtomicUsize::new(0), reads: AtomicUsize::new(0) });
     let mut m = Movie::open_source(src.clone()).unwrap();
     let r = m.frame(0);
     assert!(matches!(&r, Err(VideoError::Decode(e)) if e.contains("sample larger than 256 MiB")), "{r:?}");
@@ -240,27 +282,33 @@ fn h264_sample_reads_are_capped() {
 
 #[test]
 fn one_frame_request_reads_a_bounded_amount_of_samples() {
-    // 65 frames whose `stsz` entries each claim 32 MiB: under the per-sample cap, but together
-    // past the 2 GiB one request may feed the decoder.
+    // Keep the 65-sample GOP, but scale the declared sample size and the per-request budget
+    // together: exactly 64 samples fit, and the 65th must be refused before it is read.
+    const SAMPLE_BYTES: u32 = 16 << 10;
     let mut bytes = h264_mp4(65, 65).unwrap();
     let at = bytes.windows(4).position(|w| w == b"stsz").unwrap();
     if bytes[at + 8..at + 12] == [0; 4] {
         // one size per sample
         for i in 0..65 {
             let field = at + 16 + 4 * i;
-            bytes[field..field + 4].copy_from_slice(&(32u32 << 20).to_be_bytes());
+            bytes[field..field + 4].copy_from_slice(&SAMPLE_BYTES.to_be_bytes());
         }
     } else {
         // the writer stored one size for all the (equally large) samples
-        bytes[at + 8..at + 12].copy_from_slice(&(32u32 << 20).to_be_bytes());
+        bytes[at + 8..at + 12].copy_from_slice(&SAMPLE_BYTES.to_be_bytes());
     }
-    let src = Arc::new(PaddedSource { bytes, len: 3 << 30, largest: AtomicUsize::new(0) });
-    let mut m = Movie::open_source(src).unwrap();
+    let src = Arc::new(PaddedSource { bytes, len: 3 << 30, largest: AtomicUsize::new(0), reads: AtomicUsize::new(0) });
+    let mut m = Movie::open_source(src.clone()).unwrap();
+    assert_eq!(m.max_request_bytes(), 2 << 30);
+    m.request_bytes_override = Some(64 * SAMPLE_BYTES as usize);
+    src.reads.store(0, Ordering::Relaxed); // Don't count reads made when opening the movie.
     let r = m.frame(64);
     assert!(matches!(&r, Err(VideoError::Decode(e)) if e.contains("needs more than 2048 MiB of samples")), "{r:?}");
+    assert_eq!(src.reads.swap(0, Ordering::Relaxed), 64, "the first request must stop before reading the refused sample");
     // the sample that was refused is not skipped: asking again fails the same way instead of decoding past it
     let again = m.frame(64);
     assert!(matches!(&again, Err(VideoError::Decode(e)) if e.contains("needs more than 2048 MiB of samples")), "{again:?}");
+    assert_eq!(src.reads.load(Ordering::Relaxed), 64, "the retry must start from the keyframe and stop before the refused sample");
 }
 
 /// A source that, once `failing` is set, cannot be read at all.
@@ -342,7 +390,7 @@ fn rng(seed: &mut u64) -> u64 {
 
 #[test]
 fn mutated_and_truncated_movies_never_panic() {
-    let sources = [h264_mp4(12, 4).unwrap(), prores_mov(3).unwrap(), mjpeg_mov(3).unwrap()];
+    let sources = [h264_mp4(12, 4).unwrap(), prores_mov(3).unwrap(), mjpeg_mov(3).unwrap(), crate::synth::h264_mkv(0, Some(0)).unwrap()];
     let mut seed = 0x5eed_u64;
     for src in &sources {
         for round in 0..150 {

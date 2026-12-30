@@ -42,6 +42,8 @@ mod ffi;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod isolated;
 #[cfg(not(target_arch = "wasm32"))]
+mod load_error;
+#[cfg(not(target_arch = "wasm32"))]
 mod plugin;
 #[cfg(not(target_arch = "wasm32"))]
 mod registry;
@@ -51,9 +53,14 @@ pub use plugin::ClapPlugin;
 
 use soundcraft_dsp::{Category, Plugin, PluginInfo};
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::Receiver;
 
 /// Prefix of every hosted-CLAP plugin id.
 pub const ID_PREFIX: &str = "clap:";
+
+/// The format's name in plugin activity notes.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) const FORMAT: &str = "CLAP";
 
 /// The CLAP plugin id inside a `clap:<id>` SoundCraft id (`None` for other ids or an empty id).
 pub fn parse_id(id: &str) -> Option<&str> {
@@ -87,6 +94,8 @@ pub enum ClapError {
     NotFound(String),
     #[error("cannot create CLAP plugin `{0}`: {1}")]
     Instantiate(String, String),
+    #[error("CLAP plugin `{0}` is still being tried in a separate process, before its first use")]
+    Trying(String),
     #[error("CLAP processing: {0}")]
     Process(String),
     #[error("CLAP plugins are not supported on this platform")]
@@ -95,7 +104,7 @@ pub enum ClapError {
 
 #[cfg(not(target_arch = "wasm32"))]
 mod api {
-    use super::{ClapDescriptor, ClapError, Path, PathBuf, Plugin, PluginInfo, ScanRead, ScanState, registry};
+    use super::{ClapDescriptor, ClapError, Path, PathBuf, Plugin, PluginInfo, Receiver, ScanRead, ScanState, registry};
 
     pub fn cached() -> Option<Vec<ClapDescriptor>> {
         registry::cached()
@@ -136,8 +145,29 @@ mod api {
     pub fn scan_in_background() -> ScanState {
         registry::scan_in_background()
     }
+    pub fn scan_reporting_in_background(all: bool) -> Option<Receiver<ScanRead>> {
+        registry::scan_reporting_in_background(all)
+    }
+    pub fn rescan_file_in_background(path: PathBuf) -> Option<Receiver<Result<usize, ClapError>>> {
+        registry::rescan_file_in_background(path)
+    }
+    pub fn scan_running() -> bool {
+        registry::scan_running()
+    }
+    pub fn scans_in_process() -> bool {
+        !crate::isolated::enabled()
+    }
+    pub fn scan_progress() -> Option<(usize, usize)> {
+        registry::scan_progress()
+    }
+    pub fn is_scanned() -> bool {
+        registry::is_scanned()
+    }
     pub fn add_search_dir(dir: &Path) -> usize {
         registry::add_search_dir(dir)
+    }
+    pub fn set_system_folders(on: bool) {
+        registry::set_system_folders(on);
     }
     pub fn scan_paths(dirs: &[PathBuf]) -> Vec<ClapDescriptor> {
         registry::scan_paths(dirs)
@@ -151,11 +181,33 @@ mod api {
     pub fn plugin_info(id: &str) -> Option<&'static PluginInfo> {
         registry::plugin_info(id)
     }
+    pub fn mono_to_stereo(id: &str) -> bool {
+        registry::mono_to_stereo(id)
+    }
+    pub fn failure_reason(id: &str) -> Option<String> {
+        registry::failure_reason(id)
+    }
+    pub fn trying(id: &str) -> bool {
+        crate::isolated::trying(id)
+    }
+    pub fn tries() -> (usize, u64) {
+        crate::isolated::tries()
+    }
+    pub fn set_waiting(on: bool) -> bool {
+        crate::isolated::set_waiting(on)
+    }
+    pub fn release_dropped() {
+        crate::ffi::release_dropped();
+    }
+    pub fn shutdown() {
+        crate::isolated::stop_helpers();
+        crate::ffi::release_dropped();
+    }
 }
 
 #[cfg(target_arch = "wasm32")]
 mod api {
-    use super::{ClapDescriptor, ClapError, Path, PathBuf, Plugin, PluginInfo, ScanRead, ScanState};
+    use super::{ClapDescriptor, ClapError, Path, PathBuf, Plugin, PluginInfo, Receiver, ScanRead, ScanState};
 
     pub fn cached() -> Option<Vec<ClapDescriptor>> {
         Some(Vec::new())
@@ -190,9 +242,28 @@ mod api {
     pub fn scan_in_background() -> ScanState {
         ScanState::Ready(Vec::new())
     }
+    pub fn scan_reporting_in_background(_all: bool) -> Option<Receiver<ScanRead>> {
+        None
+    }
+    pub fn rescan_file_in_background(_path: PathBuf) -> Option<Receiver<Result<usize, ClapError>>> {
+        None
+    }
+    pub fn scan_running() -> bool {
+        false
+    }
+    pub fn scans_in_process() -> bool {
+        false
+    }
+    pub fn scan_progress() -> Option<(usize, usize)> {
+        None
+    }
+    pub fn is_scanned() -> bool {
+        true
+    }
     pub fn add_search_dir(_dir: &Path) -> usize {
         0
     }
+    pub fn set_system_folders(_on: bool) {}
     pub fn scan_paths(_dirs: &[PathBuf]) -> Vec<ClapDescriptor> {
         Vec::new()
     }
@@ -205,6 +276,23 @@ mod api {
     pub fn plugin_info(_id: &str) -> Option<&'static PluginInfo> {
         None
     }
+    pub fn mono_to_stereo(_id: &str) -> bool {
+        false
+    }
+    pub fn failure_reason(_id: &str) -> Option<String> {
+        None
+    }
+    pub fn trying(_id: &str) -> bool {
+        false
+    }
+    pub fn tries() -> (usize, u64) {
+        (0, 0)
+    }
+    pub fn set_waiting(_on: bool) -> bool {
+        true
+    }
+    pub fn release_dropped() {}
+    pub fn shutdown() {}
 }
 
 /// Every plugin in the standard CLAP folders, `CLAP_PATH` and folders added with
@@ -294,10 +382,57 @@ pub fn scan_in_background() -> ScanState {
     api::scan_in_background()
 }
 
-/// Adds a folder to the search path and merges its plugins into the cache. Returns how many plugins the files read
-/// hold (a file that changed while its code is loaded isn't read again, and isn't counted).
+/// Starts [`scan_reporting`] on the background thread [`scan_in_background`] uses, so a list that exists already takes
+/// in the new and changed files (or, with `all`, every file again) without the caller waiting; the old list stays in use
+/// until then. The receiver gets what the scan read once its list is published, or hangs up if the scan ended without
+/// one; [`scan_progress`] says how far it got. `None`, with nothing started, where [`scans_in_process`].
+pub fn scan_reporting_in_background(all: bool) -> Option<Receiver<ScanRead>> {
+    api::scan_reporting_in_background(all)
+}
+
+/// Starts [`rescan_file`] on that same thread: the receiver gets its answer. `None`, with nothing started, where
+/// [`scans_in_process`].
+pub fn rescan_file_in_background(path: PathBuf) -> Option<Receiver<Result<usize, ClapError>>> {
+    api::rescan_file_in_background(path)
+}
+
+/// A scan is running, or started on the background thread and not finished. False again once
+/// the scan stored its list, and also when it ended without one, so a caller waiting for the
+/// list can stop waiting.
+pub fn scan_running() -> bool {
+    api::scan_running()
+}
+
+/// Scans load plugins in this process: [`isolated::enable`] was not called, so
+/// [`scan_in_background`] scans on the calling thread and returns only once every plugin has
+/// loaded. A UI should say so before it starts one, because its window stops drawing meanwhile.
+pub fn scans_in_process() -> bool {
+    api::scans_in_process()
+}
+
+/// How far a scan that is already running got, as `(done, total)`. `None` when none is running.
+/// Unlike [`scan_in_background`], this never starts a scan.
+pub fn scan_progress() -> Option<(usize, usize)> {
+    api::scan_progress()
+}
+
+/// Whether a scan has stored its list. Copies nothing and never starts a scan, unlike [`cached`].
+pub fn is_scanned() -> bool {
+    api::is_scanned()
+}
+
+/// Adds a folder to the search path and returns how many plugins the files read hold (a file that changed while its
+/// code is loaded isn't read again, and isn't counted). A cached scan takes the folder's plugins now; with none
+/// cached, every root is scanned now, this folder's files kept as just read.
 pub fn add_search_dir(dir: &Path) -> usize {
     api::add_search_dir(dir)
+}
+
+/// Whether scans read the machine's standard plugin folders (on by default). A test harness
+/// turns them off, so tests load only fixtures and the `..._PATH` folders, never the installed
+/// plugins; changing it forgets the cached scan.
+pub fn set_system_folders(on: bool) {
+    api::set_system_folders(on);
 }
 
 /// Scans the given folders without touching the cache.
@@ -332,6 +467,7 @@ pub fn create(id: &str) -> Option<Box<dyn Plugin>> {
     parse_id(id)?;
     match api::instantiate(id) {
         Ok(p) => Some(p),
+        Err(ClapError::Trying(_)) => None,
         Err(e) => {
             log::warn!("{e}");
             None
@@ -343,6 +479,70 @@ pub fn create(id: &str) -> Option<Box<dyn Plugin>> {
 /// read its parameters; the result is cached (and leaked, see the crate docs).
 pub fn plugin_info(id: &str) -> Option<&'static PluginInfo> {
     api::plugin_info(id)
+}
+
+/// Whether a `clap:<id>` plugin turns a mono input into a stereo output. Learned with its
+/// [`plugin_info`]; false for one that can't be loaded.
+pub fn mono_to_stereo(id: &str) -> bool {
+    api::mono_to_stereo(id)
+}
+
+/// Why [`plugin_info`] has nothing for `id`, a listed plugin that was tried and failed to start (or that crashed the
+/// helper process it was tried in). `None` when it wasn't tried or isn't known.
+pub fn failure_reason(id: &str) -> Option<String> {
+    api::failure_reason(id)
+}
+
+/// Whether plugin `id` is being tried in a separate process now, before its first use here.
+pub fn trying(id: &str) -> bool {
+    api::trying(id)
+}
+
+/// How many plugins are being tried now, and how many tries ended since the program started.
+pub fn tries() -> (usize, u64) {
+    api::tries()
+}
+
+/// Whether this thread waits for a plugin that is being tried (`true` until told otherwise); returns what it was. With
+/// `false`, [`plugin_info`] and [`create`] start the try and have nothing for that plugin until it ends.
+pub fn set_waiting(on: bool) -> bool {
+    api::set_waiting(on)
+}
+
+/// For the app's exit: stops the scan helper processes that are running and starts no more, so a
+/// plugin stuck while loading cannot outlive the app (the helpers' time limit runs only in the app
+/// that started them). The scans that were using them end with their files unread, which the
+/// next launch reads again. Call it once, when the app quits; there is no way back.
+pub fn shutdown() {
+    api::shutdown();
+}
+
+/// Lets go of the plugins that were dropped on another thread than the main thread that made them:
+/// CLAP wants that done there, so they wait for this. Call it on the main thread now and then (a
+/// no-op elsewhere); making a plugin there and [`shutdown`] do it too.
+pub fn release_dropped() {
+    api::release_dropped();
+}
+
+/// Whether this thread may ask a CLAP plugin to turn text into a value. The plugin's parser is
+/// main-thread only (`clap.params` `text_to_value`), so elsewhere the answer is always "no value".
+pub fn param_text_on_this_thread() -> bool {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        ffi::on_main_thread()
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        true
+    }
+}
+
+// Scans release the registry while walking folders and reading files. Keep other tests out of
+// the same registry until the scan and any restoration of its previous contents are complete.
+#[cfg(test)]
+fn registry_test_guard() -> std::sync::MutexGuard<'static, ()> {
+    static TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    TEST.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 #[cfg(test)]
@@ -390,6 +590,8 @@ mod tests {
 
     #[test]
     fn garbage_files_are_errors_not_crashes() {
+        // The unknown ids below are looked up by a scan: of the test folders only.
+        set_system_folders(false);
         let d = fresh_private_dir("soundcraft-clap-garbage");
         std::fs::create_dir_all(d.join("Bundle.clap/Contents/MacOS")).unwrap();
         std::fs::write(d.join("garbage.clap"), b"\x7fELF this is not a plugin \x00\x01\x02").unwrap();
@@ -399,6 +601,7 @@ mod tests {
             assert!(load_bundle(&d.join(f)).is_err(), "{f}");
         }
         assert!(scan_paths(std::slice::from_ref(&d)).is_empty());
+        let _guard = registry_test_guard();
         assert!(create("clap:does.not.exist").is_none());
         assert!(plugin_info("clap:does.not.exist").is_none());
         assert!(instantiate("clap:does.not.exist").is_err());
@@ -415,6 +618,9 @@ mod tests {
         let msg = load_bundle(&f).err().map(|e| e.to_string()).unwrap_or_default();
         let reason = msg.split_once("failed: ").map_or("", |(_, r)| r.trim());
         assert!(!reason.is_empty(), "no reason in: {msg}");
+        if cfg!(windows) {
+            assert!(msg.contains("is damaged"), "nothing on what is wrong: {msg}");
+        }
         let _ = std::fs::remove_dir_all(&d);
     }
 }

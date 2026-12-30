@@ -5,12 +5,21 @@ use egui_kittest::kittest::{NodeT, Queryable};
 use serde_json::json;
 use soundcraft_ui_egui::{Services, SoundApp, plugin_manager};
 
-/// The hosts' scan lists are shared by every test in this binary: a test that changes them, or that counts on the
-/// window staying idle, holds this so the others' scans don't count as changes under it.
-static HOSTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+/// A scan anywhere in this binary tells every open Manager and Browser to read again. Even with the same
+/// matches, that read can replace an action's announcement with the count. Only scans need exclusive access.
+static HOSTS: std::sync::RwLock<()> = std::sync::RwLock::new(());
 
-fn hosts_to_itself() -> std::sync::MutexGuard<'static, ()> {
-    HOSTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+pub(crate) fn stable_hosts() -> std::sync::RwLockReadGuard<'static, ()> {
+    HOSTS.read().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Includes installing a fixture and looking up a hosted plugin before the first scan.
+/// The scans leave out the machine's installed plugins.
+pub(crate) fn scanning_hosts() -> std::sync::RwLockWriteGuard<'static, ()> {
+    let hosts = HOSTS.write().unwrap_or_else(std::sync::PoisonError::into_inner);
+    soundcraft_clap_host::set_system_folders(false);
+    soundcraft_vst3_host::set_system_folders(false);
+    hosts
 }
 
 fn harness(app: SoundApp) -> Harness<'static, SoundApp> {
@@ -36,7 +45,7 @@ fn opened(engine: soundcraft_engine::Engine) -> Harness<'static, SoundApp> {
 
 #[test]
 fn it_opens_with_the_search_focused_and_reads_the_list_once() {
-    let _hosts = hosts_to_itself();
+    let _hosts = stable_hosts();
     let mut h = opened(soundcraft_engine::Engine::default());
     assert_eq!(h.ctx.memory(|m| m.focused()), Some(plugin_manager::search_id()));
     let before = h.state().plugin_manager.lists_read();
@@ -47,6 +56,7 @@ fn it_opens_with_the_search_focused_and_reads_the_list_once() {
 
 #[test]
 fn engine_warnings_show_in_the_window_and_the_status_line() {
+    let _hosts = stable_hosts();
     let dir = std::env::temp_dir().join(format!("sc-plugin-manager-warn-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
@@ -61,6 +71,7 @@ fn engine_warnings_show_in_the_window_and_the_status_line() {
 
 #[test]
 fn hiding_a_plugin_puts_the_result_in_the_status_line_too() {
+    let _hosts = stable_hosts();
     let mut h = opened(soundcraft_engine::Engine::default());
     h.state_mut().ui.status = "an older result".into();
     let name = soundcraft_dsp::plugins().iter().find(|p| !p.is_instrument).unwrap().name;
@@ -77,6 +88,7 @@ fn hiding_a_plugin_puts_the_result_in_the_status_line_too() {
 
 #[test]
 fn reopening_by_docking_reads_the_list_again() {
+    let _hosts = stable_hosts();
     let mut h = opened(soundcraft_engine::Engine::default());
     h.state_mut().run("ui.dock", json!({"operation": "close", "panel": "plugins"})).unwrap();
     h.run_steps(3);
@@ -108,7 +120,7 @@ fn a_search_announces_how_many_match() {
 
 #[test]
 fn a_plugin_command_from_elsewhere_shows_without_reopening() {
-    let _hosts = hosts_to_itself();
+    let _hosts = stable_hosts();
     let mut h = opened(soundcraft_engine::Engine::default());
     let name = soundcraft_dsp::plugins().iter().find(|p| !p.is_instrument).unwrap();
     let before = h.state().plugin_manager.lists_read();
@@ -124,7 +136,7 @@ fn a_plugin_command_from_elsewhere_shows_without_reopening() {
 
 #[test]
 fn a_scan_run_elsewhere_shows_in_the_open_window() {
-    let _hosts = hosts_to_itself();
+    let _hosts = scanning_hosts();
     let mut h = opened(soundcraft_engine::Engine::default());
     h.run_steps(10);
     let before = h.state().plugin_manager.lists_read();
@@ -143,7 +155,7 @@ fn a_scan_run_elsewhere_shows_in_the_open_window() {
 
 #[test]
 fn a_rescan_from_elsewhere_that_finds_the_same_counts_shows_in_the_open_window() {
-    let _hosts = hosts_to_itself();
+    let _hosts = scanning_hosts();
     let dir = std::env::temp_dir().join(format!("sc-manager-host-rescan-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let file = dir.join("Swapped.clap");
@@ -219,6 +231,7 @@ fn a_narrow_window_scrolls_to_a_focused_toolbar_button() {
 
 #[test]
 fn an_outside_change_that_alters_the_rows_is_announced() {
+    let _hosts = stable_hosts();
     let mut h = opened(soundcraft_engine::Engine::default());
     let p = soundcraft_dsp::plugins().iter().find(|p| !p.is_instrument).unwrap();
     h.state_mut().plugin_manager.show = plugin_manager::Show::Hidden;
@@ -269,4 +282,63 @@ fn a_plugins_hide_box_keeps_its_id_when_rows_move() {
     h.state_mut().plugin_manager.descending = !descending;
     h.run_steps(3);
     assert_eq!(id(&h), before, "the same plugin's box is the same widget in its new row");
+}
+
+/// Every scan asked for in the window ends with its result in the window's live region, also when the Plugin Browser is
+/// open beside it: said once, and with the reason for a file that can't be loaded.
+#[test]
+fn scans_started_here_say_their_result_here_once() {
+    let _hosts = scanning_hosts();
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("manager-scan-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    soundcraft_clap_host::add_search_dir(&dir);
+    std::fs::write(dir.join("Damaged.clap"), b"not a plugin").unwrap();
+    let mut h = opened(soundcraft_engine::Engine::default());
+    // With VST3 off, the scan loads none of this machine's VST3 plugins.
+    h.state_mut().engine.execute("plugins.set_format", &json!({"format": "vst3", "on": false})).unwrap();
+    h.state_mut().run("window.plugin_browser", json!({})).unwrap();
+    h.run_steps(4);
+    let live = |h: &Harness<'static, SoundApp>, text: &str| {
+        h.query_all_by_label_contains(text).filter(|n| n.accesskit_node().live() == egui::accesskit::Live::Polite).count()
+    };
+    let ask = |h: &mut Harness<'static, SoundApp>, button: &str| {
+        let finished = h.state_mut().engine.plugin_scan_status().finished;
+        // Pressed as a screen reader does: the Plugin Browser may lie over the button.
+        h.get_by_label_contains(button).click_accesskit();
+        h.run_steps(5);
+        let now = h.state_mut().engine.plugin_scan_status();
+        assert_eq!(now.finished, finished + 1, "{button} ran one scan, in the background");
+        now.last.unwrap()
+    };
+    let all = ask(&mut h, "Rescan all");
+    assert!(all.failures > 0, "{all:?}");
+    let note = h.state().plugin_manager.note.clone();
+    assert!(note.contains(&format!("{} files", all.failures)), "{note}");
+    assert_eq!(live(&h, "Scan finished"), 1, "one window says it");
+    let one = ask(&mut h, "Retry Damaged");
+    assert_eq!((one.files, one.failures), (1, 1));
+    let note = h.state().plugin_manager.note.clone();
+    assert!(note.starts_with("Couldn't load the file") && note.contains("Damaged.clap"), "{note}");
+    assert_eq!(live(&h, "Couldn't load the file"), 1);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A search typed as a scan ends adds its count to what the scan found, instead of taking its place.
+#[test]
+fn a_search_typed_as_the_scan_ends_keeps_its_result() {
+    let _hosts = scanning_hosts();
+    let mut h = opened(soundcraft_engine::Engine::default());
+    // With VST3 off, the scan loads none of this machine's VST3 plugins.
+    h.state_mut().engine.execute("plugins.set_format", &json!({"format": "vst3", "on": false})).unwrap();
+    h.run_steps(2);
+    assert_eq!(h.ctx.memory(|m| m.focused()), Some(plugin_manager::search_id()));
+    // The text reaches the search in one frame, and its count is said in the next, as the scan's result is.
+    h.event(egui::Event::Text("Fixture".into()));
+    h.step();
+    h.state_mut().engine.execute("plugins.scan", &json!({"background": true})).unwrap();
+    h.step();
+    let manager = &h.state().plugin_manager;
+    assert_eq!(manager.search, "Fixture");
+    assert!(manager.note.contains("Scan finished") && manager.note.contains("match"), "{}", manager.note);
 }
