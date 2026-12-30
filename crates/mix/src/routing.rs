@@ -4,10 +4,39 @@ use soundcraft_model::SendSlot;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-/// Whether a track takes a bus as its input: only aux and folder tracks read one in the mix (see
-/// `strip::process_strip`), whatever input another kind is given.
+/// Whether a track always plays the bus that is its input: aux and folder tracks do. An audio track plays one only while
+/// it hears its input (`strip::hears_bus`).
 pub fn reads_bus(t: &Track) -> bool {
     matches!(t.kind, TrackKind::Aux | TrackKind::Folder)
+}
+
+/// Whether a track plays the bus that is its input, always or while it hears its input.
+pub fn can_play_bus(t: &Track) -> bool {
+    reads_bus(t) || (t.kind == TrackKind::Audio && matches!(t.mixer.input, Route::Bus(_)))
+}
+
+/// Whether the track uses its bus input during playback without recording.
+pub fn plays_its_bus(t: &Track) -> bool {
+    reads_bus(t) || (t.mixer.input_monitor && can_play_bus(t))
+}
+
+/// Whether what `t` plays leads back into the bus that is its input: over its output or a send, and the tracks that can
+/// play the busses on the way. Whether these are active and hear their input doesn't count: both can change while `t` is
+/// recorded.
+pub fn feeds_itself(s: &Session, t: &Track) -> bool {
+    let Route::Bus(input) = &t.mixer.input else { return false };
+    let mut seen = std::collections::HashSet::new();
+    let mut todo: Vec<BusId> = aux_output_busses(t).collect();
+    while let Some(bus) = todo.pop() {
+        if bus == *input {
+            return true;
+        }
+        if seen.insert(bus) {
+            let readers = s.tracks.iter().filter(|r| r.mixer.input == Route::Bus(bus) && can_play_bus(r));
+            todo.extend(readers.flat_map(aux_output_busses));
+        }
+    }
+    false
 }
 
 /// The channel, counted from zero, at which the hardware input `name` starts: 2 for "In 3" and "In 3-4". `None` for a
@@ -36,8 +65,7 @@ pub fn plays_live_input(t: &Track) -> bool {
 /// (#42): only the input-monitor switch, or Options > Monitor Input on Record-Enabled Tracks. An aux or folder on a
 /// hardware input plays it all the time.
 pub fn hears_audio_input(s: &Session) -> bool {
-    let armed_heard = crate::monitors_armed_input(s);
-    s.tracks.iter().any(|t| t.mixer.input_monitor || (t.mixer.record_arm && armed_heard) || plays_live_input(t))
+    crate::monitors_audio_input(s, true)
 }
 
 /// Hash of everything `sync`/`processing_order` depend on (tracks, kinds, routing, plugins, sends).
@@ -88,7 +116,8 @@ pub(crate) fn structure_fingerprint(s: &Session) -> usize {
     h.finish() as usize
 }
 
-/// Audio/instrument tracks first, then auxes ordered so bus producers come before consumers.
+/// Audio/instrument tracks first, then auxes (and audio tracks that can play a bus) ordered so bus producers come before
+/// consumers.
 /// Reuse the engine's order buffer. Return false for feedback, where the
 /// bounded order is usable for playback but cannot give exact path delays.
 pub(crate) fn processing_order(s: &Session, order: &mut Vec<usize>) -> bool {
@@ -96,7 +125,7 @@ pub(crate) fn processing_order(s: &Session, order: &mut Vec<usize>) -> bool {
     order.reserve(s.tracks.len());
     let mut auxes = Vec::new();
     for (i, t) in s.tracks.iter().enumerate() {
-        if reads_bus(t) {
+        if can_play_bus(t) {
             auxes.push(i);
         } else {
             order.push(i);
@@ -105,11 +134,23 @@ pub(crate) fn processing_order(s: &Session, order: &mut Vec<usize>) -> bool {
     if auxes.is_empty() {
         return true;
     }
-    let depths = acyclic_aux_depths(s, &auxes);
+    let mut depths = acyclic_aux_depths(s, &auxes);
+    if depths.is_none() {
+        // An audio track that would hear itself closes a cycle only while it hears its input. It comes before the auxes,
+        // which so keep the order that they need while it plays its clips.
+        auxes.retain(|&i| {
+            let first = s.tracks.get(i).is_some_and(|t| !reads_bus(t) && feeds_itself(s, t));
+            if first {
+                order.push(i);
+            }
+            !first
+        });
+        depths = acyclic_aux_depths(s, &auxes);
+    }
     let acyclic = depths.is_some();
     // Feedback has no finite longest-path depth. Keep the bounded order
     // for the whole graph, including independent acyclic branches.
-    let depths = depths.unwrap_or_else(|| bounded_aux_depths(s));
+    let depths = depths.unwrap_or_else(|| bounded_aux_depths(s, &auxes));
     auxes.sort_by_key(|&i| depths.get(i).copied().unwrap_or(0));
     order.extend(auxes);
     acyclic
@@ -186,15 +227,14 @@ const MAX_BOUNDED_DEPTH: usize = 8;
 /// writes), capped at [`MAX_BOUNDED_DEPTH`] hops. One pass per hop over the tracks and their bus
 /// writes, so the cost is linear in the routing, not a fresh feeder search per track per
 /// sort comparison.
-fn bounded_aux_depths(s: &Session) -> Vec<usize> {
-    let is_aux = |t: &Track| matches!(t.kind, TrackKind::Aux | TrackKind::Folder);
-    // Tracks with a feeder chain of the current length ending at them (length 0: every aux).
-    let mut reached: Vec<bool> = s.tracks.iter().map(is_aux).collect();
+fn bounded_aux_depths(s: &Session, auxes: &[usize]) -> Vec<usize> {
+    // Tracks with a feeder chain of the current length ending at them (length 0: every track).
+    let mut reached = vec![true; s.tracks.len()];
     let mut depths = vec![0usize; s.tracks.len()];
     let mut fed = std::collections::HashSet::<BusId>::new();
     for hop in 1..=MAX_BOUNDED_DEPTH {
         fed.clear();
-        for (t, _) in s.tracks.iter().zip(&reached).filter(|(t, r)| **r && is_aux(t)) {
+        for t in auxes.iter().filter(|&&i| reached.get(i) == Some(&true)).filter_map(|&i| s.tracks.get(i)) {
             fed.extend(aux_output_busses(t));
         }
         let mut any = false;
@@ -213,9 +253,9 @@ fn bounded_aux_depths(s: &Session) -> Vec<usize> {
 }
 
 /// The tracks whose sound reaches `to` (the main mix or a bus) over `range` by their output or a send,
-/// straight or through auxes and folders. `muted` tells which tracks are silent after their fader. A
-/// fader or send that automation mutes or turns down only for a part of the range counts as heard. Nothing is heard
-/// through a track that `frozen` says plays its render.
+/// straight or through auxes, folders and audio tracks that monitor a bus. `muted` tells which tracks are silent after
+/// their fader. A fader or send that automation mutes or turns down only for a part of the range counts as heard.
+/// Nothing is heard through a track that `frozen` says plays its render.
 pub(crate) fn tracks_heard_in(
     s: &Session,
     to: Route,
@@ -243,14 +283,14 @@ pub(crate) fn tracks_heard_in(
             if heard.contains(&t.id) {
                 continue;
             }
-            let muted = muted(t) || !fader_opens(s, t, range);
+            let muted = muted(t) || muted_throughout(s, t, range) || !fader_opens(s, t, range);
             let sent = |(slot, send): (usize, &SendSlot)| {
                 reaches(&routes, &send.target) && (!muted || send.pre_fader) && send_opens(s, t, slot, send, range)
             };
             if (!muted && reaches(&routes, &t.mixer.output)) || t.mixer.sends.iter().enumerate().filter_map(|(i, x)| Some((i, x.as_ref()?))).any(sent)
             {
                 heard.insert(t.id);
-                if reads_bus(t) && !frozen(t) && matches!(t.mixer.input, Route::Bus(_)) {
+                if plays_its_bus(t) && !frozen(t) && matches!(t.mixer.input, Route::Bus(_)) {
                     routes.push(t.mixer.input.clone());
                 }
             }
@@ -277,6 +317,19 @@ fn send_opens(s: &Session, t: &Track, slot: usize, send: &SendSlot, range: Range
     ever_opens(&[level], range)
 }
 
+/// Whether mute automation keeps `t` muted all through `range`: its own, or that of its active VCA Master.
+/// Between its points a lane stays between their values.
+fn muted_throughout(s: &Session, t: &Track, range: Range) -> bool {
+    let last = range.end.saturating_sub(1).max(range.start);
+    let inside = |at: soundcraft_time::Samples| range.start <= at && at < last;
+    [Some(t), active_vca(s, t)].into_iter().flatten().any(|t| {
+        crate::strip::mute_automation_at(t, None).is_some_and(|muted| {
+            let points = t.lane(&AutoParam::Mute).map(|l| l.points.as_slice()).unwrap_or_default();
+            muted(range.start) && muted(last) && points.iter().filter(|p| inside(p.at)).all(|p| muted(p.at) && p.value >= 0.5)
+        })
+    })
+}
+
 /// The VCA Master `t` is a member of. An inactive one counts for nothing.
 pub(crate) fn active_vca<'a>(s: &'a Session, t: &Track) -> Option<&'a Track> {
     let id = t.mixer.vca?;
@@ -300,7 +353,7 @@ fn feeds(from: &Track, to: &Track) -> bool {
     from.mixer.output == Route::Bus(*b) || from.mixer.sends.iter().flatten().any(|sn| sn.target == Route::Bus(*b))
 }
 
-/// The auxes and folders that the sound of `track` goes through over `range`, however many come one behind the other:
+/// The returns that the sound of `track` goes through over `range`, however many come one behind the other:
 /// those its output or a send feeds, those that these feed, and so on. A track or send that is muted or turned down all
 /// through the range leads nowhere; one that automation opens for a part of it does.
 pub fn returns_behind(s: &Session, track: TrackId, range: Range) -> HashSet<TrackId> {
@@ -320,7 +373,7 @@ pub fn returns_behind(s: &Session, track: TrackId, range: Range) -> HashSet<Trac
         if !muted {
             routes.push(&from.mixer.output);
         }
-        for t in s.tracks.iter().filter(|t| matches!(t.kind, TrackKind::Aux | TrackKind::Folder) && !t.inactive) {
+        for t in s.tracks.iter().filter(|t| plays_its_bus(t) && !t.inactive) {
             if matches!(t.mixer.input, Route::Bus(_)) && routes.contains(&&t.mixer.input) && reached.insert(t.id) {
                 next.push(t.id);
             }
@@ -596,6 +649,22 @@ mod processing_order_tests {
         assert_eq!(order_for(&s), vec![9, 8, 7, 6, 5, 4, 3, 2, 0, 1, 10]);
     }
 
+    /// The audio track plays into `Second`, which an aux returns into `First`, the input of the audio track. The other aux
+    /// hears `First` as well, and comes before the return in the session.
+    #[test]
+    fn an_audio_track_that_would_hear_itself_leaves_the_auxes_in_order() {
+        let mut s = Session::default();
+        let [first, second] = ["First", "Second"].map(|name| s.add_bus(name, ChannelFormat::Stereo));
+        for (kind, input, output) in
+            [(TrackKind::Aux, first, Route::Main), (TrackKind::Aux, second, Route::Bus(first)), (TrackKind::Audio, first, Route::Bus(second))]
+        {
+            let t = s.add_track(kind, ChannelFormat::Stereo, None);
+            let mixer = &mut s.track_mut(t).unwrap().mixer;
+            (mixer.input, mixer.output) = (Route::Bus(input), output);
+        }
+        assert_eq!(order_for(&s), [2, 1, 0]);
+    }
+
     /// The per-track feeder search `bounded_aux_depths` replaced, kept as its reference.
     fn reference_depth(s: &Session, i: usize) -> usize {
         let mut d = 0;
@@ -646,7 +715,8 @@ mod processing_order_tests {
                 t.mixer.sends[0] = Some(SendSlot::new(send));
             }
         }
-        let depths = bounded_aux_depths(&s);
+        let auxes: Vec<usize> = (0..s.tracks.len()).filter(|&i| reads_bus(&s.tracks[i])).collect();
+        let depths = bounded_aux_depths(&s, &auxes);
         for (i, (t, depth)) in s.tracks.iter().zip(&depths).enumerate() {
             if matches!(t.kind, TrackKind::Aux | TrackKind::Folder) {
                 assert_eq!(*depth, reference_depth(&s, i), "track {i}");

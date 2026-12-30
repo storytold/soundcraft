@@ -32,7 +32,7 @@ pub use insert_list::{InsertLayout, Reveals};
 pub(crate) use insert_list::{ListPlace, insert_list, list_takes_wheel};
 pub(crate) use output::{output_window, toggle_output_window};
 pub(crate) use plugin_menu::{Kept, SCAN_REFRESH, in_process_scan_note, keep_held, pick_instrument, scanning_text};
-pub use plugin_menu::{instrument_menu, plugin_info, plugin_menu};
+pub use plugin_menu::{instrument_menu, plugin_failure, plugin_info, plugin_menu};
 pub(crate) use route_context::path_context_menu;
 pub(crate) use routing::{
     free_bus_name, input_name, midi_output_popup, midi_output_selector, output_available, output_name, route_popup, strip_output,
@@ -43,20 +43,22 @@ use sends::dragged_send_db;
 pub(crate) use sends::move_send_fader;
 pub(crate) use sends::{Readout, editable_readout, parse_db, parse_pan};
 pub(crate) use sends::{announce_send_pre_fader_changes, send_slot, send_window, sync_rename_draft};
-pub(crate) use slots::{finish_bypass_gesture, full_name, gesture_holds_merge, insert_slot, instrument_slot, shown_name};
+pub(crate) use slots::{finish_bypass_gesture, full_name, gesture_holds_merge, gesture_under_way, insert_slot, instrument_slot, shown_name};
 
 pub fn strip_width(narrow: bool) -> f32 {
     if narrow { 64.0 } else { 98.0 }
 }
 
 pub fn show(app: &mut SoundApp, ui: &mut Ui) {
+    crate::panels::lost_output::show(app, ui, crate::MainWindow::Mix);
     // The Edit window's status line is not on screen here, so a status (a warning or an error) shows here too.
     // A long one (a long file name) wraps, so a narrow window shows it, up to three lines: the
     // strips stay in view, and all of it is on hover.
-    if !app.ui.status.is_empty() {
+    let status = app.status_shown();
+    if !status.is_empty() {
         let t = Tokens::current();
         let wrap = (ui.available_width() - 20.0).max(40.0);
-        let galley = crate::edit_window::status_galley(ui, &app.ui.status, wrap, 3);
+        let galley = crate::edit_window::status_galley(ui, &status, wrap, 3);
         let height = (galley.size().y + 8.0).max(22.0);
         egui::Panel::bottom("mix_status").exact_size(height).frame(egui::Frame::NONE.fill(t.toolbar_bg)).show(ui, |ui| {
             let r = ui.max_rect();
@@ -1414,6 +1416,9 @@ fn toggle_rows(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, mut y: f32) -
     let mut row = ui.new_child(
         egui::UiBuilder::new().max_rect(Rect::from_min_size(pos2(x0, y), vec2(inner_w, 20.0))).layout(egui::Layout::left_to_right(egui::Align::Min)),
     );
+    if track.inactive {
+        row.disable();
+    }
     row.spacing_mut().item_spacing.x = 6.0;
     if track.kind.has_playlist() {
         let input_label = crate::localized_format!("Input monitoring for {}", track.name);
@@ -1437,6 +1442,9 @@ fn toggle_rows(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, mut y: f32) -
     let mut row = ui.new_child(
         egui::UiBuilder::new().max_rect(Rect::from_min_size(pos2(x0, y), vec2(inner_w, 20.0))).layout(egui::Layout::left_to_right(egui::Align::Min)),
     );
+    if track.inactive {
+        row.disable();
+    }
     row.spacing_mut().item_spacing.x = 6.0;
     if track.kind != TrackKind::Master {
         let solo_label = crate::localized_format!("Solo for {}", track.name);
@@ -1508,15 +1516,20 @@ fn fader_and_meter(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, y: f32) {
 /// A fader that is actively writing keeps showing its manual position so Touch/Latch rides
 /// remain controllable.
 fn displayed_volume_db(track: &Track, position: i64, overrides_automation: bool) -> f32 {
+    displayed_db(track, &AutoParam::Volume, track.mixer.volume_db, position, overrides_automation)
+}
+
+/// [`displayed_volume_db`] for any level: `stored` is where its own control stands.
+fn displayed_db(track: &Track, param: &AutoParam, stored: f32, position: i64, overrides_automation: bool) -> f32 {
     if !overrides_automation
         && track.mixer.automation_mode.reads()
         && track.mixer.automation_mode != soundcraft_model::AutomationMode::Write
-        && let Some(lane) = track.lane(&AutoParam::Volume)
+        && let Some(lane) = track.lane(param)
         && !lane.points.is_empty()
     {
-        return lane.value_at(position, track.mixer.volume_db);
+        return lane.value_at(position, stored);
     }
-    track.mixer.volume_db
+    stored
 }
 
 /// Controls set by hand while stopped, each with the undo step that first did so: Undo of that step releases the control
@@ -1753,7 +1766,10 @@ fn name_and_readout(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>) {
     // Shortened word by word to fit the plate, beside the mark on a folder's strip.
     let font = bold(12.0);
     let shown = crate::name_fit::fit_to(ui.painter(), &track.name, &font, text_r.width() - 4.0);
-    ui.painter().with_clip_rect(text_r).text(text_r.center(), Align2::CENTER_CENTER, &shown, font, ink);
+    // An inactive track's name is dimmed and italic.
+    let name_ink = if track.inactive { ink.lerp_to_gamma(plate, 0.35) } else { ink };
+    let galley = crate::widgets::track_name_galley(ui.painter(), &shown, 12.0, name_ink, track.inactive);
+    ui.painter().with_clip_rect(text_r).galley(Align2::CENTER_CENTER.anchor_size(text_r.center(), galley.size()).min, galley, name_ink);
     let mut nresp = ui.interact(nr, ui.scope_id().with(("strip_name", id.0)), Sense::click());
     // The name plate is the strip's own node: its name is the track's, its description the folder it sits in and,
     // on a folder's strip, whether it is open.

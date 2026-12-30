@@ -440,7 +440,7 @@ fn a_plugin_windows_given_up_name_does_not_come_back() {
     h.run_steps(4);
     h.state_mut().run("mix.insert", json!({"track": "Kick", "slot": 0, "plugin": "eq_7band"})).unwrap();
     h.run_steps(4);
-    press(&mut h, "Presets v");
+    press(&mut h, "Presets");
     assert!(name(&h) != "Mine" && name(&h) != offered, "another plugin offers its own: {}", name(&h));
 }
 

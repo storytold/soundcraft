@@ -148,8 +148,8 @@ pub fn specs() -> Vec<CommandSpec> {
             "event.retrospective_record",
             "Retrospective Record",
             ["Event"],
-            None,
-            "{track?, notes?: [{pitch, start?: position | start_ticks?, length_ticks?: 240, velocity?: 100}]} — turns captured MIDI into a clip (input quantize applies); 960 ticks per quarter note",
+            Some("Alt+Shift+Z"),
+            "{track?, notes?: [{pitch, start?: position | start_ticks?, length_ticks?: 240, velocity?: 100}]} — turns MIDI into a clip (input quantize applies); 960 ticks per quarter note. In the app, without `notes`: what was played on the MIDI inputs during the last playback (not recording), on the record-enabled and input-monitored MIDI and instrument tracks (else `track` or the first selected one), where it was heard, in a clip from play start to Stop; nothing played while stopped is kept. Headless without `notes`: {recorded: 0}",
             always,
             retro_record
         ),
