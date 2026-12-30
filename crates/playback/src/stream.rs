@@ -204,6 +204,65 @@ pub(crate) fn first_started<A: std::fmt::Debug, S, E: std::fmt::Display>(
     None
 }
 
+/// What [`first_output_started`] does after building an attempt fails.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Next {
+    /// Try every remaining attempt.
+    All,
+    /// Skip attempts with a narrower picked width; still try the same width's other buffer sizes and the default.
+    SkipNarrower,
+    /// Stop trying this device.
+    Stop,
+}
+
+/// How [`first_output_started`] responds when building an attempt fails with `error`. Only
+/// [`cpal::ErrorKind::UnsupportedConfig`] falls back to narrower picked widths; a busy, missing,
+/// denied or unavailable device stops at once instead of retrying through dozens of widths, and any
+/// other error skips narrower picked widths while still allowing the device's default.
+pub(crate) fn after_open_error(error: &cpal::Error) -> Next {
+    match error.kind() {
+        cpal::ErrorKind::UnsupportedConfig => Next::All,
+        cpal::ErrorKind::DeviceBusy | cpal::ErrorKind::DeviceNotAvailable | cpal::ErrorKind::PermissionDenied | cpal::ErrorKind::HostUnavailable => {
+            Next::Stop
+        }
+        _ => Next::SkipNarrower,
+    }
+}
+
+/// Like [`first_started`], but consults `on_error` after each build failure so a direct device only
+/// falls back to narrower picked widths on [`cpal::ErrorKind::UnsupportedConfig`] and stops at once
+/// when the device is busy, missing, denied or unavailable (see [`after_open_error`]).
+pub(crate) fn first_output_started<S, E: std::fmt::Display>(
+    attempts: impl IntoIterator<Item = OutputAttempt>,
+    mut build: impl FnMut(&OutputAttempt) -> Result<S, E>,
+    start: impl Fn(&S) -> bool,
+    on_error: impl Fn(&E) -> Next,
+) -> Option<(OutputAttempt, S)> {
+    let mut skip_narrower: Option<u16> = None;
+    for attempt in attempts {
+        if !attempt.default && skip_narrower.is_some_and(|width| attempt.config.channels < width) {
+            continue;
+        }
+        match build(&attempt) {
+            Ok(built) if start(&built) => return Some((attempt, built)),
+            // `start` has already logged why the stream would not start.
+            Ok(_) => {}
+            Err(e) => {
+                log::warn!("cannot open audio stream ({attempt:?}): {e}");
+                match on_error(&e) {
+                    Next::All => {}
+                    Next::SkipNarrower if !attempt.default => {
+                        skip_narrower = Some(skip_narrower.map_or(attempt.config.channels, |w| w.max(attempt.config.channels)));
+                    }
+                    Next::SkipNarrower => {}
+                    Next::Stop => return None,
+                }
+            }
+        }
+    }
+    None
+}
+
 /// The buffer size `device` runs its output at now, read from a stream that is built at cpal's
 /// default buffer and dropped without starting. `None` when it cannot be read.
 pub(crate) fn buffer_now(device: &cpal::Device, config: cpal::StreamConfig, format: cpal::SampleFormat) -> Option<u32> {
@@ -529,10 +588,11 @@ pub(crate) fn first_open<D, C, S>(
 }
 
 /// Channels to ask of the output device. Where one device is a whole multichannel interface
-/// (Core Audio, where an interface's outputs are one device), every channel it offers stays
-/// open, so I/O Setup paths reach their hardware outputs and edits reroute live. Elsewhere a
-/// device is often one pair of an interface (WASAPI lists "Analog (3+4)" apart) or a desktop
-/// output that may upmix, and only the main mix's width opens.
+/// (Core Audio, where an interface's outputs are one device, or a direct ALSA device,
+/// [`devices::is_direct`], which tries [`full_width_configs`]), every channel it offers stays open,
+/// so I/O Setup paths reach their hardware outputs and edits reroute live. Elsewhere a device is
+/// often one pair of an interface (WASAPI lists "Analog (3+4)" apart) or a desktop output that may
+/// upmix, and only the main mix's width opens.
 pub(crate) fn output_width(host: &str, main_width: u16) -> u16 {
     if host == "CoreAudio" { soundcraft_mix::MAX_HARDWARE_CHANNELS as u16 } else { main_width }
 }
@@ -563,18 +623,19 @@ pub(crate) fn probe_config(
     Some((config, format, want))
 }
 
-/// Configure `device` for output: the configuration picked for the chosen rate, the device's
+/// Configure `device` for output: the configurations picked for the chosen rate, the device's
 /// default configuration, and the device's name; [`output_attempts`] turns them into the list to
-/// try. The picked one is at the chosen rate (else the session rate) if the device offers it, in
+/// try. The picked list uses the chosen rate (else the session rate) if the device offers it, in
 /// the best sample format it offers (f32, else 32-, 24- or 16-bit integers), with as many channels
 /// as it offers up to [`output_width`] (at least stereo), or else the fewest channels above it (the
-/// extra channels stay silent), and the chosen buffer size when the device allows it; `None` when
-/// the device offers none of the requested rates. The device's default configuration (the mix
+/// extra channels stay silent), and the chosen buffer size when the device allows it; it is empty
+/// when the device offers none of the requested rates. The device's default configuration (the mix
 /// resamples to it) is `None` only when there is a picked one to open. Each carries the buffer
 /// range the driver reports for it.
 ///
-/// There is more than one picked configuration only for a direct ALSA device ([`devices::is_direct`]), which opens every
-/// output too: see [`full_width_configs`].
+/// A direct ALSA device ([`devices::is_direct`]) is the second exception to [`output_width`]: it
+/// asks for up to `MAX_HARDWARE_CHANNELS` and returns narrower widths after it via
+/// [`full_width_configs`].
 pub(crate) fn output_config(
     device: &cpal::Device,
     want_rate: u32,
@@ -588,7 +649,7 @@ pub(crate) fn output_config(
     let want_ch = output_width(devices::host(cfg).id().name(), want_ch.max(2));
     let rates = requested_rates(cfg.sample_rate, want_rate);
     let configs: Vec<cpal::SupportedStreamConfigRange> = device.supported_output_configs().map(|configs| configs.collect()).unwrap_or_default();
-    let direct = device.id().is_ok_and(|id| devices::is_direct(id.host().name(), id.id()));
+    let direct = device.id().is_ok_and(|id| devices::is_direct(id.host().name(), id.id(), &name));
     let mut picked = if direct { full_width_configs(&configs, &rates) } else { Vec::new() };
     if picked.is_empty() {
         picked.extend(pick_output_config(&configs, &rates, want_ch).or_else(|| pick_wider_output_config(&configs, &rates)));
