@@ -128,7 +128,6 @@ pub use offline::{
     Alignment, MAX_RENDER_SAMPLES, PreFader, RangeRender, fold_down_stereo, render_bus, render_clips, render_one_clip, render_range,
     render_track_pre_fader, source_channels,
 };
-pub use scrub::{next_scrub_round, scrub_track_reaches_main, scrub_track_stereo, scrub_track_stereo_checked};
 #[cfg(not(target_arch = "wasm32"))]
 pub use overview::{BuiltOverview, Keep, OverviewStore, RecordedOverview, forget_recorded};
 use pan::{PanSpec, apply_matrix_span, build_matrix};
@@ -142,6 +141,7 @@ use routing::{FolderSolo, active_vca, any_solo, processing_order, solo_muted_tra
 pub use routing::{
     can_play_bus, feeds_itself, hears_audio_input, midi_output_muted, plays_its_bus, plays_live_input, reads_bus, returns_behind, solo_mutes,
 };
+pub use scrub::{next_scrub_round, scrub_track_reaches_main, scrub_track_stereo, scrub_track_stereo_checked};
 pub use stream::disk_trouble;
 pub use stream::playback_reading;
 #[cfg(not(target_arch = "wasm32"))]

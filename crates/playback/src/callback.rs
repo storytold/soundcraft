@@ -745,7 +745,7 @@ impl AudioState {
             forget_shared: Vec::new(),
             meters_due: Vec::with_capacity(soundcraft_mix::MAX_OFFERS),
             scrub: ScrubState::default(),
-            scrub_visited: Vec::with_capacity(session.buses.len().max(8)),
+            scrub_visited: Vec::with_capacity(session.busses.len().max(8)),
         }
     }
 
