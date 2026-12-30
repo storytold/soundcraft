@@ -29,6 +29,9 @@ fn clip_json(e: &Engine, c: &Clip) -> Value {
     if !c.gain_env.is_empty() {
         v["gain_envelope"] = json!(c.gain_env);
     }
+    if soundcraft_mix::clip_gain_bypassed(s, c.id) {
+        v["gain_bypassed"] = json!(true);
+    }
     v
 }
 
@@ -39,7 +42,7 @@ fn track_json(e: &Engine, t: &Track, full: bool) -> Value {
         .iter()
         .enumerate()
         .filter_map(|(i, x)| {
-            x.as_ref().map(|x| json!({"slot": i, "plugin": x.plugin, "bypass": x.bypass, "params": if full { json!(x.params) } else { Value::Null }}))
+            x.as_ref().map(|x| json!({"slot": i, "plugin": x.plugin, "bypass": x.bypass, "active": x.active, "params": if full { json!(x.params) } else { Value::Null }}))
         })
         .collect();
     let sends: Vec<Value> = t
@@ -54,12 +57,12 @@ fn track_json(e: &Engine, t: &Track, full: bool) -> Value {
     let mut v = json!({
         "id": t.id, "name": t.name, "kind": t.kind.id(), "format": t.format.label(),
         "volume_db": t.mixer.volume_db, "pan": t.mixer.pan, "surround": t.mixer.surround, "mute": t.mixer.mute, "solo": t.mixer.solo,
-        "record_arm": t.mixer.record_arm, "input": t.mixer.input, "output": t.mixer.output,
+        "record_arm": t.mixer.record_arm, "record_safe": crate::record_safe::is_on(e.session(), t.id), "input": t.mixer.input, "output": t.mixer.output,
         "automation_mode": t.mixer.automation_mode.label(), "inserts": inserts, "sends": sends,
         "clips": t.clips().iter().map(|c| clip_json(e, c)).collect::<Vec<_>>(),
         "playlist": t.playlist().map(|p| p.name.clone()), "playlists": t.playlists.len(),
         "hidden": t.hidden, "inactive": t.inactive, "view": t.view, "height": t.height.label(), "shown_height": e.shown_height(t).label(),
-        "automation": t.automation.iter().filter(|l| !l.points.is_empty()).map(|l| json!({"param": l.param.label(), "points": if full { json!(l.points) } else { json!(l.points.len()) }})).collect::<Vec<_>>(),
+        "automation": t.automation.iter().filter(|l| !l.points.is_empty()).map(|l| json!({"param": soundcraft_model::auto_param_label(&l.param), "points": if full { json!(l.points) } else { json!(l.points.len()) }})).collect::<Vec<_>>(),
     });
     if let Some(i) = &t.instrument {
         v["instrument"] = json!(i.plugin);
@@ -72,10 +75,14 @@ fn track_json(e: &Engine, t: &Track, full: bool) -> Value {
 
 pub fn session(e: &Engine, full: bool) -> Value {
     let s = e.session();
+    // Files can list key changes in a different order than the timeline.
+    let mut key_signatures = s.key_signatures.iter().collect::<Vec<_>>();
+    key_signatures.sort_by_key(|(at, _)| *at);
     json!({
-        "name": s.name, "path": e.path, "dirty": e.is_dirty(), "sample_rate": s.sample_rate.hz(), "bit_depth": s.bit_depth,
+        "name": s.name, "path": e.path, "dirty": e.is_dirty(), "autosave_error": e.recovery.error(), "sample_rate": s.sample_rate.hz(), "bit_depth": s.bit_depth,
         "frame_rate": s.frame_rate.label(), "tempo": s.tempo.tempos(), "meter": s.tempo.meters(), "main_format": s.main_format().label(),
-        "length_samples": s.content_end(),
+        "key_signatures": key_signatures.into_iter().map(|(at, key)| json!({"at": at, "key": key})).collect::<Vec<_>>(),
+        "length_samples": s.content_end(), "comments": s.comments,
         "tracks": s.tracks.iter().map(|t| track_json(e, t, full)).collect::<Vec<_>>(),
         "busses": s.busses.iter().map(|b| json!({"id": b.id, "name": b.name, "format": b.format.label()})).collect::<Vec<_>>(),
         "markers": s.markers.iter().map(|m| json!({"id": m.id, "number": m.number, "name": m.name, "kind": m.kind, "start": m.start, "end": m.end})).collect::<Vec<_>>(),
@@ -157,6 +164,17 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn session_orders_imported_key_signatures_without_reordering_the_document() {
+        let mut e = Engine::default();
+        let stored = vec![(48000, "E minor".to_string()), (0, "A minor".to_string())];
+        e.session_mut().key_signatures = stored.clone();
+        for full in [false, true] {
+            assert_eq!(session(&e, full)["key_signatures"], json!([{"at": 0, "key": "A minor"}, {"at": 48000, "key": "E minor"}]));
+        }
+        assert_eq!(e.session().key_signatures, stored);
+    }
+
+    #[test]
     fn session_text_counts_only_audio_track_clips() {
         let mut e = Engine::default();
         let t = e.execute("track.new", &json!({"kind": "midi"})).unwrap()["tracks"][0].clone();
@@ -167,6 +185,13 @@ mod tests {
         let demo = crate::demo::demo_engine();
         let n: usize = demo.session().tracks.iter().filter(|t| t.kind == soundcraft_model::TrackKind::Audio).map(|t| t.clips().len()).sum();
         assert!(session_text(&demo).contains(&format!("# OF AUDIO CLIPS:\t{n}\n")));
+    }
+
+    #[test]
+    fn the_session_tells_its_comments() {
+        let mut e = Engine::default();
+        e.execute("session.comments", &json!({"comments": "Mix 2"})).unwrap();
+        assert_eq!(session(&e, false)["comments"], "Mix 2");
     }
 
     #[test]

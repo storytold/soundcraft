@@ -3,7 +3,7 @@
 
 use super::{SoundApp, TrackId, Ui, json};
 use egui::{Key, Modifiers, Popup, PopupCloseBehavior, Pos2, SetOpenCommand};
-use soundcraft_engine::cmd::{PathRef, path_view};
+use soundcraft_engine::cmd::{PathRef, feeds_output, path_view};
 
 /// How the menu was opened: at the pointer by a secondary click, or under the selector by the
 /// keyboard, which gives focus back to the selector when the menu closes. Escape gives it back
@@ -34,9 +34,9 @@ impl PathActions {
         let s = app.engine.session();
         let none = Self { path: None, rename: None, show: (false, false), users: 0 };
         let Some(track) = s.track(id) else { return none };
-        // A track with no audio path (video, VCA, MIDI) is no user of the path its selector shows, as the
-        // commands count users, so the menu offers nothing there: Show only would hide this very track.
-        if !track.kind.is_audio_path() {
+        // A track that feeds no output (video, VCA, MIDI with no instrument) is no user of the path its selector shows, as
+        // the commands count users, so the menu offers nothing there: Show only would hide this very track.
+        if !feeds_output(track) {
             return none;
         }
         // A MIDI or instrument track's input is a MIDI device and channel, not an audio path.
@@ -169,7 +169,7 @@ fn path_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId, input: bool, focus_fi
                 Ok(done) => {
                     let n = done["unreachable"].as_array().map_or(0, Vec::len);
                     if n > 0 {
-                        app.ui.status = crate::localized_format!("{n} track(s) using this path are nested in too many folders to be shown.", n = n);
+                        app.ui.say(crate::localized_format!("{n} track(s) using this path are nested in too many folders to be shown.", n = n));
                     }
                 }
             }
@@ -198,7 +198,7 @@ mod tests {
         let mut new =
             |name: &str, kind: &str| TrackId(app.run("track.new", json!({"name": name, "kind": kind})).unwrap()["tracks"][0].as_u64().unwrap());
         let ids = [new("Kick", "audio"), new("Snare", "audio"), new("Verb", "aux"), new("Vox", "audio")];
-        app.run("track.output", json!({"tracks": [ids[0].0, ids[1].0], "output": "Drums"})).unwrap();
+        app.run("track.output", json!({"tracks": [ids[0].0, ids[1].0], "output": "Drums", "create_bus": true})).unwrap();
         app.run("track.input", json!({"tracks": [ids[2].0], "input": "Drums"})).unwrap();
         app.run("edit.select", json!({"tracks": [ids[3].0], "exact": true})).unwrap();
         app.ui.window = window;
@@ -552,7 +552,7 @@ mod tests {
         // session can hold one, so the names are set on the session directly.
         for (track, bus) in [(to_main, "Main"), (to_master, "Master"), (to_out, "Out 1-2")] {
             let temp = format!("Temp {bus}");
-            app.run("track.output", json!({"tracks": [track.0], "output": temp})).unwrap();
+            app.run("track.output", json!({"tracks": [track.0], "output": temp, "create_bus": true})).unwrap();
             let b = app.engine.session_mut().busses.iter_mut().find(|b| b.name == temp).expect("the temporary bus");
             b.name = bus.into();
         }
@@ -678,6 +678,33 @@ mod tests {
             assert!(h.get_by_role_and_label(Role::Button, entry).accesskit_node().is_disabled(), "{entry}");
         }
         assert!(!h.state().engine.session().track(TrackId(vca)).unwrap().hidden);
+    }
+
+    /// A MIDI track uses the path its Output selector shows once it has an instrument of its own; until then the menu
+    /// offers nothing there.
+    #[test]
+    fn the_menu_of_a_midi_tracks_output_works_once_the_track_has_an_instrument() {
+        let (mut h, [kick, snare, verb, _]) = harness(MainWindow::Mix);
+        let synth = h.state_mut().run("track.new", json!({"name": "Synth", "kind": "midi"})).unwrap()["tracks"][0].as_u64().unwrap();
+        h.state_mut().run("track.output", json!({"tracks": [synth], "output": "Drums"})).unwrap();
+        for plays in [false, true] {
+            if plays {
+                h.state_mut().run("mix.instrument", json!({"track": synth, "plugin": "drum_synth"})).unwrap();
+            }
+            h.run_steps(3);
+            h.get_by_role_and_label(Role::ComboBox, "Output for Synth").click_secondary();
+            h.run_steps(2);
+            for entry in ["Rename…", "Select tracks using this path", "Show only tracks using this path"] {
+                assert_eq!(h.get_by_role_and_label(Role::Button, entry).accesskit_node().is_disabled(), !plays, "{entry}, plays: {plays}");
+            }
+            if !plays {
+                h.key_press(Key::Escape);
+                h.run_steps(2);
+            }
+        }
+        h.get_by_role_and_label(Role::Button, "Select tracks using this path").click();
+        h.run_steps(2);
+        assert_eq!(selected(&h), [kick, snare, verb, TrackId(synth)]);
     }
 
     /// Entries that do not apply to the path are disabled: a track with no output has no path.

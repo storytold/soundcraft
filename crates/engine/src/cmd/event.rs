@@ -1,13 +1,16 @@
 //! Event menu: time/tempo operations, MIDI operations, markers.
 use super::{
-    CommandSpec, always, bad, clip_ids_param, f32_or, f64_or, has_selection, has_tracks, i64_or, position_param, range_param, str_param, track_param,
+    CommandSpec, always, bad, clip_ids_param, comments_param, f32_or, f64_or, has_selection, has_tracks, i64_or, position_param, range_param,
+    str_param, track_param,
 };
 
+use crate::keys::Key;
 use crate::{Engine, Result, cmd};
 use serde_json::{Value, json};
-use soundcraft_midi::ops::{DurationOp, QuantizeOptions, VelocityOp};
-use soundcraft_model::{ClipContent, MarkerKind};
-use soundcraft_time::TICKS_PER_QUARTER;
+use soundcraft_midi::ops::{ClipEnd, DurationOp, HumanizeOptions, QuantizeOptions, VelocityOp};
+use soundcraft_model::{ClipContent, ClipId, MarkerKind, Session, TrackId};
+use soundcraft_time::{MeterEvent, Range, SampleRate, Samples, TICKS_PER_QUARTER, TempoMap, TimeError};
+use std::sync::Arc;
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
@@ -18,12 +21,34 @@ pub fn specs() -> Vec<CommandSpec> {
             let tick = s.tempo.samples_to_ticks(at, s.sample_rate);
             Ok(json!({"removed": s.tempo.remove_tempo(tick)}))
         }),
+        cmd!(
+            "event.tempo_move",
+            "Move Tempo Change",
+            [],
+            None,
+            "{from: position of a tempo change after the first, to: position on the current timeline; it lands on the bar and beat that are there now}",
+            always,
+            tempo_move
+        ),
+        cmd!(
+            noundo "event.tap_tempo",
+            "Tap Tempo",
+            [],
+            None,
+            "{time_ms: tap time in ms on any steady clock, at?: position (default playhead)}",
+            always,
+            tap_tempo
+        ),
         cmd!("event.meter", "Change Meter...", ["Event", "Time Operations"], None, "{numerator, denominator, at?: position}", always, meter),
-        cmd!("event.tempo_scale", "Scale...", ["Event", "Tempo Operations"], None, "{factor}", always, |e, p| {
-            let f = f64_or(p, "factor", 1.0);
-            e.session_mut().tempo.scale_tempos(f).map_err(|err| bad("event.tempo_scale", err.to_string()))?;
-            Ok(json!({}))
-        }),
+        cmd!(
+            "event.tempo_scale",
+            "Scale...",
+            ["Event", "Tempo Operations"],
+            None,
+            "{factor, start?, end?} — multiplies the tempos inside the selection by `factor`; all of the session's when nothing is selected",
+            always,
+            super::event_more::tempo_scale
+        ),
         cmd!("event.tempo_constant", "Constant...", ["Event", "Tempo Operations"], None, "{bpm, start?, end?}", always, tempo_constant),
         cmd!("event.insert_time", "Insert Time...", ["Event", "Time Operations"], None, "{start?, length | end}", has_tracks, insert_time),
         cmd!("event.cut_time", "Cut Time...", ["Event", "Time Operations"], None, "{start?, end?}", has_tracks, cut_time),
@@ -32,14 +57,11 @@ pub fn specs() -> Vec<CommandSpec> {
             "Quantize...",
             ["Event", "MIDI Operations"],
             Some("Alt+0"),
-            "{grid?: 1/16 | ticks, strength?: 100, swing?: 0, clips?}",
+            "{grid?: 1/16 | ticks, strength?: 100, swing?: 0, clips?} — 960 ticks per quarter note → {notes, note_map, left_in_place?}; left_in_place counts the notes kept where they were because their grid line is outside the clip, and is left out when it is 0",
             has_selection,
             quantize
         ),
-        cmd!("event.transpose", "Transpose...", ["Event", "MIDI Operations"], Some("Alt+T"), "{semitones, clips?}", has_selection, |e, p| {
-            let st = i64_or(p, "semitones", 0).clamp(-127, 127) as i32;
-            midi_op(e, p, move |n| soundcraft_midi::ops::transpose(n, st))
-        }),
+        cmd!("event.transpose", "Transpose...", ["Event", "MIDI Operations"], Some("Alt+T"), "{semitones, clips?}", has_selection, transpose),
         cmd!(
             "event.change_velocity",
             "Change Velocity...",
@@ -54,12 +76,21 @@ pub fn specs() -> Vec<CommandSpec> {
             "Change Duration...",
             ["Event", "MIDI Operations"],
             Some("Alt+P"),
-            "{set?|add?|scale?|legato?: gap, clips?}",
+            "{set?: ticks|add?: ticks|scale?: factor|legato?: gap in ticks, clips?} — 960 ticks per quarter note",
             has_selection,
             duration
         ),
+        cmd!(
+            "event.humanize",
+            "Humanize",
+            [],
+            None,
+            "{velocity?: ±steps, timing?: ±ticks, duration?: ±% of each note's length, seed?: 0, clip?, indices?: [n], clips?} (no amount given: ±10 each; one given: those left out stay off)",
+            has_selection,
+            humanize
+        ),
         cmd!("event.remove_duplicate_notes", "Remove Duplicate Notes", ["Event"], None, "{clips?}", has_selection, |e, p| {
-            let ids = clip_ids_param(e, p);
+            let ids = clip_ids_param(e, "event.remove_duplicate_notes", p)?;
             let s = e.session_mut();
             let mut n = 0;
             for id in ids {
@@ -71,27 +102,49 @@ pub fn specs() -> Vec<CommandSpec> {
             }
             Ok(json!({"removed": n}))
         }),
-        cmd!("event.add_key_change", "Add Key Change...", ["Event"], None, "{key: 'C major', at?}", always, |e, p| {
-            let key = str_param(p, "key").unwrap_or("C major").to_string();
-            let at = position_param(e, "event.add_key_change", p, "at")?.unwrap_or(0);
-            let s = e.session_mut();
-            s.key_signatures.retain(|(t, _)| *t != at);
-            s.key_signatures.push((at, key));
-            s.key_signatures.sort_by_key(|k| k.0);
-            Ok(json!({}))
+        cmd!(
+            "event.add_key_change",
+            "Add Key Change...",
+            ["Event"],
+            None,
+            "{key?: 'F# minor' (default C major), at?: position (default session start)} — replaces a key change already there",
+            always,
+            add_key_change
+        ),
+        cmd!(
+            "event.key_change_edit",
+            "Edit Key Change",
+            [],
+            None,
+            "{at: the key change's position, key?: 'F# minor', to?: new position}",
+            always,
+            edit_key_change
+        ),
+        cmd!("event.key_change_remove", "Remove Key Change", [], None, "{at: the key change's position}", always, |e, p| {
+            let i = key_change_at(e, "event.key_change_remove", p)?;
+            let (_, key) = e.session_mut().key_signatures.remove(i);
+            Ok(json!({"removed": key}))
         }),
         cmd!("event.renumber_bars", "Renumber Bars...", ["Event"], None, "{}", always, |_, _| Ok(json!({"note": "bars start at 1"}))),
         cmd!("event.all_notes_off", "All MIDI Notes Off", ["Event"], Some("Cmd+Shift+."), "{}", always, |e, _| {
             e.transport_requests.push(crate::TransportRequest::AllNotesOff);
             Ok(json!({}))
         }),
-        cmd!("event.midi_note", "Add MIDI Note", [], None, "{clip, pitch, start_ticks, length_ticks, velocity?: 100}", has_selection, add_note),
+        cmd!(
+            "event.midi_note",
+            "Add MIDI Note",
+            [],
+            None,
+            "{clip, pitch, start_ticks, length_ticks, velocity?: 100} — 960 ticks per quarter note",
+            has_selection,
+            add_note
+        ),
         cmd!(
             "markers.add",
             "New Memory Location",
             [],
             Some("Enter"),
-            "{name?, at?, start?, end?, kind?: marker|selection|none, ruler?: 1..5, number?: unused n >= 1, comments?, color?: [r,g,b], track?: id | name — puts the marker in that track's marker lane instead of a ruler}",
+            "{name?, at?, start?, end?, kind?: marker|selection|none, ruler?: 1..5, number?: unused n >= 1, comments?: at most 4096 characters, color?: [r,g,b], track?: id | name — puts the marker in that track's marker lane instead of a ruler}",
             always,
             add_marker
         ),
@@ -101,13 +154,13 @@ pub fn specs() -> Vec<CommandSpec> {
             "Edit Memory Location",
             [],
             None,
-            "{number | id, name?, renumber?: unused n >= 1, kind?: marker|selection|none, comments?, at?, start?, end?, ruler?: 1..5, color?: [r,g,b] | null, track?: id | name | null — moves it to that track's marker lane, or back to its ruler with null}",
+            "{number | id, name?, renumber?: unused n >= 1, kind?: marker|selection|none, comments?: at most 4096 characters, at?, start?, end?, ruler?: 1..5, color?: [r,g,b] | null, track?: id | name | null — moves it to that track's marker lane, or back to its ruler with null}",
             always,
             edit_marker
         ),
         cmd!(noundo "markers.recall", "Recall Memory Location", [], Some("Period + n + Period"), "{number}", always, recall_marker),
-        cmd!(noundo "markers.next", "Go to Next Marker", [], None, "{}", always, |e, _| step_marker(e, 1)),
-        cmd!(noundo "markers.previous", "Go to Previous Marker", [], None, "{}", always, |e, _| step_marker(e, -1)),
+        cmd!(noundo "markers.next", "Go to Next Marker", ["Event"], Some("Alt+."), "{}", not_recording, |e, _| step_marker(e, 1)),
+        cmd!(noundo "markers.previous", "Go to Previous Marker", ["Event"], Some("Alt+,"), "{}", not_recording, |e, _| step_marker(e, -1)),
     ]
 }
 
@@ -118,6 +171,94 @@ fn tempo(e: &mut Engine, p: &Value) -> Result<Value> {
     let tick = s.tempo.samples_to_ticks(at, s.sample_rate);
     s.tempo.set_tempo(tick, bpm).map_err(|err| bad("event.tempo", err.to_string()))?;
     Ok(json!({"tick": tick, "bpm": bpm}))
+}
+
+/// A tap this long after the previous one (or earlier than it) starts a new series.
+pub const TAP_RESET_MS: f64 = 2_000.0;
+/// Moves the tempo change at `from` to the bar and beat now at `to`, keeping its tempo. The first
+/// one stays put, and one dropped on another is refused rather than replacing it.
+fn tempo_move(e: &mut Engine, p: &Value) -> Result<Value> {
+    let id = "event.tempo_move";
+    let from = position_param(e, id, p, "from")?.ok_or_else(|| bad(id, "`from` is required"))?;
+    let to = position_param(e, id, p, "to")?.ok_or_else(|| bad(id, "`to` is required"))?;
+    let s = e.session();
+    let sr = s.sample_rate;
+    let events = s.tempo.tempos();
+    let Some(event) = events.iter().find(|x| s.tempo.tick_to_samples(x.tick, sr) == from).copied() else {
+        return Err(bad(id, "there is no tempo change at `from`"));
+    };
+    if event.tick == 0 {
+        return Err(bad(id, "the first tempo stays at the start of the session"));
+    }
+    let tick = s.tempo.samples_to_ticks(to, sr).max(0);
+    if tick == event.tick {
+        return Ok(json!({"at": from, "bpm": event.bpm}));
+    }
+    if events.iter().any(|x| x.tick == tick) {
+        return Err(bad(id, "another tempo change is already there"));
+    }
+    let tempo = &mut e.session_mut().tempo;
+    tempo.remove_tempo(event.tick);
+    tempo.set_tempo(tick, event.bpm).map_err(|err| bad(id, err.to_string()))?;
+    Ok(json!({"at": tempo.tick_to_samples(tick, sr), "bpm": event.bpm}))
+}
+
+/// The tempo comes from the intervals between at most this many recent taps.
+pub const TAP_WINDOW: usize = 8;
+
+/// Records a tap; from the second tap of a series on, sets the tempo change in effect at `at`
+/// (default the playhead) to the average of the recent intervals, clamped to the tempo range.
+/// A series is one undo step; a tap that lands on another tempo change than the series has been setting starts a new series.
+fn tap_tempo(e: &mut Engine, p: &Value) -> Result<Value> {
+    let id = "event.tap_tempo";
+    let now = f64_or(p, "time_ms", f64::NAN);
+    if !now.is_finite() {
+        return Err(bad(id, "time_ms (a finite number) is required"));
+    }
+    let at = position_param(e, id, p, "at")?.unwrap_or(e.transport.position);
+    let s = e.session();
+    let tick = s.tempo.samples_to_ticks(at, s.sample_rate);
+    let event = s.tempo.tempos().iter().rev().find(|x| x.tick <= tick).map_or(0, |x| x.tick);
+    // A tap that lands on another tempo change than the series has been setting (playback crossed it) starts a
+    // new series there: it changes that section only after a second tap inside it, in its own undo step.
+    let fresh = e.tap_times.last().is_none_or(|&last| now <= last || now - last > TAP_RESET_MS) || e.tap_event.is_some_and(|prev| prev != event);
+    if fresh {
+        e.tap_times.clear();
+        e.tap_step = None;
+    }
+    e.tap_event = Some(event);
+    e.tap_times.push(now);
+    if e.tap_times.len() > TAP_WINDOW {
+        let excess = e.tap_times.len() - TAP_WINDOW;
+        e.tap_times.drain(..excess);
+    }
+    let taps = e.tap_times.len();
+    // One tap alone only starts the count.
+    let [first, .., last] = e.tap_times[..] else {
+        return Ok(json!({"taps": taps}));
+    };
+    let interval = (last - first) / (taps - 1) as f64;
+    let bpm = (60_000.0 / interval).clamp(5.0, 1000.0);
+    if e.session().tempo.tempo_at_tick(event) == bpm {
+        return Ok(json!({"taps": taps, "tick": event, "bpm": bpm}));
+    }
+    let before = Arc::clone(&e.doc);
+    e.session_mut().tempo.set_tempo(event, bpm).map_err(|err| bad(id, err.to_string()))?;
+    // The first change of a series is an undo step; later taps join it while that step is still the
+    // last one, no undone edit waits in redo and the document is as the last tap left it. Navigation in
+    // between (follow-scroll during playback) doesn't split the series; any other change does.
+    let joined = e.tap_step.take().filter(|(step, left)| {
+        e.redo.is_empty() && e.undo.last().is_some_and(|last| Arc::ptr_eq(&last.doc, step)) && crate::same_document(left, &before)
+    });
+    let step = joined.map_or_else(
+        || {
+            e.push_undo("Tap Tempo", Arc::clone(&before));
+            Arc::clone(&before)
+        },
+        |(step, _)| step,
+    );
+    e.tap_step = Some((step, Arc::clone(&e.doc)));
+    Ok(json!({"taps": taps, "tick": event, "bpm": bpm}))
 }
 
 fn tempo_constant(e: &mut Engine, p: &Value) -> Result<Value> {
@@ -156,6 +297,73 @@ fn meter(e: &mut Engine, p: &Value) -> Result<Value> {
     Ok(json!({"meter": format!("{num}/{den}")}))
 }
 
+/// The key `p` names, `None` when it names none; an error when the text is not a key.
+fn key_param(cmd: &str, p: &Value) -> Result<Option<Key>> {
+    let Some(v) = p.get("key") else { return Ok(None) };
+    let key = v.as_str().and_then(Key::parse);
+    key.map(Some).ok_or_else(|| bad(cmd, format!("{v} is not a key: give a note and major or minor, like \"F# minor\"")))
+}
+
+/// The index of the key change `p` points at with `at`. A session file may hold several there: the last one is in force.
+fn key_change_at(e: &Engine, cmd: &str, p: &Value) -> Result<usize> {
+    let at = position_param(e, cmd, p, "at")?.ok_or_else(|| bad(cmd, "give `at`, the key change's position"))?;
+    e.session().key_signatures.iter().rposition(|(t, _)| *t == at).ok_or_else(|| bad(cmd, "there is no key change at that position"))
+}
+
+fn add_key_change(e: &mut Engine, p: &Value) -> Result<Value> {
+    let key = key_param("event.add_key_change", p)?.unwrap_or_default().to_string();
+    let at = position_param(e, "event.add_key_change", p, "at")?.unwrap_or(0);
+    if at < 0 {
+        return Err(bad("event.add_key_change", "a key change can't be before the start of the session"));
+    }
+    // The same key at the same place changes nothing, so it leaves no undo step. A session file may hold several
+    // there: then the new one replaces them all.
+    let there: Vec<&String> = e.session().key_signatures.iter().filter(|(t, _)| *t == at).map(|(_, k)| k).collect();
+    if there != [&key] {
+        let keys = &mut e.session_mut().key_signatures;
+        keys.retain(|(t, _)| *t != at);
+        keys.push((at, key.clone()));
+        keys.sort_by_key(|k| k.0);
+    }
+    Ok(json!({"key": key, "at": at}))
+}
+
+fn edit_key_change(e: &mut Engine, p: &Value) -> Result<Value> {
+    let cmd = "event.key_change_edit";
+    let i = key_change_at(e, cmd, p)?;
+    let (from, was) = e.session().key_signatures[i].clone();
+    let key = key_param(cmd, p)?.map_or_else(|| was.clone(), |k| k.to_string());
+    let to = position_param(e, cmd, p, "to")?.unwrap_or(from);
+    if to < 0 && to != from {
+        return Err(bad(cmd, "a key change can't be before the start of the session"));
+    }
+    if to != from && e.session().key_signatures.iter().any(|(t, _)| *t == to) {
+        return Err(bad(cmd, "another key change is already there"));
+    }
+    if (to, &key) != (from, &was) {
+        let keys = &mut e.session_mut().key_signatures;
+        keys[i] = (to, key.clone());
+        keys.sort_by_key(|k| k.0);
+    }
+    Ok(json!({"key": key, "at": to}))
+}
+
+/// Runs `edit`, which changes the clips of the playlist `track` shows, on each of its playlists: the takes on the
+/// others stay in time with the song.
+fn on_every_playlist(s: &mut Session, track: TrackId, mut edit: impl FnMut(&mut Session)) {
+    let Some((shown, n)) = s.track(track).map(|t| (t.active_playlist, t.playlists.len())) else { return };
+    let show = |s: &mut Session, playlist| {
+        if let Some(t) = s.track_mut(track) {
+            t.active_playlist = playlist;
+        }
+    };
+    for playlist in 0..n {
+        show(s, playlist);
+        edit(s);
+    }
+    show(s, shown);
+}
+
 fn insert_time(e: &mut Engine, p: &Value) -> Result<Value> {
     let r = range_param(e, "event.insert_time", p)?;
     if r.is_empty() {
@@ -164,11 +372,13 @@ fn insert_time(e: &mut Engine, p: &Value) -> Result<Value> {
     let s = e.session_mut();
     let ids: Vec<_> = s.tracks.iter().map(|t| t.id).collect();
     for t in ids {
-        crate::edit::separate_all_at(s, t, r.start);
-        crate::edit::insert_silence(s, t, r);
+        on_every_playlist(s, t, |s| {
+            crate::edit::separate_all_at(s, t, r.start);
+            crate::edit::insert_silence(s, t, r);
+        });
         if let Some(tr) = s.track_mut(t) {
             for l in &mut tr.automation {
-                l.shift_from(r.start, r.len());
+                crate::edit::insert_time_in_lane(l, r);
             }
         }
     }
@@ -185,7 +395,90 @@ fn insert_time(e: &mut Engine, p: &Value) -> Result<Value> {
             *at = at.saturating_add(r.len());
         }
     }
+    move_song_start_with(s, r.start, r.start, r.len());
+    move_tempo_and_meter(s, r.start, r.start, r.end).map_err(|err| bad("event.insert_time", err.to_string()))?;
     Ok(json!({"inserted": r.len()}))
+}
+
+/// Moves the tempo and meter changes with the clips when the time from `from` to `upto` goes and what comes after it
+/// starts at `to`: the changes before `from` stay, and from `to` on the tempo and the meter are those from `upto` on.
+///
+/// The map keeps its changes on whole ticks, so `from`, `upto` and `to` are rounded to ticks and each change moves by
+/// the whole number of ticks between `upto` and `to`. The clips move by the exact number of samples: when the edit is
+/// not on a tick, a moved change can be up to about one tick (some 25 samples at 120 bpm and 48 kHz) off the music it
+/// moves with.
+pub(super) fn move_tempo_and_meter(s: &mut Session, from: Samples, upto: Samples, to: Samples) -> std::result::Result<(), TimeError> {
+    let (map, sr) = (&mut s.tempo, s.sample_rate);
+    let (from, upto) = (map.samples_to_ticks(from, sr), map.samples_to_ticks(upto, sr));
+    let (bpm, meter) = (map.tempo_at_tick(upto), map.meter_at_tick(upto));
+    // A map always keeps the tempo and the meter at its start.
+    let tempos: Vec<_> = map.tempos().iter().filter(|t| t.tick >= from.max(1)).copied().collect();
+    let meters: Vec<_> = map.meters().iter().filter(|m| m.tick >= from.max(1)).copied().collect();
+    for t in &tempos {
+        map.remove_tempo(t.tick);
+    }
+    // From the last one back, as removing a meter moves those after it.
+    for m in meters.iter().rev() {
+        map.remove_meter(m.tick);
+    }
+    // Only now: time that is put in has the tempo before it.
+    let to = map.samples_to_ticks(to, sr);
+    if map.tempo_at_tick(to) != bpm {
+        map.set_tempo(to, bpm)?;
+    }
+    // Each change is moved on its own, so two could land on one bar line, and the later one would replace the
+    // earlier: a section of a single bar would be lost. Each change keeps at least one bar after the one before it.
+    let bar_after_last = |map: &TempoMap| map.meters().last().map_or(0, |m| m.tick.saturating_add(m.ticks_per_bar()));
+    // The changes that stay come before `to`, so the meter restored at `to` keeps one bar after the last of them, or
+    // it would replace it. The one at the start of the session is no exception, but a cut from the very start
+    // replaces it on purpose: it is at `to` itself then.
+    let kept = map.meters().last().filter(|m| m.tick < to).map_or(0, |m| m.tick.saturating_add(m.ticks_per_bar()));
+    let before = map.meter_at_tick(to);
+    let restored = (before.numerator, before.denominator) != (meter.numerator, meter.denominator);
+    if restored {
+        set_meter_near(map, to, kept, meter)?;
+    }
+    let last_tick = |map: &TempoMap| map.meters().last().map_or(0, |m| m.tick);
+    let by = to.saturating_sub(upto);
+    for t in tempos.iter().filter(|t| t.tick > upto) {
+        map.set_tempo(t.tick.saturating_add(by), t.bpm)?;
+    }
+    // Only the first meter change that moves is rounded to a bar line. The sections between the changes are whole
+    // bars, so a change that moves by as far as the one before it is on a bar line again, and every section keeps
+    // its length. A section that starts right at `upto` has its meter at `to` as that first change.
+    let mut meter_by = by;
+    if meter.tick == upto && restored {
+        meter_by = last_tick(map).saturating_sub(upto);
+    }
+    // A section that starts right at `upto`, or a meter restored at `to`, keeps at least one bar. Without one, the
+    // section is the same one as before `to`, so the first change after it can go to the nearest bar line. It still
+    // doesn't go before the changes that stay.
+    let mut earliest = if meter.tick == upto || restored { bar_after_last(map) } else { kept };
+    for m in meters.iter().filter(|m| m.tick > upto) {
+        set_meter_near(map, m.tick.saturating_add(meter_by), earliest, *m)?;
+        earliest = bar_after_last(map);
+        meter_by = last_tick(map).saturating_sub(m.tick);
+    }
+    Ok(())
+}
+
+/// Sets `meter` at the bar line nearest to `tick`, but not before `earliest`. The bar is that of the meter in force
+/// where the change goes, so it is the one whose bar lines are there.
+fn set_meter_near(map: &mut TempoMap, tick: i64, earliest: i64, meter: MeterEvent) -> std::result::Result<(), TimeError> {
+    let target = tick.max(earliest);
+    let half_a_bar = map.meter_at_tick(target).ticks_per_bar() / 2;
+    map.set_meter(target.saturating_add(half_a_bar), meter.numerator, meter.denominator)
+}
+
+/// Song Start marks where the song begins, so it goes along when time is put in or cut out before it: at `from` or
+/// later it moves by `by`, and one inside the time that was cut out, `start` to `from`, goes to the cut. Otherwise the
+/// next Move Song Start would count from a place the song isn't at.
+fn move_song_start_with(s: &mut Session, start: Samples, from: Samples, by: Samples) {
+    let at = s.edit.value("song.start", 0.0).max(0.0) as Samples;
+    let to = if at >= from { at.saturating_add(by) } else { at.min(start) }.max(0);
+    if to != at {
+        s.edit.values.insert("song.start".into(), to as f64);
+    }
 }
 
 fn cut_time(e: &mut Engine, p: &Value) -> Result<Value> {
@@ -196,15 +489,17 @@ fn cut_time(e: &mut Engine, p: &Value) -> Result<Value> {
     let s = e.session_mut();
     let ids: Vec<_> = s.tracks.iter().map(|t| t.id).collect();
     for t in ids {
-        crate::edit::clear_all_range(s, t, r, false);
-        crate::edit::shift_from(s, t, r.end, -r.len());
+        on_every_playlist(s, t, |s| {
+            crate::edit::clear_all_range(s, t, r, false);
+            crate::edit::shift_from(s, t, r.end, -r.len());
+        });
         if let Some(tr) = s.track_mut(t) {
             for l in &mut tr.automation {
-                l.clear_range(r.start, r.end);
-                l.shift_from(r.end, -r.len());
+                crate::edit::cut_time_from_lane(l, r);
             }
         }
     }
+    move_song_start_with(s, r.start, r.end, -r.len());
     s.markers.retain(|m| !r.contains(m.start));
     for m in &mut s.markers {
         if m.start >= r.end {
@@ -216,29 +511,88 @@ fn cut_time(e: &mut Engine, p: &Value) -> Result<Value> {
             m.end = r.start;
         }
     }
+    // The music after the cut keeps its key: the last change taken out goes to the cut, unless the music before it is
+    // in that key already or another change lands there.
+    let key_at = |s: &Session, at: i64| s.key_signatures.iter().filter(|(from, _)| *from < at).max_by_key(|(from, _)| *from).cloned();
+    let (before, last) = (key_at(s, r.start), key_at(s, r.end));
     s.key_signatures.retain(|(at, _)| !r.contains(*at));
     for (at, _) in &mut s.key_signatures {
         if *at >= r.end {
             *at -= r.len();
         }
     }
+    if let Some((_, key)) = last
+        && before.is_none_or(|(_, was)| was != key)
+        && !s.key_signatures.iter().any(|(at, _)| *at == r.start)
+    {
+        s.key_signatures.push((r.start, key));
+        s.key_signatures.sort_by_key(|(at, _)| *at);
+    }
+    move_tempo_and_meter(s, r.start, r.end, r.start).map_err(|err| bad("event.cut_time", err.to_string()))?;
     Ok(json!({"removed": r.len()}))
 }
 
-fn midi_op(e: &mut Engine, p: &Value, f: impl Fn(&mut [soundcraft_midi::Note])) -> Result<Value> {
-    let ids = clip_ids_param(e, p);
+fn midi_op(e: &mut Engine, cmd: &str, p: &Value, f: impl Fn(&mut [soundcraft_midi::Note])) -> Result<Value> {
+    midi_op_in_clip(e, cmd, p, false, |seq, _| f(&mut seq.notes))
+}
+
+/// Where a clip is on the timeline, and the real-time delay its track plays it with, in ticks.
+#[derive(Clone, Copy)]
+struct ClipPlace {
+    range: Range,
+    delay: i64,
+}
+
+impl ClipPlace {
+    fn of(s: &Session, id: ClipId) -> Option<Self> {
+        s.find_clip(id).map(|(track, clip)| Self { range: clip.range(), delay: soundcraft_mix::rtp_delay(s, track) })
+    }
+}
+
+/// [`midi_op`] for an operation that also needs to know where the clip plays. With `louder_last` (Quantize), notes that
+/// only come together through the operation go in the order of the velocity heard at their old places, the louder
+/// last; without it every note keeps its place in the clip's list, as after any other edit.
+fn midi_op_in_clip(
+    e: &mut Engine,
+    cmd: &str,
+    p: &Value,
+    louder_last: bool,
+    mut f: impl FnMut(&mut soundcraft_midi::Sequence, ClipPlace),
+) -> Result<Value> {
+    let mut ids = clip_ids_param(e, cmd, p)?;
+    // Each clip once: a clip the selection names twice would otherwise get the operation twice.
+    let mut seen = std::collections::HashSet::new();
+    ids.retain(|id| seen.insert(*id));
     let s = e.session_mut();
     let mut n = 0;
+    let mut maps = Vec::new();
     for id in ids {
+        let Some(place) = ClipPlace::of(s, id) else { continue };
         if let Some(c) = s.find_clip_mut(id)
             && let ClipContent::Midi { sequence } = &mut c.content
         {
-            f(&mut sequence.notes);
-            sequence.sort();
+            let was: Vec<_> = sequence.notes.iter().map(|n| (n.start, n.pitch)).collect();
+            let (notes, ctrls) = (sequence.notes.clone(), sequence.ctrls.clone());
+            f(sequence, place);
+            let edited = (sequence.notes.clone(), sequence.ctrls.clone());
+            let new_of = if louder_last { super::midi::sort_moved(sequence, &was) } else { super::midi::sort_tracked(sequence) };
+            maps.push(super::midi::note_map(id, new_of.into_iter().map(Some)));
             n += sequence.notes.len();
+            // The notes Step Swing moved are known by what they are now: the operation may change that too.
+            crate::clip_effects::follow_swing(s, id, (&notes, &edited.0), (&ctrls, &edited.1));
         }
     }
-    Ok(json!({"notes": n}))
+    Ok(json!({"notes": n, "note_map": maps}))
+}
+
+fn transpose(e: &mut Engine, p: &Value) -> Result<Value> {
+    let st = i64_or(p, "semitones", 0).clamp(-127, 127);
+    midi_op_in_clip(e, "event.transpose", p, false, |seq, _| {
+        let before = seq.notes.clone();
+        soundcraft_midi::ops::transpose(&mut seq.notes, st as i32);
+        // Polyphonic aftertouch goes with the key it belongs to.
+        super::midi::pressure_transposes(&mut seq.ctrls, &before, &seq.notes, st);
+    })
 }
 
 fn grid_ticks(p: &Value) -> i64 {
@@ -267,7 +621,49 @@ fn quantize(e: &mut Engine, p: &Value) -> Result<Value> {
         swing: (f32_or(p, "swing", 0.0) / 100.0).clamp(0.0, 1.0),
         ..QuantizeOptions::default()
     };
-    midi_op(e, p, move |n| soundcraft_midi::ops::quantize(n, &opts))
+    let (tempo, sr) = (e.session().tempo.clone(), e.session().sample_rate);
+    let mut stayed = 0;
+    let mut reply = midi_op_in_clip(e, "event.quantize", p, true, |seq, clip| {
+        let before = seq.notes.clone();
+        stayed += quantize_in_clip(&mut seq.notes, clip, &tempo, sr, &opts);
+        super::midi::pressure_follows(&mut seq.ctrls, &before, &seq.notes, false);
+    })?;
+    if stayed > 0 {
+        reply["left_in_place"] = json!(stayed);
+    }
+    Ok(reply)
+}
+
+/// Quantizes the notes of a clip to the session's beat: the grid counts from the start of the bar the clip begins in, as
+/// a clip can begin anywhere in a bar after a split, a trim or a recording. One that begins less than half a grid step
+/// ahead of a bar counts from that bar. A note the grid would take out of the clip, before its start or where it does not
+/// play, stays where it is, and so do the notes the clip hides past its end. Returns how many notes that play stayed.
+fn quantize_in_clip(notes: &mut [soundcraft_midi::Note], clip: ClipPlace, tempo: &TempoMap, sr: SampleRate, opts: &QuantizeOptions) -> usize {
+    let start = tempo.samples_to_ticks(clip.range.start, sr);
+    let bar = tempo.bar_beat_at_tick(start).bar;
+    let next = tempo.bar_start_tick(bar.saturating_add(1));
+    let (into_bar, to_next) = (start.saturating_sub(tempo.bar_start_tick(bar)), next.saturating_sub(start));
+    // Counted from the next bar the clip begins before 0, where notes can't be: two steps on, the grid is the same.
+    let into_bar = if to_next < into_bar.min(opts.grid_ticks / 2) { opts.grid_ticks.saturating_mul(2).saturating_sub(to_next) } else { into_bar };
+    let plays = |n: &soundcraft_midi::Note| {
+        tempo.tick_to_samples(start.saturating_add(soundcraft_mix::delayed_tick(n.start, clip.delay)), sr) < clip.range.end
+    };
+    let before = notes.to_vec();
+    for n in notes.iter_mut() {
+        n.start = n.start.saturating_add(into_bar);
+    }
+    soundcraft_midi::ops::quantize(notes, opts);
+    let mut stayed = 0;
+    for (n, old) in notes.iter_mut().zip(&before) {
+        n.start = n.start.saturating_sub(into_bar);
+        let played = plays(old);
+        // As the mixer does, a note before the clip's start plays at it; a grid line there is outside the clip all the same.
+        if !played || n.start < 0 || !plays(n) {
+            stayed += usize::from(played);
+            *n = *old;
+        }
+    }
+    stayed
 }
 
 fn velocity(e: &mut Engine, p: &Value) -> Result<Value> {
@@ -280,7 +676,7 @@ fn velocity(e: &mut Engine, p: &Value) -> Result<Value> {
     } else {
         VelocityOp::Limit { min: i64_or(p, "min", 1).clamp(1, 127) as u8, max: i64_or(p, "max", 127).clamp(1, 127) as u8 }
     };
-    midi_op(e, p, move |n| soundcraft_midi::ops::change_velocity(n, op))
+    midi_op(e, "event.change_velocity", p, move |n| soundcraft_midi::ops::change_velocity(n, op))
 }
 
 fn duration(e: &mut Engine, p: &Value) -> Result<Value> {
@@ -293,11 +689,218 @@ fn duration(e: &mut Engine, p: &Value) -> Result<Value> {
     } else {
         DurationOp::Legato { gap: i64_or(p, "legato", 0).max(0) }
     };
-    midi_op(e, p, move |n| soundcraft_midi::ops::change_duration(n, op))
+    midi_op(e, "event.change_duration", p, move |n| soundcraft_midi::ops::change_duration(n, op))
+}
+
+/// `event.humanize`'s amounts, seed and note indices, read from its parameters.
+struct HumanizeParams {
+    opts: HumanizeOptions,
+    seed: u64,
+    indices: Option<Vec<usize>>,
+}
+
+fn humanize_params(p: &Value) -> Result<HumanizeParams> {
+    let given = ["velocity", "timing", "duration"].iter().any(|k| p.get(*k).is_some_and(|v| !v.is_null()));
+    let amount = |key: &str| if given { f64_or(p, key, 0.0) } else { 10.0 };
+    let opts = HumanizeOptions {
+        velocity: amount("velocity").clamp(0.0, 127.0).round() as u8,
+        timing: amount("timing").clamp(0.0, TICKS_PER_QUARTER as f64).round() as i64,
+        duration: (amount("duration") / 100.0).clamp(0.0, 1.0) as f32,
+        clip_end: None,
+    };
+    if opts.velocity == 0 && opts.timing == 0 && opts.duration <= 0.0 {
+        return Err(bad(HUMANIZE, "nothing to change: give velocity, timing or duration above 0"));
+    }
+    let seed = p.get("seed").and_then(Value::as_u64).unwrap_or(0);
+    let indices = match p.get("indices").filter(|v| !v.is_null()) {
+        Some(_) => Some(super::midi::indices(p, HUMANIZE)?),
+        None => None,
+    };
+    Ok(HumanizeParams { opts, seed, indices })
+}
+
+const HUMANIZE: &str = "event.humanize";
+
+/// Humanizes `clip`'s `notes` as `event.humanize` does (the `indices` notes, or all of them),
+/// without re-sorting; returns the indices it was asked to change, ascending and each once. Notes
+/// stay where the clip plays them (`clip_end`). The seed mixes the requested `seed`, the clip and
+/// the notes, so the same state and parameters give the same result, applying again gives a new
+/// one, and copies of a clip differ.
+fn humanize_notes(notes: &mut [soundcraft_midi::Note], clip: ClipId, hp: &HumanizeParams, clip_end: Option<ClipEnd>) -> Vec<usize> {
+    let targets: Vec<usize> = match &hp.indices {
+        Some(idx) => {
+            let mut t: Vec<usize> = idx.iter().copied().filter(|&i| i < notes.len()).collect();
+            t.sort_unstable();
+            t.dedup();
+            t
+        }
+        None => (0..notes.len()).collect(),
+    };
+    if !targets.is_empty() {
+        let key = humanize_seed(hp.seed, clip, targets.iter().filter_map(|&i| notes.get(i)));
+        let opts = HumanizeOptions { clip_end, ..hp.opts };
+        soundcraft_midi::ops::humanize(notes, Some(&targets), &opts, key);
+    }
+    targets
+}
+
+/// What `event.humanize` with `p` would make of `clip`'s notes, without changing anything: its
+/// notes in their current order (not re-sorted, so indices still match), for a live preview. It
+/// refuses what `event.humanize` refuses.
+pub fn humanize_preview(s: &soundcraft_model::Session, clip: ClipId, p: &Value) -> Result<Vec<soundcraft_midi::Note>> {
+    let hp = humanize_params(p)?;
+    match s.find_clip(clip).map(|(_, c)| &c.content) {
+        Some(ClipContent::Midi { sequence }) => {
+            let mut notes = sequence.notes.clone();
+            if humanize_notes(&mut notes, clip, &hp, playing_end(s, clip)).is_empty() {
+                return Err(no_notes(&hp, true));
+            }
+            Ok(notes)
+        }
+        _ => Err(bad(HUMANIZE, "not a MIDI clip")),
+    }
+}
+
+/// Randomises velocities, start times and lengths: of the `indices` notes of one `clip`, or of every
+/// note in the target clips.
+fn humanize(e: &mut Engine, p: &Value) -> Result<Value> {
+    let hp = humanize_params(p)?;
+    let ids = match (&hp.indices, p.get("clip").and_then(Value::as_u64)) {
+        (Some(_), Some(clip)) if p.get("clips").is_none_or(Value::is_null) => vec![ClipId(clip)],
+        (Some(_), _) => return Err(bad(HUMANIZE, "`indices` needs a single `clip`")),
+        (None, _) => clip_ids_param(e, HUMANIZE, p)?,
+    };
+    // Humanize copies first: only clips whose notes change are written, so a pass that changes
+    // nothing (amounts too small to move a note, say) leaves the undo history alone.
+    let (mut picked, mut changed, mut edits) = (0, 0, Vec::new());
+    for id in ids {
+        let Some(ClipContent::Midi { sequence }) = e.session().find_clip(id).map(|(_, c)| &c.content) else { continue };
+        let mut notes = sequence.notes.clone();
+        let targets = humanize_notes(&mut notes, id, &hp, playing_end(e.session(), id));
+        let moved = targets.iter().filter(|&&i| notes.get(i) != sequence.notes.get(i)).count();
+        (picked, changed) = (picked + targets.len(), changed + moved);
+        edits.push((id, notes, targets, moved > 0));
+    }
+    if picked == 0 {
+        // Given no clips, it acts on the clips selected or under the edit selection (as
+        // `clip_ids_param` picks them), so that, not a parameter, has no notes. Only `indices`
+        // picks notes: notes selected in an editor are not part of the selection.
+        let given = p.get("clips").and_then(Value::as_array).is_some() || p.get("clip").and_then(Value::as_u64).is_some();
+        return Err(no_notes(&hp, given));
+    }
+    let (mut indices, mut maps) = (Vec::new(), Vec::new());
+    for (id, notes, targets, moved) in edits {
+        if !moved {
+            // Unchanged, the picked notes are still where they were.
+            indices = targets;
+            continue;
+        }
+        let Some(ClipContent::Midi { sequence }) = e.session_mut().find_clip_mut(id).map(|c| &mut c.content) else { continue };
+        let before = std::mem::replace(&mut sequence.notes, notes);
+        let after = sequence.notes.clone();
+        let new_of = super::midi::sort_tracked(sequence);
+        // The notes Step Swing moved are known by what they are now: a new length changes that.
+        crate::clip_effects::follow_swing(e.session_mut(), id, (&before, &after), (&[], &[]));
+        // Only `indices` gets told where its notes went; every changed clip says where each note went.
+        if hp.indices.is_some() {
+            indices = targets.iter().filter_map(|&i| new_of.get(i).copied()).collect();
+            indices.sort_unstable();
+        }
+        maps.push(super::midi::note_map(id, new_of.into_iter().map(Some)));
+    }
+    Ok(if hp.indices.is_some() {
+        json!({"notes": changed, "indices": indices, "note_map": maps})
+    } else {
+        json!({"notes": changed, "note_map": maps})
+    })
+}
+
+/// Why `event.humanize` has no note to change: none at its `indices`, none in the clips it was
+/// `given`, or, given none, none selected.
+fn no_notes(hp: &HumanizeParams, given: bool) -> crate::EngineError {
+    match (&hp.indices, given) {
+        (Some(_), _) => bad(HUMANIZE, "no note at those `indices` of the clip"),
+        (None, true) => bad(HUMANIZE, "no MIDI notes in the given clip or clips"),
+        (None, false) => crate::EngineError::Disabled(HUMANIZE.into(), "no MIDI notes in the selected clips or under the edit selection".into()),
+    }
+}
+
+/// Where the clip `clip` stops playing its notes, in ticks into the clip. Playback moves each note
+/// by its track's MIDI delay, but never before the clip's start; drops a note whose note-on then
+/// falls at or after the clip's end; and cuts a note-off after the end to the end, once it has
+/// scaled the length by the track's duration setting. Found in samples, since a clip can end
+/// between ticks. `None` if the clip is gone, or if it plays a note at every start or at none.
+fn playing_end(s: &soundcraft_model::Session, clip: ClipId) -> Option<ClipEnd> {
+    let (t, c) = s.find_clip(clip)?;
+    let (sr, end) = (s.sample_rate, c.end());
+    let base = s.tempo.samples_to_ticks(c.start, sr);
+    let rtp = super::track_more::rtp_of(s, t);
+    let delay = rtp.delay_ticks;
+    // Where playback puts a tick of the clip.
+    let sample = |tick: i64| s.tempo.tick_to_samples(base.saturating_add(tick.saturating_add(delay).max(0)), sr);
+    let guess = s.tempo.samples_to_ticks(end, sr).saturating_sub(base).saturating_sub(delay);
+    Some(ClipEnd {
+        at: first_not(guess, |tick| sample(tick) < end)?,
+        // Playback moves a note-off only if it falls after the clip's end.
+        last_off: first_not(guess, |tick| sample(tick) <= end)?.saturating_sub(1),
+        first_on: delay.saturating_neg(),
+        length_scale: rtp.duration_pct / 100.0,
+    })
+}
+
+/// The first tick at which `holds` no longer does, given that it holds up to some tick and not
+/// after: from `guess`, widen in doubling steps until it holds on one side and not on the other,
+/// then halve the gap. `None` if it holds at every tick or at none.
+fn first_not(guess: i64, holds: impl Fn(i64) -> bool) -> Option<i64> {
+    let (mut lo, mut hi, mut step) = (guess, guess, 1i64);
+    if holds(guess) {
+        while holds(hi) {
+            if hi == i64::MAX {
+                return None;
+            }
+            lo = hi;
+            hi = hi.saturating_add(step);
+            step = step.saturating_mul(2);
+        }
+    } else {
+        while !holds(lo) {
+            if lo == i64::MIN {
+                return None;
+            }
+            hi = lo;
+            lo = lo.saturating_sub(step);
+            step = step.saturating_mul(2);
+        }
+    }
+    while i128::from(hi) - i128::from(lo) > 1 {
+        // Between `lo` and `hi`, so it fits in an i64.
+        let mid = ((i128::from(lo) + i128::from(hi)) / 2) as i64;
+        if holds(mid) {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    Some(hi)
+}
+
+/// The random seed for one clip's humanize: `seed`, the clip and its notes mixed together
+/// (splitmix64, spelled out so it never changes with the toolchain).
+fn humanize_seed<'a>(seed: u64, clip: ClipId, notes: impl Iterator<Item = &'a soundcraft_midi::Note>) -> u64 {
+    fn mix(h: u64, x: u64) -> u64 {
+        let mut z = (h ^ x).wrapping_add(0x9E37_79B9_7F4A_7C15);
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+    notes.fold(mix(seed, clip.0), |h, n| {
+        let packed = u64::from(n.pitch) | u64::from(n.velocity) << 8 | u64::from(n.channel) << 16;
+        mix(mix(mix(h, n.start as u64), n.length as u64), packed)
+    })
 }
 
 fn add_note(e: &mut Engine, p: &Value) -> Result<Value> {
-    let ids = clip_ids_param(e, p);
+    let ids = clip_ids_param(e, "event.midi_note", p)?;
     let id = *ids.first().ok_or_else(|| bad("event.midi_note", "`clip` required"))?;
     let note = soundcraft_midi::Note {
         pitch: i64_or(p, "pitch", 60).clamp(0, 127) as u8,
@@ -310,9 +913,10 @@ fn add_note(e: &mut Engine, p: &Value) -> Result<Value> {
     let s = e.session_mut();
     match s.find_clip_mut(id).map(|c| &mut c.content) {
         Some(ClipContent::Midi { sequence }) => {
+            let added = sequence.notes.len();
             sequence.notes.push(note);
-            sequence.sort();
-            Ok(json!({"notes": sequence.notes.len()}))
+            let new_of = super::midi::sort_tracked(sequence);
+            Ok(json!({"notes": sequence.notes.len(), "note_map": [super::midi::note_map(id, new_of.into_iter().take(added).map(Some))]}))
         }
         _ => Err(bad("event.midi_note", "not a MIDI clip")),
     }
@@ -326,13 +930,14 @@ fn add_marker(e: &mut Engine, p: &Value) -> Result<Value> {
     let kind = kind_param(p, "markers.add")?.unwrap_or(MarkerKind::Marker);
     let number = number_param(e, p, "number", "markers.add", None)?;
     let color = color_param(p, "markers.add")?;
+    let comments = comments_param("markers.add", p)?;
     let (a, b) = match (at, st, en) {
         (Some(a), _, _) => (a, a),
         (None, Some(a), Some(b)) => (a, b),
         (None, Some(p), None) | (None, None, Some(p)) => (p, p),
         _ if kind == MarkerKind::Selection => (sel.start, sel.end),
         _ => {
-            let point = if e.transport.playing { e.transport.position } else { sel.start };
+            let point = if e.transport.playing { e.transport.position } else { crate::playback_range(e.session()).start };
             (point, point)
         }
     };
@@ -348,7 +953,7 @@ fn add_marker(e: &mut Engine, p: &Value) -> Result<Value> {
         m.ruler = i64_or(p, "ruler", 1).clamp(1, 5) as u8;
         m.track = track;
         m.number = number;
-        if let Some(c) = str_param(p, "comments") {
+        if let Some(c) = comments {
             m.comments = c.to_string();
         }
         if let Some(c) = color {
@@ -411,7 +1016,7 @@ fn edit_marker(e: &mut Engine, p: &Value) -> Result<Value> {
     if let Some(n) = str_param(p, "rename").or_else(|| str_param(p, "name")) {
         m.name = n.to_string();
     }
-    if let Some(c) = str_param(p, "comments") {
+    if let Some(c) = comments_param(cmd, p)? {
         m.comments = c.to_string();
     }
     if let Some(n) = number {
@@ -498,34 +1103,101 @@ fn number_param(e: &Engine, p: &Value, key: &str, cmd: &str, own: Option<soundcr
     Ok(Some(n))
 }
 
+/// How long after a marker, while playing, Previous Marker goes to the one before it.
+const JUST_PASSED_SECS: f64 = 0.5;
+
 fn recall_marker(e: &mut Engine, p: &Value) -> Result<Value> {
     let i = marker_index(e, p, "markers.recall")?;
     let s = e.session();
     let Some(m) = s.markers.get(i).cloned() else { return Err(bad("markers.recall", "gone")) };
-    let s = e.session_mut();
+    let recording = e.transport.recording;
+    let edit = &mut e.session_mut().edit;
     match m.kind {
-        MarkerKind::Marker => s.edit.selection = soundcraft_time::Range::point(m.start),
-        MarkerKind::Selection => s.edit.selection = soundcraft_time::Range::new(m.start, m.end),
+        MarkerKind::Marker => select_and_play(edit, soundcraft_time::Range::point(m.start)),
+        MarkerKind::Selection => select_and_play(edit, soundcraft_time::Range::new(m.start, m.end)),
+        // During a record pass a location without a place leaves the selection and the transport
+        // alone: a cue would mark the selection as moved, and Stop would not follow playback.
+        MarkerKind::None if recording => return Ok(json!({"at": m.start})),
         MarkerKind::None => {}
     }
-    s.edit.playhead = m.start;
-    e.transport_requests.push(crate::TransportRequest::Locate(m.start));
+    edit.playhead = m.start;
+    e.transport_requests.push(crate::TransportRequest::Cue(m.start));
     Ok(json!({"at": m.start}))
 }
 
-fn step_marker(e: &mut Engine, dir: i64) -> Result<Value> {
-    let cur = e.session().edit.selection.start;
+/// A marker is a place to edit at and to play from: it sets both selections, also while they are not linked.
+fn select_and_play(edit: &mut soundcraft_model::EditState, range: soundcraft_time::Range) {
+    edit.selection = range;
+    edit.timeline_selection = range;
+}
+
+/// Refuses a jump that would end a take, or one that a Record still waiting in this pass starts.
+fn not_recording(e: &Engine) -> std::result::Result<(), String> {
+    let starting = e.transport_requests.iter().any(|r| matches!(r, crate::TransportRequest::Record | crate::TransportRequest::RecordInto(_)));
+    if e.transport.recording || starting { Err("stop recording first".into()) } else { Ok(()) }
+}
+
+/// Whether the transport plays, and where it is, once the requests still waiting for the host have run: a Stop just
+/// asked for stays a stop, and two quick steps go two markers on. Last, whether that is the moving playhead.
+fn after_requests(e: &Engine) -> (bool, i64, bool) {
+    use crate::TransportRequest as R;
     let s = e.session();
+    let edit = &s.edit;
+    let mut insertion = crate::playback_range(s).start;
+    let (mut playing, mut moving) = (e.transport.playing, e.transport.playing);
+    // By one of the requests: a jump after it is still to come, also when Stop leaves the insertion point elsewhere.
+    let mut stopped = false;
+    let mut at = if playing { e.transport.position } else { insertion };
+    for r in &e.transport_requests {
+        let was = (playing, at);
+        match r {
+            R::Play | R::TogglePlay if !playing => playing = true,
+            R::PlaySelection | R::HalfSpeed => (playing, at) = (true, if playing { insertion } else { at }),
+            R::PlayFrom(to) => (playing, at) = (true, *to),
+            R::PlayRange(range) => (playing, at) = (true, range.start),
+            R::Locate(to) | R::Step(to) | R::GoToEnd(to) | R::Cue(to) if playing || stopped => at = *to,
+            R::ReturnToZero if playing || stopped => at = 0,
+            R::Stop | R::CancelTake | R::Pause | R::TogglePlay if playing => {
+                (playing, stopped) = (false, true);
+                // Play starts at the insertion point again, unless that stays where playback stopped.
+                if edit.insertion_follows_playback {
+                    insertion = at;
+                } else {
+                    at = insertion;
+                }
+            }
+            R::ResetSession => (playing, at) = (false, insertion),
+            _ => {}
+        }
+        moving &= was == (playing, at);
+    }
+    (playing, at, moving)
+}
+
+/// Goes to the next (`dir` > 0) or previous marker, counted from the playhead while playing and
+/// from the insertion point while stopped. Playback goes on from there, past the end of the
+/// selection or loop it started with. Refused while recording, where a jump would end the take.
+fn step_marker(e: &mut Engine, dir: i64) -> Result<Value> {
+    // Here too: a call that passes `at` or another target gets past a command's own check.
+    not_recording(e).map_err(|why| bad(if dir > 0 { "markers.next" } else { "markers.previous" }, why))?;
+    let s = e.session();
+    let (playing, cur, moving) = after_requests(e);
+    let starts = || s.markers.iter().map(|m| m.start);
+    let before = |at: i64| starts().filter(|t| *t < at).max();
     let target = if dir > 0 {
-        s.markers.iter().map(|m| m.start).filter(|t| *t > cur).min()
+        starts().filter(|t| *t > cur).min()
     } else {
-        s.markers.iter().map(|m| m.start).filter(|t| *t < cur).max()
+        // Playback has moved on since the last step back: a marker only just passed is where that
+        // step went, so go to the one before it when there is one.
+        let grace = if moving { s.sample_rate.samples(JUST_PASSED_SECS) } else { 0 };
+        before(cur).map(|near| if cur.saturating_sub(near) <= grace { before(near).unwrap_or(near) } else { near })
     };
     let Some(t) = target else { return Ok(json!({"moved": false})) };
-    let s = e.session_mut();
-    s.edit.selection = soundcraft_time::Range::point(t);
-    s.edit.playhead = t;
-    e.transport_requests.push(crate::TransportRequest::Locate(t));
+    let edit = &mut e.session_mut().edit;
+    select_and_play(edit, soundcraft_time::Range::point(t));
+    edit.playhead = t;
+    use crate::TransportRequest as R;
+    e.transport_requests.push(if playing { R::PlayFrom(t) } else { R::Cue(t) });
     Ok(json!({"at": t}))
 }
 
@@ -533,6 +1205,30 @@ fn step_marker(e: &mut Engine, dir: i64) -> Result<Value> {
 mod tests {
     use crate::demo::demo_engine;
     use serde_json::json;
+
+    /// A marker is a place to play from as well as to edit at. Unlinked, a new one goes to the playhead, recalling one sets
+    /// both selections, and the next one is counted from the playhead (#1925).
+    #[test]
+    fn unlinked_markers_go_by_the_playhead_and_set_both_selections() {
+        use soundcraft_time::Range;
+        let mut e = crate::Engine::default();
+        let edit = &mut e.session_mut().edit;
+        (edit.selection, edit.timeline_selection, edit.link_timeline_edit) = (Range::point(7), Range::point(10_000), false);
+        for marker in [json!({}), json!({"start": 20_000, "end": 30_000, "kind": "selection"}), json!({"at": 40_000})] {
+            e.execute("markers.add", &marker).unwrap();
+        }
+        assert_eq!(e.session().markers[0].start, 10_000, "a new marker");
+        for (id, params, set) in [
+            ("markers.recall", json!({"number": 2}), Range::new(20_000, 30_000)),
+            ("markers.recall", json!({"number": 1}), Range::point(10_000)),
+            ("markers.next", json!({}), Range::point(20_000)),
+        ] {
+            e.execute(id, &params).unwrap();
+            assert_eq!((e.session().edit.selection, e.session().edit.timeline_selection), (set, set), "{id} {params}");
+        }
+        e.execute("transport.locate", &json!({"at": 15_000})).unwrap();
+        assert_eq!(e.execute("markers.next", &json!({})).unwrap()["at"], 20_000, "from the playhead, not from the edit selection");
+    }
 
     #[test]
     fn grid_ticks_accepts_the_quarter_triplet() {
@@ -580,6 +1276,209 @@ mod tests {
         assert_eq!(run(&mut e, sel, "event.insert_time", json!({"start": a + 1000, "length": 500}))["inserted"], 500);
     }
 
+    /// 120 bpm in 4/4, 90 bpm from bar 5, 3/4 from bar 7, 150 bpm from bar 9 and 4/4 from bar 11.
+    fn engine_with_tempo_and_meter_changes() -> crate::Engine {
+        let mut e = crate::Engine::default();
+        let map = &mut e.session_mut().tempo;
+        map.set_tempo(map.bar_start_tick(5), 90.0).unwrap();
+        map.set_meter(map.bar_start_tick(7), 3, 4).unwrap();
+        map.set_tempo(map.bar_start_tick(9), 150.0).unwrap();
+        map.set_meter(map.bar_start_tick(11), 4, 4).unwrap();
+        e
+    }
+
+    /// The sample where `bar` starts.
+    fn bar(e: &crate::Engine, bar: i64) -> i64 {
+        let s = e.session();
+        s.tempo.tick_to_samples(s.tempo.bar_start_tick(bar), s.sample_rate)
+    }
+
+    /// The tempo, the meter, and the beat of its bar, at `at`.
+    fn rulers_at(e: &crate::Engine, at: i64) -> (f64, (u32, u32), (i64, i64)) {
+        let s = e.session();
+        let tick = s.tempo.samples_to_ticks(at, s.sample_rate);
+        let (meter, beat) = (s.tempo.meter_at_tick(tick), s.tempo.bar_beat_at_tick(tick));
+        (s.tempo.tempo_at_tick(tick), (meter.numerator, meter.denominator), (beat.beat, beat.tick))
+    }
+
+    /// Whether every change of the tempo and of the meter is one: none repeats what is there already.
+    fn each_change_is_one(e: &crate::Engine) -> bool {
+        let map = &e.session().tempo;
+        let meter = |m: &soundcraft_time::MeterEvent| (m.numerator, m.denominator);
+        map.tempos().windows(2).all(|w| w[0].bpm != w[1].bpm) && map.meters().windows(2).all(|w| meter(&w[0]) != meter(&w[1]))
+    }
+
+    /// Insert Time moves the tempo and meter changes after it with the clips. The bars it puts in go on as before them.
+    #[test]
+    fn inserted_time_moves_the_tempo_and_meter_changes_after_it() {
+        let before = engine_with_tempo_and_meter_changes();
+        // At the start of the session, between two changes, and right at a change of the tempo and of the meter.
+        for (from, bars_at) in [(1, 1), (3, 2), (5, 4), (7, 6)] {
+            let mut e = engine_with_tempo_and_meter_changes();
+            let start = bar(&e, from);
+            let length = 2 * (bar(&e, bars_at + 1) - bar(&e, bars_at));
+            e.execute("event.insert_time", &json!({"start": start, "length": length})).unwrap();
+            for n in 1..14 {
+                let at = bar(&before, n);
+                let now = if n < from { at } else { at + length };
+                assert_eq!(rulers_at(&e, now), rulers_at(&before, at), "two bars put in at bar {from}: what was bar {n}");
+            }
+            for at in [start, start + length / 2] {
+                assert_eq!(rulers_at(&e, at), rulers_at(&before, bar(&before, bars_at)), "two bars put in at bar {from}: they go on as before");
+            }
+            assert!(each_change_is_one(&e), "two bars put in at bar {from}: {:?}", e.session().tempo);
+        }
+    }
+
+    /// Cut Time moves the tempo and meter changes after it with the clips. What follows the cut keeps the tempo and the
+    /// meter it had, also when they came from a change inside the cut.
+    #[test]
+    fn cut_time_moves_the_tempo_and_meter_changes_after_it() {
+        let before = engine_with_tempo_and_meter_changes();
+        // Past changes, right up to one, from the start of the session, and with no change inside.
+        for (from, to) in [(4, 8), (2, 5), (4, 7), (6, 12), (1, 6), (2, 4)] {
+            let mut e = engine_with_tempo_and_meter_changes();
+            let (start, end) = (bar(&e, from), bar(&e, to));
+            e.execute("event.cut_time", &json!({"start": start, "end": end})).unwrap();
+            for n in (1..14).filter(|n| *n < from || *n >= to) {
+                let at = bar(&before, n);
+                let now = if n < from { at } else { at - (end - start) };
+                assert_eq!(rulers_at(&e, now), rulers_at(&before, at), "bars {from} to {to} cut: what was bar {n}");
+            }
+            assert!(each_change_is_one(&e), "bars {from} to {to} cut: {:?}", e.session().tempo);
+        }
+    }
+
+    /// A meter starts on a bar line, so when the time is no whole number of bars its change goes to the nearest one.
+    #[test]
+    fn a_meter_change_goes_to_the_bar_line_nearest_to_where_the_time_moves_it() {
+        for (beats, bars) in [(7.9, 2), (8.0, 2), (8.1, 2), (1.0, 0)] {
+            let mut e = engine_with_tempo_and_meter_changes();
+            // A beat is half a second at 120 bpm.
+            let (start, length) = (bar(&e, 3), (beats * 24_000.0) as i64);
+            e.execute("event.insert_time", &json!({"start": start, "length": length})).unwrap();
+            let map = &e.session().tempo;
+            let at: Vec<_> = map.meters().iter().map(|m| m.tick).collect();
+            assert_eq!(at, [1, 7 + bars, 11 + bars].map(|n| map.bar_start_tick(n)), "{beats} beats put in");
+        }
+    }
+
+    /// A section of a single bar is not lost when the time moves it by no whole number of bars: each meter change keeps
+    /// a bar after the one before it, and none of them is replaced.
+    #[test]
+    fn a_one_bar_meter_section_survives_time_that_is_no_whole_number_of_bars() {
+        // 4/4, then a single bar of 2/4 or 3/4 from bar 5, then 4/4 again.
+        for short in [2, 3] {
+            // Two beats are half a 4/4 bar: before the short bar, right at it, and cut out before it.
+            for (command, from) in [("event.insert_time", 3), ("event.insert_time", 5), ("event.cut_time", 3)] {
+                let mut e = crate::Engine::default();
+                let map = &mut e.session_mut().tempo;
+                map.set_meter(map.bar_start_tick(5), short, 4).unwrap();
+                map.set_meter(map.bar_start_tick(6), 4, 4).unwrap();
+                let start = bar(&e, from);
+                e.execute(command, &json!({"start": start, "length": 48_000})).unwrap();
+                let meters = e.session().tempo.meters();
+                let what = format!("{command} at bar {from} with a bar of {short}/4: {meters:?}");
+                assert_eq!(meters.iter().map(|m| (m.numerator, m.denominator)).collect::<Vec<_>>(), [(4, 4), (short, 4), (4, 4)], "{what}");
+                assert!(meters[2].tick - meters[1].tick >= meters[1].ticks_per_bar(), "{what}");
+            }
+        }
+    }
+
+    /// Move Song Start counts from where the song starts, which time put in or cut out before it moves.
+    #[test]
+    fn song_start_goes_along_with_time_before_it() {
+        let mut e = crate::Engine::default();
+        let track = e.session_mut().add_track(soundcraft_model::TrackKind::Midi, soundcraft_model::ChannelFormat::Mono, None);
+        e.session_mut().track_mut(track).unwrap().ticks_timebase = true;
+        e.execute("midi.new_clip", &json!({"track": track.0, "start": 0, "length": 48_000})).unwrap();
+        // The song starts with the clip.
+        let starts = |e: &crate::Engine| {
+            let s = e.session();
+            (s.track(track).unwrap().clips()[0].start, s.edit.value("song.start", 0.0) as i64)
+        };
+        let run = |e: &mut crate::Engine, command: &str, params: serde_json::Value| {
+            let before = starts(e);
+            e.execute(command, &params).unwrap();
+            let after = starts(e);
+            assert!(e.undo());
+            assert_eq!(starts(e), before, "undo of {command}");
+            assert!(e.redo());
+            assert_eq!(starts(e), after, "redo of {command}");
+            after
+        };
+        assert_eq!(run(&mut e, "event.insert_time", json!({"start": 0, "length": 96_000})), (96_000, 96_000));
+        assert_eq!(run(&mut e, "event.move_song_start", json!({"to": 192_000})), (192_000, 192_000));
+        assert_eq!(run(&mut e, "event.insert_time", json!({"start": 48_000, "length": 1_000})), (193_000, 193_000));
+        assert_eq!(run(&mut e, "event.insert_time", json!({"start": 200_000, "length": 1_000})), (193_000, 193_000));
+        assert_eq!(run(&mut e, "event.cut_time", json!({"start": 1_000, "end": 94_000})), (100_000, 100_000));
+        assert_eq!(run(&mut e, "event.move_song_start", json!({"to": 0})), (0, 0));
+        // Time before the timeline has no song in it.
+        run(&mut e, "event.cut_time", json!({"start": -1_000, "end": -500}));
+        assert_eq!(starts(&e).1, 0);
+        // A cut over the start: the song starts at the cut.
+        run(&mut e, "event.move_song_start", json!({"to": 96_000}));
+        assert_eq!(run(&mut e, "event.cut_time", json!({"start": 90_000, "end": 100_000})), (90_000, 90_000));
+    }
+
+    /// A cut that starts inside a bar and ends in another meter puts that meter back at the next bar line after the
+    /// meters that stay, not on the bar line before the cut, where it would replace one of them.
+    #[test]
+    fn a_cut_from_inside_a_bar_keeps_the_meter_changes_before_it() {
+        // (meter changes from bar 3 on: bar and numerator, the cut from bar and ticks to bar, meters after it: tick and numerator)
+        type Case<'a> = (&'a [(i64, u32)], (i64, i64), i64, &'a [(i64, u32)]);
+        let cases: [Case; 2] = [(&[(3, 3)], (1, 960), 4, &[(0, 4), (3840, 3)]), (&[(2, 3), (4, 4)], (2, 960), 5, &[(0, 4), (3840, 3), (6720, 4)])];
+        for (changes, (bar_from, ticks), bar_to, expected) in cases {
+            let mut e = crate::Engine::default();
+            let map = &mut e.session_mut().tempo;
+            for (bar, numerator) in changes {
+                map.set_meter(map.bar_start_tick(*bar), *numerator, 4).unwrap();
+            }
+            let s = e.session();
+            let start = s.tempo.tick_to_samples(s.tempo.bar_start_tick(bar_from) + ticks, s.sample_rate);
+            let end = bar(&e, bar_to);
+            e.execute("event.cut_time", &json!({"start": start, "end": end})).unwrap();
+            let after: Vec<_> = e.session().tempo.meters().iter().map(|m| (m.tick, m.numerator)).collect();
+            assert_eq!(after, expected, "meter changes {changes:?} cut from bar {bar_from} and {ticks} ticks to bar {bar_to}");
+        }
+    }
+
+    /// Only the first meter change that moves is rounded to a bar line: a section of several bars keeps its bars when
+    /// the time put in is no whole number of them, however often that happens.
+    #[test]
+    fn a_meter_section_of_several_bars_keeps_its_bars_when_time_is_put_in_before_it() {
+        // Half a beat, a beat and a half, two beats and six beats; a beat is 24 000 samples at 120 bpm.
+        for beats in [0.5, 1.5, 2.0, 6.0] {
+            let mut e = engine_with_tempo_and_meter_changes();
+            let section = |e: &crate::Engine| {
+                let meters = e.session().tempo.meters();
+                (meters.len(), meters[2].tick - meters[1].tick)
+            };
+            let bars_of_3_4 = section(&e).1;
+            for time in 1..=4 {
+                let start = bar(&e, 3);
+                e.execute("event.insert_time", &json!({"start": start, "length": (beats * 24_000.0) as i64})).unwrap();
+                assert_eq!(section(&e), (3, bars_of_3_4), "{beats} beats put in {time} times: {:?}", e.session().tempo.meters());
+            }
+        }
+    }
+
+    /// A meter put back at the cut keeps one bar before the next change, so a later change can't replace it.
+    #[test]
+    fn a_cut_to_a_short_rest_of_a_section_keeps_the_meter_put_back() {
+        // 4/4, 3/4 from bar 3 and 4/4 again from bar 4; the cut takes ticks 960 to 10 080, half a beat before that bar.
+        let mut e = crate::Engine::default();
+        let map = &mut e.session_mut().tempo;
+        map.set_meter(map.bar_start_tick(3), 3, 4).unwrap();
+        map.set_meter(map.bar_start_tick(4), 4, 4).unwrap();
+        let s = e.session();
+        let at = |tick| s.tempo.tick_to_samples(tick, s.sample_rate);
+        let (start, end) = (at(960), at(10_080));
+        e.execute("event.cut_time", &json!({"start": start, "end": end})).unwrap();
+        let after: Vec<_> = e.session().tempo.meters().iter().map(|m| (m.tick, m.numerator)).collect();
+        assert_eq!(after, [(0, 4), (3840, 3), (6720, 4)]);
+    }
+
     /// The tempo-ruler dialog runs `event.tempo` with `bpm` and `at`; the change must land at that position.
     #[test]
     fn tempo_change_at_position_is_applied() {
@@ -590,6 +1489,47 @@ mod tests {
         let s = e.session();
         let tick = s.tempo.samples_to_ticks(at, s.sample_rate);
         assert!((s.tempo.tempo_at_tick(tick) - 133.5).abs() < 1e-9);
+    }
+
+    /// A moved tempo change lands on the bar it was dropped on, whichever way it goes, and never
+    /// takes the place of another one (issue #1685).
+    #[test]
+    fn a_moved_tempo_change_lands_on_the_bar_it_was_dropped_on() {
+        let mut e = demo_engine();
+        let sr = e.session().sample_rate;
+        let first = e.session().tempo.first_bar();
+        let bar = |e: &crate::Engine, n: i64| e.session().tempo.bar_start_tick(first + n);
+        let at = |e: &crate::Engine, n: i64| e.session().tempo.tick_to_samples(bar(e, n), sr);
+        for (n, bpm) in [(4, 90.0), (8, 150.0)] {
+            let at = at(&e, n);
+            e.execute("event.tempo", &json!({"bpm": bpm, "at": at})).unwrap();
+        }
+        let ticks = |e: &crate::Engine| e.session().tempo.tempos().iter().map(|x| (x.tick, x.bpm)).collect::<Vec<_>>();
+        let before = ticks(&e);
+
+        // Later, past the other change; then earlier.
+        for (from, to) in [(4, 10), (10, 2)] {
+            let (a, b) = (at(&e, from), at(&e, to));
+            let r = e.execute("event.tempo_move", &json!({"from": a, "to": b})).unwrap();
+            assert!(ticks(&e).contains(&(bar(&e, to), 90.0)), "bar {from} to {to}: {:?}", ticks(&e));
+            assert_eq!(ticks(&e).len(), before.len());
+            assert_eq!(r["at"], at(&e, to));
+        }
+        e.execute("edit.undo", &json!({})).unwrap();
+        e.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(ticks(&e), before, "each move is one undo step");
+
+        for (from, to) in [(4, 8), (0, 3), (5, 6)] {
+            let (a, b) = (at(&e, from), at(&e, to));
+            assert!(e.execute("event.tempo_move", &json!({"from": a, "to": b})).is_err(), "bar {from} to {to}");
+        }
+        assert_eq!(ticks(&e), before, "a refused move changes nothing");
+
+        let (a, was) = (at(&e, 4), e.session_arc());
+        for to in [a, a + 1] {
+            e.execute("event.tempo_move", &json!({"from": a, "to": to})).unwrap();
+            assert!(std::sync::Arc::ptr_eq(&was, &e.session_arc()), "a move to the same tick leaves no undo step");
+        }
     }
 
     /// Changing the initial meter keeps a later meter change at its bar (issue #250).
@@ -707,6 +1647,159 @@ mod tests {
         assert_eq!(kind_of(&e, &pre), Some(soundcraft_model::MarkerKind::None));
     }
 
+    /// An instrument track with one selected MIDI clip holding eight notes; returns the clip id.
+    fn humanize_rig(e: &mut crate::Engine) -> u64 {
+        e.execute("track.new", &json!({"kind": "instrument", "name": "Keys"})).unwrap();
+        let clip = e.execute("midi.new_clip", &json!({"track": "Keys", "start": 0, "end": 192_000})).unwrap()["clip"].as_u64().unwrap();
+        for i in 0..8 {
+            e.execute("midi.note_add", &json!({"clip": clip, "pitch": 60 + i, "start_ticks": i * 480, "length_ticks": 240})).unwrap();
+        }
+        e.execute("edit.select", &json!({"clips": [clip]})).unwrap();
+        clip
+    }
+
+    fn notes_of(e: &mut crate::Engine, clip: u64) -> Vec<serde_json::Value> {
+        e.execute("midi.notes", &json!({"clip": clip})).unwrap()["notes"].as_array().unwrap().clone()
+    }
+
+    /// Humanize keeps a note where its clip plays it: whole, not cut short by the clip's end, with
+    /// the note-on where the track's MIDI delay puts it (at the clip's start if the delay would put
+    /// it before), at the length the track's duration setting plays it, and with a clip that ends
+    /// between ticks.
+    #[test]
+    fn humanize_keeps_notes_where_their_clip_plays_them() {
+        // One bar at 120 BPM, 25 samples a tick: at either end, tick 1920 is the last note-off the
+        // clip plays where it falls. Each note plays until 20 ticks before it: moved in time, or,
+        // held at the clip's start by a delay, lengthened and shortened, each pass from as written.
+        for (end, delay, duration) in [(48_000, 0i64, 100i64), (48_000, 480, 100), (48_000, 0, 200), (48_010, 0, 100), (48_000, -2000, 100)] {
+            let case = format!("clip end {end}, delay {delay}, duration {duration}%");
+            let held = delay < 0;
+            let mut e = crate::Engine::default();
+            let track = e.execute("track.new", &json!({"kind": "instrument", "name": "Keys"})).unwrap()["tracks"][0].clone();
+            let clip = e.execute("midi.new_clip", &json!({"track": "Keys", "start": 0, "end": end})).unwrap()["clip"].as_u64().unwrap();
+            let (start, length) = if held { (0, 1900) } else { (1900 - 40 * duration / 100 - delay, 40) };
+            e.execute("midi.note_add", &json!({"clip": clip, "pitch": 60, "start_ticks": start, "length_ticks": length})).unwrap();
+            e.execute("event.midi_rtp", &json!({"track": track, "delay": delay, "duration": duration})).unwrap();
+            let mut changed = false;
+            for seed in 0..40 {
+                e.execute("midi.note_edit", &json!({"clip": clip, "index": 0, "start_ticks": start, "length_ticks": length})).unwrap();
+                let mut p = json!({"clips": [clip], "seed": seed});
+                p[if held { "duration" } else { "timing" }] = json!(if held { 50 } else { 120 });
+                e.execute("event.humanize", &p).unwrap();
+                let note = notes_of(&mut e, clip)[0].clone();
+                let (now, len) = (note["start"].as_i64().unwrap(), note["length"].as_i64().unwrap());
+                let off = (now + delay).max(0) + len * duration / 100;
+                assert!(off <= 1920, "{case}: the clip's end cuts the note short: {note}");
+                assert!(held || len == length, "{case}: moving the note changed its length: {note}");
+                changed |= (now, len) != (start, length);
+            }
+            assert!(changed, "{case}: the note never changed");
+        }
+    }
+
+    /// With `indices`, only those notes change, and the reply says where they are after the re-sort.
+    #[test]
+    fn humanize_changes_only_the_picked_notes() {
+        let mut e = crate::Engine::default();
+        let clip = humanize_rig(&mut e);
+        let before = notes_of(&mut e, clip);
+        let r = e.execute("event.humanize", &json!({"clip": clip, "indices": [2, 5], "velocity": 40, "timing": 200, "duration": 50})).unwrap();
+        let after = notes_of(&mut e, clip);
+        let picked: Vec<usize> = serde_json::from_value(r["indices"].clone()).unwrap();
+        assert_eq!(picked.len(), 2, "{r}");
+        let pitches = |v: &[serde_json::Value], at: &[usize]| at.iter().map(|&i| v[i]["pitch"].as_u64().unwrap()).collect::<Vec<_>>();
+        assert_eq!(pitches(&after, &picked), pitches(&before, &[2, 5]), "the reply points at the humanized notes");
+        let untouched = |v: &[serde_json::Value]| v.iter().filter(|n| ![62, 65].contains(&n["pitch"].as_u64().unwrap())).cloned().collect::<Vec<_>>();
+        assert_eq!(untouched(&after), untouched(&before));
+        assert_ne!(after, before);
+        // Each index counts once, in any order.
+        assert!(e.undo());
+        let again = e.execute("event.humanize", &json!({"clip": clip, "indices": [5, 2, 5], "velocity": 40, "timing": 200, "duration": 50})).unwrap();
+        assert_eq!((notes_of(&mut e, clip), again), (after, r), "a repeated index changed the result");
+    }
+
+    /// The same state and seed give the same result; another seed or a second pass gives another.
+    #[test]
+    fn humanize_is_repeatable_but_varies_when_applied_again() {
+        let mut e = crate::Engine::default();
+        let clip = humanize_rig(&mut e);
+        let params = json!({"velocity": 30, "duration": 40, "seed": 5});
+        e.execute("event.humanize", &params).unwrap();
+        let first = notes_of(&mut e, clip);
+        e.execute("event.humanize", &params).unwrap();
+        let again = notes_of(&mut e, clip);
+        assert_ne!(again, first, "a second pass gives a new variation");
+        assert!(e.undo());
+        assert!(e.undo());
+        e.execute("event.humanize", &params).unwrap();
+        assert_eq!(notes_of(&mut e, clip), first, "same state, same seed");
+        assert!(e.undo());
+        e.execute("event.humanize", &json!({"velocity": 30, "duration": 40, "seed": 6})).unwrap();
+        assert_ne!(notes_of(&mut e, clip), first, "another seed");
+    }
+
+    /// The preview is what Apply then does, and it changes nothing itself.
+    #[test]
+    fn humanize_preview_shows_what_apply_will_do() {
+        let mut e = crate::Engine::default();
+        let clip = humanize_rig(&mut e);
+        let params = json!({"clip": clip, "indices": [1, 4, 6], "velocity": 25, "timing": 120, "duration": 40, "seed": 9});
+        let before = e.session().clone();
+        let mut preview = super::humanize_preview(e.session(), soundcraft_model::ClipId(clip), &params).unwrap();
+        assert!(*e.session() == before, "the preview changed the session");
+        e.execute("event.humanize", &params).unwrap();
+        preview.sort_by_key(|n| (n.start, n.pitch, n.channel, n.length, n.velocity));
+        let applied: Vec<soundcraft_midi::Note> = serde_json::from_value(json!(notes_of(&mut e, clip))).unwrap();
+        assert_eq!(preview, applied);
+    }
+
+    /// Asking for no change is refused rather than reported as done.
+    #[test]
+    fn humanize_with_nothing_to_change_is_an_error() {
+        let mut e = crate::Engine::default();
+        let clip = humanize_rig(&mut e);
+        let before = e.session().clone();
+        assert!(e.execute("event.humanize", &json!({"velocity": 0, "timing": 0, "duration": 0})).is_err());
+        let no_notes = json!({"clip": clip, "indices": [], "velocity": 10});
+        assert!(e.execute("event.humanize", &no_notes).is_err());
+        assert!(super::humanize_preview(e.session(), soundcraft_model::ClipId(clip), &no_notes).is_err(), "the preview showed what Apply refuses");
+        assert!(*e.session() == before);
+        // A selection after the clip: nothing in it to humanize, though no parameter is wrong.
+        let track = e.session().tracks.first().map(|t| t.id.0).unwrap();
+        e.execute("edit.select", &json!({"clips": [], "tracks": [track], "start": 200_000, "end": 300_000})).unwrap();
+        let r = e.execute("event.humanize", &json!({"velocity": 10}));
+        assert!(matches!(r, Err(crate::EngineError::Disabled(..))), "{r:?}");
+    }
+
+    /// A null `indices` or `clips` is a missing one: the whole clip is humanized.
+    #[test]
+    fn humanize_reads_null_indices_as_missing() {
+        let mut e = crate::Engine::default();
+        let clip = humanize_rig(&mut e);
+        let r = e.execute("event.humanize", &json!({"clip": clip, "indices": null, "clips": null, "velocity": 10})).unwrap();
+        assert!(r["notes"].as_u64().unwrap() > 0, "{r}");
+        assert!(r.get("indices").is_none(), "{r}");
+        let r = e.execute("event.humanize", &json!({"clips": [clip], "indices": null, "velocity": 10})).unwrap();
+        assert!(r["notes"].as_u64().unwrap() > 0, "{r}");
+    }
+
+    /// A Humanize whose amounts change no note says so, and leaves the undo history alone.
+    #[test]
+    fn humanize_that_changes_no_note_adds_no_undo_step() {
+        let mut e = crate::Engine::default();
+        e.execute("track.new", &json!({"kind": "instrument", "name": "Keys"})).unwrap();
+        let clip = e.execute("midi.new_clip", &json!({"track": "Keys", "start": 0, "end": 48_000})).unwrap()["clip"].as_u64().unwrap();
+        // ±1% of one tick rounds back to one tick.
+        e.execute("midi.note_add", &json!({"clip": clip, "pitch": 60, "start_ticks": 0, "length_ticks": 1})).unwrap();
+        let (before, step) = (e.session().clone(), e.undo_label().map(str::to_owned));
+        let r = e.execute("event.humanize", &json!({"clips": [clip], "duration": 1})).unwrap();
+        assert_eq!(r["notes"], 0, "{r}");
+        let r = e.execute("event.humanize", &json!({"clip": clip, "indices": [0], "duration": 1})).unwrap();
+        assert_eq!((&r["notes"], &r["indices"]), (&json!(0), &json!([0])), "{r}");
+        assert!(*e.session() == before);
+        assert_eq!(e.undo_label().map(str::to_owned), step, "a Humanize that changed nothing is on the undo history");
+    }
+
     /// Constant replaces the tempo over [start, end) only; the tempo at the old end tick carries on after it.
     #[test]
     fn tempo_constant_is_bounded_by_its_range() {
@@ -724,6 +1817,62 @@ mod tests {
         assert_eq!(tempo.tempo_at_tick(mid), 90.0, "the interior change is replaced");
         assert_eq!(tempo.tempo_at_tick(t1), after, "the old tempo resumes at the end");
         assert_eq!(after, 140.0);
+    }
+
+    /// The Tempo Operations window says that it works on the edit selection, and Scale changed every tempo of the session.
+    #[test]
+    fn tempo_scale_is_bounded_by_its_range() {
+        for given in [false, true] {
+            let mut e = crate::Engine::default();
+            for (bpm, at) in [(100.0, 0), (140.0, 48_000), (90.0, 480_000)] {
+                e.execute("event.tempo", &json!({"bpm": bpm, "at": at})).unwrap();
+            }
+            let old = e.session().tempo.clone();
+            let tick = |at: i64| old.samples_to_ticks(at, e.session().sample_rate);
+            let (start, change, end, last) = (tick(24_000), tick(48_000), tick(96_000), tick(480_000));
+            let mut range = json!({"factor": 0.5});
+            if given {
+                range["start"] = json!(24_000);
+                range["end"] = json!(96_000);
+            } else {
+                e.session_mut().edit.selection = soundcraft_time::Range::new(24_000, 96_000);
+            }
+            e.execute("event.tempo_scale", &range).unwrap();
+            let at = |tick: i64| e.session().tempo.tempo_at_tick(tick);
+            assert_eq!([at(0), at(start - 1)], [100.0, 100.0], "before the range");
+            assert_eq!([at(start), at(change - 1), at(change), at(end - 1)], [50.0, 50.0, 70.0, 70.0], "inside");
+            assert_eq!([at(end), at(last - 1), at(last)], [140.0, 140.0, 90.0], "behind it");
+        }
+    }
+
+    #[test]
+    fn tempo_scale_changes_every_tempo_when_nothing_is_selected() {
+        let mut e = crate::Engine::default();
+        e.execute("event.tempo", &json!({"bpm": 100.0, "at": 0})).unwrap();
+        e.execute("event.tempo", &json!({"bpm": 140.0, "at": 48_000})).unwrap();
+        e.session_mut().edit.selection = soundcraft_time::Range::point(96_000);
+        e.execute("event.tempo_scale", &json!({"factor": 0.5})).unwrap();
+        assert_eq!(e.session().tempo.tempos().iter().map(|t| t.bpm).collect::<Vec<_>>(), [50.0, 70.0]);
+    }
+
+    /// A start without an end is a point, and a null end is no position. Neither is "nothing is selected", which changes
+    /// every tempo. Before the start of the session there is no tempo to change.
+    #[test]
+    fn tempo_scale_refuses_a_range_without_a_tempo() {
+        let mut e = crate::Engine::default();
+        e.execute("event.tempo", &json!({"bpm": 140.0, "at": 48_000})).unwrap();
+        let before = e.session().tempo.clone();
+        for mut range in [
+            json!({"start": 24_000}),
+            json!({"start": 24_000, "end": 24_000}),
+            json!({"end": null}),
+            json!({"length": null}),
+            json!({"start": -48_000, "end": 0}),
+        ] {
+            range["factor"] = json!(0.5);
+            e.execute("event.tempo_scale", &range).unwrap_err();
+            assert_eq!(e.session().tempo, before, "{range}");
+        }
     }
 
     /// `markers.add`/`markers.edit` take a `track`: the marker belongs to that track, `null` moves it
@@ -795,6 +1944,144 @@ mod tests {
         reopened.execute("session.open", &json!({"path": path.to_string_lossy()})).unwrap();
         assert_eq!(track_of(&reopened), Some(a), "save and reopen keep the marker on its track");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Every request that moves or starts playback counts before the host has done it, and so does a Record that keeps
+    /// the selection it was asked with.
+    #[test]
+    fn marker_steps_count_from_every_waiting_move() {
+        use crate::TransportRequest as R;
+        let mut e = crate::Engine::default();
+        for at in [2_000, 6_000, 10_000] {
+            e.execute("markers.add", &json!({"at": at})).unwrap();
+        }
+        let range = soundcraft_time::Range::new(7_000, 9_000);
+        e.transport.playing = true;
+        for waiting in [R::Locate(7_000), R::Step(7_000), R::GoToEnd(7_000), R::Cue(7_000), R::PlayRange(range)] {
+            let said = format!("{waiting:?}");
+            e.transport_requests = vec![waiting];
+            assert_eq!(e.execute("markers.next", &json!({})).unwrap()["at"], 10_000, "{said}");
+        }
+        for waiting in [R::Record, R::RecordInto(range)] {
+            let said = format!("{waiting:?}");
+            e.transport_requests = vec![waiting];
+            assert!(e.execute("markers.next", &json!({})).is_err(), "{said}");
+        }
+        // Cancel Record Take stops playback, as Stop does: the step doesn't start it again.
+        e.session_mut().edit.selection = soundcraft_time::Range::point(0);
+        e.transport_requests = vec![R::CancelTake];
+        e.execute("markers.next", &json!({})).unwrap();
+        assert!(matches!(e.transport_requests.last(), Some(R::Cue(_))), "{:?}", e.transport_requests);
+        // Playback about to start goes on from the marker, as when it runs already.
+        e.transport.playing = false;
+        for waiting in [R::PlayRange(range), R::HalfSpeed, R::PlaySelection] {
+            e.session_mut().edit.selection = soundcraft_time::Range::point(7_000);
+            let said = format!("{waiting:?}");
+            e.transport_requests = vec![waiting];
+            e.execute("markers.next", &json!({})).unwrap();
+            assert_eq!(e.transport_requests.last(), Some(&R::PlayFrom(10_000)), "{said}");
+            assert!(e.will_play(), "{said}");
+        }
+    }
+
+    /// #2893: while playing, Next and Previous Marker count from what is heard, not from the edit cursor.
+    #[test]
+    fn next_and_previous_marker_count_from_the_playhead_while_playing() {
+        let mut e = crate::Engine::default();
+        let second = e.session().sample_rate.samples(1.0);
+        for at in [2, 6, 10] {
+            e.execute("markers.add", &json!({"at": at * second})).unwrap();
+        }
+        e.session_mut().edit.selection = soundcraft_time::Range::point(0);
+        e.transport.playing = true;
+        let mut step = |id: &str, position: i64| {
+            e.transport_requests.clear();
+            e.transport.position = position;
+            e.execute(id, &json!({})).unwrap()["at"].as_i64().map(|at| at / second)
+        };
+        assert_eq!(step("markers.next", 4 * second), Some(6), "not back to 2");
+        assert_eq!(step("markers.previous", 9 * second), Some(6));
+        assert_eq!(step("markers.previous", 6 * second + second / 4), Some(2), "a repeated step back isn't caught by playback moving on");
+        assert_eq!(step("markers.previous", 2 * second + second / 4), Some(2), "the first marker has none before it");
+        assert_eq!(step("markers.next", 11 * second), None, "nothing after the last marker");
+
+        // Two steps before the host moves the playhead go two markers on.
+        e.transport_requests.clear();
+        e.transport.position = 0;
+        e.execute("markers.next", &json!({})).unwrap();
+        assert_eq!(e.execute("markers.next", &json!({})).unwrap()["at"].as_i64(), Some(6 * second));
+
+        // Two steps back too, with no marker skipped.
+        e.transport_requests.clear();
+        e.transport.position = 11 * second;
+        e.execute("markers.previous", &json!({})).unwrap();
+        assert_eq!(e.execute("markers.previous", &json!({})).unwrap()["at"].as_i64(), Some(6 * second));
+
+        // Playback goes on from the marker, past the end of the selection or loop it started with.
+        assert_eq!(e.transport_requests.last(), Some(&crate::TransportRequest::PlayFrom(6 * second)));
+
+        // Stop and Play before the host has done either: playback starts at the insertion point again, so the
+        // marker after that one is next, not the one after the playhead.
+        let restart = |e: &mut crate::Engine, follows: bool| {
+            e.session_mut().edit.insertion_follows_playback = follows;
+            e.session_mut().edit.selection = soundcraft_time::Range::point(0);
+            e.transport.position = 9 * second;
+            e.transport_requests = vec![crate::TransportRequest::Stop, crate::TransportRequest::Play];
+            e.execute("markers.next", &json!({})).unwrap()["at"].as_i64().map(|at| at / second)
+        };
+        assert_eq!(restart(&mut e, false), Some(2));
+        assert_eq!(restart(&mut e, true), Some(10), "the insertion point stays where playback stopped");
+        // Play Selection after it starts where that Stop left the insertion point, too.
+        e.session_mut().edit.selection = soundcraft_time::Range::point(0);
+        e.transport.position = 9 * second;
+        e.transport_requests = vec![crate::TransportRequest::Stop, crate::TransportRequest::Play, crate::TransportRequest::PlaySelection];
+        assert_eq!(e.execute("markers.next", &json!({})).unwrap()["at"].as_i64(), Some(10 * second));
+        // Only a Stop: two steps still go two markers on.
+        e.transport_requests = vec![crate::TransportRequest::Stop];
+        e.session_mut().edit.insertion_follows_playback = true;
+        e.transport.position = second;
+        e.execute("markers.next", &json!({})).unwrap();
+        assert_eq!(e.execute("markers.next", &json!({})).unwrap()["at"].as_i64(), Some(6 * second));
+        assert_eq!(e.transport_requests.last(), Some(&crate::TransportRequest::Cue(6 * second)));
+
+        // A take isn't moved, whatever the call passes.
+        e.transport_requests = vec![crate::TransportRequest::Record];
+        for id in ["markers.next", "markers.previous"] {
+            assert!(e.execute(id, &json!({"at": 0})).is_err());
+        }
+        assert_eq!(e.transport_requests.len(), 1);
+
+        // Of two markers just passed, only the nearer one is skipped.
+        e.execute("markers.add", &json!({"at": 6 * second - second / 5})).unwrap();
+        e.transport_requests.clear();
+        e.transport.position = 6 * second + second / 5;
+        assert_eq!(e.execute("markers.previous", &json!({})).unwrap()["at"].as_i64(), Some(6 * second - second / 5));
+
+        // Return to Zero just before counts: the next marker is the first one.
+        e.transport_requests.clear();
+        e.transport.position = 9 * second;
+        e.execute("transport.rtz", &json!({})).unwrap();
+        assert_eq!(e.execute("markers.next", &json!({})).unwrap()["at"].as_i64(), Some(2 * second));
+
+        // A Stop just before stays a stop.
+        e.transport_requests.clear();
+        e.execute("transport.stop", &json!({})).unwrap();
+        e.execute("markers.next", &json!({})).unwrap();
+        assert!(matches!(e.transport_requests.last(), Some(crate::TransportRequest::Cue(_))), "{:?}", e.transport_requests);
+
+        // A take isn't moved, nor one about to start.
+        e.transport_requests.clear();
+        e.transport.recording = true;
+        assert!(e.execute("markers.next", &json!({})).is_err());
+        e.transport.recording = false;
+        e.transport_requests.push(crate::TransportRequest::Record);
+        assert!(e.execute("markers.next", &json!({})).is_err());
+        e.transport_requests.clear();
+
+        // Stopped, they count from the edit cursor as before, however close the marker is.
+        e.transport.playing = false;
+        e.session_mut().edit.selection = soundcraft_time::Range::point(6 * second + 1);
+        assert_eq!(e.execute("markers.previous", &json!({})).unwrap()["at"].as_i64(), Some(6 * second));
     }
 
     fn marker(e: &crate::Engine, r: &serde_json::Value) -> soundcraft_model::MemoryLocation {

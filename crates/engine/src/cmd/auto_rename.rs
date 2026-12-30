@@ -246,4 +246,52 @@ mod tests {
             s.track(t).unwrap().clips().iter().filter(|c| c.start >= start && c.end() <= start + len).map(|c| c.name.clone()).collect();
         assert_eq!(names[1], "SFX0000000007");
     }
+
+    /// Separate on Grid and at Transients cut a track in one pass: the clips and their names are those of
+    /// one cut after another, and locked clips stay whole.
+    #[test]
+    fn many_cuts_in_one_pass_are_the_same_as_one_after_another() {
+        let mut e = crate::demo::demo_engine();
+        let (t, id, ..) = first_kick(&e);
+        e.execute("clip.auto_rename", &json!({"clips": [id], "name": "SFX", "number": 7})).unwrap();
+        let mut one = e.session().clone();
+        one.track_mut(t).unwrap().playlist_mut().unwrap().clips[1].time_locked = true;
+        let pad = one.track_by_name("Pad").unwrap().id;
+        one.track_mut(pad).unwrap().playlist_mut().unwrap().clips[0].stretch = 1.7;
+        let before = one.clone();
+        let mut each = one.clone();
+        let lines = one.grid_lines(0, one.content_end(), 10_000);
+        for t in before.tracks.iter().map(|t| t.id) {
+            let n: usize = lines.iter().map(|at| crate::edit::separate_at(&mut each, t, *at)).sum();
+            assert_eq!(crate::edit::separate_at_each(&mut one, t, &lines), n);
+        }
+        // (only the ids of the new clips differ)
+        let clips = |s: &soundcraft_model::Session| {
+            let all = s.tracks.iter().flat_map(|t| t.clips().iter().cloned().map(|c| (t.id, soundcraft_model::Clip { id, ..c })));
+            all.collect::<Vec<_>>()
+        };
+        assert!(clips(&one) == clips(&each) && one.auto_names == each.auto_names && one.next_id == each.next_id);
+        let kick = one.track(t).unwrap();
+        assert!(kick.clips().iter().filter(|c| c.name.starts_with("SFX")).count() > 10, "{}", kick.clips().len());
+        assert!(kick.clips().contains(&before.track(t).unwrap().clips()[1]), "the locked clip is whole");
+    }
+
+    /// Where two clips overlap, the one on top before the cuts is on top after them, at every cut.
+    #[test]
+    fn cuts_through_overlapping_clips_leave_the_same_one_on_top() {
+        let mut s = crate::demo::demo_engine().session().clone();
+        let t = s.track_by_name("Kick").unwrap().id;
+        let id = s.new_clip_id();
+        let pl = s.track_mut(t).unwrap().playlist_mut().unwrap();
+        pl.clips.truncate(1);
+        let under = pl.clips[0].range();
+        let quarter = under.len() / 4;
+        pl.clips.push(soundcraft_model::Clip { id, name: "Top".into(), start: under.start + quarter / 2, ..pl.clips[0].clone() });
+        let cuts = [1, 2, 3].map(|n| under.start + n * quarter);
+        assert_eq!(crate::edit::separate_at_each(&mut s, t, &cuts), 6);
+        let pl = s.track(t).unwrap().playlist().unwrap();
+        for at in cuts {
+            assert_eq!(pl.clip_at(at).unwrap().name, "Top");
+        }
+    }
 }

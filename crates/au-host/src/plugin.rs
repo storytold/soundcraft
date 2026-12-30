@@ -1,10 +1,12 @@
 //! `AuPlugin`: a loaded Audio Unit behind the safe `soundcraft_dsp::Plugin` trait.
 
-use crate::ffi::Instance;
-use soundcraft_dsp::{Plugin, PluginInfo, Transport};
+use crate::ffi::{Instance, StateLink};
+use soundcraft_dsp::plugin_activity::{Action, note};
+use soundcraft_dsp::{Plugin, PluginEditor, PluginInfo, Transport};
+use std::sync::Arc;
 
 /// Most MIDI events queued between two blocks (extra events are dropped).
-const EVENT_CAP: usize = 1024;
+const EVENT_CAP: usize = 8192;
 /// Most channels a host strip may ask for.
 const MAX_CHANNELS: usize = 64;
 
@@ -25,15 +27,19 @@ pub struct AuPlugin {
     /// Audio Unit id of each `info.params` entry (same order).
     ids: Vec<u32>,
     values: Vec<f32>,
-    /// Pending MIDI, kept sorted by time. Never grows past `EVENT_CAP`.
+    /// Whether each of `values` came from the plugin (read at creation or after a state load, or
+    /// set by us). One the plugin could not report holds the reported default for display, and
+    /// `param` does not pass it off as the plugin's own value.
+    known: Vec<bool>,
+    /// Pending MIDI, sorted once before processing. Never grows past `EVENT_CAP`.
     events: Vec<MidiEvent>,
-    held: [bool; 128],
+    event_order: Vec<(u32, usize)>,
+    held: [[bool; 128]; 16],
     /// Takes audio input (effects); instruments replace the buffer contents.
     has_input: bool,
     /// Accepts MIDI (instruments and music effects).
     takes_midi: bool,
     channels: usize,
-    latency: usize,
     tail: usize,
 }
 
@@ -49,39 +55,79 @@ impl AuPlugin {
                 })
             })
             .collect();
-        let values = info.params.iter().zip(&ids).map(|(p, &id)| inst.get_param(id).map_or(p.default, |v| p.clamp(v))).collect();
+        let read: Vec<Option<f32>> = info.params.iter().zip(&ids).map(|(p, &id)| inst.get_param(id).map(|v| p.clamp(v))).collect();
+        let known = read.iter().map(Option::is_some).collect();
+        let values = read.iter().zip(info.params).map(|(r, p)| r.unwrap_or(p.default)).collect();
         AuPlugin {
             inst,
             info,
             ids,
             values,
+            known,
             events: Vec::with_capacity(EVENT_CAP),
-            held: [false; 128],
+            event_order: vec![(0, 0); EVENT_CAP],
+            held: [[false; 128]; 16],
             has_input,
             takes_midi,
             channels: 2,
-            latency: 0,
             tail: 0,
         }
     }
 
-    /// Re-reads every parameter value from the unit (after a state load).
+    /// The editor's size in points without showing it (makes the view in a hidden window and
+    /// tears it down, or reads the open one). Main thread only.
+    pub fn editor_size(&self) -> Result<(u32, u32), String> {
+        let link = self.inst.state_link();
+        if !link.has_view() {
+            return Err("this plug-in has no editor".into());
+        }
+        link.probe()
+    }
+
+    /// The unit's link once its view can be shown: the unit has a view, and the edits made in it
+    /// are heard. Every way of opening the view goes through here, because without a listener
+    /// those edits would never reach the session; the plugin window then keeps its generic
+    /// sliders, which do.
+    fn heard_link(&self) -> Result<Arc<StateLink>, String> {
+        let link = self.inst.state_link();
+        if !link.has_view() {
+            return Err("this plug-in has no editor".into());
+        }
+        if !link.listen(&self.ids) {
+            return Err("no parameter listener".into());
+        }
+        Ok(link)
+    }
+
+    /// Re-reads every parameter value from the unit (after a state load). One it doesn't report
+    /// now is no longer known: `prepare` would send the one from before the load over the state.
     fn refresh_values(&mut self) {
-        for ((slot, p), &id) in self.values.iter_mut().zip(self.info.params).zip(&self.ids) {
-            if let Some(v) = self.inst.get_param(id) {
+        for (((slot, k), p), &id) in self.values.iter_mut().zip(self.known.iter_mut()).zip(self.info.params).zip(&self.ids) {
+            let read = self.inst.get_param(id);
+            if let Some(v) = read {
                 *slot = p.clamp(v);
             }
+            *k = read.is_some();
         }
     }
 
-    /// Inserts keeping the queue time-sorted; drops the event when the queue is full (never
+    /// What `prepare` sends again, so a re-initialized unit matches the session: every value but
+    /// those the unit could never report. For these there is only the reported default, and
+    /// sending it would overwrite the unit's own value.
+    fn known_values(&self) -> impl Iterator<Item = (u32, f32)> + '_ {
+        self.ids.iter().zip(&self.values).zip(&self.known).filter(|&(_, &known)| known).map(|((&id, &v), _)| (id, v))
+    }
+
+    /// Appends in arrival order; drops the event when the queue is full (never
     /// allocates on the audio thread).
-    fn push_event(&mut self, e: MidiEvent) {
-        if !self.takes_midi || self.events.len() >= self.events.capacity() {
-            return;
+    fn push_event(&mut self, e: MidiEvent) -> bool {
+        let release = e.status & 0xF0 == 0x80;
+        let room = if release { self.events.capacity() } else { self.events.capacity().saturating_sub(16 * 128) };
+        if !self.takes_midi || self.events.len() >= room {
+            return false;
         }
-        let pos = self.events.iter().rposition(|q| q.time <= e.time).map_or(0, |i| i + 1);
-        self.events.insert(pos, e);
+        self.events.push(e);
+        true
     }
 }
 
@@ -91,28 +137,40 @@ impl Plugin for AuPlugin {
     }
 
     fn prepare(&mut self, sample_rate: f32, max_block: usize, channels: usize) {
+        let _activity = note(crate::FORMAT, self.info.name, Action::SetUp);
         let sr = if sample_rate.is_finite() && sample_rate > 0.0 { f64::from(sample_rate) } else { 48_000.0 };
         self.channels = channels.clamp(1, MAX_CHANNELS);
-        match self.inst.configure(sr, max_block, self.channels) {
-            Ok(_) => {
-                self.latency = self.inst.latency();
-                self.tail = self.inst.tail();
-            }
-            Err(e) => {
-                log::warn!("{}: {e}", self.info.id);
-                self.latency = 0;
-                self.tail = 0;
+        if let Err(e) = self.inst.configure(sr, max_block, self.channels) {
+            log::warn!("{}: {e}", self.info.id);
+        }
+        // A unit may only report its values once initialized: read the ones it could not report
+        // at creation, so the re-send below does not push reported defaults onto it.
+        for (((slot, k), p), &id) in self.values.iter_mut().zip(self.known.iter_mut()).zip(self.info.params).zip(&self.ids) {
+            if !*k && let Some(v) = self.inst.get_param(id) {
+                *slot = p.clamp(v);
+                *k = true;
             }
         }
-        // Re-send every value so a re-initialized unit matches the session.
-        for (&id, &v) in self.ids.iter().zip(&self.values) {
+        for (id, v) in self.known_values() {
             self.inst.set_param(id, v);
         }
+        // Asked after that: the values may set the latency and the tail.
+        self.inst.refresh_latency();
+        self.tail = if self.inst.is_ready() { self.inst.tail() } else { 0 };
+    }
+
+    fn is_ready(&self) -> bool {
+        self.inst.is_ready()
+    }
+
+    fn set_offline(&mut self, offline: bool) {
+        // Units without the setting render the same way either way.
+        self.inst.set_offline(offline);
     }
 
     fn reset(&mut self) {
         self.events.clear();
-        self.held = [false; 128];
+        self.held = [[false; 128]; 16];
         self.inst.reset();
     }
 
@@ -120,16 +178,32 @@ impl Plugin for AuPlugin {
         let Some(i) = self.info.params.iter().position(|p| p.id == id) else { return false };
         let (Some(pi), Some(&aid)) = (self.info.params.get(i), self.ids.get(i)) else { return false };
         let v = pi.clamp(value);
+        if !self.inst.set_param(aid, v) {
+            return false;
+        }
         if let Some(slot) = self.values.get_mut(i) {
             *slot = v;
         }
-        self.inst.set_param(aid, v);
+        if let Some(k) = self.known.get_mut(i) {
+            *k = true;
+        }
         true
     }
 
     fn param(&self, id: &str) -> Option<f32> {
         let i = self.info.params.iter().position(|p| p.id == id)?;
-        self.values.get(i).copied()
+        self.known.get(i).copied().unwrap_or(false).then(|| self.values.get(i).copied()).flatten()
+    }
+
+    fn value_text(&mut self, id: &str, value: f32) -> Option<String> {
+        let i = self.info.params.iter().position(|p| p.id == id)?;
+        self.inst.value_text(*self.ids.get(i)?, self.info.params.get(i)?.clamp(value))
+    }
+
+    fn value_from_text(&mut self, id: &str, text: &str) -> Option<f32> {
+        let i = self.info.params.iter().position(|p| p.id == id)?;
+        let value = self.inst.value_from_text(*self.ids.get(i)?, text)?;
+        Some(self.info.params.get(i)?.clamp(value))
     }
 
     fn process(&mut self, io: &mut [Vec<f32>], frames: usize) {
@@ -151,6 +225,7 @@ impl Plugin for AuPlugin {
         let max = self.inst.max_frames();
         let au_ch = self.inst.channels();
         let last = u32::try_from(frames - 1).unwrap_or(u32::MAX);
+        soundcraft_dsp::sort_timed_events(&mut self.events, &mut self.event_order, |event| event.time);
         for e in &mut self.events {
             e.time = e.time.min(last);
         }
@@ -205,7 +280,13 @@ impl Plugin for AuPlugin {
     }
 
     fn latency(&self) -> usize {
-        self.latency
+        self.inst.latency()
+    }
+
+    fn idle(&mut self) {
+        // Ask rather than wait for the unit to say so: AUPeakLimiter never does, and others do on
+        // the thread that changed the setting, which may be the audio thread.
+        self.inst.refresh_latency();
     }
 
     fn set_transport(&mut self, transport: &Transport) {
@@ -217,24 +298,34 @@ impl Plugin for AuPlugin {
     }
 
     fn note_on(&mut self, offset: usize, note: u8, velocity: u8) {
-        if note > 127 {
+        self.note_on_channel(offset, 0, note, velocity);
+    }
+
+    fn note_on_channel(&mut self, offset: usize, channel: u8, note: u8, velocity: u8) {
+        if channel >= 16 || note > 127 {
             return;
         }
         let time = u32::try_from(offset).unwrap_or(u32::MAX);
         // Velocity 0 would be a note-off.
-        self.push_event(MidiEvent { time, status: 0x90, data1: note, data2: velocity.clamp(1, 127) });
-        if let Some(h) = self.held.get_mut(note as usize) {
+        if self.push_event(MidiEvent { time, status: 0x90 | channel, data1: note, data2: velocity.clamp(1, 127) })
+            && let Some(h) = self.held.get_mut(usize::from(channel)).and_then(|keys| keys.get_mut(usize::from(note)))
+        {
             *h = true;
         }
     }
 
     fn note_off(&mut self, offset: usize, note: u8) {
-        if note > 127 {
+        self.note_off_channel(offset, 0, note);
+    }
+
+    fn note_off_channel(&mut self, offset: usize, channel: u8, note: u8) {
+        if channel >= 16 || note > 127 {
             return;
         }
         let time = u32::try_from(offset).unwrap_or(u32::MAX);
-        self.push_event(MidiEvent { time, status: 0x80, data1: note, data2: 0 });
-        if let Some(h) = self.held.get_mut(note as usize) {
+        if self.push_event(MidiEvent { time, status: 0x80 | channel, data1: note, data2: 0 })
+            && let Some(h) = self.held.get_mut(usize::from(channel)).and_then(|keys| keys.get_mut(usize::from(note)))
+        {
             *h = false;
         }
     }
@@ -247,16 +338,18 @@ impl Plugin for AuPlugin {
     }
 
     fn all_notes_off(&mut self) {
-        for k in 0..128u8 {
-            if self.held.get(k as usize).copied().unwrap_or(false) {
-                self.note_off(0, k);
+        for channel in 0..16u8 {
+            for k in 0..128u8 {
+                if self.held.get(usize::from(channel)).and_then(|keys| keys.get(usize::from(k))).copied().unwrap_or(false) {
+                    self.note_off_channel(0, channel, k);
+                }
             }
+            self.push_event(MidiEvent { time: 0, status: 0xB0 | channel, data1: 123, data2: 0 });
         }
-        // CC 123: All Notes Off (catches anything the unit still sustains).
-        self.push_event(MidiEvent { time: 0, status: 0xB0, data1: 123, data2: 0 });
     }
 
     fn load_state(&mut self, data: &[u8]) -> bool {
+        let _activity = note(crate::FORMAT, self.info.name, Action::RestoreState);
         let ok = self.inst.load_state(data);
         if ok {
             self.refresh_values();
@@ -264,8 +357,183 @@ impl Plugin for AuPlugin {
         ok
     }
 
+    fn open_editor(&mut self) -> Result<(), String> {
+        let _activity = note(crate::FORMAT, self.info.name, Action::OpenWindow);
+        self.heard_link()?.open(self.info.name)
+    }
+
+    fn close_editor(&mut self) {
+        let _activity = note(crate::FORMAT, self.info.name, Action::CloseWindow);
+        self.inst.state_link().close();
+    }
+
+    fn editor(&mut self) -> Option<Box<dyn PluginEditor>> {
+        // A unit with a view, heard through a listener, gets a handle that opens it. Any other
+        // unit gets a parameter-only handle: it reads and parses parameter text on the UI thread
+        // while this instance renders, but has no window (the plugin window keeps its generic
+        // sliders).
+        let windowed = match self.heard_link() {
+            Ok(_) => true,
+            Err(why) => {
+                if self.inst.state_link().has_view() {
+                    log::warn!("{}: {why}; the unit's own view is not offered", self.info.id);
+                }
+                false
+            }
+        };
+        Some(Box::new(AuEditor { link: self.inst.state_link(), info: self.info, ids: self.ids.clone(), windowed }))
+    }
+
     fn state_reader(&mut self) -> Option<Box<dyn soundcraft_dsp::PluginStateReader>> {
         let link = self.inst.state_link();
-        Some(Box::new(move || link.save_state()))
+        let name = self.info.name;
+        Some(Box::new(move || {
+            let _activity = note(crate::FORMAT, name, Action::SaveState);
+            link.save_state()
+        }))
+    }
+}
+
+/// An Audio Unit's editor (its Cocoa view in a host window), driven from the main thread, and
+/// its parameter text, current values and latency, usable on the UI thread while the instance
+/// renders.
+struct AuEditor {
+    link: Arc<StateLink>,
+    info: &'static PluginInfo,
+    /// Audio Unit id of each `info.params` entry (same order).
+    ids: Vec<u32>,
+    /// The unit has a view and its edits are heard; without it the handle opens no window.
+    windowed: bool,
+}
+
+impl PluginEditor for AuEditor {
+    fn open(&mut self) -> Result<(), String> {
+        if !self.windowed {
+            return Err("this plug-in has no editor".into());
+        }
+        let _activity = note(crate::FORMAT, self.info.name, Action::OpenWindow);
+        self.link.open(self.info.name)
+    }
+
+    fn close(&mut self) {
+        let _activity = note(crate::FORMAT, self.info.name, Action::CloseWindow);
+        self.link.close();
+    }
+
+    fn is_open(&self) -> bool {
+        self.link.is_open()
+    }
+
+    fn set_aside(&mut self, aside: bool) {
+        self.link.set_aside(aside);
+    }
+
+    fn idle(&mut self) -> Vec<(String, f32)> {
+        // The user closed the window: its teardown happens in this call.
+        let closing = self.link.close_pending().then(|| note(crate::FORMAT, self.info.name, Action::CloseWindow));
+        self.link.idle();
+        drop(closing);
+        // As in `AuPlugin::idle`: the playing instance takes a new latency from here.
+        self.link.refresh_latency();
+        let mut out = Vec::new();
+        for (aid, v) in self.link.take_edits() {
+            let Some(i) = self.ids.iter().position(|&x| x == aid) else { continue };
+            if let Some(p) = self.info.params.get(i) {
+                out.push((p.id.to_string(), p.clamp(v)));
+            }
+        }
+        out
+    }
+
+    fn set_param(&mut self, id: &str, value: f32) {
+        if !self.windowed {
+            return;
+        }
+        let Some(i) = self.info.params.iter().position(|p| p.id == id) else { return };
+        if let (Some(p), Some(&aid)) = (self.info.params.get(i), self.ids.get(i)) {
+            self.link.set_param(aid, p.clamp(value));
+        }
+    }
+
+    /// A value set through the link is the unit's, and its view hears of it. For a unit without a view `set_param` sets
+    /// nothing.
+    fn shows_host_values(&self) -> bool {
+        self.windowed
+    }
+
+    fn has_window(&self) -> bool {
+        self.windowed
+    }
+
+    fn value_text(&mut self, id: &str, value: f32) -> Option<String> {
+        let i = self.info.params.iter().position(|p| p.id == id)?;
+        self.link.value_text(*self.ids.get(i)?, self.info.params.get(i)?.clamp(value))
+    }
+
+    fn value_from_text(&mut self, id: &str, text: &str) -> Option<f32> {
+        let i = self.info.params.iter().position(|p| p.id == id)?;
+        let value = self.link.value_from_text(*self.ids.get(i)?, text)?;
+        Some(self.info.params.get(i)?.clamp(value))
+    }
+
+    fn param(&self, id: &str) -> Option<f32> {
+        let i = self.info.params.iter().position(|p| p.id == id)?;
+        let value = self.link.param_value(*self.ids.get(i)?)?;
+        Some(self.info.params.get(i)?.clamp(value))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use soundcraft_dsp::{Category, ParamInfo, Taper, Unit};
+
+    /// A parameter the unit can't report, also once initialized, is not sent its reported default
+    /// by `prepare`; once the session sets it, it is.
+    #[test]
+    fn prepare_sends_no_default_for_a_parameter_the_unit_cannot_report() {
+        let four = |c: &[u8; 4]| u32::from_be_bytes(*c);
+        let Ok(inst) = Instance::new(four(b"aufx"), four(b"lpas"), four(b"appl"), true) else {
+            eprintln!("AULowpass not installed; skipping");
+            return;
+        };
+        // AULowpass has parameters 0 (cutoff) and 1 (resonance), and none with the other id.
+        const fn param(id: &'static str) -> ParamInfo {
+            ParamInfo {
+                id,
+                name: "P",
+                min: 0.0,
+                max: 20_000.0,
+                default: 500.0,
+                unit: Unit::Hz,
+                taper: Taper::Linear,
+                choices: &[],
+                automatable: true,
+            }
+        }
+        static PARAMS: [ParamInfo; 2] = [param("0"), param("4242")];
+        static INFO: PluginInfo = PluginInfo {
+            id: "au:test",
+            name: "Test",
+            short_name: "Test",
+            category: Category::Eq,
+            params: &PARAMS,
+            is_instrument: false,
+            audiosuite: false,
+        };
+        let mut p = AuPlugin::new(inst, &INFO, true, false);
+        p.prepare(48_000.0, 512, 2);
+        let sent = |p: &AuPlugin| p.known_values().map(|(id, _)| id).collect::<Vec<_>>();
+        assert_eq!(sent(&p), [0], "only the parameter the unit reports");
+        assert!(!p.set_param("4242", 700.0));
+        assert_eq!(sent(&p), [0], "a value the unit refused is not sent again");
+        // As after a value a unit took for a parameter it doesn't report.
+        p.known = vec![true, true];
+        assert_eq!(sent(&p), [0, 4242], "a value the session set is sent again");
+        let state = p.save_state().expect("the unit saves its state");
+        assert!(p.load_state(&state));
+        assert_eq!(p.param("4242"), None, "the unit doesn't report it after the load");
+        p.prepare(48_000.0, 512, 2);
+        assert_eq!(sent(&p), [0], "the value from before a state load is not sent over the state");
     }
 }

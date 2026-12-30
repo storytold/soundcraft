@@ -142,6 +142,12 @@ impl GuiSizer {
         *self.target.lock().unwrap_or_else(PoisonError::into_inner) = target;
     }
 
+    /// Stops user resizes from being negotiated, without waiting for a call into the plugin to
+    /// return. The target stays until [`GuiSizer::set_target`] takes it away.
+    pub(super) fn revoke(&self) {
+        self.resizable.store(false, Ordering::Relaxed);
+    }
+
     /// Whether this thread is inside a call into the plugin negotiating a user resize.
     pub(super) fn negotiating_here(&self) -> bool {
         *self.holder() == Some(std::thread::current().id())
@@ -213,15 +219,19 @@ impl GuiSizer {
             let last = self.last();
             let accepted = last == (aw, ah)
                 || match t.set_size {
-                    // SAFETY: live plugin with a created, parented GUI (the editor link takes the
-                    // target away before destroying it, deferred to here when that happens inside
-                    // this call); main thread.
-                    // A request for this size from inside the call (the plugin echoing it) is
-                    // dropped, or the next `idle` would apply it and call `set_size` again.
-                    Some(f) => match self.host.get() {
-                        Some(host) => host.tell_size(aw, ah, || unsafe { f(t.plugin, aw, ah) }),
-                        None => unsafe { f(t.plugin, aw, ah) },
-                    },
+                    Some(f) => {
+                        // SAFETY: live plugin with a created, parented GUI (the editor link takes the
+                        // target away before destroying it, deferred to here when that happens inside
+                        // this call); main thread.
+                        let set_size = || unsafe { f(t.plugin, aw, ah) };
+                        // A request for this size from inside the call (the plugin echoing it) is
+                        // dropped, or the next `idle` would apply it and call `set_size` again;
+                        // `tell_size` runs the closure within this call.
+                        match self.host.get() {
+                            Some(host) => host.tell_size(aw, ah, true, set_size),
+                            None => set_size(),
+                        }
+                    }
                     None => false,
                 };
             // So may `set_size`: the window is then left to the close, and the size forgotten.
@@ -319,6 +329,37 @@ mod tests {
         assert_eq!(sizer.last(), (500, 400));
         assert_eq!(host.gui_resize.load(Ordering::Relaxed), 0, "the echo is not left for the next idle");
         *ECHO_HOST.lock().unwrap() = None;
+    }
+
+    /// Declines every size without requesting one, as a plugin that thinks it is already that size.
+    unsafe extern "C" fn declining_set_size(_p: *const clap_plugin, _w: u32, _h: u32) -> bool {
+        false
+    }
+
+    /// Takes every size without requesting one.
+    unsafe extern "C" fn quiet_set_size(_p: *const clap_plugin, _w: u32, _h: u32) -> bool {
+        true
+    }
+
+    #[test]
+    fn a_request_waiting_before_a_user_resize_to_its_size_survives_a_decline() {
+        let host = Arc::new(HostState::default());
+        let sizer = GuiSizer::new(320, 240);
+        sizer.set_host(Arc::clone(&host));
+        sizer.set_target(Some(SizeTarget { plugin: std::ptr::null(), adjust_size: Some(fake_adjust), set_size: Some(declining_set_size) }), true);
+        // The plugin asks for 500×400, and the user drags the window there before the next idle.
+        host.request_resize(500, 400);
+        let pending = host.gui_resize.load(Ordering::Relaxed);
+        let mut set = None;
+        sizer.user_resized(500.0, 400.0, |w, h| set = Some((w, h)));
+        assert_eq!(set, Some((320.0, 240.0)), "the declined size is undone");
+        assert_eq!(host.gui_resize.load(Ordering::Relaxed), pending, "the plugin's own request is left for the next idle");
+
+        // Taken, the same request is met: nothing is left to apply again.
+        sizer.set_target(Some(SizeTarget { plugin: std::ptr::null(), adjust_size: Some(fake_adjust), set_size: Some(quiet_set_size) }), true);
+        sizer.user_resized(500.0, 400.0, |_, _| panic!("accepted as is"));
+        assert_eq!(sizer.last(), (500, 400));
+        assert_eq!(host.gui_resize.load(Ordering::Relaxed), 0, "a met request is not applied again");
     }
 
     #[test]

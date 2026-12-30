@@ -1,14 +1,17 @@
 use super::automation::draw_automation;
-use super::clips::{ClipCut, ClipLane, GridLines, clip_cuts, clip_rect, draw_clip, draw_live_take, draw_strip_silence, trim_lane_preview};
+use super::clips::{
+    ClipCut, ClipLane, GridLines, clip_cuts, clip_rect, draw_clip, draw_live_midi_take, draw_live_take, draw_strip_silence, trim_lane_preview,
+};
 use super::drag::move_lane_preview;
-use super::header::{header_column, track_header};
-use super::input::lane_interaction;
-use super::layout::{Column, LANE_H, STRIP_W, lane_rect, sample_at, x_of};
+use super::header::{header_column, insert_list_columns, track_header};
+use super::input::{lane_interaction, snap};
+use super::layout::{Column, LANE_H, STRIP_W, is_insert_column, lane_rect, sample_at, x_of};
 use super::track_markers::{marker_lane, marker_lane_height};
 use super::{
-    Align2, AutoParam, Clip, Pos2, Range, Rect, Sense, Session, SoundApp, Stroke, Tokens, Track, TrackHeight, TrackId, TrackKind, Ui, json, ops,
-    pos2, regular, rgb, vec2,
+    Align2, AutoParam, Clip, Gesture, Pos2, Range, Rect, Sense, Session, SoundApp, Stroke, Tokens, Tool, Track, TrackHeight, TrackId, TrackKind, Ui,
+    json, ops, pos2, regular, rgb, vec2,
 };
+use soundcraft_model::TrackPlugins;
 
 /// How see-through a clip drag draws the clips it carries, so the lane under them still shows.
 const MOVE_PREVIEW_OPACITY: f32 = 0.6;
@@ -112,17 +115,20 @@ fn paint_folder_shape(ui: &Ui, head: Rect, strip_right: f32, head_bg: egui::Colo
     ui.painter().add(egui::Shape::convex_polygon(tab, crate::widgets::shade(head_bg, FOLDER_TAB_LIGHTEN), Stroke::NONE));
     let corner = vec![pos2(tab_end, head.min.y), pos2(head.max.x, head.min.y), pos2(head.max.x, body), outline[3]];
     ui.painter().add(egui::Shape::convex_polygon(corner, t.border, Stroke::NONE));
-    let ink = t.text.lerp_to_gamma(t.text_dim, 0.4);
+    let ink = t.text.lerp_to_gamma(t.text_dim, 0.2);
     ui.painter().add(egui::Shape::closed_line(outline.to_vec(), Stroke::new(1.0, ink)));
 }
 
-/// Pro Tools' track-name click: Shift adds the tracks up to the nearest selected one, Cmd/Ctrl adds or removes one.
+/// Pro Tools' track-name click: Alt selects every shown track, or none when the clicked one is selected; Shift adds
+/// the tracks up to the nearest selected one, Cmd/Ctrl adds or removes one.
 pub(crate) fn click_track(app: &mut SoundApp, id: TrackId, mods: egui::Modifiers, shown: impl Fn(&Session, &Track) -> bool) {
     let s = app.engine.session();
     let order: Vec<TrackId> = s.tracks.iter().filter(|t| shown(s, t)).map(|t| t.id).collect();
     let row = |t: &TrackId| order.iter().position(|o| o == t);
     let mut tracks = s.edit.selected_tracks.clone();
-    if mods.command {
+    if mods.alt {
+        tracks = if tracks.contains(&id) { Vec::new() } else { order.clone() };
+    } else if mods.command {
         if tracks.contains(&id) {
             tracks.retain(|t| *t != id);
         } else {
@@ -138,19 +144,25 @@ pub(crate) fn click_track(app: &mut SoundApp, id: TrackId, mods: egui::Modifiers
         tracks = vec![id];
     }
     let ids: Vec<u64> = tracks.iter().map(|t| t.0).collect();
-    let _ = app.run("edit.select", json!({"tracks": ids}));
+    // Alt names the shown tracks outright; the other clicks widen through active edit groups.
+    let _ = app.run("edit.select", json!({"tracks": ids, "exact": mods.alt}));
 }
 
 // ---- track rows ------------------------------------------------------------------------------
 
-type FolderSpans = std::collections::HashMap<TrackId, Vec<Range>>;
+struct FolderTrackSpans {
+    track: TrackId,
+    ranges: Vec<Range>,
+}
 
-/// Only the outermost collapsed ancestor can show a clip's span. Walk each track's parent
-/// chain once, regardless of order or disclosure inside that folder.
+type FolderSpans = std::collections::HashMap<TrackId, Vec<FolderTrackSpans>>;
+
+/// Only the outermost collapsed ancestor can show a member's clips. Keep the session track order
+/// and merge overlaps within each member's active playlist, keeping simultaneous tracks distinct.
 fn folder_spans(s: &Session) -> FolderSpans {
     let folders: std::collections::HashMap<_, _> = s.tracks.iter().filter(|t| t.is_folder()).map(|t| (t.id, t)).collect();
     let mut spans = FolderSpans::new();
-    for track in s.tracks.iter().filter(|t| t.folder.is_some() && !t.clips().is_empty()) {
+    for track in s.tracks.iter().filter(|t| t.folder.is_some() && !t.is_folder()) {
         let mut parent = track.folder;
         let mut collapsed = None;
         // Bound malformed parent chains just as the session's visibility check does.
@@ -167,26 +179,24 @@ fn folder_spans(s: &Session) -> FolderSpans {
         if parent.is_none()
             && let Some(folder) = collapsed
         {
-            spans.entry(folder).or_default().extend(track.clips().iter().map(|c| c.range()).filter(|r| !r.is_empty()));
+            let mut ranges: Vec<_> = track.clips().iter().map(|c| c.range()).filter(|r| !r.is_empty()).collect();
+            ranges.sort_unstable_by_key(|r| r.start);
+            ranges.dedup_by(|next, prev| {
+                if next.start < prev.end {
+                    prev.end = prev.end.max(next.end);
+                    true
+                } else {
+                    false
+                }
+            });
+            spans.entry(folder).or_default().push(FolderTrackSpans { track: track.id, ranges });
         }
-    }
-    for ranges in spans.values_mut() {
-        ranges.sort_unstable_by_key(|r| r.start);
-        ranges.dedup_by(|next, prev| {
-            if next.start < prev.end {
-                prev.end = prev.end.max(next.end);
-                true
-            } else {
-                false
-            }
-        });
     }
     spans
 }
 
 fn cached_folder_spans(app: &SoundApp, ctx: &egui::Context, s: &Session) -> std::sync::Arc<FolderSpans> {
     use std::sync::Arc;
-
     let key = egui::Id::unique("folder_clip_spans");
     let revision = app.engine.revision;
     let cached = ctx.data(|d| d.get_temp::<(u64, Arc<FolderSpans>)>(key));
@@ -205,20 +215,65 @@ fn visible_folder_spans(ranges: &[Range], view: Range) -> &[Range] {
     &remaining[..remaining.partition_point(|r| r.start < view.end)]
 }
 
-fn draw_folder_preview(painter: &egui::Painter, s: &Session, spans: &[Range], tl: Rect, lane: Rect) {
-    let band = lane.shrink2(vec2(0.0, lane.height() * 0.3));
-    let color = Tokens::current().accent;
-    for span in spans {
-        let x0 = x_of(s, tl, span.start).max(lane.min.x);
-        let x1 = x_of(s, tl, span.end).max(x0 + 1.0).min(lane.max.x);
-        if x0 < x1 {
-            painter.rect_filled(Rect::from_min_max(pos2(x0, band.min.y), pos2(x1, band.max.y)), 1.0, color);
+pub(super) struct FolderPreviewRow<'a> {
+    pub(super) member: &'a Track,
+    spans: &'a [Range],
+    pub(super) band: Rect,
+}
+
+pub(super) struct FolderPreview<'a> {
+    pub(super) rows: Vec<FolderPreviewRow<'a>>,
+    omitted: &'a [FolderTrackSpans],
+}
+
+/// Size from the unclipped lane so scrolling past its edges does not change which members fit.
+/// Every fitted row stays in the preview, even one scrolled out of `clip`, so the description names
+/// it; its band is the unclipped one, and painting is clipped by the caller's painter.
+fn fit_folder_preview<'a>(s: &'a Session, rows: &'a [FolderTrackSpans], view: Range, lane: Rect, clip: Rect) -> FolderPreview<'a> {
+    const MIN_ROW: f32 = 4.0;
+    const MAX_ROW: f32 = 10.0;
+    let space = lane.shrink2(vec2(0.0, 1.0));
+    let count = rows.len().min((space.height() / MIN_ROW) as usize);
+    let (fitted, omitted) = rows.split_at(count);
+    if count == 0 || !clip.is_positive() {
+        return FolderPreview { rows: Vec::new(), omitted };
+    }
+    let height = (space.height() / count as f32).min(MAX_ROW);
+    let top = space.center().y - (count as f32 * height) * 0.5;
+    let rows = fitted
+        .iter()
+        .enumerate()
+        .filter_map(|(index, row)| {
+            let y = top + index as f32 * height;
+            let band = Rect::from_min_max(pos2(lane.min.x, y + 0.5), pos2(lane.max.x, y + height - 0.5));
+            Some(FolderPreviewRow { member: s.track(row.track)?, spans: visible_folder_spans(&row.ranges, view), band })
+        })
+        .collect();
+    FolderPreview { rows, omitted }
+}
+
+fn draw_folder_preview(painter: &egui::Painter, s: &Session, preview: &FolderPreview<'_>, tl: Rect) {
+    for row in &preview.rows {
+        for span in row.spans {
+            let x0 = x_of(s, tl, span.start).max(row.band.min.x);
+            let x1 = x_of(s, tl, span.end).max(x0 + 1.0).min(row.band.max.x);
+            if x0 < x1 {
+                painter.rect_filled(Rect::from_min_max(pos2(x0, row.band.min.y), pos2(x1, row.band.max.y)), 1.0, rgb(row.member.color));
+            }
         }
     }
 }
 
 /// Expose one read-only graphic per folder lane without registering a pointer widget.
-fn describe_folder_preview(ui: &Ui, s: &Session, track: &Track, ranges: &[Range], tl: Rect, bounds: Rect) {
+fn describe_folder_preview(
+    ui: &Ui,
+    s: &Session,
+    track: &Track,
+    members: &[FolderTrackSpans],
+    preview: &FolderPreview<'_>,
+    view: Range,
+    bounds: Rect,
+) {
     if !ui.is_visible() || !bounds.is_positive() {
         return;
     }
@@ -226,26 +281,50 @@ fn describe_folder_preview(ui: &Ui, s: &Session, track: &Track, ranges: &[Range]
     let ctx = ui.ctx();
     ctx.register_accesskit_parent(id, ui.unique_id());
     let _ = ctx.accesskit_node_builder(id, |node| {
-        let view = Range::new(sample_at(s, tl, bounds.left()), sample_at(s, tl, bounds.right()));
-        let visible = visible_folder_spans(ranges, view);
-        let description = if track.folder_open {
+        let mut description = if track.folder_open {
             crate::localization::text("Expanded folder. Clips are shown on their tracks.").to_owned()
-        } else if ranges.is_empty() {
-            crate::localization::text("Collapsed folder. No clips on the active playlists.").to_owned()
-        } else if visible.is_empty() {
-            crate::localization::text("Collapsed folder. No clips in view.").to_owned()
         } else {
-            let times = visible
+            let times = preview
+                .rows
                 .iter()
-                .map(|span| {
-                    let start = s.format_position(span.start.max(view.start), s.edit.main_counter);
-                    let end = s.format_position(span.end.min(view.end), s.edit.main_counter);
-                    crate::localized_format!("From {start} to {end}.", start = start, end = end)
+                .map(|row| {
+                    let spans = row
+                        .spans
+                        .iter()
+                        .map(|span| {
+                            let start = s.format_position(span.start.max(view.start), s.edit.main_counter);
+                            let end = s.format_position(span.end.min(view.end), s.edit.main_counter);
+                            crate::localized_format!("From {start} to {end}.", start = start, end = end)
+                        })
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    let times = if spans.is_empty() { crate::localization::text("None") } else { &spans };
+                    format!("{}: {times}", row.member.name)
                 })
                 .collect::<Vec<_>>()
-                .join(" ");
-            crate::localized_format!("Collapsed folder. Clips play at these times. {times}", times = times)
+                .join("\n");
+            if preview.rows.iter().any(|row| !row.spans.is_empty()) {
+                crate::localized_format!("Collapsed folder. Clips play at these times. {times}", times = times)
+            } else {
+                let summary = if members.iter().all(|member| member.ranges.is_empty()) {
+                    crate::localization::text("Collapsed folder. No clips on the active playlists.")
+                } else if members.iter().any(|member| !visible_folder_spans(&member.ranges, view).is_empty()) {
+                    crate::localization::text("Collapsed folder. Clips in view are on hidden preview rows.")
+                } else {
+                    crate::localization::text("Collapsed folder. No clips in view.")
+                };
+                if times.is_empty() { summary.to_owned() } else { format!("{summary} {times}") }
+            }
         };
+        if !preview.omitted.is_empty() {
+            let names = preview.omitted.iter().filter_map(|row| s.track(row.track)).map(|track| track.name.as_str()).collect::<Vec<_>>().join(", ");
+            description.push('\n');
+            description.push_str(&crate::localized_format!(
+                "Preview rows not shown ({count}): {names}.",
+                count = preview.omitted.len(),
+                names = names
+            ));
+        }
         node.set_role(egui::accesskit::Role::Image);
         node.set_label(crate::localized_format!("{name} clip preview", name = track.name));
         node.set_description(description);
@@ -260,17 +339,38 @@ pub(super) fn track_row(app: &mut SoundApp, ui: &mut Ui, id: TrackId, row: Rect,
     let t = Tokens::current();
     let s = app.engine.session_arc();
     let Some(track) = s.track(id) else { return };
+    // The marker and playlist lanes below the main lane are part of the track: not room for a new one.
+    app.file_drops.row(row.max.y);
     let selected = s.edit.selected_tracks.contains(&id);
     let head_w = tl.min.x - row.min.x - cols.iter().map(|c| c.3).sum::<f32>();
     let head = Rect::from_min_max(row.min, pos2(row.min.x + head_w, row.max.y));
     let (head_bg, lane_bg) = crate::theme::track_backgrounds(track.color, selected, app.ui.track_tint);
     let mut x = head.max.x;
+    let list = app.ui.insert_slots == crate::mix_window::InsertLayout::List;
+    let mut inserts = cols.iter().filter(|c| list && is_insert_column(c.0)).count();
     for &(col, _, _, w) in cols {
+        if list && is_insert_column(col) {
+            // One list over all the insert columns, drawn with the first.
+            if inserts > 0 {
+                insert_list_columns(app, ui, track, inserts, Rect::from_min_size(pos2(x, row.min.y), vec2(w * inserts as f32, row.height())));
+            }
+            inserts = 0;
+            x += w;
+            continue;
+        }
         header_column(app, ui, track, col, Rect::from_min_size(pos2(x, row.min.y), vec2(w, row.height())), head_bg);
         x += w;
     }
     let main_h = app.engine.shown_height(track).points();
     let lane = lane_rect(&s, track, row, tl);
+    let bounds = lane.intersect(ui.clip_rect());
+    let spans = (track.is_folder() && !track.folder_open).then(|| cached_folder_spans(app, ui.ctx(), &s));
+    let members = spans.as_ref().and_then(|spans| spans.get(&id)).map_or(&[][..], Vec::as_slice);
+    let folder = track.is_folder().then(|| {
+        let view = Range::new(sample_at(&s, tl, bounds.left()), sample_at(&s, tl, bounds.right()));
+        (fit_folder_preview(&s, members, view, lane, bounds), view)
+    });
+
     ui.painter().rect_filled(head, 0.0, head_bg);
     paint_strip(ui, &s, track, head);
     ui.painter().line_segment([pos2(head.min.x, row.max.y + 0.5), pos2(tl.max.x, row.max.y + 0.5)], Stroke::new(1.0, t.border));
@@ -278,10 +378,11 @@ pub(super) fn track_row(app: &mut SoundApp, ui: &mut Ui, id: TrackId, row: Rect,
     if track.is_folder() {
         paint_folder_shape(ui, head, strip_rect(&s, track, head).max.x, head_bg);
     }
-    track_header(app, ui, track, head, selected, head_bg);
+    let omitted_rows = folder.as_ref().map_or(0, |(preview, _)| preview.omitted.len());
+    track_header(app, ui, track, head, selected, head_bg, omitted_rows);
     // Lane.
     ui.painter().vline(tl.min.x - 0.5, row.y_range(), Stroke::new(1.0, t.border));
-    let painter = ui.painter().with_clip_rect(lane.intersect(ui.clip_rect()));
+    let painter = ui.painter().with_clip_rect(bounds);
     painter.rect_filled(lane, 0.0, lane_bg);
     let s = app.engine.session_arc();
     // Shown grid lines go over the clips; otherwise the bar lines stay behind them.
@@ -289,15 +390,14 @@ pub(super) fn track_row(app: &mut SoundApp, ui: &mut Ui, id: TrackId, row: Rect,
         grid.draw(&painter, lane);
     }
     let view = Range::new(sample_at(&s, tl, tl.min.x), sample_at(&s, tl, tl.max.x));
-    if track.is_folder() {
-        let spans = (!track.folder_open).then(|| cached_folder_spans(app, ui.ctx(), &s));
-        let ranges = spans.as_ref().and_then(|spans| spans.get(&id)).map_or(&[][..], Vec::as_slice);
-        draw_folder_preview(&painter, &s, visible_folder_spans(ranges, view), tl, lane);
-        describe_folder_preview(ui, &s, track, ranges, tl, painter.clip_rect());
+    if let Some((preview, preview_view)) = &folder {
+        draw_folder_preview(&painter, &s, preview, tl);
+        super::folder_block::draw_drag(app, &painter, &s, track, preview, tl, lane);
+        describe_folder_preview(ui, &s, track, members, preview, *preview_view, bounds);
     }
     // Marker lines go over the lane, a folder's preview included, and under the clips.
     app.edit_layout.marker_lines.draw(&painter, lane);
-    let auto_view = AutoParam::parse(&track.view);
+    let auto_view = super::automation::lane_automation(track);
     // A trim drag draws the lane as the release would leave it: the trimmed clip's preview in
     // place, and in Shuffle an extended clip over the neighbours the release will push along.
     let preview = trim_lane_preview(app, &s, track);
@@ -315,7 +415,7 @@ pub(super) fn track_row(app: &mut SoundApp, ui: &mut Ui, id: TrackId, row: Rect,
     let cut_of = clip_cuts(&clips);
     // Empty lane inside the time selection gets a neutral veil; clips draw over it in their own
     // selected colours.
-    if let Some(span) = selection_span(&s, track, tl, lane) {
+    if let Some(span) = selection_span(app, &s, track, tl, lane) {
         draw_selection_veil(
             &painter,
             &t,
@@ -336,10 +436,18 @@ pub(super) fn track_row(app: &mut SoundApp, ui: &mut Ui, id: TrackId, row: Rect,
         drawn.push(c);
     }
     let lane_clips = ClipLane { app, painter: &painter, s: &s, track, clips: &clips, on_top, sorted, tl, lane, backdrop: lane_bg };
+    let clip_list = ui.scope_id().with(("timeline_clips", id.0));
+    let show_playlists = track.view == "playlists";
+    let playlist_name = if show_playlists { track.playlist().map(|playlist| playlist.name.as_str()) } else { None };
     for clip in &drawn {
         draw_clip(&lane_clips, clip, cut_of(clip), auto_view.is_some());
+        // The temporary trim preview shares its clip ID with the settled clip.
+        if preview.as_ref().is_none_or(|(transient, _)| !std::ptr::eq(*clip, transient)) {
+            super::clips::describe_settled_clip(&lane_clips, ui, clip_list, playlist_name, clip);
+        }
     }
     draw_live_take(app, &painter, &s, track, tl, lane);
+    draw_live_midi_take(app, &painter, &s, track, tl, lane);
     crate::video_track::draw_lane(app, &painter, &s, &drawn, tl, lane);
     // A clip drag draws the clips it carries where the drop will leave them, waveform included,
     // see-through over everything the lane drew for the clips as they are now, video thumbnails
@@ -358,15 +466,15 @@ pub(super) fn track_row(app: &mut SoundApp, ui: &mut Ui, id: TrackId, row: Rect,
     if s.edit.grid_lines {
         grid.draw(&painter, lane);
     }
-    if let Some(p) = &auto_view {
-        draw_automation(&painter, &s, track, p, tl, lane);
-    }
-    if track.kind == TrackKind::Master || track.kind == TrackKind::Aux || track.kind == TrackKind::Vca {
-        let p = auto_view.clone().unwrap_or(AutoParam::Volume);
-        draw_automation(&painter, &s, track, &p, tl, lane);
+    if let Some(p) = super::automation::shown_automation(track) {
+        let stroke = match &app.gesture {
+            Some(crate::Gesture::Pencil { track: id, points }) if *id == track.id => Some(points.as_slice()),
+            _ => None,
+        };
+        draw_automation(&painter, &s, track, &p, tl, lane, stroke);
     }
     // The time selection's edge on this track, over the clips (see `draw_clip` for their colours).
-    if let Some(span) = selection_span(&s, track, tl, lane) {
+    if let Some(span) = selection_span(app, &s, track, tl, lane) {
         draw_selection_edge(&painter, &t, lane, span);
     }
     let strip = crate::dialogs::strip_silence_rectangles(app, ui.ctx());
@@ -379,18 +487,25 @@ pub(super) fn track_row(app: &mut SoundApp, ui: &mut Ui, id: TrackId, row: Rect,
         let y = row.min.y + main_h;
         marker_lane(app, ui, track, Rect::from_min_max(pos2(tl.min.x, y), pos2(tl.max.x, y + marker_h)), tl);
     }
-    if track.view == "playlists" {
+    if show_playlists {
         playlist_lanes(app, ui, track, row, main_h + marker_h, tl);
     }
 }
 
+/// The time selection as `track` shows it, `None` if empty: while a drag goes across one of its takes, that range.
+pub(super) fn shown_selection(app: &SoundApp, s: &Session, track: &Track) -> Option<Range> {
+    let range = match app.gesture {
+        Some(Gesture::Comp { track: of, anchor, to: Some(to), .. }) if of == track.id => Range::new(anchor.min(to), anchor.max(to)),
+        _ if s.edit.selected_tracks.contains(&track.id) => s.edit.selection,
+        _ => return None,
+    };
+    (!range.is_empty()).then_some(range)
+}
+
 /// Where the time selection lies on `track`'s lane, as unclipped x positions: `None` unless the
 /// track is selected and the selection is not empty and shows on the lane.
-pub(super) fn selection_span(s: &Session, track: &Track, tl: Rect, lane: Rect) -> Option<(f32, f32)> {
-    let sel = s.edit.selection;
-    if sel.is_empty() || !s.edit.selected_tracks.contains(&track.id) {
-        return None;
-    }
+pub(super) fn selection_span(app: &SoundApp, s: &Session, track: &Track, tl: Rect, lane: Rect) -> Option<(f32, f32)> {
+    let sel = shown_selection(app, s, track)?;
     let (x0, x1) = (x_of(s, tl, sel.start), x_of(s, tl, sel.end));
     (x1.min(lane.max.x) > x0.max(lane.min.x)).then_some((x0, x1))
 }
@@ -459,11 +574,16 @@ fn draw_selection_veil(painter: &egui::Painter, t: &Tokens, lane: Rect, (x0, x1)
     }
 }
 
-/// Alternate playlists as lanes under the main one; clicking a clip promotes it (comping).
+/// Alternate playlists as lanes under the main one; dragging across one, or clicking a clip, promotes that part (comping).
 fn playlist_lanes(app: &mut SoundApp, ui: &mut Ui, track: &Track, row: Rect, main_h: f32, tl: Rect) {
     let t = Tokens::current();
     let s = app.engine.session_arc();
     let mut y = row.min.y + main_h;
+    let drags = matches!(s.edit.tool, Tool::Smart | Tool::Selector | Tool::Grabber) && !app.edit_layout.middle_pan_frame;
+    let source = match app.gesture {
+        Some(Gesture::Comp { track: from, playlist, to: Some(_), .. }) if from == track.id => Some(playlist),
+        _ => None,
+    };
     for (i, pl) in track.playlists.iter().enumerate() {
         if i == track.active_playlist {
             continue;
@@ -471,6 +591,8 @@ fn playlist_lanes(app: &mut SoundApp, ui: &mut Ui, track: &Track, row: Rect, mai
         let lane = Rect::from_min_max(pos2(tl.min.x, y), pos2(tl.max.x, y + LANE_H));
         let head = Rect::from_min_max(pos2(row.min.x + 12.0, y), pos2(tl.min.x, y + LANE_H));
         ui.painter().rect_filled(lane, 0.0, t.playlist_lane);
+        // A file dragged in from outside and released on an alternate lane lands on its track's active playlist.
+        app.file_drops.alternate_lane(track, lane);
         ui.painter().text(pos2(head.min.x + 4.0, head.center().y), Align2::LEFT_CENTER, &pl.name, regular(10.5), t.text_dim);
         let painter = ui.painter().with_clip_rect(lane.intersect(ui.clip_rect()));
         app.edit_layout.marker_lines.draw(&painter, lane);
@@ -478,8 +600,9 @@ fn playlist_lanes(app: &mut SoundApp, ui: &mut Ui, track: &Track, row: Rect, mai
         let view = Range::new(sample_at(&s, tl, tl.min.x), sample_at(&s, tl, tl.max.x));
         let cut_of = clip_cuts(&pl.clips);
         // The selection shows on every lane of a selected track: clicking inside it here promotes
-        // that range of this take.
-        let span = selection_span(&s, track, tl, lane);
+        // that range of this take. During a drag, the other takes are greyed out.
+        let other = source.is_some_and(|from| from != i);
+        let span = selection_span(app, &s, track, tl, lane).filter(|_| !other);
         if let Some(span) = span {
             draw_selection_veil(
                 &painter,
@@ -493,42 +616,84 @@ fn playlist_lanes(app: &mut SoundApp, ui: &mut Ui, track: &Track, row: Rect, mai
             );
         }
         let clips: Vec<&Clip> = pl.clips.iter().collect();
+        let clip_lane = ClipLane { app, painter: &painter, s: &s, track, clips: &clips, on_top: None, sorted, tl, lane, backdrop: t.playlist_lane };
+        // Alternate lanes use their existing playlist slots; the main lane keeps its track ID.
+        let clip_list = ui.scope_id().with(("timeline_clips", track.id.0, i));
         for c in pl.clips.iter().filter(|c| c.range().overlaps(&view)) {
-            draw_clip(
-                &ClipLane { app, painter: &painter, s: &s, track, clips: &clips, on_top: None, sorted, tl, lane, backdrop: t.playlist_lane },
-                c,
-                cut_of(c),
-                false,
-            );
+            draw_clip(&clip_lane, c, cut_of(c), other);
+            super::clips::describe_settled_clip(&clip_lane, ui, clip_list, Some(&pl.name), c);
         }
         if let Some(span) = span {
             draw_selection_edge(&painter, &t, lane, span);
         }
-        let resp = ui.interact(lane, ui.scope_id().with(("pl_lane", track.id.0, i)), Sense::click());
-        if resp.clicked()
-            && let Some(p) = resp.interact_pointer_pos()
-        {
-            let at = sample_at(&s, tl, p.x);
-            let sel = s.edit.selection;
-            let range = if !sel.is_empty() && sel.contains(at) {
-                Some((sel.start, sel.end))
-            } else {
-                pl.clips.iter().find(|c| c.range().contains(at)).map(|c| (c.start, c.end()))
-            };
-            if let Some((a, b)) = range {
-                let _ = app.run("track.playlist_promote", json!({"track": track.id.0, "playlist": i, "start": a, "end": b}));
-            }
+        let resp = ui.interact(lane, ui.scope_id().with(("pl_lane", track.id.0, i)), Sense::click_and_drag());
+        resp.widget_info(|| {
+            let name = crate::localized_format!("{playlist}, alternate playlist of {track}", playlist = pl.name, track = track.name);
+            egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), name)
+        });
+        if resp.has_focus() {
+            crate::widgets::focus_ring(&painter, lane.shrink(3.0));
         }
-        resp.on_hover_text(crate::localization::text("Click a take (or the selection) to promote it to the main playlist"));
+        if drags && resp.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Text);
+        }
+        if drags
+            && resp.drag_started_by(egui::PointerButton::Primary)
+            && let Some(p) = ui.input(|i| i.pointer.press_origin())
+        {
+            let from = sample_at(&app.edit_layout.at_press(&app.engine).0, tl, p.x).max(0);
+            let (main, clips, anchor) = (track.active_playlist, pl.clips.iter().map(|c| c.id).collect(), snap(&s, from));
+            app.gesture = Some(Gesture::Comp { track: track.id, main, playlist: i, clips, from_x: Some(p.x), from, anchor, to: None });
+        }
+        if resp.clicked() {
+            let sel = s.edit.selection;
+            // Pressed from the keyboard, the lane acts at the edit selection.
+            let at = resp.interact_pointer_pos().map_or(sel.start, |p| sample_at(&s, tl, p.x));
+            let (start, end) = if !sel.is_empty() && sel.contains(at) {
+                (sel.start, sel.end)
+            } else {
+                // With no clip there, the command changes nothing and says so.
+                pl.clips.iter().find(|c| c.range().contains(at)).map_or((at, at.saturating_add(1)), |c| (c.start, c.end()))
+            };
+            let _ = app.run("track.playlist_promote", json!({"track": track.id.0, "playlist": i, "start": start, "end": end}));
+        }
+        let mut hints = vec![crate::localization::text("Click a take (or the selection) to promote it to the main playlist")];
+        if drags {
+            hints.insert(0, crate::localization::text("Drag across a take to use that part in the main playlist"));
+        }
+        resp.ctx.accesskit_node_builder(resp.id, |node| node.set_description(hints.join(". ")));
+        resp.on_hover_ui(|ui| {
+            for hint in hints {
+                ui.label(hint);
+            }
+        });
         y += LANE_H;
     }
 }
 
-pub(super) fn view_label(v: &str) -> String {
-    match AutoParam::parse(v) {
-        Some(p) => p.label(),
+/// The name of `track`'s view `v`.
+pub(super) fn view_label(track: &Track, v: &str) -> String {
+    match soundcraft_model::parse_auto_param(v) {
+        Some(p) => param_label(track, &p),
         None => v.to_string(),
     }
+}
+
+/// What a lane automates. A plugin's knob goes by the name its window gives it (a hosted plugin's id for it is only a
+/// number), the name first as the selector cuts off a long one; its id stands in when the plugin isn't there to ask.
+pub(super) fn param_label(track: &Track, p: &AutoParam) -> String {
+    if let AutoParam::Plugin { slot, param } = p
+        && let Some(info) = track.plugin_at(*slot).and_then(|ins| crate::mix_window::plugin_info(&ins.plugin))
+        && let Some(knob) = info.param(param)
+    {
+        let place = if *slot == soundcraft_model::INSTRUMENT_AUTO_SLOT {
+            crate::localization::text("Instrument").to_string()
+        } else {
+            crate::localized_format!("Insert {letter}", letter = char::from(b'A'.saturating_add(*slot)))
+        };
+        return format!("{} · {place}", knob.name);
+    }
+    soundcraft_model::auto_param_label(p)
 }
 
 pub(super) fn view_menu(app: &mut SoundApp, ui: &mut Ui, track: &Track) {
@@ -539,57 +704,226 @@ pub(super) fn view_menu(app: &mut SoundApp, ui: &mut Ui, track: &Track) {
     } else if track.kind.has_playlist() {
         opts.extend(["waveform", "blocks", "clip_gain", "playlists"]);
     }
-    opts.extend(["volume", "pan", "mute"]);
+    opts.extend(["volume", "pan"]);
+    // A stereo track has a panner for each channel: `pan` is the left one's lane, `pan2` the right one's. The mix
+    // doesn't pan a master fader or a VCA.
+    if track.mixer.pan.len() > 1 && soundcraft_mix::has_pan_and_sends(track.kind) {
+        opts.push("pan2");
+    }
+    opts.push("mute");
     for o in opts {
-        if ui.selectable_label(track.view == o, crate::localization::text(&view_label(o))).clicked() {
+        if ui.selectable_label(track.view == o, crate::localization::text(&view_label(track, o))).clicked() {
             let _ = app.run("track.view", json!({"track": id, "view": o}));
         }
     }
+    send_views(app, ui, track);
     for (slot, ins) in track.mixer.inserts.iter().enumerate() {
         let Some(ins) = ins else { continue };
-        let Some(info) = soundcraft_dsp::plugin_info(&ins.plugin) else { continue };
+        let Some(info) = crate::mix_window::plugin_info(&ins.plugin) else { continue };
         ui.menu_button(info.name, |ui| {
-            for p in info.params {
-                let v = format!("plugin:{}:{}", (b'a' + slot as u8) as char, p.id);
-                if ui.button(p.name).clicked() {
-                    let _ = app.run("track.view", json!({"track": id, "view": v}));
+            // A hosted plugin can report hundreds of parameters; bound the list to the window.
+            let max_h = (ui.ctx().content_rect().height() - 40.0).max(120.0);
+            egui::ScrollArea::vertical().id_salt((id, slot)).max_height(max_h).show(ui, |ui| {
+                for p in info.params.iter().filter(|p| p.automatable) {
+                    let v = format!("plugin:{}:{}", (b'a' + slot as u8) as char, p.id);
+                    if ui.button(p.name).clicked() {
+                        let _ = app.run("track.view", json!({"track": id, "view": v}));
+                    }
+                }
+            });
+        });
+    }
+}
+
+/// The lanes of the sends in use, each only where playback follows it: a send's pan is automated from mono to stereo,
+/// and its mute on all routes but ambisonic ones.
+fn send_views(app: &mut SoundApp, ui: &mut Ui, track: &Track) {
+    if !track.kind.is_audio_path() || track.kind == TrackKind::Master {
+        return;
+    }
+    let s = app.engine.session_arc();
+    let from = soundcraft_mix::strip_processing_format(track, soundcraft_mix::main_channels(&s));
+    for (letter, send) in ('a'..).zip(&track.mixer.sends) {
+        let Some(soundcraft_model::Route::Bus(bus)) = send.as_ref().map(|x| &x.target) else { continue };
+        let Some(to) = s.busses.iter().find(|b| b.id == *bus).map(|b| b.format) else { continue };
+        let panned = from.channels() == 1 && to == soundcraft_model::ChannelFormat::Stereo;
+        let gated = !from.is_ambisonic() && !to.is_ambisonic();
+        ui.menu_button(crate::localized_format!("Send {letter}", letter = letter.to_ascii_uppercase()), |ui| {
+            for (name, what, followed) in [("Level", "level", true), ("Pan", "pan", panned), ("Mute", "mute", gated)] {
+                let view = format!("send_{letter}_{what}");
+                if followed && ui.selectable_label(track.view == view, crate::localization::text(name)).clicked() {
+                    let _ = app.run("track.view", json!({"track": track.id.0, "view": view}));
                 }
             }
         });
     }
 }
 
+/// Height in points for each track in `targets` to fill the Edit window's track area, leaving
+/// room for gutters, marker lanes, alternate playlists and the rows left out between targets (falling back to Zoom Toggle's default
+/// height before the Edit window has been laid out).
+fn fit_track_height(app: &SoundApp, targets: &[u64]) -> f32 {
+    let e = &app.engine;
+    let s = e.session();
+    let l = &app.edit_layout;
+    let view_h = if l.body != [0.0; 4] {
+        super::track_area(s, super::layout::rect(l.body)).height()
+    } else if l.timeline != [0.0; 4] {
+        l.timeline[3] - l.timeline[1]
+    } else {
+        600.0
+    };
+    let shown: Vec<&Track> = s.tracks.iter().filter(|t| in_edit_window(s, t)).collect();
+    let (above, below) = super::layout::gutters(s, &shown);
+    let rows: Vec<(&Track, f32)> = shown.into_iter().zip(below).collect();
+    let targeted = |t: &Track| targets.contains(&t.id.0);
+    let (Some(first), Some(last)) = (rows.iter().position(|(t, _)| targeted(t)), rows.iter().rposition(|(t, _)| targeted(t))) else {
+        return (view_h - super::layout::GUTTER).floor().clamp(16.0, f32::from(u16::MAX));
+    };
+    // The fit view starts at the first targeted row (see `height_menu`), so the gutter above the
+    // first shown row counts only when that row is targeted. A row left out between two targets
+    // keeps its height and its gutter, and the targets share what is left.
+    let top = if first == 0 { above } else { 0.0 };
+    let span = &rows[first..=last];
+    let picked = span.iter().filter(|(t, _)| targeted(t)).count();
+    let overhead: f32 = top
+        + span
+            .iter()
+            .map(|(t, g)| {
+                if targeted(t) { g + (super::layout::track_height(e, t) - e.shown_height(t).points()) } else { super::layout::track_height(e, t) + g }
+            })
+            .sum::<f32>();
+    ((view_h - overhead) / picked as f32).floor().clamp(16.0, f32::from(u16::MAX))
+}
+
+/// The track height presets with the track's shown height marked, plus Fit to Window, for `id`
+/// (and the rest of `selected` when `id` is selected); Alt adds every shown track, Alt+Shift
+/// every selected one.
+pub(crate) fn height_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId, selected: &[TrackId]) {
+    let current = app.engine.session().track(id).map(|t| app.engine.shown_height(t));
+    let own: Vec<TrackId> = if selected.contains(&id) { selected.to_vec() } else { vec![id] };
+    for h in TrackHeight::ALL {
+        if ui.selectable_label(current == Some(h), crate::localization::text(h.label())).clicked() {
+            let tracks = height_targets(app.engine.session(), ui.input(|i| i.modifiers), &own);
+            let _ = app.run("track.height", json!({"tracks": tracks, "height": h.label()}));
+            ui.close();
+        }
+    }
+    ui.separator();
+    if ui.selectable_label(matches!(current, Some(TrackHeight::Fit(_))), crate::localization::text("Fit to Window")).clicked() {
+        let tracks = height_targets(app.engine.session(), ui.input(|i| i.modifiers), &own);
+        let height = fit_track_height(app, &tracks);
+        let s = app.engine.session();
+        let first = s.tracks.iter().find(|t| in_edit_window(s, t) && tracks.contains(&t.id.0)).map(|t| t.id);
+        // The fitted tracks are brought to the top of the view, which is what the height counts on.
+        if app.run("track.height", json!({"tracks": tracks, "height": height, "fit": true})).is_ok() {
+            app.edit_scroll_into_view = first.or(app.edit_scroll_into_view);
+        }
+        ui.close();
+    }
+}
+
+/// The VCA Master that the tracks in `selection` follow: its fader, mute and solo act on them. The mixer asks no VCA for
+/// a Master, a VCA or a Video track, so for those alone, and without a VCA Master, there is no menu.
+fn vca_menu(app: &mut SoundApp, ui: &mut Ui, selection: &[u64]) {
+    let s = app.engine.session();
+    let vcas: Vec<(u64, String)> = s.tracks.iter().filter(|t| t.kind == TrackKind::Vca).map(|t| (t.id.0, t.name.clone())).collect();
+    let follows = |t: &&Track| !matches!(t.kind, TrackKind::Master | TrackKind::Vca | TrackKind::Video) && selection.contains(&t.id.0);
+    // A track still names the VCA Master it had when that one is deleted, and follows none then.
+    let current = |t: &Track| t.mixer.vca.filter(|id| vcas.iter().any(|(vca, _)| vca == id));
+    let followers: Vec<(u64, Option<u64>)> = s.tracks.iter().filter(follows).map(|t| (t.id.0, current(t))).collect();
+    if followers.is_empty() || vcas.is_empty() {
+        return;
+    }
+    ui.menu_button(crate::localization::text("Assign to VCA"), |ui| {
+        let none = (None, crate::localization::text("None").to_owned());
+        for (vca, name) in std::iter::once(none).chain(vcas.into_iter().map(|(vca, name)| (Some(vca), name))) {
+            if ui.selectable_label(followers.iter().all(|(_, current)| *current == vca), name).clicked() {
+                let tracks: Vec<u64> = followers.iter().map(|(track, _)| *track).collect();
+                let _ = app.run("track.vca", json!({"tracks": tracks, "vca": vca}));
+            }
+        }
+    });
+}
+
+/// Whether the track right-click menu's item for `cmd` is enabled for `selection`: greyed out, as
+/// in the Track menu, while it waits for the take being recorded, so Delete asks nothing it can't do.
+pub(crate) fn track_menu_item_enabled(app: &SoundApp, cmd: &str, selection: &[u64]) -> bool {
+    !app.engine.blocked_while_recording(cmd)
+        && (cmd != "track.merge_to_stereo" || soundcraft_engine::cmd::can_merge_to_stereo(app.engine.session(), selection))
+}
+
+/// The outputs a headphone mix of the tracks in `selection` can go to: every output path but the main one. Not on a
+/// selection of tracks that have no sound of their own.
+fn headphone_mix_menu(app: &mut SoundApp, ui: &mut Ui, selection: &[u64]) {
+    let s = app.engine.session();
+    let has_sound = |t: &Track| match t.kind {
+        TrackKind::Midi => t.instrument.is_some(),
+        kind => !matches!(kind, TrackKind::Master | TrackKind::Vca | TrackKind::Video | TrackKind::BasicFolder),
+    };
+    if !s.tracks.iter().any(|t| selection.contains(&t.id.0) && has_sound(t)) {
+        return;
+    }
+    let outputs: Vec<String> = s.outputs.iter().skip(1).map(|path| path.name.clone()).collect();
+    let label = crate::localization::text("Headphone Mix");
+    if outputs.is_empty() {
+        ui.add_enabled(false, egui::Button::new(label))
+            .on_disabled_hover_text(crate::localization::text("Make an output path for the headphones first, in Setup > I/O"));
+        return;
+    }
+    let menu = ui.menu_button(label, |ui| {
+        egui::ScrollArea::vertical().id_salt("headphone-mix-outputs").max_height(420.0).show(ui, |ui| {
+            for output in &outputs {
+                let shown = crate::mix_window::output_name(app, &soundcraft_model::Route::Hardware(output.clone()));
+                if ui.button(shown).clicked() {
+                    let _ = app.run("mix.headphone_mix", json!({"tracks": selection, "output": output}));
+                    ui.close();
+                }
+            }
+        });
+    });
+    ui.ctx().accesskit_node_builder(menu.response.id, |node| node.set_expanded(menu.inner.is_some()));
+}
+
 /// A track's right-click menu. `opener` is the control it was opened from, which takes the keyboard focus back when
 /// a dialog this menu opens closes.
 pub(crate) fn track_context_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId, opener: egui::Id) {
-    let tid = id.0;
-    let items: [(&str, &str); 10] = [
+    let selected = app.engine.session().edit.selected_tracks.clone();
+    track_context_menu_among(app, ui, id, opener, &selected);
+}
+
+/// [`track_context_menu`] acting on the tracks `selected` when it is opened on one of them.
+pub(crate) fn track_context_menu_among(app: &mut SoundApp, ui: &mut Ui, id: TrackId, opener: egui::Id, selected: &[TrackId]) {
+    let items: [(&str, &str); 11] = [
         ("Rename...", "ui.rename_track"),
         ("Duplicate...", "track.duplicate"),
         ("Make Inactive", "track.make_inactive"),
         ("Hide", "track.hide"),
         ("Delete", "track.delete"),
         ("Split into Mono", "track.split_into_mono"),
+        ("Merge into Stereo", "track.merge_to_stereo"),
         ("Commit...", "track.commit"),
         ("Freeze", "track.freeze"),
         ("Move to New Folder...", "track.move_to_new_folder"),
         ("Group...", "track.group"),
     ];
-    let selection: Vec<u64> = {
-        let selected = &app.engine.session().edit.selected_tracks;
-        if selected.contains(&id) { selected.iter().map(|track| track.0).collect() } else { vec![tid] }
-    };
+    let selection: Vec<u64> = if selected.contains(&id) { selected.iter().map(|track| track.0).collect() } else { vec![id.0] };
     for (label, cmd) in items {
         let label = if cmd == "track.make_inactive" {
             crate::menus::track_activation_label(app.engine.session(), selection.iter().copied().map(TrackId))
+        } else if cmd == "track.freeze" && soundcraft_engine::freeze::with_value(&app.engine, json!({"tracks": selection}))["value"] == false {
+            "Unfreeze"
         } else {
             label
         };
-        if ui.button(label).clicked() {
+        let on = track_menu_item_enabled(app, cmd, &selection);
+        if ui.add_enabled(on, egui::Button::new(label)).clicked() {
             if cmd == "ui.rename_track" {
                 let name = app.engine.session().track(id).map(|t| t.name.clone()).unwrap_or_default();
                 app.dialogs.open_rename_track(id, &name);
                 app.dialogs.return_focus_to(opener);
+            } else if cmd == "track.freeze" {
+                crate::freeze::start(app, json!({"tracks": selection}));
             } else if cmd == "track.group" {
                 // The "…" promises a dialog, as Cmd+G opens: the group is made only on its OK.
                 let tracks: Vec<TrackId> = selection.iter().copied().map(TrackId).collect();
@@ -600,8 +934,12 @@ pub(crate) fn track_context_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId, o
                     app.dialogs.return_focus_to(opener);
                 }
             } else {
-                let _ = app.run(cmd, json!({"tracks": selection}));
+                app.run_chosen(cmd, json!({"tracks": selection}));
             }
+        }
+        // After the single-track Rename, which stays the first item a keyboard-opened menu focuses.
+        if cmd == "ui.rename_track" {
+            crate::batch_rename::context_menu(app, ui, id, opener, selected);
         }
     }
     let folders: Vec<(u64, String)> = app
@@ -626,20 +964,14 @@ pub(crate) fn track_context_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId, o
     {
         let _ = app.run("track.remove_from_folder", json!({"tracks": selection}));
     }
+    vca_menu(app, ui, &selection);
+    headphone_mix_menu(app, ui, &selection);
     // Only the track clicked: the command has one target, and the selection stays as it is.
     if ui.button(crate::localization::text("Scroll Into View")).clicked() {
         let _ = app.run("view.scroll_into_view", json!({"track": id.0}));
     }
     ui.separator();
-    ui.menu_button(crate::localization::text("Track Height"), |ui| {
-        for h in TrackHeight::ALL {
-            if ui.button(crate::localization::text(h.label())).clicked() {
-                let own: Vec<TrackId> = selection.iter().map(|&t| TrackId(t)).collect();
-                let tracks = height_targets(app.engine.session(), ui.input(|i| i.modifiers), &own);
-                let _ = app.run("track.height", json!({"tracks": tracks, "height": h.label()}));
-            }
-        }
-    });
+    ui.menu_button(crate::localization::text("Track Height"), |ui| height_menu(app, ui, id, selected));
     ui.menu_button(crate::localization::text("Track Color"), |ui| {
         for (i, c) in soundcraft_model::TRACK_COLORS.iter().enumerate() {
             let (r, resp) = ui.allocate_exact_size(vec2(120.0, 14.0), Sense::click());

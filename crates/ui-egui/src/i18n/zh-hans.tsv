@@ -694,7 +694,7 @@ Beat Analysis	Analyses the captured range on the selected tracks.	分析所选�
 	Recording stopped: {cause}. The take is kept up to there. {then}	录音已停止：{cause}。此前的录音已保留。{then}
 	Recover	恢复
 	Recover Unsaved Work	恢复未保存的工作
-	Recovered “{name}”, but {n} audio file(s) are missing. Save it to keep the changes.	已恢复“{name}”，但有 {n} 个音频文件缺失。请保存以保留更改。
+	Recovered “{name}”, but {n} audio file(s) are missing or cut off. Save it to keep the changes.	已恢复“{name}”，但有 {n} 个音频文件缺失或不完整。请保存以保留更改。
 	Recovered “{name}”. Save it to keep the changes.	已恢复“{name}”。请保存以保留更改。
 	Reduce motion	减少动态效果
 	Refresh Report	刷新报告
@@ -992,7 +992,7 @@ automation	trim	微调
 @plural	{n} hour ago|{n} hours ago	{n} 小时前
 @plural	{n} day ago|{n} days ago	{n} 天前
 	Version {version}	版本 {version}
-	The mix runs in 512-sample blocks; the buffer size sets the device's own latency.	混音以 512 个采样为一块运行；缓冲区大小决定设备自身的延迟。
+	Mix blocks follow the device callback at the session sample rate, up to 512 samples. Larger callbacks are handled in multiple blocks.	混音块按会话采样率跟随设备回调，每块最多 512 个采样。更大的回调会分成多个块处理。
 	Velocity	力度
 	MIDI in: all	MIDI 输入：全部
 	<ALL>	<全部>
@@ -1008,6 +1008,10 @@ automation	trim	微调
 	Set the session tempo from the beats	用这些节拍设定会话速度
 	Timecode burn-in	烧录时间码
 	Delay compensation	延迟补偿
+	Memory: SoundCraft {}; session audio in memory {:.1} MB; disk read-ahead {:.1} MB	内存：SoundCraft {}；内存中的会话音频 {:.1} MB；磁盘预读 {:.1} MB
+	{:.0} MB	{:.0} MB
+	Disk: {} files played from disk; {} samples read late, {} reads failed	磁盘：{} 个文件从磁盘播放；{} 个采样读取过晚，{} 次读取失败
+	not reported	未报告
 	Volume	音量
 	Pan {n}	声像 {n}
 	Send {slot} level	发送 {slot} 电平
@@ -1191,7 +1195,7 @@ automation	trim	微调
 	A bounce is already running	已有导出任务正在进行
 	BED	声床
 	Bounce cancelled	导出已取消
-	Bounced {name} (peak {peak} dBFS, {lufs} LUFS)	已导出 {name}（峰值 {peak} dBFS，{lufs} LUFS）
+	Bounced {} (peak {:.1} dBFS, {:.1} LUFS, true peak {:.1} dBTP)	已导出 {}（峰值 {:.1} dBFS，{:.1} LUFS，真峰值 {:.1} dBTP）
 	Bouncing {name}	正在导出 {name}
 	Commands Keyboard Focus (single-key editing)	命令键盘焦点（单键编辑）
 	Fill window with session (Alt+A)	让会话填满窗口 (Alt+A)
@@ -1209,10 +1213,11 @@ automation	trim	微调
 	Quantize	量化
 	Return to Zero (Home)	回到零点 (Home)
 	Select an instrument track	请选择一条乐器轨道
+	Make the track active to use its instrument	请先启用该轨道以使用其乐器
 	Send {which}	发送 {which}
 	Send {which} · Choose destination	发送 {which} · 选择目标
 	Send {which} · {name}	发送 {which} · {name}
-	Send {which} to {name}: {db} dB\nClick for the send fader · drag vertically to adjust · Shift-drag for fine control · Alt-click for 0 dB · right-click for options	发送 {which} 至 {name}：{db} dB\n点击打开发送推子 · 垂直拖动调整 · Shift 拖动微调 · Alt 点击归零 · 右键打开选项
+	Send {which} to {name}: {db} dB\nClick for the send fader · drag vertically to adjust · {fine_drag} or Shift-drag for fine control · Alt-click for 0 dB · {mute_key}-click to mute · right-click for options	发送 {which} 至 {name}：{db} dB\n点击打开发送推子 · 垂直拖动调整 · {fine_drag} 或 Shift 拖动微调 · Alt 点击归零 · {mute_key} 点击静音 · 右键打开选项
 	Send {which} for {name}	发送 {which}（{name}）
 	Send {which} level for {name}	发送 {which} 电平（{name}）
 	Type	类型
@@ -1251,6 +1256,7 @@ automation	trim	微调
 	Check the audio device, then use Reconnect audio device in Setup › Playback Engine.	请检查音频设备，然后在 Setup › Playback Engine 中使用 Reconnect audio device。
 	Could not save the preset	无法保存预设
 	Create up to 128 tracks at a time.	一次最多可创建 128 条轨道。
+	Czech	捷克语
 	Drop an audio file here	将音频文件拖放到此处
 	End tempo (BPM)	结束速度（BPM）
 	English	英语
@@ -1261,9 +1267,12 @@ automation	trim	微调
 	Join us on Discord	加入我们的 Discord
 	Loading SoundCraft…	正在加载 SoundCraft…
 	Loop Length	循环长度
+	Fit to Grid	适应网格
+	{n} clip(s) were not looped: {reason}	有 {n} 个片段未被循环：{reason}
 	Loop Until End of Session or Next Clip	循环至会话结束或下一个片段
 	MIDI input	MIDI 输入
 	MIDI input was dropped during the take: it is incomplete, and notes held at that point end there	录音过程中 MIDI 输入中断：该次录音不完整，当时按住的音符会在中断处结束
+	SysEx messages were dropped during the take (too large, broken, or not finished when recording stopped): it is incomplete	录音过程中有 SysEx 消息被丢弃（过大、损坏或停止录音时尚未结束）：该次录音不完整
 	Meter denominator	拍号分母
 	Meter numerator	拍号分子
 	No MIDI input device found	未找到 MIDI 输入设备
@@ -1336,22 +1345,21 @@ automation	trim	微调
 	 It is used by {users}	 它被{users}使用
 	 They are used by {users}	 它们被{users}使用
 	 {n} of the files are used by {users}	 {n} 个文件被{users}使用
-	1 {what}	1 {what}
+	1 clip	1 个片段
+	1 file	1 个文件
 	Close “{name}” without saving?	不保存就关闭“{name}”吗？
 	Exported {} clip(s) to {}	已将 {} 个片段导出至 {}
 	Revert “{name}” to its last saved version?	将“{name}”恢复到上次保存的版本吗？
 	Value in {suffix}	数值（{suffix}）
 	{b}-bit	{b} 位
-	{n} {what}s	{n} {what}
 	{question} Your changes will be lost.	{question} 你的更改将丢失。
 	“{}” already exists. Do you want to replace it?	“{}”已存在。要替换吗？
 	Opened {name}	已打开 {name}
 	Opened {name} ({missing} missing media)	已打开 {name}（缺少 {missing} 个媒体文件）
+	{name} ({n})	{name}（{n}）
 	Could not open {path}: {e}	无法打开 {path}：{e}
 	{path}\nnot found	{path}\n未找到
 	{}  (missing)	{}  （缺失）
-	{n} {unit} ago	{n} {unit}前
-	{n} {unit}s ago	{n} {unit}前
 	First clip: {}	首个片段：{}
 	Panel layout could not be restored: {error}	无法恢复面板布局：{error}
 	Panel move was not applied: {error}	面板移动未生效：{error}
@@ -1427,7 +1435,9 @@ automation	trim	微调
 	File path	文件路径
 	Folder path	文件夹路径
 	French	法语
+	German	德语
 	Spanish	西班牙语
+	Finnish	芬兰语
 	Report a problem	报告问题
 	Updated by ArtCraft Launcher.	由 ArtCraft Launcher 更新。
 	The device allows {}–{} samples; it runs at its default buffer, {} samples.	设备允许 {}–{} 个采样；它以默认缓冲区运行，{} 个采样。
@@ -1436,10 +1446,37 @@ automation	trim	微调
 	The device did not take {} samples; it runs at its default buffer.	设备未接受 {} 个采样；它以默认缓冲区运行。
 	The device runs at {} samples, not {}.	设备以 {} 个采样运行，而不是 {}。
 	The device runs only at {} samples.	设备只能以 {} 个采样运行。
+
+# MIDI Studio messages (Setup > MIDI > MIDI Studio).
+	MIDI Studio is not available on this system yet: SoundCraft lists MIDI devices by the names the system gives them.	此系统暂不支持 MIDI 工作室：SoundCraft 按系统提供的名称列出 MIDI 设备。
+	{} opened: name your MIDI devices in its MIDI Studio window (Window > Show MIDI Studio). SoundCraft lists MIDI ports by the names the system reports.	已打开 {}：请在其 MIDI Studio 窗口（Window > Show MIDI Studio）中为 MIDI 设备命名。SoundCraft 按系统报告的名称列出 MIDI 端口。
+	Could not open the system's MIDI studio setup: {}	无法打开系统的 MIDI 工作室设置：{}
+	MIDI input {name} was disconnected. Notes held on it were released.	MIDI 输入 {name} 已断开连接。在它上面按住的音符已释放。
+	MIDI inputs {names} were disconnected. Notes held on them were released.	MIDI 输入 {names} 已断开连接。在它们上面按住的音符已释放。
+	MIDI input {name} is connected again.	MIDI 输入 {name} 已重新连接。
+	MIDI inputs {names} are connected again.	MIDI 输入 {names} 已重新连接。
+	Audio load: {} of {:.1} ms	音频负载：{}（缓冲 {:.1} ms）
+	Audio load: not measured ({why})	音频负载：未测量（{why}）
+	peak {}	峰值 {}
+	Late callbacks (dropouts): {} · worst {}	延迟回调（音频中断）：{} · 最差 {}
 	AI Agents	AI 代理
 	Let AI agents use this window	允许 AI 代理使用此窗口
 	These settings are saved as you change them; Cancel doesn't undo them.	这些设置在更改时即被保存；“取消”不会撤销它们。
 	Browse… isn't available on this page yet: type the folder's path.	此页面暂不支持“浏览…”：请输入文件夹路径。
+	Add random variation to velocity, timing and duration	为力度、时间和时长添加随机变化
+	Timing	时间
+	 ticks	 Tick
+	960 ticks = one quarter note	960 Tick = 一个四分音符
+	Humanize	人性化
+	Humanize…	人性化…
+	Humanize all notes in the clip	人性化片段中的所有音符
+	Humanize 1 selected note	人性化所选的 1 个音符
+	Humanize {n} selected notes	人性化所选的 {n} 个音符
+	Humanized 1 note.	已人性化 1 个音符。
+	Humanized {n} notes.	已人性化 {n} 个音符。
+	New Variation	新的变化
+	Try another random pattern with the same amounts	以相同幅度尝试另一种随机模式
+	Set velocity, timing or duration above 0.	请将力度、时间或时长设为大于 0。
 	AAF with embedded audio	带内嵌音频的 AAF
 	Type: AAF • external PCM WAV	类型：AAF • 外部 PCM WAV
 	Copy full sources when saving	保存时复制完整源文件
@@ -1474,3 +1511,11 @@ automation	trim	微调
 	The end is not a position.	终点不是有效位置。
 	The start is not a position.	起点不是有效位置。
 	Yellow	黄色
+	Show unavailable settings	显示不可用的设置
+	Choose the app's light or dark appearance, or follow the system setting.	选择应用的浅色或深色外观，或跟随系统设置。
+	Reduce optional animation and decoration during playback or all the time.	仅在播放时或始终减少可选的动画和装饰效果。
+	Set how many recent edits can be undone.	设置可撤销的最近编辑次数。
+	Choose the starting level for new sends in the Mix window.	选择混音窗口中新建发送的初始电平。
+	Groups resumed	已恢复编组
+	Groups suspended	已暂停编组
+	Suspend All Groups	暂停所有编组
