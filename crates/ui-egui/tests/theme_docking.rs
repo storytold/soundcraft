@@ -50,8 +50,13 @@ fn shared_panels_and_controls_follow_manual_and_live_system_appearance() {
                     .shapes
                     .iter()
                     .filter_map(|shape| match &shape.shape {
-                        // A row spans the roll's width at one pitch's height.
-                        egui::Shape::Rect(r) if body.contains_rect(r.rect) && r.rect.width() > body.width() / 2.0 && r.rect.height() < 20.0 => {
+                        // A row spans the roll's width at one pitch's height. The time scroll bar under the roll is as wide.
+                        egui::Shape::Rect(r)
+                            if body.contains_rect(r.rect)
+                                && r.rect.width() > body.width() / 2.0
+                                && r.rect.height() < 20.0
+                                && r.rect.bottom() < body.bottom() - 20.0 =>
+                        {
                             Some(r.fill)
                         }
                         _ => None,

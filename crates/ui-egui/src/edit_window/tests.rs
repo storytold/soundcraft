@@ -752,14 +752,14 @@ fn continuous_scrolling_resumes_when_the_playhead_catches_up_with_the_middle() {
     let mut h = harness(2);
     h.state_mut().run("view.zoom_set", json!({"samples_per_px": 100.0})).unwrap();
     h.state_mut().run("options.scrolling", json!({"mode": "continuous"})).unwrap();
+    // Freeze before playback so rendering the setup frames cannot move the playhead during the pan.
+    h.state_mut().advance_test_clock(std::time::Duration::ZERO);
     h.state_mut().run("transport.play", json!({"from": 480_000})).unwrap();
     h.run_steps(4);
     let tl = timeline(&h);
     let x_of_playhead = |h: &Harness<SoundApp>| x_of(h.state().engine.session(), tl, h.state().position());
     let scroll = |h: &Harness<SoundApp>| h.state().engine.session().edit.zoom.scroll;
     let held = |h: &Harness<SoundApp>| h.state().edit_layout.follow_hold;
-    // The playhead moves with the app clock: freeze it, then one 60 Hz frame at a time.
-    h.state_mut().advance_test_clock(std::time::Duration::ZERO);
     let tick = |h: &mut Harness<SoundApp>| {
         h.state_mut().advance_test_clock(std::time::Duration::from_micros(16_667));
         h.step();
@@ -2971,13 +2971,96 @@ fn grouped_grabber_cross_track_move_still_leaves_the_companion() {
     let target = row_ids(&h)[2];
     let grab = grouped_grab_point(&h);
     let to = pos2(grab.x + 200.0, row(&h, 2).center().y);
+    let history = h.state().engine.undo_history().len();
     quick_drag(&mut h, grab, to);
+    assert_eq!(h.state().engine.undo_history().len(), history + 1);
     let (landed_track, clip) = h.state().engine.session().find_clip(a).unwrap();
     assert_eq!(landed_track, target);
     assert!(clip.start > baseline[0]);
     assert_eq!(clip_starts(&h, clips)[1..], baseline[1..]);
     h.state_mut().run("edit.undo", json!({})).unwrap();
     assert_eq!(clip_starts(&h, clips), baseline);
+}
+
+#[test]
+fn grabber_reports_an_incompatible_or_out_of_range_drop_without_editing() {
+    use crate::localization::Language;
+    use soundcraft_model::{ChannelFormat, FileFormat, Source, SourceId};
+
+    for (selected_pair, language, expected) in [
+        (false, Language::English, "the clips can't land there: past the last track, or on a track that can't hold them"),
+        (true, Language::Spanish, concat!("los clips no pueden ir ahí: ", "más allá de la última pista o en una pista que no puede contenerlos",)),
+    ] {
+        let mut s = Session::default();
+        let first = s.add_track(TrackKind::Audio, ChannelFormat::Mono, Some("First"));
+        let midi = s.add_track(TrackKind::Midi, ChannelFormat::Mono, Some("MIDI"));
+        let second = s.add_track(TrackKind::Audio, ChannelFormat::Mono, Some("Second"));
+        let last = s.add_track(TrackKind::Audio, ChannelFormat::Mono, Some("Last"));
+        let source = SourceId(s.alloc());
+        s.sources.push(Source {
+            id: source,
+            name: "Synthetic".into(),
+            path: "synthetic.wav".into(),
+            channels: 1,
+            frames: 144_000,
+            sample_rate: 48_000,
+            format: FileFormat::Wav,
+            media_identity: None,
+            original_media_identity: None,
+            reference: Default::default(),
+            time_reference: 0,
+            unsaved: false,
+        });
+        let clips = [first, second].map(|track| {
+            let id = s.new_clip_id();
+            s.track_mut(track).unwrap().playlist_mut().unwrap().clips.push(Clip::audio(id, "Clip", source, 0, 40_000, 32_000));
+            id
+        });
+        let mut engine = soundcraft_engine::Engine::new(s);
+        engine.execute("edit.tool", &json!({"tool": "grabber"})).unwrap();
+        engine.execute("edit.mode", &json!({"mode": "slip"})).unwrap();
+        engine.execute("view.zoom_set", &json!({"samples_per_px": 200})).unwrap();
+        if selected_pair {
+            engine.execute("edit.select", &json!({"clips": [clips[0].0, clips[1].0]})).unwrap();
+        }
+        let mut h = harness_with(engine);
+        h.state_mut().ui.language = language;
+
+        // Moving First to Last with both clips selected would put Second past the end.
+        let target = if selected_pair { last } else { midi };
+        let row_for = |id| row(&h, row_ids(&h).iter().position(|track| *track == id).unwrap());
+        let from = pos2(clip_x(&h, 56_000), row_for(first).center().y);
+        let to = pos2(from.x + 80.0, row_for(target).center().y);
+        hold_drag(&mut h, from, to);
+        assert!(matches!(&h.state().gesture, Some(Gesture::MoveClips(drag)) if drag.plan.dest.is_none()));
+        assert!(h.state().ui.status.is_empty(), "hover alone does not report an error");
+        let before = h.state().engine.session_arc();
+        let history = h.state().engine.undo_history().len();
+        h.drop_at(to);
+        h.step();
+        assert!(h.state().gesture.is_none());
+        assert_eq!(h.state().ui.status, expected);
+        assert!(Arc::ptr_eq(&before, &h.state().engine.session_arc()), "an invalid release makes no document edit");
+        assert_eq!(h.state().engine.undo_history().len(), history);
+    }
+}
+
+#[test]
+fn grabber_returned_to_its_start_releases_without_status_or_undo() {
+    let (mut h, clips, _) = grouped_grabber();
+    let start = grouped_grab_point(&h);
+    let baseline = clip_starts(&h, clips);
+    let history = h.state().engine.undo_history().len();
+    hold_drag(&mut h, start, start + vec2(80.0, 0.0));
+    h.hover_at(start);
+    h.step();
+    assert!(matches!(&h.state().gesture, Some(Gesture::MoveClips(drag)) if drag.delta == 0 && drag.plan.dest.is_some()));
+    h.drop_at(start);
+    h.step();
+    assert!(h.state().gesture.is_none());
+    assert!(h.state().ui.status.is_empty());
+    assert_eq!(clip_starts(&h, clips), baseline);
+    assert_eq!(h.state().engine.undo_history().len(), history);
 }
 
 #[test]
@@ -3993,7 +4076,9 @@ fn pencil_cursor_follows_the_pointer_and_leaves_the_lane() {
     let end = start + vec2(55.0, -7.0);
     let check = |h: &Harness<SoundApp>, at: Pos2| {
         assert_eq!(h.output().platform_output.cursor_icon, egui::CursorIcon::None);
-        assert!(h.output().shapes.iter().any(|s|matches!(&s.shape,egui::Shape::Path(path) if path.fill==egui::Color32::WHITE && path.points.len()==3 && path.points[0].distance(at)<0.01)));
+        // The pencil's point is drawn rounded, so its outline stops just short of the corner at the pointer.
+        assert!(h.output().shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Path(path)
+            if path.fill == egui::Color32::WHITE && Rect::from_points(&path.points).left_bottom().distance(at) < 0.5)));
     };
     h.hover_at(start);
     h.step();

@@ -22,15 +22,17 @@ pub(crate) use audio::{InputWidth, LowLatency, PendingReopen, SignalWatch, Stall
 pub(crate) use commands::shown_section_text;
 pub(crate) use input::{HeldPress, mix_raw_input};
 pub(crate) use midi::MidiPreview;
+pub(crate) use midi::MidiTakeChanges;
 #[cfg(test)]
 pub(crate) use playback::automation_step_due;
-pub(crate) use plugins::{HistoryMove, LinkEchoes, PluginTurn};
+pub(crate) use plugins::{HistoryMove, LinkEchoes, PluginTurn, trying_in, trying_note};
 #[cfg(test)]
 pub(crate) use plugins::{editor_changes, editor_states_due, failed_plugin_status};
 
 impl SoundApp {
     /// Whether fonts installed from the system are used besides the bundled ones (on by default).
-    /// Takes effect only before the first frame installs the fonts.
+    /// Set it before the first frame installs the fonts: after that a change waits for a language switch, which installs
+    /// them again.
     pub fn set_system_fonts(&mut self, on: bool) {
         self.system_fonts = on;
     }
@@ -65,6 +67,8 @@ impl SoundApp {
             record_start: 0,
             drawing_separate_mix: false,
             record_heard_lag: 0,
+            take_plan_stopped: false,
+            last_take_kept: false,
             punch: None,
             selection_cued: false,
             record_selection: None,
@@ -103,9 +107,12 @@ impl SoundApp {
             midi_preview: Default::default(),
             retro: RetroBuffer::default(),
             midi_take_inputs: Vec::new(),
+            midi_take_changes: Default::default(),
             play_loop: None,
             lost_shown: 0,
             take_plan: None,
+            pass_dropouts: 0,
+            take_skipped: false,
             #[cfg(test)]
             arm_in_test: None,
             take_tail: None,
@@ -207,6 +214,12 @@ impl SoundApp {
             uptime: 0.0,
             last_rendered_tick: None,
             pending_open: None,
+            waiting_picks: Vec::new(),
+            tries_ended: 0,
+            picks_due: false,
+            typing: false,
+            player_due: false,
+            loading_plugins: None,
             reopening: Vec::new(),
             pending_editors: Vec::new(),
             drag_origin: None,
@@ -217,6 +230,7 @@ impl SoundApp {
             last_gen_count: 0,
             fonts_ready: false,
             fonts_installed: false,
+            font_language: crate::localization::Language::default(),
             system_fonts: true,
             theme_applied: None,
             look_applied: crate::look::CustomLook::default(),
@@ -408,6 +422,8 @@ impl SoundApp {
     /// empty queue on a discarded pass from ending a still-active plugin gesture.
     pub fn logic(&mut self, ctx: &egui::Context) {
         let _language = crate::localization::enter(self.ui.language);
+        let _no_wait = soundcraft_mix::TryWaiting::set(false);
+        soundcraft_dsp::load_turn::begin();
         self.ui.undo_levels = self.ui.undo_levels.clamp(1, 64);
         self.engine.set_history_limit(self.ui.undo_levels);
         // Saved preferences are read as they are: a record offset out of range would place every
@@ -420,15 +436,20 @@ impl SoundApp {
             self.ui.recent_sessions.truncate(crate::dialogs::recent::MAX_RECENT);
             self.recent_changed = true;
         }
-        // Fonts set now take effect next frame, so draw only from the frame after.
-        if !self.fonts_ready {
-            if self.fonts_installed {
-                self.fonts_ready = true;
-            } else {
-                fonts::install(ctx, self.system_fonts);
-                self.fonts_installed = true;
-                ctx.request_repaint();
-            }
+        // A language switch reorders the CJK fallbacks (Han before Hangul except under Korean),
+        // so the fonts are installed again for the new language.
+        if self.font_language != self.ui.language {
+            self.font_language = self.ui.language;
+            self.fonts_installed = false;
+        }
+        // Fonts set now take effect next frame, so the first frame draws only after them. A later install keeps drawing:
+        // the old fonts are still valid, and a pass under way is repeated with the new ones.
+        if !self.fonts_installed {
+            fonts::install(ctx, self.system_fonts);
+            self.fonts_installed = true;
+            ctx.request_repaint();
+        } else if !self.fonts_ready {
+            self.fonts_ready = true;
         }
         // A logic-only tick while hidden gets no fresh events: `ctx.input` still says what the last
         // completed pass saw. Do not let that stale pointer/keyboard state keep writing automation
@@ -484,6 +505,7 @@ impl SoundApp {
         }
         crate::menus::dynamic::follow_scans(self, ctx);
         crate::plugin_browser::follow_scan(self, ctx);
+        self.follow_tries(ctx);
         self.note_recent_session();
         self.apply_editor_edits();
         self.watch_plugin_windows();
@@ -523,9 +545,13 @@ impl SoundApp {
             ctx.request_repaint_after(left);
         }
         // A state given again unchanged moves only the generations, which the player must have too.
-        if self.engine.revision != self.last_rev || self.engine.state_generation_count() != self.last_gen_count {
+        if std::mem::take(&mut self.player_due)
+            || self.engine.revision != self.last_rev
+            || self.engine.state_generation_count() != self.last_gen_count
+        {
             self.update_player_session();
         }
+        self.note_loading_plugins(ctx);
         // After the player has the session as it is now: the plugin states a late output takes
         // over are read from the player's instances and stored by track and slot, so they must
         // be the instances of the plugins the session has there, not of ones just replaced.
@@ -602,6 +628,7 @@ impl SoundApp {
     /// (shortcuts, clicks on menus and dialogs) stay inside the agent's folders.
     pub fn ui(&mut self, ui: &mut egui::Ui) {
         let roots = self.agent_input_roots.clone();
+        let _no_wait = soundcraft_mix::TryWaiting::set(false);
         soundcraft_engine::file_access::confine(roots.as_ref(), || {
             self.ui_pass(ui);
             // After every insert slot is drawn: the mouse bypass gesture's path and release. A
@@ -613,6 +640,10 @@ impl SoundApp {
             }
         });
         self.release_agent_input();
+        // Drawing may have asked for a plugin that now waits for its turn.
+        if soundcraft_dsp::load_turn::next().is_some() {
+            ui.ctx().request_repaint();
+        }
     }
 
     fn ui_pass(&mut self, ui: &mut egui::Ui) {
@@ -690,6 +721,7 @@ impl SoundApp {
         if self.pointer_down && !was_down {
             self.end_plugin_turn();
         }
+        self.typing = ctx.memory(|m| m.focused()).is_some() && ctx.text_edit_focused();
         self.wants_keyboard = crate::framework::widget_has_keyboard(&ctx);
         if self.end_step_at_new_gesture(&ctx) {
             self.wants_keyboard = false;
@@ -764,6 +796,7 @@ impl SoundApp {
         opening::show(self, &ctx, window_open);
         updates_ui::show(self, &ctx);
         self.run_framework_dialogs(ui);
+        crate::panels::midi_editor::patterns::keep_hidden_name(self);
         mix_window::announce_send_pre_fader_changes(self, &ctx);
         // Last of the windows: a text field focused anywhere in this pass keeps the next Escape.
         panels::floating_end(&ctx);

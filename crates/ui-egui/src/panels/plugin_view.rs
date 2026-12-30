@@ -37,7 +37,15 @@ type NodeValue = [Mixed<f64>; 2];
 
 /// The response plot of the equalizer in `slot` of track `tid`, with a node per band. A drag moves a
 /// band's frequency and gain, the wheel turns its Q, and a double click flips a band's switch.
-pub(super) fn eq_view(app: &mut SoundApp, ui: &mut Ui, tid: TrackId, slot: usize, info: &'static PluginInfo, view: &'static EqView, ins: &Insert) {
+pub(super) fn eq_view(
+    app: &mut SoundApp,
+    ui: &mut Ui,
+    (tid, slot): (TrackId, usize),
+    info: &'static PluginInfo,
+    view: &'static EqView,
+    ins: &Insert,
+    skin: Option<&crate::skin::Skin>,
+) {
     let params: Vec<(&str, f32)> = ins.params.iter().map(|(k, v)| (k.as_str(), *v)).collect();
     let sample_rate = app.engine.session().sample_rate.as_f64() as f32;
     let value = |id: &str| params.iter().find(|(k, _)| *k == id).map(|(_, v)| *v).or_else(|| info.param(id).map(|p| p.default)).unwrap_or(0.0);
@@ -74,32 +82,55 @@ pub(super) fn eq_view(app: &mut SoundApp, ui: &mut Ui, tid: TrackId, slot: usize
         let size = egui::vec2(ui.available_width(), super::eq_panel::graph_height(ui, ui.available_height()));
         let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
         let rims: Vec<Rim> = view.bands.iter().map(|band| Rim::under(ui, egui::Id::unique(("eq_rim", tid.0, slot, band.freq)))).collect();
-        let mut shown = plot.show_at(ui, rect);
-        let colors = Tokens::current().eq_bands;
-        let painter = ui.painter_at(rect);
-        if let Some(graph) = Graph::new(rect, &shown.nodes, CURVE_HZ, GAIN_RANGE as f32) {
-            // What each band does by itself, under the curve of them all.
-            for (n, color) in colors.into_iter().enumerate().filter(|(n, _)| view.bands.get(*n).is_some_and(|band| band.is_on(info, &params))) {
-                let alone = alone(info, view, n, &params);
-                let table = curve_table(ui, (tid, slot, Some(n)), self::revision(&alone, sample_rate), || respond(&alone));
-                graph.band(&painter, color, |share| level_at(&table, share));
-            }
-            graph.curve(&painter, |share| level_at(&table, share));
-            for (n, (((band, node), rim), color)) in view.bands.iter().zip(&mut shown.nodes).zip(&rims).zip(colors).enumerate() {
-                let has_gain = band.has_gain(info, &params);
-                let now = [f64::from(value(band.freq)), band.gain.filter(|_| has_gain).map_or(0.0, |gain| f64::from(value(gain)))];
-                by_rim[n] = rim.hand_on(ui, &graph, node, now, |[freq, gain]| inside(&limits(info, band), [freq, if has_gain { gain } else { 0.0 }]));
-                let name = crate::localization::text(band.label);
-                let on = band.is_on(info, &params);
-                // Only where it shows: past the graph's edge it would lie over the buttons above.
-                rim.drawn(ui, graph.node(&painter, node, name, on.then_some(color)).intersect(rect));
-                // The disc has room for the short name alone; the hint and screen readers also say when the band is off.
-                let says = if on { name.to_string() } else { off(name) };
-                ui.ctx().accesskit_node_builder(node.edit.response.id, |node| node.set_label(says.as_str()));
-                node.edit.response.clone().on_hover_text(says);
-            }
+        if let Some(skin) = skin {
+            skin.frame(ui.painter(), rect);
         }
-        shown
+        let glass = rect.shrink(if super::has_skins(info.id) { app.ui.plugin_skins.of(info.id).frame() } else { 0.0 });
+        let graph = |ui: &mut Ui| {
+            // The surface and the scales are drawn here, with the numbers beside the plot; the plot itself takes the hand, the
+            // keyboard and the screen reader.
+            let mut unseen = ui.new_child(egui::UiBuilder::new().max_rect(glass));
+            unseen.set_opacity(0.0);
+            let mut shown = plot.show_at(&mut unseen, Graph::place(glass));
+            let colors = Tokens::current().eq_bands;
+            let painter = ui.painter_at(glass);
+            if let Some(graph) = Graph::new(Graph::place(glass), &shown.nodes, CURVE_HZ, GAIN_RANGE as f32) {
+                graph.scales(&painter, glass, skin);
+                if let Some(skin) = skin {
+                    skin.glare(&painter, glass, false);
+                }
+                // What each band does by itself, under the curve of them all.
+                for (n, color) in colors.into_iter().enumerate().filter(|(n, _)| view.bands.get(*n).is_some_and(|band| band.is_on(info, &params))) {
+                    let alone = alone(info, view, n, &params);
+                    let table = curve_table(ui, (tid, slot, Some(n)), self::revision(&alone, sample_rate), || respond(&alone));
+                    graph.band(&painter, color, |share| level_at(&table, share));
+                }
+                graph.curve(&painter, |share| level_at(&table, share));
+                for (n, (((band, node), rim), color)) in view.bands.iter().zip(&mut shown.nodes).zip(&rims).zip(colors).enumerate() {
+                    let has_gain = band.has_gain(info, &params);
+                    let now = [f64::from(value(band.freq)), band.gain.filter(|_| has_gain).map_or(0.0, |gain| f64::from(value(gain)))];
+                    by_rim[n] =
+                        rim.hand_on(ui, &graph, node, now, |[freq, gain]| inside(&limits(info, band), [freq, if has_gain { gain } else { 0.0 }]));
+                    let name = crate::localization::text(band.label);
+                    let on = band.is_on(info, &params);
+                    // Only where it shows: past the graph's edge it would lie over the buttons above.
+                    rim.drawn(ui, graph.node(&painter, node, name, on.then_some(color)).intersect(glass));
+                    // The disc has room for the short name alone; the hint and screen readers also say when the band is off.
+                    let says = if on { name.to_string() } else { off(name) };
+                    ui.ctx().accesskit_node_builder(node.edit.response.id, |node| node.set_label(says.as_str()));
+                    node.edit.response.clone().on_hover_text(says);
+                }
+            }
+            shown
+        };
+        match skin {
+            Some(skin) => {
+                let shown = skin.display(|| graph(ui));
+                skin.glare(ui.painter(), glass, true);
+                shown
+            }
+            None => graph(ui),
+        }
     } else {
         let curve = PlotCurve::new(move |f| curve_at(&table, f), revision);
         plot.curve(curve).show(ui)

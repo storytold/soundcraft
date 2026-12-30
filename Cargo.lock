@@ -3821,6 +3821,8 @@ dependencies = [
  "num-traits",
  "png 0.18.1",
  "tiff",
+ "zune-core",
+ "zune-jpeg",
 ]
 
 [[package]]
@@ -6936,6 +6938,7 @@ dependencies = [
 name = "soundcraft-playback"
 version = "0.21.0"
 dependencies = [
+ "asio-sys",
  "coreaudio-rs",
  "cpal",
  "craft-audio",

@@ -113,7 +113,7 @@ pub fn start(app: &mut SoundApp, ctx: &egui::Context) {
 
 /// Takes in a finished search. Called once a frame from `logic`.
 pub(crate) fn step(app: &mut SoundApp, ctx: &egui::Context) {
-    if app.bounce.is_some() {
+    if crate::bounce::under_way(app) {
         return;
     }
     // A search that began before the session was opened didn't look for what it is missing.

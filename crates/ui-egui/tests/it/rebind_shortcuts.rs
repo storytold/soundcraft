@@ -5,7 +5,7 @@ use egui::accesskit::Role;
 use egui::os::OperatingSystem;
 use egui::{Key, Modifiers, vec2};
 use egui_kittest::Harness;
-use egui_kittest::kittest::Queryable as _;
+use egui_kittest::kittest::{NodeT as _, Queryable as _};
 use serde_json::json;
 use soundcraft_engine::file_access::AutomationRoots;
 use soundcraft_ui_egui::control::AgentScope;
@@ -931,9 +931,12 @@ fn the_tooltip_of_a_tool_does_not_name_a_key_that_was_given_away() {
         h.state_mut().run("ui.shortcut", json!({"command": command, "shortcut": key})).unwrap();
     }
     h.run_steps(3);
-    for name in ["Grabber", "Selector (F7)", "Smart Tool", "Waveform zoom in"] {
+    for name in ["Grabber", "Selector (F7)", "Waveform zoom in"] {
         assert!(has(&h, name), "{name}");
     }
+    // Smart Tool's name never has keys: its tooltip is its description.
+    let smart = h.get_by_role_and_label(Role::Button, "Smart Tool").accesskit_node().description();
+    assert_eq!(smart.as_deref(), Some("Smart Tool"));
 }
 
 /// F12 records as well as Cmd+Space, and is named with it until it is given to another command.

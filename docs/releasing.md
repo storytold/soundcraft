@@ -36,9 +36,11 @@ After the draft is published, the workflow refuses to touch that version again, 
 **Test runs:** *Actions → Release → Run workflow* runs the whole pipeline by hand. The optional
 `version` input (such as `0.2.0-rc.1`) overrides `Cargo.toml` for that run only. The jobs apply it
 with `cargo xtask version set` before building, so the binaries report it too. Only the signing
-jobs (macOS, Windows) and the draft-release job use the `release` environment, which only the
-`release` branch can use. On any other branch the run is a dry run: Linux, Flatpak, FreeBSD and
-web build and are checked, the signing jobs are refused, and no release is drafted.
+jobs (macOS, Windows), the Flatpak job (it signs the bundle) and the draft-release job use the
+`release` environment, which only the `release` branch can use. On any other branch the run is a
+dry run: Linux, Flatpak, FreeBSD and web build and are checked, the signing jobs are refused, no
+Flatpak signing key is available (the bundle is built unsigned, with a warning) and no release is
+drafted.
 
 ## What gets built
 
@@ -162,8 +164,50 @@ Debian's zsh reads instead.
 - **.tar.gz** for people who manage their own `/opt` or `~/.local`.
 - **Flatpak**: the `flatpak` job runs `packaging/linux/flatpak-bundle.sh` on the Linux job's
   tarball (no Rust build) with `flatpak/ai.storyteller.soundcraft.bundle.yml`, then installs the
-  bundle and runs `soundcraft-cli --version` in the sandbox. Install with
-  `flatpak install --user soundcraft-<v>-linux-<arch>.flatpak`. Both manifests use the freedesktop
+  bundle and runs `soundcraft-cli --version` in the sandbox. A release build signs the bundle's
+  commit with the ArtCraft Linux release key and embeds the public key. Whoever makes a bundle
+  chooses the key inside it, so check every bundle you install by hand against the release key,
+  downloaded separately:
+
+  1. Download the ArtCraft Linux release key from <https://getartcraft.com/keys/artcraft.asc>.
+  2. Run `gpg --show-keys artcraft.asc` and check that the primary fingerprint is
+     `2B76741B414AAD6CD33E631213A005C0B9D7C3ED`. If it isn't, stop.
+  3. Only if `ai.storyteller.soundcraft` is already installed from an earlier, unsigned bundle:
+     turn on verification with that key for the installation's origin, **before** installing the
+     first signed bundle over it:
+     `flatpak remote-modify --user --gpg-verify --gpg-import=artcraft.asc "$(flatpak info --user --show-origin ai.storyteller.soundcraft)"`.
+     Such an origin keeps signature verification off, even when a signed bundle is installed over
+     it. Enabling it after that upgrade is not enough, because the upgrade itself was not verified.
+  4. Install the bundle, checked against the same key:
+     `flatpak install --user --gpg-file=artcraft.asc soundcraft-<v>-linux-<arch>.flatpak`.
+
+  Pass `--gpg-file=artcraft.asc` for every bundle you install by hand, later ones too. Without it
+  Flatpak trusts the key inside the bundle, even with verification on, and keeps trusting it
+  afterwards. The option also refuses an unsigned bundle, so a release made before bundles were
+  signed can't be checked or installed this way. For a system-wide installation, use `--system`
+  instead of `--user` in each command.
+
+  Before installing a prerelease bundle, check where an installed SoundCraft came from
+  (`flatpak info --user --show-origin ai.storyteller.soundcraft`). If it is the shared ArtCraft
+  remote (`artcraft-oci`, or the name you gave it), first run
+  `flatpak uninstall --user ai.storyteller.soundcraft`, without `--delete-data` so your data
+  stays. The prerelease then gets its own origin. Installed over the shared one, it would empty
+  that remote's address, and no ArtCraft app would update from it any more. A Nightly bundle is a
+  prerelease too; its app ID is `ai.storyteller.soundcraft.nightly`.
+
+  A stable bundle's origin updates from the ArtCraft OCI repository, but a signed one only when
+  the `release` environment variable `LINUX_OCI_SIGNATURES_READY` is `1` (set it once the
+  signature service is live). Otherwise it sets no update source: a new installation has none,
+  and an existing origin keeps the one it has. A prerelease bundle always sets an empty one. A
+  bundle can't give its origin the signature lookaside, so a stable bundle with the update
+  source, installed by hand, fails its first update with `no valid signatures` until the lookaside
+  is set once. The Launcher will do this itself once it sets the working address; until then set
+  it by hand. The lookaside
+  needs Flatpak 1.18 or newer (older releases such as Ubuntu 24.04's 1.14 don't accept the option;
+  upgrade Flatpak first):
+  `flatpak remote-modify --user --signature-lookaside=https://getartcraft.com/oci-signatures "$(flatpak info --user --show-origin ai.storyteller.soundcraft)"`.
+
+  Both manifests use the freedesktop
   25.08 runtime with Wayland/X11, `dri`, PulseAudio and `xdg-music`; other files go through the
   portals. For the VST3 and CLAP hosts they grant `~/.vst3` and `~/.clap` read-only and mount
   Flathub's `org.freedesktop.LinuxAudio.Plugins` extensions (pointed to by `VST3_PATH` and
@@ -196,8 +240,8 @@ through WebAudio.
 ## Secrets
 
 All secrets live in the repository's **`release` environment** (*Settings → Environments →
-release*), restricted to the `release` branch. Only the jobs that sign (macOS, Windows) and the
-draft-release job declare `environment: release`; the others get no secrets. Each secret is optional: if one is missing, that platform's artifacts
+release*), restricted to the `release` branch. Only the jobs that sign (macOS, Windows, Flatpak)
+and the draft-release job declare `environment: release`; the others get no secrets. Each secret is optional: if one is missing, that platform's artifacts
 are unsigned and the run shows a `::warning::`. Scripts never echo secret values; certificates
 are written with `umask 077` and deleted in `always()`/`finally` steps.
 
@@ -212,6 +256,7 @@ are written with `umask 077` and deleted in `always()`/`finally` steps.
 | `WINDOWS_CERTIFICATE` / `WINDOWS_CERTIFICATE_PASSWORD` | base64 `.pfx` (unused: Windows uses Azure) |
 | `AZURE_TENANT_ID`, `AZURE_CLIENT_ID`, `AZURE_CLIENT_SECRET` | service principal for Azure Trusted Signing |
 | `AZURE_SIGNING_ENDPOINT`, `AZURE_SIGNING_ACCOUNT`, `AZURE_CERT_PROFILE` | Trusted Signing endpoint, account and profile |
+| `LINUX_SIGNING_KEY` | ArtCraft Linux release signing subkey: signs the Linux packages and the Flatpak bundle's commit |
 
 `GITHUB_TOKEN` creates the release. Only the final job gets `contents: write`.
 
