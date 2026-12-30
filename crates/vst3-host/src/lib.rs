@@ -251,10 +251,6 @@ mod api {
     pub fn memory_of_process() -> Option<u64> {
         None
     }
-    pub fn run_main_loop() {
-        #[cfg(target_os = "macos")]
-        ffi::window::run_main_loop();
-    }
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -343,7 +339,6 @@ mod api {
     pub fn memory_of_process() -> Option<u64> {
         None
     }
-    pub fn run_main_loop() {}
 }
 
 /// Every plugin in the standard VST3 folders, `VST3_PATH` and folders added with
@@ -516,12 +511,6 @@ pub fn reads_of_process() -> Option<u64> {
 /// that the system still had in memory, which [`reads_of_process`] doesn't show there.
 pub fn memory_of_process() -> Option<u64> {
     api::memory_of_process()
-}
-
-/// Runs what plugins of any format left for the main thread to do (macOS), where no run loop does it: in a program
-/// without a window. Does nothing on another thread, or while the app's own loop runs.
-pub fn run_main_loop() {
-    api::run_main_loop()
 }
 
 /// Paints the app's window from a helper thread. Windows sends a paint only once no other message

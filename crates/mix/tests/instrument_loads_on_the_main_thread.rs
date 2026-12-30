@@ -1,5 +1,5 @@
 //! An instrument that loads its sounds through messages to a window of its own, as EZdrummer does on
-//! Windows, or through the main thread's queue on macOS, plays in an offline render, from the first note (`harness = false`: plugins only get such
+//! Windows, plays in an offline render, from the first note (`harness = false`: plugins only get such
 //! messages on the registered UI thread, the process main thread here). No message loop runs, as in
 //! `soundcraft-cli`.
 #[path = "../../vst3-host/tests/common/fixture.rs"]

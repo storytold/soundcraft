@@ -929,7 +929,6 @@ impl MixEngine {
     /// or while processing (VST3): it may only delay by it once prepared again. Offline only: it allocates
     /// and sleeps.
     pub(crate) fn continue_warm_up(&mut self, s: &Session, w: &mut WarmUp, wait: &mut Wait) -> Option<bool> {
-        soundcraft_vst3_host::run_main_loop();
         for id in &w.waiting {
             if self.strips.get_mut(id).is_some_and(idle_restarts) && !w.restarted.contains(id) {
                 w.restarted.push(*id);
@@ -996,7 +995,6 @@ impl MixEngine {
     /// aren't heard, and some would load their sounds in it. True when an insert's or an instrument's
     /// latency changed (both are delay-compensated).
     pub(crate) fn idle_plugins(&mut self) -> bool {
-        soundcraft_vst3_host::run_main_loop();
         let mut changed = false;
         for s in self.strips.values_mut().filter(|s| !s.plays_frozen) {
             for p in s.plugins.iter_mut().flatten().chain(s.instrument.as_mut()) {

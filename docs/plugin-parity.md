@@ -60,7 +60,7 @@ User report #152: a saved instrument level does not reach the bounce.
 
 | Date | Change | Summary |
 |---|---|---|
-| 2026-12-29 | minor | macOS: offline renders without a window run what plugins leave for the main thread, and wait for hosted instruments until there was no sign of loading for 1 s (20 s at most per render). A sign is data read from a disk, or 16 MB more memory in use |
+| 2026-12-29 | minor | macOS: offline renders wait for hosted instruments until there was no sign of loading for 1 s (20 s at most per render). A sign is data read from a disk, or 16 MB more memory in use |
 | 2026-12-27 | minor | Windows: offline renders hand VST3 plugins the messages they post to their own windows, so EZdrummer 3 is no longer silent in a bounce. They wait 250 ms for hosted instruments, or once a file was read, until none was for 1 s (20 s at most per render). That is a guess at when an instrument has loaded: on a very busy machine a bounce can still lack sounds |
 | 2026-12-27 | minor | Harmonic: Captured Amp (`captured_amp`) plays `.nam` files (#2506) |
 | 2026-12-23 | trivial | Playback and offline renders follow an Audio Unit's latency when a setting changes it (#3301) |
