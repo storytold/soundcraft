@@ -9,12 +9,11 @@ use crate::dirty::same_document;
 use crate::{Engine, EngineError, Result, find_command, io, panic_message};
 use serde_json::Value;
 use soundcraft_dsp::follow::Follow;
-use soundcraft_model::Session;
+use soundcraft_model::{AutoParam, AutomationLane, Session, Track, TrackId};
 use std::sync::Arc;
 
-/// The commands that can run this way. They only change the document, and run no hosted plugin
-/// (those stay on the thread that made them).
-const COMMANDS: [&str; 2] = ["audiosuite.process", "edit.consolidate"];
+/// The commands that can run this way. They only change the document.
+const COMMANDS: [&str; 4] = ["audiosuite.process", "edit.consolidate", "track.commit", "track.split_into_mono"];
 
 /// Whether command `id` can run as [`Work`].
 pub fn runs_apart(id: &str) -> bool {
@@ -41,6 +40,15 @@ struct Call {
     start: Arc<Session>,
     /// See [`Engine::session_serial`].
     serial: u64,
+    copied: Copied,
+}
+
+/// The tracks whose fader, pan, sends and automation a command gives to the tracks it makes.
+#[derive(Debug, Default)]
+struct Copied {
+    tracks: Vec<TrackId>,
+    /// Their plugins are heard in the new tracks' audio (Commit), not left behind (Split into Mono).
+    with_plugins: bool,
 }
 
 /// What a [`Work`] made. The files it wrote are removed when it is dropped without being used.
@@ -126,8 +134,17 @@ impl Engine {
             return Err(EngineError::Unsupported(format!("`{id}` can't run in the background")));
         }
         self.check_available(spec, params)?;
+        if id == "track.commit" && crate::cmd::track::commit_runs_hosted_plugins(self, params) {
+            return Err(EngineError::Unsupported("hosted plugins run only on the thread that made them".into()));
+        }
+        let copied = match id {
+            "track.commit" | "track.split_into_mono" => {
+                Copied { tracks: crate::cmd::tracks_required(self, id, params)?, with_plugins: id == "track.commit" }
+            }
+            _ => Copied::default(),
+        };
         Ok(Work {
-            call: Call { id: id.to_string(), params: params.clone(), start: self.session_arc(), serial: self.serial },
+            call: Call { id: id.to_string(), params: params.clone(), start: self.session_arc(), serial: self.serial, copied },
             path: self.path.clone(),
             kept: self.kept_doc_arcs().map(Arc::clone).collect(),
             follow: Arc::default(),
@@ -143,13 +160,18 @@ impl Engine {
             return false;
         }
         if !Arc::ptr_eq(&done.call.start, &self.doc) {
-            match carry_over(&done.call.start, &self.doc, &done.doc) {
+            match carry_over(&done.call.start, &self.doc, &done.doc, &done.call.copied) {
                 Some(doc) => done.doc = Arc::new(doc),
                 None => return false,
             }
         }
         self.offered = Some(Offered { base: Arc::clone(&self.doc), done });
         true
+    }
+
+    /// Whether a result waits for command `id`, which then only puts it in place. The session must not change before.
+    pub fn has_offer(&self, id: &str) -> bool {
+        self.offered.as_ref().is_some_and(|o| o.done.call.id == id)
     }
 
     /// The result offered for this call, if there is one. One for another call or another document is
@@ -162,8 +184,9 @@ impl Engine {
 /// `made` with what changed from `start` to `now` in each track's mixer, instrument, automation and comments and
 /// in the view and edit settings. `None` when anything else changed, or `made` changed the same thing.
 /// A plugin's own window and a separate Mix window stay usable while a command renders, and playback goes on: none of
-/// it must cost the render.
-fn carry_over(start: &Session, now: &Session, made: &Session) -> Option<Session> {
+/// it must cost the render. Only for a track in `copied` what the new tracks took over from it must be as it was: they
+/// play in its place, without the change.
+fn carry_over(start: &Session, now: &Session, made: &Session, copied: &Copied) -> Option<Session> {
     /// Moves a change of `now` into `made`, and out of `rest`, which then holds what is left.
     fn carry<T: Clone + PartialEq>(start: &T, rest: &mut T, made: Option<&mut T>) -> Option<()> {
         if start != rest {
@@ -176,10 +199,29 @@ fn carry_over(start: &Session, now: &Session, made: &Session) -> Option<Session>
     carry(&start.edit, &mut rest.edit, Some(&mut made.edit))?;
     for t in &mut rest.tracks {
         let was = start.track(t.id)?;
+        if copied.tracks.contains(&t.id) && !same_strip(was, t, copied.with_plugins) {
+            return None;
+        }
         carry(&was.mixer, &mut t.mixer, made.track_mut(t.id).map(|m| &mut m.mixer))?;
         carry(&was.instrument, &mut t.instrument, made.track_mut(t.id).map(|m| &mut m.instrument))?;
         carry(&was.automation, &mut t.automation, made.track_mut(t.id).map(|m| &mut m.automation))?;
         carry(&was.comments, &mut t.comments, made.track_mut(t.id).map(|m| &mut m.comments))?;
     }
     same_document(start, &rest).then_some(made)
+}
+
+/// Whether two states of a track have the same mixer and automation. Its plugins count only `with_plugins`: otherwise
+/// they stay behind when another track takes the strip over.
+fn same_strip(a: &Track, b: &Track, with_plugins: bool) -> bool {
+    if with_plugins {
+        return a.mixer == b.mixer && a.instrument == b.instrument && a.automation == b.automation;
+    }
+    let strip = |t: &Track| {
+        let mut mixer = t.mixer.clone();
+        mixer.inserts.iter_mut().for_each(|i| *i = None);
+        mixer
+    };
+    // (the trim lane has a slot of its own and belongs to the fader)
+    let own = |l: &&AutomationLane| !matches!(l.param, AutoParam::Plugin { slot, .. } if slot != u8::MAX);
+    strip(a) == strip(b) && a.automation.iter().filter(own).eq(b.automation.iter().filter(own))
 }
