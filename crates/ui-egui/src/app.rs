@@ -976,13 +976,17 @@ fn watch_inserts(player: &Player, before: &[(TrackId, usize)], now: &[(TrackId, 
 }
 
 /// The tracks whose open plugin windows differ between `before` and `now`, with the slots open now, one bit each.
-pub(crate) fn watch_changes(before: &[(TrackId, usize)], now: &[(TrackId, usize)]) -> std::collections::BTreeMap<TrackId, u32> {
+/// Tracks with none left come first: playback watches only so many, and their places are free for the others then.
+pub(crate) fn watch_changes(before: &[(TrackId, usize)], now: &[(TrackId, usize)]) -> Vec<(TrackId, u32)> {
     let slots_of = |windows: &[(TrackId, usize)], track| {
         let bits = windows.iter().filter(|(t, _)| *t == track).filter_map(|(_, slot)| 1u32.checked_shl(u32::try_from(*slot).ok()?));
         bits.fold(0, |slots, bit| slots | bit)
     };
-    let tracks = before.iter().chain(now).map(|(track, _)| *track);
-    tracks.filter(|t| slots_of(now, *t) != slots_of(before, *t)).map(|t| (t, slots_of(now, t))).collect()
+    let tracks: std::collections::BTreeSet<TrackId> = before.iter().chain(now).map(|(track, _)| *track).collect();
+    let changed = tracks.into_iter().filter(|t| slots_of(now, *t) != slots_of(before, *t));
+    let mut changes: Vec<_> = changed.map(|t| (t, slots_of(now, t))).collect();
+    changes.sort_by_key(|(_, slots)| *slots != 0);
+    changes
 }
 
 /// The status line's message as a polite live region while it is one a feature asked screen

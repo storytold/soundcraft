@@ -199,7 +199,7 @@ impl ParamInfo {
     }
 
     /// Reads a typed value the way [`format`](Self::format) writes it: a number with this parameter's
-    /// unit or none ("-6 dB", "-6", "2.5 kHz", "2.5k", "120 ms", "50%", "4:1"), seconds and
+    /// unit or none ("-6 dB", "-6", "2.5 kHz", "2.5k", "120 ms", "50%", "4:1", "4 : 1"), seconds and
     /// milliseconds for each other, "-inf" for the bottom of a decibel range, and a choice's label or
     /// On/Off. The value is not held to the range; [`clamp`](Self::clamp) does that. Text that is no
     /// number, names a unit that doesn't fit, or is a number too large for an `f32` ("1e40 Hz") is
@@ -233,7 +233,7 @@ impl ParamInfo {
         let n: f64 = number.parse().ok()?;
         let scale = match (self.unit, unit.trim()) {
             (_, "") => 1.0,
-            (Unit::Db, "db") | (Unit::Hz, "hz") | (Unit::Ms, "ms") | (Unit::Percent, "%") | (Unit::Ratio, ":1") => 1.0,
+            (Unit::Db, "db") | (Unit::Hz, "hz") | (Unit::Ms, "ms") | (Unit::Percent, "%") | (Unit::Ratio, ":1" | ": 1") => 1.0,
             (Unit::Hz, "k" | "khz") => 1000.0,
             (Unit::Ms, "s") => 1000.0,
             (Unit::Seconds, "s") => 1.0,
