@@ -758,9 +758,9 @@ pub(super) fn import(token: &Value, params: &Value) -> Result<(Imported, super::
     let Opened { preview, stamp, warnings, .. } = opened;
     let mut report = Report { warnings, handles };
     shorten_names(&mut session, &mut report);
-    let read_audio: super::Decode = Box::new(move |incoming: &mut Session| {
+    let read_audio: super::Decode = Box::new(move |incoming: &mut Session, stopped: &dyn Fn() -> bool| {
         for (index, id) in sources {
-            let buffer = crate::io::at_rate(decode(&preview, index)?, rate, crate::io::MAX_IMPORT_SAMPLES)
+            let buffer = crate::io::at_rate(decode(&preview, index, stopped)?, rate, crate::io::MAX_IMPORT_SAMPLES)
                 .map_err(|e| bad(e.message("an embedded recording is too long to convert")))?;
             incoming.pool.insert(id, Arc::new(SourceAudio::new(buffer)));
         }
@@ -982,8 +982,8 @@ impl Builder<'_> {
     }
 }
 
-/// Decodes one embedded source in bounded blocks.
-fn decode(reader: &Media, index: usize) -> Result<craft_audio::AudioBuffer> {
+/// Decodes one embedded source in bounded blocks, giving up between them when `stopped` says to.
+fn decode(reader: &Media, index: usize, stopped: &dyn Fn() -> bool) -> Result<craft_audio::AudioBuffer> {
     let s = &reader.document().sources[index];
     let pcm = reader.pcm(index).ok_or_else(|| bad("missing PCM descriptor"))?;
     let frames = pcm.frames;
@@ -992,6 +992,9 @@ fn decode(reader: &Media, index: usize) -> Result<craft_audio::AudioBuffer> {
     let mut buffer = craft_audio::AudioBuffer::new(s.sample_rate, channels, frames as usize);
     let mut done = 0;
     while done < frames {
+        if stopped() {
+            return Err(super::stop());
+        }
         let count = (frames - done).min((64 * 1024 / u64::from(pcm.block_align)).max(1));
         let mut wav = craft_audio::pcm_wav_header((count * u64::from(pcm.block_align)) as u32, file_channels, s.sample_rate, s.bits);
         reader.copy_pcm(index, done, count, &mut wav)?;

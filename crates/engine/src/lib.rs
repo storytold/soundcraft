@@ -745,6 +745,8 @@ pub struct Engine {
     /// A finished search of the Media Folders ([`Engine::offer_refresh`]).
     #[cfg(any(unix, windows))]
     refreshed: Option<managed::Refreshed>,
+    /// An AAF import whose audio is read ([`Engine::offer_aaf`]).
+    aaf: Option<aaf::AafRead>,
 }
 
 /// The next [`Engine::session_serial`]: unique across engines, so no two sessions share one.
@@ -940,6 +942,7 @@ impl Engine {
             file_audio: Default::default(),
             #[cfg(any(unix, windows))]
             refreshed: None,
+            aaf: None,
         }
     }
 
@@ -1037,10 +1040,21 @@ impl Engine {
         self.refreshed.take()
     }
 
+    /// Hands over an AAF import whose audio was read off the UI thread: the next `file.import_aaf`
+    /// places it, if its parameters are the same, instead of reading the audio again.
+    pub fn offer_aaf(&mut self, read: aaf::AafRead) {
+        self.aaf = Some(read);
+    }
+
+    pub(crate) fn take_aaf(&mut self) -> Option<aaf::AafRead> {
+        self.aaf.take()
+    }
+
     /// Drops what was offered for imports that never ran (the command failed or was not sent).
     pub fn drop_offered_imports(&mut self) {
         self.imports.clear();
         self.movie = None;
+        self.aaf = None;
     }
 
     /// Hands over a movie [`io::prepare_movie`] read off the UI thread. Until it is placed or dropped
