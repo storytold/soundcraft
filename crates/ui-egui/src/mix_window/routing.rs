@@ -252,9 +252,14 @@ fn route_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId, input: bool, channel
     let mut fixed = vec![(crate::localization::text(if input { "no input" } else { "no output" }).to_string(), "none".to_string())];
     let width = app.engine.session().track(id).map_or(1, |track| track.channels().max(1));
     if input {
-        let channels = if channels == 0 { soundcraft_engine::no_input::NUMBERED_INPUT_COUNT } else { channels };
-        // A device with fewer inputs than the track has channels records them on all of its channels.
-        fixed.extend((width..=channels.max(width)).map(|last| {
+        let highest = match channels {
+            // Not known: the usual ones, and the first path of a wider track, which a new one gets too.
+            0 => soundcraft_engine::no_input::NUMBERED_INPUT_COUNT.max(width),
+            // A one-channel input records on every channel of a track that starts at In 1.
+            1 => width,
+            known => known,
+        };
+        fixed.extend((width..=highest).map(|last| {
             let first = last + 1 - width;
             if width == 1 {
                 (crate::localized_format!("In {}", first), format!("In {first}"))
@@ -790,6 +795,56 @@ mod tests {
             h.run();
             assert_eq!(h.state().engine.session().tracks[0].mixer.input, soundcraft_model::Route::Hardware(offered.into()));
         }
+    }
+
+    /// While the interface's inputs aren't known, a track wider than the usual eight is offered its first path, as it
+    /// gets by itself, and nothing calls that unavailable.
+    #[test]
+    fn a_wide_track_is_offered_its_first_inputs_while_their_number_is_not_known() {
+        let _palette = crate::theme::lock_test_palette();
+        for (channels, offered) in [(0, true), (8, false)] {
+            let mut engine = soundcraft_engine::Engine::default();
+            engine.execute("track.new", &json!({"format": "7.1.4"})).unwrap();
+            let id = engine.session().tracks[0].id;
+            let app = SoundApp::new(engine, None, Services::default());
+            let mut h = Harness::builder().with_size(egui::vec2(360.0, 900.0)).with_max_steps(32).build_ui_state(
+                move |ui, app: &mut SoundApp| {
+                    let button = ui.button("Choose input");
+                    egui::Popup::menu(&button).show(|ui| route_menu(app, ui, id, true, channels));
+                },
+                app,
+            );
+            h.run();
+            h.get_by_label("Choose input").click();
+            h.run();
+            assert_eq!(h.query_by_label("In 1-12").is_some(), offered, "{channels} inputs");
+            assert_eq!(h.query_by_label("In 1-12 (Unavailable)").is_some(), !offered, "{channels} inputs");
+        }
+    }
+
+    /// Record refuses a track that is wider than the interface, so the menu doesn't offer it inputs that aren't there:
+    /// the one it has is called unavailable.
+    #[test]
+    fn a_track_wider_than_the_interface_is_not_offered_inputs_it_lacks() {
+        let _palette = crate::theme::lock_test_palette();
+        let mut engine = soundcraft_engine::Engine::default();
+        engine.execute("track.new", &json!({"format": "5.1"})).unwrap();
+        let id = engine.session().tracks[0].id;
+        engine.execute("mix.record_arm", &json!({"tracks": [id.0], "value": true})).unwrap();
+        assert!(soundcraft_engine::io::plan_takes(&engine, std::path::Path::new("unused"), 2).is_err());
+        let app = SoundApp::new(engine, None, Services::default());
+        let mut h = Harness::builder().with_size(egui::vec2(360.0, 900.0)).with_max_steps(32).build_ui_state(
+            move |ui, app: &mut SoundApp| {
+                let button = ui.button("Choose input");
+                egui::Popup::menu(&button).show(|ui| route_menu(app, ui, id, true, 2));
+            },
+            app,
+        );
+        h.run();
+        h.get_by_label("Choose input").click();
+        h.run();
+        assert!(h.query_by_label("In 1-6").is_none());
+        assert!(h.query_by_label("In 1-6 (Unavailable)").is_some());
     }
 
     #[test]

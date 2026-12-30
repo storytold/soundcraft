@@ -454,8 +454,9 @@ fn new_track_row(e: &mut Engine, p: &Value, inputs: &mut NewTrackInputs) -> Resu
             }
         }
     };
+    let device_inputs = e.device_inputs;
     let s = e.session_mut();
-    let mut inputs = (kind == TrackKind::Audio).then(|| inputs.for_row(s, format, count)).into_iter().flatten();
+    let mut inputs = (kind == TrackKind::Audio).then(|| inputs.for_row(s, format, count, device_inputs)).into_iter().flatten();
     let mut ids = Vec::new();
     for _ in 0..count {
         let id = s.add_track(kind, format, name.as_deref());
