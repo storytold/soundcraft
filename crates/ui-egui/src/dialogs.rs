@@ -4153,7 +4153,8 @@ mod tests {
                 vec![egui::Event::Key { key: egui::Key::Tab, physical_key: None, pressed: false, repeat: false, modifiers: egui::Modifiers::NONE }],
             );
         }
-        let held = egui::Event::Key { key: egui::Key::Enter, physical_key: None, pressed: true, repeat: true, modifiers: egui::Modifiers::NONE };
+        // Desktop windows deliver held key presses with `repeat: false`.
+        let held = egui::Event::Key { key: egui::Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE };
         for _ in 0..3 {
             dialog_frame(&ctx, &mut app, vec![held.clone()]);
         }
@@ -4176,7 +4177,8 @@ mod tests {
         // The Enter that chose Delete goes down in the frame the dialog opens, and is still held after.
         dialog_frame(&ctx, &mut app, vec![key(egui::Key::Enter, egui::Modifiers::NONE)]);
         assert!(crate::framework::widget_has_keyboard(&ctx), "Delete holds the focus");
-        let held = egui::Event::Key { key: egui::Key::Enter, physical_key: None, pressed: true, repeat: true, modifiers: egui::Modifiers::NONE };
+        // Desktop windows deliver held key presses with `repeat: false`.
+        let held = egui::Event::Key { key: egui::Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE };
         for _ in 0..3 {
             dialog_frame(&ctx, &mut app, vec![held.clone()]);
         }

@@ -816,12 +816,12 @@ fn a_held_enter_answers_one_question_only() {
     let _one = one_at_a_time();
     let (dir, _, mut h) = launch_with_a_leftover("recovery-held");
     offer_another(&mut h, &dir);
-    let enter = |repeat| egui::Event::Key { key: egui::Key::Enter, physical_key: None, pressed: true, repeat, modifiers: egui::Modifiers::NONE };
-    h.event(enter(false));
+    let enter = egui::Event::Key { key: egui::Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE };
+    h.event(enter.clone());
     h.run_steps(3);
     assert_eq!(h.state().leftovers.len(), 1, "Enter answers the question it was pressed for");
     for _ in 0..4 {
-        h.event(enter(true));
+        h.event(enter.clone());
         h.run_steps(1);
     }
     assert_eq!(h.state().leftovers.len(), 1, "its repeats don't answer the next one");
@@ -834,18 +834,21 @@ fn a_key_held_on_discard_deletes_nothing() {
     let _one = one_at_a_time();
     for key in [egui::Key::Enter, egui::Key::Space] {
         let (dir, root, mut h) = launch_with_a_leftover("recovery-held-discard");
-        let press = |repeat| egui::Event::Key { key, physical_key: None, pressed: true, repeat, modifiers: egui::Modifiers::NONE };
+        // Desktop windows send every held press with `repeat: false`; only a press after a release is fresh.
+        let key_event = |pressed| egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE };
         h.get_by_label("Discard").focus();
         h.run_steps(2);
-        h.event(press(false));
+        h.event(key_event(true));
         h.run_steps(3);
         assert!(h.get_by_label("Delete all recovery versions").is_focused(), "{key:?} asks");
         for _ in 0..4 {
-            h.event(press(true));
+            h.event(key_event(true));
             h.run_steps(1);
         }
         assert_eq!(leftovers(&root).len(), 1, "a held {key:?} deletes nothing");
-        h.event(press(false));
+        h.event(key_event(false));
+        h.run_steps(1);
+        h.event(key_event(true));
         h.run_steps(3);
         assert!(leftovers(&root).is_empty(), "a second {key:?} answers");
         let _ = std::fs::remove_dir_all(&dir);

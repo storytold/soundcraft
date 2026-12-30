@@ -104,12 +104,53 @@ pub(crate) fn hold_scripted_button(ctx: &egui::Context, button: Option<egui::Poi
     }
 }
 
+/// Desktop windows send held Enter and Space presses with `repeat: false`, and egui marks repeats only after
+/// Craft's runtime has copied raw events into `pass_events`. Mark any second press without an intervening release
+/// before the runtime reads the raw input, so held keys never confirm destructive dialogs.
+#[derive(Default)]
+struct ConfirmKeyRepeats {
+    enter: bool,
+    space: bool,
+}
+
+impl egui::Plugin for ConfirmKeyRepeats {
+    fn debug_name(&self) -> &'static str {
+        "soundcraft.confirm_key_repeats"
+    }
+
+    fn input_hook(&mut self, _ctx: &egui::Context, input: &mut egui::RawInput) {
+        if !input.focused && input.viewports.values().all(|v| v.focused == Some(false)) {
+            self.enter = false;
+            self.space = false;
+        }
+        for event in &mut input.events {
+            match event {
+                egui::Event::WindowFocused(false) => {
+                    self.enter = false;
+                    self.space = false;
+                }
+                egui::Event::Key { key, pressed, repeat, .. } => {
+                    let held = match key {
+                        egui::Key::Enter => &mut self.enter,
+                        egui::Key::Space => &mut self.space,
+                        _ => continue,
+                    };
+                    *repeat |= *pressed && *held;
+                    *held = *pressed;
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
 pub(crate) fn install_with(ctx: &egui::Context, shell: ShellInfo, system: Arc<dyn WindowSystem>) -> Result<(), String> {
     let shell = without_system_menu(shell);
     let scripted = ScriptedButton::default();
     ctx.data_mut(|d| d.insert_temp(egui::Id::NULL, scripted.clone()));
     let windows = Arc::new(ScriptedWindows { system, scripted });
     let spec = craft_ui::InstallSpec::new(shell, windows).app_id(crate::os_window::app_id());
+    ctx.add_plugin(ConfirmKeyRepeats::default());
     #[cfg(target_os = "macos")]
     ctx.add_plugin(crate::os_dialog::Escape::default());
     embed::install(ctx, spec, &ui_fonts()).map(drop).map_err(|error| format!("the UI runtime could not be installed: {error}"))

@@ -403,7 +403,8 @@ fn a_held_enter_leaves_it_open(app: &mut SoundApp, name: &str) {
     soundcraft_ui_egui::framework::install_headless(&ctx);
     run_frame(&ctx, app, vec![enter_key(false)]);
     for _ in 0..3 {
-        run_frame(&ctx, app, vec![enter_key(true)]);
+        // Desktop windows deliver held key presses with `repeat: false`.
+        run_frame(&ctx, app, vec![enter_key(false)]);
     }
     assert_eq!(app.dialogs.open_name(), Some(name), "the held Enter's repeats don't press Cancel");
     run_frame(&ctx, app, vec![enter_up()]);
