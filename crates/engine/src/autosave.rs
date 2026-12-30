@@ -8330,7 +8330,9 @@ mod tests {
         assert!(noted(&root).is_none());
         std::fs::remove_dir(&blocker).unwrap();
         wait_for(|| noted(&root).is_some_and(|(_, plugin)| plugin == "A"));
-        assert_ne!(leftovers(&root).first().map(|l| l.name.as_str()), Some("Later"));
+        let left = Leftover::newest(folder.clone()).unwrap();
+        assert_ne!(left.name, "Later");
+        assert_eq!(left.unanswered().map(|u| u.plugin.as_str()), Some("A"));
         drop(saver);
         let _ = std::fs::remove_dir_all(&dir);
     }

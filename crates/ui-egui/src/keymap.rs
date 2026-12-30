@@ -110,12 +110,13 @@ pub fn default_of(id: &str) -> Option<&'static str> {
 
 /// The defaults that stand for several keys, which [`parse`] cannot read, and those keys. "Period + n + Period" is not
 /// here: it is typed, one key after the other.
-const FAMILIES: [(&str, &[&str]); 8] = [
+const FAMILIES: [(&str, &[&str]); 9] = [
     ("F1-F4, Alt+1-4, `", &["F1", "F2", "F3", "F4", "Alt+1", "Alt+2", "Alt+3", "Alt+4", "`"]),
     ("F5-F9, F6+F7, F7+F8, Cmd+6-7", &["F5", "F6", "F7", "F8", "F9", "Cmd+6", "Cmd+7"]),
     ("Cmd+Alt+0-5", &["Cmd+Alt+0", "Cmd+Alt+1", "Cmd+Alt+2", "Cmd+Alt+3", "Cmd+Alt+4", "Cmd+Alt+5"]),
     ("Cmd+Ctrl+1-5", &["Cmd+Ctrl+1", "Cmd+Ctrl+2", "Cmd+Ctrl+3", "Cmd+Ctrl+4", "Cmd+Ctrl+5"]),
     ("Cmd+Alt+[ / ]", &["Cmd+Alt+[", "Cmd+Alt+]"]),
+    ("Cmd+Shift+[ / ]", &["Cmd+Shift+[", "Cmd+Shift+]"]),
     ("Shift+=/-", &["Shift+=", "Shift+Plus", "Shift+Minus"]),
     ("Alt+Shift+=/-", &["Alt+Shift+=", "Alt+Shift+Plus", "Alt+Shift+Minus"]),
     ("Plus/Minus", &["Plus", "=", "Minus"]),
