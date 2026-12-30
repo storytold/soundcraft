@@ -2,11 +2,24 @@ use super::{
     Arc, AtomicI32, AtomicU32, AtomicU64, Class, ComWrapper, IBStreamTrait, IEventListTrait, IParamValueQueueTrait, IParameterChangesTrait,
     MAX_BUS_CHANNELS, MAX_BUSES, MAX_STATE_BYTES, Mutex, Ordering, PoisonError, c_void, sb, sv,
 };
+use std::cmp::Reverse;
 
 /// Points one input queue holds per block. Host values and controller points for one parameter
 /// rarely number more than a few per block; a fuller queue keeps the latest state (see
 /// [`ParamQueue::insert`]).
 pub(crate) const QUEUE_POINTS: usize = 8;
+
+/// A point the host has for one `process` call, before it has a queue.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct HostPoint {
+    pub offset: i32,
+    /// Which host call made it (see [`Point::order`]).
+    pub order: u64,
+    /// Its place as handed over, to tell apart points of one call order.
+    pub seq: usize,
+    pub id: u32,
+    pub value: f64,
+}
 
 /// One automation point.
 #[derive(Default)]
@@ -162,6 +175,19 @@ impl ParamChanges {
         q.points.store(0, Ordering::Relaxed);
         self.count.store(n + 1, Ordering::Relaxed);
         Some((n, q))
+    }
+
+    /// Host side: the points of one call. A plugin may apply equal offsets queue by queue, so only
+    /// the latest write of a parameter at an offset takes part, and queues are made in the order of
+    /// the points that remain: by offset, then by call. A queue keeps its place for its later
+    /// points. Sorts `points` in place, without allocating.
+    pub(super) fn set_all(&self, points: &mut Vec<HostPoint>) {
+        points.sort_unstable_by_key(|p| (p.offset, p.id, Reverse((p.order, p.seq))));
+        points.dedup_by_key(|p| (p.offset, p.id));
+        points.sort_unstable_by_key(|p| (p.offset, p.order, p.seq));
+        for p in points.iter() {
+            self.set(p.id, p.offset, p.value, p.order);
+        }
     }
 
     /// Host side: a point for `id` at `offset`, made by the `order`-th call (see
