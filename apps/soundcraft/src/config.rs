@@ -254,6 +254,19 @@ fn read_ui(path: &std::path::Path, recover_docking: bool) -> Result<Option<Setti
     let known = serde_json::to_value(&ui).map_err(|error| Damaged(format!("Settings could not be restored: {error}")))?;
     let mut names = Vec::new();
     unknown_names(&saved, &known, &[], &mut names);
+    // An older name of a setting is read too, and written under the one it has now: without it the settings differ.
+    names.retain(|(at, _)| {
+        let mut without = saved.clone();
+        if let Some((key, parents)) = at.split_last()
+            && let Some(Value::Object(fields)) = parents.iter().try_fold(&mut without, |inside, key| inside.get_mut(key))
+        {
+            fields.remove(key);
+        }
+        parse(without).ok().and_then(|ui| serde_json::to_value(ui).ok()).is_some_and(|without| {
+            let same = |settings: &Value| at.first().and_then(|field| settings.get(field)).cloned();
+            same(&without) == same(&known)
+        })
+    });
     Ok(Some(Settings { ui, unknown, unknown_names: names }))
 }
 
@@ -749,6 +762,26 @@ mod config_tests {
         save_ui(&path, &start.ui).unwrap();
         kept(&newer);
         assert_eq!(file()["theme"], newer["theme"]);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    /// The accent of a custom look saved under its older name is read as the accent of today. It is no setting this version
+    /// has no name for, so it isn't put back beside it: a reset accent stays reset.
+    #[test]
+    fn a_setting_read_under_its_older_name_does_not_come_back() {
+        use soundcraft_ui_egui::UiState;
+        let directory = std::env::temp_dir().join(format!("soundcraft-older-name-prefs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&directory);
+        std::fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("ui.json");
+        let mut older = serde_json::to_value(UiState::default()).unwrap();
+        older["custom_look"]["dark"]["accent.solid"] = serde_json::json!("#ff8800");
+        std::fs::write(&path, serde_json::to_vec(&older).unwrap()).unwrap();
+        let mut now = start_ui(&path).ui;
+        assert_eq!(now.custom_look.dark.values().collect::<Vec<_>>(), ["#ff8800"]);
+        now.custom_look.dark.clear();
+        save_ui(&path, &now).unwrap();
+        assert!(start_ui(&path).ui.custom_look.dark.is_empty(), "the accent was reset");
         std::fs::remove_dir_all(directory).unwrap();
     }
 
