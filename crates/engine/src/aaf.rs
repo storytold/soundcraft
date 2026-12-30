@@ -224,7 +224,7 @@ fn merge(destination: &Session, placing: &Placing, shift: i64, built: Imported) 
         src.id = SourceId(target.alloc());
         match incoming.pool.get(old) {
             Some(audio) => target.pool.insert(src.id, audio.clone()),
-            // An MXF recording that isn't found now keeps its edits, to come online later.
+            // A recording that isn't found now keeps its edits, to come online later.
             None => offline.push(match &src.reference.location {
                 Some(Err(why)) => format!("Offline: {}: {why}", src.name),
                 _ => return Err(bad("decoded media missing")),
@@ -346,6 +346,7 @@ fn external(engine: &Engine, plan_value: &Value, params: &Value) -> Result<(Impo
     for media in plan.sources.iter_mut().filter(|m| m.file_reference.is_some()) {
         media.path = linked::hint(engine, media, Path::new(media_dir))?;
     }
+    let missing: HashSet<String> = plan.sources.iter().filter(|m| m.missing && m.file_reference.is_none()).map(|m| m.path.clone()).collect();
     // What the plan says each file holds, to check it against: a converted source, made from it
     // below, is described at the song's rate.
     let files: Vec<Media> = plan.sources.clone();
@@ -369,7 +370,9 @@ fn external(engine: &Engine, plan_value: &Value, params: &Value) -> Result<(Impo
             if !Path::new(&src.path).is_absolute() {
                 return Err(bad("source paths must be absolute"));
             }
-            crate::io::check_in_media_dir(Path::new(&src.path), Path::new(media_dir), true)?;
+            if !missing.contains(&src.path) {
+                crate::io::check_in_media_dir(Path::new(&src.path), Path::new(media_dir), true)?;
+            }
         }
     }
     let media_dir = media_dir.to_owned();
@@ -391,6 +394,12 @@ fn external(engine: &Engine, plan_value: &Value, params: &Value) -> Result<(Impo
                 if let Some(audio) = audio {
                     incoming.pool.insert(src.id, audio);
                 }
+                continue;
+            }
+            // A WAV the preview didn't find keeps its edits, and plays once a session that names it is
+            // opened with the file in place.
+            if missing.contains(&src.path) && !crate::io::is_there(Path::new(&src.path)) {
+                src.reference.location = Some(Err(format!("{}: file not found", src.path)));
                 continue;
             }
             // Confined again right before the read, in case the folder changed since the check above.
