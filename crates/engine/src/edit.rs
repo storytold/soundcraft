@@ -99,13 +99,17 @@ fn at_rate(at: Samples, from: u32, to: u32) -> Samples {
 /// [`at_rate`] for the points of a curve, `at` being the time of one. Two that fall on one sample at a lower rate, as the
 /// two of a step can, stay a sample apart. A denser curve loses points, so that none is further than that from its place.
 pub(crate) fn curve_at_rate<T>(points: &mut Vec<T>, at: impl Fn(&mut T) -> &mut Samples, from: u32, to: u32) {
-    if from == to {
-        return;
+    if from != to {
+        curve_at(points, at, |x| at_rate(x, from, to));
     }
+}
+
+/// Puts the points of a curve where `place` puts their times, which has to keep the order of times. See [`curve_at_rate`].
+fn curve_at<T>(points: &mut Vec<T>, at: impl Fn(&mut T) -> &mut Samples, place: impl Fn(Samples) -> Samples) {
     // Whether the last point so far is a sample after its place.
     let mut late = false;
     for mut point in std::mem::take(points) {
-        let place = at_rate(*at(&mut point), from, to);
+        let place = place(*at(&mut point));
         let taken = |points: &mut Vec<T>| points.last_mut().is_some_and(|last| *at(last) >= place);
         if late && taken(points) {
             points.pop();
@@ -116,25 +120,59 @@ pub(crate) fn curve_at_rate<T>(points: &mut Vec<T>, at: impl Fn(&mut T) -> &mut 
     }
 }
 
+/// The place in `to` of the bar and beat that is at `at` in `from`, wherever between two ticks it is.
+fn at_same_beat(at: Samples, from: TimeCtx<'_>, to: TimeCtx<'_>) -> Samples {
+    let ticks = from.tempo.samples_to_ticks_f(at, from.sr);
+    let tick = ticks.floor();
+    let [before, after] = [0, 1].map(|n| to.tempo.tick_to_samples((tick as i64).saturating_add(n), to.sr));
+    let place = before as f64 + (ticks - tick) * after.saturating_sub(before) as f64;
+    soundcraft_time::to_samples(place).clamp(-MAX_POSITION, MAX_POSITION)
+}
+
+/// Puts a MIDI track from a session with the time of `from` on the bars and beats it has there: its clips, with their
+/// length and fades, and its automation. Its notes count ticks, so they play at the tempo of `to` in any case, and a clip
+/// that kept its length in samples would end before its last notes at a slower tempo.
+pub(crate) fn midi_track_at_same_beats(tr: &mut soundcraft_model::Track, from: TimeCtx<'_>, to: TimeCtx<'_>) {
+    let place = |at: Samples| at_same_beat(at, from, to);
+    tr.automation.iter_mut().for_each(|lane| curve_at(&mut lane.points, |p| &mut p.at, place));
+    tr.playlists.iter_mut().for_each(|pl| drop_collapsed(&mut pl.clips, place));
+    for c in tr.playlists.iter_mut().flat_map(|pl| &mut pl.clips) {
+        let (start, end) = (c.start, c.end());
+        c.start = place(start);
+        let into_clip = |at: Samples| place(start.saturating_add(at)).saturating_sub(place(start));
+        c.fade_out.len = place(end).saturating_sub(place(end.saturating_sub(c.fade_out.len)));
+        c.fade_in.len = into_clip(c.fade_in.len);
+        c.sync_point = into_clip(c.sync_point);
+        curve_at(&mut c.gain_env, |(at, _)| at, into_clip);
+        c.length = place(end).saturating_sub(c.start).max(1);
+        c.clamp_fades();
+        c.sync_point = c.sync_point.clamp(0, c.length);
+    }
+}
+
 /// Drops the clips of one playlist or lane, at `from` Hz, that [`clip_at_rate`] could not give a place at `to` Hz: one
 /// shorter than a sample there, followed by a clip that begins on its sample or before it. The one sample that
 /// [`clip_at_rate`] gives such a clip would lie under the next clip, which the model does not allow. Clips that overlapped
 /// before, as over a crossfade, are not counted as followers. Call it before the clips are converted.
 pub(crate) fn drop_collapsed_at_rate(clips: &mut Vec<Clip>, from: u32, to: u32) {
-    if from == to {
-        return;
+    if from != to {
+        drop_collapsed(clips, |at| at_rate(at, from, to));
     }
+}
+
+/// [`drop_collapsed_at_rate`] for clips whose times go where `place` puts them.
+fn drop_collapsed(clips: &mut Vec<Clip>, place: impl Fn(Samples) -> Samples) {
     let mut order: Vec<usize> = (0..clips.len()).collect();
     order.sort_by_key(|&i| clips[i].start);
     let mut dropped = HashSet::new();
     for (n, &i) in order.iter().enumerate() {
         let c = &clips[i];
-        let start = at_rate(c.start, from, to);
-        if at_rate(c.end(), from, to) > start {
+        let start = place(c.start);
+        if place(c.end()) > start {
             continue;
         }
         let next = order[n + 1..].iter().map(|&j| &clips[j]).find(|d| d.start >= c.end());
-        if next.is_some_and(|d| at_rate(d.start, from, to) <= start) {
+        if next.is_some_and(|d| place(d.start) <= start) {
             dropped.insert(i);
         }
     }
