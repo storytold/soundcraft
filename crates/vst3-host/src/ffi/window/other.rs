@@ -23,9 +23,6 @@ impl HostWindow {
         std::ptr::null_mut()
     }
     pub fn raise(&self) {}
-    /// Per-frame service (#1447): only Windows starves editor timers/paints while repaints run.
-    pub fn service(&self) {}
-
     pub fn set_aside(&self, _aside: bool) {}
 
     pub fn is_open(&self) -> bool {
@@ -33,6 +30,9 @@ impl HostWindow {
     }
     pub fn close(self) {}
 }
+
+/// Per-frame service (#1447): only Windows starves editor timers/paints while repaints run.
+pub fn service(_window: *mut c_void) {}
 
 pub fn resize(_window: *mut c_void, _w: f64, _h: f64) {}
 

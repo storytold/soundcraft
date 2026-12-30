@@ -347,18 +347,6 @@ impl HostWindow {
         }
     }
 
-    /// Per-frame service on the main thread (#1447): while the transport plays eframe always keeps a
-    /// repaint pending, and Win32 only synthesizes `WM_TIMER` and `WM_PAINT` when the queue runs dry —
-    /// so a timer-driven editor is starved until playback pauses. Dispatches the thread's pending
-    /// timers (thread-wide on purpose: nothing else on this thread uses Win32 timers, and a timer
-    /// with a `TIMERPROC` only runs through dispatch) and flushes the paint they invalidate.
-    pub fn service(&self) {
-        let Some(hwnd) = self.live() else { return };
-        pump_timers();
-        // SAFETY: a live window of this thread; ALLCHILDREN reaches the plugin's child windows.
-        unsafe { RedrawWindow(hwnd, std::ptr::null(), std::ptr::null_mut(), RDW_UPDATENOW | RDW_ALLCHILDREN) };
-    }
-
     pub fn close(self) {
         if let Some(h) = self.live() {
             // SAFETY: our own live window; the view was detached before (see `teardown`).
@@ -472,6 +460,28 @@ fn capture_window(hwnd: HWND) -> Result<(u32, u32, Vec<u8>), String> {
 
 /// `PrintWindow` flags: the client area only, drawn in full (`PW_CLIENTONLY | PW_RENDERFULLCONTENT`).
 const PW_CLIENTONLY_FULL: u32 = windows_sys::Win32::Storage::Xps::PW_CLIENTONLY | windows_sys::Win32::UI::WindowsAndMessaging::PW_RENDERFULLCONTENT;
+
+/// Per-frame service on the main thread (#1447): while the transport plays eframe always keeps a
+/// repaint pending, and Win32 only synthesizes `WM_TIMER` and `WM_PAINT` when the queue runs dry —
+/// so a timer-driven editor is starved until playback pauses. Dispatches the thread's pending
+/// timers (thread-wide on purpose: nothing else on this thread uses Win32 timers, and a timer
+/// with a `TIMERPROC` only runs through dispatch) and flushes the paint they invalidate.
+///
+/// By handle (`window` from [`HostWindow::raw`]), so the editor link can serve it without holding
+/// its lock: what is dispatched here runs the plugin's code.
+pub fn service(window: *mut c_void) {
+    if !on_main_thread() {
+        return;
+    }
+    pump_timers();
+    // One of the timers may have closed the window.
+    // SAFETY: `IsWindow` accepts any value.
+    if window.is_null() || unsafe { IsWindow(window) } == 0 {
+        return;
+    }
+    // SAFETY: a live window of this thread; ALLCHILDREN reaches the plugin's child windows.
+    unsafe { RedrawWindow(window, std::ptr::null(), std::ptr::null_mut(), RDW_UPDATENOW | RDW_ALLCHILDREN) };
+}
 
 /// Resizes a host window's client area (`window` from [`HostWindow::raw`]); main thread only.
 pub fn resize(window: *mut c_void, w: f64, h: f64) {
@@ -617,7 +627,7 @@ mod tests {
                 unsafe { SetTimer(h, 1, 10, Some(on_timer)) };
                 std::thread::sleep(std::time::Duration::from_millis(100));
                 assert_eq!(FIRED.load(Ordering::Relaxed), 0, "the timer fired without anyone pumping");
-                window.service();
+                service(window.raw());
                 assert!(FIRED.load(Ordering::Relaxed) > 0, "service() did not dispatch WM_TIMER");
                 // SAFETY: `GetUpdateRect` accepts any window; false means the paint was flushed.
                 assert_eq!(unsafe { GetUpdateRect(h, std::ptr::null_mut(), 0) }, 0, "the timer's paint is still pending");
@@ -715,7 +725,7 @@ mod tests {
                     if red(&shot.2, shot.0, shot.1) {
                         break;
                     }
-                    window.service();
+                    service(window.raw());
                     std::thread::sleep(std::time::Duration::from_millis(50));
                     shot = capture(window.raw()).expect("capture");
                 }
