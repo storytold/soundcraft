@@ -190,17 +190,30 @@ impl SoundApp {
     }
 
     /// The input could not open: it is not tried again until Reconnect audio device. When the failed
-    /// shared ASIO capture took the output down with it (`rebuild_output`), the transport stops and
-    /// the output reopens at the same position.
+    /// shared ASIO capture took the output down with it (`rebuild_output`), the transport stops,
+    /// keeping a take in progress, and the output reopens at the same position.
     fn input_open_failed(&mut self, e: &soundcraft_playback::record::InputOpenError) {
         let was_playing = self.is_playing();
+        // A pass that records only MIDI needs no input, but stops with the output.
+        let was_recording = self.engine.transport.recording;
+        let stopped_take = e.rebuild_output && was_recording;
+        let at = self.position();
+        if e.rebuild_output && (was_playing || was_recording) {
+            self.stop_play_unasked();
+        }
+        // Put together by the status as that Stop left it, before the reopen says anything of its own.
+        let said = input_failure_status(&e.message, e.rebuild_output, was_playing, was_recording);
+        let said = if stopped_take && self.take_unread {
+            let then = crate::localization::text("Use Reconnect audio device in Setup › Playback Engine.");
+            self.stopped_with_take_unread(without_full_stop(&e.message), Some(then))
+        } else if stopped_take {
+            self.with_stop_note(said)
+        } else {
+            self.with_shown_stop_note(self.after_take_notice(said))
+        };
         if e.rebuild_output {
             // CPAL may have taken the output down with the capture: open it again, as Reconnect
             // does. An output that a reset reopened is rebuilt the same way.
-            let at = self.position();
-            if was_playing {
-                self.stop_play_unasked();
-            }
             let after_reset = self.player.as_ref().is_some_and(Player::keeps_device_rate);
             let player = self.reopen_player(after_reset);
             player.locate(at);
@@ -210,7 +223,7 @@ impl SoundApp {
             self.settle_lost_refusal();
         }
         self.recorder_failed = true;
-        self.say_audio_problem(input_failure_status(&e.message, e.rebuild_output, was_playing), false);
+        self.say_audio_problem(said, stopped_take);
     }
 
     /// The tuner is closed: closes the input too, unless a track or a take uses it. One opened for the tuner closes
@@ -2165,17 +2178,25 @@ mod reset_tests {
     }
 }
 
+/// A device's words without the full stop or space they may end with.
+fn without_full_stop(message: &str) -> &str {
+    message.trim_end_matches(|c: char| c == '.' || c.is_whitespace())
+}
+
 /// The status line when the input cannot open. The input is not tried again until Reconnect
 /// audio device (or a new device choice). When a shared ASIO capture took the output down
-/// (`output_reopened`), the output was reopened and the transport stopped: say so, and how to try
-/// the input again.
-fn input_failure_status(message: &str, output_reopened: bool, was_playing: bool) -> String {
+/// (`output_reopened`), the output was reopened and the transport stopped: say so, with the take
+/// kept when a recording stopped, and how to try the input again.
+fn input_failure_status(message: &str, output_reopened: bool, was_playing: bool, was_recording: bool) -> String {
     if !output_reopened {
         return crate::localized_format!("No audio input: {e}", e = message);
     }
     let then = crate::localization::text("Use Reconnect audio device in Setup › Playback Engine.");
+    if was_recording {
+        return output_status(true, was_playing, without_full_stop(message), then);
+    }
     // The advice follows the device's own words: end them with one full stop, whether they came with one or not.
-    let cause = format!("{}.", message.trim_end_matches(|c: char| c == '.' || c.is_whitespace()));
+    let cause = format!("{}.", without_full_stop(message));
     if was_playing {
         crate::localized_format!("Playback stopped: {cause} {then}", cause = cause, then = then)
     } else {
@@ -2193,16 +2214,20 @@ mod audio_input_tests {
     #[test]
     fn a_failed_shared_capture_says_playback_stopped_and_how_to_retry() {
         let reconnect = "Use Reconnect audio device in Setup › Playback Engine.";
-        let playing = input_failure_status("duplex build refused", true, true);
+        let playing = input_failure_status("duplex build refused", true, true, false);
         assert!(playing.starts_with("Playback stopped: duplex build refused. "), "{playing}");
         assert!(playing.ends_with(reconnect), "{playing}");
-        let stopped = input_failure_status("duplex build refused", true, false);
+        let stopped = input_failure_status("duplex build refused", true, false, false);
         assert!(stopped.starts_with("Audio input: duplex build refused. "), "{stopped}");
         assert!(stopped.ends_with(reconnect), "{stopped}");
+        let take = input_failure_status("duplex build refused", true, true, true);
+        assert!(take.starts_with("Recording stopped: duplex build refused. The take is kept"), "{take}");
+        assert!(take.ends_with(reconnect), "{take}");
         // A device's words that end their own sentence get no second full stop.
-        assert_eq!(input_failure_status("duplex build refused.", true, true), playing);
-        assert_eq!(input_failure_status("duplex build refused.", true, false), stopped);
-        assert_eq!(input_failure_status("no audio input device", false, true), "No audio input: no audio input device");
+        assert_eq!(input_failure_status("duplex build refused.", true, true, false), playing);
+        assert_eq!(input_failure_status("duplex build refused.", true, false, false), stopped);
+        assert_eq!(input_failure_status("duplex build refused. ", true, true, true), take);
+        assert_eq!(input_failure_status("no audio input device", false, true, true), "No audio input: no audio input device");
     }
 
     /// A track on a channel the input lacks is refused with the reason.
@@ -2300,6 +2325,17 @@ mod audio_input_tests {
         assert_ne!(name(&app), "the player before");
         assert!(!app.is_playing(), "the transport stops");
         assert!(app.ui.status.starts_with("Playback stopped"), "{}", app.ui.status);
+        // While recording MIDI only: the recording stops too, and a second device problem doesn't replace that.
+        app.recorder_failed = false;
+        app.engine.execute("transport.play", &serde_json::json!({})).unwrap();
+        app.handle_transport(1.0 / 60.0);
+        app.engine.transport.recording = true;
+        app.input_open_failed(&InputOpenError { message: "duplex build refused".into(), rebuild_output: true });
+        assert!(!app.engine.transport.recording && !app.is_playing(), "the recording stops");
+        let said = app.ui.status.clone();
+        assert!(said.starts_with("Recording stopped"), "{said}");
+        app.say_audio_problem("the audio stopped".into(), false);
+        assert!(app.ui.status.starts_with(&said) && app.ui.status.ends_with("the audio stopped"), "{}", app.ui.status);
         app.player.as_ref().unwrap().stop();
     }
 
