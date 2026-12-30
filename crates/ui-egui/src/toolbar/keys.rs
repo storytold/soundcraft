@@ -109,25 +109,41 @@ pub(crate) fn button(id: Id, name: &str) -> IconButton<'static> {
     IconButton::new(IconSpec::glyph(&Unpainted)).id(id).label(name.to_owned())
 }
 
-/// A key with an icon, blue while `on`. `tip` is also its name.
-pub(super) fn icon_key(ui: &mut Ui, size: Vec2, icon: &str, on: bool, tip: &str) -> ButtonOutput {
-    key(ui, size, on, tip, |p, r, ink| {
+/// A key with an icon, blue while `on`; `None` for a key that runs an action and has no pressed state. `tip` is also its
+/// name.
+pub(super) fn icon_key(ui: &mut Ui, size: Vec2, icon: &str, on: impl Into<Option<bool>>, tip: &str) -> ButtonOutput {
+    key(ui, size, on.into(), crate::localization::text(tip), None, |p, r, ink| {
         icons::draw(p, Rect::from_center_size(r.center(), Vec2::splat(r.size().min_elem() * 0.84)), icon, ink);
     })
 }
 
 /// A key with a short text, blue while `on`. `tip` is also its name.
 pub(super) fn text_key(ui: &mut Ui, size: Vec2, text: &str, on: bool, tip: &str) -> ButtonOutput {
-    key(ui, size, on, tip, |p, r, ink| {
-        p.text(r.center(), Align2::CENTER_CENTER, text, bold(11.5), ink);
-    })
+    key(ui, size, Some(on), crate::localization::text(tip), None, |p, r, ink| paint_text(p, r, text, ink))
 }
 
-fn key(ui: &mut Ui, size: Vec2, on: bool, tip: &str, paint: impl FnOnce(&Painter, Rect, Color32)) -> ButtonOutput {
+/// A key with a short text that runs an action, named `name`: for keys that share the tooltip `tip`.
+pub(super) fn preset_key(ui: &mut Ui, size: Vec2, text: &str, name: &str, tip: &str) -> ButtonOutput {
+    key(ui, size, None, name, Some(crate::localization::text(tip)), |p, r, ink| paint_text(p, r, text, ink))
+}
+
+fn paint_text(p: &Painter, r: Rect, text: &str, ink: Color32) {
+    p.text(r.center(), Align2::CENTER_CENTER, text, bold(11.5), ink);
+}
+
+fn key(ui: &mut Ui, size: Vec2, on: Option<bool>, name: &str, tooltip: Option<&str>, paint: impl FnOnce(&Painter, Rect, Color32)) -> ButtonOutput {
     let (id, r) = ui.allocate_space(size);
-    let resp = button(id, crate::localization::text(tip)).selected(on).show_at(ui, r);
+    let mut button = button(id, name);
+    // craft-ui reports any selected value, `false` too, as a pressed state: give one only to a key that has it.
+    if let Some(on) = on {
+        button = button.selected(on);
+    }
+    if let Some(tooltip) = tooltip {
+        button = button.tooltip(tooltip.to_owned());
+    }
+    let resp = button.show_at(ui, r);
     let t = Tokens::current();
-    let (fill, ink) = if on { (lit_fill(&t), lit_ink(&t)) } else { (off_fill(&t, resp.hovered()), t.text) };
+    let (fill, ink) = if on == Some(true) { (lit_fill(&t), lit_ink(&t)) } else { (off_fill(&t, resp.hovered()), t.text) };
     face(ui.painter(), r, &resp, fill);
     paint(ui.painter(), r, ink);
     show_focus(ui.painter(), r, &resp);
@@ -157,4 +173,146 @@ pub(crate) fn readout_key(ui: &mut Ui, button: IconButton<'_>, hit: Rect, r: Rec
     ui.painter().text(r.center(), Align2::CENTER_CENTER, name, bold(size), ink);
     show_focus(ui.painter(), r, &resp);
     resp
+}
+
+/// Result of a toolbar zoom key that supports both discrete clicks and continuous pointer drag.
+pub(super) struct ZoomKey {
+    pub(super) button: ButtonOutput,
+    pub(super) clicked: bool,
+    pub(super) drag_px: f32,
+}
+
+#[derive(Clone, Copy, Default)]
+struct ZoomDrag {
+    last_pos: Option<egui::Pos2>,
+    accum: f32,
+    active: bool,
+}
+
+/// Points of pointer travel along the zoom axis before a press becomes a continuous drag.
+const ZOOM_DRAG_THRESHOLD: f32 = 4.0;
+
+/// Tracks a pointer drag along one axis on a craft-ui toolbar button (`horizontal`: +x zooms in;
+/// vertical: -y zooms in) without calling `Response::interact` (arena members own no egui widget).
+/// Returns `(clicked_without_drag, drag_delta_px, is_dragging)`.
+fn zoom_drag(ui: &Ui, resp: &Response, horizontal: bool) -> (bool, f32, bool) {
+    if ui.is_sizing_pass() {
+        return (false, 0.0, false);
+    }
+    let key = resp.id.with("zoom_drag");
+    let mut state = ui.data(|d| d.get_temp::<ZoomDrag>(key)).unwrap_or_default();
+    let (primary_down, primary_released, alt, pos) =
+        ui.input(|i| (i.pointer.primary_down(), i.pointer.primary_released(), i.modifiers.alt, i.pointer.latest_pos()));
+    let had_pos = state.last_pos.is_some();
+    let apply_move = |state: &mut ZoomDrag, pos: egui::Pos2| -> f32 {
+        let mut delta = 0.0;
+        if let Some(prev) = state.last_pos
+            && !alt
+        {
+            let move_vec = pos - prev;
+            let step = if horizontal { move_vec.x } else { -move_vec.y };
+            delta = if state.active {
+                step
+            } else {
+                state.accum += step;
+                if state.accum.abs() >= ZOOM_DRAG_THRESHOLD {
+                    state.active = true;
+                    let excess = state.accum - state.accum.signum() * ZOOM_DRAG_THRESHOLD;
+                    state.accum = 0.0;
+                    excess
+                } else {
+                    0.0
+                }
+            };
+        }
+        state.last_pos = Some(pos);
+        delta
+    };
+    if resp.is_pointer_button_down_on() && primary_down {
+        let delta = pos.map_or(0.0, |p| apply_move(&mut state, p));
+        if state.active {
+            ui.ctx().set_cursor_icon(if horizontal { egui::CursorIcon::ResizeHorizontal } else { egui::CursorIcon::ResizeVertical });
+        }
+        ui.data_mut(|d| d.insert_temp(key, state));
+        (false, delta, state.active)
+    } else {
+        let delta = if primary_released && had_pos { pos.map_or(0.0, |p| apply_move(&mut state, p)) } else { 0.0 };
+        let was_drag = state.active;
+        if state.active || state.accum != 0.0 || state.last_pos.is_some() {
+            ui.data_mut(|d| d.remove_temp::<ZoomDrag>(key));
+        }
+        (resp.clicked() && !was_drag, delta, false)
+    }
+}
+
+/// A horizontal zoom arrow key supporting both clicks and horizontal drag-to-zoom.
+pub(super) fn horizontal_zoom_key(ui: &mut Ui, size: Vec2, icon: &str, label: &str, tooltip: &str) -> ZoomKey {
+    let (id, r) = ui.allocate_space(size);
+    let resp = show_unpainted(ui, button(id, label).tooltip(tooltip.to_owned()), r);
+    let (clicked, drag_px, dragging) = zoom_drag(ui, &resp.response, true);
+    let t = Tokens::current();
+    let p = ui.painter();
+    if resp.is_pointer_button_down_on() || dragging {
+        p.rect(r, 0.0, shade(off_fill(&t, false), PRESSED_SHADE[0]), Stroke::new(1.0, t.button_border), StrokeKind::Inside);
+    } else {
+        face(p, r, &resp, off_fill(&t, resp.hovered()));
+    }
+    icons::draw(p, Rect::from_center_size(r.center(), Vec2::splat(r.size().min_elem() * 0.84)), icon, t.text);
+    show_focus(p, r, &resp);
+    ZoomKey { button: resp, clicked, drag_px }
+}
+
+/// A joined vertical rocker key with two distinct accessible buttons (top half `up`, bottom half `down`),
+/// solid triangles above and below a centred `glyph`, seamless outer framing, and vertical drag-to-zoom.
+/// Each tuple is `(label, tooltip)`.
+pub(super) fn vertical_rocker(ui: &mut Ui, size: Vec2, glyph: icons::ZoomGlyph, up: (&str, &str), down: (&str, &str)) -> [ZoomKey; 2] {
+    let (id, r) = ui.allocate_space(size);
+    let mid_y = r.center().y;
+    let top_r = Rect::from_min_max(r.min, egui::pos2(r.max.x, mid_y));
+    let bot_r = Rect::from_min_max(egui::pos2(r.min.x, mid_y), r.max);
+    let top = show_unpainted(ui, button(id.with("up"), up.0).tooltip(up.1.to_owned()), top_r);
+    let bot = show_unpainted(ui, button(id.with("down"), down.0).tooltip(down.1.to_owned()), bot_r);
+    let (top_clicked, top_drag, top_dragging) = zoom_drag(ui, &top.response, false);
+    let (bot_clicked, bot_drag, bot_dragging) = zoom_drag(ui, &bot.response, false);
+    let t = Tokens::current();
+    let base = off_fill(&t, false);
+    let hover = off_fill(&t, true);
+    let p = ui.painter();
+    p.rect_filled(r, 0.0, base);
+    let inner = r.shrink(1.0);
+    let top_inner = Rect::from_min_max(inner.min, egui::pos2(inner.max.x, mid_y));
+    let bot_inner = Rect::from_min_max(egui::pos2(inner.min.x, mid_y), inner.max);
+    if top.is_pointer_button_down_on() || top_dragging {
+        p.rect_filled(top_inner, 0.0, shade(base, PRESSED_SHADE[0]));
+    } else {
+        if top.hovered() {
+            p.rect_filled(top_inner, 0.0, hover);
+        }
+        vgradient(p, top_inner, Color32::from_white_alpha(16), Color32::TRANSPARENT);
+        p.hline(inner.x_range(), inner.min.y + 0.5, Stroke::new(1.0, LIGHT));
+    }
+    if bot.is_pointer_button_down_on() || bot_dragging {
+        p.rect_filled(bot_inner, 0.0, shade(base, PRESSED_SHADE[0]));
+    } else {
+        if bot.hovered() {
+            p.rect_filled(bot_inner, 0.0, hover);
+        }
+        vgradient(p, bot_inner, Color32::TRANSPARENT, Color32::from_black_alpha(16));
+    }
+    p.rect_stroke(r, 0.0, Stroke::new(1.0, t.button_border), StrokeKind::Inside);
+    let cx = r.center().x;
+    p.add(egui::Shape::convex_polygon(
+        vec![egui::pos2(cx, inner.min.y + 2.0), egui::pos2(cx + 3.5, inner.min.y + 6.0), egui::pos2(cx - 3.5, inner.min.y + 6.0)],
+        t.text,
+        Stroke::NONE,
+    ));
+    p.add(egui::Shape::convex_polygon(
+        vec![egui::pos2(cx - 3.5, inner.max.y - 6.0), egui::pos2(cx + 3.5, inner.max.y - 6.0), egui::pos2(cx, inner.max.y - 2.0)],
+        t.text,
+        Stroke::NONE,
+    ));
+    icons::draw_zoom_glyph(p, Rect::from_center_size(r.center(), Vec2::new(inner.width() - 4.0, 13.0)), glyph, t.text);
+    show_focus(p, top_r, &top);
+    show_focus(p, bot_r, &bot);
+    [ZoomKey { button: top, clicked: top_clicked, drag_px: top_drag }, ZoomKey { button: bot, clicked: bot_clicked, drag_px: bot_drag }]
 }

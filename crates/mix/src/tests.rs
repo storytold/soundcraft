@@ -4007,7 +4007,7 @@ fn strip_workspace_keeps_its_allocation_between_blocks() {
 }
 
 /// The place of the buffers the engine and its strips, busses and meters render with.
-fn places(eng: &MixEngine) -> Vec<(usize, usize)> {
+pub(crate) fn places(eng: &MixEngine) -> Vec<(usize, usize)> {
     use crate::strip::place;
     let mut strips: Vec<_> = eng.strips.iter().collect();
     strips.sort_by_key(|(id, _)| **id);

@@ -42,8 +42,18 @@ fn key(h: &mut Harness<'_, SoundApp>, key: Key) {
 
 fn click(h: &mut Harness<'_, SoundApp>, label: &str) {
     // The Play buttons (the toolbar's and the Transport window's) are named by what they do.
+    // The others by the Transport window's names, which are the toolbar's tooltips: Record arms
+    // the transport (Record Ready).
+    let named = match label {
+        "transport.record_ready" => Some("Record Ready"),
+        "transport.stop" => Some("Stop"),
+        "transport.rtz" => Some("Return to Zero"),
+        _ => None,
+    };
     if label == "transport.play" {
         h.query_all_by_label("Play").next().expect("a Play button").click();
+    } else if let Some(name) = named {
+        h.get_by_label("Transport controls").get_by_label_contains(name).click();
     } else {
         h.get_by_label(label).click();
     }

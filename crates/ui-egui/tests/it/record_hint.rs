@@ -19,7 +19,8 @@ fn record_in_an_empty_session_shows_why_at_both_record_buttons() {
         );
     h.run_steps(5);
     assert_eq!(h.query_all_by_label_contains("Nothing to record on").count(), 0);
-    h.get_by_label("transport.record_ready").click();
+    // The Transport window's: the toolbar's Record has the same name.
+    h.get_by_label("Transport controls").get_by_label_contains("Record Ready").click();
     h.run_steps(3);
     assert!(!h.state().engine.transport.recording && !h.state().record_ready(), "no Record Ready with nothing to record on");
     let reason = h.state().ui.status.as_str();

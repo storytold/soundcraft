@@ -1,4 +1,5 @@
 use super::{Align2, Rect, Sense, SoundApp, Tokens, Ui, json, mono, pos2, vec2};
+use crate::keymap::tip;
 use soundcraft_model::Session;
 use soundcraft_time::{Samples, TimeFormat, format_length};
 
@@ -26,14 +27,17 @@ pub(super) fn transport_window(app: &mut SoundApp, ctx: &egui::Context) {
             let flags = app.engine.session().edit.flags.clone();
             let expanded = flags.contains("view.transport.expanded");
             bar("Transport controls").show(ui, |ui, _| {
-                for (icon, cmd) in [
-                    ("rtz", "transport.rtz"),
-                    ("rewind", "transport.rewind"),
-                    ("stop", "transport.stop"),
-                    ("play", "transport.play"),
-                    ("ffwd", "transport.fast_forward"),
-                    ("end", "transport.go_to_end"),
-                    ("record", "transport.record_ready"),
+                let mac = ui.ctx().os().is_mac();
+                // The names are the Edit toolbar's tooltips, so both transports read the same.
+                for (icon, cmd, name) in [
+                    ("rtz", "transport.rtz", "Return to Zero (Home)"),
+                    ("rewind", "transport.rewind", "Rewind"),
+                    ("stop", "transport.stop", "Stop (Space)"),
+                    ("play", "transport.play", "Play (Space)"),
+                    ("ffwd", "transport.fast_forward", "Fast Forward"),
+                    ("end", "transport.go_to_end", "Go to End (End)"),
+                    // Named by `record_tip`, as the toolbar's Record button.
+                    ("record", "transport.record_ready", ""),
                 ] {
                     let size = vec2(34.0, 26.0);
                     if cmd == "transport.play" {
@@ -42,13 +46,16 @@ pub(super) fn transport_window(app: &mut SoundApp, ctx: &egui::Context) {
                         continue;
                     }
                     let record = cmd == "transport.record_ready";
-                    let lit = record && crate::toolbar::record_lit(app, ui.ctx());
-                    let resp = crate::widgets::icon_button(ui, size, icon, lit, cmd);
-                    if record {
+                    let resp = if record {
+                        let name = crate::toolbar::record_tip(ui.ctx().os(), app.pass_waits_for_note());
+                        let resp = crate::widgets::icon_button(ui, size, icon, crate::toolbar::record_lit(app, ui.ctx()), &name);
                         // Its state for assistive technology holds while the button flashes.
                         let on = app.engine.transport.recording || app.record_ready();
-                        resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, on, cmd));
-                    }
+                        resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, on, &*name));
+                        resp
+                    } else {
+                        crate::widgets::icon_action(ui, size, icon, &tip(name, cmd, mac))
+                    };
                     if record && let Some(why) = app.record_hint() {
                         egui::Tooltip::for_widget(&resp).show(|ui| ui.label(why));
                     }
@@ -507,10 +514,12 @@ mod tests {
         );
         h.run_steps(4);
         let controls = h.get_by_role_and_label(Role::Toolbar, "Transport controls");
-        for name in ["transport.rtz", "transport.stop", "transport.record_ready"] {
+        for name in ["Return to Zero (Home)", "Stop (Space)"] {
             let name = crate::localization::text(name);
             assert!(controls.query_by_role_and_label(Role::Button, name).is_some(), "{name} is a button of the bar");
         }
+        // Record is named as the toolbar's Record button: it arms the transport (Record Ready).
+        assert!(controls.query_by_label_contains("Record Ready").is_some(), "Record is a button of the bar");
         // The last option is inside its bar, not cut off at the window's edge.
         let options = h.get_by_role_and_label(Role::Toolbar, "Transport options");
         assert!(options.rect().contains_rect(options.get_by_label("Pre/Post").rect()), "Pre/Post is cut off");
