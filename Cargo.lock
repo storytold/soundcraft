@@ -1465,6 +1465,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "craft-browse"
+version = "0.1.0"
+source = "git+https://github.com/storytold/craft-libs?rev=2583574b78016f3be7f54336f52cf62546833370#2583574b78016f3be7f54336f52cf62546833370"
+dependencies = [
+ "craft-docpath",
+ "craft-host",
+ "craft-i18n",
+ "craft-platform",
+ "craft-settings",
+ "craft-theme",
+ "serde",
+]
+
+[[package]]
 name = "craft-cfb"
 version = "0.1.0"
 source = "git+https://github.com/storytold/craft-libs?rev=2583574b78016f3be7f54336f52cf62546833370#2583574b78016f3be7f54336f52cf62546833370"
@@ -6855,6 +6869,7 @@ dependencies = [
  "craft-scraft-format",
  "craft-xml",
  "icu_normalizer",
+ "image",
  "log",
  "nix",
  "objc2-foundation 0.3.2",
@@ -6974,6 +6989,7 @@ dependencies = [
  "craft-audio",
  "craft-automation",
  "craft-behavior",
+ "craft-browse",
  "craft-control",
  "craft-fonts-build",
  "craft-host",
