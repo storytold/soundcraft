@@ -20,13 +20,19 @@ fn drag_right(h: &mut Harness<'_, SoundApp>, from: Pos2, distance: f32) {
 }
 
 fn rtp_window() -> (Harness<'static, SoundApp>, soundcraft_model::TrackId) {
+    rtp_window_at(50.0)
+}
+
+fn rtp_window_at(duration: f64) -> (Harness<'static, SoundApp>, soundcraft_model::TrackId) {
     let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
     app.engine.execute("track.new", &json!({"kind": "instrument", "name": "Synth"})).unwrap();
     let t = app.engine.session().tracks.last().unwrap().id;
-    app.engine.execute("event.midi_rtp", &json!({"track": t.0, "transpose": 7, "duration": 50.0})).unwrap();
+    app.engine.execute("event.midi_rtp", &json!({"track": t.0, "transpose": 7, "duration": duration})).unwrap();
     app.run("edit.select", json!({"tracks": [t.0], "exact": true})).unwrap();
     menus::invoke_menu(&mut app, "window.rtp", "Event > MIDI Real-Time Properties");
+    let before = app.engine.revision;
     let h = harness(app);
+    assert_eq!(h.state().engine.revision, before, "opening Real-Time Properties must not write a track");
     assert!(h.state().ui.show_rtp, "the window did not open");
     (h, t)
 }
@@ -127,4 +133,53 @@ fn editing_rtp_velocity_leaves_the_other_properties_alone() {
     h.key_press(egui::Key::Space);
     h.run_steps(2);
     assert!(h.state().is_playing(), "Space after dragging Velocity starts playback");
+}
+
+#[test]
+fn opening_rtp_with_an_out_of_range_duration_leaves_the_track_untouched() {
+    let (mut h, t) = rtp_window_at(800.);
+    let before = h.state().engine.revision;
+    h.run_steps(4);
+    assert_eq!(h.state().ops.rtp_duration, 800.);
+    assert_eq!(h.state().engine.session().edit.value(&format!("rtp.{}.duration", t.0), 0.0), 800.);
+    assert_eq!(h.state().engine.revision, before);
+}
+
+#[test]
+fn space_after_a_stationary_velocity_thumb_click_plays() {
+    let (mut h, _) = rtp_window();
+    let here = h.get_by_role_and_label(Role::Slider, "Velocity +").rect().center();
+    let before = h.state().engine.revision;
+    h.event(Event::PointerMoved(here));
+    h.run_steps(1);
+    press(&mut h, here, true);
+    press(&mut h, here, false);
+    assert_eq!(h.state().engine.revision, before);
+    h.key_press(egui::Key::Space);
+    h.run_steps(2);
+    assert!(h.state().is_playing());
+}
+
+#[test]
+fn scrolling_over_focused_velocity_controls_does_not_write_the_track() {
+    let (mut h, _) = rtp_window();
+    let before = h.state().engine.revision;
+    for role in [Role::Slider, Role::SpinButton] {
+        let control = h.get_by_role_and_label(role, "Velocity +");
+        let here = control.rect().center();
+        control.focus();
+        h.run_steps(3);
+        h.event(Event::PointerMoved(here));
+        h.run_steps(1);
+        h.event(Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line,
+            delta: vec2(0., 3.),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Wheel,
+            modifiers: Modifiers::NONE,
+        });
+        h.run_steps(3);
+        assert_eq!(h.state().ops.rtp_velocity, 0);
+        assert_eq!(h.state().engine.revision, before, "{role:?} wrote to the track while scrolling");
+    }
 }

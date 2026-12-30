@@ -1,12 +1,43 @@
 //! SoundCraft's compact numeric rows. A frame of layout must not quantize a
 //! stored value, even when the displayed precision or range is narrower.
 use super::EditorUi as _;
+use craft_behavior::{DragModifier, DragModifiers, NumberCodec};
 use craft_ui::{
     contract::{Bind, Props, Show, Sizing},
-    text::{NumberField, NumberFit},
+    runtime::env::{Env, WheelScope, with_env},
+    text::{NumberField, NumberFit, NumberValue},
 };
 use egui::{Response, Ui, Widget, emath::Numeric};
 use std::ops::RangeInclusive;
+
+// A cleared live edit proposes its starting value while its text is empty.
+// Keep it distinct from the same number entered deliberately.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Entry {
+    Initial(f64),
+    Number(f64),
+    Blank,
+}
+impl NumberValue for Entry {
+    fn number(&self) -> Option<f64> {
+        match *self {
+            Self::Number(n) | Self::Initial(n) => Some(n),
+            Self::Blank => None,
+        }
+    }
+    fn of_number(n: f64) -> Self {
+        Self::Number(n)
+    }
+    fn blank() -> Option<Self> {
+        Some(Self::Blank)
+    }
+    fn named(&self) -> Option<u32> {
+        None
+    }
+    fn from_name(_: u32) -> Option<Self> {
+        None
+    }
+}
 
 pub struct Number<'a, T> {
     value: &'a mut T,
@@ -33,16 +64,25 @@ impl<'a, T: Numeric> Number<'a, T> {
 }
 impl<T: Numeric> Widget for Number<'_, T> {
     fn ui(self, ui: &mut Ui) -> Response {
+        with_env(ui, |env| env.wheel = Some(WheelScope::Scroll), |ui| self.show_scoped(ui))
+    }
+}
+impl<T: Numeric> Number<'_, T> {
+    fn show_scoped(self, ui: &mut Ui) -> Response {
         let old = *self.value;
-        let mut shown = Some(old.to_f64());
+        let shown = Entry::Initial(old.to_f64());
         let digits = if T::INTEGRAL { 0 } else { 2 };
         // Match a bounded fractional track's hundredth-of-range increment,
         // within the field's display precision and ordinary unit step.
         // Whole numbers step by 1 on arrows and scrub at 1 per 4 points like egui's DragValue.
         let step = if T::INTEGRAL { 1.0 } else { ((self.bounds.end() - self.bounds.start()).abs() / 100.0).clamp(0.01, 1.0) };
         let scrub_step = if T::INTEGRAL { 0.25 } else { step };
-        let mut field = NumberField::new(self.label.to_owned(), Bind::bound(&mut shown))
+        let codec = NumberCodec::new(Env::of(ui).units().reader(None), digits).or_parse(|text| text.parse::<f64>().ok().filter(|x| x.is_finite()));
+        let mut field = NumberField::named(self.label.to_owned(), Bind::given(shown))
             .range(self.bounds)
+            .codec(codec)
+            .leading_plus_absolute(true)
+            .pointer_modifiers(DragModifiers::new(Some(DragModifier::Shift), None))
             .step(step)
             .scrub_step(scrub_step)
             .max_decimals(digits)
@@ -65,8 +105,17 @@ impl<T: Numeric> Widget for Number<'_, T> {
         if (edit.submitted || scrubbed) && craft_ui::runtime::focus::has(ui.ctx(), id) {
             ui.memory_mut(egui::Memory::stop_text_input);
         }
+        // Clearing a draft is reported as a provisional return to its initial
+        // value. Ignore that update, but honor an explicit Escape or a valid
+        // edit back to the same number, including a deletion at the start.
+        let cleared = matches!(edit.events.last(), Some(craft_behavior::EditEvent::Update { value: Entry::Initial(_), .. }));
+        let next = edit.events.landed().and_then(NumberValue::number);
         let mut response = edit.response;
-        if let Some(n) = shown
+        // Craft marks the whole gesture changed at commit. A live form must
+        // only write to the engine in a pass that changed its own value.
+        response.flags.remove(egui::response::Flags::CHANGED);
+        if !cleared
+            && let Some(n) = next
             && n.is_finite()
             && n != old.to_f64()
         {
@@ -94,32 +143,51 @@ fn slider_row<T: Numeric>(ui: &mut Ui, value: &mut T, range: RangeInclusive<T>, 
     let mut thumb = value.to_f64();
     let size = egui::vec2(ui.spacing().slider_width, ui.spacing().interact_size.y);
     ui.horizontal(|ui| {
-        let (id, rect) = ui.allocate_space(size);
-        let slider = craft_ui::value_drag::Slider::new(Bind::bound(&mut thumb), bounds);
-        let slider = if let Some(step) = nudge {
-            // A fixed grid would snap 100% to 101% on the 1–400% track and quantize pointer edits.
-            slider.stepper(move |from, direction, count| from + f64::from(direction) * count * step)
-        } else if T::INTEGRAL {
-            slider.step(1.0)
-        } else {
-            slider
-        };
-        let mut track = slider.track_press(craft_ui::value_drag::TrackPress::OnPress).label(label.to_owned()).id(id).show_at(ui, rect);
-        // A keyboard step keeps focus for the next arrow. A pointer edit does not.
-        let released = track.response.drag_stopped() || track.response.clicked() || track.events.ended().is_some();
-        if released && ui.input(|i| i.pointer.primary_released()) {
-            track.response.surrender_focus();
-        }
-        if track.events.landed().is_some() {
-            let next = T::from_f64(if T::INTEGRAL { thumb.round() } else { thumb });
-            if *value != next {
-                *value = next;
-                track.response.mark_changed();
-            }
-        }
-        let field = ui.add(Number::new(value).range(range).label(label));
-        ui.caption(label);
-        track.response.union(field)
+        with_env(
+            ui,
+            |env| env.wheel = Some(WheelScope::Scroll),
+            |ui| {
+                let slider = craft_ui::value_drag::Slider::new(Bind::bound(&mut thumb), bounds);
+                let slider = if let Some(step) = nudge {
+                    // A fixed grid would snap 100% to 101% on the 1–400% track and quantize pointer edits.
+                    slider.stepper(move |from, direction, count| from + f64::from(direction) * count * step)
+                } else if T::INTEGRAL {
+                    slider.step(1.0)
+                } else {
+                    slider
+                };
+                let (id, rect) = ui.allocate_space(size);
+                let mut track = slider
+                    .pointer_modifiers(DragModifiers::new(None, None))
+                    .track_press(craft_ui::value_drag::TrackPress::OnPress)
+                    .label(label.to_owned())
+                    .id(id)
+                    .show_at(ui, rect);
+                // A press on the thumb takes focus even if the pointer never moves.
+                // Remember the press so releasing it returns Space to playback.
+                // Keyboard nudges still keep focus for the next arrow.
+                let press = track.response.id.with("slider_press");
+                if track.response.is_pointer_button_down_on() && ui.input(|i| i.pointer.primary_pressed()) {
+                    ui.data_mut(|d| d.insert_temp(press, true));
+                }
+                if ui.input(|i| i.pointer.primary_released())
+                    && (ui.data_mut(|d| d.remove_temp::<bool>(press)).is_some() || track.response.clicked() || track.response.drag_stopped())
+                {
+                    track.response.surrender_focus();
+                }
+                track.response.flags.remove(egui::response::Flags::CHANGED);
+                if track.events.landed().is_some() {
+                    let next = T::from_f64(if T::INTEGRAL { thumb.round() } else { thumb });
+                    if *value != next {
+                        *value = next;
+                        track.response.mark_changed();
+                    }
+                }
+                let field = Number::new(value).range(range).label(label).show_scoped(ui);
+                ui.caption(label);
+                track.response.union(field)
+            },
+        )
     })
     .inner
 }
@@ -229,5 +297,137 @@ mod tests {
             glyph_bounds.top() >= clip.top() && glyph_bounds.bottom() <= clip.bottom(),
             "text {glyph_bounds:?} is not clipped vertically by {clip:?}"
         );
+    }
+}
+
+#[cfg(test)]
+mod numeric_input_tests {
+    use super::*;
+    use egui::{Event, Key, Modifiers, PointerButton, Pos2, accesskit::Role, vec2};
+    use egui_kittest::{Harness, kittest::Queryable as _};
+
+    fn field(initial: f64) -> Harness<'static, f64> {
+        Harness::builder().with_context_setup(crate::framework::install_headless).build_ui_state(
+            |ui, value: &mut f64| {
+                ui.add(Number::new(value).range(0.0..=400.0).label("Value"));
+            },
+            initial,
+        )
+    }
+    fn track() -> Harness<'static, f64> {
+        Harness::builder().with_context_setup(crate::framework::install_headless).build_ui_state(
+            |ui, value: &mut f64| {
+                slider(ui, value, 0.0..=100.0, "Value");
+            },
+            50.,
+        )
+    }
+    fn type_number(h: &mut Harness<'_, f64>, text: &str) {
+        h.get_by_role(Role::SpinButton).focus();
+        h.run_steps(3);
+        h.event(Event::Text(text.into()));
+        h.run_steps(2);
+    }
+    #[test]
+    fn signed_number_is_absolute() {
+        let mut h = field(90.);
+        type_number(&mut h, "+20");
+        h.key_press(Key::Enter);
+        h.run_steps(3);
+        assert_eq!(*h.state(), 20.);
+    }
+    #[test]
+    fn exponent_sets_tempo() {
+        let mut h = field(90.);
+        type_number(&mut h, "1.2e2");
+        h.key_press(Key::Enter);
+        h.run_steps(3);
+        assert_eq!(*h.state(), 120.);
+    }
+    #[test]
+    fn clearing_an_edit_keeps_the_last_valid_value() {
+        let mut h = field(4.);
+        type_number(&mut h, "8");
+        assert_eq!(*h.state(), 8.);
+        h.key_press(Key::Backspace);
+        h.run_steps(2);
+        assert_eq!(*h.state(), 8.);
+        h.key_press(Key::Enter);
+        h.run_steps(3);
+        assert_eq!(*h.state(), 8.);
+    }
+    fn wheel(h: &mut Harness<'_, f64>, role: Role) {
+        let control = h.get_by_role(role);
+        let center = control.rect().center();
+        control.focus();
+        h.run_steps(3);
+        h.event(Event::PointerMoved(center));
+        h.run_steps(1);
+        h.event(Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line,
+            delta: vec2(0., 3.),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Wheel,
+            modifiers: Modifiers::NONE,
+        });
+        h.run_steps(3);
+        assert_eq!(*h.state(), 50.);
+    }
+    #[test]
+    fn wheel_does_not_edit_a_focused_number() {
+        wheel(&mut field(50.), Role::SpinButton);
+    }
+    #[test]
+    fn wheel_does_not_edit_a_focused_slider() {
+        wheel(&mut track(), Role::Slider);
+    }
+    fn press(h: &mut Harness<'_, f64>, at: Pos2, pressed: bool, modifiers: Modifiers) {
+        h.event(Event::PointerMoved(at));
+        h.run_steps(1);
+        h.event(Event::ModifiersChanged(modifiers));
+        h.event(Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers });
+        h.run_steps(1);
+    }
+    #[test]
+    fn a_click_on_the_thumb_returns_space_to_playback() {
+        let mut h = track();
+        let p = h.get_by_role(Role::Slider).rect().center();
+        press(&mut h, p, true, Modifiers::NONE);
+        assert!(h.ctx.memory(|m| m.focused().is_some()));
+        press(&mut h, p, false, Modifiers::NONE);
+        h.run_steps(2);
+        assert!(h.ctx.memory(|m| m.focused().is_none()));
+        assert_eq!(*h.state(), 50.);
+    }
+    #[test]
+    fn shift_on_the_number_scrubs_one_tenth_as_far() {
+        let mut h = field(50.);
+        let at = h.get_by_role(Role::SpinButton).rect().center();
+        press(&mut h, at, true, Modifiers::SHIFT);
+        h.event(Event::PointerMoved(at + vec2(20., 0.)));
+        h.run_steps(1);
+        assert_eq!(*h.state(), 52.);
+    }
+    #[test]
+    fn clearing_then_typing_replaces_the_number() {
+        let mut h = field(4.);
+        type_number(&mut h, "8");
+        h.key_press(Key::Backspace);
+        h.run_steps(2);
+        h.event(Event::Text("9".into()));
+        h.run_steps(2);
+        h.key_press(Key::Enter);
+        h.run_steps(2);
+        assert_eq!(*h.state(), 9.);
+    }
+    #[test]
+    fn dropping_a_leading_digit_updates_the_number() {
+        let mut h = field(4.);
+        type_number(&mut h, "18");
+        h.key_press(Key::Home);
+        h.run_steps(2);
+        h.key_press(Key::Delete);
+        h.run_steps(2);
+        assert_eq!(*h.state(), 8.);
     }
 }
