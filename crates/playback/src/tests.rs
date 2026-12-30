@@ -844,13 +844,13 @@ fn a_channel_count_change_takes_the_new_stereo_peaks() {
 fn a_watched_insert_stays_watched_through_a_rate_change() {
     let (_, mut st, tx, track) = spike_session(0);
     let mut side = Side::new(48_000.0, channel().1);
-    let mut s = (*st.session).clone();
+    let mut s = (**st.session).clone();
     s.track_mut(track).unwrap().mixer.inserts[2] = Some(soundcraft_model::Insert::new("gain"));
     tx.send(Cmd::WatchInserts(track, 1 << 2)).unwrap();
     for rate in [48_000, 44_100] {
         s.sample_rate = soundcraft_time::SampleRate::new(rate).unwrap();
         publish(&mut side, &tx, s.clone());
-        tx.send(Cmd::Play { from: 0, end: None, looped: None }).unwrap();
+        tx.send(Cmd::Play { id: 0, from: 0, end: None, looped: None }).unwrap();
         st.fill(&mut [0.0; 1024], 2);
         assert!(st.mix.meters[&track].insert_levels[2].before[0] > 0.0, "at {rate}");
     }
