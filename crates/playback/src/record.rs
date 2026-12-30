@@ -548,6 +548,32 @@ fn input_buffer_now(device: &cpal::Device, config: cpal::StreamConfig, format: c
     stream.buffer_size().ok()
 }
 
+/// One input callback's samples (`data`, interleaved, in the device's sample type): cut into parts
+/// of the size of `scratch` (allocated with the stream, so nothing allocates here), converted to
+/// f32, fed to the monitor, and captured while armed. `first` is told the index of each part that
+/// is captured, to note the take's first sample.
+fn receive_input<T>(data: &[T], scratch: &mut [f32], frame: usize, mon: &InputRing, sh: &Shared, owed: &mut usize, mut first: impl FnMut(usize))
+where
+    T: cpal::SizedSample,
+    f32: cpal::FromSample<T>,
+{
+    use cpal::Sample;
+    for (index, part) in data.chunks(scratch.len().max(1)).enumerate() {
+        let Some(s) = scratch.get_mut(..part.len()) else { return };
+        for (o, x) in s.iter_mut().zip(part) {
+            *o = f32::from_sample(*x);
+        }
+        sh.listen(s, frame);
+        mon.push(s);
+        if sh.armed.load(Ordering::Acquire) {
+            first(index);
+            sh.take_in(s, frame, owed);
+        } else {
+            *owed = 0;
+        }
+    }
+}
+
 /// The input stream: device samples are converted to f32 in a scratch buffer allocated here (so
 /// the callback never allocates), then feed the monitor ring and, while armed, the capture.
 fn build_input<T>(
@@ -560,7 +586,6 @@ where
     T: cpal::SizedSample,
     f32: cpal::FromSample<T>,
 {
-    use cpal::Sample;
     use cpal::traits::DeviceTrait;
     let (sh, errors) = (Arc::clone(shared), Arc::clone(shared));
     let mon = Arc::clone(monitor);
@@ -594,27 +619,16 @@ where
                 // The whole delivery, before it is cut to the scratch buffer: the monitor plans
                 // its reserve by what the device delivers at once.
                 mon.delivery(data.len() / channels);
-                for (index, part) in data.chunks(chunk).enumerate() {
-                    let Some(s) = scratch.get_mut(..part.len()) else { return };
-                    for (o, x) in s.iter_mut().zip(part) {
-                        *o = f32::from_sample(*x);
+                receive_input(data, &mut scratch, frame, &mon, &sh, &mut owed, |index| {
+                    // The take's first sample: this part's first frame, captured the reported
+                    // input latency before the callback, and so on the stream clock.
+                    let latency = sh.capture_latency();
+                    let into = (index * chunk / frame) as f64 / rate;
+                    let back = latency.unwrap_or_default().as_secs_f64();
+                    if let Some(at) = crate::latency::shift(called, into - back) {
+                        sh.latch_first_capture(at, captured.map(|c| c + into), latency);
                     }
-                    sh.listen(s, frame);
-                    mon.push(s);
-                    if sh.armed.load(Ordering::Acquire) {
-                        // The take's first sample: this part's first frame, captured the reported
-                        // input latency before the callback, and so on the stream clock.
-                        let latency = sh.capture_latency();
-                        let into = (index * chunk / frame) as f64 / rate;
-                        let back = latency.unwrap_or_default().as_secs_f64();
-                        if let Some(at) = crate::latency::shift(called, into - back) {
-                            sh.latch_first_capture(at, captured.map(|c| c + into), latency);
-                        }
-                        sh.take_in(s, frame, &mut owed);
-                    } else {
-                        owed = 0;
-                    }
-                }
+                });
             });
         },
         move |e: cpal::Error| {
@@ -686,7 +700,8 @@ fn start_capture<S, E: std::fmt::Display>(
         result => result,
     };
     // CPAL 0.18 may remove the output buffers before a duplex build fails. Retrying here
-    // could succeed with capture only. Let the player restore output before another attempt.
+    // could succeed with capture only. Let the player restore output; the input is tried again
+    // on Reconnect audio device.
     stream
         .and_then(|stream| {
             play(&stream)?;
@@ -1853,6 +1868,26 @@ mod tests {
         let c = pick_input_config(&configs, 48_000).unwrap();
         assert_eq!((c.sample_rate(), c.channels(), c.sample_format()), (48_000, 8, cpal::SampleFormat::F32), "more channels win in the same format");
         assert!(pick_input_config(&configs, 192_001).is_none(), "an unsupported rate falls back to the device default");
+    }
+
+    /// An interface that sends packed 24-bit samples (the TASCAM Model 12 under ASIO): the
+    /// callback hears them at full scale on the monitor and in the take, across more samples than
+    /// its scratch buffer holds.
+    #[test]
+    fn packed_24_bit_input_reaches_the_monitor_and_the_take_at_full_scale() {
+        let i24 = |v: i32| cpal::I24::new(v).unwrap();
+        let data = [i24(-8_388_608), i24(4_194_304), i24(8_388_607), i24(0), i24(-4_194_304)];
+        let expected = [-1.0, 0.5, 8_388_607.0 / 8_388_608.0, 0.0, -0.5];
+        let shared = Shared::new(CaptureRing::new(16), 1, 48_000);
+        shared.armed.store(true, Ordering::Release);
+        let monitor = InputRing::new(1, 48_000);
+        let (mut scratch, mut owed, mut take) = (vec![0.0; 2], 0, Vec::new());
+        receive_input(&data, &mut scratch, 1, &monitor, &shared, &mut owed, |_| {});
+        shared.ring.pop_all(&mut take);
+        assert_eq!(take, expected);
+        let heard: Vec<f32> = (0..expected.len()).map(|at| monitor.sample(at)).collect();
+        assert_eq!(heard, expected);
+        assert_eq!(monitor.take_peaks(), [1.0]);
     }
 
     #[test]
