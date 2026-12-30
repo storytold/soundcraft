@@ -5,7 +5,7 @@
 use craft_audio::AudioBuffer;
 use serde_json::json;
 use soundcraft_engine::Engine;
-use soundcraft_model::{AutoParam, ChannelFormat, Clip, SourceAudio, SourceId, TrackKind};
+use soundcraft_model::{AutoParam, ChannelFormat, Clip, Insert, SourceAudio, SourceId, TrackKind};
 use soundcraft_time::Range;
 use std::path::Path;
 use std::sync::Arc;
@@ -69,6 +69,42 @@ fn clap_insert_renders_through_the_mix() {
     assert!(e.session().track(t).and_then(|tr| tr.mixer.inserts[0].as_ref()).is_some_and(|ins| !ins.params.contains_key("Gain")));
     let unity = soundcraft_mix::render_range(e.session(), Range::new(0, 4800), 512)[0][2000];
     assert!((unity - dry).abs() < 1e-4, "dry {dry} unity {unity}");
+}
+
+/// The plugin gets the values inside the block at their own samples, so its sound doesn't depend on
+/// the block size, and a jump in the lane is heard where it is drawn.
+#[test]
+fn a_clap_plugin_follows_its_lane_inside_the_block() {
+    install_fixture();
+    let mut e = Engine::default();
+    let s = e.session_mut();
+    let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+    s.pool.insert(SourceId(77), Arc::new(SourceAudio::new(AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.25; 4800]] })));
+    let id = s.new_clip_id();
+    s.track_mut(t).unwrap().playlist_mut().unwrap().clips.push(Clip::audio(id, "dc", SourceId(77), 0, 0, 4800));
+    e.execute("mix.insert", &json!({"track": t.0, "plugin": "clap:org.soundcraft.test.gain"})).unwrap();
+    for (at, value) in [(500, 0.5), (2_500, 1.5), (3_333, 1.5), (3_334, 0.5)] {
+        e.execute("automation.set_point", &json!({"track": t.0, "param": "plugin:a:7", "at": at, "value": value})).unwrap();
+    }
+    let render = |block| soundcraft_mix::render_range(e.session(), Range::new(0, 4800), block).swap_remove(0);
+    let whole = render(1024);
+    assert!(whole[600..2_500].windows(65).step_by(64).all(|w| w[64] > w[0]), "it rises all along the ramp");
+    // The fixture reports three samples of latency but doesn't delay its sound, so it comes out early.
+    assert!(whole[3_330] > 2.0 * whole[3_331], "{} then {}", whole[3_330], whole[3_331]);
+    for block in [64, 333] {
+        assert!(render(block).iter().zip(&whole).all(|(a, b)| (a - b).abs() < 1e-6), "block {block}");
+    }
+    // Behind a plugin that makes the sound late, the values go to the same sound.
+    let tr = e.session_mut().track_mut(t).unwrap();
+    let mut delay = Insert::new("compressor");
+    delay.params.extend([("ratio".into(), 1.0), ("lookahead".into(), 100.0 / 48.0)]);
+    tr.mixer.inserts.swap(0, 1);
+    tr.mixer.inserts[0] = Some(delay);
+    tr.automation[0].param = AutoParam::Plugin { slot: 1, param: "7".into() };
+    for block in [64, 1024] {
+        let late = soundcraft_mix::render_range(e.session(), Range::new(0, 4800), block).swap_remove(0);
+        assert!(late.iter().zip(&whole).take(4_700).all(|(a, b)| (a - b).abs() < 1e-4), "late, block {block}");
+    }
 }
 
 #[test]
@@ -205,10 +241,10 @@ fn clips_moved_to_another_track_bring_no_automation_of_a_parameter_the_plugin_th
     }
 }
 
-/// What the other track can't take stays on the old one, unless later clips close up over its time.
+/// A refused parameter stays on the old track. Clips that close up keep the level of both parameters.
 #[test]
 fn a_clip_shuffled_to_another_track_leaves_behind_what_the_plugin_there_does_not_automate() {
-    for (closes, left) in [(false, Some(1)), (true, Some(0))] {
+    for closes in [false, true] {
         let (mut e, [from, to], clip) = a_clip_with_plugin_automation_beside_the_fixture();
         if closes {
             let s = e.session_mut();
@@ -219,7 +255,12 @@ fn a_clip_shuffled_to_another_track_leaves_behind_what_the_plugin_there_does_not
         let r = e.execute("edit.move_clips", &json!({"clips": [clip.0], "track": to.0, "by": 0})).unwrap();
         assert_eq!((&r["moved"], &r["skipped_lanes"]), (&json!(1), &json!(1)), "closes up: {closes}");
         assert_eq!(mode_and_gain_points(&e, to, 0), [None, Some(1)], "closes up: {closes}");
-        assert_eq!(mode_and_gain_points(&e, from, 0), [left, Some(0)], "closes up: {closes}");
+        assert_eq!(mode_and_gain_points(&e, from, 0), [Some(1), Some(usize::from(closes))], "closes up: {closes}");
+        let source = e.session().track(from).unwrap();
+        for (id, at) in [("3", if closes { Some(0) } else { Some(500) }), ("7", closes.then_some(0))] {
+            let lane = source.lane(&AutoParam::Plugin { slot: 0, param: id.into() }).unwrap();
+            assert_eq!(lane.points.first().map(|p| (p.at, p.value)), at.map(|at| (at, 1.0)), "parameter {id}, closes up: {closes}");
+        }
     }
 }
 
@@ -276,7 +317,7 @@ fn a_clip_shuffled_along_its_track_keeps_automation_of_a_parameter_the_plugin_th
     let track = e.session().track(track).unwrap();
     for id in ["3", "7"] {
         let points = &track.lane(&AutoParam::Plugin { slot: 0, param: id.into() }).unwrap().points;
-        assert_eq!(points.iter().map(|p| p.at).collect::<Vec<_>>(), [1500], "parameter {id}");
+        assert_eq!(points.iter().map(|p| (p.at, p.value)).collect::<Vec<_>>(), [(0, 1.0), (1500, 1.0)], "parameter {id}");
     }
 }
 
