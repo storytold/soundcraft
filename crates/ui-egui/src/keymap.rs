@@ -678,7 +678,7 @@ fn command_current(app: &mut crate::SoundApp, p: &serde_json::Value) -> Result<s
         if let Some(id) = id {
             known(id).ok_or_else(|| format!("no command `{id}`"))?;
         }
-        let replaced = change(app, |r, _| r.reset(id));
+        let replaced = change(app, |r, _| Ok(r.reset(id)))?;
         let Some(id) = id else { return Ok(json!({"reset": "all"})) };
         return Ok(state(&app.ui.shortcuts, id, replaced, mac));
     }

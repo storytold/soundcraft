@@ -40,19 +40,26 @@ fn open(app: &mut SoundApp, mac: bool) {
 
 /// Makes a change to the shortcuts or the sets that a command asked for. While the dialog is open the change is made in what Cancel
 /// goes back to as well, so that Cancel undoes only what the person did there, and the dialog opens again with it at
-/// once: no answer to it is from before the change.
-pub(crate) fn change<T>(app: &mut SoundApp, change: impl Fn(&mut keymap::Rebinds, &mut keymap::Sets) -> T) -> T {
+/// once: no answer to it is from before the change. A change that cannot be made in both, such as one of a set the person
+/// just made there, is refused: Cancel would lose it. A change that is refused changes nothing.
+pub(crate) fn change<T>(app: &mut SoundApp, change: impl Fn(&mut keymap::Rebinds, &mut keymap::Sets) -> Result<T, String>) -> Result<T, String> {
     finish(app);
     let was = keymap::Before::of(&app.ui);
-    let answer = change(&mut app.ui.shortcuts, &mut app.ui.shortcut_sets);
-    keymap::sync(&app.ui.shortcuts);
+    let mut new = was.clone();
+    let answer = change(&mut new.shortcuts, &mut new.sets)?;
     if let Some(before) = &mut app.ui.shortcut_edit {
-        change(&mut before.shortcuts, &mut before.sets);
-        if keymap::Before::of(&app.ui) != was {
-            open(app, keymap::on_mac(app));
-        }
+        let mut changed = before.clone();
+        change(&mut changed.shortcuts, &mut changed.sets)
+            .map_err(|e| format!("the changes in the open Keyboard Shortcuts dialog come first: press OK or Cancel there ({e})"))?;
+        *before = changed;
     }
-    answer
+    let reopen = app.ui.shortcut_edit.is_some() && new != was;
+    (app.ui.shortcuts, app.ui.shortcut_sets) = (new.shortcuts, new.sets);
+    keymap::sync(&app.ui.shortcuts);
+    if reopen {
+        open(app, keymap::on_mac(app));
+    }
+    Ok(answer)
 }
 
 /// What `ui.set` patches of the shortcuts and the sets.
@@ -89,13 +96,15 @@ pub(crate) fn put_state(app: &mut SoundApp, mut state: UiState, patch: &Value) {
     app.ui.shortcut_edit = before;
     let (shortcuts, sets) = patched(patch);
     if shortcuts || sets {
-        change(app, |now, kept| {
+        // They were checked before, so nothing is refused here.
+        let _ = change(app, |now, kept| {
             if shortcuts {
                 now.clone_from(&new.shortcuts);
             }
             if sets {
                 kept.clone_from(&new.sets);
             }
+            Ok(())
         });
     }
 }

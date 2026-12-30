@@ -91,10 +91,15 @@ impl Sets {
     pub(crate) fn follow(&mut self, profiles: &Profiles, now: &Rebinds, mac: bool) {
         let was = self.profiles(mac);
         let old = std::mem::take(&mut self.sets);
-        // A copy or a renamed set is the one it was made of, with the keys only another system has.
+        // A copy or a renamed set is the one it was made of, with the keys only another system has. Several can look the same
+        // here: a renamed one is the one whose name is gone, and a new one is made of the shortcuts in force.
         let copied = |overrides: &Overrides| {
-            let from = was.sets().iter().find(|(_, o)| *o == overrides).and_then(|(name, _)| old.get(name));
-            from.or_else(|| (now.overrides(mac) == *overrides).then_some(now)).cloned()
+            let same = |gone: bool| {
+                let mut sets = was.sets().iter().filter(|(name, o)| *o == overrides && (!gone || !profiles.sets().contains_key(*name)));
+                sets.next().and_then(|(name, _)| old.get(name))
+            };
+            let from = same(true).or_else(|| (now.overrides(mac) == *overrides).then_some(now));
+            from.or_else(|| same(false)).cloned()
         };
         for (name, overrides) in profiles.sets() {
             let set = match old.get(name) {
@@ -273,23 +278,24 @@ pub fn command(app: &mut SoundApp, p: &Value) -> Result<Value, String> {
 }
 
 /// Makes a change that a command asked for, which Cancel in an open dialog does not undo.
-fn change<T>(app: &mut SoundApp, change: impl Fn(&mut Rebinds, &mut Sets) -> T) -> T {
+fn change<T>(app: &mut SoundApp, change: impl Fn(&mut Rebinds, &mut Sets) -> Result<T, String>) -> Result<T, String> {
     crate::panels::keyboard_shortcuts::change(app, change)
 }
 
 fn use_set(app: &mut SoundApp, name: &str, mac: bool) -> Result<(), String> {
-    let mut set = app.ui.shortcut_sets.get(name).ok_or_else(|| no_set(name))?;
-    set.check(mac).map_err(|e| format!("the set `{name}` cannot be used: {e}"))?;
     change(app, |now, sets| {
-        now.clone_from(&set);
-        sets.edit(now, mac, |profiles, builtins| profiles.select(name, builtins))
+        let mut set = sets.get(name).ok_or_else(|| no_set(name))?;
+        set.check(mac).map_err(|e| format!("the set `{name}` cannot be used: {e}"))?;
+        sets.edit(now, mac, |profiles, builtins| profiles.select(name, builtins))?;
+        *now = set;
+        Ok(())
     })
 }
 
 /// Deletes a set. When it was the one in use, SoundCraft's own shortcuts are in force after that, as in the dialog.
 fn delete(app: &mut SoundApp, name: &str, mac: bool) -> Result<(), String> {
-    let in_use = app.ui.shortcut_sets.active_name() == name;
     change(app, |now, sets| {
+        let in_use = sets.active_name() == name;
         sets.edit(now, mac, |profiles, builtins| profiles.delete(name, builtins))?;
         if in_use {
             *now = Rebinds::default();
@@ -315,7 +321,7 @@ fn import(app: &mut SoundApp, path: &str, mac: bool) -> Result<Vec<String>, Stri
     change(app, |now, sets| {
         let name = sets.edit(now, mac, |profiles, builtins| profiles.import(&file, builtins))?;
         *now = sets.get(&name).unwrap_or_default();
-        Ok::<_, String>(())
+        Ok(())
     })?;
     Ok(left_out)
 }
@@ -342,6 +348,16 @@ mod tests {
             sets.follow(&profiles, &Rebinds::default(), mac);
             assert_eq!(sets, Sets { active: "Sound".into(), sets: [("Sound".into(), film), (" odd ".into(), odd)].into() });
         }
+    }
+
+    /// Sets that differ only in keys another system has look the same here. The renamed one keeps its own.
+    #[test]
+    fn a_renamed_set_is_not_taken_for_another_that_looks_the_same() {
+        let own = |key: &str| set(json!({"session.save_as": [key]}));
+        let mut sets = Sets { active: "Beta".into(), sets: [("Alpha".into(), own("Ctrl+F8")), ("Beta".into(), own("Ctrl+F7"))].into() };
+        assert_eq!(sets.sets["Alpha"].overrides(false), sets.sets["Beta"].overrides(false));
+        sets.edit(&own("Ctrl+F8"), false, |profiles, builtins| profiles.rename("Beta", "Gamma", builtins)).unwrap();
+        assert_eq!(sets, Sets { active: "Gamma".into(), sets: [("Alpha".into(), own("Ctrl+F8")), ("Gamma".into(), own("Ctrl+F7"))].into() });
     }
 
     /// Cmd+, is Preferences on a Mac and another command elsewhere. A set that gives it away takes it from the command that

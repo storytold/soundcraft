@@ -134,6 +134,16 @@ fn a_call_that_cannot_be_done_changes_nothing() {
     }
 }
 
+/// Saved preferences can have a set under a name the dialog would not take. It cannot be used, and nothing changes.
+#[test]
+fn a_saved_set_with_a_name_that_is_not_taken_changes_nothing_when_picked() {
+    let mut app = with_film();
+    app.ui.shortcut_sets = serde_json::from_value(json!({"active": "", "sets": {" odd ": {"session.save": ["F7"]}}})).unwrap();
+    let before = (app.ui.shortcuts.clone(), app.ui.shortcut_sets.clone());
+    assert!(app.run("ui.shortcut_set", json!({"set": " odd "})).is_err());
+    assert_eq!((app.ui.shortcuts.clone(), app.ui.shortcut_sets.clone()), before);
+}
+
 /// The sets are saved with the preferences, and `ui.set` takes them by the rules of `ui.shortcut`.
 #[test]
 fn the_sets_are_part_of_the_saved_ui_state() {
@@ -244,6 +254,51 @@ fn a_set_stored_by_a_command_stays_after_cancel() {
     assert_eq!(shortcut(h.state(), "window.shortcuts"), None, "the person's change is undone");
     let film = &h.state().ui.shortcut_sets.sets["Film"];
     assert_eq!(film.shortcut_of("window.shortcuts").as_deref(), Some("Cmd+Alt+K"), "and is in the set the command stored");
+}
+
+/// The set a command deletes is the one in use in the dialog, but not in what Cancel goes back to.
+#[test]
+fn deleting_a_set_picked_in_the_dialog_leaves_the_one_cancel_goes_back_to() {
+    let mut app = with_film();
+    give(&mut app, "session.save", "F8");
+    set(&mut app, json!({"set": "Music", "store": true}));
+    set(&mut app, json!({"set": "Film"}));
+    let mut h = dialog(app, "window.shortcuts");
+    pick(&mut h, "Music");
+    assert_eq!(shortcut(h.state(), "session.save").as_deref(), Some("F8"));
+    set(h.state_mut(), json!({"delete": true}));
+    assert_eq!(shortcut(h.state(), "session.save"), shortcut(&demo(), "session.save"), "the set in use is gone");
+    h.run_steps(3);
+    click(&mut h, "Cancel");
+    let sets = &h.state().ui.shortcut_sets;
+    assert_eq!((sets.active_name(), sets.names()), ("Film", vec!["SoundCraft", "Film"]));
+    assert_eq!(shortcut(h.state(), "session.save").as_deref(), Some("F9"));
+}
+
+/// Cancel would lose what a command did to a set that only the dialog's changes have, so the command is refused until the
+/// person answered the dialog.
+#[test]
+fn a_set_renamed_in_the_dialog_is_not_a_commands_to_change_until_ok() {
+    let mut h = dialog(with_film(), "window.shortcuts");
+    pick(&mut h, "Film");
+    click(&mut h, "Rename…");
+    h.get_by_role_and_label(Role::TextInput, "Name:").click();
+    h.run_steps(2);
+    press(&mut h, Modifiers::COMMAND, Key::A);
+    h.event(Event::Text("Sound".into()));
+    h.run_steps(2);
+    click(&mut h, "Rename");
+    let renamed = h.state().ui.shortcut_sets.clone();
+    assert_eq!(renamed.names(), ["SoundCraft", "Sound"]);
+    for call in [json!({"set": "Sound", "rename": "Music"}), json!({"set": "Sound"}), json!({"set": "Sound", "delete": true})] {
+        let refused = h.state_mut().run("ui.shortcut_set", call.clone()).unwrap_err().to_string();
+        assert!(refused.contains("press OK or Cancel there"), "{call}: {refused}");
+        assert_eq!(h.state().ui.shortcut_sets, renamed, "{call}");
+        assert_eq!(shortcut(h.state(), "session.save").as_deref(), Some("F9"), "{call}");
+    }
+    h.run_steps(3);
+    click(&mut h, "OK");
+    assert_eq!(set(h.state_mut(), json!({"set": "Sound", "rename": "Music"}))["sets"], json!(["SoundCraft", "Music"]));
 }
 
 /// The person's next press of a key runs a command with their own rights, so which set is in force is theirs to say.
