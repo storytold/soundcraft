@@ -657,7 +657,7 @@ mod tests {
     fn opening_a_session_gives_up_a_pass_waiting_to_be_armed() {
         let saved = Saved::new("waiting-pass");
         let mut app = SoundApp::new(Engine::default(), None, crate::Services::default());
-        app.record_arming = Some(crate::WaitingPass { takes: Vec::new(), asked: None, from_stop: true });
+        app.record_arming = Some(crate::WaitingPass { takes: Vec::new(), asked: None, from_stop: true, inputs: app.armed_audio_inputs() });
         let _ = run(&mut app, "session.open", json!({"path": saved.song()}));
         assert!(app.record_arming.is_none(), "the waiting pass is given up");
         app.handle_transport(0.0);

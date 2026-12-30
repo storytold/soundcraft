@@ -5970,7 +5970,7 @@ fn undo_of_a_stopped_group_move_gives_the_members_back_to_their_curves() {
 fn stop_record_or_a_new_document_give_up_a_pass_waiting_to_be_armed_before_it_is_retried() {
     for command in ["transport.stop", "transport.record", "session.new", "transport.cancel_take", "transport.rtz"] {
         let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
-        app.record_arming = Some(crate::WaitingPass { takes: Vec::new(), asked: None, from_stop: true });
+        app.record_arming = Some(crate::WaitingPass { takes: Vec::new(), asked: None, from_stop: true, inputs: app.armed_audio_inputs() });
         app.ui.status.clear();
         app.run(command, json!({})).unwrap();
         app.handle_transport(0.25);

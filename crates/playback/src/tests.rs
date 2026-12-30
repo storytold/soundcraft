@@ -5454,6 +5454,27 @@ fn a_session_at_another_sample_rate_is_rendered_at_that_rate_from_the_callback_t
     assert_eq!(st.shared.position.load(Ordering::Relaxed), 2048, "1024 device frames");
 }
 
+/// A callback larger than one block renders several: the playhead the UI reads is the one from
+/// before the callback until it is over, not one from between its blocks.
+#[test]
+fn the_playhead_the_ui_reads_does_not_change_between_the_blocks_of_one_callback() {
+    let (mut st, tx, ..) = keyboard_session();
+    tx.send(Cmd::Play { from: 100_000, end: None, looped: None }).unwrap();
+    let mut out = vec![0.0f32; 2 * 2 * BLOCK];
+    st.fill(&mut out, 2);
+    let start = st.shared.position.load(Ordering::Relaxed);
+    assert!(start > 100_000, "the callback played");
+    let (shared, seen) = (Arc::clone(&st.shared), Arc::new(Mutex::new(Vec::new())));
+    let log = Arc::clone(&seen);
+    st.each_block = Some(Box::new(move || log.lock().unwrap().push(shared.position.load(Ordering::Relaxed))));
+    st.fill(&mut out, 2);
+    st.each_block = None;
+    let seen = seen.lock().unwrap();
+    assert!(seen.len() >= 2, "the callback rendered several blocks: {seen:?}");
+    assert!(seen.iter().all(|&p| p == start), "the playhead stood still during the callback: {seen:?} from {start}");
+    assert!(st.shared.position.load(Ordering::Relaxed) > start, "and it moved when the callback was over");
+}
+
 #[test]
 fn a_speed_change_during_a_callback_does_not_split_what_it_renders_at_from_what_it_keeps() {
     let (mut st, tx, feed, ..) = keyboard_session();

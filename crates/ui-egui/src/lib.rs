@@ -673,6 +673,9 @@ struct WaitingPass {
     /// The transport was stopped at the Record press: the pass starts the transport from its
     /// pre-roll into its punch range (or loop), also when Play was pressed while it waited.
     from_stop: bool,
+    /// The record-enabled audio tracks, with their inputs and widths, the takes were planned from:
+    /// a change while the pass waits plans it again (`SoundApp::poll_arming`).
+    inputs: Vec<(soundcraft_model::TrackId, soundcraft_model::Route, usize)>,
 }
 
 /// What a test puts in place of making the audio input ready for a record pass.
