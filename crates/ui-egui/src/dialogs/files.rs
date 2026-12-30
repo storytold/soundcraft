@@ -1,7 +1,9 @@
 use super::{Dialog, SoundApp, Value, json};
 
 /// When `id` would close a session with unsaved changes, ask first; true when the question is
-/// open instead. During a pass there is nothing to ask: `id` is refused, and the take goes on.
+/// open instead. During a pass there is nothing to ask: `id` is refused, and the take goes on. A
+/// plugin editor change the session hasn't taken yet counts as a change (`SoundApp::has_unsaved_changes`):
+/// Save reads its state, and closing without the question would drop it with the autosave.
 pub fn ask_to_save(app: &mut SoundApp, id: &str, params: &Value) -> bool {
     ask_before_replacing(app, id, params, false)
 }
@@ -23,7 +25,7 @@ pub(crate) fn ask_before_replacing(app: &mut SoundApp, id: &str, params: &Value,
         return false;
     }
     app.settle_take_tail();
-    if !unread && !app.engine.is_dirty() {
+    if !unread && !app.has_unsaved_changes() {
         return false;
     }
     app.dialogs.set(Dialog::SaveChanges { then: (id.into(), params.clone()) });
@@ -73,21 +75,23 @@ pub fn unicode(path: &std::path::Path) -> Result<&str, NotUnicode> {
 /// window (#597, #2252). While a session is being opened, the file waits for it. A name that is not
 /// valid Unicode goes on the status line.
 /// While a notice about a plugin that crashed is up, the file waits until it is closed, and then for a session being opened.
-pub fn open_path(app: &mut SoundApp, path: &std::path::Path) {
+/// False when the file could not be opened or imported (the failure is logged); true when it was,
+/// when the question to save first is open instead, when it waits, or when an audio file was queued to import.
+pub fn open_path(app: &mut SoundApp, path: &std::path::Path) -> bool {
     // First: a session that opens drops the files that wait for the notice.
     if app.opening.hold(path) {
-        return;
+        return true;
     }
     if !app.plugin_crash_notices.is_empty() {
         app.open_after_crash_notice.push((path.to_path_buf(), soundcraft_engine::file_access::current()));
-        return;
+        return true;
     }
     let p = match unicode(path) {
         Ok(p) => p,
         Err(e) => {
             log::warn!("{e}");
             app.ui.say(crate::localization::error_text(&e.to_string()));
-            return;
+            return false;
         }
     };
     let lower = p.to_ascii_lowercase();
@@ -106,9 +110,15 @@ pub fn open_path(app: &mut SoundApp, path: &std::path::Path) {
         crate::import::start(app, json!({"path": p, "at": at}));
         Ok(Value::Null)
     };
-    if let Err(e) = r {
+    if let Err(e) = &r {
         log::warn!("{p}: {e}");
     }
+    r.is_ok()
+}
+
+/// Whether `open_path` opens `path` as a session (by its extension), rather than importing it.
+pub fn opens_session(path: &std::path::Path) -> bool {
+    path.to_str().is_some_and(|p| p.to_ascii_lowercase().ends_with(".scraft"))
 }
 
 /// What `SaveChanges` carries on with to open the session the browser read.

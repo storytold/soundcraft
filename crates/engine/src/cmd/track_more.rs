@@ -274,13 +274,15 @@ fn extract_midi(e: &mut Engine, p: &Value) -> Result<Value> {
         }
         let midi: Vec<Clip> = src.clips().iter().filter(|c| matches!(c.content, ClipContent::Midi { .. })).cloned().collect();
         let nt = s.add_track(TrackKind::Midi, ChannelFormat::Mono, Some(&format!("{} MIDI", src.name)));
+        let key_names = super::key_names::key_names_of_copy(&s.edit, *t, nt);
+        s.edit.flags.extend(key_names);
         if let (Some(i), Some(ni)) = (s.track_index(*t), s.track_index(nt)) {
             let tr = s.tracks.remove(ni);
             s.tracks.insert((i + 1).min(s.tracks.len()), tr);
         }
         let mut clips = Vec::new();
         for mut c in midi {
-            c.id = s.new_clip_id();
+            c.id = crate::clip_effects::id_for_copy(s, c.id);
             clips.push(c);
         }
         let n = clips.len();
@@ -390,7 +392,8 @@ fn push_new(names: &mut Vec<String>, name: &str) {
 fn load_preset(e: &mut Engine, p: &Value) -> Result<Value> {
     let id = "track.load_preset";
     let path = str_param(p, "path").ok_or_else(|| bad(id, "`path` required"))?.to_string();
-    let tracks = tracks_required(e, id, p)?;
+    // A basic folder has no audio path: a preset's sends, inserts and levels would do nothing there.
+    let tracks = super::mix::audible_tracks(e, id, p)?;
     let text = crate::io::read_text(&path)?;
     let v: Value = serde_json::from_str(&text).map_err(|err| EngineError::Io(format!("{path}: {err}")))?;
     if v.get("format").and_then(Value::as_str) != Some(PRESET_FORMAT) {
@@ -687,9 +690,13 @@ fn read_file_fingerprint(e: &Engine, id: soundcraft_model::SourceId) -> Option<(
     }
     let audio = soundcraft_mix::whole(audio).ok()?;
     let played = &audio.buffer.channels;
-    // Converted to the session's rate the way loading it was (`io::at_rate`, `io::add_source`).
+    // Converted to the session's rate the way loading it was: `io::at_rate` at any quality (the
+    // setting may have changed since), or for an IR Reverb's impulse response `io::response_at_rate`.
     let still = if buf.sample_rate != at && buf.sample_rate > 0 {
-        same_samples(&soundcraft_dsp::offline::resample(&buf.channels, buf.sample_rate, at), played)
+        crate::SrcQuality::ALL
+            .into_iter()
+            .any(|q| same_samples(&soundcraft_dsp::offline::resample_with(&buf.channels, buf.sample_rate, at, q), played))
+            || same_samples(&soundcraft_dsp::offline::resample_response(&buf.channels, buf.sample_rate, at), played)
     } else {
         same_samples(&buf.channels, played)
     };
@@ -810,6 +817,8 @@ fn write_rtp(e: &mut Engine, p: &Value) -> Result<Value> {
     let tracks = tracks_required(e, "track.write_midi_rtp", p)?;
     let s = e.session_mut();
     let mut notes = 0;
+    // The clips as they were and as they are written, for what Step Swing remembers of their notes.
+    let mut written = Vec::new();
     for t in &tracks {
         let r = rtp_of(s, *t);
         let Some(tr) = s.track_mut(*t) else { continue };
@@ -817,6 +826,7 @@ fn write_rtp(e: &mut Engine, p: &Value) -> Result<Value> {
         // The settings are the track's: they go away for all its playlists, so all get them written.
         for c in tr.playlists.iter_mut().flat_map(|pl| &mut pl.clips) {
             let ClipContent::Midi { sequence } = &mut c.content else { continue };
+            let was = (sequence.notes.clone(), sequence.ctrls.clone());
             for n in &mut sequence.notes {
                 n.velocity = (i64::from(n.velocity) + r.velocity).clamp(1, 127) as u8;
                 n.pitch = transposed(n.pitch);
@@ -834,10 +844,14 @@ fn write_rtp(e: &mut Engine, p: &Value) -> Result<Value> {
                     c.tick = c.tick.saturating_add(r.delay_ticks).max(0);
                 }
             }
+            written.push((c.id, was, (sequence.notes.clone(), sequence.ctrls.clone())));
             super::midi::sort_tracked(sequence);
         }
         let pre = format!("rtp.{}.", t.0);
         s.edit.values.retain(|k, _| !k.starts_with(&pre));
+    }
+    for (id, was, now) in written {
+        crate::clip_effects::follow_swing(s, id, (&was.0, &now.0), (&was.1, &now.1));
     }
     Ok(json!({"notes": notes}))
 }

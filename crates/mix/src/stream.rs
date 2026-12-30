@@ -227,7 +227,7 @@ pub fn stream_cache_default() -> u64 {
 /// lets the app use of it.
 fn installed_memory() -> Option<u64> {
     use sysinfo::{MemoryRefreshKind, ProcessRefreshKind, ProcessesToUpdate, RefreshKind, System};
-    let mut system = System::new_with_specifics(RefreshKind::nothing().with_memory(MemoryRefreshKind::nothing().with_ram()));
+    let mut system = System::new_with_specifics(RefreshKind::nothing().with_memory(MemoryRefreshKind::nothing().with_ram())).ok()?;
     let total = system.total_memory();
     // The limits on the app's own cgroup and those above it, else the one at the root it sees,
     // which is a container's when its own path can't be followed.
@@ -337,6 +337,10 @@ pub struct StreamedAudio {
     gate: Mutex<()>,
     misses: AtomicU64,
     failed: AtomicU64,
+    background_failed: AtomicU64,
+    /// Blocks whose background read failed and that no read has stored since, so the worker's retry
+    /// of one bad block is counted once. Held only briefly, never across a read.
+    background_failing: Mutex<std::collections::BTreeSet<u64>>,
     /// [`prime_streams`] couldn't read it since playback started, and leaves it to the worker.
     prime_failed: AtomicBool,
     whole_reads: AtomicU64,
@@ -429,6 +433,12 @@ impl StreamedAudio {
         self.misses.load(Ordering::Relaxed)
     }
 
+    /// Counts a sample played as silence, on this stream and for [`disk_trouble`].
+    fn miss(&self) {
+        self.misses.fetch_add(1, Ordering::Relaxed);
+        STREAM_MISSES.fetch_add(1, Ordering::Relaxed);
+    }
+
     /// A background read failed since this stream opened. Cache misses alone do not set this.
     pub fn playback_error(&self) -> bool {
         self.playback_error.load(Ordering::Relaxed)
@@ -436,6 +446,13 @@ impl StreamedAudio {
 
     pub fn read_failures(&self) -> u64 {
         self.failed.load(Ordering::Relaxed)
+    }
+
+    /// Background (read-ahead) block reads that failed since this stream opened. A block that
+    /// stays unreadable is counted once, not on each retry, until it reads successfully again.
+    /// Not part of [`read_failures`](Self::read_failures), which exports charge.
+    pub fn background_failures(&self) -> u64 {
+        self.background_failed.load(Ordering::Relaxed)
     }
 
     /// Times the whole file was decoded into memory ([`decode_whole`](Self::decode_whole)).
@@ -487,6 +504,9 @@ impl StreamedAudio {
     /// the audio thread never frees one. [`ESSENTIAL`] blocks stay, also when there are more of them
     /// than the cache holds for the moment after a jump: evicting one would only have it read again.
     fn store(&self, idx: u64, block: Block, room: Room<'_>) {
+        // A block that is read now is no longer failing, whoever read it (the worker, a cue or an
+        // offline read): a later failure of it is a new one.
+        lock(&self.background_failing).remove(&idx);
         // Whoever read it, the block can be read again: a wait from an earlier failure is over.
         lock(&self.read_failed).retain(|f| f.0 != idx);
         let mut cache = lock(&self.cache);
@@ -876,7 +896,7 @@ impl Reader<'_> {
                     match found {
                         Some(at) => *last = at,
                         None => {
-                            st.misses.fetch_add(1, Ordering::Relaxed);
+                            st.miss();
                             return 0.0;
                         }
                     }
@@ -885,7 +905,7 @@ impl Reader<'_> {
             }
             Reader::Busy(st) => {
                 if x < st.frames {
-                    st.misses.fetch_add(1, Ordering::Relaxed);
+                    st.miss();
                 }
                 0.0
             }
@@ -897,6 +917,7 @@ impl Reader<'_> {
                     let b = st.load(idx);
                     if b.is_none() {
                         st.failed.fetch_add(1, Ordering::Relaxed);
+                        STREAM_FAILURES.fetch_add(1, Ordering::Relaxed);
                     }
                     *cur = Some((idx, b));
                 }
@@ -1240,6 +1261,11 @@ fn worker_step() {
                 if st.read_block(idx, room).is_none() {
                     st.playback_error.store(true, Ordering::Relaxed);
                     st.note_failed(idx);
+                    // A block that stays unreadable is tried again on every pass: count it once.
+                    if lock(&st.background_failing).insert(idx) {
+                        st.background_failed.fetch_add(1, Ordering::Relaxed);
+                        STREAM_FAILURES.fetch_add(1, Ordering::Relaxed);
+                    }
                     break;
                 }
             }
@@ -1448,6 +1474,8 @@ fn register(
         gate: Mutex::new(()),
         misses: AtomicU64::new(0),
         failed: AtomicU64::new(0),
+        background_failed: AtomicU64::new(0),
+        background_failing: Mutex::new(std::collections::BTreeSet::new()),
         prime_failed: AtomicBool::new(false),
         whole_reads: AtomicU64::new(0),
         playback_error: AtomicBool::new(false),
@@ -1472,6 +1500,19 @@ static REGISTRY_MISSES: AtomicU64 = AtomicU64::new(0);
 /// for the samples each stream missed.
 pub fn registry_misses() -> u64 {
     REGISTRY_MISSES.load(Ordering::Relaxed)
+}
+
+/// Every stream's misses and failed reads in the whole run, kept here as well because a stream's
+/// own counts are out of reach once its file leaves the session.
+static STREAM_MISSES: AtomicU64 = AtomicU64::new(0);
+static STREAM_FAILURES: AtomicU64 = AtomicU64::new(0);
+
+/// The late samples and failed reads of files played from disk in the whole run so far.
+pub fn disk_trouble() -> crate::DiskTrouble {
+    crate::DiskTrouble {
+        late_samples: STREAM_MISSES.load(Ordering::Relaxed).saturating_add(registry_misses()),
+        failed_reads: STREAM_FAILURES.load(Ordering::Relaxed),
+    }
 }
 
 #[cfg(test)]
@@ -1799,6 +1840,7 @@ mod tests {
         let stub = open_streamed(&path, 48_000, 0).unwrap().unwrap();
         let (s, t) = session(Arc::clone(&stub));
         assert_eq!(read_failures(&s), 0);
+        let before = disk_trouble().failed_reads;
         let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
         file.set_len(4_096).unwrap();
         let st = streamed(&stub).unwrap();
@@ -1808,6 +1850,8 @@ mod tests {
         assert!(out.iter().flatten().all(|&v| v == 0.0));
         let n = read_failures(&s);
         assert!((1..=2).contains(&n), "a failure per block, not per sample: {n}");
+        drop((s, st, stub));
+        assert!(disk_trouble().failed_reads >= before + n, "kept for the run when the stream is gone");
     }
 
     #[test]
@@ -1826,6 +1870,7 @@ mod tests {
         .unwrap();
         let stream = streamed(&audio).unwrap();
         assert!(!stream.playback_error());
+        let before = disk_trouble().failed_reads;
         {
             // The reader thread, which runs beside every test, sees the hint the next time it takes this stream.
             let _paused = lock(&stream.gate);
@@ -1836,7 +1881,21 @@ mod tests {
         // That pass leaves the stream to the reader thread if it has it: then wait until it is done.
         drop(lock(&stream.gate));
         assert!(stream.playback_error());
+        let counted = stream.background_failures();
+        assert!(counted >= 1, "counted for System Usage");
+        assert!(disk_trouble().failed_reads >= before + counted, "and in the run's count");
         assert_eq!(stream.read_failures(), 0);
+        worker_step();
+        assert_eq!(stream.background_failures(), counted, "the same bad block, tried again, is not counted again");
+        // Once the file reads again and a block is cached (here by a cue or an offline read, not the
+        // worker), a failure of that block later is a new one.
+        broken.store(false, Ordering::Relaxed);
+        let failing: Vec<u64> = lock(&stream.background_failing).iter().copied().collect();
+        assert!(!failing.is_empty());
+        for idx in failing {
+            assert!(stream.load(idx).is_some());
+        }
+        assert!(lock(&stream.background_failing).is_empty(), "a block read since is not failing any more");
     }
 
     #[test]
@@ -2715,7 +2774,7 @@ mod tests {
     #[test]
     fn a_clip_behind_a_punch_out_is_read_before_it_is_heard() {
         // (built anew on each attempt)
-        let silent_after = |armed: bool, option: bool, monitor: bool, direct: bool| {
+        let silent_after = |armed: bool, option: bool, monitor: bool, bus: bool, direct: bool| {
             on_audio_thread(move || {
                 let stub = open_streamed_mono(Path::new("take.mxf"), 48_000, 12 * STREAM_BLOCK as u64, |_, n| Ok(vec![0.5; n]), None).unwrap();
                 let st = streamed(&stub).unwrap();
@@ -2724,6 +2783,10 @@ mod tests {
                 s.edit.click = false;
                 let t = one_clip_tracks(&mut s, &[(0, 0)])[0];
                 s.edit.set_flag(crate::MONITOR_ARMED_INPUT, option);
+                if bus {
+                    let input = s.add_bus("Mix", ChannelFormat::Mono);
+                    s.track_mut(t).unwrap().mixer.input = soundcraft_model::Route::Bus(input);
+                }
                 let track = s.track_mut(t).unwrap();
                 track.playlist_mut().unwrap().clips[0].length = block_offset(12);
                 (track.mixer.record_arm, track.mixer.input_monitor) = (armed, monitor);
@@ -2749,10 +2812,11 @@ mod tests {
                 out[0].iter().filter(|v| **v == 0.0).count()
             })
         };
-        assert_eq!(silent_after(false, false, false, false), 0, "an unarmed track plays on");
+        assert_eq!(silent_after(false, false, false, false, false), 0, "an unarmed track plays on");
+        assert_eq!(silent_after(true, true, false, true, false), 0, "an armed track monitoring its bus");
         for (armed, option, monitor) in [(true, false, false), (true, true, false), (false, false, true)] {
             for direct in [false, true] {
-                let silent = silent_after(armed, option, monitor, direct);
+                let silent = silent_after(armed, option, monitor, false, direct);
                 assert_eq!(silent, 0, "armed {armed}, option {option}, monitored {monitor}, by the interface {direct}");
             }
         }

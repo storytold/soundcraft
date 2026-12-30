@@ -1,9 +1,11 @@
 //! JSON views of the session for agents (so they can verify their work without screenshots).
 
 use crate::Engine;
+use crate::io::InMemory;
 use serde_json::{Value, json};
-use soundcraft_model::{Clip, ClipContent, ClipId, Track, TrackId};
+use soundcraft_model::{Clip, ClipContent, ClipId, Session, Source, SourceAudio, Track, TrackId};
 use soundcraft_time::TimeFormat;
+use std::sync::Arc;
 
 fn clip_json(e: &Engine, c: &Clip) -> Value {
     let s = e.session();
@@ -73,20 +75,75 @@ fn track_json(e: &Engine, t: &Track, full: bool) -> Value {
     v
 }
 
+/// Adds how `source` plays to its JSON object `v`: `streamed`, whether it plays from disk; then what
+/// its stream holds in memory and any trouble it had, or why its audio is in memory instead.
+pub(crate) fn add_playback(v: &mut Value, s: &Session, source: &Source) {
+    let (audio, linked) = (s.pool.get(source.id), crate::io::linked(source));
+    let stream = audio.and_then(|a| soundcraft_mix::streamed(a));
+    v["streamed"] = json!(stream.is_some());
+    if let Some(st) = stream {
+        v["cache_bytes"] = json!(st.cached_bytes());
+        v["overview_bytes"] = json!(st.overview_bytes());
+        v["underrun_samples"] = json!(st.misses());
+        v["read_failures"] = json!(st.read_failures());
+        v["playback_error"] = json!(st.playback_error());
+    } else if let Some(audio) = audio {
+        let (code, message) = why_in_memory(s, audio, linked);
+        v["in_memory"] = json!({"code": code, "message": message});
+    }
+}
+
+fn why_in_memory(s: &Session, audio: &Arc<SourceAudio>, linked: bool) -> (&'static str, String) {
+    if cfg!(target_arch = "wasm32") {
+        return ("browser", "The browser version holds all audio in memory.".into());
+    }
+    if crate::io::is_short(audio) {
+        return ("short", "Short audio is held in memory.".into());
+    }
+    // Sources of one file share its audio, so a plugin on one keeps all of them in memory.
+    if s.tracks.iter().flat_map(crate::plugin_sources).any(|id| s.pool.get(id).is_some_and(|a| Arc::ptr_eq(a, audio))) {
+        return ("plugin_sample", "A plugin plays this audio as its sample or impulse response, which needs all of it in memory.".into());
+    }
+    // A linked file stays as it is; the copy a save makes of any other is a WAV at the session's rate.
+    let after_save = if linked {
+        ""
+    } else {
+        " Saving an import writes it as a WAV at the session's rate, which plays from disk the next time the session is opened."
+    };
+    match crate::io::noted(audio) {
+        Some(InMemory::Format) => ("format", format!("The file read was not an uncompressed WAV or AIFF, the kinds that play from disk.{after_save}")),
+        Some(InMemory::Rate { file, session }) => {
+            ("sample_rate", format!("The file is at {file} Hz and was converted to the session's {session} Hz when it was read.{after_save}"))
+        }
+        None => (
+            "not_reopened",
+            "This audio was already in memory, so it plays from there. If its file can play from disk, it does once the session is saved and opened again.".into(),
+        ),
+    }
+}
+
 pub fn session(e: &Engine, full: bool) -> Value {
     let s = e.session();
+    // Files can list key changes in a different order than the timeline.
+    let mut key_signatures = s.key_signatures.iter().collect::<Vec<_>>();
+    key_signatures.sort_by_key(|(at, _)| *at);
     json!({
         "name": s.name, "path": e.path, "dirty": e.is_dirty(), "autosave_error": e.recovery.error(), "sample_rate": s.sample_rate.hz(), "bit_depth": s.bit_depth,
         "frame_rate": s.frame_rate.label(), "tempo": s.tempo.tempos(), "meter": s.tempo.meters(), "main_format": s.main_format().label(),
+        "key_signatures": key_signatures.into_iter().map(|(at, key)| json!({"at": at, "key": key})).collect::<Vec<_>>(),
         "length_samples": s.content_end(), "comments": s.comments,
         "tracks": s.tracks.iter().map(|t| track_json(e, t, full)).collect::<Vec<_>>(),
         "busses": s.busses.iter().map(|b| json!({"id": b.id, "name": b.name, "format": b.format.label()})).collect::<Vec<_>>(),
         "markers": s.markers.iter().map(|m| json!({"id": m.id, "number": m.number, "name": m.name, "kind": m.kind, "start": m.start, "end": m.end})).collect::<Vec<_>>(),
         "groups": s.groups.iter().map(|g| json!({"id": g.id, "name": g.name, "letter": g.letter, "members": g.members, "active": g.active})).collect::<Vec<_>>(),
-        "sources": s.sources.iter().map(|x| json!({
-            "id": x.id, "name": x.name, "channels": x.channels, "frames": x.frames, "path": x.path,
-            "loaded": s.pool.contains(x.id),
-        })).collect::<Vec<_>>(),
+        "sources": s.sources.iter().map(|x| {
+            let mut v = json!({
+                "id": x.id, "name": x.name, "channels": x.channels, "frames": x.frames, "path": x.path,
+                "loaded": s.pool.contains(x.id),
+            });
+            add_playback(&mut v, s, x);
+            v
+        }).collect::<Vec<_>>(),
         "selection": {"start": s.edit.selection.start, "end": s.edit.selection.end, "tracks": s.edit.selected_tracks, "clips": s.edit.selected_clips},
         "edit_mode": s.edit.edit_mode, "tool": s.edit.tool, "grid": s.edit.grid.label(), "nudge": s.edit.nudge.label(),
         "zoom": {"samples_per_px": s.edit.zoom.samples_per_px, "scroll": s.edit.zoom.scroll},
@@ -158,6 +215,17 @@ pub fn session_text(e: &Engine) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn session_orders_imported_key_signatures_without_reordering_the_document() {
+        let mut e = Engine::default();
+        let stored = vec![(48000, "E minor".to_string()), (0, "A minor".to_string())];
+        e.session_mut().key_signatures = stored.clone();
+        for full in [false, true] {
+            assert_eq!(session(&e, full)["key_signatures"], json!([{"at": 0, "key": "A minor"}, {"at": 48000, "key": "E minor"}]));
+        }
+        assert_eq!(e.session().key_signatures, stored);
+    }
 
     #[test]
     fn session_text_counts_only_audio_track_clips() {
