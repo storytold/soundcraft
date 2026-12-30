@@ -432,7 +432,7 @@ fn the_piano_roll_keeps_its_velocity_lane_in_sight() {
 fn the_wheel_over_the_notes_leaves_the_midi_editor_in_place() {
     let mut h = harness(SMALL, open_piano_roll);
     let toolbar = |h: &Harness<'_, SoundApp>| h.get_by_role_and_label(Role::Button, "Quantize").rect();
-    let (at, rows) = (toolbar(&h), h.state().midi.scroll);
+    let (at, rows) = (toolbar(&h), h.state().midi.view.scroll);
     // The top of the notes, below however many rows the toolbar takes.
     let notes = h.get_by(|n| n.role() == Role::Canvas && n.label().is_some_and(|l| l.starts_with("MIDI Editor: "))).rect();
     h.hover_at(notes.center_top() + vec2(0.0, 10.0));
@@ -445,7 +445,7 @@ fn the_wheel_over_the_notes_leaves_the_midi_editor_in_place() {
         source: egui::MouseWheelSource::Wheel,
     });
     h.run_steps(20);
-    assert!(h.state().midi.scroll > rows, "the notes scroll");
+    assert!(h.state().midi.view.scroll > rows, "the notes scroll");
     assert_eq!(toolbar(&h), at, "the editor stays");
 }
 
@@ -454,7 +454,7 @@ fn the_wheel_over_the_notes_leaves_the_midi_editor_in_place() {
 #[test]
 fn the_wheel_from_the_toolbar_reaches_the_velocities() {
     let mut h = harness(SMALL, open_piano_roll);
-    let rows = h.state().midi.scroll;
+    let rows = h.state().midi.view.scroll;
     let toolbar = h.get_by_role_and_label(Role::Button, "Quantize").rect().center();
     h.hover_at(toolbar);
     h.run_steps(1);
@@ -463,7 +463,7 @@ fn the_wheel_from_the_toolbar_reaches_the_velocities() {
         h.run_steps(2);
     }
     h.run_steps(20);
-    assert_eq!(h.state().midi.scroll, rows, "the notes stay");
+    assert_eq!(h.state().midi.view.scroll, rows, "the notes stay");
     let seen = h.output().shapes.iter().any(|shape| match &shape.shape {
         egui::Shape::Text(text) if text.galley.text() == "Velocity" => shape.clip_rect.contains_rect(text.visual_bounding_rect()),
         _ => false,
@@ -494,12 +494,12 @@ fn a_new_swipe_over_the_notes_scrolls_them() {
         h.hover_at(toolbar);
         h.run_steps(1);
         swipe(&mut h, egui::MouseWheelSource::Trackpad, 10, -8.0);
-        let rows = h.state().midi.scroll;
+        let rows = h.state().midi.view.scroll;
         let notes = notes_rect(&h).intersect(screen(size)).center();
         h.hover_at(notes);
         h.run_steps(6);
         swipe(&mut h, egui::MouseWheelSource::Trackpad, 40, -8.0);
-        assert!(h.state().midi.scroll > rows, "{size:?}: the notes scroll");
+        assert!(h.state().midi.view.scroll > rows, "{size:?}: the notes scroll");
     }
 }
 
@@ -507,18 +507,18 @@ fn a_new_swipe_over_the_notes_scrolls_them() {
 #[test]
 fn the_momentum_of_a_swipe_from_the_toolbar_leaves_the_notes_alone() {
     let mut h = harness(SMALL, open_piano_roll);
-    let rows = h.state().midi.scroll;
-    let toolbar = h.get_by_role_and_label(Role::Button, "Quantize").rect().center();
+    let rows = h.state().midi.view.scroll;
+    let toolbar = h.get_by_role_and_label(Role::ComboBox, "Scale").rect().center();
     h.hover_at(toolbar);
     h.run_steps(1);
     // As far as the panel goes: with a wide system font the toolbar takes two lines, and the notes begin further down.
     swipe(&mut h, egui::MouseWheelSource::Trackpad, 10, -8.0);
     assert!(notes_rect(&h).contains(toolbar), "the notes are under the pointer");
     swipe(&mut h, egui::MouseWheelSource::Momentum, 40, -8.0);
-    assert_eq!(h.state().midi.scroll, rows, "the notes stay");
+    assert_eq!(h.state().midi.view.scroll, rows, "the notes stay");
     // A new swipe there is the notes' own, with the pointer where it was.
     swipe(&mut h, egui::MouseWheelSource::Trackpad, 10, -8.0);
-    assert!(h.state().midi.scroll > rows, "the notes scroll");
+    assert!(h.state().midi.view.scroll > rows, "the notes scroll");
 }
 
 /// Where the whole editor fits, the panel has nothing to scroll: a short step from the piano keys to the notes is
@@ -533,13 +533,13 @@ fn a_short_step_from_the_keys_to_the_notes_is_enough_in_a_large_window() {
         wheel(&h, egui::MouseWheelUnit::Point, vec2(0.0, -8.0));
         h.run_steps(2);
     }
-    let rows = h.state().midi.scroll;
+    let rows = h.state().midi.view.scroll;
     h.hover_at(notes.left_center() + vec2(3.0, 0.0));
     for _ in 0..5 {
         wheel(&h, egui::MouseWheelUnit::Point, vec2(0.0, -8.0));
         h.run_steps(2);
     }
-    assert!(h.state().midi.scroll > rows, "the notes scroll");
+    assert!(h.state().midi.view.scroll > rows, "the notes scroll");
 }
 
 /// Wheel notches over the notes scroll them, also right after some beside them and without a pause between.
@@ -554,14 +554,14 @@ fn the_wheel_scrolls_the_notes_once_the_pointer_is_taken_there() {
             wheel(&h, egui::MouseWheelUnit::Point, vec2(0.0, -8.0));
             h.run_steps(2);
         }
-        let rows = h.state().midi.scroll;
+        let rows = h.state().midi.view.scroll;
         let notes = notes_rect(&h).intersect(screen(size)).center();
         h.hover_at(notes);
         for _ in 0..10 {
             wheel(&h, egui::MouseWheelUnit::Point, vec2(0.0, -8.0));
             h.run_steps(2);
         }
-        assert!(h.state().midi.scroll > rows, "{size:?}: the notes scroll");
+        assert!(h.state().midi.view.scroll > rows, "{size:?}: the notes scroll");
     }
 }
 
@@ -569,13 +569,13 @@ fn the_wheel_scrolls_the_notes_once_the_pointer_is_taken_there() {
 #[test]
 fn a_slip_of_the_mouse_keeps_the_wheel_from_the_toolbar_off_the_notes() {
     let mut h = harness(SMALL, open_piano_roll);
-    let rows = h.state().midi.scroll;
-    let toolbar = h.get_by_role_and_label(Role::Button, "Quantize").rect().center();
+    let rows = h.state().midi.view.scroll;
+    let toolbar = h.get_by_role_and_label(Role::ComboBox, "Scale").rect().center();
     for step in 0..30 {
         h.hover_at(toolbar + vec2(if step % 2 == 0 { 0.0 } else { 2.0 }, 0.0));
         wheel(&h, egui::MouseWheelUnit::Point, vec2(0.0, -12.0));
         h.run_steps(2);
     }
     assert!(notes_rect(&h).contains(toolbar), "the notes are under the pointer");
-    assert_eq!(h.state().midi.scroll, rows, "the notes stay");
+    assert_eq!(h.state().midi.view.scroll, rows, "the notes stay");
 }

@@ -24,7 +24,7 @@ fn main() {
     use native_menu::NativeMenu;
     use objc2::MainThreadMarker;
     use objc2::rc::Retained;
-    use objc2_app_kit::{NSApplication, NSEvent, NSEventMask, NSEventModifierFlags, NSEventSubtype, NSEventType, NSMenu};
+    use objc2_app_kit::{NSApplication, NSEvent, NSEventMask, NSEventModifierFlags, NSEventSubtype, NSEventType, NSMenu, NSMenuItem};
     use objc2_foundation::{NSPoint, NSString};
     use serde_json::json;
     use soundcraft_ui_egui::{SoundApp, menus, shortcuts};
@@ -109,6 +109,15 @@ fn main() {
             },
         }
     }
+    /// The key equivalent `item` was given. AppKit fits the one it shows to the keyboard: `'` is `¨` on
+    /// a Norwegian one.
+    fn given_key(item: &NSMenuItem) -> (String, NSEventModifierFlags) {
+        let fitted = item.allowsAutomaticKeyEquivalentLocalization();
+        item.setAllowsAutomaticKeyEquivalentLocalization(false);
+        let given = (item.keyEquivalent().to_string(), item.keyEquivalentModifierMask());
+        item.setAllowsAutomaticKeyEquivalentLocalization(fitted);
+        given
+    }
     /// Check `menu` against the in-window menu `node`, submenus included: each item's key
     /// equivalent is its command's shortcut, or none; `shown` counts the items that have one.
     fn check(menu: &NSMenu, node: &menus::MenuNode, aliases: &[(&str, &str)], shown: &mut usize) {
@@ -128,12 +137,13 @@ fn main() {
                 check(&item.submenu().expect("a submenu"), child, aliases, shown);
                 continue;
             }
-            let shortcut = menus::command_for_path(&child.path, aliases).as_deref().and_then(menus::shortcut_for);
-            let key = item.keyEquivalent().to_string();
+            // The Mac's keys: ⌘, is Preferences', so Identify Sync Point shows none.
+            let shortcut = menus::command_for_path(&child.path, aliases).as_deref().and_then(|id| soundcraft_ui_egui::keymap::shortcut_on(id, true));
+            let (key, modifiers) = given_key(&item);
             match shortcut.as_deref().and_then(shortcuts::menu_key_equivalent) {
                 Some(want) => {
                     assert_eq!(key, equivalent(want.1), "{} {shortcut:?}", child.path);
-                    assert_eq!(item.keyEquivalentModifierMask(), mask(want), "{} {shortcut:?}", child.path);
+                    assert_eq!(modifiers, mask(want), "{} {shortcut:?}", child.path);
                     *shown += 1;
                 }
                 None => assert!(key.is_empty(), "{} has key equivalent {key:?} for {shortcut:?}", child.path),
@@ -144,7 +154,7 @@ fn main() {
     fn check_bar(bar: &NSMenu) -> usize {
         let aliases = menus::ui_aliases();
         let mut shown = 0;
-        for (i, root) in menus::tree().iter().enumerate() {
+        for (i, root) in menus::menu_tree(true).iter().enumerate() {
             let item = bar.itemAtIndex(i as isize + 1).expect("a menu per root");
             check(&item.submenu().expect("a submenu"), root, &aliases, &mut shown);
         }
@@ -540,6 +550,35 @@ fn main() {
         };
         let press = |chars: &str, code: u16, flags| bar.performKeyEquivalent(&dequeue(nsapp, &key_down(chars, code, flags, false)));
         let (cmd, alt) = (NSEventModifierFlags::Command, NSEventModifierFlags::Option);
+        // Settings must lose its AppKit equivalent when cleared and regain it only on reset.
+        let app_menu = bar.itemAtIndex(0).and_then(|item| item.submenu()).expect("the application menu");
+        let settings = || {
+            (0..app_menu.numberOfItems())
+                .filter_map(|i| app_menu.itemAtIndex(i))
+                .find(|item| item.title().to_string() == "Settings...")
+                .expect("Settings in the application menu")
+        };
+        assert_eq!(settings().keyEquivalent().to_string(), ",");
+        assert!(press(",", 43, cmd), "⌘, opens Settings");
+        frame(app, menu);
+        assert!(app.ui.show_preferences);
+        app.ui.show_preferences = false;
+        settle(app, menu);
+        give(app, "setup.preferences", None);
+        settle(app, menu);
+        assert!(settings().keyEquivalent().to_string().is_empty());
+        assert!(!press(",", 43, cmd), "AppKit no longer takes ⌘,");
+        frame(app, menu);
+        assert!(!app.ui.show_preferences);
+        app.run("ui.shortcut", json!({"command": "setup.preferences", "reset": true})).expect("the default");
+        settle(app, menu);
+        assert_eq!(settings().keyEquivalent().to_string(), ",");
+        assert!(press(",", 43, cmd), "⌘, is Settings' key equivalent again");
+        frame(app, menu);
+        assert!(app.ui.show_preferences);
+        app.ui.show_preferences = false;
+        settle(app, menu);
+
         let before = check_bar(&bar);
 
         // ⌘1 goes from Window › Transport to Setup › Keyboard Shortcuts, which has none by default.
