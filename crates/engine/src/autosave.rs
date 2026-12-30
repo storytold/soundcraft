@@ -2230,6 +2230,7 @@ mod tests {
             let audio: Vec<u8> = (0..480).flat_map(|i| (i as f32 / 1000.0).to_le_bytes()).collect();
             std::fs::write(&file, [craft_audio::wav_float_header(48_000, 1, 100).unwrap(), audio].concat()).unwrap();
             let plan = Recording {
+                punches: None,
                 start: 48_000,
                 pass: None,
                 punch: None,
@@ -2570,6 +2571,7 @@ mod tests {
         let audio: Vec<u8> = (0..480).flat_map(|i| (i as f32 / 1000.0).to_le_bytes()).collect();
         std::fs::write(&take, [craft_audio::wav_float_header(48_000, 1, 100).unwrap(), audio].concat()).unwrap();
         let plan = Recording {
+            punches: None,
             start: 48_000,
             pass: None,
             punch: None,
@@ -2617,7 +2619,7 @@ mod tests {
         w.write(
             e.session_arc(),
             None,
-            Some(Recording { start: 0, pass: None, punch: None, placement_offset: 0, record_offset: 0, rate: 48_000, takes }),
+            Some(Recording { punches: None, start: 0, pass: None, punch: None, placement_offset: 0, record_offset: 0, rate: 48_000, takes }),
         );
         drop(w);
         let mut r = Engine::default();
@@ -2646,7 +2648,7 @@ mod tests {
         w.write(
             e.session_arc(),
             None,
-            Some(Recording { start: 0, pass: None, punch: None, placement_offset: 0, record_offset: 0, rate: 48_000, takes }),
+            Some(Recording { punches: None, start: 0, pass: None, punch: None, placement_offset: 0, record_offset: 0, rate: 48_000, takes }),
         );
         drop(w);
         let mut r = Engine::default();
@@ -2673,6 +2675,7 @@ mod tests {
             std::fs::create_dir_all(take.parent().unwrap()).unwrap();
             std::fs::write(&take, [take_header(1, 48_000, 100).unwrap(), vec![0; 480 * 4]].concat()).unwrap();
             let plan = Recording {
+                punches: None,
                 start: 48_000,
                 pass: None,
                 punch: None,
@@ -2715,6 +2718,7 @@ mod tests {
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             std::fs::write(&path, [take_header(1, 48_000, 100).unwrap(), vec![0; 480 * 4]].concat()).unwrap();
             Recording {
+                punches: None,
                 start: 48_000,
                 pass: None,
                 punch: None,
@@ -2752,6 +2756,7 @@ mod tests {
         let track =
             soundcraft_model::TrackId(e.execute("track.new", &json!({"name": "Vox", "format": "mono"})).unwrap()["tracks"][0].as_u64().unwrap());
         let plan = |folder: &str| Recording {
+            punches: None,
             start: 0,
             pass: None,
             punch: None,
@@ -2792,6 +2797,7 @@ mod tests {
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             std::fs::write(&path, [take_header(1, 48_000, 100).unwrap(), vec![0; 480 * 4]].concat()).unwrap();
             Recording {
+                punches: None,
                 start: 48_000,
                 pass: None,
                 punch: None,
@@ -2827,7 +2833,8 @@ mod tests {
         let root = dir.0.join("Autosave");
         let mut e = Engine::default();
         e.execute("track.new", &json!({"name": "Vox"})).unwrap();
-        let plan = Recording { start: 0, pass: None, punch: None, placement_offset: 0, record_offset: 0, rate: 48_000, takes: Vec::new() };
+        let plan =
+            Recording { punches: None, start: 0, pass: None, punch: None, placement_offset: 0, record_offset: 0, rate: 48_000, takes: Vec::new() };
         let w = Autosaver::new(root.clone());
         w.write(e.session_arc(), None, Some(plan.clone()));
         w.flush().unwrap();
@@ -2853,7 +2860,16 @@ mod tests {
         w.write(
             e.session_arc(),
             None,
-            Some(Recording { start: 0, pass: None, punch: None, placement_offset: 0, record_offset: 0, rate: 48_000, takes: Vec::new() }),
+            Some(Recording {
+                punches: None,
+                start: 0,
+                pass: None,
+                punch: None,
+                placement_offset: 0,
+                record_offset: 0,
+                rate: 48_000,
+                takes: Vec::new(),
+            }),
         );
         w.flush().unwrap();
         drop(w);
@@ -2880,6 +2896,7 @@ mod tests {
         std::fs::write(take_part(&take, 2), [take_header(1, 48_000, 300).unwrap(), audio(300)].concat()).unwrap();
         std::fs::write(take_part(&take, 3), [take_header(1, 48_000, 100).unwrap(), audio(250)].concat()).unwrap();
         let plan = Recording {
+            punches: None,
             start: 48_000,
             pass: None,
             punch: None,
@@ -2918,6 +2935,7 @@ mod tests {
         std::fs::write(&take, [take_header(1, 48_000, 300).unwrap(), audio(300)].concat()).unwrap();
         std::fs::write(take_part(&take, 2), [take_header(1, 48_000, 300).unwrap(), audio(300)].concat()).unwrap();
         let plan = Recording {
+            punches: None,
             start: 48_000,
             pass: None,
             punch: Some(soundcraft_time::Range::new(48_400, 48_550)),
@@ -2963,6 +2981,7 @@ mod tests {
         let header = crate::io::take_header(&take, 48_000, 1, 400).unwrap();
         std::fs::write(&take, [header, audio.iter().flat_map(|v| v.to_le_bytes()).collect()].concat()).unwrap();
         let plan = Recording {
+            punches: None,
             start: 120,
             pass: None,
             punch: None,
@@ -3029,6 +3048,7 @@ mod tests {
             std::fs::write(&path, [header, part.iter().flat_map(|v| v.to_le_bytes()).collect()].concat()).unwrap();
         }
         let plan = Recording {
+            punches: None,
             start: 120,
             pass: None,
             punch: None,
@@ -3109,6 +3129,7 @@ mod tests {
         let guitar: Vec<f32> = (0..500).map(|i| -(i as f32) / 500.0).collect();
         let (vox_take, gtr_take) = (managed_take(&media, "Vox_01.wav", &voice, &[1_200, 400]), managed_take(&media, "Gtr_01.wav", &guitar, &[500]));
         let plan = Recording {
+            punches: None,
             start: 120,
             pass: None,
             punch: None,
@@ -3172,6 +3193,7 @@ mod tests {
             let voice: Vec<f32> = (0..1_600).map(|i| i as f32 / 1_600.0).collect();
             let take = managed_take(&media, "Vox_01.wav", &voice, &[1_200, 400]);
             let plan = Recording {
+                punches: None,
                 start: 120,
                 pass: None,
                 punch: None,
@@ -3227,7 +3249,16 @@ mod tests {
                 takes.push((gtr, present.clone()));
                 plan_takes.push(Take { track: gtr, path: present, channels: 1 });
             }
-            let plan = Recording { start: 120, pass: None, punch: None, placement_offset: 0, record_offset: 0, rate: 48_000, takes: plan_takes };
+            let plan = Recording {
+                punches: None,
+                start: 120,
+                pass: None,
+                punch: None,
+                placement_offset: 0,
+                record_offset: 0,
+                rate: 48_000,
+                takes: plan_takes,
+            };
             let (placed, kept) = crate::io::finish_recording_keeping(&mut e, &plan, takes);
             assert_eq!(placed.clips.len(), usize::from(other), "other file: {other}");
             assert_eq!(placed.load_errors.len(), 1, "the missing file is reported: {:?}", placed.load_errors);
@@ -3253,6 +3284,7 @@ mod tests {
         for punch in [Some(soundcraft_time::Range::new(5_000, 6_000)), None] {
             let take = managed_take(&media, "Vox_01.wav", &audio, &[1_000]);
             let plan = Recording {
+                punches: None,
                 start: 120,
                 pass: None,
                 punch,
@@ -3287,6 +3319,7 @@ mod tests {
         let audio: Vec<f32> = (0..1_000).map(|i| i as f32 / 1_000.0).collect();
         let take = managed_take(&media, "Vox_01.wav", &audio, &[1_000]);
         let plan = Recording {
+            punches: None,
             start: 120,
             pass: None,
             punch: None,
@@ -3335,6 +3368,7 @@ mod tests {
             std::fs::write(take_part(&take, 2), &second).unwrap();
             std::fs::write(take_part(&take, 3), [take_header(1, 48_000, 200).unwrap(), audio(200)].concat()).unwrap();
             let plan = Recording {
+                punches: None,
                 start: 0,
                 pass: None,
                 punch: None,
@@ -3389,6 +3423,7 @@ mod tests {
             paths.push(link);
         }
         let plan = Recording {
+            punches: None,
             start: 0,
             pass: None,
             punch: None,
@@ -3705,7 +3740,8 @@ mod tests {
     fn crashed(root: &Path) -> PathBuf {
         let mut e = Engine::default();
         record(&mut e, 0.5);
-        let plan = Recording { start: 0, pass: None, punch: None, placement_offset: 0, record_offset: 0, rate: 48_000, takes: Vec::new() };
+        let plan =
+            Recording { punches: None, start: 0, pass: None, punch: None, placement_offset: 0, record_offset: 0, rate: 48_000, takes: Vec::new() };
         let mut a = Autosave::create(root, "Song").unwrap();
         a.write(e.session(), None, Some(&plan)).unwrap();
         a.dir.clone()

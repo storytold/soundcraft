@@ -23,6 +23,7 @@ pub mod folders;
 mod follow;
 pub mod inspect;
 pub mod io;
+pub mod layers;
 #[cfg(test)]
 mod live;
 #[cfg(any(unix, windows))]
@@ -2083,6 +2084,7 @@ impl Engine {
                 // (a new track inserted after a member, say): put the folder order back, in the same
                 // step.
                 if spec.undoable && !Arc::ptr_eq(&before, &self.doc) {
+                    layers::along(id, &before, &mut self.doc);
                     follow::along(&before, &mut self.doc);
                 }
                 if !Arc::ptr_eq(&before, &self.doc) && folders::tracks_changed(&before, &self.doc) && !folders::in_folder_order(&self.doc) {

@@ -373,6 +373,7 @@ fn recorded(e: &Engine, dir: &Path, rate: u32, parts: &[&[f32]]) -> (Recording, 
     let files = files.collect();
     (
         Recording {
+            punches: None,
             start: 120,
             pass: None,
             punch: None,

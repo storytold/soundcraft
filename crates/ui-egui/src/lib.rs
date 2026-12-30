@@ -112,6 +112,7 @@ mod capture;
 mod services;
 mod solo_mute;
 mod state;
+mod track_punch;
 mod track_reorder;
 mod track_widths;
 mod transcript_window;

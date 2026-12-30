@@ -574,7 +574,7 @@ fn playlist_lanes(app: &mut SoundApp, ui: &mut Ui, track: &Track, row: Rect, mai
         _ => None,
     };
     for (i, pl) in track.playlists.iter().enumerate() {
-        if i == track.active_playlist {
+        if i == track.active_playlist || soundcraft_engine::layers::is_layers(pl) {
             continue;
         }
         let lane = Rect::from_min_max(pos2(tl.min.x, y), pos2(tl.max.x, y + LANE_H));

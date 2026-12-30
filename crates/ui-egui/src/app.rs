@@ -363,6 +363,7 @@ impl SoundApp {
         // take that far off, and a punch would wait that long for it.
         self.ui.record_offset = self.ui.record_offset.clamp(-crate::RECORD_OFFSET_LIMIT, crate::RECORD_OFFSET_LIMIT);
         self.follow_record_offset();
+        self.follow_track_punches();
         if !std::mem::replace(&mut self.ui.preamp_shown, true) {
             self.ui.mix_views.retain(|v| v != "console" && v != "mic_preamps");
             self.ui.mix_views.push("mic_preamps".into());

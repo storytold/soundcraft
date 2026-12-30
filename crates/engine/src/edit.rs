@@ -1118,6 +1118,8 @@ pub fn consolidate_midi(s: &mut Session, track: TrackId, range: Range) -> bool {
     merged.ctrls.sort_by_key(|c| c.tick);
     merged.sysex.sort_by_key(|e| e.tick);
     let id = s.new_clip_id();
+    // What it is made of doesn't wait under it.
+    clear_range(s, track, range, false);
     place_clip(s, track, Clip::midi(id, name, range.start, range.len(), merged));
     true
 }
@@ -1132,7 +1134,7 @@ pub fn paste(s: &mut Session, track: TrackId, at: Samples, clips: &[Clip], lengt
     if shuffle {
         make_room(s, track, at, length)?;
     } else if let (Some(first), Some(last)) = (clips.iter().map(|c| c.start).min(), clips.iter().map(Clip::end).max()) {
-        clear_range(s, track, Range::new(at + first, at + last), false);
+        cover(s, track, Range::new(at + first, at + last));
     }
     let mut ids = Vec::new();
     let mut placed = Vec::new();
@@ -1148,10 +1150,27 @@ pub fn paste(s: &mut Session, track: TrackId, at: Samples, clips: &[Clip], lengt
     Ok(ids)
 }
 
+/// [`clear_range`] where a clip is about to go: with Options › Layered Editing what it covers waits under it.
+fn cover(s: &mut Session, track: TrackId, range: Range) {
+    if !s.edit.layered_editing || range.is_empty() {
+        clear_range(s, track, range, false);
+        return;
+    }
+    let cuts = crate::layers::cuts(s, track, range);
+    let performances = s.midi_originals.clone();
+    let removed = clear_range(s, track, range, false);
+    for c in &removed {
+        if let Some(played) = performances.get(&c.id.0) {
+            s.midi_originals.insert(c.id.0, played.clone());
+        }
+    }
+    crate::layers::keep(s, track, range, removed, cuts);
+}
+
 /// Place one clip, overwriting whatever it covers except time- and edit-locked clips, which it
 /// overlaps (see [`clear_range`]).
 pub fn place_clip(s: &mut Session, track: TrackId, clip: Clip) {
-    clear_range(s, track, clip.range(), false);
+    cover(s, track, clip.range());
     if let Some(pl) = s.track_mut(track).and_then(|t| t.playlist_mut()) {
         pl.clips.push(clip);
         pl.sort();
@@ -1862,6 +1881,53 @@ fn has_heal_metadata(s: &Session, id: ClipId) -> bool {
         || s.midi_originals.contains_key(&id.0)
 }
 
+/// Makes one clip again of the two that meet at `seam`, where a split made them. They stay two when one was changed since.
+pub(crate) fn join(s: &mut Session, track: TrackId, seam: Samples) {
+    let clips = s.track(track).map_or(&[][..], |t| t.clips());
+    let (Some(a), Some(b)) = (clips.iter().find(|c| c.end() == seam), clips.iter().find(|c| c.start == seam)) else { return };
+    let mut joined = a.clone();
+    match (&mut joined.content, &b.content) {
+        (ClipContent::Midi { sequence }, ClipContent::Midi { sequence: rest }) => {
+            let same = a.name == b.name && a.muted == b.muted && !locked(a) && !locked(b) && a.group == b.group && a.loop_id == b.loop_id;
+            if !same || s.midi_originals.contains_key(&a.id.0) || s.midi_originals.contains_key(&b.id.0) {
+                return;
+            }
+            let t = TimeCtx::of(s);
+            let by = t.ticks(b.start) - t.ticks(a.start);
+            sequence.notes.extend(rest.notes.iter().cloned().map(|mut n| {
+                n.start += by;
+                n
+            }));
+            sequence.ctrls.extend(rest.ctrls.iter().cloned().map(|mut c| {
+                c.tick += by;
+                c
+            }));
+            sequence.sysex.extend(rest.sysex.iter().cloned().map(|mut e| {
+                e.tick += by;
+                e
+            }));
+        }
+        _ => {
+            if heal_pair(s, a, &[(a.start, a.source_offset())], b, &std::collections::BTreeSet::new()).is_err() {
+                return;
+            }
+            if !joined.gain_env.is_empty() || !b.gain_env.is_empty() {
+                join_gain_env(&mut joined, b);
+            }
+        }
+    }
+    joined.length = b.end().saturating_sub(a.start);
+    joined.fade_out = b.fade_out;
+    let (left, right) = (a.id, b.id);
+    let Some(pl) = s.track_mut(track).and_then(|t| t.playlist_mut()) else { return };
+    pl.clips.retain(|c| c.id != right);
+    if let Some(c) = pl.clip_mut(left) {
+        *c = joined;
+    }
+    let mut seen = HashSet::new();
+    s.edit.selected_clips = s.edit.selected_clips.iter().map(|id| if *id == right { left } else { *id }).filter(|id| seen.insert(*id)).collect();
+}
+
 /// Heal source-contiguous audio splits and cut gaps; refused pairs remain unchanged.
 pub fn heal(s: &mut Session, track: TrackId, range: Range) -> usize {
     let plan = plan_heal(s, &[track], range);
@@ -2356,7 +2422,7 @@ pub fn shuffle_copy(s: &mut Session, ids: &[ClipId], delta: Samples, dest: &[(Tr
 /// moved together stays a crossfade.
 fn put_clips(s: &mut Session, placed: Vec<(TrackId, Clip)>) {
     for (t, c) in &placed {
-        clear_range(s, *t, c.range(), false);
+        cover(s, *t, c.range());
     }
     for (t, c) in placed {
         if let Some(pl) = s.track_mut(t).and_then(|t| t.playlist_mut()) {

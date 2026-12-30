@@ -319,7 +319,7 @@ fn playlist_menu(app: &mut SoundApp, ui: &mut Ui, track: &Track, head: Rect, hea
         }
         ui.separator();
         let select = free(app, "track.playlist_select");
-        for (i, p) in track.playlists.iter().enumerate() {
+        for (i, p) in track.playlists.iter().enumerate().filter(|(_, p)| !soundcraft_engine::layers::is_layers(p)) {
             if ui.add_enabled(select, egui::Button::selectable(i == track.active_playlist, &p.name)).clicked() {
                 let _ = app.run("track.playlist_select", json!({"track": id.0, "index": i}));
             }

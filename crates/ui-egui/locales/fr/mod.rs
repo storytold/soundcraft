@@ -1898,6 +1898,13 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         }
         "a clip that is covered is still trimmed" => "un clip recouvert est encore coupé",
         "bars always start at 1" => "les mesures commencent toujours à 1",
+        "TrackPunch: click a track's R button to record it from there, and again to stop." => {
+            "Punch de piste : cliquez sur le bouton R d'une piste pour l'enregistrer à partir de là, et à nouveau pour arrêter."
+        }
+        "TrackPunch: no track was record-enabled during the pass, so nothing was kept." => {
+            "Punch de piste : aucune piste n'a été armée pendant la prise, rien n'a donc été gardé."
+        }
+        "TrackPunch needs normal speed and Loop Playback off." => "Le punch de piste demande la vitesse normale et la lecture en boucle désactivée.",
         "A bounce is already running" => "Un bounce est déjà en cours",
         "a clip on the timeline, which is removed too." => "un clip de la timeline, qui est aussi retiré.",
         "About" => "À propos",

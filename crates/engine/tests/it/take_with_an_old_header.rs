@@ -35,6 +35,7 @@ fn stop_in(name: &str, files: &[(Vec<u8>, usize)], pass: Option<i64>, punch: Opt
         std::fs::write(path, [header.clone(), 0.25f32.to_le_bytes().repeat(*frames)].concat()).unwrap();
     }
     let plan = Recording {
+        punches: None,
         start: 0,
         pass,
         punch,

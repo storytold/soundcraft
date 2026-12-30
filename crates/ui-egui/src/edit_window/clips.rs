@@ -319,6 +319,21 @@ pub(super) fn draw_live_take(app: &SoundApp, painter: &egui::Painter, s: &Sessio
     let block_len = soundcraft_playback::record::LIVE_BLOCK as f64 * s.sample_rate.as_f64() / f64::from(rec.sample_rate.max(1));
     let len = soundcraft_time::to_samples(take.first().map_or(0, Vec::len) as f64 * block_len);
     let Some((origin, span)) = live_take_span(app, len) else { return };
+    // Under TrackPunch only where the track was punched in.
+    let punches = app.take_plan.as_ref().and_then(|plan| plan.punches.as_ref());
+    let on = punches.map_or_else(|| vec![span], |p| p.iter().filter(|(t, _)| *t == track.id).filter_map(|(_, r)| r.intersect(&span)).collect());
+    for span in on {
+        draw_live_span(painter, (s, track, tl, lane), (&take, block_len), (origin, span));
+    }
+}
+
+/// One span of the take being recorded, as [`draw_live_take`].
+fn draw_live_span(
+    painter: &egui::Painter,
+    (s, track, tl, lane): (&Session, &Track, Rect, Rect),
+    (take, block_len): (&[Vec<(f32, f32)>], f64),
+    (origin, span): (Samples, Range),
+) {
     let r = Rect::from_min_max(pos2(x_of(s, tl, span.start), lane.min.y + 1.0), pos2(x_of(s, tl, span.end), lane.max.y - 1.0));
     let t = Tokens::current();
     let (body, _, wave) = clip_colors([t.rec.r(), t.rec.g(), t.rec.b()], false);
@@ -328,7 +343,7 @@ pub(super) fn draw_live_take(app: &SoundApp, painter: &egui::Painter, s: &Sessio
             crate::waveform::Canvas { painter: &painter.with_clip_rect(r.intersect(lane)), s, tl },
             origin as f64,
             block_len,
-            &take,
+            take,
             r,
             wave,
         );

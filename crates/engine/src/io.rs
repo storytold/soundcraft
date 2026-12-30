@@ -4416,7 +4416,18 @@ pub fn track_beyond_input(e: &Engine, input_channels: usize) -> Option<(String, 
         .find(|(_, needed)| *needed > input_channels)
 }
 
-/// The record-enabled audio tracks, each with the input channels it records (those its input
+/// Whether Options › TrackPunch records `t` all along a pass, to be punched in at any time: an audio track with an input.
+/// Loop Record has no punches.
+pub fn track_punch_ready(s: &soundcraft_model::Session, t: &soundcraft_model::Track) -> bool {
+    s.edit.record_mode == "trackpunch"
+        && !s.edit.loop_record
+        && t.kind == TrackKind::Audio
+        && !t.inactive
+        && t.mixer.input != soundcraft_model::Route::None
+        && !crate::record_safe::is_on(s, t.id)
+}
+
+/// The record-enabled audio tracks (and the ones TrackPunch has ready), each with the input channels it records (those its input
 /// route names, "In 3" → 2, wrapped to the device's `input_channels`; with no input,
 /// [`NO_INPUT_CHANNEL`](crate::no_input::NO_INPUT_CHANNEL), which records silence) and a new take file
 /// `<track>_<NN>.wav` in the `Audio Files` of the session's folder (`unsaved_dir` until it is saved).
@@ -4435,7 +4446,9 @@ pub fn plan_takes(e: &Engine, unsaved_dir: &Path, input_channels: usize) -> Resu
     // Names given to tracks earlier in this plan: two names can sanitize alike ("Vox?", "Vox!").
     let mut chosen: Vec<String> = Vec::new();
     let mut plan = Vec::new();
-    for t in s.tracks.iter().filter(|t| t.mixer.record_arm && t.kind == TrackKind::Audio && !t.inactive) {
+    let fits = |t: &soundcraft_model::Track| input_start(t).saturating_add(t.channels()) <= input_channels;
+    let takes_part = |t: &&soundcraft_model::Track| t.mixer.record_arm || track_punch_ready(s, t) && fits(t);
+    for t in s.tracks.iter().filter(|t| t.kind == TrackKind::Audio && !t.inactive).filter(takes_part) {
         let first = input_start(t);
         let inputs = if t.mixer.input == soundcraft_model::Route::None {
             vec![crate::no_input::NO_INPUT_CHANNEL; t.channels()]
@@ -4492,7 +4505,7 @@ fn usable_base(base: &Path) -> bool {
 /// those takes go beside the session.
 pub fn missing_record_folders(e: &Engine) -> Vec<PathBuf> {
     let s = e.session();
-    let armed = s.tracks.iter().filter(|t| t.mixer.record_arm && t.kind == TrackKind::Audio && !t.inactive);
+    let armed = s.tracks.iter().filter(|t| t.mixer.record_arm && t.kind == TrackKind::Audio && !t.inactive || track_punch_ready(s, t));
     let mut missing: Vec<PathBuf> = armed.filter_map(|t| record_base(s, t.id)).filter(|base| !usable_base(base)).collect();
     missing.sort();
     missing.dedup();

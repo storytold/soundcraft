@@ -2115,7 +2115,8 @@ fn delete_unused_playlists(e: &mut Engine, p: &Value) -> Result<Value> {
         None => {
             for t in tracks_required(e, CMD, p)? {
                 if let Some(tr) = e.session().track(t) {
-                    doomed.extend((0..tr.playlists.len()).filter(|i| *i != tr.active_playlist).map(|i| (t, i)));
+                    let unused = tr.playlists.iter().enumerate().filter(|(i, p)| *i != tr.active_playlist && !crate::layers::is_layers(p));
+                    doomed.extend(unused.map(|(i, _)| (t, i)));
                 }
             }
         }

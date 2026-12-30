@@ -1152,7 +1152,7 @@ mod tests {
 /// complain that there is none.
 /// RELAY needs it for what comes back from the hardware.
 pub(super) fn wants_audio_input(s: &soundcraft_model::Session) -> bool {
-    tracks_want_audio_input(s) || soundcraft_mix::uses_hardware(s)
+    tracks_want_audio_input(s) || crate::track_punch::any_ready(s) || soundcraft_mix::uses_hardware(s)
 }
 
 fn tracks_want_audio_input(s: &soundcraft_model::Session) -> bool {

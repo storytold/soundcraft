@@ -40,7 +40,8 @@ impl Dialogs {
 
 /// The playlists no track plays, each with its track and its index there.
 fn unused(s: &Session) -> impl Iterator<Item = (&Track, usize, &Playlist)> {
-    s.tracks.iter().flat_map(|t| t.playlists.iter().enumerate().filter(|(i, _)| *i != t.active_playlist).map(move |(i, p)| (t, i, p)))
+    let listed = |t: &Track, i: usize, p: &Playlist| i != t.active_playlist && !soundcraft_engine::layers::is_layers(p);
+    s.tracks.iter().flat_map(move |t| t.playlists.iter().enumerate().filter(move |(i, p)| listed(t, *i, p)).map(move |(i, p)| (t, i, p)))
 }
 
 /// Whether the unused playlists are still the ones listed. Two of a track can share a name, so one deleted meanwhile

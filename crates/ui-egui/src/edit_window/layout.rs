@@ -258,7 +258,11 @@ pub(super) fn gutters(s: &Session, rows: &[&Track]) -> (f32, Vec<f32>) {
 }
 
 fn playlist_lanes_h(t: &Track) -> f32 {
-    if t.view == "playlists" { t.playlists.len().saturating_sub(1) as f32 * LANE_H } else { 0.0 }
+    if t.view == "playlists" {
+        t.playlists.iter().filter(|p| !soundcraft_engine::layers::is_layers(p)).count().saturating_sub(1) as f32 * LANE_H
+    } else {
+        0.0
+    }
 }
 
 /// The tracks among `shown` that stay at the top while the others scroll (View › Edit Window Views › Pinned Tracks): from the

@@ -326,7 +326,8 @@ impl SoundApp {
             return;
         }
         let armed = self.engine.session().tracks.iter().any(|t| t.mixer.record_arm);
-        if !armed {
+        // TrackPunch starts with no track in: each is punched in by its R button.
+        if !armed && !crate::track_punch::any_ready(self.engine.session()) {
             let why = if self.engine.session().tracks.is_empty() {
                 crate::localization::text("Nothing to record on yet: add a track with Track › New…, then click its R button.")
             } else {
@@ -343,7 +344,8 @@ impl SoundApp {
         // A pass records audio, MIDI or both: it needs one of them ready. The audio input is
         // only opened for audio tracks. An inactive track keeps its record button but takes no
         // part (`plan_takes` leaves it out too), so it must not make the pass an audio one.
-        let audio_tracks = self.engine.session().tracks.iter().any(|t| t.mixer.record_arm && !t.inactive && !t.kind.is_midi());
+        let audio_tracks = crate::track_punch::any_ready(self.engine.session())
+            || self.engine.session().tracks.iter().any(|t| t.mixer.record_arm && !t.inactive && !t.kind.is_midi());
         let midi_tracks = soundcraft_engine::io::records_midi(&self.engine);
         let midi_ready = midi_tracks && self.midi_connected();
         if midi_tracks && self.midi_pass_pending() {
@@ -385,6 +387,9 @@ impl SoundApp {
             return;
         };
         self.begin_recording(takes, asked);
+        if self.take_plan.as_ref().is_some_and(|p| p.punches.as_ref().is_some_and(Vec::is_empty)) {
+            self.ui.status = crate::localization::text("TrackPunch: click a track's R button to record it from there, and again to stop.").into();
+        }
     }
 
     /// Start the record pass that captures `takes` (none for a MIDI-only pass): punch in at the
@@ -461,7 +466,9 @@ impl SoundApp {
         let placement_offset = Samples::default().saturating_sub(self.ui.record_offset);
         self.pass_moved = false;
         self.pass_ended = false;
+        let punches = crate::track_punch::at_start(self.engine.session(), &takes);
         self.take_plan = Some(soundcraft_engine::io::Recording {
+            punches,
             start: self.record_start,
             pass,
             punch: self.punch,
@@ -669,6 +676,7 @@ impl SoundApp {
     /// [`Self::end_capture`] of a pass that played at `speed`, which a Stop has put back already.
     fn end_capture_at(&mut self, speed: f32) -> Option<u64> {
         self.follow_record_offset();
+        self.follow_track_punches();
         let midi_pass = self.end_midi_pass();
         if let Some(p) = &self.player {
             match midi_pass {
@@ -779,14 +787,7 @@ impl SoundApp {
     /// the playhead moves, so a cut at the playhead would leave out audio that was played.
     fn end_punch_at_punch_out(&mut self, full_speed: bool) {
         let rendered = super::midi::pass_stop(self.player.as_ref().map(|p| p.position()), self.engine.transport.position);
-        let rate = self.engine.session().sample_rate.as_f64();
-        // As the take is placed: the compensation of its start's stamp, and the output latency
-        // at the speed the pass played (a Stop has put the speed back already).
-        let behind = self.player.as_ref().map_or(0, |p| {
-            let speed = p.heard_at(self.record_start, rate).map_or(1.0, |(_, speed)| speed);
-            let latency = p.output_latency().map_or(0, |l| (l.as_secs_f64() * rate * speed).round() as Samples);
-            latency.saturating_add(p.take_start_compensation(self.record_start, rate))
-        });
+        let behind = self.heard_behind();
         let ended = self.pass_ended || self.play_end.is_some_and(|end| rendered >= end);
         let loops = self.take_plan.as_ref().is_some_and(|p| p.pass.is_some());
         let cut = |p: Range| match loops || !full_speed {
@@ -799,6 +800,42 @@ impl SoundApp {
         self.punch = Some(cut);
         if let Some(plan) = self.take_plan.as_mut() {
             plan.punch = Some(cut);
+        }
+        if let Some(root) = self.autosave_dir.clone() {
+            self.queue_autosave(root);
+        }
+    }
+
+    /// How far what is heard in the record pass is behind what the output rendered.
+    fn heard_behind(&self) -> Samples {
+        let rate = self.engine.session().sample_rate.as_f64();
+        // As the take is placed: the compensation of its start's stamp, and the output latency
+        // at the speed the pass played (a Stop has put the speed back already).
+        self.player.as_ref().map_or(0, |p| {
+            let speed = p.heard_at(self.record_start, rate).map_or(1.0, |(_, speed)| speed);
+            let latency = p.output_latency().map_or(0, |l| (l.as_secs_f64() * rate * speed).round() as Samples);
+            latency.saturating_add(p.take_start_compensation(self.record_start, rate))
+        })
+    }
+
+    /// Options › TrackPunch: a track record-enabled during the pass is punched in where it is heard now, and one no
+    /// longer record-enabled is punched out there. Every frame, and as the pass ends.
+    pub(crate) fn follow_track_punches(&mut self) {
+        if !self.engine.transport.recording || self.take_plan.as_ref().is_none_or(|p| p.punches.is_none()) {
+            return;
+        }
+        let rendered = super::midi::pass_stop(self.player.as_ref().map(|p| p.position()), self.engine.transport.position);
+        let at = rendered.saturating_sub(self.heard_behind().max(0)).max(self.record_start);
+        // Round a loop, or at another speed, where the playhead is doesn't say where in the take that is.
+        let steady = self.play_loop.is_none() && self.pass_speed() >= 1.0;
+        let s = self.engine.session_arc();
+        let Some(plan) = self.take_plan.as_mut() else { return };
+        let Some(punches) = plan.punches.as_mut() else { return };
+        if !crate::track_punch::follow(&s, &plan.takes, punches, steady.then_some(at)) {
+            if !steady && crate::track_punch::waiting(&s, &plan.takes, punches) {
+                self.ui.status = crate::localization::text("TrackPunch needs normal speed and Loop Playback off.").into();
+            }
+            return;
         }
         if let Some(root) = self.autosave_dir.clone() {
             self.queue_autosave(root);
@@ -911,6 +948,7 @@ impl SoundApp {
         };
         let midi_confirmed = self.await_midi_capture(midi_pass);
         let mut plan = plan.unwrap_or_else(|| soundcraft_engine::io::Recording {
+            punches: None,
             start: self.record_start,
             pass: None,
             punch: self.punch,
@@ -1007,6 +1045,8 @@ impl SoundApp {
             }
         } else if ids.is_empty() && midi_clips == 0 && before_punch {
             crate::localization::text("Stopped before the punch-in point: nothing was recorded").to_string()
+        } else if ids.is_empty() && midi_clips == 0 && plan.punches.as_ref().is_some_and(Vec::is_empty) {
+            crate::localization::text("TrackPunch: no track was record-enabled during the pass, so nothing was kept.").to_string()
         } else if ids.is_empty() && midi_clips == 0 && placed.load_errors.is_empty() {
             crate::localization::text("Nothing was recorded: the record-enabled tracks received no input").to_string()
         } else {
@@ -2545,6 +2585,7 @@ mod tests {
         let header = soundcraft_engine::io::take_header(&take, 48_000, 1, 1_000).unwrap();
         std::fs::write(&take, [header, audio.iter().flat_map(|v| v.to_le_bytes()).collect()].concat()).unwrap();
         let plan = Recording {
+            punches: None,
             start: 120,
             pass: None,
             punch: None,
@@ -2629,6 +2670,7 @@ mod tests {
         app.run("track.new", json!({"count": 1, "format": "mono"})).unwrap();
         let track = app.engine.session().tracks[0].id;
         app.take_plan = Some(Recording {
+            punches: None,
             start: 0,
             pass: None,
             punch: None,
@@ -2688,7 +2730,7 @@ mod tests {
                 let header = soundcraft_engine::io::take_header(&take.path, 48_000, 1, 1_000).unwrap();
                 std::fs::write(&take.path, [header, vec![0; 4_000]].concat()).unwrap();
             }
-            app.take_plan = Some(Recording { start: 0, pass, punch, placement_offset: 0, record_offset: 0, rate: 48_000, takes });
+            app.take_plan = Some(Recording { punches: None, start: 0, pass, punch, placement_offset: 0, record_offset: 0, rate: 48_000, takes });
             app.start_play(0, None, None);
             app.engine.transport.recording = true;
             app.stop_play();
@@ -2737,7 +2779,8 @@ mod tests {
                 let header = take_header(&take.path, 48_000, 1, 1_000).unwrap();
                 std::fs::write(&take.path, [header, vec![0; 4_000]].concat()).unwrap();
             }
-            app.take_plan = Some(Recording { start: 0, pass: None, punch: None, placement_offset: 0, record_offset: 0, rate: 48_000, takes });
+            app.take_plan =
+                Some(Recording { punches: None, start: 0, pass: None, punch: None, placement_offset: 0, record_offset: 0, rate: 48_000, takes });
             app.start_play(0, None, None);
             app.engine.transport.recording = true;
             app.stop_play();
@@ -2770,8 +2813,16 @@ mod tests {
             // The take's file isn't there to be read.
             let track = app.engine.session().tracks[0].id;
             let take = Take { track, path: soundcraft_engine::io::take_into(&media, std::path::Path::new("Vox_01.wav")), channels: 1 };
-            app.take_plan =
-                Some(Recording { start: 0, pass, punch: Some(range), placement_offset: 0, record_offset: 0, rate: 48_000, takes: vec![take] });
+            app.take_plan = Some(Recording {
+                punches: None,
+                start: 0,
+                pass,
+                punch: Some(range),
+                placement_offset: 0,
+                record_offset: 0,
+                rate: 48_000,
+                takes: vec![take],
+            });
             app.punch = Some(range);
             app.start_play(0, None, pass.map(|_| range));
             app.engine.transport.recording = true;
@@ -2812,8 +2863,16 @@ mod tests {
         for how in ["session.open", "session.revert", "in the browser"] {
             let track = app.engine.session().tracks[0].id;
             let take = Take { track, path: std::path::PathBuf::from("Vox_01.wav"), channels: 1 };
-            app.take_plan =
-                Some(Recording { start: 0, pass: None, punch: None, placement_offset: 0, record_offset: 0, rate: 48_000, takes: vec![take] });
+            app.take_plan = Some(Recording {
+                punches: None,
+                start: 0,
+                pass: None,
+                punch: None,
+                placement_offset: 0,
+                record_offset: 0,
+                rate: 48_000,
+                takes: vec![take],
+            });
             let before = app.ui.announcements;
             match how {
                 "in the browser" => crate::dialogs::open_session_bytes(&mut app, "Song".into(), bytes.clone()),
@@ -2839,7 +2898,16 @@ mod tests {
         app.run("track.new", json!({"count": 1, "format": "mono"})).unwrap();
         let track = app.engine.session().tracks[0].id;
         let take = Take { track, path: std::path::PathBuf::from("Vox_01.wav"), channels: 1 };
-        app.take_plan = Some(Recording { start: 0, pass: None, punch: None, placement_offset: 0, record_offset: 0, rate: 48_000, takes: vec![take] });
+        app.take_plan = Some(Recording {
+            punches: None,
+            start: 0,
+            pass: None,
+            punch: None,
+            placement_offset: 0,
+            record_offset: 0,
+            rate: 48_000,
+            takes: vec![take],
+        });
         let waiting = app.take_plan.clone();
 
         assert!(app.run("session.open", json!({"path": song})).unwrap_err().contains("unsaved changes"));
@@ -2883,8 +2951,16 @@ mod tests {
             app.run("track.new", json!({"count": 1, "format": "mono"})).unwrap();
             let track = app.engine.session().tracks[0].id;
             let take = Take { track, path: std::path::PathBuf::from("Vox_01.wav"), channels: 1 };
-            app.take_plan =
-                Some(Recording { start: 0, pass: None, punch: None, placement_offset: 0, record_offset: 0, rate: 48_000, takes: vec![take] });
+            app.take_plan = Some(Recording {
+                punches: None,
+                start: 0,
+                pass: None,
+                punch: None,
+                placement_offset: 0,
+                record_offset: 0,
+                rate: 48_000,
+                takes: vec![take],
+            });
             app.recover(leftover);
             assert!(app.ui.status.starts_with(own) && app.ui.status.contains("won't be placed"), "{what}: {}", app.ui.status);
         }
@@ -2895,7 +2971,16 @@ mod tests {
         app.run("track.new", json!({"count": 1, "format": "mono"})).unwrap();
         let track = app.engine.session().tracks[0].id;
         let take = Take { track, path: std::path::PathBuf::from("Vox_01.wav"), channels: 1 };
-        app.take_plan = Some(Recording { start: 0, pass: None, punch: None, placement_offset: 0, record_offset: 0, rate: 48_000, takes: vec![take] });
+        app.take_plan = Some(Recording {
+            punches: None,
+            start: 0,
+            pass: None,
+            punch: None,
+            placement_offset: 0,
+            record_offset: 0,
+            rate: 48_000,
+            takes: vec![take],
+        });
         app.recover(&gone);
         assert!(app.ui.status.starts_with("Couldn't recover ") && !app.ui.status.contains("won't be placed"), "{}", app.ui.status);
         assert!(app.take_plan.is_some(), "the take still waits");
@@ -2931,6 +3016,7 @@ mod tests {
                 std::fs::write(&path, [take_header(&path, 48_000, 1, 1_000).unwrap(), vec![0; 4_000]].concat()).unwrap();
             }
             app.take_plan = Some(Recording {
+                punches: None,
                 start: 0,
                 pass: None,
                 punch: None,
@@ -2984,6 +3070,7 @@ mod tests {
             let track = app.engine.session().tracks[0].id;
             let path = take_into(&media, std::path::Path::new("Vox_01.wav"));
             app.take_plan = Some(Recording {
+                punches: None,
                 start: 0,
                 pass: None,
                 punch: None,
@@ -3026,6 +3113,7 @@ mod tests {
         let track = app.engine.session().tracks[0].id;
         let path = take_into(&media, std::path::Path::new("Vox_01.wav"));
         app.take_plan = Some(Recording {
+            punches: None,
             start: 0,
             pass: None,
             punch: None,
@@ -3066,6 +3154,7 @@ mod tests {
         let track = app.engine.session().tracks[0].id;
         let path = take_into(&media, std::path::Path::new("Vox_01.wav"));
         app.take_plan = Some(Recording {
+            punches: None,
             start: 0,
             pass: None,
             punch: None,
@@ -3264,6 +3353,7 @@ mod tests {
         let track = app.engine.session().tracks[0].id;
         let path = take_into(&media, std::path::Path::new("Vox_01.wav"));
         app.take_plan = Some(Recording {
+            punches: None,
             start: 0,
             pass: None,
             punch: None,
@@ -3315,6 +3405,7 @@ mod tests {
         std::fs::write(&take, [header, vec![0; 4_000]].concat()).unwrap();
         app.record_start = 120;
         app.take_plan = Some(Recording {
+            punches: None,
             start: 120,
             pass: None,
             punch: None,
@@ -3361,6 +3452,7 @@ mod tests {
         let header = soundcraft_engine::io::take_header(&take, 48_000, 1, 1_000).unwrap();
         std::fs::write(&take, [header, vec![0; 4_000]].concat()).unwrap();
         let plan = Recording {
+            punches: None,
             start: 120,
             pass: None,
             punch: None,
@@ -3453,6 +3545,7 @@ mod tests {
         let take = soundcraft_engine::io::Take { track: TrackId(1), path: std::path::PathBuf::from("take.wav"), channels: 1 };
         let placement_offset = -record_offset;
         app.take_plan = Some(soundcraft_engine::io::Recording {
+            punches: None,
             start: 0,
             pass: None,
             punch: app.punch,
@@ -3494,6 +3587,7 @@ mod tests {
             app.record_start = start;
             app.punch = punch;
             app.take_plan = Some(soundcraft_engine::io::Recording {
+                punches: None,
                 start,
                 pass,
                 punch,
@@ -3529,6 +3623,7 @@ mod tests {
         write_wav(&take, 48_000);
         let punch = Some(Range::new(48_000, 96_000));
         app.take_plan = Some(soundcraft_engine::io::Recording {
+            punches: None,
             start: 48_000,
             pass: None,
             punch,
@@ -3563,6 +3658,7 @@ mod tests {
         app.record_start = 0;
         app.punch = punch;
         app.take_plan = Some(soundcraft_engine::io::Recording {
+            punches: None,
             start: 0,
             pass: None,
             punch,
@@ -3618,6 +3714,7 @@ mod tests {
             app.record_start = 0;
             app.punch = punch;
             app.take_plan = Some(soundcraft_engine::io::Recording {
+                punches: None,
                 start: 0,
                 pass: None,
                 punch,
@@ -4162,6 +4259,7 @@ mod tests {
             .unwrap();
             app.record_start = 0;
             app.take_plan = Some(soundcraft_engine::io::Recording {
+                punches: None,
                 start: 0,
                 pass: None,
                 punch: None,
@@ -4244,6 +4342,7 @@ mod tests {
             std::fs::write(&take, craft_audio::encode(&audio, &opts).unwrap()).unwrap();
             app.record_start = 96_000;
             app.take_plan = Some(soundcraft_engine::io::Recording {
+                punches: None,
                 start: 96_000,
                 pass: None,
                 punch: None,
@@ -4448,6 +4547,7 @@ mod tests {
             let looped = Range::new(192_000, 384_000);
             app.record_start = looped.start;
             app.take_plan = Some(soundcraft_engine::io::Recording {
+                punches: None,
                 start: looped.start,
                 pass: Some(looped.len()),
                 punch: None,
@@ -4789,6 +4889,7 @@ mod tests {
             let mut app = armed_on_lost_output(false);
             let track = app.engine.session().tracks[0].id;
             app.take_plan = Some(soundcraft_engine::io::Recording {
+                punches: None,
                 start: 0,
                 pass: None,
                 punch: Some(Range { start: 72_000, end: 120_000 }),
@@ -4826,6 +4927,7 @@ mod tests {
             let mut app = armed_on_lost_output(false);
             let track = app.engine.session().tracks[0].id;
             app.take_plan = Some(soundcraft_engine::io::Recording {
+                punches: None,
                 start: 0,
                 pass: None,
                 punch: Some(Range { start: 72_000, end: 120_000 }),
@@ -4864,8 +4966,16 @@ mod tests {
             // The take's file isn't there to be read.
             let track = app.engine.session().tracks[0].id;
             let take = Take { track, path: soundcraft_engine::io::take_into(&media, std::path::Path::new("Vox_01.wav")), channels: 1 };
-            app.take_plan =
-                Some(Recording { start: 0, pass: None, punch: None, placement_offset: 0, record_offset: 0, rate: 48_000, takes: vec![take] });
+            app.take_plan = Some(Recording {
+                punches: None,
+                start: 0,
+                pass: None,
+                punch: None,
+                placement_offset: 0,
+                record_offset: 0,
+                rate: 48_000,
+                takes: vec![take],
+            });
             (app.engine.transport.playing, app.engine.transport.recording, app.engine.transport.position) = (true, true, 91_200);
             app.watch_output();
             let stopped = app.ui.status.clone();
@@ -4922,6 +5032,7 @@ mod tests {
             std::fs::write(&take, craft_audio::encode(&audio, &opts).unwrap()).unwrap();
             app.record_start = 0;
             app.take_plan = Some(soundcraft_engine::io::Recording {
+                punches: None,
                 start: 0,
                 pass: None,
                 punch: None,
@@ -5023,6 +5134,70 @@ mod tests {
         }
     }
 
+    /// Options › TrackPunch: each track keeps what it was record-enabled for, on its own times.
+    #[test]
+    fn track_punch_keeps_each_track_where_its_record_button_was_on() {
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        app.run("track.new", json!({"count": 3, "format": "mono"})).unwrap();
+        app.run("options.trackpunch", json!({"value": true})).unwrap();
+        let ids: Vec<TrackId> = app.engine.session().tracks.iter().map(|t| t.id).collect();
+        let arm = |app: &mut SoundApp, i: usize, on: bool| app.run("mix.record_arm", json!({"tracks": [ids[i].0], "value": on})).unwrap();
+        arm(&mut app, 0, true);
+        let opts = craft_audio::EncodeOptions::new(craft_audio::EncodeFormat::Wav);
+        let folder = std::env::temp_dir().join(format!("orion-track-punch-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let takes: Vec<_> = ids
+            .iter()
+            .map(|track| {
+                let path = folder.join(format!("{}.wav", track.0));
+                let audio = craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.1; 96_000]] };
+                std::fs::write(&path, craft_audio::encode(&audio, &opts).unwrap()).unwrap();
+                soundcraft_engine::io::Take { track: *track, path, channels: 1 }
+            })
+            .collect();
+        let unused = takes[2].path.clone();
+        app.record_start = 0;
+        app.plan_recording(takes, None);
+        app.take_plan.as_mut().unwrap().rate = 48_000;
+        app.engine.transport.recording = true;
+        let at = |app: &mut SoundApp, position: Samples| {
+            app.engine.transport.position = position;
+            app.follow_track_punches();
+        };
+        at(&mut app, 10_000);
+        arm(&mut app, 1, true);
+        at(&mut app, 20_000);
+        arm(&mut app, 0, false);
+        at(&mut app, 30_000);
+        arm(&mut app, 0, true);
+        at(&mut app, 50_000);
+        arm(&mut app, 1, false);
+        at(&mut app, 60_000);
+        app.engine.transport.position = 96_000;
+        app.finish_recording(None);
+        let clips = |i: usize| -> Vec<Range> { app.engine.session().track(ids[i]).unwrap().clips().iter().map(|c| c.range()).collect() };
+        assert_eq!(clips(0), [Range::new(0, 30_000), Range::new(50_000, 96_000)]);
+        assert_eq!(clips(1), [Range::new(20_000, 60_000)]);
+        assert_eq!(clips(2), []);
+        assert!(!unused.exists(), "the file of a track that was never in is deleted");
+        app.run("edit.undo", json!({})).unwrap();
+        assert!(app.engine.session().tracks.iter().all(|t| t.clips().is_empty()), "one undo step");
+        let _ = std::fs::remove_dir_all(folder);
+    }
+
+    /// With TrackPunch on, Record starts with no track in, and Loop Record leaves the mode out.
+    #[test]
+    fn track_punch_plans_every_ready_track() {
+        let mut e = soundcraft_engine::Engine::default();
+        e.execute("track.new", &json!({"count": 2, "format": "mono"})).unwrap();
+        let planned = |e: &soundcraft_engine::Engine| soundcraft_engine::io::plan_takes(e, std::path::Path::new("unused"), 8).unwrap().len();
+        assert_eq!(planned(&e), 0);
+        e.execute("options.trackpunch", &json!({"value": true})).unwrap();
+        assert_eq!(planned(&e), 2);
+        e.execute("options.loop_record", &json!({"value": true})).unwrap();
+        assert_eq!(planned(&e), 0);
+    }
+
     /// Punching out (Record pressed again mid-take) ends the take and leaves the transport
     /// running, like QuickPunch: the punch clears, the take is placed inside the punch range,
     /// and playback continues from where it was.
@@ -5042,6 +5217,7 @@ mod tests {
         app.record_start = 0;
         app.punch = Some(Range { start: 48_000, end: 96_000 });
         app.take_plan = Some(soundcraft_engine::io::Recording {
+            punches: None,
             start: 0,
             pass: None,
             punch: app.punch,
@@ -5083,6 +5259,7 @@ mod tests {
         app.record_start = 0;
         app.punch = Some(Range { start: 48_000, end: 96_000 });
         app.take_plan = Some(soundcraft_engine::io::Recording {
+            punches: None,
             start: 0,
             pass: None,
             punch: app.punch,
@@ -5340,6 +5517,7 @@ mod tests {
         app.punch = Some(Range::new(48_000, 96_000));
         let take = soundcraft_engine::io::Take { track, path, channels: 1 };
         app.take_plan = Some(soundcraft_engine::io::Recording {
+            punches: None,
             start: 48_000,
             pass: None,
             punch: app.punch,
@@ -5489,6 +5667,7 @@ mod tests {
         app.run("mix.record_arm", json!({"value": true})).unwrap();
         app.record_start = 0;
         app.take_plan = Some(soundcraft_engine::io::Recording {
+            punches: None,
             start: 0,
             pass,
             punch: None,
@@ -5697,6 +5876,7 @@ mod tests {
         let buf = craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.001; 192_000]] };
         std::fs::write(&clip, craft_audio::encode(&buf, &opts).unwrap()).unwrap();
         app.take_plan = Some(soundcraft_engine::io::Recording {
+            punches: None,
             start: 0,
             pass: None,
             punch: None,
@@ -5752,6 +5932,7 @@ mod tests {
             // Loop 48 000..96 000 after one second of pre-roll.
             app.record_start = 0;
             app.take_plan = Some(soundcraft_engine::io::Recording {
+                punches: None,
                 start: 0,
                 pass: Some(48_000),
                 punch: Some(Range { start: 48_000, end: 96_000 }),
@@ -5807,6 +5988,7 @@ mod tests {
             app.run("track.new", json!({"count": 1, "format": "mono"})).unwrap();
             let track = app.engine.session().tracks[0].id;
             app.take_plan = Some(soundcraft_engine::io::Recording {
+                punches: None,
                 start: 0,
                 pass: None,
                 punch: Some(Range { start: 72_000, end: 120_000 }),
@@ -5845,6 +6027,7 @@ mod tests {
             let track = app.engine.session().tracks[0].id;
             let take = soundcraft_engine::io::Take { track, path: "missing.wav".into(), channels: 1 };
             app.take_plan = Some(soundcraft_engine::io::Recording {
+                punches: None,
                 start: 0,
                 pass: None,
                 punch: None,
@@ -5889,6 +6072,7 @@ mod tests {
             let track = app.engine.session().tracks[0].id;
             app.record_start = 0;
             app.take_plan = Some(soundcraft_engine::io::Recording {
+                punches: None,
                 start: 0,
                 pass: None,
                 punch: None,
@@ -5931,6 +6115,7 @@ mod tests {
             let track = app.engine.session().tracks[0].id;
             app.record_start = 0;
             app.take_plan = Some(soundcraft_engine::io::Recording {
+                punches: None,
                 start: 0,
                 pass: None,
                 punch: None,
@@ -5977,6 +6162,7 @@ mod tests {
         app.record_start = 0;
         app.punch = Some(Range { start: 48_000, end: 96_000 });
         app.take_plan = Some(soundcraft_engine::io::Recording {
+            punches: None,
             start: 0,
             pass: None,
             punch: app.punch,
@@ -6031,6 +6217,7 @@ mod tests {
         std::fs::write(&take, craft_audio::encode(&audio, &opts).unwrap()).unwrap();
         app.record_start = 0;
         app.take_plan = Some(soundcraft_engine::io::Recording {
+            punches: None,
             start: 0,
             pass: None,
             punch: None,
@@ -6076,6 +6263,7 @@ mod tests {
         app.record_start = 0;
         app.punch = Some(Range { start: 96_000, end: 144_000 });
         app.take_plan = Some(soundcraft_engine::io::Recording {
+            punches: None,
             start: 0,
             pass: None,
             punch: app.punch,
@@ -6113,6 +6301,7 @@ mod tests {
         app.ui.record_offset = -96_000;
         app.record_start = 0;
         app.take_plan = Some(soundcraft_engine::io::Recording {
+            punches: None,
             start: 0,
             pass: None,
             punch: None,

@@ -4406,6 +4406,7 @@ fn a_selection_made_while_recording_leaves_the_live_take_where_it_records() {
         let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
         app.record_start = 2_000;
         app.take_plan = Some(soundcraft_engine::io::Recording {
+            punches: None,
             start: 2_000,
             pass,
             punch: None,
