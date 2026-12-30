@@ -4,6 +4,7 @@
 mod aux_routing_order;
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod bus_aux_interval;
+mod clip_effects_tail;
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod hosted_plugin_automation;
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]

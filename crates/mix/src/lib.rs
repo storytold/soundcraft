@@ -517,6 +517,7 @@ impl MixEngine {
             // filters.
             if t.inactive {
                 strip.lfe.reset();
+                strip.clip_fx.values_mut().for_each(clips::ClipFx::end_block);
             } else if lfe_hz > 0.0 {
                 strip.lfe.prepare(t.mixer.sends.len(), mb);
             }

@@ -8,6 +8,12 @@ pub(crate) struct ClipFx {
     gain_db: f32,
     sr: f32,
     ch: usize,
+    /// Most frames the effects may still sound for after the clip. 0: nothing rings.
+    pub(crate) ringing: usize,
+    /// Frames in a row since the clip that came out silent.
+    quiet: usize,
+    /// Played in this block.
+    played: bool,
 }
 
 /// Clip-effect parameters of a clip, or None when it has none or they are bypassed.
@@ -58,10 +64,11 @@ impl std::fmt::Write for Key {
 
 impl ClipFx {
     pub(crate) fn new(sr: f32, ch: usize) -> ClipFx {
-        ClipFx { eq: None, comp: None, gain_db: 0.0, sr, ch }
+        ClipFx { eq: None, comp: None, gain_db: 0.0, sr, ch, ringing: 0, quiet: 0, played: false }
     }
     /// Clear filter, detector and lookahead history (transport stop / locate).
     pub(crate) fn reset(&mut self) {
+        self.ringing = 0;
         for p in self.eq.iter_mut().chain(self.comp.iter_mut()) {
             p.reset();
         }
@@ -108,6 +115,28 @@ impl ClipFx {
     /// Whether the EQ or compressor is on: only they carry parameters that settle (a gain does not).
     pub(crate) fn has_smoothed_modules(&self) -> bool {
         self.eq.is_some() || self.comp.is_some()
+    }
+    /// After each block: forget what rings when the clip didn't play in it (muted, bypassed, deleted, or the
+    /// track hears its input). Otherwise it would come out whenever the clip is back.
+    pub(crate) fn end_block(&mut self) {
+        if !std::mem::take(&mut self.played) && self.ringing > 0 {
+            self.reset();
+        }
+    }
+    /// [`ClipFx::process`] in playback, where the effects ring on after the clip (`in_clip` is false for a block
+    /// without it), as far as Consolidate renders them.
+    pub(crate) fn play(&mut self, io: &mut [Vec<f32>], frames: usize, in_clip: bool) {
+        self.process(io, frames);
+        self.played = true;
+        if in_clip {
+            self.ringing = (f64::from(self.sr) * crate::offline::MAX_CLIP_FX_TAIL_SECONDS) as usize;
+            self.quiet = 0;
+            return;
+        }
+        let silent = io.iter().flat_map(|ch| ch.iter().take(frames)).all(|x| x.abs() < crate::offline::CLIP_FX_TAIL_FLOOR);
+        self.quiet = if silent { self.quiet.saturating_add(frames) } else { 0 };
+        // A short block can fall in a gap that a lookahead still holds sound behind.
+        self.ringing = if self.quiet >= crate::offline::CLIP_FX_BLOCK { 0 } else { self.ringing.saturating_sub(frames) };
     }
     pub(crate) fn process(&mut self, io: &mut [Vec<f32>], frames: usize) {
         if let Some(eq) = &mut self.eq {
