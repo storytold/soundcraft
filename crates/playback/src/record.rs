@@ -12,6 +12,7 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize,
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
+use soundcraft_dsp::offline::StreamResampler;
 use soundcraft_mix::RecordedOverview;
 use soundcraft_model::TrackId;
 
@@ -30,6 +31,8 @@ pub struct TakeFiles {
     /// The most samples (frames × channels, whole frames) a file holds; at least one frame is
     /// written to each file, whatever this says.
     pub samples: u64,
+    /// The session's rate, which the take plays at; 0 when it isn't known.
+    pub session_rate: u32,
     /// The path of the take's `n`-th file (`n` = 2, 3, …) after `first`. It has to name a file
     /// that doesn't exist yet: one that does stops the take there, as any file it can't make.
     pub part: fn(&Path, usize) -> PathBuf,
@@ -515,13 +518,13 @@ fn write_takes(shared: &Shared, mut takes: Vec<TakeWriter>, channels: usize) -> 
         if t.frames == 0 {
             let _ = std::fs::remove_file(&t.path);
         } else {
-            t.overviews.extend(t.overview.map(|o| (t.path.clone(), o)));
+            t.overviews.extend(t.overview.and_then(TakeOverview::finish).map(|o| (t.path.clone(), o)));
             done.push((t.id, t.path));
         }
         // Closed first: on Windows only that settles when the file was last changed.
         drop(t.file);
         for (path, overview) in t.overviews {
-            overview.keep(&path, t.rate);
+            overview.keep(&path, if t.files.session_rate == 0 { t.rate } else { t.files.session_rate });
         }
         problem = problem.or(t.error);
     }
@@ -556,9 +559,50 @@ struct TakeWriter {
     bug: bool,
     live: Arc<Mutex<LiveTake>>,
     /// The waveform overview of `path`, while it can be built.
-    overview: Option<RecordedOverview>,
+    overview: Option<TakeOverview>,
     /// Those of the files in `full`.
     overviews: Vec<(PathBuf, RecordedOverview)>,
+}
+
+/// The waveform overview of a take file at the session's rate, summed up while the file is written.
+struct TakeOverview {
+    overview: RecordedOverview,
+    /// Converts what is written, when it is at another rate.
+    conversion: Option<StreamResampler>,
+    channels: usize,
+}
+
+impl TakeOverview {
+    fn new(channels: usize, rate: u32, session_rate: u32) -> Option<TakeOverview> {
+        let converts = rate != session_rate && rate > 0 && session_rate > 0;
+        let conversion = converts.then(|| StreamResampler::new(channels, rate, session_rate));
+        Some(TakeOverview { overview: RecordedOverview::new(channels)?, conversion, channels })
+    }
+
+    /// Adds the next frames, channels interleaved. `None` when it can't be built any more.
+    fn push(mut self, samples: &[f32]) -> Option<TakeOverview> {
+        let Some(conversion) = &mut self.conversion else {
+            self.overview = self.overview.push(samples)?;
+            return Some(self);
+        };
+        let planes: Vec<Vec<f32>> = (0..self.channels).map(|c| samples.iter().skip(c).step_by(self.channels).copied().collect()).collect();
+        let converted = interleaved(&conversion.push(&planes));
+        self.overview = self.overview.push(&converted)?;
+        Some(self)
+    }
+
+    /// The overview of all that was added.
+    fn finish(self) -> Option<RecordedOverview> {
+        match self.conversion {
+            Some(mut conversion) => self.overview.push(&interleaved(&conversion.finish())),
+            None => Some(self.overview),
+        }
+    }
+}
+
+fn interleaved(planes: &[Vec<f32>]) -> Vec<f32> {
+    let frames = planes.first().map_or(0, Vec::len);
+    (0..frames).flat_map(|i| planes.iter().map(move |p| p.get(i).copied().unwrap_or(0.0))).collect()
 }
 
 /// A new take file at `path`; never one that's there already. Its folder is made if missing only
@@ -574,7 +618,7 @@ impl TakeWriter {
         let live = Arc::new(Mutex::new(vec![Vec::new(); inputs.len()]));
         let made = Arc::new(Mutex::new(vec![path.clone()]));
         let limit = (files.samples / inputs.len().max(1) as u64).max(1);
-        let overview = RecordedOverview::new(inputs.len());
+        let overview = TakeOverview::new(inputs.len(), rate, files.session_rate);
         let mut take = TakeWriter {
             id,
             inputs,
@@ -652,8 +696,8 @@ impl TakeWriter {
                 self.made.lock().unwrap_or_else(PoisonError::into_inner).push(next.clone());
                 self.file = file;
                 let full = std::mem::replace(&mut self.path, next);
-                let overview = std::mem::replace(&mut self.overview, RecordedOverview::new(self.inputs.len()));
-                self.overviews.extend(overview.map(|o| (full.clone(), o)));
+                let overview = std::mem::replace(&mut self.overview, TakeOverview::new(self.inputs.len(), self.rate, self.files.session_rate));
+                self.overviews.extend(overview.and_then(TakeOverview::finish).map(|o| (full.clone(), o)));
                 self.full.push(full);
                 self.before += std::mem::take(&mut self.frames);
                 self.write_header();
@@ -718,7 +762,7 @@ mod tests {
     }
 
     /// Files no take in these tests fills.
-    const ONE_FILE: TakeFiles = TakeFiles { create_parent: true, samples: u64::MAX, part, header };
+    const ONE_FILE: TakeFiles = TakeFiles { create_parent: true, samples: u64::MAX, session_rate: 48_000, part, header };
 
     #[test]
     fn a_managed_take_cannot_recreate_a_disconnected_folder() {
@@ -947,7 +991,7 @@ mod tests {
             recorder.channels = inputs;
             let plan = io::plan_takes(&e, &dir, inputs).unwrap();
             let takes = plan.iter().map(|(track, from, path)| io::Take { track: *track, path: path.clone(), channels: from.len() }).collect();
-            let files = TakeFiles { samples: u64::MAX, create_parent: true, part: io::take_part, header: io::take_header };
+            let files = TakeFiles { samples: u64::MAX, create_parent: true, session_rate: 48_000, part: io::take_part, header: io::take_header };
             recorder.arm(plan, files).unwrap();
             let input: Vec<f32> = (0..FRAMES).flat_map(|frame| (0..inputs).map(move |i| sound(i, frame))).collect();
             let mut owed = 0;
@@ -996,7 +1040,7 @@ mod tests {
     /// What a take's waveform is drawn from, as bits, so two that differ in anything differ, and
     /// whether opening it read all its audio for that.
     fn waveform(path: &Path) -> (Vec<Vec<u32>>, bool) {
-        let audio = soundcraft_mix::open_streamed(path, 48_000, 1).unwrap().expect("a take plays from disk");
+        let audio = soundcraft_mix::open_streamed_take(path, 48_000, 1).unwrap().expect("a take plays from disk");
         let take = soundcraft_mix::streamed(&audio).unwrap();
         let peaks = take.overview().iter().map(|c| c.iter().flat_map(|p| [p.0.to_bits(), p.1.to_bits()]).collect());
         (peaks.chain(take.power().iter().map(|c| c.iter().map(|m| m.to_bits()).collect())).collect(), !take.overview_loaded())
@@ -1006,13 +1050,24 @@ mod tests {
     /// files again, and draws just what reading them would. A file changed since is read.
     #[test]
     fn a_recorded_take_opens_without_reading_its_audio_again() {
-        let dir = std::env::temp_dir().join(format!("soundcraft-take-overview-{}", std::process::id()));
+        opens_without_reading(48_000);
+    }
+
+    /// The same for an interface at another rate than the session, whose waveform is the converted
+    /// audio's.
+    #[test]
+    fn a_take_recorded_at_another_rate_opens_without_reading_its_audio_again() {
+        opens_without_reading(44_100);
+    }
+
+    fn opens_without_reading(rate: u32) {
+        let dir = std::env::temp_dir().join(format!("soundcraft-take-overview-{rate}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         // Longer than is summed up at once. Gtr's first file is full, which ends it with a whole run, as a
         // file of the most an import takes does; the others end with a run of an odd length.
         let files = TakeFiles { samples: 2 * 131_072, ..ONE_FILE };
-        let gtr = TakeWriter::create(TrackId(1), vec![2, 0], dir.join("Gtr_01.wav"), 48_000, files).unwrap();
-        let vox = TakeWriter::create(TrackId(2), vec![1], dir.join("Vox_01.wav"), 48_000, files).unwrap();
+        let gtr = TakeWriter::create(TrackId(1), vec![2, 0], dir.join("Gtr_01.wav"), rate, files).unwrap();
+        let vox = TakeWriter::create(TrackId(2), vec![1], dir.join("Vox_01.wav"), rate, files).unwrap();
         let shared = Arc::new(Shared::new(CaptureRing::new(1 << 20)));
         shared.armed.store(true, Ordering::Release);
         let sh = Arc::clone(&shared);
@@ -1124,7 +1179,7 @@ mod tests {
             let (first, parts) = (root.join("take").join("Vox_01.wav"), root.join("parts"));
             std::fs::create_dir_all(first.parent().unwrap()).unwrap();
             std::fs::create_dir_all(&parts).unwrap();
-            let files = TakeFiles { create_parent, samples: 100, part: part_beside, header };
+            let files = TakeFiles { create_parent, samples: 100, session_rate: 48_000, part: part_beside, header };
             let mut take = TakeWriter::create(TrackId(1), vec![0], first.clone(), 48_000, files).unwrap();
             take.write(&[0.25; 100], 1);
             std::fs::remove_dir(&parts).unwrap();

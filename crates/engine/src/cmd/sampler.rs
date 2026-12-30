@@ -437,6 +437,39 @@ mod tests {
         let _ = std::fs::remove_dir_all(d);
     }
 
+    /// A long take recorded at another rate than the session's plays from its file, converted. A
+    /// preset finds that file too, and saved again from there it still names it at the file's rate.
+    #[test]
+    fn a_preset_sample_is_found_in_a_take_converted_from_its_file() {
+        let d = dir("preset-take");
+        let wav = d.join("tone.wav");
+        tone_wav(&wav, 440.0, 48_000, 0.5, 1);
+        let presets = ["one.json", "two.json"].map(|name| d.join(name).to_string_lossy().into_owned());
+        let sample = |e: &Engine, t: TrackId| e.session().track(t).unwrap().instrument.as_ref().and_then(|i| i.sample);
+        let mut a = Engine::default();
+        let t = instrument_track(&mut a);
+        a.execute("mix.sampler_load", &json!({"track": t.0, "path": wav.to_string_lossy()})).unwrap();
+        a.execute("track.save_preset", &json!({"path": presets[0], "track": t.0})).unwrap();
+
+        let _threshold = crate::io::StreamThreshold::set(1);
+        let mut b = Engine::default();
+        b.session_mut().sample_rate = soundcraft_time::SampleRate::new(44_100).unwrap();
+        b.execute("track.new", &json!({"format": "mono"})).unwrap();
+        let vox = b.session().tracks.last().unwrap().id;
+        crate::io::add_recording(&mut b, 0, vec![(vox, wav.clone())], None);
+        let take = b.session().sources[0].id;
+        assert!(soundcraft_mix::streamed(b.session().pool.get(take).unwrap()).is_some_and(|st| st.converted()));
+        let u = instrument_track(&mut b);
+        let r = b.execute("track.load_preset", &json!({"path": presets[0], "tracks": [u.0]})).unwrap();
+        assert_eq!(sample(&b, u), Some(take), "the take is found: {r}");
+
+        b.execute("track.save_preset", &json!({"path": presets[1], "track": u.0})).unwrap();
+        let fresh = instrument_track(&mut a);
+        let r = a.execute("track.load_preset", &json!({"path": presets[1], "tracks": [fresh.0]})).unwrap();
+        assert!(sample(&a, fresh).is_some() && sample(&a, fresh) == sample(&a, t), "the same file is found: {r}");
+        let _ = std::fs::remove_dir_all(d);
+    }
+
     /// A sample loaded from bytes (dropped into the browser) keeps its file's identity as one
     /// loaded by path does, so a preset saved from it finds the same file at another rate.
     #[test]

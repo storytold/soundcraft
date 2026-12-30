@@ -499,9 +499,9 @@ fn rebind(e: &mut Engine, ins: &mut Insert, saved: Option<&Value>, unnamed: &str
     match found {
         Some((id, audio)) => {
             // What is known of the file goes with the audio, so the next preset doesn't read it again.
-            // Streamed audio is at its file's own rate, so what was just read says it.
-            let streamed = e.session().pool.get(id).is_some_and(|a| soundcraft_mix::streamed(a).is_some());
-            let file = if streamed { Some(file_identity(&audio.buffer.channels, audio.buffer.sample_rate)) } else { known_file_audio(e, id) };
+            // Audio streamed at its file's own rate: what was just read says it.
+            let as_filed = e.session().pool.get(id).is_some_and(streamed_as_filed);
+            let file = if as_filed { Some(file_identity(&audio.buffer.channels, audio.buffer.sample_rate)) } else { known_file_audio(e, id) };
             e.session_mut().pool.insert(id, audio);
             if let Some(file) = file {
                 remember_file_audio(e, id, file);
@@ -650,20 +650,22 @@ fn same_length(frames: u64, rate: u32, at: u64, at_rate: u32) -> bool {
     rate > 0 && (u128::from(frames) * u128::from(at_rate)).abs_diff(u128::from(at) * u128::from(rate)) <= 2 * u128::from(rate)
 }
 
+/// Whether `audio` plays from its file at the file's own rate, so its samples are the file's. A take
+/// recorded at another rate than the session's plays from its file converted.
+fn streamed_as_filed(audio: &std::sync::Arc<soundcraft_model::SourceAudio>) -> bool {
+    soundcraft_mix::streamed(audio).is_some_and(|st| !st.converted())
+}
+
 /// The source in `e`'s session whose file holds audio with fingerprint `want` at its own rate
 /// ([`file_fingerprint`]). Only sources as long as that audio and with its channel count have their
-/// file read. One the session streams, which it does only at the file's own rate, is read here, once:
-/// its file may have been written again since it was last read, and what is compared is what will play.
+/// file read. One the session streams at the file's own rate is read here, once: its file may have
+/// been written again since it was last read, and what is compared is what will play.
 fn find_file_audio(e: &Engine, want: &str, frames: u64, rate: u32, channels: usize) -> Option<FoundAudio> {
     let s = e.session();
     let at_rate = s.sample_rate.hz();
     sources_of_size(s, channels, |n| same_length(frames, rate, n as u64, at_rate)).into_iter().find_map(|(id, a)| {
         let audio = soundcraft_mix::whole(a).ok()?;
-        let got = if soundcraft_mix::streamed(a).is_some() {
-            audio_fingerprint(&audio.buffer.channels, audio.buffer.sample_rate)
-        } else {
-            file_fingerprint(e, id)?.0
-        };
+        let got = if streamed_as_filed(a) { audio_fingerprint(&audio.buffer.channels, audio.buffer.sample_rate) } else { file_fingerprint(e, id)?.0 };
         (got == want).then_some((id, audio))
     })
 }

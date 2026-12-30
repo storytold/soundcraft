@@ -1,6 +1,7 @@
 use crate::overview::{self, Keep, Kept, Overview, OverviewStore};
 use craft_audio::peak_file::PeakLevels;
 use craft_audio::{AudioBuffer, CodecId, Container, DecodeOptions, Decoder};
+use soundcraft_dsp::offline::{MAX_OFFLINE_SAMPLES, SpanResampler, converted_len};
 use soundcraft_model::SourceAudio;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
@@ -254,8 +255,25 @@ type View = RwLock<Vec<(u64, Block)>>;
 type MonoRead = Box<dyn Fn(u64, usize) -> Result<Vec<f32>, String> + Send + Sync>;
 
 enum Backing {
-    Audio { file: Arc<dyn craft_audio::ByteSource + Send + Sync>, ext: Option<String> },
+    Audio { file: Arc<dyn craft_audio::ByteSource + Send + Sync>, ext: Option<String>, conversion: Option<Conversion> },
     Mono(MonoRead),
+}
+
+/// How a file at another rate plays at the session's: each part is converted as it is read.
+struct Conversion {
+    spans: SpanResampler,
+    /// Frames in the file.
+    frames: u64,
+}
+
+/// `len` frames from `start`, at the rate the file plays at.
+fn read_audio(dec: &mut Decoder<'static>, conversion: Option<&Conversion>, start: u64, len: usize, channels: usize) -> Option<Vec<Vec<f32>>> {
+    let Some(c) = conversion else { return read_frames(dec, start, len, channels) };
+    let out = start..start.checked_add(len as u64)?;
+    let input = c.spans.input(out.clone(), c.frames);
+    let read = read_frames(dec, input.start, usize::try_from(input.end - input.start).ok()?, channels)?;
+    let converted = c.spans.convert(read, out, c.frames);
+    converted.iter().all(|c| c.len() == len).then_some(converted)
 }
 
 /// A PCM file played from disk: blocks are read on demand into a bounded cache, and a worker
@@ -402,8 +420,20 @@ impl StreamedAudio {
     }
 
     fn open_decoder(&self) -> Result<Decoder<'static>, String> {
-        let Backing::Audio { file, ext } = &self.backing else { return Err("not a decoder-backed stream".into()) };
+        let Backing::Audio { file, ext, .. } = &self.backing else { return Err("not a decoder-backed stream".into()) };
         Decoder::open(Arc::clone(file), ext.as_deref(), &DecodeOptions::default()).map_err(|e| e.to_string())
+    }
+
+    fn conversion(&self) -> Option<&Conversion> {
+        match &self.backing {
+            Backing::Audio { conversion, .. } => conversion.as_ref(),
+            Backing::Mono(_) => None,
+        }
+    }
+
+    /// Whether the file is at another rate than the audio plays at ([`open_streamed_take`]).
+    pub fn converted(&self) -> bool {
+        self.conversion().is_some()
     }
 
     fn read_block(&self, idx: u64) -> Option<Block> {
@@ -417,7 +447,7 @@ impl StreamedAudio {
             *reader = self.open_decoder().ok();
         }
         let dec = reader.as_mut()?;
-        let read = read_frames(dec, start, len, self.channels);
+        let read = read_audio(dec, self.conversion(), start, len, self.channels);
         if read.is_none() {
             *reader = None;
         }
@@ -726,6 +756,16 @@ impl StreamedAudio {
             return Ok(());
         }
         let mut dec = self.open_decoder()?;
+        if self.converted() {
+            let mut at = 0u64;
+            while at < self.frames {
+                let n = (self.frames - at).min(STREAM_BLOCK as u64) as usize;
+                let block = read_audio(&mut dec, self.conversion(), at, n, self.channels);
+                f(&block.ok_or_else(|| format!("{}: could not be read", self.path.display()))?)?;
+                at += n as u64;
+            }
+            return Ok(());
+        }
         let mut left = self.frames;
         while left > 0 {
             let Some(b) = dec.next_block().map_err(|e| e.to_string())? else { break };
@@ -759,7 +799,7 @@ impl StreamedAudio {
             return Ok(vec![samples]);
         }
         let mut dec = self.open_decoder()?;
-        read_frames(&mut dec, start, len, self.channels).ok_or_else(|| format!("{}: could not be read", self.path.display()))
+        read_audio(&mut dec, self.conversion(), start, len, self.channels).ok_or_else(|| format!("{}: could not be read", self.path.display()))
     }
 }
 
@@ -1176,6 +1216,19 @@ pub fn open_streamed_kept(path: &Path, rate: u32, min_samples: u64, store: &dyn 
     open_streamed_file(path, rate, min_samples, &|| false, Some(store))
 }
 
+/// [`open_streamed`] for a recorded take, which can also be at another rate: it then plays
+/// converted to `rate`, with the samples converting all of it at once gives.
+pub fn open_streamed_take(path: &Path, rate: u32, min_samples: u64) -> Result<Option<Arc<SourceAudio>>, String> {
+    let ext = path.extension().and_then(OsStr::to_str).map(str::to_ascii_lowercase);
+    if !std::fs::metadata(path).map_err(|e| e.to_string())?.is_file() {
+        return Ok(None);
+    }
+    let file = Arc::new(std::fs::File::open(path).map_err(|e| e.to_string())?);
+    let dec = Decoder::open(Arc::clone(&file), ext.as_deref(), &DecodeOptions::default()).map_err(|e| e.to_string())?;
+    let source: Arc<dyn craft_audio::ByteSource + Send + Sync> = Arc::clone(&file) as _;
+    open_streamed_audio_until(path, rate, min_samples, source, ext, dec, Scan { stop: &|| false, keep: None, recorded: Some(&file), convert: true })
+}
+
 fn open_streamed_file(
     path: &Path,
     rate: u32,
@@ -1191,7 +1244,7 @@ fn open_streamed_file(
     let dec = Decoder::open(Arc::clone(&file), ext.as_deref(), &DecodeOptions::default()).map_err(|e| e.to_string())?;
     let source: Arc<dyn craft_audio::ByteSource + Send + Sync> = Arc::clone(&file) as _;
     let keep = store.map(|store| Keep { audio: &file, store });
-    open_streamed_audio_until(path, rate, min_samples, source, ext, dec, Scan { stop, keep, recorded: Some(&file) })
+    open_streamed_audio_until(path, rate, min_samples, source, ext, dec, Scan { stop, keep, recorded: Some(&file), convert: false })
 }
 
 /// Continue from the decoder used to check a recording's metadata, retaining the same bytes for later reads.
@@ -1205,7 +1258,7 @@ pub fn open_streamed_audio(
     dec: Decoder<'static>,
     keep: Option<Keep<'_>>,
 ) -> Result<Option<Arc<SourceAudio>>, String> {
-    open_streamed_audio_until(path, rate, min_samples, file, ext, dec, Scan { stop: &|| false, keep, recorded: None })
+    open_streamed_audio_until(path, rate, min_samples, file, ext, dec, Scan { stop: &|| false, keep, recorded: None, convert: false })
 }
 
 /// How a take's overview is made.
@@ -1216,6 +1269,8 @@ struct Scan<'a> {
     keep: Option<Keep<'a>>,
     /// The take's file, when it may be one just recorded ([`overview::take_recorded`]).
     recorded: Option<&'a std::fs::File>,
+    /// Whether a file at another rate is converted as it is read, instead of not streamed.
+    convert: bool,
 }
 
 /// [`open_streamed_audio`], giving up as [`open_streamed_until`] does.
@@ -1231,10 +1286,20 @@ fn open_streamed_audio_until(
     let info = dec.info().clone();
     let pcm = matches!(info.container, Container::Wav | Container::Aiff) && info.codec == CodecId::Pcm;
     let big = info.frames.saturating_mul(u64::from(info.channels)) >= min_samples;
-    if !pcm || !big || !dec.length_known() || info.sample_rate != rate || info.channels == 0 || info.channels > MAX_STREAM_CHANNELS {
+    if !pcm || !big || !dec.length_known() || info.channels == 0 || info.channels > MAX_STREAM_CHANNELS {
         return Ok(None);
     }
-    register(path, rate, usize::from(info.channels), Backing::Audio { file, ext }, Some(dec), info.frames, scan)
+    let (frames, conversion) = if info.sample_rate == rate {
+        (info.frames, None)
+    } else {
+        let frames = converted_len(info.frames, info.sample_rate, rate);
+        // (one a conversion in memory would cut short is left to that)
+        if !scan.convert || info.sample_rate == 0 || rate == 0 || frames > MAX_OFFLINE_SAMPLES as u64 {
+            return Ok(None);
+        }
+        (frames, Some(Conversion { spans: SpanResampler::new(info.sample_rate, rate), frames: info.frames }))
+    };
+    register(path, rate, usize::from(info.channels), Backing::Audio { file, ext, conversion }, Some(dec), frames, scan)
 }
 
 /// Play a mono PCM recording through the same waveform, cue and cache paths as WAV and AIFF.
@@ -1246,7 +1311,7 @@ pub fn open_streamed_mono(
     read: impl Fn(u64, usize) -> Result<Vec<f32>, String> + Send + Sync + 'static,
     keep: Option<Keep<'_>>,
 ) -> Result<Arc<SourceAudio>, String> {
-    register(path, rate, 1, Backing::Mono(Box::new(read)), None, frames, Scan { stop: &|| false, keep, recorded: None })?
+    register(path, rate, 1, Backing::Mono(Box::new(read)), None, frames, Scan { stop: &|| false, keep, recorded: None, convert: false })?
         .ok_or_else(|| "could not start playback from disk".to_string())
 }
 
@@ -1276,6 +1341,15 @@ fn scan_take(
                     return Err("incomplete mono recording".into());
                 }
                 vec![samples]
+            }
+            Backing::Audio { conversion: conversion @ Some(_), .. } => {
+                let dec = decoder.as_deref_mut().ok_or("missing audio decoder")?;
+                let frames = runs.frames();
+                if frames >= length {
+                    break;
+                }
+                let n = (length - frames).min(STREAM_BLOCK as u64) as usize;
+                read_audio(dec, conversion.as_ref(), frames, n, channels).ok_or("incomplete recording")?
             }
             Backing::Audio { .. } => {
                 let dec = decoder.as_deref_mut().ok_or("missing audio decoder")?;

@@ -44,6 +44,10 @@ impl StreamedAudio {
         match self.0 {}
     }
 
+    pub fn converted(&self) -> bool {
+        match self.0 {}
+    }
+
     pub fn whole_reads(&self) -> u64 {
         match self.0 {}
     }
@@ -94,6 +98,10 @@ pub fn source_span(audio: &SourceAudio, start: usize, len: usize) -> Result<Vec<
 pub fn cue_streams(_: &soundcraft_model::Session, _: &[soundcraft_time::Samples]) {}
 
 pub fn open_streamed(_: &Path, _: u32, _: u64) -> Result<Option<Arc<SourceAudio>>, String> {
+    Ok(None)
+}
+
+pub fn open_streamed_take(_: &Path, _: u32, _: u64) -> Result<Option<Arc<SourceAudio>>, String> {
     Ok(None)
 }
 

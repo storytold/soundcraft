@@ -361,6 +361,7 @@ impl SoundApp {
         let files = soundcraft_playback::record::TakeFiles {
             create_parent: media_folder.is_none(),
             samples: soundcraft_engine::io::take_file_samples(r.sample_rate, self.engine.session().sample_rate.hz()),
+            session_rate: self.engine.session().sample_rate.hz(),
             part: soundcraft_engine::io::take_part,
             header: soundcraft_engine::io::take_header,
         };

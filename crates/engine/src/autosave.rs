@@ -402,8 +402,12 @@ impl Autosave {
         for src in &mut s.sources {
             let file = if Path::new(&src.path).is_absolute() { Some(PathBuf::from(&src.path)) } else { base.as_ref().map(|b| b.join(&src.path)) };
             let audio = s.pool.get(src.id);
+            // (a take at another rate that plays from its file is converted again on recovery)
+            let plays_from = |f: &Path| {
+                audio.and_then(|a| soundcraft_mix::streamed(a)).is_some_and(|take| take.converted() && crate::io::same_path(take.path(), f))
+            };
             if let Some(f) = &file
-                && (crate::io::linked(src) || audio.is_none() || !src.unsaved && f.is_file())
+                && (crate::io::linked(src) || audio.is_none() || (!src.unsaved || plays_from(f)) && f.is_file())
             {
                 if let Some(path) = reference_path(&src.path, f, base.as_deref(), opens) {
                     src.path = path;
@@ -1421,6 +1425,44 @@ mod tests {
         let mut again = Engine::default();
         assert_eq!(open_session(&mut again, &path).unwrap(), Vec::<String>::new());
         assert_eq!(levels(&again), [0.5, -0.25]);
+    }
+
+    /// A long take at another rate than the session's plays from its file, so the autosave names that
+    /// file instead of holding a copy; recovery converts it again, and it is still to be saved.
+    #[test]
+    fn a_take_playing_from_a_file_at_another_rate_is_referenced() {
+        let dir = folder("autosave-other-rate");
+        let path = dir.join("Song/Audio Files/Vox_01.wav");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let recorded = AudioBuffer { sample_rate: 44_100, channels: vec![(0..90_000).map(|i| (i % 331) as f32 / 400.0).collect()] };
+        let opts = EncodeOptions::new(craft_audio::EncodeFormat::Wav).with_bit_depth(BitDepth::Float32);
+        std::fs::write(&path, craft_audio::encode(&recorded, &opts).unwrap()).unwrap();
+        let mut e = Engine::default();
+        let song = dir.join("Song/Song.scraft").to_string_lossy().into_owned();
+        crate::io::save_session(&mut e, &song).unwrap();
+        backdate(Path::new(&song));
+        let _threshold = crate::io::StreamThreshold::set(1);
+        let track = e.execute("track.new", &json!({"format": "mono"})).unwrap()["tracks"][0].as_u64().unwrap();
+        let plan = crate::io::Recording { start: 0, pass: None, punch: None, rate: 44_100, takes: Vec::new() };
+        crate::io::place_recording(&mut e, &plan, vec![(soundcraft_model::TrackId(track), path.clone())]);
+        let src = e.session().sources[0].clone();
+        assert!(src.unsaved);
+        let audio = Arc::clone(e.session().pool.get(src.id).unwrap());
+        let mut a = Autosave::create(&dir.join("Autosave"), "Song").unwrap();
+        a.write(e.session(), e.path.as_deref(), None).unwrap();
+        assert!(!a.dir.join("Audio Files").exists(), "the take was copied");
+        drop(a);
+        let mut r = Engine::default();
+        assert_eq!(recover(&mut r, &leftovers(&dir.join("Autosave"))[0]).unwrap(), Vec::<String>::new());
+        let src = r.session().sources[0].clone();
+        assert!(src.unsaved);
+        let recovered = r.session().pool.get(src.id).and_then(|a| soundcraft_mix::streamed(a));
+        assert!(recovered.is_some_and(|take| take.converted()), "the recovered take was read into memory");
+        let (back, played) = (r.session().pool.get(src.id).unwrap(), soundcraft_mix::whole(&audio).unwrap());
+        assert!(soundcraft_mix::whole(back).unwrap().buffer.channels == played.buffer.channels);
+        assert_eq!(crate::io::save_session(&mut r, &song).unwrap(), 1);
+        assert!(!r.session().sources[0].unsaved);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Recovering again from an autosave whose session was saved since (one kept to place a take

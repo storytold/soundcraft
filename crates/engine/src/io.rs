@@ -2525,7 +2525,12 @@ fn store_streamed(
         let Some(f) = create_new_file(&path)? else { continue };
         #[cfg(test)]
         STREAMED_OUTPUTS.with(|n| n.set(n.get() + 1));
-        let done = write_streamed(f, st, rate);
+        let mut done = write_streamed(f, st, rate);
+        if done.is_err()
+            && let Some(take) = reopened_take(st, rate)
+        {
+            done = std::fs::File::create(&path).map_err(|err| err.to_string()).and_then(|f| write_streamed(f, &take, rate));
+        }
         #[cfg(test)]
         let done = done.and_then(|()| disk_still_there().map_err(|err| err.to_string()));
         if let Err(err) = done {
@@ -2695,6 +2700,18 @@ fn list_folder(dir: &Path) -> Option<Vec<String>> {
 #[cfg(test)]
 pub(crate) fn streamed_outputs() -> usize {
     STREAMED_OUTPUTS.with(std::cell::Cell::get)
+}
+
+/// A take at another rate opened again from its file, after reading it failed. Its drive may have been
+/// away and back: the file is there again, but the handle opened before stays dead. (A take at the
+/// session's rate needs no copy, its own file is what the session names.)
+#[cfg(not(target_arch = "wasm32"))]
+fn reopened_take(st: &soundcraft_mix::StreamedAudio, rate: u32) -> Option<Arc<soundcraft_mix::StreamedAudio>> {
+    if !st.converted() {
+        return None;
+    }
+    let audio = soundcraft_mix::open_streamed_take(st.path(), rate, 0).ok()??;
+    soundcraft_mix::streamed(&audio).filter(|take| take.frames() == st.frames() && take.channels() == st.channels())
 }
 
 /// Whether the file at `path` is a regular file (not a link) that may be read and holds exactly

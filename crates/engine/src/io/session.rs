@@ -445,6 +445,16 @@ impl SourceReader {
         }
         // Legacy external links without either a digest or an ID still open by path.
         let path = saved?;
+        // A take its session has yet to save plays from its file as it did after Stop, at another rate
+        // too: one recovered after a crash can be larger than memory.
+        if src.unsaved
+            && !whole
+            && let std::collections::hash_map::Entry::Vacant(file) = self.files.entry(file_key(&path))
+            && crate::file_access::check_read(&path).is_ok()
+            && let Ok(Some(audio)) = soundcraft_mix::open_streamed_take(&path, self.rate, stream_min_samples())
+        {
+            file.insert(Ok(audio));
+        }
         let audio = decode_file(&mut self.files, &path, self.rate, whole, self.overviews.as_ref())?;
         Ok((path, audio, None))
     }

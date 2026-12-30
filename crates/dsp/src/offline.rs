@@ -6,6 +6,7 @@
 
 use std::f64::consts::PI;
 use std::ops::Range;
+use std::sync::Arc;
 
 use rustfft::{FftPlanner, num_complex::Complex};
 
@@ -495,6 +496,46 @@ impl StreamKernel {
     }
 }
 
+/// [`resample`] for any part of audio that can be read from anywhere, such as a file: each part
+/// has the samples [`resample`] gives there for the whole, except that the output is not capped
+/// at [`MAX_OFFLINE_SAMPLES`].
+pub struct SpanResampler {
+    from: u32,
+    to: u32,
+    kernel: Arc<StreamKernel>,
+}
+
+impl SpanResampler {
+    /// Converts from `from` Hz to `to` Hz.
+    pub fn new(from: u32, to: u32) -> SpanResampler {
+        SpanResampler { from, to, kernel: Arc::new(StreamKernel::new(from, to)) }
+    }
+
+    /// The input frames, of `total` in all, that [`convert`](Self::convert) needs for the output
+    /// frames `out`.
+    pub fn input(&self, out: Range<u64>, total: u64) -> Range<u64> {
+        if out.is_empty() {
+            return 0..0;
+        }
+        let clip = |j: i64| u64::try_from(j).unwrap_or(0).min(total);
+        match (self.kernel.span(out.start), self.kernel.span(out.end - 1)) {
+            (Some((lo, _)), Some((_, hi))) => clip(lo)..clip(hi.saturating_add(1)),
+            _ => out.start.min(total)..out.end.min(total),
+        }
+    }
+
+    /// The output frames `out` of `total` input frames, from `input`: the frames
+    /// [`input`](Self::input) names, one `Vec` per channel. Output past the end is left out.
+    pub fn convert(&self, input: Vec<Vec<f32>>, out: Range<u64>, total: u64) -> Vec<Vec<f32>> {
+        if let StreamKernel::Same = *self.kernel {
+            return input;
+        }
+        let base = self.input(out.clone(), total).start;
+        let frames = out.start..out.end.min(converted_len(total, self.from, self.to));
+        input.iter().map(|x| self.kernel.fill(x, base, frames.clone())).collect()
+    }
+}
+
 /// [`resample`] for audio that arrives in blocks, such as a long file decoded a block at a time:
 /// it keeps only the input the kernel still needs, so converting any length takes a few thousand
 /// samples of memory. Fed the same audio, it gives the same samples as [`resample`] does for the
@@ -502,7 +543,7 @@ impl StreamKernel {
 pub struct StreamResampler {
     from: u32,
     to: u32,
-    kernel: StreamKernel,
+    kernel: Arc<StreamKernel>,
     /// Per channel, the input from absolute sample `base` on.
     buf: Vec<Vec<f32>>,
     base: u64,
@@ -513,14 +554,22 @@ pub struct StreamResampler {
 impl StreamResampler {
     /// Converts `channels` channels from `from` Hz to `to` Hz.
     pub fn new(channels: usize, from: u32, to: u32) -> StreamResampler {
-        StreamResampler { from, to, kernel: StreamKernel::new(from, to), buf: vec![Vec::new(); channels], base: 0, received: 0, next_out: 0 }
+        StreamResampler {
+            from,
+            to,
+            kernel: Arc::new(StreamKernel::new(from, to)),
+            buf: vec![Vec::new(); channels],
+            base: 0,
+            received: 0,
+            next_out: 0,
+        }
     }
 
     /// Adds the next block of input (one slice per channel; a missing channel reads as silence,
     /// extra ones are ignored) and returns the output it completes.
     pub fn push(&mut self, block: &[Vec<f32>]) -> Vec<Vec<f32>> {
         let frames = block.iter().take(self.buf.len()).map(Vec::len).max().unwrap_or(0);
-        if let StreamKernel::Same = self.kernel {
+        if let StreamKernel::Same = *self.kernel {
             self.received = self.received.saturating_add(frames as u64);
             return (0..self.buf.len()).map(|c| fit(block.get(c).map_or(&[][..], Vec::as_slice), frames)).collect();
         }
@@ -534,7 +583,7 @@ impl StreamResampler {
     /// Ends the input and returns the rest of the output, so the whole holds as many samples as
     /// [`resampled_len`] gives for the input, without its cap.
     pub fn finish(&mut self) -> Vec<Vec<f32>> {
-        if let StreamKernel::Same = self.kernel {
+        if let StreamKernel::Same = *self.kernel {
             return vec![Vec::new(); self.buf.len()];
         }
         self.produce(true)
@@ -1086,6 +1135,25 @@ pub fn peak_db(ch: &[Vec<f32>]) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn any_part_converts_to_the_samples_of_a_whole_buffer_conversion() {
+        let audio: Vec<Vec<f32>> = (0..2).map(|c| (0..5_000).map(|i| ((i * (31 + c) % 997) as f32 / 997.0) - 0.5).collect()).collect();
+        // The last pair has no small common ratio, so its kernel comes from the table.
+        for (from, to) in [(44_100, 48_000), (48_000, 44_100), (96_000, 48_000), (48_000, 48_000), (44_101, 48_000), (1_000_003, 999_983)] {
+            let whole = resample(&audio, from, to);
+            let spans = SpanResampler::new(from, to);
+            let len = whole[0].len() as u64;
+            for (start, end) in [(0, 1), (0, 700), (699, 2_100), (len / 2, len / 2 + 64), (len - 90, len), (0, len), (300, 300)] {
+                let input = spans.input(start..end, 5_000);
+                let read = audio.iter().map(|c| c[input.start as usize..input.end as usize].to_vec()).collect();
+                let part = spans.convert(read, start..end, 5_000);
+                for (p, w) in part.iter().zip(&whole) {
+                    assert!(p[..] == w[start as usize..end as usize], "{from} to {to}, {start}..{end}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn streamed_resampling_gives_the_samples_of_a_whole_buffer_conversion() {
