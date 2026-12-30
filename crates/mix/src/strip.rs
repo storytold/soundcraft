@@ -1290,8 +1290,7 @@ fn render_instrument(s: &Session, t: &Track, strip: &mut Strip, live: &LiveInput
         // A seek sends every channel's controllers again; live controllers that were let go only
         // moved the first channel, where live input plays.
         let restore = std::mem::take(&mut strip.restore_controllers);
-        let channels = if chase { u16::MAX } else { u16::from(restore) };
-        let mut chased = channels != 0;
+        let mut chased = chase || restore;
         // An offset changed while playing moves the clips under the playhead. The notes whose end that skips end before
         // any controllers are sent: a pedal that is down at the new place would hold them.
         let mut moved_from = None;
@@ -1303,12 +1302,14 @@ fn render_instrument(s: &Session, t: &Track, strip: &mut Strip, live: &LiveInput
                 moved_from = Some(pos.saturating_sub(before));
             }
         }
+        let restore_live = || if moved_from.is_some() { Chase::RestoreAfterMove } else { Chase::Reset(1) };
         if chased {
-            chase_controllers(s, t, pos, inst, &mut strip.chase_events, Chase::Reset(channels), &mut strip.live);
+            let why = if chase { Chase::Reset(u16::MAX) } else { restore_live() };
+            chase_controllers(s, t, pos, inst, &mut strip.chase_events, why, &mut strip.live);
             // What a device still holds (a bend, the mod wheel) goes on top; it won't send it again.
             strip.live.resend_controllers(inst.plugin.as_mut());
         }
-        // What the clips set in between (a pedal going up) is not played, so each controller gets its value at the new place.
+        // Apply skipped pedal releases and reconcile the controllers at the new clip position.
         if let Some(from) = moved_from {
             chase_controllers(s, t, pos, inst, &mut strip.chase_events, Chase::Moved(from), &mut strip.live);
             strip.live.resend_controllers(inst.plugin.as_mut());
@@ -1323,7 +1324,7 @@ fn render_instrument(s: &Session, t: &Track, strip: &mut Strip, live: &LiveInput
         // start of the block keeps its new value.
         strip.live.begin_block();
         if midi_thru(t) && strip.live.reconcile(t, live.midi_lost, live.ports, inst.plugin.as_mut()) {
-            chase_controllers(s, t, pos, inst, &mut strip.chase_events, Chase::Reset(1), &mut strip.live);
+            chase_controllers(s, t, pos, inst, &mut strip.chase_events, restore_live(), &mut strip.live);
             strip.live.resend_controllers(inst.plugin.as_mut());
             chased = true;
         }

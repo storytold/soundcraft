@@ -366,9 +366,8 @@ pub(crate) struct ChaseEvent {
     message: [u8; 3],
 }
 
-/// Whether a hosted instrument's channel that was not reset takes this controller again: a value
-/// that is already in effect there. A program change, a bank select, data entry and channel mode
-/// messages (CC 120 and up) are not sent again, as they could change a patch or cut notes.
+/// Whether a channel that keeps its controller state takes this event again. Program change,
+/// bank select, data entry and channel mode messages (CC 120 and up) could change a patch or cut notes.
 fn replays_without_reset(kind: CtrlKind) -> bool {
     match kind {
         CtrlKind::PitchBend | CtrlKind::ChannelPressure => true,
@@ -468,15 +467,17 @@ fn chase_slot(kind: CtrlKind) -> Option<usize> {
 pub(crate) enum Chase {
     /// These channels start anew, bit `n` for channel `n + 1`.
     Reset(u16),
-    /// The clips moved under the notes that sound, and were played up to this clip-time position before. No channel
-    /// is reset, and nothing that ends notes or changes a patch is sent again. A controller that got its first
-    /// value between the new position and this one goes back to its default.
+    /// Live input's channel needs a reset during an offset move. Keep sounding clip notes.
+    RestoreAfterMove,
+    /// The clips moved under the notes that sound. This is the first clip-time sample the old offset would have
+    /// played next. Replay ordinary controllers and bends, restoring defaults for values that are ahead again or
+    /// cleared by a skipped reset.
     Moved(Samples),
 }
 
-/// Reset the controllers of the channels in `channels` (bit `n` for channel `n + 1`), then replay
-/// the latest values and recorded resets in playback order. Shared or omni receivers therefore
-/// hear the latest event regardless of its MIDI channel.
+/// Reconcile the clip controllers at `pos`. Channels specified by [`Chase::Reset`] receive a
+/// reset, then their latest values and recorded resets in playback order. Shared or omni
+/// receivers therefore hear the latest event regardless of its MIDI channel.
 ///
 /// A hosted instrument's other channels are not reset, but their latest bend, channel pressure and
 /// ordinary controllers are sent again (those after the channel's last recorded reset): live input
@@ -499,11 +500,16 @@ pub(crate) fn chase_controllers(
     let multichannel = is_third_party(&inst.id);
     let (channels, played_to) = match why {
         Chase::Reset(channels) => (channels, None),
+        Chase::RestoreAfterMove => (1, None),
         Chase::Moved(played_to) => (0, Some(played_to)),
     };
+    let restoring_after_move = matches!(why, Chase::RestoreAfterMove);
     let reset = if multichannel { channels } else { channels & 1 };
     // Channels that keep their state: a hosted instrument's others, and all of them after a move.
     let kept = if multichannel || played_to.is_some() { !channels } else { 0 };
+    // During a move a built-in instrument has one set of resettable controllers, including the
+    // reset itself. A value from any clip channel can keep a shared controller from defaulting.
+    let state_channel = |channel, slot| if !multichannel && played_to.is_some() && (slot == 121 || cleared_by_reset(slot)) { 0 } else { channel };
     for channel in (0..16u8).filter(|channel| reset & (1 << channel) != 0) {
         inst.plugin.midi(0, [0xB0 | channel, 121, 0]);
     }
@@ -528,8 +534,12 @@ pub(crate) fn chase_controllers(
                     if c.tick < 0 || c.channel >= 16 {
                         return None;
                     }
+                    // A live controller restore during a move still has clip notes to preserve.
+                    if restoring_after_move && matches!(c.kind, CtrlKind::Cc(n) if matches!(n & 0x7F, 120 | 123..=127)) {
+                        return None;
+                    }
                     // A reset is recorded for the filter below, not sent again.
-                    if kept & (1 << c.channel) != 0 && !replays_without_reset(c.kind) && !matches!(c.kind, CtrlKind::Cc(121)) {
+                    if kept & (1 << c.channel) != 0 && !replays_without_reset(c.kind) && chase_slot(c.kind) != Some(121) {
                         return None;
                     }
                     let at = event_sample(s, clip, base.saturating_add(delayed_tick(c.tick, delay)));
@@ -539,42 +549,57 @@ pub(crate) fn chase_controllers(
             .flatten()
             .enumerate()
     };
+    const HOLDING_PEDALS: [usize; 3] = [64, 66, 69];
+    let mut skipped_pedal_ups = [[false; HOLDING_PEDALS.len()]; 16];
     for (order, (c, at)) in candidates() {
         let Some(slot) = chase_slot(c.kind) else { continue };
-        let index = usize::from(c.channel) * CHASE_PER_CHANNEL + slot;
+        let channel = usize::from(state_channel(c.channel, slot));
+        if played_to.is_some_and(|from| from <= at)
+            && let Some(pedals) = skipped_pedal_ups.get_mut(channel)
+        {
+            for (lifted, pedal) in pedals.iter_mut().zip(HOLDING_PEDALS) {
+                *lifted |= slot == 121 || (slot == pedal && c.value < 64);
+            }
+        }
+        let index = channel * CHASE_PER_CHANNEL + slot;
         if let Some(event) = last.get_mut(index)
             && (event.order == 0 || at >= event.time)
         {
             *event = ChaseEvent { time: at, order: order.saturating_add(1), message: on_channel(ctrl_message(c.kind, c.value, 0), c.channel) };
         }
     }
-    // A channel that was not reset keeps what a recorded reset did not clear: drop the values
-    // that came before its last reset (the receiver has them cleared already).
-    // A built-in instrument has one set of controllers, which a reset on any channel clears.
-    let last_reset = last.iter().skip(121).step_by(CHASE_PER_CHANNEL).copied().max_by_key(|reset| (reset.order != 0, reset.time, reset.order));
-    for channel in (0..16usize).filter(|channel| kept & (1 << channel) != 0) {
-        let Some(row) = last.get_mut(channel * CHASE_PER_CHANNEL..(channel + 1) * CHASE_PER_CHANNEL) else { continue };
-        let reset = if multichannel { row.get(121).copied() } else { last_reset }.unwrap_or_default();
-        if let Some(event) = row.get_mut(121) {
-            event.order = 0;
-        }
+    for (channel, (row, pedals)) in
+        last.as_chunks_mut::<CHASE_PER_CHANNEL>().0.iter_mut().zip(skipped_pedal_ups).enumerate().filter(|(ch, _)| kept & (1 << ch) != 0)
+    {
+        let reset = row.get_mut(121).map(std::mem::take).unwrap_or_default();
         if reset.order != 0 {
-            for (_, event) in row.iter_mut().enumerate().filter(|(slot, _)| cleared_by_reset(*slot)) {
-                if (event.time, event.order) < (reset.time, reset.order) {
-                    event.order = 0;
+            // A reset the instrument already played cleared these older values. A skipped reset
+            // owes the same defaults, sent individually so the channel keeps its other state.
+            let skipped = played_to.is_some_and(|from| from <= reset.time);
+            for (slot, event) in row.iter_mut().enumerate().filter(|(slot, _)| cleared_by_reset(*slot)) {
+                if event.order != 0 && (event.time, event.order) < (reset.time, reset.order) {
+                    *event = ChaseEvent::default();
+                    if skipped && let Some(message) = default_message(slot) {
+                        *event = ChaseEvent { message: on_channel(message, channel as u8), ..reset };
+                    }
                 }
             }
         }
+        // If a pedal went down again, release the voices it was holding before restoring it.
+        for (lifted, pedal) in pedals.into_iter().zip(HOLDING_PEDALS) {
+            if lifted && row.get(pedal).is_some_and(|event| event.order != 0 && event.message[2] >= 64) {
+                inst.plugin.midi(0, [0xB0 | channel as u8, pedal as u8, 0]);
+            }
+        }
     }
-    // The first value of a controller may be ahead again. Its default goes out before the values of other channels, as
-    // a receiver can share them.
+    // A controller whose first value is ahead again gets its default before the replay.
     for clip in played_to.iter().flat_map(|_| t.clips()).filter(|clip| !clip.muted) {
         let ClipContent::Midi { sequence } = &clip.content else { continue };
         let ahead = pos..played_to.unwrap_or(pos).min(clip.end());
         let base = s.tempo.samples_to_ticks(clip.start, sr);
         for c in sequence.ctrls.iter().filter(|c| c.tick >= 0 && c.channel < 16) {
             let Some((slot, message)) = chase_slot(c.kind).and_then(|slot| Some((slot, default_message(slot)?))) else { continue };
-            if let Some(event) = last.get_mut(usize::from(c.channel) * CHASE_PER_CHANNEL + slot)
+            if let Some(event) = last.get_mut(usize::from(state_channel(c.channel, slot)) * CHASE_PER_CHANNEL + slot)
                 && event.order == 0
                 && ahead.contains(&event_sample(s, clip, base.saturating_add(delayed_tick(c.tick, delay))))
             {

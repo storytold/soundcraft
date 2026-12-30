@@ -1910,9 +1910,26 @@ fn a_raised_offset_ends_a_note_before_it_strikes_it_again() {
 /// The sustain pedal holds notes over their note-offs, so a pedal-up that is skipped has to be sent too.
 #[test]
 fn a_lowered_offset_lifts_the_pedal_whose_end_it_skips() {
-    let s = one_midi_clip(&[(60, 0, 40)], &[(10, CtrlKind::Cc(64), 127), (100, CtrlKind::Cc(64), 0)]);
-    let heard = heard_after_a_change(s, "clap:test.wire", 3 * 512, |s| set_offset(s, -2048.0));
-    assert_eq!(heard, [(3 * 512, [0xB0, 64, 0])]);
+    for lift in [CtrlKind::Cc(64), CtrlKind::Cc(121)] {
+        let s = one_midi_clip(&[(60, 0, 40)], &[(10, CtrlKind::Cc(64), 127), (100, lift, 0)]);
+        let heard = heard_after_a_change(s, "clap:test.wire", 3 * 512, |s| set_offset(s, -2048.0));
+        assert_eq!(heard, [(3 * 512, [0xB0, 64, 0])], "{lift:?}");
+    }
+}
+
+#[test]
+fn a_lowered_offset_lifts_the_pedal_even_if_it_goes_down_again() {
+    for pedal in [64, 66, 69] {
+        for lift in [CtrlKind::Cc(pedal), CtrlKind::Cc(121)] {
+            let mut s = one_midi_clip(&[(60, 0, 40)], &[(10, CtrlKind::Cc(pedal), 127), (60, lift, 0), (110, CtrlKind::Cc(pedal), 127)]);
+            let ClipContent::Midi { sequence } = &mut s.tracks[0].playlist_mut().unwrap().clips[0].content else { panic!("a MIDI clip") };
+            sequence.ctrls.iter_mut().for_each(|c| c.channel = 2);
+            // The release is exactly where the old offset would have started this block.
+            set_offset(&mut s, 36.0);
+            let heard = heard_after_a_change(s, "clap:test.wire", 3 * 512, |s| set_offset(s, -2048.0));
+            assert_eq!(heard, [(3 * 512, [0xB2, pedal, 0]), (3 * 512, [0xB2, pedal, 127])], "{pedal} {lift:?}");
+        }
+    }
 }
 
 /// The notes whose end is skipped end before the pedal of the new place goes down, or it would hold them.
@@ -1979,6 +1996,28 @@ fn a_raised_offset_takes_back_the_controllers_that_are_ahead_again() {
     assert_eq!(again.iter().map(|(at, message)| (*at, message[0])).collect::<Vec<_>>(), [(250 + 2048, 0xB0), (500 + 2048, 0xE2)]);
 }
 
+#[test]
+fn a_raised_offset_keeps_a_built_in_synths_pedal_down_when_another_channel_set_it() {
+    let play = |second_pedal| {
+        let mut s = one_midi_clip(&[(60, 0, 40)], &[(10, CtrlKind::Cc(64), 127)]);
+        s.tracks[0].instrument = Some(Insert::new("subtractive_synth"));
+        if second_pedal {
+            let ClipContent::Midi { sequence } = &mut s.tracks[0].playlist_mut().unwrap().clips[0].content else { panic!("a MIDI clip") };
+            sequence.ctrls.push(soundcraft_midi::CtrlEvent { tick: 55, channel: 2, kind: CtrlKind::Cc(64), value: 127 });
+        }
+        let mut eng = MixEngine::new(48_000.0, 512);
+        for pos in (0..3).map(|b| b * 512) {
+            render_block(&mut eng, &s, pos);
+        }
+        // Move back to sample 1236, after the note-off but before channel 3's pedal-down.
+        set_offset(&mut s, 300.0);
+        (3..24).map(|b| render_block(&mut eng, &s, b * 512)).collect::<Vec<_>>()
+    };
+    let held = play(false);
+    assert!(held[15..].iter().any(|sample| sample.abs() > 1e-3));
+    assert_eq!(play(true), held);
+}
+
 /// An All Notes Off from before a note that sounds is not sent again when the offset moves: it would end the note. The
 /// built-in synth obeys one. Nor is a bend that a reset on another channel took back: that synth has one bend for all.
 #[test]
@@ -2002,6 +2041,25 @@ fn a_moved_offset_does_not_bring_back_what_a_built_in_synth_is_done_with() {
     assert!(plain[30..].iter().any(|x| x.abs() > 1e-3), "the note still sounds");
     assert_eq!(play(&[(0, CtrlKind::Cc(123), 0)]), plain);
     assert_eq!(play(&[(0, CtrlKind::PitchBend, 4096), (1, CtrlKind::Cc(121), 0)]), plain);
+}
+
+#[test]
+fn a_moved_offset_skips_note_killing_messages_when_live_controllers_are_restored() {
+    for lose_port in [false, true] {
+        let s = one_midi_clip(&[(60, 10, 1024)], &[(0, CtrlKind::Cc(120), 0), (1, CtrlKind::Cc(123), 0), (4, CtrlKind::Cc(1), 35)]);
+        let heard = heard_from(s, "clap:test.wire", 3 * 512, |pos, s, eng| {
+            s.tracks[0].mixer.input_monitor = lose_port || pos < 2 * 512;
+            if pos == 512 {
+                eng.midi.push(LiveMidi { offset: 0, port: 0, status: 0xB0, data1: 1, data2: 90 });
+            }
+            eng.midi_lost = if lose_port && pos == 3 * 512 { midi_port_bit(0) } else { 0 };
+            if pos == 3 * 512 {
+                set_offset(s, -2048.0);
+            }
+        });
+        assert!(heard.iter().all(|(_, [status, cc, _])| *status != 0xB0 || !matches!(cc, 120 | 123)), "{heard:?}");
+        assert_eq!(heard.last(), Some(&(3 * 512, [0xB0, 1, 35])), "{heard:?}");
+    }
 }
 
 /// A clip deleted while its note sounds takes the note's end with it.
