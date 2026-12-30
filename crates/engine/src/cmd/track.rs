@@ -218,7 +218,6 @@ pub fn specs() -> Vec<CommandSpec> {
             has_selection,
             commit
         ),
-        cmd!("track.bounce", "Bounce...", ["Track"], Some("Cmd+Alt+Shift+B"), "{tracks?} → as track.commit", has_selection, commit),
         cmd!("track.bypass_inserts", "All", ["Track", "Bypass Inserts"], Some("Shift+A"), "{tracks?, bypass?: bool}", has_selection, bypass_inserts),
         cmd!(
             "track.mute_sends",

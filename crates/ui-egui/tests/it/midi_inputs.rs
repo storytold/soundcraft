@@ -183,6 +183,11 @@ fn recording_harness() -> (Harness<'static, SoundApp>, u64, u64) {
     (h, synth, vox)
 }
 
+/// A button of the Transport window, whose names the toolbar's buttons have too.
+fn transport_button<'h>(h: &'h Harness<'_, SoundApp>, name: &'h str) -> egui_kittest::Node<'h> {
+    h.get_by_label("Transport controls").get_by_label(name)
+}
+
 fn arm(h: &mut Harness<'_, SoundApp>, track: u64, on: bool) {
     h.state_mut().run("mix.record_arm", serde_json::json!({"tracks": [track], "value": on})).unwrap();
     h.run_steps(2);
@@ -193,7 +198,7 @@ fn a_pass_with_only_midi_tracks_starts_without_an_audio_input() {
     let (mut h, synth, _) = recording_harness();
     arm(&mut h, synth, true);
     assert!(h.state().recorder.is_none(), "arming an instrument track does not open the audio input");
-    h.get_by_label("transport.record").click();
+    transport_button(&h, "Record (F12 or Cmd+Space)").click();
     h.run_steps(3);
     assert!(h.state().engine.transport.recording, "{}", h.state().ui.status);
     assert!(h.state().recorder.is_none());
@@ -206,14 +211,14 @@ fn a_mixed_pass_whose_audio_cannot_be_recorded_is_refused_with_the_reason() {
     arm(&mut h, vox, true);
     // This app has no audio engine, so the audio track's take cannot be made. MIDI is ready,
     // but recording only the instrument track would lose the audio without a word.
-    h.get_by_label("transport.record").click();
+    transport_button(&h, "Record (F12 or Cmd+Space)").click();
     h.run_steps(3);
     assert!(!h.state().engine.transport.recording);
     let status = h.state().ui.status.clone();
     assert!(status.starts_with("Cannot record: ") && status.contains("no audio input device"), "{status}");
     // Without the audio track in record, the same pass starts.
     arm(&mut h, vox, false);
-    h.get_by_label("transport.record").click();
+    transport_button(&h, "Record (F12 or Cmd+Space)").click();
     h.run_steps(3);
     assert!(h.state().engine.transport.recording, "{}", h.state().ui.status);
 }
@@ -229,7 +234,7 @@ fn an_inactive_record_enabled_audio_track_does_not_stop_a_midi_pass() {
     h.run_steps(2);
     let s = h.state().engine.session();
     assert!(s.tracks.iter().any(|t| t.id.0 == vox && t.inactive && t.mixer.record_arm), "inactive and still record-enabled");
-    h.get_by_label("transport.record").click();
+    transport_button(&h, "Record (F12 or Cmd+Space)").click();
     h.run_steps(3);
     assert!(h.state().engine.transport.recording, "{}", h.state().ui.status);
     assert!(h.state().recorder.is_none());
@@ -261,7 +266,7 @@ fn a_record_enabled_basic_folder_does_not_stop_a_midi_pass_after_reopening() {
     arm(&mut h, synth, true);
     // Record enable is live state, not saved: arm the folder as a session holding that state would.
     h.state_mut().engine.session_mut().track_mut(folder).unwrap().mixer.record_arm = true;
-    h.get_by_label("transport.record").click();
+    transport_button(&h, "Record (F12 or Cmd+Space)").click();
     h.run_steps(3);
     assert!(h.state().engine.transport.recording, "{}", h.state().ui.status);
     assert!(h.state().recorder.is_none(), "a MIDI pass opens no audio input");
@@ -276,7 +281,7 @@ fn a_midi_pass_does_not_start_while_the_previous_one_is_unconfirmed() {
     // would write the notes of a new pass down with the old pass's state.
     let feed = std::sync::Arc::clone(h.state().midi_inputs.as_ref().unwrap().feed());
     let pass = feed.end_pass();
-    h.get_by_label("transport.record").click();
+    transport_button(&h, "Record (F12 or Cmd+Space)").click();
     h.run_steps(3);
     assert!(!h.state().engine.transport.recording);
     assert!(h.state().ui.status.contains("has not finished the previous record pass"), "{}", h.state().ui.status);
@@ -284,7 +289,7 @@ fn a_midi_pass_does_not_start_while_the_previous_one_is_unconfirmed() {
     // A pass without MIDI tracks does not wait for it (here it is refused for its own reason).
     arm(&mut h, synth, false);
     arm(&mut h, vox, true);
-    h.get_by_label("transport.record").click();
+    transport_button(&h, "Record (F12 or Cmd+Space)").click();
     h.run_steps(3);
     // It got past the MIDI guard to the audio setup, which refused it (this app has no audio
     // engine), and the earlier pass is still owed.
@@ -296,7 +301,7 @@ fn a_midi_pass_does_not_start_while_the_previous_one_is_unconfirmed() {
     arm(&mut h, vox, false);
     arm(&mut h, synth, true);
     feed.forgive_passes();
-    h.get_by_label("transport.record").click();
+    transport_button(&h, "Record (F12 or Cmd+Space)").click();
     h.run_steps(3);
     assert!(h.state().engine.transport.recording, "{}", h.state().ui.status);
 }
@@ -310,7 +315,7 @@ fn a_pass_with_only_a_basic_folder_record_enabled_does_not_blame_the_midi_device
     let folder = s.add_track(soundcraft_model::TrackKind::BasicFolder, soundcraft_model::ChannelFormat::Stereo, Some("Folder"));
     s.track_mut(folder).unwrap().mixer.record_arm = true;
     h.run_steps(2);
-    h.get_by_label("transport.record").click();
+    transport_button(&h, "Record (F12 or Cmd+Space)").click();
     h.run_steps(3);
     let status = &h.state().ui.status;
     assert!(!h.state().engine.transport.recording);
@@ -323,7 +328,7 @@ fn sysex_sent_after_a_pass_that_was_not_waited_for_is_not_kept() {
     arm(&mut h, synth, true);
     // This app has no audio engine: the pass starts, and at Stop nothing is waited for, so the
     // feed is not told the pass ended (`end_pass`).
-    h.get_by_label("transport.record").click();
+    transport_button(&h, "Record (F12 or Cmd+Space)").click();
     h.run_steps(3);
     assert!(h.state().engine.transport.recording, "{}", h.state().ui.status);
     h.state_mut().run("transport.stop", serde_json::json!({})).unwrap();
@@ -343,7 +348,7 @@ fn a_midi_pass_without_a_connected_device_says_so() {
     arm(&mut h, synth, true);
     h.state_mut().midi_inputs.as_mut().unwrap().set_port_names(Vec::new());
     h.state_mut().midi_inputs.as_mut().unwrap().rescan();
-    h.get_by_label("transport.record").click();
+    transport_button(&h, "Record (F12 or Cmd+Space)").click();
     h.run_steps(3);
     assert!(!h.state().engine.transport.recording);
     assert!(h.state().ui.status.contains("no MIDI input device is connected"), "{}", h.state().ui.status);
@@ -466,15 +471,15 @@ fn the_midi_keyboard_window_counts_as_a_midi_source_for_recording() {
     h.state_mut().ui.show_midi_keyboard = true;
     h.run_steps(3);
     assert!(live(&h), "the audio engine plays what the open window sends");
-    h.get_by_label("transport.record").click();
+    transport_button(&h, "Record (F12 or Cmd+Space)").click();
     h.run_steps(3);
     assert!(h.state().engine.transport.recording, "{}", h.state().ui.status);
-    h.get_by_label("transport.stop").click();
+    transport_button(&h, "Stop (Space)").click();
     h.run_steps(3);
     h.state_mut().ui.show_midi_keyboard = false;
     h.run_steps(3);
     assert!(!live(&h));
-    h.get_by_label("transport.record").click();
+    transport_button(&h, "Record (F12 or Cmd+Space)").click();
     h.run_steps(3);
     assert!(!h.state().engine.transport.recording);
     assert!(h.state().ui.status.contains("no MIDI input device is connected"), "{}", h.state().ui.status);
@@ -598,7 +603,7 @@ fn a_key_click_during_a_record_pass_does_not_step_enter() {
     arm(&mut h, synth, true);
     h.state_mut().ui.show_midi_keyboard = true;
     h.run_steps(3);
-    h.get_by_label("transport.record").click();
+    transport_button(&h, "Record (F12 or Cmd+Space)").click();
     h.run_steps(3);
     assert!(h.state().engine.transport.recording, "{}", h.state().ui.status);
     let at = keyboard_c2(&h);
@@ -611,7 +616,7 @@ fn a_key_click_during_a_record_pass_does_not_step_enter() {
     assert!(count >= 2, "the click played");
     let notes = h.state_mut().run("midi.notes", serde_json::json!({"clip": clip})).unwrap();
     assert_eq!(notes["notes"].as_array().map_or(0, Vec::len), 0, "no step-entered note: {notes}");
-    h.get_by_label("transport.stop").click();
+    transport_button(&h, "Stop (Space)").click();
     h.run_steps(3);
 }
 

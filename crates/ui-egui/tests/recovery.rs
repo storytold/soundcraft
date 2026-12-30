@@ -48,6 +48,16 @@ fn launch(root: &Path) -> SoundApp {
     app
 }
 
+fn window(root: &Path) -> Harness<'static, SoundApp> {
+    Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(vec2(1600.0, 1000.0)).build_ui_state(
+        |ui, app: &mut SoundApp| {
+            app.logic(&ui.ctx().clone());
+            app.ui(ui);
+        },
+        launch(root),
+    )
+}
+
 #[test]
 fn an_exit_without_quit_offers_unsaved_changes_at_the_next_launch() {
     let _one = one_at_a_time();
@@ -232,7 +242,6 @@ fn discarding_work_another_soundcraft_is_recovering_says_that() {
     let app = launch(&root);
     let left = app.leftovers[0].clone();
     let held = soundcraft_engine::autosave::claim(&left).unwrap();
-    let why = soundcraft_engine::autosave::claim(&left).err().unwrap().to_string();
     let mut h =
         Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(vec2(1600.0, 1000.0)).build_ui_state(
             |ui, app: &mut SoundApp| {
@@ -246,7 +255,7 @@ fn discarding_work_another_soundcraft_is_recovering_says_that() {
     h.run_steps(3);
     h.get_by_label("Delete all recovery versions").click();
     h.run_steps(3);
-    assert_eq!(h.state().ui.status, why);
+    assert_eq!(h.state().ui.status, format!("Another SoundCraft is using “{}” right now.", left.name));
     drop(held);
     assert_eq!(leftovers(&root).len(), 1, "nothing was deleted");
     let _ = std::fs::remove_dir_all(&dir);
@@ -486,6 +495,126 @@ fn a_panic_in_a_frame_autosaves_and_the_app_carries_on() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Two copies of SoundCraft started after a crash both offer the same work. What one of them
+/// recovers or discards, the other no longer offers, and it goes on with the next one.
+#[test]
+fn work_another_copy_took_is_no_longer_offered() {
+    let _one = one_at_a_time();
+    let dir = folder("recovery-two-copies");
+    let root = dir.join("Autosave");
+    for name in ["Vocal", "Bass", "Drums"] {
+        let mut crashed = launch(&root);
+        crashed.run("track.new", json!({"name": name})).unwrap();
+        crashed.close_autosave();
+    }
+    let mut other = launch(&root);
+    let mut h = window(&root);
+    h.run_steps(3);
+    let offered = h.state().leftovers.clone();
+    assert_eq!(offered.len(), 3);
+    other.recover(&offered[0]);
+    soundcraft_engine::autosave::discard(&offered[1]).unwrap();
+    let before = h.state().ui.status.clone();
+    h.run_steps(3);
+    assert_eq!((h.state().leftovers.as_slice(), &h.state().ui.status), (&offered[2..], &before));
+    h.get_by_label("Recover").click();
+    h.run_steps(3);
+    assert!(h.state().engine.is_dirty() && h.query_by_label("Recover").is_none());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A history of several versions stays on disk when it is recovered. Another copy that had it on offer stops offering
+/// it all the same, and a later start offers it again.
+#[test]
+fn a_kept_history_another_copy_recovered_is_no_longer_offered() {
+    let _one = one_at_a_time();
+    let dir = folder("recovery-two-copies-history");
+    let root = dir.join("Autosave");
+    let mut crashed = launch(&root);
+    let writer = soundcraft_engine::autosave::Autosaver::new(root.clone());
+    for name in ["Vocal", "Bass"] {
+        crashed.run("track.new", json!({"name": name})).unwrap();
+        writer.write(crashed.engine.session_arc(), None, None);
+        writer.flush().unwrap();
+    }
+    drop(writer);
+    let mut other = launch(&root);
+    let mut h = window(&root);
+    h.run_steps(3);
+    let left = h.state().leftovers[0].clone();
+    assert_eq!(left.earlier().len(), 1);
+    other.recover(&left);
+    h.run_steps(3);
+    assert!(h.state().leftovers.is_empty() && h.query_by_label("Recover").is_none());
+    let later = leftovers(&root);
+    assert_eq!(later, [left]);
+    assert!(!later[0].gone(), "the recovery was before this start");
+    soundcraft_engine::autosave::discard(&later[0]).unwrap();
+    assert!(!later[0].dir.exists(), "all of it can still be deleted");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Work another copy is still recovering stays on offer, so it isn't lost when that copy crashes
+/// halfway.
+#[test]
+fn work_another_copy_only_started_to_recover_is_still_offered() {
+    let _one = one_at_a_time();
+    let dir = folder("recovery-halfway");
+    let root = dir.join("Autosave");
+    let mut crashed = launch(&root);
+    crashed.run("track.new", json!({"name": "Vocal"})).unwrap();
+    crashed.close_autosave();
+    let mut h = window(&root);
+    h.run_steps(3);
+    let left = h.state().leftovers[0].clone();
+    let other = soundcraft_engine::autosave::claim(&left).unwrap();
+    for button in ["Recover", "Delete all recovery versions"] {
+        if button != "Recover" {
+            h.get_by_label("Discard").click();
+            h.run_steps(3);
+        }
+        h.state_mut().ui.status.clear();
+        h.get_by_label(button).click();
+        h.run_steps(3);
+        assert!(h.state().ui.status.contains("Another SoundCraft") && !h.state().engine.is_dirty(), "{button}");
+        assert_eq!(h.state().leftovers, std::slice::from_ref(&left), "{button}");
+    }
+    // A crash lets go of the work and leaves it as it was.
+    drop(other);
+    h.get_by_label("Recover").click();
+    h.run_steps(3);
+    assert!(h.state().engine.session().track_by_name("Vocal").is_some() && h.state().leftovers.is_empty());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Discard is pressed while the window still shows the first session, which another copy just recovered.
+#[test]
+fn discard_deletes_only_the_work_it_was_clicked_on() {
+    let _one = one_at_a_time();
+    let dir = folder("recovery-discard-swapped");
+    let root = dir.join("Autosave");
+    for name in ["Vocal", "Bass"] {
+        let mut crashed = launch(&root);
+        crashed.run("track.new", json!({"name": name})).unwrap();
+        crashed.close_autosave();
+    }
+    let mut other = launch(&root);
+    let mut h = window(&root);
+    h.run_steps(3);
+    let offered = h.state().leftovers.clone();
+    let pos = h.get_by_label("Discard").rect().center();
+    h.hover_at(pos);
+    h.run_steps(3);
+    other.recover(&offered[0]);
+    for pressed in [true, false] {
+        h.event(egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() });
+    }
+    h.run_steps(1);
+    assert!(h.query_by_label("Delete all recovery versions").is_none(), "the click asked about work the window never showed");
+    assert!(offered[1].dir.join("session.scraft").is_file(), "work the window never showed was deleted");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// What `docs/mcp.md` says: until the recovered work is saved, replacing it keeps its autosave. So does
 /// quitting.
 #[test]
@@ -568,6 +697,27 @@ fn recovering_keeps_a_folder_whose_audio_could_not_be_read() {
     assert!(!app.ui.status.contains("missing"), "{}", app.ui.status);
     assert!(!left.dir.exists(), "all of it is in the new autosave now");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A second offer, "Other": a copy of the first one's folder, as work that is gone is not offered.
+fn offer_another(h: &mut Harness<'_, SoundApp>, dir: &Path) {
+    fn copy(from: &Path, to: &Path) {
+        std::fs::create_dir(to).unwrap();
+        for entry in std::fs::read_dir(from).unwrap() {
+            let entry = entry.unwrap();
+            let to = to.join(entry.file_name());
+            if entry.file_type().unwrap().is_dir() {
+                copy(&entry.path(), &to);
+            } else {
+                std::fs::copy(entry.path(), to).unwrap();
+            }
+        }
+    }
+    let mut second = h.state().leftovers[0].clone();
+    second.name = "Other".into();
+    second.dir = dir.join("Other");
+    copy(&h.state().leftovers[0].dir, &second.dir);
+    h.state_mut().leftovers.push(second);
 }
 
 /// A launch that finds an unsaved change from an earlier run, as the first test leaves it.
@@ -665,9 +815,7 @@ fn a_dialog_takes_typing_and_escape_beside_the_question() {
 fn a_held_enter_answers_one_question_only() {
     let _one = one_at_a_time();
     let (dir, _, mut h) = launch_with_a_leftover("recovery-held");
-    let mut second = h.state().leftovers[0].clone();
-    second.name = "Other".into();
-    h.state_mut().leftovers.push(second);
+    offer_another(&mut h, &dir);
     let enter = |repeat| egui::Event::Key { key: egui::Key::Enter, physical_key: None, pressed: true, repeat, modifiers: egui::Modifiers::NONE };
     h.event(enter(false));
     h.run_steps(3);
@@ -707,9 +855,7 @@ fn space_after_a_dropped_file_keeps_the_session_beside_the_question() {
 fn space_after_a_recovery_leaves_the_next_question_alone() {
     let _one = one_at_a_time();
     let (dir, _, mut h) = launch_with_a_leftover("recovery-next");
-    let mut second = h.state().leftovers[0].clone();
-    second.name = "Other".into();
-    h.state_mut().leftovers.push(second);
+    offer_another(&mut h, &dir);
     h.get_by_label("Recover").click();
     h.run_steps(3);
     h.key_press(egui::Key::Space);
@@ -765,11 +911,7 @@ fn space_in_the_frame_of_a_drop_leaves_the_question_alone() {
 fn space_during_a_take_leaves_the_next_question_alone() {
     let _one = one_at_a_time();
     let (dir, _, mut h) = launch_with_a_leftover("recovery-take");
-    let mut second = h.state().leftovers[0].clone();
-    second.name = "Other".into();
-    // Nothing there to delete: only whether it was answered counts.
-    second.dir = dir.join("Other");
-    h.state_mut().leftovers.push(second);
+    offer_another(&mut h, &dir);
     h.state_mut().engine.transport.recording = true;
     h.run_steps(2);
     h.get_by_label("Discard").click();
@@ -953,10 +1095,9 @@ fn earlier_version_opens_as_a_copy_and_keeps_newer_work() {
     // versions in the same offer so either one can be tried again.
     let offered = h.state().leftovers.clone();
     let held = soundcraft_engine::autosave::claim(&offered[0]).unwrap();
-    let why = soundcraft_engine::autosave::claim(&offered[0].earlier()[0]).err().unwrap().to_string();
     version.click();
     h.run_steps(3);
-    assert!(h.state().ui.status.contains(&why), "{}", h.state().ui.status);
+    assert_eq!(h.state().ui.status, format!("Another SoundCraft is using “{}” right now.", offered[0].name));
     assert_eq!(h.state().leftovers, offered);
     drop(held);
     h.get_by_label_contains("Open version 1").click();

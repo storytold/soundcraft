@@ -17,6 +17,8 @@ impl SoundApp {
         self.replaced_states.clear();
         self.watched_plugins.clear();
         self.export_edits.clear();
+        self.editor_states.clear();
+        self.unstored_plugins.clear();
         // What Undo changed, and where the last edit went, was the old session's too.
         self.history_moves.clear();
         self.instrument_panel_step = None;
@@ -91,6 +93,14 @@ impl SoundApp {
         self.engine.is_dirty() || !self.editor_states.is_empty() || !self.editor_instrument_params.is_empty()
     }
 
+    /// Try again to read the plugins whose last change couldn't be read, so one that can be read by
+    /// now counts as a change. One that still can't leaves the session as it is.
+    pub(crate) fn retry_unstored_plugins(&mut self) {
+        if !self.unstored_plugins.is_empty() {
+            self.capture_plugin_states();
+        }
+    }
+
     /// Every two minutes, copy a modified session, or one with a take waiting to be placed, to the
     /// autosave folder (not while recording).
     /// Timed by the wall clock: egui's stands still while the window is hidden.
@@ -101,14 +111,19 @@ impl SoundApp {
         // are read once it is over. What else changes is still saved within a second ([`Self::autosave_changes`]).
         let busy = self.engine.transport.recording || self.freeze.is_some();
         // A take plan waiting for recovery is written again too, in case its last write failed.
-        if last.elapsed().as_secs() < 120 || (!self.has_unsaved_changes() && self.take_plan.is_none()) || busy {
+        let due = self.has_unsaved_changes() || self.take_plan.is_some() || !self.unstored_plugins.is_empty();
+        if last.elapsed().as_secs() < 120 || !due || busy {
             return;
         }
+        // Set also when there turns out to be nothing to save: reading every plugin can take long, so a
+        // plugin that still can't be read waits two minutes for its next try too.
         self.last_autosave = Some(std::time::Instant::now());
         self.capture_plugin_states();
-        // Not waited for: writing a big session, or to a slow disk, would stop the window that long.
-        // `autosave_changes` reports a failure.
-        self.queue_autosave(dir);
+        if self.has_unsaved_changes() || self.take_plan.is_some() {
+            // Not waited for: writing a big session, or to a slow disk, would stop the window that long.
+            // `autosave_changes` reports a failure.
+            self.queue_autosave(dir);
+        }
     }
 
     /// Whether the status shows Stop's notice of a take it couldn't read and that the autosave
@@ -344,7 +359,11 @@ impl SoundApp {
         }
         self.settle_take_tail();
         let asked_to_drop = self.quit_requested && !self.quit_keeps_work && self.recovery_retention != RecoveryRetention::UnsavedCommand;
-        let write = self.take_plan.is_some() || (self.has_unsaved_changes() && (recording || !asked_to_drop));
+        let keeps = recording || !asked_to_drop;
+        if keeps {
+            self.retry_unstored_plugins();
+        }
+        let write = self.take_plan.is_some() || (self.has_unsaved_changes() && keeps);
         if write {
             self.editor_poll_due = true;
             self.apply_editor_edits();
@@ -384,6 +403,10 @@ impl SoundApp {
         // A punch still in its tail is unsaved work too: placed before anything asks for that.
         if id == "session.recovery.open" {
             self.settle_take_tail();
+            if !self.engine.transport.recording {
+                // So is a plugin's change that couldn't be read and may be readable by now.
+                self.retry_unstored_plugins();
+            }
         }
         let left = soundcraft_engine::recovery::target(&self.engine, id, params, self.has_unsaved_changes());
         let done = left.map_err(|e| e.to_string()).and_then(|left| {
@@ -425,7 +448,20 @@ impl SoundApp {
             self.ui.say(status.clone());
             status
         })?;
+        self.recover_claimed(left, claim, by_command)
+    }
+
+    /// Recover `left`, which `claim` holds until it is recovered and autosaved again, so no other
+    /// SoundCraft opens it meanwhile. The caller has made sure that nothing is being recorded.
+    pub(crate) fn recover_claimed(
+        &mut self,
+        left: &soundcraft_engine::autosave::Leftover,
+        claim: soundcraft_engine::autosave::Claim,
+        by_command: bool,
+    ) -> Result<serde_json::Value, String> {
         self.settle_take_tail();
+        // A plugin's change that couldn't be read may be readable by now. Before the take is kept, which writes the autosave.
+        self.retry_unstored_plugins();
         let (mut keep_current, take_note) = self.preserve_unplaced_take()?;
         if !keep_current && self.autosave_dir.is_some() && self.has_unsaved_changes() {
             self.capture_plugin_states();
