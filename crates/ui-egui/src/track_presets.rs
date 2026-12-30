@@ -44,10 +44,18 @@ pub(crate) fn save_form(ui: &mut egui::Ui, name: &mut String, dir: &Path, confir
     ui.separator();
     let mut replace = enter;
     ui.horizontal(|ui| {
-        if ui.button(crate::localization::text("Cancel")).clicked() {
+        let cancel = ui.button(crate::localization::text("Cancel"));
+        let button = ui.add(egui::Button::new(egui::RichText::new(crate::localization::text("Replace")).strong()).fill(t.accent));
+        // Replace takes the focus, so Enter answers the question; not a held Enter's repeats, which
+        // would answer it as it appears.
+        if !crate::dialogs::focus_is_in_dialog(ui.ctx(), ui.layer_id()) {
+            button.request_focus();
+        }
+        if cancel.clicked() {
             *confirm = false;
             replace = false;
-        } else if ui.add(egui::Button::new(egui::RichText::new(crate::localization::text("Replace")).strong()).fill(t.accent)).clicked() {
+            crate::dialogs::refocus_name_field(ui.ctx());
+        } else if button.clicked() && (button.clicked_by(egui::PointerButton::Primary) || !crate::dialogs::only_key_repeats(ui)) {
             replace = true;
         }
     });
@@ -63,7 +71,8 @@ pub(crate) fn save(app: &mut SoundApp, track: TrackId, name: &str, dir: &Path, r
     }
     // `track.save_preset` writes the file but doesn't create its folder.
     std::fs::create_dir_all(dir).map_err(|e| crate::localized_format!("Couldn't create {folder}: {error}", folder = dir.display(), error = e))?;
-    app.run("track.save_preset", json!({"path": file.to_string_lossy(), "track": track.0})).map_err(|e| crate::localization::error_text(&e))?;
+    let params = json!({"path": file.to_string_lossy(), "track": track.0, "replace": replace});
+    app.run("track.save_preset", params).map_err(|e| crate::localization::error_text(&e))?;
     Ok(true)
 }
 
@@ -72,19 +81,6 @@ pub(crate) fn open_recall(app: &mut SoundApp) {
     let path = dir(app).map(|d| format!("{}/", d.display())).unwrap_or_default();
     let title = "Track — Recall Track Preset from File".into();
     app.dialogs.set(Dialog::PathPrompt { cmd: "track.load_preset".into(), title, path, key: "path".into() });
-}
-
-/// The Track menu's items after Save Track Preset...: the Recall Track Preset submenu and a path
-/// prompt for a preset outside the folder, both for the selected tracks.
-pub(crate) fn track_menu(app: &mut SoundApp, ui: &mut egui::Ui) {
-    let tracks: Vec<u64> = app.engine.session().edit.selected_tracks.iter().map(|t| t.0).collect();
-    ui.add_enabled_ui(!tracks.is_empty(), |ui| {
-        recall_menu(app, ui, &tracks);
-        if ui.button(crate::localization::text("Recall Track Preset from File...")).clicked() {
-            open_recall(app);
-            ui.close();
-        }
-    });
 }
 
 /// A track name's menu items: Save Track Preset... for that track (desktop only), and the Recall
@@ -97,26 +93,29 @@ pub(crate) fn name_menu(app: &mut SoundApp, ui: &mut egui::Ui, id: TrackId, trac
     recall_menu(app, ui, tracks);
 }
 
+/// What a Recall Track Preset menu lists: the folder and the names of the presets in it, or the line
+/// it shows instead.
+pub(crate) fn listing(app: &SoundApp, ui: &egui::Ui) -> Result<(PathBuf, std::sync::Arc<[String]>), String> {
+    let dir = dir(app).ok_or_else(|| crate::localization::text("Track presets need the desktop app").to_owned())?;
+    let names = crate::listed_presets(ui, &dir).map_err(|e| e.to_string())?;
+    if names.is_empty() {
+        return Err(crate::localization::text("No Track Presets").to_owned());
+    }
+    Ok((dir, names))
+}
+
 /// The Recall Track Preset submenu: the presets in the folder, recalled onto `tracks`. A folder that
 /// can't be read says why in the menu, a preset that can't be recalled in the status line
 /// (`SoundApp::run`).
 fn recall_menu(app: &mut SoundApp, ui: &mut egui::Ui, tracks: &[u64]) {
     ui.menu_button(crate::localization::text("Recall Track Preset"), |ui| {
-        let Some(dir) = dir(app) else {
-            ui.add_enabled(false, egui::Button::new(crate::localization::text("Track presets need the desktop app")));
-            return;
-        };
-        let names = match crate::listed_presets(ui, &dir) {
-            Ok(names) => names,
-            Err(e) => {
-                ui.add_enabled(false, egui::Button::new(&*e));
+        let (dir, names) = match listing(app, ui) {
+            Ok(listed) => listed,
+            Err(why) => {
+                ui.add_enabled(false, egui::Button::new(why));
                 return;
             }
         };
-        if names.is_empty() {
-            ui.add_enabled(false, egui::Button::new(crate::localization::text("No Track Presets")));
-            return;
-        }
         for n in names.iter() {
             if ui.button(n).clicked() {
                 let path = dir.join(format!("{n}.json"));
@@ -125,6 +124,16 @@ fn recall_menu(app: &mut SoundApp, ui: &mut egui::Ui, tracks: &[u64]) {
             }
         }
     });
+}
+
+/// The status line after a Save or Recall Track Preset: the audio a preset went without (the
+/// Sampler's sample, an IR Reverb's impulse response), so it doesn't look complete, then what the
+/// recall did about its sends' buses (`recall_note`). None when there is nothing to say.
+pub(crate) fn result_note(result: &serde_json::Value) -> Option<String> {
+    let without_audio = result["incomplete_samples"].is_array() || result["missing_samples"].is_array();
+    let warning = result["warning"].as_str().filter(|_| without_audio).map(crate::localization::error_text);
+    let notes: Vec<String> = warning.into_iter().chain(recall_note(result)).collect();
+    (!notes.is_empty()).then(|| notes.join(" · "))
 }
 
 /// The status line after a recall that made buses for its sends (`created_buses`) or left sends

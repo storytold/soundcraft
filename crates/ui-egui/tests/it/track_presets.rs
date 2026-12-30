@@ -12,6 +12,8 @@ use soundcraft_ui_egui::dialogs::Dialog;
 use soundcraft_ui_egui::{Services, SoundApp, menus};
 use std::path::PathBuf;
 
+use crate::track_name_menu::host_click;
+
 /// The demo session, with presets kept in a fresh folder and a "Bass Chain" preset saved from Bass
 /// (its compressor and fader) into it.
 fn app(test: &str) -> (SoundApp, PathBuf) {
@@ -81,7 +83,7 @@ fn save_track_preset_asks_for_a_name_and_saves_into_the_folder() {
     // is the track `track.save_preset` writes.
     let clip = |app: &SoundApp, track: &str| app.engine.session().track_by_name(track).unwrap().clips()[0].id.0;
     let (hats, kick) = (clip(&app, "Hats"), clip(&app, "Kick"));
-    app.run("edit.select", json!({"clips": [hats, kick]})).unwrap();
+    app.run("edit.select", json!({"clips": [hats, kick], "exact": true})).unwrap();
     assert_eq!(app.engine.session().track_by_name("Hats").map(|t| t.id), app.engine.session().edit.selected_tracks.first().copied());
     menus::invoke_menu(&mut app, "track.save_preset", "Track > Save Track Preset...");
     let kick = app.engine.session().track_by_name("Kick").unwrap().id;
@@ -214,9 +216,11 @@ fn the_track_menu_recalls_a_preset_onto_the_selected_tracks_in_one_undo_step() {
     let volume = |app: &SoundApp| app.engine.session().track_by_name("Hats").unwrap().mixer.volume_db;
     let before = volume(&app);
     let mut h = harness(app);
-    h.get_by_label("Track").click();
-    h.run_steps(3);
-    recall(&mut h);
+    // A menu bar row reaches the app through the runtime's frame output, so click as the host does.
+    for label in ["Track", "Recall Track Preset", "Bass Chain"] {
+        let at = h.get_by_label(label).rect().center();
+        host_click(&mut h, at);
+    }
     assert!(compressor(h.state(), "Hats"));
     assert_eq!(volume(h.state()), -5.0, "the whole preset, fader included");
     assert_eq!(menus::live_label(h.state(), Some("edit.undo")).as_deref(), Some("Undo Recall Track Preset"));

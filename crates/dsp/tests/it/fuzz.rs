@@ -33,6 +33,16 @@ proptest! {
         prop_assert!(io.iter().flatten().all(|v| v.is_finite()), "{} produced non-finite output", info.id);
     }
 
+    /// Any typed text reads as a finite value or as nothing, for any parameter.
+    #[test]
+    fn param_text_survives_any_input(which in 0usize..4096, text in ".{0,40}") {
+        let all: Vec<_> = plugins().iter().flat_map(|p| p.params).collect();
+        let p = all[which % all.len()];
+        if let Some(v) = p.parse(&text) {
+            prop_assert!(v.is_finite(), "{} read {text:?} as {v}", p.id);
+        }
+    }
+
     /// Offline helpers accept any arguments without panicking.
     #[test]
     fn offline_survives_random_args(
