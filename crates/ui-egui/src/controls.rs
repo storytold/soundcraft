@@ -137,8 +137,8 @@ fn caption(ui: &mut Ui, text: WidgetText, mode: TextWrapMode) -> Response {
     }
     response
 }
-fn paint_text(ui: &mut Ui, galley: &egui::Galley, id: egui::Id, rect: egui::Rect, how: Elide, ink: Color32) -> Response {
-    let runs: Vec<_> = galley
+fn text_runs(galley: &egui::Galley, ink: Color32) -> Vec<DocRun<'_>> {
+    galley
         .job
         .sections
         .iter()
@@ -156,7 +156,10 @@ fn paint_text(ui: &mut Ui, galley: &egui::Galley, id: egui::Id, rect: egui::Rect
             span.strikethrough = !f.strikethrough.is_empty();
             span
         })
-        .collect();
+        .collect()
+}
+fn paint_text(ui: &mut Ui, galley: &egui::Galley, id: egui::Id, rect: egui::Rect, how: Elide, ink: Color32) -> Response {
+    let runs = text_runs(galley, ink);
     let response = Text::spans(&runs).id(id).elide(how).show_at(ui, rect);
     if galley.job.text.is_empty() {
         // An empty caption would own no accessibility node, so the live region some callers hang on it (the plugin
@@ -311,12 +314,12 @@ impl Widget for Action {
                 let start = egui::pos2(rect.left() + pad.x, rect.center().y - text.size().y / 2.);
                 // Keep the row's trailing padding available for glyphs that overhang their advance.
                 let area = egui::Rect::from_min_size(start, egui::vec2((rect.right() - start.x).max(text.size().x), text.size().y));
-                let face = paint_text(ui, &text, id.with("caption"), area, Elide::Off, ink);
-                // The action above already exposes the name and toggle state.
-                ui.ctx().accesskit_node_builder(face.id, |node| {
-                    node.clear_value();
-                    node.set_hidden();
-                });
+                // The row owns the accessible name and selection. Draw its document runs directly
+                // so each item has one focus stop and needs no second, hidden text component.
+                let env = craft_ui::runtime::env::Env::of(ui);
+                let painter = craft_ui::primitives::ContentPainterCx::new(ui.painter().clone(), &env, Default::default());
+                let runs = text_runs(&text, ink);
+                painter.with_draw(|draw| draw.doc(area, &craft_ui::primitives::DocText::new(&runs)));
             }
             return response;
         }
