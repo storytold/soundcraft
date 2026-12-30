@@ -496,6 +496,13 @@ mod tests {
         // Without any sign of the overread, unflagged answers stand, the last channel's too.
         let honest = [Some(7); MIDI_CHANNELS];
         assert_eq!(program_assignments(honest, bank, |_| false), honest);
+        // Only channel 3 shows the overread: it and the last channel are refused, the others stand.
+        let mut one = [Some(7); MIDI_CHANNELS];
+        one[2] = Some(103);
+        let mut kept = one;
+        kept[2] = None;
+        kept[MIDI_CHANNELS - 1] = None;
+        assert_eq!(program_assignments(one, bank, |_| false), kept);
     }
 
     #[test]
