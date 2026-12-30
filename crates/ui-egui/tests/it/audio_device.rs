@@ -1,5 +1,8 @@
 //! `ui.audio_device`: the audio device choice is kept only once the devices reopen with it.
-use egui::{accesskit::Role, vec2};
+use egui::{
+    accesskit::{Role, Toggled},
+    vec2,
+};
 use egui_kittest::{
     Harness,
     kittest::{NodeT, Queryable},
@@ -491,4 +494,32 @@ fn further_outputs_are_chosen_by_command() {
     }
     app.run("ui.audio_device", json!({"extra_outputs": null})).unwrap();
     assert!(app.ui.audio.extra_outputs.is_empty());
+}
+
+#[test]
+fn several_cores_are_the_default_and_can_be_switched_off() {
+    const LABEL: &str = "Play on several cores";
+    let mut h =
+        Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(vec2(1600.0, 1000.0)).build_ui_state(
+            |ui, app: &mut SoundApp| {
+                app.logic(&ui.ctx().clone());
+                app.ui(ui);
+            },
+            new_app(),
+        );
+    h.state_mut().ui.show_playback_engine = true;
+    h.run_steps(3);
+    let on = |h: &Harness<'_, SoundApp>| h.get_by_role_and_label(Role::CheckBox, LABEL).accesskit_node().toggled() == Some(Toggled::True);
+    assert!(on(&h));
+    h.get_by_role_and_label(Role::CheckBox, LABEL).click();
+    h.run_steps(3);
+    assert!(!on(&h));
+    assert!(!h.state().ui.audio.one_core, "nothing changes before Apply");
+    h.get_by_role_and_label(Role::Button, "Apply").click();
+    h.run_steps(3);
+    assert!(h.state().ui.audio.one_core);
+    let r = h.state_mut().run("ui.audio_device", json!({"one_core": false})).unwrap();
+    assert!(r["cores"]["in_use"].as_u64() > Some(1) || r["cores"]["why"] != "chosen", "{r}");
+    h.run_steps(3);
+    assert!(on(&h), "the window follows a command");
 }

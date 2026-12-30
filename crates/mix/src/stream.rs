@@ -47,6 +47,11 @@ const RUN: u64 = 4;
 /// (or starts) in the block being rendered. A source played by more clips at once than this
 /// reads ahead for the first ones only.
 const HINTS: usize = 8;
+/// Render rounds whose hints count as playing now. Helpers render tracks up to four blocks ahead, each track at its own
+/// pace, so clips of one source on several tracks ask for rounds this far apart, in any order.
+const ROUNDS_KEPT: u64 = 6;
+/// Rounds with room for hints: more than are kept, so what is read is not being written over.
+const HINT_ROUNDS: usize = 8;
 /// Times [`StreamedAudio::playing`] looks again when the audio thread went on meanwhile.
 const HINT_TRIES: usize = 4;
 /// Cue positions kept cached at once: two clips on one source can cue different places at a loop
@@ -223,6 +228,11 @@ pub fn stream_cache_default() -> u64 {
     *DEFAULT
 }
 
+/// The processor cores this computer has, however many threads each runs, if the system says.
+pub fn physical_cores() -> Option<usize> {
+    sysinfo::System::physical_core_count().ok()
+}
+
 /// The memory this computer has, in bytes, or what a Linux cgroup (a container, a systemd scope)
 /// lets the app use of it.
 fn installed_memory() -> Option<u64> {
@@ -298,6 +308,46 @@ enum Backing {
     Mono(MonoRead),
 }
 
+/// The hints of one render round. Several threads write them: the audio thread, and the helpers that render ahead.
+struct HintRound {
+    /// The round's number, and the slots taken in it by clips about to start and by clips that play, in one value so
+    /// that whoever comes first starts the round and no slot is given twice.
+    taken: AtomicU64,
+    /// Each frame with the number of the round it was written in, 0 for none.
+    slots: [(AtomicU64, AtomicU64); HINTS],
+}
+
+impl HintRound {
+    fn new() -> Self {
+        HintRound { taken: AtomicU64::new(0), slots: std::array::from_fn(|_| (AtomicU64::new(IDLE), AtomicU64::new(0))) }
+    }
+
+    /// The number of the round of mixer block `block`: never 0.
+    fn number(block: u64) -> u64 {
+        (block & (u64::MAX >> 17)) + 1
+    }
+
+    /// A slot in round `number` for a clip that plays, from the first one up, or for one about to start, from the last
+    /// one down while it is free.
+    fn slot(&self, number: u64, playing: bool) -> Option<&(AtomicU64, AtomicU64)> {
+        let mut now = self.taken.load(Ordering::Relaxed);
+        loop {
+            let (upcoming, plays) = if now >> 16 == number { ((now >> 8) & 0xff, now & 0xff) } else { (0, 0) };
+            let (upcoming, plays, slot) = if playing {
+                (upcoming, (plays + 1).min(0xff), Some(plays))
+            } else {
+                let up = (upcoming + 1).min(0xff);
+                (up, plays, (HINTS as u64).checked_sub(up).filter(|slot| *slot >= plays))
+            };
+            let next = (number << 16) | (upcoming << 8) | plays;
+            match self.taken.compare_exchange_weak(now, next, Ordering::Relaxed, Ordering::Relaxed) {
+                Ok(_) => return self.slots.get(usize::try_from(slot?).ok()?),
+                Err(other) => now = other,
+            }
+        }
+    }
+}
+
 /// A PCM file played from disk: blocks are read on demand into a bounded cache, and a worker
 /// thread reads ahead of what the audio thread plays, so the audio thread never waits on a file.
 pub struct StreamedAudio {
@@ -319,17 +369,10 @@ pub struct StreamedAudio {
     /// other: one copy is always readable, so a busy cache never plays as silence.
     view: [View; 2],
     front: AtomicUsize,
-    /// Frames the clips of the latest two render rounds play from, each with the round it was
-    /// written in ([`StreamedAudio::hint`]): odd rounds write one half and even rounds the other,
-    /// so the last whole round stays readable while the next is written.
-    hints: [[(AtomicU64, AtomicU64); HINTS]; 2],
-    /// Count of render rounds seen, and the mixer block ([`next_render_round`]) of the latest one.
-    round: AtomicU64,
+    /// Frames the clips of the latest render rounds play from ([`StreamedAudio::hint`]).
+    hints: [HintRound; HINT_ROUNDS],
+    /// The mixer block ([`next_render_round`]) of the latest hint.
     round_block: AtomicU64,
-    /// Slots taken this round by clips that play, from the first slot up, and by clips about to
-    /// start, from the last slot down.
-    next_hint: AtomicUsize,
-    next_upcoming: AtomicUsize,
     cues: [AtomicU64; CUES],
     next_cue: AtomicUsize,
     /// Held by a test to keep the worker off this stream; the worker holds it while it prefetches.
@@ -608,55 +651,39 @@ impl StreamedAudio {
     }
 
     /// Asks the worker to read ahead from `frame` for a clip of the mixer block being rendered
-    /// ([`next_render_round`]). The first hint of a new block starts a new round, so every clip of
-    /// one block keeps its own slot (up to [`HINTS`]) instead of overwriting the others. A clip
-    /// that plays (`playing`) takes a slot from the first one up, before any clip about to start,
-    /// which only takes a slot from the last one down while one is free: a playing clip is never
-    /// left without read-ahead by clips that have not started. Only the audio thread writes.
+    /// ([`next_render_round`]). Every clip of one block keeps its own slot (up to [`HINTS`]) instead of overwriting
+    /// the others. A clip that plays (`playing`) takes a slot from the first one up, before any clip about to start,
+    /// which only takes a slot from the last one down while one is free: a playing clip is never left without
+    /// read-ahead by clips that have not started. The audio thread and its helpers write, each for its own block.
     fn hint(&self, frame: u64, playing: bool) {
         let block = render_round();
         self.budget.round.store(block, Ordering::Relaxed);
-        let mut round = self.round.load(Ordering::Relaxed);
-        if self.round_block.swap(block, Ordering::Relaxed) != block || round == 0 {
-            round += 1;
-            self.next_hint.store(0, Ordering::Relaxed);
-            self.next_upcoming.store(0, Ordering::Relaxed);
-            self.round.store(round, Ordering::Release);
-        }
-        let slot = if playing {
-            self.next_hint.fetch_add(1, Ordering::Relaxed)
-        } else {
-            let from_end = self.next_upcoming.fetch_add(1, Ordering::Relaxed);
-            match HINTS.checked_sub(from_end + 1) {
-                Some(slot) if slot >= self.next_hint.load(Ordering::Relaxed) => slot,
-                _ => return,
-            }
-        };
-        if let Some((h, r)) = self.hints.get((round & 1) as usize).and_then(|half| half.get(slot)) {
+        let number = HintRound::number(block);
+        if let Some(round) = self.hints.get((number % HINT_ROUNDS as u64) as usize)
+            && let Some((h, r)) = round.slot(number, playing)
+        {
             h.store(frame, Ordering::Release);
-            r.store(round, Ordering::Release);
+            r.store(number, Ordering::Release);
         }
+        self.round_block.store(block, Ordering::Release);
     }
 
-    /// The playback hints of the latest round, which may still be being written, and of the whole
-    /// round before it: a frame that plays is never missing, or its block could be evicted.
+    /// The hints of the last [`ROUNDS_KEPT`] rounds, the latest of which may still be being written: a frame that plays
+    /// is never missing, or its block could be evicted.
     fn playing(&self) -> Vec<u64> {
-        let mut frames = Vec::with_capacity(4 * HINTS);
+        let mut frames = Vec::with_capacity(HINT_ROUNDS * HINTS);
         for _ in 0..HINT_TRIES {
-            let round = self.round.load(Ordering::Acquire);
-            // The older half first: if the next round is already overwriting it, `round` was whole
-            // before that, and its half is read after.
-            let halves = if round & 1 == 0 { [1, 0] } else { [0, 1] };
-            for (h, r) in halves.iter().filter_map(|&n: &usize| self.hints.get(n)).flatten() {
+            let latest = self.round_block.load(Ordering::Acquire);
+            let number = HintRound::number(latest);
+            for (h, r) in self.hints.iter().flat_map(|round| &round.slots) {
                 let r = r.load(Ordering::Acquire);
                 let frame = h.load(Ordering::Acquire);
-                if r > 0 && r + 1 >= round && frame != IDLE {
+                if r > 0 && r.abs_diff(number) < ROUNDS_KEPT && frame != IDLE {
                     frames.push(frame);
                 }
             }
-            // One more round may have begun. After two, the half of `round` may have been
-            // overwritten too.
-            if self.round.load(Ordering::Acquire) <= round + 1 {
+            // After more rounds than that, one that was read may have been overwritten before.
+            if self.round_block.load(Ordering::Acquire).abs_diff(latest) <= HINT_ROUNDS as u64 - ROUNDS_KEPT {
                 break;
             }
         }
@@ -669,7 +696,7 @@ impl StreamedAudio {
     /// cued block and the next one. A stream that stopped playing wants only its cued blocks.
     fn wanted_ranked(&self) -> Vec<(u64, u64)> {
         let blocks = self.frames.div_ceil(STREAM_BLOCK as u64);
-        // Both rounds name a clip, mostly in the same block.
+        // Every round names a clip, mostly in the same block.
         let mut playing: Vec<u64> = self.playing().into_iter().map(|f| f / STREAM_BLOCK as u64).collect();
         playing.sort_unstable();
         playing.dedup();
@@ -687,7 +714,7 @@ impl StreamedAudio {
         ranked.sort_by_key(|r| r.0);
         let mut want = Vec::with_capacity(STREAM_CACHE_BLOCKS);
         for (rank, idx) in ranked {
-            // After a jump the clips' old places and their new ones are essential for one round.
+            // After a jump the clips' old places and their new ones are essential for some rounds.
             let room = rank <= ESSENTIAL || want.len() < STREAM_CACHE_BLOCKS;
             if idx < blocks && room && !want.iter().any(|w: &(u64, u64)| w.1 == idx) {
                 want.push((rank, idx));
@@ -1463,11 +1490,8 @@ fn register(
         cache: Mutex::default(),
         view: std::array::from_fn(|_| RwLock::new(Vec::with_capacity(STREAM_CACHE_BLOCKS + 1))),
         front: AtomicUsize::new(0),
-        hints: std::array::from_fn(|_| std::array::from_fn(|_| (AtomicU64::new(IDLE), AtomicU64::new(0)))),
-        round: AtomicU64::new(0),
+        hints: std::array::from_fn(|_| HintRound::new()),
         round_block: AtomicU64::new(IDLE),
-        next_hint: AtomicUsize::new(0),
-        next_upcoming: AtomicUsize::new(0),
         cues: std::array::from_fn(|_| AtomicU64::new(IDLE)),
         next_cue: AtomicUsize::new(0),
         #[cfg(test)]
@@ -1533,7 +1557,13 @@ pub(crate) fn next_render_round() {
     RENDER_ROUND.with(|r| r.set(r.get().wrapping_add(1)));
 }
 
-fn render_round() -> u64 {
+/// Makes `round` this thread's hint round: a helper that renders ahead gives every track's block at
+/// the same time the same round, whichever helper renders it.
+pub(crate) fn set_render_round(round: u64) {
+    RENDER_ROUND.with(|r| r.set(round));
+}
+
+pub(crate) fn render_round() -> u64 {
     RENDER_ROUND.with(std::cell::Cell::get)
 }
 
@@ -2059,6 +2089,26 @@ mod tests {
             stop.store(true, Ordering::Relaxed);
             assert_eq!(lost, 0);
         });
+    }
+
+    /// Helpers render tracks ahead each at its own pace: one is rounds ahead when another starts.
+    #[test]
+    fn clips_of_one_file_on_two_tracks_stay_wanted_in_any_order_of_their_rounds() {
+        let _own = own_budget(STREAM_CACHE_DEFAULT);
+        let (_audio, st) = mono_streams(1, 40).remove(0);
+        let _paused = lock(&st.gate);
+        let now = render_round();
+        for (block, rounds) in [(20, 3..=4), (3, 1..=1)] {
+            for ahead in rounds {
+                set_render_round(now + ahead);
+                st.hint(block * STREAM_BLOCK as u64, true);
+            }
+        }
+        let playing = |block| st.wanted_ranked().contains(&(0, block));
+        assert!(playing(3) && playing(20), "{:?}", st.wanted_ranked());
+        set_render_round(now + 100);
+        st.hint(3 * STREAM_BLOCK as u64, true);
+        assert!(playing(3) && !playing(20), "what stopped long ago is let go of");
     }
 
     /// Play was pressed while another thread was choosing what to evict.

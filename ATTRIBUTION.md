@@ -96,7 +96,7 @@ The FreeBSD build uses [Storytold’s CPAL 0.18.2 fork](https://github.com/story
 
 ## Audio thread priority
 
-Linux builds use [thread-priority 3.1.1](https://crates.io/crates/thread-priority/3.1.1) by Victor Polevoy (MIT) to ask for realtime priority. Its licence is in `NOTICE`.
+Linux and FreeBSD builds use [thread-priority 3.1.1](https://crates.io/crates/thread-priority/3.1.1) by Victor Polevoy (MIT) to ask for realtime priority. Windows and macOS builds use [audio_thread_priority 0.35.1](https://crates.io/crates/audio_thread_priority/0.35.1) by Paul Adenot (MPL-2.0). Both notices are in `NOTICE`.
 
 ## Captured amps
 

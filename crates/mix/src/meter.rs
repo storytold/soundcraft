@@ -14,6 +14,62 @@ pub struct StripMeter {
     pub gain_reduction_db: f32,
     pub plugin_failures: PluginFailures,
     pub late: Late,
+    /// What the track's source and inserts take to render.
+    pub cost: Cost,
+}
+
+/// The time a track's clips, instrument and inserts took to render, beside the audio rendered in it. On several cores
+/// that is time on whichever core did it, so the shares of all tracks can add up to more than one.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Cost {
+    /// Seconds spent rendering, and seconds of audio rendered, since the reader last took them.
+    pub spent: f32,
+    pub audio: f32,
+    /// The heaviest block: its share of the time it lasts.
+    pub peak: f32,
+    /// Another thread rendered the last block, ahead of the audio thread.
+    pub helper: bool,
+}
+
+impl Cost {
+    pub(crate) fn note(&mut self, spent: f32, helper: bool, frames: usize, rate: f32) {
+        let audio = frames as f32 / rate.max(1.0);
+        *self = Cost { spent, audio, peak: if audio > 0.0 { spent / audio } else { 0.0 }, helper };
+    }
+
+    fn add(&mut self, o: &Cost) {
+        *self = Cost {
+            spent: self.spent + o.spent,
+            audio: self.audio + o.audio,
+            peak: self.peak.max(o.peak),
+            helper: if o.audio > 0.0 { o.helper } else { self.helper },
+        };
+    }
+}
+
+/// Times a track's rendering. The web has no clock on its audio thread: always 0 there.
+pub(crate) struct Stopwatch {
+    #[cfg(not(target_arch = "wasm32"))]
+    began: std::time::Instant,
+}
+
+impl Stopwatch {
+    pub(crate) fn start() -> Self {
+        Stopwatch {
+            #[cfg(not(target_arch = "wasm32"))]
+            began: std::time::Instant::now(),
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn seconds(&self) -> f32 {
+        self.began.elapsed().as_secs_f32()
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) fn seconds(&self) -> f32 {
+        0.0
+    }
 }
 
 /// How far behind the playhead, in samples, the sound is that a strip's fader and sends act on: the plugins and buses
@@ -40,6 +96,7 @@ impl StripMeter {
         self.gain_reduction_db = o.gain_reduction_db;
         self.plugin_failures = o.plugin_failures;
         self.late = o.late;
+        self.cost = o.cost;
     }
 
     /// Fold another (later) measurement in: per-channel peaks and the gain reduction keep their
@@ -61,6 +118,7 @@ impl StripMeter {
         self.gain_reduction_db = max_level(self.gain_reduction_db, o.gain_reduction_db);
         self.plugin_failures = o.plugin_failures;
         self.late = o.late;
+        self.cost.add(&o.cost);
     }
 
     /// Zero the levels (peaks and gain reduction) after a reader took them, keeping the channel
@@ -69,6 +127,7 @@ impl StripMeter {
         self.peak = [0.0; 2];
         self.peaks.iter_mut().for_each(|p| *p = 0.0);
         self.gain_reduction_db = 0.0;
+        self.cost = Cost::default();
     }
 
     pub(crate) fn measure(&mut self, bufs: &[Vec<f32>], frames: usize, gr: f32) {

@@ -26,6 +26,11 @@ sysinfo = { version = "0.40.5", default-features = false, features = ["system"] 
 
 [target.'cfg(target_os = "linux")'.dependencies]
 rustix = { version = "1", features = ["process"] }
+
+[target.'cfg(any(windows, target_os = "macos"))'.dependencies]
+audio_thread_priority.workspace = true
+
+[target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies]
 thread-priority.workspace = true
 
 # Needs the main thread, where the standard harness runs no test.

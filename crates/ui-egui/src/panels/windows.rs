@@ -6,6 +6,7 @@ use egui::{Color32, Sense, vec2};
 use serde_json::{Value, json};
 use soundcraft_model::{AutomationMode, ClipContent, SESSION_EXTENSION};
 use soundcraft_playback::AudioConfig;
+use soundcraft_playback::cores::{CoresInUse, OneCore};
 use soundcraft_playback::devices::{AudioSystem, DeviceInfo, open_name};
 use std::sync::{Arc, OnceLock};
 
@@ -249,8 +250,36 @@ fn system_usage(app: &mut SoundApp, ctx: &egui::Context) {
         } else {
             ui.label(disk);
         }
+        ui.separator();
+        track_loads(app, ui);
     });
     app.ui.show_system_usage = open;
+}
+
+/// The tracks by how much processing they take.
+fn track_loads(app: &SoundApp, ui: &mut egui::Ui) {
+    ui.strong(crate::localization::text("Tracks by load"));
+    let loads = app.track_loads.heaviest(app.engine.session());
+    if loads.is_empty() {
+        ui.label(crate::localization::text("Play the session to measure its tracks."));
+        return;
+    }
+    ui.label(crate::localization::text("Shares of one processor core. Together they can pass 100% when several cores play."));
+    egui::ScrollArea::vertical().max_height(220.0).show(ui, |ui| {
+        egui::Grid::new("track-loads").num_columns(4).striped(true).show(ui, |ui| {
+            for heading in ["Track", "Average", "Peak", "Core"] {
+                ui.strong(crate::localization::text(heading));
+            }
+            ui.end_row();
+            for t in loads {
+                ui.label(&t.name);
+                ui.label(load_pct(t.average));
+                ui.label(load_pct(t.peak));
+                ui.label(crate::localization::text(if t.helper { "helper" } else { "audio thread" }));
+                ui.end_row();
+            }
+        });
+    });
 }
 
 /// Why System Usage has no audio load to show. `player` is the running player's silent flag, if
@@ -1296,6 +1325,15 @@ fn playback_engine_with_systems(app: &mut SoundApp, ctx: &egui::Context, systems
         });
         ui.add_space(4.0);
         ui.horizontal(|ui| {
+            if cfg!(not(target_arch = "wasm32")) {
+                let mut several = !draft.one_core;
+                crate::widgets::checkbox(ui, &mut several, crate::localization::text("Play on several cores")).on_hover_text(
+                    crate::localization::text(
+                        "Shares the tracks between processor cores, so big sessions play with fewer dropouts. Plugin knobs are heard a few milliseconds later.",
+                    ),
+                );
+                draft.one_core = !several;
+            }
             if ui.add_enabled(!waiting, egui::Button::new(crate::localization::text("Refresh devices"))).clicked() {
                 refresh = true;
             }
@@ -1380,6 +1418,14 @@ fn playback_engine_with_systems(app: &mut SoundApp, ctx: &egui::Context, systems
                 ui.label(crate::localization::text("samples"));
             });
             ui.end_row();
+            if let Some(cores) = app.player().filter(|p| !p.silent).map(soundcraft_playback::Player::cores) {
+                ui.label(crate::localization::text("Playing on"));
+                let text = egui::RichText::new(cores_text(cores));
+                // What the user chose, or what the computer has, needs no attention.
+                let trouble = matches!(cores, Err(OneCore::NoPriority | OneCore::NotAnswering(_)));
+                ui.label(if trouble { text.color(ui.visuals().warn_fg_color) } else { text });
+                ui.end_row();
+            }
             ui.label(crate::localization::text("Session rate"));
             let sr = app.engine.session().sample_rate.hz();
             let note = app
@@ -1450,20 +1496,28 @@ fn playback_engine_with_systems(app: &mut SoundApp, ctx: &egui::Context, systems
 /// dropout can count in both, so don't add them up. `reset: true` returns the current values, then
 /// clears them; `audio.health` keeps its own counts.
 /// Without an audio device `measured` is false.
+/// `tracks` lists what each active track's clips, instrument and inserts take, the heaviest first: `average` and `peak`
+/// over the last seconds played, as shares of one core's time (together they can pass 1), and whether a `helper` core
+/// renders it ahead of the audio thread. Muted tracks are rendered too. Empty until something was played.
 pub fn audio_load_command(app: &mut SoundApp, p: &serde_json::Value) -> Result<serde_json::Value, String> {
-    let Some(player) = &app.player else {
-        return serde_json::to_value(soundcraft_playback::AudioLoad::default()).map_err(|e| e.to_string());
-    };
     let reset = p.get("reset").and_then(serde_json::Value::as_bool) == Some(true);
-    let load = if reset { player.take_audio_load() } else { player.audio_load() };
-    serde_json::to_value(load).map_err(|e| e.to_string())
+    let load = app.player.as_ref().map(|p| if reset { p.take_audio_load() } else { p.audio_load() }).unwrap_or_default();
+    let mut reply = serde_json::to_value(load).map_err(|e| e.to_string())?;
+    if let Some(reply) = reply.as_object_mut() {
+        reply.insert("tracks".into(), app.track_loads.json(app.engine.session()));
+    }
+    if reset {
+        app.track_loads.clear();
+    }
+    Ok(reply)
 }
 
 /// `ui.audio_device`: `{list?: bool}` returns the audio systems and their devices (`systems` is
 /// null while the output device has not answered yet: the audio system may be stuck, so it is not
 /// asked to list them);
-/// `{system?, output?, input?, sample_rate?, buffer_size?}` (a `null` value means "default") sets
-/// the choice and reopens the devices; `record_offset?` (whole samples within ±96000) sets the
+/// `{system?, output?, input?, sample_rate?, buffer_size?, one_core?: bool}` (a `null` value means "default") sets
+/// the choice and reopens the devices; `one_core: true` keeps the whole song on one processor core;
+/// `record_offset?` (whole samples within ±96000) sets the
 /// record offset without reopening them. `extra_outputs: [{device, first, channels}]` chooses
 /// further output devices (WASAPI): each plays `channels` hardware outputs from `first` (from 0) on;
 /// the open device's `extra_outputs` says how each is doing, and its `outputs` counts all hardware
@@ -1472,8 +1526,8 @@ pub fn audio_load_command(app: &mut SoundApp, p: &serde_json::Value) -> Result<s
 /// reports it runs at), a `buffer_note` when the device does not run at the chosen buffer size
 /// (`input_buffer_note` for the open input), the `latency` the backend reports for the output
 /// and input (`{samples, ms}` each, the typical full-period report of the last half to one second;
-/// null when nothing was reported, the report was zero, or the stream was lost) and the
-/// `record_offset`.
+/// null when nothing was reported, the report was zero, or the stream was lost), the
+/// `record_offset`, and `cores`: how many processor cores play (`in_use`), and `why` when it is one.
 pub fn audio_device_command(app: &mut SoundApp, p: &serde_json::Value) -> Result<serde_json::Value, String> {
     use serde_json::Value;
     let record_offset = match p.get("record_offset") {
@@ -1505,6 +1559,10 @@ pub fn audio_device_command(app: &mut SoundApp, p: &serde_json::Value) -> Result
         cfg.extra_outputs = super::more_outputs::parse(v)?;
         changed = true;
     }
+    if let Some(v) = p.get("one_core") {
+        cfg.one_core = !v.is_null() && v.as_bool().ok_or("`one_core` must be true, false or null")?;
+        changed = true;
+    }
     if changed {
         app.apply_audio_config(cfg)?;
     }
@@ -1525,6 +1583,7 @@ pub fn audio_device_command(app: &mut SoundApp, p: &serde_json::Value) -> Result
         "input_buffer_note": input_buffer_note(app).map(|n| n.english()),
         "latency": latency_json(app),
         "record_offset": app.ui.record_offset,
+        "cores": cores_json(app),
     });
     if p.get("list").and_then(Value::as_bool).unwrap_or(false) {
         // Not while the output device has not answered: the audio system may be stuck, and
@@ -1618,6 +1677,28 @@ fn latency_json(app: &SoundApp) -> serde_json::Value {
     let (output, input) = reported_latency(app);
     let part = |m: Option<(u64, f64)>| m.map_or(serde_json::Value::Null, |(frames, ms)| json!({"samples": frames, "ms": ms}));
     json!({"output": part(output), "input": part(input)})
+}
+
+/// The Playback Engine's processor row.
+fn cores_text(cores: CoresInUse) -> String {
+    match cores {
+        Ok(n) => crate::localized_format!("{} cores", n),
+        Err(OneCore::Chosen | OneCore::NoDevice | OneCore::Web) => crate::localization::text("one core").into(),
+        Err(OneCore::SmallComputer) => crate::localization::text("one core: this computer has none to spare").into(),
+        Err(OneCore::NoPriority) => crate::localization::text("one core: the others could not start with audio priority").into(),
+        Err(OneCore::NotAnswering(_)) => crate::localization::text("one core: a track stopped answering on another").into(),
+    }
+}
+
+/// How many cores play, for `ui.audio_device`.
+fn cores_json(app: &SoundApp) -> serde_json::Value {
+    app.player().map_or(serde_json::Value::Null, |p| match p.cores() {
+        Ok(n) => json!({"in_use": n}),
+        Err(why) => {
+            let track = if let OneCore::NotAnswering(track) = why { Some(track) } else { None };
+            json!({"in_use": 1, "why": why.english(), "track": track})
+        }
+    })
 }
 
 /// Why the open output does not run at the chosen buffer, when it does not (#1757).
