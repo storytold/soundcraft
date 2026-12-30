@@ -1,5 +1,9 @@
 use super::{SoundApp, TrackId, Value, json, mix_window};
 use crate::QueuedInstrumentParam;
+use soundcraft_playback::PluginTrouble;
+use std::cell::{OnceCell, RefCell};
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 /// The plugins whose state the session takes this frame, out of those changed in their editors
 /// (`pending`, kept across frames). A plugin editor doesn't say when a gesture ends: a plugin's
@@ -78,6 +82,7 @@ impl SoundApp {
             return failed;
         }
         let mut failed = Vec::new();
+        self.store_untouched_states();
         if let Some(p) = &self.player {
             let (states, mut unread) = p.capture_states_checked();
             // An instance the slot has since been given another state for holds nothing the session
@@ -95,24 +100,73 @@ impl SoundApp {
         failed
     }
 
-    /// As [`Self::capture_plugin_states`], for `slots` only, with the edits made in their editors
-    /// that the next poll would have stored.
-    pub(crate) fn capture_plugin_states_of(&mut self, slots: &[(TrackId, usize)]) {
-        if slots.is_empty() {
-            return;
-        }
+    /// Stores what every plugin holds for the `track.freeze` of `params`. A closed editor changes the
+    /// tracks it renders no more after that. Fails when a plugin that may have changed can't be read:
+    /// the render would hold its old sound.
+    pub(crate) fn capture_plugin_states_to_freeze(&mut self, params: &Value) -> Result<(), String> {
+        // What editors reported since the last frame belongs to the states read here.
         self.editor_poll_due = true;
         self.apply_editor_edits();
+        let unread = self.capture_plugin_states_checked();
+        let Some(p) = &self.player else { return Ok(()) };
+        let plays = soundcraft_engine::freeze::plays_plugins_of(&self.engine, params);
+        if let Some((t, _)) = unread.iter().find(|(t, slot)| plays.contains(t) && p.touched(*t, *slot)) {
+            let track = self.engine.session().track(*t).map_or("", |t| t.name.as_str());
+            return Err(crate::localized_format!("Couldn't read the settings of a plugin on {}, so nothing was frozen. Try again.", track));
+        }
+        p.forget_touched(&soundcraft_engine::freeze::renders_anew(&self.engine, params), &unread);
+        Ok(())
+    }
+
+    /// Stores what plugins on frozen tracks held before they were touched, so what they hold
+    /// later is compared with that.
+    fn store_untouched_states(&mut self) {
+        let states = self.player.as_ref().map(soundcraft_playback::Player::take_untouched_states).unwrap_or_default();
+        self.store_states(states, true);
+    }
+
+    /// Whether what this slot's instance reports can't be an edit: nobody touched it.
+    pub(crate) fn untouched(&self, t: TrackId, slot: usize) -> bool {
+        self.player.as_ref().is_some_and(|p| !p.touched(t, slot))
+    }
+
+    /// As [`Self::capture_plugin_states`], for `slots` only, with the edits made in their editors
+    /// that the next poll would have stored. Returns the slots whose live state the session doesn't now hold, as
+    /// [`Self::capture_plugin_states_checked`] does. With `all_or_none`, none is stored when one of them is too large, or
+    /// can't be read while the session holds a state for it.
+    pub(crate) fn capture_plugin_states_of(&mut self, slots: &[(TrackId, usize)], all_or_none: bool) -> Vec<(TrackId, usize)> {
+        if slots.is_empty() {
+            return Vec::new();
+        }
+        self.apply_last_editor_edits();
+        let mut unstored = Vec::new();
         if let Some(p) = &self.player {
-            let states = p.capture_states_of(slots);
-            let _ = self.store_plugin_states(states);
+            let (states, unread) = p.capture_states_of_checked(slots);
+            let held = |t, slot| p.state_generation(t, slot).is_none_or(|g| g == self.engine.state_generation(t, slot));
+            let unread: Vec<(TrackId, usize)> = unread.into_iter().filter(|(t, slot)| held(*t, *slot)).collect();
+            // Some plugins never give their settings: one the session holds none for has none to lose.
+            let stored = all_or_none.then(|| self.plugin_states_in(&unread));
+            unstored.extend(unread.into_iter().filter(|at| stored.as_ref().is_none_or(|s| s.get(at).is_some_and(Option::is_some))));
+            if all_or_none {
+                let too_large = states.iter().filter(|(t, slot, data)| data.len() > soundcraft_model::b64::MAX_DECODED_BYTES && held(*t, *slot));
+                unstored.extend(too_large.map(|(t, slot, _)| (*t, *slot)));
+                if !unstored.is_empty() {
+                    return unstored;
+                }
+            }
+            unstored.extend(self.store_plugin_states(states));
         }
         let queued: Vec<TrackId> = slots.iter().filter(|(_, slot)| *slot == soundcraft_mix::INSTRUMENT_SLOT).map(|(t, _)| *t).collect();
         self.persist_queued_instrument_params(&queued);
+        unstored
     }
 
     /// Stores states read from live instances, returning the slots whose state couldn't be stored.
     pub(crate) fn store_plugin_states(&mut self, states: soundcraft_playback::PluginStates) -> Vec<(TrackId, usize)> {
+        self.store_states(states, false)
+    }
+
+    fn store_states(&mut self, states: soundcraft_playback::PluginStates, before_opening: bool) -> Vec<(TrackId, usize)> {
         let mut failed = Vec::new();
         for (t, slot, data) in states {
             let key = (t, slot);
@@ -125,10 +179,12 @@ impl SoundApp {
             }
             let generation = generation.unwrap_or_else(|| self.engine.state_generation(t, slot));
             let instrument = slot == soundcraft_mix::INSTRUMENT_SLOT;
+            let changed = !before_opening && !self.untouched(t, slot);
             let slot = if instrument { json!("instrument") } else { json!(slot) };
-            let mut params = json!({"track": t.0, "slot": slot, "state": soundcraft_model::b64::encode(&data), "generation": generation});
+            let mut params =
+                json!({"track": t.0, "slot": slot, "state": soundcraft_model::b64::encode(&data), "generation": generation, "edited": changed});
             let mut edited = Vec::new();
-            if instrument {
+            if instrument && !before_opening {
                 edited = self.take_track_instrument_params(t);
                 // A later command owns a parameter whose session value moved since the queue.
                 edited.retain(|e| self.queued_param_matches_session(e));
@@ -139,7 +195,11 @@ impl SoundApp {
                     params["params"] = json!(values);
                 }
             }
-            if !self.execute_in_gesture("mix.insert_state", &params) {
+            let stored = match edited.first().map(|e| e.param.clone()) {
+                Some(param) => self.store_instrument_turn("mix.insert_state", &params, t, &param),
+                None => self.execute_in_gesture("mix.insert_state", &params),
+            };
+            if !stored {
                 self.requeue_held_instrument_params(edited);
                 failed.push(key);
             }
@@ -226,9 +286,12 @@ impl SoundApp {
     }
 
     fn queue_editor_instrument_param(&mut self, track: TrackId, param: String, value: f32) {
-        if let Some(entry) = self.editor_instrument_param(track, param, value) {
+        if let Some(entry) = self.editor_instrument_param(track, param.clone(), value) {
             self.editor_instrument_params.retain(|e| e.track != track || e.param != entry.param);
             self.editor_instrument_params.push(entry);
+        } else if let Some(p) = &self.player {
+            // The session doesn't send it, so the plugin's window has to.
+            p.editor_pass_on(track, soundcraft_mix::INSTRUMENT_SLOT, &param, value);
         }
     }
 
@@ -246,12 +309,13 @@ impl SoundApp {
                 continue;
             }
             edited.retain(|e| self.queued_param_matches_session(e));
-            if edited.is_empty() {
-                continue;
-            }
+            let Some(param) = edited.first().map(|e| e.param.clone()) else { continue };
             let values: serde_json::Map<String, Value> = edited.iter().map(|e| (e.param.clone(), json!(e.value))).collect();
             let params = json!({"track": t.0, "slot": "instrument", "params": values});
-            if !self.execute_in_gesture("mix.insert_params", &params) {
+            if self.untouched(t, soundcraft_mix::INSTRUMENT_SLOT) {
+                self.engine.keep_freeze_of(t, soundcraft_mix::INSTRUMENT_SLOT);
+            }
+            if !self.store_instrument_turn("mix.insert_params", &params, t, &param) {
                 self.requeue_held_instrument_params(edited);
             }
         }
@@ -262,9 +326,35 @@ impl SoundApp {
     /// gesture it belongs to: the write is its own undo step, and ends the drag's. False when the
     /// command failed (the caller still holds whatever it took out of a queue).
     fn execute_in_gesture(&mut self, id: &str, params: &Value) -> bool {
-        let stored = match self.engine.merge_key().map(str::to_string) {
-            Some(key) if key != crate::panels::VELOCITY_GESTURE => self.engine.execute_merged(id, params, &key),
-            _ => self.engine.execute(id, params),
+        let key = self.engine.merge_key().filter(|key| *key != crate::panels::VELOCITY_GESTURE).map(str::to_string);
+        self.store_plugin_edit(id, params, key.as_deref())
+    }
+
+    /// As [`Self::execute_in_gesture`], for values of `t`'s instrument turned in its own window, `param` one of them.
+    /// They belong to that turn, unless a gesture in SoundCraft's own window is going on.
+    fn store_instrument_turn(&mut self, id: &str, params: &Value, t: TrackId, param: &str) -> bool {
+        // A step open only because a control has the keyboard has nothing to do with it. The instrument's own panel does:
+        // turning a knob there can move other values, which are part of that step.
+        // While a track may write automation every step has the same key, and only its number tells.
+        let own_key = format!("instrument_param:{}:", t.0);
+        let own_step = self.engine.merge_step().is_some_and(|step| self.instrument_panel_step == Some((t, step)));
+        let own_panel = own_step || self.engine.merge_key().is_some_and(|key| key.starts_with(&own_key));
+        if !self.pointer_down && !own_panel {
+            self.end_idle_merge();
+        }
+        let in_window = || self.plugin_turn.as_ref().is_some_and(|turn| turn.in_window && self.holds_step(turn));
+        if own_panel || (self.engine.merge_key().is_some() && !in_window()) {
+            return self.execute_in_gesture(id, params);
+        }
+        let now = self.clock_now();
+        let key = self.plugin_turn_key(t, soundcraft_mix::INSTRUMENT_SLOT, param, now);
+        self.store_plugin_edit(id, params, Some(&key))
+    }
+
+    fn store_plugin_edit(&mut self, id: &str, params: &Value, key: Option<&str>) -> bool {
+        let stored = match key {
+            Some(key) => self.engine.execute_merged(id, params, key),
+            None => self.engine.execute(id, params),
         };
         if let Err(e) = stored {
             log::warn!("storing plugin state ({id}): {e}");
@@ -272,6 +362,384 @@ impl SoundApp {
         } else {
             true
         }
+    }
+
+    /// Carries out the pick of `plugin` for `slot` (`None` when it goes in no slot named yet): at once, or, when a helper
+    /// process has to try the plugin first, once that is done, with the window working meanwhile.
+    pub(crate) fn pick_tried(&mut self, plugin: &str, slot: Option<(TrackId, usize)>, run: impl FnOnce(&mut Self) + 'static) {
+        if self.begin_try(plugin, slot, None) {
+            self.queue_pick(plugin, slot, Box::new(run));
+        } else {
+            run(self);
+        }
+    }
+
+    /// [`Self::pick_tried`] for `slot` on several tracks: `run` gets those that are still there and still wait for it.
+    pub(crate) fn pick_tried_on(
+        &mut self,
+        plugin: &str,
+        slot: (TrackId, usize),
+        tracks: Vec<TrackId>,
+        run: impl FnOnce(&mut Self, Vec<TrackId>) + 'static,
+    ) {
+        if !self.begin_try(plugin, Some(slot), Some(&tracks)) {
+            return run(self, tracks);
+        }
+        let tracks = Rc::new(RefCell::new(tracks));
+        let left = Rc::clone(&tracks);
+        let run = move |app: &mut Self| {
+            let tracks = left.borrow().clone();
+            run(app, tracks);
+        };
+        self.queue_pick(plugin, Some(slot), Box::new(run));
+        if let Some(pick) = self.waiting_picks.last_mut() {
+            pick.tracks = Some(tracks);
+        }
+    }
+
+    /// Whether `plugin` is being tried first: `run` then carries out its pick once that is done.
+    pub(crate) fn wait_for_try(&mut self, plugin: &str, slot: Option<(TrackId, usize)>, run: impl FnOnce(&mut Self) + 'static) -> bool {
+        let waits = self.begin_try(plugin, slot, None);
+        if waits {
+            self.queue_pick(plugin, slot, Box::new(run));
+        }
+        waits
+    }
+
+    /// Whether `plugin` is being tried in a helper process, started now when it is due. A pick still waiting for `slot`
+    /// gives way to this one, and one for several tracks does on those this one is for (`tracks`, or the slot's own).
+    fn begin_try(&mut self, plugin: &str, slot: Option<(TrackId, usize)>, tracks: Option<&[TrackId]>) -> bool {
+        self.waiting_picks.retain(|p| {
+            let taken = |t: TrackId, index: usize| slot.is_some_and(|(own, s)| s == index && tracks.map_or(t == own, |tracks| tracks.contains(&t)));
+            let stays = match (&p.tracks, p.slot) {
+                (Some(left), Some((_, index))) => {
+                    left.borrow_mut().retain(|t| !taken(*t, index));
+                    !left.borrow().is_empty()
+                }
+                (None, Some((t, index))) => !taken(t, index),
+                (_, None) => true,
+            };
+            if !stays {
+                // What was asked for after it was meant to have it.
+                let _ = p.lost.set(slot_changed_note().to_string());
+            }
+            stays
+        });
+        self.settle_try_notes("");
+        due_a_try(plugin)
+    }
+
+    pub(crate) fn queue_pick(&mut self, plugin: &str, slot: Option<(TrackId, usize)>, run: Box<dyn FnOnce(&mut Self)>) {
+        let held = slot.and_then(|at| crate::plugin_windows::slot_plugin(self, at));
+        self.waiting_picks.push(crate::WaitingPick {
+            plugin: plugin.to_string(),
+            slot,
+            tracks: None,
+            held,
+            generation: slot.map_or(0, |(t, s)| self.engine.state_generation(t, s)),
+            roots: soundcraft_engine::file_access::current(),
+            epoch: self.doc_epoch,
+            step: self.engine.undo_step(),
+            render: false,
+            bounce: None,
+            lost: Default::default(),
+            after: self.picks_so_far(),
+            window: self.reusable_plugin_window(),
+            run,
+        });
+        self.ui.say(trying_note().to_string());
+    }
+
+    fn picks_so_far(&self) -> Vec<Rc<OnceCell<String>>> {
+        self.waiting_picks.iter().filter(|p| !p.render && p.epoch == self.doc_epoch).map(|p| Rc::clone(&p.lost)).collect()
+    }
+
+    /// Leaves out every pick that still waits, as going back in Undo History does.
+    pub(crate) fn drop_waiting_picks(&mut self) {
+        self.waiting_picks.clear();
+        self.settle_try_notes(taken_back_note());
+    }
+
+    /// The next new track gets the id of one that Undo took away: nothing that still waits may reach it.
+    pub(super) fn drop_picks_of_undone_tracks(&mut self, command: &str, before: &soundcraft_model::Session) {
+        let gone = |t: &soundcraft_model::Track| self.engine.session().track(t.id).is_none();
+        if command == "edit.undo" && !self.waiting_picks.is_empty() && before.tracks.iter().any(gone) {
+            self.drop_waiting_picks();
+            self.ui.say(taken_back_note().to_string());
+        }
+    }
+
+    /// Once no pick (or no render) waits any more, a status line or plugin panel that still says one does says `outcome`
+    /// instead.
+    pub(super) fn settle_try_notes(&mut self, outcome: &str) {
+        for (render, waits) in [(false, trying_note()), (true, render_waits_note())] {
+            if self.waiting_picks.iter().any(|p| p.render == render && p.epoch == self.doc_epoch) {
+                continue;
+            }
+            for note in [&mut self.ui.status, &mut self.plugin_browser.note, &mut self.plugin_slot.note] {
+                if note == waits {
+                    outcome.clone_into(note);
+                }
+            }
+        }
+    }
+
+    /// Runs a command the user chose in the window. Undo takes back a plugin that waits for its try, when nothing was
+    /// done since. A command that renders the session's plugins at once (Commit, say) waits while one of them is being
+    /// tried, or is still to go in, with the window working meanwhile.
+    pub(crate) fn run_chosen(&mut self, id: &str, params: Value) {
+        if id == "edit.undo" && self.take_back_pick() {
+            return;
+        }
+        let trying = if RENDERING.contains(&id) { self.awaited_plugin() } else { None };
+        self.run_after(id, params, trying);
+    }
+
+    /// The plugin a render has to wait for: one of the session, or one picked for it that isn't in yet.
+    fn awaited_plugin(&self) -> Option<String> {
+        let picked = self.waiting_picks.iter().rev().find(|p| p.epoch == self.doc_epoch).map(|p| p.plugin.clone());
+        picked.or_else(|| trying_in(self.engine.session()))
+    }
+
+    /// Whether `run`, the bounce to a file called `name`, waits for a plugin picked before it that isn't in the session yet.
+    pub(crate) fn bounce_after_picks(&mut self, file: PathBuf, run: impl FnOnce(&mut Self) + 'static) -> bool {
+        let picked = self.waiting_picks.iter().rev().find(|p| p.epoch == self.doc_epoch).map(|p| p.plugin.clone());
+        let waits = picked.is_some();
+        if let Some(plugin) = picked {
+            self.wait_for_plugin(plugin, Some(file), Box::new(run));
+        }
+        waits
+    }
+
+    /// Has the picks that still wait go in now when command `id` renders the session, since it answers with how that
+    /// went. This thread stands still for their tries. What the user started after a pick goes on waiting. An error when
+    /// one of them doesn't go in: the render would be without it.
+    pub(crate) fn finish_picks_for(&mut self, id: &str) -> Result<(), String> {
+        if !renders(id) {
+            return Ok(());
+        }
+        let picks = self.picks_so_far();
+        let plugins: Vec<String> = self.waiting_picks.iter().filter(|p| !p.render && p.epoch == self.doc_epoch).map(|p| p.plugin.clone()).collect();
+        if plugins.is_empty() {
+            return Ok(());
+        }
+        let _wait = soundcraft_mix::TryWaiting::set(true);
+        for id in plugins.iter().filter(|id| soundcraft_mix::plugin_trying(id)) {
+            if soundcraft_clap_host::plugin_info(id).is_none() {
+                soundcraft_vst3_host::plugin_info(id);
+            }
+        }
+        self.run_tried_picks(|p| p.render);
+        picks.iter().find_map(|p| p.get()).map_or(Ok(()), |why| Err(not_rendered(why)))
+    }
+
+    fn run_after(&mut self, id: &str, mut params: Value, trying: Option<String>) {
+        let Some(plugin) = trying else {
+            let _ = crate::opening::run(self, id, params);
+            return;
+        };
+        // The tracks chosen now, whatever is selected by then.
+        if params.get("tracks").is_none()
+            && let Some(p) = params.as_object_mut()
+        {
+            p.insert("tracks".into(), json!(self.engine.target_tracks()));
+        }
+        let command = id.to_string();
+        let run = move |app: &mut Self| {
+            // Without the tracks that were deleted meanwhile.
+            if let Some(tracks) = params.get_mut("tracks").and_then(Value::as_array_mut) {
+                tracks.retain(|t| t.as_u64().is_none_or(|t| app.engine.session().track(TrackId(t)).is_some()));
+                if tracks.is_empty() {
+                    app.ui.say(crate::localization::text("Not rendered: the tracks it was for were deleted meanwhile").to_string());
+                    return;
+                }
+            }
+            app.run_chosen(&command, params);
+        };
+        self.wait_for_plugin(plugin, None, Box::new(run));
+    }
+
+    /// Has `run` wait until `plugin` has been tried.
+    fn wait_for_plugin(&mut self, plugin: String, bounce: Option<PathBuf>, run: Box<dyn FnOnce(&mut Self)>) {
+        self.waiting_picks.push(crate::WaitingPick {
+            plugin,
+            slot: None,
+            tracks: None,
+            held: None,
+            generation: 0,
+            roots: soundcraft_engine::file_access::current(),
+            epoch: self.doc_epoch,
+            step: self.engine.undo_step(),
+            render: true,
+            bounce,
+            lost: Default::default(),
+            after: self.picks_so_far(),
+            window: None,
+            run,
+        });
+        self.ui.say(render_waits_note().to_string());
+    }
+
+    /// The bounce that waits for a plugin picked before it: that plugin, and its file.
+    pub(crate) fn waiting_bounce(&self) -> Option<(&str, &Path)> {
+        self.waiting_picks.iter().filter(|p| p.epoch == self.doc_epoch).find_map(|p| Some((p.plugin.as_str(), p.bounce.as_deref()?)))
+    }
+
+    /// Leaves out the bounce that waits ([`Self::waiting_bounce`]).
+    pub(crate) fn cancel_waiting_bounce(&mut self) {
+        self.waiting_picks.retain(|p| p.bounce.is_none());
+    }
+
+    /// Undo with a pick waiting that nothing was done after takes back that pick, or the render asked for last that waits
+    /// for one: the edits before it, and Redo, stay as they are. False when there is none.
+    pub(crate) fn take_back_pick(&mut self) -> bool {
+        let waited = self.undo_takes_back_pick();
+        if waited {
+            let render = self.waiting_picks.pop().is_some_and(|p| p.render);
+            let note = if render { crate::localization::text("Cancelled: the command was waiting for a plugin") } else { taken_back_note() };
+            self.ui.say(note.to_string());
+            self.settle_try_notes(note);
+        }
+        waited
+    }
+
+    /// Whether [`Self::take_back_pick`] has something to take back.
+    pub(crate) fn undo_takes_back_pick(&self) -> bool {
+        self.waiting_picks.last().is_some_and(|p| p.epoch == self.doc_epoch && p.step == self.engine.undo_step())
+    }
+
+    /// The player's plugins that aren't loaded yet: whether one of them can be made now, and how many there are.
+    fn unloaded_plugins(&self) -> (bool, usize) {
+        let waiting = self.player.as_ref().map(soundcraft_playback::Player::waiting_plugins).unwrap_or_default();
+        (waiting.iter().any(|id| !soundcraft_mix::plugin_trying(id)), waiting.len())
+    }
+
+    /// Keeps count of the plugins a session full of them still has to load, and has the next one loaded in the next
+    /// frame: the window answers in between.
+    pub(crate) fn note_loading_plugins(&mut self, ctx: &egui::Context) {
+        let (due, left) = self.unloaded_plugins();
+        let total = self.loading_plugins.map_or(left, |(_, total)| total.max(left));
+        self.loading_plugins = (left > 0).then_some((total - left, total));
+        if due || soundcraft_dsp::load_turn::next().is_some() {
+            ctx.request_repaint();
+        }
+    }
+
+    /// What the status line says: the last message, after how far loading a session's plugins is.
+    pub(crate) fn status_shown(&self) -> std::borrow::Cow<'_, str> {
+        let status = self.ui.status.as_str();
+        match self.loading_plugins {
+            // Beside the message, which may be about something that went wrong.
+            Some((done, total)) if total > 1 && !status.is_empty() => {
+                crate::localized_format!("Loading plugins: {done} of {total} | {status}", done = done, total = total, status = status).into()
+            }
+            Some((done, total)) if total > 1 => crate::localized_format!("Loading plugins: {done} of {total}", done = done, total = total).into(),
+            _ => status.into(),
+        }
+    }
+
+    /// Carries out the picks whose plugin has been tried, and has the player make the plugins it was missing meanwhile.
+    pub(crate) fn follow_tries(&mut self, ctx: &egui::Context) {
+        if self.unloaded_plugins().0 {
+            self.player_due = true;
+        } else {
+            soundcraft_mix::load_put_off_plugin();
+        }
+        let (running, ended) = soundcraft_mix::plugin_tries();
+        if running > 0 {
+            ctx.request_repaint_after_secs(0.1);
+        }
+        if std::mem::replace(&mut self.tries_ended, ended) != ended {
+            self.player_due = true;
+            self.picks_due = true;
+        }
+        if !self.picks_due {
+            return;
+        }
+        // Going in during a drag, a pick would cut the drag's Undo step in two.
+        let in_mix_window = self.ui.mix_separate && crate::mix_window::gesture_under_way(ctx, &self.engine);
+        if self.pointer_down || in_mix_window {
+            ctx.request_repaint_after_secs(0.1);
+            return;
+        }
+        self.picks_due = false;
+        // Asked again rather than only looked up: a rescan during the try has the plugin tried anew, and its pick would
+        // otherwise wait for that in here, with the window standing still.
+        self.run_tried_picks(|p| due_a_try(&p.plugin));
+    }
+
+    pub(crate) fn run_tried_picks(&mut self, waits: impl Fn(&crate::WaitingPick) -> bool) {
+        let epoch = self.doc_epoch;
+        // One of a session that is closed by now is dropped below, without looking its plugin up.
+        let (wait, ready): (Vec<_>, Vec<_>) = std::mem::take(&mut self.waiting_picks).into_iter().partition(|p| p.epoch == epoch && waits(p));
+        self.waiting_picks = wait;
+        if ready.is_empty() {
+            return;
+        }
+        let mut outcome = "";
+        for pick in ready {
+            if pick.epoch != self.doc_epoch {
+                continue;
+            }
+            if let Some(why) = pick.after.iter().filter(|_| pick.render).find_map(|p| p.get()) {
+                self.ui.say(not_rendered(why));
+                continue;
+            }
+            // Something else was put in the slot, or taken out of it, since: that stays.
+            let changed = |(t, s): (TrackId, usize)| {
+                crate::plugin_windows::slot_plugin(self, (t, s)) != pick.held
+                    || (pick.held.is_some() && self.engine.state_generation(t, s) != pick.generation)
+            };
+            let lost = match &pick.tracks {
+                // It only fills empty slots: a track that got another plugin meanwhile keeps that, and the others get this one.
+                Some(tracks) => {
+                    tracks.borrow_mut().retain(|t| self.engine.session().track(*t).is_some());
+                    tracks.borrow().is_empty()
+                }
+                None => pick.slot.is_some_and(changed),
+            };
+            if lost {
+                outcome = slot_changed_note();
+                self.ui.say(outcome.to_string());
+                let _ = pick.lost.set(outcome.to_string());
+                continue;
+            }
+            let asked = self.engine.undo_step();
+            // A knob turned in the old plugin's own window since the last poll makes a step of its own: taken first,
+            // it can't pass for the pick's.
+            self.capture_plugin_states_of(pick.slot.as_slice(), false);
+            let before = self.engine.undo_step();
+            // With the folders it was picked with, whoever's turn it is now.
+            match &pick.roots {
+                Some(roots) => soundcraft_engine::file_access::confine(Some(roots), || (pick.run)(self)),
+                None => soundcraft_engine::file_access::unconfined(|| (pick.run)(self)),
+            }
+            let now = self.engine.undo_step();
+            let has = |t: TrackId, slot: usize| crate::plugin_windows::slot_plugin(self, (t, slot)).as_ref() == Some(&pick.plugin);
+            // Still missed: not where the slot has that plugin already, or its track was deleted.
+            let missed = pick.slot.is_none_or(|(t, slot)| match &pick.tracks {
+                Some(tracks) => !tracks.borrow().iter().any(|t| has(*t, slot)),
+                None => self.engine.session().track(t).is_some() && !has(t, slot),
+            });
+            if asked != now {
+                // For Undo, what was asked for after this pick stays newer than it.
+                for p in &mut self.waiting_picks {
+                    if p.step == asked && p.after.iter().any(|a| Rc::ptr_eq(a, &pick.lost)) {
+                        p.step = now;
+                    }
+                }
+            }
+            if before == now && !pick.render && missed {
+                let _ = pick.lost.set(self.ui.status.clone());
+            }
+            // The window opens late: beside a plugin window opened since, not in its place.
+            let other = self.reusable_plugin_window().filter(|w| Some(*w) != pick.window);
+            if let Some(d) = self.pending_open.as_mut().filter(|d| Some(d.key) == pick.slot) {
+                d.late = true;
+                d.kept |= other.is_some_and(|w| w != d.key);
+            }
+        }
+        self.settle_try_notes(outcome);
     }
 
     /// Opens `key`'s window (a kept one when `kept`), or with `window` false only its hosted
@@ -283,7 +751,7 @@ impl SoundApp {
 
     pub(crate) fn deferred(&self, key: (TrackId, usize), window: bool, kept: bool) -> crate::DeferredOpen {
         let (epoch, generation) = (self.doc_epoch, self.engine.state_generation(key.0, key.1));
-        crate::DeferredOpen { key, window, kept, epoch, generation }
+        crate::DeferredOpen { key, window, kept, late: false, epoch, generation }
     }
 
     /// Whether the slot still has the instance `d` was queued for.
@@ -303,17 +771,26 @@ impl SoundApp {
             return;
         }
         let ((track, slot), keep) = (d.key, d.kept);
+        // An inactive track's plugins can't be opened: neither their window nor their own editor.
+        if self.engine.session().track(track).is_none_or(|t| t.inactive) {
+            return;
+        }
         if !d.window {
             if let Some(p) = &self.player
                 && p.has_editor(track, slot)
                 && !p.editor_open(track, slot)
                 && let Err(e) = p.open_editor(track, slot)
             {
-                self.ui.status = crate::localization::error_text(&e);
+                self.ui.say(crate::localization::error_text(&e));
             }
             return;
         }
         if crate::plugin_windows::slot_plugin(self, (track, slot)).is_none() {
+            return;
+        }
+        // Its window, or the plugin's own, would take the keyboard from the field the user types in by now.
+        if d.late && self.typing {
+            self.ui.say(crate::localized_format!("The plugin is in: {place}", place = self.slot_place((track, slot))));
             return;
         }
         let was_open = self.plugin_window_role((track, slot)).is_some();
@@ -322,6 +799,30 @@ impl SoundApp {
         if was_open && self.player.as_ref().is_some_and(|p| !p.editor_open(track, slot)) {
             self.open_slot_editor((track, slot));
         }
+    }
+
+    /// Says which third-party plugins the player couldn't start as the session has them, behind what the status line was
+    /// given since the last frame: how the session opened, or that an audio device is gone, is said only once too.
+    pub(crate) fn tell_plugin_trouble(&mut self) {
+        // The plugins of an opened session come in one after the other: they are named once the last one is in, or each
+        // frame's message would take the place of the one before it.
+        if self.player.as_ref().is_some_and(|p| !p.waiting_plugins().is_empty()) {
+            return;
+        }
+        let trouble = self.player.as_ref().map(|p| p.take_plugin_trouble(self.engine.session())).unwrap_or_default();
+        if let Some(message) = plugin_trouble_status(self.engine.session(), &trouble) {
+            let (line, announcements) = &self.status_seen;
+            let new = !self.ui.status.is_empty() && (self.ui.status != *line || self.ui.announcements != *announcements);
+            let said = if new { format!("{}. {message}", self.ui.status.trim_end_matches('.')) } else { message.clone() };
+            // The reason of an edit that was just refused is about this session, too.
+            let all_of_it = self.document_command_status.as_ref() == Some(&self.ui.status);
+            self.document_command_status = Some(if all_of_it { said.clone() } else { message });
+            self.ui.say(said);
+        }
+        if self.status_seen.0 != self.ui.status {
+            self.status_seen.0.clone_from(&self.ui.status);
+        }
+        self.status_seen.1 = self.ui.announcements;
     }
 
     /// Parameter edits made in plugin editors go into the session (one undo step per gesture).
@@ -333,8 +834,6 @@ impl SoundApp {
         if !std::mem::take(&mut self.editor_poll_due) {
             return;
         }
-        // Here rather than in the player: the one that let go of them may be gone itself.
-        soundcraft_engine::release_dropped_plugins();
         let mut reports = self.take_export_edits();
         #[cfg(test)]
         if let Some(poll) = self.editor_poll_fixture.as_mut() {
@@ -344,6 +843,7 @@ impl SoundApp {
             self.finish_editor_capture(reports, states, &missed, unread);
             return;
         }
+        self.store_untouched_states();
         let Some(p) = &self.player else {
             if !reports.is_empty() {
                 self.store_editor_changes(reports, Vec::new());
@@ -357,11 +857,16 @@ impl SoundApp {
             return;
         };
         reports.extend(p.idle());
+        let mut changed = p.changed_states();
+        // Read only in case something changed: one of these that gives no state left no edit that anyone knows of.
+        let known = |k: &(TrackId, usize)| changed.contains(k) || self.editor_states.contains(k) || reports.iter().any(|e| (e.0, e.1) == *k);
+        let settled: Vec<_> = p.take_settled().into_iter().filter(|k| !known(k)).collect();
+        changed.extend(&settled);
         let mut read = Vec::new();
         let (edits, states, missed) = editor_changes(
             &mut self.editor_states,
             reports,
-            p.changed_states(),
+            changed,
             |(t, slot)| !p.editor_open(t, slot),
             |due| {
                 read = due.to_vec();
@@ -370,8 +875,18 @@ impl SoundApp {
         );
         // A gesture that ended is read once: a plugin that gave no state leaves its edit out of the session.
         // One that can't give a state at all has nothing to read: what its editor reported is all there is.
-        read.retain(|&(t, slot)| !states.iter().any(|(st, ss, _)| (*st, *ss) == (t, slot)) && p.reads_state(t, slot));
+        read.retain(|k| !states.iter().any(|(t, slot, _)| (*t, *slot) == *k) && !settled.contains(k) && p.reads_state(k.0, k.1));
         self.finish_editor_capture(edits, states, &missed, read);
+    }
+
+    /// As [`Self::apply_editor_edits`], now and with every open window given its turn first: for a
+    /// caller that reads the plugins' settings next, after which their instances may be gone.
+    pub(crate) fn apply_last_editor_edits(&mut self) {
+        if let Some(p) = &self.player {
+            p.service_every_window();
+        }
+        self.editor_poll_due = true;
+        self.apply_editor_edits();
     }
 
     /// Stores a finished capture. Due instrument tracks missing from `states` (the plugin returned
@@ -398,7 +913,12 @@ impl SoundApp {
         }
     }
 
-    pub(crate) fn store_editor_changes(&mut self, edits: Vec<soundcraft_playback::EditorEdit>, states: soundcraft_playback::PluginStates) {
+    /// Returns the slots whose state couldn't be stored.
+    pub(crate) fn store_editor_changes(
+        &mut self,
+        edits: Vec<soundcraft_playback::EditorEdit>,
+        states: soundcraft_playback::PluginStates,
+    ) -> Vec<(TrackId, usize)> {
         let now = self.clock_now();
         let session = self.engine.session();
         self.linked_echoes.prune(now, |(t, slot, param)| insert_value(session, *t, *slot, param));
@@ -414,12 +934,20 @@ impl SoundApp {
             if self.live_generation(t, slot).is_some_and(|g| g != self.engine.state_generation(t, slot)) {
                 continue;
             }
+            if self.is_history_echo(t, slot, &param, value, now) {
+                continue;
+            }
             if slot == soundcraft_mix::INSTRUMENT_SLOT {
                 // The instrument's state carries its edits. A value the session holds as well (set
                 // by command) follows the editor when the state is stored, or it would undo the edit
                 // on top of the state when the session is opened again. A command that changes the
                 // stored value after the queue owns the parameter instead.
+                // An edit now, as in `edit_insert_param`: what is reported of it next is no echo of Undo.
+                for m in self.history_moves.iter_mut().filter(|m| m.plugin == (t, slot)) {
+                    m.left.remove(&param);
+                }
                 self.queue_editor_instrument_param(t, param, value);
+                self.keep_instrument_turn(t, now);
                 continue;
             }
             // A member's editor reporting a value a linked edit just gave it is that link's echo.
@@ -442,7 +970,10 @@ impl SoundApp {
             if insert_value(self.engine.session(), t, slot, param) == Some(value) {
                 continue;
             }
-            let key = format!("param:{}:{slot}:{param}", t.0);
+            let key = self.plugin_turn_key(t, slot, param, now);
+            if self.untouched(t, slot) {
+                self.engine.keep_freeze_of(t, slot);
+            }
             // A VST3 edit can already be queued when the panel sets the source controller.
             // Show the accepted edit there too, but only on the poll that drains that queue.
             if let Some((held, _)) = self.edit_insert_param(t, slot, param, value, &key, false)
@@ -456,11 +987,12 @@ impl SoundApp {
         let stored: Vec<(TrackId, usize)> = states.iter().map(|(t, slot, _)| (*t, *slot)).collect();
         let failed = self.store_plugin_states(states);
         self.editor_states_unread.retain(|k| !stored.contains(k));
-        for k in failed {
-            if !self.editor_states_unread.contains(&k) {
-                self.editor_states_unread.push(k);
+        for k in &failed {
+            if !self.editor_states_unread.contains(k) {
+                self.editor_states_unread.push(*k);
             }
         }
+        failed
     }
 }
 
@@ -478,6 +1010,13 @@ impl SoundApp {
     ) -> Option<(f32, Vec<TrackId>)> {
         let args = json!({"track": t.0, "slot": slot, "param": param, "value": value});
         let reply = self.engine.execute_merged("mix.insert_param", &args, key).ok()?;
+        // This one is an edit now. What the plugin still reports of the others Undo changed isn't.
+        for m in self.history_moves.iter_mut().filter(|m| m.plugin == (t, slot)) {
+            m.left.remove(param);
+        }
+        if from_panel {
+            self.plugin_turn = Some(PluginTurn { key: key.to_string(), at: self.clock_now(), in_window: false });
+        }
         let held = reply["value"].as_f64()? as f32;
         let linked = reply["linked"].as_array().map(Vec::as_slice).unwrap_or_default();
         let siblings = linked.iter().filter_map(serde_json::Value::as_u64).map(TrackId);
@@ -516,7 +1055,10 @@ impl SoundApp {
 
     /// A value of `t`'s instrument was set in SoundCraft's own panel: the others the plugin reports
     /// as a result are edits (inserts say so through [`Self::correct_editor`]).
-    pub(crate) fn instrument_value_set(&self, t: TrackId) {
+    pub(crate) fn instrument_value_set(&mut self, t: TrackId) {
+        self.instrument_panel_step = self.engine.merge_step().map(|step| (t, step));
+        // A turn in a plugin's window before it is over.
+        self.plugin_turn = None;
         if let Some(p) = self.player.as_ref() {
             p.value_set(t, soundcraft_mix::INSTRUMENT_SLOT);
         }
@@ -531,6 +1073,189 @@ impl SoundApp {
         }
         self.player.as_ref().is_some_and(|p| p.editor_set_param(t, slot, param, held))
     }
+
+    /// Shows the values Undo or Redo changed since `before` in the plugins' own editors, and expects
+    /// their echoes: a plugin that still showed the other value would report it, which would bring
+    /// back what was just undone, as a new edit that also clears Redo.
+    pub(crate) fn show_restored_params(&mut self, before: &soundcraft_model::Session) {
+        let mut moved: Vec<((TrackId, usize), ChangedParams)> = Vec::new();
+        for track in &self.engine.session().tracks {
+            let Some(was) = before.track(track.id) else { continue };
+            let inserts = track.mixer.inserts.iter().zip(&was.mixer.inserts).enumerate();
+            let instrument = (soundcraft_mix::INSTRUMENT_SLOT, (&track.instrument, &was.instrument));
+            for (slot, plugins) in inserts.chain([instrument]) {
+                let (Some(now), Some(was)) = plugins else { continue };
+                // A plugin made again starts from what the session stores.
+                let made_again = self.live_generation(track.id, slot).is_some_and(|g| g != self.engine.state_generation(track.id, slot));
+                if now.plugin != was.plugin || made_again || now.params == was.params {
+                    continue;
+                }
+                let ids: std::collections::BTreeSet<&String> = now.params.keys().chain(was.params.keys()).collect();
+                let changed = ids.into_iter().filter(|id| now.params.get(*id) != was.params.get(*id));
+                moved.push(((track.id, slot), changed.map(|id| (id.clone(), was.params.get(id).copied())).collect()));
+            }
+        }
+        let at = self.clock_now();
+        self.history_moves.retain(|m| at.saturating_duration_since(m.at) < HISTORY_ECHO);
+        for (key, left) in moved {
+            for id in left.keys() {
+                if let Some(held) = self.held_param(key, id)
+                    && !self.show_restored_param(key, id, held)
+                {
+                    self.resend_param(key, id);
+                }
+            }
+            self.history_moves.push(HistoryMove { plugin: key, at, left });
+        }
+    }
+
+    fn show_restored_param(&mut self, (t, slot): (TrackId, usize), param: &str, held: f32) -> bool {
+        #[cfg(test)]
+        if let Some(log) = self.editor_corrections.as_mut() {
+            log.push((t, slot, param.to_string(), held));
+            return true;
+        }
+        self.player.as_ref().is_some_and(|p| p.editor_show_param(t, slot, param, held))
+    }
+
+    /// Gives a plugin the session's value again: one turned in its own window and undone before the
+    /// player heard of it has another value than the session, which didn't change for the player.
+    fn resend_param(&mut self, (t, slot): (TrackId, usize), param: &str) {
+        let Some(track) = self.engine.session().track(t) else { return };
+        let insert =
+            if slot == soundcraft_mix::INSTRUMENT_SLOT { track.instrument.as_ref() } else { track.mixer.inserts.get(slot).and_then(Option::as_ref) };
+        let Some(id) = insert.and_then(|i| crate::mix_window::plugin_info(&i.plugin)?.param(param)).map(|p| p.id) else { return };
+        #[cfg(test)]
+        self.resent_params.push((t, slot, id));
+        if let Some(p) = &self.player {
+            p.resend_param(t, slot, id);
+        }
+    }
+
+    fn held_param(&self, (t, slot): (TrackId, usize), param: &str) -> Option<f32> {
+        if slot == soundcraft_mix::INSTRUMENT_SLOT {
+            self.session_instrument_param(t, param)
+        } else {
+            insert_value(self.engine.session(), t, slot, param)
+        }
+    }
+
+    /// Whether this report comes from Undo or Redo changing the parameter a moment ago. An editor
+    /// that shows the values it is given is shown the session's value again. For one that doesn't
+    /// (CLAP) only the values before and after the step are echoes, and the plugin gets its value again.
+    fn is_history_echo(&mut self, t: TrackId, slot: usize, param: &str, value: f32, now: web_time::Instant) -> bool {
+        // Every step taken back or brought back a moment ago counts, not only the last.
+        let recent = self.history_moves.iter().filter(|m| m.plugin == (t, slot) && now.saturating_duration_since(m.at) < HISTORY_ECHO);
+        let mut lefts = recent.filter_map(|m| m.left.get(param)).peekable();
+        if lefts.peek().is_none() {
+            return false;
+        }
+        let left = lefts.any(|left| left.is_some_and(|was| same_value(was, value)));
+        let Some(held) = self.held_param((t, slot), param) else { return left };
+        if same_value(held, value) || self.show_restored_param((t, slot), param, held) {
+            return true;
+        }
+        if left {
+            self.resend_param((t, slot), param);
+        }
+        left
+    }
+
+    /// Takes what plugins' windows reported and the session doesn't have yet, before Undo or Redo: the
+    /// last bit of a knob's turn is part of what Undo takes back.
+    pub(crate) fn take_waiting_edits(&mut self) {
+        self.apply_last_editor_edits();
+        let queued = self.queued_instrument_tracks();
+        self.persist_queued_instrument_params(&queued);
+    }
+
+    /// The gesture an edit made in a plugin's own editor belongs to. One knob can move several values,
+    /// which the plugin reports in turns: they are one turn, and one undo step.
+    fn plugin_turn_key(&mut self, t: TrackId, slot: usize, param: &str, now: web_time::Instant) -> String {
+        let slot_key = format!("param:{}:{slot}:", t.0);
+        let last = self.plugin_turn.take();
+        let same = |turn: &PluginTurn| turn.key.starts_with(&slot_key) && self.is_newest_turn(turn, now);
+        // The step of a finished turn, or of another plugin's, can still be open: no frame came since, or a control has
+        // the keyboard, which keeps that control's own gesture open but has nothing to do with a plugin's window.
+        if last.as_ref().is_some_and(|turn| turn.in_window && !same(turn) && self.holds_step(turn)) && !self.write_pass.wrote {
+            self.engine.end_merge();
+        }
+        let going_on = last.filter(|turn| turn.key.starts_with(&slot_key) && self.is_newest_turn(turn, now));
+        let turn = match going_on {
+            Some(turn) => PluginTurn { at: now, ..turn },
+            None => {
+                // The last turn's step can still be open when no frame came since.
+                if !self.pointer_down {
+                    self.end_idle_merge();
+                }
+                PluginTurn { key: format!("{slot_key}{param}"), at: now, in_window: true }
+            }
+        };
+        let key = turn.key.clone();
+        self.plugin_turn = Some(turn);
+        key
+    }
+
+    /// The instrument on `t` reported a value, which is stored once it stops for a moment: until then its turn, if one is
+    /// going on, goes on.
+    fn keep_instrument_turn(&mut self, t: TrackId, now: web_time::Instant) {
+        let instrument = format!("param:{}:{}:", t.0, soundcraft_mix::INSTRUMENT_SLOT);
+        if self.plugin_turn.as_ref().is_some_and(|turn| turn.key.starts_with(&instrument) && self.is_newest_turn(turn, now))
+            && let Some(turn) = self.plugin_turn.as_mut()
+        {
+            turn.at = now;
+        }
+    }
+
+    /// The pointer was pressed in one of SoundCraft's own windows: a turn in a plugin's window is over, and what is dragged now is
+    /// a step of its own. While a track may write automation both would have the same merge key.
+    pub(crate) fn end_plugin_turn(&mut self) {
+        if let Some(turn) = self.plugin_turn.take_if(|turn| turn.in_window)
+            && self.holds_step(&turn)
+            && !self.write_pass.wrote
+        {
+            self.engine.end_merge();
+        }
+    }
+
+    /// Whether the open undo step is the one of `turn`. While a track may write automation every gesture has the key of
+    /// the pass (see `hold_merge`).
+    fn holds_step(&self, turn: &PluginTurn) -> bool {
+        self.engine.merge_key().is_some_and(|key| key == turn.key || key == super::playback::PASS)
+    }
+
+    fn is_newest_turn(&self, turn: &PluginTurn, now: web_time::Instant) -> bool {
+        self.holds_step(turn) && now.saturating_duration_since(turn.at) < ONE_TURN
+    }
+
+    /// Whether a knob in a plugin's own window is being turned: only its reports tell.
+    pub(crate) fn plugin_turn_goes_on(&self) -> bool {
+        self.plugin_turn.as_ref().is_some_and(|turn| turn.in_window && self.is_newest_turn(turn, self.clock_now()))
+    }
+}
+
+/// How long after Undo or Redo a plugin's reports are about the values it was given back.
+const HISTORY_ECHO: std::time::Duration = std::time::Duration::from_millis(500);
+/// Values of one plugin reported with less than this between them moved with one knob.
+const ONE_TURN: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// The parameters of one plugin that Undo or Redo changed, with the values they left (`None` for one
+/// the session didn't hold).
+type ChangedParams = std::collections::BTreeMap<String, Option<f32>>;
+
+/// A plugin whose values one Undo or Redo changed.
+pub(crate) struct HistoryMove {
+    plugin: (TrackId, usize),
+    at: web_time::Instant,
+    left: ChangedParams,
+}
+
+/// A turn of a plugin's knob: the merge key of its undo step, and when it last moved a value.
+pub(crate) struct PluginTurn {
+    key: String,
+    at: web_time::Instant,
+    /// Made in the plugin's own window, not in SoundCraft's panel.
+    in_window: bool,
 }
 
 /// Whether a plugin's report of `b` is the value `a`, give or take its own rounding.
@@ -560,6 +1285,50 @@ const ECHO_KEYS: usize = 256;
 /// other edit changes it, a report of an old value is the user's again.
 #[derive(Default)]
 pub(crate) struct LinkEchoes(std::collections::HashMap<EchoKey, std::collections::VecDeque<(f32, web_time::Instant)>>);
+
+/// The commands that render the session's plugins before they return.
+const RENDERING: [&str; 2] = ["track.commit", "track.bounce"];
+
+/// Whether command `id` renders the session's plugins before it returns, also one the window itself renders in steps.
+fn renders(id: &str) -> bool {
+    RENDERING.contains(&id) || matches!(id, "file.bounce_mix" | soundcraft_engine::io::BOUNCE_STEMS_ID)
+}
+
+/// What the status line and the plugin panels say while a pick waits for its plugin's try.
+pub(crate) fn trying_note() -> &'static str {
+    crate::localization::text("Trying the plugin before its first use: it goes in when that's done")
+}
+
+/// What the status line says while a render waits for a plugin's try.
+fn render_waits_note() -> &'static str {
+    crate::localization::text("Trying a plugin before its first use: the command runs when that's done")
+}
+
+/// What is said of a render that isn't done, since a plugin picked before it didn't go in.
+fn not_rendered(why: &str) -> String {
+    crate::localized_format!("Not rendered, because a plugin picked before it didn't go in: {why}", why = why)
+}
+
+fn slot_changed_note() -> &'static str {
+    crate::localization::text("The slot changed while the plugin was tried: choose the plugin again")
+}
+
+/// What they say once such a pick was taken back.
+fn taken_back_note() -> &'static str {
+    crate::localization::text("Taken back before it was done: the plugin is still being tried")
+}
+
+/// Whether a helper process is trying `plugin`, started now when it is due.
+fn due_a_try(plugin: &str) -> bool {
+    soundcraft_mix::is_third_party(plugin) && mix_window::plugin_info(plugin).is_none() && soundcraft_mix::plugin_trying(plugin)
+}
+
+/// The name of a plugin of `s` that a helper process is trying, started now when it is due.
+pub(crate) fn trying_in(s: &soundcraft_model::Session) -> Option<String> {
+    // Of inactive tracks too: a render makes those as well.
+    let mut ids = s.tracks.iter().flat_map(|t| t.mixer.inserts.iter().flatten().chain(&t.instrument)).map(|i| i.plugin.as_str());
+    ids.find(|id| due_a_try(id)).map(str::to_string)
+}
 
 impl LinkEchoes {
     pub(crate) fn record(&mut self, key: EchoKey, value: f32, now: web_time::Instant) {
@@ -597,22 +1366,403 @@ impl LinkEchoes {
     }
 }
 
-/// The status line naming the plugin in `slot` (an insert index or
-/// [`soundcraft_mix::INSTRUMENT_SLOT`]), which the engine took out of the signal path.
-pub(crate) fn failed_plugin_status(s: &soundcraft_model::Session, track: TrackId, slot: usize) -> Option<String> {
+/// The names of the plugin in `slot` (an insert index or [`soundcraft_mix::INSTRUMENT_SLOT`]) and of its track.
+fn plugin_and_track(s: &soundcraft_model::Session, track: TrackId, slot: usize) -> Option<(&str, &str)> {
     let t = s.track(track)?;
     let ins = if slot == soundcraft_mix::INSTRUMENT_SLOT { t.instrument.as_ref() } else { t.mixer.inserts.get(slot)?.as_ref() }?;
-    let name = crate::mix_window::plugin_info(&ins.plugin).map_or(ins.plugin.as_str(), |p| p.name);
+    Some((crate::mix_window::plugin_info(&ins.plugin).map_or(ins.plugin.as_str(), |p| p.name), t.name.as_str()))
+}
+
+/// The status line naming the plugin in `slot`, which the engine took out of the signal path.
+pub(crate) fn failed_plugin_status(s: &soundcraft_model::Session, track: TrackId, slot: usize) -> Option<String> {
+    let (name, track) = plugin_and_track(s, track, slot)?;
     Some(crate::localized_format!(
         "{name} on {track} put out invalid audio, so it is bypassed until playback stops or starts again.",
         name = name,
-        track = t.name
+        track = track
     ))
+}
+
+/// The status line naming the plugins that didn't start as the session has them.
+fn plugin_trouble_status(s: &soundcraft_model::Session, trouble: &[((TrackId, usize), PluginTrouble)]) -> Option<String> {
+    let named = |of: PluginTrouble| -> Vec<String> {
+        let slots = trouble.iter().filter(|(_, t)| *t == of).filter_map(|((track, slot), _)| plugin_and_track(s, *track, *slot));
+        slots.map(|(name, track)| crate::localized_format!("{plugin} on {track}", plugin = name, track = track)).collect()
+    };
+    let not_loaded = match named(PluginTrouble::NotLoaded).as_slice() {
+        [] => None,
+        [one] => Some(crate::localized_format!("{plugin} isn't installed or didn't load, so the session plays without it.", plugin = one)),
+        all => Some(crate::localized_format!(
+            "The session plays without {count} plugins that aren't installed or didn't load ({plugins}).",
+            count = all.len(),
+            plugins = first_few(all)
+        )),
+    };
+    let refused = match named(PluginTrouble::SettingsRefused).as_slice() {
+        [] => None,
+        [one] => Some(crate::localized_format!("{plugin} didn't accept its saved settings and plays with its defaults.", plugin = one)),
+        all => Some(crate::localized_format!(
+            "{count} plugins didn't accept their saved settings and play with their defaults ({plugins}).",
+            count = all.len(),
+            plugins = first_few(all)
+        )),
+    };
+    let said: Vec<String> = not_loaded.into_iter().chain(refused).collect();
+    (!said.is_empty()).then(|| said.join(" "))
+}
+
+/// The first three of `names`, and an ellipsis when there are more.
+fn first_few(names: &[String]) -> String {
+    let shown = names.iter().take(3).map(String::as_str);
+    shown.chain((names.len() > 3).then_some("…")).collect::<Vec<_>>().join(", ")
 }
 
 #[cfg(test)]
 mod tests {
     use serde_json::json;
+
+    /// A pick whose plugin is tried first goes in after that, but never over what the slot was given meanwhile, nor in
+    /// another session.
+    #[test]
+    fn a_pick_that_waited_goes_in_only_where_it_was_made_for() {
+        let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        let t = soundcraft_model::TrackId(app.run("track.new", json!({"kind": "audio"})).unwrap()["tracks"][0].as_u64().unwrap());
+        let held = |app: &crate::SoundApp, slot: usize| crate::plugin_windows::slot_plugin(app, (t, slot));
+        let pick = |app: &mut crate::SoundApp, slot: usize, plugin: &'static str| {
+            app.run("mix.insert_remove", json!({"track": t.0, "slot": slot})).ok();
+            let run = move |app: &mut crate::SoundApp| drop(app.run("mix.insert", json!({"track": t.0, "slot": slot, "plugin": plugin})));
+            app.queue_pick("clap:tried", Some((t, slot)), Box::new(run));
+        };
+        pick(&mut app, 0, "gain");
+        pick(&mut app, 1, "gain");
+        app.run_tried_picks(|_| true);
+        assert_eq!(held(&app, 0), None, "still being tried");
+        app.run("mix.insert", json!({"track": t.0, "slot": 1, "plugin": "chorus"})).unwrap();
+        app.run_tried_picks(|_| false);
+        assert_eq!(held(&app, 0).as_deref(), Some("gain"));
+        assert_eq!(held(&app, 1).as_deref(), Some("chorus"), "what the slot got meanwhile stays");
+
+        pick(&mut app, 2, "gain");
+        app.pick_tried("compressor", Some((t, 2)), move |app| drop(app.run("mix.insert", json!({"track": t.0, "slot": 2, "plugin": "compressor"}))));
+        app.run_tried_picks(|_| false);
+        assert_eq!(held(&app, 2).as_deref(), Some("compressor"), "a later pick for the slot replaces the one that waits");
+
+        pick(&mut app, 3, "gain");
+        app.doc_epoch += 1;
+        app.run_tried_picks(|_| false);
+        assert_eq!(held(&app, 3), None, "another session is open");
+    }
+
+    /// A pick for several tracks goes on those that are still there, and not on one that got another plugin or a later
+    /// pick meanwhile. A bounce behind it isn't refused for that.
+    #[test]
+    fn a_pick_for_several_tracks_goes_on_those_that_are_left() {
+        for change in ["delete", "replace", "pick", "pick for all"] {
+            let mut app = crate::SoundApp::new(soundcraft_engine::demo::demo_engine(), None, crate::Services::default());
+            let audio = |t: &&soundcraft_model::Track| t.kind == soundcraft_model::TrackKind::Audio;
+            let tracks: Vec<_> = app.engine.session().tracks.iter().filter(audio).map(|t| t.id).take(3).collect();
+            let (clicked, others) = (tracks[0], &tracks[1..]);
+            let insert = |plugin: &'static str| {
+                move |app: &mut crate::SoundApp, tracks: Vec<soundcraft_model::TrackId>| {
+                    let tracks: Vec<u64> = tracks.iter().map(|t| t.0).collect();
+                    app.run("mix.insert", json!({"tracks": tracks, "slot": 4, "plugin": plugin})).unwrap();
+                }
+            };
+            let queue = |app: &mut crate::SoundApp, plugin: &'static str, slot: Option<_>, tracks: &[soundcraft_model::TrackId]| {
+                let tracks = std::rc::Rc::new(std::cell::RefCell::new(tracks.to_vec()));
+                let (left, run) = (std::rc::Rc::clone(&tracks), insert(plugin));
+                app.queue_pick(plugin, slot, Box::new(move |app| run(app, left.borrow().clone())));
+                app.waiting_picks.last_mut().unwrap().tracks = Some(tracks);
+            };
+            queue(&mut app, "gain", Some((clicked, 4)), &tracks);
+            crate::bounce::start(&mut app, &json!({"path": std::env::temp_dir().join("Several.wav"), "start": 0, "end": 64}));
+            match change {
+                "delete" => drop(app.run("track.delete", json!({"tracks": [clicked.0]})).unwrap()),
+                "replace" => drop(app.run("mix.insert", json!({"track": clicked.0, "slot": 4, "plugin": "chorus"})).unwrap()),
+                "pick" => app.pick_tried("chorus", Some((clicked, 4)), move |app| insert("chorus")(app, vec![clicked])),
+                _ => app.pick_tried_on("chorus", (clicked, 4), tracks.clone(), insert("chorus")),
+            }
+            app.run_tried_picks(|_| false);
+            let held = |t| crate::plugin_windows::slot_plugin(&app, (t, 4));
+            assert_eq!(held(clicked).as_deref(), (change != "delete").then_some("chorus"), "{change}");
+            let expected = if change == "pick for all" { "chorus" } else { "gain" };
+            assert!(others.iter().all(|t| held(*t).as_deref() == Some(expected)), "{change}");
+            assert_eq!(app.bounce.is_some(), change != "pick for all", "{change}: the bounce was for the pick that gave way");
+        }
+    }
+
+    /// A pick made in a session that is closed by now is dropped without looking its plugin up, which could load it.
+    #[test]
+    fn a_pick_of_a_closed_session_isnt_looked_up() {
+        let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        app.queue_pick("clap:tried", None, Box::new(|_| panic!("carried out in another session")));
+        app.doc_epoch += 1;
+        app.run_tried_picks(|_| panic!("looked up"));
+        assert!(app.waiting_picks.is_empty());
+    }
+
+    /// A surround panner in the separate Mix window that keeps the focus after an arrow key holds no pick back. A drag of
+    /// it does.
+    #[test]
+    fn a_pick_waits_for_a_drag_in_the_mix_window_but_not_for_its_focus() {
+        let mix = crate::mix_window::separate_viewport();
+        for dragging in [false, true] {
+            let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+            let t = soundcraft_model::TrackId(app.run("track.new", json!({"kind": "audio"})).unwrap()["tracks"][0].as_u64().unwrap());
+            app.ui.mix_separate = true;
+            app.engine.execute_merged("mix.surround_pan", &json!({"track": t.0, "x": 0.1}), &format!("span:{}", t.0)).unwrap();
+            let insert = move |app: &mut crate::SoundApp| drop(app.run("mix.insert", json!({"track": t.0, "slot": 0, "plugin": "gain"})));
+            app.queue_pick("gain", Some((t, 0)), Box::new(insert));
+            app.picks_due = true;
+            let ctx = egui::Context::default();
+            let mut input = egui::RawInput { viewport_id: mix, ..Default::default() };
+            input.viewports.insert(mix, egui::ViewportInfo::default());
+            if dragging {
+                let (pos, modifiers) = (egui::pos2(5.0, 5.0), egui::Modifiers::NONE);
+                input.events.push(egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, modifiers });
+            }
+            ctx.run_ui(input, |_| {}).textures_delta.clear();
+            assert_eq!(ctx.input_for(mix, |i| i.pointer.any_down()), dragging);
+            app.follow_tries(&ctx);
+            assert_eq!(crate::plugin_windows::slot_plugin(&app, (t, 0)).is_none(), dragging);
+        }
+    }
+
+    /// Undo while a pick waits takes back the pick, not the edit before it, and Redo survives.
+    #[test]
+    fn undo_while_a_pick_waits_takes_back_the_pick() {
+        let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        let t = soundcraft_model::TrackId(app.run("track.new", json!({"kind": "audio"})).unwrap()["tracks"][0].as_u64().unwrap());
+        for db in [-6.0, -12.0] {
+            app.run("mix.volume", json!({"track": t.0, "db": db})).unwrap();
+        }
+        app.run("edit.undo", json!({})).unwrap();
+        let volume = |app: &crate::SoundApp| app.engine.session().track(t).unwrap().mixer.volume_db;
+        let before = volume(&app);
+        let insert = move |app: &mut crate::SoundApp| drop(app.run("mix.insert", json!({"track": t.0, "slot": 0, "plugin": "gain"})));
+        app.queue_pick("clap:tried", Some((t, 0)), Box::new(insert));
+        app.run_chosen("mix.volume", json!({"track": t.0, "db": -20.0}));
+        app.run_chosen("edit.undo", json!({}));
+        assert_eq!((app.waiting_picks.len(), volume(&app)), (1, before), "a newer edit goes first");
+        app.run("mix.volume", json!({"track": t.0, "db": -12.0})).unwrap();
+        app.run_chosen("edit.undo", json!({}));
+        app.run_chosen("edit.undo", json!({}));
+        assert!(app.waiting_picks.is_empty());
+        app.run_tried_picks(|_| false);
+        assert_eq!((crate::plugin_windows::slot_plugin(&app, (t, 0)), volume(&app)), (None, before));
+        app.run("edit.redo", json!({})).unwrap();
+        assert!(volume(&app) < before, "Redo is still there");
+        app.run_chosen("edit.undo", json!({}));
+        assert_eq!(volume(&app), before, "with no pick waiting, Undo takes back an edit again");
+
+        app.queue_pick("clap:tried", Some((t, 0)), Box::new(insert));
+        crate::shortcuts::commands_focus(&mut app, egui::Key::Z, false);
+        assert_eq!((app.waiting_picks.len(), volume(&app)), (0, before), "Z in Commands Keyboard Focus does the same");
+    }
+
+    /// A bounce asked for by a script right after a pick has the plugin in it. One the user started keeps waiting.
+    #[test]
+    fn a_bounce_command_has_the_plugin_picked_before_it() {
+        let mut app = crate::SoundApp::new(soundcraft_engine::demo::demo_engine(), None, crate::Services::default());
+        let t = app.engine.session().tracks[0].id;
+        let insert = move |app: &mut crate::SoundApp| drop(app.run("mix.insert", json!({"track": t.0, "slot": 4, "plugin": "gain"})));
+        app.queue_pick("clap:tried", Some((t, 4)), Box::new(insert));
+        assert!(app.bounce_after_picks("Mix.wav".into(), |_| {}));
+        let path = std::env::temp_dir().join(format!("soundcraft-pick-command-{}.wav", std::process::id()));
+        app.run("file.bounce_mix", json!({"path": path, "start": 0, "end": 64, "replace": true})).unwrap();
+        assert!(app.engine.session().track(t).unwrap().mixer.inserts[4].is_some());
+        assert_eq!(app.waiting_picks.len(), 1);
+        let _ = std::fs::remove_file(path);
+    }
+
+    /// Commit waits for a plugin being tried, and then renders the tracks that were chosen.
+    #[test]
+    fn commit_waits_for_a_plugin_being_tried() {
+        let mut app = crate::SoundApp::new(soundcraft_engine::demo::demo_engine(), None, crate::Services::default());
+        let audio = |t: &&soundcraft_model::Track| t.kind == soundcraft_model::TrackKind::Audio && !t.clips().is_empty();
+        let tracks: Vec<_> = app.engine.session().tracks.iter().filter(audio).map(|t| (t.id, t.name.clone())).take(2).collect();
+        let count = app.engine.session().tracks.len();
+        app.engine.session_mut().edit.selected_tracks = vec![tracks[0].0];
+        app.run_after("track.commit", json!({}), Some("clap:tried".into()));
+        app.run_tried_picks(|_| true);
+        assert_eq!(app.engine.session().tracks.len(), count, "still being tried");
+        app.engine.session_mut().edit.selected_tracks = vec![tracks[1].0];
+        app.run_tried_picks(|_| false);
+        let made: Vec<_> = app.engine.session().tracks.iter().filter(|t| t.name.ends_with(".cm")).map(|t| t.name.clone()).collect();
+        assert_eq!(made, [format!("{}.cm", tracks[0].1)]);
+    }
+
+    /// A bounce chosen right after a plugin that is still being tried has that plugin in it.
+    #[test]
+    fn a_render_waits_for_a_plugin_picked_before_it() {
+        let mut app = crate::SoundApp::new(soundcraft_engine::demo::demo_engine(), None, crate::Services::default());
+        let t = app.engine.session().tracks[0].id;
+        let insert = move |app: &mut crate::SoundApp| drop(app.run("mix.insert", json!({"track": t.0, "slot": 4, "plugin": "gain"})));
+        app.queue_pick("clap:tried", Some((t, 4)), Box::new(insert));
+        let path = std::env::temp_dir().join(format!("soundcraft-pick-first-{}.wav", std::process::id()));
+        crate::bounce::start(&mut app, &json!({"path": path, "start": 0, "end": 64}));
+        assert!(app.bounce.is_none());
+        app.run_tried_picks(|_| false);
+        let job = app.bounce.as_ref().expect("the bounce starts once the plugin is in");
+        assert!(job.session().track(t).unwrap().mixer.inserts[4].is_some());
+    }
+
+    /// A bounce that waits for a pick is under way for everything else: no second one, no other session. Undo cancels it
+    /// first, and the pick only after that.
+    #[test]
+    fn a_bounce_that_waits_can_be_cancelled_and_holds_back_a_second_one() {
+        let mut app = crate::SoundApp::new(soundcraft_engine::demo::demo_engine(), None, crate::Services::default());
+        let t = app.engine.session().tracks[0].id;
+        let insert = move |app: &mut crate::SoundApp| drop(app.run("mix.insert", json!({"track": t.0, "slot": 4, "plugin": "gain"})));
+        app.queue_pick("clap:tried", Some((t, 4)), Box::new(insert));
+        let params = json!({"path": std::env::temp_dir().join("Waits.wav"), "start": 0, "end": 64});
+        assert!(crate::bounce::start(&mut app, &params));
+        assert_eq!(app.waiting_bounce().map(|(plugin, _)| plugin), Some("clap:tried"));
+        crate::import::start(&mut app, json!({"path": params["path"]}));
+        assert!(!app.imports.busy(), "a file the bounce will write was queued for import");
+        assert!(!crate::bounce::start(&mut app, &params) && app.waiting_picks.len() == 2);
+        assert!(app.run("session.new", json!({})).is_err());
+        app.run_chosen("edit.undo", json!({}));
+        assert!(app.waiting_bounce().is_none() && app.waiting_picks.len() == 1, "the pick still goes in");
+        app.run_tried_picks(|_| false);
+        assert!(app.engine.session().track(t).unwrap().mixer.inserts[4].is_some() && app.bounce.is_none());
+        assert_ne!(app.ui.status, super::render_waits_note());
+    }
+
+    /// A render doesn't go out without a plugin that was picked for it and didn't go in.
+    #[test]
+    fn a_render_isnt_done_when_the_pick_before_it_fails() {
+        let mut app = crate::SoundApp::new(soundcraft_engine::demo::demo_engine(), None, crate::Services::default());
+        let t = app.engine.session().tracks[0].id;
+        app.queue_pick("clap:tried", Some((t, 4)), Box::new(|app| app.ui.status = "it crashed".into()));
+        crate::bounce::start(&mut app, &json!({"path": std::env::temp_dir().join("Fails.wav"), "start": 0, "end": 64}));
+        app.run_tried_picks(|_| false);
+        assert!(app.bounce.is_none() && app.waiting_picks.is_empty());
+        assert!(app.ui.status.contains("it crashed"), "{}", app.ui.status);
+
+        app.queue_pick("clap:tried", Some((t, 4)), Box::new(|_| {}));
+        crate::bounce::start(&mut app, &json!({"path": std::env::temp_dir().join("Replaced.wav"), "start": 0, "end": 64}));
+        app.pick_tried("gain", Some((t, 4)), move |app| drop(app.run("mix.insert", json!({"track": t.0, "slot": 4, "plugin": "gain"}))));
+        app.run_tried_picks(|_| false);
+        assert!(app.bounce.is_none(), "another plugin was picked for the slot since");
+        assert!(app.engine.session().track(t).unwrap().mixer.inserts[4].is_some());
+    }
+
+    /// A knob turned in the old plugin's own window right before a pick goes in is a step of its own: a pick that fails
+    /// still holds back the bounce behind it, and one that goes in stays older for Undo than the pick made after it.
+    #[test]
+    fn a_knob_turned_just_before_a_pick_goes_in_isnt_taken_for_it() {
+        for plugin in ["clap:not-there", "gain"] {
+            let mut app = crate::SoundApp::new(soundcraft_engine::demo::demo_engine(), None, crate::Services::default());
+            let t = app.engine.session().tracks[0].id;
+            app.run("mix.insert", json!({"track": t.0, "slot": 4, "plugin": "compressor"})).unwrap();
+            let insert = move |app: &mut crate::SoundApp| {
+                if let Err(e) = app.run("mix.insert", json!({"track": t.0, "slot": 4, "plugin": plugin})) {
+                    app.ui.status = e;
+                }
+            };
+            app.queue_pick("clap:tried", Some((t, 4)), Box::new(insert));
+            if plugin == "gain" {
+                app.queue_pick("clap:later", Some((t, 3)), Box::new(|_| {}));
+            } else {
+                crate::bounce::start(&mut app, &json!({"path": std::env::temp_dir().join("Knob.wav"), "start": 0, "end": 64}));
+            }
+            let mut edits = vec![(t, 4, "threshold".to_string(), -31.0)];
+            app.editor_poll_fixture = Some(Box::new(move |_| (std::mem::take(&mut edits), Vec::new(), Vec::new())));
+            let steps = app.engine.undo_history().len();
+            app.run_tried_picks(|p| p.plugin == "clap:later");
+            if plugin == "gain" {
+                assert_eq!(app.engine.undo_history().len(), steps + 2, "the knob and the pick");
+                assert!(app.undo_takes_back_pick(), "the later pick is undone first");
+            } else {
+                assert_eq!(app.engine.undo_history().len(), steps + 1, "the knob's change is kept");
+                assert!(app.bounce.is_none() && app.waiting_picks.is_empty(), "a bounce without the plugin picked for it");
+            }
+        }
+    }
+
+    /// Undo from a script can take a track away while a command waits for it, and the next new track gets its id.
+    #[test]
+    fn a_waiting_render_never_gets_a_later_track() {
+        let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        let new_track = |app: &mut crate::SoundApp| app.run("track.new", json!({"kind": "audio"})).unwrap()["tracks"][0].clone();
+        let first = new_track(&mut app);
+        app.run_after("track.commit", json!({"tracks": [first]}), Some("clap:tried".into()));
+        app.ui.status = "Something else since".into();
+        app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(app.ui.status, super::taken_back_note(), "it says that the command won't come");
+        assert_eq!(new_track(&mut app), first, "the id is used again");
+        assert!(app.waiting_picks.is_empty());
+    }
+
+    /// A pick is carried out with the folders of whoever made it, whoever has the turn when its plugin is ready.
+    #[test]
+    fn a_pick_keeps_the_folders_it_was_made_with() {
+        use soundcraft_engine::file_access::{AutomationRoots, confine, current};
+        let dir = std::env::temp_dir();
+        let roots = AutomationRoots::new(&[dir.as_path()], &[dir.as_path()]).unwrap().unwrap();
+        let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        let note = |app: &mut crate::SoundApp| app.ui.status = format!("confined: {}", current().is_some());
+        confine(Some(&roots), || app.queue_pick("clap:tried", None, Box::new(note)));
+        app.run_tried_picks(|_| false);
+        assert_eq!(app.ui.status, "confined: true");
+        app.queue_pick("clap:tried", None, Box::new(note));
+        confine(Some(&roots), || app.run_tried_picks(|_| false));
+        assert_eq!(app.ui.status, "confined: false", "the user's own pick isn't");
+    }
+
+    /// The slot got another instance of the plugin it held: that one stays too.
+    #[test]
+    fn a_pick_leaves_a_plugin_that_was_put_in_anew() {
+        let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        let t = soundcraft_model::TrackId(app.run("track.new", json!({"kind": "audio"})).unwrap()["tracks"][0].as_u64().unwrap());
+        let gain = json!({"track": t.0, "slot": 0, "plugin": "gain"});
+        app.run("mix.insert", gain.clone()).unwrap();
+        let insert = move |app: &mut crate::SoundApp| drop(app.run("mix.insert", json!({"track": t.0, "slot": 0, "plugin": "chorus"})));
+        app.queue_pick("clap:tried", Some((t, 0)), Box::new(insert));
+        crate::bounce::start(&mut app, &json!({"path": std::env::temp_dir().join("Changed.wav"), "start": 0, "end": 64}));
+        app.run("mix.insert_remove", json!({"track": t.0, "slot": 0})).unwrap();
+        app.run("mix.insert", gain).unwrap();
+        app.run_tried_picks(|_| false);
+        assert_eq!(crate::plugin_windows::slot_plugin(&app, (t, 0)).as_deref(), Some("gain"));
+        assert!(app.bounce.is_none(), "a bounce without the plugin picked for it");
+    }
+
+    /// The window of a plugin that was tried first opens late: not while the user types, and beside another one opened
+    /// since, not in its place.
+    #[test]
+    fn a_late_plugin_window_takes_neither_the_keyboard_nor_another_window() {
+        for typing in [true, false] {
+            let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+            let t = soundcraft_model::TrackId(app.run("track.new", json!({"kind": "audio"})).unwrap()["tracks"][0].as_u64().unwrap());
+            app.run("mix.insert", json!({"track": t.0, "slot": 1, "plugin": "gain"})).unwrap();
+            let insert = move |app: &mut crate::SoundApp| {
+                app.run("mix.insert", json!({"track": t.0, "slot": 0, "plugin": "gain"})).unwrap();
+                app.defer_open((t, 0), true, false);
+            };
+            app.queue_pick("clap:tried", Some((t, 0)), Box::new(insert));
+            app.show_plugin_window((t, 1), false);
+            app.typing = typing;
+            app.run_tried_picks(|_| false);
+            app.open_inserted();
+            assert!(app.plugin_window_role((t, 1)).is_some(), "the window opened since stays");
+            assert_eq!(app.plugin_window_role((t, 0)).is_some(), !typing);
+        }
+    }
+
+    /// Undo takes back the pick made last, whichever of two is ready first.
+    #[test]
+    fn two_picks_are_undone_in_the_order_they_were_made() {
+        let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        let t = soundcraft_model::TrackId(app.run("track.new", json!({"kind": "audio"})).unwrap()["tracks"][0].as_u64().unwrap());
+        for slot in [0, 1] {
+            let insert = move |app: &mut crate::SoundApp| drop(app.run("mix.insert", json!({"track": t.0, "slot": slot, "plugin": "gain"})));
+            app.queue_pick(&format!("clap:tried{slot}"), Some((t, slot)), Box::new(insert));
+        }
+        app.run_tried_picks(|p| p.plugin == "clap:tried1");
+        app.run_chosen("edit.undo", json!({}));
+        assert!(app.waiting_picks.is_empty() && crate::plugin_windows::slot_plugin(&app, (t, 0)).is_some(), "the later one is taken back");
+    }
 
     #[test]
     fn a_pick_replaced_before_the_next_update_doesnt_open_the_replacement() {
@@ -714,6 +1864,87 @@ mod tests {
         (app, t, open)
     }
 
+    /// An open window that takes long over its turn; its plugin reports a knob turned in it only once it had one.
+    struct SlowWindow {
+        turned: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        edit: (&'static str, f32),
+        report: Vec<(String, f32)>,
+    }
+
+    impl SlowWindow {
+        fn new(turned: &std::sync::Arc<std::sync::atomic::AtomicBool>, edit: (&'static str, f32)) -> Box<Self> {
+            Box::new(Self { turned: turned.clone(), edit, report: Vec::new() })
+        }
+    }
+
+    impl soundcraft_dsp::PluginEditor for SlowWindow {
+        fn open(&mut self) -> Result<(), String> {
+            Ok(())
+        }
+        fn close(&mut self) {}
+        fn is_open(&self) -> bool {
+            true
+        }
+        fn service_window(&mut self) {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            if self.turned.swap(false, std::sync::atomic::Ordering::Relaxed) {
+                self.report.push((self.edit.0.into(), self.edit.1));
+            }
+        }
+        fn idle(&mut self) -> Vec<(String, f32)> {
+            std::mem::take(&mut self.report)
+        }
+    }
+
+    /// Slow plugin windows take turns, but a plugin that is made again has no next turn: what was just changed in its
+    /// window goes with it, wherever its window stands in the queue.
+    #[test]
+    fn a_moved_plugin_keeps_the_last_edit_of_a_window_still_waiting_for_its_turn() {
+        for moved in 0..2 {
+            let (mut app, t, _) = app_with_editors();
+            let track = soundcraft_model::TrackId(t);
+            let player = app.player.as_ref().unwrap();
+            let turned = [(); 2].map(|()| std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)));
+            for (slot, turned) in turned.iter().enumerate() {
+                player.set_editor(track, slot, SlowWindow::new(turned, ("threshold", -12.0)));
+            }
+            assert!(player.idle().is_empty(), "a frame before any knob is turned");
+            turned[moved].store(true, std::sync::atomic::Ordering::Relaxed);
+            app.run("mix.insert_transfer", json!({"track": t, "slot": moved, "to_track": t, "to_slot": 3})).unwrap();
+            let moved_to = app.engine.session().track(track).unwrap().mixer.inserts[3].clone().unwrap();
+            assert_eq!(moved_to.params.get("threshold"), Some(&-12.0), "insert {moved}");
+        }
+    }
+
+    /// Undo takes back a knob just turned in an instrument's window, not the step before it, wherever the window stands
+    /// in the queue of slow ones.
+    #[test]
+    fn undo_takes_back_an_instruments_turn_from_a_window_still_waiting_for_its_turn() {
+        for frames in 1..=2 {
+            let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+            let t = app.run("track.new", json!({"name": "Keys", "kind": "instrument"})).unwrap()["tracks"][0].as_u64().unwrap();
+            let track = soundcraft_model::TrackId(t);
+            app.run("mix.insert", json!({"track": t, "slot": 0, "plugin": "compressor"})).unwrap();
+            let plugin = app.engine.session().track(track).unwrap().instrument.clone().unwrap().plugin;
+            let param = &soundcraft_dsp::plugin_info(&plugin).unwrap().params[0];
+            app.run("mix.insert_param", json!({"track": t, "slot": "instrument", "param": param.id, "value": param.min})).unwrap();
+            app.run("track.rename", json!({"track": t, "name": "Piano"})).unwrap();
+            let player = soundcraft_playback::Player::new(std::sync::Arc::new(app.engine.session().clone()));
+            let turned = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            player.set_editor(track, 0, SlowWindow::new(&Default::default(), ("threshold", -12.0)));
+            player.set_editor(track, soundcraft_mix::INSTRUMENT_SLOT, SlowWindow::new(&turned, (param.id, param.max)));
+            for _ in 0..frames {
+                assert!(player.idle().is_empty(), "a frame before the knob is turned");
+            }
+            app.player = Some(player);
+            turned.store(true, std::sync::atomic::Ordering::Relaxed);
+            app.run("edit.undo", json!({})).unwrap();
+            let now = app.engine.session().track(track).unwrap();
+            assert_eq!(now.name, "Piano", "after {frames} frames");
+            assert_eq!(now.instrument.as_ref().unwrap().params[param.id], param.min, "after {frames} frames");
+        }
+    }
+
     #[test]
     fn window_commands_right_after_inserts_open_the_editors_once_the_player_has_them() {
         let (mut app, t, open) = app_with_editors();
@@ -735,7 +1966,11 @@ mod tests {
         // The player is up to date; a change that leaves every state generation as it is follows.
         app.last_rev = app.engine.revision;
         app.last_gen_count = app.engine.state_generation_count();
-        app.run("track.change_width", json!({"tracks": [t], "format": "mono"})).unwrap();
+        // A new audio track is mono, so this is a real width change: it moves the revision, not the generations.
+        assert_eq!(app.engine.session().track(soundcraft_model::TrackId(t)).unwrap().format, soundcraft_model::ChannelFormat::Mono);
+        app.run("track.change_width", json!({"tracks": [t], "format": "stereo"})).unwrap();
+        assert_ne!(app.last_rev, app.engine.revision, "the width change reached the document");
+        assert_eq!(app.last_gen_count, app.engine.state_generation_count());
         app.run("window.plugin", json!({"track": t, "slot": 0})).unwrap();
         assert!(app.plugin_window_role((soundcraft_model::TrackId(t), 0)).is_some());
         assert!(!open[0].load(std::sync::atomic::Ordering::Relaxed), "the editor of the instance the player is about to replace stays closed");
@@ -768,5 +2003,111 @@ mod tests {
         app.run("window.plugin_close", json!({"track": t, "slot": 0})).unwrap();
         app.open_inserted();
         assert!(!open[0].load(std::sync::atomic::Ordering::Relaxed), "no editor opens without its window");
+    }
+
+    /// A plugin editor that can't open while `.0` is set.
+    struct Stuck(std::sync::Arc<std::sync::atomic::AtomicBool>, bool);
+
+    impl soundcraft_dsp::PluginEditor for Stuck {
+        fn open(&mut self) -> Result<(), String> {
+            if self.0.load(std::sync::atomic::Ordering::Relaxed) {
+                return Err("no room on this screen".into());
+            }
+            self.1 = true;
+            Ok(())
+        }
+        fn close(&mut self) {
+            self.1 = false;
+        }
+        fn is_open(&self) -> bool {
+            self.1
+        }
+        fn idle(&mut self) -> Vec<(String, f32)> {
+            Vec::new()
+        }
+    }
+
+    /// A plugin that only says it has no view once it is asked for one.
+    struct NoView(bool);
+
+    impl soundcraft_dsp::PluginEditor for NoView {
+        fn open(&mut self) -> Result<(), String> {
+            self.0 = true;
+            Err("it has no view".into())
+        }
+        fn close(&mut self) {}
+        fn is_open(&self) -> bool {
+            false
+        }
+        fn has_window(&self) -> bool {
+            !self.0
+        }
+        fn idle(&mut self) -> Vec<(String, f32)> {
+            Vec::new()
+        }
+    }
+
+    #[test]
+    fn window_plugin_says_what_became_of_the_plugins_own_editor() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let (mut app, t, open) = app_with_editors();
+        let track = soundcraft_model::TrackId(t);
+        app.run("mix.insert", json!({"track": t, "slot": 2, "plugin": "compressor"})).unwrap();
+        let ask = |app: &mut crate::SoundApp, slot: usize| {
+            let r = app.run("window.plugin", json!({"track": t, "slot": slot, "keep": true})).unwrap();
+            (r["editor"].as_str().unwrap_or("missing").to_string(), r["editor_reason"].as_str().map(str::to_string))
+        };
+        assert_eq!(ask(&mut app, 2).0, "none", "a built-in effect never gets an editor, so there is none to wait for");
+        ask(&mut app, 0);
+        let insert = |app: &mut crate::SoundApp, slot: usize, plugin: &str| {
+            app.engine.session_mut().tracks[0].mixer.inserts[slot].as_mut().unwrap().plugin = plugin.into();
+        };
+        insert(&mut app, 0, "au:no.such.plugin");
+        assert_eq!(app.editor_report((track, 0)).0, "pending", "the player hasn't taken the new insert yet");
+        insert(&mut app, 0, "compressor");
+        assert_eq!(app.editor_report((track, 0)).0, "none", "the player still holds the replaced plugin's editor");
+        let player = soundcraft_playback::Player::new(std::sync::Arc::new(app.engine.session().clone()));
+        player.set_editor(track, 0, Box::new(Editor(open[0].clone())));
+        app.player = Some(player);
+        (app.last_rev, app.last_gen_count) = (app.engine.revision, app.engine.state_generation_count());
+        app.open_inserted();
+        assert_eq!(ask(&mut app, 0), ("open".into(), None));
+        open[0].store(false, Relaxed);
+        assert_eq!(ask(&mut app, 0), ("closed".into(), None), "the user closed it");
+
+        let (editor, reason) = ask(&mut app, 2);
+        assert_eq!(editor, "none", "a built-in effect has no editor of its own");
+        assert!(reason.unwrap().contains("no editor"));
+
+        let stuck = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        app.player.as_ref().unwrap().set_editor(track, 1, Box::new(Stuck(stuck.clone(), false)));
+        assert_eq!(ask(&mut app, 1), ("failed".into(), Some("no room on this screen".into())));
+        assert_eq!(ask(&mut app, 1).0, "failed", "asking again still says why it isn't there");
+        stuck.store(false, Relaxed);
+        app.player.as_ref().unwrap().open_editor(track, 1).unwrap();
+        assert_eq!(ask(&mut app, 1), ("open".into(), None));
+        app.player.as_ref().unwrap().close_editor(track, 1);
+        assert_eq!(ask(&mut app, 1), ("closed".into(), None), "the old failure is forgotten once it opened");
+
+        app.run("window.plugin_close", json!({"track": t, "slot": 1})).unwrap();
+        app.player.as_ref().unwrap().set_state_refused(track, 1);
+        assert_eq!(ask(&mut app, 1).0, "held");
+        stuck.store(true, Relaxed);
+        app.player.as_ref().unwrap().open_editor(track, 1).unwrap_err();
+        let (editor, reason) = ask(&mut app, 1);
+        assert_eq!(editor, "held", "a failed try doesn't lift the hold");
+        assert!(reason.unwrap().contains("no room on this screen"), "and the reply says why it failed");
+
+        let player = app.player.as_ref().unwrap();
+        player.set_editor(track, 1, Box::new(NoView(false)));
+        player.open_editor(track, 1).unwrap_err();
+        let (editor, reason) = ask(&mut app, 1);
+        assert_eq!(editor, "held", "having no view doesn't lift the hold either");
+        assert!(reason.unwrap().contains("it has no view"));
+
+        app.engine.session_mut().tracks[0].mixer.inserts[2].as_mut().unwrap().plugin = "au:no.such.plugin".into();
+        assert_eq!(app.editor_report((track, 2)).0, "unavailable", "a hosted plugin that didn't load");
+        app.player = None;
+        assert_eq!(ask(&mut app, 0).0, "unavailable");
     }
 }
