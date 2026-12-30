@@ -212,7 +212,7 @@ pub(super) fn add_source_audio(s: &mut Session, name: &str, audio: Arc<SourceAud
     id
 }
 
-/// The files [`add_rendered`] wrote for the commands running on a thread.
+/// The files [`render_to_file`] wrote for the commands running on a thread.
 struct Rendered {
     /// How many commands are running, one inside the other.
     running: usize,
