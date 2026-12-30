@@ -416,6 +416,8 @@ pub(crate) struct Strip {
     pub(crate) listen_kept_pre: AheadLine,
     /// The listen bus took it as an aux in the last block ([`crate::listen`]'s `tap`): it played a bus.
     pub(crate) listen_as_aux: bool,
+    /// The listen bus took its monitored input at once in the last block (its mute on the short line).
+    pub(crate) listen_at_once: bool,
     /// When its input would reach the main mix's sum, silenced or not (`listen_on_main`), as of the
     /// last block without the path plan.
     pub(crate) listen_on_main: Option<usize>,
@@ -616,13 +618,17 @@ impl DelayLine {
         }
     }
 
-    /// Replaces what the line holds with what `past` writes: the `len` samples before this block,
-    /// into silent buffers.
-    /// Makes the line hold `value` all the way back, as far as its delay is long.
-    pub(crate) fn fill(&mut self, value: f32) {
-        self.refill(|bufs, n| bufs.iter_mut().for_each(|ring| ring.iter_mut().take(n).for_each(|x| *x = value)));
+    /// Raises what the line holds to at least `value`, all the way back: what it would play next is
+    /// never lower. No allocation.
+    pub(crate) fn raise_to(&mut self, value: f32) {
+        for ring in &mut self.bufs {
+            ring.iter_mut().for_each(|x| *x = x.max(value));
+        }
+        self.held = self.len.max(self.held);
     }
 
+    /// Replaces what the line holds with what `past` writes: the `len` samples before this block,
+    /// into silent buffers.
     fn refill(&mut self, past: impl FnOnce(&mut [Vec<f32>], usize)) {
         for ring in &mut self.bufs {
             ring.iter_mut().take(self.len).for_each(|x| *x = 0.0);
@@ -1063,6 +1069,7 @@ impl Strip {
             listen_kept: AheadLine::default(),
             listen_kept_pre: AheadLine::default(),
             listen_as_aux: false,
+            listen_at_once: false,
             listen_on_main: None,
             listen_mode: None,
             listen_old: None,

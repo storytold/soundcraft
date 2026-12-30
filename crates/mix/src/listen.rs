@@ -462,10 +462,9 @@ pub(crate) struct Listen {
     any: bool,
     /// An aux or a monitored input is listened in this block.
     any_now: bool,
-    /// A monitored input heard at once (its mute on the short line) is listened in this block, and
-    /// was in the last one.
-    any_input: bool,
-    had_input: bool,
+    /// A track listened with its input heard at once in the last block waits now (a punch-out): the
+    /// main mix's mute is handed over to the long line.
+    handover: bool,
     /// The engine was reset (a play or a locate) since the last block, and this block is the first after
     /// it: the solos and the main mix's mute take their targets at once.
     fresh: bool,
@@ -554,7 +553,7 @@ impl Listen {
         for line in [&mut self.wait_line, &mut self.bus_line, &mut self.now_line, &mut self.mode_line, &mut self.mode_now_line] {
             line.clear();
         }
-        self.had_input = false;
+        self.handover = false;
         self.mute_line.clear();
         self.mute_now_line.clear();
         if let Some(filters) = &mut self.lfe_filters {
@@ -625,7 +624,7 @@ impl Listen {
         let mode = if self.ready && device_channels > 0 { listen_mode(s) } else { None };
         self.may_listen = self.ready && device_channels > 0 && afl_pfl_path_index(s).is_some();
         let key = mode.and_then(|_| afl_pfl_path_index(s)).and_then(|i| path_key(s, i, device_channels, main_device, &self.unplayable));
-        (self.any, self.any_now, self.any_input) = (false, false, false);
+        (self.any, self.any_now, self.handover) = (false, false, false);
         self.fresh_block = std::mem::take(&mut self.fresh);
         if self.fresh_block && self.mode.is_some() && (mode.is_none() || key != self.path_key) {
             // Changed while nothing played: the reset emptied the lines, so nothing is left to fade out,
@@ -789,7 +788,9 @@ impl Listen {
         // (Without room for its buffers, which a strip in the blocks always has, nothing is fed.)
         let keeping = fits && ((kept > 0 && heard_now) || held);
         // The main mix's mute goes with the taps: those that wait for the aux returns, or not. An
-        // input that waits mutes it as the waiting taps do.
+        // input that waits mutes it as the waiting taps do. A track whose input was heard at once and
+        // now waits (a punch-out) hands its mute over to the long line ([`Listen::finish`]).
+        let was_at_once = std::mem::take(&mut strip.listen_at_once);
         if target > 0.0 {
             if aux {
                 self.any_now = true;
@@ -797,9 +798,11 @@ impl Listen {
                 // On the long line already: nothing to hand over at a punch-out.
                 self.any = true;
             } else if strip.heard_whole_block() {
-                (self.any_now, self.any_input) = (true, true);
+                self.any_now = true;
+                strip.listen_at_once = true;
             } else {
                 self.any = true;
+                self.handover |= was_at_once;
             }
         }
         let part = if kept > 0 { Part::Waiting } else { Part::All };
@@ -982,8 +985,9 @@ impl Listen {
             line.process(env, frames);
         }
         let (Some(codes), Some(codes_now)) = (self.mode_env.first(), self.mode_now_env.first()) else { return };
-        if !self.level_set {
-            // Listening begins at its level: the solos' fade in is the only ramp.
+        if !self.level_set || self.fresh_block {
+            // Listening begins at its level: the solos' fade in is the only ramp. So does the first
+            // block after a play or a locate, whatever changed while stopped.
             (self.level, self.level_now, self.level_set) = (Glide::at(level_of(now_code)), Glide::at(level_of(now_code)), true);
         }
         let glide = ((self.sample_rate * GLIDE_SECS) as usize).max(1);
@@ -1074,9 +1078,9 @@ impl Listen {
         self.mute_line.set(aux + master, 1);
         // A monitored input that turns into a waiting track (a punch-out) hands its mute to the long
         // line, which starts where the mute is: the main mix stays out until the track arrives.
-        if std::mem::replace(&mut self.had_input, self.any_input) && !self.any_input && self.any && overlap {
+        if std::mem::take(&mut self.handover) && overlap {
             self.mute = self.mute.max(self.mute_now);
-            self.mute_line.fill(self.mute_now);
+            self.mute_line.raise_to(self.mute_now);
         }
         if self.hold.is_none() && !self.any && !self.any_now {
             // Nothing listened after a reset: the main mix is not held muted.

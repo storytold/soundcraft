@@ -2579,3 +2579,71 @@ fn a_read_past_what_a_line_holds_keeps_what_it_has() {
     line.read_back(&mut out, 132, 64);
     assert!(out[0][..32].iter().all(|x| *x == 0.0) && out[0][32..].iter().all(|x| *x == 1.0), "{:?}", out[0]);
 }
+
+/// AFL switched to PFL while stopped, on the same path, at different levels: the next play starts at
+/// PFL's level, with no glide from AFL's.
+#[test]
+fn a_switch_of_mode_while_stopped_starts_at_the_new_level() {
+    let mut s = phones_session("afl");
+    s.edit.values.insert(AFL_LEVEL_KEY.into(), -30.0);
+    let a = dc_track(&mut s, 0.5, 0.0);
+    s.track_mut(a).unwrap().mixer.solo = true;
+    let mut eng = device(4);
+    render(&mut eng, &s, 0, 4);
+    eng.reset();
+    s.edit.solo_mode = "pfl".into();
+    s.track_mut(a).unwrap().mixer.solo = true;
+    let (_, physical) = render(&mut eng, &s, 4 * BLOCK, 2);
+    let full = 0.5 * gains(0.0, PanLaw::Minus3).0;
+    assert!(close(physical[2][0], full), "the first sample after the play: {} against {full}", physical[2][0]);
+}
+
+/// In X-OR, a monitored input heard at once on the main path unsoloed as a waiting track is soloed
+/// in the same block, beside a latent aux: nothing hands the input's mute over (it is not a
+/// punch-out), so the main mix fills the wait until the track arrives, with no silence.
+#[test]
+fn another_track_soloed_as_a_monitored_input_is_unsoloed_leaves_no_silence() {
+    let mut s = main_path_with_a_latent_aux();
+    let live = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+    let t = s.track_mut(live).unwrap();
+    (t.mixer.input, t.mixer.input_monitor, t.mixer.solo, t.mixer.pan) = (Route::Hardware("In 1".into()), true, true, vec![-1.0]);
+    let waiting = dc_track(&mut s, 0.25, -1.0);
+    let mut eng = device(4);
+    eng.set_path_pdc_controlled();
+    eng.input = vec![vec![0.25; BLOCK]];
+    render(&mut eng, &s, 0, 8);
+    s.track_mut(live).unwrap().mixer.solo = false;
+    s.track_mut(waiting).unwrap().mixer.solo = true;
+    let (main, _) = render(&mut eng, &s, 8 * BLOCK, 6);
+    let low = main[0].iter().zip(&main[1]).map(|(l, r)| l.abs().max(r.abs())).fold(f32::MAX, f32::min);
+    assert!(low > 0.1, "the main path fell to {low}");
+}
+
+/// An aux soloed behind the master inserts' wait (960 frames) beside a slower aux (960 more): on a
+/// switch from AFL to PFL its audio comes out at PFL's level once the master inserts' wait is over,
+/// not as late as the track taps' (which also wait for the aux returns).
+#[test]
+fn a_switch_levels_an_aux_as_soon_as_its_own_audio_comes_through() {
+    let mut s = phones_session("afl");
+    s.edit.values.insert(AFL_LEVEL_KEY.into(), -30.0);
+    let a = dc_track(&mut s, 0.5, 0.0);
+    let (aux, bus) = ported_latent_aux(&mut s, 0);
+    s.track_mut(a).unwrap().mixer.output = Route::Bus(bus);
+    ported_latent_aux(&mut s, 4);
+    let m = s.add_track(TrackKind::Master, ChannelFormat::Stereo, None);
+    s.track_mut(m).unwrap().mixer.inserts[..4].fill(Some(lookahead()));
+    s.track_mut(aux).unwrap().mixer.solo = true;
+    let mut eng = device(4);
+    eng.set_path_pdc_controlled();
+    let (_, before) = render(&mut eng, &s, 0, 8);
+    s.edit.solo_mode = "pfl".into();
+    s.track_mut(aux).unwrap().mixer.solo = true;
+    let (_, after) = render(&mut eng, &s, 8 * BLOCK, 8);
+    let new = settled(&after[2]);
+    assert!((settled(&before[2]) - new).abs() > 0.1, "two levels");
+    // Past the master inserts' wait, the fades and the level's glide (240), before the aux returns'
+    // wait is over.
+    let at = 960 + listen::FADE + 240 + 64;
+    assert!(at < 960 + 960);
+    assert!(close(after[2][at], new), "at {at}: {} against PFL's {new}", after[2][at]);
+}

@@ -231,18 +231,18 @@ pub(crate) fn listen_level(app: &mut SoundApp, ctx: &egui::Context) {
             // A screen reader sets the level in dB, not the fader's travel: its request is taken before
             // the slider reads it as travel. The slider's id is known from the pass before.
             let mut asked: Option<f32> = None;
-            // Only the fader of this mode and session: a request queued for another's is not this one's.
+            // Only the fader of this mode and session: a request queued for another's sets nothing,
+            // and isn't left for the slider to read as travel either.
             let fader_of = (mode, app.doc_epoch);
-            let before = ui.data(|d| d.get_temp::<(egui::Id, (ListenMode, u64))>(fader_key)).filter(|(_, of)| *of == fader_of);
-            if let Some((fader_id, _)) = before {
+            if let Some((fader_id, of)) = ui.data(|d| d.get_temp::<(egui::Id, (ListenMode, u64))>(fader_key)) {
                 use egui::accesskit::{Action, ActionData};
                 ui.input_mut(|i| {
                     i.events.retain(|e| match e {
                         egui::Event::AccessKitActionRequest(r) if r.action == Action::SetValue && r.target_node == fader_id.accesskit_id() => {
-                            if let Some(ActionData::NumericValue(v)) = r.data
+                            if let (true, Some(ActionData::NumericValue(v))) = (of == fader_of, &r.data)
                                 && v.is_finite()
                             {
-                                asked = Some((v as f32).clamp(low, high));
+                                asked = Some((*v as f32).clamp(low, high));
                             }
                             false
                         }
@@ -1160,6 +1160,20 @@ mod tests {
         h.input_mut().events.push(egui::Event::AccessKitActionRequest(set));
         h.run_steps(3);
         assert_eq!(soundcraft_mix::listen_level_db(h.state().engine.session(), ListenMode::Pfl), -3.0, "PFL's level kept");
+        // One queued for the PFL fader, then another session (the same window, the same fader):
+        // it sets nothing, not even as travel.
+        let node = h.get_by_role(egui::accesskit::Role::Slider);
+        let (target_node, target_tree) = node.accesskit_node().locate();
+        let set = egui::accesskit::ActionRequest {
+            action: egui::accesskit::Action::SetValue,
+            target_node,
+            target_tree,
+            data: Some(egui::accesskit::ActionData::NumericValue(-12.0)),
+        };
+        h.state_mut().document_replaced();
+        h.input_mut().events.push(egui::Event::AccessKitActionRequest(set));
+        h.run_steps(3);
+        assert_eq!(soundcraft_mix::listen_level_db(h.state().engine.session(), ListenMode::Pfl), -3.0, "nothing set after the session changed");
     }
 
     /// From the keyboard in the Mix window on its own: the main window, where the level fader is,
