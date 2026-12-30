@@ -740,8 +740,8 @@ fn send_level_scale(ui: &mut Ui, db: f32) {
     ui.painter().line_segment([pos2(x, r.min.y), pos2(x, line_y + 3.0)], Stroke::new(2.0, t.counter_text));
 }
 
-/// The most height of the send menu's contents.
-const SEND_MENU_HEIGHT: f32 = 260.0;
+/// The most height of the send menu's contents, with room for the footer's "new track..." row, so the list keeps its own.
+const SEND_MENU_HEIGHT: f32 = 290.0;
 
 /// A menu under `field` that opens and closes on its clicks and closes on a click outside it: `header` stays at the
 /// top, `total_rows` rows of `row_height` scroll under it (only the rows in view are laid out) and `footer` stays under
@@ -805,6 +805,8 @@ enum SendFooter {
     NewBus(&'static str),
     /// The send goes to this track's input bus (`track.route_to_track`).
     Track(TrackId),
+    /// Opens the New Track dialog for a track the send feeds through a new bus.
+    NewTrack,
     RemoveSend,
 }
 
@@ -820,11 +822,15 @@ enum SendRow {
 
 /// The send's destination menu: a title and the search on top, then the output paths in I/O
 /// Setup (as the track output selector lists them) and the buses in a list that scrolls,
-/// "new mono bus" / "new stereo bus" (and "Remove send" for an existing send) fixed under it.
+/// "new mono bus" / "new stereo bus", "new track..." (and "Remove send" for an existing send) fixed under it.
 /// `current` is the send's destination and its name, if the slot has a send.
 fn send_route_menu(app: &mut SoundApp, ui: &Ui, field: &egui::Response, id: TrackId, slot: usize, current: Option<(Route, String)>) {
     let which = (b'A' + slot as u8) as char;
     let has_send = current.is_some();
+    // The mixer never plays a Master Fader's or a VCA track's sends, so a track made for one would never hear it: the
+    // command refuses them, and the menu leaves "new track..." out.
+    let can_make_track =
+        app.engine.session().track(id).is_some_and(|t| !matches!(t.kind, soundcraft_model::TrackKind::Master | soundcraft_model::TrackKind::Vca));
     let header = |ui: &mut Ui| {
         ui.set_min_width(250.0);
         match &current {
@@ -907,6 +913,10 @@ fn send_route_menu(app: &mut SoundApp, ui: &Ui, field: &egui::Response, id: Trac
                 ui.close();
                 return Some(SendFooter::Track(destination));
             }
+            if can_make_track && ui.button(crate::localization::text("new track...")).clicked() {
+                ui.close();
+                return Some(SendFooter::NewTrack);
+            }
             if has_send && ui.button(crate::localization::text("Remove send")).clicked() {
                 ui.close();
                 return Some(SendFooter::RemoveSend);
@@ -951,6 +961,9 @@ fn send_route_menu(app: &mut SoundApp, ui: &Ui, field: &egui::Response, id: Trac
             if app.run("track.route_to_track", p).is_ok() {
                 show_new_send(app);
             }
+        }
+        Some(SendFooter::NewTrack) => {
+            app.dialogs.set(crate::dialogs::Dialog::SendToNewTrack(crate::dialogs::send_new_track::SendToNewTrack::new(id, slot, !has_send)));
         }
         Some(SendFooter::RemoveSend) => {
             let _ = app.run("mix.send_remove", json!({"track": id.0, "slot": slot}));
@@ -1650,6 +1663,58 @@ mod tests {
         let (app, _) = h.state();
         assert!(app.engine.session().track(kick).and_then(|t| t.mixer.sends.first().cloned().flatten()).is_some(), "the send was created");
         assert_eq!(app.ui.send_window, Some((kick, 0)), "the new send's window is open");
+    }
+
+    /// "new track..." opens the New Track dialog for this send, and only the dialog's Create makes
+    /// anything. Whether the slot had a send decides if Create opens the Send window.
+    #[test]
+    fn new_track_opens_the_new_track_dialog_for_the_send() {
+        let _palette = crate::theme::lock_test_palette();
+        for existing_send in [false, true] {
+            let (mut h, kick) = kick_send_harness(existing_send);
+            h.run();
+            let tracks = h.state().0.engine.session().tracks.len();
+            h.get_by_label("a, Send A for Kick").click();
+            h.run();
+            h.get_by_label("new track...").click();
+            h.run();
+            let (app, _) = h.state();
+            let Some(crate::dialogs::Dialog::SendToNewTrack(d)) = &app.dialogs.open else { panic!("no New Track dialog") };
+            assert_eq!((d.track, d.slot, d.new_send), (kick, 0, !existing_send));
+            assert_eq!(app.engine.session().tracks.len(), tracks, "nothing is made before Create");
+        }
+    }
+
+    /// The command refuses a Master Fader or a VCA track as the source, so the menu doesn't offer "new track..." there,
+    /// while it still offers it on an ordinary track.
+    #[test]
+    fn new_track_is_not_offered_where_the_command_refuses_the_source() {
+        let _palette = crate::theme::lock_test_palette();
+        for (kind, name, offered) in [("audio", "Plain", true), ("master", "Main Out", false), ("vca", "Fader", false)] {
+            let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+            app.run("track.new", json!({"name": name, "kind": kind})).unwrap();
+            let id = app.engine.session().track_by_name(name).unwrap().id;
+            let mut ready = false;
+            let mut h = Harness::builder().with_size(vec2(600.0, 800.0)).build_ui_state(
+                move |ui, (app, id): &mut (SoundApp, TrackId)| {
+                    if !ready {
+                        crate::fonts::install(ui.ctx(), true);
+                        crate::theme::apply(ui.ctx(), false);
+                        ready = true;
+                        return;
+                    }
+                    let track = app.engine.session().track(*id).cloned().unwrap();
+                    let r = Rect::from_min_size(ui.max_rect().min + vec2(20.0, 20.0), vec2(120.0, 24.0));
+                    send_slot(app, ui, &track, 0, r);
+                },
+                (app, id),
+            );
+            h.run();
+            h.get_by_label(&format!("a, Send A for {name}")).click();
+            h.run();
+            assert!(h.query_by_label("new mono bus").is_some(), "the menu is open for {kind}");
+            assert_eq!(h.query_by_label("new track...").is_some(), offered, "{kind}");
+        }
     }
 
     /// #1388: the send menu asks for mono or stereo, and the new bus has the format picked.

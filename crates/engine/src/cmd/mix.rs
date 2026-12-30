@@ -956,7 +956,7 @@ pub(super) fn plugin_ref<'a>(s: &'a Session, t: TrackId, slot: PluginSlot, cmd: 
 
 /// An optional `slot`: absent (or null) means "first free"; a present but invalid value is
 /// an error, never silently treated as absent.
-fn optional_slot(p: &Value, cmd: &str, max: usize) -> Result<Option<usize>> {
+pub(super) fn optional_slot(p: &Value, cmd: &str, max: usize) -> Result<Option<usize>> {
     match p.get("slot") {
         None | Some(Value::Null) => Ok(None),
         Some(_) => slot_of(p, "slot", max).map(Some).ok_or_else(|| slot_error(cmd, max)),
@@ -2349,7 +2349,7 @@ const NO_SENDS: &str = "no sends on this kind of track";
 
 /// Assign a send to a bus (`bus`) or to an output path (`output`: the main
 /// path or a path in I/O Setup, see [`output_path_route`]). Giving both is refused.
-fn send(e: &mut Engine, p: &Value) -> Result<Value> {
+pub(super) fn send(e: &mut Engine, p: &Value) -> Result<Value> {
     let bus = str_param(p, "bus").map(str::to_string);
     let output = str_param(p, "output").map(str::to_string);
     let (t, explicit) = send_slot_target(e, p)?;
