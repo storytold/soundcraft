@@ -49,13 +49,20 @@ pub fn start_ui(path: &Path) -> Start {
     let error = match read_ui(path, true) {
         Ok(None) => return Start::default(),
         Ok(Some(settings)) => {
-            let notice = (!settings.unknown.is_empty()).then(|| {
+            let mut notices = Vec::new();
+            if !settings.unknown.is_empty() {
                 let names: Vec<_> = settings.unknown.iter().map(|(at, _)| at.join(".")).collect();
                 log::warn!("Settings with a value this version doesn't know use their default: {}", names.join(", "));
-                text("This version of SoundCraft doesn't know some of your settings, so those use their defaults. They stay in the settings file.")
-                    .to_owned()
-            });
-            return Start { ui: settings.ui, notice, save: true };
+                notices.push(text(
+                    "This version of SoundCraft doesn't know some of your settings, so those use their defaults. They stay in the settings file.",
+                ));
+            }
+            if settings.layout_unreadable {
+                log::warn!("A saved panel layout could not be read, so this run uses the default layout and settings changed now are not saved");
+                notices.push(text("The saved panel layout could not be read, so settings you change now are not saved."));
+            }
+            let notice = (!notices.is_empty()).then(|| notices.join(" "));
+            return Start { ui: settings.ui, notice, save: !settings.layout_unreadable };
         }
         Err(error) => error,
     };
@@ -117,6 +124,8 @@ struct Settings {
     unknown: Vec<(Vec<String>, Value)>,
     /// The settings whose name this version doesn't know. Nothing here depends on them.
     unknown_names: Vec<(Vec<String>, Value)>,
+    /// A saved panel layout could not be read, so this run uses the default layout and won't write over the file.
+    layout_unreadable: bool,
 }
 
 /// Settings of earlier versions that no longer exist. Any other name this version doesn't know is taken for one of a
@@ -175,7 +184,9 @@ fn put_back(saved: &mut Value, loaded: &Value, at: &[String], value: Value) {
         return;
     }
     if let Some((key, parents)) = at.split_last()
-        && let Some(Value::Object(fields)) = parents.iter().try_fold(saved, |inside, key| inside.get_mut(key))
+        && let Some(Value::Object(fields)) = parents
+            .iter()
+            .try_fold(saved, |inside, key| Some(inside.as_object_mut()?.entry(key.clone()).or_insert_with(|| Value::Object(Map::new()))))
     {
         fields.insert(key.clone(), value);
     }
@@ -196,6 +207,7 @@ fn read_ui(path: &std::path::Path, recover_docking: bool) -> Result<Option<Setti
     }
     let mut saved: serde_json::Value = serde_json::from_slice(&bytes).map_err(|error| Damaged(format!("Settings could not be restored: {error}")))?;
     docking::reset_old_layouts(&mut saved);
+    let mut layout_unreadable = false;
     if recover_docking && let Some(fields) = saved.as_object_mut() {
         for (field, mix) in [("docking", false), ("mix_docking", true)] {
             let unreadable = fields.get(field).is_some_and(|value| match serde_json::from_value::<docking::Workspace>(value.clone()) {
@@ -204,6 +216,7 @@ fn read_ui(path: &std::path::Path, recover_docking: bool) -> Result<Option<Setti
             });
             if unreadable {
                 fields.remove(field);
+                layout_unreadable = true;
             }
         }
     }
@@ -222,8 +235,11 @@ fn read_ui(path: &std::path::Path, recover_docking: bool) -> Result<Option<Setti
         }
         let damaged = damaged_settings(fields);
         // Saving keeps a layout it can't read as it is, and doesn't swap in the default.
-        if !recover_docking && damaged.iter().any(|field| field == "docking" || field == "mix_docking") {
-            return Err(Damaged("Settings docking layout holds a number too large for an f32".into()));
+        if damaged.iter().any(|field| field == "docking" || field == "mix_docking") {
+            if !recover_docking {
+                return Err(Damaged("Settings docking layout holds a number too large for an f32".into()));
+            }
+            layout_unreadable = true;
         }
         for field in &damaged {
             fields.remove(field);
@@ -254,20 +270,22 @@ fn read_ui(path: &std::path::Path, recover_docking: bool) -> Result<Option<Setti
     let known = serde_json::to_value(&ui).map_err(|error| Damaged(format!("Settings could not be restored: {error}")))?;
     let mut names = Vec::new();
     unknown_names(&saved, &known, &[], &mut names);
-    // An older name of a setting is read too, and written under the one it has now: without it the settings differ.
-    names.retain(|(at, _)| {
-        let mut without = saved.clone();
-        if let Some((key, parents)) = at.split_last()
-            && let Some(Value::Object(fields)) = parents.iter().try_fold(&mut without, |inside, key| inside.get_mut(key))
-        {
-            fields.remove(key);
+    // An older name of a setting is read too, and written under the one it has now: test it alone so a current name
+    // beside it can't hide that this version reads it.
+    names.retain(|(at, value)| {
+        let Some((key, parents)) = at.split_last() else { return true };
+        let nest = |leaf| parents.iter().rev().fold(leaf, |inside, parent| Value::Object(Map::from_iter([(parent.clone(), inside)])));
+        let parsed = |leaf| parse(nest(leaf)).ok().and_then(|ui| serde_json::to_value(ui).ok());
+        let with = parsed(Value::Object(Map::from_iter([(key.clone(), value.clone())])));
+        let without = parsed(Value::Object(Map::new()));
+        let same = |settings: &Value| at.first().and_then(|field| settings.get(field)).cloned();
+        match (with, without) {
+            (Some(with), Some(without)) => same(&with) == same(&without),
+            (None, None) => true,
+            _ => false,
         }
-        parse(without).ok().and_then(|ui| serde_json::to_value(ui).ok()).is_some_and(|without| {
-            let same = |settings: &Value| at.first().and_then(|field| settings.get(field)).cloned();
-            same(&without) == same(&known)
-        })
     });
-    Ok(Some(Settings { ui, unknown, unknown_names: names }))
+    Ok(Some(Settings { ui, unknown, unknown_names: names, layout_unreadable }))
 }
 
 /// Whether a number in `value` is too large for an `f32`: it would be read as infinity and saved as `null`.
@@ -730,10 +748,11 @@ mod config_tests {
         let mut newer = serde_json::to_value(&ui).unwrap();
         newer["a_setting_from_later"] = serde_json::json!([1, 2]);
         newer["audio"]["exclusive"] = serde_json::json!({"output": true});
+        newer["midi_sync"]["compensation"]["clock"] = serde_json::json!(false);
         newer["show_step_grid"] = serde_json::json!(true);
         let file = || serde_json::from_slice::<Value>(&std::fs::read(&path).unwrap()).unwrap();
         let kept = |newer: &Value| {
-            for at in ["/a_setting_from_later", "/audio/exclusive"] {
+            for at in ["/a_setting_from_later", "/audio/exclusive", "/midi_sync/compensation/clock"] {
                 assert_eq!(file().pointer(at), newer.pointer(at), "{at}");
             }
         };
@@ -765,8 +784,35 @@ mod config_tests {
         std::fs::remove_dir_all(directory).unwrap();
     }
 
+    /// `midi_sync.port_ids` is left out of serialized settings when empty: restoring its only unreadable entry must
+    /// recreate that parent object, without overwriting a parent that is not an object.
+    #[test]
+    fn an_unreadable_midi_port_binding_stays_when_it_is_the_only_one() {
+        use soundcraft_ui_egui::UiState;
+        let directory = std::env::temp_dir().join(format!("soundcraft-port-ids-prefs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&directory);
+        std::fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("ui.json");
+        let mut newer = serde_json::to_value(UiState::default()).unwrap();
+        newer["midi_sync"]["port_ids"] = serde_json::json!({"DIN": {"id": "x"}});
+        std::fs::write(&path, serde_json::to_vec(&newer).unwrap()).unwrap();
+        let start = start_ui(&path);
+        assert!(start.notice.is_some() && start.save);
+        assert!(start.ui.midi_sync.port_ids.is_empty());
+        for _ in 0..2 {
+            save_ui(&path, &start.ui).unwrap();
+        }
+        let written: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(written["midi_sync"]["port_ids"], serde_json::json!({"DIN": {"id": "x"}}));
+
+        let mut non_object = serde_json::json!({"midi_sync": null});
+        put_back(&mut non_object, &serde_json::json!({}), &["midi_sync".into(), "port_ids".into(), "DIN".into()], serde_json::json!({"id": "x"}));
+        assert_eq!(non_object, serde_json::json!({"midi_sync": null}));
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
     /// The accent of a custom look saved under its older name is read as the accent of today. It is no setting this version
-    /// has no name for, so it isn't put back beside it: a reset accent stays reset.
+    /// has no name for, so it isn't put back beside it (even when the current name is also present): a reset accent stays reset.
     #[test]
     fn a_setting_read_under_its_older_name_does_not_come_back() {
         use soundcraft_ui_egui::UiState;
@@ -782,6 +828,49 @@ mod config_tests {
         now.custom_look.dark.clear();
         save_ui(&path, &now).unwrap();
         assert!(start_ui(&path).ui.custom_look.dark.is_empty(), "the accent was reset");
+
+        let mut both = serde_json::to_value(UiState::default()).unwrap();
+        both["custom_look"]["dark"]["accent.solid"] = serde_json::json!("#ff8800");
+        both["custom_look"]["dark"]["accent.indicator"] = serde_json::json!("#112233");
+        std::fs::write(&path, serde_json::to_vec(&both).unwrap()).unwrap();
+        let start = start_ui(&path);
+        assert_eq!(start.notice, None);
+        let mut now = start.ui;
+        assert_eq!(now.custom_look.dark.get("accent.indicator").map(String::as_str), Some("#112233"));
+        now.custom_look.dark.clear();
+        save_ui(&path, &now).unwrap();
+        let written: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(written["custom_look"]["dark"], serde_json::json!({}));
+        assert!(start_ui(&path).ui.custom_look.dark.is_empty(), "the reset stays reset when both names were saved");
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    /// An unreadable panel layout prevents saving so the file is kept as it was; tell the user, including beside an
+    /// unknown value from a newer version.
+    #[test]
+    fn an_unreadable_panel_layout_beside_an_unknown_setting_says_changes_are_not_saved() {
+        use soundcraft_ui_egui::UiState;
+        let directory = std::env::temp_dir().join(format!("soundcraft-layout-notice-prefs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&directory);
+        std::fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("ui.json");
+        for (field, unknown_theme) in [("docking", true), ("mix_docking", true), ("docking", false)] {
+            let mut saved = serde_json::to_value(UiState::default()).unwrap();
+            saved[field] = serde_json::json!({"layout": {"root": {"FutureLayout": {}}}});
+            if unknown_theme {
+                saved["theme"] = serde_json::json!({"Sunset": {"warmth": 3}});
+            }
+            let bytes = serde_json::to_vec(&saved).unwrap();
+            std::fs::write(&path, &bytes).unwrap();
+            let start = start_ui(&path);
+            let notice = start.notice.expect("should warn about unreadable panel layout");
+            assert!(!start.save, "{field}, unknown_theme={unknown_theme}");
+            assert!(notice.contains("panel layout could not be read"), "{notice}");
+            assert!(notice.contains("not saved"), "{notice}");
+            assert_eq!(notice.contains("doesn't know some of your settings"), unknown_theme, "{notice}");
+            assert!(save_ui(&path, &start.ui).is_err());
+            assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        }
         std::fs::remove_dir_all(directory).unwrap();
     }
 
