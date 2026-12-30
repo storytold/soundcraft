@@ -18,7 +18,7 @@ mod playback;
 pub(crate) mod plugin_watch;
 mod plugins;
 
-pub(crate) use audio::{InputWidth, LowLatency, PendingReopen, SignalWatch, Stall};
+pub(crate) use audio::{InputWidth, LowLatency, PendingReopen, SignalWatch, Stall, save_left_audio_out};
 pub(crate) use commands::shown_section_text;
 pub(crate) use input::{HeldPress, mix_raw_input};
 pub(crate) use midi::MidiPreview;
@@ -31,7 +31,8 @@ pub(crate) use plugins::{editor_changes, editor_states_due, failed_plugin_status
 
 impl SoundApp {
     /// Whether fonts installed from the system are used besides the bundled ones (on by default).
-    /// Takes effect only before the first frame installs the fonts.
+    /// Set it before the first frame installs the fonts: after that a change waits for a language switch, which installs
+    /// them again.
     pub fn set_system_fonts(&mut self, on: bool) {
         self.system_fonts = on;
     }
@@ -110,6 +111,8 @@ impl SoundApp {
             play_loop: None,
             lost_shown: 0,
             take_plan: None,
+            pass_dropouts: 0,
+            take_skipped: false,
             #[cfg(test)]
             arm_in_test: None,
             take_tail: None,
@@ -148,6 +151,17 @@ impl SoundApp {
             updates_rt: updates_ui::Runtime::default(),
             meters: HashMap::new(),
             main_meter: MeterDisplay::default(),
+            listen_meter: MeterDisplay::default(),
+            listen_level_closed_by_press: false,
+            solo_seen: None,
+            solo_said_at: 0,
+            solo_frame_mark: 0,
+            solos_cleared: false,
+            solo_after_open: false,
+            focus_afl_pfl_path: false,
+            level_press: None,
+            listen_level_at: None,
+            focus_listen_level: false,
             meter_snapshot: soundcraft_playback::MeterSnapshot::default(),
             gesture: None,
             fader_gesture_in_mix: false,
@@ -227,6 +241,7 @@ impl SoundApp {
             last_gen_count: 0,
             fonts_ready: false,
             fonts_installed: false,
+            font_language: crate::localization::Language::default(),
             system_fonts: true,
             theme_applied: None,
             look_applied: crate::look::CustomLook::default(),
@@ -250,8 +265,8 @@ impl SoundApp {
             last_write_at: i64::MIN,
             write_pass: crate::WritePass::default(),
             editor_states: Vec::new(),
+            unstored_plugins: Vec::new(),
             replaced_states: Default::default(),
-            editor_states_unread: Vec::new(),
             linked_echoes: LinkEchoes::default(),
             history_moves: Vec::new(),
             plugin_turn: None,
@@ -276,6 +291,8 @@ impl SoundApp {
             last_meter_block: f64::NEG_INFINITY,
             video: video_track::VideoPool::default(),
             bounce: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            track_bounce: None,
             freeze: None,
             freeze_storing: false,
             stems: None,
@@ -298,6 +315,8 @@ impl SoundApp {
         // text only through the running instance.
         app.engine.set_temporary_plugins(false);
         app.set_player(player);
+        // The solo mode it starts in is no news: what changes it is.
+        app.take_solo_mode();
         app
     }
 
@@ -432,15 +451,20 @@ impl SoundApp {
             self.ui.recent_sessions.truncate(crate::dialogs::recent::MAX_RECENT);
             self.recent_changed = true;
         }
-        // Fonts set now take effect next frame, so draw only from the frame after.
-        if !self.fonts_ready {
-            if self.fonts_installed {
-                self.fonts_ready = true;
-            } else {
-                fonts::install(ctx, self.system_fonts);
-                self.fonts_installed = true;
-                ctx.request_repaint();
-            }
+        // A language switch reorders the CJK fallbacks (Han before Hangul except under Korean),
+        // so the fonts are installed again for the new language.
+        if self.font_language != self.ui.language {
+            self.font_language = self.ui.language;
+            self.fonts_installed = false;
+        }
+        // Fonts set now take effect next frame, so the first frame draws only after them. A later install keeps drawing:
+        // the old fonts are still valid, and a pass under way is repeated with the new ones.
+        if !self.fonts_installed {
+            fonts::install(ctx, self.system_fonts);
+            self.fonts_installed = true;
+            ctx.request_repaint();
+        } else if !self.fonts_ready {
+            self.fonts_ready = true;
         }
         // A logic-only tick while hidden gets no fresh events: `ctx.input` still says what the last
         // completed pass saw. Do not let that stale pointer/keyboard state keep writing automation
@@ -473,6 +497,8 @@ impl SoundApp {
         // Before the drain: a command would end the press's undo step, and what it selects would be replaced.
         edit_window::scroll::undo_pinched_press(self, ctx);
         edit_window::scroll::drain(self, ctx);
+        // A device with more or fewer outputs, or a session no command opened (a recovery).
+        self.follow_solo_frame();
         crate::control::drain(self, ctx);
         #[cfg(target_os = "macos")]
         crate::os_dialog::follow_control(self, ctx);
@@ -787,6 +813,7 @@ impl SoundApp {
         opening::show(self, &ctx, window_open);
         updates_ui::show(self, &ctx);
         self.run_framework_dialogs(ui);
+        crate::panels::midi_editor::patterns::keep_hidden_name(self);
         mix_window::announce_send_pre_fader_changes(self, &ctx);
         // Last of the windows: a text field focused anywhere in this pass keeps the next Escape.
         panels::floating_end(&ctx);
@@ -858,7 +885,7 @@ impl SoundApp {
             let smooth_scroll = self.is_playing() && self.engine.session().edit.scrolling == "continuous";
             let hz = if self.ui.window == MainWindow::Mix || smooth_scroll { 60 } else { 30 };
             ctx.request_repaint_after(std::time::Duration::from_millis(1000 / hz));
-        } else if self.main_meter.is_moving() || self.meters.values().any(MeterDisplay::is_moving) {
+        } else if self.main_meter.is_moving() || self.listen_meter.is_moving() || self.meters.values().any(MeterDisplay::is_moving) {
             ctx.request_repaint_after(std::time::Duration::from_millis(80));
         } else if !self.pending_shots.is_empty() || !self.synthetic.is_empty() {
             ctx.request_repaint();
