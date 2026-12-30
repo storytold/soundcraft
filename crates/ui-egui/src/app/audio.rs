@@ -750,6 +750,10 @@ impl SoundApp {
     }
 
     pub(super) fn show_output_warning(&mut self, ui: &mut egui::Ui) {
+        // The Edit and the Mix window say it themselves while the output is lost.
+        if crate::panels::lost_output::shown(self) {
+            return;
+        }
         let timing = self.player.as_ref().and_then(Player::output_timing_issue);
         let untimed = timing.is_none() && self.midi_output_untimed();
         let Some(message) = output_warning(self.unavailable_output.as_ref().map(|o| o.name.as_str()), timing, untimed) else { return };

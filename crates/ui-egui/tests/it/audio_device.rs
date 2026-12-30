@@ -371,6 +371,36 @@ fn a_lost_output_is_said_in_both_main_windows_until_one_runs() {
     assert_eq!((said(&h, LOST), said(&h, NONE)), (0, 0), "an output runs");
 }
 
+/// One lost output is said once, not by the output warning bar too. While the session plays on the silent clock its
+/// Reconnect is off, as in the Playback Engine window, and works again once playback stops.
+#[test]
+fn a_lost_output_has_one_notice_whose_reconnect_waits_for_the_stop() {
+    let mut app = new_app();
+    app.run("ui.audio_device", json!({"buffer_size": 256})).unwrap();
+    let mut h = playback_engine_harness_for(app);
+    h.state_mut().ui.show_playback_engine = false;
+    let gone = soundcraft_playback::Player::lost_for_tests(h.state().engine.session_arc(), "UFX", false);
+    let mut other = std::mem::replace(h.state_mut().player_mut().unwrap(), gone);
+    h.run_steps(5);
+    h.state_mut().ui.status = "Something else".into();
+    h.run_steps(2);
+    let bar = |h: &Harness<'_, SoundApp>| h.query_all_by_label_contains("Reconnect it in Playback Engine when stopped").count();
+    assert_eq!((h.query_all_by_label_contains("is not running.").count(), bar(&h)), (1, 0));
+
+    other.silent = true;
+    *h.state_mut().player_mut().unwrap() = other;
+    h.run_steps(3);
+    assert_eq!((h.query_all_by_label_contains("no audio output is open").count(), bar(&h)), (1, 0));
+    let off = |h: &Harness<'_, SoundApp>| h.get_by_role_and_label(Role::Button, "Reconnect audio device").accesskit_node().is_disabled();
+    assert!(!off(&h));
+    h.state_mut().run("transport.play", json!({})).unwrap();
+    h.run_steps(5);
+    assert!(h.state().is_playing() && off(&h));
+    h.state_mut().run("transport.stop", json!({})).unwrap();
+    h.run_steps(5);
+    assert!(!h.state().is_playing() && !off(&h));
+}
+
 /// The status line stops saying that the output is unavailable once one runs again. Anything else it says stays.
 #[test]
 fn the_status_line_lets_go_of_a_lost_output_once_one_runs() {
