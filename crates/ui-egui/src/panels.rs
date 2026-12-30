@@ -10,6 +10,7 @@ mod about;
 mod cleanq_editor;
 mod clips;
 mod color_palette;
+mod delay_panel;
 mod dynamics_panel;
 mod eq_graph;
 mod eq_panel;

@@ -26,6 +26,7 @@ pub mod dialogs;
 pub mod docking;
 pub mod edit_window;
 mod export;
+mod fader;
 pub mod fonts;
 pub mod framework;
 mod freeze;

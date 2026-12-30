@@ -68,7 +68,7 @@ pub(super) fn dynamics_panel(app: &mut SoundApp, ui: &mut Ui, at: &ParamAt<'_>, 
             skin.wear(p, skin::Window::Dynamics, all);
             skin.screws(p, all);
         }
-        let mut panel = Panel { app, at, info, params, rect: levels, color: Tokens::current().text, lit: true, skin, left: true };
+        let mut panel = Panel { app, at, info, params, rect: levels, color: Tokens::current().text, lit: true, skin, left: true, instead: None };
         panel.meters(ui);
         panel.rect = options;
         panel.options(ui);
