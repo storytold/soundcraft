@@ -1069,3 +1069,19 @@ fn the_window_shows_only_the_editor() {
     assert_eq!(rows_in(&h, "CleanQ"), 0, "no generic rows under CleanQ's editor");
     assert!(rows_in(&h, "Auto Pan") > 0, "another plugin's window keeps its parameter list");
 }
+
+/// Space with the CleanQ band card's Slope list focused plays without opening the slope list.
+#[test]
+fn space_with_slope_focused_plays_without_opening_the_slope_list() {
+    let (mut h, _) = harness();
+    let at = node(&h, 1).center();
+    click_at(&mut h, at, PointerButton::Primary);
+    h.get_by_role_and_label(Role::RadioButton, "High Cut").click();
+    h.run_steps(3);
+    h.get_by_role_and_label(Role::ComboBox, "Slope").focus();
+    h.run_steps(2);
+    h.key_press(Key::Space);
+    h.run_steps(3);
+    assert!(h.state().is_playing(), "Space starts playback from the focused Slope list");
+    assert!(!egui::Popup::is_any_open(&h.ctx), "Space must not open the Slope list");
+}

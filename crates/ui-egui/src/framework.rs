@@ -326,6 +326,14 @@ pub(crate) fn dialog_open(app: &SoundApp, ctx: &egui::Context) -> bool {
     app.dialogs.open.as_ref().is_some_and(|d| !d.floats()) || app.ui.show_preferences || app.ui.show_search || modal_open(ctx)
 }
 
+/// Whether a Craft menu or choice list was open in the previous pass; a dock flyout is not counted.
+pub(crate) fn craft_popup_open(ctx: &egui::Context) -> bool {
+    use craft_behavior::OwnerClass;
+    overlay::open_popups(ctx)
+        .into_iter()
+        .any(|(id, ..)| overlay::entry(ctx, id).is_some_and(|layer| matches!(layer.keys, OwnerClass::Menu | OwnerClass::PassivePopup)))
+}
+
 /// Whether a modal, egui's or the framework's, is up.
 pub(crate) fn modal_open(ctx: &egui::Context) -> bool {
     ctx.memory(|memory| memory.top_modal_layer()).is_some() || overlay::any_open(ctx, OpenFilter::Modal)

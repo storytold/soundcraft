@@ -526,6 +526,34 @@ fn escape_closes_note_properties_with_the_tab_focused() {
     assert!(h.state().ui.output_window.is_none(), "the next one is the floating window's");
 }
 
+/// One Escape closes Note Properties and discards pending changes while one of its Craft number fields has focus,
+/// without also closing a floating window behind it.
+#[test]
+fn escape_closes_note_properties_from_velocity_and_discards_changes() {
+    let mut h = harness();
+    let track = h.state().engine.session().tracks[0].id;
+    h.state_mut().ui.output_window = Some(track);
+    let velocity_before = notes(&clip(&h).0)[0].velocity;
+    press(&mut h, Key::F10, Modifiers::SHIFT);
+    h.run_steps(2);
+    h.get_by_label("Note Properties").click();
+    h.run_steps(2);
+    assert!(h.state().midi.properties.is_some());
+    h.get_by_role_and_label(egui::accesskit::Role::SpinButton, "Velocity").focus();
+    h.run_steps(3);
+    h.event(Event::Text("42".into()));
+    h.run_steps(2);
+    press(&mut h, Key::Escape, Modifiers::NONE);
+    h.run_steps(2);
+    assert!(h.state().midi.properties.is_none(), "Escape closes Note Properties from Velocity");
+    assert_eq!(notes(&clip(&h).0)[0].velocity, velocity_before, "pending changes are discarded");
+    assert!(h.state().ui.output_window.is_some(), "a floating window behind it stays open");
+    send(&mut h, Event::Key { key: Key::Escape, physical_key: None, pressed: false, repeat: false, modifiers: Modifiers::NONE });
+    press(&mut h, Key::Escape, Modifiers::NONE);
+    h.run_steps(2);
+    assert!(h.state().ui.output_window.is_none(), "the next Escape closes the floating window");
+}
+
 #[test]
 fn delete_during_a_held_note_trim_changes_no_other_note() {
     let mut h = harness();

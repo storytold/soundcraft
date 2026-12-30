@@ -968,66 +968,82 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
         // A single-line text edit releases focus on Enter in the frame that receives the key. Capture
         // ownership before drawing so Enter in Search cannot also apply and close the window.
         let typing = crate::framework::widget_has_keyboard(&keys);
-        ui.horizontal(|ui| {
-            let (icon_rect, _) = ui.allocate_exact_size(vec2(18.0, 18.0), egui::Sense::hover());
-            crate::icons::draw(ui.painter(), icon_rect.shrink(1.0), "zoom", Tokens::current().text_dim);
-            let search_label = ui.caption(crate::localization::text("Search"));
-            // Clear is laid out first, from the right, and the field takes what it leaves: a field that took the whole
-            // row would push Clear out and widen a window that takes its content's size.
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if !search.is_empty() && ui.compact_action(crate::localization::text("Clear")).clicked() {
-                    search.clear();
+        let craft_popup_was_open = crate::framework::craft_popup_open(&keys);
+        let (_, own_focus) = craft_ui::runtime::focus::focus_in_run(&keys, || {
+            ui.horizontal(|ui| {
+                let (icon_rect, _) = ui.allocate_exact_size(vec2(18.0, 18.0), egui::Sense::hover());
+                crate::icons::draw(ui.painter(), icon_rect.shrink(1.0), "zoom", Tokens::current().text_dim);
+                let search_label = ui.caption(crate::localization::text("Search"));
+                // Clear is laid out first, from the right, and the field takes what it leaves: a field that took the whole
+                // row would push Clear out and widen a window that takes its content's size.
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if !search.is_empty() && ui.compact_action(crate::localization::text("Clear")).clicked() {
+                        search.clear();
+                    }
+                    let edit = crate::controls::Input::new(&mut search)
+                        .id(egui::Id::unique("preferences_search"))
+                        .hint_text(crate::localization::text("Type to search preferences"))
+                        .desired_width(ui.available_width());
+                    ui.add(edit).labelled_by(search_label.id);
+                });
+            });
+            crate::widgets::checkbox(ui, &mut show_unavailable, crate::localization::text("Show unavailable settings"));
+            let page = tabs(ui, &mut requested_page, &search, agents_shown, show_unavailable);
+            ui.add_space(6.0);
+
+            // Reserve the same body height on every page. Only screens shorter than the normal window
+            // get an emergency scroll area, keeping the footer reachable without changing tall-screen
+            // layout or making the window resizable.
+            // In its own window the page scrolls in what the footer leaves, however short the user makes it.
+            let body_height = if native { (ui.available_height() - PREFERENCES_FOOTER_HEIGHT).max(0.0) } else { body_height };
+            let body_top = ui.cursor().top();
+            // Keep scrolling a page from stepping a focused number field such as Levels of Undo.
+            craft_ui::runtime::env::with_env(
+                ui,
+                |env| env.wheel = Some(craft_ui::runtime::env::WheelScope::Scroll),
+                |ui| {
+                    if page == PreferencesPage::Agents {
+                        // The shared page has no scroller of its own: keep the footer reachable on short screens.
+                        egui::ScrollArea::vertical()
+                            .id_salt("preferences_agents_body")
+                            .max_height(body_height)
+                            .min_scrolled_height(body_height)
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| agents_page(app, ui));
+                    } else if native || window_height < PREFERENCES_WINDOW_HEIGHT || page == PreferencesPage::Operation {
+                        egui::ScrollArea::vertical()
+                            .id_salt("preferences_body")
+                            .max_height(body_height)
+                            .min_scrolled_height(body_height)
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| page_body(app, ui, page, &search, show_unavailable, &mut draft));
+                    } else {
+                        page_body(app, ui, page, &search, show_unavailable, &mut draft);
+                    }
+                },
+            );
+            let used_height = ui.cursor().top() - body_top;
+            ui.add_space((body_height - used_height).max(0.0));
+
+            ui.rule();
+            ui.horizontal(|ui| {
+                ui.add_space(ui.available_width() - 176.0);
+                if ui.add_sized([80.0, 24.0], crate::controls::Action::new(crate::localization::text("Cancel"))).clicked() {
+                    action = Some(Action::Cancel);
                 }
-                let edit = crate::controls::Input::new(&mut search)
-                    .id(egui::Id::unique("preferences_search"))
-                    .hint_text(crate::localization::text("Type to search preferences"))
-                    .desired_width(ui.available_width());
-                ui.add(edit).labelled_by(search_label.id);
+                if ui.add_sized([80.0, 24.0], crate::widgets::primary_button(crate::localization::text("OK"))).clicked() {
+                    action = Some(Action::Apply);
+                }
             });
         });
-        crate::widgets::checkbox(ui, &mut show_unavailable, crate::localization::text("Show unavailable settings"));
-        let page = tabs(ui, &mut requested_page, &search, agents_shown, show_unavailable);
-        ui.add_space(6.0);
-
-        // Reserve the same body height on every page. Only screens shorter than the normal window
-        // get an emergency scroll area, keeping the footer reachable without changing tall-screen
-        // layout or making the window resizable.
-        // In its own window the page scrolls in what the footer leaves, however short the user makes it.
-        let body_height = if native { (ui.available_height() - PREFERENCES_FOOTER_HEIGHT).max(0.0) } else { body_height };
-        let body_top = ui.cursor().top();
-        if page == PreferencesPage::Agents {
-            // The shared page has no scroller of its own: keep the footer reachable on short screens.
-            egui::ScrollArea::vertical()
-                .id_salt("preferences_agents_body")
-                .max_height(body_height)
-                .min_scrolled_height(body_height)
-                .auto_shrink([false, false])
-                .show(ui, |ui| agents_page(app, ui));
-        } else if native || window_height < PREFERENCES_WINDOW_HEIGHT || page == PreferencesPage::Operation {
-            egui::ScrollArea::vertical()
-                .id_salt("preferences_body")
-                .max_height(body_height)
-                .min_scrolled_height(body_height)
-                .auto_shrink([false, false])
-                .show(ui, |ui| page_body(app, ui, page, &search, show_unavailable, &mut draft));
-        } else {
-            page_body(app, ui, page, &search, show_unavailable, &mut draft);
-        }
-        let used_height = ui.cursor().top() - body_top;
-        ui.add_space((body_height - used_height).max(0.0));
-
-        ui.rule();
-        ui.horizontal(|ui| {
-            ui.add_space(ui.available_width() - 176.0);
-            if ui.add_sized([80.0, 24.0], crate::controls::Action::new(crate::localization::text("Cancel"))).clicked() {
-                action = Some(Action::Cancel);
-            }
-            if ui.add_sized([80.0, 24.0], crate::widgets::primary_button(crate::localization::text("OK"))).clicked() {
-                action = Some(Action::Apply);
-            }
-        });
+        let popup_open = keys.any_popup_open() || craft_popup_was_open;
         app.preferences.popup_open = keys.any_popup_open();
-        esc = crate::framework::escape_pressed(&keys);
+        // A focused Craft text or number field takes Escape before window intents see it.
+        let own_field_escape = own_focus.is_some() && !popup_open && !popup_was_open && !craft_ui::runtime::keys::escape_places(&keys).is_empty();
+        esc = crate::framework::escape_pressed(&keys) || own_field_escape;
+        if esc && !popup_was_open && !craft_popup_was_open {
+            keys.memory_mut(egui::Memory::stop_text_input);
+        }
         enter = keys.input(|i| i.key_pressed(Key::Enter)) && !typing;
     });
     if let Some(rect) = ctx.memory(|m| m.area_rect(egui::Id::unique("preferences_window")))
@@ -2277,6 +2293,57 @@ mod tests {
 
         assert!(!harness.ctx.any_popup_open());
         assert!(harness.state().ui.show_preferences);
+    }
+
+    /// One Escape closes Preferences and discards pending changes from its Search field or Levels of Undo.
+    #[test]
+    fn escape_closes_preferences_from_search_and_levels_of_undo() {
+        let mut harness = preferences_harness(egui::vec2(1280.0, 1000.0));
+        harness.run_steps(4);
+        harness.get_by_role_and_label(egui::accesskit::Role::TextInput, "Search").focus();
+        harness.run_steps(3);
+        harness.event(egui::Event::Text("undo".into()));
+        harness.run_steps(2);
+        harness.key_press(Key::Escape);
+        harness.run_steps(3);
+        assert!(!harness.state().ui.show_preferences, "Escape closes Preferences from Search");
+
+        let mut harness = preferences_harness(egui::vec2(1280.0, 1000.0));
+        let before = harness.state().ui.undo_levels;
+        harness.state_mut().ui.preferences_page = PreferencesPage::Editing;
+        harness.run_steps(4);
+        harness.get_by_role_and_label(egui::accesskit::Role::SpinButton, "Levels of Undo").focus();
+        harness.run_steps(3);
+        harness.event(egui::Event::Text("42".into()));
+        harness.run_steps(2);
+        harness.key_press(Key::Escape);
+        harness.run_steps(3);
+        assert!(!harness.state().ui.show_preferences, "Escape closes Preferences from Levels of Undo");
+        assert_eq!(harness.state().ui.undo_levels, before, "Escape discards staged undo levels");
+    }
+
+    /// Turning the mouse wheel over a focused Levels of Undo field scrolls Preferences without changing the number.
+    #[test]
+    fn mouse_wheel_does_not_change_focused_levels_of_undo() {
+        let mut harness = preferences_harness(egui::vec2(1280.0, 1000.0));
+        harness.state_mut().ui.preferences_page = PreferencesPage::Editing;
+        harness.run_steps(4);
+        let field = harness.get_by_role_and_label(egui::accesskit::Role::SpinButton, "Levels of Undo");
+        let center = field.rect().center();
+        field.focus();
+        harness.run_steps(3);
+        let before = harness.state().preferences.draft.unwrap().undo_levels;
+        harness.event(egui::Event::PointerMoved(center));
+        harness.run_steps(1);
+        harness.event(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line,
+            delta: egui::vec2(0.0, 3.0),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Wheel,
+            modifiers: Modifiers::NONE,
+        });
+        harness.run_steps(3);
+        assert_eq!(harness.state().preferences.draft.unwrap().undo_levels, before, "WheelScope::Scroll keeps wheel steps off Levels of Undo");
     }
 
     /// The adaptive fixed height keeps both footer buttons inside a short viewport.

@@ -51,8 +51,47 @@ pub(super) fn session_info(app: &mut SoundApp, ctx: &egui::Context) {
         let text = soundcraft_engine::inspect::session_text(&app.engine);
         // Fills the window, so the scroll bar sits at its right edge rather than after the text.
         egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-            ui.caption(egui::RichText::new(text).font(mono(11.0)));
+            ui.add(egui::Label::new(egui::RichText::new(text).font(mono(11.0))).selectable(true));
         });
     });
     app.ui.show_session_info = open;
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{Services, SoundApp};
+    use egui::{Event, Modifiers, PointerButton, vec2};
+    use egui_kittest::{Harness, kittest::Queryable as _};
+
+    #[test]
+    fn session_info_text_can_be_selected_and_copied() {
+        let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+        app.ui.show_session_info = true;
+        let mut h = Harness::builder().with_context_setup(crate::framework::install_headless).with_size(vec2(1200.0, 800.0)).build_ui_state(
+            |ui, app: &mut SoundApp| {
+                app.logic(&ui.ctx().clone());
+                app.ui(ui);
+            },
+            app,
+        );
+        h.run_steps(4);
+        let info = h.get_by_label_contains("SESSION NAME:");
+        let rect = info.rect();
+        let start = egui::pos2(rect.left() + 4.0, rect.top() + 6.0);
+        let end = egui::pos2(rect.right() - 4.0, rect.top() + 6.0);
+        h.event(Event::PointerMoved(start));
+        h.event(Event::PointerButton { pos: start, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE });
+        h.run_steps(1);
+        h.event(Event::PointerMoved(end));
+        h.run_steps(1);
+        h.event(Event::PointerButton { pos: end, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE });
+        h.run_steps(2);
+        h.event(Event::Copy);
+        h.run_steps(1);
+        let copied = h.output().platform_output.commands.iter().find_map(|c| match c {
+            egui::OutputCommand::CopyText(text) => Some(text.as_str()),
+            _ => None,
+        });
+        assert!(copied.is_some_and(|t| !t.is_empty()), "dragging across Session Info text and copying copies selected text");
+    }
 }

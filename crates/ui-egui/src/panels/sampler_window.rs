@@ -155,7 +155,8 @@ pub fn sample_strip(app: &mut SoundApp, ui: &mut Ui, tid: TrackId, ins: &Insert)
     let audio = ins.sample.and_then(|id| s.pool.get(id)).cloned();
     ui.horizontal(|ui| {
         let can_pick = app.services.pick_open.is_some();
-        let load = ui.add_enabled(can_pick, crate::controls::Action::new(crate::localization::text("Load Sample…")));
+        // Like Bypass and Impulse Response, leave Space for the transport before the focused button can act.
+        let load = ui.add_enabled(can_pick, egui::Button::new(crate::localization::text("Load Sample…")));
         let load = if can_pick { load } else { load.on_disabled_hover_text(crate::localization::text("Drop an audio file on this window")) };
         if load.clicked()
             && let Some(pick) = &app.services.pick_open
@@ -168,7 +169,7 @@ pub fn sample_strip(app: &mut SoundApp, ui: &mut Ui, tid: TrackId, ins: &Insert)
                 Err(e) => app.ui.say(crate::localization::error_text(&e.to_string())),
             }
         }
-        if ins.sample.is_some() && ui.action(crate::localization::text("Clear")).clicked() {
+        if ins.sample.is_some() && ui.button(crate::localization::text("Clear")).clicked() {
             let _ = app.run("mix.sampler_clear", json!({"track": tid.0}));
         }
     });

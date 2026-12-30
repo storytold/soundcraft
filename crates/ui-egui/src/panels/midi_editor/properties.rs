@@ -59,8 +59,10 @@ pub(super) fn window(app: &mut SoundApp, ctx: &egui::Context, cid: ClipId) {
         return;
     }
     // Taken, so the same Escape does not close a floating window too. A dialog or menu in front has it first.
-    let escape = !crate::framework::overlay_open(app, ctx) && crate::framework::take_escape(ctx);
+    let overlay = crate::framework::overlay_open(app, ctx) || crate::framework::craft_popup_open(ctx);
+    let escape = !overlay && crate::framework::take_escape(ctx);
     let (mut open, mut apply, mut cancel) = (true, false, escape);
+    let mut field_focused = false;
     egui::Window::new(crate::localization::text("Note Properties"))
         .open(&mut open)
         .collapsible(false)
@@ -70,27 +72,49 @@ pub(super) fn window(app: &mut SoundApp, ctx: &egui::Context, cid: ClipId) {
         .show(ctx, |ui| {
             egui::Grid::new("note-properties").num_columns(2).show(ui, |ui| {
                 let v = &mut state.typed;
-                fn field(ui: &mut egui::Ui, label: &str, value: impl egui::Widget) {
+                fn field(ui: &mut egui::Ui, label: &str, value: impl egui::Widget) -> egui::Response {
                     let name = ui.caption(label).id;
-                    ui.add(value).labelled_by(name);
+                    let resp = ui.add(value).labelled_by(name);
                     ui.end_row();
+                    resp
                 }
-                field(ui, crate::localization::text("Start (ticks)"), crate::controls::Number::new(&mut v.start).range(0..=i64::MAX));
+                field_focused |= craft_ui::runtime::focus::has(
+                    ctx,
+                    field(ui, crate::localization::text("Start (ticks)"), crate::controls::Number::new(&mut v.start).range(0..=i64::MAX)).id,
+                );
                 let pitch = egui::DragValue::new(&mut v.pitch)
                     .range(0..=127)
                     .custom_formatter(|p, _| soundcraft_midi::note_name(p as u8))
                     .custom_parser(pitch_of);
                 field(ui, crate::localization::text("Pitch"), pitch);
-                field(ui, crate::localization::text("Velocity"), crate::controls::Number::new(&mut v.velocity).range(1..=127));
-                field(ui, crate::localization::text("Release Velocity"), crate::controls::Number::new(&mut v.release_velocity).range(0..=127));
-                field(ui, crate::localization::text("Length (ticks)"), crate::controls::Number::new(&mut v.length).range(1..=i64::MAX));
-                field(ui, crate::localization::text("Channel"), crate::controls::Number::new(&mut v.channel).range(1..=16));
+                field_focused |= craft_ui::runtime::focus::has(
+                    ctx,
+                    field(ui, crate::localization::text("Velocity"), crate::controls::Number::new(&mut v.velocity).range(1..=127)).id,
+                );
+                field_focused |= craft_ui::runtime::focus::has(
+                    ctx,
+                    field(ui, crate::localization::text("Release Velocity"), crate::controls::Number::new(&mut v.release_velocity).range(0..=127)).id,
+                );
+                field_focused |= craft_ui::runtime::focus::has(
+                    ctx,
+                    field(ui, crate::localization::text("Length (ticks)"), crate::controls::Number::new(&mut v.length).range(1..=i64::MAX)).id,
+                );
+                field_focused |= craft_ui::runtime::focus::has(
+                    ctx,
+                    field(ui, crate::localization::text("Channel"), crate::controls::Number::new(&mut v.channel).range(1..=16)).id,
+                );
             });
             ui.horizontal(|ui| {
                 apply = ui.action(crate::localization::text("Apply")).clicked();
                 cancel |= ui.action(crate::localization::text("Cancel")).clicked();
             });
         });
+    // A focused Craft number field takes Escape before window intents see it. Close and discard pending
+    // changes on the first press when one of this window's own fields has focus and no list/overlay is open.
+    if !cancel && !overlay && field_focused && !craft_ui::runtime::keys::escape_places(ctx).is_empty() {
+        cancel = true;
+        ctx.memory_mut(egui::Memory::stop_text_input);
+    }
     if apply {
         apply_values(app, cid, &state);
     } else if open && !cancel {

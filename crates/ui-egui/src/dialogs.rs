@@ -1631,11 +1631,11 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
             && ctx.input(fresh_enter)
             && (!crate::framework::widget_has_keyboard(ctx) || ctx.text_edit_focused());
         // A Craft text or number field can take Escape before the window sees it.
-        // The file dialogs cancel on the first press, including while editing a field.
+        // Modal dialogs with Craft fields cancel on the first press, including while editing a field.
         esc |= !popup_open
             && (crate::framework::escape_pressed(ctx)
                 || !first_frame
-                    && matches!(&d, Dialog::PathPrompt { .. } | Dialog::Bounce { .. })
+                    && matches!(&d, Dialog::PathPrompt { .. } | Dialog::Bounce { .. } | Dialog::Loop(_) | Dialog::StripSilenceRename { .. })
                     && crate::widgets::fresh_press(ctx, |key, mods| key == egui::Key::Escape && mods.is_none()));
         // Escape owns the whole frame: no focused button or other control may act first.
         if esc {
