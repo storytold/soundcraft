@@ -104,6 +104,7 @@ fn pin(ui: &mut Ui, kept: &mut bool) -> egui::Response {
 /// window (#2242), and its first control switches that.
 pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
     use crate::plugin_windows::{Role, slot_value, window_id};
+    use crate::skin::Window;
     if app.ui.plugin_windows.is_empty() {
         return;
     }
@@ -205,7 +206,7 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
                     top_row_style(ui, look);
                 }
                 ui.horizontal(|ui| {
-                    if matches!(drawn, Some((_, crate::skin::Window::Dynamics | crate::skin::Window::Gate))) {
+                    if matches!(drawn, Some((_, Window::Dynamics | Window::Gate | Window::DeEsser))) {
                         // Buttons have the body's font. The EQ 7-Band's still have its own size.
                         let font = if look == crate::skin::Look::Flat { bold(12.5) } else { regular(11.5) };
                         ui.style_mut().text_styles.insert(egui::TextStyle::Body, font);

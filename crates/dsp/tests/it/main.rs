@@ -2,6 +2,7 @@
 
 mod auto_pan;
 mod cleanq;
+mod de_esser_hf_only;
 mod fuzz;
 mod gate_side_chain;
 mod offline_meters;

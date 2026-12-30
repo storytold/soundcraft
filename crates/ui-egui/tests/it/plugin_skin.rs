@@ -47,7 +47,8 @@ fn harness_of(plugin: &str, look: Look) -> (Harness<'static, SoundApp>, TrackId)
 
 fn knobs(h: &Harness<'_, SoundApp>) -> Vec<(String, Rect)> {
     let title = h.get_by(|n| {
-        n.role() == Role::Window && n.label().is_some_and(|l| ["EQ 7-Band", "Compressor", "Expander/Gate"].iter().any(|title| l.contains(title)))
+        n.role() == Role::Window
+            && n.label().is_some_and(|l| ["EQ 7-Band", "Compressor", "Expander/Gate", "De-Esser"].iter().any(|title| l.contains(title)))
     });
     title.get_all_by_role(Role::Slider).map(|n| (n.accesskit_node().label().unwrap_or_default(), n.rect())).collect()
 }
@@ -102,14 +103,16 @@ fn a_look_keeps_the_compressors_controls_and_shows_its_reduction() {
 }
 
 #[test]
-fn a_look_keeps_the_gates_controls() {
-    let (stock, _) = harness_of("expander_gate", Look::Stock);
-    let before = knobs(&stock);
-    assert!(before.len() > 2);
-    for look in [Look::Flat, Look::Metal, Look::Hardware] {
-        let (h, _) = harness_of("expander_gate", look);
-        assert_eq!(knobs(&h), before, "{look:?}");
-        assert_eq!(h.query_by_role_and_label(Role::Image, "Gain reduction").is_some(), look != Look::Flat, "{look:?}");
+fn a_look_keeps_the_gates_and_the_de_essers_controls() {
+    for plugin in ["expander_gate", "de_esser"] {
+        let (stock, _) = harness_of(plugin, Look::Stock);
+        let before = knobs(&stock);
+        assert!(before.len() > 2);
+        for look in [Look::Flat, Look::Metal, Look::Hardware] {
+            let (h, _) = harness_of(plugin, look);
+            assert_eq!(knobs(&h), before, "{plugin}: {look:?}");
+            assert_eq!(h.query_by_role_and_label(Role::Image, "Gain reduction").is_some(), look != Look::Flat, "{plugin}: {look:?}");
+        }
     }
 }
 

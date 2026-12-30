@@ -25,6 +25,7 @@ pub(crate) enum Window {
     Dynamics,
     Equalizer,
     Gate,
+    DeEsser,
 }
 
 impl Window {
@@ -33,6 +34,7 @@ impl Window {
         match self {
             Self::Dynamics => Some(&COMPRESSOR),
             Self::Gate => Some(&GATE),
+            Self::DeEsser => Some(&DE_ESSER),
             Self::Equalizer => None,
         }
     }
@@ -42,6 +44,7 @@ impl Window {
         match self {
             Self::Dynamics => &[(14.0, false), (20.0, false), (25.0, false), (25.0, true)],
             Self::Gate => &[(14.0, false), (25.0, false), (25.0, true)],
+            Self::DeEsser => &[(25.0, false), (25.0, true)],
             Self::Equalizer => &[(18.0, false), (20.0, false), (22.0, true), (12.0, true), (22.0, false), (12.0, false)],
         }
     }
@@ -71,9 +74,13 @@ enum Art {
     /// The worn outer edge of a faceplate: its top, bottom, left and right in rows, each with the window's edge on top.
     Edge,
     Wear(Window),
-    /// The needle meter's face, and the glass over it.
-    Meter,
-    Glass,
+    /// The needle meter's face, and the glass over it. The wide ones are for a meter that takes the side-chain's place too.
+    Meter {
+        wide: bool,
+    },
+    Glass {
+        wide: bool,
+    },
     Parts,
     /// A knob's positions, each `side` pixels wide; with `cap`, the grey that takes the cap's colour stands below them.
     Knob {
@@ -101,8 +108,8 @@ impl Picture {
     /// The pictures that `window` is drawn with in one look and theme, at `scale` pixels a point.
     fn all(window: Window, hardware: bool, light: bool, scale: f32) -> Vec<Self> {
         let mut arts = vec![Art::Plate, Art::Wear(window)];
-        if window.meter().is_some() {
-            arts.extend([Art::Meter, Art::Glass]);
+        if let Some(Scale { wide, .. }) = window.meter().copied() {
+            arts.extend([Art::Meter { wide }, Art::Glass { wide }]);
         }
         if hardware {
             arts.extend([Art::Parts, Art::Edge]);
@@ -132,12 +139,22 @@ impl Picture {
             (Art::Wear(Window::Gate), false, true) => art!("wear-gate-metal-light"),
             (Art::Wear(Window::Gate), true, false) => art!("wear-gate-hardware-dark"),
             (Art::Wear(Window::Gate), true, true) => art!("wear-gate-hardware-light"),
-            (Art::Meter, false, false) => art!("meter-metal-dark"),
-            (Art::Meter, false, true) => art!("meter-metal-light"),
-            (Art::Meter, true, false) => art!("meter-hardware-dark"),
-            (Art::Meter, true, true) => art!("meter-hardware-light"),
-            (Art::Glass, false, _) => art!("glass-metal"),
-            (Art::Glass, true, _) => art!("glass-hardware"),
+            (Art::Wear(Window::DeEsser), false, false) => art!("wear-de-esser-metal-dark"),
+            (Art::Wear(Window::DeEsser), false, true) => art!("wear-de-esser-metal-light"),
+            (Art::Wear(Window::DeEsser), true, false) => art!("wear-de-esser-hardware-dark"),
+            (Art::Wear(Window::DeEsser), true, true) => art!("wear-de-esser-hardware-light"),
+            (Art::Meter { wide: false }, false, false) => art!("meter-metal-dark"),
+            (Art::Meter { wide: false }, false, true) => art!("meter-metal-light"),
+            (Art::Meter { wide: false }, true, false) => art!("meter-hardware-dark"),
+            (Art::Meter { wide: false }, true, true) => art!("meter-hardware-light"),
+            (Art::Meter { wide: true }, false, false) => art!("meter-wide-metal-dark"),
+            (Art::Meter { wide: true }, false, true) => art!("meter-wide-metal-light"),
+            (Art::Meter { wide: true }, true, false) => art!("meter-wide-hardware-dark"),
+            (Art::Meter { wide: true }, true, true) => art!("meter-wide-hardware-light"),
+            (Art::Glass { wide: false }, false, _) => art!("glass-metal"),
+            (Art::Glass { wide: false }, true, _) => art!("glass-hardware"),
+            (Art::Glass { wide: true }, false, _) => art!("glass-wide-metal"),
+            (Art::Glass { wide: true }, true, _) => art!("glass-wide-hardware"),
             (Art::Parts, _, false) => art!("parts-dark"),
             (Art::Parts, _, true) => art!("parts-light"),
             (Art::Knob { cap: true, .. }, false, false) => art!("metal-dark-knob-capped"),
@@ -628,11 +645,11 @@ impl Skin {
         p.add(mesh);
     }
 
-    /// The needle meter of `window` in `rect`, 190 points high and 262 wide: `db` taken off, and its number.
+    /// The needle meter of `window` in `rect`, 190 points high and 262 wide, or 468 for a wide one: `db` taken off, and its number.
     pub fn needle(&self, p: &Painter, window: Window, rect: Rect, db: f32, [caption, number]: [&str; 2]) {
         let Some(scale) = window.meter() else { return };
-        let Scale { full, power, hot: from, .. } = *scale;
-        let [Some(face), Some(glass)] = [Art::Meter, Art::Glass].map(|a| self.picture(a)) else { return };
+        let Scale { wide, full, power, hot: from, .. } = *scale;
+        let [Some(face), Some(glass)] = [Art::Meter { wide }, Art::Glass { wide }].map(|a| self.picture(a)) else { return };
         if self.hardware {
             let shadow = egui::Shadow { offset: [0, 4], blur: 10, spread: 0, color: Color32::from_black_alpha(110) };
             p.add(shadow.as_shape(rect.shrink(1.0), 10.0));
@@ -707,7 +724,10 @@ impl Skin {
 }
 
 /// What a needle meter shows, in dB taken off.
+#[derive(Clone, Copy)]
 struct Scale {
+    /// Whether its face also fills the place of the side-chain.
+    wide: bool,
     /// The far end, and how the way there is shared out: the smaller the power, the more room the first dB get.
     full: f32,
     power: f32,
@@ -719,6 +739,7 @@ struct Scale {
 }
 
 static COMPRESSOR: Scale = Scale {
+    wide: false,
     full: 20.0,
     power: 0.62,
     hot: 10.0,
@@ -728,12 +749,22 @@ static COMPRESSOR: Scale = Scale {
 };
 /// Without a red band: taking everything off is what a gate is for.
 static GATE: Scale = Scale {
+    wide: false,
     full: 80.0,
     power: 0.5,
     hot: 80.0,
     long: &[0.0, 3.0, 10.0, 20.0, 40.0, 60.0, 80.0],
     short: &[1.0, 2.0, 4.0, 6.0, 8.0, 15.0, 25.0, 30.0, 35.0, 50.0, 70.0],
     numbers: &[0.0, 3.0, 10.0, 20.0, 40.0, 60.0, 80.0],
+};
+static DE_ESSER: Scale = Scale {
+    wide: true,
+    full: 40.0,
+    power: 0.62,
+    hot: 20.0,
+    long: &[0.0, 2.0, 5.0, 10.0, 20.0, 30.0, 40.0],
+    short: &[1.0, 3.0, 4.0, 6.0, 8.0, 12.0, 14.0, 16.0, 18.0, 25.0, 35.0],
+    numbers: &[0.0, 2.0, 5.0, 10.0, 20.0, 30.0, 40.0],
 };
 
 /// The side in pixels of a knob's picture on a display of `scale`; past the file's own size the display enlarges it.
@@ -835,8 +866,11 @@ mod tests {
                 Art::Wear(Window::Dynamics),
                 Art::Wear(Window::Equalizer),
                 Art::Wear(Window::Gate),
-                Art::Meter,
-                Art::Glass,
+                Art::Wear(Window::DeEsser),
+                Art::Meter { wide: false },
+                Art::Meter { wide: true },
+                Art::Glass { wide: false },
+                Art::Glass { wide: true },
                 Art::Parts,
                 Art::Knob { side: 48, cap: false },
                 Art::Knob { side: 48, cap: true },

@@ -240,9 +240,10 @@ craft-ui's widgets from the next frame.
 
 `ui.plugin_skin {"plugin":"eq_7band","skin":"metal"}` sets how every window of that built-in plugin looks: `flat`,
 `stock`, `metal` or `hardware`, or `preferences` to take the plugin's own skin away. EQ 7-Band (`eq_7band`), the
-Compressor (`compressor`) and the Expander/Gate (`expander_gate`) have skins. Without `plugin` it sets the skin of the
-plugins without one of their own, and without `skin` it only reads. It returns `{"plugin","skin","same_as_preferences"}`,
-or `{"skin"}` without `plugin`. The choice is saved with the settings, not in the session.
+Compressor (`compressor`), the Expander/Gate (`expander_gate`) and the De-Esser (`de_esser`) have skins. Without `plugin`
+it sets the skin of the plugins without one of their own, and without `skin` it only reads. It returns
+`{"plugin","skin","same_as_preferences"}`, or `{"skin"}` without `plugin`. The choice is saved with the settings, not in
+the session.
 
 `view.scroll_into_view {"track":"Bass"}` (a track id or name; without it, the first selected
 track) brings the track to the top of the Edit window and the left of the Mix window, the same as
