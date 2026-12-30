@@ -145,6 +145,8 @@ impl Engine {
     /// Command `id` as work for another thread. An error is the one [`Engine::execute`] gives when the
     /// command isn't available, or says that it can't run this way.
     pub fn work(&self, id: &str, params: &Value) -> Result<Work> {
+        // (as [`Engine::execute`] reads them, so the result is found by the same call)
+        let params = &*crate::cmd::without_null_targets(params);
         let spec = find_command(id).ok_or_else(|| EngineError::UnknownCommand(id.to_string()))?;
         if !runs_apart(id) {
             return Err(EngineError::Unsupported(format!("`{id}` can't run in the background")));
@@ -200,6 +202,35 @@ impl Engine {
     }
 }
 
+/// Moves what `rest` changed in the view and edit settings into `made`, and out of `rest`. The values kept by name are
+/// told apart: a render takes away lengths its clip no longer has (one conformed to tempo), and a scroll meanwhile must
+/// not cost it for that. `None` when both changed the same thing.
+fn carry_edit(start: &soundcraft_model::EditState, rest: &mut soundcraft_model::EditState, made: &mut soundcraft_model::EditState) -> Option<()> {
+    let mut values = std::mem::replace(&mut made.values, start.values.clone());
+    let now = std::mem::replace(&mut rest.values, start.values.clone());
+    for name in start.values.keys().chain(now.keys()) {
+        let (was, is) = (start.values.get(name), now.get(name));
+        if was == is || values.get(name) == is {
+            continue;
+        }
+        if values.get(name) != was {
+            return None;
+        }
+        match is {
+            Some(value) => values.insert(name.clone(), *value),
+            None => values.remove(name),
+        };
+    }
+    if start != rest {
+        if made != start {
+            return None;
+        }
+        *made = std::mem::replace(rest, start.clone());
+    }
+    made.values = values;
+    Some(())
+}
+
 /// `made` with what changed from `start` to `now` in each track's mixer, instrument, automation and comments and
 /// in the view and edit settings. `None` when anything else changed, or `made` changed the same thing.
 /// A plugin's own window and a separate Mix window stay usable while a command renders, and playback goes on: none of
@@ -215,7 +246,7 @@ fn carry_over(start: &Session, now: &Session, made: &Session, copied: &Copied) -
         Some(())
     }
     let (mut rest, mut made) = (now.clone(), made.clone());
-    carry(&start.edit, &mut rest.edit, Some(&mut made.edit))?;
+    carry_edit(&start.edit, &mut rest.edit, &mut made.edit)?;
     for t in &mut rest.tracks {
         let was = start.track(t.id)?;
         if copied.tracks.contains(&t.id) && !same_strip(was, t, copied.with_plugins) {
