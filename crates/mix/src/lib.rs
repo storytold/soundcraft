@@ -100,6 +100,7 @@ mod stream;
 mod stream;
 mod strip;
 mod threads;
+pub mod track_bounce;
 
 use automation::{
     Level, apply_gain_span, copy_with_gain, fader_ramp, pan_pair, pan_segment, send_fader, send_gain, send_ramp, transport_at, volume_level,
