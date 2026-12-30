@@ -398,8 +398,8 @@ fn store_rendered(
     // Removes the file however this ends, a panic in the render included, unless it is kept.
     // (declared before the sink, which has the file open and so must be dropped first)
     let mut unfinished = Unfinished(None);
-    let mut sink =
-        WavSink::create(&LargeImport { dir, ..folder.clone() }, r.name, rate, rate, SrcQuality::Better, r.channels, taken).map_err(NotStored::File)?;
+    let mut sink = WavSink::create(&LargeImport { dir, ..folder.clone() }, r.name, rate, rate, SrcQuality::Better, r.channels, taken)
+        .map_err(NotStored::File)?;
     let path = sink.path.clone();
     unfinished.0 = Some(path.clone());
     let (mut full, mut frames) = (None, 0usize);
