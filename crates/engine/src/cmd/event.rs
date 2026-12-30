@@ -78,7 +78,7 @@ pub fn specs() -> Vec<CommandSpec> {
             None,
             "{clips?} | {clip, indices: [n]} → {notes, note_map, indices?} — the highest and lowest pitches swap and the rest mirror between them; with indices, only those notes of clip, and the result gives their new indices. Notes hidden past the clip's end stay as they are. Polyphonic aftertouch goes with its note.",
             has_selection,
-            |e, p| note_op(e, p, "event.invert_pitches", |notes, _| soundcraft_midi::ops::invert(notes))
+            invert_pitches
         ),
         cmd!(
             "event.change_velocity",
@@ -629,7 +629,10 @@ fn transpose(e: &mut Engine, p: &Value) -> Result<Value> {
     const CMD: &str = "event.transpose";
     let clips: std::collections::HashSet<_> = clip_ids_param(e, CMD, p)?.into_iter().collect();
     for clip in clips {
-        crate::clip_effects::transpose_step_rows(e.session_mut(), clip, st);
+        // Only a clip that has such rows is touched: a transpose that changes nothing leaves the session as it is.
+        if st != 0 && crate::clip_effects::has_step_rows(e.session(), clip) {
+            crate::clip_effects::transpose_step_rows(e.session_mut(), clip, st);
+        }
     }
     midi_op_in_clip(e, CMD, p, false, |seq, _| {
         let before = seq.notes.clone();
@@ -670,6 +673,33 @@ fn note_op(e: &mut Engine, p: &Value, cmd: &str, f: impl Fn(&mut [soundcraft_mid
         let mut indices: Vec<u64> = named.iter().filter_map(|&i| reply["note_map"][0]["new_of"][i].as_u64()).collect();
         indices.sort_unstable();
         reply["indices"] = json!(indices);
+    }
+    Ok(reply)
+}
+
+/// Inverts the pitches; the Step Sequencer's rows go with the notes of a whole clip, as in a transpose.
+fn invert_pitches(e: &mut Engine, p: &Value) -> Result<Value> {
+    const CMD: &str = "event.invert_pitches";
+    let mut rows = Vec::new();
+    if p.get("indices").is_none() {
+        let (tempo, sr) = (e.session().tempo.clone(), e.session().sample_rate);
+        let clips: std::collections::BTreeSet<_> = clip_ids_param(e, CMD, p)?.into_iter().collect();
+        for id in clips {
+            if !crate::clip_effects::has_step_rows(e.session(), id) {
+                continue;
+            }
+            let (Some(place), Ok(seq)) = (ClipPlace::of(e.session(), id), super::midi::seq_ref(e, id, CMD)) else { continue };
+            let pitches = || seq.notes.iter().filter(|n| place.plays(n.start, &tempo, sr)).map(|n| i64::from(n.pitch));
+            if let (Some(low), Some(high)) = (pitches().min(), pitches().max())
+                && low < high
+            {
+                rows.push((id, low + high));
+            }
+        }
+    }
+    let reply = note_op(e, p, CMD, |notes, _| soundcraft_midi::ops::invert(notes))?;
+    for (id, sum) in rows {
+        crate::clip_effects::invert_step_rows(e.session_mut(), id, sum);
     }
     Ok(reply)
 }

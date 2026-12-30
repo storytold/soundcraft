@@ -1480,6 +1480,7 @@ fn plain_row_brings_the_clips_steps_back_and_keeps_the_notes() {
 #[test]
 fn a_lane_bar_of_a_row_with_its_own_length_changes_every_repeat() {
     let mut h = three_step_kick();
+    let before = velocities(&h);
     let p = lane_point(&h, 1, 0.5);
     pointer(&mut h, p, Some(true));
     pointer(&mut h, p, Some(false));
@@ -1487,7 +1488,7 @@ fn a_lane_bar_of_a_row_with_its_own_length_changes_every_repeat() {
     assert!(v[0].1 != 100 && v.iter().all(|n| n.1 == v[0].1), "{v:?}");
     assert_eq!(v.len(), 6);
     undo(&mut h);
-    assert!(velocities(&h).iter().all(|n| n.1 == 100), "one undo step");
+    assert_eq!(velocities(&h), before, "one undo step");
 }
 
 #[test]
@@ -1574,4 +1575,44 @@ fn a_bar_keeps_its_velocity_when_the_row_cannot_be_written() {
     assert_eq!(velocities(&h), before, "nothing was written");
     assert_eq!(bar_value(&h, 1), Some(100.0));
     pointer_at(&mut h, 1, 0.3, Some(false));
+}
+
+/// 1,200 ticks: five sixteenths, or four eighth triplets, the last of them three quarters inside the clip.
+#[test]
+fn the_length_field_takes_a_last_step_that_is_mostly_in_the_clip() {
+    let mut h = harness_with(30_000, true);
+    kick_cell(&mut h, 1);
+    let clip = soundcraft_ui_egui::midi_editor::target_clip(h.state()).unwrap();
+    h.state_mut().engine.execute("midi.step_row", &json!({"clip": clip.0, "pitch": 36, "length": 2, "step_size": "1/8T"})).unwrap();
+    h.run_steps(3);
+    set_length(&mut h, "4");
+    assert_eq!(row_length(&mut h, 36), Some(4));
+}
+
+/// 100 ticks: no room for a sixteenth, so the grid is that of the kick's row of 1/64 steps.
+#[test]
+fn ordinary_rows_take_no_edit_in_a_clip_too_short_for_a_sixteenth() {
+    let mut h = harness_with(2_500, false);
+    let clip = soundcraft_ui_egui::midi_editor::target_clip(h.state()).unwrap();
+    let e = &mut h.state_mut().engine;
+    e.execute("midi.step_row", &json!({"clip": clip.0, "pitch": 36, "length": 2, "step_size": "1/64"})).unwrap();
+    e.execute("midi.note_add", &json!({"clip": clip.0, "pitch": 38, "start_ticks": 60, "length_ticks": 30, "velocity": 100})).unwrap();
+    h.state_mut().run("window.step_grid", json!({"value": true})).unwrap();
+    h.run_steps(4);
+    let snare = format!("{SNARE}, step 2");
+    assert!(h.get_by_role_and_label(Role::Cell, &snare).accesskit_node().data().is_disabled());
+    let before = velocities(&h);
+    h.get_by_role_and_label(Role::Cell, &snare).click();
+    h.run_steps(3);
+    assert_eq!(velocities(&h), before, "a click");
+    // Reached with the keys, it shows no bar to drag and takes neither Enter nor Plus.
+    kick_cell(&mut h, 2);
+    let before = velocities(&h);
+    assert_eq!(before.len(), 2, "the kick's own row takes the click");
+    press(&mut h, Key::ArrowDown);
+    assert_eq!(focused_label(&h), Some(snare));
+    assert_eq!(h.query_all_by_role(Role::Meter).count(), 0);
+    press(&mut h, Key::Enter);
+    press(&mut h, Key::Plus);
+    assert_eq!(velocities(&h), before, "the keys");
 }

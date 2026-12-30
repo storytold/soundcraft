@@ -27,9 +27,11 @@ pub(super) fn step_ticks(size: &str) -> i64 {
     (soundcraft_time::TICKS_PER_QUARTER * 4 / denom * if triplet { 2 } else { 3 } / 3).max(1)
 }
 
-/// The most steps of `size` in a clip of `steps` sixteenths. The command has the last word at the clip's end.
+/// The most steps of `size` in a clip of `steps` sixteenths, a last one that is at least half inside it included. The
+/// command has the last word at the clip's end.
 fn longest(steps: i64, size: &str) -> i64 {
-    (steps.saturating_mul(STEP_TICKS) / step_ticks(size)).max(1)
+    let step = step_ticks(size);
+    ((steps.saturating_mul(STEP_TICKS) + step / 2) / step).max(1)
 }
 
 /// The controls of the row the keyboard cursor is in; `steps` is the clip's length in sixteenths and `set_up` whether

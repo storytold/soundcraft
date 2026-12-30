@@ -2556,3 +2556,19 @@ fn a_hidden_note_puts_no_hit_into_an_empty_step_the_clip_end_cuts_short() {
         assert_eq!(play(true), play(false), "{change}");
     }
 }
+
+#[test]
+fn an_inverted_clip_takes_its_rows_along() {
+    let (mut e, clip) = three_step_row();
+    for step in [0, 4, 8, 12] {
+        set(&mut e, clip, 38, step, true);
+    }
+    // The notes of both rows change places, and the row of three steps goes with its own.
+    e.execute("event.invert_pitches", &json!({"clips": [clip]})).unwrap();
+    assert_eq!(read_row(&mut e, clip, 38)["length"], 3);
+    assert_eq!(read_row(&mut e, clip, 36)["length"], Value::Null);
+    set(&mut e, clip, 36, 0, false);
+    assert_eq!(starts(&mut e, clip, 36), [960, 1920, 2880], "only the hit that was cleared is gone");
+    assert!(e.undo() && e.undo());
+    assert_eq!(read_row(&mut e, clip, 36)["length"], 3, "one undo step takes the notes and the row back");
+}

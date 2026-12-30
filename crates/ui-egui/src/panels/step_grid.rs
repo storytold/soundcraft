@@ -71,6 +71,9 @@ struct Grid {
     clip: u64,
     revision: u64,
     steps: i64,
+    /// Whether the clip has room for a sixteenth. Without it only the rows with steps of their own can be edited, and the
+    /// steps are those of the first of them.
+    sixteenths: bool,
     /// In percent.
     swing: i64,
     /// Where step 0 starts in ticks from the clip start: the steps follow the song's bars, not the clip (negative: before it).
@@ -89,6 +92,10 @@ impl Grid {
     /// How many steps the row of `pitch` has.
     fn cells(&self, pitch: u8) -> i64 {
         self.own.get(&pitch).map_or(self.steps, |r| r.length)
+    }
+
+    fn editable(&self, pitch: u8) -> bool {
+        self.sixteenths || self.own.contains_key(&pitch)
     }
 }
 
@@ -130,6 +137,7 @@ fn read_grid(app: &mut SoundApp, clip: u64) -> Result<Grid, String> {
         clip,
         revision: app.engine.revision,
         steps: number("steps"),
+        sixteenths: g["grid"] == "1/16",
         swing: number("swing"),
         origin: number("origin_ticks"),
         beat_step: number("bar_step").rem_euclid(BEAT),
@@ -324,13 +332,19 @@ pub(super) fn show(app: &mut SoundApp, ui: &mut egui::Ui, first: bool) {
                     let id = cell_id(pitch, step);
                     let here = Cursor { pitch, step };
                     // One tab stop: only the cursor cell takes keyboard focus, the others still click.
-                    let sense = if here == cursor { Sense::click() } else { Sense::CLICK };
+                    let editable = g.editable(pitch);
+                    let sense = match (here == cursor, editable) {
+                        (true, true) => Sense::click(),
+                        (true, false) => Sense::focusable_noninteractive(),
+                        (false, true) => Sense::CLICK,
+                        (false, false) => Sense::hover(),
+                    };
                     let resp = ui.interact(shown, id, sense);
                     let velocity = on.get(&(pitch, step)).copied();
                     // Built only when egui asks: for an event or a screen reader, not on every frame.
                     resp.widget_info(|| {
                         let label = crate::localized_format!("{row}, step {step}", row = name, step = step + 1);
-                        let mut info = WidgetInfo::selected(Role::Cell, true, velocity.is_some(), label);
+                        let mut info = WidgetInfo::selected(Role::Cell, editable, velocity.is_some(), label);
                         info.value = velocity.map(f64::from);
                         info
                     });
@@ -366,7 +380,11 @@ pub(super) fn show(app: &mut SoundApp, ui: &mut egui::Ui, first: bool) {
                         focused_cell = Some(id);
                         toggle = Some((here, velocity.is_some()));
                     }
-                    paint_cell(ui, shown, velocity, now == Some(step), odd_beat(step), &t);
+                    if editable || velocity.is_some() {
+                        paint_cell(ui, shown, velocity, now == Some(step), odd_beat(step), &t);
+                    } else {
+                        ui.painter().hline(rect.shrink(8.0).x_range(), rect.center().y, Stroke::new(1.0, t.text_dim));
+                    }
                     if starts_early {
                         resp.on_hover_text(crate::localization::text(EARLY_STEP));
                     }
@@ -410,7 +428,8 @@ pub(super) fn show(app: &mut SoundApp, ui: &mut egui::Ui, first: bool) {
             cut: if own { 0.0 } else { cut },
             odd_beat: &odd_beat,
         };
-        velocity_lane(app, ui, &lane, on, &t);
+        let none = HashMap::new();
+        velocity_lane(app, ui, &lane, if g.editable(shown_row) { on } else { &none }, &t);
     });
 
     ui.add_space(4.0);
@@ -469,6 +488,7 @@ pub(super) fn show(app: &mut SoundApp, ui: &mut egui::Ui, first: bool) {
         want = Some(cell_id(cursor.pitch, cursor.step));
     }
     if velocity_delta != 0
+        && g.editable(cursor.pitch)
         && let Some(v) = on.get(&(cursor.pitch, cursor.step))
     {
         set_step(app, clip.0, cursor, "velocity", (i64::from(*v) + velocity_delta).clamp(1, 127));

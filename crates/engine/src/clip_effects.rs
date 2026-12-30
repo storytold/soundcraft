@@ -272,6 +272,12 @@ pub(crate) fn step_row_prefix(clip: ClipId) -> String {
     format!("{STEP_ROW}{}.", clip.0)
 }
 
+/// Whether `clip` has rows with steps of their own.
+pub(crate) fn has_step_rows(s: &Session, clip: ClipId) -> bool {
+    let prefix = step_row_prefix(clip);
+    s.edit.values.range(prefix.clone()..).next().is_some_and(|(key, _)| key.starts_with(&prefix))
+}
+
 /// Makes the step rows of `clip` ordinary ones; their notes stay.
 pub(crate) fn drop_step_rows(s: &mut Session, clip: ClipId) {
     let prefix = step_row_prefix(clip);
@@ -299,13 +305,24 @@ pub(crate) fn transpose_step_rows(s: &mut Session, clip: ClipId, semitones: i64)
         127 if semitones > 0 => pitches.range(from + 1..).next().is_some(),
         _ => false,
     };
+    move_step_rows(s, clip, rows, |pitch| (!shared(pitch)).then_some(pitch + semitones));
+}
+
+/// Moves the step rows of `clip` with its notes after all that play were inverted; `sum` is their lowest and highest
+/// pitch together, so a note goes from `pitch` to `sum - pitch`.
+pub(crate) fn invert_step_rows(s: &mut Session, clip: ClipId, sum: i64) {
+    let rows = ClipEffects::of(s, clip).step_rows;
+    move_step_rows(s, clip, rows, |pitch| Some(sum - pitch));
+}
+
+/// Puts each of `rows` at the pitch `to` gives for its own; one without a pitch there becomes an ordinary row.
+fn move_step_rows(s: &mut Session, clip: ClipId, rows: Vec<(String, f64)>, to: impl Fn(i64) -> Option<i64>) {
     drop_step_rows(s, clip);
     let prefix = step_row_prefix(clip);
     for (setting, value) in rows {
         let Some((pitch, name)) = setting.split_once('.') else { continue };
-        let Ok(pitch) = pitch.parse::<i64>() else { continue };
-        let moved = pitch + semitones;
-        if (0..=127).contains(&moved) && !shared(pitch) {
+        let Some(moved) = pitch.parse().ok().and_then(&to) else { continue };
+        if (0..=127).contains(&moved) {
             s.edit.values.insert(format!("{prefix}{moved}.{name}"), value);
         }
     }
