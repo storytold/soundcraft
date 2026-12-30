@@ -684,7 +684,7 @@ fn a_recovery_copy_has_what_the_session_is_still_to_take() {
 /// next frame, on the way out before that, or later when the disk refused it at first.
 #[test]
 fn a_recovery_folder_that_stays_loses_the_note_about_a_plugin_that_answered() {
-    for how in ["next frame", "closed", "refused"] {
+    for how in ["next frame", "closed", "another recovered", "refused"] {
         check_kept_folder(how);
     }
 }
@@ -716,6 +716,14 @@ fn check_kept_folder(how: &str) {
     let folders = files("session.scraft");
     match how {
         "closed" => app.close_autosave(),
+        "another recovered" => {
+            let other = dir.path("Other");
+            let (mut third, _) = fixture();
+            third.engine.path = None;
+            third.autosave_dir = Some(other.clone());
+            third.close_autosave();
+            app.recover(&soundcraft_engine::autosave::leftovers(&other)[0]);
+        }
         "refused" => {
             let folder = |d: std::fs::DirEntry| Some(d.path()).filter(|d| d.join("unanswered-plugin.json").is_file());
             let session = std::fs::read_dir(&root).unwrap().flatten().find_map(folder).unwrap().join("session.scraft");
@@ -740,6 +748,7 @@ fn check_kept_folder(how: &str) {
         _ => app.autosave_changes(),
     }
     app.autosaver.as_ref().unwrap().flush().unwrap();
+    let folders = folders + usize::from(how == "another recovered");
     assert_eq!((files("unanswered-plugin.json"), files("session.scraft")), (0, folders), "{how}");
     app.autosave_changes();
     assert_eq!(app.late_copy, crate::LateCopy::None, "{how}");
@@ -749,14 +758,18 @@ fn check_kept_folder(how: &str) {
 #[test]
 fn a_recovery_copy_tells_echoes_from_edits_as_the_session_does() {
     use crate::tests::{gain_report, linked_gain, linked_gain_pair};
-    for (shows, undo, reports) in [
-        (false, true, vec![-9.0]),
-        (true, true, vec![-9.0]),
-        (false, true, vec![-6.0]),
-        (false, true, vec![-9.0, -6.0]),
-        (false, false, vec![-3.0]),
-        (true, false, vec![-3.0]),
-        (false, false, vec![-6.0]),
+    for (shows, undo, wait, reports) in [
+        (false, true, 0, vec![-9.0]),
+        (true, true, 0, vec![-9.0]),
+        (false, true, 0, vec![-6.0]),
+        (false, true, 0, vec![-9.0, -6.0]),
+        (false, false, 0, vec![-3.0]),
+        (true, false, 0, vec![-3.0]),
+        (false, false, 0, vec![-6.0]),
+        (false, false, 0, vec![-9.0, -6.0]),
+        (true, false, 0, vec![-9.0, -3.0]),
+        // (long after the links, so it is an edit)
+        (true, false, 5, vec![-3.0]),
     ] {
         let dir = Folder::new();
         let (mut app, kick, snare) = linked_gain_pair();
@@ -775,17 +788,18 @@ fn a_recovery_copy_tells_echoes_from_edits_as_the_session_does() {
             gain_report(&mut app, kick, -6.0);
             snare
         };
+        app.advance_test_clock(std::time::Duration::from_secs(wait));
         let shown = app.editor_corrections.clone();
         let reports: Vec<_> = reports.into_iter().map(|v| (at, 1, "gain".to_string(), v)).collect();
         let watch = app.watch_settings_read(&Vec::new(), &reports).unwrap();
         late(&mut app, watch, (at, 1), &root);
         assert_eq!(app.editor_corrections, shown, "nothing is shown for the copy");
         app.store_editor_changes(reports.clone(), Vec::new());
-        let stored = linked_gain(&app, at);
+        let stored = [kick, snare].map(|t| linked_gain(&app, t));
         app.autosaver = None;
         let mut recovered = Engine::default();
         soundcraft_engine::autosave::recover(&mut recovered, &soundcraft_engine::autosave::leftovers(&root)[0]).unwrap();
-        let copy = recovered.session().track(at).unwrap().mixer.inserts[1].as_ref().unwrap().params["gain"];
-        assert_eq!(copy, stored, "shows {shows}, undo {undo}, {reports:?}");
+        let copy = [kick, snare].map(|t| recovered.session().track(t).unwrap().mixer.inserts[1].as_ref().unwrap().params["gain"]);
+        assert_eq!(copy, stored, "shows {shows}, undo {undo}, after {wait} s, {reports:?}");
     }
 }

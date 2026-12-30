@@ -511,7 +511,9 @@ impl SoundApp {
         // A failed recovery leaves the current document open. Saving it still
         // needs the live writer to confirm the previous save's directories.
         keep_current |= self.engine.needs_recovery_copy();
-        if !keep_current {
+        if keep_current {
+            self.replace_late_copy();
+        } else {
             self.close_autosave();
         }
         match claim.recover(&mut self.engine) {

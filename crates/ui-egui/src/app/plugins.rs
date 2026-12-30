@@ -294,23 +294,25 @@ impl SoundApp {
         let queued = queued.map(|e| ((e.track, instrument), e.param.clone(), e.value));
         let now = self.clock_now();
         let kept = self.export_edits.iter().filter(|e| e.current(self)).map(|e| &e.edit);
-        // Once one report of a value is an edit, the next ones are too.
-        let mut edited = std::collections::HashSet::new();
-        let fresh = kept.chain(reports).filter(|(t, slot, param, value)| {
+        let mut taken = Reported::default();
+        let mut params: Vec<_> = queued.map(|(at, param, value)| (at, param, value, self.untouched(at.0, at.1))).collect();
+        for (t, slot, param, value) in kept.chain(reports) {
             // An instrument's own state has its values. Only one the session holds too would undo that on opening.
             let kept_beside_state = *slot != instrument || self.session_instrument_param(*t, param).is_some();
-            let taken = value.is_finite()
-                && kept_beside_state
-                && current(*t, *slot)
-                && (edited.contains(&(*t, *slot, param)) || !self.would_be_history_echo(*t, *slot, param, *value, now))
-                && !self.would_be_linked_echo(*t, *slot, param, *value);
-            if taken {
-                edited.insert((*t, *slot, param));
+            if value.is_finite() && kept_beside_state && current(*t, *slot) && self.would_take(&taken, *t, *slot, param, *value, now) {
+                let same_sound = self.untouched(*t, *slot);
+                params.push(((*t, *slot), param.clone(), *value, same_sound));
+                taken.edited.insert((*t, *slot, param.clone()));
+                if *slot != instrument {
+                    taken.held.insert((*t, *slot, param.clone()), *value);
+                    for follower in self.engine.insert_followers(*t, *slot, same_sound) {
+                        params.push(((follower, *slot), param.clone(), *value, false));
+                        taken.held.insert((follower, *slot, param.clone()), *value);
+                        taken.linked.entry((follower, *slot, param.clone())).or_default().push(*value);
+                    }
+                }
             }
-            taken
-        });
-        let fresh = fresh.map(|(t, slot, param, value)| ((*t, *slot), param.clone(), *value));
-        let params = queued.chain(fresh).map(|(at, param, value)| (at, param, value, self.untouched(at.0, at.1))).collect();
+        }
         soundcraft_engine::autosave::KnownSettings { states: states.collect(), params }
     }
 
@@ -1318,17 +1320,26 @@ impl SoundApp {
         left
     }
 
-    /// What [`Self::is_history_echo`] would say, without showing or sending the plugin anything.
-    fn would_be_history_echo(&self, t: TrackId, slot: usize, param: &str, value: f32, now: web_time::Instant) -> bool {
-        let Some(left) = self.left_by_history(t, slot, param, value, now) else { return false };
-        left || self.held_param((t, slot), param).is_some_and(|held| same_value(held, value) || self.editor_shows_values(t, slot))
-    }
-
-    /// Whether [`Self::store_editor_changes`] would take this report for the echo of a linked edit, without showing the
-    /// plugin anything.
-    fn would_be_linked_echo(&self, t: TrackId, slot: usize, param: &str, value: f32) -> bool {
-        self.linked_echoes.is_echo(&(t, slot, param.to_string()), value)
-            && insert_value(self.engine.session(), t, slot, param).is_none_or(|held| same_value(held, value) || self.editor_shows_values(t, slot))
+    /// Whether [`Self::store_editor_changes`] would store this report after those in `taken`, without showing or sending
+    /// the plugin anything.
+    fn would_take(&self, taken: &Reported, t: TrackId, slot: usize, param: &str, value: f32, now: web_time::Instant) -> bool {
+        let key = (t, slot, param.to_owned());
+        let held = taken.held.get(&key).copied().or_else(|| self.held_param((t, slot), param));
+        let shows = self.editor_shows_values(t, slot);
+        // Once one report of a value is an edit, the next ones are none of Undo's.
+        if !taken.edited.contains(&key)
+            && let Some(left) = self.left_by_history(t, slot, param, value, now)
+            && (left || held.is_some_and(|held| same_value(held, value) || shows))
+        {
+            return false;
+        }
+        if slot == soundcraft_mix::INSTRUMENT_SLOT {
+            return true;
+        }
+        let stored = insert_value(self.engine.session(), t, slot, param);
+        let echo = self.linked_echoes.is_pending(&key, value, stored, now)
+            || taken.linked.get(&key).is_some_and(|linked| linked.iter().any(|v| same_value(*v, value)));
+        !(echo && held.is_none_or(|held| same_value(held, value) || shows)) && held != Some(value)
     }
 
     /// `None` unless Undo or Redo changed the parameter a moment ago; then whether `value` is one it was changed from.
@@ -1457,6 +1468,17 @@ fn insert_value(s: &soundcraft_model::Session, t: TrackId, slot: usize, param: &
 
 type EchoKey = (TrackId, usize, String);
 
+/// What the reports gone through so far would leave in the session, for a recovery copy made before it takes them.
+#[derive(Default)]
+struct Reported {
+    /// Taken as edits.
+    edited: std::collections::HashSet<EchoKey>,
+    /// The values held after them, and after what links took along.
+    held: std::collections::HashMap<EchoKey, f32>,
+    /// What links gave each insert, which its editor may report back.
+    linked: std::collections::HashMap<EchoKey, Vec<f32>>,
+}
+
 /// How long a linked value waits for its echo from a member's plugin editor.
 const ECHO_TTL: std::time::Duration = std::time::Duration::from_millis(1500);
 /// Linked values kept per parameter, oldest dropped first.
@@ -1543,6 +1565,14 @@ impl LinkEchoes {
             q.retain(|(_, at)| now.saturating_duration_since(*at) < ECHO_TTL);
             q.back().is_some_and(|(v, _)| held(key) == Some(*v))
         });
+    }
+
+    /// As [`Self::is_echo`] once [`Self::prune`] had dropped what is over, for a parameter the session holds as `held`.
+    fn is_pending(&self, key: &EchoKey, value: f32, held: Option<f32>, now: web_time::Instant) -> bool {
+        self.0.get(key).is_some_and(|q| {
+            let mut pending = q.iter().filter(|(_, at)| now.saturating_duration_since(*at) < ECHO_TTL).peekable();
+            pending.peek().is_some() && q.back().map(|(v, _)| *v) == held && pending.any(|(v, _)| same_value(*v, value))
+        })
     }
 
     /// Whether `value` is the echo of a pending link to `key`. Matching drops nothing: a plugin

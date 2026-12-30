@@ -130,7 +130,7 @@ pub use patterns::{Pattern, edited_midi_clip, open_midi_clip, patterns, selected
 pub use query::name_holds;
 
 pub(crate) use edit::remember_selection;
-pub(crate) use mix::{LinkedMoves, current_value};
+pub(crate) use mix::{LinkedMoves, current_value, linked_inserts};
 pub use mix::{output_routes_to_track, route_to_track_destinations, route_to_track_refusal};
 pub(crate) use plugin_state::insert_mut;
 pub use strip_silence::strip_silence_scan;
