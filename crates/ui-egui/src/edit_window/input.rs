@@ -635,6 +635,46 @@ fn is_ctrl_scrub(ctx: &egui::Context, mods: egui::Modifiers, inp: &LaneInput<'_>
         && (inp.tool == Tool::Selector || hits.hit.is_none() || inp.origin.y < inp.lane.center().y)
 }
 
+struct LaneHover {
+    track: TrackId,
+    p: Pos2,
+    eff: Tool,
+    trim_icon: Option<egui::CursorIcon>,
+    fade_corner: bool,
+    vertical_resize: bool,
+    crossfade: Option<(ClipId, ClipId)>,
+}
+
+fn set_lane_hover_cursor(app: &SoundApp, ui: &Ui, s: &Session, hover: LaneHover) {
+    let icon = match hover.eff {
+        Tool::Trim => hover.trim_icon.unwrap_or(egui::CursorIcon::ResizeHorizontal),
+        Tool::Scrubber => egui::CursorIcon::ResizeHorizontal,
+        Tool::Grabber => egui::CursorIcon::Grab,
+        Tool::Selector => egui::CursorIcon::Text,
+        Tool::Zoom => egui::CursorIcon::ZoomIn,
+        Tool::Pencil => egui::CursorIcon::Crosshair,
+        _ => egui::CursorIcon::Default,
+    };
+    ui.ctx().set_cursor_icon(icon);
+    if hover.fade_corner {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeNwSe);
+    }
+    if hover.vertical_resize {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
+    }
+    if let Some(clips) = hover.crossfade
+        && app.gesture.is_none()
+    {
+        // The longest pull tells whether either clip has audio past the boundary: on a stretched clip one sample can
+        // round to no change in the file.
+        if crossfade_drag_span(s, hover.track, clips, soundcraft_time::MAX_POSITION).is_some() {
+            crate::icons::crossfade_cursor(ui.ctx(), hover.p);
+        } else {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::NotAllowed);
+        }
+    }
+}
+
 /// Handle one track lane: clip context menus, drag-and-drop sources, sampler drops, and the active tool's selection,
 /// trim, fade, automation and clip editing.
 pub(super) fn lane_interaction(app: &mut SoundApp, ui: &mut Ui, track: &Track, lane: Rect, tl: Rect) {
@@ -688,36 +728,18 @@ pub(super) fn lane_interaction(app: &mut SoundApp, ui: &mut Ui, track: &Track, l
     } else {
         None
     };
-    if resp.hovered() {
-        let icon = match eff {
-            Tool::Trim => trim.map_or(egui::CursorIcon::ResizeHorizontal, |(icon, _)| icon),
-            Tool::Scrubber => egui::CursorIcon::ResizeHorizontal,
-            Tool::Grabber => egui::CursorIcon::Grab,
-            Tool::Selector => egui::CursorIcon::Text,
-            Tool::Zoom => egui::CursorIcon::ZoomIn,
-            Tool::Pencil => egui::CursorIcon::Crosshair,
-            _ => egui::CursorIcon::Default,
-        };
-        ui.ctx().set_cursor_icon(icon);
-    }
     let curve_handle = if ctrl_scrub { None } else { hits.curve_handle };
-    if fade_corner.is_some() && resp.hovered() {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeNwSe);
-    }
-    if (curve_handle.is_some() || matches!(gain, Some(GainHit::Line { .. })) || gain_icon_at(p).is_some()) && resp.hovered() {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
-    }
-    if let Some(clips) = crossfade
-        && resp.hovered()
-        && app.gesture.is_none()
-    {
-        // The longest pull tells whether either clip has audio past the boundary: on a stretched clip one sample can
-        // round to no change in the file.
-        if crossfade_drag_span(&s, track.id, clips, soundcraft_time::MAX_POSITION).is_some() {
-            crate::icons::crossfade_cursor(ui.ctx(), p);
-        } else {
-            ui.ctx().set_cursor_icon(egui::CursorIcon::NotAllowed);
-        }
+    if resp.hovered() {
+        let hover = LaneHover {
+            track: track.id,
+            p,
+            eff,
+            trim_icon: trim.map(|(icon, _)| icon),
+            fade_corner: fade_corner.is_some(),
+            vertical_resize: curve_handle.is_some() || matches!(gain, Some(GainHit::Line { .. })) || gain_icon_at(p).is_some(),
+            crossfade,
+        };
+        set_lane_hover_cursor(app, ui, &s, hover);
     }
     // Ctrl/Cmd-click on a clip in the Clip Gain view adds a gain breakpoint, unless a clip control is there.
     let gain_lane = GainLane { s: &then, track, tl, lane };

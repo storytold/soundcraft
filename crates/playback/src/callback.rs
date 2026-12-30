@@ -4089,20 +4089,8 @@ mod scrub_tests {
         s.track_mut(t2).unwrap().playlist_mut().unwrap().clips.push(Clip::audio(ClipId(2), "mus", SourceId(2), 0, 0, 48_000));
 
         let (tx, rx) = std::sync::mpsc::channel();
-        let (gtx, _grx) = std::sync::mpsc::channel();
-        let shared = Arc::new(Shared {
-            position: AtomicI64::new(0),
-            playing: AtomicBool::new(false),
-            recording: AtomicBool::new(false),
-            scrubbing: AtomicBool::new(false),
-            shuttle_seq: AtomicU64::new(0),
-            shuttle_pending_seq: AtomicU64::new(0),
-            shuttle_pending_pos: AtomicI64::new(0),
-            speed: AtomicU32::new(1000),
-            meters: Mutex::new(MeterSnapshot::default()),
-            output_latency: Default::default(),
-            audition: Default::default(),
-        });
+        let (gtx, _grx) = crate::queue::channel();
+        let shared = Shared::new();
         let mut audio = AudioState::new(rx, Arc::clone(&shared), Arc::new(s), 48_000.0, gtx);
         let mut out = vec![0.0f32; 512 * 2];
 
@@ -4158,7 +4146,7 @@ mod scrub_tests {
         assert!(restarted_pos >= 25_000, "shuttle restarted during release tail should start from 25_000, got {restarted_pos}");
 
         // Direct Scrub/Shuttle commands arriving while recording is active are ignored.
-        tx.send(Cmd::Play { from: 0, end: None, looped: None }).unwrap();
+        tx.send(Cmd::Play { id: 0, from: 0, end: None, looped: None }).unwrap();
         tx.send(Cmd::Recording(true, 0)).unwrap();
         audio.fill(&mut out, 2);
         tx.send(Cmd::Scrub { track: t1, at: 5_000 }).unwrap();
@@ -4180,24 +4168,12 @@ mod scrub_tests {
         s.track_mut(t1).unwrap().playlist_mut().unwrap().clips.push(Clip::audio(ClipId(1), "vo", SourceId(1), 0, 0, 20_000));
 
         let (tx, rx) = std::sync::mpsc::channel();
-        let (gtx, _grx) = std::sync::mpsc::channel();
-        let shared = Arc::new(Shared {
-            position: AtomicI64::new(0),
-            playing: AtomicBool::new(false),
-            recording: AtomicBool::new(false),
-            scrubbing: AtomicBool::new(false),
-            shuttle_seq: AtomicU64::new(0),
-            shuttle_pending_seq: AtomicU64::new(0),
-            shuttle_pending_pos: AtomicI64::new(0),
-            speed: AtomicU32::new(1000),
-            meters: Mutex::new(MeterSnapshot::default()),
-            output_latency: Default::default(),
-            audition: Default::default(),
-        });
+        let (gtx, _grx) = crate::queue::channel();
+        let shared = Shared::new();
         let mut audio = AudioState::new(rx, Arc::clone(&shared), Arc::new(s), 48_000.0, gtx);
         let ring = record::InputRing::new(1, 48_000);
         ring.push(&vec![0.5f32; 2048]);
-        tx.send(Cmd::Input(Arc::clone(&ring))).unwrap();
+        tx.send(Cmd::Input(Arc::clone(&ring), false)).unwrap();
         let mut out = vec![0.0f32; 512 * 2];
 
         // Scrubbing before any normal playback publishes both main and track meters, marks scrubbing active,
@@ -4205,7 +4181,7 @@ mod scrub_tests {
         tx.send(Cmd::Scrub { track: t1, at: 1_000 }).unwrap();
         audio.fill(&mut out, 2);
         let mut mon = vec![vec![0.0f32; 64]];
-        ring.pop_into(&mut mon, 64, 48_000);
+        ring.pop_into(&mut mon, 64, 64, 48_000);
         assert!(mon[0].iter().all(|v| *v == 0.0), "monitored InputRing should be discarded during scrub");
 
         tx.send(Cmd::Scrub { track: t1, at: 3_000 }).unwrap();
