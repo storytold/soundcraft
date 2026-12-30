@@ -3150,6 +3150,8 @@ pub fn create_fades(s: &mut Session, track: TrackId, range: Range, shape: FadeSh
 
 /// Remove fades on clips touching `range`.
 pub fn delete_fades(s: &mut Session, track: TrackId, range: Range) -> usize {
+    let tempo = s.tempo.clone();
+    let tc = TimeCtx { tempo: &tempo, sr: s.sample_rate };
     let Some(pl) = s.track_mut(track).and_then(|t| t.playlist_mut()) else { return 0 };
     // Of two that start together, the one that ends first is the earlier one.
     pl.clips.sort_by_key(|c| (c.start, c.end(), c.id.0));
@@ -3190,7 +3192,9 @@ pub fn delete_fades(s: &mut Session, track: TrackId, range: Range) -> usize {
                 a.trim_end_to(mid);
             }
             if let Some(b) = pl.clips.get_mut(*next) {
+                let old = b.start;
                 trim_start(b, mid);
+                rebase_midi_start(b, old, tc);
             }
         }
     }
