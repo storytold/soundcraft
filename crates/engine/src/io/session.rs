@@ -32,10 +32,10 @@ fn save_with_confirmation(e: &mut Engine, path: &str, sync: super::ConfirmDirect
     let scoped = crate::file_access::current().is_some();
     let mut warning = None;
     let mut pending = Vec::new();
+    let mut notes = None;
     if let Some(recovered) = &e.recovered {
         crate::file_access::check_write(&file).map_err(EngineError::Io)?;
         let (base, missing) = super::project_base(&file)?;
-        let dest = base.join(&missing);
         match recovered.pending_parents(&base, &missing) {
             Ok(parents) => pending = parents,
             // A full or missing autosave disk mustn't prevent saving elsewhere.
@@ -43,16 +43,12 @@ fn save_with_confirmation(e: &mut Engine, path: &str, sync: super::ConfirmDirect
             Err(err) if !scoped => {
                 log::warn!("saving recovered work without a note in its autosave: {err}");
                 warning = Some(format!("Could not update the recovery folder. Save again when it is available. {err}"));
-                e.unconfirmed_dirs.extend(dest.ancestors().take_while(|dir| *dir != base).map(Path::to_owned));
+                super::check_active_backup(&file)?;
             }
             Err(err) => return Err(err),
         }
-        if !scoped && !e.unconfirmed_dirs.is_empty() {
-            // Retry only ancestors of this destination, deepest first. A failed
-            // attempt elsewhere mustn't require access to that other location.
-            pending.extend(dest.ancestors().filter(|dir| e.unconfirmed_dirs.contains(*dir)).filter_map(Path::parent).map(Path::to_owned));
-            pending.sort_unstable_by_key(|dir| std::cmp::Reverse(dir.components().count()));
-            pending.dedup();
+        if !scoped {
+            notes = Some(crate::autosave::DestinationNotes::prepare(&base, &missing, warning.is_some(), &mut pending)?);
         }
     }
     // Every save must protect recovered streams, even when the caller
@@ -70,7 +66,9 @@ fn save_with_confirmation(e: &mut Engine, path: &str, sync: super::ConfirmDirect
     let (mut fresh, written, p) = saved.inspect_err(|_| retry(e))?;
     if may_retire {
         pending.iter().map(PathBuf::as_path).try_for_each(sync).inspect_err(|_| retry(e))?;
-        e.unconfirmed_dirs.retain(|dir| !pending.iter().any(|parent| dir.parent() == Some(parent.as_path())));
+        if let Some(notes) = notes {
+            notes.confirmed();
+        }
     }
     write_again_after_undo(e, &fresh, &p, &gone);
     // A source saved as a link to its unreadable original stays an import here, so the next save
@@ -1550,7 +1548,7 @@ mod save_tests {
         let project = parent.join("Created/Nested/Song.scraft");
         let name = project.to_str().unwrap();
         // A held checkpoint cannot record either new directory. Fail the
-        // first sync, then allow recording again with both folders present.
+        // first sync, then restart with both folders present.
         let held = claim(&left).unwrap();
         let fail = |dir: &Path| {
             if dir.ends_with("Created") { Err(EngineError::Io("inner sync failed".into())) } else { Ok(()) }
@@ -1558,15 +1556,61 @@ mod save_tests {
         assert!(save_with_confirmation(&mut e, name, fail).unwrap_err().to_string().contains("inner sync failed"));
         assert!(project.is_file() && e.is_dirty() && e.recovered.is_some());
         drop(held);
+        drop(e);
+        let mut e = Engine::default();
+        recover(&mut e, &leftovers(&root).remove(0)).unwrap();
         assert!(save_with_confirmation(&mut e, name, fail).unwrap_err().to_string().contains("inner sync failed"));
         let fail = |dir: &Path| {
             if dir.ends_with("Existing") { Err(EngineError::Io("outer sync failed".into())) } else { Ok(()) }
         };
         assert!(save_with_confirmation(&mut e, name, fail).unwrap_err().to_string().contains("outer sync failed"));
         assert!(e.is_dirty() && !leftovers(&root).is_empty());
+        drop(e);
+        let mut e = Engine::default();
+        recover(&mut e, &leftovers(&root).remove(0)).unwrap();
+        assert!(save_with_confirmation(&mut e, name, fail).unwrap_err().to_string().contains("outer sync failed"));
+        assert!(e.is_dirty() && !leftovers(&root).is_empty());
         save_session(&mut e, name).unwrap();
-        assert!(leftovers(&root).is_empty() && e.recovered.is_none() && e.unconfirmed_dirs.is_empty());
+        assert!(leftovers(&root).is_empty() && e.recovered.is_none());
+        assert_eq!(std::fs::read_dir(&parent).unwrap().count(), 1);
+        assert_eq!(std::fs::read_dir(parent.join("Created")).unwrap().count(), 1);
         assert_eq!(levels_at(name), [0.5]);
+    }
+
+    #[test]
+    fn a_replaced_destination_note_still_requires_confirmation_and_survives_cleanup() {
+        use crate::autosave::{Autosaver, claim, leftovers, recover};
+        let scratch = Scratch::new("recover-directory-changed-note");
+        let root = scratch.0.join("Autosave");
+        let writer = Autosaver::new(root.clone());
+        writer.write(with_take(0.5).session_arc(), None, None);
+        writer.flush().unwrap();
+        drop(writer);
+        let left = leftovers(&root).remove(0);
+        let mut e = Engine::default();
+        recover(&mut e, &left).unwrap();
+        let parent = scratch.0.join("Existing");
+        std::fs::create_dir(&parent).unwrap();
+        let dest = parent.join("Created/Song.scraft");
+        let held = claim(&left).unwrap();
+        let fail = |dir: &Path| {
+            if dir.ends_with("Existing") { Err(EngineError::Io("parent still unavailable".into())) } else { Ok(()) }
+        };
+        assert!(save_with_confirmation(&mut e, dest.to_str().unwrap(), fail).is_err());
+        drop(held);
+        drop(e);
+        let path = std::fs::read_dir(&parent).unwrap().map(|f| f.unwrap().path()).find(|p| p.is_file()).unwrap();
+        let mut replacement = std::fs::read(&path).unwrap();
+        replacement[0] ^= 1;
+        std::fs::write(&path, &replacement).unwrap();
+        let mut e = Engine::default();
+        recover(&mut e, &leftovers(&root).remove(0)).unwrap();
+        assert!(save_with_confirmation(&mut e, dest.to_str().unwrap(), fail).is_err());
+        assert!(e.is_dirty() && !leftovers(&root).is_empty());
+        save_session(&mut e, dest.to_str().unwrap()).unwrap();
+        assert_eq!(std::fs::read(path).unwrap(), replacement);
+        assert!(leftovers(&root).is_empty());
+        assert_eq!(levels_at(dest.to_str().unwrap()), [0.5]);
     }
 
     #[test]
