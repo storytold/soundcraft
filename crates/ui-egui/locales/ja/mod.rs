@@ -465,6 +465,7 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Cut Special" => "特殊カット",
         "Cut Time..." => "時間をカット...",
         "Cutoff" => "カットオフ",
+        "Czech" => "チェコ語",
         "Cymbal Decay" => "シンバルのディケイ",
         "D-Verb" => "D-Verb",
         "DC Offset Removal" => "DC オフセット除去",
