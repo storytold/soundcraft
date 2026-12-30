@@ -169,6 +169,9 @@ struct Running {
     session: u64,
     /// Where it writes a file too long to hold in memory; none for a link or a Media Folder copy.
     converts_into: Option<std::path::PathBuf>,
+    /// How many samples the session could still hold when this queue's worker started reading
+    /// ([`soundcraft_engine::io::remaining_decoded_audio`]); 0 for a hover decode, which [`needs_reading`] judges.
+    room: u64,
     rx: Worker,
     /// Stops a conversion ([`soundcraft_engine::io::LargeImport::cancel`]).
     cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -372,7 +375,8 @@ pub(crate) fn place(app: &mut SoundApp, params: Value, prepared: Prepared) {
             // stop early, is waited for before the next file is read.
             let name = file_name(job.params.get("path").and_then(Value::as_str).unwrap_or_default());
             let (session, cancel) = (app.engine.session_serial(), Default::default());
-            app.imports.running = Some(Running { job, name, rate, session, converts_into: None, rx: Worker::Hover(rx), cancel, cancelled: false });
+            app.imports.running =
+                Some(Running { job, name, rate, session, converts_into: None, room: 0, rx: Worker::Hover(rx), cancel, cancelled: false });
         }
         _ if cfg!(target_arch = "wasm32") || !has_path => {
             file_access::confine(job.roots.as_ref(), || run_now(app, job.kind, job.params));
@@ -518,7 +522,9 @@ fn spawn(app: &mut SoundApp, job: Queued, ctx: &egui::Context) {
     };
     match std::thread::Builder::new().name("audio-import".into()).spawn(work) {
         // No status line here: it may hold the previous file's failure, and the progress note names this file.
-        Ok(_) => app.imports.running = Some(Running { job, name, rate, session, converts_into, rx: Worker::Queue(rx), cancel, cancelled: false }),
+        Ok(_) => {
+            app.imports.running = Some(Running { job, name, rate, session, converts_into, room, rx: Worker::Queue(rx), cancel, cancelled: false })
+        }
         // No thread to spare. A movie is read on a worker or not at all: decoding its soundtrack here would hold
         // the window up.
         Err(why) if kind == Kind::Movie => {
@@ -557,18 +563,21 @@ fn finish(app: &mut SoundApp) {
         Err(std::sync::mpsc::TryRecvError::Empty) => return,
         Err(std::sync::mpsc::TryRecvError::Disconnected) => Err(format!("{}: the import stopped", r.name)),
     };
-    let Some(Running { job, rx, converts_into, cancelled: false, .. }) = app.imports.running.take() else { return };
+    let Some(Running { job, rx, converts_into, room, cancelled: false, .. }) = app.imports.running.take() else { return };
     // Meant for a session that is no longer open: not placed in the one that is.
     if job.doc.is_some_and(|doc| doc != app.doc_epoch) {
         return;
     }
     // What the decode started while hovering could not do, reading the file in its turn may: a file too long
     // for memory is converted there, and one that plays from disk is copied into a saved session. Its failure
-    // is the one that is shown. A movie whose soundtrack the session filled up on while it was read is read again
-    // too, when there is a folder to convert the soundtrack into.
+    // is the one that is shown. The session can also fill up while the queue reads a file in its turn: audio or a
+    // movie's soundtrack that would now take the memory kept for what can't play from disk is read again too,
+    // when there is a folder to convert it into.
+    let filled_up = || converts_into.is_some() && soundcraft_engine::io::remaining_decoded_audio(app.engine.session()) < room;
     let read_in_turn = match &done {
-        Ok(Ready::Audio(decoded)) => matches!(rx, Worker::Hover(_)) && needs_reading(app, decoded),
-        Ok(Ready::Movie(movie)) => converts_into.is_some() && !movie.fits(app.engine.session()),
+        Ok(Ready::Audio(decoded)) if matches!(rx, Worker::Hover(_)) => needs_reading(app, decoded),
+        Ok(Ready::Audio(decoded)) => filled_up() && !decoded.fits_beside_disk(app.engine.session()),
+        Ok(Ready::Movie(movie)) => filled_up() && !movie.fits_beside_disk(app.engine.session()),
         Err(_) => matches!(rx, Worker::Hover(_)),
     };
     if read_in_turn {
@@ -766,6 +775,7 @@ mod tests {
             rate: 48_000,
             session: app.engine.session_serial(),
             converts_into: None,
+            room: 0,
             rx: Worker::Queue(rx),
             cancel: Default::default(),
             cancelled: false,
@@ -1139,6 +1149,7 @@ mod tests {
             rate: 48_000,
             session: app.engine.session_serial(),
             converts_into: Some(folder.clone()),
+            room: 0,
             rx: Worker::Queue(rx),
             cancel: Default::default(),
             cancelled: false,
@@ -1366,6 +1377,7 @@ mod tests {
                 rate,
                 session,
                 converts_into: None,
+                room: 0,
                 rx: Worker::Queue(rx),
                 cancel: Default::default(),
                 cancelled: false,
@@ -1418,6 +1430,7 @@ mod tests {
             rate,
             session,
             converts_into: None,
+            room: 0,
             rx: Worker::Queue(rx),
             cancel: Default::default(),
             cancelled: false,

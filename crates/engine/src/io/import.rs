@@ -974,9 +974,9 @@ impl PreparedMovie {
         self.picture.is_err() && self.audio.is_err()
     }
 
-    /// Whether `s` has room in memory for the soundtrack. One converted to a file, or missing, takes none.
-    pub fn fits(&self, s: &Session) -> bool {
-        self.audio.as_ref().ok().is_none_or(|d| d.fits(s))
+    /// Whether the soundtrack fits in [`remaining_beside_disk`] of `s`. One converted to a file, or missing, takes none.
+    pub fn fits_beside_disk(&self, s: &Session) -> bool {
+        self.audio.as_ref().ok().is_none_or(|d| d.fits_beside_disk(s))
     }
 
     /// This movie, whose soundtrack had nowhere to be converted to because of `why`: when it is missing because it is

@@ -370,7 +370,8 @@ mod tests {
     }
 
     /// A soundtrack that a nearly full session has no room for is converted to a file, as an audio import is. One
-    /// read into memory before the session filled up says that it no longer fits, for the app to read it again.
+    /// read into memory before the session filled up says that it no longer fits, for the app to read it again: also
+    /// when it would still fit in the memory kept for what can't play from disk.
     #[test]
     fn a_nearly_full_session_converts_a_movies_sound() {
         let dir = tempfile::tempdir().unwrap();
@@ -378,8 +379,13 @@ mod tests {
         let mut e = Engine::default();
         e.execute("session.save_as", &json!({"path": dir.path().join("song.scraft").to_string_lossy()})).unwrap();
         let read = crate::io::prepare_movie(&movie, 48_000, crate::SrcQuality::Better, u64::MAX, None).unwrap();
+        {
+            // (the second of stereo sound fits this limit, but not the three quarters of it beside what is kept)
+            let _room = crate::io::SessionAudioLimit::set(120_000);
+            assert!(!read.fits_beside_disk(e.session()));
+        }
         let _room = crate::io::SessionAudioLimit::set(100);
-        assert!(!read.fits(e.session()));
+        assert!(!read.fits_beside_disk(e.session()));
         let r = e.execute("file.import_video", &json!({"path": movie})).unwrap();
         assert!(r["audio"].is_object() && r["audio_error"].is_null(), "{r}");
         let src = e.session().sources.last().unwrap();
