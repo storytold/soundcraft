@@ -52,7 +52,7 @@ pub struct TimecodeRate {
     pub rate: Rational,
     pub drop: bool,
 }
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Media {
     /// The file package and source slot of an MXF recording, which is linked and may be offline.
@@ -63,8 +63,89 @@ pub struct Media {
     pub name: String,
     pub path: String,
     pub channels: u16,
+    /// The file's length at its own `sample_rate`, which can differ from the plan's: the caller
+    /// then converts the audio.
     pub frames: u64,
     pub sample_rate: u32,
+}
+impl Media {
+    /// The length in frames once the audio is at `rate`, rounded to the nearest frame.
+    pub fn frames_at(&self, rate: u32) -> Result<u64> {
+        if self.sample_rate == rate {
+            return Ok(self.frames);
+        }
+        let frames = i64::try_from(self.frames).map_err(|_| invalid("time overflow"))?;
+        Ok(Rational(frames, i64::from(self.sample_rate)).samples(rate)?.unsigned_abs())
+    }
+    /// The file as a message names it. An MXF recording may have no path.
+    fn label(&self) -> String {
+        if self.path.is_empty() || self.path == self.name { self.name.clone() } else { format!("{} ({})", self.path, self.name) }
+    }
+}
+impl Plan {
+    /// Takes these sources (by key, with why) and their edits out of the plan and names each in the
+    /// warnings. The other edits keep their places.
+    pub fn leave_out(&mut self, out: &HashMap<String, String>) {
+        let mut edits: HashMap<&str, usize> = HashMap::new();
+        for t in &mut self.tracks {
+            t.clips.retain(|c| match out.get_key_value(&c.source) {
+                Some((key, _)) => {
+                    *edits.entry(key).or_default() += 1;
+                    false
+                }
+                None => true,
+            });
+        }
+        self.sources.retain(|s| {
+            let Some(why) = out.get(&s.key) else { return true };
+            let edits = edits.get(s.key.as_str()).copied().unwrap_or(0);
+            self.warnings.push(format!("Left out: {}: {why}; {edits} edit(s) skipped", s.label()));
+            false
+        });
+    }
+
+    /// Chooses the song's sample rate when its files have several, and leaves out the files that
+    /// can't be converted to it. An AAF turnover doesn't state the rate. It is `session`, the rate
+    /// of the session the song goes into, when a file has that; otherwise one at which every edit
+    /// falls on a whole sample, where only some do; otherwise the one most files have (the first
+    /// file's in a tie). MXF recordings are linked and can't be converted: the rate is then one of
+    /// theirs, and those at another rate are left out.
+    fn settle_rate(&mut self, session: Option<u32>) {
+        let usable = |r: u32| SampleRate::new(r).is_ok();
+        let linked = self.sources.iter().any(|s| s.file_reference.is_some() && usable(s.sample_rate));
+        // Each rate with its first file's place and how many files have it.
+        let mut votes: HashMap<u32, (usize, usize)> = HashMap::new();
+        for (i, s) in self.sources.iter().enumerate().filter(|(_, s)| usable(s.sample_rate) && (!linked || s.file_reference.is_some())) {
+            votes.entry(s.sample_rate).or_insert((i, 0)).1 += 1;
+        }
+        let edges: Vec<Rational> = self.tracks.iter().flat_map(|t| &t.clips).flat_map(|c| [c.start, c.end]).collect();
+        let all_on = |n: i64, d: i64| edges.iter().all(|t| t.1 > 0 && i128::from(t.0) * i128::from(n) % (i128::from(t.1) * i128::from(d)) == 0);
+        // Edits on video frames say nothing about the sample rate: at 24 fps a frame is a whole
+        // number of samples at 48 kHz and not at 44.1 kHz, whatever the song's rate.
+        let frames = FrameRate::ALL.into_iter().any(|r| {
+            let (n, d) = r.rational();
+            all_on(n, d)
+        });
+        let score = |(&rate, &(first, files)): (&u32, &(usize, usize))| {
+            (session == Some(rate), !frames && all_on(rate.into(), 1), files, std::cmp::Reverse(first))
+        };
+        // With no usable rate at all, building the session refuses the first file's.
+        let Some(rate) = votes.iter().max_by_key(|v| score(*v)).map(|(rate, _)| *rate) else { return };
+        self.sample_rate = rate;
+        let out = self.sources.iter().filter(|s| s.sample_rate != rate).filter_map(|s| {
+            let from = s.sample_rate;
+            let why = if s.file_reference.is_some() {
+                format!("an MXF recording at {from} Hz can't be used in a song at {rate} Hz")
+            } else if !usable(from) {
+                format!("its sample rate, {from} Hz, isn't supported")
+            } else {
+                return None;
+            };
+            Some((s.key.clone(), why))
+        });
+        let out = out.collect();
+        self.leave_out(&out);
+    }
 }
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -174,15 +255,26 @@ pub fn build_session(plan: Plan) -> Result<Imported> {
     if let Some(tc) = &plan.frame_rate {
         s.frame_rate = frame_rate(tc)?;
     }
+    let mut report = Report { warnings: plan.warnings.clone(), handles: Vec::new() };
     let mut ids = HashMap::new();
     for m in &plan.sources {
         name(&m.name)?;
         layout(m.channels)?;
-        if m.sample_rate != sr.hz() || m.frames == 0 || m.frames > MAX_POSITION as u64 || (m.path.is_empty() && m.file_reference.is_none()) {
-            return Err(invalid("invalid media metadata or mixed sample rates (resampling unsupported)"));
+        let converted = m.sample_rate != sr.hz();
+        if converted && (m.file_reference.is_some() || SampleRate::new(m.sample_rate).is_err()) {
+            return Err(invalid("only a WAV at a supported sample rate can be converted to the song's"));
         }
+        if m.frames == 0 || m.frames > MAX_POSITION as u64 || (m.path.is_empty() && m.file_reference.is_none()) {
+            return Err(invalid("invalid media metadata"));
+        }
+        if converted {
+            let (from, to) = (m.sample_rate, sr.hz());
+            report.warnings.push(format!("Converted to the song's sample rate: {} is {from} Hz, the song {to} Hz", m.label()));
+        }
+        // A converted source is recorded as an ordinary import records one: at the session's rate.
+        let frames = m.frames_at(sr.hz())?;
         let id = SourceId(s.alloc());
-        if ids.insert(m.key.as_str(), (id, m.frames, m.channels)).is_some() {
+        if ids.insert(m.key.as_str(), (id, frames, m.channels, converted)).is_some() {
             return Err(invalid("duplicate source key"));
         }
         s.sources.push(Source {
@@ -190,8 +282,8 @@ pub fn build_session(plan: Plan) -> Result<Imported> {
             name: m.name.clone(),
             path: m.path.clone(),
             channels: m.channels,
-            frames: m.frames,
-            sample_rate: m.sample_rate,
+            frames,
+            sample_rate: sr.hz(),
             format: if m.file_reference.is_some() { soundcraft_model::FileFormat::Mxf } else { soundcraft_model::FileFormat::Wav },
             media_identity: m.file_reference.clone(),
             original_media_identity: None,
@@ -200,7 +292,6 @@ pub fn build_session(plan: Plan) -> Result<Imported> {
             unsaved: false,
         });
     }
-    let mut report = Report { warnings: plan.warnings.clone(), handles: Vec::new() };
     for t in &plan.tracks {
         name(&t.name)?;
         let track_id = TrackId(s.alloc());
@@ -209,18 +300,31 @@ pub fn build_session(plan: Plan) -> Result<Imported> {
         let mut previous_end = 0;
         for c in &t.clips {
             name(&c.name)?;
-            let (source, frames, channels) = ids.get(c.source.as_str()).ok_or_else(|| invalid("unknown source key"))?;
+            let (source, frames, channels, converted) = ids.get(c.source.as_str()).ok_or_else(|| invalid("unknown source key"))?;
             if *channels != t.channels {
                 return Err(invalid("clip/track layout mismatch"));
             }
             let start = c.start.samples(sr.hz())?;
             let end = c.end.samples(sr.hz())?;
-            let offset = c.offset.samples(sr.hz())?;
+            let mut offset = c.offset.samples(sr.hz())?;
             if end <= start || start < previous_end {
                 return Err(invalid("zero/negative duration or overlapping/out-of-order clips"));
             }
-            let length = end - start;
-            let source_end = offset.checked_add(length).ok_or_else(|| invalid("source window overflow"))?;
+            let mut length = end - start;
+            let mut source_end = offset.checked_add(length).ok_or_else(|| invalid("source window overflow"))?;
+            // The edges, the offset and a converted source's length are each rounded to a sample,
+            // so an edit up to the end of its file can end one sample past it.
+            if *converted && source_end == *frames as i64 + 1 {
+                if offset > 0 {
+                    offset -= 1
+                } else {
+                    length -= 1
+                }
+                source_end -= 1;
+            }
+            if length == 0 {
+                return Err(invalid("zero duration"));
+            }
             if source_end > *frames as i64 {
                 return Err(invalid("clip extends beyond source; refusing truncated handles"));
             }
@@ -317,12 +421,102 @@ mod tests {
         let mut p = plan();
         p.tracks[0].clips[0].offset = Rational(9, 1);
         assert!(build_session(p).is_err());
+        // A WAV at another rate is converted; a rate no session has isn't, and nor is an MXF recording.
+        let mut p = plan();
+        p.sources[0].sample_rate = 100;
+        assert!(build_session(p).is_err());
         let mut p = plan();
         p.sources[0].sample_rate = 44100;
+        p.sources[0].file_reference = Some(soundcraft_model::MediaIdentity::Mxf {
+            file_package_umid: [1; 32],
+            aaf_source_slot: None,
+            mxf_track_id: None,
+            material_package_umid: None,
+        });
         assert!(build_session(p).is_err());
         assert!(Rational(1, 0).samples(48000).is_err());
         assert!(Rational(i64::MAX, 1).samples(48000).is_err());
         assert!(Rational(-1, 1).samples(48000).is_err());
+    }
+    /// Edits that run to the last sample of a file at another rate all come in, wherever they start:
+    /// their edges are rounded one by one, and none goes past the file or loses more than a sample.
+    #[test]
+    fn an_edit_to_the_end_of_a_converted_file_fits_it() {
+        for (from, to) in [(44_100, 48_000), (48_000, 44_100), (96_000, 44_100), (32_000, 48_000)] {
+            for n in 1..400 {
+                let mut p = plan();
+                p.sample_rate = to;
+                (p.sources[0].sample_rate, p.sources[0].frames) = (from, 30_000 + n as u64);
+                let place = Rational(n * 1001, 30_000);
+                // From `n` file samples in up to the end: `30_000` file samples.
+                (p.tracks[0].clips[0].offset, p.tracks[0].clips[0].start) = (Rational(n, i64::from(from)), place);
+                let length = i128::from(30_000 * place.1) + i128::from(place.0) * i128::from(from);
+                p.tracks[0].clips[0].end = Rational(i64::try_from(length).unwrap(), i64::from(from) * place.1);
+                let s = build_session(p).unwrap().session;
+                let clip = &s.tracks[0].clips()[0];
+                let exact = 30_000.0 * f64::from(to) / f64::from(from);
+                assert!(clip.source_offset() + clip.length <= s.sources[0].frames as i64);
+                assert!((clip.length as f64 - exact).abs() <= 1.0, "{from} to {to}, {n}: {}", clip.length);
+            }
+        }
+    }
+    /// A song of files at these rates, one edit each, all at `start`. `mxf` files are recordings.
+    fn song(files: &[(u32, bool)], start: Rational, session: Option<u32>) -> Plan {
+        let mut p = plan();
+        (p.sources, p.tracks) = (Vec::new(), Vec::new());
+        for (i, &(rate, mxf)) in files.iter().enumerate() {
+            let Plan { mut sources, mut tracks, .. } = plan();
+            let (mut source, mut track) = (sources.remove(0), tracks.remove(0));
+            source.key = i.to_string();
+            source.name = format!("File {i}");
+            source.sample_rate = rate;
+            let package = soundcraft_model::MediaIdentity::Mxf {
+                file_package_umid: [1 + i as u8; 32],
+                aaf_source_slot: None,
+                mxf_track_id: None,
+                material_package_umid: None,
+            };
+            source.file_reference = mxf.then_some(package);
+            track.clips[0].source = source.key.clone();
+            track.clips[0].start = start;
+            p.sources.push(source);
+            p.tracks.push(track);
+        }
+        p.settle_rate(session);
+        p
+    }
+    #[test]
+    fn a_song_of_several_rates_gets_the_one_its_edits_and_files_agree_on() {
+        const START: Rational = Rational(1, 1);
+        let rate = |files: &[(u32, bool)], start| song(files, start, None).sample_rate;
+        assert_eq!(rate(&[(44_100, false), (48_000, false), (48_000, false)], START), 48_000, "most files");
+        assert_eq!(rate(&[(44_100, false), (48_000, false)], START), 44_100, "the first in a tie");
+        // An edit at a sample only 48 kHz has: that is the song's rate, however few files have it.
+        assert_eq!(rate(&[(44_100, false), (44_100, false), (48_000, false)], Rational(48_001, 48_000)), 48_000);
+        // Edits on 24 fps frames are whole samples at 48 kHz only, and don't make it the song's rate.
+        assert_eq!(rate(&[(44_100, false), (44_100, false), (48_000, false)], Rational(25, 24)), 44_100);
+        // The rate of the session it goes into, when a file has it.
+        assert_eq!(song(&[(44_100, false), (44_100, false), (48_000, false)], START, Some(48_000)).sample_rate, 48_000);
+        assert_eq!(song(&[(44_100, false), (44_100, false), (48_000, false)], START, Some(96_000)).sample_rate, 44_100);
+        assert_eq!(rate(&[(100, false), (100, false), (48_000, false)], START), 48_000, "a rate no session has");
+
+        let one = build_session(song(&[(48_000, false), (48_000, false)], START, None)).unwrap().report;
+        assert!(one.warnings.is_empty(), "nothing to say of a song at one rate: {:?}", one.warnings);
+        let p = song(&[(44_100, false), (48_000, false), (48_000, false), (100, false)], START, None);
+        assert_eq!(p.sources.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["File 0", "File 1", "File 2"]);
+        assert_eq!(p.tracks.iter().map(|t| t.clips.len()).collect::<Vec<_>>(), [1, 1, 1, 0]);
+        let warnings = build_session(p).unwrap().report.warnings;
+        assert!(warnings.len() == 2 && warnings[0].contains("File 3") && warnings[1].contains("File 0"), "{warnings:?}");
+    }
+    /// MXF recordings are linked, so they aren't converted: the song has their rate, and a recording
+    /// at another one is left out and named.
+    #[test]
+    fn a_song_with_mxf_recordings_gets_their_rate() {
+        let p = song(&[(44_100, false), (44_100, false), (48_000, true), (48_000, true), (96_000, true)], Rational(1, 1), Some(44_100));
+        assert_eq!(p.sample_rate, 48_000);
+        assert_eq!(p.sources.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["File 0", "File 1", "File 2", "File 3"]);
+        assert!(p.warnings.iter().any(|w| w.starts_with("Left out") && w.contains("File 4")), "{:?}", p.warnings);
+        build_session(p).unwrap();
     }
     #[test]
     fn stereo_names_and_order_are_preserved() {

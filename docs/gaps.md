@@ -157,10 +157,12 @@ When you close a gap, delete its entry (or shrink it) in the same PR, and bump t
 - OMF 2.0 files with embedded PCM (up to 1 GiB, 16 MiB of audio per source) go through the same import (#1503).
 - Edits of mono OP-Atom MXF recordings are linked by file package (#1946). The recording is found in
   the chosen media folder or the Media Folders. One that isn't there keeps its edits and comes online later.
+- Songs whose files have several sample rates come in: WAVs and embedded audio at another rate than
+  the song are converted and named in the notes. An MXF recording at another rate is left out.
 - **Missing:** for AAFs with external media, clip gain, fades, transitions, markers and split channels
   (one channel of a stereo file); for embedded media, compressed essence, nested compositions with
   more than one edit or with gaps, and marker colors; transition curves other than linear and
-  equal-power, plugin and pan automation, mixed-rate AAF import, AAF export; OMF import of external media files and OMF export; opening or saving `.ptx`/`.ptf`; Media
+  equal-power, plugin and pan automation, AAF export; OMF import of external media files and OMF export; opening or saving `.ptx`/`.ptf`; Media
   Composer–compatible sessions (#40). Our session format is `.scraft` JSON.
 - **Impact:** a main-format requirement for beta. AAF support depends on media and edit types. Exporting a session back to editorial remains open.
 - **Estimate:** AAF/OMF import + export ≈ 50–90 h (FilmCraft already writes AAF/OMF; we can learn

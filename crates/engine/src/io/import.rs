@@ -41,6 +41,13 @@ fn holds(frames: f64, channels: f64, from: u32, rate: u32, limit: usize) -> bool
     out * channels <= limit as f64 && (from == rate || out <= resample_cap() as f64)
 }
 
+/// Whether `frames` per channel of `channels` at `from` Hz can be read into memory whole and
+/// converted there to `rate`.
+pub(crate) fn fits_whole(frames: u64, channels: u16, from: u32, rate: u32) -> bool {
+    let limit = import_limit();
+    frames.saturating_mul(u64::from(channels)) <= limit as u64 && holds(frames as f64, f64::from(channels), from, rate, limit)
+}
+
 /// The most samples an import may decode into memory: [`MAX_IMPORT_SAMPLES`], or less in a test.
 fn import_limit() -> usize {
     #[cfg(test)]

@@ -58,6 +58,7 @@ name = "plugin_reports"
 harness = false
 
 [dev-dependencies]
+craft-aaf.workspace = true
 egui_kittest = { workspace = true, features = ["wgpu", "snapshot"] }
 tempfile = "3"
 
