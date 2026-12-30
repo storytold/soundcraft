@@ -12,6 +12,7 @@ mod clips;
 mod color_palette;
 mod eq_graph;
 mod eq_panel;
+mod eq_strip;
 pub(crate) mod escape;
 mod history;
 pub(crate) mod keyboard_shortcuts;

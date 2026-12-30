@@ -114,6 +114,7 @@ mod palette;
 mod plugin_browser;
 mod plugin_default_reset;
 mod plugin_drag;
+mod plugin_eq_strip;
 mod plugin_eq_view;
 mod plugin_fine_sliders;
 mod plugin_manager;
