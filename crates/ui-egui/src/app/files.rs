@@ -144,6 +144,11 @@ impl SoundApp {
             // (an import Redo can bring back may have its autosave's copy as all that is left of it)
             if !self.engine.plays_unsaved_original() && !self.engine.needs_recovery_copy() {
                 self.release_autosave(false);
+            } else if self.recovery_copied
+                && let Some(root) = self.autosave_dir.clone()
+            {
+                // The folder stays, but not with older settings and a note about a plugin that has answered.
+                self.queue_autosave(root);
             }
         } else if let Some(root) = self.autosave_dir.clone() {
             self.queue_autosave(root);
@@ -199,6 +204,7 @@ impl SoundApp {
     /// Hand the session to the autosaver for its folder under `root`.
     pub(super) fn queue_autosave(&mut self, root: std::path::PathBuf) {
         self.autosaved_rev = self.engine.revision;
+        self.recovery_copied = false;
         let w = self.autosaver.get_or_insert_with(|| soundcraft_engine::autosave::Autosaver::new(root));
         let stopped = self.take_plan_stopped && !self.engine.transport.recording;
         w.write_plan(self.engine.session_arc(), self.engine.path.clone(), self.take_plan.clone(), stopped);
@@ -316,6 +322,7 @@ impl SoundApp {
 
     /// Done with this session's autosave folder: keep it for the next launch, or delete it.
     pub(crate) fn release_autosave(&mut self, keep: bool) {
+        self.recovery_copied = false;
         if let Some(w) = &self.autosaver {
             w.close(keep);
         }

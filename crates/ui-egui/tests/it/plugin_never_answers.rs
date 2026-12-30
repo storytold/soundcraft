@@ -45,7 +45,8 @@ fn a_save_held_up_by_a_plugin_has_a_recovery_copy_until_it_goes_on() {
                 let folder = folders().find(|d| d.join("unanswered-plugin.json").is_file())?;
                 let named = std::fs::read_to_string(folder.join("unanswered-plugin.json")).ok()?;
                 // (the name is there first, then the copy)
-                Some((named, Session::from_json(&std::fs::read_to_string(folder.join("session.scraft")).ok()?).ok()?))
+                let copy = Session::from_json(&std::fs::read_to_string(folder.join("session.scraft")).ok()?).ok()?;
+                Some((named, copy, folder))
             });
             let saved = song.exists();
             std::fs::remove_file(hold).unwrap();
@@ -54,7 +55,7 @@ fn a_save_held_up_by_a_plugin_has_a_recovery_copy_until_it_goes_on() {
     });
     app.run("session.save_as", json!({"path": song})).unwrap();
     let (found, saved) = looks.join().unwrap();
-    let (named, copy) = found.expect("a recovery copy");
+    let (named, copy, folder) = found.expect("a recovery copy");
     assert!(named.contains("Vox"), "{named}");
     let kept = stored(&copy);
     // Slots are asked in no fixed order: the first has its live settings when it was asked before the one that hangs.
@@ -65,6 +66,7 @@ fn a_save_held_up_by_a_plugin_has_a_recovery_copy_until_it_goes_on() {
     let song = Session::from_json(&std::fs::read_to_string(&song).unwrap()).unwrap();
     assert_eq!(stored(&song), [settings(2.0), settings(0.3125)]);
     drop(app);
-    assert!(soundcraft_engine::autosave::leftovers(&root).is_empty());
+    // (one that only holds what the song holds isn't offered: the files themselves are gone)
+    assert!(!folder.join("session.scraft").exists(), "the copy is still there");
     let _ = std::fs::remove_dir_all(&dir);
 }

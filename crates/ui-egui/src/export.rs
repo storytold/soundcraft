@@ -10,13 +10,13 @@ pub(crate) fn is_detached(id: &str) -> bool {
 }
 
 pub(crate) struct PendingEdit {
-    edit: soundcraft_playback::EditorEdit,
+    pub(crate) edit: soundcraft_playback::EditorEdit,
     generation: u64,
     held: Option<f32>,
 }
 
 impl PendingEdit {
-    fn current(&self, app: &SoundApp) -> bool {
+    pub(crate) fn current(&self, app: &SoundApp) -> bool {
         let (track, slot, ref param, _) = self.edit;
         self.generation == app.engine.state_generation(track, slot)
             && app.live_generation(track, slot).is_none_or(|g| g == self.generation)
