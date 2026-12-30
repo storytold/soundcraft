@@ -157,6 +157,8 @@ struct Voice {
     /// from there instead of stopping dead.
     last: [f32; 2],
     pad: usize,
+    /// The choke group it was hit in (0: none).
+    choke: usize,
     age: u64,
     t: u32,
     gain: f32,
@@ -206,6 +208,7 @@ impl Voice {
             active: false,
             last: [0.0; 2],
             pad: 0,
+            choke: 0,
             age: 0,
             t: 0,
             gain: 0.0,
@@ -317,12 +320,8 @@ impl DrumKit {
         let group = self.pad_choice(pad, CHOKE);
         if group > 0 {
             let fast = decay60(CHOKE_MS, sr);
-            for other in (0..PADS).filter(|o| *o != pad) {
-                if self.pad_choice(other, CHOKE) == group {
-                    for v in self.voices.iter_mut().filter(|v| v.active && v.pad == other) {
-                        v.release = v.release.min(fast);
-                    }
-                }
+            for v in self.voices.iter_mut().filter(|v| v.active && v.pad != pad && v.choke == group) {
+                v.release = v.release.min(fast);
             }
         }
         let sensitivity = self.pad_value(pad, VELOCITY) / 100.0;
@@ -361,6 +360,7 @@ impl DrumKit {
         *v = Voice::new(seed);
         v.active = true;
         v.pad = pad;
+        v.choke = group;
         v.age = age;
         v.gain = gain;
         v.pan_l = angle.cos();
@@ -471,10 +471,10 @@ fn init_synth(v: &mut Voice, ratio: f32, sr: f32) {
             v.sf2 = lp(3500.0 + 8000.0 * tone);
         }
         2 => {
-            v.freq = 1100.0 * ratio;
             v.noise_coef = decay60(180.0 + 200.0 * snappy, sr);
             v.sweep_coef = decay60(20.0, sr);
-            v.sf1 = bp((900.0 + 600.0 * tone) * ratio.sqrt(), 1.4);
+            v.freq = ratio;
+            tune_noise(v, 1.0, sr);
         }
         3 => {
             v.freq = 110.0 * ratio;
@@ -508,10 +508,21 @@ fn init_synth(v: &mut Voice, ratio: f32, sr: f32) {
         }
         _ => {
             // Shaker: bright noise with a soft start.
-            v.sf1 = hp(5000.0 + 4000.0 * tone);
-            v.sf2 = lp(14_000.0);
+            v.freq = ratio;
+            tune_noise(v, 1.0, sr);
             v.noise_coef = decay60(40.0 + 80.0 * snappy, sr);
         }
+    }
+}
+
+/// Pitches the clap's and the shaker's noise by its filters, half as far in octaves as a tone.
+fn tune_noise(v: &mut Voice, pitch: f32, sr: f32) {
+    let shift = (v.freq * pitch).sqrt();
+    if v.synth == 2 {
+        v.sf1.set(FilterType::BandPass, (900.0 + 600.0 * v.tone) * shift, 1.4, 0.0, sr);
+    } else {
+        v.sf1.set(FilterType::HighPass, (5000.0 + 4000.0 * v.tone) * shift, 0.7, 0.0, sr);
+        v.sf2.set(FilterType::LowPass, 14_000.0 * shift, 0.7, 0.0, sr);
     }
 }
 
@@ -523,6 +534,9 @@ fn synth_sample(v: &mut Voice, pitch: f32, sr: f32) -> f32 {
         *phase += (f * pitch).min(nyquist) / sr;
         *phase -= phase.floor();
     };
+    if matches!(v.synth, 2 | 9) && v.pitch_amount != 0.0 && v.t.is_multiple_of(32) {
+        tune_noise(v, pitch, sr);
+    }
     match v.synth {
         0 | 3 => {
             v.sweep = flush(v.sweep * v.sweep_coef);
@@ -758,6 +772,29 @@ mod tests {
             assert!(peak(&cut[0][4800..]) == 0.0, "attack {attack}: the open hat rings on");
             let apart = render(&mut kit(2, &[open[0], short, ("p7_choke", 2.0)]), 2, &hits, 9600, 512);
             assert!(peak(&apart[0][4800..]) > 0.001, "attack {attack}: another group was choked");
+        }
+    }
+
+    #[test]
+    fn a_new_choke_group_applies_from_the_next_hit() {
+        for (before, after, choked) in [(1.0, 2.0, true), (2.0, 1.0, false)] {
+            let mut k = kit(2, &[("p7_choke", before), ("p5_decay", 10.0)]);
+            render(&mut k, 2, &[(0, 46)], 2400, 512);
+            assert!(k.set_param("p7_choke", after));
+            let out = render(&mut k, 2, &[(0, 42)], 7200, 512);
+            assert_eq!(peak(&out[0][2400..]) == 0.0, choked, "group {before}, then {after}");
+        }
+    }
+
+    #[test]
+    fn tune_and_pitch_env_change_every_voice() {
+        for (voice, name) in VOICE_NAMES.iter().enumerate() {
+            let play = |id, value| render(&mut kit(2, &[("p1_voice", voice as f32), (id, value)]), 2, &[(0, 36)], 4800, 512);
+            for id in ["p1_tune", "p1_pitch_amount"] {
+                let (down, flat, up) = (play(id, -24.0), play(id, 0.0), play(id, 24.0));
+                assert!(down != flat && up != flat && down != up, "{name} ignores {id}");
+                assert!(peak(&down[0]) > 0.001 && peak(&up[0]) > 0.001, "{name} is silent at an end of {id}");
+            }
         }
     }
 
