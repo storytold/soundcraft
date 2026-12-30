@@ -12,7 +12,7 @@ const SYNTH: &str = "clap:org.soundcraft.test.synth";
 fn scan_lists_both_fixture_plugins() {
     let dir = fixture_dir();
     let found = soundcraft_clap_host::scan_paths(&[dir.to_path_buf()]);
-    assert_eq!(found.len(), 11);
+    assert_eq!(found.len(), 12);
     let g = found.iter().find(|d| d.id == GAIN).unwrap();
     assert_eq!(g.name, "Fixture Gain");
     assert_eq!(g.vendor, "SoundCraft tests");
@@ -222,6 +222,60 @@ fn a_synth_that_was_off_plays_only_the_notes_after_it_is_back() {
 }
 
 #[test]
+fn out_of_order_clap_notes_release_the_sounding_channel_and_key() {
+    fixture_dir();
+    for arrival in [[200, 25, 75], [25, 75, 200]] {
+        let mut p = soundcraft_clap_host::create(SYNTH).unwrap();
+        p.prepare(48_000.0, 64, 2);
+        let mut io = vec![vec![0.0f32; 256]; 2];
+        for offset in arrival {
+            if offset == 75 {
+                p.note_off_channel(offset, 9, 60);
+            } else {
+                p.note_on_channel(offset, 9, 60, 127);
+            }
+        }
+        p.process(&mut io, 256);
+        assert_eq!(io[0][25], 1.0);
+        assert_eq!(io[0][75], 0.0);
+        assert_eq!(io[0][200], 1.0);
+        p.note_off_channel(0, 0, 60);
+        p.note_off_channel(0, 9, 61);
+        assert!(render_block(p.as_mut()).iter().all(|&sample| sample == 1.0));
+        p.all_notes_off();
+        assert!(render_block(p.as_mut()).iter().all(|&sample| sample == 0.0), "arrival {arrival:?}");
+    }
+}
+
+#[test]
+fn all_notes_off_recovers_a_note_started_before_a_clap_process_error() {
+    fixture_dir();
+    let mut p = soundcraft_clap_host::create(SYNTH).unwrap();
+    p.prepare(48_000.0, 64, 2);
+    p.note_on_channel(0, 9, 60, 127);
+    p.midi(1, [0xB0, 119, 1]);
+    p.note_off_channel(2, 9, 60);
+    render_block(p.as_mut());
+    assert!(render_block(p.as_mut()).iter().all(|&sample| sample == 1.0), "fixture aborted before the release");
+    p.all_notes_off();
+    assert!(render_block(p.as_mut()).iter().all(|&sample| sample == 0.0));
+}
+
+#[test]
+fn all_notes_off_retries_a_release_unconfirmed_after_a_clap_process_error() {
+    fixture_dir();
+    let mut p = soundcraft_clap_host::create(SYNTH).unwrap();
+    p.prepare(48_000.0, 64, 2);
+    p.note_on_channel(0, 9, 60, 127);
+    assert!(render_block(p.as_mut()).iter().all(|&sample| sample == 1.0));
+    p.midi(0, [0xB0, 119, 1]);
+    p.note_off_channel(1, 9, 60);
+    render_block(p.as_mut());
+    p.all_notes_off();
+    assert!(render_block(p.as_mut()).iter().all(|&sample| sample == 0.0));
+}
+
+#[test]
 fn layouts_beyond_the_host_limits_are_rejected_not_truncated() {
     fixture_dir();
     // Control: 16 ports of 64 channels, the most a port may have, activates and gets its full layout.
@@ -400,5 +454,59 @@ impl PrivateDir {
 impl Drop for PrivateDir {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+mod invalid_id {
+    use std::cell::RefCell;
+
+    use super::fixture_dir;
+
+    const INVALID: &str = "clap:org.soundcraft.test.invalid_id";
+    /// A gain-like fixture with valid ids that no other test in this binary asks for, so its parameters
+    /// are first read inside `warnings_of` rather than served from the cache.
+    const VALID: &str = "clap:org.soundcraft.test.reporter";
+
+    thread_local! {
+        static WARNINGS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    }
+
+    struct Capture;
+
+    impl log::Log for Capture {
+        fn enabled(&self, m: &log::Metadata) -> bool {
+            m.level() <= log::Level::Warn
+        }
+        fn log(&self, r: &log::Record) {
+            if self.enabled(r.metadata()) {
+                WARNINGS.with(|w| w.borrow_mut().push(r.args().to_string()));
+            }
+        }
+        fn flush(&self) {}
+    }
+
+    fn warnings_of<T>(f: impl FnOnce() -> T) -> (T, Vec<String>) {
+        static CAPTURE: Capture = Capture;
+        let _ = log::set_logger(&CAPTURE);
+        log::set_max_level(log::LevelFilter::Warn);
+        WARNINGS.with(|w| w.borrow_mut().clear());
+        let out = f();
+        (out, WARNINGS.with(|w| w.borrow_mut().drain(..).collect()))
+    }
+
+    #[test]
+    fn a_plugin_reporting_the_invalid_id_is_warned_about_and_keeps_the_parameter() {
+        fixture_dir();
+        let (info, warned) = warnings_of(|| soundcraft_clap_host::plugin_info(INVALID).unwrap());
+        assert!(warned.len() == 1 && warned[0].contains("CLAP_INVALID_ID") && warned[0].contains("Gain"), "{warned:?}");
+        let ids: Vec<&str> = info.params.iter().map(|p| p.id).collect();
+        assert_eq!(ids, vec![u32::MAX.to_string().as_str(), "3"], "the parameter stays listed");
+    }
+
+    #[test]
+    fn a_plugin_with_valid_ids_is_not_warned_about() {
+        fixture_dir();
+        let (_, warned) = warnings_of(|| soundcraft_clap_host::plugin_info(VALID).unwrap());
+        assert!(warned.is_empty(), "{warned:?}");
     }
 }

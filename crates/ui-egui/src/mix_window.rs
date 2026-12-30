@@ -19,6 +19,8 @@ mod instrument_drag;
 mod modifiers;
 mod output;
 mod plugin_menu;
+pub(crate) use instrument_drag::{drop_instrument, instrument_targets};
+pub(crate) use plugin_menu::instrument_choices;
 mod route_context;
 mod routing;
 mod send_drag;
@@ -30,7 +32,7 @@ pub use insert_list::{InsertLayout, Reveals};
 pub(crate) use insert_list::{ListPlace, insert_list, list_takes_wheel};
 pub(crate) use output::{output_window, toggle_output_window};
 pub(crate) use plugin_menu::{Kept, SCAN_REFRESH, in_process_scan_note, keep_held, pick_instrument, scanning_text};
-pub use plugin_menu::{instrument_menu, plugin_info, plugin_menu};
+pub use plugin_menu::{instrument_menu, plugin_failure, plugin_info, plugin_menu};
 pub(crate) use route_context::path_context_menu;
 pub(crate) use routing::{
     free_bus_name, input_name, midi_output_popup, midi_output_selector, output_available, output_name, route_popup, strip_output,
@@ -41,20 +43,22 @@ use sends::dragged_send_db;
 pub(crate) use sends::move_send_fader;
 pub(crate) use sends::{Readout, editable_readout, parse_db, parse_pan};
 pub(crate) use sends::{announce_send_pre_fader_changes, send_slot, send_window, sync_rename_draft};
-pub(crate) use slots::{finish_bypass_gesture, full_name, gesture_holds_merge, insert_slot, instrument_slot, shown_name};
+pub(crate) use slots::{finish_bypass_gesture, full_name, gesture_holds_merge, gesture_under_way, insert_slot, instrument_slot, shown_name};
 
 pub fn strip_width(narrow: bool) -> f32 {
     if narrow { 64.0 } else { 98.0 }
 }
 
 pub fn show(app: &mut SoundApp, ui: &mut Ui) {
+    crate::panels::lost_output::show(app, ui, crate::MainWindow::Mix);
     // The Edit window's status line is not on screen here, so a status (a warning or an error) shows here too.
     // A long one (a long file name) wraps, so a narrow window shows it, up to three lines: the
     // strips stay in view, and all of it is on hover.
-    if !app.ui.status.is_empty() {
+    let status = app.status_shown();
+    if !status.is_empty() {
         let t = Tokens::current();
         let wrap = (ui.available_width() - 20.0).max(40.0);
-        let galley = crate::edit_window::status_galley(ui, &app.ui.status, wrap, 3);
+        let galley = crate::edit_window::status_galley(ui, &status, wrap, 3);
         let height = (galley.size().y + 8.0).max(22.0);
         egui::Panel::bottom("mix_status").exact_size(height).frame(egui::Frame::NONE.fill(t.toolbar_bg)).show(ui, |ui| {
             let r = ui.max_rect();
@@ -101,7 +105,9 @@ pub fn show_separate(app: &mut SoundApp, ctx: &egui::Context) {
         if ui.ctx().viewport_id() == id && ui.input(|i| i.pointer.any_pressed()) {
             app.end_plugin_turn();
         }
+        app.drawing_separate_mix = true;
         show(app, ui);
+        app.drawing_separate_mix = false;
         // Read here, while egui is in this window: its focus is kept per window.
         app.text_focused_in_other_window = ui.ctx().input(|i| i.focused) && ui.ctx().text_edit_focused();
         // A dialog asked for here opens in the main window, and has the keyboard until it is answered.
@@ -222,7 +228,8 @@ pub(super) fn keep_in_view(entry: &egui::Response) {
 /// Whether a track has a strip in the Mix window: the Edit window's rule (unhidden, every folder above it open),
 /// less video tracks, which have no mixer.
 pub(crate) fn in_mix(s: &Session, t: &Track) -> bool {
-    t.kind != TrackKind::Video && s.track_shown(t)
+    // Picture tracks and basic folders have no audio path, so no strip.
+    !matches!(t.kind, TrackKind::Video | TrackKind::BasicFolder) && s.track_shown(t)
 }
 
 /// How much lighter a strip's body is at its top than at its foot: it is a gradient between the two.
@@ -1409,6 +1416,9 @@ fn toggle_rows(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, mut y: f32) -
     let mut row = ui.new_child(
         egui::UiBuilder::new().max_rect(Rect::from_min_size(pos2(x0, y), vec2(inner_w, 20.0))).layout(egui::Layout::left_to_right(egui::Align::Min)),
     );
+    if track.inactive {
+        row.disable();
+    }
     row.spacing_mut().item_spacing.x = 6.0;
     if track.kind.has_playlist() {
         let input_label = crate::localized_format!("Input monitoring for {}", track.name);
@@ -1432,6 +1442,9 @@ fn toggle_rows(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, mut y: f32) -
     let mut row = ui.new_child(
         egui::UiBuilder::new().max_rect(Rect::from_min_size(pos2(x0, y), vec2(inner_w, 20.0))).layout(egui::Layout::left_to_right(egui::Align::Min)),
     );
+    if track.inactive {
+        row.disable();
+    }
     row.spacing_mut().item_spacing.x = 6.0;
     if track.kind != TrackKind::Master {
         let solo_label = crate::localized_format!("Solo for {}", track.name);
@@ -1470,11 +1483,16 @@ fn fader_and_meter(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, y: f32) {
         meter_scale(ui.painter(), mr, mr.min.x - 1.0);
     }
     let strip_fmt = if track.kind == TrackKind::Master { app.engine.session().main_format() } else { track.format };
-    let all_chans = strip_fmt.channels().min(soundcraft_mix::MAX_CHANNELS);
+    let all_chans = strip_fmt.channels().min(crate::METER_BARS);
     let chans = if track.kind == TrackKind::Master { 2 } else { track.channels().min(2) };
     if all_chans > 2 {
-        // One bar per channel, labelled (L R C LFE …).
-        let labels: Vec<String> = (0..all_chans).map(|c| strip_fmt.channel_label(c)).collect();
+        // One bar per channel, labelled (L R C LFE …). The last of a wider strip is for the channels left too.
+        let mut labels: Vec<String> = (0..all_chans).map(|c| strip_fmt.channel_label(c)).collect();
+        if strip_fmt.channels() > all_chans
+            && let Some(last) = labels.last_mut()
+        {
+            last.push('+');
+        }
         let level = md.level.get(..all_chans).unwrap_or_default();
         let hold = md.hold.get(..all_chans).unwrap_or_default();
         multi_meter(ui, mr, level, hold, &labels, md.clip);
@@ -1498,15 +1516,20 @@ fn fader_and_meter(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, y: f32) {
 /// A fader that is actively writing keeps showing its manual position so Touch/Latch rides
 /// remain controllable.
 fn displayed_volume_db(track: &Track, position: i64, overrides_automation: bool) -> f32 {
+    displayed_db(track, &AutoParam::Volume, track.mixer.volume_db, position, overrides_automation)
+}
+
+/// [`displayed_volume_db`] for any level: `stored` is where its own control stands.
+fn displayed_db(track: &Track, param: &AutoParam, stored: f32, position: i64, overrides_automation: bool) -> f32 {
     if !overrides_automation
         && track.mixer.automation_mode.reads()
         && track.mixer.automation_mode != soundcraft_model::AutomationMode::Write
-        && let Some(lane) = track.lane(&AutoParam::Volume)
+        && let Some(lane) = track.lane(param)
         && !lane.points.is_empty()
     {
-        return lane.value_at(position, track.mixer.volume_db);
+        return lane.value_at(position, stored);
     }
-    track.mixer.volume_db
+    stored
 }
 
 /// Controls set by hand while stopped, each with the undo step that first did so: Undo of that step releases the control
@@ -1579,7 +1602,7 @@ fn fader_is_grabbed(app: &SoundApp, id: TrackId) -> bool {
 
 /// The tracks in `lead`'s mix group whose faders (or, with `send`, whose sends in that slot) are written along when its
 /// own is ridden.
-fn ridden_members(app: &SoundApp, lead: TrackId, send: Option<usize>) -> impl Iterator<Item = &Track> {
+pub(crate) fn ridden_members(app: &SoundApp, lead: TrackId, send: Option<usize>) -> impl Iterator<Item = &Track> {
     use soundcraft_model::AutomationMode as M;
     let s = app.engine.session();
     soundcraft_engine::cmd::group_members(s, lead, send)
@@ -1614,7 +1637,7 @@ fn fader_overrides_automation(grabbed: bool, mode: soundcraft_model::AutomationM
     grabbed || matches!(mode, soundcraft_model::AutomationMode::Latch | soundcraft_model::AutomationMode::TouchLatch) && latched
 }
 
-/// Both Mix displays follow playback while running and the edit insertion while stopped.
+/// Both Mix displays follow playback while running, and show the level where Play starts while stopped.
 pub(crate) fn mixer_display_volume_db(app: &SoundApp, track: &Track, id: TrackId) -> f32 {
     displayed_volume_db(
         track,
@@ -1715,7 +1738,7 @@ fn name_and_readout(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>) {
         TrackKind::Midi => "midi",
         TrackKind::Instrument => "inst",
         TrackKind::Vca => "vca",
-        TrackKind::Folder => "folder",
+        TrackKind::Folder | TrackKind::BasicFolder => "folder",
         TrackKind::Video => "video",
     };
     ui.painter().text(pos2(vr.center().x, vr.max.y + 9.0), Align2::CENTER_CENTER, crate::localization::text(kind), regular(9.5), t.text_dim);
@@ -1743,7 +1766,10 @@ fn name_and_readout(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>) {
     // Shortened word by word to fit the plate, beside the mark on a folder's strip.
     let font = bold(12.0);
     let shown = crate::name_fit::fit_to(ui.painter(), &track.name, &font, text_r.width() - 4.0);
-    ui.painter().with_clip_rect(text_r).text(text_r.center(), Align2::CENTER_CENTER, &shown, font, ink);
+    // An inactive track's name is dimmed and italic.
+    let name_ink = if track.inactive { ink.lerp_to_gamma(plate, 0.35) } else { ink };
+    let galley = crate::widgets::track_name_galley(ui.painter(), &shown, 12.0, name_ink, track.inactive);
+    ui.painter().with_clip_rect(text_r).galley(Align2::CENTER_CENTER.anchor_size(text_r.center(), galley.size()).min, galley, name_ink);
     let mut nresp = ui.interact(nr, ui.scope_id().with(("strip_name", id.0)), Sense::click());
     // The name plate is the strip's own node: its name is the track's, its description the folder it sits in and,
     // on a folder's strip, whether it is open.

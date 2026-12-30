@@ -5,6 +5,7 @@ use super::{
     Arc, AudioBuffer, ChannelFormat, Clip, Engine, EngineError, FileFormat, OsStr, Path, PathBuf, Result, Samples, Session, Source, SourceAudio,
     SourceId, TrackId, TrackKind, Value, file_found, file_key, json, read_file, stored_path,
 };
+use crate::SrcQuality;
 use std::collections::HashSet;
 
 /// Largest import we accept (samples per channel × channels), ~4 GiB of f32.
@@ -111,10 +112,25 @@ impl RateError {
     }
 }
 
-/// `buf` converted to `rate`, unless it would then hold more than `limit` samples, be longer than
-/// the in-memory conversion gives ([`resample_cap`]: it would be cut short), or grow more than
-/// [`MAX_RATE_EXPANSION`]-fold: a file with a tiny sample rate grows by orders of magnitude.
-pub(crate) fn at_rate(mut buf: AudioBuffer, rate: u32, limit: usize) -> std::result::Result<AudioBuffer, RateError> {
+/// `buf` converted to `rate` at `quality`, unless it would then hold more than `limit` samples, be
+/// longer than the in-memory conversion gives ([`resample_cap`]: it would be cut short), or grow
+/// more than [`MAX_RATE_EXPANSION`]-fold: a file with a tiny sample rate grows by orders of magnitude.
+pub(crate) fn at_rate(buf: AudioBuffer, rate: u32, quality: SrcQuality, limit: usize) -> std::result::Result<AudioBuffer, RateError> {
+    converted(buf, rate, limit, |ch, from, to| soundcraft_dsp::offline::resample_with(ch, from, to, quality))
+}
+
+/// [`at_rate`] for an impulse response, whose direct sound keeps its level when the response opens with it
+/// ([`soundcraft_dsp::offline::resample_response`]).
+pub(crate) fn response_at_rate(buf: AudioBuffer, rate: u32, limit: usize) -> std::result::Result<AudioBuffer, RateError> {
+    converted(buf, rate, limit, soundcraft_dsp::offline::resample_response)
+}
+
+fn converted(
+    mut buf: AudioBuffer,
+    rate: u32,
+    limit: usize,
+    convert: impl FnOnce(&[Vec<f32>], u32, u32) -> Vec<Vec<f32>>,
+) -> std::result::Result<AudioBuffer, RateError> {
     let from = buf.sample_rate.max(1);
     // widened integers: dividing first would truncate 128.86-fold down to 128
     if u64::from(rate) > u64::from(from) * u64::from(MAX_RATE_EXPANSION) {
@@ -124,7 +140,7 @@ pub(crate) fn at_rate(mut buf: AudioBuffer, rate: u32, limit: usize) -> std::res
         return Err(RateError::TooLarge);
     }
     if from != rate {
-        buf.channels = soundcraft_dsp::offline::resample(&buf.channels, from, rate);
+        buf.channels = convert(&buf.channels, from, rate);
         buf.sample_rate = rate;
     }
     Ok(buf)
@@ -151,7 +167,9 @@ fn unique_audio_rel(s: &Session, stem: &str) -> String {
     }
 }
 
-/// Register decoded audio as a new source. Resamples to the session rate if needed.
+/// Register decoded audio as a new source. Resamples to the session rate if needed, at
+/// [`SrcQuality::Better`]: the commands that add audio this way (render, split, AudioSuite, the
+/// demo) already pass it at the session rate, and imports convert at the engine's quality first.
 pub fn add_source(s: &mut Session, name: &str, mut buf: AudioBuffer, path: Option<&str>, format: FileFormat) -> SourceId {
     let sr = s.sample_rate.hz();
     if buf.sample_rate != sr && buf.sample_rate > 0 {
@@ -310,7 +328,15 @@ fn store_rendered(folder: &LargeImport, name: &str, buf: &AudioBuffer, taken: &d
     crate::file_access::check_read(&dir).map_err(EngineError::Io)?;
     // Declared before the writer, which closes the file first.
     let mut unfinished = Unfinished(None);
-    let mut sink = WavSink::create(&LargeImport { dir, ..folder.clone() }, name, buf.sample_rate, buf.sample_rate, buf.channels.len(), taken)?;
+    let mut sink = WavSink::create(
+        &LargeImport { dir, ..folder.clone() },
+        name,
+        buf.sample_rate,
+        buf.sample_rate,
+        SrcQuality::Better,
+        buf.channels.len(),
+        taken,
+    )?;
     let path = sink.path.clone();
     unfinished.0 = Some(path.clone());
     let stored = sink
@@ -526,12 +552,13 @@ impl LargeImport {
     }
 }
 
-/// Reads and decodes the audio file at `path` for a session at `rate`. Thread-safe and slow (the
-/// whole file is read, decoded, resampled and given peaks): run it off the UI thread. A long file
-/// that can be played from disk is not held in memory ([`decode_in_place`]); any other too long to
-/// hold is refused, and [`decode_import_into`] converts one instead.
-pub fn decode_import(path: &str, rate: u32) -> Result<DecodedImport> {
-    decode_import_into(path, rate, None)
+/// Reads and decodes the audio file at `path` for a session at `rate`, converting a file at another
+/// rate at `quality` (the caller takes [`Engine::src_quality`] when it starts the job). Thread-safe
+/// and slow (the whole file is read, decoded, resampled and given peaks): run it off the UI thread.
+/// A long file that can be played from disk is not held in memory ([`decode_in_place`]); any other
+/// too long to hold is refused, and [`decode_import_into`] converts one instead.
+pub fn decode_import(path: &str, rate: u32, quality: SrcQuality) -> Result<DecodedImport> {
+    decode_import_into(path, rate, quality, None)
 }
 
 /// [`decode_import`], except that a file whose audio would not fit in memory at `rate` is decoded
@@ -544,11 +571,11 @@ pub fn decode_import(path: &str, rate: u32) -> Result<DecodedImport> {
 /// on a card about to be ejected). A session never saved gets a copy there only of a file too long
 /// for memory. It plays any other from the original until the first save copies it
 /// ([`decode_in_place`]), as a session does when the folder can't be written.
-pub fn decode_import_into(path: &str, rate: u32, large: Option<&LargeImport>) -> Result<DecodedImport> {
+pub fn decode_import_into(path: &str, rate: u32, quality: SrcQuality, large: Option<&LargeImport>) -> Result<DecodedImport> {
     let name = Path::new(path).file_name().and_then(OsStr::to_str).unwrap_or("Audio");
     let key = file_key(Path::new(path));
     let streamed = |hold: bool, large: &LargeImport| -> Result<DecodedImport> {
-        let (info, audio, file) = decode_streaming(Path::new(path), name, rate, large, hold)?;
+        let (info, audio, file) = decode_streaming(Path::new(path), name, rate, quality, large, hold)?;
         Ok(DecodedImport {
             key: key.clone(),
             rate,
@@ -575,7 +602,7 @@ pub fn decode_import_into(path: &str, rate: u32, large: Option<&LargeImport>) ->
         }
         // (a file that can't be read this way is decoded below, which says what is wrong with it)
         let cancelled = || large.is_some_and(|l| l.cancel.load(std::sync::atomic::Ordering::Relaxed));
-        match decode_in_place(path, rate, warning, &cancelled) {
+        match decode_in_place(path, rate, quality, warning, &cancelled) {
             Ok(d) => return Ok(d),
             Err(_) if cancelled() => return Err(EngineError::Io(format!("{name}: {CANCELLED}"))),
             Err(_) => {}
@@ -591,18 +618,21 @@ pub fn decode_import_into(path: &str, rate: u32, large: Option<&LargeImport>) ->
     #[cfg(test)]
     WHOLE_READS.with(|n| n.set(n.get() + 1));
     let bytes = read_file(path)?;
-    match (decode_in_memory(name, &bytes, rate), large) {
-        (Ok((info, audio)), _) => Ok(DecodedImport {
-            key,
-            rate,
-            metadata: metadata(&info, rate),
-            audio,
-            link: None,
-            #[cfg(any(unix, windows))]
-            copy: None,
-            converted: None,
-            in_place: None,
-        }),
+    match (decode_in_memory(name, &bytes, rate, quality), large) {
+        (Ok((info, audio)), _) => {
+            super::in_memory::note(&audio, &info, rate);
+            Ok(DecodedImport {
+                key,
+                rate,
+                metadata: metadata(&info, rate),
+                audio,
+                link: None,
+                #[cfg(any(unix, windows))]
+                copy: None,
+                converted: None,
+                in_place: None,
+            })
+        }
         // It turned out longer than its header said: convert it after all.
         (Err(Decoded::TooLarge(_)), Some(large)) => {
             drop(bytes);
@@ -638,10 +668,10 @@ pub fn frames_on_disk(_: &Path, _: u32) -> Option<usize> {
 /// before that save fails to play or save, and never puts other audio in the session. Refused for
 /// a file the session couldn't open again from the path it stores, and once `stop` says to give up.
 #[cfg(any(unix, windows))]
-fn decode_in_place(path: &str, rate: u32, warning: Option<String>, stop: &dyn Fn() -> bool) -> Result<DecodedImport> {
+fn decode_in_place(path: &str, rate: u32, quality: SrcQuality, warning: Option<String>, stop: &dyn Fn() -> bool) -> Result<DecodedImport> {
     let file = Path::new(path);
     Link::storable(&std::path::absolute(file).map_err(|e| EngineError::Io(format!("{path}: {e}")))?)?;
-    let loaded = super::managed::load_until(file, rate, stop)?;
+    let loaded = super::managed::load_until(file, rate, quality, stop)?;
     Ok(DecodedImport {
         key: file_key(file),
         rate,
@@ -655,7 +685,7 @@ fn decode_in_place(path: &str, rate: u32, warning: Option<String>, stop: &dyn Fn
 }
 
 #[cfg(not(any(unix, windows)))]
-fn decode_in_place(path: &str, _: u32, _: Option<String>, _: &dyn Fn() -> bool) -> Result<DecodedImport> {
+fn decode_in_place(path: &str, _: u32, _: SrcQuality, _: Option<String>, _: &dyn Fn() -> bool) -> Result<DecodedImport> {
     Err(EngineError::Io(format!("{path}: not played from disk here")))
 }
 
@@ -677,7 +707,7 @@ impl From<Decoded> for EngineError {
 /// [`decode_import`], with the audio written to one of the Media Folders as a recording with an
 /// identity of its own, for the session to play from there. The file at `path` is only read.
 #[cfg(any(unix, windows))]
-pub fn decode_into(path: &str, rate: u32, folders: &super::managed::Settings, folder: &Path) -> Result<DecodedImport> {
+pub fn decode_into(path: &str, rate: u32, quality: SrcQuality, folders: &super::managed::Settings, folder: &Path) -> Result<DecodedImport> {
     folders.check_destination(folder)?;
     let file = Path::new(path);
     let name = file.file_name().and_then(OsStr::to_str).unwrap_or("Audio");
@@ -688,7 +718,7 @@ pub fn decode_into(path: &str, rate: u32, folders: &super::managed::Settings, fo
         return Err(too_long());
     }
     let bytes = read_file(path)?;
-    let (info, audio) = decode_in_memory(name, &bytes, rate).map_err(|d| match d {
+    let (info, audio) = decode_in_memory(name, &bytes, rate, quality).map_err(|d| match d {
         Decoded::TooLarge(_) => too_long(),
         Decoded::Failed(e) => e,
     })?;
@@ -714,7 +744,7 @@ pub fn decode_into(path: &str, rate: u32, folders: &super::managed::Settings, fo
 /// [`decode_import`], for a file the session is to play from where it is. One in a Media Folder
 /// with an identity is found again by it.
 #[cfg(any(unix, windows))]
-pub fn decode_link(path: &str, rate: u32, folders: &super::managed::Settings) -> Result<DecodedImport> {
+pub fn decode_link(path: &str, rate: u32, quality: SrcQuality, folders: &super::managed::Settings) -> Result<DecodedImport> {
     let full = std::path::absolute(path).map_err(|err| EngineError::Io(format!("{path}: {err}")))?;
     let stored = full.to_str().ok_or_else(|| EngineError::Io(format!("{path}: its name isn't valid Unicode")))?.to_owned();
     crate::file_access::check_read(&full).map_err(EngineError::Io)?;
@@ -722,7 +752,7 @@ pub fn decode_link(path: &str, rate: u32, folders: &super::managed::Settings) ->
         return Err(EngineError::Io(format!("{path}: the session cannot preserve this linked path")));
     }
     let identity = super::managed::identify(&full, folders);
-    let loaded = super::managed::load(&full, identity.as_ref(), None, super::managed::Want::streamed(rate))?;
+    let loaded = super::managed::load(&full, identity.as_ref(), None, super::managed::Want::streamed(rate, quality))?;
     Ok(DecodedImport {
         key: file_key(&full),
         rate,
@@ -787,18 +817,18 @@ pub(crate) fn soundtrack_name(path: &str) -> String {
     format!("{stem} audio.{}", if ext == "mov" { "mp4" } else { ext.as_str() })
 }
 
-/// Reads the movie at `path` and prepares it for a session at `rate`. The picture is only described and the soundtrack
-/// is read a block at a time, so a movie of any size is never held in memory whole. A soundtrack too long to hold in
-/// memory is converted to a file in `large`'s folder, as [`decode_import_into`] converts an audio file, and refused
-/// without one. Thread-safe and slow (the soundtrack is decoded): run it off the UI thread. Fails only when the file
-/// cannot be read or the conversion is cancelled.
-pub fn prepare_movie(path: &str, rate: u32, large: Option<&LargeImport>) -> Result<PreparedMovie> {
+/// Reads the movie at `path` and prepares it for a session at `rate` (converting its soundtrack at `quality`).
+/// The picture is only described and the soundtrack is read a block at a time, so a movie of any size is never held
+/// in memory whole. A soundtrack too long to hold in memory is converted to a file in `large`'s folder, as
+/// [`decode_import_into`] converts an audio file, and refused without one. Thread-safe and slow (the soundtrack is
+/// decoded): run it off the UI thread. Fails only when the file cannot be read or the conversion is cancelled.
+pub fn prepare_movie(path: &str, rate: u32, quality: SrcQuality, large: Option<&LargeImport>) -> Result<PreparedMovie> {
     // The file's name and stamp are taken before the read, name first: a file that changes while it is read has
     // another stamp when it is placed, and a link pointed at another file meanwhile names another file by then, so
     // what was read is never offered under the name of a file it is not of.
     let key = super::file_key(Path::new(path));
     let stamp = super::movie_stamp(Path::new(path));
-    let (picture, audio) = read_movie(path, rate, large)?;
+    let (picture, audio) = read_movie(path, rate, quality, large)?;
     Ok(PreparedMovie { picture: picture.map(|m| m.info().clone()).map_err(|e| e.to_string()), audio, key, rate, stamp })
 }
 
@@ -806,7 +836,7 @@ pub fn prepare_movie(path: &str, rate: u32, large: Option<&LargeImport>) -> Resu
 type MovieParts = (soundcraft_video::Result<soundcraft_video::Movie>, Result<DecodedImport>);
 
 #[cfg(not(target_arch = "wasm32"))]
-fn read_movie(path: &str, rate: u32, large: Option<&LargeImport>) -> Result<MovieParts> {
+fn read_movie(path: &str, rate: u32, quality: SrcQuality, large: Option<&LargeImport>) -> Result<MovieParts> {
     // One handle for both, so the sound is never of another file than the picture.
     let file = Arc::new(super::open_read(Path::new(path))?);
     let picture = soundcraft_video::Movie::open_source(Arc::clone(&file) as soundcraft_video::SharedSource);
@@ -815,7 +845,7 @@ fn read_movie(path: &str, rate: u32, large: Option<&LargeImport>) -> Result<Movi
     let decoded = if picture.as_ref().is_ok_and(|m| !m.info().has_audio) {
         Err(EngineError::Io(format!("{name}: no audio")))
     } else {
-        decode_blocks(file, &name, rate, large, true)
+        decode_blocks(file, &name, rate, quality, large, true)
     };
     let audio = decoded.map(|(info, audio, converted)| DecodedImport {
         key: file_key(Path::new(path)),
@@ -837,9 +867,9 @@ fn read_movie(path: &str, rate: u32, large: Option<&LargeImport>) -> Result<Movi
 
 /// The browser has no file to read in place or to convert to: the movie is read whole.
 #[cfg(target_arch = "wasm32")]
-fn read_movie(path: &str, rate: u32, _: Option<&LargeImport>) -> Result<MovieParts> {
+fn read_movie(path: &str, rate: u32, quality: SrcQuality, _: Option<&LargeImport>) -> Result<MovieParts> {
     let bytes: Arc<[u8]> = read_file(path)?.into();
-    let audio = decode_import_bytes(&soundtrack_name(path), &bytes, rate).map(|(info, audio)| DecodedImport {
+    let audio = decode_import_bytes(&soundtrack_name(path), &bytes, rate, quality).map(|(info, audio)| DecodedImport {
         key: file_key(Path::new(path)),
         rate,
         metadata: metadata(&info, rate),
@@ -851,11 +881,18 @@ fn read_movie(path: &str, rate: u32, _: Option<&LargeImport>) -> Result<MoviePar
     Ok((soundcraft_video::Movie::open(bytes), audio))
 }
 
-fn decode_import_bytes(name: &str, bytes: &[u8], rate: u32) -> Result<(craft_audio::AudioInfo, Arc<SourceAudio>)> {
-    decode_in_memory(name, bytes, rate).map_err(EngineError::from)
+fn decode_import_bytes(name: &str, bytes: &[u8], rate: u32, quality: SrcQuality) -> Result<(craft_audio::AudioInfo, Arc<SourceAudio>)> {
+    let (info, audio) = decode_in_memory(name, bytes, rate, quality)?;
+    super::in_memory::note(&audio, &info, rate);
+    Ok((info, audio))
 }
 
-fn decode_in_memory(name: &str, bytes: &[u8], rate: u32) -> std::result::Result<(craft_audio::AudioInfo, Arc<SourceAudio>), Decoded> {
+fn decode_in_memory(
+    name: &str,
+    bytes: &[u8],
+    rate: u32,
+    quality: SrcQuality,
+) -> std::result::Result<(craft_audio::AudioInfo, Arc<SourceAudio>), Decoded> {
     let ext = Path::new(name).extension().and_then(OsStr::to_str).map(str::to_ascii_lowercase);
     let limit = import_limit();
     let opts = craft_audio::DecodeOptions::default().with_max_samples(limit as u64);
@@ -863,7 +900,7 @@ fn decode_in_memory(name: &str, bytes: &[u8], rate: u32) -> std::result::Result<
         craft_audio::AudioError::TooLarge(_) => Decoded::TooLarge(format!("{name}: {err}")),
         _ => Decoded::Failed(EngineError::Io(format!("{name}: {err}"))),
     })?;
-    let buf = at_rate(buf, rate, limit).map_err(|e| {
+    let buf = at_rate(buf, rate, quality, limit).map_err(|e| {
         let why = format!("{name}: {}", e.message(TOO_LARGE));
         if e == RateError::TooLarge { Decoded::TooLarge(why) } else { Decoded::Failed(EngineError::Io(why)) }
     })?;
@@ -889,7 +926,14 @@ fn length_at(_: &Path, _: u32) -> Length {
 }
 
 #[cfg(target_arch = "wasm32")]
-fn decode_streaming(_: &Path, name: &str, _: u32, _: &LargeImport, _: bool) -> Result<(craft_audio::AudioInfo, Arc<SourceAudio>, Option<PathBuf>)> {
+fn decode_streaming(
+    _: &Path,
+    name: &str,
+    _: u32,
+    _: SrcQuality,
+    _: &LargeImport,
+    _: bool,
+) -> Result<(craft_audio::AudioInfo, Arc<SourceAudio>, Option<PathBuf>)> {
     Err(EngineError::Io(format!("{name}: file is too large to import in the browser")))
 }
 
@@ -957,8 +1001,16 @@ struct WavSink {
 
 #[cfg(not(target_arch = "wasm32"))]
 impl WavSink {
-    /// Creates the file for audio of `channels` at `from` Hz, converted to `rate` ([`new_wav`]).
-    fn create(large: &LargeImport, name: &str, from: u32, rate: u32, channels: usize, taken: &dyn Fn(&str) -> bool) -> Result<WavSink> {
+    /// Creates the file for audio of `channels` at `from` Hz, converted to `rate` at `quality` ([`new_wav`]).
+    fn create(
+        large: &LargeImport,
+        name: &str,
+        from: u32,
+        rate: u32,
+        quality: SrcQuality,
+        channels: usize,
+        taken: &dyn Fn(&str) -> bool,
+    ) -> Result<WavSink> {
         if u64::from(rate) > u64::from(from) * u64::from(MAX_RATE_EXPANSION) {
             return Err(EngineError::Io(format!("{name}: {}", RateError::Ratio { from, to: rate }.message(""))));
         }
@@ -974,7 +1026,7 @@ impl WavSink {
         // file clamps decoded audio that goes over full scale, which a short import keeps.
         let opts = craft_audio::EncodeOptions::new(craft_audio::EncodeFormat::Wav).with_bit_depth(craft_audio::BitDepth::Float32).with_dither(false);
         match craft_audio::FileEncoder::new(std::io::BufWriter::new(f), &opts, rate, width) {
-            Ok(enc) => Ok(WavSink { path, enc, rs: soundcraft_dsp::offline::StreamResampler::new(channels, from, rate) }),
+            Ok(enc) => Ok(WavSink { path, enc, rs: soundcraft_dsp::offline::StreamResampler::with_quality(channels, from, rate, quality) }),
             Err(e) => {
                 super::remove_written(&path);
                 Err(EngineError::Io(format!("{name}: {e}")))
@@ -1029,16 +1081,17 @@ fn decode_streaming(
     path: &Path,
     name: &str,
     rate: u32,
+    quality: SrcQuality,
     large: &LargeImport,
     hold: bool,
 ) -> Result<(craft_audio::AudioInfo, Arc<SourceAudio>, Option<PathBuf>)> {
-    decode_blocks(Arc::new(super::open_read(path)?), name, rate, Some(large), hold)
+    decode_blocks(Arc::new(super::open_read(path)?), name, rate, quality, Some(large), hold)
 }
 
-/// Decodes `file`, an audio file called `name`, a block at a time for a session at `rate`. While `hold` allows and
-/// the audio stays within [`import_limit`] it is kept in memory, and the result is what an
-/// in-memory decode gives; past that (or from the first block when `hold` is false) everything is
-/// converted to `rate` and written to a WAV file in `large.dir`, never holding more than a few
+/// Decodes `file`, an audio file called `name`, a block at a time for a session at `rate` (at `quality`).
+/// While `hold` allows and the audio stays within [`import_limit`] it is kept in memory, and the result is
+/// what an in-memory decode gives; past that (or from the first block when `hold` is false) everything is
+/// converted to `rate` at `quality` and written to a WAV file in `large.dir`, never holding more than a few
 /// blocks, and the audio plays from that file (its path is returned). Without `large` such audio is
 /// refused. A failure, a cancel or a file that ends before its length removes the part written.
 #[cfg(not(target_arch = "wasm32"))]
@@ -1046,6 +1099,7 @@ fn decode_blocks(
     file: Arc<super::OpenFile>,
     name: &str,
     rate: u32,
+    quality: SrcQuality,
     large: Option<&LargeImport>,
     hold: bool,
 ) -> Result<(craft_audio::AudioInfo, Arc<SourceAudio>, Option<PathBuf>)> {
@@ -1100,7 +1154,7 @@ fn decode_blocks(
                 }
                 // Too long to hold: write what is held so far, and the rest after it.
                 let large = large.ok_or_else(too_large)?;
-                let mut s = WavSink::create(large, name, from, rate, width, &|_| false)?;
+                let mut s = WavSink::create(large, name, from, rate, quality, width, &|_| false)?;
                 let so_far = std::mem::take(&mut held);
                 let r = s.push_chunked(&so_far, &large.cancel);
                 drop(so_far);
@@ -1125,11 +1179,13 @@ fn decode_blocks(
         }
         info.channels = u16::try_from(held.len()).unwrap_or(u16::MAX);
         info.frames = held.iter().map(Vec::len).min().unwrap_or(0) as u64;
-        let buf = at_rate(AudioBuffer { sample_rate: from, channels: held }, rate, import_limit()).map_err(|e| io(e.message(TOO_LARGE)))?;
+        let buf = at_rate(AudioBuffer { sample_rate: from, channels: held }, rate, quality, import_limit()).map_err(|e| io(e.message(TOO_LARGE)))?;
         if buf.frames() == 0 {
             return Err(io("no audio".into()));
         }
-        return Ok((info, Arc::new(SourceAudio::new(buf)), None));
+        let audio = Arc::new(SourceAudio::new(buf));
+        super::in_memory::note(&audio, &info, rate);
+        return Ok((info, audio, None));
     };
     let out = s.path.clone();
     // A cancel is checked up to the end: while the last of the file is written, and through the
@@ -1157,7 +1213,7 @@ fn decode_blocks(
 
 /// Decode and place an audio file. With no target track, a new track of matching width is made.
 pub fn import_audio_bytes(e: &mut Engine, name: &str, bytes: &[u8], path: Option<&str>, target: Option<TrackId>, at: Samples) -> Result<Value> {
-    let (info, audio) = decode_import_bytes(name, bytes, e.session().sample_rate.hz())?;
+    let (info, audio) = decode_import_bytes(name, bytes, e.session().sample_rate.hz(), e.src_quality())?;
     let metadata = metadata(&info, e.session().sample_rate.hz());
     place_import(e, name, metadata, audio, path, target, at)
 }
@@ -1226,7 +1282,7 @@ pub(crate) fn place_decoded(
 
 /// The format of a new audio track made for a file with `channels` channels. Up to 16 it has as many as the file,
 /// so all of them play. Where several formats have that many, it is the one with the widest bed below its heights:
-/// a file that names its speakers gets their own ([`file_track_format`]). Past 16 no track plays them all.
+/// a file that names its speakers gets their own ([`file_track_format`]). Past 16 only Ambisonics has as many.
 pub(crate) fn new_track_format(channels: usize) -> ChannelFormat {
     match channels {
         9 => ChannelFormat::Atmos702,
@@ -1237,6 +1293,10 @@ pub(crate) fn new_track_format(channels: usize) -> ChannelFormat {
         14 => ChannelFormat::Atmos914,
         15 => ChannelFormat::Atmos906,
         16 => ChannelFormat::Atmos916,
+        25 => ChannelFormat::Ambisonics(4),
+        36 => ChannelFormat::Ambisonics(5),
+        49 => ChannelFormat::Ambisonics(6),
+        64 => ChannelFormat::Ambisonics(7),
         _ => ChannelFormat::for_channels(channels),
     }
 }
@@ -1370,8 +1430,8 @@ mod rate_tests {
     #[test]
     fn a_tiny_sample_rate_is_refused_before_it_is_converted() {
         let buf = |rate| AudioBuffer { sample_rate: rate, channels: vec![vec![0.5; 100]; 2] };
-        assert!(at_rate(buf(1), 48_000, 1_000_000).is_err());
-        let ok = at_rate(buf(8_000), 48_000, 1_000_000).unwrap();
+        assert!(at_rate(buf(1), 48_000, SrcQuality::Better, 1_000_000).is_err());
+        let ok = at_rate(buf(8_000), 48_000, SrcQuality::Better, 1_000_000).unwrap();
         assert_eq!((ok.sample_rate, ok.frames()), (48_000, 600));
     }
 
@@ -1379,13 +1439,13 @@ mod rate_tests {
     fn an_extreme_rate_expansion_is_refused_whatever_the_sample_budget() {
         let buf = |rate| AudioBuffer { sample_rate: rate, channels: vec![vec![0.5; 100]; 2] };
         // 100 frames at 300 Hz would fit the budget as 128 000 samples, but grow 640-fold.
-        assert_eq!(at_rate(buf(300), 192_000, usize::MAX).unwrap_err(), RateError::Ratio { from: 300, to: 192_000 });
-        assert!(at_rate(buf(1_500), 192_000, usize::MAX).is_ok(), "128-fold is the supported extreme");
-        assert!(at_rate(buf(8_000), 768_000, usize::MAX).is_ok(), "the slowest file at the fastest session");
+        assert_eq!(at_rate(buf(300), 192_000, SrcQuality::Better, usize::MAX).unwrap_err(), RateError::Ratio { from: 300, to: 192_000 });
+        assert!(at_rate(buf(1_500), 192_000, SrcQuality::Better, usize::MAX).is_ok(), "128-fold is the supported extreme");
+        assert!(at_rate(buf(8_000), 768_000, SrcQuality::Better, usize::MAX).is_ok(), "the slowest file at the fastest session");
         // 128.86-fold: integer division would truncate it to 128 and let it through
-        assert_eq!(at_rate(buf(1_490), 192_000, usize::MAX).unwrap_err(), RateError::Ratio { from: 1_490, to: 192_000 });
+        assert_eq!(at_rate(buf(1_490), 192_000, SrcQuality::Better, usize::MAX).unwrap_err(), RateError::Ratio { from: 1_490, to: 192_000 });
         // a short file that is only over the sample budget is a size refusal, not a rate one
-        assert_eq!(at_rate(buf(48_000), 48_000, 10).unwrap_err(), RateError::TooLarge);
+        assert_eq!(at_rate(buf(48_000), 48_000, SrcQuality::Better, 10).unwrap_err(), RateError::TooLarge);
         assert!(RateError::Ratio { from: 300, to: 192_000 }.message("big").contains("300 Hz"));
     }
 }
@@ -1399,7 +1459,7 @@ mod tests {
     fn a_cancel_stops_a_spill_between_chunks() {
         let dir = std::env::temp_dir().join(format!("sc-spill-cancel-{}", std::process::id()));
         let large = LargeImport { dir: dir.join("Audio Files"), owner_only: false, cancel: Arc::default(), named: Default::default() };
-        let mut sink = WavSink::create(&large, "held.flac", 48_000, 48_000, 1, &|_| false).unwrap();
+        let mut sink = WavSink::create(&large, "held.flac", 48_000, 48_000, SrcQuality::Better, 1, &|_| false).unwrap();
         let held = vec![vec![0.0f32; 10_000]];
         assert!(sink.push_chunked(&held, &large.cancel).is_ok());
         large.cancel.store(true, std::sync::atomic::Ordering::Relaxed);

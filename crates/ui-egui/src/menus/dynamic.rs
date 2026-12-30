@@ -99,6 +99,8 @@ pub fn submenus(app: &mut SoundApp) -> [Contents; 2] {
 /// no longer has selected, or to a MIDI track that has since been left with its instrument only in an insert, and
 /// the status line says so.
 pub fn run(app: &mut SoundApp, action: &Action) {
+    // As in [`super::invoke_menu`].
+    let _no_wait = soundcraft_mix::TryWaiting::set(false);
     if app.ui.show_preferences {
         return;
     }
@@ -139,8 +141,8 @@ pub fn run(app: &mut SoundApp, action: &Action) {
 /// Which plugin scans the native menu bar started and that have not finished yet.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct MenuScans {
-    clap: bool,
-    vst3: bool,
+    pub(crate) clap: bool,
+    pub(crate) vst3: bool,
 }
 
 /// Once per frame: forgets a scan once it stops running (its list cached, or none if it failed,

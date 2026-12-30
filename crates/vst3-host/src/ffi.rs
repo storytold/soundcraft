@@ -69,7 +69,7 @@ const MAX_BUSES: i32 = 64;
 /// Most channels per audio bus.
 const MAX_BUS_CHANNELS: u32 = 64;
 /// Capacity of the per-block event lists (preallocated: `process` never allocates).
-pub(crate) const EVENT_CAP: usize = 1024;
+pub(crate) const EVENT_CAP: usize = 4096;
 /// Most parameter queues per block (preallocated; the host's side is sized to the plugin, see
 /// `Instance::size_param_queues`). Matches [`MAX_PARAMS`] so `requeue_all_values`
 /// (used by `prepare` and `reactivate`) can never drop an exposed parameter.
@@ -192,8 +192,23 @@ pub(crate) mod window;
 /// close button only hides it (`WM_DELETE_WINDOW`); the editor link notices in `idle`, detaches
 /// the view, then destroys the window. Our connection's events are read whenever a window's
 /// visibility is asked, which the UI does every frame while an editor is open.
-#[cfg(all(unix, not(target_os = "macos")))]
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "linux"))))]
 #[path = "ffi/window/x11.rs"]
+mod window;
+
+#[cfg(target_os = "linux")]
+#[path = "ffi/window/x11.rs"]
+mod x11;
+
+/// The Wayland host window (Linux, VST3 3.8): an xdg toplevel on our own connection to the
+/// compositor, under whose surface the plugin view puts its editor as a subsurface.
+#[cfg(target_os = "linux")]
+#[path = "ffi/window/wayland.rs"]
+mod wayland;
+
+/// Linux: a Wayland window for views that support one while a compositor runs, else X11.
+#[cfg(target_os = "linux")]
+#[path = "ffi/window/linux.rs"]
 mod window;
 
 /// Other platforms: no editor windows yet (opening reports "unsupported").
@@ -203,6 +218,25 @@ mod window;
 
 /// Whether this is the thread the controller's text calls are allowed on (see [`window`]).
 pub(crate) use window::on_main_thread;
+
+/// Ends this process at once. Not with `exit`: that would run the exit code of the plugin, which may hang.
+pub(crate) fn end_now() -> ! {
+    // `abort` counts as a crash on Windows, which then writes a report, and holds the process for as long as that takes.
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
+        // SAFETY: no pointers are passed, and the pseudo handle of this process is always valid and is not closed.
+        unsafe { TerminateProcess(GetCurrentProcess(), 1) };
+    }
+    // So does it on macOS. `_exit` runs no exit code either.
+    #[cfg(unix)]
+    // SAFETY: ends the process without returning, and takes no pointers.
+    unsafe {
+        libc::_exit(1)
+    }
+    #[cfg(not(unix))]
+    std::process::abort()
+}
 
 #[cfg(test)]
 mod tests {
@@ -407,7 +441,7 @@ mod tests {
             assert_ne!(q.getPoint(0, std::ptr::null_mut(), &mut v), sb::kResultOk);
         }
         let el = EventList::new(1);
-        let mut e = NoteEvent::On { time: 5, key: 60, velocity: 1.0 }.to_raw(2);
+        let mut e = NoteEvent::On { channel: 9, time: 5, key: 60, velocity: 1.0 }.to_raw(2);
         // SAFETY: as above.
         unsafe {
             assert_eq!(el.addEvent(&mut e), sb::kResultOk);
@@ -417,6 +451,7 @@ mod tests {
             assert_eq!(el.getEvent(0, &mut out), sb::kResultOk);
             assert_eq!(out.sampleOffset, 3);
             assert_eq!(out.__field0.noteOn.pitch, 60);
+            assert_eq!(out.__field0.noteOn.channel, 9);
             assert_ne!(el.getEvent(1, &mut out), sb::kResultOk);
         }
         let s = MemoryStream { inner: Mutex::new((Vec::new(), 0)) };

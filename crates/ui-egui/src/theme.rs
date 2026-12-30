@@ -256,9 +256,40 @@ pub struct Tokens {
     pub fret_note_text: Color32,
     pub fret_cursor: Color32,
     pub fret_cursor_text: Color32,
+    /// The MIDI Editor's piano roll.
+    pub midi: MidiRollTokens,
     /// EQ 7-Band's bands, low to high: a band's circle and area on the graph and its knobs are one colour. `text_on`
     /// gives the text on them.
     pub eq_bands: [Color32; 7],
+}
+
+/// Colours of the MIDI Editor's piano roll.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MidiRollTokens {
+    /// Rows of white and black keys when no scale is highlighted.
+    pub row_white: Color32,
+    pub row_black: Color32,
+    /// Rows of pitches in the highlighted scale, and outside it: neutral greys, so any track colour
+    /// reads on them, a mild difference that is not the only signal.
+    pub row_in_scale: Color32,
+    pub row_out_scale: Color32,
+    /// The strip marking each in-scale row and the line under the root's rows (at least 3:1
+    /// against the rows they are drawn on).
+    pub scale_mark: Color32,
+    pub key_white: Color32,
+    pub key_black: Color32,
+    /// Note names on white and black keys.
+    pub key_label: Color32,
+    pub key_label_on_black: Color32,
+    /// The line under each C, and the grid's beat and bar lines.
+    pub octave_line: Color32,
+    pub grid_line: Color32,
+    pub bar_line: Color32,
+    /// The velocity lane's background.
+    pub lane_bg: Color32,
+    /// Selected notes and velocity stems, and every note's outline.
+    pub note_selected: Color32,
+    pub note_outline: Color32,
 }
 
 /// The colours of CleanQ's editor. Its graph and cards keep a look of their own, so they have their
@@ -536,6 +567,23 @@ impl Tokens {
         fret_note_text: Color32::from_rgb(255, 255, 255),
         fret_cursor: Color32::from_rgb(236, 186, 40),
         fret_cursor_text: Color32::from_rgb(20, 20, 20),
+        midi: MidiRollTokens {
+            row_white: Color32::from_rgb(40, 40, 42),
+            row_black: Color32::from_rgb(30, 30, 32),
+            row_in_scale: Color32::from_rgb(44, 44, 48),
+            row_out_scale: Color32::from_rgb(27, 27, 30),
+            scale_mark: Color32::from_rgb(150, 150, 158),
+            key_white: Color32::from_rgb(225, 225, 225),
+            key_black: Color32::from_rgb(20, 20, 20),
+            key_label: Color32::from_rgb(40, 40, 40),
+            key_label_on_black: Color32::from_rgb(232, 232, 232),
+            octave_line: Color32::from_rgb(64, 64, 68),
+            grid_line: Color32::from_rgb(50, 50, 54),
+            bar_line: Color32::from_rgb(80, 80, 86),
+            lane_bg: Color32::from_rgb(28, 28, 30),
+            note_selected: Color32::WHITE,
+            note_outline: Color32::BLACK,
+        },
         eq_bands: [
             Color32::from_rgb(163, 174, 189),
             Color32::from_rgb(169, 150, 245),
@@ -652,6 +700,23 @@ impl Tokens {
         fret_note_text: Color32::from_rgb(255, 255, 255),
         fret_cursor: Color32::from_rgb(236, 186, 40),
         fret_cursor_text: Color32::from_rgb(20, 20, 20),
+        midi: MidiRollTokens {
+            row_white: Color32::from_rgb(236, 236, 238),
+            row_black: Color32::from_rgb(222, 222, 226),
+            row_in_scale: Color32::from_rgb(220, 220, 224),
+            row_out_scale: Color32::from_rgb(242, 242, 243),
+            scale_mark: Color32::from_rgb(112, 112, 120),
+            key_white: Color32::from_rgb(250, 250, 250),
+            key_black: Color32::from_rgb(60, 60, 64),
+            key_label: Color32::from_rgb(60, 60, 60),
+            key_label_on_black: Color32::from_rgb(240, 240, 240),
+            octave_line: Color32::from_rgb(168, 168, 176),
+            grid_line: Color32::from_rgb(200, 200, 208),
+            bar_line: Color32::from_rgb(160, 160, 170),
+            lane_bg: Color32::from_rgb(226, 226, 230),
+            note_selected: Color32::from_rgb(36, 36, 44),
+            note_outline: Color32::from_rgb(40, 40, 48),
+        },
         eq_bands: [
             Color32::from_rgb(86, 98, 115),
             Color32::from_rgb(101, 70, 184),
@@ -665,7 +730,7 @@ impl Tokens {
 
     /// The active palette, resolved from SoundCraft's craft-theme definition with the user's custom look on top.
     pub fn current() -> Tokens {
-        active().resolved[usize::from(is_light())]
+        OWN.get().unwrap_or_else(|| active().resolved[usize::from(is_light())])
     }
 
     /// Fill of the edit-mode key while `mode` is the active one.
@@ -699,17 +764,18 @@ pub(crate) const SEMANTIC: [(ColorToken, fn(&mut Tokens) -> &mut Color32); 16] =
     (ColorToken::LineControlEdge, |t| &mut t.button_border),
     (ColorToken::TextNormal, |t| &mut t.text),
     (ColorToken::TextMuted, |t| &mut t.text_dim),
-    (ColorToken::AccentSolid, |t| &mut t.accent),
+    (ColorToken::AccentIndicator, |t| &mut t.accent),
     (ColorToken::OverlayGrid, |t| &mut t.grid_line),
     (ColorToken::OverlayCaret, |t| &mut t.insertion),
 ];
 
 /// craft-theme tokens no `Tokens` field names, pinned to the values SoundCraft's entry in craft-theme's suite theme
-/// gave them before SoundCraft had its own theme: accent-coloured text (links, accent-ink buttons) and the text on an
-/// accent fill (key tips), which would otherwise be derived, and change.
+/// gave them before SoundCraft had its own theme: accent-coloured text (links, accent-ink buttons) and the marks on the
+/// accent (check boxes), which would otherwise be derived, and change. Fills with text on them (key tips, menu rows)
+/// stay derived: craft-theme darkens them until white text on them has its contrast.
 fn accent_ink(mode: Mode) -> [(ColorToken, Rgba); 2] {
     let accent_text = if mode == Mode::Light { [0x3b, 0x6e, 0xab, 0xff] } else { [0xc4, 0xd9, 0xed, 0xff] };
-    [(ColorToken::AccentText, Rgba(accent_text)), (ColorToken::TextOnAccent, Rgba([0xff; 4]))]
+    [(ColorToken::AccentText, Rgba(accent_text)), (ColorToken::TextOnAccentIndicator, Rgba([0xff; 4]))]
 }
 
 /// The theme in force and both palettes resolved from it: SoundCraft's built-in theme with a custom look's colours
@@ -807,6 +873,9 @@ pub(crate) fn builtin_theme() -> ThemeDef {
         id: ThemeId::parse("soundcraft").unwrap_or_else(|_| ThemeId::suite_default()),
         name: "SoundCraft".to_owned(),
         version: 1,
+        based_on: None,
+        author: None,
+        description: None,
         seeds: Seeds { neutral: to_rgba(d.panel_bg), accent: to_rgba(d.accent), status: status(&d) },
         mode_seeds: ModeSeeds {
             light: SeedOverrides { neutral: Some(to_rgba(l.panel_bg)), accent: Some(to_rgba(l.accent)), status: light_status.map(|c| Some(*c)) },
@@ -818,6 +887,7 @@ pub(crate) fn builtin_theme() -> ThemeDef {
         high_contrast: ModePins::default(),
         contrast_intent: ContrastIntent::Standard,
         icon_pack: None,
+        app_icons: None,
         apps: Default::default(),
     }
 }
@@ -869,7 +939,42 @@ fn selected_lane(lane: Color32, text: Color32, mode: Mode) -> Color32 {
 
 /// Whether the Light palette is the active one.
 pub fn is_light() -> bool {
-    LIGHT_THEME.load(Ordering::Relaxed)
+    LIGHT_THEME.load(Ordering::Relaxed) && !IN_DARK.get()
+}
+
+thread_local! {
+    /// Set while a dark display draws itself in a light window.
+    static IN_DARK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The colours of a window that has its own, while it draws itself.
+    static OWN: std::cell::Cell<Option<Tokens>> = const { std::cell::Cell::new(None) };
+}
+
+/// Runs `draw` with `t` in place of the theme's colours, in `ui`'s own controls too.
+pub(crate) fn in_colors<R>(ui: &mut egui::Ui, t: Tokens, draw: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    struct Before(Option<Tokens>);
+    impl Drop for Before {
+        fn drop(&mut self) {
+            OWN.set(self.0);
+        }
+    }
+    let own = visuals(&t, is_light());
+    let v = ui.visuals_mut();
+    (v.widgets, v.extreme_bg_color, v.window_fill, v.panel_fill) = (own.widgets, own.extreme_bg_color, own.window_fill, own.panel_fill);
+    let _before = Before(OWN.replace(Some(t)));
+    draw(ui)
+}
+
+/// Runs `draw` with SoundCraft's own Dark palette whatever the theme.
+pub(crate) fn in_dark<R>(draw: impl FnOnce() -> R) -> R {
+    struct Before(bool, Option<Tokens>);
+    impl Drop for Before {
+        fn drop(&mut self) {
+            IN_DARK.set(self.0);
+            OWN.set(self.1);
+        }
+    }
+    let _before = Before(IN_DARK.replace(true), OWN.replace(Some(builtin_tokens(Mode::Dark))));
+    draw()
 }
 
 /// The OS theme Follow System uses: the one `reported` for the coming pass, or with none reported (Linux) the
@@ -992,6 +1097,36 @@ pub fn bold(size: f32) -> FontId {
 
 pub fn regular(size: f32) -> FontId {
     FontId::new(size, FontFamily::Proportional)
+}
+
+/// The size of the `|` between the numbers of a position, of the digits' size: Inter's bar is far taller than its digits,
+/// and at this size about as tall as they are.
+const BAR_SCALE: f32 = 0.75;
+
+/// Lays `text` out in the interface face with digits of one width, so a running counter does not shift, and with the
+/// `|` between numbers about as tall as the digits.
+pub fn numerals(painter: &egui::Painter, text: impl Into<String>, size: f32, color: Color32) -> std::sync::Arc<egui::Galley> {
+    let mut format = egui::TextFormat::simple(regular(size), color);
+    format.font_features = egui::epaint::text::FontFeatures::new([(b"tnum", 1)]);
+    let bar = egui::TextFormat { font_id: regular(size * BAR_SCALE), valign: egui::Align::Center, ..format.clone() };
+    let mut job = egui::text::LayoutJob::default();
+    for part in text.into().split_inclusive('|') {
+        let digits = part.trim_end_matches('|');
+        if !digits.is_empty() {
+            job.append(digits, 0.0, format.clone());
+        }
+        if digits.len() < part.len() {
+            job.append(&part[digits.len()..], 0.0, bar.clone());
+        }
+    }
+    painter.layout_job(job)
+}
+
+/// Paints `text` as [`numerals`], its right edge and vertical centre at `at`.
+pub fn paint_numerals(painter: &egui::Painter, at: egui::Pos2, text: impl Into<String>, size: f32, color: Color32) {
+    let galley = numerals(painter, text, size, color);
+    let rect = egui::Align2::RIGHT_CENTER.anchor_size(at, galley.size());
+    painter.galley(rect.min, galley, color);
 }
 
 pub fn mono(size: f32) -> FontId {
@@ -1230,7 +1365,7 @@ mod tests {
             (ColorToken::LineControlEdge, |t| t.button_border),
             (ColorToken::TextNormal, |t| t.text),
             (ColorToken::TextMuted, |t| t.text_dim),
-            (ColorToken::AccentSolid, |t| t.accent),
+            (ColorToken::AccentIndicator, |t| t.accent),
             (ColorToken::OverlayGrid, |t| t.grid_line),
             (ColorToken::OverlayCaret, |t| t.insertion),
         ];
@@ -1318,7 +1453,7 @@ mod tests {
     #[test]
     fn craft_ui_accent_ink_reads_as_it_did_in_the_suite_theme() {
         // Before SoundCraft gave craft-ui its own theme, the runtime resolved the suite theme with SoundCraft's entry in
-        // it. Accent-coloured text and the text on an accent fill must read the same with SoundCraft's own theme.
+        // it. Accent-coloured text and the marks on the accent must read the same with SoundCraft's own theme.
         let suite = craft_theme::builtins().iter().find(|t| t.id.as_str() == "craft.artcraft").expect("the suite theme is built in");
         let app = craft_theme::AppId::parse("soundcraft").unwrap();
         let ours = builtin_theme();
@@ -1327,7 +1462,7 @@ mod tests {
                 Appearance { mode, contrast: Contrast::Standard, size: Size::Compact, text_size: TextSize::Small, reduced_motion: false };
             let before = craft_theme::resolve(suite, appearance, Some(&app)).tokens.color;
             let now = craft_theme::resolve(&ours, appearance, Some(&app)).tokens.color;
-            for token in [ColorToken::AccentText, ColorToken::TextOnAccent] {
+            for token in [ColorToken::AccentText, ColorToken::TextOnAccentIndicator] {
                 assert_eq!(now.get(token), before.get(token), "{token:?} in {mode:?}");
             }
         }
@@ -1482,11 +1617,16 @@ mod tests {
         assert_eq!(app.run("ui.language", json!({})), Ok(json!({"language": "en"})));
         assert_eq!(app.run("ui.language", json!({"language": "pt-BR"})), Ok(json!({"language": "pt-BR"})));
         assert_eq!(app.ui.language, crate::localization::Language::PortugueseBrazil);
-        assert!(app.run("ui.language", json!({"language": "xx"})).is_err());
+        let error = app.run("ui.language", json!({"language": "xx"})).unwrap_err();
+        for language in crate::localization::Language::ALL {
+            assert!(error.contains(language.id()), "{error} does not list {}", language.id());
+        }
         assert_eq!(app.ui.language, crate::localization::Language::PortugueseBrazil);
         assert!(crate::menus::UI_COMMANDS.iter().any(|command| command.0 == "ui.language"));
         assert_eq!(app.run("ui.language", json!({"language": "zh-Hans"})), Ok(json!({"language": "zh-Hans"})));
         assert_eq!(app.ui.language, crate::localization::Language::SimplifiedChinese);
+        assert_eq!(app.run("ui.language", json!({"language": "cs"})), Ok(json!({"language": "cs"})));
+        assert_eq!(app.ui.language, crate::localization::Language::Czech);
     }
 
     #[test]
@@ -1619,6 +1759,34 @@ mod tests {
     fn contrast(a: Color32, b: Color32) -> f64 {
         let (a, b) = (lum(a), lum(b));
         (a.max(b) + 0.05) / (a.min(b) + 0.05)
+    }
+
+    #[test]
+    fn midi_scale_rows_are_marked_by_more_than_their_tint() {
+        let ratio = contrast_ratio;
+        for (name, t) in [("dark", Tokens::DARK), ("light", Tokens::LIGHT)] {
+            let m = t.midi;
+            assert_ne!(m.row_in_scale, m.row_out_scale, "{name}");
+            // The in-scale strip and the root line are drawn on in-scale rows.
+            let mark = ratio(m.scale_mark, m.row_in_scale);
+            assert!(mark >= 3.0, "{name}: scale mark against in-scale rows {mark:.2} is below 3:1");
+            let label = ratio(m.key_label_on_black, m.key_black);
+            assert!(label >= 4.5, "{name}: a root's name on a black key {label:.2} is below 4.5:1");
+        }
+    }
+
+    #[test]
+    fn the_midi_roll_is_readable_in_both_themes() {
+        let ratio = contrast_ratio;
+        for (name, t) in [("dark", Tokens::DARK), ("light", Tokens::LIGHT)] {
+            let m = t.midi;
+            let label = ratio(m.key_label, m.key_white);
+            assert!(label >= 4.5, "{name}: note names on the keys {label:.2} is below 4.5:1");
+            for (row, bg) in [("white", m.row_white), ("black", m.row_black)] {
+                let selected = ratio(m.note_selected, bg);
+                assert!(selected >= 3.0, "{name}: a selected note on a {row}-key row {selected:.2} is below 3:1");
+            }
+        }
     }
 
     #[test]
@@ -1760,7 +1928,7 @@ mod tests {
             assert_eq!(resolve_palette(&builtin_theme(), mode).0.on_selection, own.on_selection, "SoundCraft's own accent keeps its text");
             for accent in [[0, 0, 0], [255, 255, 255], [192, 64, 0], [250, 220, 60], [40, 20, 90], [119, 119, 119]].map(rgb) {
                 let mut look = crate::look::CustomLook::default();
-                look.set(mode, ColorToken::AccentSolid, Some(accent));
+                look.set(mode, ColorToken::AccentIndicator, Some(accent));
                 let t = resolve_palette(&crate::look::theme_with(builtin_theme(), &look), mode).0;
                 let ratio = contrast_ratio(t.on_selection, t.accent);
                 assert!(ratio >= 4.5, "{mode:?} {accent:?}: {ratio:.2} to 1");
@@ -1773,7 +1941,7 @@ mod tests {
     fn text_on_a_translucent_accent_reads() {
         for (mode, accent) in [(Mode::Light, "#3e74b440"), (Mode::Light, "#3e74b480"), (Mode::Light, "#fadc3c80"), (Mode::Dark, "#4084c480")] {
             let mut look = crate::look::CustomLook::default();
-            look.set(mode, ColorToken::AccentSolid, crate::look::parse_color(accent));
+            look.set(mode, ColorToken::AccentIndicator, crate::look::parse_color(accent));
             let t = resolve_palette(&crate::look::theme_with(builtin_theme(), &look), mode).0;
             assert!(t.accent.a() < 255, "{mode:?} {accent}: the accent stays see-through");
             let ratio = contrast_ratio(t.on_selection, composite(t.accent, t.panel_bg));
@@ -1788,7 +1956,7 @@ mod tests {
         for (light, mode) in [(false, Mode::Dark), (true, Mode::Light)] {
             for accent in ["#3e74b440", "#3e74b480", "#fadc3c80", "#000000a0", "#ffffff60"] {
                 let mut look = crate::look::CustomLook::default();
-                look.set(mode, ColorToken::AccentSolid, crate::look::parse_color(accent));
+                look.set(mode, ColorToken::AccentIndicator, crate::look::parse_color(accent));
                 set_custom_look(&look);
                 let shapes = painted(light, |ui| {
                     crate::widgets::text_toggle(ui, egui::vec2(24.0, 16.0), "a-z", true, Tokens::current().accent, "Focus");
@@ -1811,7 +1979,7 @@ mod tests {
     fn text_on_a_translucent_accent_reads_on_the_window_fill_too() {
         let mode = Mode::Light;
         let mut look = crate::look::CustomLook::default();
-        look.set(mode, ColorToken::AccentSolid, crate::look::parse_color("#b2b2b280"));
+        look.set(mode, ColorToken::AccentIndicator, crate::look::parse_color("#b2b2b280"));
         look.set(mode, ColorToken::SurfacePanel, crate::look::parse_color("#000000"));
         look.set(mode, ColorToken::SurfaceRaised, crate::look::parse_color("#ffffff"));
         let t = resolve_palette(&crate::look::theme_with(builtin_theme(), &look), mode).0;
