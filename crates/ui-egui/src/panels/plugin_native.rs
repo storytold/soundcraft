@@ -79,8 +79,8 @@ impl NativeWindows {
         self.open.retain(|w| open.contains(&w.at) || next.is_some_and(|(new, old)| old == w.at && open.contains(&new)));
     }
 
-    /// The window of `at`: its own, the one that showed `replaced`, or a new one where `at` had one before, else at `from`
-    /// or clear of the open windows there.
+    /// The window of `at`: its own, the one that showed `replaced`, or a new one where `at` had one before, else at `from`.
+    /// Either place steps off from every open window that stands there.
     fn window(&mut self, at: Slot, replaced: Option<Slot>, from: Option<Pos2>) -> usize {
         // The window that showed `replaced` goes first: a kept window of `at` closed in the same pass has left its
         // record behind, which must not take the reusable window's place.
@@ -98,7 +98,7 @@ impl NativeWindows {
             return i;
         }
         let seen = self.places.iter().find(|(slot, _)| *slot == at).map(|(_, place)| *place);
-        let start = seen.or_else(|| from.map(|from| self.free_place(from)));
+        let start = seen.or(from).map(|place| self.free_place(place));
         self.made += 1;
         let id = ViewportId::from_hash_of(("soundcraft.plugin", self.made));
         self.open.push(Native { at, id, start, focused: false, text: false, busy: false, dialog: false, on_screen: false });
@@ -315,6 +315,22 @@ mod tests {
         for (i, a) in starts.iter().enumerate() {
             assert!(starts.iter().skip(i + 1).all(|b| a.distance(*b) > 1.0), "{starts:?}");
         }
+    }
+
+    /// A kept window for a slot the reusable window showed before steps off from the reusable window.
+    #[test]
+    fn a_remembered_place_steps_off_from_an_open_window() {
+        let mut windows = NativeWindows::default();
+        let (a, b) = ((TrackId(1), 0), (TrackId(1), 1));
+        let main = Some(pos2(100.0, 100.0));
+        windows.window(a, None, main);
+        let place = pos2(300.0, 200.0);
+        windows.stands(a, place);
+        windows.window(b, Some(a), main);
+        windows.stands(b, place);
+        let kept = windows.window(a, None, main);
+        let start = windows.open[kept].start.expect("a start");
+        assert!(start.distance(place) >= STEP, "{start:?}");
     }
 
     /// The reusable window keeps its own window when it swaps to a slot whose kept window closed in the same pass.
