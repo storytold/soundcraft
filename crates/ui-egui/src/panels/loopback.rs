@@ -219,20 +219,31 @@ pub(super) fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
             pair.input.rate
         ));
         ui.label(text("Connect the chosen line output to the line input with a cable. Disconnect speakers and headphones. Turn off direct monitoring and phantom power."));
-        if app.loopback.confirmation.as_ref() == Some(&pair) {
-            if ui.button(text("Send three test pulses at −30 dBFS")).clicked() {
-                run(app, json!({"action":"start","route":pair,"confirm":true}));
-            }
-            if ui.button(text("Cancel")).clicked() {
-                app.loopback.confirmation = None;
-            }
-        } else {
-            app.loopback.confirmation = None;
-            if ui.button(text("Confirm cable and channels")).clicked() {
-                app.loopback.confirmation = Some(pair);
-            }
+        if send_pulses(ui, &mut app.loopback.confirmation, &pair) {
+            run(app, json!({"action":"start","route":pair,"confirm":true}));
         }
     });
+}
+
+fn send_pulses(ui: &mut egui::Ui, confirmed: &mut Option<Route>, pair: &Route) -> bool {
+    if confirmed.as_ref() != Some(pair) {
+        *confirmed = None;
+    }
+    // Keep Confirm in place and focused. A double click or another Enter must
+    // never land on Send. Show Send only after this exact route was confirmed.
+    let ready = confirmed.is_some();
+    if ui.button(text("Confirm cable and channels")).clicked() {
+        *confirmed = Some(pair.clone());
+    }
+    if !ready {
+        return false;
+    }
+    let send = ui.button(text("Send three test pulses at −30 dBFS")).clicked();
+    if ui.button(text("Cancel")).clicked() {
+        *confirmed = None;
+        return false;
+    }
+    send
 }
 
 #[cfg(test)]
@@ -341,6 +352,67 @@ mod tests {
         assert_eq!(app.ui.record_offset, 17);
         assert_eq!(app.engine.session().to_json().unwrap(), before);
         assert!(app.engine.undo_label().is_none());
+    }
+
+    // Exercise the same controls as Playback Engine, counting requests without opening a device.
+    fn cable_controls() -> egui_kittest::Harness<'static, (Option<Route>, usize)> {
+        let pair = saved().route;
+        let mut h = egui_kittest::Harness::builder()
+            .with_context_setup(|ctx| {
+                crate::framework::install_headless(ctx);
+                crate::fonts::install(ctx, false);
+            })
+            .build_ui_state(
+                move |ui, state: &mut (Option<Route>, usize)| {
+                    if send_pulses(ui, &mut state.0, &pair) {
+                        state.1 += 1;
+                    }
+                },
+                (None, 0),
+            );
+        h.run_steps(2);
+        h
+    }
+
+    #[test]
+    fn a_double_click_on_confirm_cannot_send_the_pulses() {
+        use egui::{Event, Modifiers, PointerButton};
+        use egui_kittest::kittest::Queryable;
+        let mut h = cable_controls();
+        let pos = h.get_by_label("Confirm cable and channels").rect().center();
+        h.event(Event::PointerMoved(pos));
+        h.step();
+        for pressed in [true, false, true, false] {
+            h.event(Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE });
+            h.step();
+        }
+        assert_eq!(h.state().1, 0);
+        h.get_by_label("Send three test pulses at −30 dBFS").click();
+        h.run_steps(2);
+        assert_eq!(h.state().1, 1);
+    }
+
+    #[test]
+    fn repeating_enter_on_confirm_cannot_send_the_pulses() {
+        use egui::{Key, accesskit::Role};
+        use egui_kittest::kittest::{NodeT, Queryable};
+        let mut h = cable_controls();
+        h.get_by_label("Confirm cable and channels").focus();
+        h.run_steps(2);
+        for (pressed, repeat) in [(true, false), (true, true), (false, false)] {
+            h.event(egui::Event::Key { key: Key::Enter, physical_key: None, pressed, repeat, modifiers: egui::Modifiers::NONE });
+            h.step();
+        }
+        assert_eq!(h.state().1, 0, "held Enter");
+        h.key_press(Key::Enter);
+        h.run_steps(2);
+        assert_eq!(h.state().1, 0, "a second press");
+        h.key_press(Key::Tab);
+        h.run_steps(2);
+        assert!(h.get_by_role_and_label(Role::Button, "Send three test pulses at −30 dBFS").accesskit_node().is_focused());
+        h.key_press(Key::Enter);
+        h.run_steps(2);
+        assert_eq!(h.state().1, 1);
     }
 
     #[test]
