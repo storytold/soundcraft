@@ -6881,6 +6881,21 @@ mod tests {
         }
     }
 
+    /// Unlinked, a cancelled take leaves the insertion where playback stopped, as Stop does: that the edit selection is
+    /// somewhere else than the range recorded is no selection made during the pass.
+    #[test]
+    fn cancelling_an_unlinked_take_follows_playback_as_stop_does() {
+        for cmd in ["transport.stop", "transport.cancel_take"] {
+            let mut app = unlinked_loop_pass();
+            app.handle_transport(0.5);
+            let stopped = app.engine.transport.position;
+            app.run(cmd, json!({})).unwrap();
+            app.handle_transport(1.0 / 60.0);
+            assert!(!app.engine.transport.recording, "{cmd}");
+            assert_eq!(app.position(), stopped, "{cmd}: the timeline selection follows playback");
+        }
+    }
+
     /// A move that ends a record pass and stops there puts the insertion point there too, with Insertion Follows Playback on,
     /// also when the range that was recorded holds the place: the next Record goes on from it.
     #[test]
