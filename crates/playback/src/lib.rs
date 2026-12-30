@@ -7,10 +7,19 @@
 //! `try_lock`ed snapshot, so the callback never blocks. When no device is available the player
 //! falls back to a silent clock thread so the transport, meters and automation still run.
 //!
+//! Rate: the device is opened at the chosen rate (else the session rate) when it offers it; if it
+//! does not, or a stream at that rate will not build or start, at its default configuration, and
+//! the mix resamples. On Core Audio, a device that runs at another rate is first switched by a
+//! throwaway stream, whose late report of the switch is waited for, so the stream that plays opens
+//! with no switch. Other hosts open without that step.
+//!
 //! Surround: the device is opened with as many output channels as it offers, up to the width of
-//! the session's main format. Main channels (SMPTE/WAV order) go to device channels in order; when
-//! the device has fewer channels than the main mix, surround is folded down to stereo (ITU-R
-//! BS.775). A mono device receives the average of the stereo channels, before output clipping.
+//! the session's main format; a device that offers the rate only wider than the mix (some
+//! multichannel interfaces list just their full width) is opened with the fewest such channels,
+//! and the channels past the mix stay silent. Main channels (SMPTE/WAV order) go to device
+//! channels in order; when the device has fewer channels than the main mix, surround is folded
+//! down to stereo (ITU-R BS.775). A mono device receives the average of the stereo channels,
+//! before output clipping.
 //!
 //! Plugins and threads: hosted third-party plugins (CLAP/VST3) are created, given their stored
 //! state and prepared on the thread that calls [`Player::update_session`] (the UI thread), and
@@ -147,8 +156,11 @@ use callback::{OPENING, STALL, copy_meter_snapshot};
 #[cfg(not(target_arch = "wasm32"))]
 use callback::{guarded_block, stalled};
 #[cfg(test)]
-use stream::{NoneWorked, first_open, pick_output_config};
-use stream::{Opened, Output, ReturnedOnDrop, Source, build_format, first_started, first_working, output_config, running_buffer, start_stream};
+use stream::{NoneWorked, first_open, pick_output_config, pick_wider_output_config, requested_rates, throwaway_read};
+use stream::{
+    Opened, Output, OutputAttempt, RATE_SETTLE, ReturnedOnDrop, Source, Throwaway, build_format, first_started, first_working, output_attempts,
+    output_config, probe_config, running_buffer, settle_rate_switch, start_stream, throwaway_output,
+};
 
 /// Meter values for the UI: the highest peak (and gain reduction) of every block rendered since
 /// the UI last took them with [`Player::take_meters`]. The audio thread renders blocks faster than
@@ -1221,8 +1233,11 @@ impl Player {
         if self.output_released() || self.fault.gone.load(Ordering::Relaxed) || self.fault.failed.load(Ordering::Relaxed) {
             // Nothing would take the snapshot or its instances; they would pile up until the
             // player goes. A reconnect makes a new player for the current session. The editors
-            // of plugins removed or replaced meanwhile still go.
-            self.side().forget_removed(&s);
+            // of plugins removed or replaced meanwhile still go, and the others still learn a
+            // new track name.
+            let mut side = self.side();
+            side.forget_removed(&s);
+            side.name_tracks(&s);
             return false;
         }
         let mut side = self.side();
@@ -1393,6 +1408,11 @@ impl Player {
     /// Opens the plugin's own editor window. Main thread only.
     pub fn open_editor(&self, track: TrackId, slot: usize) -> Result<(), String> {
         self.side().open_editor((track, slot))
+    }
+
+    /// Why the plugin's own editor didn't open when last asked to; `None` once it opens.
+    pub fn editor_error(&self, track: TrackId, slot: usize) -> Option<String> {
+        self.side().editor_errors.get(&(track, slot)).cloned()
     }
 
     pub fn close_editor(&self, track: TrackId, slot: usize) {
@@ -1960,15 +1980,17 @@ impl LivePlugins for PlayerLive {
     }
 }
 
-/// Open the output device `cfg` chooses for `session`, trying the requested buffer size, then the
-/// device default by size when it is known, then cpal's default (`devices::buffer_attempts`), and
-/// start its stream. When the system default device cannot open or start, the
-/// fallback outputs are tried (see [`devices::fallback_devices`]).
+/// Open the output device `cfg` chooses for `session` and start its stream, trying the configuration
+/// picked for the chosen rate before the device's default configuration, each at the requested
+/// buffer size, then the device default by size when it is known, then cpal's default
+/// (`output_attempts`, `devices::buffer_attempts`). On Core Audio, a device at another rate than
+/// the picked configuration is switched first (`settle_rate_switch`). When the system default
+/// device cannot open or start, the fallback outputs are tried (see [`devices::fallback_devices`]).
 ///
-/// `keep_device_rate` (a reopen after a device reset, [`Player::reopened_after_reset`]): each device
-/// is asked for the rate it runs at now and no other, so one that another application set to its
-/// own rate is left there and the mix resamples. When that rate cannot be read, the open is the
-/// normal one.
+/// `keep_device_rate` (a reopen after a device reset, [`Player::reopened_after_reset`]): the devices
+/// are asked for the rate the first one runs at now and no other, so a device that another
+/// application set to its own rate is left there and the mix resamples. When that rate cannot be
+/// read, the open is the normal one.
 fn try_output(session: &Arc<Session>, cfg: &AudioConfig, keep_device_rate: bool) -> Tried {
     let want = session.sample_rate.hz();
     let present = keep_device_rate.then(|| stream::present_output_rate(cfg)).flatten();
@@ -1988,22 +2010,50 @@ fn try_output(session: &Arc<Session>, cfg: &AudioConfig, keep_device_rate: bool)
                 log::warn!("cannot open audio output {}: {e}", devices::device_name(device).unwrap_or_default());
             })
         },
-        |device, (config, format, ..)| {
-            let extras = extra::Extras::new(host_name, cfg, usize::from(config.channels));
-            // Buffer sizes in order: the chosen fixed size, the device's remembered default, then
-            // cpal's default (`devices::buffer_attempts`).
-            let asked = config.buffer_size;
-            let default = devices::default_buffer(device, asked, {
+        |device, (picked, default, name)| {
+            // On Core Audio, a device at another rate switches on a throwaway stream first,
+            // so the stream that plays does not end on the device's late report of its own
+            // switch. `settle_rate_switch` does nothing on other hosts, which open as before.
+            // A throwaway that sets no buffer size also gives the size the device runs at, read
+            // after the wait, for `devices::default_buffer` below, saving a second stream within
+            // the open's time limit (see `Throwaway`).
+            // A reopen after a reset asks for the first device's present rate, so that device,
+            // already at it, is not switched; a fallback device at another rate is switched to it.
+            let read = std::cell::Cell::new(None);
+            if let Some((config, format, _)) = *picked {
+                use cpal::traits::DeviceTrait;
+                let current = || device.default_output_config().ok().map(|c| c.sample_rate());
+                let target = config.sample_rate;
+                let build = |device_buffer: bool, report| {
+                    let buffer_size = if device_buffer { cpal::BufferSize::Default } else { config.buffer_size };
+                    let stream = throwaway_output(device, cpal::StreamConfig { buffer_size, ..config }, format, report)?;
+                    Some(Throwaway { stream, sets_no_size: buffer_size == cpal::BufferSize::Default, read: &read })
+                };
+                if settle_rate_switch(std::env::consts::OS, current, target, build, RATE_SETTLE) {
+                    log::info!("audio device: {name} switched to {target} Hz before opening");
+                }
+            }
+            // The device's own buffer by size (`devices::default_buffer`; Core Audio only), read
+            // at the picked rate, which a settle that built a throwaway has switched it to.
+            let (probe, format, want) = probe_config(*picked, *default)?;
+            let read = read.get();
+            let device_buffer = devices::default_buffer(device, want, {
                 let device = device.clone();
-                let (config, format) = (*config, *format);
-                move || stream::buffer_now(&device, config, format)
+                move || match read {
+                    Some(size) => size,
+                    None => stream::buffer_now(&device, probe, format),
+                }
             });
-            let attempts = devices::buffer_attempts(asked, default).into_iter().map(|buffer_size| cpal::StreamConfig { buffer_size, ..*config });
+            // The config picked for the chosen rate first, then the device default, each at the
+            // buffer sizes in order (see `output_attempts`).
             first_started(
-                attempts,
-                |config: &cpal::StreamConfig| -> Result<Opened, cpal::Error> {
+                output_attempts(*picked, *default, device_buffer),
+                |attempt: &OutputAttempt| -> Result<(Opened, extra::Extras), cpal::Error> {
+                    let config = attempt.config;
                     let rate = config.sample_rate;
                     let channels = usize::from(config.channels);
+                    // The further devices take the outputs past this attempt's own.
+                    let extras = extra::Extras::new(host_name, cfg, channels);
                     let (tx, rx) = channel();
                     let (gtx, grx) = channel();
                     let (back, returned) = mpsc::channel();
@@ -2023,30 +2073,32 @@ fn try_output(session: &Arc<Session>, cfg: &AudioConfig, keep_device_rate: bool)
                     // recovery can open a new stream on it.
                     #[cfg(all(windows, feature = "asio"))]
                     let (stream, recovery) = if let Some(id) = asio_recovery::native::asio_id(device) {
-                        let recovery = asio_recovery::native::Recovery::new(id, *config, *format, state, &out);
+                        let recovery = asio_recovery::native::Recovery::new(id, config, attempt.format, state, &out);
                         (recovery.build(device, &out)?, Some(recovery))
                     } else {
-                        (build_format(device, *config, *format, Source::Own(state), &out, |_| {})?, None)
+                        (build_format(device, config, attempt.format, Source::Own(state), &out, |_| {})?, None)
                     };
                     #[cfg(not(all(windows, feature = "asio")))]
-                    let stream = build_format(device, *config, *format, Source::Own(state), &out, |_| {})?;
-                    Ok(Opened {
-                        stream,
-                        tx,
-                        grx,
-                        fault,
-                        load,
-                        returned,
-                        #[cfg(all(windows, feature = "asio"))]
-                        recovery,
-                    })
+                    let stream = build_format(device, config, attempt.format, Source::Own(state), &out, |_| {})?;
+                    Ok((
+                        Opened {
+                            stream,
+                            tx,
+                            grx,
+                            fault,
+                            load,
+                            returned,
+                            #[cfg(all(windows, feature = "asio"))]
+                            recovery,
+                        },
+                        extras,
+                    ))
                 },
-                |opened| start_stream(&opened.stream),
+                |(opened, _)| start_stream(&opened.stream),
             )
-            .map(|(config, opened)| (config, opened, extras))
         },
     );
-    let (i, device, (asked, format, name, buffer_range), (config, opened, mut extras)) = match opened {
+    let (i, device, (_, _, name), (attempt, (opened, mut extras))) = match opened {
         Ok(found) => found,
         Err(none) => {
             if let Some(e) = &none.first_error {
@@ -2064,18 +2116,19 @@ fn try_output(session: &Arc<Session>, cfg: &AudioConfig, keep_device_rate: bool)
         log::warn!("the default audio output did not open; playing through {name} instead");
     }
     // The default stays reported as the default when it was asked for by size.
-    let config =
-        if config.buffer_size == asked.buffer_size { config } else { cpal::StreamConfig { buffer_size: cpal::BufferSize::Default, ..config } };
+    let OutputAttempt { format, default, buffer_range, .. } = attempt;
+    let config = attempt.reported();
     let running = running_buffer(&opened.stream);
     log::info!(
-        "audio device: {name} @ {} Hz, {} ch, {format}, buffer {}{}",
+        "audio device: {name} @ {} Hz, {} ch, {format}, buffer {}{} ({} config)",
         config.sample_rate,
         config.channels,
         match config.buffer_size {
             cpal::BufferSize::Fixed(n) => n.to_string(),
             cpal::BufferSize::Default => "default".to_string(),
         },
-        running.map_or(String::new(), |n| format!(" (runs at {n})"))
+        running.map_or(String::new(), |n| format!(" (runs at {n})")),
+        if default { "device default" } else { "chosen-rate" }
     );
     let Opened {
         stream,
