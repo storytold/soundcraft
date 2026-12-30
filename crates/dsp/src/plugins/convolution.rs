@@ -109,6 +109,13 @@ struct Stage {
     phase: usize,
     /// The spectra of the partitions, `size + 1` bins each, scaled for the inverse transform.
     kernel: Vec<Complex32>,
+    /// Those that the bands' controls made anew, and which of them no block has played yet. The first that does
+    /// fades from the old one to the new one: a jump would click.
+    next: Vec<Complex32>,
+    renewed: Vec<bool>,
+    /// What the new ones add to the block in hand, when there are any.
+    change: Vec<Complex32>,
+    changes: bool,
     /// The spectra of the last blocks of input, one for each partition; `newest` was written last.
     spectra: Vec<Complex32>,
     newest: usize,
@@ -149,7 +156,7 @@ impl Stage {
         (left as f32 / FADE.max(self.size) as f32).min(1.0)
     }
 
-    /// Works out the spectrum of partition `j` of `split`, as `shape` has it. Doesn't allocate.
+    /// Works out the spectrum of partition `j` of `split`, as `shape` has it, for the next block. Doesn't allocate.
     fn renew(&mut self, j: usize, split: &Split, shape: &Shape, t: &mut Transform) {
         // (The last partition ends with the response: the next stage begins on a partition's edge)
         let (size, bins) = (self.size, self.bins());
@@ -157,14 +164,56 @@ impl Stage {
         split.shaped(self.start + j * size, shape, part);
         rest.iter_mut().for_each(|v| *v = Complex32::default());
         t.forward.process_with_scratch(&mut t.work, &mut t.scratch);
-        for (k, v) in self.kernel.iter_mut().skip(j * bins).take(bins).zip(&t.work) {
+        for (k, v) in self.next.iter_mut().skip(j * bins).take(bins).zip(&t.work) {
             *k = *v / (2 * size) as f32;
         }
+        if let Some(renewed) = self.renewed.get_mut(j) {
+            *renewed = true;
+        }
+    }
+
+    /// Plays what was made anew from here on, without a fade.
+    fn settle(&mut self) {
+        let bins = self.bins();
+        for ((kernel, next), renewed) in self.kernel.chunks_mut(bins).zip(self.next.chunks(bins)).zip(&mut self.renewed) {
+            if std::mem::take(renewed) {
+                kernel.copy_from_slice(next);
+            }
+        }
+    }
+
+    /// Partition `j`, which was made anew, into the sum as it was, and what is new about it beside the sum.
+    fn change(&mut self, j: usize, input: usize, level: f32) {
+        let bins = self.bins();
+        if !std::mem::replace(&mut self.changes, true) {
+            self.change.iter_mut().for_each(|v| *v = Complex32::default());
+        }
+        let kernel = self.kernel.iter_mut().skip(j * bins).take(bins).zip(self.next.iter().skip(j * bins));
+        let sums = self.acc.iter_mut().zip(&mut self.change);
+        for (((acc, change), x), (kernel, next)) in sums.zip(self.spectra.iter().skip(input)).zip(kernel) {
+            *acc += *x * *kernel * level;
+            *change += *x * (*next - *kernel) * level;
+            *kernel = *next;
+        }
+    }
+
+    /// Fades in what is new in the block in hand. Over the half of the block that is heard, half a period of a cosine
+    /// rises from 0 to 1. To multiply by it is to add each bin's neighbours to it, so it needs no transform of its own.
+    fn fade_in(&mut self) {
+        let bin = |k: usize| self.change.get(k).copied().unwrap_or_default();
+        for (k, acc) in self.acc.iter_mut().enumerate().take(self.size + 1) {
+            let below = if k == 0 { bin(1).conj() } else { bin(k - 1) };
+            let above = if k == self.size { bin(k - 1).conj() } else { bin(k + 1) };
+            *acc += bin(k) * 0.5 + (below + above) * 0.25;
+        }
+        self.changes = false;
     }
 
     fn clear(&mut self) {
         self.spectra.iter_mut().chain(&mut self.acc).for_each(|v| *v = Complex32::default());
         self.window.iter_mut().for_each(|v| *v = 0.0);
+        self.settle();
+        self.changes = false;
         (self.newest, self.fill, self.pending, self.done, self.ticks, self.due) = (0, self.phase, false, 0, 0, 0);
     }
 
@@ -220,6 +269,12 @@ impl Stage {
         if j < parts {
             let level = self.level(j, heard);
             let input = ((self.newest + parts - j) % parts) * bins;
+            if let Some(renewed) = self.renewed.get_mut(j)
+                && std::mem::take(renewed)
+            {
+                self.change(j, input, level);
+                return;
+            }
             let (Some(x), Some(h)) = (self.spectra.get(input..input + bins), self.kernel.get(j * bins..(j + 1) * bins)) else { return };
             if level > 0.0 {
                 for ((acc, x), h) in self.acc.iter_mut().zip(x).zip(h) {
@@ -227,6 +282,9 @@ impl Stage {
                 }
             }
             return;
+        }
+        if self.changes {
+            self.fade_in();
         }
         // The other half of a real signal's spectrum mirrors the half that was kept.
         let (kept, mirror) = self.acc.split_at_mut(bins);
@@ -296,6 +354,9 @@ struct Lane {
     split: Arc<Split>,
     /// The response's first [`BLOCK`] samples, last first.
     head: Vec<f32>,
+    /// The one it fades to, and how many samples of the fade are left.
+    next_head: Vec<f32>,
+    head_left: usize,
     /// The last [`BLOCK`] input samples, written twice so that they are always one slice.
     history: Vec<f32>,
     at: usize,
@@ -317,13 +378,45 @@ impl Lane {
         }
         self.stages.iter_mut().for_each(Stage::clear);
         (self.at, self.pos, self.now, self.pre_at) = (0, 0, 0, 0);
+        self.settle();
     }
 
-    /// Works out the head as `shape` has it. Doesn't allocate.
+    /// Plays what was made anew from here on, without a fade.
+    fn settle(&mut self) {
+        if std::mem::take(&mut self.head_left) > 0 {
+            self.head.copy_from_slice(&self.next_head);
+        }
+        self.stages.iter_mut().for_each(Stage::settle);
+    }
+
+    /// Works out the head as `shape` has it, and fades to it from what plays now. Doesn't allocate.
     fn renew_head(&mut self, shape: &Shape) {
         let mut head = [Complex32::default(); BLOCK];
         self.split.shaped(0, shape, &mut head);
-        self.head.iter_mut().zip(head.iter().rev()).for_each(|(h, v)| *h = v.re);
+        let old = self.head_left as f32 / XFADE as f32;
+        for ((now, next), new) in self.head.iter_mut().zip(&mut self.next_head).zip(head.iter().rev()) {
+            if self.head_left > 0 {
+                *now = *now * old + *next * (1.0 - old);
+            }
+            *next = new.re;
+        }
+        self.head_left = XFADE;
+    }
+
+    /// The newest samples against the head.
+    fn first(&mut self) -> f32 {
+        let recent = self.history.get(self.at..self.at + BLOCK).unwrap_or_default();
+        let wet = dot(recent, &self.head);
+        if self.head_left == 0 {
+            return wet;
+        }
+        let new = dot(recent, &self.next_head);
+        self.head_left -= 1;
+        if self.head_left == 0 {
+            self.head.copy_from_slice(&self.next_head);
+        }
+        let old = self.head_left as f32 / XFADE as f32;
+        wet * old + new * (1.0 - old)
     }
 
     /// Takes the reverb's next sample into the pre-delay.
@@ -497,11 +590,12 @@ impl ConvolutionReverb {
         self.renewing.2 = 0;
     }
 
-    /// Makes all of them anew at once: not for the audio thread.
+    /// Makes all of them anew at once, and plays them from here on: not for the audio thread.
     fn renew_all(&mut self) {
         while self.renewing.1 > 0 {
             self.renew_one();
         }
+        self.lanes.iter_mut().for_each(Lane::settle);
         self.renewing.2 = 0;
     }
 
@@ -615,6 +709,7 @@ impl ConvolutionReverb {
             let mut lane = Lane {
                 split,
                 head: vec![0.0; BLOCK],
+                next_head: vec![0.0; BLOCK],
                 history: vec![0.0; 2 * BLOCK],
                 block: vec![0.0; BLOCK],
                 stages,
@@ -623,6 +718,7 @@ impl ConvolutionReverb {
                 ..Lane::default()
             };
             lane.renew_head(&self.shape);
+            lane.settle();
             lanes.push(lane);
         }
         self.lanes = lanes;
@@ -658,6 +754,10 @@ fn stage(split: &Split, shape: &Shape, index: usize, lane: usize, t: &mut Transf
         size,
         start,
         phase,
+        next: kernel.clone(),
+        renewed: vec![false; parts],
+        change: vec![Complex32::default(); size + 1],
+        changes: false,
         kernel,
         spectra,
         newest: 0,
@@ -754,8 +854,7 @@ impl Plugin for ConvolutionReverb {
                         }
                     }
                     lane.at = (lane.at + 1) % BLOCK;
-                    let recent = lane.history.get(lane.at..lane.at + BLOCK).unwrap_or_default();
-                    let mut wet = dot(recent, &lane.head);
+                    let mut wet = lane.first();
                     if let Some(due) = lane.ring.get_mut(lane.now % RING) {
                         wet += std::mem::take(due);
                     }
@@ -1073,6 +1172,63 @@ mod tests {
         // Longer raises a band until its end: past it, only the hiss would grow.
         assert!(all.end.iter().all(|end| *end < fade as f32 / 48_000.0), "{:?}", all.end);
         assert!(all.decay.iter().all(|t| (0.4..0.65).contains(t)), "{:?}", all.decay);
+    }
+
+    #[test]
+    fn a_short_room_is_not_said_to_end_while_it_still_rings() {
+        for seed in 100..140 {
+            let h: Vec<f32> = room(seed, 0.3).into_iter().take(17_000).collect();
+            let all = bands::analyse(&[&h], 48_000.0);
+            // It falls by 45 dB in 0.225 s, and there is no noise under it.
+            assert!(all.end.iter().all(|end| *end > 0.225), "{seed}: {:?}", all.end);
+        }
+    }
+
+    #[test]
+    fn a_gap_before_the_room_is_no_part_of_its_decay() {
+        let gap = 2400;
+        let h = [vec![0.0; gap], room(50, 0.6)].concat();
+        let mut r = reverb(vec![h], 48_000.0, 1);
+        let first = |y: &[f32]| y[gap..gap + 240].iter().map(|v| v * v).sum::<f32>();
+        let recorded = first(&click(&mut r));
+        for id in ["lf_decay", "lmf_decay", "mf_decay", "hmf_decay", "hf_decay"] {
+            r.set_param(id, 10.0);
+        }
+        run(&mut r, &[vec![0.0; 48_000]], 512);
+        let now = first(&click(&mut r));
+        assert!((0.5..1.1).contains(&(now / recorded)), "{now} of {recorded}");
+    }
+
+    #[test]
+    fn a_level_holds_for_a_direct_sound_at_the_very_start() {
+        for (id, hz) in [("lmf_level", 300.0_f32), ("mf_level", 1225.0), ("hmf_level", 3870.0)] {
+            let mut h = vec![0.0; 9600];
+            h[0] = 1.0;
+            let mut r = reverb(vec![h], 48_000.0, 1);
+            r.set_param(id, -12.0);
+            run(&mut r, &[vec![0.0; 48_000]], 512);
+            let turn = std::f32::consts::TAU * hz / 48_000.0;
+            let part = |f: fn(f32) -> f32, y: &[f32]| y.iter().enumerate().map(|(i, v)| v * f(turn * i as f32)).sum::<f32>();
+            let y = click(&mut r);
+            let db = 20.0 * part(f32::cos, &y[..9600]).hypot(part(f32::sin, &y[..9600])).log10();
+            assert!((-13.0..-11.0).contains(&db), "{id}: {db} dB at {hz} Hz");
+        }
+    }
+
+    #[test]
+    fn a_band_that_moves_does_not_click() {
+        let turn = std::f32::consts::TAU * 100.0 / 48_000.0;
+        let tone: Vec<f32> = (0..144_000).map(|i| 0.25 * (turn * i as f32).sin()).collect();
+        // What is left of a stretch when the tone is taken away.
+        let rest = |y: &[f32]| y.windows(3).map(|w| (w[2] - 2.0 * turn.cos() * w[1] + w[0]).abs()).fold(0.0, f32::max);
+        for (id, value) in [("lf_level", -12.0), ("lf_decay", 10.0)] {
+            let mut r = reverb(vec![room(51, 0.8)], 48_000.0, 1);
+            let before = run(&mut r, &[tone[..96_000].to_vec()], 160).remove(0);
+            r.set_param(id, value);
+            let after = run(&mut r, &[tone[96_000..].to_vec()], 160).remove(0);
+            let (before, after) = (rest(&before[72_000..]), rest(&after));
+            assert!(after < 4.0 * before, "{id}: {after}, and {before} while nothing moves");
+        }
     }
 
     #[test]

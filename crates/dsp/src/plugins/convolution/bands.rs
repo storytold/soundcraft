@@ -21,6 +21,8 @@ const FRAME: usize = 2048;
 const HOP: usize = 512;
 /// At most this many frames are kept of a response: a longer one is measured at wider steps.
 const MOST_FRAMES: usize = 1200;
+/// The response sets in where it first comes this close to its loudest sample: before that it's a gap.
+const ONSET: f32 = 0.1;
 /// Nothing is measured below this, against the loudest frame.
 const FLOOR_DB: f32 = -90.0;
 /// A band that is made to ring longer is raised by no more than this.
@@ -33,6 +35,8 @@ const STEP: usize = 64;
 pub struct Ringing {
     /// How long the response is, in seconds.
     pub seconds: f32,
+    /// When it sets in, in seconds. Decay counts from here: a gap before the room is no part of how it rings.
+    pub start: f32,
     /// The time each band takes to fall by 60 dB, in seconds; 0 for a band with nothing in it.
     pub decay: [f32; BANDS],
     /// When each band has sunk into the noise at the response's end, in seconds.
@@ -49,16 +53,16 @@ impl Ringing {
     /// `share` times as long.
     pub fn change_db(&self, b: usize, level: f32, share: f32, seconds: f32) -> f32 {
         let bend = self.bend(b, 1.0, share, 1000.0);
-        level + bend.rate * (seconds * 1000.0).min(bend.until) * 20.0 / std::f32::consts::LN_10
+        level + bend.rate * bend.after(seconds * 1000.0) * 20.0 / std::f32::consts::LN_10
     }
 
     fn bend(&self, b: usize, level: f32, share: f32, sr: f32) -> Bend {
-        let mut bend = Bend { level, ..EVEN };
+        let mut bend = Bend { level, start: self.start * sr, ..EVEN };
         let (Some(&decay), Some(&end)) = (self.decay.get(b), self.end.get(b)) else { return bend };
         if decay > 0.0 && share > 0.0 && (share - 1.0).abs() > 1e-6 {
             bend.rate = -(1000.0_f32.ln()) / (decay * sr) * (1.0 / share - 1.0);
             // Longer raises the band only as far as it can be told from the noise it ends in.
-            bend.until = if bend.rate > 0.0 { (end * sr).min(MOST_GAIN.ln() / bend.rate) } else { f32::MAX };
+            bend.until = if bend.rate > 0.0 { ((end - self.start).max(0.0) * sr).min(MOST_GAIN.ln() / bend.rate) } else { f32::MAX };
         }
         bend
     }
@@ -118,9 +122,12 @@ pub fn analyse(channels: &[&[f32]], sample_rate: f32) -> Ringing {
             (*decay, *end) = (rings, noise.min(seconds));
         }
     }
+    let peak = channels.iter().flat_map(|c| c.iter()).map(|v| sane(*v).abs()).fold(0.0, f32::max);
+    let onset = channels.iter().filter_map(|c| c.iter().position(|v| peak > 0.0 && sane(*v).abs() >= ONSET * peak)).min().unwrap_or(0);
+    let start = onset as f32 / sample_rate;
     let loudest = energy.iter().flatten().copied().fold(0.0, f32::max);
     let db = |e: &f32| if loudest > 0.0 { (10.0 * (e / loudest).max(1e-12).log10()).max(FLOOR_DB) } else { FLOOR_DB };
-    Ringing { seconds, decay, end, step, lines: energy.iter().map(|l| l.iter().map(db).collect()).collect() }
+    Ringing { seconds, start, decay, end, step, lines: energy.iter().map(|l| l.iter().map(db).collect()).collect() }
 }
 
 /// The time `energy`, one value every `step` seconds, takes to fall by 60 dB, and when it sinks
@@ -139,12 +146,13 @@ pub(super) fn ring_time(energy: &[f32], step: f32) -> Option<(f32, f32)> {
     let mut heard = sinks;
     if slope < -0.5 {
         // Many recordings are faded out over noise that is louder than their end. The response stops at the first place
-        // that falls by much less than the 6 dB the line falls from one half of a stretch to the other.
-        let half = ((6.0 / -slope / step).ceil() as usize).max(3);
+        // that falls by much less than the 12 dB the line falls from one half of a stretch to the other. (Over a
+        // shorter one the lowest band, which holds few pitches, is often even by chance.)
+        let half = ((12.0 / -slope / step).ceil() as usize).max(3);
         let mean = |part: &[f32]| level(part.iter().sum::<f32>() / part.len().max(1) as f32);
         let flat = after.windows(2 * half).take(sinks).position(|w| {
             let (first, second) = w.split_at(half);
-            mean(first) < -20.0 && mean(first) - mean(second) < 1.5
+            mean(first) < -20.0 && mean(first) - mean(second) < 3.0
         });
         if let Some(flat) = flat {
             heard = flat.max(1);
@@ -185,7 +193,8 @@ impl Split {
     pub fn new(responses: Vec<Vec<f32>>, sr: f32) -> Vec<Self> {
         let longest = responses.iter().map(Vec::len).max().unwrap_or(0);
         // Room for what the filters ring, so that the end doesn't wrap around to the start.
-        let size = (longest + (0.1 * sr) as usize).next_power_of_two();
+        let room = (0.05 * sr) as usize;
+        let size = (longest + 2 * room).next_power_of_two();
         let mut planner = FftPlanner::<f32>::new();
         let (forward, inverse) = (planner.plan_fft_forward(size), planner.plan_fft_inverse(size));
         let mut spectrum = vec![Complex32::default(); size];
@@ -206,8 +215,13 @@ impl Split {
             inverse.process(&mut part);
             for (c, split) in out.iter_mut().enumerate() {
                 let len = split.whole.len();
+                let side = |v: &Complex32| if c == 0 { v.re } else { v.im };
                 if let Some(slot) = split.lower.get_mut(band) {
-                    *slot = part.iter().take(len).map(|v| if c == 0 { v.re } else { v.im }).collect();
+                    *slot = part.iter().take(len).map(side).collect();
+                    // The filters ring before a sound as well as after it. What they ring before the response begins
+                    // would be lost, and with it half of each band of a direct sound at its start: it's folded over.
+                    let before = part.iter().skip(size - room).rev().map(side);
+                    slot.iter_mut().skip(1).zip(before).for_each(|(v, b)| *v += b);
                 }
             }
         }
@@ -238,16 +252,25 @@ impl Split {
     }
 }
 
-/// How loud each band plays over the response: `level * exp(rate * t)`, no further than `until`.
+/// How loud each band plays over the response: `level * exp(rate * t)`, `t` counted from `start` and no further than
+/// `until`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct Bend {
     level: f32,
     /// Per sample.
     rate: f32,
+    start: f32,
     until: f32,
 }
 
-const EVEN: Bend = Bend { level: 1.0, rate: 0.0, until: 0.0 };
+impl Bend {
+    /// For how long the band has been changed at `t`.
+    fn after(&self, t: f32) -> f32 {
+        (t - self.start).clamp(0.0, self.until)
+    }
+}
+
+const EVEN: Bend = Bend { level: 1.0, rate: 0.0, start: 0.0, until: 0.0 };
 
 /// What the bands' controls make of the response.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -268,7 +291,7 @@ impl Shape {
     }
 
     pub fn is_neutral(&self) -> bool {
-        self.0.iter().all(|b| *b == EVEN)
+        self.0.iter().all(|b| b.level == 1.0 && b.rate == 0.0)
     }
 
     /// The gain of band `b` at sample `at`, and by how much it changes from sample to sample there.
@@ -277,7 +300,7 @@ impl Shape {
         if bend.rate == 0.0 {
             return (bend.level, 0.0);
         }
-        let of = |t: f32| bend.level * (bend.rate * t.min(bend.until)).exp();
+        let of = |t: f32| bend.level * (bend.rate * bend.after(t)).exp();
         let now = of(at as f32);
         (now, (of((at + STEP) as f32) - now) / STEP as f32)
     }
