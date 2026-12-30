@@ -188,7 +188,7 @@ pub fn sample_strip(app: &mut SoundApp, ui: &mut Ui, tid: TrackId, ins: &Insert)
     ui.label(egui::RichText::new(info).font(mono(11.0)).color(t.text_dim));
     let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width().max(300.0), 96.0), Sense::click_and_drag());
     let p = ui.painter_at(r);
-    p.rect_filled(r, 4.0, t.playlist_bg);
+    p.rect_filled(r, 4.0, t.playlist_lane);
     p.rect_stroke(r, 4.0, Stroke::new(1.0, t.border), StrokeKind::Inside);
     let grab_id = ui.scope_id().with(("sample_marker", tid.0));
     // Where the primary button went down: `press_origin` is that of the latest press of any button.

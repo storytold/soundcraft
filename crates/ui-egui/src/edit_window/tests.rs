@@ -476,7 +476,7 @@ fn every_track_comments_field_is_named_for_its_track() {
         move |ui, app: &mut SoundApp| {
             for (i, track) in tracks.iter().enumerate() {
                 let r = Rect::from_min_size(pos2(i as f32 * 200.0, 0.0), vec2(180.0, 80.0));
-                header_column(app, ui, track, "comments", r, Color32::BLACK);
+                header_column(app, ui, track, "comments", r);
             }
         },
         app,
@@ -487,6 +487,29 @@ fn every_track_comments_field_is_named_for_its_track() {
     }
 }
 
+/// The comments column shows a box only while its field has the focus, and a click low in the column gives it that.
+#[test]
+fn the_comments_box_shows_only_while_it_is_edited() {
+    let app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, crate::Services::default());
+    let r = Rect::from_min_size(pos2(0.0, 0.0), vec2(180.0, 80.0));
+    let mut h = Harness::new_ui_state(
+        move |ui, app: &mut SoundApp| {
+            let track = app.engine.session().tracks[0].clone();
+            header_column(app, ui, &track, "comments", r);
+        },
+        app,
+    );
+    let boxed = |h: &Harness<SoundApp>| h.output().shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(b) if b.stroke.width > 0.0));
+    h.run();
+    assert!(!boxed(&h), "an untouched comment shows no box");
+    let low = pos2(r.center().x, r.max.y - 8.0);
+    h.hover_at(low);
+    h.drag_at(low);
+    h.drop_at(low);
+    h.run_steps(3);
+    assert!(boxed(&h), "clicking the column shows the box");
+}
+
 #[test]
 fn a_text_pasted_into_the_comments_column_ends_where_a_comment_does() {
     let app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, crate::Services::default());
@@ -494,7 +517,7 @@ fn a_text_pasted_into_the_comments_column_ends_where_a_comment_does() {
     let mut h = Harness::new_ui_state(
         |ui, app: &mut SoundApp| {
             let track = app.engine.session().tracks[0].clone();
-            header_column(app, ui, &track, "comments", Rect::from_min_size(pos2(0.0, 0.0), vec2(180.0, 80.0)), Color32::BLACK);
+            header_column(app, ui, &track, "comments", Rect::from_min_size(pos2(0.0, 0.0), vec2(180.0, 80.0)));
         },
         app,
     );
@@ -5809,8 +5832,7 @@ fn with_transparency_a_selected_clips_waveform_reads_on_what_shows() {
     h.run_steps(2);
     let (s, tl) = (h.state().engine.session(), timeline(&h));
     let r = Rect::from_x_y_ranges(x_of(s, tl, clip.start)..=x_of(s, tl, clip.end()), lane.y_range());
-    let track = s.track(tid).unwrap();
-    let (_, lane_bg) = crate::theme::track_backgrounds(track.color, true, h.state().ui.track_tint);
+    let lane_bg = Tokens::current().playlist_bg;
     let wave = clip_colors([0, 0, 0], true).2;
     let near = |a: Rect, b: Rect| (a.min - b.min).length() < 1.5 && (a.max - b.max).length() < 1.5;
     let body = h.output().shapes.iter().find_map(|c| match &c.shape {
@@ -6220,6 +6242,34 @@ fn a_click_or_enter_on_a_take_uses_the_selection_there_or_else_the_clip() {
             assert!(announced(&h, "No clip there: the main playlist stays as it is"));
         }
     }
+}
+
+/// A stereo audio lane has a line across its middle, where the waveforms of its two channels meet; a mono lane has none,
+/// and neither does a stereo one that shows automation instead.
+#[test]
+fn a_stereo_lane_is_divided_between_its_channels_while_it_shows_waveforms() {
+    // Empty tracks: a clip draws over the lane.
+    let mut engine = soundcraft_engine::Engine::default();
+    let [stereo, mono] = ["stereo", "mono"].map(|format| {
+        let made = engine.execute("track.new", &json!({"kind": "audio", "format": format, "count": 1})).unwrap();
+        TrackId(made["tracks"][0].as_u64().unwrap())
+    });
+    let mut h = harness_with(engine);
+    let divided = |h: &Harness<SoundApp>, id: TrackId| {
+        let s = h.state().engine.session_arc();
+        let i = row_ids(h).iter().position(|row| *row == id).unwrap();
+        let tl = timeline(h);
+        let middle = lane_rect(&s, s.track(id).unwrap(), row(h, i), tl).center().y;
+        h.output().shapes.iter().any(|c| match &c.shape {
+            Shape::LineSegment { points: [a, b], .. } => a.y == b.y && (a.y - middle).abs() < 1.0 && a.x <= tl.min.x && b.x >= tl.max.x,
+            _ => false,
+        })
+    };
+    assert!(divided(&h, stereo), "a stereo lane is divided");
+    assert!(!divided(&h, mono), "a mono lane is not");
+    h.state_mut().run("track.view", json!({"track": stereo.0, "view": "volume"})).unwrap();
+    h.run_steps(2);
+    assert!(!divided(&h, stereo), "nor is an automation lane");
 }
 
 /// The edit cursor stands still beside the moving playback line while playing: in both themes
@@ -7722,7 +7772,7 @@ fn the_folder_icon_outline_and_focus_rings_read_on_any_track_colour_in_both_them
         let greys = (0..=255u8).map(|v| Color32::from_rgb(v, v, v));
         let colours =
             [[255, 255, 255], [255, 255, 0], [0, 0, 255], [255, 0, 0], [0, 255, 0], [64, 132, 196]].map(|[r, g, b]| Color32::from_rgb(r, g, b));
-        for bg in greys.chain(colours).chain([t.panel_bg2, t.header_selected, t.accent]) {
+        for bg in greys.chain(colours).chain([t.panel_bg2, t.accent]) {
             // A folder button's icon and ring cross the header and the lighter tab painted on it.
             let tab = crate::widgets::shade(bg, super::tracks::FOLDER_TAB_LIGHTEN);
             let outline = super::header::outline_on(&[bg, tab], &t);

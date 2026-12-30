@@ -210,8 +210,6 @@ pub struct Tokens {
     pub visible_dot: Color32,
     /// Big Counter background.
     pub big_counter_bg: Color32,
-    /// Edit-window track header, selected.
-    pub header_selected: Color32,
     /// Mix-window strip, selected.
     pub strip_selected: Color32,
     /// Marker names on the marker ruler.
@@ -496,16 +494,16 @@ impl Tokens {
         tempo_ruler: Color32::from_rgb(46, 116, 78),
         meter_ruler: Color32::from_rgb(44, 108, 140),
         marker_ruler: Color32::from_rgb(46, 46, 48),
-        playlist_bg: Color32::from_rgb(36, 36, 37),
-        playlist_alt: Color32::from_rgb(40, 40, 41),
-        grid_line: Color32::from_rgb(52, 52, 54),
-        bar_line: Color32::from_rgb(66, 66, 70),
+        playlist_bg: Color32::from_rgb(84, 84, 85),
+        playlist_alt: Color32::from_rgb(91, 91, 92),
+        grid_line: Color32::from_rgb(101, 101, 112),
+        bar_line: Color32::from_rgb(128, 128, 154),
         selection_veil: Color32::from_rgba_premultiplied(20, 20, 20, 20),
         selection_edge: Color32::from_rgb(236, 236, 238),
         selection_edge_inner: Color32::from_rgb(16, 16, 18),
         playhead: Color32::from_rgb(232, 60, 50),
-        insertion: Color32::from_rgb(230, 230, 230),
-        playback: Color32::from_rgb(140, 140, 142),
+        insertion: Color32::from_rgb(255, 255, 255),
+        playback: Color32::from_rgb(163, 163, 164),
         solo: Color32::from_rgb(222, 196, 52),
         mute: Color32::from_rgb(232, 148, 40),
         rec: Color32::from_rgb(214, 52, 46),
@@ -540,7 +538,6 @@ impl Tokens {
         row_selected: Color32::from_rgb(52, 70, 96),
         visible_dot: Color32::from_rgb(200, 200, 200),
         big_counter_bg: Color32::from_rgb(0, 0, 0),
-        header_selected: Color32::from_rgb(52, 58, 66),
         strip_selected: Color32::from_rgb(54, 58, 64),
         marker_text: Color32::from_rgb(236, 236, 236),
         playlist_lane: Color32::from_rgb(30, 30, 31),
@@ -629,10 +626,10 @@ impl Tokens {
         tempo_ruler: Color32::from_rgb(92, 156, 112),
         meter_ruler: Color32::from_rgb(80, 144, 172),
         marker_ruler: Color32::from_rgb(186, 189, 194),
-        playlist_bg: Color32::from_rgb(210, 212, 216),
-        playlist_alt: Color32::from_rgb(202, 204, 208),
-        grid_line: Color32::from_rgb(188, 191, 196),
-        bar_line: Color32::from_rgb(162, 166, 172),
+        playlist_bg: Color32::from_rgb(228, 230, 233),
+        playlist_alt: Color32::from_rgb(220, 222, 226),
+        grid_line: Color32::from_rgb(206, 209, 213),
+        bar_line: Color32::from_rgb(178, 182, 188),
         selection_veil: Color32::from_rgba_premultiplied(110, 110, 110, 110),
         selection_edge: Color32::from_rgb(28, 29, 33),
         selection_edge_inner: Color32::from_rgb(250, 250, 252),
@@ -673,7 +670,6 @@ impl Tokens {
         row_selected: Color32::from_rgb(174, 196, 226),
         visible_dot: Color32::from_rgb(86, 89, 96),
         big_counter_bg: Color32::from_rgb(224, 226, 228),
-        header_selected: Color32::from_rgb(184, 200, 224),
         strip_selected: Color32::from_rgb(184, 200, 224),
         marker_text: Color32::from_rgb(24, 25, 28),
         playlist_lane: Color32::from_rgb(200, 202, 206),
@@ -992,20 +988,6 @@ pub fn wants_light(mode: ThemeMode, os: Option<egui::Theme>) -> bool {
         ThemeMode::Dark => false,
         ThemeMode::System => os == Some(egui::Theme::Light),
     }
-}
-
-/// A track's header and lane backgrounds in the Edit window, tinted with its colour by `tint` (0..1).
-pub fn track_backgrounds(color: [u8; 3], selected: bool, tint: f32) -> (Color32, Color32) {
-    let t = Tokens::current();
-    let k = tint.clamp(0.0, 1.0);
-    if k <= 0.0 {
-        return if selected { (t.header_selected, t.playlist_alt) } else { (t.panel_bg2, t.playlist_bg) };
-    }
-    let c = rgb(color);
-    let header = t.panel_bg2.lerp_to_gamma(c, k * 0.55);
-    let header = if selected { crate::widgets::shade(header, 0.1) } else { header };
-    let lane = if selected { t.playlist_alt } else { t.playlist_bg }.lerp_to_gamma(c, k * 0.2);
-    (header, lane)
 }
 
 /// Track colours tinted for clip bodies: (body, bar, waveform).
@@ -1582,12 +1564,6 @@ mod tests {
     }
 
     #[test]
-    fn prefs_saved_before_track_tint_get_the_default() {
-        let ui: UiState = serde_json::from_value(json!({"theme": "light"})).unwrap();
-        assert!((ui.track_tint - 0.5).abs() < f32::EPSILON);
-    }
-
-    #[test]
     fn modes_round_trip_through_prefs() {
         for mode in ThemeMode::ALL {
             assert_eq!(ThemeMode::parse(mode.id()), Some(mode));
@@ -1903,6 +1879,8 @@ mod tests {
                 ("dimmed text on a selector", t.text_dim, slot),
                 ("an active counter key", t.mode_on_text, t.mode_on),
                 ("an idle counter key", t.mode_off_text, t.counter_off),
+                ("the name on an automation lane", t.text, t.playlist_bg),
+                ("a prompt where a waveform goes", t.text_dim, t.playlist_lane),
                 ("the tempo ruler", t.marker_text, t.tempo_ruler),
                 ("the meter ruler", t.marker_text, t.meter_ruler),
             ];

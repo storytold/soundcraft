@@ -366,15 +366,14 @@ pub(super) fn draw_live_midi_take(app: &SoundApp, painter: &egui::Painter, s: &S
     }
 }
 
-/// The translucent white or black that turns `bg` into `line`, so grid lines also show over clips.
+/// The most see-through colour that turns `bg` into `line`, so grid lines also show over clips and keep their tint.
 fn grid_veil(line: Color32, bg: Color32) -> Color32 {
-    let level = |c: Color32| (f32::from(c.r()) + f32::from(c.g()) + f32::from(c.b())) / 3.0;
-    let (l, b) = (level(line), level(bg));
-    if l > b {
-        Color32::from_white_alpha(((l - b) / (255.0 - b) * 255.0).round() as u8)
-    } else {
-        Color32::from_black_alpha(((b - l) / b.max(1.0) * 255.0).round() as u8)
-    }
+    let channels = [(line.r(), bg.r()), (line.g(), bg.g()), (line.b(), bg.b())].map(|(l, b)| (f32::from(l), f32::from(b)));
+    // Each channel needs this much cover to get from `bg` to `line`, lighter or darker.
+    let cover = |(l, b): (f32, f32)| if l > b { (l - b) / (255.0 - b) } else { (b - l) / b.max(1.0) };
+    let alpha = channels.map(cover).into_iter().fold(0.0, f32::max);
+    let [r, g, b] = channels.map(|(l, b)| (l - b * (1.0 - alpha)).round().clamp(0.0, 255.0) as u8);
+    Color32::from_rgba_premultiplied(r, g, b, (alpha * 255.0).round() as u8)
 }
 
 /// What `draw_clip` draws into: the app, painter and session, and the track lane the clips sit on.

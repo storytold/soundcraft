@@ -332,6 +332,22 @@ fn describe_folder_preview(
     });
 }
 
+/// How much darker than its lane the line between two channels is.
+const CHANNEL_DIVIDER_SHADE: f32 = -0.4;
+/// The least height of a channel's part of the lane that still gets lines around it.
+const MIN_DIVIDED_CHANNEL_H: f32 = 6.0;
+
+/// Where an audio track's lane has a line between two channels: where its clips' waveforms divide, in the views that
+/// show them. None in a lane too low to tell the channels apart.
+fn channel_dividers(track: &Track, lane: Rect) -> impl Iterator<Item = f32> {
+    let waveforms = track.kind == TrackKind::Audio && matches!(track.view.as_str(), "waveform" | "clip_gain" | "playlists");
+    let n = if waveforms { track.channels().max(1) } else { 1 };
+    // A clip's body is a point inside the lane at the top and bottom.
+    let body = lane.shrink2(vec2(0.0, 1.0));
+    let h = body.height() / n as f32;
+    (1..n).filter(move |_| h >= MIN_DIVIDED_CHANNEL_H).map(move |k| body.min.y + h * k as f32)
+}
+
 /// Draw one track: its header, optional columns and lane, with grid positions shared by all lanes
 /// in the current frame. The header is the same width for every track (the widest meter shown):
 /// what the row leaves of the header column `tl` starts after, once the columns take theirs.
@@ -344,7 +360,9 @@ pub(super) fn track_row(app: &mut SoundApp, ui: &mut Ui, id: TrackId, row: Rect,
     let selected = s.edit.selected_tracks.contains(&id);
     let head_w = tl.min.x - row.min.x - cols.iter().map(|c| c.3).sum::<f32>();
     let head = Rect::from_min_max(row.min, pos2(row.min.x + head_w, row.max.y));
-    let (head_bg, lane_bg) = crate::theme::track_backgrounds(track.color, selected, app.ui.track_tint);
+    // Neutral for every track, selected or not: the colour strip and the clips show its colour, the name plate its
+    // selection.
+    let (head_bg, lane_bg) = (t.panel_bg2, t.playlist_bg);
     let mut x = head.max.x;
     let list = app.ui.insert_slots == crate::mix_window::InsertLayout::List;
     let mut inserts = cols.iter().filter(|c| list && is_insert_column(c.0)).count();
@@ -358,7 +376,17 @@ pub(super) fn track_row(app: &mut SoundApp, ui: &mut Ui, id: TrackId, row: Rect,
             x += w;
             continue;
         }
-        header_column(app, ui, track, col, Rect::from_min_size(pos2(x, row.min.y), vec2(w, row.height())), head_bg);
+        header_column(app, ui, track, col, Rect::from_min_size(pos2(x, row.min.y), vec2(w, row.height())));
+        x += w;
+    }
+    // A line at the left of each column, under its title's.
+    let mut x = head.max.x;
+    for (i, &(col, _, _, w)) in cols.iter().enumerate() {
+        // One insert list spans its columns, with no lines inside it.
+        let in_list = list && is_insert_column(col) && i > 0 && is_insert_column(cols[i - 1].0);
+        if !in_list {
+            ui.painter().vline(x + 0.5, row.y_range(), Stroke::new(1.0, t.border));
+        }
         x += w;
     }
     let main_h = app.engine.shown_height(track).points();
@@ -384,6 +412,9 @@ pub(super) fn track_row(app: &mut SoundApp, ui: &mut Ui, id: TrackId, row: Rect,
     ui.painter().vline(tl.min.x - 0.5, row.y_range(), Stroke::new(1.0, t.border));
     let painter = ui.painter().with_clip_rect(bounds);
     painter.rect_filled(lane, 0.0, lane_bg);
+    for y in channel_dividers(track, lane) {
+        painter.hline(lane.x_range(), y, Stroke::new(1.0, crate::widgets::shade(lane_bg, CHANNEL_DIVIDER_SHADE)));
+    }
     let s = app.engine.session_arc();
     // Shown grid lines go over the clips; otherwise the bar lines stay behind them.
     if !s.edit.grid_lines {

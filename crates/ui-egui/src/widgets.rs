@@ -26,7 +26,7 @@ pub fn vgradient(p: &Painter, r: Rect, top: Color32, bottom: Color32) {
 }
 
 /// A rounded rectangle shaded from `top` to `bottom`, with egui's anti-aliased edges.
-pub fn rounded_vgradient(p: &Painter, r: Rect, radius: f32, top: Color32, bottom: Color32) {
+pub fn rounded_vgradient(p: &Painter, r: Rect, radius: impl Into<egui::CornerRadius>, top: Color32, bottom: Color32) {
     let options = p.ctx().tessellation_options(|o| *o);
     let mut tessellator = egui::epaint::Tessellator::new(p.pixels_per_point(), options, [1, 1], Vec::new());
     let mut mesh = Mesh::default();
@@ -46,6 +46,23 @@ pub fn raised_key(p: &Painter, r: Rect, faces: [Color32; 2], hovered: bool) -> C
     rounded_vgradient(p, r.shrink(1.0), 2.0, top, bottom);
     p.hline(r.min.x + 2.0..=r.max.x - 2.0, r.min.y + 1.5, Stroke::new(1.0, shade(top, 0.17)));
     top
+}
+
+/// The dark rim behind a button made of several segments that fill `r`, drawn before them.
+pub fn segments_rim(p: &Painter, r: Rect) {
+    p.rect_filled(r.expand(1.0), 3.0, shade(Tokens::current().slot_well, -0.3));
+}
+
+/// One segment of a button drawn like a [`raised_key`], flush with its neighbours: rounded only at the button's
+/// `first` and `last` ends, with a lit line at its left edge where it meets the segment before.
+pub fn key_segment(p: &Painter, r: Rect, faces: [Color32; 2], hovered: bool, [first, last]: [bool; 2]) {
+    let [top, bottom] = if hovered { faces.map(|c| shade(c, 0.06)) } else { faces };
+    let end = |round: bool| if round { 2 } else { 0 };
+    rounded_vgradient(p, r, egui::CornerRadius { nw: end(first), sw: end(first), ne: end(last), se: end(last) }, top, bottom);
+    p.hline(r.x_range(), r.min.y + 0.5, Stroke::new(1.0, shade(top, 0.17)));
+    if !first {
+        p.vline(r.min.x + 0.5, r.y_range(), Stroke::new(1.0, shade(top, 0.25)));
+    }
 }
 
 /// A groove across a raised key whose face starts at `top`: a dark line, then a light one.

@@ -640,6 +640,45 @@ fn the_io_columns_route_menus_stay_open_while_searching() {
     assert!(h.query_by_label("no output").is_some(), "a click in the menu's search closed the Output menu");
 }
 
+/// A shorter header folds its controls together instead of dropping them: the keys move beside the name on the
+/// shortest tracks, and the view and automation mode stay for as long as there is a second row.
+#[test]
+fn a_shorter_track_header_folds_its_controls_together() {
+    const KEYS: [&str; 4] = ["Record enable for Kick", "Input monitoring for Kick", "Solo for Kick", "Mute for Kick"];
+    const SELECTORS: [&str; 2] = ["Track view for Kick", "Automation mode for Kick"];
+    for (height, selectors) in [(json!("micro"), false), (json!("mini"), false), (json!("small"), true), (json!(75), true), (json!("medium"), true)] {
+        let (mut h, id, _) = harness("Kick", "medium", "view.edit_io");
+        h.state_mut().run("track.height", json!({"tracks": [id.0], "height": height})).unwrap();
+        for _ in 0..4 {
+            step(&mut h);
+        }
+        let row = h.state().edit_layout.rows.iter().find(|(t, _)| *t == id.0).unwrap().1;
+        let header = Rect::from_min_max(pos2(row[0], row[1]), pos2(row[0] + HEADER_W, row[3]));
+        let name = h.get_by_label("Kick track name").rect();
+        let mut shown: Vec<Rect> = KEYS.iter().map(|key| h.get_by_label(key).rect()).collect();
+        assert_eq!(shown[0].min.y < name.max.y, !selectors, "{height}: the keys sit beside the name only without a second row");
+        for label in SELECTORS {
+            let selector = h.query_by_label(label);
+            assert_eq!(selector.is_some(), selectors, "{height}: {label}");
+            shown.extend(selector.map(|s| s.rect()));
+        }
+        shown.push(name);
+        for (i, a) in shown.iter().enumerate() {
+            assert!(header.expand(0.1).contains_rect(*a), "{height}: {a:?} leaves {header:?}");
+            assert!(shown[..i].iter().all(|b| !a.shrink(0.1).intersects(*b)), "{height}: {a:?} covers another control");
+        }
+
+        click(&mut h, shown[3].center());
+        assert!(kick(&h).mixer.mute, "{height}: the mute key works");
+        if selectors {
+            click(&mut h, shown[5].center());
+            let write = h.get_by_label("write").rect().center();
+            click(&mut h, write);
+            assert_eq!(kick(&h).mixer.automation_mode.label(), "write", "{height}");
+        }
+    }
+}
+
 #[test]
 fn small_edit_io_keeps_routes_and_readouts_usable() {
     for height in ["small", "medium"] {

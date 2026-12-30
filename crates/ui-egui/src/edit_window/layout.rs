@@ -22,12 +22,13 @@ pub(super) type Column = (&'static str, &'static str, &'static str, f32);
 /// Every optional column, left to right.
 pub(super) fn columns() -> impl Iterator<Item = Column> {
     let inserts = INSERT_SECTIONS.iter().map(|s| (s.id, s.label, s.title, PLUGIN_COLUMN_W));
-    std::iter::once(("instruments", "Instruments", "INSTRUMENT", PLUGIN_COLUMN_W)).chain(inserts).chain([
-        ("sends_ae", "Sends A-E", "SENDS A-E", PLUGIN_COLUMN_W),
-        ("sends_fj", "Sends F-J", "SENDS F-J", PLUGIN_COLUMN_W),
-        ("io", "I/O", "I/O", 94.0),
-        ("comments", "Comments", "COMMENTS", COLUMN_W),
-    ])
+    [("comments", "Comments", "COMMENTS", COLUMN_W), ("instruments", "Instruments", "INSTRUMENT", PLUGIN_COLUMN_W)].into_iter().chain(inserts).chain(
+        [
+            ("sends_ae", "Sends A-E", "SENDS A-E", PLUGIN_COLUMN_W),
+            ("sends_fj", "Sends F-J", "SENDS F-J", PLUGIN_COLUMN_W),
+            ("io", "I/O", "I/O", 94.0),
+        ],
+    )
 }
 
 /// Whether column `id` holds insert slots.
