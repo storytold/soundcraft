@@ -1000,7 +1000,7 @@ fn recovering_with_an_offline_media_folder_keeps_the_take_across_save_as() {
         placement_offset: 0,
         record_offset: 0,
         rate: 48_000,
-        takes: vec![Take { track, path: take, channels: 1 }],
+        takes: vec![Take { track, path: take, channels: 1, bus: false }],
         new_playlists: false,
     };
     let writer = Autosaver::new(root.clone());

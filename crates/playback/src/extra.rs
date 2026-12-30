@@ -154,6 +154,13 @@ impl Feed {
         }
     }
 
+    /// The hardware outputs the device plays right now: those it opened, once it has asked for
+    /// audio and for as long as it does.
+    pub(crate) fn playing_outputs(&self) -> Option<std::ops::Range<usize>> {
+        let playing = matches!(self.state(), ExtraState::Playing | ExtraState::Narrow);
+        playing.then(|| self.first..self.first + self.opened.load(Ordering::Relaxed))
+    }
+
     /// Whether the device opened a channel for hardware output `c` (from 0).
     fn plays(&self, c: usize) -> bool {
         (self.first..self.first + self.opened.load(Ordering::Relaxed)).contains(&c)

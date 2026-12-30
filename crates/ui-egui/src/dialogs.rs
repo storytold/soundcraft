@@ -1483,6 +1483,17 @@ fn show_batch_rename(app: &mut SoundApp, ctx: &egui::Context, mut dialog: Box<cr
     }
 }
 
+/// Strip Silence keeps the values it shows, however it closes: Escape, Cancel or one of its actions.
+fn keep_strip_values(app: &mut SoundApp, d: &Dialog) {
+    match d {
+        Dialog::StripSilence { threshold, min_ms, pre_ms, post_ms } => {
+            app.dialogs.strip_values = StripValues([*threshold, *min_ms, *pre_ms, *post_ms])
+        }
+        Dialog::StripSilenceRename { strip, .. } => app.dialogs.strip_values = StripValues(*strip),
+        _ => {}
+    }
+}
+
 /// Show the open dialog, if any.
 pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
     let ctx = &ui.ctx().clone();
@@ -1899,14 +1910,7 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
         esc |= closed;
         None
     };
-    // Strip Silence keeps the values it shows, however it closes: Escape, Cancel or one of its actions.
-    match &d {
-        Dialog::StripSilence { threshold, min_ms, pre_ms, post_ms } => {
-            app.dialogs.strip_values = StripValues([*threshold, *min_ms, *pre_ms, *post_ms])
-        }
-        Dialog::StripSilenceRename { strip, .. } => app.dialogs.strip_values = StripValues(*strip),
-        _ => {}
-    }
+    keep_strip_values(app, &d);
     if esc || ctx.memory(|m| m.data.get_temp::<bool>(egui::Id::unique("dlg_cancel")).unwrap_or(false)) {
         keep = false;
         action = None;
@@ -2415,6 +2419,8 @@ fn afl_pfl_path_prompt(app: &mut SoundApp, ui: &mut egui::Ui, enter: bool) -> bo
     if ok {
         app.ui.show_io_setup = true;
         app.focus_afl_pfl_path = true;
+        // The row takes the keys: closing the prompt must not give them back to where they were.
+        (app.dialogs.return_focus, app.dialogs.focused_at_open) = (None, None);
     }
     !ok
 }

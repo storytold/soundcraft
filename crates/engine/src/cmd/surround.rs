@@ -39,7 +39,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Main Output Format",
             [],
             None,
-            "{format: stereo|LCR|Quad|5.0|5.1|6.1|7.0|7.1|7.1.2|5.1.4|7.1.4|9.1.6|1st Order Ambisonics…}",
+            "{format: stereo|LCR|Quad|5.0|5.1|6.1|7.0|7.1|7.1.2|5.1.4|7.1.4|9.1.6|1st Order Ambisonics…} — a main output named Out 1-N takes the new width's name, unless another output or a bus has it. Returns format, channels, output and, when the new name brings PFL into effect, cleared (the solos cleared first)",
             always,
             main_format
         ),
@@ -115,12 +115,16 @@ fn send_slot(p: &Value) -> Option<usize> {
 pub fn set_main_format(s: &mut Session, fmt: ChannelFormat) {
     let n = fmt.channels();
     let new_name = format!("Out 1-{n}");
+    // Routes and the AFL/PFL path find an output by its name: a name another output or a bus holds
+    // is not the main output's to take.
+    let taken = s.outputs.iter().skip(1).any(|o| o.name.eq_ignore_ascii_case(&new_name)) || s.bus_by_name(&new_name).is_some();
     match s.outputs.first_mut() {
         Some(o) => {
             o.format = fmt;
-            // Rename the default-style "Out 1-N" path to the new width; custom names stay.
+            // Rename the default-style "Out 1-N" path to the new width, unless that name is taken;
+            // custom names stay.
             let default_style = o.name.strip_prefix("Out 1-").is_some_and(|x| x.parse::<usize>().is_ok());
-            if default_style && o.name != new_name {
+            if default_style && o.name != new_name && !taken {
                 let old = std::mem::replace(&mut o.name, new_name.clone());
                 super::afl_pfl::follow_output(s, &old, Some(&new_name));
                 for t in &mut s.tracks {
@@ -170,9 +174,15 @@ fn main_format(e: &mut Engine, p: &Value) -> Result<Value> {
         return Err(bad(id, format!("the main output must have 2 to 16 channels (`{}` has {})", fmt.label(), fmt.channels())));
     }
     let before = e.session_arc();
+    let mode = soundcraft_mix::listen_mode(&before);
     set_main_format(e.session_mut(), fmt);
     e.replace_rewidened_states(&before);
-    Ok(json!({"format": fmt.label(), "channels": fmt.channels(), "output": e.session().outputs.first().map(|o| o.name.clone())}))
+    let mut out = json!({"format": fmt.label(), "channels": fmt.channels(), "output": e.session().outputs.first().map(|o| o.name.clone())});
+    // The main output's new name can be the one the AFL/PFL path holds, and bring a stored PFL into effect.
+    if super::afl_pfl::history_brings_solos_into_pfl(e.session(), mode) {
+        out["cleared"] = json!(super::afl_pfl::clear_for_pfl(e.session_mut(), mode));
+    }
+    Ok(out)
 }
 
 #[cfg(test)]

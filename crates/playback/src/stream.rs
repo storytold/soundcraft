@@ -238,6 +238,9 @@ where
             }
             let clock = crate::latency::clock_still_usable(shared_clock, device_latency, moved.load(std::sync::atomic::Ordering::Relaxed));
             state.playback_clock = crate::latency::playback_clock(info, device_latency, clock);
+            // A further device can be missing, gone or not answering: an AFL/PFL path on it is then
+            // not heard, and mutes nothing.
+            state.set_playable(frame, &feeds);
             for (index, out) in data.chunks_mut(chunk).enumerate() {
                 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
                 {

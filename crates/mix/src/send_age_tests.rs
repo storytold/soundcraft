@@ -156,7 +156,7 @@ fn clips_around_a_punch_do_not_rest_while_the_bus_is_silent() {
         armed_input: ArmedInput::Punch { from: 4, to: 8 },
         bus_pos: 0,
     };
-    let blk = Block { pos: 0, start: Some(0), frames: 16, soloed_out: false };
+    let blk = Block { pos: 0, start: Some(0), frames: 16, soloed_out: false, pre_tap: false, solo_ramp: None };
     let mut rests = |kind: TrackKind| {
         let id = s.add_track(kind, ChannelFormat::Mono, None);
         let t = s.track_mut(id).unwrap();

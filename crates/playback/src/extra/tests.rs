@@ -245,6 +245,23 @@ fn outputs_of_a_device_that_is_opening_are_not_confirmed() {
     }
 }
 
+/// The mix gets a further device's outputs only while it plays them: an AFL/PFL path on one that
+/// does not is heard nowhere, and mutes nothing.
+#[test]
+fn only_a_device_that_plays_gives_the_mix_its_outputs() {
+    let feed = Feed::new(2, 4);
+    let silent = [ExtraState::Opening, ExtraState::Unavailable, ExtraState::Lost, ExtraState::Taken, ExtraState::NotAnswering];
+    for state in silent {
+        feed.set_state(state);
+        assert_eq!(feed.playing_outputs(), None, "{state:?}");
+    }
+    feed.set_state(ExtraState::Playing);
+    assert_eq!(feed.playing_outputs(), Some(2..6));
+    feed.set_state(ExtraState::Narrow);
+    feed.opened.store(2, Ordering::Relaxed);
+    assert_eq!(feed.playing_outputs(), Some(2..4), "the two it opened");
+}
+
 #[test]
 fn the_main_device_and_the_further_ones_each_get_their_outputs() {
     let feed = Arc::new(Feed::new(3, 1));

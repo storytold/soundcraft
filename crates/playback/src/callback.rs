@@ -1532,6 +1532,12 @@ impl AudioState {
         self.mix.set_main_device_outputs(main);
     }
 
+    /// Tell the mix which outputs play in this callback: the main device's first `main`, and those
+    /// of the further devices' `feeds` that play now. No allocation.
+    pub(crate) fn set_playable(&mut self, main: usize, feeds: &[Arc<super::extra::Feed>]) {
+        self.mix.set_playable_outputs(main, feeds.iter().filter_map(|feed| feed.playing_outputs()));
+    }
+
     /// Tell the mix how many output channels the device has, before it plays or when it changes.
     pub(crate) fn set_hardware_channels(&mut self, channels: usize) {
         self.mix.set_hardware_channels(channels);

@@ -93,7 +93,11 @@ struct Larger {
     listen_folders: Vec<(BusId, usize)>,
     listen_heard: Vec<TrackId>,
     listen_seen: Vec<bool>,
+    listen_expanded: Vec<bool>,
     listen_stack: Vec<usize>,
+    listen_back_seen: Vec<bool>,
+    listen_back_expanded: Vec<bool>,
+    listen_back_stack: Vec<usize>,
     on_main: Vec<Option<usize>>,
 }
 
@@ -352,7 +356,11 @@ impl MixEngine {
             swap_larger_vec(&mut self.listen.folders, &mut l.listen_folders);
             swap_larger_vec(&mut self.listen.heard, &mut l.listen_heard);
             swap_larger_vec(&mut self.listen.walk.seen, &mut l.listen_seen);
+            swap_larger_vec(&mut self.listen.walk.expanded, &mut l.listen_expanded);
             swap_larger_vec(&mut self.listen.walk.stack, &mut l.listen_stack);
+            swap_larger_vec(&mut self.listen.walk_back.seen, &mut l.listen_back_seen);
+            swap_larger_vec(&mut self.listen.walk_back.expanded, &mut l.listen_back_expanded);
+            swap_larger_vec(&mut self.listen.walk_back.stack, &mut l.listen_back_stack);
             swap_larger_vec(&mut self.on_main, &mut l.on_main);
         }
         self.offered.clip_fx_current = true;
@@ -671,7 +679,11 @@ impl Larger {
             listen_folders: Vec::with_capacity(tracks),
             listen_heard: Vec::with_capacity(tracks),
             listen_seen: Vec::with_capacity(tracks),
+            listen_expanded: Vec::with_capacity(tracks),
             listen_stack: Vec::with_capacity(tracks),
+            listen_back_seen: Vec::with_capacity(tracks),
+            listen_back_expanded: Vec::with_capacity(tracks),
+            listen_back_stack: Vec::with_capacity(tracks),
             on_main: Vec::with_capacity(tracks),
         })
     }

@@ -1659,35 +1659,39 @@ pub fn io_setup(app: &mut SoundApp, ctx: &egui::Context) {
         if let Some(error) = ui.data(|data| data.get_temp::<String>(io_error_id())) {
             ui.colored_label(ui.visuals().error_fg_color, error);
         }
-        ui.label(egui::RichText::new(crate::localization::text("Busses")).strong());
-        bus_rows(app, ui);
-        if ui.button(crate::localization::text("New Bus")).clicked() {
-            let name = crate::mix_window::free_bus_name(app.engine.session());
-            let _ = io_run(app, ui.ctx(), "mix.new_bus", json!({"name": name}));
-        }
-        ui.separator();
-        ui.label(egui::RichText::new(crate::localization::text("Outputs")).strong());
-        // Main output format: stereo, or a surround format (the mix and master faders follow).
-        let main = app.engine.session().main_format();
-        ui.horizontal(|ui| {
-            let main_label = ui.label(crate::localization::text("Main output"));
-            let format =
-                egui::ComboBox::from_id_salt("main_output_format").selected_text(crate::localization::text(main.label())).show_ui(ui, |ui| {
-                    for f in
-                        soundcraft_model::ChannelFormat::ALL.into_iter().filter(|f| (2..=soundcraft_mix::MAX_MAIN_CHANNELS).contains(&f.channels()))
-                    {
-                        if ui.selectable_label(f == main, crate::localization::text(f.label())).clicked() && f != main {
-                            let _ = io_run(app, ui.ctx(), "setup.main_format", json!({"format": f.label()}));
+        // With many busses the rows below them are past the window's bottom: they scroll into view.
+        egui::ScrollArea::vertical().id_salt("io_setup").auto_shrink([false, true]).show(ui, |ui| {
+            ui.label(egui::RichText::new(crate::localization::text("Busses")).strong());
+            bus_rows(app, ui);
+            if ui.button(crate::localization::text("New Bus")).clicked() {
+                let name = crate::mix_window::free_bus_name(app.engine.session());
+                let _ = io_run(app, ui.ctx(), "mix.new_bus", json!({"name": name}));
+            }
+            ui.separator();
+            ui.label(egui::RichText::new(crate::localization::text("Outputs")).strong());
+            // Main output format: stereo, or a surround format (the mix and master faders follow).
+            let main = app.engine.session().main_format();
+            ui.horizontal(|ui| {
+                let main_label = ui.label(crate::localization::text("Main output"));
+                let format =
+                    egui::ComboBox::from_id_salt("main_output_format").selected_text(crate::localization::text(main.label())).show_ui(ui, |ui| {
+                        for f in soundcraft_model::ChannelFormat::ALL
+                            .into_iter()
+                            .filter(|f| (2..=soundcraft_mix::MAX_MAIN_CHANNELS).contains(&f.channels()))
+                        {
+                            if ui.selectable_label(f == main, crate::localization::text(f.label())).clicked() && f != main {
+                                let _ = io_run(app, ui.ctx(), "setup.main_format", json!({"format": f.label()}));
+                            }
                         }
-                    }
-                });
-            format.response.labelled_by(main_label.id);
-            ui.label(egui::RichText::new(crate::localized_format!("{n} ch", n = main.channels())).small());
+                    });
+                format.response.labelled_by(main_label.id);
+                ui.label(egui::RichText::new(crate::localized_format!("{n} ch", n = main.channels())).small());
+            });
+            lfe_lowpass_row(app, ui, main);
+            let channels = app.player.as_ref().map_or(0, |player| usize::from(player.device_channels));
+            output_paths(app, ui, channels);
+            super::io_listen_paths::afl_pfl_path_row(app, ui, channels);
         });
-        lfe_lowpass_row(app, ui, main);
-        let channels = app.player.as_ref().map_or(0, |player| usize::from(player.device_channels));
-        output_paths(app, ui, channels);
-        super::io_listen_paths::afl_pfl_path_row(app, ui, channels);
     });
     app.ui.show_io_setup = open;
 }

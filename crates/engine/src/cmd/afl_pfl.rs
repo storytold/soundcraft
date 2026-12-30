@@ -242,6 +242,33 @@ mod tests {
         assert_eq!(effective(&e), "sip");
     }
 
+    /// A new main format that gives the main output the name the stored PFL's path holds brings PFL
+    /// into effect: the solos are cleared first, as by any switch to PFL.
+    #[test]
+    fn a_new_main_format_that_brings_pfl_in_clears_the_solos() {
+        let mut e = engine();
+        e.session_mut().edit.flags.insert(format!("{}=Out 1-6", soundcraft_mix::AFL_PFL_PATH_KEY));
+        e.session_mut().edit.solo_mode = "pfl".into();
+        solo_all(&mut e);
+        assert_eq!(effective(&e), "sip");
+        let r = e.execute("setup.main_format", &json!({"format": "5.1"})).unwrap();
+        assert_eq!((effective(&e), solos(&e)), ("pfl", vec![false, false]));
+        assert_eq!(r["cleared"].as_array().map(Vec::len), Some(2), "{r}");
+    }
+
+    /// A listen path already named as the new main format would name the main output stays the
+    /// path: the main output keeps its name, so a solo never takes the main mix's place.
+    #[test]
+    fn a_new_main_format_takes_no_name_another_output_holds() {
+        let mut e = engine();
+        e.execute("setup.io", &json!({"action": "rename_output", "name": "Phones", "new_name": "out 1-6"})).unwrap();
+        e.execute("setup.afl_pfl_path", &json!({"path": "Out 1-6"})).unwrap();
+        e.execute("setup.main_format", &json!({"format": "5.1"})).unwrap();
+        let s = e.session();
+        assert_eq!(s.outputs.first().map(|o| o.name.as_str()), Some("Out 1-2"));
+        assert_eq!(soundcraft_mix::afl_pfl_path_index(s), Some(1));
+    }
+
     /// With PFL stored but no path (Undo took the path away), SIP is in effect: X-OR, Latch or an
     /// empty call keep the solos, and an explicit `path: null` makes the stored mode SIP.
     #[test]

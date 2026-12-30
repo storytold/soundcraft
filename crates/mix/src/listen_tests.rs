@@ -1697,3 +1697,358 @@ fn ambisonics_past_the_panned_channels_reach_the_bus() {
         }
     }
 }
+
+/// A track playing a slow ramp, so that a repeat or a skip shows as a jump.
+fn ramp_track(s: &mut Session) -> TrackId {
+    let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+    let src = SourceId(3000 + t.0);
+    let ramp: Vec<f32> = (0..96_000).map(|i| i as f32 / 192_000.0).collect();
+    s.pool.insert(src, Arc::new(SourceAudio::new(AudioBuffer { sample_rate: 48_000, channels: vec![ramp] })));
+    let id = s.new_clip_id();
+    s.track_mut(t).expect("track").playlist_mut().expect("playlist").clips.push(Clip::audio(id, "ramp", src, 0, 0, 96_000));
+    t
+}
+
+/// An aux that reads a bus of its own, with `inserts` lookahead compressors.
+fn latent_aux(s: &mut Session, inserts: usize) -> (TrackId, soundcraft_model::BusId) {
+    let bus = s.add_bus("Late", ChannelFormat::Stereo);
+    let aux = s.add_track(TrackKind::Aux, ChannelFormat::Stereo, None);
+    let x = s.track_mut(aux).unwrap();
+    x.mixer.input = Route::Bus(bus);
+    x.mixer.inserts[..inserts].fill(Some(lookahead()));
+    (aux, bus)
+}
+
+/// On a switch between AFL and PFL the audio already on its way through the bus's delay lines
+/// (the wait for the aux returns, or for the master inserts) plays at its own mode's level.
+#[test]
+fn a_switch_between_afl_and_pfl_keeps_each_modes_level_on_its_own_audio() {
+    for (from, to) in [("afl", "pfl"), ("pfl", "afl")] {
+        for (master, solo_aux) in [(true, false), (false, false), (true, true)] {
+            let mut s = phones_session(from);
+            s.edit.values.insert(AFL_LEVEL_KEY.into(), -30.0);
+            let a = dc_track(&mut s, 0.5, 0.0);
+            let (aux, bus) = latent_aux(&mut s, if master { 0 } else { 4 });
+            if solo_aux {
+                s.track_mut(a).unwrap().mixer.output = Route::Bus(bus);
+            }
+            if master {
+                let m = s.add_track(TrackKind::Master, ChannelFormat::Stereo, None);
+                s.track_mut(m).unwrap().mixer.inserts[..4].fill(Some(lookahead()));
+            }
+            s.track_mut(if solo_aux { aux } else { a }).unwrap().mixer.solo = true;
+            let mut eng = device(4);
+            eng.set_path_pdc_controlled();
+            let (_, before) = render(&mut eng, &s, 0, 8);
+            s.edit.solo_mode = to.into();
+            let (_, after) = render(&mut eng, &s, 8 * BLOCK, 8);
+            let (was, now) = (settled(&before[2]), settled(&after[2]));
+            assert!((was - now).abs() > 0.1, "{from}: two levels, {was} and {now}");
+            // Four 5 ms lookaheads: the old audio is still on its way for 960 frames.
+            let worst = after[2][..900].iter().map(|x| (x - was).abs()).fold(0.0f32, f32::max);
+            assert!(worst < 1e-3, "{from} to {to}, master {master}, aux {solo_aux}: the old audio moved by {worst} from {was}");
+        }
+    }
+}
+
+/// An audio track monitoring a bus is a return: its copy on the listen bus waits for no aux
+/// return and lines up with the main mix, with monitoring off as with it on, in AFL and PFL, under
+/// the path plan and the legacy alignment.
+#[test]
+fn a_track_monitoring_a_bus_lines_up_with_the_main_mix_on_the_listen_bus() {
+    for monitor in [true, false] {
+        for legacy in [true, false] {
+            for mode in ["afl", "pfl"] {
+                let mut s = phones_session(mode);
+                let bus = s.add_bus("Fx", ChannelFormat::Stereo);
+                let src = impulse_track(&mut s, 3000);
+                s.track_mut(src).unwrap().mixer.output = Route::Bus(bus);
+                let listener = impulse_track(&mut s, 3000);
+                let t = s.track_mut(listener).unwrap();
+                (t.mixer.input, t.mixer.input_monitor, t.mixer.inserts[0]) = (Route::Bus(bus), monitor, Some(lookahead()));
+                latent_aux(&mut s, 4);
+                let engine = || {
+                    let mut eng = device(4);
+                    if legacy {
+                        eng.set_path_pdc_controlled();
+                    }
+                    eng
+                };
+                let (plain, _) = render(&mut engine(), &s, 0, 16);
+                s.track_mut(listener).unwrap().mixer.solo = true;
+                let (_, physical) = render(&mut engine(), &s, 0, 16);
+                assert_eq!(
+                    peak_at(&physical[2]),
+                    peak_at(&plain[0]),
+                    "monitor {monitor}, legacy {legacy}, {mode}: the listen bus against the main mix"
+                );
+            }
+        }
+    }
+}
+
+/// A member that reaches its soloed routing folder through a track monitoring a bus is heard once,
+/// in the folder's output. With the track not monitoring, the folder doesn't get the member, and it
+/// is heard on its own: once, too. Record-enabled with armed monitoring counts while recording.
+#[test]
+fn a_member_reaching_a_soloed_folder_through_a_monitoring_track_is_heard_once() {
+    for (monitor, armed) in [(true, false), (false, false), (false, true)] {
+        for mode in ["afl", "pfl"] {
+            let mut s = phones_session(mode);
+            let (drums_bus, sub) = (s.add_bus("Drums", ChannelFormat::Stereo), s.add_bus("Sub", ChannelFormat::Stereo));
+            let drums = s.add_track(TrackKind::Folder, ChannelFormat::Stereo, None);
+            let f = s.track_mut(drums).unwrap();
+            (f.mixer.input, f.mixer.solo) = (Route::Bus(drums_bus), true);
+            let kick = dc_track(&mut s, 0.5, 0.0);
+            let k = s.track_mut(kick).unwrap();
+            (k.mixer.output, k.folder) = (Route::Bus(sub), Some(drums));
+            let through = s.add_track(TrackKind::Audio, ChannelFormat::Stereo, None);
+            let x = s.track_mut(through).unwrap();
+            (x.mixer.input, x.mixer.output, x.folder) = (Route::Bus(sub), Route::Bus(drums_bus), Some(drums));
+            (x.mixer.input_monitor, x.mixer.record_arm) = (monitor, armed);
+            s.edit.set_flag(crate::MONITOR_ARMED_INPUT, armed);
+            if !armed {
+                assert_eq!(listen::listened(&s, s.track(kick).unwrap()), !monitor, "{mode} monitor {monitor}: kick on its own");
+            }
+            let mut eng = device(4);
+            eng.recording = armed;
+            let (_, physical) = render(&mut eng, &s, 0, 4);
+            let once = 0.5 * gains(0.0, PanLaw::Minus3).0;
+            assert!(close(settled(&physical[2]), once), "{mode} monitor {monitor} armed {armed}: {} against {once}", settled(&physical[2]));
+        }
+    }
+}
+
+/// A soloed routing folder whose output comes back into its own bus stays heard, and of soloed
+/// folders that feed each other the first one is: its members aren't heard again on their own.
+#[test]
+fn soloed_folders_in_a_loop_are_heard_once() {
+    let folder = |s: &mut Session, input, output| {
+        let f = s.add_track(TrackKind::Folder, ChannelFormat::Stereo, None);
+        let t = s.track_mut(f).unwrap();
+        (t.mixer.input, t.mixer.output, t.mixer.solo) = (Route::Bus(input), output, true);
+        f
+    };
+    let listened = |s: &Session, t: TrackId| listen::listened(s, s.track(t).unwrap());
+    // Back to itself through an aux.
+    let mut s = phones_session("afl");
+    let (x, b) = (s.add_bus("X", ChannelFormat::Stereo), s.add_bus("B", ChannelFormat::Stereo));
+    let f = folder(&mut s, x, Route::Bus(b));
+    let aux = s.add_track(TrackKind::Aux, ChannelFormat::Stereo, None);
+    let t = s.track_mut(aux).unwrap();
+    (t.mixer.input, t.mixer.output) = (Route::Bus(b), Route::Bus(x));
+    assert!(listened(&s, f), "the folder is heard");
+    // Two that feed each other, with a member of the second.
+    let mut s = phones_session("afl");
+    let (x, y) = (s.add_bus("X", ChannelFormat::Stereo), s.add_bus("Y", ChannelFormat::Stereo));
+    let (first, second) = (folder(&mut s, x, Route::Bus(y)), folder(&mut s, y, Route::Bus(x)));
+    let member = dc_track(&mut s, 0.5, 0.0);
+    let m = s.track_mut(member).unwrap();
+    (m.mixer.output, m.folder) = (Route::Bus(y), Some(second));
+    assert_eq!([first, second, member].map(|t| listened(&s, t)), [true, false, false]);
+    // A folder that plays into nothing stands in for nothing.
+    let mut s = phones_session("afl");
+    let x = s.add_bus("X", ChannelFormat::Stereo);
+    folder(&mut s, x, Route::None);
+    let member = dc_track(&mut s, 0.5, 0.0);
+    let m = s.track_mut(member).unwrap();
+    (m.mixer.output, m.mixer.solo) = (Route::Bus(x), true);
+    assert!(listened(&s, member));
+}
+
+/// Many auxes on one bus: a walk looks through the bus once, however many of them play into it.
+#[test]
+fn a_walk_looks_through_each_bus_once() {
+    const AUXES: usize = 40;
+    let mut s = phones_session("afl");
+    let bus = s.add_bus("X", ChannelFormat::Stereo);
+    for _ in 0..AUXES {
+        let aux = s.add_track(TrackKind::Aux, ChannelFormat::Stereo, None);
+        let x = s.track_mut(aux).unwrap();
+        (x.mixer.input, x.mixer.output, x.mixer.solo) = (Route::Bus(bus), Route::Bus(bus), true);
+    }
+    let mut eng = device(4);
+    render(&mut eng, &s, 0, 1);
+    let looked = eng.listen.walk.looked;
+    assert!(looked <= AUXES * AUXES, "{looked} readers looked at by {AUXES} walks");
+}
+
+/// An AFL/PFL path with an output no device plays is heard nowhere: it mutes nothing, reads
+/// nothing on the meter, and fades in once the outputs play.
+#[test]
+fn a_path_with_an_output_no_device_plays_mutes_nothing() {
+    // (first channel of the path, what further devices play): a missing device, a hole in the
+    // numbering, and a path partly on the main device.
+    for (first, more) in [(2, None), (2, Some(3..4)), (1, None), (1, Some(3..4))] {
+        let mut s = phones_session("afl");
+        s.outputs[1].first_channel = first;
+        let a = dc_track(&mut s, 0.5, 0.0);
+        dc_track(&mut s, 0.25, 0.0);
+        let mut quiet = device(4);
+        quiet.set_main_device_outputs(2);
+        let (plain, _) = render(&mut quiet, &s, 0, 4);
+        s.track_mut(a).unwrap().mixer.solo = true;
+        let mut eng = device(4);
+        eng.set_main_device_outputs(2);
+        eng.set_playable_outputs(2, more.clone());
+        let (main, physical) = render(&mut eng, &s, 0, 4);
+        assert_eq!(main, plain, "{first} {more:?}: the main mix plays on");
+        assert!(physical.iter().flatten().all(|x| *x == 0.0), "{first} {more:?}: heard nowhere");
+        assert!(eng.listen_peaks().iter().all(|p| *p == 0.0), "{first} {more:?}: {:?}", &eng.listen_peaks()[..2]);
+        // The device starts to play.
+        eng.set_playable_outputs(2, std::iter::once(2..4));
+        let (_, physical) = render(&mut eng, &s, 4 * BLOCK, 4);
+        let path = &physical[usize::from(first)];
+        assert!(settled(path) > 0.1, "{first}: heard once every output plays");
+    }
+}
+
+/// The path plan coming or going with a latent aux: the listen bus goes on along a track's ramp,
+/// with nothing repeated or skipped.
+#[test]
+fn the_listen_bus_repeats_nothing_when_the_path_plan_comes_or_goes_behind_a_latent_aux() {
+    for mode in ["afl", "pfl"] {
+        for entering in [true, false] {
+            for latent_track in [false, true] {
+                let mut s = phones_session(mode);
+                let src = ramp_track(&mut s);
+                s.track_mut(src).unwrap().mixer.solo = true;
+                let (_, bus) = latent_aux(&mut s, 2);
+                let fed = dc_track(&mut s, 0.0, 0.0);
+                s.track_mut(fed).unwrap().mixer.output = Route::Bus(bus);
+                if latent_track {
+                    s.track_mut(fed).unwrap().mixer.inserts[0] = Some(lookahead());
+                }
+                let mut eng = device(4);
+                eng.set_path_pdc_controlled();
+                if !entering {
+                    eng.replace_path_pdc(PreparedPathPdc::prepare(&s, BLOCK));
+                }
+                let (_, p1) = render(&mut eng, &s, 0, 8);
+                assert_eq!(eng.path_pdc_active, !entering);
+                let _ = eng.replace_path_pdc(if entering { PreparedPathPdc::prepare(&s, BLOCK) } else { None });
+                let (_, p2) = render(&mut eng, &s, 8 * BLOCK, 8);
+                assert_eq!(eng.path_pdc_active, entering);
+                let path: Vec<f32> = p1[2].iter().chain(&p2[2]).copied().collect();
+                let worst = path[4 * BLOCK..].windows(3).map(|w| (w[2] - 2.0 * w[1] + w[0]).abs()).fold(0.0f32, f32::max);
+                assert!(worst < 1e-3, "{mode} entering {entering}, latent track {latent_track}: a jump of {worst}");
+            }
+        }
+    }
+}
+
+/// Into PFL from SIP, which keeps no pre-fader history, and a solo at once behind a wait longer
+/// than the fade: it waits for the line to fill, then fades in with no step.
+#[test]
+fn a_pfl_solo_at_once_after_sip_fades_in_without_a_step() {
+    for legacy in [true, false] {
+        let mut s = phones_session("sip");
+        let src = dc_track(&mut s, 0.25, 0.0);
+        let slow = impulse_track(&mut s, 0);
+        s.track_mut(slow).unwrap().mixer.inserts[..4].fill(Some(lookahead()));
+        let mut eng = device(4);
+        if legacy {
+            eng.set_path_pdc_controlled();
+        }
+        let mut out = vec![vec![0.0f32; 64]; 2];
+        let mut path = Vec::new();
+        for b in 0..80 {
+            if b == 40 {
+                s.edit.solo_mode = "pfl".into();
+            }
+            if b == 41 {
+                s.track_mut(src).unwrap().mixer.solo = true;
+            }
+            eng.render(&s, b * 64, 64, &mut out);
+            path.extend_from_slice(&eng.hardware_output()[2][..64]);
+        }
+        let step = path.windows(2).map(|w| (w[1] - w[0]).abs()).fold(0.0f32, f32::max);
+        assert!(step < 0.01, "legacy {legacy}: a step of {step}");
+        assert!(settled(&path) > 0.1, "legacy {legacy}: heard");
+    }
+}
+
+/// A session with the main path as the AFL path, a latent aux, and a track on the main mix that is
+/// never soloed, so any of it on the main path is the main mix come through.
+fn main_path_with_a_latent_aux() -> Session {
+    let mut s = phones_session("afl");
+    s.edit.flags.retain(|f| !f.starts_with(AFL_PFL_PATH_KEY));
+    s.edit.flags.insert(format!("{AFL_PFL_PATH_KEY}=Out 1-2"));
+    latent_aux(&mut s, 4);
+    let other = dc_track(&mut s, 0.5, 1.0);
+    assert!(s.track(other).is_some());
+    s
+}
+
+/// Unsoloing a monitored input on the main path: the main mix comes back as the bus fades out,
+/// with no silence as long as a latent aux between them.
+#[test]
+fn unsoloing_a_monitored_input_beside_a_latent_aux_leaves_no_silence() {
+    let mut s = main_path_with_a_latent_aux();
+    let live = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+    let t = s.track_mut(live).unwrap();
+    (t.mixer.input, t.mixer.input_monitor, t.mixer.solo, t.mixer.pan) = (Route::Hardware("In 1".into()), true, true, vec![-1.0]);
+    let mut eng = device(4);
+    eng.set_path_pdc_controlled();
+    eng.input = vec![vec![0.25; BLOCK]];
+    render(&mut eng, &s, 0, 8);
+    s.track_mut(live).unwrap().mixer.solo = false;
+    let (main, _) = render(&mut eng, &s, 8 * BLOCK, 4);
+    let low = main[0].iter().zip(&main[1]).map(|(l, r)| l.abs().max(r.abs())).fold(f32::MAX, f32::min);
+    assert!(low > 0.1, "the main path fell to {low}");
+}
+
+/// A monitored input that punches out while soloed on the main path hands over to the waiting
+/// track with the main mix still out.
+#[test]
+fn a_punch_out_on_the_main_path_keeps_the_main_mix_out() {
+    let mut s = main_path_with_a_latent_aux();
+    let take = dc_track(&mut s, 0.125, -1.0);
+    let t = s.track_mut(take).unwrap();
+    (t.mixer.input, t.mixer.record_arm, t.mixer.solo) = (Route::Hardware("In 1".into()), true, true);
+    s.edit.set_flag(crate::MONITOR_ARMED_INPUT, true);
+    let mut eng = device(4);
+    eng.set_path_pdc_controlled();
+    (eng.recording, eng.input) = (true, vec![vec![0.25; BLOCK]]);
+    let out_at = 8 * BLOCK as i64 + 100;
+    eng.punch = Some(soundcraft_time::Range::new(0, out_at));
+    let (main, _) = render(&mut eng, &s, 0, 16);
+    // The other track is hard right: the right side stays silent while the solo has the main path.
+    let leaked = main[1][2 * BLOCK..].iter().fold(0.0f32, |m, x| m.max(x.abs()));
+    assert!(leaked < 1e-4, "{leaked} of the main mix came through at the punch-out");
+}
+
+/// An aux on a hardware input waits in its listen line under the path plan: its pan automation
+/// is read at the time of the sound, as on the main mix.
+#[test]
+fn an_aux_on_an_input_pans_in_time_on_the_listen_bus() {
+    let mut s = phones_session("afl");
+    let aux = s.add_track(TrackKind::Aux, ChannelFormat::Mono, None);
+    let t = s.track_mut(aux).unwrap();
+    (t.mixer.input, t.mixer.solo, t.mixer.automation_mode) = (Route::Hardware("In 1".into()), true, soundcraft_model::AutomationMode::Read);
+    let lane = t.lane_mut(&soundcraft_model::AutoParam::Pan(0));
+    lane.set_point(0, -1.0);
+    lane.set_point(3000, -1.0);
+    lane.set_point(3001, 1.0);
+    let slow = impulse_track(&mut s, 0);
+    s.track_mut(slow).unwrap().mixer.inserts[..4].fill(Some(lookahead()));
+    let mut eng = device(4);
+    eng.input = vec![vec![0.25; BLOCK]];
+    let (main, physical) = render(&mut eng, &s, 0, 16);
+    assert!(eng.path_pdc_active);
+    let crossed = |c: &[f32]| c.iter().skip(1500).position(|x| x.abs() > 0.1).map(|i| i + 1500);
+    assert!(crossed(&main[1]).is_some(), "panned across");
+    assert_eq!(crossed(&physical[3]), crossed(&main[1]), "the pan moves with the sound");
+}
+
+/// A read that reaches further back than a delay line holds is silent only there: what the line
+/// still holds comes through.
+#[test]
+fn a_read_past_what_a_line_holds_keeps_what_it_has() {
+    let mut line = crate::strip::DelayLine::default();
+    line.reserve(1);
+    line.process(&mut [vec![1.0; 100]], 100);
+    let mut out = vec![Vec::with_capacity(64)];
+    line.read_back(&mut out, 132, 64);
+    assert!(out[0][..32].iter().all(|x| *x == 0.0) && out[0][32..].iter().all(|x| *x == 1.0), "{:?}", out[0]);
+}

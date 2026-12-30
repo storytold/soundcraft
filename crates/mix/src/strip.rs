@@ -409,6 +409,9 @@ pub(crate) struct Strip {
     pub(crate) listen_pre: DelayLine,
     pub(crate) listen_buf: Vec<Vec<f32>>,
     pub(crate) listen_wait: Option<usize>,
+    /// The track's pre-fader alignment starts this block without all the audio its delay reaches back
+    /// to (it was not kept, as before a switch to PFL).
+    pub(crate) pre_short: bool,
     /// How loud the solo leaves the strip (1 heard, 0 muted by it), and the fade it is on.
     pub(crate) solo_gain: f32,
     pub(crate) solo_ramp: Option<(f32, f32)>,
@@ -582,14 +585,29 @@ impl DelayLine {
     pub(crate) fn held(&self) -> usize {
         self.held
     }
+    /// The line holds less than its delay: what it plays next starts with silence.
+    pub(crate) fn is_short(&self) -> bool {
+        self.held < self.len
+    }
+    /// Makes the line hold `value` all the way back, as far as its delay is long.
+    pub(crate) fn fill(&mut self, value: f32) {
+        self.refill(|bufs, n| bufs.iter_mut().for_each(|ring| ring.iter_mut().take(n).for_each(|x| *x = value)));
+    }
     /// Copy `frames` of the input that came `back` frames before the newest, oldest first, into `dst`
-    /// (each channel is cleared first). Stays within what the line holds and what `dst` has room for.
+    /// (each channel is cleared first). Frames older than what the line holds are silent. Stays within
+    /// what `dst` has room for.
     pub(crate) fn read_back(&self, dst: &mut [Vec<f32>], back: usize, frames: usize) {
         for (ring, out) in self.bufs.iter().zip(dst) {
             out.clear();
             let cap = ring.len();
-            if cap == 0 || back > self.held.min(cap) || frames > back {
+            if cap == 0 || frames > back {
                 out.resize(frames, 0.0);
+                continue;
+            }
+            let lost = back.saturating_sub(self.held.min(cap)).min(frames);
+            let (back, frames) = (back - lost, frames - lost);
+            out.resize(lost, 0.0);
+            if frames == 0 {
                 continue;
             }
             let start = (self.idx % cap + cap - back) % cap;
@@ -1006,6 +1024,7 @@ impl Strip {
             listen_pre: DelayLine::default(),
             listen_buf: Vec::new(),
             listen_wait: None,
+            pre_short: false,
             listen_mode: None,
             listen_old: None,
             solo_gain: 1.0,
@@ -1035,7 +1054,15 @@ impl Strip {
     /// The [`place`] of the strip's own render buffers. Not the LFE feeds, and not what plugins
     /// and clip effects keep inside.
     pub(crate) fn places(&self) -> Vec<(usize, usize)> {
-        let lines = [&self.align.bufs, &self.align_pre.bufs, &self.out_extra.bufs, &self.out_kept.bufs, &self.listen_align.bufs, &self.listen_post.bufs, &self.listen_pre.bufs];
+        let lines = [
+            &self.align.bufs,
+            &self.align_pre.bufs,
+            &self.out_extra.bufs,
+            &self.out_kept.bufs,
+            &self.listen_align.bufs,
+            &self.listen_post.bufs,
+            &self.listen_pre.bufs,
+        ];
         let planar = [&self.buf, &self.pre, &self.clipbuf, &self.outbuf, &self.listen_buf, &self.steps].into_iter().chain(lines);
         let slots = self.plugins.iter().flatten().chain(&self.instrument);
         let mut out = vec![place(&self.scratch), place(&self.plugins)];
@@ -1865,15 +1892,21 @@ pub(crate) fn refill_alignment(s: &Session, t: &Track, strip: &mut Strip, blk: B
 
 /// Fills `line`, `len` long as [`DelayLine::set`] left it, with the last `len` frames `from` took in
 /// before this block (it has taken this block's `frames` already), oldest first, through `tmp` (a
-/// block's room on as many channels). What `from` no longer holds is silence. Allocates nothing.
+/// block's room on as many channels). What `from` no longer holds is silence, and doesn't count as
+/// held by `line`. Leaves `line` as it is when `from` has no more to give than it holds. Allocates
+/// nothing.
 pub(crate) fn prime_from(line: &mut DelayLine, from: &DelayLine, frames: usize, tmp: &mut [Vec<f32>]) {
     let len = line.len;
+    let had = from.held.saturating_sub(frames).min(len);
+    if had <= line.held {
+        return;
+    }
     for ring in &mut line.bufs {
         ring.iter_mut().take(len).for_each(|x| *x = 0.0);
     }
     let chunk = tmp.first().map_or(0, Vec::capacity);
     if chunk == 0 || line.bufs.len() != tmp.len() {
-        (line.idx, line.held) = (len, len);
+        (line.idx, line.held) = (len, 0);
         return;
     }
     let mut done = 0;
@@ -1887,7 +1920,7 @@ pub(crate) fn prime_from(line: &mut DelayLine, from: &DelayLine, frames: usize, 
         }
         done += n;
     }
-    (line.idx, line.held) = (len, len);
+    (line.idx, line.held) = (len, had);
 }
 
 /// A strip that starts playing its frozen audio while the mix runs under the path plan, listened in

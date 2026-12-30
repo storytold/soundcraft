@@ -32,6 +32,8 @@ pub(crate) fn afl_pfl_path_row(app: &mut SoundApp, ui: &mut egui::Ui, channels: 
         let combo = combo.response.labelled_by(label.id).on_hover_text(crate::localization::text("Where AFL and PFL solos are heard"));
         // Asked for by the AFL/PFL prompt's OK: the row comes into view with the keyboard focus.
         if std::mem::take(&mut app.focus_afl_pfl_path) {
+            // I/O Setup may be a native window of its own, already open behind the main one.
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Focus);
             combo.request_focus();
             combo.scroll_to_me(Some(egui::Align::Center));
         }
@@ -231,7 +233,10 @@ pub(crate) fn listen_level(app: &mut SoundApp, ctx: &egui::Context) {
             // A screen reader sets the level in dB, not the fader's travel: its request is taken before
             // the slider reads it as travel. The slider's id is known from the pass before.
             let mut asked: Option<f32> = None;
-            if let Some(fader_id) = ui.data(|d| d.get_temp::<egui::Id>(fader_key)) {
+            // Only the fader of this mode and session: a request queued for another's is not this one's.
+            let fader_of = (mode, app.doc_epoch);
+            let before = ui.data(|d| d.get_temp::<(egui::Id, (ListenMode, u64))>(fader_key)).filter(|(_, of)| *of == fader_of);
+            if let Some((fader_id, _)) = before {
                 use egui::accesskit::{Action, ActionData};
                 ui.input_mut(|i| {
                     i.events.retain(|e| match e {
@@ -252,7 +257,7 @@ pub(crate) fn listen_level(app: &mut SoundApp, ctx: &egui::Context) {
                 set = Some(json!({"mode": mode.id(), "db": db}));
             }
             let fader = ui.add(egui::Slider::new(&mut pos, 0.0..=soundcraft_model::fader_db_to_pos(high)).show_value(false));
-            ui.data_mut(|d| d.insert_temp(fader_key, fader.id));
+            ui.data_mut(|d| d.insert_temp(fader_key, (fader.id, fader_of)));
             let name = crate::localization::text(title);
             let level = soundcraft_model::fader_pos_to_db(pos);
             fader.widget_info(|| egui::WidgetInfo::slider(true, f64::from(level), name));
@@ -325,13 +330,16 @@ pub(crate) fn solo_mode_menu(app: &mut SoundApp, id: &str, params: Value) {
 }
 
 /// The solo mode the status line last said (or found when the app started): the mode in effect and,
-/// in AFL or PFL, the path (its place and name) and whether it is missing on the open device.
+/// in AFL or PFL, the path (its place, name and channels) and whether it is missing on the open
+/// device, in which session.
 #[derive(Debug, Default)]
 pub(crate) struct SoloSeen {
     mode: Option<ListenMode>,
     path: Option<usize>,
     name: String,
+    channels: Option<(u16, soundcraft_model::ChannelFormat)>,
     lacking: bool,
+    epoch: u64,
 }
 
 /// The outputs of the device a player of `channels` plays on, if any: the silent clock that plays
@@ -342,7 +350,7 @@ pub(crate) fn device_outputs(channels: Option<u16>) -> Option<usize> {
 
 /// The commands whose `cleared` lists the solos a switch into PFL cleared.
 fn clears_for_pfl(id: &str) -> bool {
-    matches!(id, "options.solo_mode" | "options.solo_mode_pfl" | "setup.afl_pfl_path" | "setup.io" | "file.import_session_data")
+    matches!(id, "options.solo_mode" | "options.solo_mode_pfl" | "setup.afl_pfl_path" | "setup.io" | "setup.main_format" | "file.import_session_data")
 }
 
 impl SoundApp {
@@ -354,15 +362,14 @@ impl SoundApp {
             self.solos_cleared = true;
         }
         let after_open = std::mem::take(&mut self.solo_after_open);
-        // An I/O Setup edit that leaves the path where it was has renamed it: no news.
-        self.follow_solo_mode(after_open, id == "setup.io");
+        self.follow_solo_mode(after_open);
     }
 
     /// Once a frame: what no command changed, such as a device with more or fewer outputs, or a
     /// session recovered. Said after a line said since the last frame (the device's, the
     /// recovery's), which is about the same news, rather than in its place.
     pub(crate) fn follow_solo_frame(&mut self) {
-        self.follow_solo_mode(true, false);
+        self.follow_solo_mode(true);
         self.solo_frame_mark = self.ui.announcements;
     }
 
@@ -385,38 +392,60 @@ impl SoundApp {
 
     /// Takes the solo mode in effect as said, saying nothing: when the app starts.
     pub(crate) fn take_solo_mode(&mut self) {
-        let (mode, path, name, lacking) = self.solo_now();
-        self.solo_seen = Some(SoloSeen { mode, path, name: name.to_owned(), lacking });
+        let lacking = self.solo_now().3;
+        self.remember_solo_mode(lacking);
+    }
+
+    /// The first channel and format of the output at `path`.
+    fn path_channels(&self, path: Option<usize>) -> Option<(u16, soundcraft_model::ChannelFormat)> {
+        path.and_then(|i| self.engine.session().outputs.get(i)).map(|p| (p.first_channel, p.format))
+    }
+
+    /// Takes the solo mode in effect as said, with its path `lacking` or not.
+    fn remember_solo_mode(&mut self, lacking: bool) {
+        let (mode, path, name, _) = self.solo_now();
+        let channels = self.path_channels(path);
+        self.solo_seen = Some(SoloSeen { mode, path, name: name.to_owned(), channels, lacking, epoch: self.doc_epoch });
+    }
+
+    /// Whether the path at `path`, named `name`, is the one `seen` had under another name: in the
+    /// same session, at the main output's place or with the same channels, and the old name gone.
+    /// So it is after a rename, an Undo or Redo of one, or a new main format.
+    fn renamed_path(&self, seen: &SoloSeen, path: Option<usize>, name: &str) -> bool {
+        let Some(at) = path.filter(|_| seen.epoch == self.doc_epoch && seen.name != name) else { return false };
+        let same_output = if at == 0 { seen.path == Some(0) } else { seen.path != Some(0) && seen.channels == self.path_channels(path) };
+        let outputs = self.engine.session().outputs.iter().enumerate();
+        same_output && !outputs.filter(|(i, _)| *i != at).any(|(_, o)| o.name.eq_ignore_ascii_case(&seen.name))
     }
 
     /// Says the solo mode in effect on the status line when it changes, whatever changed it: a menu, a
     /// command from anywhere, Undo or Redo, another session, its AFL/PFL path set or deleted, or a
     /// device with more or fewer outputs, which the path then fits or not. Once per change; nothing
     /// otherwise, so a newer line stays. A device gone says nothing (its own line says so), nor does a
-    /// `rename` of the path. With `join`, the line goes after one said since the last frame (a session
-    /// opened, a device found), never after its own or an older one. Allocates only when it changes.
-    pub(crate) fn follow_solo_mode(&mut self, join: bool, rename: bool) {
+    /// rename of the path ([`Self::renamed_path`]). With `join`, the line goes after one said since the
+    /// last frame (a session opened, a device found), never after its own or an older one. Allocates
+    /// only when it changes.
+    pub(crate) fn follow_solo_mode(&mut self, join: bool) {
         let cleared = std::mem::take(&mut self.solos_cleared);
         let device = self.solo_device();
-        let (mode, path, name, lacking) = self.solo_now();
+        let (mode, path, name, mut lacking) = self.solo_now();
         let Some(seen) = &self.solo_seen else {
             self.take_solo_mode();
             return;
         };
-        let same_place = seen.mode == mode && seen.path == path;
-        if seen.mode == mode && seen.lacking == lacking && seen.name == name {
-            // The same path, also when another output went or moved and its place in the list changed.
-            if !same_place {
-                self.take_solo_mode();
+        let same_path = seen.name == name || self.renamed_path(seen, path, name);
+        // A device gone: what the line said last of this path stays the news, until a device the path
+        // fits or not. Another session's path, or another one, is news with no device too.
+        if device.is_none() && seen.epoch == self.doc_epoch && seen.mode == mode && same_path {
+            lacking = seen.lacking;
+        }
+        if seen.mode == mode && seen.lacking == lacking && same_path {
+            // The same path, also when it was renamed, or another output went or moved and its place
+            // in the list changed.
+            let moved = seen.path != path || seen.name != name || seen.channels != self.path_channels(path);
+            if moved || seen.epoch != self.doc_epoch {
+                self.remember_solo_mode(lacking);
             }
-            return;
-        }
-        // A device gone: what the line said last stays the news, until a device the path fits or not.
-        if same_place && device.is_none() {
-            return;
-        }
-        if same_place && seen.lacking == lacking && rename {
-            self.take_solo_mode();
             return;
         }
         let line = solo_mode_line(mode, name, lacking, cleared);
@@ -594,12 +623,19 @@ mod tests {
         assert_eq!(app.ui.status, "Solo Mode: AFL (Phones unavailable: solos aren't heard)");
     }
 
-    /// Another session whose path is another output at the same place: said.
+    /// Another session whose path is another output at the same place: said, with a device open or
+    /// with none.
     #[test]
     fn another_session_with_another_path_in_the_same_place_is_said() {
+        for outputs in [8, 0] {
+            another_path_in_the_same_place_is_said(outputs);
+        }
+    }
+
+    fn another_path_in_the_same_place_is_said(outputs: u16) {
         let scratch = tempfile::tempdir().unwrap();
         let (a, b) = (scratch.path().join("A.scraft"), scratch.path().join("B.scraft"));
-        let mut app = on_device(8);
+        let mut app = on_device(outputs);
         app.run("options.solo_mode", json!({"mode": "afl"})).unwrap();
         app.run("session.save_as", json!({"path": a})).unwrap();
         app.run("setup.io", json!({"action": "delete_output", "name": "Phones"})).unwrap();
@@ -624,6 +660,28 @@ mod tests {
         app.run("setup.afl_pfl_path", json!({"path": "Out 1-2"})).unwrap();
         app.run("setup.afl_pfl_path", json!({"path": "Cans"})).unwrap();
         assert_eq!(app.ui.status, "Solo Mode: AFL (to Cans)");
+    }
+
+    /// Undo and Redo of a rename, and a new main format that renames the main path, keep where the
+    /// solos are heard too: nothing is said over a newer line.
+    #[test]
+    fn a_rename_undone_redone_or_made_by_the_main_format_says_nothing() {
+        for outputs in [8, 0] {
+            let mut app = on_device(outputs);
+            app.run("options.solo_mode", json!({"mode": "afl"})).unwrap();
+            app.run("setup.io", json!({"action": "rename_output", "name": "Phones", "new_name": "Cans"})).unwrap();
+            for command in ["edit.undo", "edit.redo"] {
+                app.ui.say("a newer line".into());
+                app.run(command, json!({})).unwrap();
+                assert!(!app.ui.status.contains("Solo Mode"), "{command}: {}", app.ui.status);
+            }
+            app.run("setup.afl_pfl_path", json!({"path": "Out 1-2"})).unwrap();
+            for (command, params) in [("setup.main_format", json!({"format": "5.1"})), ("edit.undo", json!({})), ("edit.redo", json!({}))] {
+                app.ui.say("a newer line".into());
+                app.run(command, params).unwrap();
+                assert!(!app.ui.status.contains("Solo Mode"), "{command}: {}", app.ui.status);
+            }
+        }
     }
 
     /// The solo mode in effect when the app starts is no change: the first command that changes it
@@ -792,15 +850,20 @@ mod tests {
         use egui_kittest::Harness;
         use egui_kittest::kittest::Queryable;
         for (button, opens) in [("OK", true), ("Cancel", false)] {
-            let mut app = app();
-            crate::menus::invoke_menu(&mut app, "options.solo_mode_afl", "Options > Solo Mode > AFL (After Fader Listen)");
             let mut h = Harness::builder().with_context_setup(crate::framework::install_headless).with_size(vec2(1600.0, 1000.0)).build_ui_state(
                 |ui, app: &mut SoundApp| {
                     app.logic(ui.ctx());
                     app.ui(ui);
                 },
-                app,
+                app(),
             );
+            h.run_steps(4);
+            // A control of the window holds the keys as the prompt is asked for.
+            h.query_all_by_role(Role::Button).next().unwrap().focus();
+            h.run_steps(2);
+            let held = h.ctx.memory(|m| m.focused());
+            assert!(held.is_some());
+            crate::menus::invoke_menu(h.state_mut(), "options.solo_mode_afl", "Options > Solo Mode > AFL (After Fader Listen)");
             h.run_steps(4);
             h.get_by_role_and_label(Role::Button, button).click();
             h.run_steps(4);
@@ -808,8 +871,38 @@ mod tests {
             assert!(h.state().dialogs.open.is_none() && h.state().engine.session().edit.solo_mode == "sip", "{button}");
             if opens {
                 assert!(h.get_by_role_and_label(Role::ComboBox, "AFL/PFL Path").is_focused(), "the row has the focus");
+            } else {
+                assert_eq!(h.ctx.memory(|m| m.focused()), held, "Cancel gives the keys back");
             }
         }
+    }
+
+    /// With more busses than I/O Setup has room for, the prompt's OK brings the AFL/PFL Path row
+    /// into view.
+    #[test]
+    fn the_prompts_ok_scrolls_to_the_row_below_many_busses() {
+        use egui::accesskit::Role;
+        use egui_kittest::Harness;
+        use egui_kittest::kittest::{NodeT, Queryable};
+        let mut app = app();
+        for i in 0..60 {
+            app.run("setup.io", json!({"action": "create_bus", "name": format!("Bus {i}")})).unwrap();
+        }
+        let mut h = Harness::builder().with_context_setup(crate::framework::install_headless).with_size(vec2(1600.0, 900.0)).build_ui_state(
+            |ui, app: &mut SoundApp| {
+                app.logic(ui.ctx());
+                app.ui(ui);
+            },
+            app,
+        );
+        h.run_steps(4);
+        crate::menus::invoke_menu(h.state_mut(), "options.solo_mode_afl", "Options > Solo Mode > AFL (After Fader Listen)");
+        h.run_steps(4);
+        h.get_by_role_and_label(Role::Button, "OK").click();
+        h.run_steps(8);
+        let row = h.get_by_role_and_label(Role::ComboBox, "AFL/PFL Path");
+        let bounds = row.accesskit_node().bounding_box().expect("placed");
+        assert!(row.is_focused() && bounds.y0 >= 0.0 && bounds.y1 <= 900.0, "in view: {bounds:?}");
     }
 
     /// Solo Safe means nothing in AFL and PFL, so its mark isn't shown there; the flag stays.
@@ -998,6 +1091,7 @@ mod tests {
         use egui_kittest::kittest::{NodeT, Queryable};
         let mut app = app();
         app.run("setup.afl_pfl_path", json!({"path": "Phones"})).unwrap();
+        app.run("mix.afl_pfl_level", json!({"mode": "pfl", "db": -3})).unwrap();
         app.run("options.solo_mode", json!({"mode": "afl"})).unwrap();
         app.ui.show_listen_level = true;
         let mut h = Harness::builder()
@@ -1015,10 +1109,15 @@ mod tests {
             target_tree,
             data: Some(egui::accesskit::ActionData::NumericValue(-12.0)),
         };
-        h.input_mut().events.push(egui::Event::AccessKitActionRequest(set));
+        h.input_mut().events.push(egui::Event::AccessKitActionRequest(set.clone()));
         h.run_steps(3);
         let db = soundcraft_mix::listen_level_db(h.state().engine.session(), ListenMode::Afl);
         assert!((db + 12.0).abs() < 0.01, "{db}");
+        // Still queued when the mode changes, it sets nothing: it was for the AFL fader.
+        h.state_mut().run("options.solo_mode", json!({"mode": "pfl"})).unwrap();
+        h.input_mut().events.push(egui::Event::AccessKitActionRequest(set));
+        h.run_steps(3);
+        assert_eq!(soundcraft_mix::listen_level_db(h.state().engine.session(), ListenMode::Pfl), -3.0, "PFL's level kept");
     }
 
     /// From the keyboard in the Mix window on its own: the main window, where the level fader is,

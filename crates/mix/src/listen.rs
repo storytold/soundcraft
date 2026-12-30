@@ -12,16 +12,21 @@
 //!   directly has no software signal and adds nothing.
 //! - **Delay compensation.** The bus lines up as an output path that shares the main mix's
 //!   channels: track taps wait for the slowest aux return, as tracks routed to the main mix do;
-//!   aux returns and monitored inputs (and the input frames of a block a punch edge splits) go in
-//!   at once; the whole bus then waits for the master faders' inserts.
+//!   returns (auxes, routing folders and audio tracks monitoring a bus) and monitored inputs (and
+//!   the input frames of a block a punch edge splits) go in at once; the whole bus then waits for
+//!   the master faders' inserts.
 //! - **Level.** AFL and PFL each have a level ([`AFL_LEVEL_KEY`], [`PFL_LEVEL_KEY`], 0 dB when
-//!   absent), reached through a short glide. A solo switched on or off fades its track in or out
-//!   over [`FADE`] samples.
+//!   absent), reached through a short glide. On a switch between them the bus keeps the old level
+//!   until the old taps have come through its delay lines. A solo switched on or off fades its
+//!   track in or out over [`FADE`] samples; behind a delay line that doesn't yet hold the audio,
+//!   the fade in waits for it.
 //! - **Output.** The bus is added to its path's device channels. When those channels overlap the
 //!   ones the main mix plays on, the main mix (and anything else on the path's channels) is muted
 //!   while a track is listened, crossfading over [`FADE`] samples. When the path is the main path
 //!   itself, the bus takes the main mix's place before playback places and folds it, so the main
-//!   path's placement and its fold to a narrower device apply unchanged.
+//!   path's placement and its fold to a narrower device apply unchanged. Another path needs every
+//!   one of its device channels to play ([`super::MixEngine::set_playable_outputs`]): else it is
+//!   heard nowhere and mutes nothing.
 //! - **Offline.** A bounce has no device channels: the bus is never in it, and with SIP muting off
 //!   the bounce is the full mix.
 //!
@@ -30,8 +35,8 @@
 //! thread, so the first solo heard takes no memory. Its delay lines grow as the strips' do.
 
 use super::{
-    ChannelFormat, MAX_CHANNELS, PanLaw, PanSpec, Samples, Session, Strip, Track, TrackId, TrackKind, apply_matrix_span, build_matrix, db_to_gain,
-    main_channels, main_first_channel, pan_pair, pan_segment, strip::Block, strip::DelayLine, strip_format,
+    ChannelFormat, MAX_CHANNELS, MAX_HARDWARE_CHANNELS, PanLaw, PanSpec, Samples, Session, Strip, Track, TrackId, TrackKind, apply_matrix_span,
+    build_matrix, db_to_gain, main_channels, main_first_channel, pan_pair, pan_segment, strip::Block, strip::DelayLine, strip_format,
 };
 use std::ops::{Bound, Range};
 
@@ -153,10 +158,13 @@ fn sums(t: &Track) -> bool {
 /// the device channels it plays on (none when it doesn't fit), and its format (the main path's is the
 /// main mix's). Another of any of them is another place for the bus. The main mix moving on or off
 /// its channels is not: the main mix's mute crosses over then, and the bus plays on.
-fn path_key(s: &Session, i: usize, channels: usize, main_device: usize) -> Option<PathKey> {
+fn path_key(s: &Session, i: usize, channels: usize, main_device: usize, playable: &Playable) -> Option<PathKey> {
     let p = s.outputs.get(i)?;
-    let lanes =
-        if i == 0 { Some(main_device_channels(s, main_device)) } else { super::fitted_channels(p, channels.min(super::MAX_HARDWARE_CHANNELS)) };
+    let lanes = if i == 0 {
+        Some(main_device_channels(s, main_device))
+    } else {
+        super::fitted_channels(p, channels.min(MAX_HARDWARE_CHANNELS)).filter(|lanes| playable.all(lanes.clone()))
+    };
     Some((i == 0, lanes, if i == 0 { s.main_format() } else { p.format }))
 }
 
@@ -175,49 +183,78 @@ fn feeds_nothing(s: &Session, t: &Track) -> bool {
     nowhere && t.mixer.sends.iter().all(Option::is_none)
 }
 
-/// How [`heard_with`] finds tracks: by id, and what reads each bus (routing folders and auxes, by
-/// index in the session's tracks, sorted by bus).
+/// How [`heard_with`] finds tracks: by id, and what plays each bus (routing folders, auxes and tracks
+/// monitoring it, by index in the session's tracks, sorted by bus).
 struct Find<'a, T> {
     track: T,
     readers: &'a [(super::BusId, usize)],
 }
 
-/// The active tracks that read a bus (routing folders and auxes), as [`Find::readers`] keeps them.
-fn bus_readers(s: &Session) -> impl Iterator<Item = (super::BusId, usize)> + '_ {
-    s.tracks.iter().enumerate().filter(|(_, t)| super::routing::reads_bus(t) && !t.inactive).filter_map(|(i, t)| match t.mixer.input {
+/// The active tracks that `plays` says play the bus that is their input (routing folders, auxes and
+/// audio tracks monitoring one), as [`Find::readers`] keeps them.
+fn bus_readers<'a>(s: &'a Session, plays: &'a dyn Fn(&Track) -> bool) -> impl Iterator<Item = (super::BusId, usize)> + 'a {
+    s.tracks.iter().enumerate().filter(move |(_, t)| !t.inactive && plays(t)).filter_map(|(i, t)| match t.mixer.input {
         super::Route::Bus(b) => Some((b, i)),
         _ => None,
     })
 }
 
-/// Room for walking the busses ([`goes_into`]): a mark for each track and a stack of the readers still
-/// to follow. Made with the lookup tables, so a walk takes no memory.
+/// Room for walking the busses ([`goes_into`]): a mark for each track, one for each bus looked
+/// through (at its first reader) and a stack of the readers still to follow. Made with the lookup
+/// tables, so a walk takes no memory.
 #[derive(Default)]
 pub(crate) struct Walk {
     pub(crate) seen: Vec<bool>,
+    pub(crate) expanded: Vec<bool>,
     pub(crate) stack: Vec<usize>,
+    /// The readers the walks looked at, for tests of their cost.
+    #[cfg(test)]
+    pub(crate) looked: usize,
 }
 
-/// Whether `x`'s output reaches a track `hit` takes, through the busses it goes on and the routing
-/// folders and auxes that read them, one behind the other. Each reader is followed once, so a walk
-/// costs at most the number of readers, loops between busses included. Allocates nothing once `walk`
-/// has room for the session's tracks.
-fn goes_into<'a>(s: &'a Session, x: &'a Track, readers: &[(super::BusId, usize)], walk: &mut Walk, hit: &impl Fn(&'a Track) -> bool) -> bool {
+impl Walk {
+    /// Whether a walk of `tracks` tracks finds its room.
+    fn fits(&self, tracks: usize) -> bool {
+        self.seen.capacity() >= tracks && self.expanded.capacity() >= tracks && self.stack.capacity() >= tracks
+    }
+
+    /// Room for a walk of `tracks` tracks. Allocates only when there is less.
+    fn fit(&mut self, tracks: usize) {
+        self.seen.reserve(tracks.saturating_sub(self.seen.len()));
+        self.expanded.reserve(tracks.saturating_sub(self.expanded.len()));
+        self.stack.reserve(tracks.saturating_sub(self.stack.len()));
+    }
+}
+
+/// Whether `x`'s output reaches a track `hit` takes, through the busses it goes on and the tracks
+/// that play them (`readers`), one behind the other. Each bus is looked through once and each reader
+/// followed once, so a walk costs at most the number of readers, loops between busses included.
+/// Allocates nothing once `walk` has room for the session's tracks.
+fn goes_into<'a>(s: &'a Session, x: &'a Track, readers: &[(super::BusId, usize)], walk: &mut Walk, hit: &mut impl FnMut(&'a Track) -> bool) -> bool {
     walk.seen.clear();
     walk.seen.resize(s.tracks.len(), false);
+    walk.expanded.clear();
+    walk.expanded.resize(readers.len(), false);
     walk.stack.clear();
     let mut out = bus_of(&x.mixer.output);
     loop {
         if let Some(b) = out {
             let from = readers.partition_point(|e| e.0 < b);
-            for &(_, i) in readers.get(from..).unwrap_or_default().iter().take_while(|e| e.0 == b) {
-                let Some(seen) = walk.seen.get_mut(i).filter(|seen| !**seen) else { continue };
-                *seen = true;
-                let Some(r) = s.tracks.get(i) else { continue };
-                if hit(r) {
-                    return true;
+            let first = readers.get(from).is_some_and(|e| e.0 == b);
+            if first && walk.expanded.get_mut(from).is_some_and(|done| !std::mem::replace(done, true)) {
+                for &(_, i) in readers.get(from..).unwrap_or_default().iter().take_while(|e| e.0 == b) {
+                    #[cfg(test)]
+                    {
+                        walk.looked += 1;
+                    }
+                    let Some(seen) = walk.seen.get_mut(i).filter(|seen| !**seen) else { continue };
+                    *seen = true;
+                    let Some(r) = s.tracks.get(i) else { continue };
+                    if hit(r) {
+                        return true;
+                    }
+                    walk.stack.push(i);
                 }
-                walk.stack.push(i);
             }
         }
         let Some(next) = walk.stack.pop() else { return false };
@@ -237,7 +274,7 @@ fn bus_of(route: &super::Route) -> Option<super::BusId> {
 /// and solos read with `solo`. A track is heard when it, or a folder it is in, is soloed; a MIDI
 /// or Video track and a folder that only holds tracks have no audio to hear. A track whose audio
 /// goes into a heard routing folder is heard there, not again ([`FOLDER_SOLO_HEARS_ITS_OUTPUT`]).
-fn heard_with<'a, T>(s: &'a Session, t: &'a Track, find: &Find<'a, T>, walk: &mut Walk, solo: &impl Fn(&Track) -> bool) -> bool
+fn heard_with<'a, T>(s: &'a Session, t: &'a Track, find: &Find<'a, T>, (walk, back): (&mut Walk, &mut Walk), solo: &impl Fn(&Track) -> bool) -> bool
 where
     T: Fn(TrackId) -> Option<&'a Track>,
 {
@@ -256,23 +293,34 @@ where
         }
         false
     };
-    // The routing folders `t`'s output goes into, directly or through an aux (a subgroup) on the way.
+    // The routing folders `t`'s output goes into, directly or through an aux or a track monitoring a
+    // bus (a subgroup) on the way.
     if FOLDER_SOLO_HEARS_ITS_OUTPUT {
-        in_solo(t) && !goes_into(s, t, find.readers, walk, &|f| sums(f) && audible(f) && in_solo(f))
+        if !in_solo(t) {
+            return false;
+        }
+        // A folder that is heard for what goes into it. Folders that feed each other hold the same
+        // audio: the one made first is heard for them all. A folder never stands in for itself.
+        let heard_folder = |f: &'a Track| sums(f) && audible(f) && !feeds_nothing(s, f) && in_solo(f);
+        let folder = heard_folder(t);
+        !goes_into(s, t, find.readers, walk, &mut |f| {
+            f.id != t.id && heard_folder(f) && (!folder || f.id < t.id || !goes_into(s, f, find.readers, back, &mut |x| x.id == t.id))
+        })
     } else {
-        !sums(t) && (in_solo(t) || goes_into(s, t, find.readers, walk, &|f| sums(f) && in_solo(f)))
+        !sums(t) && (in_solo(t) || goes_into(s, t, find.readers, walk, &mut |f| sums(f) && in_solo(f)))
     }
 }
 
 /// [`heard_with`] for one track, looking the others up in the session (for commands; the mixer
 /// looks them up in tables it makes once a block).
 pub fn listened(s: &Session, t: &Track) -> bool {
-    let mut readers: Vec<_> = bus_readers(s).collect();
+    let mut readers: Vec<_> = bus_readers(s, &super::routing::plays_its_bus).collect();
     readers.sort_unstable();
     let find = Find { track: |id: TrackId| s.track(id), readers: &readers };
     let mut folders = super::routing::FolderSolo::default();
     folders.update(s);
-    heard_with(s, t, &find, &mut Walk::default(), &|x: &Track| super::routing::own_solo_source(s, x, &folders))
+    let (mut walk, mut back) = (Walk::default(), Walk::default());
+    heard_with(s, t, &find, (&mut walk, &mut back), &|x: &Track| super::routing::own_solo_source(s, x, &folders))
 }
 
 /// The device channels the main mix plays on, of the main device's `channels` (outputs other devices add
@@ -295,17 +343,92 @@ impl Default for Peaks {
     }
 }
 
+/// The device outputs that play, a bit each: all of them until the host says otherwise.
+#[derive(Clone, Copy)]
+pub(crate) struct Playable([u64; MAX_HARDWARE_CHANNELS.div_ceil(64)]);
+
+impl Default for Playable {
+    fn default() -> Self {
+        Playable([u64::MAX; MAX_HARDWARE_CHANNELS.div_ceil(64)])
+    }
+}
+
+impl Playable {
+    /// Whether every output of `outputs` plays.
+    fn all(&self, mut outputs: Range<usize>) -> bool {
+        outputs.all(|c| self.0.get(c / 64).is_some_and(|word| word & (1 << (c % 64)) != 0))
+    }
+
+    /// Only the outputs of `ranges` play. No allocation.
+    pub(crate) fn only(&mut self, ranges: impl IntoIterator<Item = Range<usize>>) {
+        self.0 = [0; MAX_HARDWARE_CHANNELS.div_ceil(64)];
+        for c in ranges.into_iter().flat_map(|r| r.start..r.end.min(MAX_HARDWARE_CHANNELS)) {
+            if let Some(word) = self.0.get_mut(c / 64) {
+                *word |= 1 << (c % 64);
+            }
+        }
+    }
+}
+
+/// A level that glides to each new one over [`GLIDE_SECS`].
+#[derive(Clone, Copy, Default)]
+struct Glide {
+    level: f32,
+    from: f32,
+    to: f32,
+    left: usize,
+}
+
+impl Glide {
+    fn at(level: f32) -> Self {
+        Glide { level, from: level, to: level, left: 0 }
+    }
+
+    /// The level of the next frame, heading for `to`, a glide taking `frames`.
+    fn next(&mut self, to: f32, frames: usize) -> f32 {
+        if to != self.to {
+            (self.from, self.to, self.left) = (self.level, to, frames);
+        }
+        if self.left > 0 {
+            self.left -= 1;
+            self.level = if self.left == 0 { self.to } else { self.level + (self.to - self.from) / frames as f32 };
+        }
+        self.level
+    }
+}
+
+/// How a mode is written into the lines that delay it for the level; 0 is what an empty line reads.
+fn mode_code(mode: ListenMode) -> f32 {
+    match mode {
+        ListenMode::Afl => 1.0,
+        ListenMode::Pfl => 2.0,
+    }
+}
+
 /// The listen bus and its state. See the module docs.
 #[derive(Default)]
 pub(crate) struct Listen {
     /// Track taps, which wait for the aux returns, in the path's format.
     wait: Vec<Vec<f32>>,
-    /// Taps heard at once: aux returns and monitored inputs.
+    /// Taps heard at once: returns (tracks playing a bus) and monitored inputs.
     now: Vec<Vec<f32>>,
     /// The aux returns' wait of the track taps.
     wait_line: DelayLine,
-    /// The master inserts' wait of the whole bus.
+    /// The master inserts' wait of the track taps, and of the others.
     bus_line: DelayLine,
+    now_line: DelayLine,
+    /// The mode of each frame, waiting as long as the track taps do, and as long as the others: a
+    /// switch between AFL and PFL changes the level where the taps it switched come out.
+    mode_line: DelayLine,
+    mode_now_line: DelayLine,
+    mode_env: Vec<Vec<f32>>,
+    mode_now_env: Vec<Vec<f32>>,
+    /// Where what a strip played is panned in the block the path plan gives way, for [`Listen::wait_line`].
+    history: Vec<Vec<f32>>,
+    /// The strip delay lines took over from the path plan with this block.
+    plan_left: bool,
+    /// The device outputs a path other than the main one can play on.
+    pub(crate) playable: Playable,
     /// How much the main mix is muted at each frame for the track taps, waiting as long as they
     /// do, and for the aux and monitored-input taps (which wait for the master inserts only).
     mute_line: DelayLine,
@@ -319,13 +442,15 @@ pub(crate) struct Listen {
     lfe_filters: Option<[super::lfe::LfeFeed; 2]>,
     /// The session's LFE low-pass corner for this block, Hz (0: off).
     lfe_hz: f32,
-    /// This block's lookup tables: every track by id, the routing folders and auxes by the bus they read,
-    /// and the tracks heard, all sorted. Each has room for every track of the session, made when the
+    /// This block's lookup tables: every track by id, the tracks playing a bus by that bus, and the
+    /// tracks heard, all sorted. Each has room for every track of the session, made when the
     /// strips are ([`Listen::fit_tables`]), so the first solo heard takes no memory.
     pub(crate) by_id: Vec<(TrackId, usize)>,
     pub(crate) folders: Vec<(super::BusId, usize)>,
     pub(crate) heard: Vec<TrackId>,
+    /// The walk from a track to the folders it goes into, and the one back from such a folder.
     pub(crate) walk: Walk,
+    pub(crate) walk_back: Walk,
     /// After a reset the lines hold nothing: for that many frames the mute stays where it was.
     hold: Option<usize>,
     hold_value: f32,
@@ -345,12 +470,13 @@ pub(crate) struct Listen {
     path: Option<usize>,
     fmt: ChannelFormat,
     channels: usize,
-    /// A track (not an aux or a monitored input) is listened in this block.
+    /// A track (not a return or a monitored input) is listened in this block.
     any: bool,
-    /// An aux or a monitored input is listened in this block.
+    /// A return or a monitored input is listened in this block.
     any_now: bool,
-    /// A monitored input is listened in this block.
+    /// A monitored input is listened in this block, and was in the last one.
     any_input: bool,
+    had_input: bool,
     /// The engine was reset (a play or a locate) since the last block, and this block is the first after
     /// it: the solos and the main mix's mute take their targets at once.
     fresh: bool,
@@ -358,13 +484,11 @@ pub(crate) struct Listen {
     /// The muting of the main mix for each kind of tap as the last block left it (0: heard, 1: muted).
     mute: f32,
     mute_now: f32,
-    /// The bus level as the last block left it, and the glide it is on.
-    level: f32,
-    glide_from: f32,
-    glide_to: f32,
+    /// The level of the track taps and of the others, as the last block left them.
+    level: Glide,
+    level_now: Glide,
     /// The level has been taken since listening began: a change after it glides, the first is in place.
     level_set: bool,
-    glide_left: usize,
     /// The loudest sample of each channel of the bus in the last block.
     peaks: Peaks,
 }
@@ -381,10 +505,15 @@ impl Listen {
         self.now = vec![vec![0.0; max_block]; MAX_CHANNELS];
         self.mute_env = vec![vec![0.0; max_block]; 1];
         self.mute_now_env = vec![vec![0.0; max_block]; 1];
-        self.wait_line.reserve(MAX_CHANNELS);
-        self.bus_line.reserve(MAX_CHANNELS);
-        self.mute_line.reserve(1);
-        self.mute_now_line.reserve(1);
+        self.history = vec![vec![0.0; max_block]; MAX_CHANNELS];
+        self.mode_env = vec![vec![0.0; max_block]; 1];
+        self.mode_now_env = vec![vec![0.0; max_block]; 1];
+        for line in [&mut self.wait_line, &mut self.bus_line, &mut self.now_line] {
+            line.reserve(MAX_CHANNELS);
+        }
+        for line in [&mut self.mute_line, &mut self.mute_now_line, &mut self.mode_line, &mut self.mode_now_line] {
+            line.reserve(1);
+        }
         self.lfe_wait = vec![0.0; max_block];
         self.lfe_now = vec![0.0; max_block];
         let mut filters = [super::lfe::LfeFeed::new(), super::lfe::LfeFeed::new()];
@@ -398,8 +527,8 @@ impl Listen {
         self.by_id.capacity() >= tracks
             && self.folders.capacity() >= tracks
             && self.heard.capacity() >= tracks
-            && self.walk.seen.capacity() >= tracks
-            && self.walk.stack.capacity() >= tracks
+            && self.walk.fits(tracks)
+            && self.walk_back.fits(tracks)
     }
 
     /// Room in the lookup tables for `tracks` tracks. Allocates only when they have less: in realtime
@@ -408,8 +537,8 @@ impl Listen {
         self.by_id.reserve(tracks.saturating_sub(self.by_id.len()));
         self.folders.reserve(tracks.saturating_sub(self.folders.len()));
         self.heard.reserve(tracks.saturating_sub(self.heard.len()));
-        self.walk.seen.reserve(tracks.saturating_sub(self.walk.seen.len()));
-        self.walk.stack.reserve(tracks.saturating_sub(self.walk.stack.len()));
+        self.walk.fit(tracks);
+        self.walk_back.fit(tracks);
     }
 
     /// The rate the level glide is timed by.
@@ -424,10 +553,13 @@ impl Listen {
             // The lines are emptied: nothing is left to fade out.
             self.end_listening();
         }
-        self.wait_line.clear();
-        self.bus_line.clear();
-        self.mute_line.clear();
-        self.mute_now_line.clear();
+        for line in [&mut self.wait_line, &mut self.bus_line, &mut self.now_line] {
+            line.clear();
+        }
+        for line in [&mut self.mute_line, &mut self.mute_now_line, &mut self.mode_line, &mut self.mode_now_line] {
+            line.clear();
+        }
+        (self.had_input, self.plan_left) = (false, false);
         if let Some(filters) = &mut self.lfe_filters {
             filters.iter_mut().for_each(super::lfe::LfeFeed::reset);
         }
@@ -435,8 +567,7 @@ impl Listen {
         // so a play or a locate while listening lets no burst of the main mix through.
         self.hold = None;
         self.hold_value = self.mute.max(self.mute_now);
-        self.level = self.glide_to;
-        self.glide_left = 0;
+        (self.level, self.level_now) = (Glide::at(self.level.to), Glide::at(self.level_now.to));
         self.peaks = Peaks::default();
         self.fresh = true;
     }
@@ -452,18 +583,14 @@ impl Listen {
     #[cfg(test)]
     pub(crate) fn places(&self) -> Vec<(usize, usize)> {
         use super::strip::place;
-        let planar = [&self.wait, &self.now, &self.mute_env, &self.mute_now_env];
-        let lines = [&self.wait_line, &self.bus_line, &self.mute_line, &self.mute_now_line].map(|l| &l.bufs);
+        let planar = [&self.wait, &self.now, &self.mute_env, &self.mute_now_env, &self.mode_env, &self.mode_now_env, &self.history];
+        let lines = [&self.wait_line, &self.bus_line, &self.now_line, &self.mute_line, &self.mute_now_line, &self.mode_line, &self.mode_now_line]
+            .map(|l| &l.bufs);
         let mut out: Vec<_> = planar.into_iter().chain(lines).flat_map(|b| std::iter::once(place(b)).chain(b.iter().map(place))).collect();
-        out.extend([
-            place(&self.lfe_wait),
-            place(&self.lfe_now),
-            place(&self.by_id),
-            place(&self.folders),
-            place(&self.heard),
-            place(&self.walk.seen),
-            place(&self.walk.stack),
-        ]);
+        out.extend([place(&self.lfe_wait), place(&self.lfe_now), place(&self.by_id), place(&self.folders), place(&self.heard)]);
+        for walk in [&self.walk, &self.walk_back] {
+            out.extend([place(&walk.seen), place(&walk.expanded), place(&walk.stack)]);
+        }
         out
     }
 
@@ -481,6 +608,7 @@ impl Listen {
         frames: usize,
         (device_channels, main_device): (usize, usize),
         lfe_hz: f32,
+        plays: &dyn Fn(&Track) -> bool,
     ) {
         self.lfe_hz = lfe_hz;
         // The peaks are this block's: those of the last one have been read.
@@ -489,7 +617,7 @@ impl Listen {
             lfe.iter_mut().take(frames).for_each(|x| *x = 0.0);
         }
         let mode = if self.ready && device_channels > 0 { listen_mode(s) } else { None };
-        let key = mode.and_then(|_| afl_pfl_path_index(s)).and_then(|i| path_key(s, i, device_channels, main_device));
+        let key = mode.and_then(|_| afl_pfl_path_index(s)).and_then(|i| path_key(s, i, device_channels, main_device, &self.playable));
         (self.any, self.any_now, self.any_input) = (false, false, false);
         self.fresh_block = std::mem::take(&mut self.fresh);
         if self.fresh_block && self.mode.is_some() && (mode.is_none() || key != self.path_key) {
@@ -515,7 +643,7 @@ impl Listen {
         self.path = mode.and_then(|_| afl_pfl_path_index(s));
         self.path_key = key;
         if self.path.is_some() {
-            self.find_heard(s, folders);
+            self.find_heard(s, folders, plays);
         }
         let Some(path) = self.path else { return };
         let fmt = if path == 0 { s.main_format() } else { s.outputs.get(path).map_or(ChannelFormat::Stereo, |p| p.format) };
@@ -524,6 +652,7 @@ impl Listen {
             // Another layout: what the lines and the LFE low-passes hold was in the old one.
             self.wait_line.clear();
             self.bus_line.clear();
+            self.now_line.clear();
             if let Some(filters) = &mut self.lfe_filters {
                 filters.iter_mut().for_each(super::lfe::LfeFeed::reset);
             }
@@ -539,8 +668,9 @@ impl Listen {
     /// Which tracks are heard in this block ([`heard_with`]), through tables made once for it, so a
     /// block costs about the session's size, however deep its folders. Allocates nothing once the
     /// session's strips are made.
-    fn find_heard(&mut self, s: &Session, solo_folders: &super::routing::FolderSolo) {
-        let (by_id, folders, heard, walk) = (&mut self.by_id, &mut self.folders, &mut self.heard, &mut self.walk);
+    fn find_heard(&mut self, s: &Session, solo_folders: &super::routing::FolderSolo, plays: &dyn Fn(&Track) -> bool) {
+        let (by_id, folders, heard) = (&mut self.by_id, &mut self.folders, &mut self.heard);
+        let (walk, back) = (&mut self.walk, &mut self.walk_back);
         heard.clear();
         if !super::routing::any_solo(s) {
             return;
@@ -549,7 +679,7 @@ impl Listen {
         by_id.extend(s.tracks.iter().enumerate().map(|(i, t)| (t.id, i)));
         by_id.sort_unstable();
         folders.clear();
-        folders.extend(bus_readers(s));
+        folders.extend(bus_readers(s, plays));
         folders.sort_unstable();
         let (by_id, folders) = (&*by_id, &*folders);
         let find = Find {
@@ -557,7 +687,7 @@ impl Listen {
             readers: folders,
         };
         let solo = |x: &Track| super::routing::own_solo_source(s, x, solo_folders);
-        heard.extend(s.tracks.iter().filter(|t| heard_with(s, t, &find, walk, &solo)).map(|t| t.id));
+        heard.extend(s.tracks.iter().filter(|t| heard_with(s, t, &find, (&mut *walk, &mut *back), &solo)).map(|t| t.id));
         heard.sort_unstable();
     }
 
@@ -572,9 +702,26 @@ impl Listen {
         self.mode.filter(|_| self.path.is_some())
     }
 
+    /// The strip delay lines take over from the path plan with this block (`left`).
+    pub(crate) fn set_plan_left(&mut self, left: bool) {
+        self.plan_left = left;
+    }
+
+    /// In the block the path plan gave way: the track taps wait `aux` in [`Listen::wait_line`] from
+    /// now on, which holds nothing of them. Empties it, for each strip to put what it played there
+    /// in [`Listen::tap`].
+    pub(crate) fn start_waiting(&mut self, aux: usize) {
+        // Only while listening: there is no line to make ready otherwise, nor anything to put in it.
+        if self.plan_left && self.mode.is_some() {
+            self.wait_line.set(aux, MAX_CHANNELS);
+            self.wait_line.fill(0.0);
+        }
+    }
+
     /// Adds `t`'s strip to the bus when it is listened (or still fading out), after the strip's
-    /// alignment. `law` is the session's pan law.
-    pub(crate) fn tap(&mut self, t: &Track, strip: &mut Strip, blk: Block, law: PanLaw, planned: Option<usize>) {
+    /// alignment. `law` is the session's pan law; `returns` says it plays a bus in this block (an
+    /// aux, a folder or a track monitoring one), so it waits for no aux return.
+    pub(crate) fn tap(&mut self, t: &Track, strip: &mut Strip, blk: Block, law: PanLaw, planned: Option<usize>, returns: bool) {
         let Some(mode) = self.mode() else {
             strip.listen_gain = 0.0;
             strip.listen_old = None;
@@ -592,7 +739,6 @@ impl Listen {
             return;
         }
         let listened = self.leaving.is_none() && self.heard.binary_search(&t.id).is_ok();
-        let target = if listened { 1.0 } else { 0.0 };
         let frames = blk.frames;
         // From AFL to PFL or back with the solo held: the tap it was heard by fades out while the
         // new one fades in, so the fader's level comes or goes without a step.
@@ -602,16 +748,52 @@ impl Listen {
             strip.listen_old = strip.listen_mode.filter(|_| strip.listen_gain > 0.0).map(|was| (was, strip.listen_gain));
             (strip.listen_mode, strip.listen_gain) = (Some(mode), back);
         }
+        // Before the lines are fed, or forgotten: what they took in under the path plan.
+        if self.plan_left && !returns && !strip.heard_whole_block() {
+            self.prime_waiting(t, strip, blk, law, mode, strip.listen_gain);
+            if let Some((was, gain)) = strip.listen_old {
+                self.prime_waiting(t, strip, blk, law, was, gain);
+            }
+        }
+        // An aux's pre-fader signal waits in its own line, fed in every block of AFL and PFL, soloed
+        // or not, as a track's pre-fader alignment is: a solo, or a switch to PFL, finds it lined up
+        // however long the wait. So does that of a track monitoring a bus.
+        let room = |b: &[Vec<f32>]| b.len() == strip.buf.len() && b.first().is_some_and(|c| c.capacity() >= frames);
+        // Under the path plan, how long the strip waits for the main mix on the bus (its own lines don't).
+        let planned = planned.filter(|_| room(&strip.listen_buf) && room(&strip.outbuf));
+        strip.listen_wait = planned;
+        let mut align_short = false;
+        if !returns {
+            strip.listen_align.clear();
+        } else if strip.pre.len() == strip.buf.len() && strip.pre.first().is_some_and(|c| c.len() >= frames) {
+            super::fill_from(&mut strip.outbuf, &strip.pre, frames);
+            strip.listen_align.set(planned.unwrap_or(strip.align.len), strip.outbuf.len());
+            align_short = strip.listen_align.is_short();
+            strip.listen_align.process(&mut strip.outbuf, frames);
+        }
+        let (post_short, pre_short) = feed_planned(strip, returns, planned, frames);
+        // A monitored input heard at once plays from no line.
+        let at_once = strip.heard_whole_block() && !strip.heard.is_empty();
+        let short = !at_once
+            && match mode {
+                ListenMode::Pfl if returns => align_short,
+                ListenMode::Pfl if planned.is_some() => pre_short,
+                ListenMode::Pfl => strip.pre_short,
+                ListenMode::Afl => post_short,
+            };
+        // A solo waits to fade in until its delay line holds the audio it plays: faded in over the
+        // line's silence, that audio would come in at full level.
+        let waits_for_line = short && strip.listen_gain == 0.0 && !self.fresh_block;
+        let target = if listened && !waits_for_line { 1.0 } else { 0.0 };
         if self.fresh_block {
             // After a play or a locate, a solo changed while nothing played is in place at once.
             (strip.listen_gain, strip.listen_old) = (target, None);
         }
         let start = strip.listen_gain;
         strip.listen_gain = ramp_end(start, target, frames);
-        let aux = matches!(t.kind, TrackKind::Aux | TrackKind::Folder);
         // The main mix's mute goes with the taps: those that wait for the aux returns, or not.
         if target > 0.0 {
-            if aux {
+            if returns {
                 self.any_now = true;
             } else if strip.heard_whole_block() {
                 (self.any_now, self.any_input) = (true, true);
@@ -619,45 +801,70 @@ impl Listen {
                 self.any = true;
             }
         }
-        let old = strip.listen_old.take();
-        // An aux's pre-fader signal waits in its own line, fed in every block of AFL and PFL, soloed
-        // or not, as a track's pre-fader alignment is: a solo, or a switch to PFL, finds it lined up
-        // however long the wait.
-        let room = |b: &[Vec<f32>]| b.len() == strip.buf.len() && b.first().is_some_and(|c| c.capacity() >= frames);
-        // Under the path plan, how long the strip waits for the main mix on the bus (its own lines don't).
-        let planned = planned.filter(|_| room(&strip.listen_buf) && room(&strip.outbuf));
-        strip.listen_wait = planned;
-        if aux && strip.pre.len() == strip.buf.len() && strip.pre.first().is_some_and(|c| c.len() >= frames) {
-            super::fill_from(&mut strip.outbuf, &strip.pre, frames);
-            strip.listen_align.set(planned.unwrap_or(strip.align.len), strip.outbuf.len());
-            strip.listen_align.process(&mut strip.outbuf, frames);
-        }
-        feed_planned(strip, aux, planned, frames);
-        if let Some((was, gain)) = old {
-            self.add_tap(t, strip, blk, law, was, (gain, 0.0));
+        if let Some((was, gain)) = strip.listen_old.take() {
+            self.add_tap(t, strip, blk, law, (was, returns), (gain, 0.0));
             let left = ramp_end(gain, 0.0, frames);
             strip.listen_old = (left > 0.0).then_some((was, left));
         }
         if start == 0.0 && target == 0.0 {
             return;
         }
-        self.add_tap(t, strip, blk, law, mode, (start, target));
+        self.add_tap(t, strip, blk, law, (mode, returns), (start, target));
+    }
+
+    /// Puts into [`Listen::wait_line`] what `strip`, tapped as `mode` at `gain`, would have put there
+    /// had its delay lines lined it up all along: from its listen line, which took in what it played
+    /// under the path plan.
+    fn prime_waiting(&mut self, t: &Track, strip: &mut Strip, blk: Block, law: PanLaw, mode: ListenMode, gain: f32) {
+        let back = self.wait_line.len;
+        let ns = strip.buf.len().min(MAX_CHANNELS);
+        let (line, align) = match mode {
+            ListenMode::Afl => (&strip.listen_post, strip.align.len),
+            ListenMode::Pfl => (&strip.listen_pre, strip.align_pre.len),
+        };
+        let chunk = strip.listen_buf.first().map_or(0, Vec::capacity).min(self.history.first().map_or(0, Vec::len));
+        if back == 0 || gain <= 0.0 || chunk == 0 || strip.listen_buf.len() != strip.buf.len() {
+            return;
+        }
+        let src_fmt = strip_format(t, ns);
+        let (fmt, nd) = (self.fmt, self.channels);
+        let stereo = if ns == 1 { [0.0, 0.0] } else { [-1.0, 1.0] };
+        let (spec, law) = match mode {
+            ListenMode::Pfl => (PanSpec { stereo, surround: None }, PanLaw::Minus3),
+            ListenMode::Afl => (PanSpec { stereo: pan_pair(t, ns, blk.clock(strip.send_post_age).at(0)), surround: t.mixer.surround.as_ref() }, law),
+        };
+        // The LFE low-pass has no history to give: the panner's LFE send stays out.
+        let split = (self.lfe_hz > 0.0 && mode == ListenMode::Afl).then(|| super::lfe::split(src_fmt, ns, fmt, nd, &spec, law)).flatten();
+        let m = split.map_or_else(|| listen_matrix(src_fmt, ns, fmt, nd, &spec, law), |split| split.rest);
+        let mut done = 0;
+        while done < back {
+            let n = (back - done).min(chunk);
+            line.read_back(&mut strip.listen_buf, back + align - done, n);
+            let Some(history) = self.history.get_mut(..nd) else { return };
+            history.iter_mut().for_each(|c| c.iter_mut().take(n).for_each(|x| *x = 0.0));
+            apply_matrix_span(&strip.listen_buf, 0..n, history, &m, gain);
+            for (ring, part) in self.wait_line.bufs.iter_mut().zip(history.iter()) {
+                if let Some(ring) = ring.get_mut(done..done + n) {
+                    ring.iter_mut().zip(part).for_each(|(x, y)| *x += *y);
+                }
+            }
+            done += n;
+        }
     }
 
     /// Adds `t`'s strip tapped as `mode` to the bus, its gain going from `start` towards `target`
     /// over the block.
-    fn add_tap(&mut self, t: &Track, strip: &mut Strip, blk: Block, law: PanLaw, mode: ListenMode, (start, target): (f32, f32)) {
+    fn add_tap(&mut self, t: &Track, strip: &mut Strip, blk: Block, law: PanLaw, (mode, returns): (ListenMode, bool), (start, target): (f32, f32)) {
         let frames = blk.frames;
-        let aux = matches!(t.kind, TrackKind::Aux | TrackKind::Folder);
         let planned = strip.listen_wait;
         let src: &[Vec<f32>] = match mode {
             ListenMode::Afl if planned.is_some() => &strip.listen_buf,
             ListenMode::Afl => &strip.buf,
             // Filled in every block of AFL and PFL; a block where it is not has nothing to fade.
             ListenMode::Pfl if strip.pre.len() != strip.buf.len() || strip.pre.first().is_none_or(|c| c.len() < frames) => return,
-            // A track's pre-fader signal is lined up already. An aux's is not (its pre-fader sends
-            // leave it as it is): it waited in its own line ([`Listen::tap`]) as long as the aux's output does.
-            ListenMode::Pfl if aux || planned.is_some() => &strip.outbuf,
+            // A track's pre-fader signal is lined up already. A return's is not (its pre-fader sends
+            // leave it as it is): it waited in its own line ([`Listen::tap`]) as long as its output does.
+            ListenMode::Pfl if returns || planned.is_some() => &strip.outbuf,
             ListenMode::Pfl => &strip.pre,
         };
         let ns = src.len().min(MAX_CHANNELS);
@@ -666,14 +873,16 @@ impl Listen {
         let whole = strip.heard_whole_block();
         // A block a punch edge splits: its input frames were heard without a wait.
         let heard = if whole { 0..0 } else { strip.heard.start.min(frames)..strip.heard.end.min(frames) };
-        // A whole block of monitored input plays without the wait.
-        let lined_up = blk.clock(planned.filter(|_| !whole).map_or(strip.send_post_age, |w| strip.send_post_age.delayed(w)));
+        // A whole block of monitored input plays without the wait. An aux on a hardware input has no
+        // such frames: what it plays waits in its listen line.
+        let waited = planned.filter(|_| !whole || strip.heard.is_empty());
+        let lined_up = blk.clock(waited.map_or(strip.send_post_age, |w| strip.send_post_age.delayed(w)));
         let heard_clock = blk.clock(strip.send_post_age.sooner(strip.align.len));
         for (span, live) in [(0..heard.start, false), (heard.clone(), true), (heard.end..frames, false)] {
             if span.is_empty() {
                 continue;
             }
-            let (dst, lfe) = if live || aux || whole { (&mut self.now, &mut self.lfe_now) } else { (&mut self.wait, &mut self.lfe_wait) };
+            let (dst, lfe) = if live || returns || whole { (&mut self.now, &mut self.lfe_now) } else { (&mut self.wait, &mut self.lfe_wait) };
             let Some(dst) = dst.get_mut(..nd) else { continue };
             match mode {
                 ListenMode::Pfl => {
@@ -707,31 +916,44 @@ impl Listen {
         }
     }
 
-    /// The bus times its level `to`, gliding there from the level it had, and its peaks measured.
-    fn apply_level(&mut self, to: f32, frames: usize) {
+    /// The track taps and the others, each times the level of the mode they were tapped in, gliding
+    /// there from the level they had; then both in `wait`, their peaks measured. `waits` are the
+    /// aux returns' and the master inserts' as in [`Listen::finish`].
+    fn apply_level(&mut self, s: &Session, mode: ListenMode, frames: usize, (aux, master): (usize, usize)) {
+        let afl = db_to_gain(listen_level_db(s, ListenMode::Afl));
+        let pfl = db_to_gain(listen_level_db(s, ListenMode::Pfl));
+        let level_of = |code: f32| {
+            let mode = if code == mode_code(ListenMode::Afl) {
+                ListenMode::Afl
+            } else if code == mode_code(ListenMode::Pfl) {
+                ListenMode::Pfl
+            } else {
+                mode
+            };
+            if mode == ListenMode::Afl { afl } else { pfl }
+        };
+        let now_code = mode_code(mode);
+        for (line, env, len) in [(&mut self.mode_line, &mut self.mode_env, aux + master), (&mut self.mode_now_line, &mut self.mode_now_env, master)] {
+            env.iter_mut().for_each(|c| c.iter_mut().take(frames).for_each(|x| *x = now_code));
+            line.set(len, 1);
+            line.process(env, frames);
+        }
+        let (Some(codes), Some(codes_now)) = (self.mode_env.first(), self.mode_now_env.first()) else { return };
         if !self.level_set {
             // Listening begins at its level: the solos' fade in is the only ramp.
-            (self.level, self.glide_from, self.glide_to, self.glide_left, self.level_set) = (to, to, to, 0, true);
+            (self.level, self.level_now, self.level_set) = (Glide::at(level_of(now_code)), Glide::at(level_of(now_code)), true);
         }
-        if to != self.glide_to {
-            (self.glide_from, self.glide_to) = (self.level, to);
-            self.glide_left = ((self.sample_rate * GLIDE_SECS) as usize).max(1);
-        }
-        let glide = ((self.sample_rate * GLIDE_SECS) as usize).max(1) as f32;
-        let (mut level, mut left) = (self.level, self.glide_left);
+        let glide = ((self.sample_rate * GLIDE_SECS) as usize).max(1);
         let wait = self.wait.get_mut(..self.channels).unwrap_or(&mut []);
-        for i in 0..frames {
-            if left > 0 {
-                left -= 1;
-                level = if left == 0 { self.glide_to } else { level + (self.glide_to - self.glide_from) / glide };
-            }
-            for c in wait.iter_mut() {
-                if let Some(x) = c.get_mut(i) {
-                    *x *= level;
+        for (i, (code, code_now)) in codes.iter().zip(codes_now).take(frames).enumerate() {
+            let level = self.level.next(level_of(*code), glide);
+            let level_now = self.level_now.next(level_of(*code_now), glide);
+            for (w, n) in wait.iter_mut().zip(&self.now) {
+                if let (Some(x), Some(y)) = (w.get_mut(i), n.get(i)) {
+                    *x = *x * level + *y * level_now;
                 }
             }
         }
-        (self.level, self.glide_left) = (level, left);
         self.peaks = Peaks::default();
         for (p, c) in self.peaks.0.iter_mut().zip(wait.iter()) {
             *p = c.iter().take(frames).fold(0.0f32, |m, x| m.max(x.abs()));
@@ -771,14 +993,14 @@ impl Listen {
         }
         self.wait_line.set(aux, MAX_CHANNELS);
         self.wait_line.process(wait, frames);
-        for (w, n) in wait.iter_mut().zip(&self.now) {
-            for (x, y) in w.iter_mut().zip(n).take(frames) {
-                *x += *y;
-            }
-        }
         self.bus_line.set(master, MAX_CHANNELS);
         self.bus_line.process(wait, frames);
-        self.apply_level(db_to_gain(listen_level_db(s, mode)), frames);
+        if let Some(now) = self.now.get_mut(..nd) {
+            self.now_line.set(master, MAX_CHANNELS);
+            self.now_line.process(now, frames);
+        }
+        self.plan_left = false;
+        self.apply_level(s, mode, frames, (aux, master));
         let Some(wait) = self.wait.get_mut(..nd) else { return };
         // Where the bus plays, and whether that takes the main mix's place. While leaving, where it
         // played: the path may be gone.
@@ -788,16 +1010,21 @@ impl Listen {
             let lanes = if path == 0 {
                 (!main.is_empty()).then(|| main.clone())
             } else {
-                s.outputs.get(path).and_then(|p| super::fitted_channels(p, physical.len()))
+                s.outputs.get(path).and_then(|p| super::fitted_channels(p, physical.len())).filter(|l| self.playable.all(l.clone()))
             };
             let overlap = lanes.as_ref().is_some_and(|l| l.start < main.end && main.start < l.end);
             (lanes, overlap)
         };
-        // The mute of each kind of tap, waiting as long as those taps do. The longer wait also covers
-        // a monitored input, so one that turns into a waiting track (a punch-out) leaves no gap; an
-        // aux never does, so an aux alone keeps only the short one.
+        // The mute of each kind of tap, waiting as long as those taps do.
         let on = |any: bool| if overlap && any { 1.0 } else { 0.0 };
-        let (target, target_now) = (on(self.any || self.any_input), on(self.any_now));
+        let (target, target_now) = (on(self.any), on(self.any_now));
+        self.mute_line.set(aux + master, 1);
+        // A monitored input that turns into a waiting track (a punch-out) hands its mute to the long
+        // line, which starts where the mute is: the main mix stays out until the track arrives.
+        if std::mem::replace(&mut self.had_input, self.any_input) && !self.any_input && self.any && overlap {
+            self.mute = self.mute.max(self.mute_now);
+            self.mute_line.fill(self.mute_now);
+        }
         if self.hold.is_none() && !self.any && !self.any_now {
             // Nothing listened after a reset: the main mix is not held muted.
             self.hold_value = 0.0;
@@ -816,7 +1043,6 @@ impl Listen {
                 }
             }
         }
-        self.mute_line.set(aux + master, 1);
         self.mute_line.process(&mut self.mute_env, frames);
         self.mute_now_line.set(master, 1);
         self.mute_now_line.process(&mut self.mute_now_env, frames);
@@ -871,30 +1097,38 @@ impl Listen {
 
 /// Under the path plan, feeds `strip`'s listen lines with its block of `frames`, `wait` long
 /// ([`Strip::listen_post`]); in a block the plan doesn't line up (`None`), forgets what they hold, as it
-/// is no longer the audio just before. `aux`: the strip is an aux, whose pre-fader line is its own.
-fn feed_planned(strip: &mut Strip, aux: bool, planned: Option<usize>, frames: usize) {
+/// is no longer the audio just before. `returns`: the strip plays a bus, and its pre-fader line is its
+/// own. Says whether the post-fader and the pre-fader line start this block without all the audio
+/// their wait reaches back to.
+fn feed_planned(strip: &mut Strip, returns: bool, planned: Option<usize>, frames: usize) -> (bool, bool) {
     let Some(wait) = planned else {
         strip.listen_post.clear();
         strip.listen_pre.clear();
-        return;
+        return (false, false);
     };
     let (ch, heard) = (strip.buf.len(), strip.heard.clone());
     // Short of history (back in AFL/PFL, or the path plan just took over, or a longer wait): the
     // strip's own lines hold what it played, undelayed, and fill the rest.
     strip.listen_post.set(wait, ch);
-    if strip.listen_post.held() < wait {
+    if strip.listen_post.is_short() {
         super::strip::prime_from(&mut strip.listen_post, &strip.align, frames, &mut strip.listen_buf);
     }
+    let post_short = strip.listen_post.is_short();
     super::fill_from(&mut strip.listen_buf, &strip.buf, frames);
     strip.listen_post.process_around(&mut strip.listen_buf, frames, heard.clone());
-    if !aux && strip.pre.len() == ch && strip.pre.first().is_some_and(|c| c.len() >= frames) {
+    let mut pre_short = false;
+    if !returns && strip.pre.len() == ch && strip.pre.first().is_some_and(|c| c.len() >= frames) {
         strip.listen_pre.set(wait, ch);
-        if strip.listen_pre.held() < wait {
+        if strip.listen_pre.is_short() {
             super::strip::prime_from(&mut strip.listen_pre, &strip.align_pre, frames, &mut strip.outbuf);
         }
+        pre_short = strip.listen_pre.is_short();
         super::fill_from(&mut strip.outbuf, &strip.pre, frames);
         strip.listen_pre.process_around(&mut strip.outbuf, frames, heard);
+    } else {
+        strip.listen_pre.clear();
     }
+    (post_short, pre_short)
 }
 
 /// Every sample of `channels` times `1 - env` at its frame.
