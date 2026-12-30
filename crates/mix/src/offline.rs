@@ -64,6 +64,9 @@ pub fn source_channels(s: &Session, bus: Option<BusId>) -> usize {
 pub struct Alignment {
     pub(crate) tracks: usize,
     pub(crate) auxes: usize,
+    // Only for an isolated Commit render. The difference between the wait on
+    // the track's output and the wait at its earliest downstream consumer.
+    pub(crate) commit_wait: usize,
     // The independent-path solver needs omitted strip latencies and solved join clocks.
     // Shared by the stems and by the measurement and render passes; never made on the audio thread.
     pub(crate) path: Option<std::sync::Arc<super::path_pdc::PathTiming>>,
@@ -72,12 +75,17 @@ pub struct Alignment {
 impl Alignment {
     /// Of the main mix of `s` where `range` starts. Makes every plugin of `s` once and renders one block.
     pub fn of(s: &Session, range: Range) -> Self {
+        let eng = Self::measure(s, range);
+        let path = eng.path_pdc.as_ref().filter(|_| eng.path_pdc_active).map(|p| std::sync::Arc::new(p.timing()));
+        Self { tracks: eng.track_latency, auxes: eng.aux_latency, path, commit_wait: 0 }
+    }
+
+    fn measure(s: &Session, range: Range) -> MixEngine {
         let mut render = RangeRender::new(s, None, range, 1024);
         // Nobody hears this block, so no instrument has to have its sounds.
         render.wait.for_files = false;
         while render.done == 0 && render.next_block(s).is_some() {}
-        let path = render.eng.path_pdc.as_ref().filter(|_| render.eng.path_pdc_active).map(|p| std::sync::Arc::new(p.timing()));
-        Self { tracks: render.eng.track_latency, auxes: render.eng.aux_latency, path }
+        render.eng
     }
 
     /// A stem keeps soloed-out strips in its graph, with their plugins and sends removed. Their
@@ -478,8 +486,9 @@ pub struct PreFader {
     pub missing: Vec<(TrackId, usize)>,
 }
 
-/// A slower parallel track still sets the wait after Commit. Reuse that floor for the
-/// isolated render so a changing insert delay uses up that wait before moving the clip.
+/// A slower parallel path still sets the wait after Commit. The track can use only
+/// the part of that wait left after its returns. Measure their delays at the start,
+/// then let the isolated track's own inserts change delay as it renders.
 fn commit_alignment(s: &Session, track: TrackId, range: Range) -> Alignment {
     let mut alignment = Alignment::default();
     use soundcraft_model::TrackPlugins;
@@ -497,16 +506,26 @@ fn commit_alignment(s: &Session, track: TrackId, range: Range) -> Alignment {
             })
         })
     };
-    if s.edit.delay_compensation && s.track(track).is_some_and(|t| t.mixer.automation_mode.reads() && changes_delay(t)) {
+    if s.edit.delay_compensation
+        && let Some(source) = s.track(track)
+        && source.mixer.automation_mode.reads()
+        && changes_delay(source)
+    {
+        let has_plugins = |t: &soundcraft_model::Track| t.instrument.is_some() || t.mixer.inserts.iter().any(Option::is_some);
         let mut others = s.clone();
         for t in &mut others.tracks {
-            t.inactive |= t.id == track
-                || super::is_aux(t)
-                || t.kind == soundcraft_model::TrackKind::Master
-                || (t.instrument.is_none() && t.mixer.inserts.iter().all(Option::is_none));
+            // Keep the returns, even an empty one between two buses.
+            t.inactive |= t.id == track || t.kind == soundcraft_model::TrackKind::Master || (!super::is_aux(t) && !has_plugins(t));
         }
-        if others.tracks.iter().any(|t| !t.inactive) {
-            alignment.tracks = Alignment::of(&others, range).tracks;
+        if others.tracks.iter().any(|t| !t.inactive && has_plugins(t)) {
+            let eng = Alignment::measure(&others, range);
+            if let Some(plan) = &eng.path_pdc
+                && eng.path_pdc_active
+            {
+                (alignment.tracks, alignment.commit_wait) = plan.commit_wait(s, source);
+            } else {
+                alignment.tracks = eng.track_latency;
+            }
         }
     }
     alignment

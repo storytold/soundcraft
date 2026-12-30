@@ -1622,7 +1622,15 @@ impl MixEngine {
                 }
             }
         }
-        let lmax_t = if pdc { work.iter().map(|(_, st)| st.latency.max(st.held_latency)).max().unwrap_or(0).max(self.least.tracks) } else { 0 };
+        let lmax_t = if pdc {
+            let latency = work.iter().map(|(_, st)| st.latency.max(st.held_latency)).max().unwrap_or(0);
+            // Even when an insert uses up all the parallel wait, Commit's primary
+            // output still waits for the signal through its slower return.
+            let waited = if self.least.commit_wait == 0 { latency } else { latency.saturating_add(self.least.commit_wait).min(strip::MAX_LATENCY) };
+            waited.max(self.least.tracks)
+        } else {
+            0
+        };
         // An inactive return isn't rendered: its strip keeps the latency it had last, which nothing waits for.
         let returns = self.strips.iter().filter(|(id, _)| s.track(**id).is_some_and(|t| is_live(t) && self.plays_bus(s, t)));
         let lmax_a = if pdc { returns.map(|(_, st)| st.latency.max(st.held_latency)).max().unwrap_or(0).max(self.least.auxes) } else { 0 };

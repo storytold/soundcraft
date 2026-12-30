@@ -349,3 +349,61 @@ fn a_slower_track_keeps_a_committed_lookahead_change_in_time() {
         }
     }
 }
+
+fn vocal_with_return(left: f64, right: f64, wet: f64) -> Engine {
+    let mut before = session(ChannelFormat::Stereo);
+    run(
+        &mut before,
+        &[
+            ("setup.playback_engine", json!({"delay_compensation": true})),
+            ("mix.insert", json!({"track": "Band", "slot": 0, "plugin": "compressor"})),
+            ("automation.set_point", json!({"track": "Band", "param": "plugin:a:lookahead", "at": 0, "value": 10.0})),
+            ("mix.insert", json!({"track": "Return", "slot": 0, "plugin": "compressor"})),
+            ("automation.set_point", json!({"track": "Return", "param": "plugin:a:lookahead", "at": 0, "value": wet})),
+            ("mix.insert", json!({"track": "Vox", "slot": 1, "plugin": "compressor"})),
+            ("automation.set_point", json!({"track": "Vox", "param": "plugin:b:lookahead", "at": 2047, "value": left})),
+            ("automation.set_point", json!({"track": "Vox", "param": "plugin:b:lookahead", "at": 2048, "value": right})),
+        ],
+    );
+    before
+}
+
+#[track_caller]
+fn check_commit_clock(before: &Engine) {
+    let mut after = Engine::new(before.session().clone());
+    run(&mut after, &[("track.commit", json!({"tracks": ["Vox"]}))]);
+    for block in [64, 1024] {
+        let mix = |e: &Engine| soundcraft_mix::render_range(e.session(), Range::new(0, FRAMES as i64), block);
+        let original = mix(before);
+        assert!(original.iter().flatten().any(|x| x.abs() > 1e-3));
+        assert!(original == mix(&after), "Commit changed the mix at block size {block}");
+    }
+}
+
+#[test]
+fn commit_counts_the_returns_wait_before_the_parallel_track() {
+    for (left, right) in [(4.0, 8.0), (8.0, 4.0)] {
+        let mut before = vocal_with_return(left, right, 8.0);
+        // Keep the parallel latency but listen to Vox and its return alone. The
+        // combined path exceeds the wait, so the mix's changing delay can move Band too.
+        run(&mut before, &[("mix.mute", json!({"track": "Band", "value": true}))]);
+        check_commit_clock(&before);
+    }
+}
+
+#[test]
+fn commit_keeps_a_pre_fader_send_in_time_on_a_muted_track() {
+    let mut before = vocal_with_return(0.0, 5.0, 5.0);
+    run(
+        &mut before,
+        &[("mix.mute", json!({"track": "Vox", "value": true})), ("mix.send_level", json!({"track": "Vox", "slot": 0, "pre_fader": true}))],
+    );
+    check_commit_clock(&before);
+}
+
+#[test]
+fn an_unconnected_return_cannot_change_the_wait_on_main() {
+    let mut before = vocal_with_return(4.0, 8.0, 8.0);
+    run(&mut before, &[("track.output", json!({"tracks": ["Return"], "output": "none"}))]);
+    check_commit_clock(&before);
+}

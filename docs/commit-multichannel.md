@@ -35,8 +35,11 @@ and that is where the sound is in the new clip. In two cases the clip itself is 
 move with the sound:
 
 - With Delay Compensation off, the clip keeps the delay of the inserts.
-- Where that delay changes along the timeline (an automated lookahead), the clip is off by the
-  difference from the delay at its start.
+- When insert delay changes during a track, Commit uses the wait available from parallel paths at
+  the start. For example, with a 10 ms wait and a 5 ms return, the track can add 5 ms of lookahead
+  before the path through that return changes the mix's delay. Commit measures the other paths once.
+  If their delay changes, or this track takes longer than they do, the mix can still move. A dry
+  signal and a delayed send can also differ briefly at a change because they share one committed clip.
 
 The mixer reads pan in steps of 64 samples, so a moved pan curve matches the mix before the Commit to
 within such a step. A moved curve is cut at the start and the end of the timeline and keeps its value

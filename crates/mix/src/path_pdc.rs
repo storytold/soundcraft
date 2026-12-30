@@ -602,6 +602,37 @@ impl PreparedPathPdc {
         e.ring.prepend(&self.scratch[..channels], frames);
     }
 
+    /// Asked only by the isolated Commit render. Trace the solved wait back from
+    /// Main through live returns. An unused bus or a return that leads nowhere
+    /// cannot move the sound of a track that plays into the mix beside it.
+    pub(crate) fn commit_wait(&self, s: &Session, track: &soundcraft_model::Track) -> (usize, usize) {
+        let mut waits = vec![None; self.buses.len() + 1];
+        waits[0] = Some(self.main);
+        for n in self.nodes.iter().rev() {
+            let Some(i) = n.input else { continue };
+            let downstream = self.edges[n.first..n.end].iter().filter_map(|e| waits.get(e.dest).copied().flatten()).min();
+            if let Some(wait) = downstream {
+                let by = wait.saturating_sub(n.intrinsic);
+                waits[i] = Some(waits[i].map_or(by, |old| old.min(by)));
+            }
+        }
+        let deadline = |route: &Route| match route {
+            Route::Main => Some(self.main),
+            Route::Hardware(name) if super::output_index(s, name) == Some(0) => Some(self.main),
+            Route::Bus(id) => waits[*self.buses.get(id)?],
+            _ => None,
+        };
+        // Every connected path sets the clock, even one muted now. If only
+        // sends play, use the least delayed return as the reference, regardless
+        // of slot order. This is the dry output when one goes straight to Main.
+        let output = deadline(&track.mixer.output);
+        let first = track.mixer.sends.iter().flatten().filter_map(|send| deadline(&send.target)).chain(output).min().unwrap_or(self.main);
+        let muted = track.mixer.mute || super::active_vca(s, track).is_some_and(|vca| vca.mixer.mute);
+        let sends = || super::audible_routes(s, track, muted).filter_map(|(r, _)| deadline(r)).max();
+        let primary = output.filter(|_| !muted).or_else(sends).or(output).unwrap_or(first);
+        (primary, primary - first)
+    }
+
     pub(crate) fn bus(&self, id: BusId) -> Option<usize> {
         self.buses.get(&id).map(|&i| self.arrivals[i])
     }
