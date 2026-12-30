@@ -6392,6 +6392,29 @@ mod tests {
         }
     }
 
+    #[test]
+    fn cancel_take_in_post_roll_keeps_the_file_after_a_clip_effects_edit() {
+        let (mut app, track, path) = app_punched_to_60_000("cancel-bypass");
+        app.play_end = Some(102_000);
+        app.sim = Some((96_000, app.play_end, None));
+        app.handle_transport(0.0);
+        let clip = app.engine.session().track(track).unwrap().clips()[0].id;
+        app.run("clip.effects_bypass", json!({"clips": [clip.0], "value": true})).unwrap();
+        let key = format!("clip_fx.bypass.{}", clip.0);
+        assert!(app.engine.session().edit.flag(&key));
+        app.remote_request = true;
+        let reply = app.run("transport.cancel_take", json!({})).unwrap();
+        assert_eq!(reply["result"], "refused", "{reply}");
+        assert!(app.is_playing() && path.exists());
+        assert!(app.engine.session().edit.flag(&key));
+        assert!(app.engine.undo());
+        assert!(!app.engine.session().edit.flag(&key));
+        assert!(app.engine.redo());
+        assert!(app.engine.session().edit.flag(&key));
+        drop(app);
+        let _ = std::fs::remove_file(path);
+    }
+
     /// A punch range with a 60 000-sample take recorded from 0, placed 480 samples later by a
     /// record offset of +480, and the transport at 60 000, inside the range.
     fn app_punched_to_60_000(name: &str) -> (SoundApp, TrackId, std::path::PathBuf) {

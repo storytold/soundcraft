@@ -2103,8 +2103,8 @@ impl Engine {
     /// recorded, for a Cancel Take after a punch-out has placed it: the step goes, and the clips and sources it
     /// added leave the document and those Undo and Redo hold, while the edits made since stay. A take Undo has
     /// taken back leaves Redo, with what was undone after it. False, changing nothing, when the step has left the
-    /// history, or a later edit changed the clips of a playlist the take went on, changed the stored timing
-    /// of a MIDI clip the take cut or added, or used its audio elsewhere.
+    /// history, or a later edit changed the clips of a playlist the take went on, changed the stored timing of
+    /// a MIDI clip the take cut or added, changed settings on a clip that would go, or used the audio elsewhere.
     pub fn discard_take(&mut self, step: u64) -> bool {
         if let Some(at) = self.redo.iter().position(|h| h.step == step) {
             // The last entry is the next Redo: those before it were undone earlier, so they come after the take.
@@ -2120,6 +2120,7 @@ impl Engine {
         let sources: BTreeSet<SourceId> = after.sources.iter().filter(|s| before.sources.iter().all(|had| had.id != s.id)).map(|s| s.id).collect();
         // The playlists the take went on, with what they held before it and right after.
         let mut lists = Vec::new();
+        let mut added = HashMap::new();
         for track in &after.tracks {
             let Some(was) = before.track(track.id) else { continue };
             for (i, (was, now)) in was.playlists.iter().zip(&track.playlists).enumerate() {
@@ -2127,10 +2128,13 @@ impl Engine {
                     // Flatten Performance and Step Swing can change timing kept outside the playlist.
                     // Check both halves of a cut, including the piece that got a new id.
                     let mut timing = Vec::new();
-                    let midi = |c: &&Clip| matches!(c.content, soundcraft_model::ClipContent::Midi { .. });
-                    let prior: HashMap<_, _> = was.clips.iter().filter(midi).map(|c| (c.id, c)).collect();
-                    for c in now.clips.iter().filter(midi) {
-                        if prior.get(&c.id).copied() != Some(c) {
+                    let prior: HashMap<_, _> = was.clips.iter().map(|c| (c.id, c)).collect();
+                    for c in &now.clips {
+                        let old = prior.get(&c.id).copied();
+                        if old.is_none() {
+                            added.insert(c.id.0, track.id);
+                        }
+                        if matches!(c.content, soundcraft_model::ClipContent::Midi { .. }) && old != Some(c) {
                             timing.push((c.id.0, clip_effects::step_swing_key(c.id)));
                         }
                     }
@@ -2138,7 +2142,19 @@ impl Engine {
                 }
             }
         }
+        // The take and any new right-hand pieces have no clip to keep later edits on. Compare the
+        // same settings Repeat copies, without cloning the values or swing states. A deleted track
+        // has no settings to lose, but the history that can bring it back gets checked separately.
+        let settings_match = |doc: &Session| {
+            let would_go =
+                |key: &str| selection_repeat::metadata_owner(key).and_then(|id| added.get(&id)).is_some_and(|&track| doc.track(track).is_some());
+            after.edit.values.iter().filter(|(k, _)| would_go(k)).eq(doc.edit.values.iter().filter(|(k, _)| would_go(k)))
+                && after.edit.flags.iter().filter(|k| would_go(k)).eq(doc.edit.flags.iter().filter(|k| would_go(k)))
+        };
         let untouched = |doc: &Session| {
+            if !added.is_empty() && !std::ptr::eq(doc, after.as_ref()) && !settings_match(doc) {
+                return false;
+            }
             let kept = lists.iter().all(|(id, i, ..)| doc.track(*id).is_none_or(|t| t.playlists.len() > *i));
             kept && doc.tracks.iter().all(|t| {
                 t.playlists.iter().enumerate().all(|(i, p)| match lists.iter().find(|(id, list, ..)| (*id, *list) == (t.id, i)) {

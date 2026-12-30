@@ -3438,6 +3438,47 @@ mod record_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Only the left piece keeps its id. A setting on the other piece has nowhere to go after Cancel Take.
+    #[test]
+    fn cancel_take_protects_later_clip_settings_on_either_side_of_the_punch() {
+        let dir = std::env::temp_dir().join(format!("soundcraft-discard-pieces-{}", std::process::id()));
+        let base = dir.join("Audio Files/Base.wav");
+        write_take(&base, 6_000);
+        for (right, conform) in [(false, false), (true, false), (true, true)] {
+            let mut e = Engine::default();
+            let vox = armed(&mut e, "Vox", "mono", "In 1");
+            let clip = add_recording(&mut e, 0, vec![(vox, base.clone())], None)[0];
+            let take = dir.join(format!("Audio Files/Vox-{right}-{conform}.wav"));
+            write_take(&take, 1_000);
+            add_recording(&mut e, 2_000, vec![(vox, take)], None);
+            let step = e.undo_step().unwrap();
+            let start = if right { 3_000 } else { 0 };
+            let piece = e.session().track(vox).unwrap().clips().iter().find(|c| c.start == start).unwrap().id;
+            assert_eq!(piece == clip, !right);
+            let placed = e.session_arc();
+            if conform {
+                // At the current speed this only records the clip's tempo and lengths.
+                e.execute("clip.conform_to_tempo", &json!({"clip": piece.0})).unwrap();
+            } else {
+                e.execute("clip.effects_set", &json!({"clip": piece.0, "params": {"gain": 6.0}})).unwrap();
+            }
+            assert_eq!(placed.track(vox).unwrap().clips(), e.session().track(vox).unwrap().clips());
+            let set = e.session().edit.values.clone();
+            assert_ne!(set, placed.edit.values);
+            assert_eq!(e.discard_take(step), !right);
+            assert_eq!(e.session().edit.values, set);
+            assert!(e.undo());
+            assert_ne!(e.session().edit.values, set);
+            if right {
+                assert!(!e.discard_take(step), "Redo still holds the edit to the right piece");
+            }
+            assert!(e.redo());
+            assert_eq!(e.session().edit.values, set);
+            assert_eq!(e.session().track(vox).unwrap().clips().len(), if right { 3 } else { 1 });
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn a_loop_take_whose_file_cannot_be_read_reports_it_beside_no_clips() {
         // Past the middle of the first pass, but the take's file is missing: placement says the
