@@ -7,6 +7,7 @@ use crate::localization;
 use crate::panels::midi_editor::announce;
 use egui::{Id, Popup, PopupCloseBehavior, Response, Ui};
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 
 /// What the menus are set to, kept while the app runs.
 #[derive(Clone, Copy)]
@@ -18,17 +19,18 @@ struct Settings {
     density: i64,
 }
 
-/// `pitch` is the row the keyboard cursor is in: a menu works on it. `rows` are all rows shown.
-pub(super) fn show(app: &mut SoundApp, ui: &mut Ui, clip: u64, pitch: u8, rows: &[u8], swing: i64) {
+/// `pitch` is the row the keyboard cursor is in: a menu works on it. `rows` are all rows shown, `names` the track's key names.
+pub(super) fn show(app: &mut SoundApp, ui: &mut Ui, clip: u64, pitch: u8, rows: &[u8], names: &BTreeMap<u8, String>, swing: i64) {
     let key = Id::unique("step_grid_tools");
     let mut set = ui.ctx().data(|d| d.get_temp(key)).unwrap_or(Settings { pulses: 4, rotation: 0, steps: true, velocity: false, density: 50 });
     let mut run: Option<(String, &str, Value)> = None;
     let give_back = !crate::framework::dialog_open(app, ui.ctx());
 
     // Keep the popup anchors in the host focus order for Shift+Tab and Escape.
-    let fill = ui.button(localization::text("Fill")).on_hover_text(crate::localized_format!("Fill {row} with a pattern", row = row_name(pitch)));
+    let fill =
+        ui.button(localization::text("Fill")).on_hover_text(crate::localized_format!("Fill {row} with a pattern", row = row_name(names, pitch)));
     menu(ui, &fill, give_back, Held { clip, pitch, rows: rows.to_vec() }, |ui, pitch, _| {
-        ui.caption(row_name(pitch));
+        ui.caption(row_name(names, pitch));
         for (label, every) in [
             (localization::text("Every step"), 1),
             (localization::text("Every 2nd step"), 2),
@@ -56,7 +58,7 @@ pub(super) fn show(app: &mut SoundApp, ui: &mut Ui, clip: u64, pitch: u8, rows: 
         ui.rule();
         crate::controls::enabled_ui(ui, set.steps || set.velocity, |ui| {
             for (label, pitches) in [
-                (crate::localized_format!("Randomize {row}", row = row_name(pitch)), vec![pitch]),
+                (crate::localized_format!("Randomize {row}", row = row_name(names, pitch)), vec![pitch]),
                 (localization::text("Randomize every row").to_string(), rows.to_vec()),
             ] {
                 if ui.action(label.as_str()).clicked() {

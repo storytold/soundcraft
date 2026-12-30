@@ -28,6 +28,7 @@ pub(crate) mod impulse;
 mod impulse_library;
 mod insert_sections;
 mod instrument;
+mod key_names;
 #[cfg(any(unix, windows))]
 mod media;
 mod merge_strip;
@@ -109,6 +110,7 @@ pub use event_more::{BEAT_ANALYSIS_MAX_MINUTES, MIDI_OFFSET_SECONDS, identify_st
 pub use file::{bounce_job, stems_job};
 pub(crate) use impulse_library::Run as ImpulseRun;
 pub use insert_sections::{INSERT_SECTIONS, InsertSection, SECTION_SLOTS};
+pub use key_names::midi_key_names;
 pub(crate) use midi::KEPT_BY_UNDO as MIDI_EDITOR_KEPT_BY_UNDO;
 pub(crate) use midi::reference_kept_by_undo as midi_reference_kept_by_undo;
 pub(crate) use midi::sort_edited_notes;
@@ -220,6 +222,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(midi_clipboard::specs());
         v.extend(midi_overlaps::specs());
         v.extend(midi_set::specs());
+        v.extend(key_names::specs());
         v.extend(steps::specs());
         v.extend(view_more::specs());
         v.extend(track_more::specs());
