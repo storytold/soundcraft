@@ -1522,10 +1522,10 @@ fn follow_trim_automation(
     }
 }
 
-/// With Automation Follows Edit, take the points in `[start, end)` off a track, timed from `origin`. The lanes in `stay`
-/// keep theirs, and are read all the same.
-fn take_automation(
-    s: &mut Session,
+/// Read the lifted part of a clip's curves before its track closes up. A crossfade partner can keep
+/// the start of the clip, so the first point need not be at offset zero.
+fn lifted_curves(
+    s: &Session,
     track: TrackId,
     (start, end): (Samples, Samples),
     origin: Samples,
@@ -1535,12 +1535,15 @@ fn take_automation(
     if !s.edit.automation_follows_edit || end <= start {
         return out;
     }
-    let Some(t) = s.track_mut(track) else { return out };
-    for l in &mut t.automation {
-        let taken = l.points.iter().filter(|p| p.at >= start && p.at < end);
-        out.extend(taken.map(|p| (l.param.clone(), AutomationPoint { at: p.at.saturating_sub(origin), value: p.value })));
-        if !stay.contains(&l.param) {
-            l.clear_range(start, end);
+    let Some(t) = s.track(track) else { return out };
+    for l in t.automation.iter().filter(|l| !l.points.is_empty()) {
+        // Only report a refused lane when the lift would have taken points from it.
+        if stay.contains(&l.param) && !l.points.iter().any(|p| p.at >= start && p.at < end) {
+            continue;
+        }
+        for mut p in curve_over(l, start, end) {
+            p.at = p.at.saturating_add(start.saturating_sub(origin));
+            out.push((l.param.clone(), p));
         }
     }
     out
@@ -1778,8 +1781,14 @@ pub const IN_CROSSFADE: &str = "can't make room inside a crossfade";
 /// automation) move right. Refused, with nothing changed, when a locked clip is in the way or
 /// `at` is inside a crossfade.
 pub fn make_room(s: &mut Session, track: TrackId, at: Samples, len: Samples) -> Result<(), &'static str> {
+    let moved = open_slot(s, track, at, len)?;
+    follow_automation(s, track, at, moved);
+    Ok(())
+}
+
+fn open_slot(s: &mut Session, track: TrackId, at: Samples, len: Samples) -> Result<(Samples, Samples), &'static str> {
     if len <= 0 {
-        return Ok(());
+        return Ok((0, Samples::MAX));
     }
     let clips = s.track(track).map(|t| t.clips()).unwrap_or_default();
     if clips.iter().filter(|c| c.start <= at && at < c.end()).count() > 1 {
@@ -1789,9 +1798,7 @@ pub fn make_room(s: &mut Session, track: TrackId, at: Samples, len: Samples) -> 
         return Err(NO_ROOM);
     }
     separate_at(s, track, at);
-    let moved = ripple(s, track, at, len);
-    follow_automation(s, track, at, moved);
-    Ok(())
+    Ok(ripple(s, track, at, len))
 }
 
 /// Trim clips to keep only material inside `range`.
@@ -2838,17 +2845,17 @@ fn lift_all(s: &mut Session, track: TrackId, moving: &HashSet<ClipId>, why: Lift
         let end = l.from.saturating_add(l.shift);
         let taken = match why {
             Lifted::Moved(stay) => {
-                let taken = take_automation(s, track, (l.from, end), l.start, stay);
-                follow_automation(s, track, end, (l.by, l.lock));
+                let taken = lifted_curves(s, track, (l.from, end), l.start, stay);
+                flatten_automation(s, track, l.from, end.saturating_add(l.by), stay);
                 taken
             }
             Lifted::Deleted => {
                 // Time that doesn't close up stays, without its points.
                 flatten_automation(s, track, l.from, end.saturating_add(l.by), &HashSet::new());
-                close_up_automation(s, track, end, (l.by, l.lock));
                 Vec::new()
             }
         };
+        close_up_automation(s, track, end, (l.by, l.lock));
         points.insert(l.id, taken);
     }
     let Some(pl) = s.track_mut(track).and_then(|t| t.playlist_mut()) else { return Vec::new() };
@@ -2906,9 +2913,11 @@ pub fn shuffle_clips(s: &mut Session, ids: &[ClipId], delta: Samples, dest: &[(T
     }
     let mut left_out = LeftOut::new();
     for (d, first, at) in groups {
-        let block: Vec<&mut (TrackId, TrackId, Clip, Vec<(AutoParam, AutomationPoint)>)> = lifted.iter_mut().filter(|l| l.1 == d).collect();
+        let block: Vec<_> = lifted.iter_mut().filter(|l| l.1 == d).collect();
         let len = block.iter().map(|l| l.2.end()).max().unwrap_or(first).saturating_sub(first);
-        make_room(s, d, at, len)?;
+        let (by, lock) = open_slot(s, d, at, len)?;
+        // Opening a slot is a zero-width trim: pin both sides before shifting a ramp across it.
+        follow_trim_automation(s, d, (at, at), (0, 0, by, lock));
         let mut placed = Vec::new();
         for (t, _, c, points) in block {
             let mut c = c.clone();
@@ -2917,7 +2926,11 @@ pub fn shuffle_clips(s: &mut Session, ids: &[ClipId], delta: Samples, dest: &[(T
             if *t != d {
                 leave_out(s, (*t, d), points, &mut left_out);
             }
-            put_automation(s, d, c.start, points);
+            for lane in points.chunk_by(|a, b| a.0 == b.0) {
+                let (Some((param, first)), Some((_, last))) = (lane.first(), lane.last()) else { continue };
+                let curve: Vec<_> = lane.iter().map(|(_, p)| AutomationPoint { at: p.at - first.at, value: p.value }).collect();
+                write_curve_unlocked(s, d, param, c.start.saturating_add(first.at), last.at - first.at + 1, &curve, &HashSet::new());
+            }
             placed.push(c);
         }
         if let Some(pl) = s.track_mut(d).and_then(|t| t.playlist_mut()) {

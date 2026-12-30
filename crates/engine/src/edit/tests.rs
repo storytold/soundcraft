@@ -535,6 +535,30 @@ fn three_clips() -> (Session, TrackId, [ClipId; 3]) {
 }
 
 #[test]
+fn shuffle_drag_keeps_the_levels_of_the_clips_on_both_tracks() {
+    let (mut s, t, [a, ..]) = three_clips();
+    let other = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+    for at in [0, 1000] {
+        let neighbour = Clip::audio(s.new_clip_id(), "neighbour", SourceId(500), 0, at, 1000);
+        s.track_mut(other).unwrap().playlist_mut().unwrap().clips.push(neighbour);
+    }
+    level_b(&mut s, t, &[(500, 0.0), (900, -20.0)]);
+    level_b(&mut s, other, &[(0, -4.0), (2000, -12.0)]);
+    let level = |s: &Session, track, at| s.track(track).unwrap().lane(&AutoParam::Volume).unwrap().value_at(at, 0.0);
+    let before = s.clone();
+
+    assert_eq!(shuffle_clips(&mut s, &[a], 1000, &[(t, other)]), Ok((1, 0)));
+    for at in 0..2000 {
+        assert_eq!(level(&s, t, at), level(&before, t, at + 1000), "closed up at {at}");
+        let now = if at < 1000 { at } else { at + 1000 };
+        assert!((level(&s, other, now) - level(&before, other, at)).abs() < 1e-4, "neighbour at {now}");
+    }
+    for at in 0..1000 {
+        assert_eq!(level(&s, other, at + 1000), level(&before, t, at), "moved at {at}");
+    }
+}
+
+#[test]
 fn shuffle_moves_reorder_clips_and_keep_the_silence() {
     let (mut s, t, [_, b, _]) = three_clips();
     assert_eq!(shuffle_clips(&mut s, &[b], -900, &[]), Ok((1, 0)));
