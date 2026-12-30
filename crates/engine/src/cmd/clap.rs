@@ -58,6 +58,19 @@ pub(crate) fn held_by_track(s: &soundcraft_model::Session) -> Vec<(soundcraft_mo
     s.tracks.iter().flat_map(|t| held_heard(t).into_iter().map(|(name, _)| (t.id, name))).collect()
 }
 
+/// `s` without the plugins that are switched off now, each slot left empty.
+pub(crate) fn without_held(mut s: std::sync::Arc<soundcraft_model::Session>) -> std::sync::Arc<soundcraft_model::Session> {
+    let held = |i: &Option<soundcraft_model::Insert>| i.as_ref().is_some_and(|i| held_name(&i.plugin).is_some());
+    if s.tracks.iter().any(|t| held(&t.instrument) || t.mixer.inserts.iter().any(held)) {
+        for t in &mut std::sync::Arc::make_mut(&mut s).tracks {
+            for slot in t.mixer.inserts.iter_mut().chain([&mut t.instrument]).filter(|i| held(i)) {
+                *slot = None;
+            }
+        }
+    }
+    s
+}
+
 /// The switched-off plugins `t` would be heard through, and whether each is its instrument. Not those of an inactive
 /// track, or an insert that is bypassed or inactive itself: they would add nothing if they were loaded.
 pub(crate) fn held_heard(t: &soundcraft_model::Track) -> Vec<(String, bool)> {
