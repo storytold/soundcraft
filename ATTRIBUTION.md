@@ -90,6 +90,11 @@ CleanQ, the 24-band dynamic EQ (`crates/dsp/src/plugins/cleanq.rs`, `crates/dsp/
 @s0lidr0ck's own work. They wrote it in their own repository, s0lidr0ck/FreeDAWm (at `fbe3471`), and
 contribute it here under Apache-2.0 OR MIT. It is not taken from another product.
 
+Drum Kit (`crates/dsp/src/plugins/drum_kit.rs`) is ported, with changes, from the drum machine
+instrument by @s0lidr0ck in https://github.com/s0lidr0ck/FreeDAWm (at `63d967bd`), MIT OR
+Apache-2.0. Copyright (c) 2026 FireStation (the FreeDAWm owner) and the FreeDAWm contributors. No
+samples are included.
+
 ## FreeBSD audio
 
 The FreeBSD build uses [Storytold’s CPAL 0.18.2 fork](https://github.com/storytold/cpal/tree/46a1628163deed5c3304e042897cf061df6e6ab1) (Apache-2.0) with the [pulseaudio 0.3.2 client](https://crates.io/crates/pulseaudio/0.3.2) (MIT). Its licence is in `NOTICE`.

@@ -16,6 +16,14 @@ Original SoundCraft material: icons are drawn in code; demo audio is synthesised
 The egui default fonts (Ubuntu-Light, Hack, Noto Emoji, Emoji Icon Font) ship inside the egui crate
 under their own open licenses (see ATTRIBUTION.md).
 
+Drum Kit instrument
+-------------------
+crates/dsp/src/plugins/drum_kit.rs is ported, with changes, from FreeDAWm
+(https://github.com/s0lidr0ck/FreeDAWm, commit 63d967bd), used under the MIT License or the Apache
+License, Version 2.0, at your option (LICENSE-MIT, LICENSE-APACHE).
+
+Copyright (c) 2026 FireStation (the FreeDAWm owner) and the FreeDAWm contributors.
+
 Interface and monospace fonts
 -----------------------------
 The craft-ui dependency embeds subsets of Inter Regular and SemiBold. Builds made with a craft-fonts
