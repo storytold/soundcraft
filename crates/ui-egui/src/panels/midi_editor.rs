@@ -1790,13 +1790,13 @@ fn midi_toolbar(
     // The velocity steps change the selected notes only, so they wait for a selection.
     let has_selection = !app.midi.selected.is_empty();
     let vel_down = crate::localization::text("Vel −10");
-    let resp = tb.add_enabled(has_selection, crate::controls::Action::new(vel_down).small());
+    let resp = tb.add_enabled_control(has_selection, crate::controls::Action::new(vel_down).small());
     widths.push(resp.rect.width());
     if resp.clicked() {
         op = Some((vel_down, "event.change_velocity", json!({"add": -10})));
     }
     let vel_up = crate::localization::text("Vel +10");
-    let resp = tb.add_enabled(has_selection, crate::controls::Action::new(vel_up).small());
+    let resp = tb.add_enabled_control(has_selection, crate::controls::Action::new(vel_up).small());
     widths.push(resp.rect.width());
     if resp.clicked() {
         op = Some((vel_up, "event.change_velocity", json!({"add": 10})));

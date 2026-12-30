@@ -273,13 +273,15 @@ pub(super) fn menu(app: &mut SoundApp, resp: &egui::Response, g: &Roll<'_>, cid:
     let shown = popup.at_position(at).show(|ui| {
         // `command` is the Edit command whose keys the action has.
         let mut item = |ui: &mut Ui, enabled: bool, label: &str, command: &str, action: Action| {
-            let mut button = crate::controls::Action::new(label);
+            let button = crate::controls::Action::new(label);
             let keys =
                 if command.is_empty() { String::new() } else { crate::keymap::shown(command, ui.ctx().os() == egui::os::OperatingSystem::Mac) };
-            if !keys.is_empty() {
-                button = button.shortcut_text(keys);
-            }
-            if ui.add_enabled(enabled, button).clicked() {
+            let clicked = if keys.is_empty() {
+                ui.add_enabled(enabled, button).clicked()
+            } else {
+                ui.add_enabled_control(enabled, button.shortcut_text(keys)).clicked()
+            };
+            if clicked {
                 chosen = Some(action);
                 ui.close();
             }

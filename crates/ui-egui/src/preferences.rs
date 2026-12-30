@@ -1175,7 +1175,7 @@ fn agents_page(app: &mut SoundApp, ui: &mut egui::Ui) {
         && let Some(problem) = status.problem.as_ref().filter(|p| !matches!(p, craft_automation::agents::LinkProblem::NotAllowed))
     {
         let words = craft_ui::runtime::env::Env::of(ui).words::<craft_automation::ui::agents::AgentsWords>();
-        ui.caption(RichText::new(words.problem(problem, "SoundCraft")).color(Tokens::current().text));
+        ui.add(crate::controls::report_text(RichText::new(words.problem(problem, "SoundCraft")).color(Tokens::current().text)));
     }
     if out.browsing.is_some() {
         // SoundCraft gives the shared page no file service: say so rather than do nothing.

@@ -849,11 +849,11 @@ pub(crate) fn play_button(app: &mut SoundApp, ui: &mut Ui, size: egui::Vec2, fac
                 let _ = app.run("transport.half_speed", json!({}));
                 ui.close();
             }
-            if crate::widgets::checkbox(ui, &mut looped, crate::localization::text("Loop Playback")).changed() {
-                let _ = app.run("options.loop_playback", json!({"value": looped}));
-                ui.close();
-            }
         });
+        if crate::widgets::checkbox_enabled(ui, stopped, &mut looped, crate::localization::text("Loop Playback")).changed() {
+            let _ = app.run("options.loop_playback", json!({"value": looped}));
+            ui.close();
+        }
     });
 }
 

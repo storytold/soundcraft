@@ -81,3 +81,34 @@ fn bounce_delivery_rate_defaults_to_session_rate() {
     assert!(app.dialogs.open_for_command(&app.engine, "file.bounce_mix"));
     assert!(matches!(app.dialogs.open, Some(Dialog::Bounce { sample_rate: 96_000, .. })));
 }
+
+/// Escape in the menu of the File field closes the menu, and the next one the dialog.
+#[test]
+fn escape_in_the_file_fields_menu_leaves_the_bounce_open() {
+    use egui::{Event, Key, Modifiers, PointerButton, accesskit::Role};
+    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    assert!(app.dialogs.open_for_command(&app.engine, "file.bounce_mix"));
+    let mut h =
+        Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(vec2(1600.0, 1000.0)).build_ui_state(
+            |ui, app: &mut SoundApp| {
+                app.logic(&ui.ctx().clone());
+                app.ui(ui);
+            },
+            app,
+        );
+    h.run_steps(3);
+    let pos = h.get_by_role_and_label(Role::TextInput, "File").rect().center();
+    h.event(Event::PointerMoved(pos));
+    for pressed in [true, false] {
+        h.event(Event::PointerButton { pos, button: PointerButton::Secondary, pressed, modifiers: Modifiers::NONE });
+        h.run_steps(2);
+    }
+    let menu = |h: &Harness<'_, SoundApp>| h.query_by_role_and_label(Role::MenuItem, "Select All").is_some();
+    assert!(menu(&h), "a right-click opens the field's menu");
+    h.key_press(Key::Escape);
+    h.run_steps(3);
+    assert!(!menu(&h) && h.state().dialogs.open.is_some(), "the first Escape closes the menu only");
+    h.key_press(Key::Escape);
+    h.run_steps(3);
+    assert!(h.state().dialogs.open.is_none(), "the second closes the dialog");
+}

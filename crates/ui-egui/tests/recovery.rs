@@ -680,6 +680,30 @@ fn a_held_enter_answers_one_question_only() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The confirmation's button takes the place and the focus of Discard: the repeats of the key held there don't press it.
+#[test]
+fn a_key_held_on_discard_deletes_nothing() {
+    let _one = one_at_a_time();
+    for key in [egui::Key::Enter, egui::Key::Space] {
+        let (dir, root, mut h) = launch_with_a_leftover("recovery-held-discard");
+        let press = |repeat| egui::Event::Key { key, physical_key: None, pressed: true, repeat, modifiers: egui::Modifiers::NONE };
+        h.get_by_label("Discard").focus();
+        h.run_steps(2);
+        h.event(press(false));
+        h.run_steps(3);
+        assert!(h.get_by_label("Delete all recovery versions").is_focused(), "{key:?} asks");
+        for _ in 0..4 {
+            h.event(press(true));
+            h.run_steps(1);
+        }
+        assert_eq!(leftovers(&root).len(), 1, "a held {key:?} deletes nothing");
+        h.event(press(false));
+        h.run_steps(3);
+        assert!(leftovers(&root).is_empty(), "a second {key:?} answers");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
 #[test]
 fn space_after_a_dropped_file_keeps_the_session_beside_the_question() {
     let _one = one_at_a_time();

@@ -254,7 +254,7 @@ fn system_usage(app: &mut SoundApp, ctx: &egui::Context) {
             u.failed_reads
         );
         if late {
-            ui.caption(egui::RichText::new(disk).color(ui.visuals().warn_fg_color));
+            ui.add(crate::controls::report_text(egui::RichText::new(disk).color(ui.visuals().warn_fg_color)));
         } else {
             ui.caption(disk);
         }
@@ -1093,13 +1093,13 @@ fn midi_inputs(app: &mut SoundApp, ui: &mut egui::Ui) {
     let (count, last) = m.feed().activity();
     let dropped = m.feed().dropped();
     if dropped > 0 {
-        ui.caption(
+        ui.add(crate::controls::report_text(
             egui::RichText::new(crate::localized_format!(
                 "{} MIDI event(s) arrived faster than they could be played and were dropped; held notes of that device were released.",
                 dropped
             ))
             .color(ui.visuals().warn_fg_color),
-        );
+        ));
     }
     if let Some(e) = last
         && let Some(from) = m.feed().ports().name(e.port)
@@ -1117,7 +1117,9 @@ fn midi_inputs(app: &mut SoundApp, ui: &mut egui::Ui) {
             match (p.enabled, p.open) {
                 (false, _) => ui.caption(egui::RichText::new(crate::localization::text("off")).weak()),
                 (true, true) => ui.caption(crate::localization::text("connected")),
-                (true, false) => ui.caption(egui::RichText::new(crate::localization::text("could not be opened")).color(ui.visuals().warn_fg_color)),
+                (true, false) => ui.add(crate::controls::report_text(
+                    egui::RichText::new(crate::localization::text("could not be opened")).color(ui.visuals().warn_fg_color),
+                )),
             };
             let shown = &mut debug.entry(p.name.clone()).or_default().0;
             if ui
@@ -1326,7 +1328,7 @@ fn playback_engine_with_systems(app: &mut SoundApp, ctx: &egui::Context, systems
             ctx.data_mut(|d| d.remove_temp::<bool>(replaced_id));
             clear_replaced_edits_status(app);
         } else if ctx.data(|d| d.get_temp::<bool>(replaced_id)).unwrap_or(false) {
-            ui.caption(egui::RichText::new(crate::localization::text(REPLACED_EDITS)).color(ui.visuals().warn_fg_color));
+            ui.add(crate::controls::report_text(egui::RichText::new(crate::localization::text(REPLACED_EDITS)).color(ui.visuals().warn_fg_color)));
         }
         ui.rule();
         egui::Grid::new("pe-state").num_columns(2).show(ui, |ui| {

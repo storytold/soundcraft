@@ -1627,8 +1627,8 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
     let body = |ui: &mut egui::Ui| {
         let context = ui.ctx().clone();
         let ctx = &context;
-        // While a list is open, Enter and Escape belong to the list, not to its dialog.
-        let popup_open = egui::Popup::is_any_open(ctx);
+        // While a list or a field's menu is open, Enter and Escape belong to it, not to its dialog.
+        let popup_open = egui::Popup::is_any_open(ctx) || crate::framework::craft_popup_open(ctx);
         let enter = !first_frame
             && !popup_open
             && owns_enter
@@ -2509,8 +2509,10 @@ fn focus_is_in_dialog(ctx: &egui::Context, window: egui::LayerId) -> bool {
 /// Whether this pass's only Enter or Space presses are a held key's repeats, which egui takes as clicks on the focused
 /// button too.
 pub(crate) fn only_key_repeats(ui: &egui::Ui) -> bool {
+    // A shared button has already taken its key out of egui's events: the routed ones still hold it.
+    let routed = craft_ui::runtime::keys::pass_events(ui.ctx());
     ui.input(|i| {
-        let mut repeats = i.events.iter().filter_map(|e| match e {
+        let mut repeats = routed.iter().map(|(_, e)| e).chain(&i.events).filter_map(|e| match e {
             egui::Event::Key { key: egui::Key::Enter | egui::Key::Space, pressed: true, repeat, .. } => Some(*repeat),
             _ => None,
         });

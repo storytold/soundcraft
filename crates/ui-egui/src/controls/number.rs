@@ -77,7 +77,9 @@ impl<T: Numeric> Number<'_, T> {
         // Whole numbers step by 1 on arrows and scrub at 1 per 4 points like egui's DragValue.
         let step = if T::INTEGRAL { 1.0 } else { ((self.bounds.end() - self.bounds.start()).abs() / 100.0).clamp(0.01, 1.0) };
         let scrub_step = if T::INTEGRAL { 0.25 } else { step };
-        let codec = NumberCodec::new(Env::of(ui).units().reader(None), digits).or_parse(|text| text.parse::<f64>().ok().filter(|x| x.is_finite()));
+        let codec = NumberCodec::new(Env::of(ui).units().reader(None), digits)
+            .empty_as(old.to_f64())
+            .or_parse(|text| text.parse::<f64>().ok().filter(|x| x.is_finite()));
         let mut field = NumberField::named(self.label.to_owned(), Bind::given(shown))
             .range(self.bounds)
             .codec(codec)
@@ -429,5 +431,27 @@ mod numeric_input_tests {
         h.key_press(Key::Delete);
         h.run_steps(2);
         assert_eq!(*h.state(), 8.);
+    }
+    #[test]
+    fn arrows_after_clearing_step_from_the_last_valid_value() {
+        for (key, expected) in [(Key::ArrowUp, 9u32), (Key::ArrowDown, 7u32)] {
+            let mut h = Harness::builder().with_context_setup(crate::framework::install_headless).build_ui_state(
+                |ui, value: &mut u32| {
+                    ui.add(Number::new(value).range(1..=100).label("Loops"));
+                },
+                4u32,
+            );
+            h.get_by_role(Role::SpinButton).focus();
+            h.run_steps(3);
+            h.event(Event::Text("8".into()));
+            h.run_steps(2);
+            assert_eq!(*h.state(), 8);
+            h.key_press(Key::Backspace);
+            h.run_steps(2);
+            assert_eq!(*h.state(), 8);
+            h.key_press(key);
+            h.run_steps(2);
+            assert_eq!(*h.state(), expected, "{key:?} on a cleared field should step from 8");
+        }
     }
 }
