@@ -6420,7 +6420,7 @@ mod tests {
     fn a_project_added_to_an_active_checkpoint_survives_rotation_and_close() {
         for rotate in [false, true] {
             let root = tempfile::tempdir().unwrap();
-            let mut writer = Autosave::create(root.path(), "Song").unwrap();
+            let mut writer = burst(root.path());
             let mut e = Engine::default();
             record(&mut e, 0.25);
             writer.write(e.session(), None, None).unwrap();
