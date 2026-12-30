@@ -1941,6 +1941,37 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         }
         "Bar number now" => "Numéro actuel de la mesure",
         "Open" => "Ouvrir",
+        "Phone Mixer" => "Console sur téléphone",
+        "Phone Mixer..." => "Console sur téléphone...",
+        "Set Up the Phone Mixer" => "Configurer la console sur téléphone",
+        "Mixes this session from a phone or tablet on the same Wi-Fi, in its browser. The sound stays on this computer." => {
+            "Mixez cette session depuis le navigateur d'un téléphone ou d'une tablette sur le même Wi-Fi. Le son reste sur cet ordinateur."
+        }
+        "Allow phones on the local network" => "Autoriser les téléphones du réseau local",
+        "The phone mixer can't start: {why}" => "La console sur téléphone ne peut pas démarrer : {why}",
+        "This computer isn't on a local network." => "Cet ordinateur n'est sur aucun réseau local.",
+        "Look Again" => "Rechercher à nouveau",
+        "QR code that opens the mixer on a phone" => "QR code qui ouvre la console sur un téléphone",
+        "Point the phone's camera at this code. Or open this address in its browser:" => {
+            "Visez ce code avec l'appareil photo du téléphone. Ou ouvrez cette adresse dans son navigateur :"
+        }
+        "and type this code there:" => "et saisissez-y ce code :",
+        "Each code pairs one phone, while this window is open." => "Chaque code jumelle un seul téléphone, tant que cette fenêtre est ouverte.",
+        "The page doesn't open? Try another network:" => "La page ne s'ouvre pas ? Essayez un autre réseau :",
+        "Paired phones" => "Téléphones jumelés",
+        "None yet." => "Aucun pour l'instant.",
+        "Remove {name}" => "Retirer {name}",
+        "Connect this phone" => "Connecter ce téléphone",
+        "Type the six digits that Orion-Studio shows in Setup › Phone Mixer." => {
+            "Saisissez les six chiffres affichés par Orion-Studio dans Configuration › Console sur téléphone."
+        }
+        "Connect" => "Connecter",
+        "That code isn't right, or has changed." => "Ce code n'est pas le bon, ou il a changé.",
+        "Connection lost. Trying again…" => "Connexion perdue. Nouvel essai…",
+        "Return to Start" => "Retour au début",
+        "Browser" => "Navigateur",
+        "Phone connected" => "Connecté",
+        "Phone not connected" => "Non connecté",
         "A bounce is already running" => "Un bounce est déjà en cours",
         "a clip on the timeline, which is removed too." => "un clip de la timeline, qui est aussi retiré.",
         "About" => "À propos",

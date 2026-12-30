@@ -20,6 +20,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 const LOOK_SECONDS: f64 = 3.0;
 /// A fader without a touch sensor counts as let go this long after its last move.
 const LET_GO_SECONDS: f64 = 0.4;
+/// A phone says at least every second that a finger is still there; one that has gone lets go after this long.
+const GONE_SECONDS: f64 = 3.0;
 /// The displays show a value that was just changed for this long.
 const SHOWN_SECONDS: f64 = 1.5;
 /// Rewind and Fast Forward go on this often while held.
@@ -59,7 +61,7 @@ pub(crate) enum Knobs {
 
 /// What one fader or knob holds.
 #[derive(Debug, Clone, PartialEq)]
-enum Target {
+pub(crate) enum Target {
     Volume(TrackId),
     Pan(TrackId, usize),
     Send(TrackId, usize),
@@ -182,6 +184,8 @@ pub(crate) struct Surface {
     fine_wheel: bool,
     /// The faders in hand, by unit and number.
     held: BTreeMap<(usize, u8), Held>,
+    /// The controls in hand on phones, by phone and finger.
+    remote: BTreeMap<(usize, u8), Held>,
     /// The values just changed, until when the displays show them.
     shown: Vec<(Target, f64)>,
     /// The key held that goes on, and when next.
@@ -194,16 +198,20 @@ pub(crate) struct Surface {
 impl Surface {
     /// Whether a fader is in hand: the undo step stays open and automation is written, as with the mouse.
     pub(crate) fn holds(&self) -> bool {
-        !self.held.is_empty()
+        !self.held.is_empty() || !self.remote.is_empty()
+    }
+
+    fn in_hand(&self) -> impl Iterator<Item = &Held> {
+        self.held.values().chain(self.remote.values())
     }
 
     /// Whether `track`'s volume fader is in hand.
     pub(crate) fn holds_volume(&self, track: TrackId) -> bool {
-        self.held.values().any(|h| h.target == Target::Volume(track))
+        self.in_hand().any(|h| h.target == Target::Volume(track))
     }
 
     pub(crate) fn holds_send(&self, track: TrackId, slot: usize) -> bool {
-        self.held.values().any(|h| h.target == Target::Send(track, slot))
+        self.in_hand().any(|h| h.target == Target::Send(track, slot))
     }
 }
 
@@ -265,7 +273,7 @@ fn send_level(app: &SoundApp, id: TrackId, slot: usize) -> Option<f32> {
 }
 
 /// Where `target` stands, 0..=1 of a fader's way, and its value in words.
-fn read(app: &SoundApp, target: &Target) -> Option<(f32, String)> {
+pub(crate) fn read(app: &SoundApp, target: &Target) -> Option<(f32, String)> {
     let s = app.engine.session();
     let levels = |db: f32| (mcu::way(db), crate::widgets::db_text(db));
     Some(match target {
@@ -348,7 +356,7 @@ fn turn(app: &mut SoundApp, target: &Target, steps: i32) {
 }
 
 /// Back to where it is without anyone having touched it.
-fn reset(app: &mut SoundApp, target: &Target) {
+pub(crate) fn reset(app: &mut SoundApp, target: &Target) {
     match target {
         Target::Volume(id) => mix::commit_volume(app, *id, 0.0),
         Target::Send(id, slot) => mix::set_send_level(app, *id, *slot, 0.0),
@@ -610,6 +618,11 @@ fn touch(app: &mut SoundApp, unit: usize, strip: u8, on: bool) {
     }
     let Some(target) = fader_target(app, unit, strip) else { return };
     app.surface.held.insert((unit, strip), Held { target: target.clone(), since: app.uptime });
+    taken(app, &target);
+}
+
+/// `target` was just taken in hand.
+fn taken(app: &mut SoundApp, target: &Target) {
     app.hold_merge();
     // Touch and Latch write from the moment the finger is on it, at the level that is heard.
     if app.is_playing() && matches!(target, Target::Volume(_) | Target::Send(..)) {
@@ -617,13 +630,36 @@ fn touch(app: &mut SoundApp, unit: usize, strip: u8, on: bool) {
             use AutomationMode as M;
             app.engine.session().track(*t).is_some_and(|t| matches!(t.mixer.automation_mode, M::Touch | M::Latch | M::TouchLatch))
         };
-        let (Target::Volume(id) | Target::Send(id, _)) = &target else { return };
+        let (Target::Volume(id) | Target::Send(id, _)) = target else { return };
         if writes(id)
-            && let Some((way, _)) = read(app, &target)
+            && let Some((way, _)) = read(app, target)
         {
-            put(app, &target, way);
+            put(app, target, way);
         }
     }
+}
+
+/// A finger on a phone takes a control. Another phone or finger may have it too: the last move counts.
+pub(crate) fn take_remote(app: &mut SoundApp, by: (usize, u8), target: Target) {
+    if read(app, &target).is_none() {
+        return;
+    }
+    app.surface.remote.insert(by, Held { target: target.clone(), since: app.uptime });
+    taken(app, &target);
+}
+
+pub(crate) fn move_remote(app: &mut SoundApp, by: (usize, u8), way: Option<f32>) {
+    let now = app.uptime;
+    let Some(held) = app.surface.remote.get_mut(&by) else { return };
+    held.since = now;
+    let target = held.target.clone();
+    if let Some(way) = way {
+        put(app, &target, way);
+    }
+}
+
+pub(crate) fn drop_remote(app: &mut SoundApp, by: (usize, u8)) {
+    app.surface.remote.remove(&by);
 }
 
 fn fader(app: &mut SoundApp, unit: usize, strip: u8, way: f32) {
@@ -713,7 +749,8 @@ fn hold(app: &mut SoundApp, ctx: &egui::Context) {
     let now = app.uptime;
     let links = &app.surface.links;
     app.surface.held.retain(|(unit, _), h| links.get(*unit).is_some_and(|l| l.touches || now - h.since < LET_GO_SECONDS));
-    if app.surface.held.is_empty() {
+    app.surface.remote.retain(|_, h| now - h.since < GONE_SECONDS);
+    if !app.surface.holds() {
         return;
     }
     app.pointer_down = true;
@@ -723,7 +760,7 @@ fn hold(app: &mut SoundApp, ctx: &egui::Context) {
         _ => false,
     };
     // One let go while others are still in hand no longer leads.
-    if matches!(app.gesture, Some(Gesture::Fader { .. } | Gesture::SendFader { .. })) && !app.surface.held.values().any(|h| of(&app.gesture, h)) {
+    if matches!(app.gesture, Some(Gesture::Fader { .. } | Gesture::SendFader { .. })) && !app.surface.in_hand().any(|h| of(&app.gesture, h)) {
         app.gesture = None;
     }
     ctx.request_repaint_after(std::time::Duration::from_secs_f64(LET_GO_SECONDS / 2.0));
@@ -732,6 +769,9 @@ fn hold(app: &mut SoundApp, ctx: &egui::Context) {
 /// Follows the surfaces, once a frame, before the app looks at gestures.
 pub(crate) fn step(app: &mut SoundApp, ctx: &egui::Context) {
     if app.ui.surfaces.units.is_empty() && app.surface.links.is_empty() {
+        if app.surface.holds() {
+            hold(app, ctx);
+        }
         return;
     }
     follow_ports(app, ctx);

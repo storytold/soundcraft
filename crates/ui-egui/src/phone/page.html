@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="{lang}">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no">
+<meta name="theme-color" content="#141416">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black">
+<meta name="apple-mobile-web-app-title" content="Orion-Studio">
+<title>Orion-Studio</title>
+<link rel="manifest" href="/app.webmanifest" crossorigin="use-credentials">
+<link rel="icon" href="/icon.png">
+<link rel="apple-touch-icon" href="/icon.png">
+<link rel="stylesheet" href="/page.css">
+<script src="/page.js" defer></script>
+</head>
+<body data-words="{words}">
+<form id="pair" hidden>
+  <img src="/icon.png" alt="">
+  <h1></h1>
+  <label for="code"></label>
+  <input id="code" inputmode="numeric" autocomplete="off" maxlength="6" pattern="[0-9]{6}" required>
+  <button type="submit"></button>
+  <p role="alert"></p>
+</form>
+<div id="desk" hidden>
+  <header>
+    <button data-do="start"><svg viewBox="0 0 24 24"><path d="M5 5h2.5v14H5zM19 5v14L8.5 12z"/></svg></button>
+    <button data-do="stop"><svg viewBox="0 0 24 24"><path d="M6 6h12v12H6z"/></svg></button>
+    <button data-do="play"><svg viewBox="0 0 24 24"><path d="M7 4.5v15L20 12z"/></svg></button>
+    <button data-do="record"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="7"/></svg></button>
+    <output id="at"></output>
+    <span id="session"></span>
+    <button data-do="clear_solos" hidden>S</button>
+  </header>
+  <main id="strips"></main>
+  <p id="lost" role="status" hidden></p>
+  <section id="sheet" role="dialog" hidden></section>
+</div>
+</body>
+</html>

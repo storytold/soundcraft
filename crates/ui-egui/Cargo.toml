@@ -45,6 +45,9 @@ log.workspace = true
 image.workspace = true
 # Letters as grapheme clusters when track names shorten (already in the tree through egui).
 unicode-segmentation = "1.13"
+# The code a phone scans, and the hashes of the phones' tokens (already in the tree).
+qrcodegen = "1.8"
+sha2 = "0.10"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 zbus = "5"

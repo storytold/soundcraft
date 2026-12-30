@@ -597,6 +597,7 @@ pub fn recall_configuration(app: &mut SoundApp, saved: &Value) -> Result<(), Str
     st.audio = app.ui.audio.clone();
     st.midi_inputs_off = app.ui.midi_inputs_off.clone();
     st.surfaces = app.ui.surfaces.clone();
+    st.phones = app.ui.phones.clone();
     st.workspace_dir = app.ui.workspace_dir.clone();
     st.status = app.ui.status.clone();
     st.show_preferences = app.ui.show_preferences;

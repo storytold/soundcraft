@@ -251,6 +251,7 @@ impl SoundApp {
             aaf_export: Default::default(),
             machine: Default::default(),
             surface: Default::default(),
+            phone: Default::default(),
             peripherals: Default::default(),
             click_window: false,
             intro: None,
@@ -480,6 +481,7 @@ impl SoundApp {
             crate::media_catalog::step(self, ctx);
             updates_ui::tick(self, ctx);
         }
+        crate::phone::step(self, ctx);
         crate::surface::step(self, ctx);
         let keep_merge = std::mem::take(&mut self.keep_merge);
         if !self.pointer_down {
@@ -529,6 +531,7 @@ impl SoundApp {
         self.autosave_changes();
         self.write_automation();
         crate::surface::show(self);
+        crate::phone::show(self, ctx);
         self.autosave();
         self.service_midi(self.uptime);
         self.update_midi_preview();
@@ -743,6 +746,7 @@ impl SoundApp {
         crate::track_widths::show(self, &ctx);
         crate::machine::show(self, &ctx);
         crate::surface::window::show(self, &ctx);
+        crate::phone::window::show(self, &ctx);
         crate::peripherals::show(self, &ctx);
         crate::click_window::show(self, &ctx);
         // From the Plugin Browser or the plug-ins docked at the right.

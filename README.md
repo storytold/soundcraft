@@ -92,6 +92,7 @@
 | **Plug-ins** | VST3 et CLAP, avec sidechain et ARA 2 |
 | **Matériel externe** | RELAY insère un appareil réel (compresseur, réverbération…) dans une piste et mesure le retard tout seul |
 | **Surfaces de contrôle** | Protocole Mackie Control |
+| **Console sur téléphone** | Faders, vumètres et transport dans le navigateur d'un téléphone ou d'une tablette, sur le Wi-Fi local |
 | **Fichiers** | WAV, AIFF et FLAC en lecture et en écriture ; MP3, Ogg, AAC et ALAC en lecture ; MIDI, AAF et OMF, MusicXML |
 
 ## Installer
@@ -154,6 +155,7 @@ Un problème, une idée ? Ouvrez une [*issue*](https://github.com/declic29/ORION
 | [Publier une version et mettre à jour](docs/mises-a-jour.md) | [Éditeur MIDI](docs/midi-editor.md) |
 | [Plug-ins](docs/plug-ins.md) | [Éditeur audio](docs/audio-editor.md) |
 | [RELAY et le matériel externe](docs/relay.md) | [Éditeur spectral](docs/spectral-editor.md) |
+| [Console sur téléphone](docs/console-telephone.md) | [Compteurs et vumètres](docs/meters.md) |
 | [Surfaces de contrôle](docs/control-surfaces.md) | [Transcription](docs/transcription.md) |
 | [Guide technique et ligne de commande](docs/technical-guide.md) | [Architecture](docs/architecture.md) |
 

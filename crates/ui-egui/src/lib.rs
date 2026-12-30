@@ -60,6 +60,7 @@ mod pack;
 pub mod palette;
 pub mod panels;
 mod peripherals;
+pub mod phone;
 pub mod plugin_browser;
 pub mod plugin_manager;
 pub mod plugin_pictures;
@@ -260,6 +261,8 @@ pub struct UiState {
     pub machine: usize,
     /// The control surfaces, and the commands of their keys.
     pub surfaces: surface::Settings,
+    /// The mixer on phones: whether it is on, and the phones that were paired.
+    pub phones: phone::Settings,
     /// The Mix window's Delay Compensation view in milliseconds, not samples.
     pub delays_in_ms: bool,
     pub show_system_usage: bool,
@@ -465,6 +468,7 @@ impl Default for UiState {
             machines: Vec::new(),
             machine: 0,
             surfaces: Default::default(),
+            phones: Default::default(),
             delays_in_ms: false,
             show_system_usage: false,
             show_frame_time: false,
@@ -1227,6 +1231,7 @@ pub struct SoundApp {
     /// The external recorder in use.
     pub(crate) machine: machine::Machine,
     pub(crate) surface: surface::Surface,
+    pub(crate) phone: phone::PhoneMixer,
     pub(crate) peripherals: peripherals::Peripherals,
     pub(crate) click_window: bool,
     pub(crate) intro: Option<intro::Intro>,

@@ -610,6 +610,7 @@ fn main() -> eframe::Result {
         let mut app = SoundApp::new(engine, player, services());
         app.plugin_crash_notices = plugin_crash_notices;
         app.keep_master = true;
+        app.allow_phones();
         app.look_for_plugins();
         // Nightly is updated by ArtCraft Launcher only, never from inside the app.
         app.set_startup_update_check(!no_update_check && !launch_profile::current().is_nightly());

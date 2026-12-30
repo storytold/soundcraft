@@ -65,6 +65,8 @@ pub const UI_COMMANDS: &[(&str, &str, &str, Option<&str>)] = &[
     ("window.midi_beat_clock", "MIDI Beat Clock...", "Setup > MIDI > MIDI Beat Clock...", None),
     ("window.control_surfaces", "Control Surfaces...", "Setup > Control Surfaces...", None),
     ("ui.control_surfaces", "Set Up Control Surfaces", "", None),
+    ("window.phone_mixer", "Phone Mixer...", "Setup > Phone Mixer...", None),
+    ("ui.phone_mixer", "Set Up the Phone Mixer", "", None),
     ("window.machine_arming", "Machine Track Arming", "Window > Machine Track Arming", None),
     ("ui.machine_arm", "Arm Machine Track", "", None),
     ("window.downmix", "Trim and Downmix", "Window > Trim and Downmix", None),
@@ -1191,6 +1193,7 @@ fn own_command(id: &str) -> Option<fn(&mut SoundApp, &Value) -> Result<Value, St
         "ui.transcribe" => crate::transcribe::command,
         "ui.machine_arm" => crate::machine::command,
         "ui.control_surfaces" => crate::surface::run,
+        "ui.phone_mixer" => crate::phone::run,
         "window.click_countoff" => |app, p| {
             app.click_window = p.get("value").and_then(Value::as_bool).unwrap_or(!app.click_window);
             Ok(json!({"value": app.click_window}))
@@ -1198,6 +1201,7 @@ fn own_command(id: &str) -> Option<fn(&mut SoundApp, &Value) -> Result<Value, St
         "window.peripherals" => |app, p| Ok(crate::peripherals::open(app, p.get("value").and_then(Value::as_bool))),
         "window.midi_studio" => |app, _| Ok(crate::peripherals::open_on(app, crate::peripherals::Tab::Midi)),
         "window.midi_beat_clock" => |app, _| Ok(crate::peripherals::open_on(app, crate::peripherals::Tab::Synchronization)),
+        "window.phone_mixer" => |app, p| Ok(crate::phone::window::open(app, p.get("value").and_then(Value::as_bool))),
         "window.control_surfaces" => |app, p| Ok(crate::surface::window::open(app, p.get("value").and_then(Value::as_bool))),
         #[cfg(not(target_arch = "wasm32"))]
         "window.transcribe" => |app, _| {
