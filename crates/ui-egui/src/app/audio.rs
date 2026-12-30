@@ -1632,6 +1632,7 @@ mod tests {
         app.set_player(Some(soundcraft_playback::Player::new(app.engine.session_arc())));
         let device = asked(&mut app);
         assert_eq!(app.available_input_channels(), 0);
+        assert!(app.input_width.known.is_none(), "the device isn't asked a second time");
         app.learn_input_width();
         assert!(app.input_width.asking() && app.engine.device_inputs.is_none());
         device.send(2).unwrap();
@@ -1666,8 +1667,38 @@ mod tests {
         app.learn_input_width();
         assert!(app.input_width.in_flight.is_none(), "an input that has failed isn't asked");
         app.recorder_failed = false;
+        app.reopen_pending = Some(super::PendingReopen { cause: "reset".into(), side: super::ResetSide::Output, recording: false, playing: false });
+        app.learn_input_width();
+        assert!(app.input_width.in_flight.is_none(), "nor a device that waits to be opened again");
+        app.reopen_pending = None;
         app.learn_input_width();
         assert!(app.input_width.asking());
+    }
+
+    /// An input that is to be heard opens on the frame that finds the answer, and that frame comes soon.
+    #[test]
+    fn a_monitored_input_waits_for_the_answer() {
+        let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        app.engine.execute("track.new", &serde_json::json!({"name": "Vox"})).unwrap();
+        app.engine.session_mut().tracks[0].mixer.input_monitor = true;
+        let ctx = egui::Context::default();
+        let frame = |app: &mut crate::SoundApp| {
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| app.logic(&ui.ctx().clone()));
+            output.textures_delta.clear();
+            output.viewport_output.get(&egui::ViewportId::ROOT).map(|root| root.repaint_delay)
+        };
+        for _ in 0..3 {
+            frame(&mut app);
+        }
+        // Without a player no device is opened, but a track that asks for the input forgets a failure only the tuner met.
+        (app.ui.show_tuner, app.recorder_failed, app.tuner_only_input) = (true, true, true);
+        let device = asked(&mut app);
+        let next = frame(&mut app);
+        assert!(app.recorder_failed, "not while the device is still being asked");
+        assert!(next.is_some_and(|delay| delay < std::time::Duration::from_secs(1)), "the next frame is {next:?} away");
+        device.send(2).unwrap();
+        frame(&mut app);
+        assert!(!app.recorder_failed, "on the frame that finds the answer");
     }
 
     /// A question still out as the devices are opened again could keep the old driver loaded, and the new one from
@@ -1682,7 +1713,7 @@ mod tests {
             device.send(2)
         });
         app.reconnect_audio();
-        assert!(answering.is_finished() || app.input_width.in_flight.is_none(), "opened while the input was still being asked");
+        assert!(app.input_width.in_flight.is_none(), "opened while the input was still being asked");
         answering.join().unwrap().unwrap();
         assert_eq!((app.input_width.known, app.engine.device_inputs), (None, None), "that was the device before");
     }
@@ -2499,7 +2530,7 @@ mod audio_input_tests {
         wait_for_width(&mut width, Some(1));
     }
 
-    /// Opening or running a session without creating an audio track never starts an input probe;
+    /// Running a session in which no track shows a hardware input never starts an input probe;
     /// `track.new` reads the open recorder for audio tracks without spawning a probe and leaves
     /// `device_inputs` untouched for MIDI tracks.
     #[test]
