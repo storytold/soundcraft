@@ -1066,6 +1066,29 @@ pub fn source_span(audio: &SourceAudio, start: usize, len: usize) -> Result<Vec<
     }
 }
 
+/// Gives `to`, a copy of `from` in another file, the blocks playback wants of `from` that are read
+/// already, and the places cued. Playback that moves from one to the other goes on without waiting
+/// for the disk. Does nothing unless both play from disk and have the same length.
+pub fn hand_over(from: &SourceAudio, to: &SourceAudio) {
+    let (Some(old), Some(new)) = (streamed(from), streamed(to)) else { return };
+    if (old.frames, old.channels, old.rate) != (new.frames, new.channels, new.rate) || Arc::ptr_eq(&old, &new) {
+        return;
+    }
+    for (was, now) in old.cues.iter().zip(&new.cues) {
+        now.store(was.load(Ordering::Relaxed), Ordering::Relaxed);
+    }
+    new.next_cue.store(old.next_cue.load(Ordering::Relaxed), Ordering::Relaxed);
+    // Least urgent first, so the most urgent blocks get the newest ticks in `new`.
+    for (_, idx) in old.wanted_ranked().into_iter().rev() {
+        // The samples are shared, not copied: the cache of `from` goes when nothing plays it.
+        // Each cache counts its own entries so evicting or dropping either stream stays exact.
+        if let Some(block) = old.cached(idx) {
+            let room = new.budget.take_anyway(block_bytes(&block));
+            new.store(idx, block, room);
+        }
+    }
+}
+
 /// Cues the stream of every audio clip that plays within a few seconds of each of `positions`
 /// ([`StreamedAudio::cue`]), the first position first: called before playback starts, with
 /// where it starts and where a loop starts again. Then reads the cued blocks on this thread,
@@ -2451,6 +2474,51 @@ mod tests {
         later.tracks.truncate(1);
         cue_streams(&later, &[0]);
         assert!(!st.wanted().contains(&3), "a new round drops the old cue");
+    }
+
+    /// A save moves playback to the copy it wrote: what was read of the old file plays on at once.
+    #[test]
+    fn playback_moves_to_a_copy_of_the_file_without_a_gap() {
+        let _cues = cue_round();
+        let own = own_budget(STREAM_CACHE_DEFAULT);
+        let dir = Scratch::new("handed");
+        let (path, _) = write_wav(&dir.0, BitDepth::Int24, "wav", EncodeFormat::Wav);
+        let copy = dir.0.join("copy.wav");
+        std::fs::copy(&path, &copy).unwrap();
+        let (old, new) = (open_streamed(&path, 48_000, 0).unwrap().unwrap(), open_streamed(&copy, 48_000, 0).unwrap().unwrap());
+        let (was, now) = (streamed(&old).unwrap(), streamed(&new).unwrap());
+        let _paused_was = lock(&was.gate);
+        let _paused_now = lock(&now.gate);
+        let (before, t) = session(Arc::clone(&old));
+        let (after, _) = session(Arc::clone(&new));
+        let at = STREAM_BLOCK as i64 + 100;
+        let range = Range::new(at, at + 1024);
+        let live = |s: Session| on_audio_thread(move || render_clips(&s, t, range));
+        clear_cache(&now);
+        cue_streams(&before, &[at]);
+        let want = live(before);
+        assert!(want[0].iter().any(|v| v.abs() > 0.1));
+        let was_bytes = was.cached_bytes() as u64;
+        assert!(was_bytes > 0);
+        assert_eq!(own.used.load(Ordering::Relaxed), was_bytes);
+        hand_over(&old, &new);
+        let now_bytes = now.cached_bytes() as u64;
+        assert!(now_bytes > 0);
+        assert_eq!(own.used.load(Ordering::Relaxed), was_bytes + now_bytes, "handed-over blocks are accounted in the budget");
+        assert_eq!(live(after), want);
+        assert_eq!(now.misses(), 0);
+        // Handing over again keeps existing entries without double-charging.
+        hand_over(&old, &new);
+        assert_eq!(own.used.load(Ordering::Relaxed), was_bytes + now_bytes);
+        // Dropping `old` and then `new` returns every counted byte without leak or underflow.
+        drop(_paused_was);
+        drop((was, old));
+        reap(&STREAMS);
+        assert_eq!(own.used.load(Ordering::Relaxed), now_bytes, "dropping the old stream returns only its bytes");
+        drop(_paused_now);
+        drop((now, new));
+        reap(&STREAMS);
+        assert_eq!(own.used.load(Ordering::Relaxed), 0, "dropping both streams returns all bytes");
     }
 
     #[test]

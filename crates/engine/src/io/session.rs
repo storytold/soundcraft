@@ -425,6 +425,7 @@ fn rebind_streams(
                     stuck.push(why);
                     continue;
                 }
+                soundcraft_mix::hand_over(&old, &audio);
                 s.pool.insert(src.id, Arc::clone(&audio));
                 #[cfg(not(target_arch = "wasm32"))]
                 super::note_saved(&audio, abs, rate, before);
