@@ -362,7 +362,7 @@ pub(super) fn track_row(app: &mut SoundApp, ui: &mut Ui, id: TrackId, row: Rect,
     let head = Rect::from_min_max(row.min, pos2(row.min.x + head_w, row.max.y));
     // Neutral for every track, selected or not: the colour strip and the clips show its colour, the name plate its
     // selection.
-    let (head_bg, lane_bg) = (t.panel_bg2, t.playlist_bg);
+    let (head_bg, lane_bg) = (t.track_head, t.playlist_bg);
     let mut x = head.max.x;
     let list = app.ui.insert_slots == crate::mix_window::InsertLayout::List;
     let mut inserts = cols.iter().filter(|c| list && is_insert_column(c.0)).count();
@@ -385,7 +385,7 @@ pub(super) fn track_row(app: &mut SoundApp, ui: &mut Ui, id: TrackId, row: Rect,
         // One insert list spans its columns, with no lines inside it.
         let in_list = list && is_insert_column(col) && i > 0 && is_insert_column(cols[i - 1].0);
         if !in_list {
-            ui.painter().vline(x + 0.5, row.y_range(), Stroke::new(1.0, t.border));
+            ui.painter().vline(x + 0.5, row.y_range(), Stroke::new(1.0, t.column_line));
         }
         x += w;
     }
@@ -401,7 +401,8 @@ pub(super) fn track_row(app: &mut SoundApp, ui: &mut Ui, id: TrackId, row: Rect,
 
     ui.painter().rect_filled(head, 0.0, head_bg);
     paint_strip(ui, &s, track, head);
-    ui.painter().line_segment([pos2(head.min.x, row.max.y + 0.5), pos2(tl.max.x, row.max.y + 0.5)], Stroke::new(1.0, t.border));
+    ui.painter().hline(head.min.x..=tl.min.x, row.max.y + 0.5, Stroke::new(1.0, t.column_line));
+    ui.painter().hline(tl.min.x..=tl.max.x, row.max.y + 0.5, Stroke::new(1.0, t.border));
     ui.painter().hline(strip_rect(&s, track, head).max.x..=head.max.x, head.min.y + 0.5, Stroke::new(1.0, t.edge_light));
     if track.is_folder() {
         paint_folder_shape(ui, head, strip_rect(&s, track, head).max.x, head_bg);

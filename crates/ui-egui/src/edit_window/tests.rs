@@ -7772,7 +7772,7 @@ fn the_folder_icon_outline_and_focus_rings_read_on_any_track_colour_in_both_them
         let greys = (0..=255u8).map(|v| Color32::from_rgb(v, v, v));
         let colours =
             [[255, 255, 255], [255, 255, 0], [0, 0, 255], [255, 0, 0], [0, 255, 0], [64, 132, 196]].map(|[r, g, b]| Color32::from_rgb(r, g, b));
-        for bg in greys.chain(colours).chain([t.panel_bg2, t.accent]) {
+        for bg in greys.chain(colours).chain([t.panel_bg2, t.track_head, t.accent]) {
             // A folder button's icon and ring cross the header and the lighter tab painted on it.
             let tab = crate::widgets::shade(bg, super::tracks::FOLDER_TAB_LIGHTEN);
             let outline = super::header::outline_on(&[bg, tab], &t);

@@ -157,7 +157,7 @@ pub(crate) fn send_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, slot: us
                 level_resp.context_menu(|ui| send_options_menu(app, ui, id, slot, s, shown_db));
             }
         }
-        None => empty_slot(ui.painter(), r, enabled && ui.rect_contains_pointer(r), mark),
+        None => empty_slot(ui, r, enabled && ui.rect_contains_pointer(r), mark),
     }
     if !enabled {
         return;

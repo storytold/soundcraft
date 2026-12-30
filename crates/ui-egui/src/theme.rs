@@ -232,6 +232,24 @@ pub struct Tokens {
     pub knob_pointer: Color32,
     /// Mix-window section captions (INSERTS A-E, I/O…).
     pub section_label: Color32,
+    /// An Edit window track header, and in Light the bar its name sits on with the name's ink. Dark has no bar: it is
+    /// the header's own colour.
+    pub track_head: Color32,
+    pub name_bar: Color32,
+    pub name_bar_text: Color32,
+    /// The name on the selected plate.
+    pub name_sel_text: Color32,
+    /// The Edit window's track columns: their ground, the lines around them, an empty slot, the marks and letters on it,
+    /// and the row of titles.
+    pub column_bg: Color32,
+    pub column_line: Color32,
+    pub column_slot: Color32,
+    pub column_mark: Color32,
+    pub column_text: Color32,
+    pub column_title_bg: Color32,
+    pub column_title_text: Color32,
+    /// The comments column's field while it is not edited.
+    pub comment_bg: Color32,
     /// Plugin slots, as Pro Tools draws them: the well they sit in, an empty slot, a used slot's
     /// face (top, bottom), a bypassed one's, and the dots, letters and arrows on them.
     pub slot_well: Color32,
@@ -549,6 +567,18 @@ impl Tokens {
         knob_ring: Color32::from_rgb(150, 150, 154),
         knob_pointer: Color32::from_rgb(230, 230, 230),
         section_label: Color32::from_rgb(200, 200, 200),
+        track_head: Color32::from_rgb(44, 44, 45),
+        name_bar: Color32::from_rgb(44, 44, 45),
+        name_bar_text: Color32::from_rgb(214, 214, 214),
+        name_sel_text: Color32::from_rgb(8, 8, 8),
+        column_bg: Color32::from_rgb(43, 43, 43),
+        column_line: Color32::from_rgb(14, 14, 14),
+        column_slot: Color32::from_rgb(39, 39, 39),
+        column_mark: Color32::from_rgb(159, 159, 159),
+        column_text: Color32::from_rgb(189, 189, 189),
+        column_title_bg: Color32::from_rgb(44, 44, 45),
+        column_title_text: Color32::from_rgb(200, 200, 200),
+        comment_bg: Color32::from_rgb(43, 43, 43),
         slot_well: Color32::from_rgb(43, 43, 43),
         slot_empty: Color32::from_rgb(39, 39, 39),
         slot_face: [Color32::from_rgb(74, 74, 74), Color32::from_rgb(58, 58, 58)],
@@ -618,7 +648,7 @@ impl Tokens {
         button_hi: Color32::from_rgb(200, 203, 208),
         button_border: Color32::from_rgb(108, 111, 117),
         name_field: Color32::from_rgb(236, 237, 239),
-        name_field_sel: Color32::from_rgb(224, 232, 244),
+        name_field_sel: Color32::from_rgb(255, 255, 255),
         ruler_bg: Color32::from_rgb(198, 200, 204),
         ruler_label_bg: Color32::from_rgb(198, 200, 204),
         ruler_text: Color32::from_rgb(48, 50, 56),
@@ -626,16 +656,16 @@ impl Tokens {
         tempo_ruler: Color32::from_rgb(92, 156, 112),
         meter_ruler: Color32::from_rgb(80, 144, 172),
         marker_ruler: Color32::from_rgb(186, 189, 194),
-        playlist_bg: Color32::from_rgb(228, 230, 233),
-        playlist_alt: Color32::from_rgb(220, 222, 226),
-        grid_line: Color32::from_rgb(206, 209, 213),
-        bar_line: Color32::from_rgb(178, 182, 188),
+        playlist_bg: Color32::from_rgb(190, 190, 190),
+        playlist_alt: Color32::from_rgb(181, 181, 181),
+        grid_line: Color32::from_rgb(172, 179, 190),
+        bar_line: Color32::from_rgb(116, 137, 168),
         selection_veil: Color32::from_rgba_premultiplied(110, 110, 110, 110),
         selection_edge: Color32::from_rgb(28, 29, 33),
         selection_edge_inner: Color32::from_rgb(250, 250, 252),
         playhead: Color32::from_rgb(210, 48, 42),
         insertion: Color32::from_rgb(35, 36, 40),
-        playback: Color32::from_rgb(110, 113, 119),
+        playback: Color32::from_rgb(98, 101, 107),
         solo: Color32::from_rgb(178, 145, 20),
         mute: Color32::from_rgb(194, 106, 22),
         rec: Color32::from_rgb(190, 42, 38),
@@ -672,7 +702,7 @@ impl Tokens {
         big_counter_bg: Color32::from_rgb(224, 226, 228),
         strip_selected: Color32::from_rgb(184, 200, 224),
         marker_text: Color32::from_rgb(24, 25, 28),
-        playlist_lane: Color32::from_rgb(200, 202, 206),
+        playlist_lane: Color32::from_rgb(181, 181, 181),
         universe_bg: Color32::from_rgb(198, 200, 204),
         universe_view: Color32::from_rgb(40, 42, 48),
         meter_bg: Color32::from_rgb(52, 54, 58),
@@ -681,9 +711,21 @@ impl Tokens {
         knob_ring: Color32::from_rgb(116, 120, 128),
         knob_pointer: Color32::from_rgb(30, 32, 38),
         section_label: Color32::from_rgb(56, 58, 64),
+        track_head: Color32::from_rgb(150, 150, 150),
+        name_bar: Color32::from_rgb(46, 46, 46),
+        name_bar_text: Color32::from_rgb(236, 236, 236),
+        name_sel_text: Color32::from_rgb(43, 88, 145),
+        column_bg: Color32::from_rgb(44, 44, 44),
+        column_line: Color32::from_rgb(26, 26, 26),
+        column_slot: Color32::from_rgb(66, 66, 66),
+        column_mark: Color32::from_rgb(150, 150, 150),
+        column_text: Color32::from_rgb(206, 206, 206),
+        column_title_bg: Color32::from_rgb(72, 72, 72),
+        column_title_text: Color32::from_rgb(232, 232, 232),
+        comment_bg: Color32::from_rgb(148, 148, 148),
         slot_well: Color32::from_rgb(212, 214, 218),
         slot_empty: Color32::from_rgb(198, 200, 205),
-        slot_face: [Color32::from_rgb(244, 245, 247), Color32::from_rgb(214, 216, 220)],
+        slot_face: [Color32::from_rgb(230, 230, 230), Color32::from_rgb(200, 200, 200)],
         slot_pre_fader: Color32::from_rgb(151, 200, 237),
         slot_bypassed: [Color32::from_rgb(190, 210, 240), Color32::from_rgb(160, 186, 228)],
         slot_mark: Color32::from_rgb(92, 95, 102),
@@ -900,6 +942,11 @@ fn resolve_palette(theme: &ThemeDef, mode: Mode) -> (Tokens, Vec<craft_theme::Co
     for (token, field) in SEMANTIC {
         let [r, g, b, a] = colors.get(token).0;
         *field(&mut t) = Color32::from_rgba_unmultiplied(r, g, b, a);
+    }
+    // SoundCraft's own header and title colours go with its own raised panel; a custom one takes their place.
+    if t.panel_bg2 != table.panel_bg2 {
+        (t.track_head, t.name_bar, t.name_bar_text) = (t.panel_bg2, t.panel_bg2, t.text);
+        (t.column_title_bg, t.column_title_text) = (t.panel_bg2, t.text);
     }
     if t.playlist_bg != table.playlist_bg {
         t.playlist_alt = selected_lane(t.playlist_bg, t.text, mode);
@@ -1881,6 +1928,12 @@ mod tests {
                 ("an idle counter key", t.mode_off_text, t.counter_off),
                 ("the name on an automation lane", t.text, t.playlist_bg),
                 ("a prompt where a waveform goes", t.text_dim, t.playlist_lane),
+                ("a track's name", t.name_bar_text, t.name_bar),
+                ("a selected track's name", t.name_sel_text, t.name_field_sel),
+                ("a folder's name", t.text, t.track_head),
+                ("a comment", t.text, t.comment_bg),
+                ("a track column's title", t.column_title_text, t.column_title_bg),
+                ("an empty send's letter", t.column_text, t.column_slot),
                 ("the tempo ruler", t.marker_text, t.tempo_ruler),
                 ("the meter ruler", t.marker_text, t.meter_ruler),
             ];

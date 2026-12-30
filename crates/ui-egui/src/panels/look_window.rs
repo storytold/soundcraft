@@ -573,7 +573,7 @@ fn preview_edit(p: &egui::Painter, r: Rect, t: &Tokens) {
         let selected = i == 1;
         let header = Rect::from_min_size(row.min, vec2(header_w, row_h - 1.0));
         let lane = Rect::from_min_max(pos2(header.max.x + 1.0, row.min.y), pos2(row.max.x, row.max.y - 1.0));
-        p.rect_filled(header, 0.0, t.panel_bg2);
+        p.rect_filled(header, 0.0, t.track_head);
         p.rect_filled(lane, 0.0, t.playlist_bg);
         if selected {
             let plate = Rect::from_center_size(header.center(), vec2(header_w - 6.0, 15.0));
@@ -584,7 +584,7 @@ fn preview_edit(p: &egui::Painter, r: Rect, t: &Tokens) {
             Align2::LEFT_CENTER,
             track(i),
             regular(10.0),
-            if selected { t.text_dark } else { t.text },
+            if selected { t.name_sel_text } else { t.text },
         );
         p.line_segment([pos2(r.min.x, row.max.y - 0.5), pos2(r.max.x, row.max.y - 0.5)], Stroke::new(1.0, t.border));
     }

@@ -411,8 +411,12 @@ fn name_plate(app: &mut SoundApp, ui: &mut Ui, track: &Track, head: Rect, cells:
         folder_button(app, ui, track, at(16.0 + indent, cells.name_y, FOLDER_BUTTON_W - 1.0, 15.0), head_bg);
     }
     let name_r = at(16.0 + indent + button, cells.name_y, cells.name_end - 16.0 - indent - button, 15.0);
+    // A folder's name sits on its tab instead of a bar.
+    let bar = !track.is_folder() && t.name_bar != head_bg;
+    if bar {
+        ui.painter().rect_filled(name_r, 0.0, t.name_bar);
+    }
     if selected {
-        // Outlined, because in the light theme the plate is nearly as light as the header.
         ui.painter().rect(name_r, 0.0, t.name_field_sel, Stroke::new(1.0, t.border), StrokeKind::Inside);
     }
     let number = if app.engine.session().edit.flag("edit_view.track_number") {
@@ -423,7 +427,9 @@ fn name_plate(app: &mut SoundApp, ui: &mut Ui, track: &Track, head: Rect, cells:
     };
     // A folder's name sits on its lighter tab, so it takes the full text ink to keep its contrast.
     let name_color = if selected {
-        t.text_dark
+        t.name_sel_text
+    } else if bar {
+        t.name_bar_text
     } else if track.is_folder() {
         t.text
     } else {
@@ -431,7 +437,8 @@ fn name_plate(app: &mut SoundApp, ui: &mut Ui, track: &Track, head: Rect, cells:
     };
     // An inactive track's name is dimmed.
     let name_color = match (selected, track.inactive) {
-        (true, true) => t.text_dark.lerp_to_gamma(t.name_field_sel, 0.35),
+        (true, true) => t.name_sel_text.lerp_to_gamma(t.name_field_sel, 0.25),
+        (false, true) if bar => t.name_bar_text.lerp_to_gamma(t.name_bar, 0.35),
         (false, true) => t.text_dim,
         _ => name_color,
     };
@@ -471,7 +478,9 @@ fn playlist_menu(app: &mut SoundApp, ui: &mut Ui, track: &Track, head: Rect, hea
     let at = |x: f32, y: f32, w: f32, h: f32| Rect::from_min_size(pos2(head.min.x + x, head.min.y + y), vec2(w, h));
     let pl_r = at(114.0, 1.0, 11.0, 14.5);
     let presp = ui.interact(pl_r, ui.scope_id().with(("pl", id.0)), Sense::click());
-    ui.painter().rect_filled(pl_r, 1.5, shade(head_bg, if presp.hovered() { -0.2 } else { -0.35 }));
+    // Lighter than the header where the arrow on it is dark.
+    let [rest, hovered] = if crate::theme::is_light() { [0.3, 0.45] } else { [-0.35, -0.2] };
+    ui.painter().rect_filled(pl_r, 1.5, shade(head_bg, if presp.hovered() { hovered } else { rest }));
     arrow(ui.painter(), pos2(pl_r.center().x, pl_r.min.y + 5.75), true, t.text);
     show_focus(ui.painter(), pl_r, &presp);
     egui::Popup::menu(&presp.on_hover_text(crate::localization::text("Playlists"))).show(|ui| {
@@ -987,7 +996,7 @@ fn header_meter(ui: &Ui, r: Rect, md: &crate::MeterDisplay, channels: usize) {
 
 /// A header column's own Ui, so its slots' ids can't collide with the track header's.
 fn column_ui(ui: &mut Ui, col: &str, r: Rect) -> Ui {
-    ui.new_child(egui::UiBuilder::new().id_salt(("edit_column", col)).max_rect(r))
+    ui.new_child(egui::UiBuilder::new().id_salt(("edit_column", col)).max_rect(r).ui_stack_info(crate::mix_window::edit_column_info()))
 }
 
 /// One optional Edit-window column for a track (I/O, inserts, sends, comments).
@@ -995,7 +1004,7 @@ pub(super) fn header_column(app: &mut SoundApp, ui: &mut Ui, track: &Track, col:
     match col {
         // A basic folder has no audio path yet: no I/O, instrument, inserts or sends to show.
         "io" | "instruments" | "inserts_ae" | "inserts_fj" | "sends_ae" | "sends_fj" if track.kind == TrackKind::BasicFolder => {
-            ui.painter().rect_filled(r, 0.0, Tokens::current().slot_well);
+            ui.painter().rect_filled(r, 0.0, Tokens::current().column_bg);
         }
         "io" => io_column(app, ui, track, r),
         "comments" => comments_column(app, ui, track, r),
@@ -1007,12 +1016,15 @@ pub(super) fn header_column(app: &mut SoundApp, ui: &mut Ui, track: &Track, col:
 /// The field fills the column, so a click anywhere in it starts typing.
 fn comments_column(app: &mut SoundApp, ui: &mut Ui, track: &Track, r: Rect) {
     let t = Tokens::current();
-    ui.painter().rect_filled(r, 0.0, t.slot_well);
+    ui.painter().rect_filled(r, 0.0, t.column_bg);
     // Right of the column's line and above the row's.
     let area = Rect::from_min_max(r.min + vec2(2.0, 1.0), r.max - vec2(1.0, 1.0));
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(area));
     child.shrink_clip_rect(r);
     let id = ui.scope_id().with(("comments", track.id.0));
+    if t.comment_bg != t.column_bg {
+        ui.painter().rect_filled(area, 0.0, t.comment_bg);
+    }
     // The box's stroke takes a point of the margin, so the text stays put when the box appears.
     let frame = if ui.memory(|m| m.has_focus(id)) {
         egui::Frame::new().inner_margin(2).fill(ui.visuals().text_edit_bg_color()).stroke(Stroke::new(1.0, t.border))
@@ -1027,7 +1039,8 @@ fn comments_column(app: &mut SoundApp, ui: &mut Ui, track: &Track, r: Rect) {
         .desired_rows(1)
         .desired_width(area.width())
         .min_size(area.size())
-        .font(regular(10.0));
+        .font(regular(10.0))
+        .text_color(t.text);
     let field = crate::widgets::named_text_field(child.add(edit), &crate::localized_format!("Comments for {}", track.name));
     // Reached from the keyboard, the box shows the focus ring as well: its own outline is too dark to find.
     let by_keyboard = id.with("by_keyboard");
@@ -1048,7 +1061,7 @@ fn comments_column(app: &mut SoundApp, ui: &mut Ui, track: &Track, r: Rect) {
 fn io_column(app: &mut SoundApp, ui: &mut Ui, track: &Track, r: Rect) {
     let t = Tokens::current();
     let id = track.id;
-    ui.painter().rect_filled(r, 0.0, t.slot_well);
+    ui.painter().rect_filled(r, 0.0, t.column_bg);
     let ui = column_ui(ui, "io", r);
     // Screen coordinates can measure slightly short during fractional scrolling.
     let height = super::layout::track_height(&app.engine, track);
@@ -1379,7 +1392,7 @@ fn slot_rows(height: f32) -> usize {
 /// squares, again no more than the columns need.
 pub(super) fn insert_list_columns(app: &mut SoundApp, ui: &mut Ui, track: &Track, cols: usize, r: Rect) {
     let t = Tokens::current();
-    ui.painter().rect_filled(r, 0.0, t.slot_well);
+    ui.painter().rect_filled(r, 0.0, t.column_bg);
     // What the height allows decides between cells and squares; the cap on the rows comes after.
     let fit = slot_rows(r.height());
     let short = fit < 3;
@@ -1398,14 +1411,14 @@ pub(super) fn insert_list_columns(app: &mut SoundApp, ui: &mut Ui, track: &Track
     let area = r.with_max_y((r.min.y + rows as f32 * 18.0).min(r.max.y));
     let bar = Rect::from_min_max(pos2(r.max.x - 2.5, area.min.y), pos2(r.max.x - 0.5, area.max.y));
     let place = ListPlace { area, cols, per: if short { rows * 5 } else { rows }, cell: if short { &squares } else { &cells }, bar };
-    insert_list(app, ui, track, &place);
+    insert_list(app, &mut column_ui(ui, "insert_list", r), track, &place);
 }
 
 /// Inserts, sends or the instrument, laid out as Pro Tools does: 15-point cells every 18 points
 /// on a neutral well, or on tracks too short for three of them, a row of squares.
 fn plugin_column(app: &mut SoundApp, ui: &mut Ui, track: &Track, col: &str, r: Rect) {
     let t = Tokens::current();
-    ui.painter().rect_filled(r, 0.0, t.slot_well);
+    ui.painter().rect_filled(r, 0.0, t.column_bg);
     let rows = slot_rows(r.height());
     let cell = |row: usize| Rect::from_min_size(pos2(r.min.x + 4.0, r.min.y + 1.0 + row as f32 * 18.0), vec2(r.width() - 8.0, 15.0));
     let square = |i: usize, row: usize| Rect::from_min_size(cell(row).min + vec2(i as f32 * 14.0, 0.0), vec2(10.0, 15.0));
@@ -1448,7 +1461,7 @@ fn plugin_column(app: &mut SoundApp, ui: &mut Ui, track: &Track, col: &str, r: R
     }
     if rows == 2 {
         for i in 0..5 {
-            ui.painter().rect_filled(square(i, 1), 1.5, t.slot_empty);
+            ui.painter().rect_filled(square(i, 1), 1.5, t.column_slot);
         }
     }
 }
