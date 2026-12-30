@@ -334,6 +334,8 @@ pub(crate) struct Strip {
     pub(crate) restore_controllers: bool,
     /// The last block played the clips: stopped monitoring has their sustain pedal to let go of.
     pub(crate) clips_played: bool,
+    pub(crate) bounce_skip_source: bool,
+    pub(crate) bounce_skip_fader: bool,
     pub(crate) muted: bool,
     /// The interface is monitoring this live input. Keep its input meter, skip software routing.
     pub(crate) direct_monitor: bool,
@@ -936,6 +938,8 @@ impl Strip {
             chase: true,
             restore_controllers: false,
             clips_played: false,
+            bounce_skip_source: false,
+            bounce_skip_fader: false,
             muted: false,
             direct_monitor: false,
             input_level: [0.0; MAX_CHANNELS],
@@ -1314,7 +1318,7 @@ fn render_instrument(s: &Session, t: &Track, strip: &mut Strip, live: &LiveInput
         let tail = (s.sample_rate.as_f64() * AUDITION_TAIL_SECS) as usize;
         let mine = live.audition.iter().filter(|a| a.track == t.id).map(|a| a.event);
         strip.live.audition(inst.plugin.as_mut(), mine, live.audition_lost, frames, tail);
-        if !live.monitor_only {
+        if !live.monitor_only && !strip.bounce_skip_source {
             schedule_notes(s, t, pos, frames, inst, &mut strip.held, &mut strip.live, chase);
             strip.clips_played = true;
         } else {
@@ -1521,6 +1525,9 @@ fn fader_levels<'a>(t: &'a Track, vca: Option<&'a Track>) -> ([Level<'a>; 2], Le
 fn apply_fader(t: &Track, vca: Option<&Track>, strip: &mut Strip, frames: usize) {
     let (faders, trim) = fader_levels(t, vca);
     strip.muted |= vca.is_some_and(|v| v.mixer.mute);
+    if strip.bounce_skip_fader && !strip.muted {
+        return;
+    }
     let ramp = fader_ramp(&mut strip.fader_db, faders, strip.clock, frames);
     let levels = if strip.muted {
         [Level::Fixed(-144.0), Level::Fixed(0.0), Level::Fixed(0.0), Level::Fixed(0.0)]
@@ -1725,6 +1732,7 @@ pub(crate) fn process_strip(s: &Session, t: &Track, strip: &mut Strip, busses: &
                 i.plugin.flush_edits();
             }
         }
+        TrackKind::Audio if strip.bounce_skip_source => {}
         TrackKind::Audio => render_audio_clips(s, t, strip, blk),
         TrackKind::Aux | TrackKind::Folder if crate::plays_live_input(t) => {
             monitor_input(t, strip, live, frames);
