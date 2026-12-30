@@ -9,7 +9,7 @@
 //! nothing is held or asked. A muted one does not play and is left whole.
 use super::{Arc, Clip, Engine, Range, Samples, Session, Source, SourceAudio, TrackId};
 use crate::edit;
-use soundcraft_model::{ClipContent, ClipId, Playlist, SourceId};
+use soundcraft_model::{ClipContent, ClipId, Playlist, SourceId, Track};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
@@ -59,8 +59,8 @@ pub struct HeldTake {
     /// The playlist the take was recorded on: its place among the track's playlists, followed
     /// when Delete Unused Playlists moves it, and through Undo and Redo of that (playlists can
     /// share a name, so a name does not say which one it is). `None` while that playlist is
-    /// deleted or an Undo has taken it away: the take is left out. A loop pass after the first
-    /// makes a new playlist and shows it; the held pass still goes back to its own.
+    /// deleted or an Undo has taken it away: the take is left out. A loop recording's new
+    /// playlists are added after it; the held take still goes to its own.
     pub playlist: Option<usize>,
     /// Where the take's playlist was before each Delete Unused Playlists that moved or deleted it
     /// while the take was held, the latest last: Undo of that step takes the take back there.
@@ -147,12 +147,12 @@ impl LockedTakes {
     /// (a track made after that can take the same id, and a take must never land on another
     /// track), and follow each take's playlist to its place in `after`.
     ///
-    /// Playlists are only added at the end (New, Duplicate, a loop pass) or all deleted but the
-    /// one shown (Delete Unused Playlists), so the number of a track's playlists says what the
-    /// step did: Undo that brings back more of them takes back a Delete Unused Playlists, and the
-    /// take goes back to where it was before that step (a take deleted with its playlist comes
-    /// back with it); for a Delete Unused Playlists made before the take was held, the playlist
-    /// kept had been the one shown before it. Any other Undo keeps the places of the playlists
+    /// Playlists are only added at the end (New, Duplicate, a loop recording's new playlists) or
+    /// deleted while not shown (Delete Unused Playlists), so the number of a track's playlists says
+    /// what the step did: Undo that brings back more of them takes back a Delete Unused Playlists,
+    /// and the take goes back to where it was before that step (a take deleted with its playlist
+    /// comes back with it); for a Delete Unused Playlists made before the take was held, the take's
+    /// playlist is found among those brought back ([`place_among`]). Any other Undo keeps the places of the playlists
     /// still there, and a take whose playlist it takes away has none. Redo of a step undone while
     /// the take is held puts the take back exactly where it was before that Undo. Redo of a step
     /// undone before the take was held does a Delete Unused Playlists again when it leaves fewer
@@ -165,10 +165,10 @@ impl LockedTakes {
             let (was, now) = (b.playlists.len(), a.playlists.len());
             if undo {
                 h.history.undone.push((h.playlist, h.before_deletes.clone()));
-                if was == 1 && now > 1 {
+                if now > was {
                     h.playlist = match h.before_deletes.pop() {
                         Some(at) => at,
-                        None => h.playlist.filter(|at| *at == 0).map(|_| a.active_playlist),
+                        None => h.playlist.and_then(|at| place_among(b, at, a)),
                     };
                 } else {
                     h.playlist = h.playlist.filter(|at| *at < now);
@@ -176,20 +176,21 @@ impl LockedTakes {
             } else if let Some((playlist, before_deletes)) = h.history.undone.pop() {
                 h.playlist = playlist;
                 h.before_deletes = before_deletes;
-            } else if now == 1 && was > 1 {
-                h.deleted_unused(b.active_playlist);
+            } else if now < was {
+                h.before_deletes.push(h.playlist);
+                h.playlist = h.playlist.and_then(|at| place_among(b, at, a));
             } else {
                 h.playlist = h.playlist.filter(|at| *at < now);
             }
         }
     }
 
-    /// Delete Unused Playlists kept only playlist `kept` of `track`, now its first, and deleted at
-    /// least one other: the takes held on it go there, those held on another one are left out until
+    /// Delete Unused Playlists deletes the playlists at `gone` of `track`: the takes held on the
+    /// ones kept follow them to their new places, those held on a deleted one are left out until
     /// Undo brings their playlist back.
-    pub(crate) fn playlists_deleted(&mut self, track: TrackId, kept: usize) {
+    pub(crate) fn playlists_deleted(&mut self, track: TrackId, gone: &[usize]) {
         for h in self.held.iter_mut().filter(|h| h.track == track) {
-            h.deleted_unused(kept);
+            h.deleted_unused(gone);
         }
     }
 
@@ -306,11 +307,29 @@ fn names_file(s: &Session, id: SourceId, file: &str) -> bool {
 }
 
 impl HeldTake {
-    /// Delete Unused Playlists kept the playlist at `kept` only, now first.
-    fn deleted_unused(&mut self, kept: usize) {
+    /// Delete Unused Playlists deletes the playlists at `gone`.
+    fn deleted_unused(&mut self, gone: &[usize]) {
         self.before_deletes.push(self.playlist);
-        self.playlist = self.playlist.filter(|at| *at == kept).map(|_| 0);
+        self.playlist = self.playlist.filter(|at| !gone.contains(at)).map(|at| at - gone.iter().filter(|g| **g < at).count());
     }
+}
+
+/// The place in `to` of the playlist at `at` of `from`, where one of the two has the other's
+/// playlists with some deleted. The one shown stays the one shown; the others keep their order,
+/// which finds them. None when `to` doesn't have it.
+fn place_among(from: &Track, at: usize, to: &Track) -> Option<usize> {
+    if at == from.active_playlist {
+        return Some(to.active_playlist);
+    }
+    let mut next = 0;
+    for (i, playlist) in from.playlists.iter().enumerate().take(at.saturating_add(1)) {
+        let found = to.playlists.iter().skip(next).position(|p| p == playlist).map(|k| k + next);
+        if i == at {
+            return found;
+        }
+        next = found.map_or(next, |k| k + 1);
+    }
+    None
 }
 
 /// How the takes of a record pass go over locked clips (`over`), and where what that did is noted.
