@@ -1523,6 +1523,49 @@ mod long_render_tests {
         assert_eq!(e.execute("edit.consolidate", &none).unwrap(), json!({"consolidated": 1}));
     }
 
+    /// The render of a clip conformed to tempo takes away the lengths kept for it. A scroll or a zoom meanwhile, also the
+    /// one that follows playback, is kept beside that. A setting both changed is not guessed.
+    #[test]
+    fn a_scroll_meanwhile_leaves_the_render_of_a_conformed_clip() {
+        let make = || {
+            let (mut e, _, c) = session_with_a_clip();
+            e.execute("clip.conform_to_tempo", &json!({"clips": [c]})).unwrap();
+            let c = e.session().tracks[0].clips()[0].id.0;
+            (e, format!("clip.len0.{c}"), json!({"process": "reverse", "clips": [c]}))
+        };
+        let (mut at_once, length, p) = make();
+        assert!(at_once.session().edit.values.contains_key(&length));
+        at_once.execute("audiosuite.process", &p).unwrap();
+        let (mut e, ..) = make();
+        let done = e.work("audiosuite.process", &p).unwrap().run().unwrap();
+        e.execute("view.scroll", &json!({"to": 500})).unwrap();
+        e.session_mut().edit.values.insert("click.volume_db".into(), -9.0);
+        let view = e.session().edit.clone();
+        assert!(e.offer_work(done), "the finished render was turned down because of a scroll");
+        e.execute("audiosuite.process", &p).unwrap();
+        let edit = &e.session().edit;
+        assert!(edit.zoom == view.zoom && edit.value("click.volume_db", 0.0) == -9.0);
+        assert_eq!(edit.values.contains_key(&length), at_once.session().edit.values.contains_key(&length));
+        assert!(e.session().tracks == at_once.session().tracks);
+
+        let (mut e, ..) = make();
+        let done = e.work("audiosuite.process", &p).unwrap().run().unwrap();
+        e.session_mut().edit.values.insert(length, 5.0);
+        assert!(!e.offer_work(done));
+    }
+
+    /// Targets given as null count as not given, as they do at once.
+    #[test]
+    fn a_command_run_apart_leaves_out_null_targets() {
+        let (mut e, t, _) = session_with_a_clip();
+        let p = json!({"process": "signal_generator", "tracks": [t], "clips": null, "start": 0, "end": LEN});
+        let done = e.work("audiosuite.process", &p).unwrap().run().unwrap();
+        assert!(e.offer_work(done));
+        let sources = e.session().sources.len();
+        assert_eq!(e.execute("audiosuite.process", &p).unwrap()["processed"], 1);
+        assert_eq!(e.session().sources.len(), sources + 1);
+    }
+
     /// A file only Redo still uses keeps its name.
     #[test]
     fn a_command_run_apart_leaves_the_files_of_undo_and_redo() {

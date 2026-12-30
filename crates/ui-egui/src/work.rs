@@ -9,8 +9,8 @@ use crate::SoundApp;
 use crate::theme::{Tokens, bold};
 use serde_json::Value;
 use soundcraft_dsp::follow::Follow;
-use soundcraft_engine::file_access;
 use soundcraft_engine::work::Done;
+use soundcraft_engine::{TransportRequest, file_access};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
@@ -87,18 +87,23 @@ impl Works {
 /// background when it isn't done in a moment; the answer is then null.
 pub(crate) fn run(app: &mut SoundApp, id: &str, params: Value) -> Result<Value, String> {
     // The browser has no threads. A take being recorded is placed in the session when it stops, an import
-    // when it is read, and a session being opened takes this one's place: none of them can wait for the
-    // command, so it runs the old way then.
+    // when it is read, a freeze when it is rendered, and a session being opened takes this one's place: none
+    // of them can wait for the command, so it runs the old way then.
+    let records = |r: &TransportRequest| matches!(r, TransportRequest::Record | TransportRequest::RecordInto(_));
     let now = cfg!(target_arch = "wasm32")
         || app.work.at_once
         || app.work.busy()
         || crate::bounce::publishing(app)
         || app.engine.transport.recording
+        || app.engine.transport_requests.iter().any(records)
+        || app.freeze.is_some()
         || app.opening.pending()
         || !soundcraft_engine::work::runs_apart(id);
     if now {
         return app.run(id, params);
     }
+    // The take of a punch still in its tail is placed first: placed later, it would cost the command its result.
+    app.settle_take_tail();
     // (when the command isn't available, running it says why)
     let Ok(work) = app.engine.work(id, &params) else { return app.run(id, params) };
     let (roots, follow) = (file_access::current(), work.follow());
@@ -295,6 +300,51 @@ mod tests {
         assert!(app.ui.announcement.contains("finished"), "{}", app.ui.announcement);
         app.run("edit.undo", json!({})).unwrap();
         assert!(app.engine.session().tracks[0].playlists == before.tracks[0].playlists);
+    }
+
+    /// A freeze is stored once its render is done. A command asked for meanwhile runs at once, as during a take: in the
+    /// background it would refuse the freeze, and the render would be lost.
+    #[test]
+    fn a_freeze_that_renders_meanwhile_is_kept() {
+        let mut app = app_with_a_clip();
+        let s = app.engine.session_mut();
+        let other = s.add_track(TrackKind::Audio, ChannelFormat::Mono, Some("Other"));
+        let mut clip = s.tracks[0].clips()[0].clone();
+        clip.id = s.new_clip_id();
+        s.track_mut(other).unwrap().playlist_mut().unwrap().clips.push(clip);
+        crate::freeze::start(&mut app, json!({"tracks": ["Other"]}));
+        assert!(app.freeze.is_some(), "{}", app.ui.status);
+        run(&mut app, "audiosuite.process", shift()).unwrap();
+        let ctx = egui::Context::default();
+        while app.freeze.is_some() || app.work.busy() {
+            crate::freeze::step(&mut app, &ctx);
+            if app.freeze.is_none() {
+                step(&mut app, &ctx);
+            }
+        }
+        assert!(app.engine.session().track(other).unwrap().frozen, "{}", app.ui.status);
+        assert_eq!(app.engine.undo_history().len(), 2, "{:?}", app.engine.undo_history());
+    }
+
+    /// A note tried in the MIDI Editor just before ends when it is let go.
+    #[test]
+    fn a_note_can_end_while_a_command_works() {
+        let mut app = app_with_a_clip();
+        let keys = app.engine.session_mut().add_track(TrackKind::Instrument, ChannelFormat::Stereo, Some("Keys"));
+        let note = |on: bool| json!({"track": keys.0, "note": 60, "on": on});
+        start(&mut app);
+        assert!(app.run("midi.audition", note(false)).is_ok(), "{}", app.ui.status);
+        assert!(app.work.busy());
+        app.work.stop();
+    }
+
+    /// Record waits for the next frame: a command after it in the same one doesn't go on beside the take.
+    #[test]
+    fn no_command_goes_to_the_background_once_record_was_asked_for() {
+        let mut app = app_with_a_clip();
+        app.engine.transport_requests.push(TransportRequest::Record);
+        assert_ne!(run(&mut app, "audiosuite.process", shift()), Ok(Value::Null));
+        assert!(!app.work.busy());
     }
 
     /// A bounce writing its file holds back every command. The result waits for that instead of being lost,
