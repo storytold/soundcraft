@@ -100,9 +100,10 @@ fn processed_insert_age_is_uncapped_while_pdc_stays_capped_and_overflow_falls_ba
         monitor_only: false,
         recording: false,
         armed_input: ArmedInput::Clips,
+        record_taps: None,
     };
     let blk = Block { pos: 0, start: Some(0), frames: 16, soloed_out: false };
-    process_strip(&source, source.track(audio).unwrap(), &mut strip, &busses, &live, blk);
+    process_strip(&source, source.track(audio).unwrap(), &mut strip, &busses, None, &live, blk);
     let declared_sum = 2 * MAX_LATENCY as u64 + 14;
     assert_eq!(strip.latency, MAX_LATENCY, "the existing PDC cap remains unchanged");
     assert_eq!(strip.send_pre_age, SignalAge::Known(declared_sum));
@@ -121,7 +122,7 @@ fn processed_insert_age_is_uncapped_while_pdc_stays_capped_and_overflow_falls_ba
     let mut aux_strip = Strip::new();
     aux_strip.buf = vec![vec![0.0; 16]];
     aux_strip.plugins = vec![Some(slot(1))];
-    process_strip(&source, source.track(aux).unwrap(), &mut aux_strip, &busses, &live, blk);
+    process_strip(&source, source.track(aux).unwrap(), &mut aux_strip, &busses, None, &live, blk);
     assert_eq!(aux_strip.latency, 1);
     assert_eq!(aux_strip.send_pre_age, SignalAge::Mixed);
     assert_eq!(aux_strip.send_post_age, SignalAge::Mixed);

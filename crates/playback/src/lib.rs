@@ -184,6 +184,9 @@ enum Cmd {
     /// Where the callback counts the Play, Stop and Locate commands it has taken ([`asked`]).
     Taken(Arc<AtomicU64>),
     Input(Arc<record::InputRing>),
+    /// Armed takes' instrument-input taps (`Route::Instrument` records): the mix pushes
+    /// those tracks' monitored input into each so the take writer can drain it.
+    TakeTaps(Arc<soundcraft_mix::TakeTaps>),
     Midi(Arc<midi::MidiFeed>),
     /// Recording on or off. Switching it off carries the number of the pass that ends
     /// (`MidiFeed::end_pass`; 0: nobody waits for it), which the callback acknowledges.
@@ -269,6 +272,8 @@ pub struct Player {
     clock: Option<(Arc<AtomicBool>, std::thread::JoinHandle<()>)>,
     /// That state once it has come back: the output is gone, nothing renders sessions any more.
     held: Mutex<Option<AudioState>>,
+    /// The take taps handed to the mix that it may still hold.
+    take_taps: Mutex<Vec<Arc<soundcraft_mix::TakeTaps>>>,
     pub device_name: String,
     /// The open device's id in [`devices::DeviceInfo::id`]: another device can have the same name
     /// (empty for the silent clock, and when the system gives none).
@@ -667,6 +672,7 @@ impl Player {
                     clock: None,
                     returned,
                     held: Mutex::new(None),
+                    take_taps: Mutex::new(Vec::new()),
                     device_name: name,
                     device_id: id,
                     device_rate: config.sample_rate,
@@ -761,6 +767,7 @@ impl Player {
             clock,
             returned,
             held: Mutex::new(None),
+            take_taps: Mutex::new(Vec::new()),
             device_name: "No audio device (silent)".into(),
             device_id: String::new(),
             device_rate: rate,
@@ -792,6 +799,7 @@ impl Player {
             clock: None,
             returned: channel().1,
             held: Mutex::new(None),
+            take_taps: Mutex::new(Vec::new()),
             device_name: "No audio device".into(),
             device_id: String::new(),
             device_rate: session.sample_rate.hz(),
@@ -1010,6 +1018,16 @@ impl Player {
         let _ = self.tx.send(Cmd::Recording(on, 0));
     }
 
+    /// Hand an armed recorder's instrument-input taps to the mix (`Recorder::take_taps`).
+    /// The player keeps them until the mix has let go of them, so the audio thread never frees them.
+    pub fn set_take_taps(&self, taps: Arc<soundcraft_mix::TakeTaps>) {
+        let mut held = self.take_taps.lock().unwrap_or_else(PoisonError::into_inner);
+        held.retain(|t| Arc::strong_count(t) > 1);
+        held.push(Arc::clone(&taps));
+        drop(held);
+        let _ = self.tx.send(Cmd::TakeTaps(taps));
+    }
+
     /// Switch recording off at the end of record pass `pass` ([`midi::MidiFeed::end_pass`]). The
     /// audio thread answers on the feed once the MIDI played up to here is written down
     /// ([`midi::MidiFeed::captured`]).
@@ -1138,6 +1156,12 @@ impl Player {
     pub fn take_meters(&self, out: &mut MeterSnapshot) -> bool {
         let mut source = self.shared.meters.lock().unwrap_or_else(PoisonError::into_inner);
         take_meter_snapshot(&mut source, out)
+    }
+
+    /// Each instrument track's output buses (multi-out names the plugin reports), for the
+    /// input picker's `Route::Instrument` rows. Empty until a multi-out instrument loads.
+    pub fn instrument_outs(&self) -> Vec<(TrackId, Vec<soundcraft_dsp::OutputBus>)> {
+        self.side().instrument_outs().to_vec()
     }
 
     /// Live parameter text and values for the engine. The handle shares this player's UI-thread

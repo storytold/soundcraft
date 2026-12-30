@@ -717,8 +717,12 @@ impl IEditControllerTrait for GainController {
 
 // ---- synth ---------------------------------------------------------------------------------
 
+/// A synth with two stereo outputs. The second plays a steady 0.25 while it is on, and as the API has it, it can only be
+/// switched while the plugin is inactive.
 struct Synth {
     level: AtomicU32,
+    active: AtomicBool,
+    second_out: AtomicBool,
     _live: Live,
 }
 
@@ -759,7 +763,7 @@ impl IComponentTrait for Synth {
     unsafe fn getBusCount(&self, media: MediaType, dir: BusDirection) -> i32 {
         let out = dir == BusDirections_::kOutput as BusDirection;
         if media == MediaTypes_::kAudio as MediaType && out {
-            1
+            2
         } else if media == MediaTypes_::kEvent as MediaType && !out {
             1
         } else {
@@ -767,12 +771,12 @@ impl IComponentTrait for Synth {
         }
     }
     unsafe fn getBusInfo(&self, media: MediaType, dir: BusDirection, index: i32, bus: *mut BusInfo) -> tresult {
+        if media == MediaTypes_::kAudio as MediaType && dir == BusDirections_::kOutput as BusDirection && (0..2).contains(&index) {
+            audio_bus(bus, dir, if index == 0 { "Out" } else { "Out 2" });
+            return kResultOk;
+        }
         if index != 0 {
             return kInvalidArgument;
-        }
-        if media == MediaTypes_::kAudio as MediaType && dir == BusDirections_::kOutput as BusDirection {
-            audio_bus(bus, dir, "Out");
-            return kResultOk;
         }
         if media == MediaTypes_::kEvent as MediaType && dir == BusDirections_::kInput as BusDirection {
             let b = unsafe { &mut *bus };
@@ -789,10 +793,17 @@ impl IComponentTrait for Synth {
     unsafe fn getRoutingInfo(&self, _i: *mut RoutingInfo, _o: *mut RoutingInfo) -> tresult {
         kNotImplemented
     }
-    unsafe fn activateBus(&self, _m: MediaType, _d: BusDirection, _i: i32, _s: TBool) -> tresult {
+    unsafe fn activateBus(&self, media: MediaType, _d: BusDirection, index: i32, state: TBool) -> tresult {
+        if self.active.load(Ordering::Relaxed) {
+            return kResultFalse;
+        }
+        if media == MediaTypes_::kAudio as MediaType && index == 1 {
+            self.second_out.store(state != 0, Ordering::Relaxed);
+        }
         kResultOk
     }
-    unsafe fn setActive(&self, _state: TBool) -> tresult {
+    unsafe fn setActive(&self, state: TBool) -> tresult {
+        self.active.store(state != 0, Ordering::Relaxed);
         kResultOk
     }
     unsafe fn setState(&self, _state: *mut IBStream) -> tresult {
@@ -805,10 +816,10 @@ impl IComponentTrait for Synth {
 
 impl IAudioProcessorTrait for Synth {
     unsafe fn setBusArrangements(&self, _i: *mut SpeakerArrangement, n_in: i32, outputs: *mut SpeakerArrangement, n_out: i32) -> tresult {
-        if n_in == 0 && n_out == 1 && unsafe { *outputs } == SpeakerArr::kStereo { kResultTrue } else { kResultFalse }
+        if n_in == 0 && n_out == 2 && unsafe { *outputs == SpeakerArr::kStereo && *outputs.add(1) == SpeakerArr::kStereo } { kResultTrue } else { kResultFalse }
     }
     unsafe fn getBusArrangement(&self, dir: BusDirection, index: i32, arr: *mut SpeakerArrangement) -> tresult {
-        if dir != BusDirections_::kOutput as BusDirection || index != 0 {
+        if dir != BusDirections_::kOutput as BusDirection || !(0..2).contains(&index) {
             return kInvalidArgument;
         }
         unsafe { *arr = SpeakerArr::kStereo };
@@ -828,7 +839,7 @@ impl IAudioProcessorTrait for Synth {
     }
     unsafe fn process(&self, data: *mut ProcessData) -> tresult {
         let d = unsafe { &*data };
-        if d.numOutputs != 1 {
+        if d.numOutputs != 2 {
             return kResultOk;
         }
         let frames = d.numSamples.max(0) as usize;
@@ -856,6 +867,10 @@ impl IAudioProcessorTrait for Synth {
                     }
                 }
             }
+        }
+        let second = if self.second_out.load(Ordering::Relaxed) { 0.25 } else { 0.0 };
+        for ch in unsafe { channels(&*d.outputs.add(1), frames) } {
+            ch.fill(second);
         }
         let outs = unsafe { channels(&*d.outputs, frames) };
         let mut level = f32::from_bits(self.level.load(Ordering::Relaxed));
@@ -1230,7 +1245,7 @@ impl IPluginFactoryTrait for Factory {
             })
             .to_com_ptr::<FUnknown>()
         } else if cid == SYNTH_CID {
-            ComWrapper::new(Synth { level: AtomicU32::new(0), _live: Live::new(&OBJECTS) }).to_com_ptr::<FUnknown>()
+            ComWrapper::new(Synth { level: AtomicU32::new(0), active: AtomicBool::new(false), second_out: AtomicBool::new(false), _live: Live::new(&OBJECTS) }).to_com_ptr::<FUnknown>()
         } else if cid == ECHO_CID || cid == MONO_IN_CID || cid == ANY_LAYOUT_CID {
             let mono_in = (cid == MONO_IN_CID).then(|| AtomicU64::new(SpeakerArr::kMono));
             ComWrapper::new(Echo { held: [AtomicU32::new(0), AtomicU32::new(0)], mono_in, any_layout: cid == ANY_LAYOUT_CID, _live: Live::new(&OBJECTS) }).to_com_ptr::<FUnknown>()

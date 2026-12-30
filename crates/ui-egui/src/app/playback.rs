@@ -244,19 +244,26 @@ impl SoundApp {
     fn begin_recording(&mut self, takes: Vec<soundcraft_engine::io::Take>, asked: Option<Range>) {
         self.lost_shown = 0;
         self.begin_midi_take();
+        let already_playing = self.is_playing();
+        if already_playing {
+            // Punch in on the fly at the current playhead: known before the pass begins, so a
+            // take of an instrument starts there too, whichever block the pass begins with.
+            self.record_start = self.position();
+            if let Some(r) = &self.recorder {
+                r.take_taps().values().for_each(|tap| tap.start_at(self.record_start));
+            }
+        }
         if let Some(p) = &self.player {
             p.set_recording(true);
         }
-        let already_playing = self.is_playing();
         self.engine.transport.recording = true;
         self.record_selection = Some(self.engine.session().edit.selection);
         // A selection kept from an earlier pass that was punched out on the fly is not this one's.
         self.selection_cued = false;
         self.record_heard_lag = 0;
         if already_playing {
-            // Punch in on the fly at the current playhead. The player hears it one output
-            // latency later: MIDI played from the press on is heard from that much before it.
-            self.record_start = self.position();
+            // The player hears the punch-in one output latency later: MIDI played from the press
+            // on is heard from that much before it.
             let rate = self.engine.session().sample_rate.hz();
             self.record_heard_lag = self.player.as_ref().map_or(0, |p| p.heard_lag(rate));
             self.punch = None;
@@ -356,7 +363,7 @@ impl SoundApp {
         }
         let takes = plan
             .iter()
-            .map(|(track, inputs, path)| soundcraft_engine::io::Take { track: *track, path: path.clone(), channels: inputs.len() })
+            .map(|(track, inputs, path)| soundcraft_engine::io::Take { track: *track, path: path.clone(), channels: inputs.channels() })
             .collect();
         // Each take file holds no more than the session can read back; a longer take goes on in the next.
         let files = soundcraft_playback::record::TakeFiles {
@@ -365,7 +372,12 @@ impl SoundApp {
             part: soundcraft_engine::io::take_part,
             header: soundcraft_engine::io::take_header,
         };
-        r.arm(plan, files)?;
+        r.arm(plan, files, self.engine.session().sample_rate.hz())?;
+        // An instrument-input take taps its track's monitored input in the mix, not a
+        // hardware channel: hand the armed taps to the player (an empty map clears them).
+        if let Some(p) = &self.player {
+            p.set_take_taps(r.take_taps());
+        }
         Ok(takes)
     }
 

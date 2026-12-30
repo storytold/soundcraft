@@ -162,8 +162,8 @@ fn bounded_aux_depths(s: &Session) -> Vec<usize> {
     depths
 }
 
-/// The tracks whose sound reaches `to` (the main mix or a bus) over `range` by their output or a send,
-/// straight or through auxes and folders. `muted` tells which tracks are silent after their fader. A
+/// The tracks whose sound reaches `to` (the main mix or a bus) over `range` by their output, a send or
+/// an instrument's extra output, straight or through auxes and folders. `muted` tells which tracks are silent after their fader. A
 /// fader or send that automation mutes or turns down only for a part of the range counts as heard.
 pub(crate) fn tracks_heard_in(s: &Session, to: Route, range: Range, muted: impl Fn(&Track) -> bool) -> HashSet<TrackId> {
     let mut heard: HashSet<TrackId> = HashSet::new();
@@ -188,8 +188,13 @@ pub(crate) fn tracks_heard_in(s: &Session, to: Route, range: Range, muted: impl 
             if (!muted && routes.contains(&t.mixer.output)) || t.mixer.sends.iter().enumerate().filter_map(|(i, x)| Some((i, x.as_ref()?))).any(sent)
             {
                 heard.insert(t.id);
-                if reads_bus(t) && matches!(t.mixer.input, Route::Bus(_)) {
-                    routes.push(t.mixer.input.clone());
+                match &t.mixer.input {
+                    Route::Bus(_) if reads_bus(t) => routes.push(t.mixer.input.clone()),
+                    // The extra output leaves the instrument before its track's fader and mute.
+                    Route::Instrument { track, .. } if hears_instrument(t) && s.track(*track).is_some_and(|i| !i.inactive) => {
+                        heard.insert(*track);
+                    }
+                    _ => {}
                 }
             }
         }
@@ -197,6 +202,12 @@ pub(crate) fn tracks_heard_in(s: &Session, to: Route, range: Range, muted: impl 
             return heard;
         }
     }
+}
+
+/// Whether `t` plays the instrument output on its input: an aux or folder always, an audio track while
+/// it monitors its input.
+fn hears_instrument(t: &Track) -> bool {
+    reads_bus(t) || (t.kind == TrackKind::Audio && t.mixer.input_monitor)
 }
 
 /// Whether send `slot` of `t` plays anywhere in `range`: it goes to a bus, and neither its mute nor its level keeps it
@@ -225,15 +236,20 @@ fn fader_opens(s: &Session, t: &Track, range: Range) -> bool {
     ever_opens(&[volume_level(t), trim_level(t), active_vca(s, t).map_or(Level::Fixed(0.0), volume_level)], range)
 }
 
-/// Implicit solo: an aux is not muted when a soloed track feeds its input bus.
-/// The bus is looked at first: finding the VCA of a track goes through the whole session.
+/// Implicit solo: an aux is not muted when a soloed track feeds its input, a bus or an output of
+/// the soloed instrument itself. The input is looked at first: finding the VCA of a track goes through the whole session.
 pub(crate) fn receives_solo(s: &Session, t: &Track) -> bool {
-    matches!(t.mixer.input, Route::Bus(_)) && s.tracks.iter().any(|o| feeds(o, t) && solo_source(s, o))
+    matches!(t.mixer.input, Route::Bus(_) | Route::Instrument { .. }) && s.tracks.iter().any(|o| feeds(o, t) && solo_source(s, o))
 }
 
-/// `from` plays into `to`'s input bus, by its output or a send.
+/// `from` plays into `to`'s input: into its bus, by its output or a send, or from an output of the
+/// instrument on `from`.
 fn feeds(from: &Track, to: &Track) -> bool {
-    let Route::Bus(b) = &to.mixer.input else { return false };
+    let b = match &to.mixer.input {
+        Route::Bus(b) => b,
+        Route::Instrument { track, .. } => return from.id == *track,
+        _ => return false,
+    };
     from.mixer.output == Route::Bus(*b) || from.mixer.sends.iter().flatten().any(|sn| sn.target == Route::Bus(*b))
 }
 

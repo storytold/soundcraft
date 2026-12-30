@@ -6518,6 +6518,180 @@ fn side_surrounds_weigh_more_in_loudness_and_rear_and_height_speakers_do_not() {
     assert_eq!(loudness_weight(Speaker::Ls), 1.41, "5.1's surrounds sit at 110 degrees");
 }
 
+struct MultiOut {
+    inner: Box<dyn Plugin>,
+    buses: Vec<soundcraft_dsp::OutputBus>,
+    outs: Vec<Vec<Vec<f32>>>,
+    active: Vec<bool>,
+}
+impl Plugin for MultiOut {
+    fn info(&self) -> &'static soundcraft_dsp::PluginInfo {
+        self.inner.info()
+    }
+    fn prepare(&mut self, sr: f32, mb: usize, ch: usize) {
+        self.inner.prepare(sr, mb, ch);
+        self.outs = self.buses.iter().map(|b| vec![vec![0.0; mb]; b.channels]).collect();
+        self.active = vec![false; self.buses.len()];
+        self.active[0] = true;
+    }
+    fn reset(&mut self) {
+        self.inner.reset();
+    }
+    fn set_param(&mut self, id: &str, v: f32) -> bool {
+        self.inner.set_param(id, v)
+    }
+    fn param(&self, id: &str) -> Option<f32> {
+        self.inner.param(id)
+    }
+    fn process(&mut self, io: &mut [Vec<f32>], frames: usize) {
+        for c in io.iter_mut() {
+            c.iter_mut().take(frames).for_each(|x| *x = 0.25);
+        }
+        for (b, outs) in self.outs.iter_mut().enumerate() {
+            let v = if self.active.get(b).copied().unwrap_or(false) { 0.5 } else { 0.0 };
+            for c in outs.iter_mut() {
+                c.iter_mut().take(frames).for_each(|x| *x = v);
+            }
+        }
+    }
+    fn output_buses(&self) -> &[soundcraft_dsp::OutputBus] {
+        &self.buses
+    }
+    fn set_output_bus_active(&mut self, bus: usize, on: bool) {
+        if let Some(a) = self.active.get_mut(bus) {
+            *a = on;
+        }
+    }
+    fn tap_output(&self, bus: usize, dst: &mut [Vec<f32>], frames: usize) {
+        for (c, src) in self.outs.get(bus).into_iter().flatten().enumerate() {
+            if let Some(d) = dst.get_mut(c) {
+                for (d, s) in d.iter_mut().zip(src.iter()).take(frames) {
+                    *d = *s;
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn an_aux_reads_an_instruments_routed_auxiliary_output() {
+    // #1549: a multi-out instrument's routed bus reaches the aux track that picked it as
+    // its input — the incumbent's plugin-output routing for drum samplers etc.
+    let mut s = Session::default();
+    let inst = s.add_track(TrackKind::Instrument, ChannelFormat::Stereo, None);
+    s.track_mut(inst).unwrap().instrument = Some(Insert::new("clap:test.multiout"));
+    let aux = s.add_track(TrackKind::Aux, ChannelFormat::Stereo, None);
+    s.track_mut(aux).unwrap().mixer.input = Route::Instrument { track: inst, bus: 1 };
+    // Adopted instances arrive prepared by their host (the mix engine does not call
+    // `prepare` on adoption), so prepare the fake here like the real hosts do.
+    let mut plugin = MultiOut {
+        inner: soundcraft_dsp::create("gain").unwrap(),
+        buses: vec![soundcraft_dsp::OutputBus { name: "Main".into(), channels: 2 }, soundcraft_dsp::OutputBus { name: "Kick".into(), channels: 2 }],
+        outs: Vec::new(),
+        active: Vec::new(),
+    };
+    plugin.prepare(48_000.0, 512, 2);
+    let mut eng = MixEngine::new(48_000.0, 512);
+    eng.set_external_instances(true);
+    eng.adopt(vec![PreparedInstance { track: inst, slot: INSTRUMENT_SLOT, id: "clap:test.multiout".into(), ch: 2, plugin: Box::new(plugin) }]);
+    // From the first block on: a bounce starts there.
+    for pos in [0, 512] {
+        let main_plus_aux = render_block(&mut eng, &s, pos);
+        assert!((main_plus_aux - 0.75).abs() < 1e-6, "main (0.25) + tapped bus (0.5) at {pos}: got {main_plus_aux}");
+    }
+    // Preparing the plugins again for a bounce switches the output off: it comes back on in time.
+    eng.reset_and_reprepare();
+    let main_plus_aux = render_block(&mut eng, &s, 0);
+    assert!((main_plus_aux - 0.75).abs() < 1e-6, "after preparing again: got {main_plus_aux}");
+}
+
+#[test]
+fn an_unrouted_auxiliary_output_renders_nothing_on_the_aux() {
+    // The route name must match the bus index: an aux pointing at bus 2 hears only what
+    // bus 2 renders (silence until routed), not the instrument's other outs.
+    let mut s = Session::default();
+    let inst = s.add_track(TrackKind::Instrument, ChannelFormat::Stereo, None);
+    s.track_mut(inst).unwrap().instrument = Some(Insert::new("clap:test.multiout"));
+    let aux = s.add_track(TrackKind::Aux, ChannelFormat::Stereo, None);
+    s.track_mut(aux).unwrap().mixer.input = Route::Instrument { track: inst, bus: 7 };
+    let mut eng = MixEngine::new(48_000.0, 512);
+    eng.set_external_instances(true);
+    eng.adopt(vec![PreparedInstance {
+        track: inst,
+        slot: INSTRUMENT_SLOT,
+        id: "clap:test.multiout".into(),
+        ch: 2,
+        plugin: {
+            let mut p = MultiOut {
+                inner: soundcraft_dsp::create("gain").unwrap(),
+                buses: vec![
+                    soundcraft_dsp::OutputBus { name: "Main".into(), channels: 2 },
+                    soundcraft_dsp::OutputBus { name: "Kick".into(), channels: 2 },
+                ],
+                outs: Vec::new(),
+                active: Vec::new(),
+            };
+            p.prepare(48_000.0, 512, 2);
+            Box::new(p)
+        },
+    }]);
+    assert_eq!(render_block(&mut eng, &s, 0), 0.25, "only the instrument's main out should sound");
+    assert_eq!(render_block(&mut eng, &s, 512), 0.25, "bus 7 does not exist: the aux stays silent");
+}
+
+#[test]
+fn an_audio_track_monitors_and_records_an_instruments_output() {
+    // #1549: an audio track may also take `inst:<track>:<bus>` as its input — input
+    // monitoring hears that bus, and while recording the take captures the monitored
+    // strip through the engine's `record_taps` (the writer drains it).
+    let mut s = Session::default();
+    s.edit.set_flag(MONITOR_ARMED_INPUT, true);
+    let inst = s.add_track(TrackKind::Instrument, ChannelFormat::Stereo, None);
+    s.track_mut(inst).unwrap().instrument = Some(Insert::new("clap:test.multiout"));
+    let aud = s.add_track(TrackKind::Audio, ChannelFormat::Stereo, None);
+    s.track_mut(aud).unwrap().mixer.input = Route::Instrument { track: inst, bus: 1 };
+    s.track_mut(aud).unwrap().mixer.record_arm = true;
+    let mut eng = MixEngine::new(48_000.0, 512);
+    eng.set_external_instances(true);
+    eng.adopt(vec![PreparedInstance {
+        track: inst,
+        slot: INSTRUMENT_SLOT,
+        id: "clap:test.multiout".into(),
+        ch: 2,
+        plugin: {
+            let mut p = MultiOut {
+                inner: soundcraft_dsp::create("gain").unwrap(),
+                buses: vec![
+                    soundcraft_dsp::OutputBus { name: "Main".into(), channels: 2 },
+                    soundcraft_dsp::OutputBus { name: "Kick".into(), channels: 2 },
+                ],
+                outs: Vec::new(),
+                active: Vec::new(),
+            };
+            p.prepare(48_000.0, 512, 2);
+            Box::new(p)
+        },
+    }]);
+    // Recording: the armed track's strip feeds its take tap.
+    eng.recording = true;
+    let tap = TakeTap::new(2, 48_000);
+    eng.record_taps = Some(std::sync::Arc::new(TakeTaps::from([(aud, std::sync::Arc::clone(&tap))])));
+    let _ = render_block(&mut eng, &s, 0);
+    let heard = render_block(&mut eng, &s, 512);
+    assert!((heard - 0.75).abs() < 1e-6, "main (0.25) + monitored bus (0.5): got {heard}");
+    let mut drained = Vec::new();
+    tap.pop_all(&mut drained);
+    assert_eq!(drained.len(), 2 * 512 * 2, "two interleaved stereo blocks were captured");
+    assert!(drained.iter().all(|&x| (x - 0.5).abs() < 1e-6), "the tapped bus audio, not the main out");
+    // With the transport not recording an armed-but-not-monitored track plays its clips
+    // and nothing reaches the tap.
+    eng.recording = false;
+    let _ = render_block(&mut eng, &s, 1024);
+    drained.clear();
+    tap.pop_all(&mut drained);
+    assert!(drained.is_empty(), "no take while stopped");
+}
+
 /// A hosted plugin that takes a knob change only on the thread that made it, as plugins do that
 /// pass one they get on another thread on to a message loop. Its level is the knob, and as an
 /// instrument also the last controller. Its latency shows once it ran, so a bounce starts it over.

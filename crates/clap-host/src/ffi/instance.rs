@@ -309,6 +309,17 @@ impl Instance {
         unsafe { audio_ports(self.plugin, self.ports, is_input) }
     }
 
+    /// The plugin's name for audio output port `index` ("Out 2", "Kick"…), when it gives one.
+    pub fn output_name(&self, index: usize) -> Option<String> {
+        // SAFETY: null or the plugin's static vtable.
+        let get = unsafe { self.ports.as_ref() }?.get?;
+        // SAFETY: plain data; all-zero (null port_type pointer) is valid.
+        let mut info: clap_audio_port_info = unsafe { std::mem::zeroed() };
+        // SAFETY: vtable call with its instance; it refuses an index it doesn't have; `info` is writable.
+        let ok = unsafe { get(self.plugin, u32::try_from(index).ok()?, false, &mut info) };
+        ok.then(|| read_name(&info.name)).filter(|n| !n.is_empty())
+    }
+
     /// Whether the main ports are mono in and stereo out.
     pub fn mono_to_stereo(&self) -> bool {
         let main = |is_input| {

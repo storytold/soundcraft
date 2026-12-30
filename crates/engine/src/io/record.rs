@@ -17,7 +17,8 @@ pub struct Recording {
     pub pass: Option<Samples>,
     /// Selected punch or loop range, stored as `punch` in autosave plans.
     pub punch: Option<Range>,
-    /// The input's sample rate, which the take files are written at.
+    /// The input's sample rate, which the take files are written at. Those of an instrument's
+    /// output are written at the session's.
     pub rate: u32,
     pub takes: Vec<Take>,
 }
@@ -256,7 +257,7 @@ fn cover_unfinished(plan: &Recording, takes: &[(TrackId, PathBuf)]) -> Vec<Unrea
         let (file, managed) = take_file(path);
         let covered = probe_file(&file)
             .map_err(|err| err.to_string())
-            .and_then(|info| crate::autosave::cover_take(path, &file, info.frames, take.channels, plan.rate).map_err(|err| err.to_string()));
+            .and_then(|info| crate::autosave::cover_take(path, &file, info.frames, take.channels, info.sample_rate).map_err(|err| err.to_string()));
         if let Err(err) = covered {
             let error = format!("{}: the end of this take may be missing from the session, so its file is kept: {err}", file.display());
             not_covered.push(Unread { track: *track, managed, path: file, error });
@@ -659,7 +660,7 @@ pub fn live_span(start: Samples, pass: Option<Samples>, punch: Option<Range>, le
 
 #[cfg(test)]
 mod record_tests {
-    use super::super::{plan_takes, track_beyond_input};
+    use super::super::{TakePlan, plan_takes, track_beyond_input};
     use super::*;
     use serde_json::json;
 
@@ -685,7 +686,7 @@ mod record_tests {
         let mut e = Engine::default();
         assert_eq!(track_beyond_input(&e, 1), None, "no track is armed");
         let vox = armed(&mut e, "Vox", "mono", "In 3");
-        assert_eq!(plan_takes(&e, &std::env::temp_dir(), 1).unwrap()[0].1, vec![0], "wrapped onto the one channel");
+        assert_eq!(plan_takes(&e, &std::env::temp_dir(), 1).unwrap()[0].1, TakePlan::Input(vec![0]), "wrapped onto the one channel");
         assert_eq!(track_beyond_input(&e, 1), Some(("Vox".to_string(), 3)));
         assert_eq!(track_beyond_input(&e, 2), Some(("Vox".to_string(), 3)));
         assert_eq!(track_beyond_input(&e, 3), None, "exactly the channels it needs");
@@ -711,8 +712,14 @@ mod record_tests {
         let gtr = armed(&mut e, "Gtr", "stereo", "In 3-4");
         write_take(&dir.join("Audio Files/Vox_01.wav"), 10);
         let plan = plan_takes(&e, &dir, 4).unwrap();
-        assert_eq!(plan, vec![(vox, vec![1], dir.join("Audio Files/Vox_02.wav")), (gtr, vec![2, 3], dir.join("Audio Files/Gtr_01.wav"))]);
-        assert_eq!(plan_takes(&e, &dir, 2).unwrap()[1].1, vec![0, 1]);
+        assert_eq!(
+            plan,
+            vec![
+                (vox, TakePlan::Input(vec![1]), dir.join("Audio Files/Vox_02.wav")),
+                (gtr, TakePlan::Input(vec![2, 3]), dir.join("Audio Files/Gtr_01.wav"))
+            ]
+        );
+        assert_eq!(plan_takes(&e, &dir, 2).unwrap()[1].1, TakePlan::Input(vec![0, 1]));
 
         let session = dir.join("Song.scraft").to_string_lossy().into_owned();
         e.execute("session.save_as", &json!({"path": session})).unwrap();
@@ -725,6 +732,23 @@ mod record_tests {
         assert_eq!((src.name.as_str(), src.path.as_str(), src.unsaved, src.frames), ("Vox_02", "Audio Files/Vox_02.wav", false, 4_800));
         e.execute("edit.undo", &json!({})).unwrap();
         assert!(e.session().find_clip(clips[0]).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_instrument_input_take_records_the_strip_not_a_device_channel() {
+        // #1549: an armed audio track whose input is a multi-out instrument's output records
+        // that tapped strip, not an input-device channel.
+        let dir = std::env::temp_dir().join(format!("soundcraft-inst-take-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut e = Engine::default();
+        let inst = e.execute("track.new", &json!({"kind": "instrument", "name": "Kit"})).unwrap()["tracks"][0].as_u64().unwrap();
+        let kit = e.execute("track.new", &json!({"name": "KitPrint", "format": "stereo"})).unwrap()["tracks"][0].as_u64().unwrap();
+        e.execute("track.input", &json!({"tracks": [kit], "input": format!("inst:{inst}:1")})).unwrap();
+        e.execute("mix.record_arm", &json!({"tracks": [kit], "value": true})).unwrap();
+        let plan = plan_takes(&e, &dir, 4).unwrap();
+        assert_eq!(plan, vec![(TrackId(kit), TakePlan::Instrument(2), dir.join("Audio Files/KitPrint_01.wav"))]);
+        assert_eq!(track_beyond_input(&e, 1), None, "a stereo take needs no stereo input");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

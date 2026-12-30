@@ -99,6 +99,7 @@ mod tests {
                 returned: channel().1,
                 clock: None,
                 held: Mutex::new(None),
+                take_taps: Mutex::default(),
                 device_name: String::new(),
                 device_id: String::new(),
                 device_rate: 48_000,

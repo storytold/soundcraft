@@ -740,7 +740,7 @@ fn unfinished_takes(
                 known_run.push(path.clone());
             } else {
                 let folders = if in_media { &media } else { &folders };
-                match repair_take(&path, &file, folders, t.channels, plan.rate, true) {
+                match repair_take(&path, &file, folders, t.channels, [plan.rate, s.sample_rate.hz()], true) {
                     Ok(frames) if frames > 0 => {
                         for done in known_run.drain(..) {
                             takes.push((t.track, done.clone()));
@@ -928,11 +928,12 @@ fn take_folders(left: &Leftover) -> Vec<PathBuf> {
 /// Make the header of the take recorded at `path`, which is at `file` now, cover all the audio in
 /// it, and cut the file to whole frames, dropping a partial last frame; returns its frames. The
 /// recorder rewrites the header only every second, so a crash leaves up to a second uncovered.
-/// Only a regular file in one of `folders` that starts with the header the recorder writes, and
+/// Only a regular file in one of `folders` that starts with the header the recorder writes, at one
+/// of `rates` (the input's, or the session's for an instrument's output), and
 /// that may be written where automation folders are in force, is touched. The header is put back
 /// as it was should writing the new one fail. `sync`: whether to wait until the file is on disk;
 /// Stop doesn't, as that waits for all the audio the system still holds for the file.
-fn repair_take(path: &Path, file: &Path, folders: &[PathBuf], channels: usize, rate: u32, sync: bool) -> std::io::Result<u64> {
+fn repair_take(path: &Path, file: &Path, folders: &[PathBuf], channels: usize, rates: [u32; 2], sync: bool) -> std::io::Result<u64> {
     let refuse = |why: &str| std::io::Error::new(std::io::ErrorKind::InvalidData, why.to_string());
     if !std::fs::symlink_metadata(file)?.file_type().is_file() {
         return Err(refuse("not a regular file"));
@@ -945,22 +946,24 @@ fn repair_take(path: &Path, file: &Path, folders: &[PathBuf], channels: usize, r
     crate::file_access::check_write(file).map_err(|why| std::io::Error::new(std::io::ErrorKind::PermissionDenied, why))?;
     // A WAV header holds no more channels than this: the plan is damaged.
     let channels = u16::try_from(channels).map_err(|_| refuse("not a take SoundCraft recorded"))?;
-    let header = |frames| take_header(path, rate, channels, frames);
+    let header = |rate, frames| take_header(path, rate, channels, frames);
     let block = u64::from(channels.max(1)) * 4;
-    let expected = header(0)?;
+    let expected = header(rates[0], 0)?;
     let mut f = std::fs::OpenOptions::new().read(true).write(true).open(file)?;
     let mut head = vec![0u8; expected.len()];
     // A file cut short before its header was whole is no take; a read that failed (its drive went
     // away) says nothing about the file, so it stays a failure a later recovery may get past.
-    match std::io::Read::read_exact(&mut f, &mut head) {
-        Ok(()) if is_take_header(&head, block, header) => {}
-        Ok(()) => return Err(refuse("not a take SoundCraft recorded")),
+    let rate = match std::io::Read::read_exact(&mut f, &mut head) {
+        Ok(()) => rates
+            .into_iter()
+            .find(|&rate| is_take_header(&head, block, |frames| header(rate, frames)))
+            .ok_or_else(|| refuse("not a take SoundCraft recorded"))?,
         Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Err(refuse("not a take SoundCraft recorded")),
         Err(e) => return Err(e),
-    }
+    };
     let audio = f.metadata()?.len().saturating_sub(expected.len() as u64);
     let frames = audio / block;
-    rewrite_header(&mut f, &head, &header(frames)?)?;
+    rewrite_header(&mut f, &head, &header(rate, frames)?)?;
     // Without the start of a frame it ends in.
     f.set_len(expected.len() as u64 + frames * block)?;
     if sync {
@@ -994,7 +997,7 @@ pub(crate) fn cover_take(path: &Path, file: &Path, frames: u64, channels: usize,
         return Ok(());
     }
     let folder: Vec<PathBuf> = file.parent().and_then(|d| std::fs::canonicalize(d).ok()).into_iter().collect();
-    repair_take(path, file, &folder, channels, rate, false).map(drop)
+    repair_take(path, file, &folder, channels, [rate; 2], false).map(drop)
 }
 
 /// `head` is a header the recorder writes for a take whose frames are `block` bytes (`header`
@@ -1979,6 +1982,31 @@ mod tests {
         let mut r = Engine::default();
         recover(&mut r, &leftovers(&root)[0]).unwrap();
         assert_eq!(r.session().track(track).unwrap().clips().len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The input runs at its own rate; a take of an instrument's output is written at the session's.
+    #[test]
+    fn a_take_of_an_instrument_at_a_crash_is_placed_whatever_rate_the_input_runs_at() {
+        use crate::io::Take;
+        let dir = folder("autosave-instrument-take");
+        let root = dir.join("Autosave");
+        let mut e = Engine::default();
+        let track =
+            soundcraft_model::TrackId(e.execute("track.new", &json!({"name": "Kick", "format": "mono"})).unwrap()["tracks"][0].as_u64().unwrap());
+        let hz = e.session().sample_rate.hz();
+        let take = root.join(sanitize_name(&e.session().name)).join("Audio Files/Kick_01.wav");
+        std::fs::create_dir_all(take.parent().unwrap()).unwrap();
+        let audio: Vec<u8> = (0..480).flat_map(|i| (i as f32 / 1000.0).to_le_bytes()).collect();
+        std::fs::write(&take, [craft_audio::wav_float_header(hz, 1, 100).unwrap(), audio].concat()).unwrap();
+        let plan = Recording { start: 0, pass: None, punch: None, rate: hz * 2, takes: vec![Take { track, path: take, channels: 1 }] };
+        let w = Autosaver::new(root.clone());
+        w.write(e.session_arc(), None, Some(plan));
+        drop(w);
+        let mut r = Engine::default();
+        recover(&mut r, &leftovers(&root)[0]).unwrap();
+        let clips: Vec<_> = r.session().track(track).unwrap().clips().iter().map(|c| (c.start, c.length)).collect();
+        assert_eq!(clips, [(0, 480)]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

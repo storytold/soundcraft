@@ -468,8 +468,12 @@ impl AudioState {
                         m.fresh = true;
                     }
                 }
+                Cmd::TakeTaps(taps) => self.mix.record_taps = Some(taps),
                 Cmd::Recording(r, pass) => {
                     self.recording = r;
+                    if !r {
+                        self.mix.record_taps = None;
+                    }
                     // A new pass, or none: the last pass's punch range no longer applies.
                     self.punch = None;
                     // Rounds a pass that ends here owes the take (rendered, not heard yet), and
@@ -2095,6 +2099,11 @@ impl Side {
         self.may_retire = may_retire;
         self.maker = made;
         true
+    }
+
+    /// The outputs of each instrument in the session last sent that reports several.
+    pub(crate) fn instrument_outs(&self) -> &[(TrackId, Vec<soundcraft_dsp::OutputBus>)] {
+        self.maker.instrument_outs()
     }
 
     #[cfg(test)]

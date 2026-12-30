@@ -12,9 +12,10 @@
 use super::instances::{INSTRUMENT_SLOT, PreparedInstance, create_instance_for, is_third_party, made_outside};
 use super::routing::{processing_order, structure_fingerprint};
 use super::send_automation::SignalAge;
-use super::strip::{BusBuf, PluginSlot, SlotRoom, Strip, strip_channels};
+use super::strip::{BusBuf, PluginSlot, SlotRoom, Strip, TappedBus, output_channels, routed_outputs, strip_channels};
 use super::{MAX_CHANNELS, MixEngine, StripMeter, main_channels};
-use soundcraft_model::{Bus, BusId, Insert, Session, TrackId};
+use soundcraft_dsp::OutputBus;
+use soundcraft_model::{Bus, BusId, Insert, Session, Track, TrackId};
 use std::collections::HashMap;
 
 /// What [`MixEngine::ensure_synced`] tells one session structure from another by.
@@ -43,6 +44,10 @@ pub struct Parts {
     slots: Vec<(TrackId, usize, PluginSlot)>,
     /// Room for the slots of the plugins the host makes ([`PreparedInstance`]).
     rooms: Vec<(TrackId, usize, SlotRoom)>,
+    /// Buffers for all routed outputs of an instrument, for each track where they change. Once placed: the ones they
+    /// replaced.
+    taps: Vec<(TrackId, Vec<TappedBus>)>,
+    taps_placed: bool,
     larger: Option<Larger>,
     old_strips: Vec<Strip>,
     old_meters: Vec<StripMeter>,
@@ -116,6 +121,28 @@ impl Offered {
         self.take(|p| &mut p.strips, |(track, ..)| *track == t).map(|(_, strip, meter)| (strip, meter))
     }
 
+    /// Swaps in the buffers last offered for each instrument's routed outputs. An output that stays routed keeps its own.
+    pub(crate) fn place_taps(&mut self, strips: &mut HashMap<TrackId, Strip>) {
+        for at in (0..self.offers.len()).rev() {
+            let Some((offer, later)) = self.offers.get_mut(at..).and_then(|x| x.split_first_mut()) else { continue };
+            if std::mem::replace(&mut offer.taps_placed, true) {
+                break;
+            }
+            for (track, offered) in &mut offer.taps {
+                let Some(strip) = strips.get_mut(track) else { continue };
+                if later.iter().any(|p| p.taps.iter().any(|(t, _)| t == track)) {
+                    continue;
+                }
+                for tap in offered.iter_mut() {
+                    if let Some(own) = strip.tapped.iter_mut().find(|own| own.bus == tap.bus && own.buf.len() == tap.buf.len()) {
+                        std::mem::swap(own, tap);
+                    }
+                }
+                std::mem::swap(&mut strip.tapped, offered);
+            }
+        }
+    }
+
     pub(crate) fn bus(&mut self, id: BusId) -> Option<BusBuf> {
         self.take(|p| &mut p.busses, |(bus, _)| *bus == id).map(|(_, buf)| buf)
     }
@@ -183,10 +210,10 @@ impl MixEngine {
         }
     }
 
-    /// How many strips, plugins, buses and processing orders this engine made itself since it was made, because no offer
-    /// had them. In realtime use each is memory taken on the audio thread.
+    /// How many strips, plugins, instrument outputs, buses and processing orders this engine made itself since it was
+    /// made, because no offer had them. In realtime use each is memory taken on the audio thread.
     pub fn parts_made_here(&self) -> usize {
-        self.offered.made_here
+        self.strips.values().fold(self.offered.made_here, |n, strip| n.wrapping_add(strip.taps_made))
     }
 }
 
@@ -198,6 +225,10 @@ pub struct PartsMaker {
     tracks: HashMap<TrackId, usize>,
     slots: HashMap<(TrackId, usize), (String, usize)>,
     busses: HashMap<BusId, usize>,
+    /// The outputs of each instrument that reports several.
+    outputs: Vec<(TrackId, Vec<OutputBus>)>,
+    /// The routed ones the engine has buffers for, with their channels.
+    taps: HashMap<TrackId, Vec<(u8, usize)>>,
     room: Room,
 }
 
@@ -223,14 +254,21 @@ impl PartsMaker {
         self.tracks.get(&track).copied().unwrap_or_default()
     }
 
+    /// The outputs of each instrument that reports several, in the order of the tracks.
+    pub fn instrument_outs(&self) -> &[(TrackId, Vec<OutputBus>)] {
+        &self.outputs
+    }
+
     /// How many plugins the engine holds.
     pub fn plugins(&self) -> usize {
         self.slots.len()
     }
 
-    /// The engine may not have taken the last parts' larger tables: the next ones bring them again.
+    /// The engine may not have taken the last parts' larger tables and buffers for instrument outputs: the next ones
+    /// bring them again.
     pub fn forget_room(&mut self) {
         self.room = Room::default();
+        self.taps.clear();
     }
 
     /// What an engine at `sample_rate` and blocks of `max_block` needs to go on to `s`, with the plugins the host made
@@ -255,10 +293,27 @@ impl PartsMaker {
         let (mut strips, mut slots) = (Vec::new(), Vec::new());
         let main_ch = main_channels(s);
         let lfe = super::lfe_lowpass_hz(s) > 0.0;
+        let mut new_taps = Vec::new();
         for t in &s.tracks {
             let ch = strip_channels(t, main_ch);
             now.tracks.insert(t.id, ch);
-            if !had.tracks.contains_key(&t.id) {
+            let had_ch = had.tracks.get(&t.id);
+            let outputs = had.outputs_of(t, hosted, unload);
+            let mut taps: Vec<(u8, usize)> =
+                routed_outputs(s, t.id).filter_map(|bus| Some((bus, output_channels(outputs.get(usize::from(bus))?)))).collect();
+            taps.sort_unstable();
+            taps.dedup();
+            // A strip that is new to the engine has none, whatever the track had before.
+            if had.taps.get(&t.id).filter(|_| had_ch.is_some()).map_or(&[][..], Vec::as_slice) != taps {
+                new_taps.push((t.id, taps.iter().map(|&(bus, ch)| TappedBus::new(bus, ch, max_block)).collect()));
+            }
+            if !taps.is_empty() {
+                now.taps.insert(t.id, taps);
+            }
+            if !outputs.is_empty() {
+                now.outputs.push((t.id, outputs.to_vec()));
+            }
+            if had_ch.is_none() {
                 let mut strip = Strip::new();
                 strip.make_room(ch, max_block);
                 strip.plugins.resize_with(t.mixer.inserts.len(), || None);
@@ -298,6 +353,8 @@ impl PartsMaker {
             busses,
             slots,
             rooms: hosted.iter().map(|p| (p.track, p.slot, SlotRoom::new(p.id.clone(), p.plugin.as_ref()))).collect(),
+            taps: new_taps,
+            taps_placed: false,
             larger,
             old_strips: Vec::with_capacity(had.tracks.len()),
             old_meters: Vec::with_capacity(had.tracks.len()),
@@ -307,6 +364,21 @@ impl PartsMaker {
             old_names: Vec::with_capacity(hosted.len().saturating_add(unload.len())),
         };
         Some((parts, now))
+    }
+}
+
+impl PartsMaker {
+    /// The outputs `t`'s instrument reports: the instance that comes with this session, or else the one the engine has.
+    fn outputs_of<'a>(&'a self, t: &Track, hosted: &'a [PreparedInstance], unload: &[(TrackId, usize)]) -> &'a [OutputBus] {
+        let Some(want) = &t.instrument else { return &[] };
+        let at = (t.id, INSTRUMENT_SLOT);
+        if let Some(new) = hosted.iter().find(|p| (p.track, p.slot) == at && p.id == want.plugin) {
+            return new.plugin.output_buses();
+        }
+        if unload.contains(&at) || self.slots.get(&at).is_none_or(|(id, _)| *id != want.plugin) {
+            return &[];
+        }
+        self.outputs.iter().find(|(track, _)| *track == t.id).map_or(&[], |(_, outputs)| outputs)
     }
 }
 

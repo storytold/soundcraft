@@ -222,6 +222,34 @@ fn a_synth_that_was_off_plays_only_the_notes_after_it_is_back() {
 }
 
 #[test]
+fn every_output_can_be_read_on_its_own() {
+    fixture_dir();
+    let mut p = soundcraft_clap_host::create("clap:org.soundcraft.test.wide16").unwrap();
+    p.prepare(48_000.0, 64, 2);
+    let names: Vec<String> = p.output_buses().iter().map(|b| b.name.clone()).collect();
+    assert_eq!(names.first().map(String::as_str), Some("wide 1"), "the main output comes first");
+    assert_eq!(names.get(4).map(String::as_str), Some("wide 5"));
+
+    let level = |p: &dyn soundcraft_dsp::Plugin, bus: usize| {
+        let mut dst = vec![vec![9.0f32; 64]; 2];
+        p.tap_output(bus, &mut dst, 64);
+        assert!(dst.iter().flatten().all(|x| *x == dst[0][0]), "uneven output {bus}: {dst:?}");
+        dst[0][0]
+    };
+    let mut io = vec![vec![0.0f32; 64]; 2];
+    p.process(&mut io, 64);
+    let main = level(p.as_ref(), 0);
+    assert!(main > 0.0 && io[0][0] == main);
+    assert!(level(p.as_ref(), 4) > level(p.as_ref(), 1), "each output has its own sound");
+    assert_eq!(level(p.as_ref(), names.len()), 9.0, "there is no such output");
+
+    // A block the plugin didn't play leaves nothing of the one before it in the outputs.
+    io[0].fill(2000.0);
+    p.process(&mut io, 64);
+    assert_eq!(level(p.as_ref(), 4), 0.0, "the last block sounded again");
+}
+
+#[test]
 fn layouts_beyond_the_host_limits_are_rejected_not_truncated() {
     fixture_dir();
     // Control: 16 ports of 64 channels, the most a port may have, activates and gets its full layout.

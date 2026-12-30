@@ -91,6 +91,7 @@ mod stream;
 #[path = "stream_wasm.rs"]
 mod stream;
 mod strip;
+mod take_tap;
 mod threads;
 
 use automation::{Level, apply_gain, copy_with_gain, fader_ramp, pan_pair, pan_segment, send_gain, transport_at, volume_level, with_level};
@@ -127,11 +128,12 @@ pub use stream::{
     source_frames, source_span, stream_cache_default, stream_cache_limit, stream_cache_used, streamed, track_read_failures, whole,
 };
 use strip::{
-    ArmedInput, Block, BusBuf, LiveInput, SlotCtx, Strip, apply_params, contain_failure, note_insert_latency, process_strip, strip_channels,
-    strip_format,
+    ArmedInput, Block, BusBuf, LiveInput, SlotCtx, Strip, Taps, apply_params, contain_failure, inst_monitored, note_insert_latency, process_strip,
+    strip_channels, strip_format,
 };
 #[cfg(test)]
 use strip::{DelayLine, MAX_LATENCY};
+pub use take_tap::{TakeTap, TakeTaps};
 use threads::run_strips;
 pub use threads::{mark_audio_thread, on_audio_thread};
 
@@ -299,6 +301,10 @@ pub struct MixEngine {
     unload: Vec<(TrackId, usize)>,
     /// Instances `sync` took out of service, for the host to drop (see [`MixEngine::take_retired`]).
     retired: Vec<Box<dyn Plugin>>,
+    /// Takes capturing a record-armed track's monitored input (`Route::Instrument` sources
+    /// record their strip, not a hardware input). The audio host fills this when it arms the
+    /// recorder and clears it when the take finishes; the writer thread drains each ring.
+    pub record_taps: Option<std::sync::Arc<TakeTaps>>,
     /// The next block sends plugins their start values: they are new, or were prepared again.
     start_values: bool,
     /// Ownership workspace reused for parallel strip processing.
@@ -316,6 +322,26 @@ pub fn loudness_weight(sp: Speaker) -> f32 {
         1.41
     } else {
         1.0
+    }
+}
+
+/// What an armed take records.
+#[derive(Debug, Clone, PartialEq)]
+pub enum TakePlan {
+    /// Channels of the input device's ring.
+    Input(Vec<usize>),
+    /// The track's monitored input itself (`Route::Instrument` — a multi-out instrument's
+    /// output tapped in the mix), with the track's channel count.
+    Instrument(usize),
+}
+
+impl TakePlan {
+    /// How many channels the take file holds.
+    pub fn channels(&self) -> usize {
+        match self {
+            TakePlan::Input(inputs) => inputs.len(),
+            TakePlan::Instrument(channels) => *channels,
+        }
     }
 }
 
@@ -394,6 +420,7 @@ impl MixEngine {
             offered: Offered::default(),
             unload: Vec::new(),
             retired: Vec::new(),
+            record_taps: None,
             start_values: true,
             work: Vec::new(),
             send_buf: vec![vec![0.0; max_block]; MAX_CHANNELS],
@@ -543,6 +570,7 @@ impl MixEngine {
             s.live.clear();
             s.align.clear();
             s.align_pre.clear();
+            s.tapped.iter_mut().for_each(|tap| tap.align.clear());
             s.out_extra.clear();
             s.send_extra.iter_mut().for_each(strip::DelayLine::clear);
             s.lfe.reset();
@@ -611,6 +639,9 @@ impl MixEngine {
                     p.plugin.prepare(sr, mb, p.ch);
                 }
             }
+            // Preparing switched the instrument's extra outputs off again: the next block switches on
+            // the routed ones.
+            s.forget_taps();
         }
     }
 
@@ -804,6 +835,8 @@ impl MixEngine {
                 cx.retire(old);
                 strip.instrument = want.and_then(|i| cx.make(t.id, INSTRUMENT_SLOT, i, ich));
                 strip.sample = None;
+                // The new one's extra outputs are off: the next block switches on the routed ones.
+                strip.forget_taps();
                 // The notes sounding went with the old instance: the new one is struck with the
                 // clip notes held where it starts, and given their controllers, as after a seek.
                 strip.held.clear();
@@ -879,6 +912,7 @@ impl MixEngine {
             }
             self.synced = key;
         }
+        self.offered.place_taps(&mut self.strips);
     }
 
     /// The tracks of `s` that are heard over `range` in the main mix, or in `bus` when one is
@@ -927,10 +961,20 @@ impl MixEngine {
         // Phase 1: independent strips (audio, instrument, MIDI), in parallel except on the audio thread.
         let mut work = std::mem::take(&mut self.work);
         work.clear();
-        for &i in &order {
-            let Some(t) = s.tracks.get(i).filter(|t| is_live(t) && !is_aux(t)) else { continue };
-            if let Some(st) = self.strips.remove(&t.id) {
-                work.push((i, st));
+        // The tracks that hear or record an instrument's output come last: they read what the
+        // instruments rendered.
+        let mut independent = 0;
+        for fed in [false, true] {
+            for &i in &order {
+                let wanted = |t: &&Track| is_live(t) && !is_aux(t) && inst_monitored(t, self.monitor_only, self.recording) == fed;
+                if let Some(t) = s.tracks.get(i).filter(wanted)
+                    && let Some(st) = self.strips.remove(&t.id)
+                {
+                    work.push((i, st));
+                }
+            }
+            if !fed {
+                independent = work.len();
             }
         }
         for (i, st) in work.iter_mut() {
@@ -946,12 +990,15 @@ impl MixEngine {
         let live_in = self.live_input(armed_input);
         let solo_muted = &self.solo_muted;
         let here = |(i, _): &(usize, Strip)| s.tracks.get(*i).is_some_and(|t| moves_hosted_knobs(t, first));
-        run_strips(&mut work, here, |(i, st)| {
+        let render = |(i, st): &mut (usize, Strip), taps: Option<Taps<'_>>| {
             if let Some(t) = s.tracks.get(*i) {
                 let blk = Block { soloed_out: solo_muted.get(*i).copied().unwrap_or(false), ..blk };
-                process_strip(s, t, st, &busses, &live_in, blk);
+                process_strip(s, t, st, &busses, taps, &live_in, blk);
             }
-        });
+        };
+        let (instruments, fed) = work.split_at_mut(independent);
+        run_strips(instruments, here, |w| render(w, None));
+        fed.iter_mut().for_each(|w| render(w, Some(Taps::Rendered(s, instruments))));
         self.busses = busses;
         // Delay compensation: align every strip to the slowest. Direct-to-main outputs also wait
         // for the slowest aux return. Aux latency has to be read before those outputs are routed,
@@ -1008,6 +1055,7 @@ impl MixEngine {
             monitor_only: self.monitor_only,
             recording: self.recording,
             armed_input,
+            record_taps: self.record_taps.as_deref(),
         }
     }
 
@@ -1039,6 +1087,11 @@ impl MixEngine {
         // Bypassed ones stay, so switching them on again makes no plugins.
         for st in self.strips.values_mut() {
             st.clip_fx.retain(|&clip, _| clips::stored_clip_fx_params(s, clip).is_some());
+            // An instrument that doesn't render this block (stopped, inactive or failed) leaves its
+            // extra outputs silent, instead of the last block played again and again.
+            for tap in &mut st.tapped {
+                strip::zero_buf(&mut tap.buf, frames);
+            }
         }
         for b in self.busses.values_mut() {
             b.age = send_automation::SignalAge::Empty;
@@ -1119,6 +1172,12 @@ impl MixEngine {
             st.align.set(lmax_t.saturating_sub(st.latency), ch);
             st.align.process(&mut st.buf, frames);
             st.send_post_age = st.send_post_age.delayed(st.align.len);
+            // Routed instrument outs wait too, so they land in step with the main out.
+            for tap in &mut st.tapped {
+                tap.align.set(lmax_t.saturating_sub(tap.latency), tap.buf.len());
+                tap.align.process(&mut tap.buf, frames);
+                tap.age = tap.age.delayed(tap.align.len);
+            }
             if t.mixer.sends.iter().flatten().any(|x| x.pre_fader) {
                 st.align_pre.set(lmax_t.saturating_sub(st.latency), ch);
                 st.align_pre.process(&mut st.pre, frames);
@@ -1141,7 +1200,7 @@ impl MixEngine {
         }
     }
 
-    /// Phase 2: auxes in dependency order (they read busses).
+    /// Phase 2: auxes in dependency order. They read busses, or instruments' outputs.
     fn render_auxes(&mut self, s: &Session, order: &[usize], blk: Block) {
         let Block { pos, frames, .. } = blk;
         let pdc = s.edit.delay_compensation;
@@ -1157,7 +1216,7 @@ impl MixEngine {
                 st.lfe.prepare(t.mixer.sends.len(), self.max_block);
             }
             let live_in = self.live_input(armed_input);
-            process_strip(s, t, &mut st, &self.busses, &live_in, blk);
+            process_strip(s, t, &mut st, &self.busses, Some(Taps::Strips(&self.strips)), &live_in, blk);
             let ch = st.buf.len();
             st.align.set(if pdc { lmax_a.saturating_sub(st.latency) } else { 0 }, ch);
             st.align.process(&mut st.buf, frames);
@@ -1653,5 +1712,7 @@ pub const CLICK_NOTE_DENOMINATORS: [f64; 7] = [1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 6
 #[cfg(test)]
 mod tests;
 
+#[cfg(test)]
+mod instrument_outs_tests;
 #[cfg(test)]
 mod send_age_tests;

@@ -10,11 +10,15 @@ pub(crate) fn route_name(app: &SoundApp, r: &Route) -> String {
         Route::Main => app.engine.session().outputs.first().map_or_else(|| crate::localization::text("Out 1-2").to_string(), |o| o.name.clone()),
         Route::Bus(b) => app.engine.session().bus(*b).map_or_else(|| "bus?".into(), |b| b.name.clone()),
         Route::Hardware(h) => h.clone(),
-        // Input-side only: a multi-out instrument's auxiliary bus picked as a track input
-        // (craft-libs scraft-format). Named by its track and output number.
         Route::Instrument { track, bus } => {
             let name = app.engine.session().track(*track).map_or_else(|| "?".into(), |t| t.name.clone());
-            format!("{name} — Out {}", u16::from(*bus) + 1)
+            let outs = app.player.as_ref().map_or_else(Vec::new, |p| p.instrument_outs());
+            let out = outs
+                .iter()
+                .find(|(t, _)| t == track)
+                .and_then(|(_, o)| o.get(usize::from(*bus)))
+                .map_or_else(|| format!("Out {}", u16::from(*bus) + 1), |o| o.name.clone());
+            format!("{name} — {out}")
         }
     }
 }
@@ -277,12 +281,30 @@ fn route_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId, input: bool, channel
             || input && soundcraft_engine::no_input::numbered_inputs(value, width).any(|i| used_paths.contains(&format!("In {i}")))
     };
     let row = |ui: &mut Ui, highlighted: bool, label: &str, used: bool| path_row(ui, label, used, |ui, text| styled_menu_row(ui, highlighted, text));
+    // Multi-out instruments: each output bus a plugin reports, readable as an input on aux
+    // and folder tracks ("Drums — Out 2").
+    let inst_rows: Vec<(String, String)> = if input {
+        app.player
+            .as_ref()
+            .map_or_else(Vec::new, |p| p.instrument_outs())
+            .iter()
+            .flat_map(|(t, outs)| {
+                let name = app.engine.session().track(*t).map_or_else(|| "?".to_string(), |tr| tr.name.clone());
+                outs.iter().enumerate().map(|(i, o)| (format!("{name} — {}", o.name), format!("inst:{}:{i}", t.0))).collect::<Vec<_>>()
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
     if search.typing() {
         // The fixed rows come first. A bus may have the name of a hardware input, so those rows say which they are.
         let fixed_rows = fixed.iter().filter(|(l, _)| search.matches(l)).count();
         let fixed = fixed.iter().map(|(label, value)| (label, value, path_used(value)));
-        let visible: Vec<(&String, &String, bool)> =
-            fixed.chain(busses.iter().map(|b| (b, b, used_busses.contains(b)))).filter(|(l, ..)| search.matches(l)).collect();
+        let visible: Vec<(&String, &String, bool)> = fixed
+            .chain(busses.iter().map(|b| (b, b, used_busses.contains(b))))
+            .chain(inst_rows.iter().map(|(l, v)| (l, v, false)))
+            .filter(|(l, ..)| search.matches(l))
+            .collect();
         // The tracks the output can go into through a bus, found by name like the rest.
         let tracks: Vec<(TrackId, String)> = if input {
             Vec::new()
@@ -310,8 +332,10 @@ fn route_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId, input: bool, channel
     let mut picked = None;
     let bus_label = crate::localization::text("Bus");
     let mut bus_picked = false;
+    let mut instrument_picked = false;
     if input {
-        // One list for all of it, so the inputs of a wide interface and the buses below them can both be reached.
+        // One list for all of it, so the inputs of a wide interface and the buses and instruments' outputs below them
+        // can all be reached.
         egui::ScrollArea::vertical().id_salt("route_paths").max_height(list_height).show(ui, |ui| {
             for (label, value) in &fixed {
                 if path_row(ui, label, path_used(value), |ui, text| ui.button(text)) {
@@ -324,6 +348,16 @@ fn route_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId, input: bool, channel
                 if row(ui, false, bus, used_busses.contains(bus)) {
                     picked = Some(bus);
                     bus_picked = true;
+                }
+            }
+            if !inst_rows.is_empty() {
+                ui.separator();
+                ui.strong(crate::localization::text("Instruments"));
+            }
+            for (label, value) in &inst_rows {
+                if row(ui, false, label, false) {
+                    picked = Some(value);
+                    instrument_picked = true;
                 }
             }
         });
@@ -365,8 +399,8 @@ fn route_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId, input: bool, channel
         }
     }
     if let Some(value) = picked {
-        // An input row other than "no input" is a hardware input, whatever bus has its name.
-        let hardware = input && !bus_picked && value.as_str() != "none";
+        // The input rows above the buses, other than "no input", are hardware inputs, whatever bus has their name.
+        let hardware = input && !bus_picked && !instrument_picked && value.as_str() != "none";
         assign_route(app, ui, id, input, value, hardware, bus_picked);
         ui.close();
         return;
@@ -476,6 +510,8 @@ fn track_targets(s: &Session, clicked: TrackId, reach: Reach, destination: Track
 enum Pick {
     HardwareInput,
     BusInput,
+    /// One output of a multi-output instrument.
+    InstrumentInput,
     NoInput,
     Output,
 }
@@ -487,6 +523,7 @@ impl Pick {
             (false, _) => Self::Output,
             (true, true) => Self::HardwareInput,
             (true, false) if value.eq_ignore_ascii_case("none") => Self::NoInput,
+            (true, false) if value.starts_with("inst:") => Self::InstrumentInput,
             (true, false) => Self::BusInput,
         }
     }
@@ -521,7 +558,7 @@ struct Reached {
 /// The tracks a pick reaches. The clicked track always takes the pick and comes first, as a new bus
 /// takes the format of the first track; the others follow in session order:
 /// - a hardware input goes to audio tracks and a bus to aux tracks, the kinds that play them;
-///   "none" goes to both. An output also goes to instrument tracks, MIDI tracks that play an instrument
+///   an instrument's output and "none" go to both. An output also goes to instrument tracks, MIDI tracks that play an instrument
 ///   and routing folders. A folder's input stays: it is the bus its members play into, and another
 ///   would silence them;
 /// - a bus skips the tracks it would feed back into, directly or through other tracks;
@@ -743,7 +780,7 @@ mod tests {
     fn a_stereo_tracks_input_menu_offers_the_input_it_records() {
         let _palette = crate::theme::lock_test_palette();
         for (input, channels, take, offered) in
-            [("In 1-2", 1, Some([0, 0]), "In 1-2"), ("none", 1, None, "In 1-2"), ("In 3", 8, Some([2, 3]), "In 3-4")]
+            [("In 1-2", 1, Some(vec![0, 0]), "In 1-2"), ("none", 1, None, "In 1-2"), ("In 3", 8, Some(vec![2, 3]), "In 3-4")]
         {
             let mut engine = soundcraft_engine::Engine::default();
             engine.execute("track.new", &json!({"format": "stereo"})).unwrap();
@@ -752,7 +789,7 @@ mod tests {
             engine.execute("mix.record_arm", &json!({"tracks": [id.0], "value": true})).unwrap();
             if let Some(take) = take {
                 let plan = soundcraft_engine::io::plan_takes(&engine, std::path::Path::new("unused"), channels).unwrap();
-                assert_eq!(plan[0].1, take, "{input} records on {channels} inputs");
+                assert_eq!(plan[0].1, soundcraft_engine::io::TakePlan::Input(take), "{input} records on {channels} inputs");
             }
             let app = SoundApp::new(engine, None, Services::default());
             let mut h = Harness::builder().with_size(egui::vec2(360.0, 900.0)).with_max_steps(32).build_ui_state(
