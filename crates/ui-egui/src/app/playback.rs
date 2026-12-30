@@ -3459,6 +3459,56 @@ mod tests {
         }
     }
 
+    /// A Track Bounce asked for while a long take is still being finished holds that take, by command and from its dialog.
+    #[test]
+    fn a_track_bounce_after_stop_holds_the_long_take() {
+        use soundcraft_engine::io::{Recording, Take};
+        for dialog in [false, true] {
+            let dir = std::env::temp_dir().join(format!("soundcraft-long-take-track-bounce-{dialog}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            let media = dir.join("Stage");
+            std::fs::create_dir_all(&media).unwrap();
+            let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+            app.autosave_dir = Some(dir.join("Autosave"));
+            app.run("media.configure", json!({"enabled": true, "folders": [media], "record_to": media})).unwrap();
+            app.run("track.new", json!({"count": 1, "format": "mono"})).unwrap();
+            let track = app.engine.session().tracks[0].id;
+            let take = soundcraft_engine::io::take_into(&media, std::path::Path::new("Vox_01.wav"));
+            let frames = FINISH_IN_BACKGROUND / 4;
+            let header = soundcraft_engine::io::take_header(&take, 48_000, 1, frames).unwrap();
+            let len = header.len() as u64 + frames * 4;
+            std::fs::write(&take, header).unwrap();
+            std::fs::OpenOptions::new().write(true).open(&take).unwrap().set_len(len).unwrap();
+            app.take_plan = Some(Recording {
+                start: 0,
+                pass: None,
+                punch: None,
+                placement_offset: 0,
+                record_offset: 0,
+                rate: 48_000,
+                takes: vec![Take { track, path: take, channels: 1, bus: false }],
+                new_playlists: false,
+            });
+            app.start_play(0, None, None);
+            app.engine.transport.recording = true;
+            app.stop_play();
+            assert!(app.finishing.is_some());
+            let path = dir.join("Vox.wav");
+            if dialog {
+                // Its preview was made without the take: it is refused, and made again.
+                let seen = json!({"tracks": [track], "path": path, "start": 0, "end": 480, "expected_revision": app.engine.revision});
+                assert!(crate::track_bounce::start(&mut app, &egui::Context::default(), &seen).is_err());
+            } else {
+                let plan = app.run("track.bounce_preview", json!({"tracks": [track], "path": path})).unwrap();
+                assert_eq!(plan["files"][0]["end"], frames, "{plan}");
+            }
+            assert!(app.finishing.is_none(), "the take is placed before the tracks are rendered");
+            app.close_autosave();
+            drop(app);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
     /// A long loop take finished in the background follows the rule of the stop that ended it: cut off before the middle of
     /// its first pass it is kept, stopped there by the user it isn't. When it can't be read by then, it waits, and the
     /// status says why the recording ended too.

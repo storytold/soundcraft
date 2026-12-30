@@ -37,6 +37,7 @@ mod session;
 mod strip;
 #[cfg(test)]
 mod tests_src_quality;
+pub(crate) mod track_bounce_delivery;
 
 use bundle::BundleLimits;
 pub use bundle::{BUNDLE_EXTENSION, open_session_bytes, session_bundle};

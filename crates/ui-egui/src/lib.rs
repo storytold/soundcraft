@@ -59,6 +59,7 @@ pub mod skin;
 pub mod system_usage;
 pub mod theme;
 pub mod toolbar;
+mod track_bounce;
 pub mod updates_ui;
 pub mod video_track;
 pub mod waveform;
@@ -1283,9 +1284,9 @@ pub struct SoundApp {
     write_pass: WritePass,
     /// Plugins changed in their editors whose state the session hasn't taken yet (see `editor_states_due`).
     editor_states: Vec<(TrackId, usize)>,
-    /// Plugins whose edit left their editor but whose state the session doesn't hold: the plugin gave
-    /// none, or the session couldn't store it. Opening another session asks about them (see `opening`).
-    editor_states_unread: Vec<(TrackId, usize)>,
+    /// Plugins whose last change the session doesn't hold: their settings couldn't be read or stored. Leaving the
+    /// session asks about them.
+    unstored_plugins: Vec<(TrackId, usize)>,
     /// The states width changes stored in each plugin slot, oldest first, each with the one it replaced (see
     /// `update_player_session`).
     replaced_states: std::collections::BTreeMap<(TrackId, usize), Vec<(Vec<u8>, Option<Vec<u8>>)>>,
@@ -1335,6 +1336,8 @@ pub struct SoundApp {
     pub video: video_track::VideoPool,
     /// The Bounce Mix in progress, rendered a slice per frame.
     pub bounce: Option<soundcraft_engine::io::Bounce>,
+    #[cfg(not(target_arch = "wasm32"))]
+    track_bounce: Option<track_bounce::Running>,
     /// The Freeze in progress, rendered a slice per frame, and what it was asked for.
     pub(crate) freeze: Option<(soundcraft_engine::freeze::FreezeJob, serde_json::Value)>,
     /// That Freeze is rendered and being stored: the only `track.freeze` that may run beside it.
