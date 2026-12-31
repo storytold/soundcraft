@@ -172,6 +172,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "allocation-counter"
+version = "0.8.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "beb9e990c0a33699f1984d85a6abead615ccc72dd8130bf3e15dcabe2ca149c9"
+
+[[package]]
 name = "allocator-api2"
 version = "0.2.21"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2260,6 +2266,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "ctrlc"
+version = "3.5.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9e3856ec917bc75acd6f710368fe26b352b5d274c20642d2c0a3ee620e27f818"
+dependencies = [
+ "dispatch2",
+ "nix",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "cursor-icon"
 version = "1.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2887,6 +2904,18 @@ checksum = "8be9f3dfaaffdae2972880079a491a1a8bb7cbed0b8dd7a347f668b4150a3b93"
 dependencies = [
  "event-listener",
  "pin-project-lite",
+]
+
+[[package]]
+name = "exacl"
+version = "0.13.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8de9e551ced9d700a31dacb8b168129640240fcd7a279a3fa4d59608b84ebcae"
+dependencies = [
+ "bitflags 2.13.2",
+ "log",
+ "scopeguard",
+ "uuid",
 ]
 
 [[package]]
@@ -5707,9 +5736,9 @@ dependencies = [
 
 [[package]]
 name = "proc-macro2"
-version = "1.0.107"
+version = "1.0.112"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "985e7ec9bb745e6ce6535b544d84d6cd6f7ad8bd711c398938ae983b91a766d9"
+checksum = "98498feb02bb59e43915480cf71e8e2f2fa2e787c29705f563aab7b4a7916263"
 dependencies = [
  "unicode-ident",
 ]
@@ -6551,6 +6580,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
 
 [[package]]
+name = "signal-hook"
+version = "0.4.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "49f7447afd772ca79ad17ae0a3972a6b0df0cb4b80990fd82707593e9e012a74"
+dependencies = [
+ "libc",
+ "signal-hook-registry",
+]
+
+[[package]]
 name = "signal-hook-registry"
 version = "1.4.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6829,14 +6868,17 @@ dependencies = [
  "clap_mangen",
  "craft-atomic",
  "craft-audio",
+ "ctrlc",
  "log",
  "same-file",
  "serde",
  "serde_json",
+ "signal-hook",
  "soundcraft-automation",
  "soundcraft-clap-host",
  "soundcraft-dsp",
  "soundcraft-engine",
+ "soundcraft-playback",
  "soundcraft-vst3-host",
  "thiserror 2.0.24",
 ]
@@ -6868,6 +6910,7 @@ dependencies = [
  "craft-score",
  "craft-scraft-format",
  "craft-xml",
+ "exacl",
  "icu_normalizer",
  "image",
  "log",
@@ -6891,6 +6934,7 @@ dependencies = [
  "soundcraft-vst3-host",
  "tempfile",
  "thiserror 2.0.24",
+ "web-time",
  "winsafe",
  "zip",
 ]
@@ -6953,8 +6997,10 @@ dependencies = [
 name = "soundcraft-playback"
 version = "0.21.0"
 dependencies = [
+ "allocation-counter",
  "asio-sys",
  "coreaudio-rs",
+ "coremidi",
  "cpal",
  "craft-audio",
  "log",
@@ -6986,6 +7032,7 @@ name = "soundcraft-ui-egui"
 version = "0.21.0"
 dependencies = [
  "chrono",
+ "craft-aaf",
  "craft-audio",
  "craft-automation",
  "craft-behavior",
@@ -7087,7 +7134,7 @@ name = "soundcraft-winmm-midi"
 version = "0.21.0"
 dependencies = [
  "log",
- "windows-sys 0.61.2",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]

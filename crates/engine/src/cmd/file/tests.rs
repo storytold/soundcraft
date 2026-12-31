@@ -1,7 +1,7 @@
 use super::*;
 use crate::Engine;
 use craft_audio::{AudioBuffer, EncodeOptions};
-use soundcraft_model::ChannelFormat;
+use soundcraft_model::{ChannelFormat, Route};
 
 fn tone_wav(dir: &std::path::Path, name: &str) -> String {
     let tone: Vec<f32> = (0..4_800).map(|i| (i as f32 * 0.1).sin() * 0.2).collect();
@@ -1605,6 +1605,9 @@ fn a_saved_template_opens_as_a_new_untitled_session_with_its_tracks_and_no_clips
     let file = dir.join("Band.scraft");
     let mut e = crate::demo::demo_engine();
     let rate = e.session().sample_rate.hz();
+    let clip = e.session().track_by_name("Kick").unwrap().clips()[0].id;
+    e.execute("clip.effects_set", &json!({"clip": clip.0, "params": {"gain": -6.0}})).unwrap();
+    e.execute("edit.room_tone_set", &json!({"clip": clip.0})).unwrap();
     e.execute("session.save_template", &json!({"path": file.to_string_lossy()})).unwrap();
     let names = |e: &Engine| e.session().tracks.iter().map(|t| t.name.clone()).collect::<Vec<_>>();
     let tracks = names(&e);
@@ -1621,6 +1624,7 @@ fn a_saved_template_opens_as_a_new_untitled_session_with_its_tracks_and_no_clips
     assert_eq!(names(&opened), tracks, "the template's tracks, in order");
     assert!(s.tracks.iter().all(|t| t.playlists.iter().all(|p| p.clips.is_empty())), "no clips");
     assert!(s.sources.is_empty() && s.videos.is_empty());
+    assert!(s.room_tone.is_none() && !s.edit.values.keys().any(|key| key.starts_with("room_tone.fx.")));
     assert_eq!(s.name, "Song B", "the requested name, not the template's");
     assert_eq!(s.sample_rate.hz(), rate, "the template's rate when none is asked for");
     assert!(opened.path.is_none(), "the first Save asks where to save");
@@ -1698,6 +1702,43 @@ fn a_template_that_cannot_be_used_is_refused_and_the_open_session_stays() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A song started from a template sounds like the one it was made from: same routing, sends, plugins with
+/// their settings, instruments, automation, groups and markers.
+#[test]
+fn a_song_from_a_template_has_its_routing_and_plugin_settings() {
+    let dir = template_dir("routing");
+    let file = dir.join("Band.scraft");
+    let mut e = crate::demo::demo_engine();
+    let kick = e.session().track_by_name("Kick").unwrap().id;
+    let before = e.session().track(kick).unwrap().mixer.clone();
+    {
+        let s = e.session_mut();
+        let drums = s.add_bus("Drums", ChannelFormat::Stereo);
+        let mixer = &mut s.track_mut(kick).unwrap().mixer;
+        mixer.output = Route::Bus(drums);
+        for value in mixer.inserts[0].as_mut().unwrap().params.values_mut() {
+            *value += 1.0;
+        }
+    }
+    e.execute("edit.select", &json!({"tracks": ["Kick", "Snare"]})).unwrap();
+    e.execute("track.group", &json!({"name": "Drums"})).unwrap();
+    assert_ne!(e.session().track(kick).unwrap().mixer, before, "the test changed the kick's routing and plugin");
+    e.execute("session.save_template", &json!({"path": file.to_string_lossy()})).unwrap();
+    let mut opened = Engine::default();
+    opened.execute("session.new", &json!({"template": file.to_string_lossy()})).unwrap();
+
+    let (from, to) = (e.session(), opened.session());
+    for (a, b) in from.tracks.iter().zip(&to.tracks) {
+        assert_eq!(a.mixer, b.mixer, "{}: routing, sends, plugins and levels", a.name);
+        assert_eq!(a.instrument, b.instrument, "{}: instrument", a.name);
+        assert_eq!(a.automation, b.automation, "{}: automation", a.name);
+    }
+    assert_eq!(from.busses, to.busses);
+    assert!(!to.groups.is_empty() && from.groups == to.groups, "track groups");
+    assert_eq!(from.markers, to.markers);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn a_template_carries_no_midi_performances_or_selected_clips() {
     let dir = template_dir("midi");
@@ -1749,6 +1790,10 @@ fn selected_tracks_as_new_session_leaves_out_the_audio_of_other_tracks() {
     assert!(e.session().track(kick).unwrap().clips().is_empty());
     e.session_mut().track_mut(keys).unwrap().instrument.as_mut().unwrap().sample = Some(sample);
     e.session_mut().room_tone = Some(soundcraft_model::RoomTone { source: sample, offset: 0, length: 100, gain_db: 0.0 });
+    let params = [("room_tone.fx.params.gain", -6.0), ("room_tone.fx.bypass", 1.0), ("room_tone.fx.bypassed_gain_db", -12.0)];
+    for (key, value) in params {
+        e.session_mut().edit.values.insert(key.into(), value);
+    }
     let all = e.session().sources.len();
     for (tracks, used, tone) in [(vec![kick], vec![kick_file], false), (vec![kick, keys], vec![kick_file, sample], true)] {
         let dir = tempfile::tempdir().unwrap();
@@ -1764,6 +1809,9 @@ fn selected_tracks_as_new_session_leaves_out_the_audio_of_other_tracks() {
         assert_eq!(ids, used);
         assert_eq!(files_in(&dir.path().join("Audio Files")), used.len());
         assert_eq!(part.session().room_tone.is_some(), tone, "the room tone goes with its file");
+        for (key, value) in params {
+            assert_eq!(part.session().edit.values.get(key).copied(), tone.then_some(value), "{key}");
+        }
     }
     assert_eq!(e.session().sources.len(), all, "the open session keeps every file");
 }
@@ -2312,7 +2360,8 @@ fn a_streamed_source_that_cannot_be_read_is_reported() {
 }
 
 /// A second and a bit of mono, as a long file that is gone once `e` has imported it, beside a
-/// short take; both are named by two sources, as after a clip is copied between sessions.
+/// short take. Two sources name the long file, each with its own clip, as after a clip is copied
+/// between sessions.
 fn lost_import(e: &mut Engine, dir: &std::path::Path) -> (String, crate::io::StreamThreshold) {
     let (wav, _, threshold) = long_wav(dir);
     e.execute("file.import_audio", &json!({"path": wav})).unwrap();
@@ -2324,9 +2373,13 @@ fn lost_import(e: &mut Engine, dir: &std::path::Path) -> (String, crate::io::Str
     let audio = s.pool.get(twin.id).cloned().unwrap();
     twin.id = soundcraft_model::SourceId(9_000);
     s.pool.insert(twin.id, audio);
-    // (a clip plays it too, or an export leaves it out as unused)
-    let clip = soundcraft_model::Clip::audio(soundcraft_model::ClipId(9_001), "Twin", twin.id, 100_000, 0, 100);
-    s.tracks.iter_mut().find_map(|t| t.playlist_mut()).unwrap().clips.push(clip);
+    let playlist = s.tracks[0].playlist_mut().unwrap();
+    let mut clip = playlist.clips[0].clone();
+    (clip.id, clip.start) = (soundcraft_model::ClipId(9_001), clip.start + clip.length);
+    if let soundcraft_model::ClipContent::Audio { source, .. } = &mut clip.content {
+        *source = twin.id;
+    }
+    playlist.clips.push(clip);
     s.sources.push(twin);
     std::fs::write(&wav, b"gone").unwrap();
     (wav, threshold)
@@ -2730,6 +2783,47 @@ fn a_movie_without_sound_is_not_read_whole() {
     assert!(pieces.load(std::sync::atomic::Ordering::Relaxed) < 100);
 }
 
+#[test]
+fn the_settings_of_a_track_that_is_left_out_or_deleted_go_with_it() {
+    let keys = |e: &Engine| -> BTreeSet<String> { e.session().edit.flags.iter().chain(e.session().edit.values.keys()).cloned().collect() };
+    let mut e = Engine::default();
+    let [kept, left] = ["Keys", "Bass"].map(|name| {
+        e.execute("track.new", &json!({"kind": "instrument", "name": name})).unwrap();
+        let before = keys(&e);
+        for (command, params) in [
+            ("setup.disk_allocation", json!({"track": name, "path": format!("/Volumes/{name}")})),
+            ("track.object", json!({"tracks": [name]})),
+            ("track.playlist_new", json!({"tracks": [name]})),
+            ("track.designate_target_playlist", json!({"tracks": [name]})),
+            ("event.midi_track_offsets", json!({"track": name, "offset": 480, "global": 240})),
+            ("event.midi_rtp", json!({"tracks": [name], "transpose": 2})),
+            ("midi.reference_tracks", json!({"tracks": [name]})),
+            ("midi.key_names", json!({"track": name, "names": {"36": "Kick"}})),
+            ("track.midi_output", json!({"tracks": [name], "output": "MIDI:3:DIN"})),
+            ("mix.record_safe", json!({"tracks": [name], "value": true})),
+        ] {
+            let had = keys(&e);
+            e.execute(command, &params).unwrap();
+            assert_ne!(keys(&e), had, "{command} keeps something by the track's number");
+        }
+        keys(&e).difference(&before).cloned().collect::<BTreeSet<_>>()
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("Part.scraft").to_string_lossy().into_owned();
+    e.execute("file.export_selected_tracks_as_session", &json!({"path": path, "tracks": ["Keys"]})).unwrap();
+    let mut part = Engine::default();
+    part.execute("session.open", &json!({"path": path})).unwrap();
+    let of_both = |e: &Engine| keys(e).intersection(&(&kept | &left)).cloned().collect::<BTreeSet<_>>();
+    assert_eq!(of_both(&part), kept, "Selected Tracks as New Session");
+    assert_eq!(of_both(&e), &kept | &left, "the open session has both still");
+    e.execute("track.delete", &json!({"tracks": ["Bass"]})).unwrap();
+    assert_eq!(of_both(&e), kept, "deleted");
+    e.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(of_both(&e), &kept | &left, "undone");
+    e.execute("edit.redo", &json!({})).unwrap();
+    assert_eq!(of_both(&e), kept, "deleted again");
+}
+
 fn ltc_wav(dir: &std::path::Path, name: &str, rate: soundcraft_time::FrameRate, seconds: f64) -> String {
     let sample_rate = soundcraft_time::SampleRate::HZ_48000;
     let mut encoder = soundcraft_ltc::Encoder::new(sample_rate, rate, -20.0).unwrap();
@@ -2899,4 +2993,79 @@ fn a_long_import_whose_file_ends_while_it_is_copied_says_so() {
     cut.join().unwrap();
     assert!(imported["warning"].is_string(), "{} of 20000000 frames, and no warning", e.session().sources[0].frames);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn with_track(name: &str) -> Engine {
+    let mut e = Engine::default();
+    add_track(&mut e, name);
+    e
+}
+
+fn add_track(e: &mut Engine, name: &str) {
+    e.execute("track.new", &json!({"count": 1, "format": "mono", "name": name})).unwrap();
+}
+
+/// Two copies of the app with one session open: a save of the second doesn't replace what the first
+/// saved, unless told to.
+#[test]
+fn a_save_does_not_replace_what_another_copy_saved() {
+    let dir = tempfile::tempdir().unwrap();
+    let song = dir.path().join("Song.scraft");
+    let mut first = with_track("Kick");
+    first.execute("session.save_as", &json!({"path": song})).unwrap();
+    let mut second = Engine::default();
+    second.execute("session.open", &json!({"path": song})).unwrap();
+    add_track(&mut second, "Vocals");
+    second.execute("session.save", &json!({})).unwrap();
+    let theirs = std::fs::read(&song).unwrap();
+
+    add_track(&mut first, "Bass");
+    for (id, params, why) in [
+        ("session.save", json!({}), "changed outside this session"),
+        ("session.save_as", json!({"path": song}), "changed outside this session"),
+        ("session.save_copy", json!({"path": song}), "choose a destination other than the open session"),
+    ] {
+        let refused = first.execute(id, &params).unwrap_err().to_string();
+        assert!(refused.contains(why), "{id}: {refused}");
+        assert_eq!(std::fs::read(&song).unwrap(), theirs, "{id}");
+    }
+    assert!(first.is_dirty());
+
+    first.execute("session.save", &json!({"replace": true})).unwrap();
+    add_track(&mut first, "Keys");
+    first.execute("session.save", &json!({})).unwrap();
+    assert!(second.execute("session.save", &json!({})).is_err(), "now the other copy holds the older session");
+    second.execute("session.revert", &json!({"replace": true})).unwrap();
+    second.execute("session.save", &json!({})).unwrap();
+}
+
+/// Nothing was changed elsewhere: a newer date, a file that is gone and what this session wrote to its own file.
+#[test]
+fn a_save_goes_ahead_when_nothing_else_changed_the_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let song = dir.path().join("Song.scraft");
+    let mut e = with_track("Kick");
+    e.execute("session.save_as", &json!({"path": song})).unwrap();
+    let mut change_and_save = |what: &str, change: &dyn Fn(&mut Engine)| {
+        change(&mut e);
+        add_track(&mut e, what);
+        e.execute("session.save", &json!({})).unwrap_or_else(|err| panic!("{what}: {err}"));
+    };
+    change_and_save("written again as it was", &|_| std::fs::write(&song, std::fs::read(&song).unwrap()).unwrap());
+    change_and_save("gone", &|_| std::fs::remove_file(&song).unwrap());
+    change_and_save("a template over itself", &|e| {
+        e.execute("session.save_template", &json!({"path": song, "replace": true})).unwrap();
+    });
+}
+
+/// With only a write root the file can't be read, and a refusal would tell that it changed.
+#[test]
+fn a_save_into_a_folder_that_can_not_be_read_compares_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let song = dir.path().join("Song.scraft");
+    let mut e = with_track("Kick");
+    e.execute("session.save_as", &json!({"path": song})).unwrap();
+    std::fs::write(&song, b"something else").unwrap();
+    let roots = crate::file_access::AutomationRoots::new(&[], &[dir.path()]).unwrap();
+    crate::file_access::confine(roots.as_ref(), || e.execute("session.save", &json!({}))).unwrap();
 }

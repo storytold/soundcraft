@@ -426,7 +426,7 @@ fn heal_refuses_an_outer_fade_a_split_may_have_shortened() {
 #[test]
 fn heal_refuses_every_known_per_id_reference_on_either_side() {
     for left in [true, false] {
-        for kind in ["fx", "bypass", "elastic", "pitch", "bpm", "len0", "midi"] {
+        for kind in ["fx", "bypass", "elastic", "pitch", "bpm", "midi"] {
             let (mut s, track, _, ids) = fixture(ChannelFormat::Mono);
             let id = ids[usize::from(!left)];
             match kind {

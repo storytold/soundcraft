@@ -1,6 +1,7 @@
 use super::modifiers::{self, BypassClick, BypassDrag, OPEN_EXTRA_WINDOW};
 use super::plugin_menu::{hosts_instrument, instrument_menu, plugin_info, plugin_menu, plugin_menu_with_search, quick_menu_many_tracks_hint};
 use super::{Align2, Color32, Rect, Sense, SoundApp, Stroke, StrokeKind, Tokens, Track, Ui, bold, groove, json, pos2, raised_key, shade, vec2};
+use crate::controls::EditorUi as _;
 use crate::widgets::show_focus;
 use egui::Pos2;
 use soundcraft_model::{INSERT_SLOTS, TrackId};
@@ -146,7 +147,12 @@ fn draw_mark(p: &egui::Painter, r: Rect, mark: Mark, color: Color32) {
                 p.rect(field, 1.0, fill, Stroke::new(1.0, border), StrokeKind::Inside);
             }
             if let Some(letter) = letter {
-                let ink = if pre_fader && !muted { t.text_dark } else { color };
+                // A muted pre-fader letter stands on black, whatever the slot under it.
+                let ink = match (pre_fader, muted) {
+                    (true, false) => t.text_dark,
+                    (true, true) => t.mute,
+                    _ => color,
+                };
                 p.text(pos2(r.min.x + 2.5, r.center().y), Align2::LEFT_CENTER, letter, bold(NAME_SIZE), ink);
             } else {
                 let at = at + vec2(0.0, 0.5);
@@ -187,8 +193,8 @@ fn slot_face(p: &egui::Painter, r: Rect, faces: [Color32; 2], mark: Mark, (name,
         let well = level_icon(r);
         p.rect_filled(well, 1.0, Color32::BLACK);
         let inner = well.shrink(1.0);
-        p.rect_filled(inner, 0.0, Color32::from_rgb(36, 38, 8));
-        p.rect_filled(inner.with_min_y(inner.max.y - inner.height() * k.clamp(0.0, 1.0)), 0.0, Color32::from_rgb(51, 49, 11));
+        p.rect_filled(inner, 0.0, t.readouts.level);
+        p.rect_filled(inner.with_min_y(inner.max.y - inner.height() * k.clamp(0.0, 1.0)), 0.0, t.readouts.level_fill);
         text.max.x = well.min.x - 1.0;
     }
     let format = egui::TextFormat { italics: inactive, ..egui::TextFormat::simple(bold(NAME_SIZE), color) };
@@ -315,7 +321,7 @@ pub(crate) fn insert_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, slot: 
             None => crate::localized_format!("Click to choose a plugin. Right-click for the quick menu. {many}", many = many),
             Some(_) => slot_tip(name, mac, &many),
         };
-        ui.label(tip);
+        ui.caption(tip);
     });
     // A slot's menu is a right-click away (a click on an empty slot opens the plugin browser); the Menu key or
     // Shift+F10 on the focused slot opens it from the keyboard, under the slot, as the platforms' context-menu

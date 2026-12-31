@@ -237,8 +237,8 @@ pub fn specs() -> Vec<CommandSpec> {
             let keep = tracks_required(e, "file.export_selected_tracks_as_session", p)?;
             let mut s = e.session().clone();
             s.tracks.retain(|t| keep.contains(&t.id) || t.kind == soundcraft_model::TrackKind::Master);
+            super::more_util::drop_settings_without_a_track(&mut s);
             s.markers.retain(|m| m.track.is_none_or(|t| s.tracks.iter().any(|kept| kept.id == t)));
-            super::key_names::drop_key_names_without_a_track(&mut s);
             keep_used_media(&mut s);
             let mut tmp = crate::Engine::new(s);
             let (_, why) = crate::io::save_session_warned(&mut tmp, &path)?;
@@ -342,6 +342,10 @@ pub(super) fn refuse_replacing(e: &Engine, id: &str, file: &std::path::Path, p: 
     crate::file_access::check_write(file).map_err(EngineError::Io)?;
     if crate::io::replaces(e, id, file) && !bool_or(p, "replace", false) {
         return Err(bad(id, format!("{} already exists: pass `replace: true` to replace it", file.display())));
+    }
+    if !bool_or(p, "replace", false) && crate::io::changed_on_disk(e, id, file) {
+        let why = "was changed outside this session since it was last opened or saved";
+        return Err(bad(id, format!("{} {why}: pass `replace: true` to replace it, or save under another name", file.display())));
     }
     Ok(())
 }
@@ -558,7 +562,7 @@ fn strip_to_template(s: &mut Session) {
     }
     s.sources.clear();
     s.videos.clear();
-    s.room_tone = None;
+    crate::clip_effects::clear_room_tone(s);
     s.midi_originals.clear();
     s.auto_names.clear();
     s.edit.selected_clips.clear();
@@ -584,8 +588,8 @@ fn keep_used_media(s: &mut Session) {
     s.midi_originals.retain(|clip, _| clips.contains(&soundcraft_model::ClipId(*clip)));
     s.auto_names.retain(|id, _| schemes.contains(id));
     // As when a file is cleared from the Clip List: nothing is left for the room tone to play.
-    if s.room_tone.is_some_and(|t| !audio.contains(&t.source)) {
-        s.room_tone = None;
+    if s.room_tone.is_none_or(|t| !audio.contains(&t.source)) {
+        crate::clip_effects::clear_room_tone(s);
     }
     s.edit.selected_clips.retain(|c| clips.contains(c));
     s.edit.selected_sources.retain(|f| audio.contains(f));
@@ -858,7 +862,7 @@ fn bounce_range(e: &Engine, id: &str, p: &Value) -> Result<soundcraft_time::Rang
         return Ok(r);
     }
     let given = |key: &str| p.get(key).is_some_and(|v| !v.is_null());
-    let end = e.session().content_end().max(1);
+    let end = crate::io::sounding_end(e.session()).max(1);
     if !given("start") || given("end") || given("length") {
         return Ok(soundcraft_time::Range::new(0, end));
     }
