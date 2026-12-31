@@ -1007,6 +1007,37 @@ fn a_crossfade_is_only_replaced_by_a_range_that_reaches_no_other_clip() {
 }
 
 #[test]
+fn a_clip_laid_over_one_of_the_pair_does_not_hide_the_crossfade_from_its_replacement() {
+    // A 0..1100 and B 900..2000 are crossfaded around 1000. A short clip lies over A, so it sorts between the two.
+    let layered = |at: i64| {
+        let (mut e, t, ids) = long("slip", &[(0, 1000, 10_000), (1000, 1000, 20_000)]);
+        run(&mut e, "edit.fades_create", json!({"tracks": [t.0], "start": 900, "end": 1100}));
+        let s = e.session_mut();
+        let short = s.new_clip_id();
+        let pl = s.track_mut(t).and_then(|t| t.playlist_mut()).unwrap();
+        pl.clips.push(Clip::audio(short, "short", SourceId(8), 0, at, 100));
+        pl.sort();
+        (e, t, [ids[0], ids[1], short])
+    };
+    let of = |e: &Engine, id: ClipId| e.session().find_clip(id).unwrap().1.clone();
+    // Out of the range: the crossfade is replaced as without it, and it stays as it is.
+    for (start, end) in [(850, 1200), (900, 1100), (950, 1050)] {
+        let (mut e, t, [a, b, short]) = layered(100);
+        let kept = of(&e, short);
+        run(&mut e, "edit.fades_create", json!({"tracks": [t.0], "start": start, "end": end, "shape": "linear"}));
+        let (a, b) = (of(&e, a), of(&e, b));
+        assert_eq!((a.start, a.end(), b.start, b.end()), (0, end, start, 2000), "{start}..{end}");
+        assert_eq!((a.fade_out.len, b.fade_in.len, crossfade_cut(&a, &b)), (end - start, end - start, 1000), "{start}..{end}");
+        assert_eq!(of(&e, short), kept, "{start}..{end}");
+    }
+    // Reaching into the range (795..895): the crossfade is left as it is, with no fade longer than its overlap.
+    let (mut e, t, ids) = layered(795);
+    let before = ids.map(|id| of(&e, id));
+    let _ = e.execute("edit.fades_create", &json!({"tracks": [t.0], "start": 850, "end": 1200}));
+    assert_eq!([of(&e, ids[0]), of(&e, ids[1])], [before[0].clone(), before[1].clone()]);
+}
+
+#[test]
 fn a_range_inside_the_zone_that_does_not_hold_the_cut_changes_nothing() {
     // Crossfade 800..1050, cut at 1000. The later clip's start (800) and the earlier clip's end (1050)
     // are hidden inside it, not a clip start or end to fade: a range that reaches one of them without

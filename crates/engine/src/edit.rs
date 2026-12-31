@@ -905,8 +905,12 @@ pub fn trim_clip(s: &mut Session, id: ClipId, start: Option<Samples>, end: Optio
 /// the latest-starting clip that [`crossfaded`] with it. The one place that says which clips are a
 /// crossfade pair, for the engine and for the UI.
 pub fn crossfade_earlier<'a>(clips: &'a [Clip], later: &Clip) -> Option<&'a Clip> {
-    let a = clips.iter().filter(|c| crossfaded(c, later)).max_by_key(|c| c.start)?;
-    (a.is_audio() && later.is_audio()).then_some(a)
+    earlier_partner(clips, later).filter(|a| a.is_audio() && later.is_audio())
+}
+
+/// [`crossfade_earlier`], whatever the clips hold.
+fn earlier_partner<'a>(clips: &'a [Clip], later: &Clip) -> Option<&'a Clip> {
+    clips.iter().filter(|c| crossfaded(c, later)).max_by_key(|c| c.start)
 }
 
 /// The later clip of the audio crossfade that `earlier` leads out of: the first clip for which
@@ -1134,6 +1138,30 @@ pub fn shown_clips(s: &Session, track: TrackId, ids: &[ClipId], origin: Samples)
         .collect()
 }
 
+/// End each crossfade that leads out of one of the clips `ids` into a clip that isn't among them, if its cut is at `at`:
+/// the two clips are butted there, their crossfade fades cleared. Duplicate and Repeat place their copy at that cut.
+pub fn rejoin_at(s: &mut Session, ids: &[ClipId], at: Samples) {
+    let pairs: Vec<(ClipId, ClipId)> = ids
+        .iter()
+        .filter_map(|id| {
+            let (track, a) = s.find_clip(*id)?;
+            let b = crossfade_later(s.track(track)?.clips(), a).filter(|b| !ids.contains(&b.id))?;
+            (crossfade_cut(a, b) == at).then_some((a.id, b.id))
+        })
+        .collect();
+    for (a, b) in pairs {
+        if let Some(a) = s.find_clip_mut(a) {
+            a.trim_end_to(at);
+            a.fade_out = Fade::default();
+        }
+        if let Some(b) = s.find_clip_mut(b) {
+            b.trim_start_to(at);
+            b.fade_in = Fade::default();
+            b.cut = None;
+        }
+    }
+}
+
 /// Remove the clips `ids`, each whole, and rejoin the crossfade partners that stay at the cut they had with the removed
 /// clip: a later partner starts at the cut (its hidden head dropped from view, its fade-in cleared, no stored cut), an
 /// earlier one ends at it (its fade-out cleared). A partner that is removed too is not rejoined. In `shuffle` mode the
@@ -1337,17 +1365,16 @@ fn replace_crossfades(s: &mut Session, track: TrackId, range: Range, shape: Fade
     pl.sort();
     let mut reshaped = 0;
     let mut cut_back = Vec::new();
-    for i in 0..pl.clips.len().saturating_sub(1) {
-        let (Some(a), Some(b)) = (pl.clips.get(i), pl.clips.get(i + 1)) else { continue };
-        if !(plain(a) && plain(b) && crossfaded(a, b)) {
-            continue;
-        }
+    for j in 0..pl.clips.len() {
+        // The range ends inside the later clip of the pair it replaces.
+        let Some(b) = pl.clips.get(j).filter(|b| b.start < range.end && range.end < b.end()) else { continue };
+        // The pair the zone shows: a clip laid over the earlier one can sort between the two.
+        let Some(a) = earlier_partner(&pl.clips, b).filter(|a| plain(a) && plain(b)) else { continue };
+        let Some(i) = pl.clips.iter().position(|c| c.id == a.id) else { continue };
         let (zone, cut) = (Range::new(b.start, a.end()), crossfade_cut(a, b));
-        let prev_end = i.checked_sub(1).and_then(|p| pl.clips.get(p)).map_or(Samples::MIN, Clip::end);
-        let next_start = pl.clips.get(i + 2).map_or(Samples::MAX, |c| c.start);
         let holds_cut = range.start < cut && range.end > cut;
-        let around = range.start > a.start && range.end < b.end() && range.start >= prev_end && range.end <= next_start;
-        if !(holds_cut && around) {
+        let clear = !pl.clips.iter().any(|c| c.id != a.id && c.id != b.id && c.range().overlaps(&range));
+        if !(holds_cut && range.start > a.start && clear) {
             continue;
         }
         if range == zone {
@@ -1355,7 +1382,7 @@ fn replace_crossfades(s: &mut Session, track: TrackId, range: Range, shape: Fade
             if let Some(ca) = pl.clips.get_mut(i) {
                 ca.fade_out = Fade { len: zone.len().min(ca.length), shape, curvature: 0.0 };
             }
-            if let Some(cb) = pl.clips.get_mut(i + 1) {
+            if let Some(cb) = pl.clips.get_mut(j) {
                 cb.fade_in = Fade { len: zone.len().min(cb.length), shape, curvature: 0.0 };
             }
             reshaped += 1;
@@ -1367,7 +1394,7 @@ fn replace_crossfades(s: &mut Session, track: TrackId, range: Range, shape: Fade
             ca.fade_out = Fade::default();
             ca.fade_in = Fade::default();
         }
-        if let Some(cb) = pl.clips.get_mut(i + 1) {
+        if let Some(cb) = pl.clips.get_mut(j) {
             cb.trim_start_to(cut);
             cb.fade_in = Fade::default();
             cb.fade_out = Fade::default();
@@ -1435,14 +1462,23 @@ pub fn create_fades_keeping_crossfades(s: &mut Session, track: TrackId, range: R
     let mut made = 0;
     let mut xfaded: Vec<ClipId> = Vec::new();
     let n = pl.clips.len();
-    // Crossfades between adjacent clips whose boundary is inside the range.
-    for i in 0..n.saturating_sub(1) {
-        let (Some(a), Some(b)) = (pl.clips.get(i).cloned(), pl.clips.get(i + 1).cloned()) else { continue };
-        let boundary = a.end();
+    // Crossfades between clips that meet inside the range. A clip laid over the earlier one can sort between the two;
+    // one that reaches past the joint covers it, and there is no crossfade to make under it.
+    // How far the clips before `j` reach: short of its start, none ends there.
+    let mut far = Samples::MIN;
+    for j in 1..n {
+        far = pl.clips.get(j - 1).map_or(far, |c| far.max(c.end()));
+        let Some(b) = pl.clips.get(j).cloned() else { continue };
+        let boundary = b.start;
         // ponytail: the cut must be strictly inside the range (as it always was for clips that touch), so a
         // range that ends (or starts) exactly on it makes no crossfade before (after) the splice.
         // Upgrade: let it, with the crossfade on one side of the cut only.
-        if b.start == boundary && range.start < boundary && range.end > boundary {
+        if range.start < boundary && range.end > boundary && far >= boundary {
+            let Some(i) = (0..j).rev().find(|&i| pl.clips.get(i).is_some_and(|c| c.end() == boundary)) else { continue };
+            let Some(a) = pl.clips.get(i).cloned() else { continue };
+            if pl.clips.get(i + 1..j).unwrap_or_default().iter().any(|c| c.end() > boundary) {
+                continue;
+            }
             let before = boundary - range.start.max(a.start);
             let after = range.end.min(b.end()) - boundary;
             let a_handle = handles.iter().find(|h| h.0 == a.id).map_or(0, |h| h.1);
@@ -1454,10 +1490,10 @@ pub fn create_fades_keeping_crossfades(s: &mut Session, track: TrackId, range: R
             // The zone also keeps at least one sample of each clip outside it, past the fade the earlier
             // clip may already have coming in and the later one going out (else the later clip would
             // start with the earlier one, and the pair would no longer be a crossfade), and stops at the
-            // clips around the pair: the later clip may not start before any clip earlier than the
-            // earlier one ends, nor the earlier one end after any clip later than the later one starts.
-            let prev_end = pl.clips.iter().take(i).map(Clip::end).max().unwrap_or(Samples::MIN);
-            let next_start = pl.clips.iter().skip(i + 2).map(|c| c.start).min().unwrap_or(Samples::MAX);
+            // clips around the pair: the later clip may not start before any other clip earlier than it
+            // ends, nor the earlier one end after any clip later than the later one starts.
+            let prev_end = pl.clips.iter().take(j).filter(|c| c.id != a.id).map(Clip::end).max().unwrap_or(Samples::MIN);
+            let next_start = pl.clips.iter().skip(j + 1).map(|c| c.start).min().unwrap_or(Samples::MAX);
             let room_b = boundary.saturating_sub(a.start).saturating_sub(a.fade_in.len).saturating_sub(1).min(boundary.saturating_sub(prev_end));
             let room_a = b.end().saturating_sub(b.fade_out.len).saturating_sub(boundary).saturating_sub(1).min(next_start.saturating_sub(boundary));
             let ext_a = after.min(a_handle).min(room_a).max(0);
@@ -1471,7 +1507,7 @@ pub fn create_fades_keeping_crossfades(s: &mut Session, track: TrackId, range: R
                 ca.length += ext_a;
                 ca.fade_out = Fade { len: out_len.min(ca.length), shape, curvature: 0.0 };
             }
-            if let Some(cb) = pl.clips.get_mut(i + 1) {
+            if let Some(cb) = pl.clips.get_mut(j) {
                 let old = cb.start;
                 cb.trim_start_to(old - ext_b);
                 cb.fade_in = Fade { len: in_len.min(cb.length), shape, curvature: 0.0 };
@@ -1487,12 +1523,14 @@ pub fn create_fades_keeping_crossfades(s: &mut Session, track: TrackId, range: R
     // crossfades into, the end of one that crosses into the clip after it) is hidden in the zone: the
     // visible boundary is the cut. It takes no fade, so that the fades of a crossfade stay as long as
     // its overlap. A clip layered on top of another is no crossfade partner: its fades follow the range.
-    let hidden: Vec<(bool, bool)> = pl
-        .clips
+    let clips = &pl.clips;
+    // Only asked for the clips the loop below could fade: the ones an end of the range lies in.
+    let holds = |c: &Clip, at: Samples| c.start < at && at < c.end();
+    let hidden: Vec<(bool, bool)> = clips
         .iter()
-        .enumerate()
-        .map(|(i, c)| {
-            (i.checked_sub(1).and_then(|p| pl.clips.get(p)).is_some_and(|p| crossfaded(p, c)), pl.clips.get(i + 1).is_some_and(|n| crossfaded(c, n)))
+        .map(|c| {
+            let leads_out = |n: &Clip| crossfaded(c, n) && earlier_partner(clips, n).is_some_and(|a| a.id == c.id);
+            (holds(c, range.end) && earlier_partner(clips, c).is_some(), holds(c, range.start) && clips.iter().any(leads_out))
         })
         .collect();
     for (i, c) in pl.clips.iter_mut().enumerate().filter(|(_, c)| !xfaded.contains(&c.id)) {

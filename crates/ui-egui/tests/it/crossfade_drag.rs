@@ -959,6 +959,36 @@ fn a_clip_laid_over_a_zone_is_grabbed_instead_of_the_crossfade() {
 }
 
 #[test]
+fn a_clip_laid_over_a_zone_is_trimmed_instead_of_the_crossfade() {
+    // D (B_START + 4000, 10 000 long) lies inside the zone, on top of both clips. Its edges are the Trim tool's there,
+    // with the Smart tool too; beside it, the zone's edges are.
+    for tool in ["trim", "smart"] {
+        for (at, on_d) in [(B_START + 4200, true), (B_START + 13_800, true), (B_START + 400, false)] {
+            let (mut app, ctx, t, a, b) = crossfade(tool, 10 * SEC);
+            let d = app.engine.session_mut().new_clip_id();
+            let pl = app.engine.session_mut().track_mut(t).and_then(|t| t.playlist_mut()).unwrap();
+            pl.clips.push(Clip::audio(d, "d", SourceId(8), 0, B_START + 4000, 10_000));
+            pl.sort();
+            frame(&ctx, &mut app, vec![]);
+            frame(&ctx, &mut app, vec![]);
+            let (a0, b0) = (clip(&app, a), clip(&app, b));
+            let from = point(&app, t, at, 0.75);
+            press_and_pull(&ctx, &mut app, from, 8.0);
+            let took = match &app.gesture {
+                Some(Gesture::TrimStart { clip, .. } | Gesture::TrimEnd { clip, .. }) => Some(*clip),
+                Some(Gesture::TrimCrossfadeStart { clip, .. } | Gesture::TrimCrossfadeEnd { clip, .. }) => Some(*clip),
+                _ => None,
+            };
+            assert_eq!(took, Some(if on_d { d } else { b }), "{tool} at {at}: {:?}", app.gesture);
+            frame(&ctx, &mut app, vec![button(from + vec2(8.0, 0.0), false)]);
+            if on_d {
+                assert_eq!((clip(&app, a), clip(&app, b)), (a0, b0), "{tool} at {at}: the crossfade stays as it is");
+            }
+        }
+    }
+}
+
+#[test]
 fn a_zone_that_cannot_slide_is_grabbed_as_the_clips_it_is() {
     for how in ["stretched", "edit-locked"] {
         let (mut app, ctx, t, a, _) = crossfade("grabber", 10 * SEC);

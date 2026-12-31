@@ -364,6 +364,7 @@ fn cut_copy(e: &mut Engine, p: &Value, cut: bool, id: &str) -> Result<Value> {
         }
         ops::remove_clips_rejoining(s, ids, sh);
         leave_selection_at(s, shown.start);
+        cb.cut_from = Some(shown.start);
     } else if cut {
         let sh = shuffle(e.session());
         let s = e.session_mut();
@@ -677,18 +678,34 @@ fn extend_tracks(e: &mut Engine, dir: i64) -> Result<Value> {
     Ok(json!({"tracks": s.edit.selected_tracks}))
 }
 
+/// What Duplicate and Repeat place after `range` on each of `tracks`: the material inside it or, for clips selected in
+/// crossfades (`by_clips`), those clips as they show. A crossfade with its cut at the end of the range is butted there
+/// first, as the copy comes between its clips.
+fn copies_to_repeat(
+    s: &mut Session,
+    tracks: &[TrackId],
+    range: soundcraft_time::Range,
+    by_clips: Option<&[ClipId]>,
+) -> Vec<Vec<soundcraft_model::Clip>> {
+    let Some(ids) = by_clips else { return tracks.iter().map(|t| ops::copy_range(s, *t, range)).collect() };
+    let copies = tracks.iter().map(|t| ops::shown_clips(s, *t, ids, range.start)).collect();
+    ops::rejoin_at(s, ids, range.end);
+    copies
+}
+
 fn duplicate(e: &mut Engine, p: &Value) -> Result<Value> {
     let tracks = tracks_required(e, "edit.duplicate", p)?;
     let range = range_param(e, "edit.duplicate", p)?;
     if range.is_empty() {
         return Err(bad("edit.duplicate", "selection is empty"));
     }
+    let by_clips = crossfaded_selection(e, p);
     let sh = shuffle(e.session());
     let follow = e.session().edit.automation_follows_edit;
     let s = e.session_mut();
+    let copies = copies_to_repeat(s, &tracks, range, by_clips.as_deref());
     let mut n = 0;
-    for t in &tracks {
-        let clips = ops::copy_range(s, *t, range);
+    for (t, clips) in tracks.iter().zip(copies) {
         n += ops::paste(s, *t, range.end, &clips, range.len(), sh).map_err(|why| bad("edit.duplicate", why))?.len();
         if follow && let Some(tr) = s.track_mut(*t) {
             for l in &mut tr.automation {
@@ -710,10 +727,11 @@ fn repeat(e: &mut Engine, p: &Value) -> Result<Value> {
     if range.is_empty() {
         return Err(bad("edit.repeat", "selection is empty"));
     }
+    let by_clips = crossfaded_selection(e, p);
     let sh = shuffle(e.session());
     let s = e.session_mut();
-    for t in &tracks {
-        let clips = ops::copy_range(s, *t, range);
+    let copies = copies_to_repeat(s, &tracks, range, by_clips.as_deref());
+    for (t, clips) in tracks.iter().zip(copies) {
         for k in 1..=count {
             let at = range.start.saturating_add(range.len().saturating_mul(k));
             ops::paste(s, *t, at, &clips, range.len(), sh).map_err(|why| bad("edit.repeat", why))?;

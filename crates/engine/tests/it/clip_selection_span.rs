@@ -650,3 +650,67 @@ fn consolidating_or_separating_a_clip_of_a_crossfade_changes_nothing_you_hear() 
         }
     }
 }
+
+/// `pair` with a longer B and without the fades at the far ends, A at a level of 0.2 and B at 0.3, so that what plays
+/// says which clip it is.
+fn sounding_pair() -> (Engine, TrackId, ClipId, ClipId) {
+    let (mut e, t, a, b, _) = pair(0);
+    e.session_mut().find_clip_mut(a).unwrap().fade_in = Fade::default();
+    let later = e.session_mut().find_clip_mut(b).unwrap();
+    (later.fade_out, later.length) = (Fade::default(), 3000);
+    for (id, level) in [(1, 0.2), (2, 0.3)] {
+        let buf = craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![vec![level; 50_000]] };
+        e.session_mut().pool.insert(SourceId(id), std::sync::Arc::new(soundcraft_model::SourceAudio::new(buf)));
+    }
+    (e, t, a, b)
+}
+
+#[test]
+fn duplicating_the_earlier_clip_of_a_crossfade_plays_it_twice_and_then_the_later_one() {
+    for (command, times) in [("edit.duplicate", 1), ("edit.repeat", 1), ("edit.repeat", 2)] {
+        for mode in ["slip", "shuffle"] {
+            let why = format!("{command} {times} {mode}");
+            let (mut e, t, a, b) = sounding_pair();
+            let later = anchor(&clip(&e, b));
+            e.execute("edit.mode", &json!({"mode": mode})).unwrap();
+            select(&mut e, &[a]);
+            e.execute(command, &json!({"count": times})).unwrap();
+            let end = 1000 * (times + 1);
+            let sound = soundcraft_mix::render_clips(e.session(), t, Range::new(0, end + 300));
+            let wrong = sound[0].iter().enumerate().find(|(at, x)| (**x - if (*at as i64) < end { 0.2 } else { 0.3 }).abs() > 1e-3);
+            assert_eq!(wrong, None, "{why}: the first sample that isn't A up to {end} and B after it");
+            let moved = if mode == "shuffle" { 1000 * times } else { 0 };
+            let rest = e.session().track(t).unwrap().clips().iter().find(|c| c.source() == Some(SourceId(2))).map(anchor);
+            assert_eq!(rest, Some(later + moved), "{why}: B's audio");
+        }
+    }
+}
+
+#[test]
+fn duplicating_the_later_clip_of_a_crossfade_keeps_the_crossfade() {
+    for command in ["edit.duplicate", "edit.repeat"] {
+        let (mut e, t, _, b) = sounding_pair();
+        select(&mut e, &[b]);
+        let shown = selection(&e);
+        let before = soundcraft_mix::render_clips(e.session(), t, Range::new(0, shown.end));
+        e.execute(command, &json!({})).unwrap();
+        let after = soundcraft_mix::render_clips(e.session(), t, Range::new(0, shown.end + shown.len()));
+        assert_eq!(after[0][..shown.end as usize], before[0][..], "{command}: the crossfade and B play as before");
+        assert!(after[0][shown.end as usize..].iter().all(|x| (x - 0.3).abs() < 1e-3), "{command}: the copy is B at its level, from its start on");
+    }
+}
+
+#[test]
+fn in_relative_grid_a_cut_clip_pastes_back_where_it_showed() {
+    // On the grid of the clips' own edges: B shows from the cut (1000), 100 past the grid line its start (900) makes, and
+    // rejoining A at the cut makes the cut a grid line too.
+    let (mut e, t, _, b, _) = pair(0);
+    e.execute("edit.mode", &json!({"mode": "relative_grid"})).unwrap();
+    e.session_mut().edit.grid_clips_markers = true;
+    let before = anchor(&clip(&e, b));
+    select(&mut e, &[b]);
+    e.execute("edit.cut", &json!({})).unwrap();
+    e.execute("edit.paste", &json!({})).unwrap();
+    let pasted = e.session().track(t).unwrap().clips().iter().find(|c| c.source() == Some(SourceId(2))).unwrap();
+    assert_eq!((pasted.start, anchor(pasted)), (1000, before));
+}

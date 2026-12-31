@@ -810,7 +810,7 @@ fn zones_near<'a>(s: &Session, tl: Rect, clips: &'a [Clip], x: f32) -> Vec<Scree
 /// clip. Not one that can't slide (a clip edit-locked or stretched: the press is then the clips', as for any clip),
 /// nor one with another clip laid over it at that point, which is grabbed as the clip it is.
 pub(super) fn zone_under<'a>(s: &Session, tl: Rect, clips: &'a [Clip], x: f32) -> Option<(&'a Clip, &'a Clip)> {
-    let top = clips.iter().rev().find(|c| c.range().contains(sample_at(s, tl, x).max(0)))?;
+    let top = top_at(s, tl, clips, x)?;
     zones_near(s, tl, clips, x)
         .into_iter()
         .filter(|z| z.grabs(x))
@@ -818,6 +818,12 @@ pub(super) fn zone_under<'a>(s: &Session, tl: Rect, clips: &'a [Clip], x: f32) -
         .filter(|z| ops::crossfade_slide(s, z.later.id, 0).is_some())
         .min_by(|p, q| (x - p.cut).abs().total_cmp(&(x - q.cut).abs()))
         .map(|z| (z.earlier, z.later))
+}
+
+/// The clip on top at `x`.
+fn top_at<'a>(s: &Session, tl: Rect, clips: &'a [Clip], x: f32) -> Option<&'a Clip> {
+    let at = sample_at(s, tl, x).max(0);
+    clips.iter().rev().find(|c| c.range().contains(at))
 }
 
 /// An edge of a crossfade's zone that the Trim tool pulls.
@@ -834,10 +840,14 @@ pub(super) struct ZoneEdge {
     pub(super) centre: bool,
 }
 
-/// The zone edge nearest to the pointer at `x`, when it is in a zone or within grabbing distance of one.
+/// The zone edge nearest to the pointer at `x`, when it is in a zone or within grabbing distance of one. Not of a zone
+/// with another clip laid over it at that point, which is trimmed as the clip it is (as the Grabber takes it, see
+/// [`zone_under`]).
 pub(super) fn zone_edge_at(s: &Session, tl: Rect, clips: &[Clip], x: f32) -> Option<ZoneEdge> {
+    let top = top_at(s, tl, clips, x);
     zones_near(s, tl, clips, x)
         .into_iter()
+        .filter(|z| top.is_none_or(|top| z.earlier.id == top.id || z.later.id == top.id))
         .flat_map(|z| {
             let centre = z.narrow() && (x - z.cut).abs() < ZONE_CENTRE;
             [(z.later.id, true, z.later.start, z.left, centre), (z.later.id, false, z.earlier.end(), z.right, centre)]
