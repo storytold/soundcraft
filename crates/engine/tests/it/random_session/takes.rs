@@ -202,8 +202,17 @@ fn audio_take(e: &mut Engine, d: &mut Dice, dir: &Path) -> Result<Option<Done>, 
         played.push((*track, parts, stem));
     }
     let loops = pass.looped.then(|| pass.range.map(|r| r.len())).flatten();
-    let plan =
-        io::Recording { start: pass.start, pass: loops, punch: pass.range, placement_offset: 0, record_offset: 0, rate, takes, new_playlists: false };
+    let plan = io::Recording {
+        start: pass.start,
+        pass: loops,
+        punch: pass.range,
+        placement_offset: 0,
+        record_offset: 0,
+        rate,
+        takes,
+        new_playlists: false,
+        placed: Vec::new(),
+    };
     let placed = io::finish_recording(e, &plan, files);
     if !placed.load_errors.is_empty() {
         return wrong("a take can't be read", placed.load_errors.join("; "));

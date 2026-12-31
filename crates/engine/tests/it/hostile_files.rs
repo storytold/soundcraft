@@ -310,6 +310,18 @@ fn a_damaged_view_opens_in_the_range_the_view_commands_keep() {
         e.execute(cmd, &json!({param: opened[key]})).unwrap();
         assert_eq!(serde_json::to_value(e.session().edit.zoom).unwrap(), opened, "{key} = {value}");
     }
+    let key = soundcraft_engine::MIDI_ZOOM_KEY;
+    for value in [json!(1e300), json!(-1.0)] {
+        let mut v = good.clone();
+        v["edit"]["values"][key] = value.clone();
+        std::fs::write(&path, v.to_string()).unwrap();
+        let mut e = Engine::default();
+        e.execute("session.open", &json!({"path": path})).unwrap();
+        let opened = soundcraft_engine::midi_zoom(&e.session().edit);
+        let values = e.session().edit.values.clone();
+        e.execute("view.midi_zoom", &json!({"value": opened})).unwrap();
+        assert_eq!(e.session().edit.values, values, "{key} = {value}");
+    }
 }
 
 /// The commands that read a session file: Open, Import Session Data, New from a template and the list of

@@ -3,7 +3,7 @@
 //! The selectors are labelled combo boxes, list the
 //! ports (one that is unplugged says so), mark channels other tracks use with text, run
 //! `track.midi_output`, and work from the keyboard.
-use egui::accesskit::Role;
+use egui::accesskit::{Role, Toggled};
 use egui::{Key, vec2};
 use egui_kittest::Harness;
 use egui_kittest::kittest::{NodeT, Queryable};
@@ -70,13 +70,18 @@ fn choosing_a_port_and_a_channel_in_the_mix_window_routes_the_track() {
     h.key_press(Key::Escape);
     h.run_steps(2);
     open_in_mix(&mut h, "Synth");
+    assert_eq!(h.get_by_label("No MIDI output").accesskit_node().toggled(), Some(Toggled::True));
+    assert!(h.get_by_label("10").accesskit_node().is_disabled());
     h.get_by_label("UM-ONE").click();
     h.run_steps(3);
     assert_eq!(output(&h, "Synth").as_deref(), Some("MIDI:1:UM-ONE"));
     assert_eq!(selector_value(&h, "Synth"), "UM-ONE ch 1");
+    assert_eq!(h.get_by_label("UM-ONE").accesskit_node().toggled(), Some(Toggled::True));
+    assert!(!h.get_by_label("10").accesskit_node().is_disabled());
     h.get_by_label("10").click();
     h.run_steps(3);
     assert_eq!(output(&h, "Synth").as_deref(), Some("MIDI:10:UM-ONE"));
+    assert_eq!(h.get_by_label("10").accesskit_node().toggled(), Some(Toggled::True));
     // Another track on the same port sees channel 10 marked in words, not only by its look.
     h.key_press(Key::Escape);
     h.run_steps(2);

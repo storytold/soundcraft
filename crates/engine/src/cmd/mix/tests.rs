@@ -771,6 +771,167 @@ fn live_input_states_of_restored_tracks_start_disabled() {
     assert!(e.session().track(b).unwrap().mixer.input_monitor);
 }
 
+/// During a record pass an audio track keeps its record enable, and a record-enabled one its input
+/// (its take file is open); a MIDI or instrument track changes both. A call that also names a MIDI
+/// track changes that one and lists the audio tracks it left.
+#[test]
+fn a_record_pass_keeps_the_audio_tracks_arm_and_input() {
+    let mut e = Engine::default();
+    let new = |e: &mut Engine, kind: &str| TrackId(e.execute("track.new", &json!({"kind": kind})).unwrap()["tracks"][0].as_u64().unwrap());
+    let (mic, spare, keys) = (new(&mut e, "audio"), new(&mut e, "audio"), new(&mut e, "instrument"));
+    e.execute("mix.record_arm", &json!({"tracks": [mic.0], "value": true})).unwrap();
+    e.transport.recording = true;
+    let arm = |e: &Engine, t: TrackId| e.session().track(t).unwrap().mixer.record_arm;
+    let refused = |r: Result<Value>| matches!(r, Err(EngineError::Disabled(..)));
+    assert!(refused(e.execute("mix.record_arm", &json!({"tracks": [mic.0], "value": false}))), "taking the recording track out");
+    assert!(refused(e.execute("mix.record_arm", &json!({"tracks": [spare.0], "value": true}))), "putting another audio track in");
+    assert!(arm(&e, mic) && !arm(&e, spare));
+    assert!(refused(e.execute("track.input", &json!({"tracks": [mic.0], "input": "In 2"}))), "the recording track's input");
+    assert_ne!(e.session().track(mic).unwrap().mixer.input, soundcraft_model::Route::Hardware("In 2".into()));
+    // A MIDI track changes; an audio track named with it stays as it was.
+    let r = e.execute("mix.record_arm", &json!({"tracks": [spare.0, keys.0], "value": true})).unwrap();
+    assert_eq!(r["unchanged"], json!([spare.0]));
+    assert!(arm(&e, keys) && !arm(&e, spare));
+    e.execute("track.input", &json!({"tracks": [keys.0], "input": "MIDI:2:*"})).unwrap();
+    e.execute("track.input", &json!({"tracks": [spare.0], "input": "In 3"})).unwrap();
+    // After the pass all of it changes again.
+    e.transport.recording = false;
+    e.execute("mix.record_arm", &json!({"tracks": [mic.0], "value": false})).unwrap();
+    e.execute("track.input", &json!({"tracks": [mic.0], "input": "In 2"})).unwrap();
+    assert!(!arm(&e, mic));
+}
+
+/// During a pass, R on a selection that holds an audio track decides by the tracks it can change:
+/// an unarmed audio track left as it was does not keep a second press from taking the MIDI track
+/// out again.
+#[test]
+fn a_toggle_during_a_pass_goes_by_the_tracks_it_can_change() {
+    let mut e = Engine::default();
+    let new = |e: &mut Engine, kind: &str| TrackId(e.execute("track.new", &json!({"kind": kind})).unwrap()["tracks"][0].as_u64().unwrap());
+    let (mic, keys) = (new(&mut e, "audio"), new(&mut e, "instrument"));
+    e.transport.recording = true;
+    let arm = |e: &Engine, t: TrackId| e.session().track(t).unwrap().mixer.record_arm;
+    let r = e.execute("mix.record_arm", &json!({"tracks": [mic.0, keys.0]})).unwrap();
+    assert_eq!((r["value"].clone(), r["unchanged"].clone()), (json!(true), json!([mic.0])));
+    assert!(arm(&e, keys) && !arm(&e, mic));
+    let r = e.execute("mix.record_arm", &json!({"tracks": [mic.0, keys.0]})).unwrap();
+    assert_eq!(r["value"], json!(false), "the second press takes the MIDI track out");
+    assert!(!arm(&e, keys) && !arm(&e, mic));
+    // Only audio tracks named: still refused, whichever way the toggle would go.
+    assert!(matches!(e.execute("mix.record_arm", &json!({"tracks": [mic.0]})), Err(EngineError::Disabled(..))));
+}
+
+/// During a pass, R on an audio track grouped with a MIDI track goes by the MIDI track its group
+/// reaches: a second press takes that track out again.
+#[test]
+fn a_toggle_during_a_pass_goes_by_the_midi_tracks_a_group_reaches() {
+    let mut e = Engine::default();
+    let new = |e: &mut Engine, kind: &str| TrackId(e.execute("track.new", &json!({"kind": kind})).unwrap()["tracks"][0].as_u64().unwrap());
+    let (mic, keys) = (new(&mut e, "audio"), new(&mut e, "instrument"));
+    e.execute("track.group", &json!({"tracks": [mic.0, keys.0]})).unwrap();
+    e.transport.recording = true;
+    let arm = |e: &Engine, t: TrackId| e.session().track(t).unwrap().mixer.record_arm;
+    let r = e.execute("mix.record_arm", &json!({"tracks": [mic.0]})).unwrap();
+    assert_eq!((r["value"].clone(), r["unchanged"].clone()), (json!(true), json!([mic.0])));
+    assert!(arm(&e, keys) && !arm(&e, mic));
+    let r = e.execute("mix.record_arm", &json!({"tracks": [mic.0]})).unwrap();
+    assert_eq!(r["value"], json!(false), "the second press takes the grouped MIDI track out");
+    assert_eq!(r["unchanged"], json!([mic.0]), "the audio track that was clicked is still left as it was");
+    assert!(!arm(&e, keys) && !arm(&e, mic));
+}
+
+/// During a pass, `unchanged` lists an audio track once however many named tracks reach it, and a
+/// call naming a MIDI track that already is as asked is not refused over the audio track with it.
+#[test]
+fn a_record_pass_lists_a_left_audio_track_once_and_accepts_a_midi_track_already_as_asked() {
+    let mut e = Engine::default();
+    let new = |e: &mut Engine, kind: &str| TrackId(e.execute("track.new", &json!({"kind": kind})).unwrap()["tracks"][0].as_u64().unwrap());
+    let (mic, keys, pad) = (new(&mut e, "audio"), new(&mut e, "instrument"), new(&mut e, "instrument"));
+    e.execute("track.group", &json!({"tracks": [mic.0, keys.0, pad.0]})).unwrap();
+    e.transport.recording = true;
+    for tracks in [[mic.0, keys.0], [keys.0, pad.0]] {
+        let r = e.execute("mix.record_arm", &json!({"tracks": tracks, "value": true})).unwrap();
+        assert_eq!(r["unchanged"], json!([mic.0]), "{tracks:?}");
+    }
+    let r = e.execute("mix.record_arm", &json!({"tracks": [keys.0], "value": true})).unwrap();
+    assert_eq!(r["unchanged"], json!([mic.0]));
+    // Naming only the audio track asks for what cannot be done.
+    assert!(matches!(e.execute("mix.record_arm", &json!({"tracks": [mic.0], "value": true})), Err(EngineError::Disabled(..))));
+}
+
+/// Undo and Redo during a pass leave a recording audio track's input (and the bus it is) as it is;
+/// other tracks' inputs follow the history, and after the pass so does that one, whether or not
+/// the steps undone during the pass were redone in it.
+#[test]
+fn undo_and_redo_during_a_pass_keep_the_recording_audio_tracks_input() {
+    use soundcraft_model::Route;
+    for (in_use, redo_in_pass) in [("In 2", true), ("In 2", false), ("Talkback", true), ("Talkback", false)] {
+        let case = format!("{in_use}, redone in the pass: {redo_in_pass}");
+        let mut e = Engine::default();
+        let new = |e: &mut Engine| TrackId(e.execute("track.new", &json!({})).unwrap()["tracks"][0].as_u64().unwrap());
+        let (mic, spare) = (new(&mut e), new(&mut e));
+        let input = |e: &Engine, t: TrackId| e.session().track(t).unwrap().mixer.input.clone();
+        let first = input(&e, mic);
+        let spare_first = input(&e, spare);
+        e.execute("track.input", &json!({"tracks": [mic.0], "input": in_use, "create_bus": true})).unwrap();
+        e.execute("track.input", &json!({"tracks": [spare.0], "input": "In 3"})).unwrap();
+        e.execute("mix.record_arm", &json!({"tracks": [mic.0], "value": true})).unwrap();
+        e.transport.recording = true;
+        let recorded = input(&e, mic);
+        for _ in 0..2 {
+            assert!(e.undo());
+            assert_eq!(input(&e, mic), recorded, "{case}: undo");
+        }
+        assert_eq!(input(&e, spare), spare_first, "{case}: a track not in record follows Undo");
+        if let Route::Bus(bus) = recorded {
+            assert!(e.session().bus(bus).is_some(), "{case}: the bus it records from stays");
+            assert!(e.session().next_id > bus.0, "{case}: and its id is not handed out again");
+        }
+        let redo_both = |e: &mut Engine| {
+            for _ in 0..2 {
+                assert!(e.redo());
+                assert_eq!(input(e, mic), recorded, "{case}: redo");
+            }
+        };
+        if redo_in_pass {
+            redo_both(&mut e);
+        }
+        e.transport.recording = false;
+        if !redo_in_pass {
+            redo_both(&mut e);
+        }
+        for _ in 0..2 {
+            assert!(e.undo());
+        }
+        assert_eq!(input(&e, mic), first, "{case}: after the pass Undo restores the input");
+        assert!(e.session().bus_by_name("Talkback").is_none(), "{case}");
+    }
+}
+
+/// Undo and Redo during a pass keep the bus a recording track listens to without leaving its id in
+/// the history: after the pass, undoing the input change takes the session back to the saved one.
+#[test]
+fn undoing_a_bus_input_changed_before_a_pass_leaves_the_session_clean_after_it() {
+    for redo_in_pass in [false, true] {
+        let mut e = Engine::default();
+        let mic = TrackId(e.execute("track.new", &json!({})).unwrap()["tracks"][0].as_u64().unwrap());
+        e.mark_clean();
+        e.execute("track.input", &json!({"tracks": [mic.0], "input": "Talkback", "create_bus": true})).unwrap();
+        e.execute("mix.record_arm", &json!({"tracks": [mic.0], "value": true})).unwrap();
+        e.transport.recording = true;
+        assert!(e.undo());
+        if redo_in_pass {
+            assert!(e.redo());
+        }
+        e.transport.recording = false;
+        if !redo_in_pass {
+            assert!(e.redo());
+        }
+        assert!(e.undo());
+        assert!(!e.is_dirty(), "redone in the pass: {redo_in_pass}");
+    }
+}
+
 /// Sends go to output paths as well as busses: `mix.send` with `output` names the main
 /// path or a path in I/O Setup; an interface pair's default name ("Out 9-10") with no path of that
 /// name is refused and makes no path. One undo takes back the send; a renamed path keeps its sends;
@@ -3689,6 +3850,37 @@ fn live_toggles_can_leave_mix_groups_out() {
     }
 }
 
+/// While a plugin is tried nobody knows its parameters: automation goes on in the lanes it has, and starts none that
+/// may turn out to be another parameter's.
+#[test]
+fn a_plugin_being_tried_gets_no_new_lanes() {
+    crate::cmd::clap::leave_out_system_plugin_folders();
+    let mut e = Engine::default();
+    e.execute("track.new", &json!({})).unwrap();
+    let t = e.session().tracks[0].id;
+    let id = "clap:test.tried-for-automation";
+    let write = |e: &mut Engine, param: &str| {
+        e.execute("automation.write_range", &json!({"track": t.0, "param": format!("plugin:a:{param}"), "start": 0, "end": 50, "value": 0.5}))
+    };
+    e.execute("mix.insert", &json!({"track": t.0, "slot": 0, "plugin": "gain"})).unwrap();
+    e.session_mut().track_mut(t).unwrap().mixer.inserts[0].as_mut().unwrap().plugin = id.into();
+    write(&mut e, "7").unwrap();
+    let lanes = |e: &Engine| e.session().track(t).unwrap().automation.len();
+    let before = lanes(&e);
+
+    soundcraft_dsp::load_turn::put_off(id);
+    write(&mut e, "7").unwrap();
+    assert!(write(&mut e, "Cutoff").unwrap_err().to_string().contains("yet"));
+    let all = json!({"track": t.0, "start": 0, "end": 50});
+    let refused = e.execute("automation.write_to_all", &all).unwrap_err().to_string();
+    assert!(refused.contains("yet"), "its value isn't in the session: {refused}");
+    e.session_mut().track_mut(t).unwrap().view = "plugin:a:7".into();
+    assert!(e.execute("automation.write_to_current", &all).unwrap_err().to_string().contains("yet"));
+    assert_eq!(lanes(&e), before);
+    soundcraft_dsp::load_turn::done(id);
+    e.execute("automation.write_to_all", &all).unwrap();
+}
+
 /// One drag to an end of the range and back leaves the balance of the group as it was; one Undo takes it all back.
 #[test]
 fn a_drag_to_the_end_and_back_keeps_the_balance_of_the_group() {
@@ -4234,4 +4426,100 @@ fn insert_active_flips_or_sets_one_plugin_and_keeps_the_rest_of_it() {
     }
     assert!(!held(&e).active);
     e.execute("mix.insert_active", &json!({"tracks": ["Vox"], "slot": 1, "value": true})).unwrap();
+}
+
+#[test]
+fn a_linked_delay_moves_both_sides_and_unlinks_without_a_change() {
+    let mut e = Engine::new(Session::default());
+    let t = e.session_mut().add_track(TrackKind::Audio, ChannelFormat::Stereo, Some("Delay"));
+    e.execute("mix.insert", &json!({"track": t.0, "slot": 0, "plugin": "mod_delay"})).unwrap();
+    // As an old song has it: only the settings there were.
+    let ins = e.session_mut().track_mut(t).unwrap().mixer.inserts[0].as_mut().unwrap();
+    ins.params = [("time".to_string(), 400.0)].into();
+    let value = |e: &Engine, id: &str| e.session().track(t).unwrap().mixer.inserts[0].as_ref().unwrap().params.get(id).copied();
+    let r = e.execute("mix.insert_params", &json!({"track": t.0, "slot": 0, "params": {"feedback": 60}})).unwrap();
+    assert_eq!((r["set"].as_u64(), value(&e, "right_feedback")), (Some(1), Some(60.0)));
+    e.execute("mix.insert_param", &json!({"track": t.0, "slot": 0, "param": "link", "value": "Off"})).unwrap();
+    assert_eq!((value(&e, "right_time"), value(&e, "right_feedback")), (Some(400.0), Some(60.0)));
+    e.execute("mix.insert_param", &json!({"track": t.0, "slot": 0, "param": "right_time", "value": 100})).unwrap();
+    assert_eq!((value(&e, "time"), value(&e, "right_time")), (Some(400.0), Some(100.0)));
+    e.execute("edit.undo", &json!({})).unwrap();
+    e.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!((value(&e, "link"), value(&e, "right_time")), (None, None), "one step for both sides");
+}
+
+#[test]
+fn a_linked_delay_is_inserted_with_both_sides_alike() {
+    let mut e = Engine::new(Session::default());
+    let t = e.session_mut().add_track(TrackKind::Audio, ChannelFormat::Stereo, Some("Delay"));
+    let mut times = |params: Value| {
+        e.execute("mix.insert", &json!({"track": t.0, "slot": 0, "plugin": "mod_delay", "params": params})).unwrap();
+        let ins = e.session().track(t).unwrap().mixer.inserts[0].as_ref().unwrap();
+        (ins.params["time"], ins.params["right_time"])
+    };
+    assert_eq!(times(json!({"time": 500})), (500.0, 500.0));
+    assert_eq!(times(json!({"right_time": 500})), (500.0, 500.0));
+    assert_eq!(times(json!({"time": 500, "link": 0})), (500.0, 500.0));
+    assert_eq!(times(json!({"time": 500, "right_time": 100, "link": 0})), (500.0, 100.0));
+}
+
+#[test]
+fn a_grouped_delay_keeps_its_own_right_side_unless_it_is_linked_itself() {
+    let mut e = Engine::new(Session::default());
+    let tracks = [0, 1].map(|_| e.session_mut().add_track(TrackKind::Audio, ChannelFormat::Stereo, None));
+    for (t, params) in tracks.iter().zip([json!({}), json!({"link": 0, "right_time": 100})]) {
+        e.execute("mix.insert", &json!({"track": t.0, "slot": 0, "plugin": "mod_delay", "params": params})).unwrap();
+    }
+    e.execute("track.group", &json!({"tracks": [tracks[0].0, tracks[1].0], "attributes": ["insert_a_controls"]})).unwrap();
+    e.execute("mix.insert_param", &json!({"track": tracks[0].0, "slot": 0, "param": "time", "value": 500})).unwrap();
+    let times = tracks.map(|t| {
+        let ins = e.session().track(t).unwrap().mixer.inserts[0].as_ref().unwrap();
+        (ins.params["time"], ins.params["right_time"])
+    });
+    assert_eq!(times, [(500.0, 500.0), (500.0, 100.0)]);
+}
+
+#[test]
+fn opening_a_legacy_mod_delay_fills_in_missing_right_settings() {
+    let legacy_session = || {
+        let mut s = Session::default();
+        let t = s.add_track(TrackKind::Audio, ChannelFormat::Stereo, Some("Delay"));
+        let mut ins = soundcraft_model::Insert::new("mod_delay");
+        ins.params = [("time".to_string(), 400.0)].into();
+        s.track_mut(t).unwrap().mixer.inserts[0] = Some(ins);
+        // An insert that already stores `link` is not a pre-PR insert and is left alone.
+        let mut unlinked = soundcraft_model::Insert::new("mod_delay");
+        unlinked.params = [("time".to_string(), 400.0), ("link".to_string(), 0.0)].into();
+        s.track_mut(t).unwrap().mixer.inserts[1] = Some(unlinked);
+        // A missing right id is filled while an existing right id is preserved.
+        let mut partial = soundcraft_model::Insert::new("mod_delay");
+        partial.params = [("time".to_string(), 400.0), ("feedback".to_string(), 55.0), ("right_time".to_string(), 125.0)].into();
+        s.track_mut(t).unwrap().mixer.inserts[2] = Some(partial);
+        (s, t)
+    };
+    let check = |e: &Engine, t: TrackId| {
+        let val = |slot: usize, id: &str| e.session().track(t).unwrap().mixer.inserts[slot].as_ref().unwrap().params.get(id).copied();
+        assert_eq!((val(0, "time"), val(0, "right_time"), val(0, "link")), (Some(400.0), Some(400.0), None));
+        assert_eq!((val(1, "time"), val(1, "right_time"), val(1, "link")), (Some(400.0), None, Some(0.0)));
+        assert_eq!((val(2, "right_time"), val(2, "right_feedback")), (Some(125.0), Some(55.0)));
+    };
+    // Engine::new
+    let (s, t) = legacy_session();
+    let mut e = Engine::new(s);
+    check(&e, t);
+    // Engine::replace_session
+    let (s2, t2) = legacy_session();
+    e.replace_session(s2);
+    check(&e, t2);
+    // file.import_session_data
+    let (donor, _) = legacy_session();
+    let dir = std::env::temp_dir().join(format!("soundcraft-legacy-mod-delay-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("donor.json");
+    std::fs::write(&path, serde_json::to_string(&donor).unwrap()).unwrap();
+    let mut target = Engine::new(Session::default());
+    target.execute("file.import_session_data", &json!({"path": path.to_string_lossy()})).unwrap();
+    let imported = target.session().track_by_name("Delay").unwrap().id;
+    check(&target, imported);
+    let _ = std::fs::remove_dir_all(&dir);
 }
