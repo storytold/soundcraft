@@ -151,7 +151,7 @@ computer's own disks:
 | `agent.folders` | `{}` | The folders an agent request may open (`read_folder`) and save (`write_folder`) files in; on `--control`, `unrestricted: true`. |
 | `engine.execute {command: "ui.agent_settings"}` | `{controlPort?, readRoot?, writeRoot?, whenAppClosed?}` | The agent settings of Settings › AI Agents and where the agents channel stands; with params, saves them. Refused for agents. |
 
-Scripted input (`ui.click`, `ui.drag`, `ui.scroll`, `ui.zoom`, `ui.key`, `ui.text`, `ui.move`) queues at most 4096 waiting events; a request that would exceed that bound fails with `synthetic input queue full` instead of growing the queue. A gesture's reply is delivered only after a UI pass has applied all of its events. Requests that follow it on the same connection (inspect, engine commands, screenshots) are therefore ordered after the gesture; requests already queued behind an undelivered gesture wait as well. If no UI pass can deliver the gesture within 15 s, it is canceled with `synthetic input was not delivered` and the request chain continues. Scripted input is automation, not a clipboard action: copy/selection commands it triggers are not published to the OS clipboard or PRIMARY selection.
+Scripted input (`ui.click`, `ui.drag`, `ui.scroll`, `ui.zoom`, `ui.key`, `ui.text`, `ui.move`) queues at most 4096 waiting events; a request that would exceed that bound fails with `synthetic input queue full` instead of growing the queue. A gesture's reply is delivered only after a UI pass has applied all of its events. Requests that follow it on the same connection (inspect, engine commands, screenshots) are therefore ordered after the gesture; requests already queued behind an undelivered gesture wait as well. If no UI pass can deliver the gesture within 15 s, it is canceled with `synthetic input was not delivered` and the request chain continues. Scripted input is automation, not a clipboard action: copy/selection commands it triggers are not published to the OS clipboard or PRIMARY selection. A command that renders a lot of audio (Consolidate, AudioSuite) goes on in the background when scripted input starts it, as it does for a person, and edits are refused until it is done; `engine.execute` and `ui.menu.invoke` answer when it is done.
 
 A save (`session.save`, `session.save_as`, `session.save_copy`, `session.save_template`) asks every hosted plugin for its current settings first. When one can't give them, the file is written with the settings the session last had for it, and the reply names it in `unread_plugins` (`[{plugin, track}]`) with a sentence in `warning`; the status line says the same.
 
@@ -294,7 +294,8 @@ or `"instrument"`. `window.plugin_close {"track","slot"}` closes a window. `wind
 window toggle does; making one reusable makes the old reusable window kept. Each reply gives the
 slot's `window` (`"reusable"`, `"kept"` or null) and every open window in `windows`. These are
 the window's own commands: `soundcraft-cli run` and a headless MCP session answer that they need
-the open SoundCraft window. A slot whose plugin isn't installed has no window: `window.plugin`
+the open SoundCraft window. (`transport.play` and `transport.record` work there with `seconds`; see
+[midi-input.md](midi-input.md#5-without-the-window).) A slot whose plugin isn't installed has no window: `window.plugin`
 refuses it. A plugin's own editor belongs to its slot's window: picking a hosted plugin for an
 insert opens both, and so does every click or `window.plugin` that puts its slot into a window; the
 editor closes when the slot leaves the window (Hide All Floating

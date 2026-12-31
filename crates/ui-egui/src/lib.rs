@@ -52,6 +52,7 @@ pub mod panels;
 pub mod plugin_browser;
 pub mod plugin_manager;
 pub mod plugin_slot;
+pub mod plugin_thumbnails;
 pub mod plugin_windows;
 pub mod preferences;
 pub mod shortcuts;
@@ -64,6 +65,7 @@ pub mod updates_ui;
 pub mod video_track;
 pub mod waveform;
 pub mod widgets;
+pub mod work;
 
 use serde_json::{Value, json};
 use soundcraft_engine::{Engine, TransportRequest};
@@ -815,6 +817,9 @@ struct TakeEnd {
     /// No Stop the user asked for ended the pass (the device went, the disk failed, the session
     /// closes): every loop pass it reached is kept.
     unasked: bool,
+    /// Stop moved the selection along before the take was placed: the edit and timeline selections of the pass, and where
+    /// they went.
+    followed: Option<((Range, Range), Range)>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -922,6 +927,8 @@ pub struct SoundApp {
     /// What the last Stop found wrong with a take's files, or met writing it (each as the status shows it, and the
     /// words that say it), for the status of a stop the app makes on its own.
     stop_note: Vec<(String, String)>,
+    /// The status of the last stop the app made on its own during a take, until the next take ends.
+    stopped_take: Option<String>,
     /// The refusal of Play or Record on a lost output last shown, and whether a Record was refused
     /// since the last Stop (a Play then is the same record attempt: Record, then Play).
     lost_refusal: Option<(String, bool)>,
@@ -1369,6 +1376,8 @@ pub struct SoundApp {
     pub(crate) stems: Option<bounce::StemsExport>,
     /// Audio files importing in the background (issue #597).
     pub imports: import::Imports,
+    /// The command rendering audio in the background.
+    pub work: work::Works,
     /// The session being read in the background, to open next.
     pub opening: opening::Opening,
     #[cfg(any(unix, windows))]

@@ -13,6 +13,9 @@ craft-audio.workspace = true
 soundcraft-model.workspace = true
 soundcraft-mix.workspace = true
 soundcraft-dsp.workspace = true
+# `headless` runs the engine's commands on the devices.
+soundcraft-engine.workspace = true
+serde_json.workspace = true
 log.workspace = true
 serde.workspace = true
 web-time.workspace = true
