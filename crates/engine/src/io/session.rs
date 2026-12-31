@@ -653,7 +653,13 @@ pub(super) fn load_session(
     reader.rate = s.sample_rate.hz();
     progress.begin(&s);
     let mut order: Vec<_> = s.sources.iter_mut().collect();
-    order.sort_by_key(|x| !samples.contains(&x.id));
+    // Then what can't play from disk, so that a file that can doesn't take the memory it needs.
+    let rate = reader.rate;
+    let streams = |x: &Source| {
+        use soundcraft_model::FileFormat::{Aiff, Mxf, Wav};
+        x.sample_rate == rate && matches!(x.format, Wav | Aiff | Mxf)
+    };
+    order.sort_by_key(|x| (!samples.contains(&x.id), streams(x)));
     for src in order {
         progress.check()?;
         let from = followed_from(&src.path, links, origin);
@@ -4162,6 +4168,27 @@ mod open_tests {
         save_session(&mut e, &dir.join("Other/Song.scraft").to_string_lossy()).unwrap();
         assert_eq!(from_disk(&e)[3], Some(true));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A file that can't play from disk gets its memory before the ones that can, wherever the session names it.
+    #[test]
+    fn a_file_that_cannot_stream_opens_before_those_that_can() {
+        let dir = tempfile::tempdir().unwrap();
+        let audio = AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.25; 480]] };
+        let mut s = Session::default();
+        for (name, format) in [("a.wav", FileFormat::Wav), ("b.wav", FileFormat::Wav), ("c.flac", FileFormat::Flac)] {
+            let encode = if format == FileFormat::Flac { craft_audio::EncodeFormat::Flac } else { craft_audio::EncodeFormat::Wav };
+            std::fs::write(dir.path().join(name), craft_audio::encode(&audio, &EncodeOptions::new(encode)).unwrap()).unwrap();
+            add_source(&mut s, name, audio.clone(), Some(name), format);
+        }
+        let path = dir.path().join("Song.scraft");
+        std::fs::write(&path, s.to_json().unwrap()).unwrap();
+        let _room = crate::io::SessionAudioLimit::set(700);
+        let mut e = Engine::default();
+        assert_eq!(open_session(&mut e, &path).unwrap(), Vec::<String>::new());
+        let s = e.session();
+        let from_disk: Vec<_> = s.sources.iter().map(|x| soundcraft_mix::streamed(s.pool.get(x.id).unwrap()).is_some()).collect();
+        assert_eq!(from_disk, [true, true, false]);
     }
 
     /// #882: many small files in a browser session are held to one limit too, and what a bundle may
