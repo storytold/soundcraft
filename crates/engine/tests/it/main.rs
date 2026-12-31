@@ -49,6 +49,7 @@ mod muted_clip_audio;
 mod muted_midi_export;
 mod new_track_rows;
 mod paste_tracks;
+mod patterns;
 mod playlist_copies;
 mod plugin_presets;
 #[cfg(windows)]
@@ -77,3 +78,4 @@ mod width_pan;
 
 #[cfg(any(unix, windows))]
 mod media_relink;
+mod track_bounce;

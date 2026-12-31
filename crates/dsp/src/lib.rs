@@ -14,6 +14,7 @@
 //! Audio is planar `f32`: `io[channel][frame]`.
 
 pub mod biquad;
+pub mod follow;
 pub mod load_turn;
 pub mod meter;
 pub mod offline;
@@ -31,6 +32,7 @@ pub use offline::FadeShape;
 pub use osc::Waveform;
 pub use plugins::cleanq::{cleanq_band_response, cleanq_response};
 pub use plugins::eq::{eq1_response, eq7_response};
+pub use plugins::modulation::{linked_side_pairs, linked_sides, mod_delay_times};
 pub use view::{ChoiceIs, EqBand, EqView, PluginView};
 
 use std::sync::Arc;
@@ -357,6 +359,16 @@ pub trait Plugin: Send {
         self.admit_param(id, value)
     }
     fn param(&self, id: &str) -> Option<f32>;
+    /// Whether the plugin takes values inside a block ([`Plugin::admit_param_at`]). The mixer runs a
+    /// built-in plugin in short calls instead, and gives any other one value a block.
+    fn takes_points(&self) -> bool {
+        false
+    }
+    /// Sets a parameter from sample `offset` of the next block on, like [`Plugin::admit_param`]. Offsets
+    /// don't go back between two `process` calls.
+    fn admit_param_at(&mut self, _offset: usize, id: &str, value: f32) -> ParamAdmission {
+        self.admit_param(id, value)
+    }
     /// The plugin's own text for a parameter value (SoundCraft units); `None` means format it
     /// with [`ParamInfo::format`]. Call it on the main thread, as the plugin formats expect:
     /// the CLAP host answers `None` on any other thread.
@@ -533,6 +545,11 @@ pub trait PluginEditor: Send {
     fn value_text(&mut self, _id: &str, _value: f32) -> Option<String> {
         None
     }
+    /// The open editor window's pixels, for the plugin's thumbnail. Main thread only. An error
+    /// says why not: no window open, or capturing isn't supported on this system yet.
+    fn capture(&mut self) -> Result<EditorImage, String> {
+        Err(CAPTURE_UNSUPPORTED.into())
+    }
     /// Parses the plugin's own text for a parameter into a value in SoundCraft units. Main thread
     /// only; `None` means the text is not a value of that parameter (or the instance is gone).
     fn value_from_text(&mut self, _id: &str, _text: &str) -> Option<f32> {
@@ -564,6 +581,17 @@ pub fn editor_title(plugin: &str, track: Option<&str>) -> String {
         "" => plugin.to_string(),
         t => format!("{t} — {plugin}"),
     }
+}
+
+/// Why [`PluginEditor::capture`] gives no picture on a system that can't capture plugin windows.
+pub const CAPTURE_UNSUPPORTED: &str = "capturing a plugin window isn't supported on this system yet";
+
+/// A plugin editor window's pixels: `width` × `height` RGBA, top row first, opaque.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EditorImage {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
 }
 
 /// Reads a plugin's state on the main (UI) thread while the instance processes on the audio

@@ -2,11 +2,12 @@ use super::{HashMap, SoundApp, TrackId, Value, bounce, menus, midi_editor};
 use soundcraft_engine::cmd::{INSERT_SECTIONS, groups_suspended, send_level_target, send_slot_target};
 use soundcraft_model::Session;
 
-/// Whether command `id` saves or renders what the plugins are set to.
+/// Whether command `id` saves or renders what the hosted plugins are set to.
+/// Track Bounce only renders built-ins. Capturing hosted state would edit the session even on refusal.
 fn stores_plugin_settings(id: &str) -> bool {
     id.starts_with("session.save")
         || id.starts_with("file.bounce")
-        || matches!(id, "file.export_selected_tracks_as_session" | "track.save_preset" | "track.commit" | "track.bounce")
+        || matches!(id, "file.export_selected_tracks_as_session" | "track.save_preset" | "track.commit")
 }
 
 /// Which insert section opened for a plugin, and in which windows, from the reply of `mix.insert`; `None` when none did.
@@ -199,6 +200,46 @@ impl SoundApp {
         self.ui.announce_status();
     }
 
+    /// Say what command `id` did, where the change may be away from focus.
+    fn announce_result(&mut self, id: &str, params: &Value, v: &mut Value) -> Result<(), String> {
+        match id {
+            "edit.move_clips" | "edit.move_clips_up" | "edit.move_clips_down" | "edit.move_block" => self.announce_clip_move(v),
+            "edit.trim_block" => self.announce_block_trim(v),
+            "mix.insert" => self.show_insert_section(v),
+            "edit.paste" => self.announce_paste(v),
+            "edit.heal" => self.announce_heal(v),
+            "track.playlist_promote" => self.announce_promotion(v),
+            "file.send_to_sibelius" => self.report_sent_score(v),
+            "mix.load_plugin_preset" => self.reopen_loaded_editors(id, params),
+            "edit.invert_clip_mute" => self.announce_clip_mute_inversion(v),
+            "markers.recall" => self.show_marker_gone_to(v),
+            "markers.next" | "markers.previous" => {
+                self.show_marker_gone_to(v);
+                self.say_marker_gone_to(id == "markers.next", v);
+            }
+            "track.scroll_to" => {
+                self.run("view.scroll_into_view", serde_json::json!({"track": v["track"], "reveal": true}))?;
+            }
+            "track.group_suspend_all" => self.announce_group_suspension(),
+            "edit.consolidate" => self.explain_video_only_consolidate(params, v),
+            "automation.copy_to_send" => self.announce_copy_to_send(v),
+            "edit.fades_create" => self.report_fades(v),
+            "track.merge_to_stereo" => self.report_merge(v),
+            "mix.record_arm" => {
+                self.report_record_safe(v);
+                self.explain_refused_takes(v);
+            }
+            "mix.record_safe" => self.report_record_safe_switch(v),
+            "event.move_song_start" => self.report_song_start(v),
+            "edit.undo" | "edit.redo" => self.forget_song_start_warning(),
+            "track.split_into_mono" => self.report_split(v),
+            "mix.headphone_mix" => self.report_headphone_mix(params, v),
+            _ if id.starts_with("midi.pattern_") => midi_editor::patterns::report(self, id, v),
+            _ => self.explain_result(id, v),
+        }
+        Ok(())
+    }
+
     /// Says where Send To wrote the score: without a `path` it picks the temporary folder itself.
     fn report_sent_score(&mut self, v: &Value) {
         if let Some(path) = v["path"].as_str() {
@@ -226,6 +267,8 @@ impl SoundApp {
     fn announce_opened(&mut self, result: &Value, take_note: Option<String>) {
         if let Some(missing) = result["missing"].as_array() {
             self.ui.say(crate::dialogs::opened(&self.engine.session().name, missing.len(), take_note));
+            // The solo mode the session plays in, if it differs, is said after this.
+            self.solo_after_open = true;
         }
     }
 
@@ -284,17 +327,13 @@ impl SoundApp {
         self.copy_to_send_status = Some(self.ui.status.clone());
     }
 
-    /// After command `id` succeeded, forget the plugin edits a save couldn't read, and let go of the
-    /// autosave of a session it replaced (`replacing`; kept when `keep`), or of one a save made
-    /// unneeded, unless a take Stop couldn't read still waits in its plan, or an import that plays
-    /// its original and that Undo or Redo can bring back is not saved yet.
+    /// After command `id` succeeded, let go of the autosave of a session it replaced (`replacing`;
+    /// kept when `keep`), or of one a save made unneeded, unless a take Stop couldn't read still
+    /// waits in its plan, or an import that plays its original and that Undo or Redo can bring back
+    /// is not saved yet.
     fn release_autosave_after(&mut self, id: &str, replacing: bool, keep: bool) {
-        // What a save couldn't take from a plugin was best effort: it isn't an unsaved change to ask about again.
-        if matches!(id, "session.save" | "session.save_as") {
-            self.editor_states_unread.clear();
-            if !self.engine.is_dirty() && self.engine.needs_recovery_copy() {
-                self.recovery_retention = crate::RecoveryRetention::PendingSave;
-            }
+        if matches!(id, "session.save" | "session.save_as") && !self.engine.is_dirty() && self.engine.needs_recovery_copy() {
+            self.recovery_retention = crate::RecoveryRetention::PendingSave;
         }
         if replacing {
             self.release_autosave(keep);
@@ -596,6 +635,10 @@ impl SoundApp {
         let names_one = command_names_hosted_plugin(id, &params);
         let _wait = names_one.then(|| soundcraft_mix::TryWaiting::set(true));
         self.add_timeline_width(id, &mut params);
+        if !releasing_audition && crate::work::refuses(self, id) {
+            return Err(self.ui.status.clone());
+        }
+        midi_editor::patterns::name_open_clip(self, id, &mut params);
         if matches!(id, "session.new" | "session.open" | "session.close" | "session.revert" | "session.recovery.open")
             && bounce::refuses_session_switch(self)
         {
@@ -629,7 +672,8 @@ impl SoundApp {
         self.settle_take_tail_for(id, replacing);
         let stored = self.store_moved_plugin_states(id, &params)?;
         let mut unread = Vec::new();
-        if !stored && stores_plugin_settings(id) {
+        // (not when its result from the background waits: a session changed now would cost that)
+        if !stored && !self.engine.has_offer(id) && stores_plugin_settings(id) {
             // Third-party plugins keep state the session can't see: store it first, so it is
             // saved and heard however the command was reached. An edit made in a plugin's editor
             // since the last poll is taken first, or a queued older value would be stored beside
@@ -684,6 +728,7 @@ impl SoundApp {
             Ok(mut v) => {
                 self.clear_command_error(id);
                 self.hand_off_audition(id, &mut v);
+                midi_editor::patterns::mark_open_clip(self, id, &mut v);
                 self.dialogs.session_changed(self.engine.session());
                 self.note_fingering(id, &params, &v);
                 if let Some((target, before)) = pre_fader_before {
@@ -739,7 +784,9 @@ impl SoundApp {
                 midi_editor::follow_focused_note(self, focus_before, &v);
                 self.release_autosave_after(id, replacing, keep_take || keep_recovered);
                 self.say_warning(id, &v);
+                self.follow_solo_mode_after(id, &v);
                 if id == "app.quit" {
+                    crate::work::cancel(self);
                     self.request_quit();
                     // Only a quit sent by a request keeps unsaved work: `control` sets this again after.
                     self.quit_keeps_work = false;
@@ -759,6 +806,7 @@ impl SoundApp {
                 }
                 if matches!(id, "edit.undo" | "edit.redo") {
                     self.dialogs.history_moved();
+                    midi_editor::patterns::forget_name(self);
                     // Undo and Redo roll the id counter back too: a track made afterwards can take the id of one that went
                     // while a window not on screen still had a scroll request for it.
                     let s = self.engine.session();
@@ -769,40 +817,7 @@ impl SoundApp {
                 // Any other edit (or a replaced document) makes the next Undo something else.
                 self.expire_song_start_warning();
                 self.report_settings_not_saved(id, &unread, &mut v);
-                match id {
-                    "edit.move_clips" | "edit.move_clips_up" | "edit.move_clips_down" | "edit.move_block" => self.announce_clip_move(&v),
-                    "edit.trim_block" => self.announce_block_trim(&v),
-                    "mix.insert" => self.show_insert_section(&mut v),
-                    "edit.paste" => self.announce_paste(&v),
-                    "edit.heal" => self.announce_heal(&v),
-                    "track.playlist_promote" => self.announce_promotion(&v),
-                    "file.send_to_sibelius" => self.report_sent_score(&v),
-                    "mix.load_plugin_preset" => self.reopen_loaded_editors(id, &params),
-                    "edit.invert_clip_mute" => self.announce_clip_mute_inversion(&v),
-                    "markers.recall" => self.show_marker_gone_to(&v),
-                    "markers.next" | "markers.previous" => {
-                        self.show_marker_gone_to(&v);
-                        self.say_marker_gone_to(id == "markers.next", &v);
-                    }
-                    "track.scroll_to" => {
-                        self.run("view.scroll_into_view", serde_json::json!({"track": v["track"], "reveal": true}))?;
-                    }
-                    "track.group_suspend_all" => self.announce_group_suspension(),
-                    "edit.consolidate" => self.explain_video_only_consolidate(&params, &v),
-                    "automation.copy_to_send" => self.announce_copy_to_send(&v),
-                    "edit.fades_create" => self.report_fades(&v),
-                    "track.merge_to_stereo" => self.report_merge(&v),
-                    "mix.record_arm" => {
-                        self.report_record_safe(&v);
-                        self.explain_refused_takes(&v);
-                    }
-                    "mix.record_safe" => self.report_record_safe_switch(&v),
-                    "event.move_song_start" => self.report_song_start(&v),
-                    "edit.undo" | "edit.redo" => self.forget_song_start_warning(),
-                    "track.split_into_mono" => self.report_split(&v),
-                    "mix.headphone_mix" => self.report_headphone_mix(&params, &mut v),
-                    _ => self.explain_result(id, &v),
-                }
+                self.announce_result(id, &params, &mut v)?;
                 if id == "track.clear_clip_indicators" {
                     self.meters.values_mut().chain([&mut self.main_meter]).for_each(|m| m.clip = false);
                 }
