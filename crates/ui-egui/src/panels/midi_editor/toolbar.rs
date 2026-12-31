@@ -9,7 +9,9 @@
 //! they all get lower, if that helps: [`COMPACT`] has the label beside the value, and where that
 //! still leaves too little, [`BARE`] has the values alone and the tooltips name them. No control is
 //! ever left out or cut off.
-use super::{announce, clip_notes, follow_note_map, header_radio, humanize_popup, tool_icon_and_name, view_icon_and_name};
+use super::{
+    announce, clip_notes, follow_note_map, header_radio, humanize_popup, note_op_hint, selected_notes, tool_icon_and_name, view_icon_and_name,
+};
 use crate::SoundApp;
 use crate::localization::text;
 use crate::theme::{Tokens, bold, regular};
@@ -725,7 +727,8 @@ fn note_values(ui: &mut Ui, values: &[NoteValue], current: Option<NoteLength>, m
     (picked, focus)
 }
 
-/// The Actions menu: operations on the whole clip, and the velocity steps on the selected notes.
+/// The Actions menu: operations on the whole clip, Reverse Notes and Invert Pitches on the selected notes or, with
+/// none, the whole clip, and the velocity steps on the selected notes only.
 fn actions(app: &SoundApp, ui: &mut Ui, r: Rect) -> Option<Run> {
     let has_selection = !app.midi.selected.is_empty();
     let label = text("Actions");
@@ -737,10 +740,15 @@ fn actions(app: &SoundApp, ui: &mut Ui, r: Rect) -> Option<Run> {
             (text("Transpose down a semitone"), "event.transpose", json!({"semitones": -1})),
             (text("Transpose up an octave"), "event.transpose", json!({"semitones": 12})),
             (text("Transpose down an octave"), "event.transpose", json!({"semitones": -12})),
+            (text("Reverse Notes"), "event.reverse_notes", json!({})),
+            (text("Invert Pitches"), "event.invert_pitches", json!({})),
             (text("Remove Duplicate Notes"), "event.remove_duplicate_notes", json!({})),
         ];
         for (label, id, params) in items {
-            let resp = ui.button(label);
+            let mut resp = ui.button(label);
+            if let Some(hint) = note_op_hint(id) {
+                resp = resp.on_hover_text(hint);
+            }
             first = first.or(Some(resp.id));
             if resp.clicked() {
                 run = Some(Run::Notes { label, id, params });
@@ -827,7 +835,10 @@ fn refuse(app: &mut SoundApp, e: &str) {
 
 /// Run `id` on the notes of `cid` and say how it went.
 fn run_on_notes(app: &mut SoundApp, cid: ClipId, label: &str, id: &str, mut params: Value) {
-    params["clips"] = json!([cid.0]);
+    match selected_notes(app).filter(|_| note_op_hint(id).is_some()) {
+        Some(selected) => params = selected,
+        None => params["clips"] = json!([cid.0]),
+    }
     let before = clip_notes(app.engine.session(), cid).map(<[Note]>::to_vec);
     match app.run_note_edit(id, params) {
         Ok(reply) => {
