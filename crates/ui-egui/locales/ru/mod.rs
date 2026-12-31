@@ -425,7 +425,7 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "New Variation" => "Новый вариант",
         "No audio engine, so MIDI devices are not opened." => "Звукового движка нет, поэтому устройства MIDI не открываются.",
         "No color" => "Без цвета",
-        "Notes" => "Заметки",
+        "Notes" => "Ноты",
         "Original color" => "Исходный цвет",
         "Play and record from this device" => "Воспроизводить и записывать с этого устройства",
         "Playback stopped: {cause}. {then}" => "Воспроизведение остановлено: {cause}. {then}",
