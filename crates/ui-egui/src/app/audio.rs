@@ -480,6 +480,9 @@ impl SoundApp {
             self.with_shown_stop_note(if note_playing { lost } else { self.after_take_notice(lost) })
         };
         self.say_audio_problem(said, note_recording);
+        if recording {
+            self.say_again_once_placed(&cause, Some(then));
+        }
     }
 
     /// Record an output fault stop for a following idle recovery, and return the `(recording,
@@ -615,6 +618,9 @@ impl SoundApp {
             // A disk or writer problem has nothing to do with the devices: it is said as any other line.
             self.ui.say(said);
         }
+        if recording {
+            self.say_again_once_placed(&what, reconnect);
+        }
     }
 
     /// Put on the status line that an audio device stopped, and what to do about it (`stopped_take`:
@@ -652,7 +658,7 @@ impl SoundApp {
     /// session has no autosave folder, or the autosave couldn't be written), quitting and opening
     /// SoundCraft again isn't the way back for the device either: `reconnect`, how to get it back,
     /// follows then.
-    fn stopped_with_take_unread(&mut self, cause: &str, reconnect: Option<&str>) -> String {
+    pub(super) fn stopped_with_take_unread(&mut self, cause: &str, reconnect: Option<&str>) -> String {
         // Some causes are whole sentences.
         let cause = cause.trim_end_matches('.');
         let notice = format!("{} {}", crate::localized_format!("Recording stopped: {cause}.", cause = cause), self.ui.status);

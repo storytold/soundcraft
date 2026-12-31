@@ -65,6 +65,9 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
         let age = saved_age(left.saved);
         let what = crate::localization::text(if left.recording { "unsaved changes and an unfinished recording" } else { "unsaved changes" });
         ui.label(crate::localized_format!("“{name}” has {what} from an earlier run, autosaved {age}.", name = left.name, what = what, age = age));
+        if let Some(u) = left.unanswered() {
+            ui.label(crate::app::unanswered_note(u));
+        }
         // Warn before the user chooses the latest or an earlier version.
         if newer {
             ui.label(crate::localization::text(

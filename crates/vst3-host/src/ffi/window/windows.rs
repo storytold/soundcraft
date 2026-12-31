@@ -382,20 +382,6 @@ impl HostWindow {
         }
     }
 
-    /// Regular service on the main thread (#1447): while the transport plays eframe always keeps a
-    /// repaint pending, and Win32 only synthesizes `WM_TIMER` and `WM_PAINT` when the queue runs dry —
-    /// so a timer-driven editor is starved until playback pauses. Dispatches the thread's pending
-    /// timers (thread-wide on purpose: nothing else on this thread uses Win32 timers, and a timer
-    /// with a `TIMERPROC` only runs through dispatch) and flushes the paint they invalidate.
-    pub fn service(&self) {
-        let Some(hwnd) = self.live() else { return };
-        // Also those the plugin made elsewhere and moved in.
-        guard_text_input(hwnd);
-        pump_timers();
-        // SAFETY: a live window of this thread; ALLCHILDREN reaches the plugin's child windows.
-        unsafe { RedrawWindow(hwnd, std::ptr::null(), std::ptr::null_mut(), RDW_UPDATENOW | RDW_ALLCHILDREN) };
-    }
-
     pub fn close(self) {
         if let Some(h) = self.live() {
             // SAFETY: our own live window; the view was detached before (see `teardown`).
@@ -509,6 +495,30 @@ fn capture_window(hwnd: HWND) -> Result<(u32, u32, Vec<u8>), String> {
 
 /// `PrintWindow` flags: the client area only, drawn in full (`PW_CLIENTONLY | PW_RENDERFULLCONTENT`).
 const PW_CLIENTONLY_FULL: u32 = windows_sys::Win32::Storage::Xps::PW_CLIENTONLY | windows_sys::Win32::UI::WindowsAndMessaging::PW_RENDERFULLCONTENT;
+
+/// Regular service on the main thread (#1447): while the transport plays eframe always keeps a
+/// repaint pending, and Win32 only synthesizes `WM_TIMER` and `WM_PAINT` when the queue runs dry —
+/// so a timer-driven editor is starved until playback pauses. Dispatches the thread's pending
+/// timers (thread-wide on purpose: nothing else on this thread uses Win32 timers, and a timer
+/// with a `TIMERPROC` only runs through dispatch) and flushes the paint they invalidate.
+///
+/// By handle (`window` from [`HostWindow::raw`]), so the editor link can serve it without holding
+/// its lock: what is dispatched here runs the plugin's code.
+pub fn service(window: *mut c_void) {
+    if !on_main_thread() {
+        return;
+    }
+    // Also those the plugin made elsewhere and moved in.
+    guard_text_input(window);
+    pump_timers();
+    // One of the timers may have closed the window.
+    // SAFETY: `IsWindow` accepts any value.
+    if window.is_null() || unsafe { IsWindow(window) } == 0 {
+        return;
+    }
+    // SAFETY: a live window of this thread; ALLCHILDREN reaches the plugin's child windows.
+    unsafe { RedrawWindow(window, std::ptr::null(), std::ptr::null_mut(), RDW_UPDATENOW | RDW_ALLCHILDREN) };
+}
 
 /// Adds the work area of one monitor found by `EnumDisplayMonitors` to the vector in `data`.
 unsafe extern "system" fn collect_work_area(monitor: HMONITOR, _dc: HDC, _rect: *mut RECT, data: LPARAM) -> i32 {
@@ -1386,8 +1396,8 @@ mod tests {
                 let inside = control(later);
                 // SAFETY: both are live windows of this thread.
                 unsafe { SetParent(moved, window.raw()) };
-                window.service();
-                window.service();
+                service(window.raw());
+                service(window.raw());
                 for (h, which) in [(there, "there"), (later, "later"), (inside, "inside"), (moved, "moved")] {
                     assert_eq!(answers(h), [(1, 1); 2], "{which}");
                     assert_eq!(answers(h), [(1, 1); 2], "{which}, the next time");
@@ -1544,13 +1554,13 @@ mod tests {
                 // From a dialog template: it doesn't tell the editor that it was made, so a frame finds it later.
                 let quiet = field(w!("EDIT"), window.raw(), true);
                 take(quiet);
-                window.service();
+                service(window.raw());
                 take(field(w!("EDIT"), window.raw(), false));
                 assert_eq!(typed(quiet), (1, 1), "a field the editor learns about later, once there is another one");
                 // A plugin that looks whether its procedure is still the first, and puts it back if not.
                 let checked = field(w!("EDIT"), window.raw(), true);
                 take(checked);
-                window.service();
+                service(window.raw());
                 // SAFETY: a live window of this thread; only reads.
                 if unsafe { GetWindowLongPtrW(checked, GWLP_WNDPROC) } != plugin_field as *const () as isize {
                     take(checked);
@@ -1575,7 +1585,7 @@ mod tests {
                         unsafe { if unicode { SetWindowLongPtrW(other, GWLP_WNDPROC, first) } else { SetWindowLongPtrA(other, GWLP_WNDPROC, first) } }
                     };
                     KEPT.store(put(), Ordering::Relaxed);
-                    window.service();
+                    service(window.raw());
                     // SAFETY: as above; only reads.
                     let now = unsafe { if unicode { GetWindowLongPtrW(other, GWLP_WNDPROC) } else { GetWindowLongPtrA(other, GWLP_WNDPROC) } };
                     if now != first {
@@ -1676,7 +1686,7 @@ mod tests {
                 unsafe { SetTimer(h, 1, 10, Some(on_timer)) };
                 std::thread::sleep(std::time::Duration::from_millis(100));
                 assert_eq!(FIRED.load(Ordering::Relaxed), 0, "the timer fired without anyone pumping");
-                window.service();
+                service(window.raw());
                 assert!(FIRED.load(Ordering::Relaxed) > 0, "service() did not dispatch WM_TIMER");
                 // SAFETY: `GetUpdateRect` accepts any window; false means the paint was flushed.
                 assert_eq!(unsafe { GetUpdateRect(h, std::ptr::null_mut(), 0) }, 0, "the timer's paint is still pending");
@@ -1759,7 +1769,7 @@ mod tests {
                     unsafe { SetTimer(h, id, 10, Some(on_slow_timer)) };
                 }
                 std::thread::sleep(std::time::Duration::from_millis(100));
-                window.service();
+                service(window.raw());
                 let served = SLOW.load(Ordering::Relaxed);
                 assert!(served > 0 && served < 4, "served {served} of 4 slow timers at once");
                 for id in 1..=4 {
@@ -1859,7 +1869,7 @@ mod tests {
                     if red(&shot.2, shot.0, shot.1) {
                         break;
                     }
-                    window.service();
+                    service(window.raw());
                     std::thread::sleep(std::time::Duration::from_millis(50));
                     shot = capture(window.raw()).expect("capture");
                 }
