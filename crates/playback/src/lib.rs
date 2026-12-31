@@ -103,6 +103,7 @@ impl MidiOutputScanner {
     }
 }
 pub mod devices;
+pub mod drift;
 pub mod extra;
 pub mod latency;
 mod load;
@@ -1960,6 +1961,15 @@ impl Player {
     pub fn is_playing(&self) -> bool {
         // A failed engine takes no command any more.
         !self.fault.failed.load(Ordering::Relaxed) && self.asked.playing().unwrap_or_else(|| self.shared.playing.load(Ordering::Relaxed))
+    }
+
+    /// The output device's clock and rate, for takes to keep in time with
+    /// ([`record::Recorder::follow`]). `None` without an output device, and when the input
+    /// is known to run on the same clock: there is no drift then, and the take stays as it came.
+    /// Where that can't be told, a take is followed: late callbacks can move it by a few ms for a
+    /// while, but left alone it could slide away without end.
+    pub fn output_clock(&self, input: &record::Recorder) -> Option<(Arc<drift::FrameClock>, u32)> {
+        (!self.silent && !self.shares_interface(input)).then(|| (Arc::clone(&self.shared.output_latency.clock), self.device_rate))
     }
 
     /// The output latency the audio backend reports: from an output callback to when its first

@@ -4,7 +4,7 @@
 //! The file is JSON: clips per lane with starts relative to the group, plus the audio they play
 //! as 32-bit float WAVs in a `<name> Audio/` folder next to it.
 
-use crate::clip_effects::step_swing_key;
+use crate::clip_effects::{ClipEffects, step_row_prefix, step_swing_key};
 use crate::{Engine, EngineError, Result};
 use serde::{Deserialize, Serialize};
 use soundcraft_model::FileFormat;
@@ -48,6 +48,9 @@ struct Beside {
     /// The Step Sequencer's swing, in percent.
     #[serde(default)]
     step_swing: Option<f64>,
+    /// The Step Sequencer's rows with their own length and step width, as `<pitch>.<setting>`.
+    #[serde(default)]
+    step_rows: BTreeMap<String, f64>,
     /// Per-note and aftertouch provenance for Step Swing.
     #[serde(default)]
     step_swing_state: Option<String>,
@@ -106,6 +109,7 @@ impl Beside {
             effects_bypassed: s.edit.flag(&format!("clip_fx.bypass.{}", c.id.0)),
             tempo: s.edit.values.get(&format!("clip.bpm.{}", c.id.0)).copied().filter(|_| !warped),
             step_swing: s.edit.values.get(&step_swing_key(c.id)).copied(),
+            step_rows: ClipEffects::of(s, c.id).step_rows.into_iter().collect(),
             step_swing_state: crate::clip_effects::raw_swing_state(s, c.id),
             gain_bypassed: soundcraft_mix::clip_gain_bypassed(s, c.id),
             performance: s.midi_originals.get(&c.id.0).cloned(),
@@ -134,6 +138,14 @@ impl Beside {
         if let Some(swing) = self.step_swing.filter(|v| (0.0..=100.0).contains(v)) {
             s.edit.values.insert(step_swing_key(clip), swing);
         }
+        // Only names of row settings; their values are checked where the rows are read.
+        let of_a_row = |setting: &str| {
+            setting.split_once('.').is_some_and(|(pitch, name)| {
+                pitch.parse().is_ok_and(|p: u8| p < 128 && p.to_string() == pitch) && matches!(name, "length" | "size" | "filled")
+            })
+        };
+        let rows = self.step_rows.into_iter().filter(|(setting, _)| of_a_row(setting));
+        s.edit.values.extend(rows.map(|(setting, value)| (format!("{}{setting}", step_row_prefix(clip)), value)));
         if let Some(state) = self.step_swing_state.and_then(|raw| crate::clip_effects::SwingState::decode(&raw)) {
             crate::clip_effects::set_swing_state(s, clip, &state);
         }
