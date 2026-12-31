@@ -75,7 +75,7 @@ fn top_row_style(ui: &mut Ui, look: crate::skin::Look) {
     }
 }
 
-/// The Skin menu, where the plugin has looks, and Bypass for the insert at `at`. In a `strip` they fill the row.
+/// The Skin menu, where the plugin has looks, and Bypass for the insert at `at`. In a `strip` they stand at the row's ends.
 fn skin_and_bypass(
     app: &mut SoundApp,
     ui: &mut Ui,
@@ -85,14 +85,17 @@ fn skin_and_bypass(
     strip: bool,
 ) {
     let label = crate::localization::text(if ins.bypass { "BYPASSED" } else { "Bypass" });
-    let room = strip.then(|| {
+    let bypass = strip.then(|| {
         let font = egui::TextStyle::Body.resolve(ui.style());
         let words = ui.painter().layout_no_wrap(label.to_owned(), font, egui::Color32::PLACEHOLDER).size().x;
-        let bypass = words + 2.0 * ui.spacing().button_padding.x + ui.spacing().item_spacing.x;
-        (ui.available_width() - bypass.ceil()).max(60.0)
+        (words + 2.0 * ui.spacing().button_padding.x).ceil()
     });
+    let room = bypass.map(|bypass| (ui.available_width() - bypass - ui.spacing().item_spacing.x).max(60.0));
     if let Some(layer) = crate::skin::menu(app, ui, &ins.plugin, room) {
         popups.push((layer, at));
+    }
+    if let Some(bypass) = bypass {
+        ui.add_space((ui.available_width() - bypass).max(0.0));
     }
     // The transport owns Space even with Bypass focused.
     // Only an unclaimed chord (such as Alt+Space) presses it.
