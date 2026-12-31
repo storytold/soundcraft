@@ -335,6 +335,8 @@ pub(super) struct EditorInner {
     /// inside a call into the plugin (see `calls`, `ViewSizer::negotiating_here`), and is torn down
     /// once that returned, or it is being torn down right now.
     pub(super) closing: bool,
+    /// `close` was called since the last teardown began: from inside that, `closing` doesn't tell.
+    pub(super) close_asked: bool,
     /// The controller gave no view when the editor was last asked to open: the plugin has none.
     pub(super) viewless: bool,
     /// Calls into the plugin that run on the main thread without the lock, possibly nested: opening
@@ -500,6 +502,9 @@ impl EditorLink {
             if g.closing || g.opening || g.window.is_some() {
                 return Err("the editor is still closing".into());
             }
+            if g.close_asked {
+                return Err("the editor was closed while it opened".into());
+            }
         }
         let controller = g.controller.clone();
         g.opening = true;
@@ -649,6 +654,7 @@ impl EditorLink {
         let _activity = g.view.is_some().then(|| note(crate::FORMAT, &g.name, Action::CloseWindow));
         let (view, frame, window) = (g.view.take(), g.frame.take(), g.window.take());
         g.closing = true;
+        g.close_asked = false;
         let in_use = g.calls > 0;
         g.calls += 1;
         drop(g);
@@ -732,6 +738,7 @@ impl EditorLink {
         if window::on_main_thread() {
             let mut g = self.lock();
             g.viewless = false;
+            g.close_asked = true;
             drop(self.close_view(g));
         }
     }
@@ -1755,12 +1762,45 @@ mod nested_tests {
                 }
                 assert_eq!(maker.made.load(Ordering::Relaxed), 1, "views made");
                 let removed = view.removed.load(Ordering::Relaxed);
-                assert!(removed <= 1, "the view was removed {removed} times");
+                if while_attaching && found(&seen).is_some() {
+                    assert_eq!(removed, 1, "`removed` calls of an attached view");
+                } else {
+                    assert!(removed <= 1, "the view was removed {removed} times");
+                }
                 let g = link.lock();
                 assert!(g.view.is_none() && g.window.is_none() && !g.closing && !g.opening && g.calls == 0, "the editor isn't gone");
                 drop(g);
                 link.kill();
                 assert_eq!(view.removed.load(Ordering::Relaxed), removed, "removed again");
+            }
+        })
+        .unwrap();
+    }
+
+    /// `open` may have to remove the old view first: closed from an event loop inside that, no new one is made.
+    #[test]
+    fn a_close_while_the_old_editor_goes_is_not_lost() {
+        on_main_within(|| {
+            for close in [true, false] {
+                let view = ComWrapper::new(CountingView::default());
+                let maker = ComWrapper::new(ViewMaker { view: view.clone(), made: AtomicUsize::new(0), in_create: Nested::default() });
+                let link = link_with(&view);
+                {
+                    let mut g = link.lock();
+                    g.controller = maker.to_com_ptr::<sv::IEditController>();
+                    g.closing = true;
+                }
+                let nested = link.clone();
+                view.in_removed.set(move || {
+                    if close {
+                        nested.close();
+                    }
+                });
+                let opened = link.open("plugin", "editor").is_ok();
+                assert!(!(close && opened), "a closed editor says it opened");
+                assert_eq!(maker.made.load(Ordering::Relaxed), usize::from(!close), "views made, closed meanwhile {close}");
+                link.close();
+                link.kill();
             }
         })
         .unwrap();

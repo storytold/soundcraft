@@ -256,6 +256,7 @@ impl Bundle {
                 window: None,
                 sizer: None,
                 closing: false,
+                close_asked: false,
                 calls: 0,
                 opening: false,
                 idling: false,
