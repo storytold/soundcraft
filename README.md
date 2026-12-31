@@ -6,11 +6,6 @@
   <b>An open-source digital audio workstation (DAW) in pure Rust, for macOS, Windows, Linux, FreeBSD and the browser.</b>
 </p>
 
-> [!NOTE]
-> **Orion-Studio is a modified version of [SoundCraft](https://github.com/storytold/soundcraft) by the ArtCraft team.**
-> It is an independent project, not made, endorsed or supported by them. The program files, crates and
-> session format still carry the `soundcraft` / `.scraft` names, so sessions open in both.
-
 <p align="center">
   <img alt="Orion-Studio's Edit window with a nine-track session: drums, bass, pad, keys and lead, a reverb aux and a master fader" src="docs/images/edit.png" width="100%">
   <br>
