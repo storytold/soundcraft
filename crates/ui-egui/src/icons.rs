@@ -188,8 +188,34 @@ pub fn draw(painter: &Painter, r: Rect, name: &str, c: Color32) {
             ));
         }
         "click" => {
-            painter.add(Shape::convex_polygon(vec![p(r, 0.5, 0.15), p(r, 0.78, 0.85), p(r, 0.22, 0.85)], Color32::TRANSPARENT, s));
-            painter.line_segment([p(r, 0.5, 0.7), p(r, 0.7, 0.25)], s);
+            // A metronome: its case, the bar over its foot, and the arm swung to the right.
+            let case = [(0.38, 0.12), (0.62, 0.12), (0.84, 0.88), (0.16, 0.88)].map(|(x, y)| p(r, x, y));
+            painter.add(Shape::closed_line(case.to_vec(), s));
+            painter.line_segment([p(r, 0.23, 0.66), p(r, 0.77, 0.66)], s);
+            painter.line_segment([p(r, 0.48, 0.66), p(r, 0.76, 0.2)], s);
+        }
+        "clock" => {
+            painter.circle_stroke(r.center(), r.width() * 0.34, s);
+            line(painter, vec![p(r, 0.5, 0.29), p(r, 0.5, 0.5), p(r, 0.66, 0.6)], s);
+        }
+        "snowflake" => {
+            // Three crossing arms, each end with its two twigs.
+            for i in 0..6 {
+                let arm = egui::Vec2::angled(FRAC_PI_2 / 3.0 * (2 * i) as f32 + FRAC_PI_2) * r.width();
+                let o = r.center();
+                painter.line_segment([o, o + arm * 0.46], s);
+                for turn in [-1.0, 1.0] {
+                    let twig = egui::emath::Rot2::from_angle(turn * FRAC_PI_2 / 2.0) * (arm * 0.17);
+                    painter.line_segment([o + arm * 0.26, o + arm * 0.26 + twig], s);
+                }
+            }
+        }
+        "level" => {
+            // The bars of a small waveform.
+            for (i, h) in [0.12, 0.3, 0.44, 0.22, 0.38, 0.14].into_iter().enumerate() {
+                let x = 0.1 + 0.16 * i as f32;
+                painter.line_segment([p(r, x, 0.5 - h), p(r, x, 0.5 + h)], s);
+            }
         }
         "link" => {
             chain(painter, r, 0.5, s);
@@ -219,6 +245,10 @@ pub fn draw(painter: &Painter, r: Rect, name: &str, c: Color32) {
             ));
             line(painter, vec![p(r, 0.52, 0.72), p(r, 0.52, 0.12)], s);
             line(painter, arc(p(r, 0.78, 0.14), r.width() * 0.26, 2.0 * FRAC_PI_2, FRAC_PI_2).collect(), s);
+        }
+        "quarter_note" => {
+            painter.circle_filled(p(r, 0.36, 0.76), r.width() * 0.17, c);
+            painter.line_segment([p(r, 0.5, 0.76), p(r, 0.5, 0.1)], s);
         }
         "piano_keys" => {
             // Four white keys in an outline, with three black keys over their top half.
@@ -304,6 +334,12 @@ pub fn draw(painter: &Painter, r: Rect, name: &str, c: Color32) {
             }
             chain(painter, r, 0.72, s);
         }
+        "track_to_editor" => {
+            // A track row above, the editor below, and the line that ties them.
+            painter.line_segment([p(r, 0.12, 0.2), p(r, 0.88, 0.2)], s);
+            painter.line_segment([p(r, 0.5, 0.2), p(r, 0.5, 0.56)], s);
+            painter.rect_stroke(Rect::from_min_max(p(r, 0.12, 0.56), p(r, 0.88, 0.88)), 1.0, s, egui::StrokeKind::Middle);
+        }
         "insertion_follows" => {
             // The insertion cursor, a lead, and the playhead arrow it follows.
             line(painter, vec![p(r, 0.22, 0.14), p(r, 0.22, 0.86)], s);
@@ -318,8 +354,41 @@ pub fn draw(painter: &Painter, r: Rect, name: &str, c: Color32) {
             painter.add(Shape::convex_polygon(vec![p(r, 0.1, 0.36), p(r, 0.1, 0.2), p(r, 0.42, 0.2), p(r, 0.52, 0.36)], c, Stroke::NONE));
             painter.rect_filled(Rect::from_min_max(p(r, 0.1, 0.32), p(r, 0.9, 0.82)), 1.0, c);
         }
+        "triangle_left" => {
+            painter.add(Shape::convex_polygon(vec![p(r, 0.24, 0.5), p(r, 0.72, 0.16), p(r, 0.72, 0.84)], c, Stroke::NONE));
+        }
+        "triangle_right" => {
+            painter.add(Shape::convex_polygon(vec![p(r, 0.76, 0.5), p(r, 0.28, 0.16), p(r, 0.28, 0.84)], c, Stroke::NONE));
+        }
         _ => {
             painter.rect_stroke(r.shrink(r.width() * 0.25), 1.0, s, egui::StrokeKind::Middle);
+        }
+    }
+}
+
+/// Wide glyphs drawn in the centre band of the Edit toolbar's vertical zoom rockers.
+#[derive(Clone, Copy)]
+pub(crate) enum ZoomGlyph {
+    Audio,
+    Midi,
+}
+
+/// Draw a wide vertical-zoom rocker glyph filling the rectangular rect `r`.
+pub(crate) fn draw_zoom_glyph(painter: &Painter, r: Rect, glyph: ZoomGlyph, c: Color32) {
+    match glyph {
+        ZoomGlyph::Audio => {
+            painter.line_segment([p(r, 0.04, 0.5), p(r, 0.96, 0.5)], Stroke::new(1.0, c));
+            let bar = Stroke::new((r.width() / 18.0).clamp(1.1, 1.8), c);
+            for (i, h) in [0.06f32, 0.14, 0.48, 0.34, 0.42, 0.24, 0.30, 0.18, 0.22, 0.14, 0.10, 0.07, 0.04].into_iter().enumerate() {
+                let x = 0.08 + i as f32 * 0.07;
+                painter.line_segment([p(r, x, 0.5 - h), p(r, x, 0.5 + h)], bar);
+            }
+        }
+        ZoomGlyph::Midi => {
+            let bar = Stroke::new((r.height() / 10.5).clamp(1.0, 1.5), c);
+            for (x0, y0, x1, y1) in [(0.50, 0.06, 0.94, 0.34), (0.06, 0.36, 0.52, 0.64), (0.34, 0.66, 0.84, 0.94)] {
+                painter.rect_stroke(Rect::from_min_max(p(r, x0, y0), p(r, x1, y1)), 0.5, bar, egui::StrokeKind::Inside);
+            }
         }
     }
 }

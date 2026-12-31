@@ -54,6 +54,14 @@ impl Rig {
         })
     }
 
+    /// Centre of the Count Off key, whose word is also the label of the count-off's length above it.
+    fn count_key(&self) -> Option<Pos2> {
+        self.shapes.iter().rev().find_map(|c| match &c.shape {
+            Shape::Text(t) if t.galley.text() == "Count" => Some(t.galley.rect.translate(t.pos.to_vec2()).center()),
+            _ => None,
+        })
+    }
+
     fn button(&mut self, at: Pos2, pressed: bool) {
         self.frame(vec![
             Event::PointerMoved(at),
@@ -186,25 +194,25 @@ fn the_toolbar_tempo_edits_the_tempo_change_in_effect_at_the_playhead() {
 fn a_click_just_beside_a_toolbar_key_still_presses_it() {
     let mut r = Rig::new();
     let countoff = |r: &Rig| r.app.engine.session().edit.countoff;
-    let at = r.drawn("Count Off").expect("the Count Off key");
+    let at = r.count_key().expect("the Count Off key");
     let before = countoff(&r);
     r.button(at, true);
     r.button(at, false);
     r.frames(2);
     assert_eq!(countoff(&r), !before, "a click on the key toggles Count Off");
-    // The key is 13 pt high and its label is centred, so this is 3.5 pt above its top edge.
-    let near = at - vec2(0.0, 10.0);
+    // The key is 14 pt high and its label is centred, so this is 2 pt above its top edge.
+    let near = at - vec2(0.0, 9.0);
     r.button(near, true);
     r.button(near, false);
     r.frames(2);
     assert_eq!(countoff(&r), before, "a click just above the key toggles it too");
 }
 
-/// Tab onto Count Off draws only the focus ring around its 56x13 face, not a second ring around its enlarged hit area.
+/// Tab onto Count Off draws only the focus ring around its 39x14 face, not a second ring around its enlarged hit area.
 #[test]
 fn tab_reaches_count_off_with_only_its_face_focus_ring() {
     let mut r = Rig::new();
-    let at = r.drawn("Count Off").expect("the Count Off key");
+    let at = r.count_key().expect("the Count Off key");
     let rings = |r: &Rig| {
         fn walk(shape: &Shape, at: Pos2, out: &mut Vec<Rect>) {
             match shape {
@@ -242,7 +250,7 @@ fn tab_reaches_count_off_with_only_its_face_focus_ring() {
     // The two strokes of `show_focus`: along the face's edge, and one point inside it.
     assert_eq!(after.len(), 2, "the focused Count Off key shows exactly one focus ring of two strokes: {after:?}");
     let (outer, inner) = (after[0], after[1]);
-    assert!(outer.width() <= 56.5 && outer.height() <= 13.5, "stray focus ring outside Count Off face: {after:?}");
+    assert!(outer.width() <= 39.5 && outer.height() <= 14.5, "stray focus ring outside Count Off face: {after:?}");
     assert!(outer.contains_rect(inner), "the inner stroke lies inside the outer one: {after:?}");
     assert!(
         (outer.width() - inner.width() - 2.0).abs() < 0.01 && (outer.height() - inner.height() - 2.0).abs() < 0.01,
@@ -250,13 +258,13 @@ fn tab_reaches_count_off_with_only_its_face_focus_ring() {
     );
 }
 
-/// The meter/tempo readout box ends 3 pt above Tap: a press in that gap is no beat, so one tap after it sets no tempo.
+/// Tap sits just below the tempo: a press between them is no beat, so one tap after it sets no tempo.
 #[test]
 fn a_press_just_above_tap_is_not_a_tap() {
     let mut r = Rig::new();
     let tap = r.drawn("Tap").expect("the Tap key");
-    // Tap is 19 pt high and its label is centred, so this is 1.5 pt above its top edge (in the 3 pt gap below the readout box).
-    for at in [tap - vec2(0.0, 11.0), tap] {
+    // Tap is 14 pt high and its label is centred, so this is 2 pt above its top edge.
+    for at in [tap - vec2(0.0, 9.0), tap] {
         r.button(at, true);
         r.button(at, false);
         r.frames(20);

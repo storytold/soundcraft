@@ -109,6 +109,20 @@ impl ThemeMode {
     }
 }
 
+/// The small joined keys inside the counter panels, dimmer than the toolbar's other keys: the faces and what is on them.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PanelKeyTokens {
+    /// Around the keys, and between them.
+    pub line: Color32,
+    /// Off: the face, then the ink. As in the pairs below.
+    pub off: [Color32; 2],
+    pub on: [Color32; 2],
+    /// The keys that clear every solo, mute and freeze, while there is one.
+    pub solo: [Color32; 2],
+    pub mute: [Color32; 2],
+    pub freeze: [Color32; 2],
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Tokens {
     pub window_bg: Color32,
@@ -196,8 +210,9 @@ pub struct Tokens {
     pub mode_slip: Color32,
     pub mode_grid: Color32,
     pub mode_grid_relative: Color32,
-    /// Counter-panel toggle (Grid, Count Off), off.
+    /// Counter-panel toggle (Grid), off.
     pub counter_off: Color32,
+    pub panel_keys: PanelKeyTokens,
     /// Outline of the counter panels.
     pub counter_border: Color32,
     /// Divider inside the counter panels.
@@ -256,12 +271,61 @@ pub struct Tokens {
     pub fret_note_text: Color32,
     pub fret_cursor: Color32,
     pub fret_cursor_text: Color32,
+    /// The outline of an idle control on a panel, quieter than text but still 3:1 on `panel_bg2`.
+    pub control_outline: Color32,
+    /// The MIDI Editor's notes when they are colored by velocity, from the softest to the loudest.
+    pub midi_velocity: [Color32; 4],
+    /// The same colored by pitch (the first twelve, from C) and by MIDI channel.
+    pub midi_notes: [Color32; 16],
     /// The MIDI Editor's piano roll.
     pub midi: MidiRollTokens,
     /// EQ 7-Band's bands, low to high: a band's circle and area on the graph and its knobs are one colour. `text_on`
     /// gives the text on them.
     pub eq_bands: [Color32; 7],
 }
+
+/// Hues for the MIDI Editor's notes, ordered so that neighbours differ, on the dark roll.
+const MIDI_NOTES: [Color32; 16] = [
+    Color32::from_rgb(240, 98, 88),
+    Color32::from_rgb(96, 190, 236),
+    Color32::from_rgb(246, 166, 62),
+    Color32::from_rgb(128, 138, 248),
+    Color32::from_rgb(238, 222, 84),
+    Color32::from_rgb(196, 122, 240),
+    Color32::from_rgb(158, 214, 78),
+    Color32::from_rgb(244, 118, 186),
+    Color32::from_rgb(70, 194, 118),
+    Color32::from_rgb(206, 138, 96),
+    Color32::from_rgb(64, 206, 192),
+    Color32::from_rgb(188, 176, 236),
+    Color32::from_rgb(214, 214, 214),
+    Color32::from_rgb(150, 160, 104),
+    Color32::from_rgb(250, 186, 166),
+    Color32::from_rgb(140, 156, 176),
+];
+const MIDI_VELOCITY: [Color32; 4] =
+    [Color32::from_rgb(84, 126, 232), Color32::from_rgb(76, 200, 132), Color32::from_rgb(240, 212, 70), Color32::from_rgb(250, 84, 58)];
+/// The same hues in ink dark enough for the light roll.
+const MIDI_NOTES_LIGHT: [Color32; 16] = [
+    Color32::from_rgb(184, 38, 32),
+    Color32::from_rgb(20, 104, 156),
+    Color32::from_rgb(156, 86, 0),
+    Color32::from_rgb(72, 78, 196),
+    Color32::from_rgb(118, 104, 0),
+    Color32::from_rgb(136, 56, 188),
+    Color32::from_rgb(70, 114, 8),
+    Color32::from_rgb(176, 40, 118),
+    Color32::from_rgb(12, 118, 60),
+    Color32::from_rgb(138, 80, 44),
+    Color32::from_rgb(0, 114, 108),
+    Color32::from_rgb(104, 92, 158),
+    Color32::from_rgb(94, 94, 94),
+    Color32::from_rgb(94, 102, 50),
+    Color32::from_rgb(166, 82, 66),
+    Color32::from_rgb(72, 90, 116),
+];
+const MIDI_VELOCITY_LIGHT: [Color32; 4] =
+    [Color32::from_rgb(44, 84, 188), Color32::from_rgb(12, 118, 68), Color32::from_rgb(134, 100, 0), Color32::from_rgb(188, 40, 24)];
 
 /// Colours of the MIDI Editor's piano roll.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -407,6 +471,11 @@ impl CleanQColours {
 }
 
 impl Tokens {
+    /// The fill and the text of the main timebase ruler: its row is lit, and its text stands out more than the others'.
+    pub fn main_ruler(&self) -> (Color32, Color32) {
+        (self.ruler_bg.lerp_to_gamma(self.text, 0.12), self.ruler_text.lerp_to_gamma(self.text, 0.45))
+    }
+
     /// Text drawn on a coloured fill (the accent, a category colour): of the theme's text colours, the one that
     /// reads best on it.
     pub fn text_on(&self, fill: Color32) -> Color32 {
@@ -491,10 +560,10 @@ impl Tokens {
         name_field_sel: Color32::from_rgb(232, 232, 232),
         ruler_bg: Color32::from_rgb(40, 40, 41),
         ruler_label_bg: Color32::from_rgb(40, 40, 41),
-        ruler_text: Color32::from_rgb(178, 178, 180),
+        ruler_text: Color32::from_rgb(150, 150, 152),
         ruler_tick: Color32::from_rgb(96, 96, 98),
-        tempo_ruler: Color32::from_rgb(46, 116, 78),
-        meter_ruler: Color32::from_rgb(44, 108, 140),
+        tempo_ruler: Color32::from_rgb(38, 100, 66),
+        meter_ruler: Color32::from_rgb(36, 94, 122),
         marker_ruler: Color32::from_rgb(46, 46, 48),
         playlist_bg: Color32::from_rgb(36, 36, 37),
         playlist_alt: Color32::from_rgb(40, 40, 41),
@@ -534,6 +603,14 @@ impl Tokens {
         mode_grid: Color32::from_rgb(86, 162, 238),
         mode_grid_relative: Color32::from_rgb(176, 134, 238),
         counter_off: Color32::from_rgb(30, 50, 32),
+        panel_keys: PanelKeyTokens {
+            line: Color32::from_rgb(28, 38, 30),
+            off: [Color32::from_rgb(11, 18, 12), Color32::from_rgb(80, 154, 92)],
+            on: [Color32::from_rgb(43, 99, 56), Color32::from_rgb(180, 245, 191)],
+            solo: [Color32::from_rgb(55, 49, 15), Color32::from_rgb(230, 205, 72)],
+            mute: [Color32::from_rgb(59, 38, 13), Color32::from_rgb(240, 160, 70)],
+            freeze: [Color32::from_rgb(18, 41, 61), Color32::from_rgb(116, 185, 240)],
+        },
         counter_border: Color32::from_rgb(50, 50, 50),
         counter_rule: Color32::from_rgb(40, 40, 40),
         tool_bracket_off: Color32::from_rgb(64, 64, 66),
@@ -567,6 +644,9 @@ impl Tokens {
         fret_note_text: Color32::from_rgb(255, 255, 255),
         fret_cursor: Color32::from_rgb(236, 186, 40),
         fret_cursor_text: Color32::from_rgb(20, 20, 20),
+        control_outline: Color32::from_rgb(120, 120, 123),
+        midi_velocity: MIDI_VELOCITY,
+        midi_notes: MIDI_NOTES,
         midi: MidiRollTokens {
             row_white: Color32::from_rgb(40, 40, 42),
             row_black: Color32::from_rgb(30, 30, 32),
@@ -609,7 +689,7 @@ impl Tokens {
         text_dark: Color32::from_rgb(16, 17, 20),
         header_text: Color32::from_rgb(30, 32, 36),
         counter_bg: Color32::from_rgb(224, 226, 228),
-        counter_text: Color32::from_rgb(18, 108, 40),
+        counter_text: Color32::from_rgb(14, 100, 36),
         counter_label: Color32::from_rgb(54, 57, 63),
         accent: Color32::from_rgb(62, 116, 180),
         accent_dark: Color32::from_rgb(43, 88, 145),
@@ -667,6 +747,14 @@ impl Tokens {
         mode_grid: Color32::from_rgb(62, 116, 180),
         mode_grid_relative: Color32::from_rgb(124, 82, 178),
         counter_off: Color32::from_rgb(192, 212, 198),
+        panel_keys: PanelKeyTokens {
+            line: Color32::from_rgb(169, 179, 172),
+            off: [Color32::from_rgb(216, 222, 218), Color32::from_rgb(71, 101, 77)],
+            on: [Color32::from_rgb(143, 196, 155), Color32::from_rgb(6, 51, 15)],
+            solo: [Color32::from_rgb(230, 217, 154), Color32::from_rgb(87, 69, 0)],
+            mute: [Color32::from_rgb(239, 203, 164), Color32::from_rgb(107, 52, 0)],
+            freeze: [Color32::from_rgb(181, 208, 232), Color32::from_rgb(15, 68, 112)],
+        },
         counter_border: Color32::from_rgb(118, 121, 127),
         counter_rule: Color32::from_rgb(188, 191, 196),
         tool_bracket_off: Color32::from_rgb(172, 175, 181),
@@ -700,6 +788,9 @@ impl Tokens {
         fret_note_text: Color32::from_rgb(255, 255, 255),
         fret_cursor: Color32::from_rgb(236, 186, 40),
         fret_cursor_text: Color32::from_rgb(20, 20, 20),
+        control_outline: Color32::from_rgb(116, 119, 125),
+        midi_velocity: MIDI_VELOCITY_LIGHT,
+        midi_notes: MIDI_NOTES_LIGHT,
         midi: MidiRollTokens {
             row_white: Color32::from_rgb(236, 236, 238),
             row_black: Color32::from_rgb(222, 222, 226),
@@ -1897,14 +1988,19 @@ mod tests {
     fn small_text_reads_on_the_faces_it_is_painted_on() {
         for (name, t) in [("dark", Tokens::DARK), ("light", Tokens::LIGHT)] {
             let slot = t.slot_face[0].lerp_to_gamma(t.slot_face[1], 0.5);
+            let track_marker = composite(crate::edit_window::marker_band(rgb(crate::edit_window::DEFAULT_MARKER_COLOR)), t.marker_ruler);
             let mut pairs = vec![
                 ("dimmed text on a panel", t.text_dim, t.panel_bg2),
                 ("dimmed text on a selected strip", t.text_dim, t.strip_selected),
                 ("dimmed text on a selector", t.text_dim, slot),
                 ("an active counter key", t.mode_on_text, t.mode_on),
                 ("an idle counter key", t.mode_off_text, t.counter_off),
-                ("the tempo ruler", t.marker_text, t.tempo_ruler),
-                ("the meter ruler", t.marker_text, t.meter_ruler),
+                ("the tempo ruler", t.text, t.tempo_ruler),
+                ("the meter ruler", t.text, t.meter_ruler),
+                ("a ruler's name", t.ruler_text, t.panel_bg),
+                ("a ruler's numbers", t.ruler_text, t.ruler_bg),
+                ("the main ruler's name and numbers", t.main_ruler().1, t.main_ruler().0),
+                ("a track marker's name on its band", t.marker_text, track_marker),
             ];
             for mode in [t.auto_read, t.auto_write, t.auto_touch, t.auto_latch] {
                 pairs.extend([("an automation mode in Edit", mode, slot), ("an automation mode in Mix", mode, t.button)]);
@@ -1915,6 +2011,9 @@ mod tests {
             for lit in [t.solo, t.mute, t.input, t.accent] {
                 pairs.push(("a lit key", t.text_on(lit), lit));
             }
+            pairs.extend([("a value on a counter", t.counter_text, t.counter_bg), ("a value on a grey panel", t.counter_text, t.toolbar_group)]);
+            let keys = t.panel_keys;
+            pairs.extend([keys.off, keys.on, keys.solo, keys.mute, keys.freeze].map(|[fill, ink]| ("a small key in a counter panel", ink, fill)));
             for (what, ink, fill) in pairs {
                 let ratio = contrast_ratio(ink, fill);
                 assert!(ratio >= 4.5, "{name}, {what}: {ink:?} on {fill:?} is {ratio:.2}");

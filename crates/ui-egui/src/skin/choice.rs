@@ -139,8 +139,9 @@ pub(crate) fn command(app: &mut SoundApp, p: &Value) -> Result<Value, String> {
 const ARROW: f32 = 18.0;
 
 /// The Skin menu of a window of `plugin`: a button that says its look and lists the others. Draws nothing for a plugin
-/// without looks. While the menu is open, gives the layer it is on.
-pub(crate) fn menu(app: &mut SoundApp, ui: &mut Ui, plugin: &str) -> Option<LayerId> {
+/// without looks. The button is as wide as `room`, or as the longest look's words need. While the menu is open, gives
+/// the layer it is on.
+pub(crate) fn menu(app: &mut SoundApp, ui: &mut Ui, plugin: &str, room: Option<f32>) -> Option<LayerId> {
     let info = crate::mix_window::plugin_info(plugin).filter(|_| crate::panels::has_skins(plugin))?;
     let skins = &app.ui.plugin_skins;
     let (now, picked) = (skins.of(plugin), skins.picked(plugin));
@@ -154,11 +155,14 @@ pub(crate) fn menu(app: &mut SoundApp, ui: &mut Ui, plugin: &str) -> Option<Laye
         fonts.iter().map(width).fold(0.0, f32::max)
     };
     let wide = Look::ALL.map(long).into_iter().fold(0.0, f32::max);
-    let wide = (wide + 2.0 * ui.spacing().button_padding.x + ARROW).ceil().max(120.0);
+    let wide = room.unwrap_or_else(|| (wide + 2.0 * ui.spacing().button_padding.x + ARROW).ceil().max(120.0));
     let says = says(now);
     let mut chosen = None;
     let words = egui::AtomExt::atom_align(egui::RichText::new(&says), egui::Align2::LEFT_CENTER);
-    let button = egui::Button::new((words, egui::Atom::grow())).min_size(egui::vec2(wide, 0.0));
+    let mut button = egui::Button::new((words, egui::Atom::grow())).min_size(egui::vec2(wide, 0.0));
+    if room.is_some() {
+        button = button.truncate();
+    }
     let (response, shown) = egui::containers::menu::MenuButton::from_button(button).ui(ui, |ui| {
         ui.weak(crate::localized_format!("For every {plugin}", plugin = text(info.name)));
         let entries = std::iter::once((None, same.as_str())).chain(Look::ALL.map(|look| (Some(look), text(look.label()))));
