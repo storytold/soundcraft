@@ -34,19 +34,24 @@ pub(super) struct Graph {
     area: Rect,
     hz: (f32, f32),
     gain: f32,
+    /// A narrow window's: fewer lines and numbers, and a plain disc without a name.
+    small: bool,
 }
 
 impl Graph {
     /// The axes of the plot drawn in `plot`: it leaves half a node's hit square free on every side, so a node at an end
     /// shows whole. `None` while the plot shows no nodes.
-    pub(super) fn new(plot: Rect, nodes: &[NodeOutput], hz: (f32, f32), gain: f32) -> Option<Self> {
+    pub(super) fn new(plot: Rect, nodes: &[NodeOutput], hz: (f32, f32), gain: f32, small: bool) -> Option<Self> {
         let margin = nodes.first()?.edit.response.rect.width() / 2.0;
         let area = plot.shrink(margin);
-        area.is_positive().then_some(Self { area, hz, gain })
+        area.is_positive().then_some(Self { area, hz, gain, small })
     }
 
     /// The plot's place in `frame`, with room beside it for its scales.
-    pub(super) fn place(frame: Rect) -> Rect {
+    pub(super) fn place(frame: Rect, small: bool) -> Rect {
+        if small {
+            return Rect::from_min_max(frame.min + vec2(18.0, -2.5), frame.max - vec2(-2.0, 9.5));
+        }
         Rect::from_min_max(frame.min + vec2(28.0, 0.0), frame.max - vec2(2.0, 12.0))
     }
 
@@ -55,11 +60,20 @@ impl Graph {
         let t = Tokens::current();
         let edge = if skin.is_some() { Stroke::NONE } else { Stroke::new(1.0, t.border) };
         painter.rect(frame, 4.0, t.slot_bg, edge, StrokeKind::Inside);
-        let font = skin.map_or(regular(10.5), |skin| skin.font(regular(10.5)));
+        let font = regular(if self.small { 10.0 } else { 10.5 });
+        let font = skin.map_or(font.clone(), |skin| skin.font(font));
+        let (levels, tones, aside): (&[f32], &[f32], f32) = if self.small {
+            (&[24.0, 12.0, 0.0, -12.0, -24.0], &[100.0, 1000.0, 10_000.0], 5.0)
+        } else {
+            (&[18.0, 12.0, 6.0, 0.0, -6.0, -12.0, -18.0], &[50.0, 100.0, 200.0, 500.0, 1000.0, 2000.0, 5000.0, 10_000.0], 7.0)
+        };
         let grid = Stroke::new(1.0, t.text_dim.gamma_multiply(0.4));
-        for db in [18.0, 12.0, 6.0, 0.0, -6.0, -12.0, -18.0] {
+        for db in levels.iter().copied() {
             let y = self.y(db);
             painter.hline(self.area.x_range(), painter.round_to_pixel_center(y), grid);
+            if self.small && db.abs() == 12.0 {
+                continue;
+            }
             let sign = if db > 0.0 {
                 "+"
             } else if db < 0.0 {
@@ -68,9 +82,9 @@ impl Graph {
                 ""
             };
             let number = format!("{sign}{}", db.abs());
-            painter.text(pos2(self.area.left() - 7.0, y), Align2::RIGHT_CENTER, number, font.clone(), t.text);
+            painter.text(pos2(self.area.left() - aside, y), Align2::RIGHT_CENTER, number, font.clone(), t.text);
         }
-        for hz in [50.0, 100.0, 200.0, 500.0, 1000.0, 2000.0, 5000.0, 10_000.0] {
+        for hz in tones.iter().copied() {
             let x = self.x(hz);
             painter.vline(painter.round_to_pixel_center(x), self.area.y_range(), grid);
             let number = if hz < 1000.0 { format!("{hz}") } else { format!("{}k", hz / 1000.0) };
@@ -147,8 +161,9 @@ impl Graph {
             _ => node.edit.response.rect.center(),
         };
         let ink = color.map_or(t.text, |color| t.text_on(color));
-        let words = painter.layout_no_wrap(name.to_owned(), bold(10.0), ink);
-        let radius = (words.size().max_elem() / 2.0 + PAD).max(RADIUS);
+        let name = if self.small { String::new() } else { name.to_owned() };
+        let words = painter.layout_no_wrap(name, bold(10.0), ink);
+        let radius = if self.small { 7.0 } else { (words.size().max_elem() / 2.0 + PAD).max(RADIUS) };
         // A light rim in a light theme, a dark one in a dark theme; one that is off lets only the plot's surface through.
         let rim = if color.is_none() {
             t.slot_bg
