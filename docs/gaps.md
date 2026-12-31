@@ -199,6 +199,8 @@ When you close a gap, delete its entry (or shrink it) in the same PR, and bump t
 - **Done (2026-12-25):** without the window, `soundcraft-cli` and headless MCP list and switch the
   devices with the same command, and play and record MIDI for a given time (`transport.play` and
   `transport.record` with `seconds`, `crates/playback/src/headless.rs`).
+- **Done (2026-12-31):** `soundcraft-cli` records the default audio input the same way (#4357,
+  `crates/playback/src/headless/audio.rs`). Headless MCP doesn't yet.
 - **Done (2026-11-25):** the MIDI Keyboard window plays what is clicked through the live MIDI path,
   as an input listed as "MIDI Keyboard" (id `soundcraft:midi-keyboard`, which no device takes):
   record-enabled and monitored instruments play it and a MIDI pass records it, also with no MIDI
