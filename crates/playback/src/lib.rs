@@ -1341,6 +1341,9 @@ impl Player {
             let mut side = self.side();
             side.forget_removed(&s);
             side.name_tracks(&s);
+            // MIDI Thru goes on without the audio: it still hears of a track taken out of record.
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+            self.sync_output.lock().unwrap_or_else(PoisonError::into_inner).follow_session(&s);
             return false;
         }
         let mut side = self.side();

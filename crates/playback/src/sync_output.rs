@@ -205,6 +205,14 @@ impl Output {
         }
         self.generation
     }
+    /// The session as it is now, for MIDI Thru, while the audio output is lost and takes no
+    /// snapshot ([`Self::configure`]).
+    pub(crate) fn follow_session(&mut self, s: &Arc<Session>) {
+        if let Some((tx, _)) = &self.worker {
+            self.session = Some(s.clone());
+            let _ = tx.send(Update::Session(s.clone()));
+        }
+    }
     fn send(&mut self, u: Update) -> bool {
         if self.worker.is_none() {
             let Some(s) = self.session.clone() else { return false };
@@ -471,6 +479,14 @@ fn thru_holds(keys: &[u128; 16], pedal_down: u16, bytes: &[u8]) -> bool {
     }
     note_off(bytes).is_some_and(|(channel, key)| keys[usize::from(channel)] & (1u128 << key) != 0)
 }
+/// The Note-Off that goes out before the Note-On `bytes` when MIDI Thru has that key sounding
+/// (`keys`, [`Port::thru_keys`]): as where the clips strike a key they still hold, every Note-On has
+/// its Note-Off, and a receiver with a voice per Note-On keeps none sounding.
+fn let_go_first(keys: &[u128; 16], bytes: &[u8]) -> Option<[u8; 3]> {
+    let &[status, key, velocity, ..] = bytes else { return None };
+    let (channel, key) = (status & 0x0f, key & 0x7f);
+    (status & 0xf0 == 0x90 && velocity > 0 && keys[usize::from(channel)] & (1u128 << key) != 0).then_some([0x80 | channel, key, 0])
+}
 /// Most future events a port holds. When full, an event that is not a release makes room; when
 /// every queued event is a release, an event that is not one is dropped. Releases are always
 /// kept.
@@ -634,19 +650,22 @@ impl<C: SyncPort> Port<C> {
         // A stable sort keeps the emission order of equal deadlines.
         pending.sort_by_key(|m| m.at);
         for e in pending.iter() {
-            if thru_holds(&self.thru_keys, self.thru_pedal, &e.bytes[..e.len]) {
+            let bytes = &e.bytes[..e.len];
+            if thru_holds(&self.thru_keys, self.thru_pedal, bytes) {
                 continue;
             }
-            if let Some(f) = &self.echo {
-                // Before it leaves: its echo may be back before the send returns.
-                f.sent(name, &e.bytes[..e.len], SentBy::Clips);
-            }
-            match port.send_at(e.at, &e.bytes[..e.len]) {
-                Ok(handed) => stats.record(e.at, handed),
-                Err(err) => {
-                    // Reopening resets the encoders, which release what the device may still hold.
-                    self.disconnect(name, format!("{name}: {err}"), now, stats);
-                    return Some(self.retry);
+            for m in let_go_first(&self.thru_keys, bytes).iter().map(|off| &off[..]).chain([bytes]) {
+                if let Some(f) = &self.echo {
+                    // Before it leaves: its echo may be back before the send returns.
+                    f.sent(name, m, SentBy::Clips);
+                }
+                match port.send_at(e.at, m) {
+                    Ok(handed) => stats.record(e.at, handed),
+                    Err(err) => {
+                        // Reopening resets the encoders, which release what the device may still hold.
+                        self.disconnect(name, format!("{name}: {err}"), now, stats);
+                        return Some(self.retry);
+                    }
                 }
             }
         }
@@ -703,6 +722,7 @@ fn send_thru_on<C: SyncPort>(name: &str, p: &mut Port<C>, msg: &[u8], feed: &Mid
     if p.link.is_none() {
         return;
     }
+    let mut let_go = None;
     if let Some((channel, key)) = note_off(msg) {
         p.thru_keys[usize::from(channel)] &= !(1u128 << key);
         // The clips still sound this key here: their own Note-Off ends it.
@@ -712,7 +732,11 @@ fn send_thru_on<C: SyncPort>(name: &str, p: &mut Port<C>, msg: &[u8], feed: &Mid
     } else if let [status, key, _, ..] = msg
         && status & 0xf0 == 0x90
     {
-        p.thru_keys[usize::from(status & 0x0f)] |= 1u128 << (key & 0x7f);
+        // Another input or the clips sound this key here: it is let go of first.
+        let (channel, key) = (status & 0x0f, key & 0x7f);
+        let clips = p.routes.iter().flatten().any(|r| r.encoder.holds(channel, key));
+        let_go = let_go_first(&p.thru_keys, msg).or_else(|| clips.then_some([0x80 | channel, key, 0]));
+        p.thru_keys[usize::from(channel)] |= 1u128 << key;
     } else if let Some((channel, down)) = pedal(msg) {
         if down {
             p.thru_pedal |= 1 << channel;
@@ -726,8 +750,13 @@ fn send_thru_on<C: SyncPort>(name: &str, p: &mut Port<C>, msg: &[u8], feed: &Mid
     }
     let Some(link) = &mut p.link else { return };
     // Before it leaves: its echo may be back before this returns.
-    feed.sent(name, msg, SentBy::Thru);
-    match link.send_at(Instant::now(), msg) {
+    let mut send = |m: &[u8], sender| {
+        feed.sent(name, m, sender);
+        link.send_at(Instant::now(), m)
+    };
+    // The Note-Off goes out as the clips' do: the player's own release of the other key may follow
+    // with the same bytes, and still ends what Thru holds.
+    match let_go.map_or(Ok(Instant::now()), |off| send(&off, SentBy::Clips)).and_then(|_| send(msg, SentBy::Thru)) {
         Ok(_) => {
             if let Some(at) = arrived {
                 stats.record_thru(u64::try_from(feed.clock().saturating_sub(at)).unwrap_or(0));

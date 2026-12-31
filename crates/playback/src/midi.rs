@@ -403,6 +403,18 @@ struct Sent {
     recent: std::collections::VecDeque<(i64, u32, u16, SentBy)>,
     /// Output port labels seen, kept (a session routes to a few).
     outputs: Vec<String>,
+    /// When the last echo of each output came back. While they keep coming, the echo of a message
+    /// may still be on its way however long ago it was sent: a slow line (DIN, about 1 ms per message)
+    /// sends a burst, such as the controllers chased at a start, one after the other.
+    echoed: Vec<i64>,
+}
+
+impl Sent {
+    /// Whether the echo of a message sent `at` to the output `out` may still come at `now`.
+    fn expects(&self, at: i64, out: u16, now: i64) -> bool {
+        let since = self.echoed.get(usize::from(out)).map_or(at, |echoed| at.max(*echoed));
+        (0..=ECHO_WINDOW_US).contains(&now.saturating_sub(since))
+    }
 }
 
 /// A channel message as the echo check compares it: status and the data bytes its kind has.
@@ -1114,11 +1126,12 @@ impl MidiFeed {
             Some(i) => i,
             None => {
                 sent.outputs.push(output.to_owned());
+                sent.echoed.push(i64::MIN);
                 sent.outputs.len() - 1
             }
         };
         let out = u16::try_from(out).unwrap_or(u16::MAX);
-        while sent.recent.front().is_some_and(|&(at, ..)| now.saturating_sub(at) > ECHO_WINDOW_US) || sent.recent.len() >= SENT_KEPT {
+        while sent.recent.front().is_some_and(|&(at, _, out, _)| !sent.expects(at, out, now)) || sent.recent.len() >= SENT_KEPT {
             sent.recent.pop_front();
         }
         sent.recent.push_back((now, key, out, sender));
@@ -1132,13 +1145,19 @@ impl MidiFeed {
         let input = self.ports.name(port)?;
         let now = self.now();
         let mut sent = self.thru.sent.lock().unwrap_or_else(PoisonError::into_inner);
-        let Sent { recent, outputs } = &mut *sent;
-        let i = recent.iter().position(|&(at, k, out, _)| {
-            k == key
-                && (0..=ECHO_WINDOW_US).contains(&now.saturating_sub(at))
-                && outputs.get(usize::from(out)).is_some_and(|o| same_midi_device(input, o))
+        let i = sent.recent.iter().position(|&(at, k, out, _)| {
+            k == key && sent.expects(at, out, now) && sent.outputs.get(usize::from(out)).is_some_and(|o| same_midi_device(input, o))
         })?;
-        let (.., sender) = recent.remove(i)?;
+        let (at, _, out, sender) = sent.recent.remove(i)?;
+        if now.saturating_sub(at) > ECHO_WINDOW_US {
+            // A line sends in the order it was given: what went out there before this one is not
+            // still coming.
+            let mut before = 0..i;
+            sent.recent.retain(|&(_, _, o, _)| before.next().is_none() || o != out);
+        }
+        if let Some(echoed) = sent.echoed.get_mut(usize::from(out)) {
+            *echoed = now;
+        }
         self.thru.echoes.fetch_add(1, Ordering::Relaxed);
         Some(sender)
     }
@@ -3837,6 +3856,42 @@ mod tests {
         feed.receive(bus, &[0xC2, 5]);
         assert_eq!(feed.thru_echoes(), 1);
         assert_eq!(std::iter::from_fn(|| feed.next()).count(), 2);
+    }
+
+    /// A start chases the controllers of many tracks at once. Over DIN they take about 1 ms each, so
+    /// the last echo of the burst comes back long after it was handed over: it is still an echo.
+    #[test]
+    fn the_echo_of_a_burst_on_a_slow_line_is_known_to_its_end() {
+        let feed = MidiFeed::default();
+        let syn = feed.ports().assign("SYN");
+        feed.attach_thru(std::thread::current());
+        feed.set_clock(1_000_000);
+        for n in 0..100u8 {
+            feed.sent("SYN", &[0x90, n, 100], SentBy::Clips);
+        }
+        for n in 0..100u8 {
+            feed.set_clock(1_000_000 + (i64::from(n) + 1) * 960);
+            feed.receive(syn, &[0x90, n, 100]);
+        }
+        assert_eq!(feed.thru_echoes(), 100);
+        assert!(feed.next_thru().is_none(), "none is sent on");
+    }
+
+    /// A keyboard that is input and output and echoes nothing: a controller that comes back the way
+    /// it went is taken for an echo only just after it turned.
+    #[test]
+    fn a_controller_that_returns_is_not_taken_for_the_echo_of_its_way_up() {
+        let feed = MidiFeed::default();
+        let keys = feed.ports().assign("Keys");
+        feed.attach_thru(std::thread::current());
+        for i in 0..255i64 {
+            feed.set_clock(1_000_000 + i * 3_000);
+            feed.receive(keys, &[0xB0, 1, u8::try_from(i.min(254 - i)).unwrap()]);
+            while let Some((_, e)) = feed.next_thru() {
+                feed.sent("Keys", &[e.status, e.data1, e.data2], SentBy::Thru);
+            }
+        }
+        assert!(feed.thru_echoes() <= 4, "{}", feed.thru_echoes());
     }
 
     #[test]

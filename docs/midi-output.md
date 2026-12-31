@@ -158,7 +158,8 @@ you play it. This is MIDI Thru (Options › MIDI Thru, on by default), as in an 
   tracks on the same port and channel send it there once.
 - The track's clips keep playing while you play along (they are merged, as on an instrument track).
   When a clip and your keyboard sound the same key on the same port and channel, the device hears
-  the Note-Off only when the later of the two ends, since a device ends notes by key. The
+  the Note-Off only when the later of the two ends, since a device ends notes by key, and a key
+  struck while it still sounds there gets a Note-Off first, so every Note-On has its own. The
   sustain pedal is shared the same way: it goes up only when the later of the two lifts it.
 - What you play is recorded as usual whether MIDI Thru is on or off. The MIDI Input Filter acts
   on the recording only.
@@ -184,7 +185,8 @@ you play it. This is MIDI Thru (Options › MIDI Thru, on by default), as in an 
   end the notes thru holds there.
 - **MIDI loops**: when an output feeds back into an input of the same device (an IAC bus used
   as both, or a device that echoes what it receives), a message that comes back on that input
-  within 20 ms of being sent is taken as its echo, once per message sent. What MIDI Thru sent is
+  within 20 ms of being sent, or of the echo before it (a DIN line takes about 1 ms per message, so
+  a burst comes back slowly), is taken as its echo, once per message sent. What MIDI Thru sent is
   dropped when it comes back, so it is neither played again nor recorded twice. What the clips
   sent is not sent on through MIDI Thru, and the track that played it does not play or record it
   again; another track that takes that input records it as usual, so you can still record one

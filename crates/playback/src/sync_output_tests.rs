@@ -1273,7 +1273,8 @@ fn a_port_that_loses_its_last_route_ends_what_thru_holds_there_first() {
 }
 
 /// The clips and MIDI Thru play the same key on the same port and channel: the device, which ends
-/// notes by key, hears the Note-Off only when the last of the two lets go, in either order.
+/// notes by key, hears the Note-Off only when the last of the two lets go, in either order. The
+/// second Note-On has a Note-Off before it, for a device with a voice per Note-On.
 #[test]
 fn a_key_the_clips_and_thru_both_hold_ends_with_the_last_of_them() {
     /// Clip messages handed in by the test, and whether the clips hold key 60 on channel 1.
@@ -1311,16 +1312,103 @@ fn a_key_the_clips_and_thru_both_hold_ends_with_the_last_of_them() {
         // The first to let go sends nothing; the last sends the one Note-Off.
         if clips_last {
             send_thru_on("DIN", &mut port, &off, &feed, &stats, None);
-            assert_eq!(sent(&port), [on.to_vec(), on.to_vec()], "thru let go first");
+            assert_eq!(sent(&port), [on.to_vec(), off.to_vec(), on.to_vec()], "thru let go first");
             clip(off, false, &mut port);
         } else {
             clip(off, false, &mut port);
-            assert_eq!(sent(&port), [on.to_vec(), on.to_vec()], "the clips let go first");
+            assert_eq!(sent(&port), [on.to_vec(), off.to_vec(), on.to_vec()], "the clips let go first");
             send_thru_on("DIN", &mut port, &off, &feed, &stats, None);
         }
         let sent = sent(&port);
-        assert_eq!(sent, [on.to_vec(), on.to_vec(), off.to_vec()], "clips last: {clips_last}");
+        assert_eq!(sent, [on.to_vec(), off.to_vec(), on.to_vec(), off.to_vec()], "clips last: {clips_last}");
     }
+}
+
+/// The clips strike a key twice while the player holds it through MIDI Thru, then all let go. Every
+/// Note-On has its Note-Off, as where the clips alone strike a key they still hold.
+#[test]
+fn a_key_the_clips_strike_while_thru_holds_it_has_a_note_off_per_note_on() {
+    use soundcraft_model::{ChannelFormat, Clip, MidiOutput, TrackKind};
+    let base = Instant::now();
+    let mut s = Session::new("t", soundcraft_time::SampleRate::HZ_48000);
+    let t = s.add_track(TrackKind::Midi, ChannelFormat::Stereo, None);
+    let note = |start| soundcraft_midi::Note { pitch: 60, velocity: 100, release_velocity: 64, channel: 0, start, length: 240 };
+    let seq = soundcraft_midi::Sequence { notes: vec![note(480), note(960)], ..Default::default() };
+    let id = s.new_clip_id();
+    s.track_mut(t).unwrap().playlist_mut().unwrap().clips.push(Clip::midi(id, "m", 0, 480_000, seq));
+    MidiOutput::store(&mut s.edit, t, Some(MidiOutput { device: "DIN", channel: 0 }));
+    let view = View::default();
+    view.lock().unwrap().push(block(base, 0., 480_000., Duration::ZERO));
+    let mut port = active_port(0, false);
+    port.routes[0].as_mut().unwrap().encoder = crate::track_midi::TrackMidi::boxed("DIN");
+    let (stats, feed) = (Stats::default(), MidiFeed::default());
+    send_thru_on("DIN", &mut port, &[0x90, 60, 90], &feed, &stats, None);
+    for ms in 0..700 {
+        port.poll("DIN", base + Duration::from_millis(ms), &s, &view, &stats, &mut Vec::new());
+    }
+    send_thru_on("DIN", &mut port, &[0x80, 60, 0], &feed, &stats, None);
+    let sent: Vec<_> = port.link.unwrap().messages.into_iter().map(|(_, m)| m).collect();
+    let (off, clip) = (vec![0x80, 60, 0], vec![0x90, 60, 100]);
+    assert_eq!(sent, [vec![0x90, 60, 90], off.clone(), clip.clone(), off.clone(), clip, off]);
+}
+
+/// Two keyboards hold one key on a port that is a keyboard too (one of the two). Its release may
+/// have the bytes of the Note-Off that went out before the second Note-On: it still ends its note.
+#[test]
+fn the_note_off_before_a_second_note_on_is_not_taken_for_the_players_release() {
+    let feed = MidiFeed::default();
+    let keys = feed.ports().assign("DIN");
+    feed.attach_thru(std::thread::current());
+    let (mut port, stats) = (active_port(0, false), Stats::default());
+    send_thru_on("DIN", &mut port, &[0x90, 60, 90], &feed, &stats, None);
+    send_thru_on("DIN", &mut port, &[0x90, 60, 80], &feed, &stats, None);
+    let sent: Vec<_> = port.link.unwrap().messages.into_iter().map(|(_, m)| m).collect();
+    assert_eq!(sent, [vec![0x90, 60, 90], vec![0x80, 60, 0], vec![0x90, 60, 80]]);
+    feed.receive(keys, &[0x80, 60, 0]);
+    let release = feed.next_thru().map(|(_, e)| (e.status, e.data1, e.echo));
+    assert_eq!(release, Some((0x80, 60, true)), "MIDI Thru gets it, to end what it holds from there");
+}
+
+/// The audio device went away and the player waits for Reconnect: MIDI Thru plays on, and still
+/// hears of a track taken out of record.
+#[test]
+fn thru_follows_the_session_while_the_audio_output_is_lost() {
+    use soundcraft_model::{ChannelFormat, MidiOutput, TrackKind};
+    struct Sink(Sender<Vec<u8>>);
+    impl SyncPort for Sink {
+        fn send_at(&mut self, _at: Instant, b: &[u8]) -> Result<Instant, String> {
+            self.0.send(b.to_vec()).unwrap();
+            Ok(Instant::now())
+        }
+    }
+    let mut s = Session::new("t", soundcraft_time::SampleRate::HZ_48000);
+    let t = s.add_track(TrackKind::Midi, ChannelFormat::Stereo, None);
+    MidiOutput::store(&mut s.edit, t, Some(MidiOutput { device: "DIN", channel: 0 }));
+    s.track_mut(t).unwrap().mixer.record_arm = true;
+    let player = crate::Player::lost_for_tests(Arc::new(s.clone()), "Interface", false);
+    let (tx, rx) = channel();
+    let (evt, got) = channel();
+    let (stats, feed, session) = (Arc::new(Stats::default()), Arc::new(MidiFeed::default()), Arc::new(s.clone()));
+    let worker_stats = stats.clone();
+    let handle =
+        std::thread::spawn(move || drive(View::default(), session, rx, Default::default(), worker_stats, move |_| Ok((Sink(evt.clone()), None))));
+    {
+        let mut output = player.sync_output.lock().unwrap();
+        output.worker = Some((WorkerSender { tx, worker: handle.thread().clone() }, handle));
+        output.set_feed(feed.clone());
+    }
+    assert!(player.try_set_midi_note_outputs(vec!["DIN".into()], false));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !(feed.thru_attached() && stats.connected().contains("DIN")) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    feed.receive(0, &[0x90, 60, 100]);
+    assert_eq!(got.recv_timeout(Duration::from_secs(2)).unwrap(), [0x90, 60, 100]);
+    s.track_mut(t).unwrap().mixer.record_arm = false;
+    player.update_session(Arc::new(s), &Default::default());
+    assert_eq!(got.recv_timeout(Duration::from_secs(2)).unwrap(), [0x80, 60, 0], "the held key ends");
+    feed.receive(0, &[0x90, 62, 100]);
+    assert!(got.recv_timeout(Duration::from_millis(100)).is_err(), "nothing thrus now");
 }
 
 /// An encoder that holds a note: its Stop releases it, and it counts the deliveries the worker
