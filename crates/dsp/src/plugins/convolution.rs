@@ -283,6 +283,12 @@ impl Cuts {
         self.corners.iter_mut().chain(&mut self.amounts).for_each(Smoother::snap);
     }
 
+    /// Ends each way whose next step would round to nothing, just short of where it leads: it would stay there for good.
+    fn settle(&mut self) {
+        self.corners.iter_mut().filter(|s| s.is_still_for(CUT_STEP)).for_each(Smoother::snap);
+        self.amounts.iter_mut().filter(|s| s.is_still()).for_each(Smoother::snap);
+    }
+
     fn moving(&self) -> bool {
         self.corners.iter().any(Smoother::settling)
     }
@@ -655,6 +661,7 @@ impl Plugin for ConvolutionReverb {
             self.pre.aim(wanted);
             let PreDelay { now, next, left } = self.pre;
             let delay = now.unwrap_or(wanted);
+            self.cuts.settle();
             let step = if self.cuts.moving() { CUT_STEP } else { RAMP };
             let n = (frames - done).min(step).min(if left > 0 { left } else { RAMP });
             let cut = self.cuts.heard();
@@ -1029,6 +1036,25 @@ mod tests {
                 }
                 let (moves, still) = (steepest(&y), steepest(&x));
                 assert!(moves < 1.2 * still, "{id} from {from} to {to} in {steps} steps: {moves} in a tone that moves by {still}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_cut_that_was_moved_ends_where_it_was_set() {
+        for sr in [48_000.0, 192_000.0] {
+            let second = sr as usize;
+            let mut r = reverb(vec![vec![1.0]], sr, 1);
+            r.prepare(sr, 512, 1);
+            for (id, value) in [("high_cut", 2000.0), ("low_cut", 500.0), ("high_cut", 20_000.0), ("low_cut", 20.0)] {
+                r.set_param(id, value);
+                run(&mut r, &[noise(39, second)], 512);
+                run(&mut r, &[vec![0.0; second]], 512);
+                assert!(!r.cuts.moving(), "{id} at {value} Hz, session at {sr} Hz");
+                let got = run(&mut r, &[noise(33, 9000)], 512).remove(0);
+                // The same settings from the start.
+                r.reset();
+                close(&got, &run(&mut r, &[noise(33, 9000)], 512).remove(0), 1e-6);
             }
         }
     }
