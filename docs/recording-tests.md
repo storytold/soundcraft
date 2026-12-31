@@ -28,7 +28,7 @@ hear where each take belongs. The steps ask for other words when a second take h
 6. Press **F7** (**fn+F7** on a Mac), or click the Selector in the toolbar, and keep that tool for
    every test. With the default tool, a drag can move the old take instead of selecting bars.
 7. In **Options**, tick **Punch Recording**, which is off in a new session. Check that **Click** is
-   ticked, and that **Loop Record**, **Loop Playback** and **Pre/Post-Roll** are not. **Count Off**, in
+   ticked, and that **Loop Record**, **Loop Playback** and **Pre/Post-Roll** are not. **Count**, in
    the toolbar, should be off too.
 8. Click the track's **R** button so it turns red. On a Mac, allow the microphone when macOS asks. If
    you hear nothing in test 1, look in **System Settings › Privacy & Security › Microphone**.
@@ -92,9 +92,6 @@ them, open **Window › Transport** and turn on **View › Transport › Expande
 **From a cursor.** Click at bar 4, so nothing is selected. Press Record, stop at about bar 6, and
 look at the track. The new clip should start at bar 4, and bar 3 should still hold the old take. Undo.
 
-**Waits on [#2456](https://github.com/storytold/soundcraft/pull/2456)**: until then the new clip starts
-at bar 3 and replaces the old take there.
-
 Turn **Pre/Post-Roll** off.
 
 ## 5. Loop
@@ -117,7 +114,9 @@ After [#1939](https://github.com/storytold/soundcraft/pull/1939), the last round
 there are no new playlists. Every round is in the **Clips** list on the right, so check that all three
 are there, play the one on the track, and stop. You should hear only "third". To hear the first two,
 drag each from the **Clips** list onto the track at an empty bar after the old take, and play it: one
-holds only "first", the other only "second". Then undo those two drags. For step 5, look outside bars
+holds only "first", the other only "second". Then undo those two drags. (The list also holds the whole
+recording, named without the last number: the clip on the track is cut from it, so you can trim that
+clip out over what was recorded around it.) For step 5, look outside bars
 4 and 5 on the track's own playlist. To check the playlists too, turn on **Setup › Preferences ›
 Operation › Create New Playlists when Loop Recording**. Playing the rounds moved the selection, so
 select bars 4 and 5 again, as in step 1 of the table. Then record the three rounds again: "first" and
@@ -142,9 +141,9 @@ Undo until the old take is whole again, and turn **Loop Record** and **Pre/Post-
 ## 6. Count-off
 
 **The whole test waits on [#1936](https://github.com/storytold/soundcraft/pull/1936)**: until then
-**Count Off** lights up, but recording starts at once. Skip this test if your build doesn't have it.
+**Count** lights up, but recording starts at once. Skip this test if your build doesn't have it.
 
-Click **Count Off** in the toolbar so it lights up. It says "2 bars" next to it.
+Click **Count** in the toolbar so it lights up. It says "2 bars" above it.
 
 | Do | You should see and hear |
 |---|---|
@@ -153,7 +152,7 @@ Click **Count Off** in the toolbar so it lights up. It says "2 bars" next to it.
 | 3. Stop at about bar 6, click at bar 3, play, and stop. | The new clip starts at bar 4. "Early" isn't in it. |
 | 4. Undo once. Click at bar 4, press Record, and stop during the count-off. | A message says nothing was recorded. The track hasn't changed. |
 
-Turn **Count Off** off.
+Turn **Count** off.
 
 ## 7. Record over a locked clip
 

@@ -3,6 +3,7 @@
 
 use craft_audio::AudioBuffer;
 use serde_json::json;
+#[cfg(unix)]
 use soundcraft_engine::file_access::{AutomationRoots, confine};
 use soundcraft_engine::{Engine, io};
 use soundcraft_model::{ChannelFormat, FileFormat, TrackKind};
@@ -70,6 +71,41 @@ fn a_take_gets_another_name_than_a_missing_file() {
         e.execute("mix.record_arm", &json!({"tracks": [track.0], "value": true})).unwrap();
         let (_, _, take) = io::plan_takes(&e, &dir.0, 1).unwrap().remove(0);
         assert_ne!(take.file_name().unwrap(), "Vox_02.wav", "{missing}.wav is missing");
+    }
+}
+
+/// `한` in its two Unicode forms: split, as macOS often writes it, and composed. Both are letters, so both stay as they
+/// are in a file name.
+const FORMS: [(&str, &str); 2] = [("\u{1112}\u{1161}\u{11ab}", "\u{d55c}"), ("\u{d55c}", "\u{1112}\u{1161}\u{11ab}")];
+
+/// macOS finds a file by either Unicode form of its name, so new audio takes neither from a missing file.
+#[test]
+fn a_missing_file_keeps_its_name_in_either_unicode_form() {
+    for (gone, new) in FORMS {
+        let dir = Folder::new("missing-name-form");
+        let path = dir.0.join("Song.scraft");
+        let mut e = with_a_missing_file(&path, gone);
+        add(&mut e, new, -0.25);
+        save(&mut e, &path);
+        assert_ne!(e.session().sources[1].path, format!("Audio Files/{new}.wav"));
+        let mut again = Engine::default();
+        let missing = io::open_session(&mut again, &path).unwrap();
+        let s = again.session();
+        let plays: Vec<_> = s.sources.iter().map(|src| s.pool.get(src.id).map(|a| a.buffer.channels[0][0])).collect();
+        assert_eq!((missing.len(), plays), (1, vec![None, Some(-0.25)]));
+    }
+}
+
+#[test]
+fn a_take_keeps_off_a_missing_name_in_either_unicode_form() {
+    for (gone, new) in FORMS {
+        let dir = Folder::new("missing-take-form");
+        let mut e = with_a_missing_file(&dir.0.join("Song.scraft"), &format!("{gone}_02"));
+        let track = e.session_mut().add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+        e.execute("track.rename", &json!({"track": track.0, "name": new})).unwrap();
+        e.execute("mix.record_arm", &json!({"tracks": [track.0], "value": true})).unwrap();
+        let (_, _, take) = io::plan_takes(&e, &dir.0, 1).unwrap().remove(0);
+        assert_ne!(take.file_name().unwrap().to_str(), Some(format!("{new}_02.wav").as_str()));
     }
 }
 
@@ -352,22 +388,21 @@ fn a_missing_file_keeps_its_name_in_a_folder_reached_through_a_link() {
     for _ in 0..4 {
         assert!(io::LargeImport::for_session(&r, None).unwrap().named.contains("vox.wav"));
     }
-    // The folder a version Undo brings back names, and the person didn't, is looked up beyond its text
-    // only where the automation roots allow reading it.
+    // Where automation roots don't cover the folder a file is in, the file keeps its name: in the
+    // open session, and in a version Undo brings back.
     let elsewhere = dir.0.join("Elsewhere");
     std::fs::create_dir(&elsewhere).unwrap();
     let mut e = Engine::default();
     *e.session_mut() = with_a_missing_file(&real.join("Song.scraft"), "Vox").session().clone();
     e.path = Some(real.join("Song.scraft").to_string_lossy().into_owned());
-    // Only the version Undo brings back names the file, by the link.
     e.session_mut().sources[0].path = link.join("Audio Files/Vox.wav").to_string_lossy().into_owned();
+    let named = |e: &Engine, root: &Path| {
+        let roots = AutomationRoots::new(&[root], &[]).unwrap();
+        confine(roots.as_ref(), || io::LargeImport::for_session(e, None).unwrap().named.contains("vox.wav"))
+    };
+    assert!(named(&e, &dir.0) && named(&e, &elsewhere), "the open session");
     let before = e.session_arc();
     e.session_mut().sources.clear();
     e.push_undo("Clear", before);
-    let named = |root: &Path| {
-        let roots = AutomationRoots::new(&[root], &[]).unwrap();
-        confine(roots.as_ref(), || io::LargeImport::for_session(&e, None).unwrap().named.contains("vox.wav"))
-    };
-    assert!(named(&dir.0), "inside the read root");
-    assert!(!named(&elsewhere), "outside the read root");
+    assert!(named(&e, &dir.0) && named(&e, &elsewhere), "a version Undo brings back");
 }

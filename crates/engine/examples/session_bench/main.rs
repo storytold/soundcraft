@@ -2,10 +2,12 @@
 //!
 //! - `tracks`: how many copies of the demo song's tracks mix in time for every buffer.
 //! - `memory`: how much memory a session of long recordings takes to open and mix.
+//! - `routing`: how much of each buffer's time a vocal mix with nested buses and returns takes (only when named).
 //!
 //! Close other programs first: they share the caches and cores, so a busy computer plays fewer tracks.
 
 mod memory;
+mod routing;
 
 use serde_json::json;
 use soundcraft_mix::MixEngine;
@@ -14,9 +16,10 @@ use std::path::Path;
 use std::process::{Command, ExitCode};
 use std::time::{Duration, Instant};
 
-const USAGE: &str = "usage: cargo xtask bench [tracks|memory] [--buffer 256] [--seconds 10] [--tracks 16] [--minutes 10]
+const USAGE: &str = "usage: cargo xtask bench [tracks|memory|routing] [--buffer 256] [--seconds 10] [--tracks 16] [--minutes 10]
   tracks   --buffer: samples per buffer, --seconds: length of the song played
-  memory   --tracks: recordings in the session, --minutes: length of each (about 9 MB of disk a minute)";
+  memory   --tracks: recordings in the session, --minutes: length of each (about 9 MB of disk a minute)
+  routing  --seconds: length played at each of 32, 128 and 256 samples per buffer";
 
 /// The longest block playback mixes at once: a longer device buffer is filled in several.
 const MIX_BLOCK: usize = 512;
@@ -61,12 +64,15 @@ fn run(args: &[String]) -> Result<(), String> {
         _ => ("all", args),
     };
     let opts = options(rest)?;
-    if !matches!(what, "all" | "tracks" | "memory") {
+    if !matches!(what, "all" | "tracks" | "memory" | "routing") {
         return Err(USAGE.into());
     }
     println!("{}", computer());
     if cfg!(debug_assertions) {
         println!("This is a debug build, so the numbers are far too low. Use `cargo xtask bench`.");
+    }
+    if what == "routing" {
+        return routing::run(&opts);
     }
     if what != "memory" {
         track_count(&opts)?;
@@ -130,7 +136,7 @@ fn track_count(o: &Options) -> Result<(), String> {
         let session = demo_copies(copies)?;
         let mut fastest: Vec<Duration> = Vec::new();
         for _ in 0..PASSES {
-            let times = play(&session, o)?;
+            let times = play(&session, o, chorus(&session), true)?;
             fastest.iter_mut().zip(&times).for_each(|(f, t)| *f = (*f).min(*t));
             // A pass that gave up timed only the first buffers.
             fastest.extend(times.iter().skip(fastest.len()));
@@ -183,14 +189,20 @@ fn buffers(o: &Options, seconds: usize) -> usize {
     (seconds * 48_000).div_ceil(o.buffer)
 }
 
-/// Mixes the song's chorus as playback does, a buffer at a time on one thread marked as the audio
-/// thread, and returns how long each buffer took. Gives up after twice the song's length: the
+/// Where the chorus of the demo song starts.
+fn chorus(session: &Session) -> i64 {
+    session.tempo.samples_at_bar_beat(soundcraft_time::BarBeat { bar: CHORUS_BAR, beat: 1, tick: 0 }, session.sample_rate)
+}
+
+/// Mixes the song from `start`, a buffer at a time, and returns how long each buffer took. `live`: as
+/// playback does, on one thread marked as the audio thread; otherwise with the workers a bounce uses. Gives up after twice the song's length: the
 /// tracks are then far too many.
-fn play(session: &Session, o: &Options) -> Result<Vec<Duration>, String> {
+fn play(session: &Session, o: &Options, start: i64, live: bool) -> Result<Vec<Duration>, String> {
     let rate = session.sample_rate;
-    let start = session.tempo.samples_at_bar_beat(soundcraft_time::BarBeat { bar: CHORUS_BAR, beat: 1, tick: 0 }, rate);
     let mix_all = || {
-        soundcraft_mix::mark_audio_thread();
+        if live {
+            soundcraft_mix::mark_audio_thread();
+        }
         let mut mix = MixEngine::new(rate.as_f64() as f32, MIX_BLOCK);
         mix.ensure_synced(session);
         let mut out = vec![vec![0.0; MIX_BLOCK]; mix.main_channels()];

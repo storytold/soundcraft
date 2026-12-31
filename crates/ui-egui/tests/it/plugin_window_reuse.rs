@@ -12,7 +12,8 @@ use soundcraft_ui_egui::{MainWindow, Services, SoundApp};
 
 /// Vox and Gtr, each with a built-in effect in inserts A and B.
 fn engine() -> soundcraft_engine::Engine {
-    let fx = soundcraft_dsp::plugins().iter().find(|p| !p.is_instrument).unwrap().id;
+    // Its window is a plain parameter list, under a title that says which window it is.
+    let fx = "saturator";
     let mut engine = soundcraft_engine::Engine::default();
     for name in ["Vox", "Gtr"] {
         engine.execute("track.new", &json!({"name": name})).unwrap();
@@ -117,6 +118,19 @@ fn a_click_shows_the_plugin_in_the_one_reusable_window() {
     click(&mut h, "Insert B for Gtr", Modifiers::NONE);
     let small = window_rect(&h, gtr, 1);
     assert!(small.height() < now.height(), "and a smaller plugin's window is smaller again: {now:?} → {small:?}");
+}
+
+#[test]
+fn space_after_opening_an_insert_plays_without_keeping_the_window() {
+    let mut h = harness();
+    click(&mut h, "Insert A for Vox", Modifiers::NONE);
+    for playing in [true, false] {
+        assert!(h.get_by_label("Keep this window, Vox · Insert A").is_focused());
+        h.key_press(egui::Key::Space);
+        h.run_steps(2);
+        assert!(title(&h, "Vox · Insert A").unwrap().contains("reusable"), "Space toggled Keep");
+        assert_eq!(h.state().is_playing(), playing);
+    }
 }
 
 /// Clicking the insert the reusable window shows closes it, and focus is back on that insert.
@@ -303,6 +317,34 @@ fn showing_a_plugin_window_opens_its_own_editor() {
     // A kept window opens its editor too.
     click(&mut h, "Insert A for Vox", Modifiers::SHIFT);
     assert!(is_open(0), "a kept window opened A's editor");
+}
+
+/// A plugin that can't read its stored settings runs with its defaults. Looking at it is no reason to save those over
+/// the settings, which another version of the plugin may read (#3034).
+#[test]
+fn showing_a_plugin_that_refused_its_settings_keeps_them_in_the_next_save() {
+    crate::track_preset_state::install_clap_fixture();
+    let mut h = harness();
+    let vox = track(&h, "Vox");
+    let unreadable = vec![0xff; 16];
+    let e = &mut h.state_mut().engine;
+    e.execute("mix.insert", &json!({"track": "Vox", "slot": 0, "plugin": "clap:org.soundcraft.test.gain"})).unwrap();
+    e.execute("mix.insert_state", &json!({"track": "Vox", "slot": 0, "state": soundcraft_model::b64::encode(&unreadable)})).unwrap();
+    let player = soundcraft_playback::Player::with_generations(e.session_arc(), e.state_generations(), &Default::default());
+    let opened = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    player.set_editor(vox, 0, Box::new(Editor(opened.clone())));
+    h.state_mut().set_player(Some(player));
+    click(&mut h, "Insert A for Vox", Modifiers::NONE);
+    assert!(!opened.load(std::sync::atomic::Ordering::Relaxed), "its editor waits for the user");
+    click(&mut h, "Open Plugin Editor", Modifiers::NONE);
+    assert!(opened.load(std::sync::atomic::Ordering::Relaxed));
+    let dir = std::env::temp_dir().join(format!("soundcraft-refused-settings-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    h.state_mut().run("session.save_as", json!({"path": dir.join("Song.scraft")})).unwrap();
+    let kept = h.state().engine.session().track(vox).unwrap().mixer.inserts[0].as_ref().unwrap().state_bytes();
+    assert_eq!(kept, Some(unreadable));
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A built-in instrument's slot opens its window on a click and closes it on the next, as an

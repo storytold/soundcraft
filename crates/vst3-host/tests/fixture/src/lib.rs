@@ -1,14 +1,16 @@
-//! Test-only VST3 plugin for soundcraft-vst3-host (nine audio module classes):
+//! Test-only VST3 plugin for soundcraft-vst3-host (twelve audio module classes):
 //!
 //! - "Fixture Gain" (`Fx`): stereo or mono in → out × gain, with a separate edit controller
 //!   (connected through IConnectionPoint, synced through the component state). Params: 7 "Gain"
 //!   (plain 0..2, linear, units dB), 3 "Mode" (3 steps: A/B/C), 12 "Freq" (20..20000 Hz, log),
-//!   9 hidden, 11 bypass. The gain is sample-accurate, and MIDI CC 5 on channel 1 drives it too
-//!   (`IMidiMapping`). Starts at gain 0.5 (its state) although the declared default is 1.0.
+//!   9 hidden, 11 bypass, 15 "Shape" (0..1, flat at 0.5 over the middle half of its travel).
+//!   The gain is sample-accurate, and MIDI CC 5 on channel 1 drives it too (`IMidiMapping`).
+//!   Starts at gain 0.5 (its state) although the declared default is 1.0.
 //!   Reports 3 samples of latency, 16 in mode C (at once, but never announced with
 //!   `restartComponent`, like a plugin that announces it later from a timer). State: the component
-//!   stores the gain (one LE f64), the controller the Freq value and latest connection report
-//!   (two LE f64s). The controller is introduced by a component message while the halves connect
+//!   stores the gain (one LE f64), the controller the Freq value, latest connection report and
+//!   Shape value (three LE f64s; Shape may be left out), then the track name the host last gave its
+//!   `IInfoListener` (UTF-8; nothing before it was given one, and not read back). The controller is introduced by a component message while the halves connect
 //!   and reports no parameters before that answer. In an offline `process` the component posts a
 //!   message to the controller through its connection point (like NI's content-driven processors);
 //!   the controller's `notify` reports the thread it ran on both in its state and as a Level edit —
@@ -18,7 +20,25 @@
 //! - "Fixture Synth" (`Instrument|Synth`): a single-component instrument (the component is also
 //!   its edit controller). No audio input, one stereo output, one event input; every output
 //!   sample is the velocity of the held note (sample-accurate), 0 when none. Poly pressure, and
-//!   MIDI CC 7 through `IMidiMapping` (hidden parameter 1), set it to their value too.
+//!   MIDI CC 7 through `IMidiMapping` (hidden parameter 1), set it to their value too. On channel
+//!   1, Program Change (controller 130) maps to the hidden Program Change parameter 2000 with 8
+//!   programs: each sets the output to 10 + its number, and the last one outputs the project time
+//!   instead (samples on the left channel, quarter notes on the right). Its state is one byte:
+//!   the number of programs less one (the parameter's step count, 7 by default); loading another
+//!   changes the bank size, as an instrument that loads another bank does. A second byte loaded
+//!   with it changes what controller 130 answers (see the `MAPPING_*` constants).
+//! - "Fixture Synth Channel 1" (`Instrument|Synth`): the same instrument, but `IMidiMapping`
+//!   answers for channel 1 only, as many plug-ins do.
+//! - "Fixture Kit Synth" (`Instrument|Synth`): "Fixture Synth", but silent until it has loaded its
+//!   sounds. On Windows a thread reads them from a file piece by piece, and posts each piece to the
+//!   hidden window of the thread that made the plugin; it reads the next one once that arrived.
+//! - "Fixture CC Synth" (`Instrument|Synth`): a single-component instrument that hosts MIDI
+//!   controllers the way JUCE does: 16 × 130 visible stand-in parameters (`IMidiMapping` on every
+//!   channel), each change played as that controller, CC 121 resetting the channel's controllers.
+//!   Every left sample is channel 1's CC 5. Channel 1's CC 11 is a real, automatable parameter
+//!   that starts at 0.75 in the controller and at 0 in the processor, as if activating reset it;
+//!   every right sample is its value. Its state is one `f64` that only the controller takes: the
+//!   value it then reports for CC 5.
 //! - "Fixture Wide 16x64", "Fixture Wide 32 buses", "Fixture Wide 65 buses", "Fixture Wide 65
 //!   channels" (`Fx`): effects advertising wide layouts (16 buses of 64 channels, 32 and 65 buses
 //!   of 2 channels, one bus of 65 channels per direction), through `getBusInfo` only. `process` writes 1.0 into every channel
@@ -31,17 +51,26 @@
 //! - "Fixture Mono In" (`Fx`): starts mono in and out, and accepts only a mono input with a stereo
 //!   output; the right output is the input at half level.
 //! - "Fixture Any Layout" (`Fx`): "Fixture Echo", but accepts every bus arrangement it is asked for.
+//! - "Fixture CC" (`Fx`): a single-component effect whose parameters MIDI controllers drive through
+//!   `IMidiMapping`: 1 "Volume" (automatable, CC 7 on channel 1) and 2 "Expression" (not
+//!   automatable, CC 11 on channel 2 only). Both report 0, their default, while the processor
+//!   starts at 1.0: a host that sends an untouched default silences it. Output channel 0 is the
+//!   processor's Volume, channel 1 its Expression. It loads both as LE f64 but saves no state, so the
+//!   controller is not synced at creation. It reports an editor edit of Volume to 0.75.
 //!
 //! The module checks the host's module lifecycle the way real plugins depend on it (see "module
-//! lifecycle" below) and aborts the process when it is broken.
+//! lifecycle" below) and aborts the process when it is broken. With `VST3_FIXTURE_CRASH_IN` set,
+//! "Fixture Gain" ends the process itself: `state` when its state is restored, `second_activate`
+//! the second time it is activated.
 //!
 //! Test code: panics are fine here, the host must survive anything anyway.
 
 #![allow(non_snake_case, clippy::missing_safety_doc)]
 
 use std::ffi::{c_char, c_int, c_void};
+use std::io::Write;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use vst3::Steinberg::Vst::*;
 use vst3::Steinberg::*;
 use vst3::{Class, ComPtr, ComRef, ComWrapper, Interface, uid};
@@ -56,6 +85,10 @@ const WIDE32_CID: TUID = uid(0x5C0A1D06, 0x11112222, 0x33334444, 0x55556666);
 const ECHO_CID: TUID = uid(0x5C0A1D07, 0x11112222, 0x33334444, 0x55556666);
 const MONO_IN_CID: TUID = uid(0x5C0A1D08, 0x11112222, 0x33334444, 0x55556666);
 const ANY_LAYOUT_CID: TUID = uid(0x5C0A1D09, 0x11112222, 0x33334444, 0x55556666);
+const CC_SYNTH_CID: TUID = uid(0x5C0A1D0A, 0x11112222, 0x33334444, 0x55556666);
+const SYNTH_CH1_CID: TUID = uid(0x5C0A1D0B, 0x11112222, 0x33334444, 0x55556666);
+const CC_CID: TUID = uid(0x5C0A1D0C, 0x11112222, 0x33334444, 0x55556666);
+const KIT_SYNTH_CID: TUID = uid(0x5C0A1D0D, 0x11112222, 0x33334444, 0x55556666);
 
 fn copy_c8(src: &str, dst: &mut [c_char]) {
     for (d, s) in dst.iter_mut().zip(src.bytes().chain(std::iter::once(0))) {
@@ -95,7 +128,7 @@ unsafe fn channels<'a>(bus: &AudioBusBuffers, frames: usize) -> Vec<&'a mut [f32
 thread_local! {
     /// The Fixture Gain component's `setActive`/`setProcessing` calls made on this thread, oldest
     /// first. Thread-local so tests running in parallel do not see each other's calls.
-    static CALLS: std::cell::RefCell<Vec<&'static str>> = const { std::cell::RefCell::new(Vec::new()) };
+    static CALLS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 thread_local! {
@@ -105,6 +138,12 @@ thread_local! {
     static FAIL_NEXT_ACTIVATE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static FORGET_GAIN_ON_ACTIVATE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static ECHO_MEMORY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static HIDE_GAIN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The last normalized Freq (12) value the Fixture Gain processor received on this thread,
+    /// from the default the parameter starts at.
+    static RECEIVED_FREQ: std::cell::Cell<f64> = const { std::cell::Cell::new(0.5) };
+    /// The same for Shape (15).
+    static RECEIVED_SHAPE: std::cell::Cell<f64> = const { std::cell::Cell::new(0.0) };
 }
 
 /// Test hook: `fail_next_activate` makes the next `setActive(true)` on this thread fail;
@@ -122,8 +161,20 @@ extern "C" fn fixture_set_echo_memory(enabled: bool) {
     ECHO_MEMORY.with(|c| c.set(enabled));
 }
 
-fn log_call(call: &'static str) {
-    let _ = CALLS.try_with(|c| c.borrow_mut().push(call));
+/// Test hook: whether the gain is a plugin that allows only one copy of itself at a time.
+#[unsafe(no_mangle)]
+extern "C" fn fixture_set_one_copy(only: bool) {
+    ONE_COPY.store(only, Ordering::SeqCst);
+}
+
+/// Test hook: while `hidden` on this thread, the gain controller reports no usable gain value.
+#[unsafe(no_mangle)]
+extern "C" fn fixture_set_gain_hidden(hidden: bool) {
+    HIDE_GAIN.with(|c| c.set(hidden));
+}
+
+fn log_call(call: impl Into<String>) {
+    let _ = CALLS.try_with(|c| c.borrow_mut().push(call.into()));
 }
 
 /// Test hook: writes this thread's logged calls, comma separated, into `buf` (at most `cap`
@@ -156,8 +207,8 @@ fn host_message(context: *mut FUnknown) -> Option<ComPtr<IMessage>> {
 }
 
 /// Writes the message's one binary payload and posts it. The caller may rewrite and post the
-/// same object again before the host's delivery idle: deferred delivery is specified to carry
-/// the object's newest contents, not a send-time snapshot.
+/// same object again before the host's delivery idle: each delivery carries what the object held
+/// when it was posted.
 fn post_fixture_sync(peer: &ComPtr<IConnectionPoint>, message: &ComPtr<IMessage>, payload: u32) {
     unsafe {
         let attrs = message.getAttributes();
@@ -198,6 +249,7 @@ struct GainProcessor {
     host_message: Mutex<Option<ComPtr<IMessage>>>,
     /// Offline blocks already posted (drives the repeated-send fixture sequence).
     message_block: AtomicU32,
+    _one: Live,
     /// Optional 1-sample-from-previous-block memory (`f32` bits), cleared on `setActive(true)`.
     prev_sample: AtomicU32,
     _live: Live,
@@ -286,6 +338,10 @@ impl IComponentTrait for GainProcessor {
         }
         log_call(if state != 0 { "setActive(true)" } else { "setActive(false)" });
         if state != 0 {
+            static ACTIVATIONS: AtomicU32 = AtomicU32::new(0);
+            if ACTIVATIONS.fetch_add(1, Ordering::SeqCst) == 1 {
+                crash_if_asked("second_activate");
+            }
             if FAIL_NEXT_ACTIVATE.with(|c| c.replace(false)) {
                 return kInternalError;
             }
@@ -303,6 +359,7 @@ impl IComponentTrait for GainProcessor {
         if unsafe { s.read(bytes.as_mut_ptr().cast(), 8, &mut n) } != kResultOk || n != 8 {
             return kResultFalse;
         }
+        crash_if_asked("state");
         let g = f64::from_le_bytes(bytes);
         if !(0.0..=1.0).contains(&g) {
             return kResultFalse;
@@ -320,6 +377,7 @@ impl IComponentTrait for GainProcessor {
 
 impl IAudioProcessorTrait for GainProcessor {
     unsafe fn setBusArrangements(&self, inputs: *mut SpeakerArrangement, n_in: i32, outputs: *mut SpeakerArrangement, n_out: i32) -> tresult {
+        crash_if_asked("arrangement");
         if n_in != 1 || n_out != 1 {
             return kResultFalse;
         }
@@ -372,6 +430,17 @@ impl IAudioProcessorTrait for GainProcessor {
                             gains.push((off.max(0) as usize, v));
                         }
                         3 => self.mode.store(v.to_bits(), Ordering::Relaxed),
+                        12 => {
+                            // The default the host sends first is not worth a line.
+                            if (RECEIVED_FREQ.replace(v) - v).abs() > 1e-4 {
+                                log_call(format!("freq={v}"));
+                            }
+                        }
+                        15 => {
+                            if (RECEIVED_SHAPE.replace(v) - v).abs() > 1e-4 {
+                                log_call(format!("shape={v}"));
+                            }
+                        }
                         _ => {}
                     }
                 }
@@ -393,7 +462,7 @@ impl IAudioProcessorTrait for GainProcessor {
         // Offline renders have no UI idle loop of their own: post the sync message here, like
         // NI's processors do every block, so the tests can check which thread delivers it. From
         // the second block, rewrite the reusable host message and post it twice before the idle:
-        // both deliveries are specified to observe the newest payload, not a send-time snapshot.
+        // each delivery has to bring the payload of its own post.
         if d.processMode == ProcessModes_::kOffline as i32
             && let Some((peer, message)) = &*self.conn.lock().unwrap()
         {
@@ -428,6 +497,9 @@ struct ConnCheck {
 struct GainController {
     gain: AtomicU64,
     freq: AtomicU64,
+    shape: AtomicU64,
+    /// The thread that created the instance; edit-controller methods are only legal there.
+    thread: AtomicUsize,
     /// The host-created introduction sent while connecting, as a controller that learns its
     /// parameter set only after the component answers.
     hello: Mutex<Option<ComPtr<IMessage>>>,
@@ -438,6 +510,8 @@ struct GainController {
     /// The host's component handler, kept so `notify` can report back as an edit.
     handler: Mutex<Option<ComPtr<IComponentHandler>>>,
     conn_check: Mutex<ConnCheck>,
+    /// The track name from the host's last `setChannelContextInfos` (empty before one).
+    channel: Mutex<String>,
     _live: Live,
 }
 
@@ -508,7 +582,27 @@ impl Drop for GainController {
 }
 
 impl Class for GainController {
-    type Interfaces = (IEditController, IConnectionPoint, IMidiMapping);
+    type Interfaces = (IEditController, IConnectionPoint, IMidiMapping, ChannelContext::IInfoListener);
+}
+
+impl ChannelContext::IInfoListenerTrait for GainController {
+    unsafe fn setChannelContextInfos(&self, list: *mut IAttributeList) -> tresult {
+        check_controller_thread(&self.thread);
+        let Some(l) = (unsafe { ComRef::from_raw(list) }) else { return kInvalidArgument };
+        let mut name: String128 = [0; 128];
+        if unsafe { l.getString(ChannelContext::kChannelNameKey, name.as_mut_ptr(), size_of::<String128>() as u32) } != kResultOk {
+            return kResultFalse;
+        }
+        let units: Vec<u16> = name.iter().copied().take_while(|&c| c != 0).collect();
+        let mut length = 0i64;
+        let told = if unsafe { l.getInt(ChannelContext::kChannelNameLengthKey, &mut length) } == kResultOk && length == units.len() as i64 {
+            String::from_utf16_lossy(&units)
+        } else {
+            "(a name length that does not match the name)".to_string()
+        };
+        *self.channel.lock().unwrap() = told;
+        kResultOk
+    }
 }
 
 impl IMidiMappingTrait for GainController {
@@ -526,6 +620,7 @@ impl IPluginBaseTrait for GainController {
         assert!(!context.is_null(), "host context");
         let Some(message) = host_message(context) else { return kResultFalse };
         *self.hello.lock().unwrap() = Some(message);
+        self.thread.store(os_thread(), Ordering::SeqCst);
         messages::post(self as *const Self as usize);
         if messages::fails(3) { kInternalError } else { kResultOk }
     }
@@ -554,9 +649,9 @@ impl IConnectionPointTrait for GainController {
             return kResultOk;
         }
         // `notify` is a UI-thread call in the VST3 contract. Report the thread it ran on as a
-        // Level edit the host's tests read back. The repeated-send pair must both contain the
-        // odd, newest payload: an even first payload would mean the host snapshotted it before
-        // the rewrite, which is not the deferred-delivery semantics.
+        // Level edit the host's tests read back. Of a repeated-send pair the first must bring the
+        // even payload and the second the odd one after it: the odd one twice means the rewrite
+        // reached the message that was already posted.
         let on_ui_thread = os_thread() == ENTRY_THREAD.load(Ordering::SeqCst);
         let payload = fixture_sync_payload(message);
         let mut check = self.conn_check.lock().unwrap();
@@ -567,8 +662,8 @@ impl IConnectionPointTrait for GainController {
         } else if check.deliveries % 2 == 0 {
             check.pair_payload = payload;
         } else {
-            let repeated_newest = matches!((check.pair_payload.take(), payload), (Some(first), Some(last)) if first == last && last % 2 == 1);
-            if repeated_newest {
+            let each_its_own = matches!((check.pair_payload.take(), payload), (Some(first), Some(last)) if first % 2 == 0 && last == first + 1);
+            if each_its_own {
                 report += 0.5;
             }
         }
@@ -581,7 +676,17 @@ impl IConnectionPointTrait for GainController {
     }
 }
 
-const GAIN_PARAMS: [(u32, &str, &str, i32, f64, i32); 7] = [
+/// Edit-controller methods are only legal on the thread that created the instance (the host's
+/// UI thread in the app, the creating thread in these tests): a call from the audio thread is
+/// the race that crashes real plugins that are not internally synchronised (#722).
+fn check_controller_thread(thread: &AtomicUsize) {
+    let t = thread.load(Ordering::SeqCst);
+    if t != 0 && os_thread() != t {
+        violation("edit controller method called off the creating thread");
+    }
+}
+
+const GAIN_PARAMS: [(u32, &str, &str, i32, f64, i32); 8] = [
     (7, "Gain", "dB", 0, 0.5, ParameterInfo_::ParameterFlags_::kCanAutomate),
     (9, "Secret", "", 0, 0.0, ParameterInfo_::ParameterFlags_::kIsHidden),
     (3, "Mode", "", 2, 0.0, ParameterInfo_::ParameterFlags_::kIsList),
@@ -592,10 +697,13 @@ const GAIN_PARAMS: [(u32, &str, &str, i32, f64, i32); 7] = [
     (13, "Level", "dB", 0, 0.375, ParameterInfo_::ParameterFlags_::kCanAutomate),
     // Identity too, but its text already carries the units (0..12 dB).
     (14, "Drive", "dB", 0, 0.0, ParameterInfo_::ParameterFlags_::kCanAutomate),
+    // Many normalized values share the plain value 0.5.
+    (15, "Shape", "", 0, 0.0, ParameterInfo_::ParameterFlags_::kCanAutomate),
 ];
 
 impl IEditControllerTrait for GainController {
     unsafe fn setComponentState(&self, state: *mut IBStream) -> tresult {
+        check_controller_thread(&self.thread);
         let Some(s) = (unsafe { ComRef::from_raw(state) }) else { return kInvalidArgument };
         let mut bytes = [0u8; 8];
         let mut n = 0;
@@ -605,6 +713,7 @@ impl IEditControllerTrait for GainController {
         kResultOk
     }
     unsafe fn setState(&self, state: *mut IBStream) -> tresult {
+        check_controller_thread(&self.thread);
         let Some(s) = (unsafe { ComRef::from_raw(state) }) else { return kInvalidArgument };
         let mut bytes = [0u8; 16];
         let mut n = 0;
@@ -614,20 +723,28 @@ impl IEditControllerTrait for GainController {
                 self.conn_report.store(u64::from_le_bytes(bytes[8..].try_into().unwrap()), Ordering::Relaxed);
             }
         }
+        if unsafe { s.read(bytes.as_mut_ptr().cast(), 8, &mut n) } == kResultOk && n == 8 {
+            self.shape.store(f64::from_le_bytes(bytes[..8].try_into().unwrap()).clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
+        }
         kResultOk
     }
     unsafe fn getState(&self, state: *mut IBStream) -> tresult {
+        check_controller_thread(&self.thread);
         let Some(s) = (unsafe { ComRef::from_raw(state) }) else { return kInvalidArgument };
-        let mut bytes = [0u8; 16];
+        let mut bytes = vec![0u8; 24];
         bytes[..8].copy_from_slice(&f64::from_bits(self.freq.load(Ordering::Relaxed)).to_le_bytes());
-        bytes[8..].copy_from_slice(&self.conn_report.load(Ordering::Relaxed).to_le_bytes());
+        bytes[8..16].copy_from_slice(&self.conn_report.load(Ordering::Relaxed).to_le_bytes());
+        bytes[16..].copy_from_slice(&f64::from_bits(self.shape.load(Ordering::Relaxed)).to_le_bytes());
+        bytes.extend_from_slice(self.channel.lock().unwrap().as_bytes());
         let mut n = 0;
-        unsafe { s.write(bytes.as_mut_ptr().cast(), 16, &mut n) }
+        unsafe { s.write(bytes.as_mut_ptr().cast(), bytes.len() as i32, &mut n) }
     }
     unsafe fn getParameterCount(&self) -> i32 {
+        check_controller_thread(&self.thread);
         if self.introduced.load(Ordering::Relaxed) { GAIN_PARAMS.len() as i32 } else { 0 }
     }
     unsafe fn getParameterInfo(&self, index: i32, info: *mut ParameterInfo) -> tresult {
+        check_controller_thread(&self.thread);
         let Some(&(id, title, units, steps, def, flags)) = GAIN_PARAMS.get(index as usize) else { return kInvalidArgument };
         let i = unsafe { &mut *info };
         i.id = id;
@@ -641,6 +758,7 @@ impl IEditControllerTrait for GainController {
         kResultOk
     }
     unsafe fn getParamStringByValue(&self, id: u32, n: f64, string: *mut String128) -> tresult {
+        check_controller_thread(&self.thread);
         let s = unsafe { &mut *string };
         let text = match id {
             3 => ["A", "B", "C"][((n * 2.0).round() as usize).min(2)].to_string(),
@@ -652,6 +770,7 @@ impl IEditControllerTrait for GainController {
         kResultOk
     }
     unsafe fn getParamValueByString(&self, id: u32, s: *mut TChar, v: *mut f64) -> tresult {
+        check_controller_thread(&self.thread);
         if id != 13 || s.is_null() || v.is_null() {
             return kNotImplemented;
         }
@@ -664,37 +783,54 @@ impl IEditControllerTrait for GainController {
         kResultOk
     }
     unsafe fn normalizedParamToPlain(&self, id: u32, n: f64) -> f64 {
+        check_controller_thread(&self.thread);
         match id {
             7 => 2.0 * n,
             3 => (n * 2.0).round(),
             12 => 20.0 * 1000f64.powf(n),
+            15 => (2.0 * n).min(0.5) + (2.0 * n - 1.5).max(0.0),
             _ => n,
         }
     }
     unsafe fn plainParamToNormalized(&self, id: u32, v: f64) -> f64 {
+        check_controller_thread(&self.thread);
         match id {
             7 => v / 2.0,
             3 => v / 2.0,
             12 => (v / 20.0).ln() / 1000f64.ln(),
+            15 => {
+                if v <= 0.5 {
+                    v / 2.0
+                } else {
+                    v / 2.0 + 0.5
+                }
+            }
             _ => v,
         }
     }
     unsafe fn getParamNormalized(&self, id: u32) -> f64 {
+        check_controller_thread(&self.thread);
         match id {
+            7 if HIDE_GAIN.with(|c| c.get()) => f64::NAN,
             7 => f64::from_bits(self.gain.load(Ordering::Relaxed)),
             12 => f64::from_bits(self.freq.load(Ordering::Relaxed)),
+            15 => f64::from_bits(self.shape.load(Ordering::Relaxed)),
             _ => 0.0,
         }
     }
     unsafe fn setParamNormalized(&self, id: u32, v: f64) -> tresult {
+        check_controller_thread(&self.thread);
         if id == 7 {
             self.gain.store(v.to_bits(), Ordering::Relaxed);
         } else if id == 12 {
             self.freq.store(v.to_bits(), Ordering::Relaxed);
+        } else if id == 15 {
+            self.shape.store(v.to_bits(), Ordering::Relaxed);
         }
         kResultOk
     }
     unsafe fn setComponentHandler(&self, handler: *mut IComponentHandler) -> tresult {
+        check_controller_thread(&self.thread);
         // Exercise the host's handler: an edit from the "plugin GUI" must be accepted.
         if let Some(h) = unsafe { ComRef::from_raw(handler) } {
             *self.handler.lock().unwrap() = Some(h.to_com_ptr());
@@ -705,6 +841,7 @@ impl IEditControllerTrait for GainController {
         kResultOk
     }
     unsafe fn createView(&self, name: FIDString) -> *mut IPlugView {
+        check_controller_thread(&self.thread);
         if name.is_null() || unsafe { std::ffi::CStr::from_ptr(name) }.to_bytes() != b"editor" {
             return std::ptr::null_mut();
         }
@@ -719,6 +856,19 @@ impl IEditControllerTrait for GainController {
 
 struct Synth {
     level: AtomicU32,
+    context_output: AtomicBool,
+    /// The Program Change parameter's step count: the number of programs less one.
+    programs: AtomicI32,
+    /// One of the `MAPPING_*` constants.
+    mapping: AtomicU8,
+    /// Packed channel/key of the one test voice, or MAX when no key is held.
+    active_note: AtomicU32,
+    /// `IMidiMapping` answers for channel 1 only.
+    first_channel_only: bool,
+    /// The thread that created the instance; edit-controller methods are only legal there.
+    thread: AtomicUsize,
+    /// The sounds it needs before it plays ("Fixture Kit Synth").
+    kit: Option<messages::Kit>,
     _live: Live,
 }
 
@@ -728,20 +878,39 @@ impl Class for Synth {
 
 /// The synth's hidden parameter that MIDI CC 7 drives.
 const VOLUME_PARAM: ParamID = 1;
+const PROGRAM_PARAM: ParamID = 2000;
+
+/// Controller 130 answers with the entry past channel 1's row of a 130-controller table: channel
+/// 2's Bank Select, here the volume parameter.
+const MAPPING_PAST_THE_ROW: u8 = 1;
+/// Program Change drives the volume parameter, which the controller doesn't report.
+const MAPPING_UNREPORTED: u8 = 2;
+/// From the next `setupProcessing` on, no Program Change is assigned.
+const MAPPING_DROPPED_AT_SETUP: u8 = 3;
+const MAPPING_DROPPED: u8 = 4;
 
 impl IMidiMappingTrait for Synth {
     unsafe fn getMidiControllerAssignment(&self, bus: i32, channel: i16, ctrl: CtrlNumber, id: *mut ParamID) -> tresult {
-        if bus == 0 && channel == 0 && ctrl == 7 {
-            unsafe { *id = VOLUME_PARAM };
-            kResultOk
-        } else {
-            kResultFalse
+        let channels = if self.first_channel_only { 0..1 } else { 0..16 };
+        if bus != 0 || !channels.contains(&channel) {
+            return kResultFalse;
         }
+        let mapping = self.mapping.load(Ordering::Relaxed);
+        let param = match (channel, ctrl) {
+            (_, 7) => VOLUME_PARAM + channel as u32,
+            (1, 0) if mapping == MAPPING_PAST_THE_ROW => VOLUME_PARAM,
+            (0, 130) if matches!(mapping, MAPPING_PAST_THE_ROW | MAPPING_UNREPORTED) => VOLUME_PARAM,
+            (0, 130) if mapping != MAPPING_DROPPED => PROGRAM_PARAM,
+            _ => return kResultFalse,
+        };
+        unsafe { *id = param };
+        kResultOk
     }
 }
 
 impl IPluginBaseTrait for Synth {
     unsafe fn initialize(&self, _context: *mut FUnknown) -> tresult {
+        self.thread.store(os_thread(), Ordering::SeqCst);
         kResultOk
     }
     unsafe fn terminate(&self) -> tresult {
@@ -795,6 +964,287 @@ impl IComponentTrait for Synth {
     unsafe fn setActive(&self, _state: TBool) -> tresult {
         kResultOk
     }
+    unsafe fn setState(&self, state: *mut IBStream) -> tresult {
+        let Some(s) = (unsafe { ComRef::from_raw(state) }) else { return kInvalidArgument };
+        let mut bytes = [0u8; 2];
+        let mut n = 0;
+        // An empty state keeps the bank as it is.
+        if unsafe { s.read(bytes.as_mut_ptr().cast(), 2, &mut n) } == kResultOk {
+            if n >= 1 && bytes[0] > 0 {
+                self.programs.store(i32::from(bytes[0]), Ordering::Relaxed);
+            }
+            if n == 2 {
+                self.mapping.store(bytes[1], Ordering::Relaxed);
+            }
+        }
+        kResultOk
+    }
+    unsafe fn getState(&self, state: *mut IBStream) -> tresult {
+        let Some(s) = (unsafe { ComRef::from_raw(state) }) else { return kInvalidArgument };
+        let mut byte = u8::try_from(self.programs.load(Ordering::Relaxed)).unwrap_or(u8::MAX);
+        let mut n = 0;
+        unsafe { s.write((&raw mut byte).cast(), 1, &mut n) }
+    }
+}
+
+impl IAudioProcessorTrait for Synth {
+    unsafe fn setBusArrangements(&self, _i: *mut SpeakerArrangement, n_in: i32, outputs: *mut SpeakerArrangement, n_out: i32) -> tresult {
+        if n_in == 0 && n_out == 1 && unsafe { *outputs } == SpeakerArr::kStereo { kResultTrue } else { kResultFalse }
+    }
+    unsafe fn getBusArrangement(&self, dir: BusDirection, index: i32, arr: *mut SpeakerArrangement) -> tresult {
+        if dir != BusDirections_::kOutput as BusDirection || index != 0 {
+            return kInvalidArgument;
+        }
+        unsafe { *arr = SpeakerArr::kStereo };
+        kResultOk
+    }
+    unsafe fn canProcessSampleSize(&self, size: i32) -> tresult {
+        if size == SymbolicSampleSizes_::kSample32 as i32 { kResultOk } else { kNotImplemented }
+    }
+    unsafe fn getLatencySamples(&self) -> u32 {
+        0
+    }
+    unsafe fn setupProcessing(&self, _setup: *mut ProcessSetup) -> tresult {
+        let _ = self.mapping.compare_exchange(MAPPING_DROPPED_AT_SETUP, MAPPING_DROPPED, Ordering::Relaxed, Ordering::Relaxed);
+        kResultOk
+    }
+    unsafe fn setProcessing(&self, _state: TBool) -> tresult {
+        kResultOk
+    }
+    unsafe fn process(&self, data: *mut ProcessData) -> tresult {
+        let d = unsafe { &*data };
+        if d.numOutputs != 1 {
+            return kResultOk;
+        }
+        let frames = d.numSamples.max(0) as usize;
+        let mut events = Vec::new();
+        if let Some(list) = unsafe { ComRef::from_raw(d.inputEvents) } {
+            for i in 0..unsafe { list.getEventCount() } {
+                let mut e: Event = unsafe { std::mem::zeroed() };
+                if unsafe { list.getEvent(i, &mut e) } == kResultOk {
+                    events.push(e);
+                }
+            }
+        }
+        // Every volume and program point of the block, in queue order at one offset.
+        let mut points = Vec::new();
+        if let Some(changes) = unsafe { ComRef::from_raw(d.inputParameterChanges) } {
+            for i in 0..unsafe { changes.getParameterCount() } {
+                let Some(queue) = (unsafe { ComRef::from_raw(changes.getParameterData(i)) }) else { continue };
+                let id = unsafe { queue.getParameterId() };
+                if id != PROGRAM_PARAM && !(VOLUME_PARAM..VOLUME_PARAM + 16).contains(&id) {
+                    continue;
+                }
+                for point in 0..unsafe { queue.getPointCount() } {
+                    let (mut at, mut value) = (0, 0.0);
+                    if unsafe { queue.getPoint(point, &mut at, &mut value) } == kResultOk {
+                        points.push((at.max(0) as usize, id, value));
+                    }
+                }
+            }
+        }
+        points.sort_by_key(|&(at, _, _)| at);
+        let mut points = points.into_iter().peekable();
+        let context = unsafe { d.processContext.as_ref() }.map(|c| [c.projectTimeSamples as f32, c.projectTimeMusic as f32]);
+        let outs = unsafe { channels(&*d.outputs, frames) };
+        let mut level = f32::from_bits(self.level.load(Ordering::Relaxed));
+        let mut active_note = self.active_note.load(Ordering::Relaxed);
+        let mut context_output = self.context_output.load(Ordering::Relaxed);
+        let mut out = vec![[0.0f32; 2]; frames];
+        for (i, o) in out.iter_mut().enumerate() {
+            for e in events.iter().filter(|e| e.sampleOffset as usize == i) {
+                if e.r#type == Event_::EventTypes_::kNoteOnEvent as u16 {
+                    let on = unsafe { e.__field0.noteOn };
+                    active_note = (u32::from(on.channel as u16) << 8) | u32::from(on.pitch as u16);
+                    level = on.velocity + f32::from(on.channel);
+                } else if e.r#type == Event_::EventTypes_::kNoteOffEvent as u16 {
+                    let off = unsafe { e.__field0.noteOff };
+                    if active_note == (u32::from(off.channel as u16) << 8) | u32::from(off.pitch as u16) {
+                        level = 0.0;
+                        active_note = u32::MAX;
+                    }
+                } else if e.r#type == Event_::EventTypes_::kPolyPressureEvent as u16 {
+                    level = unsafe { e.__field0.polyPressure.pressure };
+                }
+            }
+            while let Some((_, id, value)) = points.next_if(|&(at, _, _)| at == i) {
+                if id == PROGRAM_PARAM {
+                    // The last test program exposes the process context on the stereo output.
+                    context_output = value == 1.0;
+                    level = 10.0 + (value * f64::from(self.programs.load(Ordering::Relaxed))).round() as f32;
+                } else {
+                    // Encode the mapped channel in the test signal, so routing a channel-10
+                    // controller through channel 1 cannot accidentally pass the integration test.
+                    level = value as f32 + (id - VOLUME_PARAM) as f32;
+                }
+            }
+            *o =
+                if self.kit.as_ref().is_none_or(messages::Kit::loaded) { context.filter(|_| context_output).unwrap_or([level; 2]) } else { [0.0; 2] };
+        }
+        self.level.store(level.to_bits(), Ordering::Relaxed);
+        self.active_note.store(active_note, Ordering::Relaxed);
+        self.context_output.store(context_output, Ordering::Relaxed);
+        for (index, ch) in outs.into_iter().enumerate() {
+            for (sample, frame) in ch.iter_mut().zip(&out) {
+                *sample = frame.get(index).copied().unwrap_or(0.0);
+            }
+        }
+        kResultOk
+    }
+    unsafe fn getTailSamples(&self) -> u32 {
+        0
+    }
+}
+
+impl IEditControllerTrait for Synth {
+    unsafe fn setComponentState(&self, _state: *mut IBStream) -> tresult {
+        check_controller_thread(&self.thread);
+        kResultOk
+    }
+    unsafe fn setState(&self, _state: *mut IBStream) -> tresult {
+        check_controller_thread(&self.thread);
+        kResultOk
+    }
+    unsafe fn getState(&self, _state: *mut IBStream) -> tresult {
+        check_controller_thread(&self.thread);
+        kResultOk
+    }
+    unsafe fn getParameterCount(&self) -> i32 {
+        check_controller_thread(&self.thread);
+        1
+    }
+    unsafe fn getParameterInfo(&self, index: i32, info: *mut ParameterInfo) -> tresult {
+        check_controller_thread(&self.thread);
+        if index != 0 {
+            return kInvalidArgument;
+        }
+        let info = unsafe { &mut *info };
+        info.id = PROGRAM_PARAM;
+        copy_c16("Program", &mut info.title);
+        info.stepCount = self.programs.load(Ordering::Relaxed);
+        info.flags = ParameterInfo_::ParameterFlags_::kIsProgramChange | ParameterInfo_::ParameterFlags_::kIsHidden;
+        kResultOk
+    }
+    unsafe fn getParamStringByValue(&self, _id: u32, _n: f64, _s: *mut String128) -> tresult {
+        check_controller_thread(&self.thread);
+        kInvalidArgument
+    }
+    unsafe fn getParamValueByString(&self, _id: u32, _s: *mut TChar, _v: *mut f64) -> tresult {
+        check_controller_thread(&self.thread);
+        kInvalidArgument
+    }
+    unsafe fn normalizedParamToPlain(&self, _id: u32, n: f64) -> f64 {
+        check_controller_thread(&self.thread);
+        n
+    }
+    unsafe fn plainParamToNormalized(&self, _id: u32, v: f64) -> f64 {
+        check_controller_thread(&self.thread);
+        v
+    }
+    unsafe fn getParamNormalized(&self, _id: u32) -> f64 {
+        check_controller_thread(&self.thread);
+        0.0
+    }
+    unsafe fn setParamNormalized(&self, _id: u32, _v: f64) -> tresult {
+        check_controller_thread(&self.thread);
+        kResultOk
+    }
+    unsafe fn setComponentHandler(&self, _handler: *mut IComponentHandler) -> tresult {
+        check_controller_thread(&self.thread);
+        kResultOk
+    }
+    unsafe fn createView(&self, _name: FIDString) -> *mut IPlugView {
+        check_controller_thread(&self.thread);
+        std::ptr::null_mut()
+    }
+}
+
+// ---- MIDI controller stand-ins (like JUCE) -------------------------------------------------
+
+/// Controllers per channel in VST3 numbering: CC 0–127, then aftertouch (128) and pitch bend (129).
+const CC_PER_CHANNEL: u32 = 130;
+/// Id of channel 1's CC 0; channel `c`, controller `n` is `CC_BASE + 130 * c + n`.
+const CC_BASE: u32 = 1_000_000;
+const CC_RESET_ALL: u32 = 121;
+/// The one parameter that is more than a stand-in, and the value the controller reports for it.
+const CC_REAL: u32 = 11;
+const CC_REAL_VALUE: f64 = 0.75;
+
+/// What JUCE's VST3 wrapper does with `JUCE_VST3_EMULATE_MIDI_CC_WITH_PARAMETERS`: every MIDI
+/// controller of every channel is a visible parameter (`IMidiMapping` points at it), and each
+/// change to one is played as that controller message, in time order and then queue order.
+/// CC 121 ("reset all controllers") sets the channel's controllers back to 0. The output is
+/// channel 1's CC 5 (left) and [`CC_REAL`] (right) after the block's changes.
+struct CcSynth {
+    controllers: std::sync::Mutex<[[f64; CC_PER_CHANNEL as usize]; 16]>,
+    /// What the controller reports for channel 1's CC 5, from the state; the processor is not told.
+    reported: std::sync::Mutex<f64>,
+    _live: Live,
+}
+
+impl Class for CcSynth {
+    type Interfaces = (IComponent, IAudioProcessor, IEditController, IMidiMapping);
+}
+
+impl IMidiMappingTrait for CcSynth {
+    unsafe fn getMidiControllerAssignment(&self, bus: i32, channel: i16, ctrl: CtrlNumber, id: *mut ParamID) -> tresult {
+        if bus != 0 || !(0..16).contains(&channel) || !(0..CC_PER_CHANNEL as i16).contains(&ctrl) {
+            return kResultFalse;
+        }
+        unsafe { *id = CC_BASE + CC_PER_CHANNEL * channel as u32 + ctrl as u32 };
+        kResultOk
+    }
+}
+
+impl IPluginBaseTrait for CcSynth {
+    unsafe fn initialize(&self, _context: *mut FUnknown) -> tresult {
+        kResultOk
+    }
+    unsafe fn terminate(&self) -> tresult {
+        kResultOk
+    }
+}
+
+impl IComponentTrait for CcSynth {
+    unsafe fn getControllerClassId(&self, _class_id: *mut TUID) -> tresult {
+        kNotImplemented
+    }
+    unsafe fn setIoMode(&self, _mode: IoMode) -> tresult {
+        kResultOk
+    }
+    unsafe fn getBusCount(&self, media: MediaType, dir: BusDirection) -> i32 {
+        let out = dir == BusDirections_::kOutput as BusDirection;
+        i32::from((media == MediaTypes_::kAudio as MediaType && out) || (media == MediaTypes_::kEvent as MediaType && !out))
+    }
+    unsafe fn getBusInfo(&self, media: MediaType, dir: BusDirection, index: i32, bus: *mut BusInfo) -> tresult {
+        if index != 0 {
+            return kInvalidArgument;
+        }
+        if media == MediaTypes_::kAudio as MediaType && dir == BusDirections_::kOutput as BusDirection {
+            audio_bus(bus, dir, "Out");
+            return kResultOk;
+        }
+        if media == MediaTypes_::kEvent as MediaType && dir == BusDirections_::kInput as BusDirection {
+            let b = unsafe { &mut *bus };
+            b.mediaType = media;
+            b.direction = dir;
+            b.channelCount = 16;
+            copy_c16("MIDI", &mut b.name);
+            b.busType = BusTypes_::kMain as BusType;
+            b.flags = BusInfo_::BusFlags_::kDefaultActive as u32;
+            return kResultOk;
+        }
+        kInvalidArgument
+    }
+    unsafe fn getRoutingInfo(&self, _i: *mut RoutingInfo, _o: *mut RoutingInfo) -> tresult {
+        kNotImplemented
+    }
+    unsafe fn activateBus(&self, _m: MediaType, _d: BusDirection, _i: i32, _s: TBool) -> tresult {
+        kResultOk
+    }
+    unsafe fn setActive(&self, _state: TBool) -> tresult {
+        kResultOk
+    }
     unsafe fn setState(&self, _state: *mut IBStream) -> tresult {
         kResultOk
     }
@@ -803,7 +1253,7 @@ impl IComponentTrait for Synth {
     }
 }
 
-impl IAudioProcessorTrait for Synth {
+impl IAudioProcessorTrait for CcSynth {
     unsafe fn setBusArrangements(&self, _i: *mut SpeakerArrangement, n_in: i32, outputs: *mut SpeakerArrangement, n_out: i32) -> tresult {
         if n_in == 0 && n_out == 1 && unsafe { *outputs } == SpeakerArr::kStereo { kResultTrue } else { kResultFalse }
     }
@@ -828,56 +1278,34 @@ impl IAudioProcessorTrait for Synth {
     }
     unsafe fn process(&self, data: *mut ProcessData) -> tresult {
         let d = unsafe { &*data };
-        if d.numOutputs != 1 {
-            return kResultOk;
-        }
-        let frames = d.numSamples.max(0) as usize;
-        let mut events = Vec::new();
-        if let Some(list) = unsafe { ComRef::from_raw(d.inputEvents) } {
-            for i in 0..unsafe { list.getEventCount() } {
-                let mut e: Event = unsafe { std::mem::zeroed() };
-                if unsafe { list.getEvent(i, &mut e) } == kResultOk {
-                    events.push(e);
-                }
-            }
-        }
-        // Every volume point of the block, in queue (offset) order.
-        let mut volume: Vec<(usize, f32)> = Vec::new();
+        // (offset, channel, controller, value) in queue order, then sorted by offset only.
+        let mut messages = Vec::new();
         if let Some(changes) = unsafe { ComRef::from_raw(d.inputParameterChanges) } {
             for i in 0..unsafe { changes.getParameterCount() } {
                 let Some(q) = (unsafe { ComRef::from_raw(changes.getParameterData(i)) }) else { continue };
-                if unsafe { q.getParameterId() } != VOLUME_PARAM {
-                    continue;
-                }
+                let Some(n) = unsafe { q.getParameterId() }.checked_sub(CC_BASE).filter(|&n| n < 16 * CC_PER_CHANNEL) else { continue };
                 for k in 0..unsafe { q.getPointCount() } {
                     let (mut at, mut v) = (0i32, 0f64);
                     if unsafe { q.getPoint(k, &mut at, &mut v) } == kResultOk {
-                        volume.push((at.max(0) as usize, v as f32));
+                        messages.push((at, (n / CC_PER_CHANNEL) as usize, n % CC_PER_CHANNEL, v));
                     }
                 }
             }
         }
-        let outs = unsafe { channels(&*d.outputs, frames) };
-        let mut level = f32::from_bits(self.level.load(Ordering::Relaxed));
-        let mut out = vec![0.0f32; frames];
-        for (i, o) in out.iter_mut().enumerate() {
-            for e in events.iter().filter(|e| e.sampleOffset as usize == i) {
-                if e.r#type == Event_::EventTypes_::kNoteOnEvent as u16 {
-                    level = unsafe { e.__field0.noteOn.velocity };
-                } else if e.r#type == Event_::EventTypes_::kNoteOffEvent as u16 {
-                    level = 0.0;
-                } else if e.r#type == Event_::EventTypes_::kPolyPressureEvent as u16 {
-                    level = unsafe { e.__field0.polyPressure.pressure };
-                }
+        messages.sort_by_key(|m| m.0);
+        let mut controllers = self.controllers.lock().unwrap();
+        for (_, ch, n, v) in messages {
+            if n == CC_RESET_ALL {
+                controllers[ch] = [0.0; CC_PER_CHANNEL as usize];
+            } else {
+                controllers[ch][n as usize] = v;
             }
-            for &(_, v) in volume.iter().filter(|(at, _)| *at == i) {
-                level = v;
-            }
-            *o = level;
         }
-        self.level.store(level.to_bits(), Ordering::Relaxed);
-        for ch in outs {
-            ch.copy_from_slice(&out);
+        if d.numOutputs == 1 {
+            let levels = [controllers[0][5] as f32, controllers[0][CC_REAL as usize] as f32];
+            for (ch, level) in unsafe { channels(&*d.outputs, d.numSamples.max(0) as usize) }.into_iter().zip(levels) {
+                ch.fill(level);
+            }
         }
         kResultOk
     }
@@ -886,8 +1314,16 @@ impl IAudioProcessorTrait for Synth {
     }
 }
 
-impl IEditControllerTrait for Synth {
-    unsafe fn setComponentState(&self, _state: *mut IBStream) -> tresult {
+impl IEditControllerTrait for CcSynth {
+    unsafe fn setComponentState(&self, state: *mut IBStream) -> tresult {
+        let mut value = [0u8; 8];
+        let mut n = 0i32;
+        if let Some(s) = unsafe { ComRef::from_raw(state) }
+            && unsafe { s.read(value.as_mut_ptr().cast(), 8, &mut n) } == kResultOk
+            && n == 8
+        {
+            *self.reported.lock().unwrap() = f64::from_le_bytes(value);
+        }
         kResultOk
     }
     unsafe fn setState(&self, _state: *mut IBStream) -> tresult {
@@ -897,16 +1333,28 @@ impl IEditControllerTrait for Synth {
         kResultOk
     }
     unsafe fn getParameterCount(&self) -> i32 {
-        0
+        (16 * CC_PER_CHANNEL) as i32
     }
-    unsafe fn getParameterInfo(&self, _index: i32, _info: *mut ParameterInfo) -> tresult {
-        kInvalidArgument
+    unsafe fn getParameterInfo(&self, index: i32, info: *mut ParameterInfo) -> tresult {
+        let Some(index) = u32::try_from(index).ok().filter(|&i| i < 16 * CC_PER_CHANNEL) else { return kInvalidArgument };
+        let i = unsafe { &mut *info };
+        i.id = CC_BASE + index;
+        let title = format!("MIDI CC {}|{}", index / CC_PER_CHANNEL, index % CC_PER_CHANNEL);
+        copy_c16(&title, &mut i.title);
+        copy_c16(&title, &mut i.shortTitle);
+        copy_c16("", &mut i.units);
+        i.stepCount = 0;
+        i.defaultNormalizedValue = 0.0;
+        i.unitId = 0;
+        i.flags = if index == CC_REAL { ParameterInfo_::ParameterFlags_::kCanAutomate as i32 } else { 0 };
+        kResultOk
     }
-    unsafe fn getParamStringByValue(&self, _id: u32, _n: f64, _s: *mut String128) -> tresult {
-        kInvalidArgument
+    unsafe fn getParamStringByValue(&self, _id: u32, n: f64, string: *mut String128) -> tresult {
+        copy_c16(&format!("{n:.3}"), unsafe { &mut *string });
+        kResultOk
     }
     unsafe fn getParamValueByString(&self, _id: u32, _s: *mut TChar, _v: *mut f64) -> tresult {
-        kInvalidArgument
+        kNotImplemented
     }
     unsafe fn normalizedParamToPlain(&self, _id: u32, n: f64) -> f64 {
         n
@@ -914,13 +1362,222 @@ impl IEditControllerTrait for Synth {
     unsafe fn plainParamToNormalized(&self, _id: u32, v: f64) -> f64 {
         v
     }
-    unsafe fn getParamNormalized(&self, _id: u32) -> f64 {
-        0.0
+    unsafe fn getParamNormalized(&self, id: u32) -> f64 {
+        match id.wrapping_sub(CC_BASE) {
+            CC_REAL => CC_REAL_VALUE,
+            5 => *self.reported.lock().unwrap(),
+            _ => 0.0,
+        }
     }
     unsafe fn setParamNormalized(&self, _id: u32, _v: f64) -> tresult {
         kResultOk
     }
     unsafe fn setComponentHandler(&self, _handler: *mut IComponentHandler) -> tresult {
+        kResultOk
+    }
+    unsafe fn createView(&self, _name: FIDString) -> *mut IPlugView {
+        std::ptr::null_mut()
+    }
+}
+
+// ---- controller-driven parameters ------------------------------------------------------------
+
+/// (id, title, flags, mapped channel (0-based), controller)
+const CC_PARAMS: [(u32, &str, i32, i16, CtrlNumber); 2] =
+    [(1, "Volume", ParameterInfo_::ParameterFlags_::kCanAutomate, 0, 7), (2, "Expression", 0, 1, 11)];
+
+struct Cc {
+    /// What the processor plays, per entry of `CC_PARAMS`.
+    played: [AtomicU64; 2],
+    /// What the controller reports, per entry of `CC_PARAMS`.
+    shown: [AtomicU64; 2],
+    _live: Live,
+}
+
+impl Cc {
+    fn index(id: u32) -> Option<usize> {
+        CC_PARAMS.iter().position(|p| p.0 == id)
+    }
+}
+
+impl Class for Cc {
+    type Interfaces = (IComponent, IAudioProcessor, IEditController, IMidiMapping);
+}
+
+impl IMidiMappingTrait for Cc {
+    unsafe fn getMidiControllerAssignment(&self, bus: i32, channel: i16, ctrl: CtrlNumber, id: *mut ParamID) -> tresult {
+        match CC_PARAMS.iter().find(|p| bus == 0 && p.3 == channel && p.4 == ctrl) {
+            Some(p) => {
+                unsafe { *id = p.0 };
+                kResultOk
+            }
+            None => kResultFalse,
+        }
+    }
+}
+
+impl IPluginBaseTrait for Cc {
+    unsafe fn initialize(&self, _context: *mut FUnknown) -> tresult {
+        kResultOk
+    }
+    unsafe fn terminate(&self) -> tresult {
+        kResultOk
+    }
+}
+
+impl IComponentTrait for Cc {
+    unsafe fn getControllerClassId(&self, _class_id: *mut TUID) -> tresult {
+        kNotImplemented
+    }
+    unsafe fn setIoMode(&self, _mode: IoMode) -> tresult {
+        kResultOk
+    }
+    unsafe fn getBusCount(&self, media: MediaType, _dir: BusDirection) -> i32 {
+        if media == MediaTypes_::kAudio as MediaType { 1 } else { 0 }
+    }
+    unsafe fn getBusInfo(&self, media: MediaType, dir: BusDirection, index: i32, bus: *mut BusInfo) -> tresult {
+        if media != MediaTypes_::kAudio as MediaType || index != 0 {
+            return kInvalidArgument;
+        }
+        audio_bus(bus, dir, "Main");
+        kResultOk
+    }
+    unsafe fn getRoutingInfo(&self, _i: *mut RoutingInfo, _o: *mut RoutingInfo) -> tresult {
+        kNotImplemented
+    }
+    unsafe fn activateBus(&self, _m: MediaType, _d: BusDirection, _i: i32, _s: TBool) -> tresult {
+        kResultOk
+    }
+    unsafe fn setActive(&self, _state: TBool) -> tresult {
+        kResultOk
+    }
+    unsafe fn setState(&self, state: *mut IBStream) -> tresult {
+        let Some(s) = (unsafe { ComRef::from_raw(state) }) else { return kInvalidArgument };
+        for played in &self.played {
+            let mut bytes = [0u8; 8];
+            let mut n = 0;
+            if unsafe { s.read(bytes.as_mut_ptr().cast(), 8, &mut n) } != kResultOk || n != 8 {
+                return kResultFalse;
+            }
+            played.store(f64::from_le_bytes(bytes).to_bits(), Ordering::Relaxed);
+        }
+        kResultOk
+    }
+    unsafe fn getState(&self, _state: *mut IBStream) -> tresult {
+        kNotImplemented
+    }
+}
+
+impl IAudioProcessorTrait for Cc {
+    unsafe fn setBusArrangements(&self, _i: *mut SpeakerArrangement, n_in: i32, outputs: *mut SpeakerArrangement, n_out: i32) -> tresult {
+        if n_in == 1 && n_out == 1 && unsafe { *outputs } == SpeakerArr::kStereo { kResultTrue } else { kResultFalse }
+    }
+    unsafe fn getBusArrangement(&self, _dir: BusDirection, index: i32, arr: *mut SpeakerArrangement) -> tresult {
+        if index != 0 {
+            return kInvalidArgument;
+        }
+        unsafe { *arr = SpeakerArr::kStereo };
+        kResultOk
+    }
+    unsafe fn canProcessSampleSize(&self, size: i32) -> tresult {
+        if size == SymbolicSampleSizes_::kSample32 as i32 { kResultOk } else { kNotImplemented }
+    }
+    unsafe fn getLatencySamples(&self) -> u32 {
+        0
+    }
+    unsafe fn setupProcessing(&self, _setup: *mut ProcessSetup) -> tresult {
+        kResultOk
+    }
+    unsafe fn setProcessing(&self, _state: TBool) -> tresult {
+        kResultOk
+    }
+    unsafe fn process(&self, data: *mut ProcessData) -> tresult {
+        let d = unsafe { &*data };
+        if let Some(changes) = unsafe { ComRef::from_raw(d.inputParameterChanges) } {
+            for i in 0..unsafe { changes.getParameterCount() } {
+                let Some(q) = (unsafe { ComRef::from_raw(changes.getParameterData(i)) }) else { continue };
+                let (mut at, mut v) = (0i32, 0f64);
+                let n = unsafe { q.getPointCount() };
+                if let Some(k) = Cc::index(unsafe { q.getParameterId() })
+                    && n > 0
+                    && unsafe { q.getPoint(n - 1, &mut at, &mut v) } == kResultOk
+                {
+                    self.played[k].store(v.to_bits(), Ordering::Relaxed);
+                }
+            }
+        }
+        if d.numOutputs == 1 {
+            let outs = unsafe { channels(&*d.outputs, d.numSamples.max(0) as usize) };
+            for (ch, played) in outs.into_iter().zip(&self.played) {
+                ch.fill(f64::from_bits(played.load(Ordering::Relaxed)) as f32);
+            }
+        }
+        kResultOk
+    }
+    unsafe fn getTailSamples(&self) -> u32 {
+        0
+    }
+}
+
+impl IEditControllerTrait for Cc {
+    unsafe fn setComponentState(&self, state: *mut IBStream) -> tresult {
+        let Some(s) = (unsafe { ComRef::from_raw(state) }) else { return kInvalidArgument };
+        for shown in &self.shown {
+            let mut bytes = [0u8; 8];
+            let mut n = 0;
+            if unsafe { s.read(bytes.as_mut_ptr().cast(), 8, &mut n) } == kResultOk && n == 8 {
+                shown.store(f64::from_le_bytes(bytes).to_bits(), Ordering::Relaxed);
+            }
+        }
+        kResultOk
+    }
+    unsafe fn setState(&self, _state: *mut IBStream) -> tresult {
+        kResultOk
+    }
+    unsafe fn getState(&self, _state: *mut IBStream) -> tresult {
+        kResultOk
+    }
+    unsafe fn getParameterCount(&self) -> i32 {
+        CC_PARAMS.len() as i32
+    }
+    unsafe fn getParameterInfo(&self, index: i32, info: *mut ParameterInfo) -> tresult {
+        let Some(&(id, title, flags, ..)) = CC_PARAMS.get(index as usize) else { return kInvalidArgument };
+        let i = unsafe { &mut *info };
+        i.id = id;
+        copy_c16(title, &mut i.title);
+        copy_c16(title, &mut i.shortTitle);
+        copy_c16("", &mut i.units);
+        i.stepCount = 0;
+        i.defaultNormalizedValue = 0.0;
+        i.unitId = 0;
+        i.flags = flags;
+        kResultOk
+    }
+    unsafe fn getParamStringByValue(&self, _id: u32, _n: f64, _s: *mut String128) -> tresult {
+        kNotImplemented
+    }
+    unsafe fn getParamValueByString(&self, _id: u32, _s: *mut TChar, _v: *mut f64) -> tresult {
+        kNotImplemented
+    }
+    unsafe fn normalizedParamToPlain(&self, _id: u32, n: f64) -> f64 {
+        n
+    }
+    unsafe fn plainParamToNormalized(&self, _id: u32, v: f64) -> f64 {
+        v
+    }
+    unsafe fn getParamNormalized(&self, id: u32) -> f64 {
+        Cc::index(id).map_or(0.0, |k| f64::from_bits(self.shown[k].load(Ordering::Relaxed)))
+    }
+    unsafe fn setParamNormalized(&self, id: u32, v: f64) -> tresult {
+        if let Some(k) = Cc::index(id) {
+            self.shown[k].store(v.to_bits(), Ordering::Relaxed);
+        }
+        kResultOk
+    }
+    unsafe fn setComponentHandler(&self, handler: *mut IComponentHandler) -> tresult {
+        if let Some(h) = unsafe { ComRef::from_raw(handler) } {
+            assert_eq!(unsafe { h.performEdit(1, 0.75) }, kResultOk);
+        }
         kResultOk
     }
     unsafe fn createView(&self, _name: FIDString) -> *mut IPlugView {
@@ -1168,7 +1825,7 @@ impl Class for Factory {
     type Interfaces = (IPluginFactory2,);
 }
 
-const CLASSES: [(TUID, &str, &str, &str); 10] = [
+const CLASSES: [(TUID, &str, &str, &str); 14] = [
     (GAIN_CID, "Audio Module Class", "Fixture Gain", "Fx"),
     (GAIN_CTRL_CID, "Component Controller Class", "Fixture Gain", ""),
     (SYNTH_CID, "Audio Module Class", "Fixture Synth", "Instrument|Synth"),
@@ -1179,6 +1836,10 @@ const CLASSES: [(TUID, &str, &str, &str); 10] = [
     (ECHO_CID, "Audio Module Class", "Fixture Echo", "Fx"),
     (MONO_IN_CID, "Audio Module Class", "Fixture Mono In", "Fx"),
     (ANY_LAYOUT_CID, "Audio Module Class", "Fixture Any Layout", "Fx"),
+    (CC_SYNTH_CID, "Audio Module Class", "Fixture CC Synth", "Instrument|Synth"),
+    (SYNTH_CH1_CID, "Audio Module Class", "Fixture Synth Channel 1", "Instrument|Synth"),
+    (CC_CID, "Audio Module Class", "Fixture CC", "Fx"),
+    (KIT_SYNTH_CID, "Audio Module Class", "Fixture Kit Synth", "Instrument|Synth"),
 ];
 
 impl IPluginFactoryTrait for Factory {
@@ -1205,7 +1866,12 @@ impl IPluginFactoryTrait for Factory {
     unsafe fn createInstance(&self, cid: FIDString, iid: FIDString, obj: *mut *mut c_void) -> tresult {
         set_up_late_state();
         let cid = unsafe { *(cid as *const TUID) };
-        let unknown = if cid == GAIN_CID {
+        if cid != GAIN_CTRL_CID {
+            note_made(cid == SYNTH_CID);
+        }
+        let unknown = if cid == GAIN_CID && ONE_COPY.load(Ordering::SeqCst) && GAINS.load(Ordering::SeqCst) > 0 {
+            None
+        } else if cid == GAIN_CID {
             ComWrapper::new(GainProcessor {
                 gain: AtomicU64::new(0.25f64.to_bits()),
                 mode: AtomicU64::new(0f64.to_bits()),
@@ -1213,6 +1879,7 @@ impl IPluginFactoryTrait for Factory {
                 conn: Mutex::new(None),
                 host_message: Mutex::new(None),
                 message_block: AtomicU32::new(0),
+                _one: Live::new(&GAINS),
                 prev_sample: AtomicU32::new(0.0f32.to_bits()),
                 _live: Live::new(&OBJECTS),
             })
@@ -1221,19 +1888,51 @@ impl IPluginFactoryTrait for Factory {
             ComWrapper::new(GainController {
                 gain: AtomicU64::new(0.5f64.to_bits()),
                 freq: AtomicU64::new(0.5f64.to_bits()),
+                shape: AtomicU64::new(0.0f64.to_bits()),
+                thread: AtomicUsize::new(0),
                 hello: Mutex::new(None),
                 introduced: AtomicBool::new(false),
                 conn_report: AtomicU64::new(f64::NAN.to_bits()),
                 handler: Mutex::new(None),
                 conn_check: Mutex::new(ConnCheck::default()),
+                channel: Mutex::new(String::new()),
                 _live: Live::new(&OBJECTS),
             })
             .to_com_ptr::<FUnknown>()
-        } else if cid == SYNTH_CID {
-            ComWrapper::new(Synth { level: AtomicU32::new(0), _live: Live::new(&OBJECTS) }).to_com_ptr::<FUnknown>()
+        } else if cid == SYNTH_CID || cid == SYNTH_CH1_CID || cid == KIT_SYNTH_CID {
+            let kit = (cid == KIT_SYNTH_CID).then(messages::Kit::load);
+            ComWrapper::new(Synth {
+                level: AtomicU32::new(0),
+                context_output: AtomicBool::new(false),
+                programs: AtomicI32::new(7),
+                mapping: AtomicU8::new(0),
+                active_note: AtomicU32::new(u32::MAX),
+                first_channel_only: cid == SYNTH_CH1_CID,
+                thread: AtomicUsize::new(0),
+                kit,
+                _live: Live::new(&OBJECTS),
+            })
+            .to_com_ptr::<FUnknown>()
         } else if cid == ECHO_CID || cid == MONO_IN_CID || cid == ANY_LAYOUT_CID {
             let mono_in = (cid == MONO_IN_CID).then(|| AtomicU64::new(SpeakerArr::kMono));
-            ComWrapper::new(Echo { held: [AtomicU32::new(0), AtomicU32::new(0)], mono_in, any_layout: cid == ANY_LAYOUT_CID, _live: Live::new(&OBJECTS) }).to_com_ptr::<FUnknown>()
+            ComWrapper::new(Echo {
+                held: [AtomicU32::new(0), AtomicU32::new(0)],
+                mono_in,
+                any_layout: cid == ANY_LAYOUT_CID,
+                _live: Live::new(&OBJECTS),
+            })
+            .to_com_ptr::<FUnknown>()
+        } else if cid == CC_SYNTH_CID {
+            ComWrapper::new(CcSynth {
+                controllers: std::sync::Mutex::new([[0.0; CC_PER_CHANNEL as usize]; 16]),
+                reported: std::sync::Mutex::new(0.0),
+                _live: Live::new(&OBJECTS),
+            })
+            .to_com_ptr::<FUnknown>()
+        } else if cid == CC_CID {
+            let played = [AtomicU64::new(1f64.to_bits()), AtomicU64::new(1f64.to_bits())];
+            let shown = [AtomicU64::new(0), AtomicU64::new(0)];
+            ComWrapper::new(Cc { played, shown, _live: Live::new(&OBJECTS) }).to_com_ptr::<FUnknown>()
         } else if let Some((buses, channels)) = [(WIDE16_CID, (16, 64)), (WIDE32_CID, (32, 2)), (WIDE65B_CID, (65, 2)), (WIDE65_CID, (1, 65))]
             .into_iter()
             .find_map(|(c, layout)| (c == cid).then_some(layout))
@@ -1286,6 +1985,10 @@ static ENTRY_THREAD: AtomicUsize = AtomicUsize::new(0);
 static FACTORIES: AtomicI64 = AtomicI64::new(0);
 /// Plugin objects alive: components, controllers, views.
 static OBJECTS: AtomicI64 = AtomicI64::new(0);
+/// Gain components alive.
+static GAINS: AtomicI64 = AtomicI64::new(0);
+/// The factory refuses a second gain component while there is one.
+static ONE_COPY: AtomicBool = AtomicBool::new(false);
 static TEARDOWN_REGISTERED: AtomicBool = AtomicBool::new(false);
 /// With `VST3_FIXTURE_LATE_STATE` set, the first plugin made sets up state that the process exit
 /// tears down, like a static a real plugin initialises lazily; the module exit needs it.
@@ -1319,6 +2022,13 @@ fn violation(what: &str) -> ! {
     unsafe { _exit(3) }
 }
 
+/// Stands in for a plugin that crashes: the process is gone, and nothing of the host runs after it.
+fn crash_if_asked(at: &str) {
+    if std::env::var("VST3_FIXTURE_CRASH_IN").is_ok_and(|v| v == at) {
+        unsafe { _exit(9) }
+    }
+}
+
 /// The OS id of the calling thread (`std::thread::current` is gone in exit handlers).
 fn os_thread() -> usize {
     #[cfg(unix)]
@@ -1346,6 +2056,32 @@ fn module_entry() -> bool {
         unsafe { atexit(static_teardown) };
     }
     true
+}
+
+/// For the tests of plugins tried in a helper process: a process that makes a plugin adds its process id to the
+/// file `PLUGIN_FIXTURE_LOG` names, and the synth crashes the process making it while `PLUGIN_FIXTURE_CRASH` is set.
+/// While `PLUGIN_FIXTURE_GATE` names a file that isn't there, making a plugin waits for it (a helper is ended after a while).
+/// While `PLUGIN_FIXTURE_HANG` names a file, making a plugin takes a minute, and the file grows as long as the process lives.
+fn note_made(synth: bool) {
+    if let Some(path) = std::env::var_os("PLUGIN_FIXTURE_LOG") {
+        let mut log = std::fs::OpenOptions::new().create(true).append(true).open(path).expect("fixture log");
+        writeln!(log, "{}", std::process::id()).expect("fixture log");
+    }
+    if let Some(path) = std::env::var_os("PLUGIN_FIXTURE_GATE") {
+        while !std::path::Path::new(&path).exists() {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+    if let Some(path) = std::env::var_os("PLUGIN_FIXTURE_HANG") {
+        let mut beat = std::fs::OpenOptions::new().create(true).append(true).open(path).expect("fixture beat");
+        for _ in 0..1200 {
+            beat.write_all(b".").expect("fixture beat");
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    }
+    if synth && std::env::var_os("PLUGIN_FIXTURE_CRASH").is_some() {
+        std::process::abort();
+    }
 }
 
 /// Called whenever the factory makes a plugin object.
@@ -1434,6 +2170,7 @@ extern "system" fn GetPluginFactory() -> *mut IPluginFactory {
 /// thread, as many plugins do on Windows. Off until a test turns it on for its thread.
 mod messages {
     use std::cell::Cell;
+    use std::sync::Arc;
     use std::sync::atomic::{AtomicU32, Ordering};
 
     thread_local! {
@@ -1473,13 +2210,36 @@ mod messages {
         window::gone(_object);
     }
 
+    /// Sounds that load in pieces, each finished by a message. Elsewhere than on Windows they are there at once.
+    pub struct Kit(Arc<AtomicU32>);
+
+    /// How many pieces there are, and how long a thread is busy with each: more in all than a host that
+    /// doesn't see it reading waits for (250 ms).
+    const PIECES: u32 = 6;
+    #[cfg(windows)]
+    const PIECE: std::time::Duration = std::time::Duration::from_millis(100);
+
+    impl Kit {
+        pub fn load() -> Kit {
+            let arrived = Arc::new(AtomicU32::new(if cfg!(windows) { 0 } else { PIECES }));
+            #[cfg(windows)]
+            window::load(&arrived);
+            Kit(arrived)
+        }
+
+        pub fn loaded(&self) -> bool {
+            self.0.load(Ordering::SeqCst) >= PIECES
+        }
+    }
+
     #[cfg(windows)]
     mod window {
-        use super::{HANDLED, LATE};
+        use super::{HANDLED, LATE, PIECE, PIECES};
         use std::collections::HashSet;
         use std::ffi::c_void;
-        use std::sync::atomic::Ordering;
-        use std::sync::{LazyLock, Mutex};
+        use std::io::Read as _;
+        use std::sync::atomic::{AtomicU32, Ordering};
+        use std::sync::{Arc, LazyLock, Mutex, Weak};
 
         type Handle = *mut c_void;
         type Procedure = unsafe extern "system" fn(Handle, u32, usize, isize) -> isize;
@@ -1511,6 +2271,9 @@ mod messages {
         }
 
         const WM_APP: u32 = 0x8000;
+        /// A piece of a kit has been read: `l` is a `Weak` of the count, which the message owns. It doesn't
+        /// keep the kit, so one that is never handed out doesn't keep the thread that reads it either.
+        const PIECE_READ: u32 = WM_APP + 1;
         const GWLP_WNDPROC: i32 = -4;
 
         static ALIVE: LazyLock<Mutex<HashSet<usize>>> = LazyLock::new(Mutex::default);
@@ -1533,7 +2296,41 @@ mod messages {
                 }
                 return 0;
             }
+            if message == PIECE_READ {
+                // SAFETY: `l` is from `Weak::into_raw` in `load`, and each message is handled once.
+                if let Some(count) = unsafe { Weak::from_raw(l as *const AtomicU32) }.upgrade() {
+                    count.fetch_add(1, Ordering::SeqCst);
+                }
+                return 0;
+            }
             unsafe { CallWindowProcW(WINDOW.1, window, message, w, l) }
+        }
+
+        /// Reads some file (the program's own) over and over, on a thread that ends early once the kit is gone.
+        pub fn load(arrived: &Arc<AtomicU32>) {
+            // The window belongs to the thread that makes it.
+            let window = WINDOW.0;
+            let arrived = Arc::downgrade(arrived);
+            std::thread::spawn(move || {
+                for piece in 0..PIECES {
+                    let started = std::time::Instant::now();
+                    while started.elapsed() < PIECE {
+                        let mut some = [0u8; 4096];
+                        let exe = std::env::current_exe().and_then(std::fs::File::open);
+                        exe.and_then(|mut f| f.read(&mut some)).expect("a file to read");
+                        std::thread::sleep(PIECE / 20);
+                    }
+                    if arrived.strong_count() == 0 {
+                        return;
+                    }
+                    // SAFETY: accepts any handle. The message owns this `Weak`, and `procedure` takes it back.
+                    unsafe { PostMessageW(window as Handle, PIECE_READ, 0, Weak::into_raw(arrived.clone()) as isize) };
+                    // The next piece waits for this one, without holding on to the kit.
+                    while arrived.upgrade().is_some_and(|count| count.load(Ordering::SeqCst) <= piece) {
+                        std::thread::sleep(PIECE / 20);
+                    }
+                }
+            });
         }
 
         pub fn post(object: usize) {

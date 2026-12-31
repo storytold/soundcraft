@@ -3,6 +3,7 @@
 use crate::ffi::{self, Instance, PARAM_FLAG_DISPLAY_LOG, PARAM_FLAG_METER_READ_ONLY, PARAM_FLAG_NON_REAL_TIME, PARAM_FLAG_WRITABLE, RawParam};
 use crate::plugin::AuPlugin;
 use crate::{AuDescriptor, AuError, SUPPORTED_TYPES, TYPE_EFFECT, TYPE_INSTRUMENT, TYPE_MUSIC_EFFECT, parse_id};
+use soundcraft_dsp::plugin_activity::{Action, note};
 use soundcraft_dsp::{ParamInfo, Plugin, PluginInfo, Taper, Unit};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -185,14 +186,18 @@ fn instantiate_raw(id: &str) -> Result<(Instance, &'static PluginInfo, u32), AuE
         ensure_scanned(&mut r).iter().find(|d| d.id == id).cloned().ok_or_else(|| AuError::NotFound(id.to_string()))?
     };
     let has_input = ty == TYPE_EFFECT || ty == TYPE_MUSIC_EFFECT;
+    let activity = note(crate::FORMAT, &desc.name, Action::Load);
     let made = Instance::new(ty, sub, manu, has_input);
+    drop(activity);
     let mut r = registry().lock().unwrap_or_else(PoisonError::into_inner);
     match made {
         Ok(inst) => {
             let info = match r.infos.get(id) {
                 Some(i) => *i,
                 None => {
+                    let reading = note(crate::FORMAT, &desc.name, Action::Load);
                     let i = build_info(&desc, &inst);
+                    drop(reading);
                     r.infos.insert(id.to_string(), i);
                     i
                 }
@@ -214,6 +219,7 @@ pub fn instantiate_plugin(id: &str) -> Result<AuPlugin, AuError> {
     let (inst, info, ty) = instantiate_raw(id)?;
     let has_input = ty == TYPE_EFFECT || ty == TYPE_MUSIC_EFFECT;
     let takes_midi = ty == TYPE_INSTRUMENT || ty == TYPE_MUSIC_EFFECT;
+    let _activity = note(crate::FORMAT, info.name, Action::SetUp);
     let mut p = AuPlugin::new(inst, info, has_input, takes_midi);
     p.prepare(48_000.0, 1024, 2);
     Ok(p)
