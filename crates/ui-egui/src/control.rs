@@ -863,6 +863,10 @@ fn handle(app: &mut SoundApp, ctx: &egui::Context, req: &ControlRequest) -> Opti
 fn quit_unasked(app: &mut SoundApp, params: &Value, mut reply: Value) -> Value {
     let discard = params.get("discard").and_then(Value::as_bool) == Some(true);
     app.quit_keeps_work = !discard;
+    if !discard || app.recovery_retention == crate::RecoveryRetention::UnsavedCommand {
+        // A plugin's change that couldn't be read may be readable by now, so the reply counts it.
+        app.retry_unstored_plugins();
+    }
     // A take, and work a command recovered, stay whatever the request says (`close_autosave`).
     let take = app.take_at_quit || app.engine.transport.recording || app.take_plan.is_some();
     let keep = take || ((!discard || app.recovery_retention == crate::RecoveryRetention::UnsavedCommand) && app.has_unsaved_changes());

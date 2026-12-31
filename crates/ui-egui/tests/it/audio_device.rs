@@ -429,6 +429,7 @@ fn four_pairs(system: &str, main: u16) -> std::sync::Arc<Vec<soundcraft_playback
         buffer_min: None,
         buffer_max: None,
         server: false,
+        name_only: false,
     };
     let outputs = ["Line 1-2", "Line 3-4", "Line 5-6", "Line 7-8"].map(pair).to_vec();
     std::sync::Arc::new(vec![soundcraft_playback::devices::AudioSystem { name: system.into(), is_default: true, outputs, inputs: vec![] }])

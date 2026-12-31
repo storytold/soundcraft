@@ -10,6 +10,7 @@ fn main() {
     }
     soundcraft_engine::register_plugin_ui_thread();
     soundcraft_cli::logger::install();
+    soundcraft_engine::open_files::allow_many();
     // `args_os`, not `args`: a non-Unicode argument must reach clap, not panic before anything is printed.
     let code = soundcraft_cli::run_with_scanner(&args, &mut std::io::stdout(), &mut std::io::stderr(), enable_plugin_scans);
     // The subcommand's engine and its plugin instances are gone by now. This is process teardown,

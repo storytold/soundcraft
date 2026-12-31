@@ -13,6 +13,9 @@ mod cli;
 mod closed_stdout;
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod man_and_completions;
+#[cfg(unix)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod open_files;
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod run;
 mod script_status;

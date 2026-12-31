@@ -808,18 +808,21 @@ pub fn decode_import_into(path: &str, rate: u32, quality: SrcQuality, room: u64,
     WHOLE_READS.with(|n| n.set(n.get() + 1));
     let bytes = read_file(path)?;
     match (decode_in_memory(name, &bytes, rate, quality, limit), large) {
-        (Ok((info, audio)), _) => Ok(DecodedImport {
-            key,
-            rate,
-            metadata: metadata(&info, rate),
-            audio,
-            link: None,
-            #[cfg(any(unix, windows))]
-            copy: None,
-            converted: None,
-            in_place: None,
-            no_folder: None,
-        }),
+        (Ok((info, audio)), _) => {
+            super::in_memory::note(&audio, &info, rate);
+            Ok(DecodedImport {
+                key,
+                rate,
+                metadata: metadata(&info, rate),
+                audio,
+                link: None,
+                #[cfg(any(unix, windows))]
+                copy: None,
+                converted: None,
+                in_place: None,
+                no_folder: None,
+            })
+        }
         // It turned out longer than its header said: convert it after all.
         (Err(Decoded::TooLong(_) | Decoded::NoRoom(_)), Some(large)) => {
             drop(bytes);
@@ -1105,7 +1108,9 @@ fn decode_import_bytes(
     quality: SrcQuality,
     limit: (usize, &str),
 ) -> Result<(craft_audio::AudioInfo, Arc<SourceAudio>)> {
-    decode_in_memory(name, bytes, rate, quality, limit).map_err(EngineError::from)
+    let (info, audio) = decode_in_memory(name, bytes, rate, quality, limit)?;
+    super::in_memory::note(&audio, &info, rate);
+    Ok((info, audio))
 }
 
 /// `limit` is from [`limit_within`].
@@ -1421,7 +1426,9 @@ fn decode_blocks(
         if buf.frames() == 0 {
             return Err(io("no audio".into()));
         }
-        return Ok((info, Arc::new(SourceAudio::new(buf)), None));
+        let audio = Arc::new(SourceAudio::new(buf));
+        super::in_memory::note(&audio, &info, rate);
+        return Ok((info, audio, None));
     };
     let out = s.path.clone();
     // A cancel is checked up to the end: while the last of the file is written, and through the

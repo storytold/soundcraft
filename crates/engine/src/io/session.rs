@@ -674,10 +674,12 @@ pub(super) fn decode_source(
     quality: SrcQuality,
     room: u64,
 ) -> std::result::Result<Arc<SourceAudio>, String> {
-    let (_, buf) = decode_whole(bytes, ext, room)?;
+    let (info, buf) = decode_whole(bytes, ext, room)?;
     let (limit, why) = limit_within(room, MAX_IMPORT_SAMPLES, "too large to load");
     let buf = at_rate(buf, rate, quality, limit).map_err(|e| e.message(why))?;
-    Ok(Arc::new(SourceAudio::new(buf)))
+    let audio = Arc::new(SourceAudio::new(buf));
+    super::in_memory::note(&audio, &info, rate);
+    Ok(audio)
 }
 
 /// What to report of `src` when its file held less audio than the session saved for it, as a file does that
@@ -1040,7 +1042,7 @@ mod save_tests {
         e.execute("markers.add", &json!({"name": "Added", "at": 10, "track": added.0})).unwrap();
         e.execute("edit.select", &json!({"tracks": [saved.0, added.0], "start": 0, "end": 20})).unwrap();
         e.execute("edit.copy", &json!({})).unwrap();
-        e.execute("session.revert", &json!({})).unwrap();
+        e.execute("session.revert", &json!({"replace": true})).unwrap();
         let out = e.execute("edit.paste_merge_markers", &json!({"at": 100})).unwrap();
         assert_eq!((out["added"].as_u64(), out["skipped"].as_u64()), (Some(1), Some(1)));
         assert!(e.session().markers.iter().any(|m| m.name == "Saved" && m.start == 110 && m.track == Some(saved)));
@@ -1064,7 +1066,7 @@ mod save_tests {
         e.execute("markers.add", &json!({"name": "Vox", "at": 10, "track": guitar.0})).unwrap();
         e.execute("edit.select", &json!({"tracks": [guitar.0], "start": 0, "end": 20})).unwrap();
         e.execute("edit.copy", &json!({})).unwrap();
-        e.execute("session.revert", &json!({})).unwrap();
+        e.execute("session.revert", &json!({"replace": true})).unwrap();
         assert!(e.session().track(guitar).is_some(), "the saved file has a track of that ID");
         let out = e.execute("edit.paste_merge_markers", &json!({"at": 100})).unwrap();
         assert_eq!((out["added"].as_u64(), out["skipped"].as_u64()), (Some(0), Some(1)));
@@ -1080,7 +1082,7 @@ mod save_tests {
         e.execute("edit.copy", &json!({})).unwrap();
         let own = e.path.clone().unwrap();
         e.wrote_other_session(std::path::Path::new(&own));
-        e.execute("session.revert", &json!({})).unwrap();
+        e.execute("session.revert", &json!({"replace": true})).unwrap();
         let out = e.execute("edit.paste_merge_markers", &json!({"at": 100})).unwrap();
         assert_eq!((out["added"].as_u64(), out["skipped"].as_u64()), (Some(0), Some(1)));
     }
@@ -1100,7 +1102,7 @@ mod save_tests {
         e.execute("markers.add", &json!({"name": "Lane", "at": 10, "track": guitar.0})).unwrap();
         e.execute("edit.select", &json!({"tracks": [guitar.0], "start": 0, "end": 20})).unwrap();
         e.execute("edit.copy", &json!({})).unwrap();
-        e.execute("session.revert", &json!({})).unwrap();
+        e.execute("session.revert", &json!({"replace": true})).unwrap();
         let out = e.execute("edit.paste_merge_markers", &json!({"at": 100})).unwrap();
         assert_eq!((out["added"].as_u64(), out["skipped"].as_u64()), (Some(1), Some(0)));
     }
@@ -1119,7 +1121,7 @@ mod save_tests {
         e.execute("markers.add", &json!({"name": "Lane", "at": 10, "track": saved.0})).unwrap();
         e.execute("edit.select", &json!({"tracks": [saved.0], "start": 0, "end": 20})).unwrap();
         e.execute("edit.copy", &json!({})).unwrap();
-        e.execute("session.revert", &json!({})).unwrap();
+        e.execute("session.revert", &json!({"replace": true})).unwrap();
         let out = e.execute("edit.paste_merge_markers", &json!({"at": 100})).unwrap();
         assert_eq!((out["added"].as_u64(), out["skipped"].as_u64()), (Some(1), Some(0)));
     }
@@ -1143,7 +1145,7 @@ mod save_tests {
             let left = soundcraft_mix::source_frames(audio);
             assert!((1..4_800).contains(&left), "{left}");
             assert_eq!(missing, [format!("Audio Files/Audio 1_02.wav: its audio is shorter than the session expects ({left} of 4800 frames)")]);
-            assert_eq!(e.execute("session.revert", &json!({})).unwrap()["missing"], json!(missing));
+            assert_eq!(e.execute("session.revert", &json!({"replace": true})).unwrap()["missing"], json!(missing));
         }
     }
 
