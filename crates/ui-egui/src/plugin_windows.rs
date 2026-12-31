@@ -78,6 +78,15 @@ pub fn window_id(at: Slot) -> egui::Id {
     egui::Id::unique(("plugin", at.0.0, at.1))
 }
 
+/// "Insert A": what a window's title calls its slot.
+pub(crate) fn slot_name(slot: usize) -> String {
+    if slot == soundcraft_mix::INSTRUMENT_SLOT {
+        crate::localization::text("Instrument").to_string()
+    } else {
+        crate::localized_format!("Insert {letter}", letter = char::from(b'A'.saturating_add(slot as u8)))
+    }
+}
+
 impl SoundApp {
     /// The role of `at`'s plugin window, if it is open.
     pub fn plugin_window_role(&self, at: Slot) -> Option<Role> {
@@ -337,12 +346,7 @@ impl SoundApp {
     /// "Vox · Insert A": the track and slot a window shows, as its title starts.
     pub(crate) fn slot_place(&self, at: Slot) -> String {
         let track = self.engine.session().track(at.0).map(|t| t.name.clone()).unwrap_or_default();
-        let slot = if at.1 == soundcraft_mix::INSTRUMENT_SLOT {
-            crate::localization::text("Instrument").to_string()
-        } else {
-            crate::localized_format!("Insert {letter}", letter = char::from(b'A'.saturating_add(at.1 as u8)))
-        };
-        format!("{track} · {slot}")
+        format!("{track} · {}", slot_name(at.1))
     }
 
     /// `at` no longer has a window: forget where it was opened from, and close the plugin's own

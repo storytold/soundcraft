@@ -65,6 +65,7 @@ pub mod updates_ui;
 pub mod video_track;
 pub mod waveform;
 pub mod widgets;
+pub mod work;
 
 use serde_json::{Value, json};
 use soundcraft_engine::{Engine, TransportRequest};
@@ -816,6 +817,20 @@ struct TakeEnd {
     /// No Stop the user asked for ended the pass (the device went, the disk failed, the session
     /// closes): every loop pass it reached is kept.
     unasked: bool,
+    /// Stop moved the selection along before the take was placed: the edit and timeline selections of the pass, and where
+    /// they went.
+    followed: Option<((Range, Range), Range)>,
+}
+
+/// The recovery copy in the autosave folder that was made while a plugin didn't give its settings, once it has.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum LateCopy {
+    #[default]
+    None,
+    /// It is there, with older settings and a note about the plugin.
+    Stands,
+    /// What replaces it was handed to the autosaver, and may still fail.
+    Replacing,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -923,6 +938,8 @@ pub struct SoundApp {
     /// What the last Stop found wrong with a take's files, or met writing it (each as the status shows it, and the
     /// words that say it), for the status of a stop the app makes on its own.
     stop_note: Vec<(String, String)>,
+    /// The status of the last stop the app made on its own during a take, until the next take ends.
+    stopped_take: Option<String>,
     /// The refusal of Play or Record on a lost output last shown, and whether a Record was refused
     /// since the last Stop (a Play then is the same record attempt: Record, then Play).
     lost_refusal: Option<(String, bool)>,
@@ -1036,6 +1053,7 @@ pub struct SoundApp {
     autosaver: Option<soundcraft_engine::autosave::Autosaver>,
     /// The document revision last handed to the autosaver (0 once that autosave is stale).
     autosaved_rev: u64,
+    late_copy: LateCopy,
     recovery_retention: RecoveryRetention,
     /// Unsaved work that earlier runs left in the autosave folder, offered for recovery.
     pub leftovers: Vec<soundcraft_engine::autosave::Leftover>,
@@ -1372,6 +1390,8 @@ pub struct SoundApp {
     pub(crate) stems: Option<bounce::StemsExport>,
     /// Audio files importing in the background (issue #597).
     pub imports: import::Imports,
+    /// The command rendering audio in the background.
+    pub work: work::Works,
     /// The session being read in the background, to open next.
     pub opening: opening::Opening,
     #[cfg(any(unix, windows))]
