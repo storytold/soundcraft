@@ -343,6 +343,10 @@ pub(super) fn refuse_replacing(e: &Engine, id: &str, file: &std::path::Path, p: 
     if crate::io::replaces(e, id, file) && !bool_or(p, "replace", false) {
         return Err(bad(id, format!("{} already exists: pass `replace: true` to replace it", file.display())));
     }
+    if !bool_or(p, "replace", false) && crate::io::changed_on_disk(e, id, file) {
+        let why = "was changed outside this session since it was last opened or saved";
+        return Err(bad(id, format!("{} {why}: pass `replace: true` to replace it, or save under another name", file.display())));
+    }
     Ok(())
 }
 

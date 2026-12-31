@@ -9936,6 +9936,83 @@ fn a_reset_reopened_player_does_not_ask_the_input_for_the_chosen_rate() {
     opened.stop();
 }
 
+/// A direct ALSA device opens all its outputs (except the loopback card, whether named or numbered). It lists widths
+/// and rates apart from each other, so when it refuses them together with `UnsupportedConfig` the narrower widths are
+/// next, down to the stereo it opened before; a busy, missing or other error does not walk through narrower widths.
+#[test]
+fn a_direct_alsa_device_opens_its_widest_outputs_that_work() {
+    use crate::devices::is_direct;
+    use crate::stream::{OutputAttempt, after_open_error, first_output_started, full_width_configs, output_attempts};
+    assert!(is_direct("ALSA", "hw:CARD=USB,DEV=0", "USB Audio"));
+    assert!(is_direct("ALSA", "hw:CARD=2,DEV=0", "USB Audio"));
+    assert!(is_direct("ALSA", "hw:1,0", "USB Audio"));
+    for (id, name) in [
+        ("default", "Default ALSA Output"),
+        ("pipewire", "PipeWire Sound Server"),
+        ("plughw:CARD=USB,DEV=0", "USB Audio"),
+        ("dmix:CARD=USB,DEV=0", "USB Audio"),
+        ("sysdefault:CARD=USB", "USB Audio"),
+        ("hw:CARD=Loopback,DEV=0", "Loopback, Loopback PCM"),
+        ("hw:CARD=2,DEV=0", "Loopback, Loopback PCM"),
+        ("hw:2,0", "Loopback, Loopback PCM"),
+    ] {
+        assert!(!is_direct("ALSA", id, name), "{id} ({name})");
+    }
+    let mut interface = Vec::new();
+    for format in [cpal::SampleFormat::I16, cpal::SampleFormat::I32] {
+        for channels in [2, 10, 18] {
+            interface.extend([range(channels, 48_000, 48_000, format), range(channels, 96_000, 96_000, format)]);
+        }
+    }
+    let picked = full_width_configs(&interface, &[96_000, 48_000]).into_iter().map(|(c, _, format)| (c, format, None));
+    let default = range(2, 48_000, 48_000, cpal::SampleFormat::I32).with_max_sample_rate();
+    let attempts = output_attempts(picked, Some((default.config(), default.sample_format(), None)), None);
+    // Which one opens on an interface that has `most` outputs at 96 kHz and reports UnsupportedConfig otherwise.
+    let opens = |most: u16| {
+        let works = |a: &OutputAttempt| {
+            if a.config.sample_rate == 96_000 && a.config.channels > most {
+                Err(cpal::Error::new(cpal::ErrorKind::UnsupportedConfig))
+            } else {
+                Ok(())
+            }
+        };
+        first_output_started(attempts.iter().copied(), works, |()| true, after_open_error).map(|(a, ())| (a.config.channels, a.config.sample_rate))
+    };
+    assert_eq!(opens(18), Some((18, 96_000)));
+    assert_eq!(opens(10), Some((10, 96_000)));
+    assert_eq!(opens(2), Some((2, 96_000)));
+    assert_eq!(opens(0), Some((2, 48_000)), "its default is the last resort");
+    assert!(full_width_configs(&interface, &[44_100]).is_empty(), "no chosen rate: the default path resamples");
+    // Busy or missing devices stop after the first failure instead of trying every narrower width.
+    for kind in [cpal::ErrorKind::DeviceBusy, cpal::ErrorKind::DeviceNotAvailable] {
+        let mut tried = Vec::new();
+        let won = first_output_started(
+            attempts.iter().copied(),
+            |a| {
+                tried.push((a.config.channels, a.config.sample_rate));
+                Err::<(), _>(cpal::Error::new(kind))
+            },
+            |()| true,
+            after_open_error,
+        );
+        assert_eq!(won, None, "{kind:?}");
+        assert_eq!(tried, vec![(18, 96_000)], "{kind:?}");
+    }
+    // Other errors skip narrower picked widths while still allowing the device's default.
+    let mut tried = Vec::new();
+    let won = first_output_started(
+        attempts.iter().copied(),
+        |a| {
+            tried.push((a.config.channels, a.config.sample_rate));
+            if a.default { Ok(()) } else { Err(cpal::Error::new(cpal::ErrorKind::BackendError)) }
+        },
+        |()| true,
+        after_open_error,
+    );
+    assert_eq!(won.map(|(a, ())| (a.config.channels, a.config.sample_rate)), Some((2, 48_000)));
+    assert_eq!(tried, vec![(18, 96_000), (2, 48_000)]);
+}
+
 /// The outputs the player found no device for reach the mix with the next block: it hears the
 /// AFL/PFL path only where all of it plays.
 #[test]
