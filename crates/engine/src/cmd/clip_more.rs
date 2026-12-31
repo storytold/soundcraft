@@ -5,6 +5,7 @@ use super::{CommandSpec, bad, clip_ids_param, has_selection, str_param};
 use super::more_util::{render_stretched, replace_clip};
 use crate::{Engine, Result, cmd};
 use serde_json::{Value, json};
+use soundcraft_midi::Note;
 use soundcraft_model::{Clip, ClipContent, ClipId, Session, TrackId};
 use soundcraft_time::{Range, Samples};
 use std::collections::{HashMap, HashSet};
@@ -131,6 +132,9 @@ fn longer(s: &Session, a: &Clip, b: &Clip) -> f64 {
 /// Whether `a` and `b`, which follow each other, are copies of the same material.
 fn same_material(s: &Session, clips: &[Clip], a: &Clip, b: &Clip) -> bool {
     let same_loop = a.loop_id.is_some() && a.loop_id == b.loop_id;
+    if same_loop && (split_by_notes(clips, a) || split_by_notes(clips, b)) {
+        return false;
+    }
     match a.length.abs_diff(b.length) {
         _ if longer(s, a, b) == 0.0 => {
             if same_loop {
@@ -172,6 +176,38 @@ fn plays_part_of(s: &Session, long: &Clip, short: &Clip, from: f64) -> bool {
     // A split is on a whole tick, so it can be one off.
     there.clone().count() == part.notes.len()
         && there.zip(&part.notes).all(|(n, m)| n.pitch == m.pitch && n.start.saturating_sub(from).abs_diff(m.start) <= 1)
+}
+
+/// The ticks, in order, from which `whole` has the notes of `part`, whatever else it has there.
+fn places_in(whole: &[Note], part: &[Note]) -> Vec<i64> {
+    let Some(first) = part.first() else { return Vec::new() };
+    let there = |by: i64| {
+        let mut rest = whole.iter();
+        part.iter().all(|n| rest.any(|w| w.pitch == n.pitch && w.start == n.start.saturating_add(by)))
+    };
+    let starts = whole.iter().filter(|w| w.pitch == first.pitch).map(|w| w.start.saturating_sub(first.start));
+    starts.filter(|&by| by >= 0 && there(by)).collect()
+}
+
+/// Whether MIDI clip `c` is a piece of a split copy by its notes: a clip of the loop has those of `c` and of the clip that
+/// touches it, one behind the other. A whole copy never is one, since its notes are in no other copy twice. This holds at any
+/// tempo, also when it changed after the split.
+fn split_by_notes(clips: &[Clip], c: &Clip) -> bool {
+    fn notes(c: &Clip) -> &[Note] {
+        if let ClipContent::Midi { sequence } = &c.content { &sequence.notes } else { &[] }
+    }
+    let in_loop = |x: &&Clip| x.loop_id.is_some() && x.loop_id == c.loop_id && x.id != c.id;
+    clips.iter().filter(in_loop).filter(|x| x.end() == c.start || x.start == c.end()).any(|x| {
+        let (first, second) = if x.start < c.start { (notes(x), notes(c)) } else { (notes(c), notes(x)) };
+        clips.iter().filter(in_loop).filter(|w| w.id != x.id && notes(w).len() >= first.len() + second.len()).any(|w| {
+            let behind = places_in(notes(w), second);
+            match first.iter().map(|n| n.start).max() {
+                Some(last) => places_in(notes(w), first).first().is_some_and(|from| behind.iter().any(|by| *by > from.saturating_add(last))),
+                // Nothing plays in the first piece: the second one's notes come later in the whole copy.
+                None => behind.first().is_some_and(|by| *by > 0),
+            }
+        })
+    })
 }
 
 /// Whether one of `a` and `b`, which follow each other in one loop at two tempos and are equally long in samples, can be only
@@ -233,6 +269,7 @@ fn cut_short(s: &Session, clips: &[Clip], full: &Clip, short: &Clip) -> bool {
         && full.loop_id == short.loop_id
         && longer(s, full, short) > 0.0
         && !clips.iter().any(|x| x.loop_id == short.loop_id && x.start == short.end())
+        && !split_by_notes(clips, full)
         && (whole_copy() || same_content(full, short))
 }
 
