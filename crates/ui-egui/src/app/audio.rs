@@ -835,8 +835,9 @@ impl SoundApp {
     /// Reopen the audio devices, keeping a take in progress: Reconnect, and the automatic reopen
     /// after a device reset.
     /// `after_reset` is the automatic reopen of a device that asked for it: it asks for the rate
-    /// the device runs at now, for the output and for the input opened afterwards (see
-    /// [`Player::reopened_after_reset`]), so that another application's rate change is not undone.
+    /// the device runs at now, for the output and for the input, opened first with it as at launch
+    /// or afterwards (see [`Player::reopened_after_reset`]), so that another application's rate
+    /// change is not undone.
     fn reopen_devices(&mut self, after_reset: bool) {
         // A reopen pending after a device reset is done now.
         self.reopen_pending = None;
@@ -859,19 +860,20 @@ impl SoundApp {
 
     /// A player on the device of `ui.audio`, for [`Self::set_player`]. The old one is retired first:
     /// [`reopen`] may drop it before the new device opens (ASIO), and `set_player` then has no old
-    /// player left to close the editors of. `after_reset`: see `reopen_devices`. Except after a
-    /// reset, the input opens first where it is the output's own device (see `Player::with_input`).
+    /// player left to close the editors of. `after_reset`: see `reopen_devices`. The input opens
+    /// first where it is the output's own device (see `Player::with_input`), also on the automatic
+    /// reopen after a reset, so every reopen keeps the order of launch.
     fn reopen_player(&mut self, after_reset: bool) -> Player {
-        self.reopen_player_with(after_reset, !after_reset)
+        self.reopen_player_with(reopening(after_reset))
     }
 
     /// [`Self::reopen_player`] with no input opened first: the output rebuilt after an input that
     /// failed to open took it down (see [`Self::input_open_failed`]).
     fn reopen_output(&mut self, after_reset: bool) -> Player {
-        self.reopen_player_with(after_reset, false)
+        self.reopen_player_with(opening(after_reset, false))
     }
 
-    fn reopen_player_with(&mut self, after_reset: bool, input_first: bool) -> Player {
+    fn reopen_player_with(&mut self, how: Opening) -> Player {
         // A plugin can give a state that a new instance of it refuses: note what the session holds
         // before anything is read, the editors included.
         let before = self.stored_plugin_states();
@@ -891,9 +893,8 @@ impl SoundApp {
         if self.player.as_ref().is_some_and(Player::uses_asio) {
             drop(self.player.take());
         }
-        let player = reopen(&mut self.player, &self.ui.audio, || {
-            open_player(self.engine.session_arc(), self.engine.state_generations(), &self.ui.audio, after_reset, input_first)
-        });
+        let player =
+            reopen(&mut self.player, &self.ui.audio, || open_player(self.engine.session_arc(), self.engine.state_generations(), &self.ui.audio, how));
         self.restore_refused_plugin_states(&player, &before, &polled, &captured);
         self.attach_midi(&player);
         player
@@ -1125,23 +1126,44 @@ impl SoundApp {
     }
 }
 
-/// A new player for `cfg`, for a session whose plugin slots are at `gens`. `after_reset`: it
-/// replaces one that a device reset asked to be reopened (`Player::reopened_after_reset`).
-/// `input_first`: the input opens before the output where it is the output's own device
-/// (`Player::with_input`); not after a reset.
+/// How a player opens: `after_reset`, it replaces one that a device reset asked to be reopened
+/// (`Player::reopened_after_reset`, at the rate the device runs at now); `input_first`, the input
+/// opens before the output where it is the output's own device (`Player::with_input`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Opening {
+    Plain,
+    InputFirst,
+    AfterReset,
+    AfterResetInputFirst,
+}
+
+/// How Apply, Reconnect and the automatic reopen after a reset (`after_reset`) open the devices:
+/// the input first where it is the output's own device, every time, as at launch.
+fn reopening(after_reset: bool) -> Opening {
+    opening(after_reset, true)
+}
+
+fn opening(after_reset: bool, input_first: bool) -> Opening {
+    match (after_reset, input_first) {
+        (false, false) => Opening::Plain,
+        (false, true) => Opening::InputFirst,
+        (true, false) => Opening::AfterReset,
+        (true, true) => Opening::AfterResetInputFirst,
+    }
+}
+
+/// A new player for `cfg`, for a session whose plugin slots are at `gens`, opened as `how` says.
 fn open_player(
     session: std::sync::Arc<soundcraft_model::Session>,
     gens: &soundcraft_playback::StateGenerations,
     cfg: &soundcraft_playback::AudioConfig,
-    after_reset: bool,
-    input_first: bool,
+    how: Opening,
 ) -> Player {
-    if after_reset {
-        Player::reopened_after_reset_with_generations(session, gens, cfg)
-    } else if input_first {
-        Player::with_input(session, gens, cfg)
-    } else {
-        Player::with_generations(session, gens, cfg)
+    match how {
+        Opening::Plain => Player::with_generations(session, gens, cfg),
+        Opening::InputFirst => Player::with_input(session, gens, cfg),
+        Opening::AfterReset => Player::reopened_after_reset_with_generations(session, gens, cfg),
+        Opening::AfterResetInputFirst => Player::reopened_after_reset_with_input(session, gens, cfg),
     }
 }
 
@@ -2131,11 +2153,24 @@ mod reset_tests {
         AUTO_REOPEN_GAP, CLOCK_STOP_NOTICE, OutputTrouble, PendingReopen, ResetSide, idle_recovery_status, input_status,
         keeps_stop_for_idle_recovery, may_reopen, output_status, reset_reopen_status,
     };
+    use super::{Opening, opening, reopening};
     use soundcraft_playback::IdleRecovery;
     use std::time::{Duration, Instant};
 
     fn pending(side: ResetSide, recording: bool, playing: bool) -> PendingReopen {
         PendingReopen { cause: "“Model Mixer ASIO” asked to be reopened".into(), side, recording, playing }
+    }
+
+    /// The automatic reopen after a reset opens the devices as launch, Apply and Reconnect do: the
+    /// input first where it is the output's own device (on two devices, or with no input opened
+    /// first, the player opens alone, as `Player::with_input` decides). Only the output rebuilt
+    /// after a failed input opens none first.
+    #[test]
+    fn a_reset_reopen_opens_the_input_first_as_apply_does() {
+        assert_eq!(reopening(true), Opening::AfterResetInputFirst, "the reset reopen keeps the launch order");
+        assert_eq!(reopening(false), Opening::InputFirst, "Apply and Reconnect");
+        assert_eq!(opening(true, false), Opening::AfterReset, "the output rebuilt after a failed input, after a reset");
+        assert_eq!(opening(false, false), Opening::Plain);
     }
 
     #[test]

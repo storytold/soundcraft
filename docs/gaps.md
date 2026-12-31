@@ -173,8 +173,8 @@ When you close a gap, delete its entry (or shrink it) in the same PR, and bump t
 - **Done (2026-12-31):** where the audio system calls a device's callbacks in the order its streams
   opened (ASIO, Core Audio) and the input and output are one device (by the audio system's device
   id, so a Bluetooth headset's two devices of one name are two), the input opens before the output,
-  at launch, on Apply and on Reconnect, at the rate the output opens at. The output callback then
-  mixes the input of the same device cycle. On an RME UFX under Core Audio the monitor round trip
+  at launch, on Apply, on Reconnect and on the automatic reopen after a device reset, at the
+  rate the output opens at. The output callback then mixes the input of the same device cycle. On an RME UFX under Core Audio the monitor round trip
   fell by one buffer against `main`: 1154 against 1410 samples at 256 frames and 386 against 450
   at 64 (the reported input plus output is 623 and 239; the rest is the monitor ring's reserve),
   at launch and after Apply; takes land where they did on `main`. The callback order is the
@@ -184,7 +184,8 @@ When you close a gap, delete its entry (or shrink it) in the same PR, and bump t
   next record or monitor, after the output; on ASIO a later input opens on the driver that plays.
   An input opened first is dropped when the output falls back to another rate. The tuner listens
   to that input and leaves it open when it closes (UFX: the same 1154 after the tuner opened and
-  closed). A reopen after a device reset opens the input after the output, as before.
+  closed). The automatic reopen after a device reset asks for the rate the device runs at now,
+  for the input too.
 - **Missing:** full hardware input mapping in I/O Setup, outputs past the main mix's width on ASIO,
   ALSA devices behind a sound server and the web, one duplex stream on one clock (input and output are still separate cpal streams),
   ASIO in official builds (owner decision: Steinberg's SDK is proprietary or GPLv3), JACK, and

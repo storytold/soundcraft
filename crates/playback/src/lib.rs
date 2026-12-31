@@ -663,8 +663,8 @@ impl Player {
     /// device's rate, and opening at the session rate would set it back while that application
     /// uses it. The mix resamples when the rate differs from the session's. When the present rate
     /// cannot be read, the output opens as with `with_config`. The input this player opens later
-    /// ([`Player::open_input`]) does not ask for the chosen rate either, for the same reason, and
-    /// it opens after the output (no input opens first here).
+    /// ([`Player::open_input`]) does not ask for the chosen rate either, for the same reason. No
+    /// input opens first here; [`Player::reopened_after_reset_with_input`] opens one.
     pub fn reopened_after_reset(session: Arc<Session>, cfg: &AudioConfig) -> Player {
         Player::reopened_after_reset_with_generations(session, &StateGenerations::new(), cfg)
     }
@@ -673,6 +673,13 @@ impl Player {
     /// already (see [`Player::with_generations`]).
     pub fn reopened_after_reset_with_generations(session: Arc<Session>, gens: &StateGenerations, cfg: &AudioConfig) -> Player {
         Player::start(session, gens, cfg, true, false)
+    }
+
+    /// [`Player::reopened_after_reset_with_generations`] that opens the input first where it is
+    /// the output's own device, as [`Player::with_input`] does, at the rate the device runs at
+    /// now: the automatic reopen keeps the order of launch, Apply and Reconnect.
+    pub fn reopened_after_reset_with_input(session: Arc<Session>, gens: &StateGenerations, cfg: &AudioConfig) -> Player {
+        Player::start(session, gens, cfg, true, true)
     }
 
     fn start(session: Arc<Session>, gens: &StateGenerations, cfg: &AudioConfig, keep_device_rate: bool, input_first: bool) -> Player {
@@ -2167,6 +2174,16 @@ fn open_input_first(host: &cpal::Host, cfg: &AudioConfig, want: u32, want_ch: u1
     devices::open_in_order(name, find, set_rate, open)
 }
 
+/// What the output asks for: `cfg` at the session's rate `want`, or, on a reopen after a reset
+/// with the rate the device runs at now read (`present`), no chosen rate and that rate alone (see
+/// [`Player::reopened_after_reset`]).
+fn output_request(cfg: &AudioConfig, want: u32, present: Option<u32>) -> (AudioConfig, u32) {
+    match present {
+        Some(present) => (AudioConfig { sample_rate: None, ..cfg.clone() }, present),
+        None => (cfg.clone(), want),
+    }
+}
+
 /// The rate the output opens at first (see `stream::output_attempts`): that of the first
 /// configuration picked for the chosen rate, else the device's default configuration's.
 fn first_output_rate(picked: &[stream::OutputConfig], default: Option<&stream::OutputConfig>) -> Option<u32> {
@@ -2221,7 +2238,8 @@ fn input_first_dropped(host: &str, retried: bool, input_rate: u32, output_rate: 
 ///
 /// `input_first` ([`Player::with_input`]): where the input is the output's own device and the
 /// audio system calls the callbacks in open order, the input opens before the output (see
-/// `open_input_first`). A reopen after a reset (`keep_device_rate`) opens no input first.
+/// `open_input_first`), asking for what the output asks for ([`output_request`]), also on a
+/// reopen after a reset.
 fn try_output(session: &Arc<Session>, cfg: &AudioConfig, keep_device_rate: bool, input_first: bool) -> Tried {
     let want = session.sample_rate.hz();
     let present = keep_device_rate.then(|| stream::present_output_rate(cfg)).flatten();
@@ -2230,7 +2248,10 @@ fn try_output(session: &Arc<Session>, cfg: &AudioConfig, keep_device_rate: bool,
     // The audio system every candidate is found on. It does not depend on the device's own id.
     let host = devices::host(cfg);
     let host_name = host.id().name();
-    let first = if input_first && !keep_device_rate { open_input_first(&host, cfg, want, want_ch) } else { None };
+    // What the output asks for; the input opened first asks for the same, so that it opens at the
+    // rate the output opens at, also on a reopen after a reset.
+    let (asked, rate) = output_request(cfg, want, present);
+    let first = if input_first { open_input_first(&host, &asked, rate, want_ch) } else { None };
     // The output streams built: one built after another failed (or would not start) is not the
     // first stream tried, which an input opened first on ASIO does not survive.
     let builds = std::cell::Cell::new(0usize);
@@ -2248,11 +2269,7 @@ fn try_output(session: &Arc<Session>, cfg: &AudioConfig, keep_device_rate: bool,
     let opened = first_working(
         candidates,
         |device| {
-            match present {
-                Some(present) => output_config(device, present, want_ch, &AudioConfig { sample_rate: None, ..cfg.clone() }),
-                None => output_config(device, want, want_ch, cfg),
-            }
-            .inspect_err(|e| {
+            output_config(device, rate, want_ch, &asked).inspect_err(|e| {
                 log::warn!("cannot open audio output {}: {e}", devices::device_name(device).unwrap_or_default());
             })
         },
@@ -2484,7 +2501,20 @@ mod tests;
 
 #[cfg(test)]
 mod input_first_tests {
-    use super::{first_output_rate, input_first_dropped, input_first_rate, input_survives_output_open};
+    use super::{first_output_rate, input_first_dropped, input_first_rate, input_survives_output_open, output_request};
+    use crate::AudioConfig;
+
+    /// A reopen after a reset asks for the rate the device runs at now and no chosen rate, for the
+    /// output and for the input opened first with it; otherwise the chosen configuration at the
+    /// session's rate.
+    #[test]
+    fn the_input_opened_first_after_a_reset_asks_for_the_rate_the_device_runs_at() {
+        let cfg = AudioConfig { sample_rate: Some(96_000), ..AudioConfig::default() };
+        let (asked, rate) = output_request(&cfg, 48_000, Some(44_100));
+        assert_eq!((asked.sample_rate, rate), (None, 44_100), "another app's rate stays");
+        let (asked, rate) = output_request(&cfg, 48_000, None);
+        assert_eq!((asked.sample_rate, rate), (Some(96_000), 48_000));
+    }
 
     #[test]
     fn an_input_opened_first_is_dropped_when_the_output_fell_back_to_another_rate() {
