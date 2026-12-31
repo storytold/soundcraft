@@ -1823,7 +1823,7 @@ mod tests {
         for (mode, own) in [(Mode::Dark, Tokens::DARK), (Mode::Light, Tokens::LIGHT)] {
             for accent in [[0, 200, 60], [255, 220, 0], [120, 0, 0], [255, 255, 255]].map(rgb) {
                 let mut look = crate::look::CustomLook::default();
-                look.set(mode, ColorToken::AccentSolid, Some(accent));
+                look.set(mode, ColorToken::AccentIndicator, Some(accent));
                 let t = resolve_palette(&crate::look::theme_with(builtin_theme(), &look), mode).0;
                 assert_ne!(t.accent_dark, own.accent_dark, "{mode:?} {accent:?}: the open tab must follow the picked accent");
                 let reads = contrast_ratio(Color32::WHITE, t.accent_dark);
@@ -1845,12 +1845,12 @@ mod tests {
         };
         for accent in ["#3e74b440", "#fadc3c80", "#ffffff80"] {
             for mode in [Mode::Dark, Mode::Light] {
-                let t = with(mode, &[(ColorToken::AccentSolid, accent)]);
+                let t = with(mode, &[(ColorToken::AccentIndicator, accent)]);
                 let ratio = contrast_ratio(Color32::WHITE, composite(t.accent_dark, t.panel_bg2));
                 assert!(ratio >= 4.5, "{mode:?} {accent}: white on the open tab is {ratio:.2}");
             }
         }
-        let t = with(Mode::Light, &[(ColorToken::AccentSolid, "#00c83c"), (ColorToken::SurfaceRaised, "#a0a0a0")]);
+        let t = with(Mode::Light, &[(ColorToken::AccentIndicator, "#00c83c"), (ColorToken::SurfaceRaised, "#a0a0a0")]);
         let ratio = contrast_ratio(t.accent_dark, t.panel_bg2);
         assert!(ratio >= 4.5, "a link in a window is {ratio:.2}");
     }
