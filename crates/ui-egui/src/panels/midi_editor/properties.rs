@@ -88,7 +88,7 @@ pub(super) fn window(app: &mut SoundApp, ctx: &egui::Context, cid: ClipId) {
                     crate::controls::Number::new(&mut v.start).range(0..=i64::MAX),
                     &mut field_focused,
                 );
-                let pitch = egui::DragValue::new(&mut v.pitch)
+                let pitch = crate::widgets::value_box(egui::DragValue::new(&mut v.pitch))
                     .range(0..=127)
                     .custom_formatter(|p, _| soundcraft_midi::note_name(p as u8))
                     .custom_parser(pitch_of);

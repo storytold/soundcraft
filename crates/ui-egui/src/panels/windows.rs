@@ -437,8 +437,9 @@ fn event_list(app: &mut SoundApp, ctx: &egui::Context) {
                         });
                         fixed_cell(ui, col_vel, row_height, |ui| {
                             let mut v = i64::from(n.velocity);
-                            let velocity =
-                                ui.add(egui::DragValue::new(&mut v).range(1..=127)).accessible_name(crate::localization::text("Note velocity"));
+                            let velocity = ui
+                                .add(crate::widgets::value_box(egui::DragValue::new(&mut v)).range(1..=127))
+                                .accessible_name(crate::localization::text("Note velocity"));
                             focused |= crate::widgets::follow_focus(&velocity)
                                 || velocity.dragged()
                                 || velocity.drag_stopped()
@@ -2033,7 +2034,7 @@ fn output_paths(app: &mut SoundApp, ui: &mut egui::Ui, channels: usize) {
                 let max_first = if channels == 0 { 1024 } else { channels.saturating_sub(format.channels()).saturating_add(1) };
                 let upper = max_first.max(first);
                 let channel = crate::widgets::named_text_field(
-                    ui.add(egui::DragValue::new(&mut first).range(1..=upper).update_while_editing(false)),
+                    ui.add(crate::widgets::value_box(egui::DragValue::new(&mut first)).range(1..=upper).update_while_editing(false)),
                     &crate::localized_format!("First channel: {name}", name = path.name),
                 );
                 if (channel.changed() || (index != 0 && format != path.format)) && first > 0 {

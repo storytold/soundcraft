@@ -220,7 +220,7 @@ impl NewTracks {
                                 ui.memory_mut(|m| m.request_focus(ui.next_auto_id()));
                                 self.focus_count = false;
                             }
-                            ui.add(egui::DragValue::new(&mut row.count).speed(1.0).range(1..=128)).labelled_by(label.id)
+                            ui.add(crate::widgets::value_box(egui::DragValue::new(&mut row.count)).speed(1.0).range(1..=128)).labelled_by(label.id)
                         })
                         .inner;
                     row.count = row.count.clamp(1, 128);
