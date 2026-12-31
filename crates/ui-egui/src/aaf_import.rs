@@ -138,7 +138,7 @@ impl ImportState {
     }
     #[cfg(target_arch = "wasm32")]
     fn analyze(&mut self, _: &egui::Context, _: &soundcraft_engine::Engine) {
-        self.error = Some(crate::localization::text("AAF import needs the desktop app: its media files are read from a local folder").to_owned());
+        self.error = Some("AAF import needs the desktop app: its media files are read from a local folder".to_owned());
     }
 }
 
@@ -199,7 +199,7 @@ fn finish_import(state: &mut ImportState, app: &mut SoundApp) {
             }
             Err(TryRecvError::Disconnected) => {
                 state.importing = None;
-                state.error = Some(crate::localization::text("AAF reader stopped unexpectedly").to_owned());
+                state.error = Some("AAF reader stopped unexpectedly".to_owned());
                 return;
             }
         }
@@ -260,7 +260,7 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
                 state.busy = None;
             }
             Err(mpsc::TryRecvError::Disconnected) => {
-                state.error = Some(crate::localization::text("AAF reader stopped unexpectedly").to_owned());
+                state.error = Some("AAF reader stopped unexpectedly".to_owned());
                 state.busy = None;
             }
             Err(mpsc::TryRecvError::Empty) => {

@@ -545,15 +545,11 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "{} track name" => "Имя дорожки {}",
         "AAF Import Report" => "Отчёт об импорте AAF",
         "AAF file" => "Файл AAF",
-        "AAF import needs the desktop app: its media files are read from a local folder" => {
-            "Для импорта AAF нужно настольное приложение: медиафайлы читаются из локальной папки"
-        }
         "AAF import stopped. Nothing was added." => "Импорт AAF остановлен. Ничего не добавлено.",
         "AAF imported as new editable tracks. Save the session to collect copied media." => {
             "AAF импортирован как новые редактируемые дорожки. Сохраните сессию, чтобы собрать скопированные медиафайлы."
         }
         "AAF imported, with {n} recording(s) offline." => "AAF импортирован, недоступных записей: {n}.",
-        "AAF reader stopped unexpectedly" => "Чтение AAF неожиданно прервалось",
         "An empty destination adopts the source rate and timecode. Files at another rate are converted." => {
             "Пустая сессия назначения принимает частоту и таймкод источника. Файлы с другой частотой преобразуются."
         }
@@ -619,7 +615,7 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "B copied to the other slot" => "B скопирован в другой слот",
         "B to A, copy to the other slot" => "B в A, копировать в другой слот",
         "Band" => "Полоса",
-        "Byp, bypass" => "Byp, обход",
+        "Byp, bypass" => "Обход, обойти эффект",
         "Close the band card" => "Закрыть карточку полосы",
         "Cut it" => "Срезать",
         "DYNAMICS" => "ДИНАМИКА",
@@ -2699,6 +2695,8 @@ macro_rules! error_templates {
 }
 
 error_templates! {
+    "AAF import needs the desktop app: its media files are read from a local folder" => "Для импорта AAF нужно настольное приложение: медиафайлы читаются из локальной папки",
+    "AAF reader stopped unexpectedly" => "Чтение AAF неожиданно прервалось",
     "{path} is not valid Unicode" => "{path} не является допустимой строкой Юникода",
     "unknown command `{c}`" => "неизвестная команда `{c}`",
     "`{c}` is not available: {why}" => "`{c}` недоступна: {why}",
