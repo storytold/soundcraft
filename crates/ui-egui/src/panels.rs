@@ -48,6 +48,7 @@ pub(crate) use workspace::has_keyboard as workspace_list_has_keyboard;
 pub mod extra_windows;
 pub mod impulse_window;
 pub(crate) mod look_window;
+pub(crate) mod loopback;
 pub mod midi_editor;
 pub(crate) mod more_outputs;
 pub mod sampler_window;

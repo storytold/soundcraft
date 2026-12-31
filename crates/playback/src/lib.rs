@@ -107,6 +107,7 @@ pub mod drift;
 pub mod extra;
 pub mod latency;
 mod load;
+pub mod loopback;
 pub mod midi;
 pub mod record;
 
@@ -374,6 +375,7 @@ struct Shared {
     /// What the output stream's callbacks report (see [`Player::output_latency`] and
     /// [`latency::report_of`]).
     output_latency: latency::ReportedLatency,
+    probe: Arc<loopback::Port<loopback::Emitted>>,
     /// The output still plays on the device it opened on, and that is one interface as far as is known: not once
     /// Core Audio has moved the stream to a new default output, which leaves [`Player::device_id`] as it was, and
     /// not where one id stands for several devices ([`devices::one_device`]).
@@ -396,6 +398,7 @@ impl Shared {
             speed: AtomicU32::new(1000),
             meters: Mutex::new(MeterSnapshot::with_room()),
             output_latency: latency::ReportedLatency::default(),
+            probe: Arc::default(),
             one_device: AtomicBool::new(true),
             heard: latency::HeardStamps::default(),
             audition: audition::AuditionQueue::default(),
@@ -2271,6 +2274,10 @@ fn try_output(session: &Arc<Session>, cfg: &AudioConfig, keep_device_rate: bool)
     if i >= expected && is_default {
         log::warn!("the default audio output did not open; playing through {name} instead");
     }
+    if record::fell_back(is_default, cfg.output.is_some(), i, expected) {
+        // Playback may continue on a substitute. Never send a test pulse to it.
+        shared.probe.interrupt(true);
+    }
     // The default stays reported as the default when it was asked for by size.
     let OutputAttempt { format, default, buffer_range, .. } = attempt;
     let config = attempt.reported();
@@ -2351,6 +2358,7 @@ impl Drop for Player {
     /// drop here the state it hands back, rather than on cpal's thread. A state handed back
     /// earlier (the device went away) has waited here until now, with its editors still usable.
     fn drop(&mut self) {
+        self.shared.probe.interrupt(true);
         self.close_editors();
         // Its thread ends by itself, once it sees this.
         self.stop_preview();
