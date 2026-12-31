@@ -49,8 +49,7 @@ pub(crate) fn change<T>(app: &mut SoundApp, change: impl Fn(&mut keymap::Rebinds
     let answer = change(&mut new.shortcuts, &mut new.sets)?;
     if let Some(before) = &mut app.ui.shortcut_edit {
         let mut changed = before.clone();
-        change(&mut changed.shortcuts, &mut changed.sets)
-            .map_err(|e| format!("the changes in the open Keyboard Shortcuts dialog come first: press OK or Cancel there ({e})"))?;
+        change(&mut changed.shortcuts, &mut changed.sets).map_err(|e| answer_first(&e))?;
         *before = changed;
     }
     let reopen = app.ui.shortcut_edit.is_some() && new != was;
@@ -62,20 +61,43 @@ pub(crate) fn change<T>(app: &mut SoundApp, change: impl Fn(&mut keymap::Rebinds
     Ok(answer)
 }
 
-/// What `ui.set` patches of the shortcuts and the sets.
-fn patched(patch: &Value) -> (bool, bool) {
-    (patch.get("shortcuts").is_some(), patch.get("shortcut_sets").is_some())
+/// What `ui.set` changes of the shortcuts and the sets, by `patch`, what it was called with.
+struct Patched<'a> {
+    shortcuts: bool,
+    /// Every set is replaced by the ones given.
+    sets: bool,
+    /// Only the set in use is named: it is picked, and every set stays.
+    pick: Option<&'a str>,
+}
+
+fn patched(patch: &Value) -> Patched<'_> {
+    let sets = patch.get("shortcut_sets");
+    let replaced = sets.is_some_and(|s| s.get("sets").is_some());
+    let named = sets.filter(|_| !replaced).and_then(|s| s.get("active")?.as_str());
+    let pick = named.map(|name| if name.is_empty() { keymap::sets::DEFAULT_SET } else { name });
+    Patched { shortcuts: patch.get("shortcuts").is_some(), sets: replaced, pick }
 }
 
 /// Refuses the shortcuts and the sets of `state` that the commands for them refuse, and writes the others as those keep
 /// them. Without them in `patch`, what `ui.set` was called with, they are the ones there already.
 pub(crate) fn check_state(app: &SoundApp, state: &mut UiState, patch: &Value) -> Result<(), String> {
-    let (shortcuts, sets) = patched(patch);
+    let patched = patched(patch);
     let mac = keymap::on_mac(app);
-    if shortcuts {
+    if patched.shortcuts {
         state.shortcuts.check(mac)?;
     }
-    if sets { state.shortcut_sets.check(mac) } else { Ok(()) }
+    if patched.sets {
+        return state.shortcut_sets.check(mac);
+    }
+    state.shortcut_sets.clone_from(&app.ui.shortcut_sets);
+    let Some(name) = patched.pick else { return Ok(()) };
+    state.shortcut_sets.pick(name, &mut state.shortcuts.clone(), mac)?;
+    let before = app.ui.shortcut_edit.clone();
+    before.map_or(Ok(()), |mut before| before.sets.pick(name, &mut before.shortcuts, mac).map_err(|e| answer_first(&e)))
+}
+
+fn answer_first(why: &str) -> String {
+    format!("the changes in the open Keyboard Shortcuts dialog come first: press OK or Cancel there ({why})")
 }
 
 /// Puts `state`, which `ui.set` read back from its saved form, in place of the UI state. What Cancel goes back to is not
@@ -94,15 +116,21 @@ pub(crate) fn put_state(app: &mut SoundApp, mut state: UiState, patch: &Value) {
     state.shortcut_sets.clone_from(&app.ui.shortcut_sets);
     app.ui = state;
     app.ui.shortcut_edit = before;
-    let (shortcuts, sets) = patched(patch);
-    if shortcuts || sets {
+    let (patched, mac) = (patched(patch), keymap::on_mac(app));
+    if patched.shortcuts || patched.sets || patched.pick.is_some() {
         // They were checked before, so nothing is refused here.
         let _ = change(app, |now, kept| {
-            if shortcuts {
-                now.clone_from(&new.shortcuts);
-            }
-            if sets {
+            let was = kept.active_name().to_owned();
+            if patched.sets {
                 kept.clone_from(&new.sets);
+            }
+            if let Some(name) = patched.pick {
+                kept.pick(name, now, mac)?;
+            } else if kept.active_name() != was {
+                *now = kept.get(kept.active_name()).unwrap_or_default();
+            }
+            if patched.shortcuts {
+                now.clone_from(&new.shortcuts);
             }
             Ok(())
         });
@@ -184,9 +212,16 @@ pub(crate) fn finish(app: &mut SoundApp) {
 
 /// Takes over the shortcuts and the sets as the dialog has them.
 fn follow(ui: &mut UiState, keymap: &Keymap, profiles: Option<&Profiles>) {
+    let mac = keymap.platform().is_mac();
+    let sets = &mut ui.shortcut_sets;
+    let was = (sets.active_name().to_owned(), sets.is_modified(&ui.shortcuts, mac));
     ui.shortcuts.follow(keymap);
-    if let Some(profiles) = profiles {
-        ui.shortcut_sets.follow(profiles, &ui.shortcuts, keymap.platform().is_mac());
+    let Some(profiles) = profiles else { return };
+    sets.follow(profiles, &ui.shortcuts, mac);
+    // Two sets can look the same here and differ in keys only another system has. The shortcuts of the one that was picked,
+    // or gone back to, are in force with those too.
+    if !sets.is_modified(&ui.shortcuts, mac) && (was.1 || was.0 != sets.active_name()) {
+        ui.shortcuts = sets.get(sets.active_name()).unwrap_or_default();
     }
 }
 

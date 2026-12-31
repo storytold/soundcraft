@@ -132,6 +132,15 @@ impl Sets {
         Ok(answer)
     }
 
+    /// Puts the shortcuts of the set `name` in force, in the place of `now`.
+    pub(crate) fn pick(&mut self, name: &str, now: &mut Rebinds, mac: bool) -> Result<(), String> {
+        let mut set = self.get(name).ok_or_else(|| no_set(name))?;
+        set.check(mac).map_err(|e| format!("the set `{name}` cannot be used: {e}"))?;
+        self.edit(now, mac, |profiles, builtins| profiles.select(name, builtins))?;
+        *now = set;
+        Ok(())
+    }
+
     /// Keeps `now`, the shortcuts in force, as the set `name`, which is then in use.
     fn store(&mut self, name: &str, now: &Rebinds, mac: bool) -> Result<(), String> {
         let name = self.edit(now, mac, |profiles, builtins| profiles.save_as(name, now.overrides(mac), builtins))?;
@@ -283,13 +292,7 @@ fn change<T>(app: &mut SoundApp, change: impl Fn(&mut Rebinds, &mut Sets) -> Res
 }
 
 fn use_set(app: &mut SoundApp, name: &str, mac: bool) -> Result<(), String> {
-    change(app, |now, sets| {
-        let mut set = sets.get(name).ok_or_else(|| no_set(name))?;
-        set.check(mac).map_err(|e| format!("the set `{name}` cannot be used: {e}"))?;
-        sets.edit(now, mac, |profiles, builtins| profiles.select(name, builtins))?;
-        *now = set;
-        Ok(())
-    })
+    change(app, |now, sets| sets.pick(name, now, mac))
 }
 
 /// Deletes a set. When it was the one in use, SoundCraft's own shortcuts are in force after that, as in the dialog.

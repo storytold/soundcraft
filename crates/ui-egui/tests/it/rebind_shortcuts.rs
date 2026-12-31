@@ -11,7 +11,7 @@ use soundcraft_engine::file_access::AutomationRoots;
 use soundcraft_ui_egui::control::AgentScope;
 use soundcraft_ui_egui::{ControlRequest, Services, SoundApp, keymap, windows};
 
-fn harness(app: SoundApp) -> Harness<'static, SoundApp> {
+pub(crate) fn harness(app: SoundApp) -> Harness<'static, SoundApp> {
     let mut h =
         Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(vec2(1600.0, 1000.0)).build_ui_state(
             |ui, app: &mut SoundApp| {

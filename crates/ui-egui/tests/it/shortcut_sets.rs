@@ -1,7 +1,7 @@
 //! Named sets of shortcuts (#72): kept, picked and shared as files, in the Keyboard Shortcuts dialog and by
 //! `ui.shortcut_set`. A set follows the rules of a changed shortcut (`rebind_shortcuts`).
 
-use crate::rebind_shortcuts::{CMD_ALT, agent_sends, click, demo, dialog, edit, press};
+use crate::rebind_shortcuts::{CMD_ALT, agent_sends, click, demo, dialog, edit, harness, press};
 use egui::accesskit::Role;
 use egui::{Event, Key, Modifiers};
 use egui_kittest::Harness;
@@ -169,6 +169,88 @@ fn the_sets_are_part_of_the_saved_ui_state() {
     let later = json!({"active": "Film", "sets": {"Film": {"a.later_command": ["K"], "session.save": ["F9"]}}});
     fresh.run("ui.set", json!({"shortcut_sets": later})).unwrap();
     assert_eq!(serde_json::to_value(&fresh.ui.shortcut_sets).unwrap(), later, "a command this build does not know is kept");
+}
+
+/// Naming the set in use picks it, as `ui.shortcut_set` does: every set stays, and its shortcuts are in force.
+#[test]
+fn ui_set_picks_a_set_and_keeps_every_other() {
+    let film = keymap::Sets { active: "Film".into(), ..with_film().ui.shortcut_sets };
+    for own in ["SoundCraft", ""] {
+        let mut app = with_film();
+        set(&mut app, json!({"set": "Film"}));
+        app.run("ui.set", json!({"shortcut_sets": {"active": own}})).unwrap();
+        assert_eq!(set(&mut app, json!({})), json!({"set": "SoundCraft", "modified": false, "sets": ["SoundCraft", "Film"]}), "{own:?}");
+        assert_eq!(app.ui.shortcuts, keymap::Rebinds::default(), "{own:?}");
+
+        app.run("ui.set", json!({"shortcut_sets": {"active": "Film"}})).unwrap();
+        assert_eq!((shortcut(&app, "session.save").as_deref(), &app.ui.shortcut_sets), (Some("F9"), &film));
+        app.run("ui.set", json!({"shortcut_sets": {}})).unwrap();
+        assert!(app.run("ui.set", json!({"shortcut_sets": {"active": "None"}, "narrow_mix": true})).is_err());
+        assert_eq!((shortcut(&app, "session.save").as_deref(), &app.ui.shortcut_sets), (Some("F9"), &film));
+        assert!(!app.ui.narrow_mix);
+    }
+}
+
+/// `sets` takes the place of them all. The set in use after that is in force, unless the call gives the shortcuts too.
+#[test]
+fn ui_set_replaces_the_sets_and_puts_the_one_in_use_in_force() {
+    let mut app = with_film();
+    let music = json!({"active": "Music", "sets": {"Music": {"session.save": ["F7"]}}});
+    app.run("ui.set", json!({"shortcut_sets": music})).unwrap();
+    assert_eq!(set(&mut app, json!({})), json!({"set": "Music", "modified": false, "sets": ["SoundCraft", "Music"]}));
+    assert_eq!(shortcut(&app, "session.save").as_deref(), Some("F7"));
+    app.run("ui.set", json!({"shortcut_sets": {"sets": {}}})).unwrap();
+    assert_eq!((&app.ui.shortcuts, &app.ui.shortcut_sets), (&keymap::Rebinds::default(), &keymap::Sets::default()));
+
+    // As the whole UI state is given back.
+    app.run("ui.set", json!({"shortcut_sets": music, "shortcuts": {"session.save": ["F8"]}})).unwrap();
+    assert_eq!(set(&mut app, json!({}))["modified"], true);
+    assert_eq!(shortcut(&app, "session.save").as_deref(), Some("F8"));
+}
+
+/// A pick by `ui.set` stays after Cancel, and one that Cancel could not keep is refused with all that came with it.
+#[test]
+fn a_set_that_ui_set_picks_is_a_commands_change() {
+    let mut h = dialog(with_film(), "window.shortcuts");
+    h.state_mut().run("ui.set", json!({"shortcut_sets": {"active": "Film"}})).unwrap();
+    h.run_steps(3);
+    click(&mut h, "Rename…");
+    h.get_by_role_and_label(Role::TextInput, "Name:").click();
+    h.run_steps(2);
+    press(&mut h, Modifiers::COMMAND, Key::A);
+    h.event(Event::Text("Sound".into()));
+    h.run_steps(2);
+    click(&mut h, "Rename");
+    let refused = h.state_mut().run("ui.set", json!({"shortcut_sets": {"active": "Sound"}, "narrow_mix": true})).unwrap_err().to_string();
+    assert!(refused.contains("press OK or Cancel there") && !h.state().ui.narrow_mix, "{refused}");
+    click(&mut h, "Cancel");
+    assert_eq!(h.state().ui.shortcut_sets.active_name(), "Film");
+    assert_eq!(shortcut(h.state(), "session.save").as_deref(), Some("F9"));
+}
+
+/// Keys with a Mac's Control are none on Windows, so these sets look the same there. Whichever is picked in the dialog is
+/// in force with them, before the answer and after OK.
+#[test]
+fn a_set_picked_in_the_dialog_is_in_force_with_the_keys_of_another_system() {
+    let own = |key: &str| json!({"session.save": ["F9"], "session.save_as": [key]});
+    let sets = json!({"Alpha": own("Ctrl+F8"), "Beta": own("Ctrl+F7")});
+    let mut app = demo();
+    app.ui = serde_json::from_value(json!({"shortcuts": sets["Alpha"], "shortcut_sets": {"active": "Alpha", "sets": sets}})).unwrap();
+    let mut h = harness(app);
+    h.ctx.set_os(egui::os::OperatingSystem::Windows);
+    h.state_mut().ui.show_shortcuts = true;
+    h.run_steps(3);
+    let in_force = |h: &Harness<'_, SoundApp>| serde_json::to_value(&h.state().ui.shortcuts).unwrap();
+    for name in ["Beta", "Alpha", "Beta"] {
+        pick(&mut h, name);
+        assert_eq!((h.state().ui.shortcut_sets.active_name(), in_force(&h)), (name, sets[name].clone()));
+    }
+    pick(&mut h, "SoundCraft");
+    assert_eq!(h.state().ui.shortcuts, keymap::Rebinds::default());
+    pick(&mut h, "Beta");
+    click(&mut h, "OK");
+    assert_eq!((h.state().ui.shortcut_sets.active_name(), in_force(&h)), ("Beta", sets["Beta"].clone()));
+    assert_eq!(serde_json::to_value(&h.state().ui.shortcut_sets.sets).unwrap(), sets);
 }
 
 /// A change of a command this build does not know goes with its set: into force, out of it, and back.
