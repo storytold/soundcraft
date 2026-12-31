@@ -52,6 +52,8 @@ pub struct SongTrack {
     pub comment: String,
     /// The folder it is in: its place in [`Song::tracks`].
     pub folder: Option<usize>,
+    /// Whether it has a mixer channel. A folder without one only groups its tracks; with one it sums them.
+    pub mixes: bool,
     /// The channels of its mixer channel, when the file says.
     pub channels: Option<u32>,
     pub volume_db: f32,
@@ -378,6 +380,7 @@ impl<'a> Reader<'a> {
                     color: color(el),
                     comment: el.attr("comment").unwrap_or_default().to_owned(),
                     folder,
+                    mixes: channel.is_some(),
                     channels: channel.and_then(|c| c.attr_u32("audioChannels")),
                     volume_db: value("Volume").and_then(|v| level_db(v, v.attr("value"))).unwrap_or(0.0),
                     pan: value("Pan").and_then(pan).unwrap_or(0.0),

@@ -193,7 +193,7 @@ pub fn add_source(s: &mut Session, name: &str, mut buf: AudioBuffer, path: Optio
 }
 
 /// Register audio already at the session rate, with its peaks built, as a new source.
-pub(super) fn add_source_audio(s: &mut Session, name: &str, audio: Arc<SourceAudio>, path: Option<&str>, format: FileFormat) -> SourceId {
+pub(crate) fn add_source_audio(s: &mut Session, name: &str, audio: Arc<SourceAudio>, path: Option<&str>, format: FileFormat) -> SourceId {
     let id = SourceId(s.alloc());
     let stem = Path::new(name).file_stem().and_then(OsStr::to_str).unwrap_or(name).to_string();
     let stored = match path {
@@ -1034,7 +1034,7 @@ fn read_movie(path: &str, rate: u32, quality: SrcQuality, _: Option<&LargeImport
     Ok((soundcraft_video::Movie::open(bytes), audio))
 }
 
-fn decode_import_bytes(name: &str, bytes: &[u8], rate: u32, quality: SrcQuality) -> Result<(craft_audio::AudioInfo, Arc<SourceAudio>)> {
+pub(crate) fn decode_import_bytes(name: &str, bytes: &[u8], rate: u32, quality: SrcQuality) -> Result<(craft_audio::AudioInfo, Arc<SourceAudio>)> {
     let (info, audio) = decode_in_memory(name, bytes, rate, quality)?;
     super::in_memory::note(&audio, &info, rate);
     Ok((info, audio))

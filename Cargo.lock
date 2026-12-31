@@ -6910,6 +6910,7 @@ dependencies = [
  "craft-score",
  "craft-scraft-format",
  "craft-xml",
+ "craft-zip",
  "exacl",
  "icu_normalizer",
  "image",

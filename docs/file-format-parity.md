@@ -1,6 +1,6 @@
 # File-format parity
 
-> **Last reviewed:** 2026-11-14 · **Last updated:** 2026-12-24 · **Change:** minor (level envelopes of an AAF from Logic Pro become clip gain lines; previously minor: waveform overviews of long takes saved with the session) · **Target:** Avid Pro Tools Ultimate 2026.4.1
+> **Last reviewed:** 2026-11-14 · **Last updated:** 2026-12-31 · **Change:** minor (DAWproject import from the command line and MCP; previously minor: level envelopes of an AAF from Logic Pro become clip gain lines; previously minor: waveform overviews of long takes saved with the session) · **Target:** Avid Pro Tools Ultimate 2026.4.1
 
 Every format Pro Tools reads or writes, and ours. The Pro Tools list comes from the document types
 its bundle declares (`CFBundleDocumentTypes` in Info.plist: names only, nothing else read) and its
@@ -21,6 +21,7 @@ Legend: ✅ supported and tested · 🟡 partial · ❌ missing · — not appli
 | Session templates `.ptxt` | read/write | ❌ | ❌ | Not read or written. SoundCraft's own templates are `.scraft` files: Save As Template, and File > New (`session.new`) from a saved template (G-16) |
 | AAF (Advanced Authoring Format) | import/export | 🟡 | 🟡 | #40, #1952. External mono/stereo WAV (integer or floating-point PCM) edits retain full source handles and relink. Embedded packed PCM imports copy complete sources for the selected tracks, with clip gain, gain lines, transition fades (linear when the file names that curve, otherwise equal-power) and markers. SoundCraft links mono OP-Atom MXF recordings (#1946) by file package, searches the selected media folder and configured Media Folders, and keeps edits offline until it finds the recordings. Long matching-rate mono MXF recordings stream from disk. Import budgets their caches and waveform data and still verifies the entire file. Import uses one path per composition. If the composition uses embedded audio, tracks that reference external WAV or MXF are unavailable for import. Both paths support timecode mapping. Logic Pro exports import their tracks and edits (#2504): a stereo track arrives as its two mono tracks, and the level envelope Logic writes on each edit (its volume automation) becomes the clip's gain line (#2508), to within about 0.25 dB (1 dB for a very detailed one). Audio at another sample rate than the song is converted. Export writes tracks, clips, clip gain, fades, crossfades and markers with linked or embedded mono audio. Plugin processing remains open (G-03). |
 | OMF | import/export | 🟡 | ❌ | Legacy, still delivered by some editors. #1503: OMF 2.0 with embedded PCM (WAVE/AIFF, 16/24/32-bit) imports through the embedded AAF path (positions, source handles, static gain, transitions as fades), up to 1 GiB. Refused with a message: external media files, 8-bit audio, and embedded audio over 16 MiB per source (a limit of the shared reader, craft-libs#7189). Export remains open (G-03) |
+| DAWproject `.dawproject` | — | 🟡 | ❌ | #3673. Version 1.0 through `file.preview_dawproject` and `file.import_dawproject` (command line and MCP; no window yet): tracks, folders, audio clips with gain and fades, basic mix, tempo, meter and markers. Embedded audio, and audio beside the project, is copied into the session. MIDI, plugins, sends, automation and time stretching are named and left out. Not yet tried with another DAW's export |
 | Media Composer–compatible session | export | ❌ | ❌ | AAF variant |
 | ADM BWF (Dolby Atmos master) | import/export | ❌ | ❌ | G-12 |
 | SoundCraft session `.scraft` + `Audio Files/` | — | ✅ | ✅ | JSON (serde); mutated-file property test loads or fails cleanly; plugin state embedded. Fades save optional `curvature` (-1..1); missing values default to 0 and preserve legacy envelopes |
@@ -91,6 +92,7 @@ complete MIDI or XG playback parity.
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-12-31 | minor | DAWproject import of tracks, folders, audio clips, basic mix, tempo and markers (#3673); readiness estimate unchanged |
 | 2026-12-22 | minor | Waveform overviews of takes played from disk are saved in the session's folder and reused (#2229); readiness estimate unchanged |
 | 2026-12-17 | minor | OMF import of embedded PCM through the embedded AAF import (#1503); OMF with external media, sources over 16 MiB and OMF export remain; readiness estimate unchanged |
 | 2026-12-14 | minor | The level envelopes of an AAF exported by Logic Pro become clip gain lines (#2508); readiness estimate unchanged |

@@ -507,7 +507,10 @@ pub use import::{
 };
 #[cfg(test)]
 pub(crate) use import::{ImportLimit, WHOLE_READS};
-pub(crate) use import::{MAX_IMPORT_SAMPLES, Placed, at_rate, fits_whole, new_track_format, place_decoded, response_at_rate, stamp_at_rate};
+pub(crate) use import::{
+    MAX_IMPORT_SAMPLES, Placed, add_source_audio, at_rate, decode_import_bytes, fits_whole, new_track_format, place_decoded, response_at_rate,
+    stamp_at_rate,
+};
 #[cfg(any(unix, windows))]
 pub use import::{decode_into, decode_link};
 pub(crate) use in_memory::{InMemory, is_short, noted};

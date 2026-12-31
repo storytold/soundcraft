@@ -13,6 +13,7 @@ pub mod catalog_more;
 mod clip_effects;
 pub mod clip_group_file;
 pub mod cmd;
+pub mod dawproject;
 pub mod demo;
 mod dirty;
 mod disk_cache;

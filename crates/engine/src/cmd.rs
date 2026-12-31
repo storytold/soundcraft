@@ -7,6 +7,7 @@ use soundcraft_model::{ClipId, Session, TrackId};
 use soundcraft_time::{BarBeat, Range, Samples, TICKS_PER_QUARTER, to_samples};
 use std::sync::OnceLock;
 
+pub(crate) use track::unique_folder_bus_name;
 pub use track_paths::{PathRef, PathView, feeds_output, path_view, tracks_using_path};
 
 mod aaf;
@@ -18,6 +19,7 @@ pub(crate) mod clap;
 mod clip;
 mod clip_list;
 mod clip_more;
+mod dawproject;
 mod edit;
 mod edit_more;
 pub(crate) mod event;
@@ -209,6 +211,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         let mut v = Vec::new();
         v.extend(file::specs());
         v.extend(aaf::specs());
+        v.extend(dawproject::specs());
         v.extend(edit::specs());
         v.extend(edit_more::specs());
         v.extend(folder_block::specs());

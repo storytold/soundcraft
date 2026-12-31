@@ -1,0 +1,260 @@
+#![allow(clippy::unwrap_used, clippy::indexing_slicing)]
+//! The project files here are made by the tests, written from the format's schema; none was exported by another program.
+use super::*;
+use craft_audio::{AudioBuffer, BitDepth, EncodeFormat, EncodeOptions};
+use std::io::Write;
+
+/// A WAV of `seconds` that is `level` throughout.
+fn wav(rate: u32, channels: usize, seconds: f64, level: f32) -> Vec<u8> {
+    let frames = (f64::from(rate) * seconds) as usize;
+    let options = EncodeOptions::new(EncodeFormat::Wav).with_bit_depth(BitDepth::Float32);
+    craft_audio::encode(&AudioBuffer { sample_rate: rate, channels: vec![vec![level; frames]; channels] }, &options).unwrap()
+}
+
+struct Fixture {
+    dir: tempfile::TempDir,
+}
+
+impl Fixture {
+    /// `Song.dawproject` with this `project.xml` and these files.
+    fn new(xml: &str, files: &[(&str, &[u8])]) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let mut zip = zip::ZipWriter::new(File::create(dir.path().join("Song.dawproject")).unwrap());
+        let stored = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+        for (name, bytes) in [("project.xml", xml.as_bytes())].iter().chain(files) {
+            zip.start_file(*name, stored).unwrap();
+            zip.write_all(bytes).unwrap();
+        }
+        zip.finish().unwrap();
+        Self { dir }
+    }
+
+    fn params(&self) -> Value {
+        json!({"path": self.dir.path().join("Song.dawproject")})
+    }
+
+    fn import(&self, e: &mut Engine) -> Value {
+        e.execute("file.import_dawproject", &self.params()).unwrap()
+    }
+}
+
+fn xml(tracks: &str, lanes: &str, rest: &str) -> String {
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?><Project version="1.0"><Application name="Test" version="1"/>
+        <Transport><Tempo unit="bpm" value="120"/><TimeSignature numerator="3" denominator="4"/></Transport>
+        <Structure>{tracks}</Structure><Arrangement><Lanes timeUnit="beats">{lanes}</Lanes>{rest}</Arrangement></Project>"#
+    )
+}
+
+fn clip(time: f64, beats: f64, file: &str, more: &str) -> String {
+    format!(
+        r#"<Clip time="{time}" duration="{beats}" contentTimeUnit="seconds" {more}><Audio channels="1" duration="10" sampleRate="48000"><File path="{file}"/></Audio></Clip>"#
+    )
+}
+
+fn lane(track: &str, clips: &str) -> String {
+    format!(r#"<Lanes track="{track}"><Clips>{clips}</Clips></Lanes>"#)
+}
+
+fn empty() -> Engine {
+    Engine::new(Session::new("Untitled", SampleRate::HZ_48000))
+}
+
+fn existing() -> Engine {
+    let mut s = Session::new("Mine", SampleRate::HZ_48000);
+    s.add_track(TrackKind::Audio, ChannelFormat::Mono, Some("Vox"));
+    Engine::new(s)
+}
+
+fn warnings(report: &Value) -> Vec<String> {
+    report["warnings"].as_array().unwrap().iter().map(|w| w.as_str().unwrap().to_owned()).collect()
+}
+
+const TRACKS: &str = r##"<Track contentType="tracks" id="f" name="Band" color="#102030"><Channel role="submix"><Volume unit="linear" value="0.5"/></Channel>
+    <Track contentType="audio" id="v" name="Vox" color="#ff0000" comment="Take 3"><Channel audioChannels="1" solo="true"><Pan unit="normalized" value="0.25"/></Channel></Track>
+    <Track contentType="audio" id="g" name="Gtr"><Channel audioChannels="2"><Mute value="true"/><Pan unit="normalized" value="0.75"/></Channel></Track></Track>
+    <Track contentType="audio" id="m" name="Main"><Channel role="master"><Volume unit="linear" value="0.5"/></Channel></Track>"##;
+
+fn band() -> Fixture {
+    let lanes = lane("v", &clip(2.0, 4.0, "audio/v.wav", r#"name="Verse" playStart="1""#)) + &lane("g", &clip(0.0, 2.0, "audio/g.wav", ""));
+    let markers = r##"<Markers><Marker time="6" name="Chorus" color="#00ff00"/></Markers>"##;
+    Fixture::new(&xml(TRACKS, &lanes, markers), &[("audio/v.wav", &wav(44_100, 1, 10.0, 0.5)), ("audio/g.wav", &wav(44_100, 2, 10.0, 0.25))])
+}
+
+#[test]
+fn a_new_session_takes_the_whole_song_in_one_undo_step() {
+    let (f, mut e) = (band(), empty());
+    let before = e.session().to_json().unwrap();
+    let report = f.import(&mut e);
+    let s = e.session();
+    assert_eq!((s.name.as_str(), s.sample_rate.hz(), report["clips"].as_u64()), ("Song", 44_100, Some(2)));
+    assert_eq!(warnings(&report), Vec::<String>::new());
+    assert_eq!((s.tempo.tempos()[0].bpm, s.tempo.meters()[0].numerator), (120.0, 3));
+    let kinds: Vec<_> = s.tracks.iter().map(|t| (t.name.as_str(), t.kind)).collect();
+    assert_eq!(kinds, [("Band", TrackKind::Folder), ("Vox", TrackKind::Audio), ("Gtr", TrackKind::Audio), ("Main", TrackKind::Master)]);
+    let (band, vox, gtr, main) = (&s.tracks[0], &s.tracks[1], &s.tracks[2], &s.tracks[3]);
+    // The folder sums its tracks, at its own level.
+    assert!(matches!(band.mixer.input, Route::Bus(_)) && vox.mixer.output == band.mixer.input && gtr.mixer.output == band.mixer.input);
+    assert_eq!((vox.folder, gtr.folder, main.folder), (Some(band.id), Some(band.id), None));
+    assert!((band.mixer.volume_db + 6.02).abs() < 0.01 && (main.mixer.volume_db + 6.02).abs() < 0.01);
+    assert_eq!((vox.format, vox.mixer.pan.as_slice(), vox.mixer.solo, vox.mixer.mute), (ChannelFormat::Mono, &[-0.5][..], true, false));
+    assert_eq!((gtr.format, gtr.mixer.pan.as_slice(), gtr.mixer.mute), (ChannelFormat::Stereo, &[0.0, 1.0][..], true));
+    assert_eq!((vox.color, vox.comments.as_str(), band.color), ([255, 0, 0], "Take 3", [16, 32, 48]));
+    let c = &vox.clips()[0];
+    assert_eq!((c.name.as_str(), c.start, c.length, c.source_offset()), ("Verse", 44_100, 88_200, 44_100));
+    assert_eq!((s.markers[0].name.as_str(), s.markers[0].start, s.markers[0].color), ("Chorus", 132_300, Some([0, 255, 0])));
+    assert!(s.sources.iter().all(|x| x.unsaved && x.frames == 441_000));
+    e.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(e.session().to_json().unwrap(), before);
+}
+
+#[test]
+fn a_session_with_tracks_keeps_its_tempo_mix_and_names() {
+    let (f, mut e) = (band(), existing());
+    let tempo = e.session().tempo.clone();
+    let report = f.import(&mut e);
+    let s = e.session();
+    assert_eq!((s.name.as_str(), s.sample_rate.hz(), s.tempo == tempo), ("Mine", 48_000, true));
+    let names: Vec<_> = s.tracks.iter().map(|t| t.name.as_str()).collect();
+    assert_eq!(names, ["Vox", "Band", "Vox 1", "Gtr"]);
+    assert!(s.tracks.iter().all(|t| !t.mixer.solo));
+    // At the same place in time, from the same place in the file.
+    let c = &s.tracks[2].clips()[0];
+    assert_eq!((c.start, c.length, c.source_offset()), (48_000, 96_000, 48_000));
+    let told = warnings(&report).join("\n");
+    for what in ["main fader", "keeps its own tempo", "Solo is not taken over", "Converted to the session's sample rate: audio/v.wav from 44100 Hz"] {
+        assert!(told.contains(what), "{what} in {told}");
+    }
+}
+
+#[test]
+fn the_preview_lists_the_song_and_changes_nothing() {
+    let (f, mut e) = (band(), empty());
+    let before = e.session().to_json().unwrap();
+    let p = e.execute("file.preview_dawproject", &f.params()).unwrap();
+    assert_eq!((p["name"].as_str(), p["application"].as_str(), p["sample_rate"].as_u64()), (Some("Song"), Some("Test 1"), Some(44_100)));
+    assert_eq!((p["tempo"].as_f64(), p["markers"].as_u64(), p["files"].as_u64()), (Some(120.0), Some(1), Some(2)));
+    assert_eq!(p["tracks"][1], json!({"index": 1, "name": "Vox", "kind": "audio", "folder": 0, "clips": 1}));
+    assert_eq!(e.session().to_json().unwrap(), before);
+}
+
+#[test]
+fn chosen_tracks_come_without_the_folder_that_was_not_chosen() {
+    let (f, mut e) = (band(), empty());
+    let mut params = f.params();
+    (params["selected"], params["markers"]) = (json!([2]), json!(false));
+    e.execute("file.import_dawproject", &params).unwrap();
+    let s = e.session();
+    assert_eq!((s.tracks.len(), s.sources.len(), s.markers.len()), (1, 1, 0));
+    assert_eq!((s.tracks[0].name.as_str(), s.tracks[0].folder, &s.tracks[0].mixer.output), ("Gtr", None, &Route::Main));
+    for wrong in [json!([9]), json!([]), json!("all")] {
+        params["selected"] = wrong;
+        assert!(e.execute("file.import_dawproject", &params).is_err());
+    }
+}
+
+/// What it plays: two clips that cross fade, and one with a gain line.
+#[test]
+fn the_import_plays_at_the_levels_the_file_gives() {
+    let track = r#"<Track contentType="audio" id="v" name="Vox"><Channel audioChannels="1"/></Track>"#;
+    let gain = r#"<Points unit="linear"><Target expression="gain"/><RealPoint time="0" value="1"/><RealPoint time="1" value="0.5"/></Points>"#;
+    let last = format!(
+        r#"<Clip time="8" duration="4" contentTimeUnit="seconds"><Lanes>{gain}<Audio channels="1" duration="10" sampleRate="48000"><File path="a.wav"/></Audio></Lanes></Clip>"#
+    );
+    let clips = clip(0.0, 4.0, "a.wav", r#"fadeTimeUnit="beats" fadeOutTime="1""#)
+        + &clip(4.0, 2.0, "a.wav", r#"fadeTimeUnit="beats" fadeInTime="-1" playStart="1""#)
+        + &last;
+    let f = Fixture::new(&xml(track, &lane("v", &clips), ""), &[("a.wav", &wav(48_000, 1, 10.0, 0.5))]);
+    let mut e = empty();
+    f.import(&mut e);
+    let s = e.session();
+    let t = &s.tracks[0];
+    let places: Vec<_> = t.clips().iter().map(|c| (c.start, c.length, c.source_offset(), c.fade_in.len, c.fade_out.len)).collect();
+    assert_eq!(places, [(0, 96_000, 0, 0, 24_000), (72_000, 72_000, 24_000, 24_000, 0), (192_000, 96_000, 0, 0, 0)]);
+    let out = soundcraft_mix::render_clips(s, t.id, soundcraft_time::Range { start: 0, end: 300_000 });
+    let at = |i: usize| out[0][i];
+    assert!((at(1000) - 0.5).abs() < 1e-3 && (at(130_000) - 0.5).abs() < 1e-3, "{} {}", at(1000), at(130_000));
+    // Halfway the crossfade both play at equal power.
+    assert!((at(84_000) - 0.5 * 2f32.sqrt()).abs() < 0.01, "{}", at(84_000));
+    assert!(at(160_000) == 0.0 && at(295_000) == 0.0);
+    assert!((at(200_000) - 0.5).abs() < 1e-3 && (at(280_000) - 0.25).abs() < 1e-3, "{} {}", at(200_000), at(280_000));
+}
+
+#[test]
+fn missing_and_damaged_audio_is_named_and_the_rest_comes_in() {
+    let track = r#"<Track contentType="audio" id="v" name="Vox"/>"#;
+    let clips = clip(0.0, 2.0, "good.wav", "") + &clip(2.0, 2.0, "gone.wav", "") + &clip(4.0, 2.0, "bad.wav", "");
+    let f = Fixture::new(&xml(track, &lane("v", &clips), ""), &[("good.wav", &wav(48_000, 1, 10.0, 0.5)), ("bad.wav", b"RIFF and no more")]);
+    let mut e = empty();
+    let report = f.import(&mut e);
+    assert_eq!(e.session().tracks[0].clips().len(), 1);
+    let told = warnings(&report).join("\n");
+    assert!(told.contains("gone.wav (not in the project file)") && told.contains("bad.wav"), "{told}");
+}
+
+/// Audio that a project keeps beside it is found there, and only inside the folders an agent was given.
+#[test]
+fn audio_beside_the_project_is_read_within_the_allowed_folders() {
+    let external = |path: &str| {
+        let audio = format!(r#"<Audio channels="1" duration="10" sampleRate="48000"><File path="{path}" external="true"/></Audio>"#);
+        let clips = format!(r#"<Clip time="0" duration="2" contentTimeUnit="seconds">{audio}</Clip>"#);
+        Fixture::new(&xml(r#"<Track contentType="audio" id="v" name="Vox"/>"#, &lane("v", &clips), ""), &[])
+    };
+    let f = external("Audio/a.wav");
+    std::fs::create_dir(f.dir.path().join("Audio")).unwrap();
+    std::fs::write(f.dir.path().join("Audio/a.wav"), wav(48_000, 1, 10.0, 0.5)).unwrap();
+    let mut e = empty();
+    f.import(&mut e);
+    assert_eq!(e.session().tracks[0].clips().len(), 1);
+
+    let outside = tempfile::tempdir().unwrap();
+    let secret = outside.path().join("a.wav");
+    std::fs::write(&secret, wav(48_000, 1, 10.0, 0.5)).unwrap();
+    let f = external(&secret.to_string_lossy().replace('\\', "/"));
+    let roots = crate::file_access::AutomationRoots::new(&[f.dir.path()], &[]).unwrap();
+    let mut e = empty();
+    let report = crate::file_access::confine(roots.as_ref(), || f.import(&mut e));
+    assert!(e.session().sources.is_empty() && warnings(&report).join("\n").contains("a.wav ("), "{report}");
+}
+
+#[test]
+fn other_files_are_refused_and_change_nothing() {
+    let f = band();
+    let mut e = existing();
+    let before = e.session().to_json().unwrap();
+    let path = f.dir.path().join("Song.dawproject");
+    let whole = std::fs::read(&path).unwrap();
+    for bytes in [&b"not a zip"[..], &[], &whole[..whole.len() / 2]] {
+        std::fs::write(&path, bytes).unwrap();
+        assert!(e.execute("file.import_dawproject", &f.params()).is_err());
+        assert!(e.execute("file.preview_dawproject", &f.params()).is_err());
+    }
+    std::fs::write(&path, &whole).unwrap();
+    e.transport.playing = true;
+    assert!(e.execute("file.import_dawproject", &f.params()).is_err(), "not while playing");
+    e.transport.playing = false;
+    assert_eq!(e.session().to_json().unwrap(), before);
+}
+
+#[test]
+fn clips_that_overlap_without_a_fade_are_cut_at_the_next_one() {
+    let clips = clip(0.0, 4.0, "a.wav", "") + &clip(2.0, 4.0, "a.wav", "");
+    let f = Fixture::new(&xml(r#"<Track contentType="audio" id="v" name="Vox"/>"#, &lane("v", &clips), ""), &[("a.wav", &wav(48_000, 1, 10.0, 0.5))]);
+    let mut e = empty();
+    let report = f.import(&mut e);
+    let places: Vec<_> = e.session().tracks[0].clips().iter().map(|c| (c.start, c.length)).collect();
+    assert_eq!(places, [(0, 48_000), (48_000, 96_000)]);
+    assert!(warnings(&report)[0].starts_with("Clips that lie under the next one"), "{report}");
+}
+
+#[test]
+fn a_gain_line_starts_and_ends_with_its_clip() {
+    assert_eq!(gain_line(&[(-1.0, -10.0), (1.0, 0.0), (1.0, 6.0)], 10), [(0, -5.0), (10, 0.0), (11, 6.0)]);
+    let cut = |mut line: Vec<(i64, f32)>, length| {
+        cut_line(&mut line, length);
+        line
+    };
+    assert_eq!(cut(vec![(0, 0.0), (10, -10.0)], 5), [(0, 0.0), (5, -5.0)]);
+    assert_eq!(cut(vec![(0, 0.0), (5, -5.0), (10, -10.0)], 5), [(0, 0.0), (5, -5.0)]);
+    assert_eq!(cut(vec![(20, -3.0)], 5), [(0, -3.0)]);
+}

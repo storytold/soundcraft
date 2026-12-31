@@ -13,6 +13,7 @@ repository = "https://github.com/storytold/soundcraft"
 [workspace.dependencies]
 craft-score = { git = "https://github.com/storytold/craft-libs", rev = "2583574b78016f3be7f54336f52cf62546833370" }
 craft-xml = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "2583574b78016f3be7f54336f52cf62546833370" }
+craft-zip = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "2583574b78016f3be7f54336f52cf62546833370" }
 craft-mime = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "2583574b78016f3be7f54336f52cf62546833370" }
 craft-i18n = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "2583574b78016f3be7f54336f52cf62546833370" }
 # internal

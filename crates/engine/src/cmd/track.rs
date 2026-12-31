@@ -1523,7 +1523,7 @@ fn flag(
 
 /// A routing folder owns its summing bus; never reuse a user bus with the same name, which [`Session::add_bus`] compares
 /// without case.
-pub(super) fn unique_folder_bus_name(s: &Session, base: &str, own: Option<soundcraft_model::BusId>) -> String {
+pub(crate) fn unique_folder_bus_name(s: &Session, base: &str, own: Option<soundcraft_model::BusId>) -> String {
     let used = |name: &str| s.busses.iter().any(|bus| bus.name.eq_ignore_ascii_case(name) && Some(bus.id) != own);
     unused_bus_name(base, s.busses.len(), used)
 }

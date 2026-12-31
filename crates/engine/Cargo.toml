@@ -12,6 +12,7 @@ craft-aaf.workspace = true
 soundcraft-interchange.workspace = true
 craft-score.workspace = true
 craft-xml.workspace = true
+craft-zip.workspace = true
 soundcraft-time.workspace = true
 soundcraft-ltc.workspace = true
 craft-audio.workspace = true

@@ -1,0 +1,519 @@
+//! DAWproject import: opens the ZIP file, has `soundcraft-interchange` read its song, reads the audio the
+//! song uses and adds the tracks to the session as one undoable edit. What the file has that doesn't come
+//! along is named in the report.
+use crate::{Engine, EngineError, Result};
+use craft_zip::{SeekableArchive, SeekableLimits};
+use serde_json::{Value, json};
+use soundcraft_dsp::offline::SrcQuality;
+use soundcraft_interchange::dawproject::{Song, SongClip, SongFile, SongTrack, SongTrackKind, read};
+use soundcraft_model::{
+    ChannelFormat, Clip, ClipId, Fade, FadeShape, FileFormat, MAX_COMMENT_CHARS, MAX_NAME_CHARS, MarkerKind, Route, Session, Source, SourceId, Track,
+    TrackId, TrackKind, truncate_chars,
+};
+use soundcraft_time::{MAX_POSITION, SampleRate};
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    fs::File,
+    path::{Path, PathBuf},
+};
+
+/// The largest `project.xml` read.
+const MAX_SONG_BYTES: u64 = 256 << 20;
+/// The largest audio file read out of the project, or beside it.
+const MAX_AUDIO_BYTES: u64 = 2 << 30;
+/// Opening the file reads each audio file at most once, so this is the most one pass expands to.
+const LIMITS: SeekableLimits = SeekableLimits { max_entries: 100_000, max_metadata_bytes: 64 << 20, max_total_bytes: 8 << 30 };
+/// Clip gain and faders in dB, as the session holds them.
+const GAIN_DB: (f32, f32) = (-144.0, 36.0);
+const FADER_DB: (f32, f32) = (-144.0, 12.0);
+
+fn bad(message: impl Into<String>) -> EngineError {
+    EngineError::Io(message.into())
+}
+
+/// An opened project file and the song in it.
+struct Project {
+    archive: SeekableArchive<File>,
+    /// The folder it is in, for the audio files it keeps beside it.
+    folder: PathBuf,
+    name: String,
+    song: Song,
+}
+
+/// What reading a file's header tells.
+#[derive(Clone, Copy)]
+struct Found {
+    rate: u32,
+    channels: u16,
+    frames: u64,
+}
+
+impl Project {
+    fn open(path: &str) -> Result<Self> {
+        crate::file_access::check_read(path).map_err(EngineError::Io)?;
+        let path = Path::new(path);
+        if !path.is_file() {
+            return Err(bad(format!("{}: not a file", path.display())));
+        }
+        let file = File::open(path).map_err(|e| bad(format!("{}: {e}", path.display())))?;
+        let mut archive = SeekableArchive::open(file, LIMITS).map_err(|e| bad(format!("not a DAWproject file: {e}")))?;
+        let xml = archive
+            .read("project.xml", MAX_SONG_BYTES)
+            .map_err(|e| bad(format!("project.xml can't be read: {e}")))?
+            .ok_or_else(|| bad("not a DAWproject file: it has no project.xml"))?;
+        let song = read(&xml).map_err(|e| bad(e.to_string()))?;
+        let name = path.file_stem().map_or_else(|| "DAWproject".into(), |n| n.to_string_lossy().into_owned());
+        let folder = path.parent().map(Path::to_path_buf).unwrap_or_default();
+        Ok(Self { archive, folder, name, song })
+    }
+
+    /// The bytes of an audio file the song uses, or why it can't be read.
+    fn bytes(&mut self, file: &SongFile) -> std::result::Result<Vec<u8>, String> {
+        if !file.external {
+            return match self.archive.read(&file.path, MAX_AUDIO_BYTES) {
+                Ok(Some(bytes)) => Ok(bytes),
+                Ok(None) => Err("not in the project file".into()),
+                Err(e) => Err(e.to_string()),
+            };
+        }
+        // Beside the project, or at an absolute path. The file names it, so a network or device path is refused.
+        let path = self.folder.join(&file.path);
+        crate::file_access::refuse_network_and_device(Path::new(&file.path))?;
+        if !path.is_file() {
+            return Err("file not found".into());
+        }
+        crate::io::read_interchange_file(&path, MAX_AUDIO_BYTES).map_err(|e| e.to_string())
+    }
+
+    /// Looks at each audio file these tracks use, in the order of the song. Those that can't be read are named in `notes`.
+    fn look(&mut self, tracks: &[usize], notes: &mut Notes) -> HashMap<SongFile, Found> {
+        let mut seen = HashSet::new();
+        let mut found = HashMap::new();
+        for file in files(&self.song, tracks) {
+            if !seen.insert(file.clone()) {
+                continue;
+            }
+            let info = self.bytes(&file).and_then(|bytes| craft_audio::probe(&bytes, extension(&file).as_deref()).map_err(|e| e.to_string()));
+            match info {
+                Ok(i) if i.frames > 0 && i.channels > 0 && i.sample_rate > 0 => {
+                    found.insert(file, Found { rate: i.sample_rate, channels: i.channels, frames: i.frames });
+                }
+                Ok(_) => notes.add(MISSING, format!("{} (no audio)", file.path)),
+                Err(why) => notes.add(MISSING, format!("{} ({why})", file.path)),
+            }
+        }
+        found
+    }
+}
+
+const MISSING: &str = "Audio files that can't be read, with their clips";
+
+/// The files the clips of these tracks play, in order, each as often as it is used.
+fn files(song: &Song, tracks: &[usize]) -> Vec<SongFile> {
+    tracks.iter().filter_map(|i| song.tracks.get(*i)).flat_map(|t| t.clips.iter().map(|c| c.file.clone())).collect()
+}
+
+fn extension(file: &SongFile) -> Option<String> {
+    Path::new(&file.path).extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase)
+}
+
+/// What an import leaves out or changes: each kind once, with the names it goes for.
+#[derive(Default)]
+struct Notes(BTreeMap<&'static str, Vec<String>>);
+
+impl Notes {
+    fn add(&mut self, what: &'static str, name: impl Into<String>) {
+        let (names, name) = (self.0.entry(what).or_default(), name.into());
+        if !names.contains(&name) {
+            names.push(name);
+        }
+    }
+
+    fn lines(self) -> Vec<String> {
+        const SHOWN: usize = 20;
+        let line = |(what, names): (&str, Vec<String>)| {
+            let names: Vec<_> = names.into_iter().filter(|n| !n.is_empty()).collect();
+            let more = names.len().saturating_sub(SHOWN);
+            let shown = names.into_iter().take(SHOWN).collect::<Vec<_>>().join(", ");
+            match (shown.is_empty(), more) {
+                (true, _) => what.to_owned(),
+                (_, 0) => format!("{what}: {shown}"),
+                _ => format!("{what}: {shown} and {more} more"),
+            }
+        };
+        self.0.into_iter().map(line).collect()
+    }
+}
+
+/// The sample rate for a new session: the one most of the files have.
+fn song_rate(found: &HashMap<SongFile, Found>) -> Option<SampleRate> {
+    let mut counts = BTreeMap::new();
+    for f in found.values() {
+        *counts.entry(f.rate).or_insert(0usize) += 1;
+    }
+    counts.into_iter().filter_map(|(rate, n)| SampleRate::new(rate).ok().map(|r| (n, rate, r))).max_by_key(|(n, rate, _)| (*n, *rate)).map(|x| x.2)
+}
+
+/// `file.preview_dawproject`: what an import would bring in. Changes nothing.
+pub fn preview(engine: &Engine, path: &str) -> Result<Value> {
+    let mut project = Project::open(path)?;
+    let all: Vec<usize> = (0..project.song.tracks.len()).collect();
+    let mut notes = Notes::default();
+    let found = project.look(&all, &mut notes);
+    let song = &project.song;
+    let own = engine.session();
+    let rate = if crate::aaf::is_empty(own) { song_rate(&found).unwrap_or(own.sample_rate) } else { own.sample_rate };
+    let tracks: Vec<_> = song
+        .tracks
+        .iter()
+        .enumerate()
+        .map(|(index, t)| {
+            let kind = match t.kind {
+                SongTrackKind::Audio => "audio",
+                SongTrackKind::Folder => "folder",
+                SongTrackKind::Master => "master",
+            };
+            json!({"index": index, "name": t.name, "kind": kind, "folder": t.folder, "clips": t.clips.len()})
+        })
+        .collect();
+    let mut warnings = song.left_out.clone();
+    warnings.extend(notes.lines());
+    let tempos: Vec<_> = song.tempo.tempos().iter().map(|t| t.bpm).collect();
+    Ok(json!({"name": project.name, "application": song.application, "sample_rate": rate.hz(), "tempo": tempos.first(),
+        "tempo_changes": tempos.len().saturating_sub(1), "markers": song.markers.len(), "files": found.len(), "tracks": tracks, "warnings": warnings}))
+}
+
+/// The tracks to import: those listed in `selected`, or all of them.
+fn chosen(params: &Value, count: usize) -> Result<Vec<usize>> {
+    let Some(list) = params.get("selected") else { return Ok((0..count).collect()) };
+    let list = list.as_array().ok_or_else(|| bad("`selected` must be a list of track indices"))?;
+    let mut picked = Vec::new();
+    for v in list {
+        let i = v.as_u64().and_then(|n| usize::try_from(n).ok()).filter(|n| *n < count).ok_or_else(|| bad("invalid source track index"))?;
+        picked.push(i);
+    }
+    picked.sort_unstable();
+    picked.dedup();
+    if picked.is_empty() {
+        return Err(bad("select at least one source track"));
+    }
+    Ok(picked)
+}
+
+/// Reads the project and gives a copy of the session with its tracks, and a report. The session itself doesn't change,
+/// so an import that fails halfway leaves nothing behind.
+pub fn import_into(engine: &Engine, params: &Value) -> Result<(Session, Value)> {
+    let path = params.get("path").and_then(Value::as_str).ok_or_else(|| bad("`path` required"))?;
+    let with_markers = params.get("markers").map_or(Ok(true), |v| v.as_bool().ok_or_else(|| bad("`markers` must be true or false")))?;
+    let mut project = Project::open(path)?;
+    let picked = chosen(params, project.song.tracks.len())?;
+    let mut notes = Notes::default();
+    let found = project.look(&picked, &mut notes);
+    let mut target = engine.session().clone();
+    let new_session = crate::aaf::is_empty(&target);
+    if new_session {
+        target.sample_rate = song_rate(&found).unwrap_or(target.sample_rate);
+        target.tempo = project.song.tempo.clone();
+        if target.name == "Untitled" {
+            target.name.clone_from(&project.name);
+            truncate_chars(&mut target.name, MAX_NAME_CHARS);
+        }
+    } else if target.tempo != project.song.tempo {
+        notes.add("The session keeps its own tempo: the clips are at their places in time", "");
+    }
+    let sources = read_audio(&mut project, &picked, &found, &mut target, engine.src_quality(), &mut notes)?;
+    let mut add = Adding { song: &project.song, sources, session: target, new_session, ids: HashMap::new(), notes };
+    for index in &picked {
+        add.track(*index)?;
+    }
+    if with_markers {
+        add.markers();
+    }
+    let Adding { session, ids, sources, notes, .. } = add;
+    let tracks: Vec<TrackId> = picked.iter().filter_map(|i| ids.get(i).copied()).collect();
+    let clips = session.tracks.iter().filter(|t| tracks.contains(&t.id)).map(|t| t.clips().len()).sum::<usize>();
+    let mut warnings = project.song.left_out.clone();
+    warnings.extend(notes.lines());
+    let markers = if with_markers { project.song.markers.len() } else { 0 };
+    let report = json!({"tracks": tracks, "clips": clips, "sources": sources.len(), "markers": markers,
+        "sample_rate": session.sample_rate.hz(), "application": project.song.application, "warnings": warnings});
+    Ok((session, report))
+}
+
+/// Reads the found files into the session at its sample rate.
+fn read_audio(
+    project: &mut Project,
+    picked: &[usize],
+    found: &HashMap<SongFile, Found>,
+    target: &mut Session,
+    quality: SrcQuality,
+    notes: &mut Notes,
+) -> Result<HashMap<SongFile, SourceId>> {
+    let rate = target.sample_rate.hz();
+    let mut held = 0u64;
+    for f in found.values() {
+        let samples = (u128::from(f.frames) * u128::from(rate)).div_ceil(u128::from(f.rate)) * u128::from(f.channels);
+        held = held.saturating_add(u64::try_from(samples).unwrap_or(u64::MAX));
+    }
+    if held > crate::io::MAX_IMPORT_SAMPLES as u64 {
+        return Err(bad("the song's audio exceeds the import memory limit; select fewer tracks"));
+    }
+    let mut sources = HashMap::new();
+    for file in files(&project.song, picked) {
+        let Some(f) = found.get(&file).filter(|_| !sources.contains_key(&file)) else { continue };
+        let bytes = project.bytes(&file).map_err(|why| bad(format!("{}: {why}", file.path)))?;
+        let (info, audio) = crate::io::decode_import_bytes(&file.path, &bytes, rate, quality)?;
+        if (info.sample_rate, info.channels) != (f.rate, f.channels) {
+            return Err(bad(format!("{} changed while it was read", file.path)));
+        }
+        if f.rate != rate {
+            notes.add("Converted to the session's sample rate", format!("{} from {} Hz", file.path, f.rate));
+        }
+        let name = file.path.rsplit(['/', '\\']).next().unwrap_or(&file.path);
+        let id = crate::io::add_source_audio(target, name, audio, None, FileFormat::of(&info));
+        sources.insert(file, id);
+    }
+    Ok(sources)
+}
+
+struct Adding<'a> {
+    song: &'a Song,
+    sources: HashMap<SongFile, SourceId>,
+    session: Session,
+    /// The session was empty, so it takes the song's main fader and solos.
+    new_session: bool,
+    /// The tracks made so far, by their place in the song.
+    ids: HashMap<usize, TrackId>,
+    notes: Notes,
+}
+
+impl Adding<'_> {
+    fn track(&mut self, index: usize) -> Result<()> {
+        let Some(t) = self.song.tracks.get(index) else { return Ok(()) };
+        if t.kind == SongTrackKind::Master && !self.new_session {
+            self.notes.add("Left out: The main fader, as the session has its own", &*t.name);
+            return Ok(());
+        }
+        let kind = match t.kind {
+            SongTrackKind::Audio => TrackKind::Audio,
+            SongTrackKind::Master => TrackKind::Master,
+            SongTrackKind::Folder if t.mixes => TrackKind::Folder,
+            SongTrackKind::Folder => TrackKind::BasicFolder,
+        };
+        let format = self.format(t);
+        let mut name = t.name.clone();
+        truncate_chars(&mut name, MAX_NAME_CHARS - 8);
+        let clips = self.clips(t)?;
+        let (parent, output) = self.parent(t);
+        let s = &mut self.session;
+        let id = s.add_track(kind, format, Some(&name));
+        self.ids.insert(index, id);
+        let input = (kind == TrackKind::Folder).then(|| {
+            let bus = crate::cmd::unique_folder_bus_name(s, &format!("{name} Bus"), None);
+            Route::Bus(s.add_bus(&bus, format))
+        });
+        let solo = t.solo && self.new_session;
+        if t.solo && !solo {
+            self.notes.add("Solo is not taken over, as it would silence the session's own tracks", &*t.name);
+        }
+        let Some(track) = s.track_mut(id) else { return Ok(()) };
+        track.color = t.color.unwrap_or(track.color);
+        track.comments.clone_from(&t.comment);
+        truncate_chars(&mut track.comments, MAX_COMMENT_CHARS);
+        if kind != TrackKind::Master {
+            track.folder = parent;
+        }
+        if kind != TrackKind::BasicFolder {
+            mix(track, t, solo);
+        }
+        if kind != TrackKind::Master
+            && let Some(bus) = output
+        {
+            track.mixer.output = bus;
+        }
+        if let Some(input) = input {
+            track.mixer.input = input;
+        }
+        if let Some(playlist) = track.playlist_mut().filter(|_| kind == TrackKind::Audio) {
+            playlist.clips = clips;
+        }
+        Ok(())
+    }
+
+    /// As wide as the widest file it plays, or as its channel when it plays none. Folders and the main fader are stereo,
+    /// or as wide as the main output when a track in the song is wider.
+    fn format(&self, t: &SongTrack) -> ChannelFormat {
+        let of = |t: &SongTrack| {
+            let files = t.clips.iter().filter_map(|c| self.sources.get(&c.file)).filter_map(|id| source(&self.session, *id));
+            files.map(|s| s.channels).max()
+        };
+        if t.kind == SongTrackKind::Audio {
+            let told = || t.channels.and_then(|n| u16::try_from(n).ok()).filter(|n| (1..=64).contains(n));
+            return crate::io::new_track_format(of(t).map_or_else(|| told().map_or(2, usize::from), usize::from));
+        }
+        let wide = self.song.tracks.iter().filter_map(of).any(|n| usize::from(n) > 2);
+        if wide { self.session.main_format() } else { ChannelFormat::Stereo }
+    }
+
+    /// The nearest folder around `t` that is imported, and the bus of the nearest one that sums its tracks.
+    fn parent(&self, t: &SongTrack) -> (Option<TrackId>, Option<Route>) {
+        let (mut folder, mut parent, mut bus) = (t.folder, None, None);
+        // A folder comes before its tracks, so each step goes back in the list.
+        while let Some(i) = folder {
+            if let Some(track) = self.ids.get(&i).and_then(|id| self.session.track(*id)) {
+                parent = parent.or(Some(track.id));
+                if track.kind == TrackKind::Folder {
+                    bus = Some(track.mixer.input.clone());
+                    break;
+                }
+            }
+            folder = self.song.tracks.get(i).and_then(|t| t.folder).filter(|next| *next < i);
+        }
+        (parent, bus)
+    }
+
+    /// The track's clips whose files were read, from left to right.
+    fn clips(&mut self, t: &SongTrack) -> Result<Vec<Clip>> {
+        let mut clips: Vec<Clip> = Vec::with_capacity(t.clips.len());
+        for c in &t.clips {
+            let Some(id) = self.sources.get(&c.file).copied() else { continue };
+            let Some(frames) = source(&self.session, id).map(|s| s.frames) else { continue };
+            let rate = self.session.sample_rate.hz();
+            let clip_id = ClipId(self.session.alloc());
+            let Some(clip) = place(c, clip_id, id, frames, rate)? else {
+                self.notes.add("Left out: Clips that lie outside their file or are shorter than a sample", &*c.name);
+                continue;
+            };
+            if let Some(before) = clips.last_mut() {
+                let over = before.end() - clip.start;
+                // Two clips that overlap play together here, which is right only for a crossfade.
+                if over > 0 && clip.fade_in.len + 1 < over {
+                    self.notes.add("Clips that lie under the next one are cut where it starts", &*before.name);
+                    before.length -= over;
+                    before.fade_out.len = 0;
+                    before.fade_in.len = before.fade_in.len.min(before.length.max(0));
+                    let length = before.length;
+                    cut_line(&mut before.gain_env, length);
+                    if before.length <= 0 {
+                        clips.pop();
+                    }
+                }
+            }
+            clips.push(clip);
+        }
+        Ok(clips)
+    }
+
+    fn markers(&mut self) {
+        let rate = self.session.sample_rate.hz();
+        for (i, m) in self.song.markers.iter().enumerate() {
+            let at = samples(m.at, rate);
+            let mut name = if m.name.trim().is_empty() { format!("Marker {}", i + 1) } else { m.name.clone() };
+            truncate_chars(&mut name, MAX_NAME_CHARS);
+            let id = self.session.add_marker(&name, MarkerKind::Marker, at, at);
+            if let Some(marker) = self.session.markers.iter_mut().find(|m| m.id == id) {
+                marker.color = m.color;
+            }
+        }
+    }
+}
+
+fn source(s: &Session, id: SourceId) -> Option<&Source> {
+    s.sources.iter().find(|x| x.id == id)
+}
+
+/// Seconds as samples, within the session's range.
+fn samples(seconds: f64, rate: u32) -> i64 {
+    // (in range before the cast, and never NaN: the reader refuses those)
+    (seconds * f64::from(rate)).round().clamp(0.0, MAX_POSITION as f64) as i64
+}
+
+/// The clip on a file of `frames`, or nothing when no sample of it is left.
+fn place(c: &SongClip, id: ClipId, source: SourceId, frames: u64, rate: u32) -> Result<Option<Clip>> {
+    let (start, end) = (samples(c.start, rate), samples(c.start + c.length, rate));
+    if c.start + c.length > MAX_POSITION as f64 / f64::from(rate) {
+        return Err(bad(format!("{} ends past the session's time limit", c.name)));
+    }
+    let offset = samples(c.offset, rate);
+    let length = (end - start).min(i64::try_from(frames).unwrap_or(i64::MAX) - offset);
+    if length <= 0 {
+        return Ok(None);
+    }
+    let mut name = c.name.clone();
+    truncate_chars(&mut name, MAX_NAME_CHARS);
+    let mut clip = Clip::audio(id, name, source, offset, start, length);
+    // The file doesn't say how a fade curves.
+    let fade = |len: i64| Fade { len, shape: FadeShape::EqualPower, curvature: 0.0 };
+    clip.fade_in = fade(samples(c.fade_in, rate).min(length));
+    clip.fade_out = fade(samples(c.fade_out, rate).min(length - clip.fade_in.len));
+    clip.muted = c.muted;
+    clip.color = c.color;
+    match c.gain.as_slice() {
+        [] => {}
+        [(_, db)] => clip.gain_db = db.clamp(GAIN_DB.0, GAIN_DB.1),
+        line => {
+            clip.gain_env = gain_line(line, rate);
+            cut_line(&mut clip.gain_env, length);
+        }
+    }
+    Ok(Some(clip))
+}
+
+/// The points in samples, each after the one before it. Points before the clip meet its start.
+fn gain_line(line: &[(f64, f32)], rate: u32) -> Vec<(i64, f32)> {
+    let mut points: Vec<(f64, f32)> = Vec::with_capacity(line.len());
+    for (at, db) in line {
+        let (at, db) = (at * f64::from(rate), db.clamp(GAIN_DB.0, GAIN_DB.1));
+        match points.last().copied() {
+            // Where the line crosses the start of the clip.
+            Some((before, level)) if before < 0.0 && at > 0.0 => {
+                points.clear();
+                points.push((0.0, level + (db - level) * (-before / (at - before)) as f32));
+                points.push((at, db));
+            }
+            Some((before, _)) if before < 0.0 => points = vec![(at, db)],
+            _ => points.push((at, db)),
+        }
+    }
+    let mut out: Vec<(i64, f32)> = Vec::with_capacity(points.len());
+    for (at, db) in points {
+        let mut at = at.round().clamp(0.0, MAX_POSITION as f64) as i64;
+        if let Some((before, _)) = out.last() {
+            // A step: two points at one time, a sample apart here.
+            at = at.max(before + 1);
+        }
+        out.push((at, db));
+    }
+    out
+}
+
+/// Ends a gain line at `length`, at the level it has there.
+fn cut_line(line: &mut Vec<(i64, f32)>, length: i64) {
+    let Some(i) = line.iter().position(|(at, _)| *at > length) else { return };
+    let after = line.get(i).copied();
+    let before = i.checked_sub(1).and_then(|i| line.get(i)).copied();
+    line.truncate(i);
+    match (before, after) {
+        (Some((from, a)), Some((to, b))) if from < length => line.push((length, a + (b - a) * ((length - from) as f64 / (to - from) as f64) as f32)),
+        (None, Some((_, level))) => line.push((0, level)),
+        _ => {}
+    }
+}
+
+fn mix(track: &mut Track, t: &SongTrack, solo: bool) {
+    let m = &mut track.mixer;
+    m.volume_db = t.volume_db.clamp(FADER_DB.0, FADER_DB.1);
+    m.mute = t.mute;
+    m.solo = solo;
+    let pan = t.pan.clamp(-1.0, 1.0);
+    match m.pan.as_mut_slice() {
+        [one] => *one = pan,
+        // Left and right each have their own: the far side moves toward the near one.
+        [left, right] => (*left, *right) = (-1.0 + 2.0 * pan.max(0.0), 1.0 + 2.0 * pan.min(0.0)),
+        _ => {}
+    }
+}
+
+#[cfg(test)]
+#[path = "dawproject_tests.rs"]
+mod tests;
