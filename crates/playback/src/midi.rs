@@ -3941,6 +3941,29 @@ mod tests {
         assert!(feed.next().is_none());
     }
 
+    /// A WinMM interface with two ports: a keyboard on the first (`Model 12`) plays a synth on the
+    /// second (`MIDIOUT2 (Model 12)`). What the keyboard sends again right after Thru sent it on is
+    /// played, not taken for an echo; what comes back on the second port's input still is one.
+    #[test]
+    fn the_ports_of_one_winmm_interface_are_told_apart_by_their_number() {
+        let feed = MidiFeed::default();
+        let keys = feed.ports().assign("Model 12");
+        let second = feed.ports().assign("MIDIIN2 (Model 12)");
+        feed.attach_thru(std::thread::current());
+        feed.set_clock(1_000_000);
+        for _ in 0..10 {
+            feed.receive(keys, &[0xB0, 64, 0]);
+            while let Some((_, e)) = feed.next_thru() {
+                feed.sent("MIDIOUT2 (Model 12)", &[e.status, e.data1, e.data2], SentBy::Thru);
+            }
+        }
+        assert_eq!(feed.thru_echoes(), 0, "the first port is not the second");
+        assert_eq!(std::iter::from_fn(|| feed.next()).count(), 10, "all ten are recorded");
+        feed.receive(second, &[0xB0, 64, 0]);
+        assert_eq!(feed.thru_echoes(), 1, "the second port's echo is still known");
+        assert!(feed.next().is_none());
+    }
+
     #[test]
     fn a_closed_connection_does_not_use_up_the_echo_the_new_one_brings() {
         let feed = MidiFeed::default();

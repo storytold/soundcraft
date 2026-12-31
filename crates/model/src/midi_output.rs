@@ -105,15 +105,17 @@ impl std::fmt::Display for MidiOutputError<'_> {
 /// port, a USB interface's DIN port). Also told apart as the lists do: ALSA's client prefix and
 /// address (`Client:Port 28:0`), WinMM's `MIDIIN2 (Model 12)` / `MIDIOUT2 (Model 12)` for a
 /// device's further ports, and the number a list adds to a repeated name (`Keys (2)`), which is
-/// not the same on both lists: two devices with one name count as one. ALSA's loopback ports
-/// keep their number (`Midi Through 0`, `Midi Through:Midi Through Port-0 14:0`): ports with
-/// different numbers are different ports. The plain `Midi Through` the lists show while there is
-/// only one is that one. Does not allocate.
+/// not the same on both lists: two devices with one name count as one. A WinMM device's ports
+/// keep their number: `MIDIIN2 (Model 12)` is `MIDIOUT2 (Model 12)`, and the plain `Model 12` is
+/// its first port, not `MIDIOUT2 (Model 12)`. ALSA's loopback ports keep their number too
+/// (`Midi Through 0`, `Midi Through:Midi Through Port-0 14:0`): ports with different numbers are
+/// different ports. The plain `Midi Through` the lists show while there is only one is that one.
+/// Does not allocate.
 pub fn same_midi_device(input: &str, output: &str) -> bool {
-    let (a, b) = (device_base(input), device_base(output));
+    let ((a, a_number), (b, b_number)) = (device_base(input), device_base(output));
     match (through_port(a), through_port(b)) {
         (Some(a), Some(b)) => a.is_none() || b.is_none() || a == b,
-        (None, None) => !a.is_empty() && a == b,
+        (None, None) => !a.is_empty() && a == b && a_number == b_number,
         _ => false,
     }
 }
@@ -129,8 +131,10 @@ fn through_port(base: &str) -> Option<Option<&str>> {
     (!n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())).then_some(Some(n))
 }
 
-/// The part of a port name that is the same for its input and its output.
-fn device_base(name: &str) -> &str {
+/// The part of a port name that is the same for its input and its output, and the number of a
+/// WinMM device's port: 1 for the plain name, `n` for `MIDIINn (…)` and `MIDIOUTn (…)`.
+fn device_base(name: &str) -> (&str, u32) {
+    let mut number = 1;
     let mut s = name.trim();
     // A number the port list added to a repeated name: "Keys (2)".
     if let Some((head, n)) = s.strip_suffix(')').and_then(|r| r.rsplit_once(" ("))
@@ -146,6 +150,7 @@ fn device_base(name: &str) -> &str {
             && let Some(inner) = inner.strip_suffix(')')
         {
             s = inner.trim();
+            number = n.parse().unwrap_or(1);
         }
     }
     // ALSA: "Client:Port name 28:0" without the address, then without a client name the port
@@ -164,7 +169,7 @@ fn device_base(name: &str) -> &str {
     {
         s = port.trim();
     }
-    s
+    (s, number)
 }
 
 #[cfg(test)]
@@ -225,9 +230,14 @@ mod tests {
         // The numbers the lists add to a repeated name need not match.
         assert!(same_midi_device("Keys (2)", "Keys"));
         assert!(same_midi_device("Keys", "Keys (3)"));
-        // WinMM's further ports of a device, and ALSA's client and address.
-        assert!(same_midi_device("Model 12", "MIDIOUT2 (Model 12)"));
-        assert!(same_midi_device("MIDIIN3 (Model 12)", "Model 12"));
+        // WinMM's further ports of a device keep their number: the plain name is the first port.
+        assert!(same_midi_device("MIDIIN2 (Model 12)", "MIDIOUT2 (Model 12)"));
+        assert!(same_midi_device("MIDIIN2 (Model 12) (2)", "MIDIOUT2 (Model 12)"));
+        assert!(!same_midi_device("Model 12", "MIDIOUT2 (Model 12)"));
+        assert!(!same_midi_device("MIDIIN3 (Model 12)", "Model 12"));
+        assert!(!same_midi_device("MIDIIN2 (Model 12)", "MIDIOUT3 (Model 12)"));
+        assert!(!same_midi_device("MIDIIN2 (Model 12)", "MIDIOUT2 (Model 24)"));
+        // ALSA's client and address.
         assert!(same_midi_device("UM-ONE MIDI 1", "UM-ONE:UM-ONE MIDI 1 20:0"));
         assert!(same_midi_device("Midi Through", "Midi Through:Midi Through Port-0 14:0"));
         // ALSA's loopback ports keep their numbers.

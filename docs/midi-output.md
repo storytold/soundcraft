@@ -199,8 +199,10 @@ you play it. This is MIDI Thru (Options › MIDI Thru, on by default), as in an 
 - Input from another device is never taken for an echo: a keyboard on the same channel as the
   synth it plays can repeat a key, a pad or a controller value as fast as it likes. SoundCraft
   tells devices apart by name: an input and an output with the same name (apart from a number
-  the list adds, such as `Keys (2)`) are one device. Numbered ALSA loopback ports (`Midi Through
-  0`, `Midi Through 1`) are different devices.
+  the list adds, such as `Keys (2)`) are one device. The ports of one Windows interface keep
+  their number: `Model 12` is its first port and `MIDIOUT2 (Model 12)` its second, so a keyboard
+  on the one and a synth on the other are two devices. Numbered ALSA loopback ports (`Midi
+  Through 0`, `Midi Through 1`) are different devices.
 - After MIDI Thru ends a note or lifts the pedal itself (Stop, All MIDI Notes Off, a change of
   channel or device), the key's own release sends nothing more, but the pedal's own release
   still goes through when you let go of it: a second pedal-up is harmless.
