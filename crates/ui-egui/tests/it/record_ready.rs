@@ -190,8 +190,9 @@ fn the_record_buttons_say_record_ready_to_assistive_technology_while_they_flash(
         (egui::os::OperatingSystem::Windows, "Record Ready (record at once: F12 or Ctrl+Space)"),
     ] {
         let mut h = armed_on(os);
+        // The toolbar's Record key and the Transport window's Record button have the same name.
         let selected = |h: &Harness<'_, SoundApp>| {
-            [tip, "transport.record_ready"].map(|label| h.get_by_label(label).accesskit_node().toggled() == Some(egui::accesskit::Toggled::True))
+            h.query_all_by_label(tip).map(|n| n.accesskit_node().toggled() == Some(egui::accesskit::Toggled::True)).collect::<Vec<_>>()
         };
         assert_eq!(selected(&h), [false, false], "{os:?}");
         click(&mut h, "transport.record_ready");

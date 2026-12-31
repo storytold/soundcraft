@@ -356,10 +356,11 @@ fn a_wait_cancelled_and_armed_again_in_one_frame_waits_for_a_new_event() {
 #[test]
 fn the_record_tooltip_says_the_keys_wait_too_with_wait_for_note_on() {
     let (mut h, _) = armed();
-    h.get_by_label("Record Ready (record at once: F12 or Ctrl+Space)");
+    // The toolbar's Record key and the Transport window's Record button.
+    assert_eq!(h.query_all_by_label("Record Ready (record at once: F12 or Ctrl+Space)").count(), 2);
     h.state_mut().run("options.wait_for_note", json!({"value": true})).unwrap();
     h.run_steps(2);
-    h.get_by_label("Record Ready (F12 or Ctrl+Space too, with Wait for Note on)");
+    assert_eq!(h.query_all_by_label("Record Ready (F12 or Ctrl+Space too, with Wait for Note on)").count(), 2);
     key(&mut h, Key::F12);
     assert_eq!(state(&mut h), (true, true, false), "F12 waits");
 }
