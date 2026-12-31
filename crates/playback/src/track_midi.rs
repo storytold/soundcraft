@@ -17,10 +17,13 @@
 //! leaves it. No Reset All Controllers, no channel-mode message and no default values:
 //! only real events are chased. Routing changes while playing are followed the same way:
 //! a track that leaves a channel ends its notes there (and the pedal, if it was the last track
-//! there), and a track that arrives is chased.
+//! there), and a track that arrives is chased and plays from the play position. A track that
+//! mute automation unmutes was there all along: it keeps the events since the last update (each
+//! one checked against the automation at its own position), and its controllers are chased at
+//! the start of that window.
 use crate::Session;
 use crate::sync_clock::{Presentation, SyncEncoder};
-use soundcraft_mix::{ClipEvent, chase_events, clip_events, midi_offset, midi_output_muted};
+use soundcraft_mix::{ClipEvent, chase_events, clip_events, midi_offset, midi_output_muted, midi_output_muted_fixed};
 use soundcraft_model::{MidiOutput, Track, TrackId};
 use std::time::{Duration, Instant};
 
@@ -121,6 +124,11 @@ pub(crate) struct TrackMidi {
     present: Vec<(TrackId, u8)>,
     /// Reused for the next update's [`TrackMidi::present`].
     arriving: Vec<(TrackId, u8)>,
+    /// The routed tracks and their channels that the session's state alone leaves unmuted
+    /// ([`midi_output_muted_fixed`]) as of the last update while playing, and a spare for the next:
+    /// a track that is in `present` only after its mute automation went off was here all along.
+    fixed: Vec<(TrackId, u8)>,
+    fixed_spare: Vec<(TrackId, u8)>,
     /// The tracks that arrived in this update and the play position they were chased at: their
     /// events start there, not at the cursor.
     arrived: Vec<(TrackId, i64)>,
@@ -144,6 +152,12 @@ fn routed<'a>(s: &'a Session, port: &'a str) -> impl Iterator<Item = (&'a Track,
 fn unmuted(s: &Session, port: &str, at: i64, into: &mut Vec<(TrackId, u8)>) {
     into.clear();
     into.extend(routed(s, port).filter(|(t, _)| !midi_output_muted(s, t, at)).map(|(t, channel)| (t.id, channel)));
+}
+
+/// The routed tracks of `port` that the session's state alone leaves unmuted
+/// ([`midi_output_muted_fixed`]), with their channels.
+fn unmuted_fixed<'a>(s: &'a Session, port: &'a str) -> impl Iterator<Item = (TrackId, u8)> + 'a {
+    routed(s, port).filter(|(t, _)| !midi_output_muted_fixed(s, t)).map(|(t, channel)| (t.id, channel))
 }
 
 /// What All MIDI Notes Off sends on every channel of a port after the held notes' Note-Offs:
@@ -173,6 +187,8 @@ impl TrackMidi {
             quieting: 0,
             present: Vec::new(),
             arriving: Vec::new(),
+            fixed: Vec::new(),
+            fixed_spare: Vec::new(),
             arrived: Vec::new(),
             leaving: Vec::new(),
             events: Vec::new(),
@@ -276,6 +292,8 @@ impl TrackMidi {
         unmuted(s, &self.port, start, &mut present);
         self.chase(s, &present, |_| true, start, send);
         self.present = present;
+        self.fixed.clear();
+        self.fixed.extend(unmuted_fixed(s, &self.port));
         self.cursor = Some(start);
     }
 
@@ -284,7 +302,12 @@ impl TrackMidi {
     /// over their Note-Offs (MIDI 1.0 p A-5) and no track there will lift it. A track that newly
     /// plays here (routed, unmuted or made active) gets its controllers and program at the play
     /// position, as a locate does, and plays from there ([`TrackMidi::arrived`]).
-    fn follow_routing(&mut self, s: &Session, at: i64, send: &mut dyn FnMut(&[u8])) {
+    ///
+    /// A track that is unmuted again by its mute automation is not new: it was routed all along,
+    /// and its notes between the update before (`from`) and now still play, each if it is
+    /// unmuted at its own position ([`TrackMidi::collect`]). Its controllers are chased at `from`,
+    /// so that the ones in the window follow.
+    fn follow_routing(&mut self, s: &Session, from: i64, at: i64, send: &mut dyn FnMut(&[u8])) {
         self.arrived.clear();
         let mut here = std::mem::take(&mut self.arriving);
         unmuted(s, &self.port, at, &mut here);
@@ -294,10 +317,21 @@ impl TrackMidi {
             }
         }
         let present = std::mem::take(&mut self.present);
-        self.arrived.extend(here.iter().filter(|routed| !present.contains(routed)).map(|&(id, _)| (id, at)));
+        let mut before = std::mem::take(&mut self.fixed_spare);
+        before.clear();
+        before.extend(unmuted_fixed(s, &self.port));
+        std::mem::swap(&mut before, &mut self.fixed);
+        let new = |routed: &(TrackId, u8)| !present.contains(routed);
+        let changed = |routed: &(TrackId, u8)| new(routed) && !before.contains(routed);
+        let automated = |routed: &(TrackId, u8)| new(routed) && before.contains(routed);
+        self.arrived.extend(here.iter().filter(|routed| changed(routed)).map(|&(id, _)| (id, at)));
         if !self.arrived.is_empty() {
-            self.chase(s, &here, |routed| !present.contains(routed), at, send);
+            self.chase(s, &here, changed, at, send);
         }
+        if here.iter().any(automated) {
+            self.chase(s, &here, automated, from.min(at), send);
+        }
+        self.fixed_spare = before;
         self.present = present;
         self.arriving = std::mem::replace(&mut self.present, here);
     }
@@ -374,7 +408,7 @@ impl TrackMidi {
             for h in gone.drain(..) {
                 self.release(h.channel, h.pitch, &mut out);
             }
-            self.follow_routing(s, at, &mut out);
+            self.follow_routing(s, from, at, &mut out);
         }
         self.leaving = gone;
         if from < to || !self.arrived.is_empty() {
@@ -498,6 +532,7 @@ impl SyncEncoder for TrackMidi {
         self.pedal = 0;
         self.used = 0;
         self.present.clear();
+        self.fixed.clear();
         self.cursor = None;
         self.pass = None;
         self.playing = false;

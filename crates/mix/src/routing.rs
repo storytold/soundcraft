@@ -577,16 +577,18 @@ fn muted_with_feeders(s: &Session, i: usize, t: &Track, any_solo: bool, folders:
 /// instrument track's Mute and solo act on its audio only, so its MIDI output keeps playing.
 /// An inactive track sends nothing.
 pub fn midi_output_muted(s: &Session, t: &Track, at: soundcraft_time::Samples) -> bool {
-    if t.inactive {
-        return true;
-    }
-    if t.kind != TrackKind::Midi {
-        return false;
-    }
-    t.mixer.mute
-        || solo_mutes(s, t)
-        || (t.mixer.automation_mode.reads()
+    midi_output_muted_fixed(s, t)
+        || (t.kind == TrackKind::Midi
+            && t.mixer.automation_mode.reads()
             && t.lane(&soundcraft_model::AutoParam::Mute).is_some_and(|lane| !lane.points.is_empty() && lane.value_at(at, 0.0) >= 0.5))
+}
+
+/// [`midi_output_muted`] without the mute automation: what the track's state alone silences (it
+/// is inactive; on a MIDI track, its Mute or another track's solo). It does not change with the
+/// play position, so a track that stops being muted this way came from a change of the session,
+/// while one that is unmuted by its automation was routed and playing all along.
+pub fn midi_output_muted_fixed(s: &Session, t: &Track) -> bool {
+    t.inactive || (t.kind == TrackKind::Midi && (t.mixer.mute || solo_mutes(s, t)))
 }
 
 #[cfg(test)]

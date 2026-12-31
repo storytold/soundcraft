@@ -3,6 +3,9 @@ use soundcraft_model::{ChannelFormat, Route, TrackId, TrackKind};
 
 type Wire = Vec<(String, Vec<u8>)>;
 
+/// When the events of these tests arrived.
+const STAMP: i64 = 1_000;
+
 fn session() -> Session {
     Session::new("t", soundcraft_time::SampleRate::HZ_48000)
 }
@@ -30,7 +33,7 @@ fn ev(port: u8, status: u8, data1: u8, data2: u8) -> LiveMidi {
 fn play(thru: &mut Thru, s: &Session, names: &MidiPorts, events: &[LiveMidi]) -> Wire {
     let mut wire = Wire::new();
     for e in events {
-        thru.route(s, names, 0, e, &mut |d, m| wire.push((d.to_owned(), m.to_vec())));
+        thru.route(s, names, 0, e, STAMP, &mut |d, m| wire.push((d.to_owned(), m.to_vec())));
     }
     wire
 }
@@ -201,7 +204,7 @@ fn a_lost_port_stop_and_a_reopened_port_end_what_thru_holds() {
     let mut thru = Thru::default();
     play(&mut thru, &s, &names, &[ev(0, 0x90, 60, 100), ev(1, 0x90, 62, 100), ev(1, 0xB0, 64, 100)]);
     let mut wire = Wire::new();
-    thru.release_ports(midi_port_bit(1), &mut |d, m| wire.push((d.to_owned(), m.to_vec())));
+    thru.release_ports(midi_port_bit(1), &|_| STAMP, &mut |d, m| wire.push((d.to_owned(), m.to_vec())));
     wire.sort();
     assert_eq!(wire, [w("Other", &[0x83, 62, 0]), w("Other", &[0xB3, 64, 0]), w("PC1X", &[0x82, 62, 0]), w("PC1X", &[0xB2, 64, 0])]);
     wire.clear();
@@ -225,7 +228,7 @@ fn a_reopened_port_quiets_every_channel_thru_played_on_since_it_was_opened_even_
     let mut thru = Thru::default();
     play(&mut thru, &s, &names, &[ev(0, 0x90, 60, 100), ev(0, 0xB0, 64, 127)]);
     let mut lost = Wire::new();
-    thru.release_ports(midi_port_bit(0), &mut |d, m| lost.push((d.to_owned(), m.to_vec())));
+    thru.release_ports(midi_port_bit(0), &|_| STAMP, &mut |d, m| lost.push((d.to_owned(), m.to_vec())));
     assert!(!thru.holds() && !lost.is_empty(), "released (the sends may have failed)");
     assert_eq!(thru.reopened("SYN"), 1 << 0);
     assert_eq!(thru.reopened("Other"), 1 << 5);
@@ -233,4 +236,57 @@ fn a_reopened_port_quiets_every_channel_thru_played_on_since_it_was_opened_even_
     // A controller alone leaves nothing sounding.
     play(&mut thru, &s, &names, &[ev(0, 0xB0, 1, 20)]);
     assert_eq!(thru.reopened("SYN"), 0);
+}
+
+#[test]
+fn channel_mode_messages_end_what_the_sending_input_holds_and_are_not_sent_on() {
+    let (mut s, names) = (session(), names());
+    track(&mut s, TrackKind::Midi, "PC1X", 0);
+    let mut thru = Thru::default();
+    let held = [ev(0, 0x90, 60, 100), ev(1, 0x93, 60, 90), ev(1, 0x93, 62, 90), ev(0, 0xB0, 64, 127), ev(1, 0xB3, 64, 127)];
+    play(&mut thru, &s, &names, &held);
+    // Keys: input 0 holds 60; input 1 holds 60 and 62. The pedal is down from both.
+    let wire = play(&mut thru, &s, &names, &[ev(0, 0xB0, 123, 0), ev(0, 0xB0, 120, 0)]);
+    assert!(wire.is_empty(), "input 1 still holds the key and the pedal: {wire:?}");
+    assert!(thru.holds());
+    let mut wire = play(&mut thru, &s, &names, &[ev(1, 0xB3, 123, 0)]);
+    wire.sort();
+    assert_eq!(wire, [w("PC1X", &[0x80, 60, 0]), w("PC1X", &[0x80, 62, 0]), w("PC1X", &[0xB0, 64, 0])]);
+    assert!(!thru.holds());
+    // The mode messages never reach the device, whoever sends them.
+    for controller in [120, 121, 122, 123, 124, 125, 126, 127] {
+        assert!(play(&mut thru, &s, &names, &[ev(0, 0xB0, controller, 0)]).is_empty(), "controller {controller}");
+    }
+}
+
+#[test]
+fn reset_all_controllers_lifts_the_senders_pedal_and_leaves_its_keys() {
+    let (mut s, names) = (session(), names());
+    track(&mut s, TrackKind::Midi, "PC1X", 0);
+    let mut thru = Thru::default();
+    play(&mut thru, &s, &names, &[ev(0, 0x90, 60, 100), ev(0, 0xB0, 64, 127), ev(1, 0xB0, 64, 127)]);
+    assert!(play(&mut thru, &s, &names, &[ev(0, 0xB0, 121, 0)]).is_empty(), "input 1 still holds the pedal");
+    assert_eq!(play(&mut thru, &s, &names, &[ev(1, 0xB0, 121, 0)]), [w("PC1X", &[0xB0, 64, 0])]);
+    assert!(thru.holds(), "the key is still held");
+}
+
+#[test]
+fn a_loss_lets_go_only_of_what_the_port_started_before_it() {
+    let (mut s, names) = (session(), names());
+    track(&mut s, TrackKind::Midi, "PC1X", 0);
+    let mut thru = Thru::default();
+    let mut wire = Wire::new();
+    let mut send = |d: &str, m: &[u8]| wire.push((d.to_owned(), m.to_vec()));
+    thru.route(&s, &names, 0, &ev(0, 0x90, 60, 100), 100, &mut send);
+    thru.route(&s, &names, 0, &ev(0, 0xB0, 64, 127), 150, &mut send);
+    // The port lost input at 200; a key struck at 300 got through the queue (it arrived after).
+    thru.route(&s, &names, 0, &ev(0, 0x90, 62, 100), 300, &mut send);
+    wire.clear();
+    thru.release_ports(midi_port_bit(0), &|_| 200, &mut |d, m| wire.push((d.to_owned(), m.to_vec())));
+    wire.sort();
+    assert_eq!(wire, [w("PC1X", &[0x80, 60, 0]), w("PC1X", &[0xB0, 64, 0])]);
+    assert!(thru.holds(), "the key struck after the loss is held still");
+    wire.clear();
+    thru.route(&s, &names, 0, &ev(0, 0x80, 62, 0), 400, &mut |d, m| wire.push((d.to_owned(), m.to_vec())));
+    assert_eq!(wire, [w("PC1X", &[0x80, 62, 0])], "and its release ends it");
 }

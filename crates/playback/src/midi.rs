@@ -81,6 +81,14 @@
 //!   MIDI output is that device and channel neither plays nor records it (it is its own
 //!   playback), while another track that takes that input records it as any input.
 //!
+//! The check does not depend on the audio thread's port table ([`MidiPorts`], room for
+//! [`MAX_MIDI_PORTS`] names for good): an input that got no slot is known by its own name
+//! ([`MidiFeed::input_device`]), so its echo is told as any other's. One that has no name at all
+//! is played and recorded as before but not thru'd. Each record of a send is kept for the
+//! window, up to `SENT_KEPT` of them; past that the oldest goes and what comes back from its
+//! device within the window without a record is treated as an echo of the clips (not thru'd).
+//! A send the port refuses is taken back ([`MidiFeed::unsent`]).
+//!
 //! On other systems (FreeBSD, the web) there is no MIDI input: the port list stays empty.
 
 use soundcraft_mix::{LiveMidi, MAX_MIDI_PORTS, MidiPorts, midi_port_bit};
@@ -110,9 +118,15 @@ const THRU: usize = 1024;
 /// under a millisecond, one through DIN and a USB interface a few.
 pub(crate) const ECHO_WINDOW_US: i64 = 20_000;
 /// Messages sent lately, kept for the echo check. Clip output can send a few hundred messages
-/// within the window (a dense passage on several channels); the oldest go first.
+/// within the window (a dense passage on several channels), so there is room for several times
+/// that. Past it, the oldest record goes and its device is marked as unaccounted for
+/// ([`Sent::saturated`]): what comes back from it is not sent on.
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-const SENT_KEPT: usize = 512;
+const SENT_KEPT: usize = 4096;
+/// Most input device names kept for the echo check ([`Sent::inputs`]). An input past it has no
+/// identity there, and what it sends is not played through to external gear.
+#[cfg(any(test, target_os = "linux", target_os = "macos", target_os = "windows"))]
+const INPUT_DEVICES: usize = 256;
 /// Events played outside a record pass while the transport ran, waiting for the UI thread's
 /// retrospective buffer.
 const RETRO: usize = 4096;
@@ -388,13 +402,29 @@ pub(crate) enum SentBy {
     Clips,
 }
 
+/// A message reserved in the echo check by [`MidiFeed::sent`]: handed back to
+/// [`MidiFeed::unsent`] when the port refused the message, so that the record of a message that
+/// never left cannot be taken for the echo of a real one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Reserved(u64);
+
 /// What was sent lately, for the echo check: each message with when ([`MidiFeed::now`]), its
-/// [`echo_key`], the output port (an index into `outputs`) and who sent it.
+/// [`echo_key`], the output port (an index into `outputs`), who sent it and its [`Reserved`] number.
 #[derive(Default)]
 struct Sent {
-    recent: std::collections::VecDeque<(i64, u32, u16, SentBy)>,
+    recent: std::collections::VecDeque<(i64, u32, u16, SentBy, u64)>,
     /// Output port labels seen, kept (a session routes to a few).
     outputs: Vec<String>,
+    /// Names of the input devices opened, kept apart from the audio thread's port table
+    /// ([`MidiPorts`]), which has room for [`MAX_MIDI_PORTS`] names for good: an input that did
+    /// not get a slot is still known here by its name ([`MidiFeed::input_device`]).
+    inputs: Vec<String>,
+    /// Per output (an index into `outputs`): when a record of a message sent to it was last dropped
+    /// to make room. A message that comes back from that device within the window and matches no
+    /// record may be the echo of the one dropped, and is not sent on.
+    saturated: Vec<(u16, i64)>,
+    /// The number the next [`Reserved`] gets.
+    next: u64,
 }
 
 /// A channel message as the echo check compares it: status and the data bytes its kind has.
@@ -698,16 +728,24 @@ impl MidiFeed {
     /// bytes are masked to 7 bits, and bytes past the message are ignored. Nothing downstream
     /// (the engine, instruments, the recorded take) sees anything else.
     pub fn receive(&self, port: u8, bytes: &[u8]) {
-        self.receive_from(None, port, bytes);
+        self.receive_from(None, port, None, bytes);
     }
 
     /// [`Self::receive`] for a connection that can be shut off: once `open` is false
     /// ([`Self::close_port`]) the message is discarded.
     pub fn receive_while_open(&self, open: &AtomicBool, port: u8, bytes: &[u8]) {
-        self.receive_from(Some(open), port, bytes);
+        self.receive_from(Some(open), port, None, bytes);
     }
 
-    fn receive_from(&self, open: Option<&AtomicBool>, port: u8, bytes: &[u8]) {
+    /// [`Self::receive_while_open`] for a device that may have no name in the port table
+    /// ([`MidiPorts::assign`] ran out of slots, `port` is `u8::MAX`): `device` is its name, which
+    /// the echo check uses in its place ([`Self::input_device`]).
+    #[cfg(any(test, target_os = "linux", target_os = "macos", target_os = "windows"))]
+    pub(crate) fn receive_while_open_as(&self, open: &AtomicBool, port: u8, device: &str, bytes: &[u8]) {
+        self.receive_from(Some(open), port, Some(device), bytes);
+    }
+
+    fn receive_from(&self, open: Option<&AtomicBool>, port: u8, device: Option<&str>, bytes: &[u8]) {
         let Some(&first) = bytes.first() else { return };
         let sysex_open = self.sysex_open.load(Ordering::Acquire) & midi_port_bit(port) != 0;
         // Outside a pass nothing is kept, but the readout still follows a message the port began.
@@ -742,7 +780,9 @@ impl MidiFeed {
             if self.input_shut(open, port) {
                 return;
             }
-            let echo = self.echo_of(port, bytes);
+            // The table's name for the port, or the connection's own when the table was full.
+            let identity = self.ports.name(port).or(device);
+            let echo = self.echo_of(identity, bytes);
             if echo == Some(SentBy::Thru) {
                 return;
             }
@@ -750,9 +790,12 @@ impl MidiFeed {
             let e = pack(&LiveMidi { offset: 0, port, status, data1: data(1), data2: data(2), echo: clip_echo });
             let now = self.now();
             self.enqueue(&mut owed, port, e, now, None);
-            // The clips' echo never goes through Thru, where it could loop.
+            // The clips' echo never goes through Thru, where it could loop. Nor does input of a
+            // port with no index and no name: what it gets sent on could come back as itself,
+            // with nothing to tell it from a keyboard. It is still played and recorded.
+            let unidentified = identity.is_none() && port == u8::MAX;
             let mut wake = false;
-            if !clip_echo && self.thru.attached.load(Ordering::Acquire) {
+            if !clip_echo && !unidentified && self.thru.attached.load(Ordering::Acquire) {
                 wake = self.thru.events.push(now, e);
                 if !wake {
                     self.thru.port_lost(port, now);
@@ -1065,18 +1108,54 @@ impl MidiFeed {
         self.thru.lost.swap(0, Ordering::AcqRel)
     }
 
+    /// When `port` last lost input, on the clock of the stamps [`Self::next_thru`] returns: what
+    /// the port started up to then is let go of, what it started after is not.
+    pub(crate) fn thru_lost_at(&self, port: u8) -> i64 {
+        self.thru.lost_at.get(lost_bit(port)).map_or(i64::MIN, |at| at.load(Ordering::Acquire))
+    }
+
+    /// A place in the queue for the worker: everything queued so far is before it, whatever is
+    /// queued after is not ([`Self::discard_thru_until`]).
+    pub(crate) fn thru_mark(&self) -> usize {
+        self.thru.events.write.load(Ordering::Acquire)
+    }
+
+    /// Worker: drop the events queued before `mark` ([`Self::thru_mark`]) that it has not taken
+    /// yet, as a Stop or All MIDI Notes Off that came after them lets go of what they would
+    /// start. Those queued after stay.
+    pub(crate) fn discard_thru_until(&self, mark: usize) {
+        let me = std::thread::current().id();
+        let worker = self.thru.waker.lock().unwrap_or_else(PoisonError::into_inner);
+        if !worker.as_ref().is_some_and(|t| t.id() == me) {
+            return;
+        }
+        let events = &self.thru.events;
+        // Counts wrap, so how far `read` is behind `mark` is read as a signed distance.
+        while mark.wrapping_sub(events.read.load(Ordering::Relaxed)).cast_signed() > 0 && events.pop().is_some() {}
+    }
+
     /// Worker: `bytes` is about to go out on the output port `output`, from `sender`. The same
     /// message arriving within [`ECHO_WINDOW_US`] on an input that is the same device
     /// ([`same_midi_device`]) is its echo, once. An input of another device is never taken for
     /// an echo, whatever it sends. Nothing is kept for an output that is no input's device.
-    pub(crate) fn sent(&self, output: &str, bytes: &[u8], sender: SentBy) {
-        let Some(key) = echo_key(bytes) else { return };
+    ///
+    /// The record is made before the message leaves, as its echo may be back before the send
+    /// returns. The number it returns goes to [`Self::unsent`] when the port refuses the message.
+    /// None when nothing was kept.
+    ///
+    /// Every send within the window keeps its record, up to [`SENT_KEPT`]. Past that the oldest
+    /// goes, and its device is marked: what comes back from it within the window and matches no
+    /// record is taken for the echo of that one ([`Self::echo_of`]), so a burst bigger than the
+    /// record cannot be sent on in a loop.
+    pub(crate) fn sent(&self, output: &str, bytes: &[u8], sender: SentBy) -> Option<Reserved> {
+        let key = echo_key(bytes)?;
         let ports = &self.ports;
-        if !(0..MAX_MIDI_PORTS).filter_map(|i| ports.name(u8::try_from(i).ok()?)).any(|input| same_midi_device(input, output)) {
-            return;
-        }
+        let named = (0..MAX_MIDI_PORTS).filter_map(|i| ports.name(u8::try_from(i).ok()?)).any(|input| same_midi_device(input, output));
         let now = self.now();
         let mut sent = self.thru.sent.lock().unwrap_or_else(PoisonError::into_inner);
+        if !named && !sent.inputs.iter().any(|input| same_midi_device(input, output)) {
+            return None;
+        }
         let out = match sent.outputs.iter().position(|o| o == output) {
             Some(i) => i,
             None => {
@@ -1085,27 +1164,77 @@ impl MidiFeed {
             }
         };
         let out = u16::try_from(out).unwrap_or(u16::MAX);
-        while sent.recent.front().is_some_and(|&(at, ..)| now.saturating_sub(at) > ECHO_WINDOW_US) || sent.recent.len() >= SENT_KEPT {
+        while sent.recent.front().is_some_and(|&(at, ..)| now.saturating_sub(at) > ECHO_WINDOW_US) {
             sent.recent.pop_front();
         }
-        sent.recent.push_back((now, key, out, sender));
+        if sent.recent.len() >= SENT_KEPT
+            && let Some((at, _, dropped, ..)) = sent.recent.pop_front()
+        {
+            match sent.saturated.iter_mut().find(|(o, _)| *o == dropped) {
+                Some((_, last)) => *last = (*last).max(at),
+                None => sent.saturated.push((dropped, at)),
+            }
+        }
+        let number = sent.next;
+        sent.next = number.wrapping_add(1);
+        sent.recent.push_back((now, key, out, sender, number));
+        Some(Reserved(number))
     }
 
-    /// Whether `bytes`, just arrived from `port`, is the echo of a message sent lately to an
-    /// output of the same device, and who sent that. An echo found is used up: a second copy is
-    /// not one.
-    fn echo_of(&self, port: u8, bytes: &[u8]) -> Option<SentBy> {
+    /// Worker: the message reserved as `reserved` ([`Self::sent`]) did not go out. Its record is
+    /// taken back, unless an input already used it up: then it was another message's echo, and
+    /// nothing is left of it to take back. A record of another message with the same bytes stays.
+    pub(crate) fn unsent(&self, reserved: Option<Reserved>) {
+        let Some(Reserved(number)) = reserved else { return };
+        let mut sent = self.thru.sent.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(i) = sent.recent.iter().position(|&(.., n)| n == number) {
+            sent.recent.remove(i);
+        }
+    }
+
+    /// The input device `name` is opened, whether or not the port table has a slot for it
+    /// ([`MidiPorts::assign`]): outputs of the same device are watched for its echo. False when
+    /// the room for such names is full: the device then has no identity here, and
+    /// [`Self::receive_while_open_as`] is not to name it.
+    #[cfg(any(test, target_os = "linux", target_os = "macos", target_os = "windows"))]
+    pub(crate) fn input_device(&self, name: &str) -> bool {
+        let mut sent = self.thru.sent.lock().unwrap_or_else(PoisonError::into_inner);
+        if sent.inputs.iter().any(|n| n == name) {
+            return true;
+        }
+        if sent.inputs.len() >= INPUT_DEVICES {
+            return false;
+        }
+        sent.inputs.push(name.to_owned());
+        true
+    }
+
+    /// Whether `bytes`, just arrived from the input `input` (its name), is the echo of a message
+    /// sent lately to an output of the same device, and who sent that. An echo found is used up:
+    /// a second copy is not one.
+    fn echo_of(&self, input: Option<&str>, bytes: &[u8]) -> Option<SentBy> {
         let key = echo_key(bytes)?;
-        let input = self.ports.name(port)?;
+        let input = input?;
         let now = self.now();
         let mut sent = self.thru.sent.lock().unwrap_or_else(PoisonError::into_inner);
-        let Sent { recent, outputs } = &mut *sent;
-        let i = recent.iter().position(|&(at, k, out, _)| {
+        let Sent { recent, outputs, saturated, .. } = &mut *sent;
+        let found = recent.iter().position(|&(at, k, out, ..)| {
             k == key
                 && (0..=ECHO_WINDOW_US).contains(&now.saturating_sub(at))
                 && outputs.get(usize::from(out)).is_some_and(|o| same_midi_device(input, o))
-        })?;
-        let (.., sender) = recent.remove(i)?;
+        });
+        let sender = match found {
+            Some(i) => recent.remove(i).map(|(.., sender, _)| sender)?,
+            // A record of this device was dropped lately: this may be what it was for. Not sent
+            // on, as that could loop; still played and recorded.
+            None if saturated.iter().any(|&(out, at)| {
+                (0..=ECHO_WINDOW_US).contains(&now.saturating_sub(at)) && outputs.get(usize::from(out)).is_some_and(|o| same_midi_device(input, o))
+            }) =>
+            {
+                SentBy::Clips
+            }
+            None => return None,
+        };
         self.thru.echoes.fetch_add(1, Ordering::Relaxed);
         Some(sender)
     }
@@ -2354,9 +2483,15 @@ mod backend {
         let feed = Arc::clone(feed);
         let gate: Gate = Arc::new(AtomicBool::new(true));
         let open = Arc::clone(&gate);
+        // A port the table has no slot for ([`MidiPorts::assign`]) still has its name for the
+        // echo check. When even that room is full it has none, and thru does not take its input.
+        let device = (index == u8::MAX && feed.input_device(name)).then(|| name.to_owned());
         let connection = sys::connect(port, move |bytes| {
             if !unheard {
-                feed.receive_while_open(&open, index, bytes);
+                match &device {
+                    Some(device) => feed.receive_while_open_as(&open, index, device, bytes),
+                    None => feed.receive_while_open(&open, index, bytes),
+                }
             }
         })?;
         Ok((gate, connection))
@@ -3989,5 +4124,125 @@ mod tests {
         f.take_recorded(&mut out);
         f.take_recorded(&mut out);
         assert_eq!(out, [RecordedMidi { at: 48_000, port: 2, status: 0x91, data1: 64, data2: 90, arrived: 1_234, echo: false }]);
+    }
+
+    /// A feed whose port table is full, so that the next name gets no slot.
+    fn full_table() -> MidiFeed {
+        let feed = MidiFeed::default();
+        for n in 0..MAX_MIDI_PORTS {
+            // Devices seen once and gone: their names stay in the table.
+            feed.ports().assign(&format!("Gone {n}"));
+        }
+        feed
+    }
+
+    #[test]
+    fn an_input_the_port_table_has_no_slot_for_is_still_known_for_its_echo() {
+        let feed = full_table();
+        assert_eq!(feed.ports().assign("Loop"), u8::MAX, "the 33rd name");
+        assert!(feed.input_device("Loop"));
+        feed.attach_thru(std::thread::current());
+        feed.set_clock(1_000_000);
+        let open = AtomicBool::new(true);
+        // The output that loops back to it is watched, and what comes back is an echo.
+        assert!(feed.sent("Loop", &[0xB0, 1, 20], SentBy::Thru).is_some());
+        feed.receive_while_open_as(&open, u8::MAX, "Loop", &[0xB0, 1, 20]);
+        assert_eq!(feed.thru_echoes(), 1);
+        assert!(feed.next().is_none() && feed.next_thru().is_none(), "not played, sent on or recorded");
+        // The same input's own message is played, recorded and thru'd.
+        feed.receive_while_open_as(&open, u8::MAX, "Loop", &[0xB0, 1, 21]);
+        assert!(feed.next().is_some() && feed.next_thru().is_some());
+        // With no name at all there is no telling an echo: it plays and records, but is not sent on.
+        feed.receive_while_open(&open, u8::MAX, &[0xB0, 1, 22]);
+        assert!(feed.next().is_some());
+        assert!(feed.next_thru().is_none());
+        // And an input whose name does not fit the room for names is treated alike.
+        for n in 0..INPUT_DEVICES {
+            feed.input_device(&format!("Seen {n}"));
+        }
+        assert!(!feed.input_device("One too many"));
+        assert!(feed.input_device("Loop"), "one that is known stays known");
+    }
+
+    #[test]
+    fn what_a_burst_sends_is_accounted_for_however_late_the_loopback_delivers_it() {
+        // More messages inside the window than the old record kept (512).
+        let feed = MidiFeed::default();
+        let bus = feed.ports().assign("IAC Driver Bus 1");
+        feed.attach_thru(std::thread::current());
+        feed.set_clock(1_000_000);
+        let message = |n: usize| [0x90 | (n % 16) as u8, (n % 128) as u8, 1 + (n / 128 % 100) as u8];
+        let n = SENT_KEPT - 100;
+        assert!(n > 512);
+        for i in 0..n {
+            feed.sent("IAC Driver Bus 1", &message(i), SentBy::Thru);
+        }
+        feed.set_clock(1_015_000);
+        for i in 0..n {
+            feed.receive(bus, &message(i));
+        }
+        assert_eq!(feed.thru_echoes(), n as u64, "every one of them is an echo");
+        assert!(feed.next().is_none() && feed.next_thru().is_none());
+        // A burst bigger than the record: what it cannot account for is not sent on either.
+        feed.set_clock(2_000_000);
+        let n = SENT_KEPT + 700;
+        for i in 0..n {
+            feed.sent("IAC Driver Bus 1", &message(i), SentBy::Thru);
+        }
+        feed.set_clock(2_015_000);
+        for i in 0..n {
+            feed.receive(bus, &message(i));
+        }
+        assert!(feed.next_thru().is_none(), "no message of the burst goes round again");
+        // Once the window has passed, the device's input is its own again.
+        feed.set_clock(2_100_000);
+        feed.receive(bus, &message(1));
+        assert!(feed.next_thru().is_some());
+    }
+
+    #[test]
+    fn a_send_the_port_refused_is_taken_back_only_while_its_record_is_unused() {
+        let feed = MidiFeed::default();
+        let bus = feed.ports().assign("IAC Driver Bus 1");
+        feed.attach_thru(std::thread::current());
+        feed.set_clock(1_000_000);
+        let m = [0xB0, 1, 20];
+        let first = feed.sent("IAC Driver Bus 1", &m, SentBy::Thru);
+        let second = feed.sent("IAC Driver Bus 1", &m, SentBy::Thru);
+        // The echo of the first is back before the refusal is known, and uses its record up.
+        feed.receive(bus, &m);
+        assert_eq!(feed.thru_echoes(), 1);
+        feed.unsent(first);
+        // The second send, the same bytes, keeps its record.
+        feed.receive(bus, &m);
+        assert_eq!(feed.thru_echoes(), 2);
+        feed.unsent(second);
+        // A refused send leaves nothing for a real input of the same bytes to be taken for.
+        let third = feed.sent("IAC Driver Bus 1", &m, SentBy::Thru);
+        feed.unsent(third);
+        feed.receive(bus, &m);
+        assert_eq!(feed.thru_echoes(), 2);
+        assert!(feed.next_thru().is_some());
+    }
+
+    #[test]
+    fn two_devices_whose_names_start_with_midi_through_are_not_each_others_echo() {
+        let feed = MidiFeed::default();
+        let (keys, synth) = (feed.ports().assign("Midi Through Keys"), feed.ports().assign("Midi Through Synth"));
+        feed.attach_thru(std::thread::current());
+        feed.set_clock(1_000_000);
+        // Thru plays a note to the synth; the keyboard plays the same bytes just after.
+        assert!(feed.sent("Midi Through Synth", &[0x92, 64, 90], SentBy::Thru).is_some());
+        feed.receive(keys, &[0x92, 64, 90]);
+        assert_eq!(feed.thru_echoes(), 0);
+        let (_, played) = feed.next().expect("the keyboard's note reaches the recording");
+        assert_eq!(played.port, keys);
+        assert!(feed.next_thru().is_some(), "and is played through");
+        // What the synth itself sends back is its echo.
+        feed.receive(synth, &[0x92, 64, 90]);
+        assert_eq!(feed.thru_echoes(), 1);
+        assert!(feed.next().is_none());
+        // Nothing is kept for an output no input is the device of.
+        assert!(feed.sent("Midi Through Other", &[0x92, 64, 90], SentBy::Thru).is_none());
     }
 }

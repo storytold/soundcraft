@@ -158,7 +158,14 @@ you play it. This is MIDI Thru (Options › MIDI Thru, on by default), as in an 
 - The track's clips keep playing while you play along (they are merged, as on an instrument track).
   When a clip and your keyboard sound the same key on the same port and channel, the device hears
   the Note-Off only when the later of the two ends, since a device ends notes by key. The
-  sustain pedal is shared the same way: it goes up only when the later of the two lifts it.
+  sustain pedal is shared the same way: it goes up only when the later of the two lifts it. A
+  key struck again while it still sounds (by the clips or by you, from one keyboard or two) is
+  let go of first, so the device gets a Note-Off for every Note-On and a synth that gives each
+  Note-On its own voice has none left sounding when the keys are up.
+- Channel mode messages from the keyboard (All Sound Off, All Notes Off, Reset All Controllers
+  and the others from controller 120 up) are not sent on, as they would silence what other
+  keyboards and the clips play on that channel. All Sound Off and All Notes Off end the notes
+  and the pedal that keyboard and channel hold, and Reset All Controllers lifts its pedal.
 - What you play is recorded as usual whether MIDI Thru is on or off. The MIDI Input Filter acts
   on the recording only.
 - **Window › MIDI Keyboard** (Shift+K) also plays through MIDI Thru. Record-enabled and
@@ -169,13 +176,18 @@ you play it. This is MIDI Thru (Options › MIDI Thru, on by default), as in an 
 - Notes you hold through thru are ended (Note-Off, then sustain pedal up) when the track is taken
   out of record or its monitor goes off, its output or input is changed, it is made inactive or
   deleted, a MIDI track is muted (or soloed out), MIDI Thru is switched off, the keyboard is
-  unplugged, the transport stops, the output port is unplugged or its name is bound to another
-  port, or with **Event › All MIDI Notes Off**. Letting go of the key afterwards sends nothing
+  unplugged, the transport stops, you press Stop (also when the transport is stopped already, or
+  is started again at once; what you played before it is let go of with it), the output port is
+  unplugged or its name is bound to another port, or with **Event › All MIDI Notes Off** (what
+  you played before it is not played after it). Letting go of the key afterwards sends nothing
   more. A port that is unplugged gets none of these: a device that missed the Note-Off can keep
   the note sounding until the port is back and SoundCraft quiets that channel (see above).
 - When the clips stop on a port while you hold a key or the sustain pedal there through thru
-  (their output offset is changed, say), their notes end one by one and no pedal up or All Notes
-  Off is sent on that channel, so what you hold keeps sounding.
+  (their output offset is changed, say), their notes end one by one and no All Notes Off is sent
+  on that channel, so what you hold keeps sounding. Their pedal up waits until you have let go
+  of the last key and the pedal there, and is sent then unless the pedal is up already or other
+  clips hold it. A clip's All Notes Off that comes late (the audio output is compensated, say)
+  does not silence a key you press in the meantime either.
 - A **mute** on an instrument track acts on its audio only, as for its clips: its MIDI output
   keeps playing what you play.
 - **MIDI loops**: when an output feeds back into an input of the same device (an IAC bus used
@@ -184,12 +196,20 @@ you play it. This is MIDI Thru (Options › MIDI Thru, on by default), as in an 
   dropped when it comes back, so it is neither played again nor recorded twice. What the clips
   sent is not sent on through MIDI Thru, and the track that played it does not play or record it
   again; another track that takes that input records it as usual, so you can still record one
-  track's output onto another through a loopback. `ui.inspect` counts these echoes
-  (`midi_output_status.thru.echoes_dropped`).
+  track's output onto another through a loopback. A release that ends a clip's key or pedal
+  counts as the clips' even when your own key or pedal release is the message that goes out,
+  so a track listening to the loopback gets it. `ui.inspect` counts these echoes
+  (`midi_output_status.thru.echoes_dropped`). Every message sent in the last 20 ms is kept, up
+  to a few thousand; when a burst is bigger than that, what comes back from the device without a
+  record is not sent on either. A message the port refuses leaves no record. An input that has
+  no place in the audio thread's table of 32 port names is known by its own name for this;
+  one whose name cannot be kept is played and recorded, but not played through.
 - Input from another device is never taken for an echo: a keyboard on the same channel as the
   synth it plays can repeat a key, a pad or a controller value as fast as it likes. SoundCraft
   tells devices apart by name: an input and an output with the same name (apart from a number
-  the list adds, such as `Keys (2)`) are one device.
+  the list adds, such as `Keys (2)`) are one device. The names ALSA gives its own loopback port
+  (`Midi Through`, `Midi Through 0`, `Midi Through Port-0`) are one device; a name that only
+  starts like them (`Midi Through Keys`) is not.
 - After MIDI Thru ends a note or lifts the pedal itself (Stop, All MIDI Notes Off, a change of
   channel or device), the key's own release sends nothing more, but the pedal's own release
   still goes through when you let go of it: a second pedal-up is harmless.
@@ -214,8 +234,9 @@ you play it. This is MIDI Thru (Options › MIDI Thru, on by default), as in an 
 - `ui.inspect` reports the ports (`midi_output_ports`), each track's output (`midi_outputs`) and
   the output worker's diagnostics (`midi_output_status`, `midi_output_error`);
   `midi_output_status.thru` has the messages sent through, the echoes dropped and the time from
-  a message's arrival to its hand-off to the port (`latency_p50_us`, `latency_p95_us`,
-  `latency_max_us`). The percentiles are estimated within the fixed buckets of
+  a message's arrival to the moment before its hand-off to the port (`latency_p50_us`,
+  `latency_p95_us`, `latency_max_us`; the port's own time to take it is not in it). The messages
+  sent count every one the port took, the releases thru makes on its own included. The percentiles are estimated within the fixed buckets of
   `latency_buckets` and never read above the maximum.
 
 ## Not there yet

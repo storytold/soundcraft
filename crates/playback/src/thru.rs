@@ -17,7 +17,10 @@
 //! elsewhere, its input changed, MIDI Thru switched off), when their input port lost events
 //! ([`Thru::release_ports`]), when their output port loses its last route and closes, or is
 //! closed as no longer listed or bound to another port now ([`Thru::release_dest`]), and on Stop and All MIDI Notes Off ([`Thru::release_all`]); a key
-//! released after that sends nothing more.
+//! released after that sends nothing more. A port that loses input lets go of what its input
+//! started before the loss only, with the key stamps ([`Thru::release_ports`]). Channel mode
+//! messages are not sent on: All Sound Off and All Notes Off let go of what the sending input
+//! port and channel hold, and Reset All Controllers lifts its pedal ([`Thru::route`]).
 //!
 //! This runs on the MIDI output worker, which owns the ports, not on the audio callback. Routing a
 //! message copies the names of its destination ports ([`destinations`]), and a Note-On or a pedal
@@ -36,6 +39,15 @@ struct Held {
     /// Output port label and channel it went to.
     dest: String,
     out: u8,
+    /// When its Note-On arrived ([`soundcraft_mix::LiveMidi`] stamps, the feed's clock): a loss of
+    /// its input port releases it only if the loss came after it.
+    stamp: i64,
+}
+
+impl Held {
+    fn is(&self, other: &Held) -> bool {
+        (self.port, self.channel, self.key, self.out) == (other.port, other.channel, other.key, other.out) && self.dest == other.dest
+    }
 }
 
 /// A sustain pedal Thru put down on a destination, and who put it there.
@@ -45,6 +57,14 @@ struct Pedal {
     channel: u8,
     dest: String,
     out: u8,
+    /// When its pedal down arrived, as [`Held::stamp`].
+    stamp: i64,
+}
+
+impl Pedal {
+    fn is(&self, other: &Pedal) -> bool {
+        (self.port, self.channel, self.out) == (other.port, other.channel, other.out) && self.dest == other.dest
+    }
 }
 
 #[derive(Default)]
@@ -87,14 +107,29 @@ fn reaches(s: &Session, names: &MidiPorts, at: i64, port: u8, channel: u8, dest:
 }
 
 impl Thru {
-    /// Send `e`, arrived from an input, to its destinations: `send(port label, bytes)`. `at` is
-    /// the play position (for mute automation).
-    pub(crate) fn route(&mut self, s: &Session, names: &MidiPorts, at: i64, e: &LiveMidi, send: &mut dyn FnMut(&str, &[u8])) {
+    /// Send `e`, arrived from an input at `stamp` (the feed's clock), to its destinations:
+    /// `send(port label, bytes)`. `at` is the play position (for mute automation).
+    ///
+    /// Channel mode messages (controllers 120 to 127) are the input's own and are not sent on:
+    /// they reach every note on the destination channel, those of other inputs and of the clips
+    /// too. All Sound Off and All Notes Off end what the sending input port and channel hold, key
+    /// by key as their releases would, and lift the pedal they hold; Reset All Controllers
+    /// lifts that pedal. What another input holds there stays.
+    pub(crate) fn route(&mut self, s: &Session, names: &MidiPorts, at: i64, e: &LiveMidi, stamp: i64, send: &mut dyn FnMut(&str, &[u8])) {
         let (kind, channel) = (e.status & 0xF0, e.status & 0x0F);
         let (data1, data2) = (e.data1 & 0x7F, e.data2 & 0x7F);
         if kind == 0x80 || (kind == 0x90 && data2 == 0) {
             // A release ends the note where it was started, wherever the track points now.
             self.release_where(|h| h.port == e.port && h.channel == channel && h.key == data1, data2, send);
+            return;
+        }
+        if kind == 0xB0 && data1 >= 120 {
+            if matches!(data1, 120 | 123) {
+                self.release_where(|h| h.port == e.port && h.channel == channel, 0, send);
+            }
+            if matches!(data1, 120 | 121 | 123) {
+                self.lift_where(|p| p.port == e.port && p.channel == channel, send);
+            }
             return;
         }
         let mut targets = std::mem::take(&mut self.targets);
@@ -106,20 +141,24 @@ impl Thru {
             }
             match kind {
                 0x90 => {
-                    let owner = Held { port: e.port, channel, key: data1, dest: dest.clone(), out: *out };
-                    if !self.held.contains(&owner) {
-                        self.held.push(owner);
+                    // The port ends a key that sounds already before this strike ([`Port::write`]
+                    // in the worker), so each Note-On has its Note-Off whoever else holds the key.
+                    let owner = Held { port: e.port, channel, key: data1, dest: dest.clone(), out: *out, stamp };
+                    match self.held.iter_mut().find(|h| h.is(&owner)) {
+                        Some(h) => h.stamp = stamp,
+                        None => self.held.push(owner),
                     }
                     send(dest, &[status, data1, data2]);
                 }
                 0xB0 if data1 == 64 => {
-                    let pedal = Pedal { port: e.port, channel, dest: dest.clone(), out: *out };
+                    let pedal = Pedal { port: e.port, channel, dest: dest.clone(), out: *out, stamp };
                     if data2 >= 64 {
-                        if !self.pedals.contains(&pedal) {
-                            self.pedals.push(pedal);
+                        match self.pedals.iter_mut().find(|p| p.is(&pedal)) {
+                            Some(p) => p.stamp = stamp,
+                            None => self.pedals.push(pedal),
                         }
                     } else {
-                        self.pedals.retain(|p| *p != pedal);
+                        self.pedals.retain(|p| !p.is(&pedal));
                         // Another input still holds the pedal there: it goes up with the last.
                         if self.pedals.iter().any(|p| p.dest == *dest && p.out == *out) {
                             continue;
@@ -146,10 +185,12 @@ impl Thru {
     }
 
     /// The input ports in `lost` ([`midi_port_bit`]) lost events or closed: their keys' releases
-    /// may never come.
-    pub(crate) fn release_ports(&mut self, lost: u64, send: &mut dyn FnMut(&str, &[u8])) {
-        self.release_where(|h| lost & midi_port_bit(h.port) != 0, 0, send);
-        self.lift_where(|p| lost & midi_port_bit(p.port) != 0, send);
+    /// may never come. `lost_at(port)` is when the port last lost input, on the clock of the
+    /// events' stamps: only what the port started up to then is let go of. A key struck after
+    /// the loss, which the queue let through, has its release still to come.
+    pub(crate) fn release_ports(&mut self, lost: u64, lost_at: &dyn Fn(u8) -> i64, send: &mut dyn FnMut(&str, &[u8])) {
+        self.release_where(|h| lost & midi_port_bit(h.port) != 0 && h.stamp <= lost_at(h.port), 0, send);
+        self.lift_where(|p| lost & midi_port_bit(p.port) != 0 && p.stamp <= lost_at(p.port), send);
     }
 
     /// Every note off, then every pedal up (Stop, All MIDI Notes Off).

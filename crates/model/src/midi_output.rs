@@ -81,7 +81,9 @@ impl<'a> MidiOutput<'a> {
 /// address (`Client:Port 28:0`), WinMM's `MIDIIN2 (Model 12)` / `MIDIOUT2 (Model 12)` for a
 /// device's further ports, and the number a list adds to a repeated name (`Keys (2)`), which is
 /// not the same on both lists: two devices with one name count as one. Any ALSA "Midi Through"
-/// port is the same as any other. Does not allocate.
+/// port (its labels "Midi Through", "Midi Through 0", "Midi Through Port-0") is the same as any
+/// other; a name that only starts with those words ("Midi Through Keys") is its own device.
+/// Does not allocate.
 pub fn same_midi_device(input: &str, output: &str) -> bool {
     let (a, b) = (device_base(input), device_base(output));
     !a.is_empty() && a == b
@@ -122,7 +124,16 @@ fn device_base(name: &str) -> &str {
     {
         s = port.trim();
     }
-    if s.starts_with("Midi Through") { "Midi Through" } else { s }
+    if alsa_through(s) { "Midi Through" } else { s }
+}
+
+/// Whether `name` is one of the labels the lists give ALSA's loopback port: "Midi Through",
+/// "Midi Through 0" (a number when there are several) or "Midi Through Port-0" (the port's own
+/// name). A device a user names "Midi Through Keys" is not it.
+fn alsa_through(name: &str) -> bool {
+    let Some(rest) = name.strip_prefix("Midi Through") else { return false };
+    let number = |n: &str| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit());
+    rest.is_empty() || rest.strip_prefix(' ').is_some_and(number) || rest.strip_prefix(" Port-").is_some_and(number)
 }
 
 #[cfg(test)]
@@ -163,6 +174,12 @@ mod tests {
         assert!(same_midi_device("MIDIIN3 (Model 12)", "Model 12"));
         assert!(same_midi_device("UM-ONE MIDI 1", "UM-ONE:UM-ONE MIDI 1 20:0"));
         assert!(same_midi_device("Midi Through", "Midi Through:Midi Through Port-0 14:0"));
+        assert!(same_midi_device("Midi Through 0", "Midi Through Port-1"));
+        // Names that only start with those words are devices of their own.
+        assert!(!same_midi_device("Midi Through Keys", "Midi Through Synth"));
+        assert!(!same_midi_device("Midi Through Keys", "Midi Through"));
+        assert!(!same_midi_device("Midi Through 0x", "Midi Through"));
+        assert!(same_midi_device("Midi Through Keys", "Midi Through Keys"));
         // Different devices never are, nor the MIDI Keyboard window.
         assert!(!same_midi_device("KB", "SYN"));
         assert!(!same_midi_device("IAC Driver Bus 1", "IAC Driver Bus 2"));

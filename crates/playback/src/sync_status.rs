@@ -59,13 +59,16 @@ pub struct MidiSyncStatus {
 /// MIDI Thru to external gear: what was sent and how soon. Time values use microseconds.
 #[derive(Default, Serialize)]
 pub struct ThruStatus {
-    /// Messages handed to an output port.
+    /// Messages handed to an output port, those that came from input and the releases thru
+    /// makes on its own (a Stop, a track taken out of record, a lost input port). One the port
+    /// refused is not counted.
     pub sent: u64,
     /// Messages that came back on an input of the device SoundCraft had just sent them to (a
     /// MIDI loop) and were not sent on: echoes of thru (dropped) and of the clips (not thru'd).
     pub echoes_dropped: u64,
-    /// From a message's arrival at the input to its hand-off to the output port, counted in the
-    /// buckets of `lateness_buckets` (up to 0.5, 1, 2, 5, 10, 20 ms, and above).
+    /// From a message's arrival at the input to the moment before it is handed to the output
+    /// port (the port's own time to take it is not in it), for the messages that came from input,
+    /// counted in the buckets of `lateness_buckets` (up to 0.5, 1, 2, 5, 10, 20 ms, and above).
     pub latency_buckets: [u64; 7],
     /// Median and 95th percentile, estimated within their bucket (as if its values were spread
     /// evenly up to the bucket's bound or `latency_max_us`, whichever is lower): never above
