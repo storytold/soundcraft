@@ -1,3 +1,4 @@
+use super::list_search;
 use super::{
     Align2, Color32, Rect, Sense, SoundApp, Stroke, Tokens, Ui, bold, gutter_scroll, json, panel_header, panel_header_before, pos2, regular, rgb,
     vec2, with_pending_offset,
@@ -58,24 +59,31 @@ pub fn tracks_and_groups(app: &mut SoundApp, ui: &mut Ui, window: crate::MainWin
     let ui = &mut ui.new_child(egui::UiBuilder::new().max_rect(full.with_max_x(gutter.min.x)));
     let total = ui.available_height();
     let header = Rect::from_min_size(ui.cursor().min, vec2(ui.available_width(), 22.0));
-    panel_header(ui, "TRACKS");
     let plus = Rect::from_center_size(pos2(header.max.x - 13.0, header.center().y), vec2(18.0, 18.0));
+    // The Mix window's search is up here so that it takes no height from the strips.
+    let finds = window == crate::MainWindow::Mix;
+    panel_header(ui, if finds && app.mix_find.in_use() { "" } else { "TRACKS" });
+    if finds {
+        crate::mix_window::find_heading(app, ui, Rect::from_min_max(header.min + vec2(4.0, 1.0), pos2(plus.min.x - 3.0, header.max.y - 1.0)));
+    }
     let keys = crate::keymap::shown("track.new", ui.ctx().os().is_mac());
     let tip =
         if keys.is_empty() { crate::localization::text("New Tracks…").to_owned() } else { crate::localized_format!("New Tracks… ({})", keys) };
     if crate::widgets::icon_button(&mut ui.new_child(egui::UiBuilder::new().max_rect(plus)), plus.size(), "plus", false, &tip).clicked() {
         let _ = crate::dialogs::open_or_refuse(app, "track.new");
     }
+    let search = list_search::field(ui, list_search::List::Tracks);
     // One row per track in session order, less the members of a closed folder at any level: the
     // same folder state the Edit and Mix windows follow, so the three views stay in step. A
     // folder's row carries `Some(open)`, and its arrow opens or closes it everywhere. A MIDI
     // track's row carries whether the MIDI Editor shows its notes behind the edited clip.
+    // A search looks inside closed folders too.
     let tracks: Vec<(u64, String, bool, [u8; 3], bool, usize, Option<bool>, Option<bool>)> = {
         let s = app.engine.session();
         let reference = soundcraft_engine::cmd::midi_reference_tracks(s);
         s.tracks
             .iter()
-            .filter(|x| !in_closed_folder(s, x))
+            .filter(|x| if search.on() { search.holds(&x.name) } else { !in_closed_folder(s, x) })
             .map(|x| {
                 let mut current = x.folder;
                 let mut depth = 0;
@@ -104,9 +112,22 @@ pub fn tracks_and_groups(app: &mut SoundApp, ui: &mut Ui, window: crate::MainWin
         .scroll_bar_visibility(hidden);
     let out = lists.show(ui, |ui| {
         let mut rows = Vec::with_capacity(tracks.len());
+        search.report(ui, tracks.len());
+        let mut first = true;
         for (id, name, shown, color, sel, depth, folder, reference) in tracks {
             let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 17.0), Sense::click_and_drag());
             rows.push((TrackId(id), r.min.y, r.max.y));
+            if std::mem::take(&mut first) {
+                if search.enter {
+                    resp.request_focus();
+                }
+                if search.enter || search.pick {
+                    resp.scroll_to_me(None);
+                }
+                if search.pick {
+                    crate::edit_window::click_track(app, TrackId(id), egui::Modifiers::NONE, |_, t| t.id.0 == id);
+                }
+            }
             resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, sel, &name));
             if sel {
                 ui.painter().rect_filled(r, 0.0, t.row_selected);
@@ -164,12 +185,18 @@ pub fn tracks_and_groups(app: &mut SoundApp, ui: &mut Ui, window: crate::MainWin
             );
             show_focus(ui.painter(), r, &resp);
             if resp.clicked() && !crate::widgets::context_menu_by_key(&resp) {
-                crate::edit_window::click_track(app, soundcraft_model::TrackId(id), ui.input(|i| i.modifiers), |s, t| !in_closed_folder(s, t));
+                crate::edit_window::click_track(app, soundcraft_model::TrackId(id), ui.input(|i| i.modifiers), |s, t| {
+                    if search.on() { search.holds(&t.name) } else { !in_closed_folder(s, t) }
+                });
             }
             crate::widgets::context_menu(&resp, app.dialogs.open.is_none(), |ui| {
-                crate::batch_rename::context_menu(app, ui, TrackId(id), resp.id);
+                let selected = app.engine.session().edit.selected_tracks.clone();
+                crate::batch_rename::context_menu(app, ui, TrackId(id), resp.id, &selected);
             });
-            track_reorder::begin(app, &resp, TrackId(id), view);
+            // Between the rows of a search there may be tracks it leaves out, so a drop has no one place.
+            if !search.on() {
+                track_reorder::begin(app, &resp, TrackId(id), view);
+            }
         }
         rows
     });
@@ -215,7 +242,9 @@ pub fn tracks_and_groups(app: &mut SoundApp, ui: &mut Ui, window: crate::MainWin
         crate::localization::text("Groups Menu"),
     );
     menu.ctx.accesskit_node_builder(menu.id, |node| node.set_has_popup(egui::accesskit::HasPopup::Menu));
-    crate::widgets::button_menu(&menu, app.dialogs.open.is_none(), |ui| groups_menu(app, ui, display, menu.id));
+    crate::widgets::button_menu(&menu, app.dialogs.open.is_none(), egui::PopupCloseBehavior::CloseOnClick, |ui| {
+        groups_menu(app, ui, display, menu.id)
+    });
     let keys = crate::keymap::shown("track.group", ui.ctx().os().is_mac());
     let tip =
         if keys.is_empty() { crate::localization::text("New Group…").to_owned() } else { crate::localized_format!("New Group… ({})", keys) };
@@ -225,27 +254,56 @@ pub fn tracks_and_groups(app: &mut SoundApp, ui: &mut Ui, window: crate::MainWin
         app.dialogs.open_group(&app.engine, &selected);
         app.dialogs.return_focus_to(new_group.id);
     }
-    let groups: Vec<(u64, char, String, bool, [u8; 3])> =
-        app.engine.session().groups.iter().filter(|g| shown_in(display, g)).map(|g| (g.id.0, g.letter, g.name.clone(), g.active, g.color)).collect();
+    let search = list_search::field(ui, list_search::List::Groups);
+    let groups: Vec<(u64, char, String, bool, [u8; 3])> = app
+        .engine
+        .session()
+        .groups
+        .iter()
+        .filter(|g| shown_in(display, g) && search.holds(&g.name))
+        .map(|g| (g.id.0, g.letter, g.name.clone(), g.active, g.color))
+        .collect();
     let groups_area = with_pending_offset(egui::ScrollArea::vertical().id_salt("groups_scroll"), ui, "groups_scroll");
     let out = groups_area.auto_shrink([false, false]).scroll_bar_visibility(hidden).show(ui, |ui| {
-        let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 17.0), Sense::hover());
-        ui.painter().text(pos2(r.min.x + 30.0, r.center().y), Align2::LEFT_CENTER, crate::localization::text("<ALL>"), regular(11.5).clone(), t.text);
-        let all = ui.interact(r, ui.scope_id().with("group_all"), Sense::click());
-        all.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, crate::localization::text("<ALL>")));
-        show_focus(ui.painter(), r, &all);
-        if all.double_clicked() {
-            let _ = app.run("edit.select_all", json!({}));
-        }
-        crate::widgets::context_menu(&all, app.dialogs.open.is_none(), |ui| {
-            if ui.button(crate::localization::text("New Group…")).clicked() {
-                let _ = app.dialogs.open_for_command(&app.engine, "track.group");
-                app.dialogs.return_focus_to(all.id);
-                ui.close();
+        // <ALL> is no group a search could find.
+        if !search.on() {
+            let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 17.0), Sense::hover());
+            ui.painter().text(
+                pos2(r.min.x + 30.0, r.center().y),
+                Align2::LEFT_CENTER,
+                crate::localization::text("<ALL>"),
+                regular(11.5).clone(),
+                t.text,
+            );
+            let all = ui.interact(r, ui.scope_id().with("group_all"), Sense::click());
+            all.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, crate::localization::text("<ALL>")));
+            if search.enter {
+                all.request_focus();
+                all.scroll_to_me(None);
             }
-        });
+            show_focus(ui.painter(), r, &all);
+            if all.double_clicked() {
+                let _ = app.run("edit.select_all", json!({}));
+            }
+            crate::widgets::context_menu(&all, app.dialogs.open.is_none(), |ui| {
+                if ui.button(crate::localization::text("New Group…")).clicked() {
+                    let _ = app.dialogs.open_for_command(&app.engine, "track.group");
+                    app.dialogs.return_focus_to(all.id);
+                    ui.close();
+                }
+            });
+        }
+        search.report(ui, groups.len());
+        let mut first = true;
         for (id, letter, name, active, color) in groups {
             let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 17.0), Sense::click());
+            let first = std::mem::take(&mut first);
+            if first && search.on() && (search.enter || search.pick) {
+                resp.scroll_to_me(None);
+                if search.enter {
+                    resp.request_focus();
+                }
+            }
             // An active group's row is highlighted the way a selected track's row is; a click
             // (or Space or Enter on the focused row) suspends the group and clears it, and the
             // next one turns it back on. The row's check box state says the same to screen readers.
@@ -284,7 +342,7 @@ pub fn tracks_and_groups(app: &mut SoundApp, ui: &mut Ui, window: crate::MainWin
             }
             let members: Vec<u64> =
                 app.engine.session().groups.iter().find(|g| g.id.0 == id).map(|g| g.members.iter().map(|m| m.0).collect()).unwrap_or_default();
-            if resp.double_clicked() {
+            if resp.double_clicked() || (first && search.pick) {
                 let _ = app.run("edit.select", json!({"tracks": members, "exact": true}));
             }
             crate::widgets::context_menu(&resp, app.dialogs.open.is_none(), |ui| {

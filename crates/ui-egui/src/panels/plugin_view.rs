@@ -8,7 +8,7 @@
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
 
-use craft_audio::ui::response::{NodeOutput, PlotAxis, PlotCurve, PlotKind, PlotNode, ResponsePlot};
+use craft_audio::ui::response::{NodeOutput, PlotAxis, PlotKind, PlotNode, ResponsePlot};
 use craft_behavior::{CancelReason, EditEvent, Mixed};
 use craft_ui::contract::{Bind, Show as _, Validity};
 use serde_json::{Map, Value, json};
@@ -37,7 +37,15 @@ type NodeValue = [Mixed<f64>; 2];
 
 /// The response plot of the equalizer in `slot` of track `tid`, with a node per band. A drag moves a
 /// band's frequency and gain, the wheel turns its Q, and a double click flips a band's switch.
-pub(super) fn eq_view(app: &mut SoundApp, ui: &mut Ui, tid: TrackId, slot: usize, info: &'static PluginInfo, view: &'static EqView, ins: &Insert) {
+pub(super) fn eq_view(
+    app: &mut SoundApp,
+    ui: &mut Ui,
+    (tid, slot): (TrackId, usize),
+    info: &'static PluginInfo,
+    view: &'static EqView,
+    ins: &Insert,
+    skin: Option<&crate::skin::Skin>,
+) {
     let params: Vec<(&str, f32)> = ins.params.iter().map(|(k, v)| (k.as_str(), *v)).collect();
     let sample_rate = app.engine.session().sample_rate.as_f64() as f32;
     let value = |id: &str| params.iter().find(|(k, _)| *k == id).map(|(_, v)| *v).or_else(|| info.param(id).map(|p| p.default)).unwrap_or(0.0);
@@ -70,14 +78,29 @@ pub(super) fn eq_view(app: &mut SoundApp, ui: &mut Ui, tid: TrackId, slot: usize
         .nodes(nodes);
     // With its controls in panels below, the graph takes the height the window has left.
     let mut by_rim = vec![false; view.bands.len()];
-    let shown = if several {
-        let size = egui::vec2(ui.available_width(), super::eq_panel::graph_height(ui, ui.available_height()));
-        let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
-        let rims: Vec<Rim> = view.bands.iter().map(|band| Rim::under(ui, egui::Id::unique(("eq_rim", tid.0, slot, band.freq)))).collect();
-        let mut shown = plot.show_at(ui, rect);
-        let colors = Tokens::current().eq_bands;
-        let painter = ui.painter_at(rect);
-        if let Some(graph) = Graph::new(rect, &shown.nodes, CURVE_HZ, GAIN_RANGE as f32) {
+    let room = ui.available_height();
+    let height = if several { super::eq_panel::graph_height(ui, room) } else { super::eq_strip::graph_height(ui, room) };
+    let size = egui::vec2(ui.available_width(), height);
+    let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+    let rims: Vec<Rim> = view.bands.iter().map(|band| Rim::under(ui, egui::Id::unique(("eq_rim", tid.0, slot, band.freq)))).collect();
+    if let Some(skin) = skin {
+        skin.frame(ui.painter(), rect);
+    }
+    let glass = rect.shrink(if super::has_skins(info.id) { app.ui.plugin_skins.of(info.id).frame() } else { 0.0 });
+    let graph = |ui: &mut Ui| {
+        // The surface and the scales are drawn here, with the numbers beside the plot; the plot itself takes the hand, the
+        // keyboard and the screen reader.
+        let mut unseen = ui.new_child(egui::UiBuilder::new().max_rect(glass));
+        unseen.set_opacity(0.0);
+        let mut shown = plot.show_at(&mut unseen, Graph::place(glass, !several));
+        let bands = Tokens::current().eq_bands;
+        let colors = if several { bands } else { [bands[super::eq_strip::COLOR]; 7] };
+        let painter = ui.painter_at(glass);
+        if let Some(graph) = Graph::new(Graph::place(glass, !several), &shown.nodes, CURVE_HZ, GAIN_RANGE as f32, !several) {
+            graph.scales(&painter, glass, skin);
+            if let Some(skin) = skin {
+                skin.glare(&painter, glass, false);
+            }
             // What each band does by itself, under the curve of them all.
             for (n, color) in colors.into_iter().enumerate().filter(|(n, _)| view.bands.get(*n).is_some_and(|band| band.is_on(info, &params))) {
                 let alone = alone(info, view, n, &params);
@@ -92,7 +115,7 @@ pub(super) fn eq_view(app: &mut SoundApp, ui: &mut Ui, tid: TrackId, slot: usize
                 let name = crate::localization::text(band.label);
                 let on = band.is_on(info, &params);
                 // Only where it shows: past the graph's edge it would lie over the buttons above.
-                rim.drawn(ui, graph.node(&painter, node, name, on.then_some(color)).intersect(rect));
+                rim.drawn(ui, graph.node(&painter, node, name, on.then_some(color)).intersect(glass));
                 // The disc has room for the short name alone; the hint and screen readers also say when the band is off.
                 let says = if on { name.to_string() } else { off(name) };
                 ui.ctx().accesskit_node_builder(node.edit.response.id, |node| node.set_label(says.as_str()));
@@ -100,9 +123,14 @@ pub(super) fn eq_view(app: &mut SoundApp, ui: &mut Ui, tid: TrackId, slot: usize
             }
         }
         shown
-    } else {
-        let curve = PlotCurve::new(move |f| curve_at(&table, f), revision);
-        plot.curve(curve).show(ui)
+    };
+    let shown = match skin {
+        Some(skin) => {
+            let shown = skin.display(|| graph(ui));
+            skin.glare(ui.painter(), glass, true);
+            shown
+        }
+        None => graph(ui),
     };
     let wheeled = wheel_run(ui, (tid, slot), view, &shown.nodes);
     // Which insert is in the slot: a drag that began on another one, put in its place since, writes nothing to this one.
@@ -142,13 +170,16 @@ pub(super) fn eq_view(app: &mut SoundApp, ui: &mut Ui, tid: TrackId, slot: usize
         let stored = [Some(band.freq), band.gain].map(|id| id.map_or(0.0, value));
         let returned = change.what == "move" && change.ends && moving.start.is_some_and(|start| change.lands_at(band, stored, start, by_rim));
         if (escaped || returned) && !moving.split {
-            let selection = app.engine.session().edit.selection;
-            let zoom = app.engine.session().edit.zoom;
+            let edit = &app.engine.session().edit;
+            let (selections, zoom) = ((edit.selection, edit.timeline_selection), edit.zoom);
             if app.engine.cancel_merge(&merge) {
-                // A live playback stop can move the insertion point during this gesture. The
-                // merge restores its starting document, so retain independent selection and view changes.
-                if app.engine.session().edit.selection != selection {
-                    app.engine.session_mut().edit.selection = selection;
+                // A live playback stop can move the insertion point during this gesture, and with it where
+                // Play starts. The merge restores its starting document, so retain independent selection
+                // and view changes.
+                let edit = &app.engine.session().edit;
+                if (edit.selection, edit.timeline_selection) != selections {
+                    let edit = &mut app.engine.session_mut().edit;
+                    (edit.selection, edit.timeline_selection) = selections;
                 }
                 if app.engine.session().edit.zoom != zoom {
                     *app.engine.zoom_mut() = zoom;
@@ -333,13 +364,6 @@ fn curve_table(ui: &Ui, key: (TrackId, usize, Option<usize>), revision: u64, sam
     let table = Arc::new(sample());
     ui.data_mut(|d| d.insert_temp(id, (revision, Arc::clone(&table))));
     table
-}
-
-/// The curve at `hz` (the plot asks only inside the sampled range; a frequency a rounding past an end takes that end's
-/// sample).
-fn curve_at(table: &[f32], hz: f64) -> Option<f64> {
-    let (lo, hi) = (f64::from(CURVE_HZ.0), f64::from(CURVE_HZ.1));
-    (table.len() >= 2 && hz.is_finite()).then(|| f64::from(level_at(table, ((hz.clamp(lo, hi) / lo).ln() / (hi / lo).ln()) as f32)))
 }
 
 /// The curve at a share `t` (0 to 1) of the way along its range, between the two samples around it.
