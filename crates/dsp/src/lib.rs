@@ -14,6 +14,7 @@
 //! Audio is planar `f32`: `io[channel][frame]`.
 
 pub mod biquad;
+pub mod follow;
 pub mod load_turn;
 pub mod meter;
 pub mod offline;
@@ -31,6 +32,7 @@ pub use offline::FadeShape;
 pub use osc::Waveform;
 pub use plugins::cleanq::{cleanq_band_response, cleanq_response};
 pub use plugins::eq::{eq1_response, eq7_response};
+pub use plugins::modulation::{linked_side_pairs, linked_sides, mod_delay_times};
 pub use view::{ChoiceIs, EqBand, EqView, PluginView};
 
 use std::sync::Arc;
