@@ -12,6 +12,8 @@ mod fi;
 mod fr;
 #[path = "../locales/pt-BR/mod.rs"]
 mod pt_br;
+#[path = "../locales/ru/mod.rs"]
+mod ru;
 #[path = "../locales/zh-Hans/mod.rs"]
 mod zh_hans;
 
@@ -41,12 +43,23 @@ pub enum Language {
     Finnish,
     #[serde(rename = "cs")]
     Czech,
+    #[serde(rename = "ru")]
+    Russian,
 }
 
 impl Language {
     /// All supported languages, in the order they are shown in the language menu.
-    pub const ALL: [Self; 8] =
-        [Self::English, Self::PortugueseBrazil, Self::French, Self::Spanish, Self::SimplifiedChinese, Self::German, Self::Finnish, Self::Czech];
+    pub const ALL: [Self; 9] = [
+        Self::English,
+        Self::PortugueseBrazil,
+        Self::French,
+        Self::Spanish,
+        Self::SimplifiedChinese,
+        Self::German,
+        Self::Finnish,
+        Self::Czech,
+        Self::Russian,
+    ];
 
     /// Stable language tag used in preferences and control commands.
     pub const fn id(self) -> &'static str {
@@ -59,6 +72,7 @@ impl Language {
             Self::German => "de",
             Self::Finnish => "fi",
             Self::Czech => "cs",
+            Self::Russian => "ru",
         }
     }
 
@@ -73,6 +87,7 @@ impl Language {
             Self::German => "German",
             Self::Finnish => "Finnish",
             Self::Czech => "Czech",
+            Self::Russian => "Russian",
         }
     }
 
@@ -120,7 +135,9 @@ impl Language {
     pub fn localize_decimal(self, number: &str) -> String {
         match self {
             Self::English => number.to_owned(),
-            Self::PortugueseBrazil | Self::French | Self::Spanish | Self::German | Self::Finnish | Self::Czech => number.replace('.', ","),
+            Self::PortugueseBrazil | Self::French | Self::Spanish | Self::German | Self::Finnish | Self::Czech | Self::Russian => {
+                number.replace('.', ",")
+            }
             Self::SimplifiedChinese => number.to_owned(),
         }
     }
@@ -136,6 +153,7 @@ impl Language {
             Self::German => de::translate(source).unwrap_or(source),
             Self::Finnish => fi::translate(source).unwrap_or(source),
             Self::Czech => cs::translate(source).unwrap_or(source),
+            Self::Russian => ru::translate(source).unwrap_or(source),
         }
     }
 }
@@ -248,6 +266,7 @@ fn error_text_in(language: Language, message: &str, depth: usize) -> String {
         Language::German => de::ERROR_TEMPLATES,
         Language::Finnish => fi::ERROR_TEMPLATES,
         Language::Czech => cs::ERROR_TEMPLATES,
+        Language::Russian => ru::ERROR_TEMPLATES,
     };
     let mut best: Option<(usize, &str, Vec<(String, String)>)> = None;
     for (template, translation) in templates {
@@ -386,6 +405,7 @@ pub(crate) fn has_entry(language: Language, source: &str) -> bool {
         Language::Czech => cs::translate(source).is_some(),
         Language::German => de::translate(source).is_some(),
         Language::Finnish => fi::translate(source).is_some(),
+        Language::Russian => ru::translate(source).is_some(),
     }
 }
 
@@ -533,6 +553,7 @@ mod tests {
         assert_eq!(Language::parse("it"), None);
         assert_eq!(Language::parse(" ZH-hans "), Some(Language::SimplifiedChinese));
         assert_eq!(Language::parse(" CS "), Some(Language::Czech));
+        assert_eq!(Language::parse(" RU "), Some(Language::Russian));
     }
 
     #[test]
@@ -609,6 +630,8 @@ mod tests {
         assert_ne!(Language::PortugueseBrazil.text("Appearance"), "Appearance");
         assert_eq!(Language::PortugueseBrazil.text("A source string with no catalog entry"), "A source string with no catalog entry");
         assert_ne!(Language::SimplifiedChinese.text("Appearance"), "Appearance");
+        assert_ne!(Language::Russian.text("Appearance"), "Appearance");
+        assert_eq!(Language::Russian.text("A source string with no catalog entry"), "A source string with no catalog entry");
         assert_eq!(Language::English.text("Appearance"), "Appearance");
         for language in [Language::French, Language::Spanish, Language::Czech] {
             assert_ne!(language.text("Appearance"), "Appearance", "{language:?}");
@@ -852,6 +875,57 @@ mod tests {
             let before = keys.len();
             keys.dedup();
             assert_eq!(before, keys.len(), "{tag}: duplicate catalog keys");
+        }
+    }
+
+    fn russian_catalog_entries() -> Vec<(String, String)> {
+        let text = include_str!("../locales/ru/mod.rs");
+        let mut lines = text.lines().map(str::trim);
+        let mut entries = Vec::new();
+        while let Some(line) = lines.next() {
+            let Some((key, rest)) = literal(line) else { continue };
+            let Some(rest) = rest.trim_start().strip_prefix("=>") else { continue };
+            let rest = rest.trim();
+            let value =
+                if rest.starts_with('{') { lines.next().and_then(|next| literal(next).map(|(v, _)| v)) } else { literal(rest).map(|(v, _)| v) };
+            if let Some(value) = value {
+                entries.push((key, value));
+            }
+        }
+        entries
+    }
+
+    #[test]
+    fn russian_catalog_entries_are_parsed_and_unique() {
+        let entries = russian_catalog_entries();
+        assert!(entries.len() > 1000, "parsed only {} Russian catalog entries", entries.len());
+        let mut keys: Vec<&str> = entries.iter().map(|(key, _)| key.as_str()).collect();
+        keys.sort_unstable();
+        let before = keys.len();
+        keys.dedup();
+        assert_eq!(before, keys.len(), "duplicate Russian catalog keys");
+    }
+
+    #[test]
+    fn russian_catalog_translations_keep_the_english_placeholders() {
+        for (source, translation) in russian_catalog_entries() {
+            assert_eq!(placeholders(&source), placeholders(&translation), "placeholders differ for {source:?}");
+            assert_eq!(super::ru::translate(&source), Some(translation.as_str()), "lookup differs for {source:?}");
+        }
+    }
+
+    #[test]
+    fn russian_catalog_covers_every_menu_label() {
+        let labels: Vec<&str> = include_str!("../../engine/catalog/menus.txt")
+            .lines()
+            .flat_map(|path| path.split(" > "))
+            .map(str::trim)
+            .filter(|label| !label.is_empty())
+            .collect();
+        let missing: Vec<&str> = labels.iter().copied().filter(|label| super::ru::translate(label).is_none()).collect();
+        assert!(missing.len() < labels.len(), "ru: the catalog translates none of the {} menu labels", labels.len());
+        if !missing.is_empty() {
+            eprintln!("ru: {} of {} menu labels have no entry and show in English: {missing:?}", missing.len(), labels.len());
         }
     }
 

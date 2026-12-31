@@ -239,14 +239,27 @@ fn pinch(app: &mut SoundApp, ui: &Ui, area: Rect, tl: Rect) {
     }
 }
 
+/// Which Edit-window zoom axis an Option/Alt scroll-wheel or trackpad gesture owns.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum WheelZoom {
+    #[default]
+    None,
+    /// Option / Alt + scroll: horizontal timeline zoom.
+    Horizontal,
+    /// Option+Shift / Alt+Shift + scroll: vertical audio waveform zoom.
+    Waveform,
+    /// Option+Control (macOS) / Alt+Ctrl (Windows/Linux) + scroll: vertical MIDI note zoom.
+    Midi,
+}
+
 /// What the frame's wheel events say about the scroll gesture.
 #[derive(Default)]
 struct WheelFrame {
     /// The frame has a wheel event.
     any: bool,
-    /// Option/Alt alone was held at the latest `Start`.
-    start_alt: Option<bool>,
-    has_alt: bool,
+    /// The zoom axis selected at the latest `Start`.
+    start_zoom: Option<WheelZoom>,
+    zoom: WheelZoom,
     has_shift: bool,
     has_other_mod: bool,
     /// An event comes from the OS's inertia after the fingers lifted.
@@ -259,8 +272,19 @@ struct WheelFrame {
     in_gesture: bool,
 }
 
-fn is_alt_zoom_mods(m: egui::Modifiers) -> bool {
-    m.alt && !m.shift && !m.ctrl && !m.command
+fn wheel_zoom_mods(m: egui::Modifiers) -> WheelZoom {
+    if !m.alt {
+        return WheelZoom::None;
+    }
+    if m.shift && !m.ctrl && !m.command {
+        WheelZoom::Waveform
+    } else if m.ctrl && !m.shift && !m.mac_cmd {
+        WheelZoom::Midi
+    } else if !m.shift && !m.ctrl && !m.command {
+        WheelZoom::Horizontal
+    } else {
+        WheelZoom::None
+    }
 }
 
 pub(super) fn scroll_and_zoom(app: &mut SoundApp, ui: &Ui, area: Rect, tl: Rect) {
@@ -274,10 +298,10 @@ pub(super) fn scroll_and_zoom(app: &mut SoundApp, ui: &Ui, area: Rect, tl: Rect)
         let mut in_touch = was_in_touch;
         for e in &i.events {
             if let egui::Event::MouseWheel { phase, modifiers, source, .. } = e {
-                let alt = is_alt_zoom_mods(*modifiers);
+                let mode = wheel_zoom_mods(*modifiers);
                 match phase {
                     egui::TouchPhase::Start => {
-                        wheel.start_alt = Some(alt);
+                        wheel.start_zoom = Some(mode);
                         wheel.started = true;
                         in_touch = true;
                     }
@@ -289,9 +313,11 @@ pub(super) fn scroll_and_zoom(app: &mut SoundApp, ui: &Ui, area: Rect, tl: Rect)
                 }
                 wheel.any = true;
                 wheel.momentum |= *source == egui::MouseWheelSource::Momentum;
-                wheel.has_alt |= alt;
-                wheel.has_shift |= modifiers.shift && !modifiers.command && !modifiers.ctrl;
-                wheel.has_other_mod |= modifiers.command || modifiers.ctrl || modifiers.shift;
+                if mode != WheelZoom::None {
+                    wheel.zoom = mode;
+                }
+                wheel.has_shift |= modifiers.shift && !modifiers.alt && !modifiers.command && !modifiers.ctrl;
+                wheel.has_other_mod |= mode == WheelZoom::None && (modifiers.command || modifiers.ctrl || modifiers.shift);
             }
         }
         let scrolling = i.is_scrolling();
@@ -301,38 +327,47 @@ pub(super) fn scroll_and_zoom(app: &mut SoundApp, ui: &Ui, area: Rect, tl: Rect)
         (i.smooth_scroll_delta, zoom, i.pointer.hover_pos(), scrolling, wheel)
     });
     let WheelFrame {
-        start_alt: wheel_start_alt,
-        has_alt: wheel_has_alt,
+        start_zoom: wheel_start_zoom,
+        zoom: wheel_frame_zoom,
         has_shift: wheel_has_shift,
         has_other_mod: wheel_has_other_mod,
         momentum,
         ..
     } = wheel;
     app.edit_layout.in_touch = wheel.in_touch;
-    // Latch Option/Alt-zoom for the active finger gesture so releasing Option before lifting fingers
-    // cannot leak vertical deltas into track scrolling; explicit Command/Ctrl or Shift overrides the
-    // latch, and a new Start event or gesture end resets it. The Shift pan latch below follows the same
-    // rule. A mouse wheel sends no Start or End: its latch holds only through the frames without a wheel
-    // event (the smoothing tail of the last notch), and a frame with wheel events takes its own modifiers.
-    // The inertia macOS sends after the fingers lift keeps what the swipe itself decided, whatever Option does by then.
-    let alt_zoom = if wheel_has_other_mod || zoom != 1.0 {
-        false
+    // Latch Option/Alt-zoom (horizontal, waveform, or MIDI) for the active finger gesture so releasing
+    // modifiers before lifting fingers cannot leak deltas into track scrolling or panning; explicit
+    // non-zoom Command/Ctrl or Shift overrides the latch, and a new Start event or gesture end resets it.
+    // The Shift pan latch below follows the same rule. A mouse wheel sends no Start or End: its latch
+    // holds only through the frames without a wheel event (the smoothing tail of the last notch), and
+    // a frame with wheel events takes its own modifiers. Inertia keeps what the swipe itself decided.
+    let prev_zoom = app.edit_layout.wheel_zoom;
+    // Control is one of egui's zoom keys, so a MIDI notch comes as zoom, also in the frames after it, which have no wheel
+    // event and only smooth the notch out.
+    let midi_wheel = wheel_frame_zoom == WheelZoom::Midi
+        || (momentum && app.edit_layout.wheel_zoom_swipe == WheelZoom::Midi)
+        || (scrolling && !wheel.any && prev_zoom == WheelZoom::Midi);
+    let pinch_or_cmd_zoom = zoom != 1.0 && !midi_wheel;
+    let wheel_zoom = if wheel_has_other_mod || pinch_or_cmd_zoom {
+        WheelZoom::None
     } else if momentum {
-        app.edit_layout.alt_swipe
+        app.edit_layout.wheel_zoom_swipe
     } else {
-        match wheel_start_alt {
-            Some(v) => v,
-            None if wheel.in_gesture || (scrolling && !wheel.any) => app.edit_layout.alt_zoom || wheel_has_alt,
-            None => wheel_has_alt,
+        match wheel_start_zoom {
+            Some(mode) => mode,
+            None if wheel_frame_zoom != WheelZoom::None => wheel_frame_zoom,
+            None if wheel.in_gesture || (scrolling && !wheel.any) => prev_zoom,
+            None => WheelZoom::None,
         }
     };
     if wheel.any && !momentum {
-        app.edit_layout.alt_swipe = alt_zoom;
+        app.edit_layout.wheel_zoom_swipe = wheel_zoom;
     }
-    app.edit_layout.alt_zoom = alt_zoom;
+    app.edit_layout.wheel_zoom = wheel_zoom;
+    let alt_zoom = wheel_zoom != WheelZoom::None;
     // Like the Option latch: held through a finger gesture and through the frames without a wheel event, while a
     // frame with a mouse wheel's events (no Start) takes its own modifiers.
-    let latched = wheel_start_alt.is_none() && !alt_zoom && scrolling && (wheel.in_gesture || !wheel.any);
+    let latched = wheel_start_zoom.is_none() && !alt_zoom && scrolling && (wheel.in_gesture || !wheel.any);
     let shift_pan = if latched { app.edit_layout.shift_pan || wheel_has_shift } else { wheel_has_shift };
     app.edit_layout.shift_pan = shift_pan;
     if !alt_zoom && shift_pan && delta.x == 0.0 && delta.y != 0.0 {
@@ -348,14 +383,40 @@ pub(super) fn scroll_and_zoom(app: &mut SoundApp, ui: &Ui, area: Rect, tl: Rect)
     // The view stands still in the frame of a press, so what was seen under the pointer is what gets pressed.
     let still = ui.input(|i| i.pointer.any_pressed());
     let Some(p) = pointer.filter(|_| !still && tl.is_positive() && ui.rect_contains_pointer(area)) else { return };
-    if alt_zoom {
+    if wheel_zoom != WheelZoom::None {
         // The zoom owns this frame's wheel movement: the insert list under the pointer, drawn after this, moves with
         // every key-less wheel event, and so would scroll once Option is let go mid-swipe or during the inertia.
-        ui.input_mut(|i| i.events.retain(|e| !matches!(e, egui::Event::MouseWheel { .. })));
-        if delta.y != 0.0 {
-            // In f64 and bounded, so one large frame is a large finite step the engine clamps, not an infinite one.
-            let factor = f64::from(zoom_speed * delta.y).clamp(-50.0, 50.0).exp();
-            let _ = app.engine.execute("view.zoom_by", &json!({"factor": factor, "width_px": tl.width()}));
+        ui.input_mut(|i| {
+            i.events.retain(|e| !matches!(e, egui::Event::MouseWheel { .. }));
+            i.smooth_scroll_delta = egui::Vec2::ZERO;
+        });
+        // In f64 and bounded, so one large frame is a large finite step the engine clamps, not an infinite one.
+        let exp_factor = |axis: f32| f64::from(zoom_speed * axis).clamp(-50.0, 50.0).exp();
+        match wheel_zoom {
+            WheelZoom::Horizontal if delta.y != 0.0 => {
+                let _ = app.engine.execute("view.zoom_by", &json!({"factor": exp_factor(delta.y), "width_px": tl.width()}));
+            }
+            WheelZoom::Waveform => {
+                // macOS transposes physical Shift+wheel Y deltas into X; fall back to X when Y is zero.
+                let axis = if delta.y != 0.0 { delta.y } else { delta.x };
+                if axis != 0.0 {
+                    let _ = app.engine.execute("view.waveform_zoom", &json!({"factor": exp_factor(axis)}));
+                }
+            }
+            WheelZoom::Midi => {
+                // On Windows/Linux Ctrl+Alt+wheel sets `command`, which egui turns into `zoom_delta()`.
+                let factor = if delta.y != 0.0 {
+                    Some(exp_factor(delta.y))
+                } else if zoom != 1.0 {
+                    Some(f64::from(zoom))
+                } else {
+                    None
+                };
+                if let Some(factor) = factor {
+                    let _ = app.engine.execute("view.midi_zoom", &json!({"factor": factor}));
+                }
+            }
+            _ => {}
         }
         return;
     }

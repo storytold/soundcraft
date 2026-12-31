@@ -25,6 +25,12 @@ fn start(route: Route) -> Trial {
 /// The two callbacks only. No device or file, no transport and no recorded take.
 fn cable(rate: u32, period: usize, delay: usize, gain: f32, echo: bool) -> Trial {
     let trial = start(pair(rate, period));
+    drive_cable(&trial, delay, gain, echo, |at, input| trial.input.receive(at, period, input, false));
+    trial
+}
+
+fn drive_cable(trial: &Trial, delay: usize, gain: f32, echo: bool, mut receive: impl FnMut(Instant, &[f32])) {
+    let Endpoint { rate, period, .. } = trial.run.route.input;
     let buffers = || {
         let input = trial.input.action.lock().unwrap();
         let rx = &input.as_ref().unwrap().1;
@@ -52,7 +58,7 @@ fn cable(rate: u32, period: usize, delay: usize, gain: f32, echo: bool) -> Trial
             y[0] = dry + if echo { other } else { 0.0 };
             y[1] = 1.0; // deliberately loud, never selected
         }
-        trial.input.receive(at, period, &input, false);
+        receive(at, &input);
         total += period;
         if trial.run.status.load(Acquire) != ACTIVE {
             break;
@@ -63,7 +69,22 @@ fn cable(rate: u32, period: usize, delay: usize, gain: f32, echo: bool) -> Trial
     assert_eq!(events, COUNT * frames_per_pulse);
     assert_eq!(total, (rate as usize * 2).next_multiple_of(period));
     assert_eq!(trial.run.status.load(Acquire), COMPLETE);
-    trial
+}
+
+#[test]
+fn a_packed_return_keeps_its_delay_across_input_chunks() {
+    let trial = start(pair(48_000, 64));
+    let mut receive = crate::record::packed_test_input(trial.input.clone());
+    let mut packed = [cpal::I24::new(0).unwrap(); 128];
+    drive_cable(&trial, 79, -0.5, false, |at, input| {
+        for (sample, &x) in packed.iter_mut().zip(input) {
+            *sample = cpal::I24::new((x * 8_388_608.0).min(8_388_607.0) as i32).unwrap();
+        }
+        receive(at, &packed);
+    });
+    let profile = result(&trial).unwrap();
+    assert_eq!(profile.readings, [79; COUNT]);
+    assert!(profile.inverted);
 }
 
 fn result(trial: &Trial) -> Reading {

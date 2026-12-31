@@ -87,6 +87,7 @@ mod tests {
                 audition: Default::default(),
                 heard: Default::default(),
                 preview: Default::default(),
+                unplayable: Default::default(),
             });
             let (tx, sent) = channel();
             let (to_callback, rx) = channel();

@@ -236,7 +236,12 @@ impl Port<Captured> {
         Ok(())
     }
 
-    pub(crate) fn receive(&self, at: Instant, frames: usize, data: &[f32], armed: bool) {
+    pub(crate) fn receive<T>(&self, at: Instant, frames: usize, data: &[T], armed: bool)
+    where
+        T: cpal::SizedSample,
+        f32: cpal::FromSample<T>,
+    {
+        use cpal::Sample;
         self.visit(at, frames, |run, rx, us| {
             let input = &run.route.input;
             if armed {
@@ -250,7 +255,7 @@ impl Port<Captured> {
             }
             rx.times.push(at);
             for frame in data.chunks_exact(input.channels) {
-                let x = frame[input.channel - 1];
+                let x = f32::from_sample(frame[input.channel - 1]);
                 if !x.is_finite() || x.abs() >= 0.995 {
                     return run.stop(CLIPPED);
                 }

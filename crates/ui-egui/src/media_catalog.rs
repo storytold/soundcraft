@@ -125,7 +125,8 @@ pub(crate) fn step(app: &mut SoundApp, ctx: &egui::Context) {
         file_access::confine(search.roots.as_ref(), || start(app, ctx));
     }
     // A drag holds the session as it was when it began, for Undo: let it end first.
-    if app.gesture.is_some() {
+    // So does a command rendering in the background.
+    if app.gesture.is_some() || app.work.busy() {
         return;
     }
     let Some(scan) = &app.media.scan else { return };
