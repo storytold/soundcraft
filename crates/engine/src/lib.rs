@@ -1049,8 +1049,9 @@ pub struct Engine {
     /// A finished search of the Media Folders ([`Engine::offer_refresh`]).
     #[cfg(any(unix, windows))]
     refreshed: Option<managed::Refreshed>,
-    /// An AAF import whose audio is read ([`Engine::offer_aaf`]).
-    aaf: Option<aaf::AafRead>,
+    /// An AAF import whose audio is read ([`Engine::offer_aaf`]). Boxed: it holds the whole song, and engines are
+    /// built on the stack.
+    aaf: Option<Box<aaf::AafRead>>,
 }
 
 /// The next [`Engine::session_serial`]: unique across engines, so no two sessions share one.
@@ -1423,11 +1424,11 @@ impl Engine {
     /// Hands over an AAF import whose audio was read off the UI thread: the next `file.import_aaf`
     /// places it, if its parameters are the same, instead of reading the audio again.
     pub fn offer_aaf(&mut self, read: aaf::AafRead) {
-        self.aaf = Some(read);
+        self.aaf = Some(Box::new(read));
     }
 
     pub(crate) fn take_aaf(&mut self) -> Option<aaf::AafRead> {
-        self.aaf.take()
+        self.aaf.take().map(|read| *read)
     }
 
     /// Drops what was offered for imports that never ran (the command failed or was not sent).
