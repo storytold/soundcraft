@@ -131,6 +131,45 @@ fn selected(s: &soundcraft_model::Session) -> Vec<serde_json::Value> {
     calls
 }
 
+/// Undoes what a press on the timeline did that a pinch took back, now that egui has let go of it.
+pub(crate) fn undo_pinched_press(app: &mut SoundApp, ctx: &egui::Context) {
+    let taken = app.edit_layout.selected_before.as_ref().is_some_and(|(_, taken)| *taken);
+    let (down, pressed, released) = ctx.input(|i| (i.pointer.any_down(), i.pointer.any_pressed(), i.pointer.any_released()));
+    // The next press, in this pass, has done nothing yet. The pass of a release can bring the whole pinch.
+    if if taken { down && !pressed } else { down || released } {
+        return;
+    }
+    if let Some((before, true)) = app.edit_layout.selected_before.take() {
+        if let Some(edit) = app.engine.merge_key().map(str::to_owned) {
+            app.engine.cancel_merge(&edit);
+        }
+        if before != selected(app.engine.session()) {
+            before.iter().for_each(|call| _ = app.engine.execute("edit.select", call));
+        }
+    }
+}
+
+/// Runs the commands of agents. A pinch that takes back the press that goes on keeps what they selected, and not what the
+/// press did: the tracks and the range count each for itself. A new range lets go of the clips.
+pub(crate) fn drain(app: &mut SoundApp, ctx: &egui::Context) {
+    let before = app.edit_layout.selected_before.is_some().then(|| selected(app.engine.session()));
+    crate::control::drain(app, ctx);
+    let Some(before) = before else { return };
+    let now = selected(app.engine.session());
+    let Some((kept, _)) = app.edit_layout.selected_before.as_mut().filter(|_| now != before) else { return };
+    if kept.len() != now.len() || before.len() != now.len() {
+        *kept = now;
+        return;
+    }
+    for ((kept, before), now) in kept.iter_mut().zip(&before).zip(&now) {
+        for keys in [&["tracks"][..], &["start", "end", "clips", "sources"]] {
+            if keys.iter().any(|key| before.get(key) != now.get(key)) {
+                keys.iter().filter_map(|key| Some((key, now.get(key)?))).for_each(|(key, value)| kept[*key] = value.clone());
+            }
+        }
+    }
+}
+
 /// Fingers on a touch screen either drag or zoom. Two or more on the timeline zoom it, around the middle between them, and
 /// what the press of one of them did is taken back. One that comes while another one drags does nothing.
 fn pinch(app: &mut SoundApp, ui: &Ui, area: Rect, tl: Rect) {
@@ -148,18 +187,7 @@ fn pinch(app: &mut SoundApp, ui: &Ui, area: Rect, tl: Rect) {
     let dragged = ui.ctx().dragged_id().is_some();
     // A browser reports a press for the next finger too, while the first one drags.
     let first = !dragged || ui.ctx().drag_started_id().is_some();
-    if !down {
-        // egui has just let go of what the press took, if a pinch took it back.
-        if let Some((before, true)) = app.edit_layout.selected_before.take() {
-            if let Some(edit) = app.engine.merge_key().map(str::to_owned) {
-                app.engine.cancel_merge(&edit);
-            }
-            if before != selected(app.engine.session()) {
-                before.iter().for_each(|call| _ = app.engine.execute("edit.select", call));
-            }
-        }
-        app.edit_layout.fingers.values_mut().for_each(|finger| finger.drags = false);
-    } else if first && press.is_some_and(here) {
+    if down && first && press.is_some_and(here) {
         app.edit_layout.selected_before.get_or_insert_with(|| (selected(app.engine.session()), false));
     }
     let dragged = dragged && app.edit_layout.selected_before.is_some();
@@ -167,38 +195,61 @@ fn pinch(app: &mut SoundApp, ui: &Ui, area: Rect, tl: Rect) {
     let by_finger = app.held_press.press.is_none_or(|(_, finger)| finger.is_some());
     let fingers = &mut app.edit_layout.fingers;
     let (near, soon) = ui.ctx().options(|o| (o.input_options.max_click_dist, o.input_options.max_double_click_delay));
-    let (mut joined, mut factor) = (false, 1.0);
+    let (mut joined, mut factor, mut middle) = (false, 1.0, 0.0);
     for (id, phase, pos) in touches {
         let before = spread(fingers).1;
         match phase {
             Start if by_finger => {
-                joined = true;
+                // A tap after the pinch, in the same input, is its own press.
+                joined &= !fingers.is_empty();
                 if here(pos) && !fingers.values().any(|finger| finger.drags && now - finger.since > soon) {
                     fingers.insert(id, Finger { from: pos, since: now, at: pos, drags: false });
                 }
+                joined |= fingers.len() > 1;
             }
             Start => {}
             Move => {
                 let Some(finger) = fingers.get_mut(&id) else { continue };
                 finger.at = pos;
                 finger.drags |= dragged && finger.from.distance(pos) > near;
-                factor *= spread(fingers).1 / before;
+                if fingers.len() > 1 {
+                    let (at, wide) = spread(fingers);
+                    (factor, middle) = (factor * wide / before, at.x);
+                }
             }
-            End | Cancel => _ = fingers.remove(&id),
+            End | Cancel => {
+                fingers.remove(&id);
+            }
         }
     }
-    if fingers.len() < 2 {
-        return;
+    if !down {
+        fingers.values_mut().for_each(|finger| finger.drags = false);
     }
-    let x = spread(fingers).0.x.clamp(tl.min.x, tl.max.x) - tl.min.x;
-    if let Some((_, taken)) = app.edit_layout.selected_before.as_mut().filter(|_| joined) {
+    let pinched = joined && (fingers.len() > 1 || factor != 1.0);
+    if !pinched && !down {
+        app.edit_layout.selected_before.take_if(|(_, taken)| !*taken);
+    }
+    if let Some((_, taken)) = app.edit_layout.selected_before.as_mut().filter(|_| pinched) {
         *taken = true;
         app.held_press.waiting.get_or_insert_default();
-        app.keep_merge = true;
     }
     if factor != 1.0 && by_finger {
+        let x = middle.clamp(tl.min.x, tl.max.x) - tl.min.x;
         let _ = app.engine.execute("view.zoom_by", &json!({"factor": factor, "x": x}));
     }
+}
+
+/// Which Edit-window zoom axis an Option/Alt scroll-wheel or trackpad gesture owns.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum WheelZoom {
+    #[default]
+    None,
+    /// Option / Alt + scroll: horizontal timeline zoom.
+    Horizontal,
+    /// Option+Shift / Alt+Shift + scroll: vertical audio waveform zoom.
+    Waveform,
+    /// Option+Control (macOS) / Alt+Ctrl (Windows/Linux) + scroll: vertical MIDI note zoom.
+    Midi,
 }
 
 /// What the frame's wheel events say about the scroll gesture.
@@ -206,9 +257,9 @@ fn pinch(app: &mut SoundApp, ui: &Ui, area: Rect, tl: Rect) {
 struct WheelFrame {
     /// The frame has a wheel event.
     any: bool,
-    /// Option/Alt alone was held at the latest `Start`.
-    start_alt: Option<bool>,
-    has_alt: bool,
+    /// The zoom axis selected at the latest `Start`.
+    start_zoom: Option<WheelZoom>,
+    zoom: WheelZoom,
     has_shift: bool,
     has_other_mod: bool,
     /// An event comes from the OS's inertia after the fingers lifted.
@@ -221,8 +272,19 @@ struct WheelFrame {
     in_gesture: bool,
 }
 
-fn is_alt_zoom_mods(m: egui::Modifiers) -> bool {
-    m.alt && !m.shift && !m.ctrl && !m.command
+fn wheel_zoom_mods(m: egui::Modifiers) -> WheelZoom {
+    if !m.alt {
+        return WheelZoom::None;
+    }
+    if m.shift && !m.ctrl && !m.command {
+        WheelZoom::Waveform
+    } else if m.ctrl && !m.shift && !m.mac_cmd {
+        WheelZoom::Midi
+    } else if !m.shift && !m.ctrl && !m.command {
+        WheelZoom::Horizontal
+    } else {
+        WheelZoom::None
+    }
 }
 
 pub(super) fn scroll_and_zoom(app: &mut SoundApp, ui: &Ui, area: Rect, tl: Rect) {
@@ -236,10 +298,10 @@ pub(super) fn scroll_and_zoom(app: &mut SoundApp, ui: &Ui, area: Rect, tl: Rect)
         let mut in_touch = was_in_touch;
         for e in &i.events {
             if let egui::Event::MouseWheel { phase, modifiers, source, .. } = e {
-                let alt = is_alt_zoom_mods(*modifiers);
+                let mode = wheel_zoom_mods(*modifiers);
                 match phase {
                     egui::TouchPhase::Start => {
-                        wheel.start_alt = Some(alt);
+                        wheel.start_zoom = Some(mode);
                         wheel.started = true;
                         in_touch = true;
                     }
@@ -251,9 +313,11 @@ pub(super) fn scroll_and_zoom(app: &mut SoundApp, ui: &Ui, area: Rect, tl: Rect)
                 }
                 wheel.any = true;
                 wheel.momentum |= *source == egui::MouseWheelSource::Momentum;
-                wheel.has_alt |= alt;
-                wheel.has_shift |= modifiers.shift && !modifiers.command && !modifiers.ctrl;
-                wheel.has_other_mod |= modifiers.command || modifiers.ctrl || modifiers.shift;
+                if mode != WheelZoom::None {
+                    wheel.zoom = mode;
+                }
+                wheel.has_shift |= modifiers.shift && !modifiers.alt && !modifiers.command && !modifiers.ctrl;
+                wheel.has_other_mod |= mode == WheelZoom::None && (modifiers.command || modifiers.ctrl || modifiers.shift);
             }
         }
         let scrolling = i.is_scrolling();
@@ -263,38 +327,47 @@ pub(super) fn scroll_and_zoom(app: &mut SoundApp, ui: &Ui, area: Rect, tl: Rect)
         (i.smooth_scroll_delta, zoom, i.pointer.hover_pos(), scrolling, wheel)
     });
     let WheelFrame {
-        start_alt: wheel_start_alt,
-        has_alt: wheel_has_alt,
+        start_zoom: wheel_start_zoom,
+        zoom: wheel_frame_zoom,
         has_shift: wheel_has_shift,
         has_other_mod: wheel_has_other_mod,
         momentum,
         ..
     } = wheel;
     app.edit_layout.in_touch = wheel.in_touch;
-    // Latch Option/Alt-zoom for the active finger gesture so releasing Option before lifting fingers
-    // cannot leak vertical deltas into track scrolling; explicit Command/Ctrl or Shift overrides the
-    // latch, and a new Start event or gesture end resets it. The Shift pan latch below follows the same
-    // rule. A mouse wheel sends no Start or End: its latch holds only through the frames without a wheel
-    // event (the smoothing tail of the last notch), and a frame with wheel events takes its own modifiers.
-    // The inertia macOS sends after the fingers lift keeps what the swipe itself decided, whatever Option does by then.
-    let alt_zoom = if wheel_has_other_mod || zoom != 1.0 {
-        false
+    // Latch Option/Alt-zoom (horizontal, waveform, or MIDI) for the active finger gesture so releasing
+    // modifiers before lifting fingers cannot leak deltas into track scrolling or panning; explicit
+    // non-zoom Command/Ctrl or Shift overrides the latch, and a new Start event or gesture end resets it.
+    // The Shift pan latch below follows the same rule. A mouse wheel sends no Start or End: its latch
+    // holds only through the frames without a wheel event (the smoothing tail of the last notch), and
+    // a frame with wheel events takes its own modifiers. Inertia keeps what the swipe itself decided.
+    let prev_zoom = app.edit_layout.wheel_zoom;
+    // Control is one of egui's zoom keys, so a MIDI notch comes as zoom, also in the frames after it, which have no wheel
+    // event and only smooth the notch out.
+    let midi_wheel = wheel_frame_zoom == WheelZoom::Midi
+        || (momentum && app.edit_layout.wheel_zoom_swipe == WheelZoom::Midi)
+        || (scrolling && !wheel.any && prev_zoom == WheelZoom::Midi);
+    let pinch_or_cmd_zoom = zoom != 1.0 && !midi_wheel;
+    let wheel_zoom = if wheel_has_other_mod || pinch_or_cmd_zoom {
+        WheelZoom::None
     } else if momentum {
-        app.edit_layout.alt_swipe
+        app.edit_layout.wheel_zoom_swipe
     } else {
-        match wheel_start_alt {
-            Some(v) => v,
-            None if wheel.in_gesture || (scrolling && !wheel.any) => app.edit_layout.alt_zoom || wheel_has_alt,
-            None => wheel_has_alt,
+        match wheel_start_zoom {
+            Some(mode) => mode,
+            None if wheel_frame_zoom != WheelZoom::None => wheel_frame_zoom,
+            None if wheel.in_gesture || (scrolling && !wheel.any) => prev_zoom,
+            None => WheelZoom::None,
         }
     };
     if wheel.any && !momentum {
-        app.edit_layout.alt_swipe = alt_zoom;
+        app.edit_layout.wheel_zoom_swipe = wheel_zoom;
     }
-    app.edit_layout.alt_zoom = alt_zoom;
+    app.edit_layout.wheel_zoom = wheel_zoom;
+    let alt_zoom = wheel_zoom != WheelZoom::None;
     // Like the Option latch: held through a finger gesture and through the frames without a wheel event, while a
     // frame with a mouse wheel's events (no Start) takes its own modifiers.
-    let latched = wheel_start_alt.is_none() && !alt_zoom && scrolling && (wheel.in_gesture || !wheel.any);
+    let latched = wheel_start_zoom.is_none() && !alt_zoom && scrolling && (wheel.in_gesture || !wheel.any);
     let shift_pan = if latched { app.edit_layout.shift_pan || wheel_has_shift } else { wheel_has_shift };
     app.edit_layout.shift_pan = shift_pan;
     if !alt_zoom && shift_pan && delta.x == 0.0 && delta.y != 0.0 {
@@ -310,14 +383,40 @@ pub(super) fn scroll_and_zoom(app: &mut SoundApp, ui: &Ui, area: Rect, tl: Rect)
     // The view stands still in the frame of a press, so what was seen under the pointer is what gets pressed.
     let still = ui.input(|i| i.pointer.any_pressed());
     let Some(p) = pointer.filter(|_| !still && tl.is_positive() && ui.rect_contains_pointer(area)) else { return };
-    if alt_zoom {
+    if wheel_zoom != WheelZoom::None {
         // The zoom owns this frame's wheel movement: the insert list under the pointer, drawn after this, moves with
         // every key-less wheel event, and so would scroll once Option is let go mid-swipe or during the inertia.
-        ui.input_mut(|i| i.events.retain(|e| !matches!(e, egui::Event::MouseWheel { .. })));
-        if delta.y != 0.0 {
-            // In f64 and bounded, so one large frame is a large finite step the engine clamps, not an infinite one.
-            let factor = f64::from(zoom_speed * delta.y).clamp(-50.0, 50.0).exp();
-            let _ = app.engine.execute("view.zoom_by", &json!({"factor": factor, "width_px": tl.width()}));
+        ui.input_mut(|i| {
+            i.events.retain(|e| !matches!(e, egui::Event::MouseWheel { .. }));
+            i.smooth_scroll_delta = egui::Vec2::ZERO;
+        });
+        // In f64 and bounded, so one large frame is a large finite step the engine clamps, not an infinite one.
+        let exp_factor = |axis: f32| f64::from(zoom_speed * axis).clamp(-50.0, 50.0).exp();
+        match wheel_zoom {
+            WheelZoom::Horizontal if delta.y != 0.0 => {
+                let _ = app.engine.execute("view.zoom_by", &json!({"factor": exp_factor(delta.y), "width_px": tl.width()}));
+            }
+            WheelZoom::Waveform => {
+                // macOS transposes physical Shift+wheel Y deltas into X; fall back to X when Y is zero.
+                let axis = if delta.y != 0.0 { delta.y } else { delta.x };
+                if axis != 0.0 {
+                    let _ = app.engine.execute("view.waveform_zoom", &json!({"factor": exp_factor(axis)}));
+                }
+            }
+            WheelZoom::Midi => {
+                // On Windows/Linux Ctrl+Alt+wheel sets `command`, which egui turns into `zoom_delta()`.
+                let factor = if delta.y != 0.0 {
+                    Some(exp_factor(delta.y))
+                } else if zoom != 1.0 {
+                    Some(f64::from(zoom))
+                } else {
+                    None
+                };
+                if let Some(factor) = factor {
+                    let _ = app.engine.execute("view.midi_zoom", &json!({"factor": factor}));
+                }
+            }
+            _ => {}
         }
         return;
     }
@@ -352,6 +451,11 @@ fn pan(app: &mut SoundApp, px: f64) {
     }
 }
 
+/// How far this pass drags a scroll bar. The pass of a press can bring the pointer's way to the bar too, which is no drag.
+pub(super) fn bar_drag(resp: &egui::Response) -> egui::Vec2 {
+    if resp.drag_started() { egui::Vec2::ZERO } else { resp.drag_delta() }
+}
+
 /// Draw and drag the horizontal timeline scrollbar; its thumb reflects the visible sample range plus trailing space.
 pub(super) fn hscrollbar(app: &mut SoundApp, ui: &mut Ui, sb: Rect, tl: Rect) {
     let t = Tokens::current();
@@ -368,7 +472,7 @@ pub(super) fn hscrollbar(app: &mut SoundApp, ui: &mut Ui, sb: Rect, tl: Rect) {
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::ScrollBar, true, crate::localization::text("Scroll the timeline")));
     ui.painter().rect_filled(thumb, 3.0, t.scroll_thumb(t.panel_bg, resp.hovered() || resp.dragged()));
     if resp.dragged() {
-        let dx = resp.drag_delta().x / sb.width();
+        let dx = bar_drag(&resp).x / sb.width();
         let by_px = f64::from(dx) * total / s.edit.zoom.samples_per_px;
         pan(app, by_px);
     }
@@ -470,7 +574,7 @@ pub(crate) fn show_stopped(app: &mut SoundApp, ui: &Ui) {
 
 /// Edit-window auto-scroll mode for [`follow_mode_update`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum ScrollFollowMode {
+pub(crate) enum ScrollFollowMode {
     None,
     Page,
     Continuous,
@@ -478,7 +582,7 @@ pub(super) enum ScrollFollowMode {
 
 impl ScrollFollowMode {
     /// `center` pages like `page` here: Center Playhead has no behaviour of its own yet.
-    pub(super) fn parse(mode: &str) -> Self {
+    pub(crate) fn parse(mode: &str) -> Self {
         match mode {
             "page" | "center" => Self::Page,
             "continuous" => Self::Continuous,
@@ -504,7 +608,7 @@ pub(super) fn centered_scroll(pos: Samples, width_px: f32, samples_per_px: f64) 
 ///   until playback restarts or the mode is re-selected, or until the playhead catches up with the
 ///   middle of the window (the caller clears `hold` then). A zoom is no pan: the caller reports it
 ///   by passing the scroll it left as `last_scroll`, and the view is centred again.
-pub(super) fn follow_mode_update(mode: ScrollFollowMode, frame: FollowFrame, width_px: f32, samples_per_px: f64) -> (bool, Option<Samples>) {
+pub(crate) fn follow_mode_update(mode: ScrollFollowMode, frame: FollowFrame, width_px: f32, samples_per_px: f64) -> (bool, Option<Samples>) {
     match mode {
         ScrollFollowMode::None => (false, None),
         ScrollFollowMode::Page => follow_update(FollowFrame { mode_follow: true, ..frame }),
@@ -582,15 +686,15 @@ pub(super) fn follow_playhead(app: &mut SoundApp, tl: Rect) {
 
 /// One frame's inputs to [`follow_update`].
 #[derive(Clone, Copy)]
-pub(super) struct FollowFrame {
-    pub(super) playing: bool,
-    pub(super) mode_follow: bool,
-    pub(super) playhead_visible: bool,
-    pub(super) cur: Samples,
-    pub(super) last_scroll: Samples,
-    pub(super) last_follow_to: Option<Samples>,
-    pub(super) hold: bool,
-    pub(super) pos: Samples,
+pub(crate) struct FollowFrame {
+    pub(crate) playing: bool,
+    pub(crate) mode_follow: bool,
+    pub(crate) playhead_visible: bool,
+    pub(crate) cur: Samples,
+    pub(crate) last_scroll: Samples,
+    pub(crate) last_follow_to: Option<Samples>,
+    pub(crate) hold: bool,
+    pub(crate) pos: Samples,
 }
 
 /// Next follow state after observing one frame: `(hold, follow_to)`.

@@ -1,6 +1,6 @@
 # Where SoundCraft falls short of Pro Tools
 
-> **Last reviewed:** 2026-11-14 · **Last updated:** 2026-12-29 · **Change:** minor (G-01: on one Core Audio or ASIO device the input opens before the output, so monitoring waits one device buffer less; previously trivial: mix blocks follow the device callback, up to 512 samples; previously minor: G-02 shrunk: MIDI and instrument tracks play to external MIDI ports; previously trivial: G-04: built-in plugin parameters follow their lanes in steps of at most 64 samples; previously minor: G-01: with delay compensation on, takes line up with what was heard whatever latent plug-ins the session has; previously minor: G-01: monitored inputs are kept out of delay compensation, as in Pro Tools; previously minor: G-01: Setup › I/O routes named output paths to hardware channels, sends go to output paths as well as busses, and I/O Setup's Default restores the default output paths; previously trivial: G-14: the tests run on Windows and macOS in CI; previously minor: G-06: long imports play from disk at once; previously trivial: G-03: embedded AAF import now keeps gain lines, linear fades and markers; previously trivial: G-01: the open input says when it does not run at the chosen buffer; previously trivial: G-01: Window › System Usage also shows the dropouts the audio device reported (xruns); previously trivial: G-19: what of the shared craft-libs UI layer is done, and the hours left per phase; previously trivial: G-01: record-enable no longer forces input monitoring; Options > Monitor Input on Record-Enabled Tracks turns it back on, #42; previously minor: G-07: phase-1 mix-engine verification harness; previously minor: G-05: AU editors (#501); previously minor: G-02: `setup.midi_input_devices` switches the devices in the app; previously minor: G-19: the shared craft-libs UI layer is listed, with its phases; previously minor: G-01: latency reporting; previously minor: G-09: the zh-Hans catalog now covers the fixed UI strings, with a Han fallback and a web subset; previously minor: G-05: the signed macOS app and CLI carry the plugin-loading entitlements; previously minor: G-01: the Playback Engine shows the current device choice after a command changes it, and a buffer size the driver does not take is reported; previously trivial: G-04: Number of Loops accepts up to 1,000; crossfade remains open; previously minor: G-06: recording to disk is done (#84, long takes #888); streaming sources remain; previously minor: G-02 shrunk: MIDI input devices work; G-03: strict external-WAV AAF import; previously minor: G-05: plugin editors on Linux/X11; previously trivial: G-09: the pt-BR catalog now covers helper-passed tooltips, the status bar, the remove-session prompt and engine error text; G-08: Frequency Shifter, 28 processors; G-04: volume automation read at every sample, #1354; G-01: `setup.playback_engine` applies the device buffer in the desktop app; G-04: Clip Looping crossfade and loop count) · **Target:** Avid Pro Tools Ultimate 2026.4.1
+> **Last reviewed:** 2026-11-14 · **Last updated:** 2026-12-31 · **Change:** minor (G-01: on one Core Audio or ASIO device the input opens before the output, so monitoring waits one device buffer less; previously minor: G-03: AAF songs whose WAVs have several sample rates come in; previously minor: G-01: a directly chosen ALSA `hw:` interface opens every output; previously minor: G-01: the output opens at the chosen rate on interfaces that offer only their full width; previously minor: G-02: the MIDI Keyboard window plays and records through the live MIDI path, from the mouse (primary button), the computer keyboard and `midi.keyboard_send`; previously trivial: G-02: Setup › MIDI › MIDI Studio opens Audio MIDI Setup on macOS; previously trivial: mix blocks follow the device callback, up to 512 samples; previously minor: G-02 shrunk: MIDI and instrument tracks play to external MIDI ports; previously trivial: G-04: built-in and CLAP plugin parameters follow their lanes in steps of at most 64 samples; previously minor: G-01: with delay compensation on, takes line up with what was heard whatever latent plug-ins the session has; previously minor: G-01: monitored inputs are kept out of delay compensation, as in Pro Tools; previously minor: G-01: Setup › I/O routes named output paths to hardware channels, sends go to output paths as well as busses, and I/O Setup's Default restores the default output paths; previously trivial: G-14: the tests run on Windows and macOS in CI; previously minor: G-06: long imports play from disk at once; previously trivial: G-03: embedded AAF import now keeps gain lines, linear fades and markers; previously trivial: G-01: the open input says when it does not run at the chosen buffer; previously trivial: G-01: Window › System Usage also shows the dropouts the audio device reported (xruns); previously trivial: G-19: what of the shared craft-libs UI layer is done, and the hours left per phase; previously trivial: G-01: record-enable no longer forces input monitoring; Options > Monitor Input on Record-Enabled Tracks turns it back on, #42; previously minor: G-07: phase-1 mix-engine verification harness; previously minor: G-05: AU editors (#501); previously minor: G-02: `setup.midi_input_devices` switches the devices in the app; previously minor: G-19: the shared craft-libs UI layer is listed, with its phases; previously minor: G-01: latency reporting; previously minor: G-09: the zh-Hans catalog now covers the fixed UI strings, with a Han fallback and a web subset; previously minor: G-05: the signed macOS app and CLI carry the plugin-loading entitlements; previously minor: G-01: the Playback Engine shows the current device choice after a command changes it, and a buffer size the driver does not take is reported; previously trivial: G-04: Number of Loops accepts up to 1,000; crossfade remains open; previously minor: G-06: recording to disk is done (#84, long takes #888); streaming sources remain; previously minor: G-02 shrunk: MIDI input devices work; G-03: strict external-WAV AAF import; previously minor: G-05: plugin editors on Linux/X11; previously trivial: G-09: the pt-BR catalog now covers helper-passed tooltips, the status bar, the remove-session prompt and engine error text; G-08: Frequency Shifter, 28 processors; G-04: volume automation read at every sample, #1354; G-01: `setup.playback_engine` applies the device buffer in the desktop app; G-04: Clip Looping crossfade and loop count) · **Target:** Avid Pro Tools Ultimate 2026.4.1
 
 Every known shortfall, one entry each, ranked by how much it stops a Pro Tools user from doing
 real work in SoundCraft. This is the work list: pick from the top. Rows marked **alpha blocker**
@@ -15,7 +15,7 @@ When you close a gap, delete its entry (or shrink it) in the same PR, and bump t
 
 | # | Gap | Dimension | Doc | Est. (h) |
 |---|---|---|---|---:|
-| G-01 | **Alpha blocker.** Output routing to named paths within the main mix's width on every system, and to every interface output on Core Audio, and on WASAPI through further output devices; no input mapping or duplex low-latency path (device, rate and buffer choice done; ASIO opt-in) | Hardware | [hardware-parity.md](hardware-parity.md) | 15–25 |
+| G-01 | **Alpha blocker.** Output routing to named paths within the main mix's width on every system, and to every interface output on Core Audio, on a directly chosen ALSA interface, and on WASAPI through further output devices; no input mapping or duplex low-latency path (device, rate and buffer choice done; ASIO opt-in) | Hardware | [hardware-parity.md](hardware-parity.md) | 15–25 |
 | G-02 | **Alpha blocker.** MIDI devices: virtual input tested; physical record/playback checks on current macOS and Windows builds remain; tracks play to external MIDI ports (checked on macOS with a hardware synth, and on Windows with virtual ports and a TASCAM Model 12 over USB). No thru to gear, clock or loop/merge recording | Hardware / MIDI | [hardware-parity.md](hardware-parity.md) | 8–15 |
 | G-03 | **Alpha blocker.** Session exchange remains incomplete (AAF import of external WAV, linked MXF and embedded PCM; OMF import of embedded PCM; no AAF/OMF export or `.ptx`) | File formats | [file-format-parity.md](file-format-parity.md) | 50–90 |
 | G-04 | Open correctness bugs in features counted as done (~25 issues) | Stability | this file | 25–40 |
@@ -44,7 +44,7 @@ When you close a gap, delete its entry (or shrink it) in the same PR, and bump t
 
 - **Done (2026-10-12):** Setup › Playback Engine chooses the audio system, output and input
   device, sample rate and device buffer size (kept with the preferences, per machine; `ui.audio_device`
-  for agents); f32 and 16/32-bit integer devices; ASIO behind the opt-in `asio` build feature
+  for agents); f32 and 16/24/32-bit integer devices; ASIO behind the opt-in `asio` build feature
   (verified on Windows with an SSL 2+ at 128 samples).
 - **Done (2026-10-25):** `setup.playback_engine` and `setup.hardware` apply `device` (the output
   name) and `buffer_size` in the desktop app on the same path as the Playback Engine window
@@ -55,13 +55,15 @@ When you close a gap, delete its entry (or shrink it) in the same PR, and bump t
 - **Done (2026-11-25):** Setup › I/O maps named output paths to physical channels, and track
   output selectors assign them; I/O Setup edits reroute the open stream. Core Audio opens all of
   an interface's outputs, so paths reach outputs past the main mix; an interface that offers only
-  its full width opens at the rate it runs at, and the mix resamples. On an RME Fireface UFX with a
+  its full width opens all of them at the chosen rate. On an RME Fireface UFX with a
   cable from outputs 3–4 to inputs 5–6, a track on a stereo path at channel 3 is heard on outputs
   3–4; moving the path to channel 7 while it plays silences them, and moving it back restores
   them. Paths on ADAT outputs 17–18 and 21–22 (past the 16-channel main) play at the track's level.
   The assignment survives save and reopen. With a 2-channel output device, I/O Setup marks the
-  path Unavailable and playback goes on. Other hosts open only the main mix's width, so a path
-  there must fit within it.
+  path Unavailable and playback goes on. A directly chosen ALSA `hw:` interface (other than the
+  loopback card) also opens every output, though not yet verified on hardware. Other hosts and
+  ALSA devices behind a sound server (or the loopback card) open only the main mix's width, so a
+  path there must fit within it.
   A bounce of the main mix (File › Bounce Mix, `soundcraft-cli run --bounce`) renders what reaches
   the main path and nothing else: tracks and sends assigned to other paths are left out, even a
   path that shares the main path's channels, so such a bounce can differ from what playback
@@ -86,6 +88,24 @@ When you close a gap, delete its entry (or shrink it) in the same PR, and bump t
   automatically, as Pro Tools suspends it on record-enabled and TrackInput tracks (Reference Guide
   p.1504), so a latent plugin on another track no longer delays what the performer hears (#1754).
   On macOS with an RME UFX at 256 frames and a 71-sample plugin elsewhere: 950 → 879 samples.
+  On a path that shares the main mix's channels (directly, or through other paths the track
+  plays on), the input waits as long as its copy on the main mix does: at once when it goes there
+  directly, else through a subgroup's alignment, by the earliest way; then the master inserts. So it
+  is heard once there. Known limits: the return of an aux the monitored input feeds is not waited for, so it
+  comes later than the dry input by the slowest aux return's latency in the session. For a reverb
+  that is extra pre-delay; for a track sent both to the main mix and to a subgroup that returns it
+  there, it is a comb: while monitoring, route the track only through the subgroup. Delay
+  compensation counts one aux level, so through two auxes in a row playback is late as well, and
+  a cue on the main mix's channels lines up only one aux level deep.
+  Switching monitoring or arming, or changing a heard track's way to the main mix, during playback
+  never plays anything twice on such a path: its delay lines are written ahead, so a change only
+  moves where new frames go. A longer wait leaves that much silence; a shorter one drops that much
+  of what was waiting (input heard just before the change, or the clip at a punch-in, as before).
+  Where a track may hear its input (its monitor switch on, or record-armed with Monitor Input on
+  Record-Enabled Tracks) and a named output path other than the main mix's own shares the main
+  mix's channels, the whole session lines up with these strip delay lines; otherwise the
+  independent-path plan does. Arming or monitoring such a track during playback therefore switches
+  the whole session between the two.
   Options › Low Latency Monitoring (p.785, hardware-mixer monitoring) mutes SoundCraft's own copy of a
   monitored input when one interface both records and plays, its effect sends included. SoundCraft can't
   switch on an interface's own monitor mix, and with two devices the option does nothing.
@@ -93,6 +113,16 @@ When you close a gap, delete its entry (or shrink it) in the same PR, and bump t
   buffer duration, average and peak) and counts late callbacks (dropouts) and the
   dropouts the device reported (xruns), or says that the audio system does not report them (WASAPI
   playback); `ui.audio_load` for agents.
+- **Done (2026-11-25):** the output opens at the chosen rate also on a device that offers it only
+  with more channels than the mix, instead of the rate the device happens to run at. On macOS an
+  RME Fireface UFX lists one 30-channel configuration: asked for 48 kHz while running at 44.1 kHz,
+  it opened the output at 44.1 kHz, the input then switched it to 48 kHz and the output stream
+  ended (silent takes, or recording stopped). It now opens at 48 kHz and records. On macOS a
+  device that runs at another rate (UFX, BlackHole, the built-in speakers) is switched by a
+  throwaway stream first, so the stream that plays is not ended by the device's late report of the
+  switch; other systems send no such report and open without that step. When a stream at the
+  chosen rate will not build or start, the device's default configuration is tried before the
+  silent clock, and the mix plays resampled.
 - **Done (2026-11-25):** the Playback Engine shows the current choice when `ui.audio_device` or
   `setup.playback_engine` changed it while the window was closed or open, and Apply no longer puts
   an earlier choice back. Closing the window from the menu discards unapplied edits, as its close
@@ -140,7 +170,7 @@ When you close a gap, delete its entry (or shrink it) in the same PR, and bump t
   sample early at 64, 256 and 1024 frames.
   cpal 0.18's Core Audio capture and playback times count the buffer and safety offset twice, so
   there the stream clock is the callback's host time moved by the device latency alone.
-- **Done (2026-12-29):** where the audio system calls a device's callbacks in the order its streams
+- **Done (2026-12-31):** where the audio system calls a device's callbacks in the order its streams
   opened (ASIO, Core Audio) and the input and output are one device (by the audio system's device
   id, so a Bluetooth headset's two devices of one name are two), the input opens before the output,
   at launch, on Apply and on Reconnect, at the rate the output opens at. The output callback then
@@ -152,9 +182,10 @@ When you close a gap, delete its entry (or shrink it) in the same PR, and bump t
   the first record or monitor. An input opened this way that goes away while unused is closed
   without a word and opens again on the next record or monitor; on ASIO a later input opens on the
   driver that plays. The tuner listens to that input and leaves it open when it closes (UFX: the
-  same 1154 after the tuner opened and closed).
-- **Missing:** full hardware input mapping in I/O Setup, outputs past the main mix's width on ASIO, ALSA
-  and the web, one duplex stream on one clock (input and output are still separate cpal streams),
+  same 1154 after the tuner opened and closed). A reopen after a device reset opens the input
+  after the output, as before.
+- **Missing:** full hardware input mapping in I/O Setup, outputs past the main mix's width on ASIO,
+  ALSA devices behind a sound server and the web, one duplex stream on one clock (input and output are still separate cpal streams),
   ASIO in official builds (owner decision: Steinberg's SDK is proprietary or GPLv3), JACK, and
   verification on Linux. Mix blocks follow the device callback, up to 512 samples.
 - **Evidence:** code above; issue #42
@@ -179,14 +210,21 @@ When you close a gap, delete its entry (or shrink it) in the same PR, and bump t
   measured. See [MIDI input verification](midi-input.md#midi-input-verification). Current hardware checks and
   Windows record-and-playback verification are still needed.
 - **Done (2026-11-25):** in the app, `setup.midi_input_devices` switches the devices themselves, as
-  the Playback Engine's switches do, and replies with each device's state (#1753). Headless, it
-  still only stores the names in the session and replies `applied: false`.
+  the Playback Engine's switches do, and replies with each device's state (#1753).
+- **Done (2026-12-25):** without the window, `soundcraft-cli` and headless MCP list and switch the
+  devices with the same command, and play and record MIDI for a given time (`transport.play` and
+  `transport.record` with `seconds`, `crates/playback/src/headless.rs`).
+- **Done (2026-11-25):** the MIDI Keyboard window plays what is clicked through the live MIDI path,
+  as an input listed as "MIDI Keyboard" (id `soundcraft:midi-keyboard`, which no device takes):
+  record-enabled and monitored instruments play it and a MIDI pass records it, also with no MIDI
+  device connected (#1752). Its keys play from the computer keyboard too (focus a key, hold Space
+  or Enter), and `midi.keyboard_send` plays it without the GUI.
 - **Done (2026-11-26):** MIDI output to external gear: MIDI and instrument tracks play their clips
   to one port and channel each (`track.midi_output`, session flags `midi.out.<track id>`), through
   the clip walk the instrument path uses, on the shared MIDI output worker
   (`crates/playback/src/sync_output.rs`, `track_midi.rs`). MIDI Track Offsets and delay
   compensation apply; start and locate chase controllers and programs; Stop sends Note-Offs,
-  pedal up and All Notes Off; MIDI-track mute, solo and mute automation silence the output;
+  pedal up and All Notes Off; mute, solo and mute automation, also of a VCA Master, silence the output;
   All MIDI Notes Off reaches the ports; routing changes while playing lift a pedal left behind
   and chase the arriving track; a missing port reads "unavailable" on the selector and in the
   status line, with its tracks named, and an unplugged port is noticed and reopened. User guide:
@@ -195,11 +233,14 @@ When you close a gap, delete its entry (or shrink it) in the same PR, and bump t
   software synth, and on Linux to an ALSA sequencer client (`aseqdump`); no hardware synth on
   Linux yet.
 - **Missing:** MIDI Thru to external gear, note chasing, a default program and bank per track,
-  several destinations per track, MIDI mute and solo on instrument tracks, the Global MIDI
+  several destinations per track, a separate MIDI mute and solo on instrument tracks, the Global MIDI
   Playback Offset, MIDI clock/MTC out, loop and merge recording (a MIDI take replaces what it covers; a loop pass piles every
   pass into one clip), audition from the MIDI editor (`midi_editor.rs:288`), MIDI
-  input on FreeBSD and the web. `setup.midi_studio` still only stores names
-  in the session.
+  input on FreeBSD and the web. `setup.midi_input_devices` switches the devices in the app (and
+  without the window for that run). Setup › MIDI › MIDI Studio opens Audio MIDI Setup
+  on macOS, whose device names SoundCraft lists, as in Pro Tools (Reference Guide p.196); Windows
+  and Linux have no MIDI Studio Setup window (custom names for MIDI ports and instruments, p.201–203)
+  and the item says so; `setup.midi_studio`'s `devices` list is still only names in the session.
 - **Impact:** you can play and record a keyboard and play hardware synths from tracks, but not
   play them live through SoundCraft or sync other gear.
 - **Estimate:** ≈ 8–15 h (thru, note chasing and default programs, clock out, merge/loop takes,
@@ -217,10 +258,12 @@ When you close a gap, delete its entry (or shrink it) in the same PR, and bump t
 - OMF 2.0 files with embedded PCM (up to 1 GiB, 16 MiB of audio per source) go through the same import (#1503).
 - Edits of mono OP-Atom MXF recordings are linked by file package (#1946). The recording is found in
   the chosen media folder or the Media Folders. One that isn't there keeps its edits and comes online later.
+- Songs whose files have several sample rates come in: WAVs and embedded audio at another rate than
+  the song are converted and named in the notes. An MXF recording at another rate is left out.
 - **Missing:** for AAFs with external media, clip gain, fades, transitions, markers and split channels
   (one channel of a stereo file); for embedded media, compressed essence, nested compositions with
   more than one edit or with gaps, and marker colors; transition curves other than linear and
-  equal-power, plugin and pan automation, mixed-rate AAF import, AAF export; OMF import of external media files and OMF export; opening or saving `.ptx`/`.ptf`; Media
+  equal-power, plugin and pan automation, AAF export; OMF import of external media files and OMF export; opening or saving `.ptx`/`.ptf`; Media
   Composer–compatible sessions (#40). Our session format is `.scraft` JSON.
 - **Impact:** a main-format requirement for beta. AAF support depends on media and edit types. Exporting a session back to editorial remains open.
 - **Estimate:** AAF/OMF import + export ≈ 50–90 h (FilmCraft already writes AAF/OMF; we can learn
@@ -238,10 +281,10 @@ render block, matching track faders. A breakpoint at the next block no longer ra
 block, and ramps reach their last-sample value. Regression tests cover nonzero render starts,
 one-sample callbacks and several block sizes. Since #1354, track and master volume automation is read at
 every sample, so its interior breakpoints no longer depend on the block. So is the automation of send levels.
-Built-in plugins follow their parameter lanes in steps of at most 64 samples of the timeline (reverb size,
-some EQ gains and the de-esser also smooth themselves call by call, so they still differ a little with the
-block). A parameter that moves the plugin's delay, such as the compressor's lookahead, is still read once
-per block, and so are the parameters of hosted plugins.
+Built-in and CLAP plugins follow their parameter lanes in steps of at most 64 samples of the timeline (reverb
+size, some EQ gains and the de-esser also smooth themselves call by call, so they still differ a little with
+the block). A built-in parameter that moves the plugin's delay, such as the compressor's lookahead, is still
+read once per block, and so are the parameters of VST3 plugins and Audio Units.
 
 disabled for producing NaN or infinity. Subsequent blocks compensate only for healthy inserts;
 regression tests verify rendered impulse timing, retained healthy latency and reset/retry at
@@ -423,7 +466,8 @@ missing. Out of scope unless the owner decides otherwise.
 
 | Date | Change | Summary |
 |---|---|---|
-| 2026-12-29 | minor | G-01: on one Core Audio or ASIO device the input opens before the output (by device id), so the monitor round trip is one buffer shorter (RME UFX, Core Audio); ASIO4ALL placement not yet re-measured; estimates unchanged |
+| 2026-12-31 | minor | G-01: on one Core Audio or ASIO device the input opens before the output (by device id), so the monitor round trip is one buffer shorter (RME UFX, Core Audio); ASIO4ALL placement not yet re-measured; estimates unchanged |
+| 2026-12-30 | minor | G-01: a directly chosen ALSA `hw:` interface (not the loopback card) opens every output, unverified on hardware; outputs past the main mix's width remain on ASIO, ALSA devices behind a sound server and the web; estimates unchanged |
 | 2026-12-25 | minor | G-01: further output devices on WASAPI, for interfaces that Windows shows as one device per pair of outputs; outputs past the main mix's width remain on ASIO, ALSA and the web; estimates unchanged |
 | 2026-12-24 | minor | G-02 shrunk: MIDI and instrument tracks play to external MIDI ports (macOS and Windows checked, Linux to an ALSA sequencer client); thru, note chasing, default programs, clock and loop/merge recording remain; estimate 8–15 h |
 | 2026-12-23 | minor | G-01: with delay compensation on, takes line up with what was heard whatever latent plug-ins the session has; estimates unchanged |
@@ -439,8 +483,11 @@ missing. Out of scope unless the owner decides otherwise.
 | 2026-12-10 | minor | G-05 shrunk: AU editors (Cocoa views) hosted (#501); estimate ≈ 4–9 h |
 | 2026-12-09 | minor | G-19: add the shared craft-libs UI layer (menus, keymap, dialogs, theme tokens, generic widgets) in six phases, ≈ 70–115 h, none an alpha blocker; what is shared already is listed; Phases 0–2 (≈ 25–35 h) are inside G-19's estimate, Phases 3–5 (≈ 50–80 h) come on top. G-19 estimate unchanged |
 | 2026-12-08 | minor | G-01: latency reporting (Playback Engine, `ui.audio_device`, `setup.playback_engine`); record-offset compensation remains; estimates unchanged |
+| 2026-11-29 | trivial | G-02: Setup › MIDI › MIDI Studio opens Audio MIDI Setup on macOS and says it is not available elsewhere; estimates unchanged |
 | 2026-11-28 | minor | G-05: library-validation and unsigned-executable-memory entitlements for the macOS app and CLI, so signed builds load third-party plugins (#153, #149); G-05 estimate ≈ 9–14 h |
+| 2026-11-25 | minor | G-02: the MIDI Keyboard window plays and records like a MIDI device (#1752); estimates unchanged |
 | 2026-11-25 | minor | G-01: Core Audio places takes by the host time and the device latency (cpal 0.18 counts the buffer and safety offset twice); 1 sample early on an RME UFX at 64–1024 frames; estimates unchanged |
+| 2026-11-25 | minor | G-01: the output opens at the chosen rate on a device that offers it only wider than the mix (macOS, RME UFX); estimates unchanged |
 | 2026-11-25 | minor | G-01: the Playback Engine shows the current device choice after a command changes it, and Apply keeps it; a buffer size the driver does not take is reported, with the driver's range (#1757); estimates unchanged |
 | 2026-11-24 | minor | G-01: record-offset compensation from device timing, with a per-machine record offset; estimates unchanged |
 | 2026-11-23 | trivial | G-04: Clip Looping Number of Loops accepts up to 1,000; crossfade remains open; estimates unchanged |

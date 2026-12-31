@@ -13,7 +13,7 @@ const PLUGIN_COLUMN_W: f32 = 75.0;
 /// The track colour strip at the left of each track header.
 pub(super) const STRIP_W: f32 = 14.0;
 
-/// The row under the rulers that holds the column titles, when any column is shown.
+/// The strip under the rulers that holds the view selector and the column titles.
 pub(super) const COLUMN_TITLES_H: f32 = 16.0;
 
 /// An optional Edit-window column: view id, menu label, title and width.
@@ -127,16 +127,16 @@ pub struct EditLayout {
     pub(super) fingers: super::scroll::Fingers,
     /// What was selected before the press on the timeline that goes on, and whether a pinch takes that press back.
     #[serde(skip)]
-    pub(super) selected_before: Option<(Vec<serde_json::Value>, bool)>,
+    pub(crate) selected_before: Option<(Vec<serde_json::Value>, bool)>,
     /// This frame's marker lines, worked out once for the window and every lane.
     #[serde(skip)]
     pub(super) marker_lines: super::overlay::MarkerLines,
-    /// Whether the active wheel/trackpad scroll gesture is Option/Alt-zooming the timeline.
+    /// Which zoom axis the active Option/Alt wheel/trackpad gesture owns.
     #[serde(skip)]
-    pub(super) alt_zoom: bool,
-    /// Whether the last finger swipe Option/Alt-zoomed: the inertia after it keeps that.
+    pub(super) wheel_zoom: super::scroll::WheelZoom,
+    /// Which zoom axis the last finger swipe owned, kept through its OS inertia.
     #[serde(skip)]
-    pub(super) alt_swipe: bool,
+    pub(super) wheel_zoom_swipe: super::scroll::WheelZoom,
     /// Between the `Start` and `End` of a wheel/trackpad gesture (a mouse wheel has neither).
     #[serde(skip)]
     pub(super) in_touch: bool,
@@ -149,6 +149,12 @@ impl EditLayout {
     pub(crate) fn cancel_middle_pan(&mut self) {
         self.middle_pan = None;
         self.middle_pan_frame = false;
+        self.fingers.clear();
+    }
+
+    /// What is held down, and where a stop left the view, belong to the session that was replaced.
+    pub(crate) fn forget_presses(&mut self) {
+        (self.press_view, self.stopped, self.selected_before) = (None, None, None);
         self.fingers.clear();
     }
 

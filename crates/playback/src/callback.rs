@@ -7,7 +7,7 @@ use super::{
 use super::{OLD_SESSIONS, SyncSender, sync_channel};
 use soundcraft_dsp::ParamAdmission;
 use soundcraft_dsp::offline::LiveKernel;
-use soundcraft_mix::{LiveMidi, Parts, PartsMaker, PreparedSendSession, main_first_channel, midi_port_bit, midi_thru};
+use soundcraft_mix::{LiveMidi, MAX_CHANNELS, Parts, PartsMaker, PreparedSendSession, main_first_channel, midi_port_bit, midi_thru};
 use soundcraft_model::{ChannelFormat, TrackKind, TrackPlugins};
 use std::sync::{Mutex, MutexGuard, TryLockError, Weak};
 
@@ -16,8 +16,13 @@ use std::sync::{Mutex, MutexGuard, TryLockError, Weak};
 pub(crate) struct Fault {
     /// A block panicked: output stays silent from then on.
     pub(crate) failed: AtomicBool,
-    /// The device went away or the stream was invalidated: only a reconnect can restore audio.
+    /// The device went away or the stream was invalidated: a reconnect restores audio, and with
+    /// `reset` the UI reopens the device itself.
     pub(crate) gone: AtomicBool,
+    /// Set with `gone` when the stream was invalidated on a device that is still present (cpal's
+    /// `StreamInvalidated` on any audio system, such as an ASIO driver's reset request), so the UI
+    /// can reopen it without asking the user.
+    pub(crate) reset: AtomicBool,
     /// The device stopped asking for audio while playing (reported as `Stalled`): only a
     /// reconnect can restore audio, as for a lost stream. Kept on every audio system, from one
     /// observation: on Windows (WASAPI, a Model 12 just replugged) Play was accepted after the
@@ -29,8 +34,18 @@ pub(crate) struct Fault {
     pub(crate) beats: std::sync::atomic::AtomicU64,
     /// One more than `beats` was where the output was last found stalled; 0 if it never was.
     pub(crate) stalled_at: std::sync::atomic::AtomicU64,
-    /// The UI has been told.
+    /// Frames an ASIO output has asked for so far, to tell a clock that stopped keeping time.
+    #[cfg(all(windows, feature = "asio"))]
+    pub(crate) asio_frames: std::sync::atomic::AtomicU64,
+    /// The UI has been told of a bug or a lost device.
     reported: AtomicBool,
+    /// The UI has been told of a stall or a slow clock since the transport last started
+    /// ([`Fault::playing_again`]). Apart from `reported`, so a second Play on a stream that is
+    /// still slow is stopped again, and a device lost later is still told.
+    clock_reported: AtomicBool,
+    /// The UI has been told of a reset. Apart from `reported`, so a reset that follows a stall or a
+    /// slow clock already reported is still told once: the UI reopens the device on a reset.
+    reset_reported: AtomicBool,
     /// Underruns the device reported, callbacks that overran their buffer period, and the worst
     /// callback's share of its buffer time (‰), since the stream opened or the last
     /// [`Player::take_health`], and the device callbacks in that time.
@@ -38,6 +53,8 @@ pub(crate) struct Fault {
     late_callbacks: std::sync::atomic::AtomicU64,
     worst_load: AtomicU32,
     callbacks: std::sync::atomic::AtomicU64,
+    /// Underruns the device reported since the stream opened; [`Player::take_health`] leaves it.
+    dropouts: std::sync::atomic::AtomicU64,
 }
 
 /// How the realtime audio path keeps up, for the UI and for stress tests: since the output
@@ -69,19 +86,43 @@ impl Fault {
         self.failed.load(Ordering::Relaxed) || self.gone.load(Ordering::Relaxed) || self.stalled.load(Ordering::Relaxed)
     }
 
-    /// What stopped the output, once.
-    pub(crate) fn trouble(&self, stalled: bool) -> Option<OutputTrouble> {
+    /// The stream was lost; `reset` when it asked to be rebuilt on a present device. The first
+    /// lost-stream error classifies the loss, as on the input (`record.rs`): a device that went
+    /// away and then reports an invalidated stream stays a lost device, not a reset to reopen.
+    pub(crate) fn note_lost(&self, reset: bool) {
+        if !self.gone.load(Ordering::Acquire) {
+            // Set before `gone`, so a reader that sees `gone` also sees whether it was a reset.
+            self.reset.store(reset, Ordering::Relaxed);
+            self.gone.store(true, Ordering::Release);
+        }
+    }
+
+    /// A new Play starts: a stall or a slow clock is told again if it is still there. A bug, a
+    /// lost device and a reset stay told once.
+    pub(crate) fn playing_again(&self) {
+        self.clock_reported.store(false, Ordering::Relaxed);
+    }
+
+    /// What stopped the output, once; a reset once more after any other trouble, and a stall or
+    /// slow clock once for each Play. `clock` is what the watch on the device's callbacks found,
+    /// if anything.
+    pub(crate) fn trouble(&self, clock: Option<OutputTrouble>) -> Option<OutputTrouble> {
         let trouble = if self.failed.load(Ordering::Relaxed) {
             OutputTrouble::Bug
-        } else if self.gone.load(Ordering::Relaxed) {
-            OutputTrouble::Gone
-        } else if stalled || self.stalled.load(Ordering::Relaxed) {
+        } else if self.gone.load(Ordering::Acquire) {
+            if self.reset.load(Ordering::Relaxed) { OutputTrouble::Reset } else { OutputTrouble::Gone }
+        } else if clock == Some(OutputTrouble::Stalled) || self.stalled.load(Ordering::Relaxed) {
             // Kept: the stall is measured only while playing, and the transport stops on it.
             self.stalled.store(true, Ordering::Relaxed);
-            OutputTrouble::Stalled
+            return (!self.clock_reported.swap(true, Ordering::Relaxed)).then_some(OutputTrouble::Stalled);
         } else {
-            return None;
+            let clock = clock?;
+            return (!self.clock_reported.swap(true, Ordering::Relaxed)).then_some(clock);
         };
+        if trouble == OutputTrouble::Reset {
+            self.reported.store(true, Ordering::Relaxed);
+            return (!self.reset_reported.swap(true, Ordering::Relaxed)).then_some(trouble);
+        }
         (!self.reported.swap(true, Ordering::Relaxed)).then_some(trouble)
     }
 
@@ -100,15 +141,22 @@ impl Fault {
     }
 
     /// The stream reported an error (on the audio thread or another). A lost stream is recorded
-    /// as gone; a transient xrun is counted and the stream keeps playing. True for an xrun.
+    /// as gone (or, for an invalidated stream on a present device, as a reset: see
+    /// [`Fault::note_lost`]); a transient xrun is counted and the stream keeps playing. True for an
+    /// xrun.
     pub(crate) fn note_stream_error(&self, e: &cpal::Error) -> bool {
         if devices::stream_lost(e) {
-            self.gone.store(true, Ordering::Relaxed);
+            self.note_lost(devices::stream_reset(e));
         } else if e.kind() == cpal::ErrorKind::Xrun {
             self.xruns.fetch_add(1, Ordering::Relaxed);
+            self.dropouts.fetch_add(1, Ordering::Relaxed);
             return true;
         }
         false
+    }
+
+    pub(crate) fn dropouts(&self) -> u64 {
+        self.dropouts.load(Ordering::Relaxed)
     }
 
     pub(crate) fn health(&self) -> AudioHealth {
@@ -131,6 +179,43 @@ impl Fault {
         }
     }
 }
+
+/// Some ASIO drivers keep calling back sporadically after USB removal. Count actual device frames
+/// over a full stall interval so those callbacks cannot indefinitely mask a dead audio clock.
+/// `seen` holds the frames at the window's start, when it started, and the last look. A look
+/// further apart than [`ASIO_LOOK_GAP`] from the last one starts a new window: the machine slept
+/// or the app ran no frames, and the frames since then say nothing about the time before.
+#[cfg(any(test, all(windows, feature = "asio")))]
+pub(crate) fn asio_clock_slow(
+    seen: &mut Option<(u64, std::time::Instant, std::time::Instant)>,
+    frames: u64,
+    now: std::time::Instant,
+    rate: u32,
+    playing: bool,
+) -> bool {
+    if !playing || seen.is_some_and(|(_, _, looked)| now.saturating_duration_since(looked) > ASIO_LOOK_GAP) {
+        *seen = None;
+    }
+    if !playing {
+        return false;
+    }
+    let (previous, since, _) = *seen.get_or_insert((frames, now, now));
+    if let Some((_, _, looked)) = seen {
+        *looked = now;
+    }
+    let elapsed = now.saturating_duration_since(since);
+    if elapsed < STALL {
+        return false;
+    }
+    *seen = Some((frames, now, now));
+    // Allow normal callback jitter and brief load spikes; only a severe, sustained slowdown counts.
+    (frames.wrapping_sub(previous) as f64) < f64::from(rate) * elapsed.as_secs_f64() * 0.5
+}
+
+/// Looks at an ASIO output's frames further apart than this start its window afresh (see
+/// [`asio_clock_slow`]).
+#[cfg(any(test, all(windows, feature = "asio")))]
+pub(crate) const ASIO_LOOK_GAP: std::time::Duration = std::time::Duration::from_millis(2_500);
 
 /// How long a playing output may go without a block before it counts as stalled.
 #[cfg(not(target_arch = "wasm32"))]
@@ -305,6 +390,8 @@ pub(crate) struct AudioState {
     next: Samples,
     /// Rounds of the loop the render has begun and the playhead has not.
     rounds_ahead: u8,
+    /// Whether the render has gone round the loop since Play or Locate.
+    wrapped: bool,
     playing: bool,
     rendered_since_reset: bool,
     path_transfer: Option<(PathTransfer, Arc<PublicationSlot>)>,
@@ -362,6 +449,10 @@ pub(crate) struct AudioState {
     recording: bool,
     /// The range the recording punches into ([`crate::Player::set_punch`]).
     punch: Option<Range>,
+    /// The takes of busses the recording fills ([`crate::Player::record_busses`]).
+    taps: Option<Arc<[record::BusTap]>>,
+    /// Scratch for them: a block of the widest bus, planar and interleaved.
+    tapped: (Vec<Vec<f32>>, Vec<f32>),
     midi: Option<Arc<midi::MidiFeed>>,
     /// Live MIDI events not played yet, of this callback and earlier ones ([`MIDI_WAITING`] at most): frames (session
     /// rate) until each is due.
@@ -423,6 +514,9 @@ pub(crate) struct AudioState {
     /// no longer plays it, but the pass goes on in it until the command that ends it, and is
     /// confirmed in the round the player was hearing.
     midi_stopped_loop: Option<Range>,
+    /// Where the pass the transport stopped in (`midi_stopped`) was to end by itself: its take has nothing from there on,
+    /// also not what is played while the pass waits for a late bus.
+    midi_stopped_end: Option<Samples>,
     /// A command of this callback started a pass that the UI had begun while the transport was
     /// running: should the pass also end in this callback, its last read of the queue still
     /// counts from when it began.
@@ -437,6 +531,19 @@ pub(crate) struct AudioState {
     /// the first position the player heard since. A recorded event heard before it (in the first
     /// output latency) goes there.
     heard_from: Samples,
+    /// Where the transport last started (Play) or was moved to (Locate), and the round (`laps`)
+    /// it was then: Retrospective Record looks for what was heard no further back than that.
+    started: (Samples, u32),
+    /// Times the loop went round since the transport last started (a Locate does not start the
+    /// count anew): the round being rendered, for the round marks of Retrospective Record.
+    laps: u32,
+    /// The round (counted like `laps`) the last event kept for Retrospective Record was heard in:
+    /// one heard in a later round goes after a mark for each round between (`MidiFeed::retro`).
+    retro_lap: u32,
+    /// What this callback read the MIDI queue with (the state, its length and the speed), while a
+    /// playback ran outside a record pass: what arrives after that read was still played in that
+    /// playback, and is read before its end is marked ([`Self::read_before_mark`]).
+    retro_read: Option<(Pass, i64, f64)>,
     /// Called between taking the MIDI in and reading the commands, for tests of what arrives
     /// right there.
     #[cfg(test)]
@@ -546,6 +653,7 @@ impl AudioState {
             pos: 0,
             next: 0,
             rounds_ahead: 0,
+            wrapped: false,
             playing: false,
             rendered_since_reset: false,
             path_transfer: None,
@@ -579,6 +687,8 @@ impl AudioState {
             input_unread: false,
             recording: false,
             punch: None,
+            taps: None,
+            tapped: (vec![vec![0.0; BLOCK]; MAX_CHANNELS], vec![0.0; BLOCK * MAX_CHANNELS]),
             midi: None,
             midi_pending: Vec::with_capacity(MIDI_WAITING),
             midi_delay: 0,
@@ -597,10 +707,15 @@ impl AudioState {
             midi_ended: None,
             midi_stopped: None,
             midi_stopped_loop: None,
+            midi_stopped_end: None,
             midi_started: false,
             midi_waiting: None,
             midi_started_at: None,
             heard_from: 0,
+            started: (0, 0),
+            laps: 0,
+            retro_lap: 0,
+            retro_read: None,
             #[cfg(test)]
             before_commands: None,
             #[cfg(test)]
@@ -709,6 +824,8 @@ impl AudioState {
                     }
                 }
                 Cmd::Punch(p) => self.punch = p,
+                // `Side` holds the ones that go, so that they are freed on the UI thread.
+                Cmd::Busses(taps) => self.taps = Some(taps),
                 #[cfg(test)]
                 Cmd::Session(s, instances, auditions) => {
                     changed = true;
@@ -748,7 +865,12 @@ impl AudioState {
                 #[cfg(test)]
                 Cmd::OldSessions(tx) => self.old_sessions = Some(tx),
                 Cmd::Taken(count) => self.taken = Some(count),
-                Cmd::Play { from, end, looped } => {
+                Cmd::Play { id, from, end, looped } => {
+                    // What was played before this Play is in the queue ahead of its mark.
+                    self.read_before_mark();
+                    if let Some(feed) = &self.midi {
+                        feed.retro_mark(i64::try_from(id).unwrap_or(i64::MAX), midi::RetroMidi::PLAY);
+                    }
                     if rolling {
                         self.latch_record_before_jump(speed);
                     }
@@ -759,6 +881,10 @@ impl AudioState {
                         clock.locate(from);
                     }
                     self.heard_from = from;
+                    self.wrapped = false;
+                    self.started = (from, 0);
+                    self.laps = 0;
+                    self.retro_lap = 0;
                     self.end = end;
                     self.looped = looped.filter(|r| super::loops(*r));
                     self.midi_wraps = 0;
@@ -774,12 +900,22 @@ impl AudioState {
                 }
                 Cmd::Auditions(a) => self.mix.set_auditions(a),
                 Cmd::Stop => {
+                    // Everything played up to the Stop is in the queue ahead of its mark: what
+                    // Retrospective Record waits for.
+                    if self.playing {
+                        self.read_before_mark();
+                        if let Some(feed) = &self.midi {
+                            feed.retro_mark(self.pos, midi::RetroMidi::STOP);
+                        }
+                    }
                     rolling = false;
                     self.break_heard();
                     self.midi_stopped = (self.playing && self.recording).then(|| self.midi.as_ref().map_or(i64::MAX, |f| f.clock()));
                     self.midi_stopped_loop = self.looped;
+                    self.midi_stopped_end = self.pass_end();
                     self.midi_waiting = None;
                     self.playing = false;
+                    self.pos = self.shown();
                     self.end = None;
                     self.looped = None;
                     self.drop_waiting();
@@ -803,6 +939,8 @@ impl AudioState {
                     self.break_heard();
                     self.pos = at;
                     self.heard_from = at;
+                    self.wrapped = false;
+                    self.started = (at, self.laps);
                     self.drop_waiting();
                     self.rendered_since_reset = false;
                     self.mix.reset();
@@ -982,6 +1120,18 @@ impl AudioState {
         }
     }
 
+    /// A command or the end of what is played is about to close the running playback: take in
+    /// what arrived since this callback read the MIDI queue, with the playback as it was then, so
+    /// that Retrospective Record gets it ahead of the mark. A record pass, also one that began
+    /// meanwhile, reads its own.
+    fn read_before_mark(&mut self) {
+        let Some((pass, callback, speed)) = self.retro_read.take() else { return };
+        if self.recording || self.midi.as_ref().is_some_and(|f| f.begin_pending()) {
+            return;
+        }
+        let _ = self.capture_midi(callback, speed, pass);
+    }
+
     /// Events of the ports in `lost` ([`midi_port_bit`]) will not be played, and any of them may
     /// have been a note-off or a pedal release. What is still queued from those ports goes too,
     /// so that no note-on from before the loss is played after the release, and the engine lets
@@ -1138,6 +1288,9 @@ impl AudioState {
             pos: pass.pos,
             lag,
             floor: pass.floor,
+            end: pass.end,
+            started: pass.started,
+            laps: pass.laps,
             first_floor: pass.first_floor,
             looped: pass.looped,
             wraps: pass.wraps,
@@ -1212,6 +1365,16 @@ impl AudioState {
             }
             // Asked for every event: a pass may begin while the queue is being read.
             take.event(stamp, take_age, &e);
+            // Outside a pass, while the transport runs, it is kept for Retrospective Record where
+            // it was heard. Nothing is kept while the transport stands still.
+            // A round the loop went since the last one kept is marked ahead of it.
+            if !take.within(stamp) && pass.playing && !pass.stopped {
+                let (at, lap) = take.heard_at(take_age);
+                let wraps = u8::try_from(lap.saturating_sub(self.retro_lap).min(2)).unwrap_or(2);
+                if feed.retro(at, &e, wraps, pass.looped.map_or(at, |l| l.end)) {
+                    self.retro_lap = self.retro_lap.max(lap);
+                }
+            }
             // From before its port's loss: its release may be among what was lost.
             if input_lost & midi_port_bit(e.port) != 0 && stamp <= feed.lost_at(e.port) {
                 continue;
@@ -1310,10 +1473,32 @@ impl AudioState {
         });
     }
 
+    /// Where playback ends by itself. A loop has no end.
+    fn pass_end(&self) -> Option<Samples> {
+        self.end.filter(|_| self.looped.is_none())
+    }
+
+    /// A pass that stops by itself plays on until even the latest bus holds the end of the take.
+    fn render_end(&self) -> Option<Samples> {
+        let end = self.end?;
+        let taps = self.taps.as_ref().filter(|_| self.playing && self.recording);
+        let behind = taps.map_or(0, |taps| taps.iter().map(|tap| tap.behind(&self.mix)).max().unwrap_or(0));
+        Some(end.saturating_add(behind))
+    }
+
+    /// Give each take the frames just rendered.
+    fn record_busses(&mut self, n: usize) {
+        if let Some(taps) = self.taps.as_ref().filter(|_| self.playing && self.recording) {
+            for tap in taps.iter() {
+                tap.capture(&self.mix, self.next, self.pass_end(), self.looped, n, &mut self.tapped);
+            }
+        }
+    }
+
     /// Whether what is rendered now is played after the end of playback: the transport stops with
     /// the next block.
     fn at_end(&self) -> bool {
-        self.playing && self.looped.is_none() && self.end.is_some_and(|e| self.next >= e)
+        self.playing && self.looped.is_none() && self.render_end().is_some_and(|e| self.next >= e)
     }
 
     /// Render until the frame at `read` can be played: it waits, and so do the `ahead` frames after
@@ -1393,6 +1578,7 @@ impl AudioState {
                 }
                 // From the next round on, the loop start is the first position heard.
                 self.heard_from = l.start;
+                self.laps = self.laps.saturating_add(u32::from(rounds));
                 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
                 if let Some(clock) = &mut self.clock {
                     clock.rounds(l.start, rounds);
@@ -1403,7 +1589,13 @@ impl AudioState {
                 }
             }
         }
-        self.shared.position.store(self.pos, Ordering::Relaxed);
+        self.shared.position.store(self.shown(), Ordering::Relaxed);
+    }
+
+    /// The playhead for the app. What a pass plays past its end for a late bus ([`Self::render_end`]) doesn't move it on:
+    /// a MIDI take of the pass ends where it stands.
+    fn shown(&self) -> Samples {
+        self.pass_end().map_or(self.pos, |end| self.pos.min(end.max(self.heard_from)))
     }
 
     /// Render the next block at the session rate, of `quantum` frames at most, for `line`. The whole
@@ -1414,20 +1606,29 @@ impl AudioState {
             && self.next >= l.end
         {
             self.next = l.start;
+            self.wrapped = true;
             self.rounds_ahead = self.rounds_ahead.saturating_add(1);
         }
         if let Some(l) = self.looped {
             n = n.min(usize::try_from((l.end - self.next).max(1)).unwrap_or(BLOCK));
-        } else if let Some(e) = self.end {
+        } else if let Some(e) = self.render_end() {
             if self.next >= e {
                 // A record pass is not over yet: the UI ends it. What was played up to here
                 // still belongs to it.
                 if self.playing && self.recording {
                     self.midi_stopped = Some(self.midi.as_ref().map_or(i64::MAX, |f| f.clock()));
                     self.midi_stopped_loop = None;
+                    self.midi_stopped_end = self.end;
                 }
                 self.move_playhead();
+                if self.playing {
+                    self.read_before_mark();
+                    if let Some(feed) = &self.midi {
+                        feed.retro_mark(self.pos, midi::RetroMidi::STOP);
+                    }
+                }
                 self.playing = false;
+                self.pos = self.shown();
                 self.end = None;
                 self.shared.playing.store(false, Ordering::Relaxed);
                 n = 0;
@@ -1459,9 +1660,11 @@ impl AudioState {
         self.mix.monitor_only = !self.playing;
         self.mix.recording = self.recording;
         self.mix.direct_monitor_available = self.one_interface && self.shared.one_device.load(Ordering::Relaxed);
-        self.mix.punch = self.punch;
+        // Loop Record needs the punch only for pre-roll. After a wrap a late bus still holds the end of the last round.
+        self.mix.punch = self.punch.filter(|p| !self.wrapped || self.looped != Some(*p));
         self.install_render_path();
         self.mix.render_prepared(&self.session, self.next, n, &mut self.pending);
+        self.record_busses(n);
         self.rendered_since_reset = self.playing;
         // The block played the auditions.
         self.mix.audition.clear();
@@ -1507,6 +1710,7 @@ impl AudioState {
     /// UI has not taken yet. If the UI holds the snapshot right now, they wait in `unsent`.
     fn publish_meters(&mut self) {
         self.unsent.accumulate(&self.mix.main_meter, &self.mix.meters);
+        self.unsent.accumulate_listen(&self.mix.listen_peaks());
         // Monitoring an input with the transport stopped comes through here too.
         self.unsent.loudness = if self.playing { self.mix.main_loudness } else { self.mix.main_loudness.while_stopped() };
         self.forget_meters();
@@ -1515,6 +1719,7 @@ impl AudioState {
             && let Ok(mut m) = self.shared.meters.try_lock()
         {
             m.accumulate(&self.unsent.main, &self.unsent.tracks);
+            m.accumulate_listen(&self.unsent.listen.0);
             m.loudness = self.unsent.loudness;
             m.loudness_resets_done = self.unsent.loudness_resets_done;
             self.unsent.reset_levels();
@@ -1630,6 +1835,11 @@ impl AudioState {
     /// Fill a part of an interleaved device buffer of `device_frames` frames, whose parts are all
     /// filled in one device callback: no input arrives between them.
     pub(crate) fn fill_part(&mut self, out: &mut [f32], channels: usize, device_frames: usize) {
+        let mut unplayable: soundcraft_mix::OutputMask = [0; soundcraft_mix::MAX_HARDWARE_CHANNELS / 64];
+        for (bits, word) in unplayable.iter_mut().zip(&self.shared.unplayable) {
+            *bits = word.load(Ordering::Relaxed);
+        }
+        self.mix.set_unplayable_outputs(unplayable);
         self.fill_session(out, channels, device_frames);
         let main = self.mix.main_device_outputs(channels.max(1));
         self.preview.mix(&self.shared.preview, out, channels, main);
@@ -1663,6 +1873,9 @@ impl AudioState {
             // A pass the transport stopped in goes on in the loop it was recording.
             looped: if self.midi_stopped.is_some() { self.midi_stopped_loop } else { self.looped },
             floor: self.heard_from,
+            end: if self.midi_stopped.is_some() { self.midi_stopped_end } else { self.pass_end() },
+            started: self.started,
+            laps: self.laps,
             first_floor: if self.midi_rounds == 0 { self.heard_from } else { self.midi_first_floor },
             wraps: self.midi_wraps,
             rounds: self.midi_rounds,
@@ -1674,6 +1887,7 @@ impl AudioState {
             hook();
         }
         let _ = self.capture_midi(callback, age_speed, pass);
+        self.retro_read = (pass.playing && !pass.record).then_some((pass, callback, age_speed));
         let (owed, reach) = (self.midi_wraps, self.midi_reach);
         #[cfg(test)]
         if let Some(hook) = &mut self.before_commands {
@@ -1746,12 +1960,13 @@ impl AudioState {
         // filter reads between them, up to `ahead` frames past the one that is played; also when another
         // speed has left the playhead between two frames.
         let ahead = if step == 1.0 && self.read.fract() == 0.0 { 0 } else { LiveKernel::reach(step) };
-        // A keyboard plays through record-enabled and input-monitored MIDI and instrument tracks.
-        let midi_live = self.midi.as_ref().is_some_and(|f| f.connected() > 0)
+        // A keyboard plays through record-enabled and input-monitored MIDI and instrument tracks:
+        // a connected port, or the MIDI Keyboard window while it is open (`MidiFeed::live`).
+        let midi_live = self.midi.as_ref().is_some_and(|f| f.live())
             && self.session.tracks.iter().any(|t| matches!(t.kind, TrackKind::Instrument | TrackKind::Midi) && midi_thru(t));
         // A note the editor auditions plays while stopped too, until its tail has rung out.
         let auditioning = !self.mix.audition.is_empty() || self.mix.audition_lost || self.mix.auditioning();
-        let audio_monitoring = self.input.is_some() && soundcraft_mix::hears_audio_input(&self.session);
+        let audio_monitoring = soundcraft_mix::monitors_audio_input(&self.session, self.input.is_some());
         if !self.playing && !audio_monitoring {
             // Nothing reads the monitor input now. It fills the ring and is dropped there.
             self.input_unread = true;
@@ -1967,6 +2182,12 @@ struct Pass {
     /// callback (`AudioState::heard_from`): a Play or Locate read with the command that ends the
     /// pass is where the next pass starts, not this one.
     floor: Samples,
+    /// Where the pass ends by itself (`AudioState::pass_end`).
+    end: Option<Samples>,
+    /// Where the transport started or moved to, and in which round (`AudioState::started`).
+    started: (Samples, u32),
+    /// The round being rendered (`AudioState::laps`).
+    laps: u32,
     /// The first position heard in the first round of the pass (`AudioState::midi_first_floor`).
     first_floor: Samples,
     /// Times the loop went round that are not in the take yet (`AudioState::midi_wraps`): for
@@ -1998,6 +2219,12 @@ struct TakeWriter<'a> {
     /// The first position heard since the transport started or moved: nothing was heard before
     /// it, so an entry is never placed before it.
     floor: Samples,
+    /// Where the pass ends by itself. It may play on for a bus that is late; nothing from there on is in the take.
+    end: Option<Samples>,
+    /// Where the transport started or moved to, and in which round.
+    started: (Samples, u32),
+    /// The round being rendered, counted since the transport started.
+    laps: u32,
     /// The first position heard in the first round of the pass.
     first_floor: Samples,
     looped: Option<Range>,
@@ -2050,7 +2277,9 @@ impl TakeWriter<'_> {
     fn event(&mut self, stamp: i64, age: i64, e: &LiveMidi) {
         if self.within(stamp) {
             let at = self.at(age);
-            self.feed.record(at, e);
+            if self.before_end(at) {
+                self.feed.record(at, stamp, e);
+            }
         }
     }
 
@@ -2105,7 +2334,7 @@ impl TakeWriter<'_> {
         if round == take_round {
             self.reach = self.reach.max(at);
         }
-        self.feed.record(at, e);
+        self.feed.record(at, stamp, e);
     }
 
     /// Write down that the ports in `bits` lost input at the time `stamp`, `age` session frames
@@ -2113,8 +2342,16 @@ impl TakeWriter<'_> {
     fn lost(&mut self, stamp: i64, age: i64, bits: u64) {
         if self.within(stamp) {
             let at = self.at(age);
-            self.feed.record_lost(at, bits);
+            if self.before_end(at) {
+                self.feed.record_lost(at, stamp, bits);
+            }
         }
+    }
+
+    /// Whether `at` is before the end of the pass. The start of a pass that has not started yet is: the end may still be
+    /// that of the playback before it.
+    fn before_end(&self, at: Samples) -> bool {
+        self.waiting().is_some() || self.end.is_none_or(|end| at < end)
     }
 
     /// The timeline position the player was hearing `age` session frames ago: the playhead less
@@ -2180,6 +2417,27 @@ impl TakeWriter<'_> {
         at
     }
 
+    /// The timeline position the player was hearing `age` session frames ago, for an event that is
+    /// not part of a take (Retrospective Record): [`Self::at`] without its take's order, ends or
+    /// rounds owed. In a loop, a position before the loop start was heard in an earlier round, as
+    /// many back as it reaches behind the loop start (a short loop: perhaps several), but none from
+    /// before the Play or Locate (`started`). In the first round since then, as in the first output
+    /// latency after it, nothing was heard before where the transport started. With the round it
+    /// was heard in (`laps`, less the rounds gone back).
+    fn heard_at(&self, age: i64) -> (Samples, u32) {
+        let at = self.pos.saturating_sub(age.max(0)).saturating_sub(self.lag).min(self.pos.saturating_sub(1));
+        let Some(l) = self.looped else { return (at.max(self.floor), self.laps) };
+        let (start, start_lap) = self.started;
+        let len = l.len().max(1);
+        let rounds = self.laps.saturating_sub(start_lap);
+        let behind = l.start.saturating_sub(at).max(0).saturating_add(len - 1) / len;
+        let back = u32::try_from(behind).unwrap_or(u32::MAX).min(rounds);
+        let at = at.saturating_add(i64::from(back).saturating_mul(len));
+        // A start past the loop end was never heard: the playback went straight back to the loop.
+        let floor = if back == rounds && start < l.end { start } else { l.start };
+        (at.max(floor).min(l.end.saturating_sub(1).max(l.start)), self.laps.saturating_sub(back))
+    }
+
     /// Of the rounds not in the take yet, how many lie between the heard position `at` and now.
     /// One from before every round counted here stays at the start of the oldest of them.
     fn rounds_back(&self, at: Samples, l: Range) -> u8 {
@@ -2207,7 +2465,8 @@ impl TakeWriter<'_> {
             Some((l, back)) if back > 0 => at.saturating_add(i64::from(back).saturating_mul(l.len().max(1))).max(l.start),
             _ => at.max(self.floor),
         };
-        heard.max(self.reach)
+        let heard = heard.max(self.reach);
+        self.end.map_or(heard, |end| heard.min(end.max(self.floor)))
     }
 
     /// Say that the loop went round `rounds` times. Two marks stand for any more: a note held
@@ -2366,6 +2625,15 @@ pub(crate) fn play_stored_params(plugin: &mut dyn Plugin, s: &Session, spec: &so
 pub(crate) struct Side {
     /// What was last created for each slot: (plugin id, channels, created ok).
     pub(crate) shadow: HashMap<(TrackId, usize), (String, usize, bool)>,
+    /// The slots without an instance only because their plugin was being tried in a helper process, or had to wait for
+    /// its turn (`by_turns`): the next session sent makes them again.
+    pub(crate) waiting: HashSet<(TrackId, usize)>,
+    /// Whether the window's thread makes one hosted plugin per turn ([`soundcraft_dsp::load_turn`]), so that a session
+    /// full of them doesn't hold the window up. Not for a new player: what it is asked next is whether its plugins took
+    /// their settings.
+    pub(crate) by_turns: bool,
+    /// Another document came since the last session sent: nothing live here is of its plugins.
+    pub(crate) replaced: bool,
     /// The impulse response each of those was made with, for built-ins that play one: the decoded
     /// audio itself, since another session can have other audio under the same source id.
     impulses: HashMap<(TrackId, usize), std::sync::Weak<soundcraft_model::SourceAudio>>,
@@ -2379,11 +2647,15 @@ pub(crate) struct Side {
     served: Option<(TrackId, usize)>,
     /// When each editor's reports are edits (see [`Side::editor_edits`]).
     pub(crate) heard: HashMap<(TrackId, usize), Heard>,
+    /// The track name each editor was last given (see [`Side::name_tracks`]).
+    named: HashMap<(TrackId, usize), String>,
     /// State readers of the live instances.
     pub(crate) states: BTreeMap<(TrackId, usize), Box<dyn PluginStateReader>>,
     /// Saves keep the refused settings until the live ones change. The comparison follows the plugin's
     /// own changes on first opening and on closing an unchanged editor (see [`Refused`]).
     pub(crate) refused: HashMap<(TrackId, usize), Refused>,
+    /// Why the last try to open a slot's editor failed, until it opens or its instance goes.
+    pub(crate) editor_errors: HashMap<(TrackId, usize), String>,
     /// Instances whose editor was opened, or that hear a MIDI input: only there can someone have
     /// changed what they hold without the session knowing.
     pub(crate) touched: HashSet<(TrackId, usize)>,
@@ -2436,6 +2708,9 @@ pub(crate) struct Side {
     /// the audio thread must stop playing the old one (see [`Side::take_failed`]).
     #[cfg(test)]
     failed: Vec<(TrackId, usize)>,
+    /// The takes of busses the audio thread was given, kept until it is done with them, so that it
+    /// never frees any ([`Side::collect_garbage`]).
+    taps: Vec<Arc<[record::BusTap]>>,
     /// The transport runs, as of the last [`super::Player::idle`].
     pub(crate) playing: bool,
     /// Called once a publication's plan and parts are made and before it is queued, for tests of
@@ -2518,14 +2793,19 @@ impl Side {
     pub(crate) fn new(rate: f32, garbage: Receiver<Vec<Box<dyn Plugin>>>) -> Side {
         Side {
             shadow: HashMap::new(),
+            waiting: HashSet::new(),
+            by_turns: false,
+            replaced: false,
             impulses: HashMap::new(),
             made_for: HashMap::new(),
             rate,
             editors: HashMap::new(),
             served: None,
             heard: HashMap::new(),
+            named: HashMap::new(),
             states: BTreeMap::new(),
             refused: HashMap::new(),
+            editor_errors: HashMap::new(),
             touched: HashSet::new(),
             settled: HashMap::new(),
             frozen: HashSet::new(),
@@ -2551,6 +2831,7 @@ impl Side {
             trouble: Vec::new(),
             #[cfg(test)]
             failed: Vec::new(),
+            taps: Vec::new(),
             playing: false,
             #[cfg(test)]
             before_queue: None,
@@ -2572,8 +2853,8 @@ impl Side {
         gone
     }
 
-    /// Drops retired instances (closing their editors first, inside the plugin's drop) and
-    /// replaced session snapshots.
+    /// Drops retired instances (closing their editors first, inside the plugin's drop), replaced
+    /// session snapshots and the takes of busses the audio thread is done with.
     pub(crate) fn collect_garbage(&mut self) {
         while let Ok(g) = self.garbage.try_recv() {
             for p in g {
@@ -2587,6 +2868,7 @@ impl Side {
         }
         // The control thread is the final strong owner. It does not release a slot
         // merely because the callback has marked completion while still holding it.
+        self.taps.retain(|taps| Arc::strong_count(taps) != 1);
         self.publications.retain(|p| {
             if Arc::strong_count(p) != 1 {
                 return true;
@@ -2619,6 +2901,13 @@ impl Side {
         let _ = tx.send(Cmd::Midi(feed));
     }
 
+    /// Give the audio thread the takes of busses that a record pass fills.
+    pub(crate) fn give_busses(&mut self, tx: &Sender<Cmd>, taps: Arc<[record::BusTap]>) {
+        self.seal_publication();
+        self.taps.push(Arc::clone(&taps));
+        let _ = tx.send(Cmd::Busses(taps));
+    }
+
     #[cfg(test)]
     pub(crate) fn return_old_sessions(&mut self, tx: &Sender<Cmd>) {
         let (otx, orx) = sync_channel(OLD_SESSIONS);
@@ -2632,13 +2921,35 @@ impl Side {
         self.made_for.remove(&key);
         self.states.remove(&key);
         self.refused.remove(&key);
+        self.editor_errors.remove(&key);
+        self.waiting.remove(&key);
         self.trouble.retain(|(slot, _)| *slot != key);
         self.touched.remove(&key);
         self.settled.remove(&key);
         self.untouched.retain(|(t, slot, _)| (*t, *slot) != key);
         self.heard.remove(&key);
+        self.named.remove(&key);
         if let Some(mut e) = self.editors.remove(&key) {
             e.close();
+        }
+    }
+
+    /// Tells each editor the name of its track: a new editor, and every editor of a renamed track.
+    /// A plugin can keep the name in its state and mark that changed. A new editor's first name comes
+    /// with loading, so that is no change ([`Side::add_editor`]); a rename is.
+    pub(crate) fn name_tracks(&mut self, s: &Session) {
+        if self.editors.is_empty() {
+            return;
+        }
+        let names: HashMap<TrackId, &str> = s.tracks.iter().map(|t| (t.id, t.name.as_str())).collect();
+        for (key, e) in &mut self.editors {
+            let Some(&name) = names.get(&key.0) else { continue };
+            if self.named.get(key).is_none_or(|n| n != name) {
+                e.set_track_name(name);
+                if self.named.insert(*key, name.to_string()).is_none() {
+                    let _ = e.state_changed();
+                }
+            }
         }
     }
 }
@@ -2683,12 +2994,18 @@ pub(crate) fn copy_meter_snapshot(source: &MeterSnapshot, out: &mut MeterSnapsho
         out.tracks.entry(*id).or_default().copy_from(meter);
     }
     out.main.copy_from(&source.main);
+    out.listen = source.listen;
     out.loudness = source.shown_loudness();
 }
 
 impl Side {
     pub(crate) fn capture_states(&mut self) -> PluginStates {
         self.capture_states_checked().0
+    }
+
+    /// The slots whose instance can be asked for its state.
+    pub(crate) fn state_slots(&self) -> Vec<(TrackId, usize)> {
+        self.states.keys().filter(|k| !matches!(self.refused.get(*k), Some(Refused::Unopened(_)))).copied().collect()
     }
 
     /// Every live instance's state, and the slots whose instance failed to give one.
@@ -2885,8 +3202,28 @@ impl Side {
     /// A plugin that marks its state changed while it loads or restores it hasn't changed.
     pub(crate) fn add_editor(&mut self, key: (TrackId, usize), mut e: Box<dyn PluginEditor>) {
         let _ = e.state_changed();
+        self.editor_errors.remove(&key);
         self.heard.remove(&key);
+        self.named.remove(&key);
         self.editors.insert(key, e);
+    }
+
+    /// The open editor's picture, only from an instance of `plugin`: a slot replaced since its instance was made
+    /// still holds the old plugin's editor until the next session update, and its picture isn't the new one's.
+    pub(crate) fn capture(&mut self, key: (TrackId, usize), plugin: &str) -> Result<soundcraft_dsp::EditorImage, String> {
+        // A built-in plugin has no window of its own: refused before anything is read, whatever editor the slot still
+        // holds from the plugin it replaced. Only a hosted one gets an instance (and may still be loading).
+        if !soundcraft_mix::is_third_party(plugin) {
+            return Err("this plugin has no window of its own".into());
+        }
+        if self.shadow.get(&key).is_none_or(|(id, _, _)| id != plugin) {
+            return Err("the plugin in that slot is still loading; open its window once it has loaded".into());
+        }
+        let e = self.editors.get_mut(&key).ok_or_else(|| "this plugin has no window of its own (or it is not loaded)".to_string())?;
+        if !e.is_open() {
+            return Err("open the plugin's window first".into());
+        }
+        e.capture()
     }
 
     /// Shows a value set elsewhere in the open editor at `key`. False when there is none, or it
@@ -2921,7 +3258,14 @@ impl Side {
         let was_open = e.is_open();
         // Opening it to have a look must not count as a change.
         note_untouched(key, &self.frozen, &self.touched, &self.refused, &mut self.states, &mut self.untouched);
-        e.open()?;
+        if let Err(reason) = e.open() {
+            // An editor that didn't come forward had still opened: once it closes, this isn't why.
+            if !was_open {
+                self.editor_errors.insert(key, reason.clone());
+            }
+            return Err(reason);
+        }
+        self.editor_errors.remove(&key);
         // Some plugins write their settings differently from then on. Nobody can have changed anything
         // in the window yet. Closing it is no such moment: a preset picked there may still be loading.
         note_untouched(key, &self.frozen, &self.touched, &self.refused, &mut self.states, &mut self.untouched);
@@ -2965,7 +3309,18 @@ impl Side {
     /// current. A width change keeps the slot: the instance is still that plugin, and its state
     /// reader still holds edits the session may not have yet.
     pub(crate) fn forget_removed(&mut self, s: &Session) {
+        self.close_inactive_editors(s);
         self.forget_stale(&soundcraft_mix::instance_specs(s), false);
+    }
+
+    /// Editors can be opened directly, without a SoundCraft plugin window. Closes their UI on
+    /// inactive tracks while retaining the live instance and its stored state.
+    fn close_inactive_editors(&mut self, s: &Session) {
+        for (&(track, _), editor) in &mut self.editors {
+            if editor.is_open() && s.track(track).is_some_and(|t| t.inactive) {
+                editor.close();
+            }
+        }
     }
 
     /// Forgets every slot whose plugin is no longer the one in `specs` (also when only its channel
@@ -3065,7 +3420,17 @@ impl Side {
         self.coalescible = None;
     }
 
+    /// Sends `session` to the audio thread, then tells the editors their tracks' names. In that order,
+    /// so a plugin that is slow to take its name doesn't hold the session up.
     pub(crate) fn publish_session(&mut self, tx: &Sender<Cmd>, session: Arc<Session>, gens: &StateGenerations, auditions: Option<Auditions>) -> bool {
+        let sent = self.send_session(tx, Arc::clone(&session), gens, auditions);
+        if sent {
+            self.name_tracks(&session);
+        }
+        sent
+    }
+
+    fn send_session(&mut self, tx: &Sender<Cmd>, session: Arc<Session>, gens: &StateGenerations, auditions: Option<Auditions>) -> bool {
         self.collect_garbage();
         let mut plan = self.plan(&session, gens);
         // Before the audio thread can have the session: from then on a MIDI input it arms changes the
@@ -3298,6 +3663,7 @@ impl Side {
     }
 
     fn plan(&mut self, s: &Session, gens: &StateGenerations) -> PreparedSlots {
+        self.close_inactive_editors(s);
         let rate = s.sample_rate.as_f64() as f32;
         let same_rate = (rate - self.rate).abs() <= 0.5;
         let frozen = s.tracks.iter().filter(|t| t.frozen).flat_map(|t| std::iter::once(t.id).chain(soundcraft_mix::freeze_feeds(s, t.id))).collect();
@@ -3308,6 +3674,8 @@ impl Side {
         let specs = soundcraft_mix::instance_specs(s);
         // A rate change makes every instance anew, so there is nothing live to read settings from.
         let (specs, stored) = if same_rate { self.with_live_settings(specs, gens) } else { (specs, HashMap::new()) };
+        let replaced = std::mem::take(&mut self.replaced);
+        let mut made_one = false;
         for spec in specs {
             let key = (spec.track, spec.slot);
             let generation = gens.get(&key).copied().unwrap_or(0);
@@ -3318,13 +3686,25 @@ impl Side {
                 _ => false,
             };
             let same_slot = self.shadow.get(&key).is_some_and(|(id, ch, _)| *id == spec.id && *ch == spec.ch);
-            if same_rate && same_slot && self.made_for.get(&key).copied().unwrap_or(0) == generation && same_impulse {
+            let same_made = self.made_for.get(&key).copied().unwrap_or(0) == generation && !self.waiting.contains(&key);
+            if same_rate && same_slot && same_made && same_impulse {
                 plan.keep.insert(key);
                 continue;
             }
             // On a rate change the whole old engine goes in the same envelope.
             let was_live = same_rate && same_slot && self.shadow.get(&key).is_some_and(|(_, _, made)| *made);
-            let mut made = soundcraft_mix::create_spec_instance(&spec, s, rate, BLOCK);
+            let (_, tries_ended) = soundcraft_mix::plugin_tries();
+            let hosted = soundcraft_mix::is_third_party(&spec.id);
+            let used_up = hosted && self.by_turns && soundcraft_dsp::load_turn::used_up();
+            // Only what already waited, or what another document brings. A plugin just put or moved in a slot is made at
+            // once, and so is one that takes over from a live instance: it would be silent meanwhile.
+            let waited = self.waiting.contains(&key) && self.shadow.get(&key).is_some_and(|(id, ..)| *id == spec.id);
+            let later = used_up && (waited || (replaced && made_one));
+            let mut made = if later { None } else { soundcraft_mix::create_spec_instance(&spec, s, rate, BLOCK) };
+            if hosted && made.is_some() {
+                soundcraft_dsp::load_turn::take(&spec.id);
+                made_one = true;
+            }
             if made.as_ref().is_some_and(|m| m.refused_state)
                 && let Some(was) = stored.get(&key)
             {
@@ -3333,6 +3713,9 @@ impl Side {
                 let again = soundcraft_mix::InstanceSpec { state: was.clone(), ..spec.clone() };
                 made = soundcraft_mix::create_spec_instance(&again, s, rate, BLOCK).or(made);
             }
+            // Its try may have ended just after there was no instance yet: then it is made the next time, too.
+            let waiting =
+                made.is_none() && hosted && (later || soundcraft_mix::plugin_trying(&spec.id) || soundcraft_mix::plugin_tries().1 != tries_ended);
             let mut slot = PreparedSlot {
                 key,
                 id: spec.id.clone(),
@@ -3344,8 +3727,10 @@ impl Side {
                 state: None,
                 refused: None,
                 active: made.is_some(),
+                waiting,
                 trouble: match &made {
                     Some(new) if new.plugin.is_ready() => new.refused_state.then_some(super::PluginTrouble::SettingsRefused),
+                    _ if waiting => None,
                     _ => Some(super::PluginTrouble::NotLoaded),
                 },
             };
@@ -3397,6 +3782,9 @@ impl Side {
             if let Some(refused) = slot.refused {
                 self.refused.insert(slot.key, refused);
             }
+            if slot.waiting {
+                self.waiting.insert(slot.key);
+            }
             self.trouble.extend(slot.trouble.map(|trouble| (slot.key, trouble)));
             if let Some(held) = slot.held {
                 self.untouched.push((slot.key.0, slot.key.1, held));
@@ -3440,6 +3828,8 @@ struct PreparedSlot {
     state: Option<Box<dyn PluginStateReader>>,
     refused: Option<Refused>,
     active: bool,
+    /// It has no instance yet: its plugin is still being tried.
+    waiting: bool,
     trouble: Option<super::PluginTrouble>,
 }
 

@@ -24,6 +24,7 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
     configurations(app, ctx);
     playback_engine(app, ctx);
     io_setup(app, ctx);
+    super::io_listen_paths::listen_level(app, ctx);
     shortcuts_window(app, ctx);
     clip_effects(app, ctx);
 }
@@ -100,14 +101,28 @@ fn audio_health(app: &mut SoundApp, ctx: &egui::Context) {
     }
 }
 
-pub(super) fn win(ctx: &egui::Context, open: &mut bool, title: &str, size: egui::Vec2, body: impl FnOnce(&mut egui::Ui)) {
+/// A tool window: an OS window of its own where dialogs are (`os_dialog`), modeless, otherwise an egui window.
+/// Returns whether a text field in the front window is still being edited.
+pub(super) fn win(ctx: &egui::Context, open: &mut bool, title: &str, size: egui::Vec2, mut body: impl FnMut(&mut egui::Ui)) -> bool {
     if !*open {
-        return;
+        return false;
     }
     // The title is translated for display, but the id keeps the English source so a language
     // switch does not move or resize the window.
-    let shown = egui::Window::new(crate::localization::text(title)).id(egui::Id::unique(title)).open(open).default_size(size).show(ctx, body);
-    super::escape::window(ctx, &shown, open);
+    let window = egui::Window::new(crate::localization::text(title)).id(egui::Id::unique(title)).default_size(size);
+    let mut editing = false;
+    crate::os_dialog::tool(ctx, window, open, title, crate::os_dialog::Size::Free(size, egui::Vec2::ZERO), |ui| {
+        body(ui);
+        editing = ui.input(|i| i.focused && i.viewport().visible() != Some(false)) && ui.ctx().text_edit_focused();
+    });
+    *open && editing
+}
+
+fn scroll_win(ctx: &egui::Context, open: &mut bool, title: &str, id: egui::Id, size: egui::Vec2, body: impl FnOnce(&mut egui::Ui)) {
+    if !*open {
+        return;
+    }
+    egui::Window::new(crate::localization::text(title)).id(id).open(open).default_size(size).vscroll(true).show(ctx, body);
 }
 
 fn automation(app: &mut SoundApp, ctx: &egui::Context) {
@@ -170,6 +185,8 @@ fn system_usage(app: &mut SoundApp, ctx: &egui::Context) {
     let mut open = app.ui.show_system_usage;
     win(ctx, &mut open, "System Usage", vec2(320.0, 260.0), |ui| {
         let t = Tokens::current();
+        // The figures change without input: look again when the memory sampler has a new reading.
+        ui.ctx().request_repaint_after(crate::system_usage::SAMPLE_EVERY);
         ui.label(crate::localized_format!("UI frame time: {:.1} ms", app.frame_ms));
         ui.checkbox(&mut app.ui.show_frame_time, crate::localization::text("Show frame time in the status bar"));
         ui.label(crate::localized_format!(
@@ -211,6 +228,28 @@ fn system_usage(app: &mut SoundApp, ctx: &egui::Context) {
         ui.label(crate::localized_format!("Active plugin instances: {plugins}", plugins = plugins));
         ui.label(crate::localized_format!("Tracks: {}", app.engine.session().tracks.len()));
         ui.label(crate::localized_format!("Undo steps: {}", app.engine.undo_history().len()));
+        let u = crate::system_usage::usage(app.engine.session(), app.engine.disk_trouble_at_open());
+        use crate::system_usage::mib;
+        let process =
+            u.process_bytes.map_or_else(|| crate::localization::text("not reported").to_string(), |b| crate::localized_format!("{:.0} MB", mib(b)));
+        ui.label(crate::localized_format!(
+            "Memory: SoundCraft {}; session audio in memory {:.1} MB; disk read-ahead {:.1} MB",
+            process,
+            mib(u.audio_bytes),
+            mib(u.disk_cache_bytes)
+        ));
+        let late = u.late_samples > 0 || u.failed_reads > 0;
+        let disk = crate::localized_format!(
+            "Disk: {} files played from disk; {} samples read late, {} reads failed",
+            u.streamed_files,
+            u.late_samples,
+            u.failed_reads
+        );
+        if late {
+            ui.label(egui::RichText::new(disk).color(ui.visuals().warn_fg_color));
+        } else {
+            ui.label(disk);
+        }
     });
     app.ui.show_system_usage = open;
 }
@@ -243,23 +282,29 @@ fn active_plugin_instances(session: &soundcraft_model::Session) -> usize {
 fn task_manager(app: &mut SoundApp, ctx: &egui::Context) {
     let mut open = app.ui.show_task_manager;
     win(ctx, &mut open, "Task Manager", vec2(320.0, 120.0), |ui| {
-        match (&app.bounce, &app.freeze) {
-            (_, Some((job, _))) => {
+        match (&app.bounce, &app.freeze, app.work.progress()) {
+            (_, Some((job, _)), _) => {
                 ui.label(crate::localized_format!("Freezing {name}", name = job.track_name()));
                 ui.add(egui::ProgressBar::new(job.progress()));
             }
-            (Some(b), None) => {
+            (Some(b), None, _) => {
                 ui.label(crate::localized_format!("Bouncing {} ({:.0}%)", b.path().display(), crate::bounce::progress(app) * 100.0));
                 ui.add(egui::ProgressBar::new(crate::bounce::progress(app)));
             }
-            (None, None) => {
+            (None, None, Some((name, progress))) => {
+                ui.label(format!("{name} ({:.0}%)", progress * 100.0));
+                ui.add(egui::ProgressBar::new(progress));
+            }
+            (None, None, None) => {
                 ui.label(crate::localization::text("No background tasks are running."));
             }
         }
         ui.label(
-            egui::RichText::new(crate::localization::text("Renders and AudioSuite processes run to completion before returning."))
-                .small()
-                .color(Tokens::current().text_dim),
+            egui::RichText::new(crate::localization::text(
+                "Bounce Mix and long edits show their progress. Other renders finish before the window answers again.",
+            ))
+            .small()
+            .color(Tokens::current().text_dim),
         );
     });
     app.ui.show_task_manager = open;
@@ -267,7 +312,7 @@ fn task_manager(app: &mut SoundApp, ctx: &egui::Context) {
 
 fn metadata(app: &mut SoundApp, ctx: &egui::Context) {
     let mut open = app.ui.show_metadata;
-    win(ctx, &mut open, "Metadata Inspector", vec2(380.0, 260.0), |ui| {
+    let editing = win(ctx, &mut open, "Metadata Inspector", vec2(380.0, 260.0), |ui| {
         let s = app.engine.session();
         ui.label(egui::RichText::new(&s.name).strong());
         egui::Grid::new("meta").num_columns(2).striped(true).show(ui, |ui| {
@@ -293,6 +338,7 @@ fn metadata(app: &mut SoundApp, ctx: &egui::Context) {
             let _ = app.engine.execute_merged("session.comments", &json!({"comments": c}), "session_comments");
         }
     });
+    app.wants_keyboard |= editing;
     app.ui.show_metadata = open;
 }
 
@@ -303,12 +349,15 @@ pub(crate) const EVENT_LIST: &str = "MIDI Event List";
 /// deleted.
 fn event_list(app: &mut SoundApp, ctx: &egui::Context) {
     let mut open = app.ui.show_event_list;
-    win(ctx, &mut open, EVENT_LIST, vec2(420.0, 360.0), |ui| {
-        let Some(cid) = crate::midi_editor::target_clip(app) else {
+    let editing = win(ctx, &mut open, EVENT_LIST, vec2(420.0, 360.0), |ui| {
+        let Some(cid) = crate::midi_editor::show_selected_clip(app) else {
             ui.label(crate::localization::text("Select a MIDI clip."));
             return;
         };
-        app.midi.switch_clip(cid);
+        // While the editor stays on another clip, its notes keep their selection.
+        if !app.ui.show_midi_editor || crate::midi_editor::target_clip(app) == Some(cid) {
+            app.midi.switch_clip(cid);
+        }
         let notes = match app.engine.session().find_clip(cid).map(|(_, c)| c.content.clone()) {
             Some(ClipContent::Midi { sequence }) => sequence.notes,
             _ => Vec::new(),
@@ -344,50 +393,258 @@ fn event_list(app: &mut SoundApp, ctx: &egui::Context) {
             });
         });
     });
+    app.wants_keyboard |= editing;
     app.ui.show_event_list = open;
+}
+
+/// The lowest note of the MIDI Keyboard window (48, C2; middle C, 60, is C3) and how many white
+/// keys it shows.
+const KEYBOARD_BASE: u8 = 48;
+const KEYBOARD_WHITES: usize = 28;
+/// The highest note of the window (four octaves up from [`KEYBOARD_BASE`]).
+const KEYBOARD_TOP: u8 = KEYBOARD_BASE + 47;
+
+fn is_black(note: u8) -> bool {
+    matches!(note % 12, 1 | 3 | 6 | 8 | 10)
+}
+
+/// Where `note` of the MIDI Keyboard window is drawn in `r`: a white key the full height, a black
+/// key over the white keys, between the white key below it and the one above.
+fn keyboard_key_rect(r: egui::Rect, note: u8) -> egui::Rect {
+    let w = r.width() / KEYBOARD_WHITES as f32;
+    let whites_below = (KEYBOARD_BASE..note).filter(|n| !is_black(*n)).count() as f32;
+    if is_black(note) {
+        egui::Rect::from_min_size(egui::pos2(r.min.x + whites_below * w - w * 0.3, r.min.y), vec2(w * 0.6, r.height() * 0.6))
+    } else {
+        egui::Rect::from_min_size(egui::pos2(r.min.x + whites_below * w, r.min.y), vec2(w - 1.0, r.height()))
+    }
+}
+
+/// Whether the transport plays once the requests already waiting for the host have run (a Record
+/// starts a pass), as `midi.fret_write` checks before it moves the transport.
+fn plays_after_queue(e: &soundcraft_engine::Engine) -> bool {
+    use soundcraft_engine::TransportRequest as R;
+    e.transport_requests.iter().fold(e.transport.playing, |playing, r| match r {
+        R::Play | R::PlayFrom(_) | R::PlaySelection | R::PlayRange(_) | R::HalfSpeed | R::Record | R::RecordInto(_) => true,
+        R::Stop | R::CancelTake | R::Pause | R::ResetSession => false,
+        R::TogglePlay => !playing,
+        _ => playing,
+    })
+}
+
+/// The key of the MIDI Keyboard window under `pos`, drawn in `r`: a black key where one is (they
+/// sit over the white keys), else the white key.
+fn keyboard_key_at(r: egui::Rect, pos: egui::Pos2) -> Option<u8> {
+    if !r.contains(pos) {
+        return None;
+    }
+    let keys = KEYBOARD_BASE..=KEYBOARD_TOP;
+    keys.clone()
+        .find(|n| is_black(*n) && keyboard_key_rect(r, *n).contains(pos))
+        .or_else(|| keys.into_iter().find(|n| !is_black(*n) && keyboard_key_rect(r, *n).contains(pos)))
+}
+
+/// Play `bytes` from the MIDI Keyboard window through the live MIDI path, as a device of its own
+/// (#1752): record-enabled and monitored instruments play it, a record pass captures it, MIDI
+/// Thru and the input filter apply. Its port is [`KEYBOARD_PORT`], which no device port goes by.
+/// The window's keys and `midi.keyboard_send` both play through here.
+fn keyboard_send(app: &SoundApp, bytes: [u8; 3]) {
+    if let Some(m) = &app.midi_inputs {
+        let feed = m.feed();
+        feed.receive(feed.ports().assign(KEYBOARD_PORT), &bytes);
+    }
+}
+
+/// `midi.keyboard_send`: play the MIDI Keyboard window without the GUI, as its keys do.
+/// `{"note": 0..=127}` sends a note on at the window's velocity (100, or `"velocity"` 1..=127),
+/// and `"on": false` its note off. The window must be open, as it is the MIDI input that plays
+/// (`window.midi_keyboard`); closing it ends the notes still held.
+pub fn midi_keyboard_command(app: &mut SoundApp, p: &Value) -> Result<Value, String> {
+    let note = p.get("note").and_then(Value::as_u64).filter(|n| *n <= 127).ok_or("`note` must be a MIDI note number, 0 to 127")? as u8;
+    let on = match p.get("on") {
+        None => true,
+        Some(v) => v.as_bool().ok_or("`on` must be true or false")?,
+    };
+    let velocity = match p.get("velocity") {
+        None => 100,
+        Some(v) => v.as_u64().filter(|v| (1..=127).contains(v)).ok_or("`velocity` must be 1 to 127")? as u8,
+    };
+    if !app.ui.show_midi_keyboard {
+        return Err("the MIDI Keyboard window is closed; open it first with `window.midi_keyboard`".into());
+    }
+    if app.midi_inputs.is_none() {
+        return Err("MIDI input is not available".into());
+    }
+    keyboard_send(app, if on { [0x90, note, velocity] } else { [0x80, note, 0] });
+    Ok(json!({"note": note, "on": on, "velocity": if on { velocity } else { 0 }}))
+}
+
+/// The port the MIDI Keyboard window plays through: an id no device port goes by, shown as the
+/// window's localized name in the track input menu and selector.
+pub(crate) use soundcraft_playback::midi::KEYBOARD_PORT;
+
+/// Where the MIDI Keyboard window keeps the key held down between passes.
+fn keyboard_held_id() -> egui::Id {
+    egui::Id::unique("midi-keyboard-held")
+}
+
+/// The widget of `note` in the MIDI Keyboard window, for its accessibility node and focus.
+fn keyboard_key_id(note: u8) -> egui::Id {
+    keyboard_held_id().with(("key", note))
+}
+
+/// The keys keep the arrows (and Home and End) while focused: they move between keys.
+const KEYBOARD_ARROWS: egui::EventFilter = egui::EventFilter { tab: false, horizontal_arrows: true, vertical_arrows: false, escape: false };
+
+/// Let go of the key held down in the MIDI Keyboard window, if any. A tick while the window is
+/// hidden runs no UI pass that would see the button come up, so the note ends here instead.
+pub(crate) fn release_midi_keyboard(app: &SoundApp, ctx: &egui::Context) {
+    if let Some(n) = ctx.data_mut(|d| d.remove_temp::<Option<u8>>(keyboard_held_id())).flatten() {
+        keyboard_send(app, [0x80, n, 0]);
+    }
 }
 
 fn midi_keyboard(app: &mut SoundApp, ctx: &egui::Context) {
     let mut open = app.ui.show_midi_keyboard;
+    // The key held down, so it is let go however the press ends.
+    let held_id = keyboard_held_id();
+    let mut held: Option<u8> = ctx.data(|d| d.get_temp(held_id)).flatten();
+    // Whether `held` is kept from a quick click, to be let go on this pass rather than held down.
+    let quick_id = held_id.with("quick");
+    let kept = ctx.data(|d| d.get_temp::<bool>(quick_id)).unwrap_or(false);
+    let mut quick = false;
+    // The key that takes the keyboard focus: the window is one tab stop, the arrows move between keys.
+    let current_id = held_id.with("current");
+    let mut current: u8 = ctx.data(|d| d.get_temp(current_id)).unwrap_or(60);
     win(ctx, &mut open, "MIDI Keyboard", vec2(640.0, 110.0), |ui| {
-        let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width().max(400.0), 80.0), Sense::click());
-        let whites = 28;
-        let w = r.width() / whites as f32;
-        let mut wi = 0;
-        let base = 48u8;
-        let mut clicked: Option<u8> = None;
-        let pos = resp.interact_pointer_pos();
-        for p in base..base + 48 {
-            if !matches!(p % 12, 1 | 3 | 6 | 8 | 10) {
-                let kr = egui::Rect::from_min_size(egui::pos2(r.min.x + wi as f32 * w, r.min.y), vec2(w - 1.0, r.height()));
-                ui.painter().rect_filled(kr, 2.0, Color32::from_rgb(235, 235, 235));
-                if resp.clicked() && pos.is_some_and(|q| kr.contains(q)) {
-                    clicked = Some(p);
+        // Clicks and drags only: the keys below take the keyboard focus, one at a time.
+        let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width().max(400.0), 80.0), Sense::CLICK | Sense::DRAG);
+        resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Group, true, crate::localization::text("MIDI Keyboard keys")));
+        // The focused key: the arrows move to the next or previous key, Home and End to the ends.
+        let focused = (KEYBOARD_BASE..=KEYBOARD_TOP).find(|n| ui.memory(|m| m.has_focus(keyboard_key_id(*n))));
+        if let Some(f) = focused {
+            let next = ui.input(|i| {
+                if i.key_pressed(egui::Key::Home) {
+                    KEYBOARD_BASE
+                } else if i.key_pressed(egui::Key::End) {
+                    KEYBOARD_TOP
+                } else if i.key_pressed(egui::Key::ArrowRight) {
+                    f.saturating_add(1).min(KEYBOARD_TOP)
+                } else if i.key_pressed(egui::Key::ArrowLeft) {
+                    f.saturating_sub(1).max(KEYBOARD_BASE)
+                } else {
+                    f
                 }
-                wi += 1;
-            }
-        }
-        wi = 0;
-        for p in base..base + 48 {
-            if matches!(p % 12, 1 | 3 | 6 | 8 | 10) {
-                let kr = egui::Rect::from_min_size(egui::pos2(r.min.x + wi as f32 * w - w * 0.3, r.min.y), vec2(w * 0.6, r.height() * 0.6));
-                ui.painter().rect_filled(kr, 2.0, Color32::from_rgb(20, 20, 20));
-                if resp.clicked() && pos.is_some_and(|q| kr.contains(q)) {
-                    clicked = Some(p);
-                }
+            });
+            current = next;
+            if next == f {
+                ui.memory_mut(|m| m.set_focus_lock_filter(keyboard_key_id(f), KEYBOARD_ARROWS));
             } else {
-                wi += 1;
+                ui.memory_mut(|m| m.request_focus_with_filter(keyboard_key_id(next), KEYBOARD_ARROWS));
             }
         }
-        if let Some(p) = clicked
-            && let Some(cid) = crate::midi_editor::target_clip(app)
+        // Space or Enter on the focused key plays it while held; a press and release within one
+        // pass is a quick click. Auto-repeats are not new presses.
+        let play_keys = |k: &egui::Key| matches!(k, egui::Key::Space | egui::Key::Enter);
+        let typed = focused.is_some()
+            && ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Key { key, pressed: true, repeat: false, .. } if play_keys(key))));
+        let typed_down = focused.is_some() && ui.input(|i| i.key_down(egui::Key::Space) || i.key_down(egui::Key::Enter));
+        // Play: note on while a key is held (sliding to another key moves the note), note off when
+        // it is let go. Only the primary button plays, so a context click sounds nothing.
+        let under = resp.interact_pointer_pos().and_then(|q| keyboard_key_at(r, q));
+        let down = resp.is_pointer_button_down_on() && ui.input(|i| i.pointer.primary_down());
+        let clicked = resp.clicked();
+        // A screen reader's click on a key plays it as a quick click.
+        let reader_click = (KEYBOARD_BASE..=KEYBOARD_TOP)
+            .find(|n| ui.input(|i| i.has_accesskit_action_request(keyboard_key_id(*n), egui::accesskit::Action::Click)));
+        let mut now = if down {
+            under
+        } else if typed_down {
+            focused
+        } else {
+            None
+        };
+        // A press and release within one pass (a quick click on a slow frame) is a click with the
+        // button already up: play the key until the next pass lets it go. A quick click or a
+        // press on the next pass replaces the kept note (or plays the same key again).
+        let activated = if clicked {
+            under
+        } else if typed {
+            focused
+        } else {
+            reader_click
+        };
+        if now.is_none() && (held.is_none() || kept) && activated.is_some() {
+            now = activated;
+            quick = true;
+            ui.ctx().request_repaint();
+        }
+        if now != held || (kept && now.is_some()) {
+            if let Some(n) = held {
+                keyboard_send(app, [0x80, n, 0]);
+            }
+            if let Some(n) = now {
+                keyboard_send(app, [0x90, n, 100]);
+            }
+            held = now;
+        }
+        // A key played with the mouse is where the keyboard focus lands next.
+        if let Some(n) = held.filter(|_| down || clicked) {
+            current = n;
+        }
+        for black in [false, true] {
+            for p in (KEYBOARD_BASE..=KEYBOARD_TOP).filter(|p| is_black(*p) == black) {
+                let fill = match (black, held == Some(p)) {
+                    (false, false) => Color32::from_rgb(235, 235, 235),
+                    (false, true) => Color32::from_rgb(170, 200, 235),
+                    (true, false) => Color32::from_rgb(20, 20, 20),
+                    (true, true) => Color32::from_rgb(60, 90, 130),
+                };
+                ui.painter().rect_filled(keyboard_key_rect(r, p), 2.0, fill);
+            }
+        }
+        // Each key is a node named after its note, pressed while it sounds. Only the current key
+        // is focusable, so Tab stops once at the keys; the pointer still goes to the area above.
+        for p in KEYBOARD_BASE..=KEYBOARD_TOP {
+            let id = keyboard_key_id(p);
+            let sense = if p == current || focused == Some(p) { Sense::FOCUSABLE } else { Sense::hover() };
+            let key = ui.interact(keyboard_key_rect(r, p), id, sense);
+            key.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, held == Some(p), soundcraft_midi::note_name(p)));
+            ui.ctx().accesskit_node_builder(id, |node| node.add_action(egui::accesskit::Action::Click));
+            // A screen reader may focus any key: it takes the focus as the arrows would.
+            if sense == Sense::hover() && ui.input(|i| i.has_accesskit_action_request(id, egui::accesskit::Action::Focus)) {
+                ui.memory_mut(|m| m.request_focus_with_filter(id, KEYBOARD_ARROWS));
+                current = p;
+            }
+            if key.has_focus() {
+                ui.painter().rect_stroke(keyboard_key_rect(r, p).shrink(1.0), 2.0, ui.visuals().selection.stroke, egui::StrokeKind::Inside);
+            }
+        }
+        // Step input: add the note at the insertion point (relative to the clip) and advance. Only
+        // while stopped: during playback or a record pass a key only plays along, and must neither
+        // edit the clip nor move the running playhead to the next step. A Play or Record a shortcut
+        // asked for earlier in this pass counts, as the host runs it before the step's Locate.
+        if !app.engine.transport.recording
+            && !plays_after_queue(&app.engine)
+            && let Some(p) = activated
+            && let Some(cid) = crate::midi_editor::selected_clip(app)
         {
             step_input(app, cid, p);
         }
         ui.label(
-            egui::RichText::new(crate::localization::text("Click keys to step-enter notes into the selected MIDI clip at the insertion point."))
-                .small(),
+            egui::RichText::new(crate::localization::text(
+                "Click and hold keys to play the record-enabled or monitored instruments; while stopped, a click also step-enters the note into the selected MIDI clip at the insertion point.",
+            ))
+            .small(),
         );
+    });
+    if !open && let Some(n) = held.take() {
+        keyboard_send(app, [0x80, n, 0]);
+    }
+    ctx.data_mut(|d| {
+        d.insert_temp(held_id, held);
+        d.insert_temp(quick_id, quick);
+        d.insert_temp(current_id, current);
     });
     app.ui.show_midi_keyboard = open;
 }
@@ -402,7 +659,7 @@ pub(crate) fn step_input(app: &mut SoundApp, cid: soundcraft_model::ClipId, pitc
     let _ = app.run("midi.note_add", json!({"clip": cid.0, "pitch": pitch, "start_ticks": rel.max(0), "length_ticks": len}));
     let s = app.engine.session();
     let next = s.tempo.tick_to_samples(s.tempo.samples_to_ticks(at, s.sample_rate) + len, s.sample_rate);
-    let _ = app.run("transport.locate", json!({"at": next, "cue": true}));
+    app.move_insertion(next);
 }
 
 fn workspace(app: &mut SoundApp, ctx: &egui::Context) {
@@ -415,7 +672,7 @@ fn workspace(app: &mut SoundApp, ctx: &egui::Context) {
     let shown = egui::Window::new(crate::localization::text("Workspace"))
         .id(super::workspace::window_id())
         .open(&mut open)
-        .default_size(vec2(760.0, 480.0))
+        .default_size(vec2(900.0, 500.0))
         .min_width(380.0)
         .show(ctx, |ui| {
             let dir = if app.ui.workspace_dir.is_empty() { crate::dialogs::default_dir() } else { app.ui.workspace_dir.clone() };
@@ -602,6 +859,8 @@ pub fn recall_configuration(app: &mut SoundApp, saved: &Value) -> Result<(), Str
     st.midi_inputs_off = app.ui.midi_inputs_off.clone();
     st.workspace_dir = app.ui.workspace_dir.clone();
     st.status = app.ui.status.clone();
+    // The status stays, so the record of which Merge Markers warning it is stays with it.
+    st.merge_markers_warning = app.ui.merge_markers_warning.clone();
     st.show_preferences = app.ui.show_preferences;
     st.preferences_page = app.ui.preferences_page;
     st.show_unavailable_preferences = app.ui.show_unavailable_preferences;
@@ -609,6 +868,7 @@ pub fn recall_configuration(app: &mut SoundApp, saved: &Value) -> Result<(), Str
     st.reduce_visual_effects = app.ui.reduce_visual_effects;
     st.insert_slots = app.ui.insert_slots;
     st.show_frame_time = app.ui.show_frame_time;
+    st.plugin_skins = app.ui.plugin_skins.clone();
     st.undo_levels = app.ui.undo_levels.clamp(1, 64);
     // The MIDI output ports' bindings and delay compensation belong to this machine, not to a
     // window layout.
@@ -616,10 +876,14 @@ pub fn recall_configuration(app: &mut SoundApp, saved: &Value) -> Result<(), Str
     // The record offset calibrates this machine's interface, not a window layout.
     st.record_offset = app.ui.record_offset;
     st.sends_default = app.ui.sends_default;
+    st.src_quality = app.ui.src_quality.clone();
+    // The audio device choice is a per-machine preference, and the device open now stays open.
+    st.audio = app.ui.audio.clone();
     st.loop_record_new_playlists = app.ui.loop_record_new_playlists;
     st.impulse_folder.clone_from(&app.ui.impulse_folder);
     // How the Workspace window plays files is a way of working, not part of a layout.
     st.workspace_volume = app.ui.workspace_volume;
+    st.workspace_favorites = app.ui.workspace_favorites.clone();
     st.workspace_loop = app.ui.workspace_loop;
     st.workspace_auto_play = app.ui.workspace_auto_play;
     // The palette's Hold and what it colours aren't saved with a configuration, so recalling one keeps them, as
@@ -646,6 +910,8 @@ pub fn recall_configuration(app: &mut SoundApp, saved: &Value) -> Result<(), Str
     app.engine.set_history_limit(st.undo_levels);
     app.ui = st;
     super::workspace::after_command(app);
+    app.playback_engine_section = crate::PlaybackEngineSection::Combined;
+    app.playback_engine_section_request = None;
     Ok(())
 }
 
@@ -653,7 +919,7 @@ pub fn recall_configuration(app: &mut SoundApp, saved: &Value) -> Result<(), Str
 /// and on Refresh, not every frame). While the output device has not answered (`blocked`) the audio
 /// system may be stuck, and enumerating asks it on the UI thread: the list as last enumerated, else
 /// none, until the device has answered.
-fn audio_systems(ctx: &egui::Context, refresh: bool, blocked: bool) -> Arc<Vec<AudioSystem>> {
+fn audio_systems(ctx: &egui::Context, app: &SoundApp, refresh: bool, blocked: bool) -> Arc<Vec<AudioSystem>> {
     let id = egui::Id::unique("audio_systems");
     let cached = ctx.data(|d| d.get_temp::<Arc<Vec<AudioSystem>>>(id));
     if blocked {
@@ -662,9 +928,51 @@ fn audio_systems(ctx: &egui::Context, refresh: bool, blocked: bool) -> Arc<Vec<A
     if !refresh && let Some(s) = cached {
         return s;
     }
-    let s = Arc::new(soundcraft_playback::devices::audio_systems());
+    let s = Arc::new(soundcraft_playback::devices::audio_systems(&systems_in_use(app)));
     ctx.data_mut(|d| d.insert_temp(id, Arc::clone(&s)));
     s
+}
+
+/// The audio systems the open output and input run on: the ones their devices were opened on,
+/// not the saved choice, which changes without reopening them (`ui.set`, a recalled configuration).
+fn systems_in_use(app: &SoundApp) -> Vec<&str> {
+    let output = app.player.as_ref().filter(|p| !p.silent).and_then(|p| p.audio_system.as_deref());
+    let input = app.recorder.as_ref().and_then(|r| r.audio_system.as_deref());
+    output.into_iter().chain(input).collect()
+}
+
+/// The open output or input device (its system and name) that the list `systems` holds by name
+/// only: what it offers is known since it opened, so the list is to be read again. `None` for any
+/// other device, or no device. It reads the list, not the devices, so it is cheap to ask every frame.
+fn opened_name_only(app: &SoundApp, systems: &[AudioSystem]) -> Option<(String, String)> {
+    let output = app.player.as_ref().filter(|p| !p.silent).and_then(|p| Some((p.audio_system.as_deref()?, p.device_name.as_str(), true)));
+    let input = app.recorder.as_ref().and_then(|r| Some((r.audio_system.as_deref()?, r.device_name.as_str(), false)));
+    [output, input].into_iter().flatten().find_map(|(system, name, is_output)| {
+        systems
+            .iter()
+            .filter(|s| s.name.eq_ignore_ascii_case(system))
+            .flat_map(|s| if is_output { s.outputs.iter() } else { s.inputs.iter() })
+            .any(|d| d.name_only && d.name == name)
+            .then(|| (system.to_string(), name.to_string()))
+    })
+}
+
+/// `systems`, read again once when an open device is one the list holds by name only
+/// ([`opened_name_only`]): the driver then shows its channels and rates without Refresh, whether
+/// it opened on Apply, after a slow open (`await_output`), or for the input. Asked every frame; the
+/// listing is taken once per device (a device the list still holds by name only is not listed
+/// again each frame), and not while the output has not answered (`blocked`).
+fn reread_for_opened(ctx: &egui::Context, app: &SoundApp, systems: Arc<Vec<AudioSystem>>, blocked: bool) -> Arc<Vec<AudioSystem>> {
+    let id = egui::Id::unique("audio_systems_reread");
+    let Some(key) = opened_name_only(app, &systems) else {
+        ctx.data_mut(|d| d.remove_temp::<(String, String)>(id));
+        return systems;
+    };
+    if blocked || ctx.data(|d| d.get_temp::<(String, String)>(id)).as_ref() == Some(&key) {
+        return systems;
+    }
+    ctx.data_mut(|d| d.insert_temp(id, key));
+    audio_systems(ctx, app, true, blocked)
 }
 
 /// The system a config means (its own, else the default one) in an enumeration.
@@ -681,14 +989,32 @@ fn chosen_device<'a>(devices: &'a [DeviceInfo], name: Option<&str>) -> Option<&'
     name.and_then(|n| soundcraft_playback::devices::saved_device(devices, n)).or_else(|| devices.iter().find(|d| d.is_default))
 }
 
-/// Device picker with a Default entry and channel counts, labelled for accessibility.
-fn device_combo(ui: &mut egui::Ui, id: &str, name: &str, value: &mut Option<String>, devices: &[DeviceInfo]) {
+/// Whether an input left at Default opens on the output's device: under ASIO it does
+/// (`Player::open_input`), since only one ASIO driver can be loaded at a time.
+fn input_default_is_output(system: Option<&AudioSystem>) -> bool {
+    system.is_some_and(|s| s.name.eq_ignore_ascii_case("ASIO"))
+}
+
+/// The Default entry of a device picker: the system default device by name, or "same as output"
+/// when the default input opens on the output's device.
+fn default_device_label(devices: &[DeviceInfo], same_as_output: bool) -> String {
+    if same_as_output {
+        return crate::localization::text("Default (same as output)").to_string();
+    }
     let default = devices.iter().find(|d| d.is_default).map_or_else(|| crate::localization::text("none").to_string(), |d| d.name.clone());
-    let shown = value.clone().unwrap_or_else(|| crate::localized_format!("Default ({default})", default = default));
+    crate::localized_format!("Default ({default})", default = default)
+}
+
+/// Device picker with a Default entry and channel counts, labelled for accessibility.
+fn device_combo(ui: &mut egui::Ui, id: &str, name: &str, value: &mut Option<String>, devices: &[DeviceInfo], same_as_output: bool) {
+    let default = default_device_label(devices, same_as_output);
+    let shown = value.clone().unwrap_or_else(|| default.clone());
     let combo = egui::ComboBox::from_id_salt(id).width(300.0).selected_text(shown).show_ui(ui, |ui| {
-        ui.selectable_value(value, None, crate::localized_format!("Default ({default})", default = default));
+        ui.selectable_value(value, None, default);
         for d in devices {
-            ui.selectable_value(value, Some(d.name.clone()), format!("{} ({} ch)", d.name, d.max_channels));
+            // A driver known by name only (ASIO, while another one is open) has no channel count yet.
+            let label = if d.name_only { d.name.clone() } else { format!("{} ({} ch)", d.name, d.max_channels) };
+            ui.selectable_value(value, Some(d.name.clone()), label);
         }
     });
     combo.response.accessible_name(crate::localization::text(name));
@@ -746,65 +1072,77 @@ fn disk_cache_row(app: &mut SoundApp, ui: &mut egui::Ui) {
 fn midi_event_text(e: &soundcraft_mix::LiveMidi) -> String {
     let ch = e.channel() + 1;
     match e.status & 0xF0 {
-        0x90 if e.data2 > 0 => format!("note {} on, velocity {}, channel {ch}", soundcraft_midi::note_name(e.data1), e.data2),
-        0x80 | 0x90 => format!("note {} off, channel {ch}", soundcraft_midi::note_name(e.data1)),
-        0xA0 => format!("aftertouch {} on note {}, channel {ch}", e.data2, soundcraft_midi::note_name(e.data1)),
-        0xB0 => format!("controller {} = {}, channel {ch}", e.data1, e.data2),
-        0xC0 => format!("program {}, channel {ch}", u16::from(e.data1) + 1),
-        0xD0 => format!("aftertouch {}, channel {ch}", e.data1),
-        0xE0 => format!("pitch bend {}, channel {ch}", (i32::from(e.data2) << 7 | i32::from(e.data1)) - 8192),
-        0xF0 if e.status == 0xF0 => "System Exclusive (SysEx)".to_string(),
-        _ => format!("message {:#04x}", e.status),
+        0x90 if e.data2 > 0 => crate::localized_format!("note {} on, velocity {}, channel {}", soundcraft_midi::note_name(e.data1), e.data2, ch),
+        0x80 | 0x90 => crate::localized_format!("note {} off, channel {}", soundcraft_midi::note_name(e.data1), ch),
+        0xA0 => crate::localized_format!("aftertouch {} on note {}, channel {}", e.data2, soundcraft_midi::note_name(e.data1), ch),
+        0xB0 => crate::localized_format!("controller {} = {}, channel {}", e.data1, e.data2, ch),
+        0xC0 => crate::localized_format!("program {}, channel {}", u16::from(e.data1) + 1, ch),
+        0xD0 => crate::localized_format!("aftertouch {}, channel {}", e.data1, ch),
+        0xE0 => crate::localized_format!("pitch bend {}, channel {}", (i32::from(e.data2) << 7 | i32::from(e.data1)) - 8192, ch),
+        0xF0 if e.status == 0xF0 => crate::localization::text("System Exclusive (SysEx)").to_string(),
+        _ => crate::localized_format!("message {}", format!("{:#04x}", e.status)),
     }
 }
 
 /// The MIDI inputs of Setup › Playback Engine: every input port with a switch, and on request what
 /// arrives from it, to see that a keyboard gets through.
 fn midi_inputs(app: &mut SoundApp, ui: &mut egui::Ui) {
-    ui.strong("MIDI inputs");
+    ui.strong(crate::localization::text("MIDI inputs"));
     let Some(m) = &app.midi_inputs else {
-        ui.weak("No audio engine, so MIDI devices are not opened.");
+        ui.weak(crate::localization::text("No audio engine, so MIDI devices are not opened."));
         return;
     };
+    // A system that does not answer keeps the ports it last listed: they and their switches stay, under the message.
     if let Some(e) = m.error() {
-        ui.colored_label(ui.visuals().warn_fg_color, e);
-        return;
+        ui.colored_label(ui.visuals().warn_fg_color, crate::localization::error_text(e));
+        if m.ports().is_empty() {
+            return;
+        }
     }
     let ports = m.ports().to_vec();
     if ports.is_empty() {
-        ui.weak("No MIDI input device found. Plug one in: it shows up here by itself.");
+        ui.weak(crate::localization::text("No MIDI input device found. Plug one in: it shows up here by itself."));
     }
-    // Per port name: whether its debug readout is shown, and the last message seen from it.
+    // Per port name: whether its debug readout is shown, and the last message seen from it with
+    // its number among all devices. Kept as the message, so the text follows a language switch.
     let debug_id = egui::Id::unique("playback-engine-midi-debug");
-    let mut debug: std::collections::BTreeMap<String, (bool, Option<String>)> = ui.data(|d| d.get_temp(debug_id)).unwrap_or_default();
+    let mut debug: std::collections::BTreeMap<String, (bool, Option<(soundcraft_mix::LiveMidi, u32)>)> =
+        ui.data(|d| d.get_temp(debug_id)).unwrap_or_default();
     let (count, last) = m.feed().activity();
     let dropped = m.feed().dropped();
     if dropped > 0 {
         ui.colored_label(
             ui.visuals().warn_fg_color,
-            format!("{dropped} MIDI event(s) arrived faster than they could be played and were dropped; held notes of that device were released."),
+            crate::localized_format!(
+                "{} MIDI event(s) arrived faster than they could be played and were dropped; held notes of that device were released.",
+                dropped
+            ),
         );
     }
     if let Some(e) = last
         && let Some(from) = m.feed().ports().name(e.port)
     {
-        debug.entry(from.to_string()).or_default().1 = Some(format!("{} (message {count} of all devices)", midi_event_text(&e)));
+        debug.entry(from.to_string()).or_default().1 = Some((e, count));
     }
     // A drag across the switches can change several in one frame: apply each of them.
     let mut toggles = Vec::new();
     egui::Grid::new("pe-midi").num_columns(3).show(ui, |ui| {
         for p in &ports {
             let mut on = p.enabled;
-            if crate::widgets::checkbox(ui, &mut on, &p.name).on_hover_text("Play and record from this device").changed() {
+            if crate::widgets::checkbox(ui, &mut on, &p.name).on_hover_text(crate::localization::text("Play and record from this device")).changed() {
                 toggles.push((p.name.clone(), on));
             }
             match (p.enabled, p.open) {
-                (false, _) => ui.weak("off"),
-                (true, true) => ui.label("connected"),
-                (true, false) => ui.colored_label(ui.visuals().warn_fg_color, "could not be opened"),
+                (false, _) => ui.weak(crate::localization::text("off")),
+                (true, true) => ui.label(crate::localization::text("connected")),
+                (true, false) => ui.colored_label(ui.visuals().warn_fg_color, crate::localization::text("could not be opened")),
             };
             let shown = &mut debug.entry(p.name.clone()).or_default().0;
-            if ui.selectable_label(*shown, "Test").on_hover_text("Show what arrives from this device").clicked() {
+            if ui
+                .selectable_label(*shown, crate::localization::text("Test"))
+                .on_hover_text(crate::localization::text("Show what arrives from this device"))
+                .clicked()
+            {
                 *shown = !*shown;
             }
             ui.end_row();
@@ -817,10 +1155,13 @@ fn midi_inputs(app: &mut SoundApp, ui: &mut egui::Ui) {
         let Some((true, seen)) = debug.get(&p.name) else { continue };
         ui.separator();
         ui.label(&p.name);
-        ui.weak(format!("Enabled: {}, open: {}", if p.enabled { "yes" } else { "no" }, if p.open { "yes" } else { "no" }));
+        let yes_no = |b: bool| crate::localization::text(if b { "yes" } else { "no" });
+        ui.weak(crate::localized_format!("Enabled: {}, open: {}", yes_no(p.enabled), yes_no(p.open)));
         ui.weak(match seen {
-            Some(text) => format!("Last received: {text}"),
-            None => "Last received: nothing yet".to_string(),
+            Some((e, n)) => {
+                crate::localized_format!("Last received: {}", crate::localized_format!("{} (message {} of all devices)", midi_event_text(e), n))
+            }
+            None => crate::localization::text("Last received: nothing yet").to_string(),
         });
         // Keep the readout live while it is shown.
         ui.ctx().request_repaint_after_secs(0.1);
@@ -839,21 +1180,60 @@ fn clear_replaced_edits_status(app: &mut SoundApp) {
     }
 }
 
+fn playback_engine_window_id() -> egui::Id {
+    egui::Id::unique("playback_engine_window")
+}
+
+fn playback_engine_draft_id() -> egui::Id {
+    egui::Id::unique("audio_draft")
+}
+
+fn playback_engine_replaced_id() -> egui::Id {
+    egui::Id::unique("audio_draft_replaced")
+}
+
+fn playback_engine_title(section: crate::PlaybackEngineSection) -> &'static str {
+    match section {
+        crate::PlaybackEngineSection::Hardware => "Hardware",
+        crate::PlaybackEngineSection::Combined | crate::PlaybackEngineSection::PlaybackEngine | crate::PlaybackEngineSection::MidiInputs => {
+            "Playback Engine"
+        }
+    }
+}
+
+fn playback_engine_scroll_target(section: crate::PlaybackEngineSection) -> crate::PlaybackEngineSection {
+    match section {
+        crate::PlaybackEngineSection::Combined | crate::PlaybackEngineSection::Hardware => crate::PlaybackEngineSection::Hardware,
+        crate::PlaybackEngineSection::PlaybackEngine => crate::PlaybackEngineSection::PlaybackEngine,
+        crate::PlaybackEngineSection::MidiInputs => crate::PlaybackEngineSection::MidiInputs,
+    }
+}
+
 /// Setup › Playback Engine / Hardware: choose the audio system, devices, rate and buffer size.
 pub fn playback_engine(app: &mut SoundApp, ctx: &egui::Context) {
+    let waiting = app.player().is_some_and(soundcraft_playback::Player::output_pending);
+    let systems = app.ui.show_playback_engine.then(|| audio_systems(ctx, app, false, waiting));
+    playback_engine_with_systems(app, ctx, systems);
+}
+
+fn playback_engine_with_systems(app: &mut SoundApp, ctx: &egui::Context, systems: Option<Arc<Vec<AudioSystem>>>) {
     let mut open = app.ui.show_playback_engine;
     // The window's unapplied edits, with the choice they started from. A choice changed elsewhere
     // (`ui.audio_device`, `setup.playback_engine`) replaces them, so the window never shows, or
     // applies, an earlier choice. A reconnect reopens the same choice and leaves them alone.
-    let draft_id = egui::Id::unique("audio_draft");
+    let draft_id = playback_engine_draft_id();
     // Set while the window shows a choice made elsewhere that replaced its unapplied edits.
-    let replaced_id = egui::Id::unique("audio_draft_replaced");
+    let replaced_id = playback_engine_replaced_id();
     if !open {
-        // Closed from the menu or by command: unapplied edits go, as with the close button.
+        // Closed from the menu or by command: unapplied edits and the device list (read afresh on
+        // the next open) go, as with the close button.
         clear_replaced_edits_status(app);
+        app.playback_engine_section_request = None;
         ctx.data_mut(|d| {
             d.remove_temp::<(AudioConfig, AudioConfig)>(draft_id);
             d.remove_temp::<bool>(replaced_id);
+            d.remove_temp::<Arc<Vec<AudioSystem>>>(egui::Id::unique("audio_systems"));
+            d.remove_temp::<(String, String)>(egui::Id::unique("audio_systems_reread"));
         });
         return;
     }
@@ -875,13 +1255,22 @@ pub fn playback_engine(app: &mut SoundApp, ctx: &egui::Context) {
     let mut refresh = false;
     let mut apply = false;
     let waiting = app.player().is_some_and(soundcraft_playback::Player::output_pending);
-    let systems = audio_systems(ctx, false, waiting);
-    win(ctx, &mut open, "Playback Engine", vec2(460.0, 360.0), |ui| {
+    let systems = systems.unwrap_or_else(|| audio_systems(ctx, app, false, waiting));
+    // A device opened since the list was read (by Apply, elsewhere, late, or the input) and held
+    // by name only shows what it offers (read again once, not every frame).
+    let systems = reread_for_opened(ctx, app, systems, waiting);
+    let title = playback_engine_title(app.playback_engine_section);
+    scroll_win(ctx, &mut open, title, playback_engine_window_id(), vec2(460.0, 640.0), |ui| {
+        let scroll_target = app.playback_engine_section_request.take().map(playback_engine_scroll_target);
+        let hardware_heading = ui.heading(crate::localization::text("Hardware"));
+        if scroll_target == Some(crate::PlaybackEngineSection::Hardware) {
+            ui.scroll_to_rect(hardware_heading.rect, Some(egui::Align::Min));
+        }
         let t = Tokens::current();
+        let def = systems.iter().find(|s| s.is_default).map_or("none".to_string(), |s| s.name.clone());
+        let shown = draft.system.clone().unwrap_or_else(|| crate::localized_format!("Default ({default})", default = def));
         egui::Grid::new("pe").num_columns(2).spacing(vec2(12.0, 6.0)).show(ui, |ui| {
             let system_label = ui.label(crate::localization::text("Audio system"));
-            let def = systems.iter().find(|s| s.is_default).map_or("none".to_string(), |s| s.name.clone());
-            let shown = draft.system.clone().unwrap_or_else(|| crate::localized_format!("Default ({default})", default = def));
             let system = egui::ComboBox::from_id_salt("pe-system").width(300.0).selected_text(shown).show_ui(ui, |ui| {
                 let before = draft.system.clone();
                 ui.selectable_value(&mut draft.system, None, crate::localized_format!("Default ({default})", default = def));
@@ -899,28 +1288,35 @@ pub fn playback_engine(app: &mut SoundApp, ctx: &egui::Context) {
             ui.end_row();
             let sys = chosen_system(&systems, &draft);
             ui.label(crate::localization::text("Output device"));
-            device_combo(ui, "pe-out", "Output device", &mut draft.output, sys.map_or(&[][..], |s| &s.outputs));
+            device_combo(ui, "pe-out", "Output device", &mut draft.output, sys.map_or(&[][..], |s| &s.outputs), false);
             ui.end_row();
             if let Some(sys) = sys {
                 super::more_outputs::choice(app, ui, &mut draft, sys);
             }
             ui.label(crate::localization::text("Input device"));
-            device_combo(ui, "pe-in", "Input device", &mut draft.input, sys.map_or(&[][..], |s| &s.inputs));
+            device_combo(ui, "pe-in", "Input device", &mut draft.input, sys.map_or(&[][..], |s| &s.inputs), input_default_is_output(sys));
             ui.end_row();
             let out = sys.and_then(|s| chosen_device(&s.outputs, draft.output.as_deref()));
             ui.label(crate::localization::text("Sample rate"));
             number_combo(ui, "pe-rate", "Sample rate", &mut draft.sample_rate, out.map_or(&[][..], |d| &d.sample_rates), "Hz");
             ui.end_row();
+        });
+        let sys = chosen_system(&systems, &draft);
+        let out = sys.and_then(|s| chosen_device(&s.outputs, draft.output.as_deref()));
+        ui.separator();
+        let playback_heading = ui.heading(crate::localization::text("Playback Engine"));
+        if scroll_target == Some(crate::PlaybackEngineSection::PlaybackEngine) {
+            ui.scroll_to_rect(playback_heading.rect, Some(egui::Align::Min));
+        }
+        ui.horizontal(|ui| {
             ui.label(crate::localization::text("Buffer size"));
-            // The combo lists standard power-of-two sizes. `setup.playback_engine` does not round
-            // onto this list: it keeps any integer 16..=8192, the same as `ui.audio_device`.
+            // The combo lists standard power-of-two sizes. The commands keep any integer 16..=8192.
             let session = app.engine.session().sample_rate.hz();
             let wanted = [draft.sample_rate.unwrap_or(session), session];
             let buffers = out
                 .map(|d| d.buffer_sizes(d.opening_rate(&wanted).unwrap_or(session)))
                 .unwrap_or_else(|| soundcraft_playback::devices::STANDARD_BUFFERS.to_vec());
             number_combo(ui, "pe-buffer", "Buffer size", &mut draft.buffer_size, &buffers, "samples");
-            ui.end_row();
         });
         ui.add_space(4.0);
         ui.horizontal(|ui| {
@@ -941,9 +1337,9 @@ pub fn playback_engine(app: &mut SoundApp, ctx: &egui::Context) {
         });
         if draft != app.ui.audio {
             // A new edit: the replaced ones are no longer the news.
-            ui.ctx().data_mut(|d| d.remove_temp::<bool>(replaced_id));
+            ctx.data_mut(|d| d.remove_temp::<bool>(replaced_id));
             clear_replaced_edits_status(app);
-        } else if ui.ctx().data(|d| d.get_temp::<bool>(replaced_id)).unwrap_or(false) {
+        } else if ctx.data(|d| d.get_temp::<bool>(replaced_id)).unwrap_or(false) {
             ui.label(egui::RichText::new(crate::localization::text(REPLACED_EDITS)).color(ui.visuals().warn_fg_color));
         }
         ui.separator();
@@ -1035,23 +1431,36 @@ pub fn playback_engine(app: &mut SoundApp, ctx: &egui::Context) {
             app.reconnect_audio();
         }
         ui.separator();
-        midi_inputs(app, ui);
+        let midi = ui.scope(|ui| midi_inputs(app, ui)).response;
+        if scroll_target == Some(crate::PlaybackEngineSection::MidiInputs) {
+            ui.scroll_to_rect(midi.rect, Some(egui::Align::Min));
+        }
     });
     if refresh {
-        audio_systems(ctx, true, waiting);
+        audio_systems(ctx, app, true, waiting);
     }
-    if apply && let Err(e) = app.apply_audio_config(draft.clone()) {
-        app.ui.say(e);
+    if apply {
+        match app.apply_audio_config(draft.clone()) {
+            // A driver listed by name only may be the one opened now: what it offers is known
+            // since it opened, so the list is read again (once, not every frame).
+            Ok(()) => {
+                let pending = app.player().is_some_and(soundcraft_playback::Player::output_pending);
+                reread_for_opened(ctx, app, Arc::clone(&systems), pending);
+            }
+            Err(e) => app.ui.say(e),
+        }
     }
     if open {
         ctx.data_mut(|d| d.insert_temp(draft_id, (app.ui.audio.clone(), draft)));
     } else {
         // Closing discards unapplied edits and the device list (re-read on the next open).
         clear_replaced_edits_status(app);
+        app.playback_engine_section_request = None;
         ctx.data_mut(|d| {
             d.remove_temp::<(AudioConfig, AudioConfig)>(draft_id);
             d.remove_temp::<bool>(replaced_id);
             d.remove_temp::<Arc<Vec<AudioSystem>>>(egui::Id::unique("audio_systems"));
+            d.remove_temp::<(String, String)>(egui::Id::unique("audio_systems_reread"));
         });
     }
     app.ui.show_playback_engine = open;
@@ -1145,9 +1554,56 @@ pub fn audio_device_command(app: &mut SoundApp, p: &serde_json::Value) -> Result
         // Not while the output device has not answered: the audio system may be stuck, and
         // listing asks it on the UI thread. `systems` is null until the device has answered.
         let pending = app.player().is_some_and(soundcraft_playback::Player::output_pending);
-        out["systems"] = if pending { Value::Null } else { json!(soundcraft_playback::devices::audio_systems()) };
+        out["systems"] = if pending { Value::Null } else { json!(soundcraft_playback::devices::audio_systems(&systems_in_use(app))) };
     }
     Ok(out)
+}
+
+/// `setup.midi_studio` in the app: the engine keeps the device names, the reply adds the MIDI input
+/// ports as the system names them (`ports`; on macOS the names given in Audio MIDI Setup), and
+/// `open` (the menu item passes it) opens the system's MIDI studio setup, as Pro Tools' Setup › MIDI
+/// › MIDI Studio does on macOS (Reference Guide p.196). Where the system has none, it says so.
+pub fn midi_studio_command(app: &mut SoundApp, p: &serde_json::Value) -> Result<serde_json::Value, String> {
+    use serde_json::Value;
+    let open = p.get("open").and_then(Value::as_bool).unwrap_or(false);
+    // A refused open changes nothing: check before the engine stores the names.
+    if open && app.services.open_midi_studio.is_none() {
+        let message = crate::localization::text(
+            "MIDI Studio is not available on this system yet: SoundCraft lists MIDI devices by the names the system gives them.",
+        )
+        .to_string();
+        app.ui.status = message.clone();
+        return Err(message);
+    }
+    let mut stored = p.clone();
+    if let Some(map) = stored.as_object_mut() {
+        map.remove("open");
+    }
+    let mut reply = app.engine.execute("setup.midi_studio", &stored).map_err(|e| e.to_string())?;
+    let ports: Vec<String> = app.midi_inputs.as_ref().map(|m| m.ports().iter().map(|port| port.name.clone()).collect()).unwrap_or_default();
+    reply["ports"] = json!(ports);
+    reply["opened"] = Value::Null;
+    if !open {
+        return Ok(reply);
+    }
+    let Some(open_studio) = app.services.open_midi_studio.as_ref() else {
+        return Ok(reply);
+    };
+    match open_studio() {
+        Ok(name) => {
+            app.ui.status = crate::localized_format!(
+                "{} opened: name your MIDI devices in its MIDI Studio window (Window > Show MIDI Studio). SoundCraft lists MIDI ports by the names the system reports.",
+                name
+            );
+            reply["opened"] = json!(name);
+            Ok(reply)
+        }
+        Err(error) => {
+            let message = crate::localized_format!("Could not open the system's MIDI studio setup: {}", error);
+            app.ui.status = message.clone();
+            Err(message)
+        }
+    }
 }
 
 /// The latency the backend reports for the open output and input, each as (frames at that
@@ -1299,40 +1755,44 @@ pub fn io_setup(app: &mut SoundApp, ctx: &egui::Context) {
         ctx.data_mut(|data| data.remove::<String>(io_error_id()));
     }
     win(ctx, &mut open, "I/O Setup", vec2(510.0, 465.0), |ui| {
-        // Why the last edit here was refused, until one succeeds.
-        if let Some(error) = ui.data(|data| data.get_temp::<String>(io_error_id())) {
-            ui.colored_label(ui.visuals().error_fg_color, error);
-        }
-        ui.label(egui::RichText::new(crate::localization::text("Busses")).strong());
-        bus_rows(app, ui);
-        if ui.button(crate::localization::text("New Bus")).clicked() {
-            let name = crate::mix_window::free_bus_name(app.engine.session());
-            let _ = io_run(app, ui.ctx(), "mix.new_bus", json!({"name": name}));
-        }
-        ui.separator();
-        ui.label(egui::RichText::new(crate::localization::text("Outputs")).strong());
-        // Main output format: stereo, or a surround format (the mix and master faders follow).
-        let main = app.engine.session().main_format();
-        ui.horizontal(|ui| {
-            let main_label = ui.label(crate::localization::text("Main output"));
-            let format =
-                egui::ComboBox::from_id_salt("main_output_format").selected_text(crate::localization::text(main.label())).show_ui(ui, |ui| {
-                    for f in
-                        soundcraft_model::ChannelFormat::ALL.into_iter().filter(|f| (2..=soundcraft_mix::MAX_MAIN_CHANNELS).contains(&f.channels()))
-                    {
-                        if ui.selectable_label(f == main, crate::localization::text(f.label())).clicked() && f != main {
-                            let _ = io_run(app, ui.ctx(), "setup.main_format", json!({"format": f.label()}));
-                        }
-                    }
-                });
-            format.response.labelled_by(main_label.id);
-            ui.label(egui::RichText::new(crate::localized_format!("{n} ch", n = main.channels())).small());
-        });
-        lfe_lowpass_row(app, ui, main);
-        let channels = app.player.as_ref().map_or(0, |player| usize::from(player.device_channels));
-        output_paths(app, ui, channels);
+        // Scrolled, so the outputs and the AFL/PFL Path row stay reachable below a long bus list.
+        egui::ScrollArea::vertical().id_salt("io_setup_scroll").auto_shrink([false, false]).show(ui, |ui| io_setup_body(app, ui));
     });
     app.ui.show_io_setup = open;
+}
+
+/// What I/O Setup shows: busses, outputs, and the AFL/PFL path.
+fn io_setup_body(app: &mut SoundApp, ui: &mut egui::Ui) {
+    // Why the last edit here was refused, until one succeeds.
+    if let Some(error) = ui.data(|data| data.get_temp::<String>(io_error_id())) {
+        ui.colored_label(ui.visuals().error_fg_color, error);
+    }
+    ui.label(egui::RichText::new(crate::localization::text("Busses")).strong());
+    bus_rows(app, ui);
+    if ui.button(crate::localization::text("New Bus")).clicked() {
+        let name = crate::mix_window::free_bus_name(app.engine.session());
+        let _ = io_run(app, ui.ctx(), "mix.new_bus", json!({"name": name}));
+    }
+    ui.separator();
+    ui.label(egui::RichText::new(crate::localization::text("Outputs")).strong());
+    // Main output format: stereo, or a surround format (the mix and master faders follow).
+    let main = app.engine.session().main_format();
+    ui.horizontal(|ui| {
+        let main_label = ui.label(crate::localization::text("Main output"));
+        let format = egui::ComboBox::from_id_salt("main_output_format").selected_text(crate::localization::text(main.label())).show_ui(ui, |ui| {
+            for f in soundcraft_model::ChannelFormat::ALL.into_iter().filter(|f| (2..=soundcraft_mix::MAX_MAIN_CHANNELS).contains(&f.channels())) {
+                if ui.selectable_label(f == main, crate::localization::text(f.label())).clicked() && f != main {
+                    let _ = io_run(app, ui.ctx(), "setup.main_format", json!({"format": f.label()}));
+                }
+            }
+        });
+        format.response.labelled_by(main_label.id);
+        ui.label(egui::RichText::new(crate::localized_format!("{n} ch", n = main.channels())).small());
+    });
+    lfe_lowpass_row(app, ui, main);
+    let channels = app.player.as_ref().map_or(0, |player| usize::from(player.device_channels));
+    output_paths(app, ui, channels);
+    super::io_listen_paths::afl_pfl_path_row(app, ui, channels);
 }
 
 fn bus_rows(app: &mut SoundApp, ui: &mut egui::Ui) {
@@ -1501,14 +1961,14 @@ fn output_paths(app: &mut SoundApp, ui: &mut egui::Ui, channels: usize) {
 }
 
 /// Id of the I/O Setup's last refusal.
-fn io_error_id() -> egui::Id {
+pub(super) fn io_error_id() -> egui::Id {
     egui::Id::unique("io_setup_error")
 }
 
 /// Run an I/O Setup edit. A refusal is said in the window until an edit succeeds, and in the
 /// status line, without the command's name, so the window itself says what to correct. It is
 /// announced as well: focus stays in the field just left, away from the message.
-fn io_run(app: &mut SoundApp, ctx: &egui::Context, id: &str, args: Value) -> Result<Value, String> {
+pub(super) fn io_run(app: &mut SoundApp, ctx: &egui::Context, id: &str, args: Value) -> Result<Value, String> {
     let result = app.run(id, args);
     match &result {
         Ok(_) => ctx.data_mut(|data| data.remove::<String>(io_error_id())),
@@ -1567,7 +2027,8 @@ pub fn shortcuts_window(app: &mut SoundApp, ctx: &egui::Context) {
 /// Clip Effects: per-clip EQ, dynamics and gain (stored as `clip_fx.<clip>.*` values).
 pub fn clip_effects(app: &mut SoundApp, ctx: &egui::Context) {
     let mut open = app.ui.show_clip_effects;
-    win(ctx, &mut open, "Clip Effects", vec2(560.0, 420.0), |ui| {
+    let editing = win(ctx, &mut open, "Clip Effects", vec2(560.0, 420.0), |ui| {
+        let drag_ended = ui.ctx().viewport_id() != egui::ViewportId::ROOT && app.end_step_at_new_gesture(ui.ctx());
         let clip = app.engine.session().edit.selected_clips.first().copied().or_else(|| {
             let s = app.engine.session();
             s.tracks
@@ -1647,8 +2108,54 @@ pub fn clip_effects(app: &mut SoundApp, ctx: &egui::Context) {
                 let _ = app.engine.execute_merged("clip.effects_set", &json!({"clips": [cid.0], "params": {"gain": g}}), &gesture);
             }
         });
+        // The root sampled this window's pointer before the release. End the drag after its final value.
+        if drag_ended {
+            app.end_idle_merge();
+        }
     });
+    app.wants_keyboard |= editing;
     app.ui.show_clip_effects = open;
+}
+
+#[cfg(test)]
+mod device_label_tests {
+    use super::*;
+
+    fn system(name: &str) -> AudioSystem {
+        let device = |name: &str| DeviceInfo {
+            name: name.into(),
+            id: String::new(),
+            is_default: true,
+            max_channels: 2,
+            channel_counts: vec![2],
+            sample_rates: vec![48_000],
+            rate_ranges: Vec::new(),
+            buffer_min: None,
+            buffer_max: None,
+            server: false,
+            name_only: false,
+        };
+        AudioSystem { name: name.into(), is_default: true, outputs: vec![device("Speakers")], inputs: vec![device("Microphone")] }
+    }
+
+    /// The Default input entry as the Playback Engine window builds it for `system`.
+    fn default_input(system: &AudioSystem) -> String {
+        default_device_label(&system.inputs, input_default_is_output(Some(system)))
+    }
+
+    #[test]
+    fn under_asio_the_default_input_stops_naming_the_system_default_device() {
+        let asio = system("ASIO");
+        // Under ASIO the default input opens on the output's device, not the first driver.
+        assert!(!default_input(&asio).contains("Microphone"));
+        for other in ["WASAPI", "CoreAudio"] {
+            let other = system(other);
+            assert!(default_input(&other).contains("Microphone"));
+            assert_ne!(default_input(&asio), default_input(&other));
+        }
+        // The output picker keeps naming its default device under ASIO too.
+        assert!(default_device_label(&asio.outputs, false).contains("Speakers"));
+    }
 }
 
 #[cfg(test)]
@@ -1755,6 +2262,169 @@ mod audio_health_tests {
         let mut output = ctx.run_ui(egui::RawInput::default(), |ui| audio_health(&mut app, ui.ctx()));
         output.textures_delta.clear();
         assert!(app.audio_health_report.is_some());
+    }
+}
+
+#[cfg(test)]
+mod playback_engine_menu_tests {
+    use super::*;
+    use egui::accesskit::Role;
+    use egui_kittest::{Harness, kittest::Queryable};
+
+    fn harness() -> Harness<'static, SoundApp> {
+        let app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        let systems = Arc::new(Vec::<AudioSystem>::new());
+        let harness = Harness::builder()
+            .with_context_setup(crate::framework::install_headless)
+            .with_size(vec2(900.0, 320.0))
+            .build_ui_state(move |ui, app: &mut SoundApp| playback_engine_with_systems(app, &ui.ctx().clone(), Some(Arc::clone(&systems))), app);
+        harness.ctx.global_style_mut(|style| style.animation_time = 0.0);
+        harness
+    }
+
+    fn set_playback_window_open(harness: &Harness<'_, SoundApp>, open: bool) {
+        let id = playback_engine_window_id().with("collapsing");
+        let mut state = egui::collapsing_header::CollapsingState::load_with_default_open(&harness.ctx, id, true);
+        state.set_open(open);
+        state.store(&harness.ctx);
+    }
+
+    fn section_rect(harness: &Harness<'_, SoundApp>, label: &str) -> egui::Rect {
+        harness.get_by_role_and_label(Role::Label, label).rect()
+    }
+
+    fn visible_in_window(section: egui::Rect, window: egui::Rect) -> bool {
+        section.max.y > window.min.y + 40.0 && section.min.y < window.max.y - 10.0
+    }
+
+    fn render_section(harness: &mut Harness<'_, SoundApp>, path: &str) -> (egui::Rect, egui::Rect) {
+        let aliases = crate::menus::ui_aliases();
+        let command = crate::menus::command_for_path(path, &aliases).unwrap();
+        crate::menus::invoke_menu(harness.state_mut(), &command, path);
+        harness.run_steps(3);
+        let (title, section) = match path {
+            "Setup > Hardware..." => ("Hardware", "Hardware"),
+            "Setup > Playback Engine..." => ("Playback Engine", "Playback Engine"),
+            _ => panic!("unexpected setup menu path"),
+        };
+        // egui exposes the real window title as Role::Window and ui.heading as Role::Label.
+        let _title = harness.get_by_role_and_label(Role::Window, title).rect();
+        let window = harness.ctx.memory(|memory| memory.area_rect(playback_engine_window_id())).unwrap();
+        (window, section_rect(harness, section))
+    }
+
+    #[test]
+    fn setup_menus_select_sections_without_replacing_the_open_audio_draft() {
+        let mut harness = harness();
+        let original = harness.state().ui.audio.clone();
+        let mut draft = original.clone();
+        draft.buffer_size = Some(1024);
+        // Use the shared production renderer with an empty device list, so rendering never enumerates hardware.
+        harness.ctx.data_mut(|data| {
+            data.insert_temp(playback_engine_draft_id(), (original.clone(), draft.clone()));
+        });
+
+        let (hardware_window, hardware_section) = render_section(&mut harness, "Setup > Hardware...");
+        assert!(hardware_window.height() < 360.0, "the headless viewport constrains the window to require scrolling");
+        assert!(visible_in_window(hardware_section, hardware_window), "Hardware section is visible in the rendered window");
+        let engine_before_switch = section_rect(&harness, "Playback Engine");
+        let (engine_window, engine_heading) = render_section(&mut harness, "Setup > Playback Engine...");
+        assert_eq!(engine_window, hardware_window, "switching menu intent reuses the same rendered window");
+        assert!(visible_in_window(engine_heading, engine_window), "Playback Engine section is visible in the rendered window");
+        assert!(engine_heading.min.y < engine_before_switch.min.y, "the Playback Engine section moves toward the viewport when selected");
+
+        let app = harness.state();
+        assert!(app.ui.show_playback_engine);
+        assert_eq!(app.playback_engine_section, crate::PlaybackEngineSection::PlaybackEngine);
+        assert_eq!(app.playback_engine_section_request, None, "the renderer consumes the section request");
+        assert_eq!(
+            harness.ctx.data(|data| data.get_temp::<(AudioConfig, AudioConfig)>(playback_engine_draft_id())),
+            Some((original.clone(), draft.clone()))
+        );
+        assert_eq!(app.ui.audio, original, "opening a menu section must not apply device settings");
+        assert!(app.player.is_none());
+        assert!(!app.engine.is_dirty());
+
+        harness.state_mut().run("window.playback_engine", json!({"value": true})).unwrap();
+        harness.run_steps(3);
+        assert_eq!(harness.state().playback_engine_section, crate::PlaybackEngineSection::Combined);
+        let _default_title = harness.get_by_role_and_label(Role::Window, "Playback Engine").rect();
+        let default_section = section_rect(&harness, "Hardware");
+        let default_window = harness.ctx.memory(|memory| memory.area_rect(playback_engine_window_id())).unwrap();
+        assert_eq!(default_window, hardware_window);
+        assert!(visible_in_window(default_section, default_window), "direct window command retains the default Hardware section view");
+        assert_eq!(harness.ctx.memory(|memory| memory.area_rect(playback_engine_window_id())), Some(hardware_window));
+
+        let midi_path = "Setup > MIDI > MIDI Input Devices...";
+        let aliases = crate::menus::ui_aliases();
+        let command = crate::menus::command_for_path(midi_path, &aliases).unwrap();
+        crate::menus::invoke_menu(harness.state_mut(), &command, midi_path);
+        harness.run_steps(3);
+        assert_eq!(harness.state().playback_engine_section, crate::PlaybackEngineSection::MidiInputs);
+        assert_eq!(harness.state().playback_engine_section_request, None);
+        assert!(visible_in_window(section_rect(&harness, "MIDI inputs"), hardware_window), "MIDI Input Devices opens with the MIDI inputs in view");
+        assert_eq!(harness.ctx.data(|data| data.get_temp::<(AudioConfig, AudioConfig)>(playback_engine_draft_id())), Some((original, draft)));
+        assert!(harness.state().player.is_none());
+        assert!(!harness.state().engine.is_dirty());
+    }
+
+    #[test]
+    fn an_unrelated_ui_patch_keeps_the_selected_section() {
+        let mut harness = harness();
+        render_section(&mut harness, "Setup > Hardware...");
+        let path = "Setup > Playback Engine...";
+        let aliases = crate::menus::ui_aliases();
+        let command = crate::menus::command_for_path(path, &aliases).unwrap();
+        crate::menus::invoke_menu(harness.state_mut(), &command, path);
+        harness.state_mut().run("ui.set", json!({"undo_levels": 9})).unwrap();
+        assert_eq!(harness.state().playback_engine_section, crate::PlaybackEngineSection::PlaybackEngine);
+        assert_eq!(harness.state().playback_engine_section_request, Some(crate::PlaybackEngineSection::PlaybackEngine));
+        harness.state_mut().run("ui.set", json!({"show_playback_engine": false})).unwrap();
+        assert_eq!(harness.state().playback_engine_section, crate::PlaybackEngineSection::Combined);
+        assert_eq!(harness.state().playback_engine_section_request, None);
+    }
+
+    #[test]
+    fn collapsed_window_keeps_section_request_until_expanded() {
+        let mut harness = harness();
+        let original = harness.state().ui.audio.clone();
+        let mut draft = original.clone();
+        draft.buffer_size = Some(1024);
+        harness.ctx.data_mut(|data| {
+            data.insert_temp(playback_engine_draft_id(), (original.clone(), draft.clone()));
+        });
+
+        let (window, _) = render_section(&mut harness, "Setup > Hardware...");
+        set_playback_window_open(&harness, false);
+        harness.run_steps(2);
+        let collapsed_window = harness.ctx.memory(|memory| memory.area_rect(playback_engine_window_id())).unwrap();
+        assert!(
+            harness.get_by_role_and_label(Role::Window, "Hardware").rect().width() > 0.0,
+            "the same titled window remains available when collapsed"
+        );
+        assert_eq!(harness.query_all_by_role_and_label(Role::Label, "Hardware").count(), 0, "collapsed windows omit their body");
+
+        let path = "Setup > Playback Engine...";
+        let aliases = crate::menus::ui_aliases();
+        let command = crate::menus::command_for_path(path, &aliases).unwrap();
+        crate::menus::invoke_menu(harness.state_mut(), &command, path);
+        assert_eq!(harness.state().playback_engine_section_request, Some(crate::PlaybackEngineSection::PlaybackEngine));
+        harness.run_steps(2);
+        assert_eq!(harness.state().playback_engine_section_request, Some(crate::PlaybackEngineSection::PlaybackEngine));
+        assert!(harness.get_by_role_and_label(Role::Window, "Playback Engine").rect().width() > 0.0);
+        // The collapsed window is as wide as its title, which changed, so only its position is the same.
+        assert_eq!(harness.ctx.memory(|memory| memory.area_rect(playback_engine_window_id())).map(|r| r.min), Some(collapsed_window.min));
+        assert_eq!(harness.query_all_by_role_and_label(Role::Label, "Playback Engine").count(), 0, "the closed body did not consume the request");
+
+        set_playback_window_open(&harness, true);
+        harness.run_steps(3);
+        assert_eq!(harness.state().playback_engine_section_request, None);
+        assert!(visible_in_window(section_rect(&harness, "Playback Engine"), window));
+        assert_eq!(harness.ctx.memory(|memory| memory.area_rect(playback_engine_window_id())), Some(window));
+        assert_eq!(harness.ctx.data(|data| data.get_temp::<(AudioConfig, AudioConfig)>(playback_engine_draft_id())), Some((original.clone(), draft)));
+        assert_eq!(harness.state().ui.audio, original);
+        assert!(harness.state().player.is_none());
+        assert!(!harness.state().engine.is_dirty());
     }
 }
 
@@ -1983,5 +2653,31 @@ mod latency_tests {
         assert_eq!(latency_text(None, true, None), "output not reported · input not reported");
         assert_eq!(latency_text(Some((321, 6.6875)), true, Some((302, 6.2917))), "output 6.7 ms (321 samples) · input 6.3 ms (302 samples)");
         assert_eq!(latency_text(Some((321, 6.6875)), false, None), "output 6.7 ms (321 samples) · input not open");
+    }
+}
+
+#[cfg(test)]
+mod step_entry_tests {
+    use super::plays_after_queue;
+    use soundcraft_engine::{Engine, TransportRequest as R};
+
+    /// The MIDI Keyboard window step-enters only while stopped, counting a Play or Record that a
+    /// shortcut asked for earlier in the same pass: the host runs it before the step's Locate.
+    #[test]
+    fn a_play_or_record_waiting_in_this_pass_counts_as_playing() {
+        let mut e = Engine::default();
+        assert!(!plays_after_queue(&e), "stopped, nothing waiting");
+        let range = soundcraft_time::Range::new(0, 48_000);
+        for r in [R::Play, R::PlayFrom(480_000), R::PlaySelection, R::PlayRange(range), R::HalfSpeed, R::Record, R::RecordInto(range), R::TogglePlay]
+        {
+            e.transport_requests = vec![r.clone()];
+            assert!(plays_after_queue(&e), "{r:?} waiting");
+        }
+        e.transport_requests = vec![R::Play, R::Stop];
+        assert!(!plays_after_queue(&e), "Play then Stop ends stopped");
+        e.transport_requests = vec![R::Record, R::CancelTake];
+        assert!(!plays_after_queue(&e), "Record then Cancel ends stopped");
+        e.transport_requests = vec![R::Locate(0)];
+        assert!(!plays_after_queue(&e), "a Locate alone does not play");
     }
 }

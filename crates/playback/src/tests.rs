@@ -68,6 +68,14 @@ fn range(channels: u16, min: u32, max: u32, format: cpal::SampleFormat) -> cpal:
     cpal::SupportedStreamConfigRange::new(channels, min, max, cpal::SupportedBufferSize::Range { min: 64, max: 1024 }, format)
 }
 
+#[test]
+fn output_config_accepts_packed_pcm() {
+    let configs = [range(2, 44_100, 48_000, cpal::SampleFormat::I24), range(10, 44_100, 48_000, cpal::SampleFormat::I24)];
+    let (config, _, format) = pick_output_config(&configs, &[48_000], 2).unwrap();
+    assert_eq!(config.channels, 2);
+    assert_eq!(format, cpal::SampleFormat::I24);
+}
+
 /// Rates are tried in order, so a stale configured rate falls through to the session rate; when no requested rate
 /// is offered the caller uses the device default and resamples.
 #[test]
@@ -88,8 +96,122 @@ fn output_config_uses_the_first_requested_rate_the_device_offers() {
     assert!(pick_output_config(&configs, &[192_000], 8).is_none());
 }
 
+/// An interface that offers only more channels than the mix (an RME Fireface UFX on Core Audio
+/// lists one 30-channel configuration) still opens at the chosen rate. The device default would
+/// be the rate the interface happens to run at; opening the input at the chosen rate then
+/// switches the device and ends the output stream.
+#[test]
+fn a_wider_only_device_still_opens_at_the_chosen_rate() {
+    let ufx = [range(30, 44_100, 192_000, cpal::SampleFormat::F32)];
+    assert!(pick_output_config(&ufx, &[48_000], 2).is_none(), "the main-width pick leaves it to the fallback");
+    let (config, buffers, format) = pick_wider_output_config(&ufx, &[48_000]).unwrap();
+    assert_eq!((config.sample_rate, config.channels, format), (48_000, 30, cpal::SampleFormat::F32));
+    assert_eq!(buffers, cpal::SupportedBufferSize::Range { min: 64, max: 1024 });
+    // The fewest channels above the mix win, then a preferred format; rates are tried in order.
+    let configs = [
+        range(16, 44_100, 48_000, cpal::SampleFormat::F32),
+        range(8, 44_100, 48_000, cpal::SampleFormat::I16),
+        range(8, 44_100, 48_000, cpal::SampleFormat::F32),
+        range(4, 96_000, 96_000, cpal::SampleFormat::F32),
+    ];
+    let (config, _, format) = pick_wider_output_config(&configs, &[192_000, 48_000]).unwrap();
+    assert_eq!((config.sample_rate, config.channels, format), (48_000, 8, cpal::SampleFormat::F32));
+    // Mono only, or no requested rate: the device default after all.
+    assert!(pick_wider_output_config(&[range(1, 44_100, 48_000, cpal::SampleFormat::F32)], &[48_000]).is_none());
+    assert!(pick_wider_output_config(&ufx, &[22_050]).is_none());
+}
+
+/// When the stream at the picked rate will not build (a device that refuses the rate change or
+/// does not settle in time), the device default is tried last, before the silent clock, with the
+/// chosen buffer size first. A default equal to the picked config is not tried twice. Each is
+/// tried at the device's own buffer by size, when that is known, before cpal's default, and an
+/// attempt at another size than the one asked for is reported as the device's default buffer.
+#[test]
+fn a_device_that_refuses_the_picked_rate_falls_back_to_its_default_config() {
+    let config = |rate, channels, buffer| cpal::StreamConfig { channels, sample_rate: rate, buffer_size: buffer };
+    let picked = (config(48_000, 30, cpal::BufferSize::Fixed(256)), cpal::SampleFormat::F32, Some((15, 3072)));
+    let default = (config(44_100, 30, cpal::BufferSize::Fixed(256)), cpal::SampleFormat::I32, None);
+    let attempts = output_attempts(Some(picked), Some(default), None);
+    let summary: Vec<_> = attempts.iter().map(|a| (a.config.sample_rate, a.config.buffer_size, a.default)).collect();
+    assert_eq!(
+        summary,
+        vec![
+            (48_000, cpal::BufferSize::Fixed(256), false),
+            (48_000, cpal::BufferSize::Default, false),
+            (44_100, cpal::BufferSize::Fixed(256), true),
+            (44_100, cpal::BufferSize::Default, true),
+        ]
+    );
+    let mut tried = Vec::new();
+    let won = first_started(
+        attempts,
+        |a: &OutputAttempt| {
+            tried.push(a.config.sample_rate);
+            if a.config.sample_rate == 48_000 { Err("the device did not settle at 48000 Hz".to_string()) } else { Ok(Fake { starts: true }) }
+        },
+        start_stream,
+    );
+    let (won, _) = won.expect("the default config opens");
+    assert_eq!((won.config.sample_rate, won.format, won.default), (44_100, cpal::SampleFormat::I32, true));
+    assert_eq!(won.config.buffer_size, cpal::BufferSize::Fixed(256), "the chosen buffer size still comes first");
+    assert_eq!(won.buffer_range, None, "the range reported is the one of the config that opened");
+    assert_eq!(tried, vec![48_000, 48_000, 44_100]);
+    // A default that is the picked config adds nothing; without a pick the default is all there is.
+    assert_eq!(output_attempts(Some(picked), Some(picked), None).len(), 2);
+    let only_default = output_attempts(None, Some(default), None);
+    assert!(only_default.iter().all(|a| a.default && a.config.sample_rate == 44_100) && only_default.len() == 2);
+    // With the device's own buffer known by size (Core Audio), it comes between the chosen size
+    // and cpal's default, for the picked config and the default alike.
+    let attempts = output_attempts(Some(picked), Some(default), Some(512));
+    let summary: Vec<_> = attempts.iter().map(|a| (a.config.sample_rate, a.config.buffer_size, a.default)).collect();
+    assert_eq!(
+        summary,
+        vec![
+            (48_000, cpal::BufferSize::Fixed(256), false),
+            (48_000, cpal::BufferSize::Fixed(512), false),
+            (48_000, cpal::BufferSize::Default, false),
+            (44_100, cpal::BufferSize::Fixed(256), true),
+            (44_100, cpal::BufferSize::Fixed(512), true),
+            (44_100, cpal::BufferSize::Default, true),
+        ]
+    );
+    let reported: Vec<_> = attempts.iter().map(|a| a.reported().buffer_size).collect();
+    let (asked, default_buffer) = (cpal::BufferSize::Fixed(256), cpal::BufferSize::Default);
+    assert_eq!(reported, [asked, default_buffer, default_buffer, asked, default_buffer, default_buffer]);
+    // Asked for the default: the device's own size by number first, reported as the default.
+    let asked_default = (config(48_000, 30, cpal::BufferSize::Default), cpal::SampleFormat::F32, None);
+    let attempts = output_attempts(Some(asked_default), None, Some(512));
+    let tried: Vec<_> = attempts.iter().map(|a| (a.config.buffer_size, a.reported().buffer_size)).collect();
+    assert_eq!(tried, [(cpal::BufferSize::Fixed(512), cpal::BufferSize::Default), (cpal::BufferSize::Default, cpal::BufferSize::Default)]);
+}
+
+/// The device's own buffer is read at the picked rate, which a Core Audio device was just switched
+/// to (a probe at the default configuration's rate would switch it back), with the first fixed
+/// size of either configuration as the size asked for.
+#[test]
+fn the_buffer_probe_runs_at_the_picked_rate() {
+    let config = |rate, buffer| cpal::StreamConfig { channels: 2, sample_rate: rate, buffer_size: buffer };
+    let picked = (config(48_000, cpal::BufferSize::Default), cpal::SampleFormat::F32, None);
+    let default = (config(44_100, cpal::BufferSize::Fixed(256)), cpal::SampleFormat::I32, None);
+    let (probe, format, want) = probe_config(Some(picked), Some(default)).unwrap();
+    assert_eq!((probe.sample_rate, format, want), (48_000, cpal::SampleFormat::F32, cpal::BufferSize::Fixed(256)));
+    let (probe, _, want) = probe_config(None, Some(default)).unwrap();
+    assert_eq!((probe.sample_rate, want), (44_100, cpal::BufferSize::Fixed(256)));
+    let (_, _, want) = probe_config(Some(picked), None).unwrap();
+    assert_eq!(want, cpal::BufferSize::Default);
+    assert!(probe_config(None, None).is_none());
+    // Both fixed: the picked size is the one asked for.
+    let picked = (config(48_000, cpal::BufferSize::Fixed(128)), cpal::SampleFormat::F32, None);
+    assert_eq!(probe_config(Some(picked), Some(default)).unwrap().2, cpal::BufferSize::Fixed(128));
+    // A throwaway gives the device's size only when it set none itself; one at a fixed size has
+    // set that size, so nothing is read from it.
+    assert_eq!(throwaway_read(true, || Some(512)), Some(512));
+    assert_eq!(throwaway_read(false, || panic!("a fixed-size throwaway is not read")), None);
+}
+
 /// At a supported rate, a preferred sample format wins over more channels; output stays between stereo and the
-/// requested channel cap, and mono-only or wider devices take the default path.
+/// requested channel cap. A mono-only device takes the default path, and a wider one is left to
+/// `pick_wider_output_config`.
 #[test]
 fn output_config_prefers_format_over_channels_and_needs_stereo_within_the_cap() {
     let configs = [range(8, 44_100, 48_000, cpal::SampleFormat::I16), range(2, 44_100, 48_000, cpal::SampleFormat::F32)];
@@ -114,9 +236,8 @@ fn output_config_can_use_the_full_device_width() {
 #[test]
 fn core_audio_opens_every_interface_output() {
     // An interface that offers a stereo configuration besides its full width: named paths on
-    // outputs 3 and up need the full width. (A device offering only its full width, as an RME
-    // Fireface UFX does under Core Audio, opens it at the rate it runs at; see
-    // `a_widened_output_opens_at_the_rate_the_interface_runs_at`.)
+    // outputs 3 and up need the full width. (A device offering only its full width opens all of
+    // its outputs at the chosen rate; see `a_widened_output_opens_at_the_chosen_rate`.)
     use crate::stream::output_width;
     let interface = [range(2, 44_100, 192_000, cpal::SampleFormat::F32), range(30, 44_100, 192_000, cpal::SampleFormat::F32)];
     let opened = |host: &str| pick_output_config(&interface, &[48_000], output_width(host, 2)).map(|(c, _, _)| c.channels);
@@ -130,41 +251,31 @@ fn core_audio_opens_every_interface_output() {
     }
 }
 
-/// Opening every output of an interface must not switch its hardware rate: an interface that
-/// lists only its full width (an RME Fireface UFX lists one 30-channel configuration per rate
-/// range under Core Audio) opens at the rate it runs at, and the mix resamples, as it did before
-/// the output was widened. Switching the device to the chosen rate made the late rate report end
-/// the stream (smoke check 3).
+/// An interface that lists only its full width (an RME Fireface UFX lists one 30-channel configuration per rate range
+/// under Core Audio) opens all of it at the chosen rate, and so does one that lists a stereo configuration besides.
+/// `settle_rate_switch` switches the device first, so the late rate report doesn't end the stream.
 #[test]
-fn a_widened_output_opens_at_the_rate_the_interface_runs_at() {
-    use crate::stream::pick_device_output_config;
+fn a_widened_output_opens_at_the_chosen_rate() {
+    use crate::stream::output_width;
     let ufx = [
         range(30, 44_100, 48_000, cpal::SampleFormat::F32),
         range(30, 88_200, 96_000, cpal::SampleFormat::F32),
         range(30, 176_400, 192_000, cpal::SampleFormat::F32),
     ];
-    let open = |host: &str, rates: &[u32], current: Option<u32>| {
-        pick_device_output_config(host, &ufx, rates, 2, || current).map(|(c, _, _)| (c.channels, c.sample_rate))
+    let open = |host: &str, configs: &[cpal::SupportedStreamConfigRange], rates: &[u32]| {
+        let picked = pick_output_config(configs, rates, output_width(host, 2)).or_else(|| pick_wider_output_config(configs, rates));
+        picked.map(|(c, _, _)| (c.channels, c.sample_rate))
     };
-    // Chosen 96 kHz (then the session's 44.1 kHz) while the interface runs at 48 kHz.
-    assert_eq!(open("CoreAudio", &[96_000, 44_100], Some(48_000)), Some((30, 48_000)));
-    assert_eq!(open("CoreAudio", &[44_100], Some(96_000)), Some((30, 96_000)));
-    // The interface's rate cannot be read: no picked configuration, so the caller opens the
-    // device's default configuration (at the rate it runs at) as before.
-    assert_eq!(open("CoreAudio", &[96_000], None), None);
-    // Hosts that open only the main mix's width find no stereo configuration here and fall back
-    // to the default configuration, as before.
-    assert_eq!(open("WASAPI", &[96_000], Some(48_000)), None);
-    // A device with a configuration within the main mix's width keeps the chosen rate, as before
-    // the output was widened (built-in speakers).
+    for host in ["CoreAudio", "WASAPI"] {
+        assert_eq!(open(host, &ufx, &[96_000, 44_100]), Some((30, 96_000)), "{host}");
+        assert_eq!(open(host, &ufx, &[22_050, 44_100]), Some((30, 44_100)), "{host}: the session's rate next");
+        assert_eq!(open(host, &ufx, &[22_050]), None, "{host}: the device's default");
+    }
     let builtin = [range(2, 44_100, 96_000, cpal::SampleFormat::F32)];
-    let picked = pick_device_output_config("CoreAudio", &builtin, &[96_000], 2, || Some(48_000));
-    assert_eq!(picked.map(|(c, _, _)| (c.channels, c.sample_rate)), Some((2, 96_000)));
-    // An interface listing a stereo configuration besides its full width opens all of it at the
-    // rate the stereo configuration would have used.
+    assert_eq!(open("CoreAudio", &builtin, &[96_000]), Some((2, 96_000)));
     let both = [range(2, 44_100, 192_000, cpal::SampleFormat::F32), range(30, 44_100, 192_000, cpal::SampleFormat::F32)];
-    let picked = pick_device_output_config("CoreAudio", &both, &[96_000], 2, || Some(48_000));
-    assert_eq!(picked.map(|(c, _, _)| (c.channels, c.sample_rate)), Some((30, 96_000)));
+    assert_eq!(open("CoreAudio", &both, &[96_000]), Some((30, 96_000)));
+    assert_eq!(open("WASAPI", &both, &[96_000]), Some((2, 96_000)), "no wider than the mix where it needn't be");
 }
 
 #[test]
@@ -290,10 +401,11 @@ pub(crate) fn spike_session(spike_at: usize) -> (Arc<Shared>, AudioState, Sender
         heard: Default::default(),
         audition: Default::default(),
         preview: Default::default(),
+        unplayable: Default::default(),
     });
     let (tx, rx) = channel();
     let st = AudioState::new(rx, Arc::clone(&shared), Arc::new(s), 48_000.0, channel().0);
-    tx.send(Cmd::Play { from: 0, end: None, looped: None }).unwrap();
+    tx.send(Cmd::Play { id: 0, from: 0, end: None, looped: None }).unwrap();
     (shared, st, tx, t)
 }
 
@@ -340,7 +452,7 @@ fn main_mix_falls_back_to_first_channels_on_a_narrow_device() {
     audio.fill(&mut stereo, 2);
     assert!(stereo.iter().all(|sample| *sample > 0.0));
 
-    tx.send(Cmd::Play { from: 0, end: None, looped: None }).unwrap();
+    tx.send(Cmd::Play { id: 0, from: 0, end: None, looped: None }).unwrap();
     let mut wide = [0.0; 10 * 32];
     audio.fill(&mut wide, 10);
     assert!(
@@ -377,6 +489,32 @@ fn named_output_uses_its_physical_channel_and_remaps_on_session_edit() {
     assert!(frames.iter().all(|sample| *sample == 0.0), "a path that does not fit must not play on the wrong port");
 }
 
+/// The AFL/PFL listen bus reaches the meter snapshot the UI and agents read, on its path's channels.
+#[test]
+fn the_listen_bus_is_metered_in_the_snapshot() {
+    use soundcraft_model::{ChannelFormat, OutputPath};
+    let (shared, mut audio, tx, track) = spike_session(0);
+    let mut side = Side::new(48_000.0, channel().1);
+    audio.set_hardware_channels(4);
+    let mut session = (**audio.session).clone();
+    session.outputs.push(OutputPath { name: "Phones".into(), first_channel: 2, format: ChannelFormat::Stereo });
+    session.edit.flags.insert(format!("{}=Phones", soundcraft_mix::AFL_PFL_PATH_KEY));
+    session.edit.solo_mode = "afl".into();
+    publish(&mut side, &tx, session.clone());
+    let mut frames = [0.0; 4 * 512];
+    let mut ui = MeterSnapshot::default();
+    audio.fill(&mut frames, 4);
+    take_meter_snapshot(&mut shared.meters.lock().unwrap(), &mut ui);
+    assert!(ui.listen.iter().all(|p| *p == 0.0), "nothing soloed, nothing listened");
+    session.track_mut(track).unwrap().mixer.solo = true;
+    publish(&mut side, &tx, session);
+    for _ in 0..4 {
+        audio.fill(&mut frames, 4);
+    }
+    assert!(take_meter_snapshot(&mut shared.meters.lock().unwrap(), &mut ui));
+    assert!(ui.listen[0] > 0.005 && ui.listen[1] > 0.005, "{:?}", &ui.listen[..2]);
+}
+
 /// Outputs on further devices leave the main mix as the main device plays it: folded to what that
 /// device has, and on it even when the main path names outputs of another device.
 #[test]
@@ -391,7 +529,7 @@ fn further_outputs_do_not_change_what_the_main_device_plays() {
             session.outputs[0].format = format;
             session.outputs[0].first_channel = first;
             publish(&mut side, &tx, session);
-            tx.send(Cmd::Play { from: 0, end: None, looped: None }).unwrap();
+            tx.send(Cmd::Play { id: 0, from: 0, end: None, looped: None }).unwrap();
             let mut out = vec![0.0; channels * 64];
             audio.fill(&mut out, channels);
             out
@@ -427,7 +565,7 @@ fn a_rate_change_keeps_named_outputs_in_step_with_the_main_mix() {
     let id = session.new_clip_id();
     session.track_mut(main).unwrap().playlist_mut().unwrap().clips.push(Clip::audio(id, "x", SourceId(5), 0, 0, 48_000));
     publish(&mut side, &tx, session.clone());
-    tx.send(Cmd::Play { from: 0, end: None, looped: None }).unwrap();
+    tx.send(Cmd::Play { id: 0, from: 0, end: None, looped: None }).unwrap();
     let spike = |frames: &[f32], channel: usize| frames.as_chunks::<10>().0.iter().position(|frame| frame[channel] > 0.3);
     let mut frames = [0.0; 10 * 512];
     audio.fill(&mut frames, 10);
@@ -454,7 +592,7 @@ fn each_of_ten_named_paths_reaches_only_its_assigned_output() {
     for channel in 0..10 {
         session.track_mut(track).unwrap().mixer.output = Route::Hardware(format!("USB {}", channel + 1));
         publish(&mut side, &tx, session.clone());
-        tx.send(Cmd::Play { from: 0, end: None, looped: None }).unwrap();
+        tx.send(Cmd::Play { id: 0, from: 0, end: None, looped: None }).unwrap();
         let mut frames = [0.0; 10 * 32];
         audio.fill(&mut frames, 10);
         assert!(
@@ -546,10 +684,11 @@ fn tone_session() -> (Arc<Shared>, AudioState, Sender<Cmd>) {
         heard: Default::default(),
         audition: Default::default(),
         preview: Default::default(),
+        unplayable: Default::default(),
     });
     let (tx, rx) = channel();
     let st = AudioState::new(rx, Arc::clone(&shared), Arc::new(s), 48_000.0, channel().0);
-    tx.send(Cmd::Play { from: 0, end: None, looped: None }).unwrap();
+    tx.send(Cmd::Play { id: 0, from: 0, end: None, looped: None }).unwrap();
     (shared, st, tx)
 }
 
@@ -582,7 +721,7 @@ fn loudness_of_the_main_mix_reaches_the_ui_and_outlives_takes_and_stops() {
     // 94 blocks of 512 frames at 48 kHz.
     assert!((l.measured_secs - 94.0 * 512.0 / 48_000.0).abs() < 1e-9, "{l:?}");
     // Playing on adds to the same measurement.
-    tx.send(Cmd::Play { from: 48_000, end: None, looped: None }).unwrap();
+    tx.send(Cmd::Play { id: 0, from: 48_000, end: None, looped: None }).unwrap();
     for _ in 0..47 {
         st.fill(&mut out, 2);
     }
@@ -625,7 +764,7 @@ fn resetting_the_loudness_shows_at_once_even_while_stopped() {
     assert!(take_meter_snapshot(&mut shared.meters.lock().unwrap(), &mut ui), "the UI is told");
     assert_eq!(ui.loudness, Loudness::default());
     // The next pass starts from nothing: half a second is one momentary window and no more.
-    tx.send(Cmd::Play { from: 0, end: None, looped: None }).unwrap();
+    tx.send(Cmd::Play { id: 0, from: 0, end: None, looped: None }).unwrap();
     for _ in 0..47 {
         st.fill(&mut out, 2);
     }
@@ -703,7 +842,7 @@ fn stopping_zeroes_meters_in_place_and_removed_tracks_are_pruned() {
     assert_eq!(gone, vec![t]);
     tx.send(Cmd::Session(Arc::new(empty), Vec::new(), None)).unwrap();
     tx.send(Cmd::Forget(gone)).unwrap();
-    tx.send(Cmd::Play { from: 0, end: None, looped: None }).unwrap();
+    tx.send(Cmd::Play { id: 0, from: 0, end: None, looped: None }).unwrap();
     st.fill(&mut out, 2);
     assert!(!shared.meters.lock().unwrap().tracks.contains_key(&t));
     assert!(!st.unsent.tracks.contains_key(&t) && !st.mix.meters.contains_key(&t));
@@ -759,17 +898,114 @@ fn a_block_that_panics_goes_silent_and_is_reported_once() {
         heard: Default::default(),
         audition: Default::default(),
         preview: Default::default(),
+        unplayable: Default::default(),
     };
     let fault = Fault::default();
     let mut out = [0.5f32; 8];
     guarded_block(&fault, &shared, &mut out, |o| o.fill(0.25));
-    assert_eq!((out, fault.trouble(false)), ([0.25; 8], None));
+    assert_eq!((out, fault.trouble(None)), ([0.25; 8], None));
     guarded_block(&fault, &shared, &mut out, |_| std::panic::panic_any("a bug in the mix"));
     guarded_block(&fault, &shared, &mut out, |o| o.fill(0.25));
     assert_eq!(out, [0.0; 8]);
     assert!(!shared.playing.load(Ordering::Relaxed));
-    assert_eq!((fault.trouble(false), fault.trouble(false)), (Some(OutputTrouble::Bug), None));
+    assert_eq!((fault.trouble(None), fault.trouble(None)), (Some(OutputTrouble::Bug), None));
     assert_eq!(fault.beats.load(Ordering::Relaxed), 3);
+}
+
+#[test]
+fn sustained_slow_asio_callbacks_request_idle_recovery() {
+    // Gaps between successive 256-frame callbacks at 48 kHz, measured after the interface was
+    // switched to its USB storage mode.
+    let gaps_us = [251415, 250779, 251056, 251436, 250864, 251117, 250825, 250922];
+    let mut now = std::time::Instant::now();
+    let mut cadence = asio_recovery::Cadence::default();
+    cadence.observe(now, 256, 48000);
+    let mut requested = false;
+    for gap in gaps_us {
+        now += std::time::Duration::from_micros(gap);
+        requested |= asio_recovery::recovery_due(cadence.observe(now, 256, 48000), false, false, false, None, now);
+    }
+    assert!(requested, "continuing quarter-second callbacks must request a rebuild when stopped");
+}
+
+/// The idle ASIO reopen, like the first open, falls back to the driver's default buffer when the
+/// driver back from a mode change refuses the stored fixed size; a default stays the one attempt.
+#[test]
+fn a_reopen_falls_back_to_the_default_buffer_size() {
+    let fixed = cpal::StreamConfig { channels: 2, sample_rate: 48_000, buffer_size: cpal::BufferSize::Fixed(256) };
+    let sizes: Vec<_> = asio_recovery::buffer_attempts(fixed).into_iter().map(|c| (c.buffer_size, c.sample_rate, c.channels)).collect();
+    assert_eq!(sizes, [(cpal::BufferSize::Fixed(256), 48_000, 2), (cpal::BufferSize::Default, 48_000, 2)]);
+    let default = cpal::StreamConfig { buffer_size: cpal::BufferSize::Default, ..fixed };
+    assert_eq!(asio_recovery::buffer_attempts(default).len(), 1);
+}
+
+#[test]
+fn recovery_waits_for_transport_recording_and_retry_deadline() {
+    use asio_recovery::recovery_due;
+    let now = std::time::Instant::now();
+    for (playing, recording, pending) in [(true, false, false), (false, true, false), (true, true, false), (false, false, true)] {
+        assert!(!recovery_due(true, playing, recording, pending, None, now));
+    }
+    assert!(!recovery_due(true, false, false, false, Some(now + std::time::Duration::from_secs(1)), now));
+    assert!(recovery_due(true, false, false, false, Some(now), now));
+}
+
+/// A zero sample rate (cpal should never report one) is ignored instead of panicking in the
+/// callback, outside `guarded_block`.
+#[test]
+fn a_zero_sample_rate_does_not_panic_the_cadence() {
+    use asio_recovery::Cadence;
+    let mut now = std::time::Instant::now();
+    let mut watch = Cadence::default();
+    for _ in 0..6 {
+        now += std::time::Duration::from_millis(251);
+        assert!(!watch.observe(now, 256, 0));
+    }
+}
+
+/// A reopened stream that runs slow again is reopened at most `SLOW_REOPEN_LIMIT` times in a row;
+/// then the recovery stops once, leaving the device to Reconnect, instead of closing and
+/// reopening it every few seconds while idle.
+#[test]
+fn an_idle_reopen_that_stays_slow_is_left_to_the_user() {
+    use asio_recovery::{SLOW_REOPEN_LIMIT, SLOW_REOPEN_WINDOW, SlowReopens, SlowStream};
+    use std::time::Duration;
+    let mut now = std::time::Instant::now();
+    let mut reopens = SlowReopens::default();
+    for _ in 0..SLOW_REOPEN_LIMIT {
+        assert_eq!(reopens.on_slow(now), SlowStream::Reopen);
+        reopens.reopened(now);
+        now += Duration::from_secs(4);
+    }
+    assert_eq!(reopens.on_slow(now), SlowStream::GiveUp, "said once");
+    assert_eq!(reopens.on_slow(now), SlowStream::LeftToUser);
+    now += SLOW_REOPEN_WINDOW * 10;
+    assert_eq!(reopens.on_slow(now), SlowStream::LeftToUser, "until the user reconnects");
+
+    // Reopens far apart are not in a row: the device ran at its rate in between.
+    let mut reopens = SlowReopens::default();
+    for _ in 0..(SLOW_REOPEN_LIMIT * 3) {
+        assert_eq!(reopens.on_slow(now), SlowStream::Reopen);
+        reopens.reopened(now);
+        now += SLOW_REOPEN_WINDOW;
+    }
+}
+
+#[test]
+fn cadence_ignores_isolated_gaps_and_slow_devices_with_large_buffers() {
+    use asio_recovery::Cadence;
+    use std::time::{Duration, Instant};
+    let mut now = Instant::now();
+    let mut watch = Cadence::default();
+    for gap in [5, 251, 251, 251, 5, 251, 5, 5] {
+        now += Duration::from_millis(gap);
+        assert!(!watch.observe(now, 256, 48000));
+    }
+    let mut watch = Cadence::default();
+    for _ in 0..10 {
+        now += Duration::from_millis(251);
+        assert!(!watch.observe(now, 12000, 48000));
+    }
 }
 
 #[test]
@@ -786,15 +1022,87 @@ fn a_lost_or_stalled_device_is_reported_once() {
     assert!(!stalled(&mut seen, 6, true), "it asked again");
     ago(&mut seen);
     assert!(!stalled(&mut seen, 6, false), "stopped, so nothing to ask for");
+    let stalled = Some(OutputTrouble::Stalled);
     let fault = Fault::default();
     assert!(fault.works());
-    assert_eq!(fault.trouble(true), Some(OutputTrouble::Stalled));
-    assert!(!fault.works() && fault.trouble(true).is_none(), "told once, and still stalled");
+    assert_eq!(fault.trouble(stalled), stalled);
+    assert!(!fault.works() && fault.trouble(stalled).is_none(), "told once, and still stalled");
     fault.beats.fetch_add(1, Ordering::Relaxed);
     assert!(!fault.works(), "stays lost until a reconnect");
     let fault = Fault::default();
     fault.gone.store(true, Ordering::Relaxed);
-    assert_eq!((fault.trouble(false), fault.trouble(true)), (Some(OutputTrouble::Gone), None));
+    assert_eq!((fault.trouble(None), fault.trouble(stalled)), (Some(OutputTrouble::Gone), None));
+}
+
+#[test]
+fn sporadic_asio_callbacks_after_usb_loss_report_clock_failure_once() {
+    let mut seen = None;
+    let start = std::time::Instant::now();
+    let slow = |seen: &mut _, frames, elapsed, playing| callback::asio_clock_slow(seen, frames, start + elapsed, 48_000, playing);
+    assert!(!slow(&mut seen, 0, std::time::Duration::ZERO, true));
+    assert!(!slow(&mut seen, 92_160, STALL, true), "normal callback jitter");
+    assert!(!slow(&mut seen, 92_416, STALL + std::time::Duration::from_millis(500), true), "wait for a full window");
+    assert!(slow(&mut seen, 94_208, STALL * 2, true), "frames keep arriving, but too slowly");
+    let fault = Fault::default();
+    let failure = Some(OutputTrouble::ClockTooSlow);
+    assert_eq!((fault.trouble(failure), fault.trouble(failure)), (failure, None));
+    assert!(!slow(&mut seen, 94_208, STALL * 3, false), "reset while transport is idle");
+    assert!(!slow(&mut seen, 94_464, STALL * 5, true), "allow the next start a full window");
+}
+
+/// The first lost-stream error decides whether the loss is a reset, as on the input.
+#[test]
+fn the_first_lost_stream_error_decides_whether_it_was_a_reset() {
+    let away_then_invalidated = Fault::default();
+    away_then_invalidated.note_lost(false);
+    away_then_invalidated.note_lost(true);
+    assert_eq!(away_then_invalidated.trouble(None), Some(OutputTrouble::Gone));
+    assert_eq!(away_then_invalidated.trouble(None), None);
+
+    let invalidated_then_away = Fault::default();
+    invalidated_then_away.note_lost(true);
+    invalidated_then_away.note_lost(false);
+    assert_eq!(invalidated_then_away.trouble(None), Some(OutputTrouble::Reset));
+}
+
+/// After the idle recovery gave up, the slow stream stays open: each Play on it is stopped again,
+/// and a device lost later is still told.
+#[test]
+fn a_stall_or_slow_clock_is_reported_again_for_each_play() {
+    for clock in [OutputTrouble::Stalled, OutputTrouble::ClockTooSlow] {
+        let fault = Fault::default();
+        assert_eq!((fault.trouble(Some(clock)), fault.trouble(Some(clock))), (Some(clock), None), "{clock:?} once");
+        fault.playing_again();
+        assert_eq!(fault.trouble(Some(clock)), Some(clock), "a second Play on the same stream");
+        assert_eq!(fault.trouble(Some(clock)), None);
+        fault.gone.store(true, Ordering::Release);
+        assert_eq!(fault.trouble(None), Some(OutputTrouble::Gone), "after {clock:?}");
+        fault.playing_again();
+        assert_eq!(fault.trouble(Some(clock)), None, "a lost device is told once, not as {clock:?}");
+    }
+}
+
+#[test]
+fn an_invalidated_stream_on_a_present_device_is_reported_once_as_a_reset() {
+    let fault = Fault::default();
+    fault.reset.store(true, Ordering::Relaxed);
+    assert_eq!(fault.trouble(None), None, "a reset flag alone does not stop the output");
+    fault.gone.store(true, Ordering::Release);
+    assert_eq!((fault.trouble(None), fault.trouble(Some(OutputTrouble::Stalled))), (Some(OutputTrouble::Reset), None));
+}
+
+/// On ASIO a driver can stop calling back (reported as a stall) and then ask for a reset: the
+/// reset is still reported once, so the UI reopens the device instead of waiting for Reconnect.
+#[test]
+fn a_reset_after_a_reported_stall_is_still_reported_once() {
+    for earlier in [OutputTrouble::Stalled, OutputTrouble::ClockTooSlow] {
+        let fault = Fault::default();
+        assert_eq!(fault.trouble(Some(earlier)), Some(earlier));
+        fault.reset.store(true, Ordering::Relaxed);
+        fault.gone.store(true, Ordering::Release);
+        assert_eq!(fault.trouble(None), Some(OutputTrouble::Reset), "after {earlier:?}");
+        assert_eq!(fault.trouble(Some(earlier)), None, "once");
+    }
 }
 
 /// A player on the silent clock, which needs no audio device.
@@ -826,9 +1134,9 @@ fn a_lost_output_refuses_play_even_after_the_loss_was_reported() {
 fn a_stalled_output_stays_lost_after_the_stall_was_reported() {
     let fault = Fault::default();
     assert!(!fault.lost());
-    assert_eq!(fault.trouble(true), Some(OutputTrouble::Stalled));
+    assert_eq!(fault.trouble(Some(OutputTrouble::Stalled)), Some(OutputTrouble::Stalled));
     assert!(fault.lost(), "a stalled output cannot play");
-    assert_eq!(fault.trouble(false), None, "reported once");
+    assert_eq!(fault.trouble(None), None, "reported once");
     assert!(fault.lost(), "still lost once the transport stopped and the stall is no longer measured");
 }
 
@@ -869,6 +1177,7 @@ fn underruns_and_late_callbacks_are_counted_until_taken() {
     assert!(!f.gone.load(Ordering::Relaxed), "an underrun is not a lost device");
     assert_eq!(f.take_health(), h);
     assert_eq!(f.health(), AudioHealth::default());
+    assert_eq!(f.dropouts(), 2, "a recording's own count goes on");
     f.note_callback(Duration::from_millis(2), 512, 48_000.0);
     assert_eq!(f.health().callbacks, 1);
     assert!(!f.note_stream_error(&error(cpal::ErrorKind::DeviceNotAvailable)), "a lost device is not an underrun");
@@ -888,10 +1197,11 @@ fn audio_state_plays_and_stops_at_end() {
         heard: Default::default(),
         audition: Default::default(),
         preview: Default::default(),
+        unplayable: Default::default(),
     });
     let (tx, rx) = channel();
     let mut st = AudioState::new(rx, Arc::clone(&shared), s, 48_000.0, channel().0);
-    tx.send(Cmd::Play { from: 0, end: Some(1000), looped: None }).unwrap();
+    tx.send(Cmd::Play { id: 0, from: 0, end: Some(1000), looped: None }).unwrap();
     let mut out = vec![0.0f32; 4096];
     st.fill(&mut out, 2);
     assert!(shared.position.load(Ordering::Relaxed) >= 1000);
@@ -911,10 +1221,11 @@ fn short_device_callbacks_render_short_mix_blocks() {
         heard: Default::default(),
         audition: Default::default(),
         preview: Default::default(),
+        unplayable: Default::default(),
     });
     let (tx, rx) = channel();
     let mut st = AudioState::new(rx, Arc::clone(&shared), s, 48_000.0, channel().0);
-    tx.send(Cmd::Play { from: 0, end: None, looped: None }).unwrap();
+    tx.send(Cmd::Play { id: 0, from: 0, end: None, looped: None }).unwrap();
     let mut out = vec![0.0f32; 2 * 64];
     st.fill(&mut out, 2);
     assert_eq!(shared.position.load(Ordering::Relaxed), 64);
@@ -955,10 +1266,11 @@ fn audio_output_state_with(
         heard: Default::default(),
         audition: Default::default(),
         preview: Default::default(),
+        unplayable: Default::default(),
     });
     let (tx, rx) = channel();
     let st = AudioState::new(rx, shared, Arc::new(s), 48_000.0, channel().0);
-    tx.send(Cmd::Play { from: 0, end: None, looped: None }).unwrap();
+    tx.send(Cmd::Play { id: 0, from: 0, end: None, looped: None }).unwrap();
     (st, tx)
 }
 
@@ -1015,7 +1327,7 @@ fn recording_from(from: Samples, end: Option<Samples>) -> (AudioState, Sender<Cm
     // `start_recording` from stop: `Player::set_recording(true)`, then the pass from the record start.
     st.shared.heard.begin_record();
     tx.send(Cmd::Recording(true, 0)).unwrap();
-    tx.send(Cmd::Play { from, end, looped: None }).unwrap();
+    tx.send(Cmd::Play { id: 0, from, end, looped: None }).unwrap();
     let t0 = Instant::now();
     let at = move |k: u32| t0 + Duration::from_micros(u64::from(k) * 16_000 / 3);
     for k in 0..40 {
@@ -1044,7 +1356,7 @@ fn a_playfrom_while_recording_does_not_move_when_the_take_start_was_heard() {
         for jump in [96_000, -24_576] {
             let (mut st, tx, at, heard) = recording_from(from, end);
             let target = from + 10_240 + jump;
-            tx.send(Cmd::Play { from: target, end: None, looped: None }).unwrap();
+            tx.send(Cmd::Play { id: 0, from: target, end: None, looped: None }).unwrap();
             for k in 40..60 {
                 st.callback_at = Some(at(k));
                 st.fill(&mut [0.0; 512], 2);
@@ -1064,7 +1376,7 @@ fn a_playfrom_while_recording_does_not_move_when_the_take_start_was_heard() {
 #[test]
 fn a_punch_on_the_fly_keeps_when_its_start_was_heard_through_a_playfrom_and_a_locate() {
     use std::time::{Duration, Instant};
-    for (label, jump) in [("PlayFrom", Cmd::Play { from: 240_000, end: None, looped: None }), ("Locate", Cmd::Locate(96_000))] {
+    for (label, jump) in [("PlayFrom", Cmd::Play { id: 0, from: 240_000, end: None, looped: None }), ("Locate", Cmd::Locate(96_000))] {
         let (mut st, tx) = audio_output_state_and_commands(soundcraft_model::ChannelFormat::Stereo, vec![vec![0.0; 4_800]; 2]);
         st.shared.output_latency.observe(Some(Duration::from_micros(6_750)), 480, 48_000);
         let t0 = Instant::now();
@@ -1101,7 +1413,7 @@ fn a_punch_on_the_fly_keeps_when_its_start_was_heard_through_a_playfrom_and_a_lo
 #[test]
 fn a_punch_and_a_jump_read_by_one_callback_keep_when_the_record_start_was_heard() {
     use std::time::{Duration, Instant};
-    for (label, jump) in [("PlayFrom", Cmd::Play { from: 120_000, end: None, looped: None }), ("Locate", Cmd::Locate(24_000))] {
+    for (label, jump) in [("PlayFrom", Cmd::Play { id: 0, from: 120_000, end: None, looped: None }), ("Locate", Cmd::Locate(24_000))] {
         let (mut st, tx) = audio_output_state_and_commands(soundcraft_model::ChannelFormat::Stereo, vec![vec![0.0; 4_800]; 2]);
         st.shared.output_latency.observe(Some(Duration::from_micros(6_750)), 480, 48_000);
         let t0 = Instant::now();
@@ -1138,7 +1450,7 @@ fn loop_takes_are_timed_by_the_pass_start_and_the_round_they_began_in() {
     st.shared.output_latency.observe(Some(Duration::from_micros(6_750)), 480, 48_000);
     st.shared.heard.begin_record();
     tx.send(Cmd::Recording(true, 0)).unwrap();
-    tx.send(Cmd::Play { from: 0, end: None, looped: Some(looped) }).unwrap();
+    tx.send(Cmd::Play { id: 0, from: 0, end: None, looped: Some(looped) }).unwrap();
     let t0 = Instant::now();
     let at = |k: u32| t0 + Duration::from_micros(u64::from(k) * 16_000 / 3);
     for k in 0..70 {
@@ -1152,7 +1464,7 @@ fn loop_takes_are_timed_by_the_pass_start_and_the_round_they_began_in() {
     // A punch while the loop plays: as `Player::record_start_heard` placed it.
     let (mut st, tx) = audio_output_state_and_commands(soundcraft_model::ChannelFormat::Stereo, vec![vec![0.0; 4_800]; 2]);
     st.shared.output_latency.observe(Some(Duration::from_micros(6_750)), 480, 48_000);
-    tx.send(Cmd::Play { from: 0, end: None, looped: Some(looped) }).unwrap();
+    tx.send(Cmd::Play { id: 0, from: 0, end: None, looped: Some(looped) }).unwrap();
     for k in 0..5 {
         st.callback_at = Some(at(k));
         st.fill(&mut [0.0; 512], 2);
@@ -1178,7 +1490,7 @@ fn a_record_stamp_keeps_the_output_latency_it_was_taken_with() {
     let (mut st, tx) = audio_output_state_and_commands(soundcraft_model::ChannelFormat::Stereo, vec![vec![0.0; 4_800]; 2]);
     st.shared.heard.begin_record();
     tx.send(Cmd::Recording(true, 0)).unwrap();
-    tx.send(Cmd::Play { from: 0, end: None, looped: None }).unwrap();
+    tx.send(Cmd::Play { id: 0, from: 0, end: None, looped: None }).unwrap();
     let t0 = Instant::now();
     let at = |k: u32| t0 + Duration::from_micros(u64::from(k) * 16_000 / 3);
     st.callback_at = Some(at(0));
@@ -1212,7 +1524,7 @@ fn a_punch_during_loop_playback_keeps_the_round_it_began_in() {
     let (mut st, tx) = audio_output_state_and_commands(soundcraft_model::ChannelFormat::Stereo, vec![vec![0.0; 4_800]; 2]);
     st.shared.output_latency.observe(Some(Duration::from_micros(6_750)), 480, 48_000);
     let looped = Range::new(0, 4_800);
-    tx.send(Cmd::Play { from: 0, end: None, looped: Some(looped) }).unwrap();
+    tx.send(Cmd::Play { id: 0, from: 0, end: None, looped: Some(looped) }).unwrap();
     // 256 frames a callback at 48 kHz.
     let t0 = Instant::now();
     let at = |k: u32| t0 + Duration::from_micros(u64::from(k) * 16_000 / 3);
@@ -1246,7 +1558,7 @@ fn a_callback_at_the_loop_end_stamps_the_loop_start() {
     use std::time::{Duration, Instant};
     let (mut st, tx) = audio_output_state_and_commands(soundcraft_model::ChannelFormat::Stereo, vec![vec![0.0; 4_800]; 2]);
     st.shared.output_latency.observe(Some(Duration::from_micros(6_750)), 256, 48_000);
-    tx.send(Cmd::Play { from: 0, end: None, looped: Some(Range::new(0, 1_024)) }).unwrap();
+    tx.send(Cmd::Play { id: 0, from: 0, end: None, looped: Some(Range::new(0, 1_024)) }).unwrap();
     // 256 frames a callback at 48 kHz: four play the whole loop, the fifth starts at its start.
     let t0 = Instant::now();
     let at = |k: u32| t0 + Duration::from_micros(u64::from(k) * 16_000 / 3);
@@ -1423,7 +1735,7 @@ fn a_record_stamp_without_an_output_latency_keeps_the_delay_compensation() {
         });
         st.shared.heard.begin_record();
         tx.send(Cmd::Recording(true, 0)).unwrap();
-        tx.send(Cmd::Play { from: 0, end: None, looped: None }).unwrap();
+        tx.send(Cmd::Play { id: 0, from: 0, end: None, looped: None }).unwrap();
         let t0 = Instant::now();
         for k in 0..4u64 {
             st.callback_at = Some(t0 + Duration::from_micros(k * 16_000 / 3));
@@ -1573,7 +1885,7 @@ fn a_tone_stays_pure_on_a_device_at_another_rate() {
     for (session_rate, device_rate) in [(44_100, 48_000), (48_000, 44_100), (48_000, 96_000), (96_000, 48_000)] {
         for hz in [997.0, 5_000.0] {
             let (mut st, tx) = clip_on_a_device(session_rate, device_rate, tone(hz, session_rate));
-            tx.send(Cmd::Play { from: 0, end: None, looped: None }).unwrap();
+            tx.send(Cmd::Play { id: 0, from: 0, end: None, looped: None }).unwrap();
             let mut out = vec![0.0; 30 * 512];
             for callback in out.chunks_mut(512) {
                 st.fill(callback, 1);
@@ -1594,7 +1906,7 @@ fn a_tone_stays_pure_on_a_device_at_another_rate() {
 fn a_tone_too_high_for_the_device_is_not_heard_as_a_lower_one() {
     // A device at 32 kHz plays up to 16 kHz.
     let (mut st, tx) = clip_on_a_device(48_000, 32_000, tone(20_000.0, 48_000));
-    tx.send(Cmd::Play { from: 0, end: None, looped: None }).unwrap();
+    tx.send(Cmd::Play { id: 0, from: 0, end: None, looped: None }).unwrap();
     let mut out = vec![0.0; 20 * 512];
     for callback in out.chunks_mut(512) {
         st.fill(callback, 1);
@@ -1608,7 +1920,7 @@ fn a_tone_too_high_for_the_device_is_not_heard_as_a_lower_one() {
 #[test]
 fn playback_on_a_device_at_another_rate_goes_on_to_its_last_frame() {
     let (mut st, tx) = clip_on_a_device(48_000, 44_100, vec![0.5; 9600]);
-    tx.send(Cmd::Play { from: 0, end: Some(4800), looped: None }).unwrap();
+    tx.send(Cmd::Play { id: 0, from: 0, end: Some(4800), looped: None }).unwrap();
     let mut out = vec![0.0; 6000];
     for callback in out.chunks_mut(256) {
         st.fill(callback, 1);
@@ -1635,7 +1947,7 @@ fn playback_on_a_device_at_another_rate_is_as_long_as_a_converted_file() {
     let mut s = Session::clone(&st.session);
     s.tracks.iter_mut().for_each(|t| t.mixer.input_monitor = false);
     tx.send(Cmd::Session(Arc::new(s), Vec::new(), None)).unwrap();
-    tx.send(Cmd::Play { from: 0, end: Some(4800), looped: None }).unwrap();
+    tx.send(Cmd::Play { id: 0, from: 0, end: Some(4800), looped: None }).unwrap();
     let mut out = vec![0.0; 6000];
     for callback in out.chunks_mut(256) {
         st.fill(callback, 1);
@@ -1652,7 +1964,7 @@ fn playback_on_a_device_at_another_rate_is_as_long_as_a_converted_file() {
 #[test]
 fn what_was_rendered_ahead_of_the_playhead_is_not_heard_after_a_stop() {
     let (mut st, tx) = clip_on_a_device(48_000, 44_100, vec![0.5; 9600]);
-    tx.send(Cmd::Play { from: 0, end: None, looped: None }).unwrap();
+    tx.send(Cmd::Play { id: 0, from: 0, end: None, looped: None }).unwrap();
     let mut out = vec![0.0; 256];
     st.fill(&mut out, 1);
     assert!(out[200].abs() > 0.1, "the clip plays");
@@ -1724,10 +2036,11 @@ fn surround_main_maps_to_device_channels_or_folds_down() {
         heard: Default::default(),
         audition: Default::default(),
         preview: Default::default(),
+        unplayable: Default::default(),
     });
     let (tx, rx) = channel();
     let mut st = AudioState::new(rx, Arc::clone(&shared), Arc::clone(&s), 48_000.0, channel().0);
-    tx.send(Cmd::Play { from: 0, end: None, looped: None }).unwrap();
+    tx.send(Cmd::Play { id: 0, from: 0, end: None, looped: None }).unwrap();
     // An 8-channel device: channels in order, the rest silent.
     let mut out = vec![0.0f32; 8 * 256];
     st.fill(&mut out, 8);
@@ -1762,6 +2075,7 @@ fn instances_arrive_with_the_session_and_leave_through_the_return_channel() {
         heard: Default::default(),
         audition: Default::default(),
         preview: Default::default(),
+        unplayable: Default::default(),
     });
     let (tx, rx) = channel();
     let (gtx, grx) = channel();
@@ -1896,15 +2210,18 @@ fn a_live_answer_is_for_the_plugin_the_caller_expects_even_after_the_slot_change
     assert_eq!(live.value_text(after, "gain", 0.5).as_deref(), Some("AFTER"));
 }
 
-struct Window;
+struct Window(bool);
 
 impl PluginEditor for Window {
     fn open(&mut self) -> Result<(), String> {
+        self.0 = true;
         Ok(())
     }
-    fn close(&mut self) {}
+    fn close(&mut self) {
+        self.0 = false;
+    }
     fn is_open(&self) -> bool {
-        false
+        self.0
     }
     fn idle(&mut self) -> Vec<(String, f32)> {
         Vec::new()
@@ -2076,6 +2393,7 @@ fn the_audio_state_comes_back_even_when_the_callback_is_released_late_on_another
         heard: Default::default(),
         audition: Default::default(),
         preview: Default::default(),
+        unplayable: Default::default(),
     });
     let session = Arc::new(Session::new("t", soundcraft_time::SampleRate::new(48_000).unwrap()));
     let st = AudioState::new(channel().1, shared, session, 48_000.0, channel().0);
@@ -2105,6 +2423,7 @@ fn sessions_stop_going_out_once_the_audio_state_has_come_back_but_removed_editor
             heard: Default::default(),
             audition: Default::default(),
             preview: Default::default(),
+            unplayable: Default::default(),
         })
     };
     let (tx, rx) = channel();
@@ -2130,6 +2449,27 @@ fn sessions_stop_going_out_once_the_audio_state_has_come_back_but_removed_editor
     assert!(!p.has_editor(removed.0, removed.1), "the removed plugin's editor handle goes");
     assert!(closed.lock().unwrap().is_some(), "and its window is closed");
     drop(p);
+}
+
+/// The editors stay until a reconnect makes a new player, so a rename still has to reach them.
+#[test]
+fn a_rename_reaches_the_editors_while_the_output_is_gone() {
+    use soundcraft_model::{ChannelFormat, Insert, TrackKind};
+    let p = silent_player();
+    let mut s = Session::default();
+    let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+    s.track_mut(t).unwrap().mixer.inserts[0] = Some(Insert::new("clap:kept"));
+    s.track_mut(t).unwrap().name = "Kick".into();
+    let got = Arc::new(Mutex::new(Vec::new()));
+    p.side().shadow.insert((t, 0), ("clap:kept".into(), 1, true));
+    p.side().add_editor((t, 0), Box::new(Named(got.clone())));
+    p.side().name_tracks(&s);
+    p.fault.gone.store(true, Ordering::Relaxed);
+    s.track_mut(t).unwrap().name = "Kick In".into();
+    for _ in 0..2 {
+        assert!(!p.update_session_with(Arc::new(s.clone()), &StateGenerations::new(), None), "the output is gone");
+    }
+    assert_eq!(*got.lock().unwrap(), ["Kick", "Kick In"]);
 }
 
 /// An open editor that records the thread that closed it.
@@ -2162,6 +2502,7 @@ fn dropping_the_player_closes_its_editors_on_the_dropping_thread() {
         heard: Default::default(),
         audition: Default::default(),
         preview: Default::default(),
+        unplayable: Default::default(),
     });
     let (tx, rx) = channel();
     let (gtx, grx) = channel();
@@ -2171,6 +2512,35 @@ fn dropping_the_player_closes_its_editors_on_the_dropping_thread() {
     assert!(p.editor_open(TrackId(1), 0));
     drop(p);
     assert_eq!(*closed.lock().unwrap(), Some(std::thread::current().id()), "closed on the dropping thread, before the audio side goes");
+}
+
+/// An editor that can't open or come forward, and whether it is open.
+struct Unraisable(Arc<AtomicBool>);
+
+impl PluginEditor for Unraisable {
+    fn open(&mut self) -> Result<(), String> {
+        Err("no view".into())
+    }
+    fn close(&mut self) {}
+    fn is_open(&self) -> bool {
+        self.0.load(Ordering::Relaxed)
+    }
+    fn idle(&mut self) -> Vec<(String, f32)> {
+        Vec::new()
+    }
+}
+
+#[test]
+fn an_open_editor_that_cant_come_forward_leaves_no_reason_for_later() {
+    let mut side = Side::new(48_000.0, channel().1);
+    let k = (TrackId(1), 0);
+    let open = Arc::new(AtomicBool::new(true));
+    side.editors.insert(k, Box::new(Unraisable(open.clone())));
+    assert!(side.open_editor(k).is_err());
+    assert!(side.editor_errors.is_empty(), "the editor had opened");
+    open.store(false, Ordering::Relaxed);
+    assert!(side.open_editor(k).is_err());
+    assert_eq!(side.editor_errors.get(&k).map(String::as_str), Some("no view"), "a closed one that can't open says why");
 }
 
 /// An editor that reports an edit at every poll.
@@ -2245,7 +2615,7 @@ fn a_refused_state_is_kept_until_the_plugin_changes_after_its_editor_opened() {
     let state = Arc::new(Mutex::new(b"defaults".to_vec()));
     let live = Arc::clone(&state);
     side.states.insert(k, Box::new(move || Some(live.lock().unwrap().clone())));
-    side.editors.insert(k, Box::new(Window));
+    side.editors.insert(k, Box::new(Window(false)));
     side.refused.insert(k, callback::Refused::Unopened(Vec::new()));
     assert!(side.capture_states().is_empty());
     for _ in 0..2 {
@@ -2610,12 +2980,36 @@ fn a_plugin_that_gives_no_state_as_its_editor_opens_is_read_again_by_saves() {
     let state = Arc::new(Mutex::new(None));
     let live = Arc::clone(&state);
     side.states.insert(k, Box::new(move || live.lock().unwrap().clone()));
-    side.editors.insert(k, Box::new(Window));
+    side.editors.insert(k, Box::new(Window(false)));
     side.refused.insert(k, callback::Refused::Unopened(Vec::new()));
     side.open_editor(k).unwrap();
     assert_eq!(side.capture_states_checked(), (Vec::new(), vec![k]), "a save says that it could not be read");
     *state.lock().unwrap() = Some(b"the user's".to_vec());
     assert_eq!(side.capture_states(), vec![(TrackId(1), 0, b"the user's".to_vec())]);
+}
+
+#[test]
+fn preparing_an_inactive_track_closes_only_its_hosted_editors() {
+    use soundcraft_model::{ChannelFormat, TrackKind};
+    let mut session = Session::default();
+    let target = session.add_track(TrackKind::Instrument, ChannelFormat::Stereo, None);
+    let neighbor = session.add_track(TrackKind::Audio, ChannelFormat::Stereo, None);
+    let keys = [(target, 0), (target, soundcraft_mix::INSTRUMENT_SLOT), (neighbor, 0)];
+    let mut side = Side::new(session.sample_rate.as_f64() as f32, channel().1);
+    for key in keys {
+        side.add_editor(key, Box::new(Window(false)));
+        side.open_editor(key).unwrap();
+    }
+    session.track_mut(target).unwrap().inactive = true;
+    side.prepare(&session, &StateGenerations::new());
+    assert!(!side.editors[&keys[0]].is_open());
+    assert!(!side.editors[&keys[1]].is_open());
+    assert!(side.editors[&keys[2]].is_open());
+
+    session.track_mut(target).unwrap().inactive = false;
+    side.prepare(&session, &StateGenerations::new());
+    side.open_editor(keys[0]).unwrap();
+    assert!(side.editors[&keys[0]].is_open());
 }
 
 /// An editor whose plugin said its state changed (CLAP `state.mark_dirty`).
@@ -2635,6 +3029,29 @@ impl PluginEditor for Dirty {
     fn state_changed(&mut self) -> bool {
         std::mem::take(&mut self.0)
     }
+}
+
+/// A slot replaced since its instance was made still holds the old plugin's editor: its picture isn't taken for the
+/// new plugin.
+#[test]
+fn an_editor_picture_comes_only_from_the_plugin_asked_for() {
+    let mut side = Side::new(48_000.0, channel().1);
+    let k = (TrackId(1), 0);
+    side.shadow.insert(k, ("clap:old".to_string(), 2, true));
+    side.editors.insert(k, Box::new(Dirty(false)));
+    let replaced = side.capture(k, "clap:new").unwrap_err();
+    assert!(replaced.contains("still loading"), "{replaced}");
+    let same = side.capture(k, "clap:old").unwrap_err();
+    assert!(!same.contains("still loading"), "the right plugin reaches its editor: {same}");
+    let built_in = side.capture((TrackId(2), 0), "gain").unwrap_err();
+    assert!(built_in.contains("no window"), "a built-in plugin never loads here: {built_in}");
+    // A hosted plugin replaced by a built-in one whose update hasn't reached playback: its open editor still sits in
+    // the slot, and its picture isn't the built-in's.
+    let k2 = (TrackId(3), 0);
+    side.shadow.insert(k2, ("clap:old".to_string(), 2, true));
+    side.editors.insert(k2, Box::new(Dirty(false)));
+    let replaced_by_built_in = side.capture(k2, "gain").unwrap_err();
+    assert_eq!(replaced_by_built_in, built_in, "refused before the old editor is reached");
 }
 
 #[test]
@@ -2665,6 +3082,91 @@ fn a_state_marked_changed_while_loading_is_not_a_change() {
     side.states.insert(k, Box::new(|| Some(b"loaded".to_vec())));
     side.add_editor(k, Box::new(Dirty(true)));
     assert!(side.changed_states().is_empty());
+}
+
+/// An editor that records the track names it is given.
+struct Named(Arc<Mutex<Vec<String>>>);
+
+impl PluginEditor for Named {
+    fn open(&mut self) -> Result<(), String> {
+        Ok(())
+    }
+    fn close(&mut self) {}
+    fn is_open(&self) -> bool {
+        false
+    }
+    fn idle(&mut self) -> Vec<(String, f32)> {
+        Vec::new()
+    }
+    fn set_track_name(&mut self, name: &str) {
+        self.0.lock().unwrap().push(name.to_string());
+    }
+}
+
+/// A plugin learns the name of its track when its editor arrives and again when the track is
+/// renamed, not on every session update; a new editor in the slot learns it too. Also when the
+/// update goes out inside an earlier one that no callback has taken yet.
+#[test]
+fn editors_learn_their_track_name_once_and_again_on_rename() {
+    use soundcraft_model::{ChannelFormat, TrackKind};
+    let (tx, _rx) = channel();
+    let mut side = Side::new(48_000.0, channel().1);
+    let mut s = Session::default();
+    let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+    s.track_mut(t).unwrap().name = "Kick".into();
+    let got = Arc::new(Mutex::new(Vec::new()));
+    side.add_editor((t, 0), Box::new(Named(got.clone())));
+    publish(&mut side, &tx, s.clone());
+    publish(&mut side, &tx, s.clone());
+    assert_eq!(*got.lock().unwrap(), ["Kick"], "told once");
+    s.track_mut(t).unwrap().name = "Kick In".into();
+    publish(&mut side, &tx, s.clone());
+    assert_eq!(side.publications.len(), 1, "the later updates went out inside the first");
+    assert_eq!(*got.lock().unwrap(), ["Kick", "Kick In"], "told again on rename");
+    let again = Arc::new(Mutex::new(Vec::new()));
+    side.add_editor((t, 0), Box::new(Named(again.clone())));
+    side.seal_publication();
+    publish(&mut side, &tx, s);
+    assert_eq!(side.publications.len(), 2, "an update of its own");
+    assert_eq!(*again.lock().unwrap(), ["Kick In"], "a new editor in the slot");
+}
+
+/// An editor whose plugin keeps its track's name in its state, so each name it is told changes that.
+struct KeepsName(bool);
+
+impl PluginEditor for KeepsName {
+    fn open(&mut self) -> Result<(), String> {
+        Ok(())
+    }
+    fn close(&mut self) {}
+    fn is_open(&self) -> bool {
+        false
+    }
+    fn idle(&mut self) -> Vec<(String, f32)> {
+        Vec::new()
+    }
+    fn state_changed(&mut self) -> bool {
+        std::mem::take(&mut self.0)
+    }
+    fn set_track_name(&mut self, _name: &str) {
+        self.0 = true;
+    }
+}
+
+/// Opening a session tells every plugin its track's name, which leaves the session unchanged.
+#[test]
+fn a_state_marked_changed_by_the_first_track_name_is_not_a_change() {
+    use soundcraft_model::{ChannelFormat, TrackKind};
+    let (tx, _rx) = channel();
+    let mut side = Side::new(48_000.0, channel().1);
+    let mut s = Session::default();
+    let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+    side.add_editor((t, 0), Box::new(KeepsName(false)));
+    publish(&mut side, &tx, s.clone());
+    assert!(side.changed_states().is_empty(), "the first name belongs to loading the plugin");
+    s.track_mut(t).unwrap().name = "Kick In".into();
+    publish(&mut side, &tx, s);
+    assert_eq!(side.changed_states(), [(t, 0)], "a rename is a change");
 }
 
 #[test]
@@ -2796,6 +3298,7 @@ fn the_silent_clock_hands_its_audio_state_back_when_stopped() {
         heard: Default::default(),
         audition: Default::default(),
         preview: Default::default(),
+        unplayable: Default::default(),
     });
     let (tx, rx) = channel();
     let (gtx, grx) = channel();
@@ -2853,7 +3356,7 @@ fn a_refused_state_is_kept_when_playing_gives_the_plugin_its_stored_parameters()
     s.tracks[0].mixer.inserts[0] = Some(ins);
     let mut side = Side::new(48_000.0, channel().1);
     let made = side.prepare(&s, &StateGenerations::new());
-    side.editors.insert((t, 0), Box::new(Window));
+    side.editors.insert((t, 0), Box::new(Window(false)));
     side.open_editor((t, 0)).unwrap();
     tx.send(Cmd::Session(Arc::new(s), made, None)).unwrap();
     audio.fill(&mut [0.0; 1_024], 2);
@@ -2965,6 +3468,62 @@ fn a_state_given_on_purpose_replaces_the_live_instance_even_when_it_held_those_b
     assert_eq!(side.capture_states(), vec![(t, 0, a)], "the next read stores the copy's state, not B");
 }
 
+/// A plugin that was still being tried in a helper process when the session was sent is made the next time it is.
+#[test]
+fn a_plugin_that_was_being_tried_is_made_the_next_time() {
+    use soundcraft_model::{ChannelFormat, Insert, TrackKind};
+    clap_fixture::fixture_dir();
+    let mut side = Side::new(48_000.0, channel().1);
+    let mut s = soundcraft_model::Session::default();
+    let t = s.add_track(TrackKind::Audio, ChannelFormat::Stereo, None);
+    s.track_mut(t).unwrap().mixer.inserts[0] = Some(Insert::new("clap:org.soundcraft.test.gain"));
+    // As the player leaves the slot when the plugin isn't there yet.
+    side.shadow.insert((t, 0), ("clap:org.soundcraft.test.gain".into(), 2, false));
+    side.waiting.insert((t, 0));
+    let gens = StateGenerations::new();
+    assert_eq!(side.generation((t, 0)), None);
+    assert_eq!(side.prepare(&s, &gens).len(), 1, "made though nothing in the session changed");
+    assert!(side.generation((t, 0)).is_some());
+    assert!(side.prepare(&s, &gens).is_empty(), "and then kept");
+}
+
+/// Opening a session full of plugins makes one of them per turn of the window's thread. What the user puts in or
+/// changes meanwhile isn't put off.
+#[test]
+fn a_session_full_of_plugins_is_loaded_one_plugin_per_turn() {
+    use soundcraft_model::{ChannelFormat, Insert, TrackKind};
+    clap_fixture::fixture_dir();
+    let mut side = Side::new(48_000.0, channel().1);
+    (side.by_turns, side.replaced) = (true, true);
+    let mut s = soundcraft_model::Session::default();
+    let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+    for slot in 0..3 {
+        s.track_mut(t).unwrap().mixer.inserts[slot] = Some(Insert::new("clap:org.soundcraft.test.gain"));
+    }
+    let gens = StateGenerations::new();
+    let mut made = Vec::new();
+    for _ in 0..3 {
+        soundcraft_dsp::load_turn::begin();
+        made.push(side.prepare(&s, &gens).len());
+        assert!(side.prepare(&s, &gens).is_empty(), "not another one in the same turn");
+    }
+    assert_eq!((made, side.waiting.len()), (vec![1, 1, 1], 0));
+    for slot in 3..5 {
+        s.track_mut(t).unwrap().mixer.inserts[slot] = Some(Insert::new("clap:org.soundcraft.test.gain"));
+    }
+    soundcraft_dsp::load_turn::begin();
+    assert_eq!(side.prepare(&s, &gens).len(), 2, "new ones are made at once");
+    s.track_mut(t).unwrap().format = ChannelFormat::Stereo;
+    soundcraft_dsp::load_turn::begin();
+    assert_eq!(side.prepare(&s, &gens).len(), 5, "live ones are replaced at once");
+    // Another session with the same plugins in the same slots.
+    side.replaced = true;
+    let gens = (0..5).map(|slot| ((t, slot), 1)).collect();
+    soundcraft_dsp::load_turn::begin();
+    assert_eq!(side.prepare(&s, &gens).len(), 1);
+    assert_eq!(side.waiting.len(), 4);
+}
+
 /// A slot given a new state whose new instance can't be made: the audio thread, which still runs
 /// an instance of the same plugin there, is told to stop playing it.
 #[test]
@@ -3026,7 +3585,7 @@ fn a_width_change_keeps_what_was_changed_in_a_plugin_that_refused_its_state() {
         s.track_mut(t).unwrap().mixer.inserts[0] = Some(ins);
         let gens = StateGenerations::new();
         let mut live = side.prepare(&s, &gens).pop().unwrap().plugin;
-        side.editors.insert((t, 0), Box::new(Window));
+        side.editors.insert((t, 0), Box::new(Window(false)));
         side.open_editor((t, 0)).unwrap();
         if edited {
             assert!(live.set_param("7", 1.5));
@@ -3120,6 +3679,7 @@ fn replaced_sessions_are_freed_on_the_ui_thread() {
         heard: Default::default(),
         audition: Default::default(),
         preview: Default::default(),
+        unplayable: Default::default(),
     });
     let (tx, rx) = channel();
     let (gtx, grx) = channel();
@@ -3154,10 +3714,11 @@ fn looping_wraps() {
         heard: Default::default(),
         audition: Default::default(),
         preview: Default::default(),
+        unplayable: Default::default(),
     });
     let (tx, rx) = channel();
     let mut st = AudioState::new(rx, Arc::clone(&shared), s, 48_000.0, channel().0);
-    tx.send(Cmd::Play { from: 0, end: None, looped: Some(Range::new(0, 1000)) }).unwrap();
+    tx.send(Cmd::Play { id: 0, from: 0, end: None, looped: Some(Range::new(0, 1000)) }).unwrap();
     let mut out = vec![0.0f32; 20_000];
     st.fill(&mut out, 2);
     let p = shared.position.load(Ordering::Relaxed);
@@ -3180,11 +3741,12 @@ fn playing_from_before_a_loop_reaches_its_end_then_stays_inside_it() {
         heard: Default::default(),
         audition: Default::default(),
         preview: Default::default(),
+        unplayable: Default::default(),
     });
     let (tx, rx) = channel();
     let mut st = AudioState::new(rx, Arc::clone(&shared), s, 48_000.0, channel().0);
     let lp = Range::new(4096, 8192);
-    tx.send(Cmd::Play { from: 0, end: None, looped: Some(lp) }).unwrap();
+    tx.send(Cmd::Play { id: 0, from: 0, end: None, looped: Some(lp) }).unwrap();
     let mut out = vec![0.0f32; 2 * 256];
     let mut seen = Vec::new();
     for _ in 0..100 {
@@ -3225,10 +3787,11 @@ fn locate_while_playing_drops_the_old_position_audio() {
             heard: Default::default(),
             audition: Default::default(),
             preview: Default::default(),
+            unplayable: Default::default(),
         });
         let (tx, rx) = channel();
         let mut st = AudioState::new(rx, Arc::clone(&shared), Arc::new(s), 48_000.0, channel().0);
-        tx.send(Cmd::Play { from: 0, end: None, looped: None }).unwrap();
+        tx.send(Cmd::Play { id: 0, from: 0, end: None, looped: None }).unwrap();
         let mut out = vec![0.0f32; 2 * 512];
         let mut before = 0.0f32;
         for _ in 0..9 {
@@ -3272,12 +3835,13 @@ fn play_again_from_the_start_hears_nothing_of_the_last_pass() {
             heard: Default::default(),
             audition: Default::default(),
             preview: Default::default(),
+            unplayable: Default::default(),
         });
         let (tx, rx) = channel();
         let mut st = AudioState::new(rx, Arc::clone(&shared), Arc::new(s), 48_000.0, channel().0);
         let mut out = vec![0.0f32; 2 * 512];
         // A fresh start is the reference: what the effect makes of silence on its own.
-        tx.send(Cmd::Play { from: 0, end: None, looped: None }).unwrap();
+        tx.send(Cmd::Play { id: 0, from: 0, end: None, looped: None }).unwrap();
         let mut fresh = Vec::new();
         for _ in 0..8 {
             st.fill(&mut out, 2);
@@ -3285,7 +3849,7 @@ fn play_again_from_the_start_hears_nothing_of_the_last_pass() {
         }
         tx.send(Cmd::Stop).unwrap();
         tx.send(Cmd::Locate(48_000)).unwrap();
-        tx.send(Cmd::Play { from: 48_000, end: None, looped: None }).unwrap();
+        tx.send(Cmd::Play { id: 0, from: 48_000, end: None, looped: None }).unwrap();
         let mut heard = 0.0f32;
         for _ in 0..20 {
             st.fill(&mut out, 2);
@@ -3299,7 +3863,7 @@ fn play_again_from_the_start_hears_nothing_of_the_last_pass() {
         st.fill(&mut out, 2);
         tx.send(Cmd::Locate(0)).unwrap();
         st.fill(&mut out, 2);
-        tx.send(Cmd::Play { from: 0, end: None, looped: None }).unwrap();
+        tx.send(Cmd::Play { id: 0, from: 0, end: None, looped: None }).unwrap();
         for (b, want) in fresh.chunks(out.len()).enumerate() {
             st.fill(&mut out, 2);
             let left = out.iter().zip(want).fold(0.0f32, |m, (x, w)| m.max((x - w).abs()));
@@ -3393,14 +3957,14 @@ fn plugins_start_again_while_stopped_and_not_all_in_one_callback() {
     // How many the first pass after `stopped` callbacks at rest has to start itself. As in a real
     // stop, the plugins are reset when it comes and have played before.
     let mut left_after = |stopped: u32| {
-        tx.send(Cmd::Play { from: 0, end: None, looped: None }).unwrap();
+        tx.send(Cmd::Play { id: 0, from: 0, end: None, looped: None }).unwrap();
         st.fill(&mut out, 2);
         tx.send(Cmd::Stop).unwrap();
         for _ in 0..stopped {
             st.fill(&mut out, 2);
         }
         in_block.store(0, Ordering::Relaxed);
-        tx.send(Cmd::Play { from: 0, end: None, looped: None }).unwrap();
+        tx.send(Cmd::Play { id: 0, from: 0, end: None, looped: None }).unwrap();
         st.fill(&mut out, 2);
         let left = in_block.load(Ordering::Relaxed);
         tx.send(Cmd::Stop).unwrap();
@@ -3558,12 +4122,13 @@ fn only_input_monitored_tracks_are_heard_and_metered_after_playback_stops() {
         heard: Default::default(),
         audition: Default::default(),
         preview: Default::default(),
+        unplayable: Default::default(),
     });
     let (tx, rx) = channel();
     let mut st = AudioState::new(rx, Arc::clone(&shared), Arc::new(s), 48_000.0, channel().0);
     let ring = record::InputRing::new(1, 48_000);
     tx.send(Cmd::Input(Arc::clone(&ring), false)).unwrap();
-    tx.send(Cmd::Play { from: 0, end: Some(1000), looped: None }).unwrap();
+    tx.send(Cmd::Play { id: 0, from: 0, end: Some(1000), looped: None }).unwrap();
     let mut out = vec![0.0f32; 4096];
     st.fill(&mut out, 2);
     assert!(!shared.playing.load(Ordering::Relaxed));
@@ -3603,6 +4168,7 @@ fn the_armed_input_option_keeps_a_stopped_armed_track_heard() {
         heard: Default::default(),
         audition: Default::default(),
         preview: Default::default(),
+        unplayable: Default::default(),
     });
     let (tx, rx) = channel();
     let mut st = AudioState::new(rx, Arc::clone(&shared), Arc::new(s), 48_000.0, channel().0);
@@ -3647,6 +4213,7 @@ fn monitoring_turned_off_while_stopped_does_not_replay_rendered_input() {
         heard: Default::default(),
         audition: Default::default(),
         preview: Default::default(),
+        unplayable: Default::default(),
     });
     let (tx, rx) = channel();
     let mut st = AudioState::new(rx, Arc::clone(&shared), Arc::new(s), 48_000.0, channel().0);
@@ -3684,6 +4251,7 @@ fn monitoring_turned_on_while_stopped_starts_with_the_newest_input() {
         heard: Default::default(),
         audition: Default::default(),
         preview: Default::default(),
+        unplayable: Default::default(),
     });
     let (tx, rx) = channel();
     let mut st = AudioState::new(rx, Arc::clone(&shared), Arc::new(s), 48_000.0, channel().0);
@@ -3720,6 +4288,7 @@ fn monitor_session(session_rate: u32, device_rate: u32) -> (AudioState, Sender<C
         heard: Default::default(),
         audition: Default::default(),
         preview: Default::default(),
+        unplayable: Default::default(),
     });
     let (tx, rx) = channel();
     let st = AudioState::new(rx, shared, Arc::new(s.clone()), f64::from(device_rate), channel().0);
@@ -3740,7 +4309,7 @@ fn monitoring_an_input_that_runs_first_has_no_gap_at_the_loop_wraps() {
             s.track_mut(t).unwrap().mixer.input_monitor = true;
             tx.send(Cmd::Session(Arc::new(s), Vec::new(), None)).unwrap();
             // A loop that is not a whole number of callbacks, so the wraps fall inside them.
-            tx.send(Cmd::Play { from: 0, end: None, looped: Some(Range::new(0, 1_000)) }).unwrap();
+            tx.send(Cmd::Play { id: 0, from: 0, end: None, looped: Some(Range::new(0, 1_000)) }).unwrap();
             let mut out = vec![0.0f32; n * 2];
             let seconds = 3 * device_rate as usize;
             let mut started = None;
@@ -3783,7 +4352,7 @@ fn loop_record_leaves_the_input_to_the_interface_in_every_round() {
         tx.send(Cmd::Session(Arc::new(s), Vec::new(), None)).unwrap();
         tx.send(Cmd::Recording(true, 0)).unwrap();
         // The loop is a little under three callbacks long, so it goes round inside one.
-        tx.send(Cmd::Play { from: 0, end: None, looped: Some(Range::new(0, 1400)) }).unwrap();
+        tx.send(Cmd::Play { id: 0, from: 0, end: None, looped: Some(Range::new(0, 1400)) }).unwrap();
         let mut heard = Vec::new();
         for _ in 0..12 {
             ring.push(&[sung; 512]);
@@ -3889,7 +4458,7 @@ fn low_latency_monitoring_does_not_move_a_take() {
         st.shared.heard.begin_record();
         tx.send(Cmd::Recording(true, 0)).unwrap();
         tx.send(Cmd::Punch(punch)).unwrap();
-        tx.send(Cmd::Play { from: 0, end: None, looped }).unwrap();
+        tx.send(Cmd::Play { id: 0, from: 0, end: None, looped }).unwrap();
         (10..30).for_each(|k| quiet &= callback(&mut st, k, true));
         match during {
             During::Nothing => {}
@@ -4082,6 +4651,7 @@ fn keyboard_session() -> (AudioState, Sender<Cmd>, Arc<midi::MidiFeed>, soundcra
         heard: Default::default(),
         audition: Default::default(),
         preview: Default::default(),
+        unplayable: Default::default(),
     });
     let (tx, rx) = channel();
     let st = AudioState::new(rx, shared, Arc::new(s.clone()), 48_000.0, channel().0);
@@ -4117,6 +4687,7 @@ fn a_punch_reaches_the_mix_and_ends_with_its_pass() {
         heard: Default::default(),
         audition: Default::default(),
         preview: Default::default(),
+        unplayable: Default::default(),
     });
     let (tx, rx) = channel();
     let mut st = AudioState::new(rx, Arc::clone(&shared), Arc::new(s), 48_000.0, channel().0);
@@ -4128,7 +4699,7 @@ fn a_punch_reaches_the_mix_and_ends_with_its_pass() {
     let punch = Range::new(700, 1300);
     tx.send(Cmd::Recording(true, 1)).unwrap();
     tx.send(Cmd::Punch(Some(punch))).unwrap();
-    tx.send(Cmd::Play { from: 0, end: None, looped: None }).unwrap();
+    tx.send(Cmd::Play { id: 0, from: 0, end: None, looped: None }).unwrap();
     // Fewer than three blocks are not enough to start reading from.
     for _ in 0..3 {
         ring.push(&[0.6; 4096]);
@@ -4142,7 +4713,7 @@ fn a_punch_reaches_the_mix_and_ends_with_its_pass() {
     tx.send(Cmd::Stop).unwrap();
     tx.send(Cmd::Recording(false, 1)).unwrap();
     tx.send(Cmd::Recording(true, 2)).unwrap();
-    tx.send(Cmd::Play { from: 0, end: None, looped: None }).unwrap();
+    tx.send(Cmd::Play { id: 0, from: 0, end: None, looped: None }).unwrap();
     ring.push(&[0.6; 4096]);
     st.fill(&mut out, 2);
     for (at, x) in out.iter().step_by(2).enumerate() {
@@ -4155,6 +4726,67 @@ fn heard(st: &mut AudioState, callbacks: usize) -> bool {
     let mut out = vec![0.0f32; 2048];
     (0..callbacks).for_each(|_| st.fill(&mut out, 2));
     out.iter().any(|x| x.abs() > 0.003)
+}
+
+#[test]
+fn the_midi_keyboard_window_plays_a_stopped_instrument_with_no_device_connected() {
+    // Issue #1752: a user without a hardware keyboard plays through the MIDI Keyboard window.
+    let (mut st, _tx, feed, ..) = keyboard_session();
+    feed.set_clock(1);
+    feed.set_connected(0);
+    feed.receive(0, &[0x90, 60, 100]);
+    assert!(!heard(&mut st, 4), "no device and no window: nothing plays live");
+    feed.set_keyboard_open(true);
+    feed.receive(0, &[0x90, 60, 100]);
+    assert!(heard(&mut st, 4), "stopped, the window's key plays the record-enabled instrument");
+    feed.receive(0, &[0x80, 60, 0]);
+    assert!(!heard(&mut st, 60), "and ends with its release");
+    // The window closes with a key held: the note does not sound again when it reopens.
+    feed.receive(0, &[0x90, 62, 100]);
+    assert!(heard(&mut st, 4));
+    feed.set_keyboard_open(false);
+    heard(&mut st, 4);
+    feed.receive(0, &[0x90, 64, 100]);
+    assert!(!heard(&mut st, 4), "closed and no device: nothing comes in live");
+    feed.set_keyboard_open(true);
+    assert!(!heard(&mut st, 60), "the key held at the close is let go, and the later one was not kept");
+}
+
+/// Closing the MIDI Keyboard window lets go of what it holds also while a device is connected,
+/// when live MIDI stays on: a note sent through the window's port (a key, or
+/// `midi.keyboard_send`) does not keep sounding after the close.
+#[test]
+fn closing_the_midi_keyboard_window_lets_go_of_its_notes_with_a_device_connected() {
+    let (mut st, _tx, feed, ..) = keyboard_session();
+    feed.set_clock(1);
+    feed.set_keyboard_open(true);
+    let port = feed.ports().assign(midi::KEYBOARD_PORT);
+    feed.receive(port, &[0x90, 60, 100]);
+    assert!(heard(&mut st, 4), "a device is connected and the window plays");
+    feed.set_keyboard_open(false);
+    assert!(!heard(&mut st, 200), "the window is closed: its note does not keep sounding");
+    feed.set_keyboard_open(false);
+    feed.receive(0, &[0x90, 62, 100]);
+    assert!(heard(&mut st, 4), "the device still plays");
+}
+
+/// While recording with no device connected, the window's notes are heard and written down.
+#[test]
+fn the_midi_keyboard_window_is_heard_while_recording_with_no_device_connected() {
+    let (mut st, tx, feed, ..) = keyboard_session();
+    feed.set_clock(1);
+    feed.set_connected(0);
+    feed.set_keyboard_open(true);
+    tx.send(Cmd::Recording(true, 0)).unwrap();
+    tx.send(Cmd::Play { id: 0, from: 0, end: None, looped: None }).unwrap();
+    heard(&mut st, 1);
+    feed.receive(0, &[0x90, 60, 100]);
+    assert!(heard(&mut st, 4), "the armed instrument plays the window's key during the pass");
+    feed.receive(0, &[0x80, 60, 0]);
+    heard(&mut st, 1);
+    let mut rec = Vec::new();
+    feed.take_recorded(&mut rec);
+    assert_eq!(rec.iter().map(|e| (e.status, e.data1)).collect::<Vec<_>>(), [(0x90, 60), (0x80, 60)]);
 }
 
 #[test]
@@ -4177,16 +4809,22 @@ fn a_midi_keyboard_plays_and_records_through_a_record_enabled_instrument() {
     assert!(rec.is_empty(), "nothing is recorded while stopped");
     // Recording: the events come back with the position they were played at.
     tx.send(Cmd::Recording(true, 0)).unwrap();
-    tx.send(Cmd::Play { from: 48_000, end: None, looped: None }).unwrap();
+    tx.send(Cmd::Play { id: 0, from: 48_000, end: None, looped: None }).unwrap();
     let mut out = vec![0.0f32; 2048];
     st.fill(&mut out, 2);
+    // The callback takes each in a microsecond after it arrived.
+    feed.set_clock(2);
     feed.receive(0, &[0x90, 64, 90]);
+    feed.set_clock(3);
     st.fill(&mut out, 2);
+    feed.set_clock(4);
     feed.receive(0, &[0x80, 64, 0]);
+    feed.set_clock(5);
     st.fill(&mut out, 2);
     st.fill(&mut out, 2);
     feed.take_recorded(&mut rec);
     assert_eq!(rec.iter().map(|e| (e.status, e.data1)).collect::<Vec<_>>(), [(0x90, 64), (0x80, 64)]);
+    assert_eq!((rec[0].arrived, rec[1].arrived), (2, 4), "when each arrived, not when it was written down");
     // One callback is 1024 frames; each event arrived as its callback started, when the player
     // had heard the frame before it.
     assert_eq!((rec[0].at, rec[1].at), (48_000 + 1023, 48_000 + 2047));
@@ -4296,7 +4934,7 @@ fn sysex_played_while_recording_is_in_the_take_at_its_position_and_is_not_played
     let xg_on = [0xF0, 0x43, 0x10, 0x4C, 0x00, 0x00, 0x7E, 0x00, 0xF7];
     feed.begin_pass();
     tx.send(Cmd::Recording(true, 0)).unwrap();
-    tx.send(Cmd::Play { from: 48_000, end: None, looped: None }).unwrap();
+    tx.send(Cmd::Play { id: 0, from: 48_000, end: None, looped: None }).unwrap();
     // Callbacks of 128 frames, each rendering at most one block: what the engine is handed,
     // block by block, are the notes and not the SysEx placeholder.
     let mut out = vec![0.0f32; 256];
@@ -4337,7 +4975,7 @@ fn a_long_sysex_is_in_the_take_where_it_began_not_where_it_ended() {
     feed.set_clock(1);
     feed.begin_pass();
     tx.send(Cmd::Recording(true, 0)).unwrap();
-    tx.send(Cmd::Play { from: 0, end: None, looped: None }).unwrap();
+    tx.send(Cmd::Play { id: 0, from: 0, end: None, looped: None }).unwrap();
     let mut out = vec![0.0f32; 2048];
     st.fill(&mut out, 2);
     // The dump begins as the playhead is at 1024 and takes four callbacks to arrive (over a
@@ -4362,7 +5000,7 @@ fn a_sysex_begun_before_the_loop_went_round_is_in_the_round_it_began_in() {
     feed.begin_pass();
     // The loop is four callbacks long. A pre-roll of one callback leads into it.
     tx.send(Cmd::Recording(true, 0)).unwrap();
-    tx.send(Cmd::Play { from: 0, end: None, looped: Some(Range::new(1024, 5120)) }).unwrap();
+    tx.send(Cmd::Play { id: 0, from: 0, end: None, looped: Some(Range::new(1024, 5120)) }).unwrap();
     let mut out = vec![0.0f32; 2048];
     st.fill(&mut out, 2);
     st.fill(&mut out, 2);
@@ -4385,7 +5023,7 @@ fn a_sysex_begun_before_the_loop_went_round_is_in_the_round_it_began_in() {
     feed.set_clock(1);
     feed.begin_pass();
     tx.send(Cmd::Recording(true, 0)).unwrap();
-    tx.send(Cmd::Play { from: 0, end: None, looped: Some(Range::new(2048, 6144)) }).unwrap();
+    tx.send(Cmd::Play { id: 0, from: 0, end: None, looped: Some(Range::new(2048, 6144)) }).unwrap();
     st.fill(&mut out, 2);
     feed.receive(0, &[0xF0, 0x7E, 0x7F]);
     feed.set_clock(1 + micros(2048));
@@ -4406,7 +5044,7 @@ fn a_sysex_across_the_loop_read_by_a_late_callback(late: i64) -> (Option<Samples
     feed.begin_pass();
     // The loop is four callbacks long. A pre-roll of one callback leads into it.
     tx.send(Cmd::Recording(true, 0)).unwrap();
-    tx.send(Cmd::Play { from: 0, end: None, looped: Some(Range::new(1024, 5120)) }).unwrap();
+    tx.send(Cmd::Play { id: 0, from: 0, end: None, looped: Some(Range::new(1024, 5120)) }).unwrap();
     let mut out = vec![0.0f32; 2048];
     (0..5).for_each(|_| st.fill(&mut out, 2));
     // The note goes down 424 frames before the callback that renders from 5120 (it goes round
@@ -4453,7 +5091,7 @@ fn a_sysex_begun_as_the_callback_at_1024_ran(from: Samples, callbacks: usize) ->
     let (mut st, tx, feed) = latent_keyboard_session(480);
     feed.begin_pass();
     tx.send(Cmd::Recording(true, 0)).unwrap();
-    tx.send(Cmd::Play { from, end: None, looped: Some(Range::new(1024, 5120)) }).unwrap();
+    tx.send(Cmd::Play { id: 0, from, end: None, looped: Some(Range::new(1024, 5120)) }).unwrap();
     let mut out = vec![0.0f32; 2048];
     for _ in 0..=(1024 - from) / 1024 {
         st.fill(&mut out, 2);
@@ -4489,7 +5127,7 @@ fn a_sysex_is_not_moved_to_a_note_played_after_it_began_on_another_port() {
     let (mut st, tx, feed) = latent_keyboard_session(480);
     feed.begin_pass();
     tx.send(Cmd::Recording(true, 0)).unwrap();
-    tx.send(Cmd::Play { from: 48_000, end: None, looped: None }).unwrap();
+    tx.send(Cmd::Play { id: 0, from: 48_000, end: None, looped: None }).unwrap();
     let mut out = vec![0.0f32; 2048];
     (0..3).for_each(|_| st.fill(&mut out, 2));
     // The dump begins, a note comes from another port, and the dump ends: all before the next
@@ -4507,6 +5145,248 @@ fn a_sysex_is_not_moved_to_a_note_played_after_it_began_on_another_port() {
     feed.take_recorded_sysex(&mut rec, &mut bytes);
     let at = |status: u8| rec.iter().find(|e| e.status == status).map(|e| e.at);
     assert_eq!((at(midi::RecordedMidi::SYSEX), at(0x90)), (Some(51_072 - 600 - 480), Some(51_072 - 300 - 480)), "{rec:?}");
+}
+
+#[test]
+fn midi_played_outside_a_record_pass_is_kept_for_retrospective_record() {
+    let (mut st, tx, feed, ..) = keyboard_session();
+    feed.set_clock(1);
+    let mut retro = Vec::new();
+    // Stopped: nothing is kept.
+    feed.set_clock(5_000);
+    feed.receive(0, &[0x90, 60, 100]);
+    heard(&mut st, 1);
+    feed.set_clock(6_000);
+    feed.receive(0, &[0x80, 60, 0]);
+    heard(&mut st, 1);
+    assert_eq!(feed.take_retro(&mut retro), 0);
+    assert!(retro.is_empty(), "nothing is captured while the transport stands still");
+    // Playing, not recording: kept where it was heard, as a take would place it.
+    tx.send(Cmd::Play { id: 0, from: 48_000, end: None, looped: None }).unwrap();
+    let mut out = vec![0.0f32; 2048];
+    st.fill(&mut out, 2);
+    feed.receive(0, &[0x90, 64, 90]);
+    st.fill(&mut out, 2);
+    feed.receive(0, &[0x80, 64, 0]);
+    st.fill(&mut out, 2);
+    feed.take_retro(&mut retro);
+    assert_eq!(
+        retro.iter().map(|e| (e.at, e.status)).collect::<Vec<_>>(),
+        [(0, midi::RetroMidi::PLAY), (48_000 + 1023, 0x90), (48_000 + 2047, 0x80)]
+    );
+    let mut rec = Vec::new();
+    feed.take_recorded(&mut rec);
+    assert!(rec.is_empty(), "nothing is recorded outside a pass");
+    // Recording: the take gets it, the retrospective queue does not.
+    retro.clear();
+    tx.send(Cmd::Recording(true, 0)).unwrap();
+    st.fill(&mut out, 2);
+    feed.receive(0, &[0x90, 67, 90]);
+    st.fill(&mut out, 2);
+    feed.take_recorded(&mut rec);
+    feed.take_retro(&mut retro);
+    assert_eq!((rec.len(), retro.len()), (1, 0));
+}
+
+#[test]
+fn the_stop_of_a_playback_is_marked_after_what_was_played_up_to_it() {
+    let (mut st, tx, feed, ..) = keyboard_session();
+    feed.set_clock(1);
+    let mut out = vec![0.0f32; 2048];
+    tx.send(Cmd::Play { id: 0, from: 48_000, end: None, looped: None }).unwrap();
+    st.fill(&mut out, 2);
+    feed.receive(0, &[0x90, 60, 100]);
+    st.fill(&mut out, 2);
+    // Released just before Stop: the callback that applies the Stop takes it in first.
+    feed.receive(0, &[0x80, 60, 0]);
+    tx.send(Cmd::Stop).unwrap();
+    let mut retro = Vec::new();
+    feed.take_retro(&mut retro);
+    assert_eq!(retro.iter().map(|e| e.status).collect::<Vec<_>>(), [midi::RetroMidi::PLAY, 0x90], "the release is still on the way");
+    st.fill(&mut out, 2);
+    retro.clear();
+    feed.take_retro(&mut retro);
+    assert_eq!(retro.iter().map(|e| e.status).collect::<Vec<_>>(), [0x80, midi::RetroMidi::STOP]);
+    // A Stop while stopped marks nothing; nor does a key played then.
+    tx.send(Cmd::Stop).unwrap();
+    feed.receive(0, &[0x90, 62, 100]);
+    st.fill(&mut out, 2);
+    retro.clear();
+    feed.take_retro(&mut retro);
+    assert!(retro.is_empty(), "{retro:?}");
+    // A playback that reaches its end stops there: marked too.
+    tx.send(Cmd::Play { id: 0, from: 0, end: Some(1000), looped: None }).unwrap();
+    st.fill(&mut out, 2);
+    st.fill(&mut out, 2);
+    retro.clear();
+    feed.take_retro(&mut retro);
+    assert_eq!(retro.iter().map(|e| e.status).collect::<Vec<_>>(), [midi::RetroMidi::PLAY, midi::RetroMidi::STOP]);
+}
+
+#[test]
+fn a_new_play_is_marked_after_what_was_played_before_it() {
+    let (mut st, tx, feed, ..) = keyboard_session();
+    feed.set_clock(1);
+    let mut out = vec![0.0f32; 2048];
+    tx.send(Cmd::Play { id: 1, from: 48_000, end: None, looped: None }).unwrap();
+    st.fill(&mut out, 2);
+    feed.receive(0, &[0x90, 60, 100]);
+    st.fill(&mut out, 2);
+    // Released, then Stop and Play again (a new document, say) before the next callback: the
+    // release was played in the first playback and is ahead of the second one's mark.
+    feed.receive(0, &[0x80, 60, 0]);
+    tx.send(Cmd::Stop).unwrap();
+    tx.send(Cmd::Play { id: 2, from: 0, end: None, looped: None }).unwrap();
+    st.fill(&mut out, 2);
+    feed.receive(0, &[0x90, 64, 100]);
+    st.fill(&mut out, 2);
+    let mut retro = Vec::new();
+    feed.take_retro(&mut retro);
+    let marks = |r: &[midi::RetroMidi]| r.iter().map(|e| (e.status, e.play())).collect::<Vec<_>>();
+    assert_eq!(
+        marks(&retro),
+        [(midi::RetroMidi::PLAY, Some(1)), (0x90, None), (0x80, None), (midi::RetroMidi::STOP, None), (midi::RetroMidi::PLAY, Some(2)), (0x90, None)]
+    );
+    // Playing on from elsewhere is a Play as well.
+    tx.send(Cmd::Play { id: 3, from: 96_000, end: None, looped: None }).unwrap();
+    st.fill(&mut out, 2);
+    retro.clear();
+    feed.take_retro(&mut retro);
+    assert_eq!(marks(&retro), [(midi::RetroMidi::PLAY, Some(3))]);
+}
+
+#[test]
+fn midi_arriving_as_a_playback_is_closed_goes_ahead_of_the_mark() {
+    let (mut st, tx, feed, ..) = keyboard_session();
+    feed.set_clock(1);
+    let mut out = vec![0.0f32; 2048];
+    tx.send(Cmd::Play { id: 1, from: 0, end: None, looped: None }).unwrap();
+    st.fill(&mut out, 2);
+    // A release that gets in after the callback read the queue and before it applies the Stop,
+    // the next Play, or reaches the end of the range.
+    let late = |st: &mut AudioState| {
+        let mut feed = Some(Arc::clone(&feed));
+        st.before_commands = Some(Box::new(move || {
+            if let Some(feed) = feed.take() {
+                feed.receive(0, &[0x80, 60, 0]);
+            }
+        }));
+    };
+    let statuses = || {
+        let mut retro = Vec::new();
+        assert_eq!(feed.take_retro(&mut retro), 0);
+        retro.iter().map(|e| e.status).collect::<Vec<_>>()
+    };
+    let (play, stop) = (midi::RetroMidi::PLAY, midi::RetroMidi::STOP);
+    statuses();
+    late(&mut st);
+    tx.send(Cmd::Play { id: 2, from: 96_000, end: None, looped: None }).unwrap();
+    st.fill(&mut out, 2);
+    assert_eq!(statuses(), [0x80, play]);
+    late(&mut st);
+    tx.send(Cmd::Stop).unwrap();
+    st.fill(&mut out, 2);
+    assert_eq!(statuses(), [0x80, stop]);
+    tx.send(Cmd::Play { id: 3, from: 0, end: Some(1500), looped: None }).unwrap();
+    st.fill(&mut out, 2);
+    late(&mut st);
+    statuses();
+    st.fill(&mut out, 2);
+    assert_eq!(statuses(), [0x80, stop]);
+}
+
+#[test]
+fn retrospective_midi_goes_back_every_round_the_player_has_not_heard() {
+    // The loop is one callback long, the player almost four callbacks behind the render.
+    let (mut st, tx, feed) = latent_keyboard_session(480);
+    tx.send(Cmd::Play { id: 1, from: 0, end: None, looped: Some(Range::new(0, 128)) }).unwrap();
+    let mut out = vec![0.0f32; 256];
+    let mut play_key = |st: &mut AudioState, status: u8, callbacks: usize| {
+        (0..callbacks).for_each(|_| st.fill(&mut out, 2));
+        feed.receive(0, &[status, 60, 100]);
+        st.fill(&mut out, 2);
+        let mut retro = Vec::new();
+        feed.take_retro(&mut retro);
+        retro.retain(|e| e.play().is_none());
+        retro.iter().map(|e| (e.status, e.at)).collect::<Vec<_>>()
+    };
+    // Both arrive before anything was heard: at the play start, with no round between them.
+    assert_eq!(play_key(&mut st, 0x90, 1), [(0x90, 0)]);
+    assert_eq!(play_key(&mut st, 0x80, 1), [(0x80, 0)]);
+    // Ten callbacks on, the player hears three rounds behind the one being rendered.
+    let heard = play_key(&mut st, 0x90, 6);
+    assert_eq!(heard.last(), Some(&(0x90, 128 - 480 + 3 * 128)), "{heard:?}");
+}
+
+#[test]
+fn retrospective_midi_heard_before_the_first_loop_round_stays_at_the_play_start() {
+    let (mut st, tx, feed, ..) = keyboard_session();
+    feed.set_clock(1);
+    let mut out = vec![0.0f32; 2048];
+    tx.send(Cmd::Play { id: 0, from: 48_000, end: None, looped: Some(Range::new(48_000, 96_000)) }).unwrap();
+    st.fill(&mut out, 2);
+    // Played 2047 frames before the playhead (49 024): before the loop start, with no round
+    // before this one. Nothing was heard before the play start.
+    feed.receive(0, &[0x90, 60, 100]);
+    feed.set_clock(1 + 42_646);
+    st.fill(&mut out, 2);
+    let mut retro = Vec::new();
+    feed.take_retro(&mut retro);
+    retro.retain(|e| e.play().is_none());
+    assert_eq!(retro.iter().map(|e| e.at).collect::<Vec<_>>(), [48_000]);
+    // After the loop went round, the same lateness is the end of the round before.
+    for _ in 0..45 {
+        st.fill(&mut out, 2);
+    }
+    feed.receive(0, &[0x80, 60, 0]);
+    feed.set_clock(1 + 2 * 42_646);
+    st.fill(&mut out, 2);
+    retro.clear();
+    feed.take_retro(&mut retro);
+    assert_eq!(retro.len(), 1);
+    assert!(retro[0].at > 90_000, "{:?}", retro);
+}
+
+#[test]
+fn retrospective_midi_heard_in_a_later_round_comes_after_a_mark_for_each_round_between() {
+    let (mut st, tx, feed, ..) = keyboard_session();
+    feed.set_clock(1);
+    let mut out = vec![0.0f32; 2048];
+    tx.send(Cmd::Play { id: 1, from: 48_000, end: None, looped: Some(Range::new(48_000, 96_000)) }).unwrap();
+    st.fill(&mut out, 2);
+    feed.receive(0, &[0x90, 60, 100]);
+    feed.set_clock(1 + 42_646);
+    st.fill(&mut out, 2);
+    for _ in 0..45 {
+        st.fill(&mut out, 2);
+    }
+    // Just after the loop went round, played 2047 frames before: heard in the round before,
+    // with key 60. No mark goes ahead of it.
+    feed.receive(0, &[0x90, 62, 100]);
+    feed.set_clock(1 + 2 * 42_646);
+    st.fill(&mut out, 2);
+    // Two rounds and more on (about 102 000 frames): key 60 is let go. Two marks say it was
+    // held over a whole round.
+    for _ in 0..100 {
+        st.fill(&mut out, 2);
+    }
+    feed.receive(0, &[0x80, 60, 0]);
+    st.fill(&mut out, 2);
+    feed.receive(0, &[0x80, 62, 0]);
+    st.fill(&mut out, 2);
+    let mut retro = Vec::new();
+    feed.take_retro(&mut retro);
+    let (play, wrap) = (midi::RetroMidi::PLAY, midi::RetroMidi::WRAP);
+    assert_eq!(retro.iter().map(|e| e.status).collect::<Vec<_>>(), [play, 0x90, 0x90, wrap, wrap, 0x80, 0x80], "{retro:?}");
+    assert!(retro.iter().filter(|e| e.is_wrap()).all(|e| e.at == 96_000), "at the loop end");
+    // A new Play counts the rounds anew.
+    tx.send(Cmd::Play { id: 2, from: 48_000, end: None, looped: Some(Range::new(48_000, 96_000)) }).unwrap();
+    st.fill(&mut out, 2);
+    feed.receive(0, &[0x90, 64, 100]);
+    st.fill(&mut out, 2);
+    retro.clear();
+    feed.take_retro(&mut retro);
+    assert_eq!(retro.iter().map(|e| e.status).collect::<Vec<_>>(), [play, 0x90]);
 }
 
 #[test]
@@ -4627,7 +5507,7 @@ fn keys_held_while_nothing_listens_or_the_port_closes_do_not_stay_on() {
 fn lost_midi_input_is_written_into_the_take() {
     let (mut st, tx, feed, ..) = keyboard_session();
     tx.send(Cmd::Recording(true, 0)).unwrap();
-    tx.send(Cmd::Play { from: 0, end: None, looped: None }).unwrap();
+    tx.send(Cmd::Play { id: 0, from: 0, end: None, looped: None }).unwrap();
     feed.receive(0, &[0x90, 60, 100]);
     heard(&mut st, 2);
     for _ in 0..midi::INCOMING {
@@ -4661,13 +5541,14 @@ fn live_midi_keeps_its_order_and_its_time_at_another_device_rate() {
         heard: Default::default(),
         audition: Default::default(),
         preview: Default::default(),
+        unplayable: Default::default(),
     });
     let (tx2, rx) = channel();
     drop(tx);
     let mut st = AudioState::new(rx, shared, Arc::new(s), 96_000.0, channel().0);
     tx2.send(Cmd::Midi(Arc::clone(&feed))).unwrap();
     tx2.send(Cmd::Recording(true, 0)).unwrap();
-    tx2.send(Cmd::Play { from: 10_000, end: None, looped: None }).unwrap();
+    tx2.send(Cmd::Play { id: 0, from: 10_000, end: None, looped: None }).unwrap();
     let mut out = vec![0.0f32; 2048];
     st.fill(&mut out, 2);
     for note in [60, 62, 64, 65] {
@@ -4689,7 +5570,7 @@ fn live_midi_keeps_its_order_and_its_time_at_another_device_rate() {
 fn the_last_device_going_away_during_a_record_pass_is_written_into_the_take() {
     let (mut st, tx, feed, ..) = keyboard_session();
     tx.send(Cmd::Recording(true, 0)).unwrap();
-    tx.send(Cmd::Play { from: 0, end: None, looped: None }).unwrap();
+    tx.send(Cmd::Play { id: 0, from: 0, end: None, looped: None }).unwrap();
     feed.receive(0, &[0xB0, 64, 127]);
     feed.receive(0, &[0x90, 60, 100]);
     assert!(heard(&mut st, 4));
@@ -4714,7 +5595,7 @@ fn a_note_played_just_before_stop_is_in_the_take_and_the_end_of_the_pass_is_ackn
     let (mut st, tx, feed, ..) = keyboard_session();
     feed.set_clock(1);
     tx.send(Cmd::Recording(true, 0)).unwrap();
-    tx.send(Cmd::Play { from: 0, end: None, looped: None }).unwrap();
+    tx.send(Cmd::Play { id: 0, from: 0, end: None, looped: None }).unwrap();
     let mut out = vec![0.0f32; 2048];
     st.fill(&mut out, 2);
     // The key goes down, and Stop arrives before the audio thread runs again: the note has not
@@ -4745,7 +5626,7 @@ fn the_recorded_position_does_not_move_with_the_size_of_later_callbacks() {
     let (mut st, tx, feed, ..) = keyboard_session();
     feed.set_clock(1);
     tx.send(Cmd::Recording(true, 0)).unwrap();
-    tx.send(Cmd::Play { from: 0, end: None, looped: None }).unwrap();
+    tx.send(Cmd::Play { id: 0, from: 0, end: None, looped: None }).unwrap();
     let (mut long, mut short) = (vec![0.0f32; 2048], vec![0.0f32; 256]);
     st.fill(&mut long, 2);
     // Arrives before a callback of 1024 frames, so it is due 1024 frames later; the callbacks
@@ -4770,7 +5651,7 @@ fn the_recorded_position_does_not_move_with_the_size_of_later_callbacks() {
 fn more_events_than_a_callback_can_play_are_still_all_recorded() {
     let (mut st, tx, feed, ..) = keyboard_session();
     tx.send(Cmd::Recording(true, 0)).unwrap();
-    tx.send(Cmd::Play { from: 0, end: None, looped: None }).unwrap();
+    tx.send(Cmd::Play { id: 0, from: 0, end: None, looped: None }).unwrap();
     let mut out = vec![0.0f32; 2048];
     st.fill(&mut out, 2);
     feed.receive(0, &[0x90, 60, 100]);
@@ -4790,7 +5671,7 @@ fn more_events_than_a_callback_can_play_are_still_all_recorded() {
 fn what_a_port_sends_after_it_lost_input_is_kept_and_follows_the_loss_in_the_take() {
     let (mut st, tx, feed, ..) = keyboard_session();
     tx.send(Cmd::Recording(true, 0)).unwrap();
-    tx.send(Cmd::Play { from: 0, end: None, looped: None }).unwrap();
+    tx.send(Cmd::Play { id: 0, from: 0, end: None, looped: None }).unwrap();
     heard(&mut st, 1);
     // A key goes down, the port loses its input (the device is replugged: the key's release
     // will not come), and the device then plays another key. All before the next callback.
@@ -4828,12 +5709,13 @@ fn the_age_of_a_midi_event_is_counted_at_the_transport_speed() {
         heard: Default::default(),
         audition: Default::default(),
         preview: Default::default(),
+        unplayable: Default::default(),
     });
     let (tx, rx) = channel();
     let mut st = AudioState::new(rx, shared, Arc::new(s), 48_000.0, channel().0);
     tx.send(Cmd::Midi(Arc::clone(&feed))).unwrap();
     tx.send(Cmd::Recording(true, 0)).unwrap();
-    tx.send(Cmd::Play { from: 48_000, end: None, looped: None }).unwrap();
+    tx.send(Cmd::Play { id: 0, from: 48_000, end: None, looped: None }).unwrap();
     let mut out = vec![0.0f32; 2048];
     st.fill(&mut out, 2);
     // The event waits 20 ms for its callback: 480 session frames at half speed, not 960.
@@ -4858,7 +5740,7 @@ fn loop_recording_says_in_the_take_where_the_loop_went_round() {
     feed.set_clock(1);
     // The loop is four callbacks long.
     tx.send(Cmd::Recording(true, 0)).unwrap();
-    tx.send(Cmd::Play { from: 0, end: None, looped: Some(Range::new(0, 4096)) }).unwrap();
+    tx.send(Cmd::Play { id: 0, from: 0, end: None, looped: Some(Range::new(0, 4096)) }).unwrap();
     let mut out = vec![0.0f32; 2048];
     st.fill(&mut out, 2);
     // A key goes down at about 1024 in the first round and up at about 2048 in the second: later
@@ -4913,7 +5795,7 @@ fn the_late_answer_to_an_earlier_pass_does_not_end_the_wait_for_a_later_one() {
 fn one_ports_loss_does_not_take_along_what_another_port_sent_before_it() {
     let (mut st, tx, feed, ..) = keyboard_session();
     tx.send(Cmd::Recording(true, 0)).unwrap();
-    tx.send(Cmd::Play { from: 0, end: None, looped: None }).unwrap();
+    tx.send(Cmd::Play { id: 0, from: 0, end: None, looped: None }).unwrap();
     heard(&mut st, 1);
     let pause = || std::thread::sleep(std::time::Duration::from_millis(2));
     // Port 0 loses its input and then plays a new key. After that port 1 loses its input, with
@@ -4948,7 +5830,7 @@ fn a_loss_met_in_the_queue_is_not_taken_for_a_second_loss_by_the_next_callback()
     for late in [false, true] {
         let (mut st, tx, feed, ..) = keyboard_session();
         tx.send(Cmd::Recording(true, 0)).unwrap();
-        tx.send(Cmd::Play { from: 0, end: None, looped: None }).unwrap();
+        tx.send(Cmd::Play { id: 0, from: 0, end: None, looped: None }).unwrap();
         heard(&mut st, 1);
         // Port 1 fills the queue, and a release of port 0 does not fit.
         for _ in 0..midi::INCOMING {
@@ -4976,7 +5858,7 @@ fn a_loss_met_in_the_queue_is_not_taken_for_a_second_loss_by_the_next_callback()
 fn a_loop_pass_stopped_at_the_end_of_the_loop_does_not_start_another_round() {
     let (mut st, tx, feed, ..) = keyboard_session();
     tx.send(Cmd::Recording(true, 0)).unwrap();
-    tx.send(Cmd::Play { from: 0, end: None, looped: Some(Range::new(0, 4096)) }).unwrap();
+    tx.send(Cmd::Play { id: 0, from: 0, end: None, looped: Some(Range::new(0, 4096)) }).unwrap();
     let mut out = vec![0.0f32; 2048];
     st.fill(&mut out, 2);
     feed.receive(0, &[0x90, 60, 100]);
@@ -5011,7 +5893,7 @@ fn a_loop_pass_on_a_device_at_another_rate_goes_round_when_the_player_does() {
     st.device_rate = 96_000.0;
     feed.set_clock(1);
     tx.send(Cmd::Recording(true, 0)).unwrap();
-    tx.send(Cmd::Play { from: 0, end: None, looped: Some(Range::new(0, 1024)) }).unwrap();
+    tx.send(Cmd::Play { id: 0, from: 0, end: None, looped: Some(Range::new(0, 1024)) }).unwrap();
     let mut out = vec![0.0f32; 2048];
     let mut positions = Vec::new();
     for note in [60, 62, 64] {
@@ -5033,7 +5915,7 @@ fn a_loop_pass_on_a_device_at_another_rate_goes_round_when_the_player_does() {
 fn the_playhead_is_in_the_next_round_of_the_loop_once_a_frame_of_it_was_played() {
     let (mut st, tx, ..) = keyboard_session();
     st.device_rate = 96_000.0;
-    tx.send(Cmd::Play { from: 0, end: None, looped: Some(Range::new(0, 1024)) }).unwrap();
+    tx.send(Cmd::Play { id: 0, from: 0, end: None, looped: Some(Range::new(0, 1024)) }).unwrap();
     // The session frames 0 to 1023.5, and frame 0 again.
     st.fill(&mut vec![0.0f32; 2 * 2049], 2);
     assert_eq!(st.shared.position.load(Ordering::Relaxed), 1);
@@ -5046,7 +5928,7 @@ fn a_pass_stays_owed_through_a_stalled_callback_whatever_the_devices_do() {
     assert!(!feed.pass_owed());
     // Pass A records a key; then its only device is unplugged, and Stop follows.
     tx.send(Cmd::Recording(true, 0)).unwrap();
-    tx.send(Cmd::Play { from: 0, end: None, looped: None }).unwrap();
+    tx.send(Cmd::Play { id: 0, from: 0, end: None, looped: None }).unwrap();
     st.fill(&mut out, 2);
     feed.receive(0, &[0x90, 60, 100]);
     st.fill(&mut out, 2);
@@ -5070,7 +5952,7 @@ fn a_pass_stays_owed_through_a_stalled_callback_whatever_the_devices_do() {
     // What reached the take belongs to pass A (the UI clears it when B starts).
     assert!(rec.iter().all(|e| e.at <= 2048), "{rec:?}");
     tx.send(Cmd::Recording(true, 0)).unwrap();
-    tx.send(Cmd::Play { from: 96_000, end: None, looped: None }).unwrap();
+    tx.send(Cmd::Play { id: 0, from: 96_000, end: None, looped: None }).unwrap();
     st.fill(&mut out, 2);
     feed.receive(0, &[0x90, 74, 100]);
     st.fill(&mut out, 2);
@@ -5091,7 +5973,7 @@ fn a_loop_pass_says_where_it_stopped_with_its_answer_not_where_the_engine_is_lat
     let (mut st, tx, feed, ..) = keyboard_session();
     feed.set_clock(1);
     tx.send(Cmd::Recording(true, 0)).unwrap();
-    tx.send(Cmd::Play { from: 0, end: None, looped: Some(Range::new(0, 4096)) }).unwrap();
+    tx.send(Cmd::Play { id: 0, from: 0, end: None, looped: Some(Range::new(0, 4096)) }).unwrap();
     let mut out = vec![0.0f32; 2048];
     // Three callbacks: the playhead is at 3072, one callback before the loop end. A key is held.
     st.fill(&mut out, 2);
@@ -5118,7 +6000,7 @@ fn a_loop_pass_says_where_it_stopped_with_its_answer_not_where_the_engine_is_lat
 fn what_is_played_after_stop_is_not_in_the_take_however_late_the_audio_thread_hears_of_it() {
     let (mut st, tx, feed, ..) = keyboard_session();
     tx.send(Cmd::Recording(true, 0)).unwrap();
-    tx.send(Cmd::Play { from: 0, end: None, looped: None }).unwrap();
+    tx.send(Cmd::Play { id: 0, from: 0, end: None, looped: None }).unwrap();
     let mut out = vec![0.0f32; 2048];
     st.fill(&mut out, 2);
     // A controller before Stop and a key after it, both before the audio thread runs again
@@ -5143,7 +6025,7 @@ fn a_note_that_arrives_between_the_queue_being_read_and_the_stop_is_in_the_take(
     let (mut st, tx, feed, ..) = keyboard_session();
     feed.set_clock(1);
     tx.send(Cmd::Recording(true, 0)).unwrap();
-    tx.send(Cmd::Play { from: 0, end: None, looped: None }).unwrap();
+    tx.send(Cmd::Play { id: 0, from: 0, end: None, looped: None }).unwrap();
     let mut out = vec![0.0f32; 2048];
     st.fill(&mut out, 2);
     // The callback has read the MIDI queue (empty). Before it reads its commands a key goes
@@ -5172,7 +6054,7 @@ fn a_note_that_arrives_between_the_queue_being_read_and_the_stop_is_in_the_take(
 fn a_port_closed_after_its_overflow_keeps_a_mark_for_each_loss() {
     let (mut st, tx, feed, ..) = keyboard_session();
     tx.send(Cmd::Recording(true, 0)).unwrap();
-    tx.send(Cmd::Play { from: 0, end: None, looped: None }).unwrap();
+    tx.send(Cmd::Play { id: 0, from: 0, end: None, looped: None }).unwrap();
     heard(&mut st, 1);
     // Port 1 fills the queue, and a release of port 0 does not fit.
     feed.set_clock(1_000);
@@ -5201,7 +6083,7 @@ fn a_port_closed_after_its_overflow_keeps_a_mark_for_each_loss() {
 fn a_loss_told_by_the_ports_flag_is_not_written_again_when_its_mark_arrives() {
     let (mut st, tx, feed, ..) = keyboard_session();
     tx.send(Cmd::Recording(true, 0)).unwrap();
-    tx.send(Cmd::Play { from: 0, end: None, looped: None }).unwrap();
+    tx.send(Cmd::Play { id: 0, from: 0, end: None, looped: None }).unwrap();
     heard(&mut st, 1);
     // Port 1 fills the queue, and a release of port 0 does not fit. Nothing more arrives before
     // the callback: it learns of the loss from the port's flag.
@@ -5267,7 +6149,7 @@ fn a_short_loop_that_goes_round_several_times_in_a_callback_marks_one_round_betw
     let (mut st, tx, feed, ..) = keyboard_session();
     // The loop is 128 frames, a callback 512: four rounds to a callback.
     tx.send(Cmd::Recording(true, 0)).unwrap();
-    tx.send(Cmd::Play { from: 0, end: None, looped: Some(Range::new(0, 128)) }).unwrap();
+    tx.send(Cmd::Play { id: 0, from: 0, end: None, looped: Some(Range::new(0, 128)) }).unwrap();
     let mut out = vec![0.0f32; 1024];
     feed.set_clock(0);
     st.fill(&mut out, 2);
@@ -5294,7 +6176,7 @@ fn a_note_played_before_the_transport_stop_is_in_the_take_when_the_end_of_the_pa
     let (mut st, tx, feed, ..) = keyboard_session();
     feed.set_clock(1);
     tx.send(Cmd::Recording(true, 0)).unwrap();
-    tx.send(Cmd::Play { from: 0, end: None, looped: None }).unwrap();
+    tx.send(Cmd::Play { id: 0, from: 0, end: None, looped: None }).unwrap();
     let mut out = vec![0.0f32; 2048];
     st.fill(&mut out, 2);
     // The callback has read the MIDI queue. A key goes down, and the transport is stopped: that
@@ -5322,7 +6204,7 @@ fn a_note_played_before_the_transport_stop_is_in_the_take_when_the_end_of_the_pa
 fn what_is_played_after_record_is_in_the_take_before_the_audio_thread_hears_of_the_pass() {
     let (mut st, tx, feed, ..) = keyboard_session();
     // Playing, not recording.
-    tx.send(Cmd::Play { from: 0, end: None, looped: None }).unwrap();
+    tx.send(Cmd::Play { id: 0, from: 0, end: None, looped: None }).unwrap();
     let mut out = vec![0.0f32; 2048];
     st.fill(&mut out, 2);
     // A key before Record and one after it, both before the audio thread runs again.
@@ -5354,7 +6236,7 @@ fn what_is_played_after_record_is_in_the_take_before_the_audio_thread_hears_of_t
 fn take_of_a_slow_start(apart: usize) -> Vec<(u8, u8, Samples)> {
     let (mut st, tx, feed, ..) = keyboard_session();
     // The playhead was left somewhere else by an earlier playback.
-    tx.send(Cmd::Play { from: 96_000, end: None, looped: None }).unwrap();
+    tx.send(Cmd::Play { id: 0, from: 96_000, end: None, looped: None }).unwrap();
     let mut out = vec![0.0f32; 2048];
     st.fill(&mut out, 2);
     tx.send(Cmd::Stop).unwrap();
@@ -5375,7 +6257,7 @@ fn take_of_a_slow_start(apart: usize) -> Vec<(u8, u8, Samples)> {
         st.fill(&mut out, 2);
         feed.receive(0, &[0x90, 64, 100]);
     }
-    tx.send(Cmd::Play { from: 48_000, end: None, looped: None }).unwrap();
+    tx.send(Cmd::Play { id: 0, from: 48_000, end: None, looped: None }).unwrap();
     st.fill(&mut out, 2);
     feed.set_clock(24_000);
     feed.receive(0, &[0x80, 62, 0]);
@@ -5407,6 +6289,26 @@ fn what_is_played_after_record_and_before_the_transport_starts_is_at_the_start_o
     }
 }
 
+/// The audio thread still plays a selection to its end when Stop is pressed and a pass is begun further on.
+#[test]
+fn what_is_played_before_the_transport_starts_is_kept_while_an_earlier_playback_with_an_end_still_runs() {
+    let (mut st, tx, feed, ..) = keyboard_session();
+    let mut out = vec![0.0f32; 2048];
+    tx.send(Cmd::Play { id: 0, from: 0, end: Some(24_000), looped: None }).unwrap();
+    st.fill(&mut out, 2);
+    tx.send(Cmd::Stop).unwrap();
+    feed.begin_pass_from(48_000);
+    feed.receive(0, &[0x90, 60, 100]);
+    // It takes in what was played before it reads the Stop.
+    st.fill(&mut out, 2);
+    tx.send(Cmd::Recording(true, 0)).unwrap();
+    tx.send(Cmd::Play { id: 0, from: 48_000, end: None, looped: None }).unwrap();
+    st.fill(&mut out, 2);
+    let mut rec = Vec::new();
+    feed.take_recorded(&mut rec);
+    assert_eq!(rec.iter().map(|e| (e.data1, e.at)).collect::<Vec<_>>(), [(60, 48_000)]);
+}
+
 /// Play and Stop read by one callback and the end of the pass by the next: it never ran either.
 #[test]
 fn a_pass_whose_end_is_read_a_callback_after_its_stop_never_ran() {
@@ -5415,7 +6317,7 @@ fn a_pass_whose_end_is_read_a_callback_after_its_stop_never_ran() {
     st.fill(&mut out, 2);
     feed.begin_pass_from(48_000);
     tx.send(Cmd::Recording(true, 0)).unwrap();
-    tx.send(Cmd::Play { from: 48_000, end: None, looped: None }).unwrap();
+    tx.send(Cmd::Play { id: 0, from: 48_000, end: None, looped: None }).unwrap();
     tx.send(Cmd::Stop).unwrap();
     st.fill(&mut out, 2);
     let pass = feed.end_pass();
@@ -5427,7 +6329,7 @@ fn a_pass_whose_end_is_read_a_callback_after_its_stop_never_ran() {
 #[test]
 fn a_pass_stopped_before_the_audio_thread_heard_of_it_ends_at_its_start() {
     let (mut st, tx, feed, ..) = keyboard_session();
-    tx.send(Cmd::Play { from: 96_000, end: None, looped: None }).unwrap();
+    tx.send(Cmd::Play { id: 0, from: 96_000, end: None, looped: None }).unwrap();
     let mut out = vec![0.0f32; 2048];
     st.fill(&mut out, 2);
     tx.send(Cmd::Stop).unwrap();
@@ -5435,7 +6337,7 @@ fn a_pass_stopped_before_the_audio_thread_heard_of_it_ends_at_its_start() {
     feed.set_clock(1_000);
     feed.begin_pass_from(48_000);
     tx.send(Cmd::Recording(true, 0)).unwrap();
-    tx.send(Cmd::Play { from: 48_000, end: None, looped: None }).unwrap();
+    tx.send(Cmd::Play { id: 0, from: 48_000, end: None, looped: None }).unwrap();
     // The key arrives after the callback has looked at the queue, with the commands waiting.
     let keys = Arc::clone(&feed);
     let mut once = Some(());
@@ -5462,7 +6364,7 @@ fn a_pass_stopped_within_the_first_output_latency_has_left_its_start() {
     let (mut st, tx, feed) = latent_keyboard_session(9_600);
     feed.begin_pass_from(48_000);
     tx.send(Cmd::Recording(true, 0)).unwrap();
-    tx.send(Cmd::Play { from: 48_000, end: None, looped: None }).unwrap();
+    tx.send(Cmd::Play { id: 0, from: 48_000, end: None, looped: None }).unwrap();
     let mut out = vec![0.0f32; 2048];
     st.fill(&mut out, 2);
     let pass = feed.end_pass();
@@ -5485,7 +6387,7 @@ fn a_loss_in_a_pass_begun_from_stop_while_the_queue_is_being_read_is_in_the_take
         if once.take().is_some() {
             ui.begin_pass_from(48_000);
             let _ = tx.send(Cmd::Recording(true, 0));
-            let _ = tx.send(Cmd::Play { from: 48_000, end: None, looped: None });
+            let _ = tx.send(Cmd::Play { id: 0, from: 48_000, end: None, looped: None });
             ui.receive(0, &[0x90, 60, 100]);
             ui.port_lost(0);
         }
@@ -5517,7 +6419,7 @@ fn a_pass_the_old_audio_engine_never_heard_of_records_nothing_in_the_next_one() 
 fn an_overflow_before_stop_is_in_the_take_when_the_port_closes_after_it() {
     let (mut st, tx, feed, ..) = keyboard_session();
     tx.send(Cmd::Recording(true, 0)).unwrap();
-    tx.send(Cmd::Play { from: 0, end: None, looped: None }).unwrap();
+    tx.send(Cmd::Play { id: 0, from: 0, end: None, looped: None }).unwrap();
     feed.set_clock(500);
     feed.receive(0, &[0x90, 60, 100]);
     heard(&mut st, 2);
@@ -5549,7 +6451,7 @@ fn a_session_at_another_sample_rate_is_rendered_at_that_rate_from_the_callback_t
     // The device runs at 48 kHz. A 96 kHz session takes two session frames to a device frame.
     let s = soundcraft_model::Session::new("t", soundcraft_time::SampleRate::new(96_000).unwrap());
     tx.send(Cmd::Session(Arc::new(s), Vec::new(), None)).unwrap();
-    tx.send(Cmd::Play { from: 0, end: None, looped: None }).unwrap();
+    tx.send(Cmd::Play { id: 0, from: 0, end: None, looped: None }).unwrap();
     st.fill(&mut out, 2);
     assert_eq!(st.shared.position.load(Ordering::Relaxed), 2048, "1024 device frames");
 }
@@ -5559,7 +6461,7 @@ fn a_speed_change_during_a_callback_does_not_split_what_it_renders_at_from_what_
     let (mut st, tx, feed, ..) = keyboard_session();
     feed.set_clock(0);
     tx.send(Cmd::Recording(true, 0)).unwrap();
-    tx.send(Cmd::Play { from: 0, end: None, looped: None }).unwrap();
+    tx.send(Cmd::Play { id: 0, from: 0, end: None, looped: None }).unwrap();
     let mut out = vec![0.0f32; 2048];
     st.fill(&mut out, 2);
     assert_eq!(st.shared.position.load(Ordering::Relaxed), 1024);
@@ -5584,7 +6486,7 @@ fn a_speed_change_during_a_callback_does_not_split_what_it_renders_at_from_what_
 #[test]
 fn what_was_played_before_record_stays_out_of_the_take_when_it_is_taken_in_after_the_start_command() {
     let (mut st, tx, feed, ..) = keyboard_session();
-    tx.send(Cmd::Play { from: 0, end: None, looped: None }).unwrap();
+    tx.send(Cmd::Play { id: 0, from: 0, end: None, looped: None }).unwrap();
     let mut out = vec![0.0f32; 2048];
     st.fill(&mut out, 2);
     // The callback has read the MIDI queue. A key goes down, then Record: the callback reads
@@ -5613,7 +6515,7 @@ fn what_was_played_before_record_stays_out_of_the_take_when_it_is_taken_in_after
 fn the_stop_cutoff_holds_before_the_stop_command_arrives() {
     let (mut st, tx, feed, ..) = keyboard_session();
     tx.send(Cmd::Recording(true, 0)).unwrap();
-    tx.send(Cmd::Play { from: 0, end: None, looped: None }).unwrap();
+    tx.send(Cmd::Play { id: 0, from: 0, end: None, looped: None }).unwrap();
     let mut out = vec![0.0f32; 2048];
     st.fill(&mut out, 2);
     // The pass is ended; the command that says so has not reached the audio thread when it
@@ -5643,7 +6545,7 @@ fn the_stop_cutoff_holds_before_the_stop_command_arrives() {
 fn a_close_met_through_the_mark_of_an_earlier_overflow_is_not_a_second_loss_when_its_flag_comes() {
     let (mut st, tx, feed, ..) = keyboard_session();
     tx.send(Cmd::Recording(true, 0)).unwrap();
-    tx.send(Cmd::Play { from: 0, end: None, looped: None }).unwrap();
+    tx.send(Cmd::Play { id: 0, from: 0, end: None, looped: None }).unwrap();
     heard(&mut st, 1);
     // Port 0 overflows, plays on (the mark of the overflow goes into the queue), and is closed.
     feed.set_clock(1_000);
@@ -5674,7 +6576,7 @@ fn a_close_met_through_the_mark_of_an_earlier_overflow_is_not_a_second_loss_when
 fn two_overflows_of_one_port_in_one_callback_each_keep_their_mark() {
     let (mut st, tx, feed, ..) = keyboard_session();
     tx.send(Cmd::Recording(true, 0)).unwrap();
-    tx.send(Cmd::Play { from: 0, end: None, looped: None }).unwrap();
+    tx.send(Cmd::Play { id: 0, from: 0, end: None, looped: None }).unwrap();
     heard(&mut st, 1);
     let drain = |left: usize| {
         let take = midi::INCOMING - left;
@@ -5720,7 +6622,7 @@ fn what_is_played_as_playback_runs_to_its_end_is_in_the_take_and_what_follows_is
     feed.set_clock(1_000);
     // Playback ends by itself at 1536, in the second callback.
     tx.send(Cmd::Recording(true, 0)).unwrap();
-    tx.send(Cmd::Play { from: 0, end: Some(1536), looped: None }).unwrap();
+    tx.send(Cmd::Play { id: 0, from: 0, end: Some(1536), looped: None }).unwrap();
     let mut out = vec![0.0f32; 2048];
     st.fill(&mut out, 2);
     // A key goes down after the second callback has read the MIDI queue, before playback
@@ -5753,7 +6655,7 @@ fn what_is_played_as_playback_runs_to_its_end_is_in_the_take_and_what_follows_is
 #[test]
 fn a_pass_begun_while_the_queue_is_being_read_records_from_when_it_began() {
     let (mut st, tx, feed, ..) = keyboard_session();
-    tx.send(Cmd::Play { from: 0, end: None, looped: None }).unwrap();
+    tx.send(Cmd::Play { id: 0, from: 0, end: None, looped: None }).unwrap();
     let mut out = vec![0.0f32; 2048];
     st.fill(&mut out, 2);
     // The callback has seen that no pass is begun. Before it takes the queue in, a key goes
@@ -5781,7 +6683,7 @@ fn a_pass_begun_while_the_queue_is_being_read_records_from_when_it_began() {
 fn an_overflow_before_stop_whose_mark_never_came_is_in_the_take_though_an_older_mark_shows_a_later_close() {
     let (mut st, tx, feed, ..) = keyboard_session();
     tx.send(Cmd::Recording(true, 0)).unwrap();
-    tx.send(Cmd::Play { from: 0, end: None, looped: None }).unwrap();
+    tx.send(Cmd::Play { id: 0, from: 0, end: None, looped: None }).unwrap();
     heard(&mut st, 1);
     // Port 0 overflows, and plays a key while the audio thread is part of the way through the
     // queue: the mark of that overflow is in the queue, ahead of the key.
@@ -5817,7 +6719,7 @@ fn an_overflow_before_stop_whose_mark_never_came_is_in_the_take_though_an_older_
 #[test]
 fn a_loss_in_a_pass_begun_while_the_queue_is_being_read_is_written_into_the_take() {
     let (mut st, tx, feed, ..) = keyboard_session();
-    tx.send(Cmd::Play { from: 0, end: None, looped: None }).unwrap();
+    tx.send(Cmd::Play { id: 0, from: 0, end: None, looped: None }).unwrap();
     let mut out = vec![0.0f32; 2048];
     st.fill(&mut out, 2);
     // The callback has seen that no pass is begun. Before it takes the queue in: a port is
@@ -5851,7 +6753,7 @@ fn a_loss_in_a_pass_begun_while_the_queue_is_being_read_is_written_into_the_take
 #[test]
 fn a_pass_started_and_ended_by_the_commands_of_one_callback_keeps_what_was_played_in_it() {
     let (mut st, tx, feed, ..) = keyboard_session();
-    tx.send(Cmd::Play { from: 0, end: None, looped: None }).unwrap();
+    tx.send(Cmd::Play { id: 0, from: 0, end: None, looped: None }).unwrap();
     let mut out = vec![0.0f32; 2048];
     st.fill(&mut out, 2);
     // Record while playing. After the callback has read the MIDI queue, a key goes down and
@@ -5953,7 +6855,7 @@ fn a_loop_plays_its_first_note_to_a_midi_output_once_a_round_at_another_device_r
     let mut state = AudioState::new(rx, test_shared(), Arc::new(s.clone()), device, channel().0);
     let view = View::default();
     tx.send(Cmd::Clock(Some(Publisher::new(view.clone(), Arc::default())))).unwrap();
-    tx.send(Cmd::Play { from: 0, end: None, looped: Some(Range::new(0, round)) }).unwrap();
+    tx.send(Cmd::Play { id: 0, from: 0, end: None, looped: Some(Range::new(0, round)) }).unwrap();
     let start = Instant::now();
     let (frames, callbacks) = (256, 700);
     for k in 0..callbacks {
@@ -6010,7 +6912,7 @@ fn the_callback_keeps_its_buffers_where_they_are() {
         s.track_mut(t).unwrap().mixer.volume_db = -f32::from(n);
         tx.send(Cmd::Session(Arc::new(s.clone()), Vec::new(), None)).unwrap();
         tx.send(Cmd::Recording(true, 0)).unwrap();
-        tx.send(Cmd::Play { from: 0, end: None, looped: Some(Range::new(0, 3000)) }).unwrap();
+        tx.send(Cmd::Play { id: 0, from: 0, end: None, looped: Some(Range::new(0, 3000)) }).unwrap();
         for len in [1024, 4096, 128, 666] {
             for key in 0..40 {
                 feed.receive(0, &[0x90, 40 + key, 100]);
@@ -6092,7 +6994,7 @@ fn on_wasapi_recorded_midi_stays_where_it_was_rendered() {
     let (mut st, tx, feed, ..) = keyboard_session();
     feed.set_clock(1_000);
     tx.send(Cmd::Recording(true, 0)).unwrap();
-    tx.send(Cmd::Play { from: 48_000, end: None, looped: None }).unwrap();
+    tx.send(Cmd::Play { id: 0, from: 48_000, end: None, looped: None }).unwrap();
     let mut out = vec![0.0f32; 2048];
     let mut reports = wasapi_like_reports();
     st.shared.output_latency.observe(latency::report_of(Some("WASAPI"), reports.next().flatten()), 480, 48_000);
@@ -6120,7 +7022,7 @@ fn recorded_midi_is_placed_where_it_was_heard_one_output_latency_before_the_rend
     // 480 frames (10 ms) from a callback to when its first frame is heard.
     let (mut st, tx, feed) = latent_keyboard_session(480);
     tx.send(Cmd::Recording(true, 0)).unwrap();
-    tx.send(Cmd::Play { from: 48_000, end: None, looped: None }).unwrap();
+    tx.send(Cmd::Play { id: 0, from: 48_000, end: None, looped: None }).unwrap();
     let mut out = vec![0.0f32; 2048];
     st.fill(&mut out, 2);
     // A key goes down 2 ms (96 frames) before the next callback, and up 2 ms before the one
@@ -6139,7 +7041,7 @@ fn recorded_midi_is_placed_where_it_was_heard_one_output_latency_before_the_rend
     let (mut st, tx, feed, ..) = keyboard_session();
     feed.set_clock(1_000);
     tx.send(Cmd::Recording(true, 0)).unwrap();
-    tx.send(Cmd::Play { from: 48_000, end: None, looped: None }).unwrap();
+    tx.send(Cmd::Play { id: 0, from: 48_000, end: None, looped: None }).unwrap();
     st.fill(&mut out, 2);
     feed.receive(0, &[0x90, 60, 100]);
     feed.set_clock(3_000);
@@ -6158,7 +7060,7 @@ fn recorded_midi_is_still_placed_by_the_last_report_after_a_stream_error() {
     assert_eq!(st.shared.output_latency.get(), None, "the figure is hidden");
     assert_eq!(st.shared.output_latency.recent(), None, "the figure is hidden");
     tx.send(Cmd::Recording(true, 0)).unwrap();
-    tx.send(Cmd::Play { from: 48_000, end: None, looped: None }).unwrap();
+    tx.send(Cmd::Play { id: 0, from: 48_000, end: None, looped: None }).unwrap();
     let mut out = vec![0.0f32; 2048];
     st.fill(&mut out, 2);
     feed.receive(0, &[0x90, 60, 100]);
@@ -6175,7 +7077,7 @@ fn the_output_latency_is_counted_at_the_transport_speed() {
     // Half speed: the 10 ms the player is behind cover 240 session frames.
     st.shared.speed.store(500, Ordering::Relaxed);
     tx.send(Cmd::Recording(true, 0)).unwrap();
-    tx.send(Cmd::Play { from: 48_000, end: None, looped: None }).unwrap();
+    tx.send(Cmd::Play { id: 0, from: 48_000, end: None, looped: None }).unwrap();
     let mut out = vec![0.0f32; 2048];
     st.fill(&mut out, 2);
     feed.receive(0, &[0x90, 60, 100]);
@@ -6192,7 +7094,7 @@ fn midi_played_before_the_first_beat_of_a_pass_from_stop_is_heard_at_its_start()
     // 50 ms after Play, so a key played then is at the start of the pass, not before it.
     let (mut st, tx, feed) = latent_keyboard_session(2_400);
     tx.send(Cmd::Recording(true, 0)).unwrap();
-    tx.send(Cmd::Play { from: 48_000, end: None, looped: None }).unwrap();
+    tx.send(Cmd::Play { id: 0, from: 48_000, end: None, looped: None }).unwrap();
     let mut out = vec![0.0f32; 2048];
     st.fill(&mut out, 2);
     feed.receive(0, &[0x90, 60, 100]);
@@ -6212,7 +7114,7 @@ fn without_an_output_latency_what_a_callback_reads_goes_before_its_playhead() {
     let (mut st, tx, feed, ..) = keyboard_session();
     feed.set_clock(1_000);
     tx.send(Cmd::Recording(true, 0)).unwrap();
-    tx.send(Cmd::Play { from: 0, end: None, looped: None }).unwrap();
+    tx.send(Cmd::Play { id: 0, from: 0, end: None, looped: None }).unwrap();
     let mut out = vec![0.0f32; 2048];
     st.fill(&mut out, 2);
     // A key less than a frame before the callback that renders from 1024, then Stop: the player
@@ -6233,7 +7135,7 @@ fn without_an_output_latency_what_a_callback_reads_goes_before_its_playhead() {
 fn a_pass_ended_on_the_fly_ends_where_it_was_heard() {
     let (mut st, tx, feed) = latent_keyboard_session(480);
     tx.send(Cmd::Recording(true, 0)).unwrap();
-    tx.send(Cmd::Play { from: 0, end: None, looped: None }).unwrap();
+    tx.send(Cmd::Play { id: 0, from: 0, end: None, looped: None }).unwrap();
     let mut out = vec![0.0f32; 2048];
     for _ in 0..3 {
         st.fill(&mut out, 2);
@@ -6256,7 +7158,7 @@ fn a_pass_that_played_to_its_end_says_the_transport_got_there() {
     // Playback stops by itself at 2048; the player still hears an output latency short of it.
     let (mut st, tx, feed) = latent_keyboard_session(480);
     tx.send(Cmd::Recording(true, 0)).unwrap();
-    tx.send(Cmd::Play { from: 0, end: Some(2048), looped: None }).unwrap();
+    tx.send(Cmd::Play { id: 0, from: 0, end: Some(2048), looped: None }).unwrap();
     let mut out = vec![0.0f32; 2048];
     for _ in 0..3 {
         st.fill(&mut out, 2);
@@ -6275,7 +7177,7 @@ fn loop_recording_puts_what_was_heard_before_the_loop_went_round_in_the_round_be
     // more than a callback.
     let (mut st, tx, feed) = latent_keyboard_session(1_440);
     tx.send(Cmd::Recording(true, 0)).unwrap();
-    tx.send(Cmd::Play { from: 0, end: None, looped: Some(Range::new(0, 4096)) }).unwrap();
+    tx.send(Cmd::Play { id: 0, from: 0, end: None, looped: Some(Range::new(0, 4096)) }).unwrap();
     let mut out = vec![0.0f32; 2048];
     st.fill(&mut out, 2);
     // Five callbacks on, the render has gone round (it renders 0..1024 of the next round), but
@@ -6301,7 +7203,7 @@ fn loop_recording_puts_what_was_heard_before_the_loop_went_round_in_the_round_be
 fn a_loop_pass_stopped_before_the_player_heard_the_loop_go_round_stops_in_the_round_before() {
     let (mut st, tx, feed) = latent_keyboard_session(1_440);
     tx.send(Cmd::Recording(true, 0)).unwrap();
-    tx.send(Cmd::Play { from: 0, end: None, looped: Some(Range::new(0, 4096)) }).unwrap();
+    tx.send(Cmd::Play { id: 0, from: 0, end: None, looped: Some(Range::new(0, 4096)) }).unwrap();
     let mut out = vec![0.0f32; 2048];
     for _ in 0..5 {
         st.fill(&mut out, 2);
@@ -6321,7 +7223,7 @@ fn a_loop_pass_stopped_before_the_player_heard_the_loop_go_round_stops_in_the_ro
     assert_eq!(feed.stopped_at(pass), Some(4096 + 1024 - 1440));
     // The next pass starts with no round owed.
     tx.send(Cmd::Recording(true, 0)).unwrap();
-    tx.send(Cmd::Play { from: 0, end: None, looped: Some(Range::new(0, 4096)) }).unwrap();
+    tx.send(Cmd::Play { id: 0, from: 0, end: None, looped: Some(Range::new(0, 4096)) }).unwrap();
     st.fill(&mut out, 2);
     st.fill(&mut out, 2);
     st.fill(&mut out, 2);
@@ -6336,7 +7238,7 @@ fn a_loop_pass_stopped_before_the_player_heard_the_loop_go_round_stops_in_the_ro
 fn a_loop_pass_whose_stop_and_end_reach_two_callbacks_stops_in_the_round_the_player_heard() {
     let (mut st, tx, feed) = latent_keyboard_session(1_440);
     tx.send(Cmd::Recording(true, 0)).unwrap();
-    tx.send(Cmd::Play { from: 0, end: None, looped: Some(Range::new(0, 4096)) }).unwrap();
+    tx.send(Cmd::Play { id: 0, from: 0, end: None, looped: Some(Range::new(0, 4096)) }).unwrap();
     let mut out = vec![0.0f32; 2048];
     for _ in 0..5 {
         st.fill(&mut out, 2);
@@ -6363,7 +7265,7 @@ fn a_loop_pass_whose_stop_and_end_reach_two_callbacks_stops_in_the_round_the_pla
 fn a_loop_pass_does_not_stop_before_what_its_take_holds_when_the_output_latency_grows() {
     let (mut st, tx, feed) = latent_keyboard_session(128);
     tx.send(Cmd::Recording(true, 0)).unwrap();
-    tx.send(Cmd::Play { from: 0, end: None, looped: Some(Range::new(0, 8192)) }).unwrap();
+    tx.send(Cmd::Play { id: 0, from: 0, end: None, looped: Some(Range::new(0, 8192)) }).unwrap();
     let mut out = vec![0.0f32; 2048];
     st.fill(&mut out, 2);
     // A key, heard at 1024 - 128 and still held when the pass ends.
@@ -6386,7 +7288,7 @@ fn a_loop_pass_does_not_stop_before_what_its_take_holds_when_the_output_latency_
 fn a_loop_pass_moved_back_stops_where_it_was_heard_after_the_move() {
     let (mut st, tx, feed) = latent_keyboard_session(128);
     tx.send(Cmd::Recording(true, 0)).unwrap();
-    tx.send(Cmd::Play { from: 0, end: None, looped: Some(Range::new(0, 8192)) }).unwrap();
+    tx.send(Cmd::Play { id: 0, from: 0, end: None, looped: Some(Range::new(0, 8192)) }).unwrap();
     let mut out = vec![0.0f32; 2048];
     for _ in 0..4 {
         st.fill(&mut out, 2);
@@ -6407,7 +7309,7 @@ fn a_loop_pass_moved_back_stops_where_it_was_heard_after_the_move() {
 fn a_loop_pass_moved_while_a_round_is_owed_records_what_follows_from_the_new_place() {
     let (mut st, tx, feed) = latent_keyboard_session(1_440);
     tx.send(Cmd::Recording(true, 0)).unwrap();
-    tx.send(Cmd::Play { from: 0, end: None, looped: Some(Range::new(0, 4096)) }).unwrap();
+    tx.send(Cmd::Play { id: 0, from: 0, end: None, looped: Some(Range::new(0, 4096)) }).unwrap();
     let mut out = vec![0.0f32; 2048];
     for _ in 0..5 {
         st.fill(&mut out, 2);
@@ -6430,7 +7332,7 @@ fn a_loop_pass_moved_while_a_round_is_owed_records_what_follows_from_the_new_pla
 fn a_loop_played_from_inside_keeps_what_is_heard_before_that_point_in_later_rounds() {
     // Playback starts at 2048, inside the loop 0..4096; Record comes in the second round.
     let (mut st, tx, feed) = latent_keyboard_session(480);
-    tx.send(Cmd::Play { from: 2048, end: None, looped: Some(Range::new(0, 4096)) }).unwrap();
+    tx.send(Cmd::Play { id: 0, from: 2048, end: None, looped: Some(Range::new(0, 4096)) }).unwrap();
     let mut out = vec![0.0f32; 2048];
     for _ in 0..3 {
         st.fill(&mut out, 2);
@@ -6484,7 +7386,7 @@ fn a_move_read_with_the_end_of_a_pass_does_not_move_what_the_pass_recorded() {
     let (mut st, tx, feed, ..) = keyboard_session();
     feed.set_clock(1_000);
     tx.send(Cmd::Recording(true, 0)).unwrap();
-    tx.send(Cmd::Play { from: 0, end: None, looped: None }).unwrap();
+    tx.send(Cmd::Play { id: 0, from: 0, end: None, looped: None }).unwrap();
     let mut out = vec![0.0f32; 2048];
     st.fill(&mut out, 2);
     // The callback renders from 1024; the key went down 3 ms (144 frames) before it read its
@@ -6498,7 +7400,7 @@ fn a_move_read_with_the_end_of_a_loop_pass_does_not_move_where_the_pass_stopped(
     let (mut st, tx, feed, ..) = keyboard_session();
     feed.set_clock(1_000);
     tx.send(Cmd::Recording(true, 0)).unwrap();
-    tx.send(Cmd::Play { from: 0, end: None, looped: Some(Range::new(0, 8192)) }).unwrap();
+    tx.send(Cmd::Play { id: 0, from: 0, end: None, looped: Some(Range::new(0, 8192)) }).unwrap();
     let mut out = vec![0.0f32; 2048];
     st.fill(&mut out, 2);
     let (rec, pass) = a_key_then_a_command_and_the_end_of_the_pass_in_one_callback(&mut st, &tx, &feed, Cmd::Locate(6_000));
@@ -6512,7 +7414,7 @@ fn a_play_read_with_the_end_of_a_loop_pass_keeps_the_round_the_player_was_still_
     let (mut st, tx, feed) = latent_keyboard_session(2048);
     let l = Range::new(0, 8192);
     tx.send(Cmd::Recording(true, 0)).unwrap();
-    tx.send(Cmd::Play { from: 0, end: None, looped: Some(l) }).unwrap();
+    tx.send(Cmd::Play { id: 0, from: 0, end: None, looped: Some(l) }).unwrap();
     let mut out = vec![0.0f32; 2048];
     // Nine callbacks: the render has gone round once and stands at 1024, while the player still
     // hears 7168 of the first round. That round is owed to what arrives next.
@@ -6521,7 +7423,7 @@ fn a_play_read_with_the_end_of_a_loop_pass_keeps_the_round_the_player_was_still_
     // of the round the player was hearing. The Play read with the end of the pass starts the
     // next one; it does not take back the round this one still owes.
     let (rec, pass) =
-        a_key_then_a_command_and_the_end_of_the_pass_in_one_callback(&mut st, &tx, &feed, Cmd::Play { from: 0, end: None, looped: Some(l) });
+        a_key_then_a_command_and_the_end_of_the_pass_in_one_callback(&mut st, &tx, &feed, Cmd::Play { id: 0, from: 0, end: None, looped: Some(l) });
     assert_eq!(rec.iter().map(|e| (e.status, e.at)).collect::<Vec<_>>(), [(0x90, 1024 - 144 - 2048 + 8192)]);
     assert_eq!(feed.stopped_at(pass), Some(1024 - 2048 + 8192), "where the player was when the pass stopped");
 }
@@ -6531,7 +7433,7 @@ fn a_new_sample_rate_read_with_the_end_of_a_pass_does_not_change_how_far_back_it
     // 480 frames (10 ms) at 48 kHz from a callback to when its first frame is heard.
     let (mut st, tx, feed) = latent_keyboard_session(480);
     tx.send(Cmd::Recording(true, 0)).unwrap();
-    tx.send(Cmd::Play { from: 0, end: None, looped: None }).unwrap();
+    tx.send(Cmd::Play { id: 0, from: 0, end: None, looped: None }).unwrap();
     let mut out = vec![0.0f32; 2048];
     st.fill(&mut out, 2);
     // The pass was rendered at 48 kHz: the key, 3 ms (144 frames) before the commands, was heard
@@ -6552,7 +7454,7 @@ fn a_burst_read_by_a_late_callback(late: i64) -> Vec<(Samples, u8)> {
     feed.set_clock(0);
     st.fill(&mut out, 2);
     tx.send(Cmd::Recording(true, 0)).unwrap();
-    tx.send(Cmd::Play { from: 48_000, end: None, looped: None }).unwrap();
+    tx.send(Cmd::Play { id: 0, from: 48_000, end: None, looped: None }).unwrap();
     st.fill(&mut out, 2);
     let (mut value, mut t) = (0u8, 21_333);
     for callback in 1..=3i64 {
@@ -6596,7 +7498,7 @@ fn a_release_read_by_a_late_callback_does_not_come_before_its_key() {
     feed.set_clock(0);
     st.fill(&mut out, 2);
     tx.send(Cmd::Recording(true, 0)).unwrap();
-    tx.send(Cmd::Play { from: 48_000, end: None, looped: None }).unwrap();
+    tx.send(Cmd::Play { id: 0, from: 48_000, end: None, looped: None }).unwrap();
     st.fill(&mut out, 2);
     // The key goes down at the end of one callback, its release 0.5 ms later, at the start of
     // the next one, which runs 3 ms late.
@@ -6620,7 +7522,7 @@ fn a_pass_begun_while_playing_keeps_the_order_of_what_it_wrote_before_its_start_
     let mut out = vec![0.0f32; 2048];
     feed.set_clock(0);
     st.fill(&mut out, 2);
-    tx.send(Cmd::Play { from: 48_000, end: None, looped: None }).unwrap();
+    tx.send(Cmd::Play { id: 0, from: 48_000, end: None, looped: None }).unwrap();
     st.fill(&mut out, 2);
     // Record while the transport runs. The callback writes the key to the take before it reads
     // the command that starts the pass; the release comes at the start of the next callback,
@@ -6648,7 +7550,7 @@ fn what_the_end_of_a_pass_takes_in_does_not_go_before_what_the_callback_wrote_fi
     let (mut st, tx, feed, ..) = keyboard_session();
     feed.set_clock(1_000);
     tx.send(Cmd::Recording(true, 0)).unwrap();
-    tx.send(Cmd::Play { from: 0, end: None, looped: None }).unwrap();
+    tx.send(Cmd::Play { id: 0, from: 0, end: None, looped: None }).unwrap();
     let mut out = vec![0.0f32; 2048];
     st.fill(&mut out, 2);
     // The callback that renders from 1024 reads a key less than a frame old; its release comes
@@ -6674,7 +7576,7 @@ fn a_pass_moved_back_places_what_follows_where_it_was_heard_after_the_move() {
     let mut out = vec![0.0f32; 2048];
     feed.set_clock(0);
     tx.send(Cmd::Recording(true, 0)).unwrap();
-    tx.send(Cmd::Play { from: 48_000, end: None, looped: None }).unwrap();
+    tx.send(Cmd::Play { id: 0, from: 48_000, end: None, looped: None }).unwrap();
     st.fill(&mut out, 2);
     feed.set_clock(20_000);
     feed.receive(0, &[0x90, 60, 100]);
@@ -6702,7 +7604,7 @@ fn a_new_pass_from_an_earlier_place_is_not_held_behind_where_the_last_one_ended(
         let mut out = vec![0.0f32; 2048];
         tx.send(Cmd::Recording(true, 0)).unwrap();
         feed.begin_pass();
-        tx.send(Cmd::Play { from, end: None, looped: None }).unwrap();
+        tx.send(Cmd::Play { id: 0, from, end: None, looped: None }).unwrap();
         st.fill(&mut out, 2);
         st.fill(&mut out, 2);
         feed.receive(0, &[0x90, 60, 100]);
@@ -6762,6 +7664,7 @@ fn a_disarmed_frozen_track_is_read_once_the_audio_thread_has_it() {
         heard: Default::default(),
         audition: Default::default(),
         preview: Default::default(),
+        unplayable: Default::default(),
     });
     let mut audio = AudioState::new(rx, shared, Arc::new(Session::default()), 48_000.0, channel().0);
     let mut out = vec![0.0f32; 2 * 512];
@@ -7317,13 +8220,17 @@ fn opened_output(closed: &Arc<AtomicBool>) -> (Tried, Receiver<Cmd>, Sender<Vec<
         fault: Arc::default(),
         load: Arc::default(),
         name: "Slow Interface".into(),
+        audio_system: None,
         id: "slow".into(),
         extras: Default::default(),
         config: cpal::StreamConfig { channels: 2, sample_rate: 48_000, buffer_size: cpal::BufferSize::Default },
         buffer_range: None,
         running: Some(512),
-        device: None,
         input: None,
+        #[cfg(all(windows, feature = "asio"))]
+        asio_device: None,
+        #[cfg(all(windows, feature = "asio"))]
+        recovery: None,
     };
     (Tried::Opened(Box::new(output)), rx, gtx)
 }
@@ -7626,7 +8533,7 @@ fn rejected_publication_preserves_live_editor_and_shadow() {
     assert!(closed.lock().unwrap().is_none());
 }
 
-fn test_shared() -> Arc<Shared> {
+pub(super) fn test_shared() -> Arc<Shared> {
     Arc::new(Shared {
         position: AtomicI64::new(0),
         playing: AtomicBool::new(false),
@@ -7637,6 +8544,7 @@ fn test_shared() -> Arc<Shared> {
         heard: Default::default(),
         audition: Default::default(),
         preview: Default::default(),
+        unplayable: Default::default(),
     })
 }
 
@@ -7761,7 +8669,7 @@ fn a_same_width_layout_replacement_does_not_play_pcm_rendered_for_the_previous_l
     let id = old.new_clip_id();
     old.track_mut(t).unwrap().playlist_mut().unwrap().clips.push(Clip::audio(id, "old layout", source, 0, 0, 4096));
     let mut st = AudioState::new(rx, test_shared(), Arc::new(old), 44_100.0, gtx);
-    tx.send(Cmd::Play { from: 0, end: None, looped: None }).unwrap();
+    tx.send(Cmd::Play { id: 0, from: 0, end: None, looped: None }).unwrap();
     let mut out = [0.0; 2 * 436];
     st.fill(&mut out, 2);
     assert!(st.pending_len > 0);
@@ -7783,7 +8691,7 @@ fn multiple_ordered_publications_confirm_the_midi_pass_before_one_final_sync() {
     let mut side = Side::new(48_000.0, channel().1);
     feed.set_clock(1_000);
     tx.send(Cmd::Recording(true, 0)).unwrap();
-    tx.send(Cmd::Play { from: 0, end: None, looped: None }).unwrap();
+    tx.send(Cmd::Play { id: 0, from: 0, end: None, looped: None }).unwrap();
     st.fill(&mut [0.0; 2048], 2);
     for _ in 0..3 {
         s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
@@ -7856,6 +8764,158 @@ fn sealing_for_transport_does_not_reclaim_before_the_command_is_sent() {
     st.fill(&mut [0.0; 256], 2);
     side.collect_garbage();
     assert_eq!(old.strong_count(), 0, "idle collection owns reclamation");
+}
+
+/// Core Audio can report a rate switch only after the stream that caused it is listening for it,
+/// which then ends that stream ("Device sample rate changed", seen on a Fireface UFX, BlackHole and
+/// the built-in speakers). There, a device that runs at another rate is switched by a throwaway
+/// stream first, and its late report is waited for, so the stream that plays opens with no switch.
+#[test]
+fn a_rate_switch_settles_on_a_throwaway_stream_before_the_stream_that_plays() {
+    use std::time::{Duration, Instant};
+    // Already at the rate, or a rate that cannot be read: nothing is built.
+    let mut built = 0;
+    assert!(!settle_rate_switch(
+        "macos",
+        || Some(48_000),
+        48_000,
+        |_, _| {
+            built += 1;
+            Some(())
+        },
+        Duration::from_secs(5)
+    ));
+    assert!(!settle_rate_switch(
+        "macos",
+        || None,
+        48_000,
+        |_, _| {
+            built += 1;
+            Some(())
+        },
+        Duration::from_secs(5)
+    ));
+    assert_eq!(built, 0);
+    // At another rate: the throwaway is built, and its late report ends the wait early.
+    let start = Instant::now();
+    let switched = settle_rate_switch(
+        "macos",
+        || Some(44_100),
+        48_000,
+        |_, report| {
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(50));
+                let _ = report.send(());
+            });
+            Some(())
+        },
+        Duration::from_secs(5),
+    );
+    assert!(switched);
+    assert!(start.elapsed() < Duration::from_secs(2), "waited {:?} after the report", start.elapsed());
+    // No report comes (the throwaway keeps its sender): the wait ends after its limit.
+    let start = Instant::now();
+    assert!(settle_rate_switch("macos", || Some(44_100), 48_000, |_, report| Some(report), Duration::from_millis(100)));
+    assert!(start.elapsed() >= Duration::from_millis(100));
+    // A throwaway that will not build at all switched nothing.
+    assert!(!settle_rate_switch("macos", || Some(44_100), 48_000, |_, _| None::<()>, Duration::from_secs(5)));
+    // The throwaway is built at the device's own buffer first, which sets no buffer size on the
+    // device (so the size it ran at can still be read). cpal switches a Core Audio device's rate
+    // before it sets the buffer size, so if that one is refused, one at the chosen buffer size
+    // takes the report, and is waited for.
+    let mut tried = Vec::new();
+    let start = Instant::now();
+    let switched = settle_rate_switch(
+        "macos",
+        || Some(44_100),
+        48_000,
+        |device_buffer, report| {
+            tried.push(device_buffer);
+            (!device_buffer).then_some(report)
+        },
+        Duration::from_millis(100),
+    );
+    assert!(switched);
+    assert_eq!(tried, [true, false], "the device's buffer first, then the chosen one");
+    assert!(start.elapsed() >= Duration::from_millis(100), "the second throwaway's report is waited for");
+    // The device's buffer builds: no throwaway at the chosen size.
+    let mut tried = Vec::new();
+    assert!(settle_rate_switch(
+        "macos",
+        || Some(44_100),
+        48_000,
+        |device_buffer, report| {
+            tried.push(device_buffer);
+            Some(report)
+        },
+        Duration::ZERO
+    ));
+    assert_eq!(tried, [true]);
+}
+
+/// A reopen after a device reset asks for the rate the device runs at now (another application
+/// may have set it), with no chosen rate. Even on an interface that offers its rates only at full
+/// width, the pick is then that rate, so the rate-switch settle finds the device already there and
+/// builds nothing; the chosen rate would switch it back.
+#[test]
+fn a_reopen_after_a_reset_keeps_the_present_rate_and_switches_nothing() {
+    use std::time::Duration;
+    let ufx = [range(30, 44_100, 192_000, cpal::SampleFormat::F32)];
+    // A normal open: the chosen rate first, which on this device is a rate to switch to.
+    assert_eq!(requested_rates(Some(48_000), 96_000), [48_000, 96_000]);
+    let normal = requested_rates(Some(48_000), 96_000);
+    assert_eq!(pick_wider_output_config(&ufx, &normal).unwrap().0.sample_rate, 48_000);
+    // After a reset: only the present rate (no chosen rate, the present one as the session's).
+    let rates = requested_rates(None, 96_000);
+    assert_eq!(rates, [96_000]);
+    let picked = pick_output_config(&ufx, &rates, 30).or_else(|| pick_wider_output_config(&ufx, &rates)).unwrap();
+    assert_eq!((picked.0.sample_rate, picked.0.channels), (96_000, 30));
+    let mut built = 0;
+    let switched = settle_rate_switch(
+        "macos",
+        || Some(96_000),
+        picked.0.sample_rate,
+        |_, report| {
+            built += 1;
+            Some(report)
+        },
+        Duration::ZERO,
+    );
+    assert!(!switched);
+    assert_eq!(built, 0, "a device already at the present rate gets no throwaway");
+}
+
+/// Only Core Audio reports a device's own rate switch late (see `settle_rate_switch`). WASAPI
+/// shared mode and ALSA send no such report, so a settle there would wait its whole
+/// budget on the UI thread for nothing and build an extra stream. The host is passed as a value, so
+/// this runs every host's case on whichever system runs the tests.
+#[test]
+fn a_rate_switch_reads_and_builds_nothing_off_core_audio() {
+    use std::cell::Cell;
+    use std::time::Duration;
+    let settle = |os: &str| {
+        let (read, built) = (Cell::new(0), Cell::new(0));
+        let switched = settle_rate_switch(
+            os,
+            || {
+                read.set(read.get() + 1);
+                Some(44_100)
+            },
+            48_000,
+            |_, report| {
+                built.set(built.get() + 1);
+                Some(report)
+            },
+            Duration::ZERO,
+        );
+        (switched, read.get(), built.get())
+    };
+    // The same device at another rate: Core Audio switches it on a throwaway stream...
+    assert_eq!(settle("macos"), (true, 1, 1));
+    // ...and every other host neither reads its rate nor builds a stream.
+    for os in ["windows", "linux", "freebsd", "android"] {
+        assert_eq!(settle(os), (false, 0, 0), "{os} must not settle a rate switch");
+    }
 }
 
 #[test]
@@ -7988,7 +9048,7 @@ fn structural_edits_during_playback_use_parts_made_ahead() {
             s.busses.clear();
         }),
     ];
-    tx.send(Cmd::Play { from: 0, end: None, looped: None }).unwrap();
+    tx.send(Cmd::Play { id: 0, from: 0, end: None, looped: None }).unwrap();
     for (what, edit) in edits {
         edit(&mut s);
         assert!(side.publish_session(&tx, Arc::new(s.clone()), &StateGenerations::new(), None));
@@ -8115,7 +9175,7 @@ fn meters_of_two_edits_all_arrive_once_the_ui_lets_go() {
     let mut s = Session::default();
     let gone = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
     assert!(side.publish_session(&tx, Arc::new(s.clone()), &StateGenerations::new(), None));
-    tx.send(Cmd::Play { from: 0, end: None, looped: None }).unwrap();
+    tx.send(Cmd::Play { id: 0, from: 0, end: None, looped: None }).unwrap();
     st.fill(&mut [0.0; 2048], 2);
     s.tracks.clear();
     let first = s.add_track(TrackKind::Audio, ChannelFormat::Stereo, None);
@@ -8337,7 +9397,7 @@ fn prepared_path_pdc_retains_the_playing_reference_and_returns_old_storage() {
     let mut state = AudioState::new(rx, Arc::clone(&shared), Arc::clone(&start), 48_000.0, gtx);
     let mut side = Side::new(48_000.0, grx);
     assert!(side.publish_session(&tx, start, &StateGenerations::new(), None));
-    tx.send(Cmd::Play { from: 0, end: None, looped: None }).unwrap();
+    tx.send(Cmd::Play { id: 0, from: 0, end: None, looped: None }).unwrap();
     let mut out = vec![0.0f32; 2 * BLOCK];
     for _ in 0..3 {
         state.fill(&mut out, 2);
@@ -8382,14 +9442,14 @@ fn path_pdc_transport_reset_requires_real_preroll() {
         };
         if order.contains("locate") {
             publish(&s);
-            tx.send(Cmd::Play { from: 1024, end: None, looped: None }).unwrap();
+            tx.send(Cmd::Play { id: 0, from: 1024, end: None, looped: None }).unwrap();
             state.fill(&mut out, 2);
             s.add_bus("Edit", soundcraft_model::ChannelFormat::Stereo);
         }
         if order.starts_with("before") {
             publish(&s);
         }
-        let command = if order.contains("locate") { Cmd::Locate(0) } else { Cmd::Play { from: 0, end: None, looped: None } };
+        let command = if order.contains("locate") { Cmd::Locate(0) } else { Cmd::Play { id: 0, from: 0, end: None, looped: None } };
         tx.send(command).unwrap();
         if order.starts_with("after") {
             publish(&s);
@@ -8424,7 +9484,7 @@ fn path_pdc_replacements_do_not_wait_for_previous_retirement() {
             }
         }
         if n == 0 {
-            tx.send(Cmd::Play { from: 0, end: None, looped: None }).unwrap();
+            tx.send(Cmd::Play { id: 0, from: 0, end: None, looped: None }).unwrap();
         }
         state.fill(&mut out, 2);
         assert_eq!(state.mix.latency, 240, "edit {n}");
@@ -8460,7 +9520,7 @@ fn a_lagging_callback_leaves_one_waiting_plan_not_one_per_publication() {
     assert!(slots[3].lock().unwrap().waits_with_path());
 
     // Once the callback catches up it plays the newest plan, and the control side takes the storage back.
-    tx.send(Cmd::Play { from: 0, end: None, looped: None }).unwrap();
+    tx.send(Cmd::Play { id: 0, from: 0, end: None, looped: None }).unwrap();
     let mut out = vec![0.0f32; 2 * BLOCK];
     state.fill(&mut out, 2);
     assert_eq!(state.mix.latency, 240);
@@ -8478,7 +9538,7 @@ fn a_callback_that_runs_while_the_next_plan_is_made_keeps_the_reference() {
     let start = Arc::new(s.clone());
     let state = Arc::new(Mutex::new(AudioState::new(rx, test_shared(), Arc::clone(&start), 48_000.0, gtx)));
     assert!(side.publish_session(&tx, start, &StateGenerations::new(), None));
-    tx.send(Cmd::Play { from: 0, end: None, looped: None }).unwrap();
+    tx.send(Cmd::Play { id: 0, from: 0, end: None, looped: None }).unwrap();
     let fill = {
         let state = Arc::clone(&state);
         move || {
@@ -8564,7 +9624,7 @@ fn live_path_edits_preserve_pending_and_incoming_transients() {
             let start = Arc::new(s.clone());
             let mut state = AudioState::new(rx, test_shared(), Arc::clone(&start), 48_000.0, gtx);
             assert!(side.publish_session(&tx, Arc::clone(&start), &StateGenerations::new(), None));
-            tx.send(Cmd::Play { from: 0, end: None, looped: None }).unwrap();
+            tx.send(Cmd::Play { id: 0, from: 0, end: None, looped: None }).unwrap();
             let mut out = vec![0.0f32; 2 * BLOCK];
             state.fill(&mut out, 2);
             state.fill(&mut out, 2);
@@ -8656,7 +9716,7 @@ fn a_muted_send_resizing_path_history_keeps_both_pending_pulses() {
                 assert!(side.publish_session(&tx, Arc::new(session.clone()), &StateGenerations::new(), None));
             }
             if n == 0 {
-                tx.send(Cmd::Play { from: 0, end: None, looped: None }).unwrap();
+                tx.send(Cmd::Play { id: 0, from: 0, end: None, looped: None }).unwrap();
             }
             state.fill(&mut out, 2);
             side.collect_garbage();
@@ -8693,7 +9753,7 @@ fn first_folder_and_undo_keep_the_playing_reference_continuous() {
     for (n, session) in [&plain, &folder, &plain, &folder, &inactive, &folder, &plain].into_iter().enumerate() {
         assert!(side.publish_session(&tx, Arc::new(session.clone()), &StateGenerations::new(), None));
         if n == 0 {
-            tx.send(Cmd::Play { from: 0, end: None, looped: None }).unwrap();
+            tx.send(Cmd::Play { id: 0, from: 0, end: None, looped: None }).unwrap();
         }
         let mut out = vec![0.; 2 * BLOCK];
         state.fill(&mut out, 2);
@@ -8738,7 +9798,7 @@ fn changing_the_send_tap_preserves_audio_already_in_flight() {
             assert!(side.publish_session(&tx, Arc::new(session.clone()), &StateGenerations::new(), None));
         }
         if n == 0 {
-            tx.send(Cmd::Play { from: 0, end: None, looped: None }).unwrap();
+            tx.send(Cmd::Play { id: 0, from: 0, end: None, looped: None }).unwrap();
         }
         let mut out = vec![0.; 2 * BLOCK];
         state.fill(&mut out, 2);
@@ -8801,7 +9861,7 @@ fn a_main_send_and_a_named_send_keep_their_samples_across_live_edits() {
             assert!(side.publish_session(&tx, Arc::new(s.clone()), &StateGenerations::new(), None));
         }
         if n == 0 {
-            tx.send(Cmd::Play { from: 0, end: None, looped: None }).unwrap();
+            tx.send(Cmd::Play { id: 0, from: 0, end: None, looped: None }).unwrap();
         }
         state.fill(&mut out, 4);
         side.collect_garbage();
@@ -8841,7 +9901,7 @@ fn named_outputs_report_take_latency_to_the_record_stamp() {
         assert!(side.publish_session(&tx, Arc::clone(&st.session), &StateGenerations::new(), None));
         st.shared.heard.begin_record();
         tx.send(Cmd::Recording(true, 0)).unwrap();
-        tx.send(Cmd::Play { from: 0, end: None, looped: None }).unwrap();
+        tx.send(Cmd::Play { id: 0, from: 0, end: None, looped: None }).unwrap();
         st.callback_at = Some(std::time::Instant::now());
         let mut out = vec![0.; 4 * BLOCK];
         st.fill(&mut out, 4);
@@ -8862,7 +9922,7 @@ fn a_new_input_is_made_and_let_go_off_the_audio_thread() {
     let t = s.add_track(soundcraft_model::TrackKind::Audio, soundcraft_model::ChannelFormat::Mono, None);
     s.track_mut(t).unwrap().mixer.input_monitor = true;
     assert!(side.publish_session(&tx, Arc::new(s), &StateGenerations::new(), None));
-    tx.send(Cmd::Play { from: 0, end: None, looped: None }).unwrap();
+    tx.send(Cmd::Play { id: 0, from: 0, end: None, looped: None }).unwrap();
     let mut before = None;
     for channels in [2, 8, 1, 1] {
         let (ring, feed) = (record::InputRing::new(channels, 48_000), Arc::new(midi::MidiFeed::default()));
@@ -8886,9 +9946,141 @@ fn a_new_input_is_made_and_let_go_off_the_audio_thread() {
     let mut next = AudioState::new(rx, test_shared(), Arc::new(Session::default()), 48_000.0, gtx);
     side.send_input(&tx, Arc::clone(&ring), false);
     let made = ring.block.lock().unwrap()[0].as_ptr();
-    tx.send(Cmd::Play { from: 0, end: None, looped: None }).unwrap();
+    tx.send(Cmd::Play { id: 0, from: 0, end: None, looped: None }).unwrap();
     next.fill(&mut [0.0; 2048], 2);
     assert_eq!(next.mix.input[0].as_ptr(), made);
+}
+
+/// `run` on a thread of its own that counts as the audio thread. It gets a function that fills one device block
+/// and fails when the callback took memory from the system or gave it back.
+fn on_the_audio_thread(run: impl FnOnce(&dyn Fn(&mut AudioState, &mut [f32], &str)) + Send) {
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            soundcraft_mix::mark_audio_thread();
+            run(&|st, out, what| {
+                let memory = allocation_counter::measure(|| st.fill(out, 2));
+                assert_eq!((memory.count_total, memory.count_current), (0, 0), "{what}: (taken, taken less returned)");
+            });
+        });
+    });
+}
+
+/// Real callbacks while a loop is recorded and the session changes: a fader, tracks, plugins, routes and delay
+/// compensation. The first ones, right after the stream opened, may still take memory.
+#[test]
+fn the_callback_takes_no_memory_while_it_plays_records_and_is_edited() {
+    use soundcraft_model::{ChannelFormat, Insert, Route, TrackKind};
+    on_the_audio_thread(|fill| {
+        let (mut st, tx, feed, mut s, keys) = keyboard_session();
+        let mut side = Side::new(48_000.0, channel().1);
+        // On solo, so the engine works out in every block which tracks it holds.
+        let folder = s.add_track(TrackKind::Folder, ChannelFormat::Stereo, None);
+        s.track_mut(folder).unwrap().mixer.solo = true;
+        let voice = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+        s.track_mut(voice).unwrap().folder = Some(folder);
+        let mixer = &mut s.track_mut(voice).unwrap().mixer;
+        mixer.input = Route::Hardware("In 1".into());
+        mixer.input_monitor = true;
+        let ring = record::InputRing::new(1, 48_000);
+        tx.send(Cmd::Input(Arc::clone(&ring), false)).unwrap();
+        let shared = Arc::clone(&st.shared);
+        let mut out = vec![0.0; 4096];
+        publish(&mut side, &tx, s.clone());
+        st.fill(&mut out, 2);
+        let mut heard = false;
+        // Past the number of tracks the engine first has room for.
+        for n in 0..80 {
+            tx.send(Cmd::Recording(true, 0)).unwrap();
+            tx.send(Cmd::Play { id: 0, from: 0, end: None, looped: Some(Range::new(0, 3000)) }).unwrap();
+            for len in [1024, 4096, 128, 666] {
+                ring.push(&[0.5; 2048]);
+                for key in 0..40 {
+                    feed.receive(0, &[0x90, 40 + key, 100]);
+                    feed.receive(0, &[0x80, 40 + key, 0]);
+                }
+                fill(&mut st, &mut out[..len], "playing");
+                heard |= out[..len].iter().any(|x| *x != 0.0);
+                let held = shared.meters.lock().unwrap();
+                fill(&mut st, &mut out[..len], "the UI reads the meters");
+                drop(held);
+                shared.speed.store(500, Ordering::Relaxed);
+                fill(&mut st, &mut out[..len], "half speed");
+                shared.speed.store(1000, Ordering::Relaxed);
+            }
+            let mut edit = |s: &soundcraft_model::Session, what: &str| {
+                publish(&mut side, &tx, s.clone());
+                fill(&mut st, &mut out[..512], what);
+                fill(&mut st, &mut out[..512], what);
+            };
+            s.track_mut(voice).unwrap().mixer.volume_db = -(n as f32);
+            edit(&s, "a fader");
+            let kind = if n % 2 == 0 { TrackKind::Audio } else { TrackKind::Aux };
+            let new = s.add_track(kind, ChannelFormat::Stereo, None);
+            s.track_mut(new).unwrap().folder = Some(folder);
+            edit(&s, "a new track");
+            s.track_mut(new).unwrap().mixer.inserts[0] = Some(Insert::new(["compressor", "maximizer", "plate_reverb"][n % 3]));
+            edit(&s, "a new plugin");
+            s.track_mut(new).unwrap().mixer.output = Route::None;
+            edit(&s, "another route");
+            s.edit.delay_compensation = n % 2 == 0;
+            edit(&s, "delay compensation");
+            s.track_mut(new).unwrap().mixer.inserts[0] = None;
+            edit(&s, "a plugin removed");
+            tx.send(Cmd::Locate(500)).unwrap();
+            fill(&mut st, &mut out, "a jump");
+            tx.send(Cmd::Stop).unwrap();
+            tx.send(Cmd::Recording(false, 0)).unwrap();
+            fill(&mut st, &mut out, "stopping");
+        }
+        s.tracks.retain(|t| t.id == keys);
+        publish(&mut side, &tx, s);
+        fill(&mut st, &mut out, "tracks removed");
+        assert!(heard, "something played");
+    });
+}
+
+/// Every built-in plugin, on a mono and on a stereo track: playing, looping, jumping and stopping.
+#[test]
+fn no_built_in_plugin_takes_memory_in_the_callback() {
+    use soundcraft_dsp::Category;
+    use soundcraft_model::{ChannelFormat, Clip, Insert, SourceAudio, SourceId, TrackKind};
+    on_the_audio_thread(|fill| {
+        for info in soundcraft_dsp::plugins() {
+            for format in [ChannelFormat::Mono, ChannelFormat::Stereo] {
+                let (mut st, tx, feed, mut s, keys) = keyboard_session();
+                let mut side = Side::new(48_000.0, channel().1);
+                let t = s.add_track(TrackKind::Audio, format, None);
+                let tone: Vec<f32> = (0..24_000).map(|i| 0.5 * (0.06 * i as f32).sin()).collect();
+                let audio = craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![tone; format.channels()] };
+                s.pool.insert(SourceId(6), Arc::new(SourceAudio::new(audio)));
+                let id = s.new_clip_id();
+                let track = s.track_mut(t).unwrap();
+                track.playlist_mut().unwrap().clips.push(Clip::audio(id, "tone", SourceId(6), 0, 0, 24_000));
+                if info.category == Category::Instrument {
+                    s.track_mut(keys).unwrap().instrument = Some(Insert::new(info.id));
+                } else {
+                    track.mixer.inserts[0] = Some(Insert::new(info.id));
+                }
+                publish(&mut side, &tx, s);
+                let mut out = [0.0; 1024];
+                st.fill(&mut out, 2);
+                tx.send(Cmd::Play { id: 0, from: 0, end: None, looped: Some(Range::new(0, 20_000)) }).unwrap();
+                for block in 0..80 {
+                    match block {
+                        60 => tx.send(Cmd::Locate(5_000)).unwrap(),
+                        70 => tx.send(Cmd::Stop).unwrap(),
+                        _ => {}
+                    }
+                    if block % 10 == 5 {
+                        feed.receive(0, &[0x90, 60, 100]);
+                    } else if block % 10 == 9 {
+                        feed.receive(0, &[0x80, 60, 0]);
+                    }
+                    fill(&mut st, &mut out, &format!("{} on {format:?}, block {block}", info.id));
+                }
+            }
+        }
+    });
 }
 
 #[test]
@@ -8919,4 +10111,128 @@ fn a_backlog_of_ordered_edits_bounds_send_indexes_and_resumes_after_drain() {
     assert!(side.publish_session(&tx, Arc::clone(&s), &gens, None));
     st.fill(&mut [0.0; 2048], 2);
     assert!(st.session.is_prepared());
+}
+
+/// The machine slept while playing (or the app ran no frames): the first look after it must not
+/// divide the few frames since the wake by the whole time asleep. A look further apart than
+/// `ASIO_LOOK_GAP` starts a new window; a regularly watched slow clock is still told.
+#[test]
+fn a_look_after_a_long_gap_starts_the_asio_clock_window_afresh() {
+    let mut seen = None;
+    let start = std::time::Instant::now();
+    let slow = |seen: &mut _, frames, elapsed, playing| callback::asio_clock_slow(seen, frames, start + elapsed, 48_000, playing);
+    let s = std::time::Duration::from_secs;
+    assert!(!slow(&mut seen, 0, s(0), true));
+    assert!(!slow(&mut seen, 2_048, s(60), true), "a minute asleep: a new window, not a slow clock");
+    assert!(!slow(&mut seen, 2_048 + 96_000, s(62), true), "a full window at the rate");
+    let slept = seen;
+    assert!(slow(&mut seen, 2_048 + 96_000 + 1_000, s(64), true), "watched every look: a slow clock is told");
+    let mut seen = slept;
+    assert!(!slow(&mut seen, 2_048 + 96_000 + 1_000, s(65) + s(1) / 2, true), "a look 3.5 s after the last starts afresh");
+}
+
+#[test]
+fn a_reset_reopened_player_does_not_ask_the_input_for_the_chosen_rate() {
+    let cfg = AudioConfig { sample_rate: Some(96_000), buffer_size: Some(256), ..AudioConfig::default() };
+    let session = Arc::new(Session::default());
+    let reopened = Player::reopened_after_reset(Arc::clone(&session), &cfg);
+    let input = reopened.input_config(&cfg);
+    assert_eq!((input.sample_rate, input.buffer_size), (None, cfg.buffer_size), "only the rate is left out");
+    reopened.stop();
+    drop(reopened);
+    // A user's Apply or Reconnect asks for the chosen rate again.
+    let opened = Player::with_config(session, &cfg);
+    assert_eq!(opened.input_config(&cfg).sample_rate, cfg.sample_rate);
+    opened.stop();
+}
+
+/// A direct ALSA device opens all its outputs (except the loopback card, whether named or numbered). It lists widths
+/// and rates apart from each other, so when it refuses them together with `UnsupportedConfig` the narrower widths are
+/// next, down to the stereo it opened before; a busy, missing or other error does not walk through narrower widths.
+#[test]
+fn a_direct_alsa_device_opens_its_widest_outputs_that_work() {
+    use crate::devices::is_direct;
+    use crate::stream::{OutputAttempt, after_open_error, first_output_started, full_width_configs, output_attempts};
+    assert!(is_direct("ALSA", "hw:CARD=USB,DEV=0", "USB Audio"));
+    assert!(is_direct("ALSA", "hw:CARD=2,DEV=0", "USB Audio"));
+    assert!(is_direct("ALSA", "hw:1,0", "USB Audio"));
+    for (id, name) in [
+        ("default", "Default ALSA Output"),
+        ("pipewire", "PipeWire Sound Server"),
+        ("plughw:CARD=USB,DEV=0", "USB Audio"),
+        ("dmix:CARD=USB,DEV=0", "USB Audio"),
+        ("sysdefault:CARD=USB", "USB Audio"),
+        ("hw:CARD=Loopback,DEV=0", "Loopback, Loopback PCM"),
+        ("hw:CARD=2,DEV=0", "Loopback, Loopback PCM"),
+        ("hw:2,0", "Loopback, Loopback PCM"),
+    ] {
+        assert!(!is_direct("ALSA", id, name), "{id} ({name})");
+    }
+    let mut interface = Vec::new();
+    for format in [cpal::SampleFormat::I16, cpal::SampleFormat::I32] {
+        for channels in [2, 10, 18] {
+            interface.extend([range(channels, 48_000, 48_000, format), range(channels, 96_000, 96_000, format)]);
+        }
+    }
+    let picked = full_width_configs(&interface, &[96_000, 48_000]).into_iter().map(|(c, _, format)| (c, format, None));
+    let default = range(2, 48_000, 48_000, cpal::SampleFormat::I32).with_max_sample_rate();
+    let attempts = output_attempts(picked, Some((default.config(), default.sample_format(), None)), None);
+    // Which one opens on an interface that has `most` outputs at 96 kHz and reports UnsupportedConfig otherwise.
+    let opens = |most: u16| {
+        let works = |a: &OutputAttempt| {
+            if a.config.sample_rate == 96_000 && a.config.channels > most {
+                Err(cpal::Error::new(cpal::ErrorKind::UnsupportedConfig))
+            } else {
+                Ok(())
+            }
+        };
+        first_output_started(attempts.iter().copied(), works, |()| true, after_open_error).map(|(a, ())| (a.config.channels, a.config.sample_rate))
+    };
+    assert_eq!(opens(18), Some((18, 96_000)));
+    assert_eq!(opens(10), Some((10, 96_000)));
+    assert_eq!(opens(2), Some((2, 96_000)));
+    assert_eq!(opens(0), Some((2, 48_000)), "its default is the last resort");
+    assert!(full_width_configs(&interface, &[44_100]).is_empty(), "no chosen rate: the default path resamples");
+    // Busy or missing devices stop after the first failure instead of trying every narrower width.
+    for kind in [cpal::ErrorKind::DeviceBusy, cpal::ErrorKind::DeviceNotAvailable] {
+        let mut tried = Vec::new();
+        let won = first_output_started(
+            attempts.iter().copied(),
+            |a| {
+                tried.push((a.config.channels, a.config.sample_rate));
+                Err::<(), _>(cpal::Error::new(kind))
+            },
+            |()| true,
+            after_open_error,
+        );
+        assert_eq!(won, None, "{kind:?}");
+        assert_eq!(tried, vec![(18, 96_000)], "{kind:?}");
+    }
+    // Other errors skip narrower picked widths while still allowing the device's default.
+    let mut tried = Vec::new();
+    let won = first_output_started(
+        attempts.iter().copied(),
+        |a| {
+            tried.push((a.config.channels, a.config.sample_rate));
+            if a.default { Ok(()) } else { Err(cpal::Error::new(cpal::ErrorKind::BackendError)) }
+        },
+        |()| true,
+        after_open_error,
+    );
+    assert_eq!(won.map(|(a, ())| (a.config.channels, a.config.sample_rate)), Some((2, 48_000)));
+    assert_eq!(tried, vec![(18, 96_000), (2, 48_000)]);
+}
+
+/// The outputs the player found no device for reach the mix with the next block: it hears the
+/// AFL/PFL path only where all of it plays.
+#[test]
+fn the_unplayable_outputs_reach_the_mix_with_the_next_block() {
+    let (mut st, _tx, _ring, _s, _t) = monitor_session(48_000, 48_000);
+    st.shared.unplayable[0].store(0b1100, Ordering::Relaxed);
+    let mut out = vec![0.0f32; 512 * 2];
+    st.fill_part(&mut out, 2, 512);
+    assert_eq!(st.mix.unplayable_outputs()[0], 0b1100);
+    st.shared.unplayable[0].store(0, Ordering::Relaxed);
+    st.fill_part(&mut out, 2, 512);
+    assert_eq!(st.mix.unplayable_outputs()[0], 0);
 }

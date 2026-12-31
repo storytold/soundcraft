@@ -1,7 +1,7 @@
 //! Event menu: time/tempo operations, MIDI operations, markers.
 use super::{
-    CommandSpec, always, bad, clip_ids_param, comments_param, f32_or, f64_or, has_selection, has_tracks, i64_or, position_param, range_param,
-    str_param, track_param,
+    CommandSpec, always, bad, clip_id, clip_ids_param, comments_param, f32_or, f64_or, has_selection, has_tracks, i64_or, position_param,
+    range_param, str_param, track_param,
 };
 
 use crate::keys::Key;
@@ -62,6 +62,24 @@ pub fn specs() -> Vec<CommandSpec> {
             quantize
         ),
         cmd!("event.transpose", "Transpose...", ["Event", "MIDI Operations"], Some("Alt+T"), "{semitones, clips?}", has_selection, transpose),
+        cmd!(
+            "event.reverse_notes",
+            "Reverse Notes",
+            ["Event", "MIDI Operations"],
+            None,
+            "{clips?} | {clip, indices: [n]} → {notes, note_map, indices?} — the notes play backwards within their own span (first start to last end); with indices, only those notes of clip, and the result gives their new indices. Notes hidden past the clip's end stay as they are, and a note held over that end counts up to it and is cut there if it moves. Polyphonic aftertouch goes with its note. Other controllers and SysEx stay put.",
+            has_selection,
+            |e, p| note_op(e, p, "event.reverse_notes", reverse_up_to)
+        ),
+        cmd!(
+            "event.invert_pitches",
+            "Invert Pitches",
+            ["Event", "MIDI Operations"],
+            None,
+            "{clips?} | {clip, indices: [n]} → {notes, note_map, indices?} — the highest and lowest pitches swap and the rest mirror between them; with indices, only those notes of clip, and the result gives their new indices. Notes hidden past the clip's end stay as they are. Polyphonic aftertouch goes with its note.",
+            has_selection,
+            |e, p| note_op(e, p, "event.invert_pitches", |notes, _| soundcraft_midi::ops::invert(notes))
+        ),
         cmd!(
             "event.change_velocity",
             "Change Velocity...",
@@ -159,8 +177,8 @@ pub fn specs() -> Vec<CommandSpec> {
             edit_marker
         ),
         cmd!(noundo "markers.recall", "Recall Memory Location", [], Some("Period + n + Period"), "{number}", always, recall_marker),
-        cmd!(noundo "markers.next", "Go to Next Marker", [], None, "{}", always, |e, _| step_marker(e, 1)),
-        cmd!(noundo "markers.previous", "Go to Previous Marker", [], None, "{}", always, |e, _| step_marker(e, -1)),
+        cmd!(noundo "markers.next", "Go to Next Marker", ["Event"], Some("Alt+."), "{}", not_recording, |e, _| step_marker(e, 1)),
+        cmd!(noundo "markers.previous", "Go to Previous Marker", ["Event"], Some("Alt+,"), "{}", not_recording, |e, _| step_marker(e, -1)),
     ]
 }
 
@@ -547,11 +565,23 @@ impl ClipPlace {
     fn of(s: &Session, id: ClipId) -> Option<Self> {
         s.find_clip(id).map(|(track, clip)| Self { range: clip.range(), delay: soundcraft_mix::rtp_delay(s, track) })
     }
+
+    /// Whether a note that starts at `tick` of the clip plays. Trimming a clip's end keeps the notes past it, silent.
+    fn plays(&self, tick: i64, tempo: &TempoMap, sr: SampleRate) -> bool {
+        let start = tempo.samples_to_ticks(self.range.start, sr);
+        tempo.tick_to_samples(start.saturating_add(soundcraft_mix::delayed_tick(tick, self.delay)), sr) < self.range.end
+    }
+
+    /// The tick of the clip where its notes stop sounding.
+    fn end_tick(&self, tempo: &TempoMap, sr: SampleRate) -> i64 {
+        tempo.samples_to_ticks(self.range.end, sr).saturating_sub(tempo.samples_to_ticks(self.range.start, sr)).saturating_sub(self.delay)
+    }
 }
 
 /// [`midi_op`] for an operation that also needs to know where the clip plays. With `louder_last` (Quantize), notes that
 /// only come together through the operation go in the order of the velocity heard at their old places, the louder
-/// last; without it every note keeps its place in the clip's list, as after any other edit.
+/// last; without it every note keeps its place in the clip's list, as after any other edit. A run that changes nothing
+/// adds no undo step and keeps Redo.
 fn midi_op_in_clip(
     e: &mut Engine,
     cmd: &str,
@@ -563,19 +593,32 @@ fn midi_op_in_clip(
     // Each clip once: a clip the selection names twice would otherwise get the operation twice.
     let mut seen = std::collections::HashSet::new();
     ids.retain(|id| seen.insert(*id));
-    let s = e.session_mut();
     let mut n = 0;
     let mut maps = Vec::new();
     for id in ids {
-        let Some(place) = ClipPlace::of(s, id) else { continue };
-        if let Some(c) = s.find_clip_mut(id)
-            && let ClipContent::Midi { sequence } = &mut c.content
-        {
+        let Some(place) = ClipPlace::of(e.session(), id) else { continue };
+        let edited = super::midi::edit_seq(e, id, |sequence| {
             let was: Vec<_> = sequence.notes.iter().map(|n| (n.start, n.pitch)).collect();
+            let before = (sequence.notes.clone(), sequence.ctrls.clone());
             f(sequence, place);
-            let new_of = if louder_last { super::midi::sort_moved(sequence, &was) } else { super::midi::sort_tracked(sequence) };
-            maps.push(super::midi::note_map(id, new_of.into_iter().map(Some)));
-            n += sequence.notes.len();
+            let edited = (sequence.notes.clone(), sequence.ctrls.clone());
+            let new_of = if before == edited {
+                // A no-op keeps the existing order, even in a clip saved in a different order.
+                (0..sequence.notes.len()).collect()
+            } else if louder_last {
+                super::midi::sort_moved(sequence, &was)
+            } else {
+                super::midi::sort_tracked(sequence)
+            };
+            (super::midi::note_map(id, new_of.into_iter().map(Some)), sequence.notes.len(), before, edited)
+        });
+        if let Some((map, count, (notes, ctrls), edited)) = edited {
+            maps.push(map);
+            n += count;
+            // The notes Step Swing moved are known by what they are now: the operation may change that too.
+            if notes != edited.0 {
+                crate::clip_effects::follow_swing(e.session_mut(), id, (&notes, &edited.0), (&ctrls, &edited.1));
+            }
         }
     }
     Ok(json!({"notes": n, "note_map": maps}))
@@ -583,24 +626,62 @@ fn midi_op_in_clip(
 
 fn transpose(e: &mut Engine, p: &Value) -> Result<Value> {
     let st = i64_or(p, "semitones", 0).clamp(-127, 127);
-    let clips: std::collections::HashSet<_> = clip_ids_param(e, "event.transpose", p)?.into_iter().collect();
-    // The notes as they are, in the order the transposition goes over them.
-    let before: Vec<_> = clips
-        .into_iter()
-        .filter_map(|id| match e.session().find_clip(id).map(|(_, c)| &c.content) {
-            Some(ClipContent::Midi { sequence }) => Some((id, sequence.notes.clone())),
-            _ => None,
-        })
-        .collect();
-    let reply = midi_op(e, "event.transpose", p, |notes| soundcraft_midi::ops::transpose(notes, st as i32))?;
-    // Polyphonic aftertouch goes with the key it belongs to.
-    for (id, before) in before {
-        let Some(ClipContent::Midi { sequence }) = e.session_mut().find_clip_mut(id).map(|c| &mut c.content) else { continue };
-        let mut after = before.clone();
-        soundcraft_midi::ops::transpose(&mut after, st as i32);
-        super::midi::pressure_transposes(&mut sequence.ctrls, &before, &after, st);
+    midi_op_in_clip(e, "event.transpose", p, false, |seq, _| {
+        let before = seq.notes.clone();
+        soundcraft_midi::ops::transpose(&mut seq.notes, st as i32);
+        // Polyphonic aftertouch goes with the key it belongs to.
+        super::midi::pressure_transposes(&mut seq.ctrls, &before, &seq.notes, st);
+    })
+}
+
+/// Runs `f` on the notes of the clips that play, or with `indices` on those of `clip` that are named and play; `f` also
+/// gets the tick where the clip ends. The notes a trim hid past that end stay as they are. Polyphonic aftertouch goes
+/// with its note. The result gives a `note_map` for each MIDI clip and, with `indices`, the new index of every note
+/// named, as `midi.notes_move` does; an index past the last note is ignored, as there.
+fn note_op(e: &mut Engine, p: &Value, cmd: &str, f: impl Fn(&mut [soundcraft_midi::Note], i64)) -> Result<Value> {
+    let named = p.get("indices").map(|_| super::midi::note_set(p, cmd)).transpose()?;
+    let clips = if named.is_some() { vec![clip_id(p, cmd)?] } else { clip_ids_param(e, cmd, p)? };
+    if named.is_some() {
+        clips.iter().try_for_each(|id| super::midi::seq_ref(e, *id, cmd).map(|_| ()))?;
+    }
+    let clips = json!({"clips": clips.iter().map(|id| id.0).collect::<Vec<_>>()});
+    let (tempo, sr) = (e.session().tempo.clone(), e.session().sample_rate);
+    let mut done = 0;
+    let mut reply = midi_op_in_clip(e, cmd, &clips, false, |seq, clip| {
+        let before = seq.notes.clone();
+        let takes = |i: usize, n: &soundcraft_midi::Note| named.as_ref().is_none_or(|named| named.contains(&i)) && clip.plays(n.start, &tempo, sr);
+        let (at, mut picked): (Vec<usize>, Vec<_>) = before.iter().copied().enumerate().filter(|(i, n)| takes(*i, n)).unzip();
+        f(&mut picked, clip.end_tick(&tempo, sr));
+        done += picked.len();
+        for (i, n) in at.into_iter().zip(picked) {
+            if let Some(slot) = seq.notes.get_mut(i) {
+                *slot = n;
+            }
+        }
+        super::midi::pressure_follows(&mut seq.ctrls, &before, &seq.notes, false);
+    })?;
+    reply["notes"] = json!(done);
+    if let Some(named) = named {
+        let mut indices: Vec<u64> = named.iter().filter_map(|&i| reply["note_map"][0]["new_of"][i].as_u64()).collect();
+        indices.sort_unstable();
+        reply["indices"] = json!(indices);
     }
     Ok(reply)
+}
+
+/// Reverses the notes as they are heard: one held over the clip's `end` counts up to it, and is that long where it goes.
+fn reverse_up_to(notes: &mut [soundcraft_midi::Note], end: i64) {
+    let before = notes.to_vec();
+    for n in notes.iter_mut().filter(|n| n.end() > end) {
+        n.length = end.saturating_sub(n.start).max(1);
+    }
+    soundcraft_midi::ops::reverse(notes);
+    for (n, old) in notes.iter_mut().zip(&before) {
+        // One that stays in place is still held over the end.
+        if n.start == old.start {
+            n.length = old.length;
+        }
+    }
 }
 
 fn grid_ticks(p: &Value) -> i64 {
@@ -653,9 +734,7 @@ fn quantize_in_clip(notes: &mut [soundcraft_midi::Note], clip: ClipPlace, tempo:
     let (into_bar, to_next) = (start.saturating_sub(tempo.bar_start_tick(bar)), next.saturating_sub(start));
     // Counted from the next bar the clip begins before 0, where notes can't be: two steps on, the grid is the same.
     let into_bar = if to_next < into_bar.min(opts.grid_ticks / 2) { opts.grid_ticks.saturating_mul(2).saturating_sub(to_next) } else { into_bar };
-    let plays = |n: &soundcraft_midi::Note| {
-        tempo.tick_to_samples(start.saturating_add(soundcraft_mix::delayed_tick(n.start, clip.delay)), sr) < clip.range.end
-    };
+    let plays = |n: &soundcraft_midi::Note| clip.plays(n.start, tempo, sr);
     let before = notes.to_vec();
     for n in notes.iter_mut() {
         n.start = n.start.saturating_add(into_bar);
@@ -720,7 +799,11 @@ fn humanize_params(p: &Value) -> Result<HumanizeParams> {
         return Err(bad(HUMANIZE, "nothing to change: give velocity, timing or duration above 0"));
     }
     let seed = p.get("seed").and_then(Value::as_u64).unwrap_or(0);
-    Ok(HumanizeParams { opts, seed, indices: p.get("indices").filter(|v| !v.is_null()).map(|_| super::midi::indices(p)) })
+    let indices = match p.get("indices").filter(|v| !v.is_null()) {
+        Some(_) => Some(super::midi::indices(p, HUMANIZE)?),
+        None => None,
+    };
+    Ok(HumanizeParams { opts, seed, indices })
 }
 
 const HUMANIZE: &str = "event.humanize";
@@ -800,8 +883,11 @@ fn humanize(e: &mut Engine, p: &Value) -> Result<Value> {
             continue;
         }
         let Some(ClipContent::Midi { sequence }) = e.session_mut().find_clip_mut(id).map(|c| &mut c.content) else { continue };
-        sequence.notes = notes;
+        let before = std::mem::replace(&mut sequence.notes, notes);
+        let after = sequence.notes.clone();
         let new_of = super::midi::sort_tracked(sequence);
+        // The notes Step Swing moved are known by what they are now: a new length changes that.
+        crate::clip_effects::follow_swing(e.session_mut(), id, (&before, &after), (&[], &[]));
         // Only `indices` gets told where its notes went; every changed clip says where each note went.
         if hp.indices.is_some() {
             indices = targets.iter().filter_map(|&i| new_of.get(i).copied()).collect();
@@ -938,7 +1024,7 @@ fn add_marker(e: &mut Engine, p: &Value) -> Result<Value> {
         (None, Some(p), None) | (None, None, Some(p)) => (p, p),
         _ if kind == MarkerKind::Selection => (sel.start, sel.end),
         _ => {
-            let point = if e.transport.playing { e.transport.position } else { sel.start };
+            let point = if e.transport.playing { e.transport.position } else { crate::playback_range(e.session()).start };
             (point, point)
         }
     };
@@ -1104,38 +1190,101 @@ fn number_param(e: &Engine, p: &Value, key: &str, cmd: &str, own: Option<soundcr
     Ok(Some(n))
 }
 
+/// How long after a marker, while playing, Previous Marker goes to the one before it.
+const JUST_PASSED_SECS: f64 = 0.5;
+
 fn recall_marker(e: &mut Engine, p: &Value) -> Result<Value> {
     let i = marker_index(e, p, "markers.recall")?;
     let s = e.session();
     let Some(m) = s.markers.get(i).cloned() else { return Err(bad("markers.recall", "gone")) };
     let recording = e.transport.recording;
-    let s = e.session_mut();
+    let edit = &mut e.session_mut().edit;
     match m.kind {
-        MarkerKind::Marker => s.edit.selection = soundcraft_time::Range::point(m.start),
-        MarkerKind::Selection => s.edit.selection = soundcraft_time::Range::new(m.start, m.end),
+        MarkerKind::Marker => select_and_play(edit, soundcraft_time::Range::point(m.start)),
+        MarkerKind::Selection => select_and_play(edit, soundcraft_time::Range::new(m.start, m.end)),
         // During a record pass a location without a place leaves the selection and the transport
         // alone: a cue would mark the selection as moved, and Stop would not follow playback.
         MarkerKind::None if recording => return Ok(json!({"at": m.start})),
         MarkerKind::None => {}
     }
-    s.edit.playhead = m.start;
+    edit.playhead = m.start;
     e.transport_requests.push(crate::TransportRequest::Cue(m.start));
     Ok(json!({"at": m.start}))
 }
 
-fn step_marker(e: &mut Engine, dir: i64) -> Result<Value> {
-    let cur = e.session().edit.selection.start;
+/// A marker is a place to edit at and to play from: it sets both selections, also while they are not linked.
+fn select_and_play(edit: &mut soundcraft_model::EditState, range: soundcraft_time::Range) {
+    edit.selection = range;
+    edit.timeline_selection = range;
+}
+
+/// Refuses a jump that would end a take, or one that a Record still waiting in this pass starts.
+fn not_recording(e: &Engine) -> std::result::Result<(), String> {
+    let starting = e.transport_requests.iter().any(|r| matches!(r, crate::TransportRequest::Record | crate::TransportRequest::RecordInto(_)));
+    if e.transport.recording || starting { Err("stop recording first".into()) } else { Ok(()) }
+}
+
+/// Whether the transport plays, and where it is, once the requests still waiting for the host have run: a Stop just
+/// asked for stays a stop, and two quick steps go two markers on. Last, whether that is the moving playhead.
+fn after_requests(e: &Engine) -> (bool, i64, bool) {
+    use crate::TransportRequest as R;
     let s = e.session();
+    let edit = &s.edit;
+    let mut insertion = crate::playback_range(s).start;
+    let (mut playing, mut moving) = (e.transport.playing, e.transport.playing);
+    // By one of the requests: a jump after it is still to come, also when Stop leaves the insertion point elsewhere.
+    let mut stopped = false;
+    let mut at = if playing { e.transport.position } else { insertion };
+    for r in &e.transport_requests {
+        let was = (playing, at);
+        match r {
+            R::Play | R::TogglePlay if !playing => playing = true,
+            R::PlaySelection | R::HalfSpeed => (playing, at) = (true, if playing { insertion } else { at }),
+            R::PlayFrom(to) => (playing, at) = (true, *to),
+            R::PlayRange(range) => (playing, at) = (true, range.start),
+            R::Locate(to) | R::Step(to) | R::GoToEnd(to) | R::Cue(to) if playing || stopped => at = *to,
+            R::ReturnToZero if playing || stopped => at = 0,
+            R::Stop | R::CancelTake | R::Pause | R::TogglePlay if playing => {
+                (playing, stopped) = (false, true);
+                // Play starts at the insertion point again, unless that stays where playback stopped.
+                if edit.insertion_follows_playback {
+                    insertion = at;
+                } else {
+                    at = insertion;
+                }
+            }
+            R::ResetSession => (playing, at) = (false, insertion),
+            _ => {}
+        }
+        moving &= was == (playing, at);
+    }
+    (playing, at, moving)
+}
+
+/// Goes to the next (`dir` > 0) or previous marker, counted from the playhead while playing and
+/// from the insertion point while stopped. Playback goes on from there, past the end of the
+/// selection or loop it started with. Refused while recording, where a jump would end the take.
+fn step_marker(e: &mut Engine, dir: i64) -> Result<Value> {
+    // Here too: a call that passes `at` or another target gets past a command's own check.
+    not_recording(e).map_err(|why| bad(if dir > 0 { "markers.next" } else { "markers.previous" }, why))?;
+    let s = e.session();
+    let (playing, cur, moving) = after_requests(e);
+    let starts = || s.markers.iter().map(|m| m.start);
+    let before = |at: i64| starts().filter(|t| *t < at).max();
     let target = if dir > 0 {
-        s.markers.iter().map(|m| m.start).filter(|t| *t > cur).min()
+        starts().filter(|t| *t > cur).min()
     } else {
-        s.markers.iter().map(|m| m.start).filter(|t| *t < cur).max()
+        // Playback has moved on since the last step back: a marker only just passed is where that
+        // step went, so go to the one before it when there is one.
+        let grace = if moving { s.sample_rate.samples(JUST_PASSED_SECS) } else { 0 };
+        before(cur).map(|near| if cur.saturating_sub(near) <= grace { before(near).unwrap_or(near) } else { near })
     };
     let Some(t) = target else { return Ok(json!({"moved": false})) };
-    let s = e.session_mut();
-    s.edit.selection = soundcraft_time::Range::point(t);
-    s.edit.playhead = t;
-    e.transport_requests.push(crate::TransportRequest::Cue(t));
+    let edit = &mut e.session_mut().edit;
+    select_and_play(edit, soundcraft_time::Range::point(t));
+    edit.playhead = t;
+    use crate::TransportRequest as R;
+    e.transport_requests.push(if playing { R::PlayFrom(t) } else { R::Cue(t) });
     Ok(json!({"at": t}))
 }
 
@@ -1143,6 +1292,30 @@ fn step_marker(e: &mut Engine, dir: i64) -> Result<Value> {
 mod tests {
     use crate::demo::demo_engine;
     use serde_json::json;
+
+    /// A marker is a place to play from as well as to edit at. Unlinked, a new one goes to the playhead, recalling one sets
+    /// both selections, and the next one is counted from the playhead (#1925).
+    #[test]
+    fn unlinked_markers_go_by_the_playhead_and_set_both_selections() {
+        use soundcraft_time::Range;
+        let mut e = crate::Engine::default();
+        let edit = &mut e.session_mut().edit;
+        (edit.selection, edit.timeline_selection, edit.link_timeline_edit) = (Range::point(7), Range::point(10_000), false);
+        for marker in [json!({}), json!({"start": 20_000, "end": 30_000, "kind": "selection"}), json!({"at": 40_000})] {
+            e.execute("markers.add", &marker).unwrap();
+        }
+        assert_eq!(e.session().markers[0].start, 10_000, "a new marker");
+        for (id, params, set) in [
+            ("markers.recall", json!({"number": 2}), Range::new(20_000, 30_000)),
+            ("markers.recall", json!({"number": 1}), Range::point(10_000)),
+            ("markers.next", json!({}), Range::point(20_000)),
+        ] {
+            e.execute(id, &params).unwrap();
+            assert_eq!((e.session().edit.selection, e.session().edit.timeline_selection), (set, set), "{id} {params}");
+        }
+        e.execute("transport.locate", &json!({"at": 15_000})).unwrap();
+        assert_eq!(e.execute("markers.next", &json!({})).unwrap()["at"], 20_000, "from the playhead, not from the edit selection");
+    }
 
     #[test]
     fn grid_ticks_accepts_the_quarter_triplet() {
@@ -1572,7 +1745,7 @@ mod tests {
         clip
     }
 
-    fn notes_of(e: &mut crate::Engine, clip: u64) -> Vec<serde_json::Value> {
+    fn notes_of(e: &mut crate::Engine, clip: impl serde::Serialize) -> Vec<serde_json::Value> {
         e.execute("midi.notes", &json!({"clip": clip})).unwrap()["notes"].as_array().unwrap().clone()
     }
 
@@ -1733,6 +1906,133 @@ mod tests {
         assert_eq!(after, 140.0);
     }
 
+    #[test]
+    fn reverse_with_indices_moves_only_those_notes_and_reports_where_they_went() {
+        let mut e = crate::Engine::default();
+        e.execute("track.new", &json!({"kind": "midi"})).unwrap();
+        let track = e.session().tracks[0].id;
+        let clip = e.execute("midi.new_clip", &json!({"track": track.0})).unwrap()["clip"].clone();
+        for (pitch, start) in [(60, 0), (62, 480), (64, 960), (65, 1440)] {
+            e.execute("midi.note_add", &json!({"clip": clip, "pitch": pitch, "start_ticks": start, "length_ticks": 240})).unwrap();
+        }
+        let notes = |e: &mut crate::Engine| e.execute("midi.notes", &json!({"clip": clip})).unwrap()["notes"].as_array().unwrap().clone();
+        let before = notes(&mut e);
+        let r = e.execute("event.reverse_notes", &json!({"clip": clip, "indices": [1, 3]})).unwrap();
+        let after = notes(&mut e);
+        for unselected in [&before[0], &before[2]] {
+            assert!(after.contains(unselected), "{unselected} moved");
+        }
+        let reported: Vec<&serde_json::Value> = r["indices"].as_array().unwrap().iter().map(|i| &after[i.as_u64().unwrap() as usize]).collect();
+        let pitches: Vec<_> = reported.iter().map(|n| n["pitch"].as_u64().unwrap()).collect();
+        assert_eq!(pitches, [65, 62], "the indices point at the two notes, now in reverse order: {after:?}");
+    }
+
+    /// A MIDI clip with `notes` as `(pitch, start, length)` in ticks, trimmed to end at tick 1920.
+    fn trimmed_clip(notes: &[(u8, i64, i64)]) -> (crate::Engine, serde_json::Value) {
+        let mut e = crate::Engine::default();
+        e.execute("track.new", &json!({"kind": "midi"})).unwrap();
+        let track = e.session().tracks[0].id;
+        let clip = e.execute("midi.new_clip", &json!({"track": track.0, "start": 0, "length": 96_000})).unwrap()["clip"].clone();
+        for (pitch, start, length) in notes {
+            e.execute("midi.note_add", &json!({"clip": clip, "pitch": pitch, "start_ticks": start, "length_ticks": length})).unwrap();
+        }
+        e.execute("edit.trim_clip", &json!({"clip": clip, "end": 48_000})).unwrap();
+        (e, clip)
+    }
+
+    /// Trimming a clip's end keeps the notes past it, silent. They are not part of what is reversed or inverted, also
+    /// when Select All named them.
+    #[test]
+    fn reverse_and_invert_keep_to_the_notes_a_trimmed_clip_plays() {
+        for cmd in ["event.reverse_notes", "event.invert_pitches"] {
+            for select_all in [false, true] {
+                let (mut e, clip) = trimmed_clip(&[(60, 0, 960), (62, 960, 960), (64, 1920, 960), (65, 2880, 960)]);
+                let before = notes_of(&mut e, &clip);
+                let p = if select_all { json!({"clip": clip, "indices": [0, 1, 2, 3]}) } else { json!({"clips": [clip]}) };
+                let reply = e.execute(cmd, &p).unwrap();
+                let new_of = if cmd == "event.reverse_notes" { [1, 0, 2, 3] } else { [0, 1, 2, 3] };
+                assert_eq!(reply["note_map"], json!([{"clip": clip, "new_of": new_of}]), "{cmd} {p}");
+                let after = notes_of(&mut e, &clip);
+                let played: Vec<_> = after.iter().filter(|n| n["start"].as_i64().unwrap() < 1920).map(|n| n["pitch"].as_u64().unwrap()).collect();
+                assert_eq!(played, [62, 60], "{cmd} {p}: {after:?}");
+                assert_eq!(after[2..], before[2..], "{cmd} {p}: the hidden notes stay as they were");
+            }
+        }
+    }
+
+    /// A note held over the clip's end is heard up to it, so that is where the reversed clip begins.
+    #[test]
+    fn reverse_counts_a_note_held_over_the_clips_end_up_to_it() {
+        let (mut e, clip) = trimmed_clip(&[(60, 0, 960), (62, 960, 2880)]);
+        e.execute("event.reverse_notes", &json!({"clips": [clip]})).unwrap();
+        let after = notes_of(&mut e, &clip);
+        let place = |pitch: u64| after.iter().find(|n| n["pitch"] == pitch).map(|n| (n["start"].as_i64().unwrap(), n["length"].as_i64().unwrap()));
+        let ((first, held), (second, short)) = (place(62).unwrap(), place(60).unwrap());
+        assert_eq!((first, first + held, second + short), (0, second, 1920), "one after the other, up to the clip's end: {after:?}");
+
+        // Alone, such a note stays where it is and as long as it was: nothing changes.
+        let (mut e, clip) = trimmed_clip(&[(62, 0, 2880)]);
+        let (before, history) = (notes_of(&mut e, &clip), e.undo_history());
+        e.execute("event.reverse_notes", &json!({"clips": [clip]})).unwrap();
+        assert_eq!((notes_of(&mut e, &clip), e.undo_history()), (before, history));
+    }
+
+    /// Polyphonic aftertouch follows its note as with Transpose and Quantize. The pedal stays in place.
+    #[test]
+    fn reverse_and_invert_take_aftertouch_along_and_leave_the_pedal() {
+        use soundcraft_midi::{CtrlEvent, CtrlKind};
+        for (cmd, expected) in [("event.reverse_notes", (60, 960 + 100)), ("event.invert_pitches", (62, 100))] {
+            let (mut e, clip) = trimmed_clip(&[(60, 0, 960), (62, 960, 960)]);
+            let id = super::ClipId(clip.as_u64().unwrap());
+            let ctrl = |tick, kind| CtrlEvent { tick, channel: 0, kind, value: 90 };
+            let seq = crate::cmd::midi::seq_mut(&mut e, id, "test").unwrap();
+            seq.ctrls = vec![ctrl(0, CtrlKind::Cc(64)), ctrl(100, CtrlKind::PolyPressure(60))];
+            e.execute(cmd, &json!({"clips": [clip]})).unwrap();
+            let ctrls = &crate::cmd::midi::seq_ref(&e, id, "test").unwrap().ctrls;
+            let at = |found: fn(CtrlKind) -> Option<u8>| ctrls.iter().find_map(|c| found(c.kind).map(|key| (key, c.tick)));
+            assert_eq!(at(|k| if let CtrlKind::PolyPressure(key) = k { Some(key) } else { None }), Some(expected), "{cmd}: {ctrls:?}");
+            assert_eq!(at(|k| if let CtrlKind::Cc(n) = k { Some(n) } else { None }), Some((64, 0)), "{cmd}: {ctrls:?}");
+        }
+    }
+
+    #[test]
+    fn reverse_or_invert_that_changes_nothing_leaves_no_undo_step_and_keeps_redo() {
+        let mut e = crate::Engine::default();
+        e.execute("track.new", &json!({"kind": "midi"})).unwrap();
+        let track = e.session().tracks[0].id;
+        let clip = e.execute("midi.new_clip", &json!({"track": track.0})).unwrap()["clip"].clone();
+        for (pitch, start) in [(60, 0), (64, 480)] {
+            e.execute("midi.note_add", &json!({"clip": clip, "pitch": pitch, "start_ticks": start, "length_ticks": 240})).unwrap();
+        }
+        assert!(e.undo(), "Redo now holds the second note");
+        // A clip loaded with controllers out of order must also stay as it was.
+        let id = super::ClipId(clip.as_u64().unwrap());
+        let seq = crate::cmd::midi::seq_mut(&mut e, id, "test").unwrap();
+        let pedal = |tick, value| soundcraft_midi::CtrlEvent { tick, channel: 0, kind: soundcraft_midi::CtrlKind::Cc(64), value };
+        seq.ctrls = vec![pedal(100, 0), pedal(0, 127)];
+        let (history, revision) = (e.undo_history(), e.revision);
+        // With one note, the note alone, the whole clip or no notes at all stay as they are.
+        for (cmd, p) in [
+            ("event.invert_pitches", json!({"clip": clip, "indices": [0]})),
+            ("event.reverse_notes", json!({"clip": clip, "indices": [0]})),
+            ("event.reverse_notes", json!({"clip": clip, "indices": []})),
+            ("event.invert_pitches", json!({"clip": clip, "indices": [1]})),
+            ("event.invert_pitches", json!({"clips": [clip]})),
+            ("event.reverse_notes", json!({"clips": [clip]})),
+            // The other MIDI operations share the path.
+            ("event.transpose", json!({"clips": [clip], "semitones": 0})),
+            ("event.quantize", json!({"clips": [clip], "strength": 0})),
+            ("event.change_velocity", json!({"clips": [clip], "add": 0})),
+            ("event.change_duration", json!({"clips": [clip], "add": 0})),
+        ] {
+            let reply = e.execute(cmd, &p).unwrap();
+            assert_eq!(reply["note_map"], json!([{"clip": clip, "new_of": [0]}]), "{cmd} {p}");
+            assert_eq!(e.revision, revision, "{cmd} {p} touched the session");
+            assert_eq!(e.undo_history(), history, "{cmd} {p} added an undo step");
+            assert!(e.can_redo(), "{cmd} {p} dropped Redo");
+        }
+    }
+
     /// The Tempo Operations window says that it works on the edit selection, and Scale changed every tempo of the session.
     #[test]
     fn tempo_scale_is_bounded_by_its_range() {
@@ -1858,6 +2158,144 @@ mod tests {
         reopened.execute("session.open", &json!({"path": path.to_string_lossy()})).unwrap();
         assert_eq!(track_of(&reopened), Some(a), "save and reopen keep the marker on its track");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Every request that moves or starts playback counts before the host has done it, and so does a Record that keeps
+    /// the selection it was asked with.
+    #[test]
+    fn marker_steps_count_from_every_waiting_move() {
+        use crate::TransportRequest as R;
+        let mut e = crate::Engine::default();
+        for at in [2_000, 6_000, 10_000] {
+            e.execute("markers.add", &json!({"at": at})).unwrap();
+        }
+        let range = soundcraft_time::Range::new(7_000, 9_000);
+        e.transport.playing = true;
+        for waiting in [R::Locate(7_000), R::Step(7_000), R::GoToEnd(7_000), R::Cue(7_000), R::PlayRange(range)] {
+            let said = format!("{waiting:?}");
+            e.transport_requests = vec![waiting];
+            assert_eq!(e.execute("markers.next", &json!({})).unwrap()["at"], 10_000, "{said}");
+        }
+        for waiting in [R::Record, R::RecordInto(range)] {
+            let said = format!("{waiting:?}");
+            e.transport_requests = vec![waiting];
+            assert!(e.execute("markers.next", &json!({})).is_err(), "{said}");
+        }
+        // Cancel Record Take stops playback, as Stop does: the step doesn't start it again.
+        e.session_mut().edit.selection = soundcraft_time::Range::point(0);
+        e.transport_requests = vec![R::CancelTake];
+        e.execute("markers.next", &json!({})).unwrap();
+        assert!(matches!(e.transport_requests.last(), Some(R::Cue(_))), "{:?}", e.transport_requests);
+        // Playback about to start goes on from the marker, as when it runs already.
+        e.transport.playing = false;
+        for waiting in [R::PlayRange(range), R::HalfSpeed, R::PlaySelection] {
+            e.session_mut().edit.selection = soundcraft_time::Range::point(7_000);
+            let said = format!("{waiting:?}");
+            e.transport_requests = vec![waiting];
+            e.execute("markers.next", &json!({})).unwrap();
+            assert_eq!(e.transport_requests.last(), Some(&R::PlayFrom(10_000)), "{said}");
+            assert!(e.will_play(), "{said}");
+        }
+    }
+
+    /// #2893: while playing, Next and Previous Marker count from what is heard, not from the edit cursor.
+    #[test]
+    fn next_and_previous_marker_count_from_the_playhead_while_playing() {
+        let mut e = crate::Engine::default();
+        let second = e.session().sample_rate.samples(1.0);
+        for at in [2, 6, 10] {
+            e.execute("markers.add", &json!({"at": at * second})).unwrap();
+        }
+        e.session_mut().edit.selection = soundcraft_time::Range::point(0);
+        e.transport.playing = true;
+        let mut step = |id: &str, position: i64| {
+            e.transport_requests.clear();
+            e.transport.position = position;
+            e.execute(id, &json!({})).unwrap()["at"].as_i64().map(|at| at / second)
+        };
+        assert_eq!(step("markers.next", 4 * second), Some(6), "not back to 2");
+        assert_eq!(step("markers.previous", 9 * second), Some(6));
+        assert_eq!(step("markers.previous", 6 * second + second / 4), Some(2), "a repeated step back isn't caught by playback moving on");
+        assert_eq!(step("markers.previous", 2 * second + second / 4), Some(2), "the first marker has none before it");
+        assert_eq!(step("markers.next", 11 * second), None, "nothing after the last marker");
+
+        // Two steps before the host moves the playhead go two markers on.
+        e.transport_requests.clear();
+        e.transport.position = 0;
+        e.execute("markers.next", &json!({})).unwrap();
+        assert_eq!(e.execute("markers.next", &json!({})).unwrap()["at"].as_i64(), Some(6 * second));
+
+        // Two steps back too, with no marker skipped.
+        e.transport_requests.clear();
+        e.transport.position = 11 * second;
+        e.execute("markers.previous", &json!({})).unwrap();
+        assert_eq!(e.execute("markers.previous", &json!({})).unwrap()["at"].as_i64(), Some(6 * second));
+
+        // Playback goes on from the marker, past the end of the selection or loop it started with.
+        assert_eq!(e.transport_requests.last(), Some(&crate::TransportRequest::PlayFrom(6 * second)));
+
+        // Stop and Play before the host has done either: playback starts at the insertion point again, so the
+        // marker after that one is next, not the one after the playhead.
+        let restart = |e: &mut crate::Engine, follows: bool| {
+            e.session_mut().edit.insertion_follows_playback = follows;
+            e.session_mut().edit.selection = soundcraft_time::Range::point(0);
+            e.transport.position = 9 * second;
+            e.transport_requests = vec![crate::TransportRequest::Stop, crate::TransportRequest::Play];
+            e.execute("markers.next", &json!({})).unwrap()["at"].as_i64().map(|at| at / second)
+        };
+        assert_eq!(restart(&mut e, false), Some(2));
+        assert_eq!(restart(&mut e, true), Some(10), "the insertion point stays where playback stopped");
+        // Play Selection after it starts where that Stop left the insertion point, too.
+        e.session_mut().edit.selection = soundcraft_time::Range::point(0);
+        e.transport.position = 9 * second;
+        e.transport_requests = vec![crate::TransportRequest::Stop, crate::TransportRequest::Play, crate::TransportRequest::PlaySelection];
+        assert_eq!(e.execute("markers.next", &json!({})).unwrap()["at"].as_i64(), Some(10 * second));
+        // Only a Stop: two steps still go two markers on.
+        e.transport_requests = vec![crate::TransportRequest::Stop];
+        e.session_mut().edit.insertion_follows_playback = true;
+        e.transport.position = second;
+        e.execute("markers.next", &json!({})).unwrap();
+        assert_eq!(e.execute("markers.next", &json!({})).unwrap()["at"].as_i64(), Some(6 * second));
+        assert_eq!(e.transport_requests.last(), Some(&crate::TransportRequest::Cue(6 * second)));
+
+        // A take isn't moved, whatever the call passes.
+        e.transport_requests = vec![crate::TransportRequest::Record];
+        for id in ["markers.next", "markers.previous"] {
+            assert!(e.execute(id, &json!({"at": 0})).is_err());
+        }
+        assert_eq!(e.transport_requests.len(), 1);
+
+        // Of two markers just passed, only the nearer one is skipped.
+        e.execute("markers.add", &json!({"at": 6 * second - second / 5})).unwrap();
+        e.transport_requests.clear();
+        e.transport.position = 6 * second + second / 5;
+        assert_eq!(e.execute("markers.previous", &json!({})).unwrap()["at"].as_i64(), Some(6 * second - second / 5));
+
+        // Return to Zero just before counts: the next marker is the first one.
+        e.transport_requests.clear();
+        e.transport.position = 9 * second;
+        e.execute("transport.rtz", &json!({})).unwrap();
+        assert_eq!(e.execute("markers.next", &json!({})).unwrap()["at"].as_i64(), Some(2 * second));
+
+        // A Stop just before stays a stop.
+        e.transport_requests.clear();
+        e.execute("transport.stop", &json!({})).unwrap();
+        e.execute("markers.next", &json!({})).unwrap();
+        assert!(matches!(e.transport_requests.last(), Some(crate::TransportRequest::Cue(_))), "{:?}", e.transport_requests);
+
+        // A take isn't moved, nor one about to start.
+        e.transport_requests.clear();
+        e.transport.recording = true;
+        assert!(e.execute("markers.next", &json!({})).is_err());
+        e.transport.recording = false;
+        e.transport_requests.push(crate::TransportRequest::Record);
+        assert!(e.execute("markers.next", &json!({})).is_err());
+        e.transport_requests.clear();
+
+        // Stopped, they count from the edit cursor as before, however close the marker is.
+        e.transport.playing = false;
+        e.session_mut().edit.selection = soundcraft_time::Range::point(6 * second + 1);
+        assert_eq!(e.execute("markers.previous", &json!({})).unwrap()["at"].as_i64(), Some(6 * second));
     }
 
     fn marker(e: &crate::Engine, r: &serde_json::Value) -> soundcraft_model::MemoryLocation {

@@ -48,7 +48,31 @@ impl StreamedAudio {
         match self.0 {}
     }
 
+    pub fn playback_error(&self) -> bool {
+        match self.0 {}
+    }
+
     pub fn whole_reads(&self) -> u64 {
+        match self.0 {}
+    }
+
+    pub fn cached_bytes(&self) -> usize {
+        match self.0 {}
+    }
+
+    pub fn overview_bytes(&self) -> usize {
+        match self.0 {}
+    }
+
+    pub fn misses(&self) -> u64 {
+        match self.0 {}
+    }
+
+    pub fn read_failures(&self) -> u64 {
+        match self.0 {}
+    }
+
+    pub fn background_failures(&self) -> u64 {
         match self.0 {}
     }
 
@@ -95,6 +119,8 @@ pub fn source_span(audio: &SourceAudio, start: usize, len: usize) -> Result<Vec<
     Ok(audio.buffer.channels.iter().map(|c| c.iter().skip(start).take(len).copied().collect()).collect())
 }
 
+pub fn hand_over(_: &SourceAudio, _: &SourceAudio) {}
+
 pub fn cue_streams(_: &soundcraft_model::Session, _: &[soundcraft_time::Samples]) {}
 
 pub fn prime_streams(_: &soundcraft_model::Session, _: soundcraft_time::Samples, _: Option<soundcraft_time::Samples>) {}
@@ -139,6 +165,10 @@ pub fn read_failures_since(_: &soundcraft_model::Session, _: soundcraft_time::Ra
 
 pub fn registry_misses() -> u64 {
     0
+}
+
+pub fn disk_trouble() -> crate::DiskTrouble {
+    crate::DiskTrouble::default()
 }
 
 pub fn playback_reading() -> bool {

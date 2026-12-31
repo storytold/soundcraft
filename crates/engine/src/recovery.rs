@@ -124,6 +124,23 @@ impl Recovery {
             self.settle();
         }
     }
+
+    /// Wait for the newest autosaved changes to be written (retrying once on failure when an
+    /// autosaver is running), and return the autosave folder holding them or the error.
+    pub fn flush(&mut self) -> std::result::Result<Option<PathBuf>, String> {
+        if self.keeper != Keeper::Commands {
+            return Ok(None);
+        }
+        if self.saver.is_some() {
+            self.write_last();
+        } else {
+            self.check();
+        }
+        if let Some(why) = &self.error {
+            return Err(why.clone());
+        }
+        Ok(self.saver.as_ref().map(|(folder, _)| folder.clone()))
+    }
 }
 
 impl Drop for Recovery {
@@ -183,7 +200,7 @@ pub fn keep_changes(e: &mut Engine) {
     let dirty = e.is_dirty();
     if replaced && e.recovery.recovered {
         e.recovery.leave();
-    } else if replaced || !dirty {
+    } else if replaced || (!dirty && !e.needs_recovery_copy()) {
         e.recovery.release();
     }
     if !dirty {
@@ -308,14 +325,17 @@ pub fn target(e: &Engine, cmd: &str, p: &Value, unsaved: bool) -> Result<Leftove
 /// is autosaved again.
 pub(crate) fn open(e: &mut Engine, left: &Leftover) -> Result<Value> {
     let claim = autosave::claim(left)?;
-    let (missing, kept) = autosave::recover_with_status(e, left)?;
-    // Unsaved work in the session before was dropped on request (`replace`).
-    e.recovery.recovered = false;
+    // A scoped save can leave the document clean with only its autosave
+    // confirmed. Switching to another recovery does not confirm that save.
+    let keep_current = e.needs_recovery_copy();
+    let (missing, kept) = claim.recover(e)?;
+    e.recovery.recovered = keep_current;
     keep_changes(e);
     e.recovery.recovered = e.recovery.keeper == Keeper::Commands;
     e.recovery.settle();
     let safe = e.recovery.keeper == Keeper::Commands && e.recovery.error.is_none();
-    let removed = safe && kept.is_none() && missing.is_empty() && claim.discard();
+    let replacement = e.recovery.saver.as_ref().map(|(_, writer)| writer.replacement());
+    let removed = safe && kept.is_none() && missing.is_empty() && claim.retire_replaced(e, replacement);
     let mut answer = opened(e, left, &missing, kept, removed);
     if let Some(why) = e.recovery.error() {
         answer["autosave_error"] = json!(why);
