@@ -17,14 +17,9 @@ const KNOWN_UNREACHED: &[&str] = &[
     "edit.paste_clip_gain",
     "event.midi_note",
     "file.bounce_stems",
-    "markers.next",
-    "markers.previous",
-    "mix.clear_mutes",
     "mix.insert_move",
     "mix.phase_invert",
     "mix.send_surround_pan",
-    "options.post_roll",
-    "options.pre_roll",
     "setup.reset_edit_state",
     "track.load_preset",
     "track.pin",
@@ -193,6 +188,31 @@ fn remove_sync_point_follows_identify_and_is_greyed_out_without_a_point() {
     assert!(!menus::item_state(&app, path, id.as_deref()).0, "the selected Kick clip has no sync point yet");
     app.engine.execute("clip.identify_sync_point", &serde_json::json!({})).unwrap();
     assert!(menus::item_state(&app, path, id.as_deref()).0);
+}
+
+#[test]
+fn preferences_is_greyed_out_while_unsaved_work_is_offered() {
+    let mut app = soundcraft_ui_egui::SoundApp::new(soundcraft_engine::demo::demo_engine(), None, soundcraft_ui_egui::Services::default());
+    let preferences = |app: &soundcraft_ui_egui::SoundApp| menus::item_state(app, "Setup > Preferences...", Some("setup.preferences")).0;
+    assert!(preferences(&app));
+    let dir = tempfile::tempdir().unwrap();
+    let writer = soundcraft_engine::autosave::Autosaver::new(dir.path().to_path_buf());
+    writer.write(app.engine.session_arc(), None, None);
+    writer.close(true);
+    writer.flush().unwrap();
+    drop(writer);
+    app.leftovers.extend(soundcraft_engine::autosave::leftovers(dir.path()));
+    assert_eq!(app.leftovers.len(), 1);
+    assert!(!preferences(&app), "Recover Unsaved Work is modal");
+}
+
+#[test]
+fn preferences_is_greyed_out_while_a_framework_dialog_is_open() {
+    let mut app = soundcraft_ui_egui::SoundApp::new(soundcraft_engine::demo::demo_engine(), None, soundcraft_ui_egui::Services::default());
+    let preferences = |app: &soundcraft_ui_egui::SoundApp| menus::item_state(app, "Setup > Preferences...", Some("setup.preferences")).0;
+    assert!(preferences(&app));
+    app.framework_dialogs.open(craft_update::stack_dialogs::UpdateCheckDialog::new("0.0.0"));
+    assert!(!preferences(&app), "the update check's dialog is modal");
 }
 
 #[test]
