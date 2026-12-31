@@ -3774,6 +3774,36 @@ fn a_wav_too_long_to_convert_does_not_refuse_the_song_for_its_layout() {
     }
 }
 
+/// A missing WAV that would be too long to convert can't come online later, so it is left out and doesn't decide the channels of its track:
+/// the clip of another missing WAV there stays. Its own edits are counted as skipped, not as kept.
+#[cfg(any(unix, windows))]
+#[test]
+fn a_missing_wav_too_long_to_convert_has_no_say_in_its_track() {
+    use craft_aaf::{model::Document, time::FrameRate, time::Tick};
+    for items in [vec![cut(0, 0, 10), cut(1, 0, 10)], vec![cut(1, 0, 10), cut(0, 0, 10)]] {
+        let f = DocAaf::new();
+        let mut endless = f.source("Endless.wav", 48_000, false);
+        (endless.sample_rate, endless.channels, endless.file_channels) = (44_100, 2, 2);
+        endless.length = Tick::from_units(1i64 << 28, 44_100);
+        let sources = vec![endless, f.source("Gone.wav", 48_000, false), f.source("Here.wav", 48_000, false)];
+        let mut c = sound_composition("Song", FrameRate::FPS_25, items);
+        c.tracks.push(craft_aaf::model::CTrack { name: "A2".into(), number: 2, items: vec![cut(2, 0, 10)], ..c.tracks[0].clone() });
+        f.write(&Document { compositions: vec![c], sources, ..Default::default() });
+        for gone in ["Endless.wav", "Gone.wav"] {
+            std::fs::remove_file(f.dir.join(gone)).unwrap();
+        }
+        let mut e = Engine::default();
+        let p = e.execute("file.preview_aaf", &json!({"path": f.path(), "media_dir": f.dir})).unwrap();
+        let notes: Vec<_> = p["plan"]["warnings"].as_array().unwrap().iter().filter_map(serde_json::Value::as_str).collect();
+        let says = |file: &str, what: &str| notes.iter().any(|n| n.contains(file) && n.contains(what));
+        assert!(says("Endless.wav", "too long to convert") && !says("Endless.wav", "kept without sound"), "{notes:?}");
+        assert!(says("Gone.wav", "1 edit(s) kept without sound"), "{notes:?}");
+        e.execute("file.import_aaf", &json!({"plan": p["plan"], "media_dir": f.dir, "selected": [0, 1]})).unwrap();
+        let track = &e.session().tracks[0];
+        assert_eq!((track.channels(), track.clips().len()), (1, 1));
+    }
+}
+
 /// Takes every locator as a stereo WAV, so a damaged copy is read as far as it goes.
 struct AnyMedia;
 impl MediaResolver for AnyMedia {
