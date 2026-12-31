@@ -2461,6 +2461,13 @@ impl Engine {
         self.same_sound = Some((track, slot));
     }
 
+    /// The tracks whose insert in `slot` takes a value set on the one of `track`. With `same_sound` the plugin reported it
+    /// by itself: it doesn't reach a track a freeze holds the sound of, which it would unfreeze.
+    pub fn insert_followers(&self, track: TrackId, slot: usize, same_sound: bool) -> Vec<TrackId> {
+        let Some(plugin) = freeze::plugin(&self.doc, track, slot) else { return Vec::new() };
+        cmd::linked_inserts(&self.doc, track, slot, &plugin.plugin, same_sound).0
+    }
+
     /// The command now running stores settings `plugin` may have changed without saying what: if that
     /// unfreezes tracks, this is why.
     pub(crate) fn maybe_changed(&mut self, plugin: String) {
