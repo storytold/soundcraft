@@ -3,7 +3,7 @@
 
 use craft_audio::AudioBuffer;
 use soundcraft_dsp::pan::PanLaw;
-use soundcraft_mix::{MAX_MAIN_CHANNELS, MixEngine, main_channels};
+use soundcraft_mix::{MAX_MAIN_CHANNELS, MixEngine, main_channels, render_bus};
 use soundcraft_model::{BusId, ChannelFormat, Clip, Route, SEND_SLOTS, SendSlot, Session, SourceAudio, SourceId, SurroundPan, TrackId, TrackKind};
 use std::sync::Arc;
 
@@ -278,8 +278,14 @@ fn sends_beyond_ten_slots_remain_audible_and_live() {
 
 #[test]
 fn oversized_internal_route_keeps_sixteen_channels_with_valid_capture() {
-    let fixture = fixture(ChannelFormat::Ambisonics(7), ChannelFormat::Ambisonics(7));
-    check(&mut engine(), &fixture, &signal(64)[..MAX_MAIN_CHANNELS]);
+    let mut fixture = fixture(ChannelFormat::Ambisonics(7), ChannelFormat::Ambisonics(7));
+    let pcm = signal(64);
+    check(&mut engine(), &fixture, &pcm[..MAX_MAIN_CHANNELS]);
+
+    // Main stops at 16, but both sends must add into every bus channel, even in the last short block.
+    fixture.session.track_mut(fixture.source).unwrap().mixer.sends[1] = Some(send(fixture.bus));
+    let bus = render_bus(&fixture.session, fixture.bus, soundcraft_time::Range::new(0, FRAMES as i64), 64);
+    assert_pcm(&bus, &scaled(&pcm, 2.0));
 }
 
 #[test]

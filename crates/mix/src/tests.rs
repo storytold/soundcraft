@@ -4638,6 +4638,18 @@ fn surround_upmix_and_downmix_between_layouts() {
     assert!((e_ls - x(4).powi(2)).abs() < 1e-5, "Ls energy is preserved");
 }
 
+/// A send mixed straight onto a bus can follow another contribution in the same buffer.
+#[test]
+fn a_wide_send_adds_to_every_channel_only_inside_its_span() {
+    let format = ChannelFormat::Ambisonics(7);
+    let input: Vec<_> = (1..=64).map(|c| vec![c as f32 / 64.0; 3]).collect();
+    let mut bus = vec![vec![0.25; 3]; 64];
+    assert!(add_matching_send(&input, format, &mut bus, format, 1..2, 0.5));
+    for (c, channel) in bus.iter().enumerate() {
+        assert_eq!(channel.as_slice(), [0.25, 0.25 + (c + 1) as f32 / 128.0, 0.25], "channel {}", c + 1);
+    }
+}
+
 #[test]
 fn every_channel_of_a_higher_order_ambisonics_track_reaches_its_bus() {
     for order in 1..=7 {
