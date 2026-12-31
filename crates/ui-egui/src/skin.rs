@@ -25,6 +25,7 @@ pub(crate) enum Window {
     Dynamics,
     Equalizer,
     Gate,
+    SingleBand,
 }
 
 impl Window {
@@ -33,7 +34,7 @@ impl Window {
         match self {
             Self::Dynamics => Some(&COMPRESSOR),
             Self::Gate => Some(&GATE),
-            Self::Equalizer => None,
+            Self::Equalizer | Self::SingleBand => None,
         }
     }
 
@@ -43,6 +44,7 @@ impl Window {
             Self::Dynamics => &[(14.0, false), (20.0, false), (25.0, false), (25.0, true)],
             Self::Gate => &[(14.0, false), (25.0, false), (25.0, true)],
             Self::Equalizer => &[(18.0, false), (20.0, false), (22.0, true), (12.0, true), (22.0, false), (12.0, false)],
+            Self::SingleBand => &[(25.0, true), (25.0, false), (13.0, true), (15.0, false)],
         }
     }
 }
@@ -132,6 +134,10 @@ impl Picture {
             (Art::Wear(Window::Gate), false, true) => art!("wear-gate-metal-light"),
             (Art::Wear(Window::Gate), true, false) => art!("wear-gate-hardware-dark"),
             (Art::Wear(Window::Gate), true, true) => art!("wear-gate-hardware-light"),
+            (Art::Wear(Window::SingleBand), false, false) => art!("wear-eq1-metal-dark"),
+            (Art::Wear(Window::SingleBand), false, true) => art!("wear-eq1-metal-light"),
+            (Art::Wear(Window::SingleBand), true, false) => art!("wear-eq1-hardware-dark"),
+            (Art::Wear(Window::SingleBand), true, true) => art!("wear-eq1-hardware-light"),
             (Art::Meter, false, false) => art!("meter-metal-dark"),
             (Art::Meter, false, true) => art!("meter-metal-light"),
             (Art::Meter, true, false) => art!("meter-hardware-dark"),
@@ -835,6 +841,7 @@ mod tests {
                 Art::Wear(Window::Dynamics),
                 Art::Wear(Window::Equalizer),
                 Art::Wear(Window::Gate),
+                Art::Wear(Window::SingleBand),
                 Art::Meter,
                 Art::Glass,
                 Art::Parts,

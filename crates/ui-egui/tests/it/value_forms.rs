@@ -358,6 +358,23 @@ fn add_key_change_at_an_occupied_position_still_adds() {
     assert!(keys[0].1.ends_with("minor"), "{keys:?}");
 }
 
+/// The + beside the Key ruler's name adds as the menu item does, also where a change sits at the insertion point.
+#[test]
+fn the_key_rulers_add_key_still_adds_at_an_occupied_position() {
+    let mut h = harness(|app| {
+        app.run("view.ruler", json!({"ruler": "key", "visible": true})).unwrap();
+        app.run("event.add_key_change", json!({"key": "Db major", "at": 96_000})).unwrap();
+        app.run("edit.select", json!({"start": 96_000})).unwrap();
+    });
+    h.get_by_role_and_label(Role::Button, "Add Key Change").click();
+    h.run_steps(3);
+    h.state_mut().run("event.key_change_remove", json!({"at": 96_000})).unwrap();
+    h.run_steps(3);
+    h.get_by_role_and_label(Role::Button, "OK").click();
+    h.run_steps(3);
+    assert_eq!(h.state().engine.session().key_signatures, [(96_000, "Db major".to_owned())]);
+}
+
 /// Opens Elastic Properties from its menu item for the first clips of the demo's `tracks`, once `before` has run on them.
 fn elastic_form(tracks: &[&str], before: impl FnOnce(&mut SoundApp, &[ClipId])) -> (AppHarness, Vec<ClipId>) {
     let mut clips = Vec::new();

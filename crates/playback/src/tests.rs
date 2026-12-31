@@ -401,6 +401,7 @@ pub(crate) fn spike_session(spike_at: usize) -> (Arc<Shared>, AudioState, Sender
         heard: Default::default(),
         audition: Default::default(),
         preview: Default::default(),
+        unplayable: Default::default(),
     });
     let (tx, rx) = channel();
     let st = AudioState::new(rx, Arc::clone(&shared), Arc::new(s), 48_000.0, channel().0);
@@ -486,6 +487,32 @@ fn named_output_uses_its_physical_channel_and_remaps_on_session_edit() {
     publish(&mut side, &tx, session);
     audio.fill(&mut frames, 10);
     assert!(frames.iter().all(|sample| *sample == 0.0), "a path that does not fit must not play on the wrong port");
+}
+
+/// The AFL/PFL listen bus reaches the meter snapshot the UI and agents read, on its path's channels.
+#[test]
+fn the_listen_bus_is_metered_in_the_snapshot() {
+    use soundcraft_model::{ChannelFormat, OutputPath};
+    let (shared, mut audio, tx, track) = spike_session(0);
+    let mut side = Side::new(48_000.0, channel().1);
+    audio.set_hardware_channels(4);
+    let mut session = (**audio.session).clone();
+    session.outputs.push(OutputPath { name: "Phones".into(), first_channel: 2, format: ChannelFormat::Stereo });
+    session.edit.flags.insert(format!("{}=Phones", soundcraft_mix::AFL_PFL_PATH_KEY));
+    session.edit.solo_mode = "afl".into();
+    publish(&mut side, &tx, session.clone());
+    let mut frames = [0.0; 4 * 512];
+    let mut ui = MeterSnapshot::default();
+    audio.fill(&mut frames, 4);
+    take_meter_snapshot(&mut shared.meters.lock().unwrap(), &mut ui);
+    assert!(ui.listen.iter().all(|p| *p == 0.0), "nothing soloed, nothing listened");
+    session.track_mut(track).unwrap().mixer.solo = true;
+    publish(&mut side, &tx, session);
+    for _ in 0..4 {
+        audio.fill(&mut frames, 4);
+    }
+    assert!(take_meter_snapshot(&mut shared.meters.lock().unwrap(), &mut ui));
+    assert!(ui.listen[0] > 0.005 && ui.listen[1] > 0.005, "{:?}", &ui.listen[..2]);
 }
 
 /// Outputs on further devices leave the main mix as the main device plays it: folded to what that
@@ -657,6 +684,7 @@ fn tone_session() -> (Arc<Shared>, AudioState, Sender<Cmd>) {
         heard: Default::default(),
         audition: Default::default(),
         preview: Default::default(),
+        unplayable: Default::default(),
     });
     let (tx, rx) = channel();
     let st = AudioState::new(rx, Arc::clone(&shared), Arc::new(s), 48_000.0, channel().0);
@@ -895,6 +923,7 @@ fn a_block_that_panics_goes_silent_and_is_reported_once() {
         heard: Default::default(),
         audition: Default::default(),
         preview: Default::default(),
+        unplayable: Default::default(),
     };
     let fault = Fault::default();
     let mut out = [0.5f32; 8];
@@ -1173,6 +1202,7 @@ fn underruns_and_late_callbacks_are_counted_until_taken() {
     assert!(!f.gone.load(Ordering::Relaxed), "an underrun is not a lost device");
     assert_eq!(f.take_health(), h);
     assert_eq!(f.health(), AudioHealth::default());
+    assert_eq!(f.dropouts(), 2, "a recording's own count goes on");
     f.note_callback(Duration::from_millis(2), 512, 48_000.0);
     assert_eq!(f.health().callbacks, 1);
     assert!(!f.note_stream_error(&error(cpal::ErrorKind::DeviceNotAvailable)), "a lost device is not an underrun");
@@ -1192,6 +1222,7 @@ fn audio_state_plays_and_stops_at_end() {
         heard: Default::default(),
         audition: Default::default(),
         preview: Default::default(),
+        unplayable: Default::default(),
     });
     let (tx, rx) = channel();
     let mut st = AudioState::new(rx, Arc::clone(&shared), s, 48_000.0, channel().0);
@@ -1215,6 +1246,7 @@ fn short_device_callbacks_render_short_mix_blocks() {
         heard: Default::default(),
         audition: Default::default(),
         preview: Default::default(),
+        unplayable: Default::default(),
     });
     let (tx, rx) = channel();
     let mut st = AudioState::new(rx, Arc::clone(&shared), s, 48_000.0, channel().0);
@@ -1259,6 +1291,7 @@ fn audio_output_state_with(
         heard: Default::default(),
         audition: Default::default(),
         preview: Default::default(),
+        unplayable: Default::default(),
     });
     let (tx, rx) = channel();
     let st = AudioState::new(rx, shared, Arc::new(s), 48_000.0, channel().0);
@@ -2008,6 +2041,7 @@ fn surround_main_maps_to_device_channels_or_folds_down() {
         heard: Default::default(),
         audition: Default::default(),
         preview: Default::default(),
+        unplayable: Default::default(),
     });
     let (tx, rx) = channel();
     let mut st = AudioState::new(rx, Arc::clone(&shared), Arc::clone(&s), 48_000.0, channel().0);
@@ -2046,6 +2080,7 @@ fn instances_arrive_with_the_session_and_leave_through_the_return_channel() {
         heard: Default::default(),
         audition: Default::default(),
         preview: Default::default(),
+        unplayable: Default::default(),
     });
     let (tx, rx) = channel();
     let (gtx, grx) = channel();
@@ -2363,6 +2398,7 @@ fn the_audio_state_comes_back_even_when_the_callback_is_released_late_on_another
         heard: Default::default(),
         audition: Default::default(),
         preview: Default::default(),
+        unplayable: Default::default(),
     });
     let session = Arc::new(Session::new("t", soundcraft_time::SampleRate::new(48_000).unwrap()));
     let st = AudioState::new(channel().1, shared, session, 48_000.0, channel().0);
@@ -2392,6 +2428,7 @@ fn sessions_stop_going_out_once_the_audio_state_has_come_back_but_removed_editor
             heard: Default::default(),
             audition: Default::default(),
             preview: Default::default(),
+            unplayable: Default::default(),
         })
     };
     let (tx, rx) = channel();
@@ -2470,6 +2507,7 @@ fn dropping_the_player_closes_its_editors_on_the_dropping_thread() {
         heard: Default::default(),
         audition: Default::default(),
         preview: Default::default(),
+        unplayable: Default::default(),
     });
     let (tx, rx) = channel();
     let (gtx, grx) = channel();
@@ -2998,6 +3036,29 @@ impl PluginEditor for Dirty {
     }
 }
 
+/// A slot replaced since its instance was made still holds the old plugin's editor: its picture isn't taken for the
+/// new plugin.
+#[test]
+fn an_editor_picture_comes_only_from_the_plugin_asked_for() {
+    let mut side = Side::new(48_000.0, channel().1);
+    let k = (TrackId(1), 0);
+    side.shadow.insert(k, ("clap:old".to_string(), 2, true));
+    side.editors.insert(k, Box::new(Dirty(false)));
+    let replaced = side.capture(k, "clap:new").unwrap_err();
+    assert!(replaced.contains("still loading"), "{replaced}");
+    let same = side.capture(k, "clap:old").unwrap_err();
+    assert!(!same.contains("still loading"), "the right plugin reaches its editor: {same}");
+    let built_in = side.capture((TrackId(2), 0), "gain").unwrap_err();
+    assert!(built_in.contains("no window"), "a built-in plugin never loads here: {built_in}");
+    // A hosted plugin replaced by a built-in one whose update hasn't reached playback: its open editor still sits in
+    // the slot, and its picture isn't the built-in's.
+    let k2 = (TrackId(3), 0);
+    side.shadow.insert(k2, ("clap:old".to_string(), 2, true));
+    side.editors.insert(k2, Box::new(Dirty(false)));
+    let replaced_by_built_in = side.capture(k2, "gain").unwrap_err();
+    assert_eq!(replaced_by_built_in, built_in, "refused before the old editor is reached");
+}
+
 #[test]
 fn changed_states_are_reported_once_and_read_for_the_session() {
     let mut side = Side::new(48_000.0, channel().1);
@@ -3242,6 +3303,7 @@ fn the_silent_clock_hands_its_audio_state_back_when_stopped() {
         heard: Default::default(),
         audition: Default::default(),
         preview: Default::default(),
+        unplayable: Default::default(),
     });
     let (tx, rx) = channel();
     let (gtx, grx) = channel();
@@ -3622,6 +3684,7 @@ fn replaced_sessions_are_freed_on_the_ui_thread() {
         heard: Default::default(),
         audition: Default::default(),
         preview: Default::default(),
+        unplayable: Default::default(),
     });
     let (tx, rx) = channel();
     let (gtx, grx) = channel();
@@ -3656,6 +3719,7 @@ fn looping_wraps() {
         heard: Default::default(),
         audition: Default::default(),
         preview: Default::default(),
+        unplayable: Default::default(),
     });
     let (tx, rx) = channel();
     let mut st = AudioState::new(rx, Arc::clone(&shared), s, 48_000.0, channel().0);
@@ -3682,6 +3746,7 @@ fn playing_from_before_a_loop_reaches_its_end_then_stays_inside_it() {
         heard: Default::default(),
         audition: Default::default(),
         preview: Default::default(),
+        unplayable: Default::default(),
     });
     let (tx, rx) = channel();
     let mut st = AudioState::new(rx, Arc::clone(&shared), s, 48_000.0, channel().0);
@@ -3727,6 +3792,7 @@ fn locate_while_playing_drops_the_old_position_audio() {
             heard: Default::default(),
             audition: Default::default(),
             preview: Default::default(),
+            unplayable: Default::default(),
         });
         let (tx, rx) = channel();
         let mut st = AudioState::new(rx, Arc::clone(&shared), Arc::new(s), 48_000.0, channel().0);
@@ -3774,6 +3840,7 @@ fn play_again_from_the_start_hears_nothing_of_the_last_pass() {
             heard: Default::default(),
             audition: Default::default(),
             preview: Default::default(),
+            unplayable: Default::default(),
         });
         let (tx, rx) = channel();
         let mut st = AudioState::new(rx, Arc::clone(&shared), Arc::new(s), 48_000.0, channel().0);
@@ -4060,6 +4127,7 @@ fn only_input_monitored_tracks_are_heard_and_metered_after_playback_stops() {
         heard: Default::default(),
         audition: Default::default(),
         preview: Default::default(),
+        unplayable: Default::default(),
     });
     let (tx, rx) = channel();
     let mut st = AudioState::new(rx, Arc::clone(&shared), Arc::new(s), 48_000.0, channel().0);
@@ -4105,6 +4173,7 @@ fn the_armed_input_option_keeps_a_stopped_armed_track_heard() {
         heard: Default::default(),
         audition: Default::default(),
         preview: Default::default(),
+        unplayable: Default::default(),
     });
     let (tx, rx) = channel();
     let mut st = AudioState::new(rx, Arc::clone(&shared), Arc::new(s), 48_000.0, channel().0);
@@ -4149,6 +4218,7 @@ fn monitoring_turned_off_while_stopped_does_not_replay_rendered_input() {
         heard: Default::default(),
         audition: Default::default(),
         preview: Default::default(),
+        unplayable: Default::default(),
     });
     let (tx, rx) = channel();
     let mut st = AudioState::new(rx, Arc::clone(&shared), Arc::new(s), 48_000.0, channel().0);
@@ -4186,6 +4256,7 @@ fn monitoring_turned_on_while_stopped_starts_with_the_newest_input() {
         heard: Default::default(),
         audition: Default::default(),
         preview: Default::default(),
+        unplayable: Default::default(),
     });
     let (tx, rx) = channel();
     let mut st = AudioState::new(rx, Arc::clone(&shared), Arc::new(s), 48_000.0, channel().0);
@@ -4222,6 +4293,7 @@ fn monitor_session(session_rate: u32, device_rate: u32) -> (AudioState, Sender<C
         heard: Default::default(),
         audition: Default::default(),
         preview: Default::default(),
+        unplayable: Default::default(),
     });
     let (tx, rx) = channel();
     let st = AudioState::new(rx, shared, Arc::new(s.clone()), f64::from(device_rate), channel().0);
@@ -4553,6 +4625,7 @@ fn keyboard_session() -> (AudioState, Sender<Cmd>, Arc<midi::MidiFeed>, soundcra
         heard: Default::default(),
         audition: Default::default(),
         preview: Default::default(),
+        unplayable: Default::default(),
     });
     let (tx, rx) = channel();
     let st = AudioState::new(rx, shared, Arc::new(s.clone()), 48_000.0, channel().0);
@@ -4588,6 +4661,7 @@ fn a_punch_reaches_the_mix_and_ends_with_its_pass() {
         heard: Default::default(),
         audition: Default::default(),
         preview: Default::default(),
+        unplayable: Default::default(),
     });
     let (tx, rx) = channel();
     let mut st = AudioState::new(rx, Arc::clone(&shared), Arc::new(s), 48_000.0, channel().0);
@@ -5441,6 +5515,7 @@ fn live_midi_keeps_its_order_and_its_time_at_another_device_rate() {
         heard: Default::default(),
         audition: Default::default(),
         preview: Default::default(),
+        unplayable: Default::default(),
     });
     let (tx2, rx) = channel();
     drop(tx);
@@ -5608,6 +5683,7 @@ fn the_age_of_a_midi_event_is_counted_at_the_transport_speed() {
         heard: Default::default(),
         audition: Default::default(),
         preview: Default::default(),
+        unplayable: Default::default(),
     });
     let (tx, rx) = channel();
     let mut st = AudioState::new(rx, shared, Arc::new(s), 48_000.0, channel().0);
@@ -7562,6 +7638,7 @@ fn a_disarmed_frozen_track_is_read_once_the_audio_thread_has_it() {
         heard: Default::default(),
         audition: Default::default(),
         preview: Default::default(),
+        unplayable: Default::default(),
     });
     let mut audio = AudioState::new(rx, shared, Arc::new(Session::default()), 48_000.0, channel().0);
     let mut out = vec![0.0f32; 2 * 512];
@@ -8414,6 +8491,7 @@ pub(super) fn test_shared() -> Arc<Shared> {
         heard: Default::default(),
         audition: Default::default(),
         preview: Default::default(),
+        unplayable: Default::default(),
     })
 }
 
@@ -9820,6 +9898,138 @@ fn a_new_input_is_made_and_let_go_off_the_audio_thread() {
     assert_eq!(next.mix.input[0].as_ptr(), made);
 }
 
+/// `run` on a thread of its own that counts as the audio thread. It gets a function that fills one device block
+/// and fails when the callback took memory from the system or gave it back.
+fn on_the_audio_thread(run: impl FnOnce(&dyn Fn(&mut AudioState, &mut [f32], &str)) + Send) {
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            soundcraft_mix::mark_audio_thread();
+            run(&|st, out, what| {
+                let memory = allocation_counter::measure(|| st.fill(out, 2));
+                assert_eq!((memory.count_total, memory.count_current), (0, 0), "{what}: (taken, taken less returned)");
+            });
+        });
+    });
+}
+
+/// Real callbacks while a loop is recorded and the session changes: a fader, tracks, plugins, routes and delay
+/// compensation. The first ones, right after the stream opened, may still take memory.
+#[test]
+fn the_callback_takes_no_memory_while_it_plays_records_and_is_edited() {
+    use soundcraft_model::{ChannelFormat, Insert, Route, TrackKind};
+    on_the_audio_thread(|fill| {
+        let (mut st, tx, feed, mut s, keys) = keyboard_session();
+        let mut side = Side::new(48_000.0, channel().1);
+        // On solo, so the engine works out in every block which tracks it holds.
+        let folder = s.add_track(TrackKind::Folder, ChannelFormat::Stereo, None);
+        s.track_mut(folder).unwrap().mixer.solo = true;
+        let voice = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+        s.track_mut(voice).unwrap().folder = Some(folder);
+        let mixer = &mut s.track_mut(voice).unwrap().mixer;
+        mixer.input = Route::Hardware("In 1".into());
+        mixer.input_monitor = true;
+        let ring = record::InputRing::new(1, 48_000);
+        tx.send(Cmd::Input(Arc::clone(&ring), false)).unwrap();
+        let shared = Arc::clone(&st.shared);
+        let mut out = vec![0.0; 4096];
+        publish(&mut side, &tx, s.clone());
+        st.fill(&mut out, 2);
+        let mut heard = false;
+        // Past the number of tracks the engine first has room for.
+        for n in 0..80 {
+            tx.send(Cmd::Recording(true, 0)).unwrap();
+            tx.send(Cmd::Play { id: 0, from: 0, end: None, looped: Some(Range::new(0, 3000)) }).unwrap();
+            for len in [1024, 4096, 128, 666] {
+                ring.push(&[0.5; 2048]);
+                for key in 0..40 {
+                    feed.receive(0, &[0x90, 40 + key, 100]);
+                    feed.receive(0, &[0x80, 40 + key, 0]);
+                }
+                fill(&mut st, &mut out[..len], "playing");
+                heard |= out[..len].iter().any(|x| *x != 0.0);
+                let held = shared.meters.lock().unwrap();
+                fill(&mut st, &mut out[..len], "the UI reads the meters");
+                drop(held);
+                shared.speed.store(500, Ordering::Relaxed);
+                fill(&mut st, &mut out[..len], "half speed");
+                shared.speed.store(1000, Ordering::Relaxed);
+            }
+            let mut edit = |s: &soundcraft_model::Session, what: &str| {
+                publish(&mut side, &tx, s.clone());
+                fill(&mut st, &mut out[..512], what);
+                fill(&mut st, &mut out[..512], what);
+            };
+            s.track_mut(voice).unwrap().mixer.volume_db = -(n as f32);
+            edit(&s, "a fader");
+            let kind = if n % 2 == 0 { TrackKind::Audio } else { TrackKind::Aux };
+            let new = s.add_track(kind, ChannelFormat::Stereo, None);
+            s.track_mut(new).unwrap().folder = Some(folder);
+            edit(&s, "a new track");
+            s.track_mut(new).unwrap().mixer.inserts[0] = Some(Insert::new(["compressor", "maximizer", "plate_reverb"][n % 3]));
+            edit(&s, "a new plugin");
+            s.track_mut(new).unwrap().mixer.output = Route::None;
+            edit(&s, "another route");
+            s.edit.delay_compensation = n % 2 == 0;
+            edit(&s, "delay compensation");
+            s.track_mut(new).unwrap().mixer.inserts[0] = None;
+            edit(&s, "a plugin removed");
+            tx.send(Cmd::Locate(500)).unwrap();
+            fill(&mut st, &mut out, "a jump");
+            tx.send(Cmd::Stop).unwrap();
+            tx.send(Cmd::Recording(false, 0)).unwrap();
+            fill(&mut st, &mut out, "stopping");
+        }
+        s.tracks.retain(|t| t.id == keys);
+        publish(&mut side, &tx, s);
+        fill(&mut st, &mut out, "tracks removed");
+        assert!(heard, "something played");
+    });
+}
+
+/// Every built-in plugin, on a mono and on a stereo track: playing, looping, jumping and stopping.
+#[test]
+fn no_built_in_plugin_takes_memory_in_the_callback() {
+    use soundcraft_dsp::Category;
+    use soundcraft_model::{ChannelFormat, Clip, Insert, SourceAudio, SourceId, TrackKind};
+    on_the_audio_thread(|fill| {
+        for info in soundcraft_dsp::plugins() {
+            for format in [ChannelFormat::Mono, ChannelFormat::Stereo] {
+                let (mut st, tx, feed, mut s, keys) = keyboard_session();
+                let mut side = Side::new(48_000.0, channel().1);
+                let t = s.add_track(TrackKind::Audio, format, None);
+                let tone: Vec<f32> = (0..24_000).map(|i| 0.5 * (0.06 * i as f32).sin()).collect();
+                let audio = craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![tone; format.channels()] };
+                s.pool.insert(SourceId(6), Arc::new(SourceAudio::new(audio)));
+                let id = s.new_clip_id();
+                let track = s.track_mut(t).unwrap();
+                track.playlist_mut().unwrap().clips.push(Clip::audio(id, "tone", SourceId(6), 0, 0, 24_000));
+                if info.category == Category::Instrument {
+                    s.track_mut(keys).unwrap().instrument = Some(Insert::new(info.id));
+                } else {
+                    track.mixer.inserts[0] = Some(Insert::new(info.id));
+                }
+                publish(&mut side, &tx, s);
+                let mut out = [0.0; 1024];
+                st.fill(&mut out, 2);
+                tx.send(Cmd::Play { id: 0, from: 0, end: None, looped: Some(Range::new(0, 20_000)) }).unwrap();
+                for block in 0..80 {
+                    match block {
+                        60 => tx.send(Cmd::Locate(5_000)).unwrap(),
+                        70 => tx.send(Cmd::Stop).unwrap(),
+                        _ => {}
+                    }
+                    if block % 10 == 5 {
+                        feed.receive(0, &[0x90, 60, 100]);
+                    } else if block % 10 == 9 {
+                        feed.receive(0, &[0x80, 60, 0]);
+                    }
+                    fill(&mut st, &mut out, &format!("{} on {format:?}, block {block}", info.id));
+                }
+            }
+        }
+    });
+}
+
 #[test]
 fn a_backlog_of_ordered_edits_bounds_send_indexes_and_resumes_after_drain() {
     use soundcraft_model::{AutoParam, AutomationLane, ChannelFormat, TrackKind};
@@ -9881,4 +10091,95 @@ fn a_reset_reopened_player_does_not_ask_the_input_for_the_chosen_rate() {
     let opened = Player::with_config(session, &cfg);
     assert_eq!(opened.input_config(&cfg).sample_rate, cfg.sample_rate);
     opened.stop();
+}
+
+/// A direct ALSA device opens all its outputs (except the loopback card, whether named or numbered). It lists widths
+/// and rates apart from each other, so when it refuses them together with `UnsupportedConfig` the narrower widths are
+/// next, down to the stereo it opened before; a busy, missing or other error does not walk through narrower widths.
+#[test]
+fn a_direct_alsa_device_opens_its_widest_outputs_that_work() {
+    use crate::devices::is_direct;
+    use crate::stream::{OutputAttempt, after_open_error, first_output_started, full_width_configs, output_attempts};
+    assert!(is_direct("ALSA", "hw:CARD=USB,DEV=0", "USB Audio"));
+    assert!(is_direct("ALSA", "hw:CARD=2,DEV=0", "USB Audio"));
+    assert!(is_direct("ALSA", "hw:1,0", "USB Audio"));
+    for (id, name) in [
+        ("default", "Default ALSA Output"),
+        ("pipewire", "PipeWire Sound Server"),
+        ("plughw:CARD=USB,DEV=0", "USB Audio"),
+        ("dmix:CARD=USB,DEV=0", "USB Audio"),
+        ("sysdefault:CARD=USB", "USB Audio"),
+        ("hw:CARD=Loopback,DEV=0", "Loopback, Loopback PCM"),
+        ("hw:CARD=2,DEV=0", "Loopback, Loopback PCM"),
+        ("hw:2,0", "Loopback, Loopback PCM"),
+    ] {
+        assert!(!is_direct("ALSA", id, name), "{id} ({name})");
+    }
+    let mut interface = Vec::new();
+    for format in [cpal::SampleFormat::I16, cpal::SampleFormat::I32] {
+        for channels in [2, 10, 18] {
+            interface.extend([range(channels, 48_000, 48_000, format), range(channels, 96_000, 96_000, format)]);
+        }
+    }
+    let picked = full_width_configs(&interface, &[96_000, 48_000]).into_iter().map(|(c, _, format)| (c, format, None));
+    let default = range(2, 48_000, 48_000, cpal::SampleFormat::I32).with_max_sample_rate();
+    let attempts = output_attempts(picked, Some((default.config(), default.sample_format(), None)), None);
+    // Which one opens on an interface that has `most` outputs at 96 kHz and reports UnsupportedConfig otherwise.
+    let opens = |most: u16| {
+        let works = |a: &OutputAttempt| {
+            if a.config.sample_rate == 96_000 && a.config.channels > most {
+                Err(cpal::Error::new(cpal::ErrorKind::UnsupportedConfig))
+            } else {
+                Ok(())
+            }
+        };
+        first_output_started(attempts.iter().copied(), works, |()| true, after_open_error).map(|(a, ())| (a.config.channels, a.config.sample_rate))
+    };
+    assert_eq!(opens(18), Some((18, 96_000)));
+    assert_eq!(opens(10), Some((10, 96_000)));
+    assert_eq!(opens(2), Some((2, 96_000)));
+    assert_eq!(opens(0), Some((2, 48_000)), "its default is the last resort");
+    assert!(full_width_configs(&interface, &[44_100]).is_empty(), "no chosen rate: the default path resamples");
+    // Busy or missing devices stop after the first failure instead of trying every narrower width.
+    for kind in [cpal::ErrorKind::DeviceBusy, cpal::ErrorKind::DeviceNotAvailable] {
+        let mut tried = Vec::new();
+        let won = first_output_started(
+            attempts.iter().copied(),
+            |a| {
+                tried.push((a.config.channels, a.config.sample_rate));
+                Err::<(), _>(cpal::Error::new(kind))
+            },
+            |()| true,
+            after_open_error,
+        );
+        assert_eq!(won, None, "{kind:?}");
+        assert_eq!(tried, vec![(18, 96_000)], "{kind:?}");
+    }
+    // Other errors skip narrower picked widths while still allowing the device's default.
+    let mut tried = Vec::new();
+    let won = first_output_started(
+        attempts.iter().copied(),
+        |a| {
+            tried.push((a.config.channels, a.config.sample_rate));
+            if a.default { Ok(()) } else { Err(cpal::Error::new(cpal::ErrorKind::BackendError)) }
+        },
+        |()| true,
+        after_open_error,
+    );
+    assert_eq!(won.map(|(a, ())| (a.config.channels, a.config.sample_rate)), Some((2, 48_000)));
+    assert_eq!(tried, vec![(18, 96_000), (2, 48_000)]);
+}
+
+/// The outputs the player found no device for reach the mix with the next block: it hears the
+/// AFL/PFL path only where all of it plays.
+#[test]
+fn the_unplayable_outputs_reach_the_mix_with_the_next_block() {
+    let (mut st, _tx, _ring, _s, _t) = monitor_session(48_000, 48_000);
+    st.shared.unplayable[0].store(0b1100, Ordering::Relaxed);
+    let mut out = vec![0.0f32; 512 * 2];
+    st.fill_part(&mut out, 2, 512);
+    assert_eq!(st.mix.unplayable_outputs()[0], 0b1100);
+    st.shared.unplayable[0].store(0, Ordering::Relaxed);
+    st.fill_part(&mut out, 2, 512);
+    assert_eq!(st.mix.unplayable_outputs()[0], 0);
 }

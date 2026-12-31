@@ -46,6 +46,7 @@ pub fn start(app: &mut SoundApp, params: &Value) -> bool {
     // A punch still in its tail is placed first, so the bounce holds it (the dialog comes here
     // without `run`, which does the same for the command).
     app.settle_take_tail();
+    app.finish_waiting_pass();
     app.take_editor_edits_for_export();
     match soundcraft_engine::cmd::bounce_job(&app.export_engine(), params) {
         Ok(job) => app.bounce = Some(job.with_background_publication()),
@@ -88,6 +89,7 @@ pub(crate) fn start_stems(app: &mut SoundApp, params: &Value, reply: std::sync::
     }
     // As in [`start`]: a control request comes here without `run`, too.
     app.settle_take_tail();
+    app.finish_waiting_pass();
     app.take_editor_edits_for_export();
     let first = soundcraft_engine::cmd::stems_job(&app.export_engine(), params).and_then(|mut stems| Ok((stems.next_stem()?, stems)));
     match first {
@@ -385,10 +387,13 @@ pub(crate) fn explain_what_is_missing(app: &mut SoundApp, reply: &Value) {
     }
 }
 
-/// Refuses to replace the session while a bounce or a freeze holds its own copy, or another session is being
-/// opened: two large sessions could run out of memory. A control request is also refused while one
-/// that is read waits for an answer. True when refused; the status line says why.
+/// Refuses to replace the session while a bounce, a freeze, or a command running in the background holds its own copy,
+/// or another session is being opened: two large sessions could run out of memory. A control request is also refused
+/// while one that is read waits for an answer. True when refused; the status line says why.
 pub fn refuses_session_switch(app: &mut SoundApp) -> bool {
+    if crate::work::refuses(app, "session.open") {
+        return true;
+    }
     if app.freeze.is_some() {
         app.ui.say(crate::localization::text("Finish or cancel the freeze first").into());
         return true;

@@ -123,7 +123,7 @@ pub fn tool_definitions() -> Vec<Value> {
         tool(
             "save_session",
             "Save Session",
-            "Save the session (path required the first time; replace: true to save over another existing file).",
+            "Save the session (path required the first time; replace: true to save over another existing file, or over this one when it was changed outside this session).",
             json!({"path": {"type": "string"}, "replace": {"type": "boolean"}}),
             &[],
             Effect::Files,
