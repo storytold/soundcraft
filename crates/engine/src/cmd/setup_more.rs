@@ -994,6 +994,7 @@ fn import_session_data_here(e: &mut Engine, p: &Value) -> Result<Value> {
     for mut tr in picked {
         let donor_id = std::mem::replace(&mut tr.id, TrackId(s.alloc()));
         s.edit.values.extend(midi_settings_of_copy(&other.edit, donor_id, tr.id, rate));
+        s.edit.flags.extend(soundcraft_mix::settled_flags(&other, donor_id));
         s.edit.flags.extend(super::key_names::key_names_of_copy(&other.edit, donor_id, tr.id));
         // The MIDI output lives in the donor's edit flags under its track id, not in the track.
         let midi_output = soundcraft_model::MidiOutput::of(&other.edit, donor_id);

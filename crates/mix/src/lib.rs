@@ -147,7 +147,7 @@ use routing::{FolderSolo, active_vca, any_solo, processing_order, solo_muted_tra
 pub use routing::{
     can_play_bus, feeds_itself, hears_audio_input, midi_output_muted, plays_its_bus, plays_live_input, reads_bus, returns_behind, solo_mutes,
 };
-pub use settled::{LiveValues, SETTLED_FLAG, note_settled, settled_flag, settled_values};
+pub use settled::{LiveValues, SETTLED_FLAG, note_settled, settled_flag, settled_flags, settled_values};
 pub use stream::disk_trouble;
 pub use stream::playback_reading;
 #[cfg(not(target_arch = "wasm32"))]

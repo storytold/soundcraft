@@ -1244,21 +1244,22 @@ fn a_value_the_plugin_cannot_report_is_not_replaced_by_its_default() {
 
 /// A plugin that shows another value than it saved plays what it saved: neither `prepare` nor
 /// `reactivate` sends the shown value back. One the session sets is sent, also again.
+/// A MIDI controller drives the gain, and the value shown is not its default (1): that makes no difference.
 #[test]
 fn a_value_shown_other_than_saved_is_not_sent_back() {
     use soundcraft_dsp::Plugin;
     let mut p = fixture_gain();
-    p.set_param("7", 0.5);
+    p.set_param("7", 0.25);
     block(&mut p);
     let state = p.save_state().unwrap();
     set_fixture_gain_shown_doubled(true);
     let mut p = soundcraft_vst3_host::instantiate_plugin(&id_of("Fixture Gain")).unwrap();
     assert!(p.load_state(&state));
-    assert_eq!(p.param("7"), Some(1.0), "the plugin shows twice the gain");
+    assert_eq!(p.param("7"), Some(0.5), "the plugin shows twice the gain");
     p.prepare(44_100.0, 256, 2);
-    assert_eq!(block(&mut p), 0.5, "after prepare");
+    assert_eq!(block(&mut p), 0.25, "after prepare");
     p.reactivate().unwrap();
-    assert_eq!(block(&mut p), 0.5, "after reactivate");
+    assert_eq!(block(&mut p), 0.25, "after reactivate");
     assert!(p.has_params_set());
     p.set_param("7", 1.5);
     p.prepare(44_100.0, 256, 2);

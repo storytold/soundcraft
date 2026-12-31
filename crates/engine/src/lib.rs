@@ -1879,7 +1879,14 @@ impl Engine {
     /// A state read from the live instance of a slot is also what that instance held in the steps taken back since with
     /// the same parameters. They get it too, or Redo would make the plugin again from what they had stored before. A freeze
     /// in one of them only stays when its settings are the document's and `same_sound` says that `state` sounds like those.
-    pub(crate) fn store_state_in_undone_steps(&mut self, at: (TrackId, usize), state: Option<&[u8]>, same_sound: bool) {
+    /// `settled` gives the note about what the state holds, for a session that has it stored.
+    pub(crate) fn store_state_in_undone_steps(
+        &mut self,
+        at: (TrackId, usize),
+        state: Option<&[u8]>,
+        same_sound: bool,
+        settled: impl Fn(&Session) -> Option<String>,
+    ) {
         let doc = Arc::clone(&self.doc);
         let Some(now) = plugin_at(&doc, at) else { return };
         let state = state.filter(|b| !b.is_empty()).map(soundcraft_model::b64::encode);
@@ -1891,6 +1898,9 @@ impl Engine {
             let was = Arc::clone(&h.doc);
             if let Some(ins) = plugin_at_mut(Arc::make_mut(&mut h.doc), at) {
                 ins.state.clone_from(&state);
+            }
+            if let Some(flag) = settled(&h.doc) {
+                soundcraft_mix::note_settled(Arc::make_mut(&mut h.doc), &flag);
             }
             if !as_rendered {
                 freeze::settle(Some(&was), &mut h.doc);

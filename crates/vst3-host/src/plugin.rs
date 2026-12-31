@@ -275,6 +275,8 @@ pub struct Vst3Plugin {
     midi_driven: Vec<bool>,
     /// Parameters `set_param` has written since the last state load (same order as `ids`).
     host_set: Vec<bool>,
+    /// The plugin loaded a state, so its processor has the values of its knobs from there.
+    state_loaded: bool,
     /// A MIDI controller message has gone to the plugin, so its MIDI-driven parameters may no
     /// longer be at the values we hold.
     controller_played: bool,
@@ -362,6 +364,7 @@ impl Vst3Plugin {
             edits: Arc::new(EditorEdits::new(ids.len())),
             midi_driven: vec![false; ids.len()],
             host_set: vec![false; ids.len()],
+            state_loaded: false,
             controller_played: false,
             driven_waiting: false,
             written: vec![0; ids.len()],
@@ -496,6 +499,7 @@ impl Vst3Plugin {
         }
         // From here on the values are the plugin's own again.
         self.host_set.fill(false);
+        self.state_loaded = true;
         self.midi_moved.fill(false);
         self.pending.clear();
         self.param_lost = false;
@@ -526,7 +530,8 @@ impl Vst3Plugin {
     /// A parameter a MIDI controller drives is sent as well while it is away from its default: its
     /// processor may not have the value. At its default it is left out: JUCE has a parameter for every
     /// controller of every channel and plays each change to one as that message, so re-sending them would
-    /// play CC 121 "reset all controllers" and CC 123 "all notes off" at the start of the block.
+    /// play CC 121 "reset all controllers" and CC 123 "all notes off" at the start of the block. One that can be
+    /// automated is a knob, no stand-in: after a state load it is left out as well, like the other knobs.
     fn requeue_host_values(&mut self) {
         self.pending.clear();
         self.param_lost = false;
@@ -535,7 +540,8 @@ impl Vst3Plugin {
             if self.pending.len() >= PARAM_QUEUE_CAP {
                 break;
             }
-            let away = self.is_known(i) && self.is_stand_in(i) && !self.untouched_stand_in(i);
+            let from_state = self.state_loaded && self.info.params.get(i).is_some_and(|p| p.automatable);
+            let away = !from_state && self.is_known(i) && self.is_stand_in(i) && !self.untouched_stand_in(i);
             if !flag(&self.host_set, i) && !away {
                 continue;
             }

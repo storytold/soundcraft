@@ -144,6 +144,12 @@ fn noted(s: &Session, of: Hash) -> BTreeSet<u32> {
     flags(s, &prefix).flat_map(hashes).collect()
 }
 
+/// The flags about the states of the plugins on `track`: what goes along when a copy of it leaves this session.
+pub fn settled_flags(s: &Session, track: TrackId) -> Vec<String> {
+    let plugins = s.track(track).into_iter().flat_map(|t| t.mixer.inserts.iter().flatten().chain(&t.instrument));
+    plugins.filter_map(state_hash).flat_map(|of| flags(s, &of.flag()).cloned().collect::<Vec<_>>()).collect()
+}
+
 /// The values stored for the plugin in this slot that the state stored there holds.
 pub fn settled_values(s: &Session, track: TrackId, slot: usize) -> Vec<(String, f32)> {
     let Some(ins) = s.track(track).and_then(|t| insert(t, slot)) else { return Vec::new() };

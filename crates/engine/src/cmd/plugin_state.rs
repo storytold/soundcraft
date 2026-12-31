@@ -167,7 +167,7 @@ fn insert_state(e: &mut Engine, p: &Value) -> Result<Value> {
         e.same_plugin_state(key, generation, stored.as_ref(), state.as_deref(), edited)
     }) && !(edited && params_changed);
     if echo.is_some() {
-        e.store_state_in_undone_steps(key, state.as_deref(), same_sound);
+        e.store_state_in_undone_steps(key, state.as_deref(), same_sound, settled);
     }
     if unchanged {
         if let Some(flag) = settled(e.session()) {
@@ -238,6 +238,28 @@ mod tests {
     use crate::Engine;
     use serde_json::json;
     use soundcraft_model::b64;
+
+    /// A state read after Undo goes into the step taken back too, and so does the note about what it holds:
+    /// after Redo, a plugin made from it is not sent those values either.
+    #[test]
+    fn a_state_read_after_undo_is_noted_in_the_undone_step_too() {
+        let mut e = Engine::default();
+        e.execute("track.new", &json!({"name": "A", "format": "stereo"})).unwrap();
+        let t = e.session().tracks[0].id;
+        let mut ins = soundcraft_model::Insert::new("clap:test.effect");
+        ins.params.insert("7".into(), 0.5);
+        e.session_mut().track_mut(t).unwrap().mixer.inserts[0] = Some(ins);
+        e.execute("mix.volume", &json!({"track": "A", "db": -3.0})).unwrap();
+        e.execute("edit.undo", &json!({})).unwrap();
+        let state = json!({"track": t.0, "slot": 0, "state": b64::encode(b"live"), "generation": e.state_generation(t, 0), "values": {"7": 0.5}});
+        e.execute("mix.insert_state", &state).unwrap();
+        let held =
+            |e: &Engine| (e.session().tracks[0].mixer.inserts[0].as_ref().unwrap().state_bytes(), soundcraft_mix::settled_values(e.session(), t, 0));
+        let live = held(&e);
+        assert_eq!(live.1, [("7".to_string(), 0.5)]);
+        e.execute("edit.redo", &json!({})).unwrap();
+        assert_eq!(held(&e), live);
+    }
 
     #[test]
     fn a_refused_state_is_taken_out_of_undo_and_redo() {
