@@ -1417,6 +1417,11 @@ impl Player {
         self.side().take_settled()
     }
 
+    /// The slots whose live plugins can be asked for their state ([`Player::capture_states_of_checked`]).
+    pub fn state_slots(&self) -> Vec<(TrackId, usize)> {
+        self.side().state_slots()
+    }
+
     /// Reads the state of the plugins in `slots`.
     pub fn capture_states_of(&self, slots: &[(TrackId, usize)]) -> PluginStates {
         self.side().capture_states_of(slots)
@@ -1567,6 +1572,11 @@ impl Player {
     /// reports because of it don't count as edits.
     pub fn editor_show_param(&self, track: TrackId, slot: usize, id: &str, value: f32) -> bool {
         self.side().editor_show_param((track, slot), id, value)
+    }
+
+    /// Whether the plugin in this slot has an editor that shows the values it is given.
+    pub fn editor_shows_values(&self, track: TrackId, slot: usize) -> bool {
+        self.side().editors.get(&(track, slot)).is_some_and(|e| e.shows_host_values())
     }
 
     /// Sends the plugin in this slot the session's value of a parameter again, in case it changed it

@@ -19,9 +19,6 @@ impl HostWindow {
     pub fn set_resizable(&self, _resizable: bool) {}
     pub fn raise(&self) {}
     pub fn set_title(&self, _title: &str) {}
-    /// Per-frame service (#1447): only Windows starves editor timers/paints while repaints run.
-    pub fn service(&self) {}
-
     pub fn set_aside(&self, _aside: bool) {}
 
     pub fn is_open(&self) -> bool {
@@ -31,10 +28,13 @@ impl HostWindow {
 
     /// A window value that names no window, for tests of the editor link (which don't run on macOS).
     #[cfg(all(test, not(target_os = "macos")))]
-    pub fn stand_in() -> HostWindow {
+    pub fn stand_in(_open: bool) -> HostWindow {
         HostWindow
     }
 }
+
+/// Per-frame service (#1447): only Windows starves editor timers/paints while repaints run.
+pub fn service(_window: *mut c_void) {}
 
 pub fn resize(_window: *mut c_void, _w: f64, _h: f64) {}
 

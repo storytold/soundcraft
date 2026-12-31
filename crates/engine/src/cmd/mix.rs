@@ -1972,13 +1972,7 @@ fn insert_param(e: &mut Engine, p: &Value) -> Result<Value> {
     // Linked controls belong to an insert slot; an instrument has none.
     let (linked, skipped) = match slot {
         PluginSlot::Insert(i) => {
-            let (mut linked, skipped) = linked_plugin_tracks(e.session(), t, i, &plugin);
-            if e.keeps_freeze_of(t, i) {
-                // The plugin reported the value by itself. It must not reach a track a freeze holds
-                // the sound of, which it would unfreeze.
-                let held = crate::freeze::held(e.session(), |t| t.frozen);
-                linked.retain(|t| !held.contains(t));
-            }
+            let (linked, skipped) = linked_inserts(e.session(), t, i, &plugin, e.keeps_freeze_of(t, i));
             link_plugin_controls(e.session_mut(), &linked, i, &given, None, &mut edits);
             for (id, k, v) in edits {
                 e.stage_insert_edit(id, i, k, v);
@@ -2044,6 +2038,17 @@ pub(super) fn linked_plugin_tracks(s: &Session, t: TrackId, slot: usize, plugin:
     others.retain(|&id| s.track(id).and_then(|tr| tr.mixer.inserts.get(slot)?.as_ref()).is_some_and(|i| i.plugin == plugin));
     let skipped = all - others.len();
     (others, skipped)
+}
+
+/// As [`linked_plugin_tracks`], for one value. With `same_sound` the plugin reported it by itself: it must not reach a
+/// track a freeze holds the sound of, which it would unfreeze.
+pub(crate) fn linked_inserts(s: &Session, t: TrackId, slot: usize, plugin: &str, same_sound: bool) -> (Vec<TrackId>, usize) {
+    let (mut linked, skipped) = linked_plugin_tracks(s, t, slot, plugin);
+    if same_sound {
+        let held = crate::freeze::held(s, |t| t.frozen);
+        linked.retain(|t| !held.contains(t));
+    }
+    (linked, skipped)
 }
 
 /// Apply many parameters at once (preset recall); values are clamped. Unknown keys and

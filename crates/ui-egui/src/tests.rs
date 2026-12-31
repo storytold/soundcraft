@@ -4844,7 +4844,7 @@ fn plugin_window_edits_link_to_the_group_without_echoing_back() {
 }
 
 /// Kick and Snare with a Gain plugin in insert B, grouped to link its controls, on a test clock.
-fn linked_gain_pair() -> (SoundApp, TrackId, TrackId) {
+pub(crate) fn linked_gain_pair() -> (SoundApp, TrackId, TrackId) {
     let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
     app.advance_test_clock(std::time::Duration::ZERO);
     let kick = app.engine.session().track_by_name("Kick").unwrap().id;
@@ -4858,12 +4858,12 @@ fn linked_gain_pair() -> (SoundApp, TrackId, TrackId) {
     (app, kick, snare)
 }
 
-fn linked_gain(app: &SoundApp, t: TrackId) -> f32 {
+pub(crate) fn linked_gain(app: &SoundApp, t: TrackId) -> f32 {
     app.engine.session().track(t).unwrap().mixer.inserts[1].as_ref().unwrap().params["gain"]
 }
 
 /// An editor report about insert B's gain on `t`.
-fn gain_report(app: &mut SoundApp, t: TrackId, value: f32) {
+pub(crate) fn gain_report(app: &mut SoundApp, t: TrackId, value: f32) {
     app.store_editor_changes(vec![(t, 1, "gain".into(), value)], Vec::new());
 }
 

@@ -23,6 +23,7 @@ pub(crate) use choice::{command, menu};
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum Window {
     Equalizer,
+    SingleBand,
 }
 
 impl Window {
@@ -30,6 +31,7 @@ impl Window {
     fn knobs(self) -> &'static [(f32, bool)] {
         match self {
             Self::Equalizer => &[(18.0, false), (20.0, false), (22.0, true), (12.0, true), (22.0, false), (12.0, false)],
+            Self::SingleBand => &[(25.0, true), (25.0, false), (13.0, true), (15.0, false)],
         }
     }
 }
@@ -105,6 +107,10 @@ impl Picture {
             (Art::Wear(Window::Equalizer), false, true) => art!("wear-eq-metal-light"),
             (Art::Wear(Window::Equalizer), true, false) => art!("wear-eq-hardware-dark"),
             (Art::Wear(Window::Equalizer), true, true) => art!("wear-eq-hardware-light"),
+            (Art::Wear(Window::SingleBand), false, false) => art!("wear-eq1-metal-dark"),
+            (Art::Wear(Window::SingleBand), false, true) => art!("wear-eq1-metal-light"),
+            (Art::Wear(Window::SingleBand), true, false) => art!("wear-eq1-hardware-dark"),
+            (Art::Wear(Window::SingleBand), true, true) => art!("wear-eq1-hardware-light"),
             (Art::Parts, _, false) => art!("parts-dark"),
             (Art::Parts, _, true) => art!("parts-light"),
             (Art::Knob { cap: true, .. }, false, false) => art!("metal-dark-knob-capped"),
@@ -669,6 +675,7 @@ mod tests {
                 Art::Plate,
                 Art::Edge,
                 Art::Wear(Window::Equalizer),
+                Art::Wear(Window::SingleBand),
                 Art::Parts,
                 Art::Knob { side: 48, cap: false },
                 Art::Knob { side: 48, cap: true },
