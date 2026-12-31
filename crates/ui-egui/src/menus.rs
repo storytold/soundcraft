@@ -54,6 +54,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, Option<&str>)] = &[
     ("window.plugin", "Show Plugin Window", "", None),
     ("window.plugin_close", "Close Plugin Window", "", None),
     ("window.plugin_keep", "Keep Plugin Window", "", None),
+    ("window.plugin_ask_again", "Ask Plugin for Its Settings Again", "", None),
     ("window.midi_editor", "MIDI Editor", "Window > MIDI Editor", None),
     // The MIDI Editor's view. With the pointer over the piano roll, the keys of the Edit window's zoom commands run
     // these instead (`shortcuts::roll_zoom`), so they have none of their own.
@@ -785,6 +786,7 @@ fn agent_settings(_: &mut SoundApp, _: &Value) -> Result<Value, String> {
 pub(crate) const MENU_WINDOWS: &[(&str, &str)] = &[
     ("Setup > Appearance", "window.ui_customization"),
     ("File > Import > Session Data...", "file.import_aaf"),
+    ("File > Export > Selected Tracks as New AAF/OMF...", "file.export_aaf"),
     ("Setup > Hardware...", "window.playback_engine"),
     ("Setup > Playback Engine...", "window.playback_engine"),
     ("Setup > MIDI > MIDI Input Devices...", "window.playback_engine"),
