@@ -127,7 +127,10 @@ pub use live_midi::{
     MONITOR_ARMED_INPUT, MidiPorts, midi_port_bit, midi_thru, monitors_armed_input,
 };
 pub use meter::{InsertLevels, Late, Loudness, StripMeter};
-pub use midi::{ClipEvent, chase_events, clip_events, delayed_tick, midi_offset, rtp_delay};
+pub use midi::{
+    ClipEvent, MOST_RING_SECS, chase_events, clip_events, delayed_tick, end_note_at, midi_offset, notes_end, notes_ringing_at, notes_ringing_up_to,
+    rtp_delay,
+};
 use midi::{sync_impulse, sync_sample};
 pub use offline::{
     Alignment, ClipsRender, MAX_RENDER_SAMPLES, PreFader, PreFaderRender, RangeRender, fold_down_stereo, render_bus, render_clips, render_one_clip,
@@ -868,7 +871,7 @@ impl MixEngine {
                     i.retried = true;
                 }
             }
-            s.held.fill(0);
+            s.held.clear();
             s.chase = true;
             s.forget_faders();
             s.live.clear();
@@ -1244,7 +1247,7 @@ impl MixEngine {
                 cx.offered.hand_back_sample(strip.sample_source.take());
                 // The notes sounding went with the old instance: the new one is struck with the
                 // clip notes held where it starts, and given their controllers, as after a seek.
-                strip.held.fill(0);
+                strip.held.clear();
                 strip.chase = true;
             }
             sync_sample(t.id, strip, want, s, cx.offered);
@@ -1685,7 +1688,7 @@ impl MixEngine {
                     if let Some(i) = &mut st.instrument {
                         i.plugin.all_notes_off();
                     }
-                    st.held.fill(0);
+                    st.held.clear();
                     st.chase = true;
                     st.live.clear();
                     st.forget_faders();
