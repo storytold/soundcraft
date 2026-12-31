@@ -21,7 +21,7 @@ mod strip_silence;
 #[cfg(test)]
 use audiosuite::SPEED_RAMP_CHOICES;
 use audiosuite::audiosuite_window;
-pub(crate) use files::ask_before_replacing;
+pub(crate) use audiosuite::title as audiosuite_title;
 pub use files::{NotUnicode, ask_to_save, open_path, open_session_bytes, opens_session, run_or_ask, takes_path, unicode};
 use files::{OPEN_PENDING, open_pending_session, path_dialog, templates_folder};
 pub(crate) use files::{default_dir, opened};
@@ -61,6 +61,7 @@ pub enum Dialog {
         demo: bool,
         template: String,
     },
+    TrackBounce(crate::track_bounce::Request),
     Bounce {
         path: String,
         format: EncodeFormat,
@@ -114,6 +115,8 @@ pub enum Dialog {
         shown: String,
         plugins: Vec<(TrackId, String)>,
     },
+    // Options › Solo Mode › AFL or PFL with no AFL/PFL path: offers to open I/O Setup to choose one.
+    AflPflPathPrompt,
     // Clip › Unloop…: the clips `clip.unloop` would take when it opened.
     Unloop {
         clips: Vec<ClipId>,
@@ -217,6 +220,10 @@ pub enum Dialog {
     },
     SaveChanges {
         then: (String, Value),
+    },
+    /// `save` would replace what something else wrote to the session's file since it was opened or saved here.
+    FileChanged {
+        save: (String, Value),
     },
 }
 
@@ -412,6 +419,7 @@ impl Dialogs {
             Dialog::NewTracks(_) => "new_tracks",
             Dialog::SendToNewTrack(_) => "send_new_track",
             Dialog::NewSession { .. } => "new_session",
+            Dialog::TrackBounce(_) => "track_bounce",
             Dialog::Bounce { .. } => "bounce",
             Dialog::ClipGain { .. } => "clip_gain",
             Dialog::ScrollToTrack(_) => "scroll_to_track",
@@ -424,6 +432,7 @@ impl Dialogs {
             Dialog::RenamePath { .. } => "rename_path",
             Dialog::ClearClips { .. } => "clear_clips",
             Dialog::Unloop { .. } => "unloop",
+            Dialog::AflPflPathPrompt => "afl_pfl_path_prompt",
             Dialog::DeleteTracks { .. } => "delete_tracks",
             Dialog::DeletePlaylists { .. } => "delete_unused_playlists",
             Dialog::PathPrompt { .. } => "path",
@@ -444,6 +453,7 @@ impl Dialogs {
             Dialog::Loop(_) => "clip_looping",
             Dialog::ScoreSetup { .. } => "score_setup",
             Dialog::SaveChanges { .. } => "save_changes",
+            Dialog::FileChanged { .. } => "file_changed",
         })
     }
 
@@ -473,10 +483,14 @@ impl Dialogs {
     }
 
     /// The open session was replaced: closes a dialog that holds track, clip, source, marker or group ids, since the new
-    /// session can reuse those ids for other objects, or one that holds a key change or a reading of the old session.
+    /// session can reuse those ids for other objects, one that holds a key change or a reading of the old session,
+    /// or a File Changed question whose saved command and path belong to the old session.
     pub(crate) fn session_replaced(&mut self, document_epoch: u64) {
         self.document_epoch = document_epoch;
         self.ids_epoch = self.ids_epoch.wrapping_add(1);
+        if matches!(self.open, Some(Dialog::FileChanged { .. })) && self.after_save.take().is_some() {
+            self.save_declined += 1;
+        }
         if matches!(
             self.open,
             Some(
@@ -490,6 +504,7 @@ impl Dialogs {
                     | Dialog::RenamePath { .. }
                     | Dialog::ClearClips { .. }
                     | Dialog::Unloop { .. }
+                    | Dialog::AflPflPathPrompt
                     | Dialog::DeleteTracks { .. }
                     | Dialog::DeletePlaylists { .. }
                     | Dialog::AutoRename { .. }
@@ -501,6 +516,7 @@ impl Dialogs {
                     | Dialog::Position(_)
                     | Dialog::ScrollToTrack(_)
                     | Dialog::SendToNewTrack(_)
+                    | Dialog::FileChanged { .. }
             )
         ) {
             self.open = None;
@@ -821,6 +837,7 @@ impl Dialogs {
                 self.template_roots = Some(soundcraft_engine::file_access::current());
                 Dialog::NewSession { name: "Untitled".into(), sample_rate: 48_000, demo: false, template: String::new() }
             }
+            "track.bounce" => Dialog::TrackBounce(crate::track_bounce::Request::new(e, e.session().edit.selected_tracks.clone(), &home)),
             "file.bounce_mix" => {
                 let dir = e
                     .path
@@ -843,6 +860,7 @@ impl Dialogs {
             }
             "file.import_midi" => Dialog::PathPrompt { cmd: id.into(), title: "Import MIDI".into(), path: home, key: "path".into() },
             "session.open" => Dialog::PathPrompt { cmd: id.into(), title: "Open Session".into(), path: home, key: "path".into() },
+            "session.save" if save_finds_changes(e, id, &json!({})) => Dialog::FileChanged { save: (id.into(), json!({})) },
             "session.save" if e.path.is_some() => return false,
             "session.save" | "session.save_as" | "session.save_copy" => Dialog::PathPrompt {
                 cmd: if id == "session.save_copy" { id } else { "session.save_as" }.into(),
@@ -1444,6 +1462,7 @@ fn dialog_title(d: &Dialog) -> &str {
         Dialog::NewTracks(_) => "New Tracks",
         Dialog::SendToNewTrack(_) => "New Track",
         Dialog::NewSession { .. } => "New Session",
+        Dialog::TrackBounce(_) => "Bounce Tracks to Audio",
         Dialog::Bounce { .. } => "Bounce Mix",
         Dialog::ClipGain { .. } => "Clip Gain",
         Dialog::ScrollToTrack(_) => "Scroll to Track",
@@ -1458,6 +1477,7 @@ fn dialog_title(d: &Dialog) -> &str {
         Dialog::RelinkAudio { .. } => "Relink Missing Audio",
         Dialog::ClearClips { .. } => "Clear",
         Dialog::Unloop { .. } => "Unloop",
+        Dialog::AflPflPathPrompt => "AFL/PFL Path",
         Dialog::DeleteTracks { tracks, .. } if tracks.len() == 1 => "Delete Track",
         Dialog::DeleteTracks { .. } => "Delete Tracks",
         Dialog::DeletePlaylists { .. } => "Delete Unused Playlists",
@@ -1479,6 +1499,7 @@ fn dialog_title(d: &Dialog) -> &str {
         Dialog::ScoreSetup { .. } => "Score Setup",
         Dialog::SaveChanges { then } if then.0 == "session.revert" => "Revert to Saved",
         Dialog::SaveChanges { .. } => "Unsaved Changes",
+        Dialog::FileChanged { .. } => "Session File Changed",
     }
 }
 
@@ -1541,9 +1562,11 @@ fn show_shared_form(
 pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
     let ctx = &ui.ctx().clone();
     audiosuite_window(app, ctx);
+    crate::track_bounce::show(app, ctx);
     crate::bounce::show(app, ctx);
     crate::freeze::show(app, ctx);
     crate::import::show(app, ctx);
+    let working = crate::work::show(app, ctx);
     // Whichever window shows, closing Strip Silence drops its rectangles and stops their scan.
     if !matches!(app.dialogs.open, Some(Dialog::StripSilence { .. } | Dialog::StripSilenceRename { .. })) {
         app.dialogs.strip_rectangles = StripRectangles::default();
@@ -1577,6 +1600,7 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
     let mut action: Option<(String, Value)> = None;
     let mut bounce_params: Option<Value> = None;
     let mut save_first: Option<(String, Value)> = None;
+    let mut save_as = false;
     let confirmed = matches!(d, Dialog::SaveChanges { .. });
     // Strip Silence's Rename button, and the naming scheme its dialog's OK keeps.
     let mut rename_from: Option<[f64; 4]> = None;
@@ -1607,7 +1631,7 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
         let context = ui.ctx().clone();
         let ctx = &context;
         let enter = !first_frame && owns_enter && ctx.input(fresh_enter) && (!crate::framework::widget_has_keyboard(ctx) || ctx.text_edit_focused());
-        esc |= crate::framework::escape_pressed(ctx);
+        esc |= !working && crate::framework::escape_pressed(ctx);
         // Escape owns the whole frame: no focused button or other control may act first.
         if esc {
             return;
@@ -1617,6 +1641,9 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
             form @ Dialog::RelinkAudio { .. } => action = relink_form(form, ui, &app.services, enter),
             Dialog::NewTracks(tracks) => action = new_tracks_form(app, ui, tracks, enter),
             Dialog::SendToNewTrack(d) => action = d.show(ui, enter).map(|params| ("mix.send_new_track".into(), params)),
+            Dialog::TrackBounce(request) => {
+                action = request.form(ui, &mut app.engine, enter, first_frame).map(|params| ("track.bounce".into(), params));
+            }
             Dialog::Bounce { path, format, bit_depth, sample_rate, normalize, dither } => {
                 bounce_file_row(app, ui, path, format);
                 ui.horizontal(|ui| {
@@ -1777,6 +1804,7 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
                     }
                 });
             }
+            Dialog::AflPflPathPrompt => keep = afl_pfl_path_prompt(app, ui, enter),
             Dialog::PathPrompt { cmd, path, key, .. } => {
                 if let Some(c) = path_prompt_form(app, ui, cmd, path, key, enter) {
                     action = Some(c);
@@ -1885,13 +1913,31 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
                     action = params.map(|p| ("clip.loop".into(), p));
                 }
             }
+            Dialog::FileChanged { save } => {
+                let name = &app.engine.session().name;
+                ui.label(crate::localized_format!("“{name}” was changed outside this window since you last opened or saved it.", name = name));
+                ui.label(crate::localization::text("Replace overwrites those changes. Save As keeps both versions."));
+                ui.separator();
+                ui.horizontal(|ui| {
+                    if ui.button(crate::localization::text("Replace")).clicked() {
+                        let (cmd, mut params) = save.clone();
+                        params["replace"] = json!(true);
+                        action = Some((cmd, params));
+                    }
+                    if buttons(ui, "Save As…", enter) {
+                        save_as = true;
+                    }
+                });
+            }
             Dialog::SaveChanges { then } => {
                 let name = &app.engine.session().name;
                 let revert = then.0 == "session.revert";
                 // Discarding here is the whole point: carry `replace: true` so the command doesn't refuse it (#2027, #3446).
                 let discard = || {
                     let mut params = then.1.clone();
-                    if let (true, Value::Object(map)) = (matches!(then.0.as_str(), "session.new" | "session.open" | "session.close"), &mut params) {
+                    if let (true, Value::Object(map)) =
+                        (matches!(then.0.as_str(), "session.new" | "session.open" | "session.close" | "session.revert"), &mut params)
+                    {
                         map.insert("replace".into(), json!(true));
                     }
                     (then.0.clone(), params)
@@ -1981,6 +2027,20 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
         }
         app.dialogs.after_save = Some(then);
     }
+    // Both questions keep what waits for the save.
+    let next = match (&d, &action) {
+        (Dialog::FileChanged { save }, None) if save_as => Some(save_beside(&app.engine, &save.0)),
+        (Dialog::PathPrompt { .. }, Some((cmd, params))) if save_finds_changes(&app.engine, cmd, params) => {
+            Some(Dialog::FileChanged { save: (cmd.clone(), params.clone()) })
+        }
+        _ => None,
+    };
+    if let Some(next) = next {
+        let pending = app.dialogs.after_save.take();
+        app.dialogs.set(next);
+        app.dialogs.after_save = pending;
+        return;
+    }
     if let Some(params) = bounce_params {
         keep = !crate::bounce::start(app, &params);
     }
@@ -1991,9 +2051,10 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
         keep = false;
         action = None;
     }
+    let mut done = false;
     let saving = action.as_ref().is_some_and(|(cmd, _)| cmd.starts_with("session.save"));
     if let Some((cmd, params)) = action {
-        keep = run_dialog_action(app, &mut d, &cmd, params);
+        (keep, done) = submit_dialog(app, ctx, &mut d, &cmd, params);
     }
     // A publication began before the save: it is refused, so what waited on it is dropped. Say so.
     if saving && crate::bounce::publishing(app) && app.dialogs.after_save.take().is_some() {
@@ -2001,7 +2062,7 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
         app.ui.say(crate::localization::text("Wait for the bounce to finish publishing: nothing was saved and the session stays open").to_owned());
     }
     if saving {
-        run_after_save(app);
+        run_after_save(app, done);
     }
     if keep {
         app.dialogs.open = Some(d);
@@ -2033,21 +2094,28 @@ fn cancel_opening_for_quit(app: &mut SoundApp, d: &Dialog, answered: bool) {
     }
 }
 
-/// Carries on with what waited on a save, once the save worked.
-fn run_after_save(app: &mut SoundApp) {
-    if let Some((then, params)) = app.dialogs.after_save.take() {
-        if app.engine.is_dirty() {
-            // The save did not finish: what it was to carry on with does not run.
-            app.dialogs.save_declined += 1;
-            return;
-        }
-        if then == "app.quit" {
-            crate::opening::cancel(app);
-        }
-        if let Err(e) = run_then(app, &then, params, true) {
-            app.ui.status = crate::localization::error_text(&e);
-            app.dialogs.save_declined += 1;
-        }
+/// Goes on with what waited for a save, once it is `done`: a failed one goes no further, also when the session had no
+/// change of its own to save.
+fn run_after_save(app: &mut SoundApp, done: bool) {
+    let Some((then, params)) = app.dialogs.after_save.take() else { return };
+    if !done || app.engine.is_dirty() {
+        // The save did not finish: what it was to carry on with does not run.
+        app.dialogs.save_declined += 1;
+        return;
+    }
+    if !app.unstored_plugins.is_empty() {
+        // Saved, but without a change made in a plugin's window: ask again, now that the user can know.
+        let why = "The session was saved, but a plugin's newest settings couldn't be read. Save tries again, Don't Save goes on without them.";
+        app.ui.say(crate::localization::text(why).to_owned());
+        app.dialogs.open = Some(Dialog::SaveChanges { then: (then, params) });
+        return;
+    }
+    if then == "app.quit" {
+        crate::opening::cancel(app);
+    }
+    if let Err(e) = run_then(app, &then, params, crate::opening::after_save) {
+        app.ui.status = crate::localization::error_text(&e);
+        app.dialogs.save_declined += 1;
     }
 }
 
@@ -2095,8 +2163,43 @@ fn relink_form(form: &mut Dialog, ui: &mut egui::Ui, services: &crate::Services,
         .then(|| ("media.relink".into(), json!({"source": source.0, "path": path, "allow_unverified": true})))
 }
 
-/// Runs the command dialog `d`'s OK chose, and returns whether `d` stays open.
-fn run_dialog_action(app: &mut SoundApp, d: &mut Dialog, cmd: &str, mut params: Value) -> bool {
+/// Whether saving with `cmd` would replace changes made to the session's file outside this session.
+fn save_finds_changes(e: &Engine, cmd: &str, params: &Value) -> bool {
+    if params["replace"] == true {
+        return false;
+    }
+    let path = params["path"].as_str().or(e.path.as_deref());
+    path.is_some_and(|path| soundcraft_engine::io::changed_on_disk(e, cmd, &soundcraft_engine::io::written_file(cmd, path)))
+}
+
+/// The path prompt that saves the session beside its own file, which `cmd` was going to replace, under a free name.
+fn save_beside(e: &Engine, cmd: &str) -> Dialog {
+    let own = std::path::Path::new(e.path.as_deref().unwrap_or_default());
+    let stem = own.file_stem().unwrap_or_default().to_string_lossy();
+    let named = |n: u32| own.with_file_name(format!("{stem} {n}.scraft"));
+    let path = (2..1000).map(named).find(|p| !p.exists()).unwrap_or_else(|| named(1000));
+    Dialog::PathPrompt {
+        cmd: if cmd == "session.save_copy" { cmd } else { "session.save_as" }.into(),
+        title: "Save Session As".into(),
+        path: path.display().to_string(),
+        key: "path".into(),
+    }
+}
+
+fn submit_dialog(app: &mut SoundApp, ctx: &egui::Context, d: &mut Dialog, cmd: &str, params: Value) -> (bool, bool) {
+    let Dialog::TrackBounce(request) = d else {
+        return run_dialog_action(app, d, cmd, params);
+    };
+    if let Err(error) = crate::track_bounce::start(app, ctx, &params) {
+        request.reject(params, error.clone());
+        app.ui.say(error);
+        return (true, false);
+    }
+    (false, true)
+}
+
+/// Runs the command dialog `d`'s OK chose, and returns whether `d` stays open and whether the command went through.
+fn run_dialog_action(app: &mut SoundApp, d: &mut Dialog, cmd: &str, mut params: Value) -> (bool, bool) {
     // A new send starts at the Sends Default to preference, as from the send menu; re-targeting keeps the send's level.
     if let Dialog::SendToNewTrack(d) = d
         && d.new_send
@@ -2106,18 +2209,18 @@ fn run_dialog_action(app: &mut SoundApp, d: &mut Dialog, cmd: &str, mut params: 
     if cmd == "file.import_audio" {
         // Decoded in the background so a long file doesn't freeze the app (#597).
         crate::import::start(app, params);
-        return d.floats();
+        return (d.floats(), true);
     }
     if cmd == "file.import_video" {
         // Read, and its soundtrack decoded, in the background too (#2252).
         crate::import::start_video(app, params);
-        return d.floats();
+        return (d.floats(), true);
     }
-    match run_then(app, cmd, params, matches!(d, Dialog::SaveChanges { .. })) {
+    match run_then(app, cmd, params, if matches!(d, Dialog::SaveChanges { .. }) { crate::opening::answer } else { crate::opening::run }) {
         Ok(v) => {
             // A save that couldn't copy a file asks for it back and for another save: closing or replacing the
             // session now would hide that, and lose the audio the next save needs.
-            if cmd.starts_with("session.save") && v["warning"].is_string() {
+            if cmd.starts_with("session.save") && crate::app::save_left_audio_out(&v) {
                 app.dialogs.after_save = None;
                 app.dialogs.pending_session = None;
             }
@@ -2135,7 +2238,7 @@ fn run_dialog_action(app: &mut SoundApp, d: &mut Dialog, cmd: &str, mut params: 
             app.dialogs.save_declined += u64::from(matches!(d, Dialog::SaveChanges { .. }));
             if let Dialog::RelinkAudio { error, .. } = d {
                 *error = app.ui.status.clone();
-                return true;
+                return (true, false);
             }
             // Elastic Properties stays open too, with the reason under its field: the clips can't be stretched that far.
             if let Dialog::Elastic { ratio: Some(ratio), refused, .. } = d {
@@ -2143,15 +2246,15 @@ fn run_dialog_action(app: &mut SoundApp, d: &mut Dialog, cmd: &str, mut params: 
                 app.ui.say(why.clone());
                 app.dialogs.refusal = Some(why.clone());
                 *refused = Some((*ratio, why));
-                return true;
+                return (true, false);
             }
             // A floating window (Strip Silence) stays open as it does on success, so the selection or settings can be
             // corrected. A group the command refuses (a name already in use) keeps its form, so what was typed and
             // ticked can be corrected instead of entered again.
-            return d.floats() || matches!(d, Dialog::Group { .. });
+            return (d.floats() || matches!(d, Dialog::Group { .. }), false);
         }
     }
-    d.floats()
+    (d.floats(), true)
 }
 
 /// The whole-number range a number dialog's command takes, if it takes only whole numbers.
@@ -2169,8 +2272,8 @@ fn number_params(cmd: &str, key: &str, value: f64) -> Value {
     if key == "by_seconds" { json!({"by": {"seconds": value}}) } else { json!({key: value}) }
 }
 
-/// Runs a dialog's command, or what `SaveChanges` carries on with (`answering`).
-fn run_then(app: &mut SoundApp, cmd: &str, params: Value, answering: bool) -> Result<Value, String> {
+/// Runs a dialog's command, or what `SaveChanges` carries on with, through `open`.
+fn run_then(app: &mut SoundApp, cmd: &str, params: Value, open: fn(&mut SoundApp, &str, Value) -> Result<Value, String>) -> Result<Value, String> {
     if cmd == OPEN_PENDING {
         open_pending_session(app);
         return Ok(Value::Null);
@@ -2181,7 +2284,7 @@ fn run_then(app: &mut SoundApp, cmd: &str, params: Value, answering: bool) -> Re
         app.bounce_close_decided = true;
         return Ok(Value::Null);
     }
-    if answering { crate::opening::answer(app, cmd, params) } else { crate::opening::run(app, cmd, params) }
+    open(app, cmd, params)
 }
 
 /// Cancel/OK row; returns true when OK was pressed (or Enter).
@@ -2452,6 +2555,22 @@ fn group_params(
     params
 }
 
+/// The AFL/PFL path prompt's body. OK opens I/O Setup on the AFL/PFL Path row; Cancel leaves the
+/// solo mode as it is. Whether the prompt stays open.
+fn afl_pfl_path_prompt(app: &mut SoundApp, ui: &mut egui::Ui, enter: bool) -> bool {
+    ui.set_max_width(340.0);
+    ui.label(crate::localization::text("AFL and PFL need an AFL/PFL path. Open I/O Setup to choose one?"));
+    let ok = buttons(ui, "OK", enter);
+    if ok {
+        // The focus goes to the AFL/PFL Path row, not back to what had it when the prompt opened.
+        app.dialogs.focused_at_open = None;
+        app.dialogs.return_focus = None;
+        app.ui.show_io_setup = true;
+        app.focus_afl_pfl_path = true;
+    }
+    !ok
+}
+
 fn buttons(ui: &mut egui::Ui, ok: &str, enter: bool) -> bool {
     buttons_enabled(ui, ok, enter, true)
 }
@@ -2511,8 +2630,8 @@ pub(crate) fn buttons_enabled(ui: &mut egui::Ui, ok: &str, enter: bool, ready: b
 /// Makes the window of dialog `d` modal (see `modal`), if `d` keeps the focus.
 fn hold_focus(ctx: &egui::Context, d: &Dialog, window: Option<&egui::Response>) {
     if let Some(window) = window.filter(|_| d.keeps_focus()) {
-        // A question about the session's unsaved changes interrupts, so it is an alert; the rest are ordinary dialogs.
-        let alert = matches!(d, Dialog::SaveChanges { .. });
+        // A question about unsaved changes, or about a file changed elsewhere, interrupts, so it is an alert; the rest are ordinary dialogs.
+        let alert = matches!(d, Dialog::SaveChanges { .. } | Dialog::FileChanged { .. });
         modal(ctx, window, if alert { egui::accesskit::Role::AlertDialog } else { egui::accesskit::Role::Dialog });
     }
 }
@@ -2917,6 +3036,49 @@ mod tests {
         assert_eq!(app.engine.session().tracks.len(), tracks);
     }
 
+    /// Save in the question about a plugin's change goes on only when that change is in the file: it asks again when the
+    /// plugin still can't be read, and a save that fails leaves the session open.
+    #[test]
+    fn save_goes_on_only_when_the_plugin_change_is_saved() {
+        let dir = std::env::temp_dir().join(format!("soundcraft-save-unread-plugin-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let ctx = egui::Context::default();
+        crate::fonts::install(&ctx, true);
+        let (mut app, readable) = crate::tests::app_with_an_unread_change();
+        app.run("session.save_as", json!({"path": dir.join("Song.scraft")})).unwrap();
+        let tracks = app.engine.session().tracks.len();
+        let press_save = |app: &mut SoundApp| {
+            for _ in 0..3 {
+                dialog_frame(&ctx, app, vec![]);
+            }
+            let press = key(egui::Key::Enter, egui::Modifiers::NONE);
+            let mut release = press.clone();
+            if let egui::Event::Key { pressed, .. } = &mut release {
+                *pressed = false;
+            }
+            dialog_frame(&ctx, app, vec![press]);
+            dialog_frame(&ctx, app, vec![release]);
+        };
+        assert!(ask_to_save(&mut app, "session.close", &json!({})));
+        press_save(&mut app);
+        assert_eq!(app.engine.session().tracks.len(), tracks, "not read: the session stays");
+        assert_eq!(app.dialogs.open_name(), Some("save_changes"), "and the question comes again");
+
+        // A file where the folder to save into should be.
+        let song = app.engine.path.clone().unwrap();
+        app.engine.path = Some(format!("{song}/in the way.scraft"));
+        press_save(&mut app);
+        assert_eq!(app.engine.session().tracks.len(), tracks, "a failed save goes no further: {}", app.ui.status);
+        assert_eq!(app.dialogs.open_name(), None, "{}", app.ui.status);
+
+        app.engine.path = Some(song);
+        readable.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert!(ask_to_save(&mut app, "session.close", &json!({})));
+        press_save(&mut app);
+        assert!(app.engine.session().tracks.is_empty(), "saved, so the session closes: {}", app.ui.status);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A save that couldn't copy a linked file keeps the session open with its warning. Once the file is back, the
     /// same answer saves and closes.
     #[test]
@@ -3003,7 +3165,7 @@ mod tests {
             assert!(app.bounce.is_some() && std::time::Instant::now() < deadline, "{}", app.ui.status);
             crate::bounce::step(&mut app, &ctx);
         }
-        assert!(run_then(&mut app, "app.quit", json!({}), false).is_ok());
+        assert!(run_then(&mut app, "app.quit", json!({}), crate::opening::run).is_ok());
         assert!(!app.quit_requested, "the quit waits for the write");
         let mut closed = false;
         while app.bounce.is_some() {
@@ -3350,6 +3512,8 @@ mod tests {
         let end = e.session().content_end();
         e.execute("edit.select", &json!({"tracks": [kick.0], "start": 0, "end": end})).unwrap();
         let mut app = SoundApp::new(e, None, crate::Services::default());
+        // (the command is done when the click is handled, however busy the computer is)
+        app.work.wait = std::time::Duration::from_secs(60);
         assert!(app.dialogs.open_for_command(&app.engine, "edit.strip_silence"));
         for _ in 0..3 {
             dialog_frame(&ctx, &mut app, vec![]);

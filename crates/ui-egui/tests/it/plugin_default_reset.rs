@@ -714,6 +714,19 @@ fn alt_click_returns_audiosuite_parameter_sliders_to_their_defaults() {
 }
 
 #[test]
+fn a_linked_delay_moves_both_sides_in_the_audiosuite_window() {
+    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    app.ui.audiosuite = Some("mod_delay".into());
+    let mut h = harness(app);
+    let time = param("mod_delay", "time");
+    let rail = h.get_by_role_and_label(Role::Slider, time.name).rect();
+    plain_click(&mut h, near_left(rail));
+    let params: BTreeMap<String, f32> = h.ctx.data(|d| d.get_temp(Id::unique(("as_params", "mod_delay".to_string())))).unwrap_or_default();
+    assert_ne!(params["time"], time.default, "a plain click did not move Time");
+    assert_eq!(params["right_time"], params["time"]);
+}
+
+#[test]
 fn clip_effects_gain_resets_with_alt_click_and_undo_restores_the_value() {
     let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
     let clip = app.engine.session().track_by_name("Kick").unwrap().clips().iter().find(|c| c.is_audio()).unwrap().id;

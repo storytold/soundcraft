@@ -149,6 +149,56 @@ fn a_midi_clip_nudged_over_a_tempo_change_and_back_stays_whole() {
         e.execute("edit.nudge", &json!({"count": 9, "direction": -1})).unwrap();
         assert_eq!(e.session().edit.selection, clips(&e, 0)[0].range(), "by clip: {by_clip}");
     }
+    // In Shuffle the later clip comes along unasked: the selection still follows the nudged one alone.
+    let (mut e, [first, _]) = two_bars(true);
+    let before = clips(&e, 0);
+    e.execute("edit.mode", &json!({"mode": "shuffle"})).unwrap();
+    e.execute("edit.select", &json!({"clips": [first]})).unwrap();
+    for direction in [1, 1, -1, -1] {
+        e.execute("edit.nudge", &json!({"count": 7, "direction": direction})).unwrap();
+        let (all, selection) = (clips(&e, 0), e.session().edit.selection);
+        assert_eq!((all.len(), heard(&e, &all)), (2, 8), "direction {direction}");
+        assert_eq!(selection, all[0].range(), "direction {direction}");
+    }
+    assert_eq!(clips(&e, 0), before);
+}
+
+/// A clip that a Shuffle nudge carries over a tempo change gets longer, or goes further than the step: it still stops at the
+/// locked clip, no clip covers another, and with Automation Follows Edit the volume stays with the notes.
+#[test]
+fn a_shuffle_nudge_to_a_slower_tempo_stops_the_carried_midi_clip_at_a_locked_one() {
+    for ticks in [false, true] {
+        let (mut e, [first, _]) = two_bars(ticks);
+        let lock = SLOW + SECOND;
+        e.execute("midi.new_clip", &json!({"track": "Keys", "start": lock, "length": SECOND})).unwrap();
+        e.execute("clip.edit_lock", &json!({"clips": [clips(&e, lock)[0].id]})).unwrap();
+        e.execute("options.automation_follows_edit", &json!({"value": true})).unwrap();
+        // One volume for each note of the second bar.
+        for beat in 0..4 {
+            let at = 2 * SECOND + beat * SECOND / 2;
+            for (at, db) in [(at, -3 * beat), (at + SECOND / 2 - 1, -3 * beat)] {
+                e.execute("automation.set_point", &json!({"track": "Keys", "param": "volume", "at": at, "value": db})).unwrap();
+            }
+        }
+        let volumes = |e: &Engine| {
+            let s = e.session();
+            let carried = &clips(e, 0)[1];
+            let lane = s.track_by_name("Keys").unwrap().automation.iter().find(|l| l.param == AutoParam::Volume).unwrap();
+            let base = s.tempo.samples_to_ticks(carried.start, s.sample_rate);
+            let at = |beat: i64| s.tempo.tick_to_samples(base + beat * 960 + 480, s.sample_rate);
+            (0..4).map(|beat| lane.value_at(at(beat), 0.0).round()).collect::<Vec<_>>()
+        };
+        let was = volumes(&e);
+        e.execute("edit.mode", &json!({"mode": "shuffle"})).unwrap();
+        e.execute("view.nudge", &json!({"value": {"samples": 7 * SECOND}})).unwrap();
+        e.execute("edit.nudge", &json!({"clips": [first]})).unwrap();
+        let all = clips(&e, 0);
+        assert_eq!((all.len(), heard(&e, &all[..2])), (3, 8), "ticks: {ticks}");
+        assert!(all[1].end() > SLOW, "ticks: {ticks}: it reaches the slower tempo");
+        assert!(all[0].end() <= all[1].start && all[1].end() <= lock, "ticks: {ticks}: {:?}", all.iter().map(Clip::range).collect::<Vec<_>>());
+        assert!(lock - all[1].end() <= 2, "ticks: {ticks}: it goes as far as it can");
+        assert_eq!(volumes(&e), was, "ticks: {ticks}");
+    }
 }
 
 /// A nudge that has nowhere to go leaves the selection alone, also when it covers only part of a clip.

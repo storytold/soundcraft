@@ -1898,6 +1898,7 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Ruler Lane Color" => "ルーラーレーンカラー",
         "Ruler Lines" => "ルーラー線",
         "Rulers" => "ルーラー",
+        "Russian" => "ロシア語",
         "S A-E" => "S A-E",
         "S F-J" => "S F-J",
         "S, Solo: Clear All Solos" => "S、ソロ: すべてのソロをクリア",
