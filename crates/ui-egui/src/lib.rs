@@ -65,6 +65,7 @@ pub mod updates_ui;
 pub mod video_track;
 pub mod waveform;
 pub mod widgets;
+pub mod work;
 
 use serde_json::{Value, json};
 use soundcraft_engine::{Engine, TransportRequest};
@@ -527,15 +528,21 @@ pub struct MeterDisplay {
     pub hold_age: [f32; METER_BARS],
     pub clip: bool,
     pub gr: f32,
+    /// Gain reduction of each insert, dB, by slot.
+    pub insert_gr: [f32; soundcraft_model::INSERT_SLOTS],
+    /// The peaks going into and coming out of each insert whose window is open (linear), by slot: the first channel's and
+    /// the loudest of the others'.
+    pub insert_levels: [[[f32; 2]; 2]; soundcraft_model::INSERT_SLOTS],
     /// [`soundcraft_mix::PluginFailures::count`] as last seen.
     pub plugin_failures: u32,
 }
 
 impl MeterDisplay {
-    /// Whether any channel still shows a level or a peak hold, so the meter keeps falling (or its
-    /// hold has yet to expire) and needs repainting.
+    /// Whether any channel still shows a level or a peak hold, or an insert its levels or gain reduction, so the
+    /// meter keeps falling (or its hold has yet to expire) and needs repainting.
     pub fn is_moving(&self) -> bool {
         self.level.iter().chain(&self.hold).any(|v| *v > 0.0001)
+            || self.insert_gr.iter().chain(self.insert_levels.as_flattened().as_flattened()).any(|v| *v > 0.0)
     }
 }
 
@@ -821,6 +828,17 @@ struct TakeEnd {
     followed: Option<((Range, Range), Range)>,
 }
 
+/// The recovery copy in the autosave folder that was made while a plugin didn't give its settings, once it has.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum LateCopy {
+    #[default]
+    None,
+    /// It is there, with older settings and a note about the plugin.
+    Stands,
+    /// What replaces it was handed to the autosaver, and may still fail.
+    Replacing,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum RecoveryRetention {
     Normal,
@@ -926,6 +944,8 @@ pub struct SoundApp {
     /// What the last Stop found wrong with a take's files, or met writing it (each as the status shows it, and the
     /// words that say it), for the status of a stop the app makes on its own.
     stop_note: Vec<(String, String)>,
+    /// The status of the last stop the app made on its own during a take, until the next take ends.
+    stopped_take: Option<String>,
     /// The refusal of Play or Record on a lost output last shown, and whether a Record was refused
     /// since the last Stop (a Play then is the same record attempt: Record, then Play).
     lost_refusal: Option<(String, bool)>,
@@ -1010,6 +1030,10 @@ pub struct SoundApp {
     take_just_ended: bool,
     /// The plan in `take_plan` isn't known to be in an autosave: the last write of it failed.
     take_unsaved: bool,
+    /// The pass Stop ended whose takes aren't placed yet: their files are still being finished.
+    finishing: Option<app::playback::FinishingPass>,
+    /// The session as it was before a take was placed that the Edit window hasn't drawn yet.
+    before_unshown_take: Option<std::sync::Arc<soundcraft_model::Session>>,
     pub ui: UiState,
     /// The selected section of the combined audio setup window. This is transient menu intent.
     playback_engine_section: PlaybackEngineSection,
@@ -1037,8 +1061,17 @@ pub struct SoundApp {
     fallback_take_dir: Option<std::path::PathBuf>,
     /// Writes the open session's autosaves in the background, once there is something to write.
     autosaver: Option<soundcraft_engine::autosave::Autosaver>,
+    /// The ids of the plugins that never came back from giving their settings, once they are looked up.
+    unanswering: Option<std::collections::BTreeSet<String>>,
+    /// Such plugins whose settings would have been read since that was last told, each by name and track.
+    unasked: Vec<String>,
+    /// Those that a save on the way out has kept this session open for, to say it.
+    stayed_open_for: std::collections::BTreeSet<String>,
+    /// What to say about them when the running bounce is done.
+    bounce_unasked: Option<String>,
     /// The document revision last handed to the autosaver (0 once that autosave is stale).
     autosaved_rev: u64,
+    late_copy: LateCopy,
     recovery_retention: RecoveryRetention,
     /// Unsaved work that earlier runs left in the autosave folder, offered for recovery.
     pub leftovers: Vec<soundcraft_engine::autosave::Leftover>,
@@ -1369,10 +1402,14 @@ pub struct SoundApp {
     pub(crate) freeze: Option<(soundcraft_engine::freeze::FreezeJob, serde_json::Value)>,
     /// That Freeze is rendered and being stored: the only `track.freeze` that may run beside it.
     pub(crate) freeze_storing: bool,
+    /// What to say when that Freeze is done about plugins that weren't asked for their settings.
+    pub(crate) freeze_unasked: Option<String>,
     /// The stems bounce that [`Self::bounce`] renders one stem of.
     pub(crate) stems: Option<bounce::StemsExport>,
     /// Audio files importing in the background (issue #597).
     pub imports: import::Imports,
+    /// The command rendering audio in the background.
+    pub work: work::Works,
     /// The session being read in the background, to open next.
     pub opening: opening::Opening,
     #[cfg(any(unix, windows))]

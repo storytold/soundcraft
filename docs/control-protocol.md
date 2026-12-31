@@ -151,7 +151,7 @@ computer's own disks:
 | `agent.folders` | `{}` | The folders an agent request may open (`read_folder`) and save (`write_folder`) files in; on `--control`, `unrestricted: true`. |
 | `engine.execute {command: "ui.agent_settings"}` | `{controlPort?, readRoot?, writeRoot?, whenAppClosed?}` | The agent settings of Settings › AI Agents and where the agents channel stands; with params, saves them. Refused for agents. |
 
-Scripted input (`ui.click`, `ui.drag`, `ui.scroll`, `ui.zoom`, `ui.key`, `ui.text`, `ui.move`) queues at most 4096 waiting events; a request that would exceed that bound fails with `synthetic input queue full` instead of growing the queue. A gesture's reply is delivered only after a UI pass has applied all of its events. Requests that follow it on the same connection (inspect, engine commands, screenshots) are therefore ordered after the gesture; requests already queued behind an undelivered gesture wait as well. If no UI pass can deliver the gesture within 15 s, it is canceled with `synthetic input was not delivered` and the request chain continues. Scripted input is automation, not a clipboard action: copy/selection commands it triggers are not published to the OS clipboard or PRIMARY selection.
+Scripted input (`ui.click`, `ui.drag`, `ui.scroll`, `ui.zoom`, `ui.key`, `ui.text`, `ui.move`) queues at most 4096 waiting events; a request that would exceed that bound fails with `synthetic input queue full` instead of growing the queue. A gesture's reply is delivered only after a UI pass has applied all of its events. Requests that follow it on the same connection (inspect, engine commands, screenshots) are therefore ordered after the gesture; requests already queued behind an undelivered gesture wait as well. If no UI pass can deliver the gesture within 15 s, it is canceled with `synthetic input was not delivered` and the request chain continues. Scripted input is automation, not a clipboard action: copy/selection commands it triggers are not published to the OS clipboard or PRIMARY selection. A command that renders a lot of audio (Consolidate, AudioSuite) goes on in the background when scripted input starts it, as it does for a person, and edits are refused until it is done; `engine.execute` and `ui.menu.invoke` answer when it is done.
 
 A save (`session.save`, `session.save_as`, `session.save_copy`, `session.save_template`) asks every hosted plugin for its current settings first. When one can't give them, the file is written with the settings the session last had for it, and the reply names it in `unread_plugins` (`[{plugin, track}]`) with a sentence in `warning`; the status line says the same.
 
@@ -159,7 +159,7 @@ A save (`session.save`, `session.save_as`, `session.save_copy`, `session.save_te
 
 When other transport requests are waiting (a `transport.play` sent just before, say), the reply is `{"result": "queued", reason}`: the cancel runs after them, its outcome is not reported, and its deletion does not make that path check, just as when the key is pressed in the app.
 
-A track preset (`track.save_preset`) holds no audio. For the sampler's sample (`sample`) and the impulse response of the IR Reverb in each insert slot (`insert_samples`, one entry per slot, `null` where there is none) it keeps the name, the length, the channel count and a fingerprint of the samples; `file` has the same for the audio file at its own rate, where that is known, so that a session at another rate finds it too. `track.load_preset` looks for that audio among the sources of the open session, whatever their names or ids. What it doesn't find is left out: the plugin loads with its settings, `missing_samples` has the names, and `warning` says what to load again. An older preset without these entries has only the source ids of the session that saved it, which are never used: the plugin loads without that audio, with `unverified_sample: true`.
+A track preset (`track.save_preset`) holds no audio. For the sampler's sample (`sample`) and the impulse response of the IR Reverb in each insert slot (`insert_samples`, one entry per slot, `null` where there is none) it keeps the name, the length, the channel count and a fingerprint of the samples; `file` has the same for the audio file at its own rate, where that is known, so that a session at another rate finds it too. `track.load_preset` looks for that audio among the sources of the open session, whatever their names or ids. What it doesn't find is left out: the plugin loads with its settings, `missing_samples` has the names, and `warning` says what to load again. An older preset without these entries has only the source ids of the session that saved it, which are never used by themselves: the plugin loads without that audio, with `unverified_sample: true`. Where the open session has audio under such an id, `session_sources` lists it (`[{source, name}]`); if it is the right audio, load the preset again with those ids in `use_sources`. In the window, Load Track Preset asks that question.
 
 In the window, `options.low_latency_monitoring` also answers with `direct_monitoring`: whether the audio interface, and not SoundCraft, plays the monitored inputs now. It is `false` when no input is open, and when the input and the output aren't known to be one interface.
 
@@ -239,9 +239,10 @@ after a frame's drain paints SoundCraft's own painting and egui's widgets in tha
 craft-ui's widgets from the next frame.
 
 `ui.plugin_skin {"plugin":"eq_7band","skin":"metal"}` sets how every window of that built-in plugin looks: `flat`,
-`stock`, `metal` or `hardware`, or `preferences` to take the plugin's own skin away. Without `plugin` it sets the skin of
-the plugins without one of their own, and without `skin` it only reads. It returns `{"plugin","skin","same_as_preferences"}`,
-or `{"skin"}` without `plugin`. The choice is saved with the settings, not in the session.
+`stock`, `metal` or `hardware`, or `preferences` to take the plugin's own skin away. EQ 7-Band (`eq_7band`) and the
+Compressor (`compressor`) have skins. Without `plugin` it sets the skin of the plugins without one of their own, and
+without `skin` it only reads. It returns `{"plugin","skin","same_as_preferences"}`, or `{"skin"}` without `plugin`. The
+choice is saved with the settings, not in the session.
 
 `view.scroll_into_view {"track":"Bass"}` (a track id or name; without it, the first selected
 track) brings the track to the top of the Edit window and the left of the Mix window, the same as
@@ -291,10 +292,15 @@ opens a kept window instead, which stays open while the reusable one changes. A 
 is already open brings that window to the front. `slot` is the insert number from 0, its letter,
 or `"instrument"`. `window.plugin_close {"track","slot"}` closes a window. `window.plugin_keep
 {"track","slot","kept"}` switches an open window between kept and reusable, as the Keep this
-window toggle does; making one reusable makes the old reusable window kept. Each reply gives the
+window toggle does; making one reusable makes the old reusable window kept.
+`window.plugin_ask_again {"track","slot"}` asks a plugin for its settings again after SoundCraft
+once stopped responding on it; until then a command that saves, renders or moves it uses the last
+ones known and names it in the reply's `unread_plugin_settings`. Once its window was opened, a move or
+a new track width is refused instead, as its newest settings would be lost. Each reply gives the
 slot's `window` (`"reusable"`, `"kept"` or null) and every open window in `windows`. These are
 the window's own commands: `soundcraft-cli run` and a headless MCP session answer that they need
-the open SoundCraft window. A slot whose plugin isn't installed has no window: `window.plugin`
+the open SoundCraft window. (`transport.play` and `transport.record` work there with `seconds`; see
+[midi-input.md](midi-input.md#5-without-the-window).) A slot whose plugin isn't installed has no window: `window.plugin`
 refuses it. A plugin's own editor belongs to its slot's window: picking a hosted plugin for an
 insert opens both, and so does every click or `window.plugin` that puts its slot into a window; the
 editor closes when the slot leaves the window (Hide All Floating

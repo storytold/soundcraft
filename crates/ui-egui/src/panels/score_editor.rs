@@ -6,7 +6,7 @@
 
 use crate::SoundApp;
 use crate::theme::{bold, regular};
-use egui::{Align2, Color32, Pos2, Rect, Sense, Shape, Stroke, pos2, vec2};
+use egui::{Align2, Pos2, Rect, Sense, Shape, Stroke, pos2, vec2};
 use soundcraft_model::ClipContent;
 use soundcraft_time::TICKS_PER_QUARTER;
 
@@ -60,8 +60,9 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
             egui::ScrollArea::horizontal().show(ui, |ui| {
                 let (r, _) = ui.allocate_exact_size(vec2(width, 230.0), Sense::hover());
                 let p = ui.painter_at(r);
-                p.rect_filled(r, 4.0, Color32::from_rgb(246, 243, 236));
-                let ink = Color32::from_rgb(20, 20, 24);
+                let colours = crate::theme::Tokens::current().score;
+                p.rect_filled(r, 4.0, colours.paper);
+                let ink = colours.ink;
                 let left = r.min.x + 70.0;
                 // Treble staff: E4..F5 (steps 2..10 above C4); bass: G2..A3 (steps -10..-2).
                 let c4_y = r.min.y + 115.0;
@@ -94,7 +95,7 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
                     p.line_segment([pos2(x - 8.0, y_of(10)), pos2(x - 8.0, y_of(-10))], Stroke::new(1.0, ink));
                     let m = s.tempo.meter_at_tick(base + bar_tick);
                     let bb = s.tempo.bar_beat_at_tick(base + bar_tick);
-                    p.text(pos2(x - 6.0, y_of(12)), Align2::LEFT_BOTTOM, bb.bar.to_string(), regular(9.0), Color32::from_rgb(120, 110, 100));
+                    p.text(pos2(x - 6.0, y_of(12)), Align2::LEFT_BOTTOM, bb.bar.to_string(), regular(9.0), colours.bar_number);
                     bar_tick += m.ticks_per_bar().max(1);
                     guard += 1;
                 }

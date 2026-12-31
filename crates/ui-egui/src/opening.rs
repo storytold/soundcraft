@@ -113,7 +113,7 @@ impl Opening {
 }
 
 /// Runs `id`, reading the session on a worker when it opens one. Null when it is still being read:
-/// [`step`] finishes it.
+/// [`step`] finishes it. Any other command runs as [`crate::work::run`] does.
 pub(crate) fn run(app: &mut SoundApp, id: &str, params: Value) -> Result<Value, String> {
     start_opening(app, id, params, Going::Unasked)
 }
@@ -146,7 +146,7 @@ fn start_opening(app: &mut SoundApp, id: &str, params: Value, going: Going) -> R
     };
     // The browser has no threads. Without a path, or while recording, the command says why not.
     let Some(path) = path.filter(|_| !cfg!(target_arch = "wasm32") && !app.engine.transport.recording) else {
-        return app.run(id, params);
+        return crate::work::run(app, id, params);
     };
     if crate::bounce::refuses_session_switch(app) {
         return Err(app.ui.status.clone());
@@ -512,6 +512,8 @@ mod tests {
             assert!(app.run(no_undo_step, json!({"feet_frames": "12+08"})).unwrap_err().contains("being opened"), "{no_undo_step}");
         }
         app.run("transport.stop", json!({})).unwrap();
+        // Nor does one start in the background, to end up in the new session or be lost.
+        assert!(crate::work::run(&mut app, "audiosuite.process", json!({"process": "reverse"})).is_err() && !app.work.busy());
         // The new session would cut a take short, and a save could replace the file being read.
         assert!(app.run("transport.record", json!({})).is_err());
         assert!(app.run("session.save", json!({"path": saved.song(), "replace": true})).is_err());
@@ -1140,6 +1142,31 @@ mod tests {
         assert_eq!(app.unstored_plugins, [(track, slot)]);
         app.run("session.save", json!({"path": saved.0.join("Mine.scraft"), "replace": true})).unwrap();
         assert_eq!(app.unstored_plugins, [(track, slot)]);
+    }
+
+    /// The plugin that isn't asked for its settings belongs to the session that goes: the one that opens says nothing of it.
+    #[test]
+    fn a_plugin_that_is_left_alone_is_not_named_in_the_session_that_opens() {
+        let saved = Saved::new("left-alone");
+        let e = soundcraft_engine::demo::demo_engine();
+        let (track, slot) = (e.session().track_by_name("Keys").unwrap().id, soundcraft_mix::INSTRUMENT_SLOT);
+        let player = soundcraft_playback::Player::with_generations(e.session_arc(), e.state_generations(), &Default::default());
+        player.set_state_reader(track, slot, Box::new(|| Some(vec![1])));
+        let root = saved.0.join("Autosave");
+        std::fs::create_dir_all(&root).unwrap();
+        // (empty for a plugin of SoundCraft's own, which stands in for an installed one here)
+        let id = player.live_plugin(track, slot).unwrap_or_default();
+        std::fs::write(root.join("plugins-that-never-answer.json"), json!([id]).to_string()).unwrap();
+        let mut app = SoundApp::new(e, Some(player), Services::default());
+        app.autosave_dir = Some(root);
+        // Changed in its own window, and Don't Save was the answer.
+        app.unstored_plugins.push((track, slot));
+        let tx = start(&mut app, &saved.song());
+        app.opening.job.as_mut().unwrap().let_go = vec![(track, slot)];
+        tx.send(saved.read()).unwrap();
+        step(&mut app);
+        assert!(app.engine.session().track_by_name("Kick").is_some() && app.dialogs.open_name().is_none());
+        assert!(app.unasked.is_empty() && !app.ui.status.contains("Keys"), "{}", app.ui.status);
     }
 
     #[test]

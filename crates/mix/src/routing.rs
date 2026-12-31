@@ -1,3 +1,4 @@
+use super::parts::swap_larger_vec;
 use super::{AutoParam, BusId, Range, Route, Session, Track, TrackId, TrackKind, send_automation, strip};
 use crate::automation::{Level, ever_opens, trim_level, volume_level};
 use soundcraft_model::SendSlot;
@@ -419,6 +420,17 @@ impl FolderSolo {
         self.places.reserve(tracks);
         self.reach.clear();
         self.reach.reserve(tracks);
+    }
+
+    /// Room for a session of `tracks` tracks, and nothing in it.
+    pub(crate) fn with_room(tracks: usize) -> Self {
+        FolderSolo { places: Vec::with_capacity(tracks), reach: Vec::with_capacity(tracks) }
+    }
+
+    /// Goes on in `larger`, which holds nothing yet, when that has more room.
+    pub(crate) fn swap_larger(&mut self, larger: &mut FolderSolo) {
+        swap_larger_vec(&mut self.places, &mut larger.places);
+        swap_larger_vec(&mut self.reach, &mut larger.reach);
     }
 
     /// Works out which tracks of `s` a soloed folder holds.

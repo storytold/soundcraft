@@ -6,6 +6,7 @@
 #[path = "../../../clap-host/tests/common/mod.rs"]
 pub(crate) mod common;
 
+mod aaf_export_dialog;
 mod appearance;
 mod audio_device;
 mod audio_load;
@@ -55,6 +56,7 @@ mod input_names;
 mod input_quantize;
 mod insert_bypass_gestures;
 mod insert_drag;
+mod insert_gain_reduction;
 mod insert_instruments;
 mod insert_list;
 mod insert_on_many_tracks;
@@ -115,11 +117,14 @@ mod output_pending;
 mod own_window_settings;
 mod palette;
 mod plugin_browser;
+mod plugin_compressor_view;
 mod plugin_default_reset;
 mod plugin_drag;
+mod plugin_eq_strip;
 mod plugin_eq_view;
 mod plugin_fine_sliders;
 mod plugin_manager;
+mod plugin_never_answers;
 mod plugin_preset_file;
 mod plugin_skin;
 mod plugin_slot;
@@ -165,6 +170,7 @@ mod sub_counter;
 mod surround_panner;
 mod system_usage;
 mod toolbar_access;
+mod toolbar_counters;
 mod toolbar_fit;
 mod toolbar_scroll;
 mod toolbar_tap_tempo;

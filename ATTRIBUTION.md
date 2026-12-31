@@ -20,7 +20,7 @@ The demo session's audio (drums, bass, pad) and its MIDI parts are synthesised i
 are bundled.
 
 The linked AIFF tests in `crates/engine/tests/aaf_import.rs` generate AAF documents
-and PCM files with silence and channel markers. The replacement tests in
+and PCM files with silence, channel markers and a 1 kHz test tone. The replacement tests in
 `crates/engine/src/io/managed.rs` encode silence as WAV and AIFF-C. The SoundCraft
 contributors generate these files in temporary directories with `craft-aaf` and
 `craft-audio` (MIT OR Apache-2.0). They use no production media.
@@ -76,7 +76,7 @@ here. The subset uses default_fonts; the parent face uses monochrome_emoji_fonts
 | `assets/fonts/NotoSansSC-SoundCraftSubset.ttf` | Google LLC / Noto Project Authors | Noto Sans SC variable font, subset to the UI glyph set and pinned at weight 400 (generated with fontTools by `docs/i18n/tools/subset_web_font.py`) | SIL Open Font License 1.1 (`assets/fonts/OFL.txt`) |
 | `assets/fonts/OFL.txt` | Noto Project Authors / SIL | SIL Open Font License 1.1 text | OFL-1.1 |
 | `assets/app-icon/icon.svg` | SoundCraft contributors | original (hand-placed SVG paths; placeholder app icon) | MIT OR Apache-2.0 |
-| `assets/skins/` (all files) | SoundCraft contributors | original (knobs, faceplates, wear, lever, lamps and screws of the EQ 7-Band window's looks; 3D knobs and textures made by our own scripts, no photos) | MIT OR Apache-2.0 |
+| `assets/skins/` (all files) | SoundCraft contributors | original (knobs, faceplates, wear, needle meter, lever, lamps and screws of the EQ 7-Band, EQ 1-Band and Compressor windows' looks; 3D knobs and textures made by our own scripts, no photos) | MIT OR Apache-2.0 |
 | `packaging/macos/dmg/` (all files) | @XusBadia | original (macOS DMG window background and layout, from the app icon; see `packaging/macos/dmg/README.md`) | MIT OR Apache-2.0 |
 | `assets/app-icon/soundcraft-1024.png` | SoundCraft contributors | original, rendered from `icon.svg` | MIT OR Apache-2.0 |
 | `assets/app-icon/soundcraft-macos-512.png` | SoundCraft contributors | original, rendered from `icon.svg` | MIT OR Apache-2.0 |
@@ -103,6 +103,10 @@ The FreeBSD build uses [Storytold’s CPAL 0.18.2 fork](https://github.com/story
 ## Audio thread priority
 
 Linux builds use [thread-priority 3.1.1](https://crates.io/crates/thread-priority/3.1.1) by Victor Polevoy (MIT) to ask for realtime priority. Its licence is in `NOTICE`.
+
+## Stop signals
+
+The command line on Linux, macOS and FreeBSD uses [signal-hook 0.4.6](https://crates.io/crates/signal-hook/0.4.6) by Michal Vaner and Thomas Himmelstoss (MIT OR Apache-2.0) to stop and save when it was started with `nohup`. Its licence is in `NOTICE`.
 
 ## Captured amps
 

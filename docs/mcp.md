@@ -271,8 +271,10 @@ to set or replace a key signature at a position. Both detail levels of `inspect_
 ## Conventions
 
 - Programmatic calls never open dialogs; empty params act on the current selection.
-- Headless, nothing plays or records: `transport.play`, `transport.record` and the other commands that
-  start either fail and say they need the open window. `bounce_mix` renders without it.
+- Headless, `transport.play` plays and `transport.record` records MIDI for the `seconds` given, and
+  the call returns when they are over ([midi-input.md](midi-input.md#5-without-the-window)). Without
+  `seconds` they fail and say they need the open window, as the other commands that start playback or
+  recording do. `bounce_mix` renders without it.
 - Positions: samples, `{"seconds": x}`, or `"bars_beats:5|1|000"`-style strings.
 - Tracks by name or id; clips by id. `tracks` and `clips` take a list, also for a single one; `track` and `clip` take one. A value of another type is refused: it never means the selection. `null` for `tracks`, `clips` or `clip` is the same as leaving it out. The command then acts on the selection, unless it has a default of its own: `mix.insert` takes the first selected track, `track.group_modify` keeps the group's members and `file.export_midi` writes all MIDI and instrument tracks, for example. For `mix.insert` and `mix.insert_bypass`, `tracks` can also be `"selected"` or `"all"`.
 - Use `mix.plugin_params` through `execute` to discover parameter ids and metadata for an insert or instrument, including hosted plugins without an editor.

@@ -10,8 +10,10 @@ pub fn ask_to_save(app: &mut SoundApp, id: &str, params: &Value) -> bool {
     {
         return false;
     }
-    // Refused while another session is being opened: the command says so, there is nothing to ask.
-    if id != "app.quit" && (app.opening.busy() || (app.remote_request && app.opening.pending())) {
+    if id == "app.quit" {
+        crate::work::cancel(app);
+    } else if app.opening.busy() || (app.remote_request && app.opening.pending()) {
+        // Refused while another session is being opened: the command says so, there is nothing to ask.
         return false;
     }
     // Refused during a pass, by the command or by who asks: the question would end the take.
@@ -19,6 +21,7 @@ pub fn ask_to_save(app: &mut SoundApp, id: &str, params: &Value) -> bool {
         return false;
     }
     app.settle_take_tail();
+    app.finish_waiting_pass();
     if !app.engine.is_dirty() {
         // Without a player there is nothing left to read a waiting change from: it counts as it is.
         let unreadable = app.player.is_none() && !app.editor_states.is_empty();
@@ -156,6 +159,7 @@ pub(super) fn open_pending_session(app: &mut SoundApp) {
     let _ = app.run("transport.stop", json!({}));
     // A punch still in its tail is placed first, so its live plan isn't kept as one still waiting.
     app.settle_take_tail();
+    app.finish_waiting_pass();
     let waiting_take = app.take_plan.clone();
     let Ok((keep_take, take_note)) = app.preserve_unplaced_take() else { return };
     match soundcraft_engine::io::open_session_bytes(&mut app.engine, &name, &bytes) {
