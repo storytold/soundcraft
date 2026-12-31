@@ -53,7 +53,7 @@ impl ClipExportState {
         deferred
     }
 
-    /// Withdraw a waiting Quit when the user chooses Cancel or presses Escape.
+    /// Withdraw a waiting Quit when the user chooses Cancel, presses Escape or is asked to save again.
     pub(crate) fn cancel_deferred_quit(&mut self) {
         self.close_after_export = false;
         self.quit_approval = None;
@@ -81,6 +81,9 @@ pub(crate) fn start(app: &mut SoundApp, ctx: &egui::Context, params: &Value) {
     if app.clip_export.busy() {
         return;
     }
+    // A punch still in its tail is placed first, so the export holds it (the dialog comes here without
+    // `run`, which does the same for the command).
+    app.settle_take_tail();
     let export = match app.engine.prepare_clip_export(params) {
         Ok(export) => export,
         Err(e) => {
@@ -842,13 +845,45 @@ mod tests {
         app.clip_export.running = Some(RunningClipExport { rx: pending, handle: None });
         crate::dialogs::run_or_ask(&mut app, "app.quit", json!({})).unwrap();
         assert!(!app.quit_requested);
+        assert!(app.clip_export.close_after_export && app.clip_export.quit_approval.is_some());
         app.clip_export.running = None;
 
         app.run("clip.rename", json!({"clip": selected.0, "name": "Edited after Quit"})).unwrap();
         assert!(crate::dialogs::ask_to_save(&mut app, "app.quit", &json!({})));
+        assert!(!app.clip_export.close_after_export && app.clip_export.quit_approval.is_none());
         let Some(crate::dialogs::Dialog::SaveChanges { then }) = app.dialogs.open.take() else { panic!("expected the quit prompt") };
         app.run(&then.0, then.1).unwrap();
+        // The new answer quits at once: no export is left to wait for.
         assert!(app.quit_requested);
-        assert_eq!(app.clip_export.take_deferred_approval(&app.engine, app.doc_epoch), Some(true));
+        assert_eq!(app.clip_export.take_deferred_approval(&app.engine, app.doc_epoch), None);
+    }
+
+    #[test]
+    fn a_newer_save_question_stays_open_when_the_export_a_quit_waited_for_finishes() {
+        let (ctx, mut app, selected, _) = test_app();
+        let root = scratch("quit-asked-again");
+        let dir = root.join("export");
+        app.run("clip.rename", json!({"clip": selected.0, "name": "Unsaved"})).unwrap();
+        let (release, gate) = mpsc::channel();
+        app.clip_export.worker_gate = Some(gate);
+        submit(&ctx, &mut app, &dir);
+
+        // Quit, then Don't Save: the close waits for the export.
+        assert!(crate::dialogs::ask_to_save(&mut app, "app.quit", &json!({})));
+        let Some(crate::dialogs::Dialog::SaveChanges { then }) = app.dialogs.open.take() else { panic!("expected the quit prompt") };
+        app.run(&then.0, then.1).unwrap();
+        assert!(app.clip_export.close_after_export);
+
+        // Quit again to save after all: the question is open when the export ends.
+        assert!(crate::dialogs::ask_to_save(&mut app, "app.quit", &json!({})));
+        release.send(()).unwrap();
+        let out = settle(&ctx, &mut app);
+        assert!(dir.join("Unsaved.wav").is_file());
+        let commands = &out.viewport_output[&egui::ViewportId::ROOT].commands;
+        assert!(!commands.contains(&egui::ViewportCommand::Close), "{commands:?}");
+        assert!(matches!(&app.dialogs.open, Some(crate::dialogs::Dialog::SaveChanges { then }) if then.0 == "app.quit"));
+        assert!(!app.quit_requested);
+        assert!(app.engine.is_dirty());
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

@@ -4392,6 +4392,20 @@ mod tests {
         assert!(app.take_tail.is_none() && app.take_plan.is_none(), "finished before the bounce started");
     }
 
+    /// Export Clips as Files confirmed from its dialog during a punch tail (not through `run`) holds the punch
+    /// too: the take is placed before the export takes its copy of the session.
+    #[test]
+    fn a_clip_export_started_from_its_dialog_during_a_punch_tail_places_the_take_first() {
+        let mut app = app_punching(-480);
+        app.stop_play();
+        assert!(app.take_tail.is_some());
+        let dir = std::env::temp_dir().join(format!("soundcraft-dialog-clip-export-tail-{}", std::process::id()));
+        crate::clip_export::start(&mut app, &egui::Context::default(), &json!({"dir": dir.to_string_lossy()}));
+        app.clip_export.wait_for_export();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(app.take_tail.is_none() && app.take_plan.is_none(), "finished before the export started");
+    }
+
     /// Half-Speed Playback during a punch's tail finishes the take before the pass slows down:
     /// the input would otherwise take in the output at half speed for the end of the punch.
     #[test]
