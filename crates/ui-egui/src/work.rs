@@ -132,6 +132,9 @@ const STOPPED: &str = "the command stopped";
 fn name(id: &str, params: &Value) -> String {
     match params.get("process").and_then(Value::as_str) {
         Some(process) if id == "audiosuite.process" => crate::dialogs::audiosuite_title(process),
+        // (two menus have an item that is called just Render)
+        _ if id == "clip.effects_render" => crate::localization::text("Render Clip Effects").to_owned(),
+        _ if id == "clip.gain_render" => crate::localization::text("Render Clip Gain").to_owned(),
         // (without the dots that say a menu item opens a window)
         _ => crate::localization::text(soundcraft_engine::find_command(id).map_or("", |c| c.label)).trim_end_matches(['.', '…']).to_owned(),
     }
@@ -446,22 +449,43 @@ mod tests {
         assert_eq!(run(&mut app, "edit.consolidate", json!({})), Err(why));
     }
 
+    fn window(app: SoundApp) -> egui_kittest::Harness<'static, SoundApp> {
+        egui_kittest::Harness::builder().with_context_setup(crate::framework::install_headless).with_size(egui::vec2(1400.0, 900.0)).build_ui_state(
+            |ui, app: &mut SoundApp| {
+                app.logic(ui.ctx());
+                app.ui(ui);
+            },
+            app,
+        )
+    }
+
+    /// The Clip Effects window's own button renders in the background too, and the progress window
+    /// says what is rendered.
+    #[test]
+    fn the_clip_effects_window_renders_in_the_background() {
+        let mut app = app_with_a_clip_of(48_000 * 120);
+        app.ui.show_clip_effects = true;
+        let clip = app.engine.session().edit.selected_clips[0].0;
+        let effects = json!({"clips": [clip], "params": {"eq.b1_gain": 6.0, "comp.threshold": -30.0}});
+        app.engine.execute("clip.effects_set", &effects).unwrap();
+        let mut h = window(app);
+        h.run_steps(4);
+        h.get_by_label("Render").click();
+        h.run_steps(3);
+        assert!(h.state().work.busy(), "{}", h.state().ui.status);
+        assert!(h.query_by_label("Render Clip Effects").is_some());
+        wait(h.state_mut());
+        let e = &h.state().engine;
+        assert_eq!(e.undo_history().last().map(AsRef::as_ref), Some("Render"));
+        assert!(!e.session().edit.values.keys().any(|k| k.starts_with("clip_fx.")), "{:?}", e.session().edit.values);
+    }
+
     /// The window names the command, and both its button and Esc stop it. Strip Silence behind it stays open.
     #[test]
     fn the_progress_window_cancels_by_mouse_and_keyboard() {
         for escape in [false, true] {
             // (long enough not to be done before it is cancelled)
-            let app = app_with_a_clip_of(48_000 * 120);
-            let mut h = egui_kittest::Harness::builder()
-                .with_context_setup(crate::framework::install_headless)
-                .with_size(egui::vec2(1400.0, 900.0))
-                .build_ui_state(
-                    |ui, app: &mut SoundApp| {
-                        app.logic(ui.ctx());
-                        app.ui(ui);
-                    },
-                    app,
-                );
+            let mut h = window(app_with_a_clip_of(48_000 * 120));
             let state = h.state_mut();
             assert!(!escape || state.dialogs.open_for_command(&state.engine, "edit.strip_silence"));
             h.run_steps(4);
