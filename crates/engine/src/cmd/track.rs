@@ -10,7 +10,7 @@ use crate::{Engine, Result, cmd};
 use serde_json::{Value, json};
 use soundcraft_dsp::follow::part;
 use soundcraft_model::{
-    AutoParam, AutomationLane, ChannelFormat, ClipContent, Group, GroupId, Playlist, Route, Session, Track, TrackHeight, TrackId, TrackKind,
+    AutoParam, AutomationLane, ChannelFormat, ClipContent, ClipId, Group, GroupId, Playlist, Route, Session, Track, TrackHeight, TrackId, TrackKind,
 };
 
 /// Returns the track command specifications exposed to UI and automation clients.
@@ -1899,7 +1899,10 @@ fn delete(e: &mut Engine, p: &Value) -> Result<Value> {
             }
         }
     }
+    let deleted = s.tracks.iter().filter(|t| tracks.contains(&t.id));
+    let clips: Vec<ClipId> = deleted.flat_map(|t| &t.playlists).flat_map(|p| &p.clips).map(|c| c.id).collect();
     s.tracks.retain(|t| !tracks.contains(&t.id));
+    crate::edit::forget_performances(s, &clips);
     s.edit.selected_tracks.retain(|t| !tracks.contains(t));
     drop_settings_without_a_track(s);
     for g in &mut s.groups {
@@ -2308,9 +2311,10 @@ fn delete_unused_playlists(e: &mut Engine, p: &Value) -> Result<Value> {
     doomed.dedup();
     if !doomed.is_empty() {
         let s = e.session_mut();
+        let mut clips: Vec<ClipId> = Vec::new();
         for (t, i) in &doomed {
             if let Some(tr) = s.track_mut(*t).filter(|tr| *i < tr.playlists.len()) {
-                tr.playlists.remove(*i);
+                clips.extend(tr.playlists.remove(*i).clips.iter().map(|c| c.id));
                 if *i < tr.active_playlist {
                     tr.active_playlist -= 1;
                 }
@@ -2324,6 +2328,7 @@ fn delete_unused_playlists(e: &mut Engine, p: &Value) -> Result<Value> {
                 }
             }
         }
+        crate::edit::forget_performances(s, &clips);
     }
     Ok(json!({"deleted": doomed.len()}))
 }

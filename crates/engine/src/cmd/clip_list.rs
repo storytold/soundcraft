@@ -68,6 +68,7 @@ fn clear(e: &mut Engine, p: &Value) -> Result<Value> {
     for pl in s.tracks.iter_mut().flat_map(|t| t.playlists.iter_mut()) {
         pl.clips.retain(|c| !gone.contains(&c.id));
     }
+    crate::edit::forget_performances(s, &gone);
     // A Sampler or an IR Reverb that plays one of the removed files has nothing left to play.
     for plugin in s.tracks.iter_mut().flat_map(crate::track_plugins_mut) {
         plugin.sample = plugin.sample.filter(|f| !sources.contains(f));
