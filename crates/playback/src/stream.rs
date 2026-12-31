@@ -365,6 +365,8 @@ where
             let Some(state) = access.state() else { return };
             #[cfg(not(target_arch = "wasm32"))]
             let started = std::time::Instant::now();
+            #[cfg(not(target_arch = "wasm32"))]
+            guard.output_latency.clock.asked_for(data.len() / frame, started);
             // When this buffer is heard, for the external MIDI outputs' presentation timeline.
             // It keeps every host's report, WASAPI's too: without one, compensated MIDI output
             // would go out uncompensated (`compensation` in the UI's `midi_sync`).
