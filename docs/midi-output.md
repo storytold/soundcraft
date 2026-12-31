@@ -209,15 +209,17 @@ you play it. This is MIDI Thru (Options › MIDI Thru, on by default), as in an 
 - When more waits on a device's line than the check keeps track of (over 512 messages to one of
   its outputs still waiting for their echo, or a burst that takes longer than about half a second
   to come back), an echo can come back after SoundCraft stopped expecting it. So that it does not
-  go round again, MIDI Thru then sends on from that device's inputs only releases (Note-Offs, a
-  pedal going up) and controls going back to rest (pitch bend to its centre, pressure or the
-  modulation wheel to 0), until the line has caught up: until something sent after that comes
+  go round again, MIDI Thru then sends on from that device's inputs only releases (Note-Offs, the
+  sustain pedal going up) and controls going back to rest (pitch bend to its centre, pressure or
+  the modulation wheel to 0, sostenuto, soft and the other pedals up) where MIDI Thru moved them
+  from that input, until the line has caught up: until something sent after that comes
   back, or the device has been quiet for 20 ms, and at most half a second after the last message
   it could not keep track of. What you play there meanwhile still plays the instrument and is
   recorded, and so are those late echoes: the take can then have the notes sent there twice. A
-  keyboard that is input and output of one device can see this pause after a
-  chase of over 512 controllers to it, while you keep a controller or pressure moving; a line
-  more than half a second behind is beyond what the check covers.
+  control you move during the pause and leave away from rest reaches the synth when you next move
+  it. A keyboard that is input and output of one device can see this pause after a chase of over
+  512 controllers to it, while you keep a controller or pressure moving; a line more than half a
+  second behind is beyond what the check covers.
 - SoundCraft gives the first 32 input names it sees after it starts a place in its list. A device
   that comes after them reaches only tracks whose input is All devices, and MIDI Thru does not
   send it on: without a name, its echoes could not be told from what you play. The MIDI Keyboard

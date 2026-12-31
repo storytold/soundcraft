@@ -143,6 +143,29 @@ fn the_pedal_two_sources_hold_goes_up_when_the_last_lets_go() {
     assert!(!thru.holds());
 }
 
+/// A control back at rest that may be a late echo (marked as an echo) brings back to rest only
+/// what its port and channel moved, once; the same from a port that moved nothing goes nowhere.
+#[test]
+fn a_control_back_at_rest_that_may_be_an_echo_goes_only_where_its_port_moved_it() {
+    let (mut s, names) = (session(), names());
+    let t = track(&mut s, TrackKind::Midi, "PC1X", 2);
+    let mut thru = Thru::default();
+    let late = |port, status, data1, data2| LiveMidi { echo: true, ..ev(port, status, data1, data2) };
+    let wire = play(&mut thru, &s, &names, &[ev(0, 0xE0, 0, 100), ev(0, 0xB0, 1, 90), ev(0, 0xD0, 50, 0), ev(0, 0xD0, 0, 0)]);
+    assert_eq!(wire.len(), 4);
+    let wire = play(
+        &mut thru,
+        &s,
+        &names,
+        &[late(1, 0xE0, 0, 64), late(0, 0xB0, 66, 0), late(0, 0xD0, 0, 0), late(0, 0xE0, 0, 64), late(0, 0xB0, 1, 0), late(0, 0xE0, 0, 64)],
+    );
+    assert_eq!(wire, [w("PC1X", &[0xE2, 0, 64]), w("PC1X", &[0xB2, 1, 0])], "the bend and the wheel the keys moved, once each");
+    // A track that no longer plays the keys is not brought back to rest by them.
+    play(&mut thru, &s, &names, &[ev(0, 0xE0, 0, 100)]);
+    s.track_mut(t).unwrap().mixer.record_arm = false;
+    assert!(play(&mut thru, &s, &names, &[late(0, 0xE0, 0, 64)]).is_empty());
+}
+
 #[test]
 fn a_track_that_stops_playing_live_input_lets_go_of_its_notes_and_pedal() {
     let changes: [(&str, fn(&mut Session, TrackId)); 7] = [

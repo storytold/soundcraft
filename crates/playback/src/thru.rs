@@ -64,10 +64,38 @@ impl Pedal {
     }
 }
 
+/// A continuous control Thru sent off its rest value to a destination
+/// ([`at_rest`](crate::midi::at_rest)), and from where: `control` is the message kind and, for
+/// key pressure and controllers, the key or controller number.
+#[derive(Clone, Debug)]
+struct Moved {
+    port: u8,
+    channel: u8,
+    control: (u8, u8),
+    dest: String,
+    out: u8,
+}
+
+/// The control a message moves, as [`Moved`] keeps it, when it is one that has a rest value
+/// other than a release: pitch bend, channel and key pressure, the modulation wheel and the
+/// pedals 65 to 69.
+fn moved_control(kind: u8, data1: u8) -> Option<(u8, u8)> {
+    match kind {
+        0xE0 | 0xD0 => Some((kind, 0)),
+        0xA0 => Some((kind, data1)),
+        0xB0 if data1 == 1 || (65..=69).contains(&data1) => Some((kind, data1)),
+        _ => None,
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Thru {
     held: Vec<Held>,
     pedals: Vec<Pedal>,
+    /// The controls Thru moved off rest, by owner and destination: a control back at rest that
+    /// may be a late echo (its line is behind the echo check) goes only there, while the owner
+    /// still reaches it. One per owner, control and destination at most.
+    moved: Vec<Moved>,
     /// The channels (bit `n` for channel `n`) each port got a note or a pedal on since it was
     /// last opened, released or not: a release whose send failed (a Windows output handle
     /// broken by a device being added or removed) never reached the device.
@@ -106,7 +134,8 @@ fn reaches(s: &Session, names: &MidiPorts, at: i64, port: u8, channel: u8, dest:
 impl Thru {
     /// Send `e`, arrived from an input at `arrived` (the feed's clock), to its destinations:
     /// `send(port label, bytes)`. `at` is the play position (for mute automation). A release marked as the clips' echo
-    /// ([`LiveMidi::echo`]) only ends the notes and pedals Thru holds from its port and channel.
+    /// ([`LiveMidi::echo`]) only ends the notes and pedals Thru holds from its port and channel, and
+    /// a control back at rest marked so (it may be a late echo) only brings back what they moved.
     pub(crate) fn route(&mut self, s: &Session, names: &MidiPorts, at: i64, arrived: i64, e: &LiveMidi, send: &mut dyn FnMut(&str, &[u8])) {
         let (kind, channel) = (e.status & 0xF0, e.status & 0x0F);
         let (data1, data2) = (e.data1 & 0x7F, e.data2 & 0x7F);
@@ -118,9 +147,29 @@ impl Thru {
         if e.echo {
             // An echo of the clips comes here only as a release (`MidiFeed::receive`): it may be
             // the player's own, so it lifts the pedals this port and channel put down, and goes
-            // nowhere else.
+            // nowhere else. A control back at rest that may be a late echo comes here too: it
+            // brings back to rest only what this port and channel moved.
             if kind == 0xB0 && data1 == 64 && data2 < 64 {
                 self.lift_where(|p| p.port == e.port && p.channel == channel, send);
+            } else if let Some(control) = moved_control(kind, data1)
+                && crate::midi::at_rest(kind, data1, data2)
+            {
+                self.moved.retain(|m| {
+                    if (m.port, m.channel, m.control) != (e.port, channel, control) {
+                        return true;
+                    }
+                    // A destination the port no longer reaches is not Thru's to change.
+                    if !reaches(s, names, at, m.port, m.channel, &m.dest, m.out) {
+                        return false;
+                    }
+                    let status = kind | m.out;
+                    if kind == 0xD0 {
+                        send(&m.dest, &[status, data1]);
+                    } else {
+                        send(&m.dest, &[status, data1, data2]);
+                    }
+                    false
+                });
             }
             return;
         }
@@ -130,6 +179,14 @@ impl Thru {
             let status = kind | out;
             if kind == 0x90 || (kind == 0xB0 && data1 == 64) {
                 self.wrote(dest, *out);
+            }
+            if let Some(control) = moved_control(kind, data1) {
+                let here = |m: &Moved| (m.port, m.channel, m.control, m.out) == (e.port, channel, control, *out) && m.dest == *dest;
+                if crate::midi::at_rest(kind, data1, data2) {
+                    self.moved.retain(|m| !here(m));
+                } else if !self.moved.iter().any(here) {
+                    self.moved.push(Moved { port: e.port, channel, control, dest: dest.clone(), out: *out });
+                }
             }
             match kind {
                 0x90 => {
@@ -195,6 +252,7 @@ impl Thru {
     pub(crate) fn release_dest(&mut self, dest: &str, send: &mut dyn FnMut(&str, &[u8])) {
         self.release_where(|h| h.dest == dest, 0, send);
         self.lift_where(|p| p.dest == dest, send);
+        self.moved.retain(|m| m.dest != dest);
     }
 
     /// Note that a note or pedal went to `dest` on channel `out`.

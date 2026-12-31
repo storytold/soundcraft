@@ -85,11 +85,11 @@
 //!   pedal the player holds.
 //! - When more waits on a line than the check keeps (a record dropped for [`SENT_KEPT`] or after
 //!   [`ECHO_BURST_US`] while its echo may still come), the echo of a message whose record is gone
-//!   would look like input. Thru then passes nothing but releases and controls back at rest
-//!   ([`at_rest`]) from that device's inputs until the line has caught up: until the echo of
-//!   something sent after the drop comes back, or the device stays quiet for [`ECHO_WINDOW_US`],
-//!   and for [`ECHO_BURST_US`] after the last drop at most. The input still plays and is recorded,
-//!   late echoes included.
+//!   would look like input. From that device's inputs, Thru then passes nothing but releases,
+//!   and controls back at rest ([`at_rest`]) to where it moved them from that input, until the
+//!   line has caught up: until the echo of something sent after the drop comes back, or the
+//!   device stays quiet for [`ECHO_WINDOW_US`], and for [`ECHO_BURST_US`] after the last drop at
+//!   most. The input still plays and is recorded, late echoes included.
 //! - A device input without an index of its own ([`MidiPorts`] names a few) is not thru'd: it has
 //!   no name for the check to know its device by, so its echoes could not be told from input.
 //!   Input the app feeds in itself (the MIDI Keyboard window) has no device to echo it.
@@ -486,7 +486,7 @@ impl Sent {
 
 /// Whether a channel message puts a continuous control back at rest: pitch bend at its centre,
 /// channel or key pressure at 0, the modulation wheel at 0, or a pedal (64 to 69) up.
-fn at_rest(status: u8, data1: u8, data2: u8) -> bool {
+pub(crate) fn at_rest(status: u8, data1: u8, data2: u8) -> bool {
     matches!((status & 0xF0, data1 & 0x7F, data2 & 0x7F), (0xE0, 0, 64) | (0xD0, 0, _) | (0xA0, _, 0) | (0xB0, 1, 0) | (0xB0, 64..=69, 0..=63))
 }
 
@@ -1054,11 +1054,14 @@ impl MidiFeed {
             // `Thru::route` lets it end only what Thru holds from this port.
             let ev = unpack(*e);
             let release = matches!((ev.status & 0xF0, ev.data1, ev.data2), (0x80, _, _) | (0x90, _, 0) | (0xB0, 64, 0..=63));
-            // While the line is behind, a value back at rest is sent on too, so the synth does not
-            // stay bent, modulated or pressed until it moves again.
-            let unsure_rest = echo == Some(Echo::Unsure) && at_rest(ev.status, ev.data1, ev.data2);
+            // While the line is behind, a control back at rest goes to Thru marked as an echo:
+            // it then only brings back to rest what Thru moved from this port
+            // (`Thru::route`), so the synth does not stay bent, modulated or pressed until the
+            // control moves again, and a late echo of the clips' own value changes nothing.
+            let unsure_rest = echo == Some(Echo::Unsure) && !release && at_rest(ev.status, ev.data1, ev.data2);
+            let to_thru = if unsure_rest { pack(&LiveMidi { echo: true, ..ev }) } else { *e };
             if live.is_some() && (!thru_held || release || unsure_rest) && self.thru.attached.load(Ordering::Acquire) {
-                if self.thru.events.push(now, *e) {
+                if self.thru.events.push(now, to_thru) {
                     thru = true;
                 } else {
                     // The worker is far behind: what the port holds there has to go.
