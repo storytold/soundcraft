@@ -1,7 +1,7 @@
 use super::*;
 use crate::Engine;
 use craft_audio::{AudioBuffer, EncodeOptions};
-use soundcraft_model::ChannelFormat;
+use soundcraft_model::{ChannelFormat, Route};
 
 fn tone_wav(dir: &std::path::Path, name: &str) -> String {
     let tone: Vec<f32> = (0..4_800).map(|i| (i as f32 * 0.1).sin() * 0.2).collect();
@@ -1695,6 +1695,43 @@ fn a_template_that_cannot_be_used_is_refused_and_the_open_session_stays() {
     assert_eq!(e.session().to_json().unwrap(), before);
     assert_eq!(e.path.as_deref(), Some(open.to_string_lossy().as_ref()));
     assert!(e.is_dirty(), "the unsaved change is still there");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A song started from a template sounds like the one it was made from: same routing, sends, plugins with
+/// their settings, instruments, automation, groups and markers.
+#[test]
+fn a_song_from_a_template_has_its_routing_and_plugin_settings() {
+    let dir = template_dir("routing");
+    let file = dir.join("Band.scraft");
+    let mut e = crate::demo::demo_engine();
+    let kick = e.session().track_by_name("Kick").unwrap().id;
+    let before = e.session().track(kick).unwrap().mixer.clone();
+    {
+        let s = e.session_mut();
+        let drums = s.add_bus("Drums", ChannelFormat::Stereo);
+        let mixer = &mut s.track_mut(kick).unwrap().mixer;
+        mixer.output = Route::Bus(drums);
+        for value in mixer.inserts[0].as_mut().unwrap().params.values_mut() {
+            *value += 1.0;
+        }
+    }
+    e.execute("edit.select", &json!({"tracks": ["Kick", "Snare"]})).unwrap();
+    e.execute("track.group", &json!({"name": "Drums"})).unwrap();
+    assert_ne!(e.session().track(kick).unwrap().mixer, before, "the test changed the kick's routing and plugin");
+    e.execute("session.save_template", &json!({"path": file.to_string_lossy()})).unwrap();
+    let mut opened = Engine::default();
+    opened.execute("session.new", &json!({"template": file.to_string_lossy()})).unwrap();
+
+    let (from, to) = (e.session(), opened.session());
+    for (a, b) in from.tracks.iter().zip(&to.tracks) {
+        assert_eq!(a.mixer, b.mixer, "{}: routing, sends, plugins and levels", a.name);
+        assert_eq!(a.instrument, b.instrument, "{}: instrument", a.name);
+        assert_eq!(a.automation, b.automation, "{}: automation", a.name);
+    }
+    assert_eq!(from.busses, to.busses);
+    assert!(!to.groups.is_empty() && from.groups == to.groups, "track groups");
+    assert_eq!(from.markers, to.markers);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
