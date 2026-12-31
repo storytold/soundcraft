@@ -15,13 +15,13 @@ const ROW_BUTTON_WIDTH: f32 = 22.0;
 /// Track kinds in the order the picker lists them, one slice per separated group: folders,
 /// then the tracks that carry audio and MIDI, then the special kinds.
 const KIND_GROUPS: [&[TrackKind]; 3] = [
-    &[TrackKind::Folder],
+    &[TrackKind::Folder, TrackKind::BasicFolder],
     &[TrackKind::Audio, TrackKind::Aux, TrackKind::Master, TrackKind::Midi, TrackKind::Instrument],
     &[TrackKind::Vca, TrackKind::Video],
 ];
 
-/// Every track kind in picker order, each with its group; kinds missing from `KIND_GROUPS`
-/// form a last group so a newly added kind still appears.
+/// Every track kind, in picker order, each with its group; kinds missing
+/// from `KIND_GROUPS` form a last group so a newly added kind still appears.
 fn picker_kinds() -> impl Iterator<Item = (usize, TrackKind)> {
     let listed = KIND_GROUPS.iter().enumerate().flat_map(|(group, kinds)| kinds.iter().map(move |k| (group, *k)));
     let rest = TrackKind::ALL.into_iter().filter(|k| !KIND_GROUPS.iter().any(|g| g.contains(k))).map(|k| (KIND_GROUPS.len(), k));
@@ -47,6 +47,15 @@ impl Default for NewTrackRow {
 }
 
 impl NewTrackRow {
+    /// Changes the row's kind. A timebase that is the old kind's default becomes the new kind's; another one was chosen
+    /// and stays.
+    fn set_kind(&mut self, next: TrackKind) {
+        if TrackKind::from_id(&self.kind).is_some_and(|old| self.timebase == default_timebase(old)) {
+            self.timebase = default_timebase(next).to_string();
+        }
+        set_new_track_kind(&mut self.kind, &mut self.name, next);
+    }
+
     /// Builds one `track.new` row without values belonging to hidden controls.
     fn params(&self) -> Value {
         let mut params = json!({"count": self.count, "kind": self.kind, "name": self.name});
@@ -150,7 +159,7 @@ impl NewTracks {
                         let kinds: Vec<TrackKind> = picker_kinds().map(|(_, k)| k).collect();
                         let index = kinds.iter().position(|k| k.id() == row.kind).unwrap_or(0);
                         if let Some(next) = kinds.get(cycle_index(index, kinds.len(), forward)) {
-                            set_new_track_kind(&mut row.kind, &mut row.name, *next);
+                            row.set_kind(*next);
                         }
                     }
                     _ => return true,
@@ -230,7 +239,7 @@ impl NewTracks {
                                 }
                                 previous = Some(group);
                                 if ui.selectable_label(row.kind == k.id(), crate::localization::text(k.label())).clicked() {
-                                    set_new_track_kind(&mut row.kind, &mut row.name, k);
+                                    row.set_kind(k);
                                 }
                             }
                         })
@@ -364,12 +373,17 @@ pub(crate) fn set_new_track_kind(kind: &mut String, name: &mut String, next: Tra
 
 /// Reports whether a track kind exposes a channel-format control.
 fn has_format(kind: &str) -> bool {
-    !matches!(TrackKind::from_id(kind), Some(TrackKind::Midi | TrackKind::Vca | TrackKind::Video))
+    !matches!(TrackKind::from_id(kind), Some(TrackKind::Midi | TrackKind::Vca | TrackKind::BasicFolder | TrackKind::Video))
 }
 
-/// Reports whether a track kind exposes a samples/ticks control.
+/// Reports whether a track kind exposes a samples/ticks control. A basic folder holds neither clips nor automation.
 fn has_timebase(kind: &str) -> bool {
-    !matches!(TrackKind::from_id(kind), Some(TrackKind::Video))
+    !matches!(TrackKind::from_id(kind), Some(TrackKind::BasicFolder | TrackKind::Video))
+}
+
+/// The timebase a new track of this kind has when `track.new` is given none.
+fn default_timebase(kind: TrackKind) -> &'static str {
+    if kind.is_midi() { "ticks" } else { "samples" }
 }
 
 /// Moves one position through a circular choice list in either direction.
@@ -423,9 +437,9 @@ mod tests {
         h.run_steps(4);
     }
 
-    /// The order and groups #2203 asks for, written out apart from `KIND_GROUPS`.
+    /// The order and groups #2203 asks for, with #2202's basic folder beside the routing one, written out apart from `KIND_GROUPS`.
     const EXPECTED_GROUPS: [&[TrackKind]; 3] = [
-        &[TrackKind::Folder],
+        &[TrackKind::Folder, TrackKind::BasicFolder],
         &[TrackKind::Audio, TrackKind::Aux, TrackKind::Master, TrackKind::Midi, TrackKind::Instrument],
         &[TrackKind::Vca, TrackKind::Video],
     ];
@@ -497,6 +511,45 @@ mod tests {
         }
     }
 
+    /// A track made in this window has the timebase that `track.new` gives its kind by itself: ticks for MIDI and
+    /// instrument tracks.
+    #[test]
+    fn a_kind_chosen_in_the_list_or_with_the_keys_brings_its_own_timebase() {
+        for (kind, keys) in expected_order().into_iter().flat_map(|kind| [(kind, false), (kind, true)]) {
+            let mut h = harness();
+            if keys {
+                let steps = expected_order().iter().cycle().skip_while(|k| **k != TrackKind::Audio).position(|k| *k == kind).unwrap();
+                for _ in 0..steps {
+                    chord(&mut h, Modifiers { command: true, mac_cmd: true, ..Default::default() }, Key::ArrowDown);
+                }
+            } else {
+                h.get_by_value("Audio Track").click();
+                h.run_steps(2);
+                // Where the list is shorter than its rows, a click on a row that is cut off misses.
+                h.get_by_role_and_label(Role::Button, kind.label()).scroll_to_me();
+                h.run_steps(4);
+                h.get_by_role_and_label(Role::Button, kind.label()).click();
+                h.run_steps(2);
+            }
+            h.get_by_role_and_label(Role::Button, "Create").click();
+            h.run_steps(2);
+            h.state_mut().engine.execute("track.new", &json!({"kind": kind.id()})).unwrap();
+            let made: Vec<_> = h.state().engine.session().tracks.iter().map(|t| (t.kind, t.ticks_timebase)).collect();
+            assert_eq!(made[0], made[1], "{}, with the keys: {keys}", kind.label());
+        }
+    }
+
+    /// A timebase chosen for the row stays when its kind changes.
+    #[test]
+    fn a_chosen_timebase_stays_when_the_kind_changes() {
+        let mut h = harness();
+        let cmd = Modifiers { command: true, mac_cmd: true, ..Default::default() };
+        chord(&mut h, Modifiers { alt: true, ..cmd }, Key::ArrowDown);
+        assert_eq!(tracks(&h).rows[0].timebase, "ticks", "chosen for an audio track");
+        chord(&mut h, cmd, Key::ArrowDown);
+        assert_eq!((tracks(&h).rows[0].kind.as_str(), tracks(&h).rows[0].timebase.as_str()), ("aux", "ticks"));
+    }
+
     /// Every selectable label retains its column's maximum measured width.
     #[test]
     fn every_choice_keeps_the_same_field_widths_and_name_position() {
@@ -549,11 +602,13 @@ mod tests {
             assert_eq!((current_name.min.x, current_name.width()), (name.min.x, name.width()));
         }
 
-        tracks_mut(&mut h).rows[0].kind = TrackKind::Video.id().to_string();
-        h.run_steps(2);
-        assert_eq!(h.get_all_by_role(Role::ComboBox).count(), all_fields - 2);
-        let current_name = h.get_by_role_and_label(Role::TextInput, "Name:").rect();
-        assert_eq!((current_name.min.x, current_name.width()), (name.min.x, name.width()));
+        for kind in [TrackKind::BasicFolder, TrackKind::Video] {
+            tracks_mut(&mut h).rows[0].kind = kind.id().to_string();
+            h.run_steps(2);
+            assert_eq!(h.get_all_by_role(Role::ComboBox).count(), all_fields - 2, "{}", kind.label());
+            let current_name = h.get_by_role_and_label(Role::TextInput, "Name:").rect();
+            assert_eq!((current_name.min.x, current_name.width()), (name.min.x, name.width()));
+        }
     }
 
     /// Submitted rows omit controls that are hidden for their selected track kind.
