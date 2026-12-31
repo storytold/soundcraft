@@ -76,6 +76,7 @@ pub(super) fn record(devices: &Devices, e: &mut Engine, id: &str, seconds: f64) 
         }
     }
     await_input(&mut input, &devices.stop).map_err(refused)?;
+    await_output(&player, &devices.stop).map_err(refused)?;
     if devices.stop.asked() {
         let problems = ["stopped before the recording started: nothing was recorded"];
         return Ok(json!({"clips": [], "from": start, "to": start, "audio_device": null, "audio_input": input.device_name, "problems": problems}));
@@ -99,6 +100,7 @@ pub(super) fn record(devices: &Devices, e: &mut Engine, id: &str, seconds: f64) 
     input.arm(inputs.collect(), files).map_err(EngineError::Io)?;
     player.set_recording(true);
     player.set_punch(pass.punch);
+    let dropouts = player.dropouts();
     let mut ran = run(&player, &mut input, pass, &devices.stop);
     let rate = session_rate.as_f64();
     if !ran.whole {
@@ -119,11 +121,16 @@ pub(super) fn record(devices: &Devices, e: &mut Engine, id: &str, seconds: f64) 
     if ran.problem.is_none() {
         ran.problem = await_frames(&mut input, frames);
     }
+    let skipped = player.dropouts() > dropouts;
     player.stop();
     let cut_off = ran.problem.is_some();
     let mut problems = problems(&player, ran.problem);
     let (files, problem) = input.finish();
-    problems.extend(problem);
+    // A failed write that ended the pass is in there already.
+    problems.extend(problem.filter(|p| !problems.contains(p)));
+    if skipped {
+        problems.push("the audio output skipped during the take: what comes after the skip may be out of time".into());
+    }
     problems.extend(notes(&input));
     problems.extend(io::refused_takes(e.session()));
     let plan = Recording {
@@ -195,6 +202,22 @@ fn await_input(input: &mut Recorder, stop: &StopSwitch) -> Result<(), String> {
             }
             _ => std::thread::sleep(TICK),
         }
+    }
+    Ok(())
+}
+
+/// Wait until the output asks for audio. Started before that, the input is ahead of an output that starts
+/// slowly, and from a second on [`placement`] doesn't go by the devices.
+fn await_output(player: &Player, stop: &StopSwitch) -> Result<(), String> {
+    let opened = Instant::now();
+    while !player.silent && player.health().callbacks == 0 && !stop.asked() {
+        if let Some(trouble) = player.trouble() {
+            return Err(trouble_text(trouble).into());
+        }
+        if opened.elapsed() > START_LIMIT {
+            return Err("the audio output did not start".into());
+        }
+        std::thread::sleep(TICK);
     }
     Ok(())
 }

@@ -127,6 +127,65 @@ fn a_take_shorter_than_an_input_block_is_recorded() {
     assert_eq!(s.clips()[0].range(), Range::new(0, 96), "{r}");
 }
 
+thread_local! {
+    /// The devices this test opened, in order.
+    static OPENED: std::cell::RefCell<Vec<&'static str>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The output may switch the rate of a device that is the input too.
+#[test]
+fn the_output_is_opened_before_the_input() {
+    let mut s = Setup::new("order");
+    let plays = playing();
+    let mut d = devices(1, &plays);
+    d.open_output = |e| {
+        OPENED.with_borrow_mut(|o| o.push("output"));
+        Player::on(crate::Tried::NoDevice, &e.session_arc()).started(e.session_arc(), e.state_generations())
+    };
+    let open = d.open_input;
+    d.open_input = Box::new(move || {
+        OPENED.with_borrow_mut(|o| o.push("input"));
+        open()
+    });
+    record(&mut d, &mut s.e, json!({"seconds": 0.1})).unwrap();
+    plays.store(false, Ordering::Relaxed);
+    assert_eq!(OPENED.take(), ["output", "input"]);
+}
+
+/// A Bluetooth output can take a second to ask for its first block. The take waits for it, and a skip
+/// later on is told.
+#[test]
+fn a_take_waits_for_a_slow_output_and_tells_that_it_skipped() {
+    const LATE: Duration = Duration::from_millis(600);
+    let mut s = Setup::new("slow");
+    let plays = playing();
+    let mut d = devices(1, &plays);
+    d.open_output = |e| {
+        let mut p = Player::on(crate::Tried::NoDevice, &e.session_arc()).started(e.session_arc(), e.state_generations());
+        p.silent = false;
+        let fault = Arc::clone(&p.fault);
+        std::thread::spawn(move || {
+            std::thread::sleep(LATE);
+            fault.note_callback(Duration::ZERO, BLOCK, f64::from(RATE));
+            std::thread::sleep(Duration::from_millis(500));
+            fault.note_stream_error(&cpal::Error::new(cpal::ErrorKind::Xrun));
+        });
+        p
+    };
+    let (files, began) = (s.dir.join("Audio Files"), Instant::now());
+    let early = std::thread::spawn(move || {
+        std::thread::sleep(LATE / 2);
+        files.exists()
+    });
+    let r = record(&mut d, &mut s.e, json!({"seconds": 1})).unwrap();
+    plays.store(false, Ordering::Relaxed);
+    assert!(!early.join().unwrap(), "the take started before the output did");
+    assert!(began.elapsed() >= LATE + Duration::from_secs(1), "{:?}", began.elapsed());
+    assert_eq!(s.clips()[0].range(), Range::new(0, 48_000), "{r}");
+    let problems = r["problems"].as_array().unwrap();
+    assert!(problems.len() == 1 && problems[0].as_str().unwrap().contains("output skipped"), "{r}");
+}
+
 #[test]
 fn a_selection_bounds_the_take() {
     let mut s = Setup::new("selection");
