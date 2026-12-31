@@ -8,13 +8,13 @@ use super::{
 };
 
 mod audio;
-mod commands;
+pub(crate) mod commands;
 mod control;
 mod files;
 mod input;
 mod midi;
 pub(crate) use midi::RetroBuffer;
-mod playback;
+pub(crate) mod playback;
 pub(crate) mod plugin_watch;
 mod plugins;
 
@@ -25,7 +25,9 @@ pub(crate) use midi::MidiPreview;
 pub(crate) use midi::MidiTakeChanges;
 #[cfg(test)]
 pub(crate) use playback::automation_step_due;
-pub(crate) use plugins::{HistoryMove, LinkEchoes, PluginTurn, trying_in, trying_note};
+#[cfg(test)]
+pub(crate) use plugins::is_current;
+pub(crate) use plugins::{HistoryMove, LinkEchoes, PluginTurn, trying_in, trying_note, unanswered_note};
 #[cfg(test)]
 pub(crate) use plugins::{editor_changes, editor_states_due, failed_plugin_status};
 
@@ -121,6 +123,8 @@ impl SoundApp {
             take_notice: None,
             take_just_ended: false,
             take_unsaved: false,
+            finishing: None,
+            before_unshown_take: None,
             ui: UiState::default(),
             playback_engine_section: super::PlaybackEngineSection::default(),
             playback_engine_section_request: None,
@@ -134,7 +138,12 @@ impl SoundApp {
             autosave_dir: None,
             fallback_take_dir: None,
             autosaver: None,
+            unanswering: None,
+            unasked: Vec::new(),
+            stayed_open_for: Default::default(),
+            bounce_unasked: None,
             autosaved_rev: 0,
+            late_copy: crate::LateCopy::None,
             recovery_retention: crate::RecoveryRetention::Normal,
             leftovers: Vec::new(),
             plugin_crash_notices: Vec::new(),
@@ -296,6 +305,7 @@ impl SoundApp {
             track_bounce: None,
             freeze: None,
             freeze_storing: false,
+            freeze_unasked: None,
             stems: None,
             imports: import::Imports::default(),
             work: crate::work::Works::default(),
@@ -365,11 +375,22 @@ impl SoundApp {
         if let Some(player) = player {
             audio::install_live_plugins(&mut self.engine, &player);
             player.set_auditions(self.engine.auditions());
+            watch_inserts(&player, &[], &self.shown_plugin_windows);
             self.last_audition_rev = self.engine.auditions_rev();
             self.player = Some(player);
+            self.ready_to_read_settings();
             // The new player's MIDI output starts with no ports.
             self.applied_midi_output = None;
         }
+    }
+
+    /// Stops a bounce, a freeze or a command running in the background, and removes what it had written: the
+    /// session stays as it was. For when the app ends without SoundCraft's own Quit (macOS ends it on
+    /// log out), before the plugin hosts shut down: a running render holds plugins of its own.
+    pub fn stop_background_work(&mut self) {
+        self.work = Default::default();
+        self.bounce = None;
+        self.freeze = None;
     }
 
     pub fn with_control(mut self, rx: Receiver<ControlRequest>) -> Self {
@@ -542,7 +563,10 @@ impl SoundApp {
         }
         let keep_merge = std::mem::take(&mut self.keep_merge);
         if !self.pointer_down {
-            if matches!(self.gesture, Some(Gesture::Fader { .. } | Gesture::SendFader { .. })) {
+            // The Edit window ends its own drags at the release, but it isn't drawn while the Mix window is shown: a
+            // drag let go there is over, and would otherwise hold back a take waiting to be placed.
+            let edit_shown = self.ui.mix_separate || self.ui.window == MainWindow::Edit;
+            if !edit_shown || matches!(self.gesture, Some(Gesture::Fader { .. } | Gesture::SendFader { .. })) {
                 self.gesture = None;
             }
             // The CleanQ editor's wheel or key gesture goes on: it stays one undo step.
@@ -576,6 +600,7 @@ impl SoundApp {
         // over are read from the player's instances and stored by track and slot, so they must
         // be the instances of the plugins the session has there, not of ones just replaced.
         self.await_output();
+        self.say_unasked_settings();
         // While hidden the pointer state is stale (see above): a held audition ends.
         self.follow_auditions(!hidden && ctx.input(|i| i.pointer.any_down()));
         // Auditions go after the session that has their track.
@@ -609,10 +634,11 @@ impl SoundApp {
         // Autosave and the macOS menu bar only run on frames, and plugin editors are native windows egui never hears from.
         // egui 0.37 schedules the delay as given (it no longer subtracts the predicted frame time),
         // so ask for the real interval instead of adding that time back.
-        let editors = self.player.as_ref().is_some_and(Player::any_editor_open);
+        // The end of a pass being finished on another thread is also only seen on a frame.
+        let soon = self.finishing.is_some() || self.player.as_ref().is_some_and(Player::any_editor_open);
         // A covered window gets no other frames, and a playing plugin may change its latency.
         let plugins_play = self.is_playing() && self.player.as_ref().is_some_and(Player::has_hosted_plugins);
-        ctx.request_repaint_after_secs(if editors {
+        ctx.request_repaint_after_secs(if soon {
             0.03
         } else if plugins_play {
             0.1
@@ -788,6 +814,8 @@ impl SoundApp {
                 self.gesture = None;
             }
         }
+        // A take placed by now is drawn in this pass, when the Edit window is.
+        let draws_take = (self.ui.mix_separate || self.ui.window == MainWindow::Edit) && self.before_unshown_take.is_some();
         match if self.ui.mix_separate { MainWindow::Edit } else { self.ui.window } {
             MainWindow::Edit => edit_window::show(self, ui),
             MainWindow::Mix => mix_window::show(self, ui),
@@ -825,6 +853,10 @@ impl SoundApp {
         self.route_dropped_files(&ctx, ctx.input(|i| i.modifiers.command));
         // After the drop was routed: a file still hovering shows where it would land.
         edit_window::file_drop::show(self, &ctx);
+        // After every release of this pass: they were aimed at what the pass before drew.
+        if draws_take {
+            self.before_unshown_take = None;
+        }
         shortcuts::run_after_panels(self, &ctx);
         // After everything that can say something, dropped files too: the next message can't take its place unheard.
         status_live_region(ui, &mut self.ui, false);
@@ -938,6 +970,9 @@ impl SoundApp {
                     let _ = self.engine.execute("mix.insert_audition", &serde_json::json!({"track": t.0, "insert": slot}));
                 }
             }
+            if let Some(p) = &self.player {
+                watch_inserts(p, &self.shown_plugin_windows, &self.ui.plugin_windows);
+            }
             self.shown_plugin_windows.clone_from(&self.ui.plugin_windows);
         }
         if self.engine.auditions_rev() != self.last_audition_rev {
@@ -991,6 +1026,28 @@ fn typed_after_release(input: &egui::InputState) -> bool {
         Event::Text(_) | Event::Paste(_) | Event::Cut | Event::Ime(_) | Event::AccessKitActionRequest(_) => true,
         _ => false,
     })
+}
+
+/// Have `player` measure the level before and after the inserts whose windows are open, now that the open windows went
+/// from `before` to `now`: closed windows cost playback nothing.
+fn watch_inserts(player: &Player, before: &[(TrackId, usize)], now: &[(TrackId, usize)]) {
+    for (track, slots) in watch_changes(before, now) {
+        player.watch_inserts(track, slots);
+    }
+}
+
+/// The tracks whose open plugin windows differ between `before` and `now`, with the slots open now, one bit each.
+/// Tracks with none left come first: playback watches only so many, and their places are free for the others then.
+pub(crate) fn watch_changes(before: &[(TrackId, usize)], now: &[(TrackId, usize)]) -> Vec<(TrackId, u32)> {
+    let slots_of = |windows: &[(TrackId, usize)], track| {
+        let bits = windows.iter().filter(|(t, _)| *t == track).filter_map(|(_, slot)| 1u32.checked_shl(u32::try_from(*slot).ok()?));
+        bits.fold(0, |slots, bit| slots | bit)
+    };
+    let tracks: std::collections::BTreeSet<TrackId> = before.iter().chain(now).map(|(track, _)| *track).collect();
+    let changed = tracks.into_iter().filter(|t| slots_of(now, *t) != slots_of(before, *t));
+    let mut changes: Vec<_> = changed.map(|t| (t, slots_of(now, t))).collect();
+    changes.sort_by_key(|(_, slots)| *slots != 0);
+    changes
 }
 
 /// The status line's message as a polite live region while it is one a feature asked screen

@@ -311,25 +311,68 @@ pub(crate) fn curve_for_clip(
     out
 }
 
+/// The place in `to` of the bar and beat that is at `at` in `from`, wherever between two ticks it is. What is on the sample
+/// of a tick there is on the sample of that tick here: a sample off a bar line is several at a slower tempo.
+fn at_same_beat(at: Samples, from: TimeCtx<'_>, to: TimeCtx<'_>) -> Samples {
+    let whole = from.ticks(at);
+    if from.tempo.tick_to_samples(whole, from.sr) == at {
+        return to.tempo.tick_to_samples(whole, to.sr).clamp(-MAX_POSITION, MAX_POSITION);
+    }
+    let ticks = from.tempo.samples_to_ticks_f(at, from.sr);
+    let tick = ticks.floor();
+    let [before, after] = [0, 1].map(|n| to.tempo.tick_to_samples((tick as i64).saturating_add(n), to.sr));
+    let place = before as f64 + (ticks - tick) * after.saturating_sub(before) as f64;
+    soundcraft_time::to_samples(place).clamp(-MAX_POSITION, MAX_POSITION)
+}
+
+/// Puts a MIDI track from a session with the time of `from` on the bars and beats it has there: its clips, with their
+/// length and fades, and its automation. Its notes count ticks, so they play at the tempo of `to` in any case, and a clip
+/// that kept its length in samples would end before its last notes at a slower tempo.
+pub(crate) fn midi_track_at_same_beats(tr: &mut soundcraft_model::Track, from: TimeCtx<'_>, to: TimeCtx<'_>) {
+    let place = |at: Samples| at_same_beat(at, from, to);
+    for lane in &mut tr.automation {
+        // A ramp over a tempo change gets a point there, or the notes in it would play at other levels.
+        lane.points = with_tempo_points(&lane.points, &lane.param, (from, 0), (to, 0));
+        place_points(&mut lane.points, |p| &mut p.at, place);
+    }
+    tr.playlists.iter_mut().for_each(|pl| drop_collapsed(&mut pl.clips, place));
+    for c in tr.playlists.iter_mut().flat_map(|pl| &mut pl.clips) {
+        let (start, end) = (c.start, c.end());
+        c.start = place(start);
+        let into_clip = |at: Samples| place(start.saturating_add(at)).saturating_sub(place(start));
+        c.fade_out.len = place(end).saturating_sub(place(end.saturating_sub(c.fade_out.len)));
+        c.fade_in.len = into_clip(c.fade_in.len);
+        c.sync_point = into_clip(c.sync_point);
+        place_points(&mut c.gain_env, |(at, _)| at, into_clip);
+        c.length = place(end).saturating_sub(c.start).max(1);
+        c.clamp_fades();
+        c.sync_point = c.sync_point.clamp(0, c.length);
+    }
+}
+
 /// Drops the clips of one playlist or lane, at `from` Hz, that [`clip_at_rate`] could not give a place at `to` Hz: one
 /// shorter than a sample there, followed by a clip that begins on its sample or before it. The one sample that
 /// [`clip_at_rate`] gives such a clip would lie under the next clip, which the model does not allow. Clips that overlapped
 /// before, as over a crossfade, are not counted as followers. Call it before the clips are converted.
 pub(crate) fn drop_collapsed_at_rate(clips: &mut Vec<Clip>, from: u32, to: u32) {
-    if from == to {
-        return;
+    if from != to {
+        drop_collapsed(clips, |at| at_rate(at, from, to));
     }
+}
+
+/// [`drop_collapsed_at_rate`] for clips whose times go where `place` puts them.
+fn drop_collapsed(clips: &mut Vec<Clip>, place: impl Fn(Samples) -> Samples) {
     let mut order: Vec<usize> = (0..clips.len()).collect();
     order.sort_by_key(|&i| clips[i].start);
     let mut dropped = HashSet::new();
     for (n, &i) in order.iter().enumerate() {
         let c = &clips[i];
-        let start = at_rate(c.start, from, to);
-        if at_rate(c.end(), from, to) > start {
+        let start = place(c.start);
+        if place(c.end()) > start {
             continue;
         }
         let next = order[n + 1..].iter().map(|&j| &clips[j]).find(|d| d.start >= c.end());
-        if next.is_some_and(|d| at_rate(d.start, from, to) <= start) {
+        if next.is_some_and(|d| place(d.start) <= start) {
             dropped.insert(i);
         }
     }
@@ -2579,6 +2622,65 @@ pub(crate) fn paste_curve(
     }
 }
 
+/// The copied breakpoints of `lane` for a Shuffle paste at `at`, which made `room`: those of a MIDI clip in `copied` stay
+/// with its notes, which are in the same place of `pasted` now, and on a track in bars and beats all others keep their beat.
+/// On a track in samples the rest behind the last clip stays behind it, and a rest between two clips keeps its place, but
+/// for the part that a longer clip covers now.
+pub(crate) fn shuffled_points(
+    s: &Session,
+    track: TrackId,
+    lane: &AutomationLane,
+    (at, room): (Samples, Samples),
+    cb: &crate::Clipboard,
+    (copied, pasted): (&[Clip], &[Clip]),
+) -> Vec<AutomationPoint> {
+    let midi = |c: &Clip| matches!(c.content, ClipContent::Midi { .. });
+    let Some((tempo, sr, origin)) = cb.copied_at.as_ref().filter(|_| copied.iter().any(midi)) else { return lane.points.clone() };
+    let from = TimeCtx { tempo, sr: *sr };
+    let fitted = |points: &[AutomationPoint], was: Samples, there: Range| {
+        let (was, now) = ((from, origin.saturating_add(was)), (TimeCtx::of(s), at.saturating_add(there.start)));
+        let mut points = with_tempo_points(points, &lane.param, was, now);
+        curve_with_notes(&mut points, |p| &mut p.at, was, now);
+        // A point on the last sample can be rounded past the end. It still sets the value there.
+        points.iter_mut().for_each(|p| p.at = p.at.min(there.len().saturating_sub(1)));
+        points
+    };
+    let mut out = if s.track(track).is_some_and(|t| t.ticks_timebase) {
+        fitted(&lane.points, 0, Range::new(0, room))
+    } else {
+        let clips: Vec<_> = copied.iter().zip(pasted).filter(|(c, _)| midi(c)).collect();
+        let end = |clips: &[Clip]| clips.iter().map(Clip::end).max().unwrap_or(0);
+        let (was_end, now_end) = (end(copied), end(pasted));
+        let covered = |at| clips.iter().any(|(_, now)| now.range().contains(at));
+        let mut out = Vec::new();
+        for p in lane.points.iter().filter(|p| !clips.iter().any(|(was, _)| was.range().contains(p.at))) {
+            if p.at >= was_end {
+                out.push(AutomationPoint { at: p.at - was_end + now_end, value: p.value });
+            } else if !covered(p.at) {
+                out.push(*p);
+            }
+        }
+        // What is left of a rest starts at the level it had there.
+        for (was, now) in &clips {
+            let at = now.end();
+            let gone = |p: &AutomationPoint| (was.end()..at).contains(&p.at);
+            if at < was_end && !covered(at) && lane.points.iter().any(gone) && !out.iter().any(|p| p.at == at) {
+                out.push(AutomationPoint { at, value: lane.value_at(at, 0.0) });
+            }
+        }
+        for (was, now) in clips {
+            let inside = lane.points.iter().filter(|p| was.range().contains(p.at));
+            let inside: Vec<_> = inside.map(|p| AutomationPoint { at: p.at - was.start, value: p.value }).collect();
+            out.extend(fitted(&inside, was.start, now.range()).into_iter().map(|p| AutomationPoint { at: p.at + now.start, value: p.value }));
+        }
+        out.sort_by_key(|p| p.at);
+        out
+    };
+    // What is behind the room belongs to the clips that were pushed along.
+    out.retain(|p| p.at < room);
+    out
+}
+
 /// `r` moved by `delta`.
 fn shifted(r: Range, delta: Samples) -> Range {
     Range::new(r.start.saturating_add(delta), r.end.saturating_add(delta))
@@ -2834,6 +2936,14 @@ fn copy_automation(s: &Session, track: TrackId, range: Range) -> Vec<(AutoParam,
         .collect()
 }
 
+/// Clip `c` on `track`, moved with others so that what was at `from` is at `to`; MIDI fits the tempo there.
+fn landed(s: &Session, track: TrackId, c: &Clip, from: Samples, to: Samples) -> Clip {
+    let mut there = c.clone();
+    there.start = to.saturating_add(c.start.saturating_sub(from));
+    TickSpan::of(s, c.range(), from).fit(s, track, &mut there, to);
+    there
+}
+
 /// Copy clips in Shuffle mode, leaving the originals in place: the copies bound for each track
 /// land together, the earliest on the [`shuffle_slot`] nearest `delta` away (the originals stay,
 /// so they keep their slots), pushing later clips right. A track whose copies would land back on
@@ -2855,16 +2965,16 @@ pub fn shuffle_copy(s: &mut Session, ids: &[ClipId], delta: Samples, dest: &[(Tr
         if at == first && block.iter().all(|l| l.0 == d) {
             continue;
         }
-        let len = block.iter().map(|l| l.2.end()).max().unwrap_or(first).saturating_sub(first);
+        let clips: Vec<Clip> = block.iter().map(|l| landed(s, d, &l.2, first, at)).collect();
+        let len = clips.iter().map(Clip::end).max().unwrap_or(at).saturating_sub(at);
         make_room(s, d, at, len)?;
         let mut placed = Vec::with_capacity(block.len());
         let room = Range::new(at, at.saturating_add(len));
         keep_shuffle_insert_levels(s, d, room, |s| {
-            for (t, _, c, points) in block {
-                let mut c = c.clone();
+            for ((t, _, from, points), mut c) in block.into_iter().zip(clips) {
                 c.id = crate::clip_effects::id_for_copy(s, c.id);
-                c.start = at.saturating_add(c.start.saturating_sub(first));
                 leave_out(s, (*t, d), points, &mut left_out);
+                automation_with_notes(s, &c, from.start, points);
                 put_automation(s, d, c.start, points);
                 out.push(c.id);
                 placed.push(c);
@@ -3190,18 +3300,18 @@ pub fn shuffle_clips(s: &mut Session, ids: &[ClipId], delta: Samples, dest: &[(T
     let mut left_out = LeftOut::new();
     for (d, first, at) in groups {
         let block: Vec<&mut (TrackId, TrackId, Clip, Vec<(AutoParam, AutomationPoint)>)> = lifted.iter_mut().filter(|l| l.1 == d).collect();
-        let len = block.iter().map(|l| l.2.end()).max().unwrap_or(first).saturating_sub(first);
+        let clips: Vec<Clip> = block.iter().map(|l| landed(s, d, &l.2, first, at)).collect();
+        let len = clips.iter().map(Clip::end).max().unwrap_or(at).saturating_sub(at);
         make_room(s, d, at, len)?;
         let mut placed = Vec::new();
         let room = Range::new(at, at.saturating_add(len));
         keep_shuffle_insert_levels(s, d, room, |s| {
-            for (t, _, c, points) in block {
-                let mut c = c.clone();
-                c.start = at.saturating_add(c.start.saturating_sub(first));
+            for ((t, _, from, points), c) in block.into_iter().zip(clips) {
                 // On its own track a clip keeps the automation that is there already.
                 if *t != d {
                     leave_out(s, (*t, d), points, &mut left_out);
                 }
+                automation_with_notes(s, &c, from.start, points);
                 put_automation(s, d, c.start, points);
                 placed.push(c);
             }
