@@ -127,7 +127,7 @@ pub enum Dialog {
         names: Vec<String>,
         message: String,
     },
-    // Track › Commit or Bounce (`cmd`) of `tracks` that hold a plugin kept switched off after a crash, and the
+    // Track › Commit (`cmd`) of `tracks` that hold a plugin kept switched off after a crash, and the
     // question that names it.
     CommitWithout {
         cmd: String,
@@ -656,7 +656,7 @@ impl Dialogs {
         true
     }
 
-    /// Track › Commit or Bounce (`cmd`): asks first when `tracks` hold a plugin kept switched off after a crash,
+    /// Track › Commit (`cmd`): asks first when `tracks` hold a plugin kept switched off after a crash,
     /// whose sound the new track would miss. False when there is nothing to ask.
     pub fn open_commit(&mut self, e: &Engine, cmd: &str, tracks: Vec<TrackId>) -> bool {
         let Some(message) = commit_without_message(e, &tracks) else { return false };
