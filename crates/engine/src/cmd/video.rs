@@ -277,6 +277,13 @@ mod tests {
             std::fs::remove_file(&movie).unwrap();
         }
 
+        // A stored path that is refused says so, and names the file beside the session too.
+        let mut refused = e.session().clone();
+        refused.videos[0].path = "file://192.0.2.1/s/picture.mp4".into();
+        let missing = crate::io::relink_videos(&mut refused, &session);
+        assert!(missing[0].contains("not opened:") && missing[0].contains("doesn't match this movie"), "{missing:?}");
+        assert_eq!(refused.videos[0].path, "file://192.0.2.1/s/picture.mp4");
+
         // The movie itself is found in Video Files, though another one of its name lies beside the session.
         std::fs::write(filed.join("picture.mp4"), &original).unwrap();
         let mut e = Engine::default();

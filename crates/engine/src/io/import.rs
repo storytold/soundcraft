@@ -1570,6 +1570,7 @@ pub(crate) fn relink_videos_saved_to(s: &mut Session, session: &Path, origin: Op
             }
             other.get_or_insert_with(|| std::mem::take(c));
         }
+        let other = other.map(|c: PathBuf| format!("{} doesn't match this movie", c.display()));
         match (same, p) {
             (Some(c), _) => v.path = c.to_string_lossy().into_owned(),
             // The movie is gone: mark it offline, so the Video track never opens the stored
@@ -1577,7 +1578,7 @@ pub(crate) fn relink_videos_saved_to(s: &mut Session, session: &Path, origin: Op
             // stored, so saving does not swap a path relative to the session for this folder's.
             (None, Ok(p)) => {
                 if let Some(other) = other {
-                    let why = format!("file not found, and {} doesn't match this movie", other.display());
+                    let why = format!("file not found, and {other}");
                     missing.push(format!("{} (video): {why}", p.display()));
                     v.offline = Some(why);
                 } else {
@@ -1586,6 +1587,7 @@ pub(crate) fn relink_videos_saved_to(s: &mut Session, session: &Path, origin: Op
                 }
             }
             (None, Err(why)) => {
+                let why = other.map_or_else(|| why.clone(), |other| format!("{why}; {other}"));
                 missing.push(format!("{} (video): {why}", v.path));
                 v.offline = Some(why);
             }
