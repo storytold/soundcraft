@@ -6,6 +6,7 @@ use serde_json::{Value, json};
 use soundcraft_model::FileFormat;
 use soundcraft_model::{BusId, ChannelFormat, Clip, ClipContent, Session, Source, SourceAudio, SourceId, TrackId, TrackKind};
 use soundcraft_time::{Range, SampleRate, Samples};
+use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -1493,6 +1494,8 @@ pub struct Bounce {
     failed_plugins: Vec<FailedPlugin>,
     /// The audio that is missing from the passes already done.
     missing_audio: Vec<MissingAudio>,
+    /// The plugins that were switched off after a crash when the bounce began, by track.
+    switched_off: Vec<(TrackId, String)>,
     /// The error that stopped the bounce. A later `step` returns it again instead of finishing a file that is
     /// missing the block that failed.
     failed: Option<EngineError>,
@@ -1568,6 +1571,8 @@ pub struct Bounced {
     pub missing_plugins: Vec<MissingPlugin>,
     /// The audio it was rendered without, because the file is missing.
     pub missing_audio: Vec<MissingAudio>,
+    /// The names of the plugins it is without because they are switched off after a crash.
+    pub left_out: BTreeSet<String>,
 }
 
 /// Settings for the delivered mix; rendering and plugins stay at the session rate.
@@ -1630,6 +1635,7 @@ impl Bounce {
         })()
         .map_err(|err| EngineError::Io(format!("{}: {err}", path.display())))?;
         let render = soundcraft_mix::RangeRender::new(&s, bus, r, 1024);
+        let switched_off = crate::cmd::clap::held_by_track(&s);
         let reads = soundcraft_mix::read_failures_by_source(&s);
         let mut meter = soundcraft_dsp::meter::LoudnessMeter::new(sample_rate.as_f64() as f32, channels);
         // The BS.1770 weights of the bounced format's speakers, the same rule the live meter uses. The
@@ -1668,6 +1674,7 @@ impl Bounce {
             reads,
             failed_plugins: Vec::new(),
             missing_audio: Vec::new(),
+            switched_off,
             failed: None,
             #[cfg(not(target_arch = "wasm32"))]
             background_publication: false,
@@ -1792,7 +1799,9 @@ impl Bounce {
                     // (without the latency flush past the end)
                     let start = self.render.rendered().start;
                     let range = Range::new(start, start.saturating_add(i64::try_from(self.source_frames).unwrap_or(i64::MAX)));
-                    self.missing_audio = missing_audio(&self.session, &self.render.tracks_heard(&self.session), range);
+                    let heard = self.render.tracks_heard(&self.session);
+                    self.missing_audio = missing_audio(&self.session, &heard, range);
+                    self.switched_off.retain(|(track, _)| heard.contains(track));
                     if !self.measuring {
                         return self.finish(live);
                     }
@@ -1988,6 +1997,7 @@ impl Bounce {
             failed_plugins: std::mem::take(&mut self.failed_plugins),
             missing_plugins,
             missing_audio: std::mem::take(&mut self.missing_audio),
+            left_out: std::mem::take(&mut self.switched_off).into_iter().map(|(_, name)| name).collect(),
         };
         let Some(enc) = self.enc.take() else { return Ok(Some(done)) };
         crate::file_access::check_write(&self.destination).map_err(EngineError::Io)?;
@@ -2441,6 +2451,7 @@ mod bounce_publication_tests {
                 failed_plugins: Vec::new(),
                 missing_plugins: Vec::new(),
                 missing_audio: Vec::new(),
+                left_out: BTreeSet::new(),
             })
         }));
         assert!(job.step(|| false).unwrap().is_none());
@@ -2677,7 +2688,9 @@ fn plays_sound(s: &Session, r: Range, alignment: soundcraft_mix::Alignment, stem
     }
     note_failed_plugins(&mut out.failed_plugins, s, &render.failed_plugins(s));
     note_missing_plugins(&mut out.missing_plugins, s, &render.missing_plugins(s));
-    out.note_missing_audio(missing_audio(s, &render.tracks_heard(s), r));
+    let heard = render.tracks_heard(s);
+    out.note_missing_audio(missing_audio(s, &heard, r));
+    out.left_out.extend(crate::cmd::clap::held_by_track(s).into_iter().filter(|(track, _)| heard.contains(track)).map(|(_, name)| name));
     Ok(false)
 }
 
@@ -2750,6 +2763,8 @@ pub struct Stems {
     pub failed_plugins: Vec<FailedPlugin>,
     /// The audio a stem was rendered without, because the file is missing.
     pub missing_audio: Vec<MissingAudio>,
+    /// The names of the plugins a stem is without because they are switched off after a crash.
+    pub left_out: BTreeSet<String>,
     /// The plugins that could not be loaded: a stem is without them.
     pub missing_plugins: Vec<MissingPlugin>,
 }
@@ -2763,6 +2778,16 @@ impl Stems {
             }
         }
     }
+}
+
+/// Adds the plugins a render went without because they are switched off after a crash, and says it in its `warning`.
+pub(crate) fn name_left_out(out: &mut Value, names: &BTreeSet<String>) {
+    if names.is_empty() {
+        return;
+    }
+    let all = names.iter().map(String::as_str).collect::<Vec<_>>().join(", ");
+    render::add_warning(out, format!("rendered without {all}, switched off after a crash (plugins.load_again loads a plugin again)"));
+    out["left_out"] = json!(names);
 }
 
 /// [`bounce_stems`] in the main format, or folded down to stereo when `fold_stereo`.
@@ -2907,6 +2932,7 @@ impl StemBounce {
             }
         }
         self.out.note_missing_audio(done.missing_audio);
+        self.out.left_out.extend(done.left_out);
         self.out.files.push(path.to_string_lossy().into_owned());
         self.written.push(path);
     }
@@ -2922,6 +2948,7 @@ impl StemBounce {
         report_missing_audio(&mut reply, &self.out.missing_audio);
         report_failed_plugins(&mut reply, &self.out.failed_plugins);
         report_missing_plugins(&mut reply, &self.out.missing_plugins);
+        name_left_out(&mut reply, &self.out.left_out);
         reply
     }
 }

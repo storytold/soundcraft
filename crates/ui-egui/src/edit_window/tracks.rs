@@ -934,6 +934,8 @@ pub(crate) fn track_context_menu_among(app: &mut SoundApp, ui: &mut Ui, id: Trac
                 if app.dialogs.open_delete_tracks(&app.engine, selection.iter().map(|&t| TrackId(t)).collect()) {
                     app.dialogs.return_focus_to(opener);
                 }
+            } else if cmd == "track.commit" && app.dialogs.open_commit(&app.engine, cmd, selection.iter().map(|&t| TrackId(t)).collect()) {
+                app.dialogs.return_focus_to(opener);
             } else {
                 app.run_chosen(cmd, json!({"tracks": selection}));
             }

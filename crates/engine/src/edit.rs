@@ -1896,15 +1896,16 @@ type LeftOut = HashSet<(TrackId, AutoParam)>;
 fn refused_lanes(s: &Session, (from, to): (TrackId, TrackId)) -> HashSet<AutoParam> {
     let (Some(f), Some(t)) = (s.track(from), s.track(to)) else { return HashSet::new() };
     let used = f.automation.iter().filter(|l| !l.points.is_empty());
-    used.map(|l| &l.param).filter(|param| crate::cmd::not_automatable(t, param).is_some()).cloned().collect()
+    used.map(|l| &l.param).filter(|param| crate::cmd::takes_no_automation(t, param)).cloned().collect()
 }
 
 /// Takes out of the `points` of a clip that goes from one track to another those that can't come along. The plug-in there
-/// can have another parameter under the same id: none go on one that it marks as not automatable.
+/// can have another parameter under the same id: none go on one that it marks as not automatable, or on an empty lane while
+/// it is switched off after a crash.
 fn leave_out(s: &Session, (from, to): (TrackId, TrackId), points: &mut Vec<(AutoParam, AutomationPoint)>, left_out: &mut LeftOut) {
     let Some(t) = s.track(to) else { return };
     let params: HashSet<&AutoParam> = points.iter().map(|(param, _)| param).collect();
-    let refused: HashSet<AutoParam> = params.into_iter().filter(|param| crate::cmd::not_automatable(t, param).is_some()).cloned().collect();
+    let refused: HashSet<AutoParam> = params.into_iter().filter(|param| crate::cmd::takes_no_automation(t, param)).cloned().collect();
     points.retain(|(param, _)| !refused.contains(param));
     left_out.extend(refused.into_iter().map(|param| (from, param)));
 }
@@ -3362,13 +3363,23 @@ pub fn shuffle_clips(s: &mut Session, ids: &[ClipId], delta: Samples, dest: &[(T
         .map(|t| (t.id, places(t), t.automation.clone()))
         .collect();
     let mut lifted = Vec::new();
+    let mut left_out = LeftOut::new();
     for t in sources {
         let d = lands(dest, t);
         // What the other track can't take isn't lifted off this one. Nothing is looked up unless automation follows.
+        // Settled here for the landing too: the other track's own clips may take its automation away in between.
         let stay = if d != t && s.edit.automation_follows_edit { refused_lanes(s, (t, d)) } else { HashSet::new() };
-        lifted.extend(lift_all(s, t, &moving, Lifted::Moved(&stay)).into_iter().map(|(c, points)| (t, d, c, points)));
+        for (c, mut points) in lift_all(s, t, &moving, Lifted::Moved(&stay)) {
+            points.retain(|(param, _)| {
+                let comes = !stay.contains(param);
+                if !comes {
+                    left_out.insert((t, param.clone()));
+                }
+                comes
+            });
+            lifted.push((t, d, c, points));
+        }
     }
-    let mut left_out = LeftOut::new();
     for (d, first, at) in groups {
         let block: Vec<&mut (TrackId, TrackId, Clip, Vec<(AutoParam, AutomationPoint)>)> = lifted.iter_mut().filter(|l| l.1 == d).collect();
         let clips: Vec<Clip> = block.iter().map(|l| landed(s, d, &l.2, first, at)).collect();
@@ -3377,11 +3388,7 @@ pub fn shuffle_clips(s: &mut Session, ids: &[ClipId], delta: Samples, dest: &[(T
         let mut placed = Vec::new();
         let room = Range::new(at, at.saturating_add(len));
         keep_shuffle_insert_levels(s, d, room, |s| {
-            for ((t, _, from, points), c) in block.into_iter().zip(clips) {
-                // On its own track a clip keeps the automation that is there already.
-                if *t != d {
-                    leave_out(s, (*t, d), points, &mut left_out);
-                }
+            for ((_, _, from, points), c) in block.into_iter().zip(clips) {
                 automation_with_notes(s, &c, from.start, points);
                 put_automation(s, d, c.start, points);
                 placed.push(c);

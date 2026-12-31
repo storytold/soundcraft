@@ -858,7 +858,7 @@ impl SoundApp {
                     self.edit_scroll_into_view = self.edit_scroll_into_view.filter(|t| s.track(*t).is_some());
                     self.mix_scroll_into_view = self.mix_scroll_into_view.filter(|t| s.track(*t).is_some());
                 }
-                bounce::explain_what_is_missing(self, &v);
+                bounce::explain_what_is_missing(self, id, &v);
                 // Any other edit (or a replaced document) makes the next Undo something else.
                 self.expire_song_start_warning();
                 self.report_settings_not_saved(id, &unread, &mut v);
