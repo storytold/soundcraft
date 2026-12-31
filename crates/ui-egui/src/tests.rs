@@ -3423,6 +3423,46 @@ fn a_file_changed_while_it_hovered_is_read_again_when_dropped() {
     assert_eq!(clips.iter().map(|c| c.end() - c.start).collect::<Vec<_>>(), vec![4_800]);
 }
 
+/// Issue #550: the files of one drop are one batch, those the window leaves to the shell too. A movie, or a MIDI file
+/// that can't be read, does not replace the warning of a damaged audio file placed from the same drop.
+#[test]
+fn a_file_left_to_the_shell_does_not_hide_the_warning_of_a_damaged_one_dropped_with_it() {
+    let movie = soundcraft_video::synth::h264_mp4(30, 10).unwrap();
+    for (kind, bytes, told) in [("mp4", movie, "mixed-mp4.mp4"), ("mid", b"not MIDI".to_vec(), "Standard MIDI File")] {
+        let (ctx, mut app, audio) = drop_app();
+        let tone = drop_tone(&format!("mixed-{kind}.wav"));
+        let buf = craft_audio::decode(&std::fs::read(&tone).unwrap(), None).unwrap().1;
+        let mut flac = craft_audio::encode(&buf, &craft_audio::EncodeOptions::new(craft_audio::EncodeFormat::Flac)).unwrap();
+        let mid = flac.len() / 2;
+        flac[mid] ^= 0xFF;
+        let damaged = tone.with_extension("flac");
+        std::fs::write(&damaged, flac).unwrap();
+        let other = tone.with_extension(kind);
+        std::fs::write(&other, bytes).unwrap();
+        let p = drop_lane_point(&app, audio);
+        for _ in 0..2_000 {
+            drop_frame(&mut app, &ctx, Some(p), &[&damaged], &[]);
+            if app.file_drops.hover_frames().is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        drop_frame(&mut app, &ctx, Some(p), &[], &[&damaged, &other]);
+        assert!(!app.imports.busy() && app.ui.status.contains("damaged"), "{kind}: placed at once: {}", app.ui.status);
+        // The next frame's logic runs before the shell opens what was left to it.
+        drop_frame(&mut app, &ctx, None, &[], &[]);
+        crate::dialogs::open_dropped_files(&mut app);
+        drop_settle(&mut app, &ctx);
+        let name = damaged.file_name().unwrap().to_str().unwrap();
+        assert!(app.ui.status.contains(&format!("{name}: damaged")), "{kind}: {}", app.ui.status);
+        assert!(app.ui.status.contains(told), "{kind}: the other file is told of too: {}", app.ui.status);
+        // The drop is over: the next import starts clean.
+        crate::import::start(&mut app, serde_json::json!({"path": tone}));
+        drop_settle(&mut app, &ctx);
+        assert_eq!(app.ui.status, format!("Imported mixed-{kind}.wav"), "{kind}");
+    }
+}
+
 /// A point over the audio track's lane of [`drop_app`].
 fn drop_lane_point(app: &super::SoundApp, audio: soundcraft_model::TrackId) -> egui::Pos2 {
     use crate::edit_window::file_drop::landing;
