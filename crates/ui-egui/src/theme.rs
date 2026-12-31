@@ -1312,7 +1312,8 @@ fn strips_beside(picked: Color32, base: Color32, ours: [Color32; 3]) -> [Color32
 }
 
 /// `strips` moved until `ink` reads on them ([`readable`]). Where that would leave the selected strip looking like the
-/// others, as on a panel with a colour channel at its end, they move only as far as it still stands out.
+/// others, as on a panel with a colour channel at its end, they move only as far as it still stands out, to where `ink`
+/// reads best.
 fn readable_strips(strips: [Color32; 3], ink: Color32, panel: Color32) -> [Color32; 3] {
     let top = crate::mix_window::BODY_SHADE;
     let read = readable(strips, &[ink], panel, top);
@@ -1321,11 +1322,20 @@ fn readable_strips(strips: [Color32; 3], ink: Color32, panel: Color32) -> [Color
         return read;
     }
     let away = if is_light_under(ink, panel) { Color32::WHITE } else { Color32::BLACK };
-    (0..=60u8)
-        .map(|i| strips.map(|c| c.lerp_to_gamma(away, f32::from(i) / 100.0)))
-        .take_while(stands_out)
-        .find(|moved| moved.iter().all(|c| reads_as_on(panel, &[ink], *c, top)))
-        .unwrap_or(strips)
+    let reads = |moved: &[Color32; 3]| {
+        let faces = moved.iter().flat_map(|c| [*c, crate::widgets::shade(*c, top)]);
+        faces.map(|bg| contrast_ratio(ink, bg)).fold(f32::MAX, f32::min)
+    };
+    let mut best = strips;
+    for moved in (0..=60u8).map(|i| strips.map(|c| c.lerp_to_gamma(away, f32::from(i) / 100.0))).take_while(stands_out) {
+        if moved.iter().all(|c| reads_as_on(panel, &[ink], *c, top)) {
+            return moved;
+        }
+        if reads(&moved) > reads(&best) {
+            best = moved;
+        }
+    }
+    best
 }
 
 /// `surfaces` moved together, away from the first of `inks`, until each ink reads on all of them, their tops lightened
@@ -1369,6 +1379,13 @@ pub(crate) fn quiet_caption(t: &Tokens, behind: Color32) -> Color32 {
     const QUIET: Color32 = Color32::from_gray(150);
     let dim = caption(t.text_dim, t.text, &[behind]);
     if t.text_dim == Tokens::DARK.text_dim { caption(QUIET, dim, &[behind]) } else { dim }
+}
+
+/// The fill of a field in a toolbar box while a value is typed there: a text field's own, or the box's where the value
+/// doesn't read on that, as with a colour picked for only the panels or only the toolbars.
+pub(crate) fn group_field(t: &Tokens) -> Color32 {
+    let own = [Tokens::DARK, Tokens::LIGHT].iter().any(|o| (o.group_text, o.slot_bg) == (t.group_text, t.slot_bg));
+    if own || contrast_ratio(t.group_text, t.slot_bg) >= 4.5 { t.slot_bg } else { t.toolbar_group }
 }
 
 /// Whether `surface` is a light one under `text`, whichever mode it was picked in.
@@ -2039,6 +2056,24 @@ mod tests {
                 assert!(3 * step >= own, "{mode:?}, {panel:?}: the selected strip is {step} away, not {own}");
                 let (on_panel, on_strip) = (contrast_ratio(t.section_label, panel), contrast_ratio(t.section_label, t.strip_section));
                 assert!(on_strip >= on_panel.min(4.5) - 0.1, "{mode:?}, {panel:?}: captions fall from {on_panel:.2} to {on_strip:.2}");
+            }
+        }
+    }
+
+    /// Where the dim text can't read fully on strips that also keep the selected one apart, they still move toward the
+    /// readable end as far as they may.
+    #[test]
+    fn strips_that_cant_read_fully_still_get_as_readable_as_they_may() {
+        for [panel, ink, dim] in [["#ffffff", "#000000", "#757575"], ["#330033", "#ffffff", "#818181"]] {
+            let [panel, ink, dim] = [panel, ink, dim].map(|c| crate::look::parse_color(c).unwrap());
+            for mode in [Mode::Dark, Mode::Light] {
+                let t = picked(mode, &[(ColorToken::SurfacePanel, panel), (ColorToken::TextNormal, ink), (ColorToken::TextMuted, dim)]).0;
+                let own = steps_for(ink, panel);
+                let still = strips_beside(panel, own.panel_bg, [own.strip_bg, own.strip_selected, own.strip_section]);
+                let worst = |strips: [Color32; 3]| strips.map(|c| contrast_ratio(dim, c)).into_iter().fold(f32::MAX, f32::min);
+                let (now, before) = (worst([t.strip_bg, t.strip_selected, t.strip_section]), worst(still));
+                assert!(now > before + 0.1, "{mode:?} {panel:?}: {now:.2} to 1, and {before:.2} where they started");
+                assert_ne!(t.strip_bg, t.strip_selected, "{mode:?} {panel:?}: the selected strip still differs");
             }
         }
     }

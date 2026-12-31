@@ -1079,6 +1079,12 @@ fn tempo_value(app: &mut SoundApp, ui: &mut Ui, [left, right]: [f32; 2], y: f32,
     c.style_mut().override_font_id = Some(regular(TEMPO_SIZE));
     let v = c.visuals_mut();
     v.override_text_color = Some(t.group_text);
+    let field = crate::theme::group_field(&t);
+    v.text_edit_bg_color = Some(field);
+    // The caret too, or it can vanish against the box's colour.
+    if field != t.slot_bg {
+        v.text_cursor.stroke.color = t.group_text;
+    }
     for w in [&mut v.widgets.inactive, &mut v.widgets.hovered, &mut v.widgets.active] {
         w.weak_bg_fill = Color32::TRANSPARENT;
         w.bg_stroke = Stroke::NONE;
@@ -1195,6 +1201,59 @@ mod tests {
             assert_eq!(wide("Nudge", 60.0), wide("Nudge", f32::INFINITY));
         });
         output.textures_delta.clear();
+    }
+
+    /// The tempo reads while it is typed too, when a colour is picked for only the toolbars or only the panels.
+    #[test]
+    fn a_tempo_being_typed_reads_with_custom_colours() {
+        use craft_theme::{ColorToken, Mode};
+        let _palette = crate::theme::lock_test_palette();
+        for (mode, far) in [(Mode::Dark, 255), (Mode::Light, 0)] {
+            let (far, ink) = (Color32::from_gray(far), Color32::from_gray(255 - far));
+            let panels = [(ColorToken::SurfacePanel, far), (ColorToken::TextNormal, ink), (ColorToken::TextMuted, ink)];
+            for picks in [&panels[..], &[(ColorToken::SurfaceChrome, far)]] {
+                let mut look = crate::look::CustomLook::default();
+                for (token, color) in picks {
+                    look.set(mode, *token, Some(*color));
+                }
+                let app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+                let mut harness =
+                    Harness::builder().with_context_setup(crate::framework::install_headless).with_size(vec2(300.0, 60.0)).build_ui_state(
+                        |ui, app: &mut SoundApp| {
+                            crate::theme::set_custom_look(&look);
+                            crate::theme::apply(ui.ctx(), mode == Mode::Light);
+                            tempo_value(app, ui, [20.0, 200.0], 30.0, 120.0);
+                        },
+                        app,
+                    );
+                harness.run_steps(2);
+                harness.get_by_label("Tempo (BPM)").click();
+                harness.run_steps(3);
+                // The caret at the end, so that no selection covers the field.
+                harness.key_press(egui::Key::End);
+                harness.run_steps(1);
+                let value = Tokens::current().group_text;
+                let shapes = &harness.output().shapes;
+                let typed = shapes.iter().rposition(|s| matches!(&s.shape, egui::Shape::Text(s) if s.galley.text().starts_with("120"))).unwrap();
+                let middle = shapes[typed].shape.visual_bounding_rect().center();
+                let field = shapes[..typed].iter().rev().find_map(|s| match &s.shape {
+                    egui::Shape::Rect(r) if r.fill.is_opaque() && r.rect.contains(middle) => Some(r.fill),
+                    _ => None,
+                });
+                crate::theme::set_custom_look(&crate::look::CustomLook::default());
+                let field = field.expect("the field's fill");
+                let caret = harness.ctx.global_style().visuals.text_cursor.stroke.width;
+                let caret = shapes[typed..].iter().find_map(|s| match &s.shape {
+                    egui::Shape::LineSegment { stroke, .. } if stroke.width == caret => Some(stroke.color),
+                    _ => None,
+                });
+                let ratio = crate::theme::contrast_ratio(caret.expect("the caret"), field);
+                assert!(ratio >= 3.0, "{mode:?} {picks:?}: the caret on {field:?} is {ratio:.2} to 1");
+                let ratio = crate::theme::contrast_ratio(value, field);
+                assert!(ratio >= 4.5, "{mode:?} {picks:?}: {value:?} on {field:?} is {ratio:.2} to 1");
+            }
+        }
+        crate::theme::apply(&egui::Context::default(), false);
     }
 
     /// Builds a compact Grid/Nudge toolbar test harness.
