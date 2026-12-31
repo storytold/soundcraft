@@ -17,6 +17,7 @@ pub mod biquad;
 pub mod follow;
 pub mod load_turn;
 pub mod meter;
+mod midi_moved;
 pub mod offline;
 mod osc;
 pub mod pan;
@@ -28,6 +29,7 @@ pub mod spectrum;
 mod util;
 pub mod view;
 
+pub use midi_moved::MidiMoved;
 pub use offline::FadeShape;
 pub use osc::Waveform;
 pub use plugins::cleanq::{cleanq_band_response, cleanq_response};
@@ -357,7 +359,7 @@ pub trait Plugin: Send {
     fn has_params_set(&self) -> bool {
         true
     }
-    /// Whether a MIDI controller moved the parameter at `index` of [`PluginInfo::params`] since
+    /// Whether MIDI can have moved the parameter at `index` of [`PluginInfo::params`] since
     /// `set_param` or a state last gave it a value. Called on the audio thread.
     fn moved_by_midi(&self, _index: usize) -> bool {
         false

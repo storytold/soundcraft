@@ -53,7 +53,7 @@
 //! - "Fixture Any Layout" (`Fx`): "Fixture Echo", but accepts every bus arrangement it is asked for.
 //! - "Fixture CC" (`Fx`): a single-component effect whose parameters MIDI controllers drive through
 //!   `IMidiMapping`: 1 "Volume" (automatable, CC 7 on channel 1) and 2 "Expression" (not
-//!   automatable, CC 11 on channel 2 only). Both report 0, their default, while the processor
+//!   automatable, CC 11 on channel 2 only). Channel 1's Program Change has 8 programs. Both report 0, their default, while the processor
 //!   starts at 1.0: a host that sends an untouched default silences it. Output channel 0 is the
 //!   processor's Volume, channel 1 its Expression. It loads both as LE f64 but saves no state, so the
 //!   controller is not synced at creation. It reports an editor edit of Volume to 0.75.
@@ -1396,6 +1396,9 @@ impl IEditControllerTrait for CcSynth {
 const CC_PARAMS: [(u32, &str, i32, i16, CtrlNumber); 2] =
     [(1, "Volume", ParameterInfo_::ParameterFlags_::kCanAutomate, 0, 7), (2, "Expression", 0, 1, 11)];
 
+/// Its hidden Program Change parameter, for channel 1. Neither sound nor state follows it.
+const CC_PROGRAM: u32 = 3;
+
 struct Cc {
     /// What the processor plays, per entry of `CC_PARAMS`.
     played: [AtomicU64; 2],
@@ -1419,6 +1422,10 @@ impl IMidiMappingTrait for Cc {
         match CC_PARAMS.iter().find(|p| bus == 0 && p.3 == channel && p.4 == ctrl) {
             Some(p) => {
                 unsafe { *id = p.0 };
+                kResultOk
+            }
+            None if (bus, channel, ctrl) == (0, 0, 130) => {
+                unsafe { *id = CC_PROGRAM };
                 kResultOk
             }
             None => kResultFalse,
@@ -1548,16 +1555,21 @@ impl IEditControllerTrait for Cc {
         kResultOk
     }
     unsafe fn getParameterCount(&self) -> i32 {
-        CC_PARAMS.len() as i32
+        CC_PARAMS.len() as i32 + 1
     }
     unsafe fn getParameterInfo(&self, index: i32, info: *mut ParameterInfo) -> tresult {
-        let Some(&(id, title, flags, ..)) = CC_PARAMS.get(index as usize) else { return kInvalidArgument };
+        const PROGRAM_FLAGS: i32 = ParameterInfo_::ParameterFlags_::kIsProgramChange | ParameterInfo_::ParameterFlags_::kIsHidden;
+        let (id, title, flags, steps) = match CC_PARAMS.get(index as usize) {
+            Some(&(id, title, flags, ..)) => (id, title, flags, 0),
+            None if index as usize == CC_PARAMS.len() => (CC_PROGRAM, "Program", PROGRAM_FLAGS, 7),
+            None => return kInvalidArgument,
+        };
         let i = unsafe { &mut *info };
         i.id = id;
         copy_c16(title, &mut i.title);
         copy_c16(title, &mut i.shortTitle);
         copy_c16("", &mut i.units);
-        i.stepCount = 0;
+        i.stepCount = steps;
         i.defaultNormalizedValue = 0.0;
         i.unitId = 0;
         i.flags = flags;

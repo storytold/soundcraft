@@ -2,7 +2,7 @@
 
 use crate::ffi::{Instance, StateLink};
 use soundcraft_dsp::plugin_activity::{Action, note};
-use soundcraft_dsp::{Plugin, PluginEditor, PluginInfo, Transport};
+use soundcraft_dsp::{MidiMoved, Plugin, PluginEditor, PluginInfo, Transport};
 use std::sync::Arc;
 
 /// Most MIDI events queued between two blocks (extra events are dropped).
@@ -35,6 +35,8 @@ pub struct AuPlugin {
     /// loaded. The others are the unit's own, and what it shows is not always what it plays, so
     /// they are never sent back to it, unless the unit itself changed one in `prepare`.
     host_set: Vec<bool>,
+    /// Whether MIDI can have moved each param (same order as `ids`) since the host last set it.
+    midi_moved: MidiMoved,
     /// Pending MIDI, sorted once before processing. Never grows past `EVENT_CAP`.
     events: Vec<MidiEvent>,
     event_order: Vec<(u32, usize)>,
@@ -66,6 +68,7 @@ impl AuPlugin {
             inst,
             info,
             host_set: vec![false; ids.len()],
+            midi_moved: MidiMoved::new(ids.len()),
             ids,
             values,
             known,
@@ -115,6 +118,7 @@ impl AuPlugin {
             *k = read.is_some();
         }
         self.host_set.fill(false);
+        self.midi_moved.state_loaded();
     }
 
     /// What `prepare` sends again, so a re-initialized unit matches the session: every value the
@@ -204,7 +208,12 @@ impl Plugin for AuPlugin {
         if let Some(h) = self.host_set.get_mut(i) {
             *h = true;
         }
+        self.midi_moved.host_set(i);
         true
+    }
+
+    fn moved_by_midi(&self, index: usize) -> bool {
+        self.midi_moved.get(index)
     }
 
     fn param(&self, id: &str) -> Option<f32> {
@@ -350,7 +359,10 @@ impl Plugin for AuPlugin {
     fn midi(&mut self, offset: usize, msg: [u8; 3]) {
         let [status, data1, data2] = msg;
         if status & 0xF0 >= 0xA0 && status & 0xF0 < 0xF0 {
-            self.push_event(MidiEvent { time: u32::try_from(offset).unwrap_or(u32::MAX), status, data1: data1 & 0x7F, data2: data2 & 0x7F });
+            let time = u32::try_from(offset).unwrap_or(u32::MAX);
+            if self.push_event(MidiEvent { time, status, data1: data1 & 0x7F, data2: data2 & 0x7F }) {
+                self.midi_moved.message(msg);
+            }
         }
     }
 

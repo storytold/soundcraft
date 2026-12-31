@@ -6,7 +6,7 @@ use crate::ffi::{
     PITCH_BEND, ProcessInput, ProgramParams,
 };
 use soundcraft_dsp::plugin_activity::{Action, note};
-use soundcraft_dsp::{ParamAdmission, Plugin, PluginEditor, PluginInfo, Transport, Unit};
+use soundcraft_dsp::{MidiMoved, ParamAdmission, Plugin, PluginEditor, PluginInfo, Transport, Unit};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -291,8 +291,8 @@ pub struct Vst3Plugin {
     note_order: Vec<(u32, usize)>,
     /// The parameter each MIDI controller drives (see `Instance::midi_mapping`).
     midi_map: Vec<Option<u32>>,
-    /// Whether one of them moved each param (same order as `ids`) since the host last set it.
-    midi_moved: Vec<bool>,
+    /// Whether MIDI can have moved each param (same order as `ids`) since the host last set it.
+    midi_moved: MidiMoved,
     /// What Program Change drives on each channel; shared with the editor, which reads it again
     /// when the plugin reports a change.
     programs: Arc<ProgramSlots>,
@@ -371,7 +371,7 @@ impl Vst3Plugin {
             notes: Vec::with_capacity(EVENT_CAP),
             note_order: vec![(0, 0); EVENT_CAP],
             midi_map: Vec::new(),
-            midi_moved: vec![false; ids.len()],
+            midi_moved: MidiMoved::new(ids.len()),
             programs: Arc::default(),
             program_times: Vec::with_capacity(EVENT_CAP),
             controls: Vec::with_capacity(EVENT_CAP),
@@ -500,7 +500,7 @@ impl Vst3Plugin {
         // From here on the values are the plugin's own again.
         self.host_set.fill(false);
         self.state_loaded = true;
-        self.midi_moved.fill(false);
+        self.midi_moved.state_loaded();
         self.pending.clear();
         self.param_lost = false;
         self.driven_waiting = false;
@@ -615,9 +615,7 @@ impl Vst3Plugin {
             if let Some(set) = self.host_set.get_mut(i) {
                 *set = true;
             }
-            if let Some(moved) = self.midi_moved.get_mut(i) {
-                *moved = false;
-            }
+            self.midi_moved.host_set(i);
             self.driven_waiting |= flag(&self.midi_driven, i);
             if let Some(slot) = self.normalized.get_mut(i) {
                 *slot = normalized;
@@ -870,7 +868,7 @@ impl Plugin for Vst3Plugin {
     }
 
     fn moved_by_midi(&self, index: usize) -> bool {
-        self.midi_moved.get(index).copied().unwrap_or(false)
+        self.midi_moved.get(index)
     }
 
     fn param(&self, id: &str) -> Option<f32> {
@@ -1098,6 +1096,7 @@ impl Plugin for Vst3Plugin {
                 {
                     let order = self.next_call();
                     self.controls.push(ControlPoint { time, id, value, order, program: true });
+                    self.midi_moved.message(msg);
                 }
                 return;
             }
@@ -1112,16 +1111,10 @@ impl Plugin for Vst3Plugin {
         {
             let order = self.next_call();
             self.controls.push(ControlPoint { time, id, value, order, program: false });
-            if let Some(i) = self.ids.iter().position(|i| *i == id) {
-                if self.info.params.get(i).is_some_and(|p| p.automatable) {
-                    if let Some(moved) = self.midi_moved.get_mut(i) {
-                        *moved = true;
-                    }
-                } else {
-                    // A stand-in, not a knob: the plugin gets the message, and which of its knobs that moves
-                    // only the plugin knows.
-                    self.midi_moved.fill(true);
-                }
+            match self.ids.iter().position(|i| *i == id) {
+                Some(i) if self.info.params.get(i).is_some_and(|p| p.automatable) => self.midi_moved.drive(i),
+                // A stand-in for the controller, not a knob: the plugin gets the message.
+                _ => self.midi_moved.message(msg),
             }
         }
     }

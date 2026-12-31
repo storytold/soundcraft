@@ -1279,10 +1279,26 @@ fn a_controller_played_through_a_stand_in_can_move_any_knob() {
     let id = p.info().params[knob].id;
     p.set_param(id, 0.5);
     assert!(!p.moved_by_midi(knob));
+    // What every start and stop sends moves nothing by itself.
+    p.midi(0, [0xB0, 121, 0]);
+    p.midi(0, [0xB0, 64, 0]);
+    assert!(!p.moved_by_midi(knob), "no controller has played");
     p.midi(0, [0xB0, 7, 20]);
     assert!(p.moved_by_midi(knob), "the synth can have moved it on CC 7");
     p.set_param(id, 0.5);
     assert!(!p.moved_by_midi(knob), "the host set it since");
+}
+
+/// Another program can set any of the plugin's knobs.
+#[test]
+fn a_program_change_can_move_any_knob() {
+    let mut p = soundcraft_vst3_host::instantiate_plugin(&id_of("Fixture CC")).unwrap();
+    p.prepare(48_000.0, 64, 2);
+    let knob = p.info().params.iter().position(|i| i.id == "1").unwrap();
+    p.set_param("1", 0.5);
+    assert!(!p.moved_by_midi(knob));
+    p.midi(0, [0xC0, 5, 0]);
+    assert!(p.moved_by_midi(knob));
 }
 
 /// A value read before a state load says nothing about the loaded state: when the plugin no longer

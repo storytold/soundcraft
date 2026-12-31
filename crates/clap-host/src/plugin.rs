@@ -3,7 +3,7 @@
 use crate::ffi::{EVENT_CAP, Event, GuiLink, Hosted, Instance, NotePort, PortBuffers, ProcessInput};
 use clap_sys::ext::note_ports::{CLAP_NOTE_DIALECT_CLAP, CLAP_NOTE_DIALECT_MIDI};
 use soundcraft_dsp::plugin_activity::{Action, note};
-use soundcraft_dsp::{ParamAdmission, Plugin, PluginEditor, PluginInfo, Transport};
+use soundcraft_dsp::{MidiMoved, ParamAdmission, Plugin, PluginEditor, PluginInfo, Transport};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
@@ -58,6 +58,8 @@ pub struct ClapPlugin {
     notes: NoteMode,
     /// The note port takes raw MIDI (controllers, pitch bend, program changes).
     midi_in: bool,
+    /// Whether MIDI can have moved each param (same order as `ids`) since the host last set it.
+    midi_moved: MidiMoved,
     held: [[bool; 128]; 16],
     channels: usize,
     max_block: usize,
@@ -90,6 +92,7 @@ impl ClapPlugin {
         ClapPlugin {
             inst: Hosted::new(inst),
             info,
+            midi_moved: MidiMoved::new(ids.len()),
             ids,
             values,
             known,
@@ -126,6 +129,7 @@ impl ClapPlugin {
         // Pending changes from before the load would undo it.
         self.queue.retain(|e| !matches!(e, Event::Param { .. }));
         self.param_lost = false;
+        self.midi_moved.state_loaded();
     }
 
     /// Hands a parameter's value to `queue`, and remembers it once it is in.
@@ -144,6 +148,7 @@ impl ClapPlugin {
             if let Some(k) = self.known.get_mut(i) {
                 *k = true;
             }
+            self.midi_moved.host_set(i);
         }
         admission
     }
@@ -470,6 +475,10 @@ impl Plugin for ClapPlugin {
         !self.param_lost && !self.queue.iter().any(|e| matches!(e, Event::Param { .. }))
     }
 
+    fn moved_by_midi(&self, index: usize) -> bool {
+        self.midi_moved.get(index)
+    }
+
     fn param(&self, id: &str) -> Option<f32> {
         let i = self.info.params.iter().position(|p| p.id == id)?;
         self.known.get(i).copied().unwrap_or(false).then(|| self.values.get(i).copied()).flatten()
@@ -632,6 +641,7 @@ impl Plugin for ClapPlugin {
 
     fn midi(&mut self, offset: usize, msg: [u8; 3]) {
         if self.midi_in {
+            self.midi_moved.message(msg);
             let event = Event::Midi { time: u32::try_from(offset).unwrap_or(u32::MAX), data: msg };
             if note_state(event).is_some_and(|(_, _, sounding)| !sounding) {
                 push_event(&mut self.queue, event, true);
