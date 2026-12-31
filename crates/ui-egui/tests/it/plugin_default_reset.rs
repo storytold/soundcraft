@@ -199,11 +199,12 @@ fn alt_pressed_during_a_drag_holds_the_value_and_the_drag_goes_on_from_there() {
     assert!((0.8..=1.2).contains(&ratio), "10 points after Alt moved Input {moved}, 10 points before it {}", before - pressed);
 }
 
-/// Kick's compressor window, with Attack away from its default.
-fn kick_compressor_attack() -> (Harness<'static, SoundApp>, TrackId, f32) {
+/// Kick's gate window, with Attack away from its default.
+fn kick_gate_attack() -> (Harness<'static, SoundApp>, TrackId, f32) {
     let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
     let kick = app.engine.session().track_by_name("Kick").unwrap().id;
-    let attack = param("compressor", "attack");
+    app.run("mix.insert", json!({"track": kick.0, "slot": 1, "plugin": "expander_gate"})).unwrap();
+    let attack = param("expander_gate", "attack");
     let away = (attack.default * 2.0).min(attack.max);
     assert_ne!(away, attack.default);
     assert!(attack.taper == soundcraft_dsp::Taper::Log, "Attack is no longer a log-taper parameter");
@@ -213,26 +214,26 @@ fn kick_compressor_attack() -> (Harness<'static, SoundApp>, TrackId, f32) {
     (harness(app), kick, away)
 }
 
-fn compressor_attack_rail(h: &Harness<'_, SoundApp>, kick: TrackId) -> Rect {
-    let params = soundcraft_dsp::plugin_info("compressor").unwrap().params;
+fn gate_attack_rail(h: &Harness<'_, SoundApp>, kick: TrackId) -> Rect {
+    let params = soundcraft_dsp::plugin_info("expander_gate").unwrap().params;
     let index = params.iter().filter(|p| p.choices.is_empty()).position(|p| p.id == "attack").unwrap();
     window_sliders(h, Id::unique(("plugin", kick.0, 1usize)))[index]
 }
 
 #[test]
 fn alt_click_returns_a_log_taper_slider_to_its_default() {
-    let (mut h, kick, _) = kick_compressor_attack();
-    let attack = param("compressor", "attack");
-    let rail = compressor_attack_rail(&h, kick);
+    let (mut h, kick, _) = kick_gate_attack();
+    let attack = param("expander_gate", "attack");
+    let rail = gate_attack_rail(&h, kick);
     alt_press(&mut h, near_left(rail), 0.0);
     assert_eq!(insert_param(&h, kick, 1, attack), attack.default, "Alt-click did not return Attack to its default");
 }
 
 #[test]
 fn alt_drag_leaves_a_log_taper_slider_where_it_is() {
-    let (mut h, kick, away) = kick_compressor_attack();
-    let attack = param("compressor", "attack");
-    let rail = compressor_attack_rail(&h, kick);
+    let (mut h, kick, away) = kick_gate_attack();
+    let attack = param("expander_gate", "attack");
+    let rail = gate_attack_rail(&h, kick);
     let steps = undo_steps(&h);
     alt_press(&mut h, near_left(rail), 40.0);
     assert_eq!(insert_param(&h, kick, 1, attack), away, "an Alt-drag moved Attack");
