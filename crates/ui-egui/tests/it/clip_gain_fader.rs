@@ -429,15 +429,12 @@ fn the_clip_gain_slider_uses_the_translated_name_and_keeps_its_db_unit() {
     for (language, label) in cases {
         let (mut h, [narrow, _], _control) = narrow_and_wide();
         if language == Language::SimplifiedChinese {
-            // Keep the app's initialized fonts and use its bundled Han face when the test host has none.
-            let mut fonts = h.ctx.fonts(|fonts| fonts.definitions().clone());
-            let name = "clip-gain-test-han";
-            let han = egui::FontData::from_static(include_bytes!("../../../../assets/fonts/NotoSansSC-SoundCraftSubset.ttf"));
-            fonts.font_data.insert(name.into(), han.into());
-            for chain in fonts.families.values_mut() {
-                chain.push(name.into());
-            }
-            h.ctx.set_fonts(fonts);
+            // Keep the app's initialized fonts and use its bundled Han face when the test host has none. A font
+            // provider, because the language switch below installs the definitions again.
+            h.ctx.add_font_provider(std::sync::Arc::new(|_: &egui::FallbackRequest<'_>| {
+                let han = egui::FontData::from_static(include_bytes!("../../../../assets/fonts/NotoSansSC-SoundCraftSubset.ttf"));
+                Some(egui::FontInsert::new("clip-gain-test-han", han, Vec::new()))
+            }));
         }
         h.state_mut().ui.language = language;
         h.state_mut().run("edit.select", json!({"clips": [narrow.0]})).unwrap();
