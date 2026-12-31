@@ -12,6 +12,7 @@ use soundcraft_model::{BitDepthSetting, BusId, Clip, ClipContent, ClipId, GroupI
 use soundcraft_time::Samples;
 use std::sync::Arc;
 
+mod aaf_export;
 mod audiosuite;
 pub mod delete_playlists;
 mod files;
@@ -222,6 +223,8 @@ pub enum Dialog {
     SaveChanges {
         then: (String, Value),
     },
+    AafExport(aaf_export::AafExport),
+    AafExported(aaf_export::AafExported),
     /// `load`ed a track preset too old to describe its audio: whether to use what this session has under its ids.
     OldPreset {
         load: (String, Value),
@@ -442,6 +445,8 @@ impl Dialogs {
             Dialog::DeleteTracks { .. } => "delete_tracks",
             Dialog::DeletePlaylists { .. } => "delete_unused_playlists",
             Dialog::PathPrompt { .. } => "path",
+            Dialog::AafExport(_) => "aaf_export",
+            Dialog::AafExported(_) => "aaf_exported",
             Dialog::Number { .. } => "number",
             Dialog::TempoChange { .. } => "tempo_change",
             Dialog::KeyChange { .. } => "key_change",
@@ -840,6 +845,7 @@ impl Dialogs {
                 return self.open_clear(e, ed.selected_clips.clone(), ed.selected_sources.clone());
             }
             "clip.unloop" => Dialog::Unloop { clips: unloop_clips },
+            "file.export_aaf" => Dialog::AafExport(aaf_export::AafExport::new(e, &home)),
             "track.delete" => return self.open_delete_tracks(e, e.target_tracks()),
             // The command says why there is nothing to scroll to.
             "track.scroll_to" if e.session().tracks.is_empty() => return false,
@@ -1478,6 +1484,7 @@ fn dialog_title(d: &Dialog) -> &str {
         Dialog::NewSession { .. } => "New Session",
         Dialog::TrackBounce(_) => "Bounce Tracks to Audio",
         Dialog::Bounce { .. } => "Bounce Mix",
+        Dialog::AafExport(_) | Dialog::AafExported(_) => "Export AAF",
         Dialog::ClipGain { .. } => "Clip Gain",
         Dialog::ScrollToTrack(_) => "Scroll to Track",
         Dialog::RenameTrack { .. } => "Rename Track",
@@ -1983,6 +1990,8 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
                     });
                 }
             }
+            Dialog::AafExport(form) => action = form.show(app, ui, enter),
+            Dialog::AafExported(done) => keep &= !done.show(ui, enter),
         }
     };
     // Hosted forms handle their own keys. Strip Silence keeps its layer for deciding which Enter can remove audio.
@@ -2070,7 +2079,13 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
     let mut done = false;
     let saving = action.as_ref().is_some_and(|(cmd, _)| cmd.starts_with("session.save"));
     if let Some((cmd, params)) = action {
-        (keep, done) = submit_dialog(app, ctx, &mut d, &cmd, params);
+        if cmd == "file.export_aaf" {
+            let result = run_then(app, &cmd, params, crate::opening::run);
+            done = result.is_ok();
+            keep = aaf_export::finish(app, &mut d, result);
+        } else {
+            (keep, done) = submit_dialog(app, ctx, &mut d, &cmd, params);
+        }
     }
     // A publication began before the save: it is refused, so what waited on it is dropped. Say so.
     if saving && crate::bounce::publishing(app) && app.dialogs.after_save.take().is_some() {

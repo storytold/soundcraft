@@ -1,5 +1,6 @@
 //! Integration tests, built as one test binary: each file is a module.
 
+mod aaf_export;
 mod armed_input_monitoring;
 mod automation_follows_slip;
 mod autosave_kill;
