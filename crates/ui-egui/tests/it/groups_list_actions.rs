@@ -567,7 +567,8 @@ fn a_double_click_on_a_suspended_group_leaves_it_to_be_resumed() {
         let active = |h: &Harness<'_, SoundApp>| h.state().engine.session().groups[0].active;
         assert!(!active(&h));
         let selected: Vec<_> = h.state().engine.session().edit.selected_tracks.iter().map(|t| t.0).collect();
-        assert_eq!(selected == [id(&h, "T02"), id(&h, "T04")], back);
+        let expected = if back { vec![id(&h, "T02"), id(&h, "T04")] } else { vec![] };
+        assert_eq!(selected, expected, "{steps_between} steps between the clicks");
         h.state_mut().run("track.group_suspend_all", json!({})).unwrap();
         assert_eq!(active(&h), back, "{steps_between} steps between the clicks");
     }
