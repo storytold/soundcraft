@@ -1348,3 +1348,290 @@ fn a_click_elsewhere_sets_a_swing_typed_in_the_field() {
     pointer(&mut h, elsewhere, Some(false));
     assert!(notes(&h).contains(&(36, 240 + 48)), "{:?}", notes(&h));
 }
+
+fn kick_starts(h: &Harness<'_, SoundApp>) -> Vec<i64> {
+    notes(h).iter().filter(|n| n.0 == 36).map(|n| n.1).collect()
+}
+
+fn kick_cell(h: &mut Harness<'_, SoundApp>, step: u32) {
+    h.get_by_role_and_label(Role::Cell, &format!("{KICK}, step {step}")).click();
+    h.run_steps(3);
+}
+
+fn has_kick_cell(h: &Harness<'_, SoundApp>, step: u32) -> bool {
+    h.query_by_role_and_label(Role::Cell, &format!("{KICK}, step {step}")).is_some()
+}
+
+/// Types `length` into the cursor row's length field.
+fn set_length(h: &mut Harness<'_, SoundApp>, length: &str) {
+    type_length(h, length);
+    press(h, Key::Enter);
+}
+
+/// The kick row, with a hit on its first step, three steps long.
+fn three_step_kick() -> Harness<'static, SoundApp> {
+    let mut h = harness();
+    kick_cell(&mut h, 1);
+    set_length(&mut h, "3");
+    h
+}
+
+#[test]
+fn a_row_given_a_length_shows_only_its_steps_and_repeats_them() {
+    let mut h = three_step_kick();
+    assert_eq!(kick_starts(&h), (0..6).map(|i| 3 * i * 240).collect::<Vec<_>>());
+    assert!(has_kick_cell(&h, 3) && !has_kick_cell(&h, 4), "the row has three steps");
+    assert!(h.query_by_role_and_label(Role::Cell, &format!("{SNARE}, step 16")).is_some(), "other rows keep the clip's");
+    kick_cell(&mut h, 2);
+    press(&mut h, Key::End);
+    assert_eq!(focused_label(&h), Some(format!("{KICK}, step 3")), "End stops at the row's last step");
+    press(&mut h, Key::Enter);
+    assert_eq!(kick_starts(&h).len(), 16, "the key sets the step in every repeat");
+}
+
+fn has_snare_cell(h: &Harness<'_, SoundApp>, step: u32) -> bool {
+    h.query_by_role_and_label(Role::Cell, &format!("{SNARE}, step {step}")).is_some()
+}
+
+fn type_length(h: &mut Harness<'_, SoundApp>, length: &str) {
+    h.get_by_role_and_label(Role::SpinButton, "Steps in the row").click();
+    h.run_steps(3);
+    h.event(egui::Event::Text(length.into()));
+    h.run_steps(2);
+}
+
+#[test]
+fn a_length_typed_for_a_row_is_set_by_a_click_in_the_row_above() {
+    let mut h = harness();
+    h.get_by_role_and_label(Role::Cell, &format!("{SNARE}, step 1")).click();
+    h.run_steps(3);
+    type_length(&mut h, "3");
+    kick_cell(&mut h, 1);
+    assert!(has_snare_cell(&h, 3) && !has_snare_cell(&h, 4), "the snare has three steps");
+    assert!(has_kick_cell(&h, 16), "the kick keeps the clip's");
+}
+
+#[test]
+fn escape_gives_up_a_drag_of_the_length_field() {
+    let mut h = harness();
+    kick_cell(&mut h, 1);
+    let from = h.get_by_role_and_label(Role::SpinButton, "Steps in the row").rect().center();
+    pointer(&mut h, from, Some(true));
+    for dx in [-40.0, -80.0] {
+        pointer(&mut h, from + vec2(dx, 0.0), None);
+    }
+    press(&mut h, Key::Escape);
+    pointer(&mut h, from + vec2(-80.0, 0.0), Some(false));
+    assert!(has_kick_cell(&h, 16));
+    assert_eq!(kick_starts(&h), [0]);
+}
+
+#[test]
+fn a_length_typed_before_another_session_opens_is_not_set_in_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("Beat.scraft");
+    let mut h = harness();
+    let clip = soundcraft_ui_egui::midi_editor::target_clip(h.state()).unwrap();
+    kick_cell(&mut h, 1);
+    h.state_mut().run("session.save_as", json!({"path": path})).unwrap();
+    type_length(&mut h, "3");
+    h.state_mut().run("session.open", json!({"path": path})).unwrap();
+    h.state_mut().run("edit.select", json!({"clips": [clip.0]})).unwrap();
+    press(&mut h, Key::Enter);
+    assert!(has_kick_cell(&h, 16));
+}
+
+#[test]
+fn the_step_size_menu_takes_the_keyboard_and_gives_it_back() {
+    let mut h = three_step_kick();
+    h.get_by_role_and_label(Role::Button, "1/16 step size").focus();
+    h.run_steps(3);
+    press(&mut h, Key::Enter);
+    assert!(h.get_by_role_and_label(Role::RadioButton, "1/4").is_focused(), "the first item");
+    press(&mut h, Key::Escape);
+    assert!(h.query_by_role_and_label(Role::RadioButton, "1/4").is_none(), "Escape closes it");
+    assert!(h.get_by_role_and_label(Role::Button, "1/16 step size").is_focused());
+}
+
+#[test]
+fn a_click_in_a_row_of_another_width_sets_that_step() {
+    let mut h = three_step_kick();
+    h.get_by_role_and_label(Role::Button, "1/16 step size").click();
+    h.run_steps(3);
+    h.get_by_role_and_label(Role::RadioButton, "1/8").click();
+    h.run_steps(3);
+    assert_eq!(kick_starts(&h), [0, 1440, 2880]);
+    kick_cell(&mut h, 2);
+    assert_eq!(kick_starts(&h), [0, 480, 1440, 1920, 2880, 3360]);
+}
+
+#[test]
+fn plain_row_brings_the_clips_steps_back_and_keeps_the_notes() {
+    let mut h = three_step_kick();
+    let repeated = kick_starts(&h);
+    h.get_by_role_and_label(Role::Button, "1/16 step size").click();
+    h.run_steps(3);
+    h.get_by_role_and_label(Role::Button, "Plain row").click();
+    h.run_steps(3);
+    assert!(has_kick_cell(&h, 16));
+    assert_eq!(kick_starts(&h), repeated);
+}
+
+#[test]
+fn a_lane_bar_of_a_row_with_its_own_length_changes_every_repeat() {
+    let mut h = three_step_kick();
+    let before = velocities(&h);
+    let p = lane_point(&h, 1, 0.5);
+    pointer(&mut h, p, Some(true));
+    pointer(&mut h, p, Some(false));
+    let v = velocities(&h);
+    assert!(v[0].1 != 100 && v.iter().all(|n| n.1 == v[0].1), "{v:?}");
+    assert_eq!(v.len(), 6);
+    undo(&mut h);
+    assert_eq!(velocities(&h), before, "one undo step");
+}
+
+#[test]
+fn a_row_goes_on_to_the_end_of_a_clip_made_longer() {
+    let mut h = three_step_kick();
+    let clip = soundcraft_ui_egui::midi_editor::target_clip(h.state()).unwrap();
+    h.state_mut().run("edit.trim_clip", json!({"clip": clip.0, "end": 192_000})).unwrap();
+    h.run_steps(3);
+    h.get_by_role_and_label(Role::Button, "1/16 step size").click();
+    h.run_steps(3);
+    h.get_by_role_and_label(Role::Button, "Repeat to the clip's end").click();
+    h.run_steps(3);
+    assert_eq!(kick_starts(&h), (0..11).map(|i| 3 * i * 240).collect::<Vec<_>>());
+}
+
+#[test]
+fn a_velocity_leaves_a_deleted_repeat_out() {
+    let mut h = three_step_kick();
+    let clip = soundcraft_ui_egui::midi_editor::target_clip(h.state()).unwrap();
+    h.state_mut().run("midi.note_delete", json!({"clip": clip.0, "indices": [1]})).unwrap();
+    h.run_steps(3);
+    let p = lane_point(&h, 1, 0.5);
+    pointer(&mut h, p, Some(true));
+    pointer(&mut h, p, Some(false));
+    let v = velocities(&h);
+    assert!(v.len() == 5 && v.iter().all(|n| n.1 != 100), "{v:?}");
+    h.get_by_role_and_label(Role::Cell, &format!("{KICK}, step 1")).focus();
+    h.run_steps(3);
+    press(&mut h, Key::Plus);
+    let louder = velocities(&h);
+    assert!(louder.len() == 5 && louder[0].1 > v[0].1, "{louder:?}");
+}
+
+#[test]
+fn a_held_drag_ends_when_the_step_width_of_its_row_changes() {
+    let mut h = lane_harness();
+    let clip = soundcraft_ui_egui::midi_editor::target_clip(h.state()).unwrap();
+    let row = |h: &mut Harness<'_, SoundApp>, params: serde_json::Value| {
+        h.state_mut().engine.execute("midi.step_row", &params).unwrap();
+        h.run_steps(3);
+    };
+    row(&mut h, json!({"clip": clip.0, "pitch": 36, "length": 3, "step_size": "1/8"}));
+    pointer_at(&mut h, 1, 0.3, Some(true));
+    row(&mut h, json!({"clip": clip.0, "pitch": 36, "step_size": "1/16"}));
+    let before = velocities(&h);
+    pointer_at(&mut h, 1, 0.9, None);
+    pointer_at(&mut h, 1, 0.9, Some(false));
+    assert_eq!(velocities(&h), before, "the drag left the notes of the new width alone");
+}
+
+/// The session opened next can have a clip of the same id and the same row.
+#[test]
+fn a_held_drag_ends_when_another_session_opens() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("Beat.scraft");
+    let mut h = three_step_kick();
+    let clip = soundcraft_ui_egui::midi_editor::target_clip(h.state()).unwrap();
+    h.state_mut().run("session.save_as", json!({"path": path})).unwrap();
+    let saved = velocities(&h);
+    pointer_at(&mut h, 1, 0.3, Some(true));
+    assert_ne!(velocities(&h), saved, "the drag writes");
+    h.state_mut().run("session.open", json!({"path": path, "replace": true})).unwrap();
+    h.state_mut().run("edit.select", json!({"clips": [clip.0]})).unwrap();
+    h.run_steps(2);
+    pointer_at(&mut h, 1, 0.9, None);
+    pointer_at(&mut h, 1, 0.9, Some(false));
+    assert_eq!(velocities(&h), saved, "the drag left the opened session alone");
+}
+
+fn row_length(h: &mut Harness<'_, SoundApp>, pitch: u8) -> Option<i64> {
+    let clip = soundcraft_ui_egui::midi_editor::target_clip(h.state()).unwrap();
+    let grid = h.state_mut().engine.execute("midi.step_grid", &json!({"clip": clip.0})).unwrap();
+    grid["rows"].as_array().unwrap().iter().find(|r| r["pitch"] == pitch).and_then(|r| r["length"].as_i64())
+}
+
+#[test]
+fn a_length_typed_for_a_row_is_set_by_a_click_on_next_steps() {
+    let mut h = harness_with(192_000, true);
+    kick_cell(&mut h, 1);
+    set_length(&mut h, "8");
+    kick_cell(&mut h, 1);
+    type_length(&mut h, "2");
+    let next = h.get_by_role_and_label(Role::Button, "Next steps").rect().center();
+    // The kick row ends before the next page, so the click also takes the cursor to another row.
+    one_frame(&mut h, egui::PointerButton::Primary, &[(next, Some(true)), (next, Some(false))]);
+    h.run_steps(3);
+    assert!(has_snare_cell(&h, 17), "the next page shows");
+    assert_eq!(row_length(&mut h, 36), Some(2));
+}
+
+#[test]
+fn a_bar_keeps_its_velocity_when_the_row_cannot_be_written() {
+    let mut h = lane_harness();
+    let clip = soundcraft_ui_egui::midi_editor::target_clip(h.state()).unwrap();
+    let e = &mut h.state_mut().engine;
+    e.execute("midi.step_row", &json!({"clip": clip.0, "pitch": 36, "length": 16, "step_size": "1/64T"})).unwrap();
+    // A clip pulled out so far that the row's repeats are too many to write: the engine refuses every change to it.
+    e.session_mut().find_clip_mut(clip).unwrap().length = 6_000_000_000;
+    h.run_steps(3);
+    let before = velocities(&h);
+    assert_eq!(bar_value(&h, 1), Some(100.0));
+    pointer_at(&mut h, 1, 0.3, Some(true));
+    assert_eq!(velocities(&h), before, "nothing was written");
+    assert_eq!(bar_value(&h, 1), Some(100.0));
+    pointer_at(&mut h, 1, 0.3, Some(false));
+}
+
+/// 1,200 ticks: five sixteenths, or four eighth triplets, the last of them three quarters inside the clip.
+#[test]
+fn the_length_field_takes_a_last_step_that_is_mostly_in_the_clip() {
+    let mut h = harness_with(30_000, true);
+    kick_cell(&mut h, 1);
+    let clip = soundcraft_ui_egui::midi_editor::target_clip(h.state()).unwrap();
+    h.state_mut().engine.execute("midi.step_row", &json!({"clip": clip.0, "pitch": 36, "length": 2, "step_size": "1/8T"})).unwrap();
+    h.run_steps(3);
+    set_length(&mut h, "4");
+    assert_eq!(row_length(&mut h, 36), Some(4));
+}
+
+/// 100 ticks: no room for a sixteenth, so the grid is that of the kick's row of 1/64 steps.
+#[test]
+fn ordinary_rows_take_no_edit_in_a_clip_too_short_for_a_sixteenth() {
+    let mut h = harness_with(2_500, false);
+    let clip = soundcraft_ui_egui::midi_editor::target_clip(h.state()).unwrap();
+    let e = &mut h.state_mut().engine;
+    e.execute("midi.step_row", &json!({"clip": clip.0, "pitch": 36, "length": 2, "step_size": "1/64"})).unwrap();
+    e.execute("midi.note_add", &json!({"clip": clip.0, "pitch": 38, "start_ticks": 60, "length_ticks": 30, "velocity": 100})).unwrap();
+    h.state_mut().run("window.step_grid", json!({"value": true})).unwrap();
+    h.run_steps(4);
+    let snare = format!("{SNARE}, step 2");
+    assert!(h.get_by_role_and_label(Role::Cell, &snare).accesskit_node().data().is_disabled());
+    let before = velocities(&h);
+    h.get_by_role_and_label(Role::Cell, &snare).click();
+    h.run_steps(3);
+    assert_eq!(velocities(&h), before, "a click");
+    // Reached with the keys, it shows no bar to drag and takes neither Enter nor Plus.
+    kick_cell(&mut h, 2);
+    let before = velocities(&h);
+    assert_eq!(before.len(), 2, "the kick's own row takes the click");
+    press(&mut h, Key::ArrowDown);
+    assert_eq!(focused_label(&h), Some(snare));
+    assert_eq!(h.query_all_by_role(Role::Meter).count(), 0);
+    press(&mut h, Key::Enter);
+    press(&mut h, Key::Plus);
+    assert_eq!(velocities(&h), before, "the keys");
+}
