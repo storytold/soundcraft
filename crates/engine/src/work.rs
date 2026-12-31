@@ -6,14 +6,23 @@
 //! Until that moment the session is untouched, so a cancel, an error or a crash leaves it as it was.
 
 use crate::dirty::same_document;
-use crate::{Engine, EngineError, Result, find_command, io, panic_message};
+use crate::{Clipboard, Engine, EngineError, Result, find_command, io, panic_message};
 use serde_json::Value;
 use soundcraft_dsp::follow::Follow;
 use soundcraft_model::{AutoParam, AutomationLane, Session, Track, TrackId};
 use std::sync::Arc;
 
-/// The commands that can run this way. They only change the document.
-const COMMANDS: [&str; 4] = ["audiosuite.process", "edit.consolidate", "track.commit", "track.split_into_mono"];
+/// The commands that can run this way. They only change the document and the
+/// clipboard.
+const COMMANDS: [&str; 7] = [
+    "audiosuite.process",
+    "edit.consolidate",
+    "edit.copy_audio_as_midi",
+    "edit.separate_at_transients",
+    "edit.strip_silence",
+    "track.commit",
+    "track.split_into_mono",
+];
 
 /// Whether command `id` can run as [`Work`].
 pub fn runs_apart(id: &str) -> bool {
@@ -58,6 +67,8 @@ pub struct Done {
     value: Value,
     messages: Vec<String>,
     undo_name: Option<&'static str>,
+    /// What the command copied.
+    clipboard: Option<Clipboard>,
     // (declared before the files: it holds them open)
     doc: Arc<Session>,
     files: io::RenderedFiles,
@@ -101,7 +112,9 @@ impl Work {
             }
         };
         let (messages, undo_name) = (std::mem::take(&mut e.messages), e.undo_name);
-        Ok(Done { call, value, messages, undo_name, doc: Arc::clone(&e.doc), files })
+        // (the worker's own clipboard was empty before)
+        let clipboard = Some(std::mem::take(&mut e.clipboard)).filter(|c| *c != Clipboard::default());
+        Ok(Done { call, value, messages, undo_name, clipboard, doc: Arc::clone(&e.doc), files })
     }
 }
 
@@ -112,13 +125,16 @@ impl Offered {
 
     /// Puts the result in `e`, whose document is the one it was fitted to.
     pub(crate) fn place(self, e: &mut Engine) -> Value {
-        let Done { value, messages, undo_name, doc, files, .. } = self.done;
+        let Done { value, messages, undo_name, clipboard, doc, files, .. } = self.done;
         if !Arc::ptr_eq(&e.doc, &doc) {
             e.doc = doc;
             e.revision = e.revision.wrapping_add(1);
             e.dirty = true;
         }
         e.undo_name = undo_name;
+        if let Some(clipboard) = clipboard {
+            e.clipboard = clipboard;
+        }
         messages.into_iter().for_each(|m| e.message(m));
         files.keep();
         value
@@ -161,7 +177,10 @@ impl Engine {
         if done.call.serial != self.serial {
             return false;
         }
-        if !Arc::ptr_eq(&done.call.start, &self.doc) {
+        if Arc::ptr_eq(&done.call.start, &done.doc) {
+            // It only read the session.
+            done.doc = Arc::clone(&self.doc);
+        } else if !Arc::ptr_eq(&done.call.start, &self.doc) {
             match carry_over(&done.call.start, &self.doc, &done.doc, &done.call.copied) {
                 Some(doc) => done.doc = Arc::new(doc),
                 None => return false,
