@@ -4,6 +4,7 @@
 
 use super::{Dialog, buttons_enabled};
 use crate::SoundApp;
+use crate::controls::EditorUi as _;
 use serde_json::{Value, json};
 
 /// A sound the preset may have played.
@@ -35,16 +36,16 @@ pub(super) fn ask(app: &mut SoundApp, cmd: &str, path: &Value, result: &Value) {
 /// The question's body: the preset loaded again with the sounds to use, once Use Sound is pressed.
 pub(super) fn form(ui: &mut egui::Ui, load: &(String, Value), sounds: &mut [Sound], enter: bool) -> Option<(String, Value)> {
     ui.set_max_width(420.0);
-    ui.label(crate::localization::text("This preset is from an older version and doesn't say which sound it played."));
+    ui.caption(crate::localization::text("This preset is from an older version and doesn't say which sound it played."));
     if let [sound] = sounds {
-        ui.label(crate::localized_format!("Use “{name}” from this session?", name = sound.name));
+        ui.caption(crate::localized_format!("Use “{name}” from this session?", name = sound.name));
     } else {
-        ui.label(crate::localization::text("Which of these sounds from this session should it use?"));
+        ui.caption(crate::localization::text("Which of these sounds from this session should it use?"));
         for sound in sounds.iter_mut() {
             crate::widgets::checkbox(ui, &mut sound.using, sound.name.as_str());
         }
     }
-    ui.label(crate::localization::text("If the preset was made in another session, this may be a different sound. Cancel leaves it empty."));
+    ui.caption(crate::localization::text("If the preset was made in another session, this may be a different sound. Cancel leaves it empty."));
     let using: Vec<u64> = sounds.iter().filter(|s| s.using).map(|s| s.source).collect();
     buttons_enabled(ui, "Use Sound", enter, !using.is_empty()).then(|| {
         let (cmd, mut params) = load.clone();

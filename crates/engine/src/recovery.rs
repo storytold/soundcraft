@@ -208,9 +208,13 @@ pub fn keep_changes(e: &mut Engine) {
     }
     let failed = e.recovery.error.is_some();
     if failed && !due {
-        // Written with the next try, or when the session ends.
+        // Written with the next try, by the autosaver or here, or when the session ends.
         if e.recovery.newest.is_some() {
-            e.recovery.newest = Some(newest(e));
+            let (session, origin) = newest(e);
+            if let Some((_, saver)) = &e.recovery.saver {
+                saver.write_next(Arc::clone(&session), origin.clone());
+            }
+            e.recovery.newest = Some((session, origin));
         }
         return;
     }
@@ -349,6 +353,7 @@ pub fn opened(e: &Engine, left: &Leftover, missing: &[String], kept: Option<Plan
         PlanKept::Away => "a take is in a Media Folder that isn't connected: connect it, then recover this again",
         PlanKept::NotListed => "a take is in a folder that isn't one of the Media Folders: add it, then recover this again",
         PlanKept::CatalogOff => "a take is in a Media Folder and the Media Catalog is off: turn it on, then recover this again",
+        PlanKept::SessionAway => "a take in the session's folder couldn't be read: connect the drive it is on, then recover this again",
         PlanKept::Unreadable => "the note about a take that was being recorded can't be read: its audio stays where it was recorded",
     });
     json!({"name": e.session().name, "path": e.path, "tracks": e.session().tracks.len(), "missing": missing,
@@ -361,4 +366,48 @@ pub(crate) fn discard(left: &Leftover) -> Result<Value> {
         return Err(EngineError::Io(format!("could not delete all of {}", left.dir.display())));
     }
     Ok(json!({"removed": left.dir.to_string_lossy()}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An edit just after a failed autosave isn't handed over at once. No command follows it, and the
+    /// autosaver's own next try writes it.
+    #[test]
+    fn an_edit_just_after_a_failed_autosave_is_in_its_next_try() {
+        let dir = std::env::temp_dir().join(format!("soundcraft-next-try-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let root = dir.join("Autosave");
+        std::fs::write(&root, b"a file where the folder goes").unwrap();
+        let mut e = Engine::default();
+        e.recovery.folder = Some(root.clone());
+        e.recovery.keeper = Keeper::Commands;
+        e.recovery.saver = Some((root.clone(), Autosaver::start(root.clone(), Duration::from_secs(10), Duration::from_millis(20))));
+        let wait = |e: &Engine, done: &dyn Fn(&Autosaver) -> bool| {
+            let began = Instant::now();
+            while !done(&e.recovery.saver.as_ref().unwrap().1) {
+                assert!(began.elapsed().as_secs() < 30, "never");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        e.execute("track.new", &json!({"name": "First"})).unwrap();
+        keep_changes(&mut e);
+        wait(&e, &|saver| saver.failure().is_some());
+        e.recovery.error = Some("the disk is full".into());
+        // (however slow the computer is, the edit comes too soon for a try of its own)
+        e.recovery.tried = Some(Instant::now() + Duration::from_secs(60));
+        e.execute("track.new", &json!({"name": "Second"})).unwrap();
+        keep_changes(&mut e);
+        std::fs::remove_file(&root).unwrap();
+        wait(&e, &Autosaver::newest_saved);
+        // Only the autosaver goes, as in a crash: the engine would write its last changes.
+        drop(e.recovery.saver.take());
+        let mut again = Engine::default();
+        autosave::recover(&mut again, &autosave::leftovers(&root)[0]).unwrap();
+        assert!(again.session().track_by_name("Second").is_some());
+        drop(e);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
