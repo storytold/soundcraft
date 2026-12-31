@@ -141,6 +141,9 @@ pub struct Tokens {
     pub counter_bg: Color32,
     pub counter_text: Color32,
     pub counter_label: Color32,
+    /// A value and its label straight on a toolbar box (`toolbar_group`): Grid, Nudge, count-off and tempo.
+    pub group_text: Color32,
+    pub group_label: Color32,
     pub accent: Color32,
     pub accent_dark: Color32,
     /// Text and marks on a selected item filled with `accent`: a picked row, chip, tile or list line.
@@ -678,7 +681,9 @@ impl CleanQColours {
 impl Tokens {
     /// The fill and the text of the main timebase ruler: its row is lit, and its text stands out more than the others'.
     pub fn main_ruler(&self) -> (Color32, Color32) {
-        (self.ruler_bg.lerp_to_gamma(self.text, 0.12), self.ruler_text.lerp_to_gamma(self.text, 0.45))
+        let fill = self.ruler_bg.lerp_to_gamma(self.text, 0.12);
+        // Custom colours can have dark numbers beside light text, and the mix of the two reads on neither.
+        (fill, legible(self.ruler_text.lerp_to_gamma(self.text, 0.45), &[fill], 4.5))
     }
 
     /// Text drawn on a coloured fill (the accent, a category colour): of the theme's text colours, the one that
@@ -752,6 +757,8 @@ impl Tokens {
         counter_bg: Color32::from_rgb(4, 4, 4),
         counter_text: Color32::from_rgb(104, 220, 120),
         counter_label: Color32::from_rgb(200, 200, 200),
+        group_text: Color32::from_rgb(104, 220, 120),
+        group_label: Color32::from_rgb(200, 200, 200),
         accent: Color32::from_rgb(64, 132, 196),
         accent_dark: Color32::from_rgb(40, 92, 146),
         on_selection: Color32::from_rgb(16, 16, 16),
@@ -909,6 +916,8 @@ impl Tokens {
         counter_bg: Color32::from_rgb(224, 226, 228),
         counter_text: Color32::from_rgb(14, 100, 36),
         counter_label: Color32::from_rgb(54, 57, 63),
+        group_text: Color32::from_rgb(14, 100, 36),
+        group_label: Color32::from_rgb(54, 57, 63),
         accent: Color32::from_rgb(62, 116, 180),
         accent_dark: Color32::from_rgb(43, 88, 145),
         on_selection: Color32::from_rgb(255, 255, 255),
@@ -1281,18 +1290,42 @@ fn beside(picked: Color32, base: Color32, ours: Color32) -> Color32 {
     Color32::from_rgb(step(picked.r(), base.r(), ours.r()), step(picked.g(), base.g(), ours.g()), step(picked.b(), base.b(), ours.b()))
 }
 
+/// The largest difference in one colour channel between a strip's body and its selected body.
+fn selected_step([plain, selected, _]: [Color32; 3]) -> u32 {
+    (0..3).map(|i| u32::from(plain[i].abs_diff(selected[i]))).max().unwrap_or(0)
+}
+
 /// The body, the selected body and the sections of a strip, `ours`, each [`beside`] a picked panel. Close to white or
-/// black there is no room for their steps: where the selected body would lose its own, all three move back together.
+/// black there is no room for their steps: where the selected body would lose its own, each channel moves back by as
+/// much as it went over.
 fn strips_beside(picked: Color32, base: Color32, ours: [Color32; 3]) -> [Color32; 3] {
-    let step = |[plain, selected, _]: [Color32; 3]| (0..3).map(|i| u32::from(plain[i].abs_diff(selected[i]))).max().unwrap_or(0);
     let strips = ours.map(|c| beside(picked, base, c));
-    if 4 * step(strips) >= 3 * step(ours) {
+    if 4 * selected_step(strips) >= 3 * selected_step(ours) {
         return strips;
     }
     let steps = ours.map(|c| [0, 1, 2].map(|i| i16::from(picked[i]) + i16::from(c[i]) - i16::from(base[i])));
-    let (least, most) = steps.iter().flatten().fold((0, 255), |(lo, hi), v| (lo.min(*v), hi.max(*v)));
-    let back = most - 255 + least;
-    steps.map(|c| rgb(c.map(|v| (v - back).clamp(0, 255) as u8)))
+    let back = [0, 1, 2].map(|i| {
+        let (least, most) = steps.iter().fold((0, 255), |(lo, hi), c| (lo.min(c[i]), hi.max(c[i])));
+        most - 255 + least
+    });
+    steps.map(|c| rgb([0, 1, 2].map(|i| (c[i] - back[i]).clamp(0, 255) as u8)))
+}
+
+/// `strips` moved until `ink` reads on them ([`readable`]). Where that would leave the selected strip looking like the
+/// others, as on a panel with a colour channel at its end, they move only as far as it still stands out.
+fn readable_strips(strips: [Color32; 3], ink: Color32, panel: Color32) -> [Color32; 3] {
+    let top = crate::mix_window::BODY_SHADE;
+    let read = readable(strips, &[ink], panel, top);
+    let stands_out = |moved: &[Color32; 3]| 3 * selected_step(*moved) >= selected_step(strips);
+    if stands_out(&read) {
+        return read;
+    }
+    let away = if is_light_under(ink, panel) { Color32::WHITE } else { Color32::BLACK };
+    (0..=60u8)
+        .map(|i| strips.map(|c| c.lerp_to_gamma(away, f32::from(i) / 100.0)))
+        .take_while(stands_out)
+        .find(|moved| moved.iter().all(|c| reads_as_on(panel, &[ink], *c, top)))
+        .unwrap_or(strips)
 }
 
 /// `surfaces` moved together, away from the first of `inks`, until each ink reads on all of them, their tops lightened
@@ -1465,19 +1498,22 @@ fn resolve_palette(theme: &ThemeDef, mode: Mode) -> (Tokens, Vec<craft_theme::Co
     if t.panel_bg != table.panel_bg {
         let base = steps_for(t.text, t.panel_bg);
         let strips = strips_beside(t.panel_bg, base.panel_bg, [base.strip_bg, base.strip_selected, base.strip_section]);
-        [t.strip_bg, t.strip_selected, t.strip_section] = readable(strips, &[t.text_dim], t.panel_bg, crate::mix_window::BODY_SHADE);
+        [t.strip_bg, t.strip_selected, t.strip_section] = readable_strips(strips, t.text_dim, t.panel_bg);
         surfaces_follow_panel(&mut t);
     }
     if t.toolbar_bg != table.toolbar_bg {
         let base = steps_for(t.text, t.toolbar_bg);
         let step = |ours| beside(t.toolbar_bg, base.toolbar_bg, ours);
         [t.toolbar_group, t.group_border, t.tool_bracket_off] = [base.toolbar_group, base.group_border, base.tool_bracket_off].map(step);
+        [t.group_text, t.group_label] = [base.group_text, base.group_label].map(|ink| legible(ink, &[t.toolbar_group], 4.5));
     }
     t.menu_bar = beside(t.toolbar_bg, table.toolbar_bg, table.menu_bar);
     // The captions have no token the look sets either: they take the text's colour where a picked surface hides them.
     if [t.panel_bg, t.panel_bg2] != [table.panel_bg, table.panel_bg2] {
         t.header_text = caption(t.header_text, t.text, &[t.panel_bg2]);
-        t.section_label = caption(t.section_label, t.text, &[t.panel_bg2, t.strip_section]);
+        let on = [t.panel_bg2, t.strip_section];
+        // On a mid-tone panel the strips move away from the dim text, so that one can read where normal text doesn't.
+        t.section_label = caption(caption(t.section_label, t.text, &on), t.text_dim, &on);
     }
     let failing = crate::look::failing_pairs(&resolved);
     (t, failing)
@@ -1976,6 +2012,44 @@ mod tests {
         }
     }
 
+    /// Only the Panel colour is picked: a channel at its end, or text that doesn't read there, must not cost the
+    /// selected strip its step or the strips' captions their contrast.
+    #[test]
+    fn a_selected_strip_stands_out_on_any_picked_panel() {
+        let panels = [[0, 255, 255], [255, 0, 0], [255, 255, 0], [0, 0, 255], [255; 3], [0; 3]];
+        for (mode, own) in [(Mode::Dark, Tokens::DARK), (Mode::Light, Tokens::LIGHT)] {
+            for panel in panels.map(rgb) {
+                let t = picked(mode, &[(ColorToken::SurfacePanel, panel)]).0;
+                let apart = |a: Color32, b: Color32| (0..3).map(|i| a[i].abs_diff(b[i])).max().unwrap_or(0);
+                let (step, own) = (apart(t.strip_bg, t.strip_selected), apart(own.strip_bg, own.strip_selected));
+                assert!(3 * step >= own, "{mode:?}, {panel:?}: the selected strip is {step} away, not {own}");
+                let (on_panel, on_strip) = (contrast_ratio(t.section_label, panel), contrast_ratio(t.section_label, t.strip_section));
+                assert!(on_strip >= on_panel.min(4.5) - 0.1, "{mode:?}, {panel:?}: captions fall from {on_panel:.2} to {on_strip:.2}");
+            }
+        }
+    }
+
+    /// Panels and Toolbars are picked on their own, so what is written on a toolbar box can't share the counters' ink.
+    #[test]
+    fn toolbar_values_read_when_only_panels_or_only_toolbars_are_picked() {
+        for (mode, far) in [(Mode::Dark, 255), (Mode::Light, 0)] {
+            let (far, ink) = (Color32::from_gray(far), Color32::from_gray(255 - far));
+            let panel = [(ColorToken::SurfacePanel, far), (ColorToken::TextNormal, ink), (ColorToken::TextMuted, ink)];
+            for picks in [&panel[..], &[(ColorToken::SurfaceChrome, far)]] {
+                let t = picked(mode, picks).0;
+                for (what, ink, on) in [
+                    ("value", t.group_text, t.toolbar_group),
+                    ("label", t.group_label, t.toolbar_group),
+                    ("counter", t.counter_text, t.counter_bg),
+                    ("counter's label", t.counter_label, t.counter_bg),
+                ] {
+                    let ratio = contrast_ratio(ink, on);
+                    assert!(ratio >= 4.5, "{mode:?}, {what}: {ink:?} on {on:?} is {ratio:.2}");
+                }
+            }
+        }
+    }
+
     /// The palette the app draws with when `picks` are set in `mode`, and the theme it comes from.
     fn picked(mode: Mode, picks: &[(ColorToken, Color32)]) -> (Tokens, ThemeDef) {
         let mut look = crate::look::CustomLook::default();
@@ -2002,6 +2076,7 @@ mod tests {
             ("empty slot's letter", t.text_dim, t.slot_empty),
             ("ruler number", t.ruler_text, t.ruler_bg),
             ("ruler name", t.ruler_text, t.ruler_label_bg),
+            ("main ruler", t.main_ruler().1, t.main_ruler().0),
             ("tempo", t.marker_text, t.tempo_ruler),
             ("meter", t.marker_text, t.meter_ruler),
             ("marker in a track", t.marker_text, t.marker_ruler),
@@ -2081,6 +2156,10 @@ mod tests {
                     assert!(ratio >= goal, "{mode:?}, {what}: {ink:?} on {on:?} is {ratio:.2}");
                 }
             }
+            let picks =
+                [(ColorToken::SurfacePanel, rgb([117; 3])), (ColorToken::TextNormal, Color32::WHITE), (ColorToken::TextMuted, Color32::WHITE)];
+            let (fill, ink) = picked(mode, &picks).0.main_ruler();
+            assert!(contrast_ratio(ink, fill) >= 4.5, "{mode:?}, main ruler: {ink:?} on {fill:?}");
         }
     }
 
@@ -2127,6 +2206,24 @@ mod tests {
                     let ratio = contrast_ratio(ink, on);
                     assert!(ratio >= 4.5, "{mode:?}, {what}: {ink:?} on {on:?} is {ratio:.2}");
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn a_strip_caption_reads_where_only_the_dim_text_does() {
+        let gray = rgb([117; 3]);
+        for mode in [Mode::Dark, Mode::Light] {
+            for (text, dim) in [(Color32::BLACK, Color32::WHITE), (Color32::WHITE, Color32::BLACK)] {
+                let picks = [
+                    (ColorToken::SurfacePanel, gray),
+                    (ColorToken::SurfaceRaised, gray),
+                    (ColorToken::TextNormal, text),
+                    (ColorToken::TextMuted, dim),
+                ];
+                let t = picked(mode, &picks).0;
+                let ratio = contrast_ratio(t.section_label, t.strip_section);
+                assert!(ratio >= 4.5, "{mode:?}: {:?} on {:?} is {ratio:.2}", t.section_label, t.strip_section);
             }
         }
     }
@@ -2772,7 +2869,7 @@ mod tests {
             for lit in [t.solo, t.mute, t.input, t.accent] {
                 pairs.push(("a lit key", t.text_on(lit), lit));
             }
-            pairs.extend([("a value on a counter", t.counter_text, t.counter_bg), ("a value on a grey panel", t.counter_text, t.toolbar_group)]);
+            pairs.extend([("a value on a counter", t.counter_text, t.counter_bg), ("a value on a grey panel", t.group_text, t.toolbar_group)]);
             let keys = t.panel_keys;
             pairs.extend([keys.off, keys.on, keys.solo, keys.mute, keys.freeze].map(|[fill, ink]| ("a small key in a counter panel", ink, fill)));
             for (what, ink, fill) in pairs {

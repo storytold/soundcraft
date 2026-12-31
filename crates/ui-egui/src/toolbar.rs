@@ -85,7 +85,7 @@ fn paint_fitted(p: &Painter, at: egui::Pos2, text: &str, sizes: [f32; 4], room: 
 /// Paints the word `text`, translated, beside a value: from `at`, its left edge and vertical centre, and at most `room`
 /// wide. Returns where it is.
 fn paint_label(p: &Painter, at: egui::Pos2, text: &str, size: f32, room: f32) -> Rect {
-    let ink = Tokens::current().counter_label;
+    let ink = Tokens::current().group_label;
     let galley = keys::word(p, crate::localization::text(text), regular, size, room, ink);
     let place = Align2::LEFT_CENTER.anchor_size(at, galley.size());
     p.galley(place.min, galley, ink);
@@ -536,13 +536,13 @@ fn increment(ui: &Ui, id: &str, r: Rect, note: Option<GridValue>, text: &str, na
     let t = Tokens::current();
     let mut left = r.min.x;
     if let Some(value @ GridValue::Note { .. }) = note {
-        draw_compact_note_icon(ui.painter(), r, value, t.counter_text);
+        draw_compact_note_icon(ui.painter(), r, value, t.group_text);
         left += 17.0;
     }
     let right = r.max.x - 14.0;
-    paint_fitted(ui.painter(), pos2(right, r.center().y), text, VALUE, right - left - 2.0, t.counter_text);
+    paint_fitted(ui.painter(), pos2(right, r.center().y), text, VALUE, right - left - 2.0, t.group_text);
     let arrow = Rect::from_center_size(pos2(r.max.x - 6.0, r.center().y), vec2(10.0, 10.0));
-    icons::draw(ui.painter(), arrow, "triangle_down", t.counter_label);
+    icons::draw(ui.painter(), arrow, "triangle_down", t.group_label);
     let resp = ui.interact(r, ui.scope_id().with(id), Sense::click());
     show_focus(ui.painter(), r, &resp);
     expose_menu_button(&resp, crate::localization::text(name));
@@ -1038,7 +1038,7 @@ fn countoff_bars(app: &mut SoundApp, ui: &Ui, r: Rect, right: f32, bars: u32) {
     let label =
         |bars: u32| if bars == 1 { crate::localization::text("1 bar").to_owned() } else { crate::localized_format!("{bars} bars", bars = bars) };
     let text = label(bars);
-    paint_fitted(ui.painter(), pos2(right, r.min.y + 11.0), &text, SMALL_VALUE, right - r.min.x, t.counter_text);
+    paint_fitted(ui.painter(), pos2(right, r.min.y + 11.0), &text, SMALL_VALUE, right - r.min.x, t.group_text);
     let resp = ui.interact(r, ui.scope_id().with("countoff_bars"), Sense::click());
     show_focus(ui.painter(), r, &resp);
     expose_menu_button(&resp, crate::localization::text("Count Off Length"));
@@ -1062,7 +1062,7 @@ fn tempo_value(app: &mut SoundApp, ui: &mut Ui, [left, right]: [f32; 2], y: f32,
     let t = Tokens::current();
     // Measured with every digit a 4, Inter's widest: the box must not change width as the digits do.
     let widest = format!("{bpm:.4}").replace(|c: char| c.is_ascii_digit(), "4");
-    let w = ui.painter().layout_no_wrap(widest, regular(TEMPO_SIZE), t.counter_text).size().x;
+    let w = ui.painter().layout_no_wrap(widest, regular(TEMPO_SIZE), t.group_text).size().x;
     // Up to the group's edge: craft-ui's bar takes a press just beside a field, which egui alone would give to the field,
     // and a selection often starts right of the last digit.
     let rect = Rect::from_min_max(pos2(right - w - 5.0, y - 9.5), pos2(right + 8.0, y + 9.5));
@@ -1070,7 +1070,7 @@ fn tempo_value(app: &mut SoundApp, ui: &mut Ui, [left, right]: [f32; 2], y: f32,
     let note = Rect::from_center_size(pos2(right - w - 12.0, y), vec2(12.0, 12.0));
     // A longer word takes the note's place.
     if label.max.x <= note.min.x {
-        icons::draw(ui.painter(), note, "note", t.counter_text);
+        icons::draw(ui.painter(), note, "note", t.group_text);
     }
     // The value fills the box and ends at `right`, under the numbers above it, however narrow its digits are.
     let layout = egui::Layout::centered_and_justified(egui::Direction::LeftToRight).with_main_align(egui::Align::Max);
@@ -1078,7 +1078,7 @@ fn tempo_value(app: &mut SoundApp, ui: &mut Ui, [left, right]: [f32; 2], y: f32,
     c.spacing_mut().button_padding.x = 8.0;
     c.style_mut().override_font_id = Some(regular(TEMPO_SIZE));
     let v = c.visuals_mut();
-    v.override_text_color = Some(t.counter_text);
+    v.override_text_color = Some(t.group_text);
     for w in [&mut v.widgets.inactive, &mut v.widgets.hovered, &mut v.widgets.active] {
         w.weak_bg_fill = Color32::TRANSPARENT;
         w.bg_stroke = Stroke::NONE;
