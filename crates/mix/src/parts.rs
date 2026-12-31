@@ -14,7 +14,7 @@ use super::freeze;
 use super::instances::{INSTRUMENT_SLOT, PreparedInstance, create_instance_for, is_third_party, made_outside};
 use super::lfe::LfeFeeds;
 use super::midi::sample_source;
-use super::routing::{processing_order, structure_fingerprint};
+use super::routing::{FolderSolo, processing_order, structure_fingerprint};
 use super::send_automation::SignalAge;
 use super::strip::{AheadLine, BusBuf, DelayLine, PluginSlot, SendLines, SlotRoom, Strip, strip_channels};
 use super::{MAX_CHANNELS, MixEngine, Overlaps, SampleSource, StripMeter, main_channels, send_room};
@@ -88,6 +88,7 @@ struct Larger {
     main_outputs: Vec<usize>,
     aux_fed_outputs: Vec<usize>,
     overlaps: Overlaps,
+    folder_solo: FolderSolo,
     /// The listen bus's lookup tables.
     listen_by_id: Vec<(TrackId, usize)>,
     listen_folders: Vec<(BusId, usize)>,
@@ -109,7 +110,7 @@ pub fn swap_larger_map<K: Eq + std::hash::Hash, V>(map: &mut HashMap<K, V>, larg
     }
 }
 
-fn swap_larger_vec<T>(v: &mut Vec<T>, larger: &mut Vec<T>) {
+pub(crate) fn swap_larger_vec<T>(v: &mut Vec<T>, larger: &mut Vec<T>) {
     if larger.is_empty() && larger.capacity() > v.capacity() {
         larger.append(v);
         std::mem::swap(v, larger);
@@ -352,6 +353,7 @@ impl MixEngine {
             swap_larger_vec(&mut self.aux_fed_outputs, &mut l.aux_fed_outputs);
             swap_larger_vec(&mut self.overlaps.spans, &mut l.overlaps.spans);
             swap_larger_vec(&mut self.overlaps.member, &mut l.overlaps.member);
+            self.folder_solo.swap_larger(&mut l.folder_solo);
             swap_larger_vec(&mut self.listen.by_id, &mut l.listen_by_id);
             swap_larger_vec(&mut self.listen.folders, &mut l.listen_folders);
             swap_larger_vec(&mut self.listen.heard, &mut l.listen_heard);
@@ -677,6 +679,7 @@ impl Larger {
             main_outputs: Vec::with_capacity(outputs),
             aux_fed_outputs: Vec::with_capacity(outputs),
             overlaps: Overlaps { spans: Vec::with_capacity(outputs), member: Vec::with_capacity(outputs) },
+            folder_solo: FolderSolo::with_room(tracks),
             listen_by_id: Vec::with_capacity(tracks),
             listen_folders: Vec::with_capacity(tracks),
             listen_heard: Vec::with_capacity(tracks),
