@@ -165,6 +165,7 @@ mod sub_counter;
 mod surround_panner;
 mod system_usage;
 mod toolbar_access;
+mod toolbar_counters;
 mod toolbar_fit;
 mod toolbar_scroll;
 mod toolbar_tap_tempo;
