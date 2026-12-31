@@ -15,13 +15,21 @@ pub(crate) struct HostContext {
     /// The latency the plugin last gave. The audio thread takes it from here instead of asking.
     pub latency: AtomicU32,
     pub restart_requested: AtomicBool,
+    /// The plugin said the parameter Program Change drives, or its step count, may have changed
+    /// (`kMidiCCAssignmentChanged`, or `kParamTitlesChanged`, which covers step counts).
+    pub program_params_changed: AtomicBool,
     /// `performEdit` values (normalized), bounded by `EDIT_CAP`.
     pub edits: Mutex<Vec<(u32, f64)>>,
 }
 
 impl Default for HostContext {
     fn default() -> Self {
-        HostContext { latency: AtomicU32::new(0), restart_requested: AtomicBool::new(false), edits: Mutex::new(Vec::with_capacity(EDIT_CAP)) }
+        HostContext {
+            latency: AtomicU32::new(0),
+            restart_requested: AtomicBool::new(false),
+            program_params_changed: AtomicBool::new(false),
+            edits: Mutex::new(Vec::with_capacity(EDIT_CAP)),
+        }
     }
 }
 
@@ -35,8 +43,52 @@ impl HostContext {
     }
 }
 
+#[cfg(not(target_os = "linux"))]
 impl Class for HostContext {
     type Interfaces = (sv::IHostApplication, sv::IComponentHandler);
+}
+
+/// On Linux the host context is also the plugin's `IWaylandHost` (VST3 3.8): Wayland editors draw
+/// on the connection it hands out, the one SoundCraft's editor windows are on.
+#[cfg(target_os = "linux")]
+impl Class for HostContext {
+    type Interfaces = (sv::IHostApplication, sv::IComponentHandler, sb::IWaylandHost);
+}
+
+#[cfg(target_os = "linux")]
+impl sb::IWaylandHostTrait for HostContext {
+    unsafe fn openWaylandConnection(&self) -> *mut vst3::wl_display {
+        super::window::wayland_display().cast::<vst3::wl_display>()
+    }
+
+    /// The connection is shared and stays open for the process.
+    unsafe fn closeWaylandConnection(&self, _display: *mut vst3::wl_display) -> sb::tresult {
+        sb::kResultOk
+    }
+}
+
+/// The `IWaylandHost` that `IHostApplication::createInstance` hands out, the way the SDK says
+/// plugins get it. Like the host context's, it hands out the one shared connection, so every
+/// instance of it is the same host.
+#[cfg(target_os = "linux")]
+#[derive(Default)]
+struct WaylandHost;
+
+#[cfg(target_os = "linux")]
+impl Class for WaylandHost {
+    type Interfaces = (sb::IWaylandHost,);
+}
+
+#[cfg(target_os = "linux")]
+impl sb::IWaylandHostTrait for WaylandHost {
+    unsafe fn openWaylandConnection(&self) -> *mut vst3::wl_display {
+        super::window::wayland_display().cast::<vst3::wl_display>()
+    }
+
+    /// The connection is shared and stays open for the process.
+    unsafe fn closeWaylandConnection(&self, _display: *mut vst3::wl_display) -> sb::tresult {
+        sb::kResultOk
+    }
 }
 
 impl IHostApplicationTrait for HostContext {
@@ -52,7 +104,8 @@ impl IHostApplicationTrait for HostContext {
     }
 
     /// Creates the objects plugins may ask the host for: `IMessage` (what a controller and its
-    /// processor send each other through `IConnectionPoint::notify`) and `IAttributeList`.
+    /// processor send each other through `IConnectionPoint::notify`), `IAttributeList` and, on
+    /// Linux, `IWaylandHost` (VST3 3.8).
     /// Plugins that talk between their halves this way fail without them (Line 6 Helix
     /// reported "Failed to get content database recovery info (Out of memory condition)").
     unsafe fn createInstance(&self, cid: *mut sb::TUID, iid: *mut sb::TUID, obj: *mut *mut c_void) -> sb::tresult {
@@ -68,7 +121,7 @@ impl IHostApplicationTrait for HostContext {
         } else if wants(sv::IAttributeList::IID) {
             ComWrapper::new(HostAttributes::default()).to_com_ptr::<sv::IAttributeList>().map(|p| p.into_raw().cast::<c_void>())
         } else {
-            None
+            wayland_host(wants)
         };
         match made {
             Some(p) => {
@@ -78,6 +131,21 @@ impl IHostApplicationTrait for HostContext {
             None => sb::kResultFalse,
         }
     }
+}
+
+/// A new `IWaylandHost` for `createInstance`, when that is what `wants` asks for.
+#[cfg(target_os = "linux")]
+fn wayland_host(wants: impl Fn([u8; 16]) -> bool) -> Option<*mut c_void> {
+    if !wants(sb::IWaylandHost::IID) {
+        return None;
+    }
+    ComWrapper::new(WaylandHost).to_com_ptr::<sb::IWaylandHost>().map(|p| p.into_raw().cast::<c_void>())
+}
+
+/// No `IWaylandHost` off Linux.
+#[cfg(not(target_os = "linux"))]
+fn wayland_host(_wants: impl Fn([u8; 16]) -> bool) -> Option<*mut c_void> {
+    None
 }
 
 impl IComponentHandlerTrait for HostContext {
@@ -101,7 +169,11 @@ impl IComponentHandlerTrait for HostContext {
     }
     /// `kLatencyChanged` needs nothing here: every `idle` asks for the latency, since some plugins
     /// announce a new one late or never.
-    unsafe fn restartComponent(&self, _flags: sb::int32) -> sb::tresult {
+    unsafe fn restartComponent(&self, flags: sb::int32) -> sb::tresult {
+        let programs = sv::RestartFlags_::kMidiCCAssignmentChanged as u32 | sv::RestartFlags_::kParamTitlesChanged as u32;
+        if flags as u32 & programs != 0 {
+            self.program_params_changed.store(true, Ordering::Relaxed);
+        }
         self.restart_requested.store(true, Ordering::Relaxed);
         sb::kResultOk
     }
@@ -515,8 +587,8 @@ impl Class for ConnProxy {
 }
 
 impl ConnProxy {
-    /// Delivers every queued message to the connected peer. Called on the main thread under
-    /// the link lock that keeps the plugin's objects alive, apart from the one connect-time
+    /// Delivers every queued message to the connected peer. Called on the main thread,
+    /// counted in the link's `calls`, which keeps the plugin's objects alive, apart from the one connect-time
     /// round before a new instance is visible anywhere else.
     pub(super) fn deliver(&self) {
         // Refusals are raised in the sender's `notify` (often the audio thread) but logged here,
@@ -545,7 +617,7 @@ impl ConnProxy {
             let as_sent = contents.and_then(|c| HostMessage::with(c).into_com());
             let m = as_sent.as_ref().unwrap_or(&message);
             // SAFETY: the peer's connection point lives while the instance does; the caller
-            // holds the link lock that guards that lifetime.
+            // counts this delivery with the link, which guards that lifetime.
             let r = unsafe { t.notify(m.as_ptr()) };
             // The sender cannot see this result — it already got its `kResultOk` for accepted-
             // for-dispatch back in `notify` — so a peer's refusal is at least diagnosable here.
@@ -627,6 +699,26 @@ mod tests {
         let r = unsafe { app.createInstance(&mut cid, &mut iid, &mut obj) };
         // SAFETY: on success `obj` is an owned (add-ref'ed) `IMessage` pointer.
         (r == sb::kResultOk).then(|| unsafe { ComPtr::from_raw(obj.cast::<sv::IMessage>()) }).flatten()
+    }
+
+    /// The SDK's route to `IWaylandHost` (`gui/iwaylandframe.h`): `createInstance`, not only
+    /// `queryInterface` on the host context.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn plugins_can_create_the_wayland_host_through_the_host_application() {
+        let host = ComWrapper::new(HostContext::default());
+        let app = host.to_com_ptr::<sv::IHostApplication>().expect("IHostApplication");
+        for asked in [sb::IWaylandHost::IID, FUnknown::IID] {
+            let mut cid = sb::IWaylandHost::IID.map(|b| b as std::ffi::c_char);
+            let mut iid = asked.map(|b| b as std::ffi::c_char);
+            let mut obj: *mut c_void = std::ptr::null_mut();
+            // SAFETY: valid TUIDs and out-pointer, as a plugin passes them.
+            let r = unsafe { app.createInstance(&mut cid, &mut iid, &mut obj) };
+            assert_eq!(r, sb::kResultOk);
+            // SAFETY: on success `obj` is an owned (add-ref'ed) `IWaylandHost` pointer.
+            let made = unsafe { ComPtr::from_raw(obj.cast::<sb::IWaylandHost>()) };
+            assert!(made.is_some(), "an IWaylandHost comes back");
+        }
     }
 
     #[test]

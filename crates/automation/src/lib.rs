@@ -23,8 +23,8 @@ pub mod mcp;
 pub mod profile;
 
 use serde_json::{Value, json};
-use soundcraft_engine::Engine;
 use soundcraft_engine::file_access::{self, AutomationRoots};
+use soundcraft_engine::{Engine, EngineError};
 use std::fmt;
 use std::io::{self, BufRead, BufReader, Write};
 use std::net::{TcpStream, ToSocketAddrs};
@@ -39,9 +39,16 @@ pub trait Backend {
     fn describe(&self) -> String;
 }
 
+/// Runs the commands that need the machine's audio and MIDI devices for a [`Headless`] engine.
+pub trait DeviceCommands {
+    /// `None` for a command that needs no devices.
+    fn execute(&mut self, e: &mut Engine, id: &str, p: &Value) -> Option<Result<Value, EngineError>>;
+}
+
 /// An in-process engine (no UI).
 pub struct Headless {
     pub engine: Engine,
+    devices: Option<Box<dyn DeviceCommands>>,
     roots: Option<Arc<AutomationRoots>>,
     /// Plain `soundcraft-cli mcp` went headless: a method that needs the window says there is none
     /// here rather than how to start one by hand.
@@ -50,16 +57,23 @@ pub struct Headless {
 
 /// What a `ui.*` method answers headless.
 const NEEDS_APP: &str = "needs the open SoundCraft window: open SoundCraft, let agents in (without the suite's AI-MCP \
-flag, Let AI agents use this window and Allow Agent Control on Preferences › AI Agents; with it, the ArtCraft Launcher's \
+flag, Let AI agents use this window and Allow Agent Control on Settings › AI Agents; with it, the ArtCraft Launcher's \
 Settings › AI agents switch), then run plain `soundcraft-cli mcp`";
 /// The same for plain `mcp`'s headless session, which looked for the window and found none.
 const NO_WINDOW: &str = "needs the open SoundCraft window, and this session has none: open SoundCraft and let agents \
-in (without the suite's AI-MCP flag, Let AI agents use this window and Allow Agent Control on Preferences › AI Agents; \
+in (without the suite's AI-MCP flag, Let AI agents use this window and Allow Agent Control on Settings › AI Agents; \
 with it, the ArtCraft Launcher's Settings › AI agents switch), then restart the MCP session, or start `soundcraft-cli mcp --when-closed launch`";
 
 impl Headless {
     pub fn new(engine: Engine) -> Self {
-        Headless { engine, roots: None, no_window: false }
+        Headless { engine, devices: None, roots: None, no_window: false }
+    }
+
+    /// Give the session the machine's audio and MIDI devices. Without them the commands that play
+    /// or record say they need the window.
+    pub fn with_devices(mut self, devices: Box<dyn DeviceCommands>) -> Self {
+        self.devices = Some(devices);
+        self
     }
 
     /// Plain `mcp`'s headless session: the window's methods say this session has none.
@@ -79,6 +93,10 @@ impl Headless {
         match method {
             "engine.execute" | "command" => {
                 let id = params.get("command").or_else(|| params.get("id")).and_then(Value::as_str).ok_or("`command` required")?;
+                let none = json!({});
+                if let Some(done) = self.devices.as_mut().and_then(|d| d.execute(&mut self.engine, id, params.get("params").unwrap_or(&none))) {
+                    return done.map_err(|e| e.to_string());
+                }
                 if soundcraft_engine::cmd::needs_window(id) {
                     return Err(format!("`{id}` {}", if self.no_window { NO_WINDOW } else { NEEDS_APP }));
                 }
@@ -473,7 +491,17 @@ fn handshake_step(conn: &mut Connection, method: &str, params: Value) -> Result<
 
 /// Methods that only read state, so repeating them after a lost reply is harmless.
 fn is_read_only(method: &str) -> bool {
-    matches!(method, "session.inspect" | "document.inspect" | "engine.commands" | "engine.parity" | "ui.inspect" | "ui.menu.list" | "agent.folders")
+    matches!(
+        method,
+        "session.inspect"
+            | "document.inspect"
+            | "engine.commands"
+            | "engine.parity"
+            | "ui.inspect"
+            | "ui.menu.list"
+            | "ui.system_usage"
+            | "agent.folders"
+    )
 }
 
 impl Backend for Remote {
@@ -575,6 +603,60 @@ mod tests {
         // A typo is not a window command: it stays an unknown command.
         let e = h.call("engine.execute", json!({"command": "window.plguin"})).unwrap_err();
         assert!(e.contains("unknown command"), "{e}");
+    }
+
+    /// The devices answer before a command is said to need the window; what they leave goes on as before.
+    #[test]
+    fn a_session_with_devices_runs_their_commands() {
+        struct Recorder;
+        impl DeviceCommands for Recorder {
+            fn execute(&mut self, _: &mut Engine, id: &str, p: &Value) -> Option<Result<Value, EngineError>> {
+                (id == "transport.record").then(|| Ok(p.clone()))
+            }
+        }
+        let mut h = Headless::new(Engine::default()).with_devices(Box::new(Recorder));
+        let mut run = |id: &str| h.call("engine.execute", json!({"command": id, "params": {"seconds": 2}}));
+        assert_eq!(run("transport.record"), Ok(json!({"seconds": 2})));
+        assert!(run("transport.toggle").unwrap_err().contains("needs the open SoundCraft window"));
+        assert!(run("engine.commands").is_ok());
+    }
+
+    /// Headless (plain `mcp` with no window), the conversion quality is the engine's own
+    /// `setup.src_quality`, and an import after it converts at that quality.
+    #[test]
+    fn headless_sets_the_conversion_quality_an_import_uses() {
+        use soundcraft_engine::SrcQuality;
+        let dir = std::env::temp_dir().join(format!("sc-headless-src-quality-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let tone: Vec<f32> = (0..8_820).map(|i| ((i as f32 * 2.9).sin() + (i as f32 * 0.37).sin()) * 0.2).collect();
+        let buf = craft_audio::AudioBuffer { sample_rate: 44_100, channels: vec![tone] };
+        let opts = craft_audio::EncodeOptions::default().with_bit_depth(craft_audio::BitDepth::Float32).with_dither(false);
+        let wav = dir.join("bright.wav");
+        std::fs::write(&wav, craft_audio::encode(&buf, &opts).unwrap()).unwrap();
+        let wav = wav.to_string_lossy().into_owned();
+
+        let mut h = Headless::new(Engine::default()).without_window();
+        assert!(h.call("ui.src_quality", json!({"quality": "best"})).unwrap_err().contains("needs the open SoundCraft window"));
+        let r = h.call("engine.execute", json!({"command": "setup.src_quality", "params": {"quality": "best"}})).unwrap();
+        assert_eq!(r["quality"], "best");
+        h.call("engine.execute", json!({"command": "file.import_audio", "params": {"path": wav}})).unwrap();
+        let imported = |e: &Engine| {
+            let src = e.session().sources[0].id;
+            e.session().pool.get(src).unwrap().buffer.channels.clone()
+        };
+        // What an engine set to each quality directly imports (checked against the converter in
+        // the engine's own tests).
+        let at = |q| {
+            let mut e = Engine::default();
+            e.set_src_quality(q);
+            e.execute("file.import_audio", &json!({"path": wav})).unwrap();
+            imported(&e)
+        };
+        let got = imported(&h.engine);
+        assert!(got == at(SrcQuality::Best), "converted at Best");
+        assert!(got != at(SrcQuality::Better), "not at the default");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

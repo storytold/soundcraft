@@ -78,6 +78,15 @@ pub fn window_id(at: Slot) -> egui::Id {
     egui::Id::unique(("plugin", at.0.0, at.1))
 }
 
+/// "Insert A": what a window's title calls its slot.
+pub(crate) fn slot_name(slot: usize) -> String {
+    if slot == soundcraft_mix::INSTRUMENT_SLOT {
+        crate::localization::text("Instrument").to_string()
+    } else {
+        crate::localized_format!("Insert {letter}", letter = char::from(b'A'.saturating_add(slot as u8)))
+    }
+}
+
 impl SoundApp {
     /// The role of `at`'s plugin window, if it is open.
     pub fn plugin_window_role(&self, at: Slot) -> Option<Role> {
@@ -229,6 +238,48 @@ impl SoundApp {
         self.ui.say(status);
     }
 
+    /// What became of the own editor of the plugin in `at`, for a command's reply: a word, and the
+    /// reason when it isn't open for a cause the user didn't choose. In English, as command
+    /// replies are.
+    pub(crate) fn editor_report(&self, at: Slot) -> (&'static str, Option<String>) {
+        let Some(p) = &self.player else { return ("unavailable", Some("there is no audio engine to run the plugin".into())) };
+        let hosted = slot_plugin(self, at).is_some_and(|plugin| soundcraft_mix::is_third_party(&plugin));
+        if self.pending_editors.contains(&at) {
+            // Until then the player may still hold the replaced plugin's editor.
+            return if hosted {
+                ("pending", Some("the audio engine is still taking the last change; ask again in a moment".into()))
+            } else {
+                ("none", Some("the plugin has no editor of its own".into()))
+            };
+        }
+        if p.editor_open(at.0, at.1) {
+            return ("open", None);
+        }
+        let (error, refused) = (p.editor_error(at.0, at.1), p.state_refused(at.0, at.1));
+        // A plugin that turned out to have no view when the user asked for it still holds its settings back.
+        if !p.has_editor(at.0, at.1) && !(refused && error.is_some()) {
+            // The player keeps no record of most built-in plugins, which always load.
+            return if hosted && p.state_generation(at.0, at.1).is_none() {
+                ("unavailable", Some("the plugin is not loaded".into()))
+            } else {
+                ("none", Some("the plugin has no editor of its own".into()))
+            };
+        }
+        // Before a failure: the editor stays shut until the user asks for it, whatever became of the last try.
+        if refused {
+            let mut reason = "the plugin refused its saved settings, and opening its editor could replace them".to_string();
+            if let Some(error) = error {
+                reason.push_str("; it didn't open when asked to: ");
+                reason.push_str(&error);
+            }
+            return ("held", Some(reason));
+        }
+        if let Some(reason) = error {
+            return ("failed", Some(reason));
+        }
+        ("closed", None)
+    }
+
     /// Closes `at`'s plugin window, if open, and sends focus back to the slot it was opened from.
     pub fn close_plugin_window(&mut self, at: Slot) -> bool {
         let open = self.ui.plugin_windows.contains(&at);
@@ -292,12 +343,7 @@ impl SoundApp {
     /// "Vox · Insert A": the track and slot a window shows, as its title starts.
     pub(crate) fn slot_place(&self, at: Slot) -> String {
         let track = self.engine.session().track(at.0).map(|t| t.name.clone()).unwrap_or_default();
-        let slot = if at.1 == soundcraft_mix::INSTRUMENT_SLOT {
-            crate::localization::text("Instrument").to_string()
-        } else {
-            crate::localized_format!("Insert {letter}", letter = char::from(b'A'.saturating_add(at.1 as u8)))
-        };
-        format!("{track} · {slot}")
+        format!("{track} · {}", slot_name(at.1))
     }
 
     /// `at` no longer has a window: forget where it was opened from, and close the plugin's own
@@ -374,13 +420,16 @@ pub(crate) fn slot_value(slot: usize) -> Value {
     if slot == soundcraft_mix::INSTRUMENT_SLOT { json!("instrument") } else { json!(slot) }
 }
 
-/// The params doc of `window.plugin`, `window.plugin_close` and `window.plugin_keep`.
+/// The params doc of the `window.plugin` commands and `ui.plugin_thumbnail`.
 pub(crate) fn params_doc(id: &str) -> Option<&'static str> {
     Some(match id {
         "window.plugin" => concat!(
             "{track: id|name, slot: 0..|\"a\"..|\"instrument\", keep?: bool} — show the slot's plugin window: in the reusable ",
             "window (replacing what it showed, given as `replaced`), or with keep:true in a kept one; an open window comes to ",
-            "the front. Needs the open window. Reply: {track, slot, window: \"reusable\"|\"kept\", replaced, windows: [{track, slot, window}]}"
+            "the front. Needs the open window. Reply: {track, slot, window: \"reusable\"|\"kept\", replaced, windows: [{track, slot, window}], ",
+            "editor: \"open\"|\"none\" (the plugin has none)|\"failed\"|\"closed\" (the window was already open and its editor isn't: ",
+            "the user closed it, or the plugin was loaded again; close the window and open it again to get it back)|\"pending\" (opens in a moment)|\"held\" ",
+            "(it refused its saved settings)|\"unavailable\" (not loaded), editor_reason: string|null}"
         ),
         "window.plugin_close" => {
             "{track: id|name, slot} — close the slot's plugin window. Needs the open window. Reply: {track, slot, closed: bool, windows}"
@@ -389,13 +438,22 @@ pub(crate) fn params_doc(id: &str) -> Option<&'static str> {
             "{track: id|name, slot, kept: bool} — make an open plugin window kept, or the reusable one (the old reusable window ",
             "becomes kept). Needs the open window. Reply: {track, slot, window, windows}"
         ),
+        "window.plugin_ask_again" => concat!(
+            "{track: id|name, slot} — ask a plugin for its settings again after it once never came back from that. Until then a save, ",
+            "bounce or move keeps the last ones known. It can hold SoundCraft up again. Needs the open window. ",
+            "Reply: {track, slot, answered: bool, windows}"
+        ),
+        "ui.plugin_thumbnail" => concat!(
+            "{track?: id|name, slot: 0..|\"instrument\"} — keep a picture of the slot's open plugin editor as that plugin's tile ",
+            "(Windows only so far; track defaults to the selected one). Needs the open window. Reply: {plugin, thumbnail: path}"
+        ),
         _ => return None,
     })
 }
 
-/// `window.plugin`, `window.plugin_close` and `window.plugin_keep`; `None` for other ids.
+/// The `window.plugin` commands; `None` for other ids.
 pub(crate) fn command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<Value, String>> {
-    if !matches!(id, "window.plugin" | "window.plugin_close" | "window.plugin_keep") {
+    if !matches!(id, "window.plugin" | "window.plugin_close" | "window.plugin_keep" | "window.plugin_ask_again") {
         return None;
     }
     Some(run(app, id, p))
@@ -411,11 +469,25 @@ fn run(app: &mut SoundApp, id: &str, p: &Value) -> Result<Value, String> {
             };
             let plugin = slot_plugin(app, at).ok_or_else(|| format!("{id}: no plugin in that slot"))?;
             // A window shows the plugin's parameters: without the plugin there is nothing to show.
-            if crate::mix_window::plugin_info(&plugin).is_none() {
-                return Err(format!("{id}: `{plugin}` is not installed, so it has no window to show"));
+            // A script waits here for its try, as for its other commands on a slot; the window's own thread doesn't.
+            // Asked twice, as its try can end between the first answer and the reason for it.
+            let mut again = true;
+            while soundcraft_engine::cmd::plugin_info(&plugin).is_none() {
+                if soundcraft_mix::plugin_trying(&plugin) {
+                    return Err(format!("{id}: `{plugin}` has no window yet: it is still being tried or loaded before its first use"));
+                }
+                if let Some(why) = crate::mix_window::plugin_failure(&plugin) {
+                    return Err(format!("{id}: `{plugin}` has no window to show: {why}"));
+                }
+                if !std::mem::take(&mut again) {
+                    return Err(format!("{id}: `{plugin}` is not installed, so it has no window to show"));
+                }
             }
             let (role, replaced) = app.show_plugin_window(at, keep);
             let mut v = reply(app, at, Some(role));
+            let (editor, reason) = app.editor_report(at);
+            v["editor"] = json!(editor);
+            v["editor_reason"] = json!(reason);
             v["replaced"] = replaced.map_or(Value::Null, |(t, s)| json!({"track": t.0, "slot": slot_value(s)}));
             Ok(v)
         }
@@ -423,6 +495,19 @@ fn run(app: &mut SoundApp, id: &str, p: &Value) -> Result<Value, String> {
             let closed = app.close_plugin_window(at);
             let mut v = reply(app, at, None);
             v["closed"] = json!(closed);
+            Ok(v)
+        }
+        "window.plugin_ask_again" => {
+            let plugin = slot_plugin(app, at).ok_or_else(|| format!("{id}: no plugin in that slot"))?;
+            let answered = app.ask_plugin_again(at);
+            let name = crate::mix_window::plugin_info(&plugin).map_or(plugin.as_str(), |p| p.name);
+            app.ui.say(if answered {
+                crate::localized_format!("{plugin} gave its settings", plugin = name)
+            } else {
+                crate::localized_format!("{plugin} has no settings to give now", plugin = name)
+            });
+            let mut v = reply(app, at, app.plugin_window_role(at));
+            v["answered"] = json!(answered);
             Ok(v)
         }
         _ => {

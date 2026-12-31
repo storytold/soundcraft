@@ -6,6 +6,7 @@ use super::Roll;
 use super::properties;
 use super::range::{self, RangeAction};
 use crate::SoundApp;
+use crate::controls::EditorUi as _;
 use crate::keymap::keeps_default;
 use crate::shortcuts::{NoteKey, Press, note_key, pressed_for_itself};
 use egui::Ui;
@@ -49,15 +50,15 @@ enum Action {
 
 /// The grid line at or before the pointer: where a paste lands.
 fn paste_tick(g: &Roll<'_>, x: f32) -> i64 {
-    let tick = ((x - g.roll.min.x) / g.px_per_tick).max(0.0) as i64;
+    let tick = g.tick_at(x).max(0.0) as i64;
     tick - tick % g.grid_ticks.max(1)
 }
 
 /// Where a split at the pointer cuts: the nearest grid line if that falls inside the note under
 /// the pointer, otherwise the pointer's own tick.
 fn split_tick(g: &Roll<'_>, pos: egui::Pos2) -> i64 {
-    let raw = (pos.x - g.roll.min.x) / g.px_per_tick;
-    let line = g.snap(raw);
+    let raw = g.tick_at(pos.x);
+    let line = g.snap(raw as f32);
     match g.hit(pos).and_then(|(i, _)| g.sequence.notes.get(i)) {
         Some(n) if line <= n.start || line >= n.start.saturating_add(n.length) => raw as i64,
         _ => line,
@@ -272,13 +273,15 @@ pub(super) fn menu(app: &mut SoundApp, resp: &egui::Response, g: &Roll<'_>, cid:
     let shown = popup.at_position(at).show(|ui| {
         // `command` is the Edit command whose keys the action has.
         let mut item = |ui: &mut Ui, enabled: bool, label: &str, command: &str, action: Action| {
-            let mut button = egui::Button::new(label);
+            let button = crate::controls::Action::new(label);
             let keys =
                 if command.is_empty() { String::new() } else { crate::keymap::shown(command, ui.ctx().os() == egui::os::OperatingSystem::Mac) };
-            if !keys.is_empty() {
-                button = button.shortcut_text(keys);
-            }
-            if ui.add_enabled(enabled, button).clicked() {
+            let clicked = if keys.is_empty() {
+                ui.add_enabled(enabled, button).clicked()
+            } else {
+                ui.add_enabled_control(enabled, button.shortcut_text(keys)).clicked()
+            };
+            if clicked {
                 chosen = Some(action);
                 ui.close();
             }
@@ -288,12 +291,12 @@ pub(super) fn menu(app: &mut SoundApp, resp: &egui::Response, g: &Roll<'_>, cid:
         item(ui, copied, crate::localization::text("Paste Here"), "edit.paste", Action::Paste(paste_tick(g, at.x)));
         item(ui, selected, crate::localization::text("Duplicate"), "edit.duplicate", Action::Duplicate);
         item(ui, selected, crate::localization::text("Delete"), "", Action::Delete);
-        ui.separator();
+        ui.rule();
         item(ui, selected, crate::localization::text("Split Here"), "edit.separate", Action::SplitAt(split_tick(g, at)));
         item(ui, selected, crate::localization::text("Split on Grid"), "", Action::SplitOnGrid);
         item(ui, selected, crate::localization::text("Join Notes"), "edit.heal", Action::Join);
         item(ui, selected, crate::localization::text("Fix Overlaps"), "", Action::FixOverlaps);
-        ui.separator();
+        ui.rule();
         ui.menu_button(crate::localization::text("Time Range"), |ui| {
             let here = Action::Range(RangeAction::Start(paste_tick(g, at.x)));
             item(ui, true, crate::localization::text("Start Range Here"), "", here);

@@ -27,7 +27,7 @@ use objc2::MainThreadMarker;
 use objc2_app_kit::{NSApplication, NSEventModifierFlags, NSEventType, NSPasteboard};
 use objc2_foundation::NSString;
 use soundcraft_ui_egui::menus::dynamic::{self, Action, Contents, Entry};
-use soundcraft_ui_egui::{SoundApp, keymap, menus, shortcuts};
+use soundcraft_ui_egui::{SoundApp, keymap, localization, menus, shortcuts};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, channel};
 use std::sync::{Arc, Mutex};
@@ -38,6 +38,8 @@ struct Leaf {
     item: CheckMenuItem,
     command: Option<String>,
     path: String,
+    /// English source label, the catalog key the item is relabelled from on a language switch.
+    label: String,
     enabled: bool,
     checked: bool,
     /// The item's key equivalent, if it has one.
@@ -66,9 +68,9 @@ impl Leaf {
     }
 }
 
-/// The key equivalent of the shortcut `command` has in `shortcuts`, where it can be one.
+/// The key equivalent of the shortcut `command` has in `shortcuts` on the Mac (⌘, is Preferences'), where it can be one.
 fn key_equivalent(shortcuts: &keymap::Rebinds, command: Option<&str>) -> Option<((egui::Modifiers, egui::Key), Accelerator)> {
-    let shortcut = shortcuts.shortcut_of(command?)?;
+    let shortcut = shortcuts.shortcut_on(command?, true)?;
     Some((shortcuts::menu_key_equivalent(&shortcut)?, shortcut.parse().ok()?))
 }
 
@@ -117,6 +119,14 @@ struct Dynamic {
 pub struct NativeMenu {
     menu: Menu,
     entries: Vec<Leaf>,
+    /// Submenus and their English source titles, relabelled on a language switch.
+    submenus: Vec<(Submenu, String)>,
+    /// The custom Hide items (plain `MenuItem`s, not check entries) and their English source labels.
+    plain_items: Vec<(MenuItem, String)>,
+    /// muda's Services and Show All items and their English source labels.
+    predefined_items: Vec<(PredefinedMenuItem, String)>,
+    /// The interface language the menu bar is currently labelled in.
+    labelled_in: localization::Language,
     dynamic: Vec<Dynamic>,
     events: Receiver<Chosen>,
     /// Items chosen by a click, run by `process`.
@@ -236,11 +246,18 @@ impl NativeMenu {
     /// eframe's viewport hook reads for the other windows; install the same one in
     /// [`eframe::NativeOptions::viewport_hooks`].
     pub fn new(app: &SoundApp, ctx: &egui::Context, others: Arc<OtherViewports>) -> muda::Result<Self> {
+        // Label in the interface language: `text` reads the thread-local language, and the menu bar
+        // is built outside the per-frame scope `logic` enters.
+        let _language = localization::enter(app.ui.language);
         let menu = Menu::new();
         let (tx, events) = channel();
         let mut native = Self {
             menu,
             entries: Vec::new(),
+            submenus: Vec::new(),
+            plain_items: Vec::new(),
+            predefined_items: Vec::new(),
+            labelled_in: app.ui.language,
             dynamic: Vec::new(),
             events,
             clicks: Vec::new(),
@@ -256,34 +273,41 @@ impl NativeMenu {
         };
         let app_menu = Submenu::new("SoundCraft", true);
         native.add_item(app, &app_menu, "About SoundCraft", "", Some("window.about".into()))?;
-        native.add_item(app, &app_menu, "Preferences...", "", Some("setup.preferences".into()))?;
+        native.add_item(app, &app_menu, menus::SETTINGS_MENU_LABEL, "", Some("setup.preferences".into()))?;
         native.add_item(app, &app_menu, "Session Info", "", Some("window.session_info".into()))?;
         native.add_item(app, &app_menu, "Session Audio Health", "", Some("window.audio_health".into()))?;
         app_menu.append(&PredefinedMenuItem::separator())?;
-        app_menu.append(&PredefinedMenuItem::services(None))?;
+        let services = PredefinedMenuItem::services(Some(localization::text("Services")));
+        app_menu.append(&services)?;
+        native.predefined_items.push((services, "Services".into()));
         app_menu.append(&PredefinedMenuItem::separator())?;
         // muda's own Hide items take ⌘H and ⌥⌘H, which are Heal Separation and Copy to Send.
-        app_menu.append(&MenuItem::with_id("hide", "Hide SoundCraft", true, None))?;
-        app_menu.append(&MenuItem::with_id("hide_others", "Hide Others", true, None))?;
-        app_menu.append(&PredefinedMenuItem::show_all(None))?;
+        for (id, label) in [("hide", "Hide SoundCraft"), ("hide_others", "Hide Others")] {
+            let item = MenuItem::with_id(id, localization::text(label), true, None);
+            app_menu.append(&item)?;
+            native.plain_items.push((item, label.into()));
+        }
+        let show_all = PredefinedMenuItem::show_all(Some(localization::text("Show All")));
+        app_menu.append(&show_all)?;
+        native.predefined_items.push((show_all, "Show All".into()));
         app_menu.append(&PredefinedMenuItem::separator())?;
         native.add_item(app, &app_menu, "Quit SoundCraft", "", Some("app.quit".into()))?;
         native.menu.append(&app_menu)?;
         let aliases = menus::ui_aliases();
-        for root in menus::tree() {
+        for root in menus::menu_tree(true) {
             let submenu = native.add_branch(app, &root, &aliases)?;
             if root.path == "Window" {
                 // The check rows the in-window menu bar draws by hand below the tree's entries.
                 submenu.append(&PredefinedMenuItem::separator())?;
                 for (command, label) in menus::WINDOW_TOGGLES {
-                    native.add_item(app, &submenu, app.ui.language.text(label), "", Some((*command).into()))?;
+                    native.add_item(app, &submenu, label, "", Some((*command).into()))?;
                 }
             }
             native.menu.append(&submenu)?;
         }
         native.menu.init_for_nsapp();
         let ctx = ctx.clone();
-        MenuEvent::set_event_handler(Some(move |event: MenuEvent| {
+        MenuEvent::set_event_handler(Some(Arc::new(move |event: MenuEvent| {
             // AppKit calls this on the main thread from the event that chose the item: a key
             // equivalent is a key-down, a click a mouse-up (or Return inside the open menu).
             let current = MainThreadMarker::new().and_then(|mtm| NSApplication::sharedApplication(mtm).currentEvent());
@@ -303,12 +327,13 @@ impl NativeMenu {
             if tx.send(Chosen { id: event.id, key_down }).is_ok() {
                 ctx.request_repaint();
             }
-        }));
+        })));
         Ok(native)
     }
 
     fn add_branch(&mut self, app: &SoundApp, node: &menus::MenuNode, aliases: &[(&str, &str)]) -> muda::Result<Submenu> {
-        let submenu = Submenu::new(&node.label, true);
+        let submenu = Submenu::new(localization::text(&node.label), true);
+        self.submenus.push((submenu.clone(), node.label.clone()));
         for child in &node.children {
             if child.children.is_empty() {
                 self.add_item(app, &submenu, &child.label, &child.path, menus::command_for_path(&child.path, aliases))?;
@@ -330,10 +355,10 @@ impl NativeMenu {
         let (enabled, checked) = menus::item_state(app, path, command.as_deref());
         // The shortcut the in-window menus show, where it can be a key equivalent.
         let (chord, accelerator) = key_equivalent(&self.shortcuts, command.as_deref()).unzip();
-        let item = CheckMenuItem::new(label, enabled, checked, accelerator);
+        let item = CheckMenuItem::new(localization::text(label), enabled, checked, accelerator);
         parent.append(&item)?;
         let field_key = chord.is_some_and(field_key);
-        self.entries.push(Leaf { parent: parent.clone(), item, command, path: path.into(), enabled, checked, chord, field_key });
+        self.entries.push(Leaf { parent: parent.clone(), item, command, path: path.into(), label: label.into(), enabled, checked, chord, field_key });
         Ok(())
     }
 
@@ -438,7 +463,7 @@ impl NativeMenu {
         });
         // A text field in the window that has the keyboard: the main window's, or another one's
         // (egui keeps focus per window, and a field keeps it while its window is in the back).
-        let elsewhere = app.ui.mix_separate && app.text_focused_in_other_window;
+        let elsewhere = (app.ui.mix_separate && app.text_focused_in_other_window) || soundcraft_ui_egui::dialog_text_focused(&self.ctx);
         self.others.text_focused.store(elsewhere, Ordering::Relaxed);
         let text_focused = (self.ctx.input(|i| i.focused) && self.ctx.text_edit_focused()) || elsewhere;
         let label_selected = self.ctx.plugin::<egui::text_selection::LabelSelectionState>().lock().has_selection();
@@ -463,7 +488,21 @@ impl NativeMenu {
         self.label_selected = label_selected;
         self.label_copy = false;
         // `logic` has left its frame's language by now; the labels need it too.
-        let _language = soundcraft_ui_egui::localization::enter(app.ui.language);
+        let _language = localization::enter(app.ui.language);
+        // A language switch relabels the whole bar in place, keeping every item's event handler.
+        let relabel = self.labelled_in != app.ui.language;
+        if relabel {
+            self.labelled_in = app.ui.language;
+            for (submenu, key) in &self.submenus {
+                submenu.set_text(localization::text(key));
+            }
+            for (item, key) in &self.plain_items {
+                item.set_text(localization::text(key));
+            }
+            for (item, key) in &self.predefined_items {
+                item.set_text(localization::text(key));
+            }
+        }
         for entry in &mut self.entries {
             let (mut enabled, checked) = menus::item_state(app, &entry.path, entry.command.as_deref());
             // A focused text field undoes, cuts, copies, pastes and selects its own text, and moves
@@ -488,10 +527,13 @@ impl NativeMenu {
                 Some("edit.redo") if text_focused => Some(soundcraft_ui_egui::localization::text("Redo").to_owned()),
                 command => menus::live_label(app, command),
             };
-            if let Some(label) = label
-                && entry.item.text() != label
-            {
-                entry.item.set_text(label);
+            // A live label is already in the interface language, also when it did not change.
+            if let Some(label) = label {
+                if entry.item.text() != label {
+                    entry.item.set_text(label);
+                }
+            } else if relabel {
+                entry.item.set_text(localization::text(&entry.label));
             }
             // A check row's label follows the interface language, which can change while the app runs.
             if let Some((_, source)) = menus::WINDOW_TOGGLES.iter().find(|(toggle, _)| Some(*toggle) == entry.command.as_deref()) {
@@ -565,6 +607,6 @@ fn append(parent: &Submenu, entries: &[Entry], actions: &mut Vec<(MenuId, Action
 impl Drop for NativeMenu {
     fn drop(&mut self) {
         self.menu.remove_for_nsapp();
-        MenuEvent::set_event_handler(None::<fn(MenuEvent)>);
+        MenuEvent::set_event_handler(None);
     }
 }

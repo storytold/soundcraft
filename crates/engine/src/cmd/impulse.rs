@@ -83,7 +83,7 @@ pub(super) fn load_file(e: &mut Engine, (t, slot): (TrackId, usize), path: &str,
     }
     // As for a sampler's sample: a track preset finds the same file by this in a session at another rate.
     let own = super::track_more::file_identity(&buf.channels, buf.sample_rate);
-    let buf = crate::io::at_rate(buf, e.session().sample_rate.hz(), MAX_IMPULSE_VALUES)
+    let buf = crate::io::response_at_rate(buf, e.session().sample_rate.hz(), MAX_IMPULSE_VALUES)
         .map_err(|r| EngineError::Io(format!("{name}: {}", r.message("too long for an impulse response (two minutes of 192 kHz stereo at most)"))))?;
     let channels = buf.num_channels();
     let s = e.session_mut();
@@ -207,6 +207,80 @@ mod tests {
         wav(&nearer, 48_000, vec![click(4800, 2400, 1.0)]);
         e.execute("mix.impulse_load", &json!({"track": t, "slot": 0, "path": nearer.to_string_lossy()})).unwrap();
         assert_eq!(loudest(&e, 1).0, 3400);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// A response that opens with its direct sound, as a trimmed one does, keeps that sound's level against the rest at
+    /// every rate, and in a session that is saved and opened again.
+    #[test]
+    fn a_response_that_opens_with_its_direct_sound_is_as_loud_in_a_session_at_every_rate() {
+        let d = dir("level");
+        let echo = -0.3;
+        // Tone and echo take whole turns of 10 ms, so the echo comes straight off the direct sound.
+        let want = 20.0 * ((1.0 + echo) / (1.0f32 + echo * echo).sqrt()).log10();
+        for session in [44_100u32, 48_000, 96_000, 192_000] {
+            let tone = d.join(format!("tone{session}.wav"));
+            wav(&tone, session, vec![(0..session / 5).map(|i| 0.25 * (std::f32::consts::TAU * 1000.0 * i as f32 / session as f32).sin()).collect()]);
+            // How loud the second half of the tone is, in dB.
+            let level = |e: &Engine| {
+                let out = soundcraft_mix::render_range(e.session(), Range::new(0, i64::from(session / 5)), 512);
+                let steady = &out[0][session as usize / 10..];
+                10.0 * (steady.iter().map(|v| v * v).sum::<f32>() / steady.len() as f32).log10()
+            };
+            for rate in [44_100u32, 48_000, 96_000] {
+                let room = d.join(format!("room{rate}.wav"));
+                let mut response = click(rate as usize / 10, 0, 0.9);
+                response[rate as usize / 100] = 0.9 * echo;
+                wav(&room, rate, vec![response]);
+                let mut e = Engine::default();
+                e.execute("session.new", &json!({"sample_rate": session})).unwrap();
+                e.execute("file.import_audio", &json!({"path": tone.to_string_lossy()})).unwrap();
+                let t = e.session().tracks.last().unwrap().id.0;
+                let dry = level(&e);
+                e.execute("mix.insert", &json!({"track": t, "plugin": "ir_reverb", "slot": 0})).unwrap();
+                e.execute("mix.insert_param", &json!({"track": t, "slot": 0, "param": "mix", "value": 100.0})).unwrap();
+                e.execute("mix.impulse_load", &json!({"track": t, "slot": 0, "path": room.to_string_lossy()})).unwrap();
+                let loaded = level(&e) - dry;
+                assert!((loaded - want).abs() < 0.7, "a {rate} Hz response in a session at {session} Hz: {loaded} dB, not {want}");
+                let path = d.join(format!("{session}-{rate}.scraft")).to_string_lossy().into_owned();
+                e.execute("session.save_as", &json!({"path": path})).unwrap();
+                let mut again = Engine::default();
+                again.execute("session.open", &json!({"path": path})).unwrap();
+                let opened = level(&again) - dry;
+                assert!((opened - loaded).abs() < 0.05, "a {rate} Hz response in a session at {session} Hz: {opened} dB once opened, not {loaded}");
+            }
+        }
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// A response converted from another rate keeps its identity when the file is decoded once more and
+    /// converted as loading it did, and in a session that is saved and opened again.
+    #[test]
+    fn a_converted_response_is_still_described_by_a_preset_after_its_session_is_opened_again() {
+        let d = dir("preset-converted");
+        let room = d.join("room.wav");
+        wav(&room, 44_100, vec![click(22_050, 0, 0.8)]);
+        let (mut e, t) = clicked(&d);
+        e.execute("mix.impulse_load", &json!({"track": t, "slot": 0, "path": room.to_string_lossy()})).unwrap();
+        // While the source still names the file at its own rate: what the load remembered, and what
+        // finding it again by decoding the file gives, which compares it with the converted response.
+        let file = |e: &mut Engine, name: &str| {
+            let preset = d.join(name);
+            let r = e.execute("track.save_preset", &json!({"path": preset.to_string_lossy(), "track": t})).unwrap();
+            assert!(r.get("incomplete_samples").is_none() && r.get("warning").is_none(), "{r}");
+            serde_json::from_slice::<serde_json::Value>(&std::fs::read(preset).unwrap()).unwrap()["insert_samples"][0]["file"].clone()
+        };
+        let remembered = file(&mut e, "remembered.json");
+        assert_eq!(remembered["sample_rate"], 44_100, "{remembered}");
+        e.file_audio.borrow_mut().clear();
+        assert_eq!(file(&mut e, "decoded.json"), remembered);
+        let path = d.join("s.scraft").to_string_lossy().into_owned();
+        e.execute("session.save_as", &json!({"path": path})).unwrap();
+        let mut again = Engine::default();
+        again.execute("session.open", &json!({"path": path})).unwrap();
+        let preset = d.join("preset.json");
+        let r = again.execute("track.save_preset", &json!({"path": preset.to_string_lossy(), "track": t})).unwrap();
+        assert!(r.get("incomplete_samples").is_none() && r.get("warning").is_none(), "{r}");
         std::fs::remove_dir_all(&d).unwrap();
     }
 
@@ -421,6 +495,12 @@ mod tests {
         let reverb = e.session().tracks.last().unwrap().mixer.inserts[0].clone().unwrap();
         assert_eq!((reverb.sample, reverb.params["mix"]), (None, 100.0), "{r}");
         assert!(r["unverified_sample"] == true && r["warning"].is_string() && r["missing_samples"][0].is_string(), "{r}");
+        assert_eq!(r["session_sources"], json!([{"source": src, "name": "room"}]), "{r}");
+        let on = e.session().tracks.last().unwrap().id;
+        let r = e.execute("track.load_preset", &json!({"path": preset.to_string_lossy(), "tracks": [on.0], "use_sources": [src]})).unwrap();
+        assert_eq!(held(&e, on.0)[0], Some("room"), "the response the caller confirmed: {r}");
+        assert!(r.get("unverified_sample").is_none() && r.get("warning").is_none(), "{r}");
+        assert!(e.undo());
 
         assert!(e.undo());
         e.session_mut().pool.remove(serde_json::from_value(src).unwrap());
@@ -544,6 +624,39 @@ mod tests {
         assert!(file(&preset).is_object());
         assert_eq!(file(&next), file(&preset));
         std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// A confirmed response that the session streams is read into memory for the reverb. If its file is cut off, the
+    /// result names it as missing and doesn't offer it again.
+    #[test]
+    fn a_confirmed_response_is_read_from_its_file_or_named_as_missing() {
+        for cut in [false, true] {
+            let d = dir(&format!("preset-confirmed-{cut}"));
+            let room = d.join("room.wav");
+            wav(&room, 96_000, vec![click(48_000, 24_000, 0.8)]);
+            let (mut a, t) = clicked(&d);
+            a.execute("mix.impulse_load", &json!({"track": t, "slot": 0, "path": room.to_string_lossy()})).unwrap();
+            let preset = d.join("old.json");
+            a.execute("track.save_preset", &json!({"path": preset.to_string_lossy(), "track": t})).unwrap();
+            let (mut c, track, streamed) = streaming_room(&d, &room);
+            let id = c.session().sources.iter().find(|x| x.name == "room").unwrap().id.0;
+            let mut old: serde_json::Value = serde_json::from_slice(&std::fs::read(&preset).unwrap()).unwrap();
+            old.as_object_mut().unwrap().remove("insert_samples");
+            old["mixer"]["inserts"][0]["sample"] = json!(id);
+            std::fs::write(&preset, old.to_string()).unwrap();
+            if cut {
+                std::fs::write(streamed, []).unwrap();
+            }
+            let r = c.execute("track.load_preset", &json!({"path": preset.to_string_lossy(), "tracks": [track], "use_sources": [id]})).unwrap();
+            if cut {
+                assert_eq!((held(&c, track)[0], &r["missing_samples"]), (None, &json!(["room"])), "{r}");
+            } else {
+                assert_eq!(held(&c, track)[0], Some("room"), "{r}");
+                assert!(stream(&c, "room").is_none(), "the reverb plays from memory");
+            }
+            assert!(r.get("session_sources").is_none(), "{r}");
+            std::fs::remove_dir_all(&d).unwrap();
+        }
     }
 
     /// A file the session streams can be written again, with another sound of the same length, after a preset was compared

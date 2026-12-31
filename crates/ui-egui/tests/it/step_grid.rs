@@ -1158,8 +1158,11 @@ fn an_open_step_menu_keeps_its_row_when_that_row_goes() {
     assert_eq!(notes(&h), [(50, 0), (50, 960), (50, 1920), (50, 2880)]);
     // Opened again it works on the row the cursor is in by then.
     press(&mut h, Key::Escape);
-    // The row above, which is in view.
-    h.query_all_by_role(Role::Cell).find(|n| n.accesskit_node().label().is_some_and(|l| l.ends_with("(F#1), step 2"))).unwrap().click();
+    // The row above, brought into view.
+    let above = |n: &egui_kittest::Node<'_>| n.accesskit_node().label().is_some_and(|l| l.ends_with("(F#1), step 2"));
+    h.query_all_by_role(Role::Cell).find(above).unwrap().scroll_to_me();
+    h.run_steps(3);
+    h.query_all_by_role(Role::Cell).find(above).unwrap().click();
     h.run_steps(3);
     click_button(&mut h, "Fill");
     click_button(&mut h, "Every 4th step");
@@ -1221,4 +1224,127 @@ fn a_fill_keeps_the_piano_roll_selection_on_its_note() {
     h.state_mut().run("midi.step_fill", json!({"clip": clip.0, "pitch": 36, "every": 4})).unwrap();
     let selected = h.state().midi.selected.clone();
     assert_eq!(selected.iter().map(|i| notes(&h)[*i]).collect::<Vec<_>>(), [(38, 5 * 240)]);
+}
+
+#[test]
+fn a_drag_of_the_swing_field_is_one_undo_step() {
+    let mut h = harness();
+    click_button(&mut h, "Fill");
+    click_button(&mut h, "Every step");
+    press(&mut h, Key::Escape);
+    // By hand, where the off-beats are at the drag's 10 %.
+    let clip = soundcraft_ui_egui::midi_editor::target_clip(h.state()).unwrap();
+    h.state_mut().run("midi.note_add", json!({"clip": clip.0, "pitch": 40, "start_ticks": 248, "length_ticks": 30})).unwrap();
+    h.run_steps(3);
+    let straight = notes(&h);
+    let from = h.get_by_role_and_label(Role::SpinButton, "Swing").rect().center();
+    pointer(&mut h, from, Some(true));
+    for dx in [10.0, 20.0, 40.0] {
+        pointer(&mut h, from + vec2(dx, 0.0), None);
+    }
+    assert_eq!(notes(&h), straight, "nothing moves before the drag ends");
+    pointer(&mut h, from + vec2(40.0, 0.0), Some(false));
+    let swung = notes(&h);
+    let of = |list: &[(u64, i64)], pitch: u64| list.iter().filter(|n| n.0 == pitch).map(|n| n.1).collect::<Vec<_>>();
+    assert!(of(&swung, 36).iter().zip(of(&straight, 36)).any(|(a, b)| *a > b), "the off-beats moved: {swung:?}");
+    assert_eq!(of(&swung, 40), [248], "the note placed by hand stays");
+    undo(&mut h);
+    assert_eq!(notes(&h), straight);
+}
+
+#[test]
+fn escape_gives_up_a_drag_of_the_swing_field() {
+    let mut h = harness();
+    click_button(&mut h, "Fill");
+    click_button(&mut h, "Every step");
+    press(&mut h, Key::Escape);
+    let straight = notes(&h);
+    let from = h.get_by_role_and_label(Role::SpinButton, "Swing").rect().center();
+    pointer(&mut h, from, Some(true));
+    for dx in [20.0, 40.0] {
+        pointer(&mut h, from + vec2(dx, 0.0), None);
+    }
+    press(&mut h, Key::Escape);
+    pointer(&mut h, from + vec2(40.0, 0.0), Some(false));
+    assert_eq!(notes(&h), straight);
+}
+
+#[test]
+fn a_swing_typed_in_the_field_is_one_undo_step() {
+    let mut h = harness();
+    click_button(&mut h, "Fill");
+    click_button(&mut h, "Every step");
+    press(&mut h, Key::Escape);
+    let straight = notes(&h);
+    h.get_by_role_and_label(Role::SpinButton, "Swing").click();
+    h.run_steps(3);
+    for digit in ["6", "0"] {
+        h.event(egui::Event::Text(digit.into()));
+        h.run_steps(2);
+    }
+    press(&mut h, Key::Enter);
+    assert_eq!(notes(&h)[1], (36, 240 + 48), "60 % of 80 ticks");
+    undo(&mut h);
+    assert_eq!(notes(&h), straight);
+}
+
+#[test]
+fn a_swing_typed_for_one_clip_is_not_set_in_the_next() {
+    let mut h = harness();
+    let first = soundcraft_ui_egui::midi_editor::target_clip(h.state()).unwrap();
+    let track = h.state().engine.session().tracks[0].id.0;
+    let r = h.state_mut().run("midi.new_clip", json!({"track": track, "start": 96_000, "length": 96_000})).unwrap();
+    let next = r["clip"].as_u64().unwrap();
+    h.state_mut().run("edit.select", json!({"clips": [first.0]})).unwrap();
+    h.run_steps(3);
+    h.get_by_role_and_label(Role::SpinButton, "Swing").click();
+    h.run_steps(3);
+    for digit in ["6", "0"] {
+        h.event(egui::Event::Text(digit.into()));
+        h.run_steps(2);
+    }
+    h.state_mut().run("edit.select", json!({"clips": [next]})).unwrap();
+    press(&mut h, Key::Enter);
+    let grid = h.state_mut().run("midi.step_grid", json!({"clip": next})).unwrap();
+    assert_eq!(grid["swing"], 0);
+}
+
+/// The session opened next can have a clip of the same id.
+#[test]
+fn a_swing_typed_before_another_session_opens_is_not_set_in_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("Beat.scraft");
+    let mut h = harness();
+    let clip = soundcraft_ui_egui::midi_editor::target_clip(h.state()).unwrap();
+    h.state_mut().run("session.save_as", json!({"path": path})).unwrap();
+    h.get_by_role_and_label(Role::SpinButton, "Swing").click();
+    h.run_steps(3);
+    for digit in ["6", "0"] {
+        h.event(egui::Event::Text(digit.into()));
+        h.run_steps(2);
+    }
+    h.state_mut().run("session.open", json!({"path": path})).unwrap();
+    h.state_mut().run("edit.select", json!({"clips": [clip.0]})).unwrap();
+    press(&mut h, Key::Enter);
+    assert!(h.query_by_role_and_label(Role::SpinButton, "Swing").is_some(), "the clip is shown");
+    let grid = h.state_mut().run("midi.step_grid", json!({"clip": clip.0})).unwrap();
+    assert_eq!(grid["swing"], 0);
+}
+
+#[test]
+fn a_click_elsewhere_sets_a_swing_typed_in_the_field() {
+    let mut h = harness();
+    click_button(&mut h, "Fill");
+    click_button(&mut h, "Every step");
+    press(&mut h, Key::Escape);
+    h.get_by_role_and_label(Role::SpinButton, "Swing").click();
+    h.run_steps(3);
+    for digit in ["6", "0"] {
+        h.event(egui::Event::Text(digit.into()));
+        h.run_steps(2);
+    }
+    let elsewhere = h.get_by_role_and_label(Role::SpinButton, "Swing").rect().center() + vec2(700.0, 0.0);
+    pointer(&mut h, elsewhere, Some(true));
+    pointer(&mut h, elsewhere, Some(false));
+    assert!(notes(&h).contains(&(36, 240 + 48)), "{:?}", notes(&h));
 }
