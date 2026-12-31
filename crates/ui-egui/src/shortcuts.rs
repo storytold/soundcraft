@@ -715,7 +715,8 @@ fn note_grid_key(key: Key) -> bool {
 /// The keys a focused control in a floating window keeps from the shortcuts: the plain arrows
 /// (they move a slider) and, while a value box is being typed in, the keys that edit a number
 /// (with Shift too, to select) and the box's own chords: copy, cut, paste, select all, undo and
-/// redo. Every other chord (Ctrl+Tab, Ctrl+Up, Ctrl+S) still runs its shortcut.
+/// redo, and Left and Right with any modifiers, which move the caret by a word or to the line's end. Every other chord
+/// (Ctrl+Tab, Ctrl+Up, Ctrl+S) still runs its shortcut.
 fn kept_by_focus(key: Key, mods: Modifiers, typing: bool) -> bool {
     let chord = mods.command || mods.ctrl || mods.alt;
     let arrow = matches!(key, Key::ArrowLeft | Key::ArrowRight | Key::ArrowUp | Key::ArrowDown);
@@ -740,7 +741,8 @@ fn kept_by_focus(key: Key, mods: Modifiers, typing: bool) -> bool {
             | Key::Home
             | Key::End
     );
-    (arrow && !chord) || (typing && (text_chord(key, mods) || (!chord && edits_number)))
+    let caret = matches!(key, Key::ArrowLeft | Key::ArrowRight);
+    (arrow && !chord) || (typing && (text_chord(key, mods) || caret || (!chord && edits_number)))
 }
 
 /// The chords a text field acts on itself: copy, cut, paste, select all, undo and redo.
@@ -1133,6 +1135,15 @@ fn audition_part(key: Key, mods: Modifiers, mac: bool) -> Option<&'static str> {
 /// The rest of [`fixed`]'s keys.
 fn fixed_more(app: &mut SoundApp, key: Key, m: Modifiers, mac: bool) -> bool {
     if let Some(part) = audition_part(key, m, mac) {
+        // Alt+Left and Alt+Right change the length of the notes selected in the MIDI editor, as +/- nudge them: the
+        // editor acts on the press when it is drawn, and it must not also start an audition.
+        if matches!(part, "pre_roll" | "end")
+            && notes_take_keys(app)
+            && !app.midi.selected.is_empty()
+            && crate::panels::midi_editor::target_clip(app).is_some()
+        {
+            return true;
+        }
         let _ = app.run("transport.audition", json!({"part": part}));
         return true;
     }

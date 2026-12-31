@@ -56,6 +56,18 @@ fn audition_handles_insertion_clamps_at_zero_and_refuses_an_empty_or_busy_range(
         assert!(engine.transport_requests.is_empty());
         assert_eq!(engine.session().edit.selection, Range::point(10));
     }
+
+    // Requests still waiting for the window count, as the transport flags do not change until they run.
+    engine.transport = TransportStatus::default();
+    for queued in [TransportRequest::Play, TransportRequest::Record] {
+        engine.transport_requests = vec![queued];
+        assert!(engine.execute("transport.audition", &params).is_err());
+        assert_eq!(engine.transport_requests.len(), 1, "the refused audition queued nothing");
+    }
+    engine.transport.playing = true;
+    engine.transport_requests = vec![TransportRequest::Stop];
+    engine.execute("transport.audition", &params).unwrap();
+    assert_eq!(engine.transport_requests, [TransportRequest::Stop, TransportRequest::AuditionRange(Range::new(10, 30))]);
 }
 
 #[test]

@@ -185,6 +185,8 @@ macOS and Ctrl on Windows or Linux. Alt is labeled Option on Mac keyboards.
 | Command/Ctrl+Right | Post-roll after the selection end |
 | Command/Ctrl+Alt+Right | Pre-roll and post-roll around the selection end |
 
+With notes selected in the MIDI Editor, Alt+Left and Alt+Right change the notes' length by a grid step instead of auditioning.
+
 In **New Tracks**, each row has its own count, format, type, Samples/Ticks timebase and name.
 Use **+** to add a row below or **−** to remove it; **Create** makes all rows in order, with one
 Undo step (up to 128 tracks per creation). The last row stays available. The dropdown widths

@@ -26,7 +26,7 @@ pub fn specs() -> Vec<CommandSpec> {
         cmd!(noundo "transport.pause", "Pause", [], None, "{}", always, |e, _| { e.transport_requests.push(TransportRequest::Pause); Ok(json!({})) }),
         cmd!(noundo "transport.half_speed", "Half-Speed Playback", [], Some("Shift+Space"), "{}", always, |e, _| { e.transport_requests.push(TransportRequest::HalfSpeed); Ok(json!({})) }),
         cmd!(noundo "transport.play_selection", "Play Edit", ["Edit", "Selection"], Some("Alt+["), "{}", always, |e, _| { e.transport_requests.push(TransportRequest::PlaySelection); Ok(json!({})) }),
-        cmd!(noundo "transport.audition", "Audition Selection", [], None, "{part: pre_roll|post_roll|start|start_with_pre_roll|end|end_with_post_roll} — shortcuts: Alt+Left (pre-roll), Cmd+Right (post-roll), Cmd+Left (start), Cmd+Alt+Left (start with pre-roll), Alt+Right (end), Cmd+Alt+Right (end with post-roll); Cmd is Ctrl off macOS", always, audition),
+        cmd!(noundo "transport.audition", "Audition Selection", [], None, "{part: pre_roll|post_roll|start|start_with_pre_roll|end|end_with_post_roll} — shortcuts: Alt+Left (pre-roll), Cmd+Right (post-roll), Cmd+Left (start), Cmd+Alt+Left (start with pre-roll), Alt+Right (end), Cmd+Alt+Right (end with post-roll); Cmd is Ctrl off macOS. With notes selected in the MIDI Editor, the keys Alt+Left and Alt+Right change the notes' length instead of auditioning", always, audition),
         cmd!(noundo "transport.rtz", "Return to Zero", [], Some("Home"), "{}", always, |e, _| return_to_zero(e)),
         cmd!(noundo "transport.go_to_end", "Go to End", [], Some("End"), "{}", always, |e, _| { let end = e.session().content_end(); move_to(e, end, TransportRequest::GoToEnd(end)) }),
         cmd!(noundo "transport.rewind", "Rewind", [], None, "{seconds?: number} (default: previous bar in Bars|Beats, 16 frames in Feet+Frames, 1 nominal second aligned to a frame in Timecode, otherwise 1 second)", always, |e, p| step(e, p, false)),
@@ -41,7 +41,7 @@ pub fn specs() -> Vec<CommandSpec> {
 
 fn audition(e: &mut Engine, params: &Value) -> Result<Value> {
     let id = "transport.audition";
-    if e.transport.playing || e.transport.recording {
+    if super::midi::plays_on(e) || e.records_on() {
         return Err(bad(id, "Stop playback or recording before auditioning."));
     }
     let edit = &e.session().edit;
