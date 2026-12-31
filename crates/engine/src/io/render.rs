@@ -199,7 +199,7 @@ pub(crate) fn report_missing_audio(reply: &mut serde_json::Value, missing: &[Mis
 }
 
 /// Adds `text` to the `warning` of a command's answer, after one already there.
-fn add_warning(reply: &mut serde_json::Value, text: String) {
+pub(super) fn add_warning(reply: &mut serde_json::Value, text: String) {
     reply["warning"] = match reply["warning"].as_str() {
         Some(other) => format!("{other}; {text}").into(),
         None => text.into(),

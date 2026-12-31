@@ -346,6 +346,36 @@ fn a_switched_off_plugin_gets_automation_from_another_track_only_where_it_has_so
     }
 }
 
+/// A bounce, stems and a commit without a plugin that is switched off say so in their `warning`, as they do for one that
+/// could not be loaded.
+#[test]
+fn a_render_without_a_switched_off_plugin_warns() {
+    use soundcraft_dsp::plugin_activity::{Action, Note, hold};
+    install_fixture();
+    // Holds are for the whole process: a plugin no other test here uses.
+    hold(&[Note { plugin: "Fixture Reporter".into(), format: "CLAP".into(), action: Action::SetUp }]);
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("left-out-warning-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut e = Engine::default();
+    let s = e.session_mut();
+    let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, Some("Vox"));
+    s.pool.insert(SourceId(77), Arc::new(SourceAudio::new(AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.25; 4800]] })));
+    let id = s.new_clip_id();
+    s.track_mut(t).unwrap().playlist_mut().unwrap().clips.push(Clip::audio(id, "dc", SourceId(77), 0, 0, 4800));
+    s.track_mut(t).unwrap().mixer.inserts[0] = Some(Insert::new("clap:org.soundcraft.test.reporter"));
+    for (command, params) in [
+        ("file.bounce_mix", json!({"path": dir.join("Mix.wav"), "end": 4800})),
+        ("file.bounce_stems", json!({"dir": dir, "end": 4800})),
+        ("track.commit", json!({"tracks": [t.0]})),
+    ] {
+        let r = e.execute(command, &params).unwrap();
+        assert_eq!(r["left_out"], json!(["Fixture Reporter"]), "{command}: {r}");
+        assert!(r["warning"].as_str().is_some_and(|w| w.contains("Fixture Reporter, switched off after a crash")), "{command}: {r}");
+        assert!(r.get("missing_plugins").is_none(), "{command}: {r}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Such automation can be there from before the plugin was, and it stays with the clip it is under.
 #[test]
 fn a_clip_shuffled_along_its_track_keeps_automation_of_a_parameter_the_plugin_there_does_not_automate() {

@@ -2272,11 +2272,14 @@ impl Stems {
     }
 }
 
-/// Adds the plugins a render went without because they are switched off after a crash.
+/// Adds the plugins a render went without because they are switched off after a crash, and says it in its `warning`.
 pub(crate) fn name_left_out(out: &mut Value, names: &BTreeSet<String>) {
-    if !names.is_empty() {
-        out["left_out"] = json!(names);
+    if names.is_empty() {
+        return;
     }
+    let all = names.iter().map(String::as_str).collect::<Vec<_>>().join(", ");
+    render::add_warning(out, format!("rendered without {all}, switched off after a crash (plugins.load_again loads a plugin again)"));
+    out["left_out"] = json!(names);
 }
 
 /// [`bounce_stems`] in the main format, or folded down to stereo when `fold_stereo`.

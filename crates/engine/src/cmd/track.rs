@@ -2226,9 +2226,7 @@ fn commit(e: &mut Engine, p: &Value) -> Result<Value> {
     let mut reply = json!({"tracks": out});
     crate::io::report_failed_plugins(&mut reply, &failed);
     crate::io::report_missing_plugins(&mut reply, &missing);
-    if !held.is_empty() {
-        reply["left_out"] = json!(held);
-    }
+    crate::io::name_left_out(&mut reply, &held);
     Ok(reply)
 }
 
