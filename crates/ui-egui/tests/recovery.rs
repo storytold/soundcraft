@@ -127,6 +127,9 @@ fn saving_with_missing_audio_announces_the_retained_folder_once() {
     let audio = craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.0; 480]] };
     io::add_source(e.session_mut(), "Vocal", audio, None, soundcraft_model::FileFormat::Wav);
     io::save_session(&mut e, project.to_str().unwrap()).unwrap();
+    // With the same time as the autosave, the project counts as saved after it and nothing is offered.
+    let then = std::time::SystemTime::now() - std::time::Duration::from_secs(1);
+    std::fs::File::options().write(true).open(&project).unwrap().set_modified(then).unwrap();
     let writer = Autosaver::new(root.clone());
     writer.write(e.session_arc(), e.path.clone(), None);
     writer.flush().unwrap();

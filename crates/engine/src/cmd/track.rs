@@ -333,6 +333,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     tr.active_playlist = idx;
                 }
                 let clips = crate::edit::copy_range(s, t, r);
+                let performances = crate::edit::copied_performances(s, t, r, &clips);
                 if let Some(tr) = s.track_mut(t) {
                     tr.active_playlist = active;
                 }
@@ -346,6 +347,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 crate::edit::end_held_notes(s, t, part.start, true);
                 let ids = crate::edit::paste(s, t, r.start, &clips, r.len(), false).unwrap_or_default();
                 crate::clip_effects::share_copy(s, clips.iter().map(|c| c.id).zip(ids.iter().copied()), r.start);
+                crate::edit::keep_performances(s, &ids, performances);
                 crate::edit::end_held_notes(s, t, part.end, true);
                 Ok(json!({"clips": ids}))
             }
@@ -2261,9 +2263,7 @@ fn new_playlist(e: &mut Engine, p: &Value, dup: bool) -> Result<Value> {
         if dup && let Some(tr) = s.track(*t) {
             clips = tr.clips().to_vec();
         }
-        for c in &mut clips {
-            c.id = crate::clip_effects::id_for_copy(s, c.id);
-        }
+        crate::edit::renew_ids(s, &mut clips);
         if let Some(tr) = s.track_mut(*t) {
             let n = name.clone().unwrap_or_else(|| new_playlist_name(tr));
             tr.playlists.push(Playlist { name: n, clips });
