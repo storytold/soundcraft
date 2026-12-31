@@ -118,6 +118,177 @@ fn a_curve_acts_where_it_is_drawn_behind_a_plugin_that_is_late() {
     });
 }
 
+/// What a return still plays then is as late as what went in last.
+#[test]
+fn a_curve_of_a_return_acts_where_it_is_drawn_when_nothing_goes_into_it_any_more() {
+    let mut m = mix();
+    let silent = (JUMP + 2 * BLOCK) as i64;
+    let send = m.session.track_mut(m.vox).unwrap().lane_mut(&AutoParam::SendLevel(0));
+    send.set_point(silent - 1, 0.0);
+    send.set_point(silent, -144.0);
+    // It holds the sound from around the jump until long after the send went silent.
+    let aux = m.session.track_mut(m.aux).unwrap();
+    aux.mixer.inserts[0] = Some(delay(2 * LATE));
+    let volume = aux.lane_mut(&AutoParam::Volume);
+    volume.set_point(JUMP as i64 - 1, -60.0);
+    volume.set_point(JUMP as i64, 0.0);
+    let mut late = m.session.clone();
+    late.track_mut(m.vox).unwrap().mixer.inserts[0] = Some(delay(LATE));
+    let [want, got] = [&m.session, &late].map(|s| render_range(s, Range::new(0, LEN as i64), BLOCK));
+    assert!(want[0][JUMP] > want[0][JUMP - 1] + 0.05, "the jump is heard");
+    assert_eq!(differs(&want, &got), None);
+}
+
+/// The same after its input is taken away while it plays.
+#[test]
+fn a_curve_of_a_return_acts_where_it_is_drawn_after_its_input_is_taken_away() {
+    let mut m = mix();
+    let aux = m.session.track_mut(m.aux).unwrap();
+    aux.mixer.inserts[0] = Some(delay(LATE));
+    let volume = aux.lane_mut(&AutoParam::Volume);
+    volume.set_point(JUMP as i64 - 1, -60.0);
+    volume.set_point(JUMP as i64, 0.0);
+    let [want, got] = [0, LATE].map(|by| {
+        let mut s = m.session.clone();
+        if by > 0 {
+            s.track_mut(m.vox).unwrap().mixer.inserts[0] = Some(delay(by));
+        }
+        let heard = play(s, |at, s| {
+            if at == JUMP + 2 * BLOCK + by {
+                s.track_mut(m.aux).unwrap().mixer.input = Route::None;
+            }
+        });
+        heard.iter().map(|c| c[LATE + by..LEN - LATE + by].to_vec()).collect::<Vec<_>>()
+    });
+    assert!(want[0][JUMP] > want[0][JUMP - 1] + 0.05, "the jump is heard");
+    assert_eq!(differs(&want, &got), None);
+}
+
+/// Stopping empties the return, too. What it plays then with nothing going into it, a tone of its own, is not late.
+#[test]
+fn a_curve_of_a_return_acts_where_it_is_drawn_when_nothing_went_into_it_since_a_stop() {
+    let mut m = mix();
+    m.session.track_mut(m.vox).unwrap().mixer.inserts[0] = Some(delay(LATE));
+    let aux = m.session.track_mut(m.aux).unwrap();
+    aux.mixer.inserts[0] = Some(Insert::new("signal_generator"));
+    let volume = aux.lane_mut(&AutoParam::Volume);
+    volume.set_point(JUMP as i64 - 1, -60.0);
+    volume.set_point(JUMP as i64, 0.0);
+    let mut muted = m.session.clone();
+    muted.track_mut(m.vox).unwrap().mixer.sends[0].as_mut().unwrap().mute = true;
+    let [want, got] = [false, true].map(|played_before| {
+        let mut eng = MixEngine::new(48_000.0, BLOCK);
+        let mut out = vec![vec![0.0f32; BLOCK]; 2];
+        if played_before {
+            eng.render(&m.session, 0, BLOCK, &mut out);
+            eng.reset();
+        }
+        for at in [JUMP - BLOCK, JUMP] {
+            eng.render(&muted, at as i64, BLOCK, &mut out);
+        }
+        out
+    });
+    assert!(want.iter().flatten().any(|x| x.abs() > 0.05), "the tone is heard");
+    assert_eq!(differs(&want, &got), None);
+}
+
+/// A send that its mute lane holds shut puts nothing into the return, like one muted without a lane. A tone of the
+/// return's own isn't late after the input is taken away.
+#[test]
+fn a_curve_of_a_return_acts_where_it_is_drawn_when_a_mute_lane_let_nothing_into_it() {
+    let mut m = mix();
+    m.session.track_mut(m.vox).unwrap().mixer.inserts[0] = Some(delay(LATE));
+    let aux = m.session.track_mut(m.aux).unwrap();
+    aux.mixer.inserts[0] = Some(Insert::new("signal_generator"));
+    let volume = aux.lane_mut(&AutoParam::Volume);
+    volume.set_point(JUMP as i64 - 1, -60.0);
+    volume.set_point(JUMP as i64, 0.0);
+    let mut muted = m.session.clone();
+    muted.track_mut(m.vox).unwrap().mixer.sends[0].as_mut().unwrap().mute = true;
+    let mut by_lane = m.session.clone();
+    by_lane.track_mut(m.vox).unwrap().lane_mut(&AutoParam::SendMute(0)).set_point(0, 1.0);
+    let [want, got] = [muted, by_lane].map(|s| {
+        play(s, |at, s| {
+            if at == 2 * LATE {
+                s.track_mut(m.aux).unwrap().mixer.input = Route::None;
+            }
+        })
+    });
+    assert!(want.iter().flatten().any(|x| x.abs() > 0.05), "the tone is heard");
+    assert_eq!(differs(&want, &got), None);
+}
+
+/// The mute lane of the track silences what the track sends after its fader, or plays into the return by its output, so
+/// nothing goes in: the return's own tone isn't late after the input is taken away.
+#[test]
+fn a_curve_of_a_return_acts_where_it_is_drawn_when_a_mute_lane_of_the_track_let_nothing_into_it() {
+    for by_output in [false, true] {
+        let mut m = mix();
+        let bus = m.session.busses[0].id;
+        let vox = m.session.track_mut(m.vox).unwrap();
+        vox.mixer.inserts[0] = Some(delay(LATE));
+        if by_output {
+            vox.mixer.sends[0] = None;
+            vox.mixer.output = Route::Bus(bus);
+        }
+        let aux = m.session.track_mut(m.aux).unwrap();
+        aux.mixer.inserts[0] = Some(Insert::new("signal_generator"));
+        let volume = aux.lane_mut(&AutoParam::Volume);
+        volume.set_point(JUMP as i64 - 1, -60.0);
+        volume.set_point(JUMP as i64, 0.0);
+        // Nothing is sent or played into the return, as with the track silent from the start.
+        let mut nothing = m.session.clone();
+        let mixer = &mut nothing.track_mut(m.vox).unwrap().mixer;
+        // Leave the late track on Main in the send case. Removing that
+        // route changes the generator's output delay when the Aux disconnects.
+        if by_output {
+            mixer.output = Route::None;
+        } else {
+            mixer.mute = true;
+            mixer.sends[0].as_mut().unwrap().mute = true;
+        }
+        let mut by_lane = m.session.clone();
+        by_lane.track_mut(m.vox).unwrap().lane_mut(&AutoParam::Mute).set_point(0, 1.0);
+        let [want, got] = [nothing, by_lane].map(|s| {
+            play(s, |at, s| {
+                if at == 2 * LATE {
+                    s.track_mut(m.aux).unwrap().mixer.input = Route::None;
+                }
+            })
+        });
+        assert!(want.iter().flatten().any(|x| x.abs() > 0.05), "the tone is heard, by output {by_output}");
+        assert_eq!(differs(&want, &got), None, "by output {by_output}");
+    }
+}
+
+/// Two returns, of which one plays into the other, too, and is late. The mute lane shuts the send to the second one where
+/// its volume jumps. Playback has other blocks than a bounce, but sounds the same.
+#[test]
+fn a_mute_lane_on_a_send_sounds_the_same_in_a_bounce_as_in_playback() {
+    let mut m = mix();
+    let s = &mut m.session;
+    let reverb = Route::Bus(s.busses[0].id);
+    let bus = Route::Bus(s.add_bus("Echo", ChannelFormat::Stereo));
+    let echo = s.add_track(TrackKind::Aux, ChannelFormat::Stereo, Some("Echo"));
+    let e = &mut s.track_mut(echo).unwrap().mixer;
+    (e.input, e.output, e.inserts[0]) = (bus.clone(), reverb, Some(delay(LATE)));
+    let cut = JUMP as i64 + 10;
+    let vox = s.track_mut(m.vox).unwrap();
+    vox.mixer.output = Route::None;
+    let mut send = SendSlot::new(bus);
+    send.level_db = 0.0;
+    vox.mixer.sends[1] = Some(send);
+    let mute = vox.lane_mut(&AutoParam::SendMute(0));
+    mute.set_point(0, 0.0);
+    mute.set_point(cut, 1.0);
+    let volume = s.track_mut(m.aux).unwrap().lane_mut(&AutoParam::Volume);
+    volume.set_point(cut - 1, -60.0);
+    volume.set_point(cut, 0.0);
+    let [played, bounced] = [BLOCK, 1_024].map(|block| render_range(s, Range::new(0, LEN as i64), block));
+    assert!(played[0][LEN - 1] > played[0][0] + 0.05, "the jump is heard");
+    assert_eq!(differs(&played, &bounced), None);
+}
+
 /// The level of a send is read at every sample, so it may move anywhere in a block, by any delay.
 #[test]
 fn a_moving_send_level_acts_where_it_is_drawn_behind_a_plugin_that_is_late() {
@@ -293,17 +464,218 @@ fn the_meters_tell_how_late_the_sound_is_at_the_fader_and_at_the_sends() {
     for id in [m.vox, m.aux, m.master] {
         s.track_mut(id).unwrap().mixer.inserts[0] = Some(delay(LATE));
     }
-    let mut eng = MixEngine::new(48_000.0, BLOCK);
-    let mut out = vec![vec![0.0f32; BLOCK]; 2];
-    for block in 0..2 {
-        eng.render(s, (block * BLOCK) as i64, BLOCK, &mut out);
+    // Path compensation waits after the dry taps, at the destination.
+    // Strip fallback delays the dry audio before evaluating the sends.
+    for fallback in [false, true] {
+        let mut eng = MixEngine::new(48_000.0, BLOCK);
+        if fallback {
+            eng.set_path_pdc_controlled();
+        }
+        let mut out = vec![vec![0.0f32; BLOCK]; 2];
+        for block in 0..=LATE / BLOCK {
+            eng.render(s, (block * BLOCK) as i64, BLOCK, &mut out);
+            let late = |id| {
+                let late = eng.meters[&id].late;
+                [late.fader, late.pre_fader_sends, late.post_fader_sends]
+            };
+            let delay = LATE as i64;
+            assert_eq!(late(m.vox), [delay; 3]);
+            assert_eq!(late(dry), if fallback { [0, delay, delay] } else { [0; 3] });
+            // The return follows its bus plus its own insert even during preroll.
+            assert_eq!(late(m.aux)[0], 2 * delay);
+            assert_eq!(late(m.master)[0], 3 * delay);
+        }
     }
-    let late = |id| {
-        let late = eng.meters[&id].late;
-        [late.fader, late.pre_fader_sends, late.post_fader_sends].map(|x| x / LATE as i64)
-    };
-    assert_eq!(late(m.vox), [1, 1, 1]);
-    assert_eq!(late(dry), [0, 1, 1]);
-    assert_eq!(late(m.aux)[0], 2);
-    assert_eq!(late(m.master)[0], 3);
+}
+
+#[test]
+fn return_tails_and_their_folder_follow_the_drawn_cut() {
+    const ECHO: usize = 12_000;
+    const CUT: usize = 18_000;
+    let mut s = Session::default();
+    s.edit.click = false;
+    let input = s.add_bus("Echo input", ChannelFormat::Stereo);
+    let group = s.add_bus("Group", ChannelFormat::Stereo);
+    let [source, other, voice] = ["Source", "Latency", "Voice"].map(|name| s.add_track(TrackKind::Audio, ChannelFormat::Stereo, Some(name)));
+    for (id, key, ch, len) in [(source, SourceId(901), 0, ECHO), (voice, SourceId(902), 1, 2 * ECHO)] {
+        let mut channels = vec![vec![0.; len]; 2];
+        channels[ch].fill(0.25);
+        s.pool.insert(key, Arc::new(SourceAudio::new(AudioBuffer { sample_rate: 48_000, channels })));
+        let clip = s.new_clip_id();
+        s.track_mut(id).unwrap().playlist_mut().unwrap().clips.push(Clip::audio(clip, "steady", key, 0, 0, len as i64));
+    }
+    for id in [source, other] {
+        let mixer = &mut s.track_mut(id).unwrap().mixer;
+        mixer.output = Route::None;
+        mixer.sends[0] = Some(SendSlot { level_db: 0., ..SendSlot::new(Route::Bus(input)) });
+    }
+    let aux = s.add_track(TrackKind::Aux, ChannelFormat::Stereo, Some("Echo"));
+    let mut echo = Insert::new("mod_delay");
+    echo.params.insert("feedback".into(), 90.);
+    let mixer = &mut s.track_mut(aux).unwrap().mixer;
+    mixer.input = Route::Bus(input);
+    mixer.inserts[0] = Some(echo);
+    // The left channel carries only the echo after frame 12,000. The right
+    // carries a steady voice whose clock must survive a join with that tail.
+    for (folder, param, count, pdc) in [
+        (false, AutoParam::Mute, 0, true),
+        (false, AutoParam::Mute, 1, false),
+        (false, AutoParam::Mute, 1, true),
+        (false, AutoParam::Volume, 5, true),
+        (true, AutoParam::Mute, 1, true),
+    ] {
+        let mut doc = s.clone();
+        doc.edit.delay_compensation = pdc;
+        for slot in &mut doc.track_mut(other).unwrap().mixer.inserts[..count] {
+            *slot = Some(delay(480));
+        }
+        let target = if folder {
+            for id in [aux, voice] {
+                doc.track_mut(id).unwrap().mixer.output = Route::Bus(group);
+            }
+            let id = doc.add_track(TrackKind::Folder, ChannelFormat::Stereo, Some("Group"));
+            doc.track_mut(id).unwrap().mixer.input = Route::Bus(group);
+            id
+        } else {
+            aux
+        };
+        let lane = doc.track_mut(target).unwrap().lane_mut(&param);
+        lane.set_point(CUT as i64 - 1, 0.);
+        lane.set_point(CUT as i64, if param == AutoParam::Mute { 1. } else { -90. });
+        let out = render_range(&doc, Range::new(0, 2 * ECHO as i64), BLOCK);
+        let ends = [0, 1].map(|ch| out[ch].iter().rposition(|x| x.abs() > 0.02));
+        assert_eq!(ends, [Some(CUT - 1), Some(if folder { CUT - 1 } else { 2 * ECHO - 1 })], "{folder} {param:?} {count} {pdc}");
+    }
+}
+
+/// The track and its return in a folder, whose volume jumps.
+fn in_a_folder() -> Mix {
+    let mut m = mix();
+    let s = &mut m.session;
+    let bus = Route::Bus(s.add_bus("Stem", ChannelFormat::Stereo));
+    let folder = s.add_track(TrackKind::Folder, ChannelFormat::Stereo, Some("Stem"));
+    let f = s.track_mut(folder).unwrap();
+    f.mixer.input = bus.clone();
+    let volume = f.lane_mut(&AutoParam::Volume);
+    volume.set_point(JUMP as i64 - 1, -60.0);
+    volume.set_point(JUMP as i64, 0.0);
+    for id in [m.vox, m.aux] {
+        s.track_mut(id).unwrap().mixer.output = bus.clone();
+    }
+    m
+}
+
+/// A return that nothing is sent to has no say in where the curves of its folder act: the track in there plays on.
+#[test]
+fn a_curve_of_a_folder_acts_where_it_is_drawn_also_with_a_return_in_it_that_gets_nothing() {
+    let mut m = in_a_folder();
+    m.session.track_mut(m.vox).unwrap().mixer.sends[0].as_mut().unwrap().mute = true;
+    for (by_send, input) in [(false, true), (true, true), (false, false), (true, false)] {
+        let mut prompt = m.session.clone();
+        if !input {
+            prompt.track_mut(m.aux).unwrap().mixer.input = Route::None;
+        }
+        if by_send {
+            let mixer = &mut prompt.track_mut(m.aux).unwrap().mixer;
+            let mut send = SendSlot::new(std::mem::replace(&mut mixer.output, Route::Main));
+            send.level_db = 0.0;
+            mixer.sends[0] = Some(send);
+        }
+        let mut late = prompt.clone();
+        late.track_mut(m.vox).unwrap().mixer.inserts[0] = Some(delay(LATE));
+        let [want, got] = [&prompt, &late].map(|s| render_range(s, Range::new(0, LEN as i64), BLOCK));
+        assert!(want[0][JUMP] > want[0][JUMP - 1] + 0.05, "the jump is heard");
+        assert_eq!(differs(&want, &got), None, "the return plays into the folder by a send: {by_send}, it has an input: {input}");
+    }
+}
+
+/// Plays `s` from the start, block by block. Before each block, `edit` gets its position and may change the session.
+fn play(s: Session, edit: impl Fn(usize, &mut Session)) -> Vec<Vec<f32>> {
+    play_with_fallback(s, false, edit)
+}
+
+fn play_with_fallback(mut s: Session, fallback: bool, edit: impl Fn(usize, &mut Session)) -> Vec<Vec<f32>> {
+    let mut eng = MixEngine::new(48_000.0, BLOCK);
+    if fallback {
+        eng.set_path_pdc_controlled();
+    }
+    let mut heard = vec![Vec::new(); 2];
+    for at in (0..LEN).step_by(BLOCK) {
+        edit(at, &mut s);
+        let mut out = vec![vec![0.0f32; BLOCK]; 2];
+        eng.render(&s, at as i64, BLOCK, &mut out);
+        heard.iter_mut().zip(out).for_each(|(h, o)| h.extend(o));
+    }
+    heard
+}
+
+/// The return keeps the delay of what went in last. When the plugin that made it late is switched off, the track isn't late
+/// any more, and the curves of the folder go by the track.
+#[test]
+fn a_curve_of_a_folder_acts_where_it_is_drawn_after_a_late_plugin_is_switched_off_beside_a_silent_return() {
+    let mut m = in_a_folder();
+    for id in [m.vox, m.aux] {
+        m.session.track_mut(id).unwrap().mixer.inserts[0] = Some(delay(LATE));
+    }
+    for input_taken in [false, true] {
+        let [want, got] = [0, 2 * LATE].map(|off_from| {
+            play(m.session.clone(), |at, s| {
+                let silent = at >= 2 * LATE;
+                if silent && input_taken {
+                    s.track_mut(m.aux).unwrap().mixer.input = Route::None;
+                }
+                let vox = &mut s.track_mut(m.vox).unwrap().mixer;
+                vox.inserts[0].as_mut().unwrap().bypass = at >= off_from;
+                vox.sends[0].as_mut().unwrap().mute = silent && !input_taken;
+            })
+        });
+        let [want, got] = [want, got].map(|heard| heard.iter().map(|c| c[JUMP..].to_vec()).collect::<Vec<_>>());
+        assert!(want[0][LEN - JUMP - 1] > want[0][0] + 0.05, "the jump is heard");
+        assert_eq!(differs(&want, &got), None, "the return has no input any more: {input_taken}");
+    }
+}
+
+/// When nothing else plays into the folder, its curves go by the return. This one plays a tone of its own, which a plugin
+/// makes late from some block on.
+#[test]
+fn a_curve_of_a_folder_acts_where_it_is_drawn_when_only_a_return_that_gets_nothing_plays_into_it() {
+    let mut m = in_a_folder();
+    let vox = &mut m.session.track_mut(m.vox).unwrap().mixer;
+    (vox.output, vox.mute) = (Route::Main, true);
+    let aux = &mut m.session.track_mut(m.aux).unwrap().mixer;
+    (aux.inserts[0], aux.inserts[1]) = (Some(Insert::new("signal_generator")), Some(delay(LATE)));
+    // The prepared path counts this single insert once. The legacy
+    // renderer also waits at the folder. Compare the entire waveform in both.
+    for (fallback, wait) in [(false, LATE), (true, 2 * LATE)] {
+        // The folder waits as long as its slowest return.
+        let [want, got] = [(LEN, 0), (2 * LATE, wait)].map(|(late_from, by)| {
+            let heard = play_with_fallback(m.session.clone(), fallback, |at, s| {
+                s.track_mut(m.aux).unwrap().mixer.inserts[1].as_mut().unwrap().bypass = at < late_from;
+            });
+            heard.iter().map(|c| c[by + JUMP - BLOCK..by + LEN - 2 * LATE].to_vec()).collect::<Vec<_>>()
+        });
+        let loudest = |sound: &[f32]| sound.iter().fold(0.0f32, |m, x| m.max(x.abs()));
+        assert!(loudest(&want[0][BLOCK..]) > loudest(&want[0][..BLOCK]) + 0.05, "the jump is heard");
+        assert_eq!(differs(&want, &got), None);
+    }
+}
+
+/// Nor has one that is frozen: its render plays, but nothing goes into it. Without delay compensation the track is late
+/// and the render isn't.
+#[test]
+fn a_curve_of_a_folder_acts_on_the_same_sound_when_a_return_in_it_that_gets_nothing_is_frozen() {
+    let mut m = in_a_folder();
+    let vox = &mut m.session.track_mut(m.vox).unwrap().mixer;
+    // A monitored track has the return play live.
+    vox.input_monitor = false;
+    vox.sends[0].as_mut().unwrap().mute = true;
+    vox.inserts[0] = Some(delay(LATE));
+    for compensated in [true, false] {
+        m.session.edit.delay_compensation = compensated;
+        let mut frozen = m.session.clone();
+        super::freeze::freeze(&mut frozen, m.aux);
+        let [want, got] = [&m.session, &frozen].map(|s| render_range(s, Range::new(0, LEN as i64), BLOCK));
+        assert!(want[0][JUMP + LATE] > want[0][JUMP - 1] + 0.05, "the jump is heard");
+        assert_eq!(differs(&want, &got), None, "compensated: {compensated}");
+    }
 }

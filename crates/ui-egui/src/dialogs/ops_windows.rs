@@ -2,6 +2,7 @@
 //! Operations, MIDI Real-Time Properties and MIDI Track Offsets. Each is a small form over engine commands.
 
 use crate::SoundApp;
+use crate::controls::EditorUi as _;
 use crate::theme::Tokens;
 use egui::vec2;
 use serde_json::{Value, json};
@@ -12,6 +13,8 @@ use soundcraft_time::{MAX_POSITION, SampleRate, Samples};
 #[serde(default)]
 pub struct OpsState {
     pub beat_sensitivity: f32,
+    /// The note value whose lines keep a hit, as `event.beat_detective` takes it; empty keeps every hit.
+    pub beat_subdivision: String,
     pub beat_separate: bool,
     pub beat_set_tempo: bool,
     pub beat_result: String,
@@ -44,6 +47,12 @@ pub struct OpsState {
     pub quant_swing: f64,
     pub transpose: i64,
     pub velocity_add: i64,
+    /// Humanize: how far each property may move either way (velocity steps, timing ticks, duration %
+    /// of each note's length; 0 leaves it alone), and the seed the preview and the next Apply use.
+    pub humanize_velocity: i64,
+    pub humanize_timing: i64,
+    pub humanize_duration: i64,
+    pub humanize_seed: u64,
     /// Change Duration: which way ("scale", "set" or "legato"), and the value of each.
     pub duration_mode: String,
     pub duration_scale: f64,
@@ -58,6 +67,11 @@ pub struct OpsState {
     pub rtp_targets: Vec<soundcraft_model::TrackId>,
     pub rtp_loaded: Option<RtpValues>,
     pub identify_bars: u32,
+    pub identify_beats: u32,
+    pub identify_meter_num: u32,
+    pub identify_meter_den: u32,
+    /// The span's start and the session meter the meter fields were last read from.
+    pub identify_meter_sel: Option<(i64, u32, u32)>,
     /// The MIDI Track Offset being dragged and its value so far: the track gets it on release, so
     /// playback jumps once instead of at every step of the drag.
     #[serde(skip)]
@@ -72,6 +86,7 @@ impl Default for OpsState {
     fn default() -> Self {
         OpsState {
             beat_sensitivity: 0.5,
+            beat_subdivision: String::new(),
             beat_separate: true,
             beat_set_tempo: false,
             beat_result: String::new(),
@@ -94,6 +109,10 @@ impl Default for OpsState {
             quant_swing: 0.0,
             transpose: 12,
             velocity_add: 10,
+            humanize_velocity: 10,
+            humanize_timing: 0,
+            humanize_duration: 10,
+            humanize_seed: 0,
             duration_mode: "scale".into(),
             duration_scale: 50.0,
             duration_note: "1/16".into(),
@@ -105,6 +124,10 @@ impl Default for OpsState {
             rtp_targets: Vec::new(),
             rtp_loaded: None,
             identify_bars: 1,
+            identify_beats: 0,
+            identify_meter_num: 4,
+            identify_meter_den: 4,
+            identify_meter_sel: None,
             offset_drag: None,
             offset_drag_void: false,
         }
@@ -125,10 +148,10 @@ fn result_line(ui: &mut egui::Ui, r: &Result<Value, String>) {
     match r {
         Ok(v) => {
             let s = v.to_string();
-            ui.label(egui::RichText::new(clip(s, 160)).small().color(Tokens::current().counter_text));
+            ui.add(crate::controls::report_text(egui::RichText::new(clip(s, 160)).small().color(Tokens::current().counter_text)));
         }
         Err(e) => {
-            ui.label(egui::RichText::new(e).small().color(Tokens::current().rec));
+            ui.add(crate::controls::report_text(egui::RichText::new(e).small().color(Tokens::current().rec)));
         }
     }
 }
@@ -138,11 +161,25 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
     tempo_ops(app, ctx);
     time_ops(app, ctx);
     midi_ops(app, ctx);
+    crate::input_quantize::window(app, ctx);
     rtp(app, ctx);
     midi_track_offsets(app, ctx);
 }
 
 impl OpsState {
+    /// Forget a Change Meter draft read from the session that was just replaced. Returns whether
+    /// the Time Operations window was showing it, so the caller can close that window.
+    pub(crate) fn discard_meter_draft(&mut self) -> bool {
+        let defaults = OpsState::default();
+        self.meter_num = defaults.meter_num;
+        self.meter_den = defaults.meter_den;
+        let showing = self.time_op == "change meter";
+        if showing {
+            self.time_op = defaults.time_op;
+        }
+        showing
+    }
+
     /// An offset being dragged belongs to the old session's track (the new one can have the same id), or to a track
     /// Undo or Redo may have replaced by another with its id. The drag itself goes on until the pointer is let go,
     /// but it sets nothing.
@@ -170,21 +207,21 @@ impl OpsState {
 fn beat_analysis_range(ui: &mut egui::Ui, app: &mut SoundApp) -> Option<(Samples, Samples)> {
     let captured = ui
         .horizontal(|ui| {
-            let captured = ui.button(crate::localization::text("Capture Selection")).clicked();
+            let captured = ui.action(crate::localization::text("Capture Selection")).clicked();
             if captured {
                 let selection = app.engine.session().edit.selection;
                 app.ops.set_beat_analysis_bounds(selection.start, selection.end);
                 app.ops.beat_range_initialized = true;
             }
-            ui.label(crate::localization::text("Samples"));
+            ui.caption(crate::localization::text("Samples"));
             captured
         })
         .inner;
     for (label, value) in [("Start", &mut app.ops.beat_start), ("End", &mut app.ops.beat_end)] {
         let changed = ui
             .horizontal(|ui| {
-                let label = ui.label(crate::localization::text(label));
-                ui.add(egui::TextEdit::singleline(value).desired_width(120.0)).labelled_by(label.id).changed()
+                let label = ui.caption(crate::localization::text(label));
+                ui.add(crate::controls::Input::new(value).desired_width(120.0)).labelled_by(label.id).changed()
             })
             .inner;
         if changed {
@@ -218,7 +255,7 @@ fn beat_analysis_range(ui: &mut egui::Ui, app: &mut SoundApp) -> Option<(Samples
     match range {
         Ok(range) => Some(range),
         Err(error) => {
-            ui.label(error.guidance());
+            ui.add(crate::controls::report_text(error.guidance()));
             None
         }
     }
@@ -288,49 +325,127 @@ fn beat_detective(app: &mut SoundApp, ctx: &egui::Context) {
             }
         }
     }
-    let shown = egui::Window::new(crate::localization::text("Beat Analysis"))
-        .id(egui::Id::unique("Beat Analysis"))
-        .open(&mut open)
-        .default_size(vec2(360.0, 220.0))
-        .show(ctx, |ui| {
-            ui.label(crate::localization::text("Analyses the captured range on the selected tracks."));
-            let range = beat_analysis_range(ui, app);
-            ui.add(egui::Slider::new(&mut app.ops.beat_sensitivity, 0.0..=1.0).text(crate::localization::text("Sensitivity")));
-            crate::widgets::checkbox(ui, &mut app.ops.beat_separate, crate::localization::text("Separate clips at detected beats"));
-            crate::widgets::checkbox(ui, &mut app.ops.beat_set_tempo, crate::localization::text("Set the session tempo from the beats"));
-            ui.horizontal(|ui| {
-                let analyze = ui.add_enabled(range.is_some(), egui::Button::new(crate::localization::text("Analyze"))).clicked();
-                let apply =
-                    ui.add_enabled(range.is_some(), egui::Button::new(egui::RichText::new(crate::localization::text("Apply")).strong())).clicked();
-                if let Some((start, end)) = range.filter(|_| analyze || apply) {
-                    let r = app.run(
-                        "event.beat_detective",
-                        json!({
-                            "start": start, "end": end, "sensitivity": app.ops.beat_sensitivity,
-                            "separate": apply && app.ops.beat_separate, "set_tempo": apply && app.ops.beat_set_tempo,
-                        }),
-                    );
-                    app.ops.beat_result = r.map_or_else(|e| e, |v| v.to_string());
+    let window = egui::Window::new(crate::localization::text("Beat Analysis")).id(egui::Id::unique("Beat Analysis")).default_size(vec2(360.0, 220.0));
+    crate::os_dialog::tool(ctx, window, &mut open, "Beat Analysis", crate::os_dialog::Size::Free(vec2(360.0, 220.0), egui::Vec2::ZERO), |ui| {
+        ui.caption(crate::localization::text("Analyses the captured range on the selected tracks."));
+        let range = beat_analysis_range(ui, app);
+        if crate::controls::slider(ui, &mut app.ops.beat_sensitivity, 0.0..=1.0, crate::localization::text("Sensitivity")).changed() {
+            app.ops.beat_result.clear();
+        }
+        if subdivision_menu(ui, &mut app.ops.beat_subdivision) {
+            app.ops.beat_result.clear();
+        }
+        crate::widgets::checkbox(ui, &mut app.ops.beat_separate, crate::localization::text("Separate clips at detected beats"));
+        crate::widgets::checkbox(ui, &mut app.ops.beat_set_tempo, crate::localization::text("Set the session tempo from the beats"));
+        ui.horizontal(|ui| {
+            let analyze = ui.add_enabled_control(range.is_some(), crate::controls::Action::new(crate::localization::text("Analyze"))).clicked();
+            let apply = ui
+                .add_enabled_control(range.is_some(), crate::controls::Action::new(egui::RichText::new(crate::localization::text("Apply")).strong()))
+                .clicked();
+            if let Some((start, end)) = range.filter(|_| analyze || apply) {
+                let mut p = json!({
+                    "start": start, "end": end, "sensitivity": app.ops.beat_sensitivity,
+                    "separate": apply && app.ops.beat_separate, "set_tempo": apply && app.ops.beat_set_tempo,
+                });
+                if !app.ops.beat_subdivision.is_empty() {
+                    p["subdivision"] = json!(app.ops.beat_subdivision);
                 }
-            });
-            ui.separator();
-            ui.horizontal(|ui| {
-                ui.label(crate::localization::text("Identify Beat: selection (or up to the cursor) is"));
-                ui.add(egui::DragValue::new(&mut app.ops.identify_bars).range(1..=64))
-                    .accessible_name(crate::localization::text("Identify beat bars"));
-                ui.label(crate::localization::text("bar(s)"));
-                if ui.button(crate::localization::text("Set Tempo")).clicked() {
-                    let r = app.run("event.identify_beat", json!({"bars": app.ops.identify_bars}));
-                    app.ops.beat_result = r.map_or_else(|e| e, |v| v.to_string());
-                }
-            });
-            if !app.ops.beat_result.is_empty() {
-                let s = app.ops.beat_result.clone();
-                ui.label(egui::RichText::new(clip(s, 300)).small());
+                let r = app.run("event.beat_detective", p);
+                app.ops.beat_result = r.map_or_else(|e| e, |v| v.to_string());
             }
         });
-    crate::panels::escape_window(ctx, &shown, &mut open);
+        ui.rule();
+        // The meter fields mirror the meter where the measured span starts (on open and whenever
+        // that start or that meter changes), so untouched controls send the meter already
+        // there and Set Tempo writes no redundant meter event.
+        let (span_start, meter_num, meter_den) = identify_meter(app);
+        sync_identify_meter_fields(&mut app.ops, span_start, meter_num, meter_den);
+        ui.horizontal(|ui| {
+            ui.caption(crate::localization::text("Identify Beat: selection (or up to the cursor) is"));
+            ui.add(crate::controls::Number::new(&mut app.ops.identify_bars).range(0..=999))
+                .accessible_name(crate::localization::text("Identify beat bars"));
+            ui.caption(crate::localization::text("bar(s)"));
+            ui.add(crate::controls::Number::new(&mut app.ops.identify_beats).range(0..=63))
+                .accessible_name(crate::localization::text("Identify beat beats"));
+            ui.caption(crate::localization::text("beat(s) at"));
+            ui.add(crate::controls::Number::new(&mut app.ops.identify_meter_num).range(1..=64))
+                .accessible_name(crate::localization::text("Identify meter numerator"));
+            ui.caption(crate::localization::text("/"));
+            let den = crate::controls::Picker::new("identify_den").selected_text(app.ops.identify_meter_den.to_string()).show_ui(ui, |ui| {
+                for d in [2u32, 4, 8, 16] {
+                    ui.choose(&mut app.ops.identify_meter_den, d, d.to_string());
+                }
+            });
+            den.response.accessible_name(crate::localization::text("Identify meter denominator"));
+            if ui.action(crate::localization::text("Set Tempo")).clicked() {
+                let mut p = json!({"bars": app.ops.identify_bars, "beats": app.ops.identify_beats});
+                if app.ops.identify_meter_num != meter_num || app.ops.identify_meter_den != meter_den {
+                    p["numerator"] = json!(app.ops.identify_meter_num);
+                    p["denominator"] = json!(app.ops.identify_meter_den);
+                }
+                let r = app.run("event.identify_beat", p);
+                app.ops.beat_result = r.map_or_else(|e| e, |v| v.to_string());
+            }
+        });
+        if !app.ops.beat_result.is_empty() {
+            let s = app.ops.beat_result.clone();
+            ui.add(crate::controls::report_text(egui::RichText::new(clip(s, 300)).small()));
+        }
+    });
     app.ui.show_beat_detective = open;
+}
+
+/// Which hits Beat Analysis keeps: every one, or those on a note value, straight, dotted or triplet.
+fn subdivision_menu(ui: &mut egui::Ui, value: &mut String) -> bool {
+    use crate::localization::text;
+    use crate::toolbar::{note_value_id, note_value_name};
+    use soundcraft_time::NoteValue;
+    let notes = [NoteValue::Quarter, NoteValue::Eighth, NoteValue::Sixteenth, NoteValue::ThirtySecond];
+    let options = notes.into_iter().flat_map(|note| {
+        let name = note_value_name(note);
+        [
+            (note_value_id(note).to_owned(), name.to_owned()),
+            (format!("{}.", note_value_id(note)), crate::localized_format!("{value}, dotted", value = name)),
+            (format!("{}t", note_value_id(note)), crate::localized_format!("{value}, triplet", value = name)),
+        ]
+    });
+    let options: Vec<(String, String)> = std::iter::once((String::new(), text("Every hit").to_owned())).chain(options).collect();
+    let shown = options.iter().find(|(id, _)| id == value).or(options.first()).map(|(_, name)| name.clone()).unwrap_or_default();
+    let mut changed = false;
+    ui.horizontal(|ui| {
+        let label = ui.caption(text("Subdivision"));
+        ui.spacing_mut().combo_height = 320.0;
+        let menu = crate::controls::Picker::new("beat_subdivision").width(140.0).selected_text(shown).show_ui(ui, |ui| {
+            for (id, name) in options {
+                if ui.choose(value, id, name).changed() {
+                    changed = true;
+                }
+            }
+        });
+        menu.response.labelled_by(label.id).on_hover_text(text("Keeps the hit nearest each line of this note value, by the session's tempo"));
+    });
+    changed
+}
+
+/// Where Identify Beat's span starts, in ticks, and the session meter there. With only a cursor that is the last
+/// tempo change before it, not the cursor.
+fn identify_meter(app: &SoundApp) -> (i64, u32, u32) {
+    let s = app.engine.session();
+    let start = soundcraft_engine::cmd::identify_start_tick(&app.engine)
+        .unwrap_or_else(|| s.tempo.samples_to_ticks(s.edit.selection.start.max(0), s.sample_rate));
+    let m = s.tempo.meter_at_tick(start);
+    (start, m.numerator, m.denominator)
+}
+
+/// Reload the Identify Beat meter only when the span's start or the session meter there
+/// changes; otherwise a user's edits survive frames and closing/reopening the window.
+fn sync_identify_meter_fields(ops: &mut OpsState, span_start: i64, meter_num: u32, meter_den: u32) {
+    let key = (span_start, meter_num, meter_den);
+    if ops.identify_meter_sel != Some(key) {
+        ops.identify_meter_num = meter_num;
+        ops.identify_meter_den = meter_den;
+        ops.identify_meter_sel = Some(key);
+    }
 }
 
 /// Command the Tempo Operations Apply button sends. Stretch uses `factor = start / end`
@@ -355,39 +470,43 @@ fn tempo_ops(app: &mut SoundApp, ctx: &egui::Context) {
     if !open {
         return;
     }
-    let shown = egui::Window::new(crate::localization::text("Tempo Operations"))
-        .id(egui::Id::unique("Tempo Operations"))
-        .open(&mut open)
-        .default_size(vec2(360.0, 200.0))
-        .show(ctx, |ui| {
-            egui::ComboBox::from_label(crate::localization::text("Curve")).selected_text(crate::localization::text(&app.ops.tempo_curve)).show_ui(
-                ui,
-                |ui| {
-                    for c in ["constant", "linear", "parabolic", "s-curve", "scale", "stretch"] {
-                        ui.selectable_value(&mut app.ops.tempo_curve, c.to_string(), crate::localization::text(c));
-                    }
-                },
-            );
-            ui.add(egui::DragValue::new(&mut app.ops.tempo_start).range(5.0..=999.0).prefix(crate::localization::text("start bpm ")))
-                .accessible_name(crate::localization::text("Start tempo (BPM)"));
-            ui.add(egui::DragValue::new(&mut app.ops.tempo_end).range(5.0..=999.0).prefix(crate::localization::text("end bpm ")))
-                .accessible_name(crate::localization::text("End tempo (BPM)"));
-            ui.label(
+    let window =
+        egui::Window::new(crate::localization::text("Tempo Operations")).id(egui::Id::unique("Tempo Operations")).default_size(vec2(360.0, 200.0));
+    crate::os_dialog::tool(ctx, window, &mut open, "Tempo Operations", crate::os_dialog::Size::Free(vec2(360.0, 200.0), egui::Vec2::ZERO), |ui| {
+        crate::controls::Picker::from_label(crate::localization::text("Curve"))
+            .selected_text(crate::localization::text(&app.ops.tempo_curve))
+            .show_ui(ui, |ui| {
+                for c in ["constant", "linear", "parabolic", "s-curve", "scale", "stretch"] {
+                    ui.choose(&mut app.ops.tempo_curve, c.to_string(), crate::localization::text(c));
+                }
+            });
+        ui.horizontal(|ui| {
+            let label = ui.caption(crate::localization::text("start bpm "));
+            ui.add(crate::controls::Number::new(&mut app.ops.tempo_start).range(5.0..=999.0)).labelled_by(label.id)
+        })
+        .inner
+        .accessible_name(crate::localization::text("Start tempo (BPM)"));
+        ui.horizontal(|ui| {
+            let label = ui.caption(crate::localization::text("end bpm "));
+            ui.add(crate::controls::Number::new(&mut app.ops.tempo_end).range(5.0..=999.0)).labelled_by(label.id)
+        })
+        .inner
+        .accessible_name(crate::localization::text("End tempo (BPM)"));
+        ui.caption(
             egui::RichText::new(crate::localization::text(
                 "Applies across the edit selection (constant: at the insertion point; scale: factor = end / start; stretch: factor = start / end).",
             ))
             .small(),
         );
-            if app.ops.tempo_curve == "scale" && app.engine.session().edit.selection.is_empty() {
-                ui.label(egui::RichText::new(crate::localization::text("Nothing is selected: changes every tempo of the session.")).small());
-            }
-            if ui.button(egui::RichText::new(crate::localization::text("Apply")).strong()).clicked() {
-                let (id, p) = tempo_ops_apply(&app.ops.tempo_curve, app.ops.tempo_start, app.ops.tempo_end);
-                let r = app.run(id, p);
-                result_line(ui, &r);
-            }
-        });
-    crate::panels::escape_window(ctx, &shown, &mut open);
+        if app.ops.tempo_curve == "scale" && app.engine.session().edit.selection.is_empty() {
+            ui.caption(egui::RichText::new(crate::localization::text("Nothing is selected: changes every tempo of the session.")).small());
+        }
+        if ui.action(egui::RichText::new(crate::localization::text("Apply")).strong()).clicked() {
+            let (id, p) = tempo_ops_apply(&app.ops.tempo_curve, app.ops.tempo_start, app.ops.tempo_end);
+            let r = app.run(id, p);
+            result_line(ui, &r);
+        }
+    });
     app.ui.show_tempo_ops = open;
 }
 
@@ -398,53 +517,49 @@ fn time_ops(app: &mut SoundApp, ctx: &egui::Context) {
     if !open {
         return;
     }
-    let shown = egui::Window::new(crate::localization::text("Time Operations"))
-        .id(egui::Id::unique("Time Operations"))
-        .open(&mut open)
-        .default_size(vec2(360.0, 200.0))
-        .show(ctx, |ui| {
-            egui::ComboBox::from_label(crate::localization::text("Operation")).selected_text(crate::localization::text(&app.ops.time_op)).show_ui(
-                ui,
-                |ui| {
-                    for c in ["insert", "cut", "change meter", "move song start"] {
-                        ui.selectable_value(&mut app.ops.time_op, c.to_string(), crate::localization::text(c));
-                    }
-                },
-            );
-            match app.ops.time_op.as_str() {
-                "change meter" => {
-                    ui.horizontal(|ui| {
-                        ui.add(egui::DragValue::new(&mut app.ops.meter_num).range(1..=64))
-                            .accessible_name(crate::localization::text("Meter numerator"));
-                        ui.label(crate::localization::text("/"));
-                        let den = egui::ComboBox::from_id_salt("den").selected_text(app.ops.meter_den.to_string()).show_ui(ui, |ui| {
-                            for d in [2u32, 4, 8, 16] {
-                                ui.selectable_value(&mut app.ops.meter_den, d, d.to_string());
-                            }
-                        });
-                        den.response.accessible_name(crate::localization::text("Meter denominator"));
+    let window =
+        egui::Window::new(crate::localization::text("Time Operations")).id(egui::Id::unique("Time Operations")).default_size(vec2(360.0, 200.0));
+    crate::os_dialog::tool(ctx, window, &mut open, "Time Operations", crate::os_dialog::Size::Free(vec2(360.0, 200.0), egui::Vec2::ZERO), |ui| {
+        crate::controls::Picker::from_label(crate::localization::text("Operation"))
+            .selected_text(crate::localization::text(&app.ops.time_op))
+            .show_ui(ui, |ui| {
+                for c in ["insert", "cut", "change meter", "move song start"] {
+                    ui.choose(&mut app.ops.time_op, c.to_string(), crate::localization::text(c));
+                }
+            });
+        match app.ops.time_op.as_str() {
+            "change meter" => {
+                ui.horizontal(|ui| {
+                    ui.add(crate::controls::Number::new(&mut app.ops.meter_num).range(1..=64))
+                        .accessible_name(crate::localization::text("Meter numerator"));
+                    ui.caption(crate::localization::text("/"));
+                    let den = crate::controls::Picker::new("den").selected_text(app.ops.meter_den.to_string()).show_ui(ui, |ui| {
+                        for d in [2u32, 4, 8, 16] {
+                            ui.choose(&mut app.ops.meter_den, d, d.to_string());
+                        }
                     });
-                }
-                "insert" => {
-                    ui.add(egui::DragValue::new(&mut app.ops.time_seconds).range(0.0..=3600.0).suffix(" s"))
-                        .accessible_name(crate::localization::text("Time (seconds)"));
-                }
-                _ => {
-                    ui.label(egui::RichText::new(crate::localization::text("Uses the edit selection.")).small());
-                }
+                    den.response.accessible_name(crate::localization::text("Meter denominator"));
+                });
             }
-            if ui.button(egui::RichText::new(crate::localization::text("Apply")).strong()).clicked() {
-                let at = app.engine.session().edit.selection.start;
-                let r = match app.ops.time_op.as_str() {
-                    "insert" => app.run("event.insert_time", json!({"start": at, "length": {"seconds": app.ops.time_seconds}})),
-                    "cut" => app.run("event.cut_time", json!({})),
-                    "change meter" => app.run("event.meter", json!({"numerator": app.ops.meter_num, "denominator": app.ops.meter_den, "at": at})),
-                    _ => app.run("event.move_song_start", json!({"to": at})),
-                };
-                result_line(ui, &r);
+            "insert" => {
+                ui.add(crate::controls::Number::new(&mut app.ops.time_seconds).range(0.0..=3600.0).unit(" s"))
+                    .accessible_name(crate::localization::text("Time (seconds)"));
             }
-        });
-    crate::panels::escape_window(ctx, &shown, &mut open);
+            _ => {
+                ui.caption(egui::RichText::new(crate::localization::text("Uses the edit selection.")).small());
+            }
+        }
+        if ui.action(egui::RichText::new(crate::localization::text("Apply")).strong()).clicked() {
+            let at = app.engine.session().edit.selection.start;
+            let r = match app.ops.time_op.as_str() {
+                "insert" => app.run("event.insert_time", json!({"start": at, "length": {"seconds": app.ops.time_seconds}})),
+                "cut" => app.run("event.cut_time", json!({})),
+                "change meter" => app.run("event.meter", json!({"numerator": app.ops.meter_num, "denominator": app.ops.meter_den, "at": at})),
+                _ => app.run("event.move_song_start", json!({"to": at})),
+            };
+            result_line(ui, &r);
+        }
+    });
     app.ui.show_time_ops = open;
 }
 
@@ -468,82 +583,152 @@ fn midi_ops(app: &mut SoundApp, ctx: &egui::Context) {
     if !open {
         return;
     }
-    let shown = egui::Window::new(crate::localization::text("MIDI Operations"))
-        .id(egui::Id::unique("MIDI Operations"))
-        .open(&mut open)
-        .default_size(vec2(360.0, 220.0))
-        .show(ctx, |ui| {
-            egui::ComboBox::from_label(crate::localization::text("Operation")).selected_text(crate::localization::text(&app.ops.midi_op)).show_ui(
-                ui,
-                |ui| {
-                    for c in ["quantize", "transpose", "change velocity", "change duration", "flatten performance", "restore performance"] {
-                        ui.selectable_value(&mut app.ops.midi_op, c.to_string(), crate::localization::text(c));
+    let window =
+        egui::Window::new(crate::localization::text("MIDI Operations")).id(egui::Id::unique("MIDI Operations")).default_size(vec2(360.0, 220.0));
+    crate::os_dialog::tool(ctx, window, &mut open, "MIDI Operations", crate::os_dialog::Size::Free(vec2(360.0, 220.0), egui::Vec2::ZERO), |ui| {
+        crate::controls::Picker::from_label(crate::localization::text("Operation"))
+            .selected_text(crate::localization::text(&app.ops.midi_op))
+            .show_ui(ui, |ui| {
+                for c in ["quantize", "transpose", "change velocity", "change duration", "humanize", "flatten performance", "restore performance"] {
+                    ui.choose(&mut app.ops.midi_op, c.to_string(), crate::localization::text(c));
+                }
+            });
+        match app.ops.midi_op.as_str() {
+            "quantize" => {
+                crate::controls::Picker::from_label(crate::localization::text("Grid")).selected_text(app.ops.quant_grid.clone()).show_ui(ui, |ui| {
+                    for g in ["1/4", "1/8", "1/8t", "1/16", "1/16t", "1/32"] {
+                        ui.choose(&mut app.ops.quant_grid, g.to_string(), g);
                     }
-                },
-            );
-            match app.ops.midi_op.as_str() {
+                });
+                crate::controls::slider(ui, &mut app.ops.quant_strength, 0.0..=100.0, crate::localization::text("Strength %"));
+                crate::controls::slider(ui, &mut app.ops.quant_swing, 0.0..=100.0, crate::localization::text("Swing %"));
+            }
+            "transpose" => {
+                crate::controls::slider(ui, &mut app.ops.transpose, -48..=48, crate::localization::text("Semitones"));
+            }
+            "change velocity" => {
+                crate::controls::slider(ui, &mut app.ops.velocity_add, -127..=127, crate::localization::text("Add"));
+            }
+            "change duration" => {
+                let current = DURATION_MODES.iter().find(|(mode, _)| *mode == app.ops.duration_mode).unwrap_or(&DURATION_MODES[0]).1;
+                crate::controls::Picker::from_label(crate::localization::text("Change")).selected_text(crate::localization::text(current)).show_ui(
+                    ui,
+                    |ui| {
+                        for (mode, label) in DURATION_MODES {
+                            ui.choose(&mut app.ops.duration_mode, mode.to_string(), crate::localization::text(label));
+                        }
+                    },
+                );
+                match app.ops.duration_mode.as_str() {
+                    "set" => {
+                        crate::controls::Picker::from_label(crate::localization::text("Length"))
+                            .selected_text(app.ops.duration_note.clone())
+                            .show_ui(ui, |ui| {
+                                for (note, _) in NOTE_LENGTHS {
+                                    ui.choose(&mut app.ops.duration_note, note.to_string(), note);
+                                }
+                            });
+                    }
+                    "legato" => {
+                        crate::controls::slider(ui, &mut app.ops.duration_gap, 0..=480, crate::localization::text("Gap (ticks)"));
+                    }
+                    _ => {
+                        crate::controls::duration_slider(ui, &mut app.ops.duration_scale, 10.0..=400.0, crate::localization::text("Length %"));
+                    }
+                }
+            }
+            "humanize" => {
+                humanize_controls(ui, &mut app.ops);
+            }
+            _ => {}
+        }
+        ui.caption(egui::RichText::new(crate::localization::text("Applies to the selected MIDI clips (or those under the selection).")).small());
+        if ui.action(egui::RichText::new(crate::localization::text("Apply")).strong()).clicked() {
+            let r = match app.ops.midi_op.as_str() {
                 "quantize" => {
-                    egui::ComboBox::from_label(crate::localization::text("Grid")).selected_text(app.ops.quant_grid.clone()).show_ui(ui, |ui| {
-                        for g in ["1/4", "1/8", "1/8t", "1/16", "1/16t", "1/32"] {
-                            ui.selectable_value(&mut app.ops.quant_grid, g.to_string(), g);
-                        }
-                    });
-                    ui.add(egui::Slider::new(&mut app.ops.quant_strength, 0.0..=100.0).text(crate::localization::text("Strength %")));
-                    ui.add(egui::Slider::new(&mut app.ops.quant_swing, 0.0..=100.0).text(crate::localization::text("Swing %")));
+                    app.run("event.quantize", json!({"grid": app.ops.quant_grid, "strength": app.ops.quant_strength, "swing": app.ops.quant_swing}))
                 }
-                "transpose" => {
-                    ui.add(egui::Slider::new(&mut app.ops.transpose, -48..=48).text(crate::localization::text("Semitones")));
-                }
-                "change velocity" => {
-                    ui.add(egui::Slider::new(&mut app.ops.velocity_add, -127..=127).text(crate::localization::text("Add")));
-                }
-                "change duration" => {
-                    let current = DURATION_MODES.iter().find(|(mode, _)| *mode == app.ops.duration_mode).unwrap_or(&DURATION_MODES[0]).1;
-                    egui::ComboBox::from_label(crate::localization::text("Change")).selected_text(crate::localization::text(current)).show_ui(
-                        ui,
-                        |ui| {
-                            for (mode, label) in DURATION_MODES {
-                                ui.selectable_value(&mut app.ops.duration_mode, mode.to_string(), crate::localization::text(label));
-                            }
-                        },
-                    );
-                    match app.ops.duration_mode.as_str() {
-                        "set" => {
-                            egui::ComboBox::from_label(crate::localization::text("Length")).selected_text(app.ops.duration_note.clone()).show_ui(
-                                ui,
-                                |ui| {
-                                    for (note, _) in NOTE_LENGTHS {
-                                        ui.selectable_value(&mut app.ops.duration_note, note.to_string(), note);
-                                    }
-                                },
-                            );
-                        }
-                        "legato" => {
-                            ui.add(egui::Slider::new(&mut app.ops.duration_gap, 0..=480).text(crate::localization::text("Gap (ticks)")));
-                        }
-                        _ => {
-                            ui.add(egui::Slider::new(&mut app.ops.duration_scale, 10.0..=400.0).text(crate::localization::text("Length %")));
-                        }
-                    }
-                }
-                _ => {}
-            }
-            ui.label(egui::RichText::new(crate::localization::text("Applies to the selected MIDI clips (or those under the selection).")).small());
-            if ui.button(egui::RichText::new(crate::localization::text("Apply")).strong()).clicked() {
-                let r = match app.ops.midi_op.as_str() {
-                    "quantize" => app
-                        .run("event.quantize", json!({"grid": app.ops.quant_grid, "strength": app.ops.quant_strength, "swing": app.ops.quant_swing})),
-                    "transpose" => app.run("event.transpose", json!({"semitones": app.ops.transpose})),
-                    "change velocity" => app.run("event.change_velocity", json!({"add": app.ops.velocity_add})),
-                    "change duration" => app.run("event.change_duration", duration_params(&app.ops)),
-                    "flatten performance" => app.run("event.flatten_performance", json!({})),
-                    _ => app.run("event.restore_performance", json!({})),
-                };
-                result_line(ui, &r);
-            }
-        });
-    crate::panels::escape_window(ctx, &shown, &mut open);
+                "transpose" => app.run("event.transpose", json!({"semitones": app.ops.transpose})),
+                "change velocity" => app.run("event.change_velocity", json!({"add": app.ops.velocity_add})),
+                "humanize" => apply_humanize(app, ctx, None),
+                "change duration" => app.run("event.change_duration", duration_params(&app.ops)),
+                "flatten performance" => app.run("event.flatten_performance", json!({})),
+                _ => app.run("event.restore_performance", json!({})),
+            };
+            result_line(ui, &r);
+        }
+    });
     app.ui.show_midi_ops = open;
+}
+
+/// The Humanize form shared by the MIDI Operations window and the MIDI Editor's toolbar: per
+/// property, how far it may move either way, where 0 leaves it alone. Returns the first slider, so a
+/// caller can move the focus into the form.
+pub(crate) fn humanize_controls(ui: &mut egui::Ui, ops: &mut OpsState) -> egui::Response {
+    egui::Grid::new("humanize_controls")
+        .num_columns(2)
+        .spacing([8.0, 6.0])
+        .show(ui, |ui| {
+            ui.caption(crate::localization::text("Velocity"));
+            let first =
+                ui.add(egui::Slider::new(&mut ops.humanize_velocity, 0..=64).prefix("± ")).accessible_name(crate::localization::text("Velocity"));
+            ui.end_row();
+            ui.caption(crate::localization::text("Timing"));
+            ui.add(egui::Slider::new(&mut ops.humanize_timing, 0..=120).prefix("± ").suffix(crate::localization::text(" ticks")))
+                .accessible_name(crate::localization::text("Timing"))
+                .on_hover_text(crate::localization::text("960 ticks = one quarter note"));
+            ui.end_row();
+            ui.caption(crate::localization::text("Duration"));
+            ui.add(egui::Slider::new(&mut ops.humanize_duration, 0..=50).prefix("± ").suffix(" %"))
+                .accessible_name(crate::localization::text("Duration"));
+            ui.end_row();
+            first
+        })
+        .inner
+}
+
+/// The `event.humanize` parameters for the form, plus `target` (`clip`, `indices`) when given: only
+/// the amounts above 0, or `None` when every one is 0 (so nothing would change).
+pub(crate) fn humanize_params(ops: &OpsState, target: Option<Value>) -> Option<Value> {
+    let mut p = serde_json::Map::new();
+    for (key, amount) in [("velocity", ops.humanize_velocity), ("timing", ops.humanize_timing), ("duration", ops.humanize_duration)] {
+        if amount > 0 {
+            p.insert(key.into(), json!(amount));
+        }
+    }
+    if p.is_empty() {
+        return None;
+    }
+    p.insert("seed".into(), json!(ops.humanize_seed));
+    if let Some(Value::Object(t)) = target {
+        p.extend(t);
+    }
+    Some(Value::Object(p))
+}
+
+/// Runs Humanize with the form's settings, on `target` (`clip`, `indices`) when given, else on the
+/// selected MIDI clips. A success moves the seed on, so Undo then Apply gives a new variation, and
+/// is announced rather than written to the status line: the change is in the notes, away from the
+/// focus, and a status-line message would stay after a later Humanize elsewhere or an Undo. A
+/// refusal goes to the status line until Humanize next succeeds, as [`SoundApp::run`] reports a
+/// command's errors.
+pub(crate) fn apply_humanize(app: &mut SoundApp, ctx: &egui::Context, target: Option<Value>) -> Result<Value, String> {
+    let Some(p) = humanize_params(&app.ops, target) else {
+        let e = crate::localization::text("Set velocity, timing or duration above 0.").to_string();
+        app.show_command_error_text("event.humanize", e.clone());
+        return Err(e);
+    };
+    let r = app.run("event.humanize", p);
+    if let Ok(v) = &r {
+        app.ops.humanize_seed = app.ops.humanize_seed.wrapping_add(1);
+        let done = if v["notes"] == 1 {
+            crate::localization::text("Humanized 1 note.").to_string()
+        } else {
+            crate::localized_format!("Humanized {n} notes.", n = v["notes"])
+        };
+        craft_ui::runtime::access::announce(ctx, done, craft_ui::runtime::access::Politeness::Polite);
+    }
+    r
 }
 
 fn rtp(app: &mut SoundApp, ctx: &egui::Context) {
@@ -553,28 +738,31 @@ fn rtp(app: &mut SoundApp, ctx: &egui::Context) {
     }
     let targets = app.engine.target_tracks();
     sync_rtp_form(&mut app.ops, app.engine.session(), targets, ctx.dragged_id().is_some());
-    let shown = egui::Window::new(crate::localization::text("MIDI Real-Time Properties"))
+    let window = egui::Window::new(crate::localization::text("MIDI Real-Time Properties"))
         .id(egui::Id::unique("MIDI Real-Time Properties"))
-        .open(&mut open)
-        .default_size(vec2(340.0, 200.0))
-        .show(ctx, |ui| {
-            ui.label(crate::localization::text("Non-destructive, applied at playback to the selected MIDI tracks."));
+        .default_size(vec2(340.0, 200.0));
+    crate::os_dialog::tool(
+        ctx,
+        window,
+        &mut open,
+        "MIDI Real-Time Properties",
+        crate::os_dialog::Size::Free(vec2(340.0, 200.0), egui::Vec2::ZERO),
+        |ui| {
+            ui.caption(crate::localization::text("Non-destructive, applied at playback to the selected MIDI tracks."));
             let mut changed = RtpChanged::default();
-            changed.velocity =
-                ui.add(egui::Slider::new(&mut app.ops.rtp_velocity, -127..=127).text(crate::localization::text("Velocity +"))).changed();
-            changed.transpose =
-                ui.add(egui::Slider::new(&mut app.ops.rtp_transpose, -48..=48).text(crate::localization::text("Transpose"))).changed();
+            changed.velocity = crate::controls::slider(ui, &mut app.ops.rtp_velocity, -127..=127, crate::localization::text("Velocity +")).changed();
+            changed.transpose = crate::controls::slider(ui, &mut app.ops.rtp_transpose, -48..=48, crate::localization::text("Transpose")).changed();
             changed.duration =
-                ui.add(egui::Slider::new(&mut app.ops.rtp_duration, 1.0..=400.0).text(crate::localization::text("Duration %"))).changed();
-            changed.delay = ui.add(egui::Slider::new(&mut app.ops.rtp_delay, -960..=960).text(crate::localization::text("Delay (ticks)"))).changed();
+                crate::controls::duration_slider(ui, &mut app.ops.rtp_duration, 1.0..=400.0, crate::localization::text("Duration %")).changed();
+            changed.delay = crate::controls::slider(ui, &mut app.ops.rtp_delay, -960..=960, crate::localization::text("Delay (ticks)")).changed();
             if let Some(p) = rtp_params(changed, &app.ops) {
                 let _ = app.engine.execute_merged("event.midi_rtp", &p, "rtp");
             }
             ui.horizontal(|ui| {
-                if ui.button(crate::localization::text("Write to Notes")).clicked() {
+                if ui.action(crate::localization::text("Write to Notes")).clicked() {
                     let _ = app.run("track.write_midi_rtp", json!({}));
                 }
-                if ui.button(crate::localization::text("Clear")).clicked() {
+                if ui.action(crate::localization::text("Clear")).clicked() {
                     let _ = app.run("event.midi_rtp", json!({"clear": true}));
                     app.ops.rtp_velocity = 0;
                     app.ops.rtp_transpose = 0;
@@ -582,8 +770,8 @@ fn rtp(app: &mut SoundApp, ctx: &egui::Context) {
                     app.ops.rtp_delay = 0;
                 }
             });
-        });
-    crate::panels::escape_window(ctx, &shown, &mut open);
+        },
+    );
     app.ui.show_rtp = open;
 }
 
@@ -617,24 +805,24 @@ fn midi_track_offsets(app: &mut SoundApp, ctx: &egui::Context) {
         .default_size(vec2(400.0, 260.0))
         .show(ctx, |ui| {
             if rows.is_empty() {
-                ui.label(crate::localization::text("This session has no MIDI or instrument tracks."));
+                ui.caption(crate::localization::text("This session has no MIDI or instrument tracks."));
                 return;
             }
             // An outline tells the fields and the button from the plain text, in the light theme above all.
             ui.visuals_mut().widgets.inactive.bg_stroke = egui::Stroke::new(1.0, Tokens::current().text_dim);
-            ui.label(crate::localization::text("A negative offset plays the track earlier, a positive one later."));
+            ui.caption(crate::localization::text("A negative offset plays the track earlier, a positive one later."));
             let any = rows.iter().any(|(_, _, offset)| *offset != 0);
-            let reset = ui.add_enabled(any, egui::Button::new(crate::localization::text("Reset All"))).clicked();
+            let reset = ui.add_enabled_control(any, crate::controls::Action::new(crate::localization::text("Reset All"))).clicked();
             if reset {
                 for (id, ..) in rows.iter().filter(|(_, _, offset)| *offset != 0) {
                     let _ = app.run("event.midi_track_offsets", json!({"track": id.0, "offset": 0}));
                 }
             }
-            ui.separator();
+            ui.rule();
             egui::ScrollArea::vertical().auto_shrink([false, true]).show(ui, |ui| {
                 egui::Grid::new("midi_track_offsets").num_columns(3).striped(true).spacing(vec2(16.0, 6.0)).show(ui, |ui| {
                     for heading in ["Track", "Samples", "Milliseconds"] {
-                        ui.label(egui::RichText::new(crate::localization::text(heading)).strong());
+                        ui.caption(egui::RichText::new(crate::localization::text(heading)).strong());
                     }
                     ui.end_row();
                     for (id, name, offset) in &rows {
@@ -663,7 +851,7 @@ fn midi_offset_row(
 ) -> Option<Samples> {
     ui.scope(|ui| {
         ui.set_max_width(180.0);
-        ui.add(egui::Label::new(name).truncate());
+        ui.add(crate::controls::Caption::new(name).truncate());
     });
     let dragged = app.ops.offset_drag.filter(|(track, _)| *track == id).map(|(_, value)| value);
     let mut value = dragged.unwrap_or(offset);
@@ -680,7 +868,7 @@ fn midi_offset_row(
                 let speed = if own_drag { rate.samples(0.001) as f64 / 4.0 } else { 1.0 };
                 // An offset from a session file can lie outside the range: only one entered here is held to it.
                 let field = egui::DragValue::new(&mut value).range(-limit..=limit).clamp_existing_to_range(false);
-                ui.add(field.speed(speed).update_while_editing(false))
+                ui.add(crate::widgets::value_box(field).speed(speed).update_while_editing(false))
             })
             .inner
         })
@@ -704,7 +892,7 @@ fn midi_offset_row(
             value = offset;
         }
     }
-    ui.label(crate::localized_format!("{ms:.2} ms", ms = rate.seconds(value) * 1000.0));
+    ui.add(crate::controls::report_text(crate::localized_format!("{ms:.2} ms", ms = rate.seconds(value) * 1000.0)));
     (!dragging && value != offset).then_some(value)
 }
 
@@ -771,6 +959,49 @@ fn rtp_form_values(s: &soundcraft_model::Session, targets: &[soundcraft_model::T
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn identify_meter_fields_follow_a_meter_change_at_the_same_selection() {
+        let mut ops = OpsState::default();
+        sync_identify_meter_fields(&mut ops, 48_000, 6, 8);
+        assert_eq!((ops.identify_meter_num, ops.identify_meter_den), (6, 8));
+
+        // Same selection and session meter: an edit is kept, including across close/reopen.
+        ops.identify_meter_num = 5;
+        sync_identify_meter_fields(&mut ops, 48_000, 6, 8);
+        assert_eq!((ops.identify_meter_num, ops.identify_meter_den), (5, 8));
+
+        // A meter edit or undo at the unchanged selection still refreshes the controls.
+        sync_identify_meter_fields(&mut ops, 48_000, 7, 4);
+        assert_eq!((ops.identify_meter_num, ops.identify_meter_den), (7, 4));
+        sync_identify_meter_fields(&mut ops, 48_000, 6, 8);
+        assert_eq!((ops.identify_meter_num, ops.identify_meter_den), (6, 8));
+    }
+
+    #[test]
+    fn a_replacement_session_reloads_the_identify_meter_fields() {
+        fn key(app: &SoundApp) -> (i64, u32, u32) {
+            let s = app.engine.session();
+            let sel_start = s.edit.selection.start;
+            let t0 = s.tempo.samples_to_ticks(sel_start.max(0), s.sample_rate);
+            let m = s.tempo.meter_at_tick(t0);
+            (sel_start, m.numerator, m.denominator)
+        }
+
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        let first = key(&app);
+        sync_identify_meter_fields(&mut app.ops, first.0, first.1, first.2);
+        app.ops.identify_meter_num = 6;
+        app.ops.identify_meter_den = 8;
+
+        app.run("session.new", json!({})).unwrap();
+        let replacement = key(&app);
+        assert_eq!(replacement, first, "the regression needs the same selection and meter across the replacement");
+        assert_eq!(app.ops.identify_meter_sel, None);
+
+        sync_identify_meter_fields(&mut app.ops, replacement.0, replacement.1, replacement.2);
+        assert_eq!((app.ops.identify_meter_num, app.ops.identify_meter_den), (replacement.1, replacement.2));
+    }
 
     #[test]
     fn clip_does_not_split_a_multibyte_char() {
@@ -889,6 +1120,69 @@ mod tests {
         assert_eq!([bpm(0), bpm(48_000), bpm(480_000)], [120.0, 60.0, 120.0]);
     }
 
+    /// Moving the song start back from the window says on the status line when changes went with the time, and only then.
+    #[test]
+    fn move_song_start_says_when_changes_went_with_the_time() {
+        use egui_kittest::kittest::Queryable;
+        for tempo_change in [false, true] {
+            let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+            app.run("event.move_song_start", json!({"to": 480_000})).unwrap();
+            if tempo_change {
+                app.run("event.tempo", json!({"bpm": 90, "at": 96_000})).unwrap();
+            }
+            app.engine.session_mut().edit.selection = soundcraft_time::Range::point(0);
+            app.ops.time_op = "move song start".into();
+            app.ui.show_time_ops = true;
+            app.ui.status = String::new();
+            let mut h = egui_kittest::Harness::builder()
+                .with_context_setup(crate::framework::install_headless)
+                .build_ui_state(|ui, app: &mut SoundApp| time_ops(app, ui.ctx()), app);
+            h.run_steps(2);
+            h.get_by_label("Apply").click();
+            h.run_steps(2);
+            assert_eq!(h.state().engine.session().edit.value("song.start", -1.0), 0.0);
+            assert_eq!(h.state().ui.status.contains("Undo"), tempo_change, "{}", h.state().ui.status);
+            if tempo_change {
+                // Undo brings the changes back: the warning goes, and a status about something else stays.
+                h.state_mut().run("edit.undo", json!({})).unwrap();
+                assert!(h.state().ui.status.is_empty(), "{}", h.state().ui.status);
+                h.state_mut().run("edit.redo", json!({})).unwrap();
+                h.state_mut().ui.status = "Something else".into();
+                h.state_mut().run("edit.undo", json!({})).unwrap();
+                assert_eq!(h.state().ui.status, "Something else");
+                // A later move that loses nothing clears the warning.
+                h.state_mut().run("edit.redo", json!({})).unwrap();
+                h.state_mut().ui.status = crate::localization::text(
+                    "The time taken away had tempo, meter, key or automation changes in it, and they went with it. Undo brings them back.",
+                )
+                .into();
+                h.state_mut().run("event.move_song_start", json!({"to": 0})).unwrap();
+                assert!(h.state().ui.status.is_empty(), "{}", h.state().ui.status);
+            }
+        }
+    }
+
+    /// The changes-lost note says Undo brings them back, so it goes once another edit is the next Undo, and a status
+    /// about something else stays.
+    #[test]
+    fn song_start_warning_goes_when_another_edit_follows_the_move() {
+        for later_edit in [true, false] {
+            let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+            app.run("event.move_song_start", json!({"to": 480_000})).unwrap();
+            app.run("event.tempo", json!({"bpm": 90, "at": 96_000})).unwrap();
+            app.run("event.move_song_start", json!({"to": 0})).unwrap();
+            assert!(app.ui.status.contains("Undo"), "{}", app.ui.status);
+            if later_edit {
+                app.run("event.tempo", json!({"bpm": 100, "at": 48_000})).unwrap();
+                assert!(app.ui.status.is_empty(), "{}", app.ui.status);
+            } else {
+                // Not an edit: the move is still the next Undo.
+                app.run("edit.select_all", json!({})).ok();
+                assert!(app.ui.status.contains("Undo"), "{}", app.ui.status);
+            }
+        }
+    }
+
     /// One control moved: only its property is submitted, so the command cannot overwrite the
     /// target's other Real-Time Properties with the form's values (#444).
     #[test]
@@ -899,6 +1193,17 @@ mod tests {
         let only_duration = RtpChanged { duration: true, ..RtpChanged::default() };
         assert_eq!(rtp_params(only_duration, &ops), Some(json!({"duration": 50.0})));
         assert_eq!(rtp_params(RtpChanged::default(), &ops), None, "no control moved, no command");
+    }
+
+    /// Only amounts above 0 are sent. With all at 0 nothing is: a request with no amount at all
+    /// would get the command's defaults (±10 each) instead of changing nothing.
+    #[test]
+    fn humanize_leaves_out_the_properties_at_zero() {
+        let ops = OpsState { humanize_velocity: 0, humanize_timing: 20, humanize_duration: 5, ..OpsState::default() };
+        let p = humanize_params(&ops, Some(json!({"clip": 3}))).unwrap();
+        assert!(p.get("velocity").is_none() && p.get("timing").is_some() && p.get("duration").is_some() && p["clip"] == 3, "{p}");
+        let none = OpsState { humanize_velocity: 0, humanize_timing: 0, humanize_duration: 0, ..OpsState::default() };
+        assert_eq!(humanize_params(&none, None), None);
     }
 
     /// The menu items that need a value open the window on their own operation. Before, they ran without one and failed.

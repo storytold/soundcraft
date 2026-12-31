@@ -2,6 +2,7 @@
 //! craft-ui's shared parameter dialog on the app's dialog host (see `setup_forms`); this module holds its values, its
 //! rows and the rules between them.
 
+use crate::controls::EditorUi as _;
 use craft_theme::Srgba;
 use craft_ui::choice::{RadioGroup, Swatch};
 use craft_ui::contract::{Bind, Gap, Outcome as _, Show as _, ShowContainer as _};
@@ -157,15 +158,15 @@ impl Location {
     }
 
     /// A new location of `kind` at `at` on `ruler`, or where `markers.add` would put it: the edit
-    /// selection for a selection, else the playhead while playing or the selection start.
+    /// selection for a selection, else the playhead while playing or where Play starts.
     pub fn new(e: &Engine, kind: MarkerKind, at: Option<Samples>, ruler: u8) -> Location {
         let s = e.session();
         let sel = s.edit.selection;
+        let playhead = if e.transport.playing { e.transport.position } else { soundcraft_engine::playback_range(s).start };
         let range = match at {
             Some(a) => (a, a),
             None if kind == MarkerKind::Selection => (sel.start, sel.end),
-            None if e.transport.playing => (e.transport.position, e.transport.position),
-            None => (sel.start, sel.start),
+            None => (playhead, playhead),
         };
         let number = soundcraft_engine::free_marker_number(s);
         let mut d = Location::with(s, None, format!("Marker {number}"), number, kind, (range.0.max(0), range.1.max(range.0).max(0)));
@@ -540,7 +541,7 @@ fn colour_row(ui: &mut Ui, color: &mut Option<Option<[u8; 3]>>, original: Option
     }
     let named = focused.or_else(|| offered.iter().position(|o| Some(o.1) == *color));
     if let Some((name, _)) = named.and_then(|i| offered.get(i)) {
-        ui.label(crate::localization::text(name));
+        ui.caption(crate::localization::text(name));
     }
     group.output.response().clone()
 }

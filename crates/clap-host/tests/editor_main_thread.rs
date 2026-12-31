@@ -51,9 +51,20 @@ fn main() {
     let mut ed = p.editor().expect("editor handle");
     assert!(!ed.is_open());
     editor_text_before_any_edit(ed.as_mut());
+    // `clap.track-info`: told it changed, the plugin asks for the track's name; the floating
+    // editor's title names the track, and both follow a rename (the fixture logs what it gets).
+    ed.set_track_name("Kick");
     ed.open().expect("open on the main thread");
     assert!(ed.is_open());
     ed.open().expect("opening again just raises it");
+    ed.set_track_name("Snare");
+    let log = LOG.lock().unwrap().clone();
+    let told = log.iter().filter_map(|l| l.strip_prefix("clap plugin: ")).filter(|l| l.starts_with("track name: ") || l.starts_with("title: "));
+    assert_eq!(told.collect::<Vec<_>>(), ["track name: Kick", "title: Kick — Fixture Gain", "track name: Snare", "title: Snare — Fixture Gain"]);
+    // Both are C strings: a NUL in the track's name must not cut the name or keep the title back.
+    ed.set_track_name("To\0m");
+    assert!(logged("track name: Tom"), "the name without the NUL");
+    assert!(logged("title: Tom — Fixture Gain"), "the title without the NUL");
     // The fixture "edits" the gain in its GUI; the edit arrives as an output event of the next
     // block and is reported (in SoundCraft units) by idle.
     let io = block(&mut p);
@@ -84,6 +95,7 @@ fn main() {
     // The fixture asks to be shown from inside its own `show`, and edits the gain each time it is shown.
     block(&mut p);
     assert!(ed.idle().is_empty(), "shown once, not again at every idle");
+    assert!(ed.is_open(), "raising it hides it only for a moment, whatever the plugin says from inside `hide`");
     // At full gain the fixture declines to be hidden, which could mean it is hidden already: the click
     // gets a fresh editor, shown once (the fixture refuses a second `show` on the same one).
     p.set_param("7", 2.0);
@@ -94,6 +106,14 @@ fn main() {
     assert_eq!(ed.idle(), vec![("7".to_string(), 0.25)], "shown once on the fresh editor");
     p.set_param("7", 0.25);
     block(&mut p);
+    // The plugin asks to be hidden, and says so again from inside `hide`. The next click brings it back to stay.
+    p.set_param("3", 1.0);
+    block(&mut p);
+    ed.idle();
+    assert!(!ed.is_open(), "hidden, as it asked");
+    ed.open().expect("open again");
+    ed.idle();
+    assert!(ed.is_open(), "the request from inside `hide` was about that hide");
     ed.close();
     assert!(!ed.is_open());
     // Through the Plugin trait as well.

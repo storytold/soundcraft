@@ -1,4 +1,5 @@
 use super::instances::PluginFailures;
+use soundcraft_model::INSERT_SLOTS;
 use soundcraft_time::Samples;
 
 /// Peak meter values for one strip (linear, per channel). [`MixEngine`] measures one block; a
@@ -12,8 +13,60 @@ pub struct StripMeter {
     pub peaks: Vec<f32>,
     /// Gain reduction of the first dynamics insert, dB.
     pub gain_reduction_db: f32,
+    /// Gain reduction of each insert, dB, by slot: 0 for one that doesn't play or reports none.
+    pub insert_gain_reduction_db: [f32; INSERT_SLOTS],
+    /// What went into and came out of each insert, by slot. Measured only for the inserts named with
+    /// [`MixEngine::watch_inserts`](crate::MixEngine::watch_inserts); silent for the others, and for one that
+    /// doesn't play. A bypassed one shows the sound that goes past it, the same before and after.
+    pub insert_levels: [InsertLevels; INSERT_SLOTS],
     pub plugin_failures: PluginFailures,
     pub late: Late,
+}
+
+/// The peaks around one insert (linear): the first channel's and the loudest of the others' (mono repeats channel 0),
+/// because the dynamics plugins go by the loudest of all. So the second is not channel 2 on a track wider than stereo.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct InsertLevels {
+    pub before: [f32; 2],
+    pub after: [f32; 2],
+}
+
+impl InsertLevels {
+    fn accumulate(&mut self, later: &InsertLevels) {
+        for (own, later) in [(&mut self.before, later.before), (&mut self.after, later.after)] {
+            for (p, q) in own.iter_mut().zip(later) {
+                *p = max_level(*p, q);
+            }
+        }
+    }
+}
+
+/// What a strip's inserts read in one block. Fixed in size: the audio thread fills it.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub(crate) struct InsertReadings {
+    /// The gain reduction of the first insert that reports any, dB.
+    pub(crate) first_reduction: f32,
+    pub(crate) reductions: [f32; INSERT_SLOTS],
+    pub(crate) levels: [InsertLevels; INSERT_SLOTS],
+}
+
+impl InsertReadings {
+    /// The sound went past the bypassed insert `slot`, with these peaks.
+    pub(crate) fn note_passed(&mut self, slot: usize, peaks: [f32; 2]) {
+        if let Some(own) = self.levels.get_mut(slot) {
+            *own = InsertLevels { before: peaks, after: peaks };
+        }
+    }
+
+    /// Insert `slot` just played and reports `db` of gain reduction. Slots come in the order they play.
+    pub(crate) fn note_reduction(&mut self, slot: usize, db: f32) {
+        if self.first_reduction == 0.0 {
+            self.first_reduction = db;
+        }
+        if let Some(own) = self.reductions.get_mut(slot) {
+            *own = db;
+        }
+    }
 }
 
 /// How far behind the playhead, in samples, the sound is that a strip's fader and sends act on: the plugins and buses
@@ -26,11 +79,20 @@ pub struct Late {
 }
 
 impl StripMeter {
+    /// An empty meter of `channels`, with room for any number of them: a track that gets wider needs no other.
+    pub fn with_channels(channels: usize) -> Self {
+        let mut peaks = Vec::with_capacity(crate::MAX_CHANNELS.max(channels));
+        peaks.resize(channels, 0.0);
+        StripMeter { peaks, ..Default::default() }
+    }
+
     /// Copy another meter without reallocating once the channel count is stable.
     pub fn copy_from(&mut self, o: &StripMeter) {
         self.peak = o.peak;
         self.peaks.clone_from(&o.peaks);
         self.gain_reduction_db = o.gain_reduction_db;
+        self.insert_gain_reduction_db = o.insert_gain_reduction_db;
+        self.insert_levels = o.insert_levels;
         self.plugin_failures = o.plugin_failures;
         self.late = o.late;
     }
@@ -52,6 +114,12 @@ impl StripMeter {
             }
         }
         self.gain_reduction_db = max_level(self.gain_reduction_db, o.gain_reduction_db);
+        for (own, later) in self.insert_gain_reduction_db.iter_mut().zip(o.insert_gain_reduction_db) {
+            *own = max_level(*own, later);
+        }
+        for (own, later) in self.insert_levels.iter_mut().zip(&o.insert_levels) {
+            own.accumulate(later);
+        }
         self.plugin_failures = o.plugin_failures;
         self.late = o.late;
     }
@@ -62,18 +130,35 @@ impl StripMeter {
         self.peak = [0.0; 2];
         self.peaks.iter_mut().for_each(|p| *p = 0.0);
         self.gain_reduction_db = 0.0;
+        self.insert_gain_reduction_db = [0.0; INSERT_SLOTS];
+        self.insert_levels = [InsertLevels::default(); INSERT_SLOTS];
     }
 
-    pub(crate) fn measure(&mut self, bufs: &[Vec<f32>], frames: usize, gr: f32) {
+    pub(crate) fn measure(&mut self, bufs: &[Vec<f32>], frames: usize, inserts: &InsertReadings) {
         if self.peaks.len() != bufs.len() {
             self.peaks.resize(bufs.len(), 0.0);
         }
         for (p, b) in self.peaks.iter_mut().zip(bufs.iter()) {
             *p = peak(b.get(..frames).unwrap_or(&[]));
         }
+        self.show_first_two();
+        self.gain_reduction_db = inserts.first_reduction;
+        self.insert_gain_reduction_db = inserts.reductions;
+        self.insert_levels = inserts.levels;
+    }
+
+    /// Show at least these levels, one a channel.
+    pub(crate) fn raise(&mut self, levels: &[f32]) {
+        for (p, l) in self.peaks.iter_mut().zip(levels) {
+            *p = max_level(*p, *l);
+        }
+        self.show_first_two();
+    }
+
+    /// Set `peak` from `peaks`.
+    fn show_first_two(&mut self) {
         let last = self.peaks.len().saturating_sub(1);
         self.peak = [self.peaks.first().copied().unwrap_or(0.0), self.peaks.get(1.min(last)).copied().unwrap_or(0.0)];
-        self.gain_reduction_db = gr;
     }
 }
 
@@ -140,6 +225,13 @@ fn max_level(a: f32, b: f32) -> f32 {
     }
 }
 
-fn peak(x: &[f32]) -> f32 {
+/// The peak of the first channel of `bufs` and the loudest of the others'; mono repeats channel 0.
+pub(crate) fn insert_peaks(bufs: &[Vec<f32>], frames: usize) -> [f32; 2] {
+    let mut peaks = bufs.iter().map(|b| peak(b.get(..frames).unwrap_or(&[])));
+    let first = peaks.next().unwrap_or(0.0);
+    [first, peaks.reduce(max_level).unwrap_or(first)]
+}
+
+pub(crate) fn peak(x: &[f32]) -> f32 {
     soundcraft_dsp::offline::channel_peak(x)
 }

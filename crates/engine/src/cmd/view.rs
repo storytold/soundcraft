@@ -8,9 +8,9 @@ use soundcraft_time::{FeetFramesValue, GridScale, GridValue, MAX_POSITION, NoteV
 /// Returns commands that control saved view, counter, Grid, and Nudge state.
 pub fn specs() -> Vec<CommandSpec> {
     vec![
-        cmd!(view "view.zoom_in", "Zoom In", [], Some("Cmd+]"), "{width_px?: timeline width; the insertion point goes to its middle, unless a selection that starts left of the view ends there}", always, |e, p| zoom(e, 0.5, None, p)),
-        cmd!(view "view.zoom_out", "Zoom Out", [], Some("Cmd+["), "{width_px?: timeline width; the insertion point goes to its middle, unless a selection that starts left of the view ends there}", always, |e, p| zoom(e, 2.0, None, p)),
-        cmd!(view "view.zoom_by", "Zoom By", [], None, "{factor: >1 zooms in, x?: px into the timeline to hold (else as view.zoom_in, with width_px?)}", always, |e, p| {
+        cmd!(view "view.zoom_in", "Zoom In", [], Some("Cmd+]"), "{width_px?: timeline width; the playhead while playing, else the insertion point, goes to its middle, unless (when stopped) a selection that starts left of the view ends there}", always, |e, p| zoom(e, 0.5, None, p)),
+        cmd!(view "view.zoom_out", "Zoom Out", [], Some("Cmd+["), "{width_px?: timeline width; the playhead while playing, else the insertion point, goes to its middle, unless (when stopped) a selection that starts left of the view ends there}", always, |e, p| zoom(e, 2.0, None, p)),
+        cmd!(view "view.zoom_by", "Zoom By", [], None, "{factor: >1 zooms in, x?: px into the timeline to hold (else as view.zoom_in, with width_px?: the playhead while playing, else the insertion point, goes to the middle)}", always, |e, p| {
             let f = p.get("factor").and_then(Value::as_f64).filter(|f| *f > 0.0).ok_or_else(|| bad("view.zoom_by", "factor must be a positive number"))?;
             zoom(e, 1.0 / f, p.get("x").and_then(Value::as_f64), p)
         }),
@@ -62,6 +62,17 @@ pub fn specs() -> Vec<CommandSpec> {
             z.waveform_zoom = if w.is_finite() { w.clamp(MIN_WAVEFORM_ZOOM, MAX_WAVEFORM_ZOOM) } else { 1.0 };
             Ok(json!({"waveform_zoom": z.waveform_zoom}))
         }),
+        cmd!(view "view.midi_zoom", "MIDI Zoom", [], Some("Cmd+Shift+[ / ]"), "{factor?: 2 | value}", always, |e, p| {
+            let cur = f64::from(midi_zoom(&e.session().edit));
+            let next = if let Some(v) = p.get("value").and_then(Value::as_f64) {
+                clamp_midi_zoom(v)
+            } else {
+                let factor = p.get("factor").and_then(Value::as_f64).unwrap_or(2.0);
+                clamp_midi_zoom(cur * factor)
+            };
+            e.view_values_mut().insert(MIDI_ZOOM_KEY.into(), f64::from(next));
+            Ok(json!({"midi_zoom": next}))
+        }),
         cmd!(noundo "view.ruler", "Rulers", ["View", "Rulers"], None, "{ruler: bars_beats|min_secs|timecode|feet_frames|samples|tempo|meter|markers|key|chords, visible?: bool}", always, ruler),
         cmd!(noundo "view.main_counter", "Main Counter", ["View", "Main Counter"], None, "{format: bars_beats|min_secs|timecode|feet_frames|samples}", always, |e, p| {
             let f = str_param(p, "format").and_then(TimeFormat::from_id).ok_or_else(|| bad("view.main_counter", "unknown format"))?;
@@ -79,10 +90,16 @@ pub fn specs() -> Vec<CommandSpec> {
             }
             Ok(json!({"format": f}))
         }),
-        cmd!(noundo "view.sub_counter", "Sub Counter", [], None, "{format?: … | null}", always, |e, p| {
-            let f = str_param(p, "format").and_then(TimeFormat::from_id);
-            e.session_mut().edit.sub_counter = f;
-            Ok(json!({"format": f}))
+        cmd!(noundo "view.sub_counter", "Sub Counter", [], None, "{format?: as view.main_counter's | null, visible?: bool} — shows the second counter in `format`; without one, `visible` alone shows or hides it", always, |e, p| {
+            let visible = p.get("visible").and_then(Value::as_bool);
+            let edit = &mut e.session_mut().edit;
+            if visible.is_none() || p.get("format").is_some() {
+                edit.sub_counter = str_param(p, "format").and_then(TimeFormat::from_id);
+            }
+            let visible = visible.unwrap_or(edit.sub_counter.is_some());
+            edit.set_flag(SHOW_SUB_COUNTER, visible);
+            edit.set_flag(HIDE_SUB_COUNTER, !visible);
+            Ok(json!({"format": edit.sub_counter, "visible": shows_sub_counter(edit)}))
         }),
         cmd!(noundo "view.grid", "Grid Value", [], Some("Shift+=/-"), "{value?, step?, format?: bars_beats|min_secs|timecode|feet_frames|samples|clips_markers, follow_main?: bool, lines?: bool}", always, |e, p| {
             let current = e.session().edit.grid;
@@ -144,11 +161,36 @@ pub(crate) const MIN_SPP: f64 = 0.25;
 pub(crate) const MAX_SPP: f64 = 1_000_000.0;
 pub(crate) const MIN_WAVEFORM_ZOOM: f32 = 0.25;
 pub(crate) const MAX_WAVEFORM_ZOOM: f32 = 64.0;
+/// The flags that show the second counter in the toolbar, where the pointer's position is without it, and put it away.
+const SHOW_SUB_COUNTER: &str = "view.sub_counter";
+const HIDE_SUB_COUNTER: &str = "view.sub_counter_away";
+
+/// Whether the toolbar shows the second counter. A session from before it could be put away has neither flag: it is
+/// shown there when its format was chosen, so when it isn't the one a session starts with.
+pub fn shows_sub_counter(edit: &soundcraft_model::EditState) -> bool {
+    let chosen = edit.sub_counter != Some(TimeFormat::Samples) && !edit.flag(HIDE_SUB_COUNTER);
+    edit.sub_counter.is_some() && (chosen || edit.flag(SHOW_SUB_COUNTER))
+}
+
+/// Key in [`soundcraft_model::EditState::values`] for the Edit window's vertical MIDI note zoom.
+pub const MIDI_ZOOM_KEY: &str = "view.midi_zoom";
+pub(crate) const MIN_MIDI_ZOOM: f32 = 0.25;
+pub(crate) const MAX_MIDI_ZOOM: f32 = 16.0;
+
+pub(crate) fn clamp_midi_zoom(v: f64) -> f32 {
+    if v.is_finite() { v.clamp(f64::from(MIN_MIDI_ZOOM), f64::from(MAX_MIDI_ZOOM)) as f32 } else { 1.0 }
+}
+
+/// The Edit window's vertical MIDI note zoom factor (default `1.0`).
+pub fn midi_zoom(edit: &soundcraft_model::EditState) -> f32 {
+    edit.values.get(MIDI_ZOOM_KEY).copied().map_or(1.0, clamp_midi_zoom)
+}
 /// Pixel column the edit cursor is brought to when zooming and the caller gives no `width_px` (half a 1000 px timeline).
 const CURSOR_PX: f64 = 500.0;
 
 fn zoom(e: &mut Engine, f: f64, x: Option<f64>, p: &Value) -> Result<Value> {
     let selection = e.session().edit.selection;
+    let playing_pos = if e.transport.playing { Some(e.transport.position) } else { None };
     let middle = p.get("width_px").and_then(Value::as_f64).filter(|w| w.is_finite() && *w > 0.0).map_or(CURSOR_PX, |w| w / 2.0);
     let z = e.zoom_mut();
     let (old, scroll) = (z.samples_per_px, z.scroll as f64);
@@ -156,13 +198,13 @@ fn zoom(e: &mut Engine, f: f64, x: Option<f64>, p: &Value) -> Result<Value> {
     if let Some(x) = x {
         z.scroll = soundcraft_time::to_samples(scroll + x * (old - new)).clamp(0, MAX_POSITION);
     } else {
-        // Without a pointer the edit cursor is the zoom centre, on screen or off: it goes to the middle of the timeline.
+        // Without a pointer the active playhead or edit cursor is the zoom centre, on screen or off: it goes to the middle of the timeline.
         // The end of a selection that starts left of the view stays there when Right Arrow has brought it to the
         // middle (within a sample: scroll is in whole ones). An end left of the view's start is never "in" the view,
         // however narrow the timeline.
         let to_end = selection.end.saturating_sub(z.scroll);
         let end_is_centred = selection.start < z.scroll && to_end > 0 && to_end.abs_diff(soundcraft_time::to_samples(middle * old)) <= 1;
-        let centre = if end_is_centred { selection.end } else { selection.start };
+        let centre = playing_pos.unwrap_or(if end_is_centred { selection.end } else { selection.start });
         z.scroll = soundcraft_time::to_samples(centre as f64 - middle * new).clamp(0, MAX_POSITION);
     }
     z.samples_per_px = new;
@@ -317,6 +359,44 @@ mod tests {
     }
 
     #[test]
+    fn zoom_by_with_width_centres_the_insertion_or_playing_playhead() {
+        let mut e = Engine::default();
+        e.execute("view.zoom_set", &json!({"samples_per_px": 100.0})).unwrap();
+        e.execute("edit.select", &json!({"start": 480_000, "end": 480_000})).unwrap();
+        e.execute("view.zoom_by", &json!({"factor": 2.0, "width_px": 1000.0})).unwrap();
+        let (spp, scroll) = view(&e);
+        assert_eq!(spp, 50.0);
+        assert!(((480_000.0 - scroll as f64) / spp - 500.0).abs() < 1.0);
+        e.execute("view.zoom_by", &json!({"factor": 0.5, "width_px": 1000.0})).unwrap();
+        let (spp, scroll) = view(&e);
+        assert_eq!(spp, 100.0);
+        assert!(((480_000.0 - scroll as f64) / spp - 500.0).abs() < 1.0);
+        e.transport.playing = true;
+        e.transport.position = 960_000;
+        e.execute("view.zoom_by", &json!({"factor": 2.0, "width_px": 1000.0})).unwrap();
+        let (spp, scroll) = view(&e);
+        assert!(((960_000.0 - scroll as f64) / spp - 500.0).abs() < 1.0);
+        e.transport.playing = false;
+        e.execute("edit.select", &json!({"start": 100, "end": 100})).unwrap();
+        e.execute("view.zoom_by", &json!({"factor": 0.5, "width_px": 1000.0})).unwrap();
+        assert_eq!(view(&e).1, 0);
+    }
+
+    #[test]
+    fn zoom_in_and_out_centre_the_playing_playhead_not_the_insertion_point() {
+        for id in ["view.zoom_in", "view.zoom_out"] {
+            let mut e = Engine::default();
+            e.execute("view.zoom_set", &json!({"samples_per_px": 100.0})).unwrap();
+            e.execute("edit.select", &json!({"start": 480_000, "end": 480_000})).unwrap();
+            e.transport.playing = true;
+            e.transport.position = 960_000;
+            e.execute(id, &json!({"width_px": 1000.0})).unwrap();
+            let (spp, scroll) = view(&e);
+            assert!(((960_000.0 - scroll as f64) / spp - 500.0).abs() < 1.0, "{id}: playhead not in the middle");
+        }
+    }
+
+    #[test]
     fn zoom_in_brings_an_offscreen_edit_cursor_into_view() {
         let mut e = Engine::default();
         e.execute("view.zoom_set", &json!({"samples_per_px": 100.0})).unwrap();
@@ -458,5 +538,35 @@ mod tests {
         e.execute("view.main_counter", &json!({"format": "timecode"})).unwrap();
         assert_eq!(e.session().edit.grid, GridValue::default());
         assert_eq!(e.session().edit.nudge, GridValue::Timecode(TimecodeValue::Frame));
+    }
+
+    #[test]
+    fn midi_zoom_steps_resets_clamps_and_skips_undo_and_revision() {
+        let mut e = Engine::default();
+        assert_eq!(midi_zoom(&e.session().edit), 1.0);
+        let state = |e: &Engine| (e.undo_history().len(), e.revision, e.journal.len());
+        let before = state(&e);
+        assert!(!e.is_dirty());
+
+        let r = e.execute("view.midi_zoom", &json!({"factor": 2.0})).unwrap();
+        assert_eq!(r["midi_zoom"].as_f64(), Some(2.0));
+        assert_eq!(midi_zoom(&e.session().edit), 2.0);
+        // Once doc separates from saved on the first edit, subsequent zoom updates mutate in place.
+        let ptr_after_first = std::ptr::from_ref(e.session());
+
+        let r = e.execute("view.midi_zoom", &json!({"factor": 0.5})).unwrap();
+        assert_eq!(r["midi_zoom"].as_f64(), Some(1.0));
+        assert_eq!(midi_zoom(&e.session().edit), 1.0);
+
+        let r = e.execute("view.midi_zoom", &json!({"value": 1e300})).unwrap();
+        assert_eq!(r["midi_zoom"].as_f64(), Some(f64::from(MAX_MIDI_ZOOM)));
+        let r = e.execute("view.midi_zoom", &json!({"value": -1.0})).unwrap();
+        assert_eq!(r["midi_zoom"].as_f64(), Some(f64::from(MIN_MIDI_ZOOM)));
+        let r = e.execute("view.midi_zoom", &json!({"value": 1.0})).unwrap();
+        assert_eq!(r["midi_zoom"].as_f64(), Some(1.0));
+
+        assert_eq!(state(&e), before);
+        assert_eq!(std::ptr::from_ref(e.session()), ptr_after_first, "unique Arc<Session> updated in place");
+        assert!(!e.is_dirty(), "view.midi_zoom must not mark a clean session dirty");
     }
 }

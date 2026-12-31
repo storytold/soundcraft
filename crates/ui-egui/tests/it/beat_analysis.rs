@@ -53,6 +53,67 @@ fn harness(mut app: SoundApp) -> Harness<'static, SoundApp> {
     )
 }
 
+#[test]
+fn leaving_an_unchanged_live_field_keeps_results_received_after_typing() {
+    for key in [Key::Enter, Key::Tab] {
+        let app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+        let mut h = harness(app);
+        h.run_steps(3);
+        h.state_mut().ops.beat_result = "stale".into();
+        retype(&mut h, "Start", "200");
+        assert!(h.state().ops.beat_result.is_empty());
+        h.state_mut().ops.beat_result = "new result".into();
+        h.key_press(key);
+        h.run_steps(3);
+        assert_eq!(h.state().ops.beat_result, "new result", "{key:?} must leave a fresh result intact");
+    }
+}
+
+#[test]
+fn sensitivity_steps_in_hundredths_and_enter_returns_space_to_the_transport() {
+    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    app.ops.beat_sensitivity = 0.5;
+    let mut h = harness(app);
+    h.run_steps(3);
+    h.get_by_role_and_label(Role::SpinButton, "Sensitivity").focus();
+    h.run_steps(2);
+    h.key_press(Key::ArrowUp);
+    h.run_steps(2);
+    assert!((h.state().ops.beat_sensitivity - 0.51).abs() < 0.001);
+    h.key_press_modifiers(Modifiers::COMMAND, Key::A);
+    h.run_steps(1);
+    h.event(Event::Text("0.65".into()));
+    h.run_steps(2);
+    h.key_press(Key::Enter);
+    h.run_steps(2);
+    assert!((h.state().ops.beat_sensitivity - 0.65).abs() < 0.001);
+    h.key_press(Key::Space);
+    h.run_steps(2);
+    assert!(h.state().is_playing(), "Space after entering Sensitivity starts playback");
+}
+
+#[test]
+fn changing_sensitivity_or_subdivision_clears_old_beat_analysis_results() {
+    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    app.ops.beat_sensitivity = 0.5;
+    let mut h = harness(app);
+    h.run_steps(3);
+
+    h.state_mut().ops.beat_result = "previous analysis".into();
+    h.get_by_role_and_label(Role::SpinButton, "Sensitivity").focus();
+    h.run_steps(2);
+    h.key_press(Key::ArrowUp);
+    h.run_steps(2);
+    assert!(h.state().ops.beat_result.is_empty(), "changing Sensitivity clears stale results");
+
+    h.state_mut().ops.beat_result = "previous analysis".into();
+    h.get_by_role_and_label(Role::ComboBox, "Subdivision").click();
+    h.run_steps(3);
+    h.get_by_role_and_label(Role::ListBoxOption, "1/4 note").click();
+    h.run_steps(3);
+    assert!(h.state().ops.beat_result.is_empty(), "changing Subdivision clears stale results");
+}
+
 fn capture_with_keyboard(h: &mut Harness<'_, SoundApp>) {
     h.get_by_role_and_label(Role::Button, "Capture Selection").focus();
     h.step();
@@ -246,4 +307,32 @@ fn manual_clear_is_preserved_when_the_window_reopens() {
         assert!(h.get_by_role_and_label(Role::TextInput, label).value().is_none_or(|value| value.is_empty()));
     }
     assert!(h.get_by_role_and_label(Role::Button, "Analyze").accesskit_node().data().is_disabled());
+}
+
+/// #2295: the note value chosen in the window reaches the analysis, and Every hit leaves it out.
+#[test]
+fn the_window_analyzes_by_the_subdivision_chosen() {
+    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let hats = app.engine.session().track_by_name("Hats").unwrap();
+    let (track, start) = (hats.id, hats.clips()[0].start);
+    let end = start + 48_000 * 8;
+    app.run("edit.select", json!({"tracks": [track.0], "start": start, "end": end, "exact": true})).unwrap();
+    let count = |app: &mut SoundApp, p: Value| {
+        let mut all = json!({"tracks": [track.0], "start": start, "end": end});
+        all.as_object_mut().unwrap().extend(p.as_object().unwrap().clone());
+        app.run("event.beat_detective", all).unwrap()["count"].as_u64().unwrap()
+    };
+    let (every, quarters) = (count(&mut app, json!({})), count(&mut app, json!({"subdivision": "1/4"})));
+    assert!(quarters > 0 && quarters < every, "{quarters} of {every}");
+    let mut h = harness(app);
+    h.run_steps(2);
+    let shown = |h: &Harness<'_, SoundApp>| serde_json::from_str::<Value>(&h.state().ops.beat_result).unwrap()["count"].as_u64().unwrap();
+    click(&mut h, "Analyze");
+    assert_eq!(shown(&h), every);
+    h.get_by_role_and_label(Role::ComboBox, "Subdivision").click();
+    h.run_steps(2);
+    h.get_by_label("1/4 note").click();
+    h.run_steps(2);
+    click(&mut h, "Analyze");
+    assert_eq!(shown(&h), quarters);
 }

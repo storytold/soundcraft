@@ -8,6 +8,7 @@
 //! CLI and an agent can do the same. The list is read when the window opens and after a change, never every frame.
 
 use crate::SoundApp;
+use crate::controls::EditorUi as _;
 use crate::theme::{Tokens, bold, regular};
 use egui::{Sense, Ui, vec2};
 use serde_json::{Value, json};
@@ -203,11 +204,19 @@ pub struct PluginManager {
     opening: bool,
     /// Put the keyboard in the search field when the window is next drawn.
     focus_search: bool,
+    /// Opened on request while docked behind another tab: the dock brings it to the front once.
+    pub(crate) reveal: bool,
     saved: bool,
     /// A folder typed in, where the app has no folder picker.
     folder: String,
     /// The last result or warning, shown in the window's live region.
     pub note: String,
+    /// The progress the live region said last. The count that moves is drawn in its place.
+    scan_progress_said: String,
+    /// The background scan was started here, so its result is said here.
+    asked_scan: bool,
+    /// Drawn since the last frame began. Closed, or behind another tab, its live region says nothing.
+    drawn: bool,
     reads: u64,
     /// The search the live region last gave a count for.
     announced: Option<(Show, String)>,
@@ -237,7 +246,13 @@ impl PluginManager {
     /// The window was opened: read everything afresh.
     pub fn opened(&mut self) {
         self.reopened();
+        self.come_forward();
+    }
+
+    /// Asked for while it is open already: to the front, with the keyboard in the search. What it shows stays.
+    pub(crate) fn come_forward(&mut self) {
         self.focus_search = true;
+        self.reveal = true;
     }
 
     /// The window was put back by docking: read everything afresh, as an opening does (the new markers start again
@@ -253,6 +268,31 @@ impl PluginManager {
         (self.recount, self.acted) = (false, false);
     }
 
+    /// Whether a scan's start and result are said here: the window (`open`, and drawn last frame) started it, or no
+    /// Plugin Browser is on screen to say them (`browser`).
+    pub(crate) fn takes_scan(&mut self, open: bool, browser: bool) -> bool {
+        std::mem::take(&mut self.drawn) && open && (self.asked_scan || !browser)
+    }
+
+    pub(crate) fn scan_ended(&mut self) {
+        self.asked_scan = false;
+        self.stale = true;
+        if self.note == self.scan_progress_said {
+            self.note.clear();
+        }
+    }
+
+    pub(crate) fn say_scan_progress(&mut self, progress: String) {
+        self.note = progress;
+        self.scan_progress_said.clone_from(&self.note);
+    }
+
+    /// The rows change under the same search: the read that follows says how many match beside the result.
+    pub(crate) fn say_scan_result(&mut self, result: String) {
+        self.note = result;
+        (self.recount, self.acted) = (true, true);
+    }
+
     /// How many times the window has read `plugins.list`.
     pub fn lists_read(&self) -> u64 {
         self.reads
@@ -261,7 +301,7 @@ impl PluginManager {
 
 /// Whether the CLAP and VST3 hosts can scan here: not in the web build, where they are stubs.
 const SCAN_AVAILABLE: bool = !cfg!(target_arch = "wasm32");
-const SCAN_UNAVAILABLE: &str = "Scanning for CLAP and VST3 plugins isn't available in this version of SoundCraft.";
+pub(crate) const SCAN_UNAVAILABLE: &str = "Scanning for CLAP and VST3 plugins isn't available in this version of SoundCraft.";
 
 /// The search field's id.
 pub fn search_id() -> egui::Id {
@@ -326,7 +366,7 @@ fn group<R>(ui: &mut Ui, t: &Tokens, title: &str, add: impl FnOnce(&mut Ui) -> R
         .show(ui, |ui| {
             ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing = vec2(6.0, 5.0);
-                ui.label(egui::RichText::new(crate::localization::text(title).to_uppercase()).font(bold(10.5)).color(t.text_dim));
+                ui.caption(egui::RichText::new(crate::localization::text(title).to_uppercase()).font(bold(10.5)).color(t.text_dim));
                 ui.horizontal(add).inner
             })
             .inner
@@ -463,7 +503,9 @@ enum Ask {
 }
 
 fn body(app: &mut SoundApp, ui: &mut Ui) {
+    app.plugin_manager.drawn = true;
     refresh(app);
+    let scan = app.plugin_browser.scan.clone();
     let t = Tokens::current();
     let mut asks: Vec<Ask> = Vec::new();
     ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
@@ -502,18 +544,26 @@ fn body(app: &mut SoundApp, ui: &mut Ui) {
         // An agent or script changed the catalog: the rows may have changed under the same search.
         // A warning the read gave (a settings file moved aside) stays, ahead of the count.
         // So does the result of this window's own action (a plugin hidden, a scan's count).
+        // A running scan's progress stays: the rows that came in so far are counted when it ends.
         let count = match_count(shown.len());
         let m = &mut app.plugin_manager;
+        let scanning = scan.running && m.note == m.scan_progress_said;
         let keep = std::mem::take(&mut m.read_warned) | std::mem::take(&mut m.acted);
-        m.note = if keep && !m.note.is_empty() { format!("{} {count}", m.note) } else { count };
+        if !scanning {
+            m.note = if keep && !m.note.is_empty() { format!("{} {count}", m.note) } else { count };
+        }
     }
     if asked != app.plugin_manager.announced {
         // The table changes away from the control that has the keyboard (the search, a chip): say how many match.
         // Not on the first frame, which keeps what opening the window said.
-        if app.plugin_manager.announced.is_some() {
-            app.plugin_manager.note = match_count(shown.len());
+        // What this window's own action just said (a scan's count) stays ahead of it.
+        let count = match_count(shown.len());
+        let m = &mut app.plugin_manager;
+        let keep = std::mem::take(&mut m.acted);
+        if m.announced.is_some() {
+            m.note = if keep && !m.note.is_empty() { format!("{} {count}", m.note) } else { count };
         }
-        app.plugin_manager.announced = asked;
+        m.announced = asked;
     }
     ui.horizontal(|ui| {
         let field = egui::TextEdit::singleline(&mut app.plugin_manager.search)
@@ -537,14 +587,28 @@ fn body(app: &mut SoundApp, ui: &mut Ui) {
             }
         }
         let count = crate::localized_format!("{shown} of {total} plugins", shown = shown.len(), total = rows.len());
-        ui.label(egui::RichText::new(count).color(t.text_dim).font(regular(11.5)));
+        ui.caption(egui::RichText::new(count).color(t.text_dim).font(regular(11.5)));
     });
 
     // The live region: results and warnings are read out when they change.
-    let note = ui.label(egui::RichText::new(app.plugin_manager.note.as_str()).color(t.text_dim).font(regular(11.0)));
-    ui.ctx().accesskit_node_builder(note.id, |node| node.set_live(egui::accesskit::Live::Polite));
+    // A running scan's count is drawn over it, in a label of its own, so it isn't read out at every file.
+    let m = &app.plugin_manager;
+    let line = |text: String| egui::RichText::new(text).color(t.text_dim).font(regular(11.0));
+    let note = ui.add(crate::controls::report_text(line(if scan.running { String::new() } else { m.note.clone() })));
+    ui.ctx().accesskit_node_builder(note.id, |node| {
+        node.set_value(m.note.as_str());
+        node.set_live(egui::accesskit::Live::Polite);
+    });
+    if scan.running {
+        let progress = crate::mix_window::scanning_text(scan.done, scan.total);
+        let drawn = if m.note.is_empty() || m.note == m.scan_progress_said { progress } else { format!("{progress} · {}", m.note) };
+        let row = egui::Rect::from_min_size(note.rect.min, vec2(ui.available_width(), note.rect.height()));
+        ui.scope_builder(egui::UiBuilder::new().max_rect(row), |ui| ui.add(crate::controls::report_text(line(drawn))));
+    }
     if !app.plugin_manager.saved {
-        ui.label(egui::RichText::new(crate::localization::text("Plugin settings are kept for this run only.")).color(t.text_dim).font(regular(11.0)));
+        ui.caption(
+            egui::RichText::new(crate::localization::text("Plugin settings are kept for this run only.")).color(t.text_dim).font(regular(11.0)),
+        );
     }
 
     let height = ui.available_height() - 30.0;
@@ -573,11 +637,12 @@ fn toolbar(app: &mut SoundApp, ui: &mut Ui, t: &Tokens, asks: &mut Vec<Ask>) {
                 ui.set_width(ui.available_width());
                 let extra: Vec<(&str, &String)> = formats.iter().flat_map(|f| f.folders.iter().map(move |p| (f.format.as_str(), p))).collect();
                 if extra.is_empty() {
-                    ui.label(egui::RichText::new(crate::localization::text("Only the standard folders")).color(t.text_dim).font(regular(11.5)));
+                    ui.caption(egui::RichText::new(crate::localization::text("Only the standard folders")).color(t.text_dim).font(regular(11.5)));
                 }
                 for (format, path) in extra {
                     let folder = format!("{} · {path}", crate::localization::text(format_label(format)));
-                    let resp = ui.add(egui::Button::new(egui::RichText::new(format!("{folder}  ×")).font(regular(11.0)).color(t.text)).small());
+                    let resp =
+                        ui.add(crate::controls::Action::new(egui::RichText::new(format!("{folder}  ×")).font(regular(11.0)).color(t.text)).small());
                     // Named from its visible label, then what pressing it does.
                     let name = crate::localized_format!("{folder}, remove", folder = folder);
                     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &name));
@@ -585,11 +650,11 @@ fn toolbar(app: &mut SoundApp, ui: &mut Ui, t: &Tokens, asks: &mut Vec<Ask>) {
                         asks.push(Ask::RemoveFolder(format.to_string(), path.clone()));
                     }
                 }
-                ui.menu_button(crate::localization::text("Add folder…"), |ui| {
+                crate::widgets::menu_with_a_field(ui, crate::localization::text("Add folder…"), |ui| {
                     if app.services.pick_folder.is_some() {
                         for f in ["clap", "vst3"] {
                             let label = crate::localized_format!("{format} folder…", format = crate::localization::text(format_label(f)));
-                            if ui.button(label).clicked() {
+                            if ui.action(label).clicked() {
                                 asks.push(Ask::PickFolder(f.to_string()));
                                 ui.close();
                             }
@@ -597,12 +662,13 @@ fn toolbar(app: &mut SoundApp, ui: &mut Ui, t: &Tokens, asks: &mut Vec<Ask>) {
                     } else {
                         let m = &mut app.plugin_manager;
                         let field =
-                            egui::TextEdit::singleline(&mut m.folder).hint_text(crate::localization::text("Folder to scan")).desired_width(260.0);
-                        crate::widgets::named_text_field(ui.add(field), crate::localization::text("Folder to scan"));
+                            crate::controls::Input::new(&mut m.folder).hint_text(crate::localization::text("Folder to scan")).desired_width(260.0);
+                        let field = crate::widgets::named_text_field(ui.add(field), crate::localization::text("Folder to scan"));
+                        crate::widgets::menu_field_has_keys(&field);
                         ui.horizontal(|ui| {
                             for f in ["clap", "vst3"] {
                                 let label = crate::localized_format!("Add for {format}", format = crate::localization::text(format_label(f)));
-                                if ui.add_enabled(!m.folder.trim().is_empty(), egui::Button::new(label)).clicked() {
+                                if ui.add_enabled(!m.folder.trim().is_empty(), crate::controls::Action::new(label)).clicked() {
                                     asks.push(Ask::AddFolder(f.to_string(), m.folder.trim().to_string()));
                                     ui.close();
                                 }
@@ -614,15 +680,16 @@ fn toolbar(app: &mut SoundApp, ui: &mut Ui, t: &Tokens, asks: &mut Vec<Ask>) {
         });
         group(ui, t, "Scan", |ui| {
             if !SCAN_AVAILABLE {
-                ui.label(egui::RichText::new(crate::localization::text(SCAN_UNAVAILABLE)).color(t.text_dim).font(regular(11.0)));
+                ui.caption(egui::RichText::new(crate::localization::text(SCAN_UNAVAILABLE)).color(t.text_dim).font(regular(11.0)));
                 return;
             }
-            let primary = egui::Button::new(egui::RichText::new(crate::localization::text("Scan for new")).font(bold(12.0)).color(t.on_selection))
-                .fill(t.accent);
+            let primary =
+                crate::controls::Action::new(egui::RichText::new(crate::localization::text("Scan for new")).font(bold(12.0)).color(t.on_selection))
+                    .fill(t.accent);
             if ui.add(primary).on_hover_text(crate::localization::text("Read only plugin files that are new or changed")).clicked() {
                 asks.push(Ask::Scan(json!({"mode": "new"})));
             }
-            if ui.button(crate::localization::text("Rescan all")).on_hover_text(crate::localization::text("Read every plugin file again")).clicked() {
+            if ui.action(crate::localization::text("Rescan all")).on_hover_text(crate::localization::text("Read every plugin file again")).clicked() {
                 asks.push(Ask::Scan(json!({"mode": "all"})));
             }
         });
@@ -675,7 +742,9 @@ fn table(ui: &mut Ui, t: &Tokens, view: &TableView<'_>, height: f32, asks: &mut 
                         _ => "",
                     };
                     let label = format!("{}{arrow}", crate::localization::text(c.label()).to_uppercase());
-                    let resp = ui.add(egui::Button::new(egui::RichText::new(label).font(bold(10.5)).color(t.text_dim)).frame(false));
+                    // The frameless sort label starts at the same cell edge as the values below it.
+                    ui.spacing_mut().button_padding.x = 0.;
+                    let resp = ui.add(crate::controls::Action::new(egui::RichText::new(label).font(bold(10.5)).color(t.text_dim)).frame(false));
                     // Named from the column, as shown, then its order: pressing a header sorts by it.
                     let order = match (c == sort, descending) {
                         (true, false) => "sorted ascending",
@@ -694,7 +763,7 @@ fn table(ui: &mut Ui, t: &Tokens, view: &TableView<'_>, height: f32, asks: &mut 
                 });
             }
             header.col(|ui| {
-                ui.label(egui::RichText::new(crate::localization::text("Hide").to_uppercase()).font(bold(10.5)).color(t.text_dim));
+                ui.caption(egui::RichText::new(crate::localization::text("Hide").to_uppercase()).font(bold(10.5)).color(t.text_dim));
             });
             header.col(|_| {});
         })
@@ -704,25 +773,26 @@ fn table(ui: &mut Ui, t: &Tokens, view: &TableView<'_>, height: f32, asks: &mut 
                 let new = new_here.contains(&r.id) && r.status != "disabled";
                 let text = |s: &str| egui::RichText::new(s).font(regular(12.0)).color(t.text);
                 row.col(|ui| {
-                    ui.label(egui::RichText::new(crate::localization::text(format_label(&r.format))).font(bold(10.5)).color(t.text));
+                    ui.caption(egui::RichText::new(crate::localization::text(format_label(&r.format))).font(bold(10.5)).color(t.text));
                 });
                 row.col(|ui| {
-                    ui.label(text(&r.vendor));
+                    ui.add(crate::controls::report_text(text(&r.vendor)));
                 });
                 row.col(|ui| {
-                    ui.label(egui::RichText::new(&r.name).font(bold(12.0)).color(t.text)).on_hover_text(r.path.as_deref().unwrap_or_default());
+                    ui.add(crate::controls::report_text(egui::RichText::new(&r.name).font(bold(12.0)).color(t.text)))
+                        .on_hover_text(r.path.as_deref().unwrap_or_default());
                     if new {
-                        let badge = ui.label(
+                        let badge = ui.caption(
                             egui::RichText::new(crate::localization::text("NEW")).font(bold(9.5)).color(t.text_dark).background_color(t.meter_green),
                         );
                         badge.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, crate::localization::text("new")));
                     }
                 });
                 row.col(|ui| {
-                    ui.label(text(crate::localization::text(category_label(&r.category))));
+                    ui.caption(text(crate::localization::text(category_label(&r.category))));
                 });
                 row.col(|ui| {
-                    ui.label(text(&r.version));
+                    ui.add(crate::controls::report_text(text(&r.version)));
                 });
                 row.col(|ui| {
                     let (label, colour) = match r.status.as_str() {
@@ -732,9 +802,8 @@ fn table(ui: &mut Ui, t: &Tokens, view: &TableView<'_>, height: f32, asks: &mut 
                         _ if new => (crate::localization::text("New").to_string(), t.text),
                         _ => (crate::localization::text("Scanned").to_string(), t.text),
                     };
-                    let shown = egui::Label::new(egui::RichText::new(&label).font(regular(12.0)).color(colour));
-                    // (a label cut short would show its text in a second box of its own)
-                    ui.add(shown.show_tooltip_when_elided(false)).on_hover_text(&label);
+                    let shown = egui::RichText::new(&label).font(regular(12.0)).color(colour);
+                    ui.add(crate::controls::report_text(shown).show_tooltip_when_elided(false)).on_hover_text(&label);
                 });
                 row.col(|ui| {
                     if r.is_failed() {
@@ -745,7 +814,7 @@ fn table(ui: &mut Ui, t: &Tokens, view: &TableView<'_>, height: f32, asks: &mut 
                     // Keyed by the plugin, not the row: a reread that moves rows never gives focus to another plugin's box.
                     // The id is set whole (not salted with the cell's, which carries the row number).
                     let id = egui::Id::unique(("soundcraft-plugin-manager-hide", &r.id));
-                    let resp = ui.scope_builder(egui::UiBuilder::new().scope_id(id), |ui| ui.checkbox(&mut hidden, "")).inner;
+                    let resp = ui.scope_builder(egui::UiBuilder::new().scope_id(id), |ui| crate::widgets::checkbox(ui, &mut hidden, "")).inner;
                     resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, true, hidden, &name));
                     into_view(&resp);
                     if resp.changed() {
@@ -765,7 +834,7 @@ fn table(ui: &mut Ui, t: &Tokens, view: &TableView<'_>, height: f32, asks: &mut 
                     };
                     let name = crate::localized_format!("{action} {plugin}", action = crate::localization::text(label), plugin = r.name);
                     let id = egui::Id::unique(("soundcraft-plugin-manager-scan", &r.id));
-                    let resp = ui.scope_builder(egui::UiBuilder::new().scope_id(id), |ui| ui.small_button(crate::localization::text(label))).inner;
+                    let resp = ui.scope_builder(egui::UiBuilder::new().scope_id(id), |ui| ui.compact_action(crate::localization::text(label))).inner;
                     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &name));
                     into_view(&resp);
                     if resp.clicked() {
@@ -814,6 +883,28 @@ fn act(app: &mut SoundApp, ask: Ask) {
         }),
         Ask::RemoveFolder(format, path) => run_noted(app, "plugins.remove_folder", json!({"format": format, "path": path}))
             .map(|_| crate::localized_format!("{path} removed", path = path)),
+        Ask::Scan(_) if app.plugin_browser.scan.running => {
+            // The one that runs is followed; its progress is said again.
+            let now = &app.plugin_browser.scan;
+            app.plugin_manager.say_scan_progress(crate::mix_window::scanning_text(now.done, now.total));
+            return;
+        }
+        // On the hosts' own threads, so the window goes on; its result is said when it ends (`follow_scan`).
+        Ask::Scan(mut params) if app.engine.plugin_scan_blocked().is_none() => {
+            params["background"] = json!(true);
+            app.plugin_manager.asked_scan = true;
+            let before = app.engine.messages_total();
+            if run_noted(app, "plugins.scan", params).is_err() {
+                app.plugin_manager.asked_scan = false;
+                app.ui.status.clone_from(&app.plugin_manager.note);
+            } else {
+                app.plugin_browser.scan_warnings = app.engine.messages_since(before).to_vec();
+            }
+            // Asking changes no row, so the list isn't read again for it.
+            app.plugin_manager.changes_read = app.engine.plugin_changes();
+            return;
+        }
+        // Where no scan can run beside the window, it runs here.
         Ask::Scan(params) => run_noted(app, "plugins.scan", params).map(|v| match v["reason"].as_str() {
             Some(why) => crate::localized_format!("Couldn't load the file: {reason}", reason = why),
             None => {
@@ -857,6 +948,83 @@ mod tests {
         let mut versions = ["10.2", "1.10", "9.1", "1.9", "1.9.1", "2"];
         versions.sort_by_key(|v| super::version_key(v));
         assert_eq!(versions, ["1.9", "1.9.1", "1.10", "2", "9.1", "10.2"]);
+    }
+
+    #[test]
+    fn sortable_headings_line_up_with_the_plugins_below() {
+        let row = Row::from_value(&json!({"id":"test", "vendor":"Studio", "name":"Delay", "status":"new"})).unwrap();
+        let mut h = egui_kittest::Harness::builder()
+            .with_context_setup(|ctx| {
+                crate::framework::install_headless(ctx);
+                crate::fonts::install(ctx, true);
+            })
+            .with_size(egui::vec2(1000., 400.))
+            .build_ui(|ui| {
+                let view = super::TableView { shown: &[&row], new_here: &[row.id.clone()].into(), sort: Column::Format, descending: false };
+                super::table(ui, &crate::theme::Tokens::current(), &view, 200., &mut Vec::new());
+            });
+        h.run_steps(3);
+        let left = |name: &str| {
+            h.output()
+                .shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    egui::Shape::Text(t) if t.galley.text() == name => Some(t.pos.x),
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("missing {name}"))
+        };
+        for (header, value) in [("MAKER", "Studio"), ("NAME", "Delay")] {
+            let (title, cell) = (left(header), left(value));
+            assert!((title - cell).abs() < 0.5, "{header} starts at {title}, {value} at {cell}");
+        }
+    }
+
+    /// While a scan runs, its count is drawn and not read out at every file, a second press starts no other scan, and
+    /// what else the window says stays readable beside it. The table doesn't move when the scan ends.
+    #[test]
+    fn a_running_scan_shows_its_progress_and_isnt_started_twice() {
+        use egui_kittest::kittest::{NodeT, Queryable};
+        let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        // Drawn without the app's own frame, which would take the engine's word that nothing runs.
+        app.plugin_browser.scan = soundcraft_engine::plugin_scan::PluginScanStatus { running: true, done: 3, total: 10, ..Default::default() };
+        let mut h = egui_kittest::Harness::builder()
+            .with_context_setup(|ctx| {
+                crate::framework::install_headless(ctx);
+                crate::fonts::install(ctx, true);
+            })
+            .with_size(egui::vec2(1000.0, 700.0))
+            .build_ui_state(|ui, app: &mut crate::SoundApp| super::show(app, ui), app);
+        h.run_steps(2);
+        let progress = crate::mix_window::scanning_text(3, 10);
+        let drawn = |h: &egui_kittest::Harness<'_, crate::SoundApp>, text: &str| {
+            let is = |s: &egui::epaint::ClippedShape| matches!(&s.shape, egui::epaint::Shape::Text(t) if t.galley.job.text == text);
+            h.output().shapes.iter().filter(|s| is(s)).count()
+        };
+        assert_eq!(drawn(&h, &progress), 1, "drawn, though the live region says nothing yet");
+        assert!(!h.state().plugin_manager.note.contains(&progress));
+        h.get_by_label("Rescan all").click();
+        h.run_steps(2);
+        assert_eq!(h.state().plugin_manager.note, progress, "said on asking");
+        assert_eq!(drawn(&h, &progress), 1, "and still drawn once");
+        let head = |h: &egui_kittest::Harness<'_, crate::SoundApp>| h.get_by_label_contains("sorted ascending").rect().top();
+        let during = head(&h);
+        h.state_mut().plugin_manager.search = "zzz".into();
+        h.run_steps(2);
+        let both = format!("{progress} · {}", super::match_count(0));
+        assert_eq!(drawn(&h, &both), 1, "a search's answer goes beside it");
+        // The live region's own text, and what lies in it, never holds the count that moves.
+        let live = h.get_all_by(|n| n.live() == egui::accesskit::Live::Polite);
+        let mut texts: Vec<String> = Vec::new();
+        for n in live {
+            let node = n.accesskit_node();
+            texts.extend(std::iter::once(node).chain(node.children()).flat_map(|n| [n.label(), n.value()]).flatten().map(|s| s.to_string()));
+        }
+        assert!(texts.contains(&super::match_count(0)) && !texts.iter().any(|s| s.contains(&progress)), "{texts:?}");
+        h.state_mut().plugin_browser.scan.running = false;
+        h.run_steps(2);
+        assert_eq!(head(&h), during, "the table doesn't move when the scan ends");
+        assert_eq!(h.state_mut().engine.plugin_scan_status().finished, 0, "no other scan ran");
     }
 
     /// What a read under an agent's roots got isn't kept: the first frame outside them reads again, then stays idle.
@@ -953,5 +1121,128 @@ mod tests {
         assert!(Column::Status.key(&shown_new, true) < Column::Status.key(&scanned, false));
         let off = Row::from_value(&json!({"id": "x", "name": "x", "status": "disabled"})).expect("row");
         assert!(Column::Status.key(&scanned, false) < Column::Status.key(&off, true), "a switched-off format stays last");
+    }
+
+    /// Hovering a cut-off failed status shows the full error text in a single tooltip, never duplicated.
+    #[test]
+    fn a_cut_off_failed_status_shows_only_one_tooltip() {
+        let reason = "plugin scanner timed out while loading the audio processor entry point from disk";
+        let full = format!("Failed: {reason}");
+        let row = Row::failed(&json!({"path": "/plugins/Broken.vst3", "format": "vst3", "reason": reason}));
+        let mut h = egui_kittest::Harness::builder()
+            .with_context_setup(|ctx| {
+                crate::framework::install_headless(ctx);
+                crate::fonts::install(ctx, true);
+            })
+            .with_step_dt(0.25)
+            .with_size(egui::vec2(1000.0, 260.0))
+            .build_ui(|ui| {
+                let view = super::TableView { shown: &[&row], new_here: &Default::default(), sort: Column::Format, descending: false };
+                super::table(ui, &crate::theme::Tokens::current(), &view, 200.0, &mut Vec::new());
+            });
+        h.run_steps(3);
+        let (cell_rect, ink) = h
+            .output()
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.job.text == full && t.galley.elided => {
+                    Some((s.clip_rect, t.visual_bounding_rect().intersect(s.clip_rect)))
+                }
+                _ => None,
+            })
+            .expect("long failed status is elided in its table cell");
+        h.hover_at(cell_rect.center());
+        h.run_steps(5);
+        let tooltip_count =
+            h.output().shapes.iter().filter(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.job.text == full && !t.galley.elided)).count();
+        assert_eq!(tooltip_count, 1, "elided failed status should paint its full text in exactly one tooltip");
+
+        let start = egui::pos2(ink.left() + 1.0, ink.center().y);
+        let end = egui::pos2((start.x + 32.0).min(ink.right()), start.y);
+        h.hover_at(start);
+        h.step();
+        let button =
+            |pos, pressed| egui::Event::PointerButton { pos, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE };
+        for event in [button(start, true), egui::Event::PointerMoved(end), button(end, false), egui::Event::Copy] {
+            h.event(event);
+            h.step();
+        }
+        let copied =
+            h.output().platform_output.commands.iter().any(
+                |c| matches!(c, egui::OutputCommand::CopyText(text) if !text.is_empty() && text.len() < full.len() && full.contains(text.as_str())),
+            );
+        assert!(copied, "the failed status copies the selected text");
+    }
+
+    #[test]
+    fn plugin_manager_maker_name_and_version_can_be_selected_and_copied() {
+        let row = Row::from_value(&json!({
+            "id": "vst3:/plugins/Delay.vst3",
+            "format": "vst3",
+            "vendor": "Studio Labs",
+            "name": "Tape Delay",
+            "category": "delay",
+            "version": "2.3.1",
+            "path": "/plugins/Delay.vst3",
+            "status": "scanned"
+        }))
+        .unwrap();
+        let mut h = egui_kittest::Harness::builder()
+            .with_context_setup(|ctx| {
+                crate::framework::install_headless(ctx);
+                crate::fonts::install(ctx, true);
+            })
+            .with_step_dt(0.25)
+            .with_size(egui::vec2(1000.0, 260.0))
+            .build_ui(|ui| {
+                let view = super::TableView { shown: &[&row], new_here: &Default::default(), sort: Column::Format, descending: false };
+                super::table(ui, &crate::theme::Tokens::current(), &view, 200.0, &mut Vec::new());
+            });
+        h.run_steps(3);
+
+        let button =
+            |pos, pressed| egui::Event::PointerButton { pos, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE };
+        for expected in ["Studio Labs", "Tape Delay", "2.3.1"] {
+            let ink = h
+                .output()
+                .shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    egui::Shape::Text(t) if t.galley.text() == expected => Some(t.visual_bounding_rect().intersect(s.clip_rect)),
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("missing painted text {expected:?}"));
+            let start = egui::pos2(ink.left() + 1.0, ink.center().y);
+            let end = egui::pos2(ink.right() - 1.0, ink.center().y);
+            h.hover_at(start);
+            h.step();
+            for event in [button(start, true), egui::Event::PointerMoved(end), button(end, false), egui::Event::Copy] {
+                h.event(event);
+                h.step();
+            }
+            let copied = h.output().platform_output.commands.iter().find_map(|c| match c {
+                egui::OutputCommand::CopyText(text) => Some(text.as_str()),
+                _ => None,
+            });
+            assert!(copied.is_some_and(|t| !t.is_empty() && expected.contains(t)), "{expected:?} should copy selected text, got {copied:?}");
+        }
+
+        // Hovering the plugin name still reveals its file path tooltip.
+        let name_rect = h
+            .output()
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text() == "Tape Delay" => Some(t.visual_bounding_rect()),
+                _ => None,
+            })
+            .expect("plugin name painted");
+        h.hover_at(name_rect.center());
+        h.run_steps(5);
+        assert!(
+            h.output().shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == "/plugins/Delay.vst3")),
+            "hovering the plugin name shows its path tooltip"
+        );
     }
 }

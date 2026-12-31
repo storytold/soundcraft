@@ -125,7 +125,11 @@ impl SoundApp {
     /// sampler, as one undo step.
     pub fn load_sample_bytes(&mut self, read: &SampleRead, bytes: Result<Vec<u8>, String>) {
         let name = read.name();
-        let r = bytes.and_then(|b| soundcraft_engine::io::load_sampler_bytes(&mut self.engine, read.track, &name, &b).map_err(|e| e.to_string()));
+        let r = bytes.and_then(|b| {
+            // As `run` does for a file with a path: Undo brings the instrument this replaces back as it was played.
+            self.store_taken_plugin_states("mix.sampler_load", &serde_json::json!({"track": read.track.0}))?;
+            soundcraft_engine::io::load_sampler_bytes(&mut self.engine, read.track, &name, &b).map_err(|e| e.to_string())
+        });
         self.sample_loaded(read.track, &name, r);
     }
 
@@ -135,7 +139,7 @@ impl SoundApp {
             Ok(v) => {
                 self.show_plugin_window((track, soundcraft_mix::INSTRUMENT_SLOT), false);
                 let name = v.get("name").and_then(|n| n.as_str()).unwrap_or(what);
-                self.ui.status = crate::localized_format!("{name} loaded into the sampler", name = name);
+                self.ui.say(crate::localized_format!("{name} loaded into the sampler", name = name));
             }
             Err(e) => self.ui.say(format!("{}: {}", what, crate::localization::error_text(&e.to_string()))),
         }
@@ -150,6 +154,7 @@ pub fn sample_strip(app: &mut SoundApp, ui: &mut Ui, tid: TrackId, ins: &Insert)
     let audio = ins.sample.and_then(|id| s.pool.get(id)).cloned();
     ui.horizontal(|ui| {
         let can_pick = app.services.pick_open.is_some();
+        // Like Bypass and Impulse Response, leave Space for the transport before the focused button can act.
         let load = ui.add_enabled(can_pick, egui::Button::new(crate::localization::text("Load Sample…")));
         let load = if can_pick { load } else { load.on_disabled_hover_text(crate::localization::text("Drop an audio file on this window")) };
         if load.clicked()
@@ -160,7 +165,7 @@ pub fn sample_strip(app: &mut SoundApp, ui: &mut Ui, tid: TrackId, ins: &Insert)
                 Ok(path) => {
                     let _ = app.run("mix.sampler_load", json!({"track": tid.0, "path": path}));
                 }
-                Err(e) => app.ui.status = crate::localization::error_text(&e.to_string()),
+                Err(e) => app.ui.say(crate::localization::error_text(&e.to_string())),
             }
         }
         if ins.sample.is_some() && ui.button(crate::localization::text("Clear")).clicked() {
@@ -181,7 +186,7 @@ pub fn sample_strip(app: &mut SoundApp, ui: &mut Ui, tid: TrackId, ins: &Insert)
         (Some(src), None) => format!("{}: missing", src.name),
         _ => "No sample".to_string(),
     };
-    ui.label(egui::RichText::new(info).font(mono(11.0)).color(t.text_dim));
+    ui.add(crate::controls::report_text(egui::RichText::new(info).font(mono(11.0)).color(t.text_dim)));
     let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width().max(300.0), 96.0), Sense::click_and_drag());
     let p = ui.painter_at(r);
     p.rect_filled(r, 4.0, t.playlist_bg);

@@ -36,7 +36,7 @@ fn store(e: &mut Engine, id: ClipId, sequence: Sequence) -> bool {
         return false;
     };
     let mut sorted = old.clone();
-    sorted.sort();
+    super::midi::sort_tracked(&mut sorted);
     if *old == sequence || sorted == sequence {
         return false;
     }
@@ -93,6 +93,7 @@ fn fix_overlaps(e: &mut Engine, p: &Value) -> Result<Value> {
 
     let mut notes = Vec::with_capacity(sequence.notes.len() - removed.len());
     let mut kept = Vec::new();
+    let (mut was, mut now) = (Vec::new(), Vec::new());
     for (i, n) in sequence.notes.iter().enumerate() {
         if removed.contains(&i) {
             continue;
@@ -102,10 +103,14 @@ fn fix_overlaps(e: &mut Engine, p: &Value) -> Result<Value> {
             kept.push(notes.len());
         }
         notes.push(note);
+        was.push(*n);
+        now.push(note);
     }
     // Starts, pitches and channels are unchanged, so the order holds and `kept` stays right.
     sequence.notes = notes;
-    store(e, id, sequence);
+    if store(e, id, sequence) {
+        crate::clip_effects::follow_swing(e.session_mut(), id, (&was, &now), (&[], &[]));
+    }
     Ok(json!({"trimmed": trimmed, "removed": removed.len(), "indices": kept}))
 }
 

@@ -66,9 +66,19 @@ impl EventQueue {
         }
     }
 
-    pub(crate) fn sorted(&mut self) -> &[Event] {
+    /// Moves the events of the next `frames` samples to `out`, in time order, and returns how many
+    /// there are. Later ones wait for the next call, counted from its start. An empty block takes
+    /// them all: they act at once.
+    pub(crate) fn take(&mut self, frames: usize, out: &mut [Event; MAX_EVENTS]) -> usize {
         sort_events(&mut self.ev, |e| e.offset);
-        &self.ev
+        let due = if frames == 0 { self.ev.len() } else { self.ev.partition_point(|e| e.offset < frames) };
+        for (d, s) in out.iter_mut().zip(self.ev.drain(..due)) {
+            *d = s;
+        }
+        for e in &mut self.ev {
+            e.offset = e.offset.saturating_sub(frames);
+        }
+        due.min(MAX_EVENTS)
     }
 
     pub(crate) fn clear(&mut self) {
@@ -90,7 +100,7 @@ fn wave(i: usize) -> Waveform {
     }
 }
 
-static SYNTH_PARAMS: [ParamInfo; 19] = [
+static SYNTH_PARAMS: [ParamInfo; 20] = [
     choice("osc1_wave", "Osc 1", WAVES, 0),
     choice("osc2_wave", "Osc 2", WAVES, 0),
     lin("osc2_semitones", "Osc 2 Pitch", -24.0, 24.0, 0.0, Unit::Semitones),
@@ -110,7 +120,30 @@ static SYNTH_PARAMS: [ParamInfo; 19] = [
     lin("glide", "Glide", 0.0, 1000.0, 0.0, Unit::Ms),
     lin("velocity", "Velocity Sens", 0.0, 100.0, 70.0, Unit::Percent),
     lin("level", "Level", -48.0, 6.0, -6.0, Unit::Db),
+    lin("body", "Body Resonance", 0.0, 100.0, 0.0, Unit::Percent),
 ];
+
+/// Acoustic body resonances a plucked note can couple to (Hz): the air
+/// resonance near 100 Hz and the top plate's first mode near 200 Hz.
+const BODY_MODES: [f32; 2] = [100.0, 200.0];
+/// How far from a body mode a note still couples, as a Gaussian width in
+/// octaves (about two semitones).
+const BODY_WIDTH_OCT: f32 = 1.0 / 6.0;
+/// The coupled first stage fades with this time constant (ms) and ramps in
+/// over BODY_ONSET_MS, so it never steps the level.
+const BODY_DECAY_MS: f32 = 120.0;
+const BODY_ONSET_MS: f32 = 2.0;
+
+/// How strongly a note at `freq` couples to the body (0-1).
+fn body_coupling(freq: f32) -> f32 {
+    BODY_MODES
+        .iter()
+        .map(|mode| {
+            let oct = (freq / mode).log2() / BODY_WIDTH_OCT;
+            (-0.5 * oct * oct).exp()
+        })
+        .fold(0.0, f32::max)
+}
 
 pub static SYNTH_INFO: PluginInfo = PluginInfo {
     id: "subtractive_synth",
@@ -209,11 +242,16 @@ struct Svf {
 }
 
 impl Svf {
+    /// What [`Self::step`] needs for the filter gain `g` and the damping `k`.
     #[inline]
-    fn lowpass(&mut self, x: f32, g: f32, k: f32) -> f32 {
+    fn coefs(g: f32, k: f32) -> [f32; 3] {
         let a1 = 1.0 / (1.0 + g * (g + k));
         let a2 = g * a1;
-        let a3 = g * a2;
+        [a1, a2, g * a2]
+    }
+
+    #[inline]
+    fn step(&mut self, x: f32, [a1, a2, a3]: [f32; 3]) -> f32 {
         let v3 = x - self.ic2;
         let v1 = a1 * self.ic1 + a2 * v3;
         let v2 = self.ic2 + a2 * self.ic1 + a3 * v3;
@@ -235,6 +273,11 @@ struct Voice {
     /// Where `vel` is heading: a retriggered, still-sounding voice glides to
     /// its new velocity instead of jumping, which would click.
     vel_target: f32,
+    /// Extra gain from body coupling: a fast first stage of a two-stage
+    /// decay on notes near a body resonance. `body_target` decays, `body`
+    /// follows it smoothly.
+    body: f32,
+    body_target: f32,
     freq: f32,
     target: f32,
     osc1: Osc,
@@ -254,6 +297,8 @@ impl Voice {
             note: 0,
             vel: 0.0,
             vel_target: 0.0,
+            body: 0.0,
+            body_target: 0.0,
             freq: 440.0,
             target: 440.0,
             osc1: Osc::new(seed),
@@ -270,6 +315,114 @@ impl Voice {
     fn active(&self) -> bool {
         self.amp.stage != Stage::Idle
     }
+
+    /// Adds the voice to `out` until it falls silent. One step at a time over the run, not one frame at a time
+    /// through every step, so each step is a small loop.
+    fn render(&mut self, tone: &Tone, amp_rates: &AdsrRates, filt_rates: &AdsrRates, cutoff: &[f32; RUN], out: &mut [f32]) {
+        // The voice stops with its envelope, so that sets how far the other steps go.
+        let mut amp = [0.0f32; RUN];
+        let mut len = 0;
+        if self.amp.stage == Stage::Sustain {
+            // Until the note is let go, which is between runs.
+            amp.fill(self.amp.next(amp_rates));
+            len = out.len().min(RUN);
+        } else {
+            for (a, _) in amp.iter_mut().zip(out.iter()) {
+                if !self.active() {
+                    break;
+                }
+                *a = self.amp.next(amp_rates);
+                len += 1;
+            }
+        }
+        let mut freq = [self.target; RUN];
+        if tone.glide_coef > 0.0 {
+            glide(&mut self.freq, self.target, tone.glide_coef, freq.get_mut(..len).unwrap_or_default());
+        } else {
+            self.freq = self.target;
+        }
+        let inc1 = freq.map(|f| f * tone.bend / tone.sr);
+        let inc2 = freq.map(|f| f * tone.bend * tone.ratio2 / tone.sr);
+        let (mut raw, mut second) = ([0.0f32; RUN], [0.0f32; RUN]);
+        self.osc1.fill(tone.wave1, inc1.get(..len).unwrap_or(&[]), &mut raw);
+        self.osc2.fill(tone.wave2, inc2.get(..len).unwrap_or(&[]), &mut second);
+        for (x, s2) in raw.iter_mut().zip(&second) {
+            *x = *x * (1.0 - tone.mix) + s2 * tone.mix;
+        }
+        let mut g = [0.0f32; RUN];
+        let nyq = tone.sr * 0.45;
+        let mut last = None;
+        for (g, cutoff) in g.iter_mut().zip(cutoff).take(len) {
+            let at = (*cutoff, self.filt.next(filt_rates));
+            // A held note's filter stands still, and the exponential and the tangent cost more than the rest of the voice.
+            *g = match last {
+                Some((before, g)) if before == at => g,
+                _ => {
+                    let fc = (cutoff * 2f32.powf(tone.env_oct * at.1)).clamp(20.0, nyq);
+                    (std::f32::consts::PI * fc / tone.sr).tan()
+                }
+            };
+            last = Some((at, *g));
+        }
+        let mut vel = [self.vel_target; RUN];
+        if self.vel != self.vel_target {
+            glide(&mut self.vel, self.vel_target, tone.vel_coef, vel.get_mut(..len).unwrap_or_default());
+        }
+        let mut body = [0.0f32; RUN];
+        if self.body != 0.0 || self.body_target != 0.0 {
+            let mut bt = self.body_target;
+            let mut b = self.body;
+            for o in body.iter_mut().take(len) {
+                // Flushed so a held note never lingers in denormal arithmetic.
+                bt = crate::util::flush(bt * tone.body_decay);
+                b = crate::util::flush(bt + (b - bt) * tone.body_onset);
+                *o = b;
+            }
+            self.body_target = bt;
+            self.body = b;
+        }
+        let coefs = g.map(|g| Svf::coefs(g, tone.k));
+        let mut svf = self.svf;
+        for (x, c) in raw.iter_mut().zip(coefs).take(len) {
+            *x = svf.step(*x, c);
+        }
+        self.svf = svf;
+        for ((((y, x), a), vel), body) in out.iter_mut().zip(&raw).zip(&amp).zip(&vel).zip(&body).take(len) {
+            *y += x * a * vel * (1.0 + body);
+        }
+    }
+}
+
+/// Fills `out` with the way from `cur` towards `target`, one step per sample.
+fn glide(cur: &mut f32, target: f32, coef: f32, out: &mut [f32]) {
+    let mut at = *cur;
+    for o in out {
+        at = target + (at - target) * coef;
+        *o = at;
+    }
+    *cur = at;
+}
+
+/// Frames a voice renders at a time.
+const RUN: usize = 64;
+
+/// What every voice shares while it renders a run.
+struct Tone {
+    wave1: Waveform,
+    wave2: Waveform,
+    /// Oscillator 2's frequency over oscillator 1's.
+    ratio2: f32,
+    mix: f32,
+    /// The filter's damping.
+    k: f32,
+    /// How many octaves the filter envelope opens the filter.
+    env_oct: f32,
+    bend: f32,
+    glide_coef: f32,
+    vel_coef: f32,
+    body_decay: f32,
+    body_onset: f32,
+    sr: f32,
 }
 
 /// Polyphonic subtractive synthesizer.
@@ -284,6 +437,8 @@ pub struct SubtractiveSynth {
     glide_coef: f32,
     /// Per-sample coefficient for a velocity change on a sounding voice.
     vel_coef: f32,
+    body_decay: f32,
+    body_onset: f32,
     last_freq: Option<f32>,
     counter: u64,
     level: Smoother,
@@ -314,6 +469,8 @@ impl SubtractiveSynth {
             filt_rates: AdsrRates::default(),
             glide_coef: 0.0,
             vel_coef: 0.0,
+            body_decay: 0.0,
+            body_onset: 0.0,
             last_freq: None,
             counter: 0,
             level: Smoother::new(0.5),
@@ -334,6 +491,8 @@ impl SubtractiveSynth {
         self.glide_coef = if glide < 0.5 { 0.0 } else { crate::util::time_coef(glide / 3.0, sr) };
         self.vel_coef = crate::util::time_coef(VELOCITY_GLIDE_MS, sr);
         self.level.set(db_to_gain(v(18)));
+        self.body_decay = crate::util::time_coef(BODY_DECAY_MS, sr);
+        self.body_onset = crate::util::time_coef(BODY_ONSET_MS, sr);
         self.cutoff.set(v(5));
     }
 
@@ -374,12 +533,17 @@ impl SubtractiveSynth {
             if !was_active {
                 v.vel = v.vel_target;
             }
+            // Each strike couples to the body anew (up to +6 dB at first).
+            v.body_target = self.p.v(19) / 100.0 * body_coupling(freq);
             v.target = freq;
             v.freq = if was_active && glide { v.freq } else { start };
             if !was_active {
                 v.osc1.reset();
                 v.osc2.phase = 0.37;
                 v.svf = Svf::default();
+                // A short previous note can idle before its body gain decays;
+                // that residual must not leak into the fresh strike.
+                v.body = 0.0;
             }
             v.amp.gate_on();
             v.filt.gate_on();
@@ -435,40 +599,34 @@ impl SubtractiveSynth {
         }
     }
 
-    #[inline]
-    fn render_sample(&mut self) -> f32 {
-        let sr = self.sr;
-        let w1 = wave(self.p.choice(0));
-        let w2 = wave(self.p.choice(1));
-        let ratio2 = 2f32.powf((self.p.v(2) + self.p.v(3) / 100.0) / 12.0);
-        let mix = self.p.v(4) / 100.0;
-        let k = 2.0 - 1.95 * (self.p.v(6) / 100.0);
-        let env_oct = self.p.v(7) / 100.0 * 6.0;
-        let cutoff = self.cutoff.next();
-        let nyq = sr * 0.45;
-        let bend = self.bend;
-        let mut out = 0.0;
-        for v in &mut self.voices {
-            if !v.active() {
-                continue;
-            }
-            if self.glide_coef > 0.0 {
-                v.freq = v.target + (v.freq - v.target) * self.glide_coef;
-            } else {
-                v.freq = v.target;
-            }
-            v.vel = v.vel_target + (v.vel - v.vel_target) * self.vel_coef;
-            let a = v.amp.next(&self.amp_rates);
-            let fe = v.filt.next(&self.filt_rates);
-            let s1 = v.osc1.next(w1, v.freq * bend / sr);
-            let s2 = v.osc2.next(w2, v.freq * bend * ratio2 / sr);
-            let raw = s1 * (1.0 - mix) + s2 * mix;
-            let fc = (cutoff * 2f32.powf(env_oct * fe)).clamp(20.0, nyq);
-            let g = (std::f32::consts::PI * fc / sr).tan();
-            let y = v.svf.lowpass(raw, g, k);
-            out += y * a * v.vel;
+    /// Renders `out`, at most [`RUN`] frames with no event among them, before the output level.
+    fn render_run(&mut self, out: &mut [f32]) {
+        out.fill(0.0);
+        let mut cutoff = [0.0f32; RUN];
+        for (c, _) in cutoff.iter_mut().zip(out.iter()) {
+            *c = self.cutoff.next();
         }
-        out * 0.3
+        if !self.voices.iter().any(Voice::active) {
+            return;
+        }
+        let tone = Tone {
+            wave1: wave(self.p.choice(0)),
+            wave2: wave(self.p.choice(1)),
+            ratio2: 2f32.powf((self.p.v(2) + self.p.v(3) / 100.0) / 12.0),
+            mix: self.p.v(4) / 100.0,
+            k: 2.0 - 1.95 * (self.p.v(6) / 100.0),
+            env_oct: self.p.v(7) / 100.0 * 6.0,
+            bend: self.bend,
+            glide_coef: self.glide_coef,
+            vel_coef: self.vel_coef,
+            body_decay: self.body_decay,
+            body_onset: self.body_onset,
+            sr: self.sr,
+        };
+        for v in self.voices.iter_mut().filter(|v| v.active()) {
+            v.render(&tone, &self.amp_rates, &self.filt_rates, &cutoff, out);
+        }
+        out.iter_mut().for_each(|y| *y *= 0.3);
     }
 }
 
@@ -500,30 +658,32 @@ impl Plugin for SubtractiveSynth {
         let ch = self.ch.min(io.len());
         let frames = frames_in(io, frames, ch);
         let mut evs = [Event { offset: 0, kind: EventKind::AllOff }; MAX_EVENTS];
-        let count = {
-            let sorted = self.events.sorted();
-            for (d, s) in evs.iter_mut().zip(sorted) {
-                *d = *s;
-            }
-            sorted.len().min(MAX_EVENTS)
-        };
-        self.events.clear();
+        let count = self.events.take(frames, &mut evs);
         let mut next = 0;
-        for n in 0..frames {
+        let mut n = 0;
+        while n < frames {
             while let Some(e) = evs.get(next).filter(|_| next < count) {
-                if e.offset > n && n + 1 < frames {
+                if e.offset > n {
                     break;
                 }
                 let kind = e.kind;
                 self.apply(kind);
                 next += 1;
             }
-            let y = self.render_sample() * self.level.next();
+            let until = evs.get(next).filter(|_| next < count).map_or(frames, |e| e.offset.min(frames));
+            let mut run = [0.0f32; RUN];
+            let len = until.saturating_sub(n).clamp(1, RUN);
+            let Some(run) = run.get_mut(..len) else { break };
+            self.render_run(run);
+            for y in run.iter_mut() {
+                *y *= self.level.next();
+            }
             for b in io.iter_mut().take(ch) {
-                if let Some(x) = b.get_mut(n) {
-                    *x = y;
+                if let Some(b) = b.get_mut(n..n + len) {
+                    b.copy_from_slice(run);
                 }
             }
+            n += len;
         }
         // Events for an empty block take effect immediately.
         for e in evs.iter().take(count).skip(next) {
@@ -609,5 +769,118 @@ mod queue_tests {
             synth.process(&mut io, 512);
         }
         assert!(io[0].iter().all(|x| x.abs() < 1e-4), "the voice was left on");
+    }
+}
+
+#[cfg(test)]
+mod run_tests {
+    use super::*;
+    use crate::util::Rng;
+
+    /// One frame as first written: every voice, every step.
+    fn frame(synth: &mut SubtractiveSynth) -> f32 {
+        let sr = synth.sr;
+        let w1 = wave(synth.p.choice(0));
+        let w2 = wave(synth.p.choice(1));
+        let ratio2 = 2f32.powf((synth.p.v(2) + synth.p.v(3) / 100.0) / 12.0);
+        let mix = synth.p.v(4) / 100.0;
+        let k = 2.0 - 1.95 * (synth.p.v(6) / 100.0);
+        let env_oct = synth.p.v(7) / 100.0 * 6.0;
+        let cutoff = synth.cutoff.next();
+        let nyq = sr * 0.45;
+        let bend = synth.bend;
+        let mut out = 0.0;
+        for v in &mut synth.voices {
+            if !v.active() {
+                continue;
+            }
+            if synth.glide_coef > 0.0 {
+                v.freq = v.target + (v.freq - v.target) * synth.glide_coef;
+            } else {
+                v.freq = v.target;
+            }
+            v.vel = v.vel_target + (v.vel - v.vel_target) * synth.vel_coef;
+            v.body_target = crate::util::flush(v.body_target * synth.body_decay);
+            v.body = crate::util::flush(v.body_target + (v.body - v.body_target) * synth.body_onset);
+            let a = v.amp.next(&synth.amp_rates);
+            let fe = v.filt.next(&synth.filt_rates);
+            let s1 = v.osc1.next(w1, v.freq * bend / sr);
+            let s2 = v.osc2.next(w2, v.freq * bend * ratio2 / sr);
+            let raw = s1 * (1.0 - mix) + s2 * mix;
+            let fc = (cutoff * 2f32.powf(env_oct * fe)).clamp(20.0, nyq);
+            let g = (std::f32::consts::PI * fc / sr).tan();
+            let y = v.svf.step(raw, Svf::coefs(g, k));
+            out += y * a * v.vel * (1.0 + v.body);
+        }
+        out * 0.3
+    }
+
+    fn frame_by_frame(synth: &mut SubtractiveSynth, io: &mut [Vec<f32>], frames: usize) {
+        let ch = synth.ch.min(io.len());
+        let frames = frames_in(io, frames, ch);
+        let mut evs = [Event { offset: 0, kind: EventKind::AllOff }; MAX_EVENTS];
+        let count = synth.events.take(frames, &mut evs);
+        let mut next = 0;
+        for n in 0..frames {
+            while let Some(e) = evs.get(next).filter(|_| next < count) {
+                if e.offset > n {
+                    break;
+                }
+                let kind = e.kind;
+                synth.apply(kind);
+                next += 1;
+            }
+            let y = frame(synth) * synth.level.next();
+            for b in io.iter_mut().take(ch) {
+                if let Some(x) = b.get_mut(n) {
+                    *x = y;
+                }
+            }
+        }
+        // Events for an empty block take effect immediately.
+        for e in evs.iter().take(count).skip(next) {
+            synth.apply(e.kind);
+        }
+    }
+
+    #[test]
+    fn rendering_in_runs_does_not_change_a_sample() {
+        let mut rng = Rng::new(11);
+        let mut any = move |below: usize| rng.next_u32() as usize % below;
+        let (mut a, mut b) = (SubtractiveSynth::new(), SubtractiveSynth::new());
+        for s in [&mut a, &mut b] {
+            s.prepare(48_000.0, 512, 2);
+            // Off by default, and the draw below may never turn it on.
+            s.set_param("body", 100.0);
+        }
+        let mut loud = 0;
+        for block in 0..4000 {
+            let frames = [1, 16, 63, 64, 65, 256, 300, 512][any(8)];
+            for _ in 0..any(4) {
+                // Some past the end of the block.
+                let (at, note) = (any(frames + 4), 36 + any(40) as u8);
+                match any(8) {
+                    0..=2 => [&mut a, &mut b].map(|s| s.note_on(at, note, 100)),
+                    3 | 4 => [&mut a, &mut b].map(|s| s.note_off(at, note)),
+                    5 => [&mut a, &mut b].map(|s| s.midi(at, [0xE0, 0, note])),
+                    6 => [&mut a, &mut b].map(|s| s.midi(at, [0xB0, 64, note * 2])),
+                    _ => [&mut a, &mut b].map(|s| s.midi(at, [0xB0, 123, 0])),
+                };
+            }
+            if any(20) == 0 {
+                let p = &SYNTH_PARAMS[any(SYNTH_PARAMS.len())];
+                // The lower part of the range: envelopes there are short enough to end.
+                let to =
+                    if any(2) == 0 { p.default } else { p.min + (p.max - p.min) * any(100) as f32 / if p.unit == Unit::Ms { 1000.0 } else { 100.0 } };
+                a.set_param(p.id, to);
+                b.set_param(p.id, to);
+            }
+            let (mut x, mut y) = (vec![vec![0.0f32; frames]; 2], vec![vec![0.0f32; frames]; 2]);
+            a.process(&mut x, frames);
+            frame_by_frame(&mut b, &mut y, frames);
+            assert_eq!(x, y, "block {block}");
+            loud += usize::from(x[0].iter().any(|x| x.abs() > 0.01));
+        }
+        assert!(loud > 1000, "hardly a sound to compare: {loud} blocks");
     }
 }
