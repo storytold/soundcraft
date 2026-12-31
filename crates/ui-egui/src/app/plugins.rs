@@ -1582,6 +1582,8 @@ mod tests {
     #[test]
     fn commit_waits_for_a_plugin_being_tried() {
         let mut app = crate::SoundApp::new(soundcraft_engine::demo::demo_engine(), None, crate::Services::default());
+        // (the commit finishes before this returns, however busy the computer is)
+        app.work.wait = std::time::Duration::from_secs(60);
         let audio = |t: &&soundcraft_model::Track| t.kind == soundcraft_model::TrackKind::Audio && !t.clips().is_empty();
         let tracks: Vec<_> = app.engine.session().tracks.iter().filter(audio).map(|t| (t.id, t.name.clone())).take(2).collect();
         let count = app.engine.session().tracks.len();

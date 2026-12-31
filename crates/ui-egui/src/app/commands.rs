@@ -672,7 +672,8 @@ impl SoundApp {
         self.settle_take_tail_for(id, replacing);
         let stored = self.store_moved_plugin_states(id, &params)?;
         let mut unread = Vec::new();
-        if !stored && stores_plugin_settings(id) {
+        // (not when its result from the background waits: a session changed now would cost that)
+        if !stored && !self.engine.has_offer(id) && stores_plugin_settings(id) {
             // Third-party plugins keep state the session can't see: store it first, so it is
             // saved and heard however the command was reached. An edit made in a plugin's editor
             // since the last poll is taken first, or a queued older value would be stored beside

@@ -1326,13 +1326,15 @@ mod long_render_tests {
     type Call = (&'static str, fn(u64, u64) -> Value);
 
     /// What can run on a worker thread: one of each kind.
-    const APART: [Call; 6] = [
+    const APART: [Call; 8] = [
         ("edit.consolidate", |t, _| json!({"tracks": [t], "start": 0, "end": LEN})),
         ("audiosuite.process", |_, c| json!({"process": "gain", "params": {"db": 3.0}, "clips": [c]})),
         ("audiosuite.process", |_, c| json!({"process": "maximizer", "clips": [c]})),
         ("audiosuite.process", |_, c| json!({"process": "normalize", "clips": [c]})),
         ("audiosuite.process", |_, c| json!({"process": "pitch_shift", "params": {"semitones": 3.0}, "clips": [c]})),
         ("audiosuite.process", |t, _| json!({"process": "signal_generator", "tracks": [t], "start": 0, "end": LEN})),
+        ("track.commit", |t, _| json!({"tracks": [t]})),
+        ("track.split_into_mono", |t, _| json!({"tracks": [t]})),
     ];
 
     /// Run on a worker thread, a command does what it does run at once: the same document and audio,
@@ -1423,7 +1425,17 @@ mod long_render_tests {
         }
         let (e, t, _) = session_with_a_clip();
         assert!(e.work("edit.consolidate", &json!({"tracks": [t], "start": 5, "end": 5})).unwrap().run().is_err());
-        assert!(e.work("track.commit", &json!({"tracks": [t]})).is_err(), "it may run hosted plugins");
+    }
+
+    /// A hosted plugin stays on the thread that made it, so a commit through one doesn't leave it.
+    #[test]
+    fn a_commit_through_a_hosted_plugin_does_not_run_apart() {
+        let (mut e, t, _) = session_with_a_clip();
+        e.execute("track.new", &json!({"format": "stereo"})).unwrap();
+        let other = e.session().tracks[1].id;
+        let commit = |e: &Engine, tracks: Value| e.work("track.commit", &json!({"tracks": tracks})).is_ok();
+        e.session_mut().track_mut(other).unwrap().mixer.inserts[1] = Some(soundcraft_model::Insert::new("clap:does.not.exist"));
+        assert!(commit(&e, json!([t])) && !commit(&e, json!([other.0])) && !commit(&e, json!([t, other.0])));
     }
 
     /// What a plugin's window, playback or a scroll changes meanwhile is kept, and Undo takes back
@@ -1444,6 +1456,46 @@ mod long_render_tests {
         assert!(is.mixer == was.mixer && is.automation == was.automation && e.session().edit == now.edit);
         assert!(is.playlists != was.playlists);
         assert!(e.undo() && e.session().tracks == now.tracks);
+    }
+
+    /// Commit and Split into Mono give the track's fader and automation to the tracks they make. One that moved
+    /// meanwhile (automation written while it plays, say) would stay behind on the old track without a word, so the
+    /// result isn't used then. Nor is a commit's when a plugin's knob moved or it was bypassed, as the new audio has its
+    /// old sound. A split leaves the plugins behind, so there it doesn't matter.
+    #[test]
+    fn a_strip_that_moved_while_new_tracks_took_it_over_is_not_left_behind() {
+        type Change = fn(&mut soundcraft_model::Track);
+        fn lane(t: &mut soundcraft_model::Track, param: AutoParam) {
+            let mut lane = soundcraft_model::AutomationLane::new(param);
+            lane.set_point(100, -3.0);
+            t.automation.push(lane);
+        }
+        for command in ["track.commit", "track.split_into_mono"] {
+            let split = command == "track.split_into_mono";
+            let changes: [(Change, bool); 5] = [
+                (|t| t.mixer.volume_db = -7.0, false),
+                (|t| lane(t, AutoParam::Volume), false),
+                (|t| t.mixer.inserts[0].as_mut().unwrap().params.extend([("gain".into(), 3.0)]), split),
+                (|t| t.mixer.inserts[0].as_mut().unwrap().bypass = true, split),
+                (|t| lane(t, AutoParam::Plugin { slot: 0, param: "gain".into() }), split),
+            ];
+            for (i, (change, fits)) in changes.into_iter().enumerate() {
+                let (mut e, t, _) = session_with_a_clip();
+                e.session_mut().track_mut(TrackId(t)).unwrap().mixer.inserts[0] = Some(soundcraft_model::Insert::new("gain"));
+                let other = e.session_mut().add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+                let p = json!({"tracks": [t]});
+                let done = e.work(command, &p).unwrap().run().unwrap();
+                e.session_mut().track_mut(other).unwrap().mixer.volume_db = -9.0;
+                change(e.session_mut().track_mut(TrackId(t)).unwrap());
+                let tracks = e.session().tracks.len();
+                assert_eq!(e.offer_work(done), fits, "{command}, change {i}");
+                if fits {
+                    e.execute(command, &p).unwrap();
+                    assert!(e.session().tracks.len() > tracks);
+                    assert_eq!(e.session().track(other).unwrap().mixer.volume_db, -9.0);
+                }
+            }
+        }
     }
 
     /// A comment typed in the separate Mix window during the run doesn't throw the result away.

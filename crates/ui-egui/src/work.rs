@@ -1,4 +1,4 @@
-//! Commands that render a lot of audio (Consolidate, AudioSuite) run on a worker thread behind a
+//! Commands that go through a lot of audio (Consolidate, AudioSuite, Commit) run on a worker thread behind a
 //! progress window, so the app keeps drawing and playing and the command can be cancelled. The worker
 //! works on its own copy of the session, which shares the audio. When it is done the command runs as
 //! it always does ([`soundcraft_engine::Engine::offer_work`]), only putting the result in place: until
@@ -132,7 +132,8 @@ const STOPPED: &str = "the command stopped";
 fn name(id: &str, params: &Value) -> String {
     match params.get("process").and_then(Value::as_str) {
         Some(process) if id == "audiosuite.process" => crate::dialogs::audiosuite_title(process),
-        _ => crate::localization::text(soundcraft_engine::find_command(id).map_or("", |c| c.label)).to_owned(),
+        // (without the dots that say a menu item opens a window)
+        _ => crate::localization::text(soundcraft_engine::find_command(id).map_or("", |c| c.label)).trim_end_matches(['.', '…']).to_owned(),
     }
 }
 
@@ -389,6 +390,30 @@ mod tests {
         wait(&mut app);
         assert!(Arc::ptr_eq(&changed, &app.engine.session_arc()) && !app.engine.can_undo());
         assert!(app.ui.status.contains("Run it again"), "{}", app.ui.status);
+    }
+
+    /// A Commit reads what third-party plugins are set to when it runs at once. Done in the background, it doesn't at its
+    /// end: that would change the session under its result, and it would all be rendered again with the window standing
+    /// still.
+    #[test]
+    fn a_commit_in_the_background_is_not_thrown_away_for_a_plugins_new_settings() {
+        let mut app = app_with_a_clip();
+        let track = app.engine.session().tracks[0].id;
+        let s = app.engine.session_mut();
+        let other = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+        s.track_mut(other).unwrap().mixer.inserts[0] = Some(soundcraft_model::Insert::new("clap:does.not.exist"));
+        let commit = json!({"tracks": [track]});
+        assert_eq!(run(&mut app, "track.commit", commit.clone()), Ok(Value::Null), "{}", app.ui.status);
+        app.captured_states_for_test = Some(vec![(other, 0, b"turned meanwhile".to_vec())]);
+        let state = |app: &SoundApp| app.engine.session().track(other).unwrap().mixer.inserts[0].clone();
+        let before = state(&app);
+        wait(&mut app);
+        assert_eq!(app.engine.session().tracks.len(), 3, "{}", app.ui.status);
+        assert!(state(&app) == before, "the session changed before the result was in it");
+        assert_eq!(app.ui.status, "Commit finished");
+        // Run at once, it takes them.
+        app.run("track.commit", commit).unwrap();
+        assert!(state(&app) != before);
     }
 
     #[test]
