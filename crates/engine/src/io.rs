@@ -73,9 +73,9 @@ pub use render::{
     render_clip_gain, render_limit, sanitize_name,
 };
 pub(crate) use render::{
-    RENDER_BLOCK, Render, RenderOut, add_rendered, add_whole, begin_rendered, copy_blocks, end_rendered, missing_audio, note_failed_plugins,
-    note_missing_plugins, refuse_missing_clip, render_audio, render_clips_to, render_track_checked, report_failed_plugins, report_missing_audio,
-    report_missing_plugins, with_ending,
+    RENDER_BLOCK, Render, RenderOut, RenderedFiles, add_rendered, add_whole, begin_rendered, copy_blocks, end_rendered, go_on, missing_audio,
+    note_failed_plugins, note_missing_plugins, refuse_missing_clip, render_audio, render_clips_to, render_clips_whole, render_track_checked,
+    report_failed_plugins, report_missing_audio, report_missing_plugins, take_rendered, with_ending,
 };
 #[cfg(test)]
 pub(crate) use session::StreamThreshold;
@@ -5512,7 +5512,7 @@ fn file_name(path: &str) -> Option<String> {
 /// A file name as take names are compared: lowercased and in its composed Unicode form (NFC) on every system, as the
 /// folder may be on a volume that ignores case, or, as on a Mac, finds a file by either form of its name (`한` as one
 /// character or as its three letters), whatever the system. Where they matter, that only skips a free name.
-fn fold_case(name: &str) -> String {
+pub(crate) fn fold_case(name: &str) -> String {
     icu_normalizer::ComposingNormalizerBorrowed::new_nfc().normalize(&name.to_lowercase()).into_owned()
 }
 

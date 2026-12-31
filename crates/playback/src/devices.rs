@@ -235,6 +235,12 @@ fn saved_with_id(saved: &str, name: &str, id: &str) -> bool {
     !id.is_empty() && saved.ends_with(&added) && saved.trim_end_matches(&added) == name.trim_end_matches(&added)
 }
 
+/// Whether the saved choice `saved` means the open device of this name and id.
+#[cfg(any(test, all(windows, feature = "asio")))]
+pub(crate) fn saved_as(saved: &str, name: &str, id: &str) -> bool {
+    saved == name || saved_with_id(saved, name, id)
+}
+
 /// The names `devices` are shown, chosen and saved under, so that each means one device. cpal's
 /// own names do not: ALSA gives the devices of one card the same name, and "Default Audio Device"
 /// is both its default (which a sound server may provide) and `sysdefault` (the first card itself,
@@ -1585,6 +1591,18 @@ mod tests {
         assert!(!one("CoreAudio", "Desk", cpal::InterfaceType::Aggregate));
         assert!(one("ALSA", "hw:CARD=USB,DEV=0", cpal::InterfaceType::Unknown));
         assert!(!one("ALSA", "desk", cpal::InterfaceType::Unknown));
+    }
+
+    /// Under ASIO a device's id is its driver's name (cpal's ASIO `Device::id`), and an input opened on the open output's
+    /// driver has that id too: it is the interface that plays, so Low Latency Monitoring can leave
+    /// its monitored inputs to it. Another driver's input is not.
+    #[test]
+    fn an_input_on_the_open_asio_driver_is_the_interface_that_plays() {
+        for driver in ["ASIO4ALL v2", "Model Mixer ASIO", "ASIO Fireface USB"] {
+            assert!(names_one_interface("ASIO", driver, Some(cpal::InterfaceType::Unknown)), "{driver}");
+            assert!(one_clock((driver, driver), (driver, driver)), "{driver}");
+        }
+        assert!(!one_clock(("ASIO4ALL v2", "ASIO4ALL v2"), ("Model Mixer ASIO", "Model Mixer ASIO")));
     }
 
     /// Two devices of one name: the window says which one is open, not which one was chosen.
