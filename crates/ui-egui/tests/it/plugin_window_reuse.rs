@@ -120,6 +120,19 @@ fn a_click_shows_the_plugin_in_the_one_reusable_window() {
     assert!(small.height() < now.height(), "and a smaller plugin's window is smaller again: {now:?} → {small:?}");
 }
 
+#[test]
+fn space_after_opening_an_insert_plays_without_keeping_the_window() {
+    let mut h = harness();
+    click(&mut h, "Insert A for Vox", Modifiers::NONE);
+    for playing in [true, false] {
+        assert!(h.get_by_label("Keep this window, Vox · Insert A").is_focused());
+        h.key_press(egui::Key::Space);
+        h.run_steps(2);
+        assert!(title(&h, "Vox · Insert A").unwrap().contains("reusable"), "Space toggled Keep");
+        assert_eq!(h.state().is_playing(), playing);
+    }
+}
+
 /// Clicking the insert the reusable window shows closes it, and focus is back on that insert.
 #[test]
 fn a_second_click_on_the_shown_insert_closes_it() {

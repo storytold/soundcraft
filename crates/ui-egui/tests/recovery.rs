@@ -819,16 +819,43 @@ fn a_held_enter_answers_one_question_only() {
     let _one = one_at_a_time();
     let (dir, _, mut h) = launch_with_a_leftover("recovery-held");
     offer_another(&mut h, &dir);
-    let enter = |repeat| egui::Event::Key { key: egui::Key::Enter, physical_key: None, pressed: true, repeat, modifiers: egui::Modifiers::NONE };
-    h.event(enter(false));
+    let enter = egui::Event::Key { key: egui::Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE };
+    h.event(enter.clone());
     h.run_steps(3);
     assert_eq!(h.state().leftovers.len(), 1, "Enter answers the question it was pressed for");
     for _ in 0..4 {
-        h.event(enter(true));
+        h.event(enter.clone());
         h.run_steps(1);
     }
     assert_eq!(h.state().leftovers.len(), 1, "its repeats don't answer the next one");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The confirmation's button takes the place and the focus of Discard: the repeats of the key held there don't press it.
+#[test]
+fn a_key_held_on_discard_deletes_nothing() {
+    let _one = one_at_a_time();
+    for key in [egui::Key::Enter, egui::Key::Space] {
+        let (dir, root, mut h) = launch_with_a_leftover("recovery-held-discard");
+        // Desktop windows send every held press with `repeat: false`; only a press after a release is fresh.
+        let key_event = |pressed| egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE };
+        h.get_by_label("Discard").focus();
+        h.run_steps(2);
+        h.event(key_event(true));
+        h.run_steps(3);
+        assert!(h.get_by_label("Delete all recovery versions").is_focused(), "{key:?} asks");
+        for _ in 0..4 {
+            h.event(key_event(true));
+            h.run_steps(1);
+        }
+        assert_eq!(leftovers(&root).len(), 1, "a held {key:?} deletes nothing");
+        h.event(key_event(false));
+        h.run_steps(1);
+        h.event(key_event(true));
+        h.run_steps(3);
+        assert!(leftovers(&root).is_empty(), "a second {key:?} answers");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 #[test]
@@ -1078,6 +1105,8 @@ fn a_switched_off_instrument_is_not_committed_unasked_nor_written_over() {
     let dir = folder("recovery-commit");
     std::fs::create_dir_all(&dir).unwrap();
     let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+    // A Commit that takes longer goes on in the background, with the new track made some frames later.
+    app.work.wait = std::time::Duration::from_secs(60);
     let id = app.run("track.new", json!({"kind": "instrument", "name": "Keys"})).unwrap()["tracks"][0].as_u64().unwrap();
     app.engine.session_mut().tracks[0].instrument = Some(soundcraft_model::Insert::new(SYNTH));
     let clip = app.run("midi.new_clip", json!({"track": id, "start": 0, "end": 48_000})).unwrap()["clip"].clone();
@@ -1284,6 +1313,7 @@ fn a_recording_note_that_can_not_be_read_is_kept_and_reported() {
             rate: 48_000,
             takes: vec![take],
             new_playlists: false,
+            placed: Vec::new(),
         };
         let writer = autosave::Autosaver::new(root.clone());
         // Save As moved the session while this take was recording.
@@ -1400,6 +1430,7 @@ fn recovering_with_an_offline_media_folder_keeps_the_take_across_save_as() {
         rate: 48_000,
         takes: vec![Take { track, path: take, channels: 1, bus: false }],
         new_playlists: false,
+        placed: Vec::new(),
     };
     let writer = Autosaver::new(root.clone());
     writer.write(first.engine.session_arc(), None, Some(pending));
@@ -1486,4 +1517,29 @@ fn the_delete_confirmation_leaves_session_keys_alone_after_work_begins() {
         drop(h);
         let _ = std::fs::remove_dir_all(&dir);
     }
+}
+
+#[test]
+fn recovery_prompt_session_line_can_be_selected_and_copied() {
+    let _one = one_at_a_time();
+    let (dir, _, mut h) = launch_with_a_leftover("recovery-copy");
+    let rect = h.get_by_label_contains("“Song” has").rect();
+    let start = egui::pos2(rect.left() + 1.0, rect.center().y);
+    let end = egui::pos2((start.x + 80.0).min(rect.right() - 1.0), rect.center().y);
+    h.event(egui::Event::PointerMoved(start));
+    h.event(egui::Event::PointerButton { pos: start, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE });
+    h.step();
+    h.event(egui::Event::PointerMoved(end));
+    h.step();
+    h.event(egui::Event::PointerButton { pos: end, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE });
+    h.step();
+    h.event(egui::Event::Copy);
+    h.step();
+    let copied = h.output().platform_output.commands.iter().find_map(|c| match c {
+        egui::OutputCommand::CopyText(text) => Some(text.as_str()),
+        _ => None,
+    });
+    assert!(copied.is_some_and(|t| t.contains("Song")), "recovery prompt should copy session name, got {copied:?}");
+    drop(h);
+    let _ = std::fs::remove_dir_all(&dir);
 }
