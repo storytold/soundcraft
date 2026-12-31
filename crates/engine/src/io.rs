@@ -67,7 +67,7 @@ pub use record::{
     finish_recording_cut_off, finish_recording_keeping, finish_recording_published, live_span, place_recording, publish_takes, record_folder,
     refused_takes, take_file_samples, take_header, take_inputs, take_into, take_part,
 };
-pub(crate) use record::{deleted_from_connected_folder, place_recording_reporting, plays_take, take_file, take_name};
+pub(crate) use record::{deleted_from_connected_folder, is_take, place_recording_reporting, take_file};
 pub use render::{
     FailedPlugin, MissingAudio, MissingPlugin, NAMED_MISSING_AUDIO, commit_track, consolidate, fit_name, merge_to_stereo, name_part, refuse_longer,
     render_clip_gain, render_limit, sanitize_name,
