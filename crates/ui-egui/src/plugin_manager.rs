@@ -1145,7 +1145,9 @@ mod tests {
             .shapes
             .iter()
             .find_map(|s| match &s.shape {
-                egui::Shape::Text(t) if t.galley.job.text == full && t.galley.elided => Some((s.clip_rect, t.visual_bounding_rect().intersect(s.clip_rect))),
+                egui::Shape::Text(t) if t.galley.job.text == full && t.galley.elided => {
+                    Some((s.clip_rect, t.visual_bounding_rect().intersect(s.clip_rect)))
+                }
                 _ => None,
             })
             .expect("long failed status is elided in its table cell");
@@ -1159,14 +1161,16 @@ mod tests {
         let end = egui::pos2((start.x + 32.0).min(ink.right()), start.y);
         h.hover_at(start);
         h.step();
-        let button = |pos, pressed| egui::Event::PointerButton { pos, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE };
+        let button =
+            |pos, pressed| egui::Event::PointerButton { pos, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE };
         for event in [button(start, true), egui::Event::PointerMoved(end), button(end, false), egui::Event::Copy] {
             h.event(event);
             h.step();
         }
-        let copied = h.output().platform_output.commands.iter().any(|c| {
-            matches!(c, egui::OutputCommand::CopyText(text) if !text.is_empty() && text.len() < full.len() && full.contains(text.as_str()))
-        });
+        let copied =
+            h.output().platform_output.commands.iter().any(
+                |c| matches!(c, egui::OutputCommand::CopyText(text) if !text.is_empty() && text.len() < full.len() && full.contains(text.as_str())),
+            );
         assert!(copied, "the failed status copies the selected text");
     }
 }
