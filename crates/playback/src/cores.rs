@@ -75,6 +75,13 @@ pub(crate) fn helpers_for(threads: usize, cores: usize) -> usize {
     (threads / 2).min(FEW_HELPERS).max(spare).min(MOST_HELPERS)
 }
 
+/// Helper threads for a Mac with efficiency cores and `cores` others. With the audio thread they fill those: on 6 and 6,
+/// 200 tracks had no late block with 4 or 5 helpers and many with 6 to 10. The efficiency cores are left to the system.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn helpers_beside_efficiency(cores: usize) -> usize {
+    cores.saturating_sub(1).clamp(1, MOST_HELPERS)
+}
+
 /// What the engines of one output play with, and what became of it.
 pub(crate) struct Cores {
     /// Set before the first engine is made, or by an engine being made: never by the audio thread.
@@ -106,9 +113,16 @@ impl Default for Cores {
             hanging: AtomicU64::new(0),
             told: AtomicBool::new(false),
             #[cfg(not(target_arch = "wasm32"))]
-            old: Mutex::new(MixEngine::room_for_old_sessions()),
+            old: used_once(Mutex::new(MixEngine::room_for_old_sessions())),
         }
     }
+}
+
+/// A lock may take its memory when it is first used (macOS): not on the audio thread then.
+#[cfg(not(target_arch = "wasm32"))]
+fn used_once<T>(m: Mutex<T>) -> Mutex<T> {
+    drop(m.lock());
+    m
 }
 
 impl Cores {
@@ -121,13 +135,20 @@ impl Cores {
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn of(one_core: bool) -> Self {
         let threads = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
-        let cores = soundcraft_mix::physical_cores().unwrap_or(threads / 2);
-        Cores::with(one_core, (threads, cores), soundcraft_mix::helper_priority)
+        let helpers = soundcraft_mix::cores_beside_efficiency().map_or_else(
+            || helpers_for(threads, soundcraft_mix::physical_cores().unwrap_or(threads / 2)),
+            |cores| helpers_beside_efficiency(cores.min(threads)),
+        );
+        Cores::with_helpers(one_core, helpers, soundcraft_mix::helper_priority)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with(one_core: bool, (threads, cores): (usize, usize), raise: soundcraft_mix::Raise) -> Self {
+        Cores::with_helpers(one_core, helpers_for(threads, cores), raise)
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn with(one_core: bool, (threads, cores): (usize, usize), raise: soundcraft_mix::Raise) -> Self {
-        let helpers = helpers_for(threads, cores);
+    fn with_helpers(one_core: bool, helpers: usize, raise: soundcraft_mix::Raise) -> Self {
         let (wanted, now) = match (one_core, helpers) {
             (true, _) => (None, Err(OneCore::Chosen)),
             (false, 0) => (None, Err(OneCore::SmallComputer)),
@@ -243,6 +264,14 @@ mod tests {
         assert!(helpers_for(32, 16) > helpers_for(12, 6));
         assert!(helpers_for(4, 2) > 0);
         assert_eq!(helpers_for(4, 64), helpers_for(4, 4), "the app may use only four of the computer's cores");
+    }
+
+    #[test]
+    fn helpers_and_the_audio_thread_fit_beside_the_efficiency_cores() {
+        for cores in [2, 4, 6, 12] {
+            let helpers = helpers_beside_efficiency(cores);
+            assert!(helpers > 0 && helpers < cores, "{helpers} helpers on {cores} cores");
+        }
     }
 
     /// A session at another sample rate brings an engine with helpers of its own.

@@ -149,8 +149,6 @@ pub use routing::{
     can_play_bus, feeds_itself, hears_audio_input, midi_output_muted, plays_its_bus, plays_live_input, reads_bus, returns_behind, solo_mutes,
 };
 pub use stream::disk_trouble;
-#[cfg(not(target_arch = "wasm32"))]
-pub use stream::physical_cores;
 pub use stream::playback_reading;
 #[cfg(not(target_arch = "wasm32"))]
 pub use stream::{MAX_STREAM_CHANNELS, Scan, can_stream, open_streamed_audio, open_streamed_kept, open_streamed_mono};
@@ -160,6 +158,8 @@ pub use stream::{
     set_stream_cache_limit, source_frames, source_span, stream_cache_default, stream_cache_limit, stream_cache_used, streamed, track_read_failures,
     whole,
 };
+#[cfg(not(target_arch = "wasm32"))]
+pub use stream::{cores_beside_efficiency, physical_cores};
 
 /// What went wrong in playing and reading files from disk in the whole run ([`disk_trouble`]).
 /// Neither count ever goes down, so what two readings differ by happened between them, whichever

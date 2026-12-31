@@ -233,6 +233,34 @@ pub fn physical_cores() -> Option<usize> {
     sysinfo::System::physical_core_count().ok()
 }
 
+/// On a Mac that has efficiency cores: how many others it has. Asks the system once. Not for the audio thread.
+pub fn cores_beside_efficiency() -> Option<usize> {
+    static CORES: LazyLock<Option<usize>> = LazyLock::new(|| {
+        if !cfg!(target_os = "macos") {
+            return None;
+        }
+        // A level this Mac does not have is left out of the answer.
+        let keys = (0..4).flat_map(|n| ["name", "physicalcpu"].map(|k| format!("hw.perflevel{n}.{k}")));
+        let out = std::process::Command::new("/usr/sbin/sysctl").args(keys).output().ok()?;
+        beside_efficiency(&String::from_utf8_lossy(&out.stdout))
+    });
+    *CORES
+}
+
+/// From lines like `hw.perflevel0.name: Performance` and `hw.perflevel0.physicalcpu: 6`, each level's name first.
+fn beside_efficiency(levels: &str) -> Option<usize> {
+    let (mut others, mut efficiency, mut slow) = (0, false, false);
+    for (key, value) in levels.lines().filter_map(|l| l.split_once(": ")) {
+        if key.ends_with(".name") {
+            slow = value.trim() == "Efficiency";
+            efficiency |= slow;
+        } else if !slow {
+            others += value.trim().parse::<usize>().ok()?;
+        }
+    }
+    (efficiency && others > 0).then_some(others)
+}
+
 /// The memory this computer has, in bytes, or what a Linux cgroup (a container, a systemd scope)
 /// lets the app use of it.
 fn installed_memory() -> Option<u64> {
@@ -1631,6 +1659,18 @@ mod tests {
     use soundcraft_time::Range;
 
     const FRAMES: usize = 3 * STREAM_BLOCK + 777;
+
+    #[test]
+    fn only_efficiency_cores_are_left_out_of_the_count() {
+        let levels = |names: &[(&str, usize)]| {
+            let lines = names.iter().enumerate().map(|(i, (name, n))| format!("hw.perflevel{i}.name: {name}\nhw.perflevel{i}.physicalcpu: {n}\n"));
+            beside_efficiency(&lines.collect::<String>())
+        };
+        assert_eq!(levels(&[("Performance", 10), ("Efficiency", 4)]), Some(10));
+        assert_eq!(levels(&[("Super", 6), ("Performance", 12)]), None, "none of them is slow");
+        assert_eq!(levels(&[("Super", 6), ("Performance", 4), ("Efficiency", 2)]), Some(10));
+        assert_eq!(levels(&[]), None, "the system does not say");
+    }
 
     struct Scratch(PathBuf);
 

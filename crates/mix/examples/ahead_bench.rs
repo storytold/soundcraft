@@ -187,9 +187,10 @@ fn play(setup: &Setup) -> Result<Outcome, String> {
             // From when it was due: the time before the system let the thread run counts too.
             let took = due.elapsed();
             // A track with a gap is as bad as a late block.
-            late += usize::from(took > period || e.ahead_stats().missed > missed);
-            // It would have been in time if the system had let the thread run when it was due.
-            woken_late += usize::from(took > period && t.elapsed() <= period);
+            let gap = e.ahead_stats().missed > missed;
+            late += usize::from(took > period || gap);
+            // Nothing else was wrong: it would have been in time if the system had let the thread run when it was due.
+            woken_late += usize::from(took > period && t.elapsed() <= period && !gap);
             times.push(took);
         }
     }
@@ -288,8 +289,9 @@ fn keep_busy(secs: usize) {
 fn table(secs: usize) -> Result<(), String> {
     const ROUNDS: usize = 2;
     let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
-    // As many as the player starts on a computer with eight cores or more.
-    let helpers = soundcraft_mix::physical_cores().unwrap_or(cores / 2).saturating_sub(2).clamp(1, 20);
+    // As many as the player starts on a computer with eight cores or more, or on a Mac with efficiency cores.
+    let all_but_two = || soundcraft_mix::physical_cores().unwrap_or(cores / 2).saturating_sub(2);
+    let helpers = soundcraft_mix::cores_beside_efficiency().map_or_else(all_but_two, |c| c.saturating_sub(1)).clamp(1, 20);
     println!("{} {}, {cores} cores; {helpers} helpers, 4 blocks ahead; {ROUNDS} runs of {secs} s each", std::env::consts::OS, std::env::consts::ARCH);
     println!();
     println!(

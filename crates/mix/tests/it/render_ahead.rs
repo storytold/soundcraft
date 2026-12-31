@@ -3,7 +3,7 @@
 use craft_audio::AudioBuffer;
 use soundcraft_dsp::Plugin;
 use soundcraft_midi::{Note, Sequence};
-use soundcraft_mix::{AheadConfig, MixEngine, PreparedInstance, Raised, leave_priority, mark_audio_thread, open_streamed};
+use soundcraft_mix::{AheadConfig, Audition, AuditionEvent, MixEngine, PreparedInstance, Raised, leave_priority, mark_audio_thread, open_streamed};
 use soundcraft_model::{ChannelFormat, Clip, Insert, Route, SendSlot, Session, SourceAudio, SourceId, TrackId, TrackKind, parse_auto_param};
 use soundcraft_time::Range;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -423,6 +423,32 @@ fn a_helper_that_hangs_fades_out_one_track_and_never_holds_up_the_block() {
     p.settle();
     let same: Vec<bool> = (0..10).map(|k| p.same(&s, pos + k * 128, 128)).collect();
     assert!(same[DEPTH..].iter().all(|x| *x), "{same:?}");
+}
+
+#[test]
+fn a_note_auditioned_on_a_new_track_waits_until_a_busy_helper_lets_the_track_in() {
+    let (mut p, mut s, _, gate, mut pos) = gated();
+    let before = Arc::new(s.clone());
+    p.ahead.set_ahead_patience(Duration::ZERO);
+    // A block makes room in the ring, so a helper goes in and stays there.
+    gate.0.0.store(true, Ordering::Release);
+    while !gate.0.1.load(Ordering::Acquire) {
+        p.ahead.render_shared(&before, pos, 128, &mut p.outs[1]);
+        pos += 128;
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let track = s.add_track(TrackKind::Instrument, ChannelFormat::Stereo, None);
+    s.track_mut(track).unwrap().instrument = Some(Insert::new("subtractive_synth"));
+    let s = Arc::new(s);
+    let note = Audition { track, event: AuditionEvent::On { note: 60, velocity: 100 } };
+    p.ahead.audition.push(note);
+    p.ahead.render_shared(&s, pos, 128, &mut p.outs[1]);
+    pos += 128;
+    assert!(!p.ahead.auditioning() && p.ahead.audition_waits(&s, &note), "the track is not in yet");
+    drop(gate);
+    p.settle();
+    p.ahead.render_shared(&s, pos, 128, &mut p.outs[1]);
+    assert!(p.ahead.auditioning() && !p.ahead.audition_waits(&s, &note), "it plays once");
 }
 
 /// Shuts the gate and plays until the engine gives up on its helpers, and on to where both engines play the other

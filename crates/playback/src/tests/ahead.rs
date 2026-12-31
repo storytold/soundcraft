@@ -273,16 +273,15 @@ fn a_bounce_while_playing_changes_neither() {
     let before = soundcraft_mix::render_range(&s, range, 512);
     let mut p = Pair::new(&s);
     p.send(|| Cmd::Play { id: 0, from: 0, end: None, looped: None });
-    let done = AtomicBool::new(false);
     std::thread::scope(|sc| {
-        sc.spawn(|| {
+        let bounce = sc.spawn(|| {
             for _ in 0..3 {
                 assert!(soundcraft_mix::render_range(&s, range, 512) == before);
             }
-            done.store(true, Ordering::Release);
         });
         let mut k = 0;
-        while !done.load(Ordering::Acquire) || k < 50 {
+        // Also finished when the comparison failed: the scope then fails the test.
+        while !bounce.is_finished() || k < 50 {
             assert!(p.play(256).is_some(), "callback {k}");
             k += 1;
         }
