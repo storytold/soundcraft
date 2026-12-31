@@ -128,7 +128,7 @@ impl SoundApp {
             return true;
         }
         let started = Instant::now();
-        let read = self.read_plugin_states_after(&[key], true, changed, &[]).0.pop();
+        let read = self.look_at_plugin(key, changed);
         w.took(started.elapsed(), read.is_some());
         w.next = now + EVERY.max(w.cost * SHARE);
         // (a plugin can refuse for a moment: the same revision is looked at again)
@@ -165,7 +165,7 @@ impl SoundApp {
             return true;
         }
         let started = Instant::now();
-        let read = self.read_plugin_states_after(&[key], true, changed, &[]).0.pop();
+        let read = self.look_at_plugin(key, changed);
         w.took(started.elapsed(), read.is_some());
         w.next = now + EVERY.max(w.cost * SHARE);
         // A plugin can refuse for a moment: the look after its window closed is made later then.

@@ -48,7 +48,9 @@ pub fn start(app: &mut SoundApp, params: &Value) -> bool {
     app.settle_take_tail();
     app.finish_waiting_pass();
     app.take_editor_edits_for_export();
-    match soundcraft_engine::cmd::bounce_job(&app.export_engine(), params) {
+    let e = app.export_engine();
+    app.bounce_unasked = app.unasked_settings_status();
+    match soundcraft_engine::cmd::bounce_job(&e, params) {
         Ok(job) => app.bounce = Some(job.with_background_publication()),
         Err(e) => app.ui.say(crate::localization::error_text(&e.to_string())),
     }
@@ -231,6 +233,13 @@ pub fn step(app: &mut SoundApp, ctx: &egui::Context) {
             }
             Some(crate::localization::error_text(&e.to_string()))
         }
+    };
+    let old = app.bounce_unasked.take().filter(|_| succeeded);
+    // (stems say theirs themselves, before this)
+    let status = match (status, old) {
+        (Some(status), Some(old)) => Some(format!("{status} {old}")),
+        (None, Some(old)) if !app.ui.status.is_empty() => Some(format!("{} {old}", app.ui.status)),
+        (status, old) => status.or(old),
     };
     if let Some(status) = status {
         app.ui.say(status);
