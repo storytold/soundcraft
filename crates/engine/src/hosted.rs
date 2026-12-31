@@ -6,7 +6,7 @@
 use crate::{EngineError, Result, io::RenderOut, panic_message};
 use soundcraft_mix::PreFaderRender;
 use soundcraft_model::{Session, TrackId};
-use soundcraft_time::Range;
+use soundcraft_time::{Range, Samples};
 use std::cell::RefCell;
 use std::marker::PhantomData;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -23,11 +23,25 @@ pub(crate) struct Ask {
     to: SyncSender<Part>,
 }
 
+/// What is known of a render once all of it is out: see the [`PreFaderRender`] methods of these names.
+#[derive(Default)]
+pub(crate) struct Played {
+    pub failed: Vec<(TrackId, usize)>,
+    pub missing: Vec<(TrackId, usize)>,
+    pub late: Vec<(Samples, Samples)>,
+}
+
+impl Played {
+    fn of(render: PreFaderRender) -> Self {
+        Played { failed: render.failed_plugins(), missing: render.missing_plugins(), late: render.into_late() }
+    }
+}
+
 /// What the worker gets. Nothing after the last of its parts but a closed channel means that the
 /// render was given up.
 enum Part {
     Audio(Vec<Vec<f32>>),
-    Done,
+    Done(Played),
     Panicked(String),
 }
 
@@ -107,12 +121,13 @@ impl Running {
     fn block(&mut self) -> Part {
         let render = &mut self.render;
         let block = catch_unwind(AssertUnwindSafe(|| {
-            let (block, n) = render.as_mut()?.next_block()?;
-            Some(block.iter().map(|c| c.get(..n).unwrap_or(c).to_vec()).collect())
+            if let Some((block, n)) = render.as_mut().and_then(PreFaderRender::next_block) {
+                return Part::Audio(block.iter().map(|c| c.get(..n).unwrap_or(c).to_vec()).collect());
+            }
+            Part::Done(render.take().map(Played::of).unwrap_or_default())
         }));
         match block {
-            Ok(Some(audio)) => Part::Audio(audio),
-            Ok(None) => Part::Done,
+            Ok(part) => part,
             Err(p) => Part::Panicked(panic_message(&*p)),
         }
     }
@@ -136,15 +151,15 @@ pub(crate) fn asking<T>(asks: Option<Sender<Ask>>, work: impl FnOnce() -> T) -> 
 }
 
 /// Hands `track` over `range`, through its inserts, to `out` a block at a time: rendered here, or by the
-/// other half when there is one.
-pub(crate) fn render_pre_fader(s: &Session, track: TrackId, range: Range, out: &mut RenderOut) -> Result<()> {
+/// other half when there is one. Says how its plugins fared.
+pub(crate) fn render_pre_fader(s: &Session, track: TrackId, range: Range, out: &mut RenderOut) -> Result<Played> {
     let asks = ASKS.with_borrow(Clone::clone).filter(|_| s.track(track).is_some_and(crate::cmd::track::has_hosted_plugins));
     let Some(asks) = asks else {
         let mut render = PreFaderRender::new(s, track, range);
         while let Some((block, n)) = render.next_block() {
             out(block, n)?;
         }
-        return Ok(());
+        return Ok(Played::of(render));
     };
     let stopped = || EngineError::Io("cancelled".into());
     let (to, parts) = sync_channel(WAITING);
@@ -152,7 +167,7 @@ pub(crate) fn render_pre_fader(s: &Session, track: TrackId, range: Range, out: &
     loop {
         match parts.recv().map_err(|_| stopped())? {
             Part::Audio(block) => out(&block, block.first().map_or(0, Vec::len))?,
-            Part::Done => return Ok(()),
+            Part::Done(played) => return Ok(played),
             Part::Panicked(why) => return Err(EngineError::Internal(String::new(), why)),
         }
     }

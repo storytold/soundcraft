@@ -60,7 +60,7 @@ fn control_n_toggles_insertion_only_on_mac_and_leaves_new_session_available() {
     for (os, cmd) in OSES {
         let (ctx, mut app) = rig(os);
         let mac = os == OperatingSystem::Mac;
-        assert_eq!(shortcuts::shortcut_label(shortcut, mac), if mac { "Ctrl+N" } else { "" });
+        assert_eq!(shortcuts::shortcut_label(&shortcut, mac), if mac { "Ctrl+N" } else { "" });
         app.run("options.keyboard_focus", json!({"focus": "none"})).unwrap();
         let follows = app.engine.session().edit.insertion_follows_playback;
         press(&ctx, &mut app, Key::N, Modifiers::NONE);
@@ -129,7 +129,11 @@ fn commands_focus_nudges_matches_the_selections_plays_and_redoes() {
         press(&ctx, &mut app, Key::CloseBracket, Modifiers::NONE);
         assert_eq!(
             app.engine.transport_requests,
-            [TransportRequest::PlaySelection, TransportRequest::Locate(48_000), TransportRequest::Play],
+            [
+                TransportRequest::PlaySelection,
+                TransportRequest::Locate(48_000),
+                TransportRequest::PlayRange(soundcraft_time::Range::new(48_000, 96_000))
+            ],
             "{os:?}"
         );
     }
@@ -235,6 +239,46 @@ fn window_keys_open_their_windows() {
             press(&ctx, &mut app, key, Modifiers::ALT);
             assert!(app.ui.show_workspace, "{os:?}: Alt+{key:?}");
         }
+    }
+}
+
+/// With the selections unlinked, the keys that go from clip edge to clip edge move the edit insertion alone (#1925).
+#[test]
+fn unlinked_clip_edge_keys_leave_the_timeline_selection() {
+    for (os, _) in OSES {
+        let (ctx, mut app) = rig(os);
+        app.run("options.keyboard_focus", json!({"focus": "commands"})).unwrap();
+        app.run("edit.select", json!({"tracks": ["Kick"], "start": 1})).unwrap();
+        app.run("options.link_timeline_edit", json!({"value": false})).unwrap();
+        let mut edges: Vec<_> =
+            app.engine.session().track_by_name("Kick").unwrap().clips().iter().flat_map(|c| [c.start, c.end()]).filter(|x| *x > 1).collect();
+        edges.sort_unstable();
+        edges.dedup();
+        let mut at = vec![];
+        for key in [Key::Quote, Key::Quote, Key::L] {
+            press(&ctx, &mut app, key, Modifiers::NONE);
+            at.push(start(&app));
+        }
+        assert_eq!(at, [edges[0], edges[1], edges[0]], "{os:?}");
+        assert_eq!(app.engine.session().edit.timeline_selection, soundcraft_time::Range::point(1), "{os:?}");
+    }
+}
+
+/// The keys that go from clip edge to clip edge keep the selected clips, and Restore Last Selection goes back to the range
+/// they started from, linked or not.
+#[test]
+fn clip_edge_keys_keep_the_selected_clips_and_the_way_back() {
+    for linked in [true, false] {
+        let (ctx, mut app) = rig(OperatingSystem::Mac);
+        app.run("options.keyboard_focus", json!({"focus": "commands"})).unwrap();
+        app.run("options.link_timeline_edit", json!({"value": linked})).unwrap();
+        let clip = app.engine.session().track_by_name("Kick").unwrap().clips()[0].clone();
+        app.run("edit.select", json!({"clips": [clip.id.0]})).unwrap();
+        press(&ctx, &mut app, Key::Quote, Modifiers::NONE);
+        assert_eq!(start(&app), clip.end(), "linked: {linked}");
+        assert_eq!(app.engine.session().edit.selected_clips, [clip.id], "linked: {linked}");
+        app.run("edit.restore_last_selection", json!({})).unwrap();
+        assert_eq!(app.engine.session().edit.selection, clip.range(), "linked: {linked}");
     }
 }
 
@@ -398,6 +442,21 @@ fn a_host_cmd_shift_period_turns_all_notes_off_and_does_not_nudge() {
     }
 }
 
+/// Cmd+. (Ctrl+. off macOS) cancels the record take, also under Commands Keyboard
+/// Focus, where a bare `.` nudges.
+#[test]
+fn cmd_period_cancels_the_take_and_does_not_nudge() {
+    for (os, cmd) in OSES {
+        let (ctx, mut app) = rig(os);
+        app.run("options.keyboard_focus", json!({"focus": "commands"})).unwrap();
+        app.run("edit.select", json!({"tracks": ["Kick"], "start": 48_000, "end": 96_000})).unwrap();
+        app.engine.transport_requests.clear();
+        press(&ctx, &mut app, Key::Period, cmd);
+        assert_eq!(app.engine.transport_requests, [TransportRequest::CancelTake], "{os:?}");
+        assert_eq!(start(&app), 48_000, "{os:?}: the chord nudged the selection");
+    }
+}
+
 /// Shift+/ is Link Timeline and Edit Selection. Every platform reports that press as `?`.
 #[test]
 fn a_host_shift_slash_toggles_link_timeline_and_edit_selection() {
@@ -412,5 +471,14 @@ fn a_host_shift_slash_toggles_link_timeline_and_edit_selection() {
             vec![Event::ModifiersChanged(shift), key(Key::Questionmark, Some(Key::Slash), true), key(Key::Questionmark, Some(Key::Slash), false)],
         );
         assert_ne!(app.engine.session().edit.link_timeline_edit, linked, "{os:?}");
+    }
+}
+
+#[test]
+fn on_macos_command_comma_opens_preferences_and_elsewhere_control_comma_does_not() {
+    for (os, command) in OSES {
+        let (ctx, mut app) = rig(os);
+        press(&ctx, &mut app, Key::Comma, command);
+        assert_eq!(app.ui.show_preferences, os == OperatingSystem::Mac, "{os:?}");
     }
 }

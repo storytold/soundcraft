@@ -43,8 +43,11 @@ fn the_focused_clip_filter_announces_its_name_and_search_text() {
     h.get_by_role_and_label(Role::Button, "Before clips").focus();
     h.run_steps(2);
     assert!(h.get_by_role_and_label(Role::Button, "Before clips").is_focused());
-    h.key_press_modifiers(Modifiers::NONE, Key::Tab);
-    h.run_steps(2);
+    // The first Tab stops at the list's Keyboard Focus button.
+    for _ in 0..2 {
+        h.key_press_modifiers(Modifiers::NONE, Key::Tab);
+        h.run_steps(2);
+    }
     let field = h.get_by_role_and_label(Role::TextInput, "Rechercher des clips");
     assert!(field.is_focused(), "Tab reaches the named text field");
     assert!(field.value().unwrap_or_default().is_empty(), "the hint is not the field's value");
@@ -56,8 +59,10 @@ fn the_focused_clip_filter_announces_its_name_and_search_text() {
     assert_eq!(field.value().as_deref(), Some("KICK"));
     assert!(paints(&h, "Granite Kick") && !paints(&h, "Silver Snare"), "the typed value still filters by clip name");
 
-    h.key_press_modifiers(Modifiers::SHIFT, Key::Tab);
-    h.run_steps(2);
+    for _ in 0..2 {
+        h.key_press_modifiers(Modifiers::SHIFT, Key::Tab);
+        h.run_steps(2);
+    }
     assert!(h.get_by_role_and_label(Role::Button, "Before clips").is_focused(), "Shift+Tab leaves the field");
 }
 
@@ -164,4 +169,159 @@ fn an_active_group_row_is_highlighted_like_a_selected_row_until_it_is_suspended(
     h.get_by_role_and_label(Role::CheckBox, "Rhythm").click();
     h.run_steps(2);
     assert!(highlighted(&h, row), "turned back on, it is highlighted again");
+}
+
+fn search_box<'a>(h: &'a Harness<'static, SoundApp>, name: &'a str) -> egui_kittest::Node<'a> {
+    h.get_by_role_and_label(Role::TextInput, name)
+}
+
+fn type_in(h: &mut Harness<'static, SoundApp>, name: &str, text: &str) {
+    search_box(h, name).focus();
+    h.run_steps(2);
+    h.event(Event::Text(text.into()));
+    h.run_steps(2);
+}
+
+/// The rows of a list on screen, by the role its rows have.
+fn listed(h: &Harness<'static, SoundApp>, role: Role, names: &[&str]) -> Vec<String> {
+    names.iter().filter(|n| h.query_all_by_label(n).any(|w| w.accesskit_node().role() == role)).map(ToString::to_string).collect()
+}
+
+/// #3016: the box over the Tracks list keeps the rows whose names hold the text, those in closed folders too, and
+/// changes nothing else.
+#[test]
+fn the_tracks_search_filters_only_its_list_and_works_from_the_keyboard() {
+    let mut h = harness();
+    let app = h.state_mut();
+    let folder = app.run("track.new", json!({"kind": "folder", "name": "Drums"})).unwrap();
+    let folder = folder["tracks"][0].as_u64().or_else(|| folder["track"].as_u64()).unwrap_or_else(|| panic!("{folder}"));
+    let s = app.engine.session_mut();
+    let id = |s: &Session, name: &str| s.tracks.iter().find(|t| t.name == name).unwrap().id;
+    let snare = id(s, "Snare");
+    s.track_mut(snare).unwrap().folder = Some(soundcraft_model::TrackId(folder));
+    s.track_mut(soundcraft_model::TrackId(folder)).unwrap().folder_open = false;
+    s.edit.selected_tracks.clear();
+    h.run_steps(3);
+    let list = ["Kick", "Snare", "Hats", "Bass", "Pad"];
+    let before = h.state().engine.session().clone();
+    let undo = h.state().engine.undo_history().len();
+    let lanes = h.state().edit_layout.rows.len();
+    type_in(&mut h, "Find tracks", "A");
+    assert_eq!(listed(&h, Role::Button, &list), ["Snare", "Hats", "Bass", "Pad"], "in the closed folder too");
+    h.event(Event::Text("s".into()));
+    h.run_steps(2);
+    assert_eq!(listed(&h, Role::Button, &list), ["Bass"]);
+    assert_eq!(h.state().edit_layout.rows.len(), lanes, "the Edit window keeps its tracks");
+    assert_eq!(*h.state().engine.session(), before);
+    assert_eq!(h.state().engine.undo_history().len(), undo);
+    // Down goes into the results.
+    h.key_press(Key::ArrowDown);
+    h.run_steps(2);
+    assert!(h.get_by_role_and_label(Role::Button, "Bass").is_focused());
+    // Escape clears the box.
+    search_box(&h, "Find tracks").focus();
+    h.run_steps(2);
+    // Handed to one step as it is: the announcement is gone after the next one.
+    h.input_mut().events.push(Event::Key { key: Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE });
+    h.step();
+    let rows = h.state().engine.session().tracks.len() - 1;
+    let said = h.query_by_label(&format!("Matching tracks: {rows}")).is_some();
+    h.run_steps(2);
+    assert!(said, "how many rows are back is said too");
+    assert!(search_box(&h, "Find tracks").value().unwrap_or_default().is_empty());
+    assert_eq!(listed(&h, Role::Button, &list).len(), 4, "every row but the one in the closed folder");
+    // Enter selects the first result; nothing found says so and selects nothing.
+    type_in(&mut h, "Find tracks", "zz");
+    assert!(h.query_by_label("No tracks match").is_some());
+    h.key_press(Key::Enter);
+    h.run_steps(2);
+    assert!(h.state().engine.session().edit.selected_tracks.is_empty());
+    search_box(&h, "Find tracks").focus();
+    h.run_steps(2);
+    h.key_press(Key::Escape);
+    h.run_steps(2);
+    type_in(&mut h, "Find tracks", "ha");
+    h.key_press(Key::Enter);
+    h.run_steps(2);
+    let hats = id(h.state().engine.session(), "Hats");
+    assert_eq!(h.state().engine.session().edit.selected_tracks, [hats]);
+}
+
+#[test]
+fn the_groups_search_filters_and_enter_selects_the_groups_tracks() {
+    let mut h = harness();
+    let ids: Vec<u64> = h.state().engine.session().tracks.iter().take(3).map(|t| t.id.0).collect();
+    h.state_mut().run("track.group", json!({"name": "Strings", "tracks": ids[1..3]})).unwrap();
+    h.state_mut().engine.session_mut().edit.selected_tracks.clear();
+    h.run_steps(3);
+    type_in(&mut h, "Find groups", "STR");
+    assert_eq!(listed(&h, Role::CheckBox, &["Rhythm", "Strings"]), ["Strings"]);
+    h.key_press(Key::Enter);
+    h.run_steps(2);
+    let s = h.state().engine.session();
+    assert_eq!(s.edit.selected_tracks.iter().map(|t| t.0).collect::<Vec<_>>(), ids[1..3]);
+    assert!(s.groups.iter().all(|g| g.active), "Enter in the box turns no group off");
+}
+
+/// Down goes to the row right under the box, and brings it into view when the list is scrolled.
+#[test]
+fn down_from_a_list_search_goes_to_the_first_row_in_view() {
+    let mut h = harness();
+    for i in 0..60 {
+        h.state_mut().run("track.new", json!({"kind": "audio", "name": format!("More {i}")})).unwrap();
+    }
+    h.run_steps(3);
+    let list = h.get_by_role_and_label(Role::Button, "Kick").rect();
+    h.hover_at(list.center());
+    h.event(Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point,
+        delta: vec2(0.0, -400.0),
+        modifiers: Modifiers::NONE,
+        phase: egui::TouchPhase::Move,
+        source: egui::MouseWheelSource::Unknown,
+    });
+    h.run_steps(20);
+    let kick = |h: &Harness<'static, SoundApp>| h.query_by_role_and_label(Role::Button, "Kick").map(|n| n.rect().center().y);
+    assert!(kick(&h).is_none_or(|y| y < list.min.y - 50.0), "scrolled: {:?}", kick(&h));
+    search_box(&h, "Find tracks").focus();
+    h.run_steps(2);
+    // With Shift it is the text field's own.
+    h.key_press_modifiers(Modifiers::SHIFT, Key::ArrowDown);
+    h.run_steps(2);
+    assert!(search_box(&h, "Find tracks").is_focused());
+    h.key_press(Key::ArrowDown);
+    h.run_steps(20);
+    assert!(h.get_by_role_and_label(Role::Button, "Kick").is_focused());
+    assert!(kick(&h).is_some_and(|y| y > search_box(&h, "Find tracks").rect().max.y), "in view: {:?}", kick(&h));
+    // The Groups list begins with a row of its own.
+    search_box(&h, "Find groups").focus();
+    h.run_steps(2);
+    h.key_press(Key::ArrowDown);
+    h.run_steps(2);
+    assert!(h.get_by_role_and_label(Role::Button, "<ALL>").is_focused());
+}
+
+/// Enter and Escape in one go with a click or Shift+Tab away from the box are its own only ahead of it.
+#[test]
+fn keys_after_leaving_a_list_search_do_nothing_in_it() {
+    let key = |key, modifiers| Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers };
+    // Shift+Tab goes off the list; after it, Escape is not tried: egui drops the focus on that key before anything is drawn.
+    for (last, first, click) in
+        [(Key::Enter, false, true), (Key::Escape, false, true), (Key::Enter, true, true), (Key::Escape, true, true), (Key::Enter, false, false)]
+    {
+        let mut h = harness();
+        h.state_mut().engine.session_mut().edit.selected_tracks.clear();
+        type_in(&mut h, "Find tracks", "ha");
+        // The list's heading, where a press selects nothing.
+        let pos = search_box(&h, "Find tracks").rect().left_top() - egui::vec2(0.0, 12.0);
+        let button = |pressed| Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+        let mut events = if click { vec![Event::PointerMoved(pos), button(true), button(false)] } else { vec![key(Key::Tab, Modifiers::SHIFT)] };
+        let at = if first { 0 } else { events.len() };
+        events.insert(at, key(last, Modifiers::NONE));
+        h.input_mut().events.extend(events);
+        h.run_steps(4);
+        let selected = !h.state().engine.session().edit.selected_tracks.is_empty();
+        let cleared = search_box(&h, "Find tracks").value().unwrap_or_default().is_empty();
+        assert_eq!((selected, cleared), (first && last == Key::Enter, first && last == Key::Escape), "{last:?}, first: {first}, click: {click}");
+    }
 }

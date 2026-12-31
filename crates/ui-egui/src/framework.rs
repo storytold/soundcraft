@@ -9,8 +9,9 @@
 //! SoundCraft's shortcuts, and Tab while the focused view has work for it. A focused view leaves the keyboard to the
 //! shortcuts ([`widget_has_keyboard`]).
 
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, PoisonError};
 
+use craft_behavior::Monitor;
 use craft_host::target::ShellInfo;
 use craft_host::{AppInfo, Host};
 use craft_keymap::{Chord, Key, Mods, Overrides};
@@ -22,7 +23,7 @@ use craft_ui::runtime::frame::{FrameInput, FrameOutput};
 use craft_ui::runtime::keys::{Intent, with_window_intents};
 use craft_ui::runtime::overlay::{self, OpenFilter};
 use craft_ui::shell::embed::{self, CloseDecision};
-use craft_window::system::WindowSystem;
+use craft_window::system::{DesktopPointer, HeldButtons, WindowSystem};
 
 use crate::SoundApp;
 
@@ -40,8 +41,77 @@ fn ui_fonts() -> UiFonts<'static> {
     UiFonts::new(&SCRIPTS).system_fonts(SystemFonts::Off)
 }
 
-fn install_with(ctx: &egui::Context, shell: ShellInfo, windows: Arc<dyn WindowSystem>) -> Result<(), String> {
+/// `shell` without a system menu bar. SoundCraft builds the Mac's itself, and draws the bar in the window only without one
+/// (`SoundApp::native_menu_bar`). Told the shell has one, the shared bar in the window would stay empty.
+fn without_system_menu(shell: ShellInfo) -> ShellInfo {
+    let caps = shell.caps.difference(craft_host::target::Caps::NATIVE_MENU_BAR);
+    shell.caps(caps)
+}
+
+/// The mouse button a scripted press holds, shared with the installed [`ScriptedWindows`].
+#[derive(Clone, Default)]
+struct ScriptedButton(Arc<Mutex<HeldButtons>>);
+
+/// The window system with the scripted button added to the ones the system reports down. The runtime releases a pressed
+/// button the system reports up, and no real button is down during `ui.drag`: without this the drag ends one frame
+/// after its press.
+struct ScriptedWindows {
+    system: Arc<dyn WindowSystem>,
+    scripted: ScriptedButton,
+}
+
+impl WindowSystem for ScriptedWindows {
+    fn desktop_pointer(&self) -> Option<[f32; 2]> {
+        self.system.desktop_pointer()
+    }
+    fn desktop_pointer_sample(&self) -> Option<DesktopPointer> {
+        self.system.desktop_pointer_sample()
+    }
+    fn buttons_held(&self) -> Option<HeldButtons> {
+        let mut held = self.system.buttons_held()?;
+        held.insert(*self.scripted.0.lock().unwrap_or_else(PoisonError::into_inner));
+        Some(held)
+    }
+    fn discard_marked_text(&self) -> bool {
+        self.system.discard_marked_text()
+    }
+    fn command_held(&self) -> Option<bool> {
+        self.system.command_held()
+    }
+    fn key_held(&self, name: &str) -> Option<bool> {
+        self.system.key_held(name)
+    }
+    fn app_active(&self) -> Option<bool> {
+        self.system.app_active()
+    }
+    fn monitors(&self) -> Vec<Monitor> {
+        self.system.monitors()
+    }
+}
+
+/// Tells the runtime which mouse button a scripted gesture holds from now on; `None` once it holds none.
+pub(crate) fn hold_scripted_button(ctx: &egui::Context, button: Option<egui::PointerButton>) {
+    let held = match button {
+        None => HeldButtons::NONE,
+        Some(egui::PointerButton::Primary) => HeldButtons::PRIMARY,
+        Some(egui::PointerButton::Secondary) => HeldButtons::SECONDARY,
+        Some(egui::PointerButton::Middle) => HeldButtons::MIDDLE,
+        Some(egui::PointerButton::Extra1) => HeldButtons::EXTRA1,
+        Some(egui::PointerButton::Extra2) => HeldButtons::EXTRA2,
+    };
+    if let Some(scripted) = ctx.data(|d| d.get_temp::<ScriptedButton>(egui::Id::NULL)) {
+        *scripted.0.lock().unwrap_or_else(PoisonError::into_inner) = held;
+    }
+}
+
+pub(crate) fn install_with(ctx: &egui::Context, shell: ShellInfo, system: Arc<dyn WindowSystem>) -> Result<(), String> {
+    let shell = without_system_menu(shell);
+    let scripted = ScriptedButton::default();
+    ctx.data_mut(|d| d.insert_temp(egui::Id::NULL, scripted.clone()));
+    let windows = Arc::new(ScriptedWindows { system, scripted });
     let spec = craft_ui::InstallSpec::new(shell, windows).app_id(crate::os_window::app_id());
+    #[cfg(target_os = "macos")]
+    ctx.add_plugin(crate::os_dialog::Escape::default());
     embed::install(ctx, spec, &ui_fonts()).map(drop).map_err(|error| format!("the UI runtime could not be installed: {error}"))
 }
 
@@ -69,11 +139,18 @@ pub fn install_headless(ctx: &egui::Context) {
     }
 }
 
+/// [`install_headless`] as on Linux, for tests of keys and menus a Mac has in another form: its bar takes no F10 or Alt.
+#[doc(hidden)]
+pub fn install_headless_linux(ctx: &egui::Context) {
+    ctx.set_os(egui::os::OperatingSystem::Nix);
+    install_headless(ctx);
+}
+
 /// Who SoundCraft is to the framework's dialogs (the update dialogs show its name and icon).
 pub(crate) fn host() -> Arc<Host> {
     Arc::new(
         Host::builder(AppInfo { id: "soundcraft", name: "SoundCraft", version: env!("CARGO_PKG_VERSION") })
-            .icon_png(include_bytes!("../../../assets/app-icon/hicolor/128x128/apps/ai.storyteller.soundcraft.png"))
+            .app_icon(craft_host::AppIconSource::new(include_bytes!("../../../assets/app-icon/hicolor/128x128/apps/ai.storyteller.soundcraft.png")))
             .build(),
     )
 }
@@ -82,17 +159,44 @@ pub(crate) fn host() -> Arc<Host> {
 /// is the Trim tool in SoundCraft; Cmd+Q (Ctrl+Q) is the runtime's Quit, and SoundCraft quits through its own
 /// `app.quit`, which keeps its recording and recovery rules. Overrides are keyed by command id, which the command set
 /// gives.
-fn command_overrides() -> Arc<Overrides> {
-    static OVERRIDES: OnceLock<Arc<Overrides>> = OnceLock::new();
-    OVERRIDES
-        .get_or_init(|| {
-            let mut overrides = Overrides::new();
-            overrides.insert(NavCommand::NextPane.id(), Vec::new());
-            overrides.insert(NavCommand::PreviousPane.id(), Vec::new());
-            overrides.insert(QuitCommand::Quit.id(), Vec::new());
-            Arc::new(overrides)
-        })
-        .clone()
+fn app_overrides() -> Overrides {
+    let mut overrides = Overrides::new();
+    overrides.insert(NavCommand::NextPane.id(), Vec::new());
+    overrides.insert(NavCommand::PreviousPane.id(), Vec::new());
+    overrides.insert(QuitCommand::Quit.id(), Vec::new());
+    overrides
+}
+
+/// The one override set the runtime gets: the app's own ([`app_overrides`]) and, by command id, the keys of every
+/// command whose shortcut a person changed in Setup › Keyboard Shortcuts (#2080), or lost to such a change. So the
+/// palette shows the keys in force, and a runtime default yields to a command that was given its chord. Built again
+/// only when the changes are other ones.
+pub(crate) fn command_overrides(changed: &crate::keymap::Rebinds, mac: bool) -> Arc<Overrides> {
+    crate::keymap::on_platform(mac, || command_overrides_current(changed, mac))
+}
+
+fn command_overrides_current(changed: &crate::keymap::Rebinds, mac: bool) -> Arc<Overrides> {
+    type Built = Option<(crate::keymap::Rebinds, bool, Arc<Overrides>)>;
+    thread_local!(static BUILT: std::cell::RefCell<Built> = const { std::cell::RefCell::new(None) });
+    BUILT.with_borrow_mut(|built| {
+        if let Some((_, _, overrides)) = built.as_ref().filter(|(from, on_mac, _)| from == changed && *on_mac == mac) {
+            return Arc::clone(overrides);
+        }
+        let mut overrides = app_overrides();
+        if !changed.0.is_empty() {
+            let defaults = crate::keymap::Rebinds::default();
+            for (id, _, _, _) in crate::keymap::commands() {
+                let now = changed.shortcut_on(id, mac);
+                if now != defaults.shortcut_on(id, mac) {
+                    let text = now.map(|s| crate::shortcuts::shortcut_label(&s, mac)).filter(|s| craft_keymap::Binding::parse(s).is_ok());
+                    overrides.insert(id, text.into_iter().collect());
+                }
+            }
+        }
+        let overrides = Arc::new(overrides);
+        *built = Some((changed.clone(), mac, Arc::clone(&overrides)));
+        overrides
+    })
 }
 
 impl SoundApp {
@@ -101,6 +205,8 @@ impl SoundApp {
     /// `raw` is the frame's input, as the hook is given it.
     pub fn before_input(&mut self, ctx: &egui::Context, raw: &egui::RawInput) {
         let mac = ctx.os().is_mac();
+        let modal = crate::os_dialog::take_modal(ctx);
+        crate::os_dialog::block_main_window(ctx, modal.is_some());
         // The palette `logic` applies after this hook, decided as it decides it: `is_light()` still names the last
         // frame's, so a switch would reach craft-ui's chrome one frame after SoundCraft's own painting. Follow System
         // reads the OS theme from this frame's input, which `logic` sees once egui begins the pass; the context still
@@ -111,13 +217,21 @@ impl SoundApp {
         let os = (self.ui.theme == crate::theme::ThemeMode::System).then(|| crate::theme::os_theme(ctx, raw.system_theme));
         self.frame_os_theme = os.map(|os| (ctx.cumulative_frame_nr(), os));
         let light = crate::theme::wants_light(self.ui.theme, os.flatten());
-        embed::before_input(ctx, |output| self.frame_input(output, mac, light));
+        // The same goes for the custom look: put it in force before the root takes the theme.
+        self.sync_look();
+        embed::before_input(ctx, |output| self.frame_input(output, mac, light, modal));
     }
 
-    /// The root values of this frame. SoundCraft registers its commands with the runtime only for the command palette
-    /// (keys stay SoundCraft's own) and lets it toggle no chrome, so the output carries nothing it acts on. The interface scale is the one SoundCraft applied last
-    /// (`extra_windows`), so the runtime's zoom and SoundCraft's agree.
-    fn frame_input(&mut self, _output: FrameOutput, mac: bool, light: bool) -> FrameInput {
+    /// The root values of this frame. SoundCraft registers its commands with the runtime (keys stay SoundCraft's own),
+    /// so the command palette lists them and the menu bar leaves their Alt+letter chords alone; of the output it acts
+    /// only on the menu bar's picked rows (`menubar::take_fired`), and it lets the runtime toggle no chrome. The
+    /// interface scale is the one SoundCraft applied last (`extra_windows`), so the runtime's zoom and SoundCraft's agree.
+    /// A modal dialog in a window of its own (`os_dialog`) blocks the app's other windows.
+    fn frame_input(&mut self, output: FrameOutput, mac: bool, light: bool, modal: Option<egui::ViewportId>) -> FrameInput {
+        crate::keymap::set_platform(mac);
+        crate::keymap::sync(&self.ui.shortcuts);
+        crate::menubar::take_fired(self, &output.fired);
+        self.end_agent_input();
         let mode = if light { craft_theme::Mode::Light } else { craft_theme::Mode::Dark };
         // SoundCraft zooms with Cmd/Ctrl+scroll itself, so a smooth Ctrl+wheel stays a wheel event. craft-ui's widgets
         // take SoundCraft's own theme, so they draw with its colours in both modes.
@@ -126,22 +240,33 @@ impl SoundApp {
             .mode(mode)
             .scale(Scale::new(self.extra.applied_scale()))
             .ctrl_wheel_pinch(false);
-        let mut commands = CommandInput::new().overrides(command_overrides());
+        let host = Arc::clone(&self.framework_host);
+        let overrides = command_overrides(&self.ui.shortcuts, mac);
+        let states = crate::menubar::edit_states(self);
+        let mut commands = CommandInput::new().overrides(overrides).states(states);
         if let Some(catalog) = crate::palette::catalog(mac) {
             commands = commands.catalog(catalog);
         }
-        FrameInput::new(root).commands(commands).host(Arc::clone(&self.framework_host))
+        FrameInput::new(root).commands(commands).host(host).app_modal(modal)
     }
 
     /// The framework's part of `App::logic`, after SoundCraft's own: the root window's close path. A close the app
-    /// asked for itself goes through; otherwise unsaved changes hold the window open while Save Changes asks, and
-    /// its answer quits the app.
+    /// asked for itself goes through. One during a pass is refused, and the take goes on. Otherwise unsaved changes hold
+    /// the window open while Save Changes asks, and its answer quits the app.
     pub fn close_path(&mut self, ctx: &egui::Context) {
         embed::logic(ctx, || {
-            if self.quit_requested || !crate::dialogs::ask_to_save(self, "app.quit", &serde_json::json!({})) {
-                CloseDecision::Close
-            } else {
+            if crate::bounce::defer_close(self) {
+                return CloseDecision::Hold;
+            }
+            if self.quit_requested {
+                return CloseDecision::Close;
+            }
+            if crate::menus::refuse_while_recording(self, "app.quit").is_some()
+                || crate::dialogs::ask_to_save(self, "app.quit", &serde_json::json!({}))
+            {
                 CloseDecision::Hold
+            } else {
+                CloseDecision::Close
             }
         });
     }
@@ -152,6 +277,7 @@ impl SoundApp {
         crate::dialogs::setup_forms::release_turned_down(self, ui.ctx());
         // A setup form's OK runs its command in the pass that pressed it.
         crate::dialogs::setup_forms::finish(self);
+        crate::panels::keyboard_shortcuts::finish(self);
     }
 }
 
@@ -168,10 +294,12 @@ pub fn session_view_id(edit: bool) -> egui::Id {
 /// Declares the session view `id`, drawn in this pass, as the window's document canvas. With nothing focused it is
 /// the window's key target: the edit chords, the clipboard events and the edit-mode keys stay in egui's input for
 /// SoundCraft's shortcuts, as do the arrows, Enter and the page keys. Tab and Shift+Tab stop at the view; with
-/// `keeps_tab` the focused view keeps them in egui's input, else they move on from it.
-pub(crate) fn host_canvas(ctx: &egui::Context, id: egui::Id, keeps_tab: bool) {
+/// `keeps_tab` and `keeps_shift_tab` the focused view keeps each in egui's input, else it moves on from it. The Shift of
+/// the press itself counts, also when it changed in the same frame.
+pub(crate) fn host_canvas(ctx: &egui::Context, id: egui::Id, (keeps_tab, keeps_shift_tab): (bool, bool)) {
     const KEYS: KeyUse = KeyUse::CANVAS.with_edits(EditSet::ALL).with_claims(&EDIT_MODE_KEYS);
     let keys = if keeps_tab { KEYS.with_keep(KeepKeys::Tab) } else { KEYS };
+    let keys = if keeps_shift_tab { keys } else { keys.with_shift_tab_leaves() };
     craft_ui::runtime::focus::host_canvas(ctx, id, keys);
 }
 
@@ -189,10 +317,27 @@ pub(crate) fn widget_has_keyboard(ctx: &egui::Context) -> bool {
 /// Whether a modal dialog, SoundCraft's, egui's or the framework's, or an egui menu or popup is up. A framework menu
 /// holds the focus in its own layer.
 pub(crate) fn overlay_open(app: &SoundApp, ctx: &egui::Context) -> bool {
-    app.dialogs.open.is_some()
+    egui::Popup::is_any_open(ctx) || app.dialogs.open.is_some() || dialog_open(app, ctx)
+}
+
+/// Whether a dialog, Preferences, the search or another modal is up; a popup, such as a menu or a list, is not,
+/// nor is a dialog that floats beside the session.
+pub(crate) fn dialog_open(app: &SoundApp, ctx: &egui::Context) -> bool {
+    app.dialogs.open.as_ref().is_some_and(|d| !d.floats()) || app.ui.show_preferences || app.ui.show_search || modal_open(ctx)
+}
+
+/// Whether a modal, egui's or the framework's, is up.
+pub(crate) fn modal_open(ctx: &egui::Context) -> bool {
+    ctx.memory(|memory| memory.top_modal_layer()).is_some() || overlay::any_open(ctx, OpenFilter::Modal)
+}
+
+/// Whether SoundCraft waits for an answer in a dialog that holds back everything behind it. Menus, popups and the
+/// tool windows that leave the rest usable are none. A bounce counts from its start, a pass before its progress shows.
+pub(crate) fn question_open(app: &SoundApp, ctx: &egui::Context) -> bool {
+    app.dialogs.open.as_ref().is_some_and(|d| !d.floats())
+        || crate::bounce::under_way(app)
         || app.ui.show_preferences
         || app.ui.show_search
-        || egui::Popup::is_any_open(ctx)
         || ctx.memory(|memory| memory.top_modal_layer()).is_some()
         || overlay::any_open(ctx, OpenFilter::Modal)
 }
@@ -203,6 +348,16 @@ pub(crate) fn escape_pressed(ctx: &egui::Context) -> bool {
     ctx.input(|i| i.key_pressed(egui::Key::Escape)) || window_cancel_pending(ctx)
 }
 
+/// Takes this pass's Escape, if there is one, so nothing that reads it later acts on it too.
+pub(crate) fn take_escape(ctx: &egui::Context) -> bool {
+    let from_egui = ctx.input_mut(|i| {
+        let before = i.events.len();
+        i.events.retain(|e| !matches!(e, egui::Event::Key { key: egui::Key::Escape, pressed: true, .. }));
+        i.events.len() != before
+    });
+    with_window_intents(ctx, false, |intents| intents.take(Intent::Cancel)) || from_egui
+}
+
 /// Whether the window's cancel (an Escape while nothing has framework focus) is there and untaken.
 fn window_cancel_pending(ctx: &egui::Context) -> bool {
     let mut pending = false;
@@ -211,4 +366,101 @@ fn window_cancel_pending(ctx: &egui::Context) -> bool {
         false
     });
     pending
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clearing_preferences_leaves_identify_sync_point_unbound_on_macos() {
+        for host_mac in [false, true] {
+            crate::keymap::on_platform(host_mac, || {
+                let mut changed = crate::keymap::Rebinds::default();
+                let mut dialog = changed.shared(true);
+                assert!(dialog.clear(&"setup.preferences".into()));
+                changed.follow(&dialog);
+                let mac = command_overrides(&changed, true);
+                assert_eq!(mac.get("setup.preferences"), Some(&[][..]));
+                assert_eq!(mac.get("clip.identify_sync_point"), None);
+                let pc = command_overrides(&changed, false);
+                assert_eq!(pc.get("setup.preferences"), None);
+                assert_eq!(pc.get("clip.identify_sync_point"), None);
+
+                let mut taken = crate::keymap::Rebinds::default();
+                crate::keymap::on_platform(true, || taken.set("clip.identify_sync_point", Some("Cmd+,")).unwrap());
+                let mac = command_overrides(&taken, true);
+                assert_eq!(mac.get("setup.preferences"), Some(&[][..]));
+                assert_eq!(mac.get("clip.identify_sync_point"), Some(&[crate::shortcuts::shortcut_label("Cmd+,", true)][..]));
+            });
+        }
+    }
+
+    /// The runtime is told of a changed shortcut by the command's id, next to the keys the app itself takes from
+    /// the runtime's commands: one set, so neither undoes the other.
+    #[test]
+    fn a_changed_shortcut_is_in_the_override_set_the_runtime_gets() {
+        let unchanged = command_overrides(&crate::keymap::Rebinds::default(), true);
+        assert_eq!(unchanged.len(), 3, "only the app's own");
+        assert_eq!(unchanged.get(QuitCommand::Quit.id()), Some(&[][..]));
+
+        let save = crate::keymap::default_of("session.save").unwrap();
+        let mut changed = crate::keymap::Rebinds::default();
+        changed.set("window.shortcuts", Some(save)).unwrap();
+        changed.set("session.save_as", None).unwrap();
+        let set = command_overrides(&changed, true);
+        assert_eq!(set.get("window.shortcuts"), Some(&[save.to_owned()][..]), "the keys it was given");
+        assert_eq!(set.get("session.save"), Some(&[][..]), "the command those keys were taken from has none");
+        assert_eq!(set.get("session.save_as"), Some(&[][..]), "a cleared shortcut");
+        assert_eq!(set.get(NavCommand::NextPane.id()), Some(&[][..]), "the app's own are still there");
+        assert_eq!(set.len(), 6);
+        // Off macOS the keys are the ones shown there.
+        let pc = command_overrides(&changed, false);
+        assert_eq!(pc.get("window.shortcuts"), Some(&[crate::shortcuts::shortcut_label(save, false)][..]));
+    }
+
+    /// The runtime asks the system through [`ScriptedWindows`], which has to pass on every question: one it doesn't
+    /// know gets the answer of a system that can't tell.
+    #[test]
+    fn the_scripted_windows_pass_on_what_the_system_tells() {
+        struct Told;
+        impl WindowSystem for Told {
+            fn desktop_pointer(&self) -> Option<[f32; 2]> {
+                Some([1.0, 2.0])
+            }
+            fn buttons_held(&self) -> Option<HeldButtons> {
+                Some(HeldButtons::NONE)
+            }
+            fn discard_marked_text(&self) -> bool {
+                true
+            }
+            fn command_held(&self) -> Option<bool> {
+                Some(true)
+            }
+            fn key_held(&self, name: &str) -> Option<bool> {
+                Some(name == "Space")
+            }
+            fn app_active(&self) -> Option<bool> {
+                Some(false)
+            }
+            fn monitors(&self) -> Vec<Monitor> {
+                Vec::new()
+            }
+        }
+        let windows = ScriptedWindows { system: Arc::new(Told), scripted: ScriptedButton::default() };
+        assert_eq!(windows.desktop_pointer(), Some([1.0, 2.0]));
+        assert!(windows.buttons_held().is_some() && windows.discard_marked_text());
+        assert_eq!((windows.command_held(), windows.key_held("Space")), (Some(true), Some(true)));
+        assert_eq!(windows.app_active(), Some(false), "palettes would stay above other apps");
+    }
+
+    /// The bar SoundCraft draws in the window is not left empty for a system menu bar, in a Mac build either.
+    #[test]
+    fn the_menu_bar_is_in_the_window_on_every_system() {
+        use craft_host::target::{Caps, MenuPlacement, Os};
+        for os in [Os::Mac, Os::Windows, Os::Linux] {
+            let shell = super::without_system_menu(super::ShellInfo::default().os(os).caps(Caps::native(os)));
+            assert_eq!(shell.menu(), MenuPlacement::InWindow, "{os:?}");
+        }
+    }
 }

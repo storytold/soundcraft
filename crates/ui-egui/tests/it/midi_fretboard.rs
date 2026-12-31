@@ -343,9 +343,16 @@ fn a_fret_written_through_automation_is_marked_on_its_string() {
 
 #[test]
 fn a_short_editor_scrolls_the_fretboard_to_its_status_line() {
+    // The editor at its smallest, floating, and a little wider: at one of these widths, with most fonts, the line wraps
+    // for one of the frets that pass under the pointer and not for the next.
+    for width in (420..=480).step_by(5) {
+        short_editor_scrolls_to_its_status_line(width);
+    }
+}
+
+fn short_editor_scrolls_to_its_status_line(width: u32) {
     let (mut h, _) = harness();
-    // The editor at its smallest, floating.
-    h.state_mut().run("ui.dock", json!({"operation": "float", "panel": "midi", "rect": [100, 100, 420, 260]})).unwrap();
+    h.state_mut().run("ui.dock", json!({"operation": "float", "panel": "midi", "rect": [100, 100, width, 260]})).unwrap();
     h.run_steps(4);
     let editor = h.get_by_role_and_label(Role::TabPanel, "MIDI Editor").rect();
     let status = |h: &Harness<'_, SoundApp>| {
@@ -370,7 +377,7 @@ fn a_short_editor_scrolls_the_fretboard_to_its_status_line() {
     }
     h.run_steps(10);
     let after = status(&h);
-    assert!(editor.contains_rect(after), "the status line scrolls into the editor: {after:?} in {editor:?}");
+    assert!(editor.contains_rect(after), "the status line scrolls into an editor {width} wide: {after:?} in {editor:?}");
 }
 
 #[test]
@@ -385,7 +392,10 @@ fn a_short_editor_scrolls_the_body_up_to_a_fret_focused_above_it() {
     assert!(focused_fret(&h).contains("string 2 "), "Down reaches string 2: {}", focused_fret(&h));
     // The body's own scroll bar runs down its side: the body shows from its top.
     let body_top = |h: &Harness<'_, SoundApp>| {
-        h.query_all_by_role(Role::ScrollBar).map(|n| n.rect()).filter(|r| r.height() > r.width()).map(|r| r.top()).fold(f32::MIN, f32::max)
+        // The editor's own bars only: it floats over the Edit window, which has one too.
+        let editor = h.get_by_role_and_label(Role::TabPanel, "MIDI Editor").rect();
+        let bars = h.query_all_by_role(Role::ScrollBar).map(|n| n.rect());
+        bars.filter(|r| r.height() > r.width() && editor.contains_rect(*r)).map(|r| r.top()).fold(f32::MIN, f32::max)
     };
     // The wheel scrolls the body down, so string 1 goes above it.
     h.hover_at(fret_button(&h, 2, 1).rect().center());

@@ -55,19 +55,25 @@ fn a_commit_through_a_hosted_plugin_leaves_the_window_working() {
     h.run_steps(2);
     assert!(!h.state().work.busy() && h.state().engine.session().tracks.len() == 1);
 
+    let finish = |h: &mut egui_kittest::Harness<SoundApp>| {
+        let started = Instant::now();
+        while h.state().work.busy() {
+            h.step();
+            assert!(started.elapsed() < Duration::from_secs(120), "{}", h.state().ui.status);
+        }
+    };
+    // Settings that move while it runs wouldn't be heard in the new track, so it isn't made.
     commit(&mut h);
-    // Settings that move while it runs neither cost the result nor get into it.
     hold(&mut h.state_mut().engine, 0.5);
-    let started = Instant::now();
-    while h.state().work.busy() {
-        h.step();
-        assert!(started.elapsed() < Duration::from_secs(120), "{}", h.state().ui.status);
-    }
+    finish(&mut h);
+    assert_eq!(h.state().engine.session().tracks.len(), 1);
+    assert!(h.state().ui.status.contains("changed while"), "{}", h.state().ui.status);
+
+    commit(&mut h);
+    finish(&mut h);
     let s = h.state().engine.session();
     assert_eq!(s.tracks.len(), 2, "{}", h.state().ui.status);
     let made = s.pool.get(s.sources.last().unwrap().id).unwrap();
     let level = made.buffer.channels[0][len / 2];
     assert!((level - 0.5).abs() < 0.01, "it went through the plugin as it played: {level}");
-    let held = s.track(t).unwrap().mixer.inserts[0].as_ref().unwrap().state.clone();
-    assert_eq!(held, Some(settings(0.5)), "the session changed just before the result was put in place");
 }
