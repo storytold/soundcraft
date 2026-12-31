@@ -49,7 +49,7 @@ pub use import::{
 };
 #[cfg(test)]
 pub(crate) use import::{ImportLimit, WHOLE_READS};
-pub(crate) use import::{MAX_IMPORT_SAMPLES, Placed, at_rate, new_track_format, place_decoded, response_at_rate, stamp_at_rate};
+pub(crate) use import::{MAX_IMPORT_SAMPLES, Placed, at_rate, fits_whole, new_track_format, place_decoded, response_at_rate, stamp_at_rate};
 #[cfg(any(unix, windows))]
 pub use import::{decode_into, decode_link};
 pub(crate) use in_memory::{InMemory, is_short, noted};
@@ -63,9 +63,9 @@ pub use open::{LoadedSession, OpenProgress, OpenRequest};
 #[cfg(test)]
 pub(crate) use record::{FAIL_TAKE_READ_OF, FAIL_TAKE_READS, REFUSE_PUBLICATION};
 pub use record::{
-    PlacedRecording, Recording, Take, TakePlan, add_loop_playlists, add_recording, delete_takes, finish_recording, finish_recording_cut_off,
-    finish_recording_keeping, live_span, place_recording, record_folder, refused_takes, take_file_samples, take_header, take_inputs, take_into,
-    take_part,
+    PlacedRecording, PublishedTakes, Recording, Take, TakePlan, add_loop_playlists, add_recording, bytes_to_publish, delete_takes, finish_recording,
+    finish_recording_cut_off, finish_recording_keeping, finish_recording_published, live_span, place_recording, publish_takes, record_folder,
+    refused_takes, take_file_samples, take_header, take_inputs, take_into, take_part,
 };
 pub(crate) use record::{deleted_from_connected_folder, place_recording_reporting, take_file};
 pub use render::{
@@ -5692,7 +5692,7 @@ impl AafStamp {
 /// is the AAF's own folder, in the AAF's audio folder there ([`BesideAaf`]). MXF recordings are only
 /// named, not looked for.
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn read_aaf_plan(path: &str, media_dir: &str, composition: Option<&str>) -> Result<Value> {
+pub(crate) fn read_aaf_plan(path: &str, media_dir: &str, composition: Option<&str>, session_rate: Option<u32>) -> Result<Value> {
     use soundcraft_interchange::aaf::{AafOptions, read_aaf, read_turnover_from};
     use std::io::Seek;
     let (mut file, aaf) = open_aaf(path, media_dir)?;
@@ -5702,7 +5702,7 @@ pub(crate) fn read_aaf_plan(path: &str, media_dir: &str, composition: Option<&st
     let media_dir = std::fs::canonicalize(media_dir).map_err(|e| EngineError::Io(e.to_string()))?;
     let base = aaf.parent().map(Path::to_path_buf).unwrap_or_default();
     let stem = aaf.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-    let options = AafOptions { composition, base_dir: &base, default_name: &stem };
+    let options = AafOptions { composition, base_dir: &base, default_name: &stem, session_rate };
     let audio_folder = std::fs::canonicalize(&base).is_ok_and(|own| own == media_dir).then(|| format!("{stem}{AAF_AUDIO_FOLDER}"));
     let mut media = BesideAaf { media_dir, audio_folder };
     let reader = file.try_clone().map_err(|e| EngineError::Io(e.to_string()))?;
@@ -6182,7 +6182,7 @@ fn lenient_canonical(path: &Path) -> PathBuf {
 }
 
 #[cfg(target_arch = "wasm32")]
-pub(crate) fn read_aaf_plan(_: &str, _: &str, _: Option<&str>) -> Result<Value> {
+pub(crate) fn read_aaf_plan(_: &str, _: &str, _: Option<&str>, _: Option<u32>) -> Result<Value> {
     Err(EngineError::Io("AAF import needs the desktop app: its media files are read from a local folder".into()))
 }
 

@@ -10,7 +10,7 @@ use craft_audio::{BitDepth, EncodeOptions};
 use folder::Folder;
 use soundcraft_model::{Session, SourceAudio, SourceId, TrackId};
 use soundcraft_time::{MAX_POSITION, Samples};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -950,6 +950,8 @@ const LEGACY_LOCK: &str = "lock";
 const DISCARDED: &str = "discarded";
 /// The [`Unanswered`] plugin a recovery copy was written for, beside the newest checkpoint.
 const UNANSWERED: &str = "unanswered-plugin.json";
+/// In the root: the ids of plugins that never came back from giving their settings (see [`unanswering`]).
+const UNANSWERING: &str = "plugins-that-never-answer.json";
 /// The plan of a recording still running when the folder was written.
 const RECORDING: &str = "recording.json";
 /// The key in [`RECORDING`] that marks a plan a Stop the user asked for kept.
@@ -1049,34 +1051,41 @@ struct Reading {
     /// With it, whether a Stop the user asked for kept it ([`Autosaver::write_plan`]).
     recording: Option<(Recording, bool)>,
     known: KnownSettings,
-    /// The plugin being asked (its slot and name), and since when.
-    asking: Option<(Slot, String, Instant)>,
+    /// The plugin being asked, and since when.
+    asking: Option<(Asked, Instant)>,
     /// What came so far, and whether the plugin still sounds the same.
     read: Vec<(Slot, Vec<u8>, bool)>,
-    /// A recovery copy was made.
-    copied: bool,
+    /// The ids of the plugins a recovery copy was made for.
+    late: Vec<String>,
+}
+
+#[derive(Clone)]
+struct Asked {
+    slot: Slot,
+    id: String,
+    name: String,
 }
 
 impl SettingsRead {
-    /// The plugin called `name` in `slot` is asked for its settings now.
-    pub fn asking(&self, slot: (TrackId, usize), name: &str) {
-        self.lock().asking = Some((slot, name.to_owned(), Instant::now()));
+    /// The plugin `id`, called `name`, in `slot` is asked for its settings now.
+    pub fn asking(&self, slot: (TrackId, usize), id: &str, name: &str) {
+        self.lock().asking = Some((Asked { slot, id: id.to_owned(), name: name.to_owned() }, Instant::now()));
     }
 
     /// The plugin asked last came back, with its settings unless it has none to give, and whether it still sounds the
     /// same with them (see [`KnownSettings`]).
     pub fn answered(&self, settings: Option<(Vec<u8>, bool)>) {
         let mut r = self.lock();
-        if let (Some((slot, ..)), Some((settings, same_sound))) = (r.asking.take(), settings) {
-            r.read.push((slot, settings, same_sound));
+        if let (Some((asked, _)), Some((settings, same_sound))) = (r.asking.take(), settings) {
+            r.read.push((asked.slot, settings, same_sound));
         }
     }
 
-    /// Every plugin came back: what they gave, and whether a recovery copy was made meanwhile. No copy is made from here
-    /// on, and the session isn't held any longer.
-    pub fn finish(self) -> (Vec<(TrackId, usize, Vec<u8>)>, bool) {
+    /// Every plugin came back: what they gave, and the ids of those so late that a recovery copy was made meanwhile. No
+    /// copy is made from here on, and the session isn't held any longer.
+    pub fn finish(self) -> (Vec<(TrackId, usize, Vec<u8>)>, Vec<String>) {
         let done = std::mem::take(&mut *self.lock());
-        (done.read.into_iter().map(|((track, slot), settings, _)| (track, slot, settings)).collect(), done.copied)
+        (done.read.into_iter().map(|((track, slot), settings, _)| (track, slot, settings)).collect(), done.late)
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Reading> {
@@ -1166,6 +1175,8 @@ enum Job {
     MidiPlaced,
     /// Plugins are being asked for their settings.
     Watch(Arc<Mutex<Reading>>),
+    /// This plugin gives its settings after all, or is to be asked again.
+    Answers(String),
     /// Done with the session's folder: keep it for the next launch, or delete it.
     Close(bool),
     Flush(Sender<std::result::Result<(), String>>),
@@ -1263,6 +1274,11 @@ impl Autosaver {
         let reading = Arc::new(Mutex::new(Reading { session: Some(session), origin, recording, known, ..Default::default() }));
         self.send(Job::Watch(Arc::clone(&reading)));
         SettingsRead(reading)
+    }
+
+    /// Takes the plugin `id` off the list of [`unanswering`] ones: it came back late, or is to be asked again.
+    pub fn answers(&self, id: &str) {
+        self.send(Job::Answers(id.to_owned()));
     }
 
     /// Done with the open session's folder: keep it for the next launch, or delete it.
@@ -1427,6 +1443,7 @@ impl Writer {
                     let placed = self.midi.iter().filter(|m| m.placed).map(|m| m.number).max().unwrap_or(0);
                     self.reading = Some((reading, None, placed));
                 }
+                Ok(Job::Answers(id)) => self.list_unanswering(&id, false),
                 Ok(Job::Flush(reply)) => {
                     self.write_pending();
                     let midi = self.midi.iter().find_map(|m| m.failed.clone()).map_or(Ok(()), Err);
@@ -1509,6 +1526,26 @@ impl Writer {
         }
     }
 
+    /// Puts the plugin `id` on the list of [`unanswering`] ones, or takes it off.
+    fn list_unanswering(&self, id: &str, add: bool) {
+        let mut ids = unanswering(&self.root);
+        if !(if add { ids.insert(id.to_owned()) } else { ids.remove(id) }) {
+            return;
+        }
+        let file = self.root.join(UNANSWERING);
+        let done = if ids.is_empty() {
+            std::fs::remove_file(&file).map_err(|err| err.to_string())
+        } else {
+            create_folder(&self.root)
+                .map_err(|err| err.to_string())
+                .and_then(|()| serde_json::to_vec(&ids).map_err(|err| err.to_string()))
+                .and_then(|ids| write_atomically(&file, &ids).map_err(|err| err.to_string()))
+        };
+        if let Err(err) = done {
+            log::warn!("{}: {err}", file.display());
+        }
+    }
+
     fn note_take_folder(&mut self, name: &str, origin: Option<&str>) {
         let folder = take_folder(&self.root, name, origin);
         if !self.take_folders.contains(&folder) {
@@ -1526,20 +1563,23 @@ impl Writer {
             self.reading = None;
             return Duration::MAX;
         }
-        let Some((slot, plugin, since)) = &r.asking else { return self.answer_time };
+        let Some((asked, since)) = &r.asking else { return self.answer_time };
         let left = self.answer_time.saturating_sub(since.elapsed());
-        if *copied_for == Some(*slot) || !left.is_zero() {
+        if *copied_for == Some(asked.slot) || !left.is_zero() {
             return if left.is_zero() { self.answer_time } else { left };
         }
-        *copied_for = Some(*slot);
+        let Asked { slot, id, name: plugin } = asked.clone();
+        *copied_for = Some(slot);
         let midi = *midi;
-        let (slot, plugin) = (*slot, plugin.clone());
         let Some(session) = r.copy() else { return self.answer_time };
         let others = r.unread(&session, slot);
         let (origin, recording) = (r.origin.clone(), r.recording.clone());
         // From here on the main thread sees that there is a copy to replace, once it goes on.
-        r.copied = true;
+        if !r.late.contains(&id) {
+            r.late.push(id.clone());
+        }
         drop(r);
+        self.list_unanswering(&id, true);
         let track = session.track(slot.0).map(|t| t.name.clone()).unwrap_or_default();
         log::warn!("the plugin {plugin} on {track} hasn't given its settings: writing a recovery copy of “{}”", session.name);
         if recording.is_some() {
@@ -1650,8 +1690,8 @@ impl Writer {
             // that can't be written leaves the last one, with its own.
             let last = self.owed_note.as_ref().map_or_else(|| std::fs::read(a.dir.join(UNANSWERED)).ok(), |(note, _)| note.clone());
             let new = unanswered.as_ref().map(serde_json::to_vec).transpose().map_err(|err| EngineError::Io(err.to_string()))?;
-            if new.is_some()
-                && let Err(err) = put_note(&a.dir, &new)
+            if let Some(u) = &unanswered
+                && let Err(err) = note_beside_last(u, new.as_ref(), last.as_ref()).and_then(|note| put_note(&a.dir, &note))
             {
                 log::warn!("{err}");
             }
@@ -1745,6 +1785,15 @@ impl Writer {
 
 /// What [`UNANSWERED`] holds; `None` without the file.
 type Note = Option<Vec<u8>>;
+
+/// The note while the last copy, with the note `last`, is still the newest: `new`, about `next`, which also says that
+/// others may be missing when the last copy's own note, that this one goes over, was another.
+fn note_beside_last(next: &Unanswered, new: Option<&Vec<u8>>, last: Option<&Vec<u8>>) -> Result<Note> {
+    if last.is_none() || last == new {
+        return Ok(new.cloned());
+    }
+    serde_json::to_vec(&Unanswered { others: true, ..next.clone() }).map(Some).map_err(|err| EngineError::Io(err.to_string()))
+}
 
 /// Brings [`UNANSWERED`] in the autosave folder `dir` to `note`. True once it is there.
 fn put_note(dir: &Path, note: &Note) -> Result<bool> {
@@ -2990,6 +3039,12 @@ impl Leftover {
 fn only_lock(dir: &Path, marker: &str) -> bool {
     std::fs::read_dir(dir)
         .is_ok_and(|mut entries| entries.all(|entry| entry.is_ok_and(|f| f.file_name() == marker && f.file_type().is_ok_and(|t| t.is_file()))))
+}
+
+/// The ids of plugins that never came back from giving their settings with autosaves under `root`, in an earlier run or
+/// this one. They aren't to be asked again until the user wants it: they would hold the app up for good once more.
+pub fn unanswering(root: &Path) -> BTreeSet<String> {
+    std::fs::read(root.join(UNANSWERING)).ok().and_then(|ids| serde_json::from_slice(&ids).ok()).unwrap_or_default()
 }
 
 /// One offer per unlocked session, newest first. Suppress a single redundant
@@ -9827,7 +9882,7 @@ mod tests {
         assert_eq!(copy(), clips(&e) + 1, "until Stop, recovery places the notes");
         saver.midi_placed();
         let reading = saver.watch(e.session_arc(), e.path.clone(), None, KnownSettings::default());
-        reading.asking(a, "A");
+        reading.asking(a, "a", "A");
         wait_for(|| named(&root, UNANSWERED) == 1 && copy() == clips(&e));
         drop(reading);
         drop(saver);
@@ -9845,14 +9900,15 @@ mod tests {
         saver.write(e.session_arc(), e.path.clone(), None);
         saver.write(e.session_arc(), e.path.clone(), None);
         let reading = saver.watch(e.session_arc(), e.path.clone(), None, KnownSettings::default());
-        reading.asking(a, "A");
+        reading.asking(a, "a", "A");
         reading.answered(Some((b"new".to_vec(), false)));
-        reading.asking(b, "B");
+        reading.asking(b, "b", "B");
         wait_for(|| named(&root, UNANSWERED) == 1);
         // (killed here; ending the writer lets its folder go as that would)
         drop(saver);
         let left = leftovers(&root);
         assert_eq!(left.len(), 1);
+        assert_eq!(unanswering(&root), BTreeSet::from(["b".to_owned()]));
         assert_eq!(left[0].unanswered, Some(Unanswered { plugin: "B".into(), track: "Vox".into(), others: false }));
         let mut r = Engine::default();
         recover(&mut r, &left[0]).unwrap();
@@ -9876,11 +9932,11 @@ mod tests {
             let saver = Autosaver::with_answer_time(root.clone(), Duration::from_millis(30));
             let reading = saver.watch(e.session_arc(), e.path.clone(), None, KnownSettings::default());
             if !hangs_first {
-                reading.asking(b, "B");
+                reading.asking(b, "b", "B");
                 let settings = if too_large { vec![0; soundcraft_model::b64::MAX_DECODED_BYTES + 1] } else { b"new".to_vec() };
                 reading.answered(Some((settings, false)));
             }
-            reading.asking(a, "A");
+            reading.asking(a, "a", "A");
             wait_for(|| named(&root, SESSION) == 1);
             drop(saver);
             let left = leftovers(&root);
@@ -9903,7 +9959,7 @@ mod tests {
         std::fs::write(&root, "").unwrap();
         let saver = Autosaver::with_answer_time(root.clone(), Duration::from_millis(30));
         let reading = saver.watch(e.session_arc(), e.path.clone(), None, KnownSettings::default());
-        reading.asking(a, "A");
+        reading.asking(a, "a", "A");
         wait_for(|| saver.failure().is_some());
         std::fs::remove_file(&root).unwrap();
         wait_for(|| named(&root, SESSION) == 1);
@@ -9920,19 +9976,34 @@ mod tests {
         let saver = Autosaver::with_answer_time(root.clone(), Duration::from_millis(30));
         let reading = saver.watch(e.session_arc(), e.path.clone(), None, KnownSettings::default());
         let note = || noted(&root);
-        reading.asking(a, "A");
+        reading.asking(a, "a", "A");
         wait_for(|| saver.worked());
         let (folder, _) = note().unwrap();
         // A folder where the session file has to go.
         std::fs::rename(folder.join(SESSION), folder.join("aside")).unwrap();
         std::fs::create_dir(folder.join(SESSION)).unwrap();
         reading.answered(Some((b"A".to_vec(), false)));
-        reading.asking(b, "B");
+        reading.asking(b, "b", "B");
         wait_for(|| saver.failure().is_some());
         // (each new try names its own plugin for a moment)
         wait_for(|| note().is_some_and(|(_, plugin)| plugin == "A"));
         drop((reading, saver));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A crash before the next copy is there leaves the last one with the next one's note: it still tells that the plugin
+    /// the last one was written for may be missing.
+    #[test]
+    fn the_note_of_the_next_copy_does_not_hide_what_the_last_one_misses() {
+        let late = |plugin: &str| Unanswered { plugin: plugin.into(), track: "Vox".into(), others: false };
+        let text = |u: &Unanswered| serde_json::to_vec(u).unwrap();
+        let beside = |last: Option<&Unanswered>| {
+            let note = note_beside_last(&late("B"), Some(&text(&late("B"))), last.map(text).as_ref()).unwrap().unwrap();
+            serde_json::from_slice::<Unanswered>(&note).unwrap()
+        };
+        assert_eq!(beside(Some(&late("A"))), Unanswered { others: true, ..late("B") });
+        assert_eq!(beside(None), late("B"));
+        assert_eq!(beside(Some(&late("B"))), late("B"));
     }
 
     fn noted(root: &Path) -> Option<(PathBuf, String)> {
@@ -9949,13 +10020,13 @@ mod tests {
         std::thread::sleep(Duration::from_millis(20));
         let saver = Autosaver::with_answer_time(root.clone(), Duration::from_millis(30));
         let reading = saver.watch(e.session_arc(), e.path.clone(), None, KnownSettings::default());
-        reading.asking(a, "A");
+        reading.asking(a, "a", "A");
         wait_for(|| saver.worked());
         // In the way of the file that is replaced after the checkpoint is published.
         let blocker = noted(&root).unwrap().0.join("session.tmp");
         std::fs::create_dir(&blocker).unwrap();
         reading.answered(Some((b"new".to_vec(), false)));
-        reading.asking(b, "B");
+        reading.asking(b, "b", "B");
         wait_for(|| saver.failure().is_some());
         drop((reading, saver));
         std::fs::remove_dir(&blocker).unwrap();
@@ -9978,9 +10049,9 @@ mod tests {
         let blocker = folder.join("unanswered-plugin.tmp");
         std::fs::create_dir(&blocker).unwrap();
         let reading = saver.watch(e.session_arc(), e.path.clone(), None, KnownSettings::default());
-        reading.asking(a, "A");
+        reading.asking(a, "a", "A");
         reading.answered(Some((b"new".to_vec(), false)));
-        reading.asking(b, "B");
+        reading.asking(b, "b", "B");
         let new = soundcraft_model::b64::encode(b"new");
         wait_for(|| std::fs::read_to_string(folder.join(SESSION)).is_ok_and(|s| s.contains(&new)));
         assert!(noted(&root).is_none());
@@ -10004,7 +10075,7 @@ mod tests {
         let blocker = folder.join("unanswered-plugin.tmp");
         std::fs::create_dir(&blocker).unwrap();
         let reading = saver.watch(e.session_arc(), e.path.clone(), None, KnownSettings::default());
-        reading.asking(a, "A");
+        reading.asking(a, "a", "A");
         wait_for(|| saver.worked());
         reading.answered(None);
         reading.finish();
@@ -10030,7 +10101,7 @@ mod tests {
         let (root, (e, _, [a, _])) = (dir.join("Autosave"), asked(&dir));
         let saver = Autosaver::with_answer_time(root.clone(), Duration::from_millis(30));
         let reading = saver.watch(e.session_arc(), e.path.clone(), None, KnownSettings::default());
-        reading.asking(a, "A");
+        reading.asking(a, "a", "A");
         wait_for(|| saver.worked());
         reading.answered(None);
         reading.finish();
@@ -10067,10 +10138,10 @@ mod tests {
             let saver = Autosaver::with_answer_time(root.clone(), Duration::from_millis(30));
             let reading = saver.watch(e.session_arc(), e.path.clone(), None, known);
             if how == "read" {
-                reading.asking(a, "A");
+                reading.asking(a, "a", "A");
                 reading.answered(Some((b"new".to_vec(), same_sound)));
             }
-            reading.asking(b, "B");
+            reading.asking(b, "b", "B");
             wait_for(|| saver.worked());
             drop((reading, saver));
             let mut r = Engine::default();
@@ -10093,7 +10164,7 @@ mod tests {
         let reading = saver.watch(e.session_arc(), e.path.clone(), None, KnownSettings::default());
         // Two are late, one after the other: the copy goes with the times.
         for (slot, name) in [(a, "A"), (b, "B")] {
-            reading.asking(slot, name);
+            reading.asking(slot, name, name);
             wait_for(|| {
                 std::fs::read_dir(&root).into_iter().flatten().flatten().any(|d| {
                     std::fs::read(d.path().join(UNANSWERED))
@@ -10104,12 +10175,15 @@ mod tests {
             });
             reading.answered(Some((name.as_bytes().to_vec(), false)));
         }
-        let (states, copied) = reading.finish();
-        assert!(copied);
+        let (states, late) = reading.finish();
+        assert_eq!(late, ["A", "B"]);
+        assert_eq!(unanswering(&root).len(), 2, "were the app ended here, neither would be asked in the next run");
+        late.iter().for_each(|id| saver.answers(id));
         assert_eq!(states, [(a.0, a.1, b"A".to_vec()), (b.0, b.1, b"B".to_vec())]);
         e.session_mut().name = "Later".into();
         saver.write(e.session_arc(), e.path.clone(), None);
         saver.flush().unwrap();
+        assert!(unanswering(&root).is_empty());
         assert_eq!((named(&root, SESSION), named(&root, UNANSWERED)), (1, 0));
         drop(saver);
         assert_eq!(leftovers(&root)[0].name, "Later");
@@ -10122,9 +10196,9 @@ mod tests {
         let (root, (e, _, [a, _])) = (dir.join("Autosave"), asked(&dir));
         let saver = Autosaver::with_answer_time(root.clone(), Duration::from_millis(40));
         let reading = saver.watch(e.session_arc(), None, None, KnownSettings::default());
-        reading.asking(a, "A");
+        reading.asking(a, "a", "A");
         reading.answered(None);
-        assert_eq!(reading.finish(), (Vec::new(), false));
+        assert_eq!(reading.finish(), (Vec::new(), Vec::new()));
         std::thread::sleep(Duration::from_millis(120));
         saver.flush().unwrap();
         assert!(!root.exists());

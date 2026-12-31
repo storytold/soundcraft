@@ -46,8 +46,11 @@ pub fn start(app: &mut SoundApp, params: &Value) -> bool {
     // A punch still in its tail is placed first, so the bounce holds it (the dialog comes here
     // without `run`, which does the same for the command).
     app.settle_take_tail();
+    app.finish_waiting_pass();
     app.take_editor_edits_for_export();
-    match soundcraft_engine::cmd::bounce_job(&app.export_engine(), params) {
+    let e = app.export_engine();
+    app.bounce_unasked = app.unasked_settings_status();
+    match soundcraft_engine::cmd::bounce_job(&e, params) {
         Ok(job) => app.bounce = Some(job.with_background_publication()),
         Err(e) => app.ui.say(crate::localization::error_text(&e.to_string())),
     }
@@ -88,6 +91,7 @@ pub(crate) fn start_stems(app: &mut SoundApp, params: &Value, reply: std::sync::
     }
     // As in [`start`]: a control request comes here without `run`, too.
     app.settle_take_tail();
+    app.finish_waiting_pass();
     app.take_editor_edits_for_export();
     let first = soundcraft_engine::cmd::stems_job(&app.export_engine(), params).and_then(|mut stems| Ok((stems.next_stem()?, stems)));
     match first {
@@ -229,6 +233,13 @@ pub fn step(app: &mut SoundApp, ctx: &egui::Context) {
             }
             Some(crate::localization::error_text(&e.to_string()))
         }
+    };
+    let old = app.bounce_unasked.take().filter(|_| succeeded);
+    // (stems say theirs themselves, before this)
+    let status = match (status, old) {
+        (Some(status), Some(old)) => Some(format!("{status} {old}")),
+        (None, Some(old)) if !app.ui.status.is_empty() => Some(format!("{} {old}", app.ui.status)),
+        (status, old) => status.or(old),
     };
     if let Some(status) = status {
         app.ui.say(status);

@@ -27,6 +27,9 @@ impl SoundApp {
         // What Undo changed, and where the last edit went, was the old session's too.
         self.history_moves.clear();
         self.instrument_panel_step = None;
+        // They name plugins of the old session.
+        self.unasked.clear();
+        self.stayed_open_for.clear();
         // Note indices and gestures belong to the old session's clips (#443); every document
         // replacement (run, Recover, a session the browser read) goes through here.
         self.midi = midi_editor::MidiEditorState::default();
@@ -70,6 +73,7 @@ impl SoundApp {
         self.take_notice = None;
         self.take_just_ended = false;
         self.take_unsaved = false;
+        self.finishing = None;
         self.file_drops.forget_times();
         #[cfg(any(unix, windows))]
         {
@@ -95,7 +99,7 @@ impl SoundApp {
     /// taken (see `editor_states_due`), or held instrument parameters are still queued outside
     /// the document. Closing must not discard that queue.
     pub(crate) fn has_unsaved_changes(&self) -> bool {
-        self.engine.is_dirty() || !self.editor_states.is_empty() || !self.editor_instrument_params.is_empty()
+        self.engine.is_dirty() || !self.editor_states.is_empty() || !self.editor_instrument_params.is_empty() || self.finishing.is_some()
     }
 
     /// Try again to read the plugins whose last change couldn't be read, so one that can be read by
@@ -128,6 +132,8 @@ impl SoundApp {
         // (what replaces a recovery copy is all there)
         if work {
             self.capture_plugin_states();
+            // (the next save says it: not every two minutes)
+            self.unasked.clear();
         }
         if self.has_unsaved_changes() || self.take_plan.is_some() || replacing {
             // Not waited for: writing a big session, or to a slow disk, would stop the window that long.
@@ -333,6 +339,7 @@ impl SoundApp {
     /// so, instead of refusing every switch. True when the plan was kept, and that status, for
     /// a switch that has something to say of its own.
     pub(crate) fn preserve_unplaced_take(&mut self) -> Result<(bool, Option<String>), String> {
+        self.finish_waiting_pass();
         if self.take_plan.is_none() || self.engine.transport.recording {
             return Ok((false, None));
         }
@@ -387,10 +394,10 @@ impl SoundApp {
     }
 
     /// SoundCraft's Quit, from the command or the control channel: the window closes without
-    /// asking. A take still recording or in its punch tail then is noted, so it stays (see
+    /// asking. A take still recording, in its punch tail or being finished then is noted, so it stays (see
     /// `close_autosave`) even when its tail ends before the window closes.
     pub(crate) fn request_quit(&mut self) {
-        self.take_at_quit |= self.engine.transport.recording || self.take_tail.is_some();
+        self.take_at_quit |= self.engine.transport.recording || self.take_tail.is_some() || self.finishing.is_some();
         self.quit_requested = true;
     }
 
@@ -403,11 +410,12 @@ impl SoundApp {
     /// autosave folder nothing stays: Stop and a session switch drop that plan,
     /// [`Self::drop_plan_without_autosave`].)
     pub fn close_autosave(&mut self) {
-        let recording = self.take_at_quit || self.engine.transport.recording || self.take_tail.is_some();
+        let recording = self.take_at_quit || self.engine.transport.recording || self.take_tail.is_some() || self.finishing.is_some();
         if self.engine.transport.recording {
             self.stop_play_unasked();
         }
         self.settle_take_tail();
+        self.finish_waiting_pass();
         let asked_to_drop = self.quit_requested && !self.quit_keeps_work && self.recovery_retention != RecoveryRetention::UnsavedCommand;
         let keeps = recording || !asked_to_drop;
         if keeps {
@@ -455,6 +463,7 @@ impl SoundApp {
         // A punch still in its tail is unsaved work too: placed before anything asks for that.
         if id == "session.recovery.open" {
             self.settle_take_tail();
+            self.finish_waiting_pass();
             if !self.engine.transport.recording {
                 // So is a plugin's change that couldn't be read and may be readable by now.
                 self.retry_unstored_plugins();

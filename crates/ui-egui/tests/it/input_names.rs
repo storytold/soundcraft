@@ -35,6 +35,7 @@ fn every_input_of_every_window_has_a_name() {
             "window.plugin"
             | "window.plugin_close"
             | "window.plugin_keep"
+            | "window.plugin_ask_again"
             | "ui.plugin_thumbnail"
             | "ui.dock"
             | "ui.agent_settings"

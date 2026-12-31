@@ -21,7 +21,10 @@ pub(crate) fn start(app: &mut SoundApp, params: Value) {
         return;
     }
     match soundcraft_engine::freeze::FreezeJob::new(&app.engine, &params) {
-        Ok(Some(job)) => app.freeze = Some((job, params)),
+        Ok(Some(job)) => {
+            app.freeze = Some((job, params));
+            app.freeze_unasked = app.unasked_settings_status();
+        }
         Ok(None) => {
             let _ = app.run(FREEZE, params);
         }
@@ -84,7 +87,8 @@ pub(crate) fn step(app: &mut SoundApp, ctx: &egui::Context) {
     app.freeze = None;
     if let Ok(r) = done {
         let tracks = r["tracks"].as_array().map_or(0, Vec::len);
-        app.ui.say(crate::localized_format!("Frozen tracks: {}", tracks));
+        let said = crate::localized_format!("Frozen tracks: {}", tracks);
+        app.ui.say(app.freeze_unasked.take().map_or(said.clone(), |old| format!("{said} {old}")));
     }
 }
 
