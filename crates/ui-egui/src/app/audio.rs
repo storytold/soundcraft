@@ -1515,12 +1515,34 @@ fn one_driver_per_process(cfg: &soundcraft_playback::AudioConfig) -> bool {
     cfg.system.as_deref().is_some_and(|s| s.eq_ignore_ascii_case("ASIO"))
 }
 
+/// How far a meter falls in `dt` seconds: ~26 dB/s.
+fn release(dt: f32) -> f32 {
+    10f32.powf(-26.0 * dt / 20.0)
+}
+
+/// Fold one reading of each insert into a strip's meter, falling as the strip's own does; `None` is silence.
+pub(super) fn feed_inserts(d: &mut MeterDisplay, reading: Option<&soundcraft_mix::StripMeter>, dt: f32) {
+    let fall = release(dt);
+    // Below `least`, less than what a window shows, a value is at rest.
+    let feed = |shown: &mut f32, now: f32, least: f32| {
+        let next = if now.is_finite() { now } else { 0.0 }.max(*shown * fall);
+        *shown = if next < least { 0.0 } else { next };
+    };
+    for (slot, (gr, levels)) in d.insert_gr.iter_mut().zip(&mut d.insert_levels).enumerate() {
+        feed(gr, reading.and_then(|m| m.insert_gain_reduction_db.get(slot)).copied().unwrap_or(0.0), 0.05);
+        let now = reading.and_then(|m| m.insert_levels.get(slot)).copied().unwrap_or_default();
+        for (shown, now) in levels.as_flattened_mut().iter_mut().zip(now.before.into_iter().chain(now.after)) {
+            feed(shown, now, 1e-5);
+        }
+    }
+}
+
 /// Fold one reading into a strip's meter. `peak` is the stereo pair (a mono strip repeats its one
 /// channel), `peaks` every channel of the strip: channels from the third on read from `peaks`,
 /// and the last bar takes the loudest of the channels that have none of their own.
 pub(super) fn feed_meter(d: &mut MeterDisplay, peak: [f32; 2], peaks: &[f32], gr: f32, dt: f32) {
     // Instant attack, ~26 dB/s release, 2 s peak hold.
-    let fall = 10f32.powf(-26.0 * dt / 20.0);
+    let fall = release(dt);
     // Each channel times its own hold, so activity on one channel cannot keep another's hold up.
     let channels = d.level.iter_mut().zip(&mut d.hold).zip(&mut d.hold_age).enumerate();
     for (c, ((lvl, hold), age)) in channels {

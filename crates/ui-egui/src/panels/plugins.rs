@@ -1,4 +1,4 @@
-use super::{SoundApp, Tokens, Ui, json, mono, regular};
+use super::{SoundApp, Tokens, Ui, bold, json, mono, regular};
 use soundcraft_model::TrackId;
 use std::io::Write as _;
 
@@ -41,6 +41,7 @@ fn clear_of_slot_panel(ctx: &egui::Context, window: egui::Rect) -> egui::Pos2 {
 fn drawn_window(plugin: &str) -> Option<(egui::Vec2, crate::skin::Window)> {
     match plugin {
         super::eq_panel::PLUGIN => Some((super::eq_panel::WINDOW, crate::skin::Window::Equalizer)),
+        super::dynamics_panel::PLUGIN => Some((super::dynamics_panel::WINDOW, crate::skin::Window::Dynamics)),
         super::eq_strip::PLUGIN => Some((super::eq_strip::WINDOW, crate::skin::Window::SingleBand)),
         _ => None,
     }
@@ -253,6 +254,11 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
                     ui.horizontal(|ui| skin_and_bypass(app, ui, at, &ins, &mut popups, true));
                 }
                 ui.horizontal(|ui| {
+                    if matches!(drawn, Some((_, crate::skin::Window::Dynamics))) {
+                        // Buttons have the body's font. The EQ 7-Band's still have its own size.
+                        let font = if look == crate::skin::Look::Flat { bold(12.5) } else { regular(11.5) };
+                        ui.style_mut().text_styles.insert(egui::TextStyle::Body, font);
+                    }
                     let mut kept = role == Role::Kept;
                     let toggle =
                         if drawn.is_some() { pin(ui, &mut kept) } else { ui.checkbox(&mut kept, crate::localization::text("Keep this window")) };
@@ -431,6 +437,10 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
                 }
                 if super::eq_panel::shows(&at_param) {
                     super::eq_panel::eq_panel(app, ui, &at_param, info, &ins.params, skin.as_ref());
+                    return;
+                }
+                if super::dynamics_panel::shows(&at_param) {
+                    super::dynamics_panel::dynamics_panel(app, ui, &at_param, info, &ins.params, skin.as_ref());
                     return;
                 }
                 if super::eq_strip::shows(&at_param) {
@@ -774,21 +784,25 @@ fn value_codec(ui: &Ui, p: &soundcraft_dsp::ParamInfo) -> (Option<&'static str>,
     (unit, most, codec)
 }
 
-/// The value `x` of `p` to read at a glance: a high frequency in kHz. The field typed into has every digit.
+/// The value `x` of `p` to read at a glance: a high frequency in kHz, a long time in whole milliseconds and a very short
+/// one to the hundredth. The field typed into has every digit.
 pub(super) fn value_text(ui: &Ui, p: &soundcraft_dsp::ParamInfo, x: f32) -> String {
     use craft_behavior::Codec as _;
+    use soundcraft_dsp::Unit;
     let (unit, _, codec) = value_codec(ui, p);
-    let khz = |most: usize| {
+    let places = |x: f32, most: usize, least: usize| {
         let reader = craft_ui::runtime::env::Env::of(ui).units().reader(None);
-        let number = craft_behavior::NumberCodec::new(reader, most).at_least(1).format(&Some(f64::from(x) / 1000.0));
-        format!("{number} kHz")
+        craft_behavior::NumberCodec::new(reader, most).at_least(least).format(&Some(f64::from(x)))
     };
-    match (p.unit, unit) {
-        (soundcraft_dsp::Unit::Hz, _) if x >= 9_995.0 => khz(1),
-        (soundcraft_dsp::Unit::Hz, _) if x >= 999.95 => khz(2),
-        (_, Some(unit)) => format!("{} {unit}", codec.format(&Some(f64::from(x)))),
-        (_, None) => codec.format(&Some(f64::from(x))),
-    }
+    let (unit, number) = match p.unit {
+        Unit::Hz if x >= 9_995.0 => (Some("kHz"), places(x / 1000.0, 1, 1)),
+        Unit::Hz if x >= 999.95 => (Some("kHz"), places(x / 1000.0, 2, 1)),
+        Unit::Ms if x >= 99.95 => (unit, places(x, 0, 0)),
+        Unit::Ms if x > 0.0 && x < 0.995 && p.min < 0.1 => (unit, places(x, 2, 2)),
+        Unit::Ratio => (Some(": 1"), codec.format(&Some(f64::from(x)))),
+        _ => (unit, codec.format(&Some(f64::from(x)))),
+    };
+    unit.map_or_else(|| number.clone(), |unit| format!("{number} {unit}"))
 }
 
 /// A parameter's value as a field that takes typed text, with or without its unit ("-6 dB", "2.5k"):

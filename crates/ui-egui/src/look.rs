@@ -444,7 +444,7 @@ pub(crate) fn params_doc(id: &str) -> Option<&'static str> {
             " and `id` is null for what a reset leaves of a look, and \"soundcraft\" once no custom colour is left"
         ),
         "ui.plugin_skin" => concat!(
-            "{plugin?: \"eq_7band\", skin?: \"flat\"|\"stock\"|\"metal\"|\"hardware\"|\"preferences\"} — set how the windows of ",
+            "{plugin?: \"eq_7band\"|\"compressor\", skin?: \"flat\"|\"stock\"|\"metal\"|\"hardware\"|\"preferences\"} — set how the windows of ",
             "`plugin` look, or without it those of every built-in plugin without a skin of its own; \"preferences\" takes a ",
             "plugin's own away. Without `skin` it reads. Reply: {plugin, skin, same_as_preferences}, or {skin}"
         ),

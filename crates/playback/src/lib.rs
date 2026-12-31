@@ -354,6 +354,8 @@ enum Cmd {
     Forget(Vec<TrackId>),
     /// Bands held soloed for listening, outside the session (see [`soundcraft_mix::BandAudition`]).
     Auditions(Auditions),
+    /// Measure the level before and after these inserts (see [`MixEngine::watch_inserts`]).
+    WatchInserts(TrackId, u32),
     /// Start the loudness measurement of the main mix again from nothing.
     ResetLoudness,
     /// A plugin may have left the session's value of this parameter: it gets that value again.
@@ -1900,6 +1902,13 @@ impl Player {
         let mut side = self.side();
         side.seal_publication();
         let _ = self.tx.send(Cmd::Auditions(a));
+    }
+
+    /// Measure the level before and after these inserts of `track`, one bit per slot, until the next call for it;
+    /// 0 stops it (see [`MixEngine::watch_inserts`]). The readings come with the meters
+    /// ([`soundcraft_mix::StripMeter::insert_levels`]).
+    pub fn watch_inserts(&self, track: TrackId, slots: u32) {
+        let _ = self.tx.send(Cmd::WatchInserts(track, slots));
     }
 
     /// Start the loudness measurement of the main mix ([`MeterSnapshot::loudness`]) again from
