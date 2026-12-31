@@ -118,6 +118,10 @@ pub(crate) fn put_state(app: &mut SoundApp, mut state: UiState, patch: &Value) {
     app.ui.shortcut_edit = before;
     let (patched, mac) = (patched(patch), keymap::on_mac(app));
     if patched.shortcuts || patched.sets || patched.pick.is_some() {
+        finish(app);
+        // Where the person picked another set in the open dialog, the one the call puts in use can be what Cancel goes back
+        // to. Its new shortcuts are in force there too.
+        let put_in_use = patched.sets && new.sets.active_name() != app.ui.shortcut_sets.active_name();
         // They were checked before, so nothing is refused here.
         let _ = change(app, |now, kept| {
             let was = kept.active_name().to_owned();
@@ -126,7 +130,7 @@ pub(crate) fn put_state(app: &mut SoundApp, mut state: UiState, patch: &Value) {
             }
             if let Some(name) = patched.pick {
                 kept.pick(name, now, mac)?;
-            } else if kept.active_name() != was {
+            } else if put_in_use || kept.active_name() != was {
                 *now = kept.get(kept.active_name()).unwrap_or_default();
             }
             if patched.shortcuts {
@@ -253,14 +257,16 @@ fn import(app: &mut SoundApp) -> Result<(), String> {
     let pick = app.services.pick_open.as_ref().ok_or_else(|| text("Files cannot be opened here.").to_owned())?;
     let Some(path) = pick("window.shortcuts", &["json"]) else { return Ok(()) };
     let file = io::read_text(path).map_err(|e| error_text(&e.to_string()))?;
-    let (file, left_out) = keymap::sets::checked_file(&file, keymap::on_mac(app))?;
+    let (file, set, left_out) = keymap::sets::checked_file(&file, keymap::on_mac(app))?;
     let context = app.docking_context.clone();
     let (Some(ctx), Some(dialog)) = (context, app.framework_dialogs.get_mut::<HostedShortcuts>()) else { return Ok(()) };
     // It says itself why it refuses a file.
-    if dialog.import_text(&ctx, &file).is_err() {
-        return Ok(());
-    }
+    let Ok(name) = dialog.import_text(&ctx, &file) else { return Ok(()) };
     take_changes(app);
+    // The dialog has no keys that only another system has. The set is no copy of one that looks the same without them.
+    app.ui.shortcut_sets.sets.insert(name, set.clone());
+    app.ui.shortcuts = set;
+    keymap::sync(&app.ui.shortcuts);
     if left_out.is_empty() {
         return Ok(());
     }

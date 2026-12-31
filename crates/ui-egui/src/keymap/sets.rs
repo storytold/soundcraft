@@ -148,6 +148,15 @@ impl Sets {
         Ok(())
     }
 
+    /// Adds the set of `file`, which [`checked_file`] read as `set`, and puts it in force in the place of `now`. It is no copy
+    /// of a set that looks the same here, so it holds what its file has.
+    fn import(&mut self, file: &str, set: &Rebinds, now: &mut Rebinds, mac: bool) -> Result<(), String> {
+        let name = self.edit(now, mac, |profiles, builtins| profiles.import(file, builtins))?;
+        self.sets.insert(name, set.clone());
+        now.clone_from(set);
+        Ok(())
+    }
+
     /// Writes the sets as the commands keep them on this system, for [`Rebinds::check`]. Refused are shortcuts that it
     /// refuses, a name the shared library refuses, and a set in use that is not there.
     pub fn check(&mut self, mac: bool) -> Result<(), String> {
@@ -171,16 +180,16 @@ fn no_set(name: &str) -> String {
     format!("no set `{name}`")
 }
 
-/// The text of a set's file as this build and this system can take it, and the shortcuts left out of it: those that cannot
-/// be pressed here. Refused is a file that gives the same keys to two commands. One that is no set at all comes back as it
-/// is: what it is given to then says why it refuses it.
-pub(crate) fn checked_file(file: &str, mac: bool) -> Result<(String, Vec<String>), String> {
+/// The text of a set's file as this build and this system can take it, the set it has then, and the shortcuts left out of
+/// it: those that cannot be pressed here. Refused is a file that gives the same keys to two commands. One that is no set at
+/// all comes back as it is: what it is given to then says why it refuses it.
+pub(crate) fn checked_file(file: &str, mac: bool) -> Result<(String, Rebinds, Vec<String>), String> {
     let mut read = Profiles::default();
-    let Ok(name) = read.import(file, &[]) else { return Ok((file.to_owned(), Vec::new())) };
+    let Ok(name) = read.import(file, &[]) else { return Ok((file.to_owned(), Rebinds::default(), Vec::new())) };
     let (set, left_out) = on_platform(mac, || from_file(read.active_overrides(&[]), mac))?;
     let mut checked = Profiles::default();
     let file = checked.save_as(&name, set.overrides(mac), &[]).and_then(|name| checked.export(&name, &[]));
-    Ok((file.map_err(|e| e.to_string())?, left_out))
+    Ok((file.map_err(|e| e.to_string())?, set, left_out))
 }
 
 /// The shortcuts a file has for a set, and those left out.
@@ -320,12 +329,8 @@ fn export(app: &SoundApp, name: &str, path: &str, replace: bool, mac: bool) -> R
 /// Adds the set of a file and puts it in force. Returns the shortcuts left out of it.
 fn import(app: &mut SoundApp, path: &str, mac: bool) -> Result<Vec<String>, String> {
     let file = io::read_text(path).map_err(|e| e.to_string())?;
-    let (file, left_out) = checked_file(&file, mac)?;
-    change(app, |now, sets| {
-        let name = sets.edit(now, mac, |profiles, builtins| profiles.import(&file, builtins))?;
-        *now = sets.get(&name).unwrap_or_default();
-        Ok(())
-    })?;
+    let (file, set, left_out) = checked_file(&file, mac)?;
+    change(app, |now, sets| sets.import(&file, &set, now, mac))?;
     Ok(left_out)
 }
 
@@ -372,9 +377,9 @@ mod tests {
             let mut sets = Sets { active: "Film".into(), sets: [("Film".into(), film.clone())].into() };
             assert!(!sets.is_modified(&film, mac));
             let file = sets.profiles(mac).export("Film", &builtins()).unwrap();
-            let (file, left_out) = checked_file(&file, mac).unwrap();
+            let (file, set, left_out) = checked_file(&file, mac).unwrap();
             assert!(left_out.is_empty(), "{left_out:?}");
-            sets.edit(&film, mac, |profiles, builtins| profiles.import(&file, builtins)).unwrap();
+            sets.import(&file, &set, &mut film.clone(), mac).unwrap();
             let read = sets.get("Film 2").unwrap();
             for set in [&film, &read] {
                 assert_eq!((set.shortcut_on("session.save", mac).as_deref(), set.shortcut_on(holder, mac)), (Some("Cmd+,"), None));
@@ -394,9 +399,9 @@ mod tests {
             let through = |set: &Rebinds, mac: bool| {
                 let sets = Sets { active: "Film".into(), sets: [("Film".into(), set.clone())].into() };
                 let file = sets.profiles(mac).export("Film", &builtins()).unwrap();
-                let (file, _) = checked_file(&file, !mac).unwrap();
+                let (file, set, _) = checked_file(&file, !mac).unwrap();
                 let mut read = Sets::default();
-                read.edit(&Rebinds::default(), !mac, |profiles, builtins| profiles.import(&file, builtins)).unwrap();
+                read.import(&file, &set, &mut Rebinds::default(), !mac).unwrap();
                 read.get("Film").unwrap()
             };
             let back = through(&through(&film, mac), !mac);

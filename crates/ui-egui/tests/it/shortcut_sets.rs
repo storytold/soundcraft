@@ -228,6 +228,21 @@ fn a_set_that_ui_set_picks_is_a_commands_change() {
     assert_eq!(shortcut(h.state(), "session.save").as_deref(), Some("F9"));
 }
 
+/// The set that `ui.set` puts in use stays in force after Cancel, also when it is the one the dialog opened with.
+#[test]
+fn a_set_that_ui_set_replaces_and_puts_in_use_stays_in_force_after_cancel() {
+    let mut app = with_film();
+    set(&mut app, json!({"set": "Film"}));
+    let mut h = dialog(app, "window.shortcuts");
+    pick(&mut h, "SoundCraft");
+    h.state_mut().run("ui.set", json!({"shortcut_sets": {"active": "Film", "sets": {"Film": {"session.save": ["F7"]}}}})).unwrap();
+    h.run_steps(3);
+    assert_eq!(shortcut(h.state(), "session.save").as_deref(), Some("F7"));
+    click(&mut h, "Cancel");
+    assert_eq!(shortcut(h.state(), "session.save").as_deref(), Some("F7"));
+    assert_eq!(set(h.state_mut(), json!({})), json!({"set": "Film", "modified": false, "sets": ["SoundCraft", "Film"]}));
+}
+
 /// Keys with a Mac's Control are none on Windows, so these sets look the same there. Whichever is picked in the dialog is
 /// in force with them, before the answer and after OK.
 #[test]
@@ -489,6 +504,38 @@ fn a_file_from_elsewhere_follows_the_rules_of_a_changed_shortcut() {
     click(&mut h, "Import…");
     assert!(!says(&h, "is given to both") && says(&h, "craft-keymap"));
     assert_eq!(h.state().ui.shortcut_sets, before);
+}
+
+/// Keys with a Mac's Control are none on Windows, so there a set with nothing else looks like one that leaves the command
+/// without any. A file with such a set brings no keys of the other along.
+#[test]
+fn an_imported_set_is_no_copy_of_one_that_looks_the_same() {
+    let folder = Folder::new("alike");
+    let file = folder.0.join("Empty.json");
+    let overrides = json!([{"command": "session.save_as", "keys": []}]);
+    std::fs::write(&file, json!({"format": "craft-keymap", "version": 1, "name": "Empty", "overrides": overrides}).to_string()).unwrap();
+    let alpha = json!({"session.save_as": ["Ctrl+F8"]});
+    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, picking(&file));
+    app.ui = serde_json::from_value(json!({"shortcuts": alpha, "shortcut_sets": {"active": "Alpha", "sets": {"Alpha": alpha}}})).unwrap();
+    let mut h = harness(app);
+    h.ctx.set_os(egui::os::OperatingSystem::Windows);
+    h.state_mut().ui.show_shortcuts = true;
+    h.run_steps(3);
+    let empty = json!({"session.save_as": []});
+    let holds = |h: &Harness<'_, SoundApp>, name: &str| {
+        let ui = &h.state().ui;
+        assert_eq!(ui.shortcut_sets.active_name(), name);
+        assert_eq!(serde_json::to_value(&ui.shortcut_sets.sets[name]).unwrap(), empty, "{name}");
+        assert_eq!(serde_json::to_value(&ui.shortcuts).unwrap(), empty, "{name}");
+        assert_eq!(serde_json::to_value(&ui.shortcut_sets.sets["Alpha"]).unwrap(), alpha, "{name}");
+    };
+    click(&mut h, "Import…");
+    holds(&h, "Empty");
+    click(&mut h, "OK");
+    holds(&h, "Empty");
+    set(h.state_mut(), json!({"set": "Alpha"}));
+    set(h.state_mut(), json!({"import": file.to_str().unwrap()}));
+    holds(&h, "Empty 2");
 }
 
 /// Recalling a window configuration arranges the windows: the sets stay, as the shortcuts do.
