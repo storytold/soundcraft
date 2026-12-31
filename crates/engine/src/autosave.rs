@@ -1173,6 +1173,8 @@ enum Job {
     Midi(Vec<MidiTakeEvent>, Vec<i64>, Samples),
     MidiState(u64, Option<soundcraft_time::Range>),
     MidiTracks(MidiTakeTracks),
+    /// [`Autosaver::midi_sysex`].
+    MidiSysex(Vec<Vec<u8>>),
     MidiPlaced,
     /// Plugins are being asked for their settings.
     Watch(Arc<Mutex<Reading>>),
@@ -1262,6 +1264,12 @@ impl Autosaver {
     /// [`Self::midi_played`] writes it down.
     pub fn midi_tracks(&self, tracks: MidiTakeTracks) {
         self.send(Job::MidiTracks(tracks));
+    }
+
+    /// The SysEx messages of that pass since the last call, each from its `F0` to its `F7`: a [`MidiTakeEvent::SYSEX`] among
+    /// the events names one by its place among all of them. The next [`Self::midi_played`] writes them down.
+    pub fn midi_sysex(&self, messages: Vec<Vec<u8>>) {
+        self.send(Job::MidiSysex(messages));
     }
 
     /// What was played in that pass since the last call, when each of it `arrived`
@@ -1440,6 +1448,11 @@ impl Writer {
                 Ok(Job::MidiTracks(tracks)) => {
                     if let Some(m) = self.midi.last_mut().filter(|m| !m.placed) {
                         m.set_tracks(tracks);
+                    }
+                }
+                Ok(Job::MidiSysex(messages)) => {
+                    if let Some(m) = self.midi.last_mut().filter(|m| !m.placed) {
+                        m.sysex.extend(messages);
                     }
                 }
                 Ok(Job::Midi(events, arrived, playhead)) => {
@@ -3534,7 +3547,8 @@ fn recover_with_reader(
         let same_pass = std::mem::take(&mut with_audio);
         if let Some((plan, events, playhead)) = pass.take {
             let lost = pass.lost > 0;
-            midi_gaps += crate::io::place_midi_recording(e, &plan, &pass.tracks, &events, playhead, lost, same_pass).gaps + usize::from(lost);
+            let take = crate::io::MidiTakeData { events: &events, sysex: &pass.sysex };
+            midi_gaps += crate::io::place_midi_recording(e, &plan, &pass.tracks, take, playhead, lost, same_pass).gaps + usize::from(lost);
         }
         if let Some(loss) = pass.loss {
             // Read again later, the file may give more of it; what is damaged in one that was read never will.
@@ -4465,7 +4479,8 @@ mod midi_log {
     //! One JSON value per line, appended as they come in: the [`MidiRecording`], then a
     //! `[at, device, status, data1, data2, arrived]` for each event and a bare number for the playhead. Between them a
     //! `{"lost", "looped"}` when either changed and a `{"inputs", "spans"}` ([`MidiTakeTracks`]) when tracks went in or out
-    //! of record, before the events of the same write; the last of each counts. A
+    //! of record, before the events of the same write; the last of each counts. Each SysEx message is a
+    //! `{"place", "sysex"}` before the event that names its place, its bytes in hex. A
     //! crash can cut the last line short; everything before it still counts.
     //!
     //! Each pass has a file of its own, by its number, until a session with its clips is written.
@@ -4503,6 +4518,19 @@ mod midi_log {
         },
         /// [`super::Autosaver::midi_tracks`].
         Tracks(MidiTakeTracks),
+        /// [`super::Autosaver::midi_sysex`].
+        Sysex {
+            place: u16,
+            sysex: String,
+        },
+    }
+
+    /// The SysEx message that `hex` says, whole.
+    fn sysex_of(hex: &str) -> Option<Vec<u8>> {
+        let byte = |two: &[u8]| u8::from_str_radix(std::str::from_utf8(two).ok()?, 16).ok();
+        let message = hex.as_bytes().chunks(2).map(byte).collect::<Option<Vec<u8>>>()?;
+        let whole = matches!(&message[..], [0xF0, data @ .., 0xF7] if data.iter().all(|b| *b < 0x80));
+        whole.then_some(message)
     }
 
     fn file(dir: &Path, number: u64) -> PathBuf {
@@ -4523,6 +4551,10 @@ mod midi_log {
         tracks_changed: bool,
         /// Each with when it arrived.
         events: Vec<(MidiTakeEvent, i64)>,
+        /// The SysEx messages among them, by the place an event names.
+        pub(super) sysex: Vec<Vec<u8>>,
+        /// How many of `sysex` are in the file.
+        sysex_written: usize,
         playhead: Samples,
         /// How many of `events` are in the open folder, and how long that makes the file; `None`
         /// before the file is started there.
@@ -4548,6 +4580,8 @@ mod midi_log {
                 tracks: None,
                 tracks_changed: false,
                 events: Vec::new(),
+                sysex: Vec::new(),
+                sysex_written: 0,
                 written: None,
                 last: None,
                 synced: None,
@@ -4595,6 +4629,7 @@ mod midi_log {
         /// every [`RETRY`], and what is in the file already stays.
         pub(super) fn write(&mut self, dir: &Path) -> Result<()> {
             let new = self.events.get(self.written.map_or(0, |(events, _)| events)..).unwrap_or_default();
+            let sysex_written = self.written.map_or(0, |_| self.sysex_written);
             let since = self.last.map(|t| t.elapsed());
             // A stopped pass is done after one more write that worked.
             let up_to_date = if self.placed { since.is_some() && self.failed.is_none() } else { since.is_some_and(|t| t < PLAYHEAD) };
@@ -4613,6 +4648,10 @@ mod midi_log {
                 }
                 if let Some(tracks) = self.tracks.as_ref().filter(|_| self.tracks_changed || self.written.is_none()) {
                     line(serde_json::to_string(tracks))?;
+                }
+                for (place, message) in (0..=u16::MAX).zip(&self.sysex).skip(sysex_written) {
+                    let sysex = message.iter().map(|b| format!("{b:02X}")).collect();
+                    line(serde_json::to_string(&Line::Sysex { place, sysex }))?;
                 }
                 for (e, arrived) in new {
                     line(serde_json::to_string(&Line::Event(e.at, e.device, e.status, e.data1, e.data2, *arrived)))?;
@@ -4638,6 +4677,7 @@ mod midi_log {
                 }
                 let len = self.written.map_or(0, |(_, len)| len);
                 self.written = Some((self.events.len(), len.saturating_add(text.len() as u64)));
+                self.sysex_written = self.sysex.len();
                 self.changed = false;
                 self.tracks_changed = false;
             }
@@ -4673,6 +4713,8 @@ mod midi_log {
         pub(super) take: Option<Take>,
         /// The tracks that recorded it, settled for the events of `take`.
         pub(super) tracks: MidiTakeTracks,
+        /// The SysEx messages the events of `take` name; one that couldn't be read is empty.
+        pub(super) sysex: Vec<Vec<u8>>,
         /// How many events of it were lost while it was recorded, with no mark among the events.
         pub(super) lost: u64,
         /// Why that isn't all the file holds. A last line that a crash cut short is no loss.
@@ -4707,7 +4749,9 @@ mod midi_log {
         let listed = std::fs::read_dir(dir).and_then(Iterator::collect::<std::io::Result<Vec<_>>>);
         let files = match listed {
             Ok(files) => files,
-            Err(err) => return vec![Pass { take: None, tracks: MidiTakeTracks::default(), lost: 0, loss: Some(unread(dir, &err)) }],
+            Err(err) => {
+                return vec![Pass { take: None, tracks: MidiTakeTracks::default(), sysex: Vec::new(), lost: 0, loss: Some(unread(dir, &err)) }];
+            }
         };
         let mut passes: Vec<u64> = files.into_iter().filter_map(number).filter(|&n| n > held).collect();
         passes.sort_unstable();
@@ -4727,7 +4771,7 @@ mod midi_log {
         let damaged = |what: &str| Some(Loss { error: format!("{}: {what}", path.display()), retry: false });
         let mut file = match std::fs::File::open(path) {
             Ok(file) => BufReader::new(file),
-            Err(err) => return Pass { take: None, tracks: MidiTakeTracks::default(), lost: 0, loss: Some(unread(path, &err)) },
+            Err(err) => return Pass { take: None, tracks: MidiTakeTracks::default(), sysex: Vec::new(), lost: 0, loss: Some(unread(path, &err)) },
         };
         let mut loss = None;
         // A last line without its end was cut short, and may still read as a (wrong) number. After a power cut there can
@@ -4760,7 +4804,7 @@ mod midi_log {
             {
                 loss.retry = true;
             }
-            return Pass { take: None, tracks: MidiTakeTracks::default(), lost: 0, loss };
+            return Pass { take: None, tracks: MidiTakeTracks::default(), sysex: Vec::new(), lost: 0, loss };
         };
         let on_timeline = |at: &Samples| (-MAX_POSITION..=MAX_POSITION).contains(at);
         if ![Some(plan.start), plan.punch.map(|r| r.start), plan.punch.map(|r| r.end), plan.looped.map(|r| r.start), plan.looped.map(|r| r.end)]
@@ -4768,10 +4812,17 @@ mod midi_log {
             .flatten()
             .all(on_timeline)
         {
-            return Pass { take: None, tracks: MidiTakeTracks::default(), lost: 0, loss: damaged("the take is outside the timeline") };
+            return Pass {
+                take: None,
+                tracks: MidiTakeTracks::default(),
+                sysex: Vec::new(),
+                lost: 0,
+                loss: damaged("the take is outside the timeline"),
+            };
         }
         let (mut events, mut arrivals, mut playhead, mut lost) = (Vec::new(), Vec::new(), plan.start, 0);
         let mut tracks = MidiTakeTracks::new(plan.inputs.clone(), Vec::new());
+        let mut messages: Vec<Vec<u8>> = Vec::new();
         while let Some(line) = next_line(&mut loss) {
             match serde_json::from_str::<Line>(&line) {
                 // (no more than this is written, and placing the take tells that it was cut)
@@ -4785,6 +4836,14 @@ mod midi_log {
                     arrivals.push(arrived);
                 }
                 Ok(Line::Tracks(now)) => tracks = now,
+                Ok(Line::Sysex { place, sysex }) => match sysex_of(&sysex) {
+                    Some(message) => {
+                        let place = usize::from(place);
+                        messages.resize(messages.len().max(place + 1), Vec::new());
+                        messages[place] = message;
+                    }
+                    None => loss = damaged("a SysEx message in it is damaged"),
+                },
                 Ok(Line::Playhead(at)) if on_timeline(&at) => playhead = at,
                 Ok(Line::State { lost: now, looped }) if looped.is_none_or(|l| on_timeline(&l.start) && on_timeline(&l.end)) => {
                     (lost, plan.looped) = (now, looped);
@@ -4794,7 +4853,7 @@ mod midi_log {
             }
         }
         tracks.settle(&events, &arrivals, lost > 0);
-        Pass { take: Some((plan, events, playhead)), tracks, lost, loss }
+        Pass { take: Some((plan, events, playhead)), tracks, sysex: messages, lost, loss }
     }
 }
 
@@ -6617,6 +6676,52 @@ mod tests {
             let clips: Vec<_> = r.session().track(track).unwrap().clips().iter().map(|c| (c.start, c.length)).collect();
             assert_eq!(clips, [(48_000, 480)], "from {from:?}, each step written: {flush}: {skipped:?}");
         }
+    }
+
+    /// SysEx played before a crash comes back with its bytes, also from a folder begun during the pass. A damaged
+    /// message costs only itself: the ones after it stay the ones that were played there.
+    #[test]
+    fn sysex_still_recording_at_a_crash_is_placed_on_recovery() {
+        let dir = folder("autosave-sysex");
+        let root = dir.join("Autosave");
+        let mut e = Engine::default();
+        e.execute("track.new", &json!({"name": "Keys", "kind": "instrument"})).unwrap();
+        let track = e.session().tracks[0].id;
+        e.execute("mix.record_arm", &json!({"tracks": [track.0], "value": true})).unwrap();
+        let message = |n: u8| vec![0xF0, 0x7D, n, 0x7F, 0xF7];
+        let w = Autosaver::new(root.clone());
+        w.write(e.session_arc(), None, None);
+        w.begin_midi(MidiRecording { start: 0, punch: None, looped: None, devices: vec!["Keys".into()], inputs: crate::io::midi_record_inputs(&e) });
+        let play = |n: u8| {
+            w.midi_sysex(vec![message(n)]);
+            let at = Samples::from(n) * 2_400;
+            w.midi_played(vec![MidiTakeEvent { at, device: 0, status: MidiTakeEvent::SYSEX, data1: n, data2: 0 }], Vec::new(), at + 100);
+        };
+        play(0);
+        w.flush().unwrap();
+        w.close(false);
+        w.write(e.session_arc(), None, None);
+        play(1);
+        w.flush().unwrap();
+        play(2);
+        drop(w);
+
+        let left = leftovers(&root).remove(0);
+        let recovered = || {
+            let mut r = Engine::default();
+            let told = recover_reporting(&mut r, &left).unwrap().midi_unread.len();
+            let clips = r.session().track(track).unwrap().clips().to_vec();
+            let soundcraft_model::ClipContent::Midi { sequence } = &clips[0].content else { panic!("{clips:?}") };
+            (sequence.sysex.iter().map(|m| (m.tick, [&[m.status], &m.data[..]].concat())).collect::<Vec<_>>(), told)
+        };
+        let all = [(0, message(0)), (96, message(1)), (192, message(2))];
+        assert_eq!(recovered(), (all.to_vec(), 0));
+        let log = left.dir.join("midi-recording-1.jsonl");
+        let text = std::fs::read_to_string(&log).unwrap();
+        let damaged = text.replace("F07D01", "F07D8");
+        assert_ne!(damaged, text);
+        std::fs::write(&log, damaged).unwrap();
+        assert_eq!(recovered(), (vec![all[0].clone(), all[2].clone()], 1));
     }
 
     #[test]

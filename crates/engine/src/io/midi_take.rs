@@ -694,18 +694,19 @@ pub struct MidiRecording {
 }
 
 /// Make the clips of a pass that a crash cut off when the playhead was at `playhead`; keys still
-/// down end there. `lost`: some of what was played is in `events` neither itself nor as a mark, so that may be
+/// down end there. `lost`: some of what was played is in `take` neither itself nor as a mark, so that may be
 /// the mark of the loop going round, and keys still down in a loop are held to its end, as Stop does.
 /// `tracks` are those that recorded it, settled with the same `lost`. `same_pass` as in [`add_midi_recording`].
 pub fn place_midi_recording(
     e: &mut Engine,
     plan: &MidiRecording,
     tracks: &MidiTakeTracks,
-    events: &[MidiTakeEvent],
+    take: MidiTakeData<'_>,
     playhead: Samples,
     lost: bool,
     same_pass: bool,
 ) -> MidiTake {
+    let events = take.events;
     // The playhead is noted now and then, so the last events can be past it; the range takes them in.
     // The mark of a round is no event: after a loop that was left, it says nothing of where the pass got to.
     let played = events.iter().filter(|ev| ev.status != MidiTakeEvent::WRAP);
@@ -721,7 +722,7 @@ pub fn place_midi_recording(
         (None, Some(p)) => (Range { start: p.start, end: p.end.min(stopped) }, MidiPass::Linear),
         (None, None) => (Range { start: plan.start, end: stopped }, MidiPass::Linear),
     };
-    add_midi_tracks(e, range, pass, MidiTakeData { events, sysex: &[] }, &plan.devices, tracks, same_pass)
+    add_midi_tracks(e, range, pass, take, &plan.devices, tracks, same_pass)
 }
 
 /// The largest retrospective take: what Event › Retrospective Record turns into clips at once.
@@ -1975,7 +1976,15 @@ mod tests {
         let plan = MidiRecording { start: on.start, punch: Some(on), looped: Some(on), devices: vec!["Keys".into()], inputs: midi_record_inputs(&e) };
         // A note late in the loop, a jump back, then a key that is still down at the crash.
         let events = [ev(90_000, 0, 0x90, 60, 100), ev(92_000, 0, 0x80, 60, 0), ev(72_000, 0, 0x90, 64, 100)];
-        place_midi_recording(&mut e, &plan, &MidiTakeTracks::new(plan.inputs.clone(), Vec::new()), &events, 84_000, false, false);
+        place_midi_recording(
+            &mut e,
+            &plan,
+            &MidiTakeTracks::new(plan.inputs.clone(), Vec::new()),
+            MidiTakeData { events: &events, sysex: &[] },
+            84_000,
+            false,
+            false,
+        );
         let held: Vec<_> = sequence(&e, keys, on).notes.iter().filter(|n| n.pitch == 64).map(|n| (n.start, n.length)).collect();
         assert_eq!(held, [(960, 480)]);
     }

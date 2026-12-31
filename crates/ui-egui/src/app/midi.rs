@@ -552,7 +552,7 @@ impl SoundApp {
     ) -> (usize, Option<String>) {
         let Some(m) = &self.midi_inputs else { return (0, None) };
         let feed = m.feed();
-        let known = self.midi_take.len();
+        let (known, known_sysex) = (self.midi_take.len(), self.midi_take_sysex.messages.len());
         feed.take_recorded_sysex(&mut self.midi_take, &mut self.midi_take_sysex);
         // Events the audio thread could not hand over (this thread fell behind).
         let uncollected = self.midi_take_lost.saturating_add(u64::from(feed.take_recorded_lost()));
@@ -591,6 +591,7 @@ impl SoundApp {
                 MidiPass::Linear => range.end,
             };
             w.midi_state(uncollected, matches!(pass, MidiPass::Loop { .. }).then_some(range));
+            w.midi_sysex(sysex.messages.get(known_sysex..).unwrap_or_default().to_vec());
             w.midi_played(events.get(known..).unwrap_or_default().to_vec(), arrived.get(known..).unwrap_or_default().to_vec(), stopped);
             w.midi_placed();
         }
@@ -726,6 +727,7 @@ impl SoundApp {
         }
         if !self.midi_take.is_empty() {
             let events = take_events(&self.midi_take, &feed_devices(m.feed()));
+            w.midi_sysex(self.midi_take_sysex.messages.clone());
             w.midi_played(events, self.midi_take.iter().map(|e| e.arrived).collect(), self.midi_playhead.last.unwrap_or(self.record_start));
         }
         self.midi_playhead.told = (self.midi_take_lost, looped);
@@ -785,7 +787,7 @@ impl SoundApp {
     /// Collect into the take what the audio engine wrote down of the current pass so far.
     pub(super) fn collect_midi_take(&mut self) {
         let Some(m) = &self.midi_inputs else { return };
-        let known = self.midi_take.len();
+        let (known, known_sysex) = (self.midi_take.len(), self.midi_take_sysex.messages.len());
         self.midi_playhead.goes_round(self.play_loop);
         let playhead = self.midi_playhead.collect(
             &mut self.midi_take,
@@ -797,6 +799,10 @@ impl SoundApp {
             let state = (self.midi_take_lost, self.midi_playhead.looped);
             if std::mem::replace(&mut self.midi_playhead.told, state) != state {
                 w.midi_state(state.0, state.1);
+            }
+            let sysex = self.midi_take_sysex.messages.get(known_sysex..).unwrap_or_default();
+            if !sysex.is_empty() {
+                w.midi_sysex(sysex.to_vec());
             }
             let new = self.midi_take.get(known..).unwrap_or_default();
             let events = if new.is_empty() { Vec::new() } else { take_events(new, &feed_devices(m.feed())) };
@@ -3085,10 +3091,12 @@ mod tests {
             Arm(usize, bool),
             Input(usize, &'static str),
             Key(i64, u8, u8),
+            /// A SysEx message with this byte in it.
+            Sysex(i64, u8),
             Play(i64),
             NextRound(i64),
         }
-        use Step::{Arm, Input, Key, NextRound, Play};
+        use Step::{Arm, Input, Key, NextRound, Play, Sysex};
         let short = |at| [Key(at, 0x90, 60), Key(at + 2_400, 0x80, 60)];
         // One note before the change and one after it.
         let around = |change: Vec<Step>| -> Vec<Step> {
@@ -3102,6 +3110,8 @@ mod tests {
             cases.push((looped, vec![0], around(vec![Arm(0, false)]), 1));
             cases.push((looped, vec![0], around(vec![Arm(1, true), Arm(0, false)]), 2));
             cases.push((looped, vec![], around(vec![Arm(1, true)]), 1));
+            // SysEx, also from before a track was in record.
+            cases.push((looped, vec![], around(vec![Sysex(47_000, 1), Arm(1, true), Sysex(50_000, 2)]), 1));
             cases.push((looped, vec![0], around(vec![Input(0, "MIDI:2:Keys")]), 1));
             let again = vec![Arm(0, false), Key(50_000, 0x90, 64), Key(51_000, 0x80, 64), Play(54_000), Arm(0, true)];
             cases.push((looped, vec![0], around(again), if looped { 1 } else { 2 }));
@@ -3149,11 +3159,20 @@ mod tests {
                         let id = app.engine.session().tracks[track].id.0;
                         app.run("track.input", serde_json::json!({"tracks": [id], "input": input})).unwrap();
                     }
-                    Key(at, status, data1) => {
-                        entry(&mut app, at, status, data1);
+                    Key(..) | Sysex(..) => {
+                        let sysex = app.midi_take_sysex.messages.len();
+                        match step {
+                            Sysex(at, byte) => {
+                                app.midi_take_sysex.messages.push(vec![0xF0, 0x7D, byte, 0xF7]);
+                                entry(&mut app, at, RecordedMidi::SYSEX, u8::try_from(sysex).unwrap());
+                            }
+                            Key(at, status, data1) => entry(&mut app, at, status, data1),
+                            _ => {}
+                        }
                         // As a frame hands over what it collected.
                         if let Some(w) = app.autosaver.as_ref().filter(|_| app.midi_playhead.kept) {
                             let e = *app.midi_take.last().unwrap();
+                            w.midi_sysex(app.midi_take_sysex.messages[sysex..].to_vec());
                             w.midi_played(super::take_events(&[e], &["Keys".into()]), vec![e.arrived], app.engine.transport.position);
                         }
                     }
