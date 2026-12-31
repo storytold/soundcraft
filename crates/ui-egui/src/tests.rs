@@ -5965,6 +5965,7 @@ fn recover_keeps_a_plugin_change_beside_an_unplaced_take() {
         rate: 48_000,
         takes: Vec::new(),
         new_playlists: false,
+        placed: Vec::new(),
     });
     // Busy once more, then it gives its settings.
     let keys = app.engine.session().track_by_name("Keys").unwrap().id;

@@ -3781,6 +3781,7 @@ mod tests {
             rate: 48_000,
             takes: vec![Take { track, path, channels: 1, bus: false }],
             new_playlists: false,
+            placed: Vec::new(),
         });
         app.start_play(0, None, None);
         app.engine.transport.recording = true;

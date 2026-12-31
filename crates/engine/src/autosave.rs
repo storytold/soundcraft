@@ -5429,6 +5429,53 @@ mod tests {
         assert_eq!(lens, [800, 800, 50]);
     }
 
+    /// Of a loop take whose third file Stop can't read, the last pass it places can lie in the second file
+    /// alone: recovery doesn't place the first one again.
+    #[test]
+    fn a_file_before_the_last_pass_stop_placed_isnt_recovered_again() {
+        use crate::io::Take;
+        let dir = folder("autosave-loop-take-first-file");
+        let _gone = Gone(dir.clone());
+        let (media, root) = (dir.join("Stage"), dir.join("Autosave"));
+        std::fs::create_dir_all(&media).unwrap();
+        let engine = || {
+            let mut e = Engine::default();
+            e.execute("media.configure", &json!({"enabled": true, "folders": [media], "record_to": media})).unwrap();
+            e
+        };
+        let mut e = engine();
+        let made = e.execute("track.new", &json!({"name": "Vox", "format": "mono"})).unwrap();
+        let track = soundcraft_model::TrackId(made["tracks"][0].as_u64().unwrap());
+        let audio: Vec<f32> = (0..2_400).map(|i| (i + 1) as f32 / 2_400.0).collect();
+        // Passes of 800: the third starts in the second file.
+        let take = managed_take(&media, "Vox_01.wav", &audio, &[1_000, 1_000, 400]);
+        let plan = Recording {
+            start: 120,
+            pass: Some(800),
+            punch: None,
+            placement_offset: 0,
+            record_offset: 0,
+            rate: 48_000,
+            takes: vec![Take { track, path: take.clone(), channels: 1, bus: false }],
+            new_playlists: false,
+            placed: Vec::new(),
+        };
+        let part = |n| take_part(&take, n);
+        fail_reads_of(&part(3), false);
+        let (_, kept) = crate::io::finish_recording_keeping(&mut e, &plan, vec![(track, take.clone()), (track, part(2)), (track, part(3))]);
+        crate::io::FAIL_TAKE_READ_OF.set(None);
+        let w = Autosaver::new(root.clone());
+        w.write(e.session_arc(), None, kept);
+        drop(w);
+        let mut r = engine();
+        assert_eq!(recover_with_status(&mut r, &leftovers(&root).remove(0)).unwrap(), (Vec::<String>::new(), None));
+        let s = r.session();
+        let passes = s.sources.iter().filter(|src| src.name.starts_with("Vox_01-0"));
+        let mut heard: Vec<f32> = passes.flat_map(|src| s.pool.get(src.id).unwrap().buffer.channels[0].clone()).collect();
+        heard.sort_by(f32::total_cmp);
+        assert_eq!(heard, audio, "the whole take, once");
+    }
+
     /// Saving the session, or saving it somewhere else, while it records leaves the running take in
     /// the folder it was started in: a crash then must not leave it out.
     #[test]
