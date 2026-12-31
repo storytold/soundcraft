@@ -234,6 +234,133 @@ fn a_missing_sample_warning_is_shown_and_announced_in_the_mix_window() {
     assert!(said, "and a live region reads it out");
 }
 
+/// Loading a preset from before presets described their audio asks, naming the sound this session has
+/// under the preset's id. Use Sound gives it to the Sampler; Cancel leaves the Sampler empty.
+#[test]
+fn an_older_preset_asks_before_it_uses_a_sound_of_the_session() {
+    use soundcraft_ui_egui::dialogs::Dialog;
+
+    for accept in [true, false] {
+        let path = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("older-preset-{accept}-{}.json", std::process::id()));
+        let mut engine = soundcraft_engine::Engine::default();
+        for name in ["Seq", "Dest"] {
+            engine.execute("track.new", &json!({"name": name, "kind": "midi"})).unwrap();
+        }
+        let id = |e: &soundcraft_engine::Engine, n: &str| e.session().tracks.iter().find(|t| t.name == n).unwrap().id;
+        let (seq, dest) = (id(&engine, "Seq"), id(&engine, "Dest"));
+        let sample = |e: &soundcraft_engine::Engine, t| e.session().track(t).unwrap().instrument.as_ref().and_then(|i| i.sample);
+        soundcraft_engine::io::load_sampler_bytes(&mut engine, seq, "kick.wav", &wav()).unwrap();
+        engine.execute("track.save_preset", &json!({"path": path.to_string_lossy(), "track": seq.0})).unwrap();
+        let mut old: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        old.as_object_mut().unwrap().remove("sample");
+        std::fs::write(&path, old.to_string()).unwrap();
+        engine.execute("edit.select", &json!({"tracks": [dest.0]})).unwrap();
+        let mut app = SoundApp::new(engine, None, Services::default());
+        assert!(app.dialogs.open_for_command(&app.engine, "track.load_preset"));
+        let Some(Dialog::PathPrompt { path: field, .. }) = app.dialogs.open.as_mut() else { panic!("Load Track Preset asks for a path") };
+        *field = path.to_string_lossy().into_owned();
+        let mut h = egui_kittest::Harness::builder()
+            .with_context_setup(soundcraft_ui_egui::framework::install_headless)
+            .with_size(vec2(1600.0, 1000.0))
+            .build_ui_state(
+                |ui, app: &mut SoundApp| {
+                    app.logic(ui.ctx());
+                    app.ui(ui);
+                },
+                app,
+            );
+        h.run_steps(3);
+        h.get_by_label("OK").click();
+        h.run_steps(3);
+        assert_eq!(sample(&h.state().engine, dest), None, "nothing plays before the answer");
+        assert!(h.query_by_label_contains("“kick”").is_some(), "the question names the sound");
+        h.get_by_label(if accept { "Use Sound" } else { "Cancel" }).click();
+        h.run_steps(3);
+        assert!(h.state().dialogs.open.is_none());
+        let got = sample(&h.state().engine, dest);
+        assert_eq!(got, if accept { sample(&h.state().engine, seq) } else { None });
+        assert_eq!(h.state().ui.status.contains("load the sample again"), !accept, "{}", h.state().ui.status);
+        let _ = std::fs::remove_file(&path);
+    }
+}
+
+/// With several sounds under an older preset's ids, none is used until it is ticked, and only the ticked ones are.
+#[test]
+fn an_older_preset_with_several_sounds_uses_only_the_ticked_ones() {
+    let path = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("older-preset-two-{}.json", std::process::id()));
+    let mut engine = soundcraft_engine::Engine::default();
+    for name in ["Seq", "Dest"] {
+        engine.execute("track.new", &json!({"name": name, "kind": "midi"})).unwrap();
+    }
+    let [seq, dest] = ["Seq", "Dest"].map(|n| engine.session().tracks.iter().find(|t| t.name == n).unwrap().id);
+    let [kick, snare] = ["kick.wav", "snare.wav"].map(|name| {
+        soundcraft_engine::io::load_sampler_bytes(&mut engine, seq, name, &wav()).unwrap();
+        engine.session().track(seq).unwrap().instrument.as_ref().and_then(|i| i.sample).unwrap()
+    });
+    assert_ne!(kick, snare);
+    // The instrument played the snare, a reverb in the first slot the kick.
+    let mut reverb = Insert::new("ir_reverb");
+    reverb.sample = Some(kick);
+    engine.session_mut().track_mut(seq).unwrap().mixer.inserts[0] = Some(reverb);
+    engine.execute("track.save_preset", &json!({"path": path.to_string_lossy(), "track": seq.0})).unwrap();
+    let mut old: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    for key in ["sample", "insert_samples"] {
+        old.as_object_mut().unwrap().remove(key);
+    }
+    std::fs::write(&path, old.to_string()).unwrap();
+    engine.execute("edit.select", &json!({"tracks": [dest.0]})).unwrap();
+    let mut app = SoundApp::new(engine, None, Services::default());
+    assert!(app.dialogs.open_for_command(&app.engine, "track.load_preset"));
+    let Some(soundcraft_ui_egui::dialogs::Dialog::PathPrompt { path: field, .. }) = app.dialogs.open.as_mut() else { panic!("asks for a path") };
+    *field = path.to_string_lossy().into_owned();
+    let mut h = egui_kittest::Harness::builder()
+        .with_context_setup(soundcraft_ui_egui::framework::install_headless)
+        .with_size(vec2(1600.0, 1000.0))
+        .build_ui_state(
+            |ui, app: &mut SoundApp| {
+                app.logic(ui.ctx());
+                app.ui(ui);
+            },
+            app,
+        );
+    h.run_steps(3);
+    h.get_by_label("OK").click();
+    h.run_steps(3);
+    assert!(h.get_by_label("Use Sound").accesskit_node().is_disabled(), "nothing is chosen yet");
+    h.get_by_role_and_label(egui::accesskit::Role::CheckBox, "kick").click();
+    h.run_steps(3);
+    h.get_by_label("Use Sound").click();
+    h.run_steps(3);
+    let track = h.state().engine.session().track(dest).unwrap();
+    assert_eq!(track.mixer.inserts[0].as_ref().and_then(|i| i.sample), Some(kick));
+    assert_eq!(track.instrument.as_ref().and_then(|i| i.sample), None, "the snare wasn't ticked");
+    assert!(h.state().dialogs.open.is_none());
+    let _ = std::fs::remove_file(&path);
+}
+
+/// A tenth of a second of a 16-bit mono square wave.
+fn wav() -> Vec<u8> {
+    let data: Vec<u8> = (0..4_800).flat_map(|i| (if i / 50 % 2 == 0 { 8_000_i16 } else { -8_000 }).to_le_bytes()).collect();
+    let size = u32::try_from(data.len()).unwrap();
+    let mut out = b"RIFF".to_vec();
+    out.extend((36 + size).to_le_bytes());
+    out.extend(b"WAVEfmt ");
+    out.extend(16_u32.to_le_bytes());
+    for v in [1_u16, 1] {
+        out.extend(v.to_le_bytes());
+    }
+    for v in [48_000_u32, 96_000] {
+        out.extend(v.to_le_bytes());
+    }
+    for v in [2_u16, 16] {
+        out.extend(v.to_le_bytes());
+    }
+    out.extend(b"data");
+    out.extend(size.to_le_bytes());
+    out.extend(data);
+    out
+}
+
 /// A long status (a long file name) wraps in a narrow Mix window rather than running off its edge.
 #[test]
 fn a_long_status_wraps_in_a_narrow_mix_window() {
