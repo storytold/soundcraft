@@ -142,6 +142,7 @@ pub(super) fn record(devices: &Devices, e: &mut Engine, id: &str, seconds: f64) 
         rate: input.take_rate(),
         takes,
         new_playlists: false,
+        placed: Vec::new(),
     };
     let (placed, _) = if cut_off { io::finish_recording_cut_off(e, &plan, files) } else { io::finish_recording_keeping(e, &plan, files) };
     problems.extend(placed.load_errors);
