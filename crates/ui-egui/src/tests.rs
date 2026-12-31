@@ -4623,6 +4623,43 @@ fn stop_after_undoing_another_send_taking_the_slot_of_a_ridden_one_steps_its_rid
     }
 }
 
+/// The send put back by Undo goes on from the last write step, as before it was set aside: the automation it has between
+/// where its ride was set aside and the Undo is not a jump of a plugin's delay, and stays.
+#[test]
+fn undoing_another_send_taking_the_slot_of_a_ridden_one_keeps_its_automation_in_between() {
+    use soundcraft_model::{AutoParam, AutomationPoint};
+    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let lead = app.engine.session().track_by_name("Lead").unwrap().id;
+    let sec = i64::from(app.engine.session().sample_rate.hz());
+    let bus = app.engine.session().busses[0].name.clone();
+    app.run("mix.send", json!({"track": "Lead", "slot": 1, "bus": bus, "level_db": -6.0})).unwrap();
+    let curve: Vec<_> = (0..100).map(|i| AutomationPoint { at: i * sec / 10, value: -10.0 - i as f32 / 10.0 }).collect();
+    app.engine.session_mut().track_mut(lead).unwrap().lane_mut(&AutoParam::SendLevel(0)).points.clone_from(&curve);
+    app.run("mix.automation_mode", json!({"tracks": ["Lead"], "mode": "latch"})).unwrap();
+    app.run("transport.locate", json!({"at": sec})).unwrap();
+    app.run("transport.play", json!({})).unwrap();
+    play_frames(&mut app, 40); // to 3 s
+    app.pointer_down = true;
+    app.gesture = Some(super::Gesture::SendFader { track: lead, slot: 0 });
+    app.engine.execute_merged("mix.send_level", &json!({"track": lead.0, "slot": 0, "db": -33.0}), &format!("send:{}:0", lead.0)).unwrap();
+    play_frames(&mut app, 4);
+    let_go(&mut app);
+    app.run("mix.send_transfer", json!({"track": "Lead", "slot": 1, "to_slot": 0})).unwrap();
+    let set_aside = app.engine.transport.position;
+    // Several write steps with the other send in the slot.
+    play_frames(&mut app, 20);
+    let undone = app.engine.transport.position;
+    assert!(undone > set_aside + sec / 2, "the pass went on for a while");
+    assert!(app.engine.undo());
+    play_frames(&mut app, 2);
+    stop_pass(&mut app);
+    let lane = app.engine.session().track(lead).unwrap().lane(&AutoParam::SendLevel(0)).cloned().unwrap();
+    let kept = |p: &&AutomationPoint| p.at > set_aside + sec / 5 && p.at < undone - sec / 5;
+    let (before, after): (Vec<_>, Vec<_>) = (curve.iter().filter(kept).collect(), lane.points.iter().filter(kept).collect());
+    assert!(!before.is_empty());
+    assert_eq!(after, before, "the points between the set-aside and the Undo are still the ones it had");
+}
+
 /// Undo of a removal brings the send back, and the pass goes on with it: Stop steps its ride back to the curve it had.
 #[test]
 fn stop_after_undoing_the_removal_of_a_ridden_send_steps_its_ride_back() {

@@ -1765,8 +1765,15 @@ impl SoundApp {
     fn take_send_pass(&mut self, t: TrackId, slot: usize) -> crate::SendPass {
         let key = (t, send_lane(slot));
         let pass = &mut self.write_pass;
+        let writing = pass.writing.remove(&key);
+        // Its newest written point is not a place the sound jumped from when the ride comes back
+        // later, so [`Self::follow_delays`] leaves the lane alone until the next write stores one.
+        // A lane only gliding back keeps it: stopping cuts that glide there.
+        if writing.is_some() {
+            pass.newest.remove(&key);
+        }
         let mut held = crate::SendPass {
-            writing: pass.writing.remove(&key),
+            writing,
             first: pass.first.remove(&key),
             level: pass.levels.remove(&key),
             began: pass.began.remove(&key),
