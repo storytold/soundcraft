@@ -593,8 +593,8 @@ pub struct PreFader {
 }
 
 /// How much more power a tail has than the steady sound it ends in, or than itself ten seconds later. The Mod Delay's
-/// slowest echo, 99 % of itself every two seconds, comes to 1.106.
-const LOUDER: f64 = 1.1;
+/// slowest echo, 99 % of itself every five seconds, comes to 1.041; white noise stays below 1.02.
+const LOUDER: f64 = 1.03;
 
 /// Where a tail that starts at `from` ends in a steady sound, such as the noise of a plugin, if it does so twenty seconds
 /// before the end of `audio`. The loudest second of a tail gets quieter from one ten seconds to the next, that of a steady
@@ -874,7 +874,7 @@ mod steady_tests {
     #[test]
     fn a_slow_echo_is_a_tail_wherever_its_repeats_fall() {
         for feedback in [0.8_f32, 0.9, 0.95, 0.98, 0.99] {
-            for delay in [25, 70, 100, 130, 170, 200] {
+            for delay in [25, 70, 100, 130, 170, 200, 250, 300, 400, 500] {
                 for first in (0..delay).step_by(13) {
                     let mut echo = vec![0.0_f32; 3_200];
                     for (n, at) in (first..3_200).step_by(delay).enumerate() {
