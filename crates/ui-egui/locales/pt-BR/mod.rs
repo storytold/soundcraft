@@ -1502,7 +1502,6 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         "stopped providing audio at its configured rate" => "parou de fornecer áudio na taxa configurada",
         "asked to be reopened" => "pediu para ser reaberto",
         "SoundCraft reopened it." => "O SoundCraft o reabriu.",
-        "SoundCraft reopened the device and its input." => "O SoundCraft reabriu o dispositivo e a sua entrada.",
         "SoundCraft reopened the device. The input opens again when you record or monitor." => {
             "O SoundCraft reabriu o dispositivo. A entrada abre novamente ao gravar ou monitorar."
         }

@@ -2185,11 +2185,13 @@ fn output_request(cfg: &AudioConfig, want: u32, present: Option<u32>) -> (AudioC
     }
 }
 
-/// What the input opened first asks for when `input_first`: the output's request
-/// ([`output_request`]: `asked` at `rate`), also on a reopen after a reset. `None`: no input opens
-/// first.
-fn first_request(input_first: bool, asked: &AudioConfig, rate: u32) -> Option<(&AudioConfig, u32)> {
-    input_first.then_some((asked, rate))
+/// What [`try_output`] asks for: the output's request ([`output_request`]: a configuration at a
+/// rate), and whether the input opens first with that same request. It does when `input_first`,
+/// also on a reopen after a reset (`present`: the rate the device runs at now), so every reopen
+/// keeps the order of launch.
+fn open_requests(cfg: &AudioConfig, want: u32, present: Option<u32>, input_first: bool) -> (AudioConfig, u32, bool) {
+    let (asked, rate) = output_request(cfg, want, present);
+    (asked, rate, input_first)
 }
 
 /// The rate the output opens at first (see `stream::output_attempts`): that of the first
@@ -2258,8 +2260,8 @@ fn try_output(session: &Arc<Session>, cfg: &AudioConfig, keep_device_rate: bool,
     let host_name = host.id().name();
     // What the output asks for; the input opened first asks for the same, so that it opens at the
     // rate the output opens at, also on a reopen after a reset.
-    let (asked, rate) = output_request(cfg, want, present);
-    let first = first_request(input_first, &asked, rate).and_then(|(asked, rate)| open_input_first(&host, asked, rate, want_ch));
+    let (asked, rate, opens_first) = open_requests(cfg, want, present, input_first);
+    let first = if opens_first { open_input_first(&host, &asked, rate, want_ch) } else { None };
     // The output streams built: one built after another failed (or would not start) is not the
     // first stream tried, which an input opened first on ASIO does not survive.
     let builds = std::cell::Cell::new(0usize);
@@ -2509,7 +2511,7 @@ mod tests;
 
 #[cfg(test)]
 mod input_first_tests {
-    use super::{first_output_rate, first_request, input_first_dropped, input_first_rate, input_survives_output_open, output_request};
+    use super::{first_output_rate, input_first_dropped, input_first_rate, input_survives_output_open, open_requests, output_request};
     use crate::AudioConfig;
 
     /// A reopen after a reset asks for the rate the device runs at now and no chosen rate, for the
@@ -2522,10 +2524,11 @@ mod input_first_tests {
         assert_eq!((asked.sample_rate, rate), (None, 44_100), "another app's rate stays");
         let (asked, rate) = output_request(&cfg, 48_000, None);
         assert_eq!((asked.sample_rate, rate), (Some(96_000), 48_000));
-        // The input opened first asks for that same request, after a reset too.
-        let (asked, rate) = output_request(&cfg, 48_000, Some(44_100));
-        assert_eq!(first_request(true, &asked, rate).map(|(a, r)| (a.sample_rate, r)), Some((None, 44_100)));
-        assert!(first_request(false, &asked, rate).is_none(), "a rebuild after a failed input opens none first");
+        // The input opens first with that same request, after a reset too.
+        let (asked, rate, first) = open_requests(&cfg, 48_000, Some(44_100), true);
+        assert_eq!((asked.sample_rate, rate, first), (None, 44_100, true), "the reset reopen keeps the launch order");
+        assert_eq!(open_requests(&cfg, 48_000, None, true).2, true, "launch, Apply, Reconnect");
+        assert!(!open_requests(&cfg, 48_000, Some(44_100), false).2, "a rebuild after a failed input opens none first");
     }
 
     #[test]
