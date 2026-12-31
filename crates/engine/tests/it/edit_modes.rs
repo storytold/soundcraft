@@ -816,6 +816,9 @@ fn undo_leaves_the_edit_mode_and_shuffle_lock_alone() {
 #[test]
 fn undo_and_redo_leave_the_options_settings_alone() {
     let (mut e, t, _) = engine("slip");
+    // The AFL and PFL solo modes need an AFL/PFL path, an undo step of its own made before the cut.
+    run(&mut e, "setup.io", json!({"action": "create_output", "name": "Phones", "first_channel": 2}));
+    run(&mut e, "setup.afl_pfl_path", json!({"path": "Phones"}));
     let before = clips(&e, t);
     run(&mut e, "edit.cut", json!({"tracks": [t.0], "start": 0, "end": 500}));
     let cut = clips(&e, t);

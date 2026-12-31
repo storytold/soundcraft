@@ -470,6 +470,21 @@ fn a_clip_end_has_its_grip_only_while_it_is_in_view() {
     assert!(h.state().midi.view.len_ticks < before, "each press trims the clip");
 }
 
+/// Over the piano roll the MIDI zoom's keys change the height of its rows, as the waveform zoom's do, and leave the
+/// notes in the Edit window as they are.
+#[test]
+fn the_midi_zoom_keys_are_the_rolls_over_it() {
+    let (ctx, mut app, _) = editor();
+    let to = in_roll(&ctx);
+    frame(&ctx, &mut app, vec![Event::PointerMoved(to)]);
+    for (k, taller) in [(Key::CloseBracket, true), (Key::OpenCurlyBracket, false)] {
+        let rows = app.midi.view.row_h;
+        frame(&ctx, &mut app, vec![key(k, Modifiers::COMMAND | Modifiers::SHIFT)]);
+        assert_eq!(soundcraft_engine::midi_zoom(&app.engine.session().edit), 1.0, "{k:?}: the Edit window");
+        assert!(if taller { app.midi.view.row_h > rows } else { app.midi.view.row_h < rows }, "{k:?}: the rows");
+    }
+}
+
 /// The zoom keys are the Edit window's, whatever keys its zoom commands have, except over a piano roll that is on
 /// screen with nothing in front.
 #[test]

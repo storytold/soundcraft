@@ -39,6 +39,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, Option<&str>)] = &[
     ("window.plugins", "Plugin Manager", "Window > Plugin Manager", None),
     ("window.plugin_browser", "Plugin Browser", "Window > Plugin Browser", None),
     ("ui.plugin_slot", "Insert Plugin", "", None),
+    ("ui.plugin_thumbnail", "Capture Thumbnail", "", None),
     ("window.clip_list", "Clip List", "Window > Clip List", None),
     ("window.track_list", "Track List", "View > Other Displays > Track List", None),
     ("window.clip_list_view", "Clip List", "View > Other Displays > Clip List", None),
@@ -229,6 +230,7 @@ const DIALOG_COMMANDS: &[&str] = &[
     "track.new",
     "track.batch_rename",
     "file.bounce_mix",
+    "track.bounce",
     "session.new",
     "file.import_audio",
     "file.import_midi",
@@ -504,8 +506,8 @@ const UNUSED: &str = "nothing uses this setting yet";
 
 /// Menu leaves without a command of their own, kept, disabled, for a feature that isn't implemented
 /// yet, with what is missing: they say so on hover, as the catalog's placeholders do, and
-/// `ui.menu.invoke` refuses them. Search leaves them out too. (The Solo Mode leaves for AFL, PFL and
-/// Momentary are refused the same way, by `unavailable_solo_mode`.)
+/// `ui.menu.invoke` refuses them. Search leaves them out too. (The Solo Mode leaf for Momentary is
+/// refused the same way, by `unavailable_solo_mode`.)
 const NOT_AVAILABLE_YET: &[(&str, &str)] = &[
     ("View > Mix Window Views > Object", "object routing isn't implemented"),
     ("Options > Markers Follow Edit", "edits don't move markers yet"),
@@ -640,8 +642,11 @@ fn checked_state(app: &SoundApp, path: &str, id: Option<&str>) -> bool {
         Some("options.low_latency_monitoring") => e.flag("options.low_latency_monitoring"),
         Some("options.pre_fader_metering") => e.pre_fader_metering,
         Some("options.monitor_record_enabled_input") => soundcraft_mix::monitors_armed_input(app.engine.session()),
+        Some("options.solo_mode_afl") => soundcraft_mix::listen_mode(app.engine.session()) == Some(soundcraft_mix::ListenMode::Afl),
+        Some("options.solo_mode_pfl") => soundcraft_mix::listen_mode(app.engine.session()) == Some(soundcraft_mix::ListenMode::Pfl),
         Some("options.solo_mode") => match path.rsplit(" > ").next().unwrap_or("") {
-            l if l.starts_with("SIP") => !unavailable_solo_mode(path),
+            // The mode in effect: a stored AFL or PFL without a path plays as SIP.
+            l if l.starts_with("SIP") => soundcraft_mix::listen_mode(app.engine.session()).is_none(),
             l if l.starts_with("X-OR") => e.solo_mode.contains("xor"),
             "Latch" => !e.solo_mode.contains("xor"),
             _ => false,
@@ -706,7 +711,18 @@ const SOLO_MODE_UNAVAILABLE: &str = "solos are heard in place (sip)";
 /// Solo Mode leaves for modes the mixer doesn't have (`options.solo_mode` refuses them): never
 /// enabled, and `ui.menu.invoke` refuses them too.
 fn unavailable_solo_mode(path: &str) -> bool {
-    path.strip_prefix("Options > Solo Mode > ").is_some_and(|leaf| ["AFL", "PFL", "Momentary"].iter().any(|m| leaf.starts_with(m)))
+    path.strip_prefix("Options > Solo Mode > ").is_some_and(|leaf| leaf.starts_with("Momentary"))
+}
+
+/// Whether picking Solo Mode command `id` with `params` asks for AFL or PFL while the session has no
+/// AFL/PFL path: the window then offers to open I/O Setup instead of switching.
+pub(crate) fn wants_afl_pfl_path(app: &SoundApp, id: &str, params: &Value) -> bool {
+    let listen = match id {
+        "options.solo_mode_afl" | "options.solo_mode_pfl" => true,
+        "options.solo_mode" => matches!(params.get("mode").and_then(Value::as_str), Some("afl" | "pfl")),
+        _ => false,
+    };
+    listen && soundcraft_mix::afl_pfl_path_index(app.engine.session()).is_none()
 }
 
 /// Parameters implied by the menu item a command was reached through.
@@ -928,6 +944,14 @@ pub fn invoke_menu(app: &mut SoundApp, id: &str, path: &str) {
         return;
     }
     let params = params_for(path, id);
+    if matches!(id, "options.solo_mode" | "options.solo_mode_afl" | "options.solo_mode_pfl") {
+        if wants_afl_pfl_path(app, id, &params) {
+            app.dialogs.set(crate::dialogs::Dialog::AflPflPathPrompt);
+        } else {
+            crate::panels::io_listen_paths::solo_mode_menu(app, id, params);
+        }
+        return;
+    }
     if !crate::dialogs::ask_to_save(app, id, &params) {
         app.run_chosen(id, params);
     }
@@ -1021,6 +1045,16 @@ pub fn invoke_shortcut_dialog(app: &mut SoundApp, id: &str) -> bool {
         let _ = crate::aaf_import::command(app, &json!({}));
         return true;
     }
+    // AFL or PFL with no AFL/PFL path offers to open I/O Setup, as their menu items do; with one,
+    // the switch says so on the status line, as theirs does.
+    if wants_afl_pfl_path(app, id, &json!({})) {
+        app.dialogs.set(crate::dialogs::Dialog::AflPflPathPrompt);
+        return true;
+    }
+    if matches!(id, "options.solo_mode_afl" | "options.solo_mode_pfl") {
+        crate::panels::io_listen_paths::solo_mode_menu(app, id, json!({}));
+        return true;
+    }
     // A command that waits for the take is greyed out in its menu; its shortcut has the engine refuse it with the
     // reason, and never reaches a dialog or the save question, which would stop the take.
     if refuse_while_recording(app, id).is_some() {
@@ -1071,9 +1105,12 @@ fn plugin_slot_command(app: &mut SoundApp, p: &Value) -> Result<Value, String> {
     Ok(json!({"value": true, "track": track.0, "slot": slot}))
 }
 
-/// The commands that are kept beside the window they act on: a plugin's window, the Video window, and Keyboard
+/// The commands that are kept beside the window they act on: a plugin's window and thumbnail, the Video window, and Keyboard
 /// Shortcuts with `ui.shortcut`; and `ui.src_quality`. `None` for any other id.
 fn window_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<Value, String>> {
+    if id == "ui.plugin_thumbnail" {
+        return Some(crate::plugin_thumbnails::command(app, p));
+    }
     crate::plugin_windows::command(app, id, p)
         .or_else(|| crate::video_window::command(app, id, p))
         .or_else(|| crate::panels::keyboard_shortcuts::command(app, id, p))
@@ -1635,7 +1672,8 @@ mod tests {
     }
 
     /// Options › Solo Mode ticks the solo mode and the latch choice in effect, and picking one of
-    /// them leaves the other alone. AFL, PFL and Momentary aren't available, so they are disabled.
+    /// them leaves the other alone. Momentary isn't available. AFL and PFL are always there; with
+    /// no AFL/PFL path, picking one offers to open I/O Setup and the mode stays.
     #[test]
     fn solo_mode_menu_ticks_the_choices_in_effect_and_keeps_them_apart() {
         const SIP: &str = "Options > Solo Mode > SIP (Solo In Place)";
@@ -1651,13 +1689,32 @@ mod tests {
         assert_eq!(ticked(&app), [true, true, false], "picking SIP keeps X-OR");
         invoke_menu(&mut app, "options.solo_mode", LATCH);
         assert_eq!(ticked(&app), [true, false, true]);
-        for path in
-            ["Options > Solo Mode > AFL (After Fader Listen)", "Options > Solo Mode > PFL (Pre Fader Listen)", "Options > Solo Mode > Momentary"]
-        {
-            assert_eq!(state(&app, path), (false, false), "{path}: disabled, never ticked");
-            assert!(says_not_available_yet(path, None), "{path}: hovering says it isn't available yet");
+        const AFL: &str = "Options > Solo Mode > AFL (After Fader Listen)";
+        const PFL: &str = "Options > Solo Mode > PFL (Pre Fader Listen)";
+        const MOMENTARY: &str = "Options > Solo Mode > Momentary";
+        assert_eq!(state(&app, MOMENTARY), (false, false), "Momentary: disabled, never ticked");
+        assert!(says_not_available_yet(MOMENTARY, None), "hovering says it isn't available yet");
+        let id = |path: &str| command_for_path(path, &ui_aliases()).expect("a command");
+        let state = |app: &SoundApp, path: &str| item_state(app, path, Some(&id(path)));
+        for path in [AFL, PFL] {
+            assert_eq!(state(&app, path), (true, false), "{path}: enabled, not ticked, without a path");
+            assert!(!says_not_available_yet(path, Some(&id(path))));
+            invoke_menu(&mut app, &id(path), path);
+            assert_eq!(app.dialogs.open_name(), Some("afl_pfl_path_prompt"), "{path}: offers to open I/O Setup");
+            assert_eq!(app.engine.session().edit.solo_mode, "sip", "{path}: the mode stays");
+            app.dialogs.open = None;
         }
         assert!(![SIP, XOR, LATCH].iter().any(|p| says_not_available_yet(p, None)));
+        app.run("setup.io", json!({"action": "create_output", "name": "Phones", "first_channel": 2})).unwrap();
+        app.run("setup.afl_pfl_path", json!({"path": "Phones"})).unwrap();
+        assert!(state(&app, AFL).0 && state(&app, PFL).0, "enabled with a path");
+        invoke_menu(&mut app, &id(AFL), AFL);
+        assert_eq!([SIP, AFL, PFL].map(|p| state(&app, p).1), [false, true, false]);
+        invoke_menu(&mut app, &id(PFL), PFL);
+        assert_eq!([SIP, AFL, PFL].map(|p| state(&app, p).1), [false, false, true]);
+        // With the path gone the mode in effect is SIP, and the tick says so.
+        app.run("setup.afl_pfl_path", json!({"path": null})).unwrap();
+        assert_eq!([SIP, AFL, PFL].map(|p| state(&app, p).1), [true, false, false]);
     }
 
     /// The Window menu's extra check rows can be clicked, and their tick follows what a click did:
