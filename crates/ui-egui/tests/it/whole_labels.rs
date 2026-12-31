@@ -83,9 +83,20 @@ fn memory_locations_show_whole_marker_names() {
 }
 
 #[test]
-fn the_views_selector_shows_its_whole_name() {
+fn the_ruler_names_are_whole_beside_the_selectors() {
+    use egui_kittest::kittest::Queryable;
     for scale in SCALES {
-        assert_whole(&harness(scale, |_| {}), "Views");
+        let h = harness(scale, |_| {});
+        for name in ["Bars", "Beats", "Min:Secs", "Markers"] {
+            assert_whole(&h, name);
+        }
+        let mut texts = Vec::new();
+        h.output().shapes.iter().for_each(|s| collect(&s.shape, s.clip_rect, &mut texts));
+        for selector in ["Rulers", "Views"] {
+            let key = h.get_by_role_and_label(egui::accesskit::Role::ComboBox, selector).rect();
+            let covered = texts.iter().find(|(_, t)| key.intersects(t.visual_bounding_rect()));
+            assert!(covered.is_none(), "{selector} covers {:?}", covered.map(|(_, t)| t.galley.text().to_owned()));
+        }
     }
 }
 
@@ -158,4 +169,108 @@ fn a_delete_button_the_keyboard_moves_to_comes_into_view() {
     h.query_all_by_label_contains("Delete marker").next().unwrap().focus();
     h.run_steps(8);
     assert!(before < 20.0 && visible(&h) > 20.0, "visible width before {before} and after {}", visible(&h));
+}
+
+/// The ruler selector is beside the main ruler, and stays in reach on another one while a command has that one hidden.
+#[test]
+fn the_ruler_selector_is_beside_the_main_ruler() {
+    use egui_kittest::kittest::Queryable;
+    // The toolbar has a "Tempo" too, so any text of that name on the selector's row will do.
+    let beside = |h: &Harness<'_, SoundApp>, name: &str, row: egui::Rangef| {
+        let mut texts = Vec::new();
+        h.output().shapes.iter().for_each(|s| collect(&s.shape, s.clip_rect, &mut texts));
+        texts.iter().any(|(_, t)| t.galley.text() == name && row.contains(t.visual_bounding_rect().center().y))
+    };
+    for (main, hidden, on) in [
+        ("bars_beats", &[][..], "Beats"),
+        ("min_secs", &[][..], "Min:Secs"),
+        ("bars_beats", &["bars_beats"][..], "Min:Secs"),
+        ("bars_beats", &["bars_beats", "min_secs", "meter"][..], "Tempo"),
+    ] {
+        let h = harness(1.0, |app| {
+            app.run("view.main_counter", json!({"format": main})).unwrap();
+            for ruler in hidden {
+                app.run("view.ruler", json!({"ruler": ruler, "visible": false})).unwrap();
+            }
+        });
+        let selector = h.get_by_role_and_label(egui::accesskit::Role::ComboBox, "Rulers").rect();
+        assert!(beside(&h, on, selector.y_range()), "{main} is main, with {hidden:?} hidden it is beside {on}: {selector:?}");
+    }
+}
+
+/// The ruler selector shows and hides rulers, all but the main one, and stays open for the next.
+#[test]
+fn the_ruler_selector_shows_and_hides_rulers() {
+    use egui::accesskit::Role;
+    use egui_kittest::kittest::{NodeT, Queryable};
+    let mut h = harness(1.0, |app| {
+        app.run("view.main_counter", json!({"format": "bars_beats"})).unwrap();
+    });
+    let shown = |h: &Harness<'_, SoundApp>, id: &str| h.state().engine.session().edit.rulers.iter().any(|r| r == id);
+    h.get_by_role_and_label(Role::ComboBox, "Rulers").click();
+    h.run_steps(3);
+    assert!(h.get_by_role_and_label(Role::CheckBox, "Bars|Beats").accesskit_node().is_disabled(), "the main ruler can't be hidden here");
+    for (id, name) in [("min_secs", "Min:Secs"), ("samples", "Samples"), ("markers2", "Markers 2"), ("timecode2", "Timecode 2")] {
+        let before = shown(&h, id);
+        h.get_by_role_and_label(Role::CheckBox, name).click();
+        h.run_steps(3);
+        assert_ne!(shown(&h, id), before, "{name}");
+    }
+}
+
+/// With columns beside the track headers, the + keys of the rulers sit past them, by the timeline.
+#[test]
+fn the_add_keys_of_the_rulers_are_right_of_the_columns() {
+    use egui_kittest::kittest::Queryable;
+    let h = harness(1.0, |app| {
+        app.run("view.edit_sends_ae", json!({"value": true})).unwrap();
+    });
+    let mut texts = Vec::new();
+    h.output().shapes.iter().for_each(|s| collect(&s.shape, s.clip_rect, &mut texts));
+    let title = texts.iter().find(|(_, t)| t.galley.text() == "SENDS A-E").expect("the column's title").1.visual_bounding_rect();
+    for add in ["Add Tempo Change", "Add Meter Change", "Add Marker"] {
+        let key = h.get_by_label(add).rect();
+        assert!(key.center().x > title.max.x, "{add} at {key:?}, the column's title at {title:?}");
+    }
+}
+
+/// A click on a timebase ruler's name makes it the main time scale.
+#[test]
+fn a_rulers_name_makes_it_the_main_one() {
+    use egui::accesskit::Role;
+    use egui_kittest::kittest::Queryable;
+    let mut h = harness(1.0, |_| {});
+    for (name, id) in [("Min:Secs", "min_secs"), ("Bars|Beats", "bars_beats")] {
+        h.get_by_role_and_label(Role::RadioButton, name).click();
+        h.run_steps(3);
+        assert_eq!(h.state().engine.session().edit.main_counter.id(), id);
+    }
+}
+
+/// The ruler selector's menu stays open for the next choice, and where it was opened: hiding a ruler above the main one
+/// moves the selector's row, but a second click at the same place is still for the same ruler.
+#[test]
+fn two_clicks_at_one_place_of_the_ruler_selector_are_for_one_ruler() {
+    use egui::accesskit::Role;
+    use egui_kittest::kittest::Queryable;
+    let mut h = harness(1.0, |app| {
+        app.run("view.ruler_all", json!({})).unwrap();
+        app.run("view.main_counter", json!({"format": "timecode"})).unwrap();
+    });
+    let shown = |h: &Harness<'_, SoundApp>| h.state().engine.session().edit.rulers.clone();
+    let before = shown(&h);
+    h.get_by_role_and_label(Role::ComboBox, "Rulers").click();
+    h.run_steps(4);
+    let at = h.get_by_role_and_label(Role::CheckBox, "Bars|Beats").rect().center();
+    for hidden in [true, false] {
+        h.hover_at(at);
+        h.run_steps(1);
+        for pressed in [true, false] {
+            h.event(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE });
+            h.run_steps(1);
+        }
+        h.run_steps(4);
+        assert_eq!(!shown(&h).iter().any(|r| r == "bars_beats"), hidden);
+    }
+    assert_eq!(shown(&h), before, "Bars|Beats was hidden and shown again");
 }

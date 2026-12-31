@@ -403,6 +403,91 @@ fn automation_follows_shuffle_moves_trims_and_drops() {
 }
 
 #[test]
+fn a_shuffle_move_keeps_the_levels_around_the_lift() {
+    for (ramp, across, closes) in [(true, false, true), (false, true, true), (false, true, false)] {
+        let (mut e, t, ids) = long("shuffle", &[(0, 1000, 0), (1000, 1000, 0), (2000, 1000, 0), (3000, 1000, 0)]);
+        let dest = if across { new_track(&mut e) } else { t };
+        e.session_mut().find_clip_mut(ids[3]).unwrap().time_locked = true;
+        e.session_mut().find_clip_mut(ids[2]).unwrap().time_locked = !closes;
+        let lane = e.session_mut().track_mut(t).unwrap().lane_mut(&AutoParam::Volume);
+        lane.set_point(1500, 0.1);
+        if ramp {
+            lane.set_point(2500, 1.0);
+        }
+        let before = lane.clone();
+        run(&mut e, "edit.move_clips", json!({"clips": [ids[1].0], "by": 1000, "track": dest.0}));
+        let next = if closes { 1000 } else { 2000 };
+        assert_eq!([start(&e, ids[0]), start(&e, ids[2]), start(&e, ids[3])], [0, next, 3000]);
+        let (track, moved) = e.session().find_clip(ids[1]).unwrap();
+        assert_eq!((track, moved.start), (dest, if across { 0 } else { 2000 }));
+        let landed = e.session().track(dest).unwrap().lane(&AutoParam::Volume).unwrap();
+        assert!(landed.points.iter().any(|p| p.at == moved.start + 500 && p.value == 0.1));
+        let after = e.session().track(t).unwrap().lane(&AutoParam::Volume).unwrap();
+        for (old, new) in [(0, 0), (2000, next), (3000, 3000)] {
+            for i in 0..1000 {
+                let expected = before.value_at(old + i, 0.0);
+                let actual = after.value_at(new + i, 0.0);
+                assert!((actual - expected).abs() < 1e-4, "ramp {ramp}, closes {closes}, sample {}: {expected} became {actual}", new + i);
+            }
+        }
+        assert!(e.undo());
+        assert_eq!(e.session().track(t).unwrap().lane(&AutoParam::Volume).unwrap(), &before);
+    }
+}
+
+#[test]
+fn shuffle_insert_keeps_the_neighbours_levels_after_copied_points_land() {
+    for paste in [false, true] {
+        let (mut e, to, _) = long("shuffle", &[(0, 1000, 0), (1000, 1000, 0)]);
+        let from = new_track(&mut e);
+        let s = e.session_mut();
+        let clip = s.new_clip_id();
+        s.track_mut(from).unwrap().playlist_mut().unwrap().clips.push(Clip::audio(clip, "copy", SourceId(8), 0, 0, 1000));
+        set_points(&mut e, to, &[500, 1500]);
+        run(&mut e, "automation.set_point", json!({"track": from.0, "param": "volume", "at": 500, "value": 0.0}));
+        if paste {
+            run(&mut e, "edit.copy", json!({"tracks": [from.0], "start": 0, "end": 1000}));
+            run(&mut e, "edit.paste", json!({"tracks": [to.0], "at": 1000}));
+        } else {
+            run(&mut e, "edit.move_clips", json!({"clips": [clip.0], "track": to.0, "by": 1000, "copy": true}));
+        }
+        assert_eq!(clips(&e, to), [(0, 1000), (1000, 1000), (2000, 1000)]);
+        let lane = e.session().track(to).unwrap().lane(&AutoParam::Volume).unwrap();
+        assert_eq!(lane.value_at(1500, 0.0), 0.0);
+        for at in (0..1000).chain(2000..3000) {
+            assert_eq!(lane.value_at(at, 0.0), -6.0, "paste {paste}, sample {at}");
+        }
+    }
+}
+
+#[test]
+fn shuffle_insert_on_an_unautomated_lane_leaves_the_neighbours_at_the_static_level() {
+    for how in ["paste", "copy", "move"] {
+        let (mut e, to, _) = long("shuffle", &[(0, 1000, 0), (1000, 1000, 0)]);
+        e.session_mut().track_mut(to).unwrap().mixer.volume_db = -3.0;
+        let from = new_track(&mut e);
+        let s = e.session_mut();
+        let clip = s.new_clip_id();
+        s.track_mut(from).unwrap().playlist_mut().unwrap().clips.push(Clip::audio(clip, "in", SourceId(8), 0, 0, 1000));
+        run(&mut e, "automation.set_point", json!({"track": from.0, "param": "volume", "at": 500, "value": -12.0}));
+        if how == "paste" {
+            run(&mut e, "edit.copy", json!({"tracks": [from.0], "start": 0, "end": 1000}));
+            run(&mut e, "edit.paste", json!({"tracks": [to.0], "at": 1000}));
+        } else {
+            run(&mut e, "edit.move_clips", json!({"clips": [clip.0], "track": to.0, "by": 1000, "copy": how == "copy"}));
+        }
+        assert_eq!(clips(&e, to), [(0, 1000), (1000, 1000), (2000, 1000)], "{how}");
+        let lane = e.session().track(to).unwrap().lane(&AutoParam::Volume).unwrap();
+        for at in 0..3000 {
+            let level = if (1000..2000).contains(&at) { -12.0 } else { -3.0 };
+            assert_eq!(lane.value_at(at, 0.0), level, "{how}, sample {at}");
+        }
+        assert!(e.undo());
+        assert!(points(&e, to).is_empty(), "{how}");
+    }
+}
+
+#[test]
 fn shuffle_start_trim_moves_the_automation_and_undo_puts_it_back() {
     let (mut e, t, ids) = long("shuffle", &[(0, 1000, 0), (1000, 1000, 1000), (2000, 1000, 0)]);
     set_points(&mut e, t, &[500, 1700, 2500]);
@@ -731,6 +816,9 @@ fn undo_leaves_the_edit_mode_and_shuffle_lock_alone() {
 #[test]
 fn undo_and_redo_leave_the_options_settings_alone() {
     let (mut e, t, _) = engine("slip");
+    // The AFL and PFL solo modes need an AFL/PFL path, an undo step of its own made before the cut.
+    run(&mut e, "setup.io", json!({"action": "create_output", "name": "Phones", "first_channel": 2}));
+    run(&mut e, "setup.afl_pfl_path", json!({"path": "Phones"}));
     let before = clips(&e, t);
     run(&mut e, "edit.cut", json!({"tracks": [t.0], "start": 0, "end": 500}));
     let cut = clips(&e, t);
@@ -738,7 +826,8 @@ fn undo_and_redo_leave_the_options_settings_alone() {
     // Each round gives every Options setting a new value, then undoes or redoes the cut.
     for (round, step, clips_now) in [(0, Engine::undo as fn(&mut Engine) -> bool, &before), (1, Engine::redo, &cut)] {
         let mut changed = std::collections::BTreeSet::new();
-        for spec in soundcraft_engine::command_specs().iter().filter(|s| s.id.starts_with("options.") && !s.undoable) {
+        let is_option = |id: &str| id.starts_with("options.") || id == "video.online";
+        for spec in soundcraft_engine::command_specs().iter().filter(|s| is_option(s.id) && !s.undoable) {
             let p = match (spec.id, round) {
                 ("options.scrolling", 0) => json!({"mode": "center"}),
                 ("options.scrolling", _) => json!({"mode": "page"}),
@@ -2209,4 +2298,30 @@ fn cut_in_shuffle_leaves_the_level_of_an_aux_after_the_range() {
     run(&mut e, "edit.cut", json!({"tracks": [t.0, aux.0], "start": 40_000, "end": 60_000}));
     let level = |at| e.session().track(aux).unwrap().automation[0].value_at(at, 0.0);
     assert_eq!((level(39_999), level(60_000), level(90_000)), (0.0, -20.0, -20.0));
+}
+
+/// The Sub counter can be put away and shown again in the format it had.
+#[test]
+fn the_sub_counter_is_shown_and_hidden() {
+    let mut e = Engine::default();
+    let mut run = |p| {
+        let r = e.execute("view.sub_counter", &p).unwrap();
+        (r["visible"] == true, r["format"].clone())
+    };
+    let (shown, timecode) = run(json!({"format": "timecode"}));
+    assert!(shown && !timecode.is_null(), "choosing a format shows it");
+    assert_eq!(run(json!({"visible": false})), (false, timecode.clone()));
+    assert_eq!(run(json!({"visible": true})), (true, timecode));
+}
+
+/// A session saved before the Sub counter could be put away keeps the one that was chosen there.
+#[test]
+fn an_older_session_still_shows_the_sub_counter_chosen_in_it() {
+    let mut e = Engine::default();
+    let shown = |e: &Engine| soundcraft_engine::cmd::shows_sub_counter(&e.session().edit);
+    assert!(!shown(&e), "nothing was chosen");
+    e.session_mut().edit.sub_counter = Some(soundcraft_time::TimeFormat::FeetFrames);
+    assert!(shown(&e));
+    e.execute("view.sub_counter", &json!({"visible": false})).unwrap();
+    assert!(!shown(&e));
 }

@@ -86,6 +86,7 @@ mod tests {
                 audition: Default::default(),
                 heard: Default::default(),
                 preview: Default::default(),
+                unplayable: Default::default(),
             });
             let (tx, sent) = channel();
             let (to_callback, rx) = channel();
@@ -114,6 +115,7 @@ mod tests {
                 #[cfg(all(windows, feature = "asio"))]
                 asio_watch: Mutex::new(None),
                 device_name: String::new(),
+                audio_system: None,
                 device_id: String::new(),
                 device_rate: 48_000,
                 device_channels: 2,

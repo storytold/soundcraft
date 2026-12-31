@@ -23,6 +23,16 @@ pub(crate) fn compress_gr(level_db: f32, threshold: f32, ratio: f32, knee: f32) 
     }
 }
 
+/// The ratio Limit holds the compressor at.
+const LIMIT_RATIO: f32 = 1000.0;
+
+/// The level, dB, at which a steady sound of `level_db` leaves the [`Compressor`], before its makeup and mix. `value`
+/// gives the plugin's parameters by id.
+pub fn compressed_level_db(level_db: f32, value: impl Fn(&str) -> f32) -> f32 {
+    let ratio = if value("limiter") >= 0.5 { LIMIT_RATIO } else { value("ratio") };
+    level_db - compress_gr(level_db, value("threshold"), ratio, value("knee"))
+}
+
 #[inline]
 fn ballistic(state: f32, target: f32, att: f32, rel: f32) -> f32 {
     let c = if target > state { att } else { rel };
@@ -119,7 +129,7 @@ impl Compressor {
     /// The gain reduction a sidechain level (linear) asks for.
     #[inline]
     fn target_for(&self, level: f32) -> f32 {
-        let ratio = if self.limiting() { 1000.0 } else { self.p.v(1) };
+        let ratio = if self.limiting() { LIMIT_RATIO } else { self.p.v(1) };
         compress_gr(gain_to_db(level), self.p.v(0), ratio, self.p.v(4))
     }
 
@@ -913,6 +923,26 @@ impl Plugin for Maximizer {
 mod tests {
     use super::*;
     use crate::plugins::rest_tests::rests_like_the_full_render;
+
+    /// The curve a window draws is what the compressor does to a sound that holds its level.
+    #[test]
+    fn the_drawn_curve_is_what_a_steady_level_comes_out_at() {
+        for limiter in [0.0, 1.0] {
+            for level in [-50.0f32, -21.0, -12.0, -3.0] {
+                let mut c = Compressor::new();
+                c.prepare(48_000.0, 512, 1);
+                assert!(c.set_param("limiter", limiter) && c.set_param("knee", 8.0) && c.set_param("attack", 1.0));
+                let mut out = 0.0;
+                for _ in 0..200 {
+                    let mut io = [vec![db_to_gain(level); 512]];
+                    c.process(&mut io, 512);
+                    out = gain_to_db(io[0][511]);
+                }
+                let drawn = compressed_level_db(level, |id| c.param(id).unwrap());
+                assert!((out - drawn).abs() < 0.2, "limiter {limiter}, {level} dB: {out} against {drawn}");
+            }
+        }
+    }
 
     #[test]
     fn a_compressor_resting_on_silence_does_not_change_the_sound() {

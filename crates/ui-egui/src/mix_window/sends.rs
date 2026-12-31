@@ -5,6 +5,7 @@ use super::{
     Align2, Rect, Route, Sense, SoundApp, Stroke, StrokeKind, Tokens, Track, TrackId, Ui, db_text, fader, json, pan_knob, pan_text, pos2, regular,
     text_toggle, vec2,
 };
+use crate::controls::EditorUi as _;
 use crate::widgets::show_focus;
 use craft_ui::contract::{Politeness, announce};
 
@@ -98,7 +99,7 @@ pub(crate) fn send_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, slot: us
             let level = soundcraft_model::fader_db_to_pos(shown_db);
             // A send that cannot be used keeps its mute colour, dimmed.
             let faces = t.slot_face.map(|f| dimmed(f, t.slot_empty, enabled));
-            let color = dimmed(if muted { t.mute } else { t.text }, t.text_dim, enabled);
+            let color = dimmed(if muted { t.muted_send } else { t.text }, t.text_dim, enabled);
             used_slot(ui.painter(), r, faces, mark, &name, color, Some(level));
             let shown = app.ui.send_window == Some((id, slot));
             let level_sense = if enabled { Sense::click_and_drag() } else { Sense::hover() };
@@ -242,12 +243,12 @@ fn send_window_contents(app: &mut SoundApp, ctx: &egui::Context) {
         .show(ctx, |ui| {
             ui.set_width(150.0);
             ui.vertical_centered(|ui| {
-                ui.label(egui::RichText::new(output_name(app, &send.target)).color(t.counter_text));
+                ui.caption(egui::RichText::new(output_name(app, &send.target)).color(t.counter_text));
                 if let Route::Bus(bus) = send.target
                     && let Some(name) = app.engine.session().bus(bus).map(|b| b.name.clone())
                     && let Some(popup_id) = popup_id
                 {
-                    let button = ui.button(crate::localization::text("Rename bus…"));
+                    let button = ui.action(crate::localization::text("Rename bus…"));
                     let edit_id = popup_id.with("text");
                     let initial_id = popup_id.with("initial");
                     let popup = egui::Popup::new(popup_id, ui.ctx().clone(), egui::PopupAnchor::Position(button.rect.left_bottom()), ui.layer_id())
@@ -278,8 +279,8 @@ fn send_window_contents(app: &mut SoundApp, ctx: &egui::Context) {
                             state.store(ui.ctx(), edit_id);
                         }
                         let enter = (field.has_focus() || field.lost_focus()) && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                        let cancel = ui.button(crate::localization::text("Cancel")).clicked();
-                        let commit = ui.button(crate::localization::text("Rename")).clicked() || enter;
+                        let cancel = ui.action(crate::localization::text("Cancel")).clicked();
+                        let commit = ui.action(crate::localization::text("Rename")).clicked() || enter;
                         if cancel {
                             ui.close();
                         } else if commit {
@@ -340,7 +341,7 @@ fn send_window_contents(app: &mut SoundApp, ctx: &egui::Context) {
                             &format!("send-pan:{}:{slot}", id.0),
                         );
                     }
-                    ui.label(egui::RichText::new(pan_text(send.pan)).color(t.counter_text).small());
+                    ui.caption(egui::RichText::new(pan_text(send.pan)).color(t.counter_text).small());
                 }
                 let (fr, fresp) = ui.allocate_exact_size(vec2(56.0, 220.0), Sense::hover());
                 fresp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Slider, true, crate::localization::text("Send level")));
@@ -514,7 +515,7 @@ fn destination_channels(app: &SoundApp, target: &Route) -> usize {
 /// Secondary controls live behind the amount readout, separate from the bus selector like Logic.
 fn send_options_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId, slot: usize, send: &soundcraft_model::SendSlot, shown_db: f32) {
     ui.set_min_width(230.0);
-    ui.strong(crate::localized_format!("Send {} · {}", (b'A' + slot as u8) as char, output_name(app, &send.target)));
+    ui.caption(egui::RichText::new(crate::localized_format!("Send {} · {}", (b'A' + slot as u8) as char, output_name(app, &send.target))).strong());
     let before = shown_db.max(-60.0);
     let mut db = f64::from(before);
     let resp = crate::widgets::FineSlider::new(&mut db, -60.0..=12.0).text(crate::localization::text("Level")).suffix(" dB").show(ui);
@@ -533,15 +534,15 @@ fn send_options_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId, slot: usize, 
     send_level_scale(ui, shown_db);
     ui.horizontal(|ui| {
         for (label, delta) in [("−3", -3.0), ("−1", -1.0), ("+1", 1.0), ("+3", 3.0)] {
-            if ui.small_button(label).clicked() {
+            if ui.compact_action(label).clicked() {
                 let db = (shown_db.max(-60.0) + delta).clamp(-60.0, 12.0);
                 set_send_level(app, id, slot, db);
             }
         }
-        if ui.small_button(crate::localization::text("0 dB")).clicked() {
+        if ui.compact_action(crate::localization::text("0 dB")).clicked() {
             set_send_level(app, id, slot, 0.0);
         }
-        if ui.small_button(crate::localization::text("−∞")).clicked() {
+        if ui.compact_action(crate::localization::text("−∞")).clicked() {
             set_send_level(app, id, slot, -144.0);
         }
     });
@@ -574,12 +575,12 @@ fn send_options_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId, slot: usize, 
     });
     if let Route::Bus(bus) = send.target
         && let Some(bus_name) = app.engine.session().bus(bus).map(|b| b.name.clone())
-        && ui.button(crate::localization::text("Rename bus…")).clicked()
+        && ui.action(crate::localization::text("Rename bus…")).clicked()
     {
         app.dialogs.open_rename_bus(bus, &bus_name, egui::Id::unique(("send-rename-bus", id.0, slot)));
         ui.close();
     }
-    ui.separator();
+    ui.rule();
     super::send_drag::move_or_copy_menus(app, ui, id, slot);
 }
 
@@ -740,8 +741,8 @@ fn send_level_scale(ui: &mut Ui, db: f32) {
     ui.painter().line_segment([pos2(x, r.min.y), pos2(x, line_y + 3.0)], Stroke::new(2.0, t.counter_text));
 }
 
-/// The most height of the send menu's contents.
-const SEND_MENU_HEIGHT: f32 = 260.0;
+/// The most height of the send menu's contents, with room for the footer's "new track..." row, so the list keeps its own.
+const SEND_MENU_HEIGHT: f32 = 290.0;
 
 /// A menu under `field` that opens and closes on its clicks and closes on a click outside it: `header` stays at the
 /// top, `total_rows` rows of `row_height` scroll under it (only the rows in view are laid out) and `footer` stays under
@@ -805,6 +806,8 @@ enum SendFooter {
     NewBus(&'static str),
     /// The send goes to this track's input bus (`track.route_to_track`).
     Track(TrackId),
+    /// Opens the New Track dialog for a track the send feeds through a new bus.
+    NewTrack,
     RemoveSend,
 }
 
@@ -820,25 +823,29 @@ enum SendRow {
 
 /// The send's destination menu: a title and the search on top, then the output paths in I/O
 /// Setup (as the track output selector lists them) and the buses in a list that scrolls,
-/// "new mono bus" / "new stereo bus" (and "Remove send" for an existing send) fixed under it.
+/// "new mono bus" / "new stereo bus", "new track..." (and "Remove send" for an existing send) fixed under it.
 /// `current` is the send's destination and its name, if the slot has a send.
 fn send_route_menu(app: &mut SoundApp, ui: &Ui, field: &egui::Response, id: TrackId, slot: usize, current: Option<(Route, String)>) {
     let which = (b'A' + slot as u8) as char;
     let has_send = current.is_some();
+    // The mixer never plays a Master Fader's or a VCA track's sends, so a track made for one would never hear it: the
+    // command refuses them, and the menu leaves "new track..." out.
+    let can_make_track =
+        app.engine.session().track(id).is_some_and(|t| !matches!(t.kind, soundcraft_model::TrackKind::Master | soundcraft_model::TrackKind::Vca));
     let header = |ui: &mut Ui| {
         ui.set_min_width(250.0);
         match &current {
             Some((_, name)) => {
                 ui.horizontal(|ui| {
-                    ui.strong(crate::localized_format!("Send {which}", which = which));
+                    ui.caption(egui::RichText::new(crate::localized_format!("Send {which}", which = which)).strong());
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(egui::RichText::new(name).color(Tokens::current().counter_text));
+                        ui.caption(egui::RichText::new(name).color(Tokens::current().counter_text));
                     });
                 });
-                ui.label(egui::RichText::new(crate::localization::text("DESTINATION")).size(8.0).color(Tokens::current().text_dim));
+                ui.caption(egui::RichText::new(crate::localization::text("DESTINATION")).size(8.0).color(Tokens::current().text_dim));
             }
             None => {
-                ui.strong(crate::localized_format!("Send {which} · Choose destination", which = which));
+                ui.caption(egui::RichText::new(crate::localized_format!("Send {which} · Choose destination", which = which)).strong());
             }
         }
         let search = MenuSearch::show(ui, egui::Id::unique(("send-bus-search", id.0, slot)), crate::localization::text("Search outputs and buses…"));
@@ -898,7 +905,7 @@ fn send_route_menu(app: &mut SoundApp, ui: &Ui, field: &egui::Response, id: Trac
         },
         |ui| {
             for (label, format) in [(crate::localization::text("new mono bus"), "mono"), (crate::localization::text("new stereo bus"), "stereo")] {
-                if ui.button(label).clicked() {
+                if ui.action(label).clicked() {
                     ui.close();
                     return Some(SendFooter::NewBus(format));
                 }
@@ -907,7 +914,11 @@ fn send_route_menu(app: &mut SoundApp, ui: &Ui, field: &egui::Response, id: Trac
                 ui.close();
                 return Some(SendFooter::Track(destination));
             }
-            if has_send && ui.button(crate::localization::text("Remove send")).clicked() {
+            if can_make_track && ui.action(crate::localization::text("new track...")).clicked() {
+                ui.close();
+                return Some(SendFooter::NewTrack);
+            }
+            if has_send && ui.action(crate::localization::text("Remove send")).clicked() {
                 ui.close();
                 return Some(SendFooter::RemoveSend);
             }
@@ -951,6 +962,9 @@ fn send_route_menu(app: &mut SoundApp, ui: &Ui, field: &egui::Response, id: Trac
             if app.run("track.route_to_track", p).is_ok() {
                 show_new_send(app);
             }
+        }
+        Some(SendFooter::NewTrack) => {
+            app.dialogs.set(crate::dialogs::Dialog::SendToNewTrack(crate::dialogs::send_new_track::SendToNewTrack::new(id, slot, !has_send)));
         }
         Some(SendFooter::RemoveSend) => {
             let _ = app.run("mix.send_remove", json!({"track": id.0, "slot": slot}));
@@ -1463,7 +1477,7 @@ mod tests {
             app.run("mix.send", json!({"track": kick.0, "slot": 0, "bus": "Other"})).unwrap();
         }
         let mut ready = false;
-        let h = Harness::builder().with_size(vec2(600.0, 800.0)).build_ui_state(
+        let h = Harness::builder().with_context_setup(crate::framework::install_headless).with_size(vec2(600.0, 800.0)).build_ui_state(
             move |ui, (app, kick): &mut (SoundApp, TrackId)| {
                 if !ready {
                     crate::fonts::install(ui.ctx(), true);
@@ -1652,6 +1666,58 @@ mod tests {
         assert_eq!(app.ui.send_window, Some((kick, 0)), "the new send's window is open");
     }
 
+    /// "new track..." opens the New Track dialog for this send, and only the dialog's Create makes
+    /// anything. Whether the slot had a send decides if Create opens the Send window.
+    #[test]
+    fn new_track_opens_the_new_track_dialog_for_the_send() {
+        let _palette = crate::theme::lock_test_palette();
+        for existing_send in [false, true] {
+            let (mut h, kick) = kick_send_harness(existing_send);
+            h.run();
+            let tracks = h.state().0.engine.session().tracks.len();
+            h.get_by_label("a, Send A for Kick").click();
+            h.run();
+            h.get_by_label("new track...").click();
+            h.run();
+            let (app, _) = h.state();
+            let Some(crate::dialogs::Dialog::SendToNewTrack(d)) = &app.dialogs.open else { panic!("no New Track dialog") };
+            assert_eq!((d.track, d.slot, d.new_send), (kick, 0, !existing_send));
+            assert_eq!(app.engine.session().tracks.len(), tracks, "nothing is made before Create");
+        }
+    }
+
+    /// The command refuses a Master Fader or a VCA track as the source, so the menu doesn't offer "new track..." there,
+    /// while it still offers it on an ordinary track.
+    #[test]
+    fn new_track_is_not_offered_where_the_command_refuses_the_source() {
+        let _palette = crate::theme::lock_test_palette();
+        for (kind, name, offered) in [("audio", "Plain", true), ("master", "Main Out", false), ("vca", "Fader", false)] {
+            let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+            app.run("track.new", json!({"name": name, "kind": kind})).unwrap();
+            let id = app.engine.session().track_by_name(name).unwrap().id;
+            let mut ready = false;
+            let mut h = Harness::builder().with_size(vec2(600.0, 800.0)).build_ui_state(
+                move |ui, (app, id): &mut (SoundApp, TrackId)| {
+                    if !ready {
+                        crate::fonts::install(ui.ctx(), true);
+                        crate::theme::apply(ui.ctx(), false);
+                        ready = true;
+                        return;
+                    }
+                    let track = app.engine.session().track(*id).cloned().unwrap();
+                    let r = Rect::from_min_size(ui.max_rect().min + vec2(20.0, 20.0), vec2(120.0, 24.0));
+                    send_slot(app, ui, &track, 0, r);
+                },
+                (app, id),
+            );
+            h.run();
+            h.get_by_label(&format!("a, Send A for {name}")).click();
+            h.run();
+            assert!(h.query_by_label("new mono bus").is_some(), "the menu is open for {kind}");
+            assert_eq!(h.query_by_label("new track...").is_some(), offered, "{kind}");
+        }
+    }
+
     /// #1388: the send menu asks for mono or stereo, and the new bus has the format picked.
     #[test]
     fn a_new_bus_from_the_send_menu_is_mono_or_stereo_as_picked() {
@@ -1791,5 +1857,40 @@ mod tests {
         let _palette = crate::theme::lock_test_palette();
         assert_eq!(level_after_picking(true, SendsDefault::Unity, "Aux"), Some(-9.0));
         assert_eq!(level_after_picking(true, SendsDefault::NegativeInfinity, "Aux"), Some(-9.0));
+    }
+
+    /// A muted pre-fader send's letter stands on a black field, also where a light panel makes the slot light.
+    #[test]
+    fn a_muted_pre_fader_letter_reads_beside_a_light_panel() {
+        use egui::{Color32, Shape};
+        let _palette = crate::theme::lock_test_palette();
+        let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+        app.ui.theme = crate::theme::ThemeMode::Dark;
+        app.ui.window = crate::MainWindow::Mix;
+        for (token, color) in [("surface.panel", "#f3e3c3"), ("text.normal", "#33220f"), ("text.muted", "#33220f")] {
+            app.run("ui.theme.color", json!({"token": token, "color": color, "mode": "dark"})).unwrap();
+        }
+        let kick = app.engine.session().track_by_name("Kick").unwrap().id.0;
+        app.run("mix.new_bus", json!({"name": "Verb"})).unwrap();
+        app.run("mix.send", json!({"track": kick, "slot": 0, "bus": "Verb"})).unwrap();
+        app.run("mix.send_level", json!({"track": kick, "slot": 0, "pre_fader": true, "mute": true})).unwrap();
+        let mut h = Harness::builder().with_context_setup(crate::framework::install_headless).with_size(vec2(1400.0, 1000.0)).build_ui_state(
+            |ui, app: &mut SoundApp| {
+                app.logic(ui.ctx());
+                app.ui(ui);
+            },
+            app,
+        );
+        h.run_steps(4);
+        let slot = h.get_by_label("a, Send A for Kick").rect();
+        let ink = h.output().shapes.iter().find_map(|s| match &s.shape {
+            Shape::Text(t) if t.galley.text() == "a" && slot.contains(t.visual_bounding_rect().center()) => {
+                Some(t.override_text_color.unwrap_or(t.galley.job.sections[0].format.color))
+            }
+            _ => None,
+        });
+        crate::theme::set_custom_look(&crate::look::CustomLook::default());
+        let ratio = crate::theme::contrast_ratio(ink.expect("the letter"), Color32::BLACK);
+        assert!(ratio >= 4.5, "the letter is {ratio:.2} to 1 on its black field");
     }
 }
