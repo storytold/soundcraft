@@ -73,7 +73,7 @@ Legend: ✅ works · 🟡 partial · ❌ missing.
 
 | Date | Change | Summary |
 |---|---|---|
-| 2026-12-31 | minor | A take from an input that is not known to be the output's device is written at the output's pace, so a long one stays in time (simulated; steady within about 2 ms over one ten-minute take on Windows, Realtek output and Scarlett 2i2 input) |
+| 2026-12-31 | minor | In the window, a take from an input that is not known to be the output's device is written at the output's pace, so a long one does not slide away (simulated; steady within about 2 ms over one ten-minute take on Windows, Realtek output and Scarlett 2i2 input). An output latency that changes during the take without a report, as on WASAPI, still moves it |
 | 2026-12-31 | minor | MIDI input on macOS goes through `coremidi` instead of `midir`: a SysEx message whose end never comes no longer silences the port, and one that arrives in parts is placed where it began |
 | 2026-12-30 | minor | Low Latency Monitoring on Windows ASIO: an input on the open ASIO device (the shared capture) counts as the interface that plays; on ASIO4ALL v2 with a TASCAM Model 12 the software echo goes with the option on and comes back with it off |
 | 2026-12-25 | minor | Low Latency Monitoring mutes the software copy of a monitored input when one interface both records and plays |

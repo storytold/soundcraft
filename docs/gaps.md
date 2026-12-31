@@ -172,7 +172,9 @@ When you close a gap, delete its entry (or shrink it) in the same PR, and bump t
 - **Done (2026-12-31):** when the input is not known to be the output's device, a take is written at the
   output's pace (`crates/playback/src/drift.rs`), so a long one does not slide away from the song as
   the two devices' clocks run apart. Steady within about 2 ms over one ten-minute take on Windows,
-  otherwise only simulated. Takes recorded by `soundcraft-cli` are not followed yet.
+  otherwise only simulated. Not followed yet: takes recorded without the window (`soundcraft-cli` and
+  its headless MCP). An output latency that changes during a take without a report, as on WASAPI, looks
+  like a gap and moves the take by as much.
 - **Missing:** full hardware input mapping in I/O Setup, outputs past the main mix's width on ASIO,
   ALSA devices behind a sound server and the web, one duplex stream on one clock (input and output are still separate cpal streams),
   ASIO in official builds (owner decision: Steinberg's SDK is proprietary or GPLv3), JACK, and

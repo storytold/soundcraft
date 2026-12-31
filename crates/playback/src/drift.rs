@@ -194,6 +194,11 @@ impl Drift {
                 self.start = self.start.map(|s| s + kept);
                 self.earliest.0 += kept;
                 (self.ahead, self.at, self.off, self.latency.1) = (point, now, 0, self.latency.0);
+                // Late callbacks bent the line further than any clock runs off: kept, it would make
+                // every later point odd, and the take would never be followed.
+                if self.per_second.abs() > MOST * self.rates.0 {
+                    self.per_second = 0.0;
+                }
             }
             return;
         }
@@ -536,6 +541,20 @@ mod tests {
             let ahead = after_two_seconds(lost, false, true);
             assert!((ahead - lost as f64).abs() < 24.0, "{ahead} frames to leave out, not {lost}");
         }
+    }
+
+    /// Callbacks that come late in the first seconds, each a little less, look like clocks further apart
+    /// than any are. A take after that is still followed, at the pace the clocks really have.
+    #[test]
+    fn late_callbacks_at_the_start_do_not_leave_the_take_alone_for_good() {
+        let (t0, ppm) = (Instant::now(), 100.0);
+        let mut drift = Drift::new(48_000, 48_000, t0);
+        for second in 0..120 {
+            let late = [0.0042, 0.0028, 0.0].get(second).copied().unwrap_or_default();
+            drift.point((second as f64 * ppm * 1e-6 - late) * 48_000.0, t0 + Duration::from_secs(second as u64));
+        }
+        let (_, per_frame) = drift.now(drift.at).expect("the take is followed");
+        assert!((per_frame * 1e6 - ppm).abs() < 10.0, "{} ppm", per_frame * 1e6);
     }
 
     /// The song is heard without a gap when the output only asks for it earlier than before.
