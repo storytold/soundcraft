@@ -126,7 +126,7 @@ impl Panel<'_> {
     }
 
     /// Sets `p`, a switch or a choice, as an undo step of its own; while an automation pass writes, as a part of the pass's.
-    fn set(&mut self, ui: &mut Ui, p: &ParamInfo, x: f32) {
+    pub(super) fn set(&mut self, ui: &mut Ui, p: &ParamInfo, x: f32) {
         self.end_step(p);
         edit_param(self.app, ui, self.at, p, text(p.name), [self.value(p.id), x], None);
         self.end_step(p);

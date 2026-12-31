@@ -19,6 +19,9 @@ mod open_files;
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod run;
 mod script_status;
+#[cfg(all(unix, feature = "devices"))]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod stop_signals;
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod typical_project;
 mod typical_session;

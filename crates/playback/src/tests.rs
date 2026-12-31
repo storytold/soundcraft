@@ -9873,6 +9873,138 @@ fn a_new_input_is_made_and_let_go_off_the_audio_thread() {
     assert_eq!(next.mix.input[0].as_ptr(), made);
 }
 
+/// `run` on a thread of its own that counts as the audio thread. It gets a function that fills one device block
+/// and fails when the callback took memory from the system or gave it back.
+fn on_the_audio_thread(run: impl FnOnce(&dyn Fn(&mut AudioState, &mut [f32], &str)) + Send) {
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            soundcraft_mix::mark_audio_thread();
+            run(&|st, out, what| {
+                let memory = allocation_counter::measure(|| st.fill(out, 2));
+                assert_eq!((memory.count_total, memory.count_current), (0, 0), "{what}: (taken, taken less returned)");
+            });
+        });
+    });
+}
+
+/// Real callbacks while a loop is recorded and the session changes: a fader, tracks, plugins, routes and delay
+/// compensation. The first ones, right after the stream opened, may still take memory.
+#[test]
+fn the_callback_takes_no_memory_while_it_plays_records_and_is_edited() {
+    use soundcraft_model::{ChannelFormat, Insert, Route, TrackKind};
+    on_the_audio_thread(|fill| {
+        let (mut st, tx, feed, mut s, keys) = keyboard_session();
+        let mut side = Side::new(48_000.0, channel().1);
+        // On solo, so the engine works out in every block which tracks it holds.
+        let folder = s.add_track(TrackKind::Folder, ChannelFormat::Stereo, None);
+        s.track_mut(folder).unwrap().mixer.solo = true;
+        let voice = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+        s.track_mut(voice).unwrap().folder = Some(folder);
+        let mixer = &mut s.track_mut(voice).unwrap().mixer;
+        mixer.input = Route::Hardware("In 1".into());
+        mixer.input_monitor = true;
+        let ring = record::InputRing::new(1, 48_000);
+        tx.send(Cmd::Input(Arc::clone(&ring), false)).unwrap();
+        let shared = Arc::clone(&st.shared);
+        let mut out = vec![0.0; 4096];
+        publish(&mut side, &tx, s.clone());
+        st.fill(&mut out, 2);
+        let mut heard = false;
+        // Past the number of tracks the engine first has room for.
+        for n in 0..80 {
+            tx.send(Cmd::Recording(true, 0)).unwrap();
+            tx.send(Cmd::Play { id: 0, from: 0, end: None, looped: Some(Range::new(0, 3000)) }).unwrap();
+            for len in [1024, 4096, 128, 666] {
+                ring.push(&[0.5; 2048]);
+                for key in 0..40 {
+                    feed.receive(0, &[0x90, 40 + key, 100]);
+                    feed.receive(0, &[0x80, 40 + key, 0]);
+                }
+                fill(&mut st, &mut out[..len], "playing");
+                heard |= out[..len].iter().any(|x| *x != 0.0);
+                let held = shared.meters.lock().unwrap();
+                fill(&mut st, &mut out[..len], "the UI reads the meters");
+                drop(held);
+                shared.speed.store(500, Ordering::Relaxed);
+                fill(&mut st, &mut out[..len], "half speed");
+                shared.speed.store(1000, Ordering::Relaxed);
+            }
+            let mut edit = |s: &soundcraft_model::Session, what: &str| {
+                publish(&mut side, &tx, s.clone());
+                fill(&mut st, &mut out[..512], what);
+                fill(&mut st, &mut out[..512], what);
+            };
+            s.track_mut(voice).unwrap().mixer.volume_db = -(n as f32);
+            edit(&s, "a fader");
+            let kind = if n % 2 == 0 { TrackKind::Audio } else { TrackKind::Aux };
+            let new = s.add_track(kind, ChannelFormat::Stereo, None);
+            s.track_mut(new).unwrap().folder = Some(folder);
+            edit(&s, "a new track");
+            s.track_mut(new).unwrap().mixer.inserts[0] = Some(Insert::new(["compressor", "maximizer", "plate_reverb"][n % 3]));
+            edit(&s, "a new plugin");
+            s.track_mut(new).unwrap().mixer.output = Route::None;
+            edit(&s, "another route");
+            s.edit.delay_compensation = n % 2 == 0;
+            edit(&s, "delay compensation");
+            s.track_mut(new).unwrap().mixer.inserts[0] = None;
+            edit(&s, "a plugin removed");
+            tx.send(Cmd::Locate(500)).unwrap();
+            fill(&mut st, &mut out, "a jump");
+            tx.send(Cmd::Stop).unwrap();
+            tx.send(Cmd::Recording(false, 0)).unwrap();
+            fill(&mut st, &mut out, "stopping");
+        }
+        s.tracks.retain(|t| t.id == keys);
+        publish(&mut side, &tx, s);
+        fill(&mut st, &mut out, "tracks removed");
+        assert!(heard, "something played");
+    });
+}
+
+/// Every built-in plugin, on a mono and on a stereo track: playing, looping, jumping and stopping.
+#[test]
+fn no_built_in_plugin_takes_memory_in_the_callback() {
+    use soundcraft_dsp::Category;
+    use soundcraft_model::{ChannelFormat, Clip, Insert, SourceAudio, SourceId, TrackKind};
+    on_the_audio_thread(|fill| {
+        for info in soundcraft_dsp::plugins() {
+            for format in [ChannelFormat::Mono, ChannelFormat::Stereo] {
+                let (mut st, tx, feed, mut s, keys) = keyboard_session();
+                let mut side = Side::new(48_000.0, channel().1);
+                let t = s.add_track(TrackKind::Audio, format, None);
+                let tone: Vec<f32> = (0..24_000).map(|i| 0.5 * (0.06 * i as f32).sin()).collect();
+                let audio = craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![tone; format.channels()] };
+                s.pool.insert(SourceId(6), Arc::new(SourceAudio::new(audio)));
+                let id = s.new_clip_id();
+                let track = s.track_mut(t).unwrap();
+                track.playlist_mut().unwrap().clips.push(Clip::audio(id, "tone", SourceId(6), 0, 0, 24_000));
+                if info.category == Category::Instrument {
+                    s.track_mut(keys).unwrap().instrument = Some(Insert::new(info.id));
+                } else {
+                    track.mixer.inserts[0] = Some(Insert::new(info.id));
+                }
+                publish(&mut side, &tx, s);
+                let mut out = [0.0; 1024];
+                st.fill(&mut out, 2);
+                tx.send(Cmd::Play { id: 0, from: 0, end: None, looped: Some(Range::new(0, 20_000)) }).unwrap();
+                for block in 0..80 {
+                    match block {
+                        60 => tx.send(Cmd::Locate(5_000)).unwrap(),
+                        70 => tx.send(Cmd::Stop).unwrap(),
+                        _ => {}
+                    }
+                    if block % 10 == 5 {
+                        feed.receive(0, &[0x90, 60, 100]);
+                    } else if block % 10 == 9 {
+                        feed.receive(0, &[0x80, 60, 0]);
+                    }
+                    fill(&mut st, &mut out, &format!("{} on {format:?}, block {block}", info.id));
+                }
+            }
+        }
+    });
+}
+
 #[test]
 fn a_backlog_of_ordered_edits_bounds_send_indexes_and_resumes_after_drain() {
     use soundcraft_model::{AutoParam, AutomationLane, ChannelFormat, TrackKind};
