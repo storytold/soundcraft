@@ -301,17 +301,18 @@ fn audio_that_turns_out_damaged_is_named_and_the_rest_comes_in() {
     let noise: Vec<f32> = (0..96_000u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 16) as f32 / 65_536.0 - 0.5).collect();
     let options = EncodeOptions::new(EncodeFormat::Flac).with_bit_depth(BitDepth::Int16);
     let mut flac = craft_audio::encode(&AudioBuffer { sample_rate: 48_000, channels: vec![noise] }, &options).unwrap();
+    let (half, whole) = (flac.len() / 2, flac.len());
+    let mut worn = flac.clone();
+    worn[half..whole - whole / 4].fill(0);
     flac.truncate(200);
     assert!(craft_audio::probe(&flac, Some("flac")).is_ok_and(|i| i.frames == 96_000), "its header is still good");
-    let lanes = lane("v", &(clip(0.0, 2.0, "bad.flac", "") + &clip(4.0, 2.0, "a.wav", "")));
-    let f = Fixture::new(
-        &xml(r#"<Track contentType="audio" id="v" name="Vox"/>"#, &lanes, ""),
-        &[("bad.flac", &flac), ("a.wav", &wav(48_000, 1, 10.0, 0.5))],
-    );
+    let lanes = lane("v", &(clip(0.0, 2.0, "bad.flac", "") + &clip(4.0, 2.0, "worn.flac", "")));
+    let f = Fixture::new(&xml(r#"<Track contentType="audio" id="v" name="Vox"/>"#, &lanes, ""), &[("bad.flac", &flac), ("worn.flac", &worn)]);
     let mut e = empty();
     let report = f.import(&mut e);
     assert_eq!(e.session().tracks[0].clips().len(), 1);
     assert!(warnings(&report)[0].starts_with("Audio files that can't be read, with their clips: bad.flac"), "{report}");
+    assert_eq!(warnings(&report)[1], "Damaged audio files, silent where the audio is lost: worn.flac");
 }
 
 #[test]

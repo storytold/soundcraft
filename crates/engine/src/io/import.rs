@@ -526,6 +526,8 @@ pub struct DecodedImport {
     pub(crate) rate: u32,
     /// The file's format, its time stamp at `rate`, and the format of a new track made for it.
     metadata: (FileFormat, u64, ChannelFormat),
+    /// The places where the file's audio was lost ([`craft_audio::AudioInfo::damaged`]).
+    damaged: u64,
     pub(crate) audio: Arc<SourceAudio>,
     /// The file the session plays from instead of holding its audio: the imported file itself
     /// ([`decode_link`]), or its copy in a Media Folder ([`decode_into`]).
@@ -733,6 +735,7 @@ pub fn decode_import_into(path: &str, rate: u32, quality: SrcQuality, large: Opt
             key: key.clone(),
             rate,
             metadata: metadata(&info, rate),
+            damaged: info.damaged,
             audio,
             link: None,
             #[cfg(any(unix, windows))]
@@ -778,6 +781,7 @@ pub fn decode_import_into(path: &str, rate: u32, quality: SrcQuality, large: Opt
                 key,
                 rate,
                 metadata: metadata(&info, rate),
+                damaged: info.damaged,
                 audio,
                 link: None,
                 #[cfg(any(unix, windows))]
@@ -829,6 +833,7 @@ fn decode_in_place(path: &str, rate: u32, quality: SrcQuality, warning: Option<S
         key: file_key(file),
         rate,
         metadata: loaded.metadata,
+        damaged: loaded.damaged,
         audio: loaded.audio,
         link: None,
         copy: None,
@@ -886,6 +891,8 @@ pub fn decode_into(path: &str, rate: u32, quality: SrcQuality, folders: &super::
         key: file_key(file),
         rate,
         metadata: (FileFormat::Wav, time_reference, track_format),
+        // The copy holds the silence where the file's audio was lost.
+        damaged: info.damaged,
         audio,
         link: Some(link),
         copy: Some((folder.to_owned(), Arc::new(std::sync::Mutex::new(Some(copy))))),
@@ -910,6 +917,7 @@ pub fn decode_link(path: &str, rate: u32, quality: SrcQuality, folders: &super::
         key: file_key(&full),
         rate,
         metadata: loaded.metadata,
+        damaged: loaded.damaged,
         audio: loaded.audio,
         link: Some(Link { path: stored, identity, digest: loaded.digest }),
         #[cfg(any(unix, windows))]
@@ -1004,6 +1012,7 @@ fn read_movie(path: &str, rate: u32, quality: SrcQuality, large: Option<&LargeIm
         key: file_key(Path::new(path)),
         rate,
         metadata: metadata(&info, rate),
+        damaged: info.damaged,
         audio,
         link: None,
         #[cfg(any(unix, windows))]
@@ -1026,6 +1035,7 @@ fn read_movie(path: &str, rate: u32, quality: SrcQuality, _: Option<&LargeImport
         key: file_key(Path::new(path)),
         rate,
         metadata: metadata(&info, rate),
+        damaged: info.damaged,
         audio,
         link: None,
         converted: None,
@@ -1327,7 +1337,9 @@ fn decode_blocks(
         }
         Ok(())
     })();
-    info.damaged += damaged;
+    // What the decoder concealed is only known once it has read the audio, so the info taken
+    // before the loop doesn't have it yet; the blocks of another width replaced here add to it.
+    info.damaged = dec.info().damaged + damaged;
     let Some(s) = sink else {
         run?;
         if held.is_empty() {
@@ -1371,7 +1383,21 @@ fn decode_blocks(
 pub fn import_audio_bytes(e: &mut Engine, name: &str, bytes: &[u8], path: Option<&str>, target: Option<TrackId>, at: Samples) -> Result<Value> {
     let (info, audio) = decode_import_bytes(name, bytes, e.session().sample_rate.hz(), e.src_quality())?;
     let metadata = metadata(&info, e.session().sample_rate.hz());
-    place_import(e, name, metadata, audio, path, target, at)
+    let placed = place_import(e, name, metadata, audio, path, target, at)?;
+    Ok(note_damage(e, placed, name, info.damaged))
+}
+
+/// The result of an import, with a `warning` when the file's audio has damage: what was lost is
+/// silence, or missing from the end, and must not pass for the file's audio (#550). It comes after
+/// what else the import could not do, and is a message too, as that is.
+fn note_damage(e: &mut Engine, mut placed: Value, name: &str, damaged: u64) -> Value {
+    if damaged > 0 {
+        let why = format!("{name}: damaged in {damaged} place(s), the lost audio is silent or missing");
+        let both = placed["warning"].as_str().map_or_else(|| why.clone(), |first| format!("{first}\n{why}"));
+        placed["warning"] = json!(both);
+        e.message(why);
+    }
+    placed
 }
 
 /// A file converted for an import, removed unless [`Placed::keep`] is called: the command that
@@ -1399,12 +1425,13 @@ pub(crate) fn place_decoded(
     target: Option<TrackId>,
     at: Samples,
 ) -> Result<(Value, Placed)> {
+    let damaged = d.damaged;
     if let Some(link) = d.link {
         let placed = place_import(e, name, d.metadata, d.audio, Some(&link.path), target, at)?;
         if let Some(src) = e.session_mut().sources.last_mut() {
             link.attach(src);
         }
-        return Ok((placed, Placed(None)));
+        return Ok((note_damage(e, placed, name, damaged), Placed(None)));
     }
     if let (Some(original), Some(path)) = (d.in_place, path) {
         // (absolute, as below)
@@ -1421,9 +1448,12 @@ pub(crate) fn place_decoded(
             r["warning"] = json!(both);
             e.message(why);
         }
-        return Ok((r, Placed(None)));
+        return Ok((note_damage(e, r, name, damaged), Placed(None)));
     }
-    let Some(file) = d.converted else { return Ok((place_import(e, name, d.metadata, d.audio, path, target, at)?, Placed(None))) };
+    let Some(file) = d.converted else {
+        let placed = place_import(e, name, d.metadata, d.audio, path, target, at)?;
+        return Ok((note_damage(e, placed, name, damaged), Placed(None)));
+    };
     // On failure `file` is dropped unplaced and removed: nothing plays it.
     // Stored absolute, as a link's path is: a session opened by a relative path keeps that path,
     // and a relative source path means one beside the session file.
@@ -1433,7 +1463,7 @@ pub(crate) fn place_decoded(
         src.format = FileFormat::Wav;
         src.unsaved = false;
     }
-    Ok((r, Placed(Some(file))))
+    Ok((note_damage(e, r, name, damaged), Placed(Some(file))))
 }
 
 /// The format of a new audio track made for a file with `channels` channels. Up to 16 it has as many as the file,

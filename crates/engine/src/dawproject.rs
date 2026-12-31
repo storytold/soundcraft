@@ -346,6 +346,9 @@ fn read_audio(
         if held > crate::io::MAX_IMPORT_SAMPLES {
             return Err(too_much());
         }
+        if info.damaged > 0 {
+            notes.add("Damaged audio files, silent where the audio is lost", &*file.path);
+        }
         if f.rate != rate {
             notes.add("Converted to the session's sample rate", format!("{} from {} Hz", file.path, f.rate));
         }
