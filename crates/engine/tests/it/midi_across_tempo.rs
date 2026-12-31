@@ -1001,3 +1001,46 @@ fn unloop_leaves_the_pieces_of_a_split_clip_when_the_tempo_changes_after_the_spl
         }
     }
 }
+
+/// A note played twice in one clip of a loop doesn't make its copies pieces of a split one: they are as long as that clip.
+#[test]
+fn unloop_takes_the_copies_of_a_clip_that_got_the_same_note_again() {
+    for (count, edited) in [(3, 0), (4, 0), (4, 1), (5, 2)] {
+        for selected in 0..count {
+            let (mut e, old) = two_bars(false);
+            e.execute("edit.clear", &json!({"clips": old})).unwrap();
+            e.execute("midi.new_clip", &json!({"track": "Keys", "start": 0, "length": 2 * SECOND})).unwrap();
+            let first = clips(&e, 0)[0].id;
+            e.execute("midi.note_add", &json!({"clip": first, "pitch": 60, "start_ticks": 0, "length_ticks": 200})).unwrap();
+            e.execute("clip.loop", &json!({"clip": first, "count": count})).unwrap();
+            let clip = clips(&e, 0)[edited].id;
+            e.execute("midi.note_add", &json!({"clip": clip, "pitch": 60, "start_ticks": 960, "length_ticks": 200})).unwrap();
+            let all = clips(&e, 0);
+            let case = format!("{count} clips, {edited} edited, {selected} selected");
+            e.execute("clip.unloop", &json!({"clip": all[selected].id})).unwrap_or_else(|why| panic!("{case}: {why}"));
+            assert_eq!(clips(&e, 0), all[..1], "{case}");
+        }
+    }
+}
+
+/// The halves of a clip that plays a phrase twice are the same, and at twice the tempo as long in beats as the whole clip was.
+/// Unloop still leaves both.
+#[test]
+fn unloop_leaves_the_same_halves_of_a_split_clip_when_the_tempo_doubles() {
+    for selected in 0..4 {
+        let (mut e, old) = two_bars(false);
+        e.execute("edit.clear", &json!({"clips": old})).unwrap();
+        e.execute("midi.new_clip", &json!({"track": "Keys", "start": 0, "length": 2 * SECOND})).unwrap();
+        let first = clips(&e, 0)[0].id;
+        for start in [0, 1920] {
+            e.execute("midi.note_add", &json!({"clip": first, "pitch": 60, "start_ticks": start, "length_ticks": 200})).unwrap();
+        }
+        e.execute("clip.loop", &json!({"clip": first, "count": 3})).unwrap();
+        e.execute("edit.separate", &json!({"tracks": ["Keys"], "at": 5 * SECOND})).unwrap();
+        e.execute("event.tempo", &json!({"bpm": 240, "at": 4 * SECOND})).unwrap();
+        let split = clips(&e, 0);
+        assert!(split.len() == 4 && split[2].length == SECOND && split[3].length == SECOND);
+        let _ = e.execute("clip.unloop", &json!({"clip": split[selected].id}));
+        assert_eq!(clips(&e, 4 * SECOND), split[2..], "clip {selected} selected");
+    }
+}
