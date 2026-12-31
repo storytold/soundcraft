@@ -702,6 +702,56 @@ fn a_tracks_playlists_can_be_picked_at_every_height() {
     }
 }
 
+/// The view and the timebase stay in reach where a short track has no room for their controls.
+#[test]
+fn a_short_tracks_view_and_timebase_are_in_its_options() {
+    for height in ["micro", "mini"] {
+        let (mut h, _, _) = harness("Kick", height, "view.edit_io");
+        let ticks = kick(&h).ticks_timebase;
+        for (menu, item) in [("Track View", "volume"), ("Timebase", if ticks { "Samples" } else { "Ticks" })] {
+            for label in ["Track options for Kick", menu, item] {
+                let at = h.get_by_label(label).rect().center();
+                click(&mut h, at);
+            }
+        }
+        assert_eq!(kick(&h).view, "volume", "{height}");
+        assert_ne!(kick(&h).ticks_timebase, ticks, "{height}");
+    }
+}
+
+/// Tab goes through a header's controls as they sit on the screen: row by row, left to right.
+#[test]
+fn tab_follows_a_headers_controls_as_they_sit() {
+    for height in [json!("mini"), json!("small"), json!(75), json!("medium"), json!("large")] {
+        let (mut h, id, _) = harness("Kick", "medium", "view.edit_io");
+        h.state_mut().run("track.height", json!({"tracks": [id.0], "height": height})).unwrap();
+        for _ in 0..4 {
+            step(&mut h);
+        }
+        let row = h.state().edit_layout.rows.iter().find(|(t, _)| *t == id.0).unwrap().1;
+        let header = Rect::from_min_max(pos2(row[0], row[1]), pos2(row[0] + HEADER_W, row[3]));
+        h.get_by_label("Kick track name").focus();
+        let mut stops: Vec<Rect> = Vec::new();
+        loop {
+            step(&mut h);
+            step(&mut h);
+            let focused = h.ctx.memory(|m| m.focused()).expect("a focused control");
+            let rect = h.ctx.read_response(focused).expect("the focused control").rect;
+            if !header.contains(rect.center()) || stops.contains(&rect) {
+                break;
+            }
+            stops.push(rect);
+            h.key_press(egui::Key::Tab);
+        }
+        assert!(stops.len() > 4, "{height}: {stops:?}");
+        for pair in stops.windows(2) {
+            let (a, b) = (pair[0], pair[1]);
+            let same_row = a.y_range().contains(b.center().y);
+            assert!(if same_row { b.min.x > a.min.x } else { b.min.y > a.min.y }, "{height}: Tab goes back from {a:?} to {b:?}");
+        }
+    }
+}
+
 #[test]
 fn small_edit_io_keeps_routes_and_readouts_usable() {
     for height in ["small", "medium"] {

@@ -3,7 +3,7 @@ use super::clips::{
     ClipCut, ClipLane, GridLines, clip_cuts, clip_rect, draw_clip, draw_live_midi_take, draw_live_take, draw_strip_silence, trim_lane_preview,
 };
 use super::drag::move_lane_preview;
-use super::header::{header_column, insert_list_columns, playlist_items, track_header};
+use super::header::{header_column, insert_list_columns, playlist_items, timebase_items, track_header};
 use super::input::{lane_interaction, snap};
 use super::layout::{Column, GUTTER, LANE_H, STRIP_W, is_insert_column, lane_rect, sample_at, x_of};
 use super::track_markers::{marker_lane, marker_lane_height};
@@ -1011,9 +1011,18 @@ pub(crate) fn track_context_menu_among(app: &mut SoundApp, ui: &mut Ui, id: Trac
     }
     ui.rule();
     ui.menu_button(crate::localization::text("Track Height"), |ui| height_menu(app, ui, id, selected));
+    // What a short header has no room for, for the track clicked, as in its header.
     let s = app.engine.session_arc();
-    if let Some(track) = s.track(id).filter(|track| !track.is_folder()) {
-        ui.menu_button(crate::localization::text("Playlists"), |ui| playlist_items(app, ui, track));
+    if let Some(track) = s.track(id) {
+        if !track.is_folder() {
+            ui.menu_button(crate::localization::text("Playlists"), |ui| playlist_items(app, ui, track));
+        }
+        if track.kind != TrackKind::BasicFolder {
+            ui.menu_button(crate::localization::text("Track View"), |ui| view_menu(app, ui, track));
+        }
+        if track.kind.has_playlist() {
+            ui.menu_button(crate::localization::text("Timebase"), |ui| timebase_items(app, ui, track));
+        }
     }
     ui.menu_button(crate::localization::text("Track Color"), |ui| {
         for (i, c) in soundcraft_model::TRACK_COLORS.iter().enumerate() {

@@ -6622,18 +6622,21 @@ fn overlay_draws_the_playback_line_neutral_and_the_record_line_red() {
     assert_eq!(playback_line_colour(true), Some(t.playhead));
 }
 
-/// The red record line, or the edge it has, reads on the lanes in both themes, and the red reads on that edge.
+/// The red record line has an edge that reads on the lanes in both themes, and the red reads on that edge.
 #[test]
 fn the_record_line_reads_on_the_lanes_in_both_themes() {
     let _palette = crate::theme::lock_test_palette();
-    let line = |width: f32| line_colours(true).into_iter().find(|(w, _)| *w == width).map(|(_, c)| c);
-    for (name, t) in [("dark", Tokens::DARK), ("light", Tokens::LIGHT)] {
-        let edged = line(3.5).is_some();
-        let outer = if edged { t.insertion } else { t.playhead };
-        let reads = contrast(outer, t.playlist_bg);
-        assert!(reads >= 3.0, "{name}: the record line is only {reads:.2}:1 on the lanes");
-        assert!(!edged || contrast(t.playhead, outer) >= 3.0, "{name}: the red doesn't show on its edge");
+    for (name, light) in [("dark", false), ("light", true)] {
+        crate::theme::apply(&egui::Context::default(), light);
+        let lane = Tokens::current().playlist_bg;
+        let mut lines = line_colours(true);
+        lines.sort_by(|a, b| b.0.total_cmp(&a.0));
+        let [(_, edge), (_, red)] = lines[..] else { panic!("{name}: the line and its edge, not {lines:?}") };
+        let reads = contrast(edge, lane);
+        assert!(reads >= 3.0, "{name}: the record line's edge is only {reads:.2}:1 on the lanes");
+        assert!(contrast(red, edge) >= 3.0, "{name}: the red doesn't show on its edge");
     }
+    crate::theme::apply(&egui::Context::default(), false);
 }
 
 /// The outline of the lane a file from the Clip List lands on, and the line where a dragged track lands.

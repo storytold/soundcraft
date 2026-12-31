@@ -39,9 +39,19 @@ pub(super) fn track_header(app: &mut SoundApp, ui: &mut Ui, track: &Track, head:
         playlist_menu(app, ui, track, head, head_bg);
     }
     toggle_keys(app, ui, track, &cells);
-    view_selector(app, ui, track, &cells);
-    voice_row(app, ui, track, &cells);
-    field_row(app, ui, track, &cells);
+    // Tab goes through the controls in the order they are drawn here: as they sit, row by row.
+    if cells.rows == HeaderRows::Three {
+        timebase_key(app, ui, track, &cells);
+        freeze_key(app, ui, track, &cells);
+        view_selector(app, ui, track, &cells);
+        voice_row(app, ui, track, &cells);
+    } else {
+        view_selector(app, ui, track, &cells);
+        freeze_key(app, ui, track, &cells);
+        voice_row(app, ui, track, &cells);
+        timebase_key(app, ui, track, &cells);
+    }
+    field(app, ui, track, &cells);
     // A basic folder has no audio path yet, so no level to meter.
     if track.kind == TrackKind::BasicFolder {
         return;
@@ -578,27 +588,32 @@ fn view_selector(app: &mut SoundApp, ui: &mut Ui, track: &Track, cells: &HeaderC
     egui::Popup::menu(&resp).show(|ui| view_menu(app, ui, track));
 }
 
-/// Freeze, voice and automation mode.
+/// The freeze key.
+fn freeze_key(app: &mut SoundApp, ui: &mut Ui, track: &Track, cells: &HeaderCells) {
+    let Some(r) = cells.freeze else { return };
+    let t = Tokens::current();
+    let id = track.id;
+    let resp = ui.interact(r, ui.scope_id().with(("freeze", id.0)), Sense::click());
+    let name = crate::localized_format!("{} for {}", crate::localization::text("Freeze"), track.name);
+    let frozen = soundcraft_mix::has_render(app.engine.session(), track);
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), frozen, &name));
+    // Lit like the selected tools in the toolbar.
+    let (faces, ink) = if frozen { ([shade(t.accent, 0.10), shade(t.accent, -0.12)], Color32::WHITE) } else { (t.slot_face, t.text) };
+    raised_key(ui.painter(), r, faces, resp.hovered());
+    show_focus(ui.painter(), r, &resp);
+    for a in [0.0f32, 60.0, 120.0] {
+        let d = vec2(a.to_radians().sin(), a.to_radians().cos()) * 3.5;
+        ui.painter().line_segment([r.center() - d, r.center() + d], Stroke::new(1.5, ink));
+    }
+    if resp.on_hover_text(crate::localization::text(if frozen { "Unfreeze" } else { "Freeze" })).clicked() {
+        crate::freeze::start(app, json!({"tracks": [id.0]}));
+    }
+}
+
+/// Voice and automation mode.
 fn voice_row(app: &mut SoundApp, ui: &mut Ui, track: &Track, cells: &HeaderCells) {
     let t = Tokens::current();
     let id = track.id;
-    if let Some(r) = cells.freeze {
-        let resp = ui.interact(r, ui.scope_id().with(("freeze", id.0)), Sense::click());
-        let name = crate::localized_format!("{} for {}", crate::localization::text("Freeze"), track.name);
-        let frozen = soundcraft_mix::has_render(app.engine.session(), track);
-        resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), frozen, &name));
-        // Lit like the selected tools in the toolbar.
-        let (faces, ink) = if frozen { ([shade(t.accent, 0.10), shade(t.accent, -0.12)], Color32::WHITE) } else { (t.slot_face, t.text) };
-        raised_key(ui.painter(), r, faces, resp.hovered());
-        show_focus(ui.painter(), r, &resp);
-        for a in [0.0f32, 60.0, 120.0] {
-            let d = vec2(a.to_radians().sin(), a.to_radians().cos()) * 3.5;
-            ui.painter().line_segment([r.center() - d, r.center() + d], Stroke::new(1.5, ink));
-        }
-        if resp.on_hover_text(crate::localization::text(if frozen { "Unfreeze" } else { "Freeze" })).clicked() {
-            crate::freeze::start(app, json!({"tracks": [id.0]}));
-        }
-    }
     if let Some(r) = cells.voice {
         let (voice, color) = if track.inactive { ("off", t.text_dim) } else { ("dyn", t.text) };
         let voice_name = crate::localized_format!("Voice for {}", track.name);
@@ -643,37 +658,45 @@ fn voice_row(app: &mut SoundApp, ui: &mut Ui, track: &Track, cells: &HeaderCells
     }
 }
 
-/// Timebase key and the instrument or elastic field.
-fn field_row(app: &mut SoundApp, ui: &mut Ui, track: &Track, cells: &HeaderCells) {
+/// The timebase key.
+fn timebase_key(app: &mut SoundApp, ui: &mut Ui, track: &Track, cells: &HeaderCells) {
+    let Some(r) = cells.timebase else { return };
     let t = Tokens::current();
     let id = track.id;
-    if let Some(r) = cells.timebase {
-        let resp = ui.interact(r, ui.scope_id().with(("timebase", id.0)), Sense::click());
-        raised_key(ui.painter(), r, t.slot_face, resp.hovered());
-        show_focus(ui.painter(), r, &resp);
-        let c = r.center();
-        if track.ticks_timebase {
-            let green = t.readouts.ticks;
-            ui.painter().add(Shape::convex_polygon(
-                vec![c + vec2(-3.0, 3.25), c + vec2(3.0, 3.25), c + vec2(1.0, -3.25), c + vec2(-1.0, -3.25)],
-                green,
-                Stroke::NONE,
-            ));
-            ui.painter().line_segment([c + vec2(0.0, 2.0), c + vec2(2.0, -3.0)], Stroke::new(1.0, t.text));
-        } else {
-            ui.painter().circle_filled(c, 3.25, t.readouts.samples);
-            ui.painter().line_segment([c, c + vec2(0.0, -3.25)], Stroke::new(1.0, t.slot_face[1]));
-            ui.painter().line_segment([c, c + vec2(3.25, 0.0)], Stroke::new(1.0, t.slot_face[1]));
-        }
-        let tip = if track.ticks_timebase { "Timebase: ticks" } else { "Timebase: samples" };
-        egui::Popup::menu(&resp.on_hover_text(tip)).show(|ui| {
-            for (label, ticks) in [("Samples", false), ("Ticks", true)] {
-                if ui.choice(track.ticks_timebase == ticks, label).clicked() {
-                    let _ = app.run("track.timebase", json!({"tracks": [id.0], "ticks": ticks}));
-                }
-            }
-        });
+    let resp = ui.interact(r, ui.scope_id().with(("timebase", id.0)), Sense::click());
+    raised_key(ui.painter(), r, t.slot_face, resp.hovered());
+    show_focus(ui.painter(), r, &resp);
+    let c = r.center();
+    if track.ticks_timebase {
+        let green = t.readouts.ticks;
+        ui.painter().add(Shape::convex_polygon(
+            vec![c + vec2(-3.0, 3.25), c + vec2(3.0, 3.25), c + vec2(1.0, -3.25), c + vec2(-1.0, -3.25)],
+            green,
+            Stroke::NONE,
+        ));
+        ui.painter().line_segment([c + vec2(0.0, 2.0), c + vec2(2.0, -3.0)], Stroke::new(1.0, t.text));
+    } else {
+        ui.painter().circle_filled(c, 3.25, t.readouts.samples);
+        ui.painter().line_segment([c, c + vec2(0.0, -3.25)], Stroke::new(1.0, t.slot_face[1]));
+        ui.painter().line_segment([c, c + vec2(3.25, 0.0)], Stroke::new(1.0, t.slot_face[1]));
     }
+    let tip = if track.ticks_timebase { "Timebase: ticks" } else { "Timebase: samples" };
+    egui::Popup::menu(&resp.on_hover_text(tip)).show(|ui| timebase_items(app, ui, track));
+}
+
+/// The items of the Timebase menu, also in the track options, where the shorter tracks have them.
+pub(super) fn timebase_items(app: &mut SoundApp, ui: &mut Ui, track: &Track) {
+    for (label, ticks) in [("Samples", false), ("Ticks", true)] {
+        if ui.choice(track.ticks_timebase == ticks, crate::localization::text(label)).clicked() {
+            let _ = app.run("track.timebase", json!({"tracks": [track.id.0], "ticks": ticks}));
+        }
+    }
+}
+
+/// The instrument or elastic field.
+fn field(app: &mut SoundApp, ui: &mut Ui, track: &Track, cells: &HeaderCells) {
+    let t = Tokens::current();
+    let id = track.id;
     if let Some(field) = cells.field {
         let small = cells.rows == HeaderRows::Three;
         let disabled = track.kind == TrackKind::Instrument && (track.inactive || !ui.is_enabled());
