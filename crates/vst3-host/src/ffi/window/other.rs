@@ -23,6 +23,7 @@ impl HostWindow {
         std::ptr::null_mut()
     }
     pub fn raise(&self) {}
+    pub fn set_title(&self, _title: &str) {}
     pub fn set_aside(&self, _aside: bool) {}
 
     pub fn is_open(&self) -> bool {

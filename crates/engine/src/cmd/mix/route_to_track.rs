@@ -1,15 +1,15 @@
 //! Route a track's output, or one of its sends, into another track's input through an internal
 //! bus, in one step (`track.route_to_track`).
 
-use super::{optional_slot, send};
-use crate::cmd::{bad, track_param, tracks_required};
+use super::{audible_tracks, optional_slot, send};
+use crate::cmd::{bad, track_param};
 use crate::{Engine, Result};
 use serde_json::{Value, json};
 use soundcraft_model::{BusId, Route, SEND_SLOTS, Session, TrackId, TrackKind};
 use std::collections::HashSet;
 
 /// Why `destination` cannot take `source`'s output or send through a bus, or `None` when it can.
-/// A destination is an active track whose strip plays the bus on its input (an Aux Input or a
+/// A destination is an active track whose strip always plays the bus on its input (an Aux Input or a
 /// Routing Folder), whose input is a bus or no input, and which is not the source itself and
 /// does not already feed it (no loop).
 pub fn route_to_track_refusal(s: &Session, source: TrackId, destination: TrackId) -> Option<&'static str> {
@@ -24,7 +24,7 @@ fn refusal(s: &Session, source: TrackId, destination: TrackId, feeding: &HashSet
         return Some("a track cannot feed its own input");
     }
     if !matches!(d.kind, TrackKind::Aux | TrackKind::Folder) {
-        return Some("only Aux Input and Routing Folder tracks play a bus on their input");
+        return Some("the destination must be an Aux Input or Routing Folder track");
     }
     if d.inactive {
         return Some("the track is inactive");
@@ -42,6 +42,11 @@ fn refusal(s: &Session, source: TrackId, destination: TrackId, feeding: &HashSet
         return Some("it already feeds the source track, so routing to it would make a loop");
     }
     None
+}
+
+/// Whether tracks of `kind` have an output `track.route_to_track` can route. A Master fader's goes to a path or a bus only.
+pub fn output_routes_to_track(kind: TrackKind) -> bool {
+    !matches!(kind, TrackKind::Master | TrackKind::Vca)
 }
 
 /// The tracks `source`'s Track submenu lists, in track order.
@@ -73,24 +78,43 @@ fn free_name(s: &Session, base: &str, destination: TrackId) -> String {
     std::iter::once(base.clone()).chain((2..).map(|n| format!("{base} {n}"))).find(|name| !taken(name)).unwrap_or(base)
 }
 
-/// `track.route_to_track {track?, destination, slot?, level_db?}`: the destination's input bus
+/// `track.route_to_track {track?, tracks?, destination, slot?, level_db?}`: the destination's input bus
 /// takes the track's output (no `slot`) or the send in `slot`. A send already in `slot` keeps its
 /// level, pan, mute and pre/post; a new one starts at `level_db`. A destination on no input gets a
 /// new bus named after it (changed when that name is taken or routing reads it as something else,
-/// such as `Main` or `In 1`), in its own width. One undo step.
+/// such as `Main` or `In 1`), in its own width. `tracks` routes each of them, or none when one can't go
+/// there. One undo step.
 pub(super) fn route_to_track(e: &mut Engine, p: &Value) -> Result<Value> {
     let id = "track.route_to_track";
-    let source = tracks_required(e, id, p)?.first().copied().ok_or_else(|| bad(id, "no track"))?;
+    let mut sources = audible_tracks(e, id, p)?;
+    if !p.get("tracks").is_some_and(Value::is_array) {
+        sources.truncate(1);
+    }
     let destination = track_param(e, id, p, "destination")?.ok_or_else(|| bad(id, "`destination` required"))?;
     let slot = optional_slot(p, id, SEND_SLOTS)?;
     let s = e.session();
-    if let Some(why) = route_to_track_refusal(s, source, destination) {
-        let name = s.track(destination).map_or_else(String::new, |t| t.name.clone());
-        return Err(bad(id, format!("cannot route to `{name}`: {why}")));
+    for &source in &sources {
+        if let Some(why) = route_to_track_refusal(s, source, destination) {
+            let name = s.track(destination).map_or_else(String::new, |t| t.name.clone());
+            return Err(bad(id, format!("cannot route to `{name}`: {why}")));
+        }
+        if slot.is_none() && s.track(source).is_some_and(|t| !output_routes_to_track(t.kind)) {
+            return Err(bad(id, "this track's output cannot go to a track"));
+        }
     }
-    if slot.is_none() && s.track(source).is_some_and(|t| matches!(t.kind, TrackKind::Master | TrackKind::Vca)) {
-        return Err(bad(id, "this track has no output to route"));
+    let mut result = None;
+    for source in sources {
+        let routed = route_one(e, p, source, destination, slot)?;
+        // The first track may make the bus the others then find.
+        result.get_or_insert(routed);
     }
+    result.ok_or_else(|| bad(id, "no track"))
+}
+
+/// Routes `source`, which [`route_to_track_refusal`] lets through, to `destination`.
+fn route_one(e: &mut Engine, p: &Value, source: TrackId, destination: TrackId, slot: Option<usize>) -> Result<Value> {
+    let id = "track.route_to_track";
+    let s = e.session();
     // Already routed there: change nothing, so it is no edit (no undo step, no lost redo, no unsaved mark).
     if let Some(Route::Bus(bus)) = s.track(destination).map(|t| &t.mixer.input)
         && let Some(found) = s.bus(*bus)
@@ -163,7 +187,7 @@ mod tests {
         e.execute("track.new", &json!({"name": "Room", "kind": "aux", "format": "stereo"})).unwrap();
         e.execute("track.new", &json!({"name": "Keys"})).unwrap();
         e.execute("track.input", &json!({"tracks": [id(&e, "Verb").0], "input": "none"})).unwrap();
-        e.execute("track.input", &json!({"tracks": [id(&e, "Room").0], "input": "Room Bus"})).unwrap();
+        e.execute("track.input", &json!({"tracks": [id(&e, "Room").0], "input": "Room Bus", "create_bus": true})).unwrap();
         e
     }
 
@@ -247,7 +271,13 @@ mod tests {
             let bus = r["bus"].as_str().unwrap();
             assert_eq!(bus, format!("Bus {name}"), "{n}");
             assert_eq!(input(&e, name), Route::Bus(e.session().bus_by_name(bus).unwrap().id));
-            e.execute("track.input", &json!({"tracks": [gtr.0], "input": name})).unwrap();
+            let assigned = e.execute("track.input", &json!({"tracks": [gtr.0], "input": name}));
+            if name == "in 2-3" {
+                // `In N` is spelled exactly: the recorder reads the channel after "In " only.
+                assigned.unwrap_err();
+                continue;
+            }
+            assigned.unwrap();
             assert_eq!(e.session().track(gtr).unwrap().mixer.input, Route::Hardware(name.to_string()), "{name} is still the hardware input");
         }
         e.execute("track.input", &json!({"tracks": [synth.0], "input": "MIDI:*:Keys"})).unwrap();
@@ -318,7 +348,7 @@ mod tests {
     fn track_output_still_makes_a_bus_for_a_name_that_only_looks_like_a_midi_selector() {
         let mut e = engine();
         let gtr = id(&e, "Gtr");
-        e.execute("track.output", &json!({"tracks": [gtr.0], "output": "Midi: Synths"})).unwrap();
+        e.execute("track.output", &json!({"tracks": [gtr.0], "output": "Midi: Synths", "create_bus": true})).unwrap();
         let bus = e.session().bus_by_name("Midi: Synths").expect("a bus was made").id;
         assert_eq!(e.session().track(gtr).unwrap().mixer.output, Route::Bus(bus));
     }
@@ -377,6 +407,32 @@ mod tests {
         assert_eq!(e.session().busses.len(), busses);
     }
 
+    /// Every track in `tracks` goes there as one undo step, through one new bus; one that can't stops them all.
+    #[test]
+    fn several_tracks_go_to_one_track_in_one_step() {
+        let mut e = engine();
+        let (gtr, keys, verb) = (id(&e, "Gtr"), id(&e, "Keys"), id(&e, "Verb"));
+        e.execute("track.input", &json!({"track": verb.0, "input": "none"})).unwrap();
+        let output = |e: &Engine, t: TrackId| e.session().track(t).unwrap().mixer.output.clone();
+        let (before, steps) = ((output(&e, gtr), output(&e, keys)), e.undo_history().len());
+        assert!(e.execute("track.route_to_track", &json!({"tracks": [gtr.0, verb.0], "destination": verb.0})).is_err());
+        assert_eq!(output(&e, gtr), before.0, "a refused track leaves the others alone");
+        let r = e.execute("track.route_to_track", &json!({"tracks": [gtr.0, keys.0], "destination": verb.0})).unwrap();
+        assert_eq!(r["created"], true);
+        assert!(matches!(output(&e, gtr), Route::Bus(_)));
+        assert_eq!((output(&e, gtr), e.session().track(verb).unwrap().mixer.input.clone()), (output(&e, keys), output(&e, keys)));
+        assert_eq!(e.undo_history().len(), steps + 1);
+        e.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!((output(&e, gtr), output(&e, keys)), before);
+        // Without a list only one selected track goes.
+        e.session_mut().edit.selected_tracks = vec![gtr, keys];
+        for p in [json!({"destination": verb.0}), json!({"tracks": null, "destination": verb.0})] {
+            e.execute("track.route_to_track", &p).unwrap();
+            assert_eq!(output(&e, keys), before.1, "{p}");
+            e.execute("edit.undo", &json!({})).unwrap();
+        }
+    }
+
     fn routed(e: &mut Engine, source: TrackId, destination: TrackId) -> [bool; 2] {
         [json!({"track": source.0, "destination": destination.0}), json!({"track": source.0, "destination": destination.0, "slot": "b"})]
             .map(|p| e.execute("track.route_to_track", &p).is_ok())
@@ -390,10 +446,10 @@ mod tests {
         for verb_input in ["Verb Bus", "none"] {
             let mut e = engine();
             let (gtr, verb) = (id(&e, "Gtr"), id(&e, "Verb"));
-            e.execute("track.input", &json!({"tracks": [verb.0], "input": verb_input})).unwrap();
+            e.execute("track.input", &json!({"tracks": [verb.0], "input": verb_input, "create_bus": true})).unwrap();
             e.execute("track.new", &json!({"name": "Delay", "kind": "aux", "format": "stereo"})).unwrap();
             let delay = id(&e, "Delay");
-            e.execute("track.input", &json!({"tracks": [delay.0], "input": "Dly Bus"})).unwrap();
+            e.execute("track.input", &json!({"tracks": [delay.0], "input": "Dly Bus", "create_bus": true})).unwrap();
             e.execute("track.output", &json!({"tracks": [verb.0], "output": "Dly Bus"})).unwrap();
             let snapshot = serde_json::to_value(&e.session().tracks).unwrap();
             let busses = e.session().busses.len();
@@ -412,12 +468,12 @@ mod tests {
     fn a_destination_that_feeds_the_source_through_another_track_is_refused() {
         let mut e = engine();
         let verb = id(&e, "Verb");
-        e.execute("track.input", &json!({"tracks": [verb.0], "input": "Verb Bus"})).unwrap();
+        e.execute("track.input", &json!({"tracks": [verb.0], "input": "Verb Bus", "create_bus": true})).unwrap();
         e.execute("track.new", &json!({"name": "Mid", "kind": "aux", "format": "stereo"})).unwrap();
         e.execute("track.new", &json!({"name": "Delay", "kind": "aux", "format": "stereo"})).unwrap();
         let (mid, delay) = (id(&e, "Mid"), id(&e, "Delay"));
-        e.execute("track.input", &json!({"tracks": [mid.0], "input": "Mid Bus"})).unwrap();
-        e.execute("track.input", &json!({"tracks": [delay.0], "input": "Dly Bus"})).unwrap();
+        e.execute("track.input", &json!({"tracks": [mid.0], "input": "Mid Bus", "create_bus": true})).unwrap();
+        e.execute("track.input", &json!({"tracks": [delay.0], "input": "Dly Bus", "create_bus": true})).unwrap();
         e.execute("track.output", &json!({"tracks": [verb.0], "output": "Mid Bus"})).unwrap();
         e.execute("mix.send", &json!({"track": mid.0, "slot": 0, "bus": "Dly Bus"})).unwrap();
         assert_eq!(routed(&mut e, delay, verb), [false, false]);
@@ -443,10 +499,10 @@ mod tests {
     fn the_busses_reaching_a_source_are_the_ones_feeds_finds() {
         let mut e = engine();
         let verb = id(&e, "Verb");
-        e.execute("track.input", &json!({"tracks": [verb.0], "input": "Verb Bus"})).unwrap();
+        e.execute("track.input", &json!({"tracks": [verb.0], "input": "Verb Bus", "create_bus": true})).unwrap();
         for (name, bus) in [("Mid", "Mid Bus"), ("Delay", "Dly Bus")] {
             e.execute("track.new", &json!({"name": name, "kind": "aux", "format": "stereo"})).unwrap();
-            e.execute("track.input", &json!({"tracks": [id(&e, name).0], "input": bus})).unwrap();
+            e.execute("track.input", &json!({"tracks": [id(&e, name).0], "input": bus, "create_bus": true})).unwrap();
         }
         e.execute("track.output", &json!({"tracks": [verb.0], "output": "Mid Bus"})).unwrap();
         e.execute("mix.send", &json!({"track": id(&e, "Mid").0, "slot": 0, "bus": "Dly Bus"})).unwrap();

@@ -1,3 +1,4 @@
+use proptest::prelude::*;
 use soundcraft_midi::ops::*;
 use soundcraft_midi::*;
 
@@ -106,6 +107,78 @@ fn transpose_clamps() {
     assert!(notes.iter().all(|n| n.pitch == 127));
 }
 
+/// Pitches in the order the notes start.
+fn pitches_by_start(notes: &[Note]) -> Vec<u8> {
+    let mut by_start = notes.to_vec();
+    by_start.sort_by_key(|n| n.start);
+    by_start.iter().map(|n| n.pitch).collect()
+}
+
+/// The earliest start and the latest end.
+fn span(notes: &[Note]) -> (i64, i64) {
+    (notes.iter().map(|n| n.start).min().unwrap(), notes.iter().map(Note::end).max().unwrap())
+}
+
+#[test]
+fn reverse_plays_the_notes_backwards_within_their_span() {
+    // A gap before the first note and between the last two, and three different lengths.
+    let before = vec![n(60, 480, 240), n(62, 720, 480), n(64, 1440, 120)];
+    let mut after = before.clone();
+    reverse(&mut after);
+    let mut backwards = pitches_by_start(&before);
+    backwards.reverse();
+    assert_eq!(pitches_by_start(&after), backwards);
+    assert_eq!(span(&after), span(&before), "the notes stay where they were");
+    for b in &before {
+        let a = after.iter().find(|a| a.pitch == b.pitch).unwrap();
+        assert_eq!(a.length, b.length, "each note keeps its length");
+    }
+}
+
+#[test]
+fn invert_swaps_the_highest_and_lowest_pitch() {
+    let before = vec![n(60, 0, 1), n(64, 1, 1), n(67, 2, 1), n(64, 3, 1)];
+    let mut after = before.clone();
+    invert(&mut after);
+    let range = |notes: &[Note]| (notes.iter().map(|n| n.pitch).min(), notes.iter().map(|n| n.pitch).max());
+    assert_eq!(range(&after), range(&before), "the notes keep their range");
+    for (i, j) in (0..before.len()).flat_map(|i| (0..before.len()).map(move |j| (i, j))) {
+        assert_eq!(before[i].pitch.cmp(&before[j].pitch), after[j].pitch.cmp(&after[i].pitch), "notes {i} and {j} swap places");
+    }
+}
+
+fn any_realistic_note() -> impl Strategy<Value = Note> {
+    (0u8..=127, -1_000_000i64..1_000_000, 1i64..100_000, 1u8..=127, 0u8..16).prop_map(|(pitch, start, length, velocity, channel)| Note {
+        pitch,
+        velocity,
+        release_velocity: 64,
+        channel,
+        start,
+        length,
+    })
+}
+
+proptest! {
+    #[test]
+    fn reverse_and_invert_undo_themselves(notes in proptest::collection::vec(any_realistic_note(), 0..32)) {
+        let mut reversed = notes.clone();
+        reverse(&mut reversed);
+        reverse(&mut reversed);
+        prop_assert_eq!(&reversed, &notes);
+        let mut inverted = notes.clone();
+        invert(&mut inverted);
+        invert(&mut inverted);
+        prop_assert_eq!(&inverted, &notes);
+    }
+
+    #[test]
+    fn reverse_and_invert_never_panic(raw in proptest::collection::vec((any::<u8>(), any::<i64>(), any::<i64>()), 0..8)) {
+        let mut notes: Vec<Note> = raw.into_iter().map(|(pitch, start, length)| n(pitch, start, length)).collect();
+        reverse(&mut notes);
+        invert(&mut notes);
+    }
+}
+
 #[test]
 fn ramp_full_tick_range() {
     let mut notes = vec![n(60, i64::MIN, 1), n(60, 0, 1), n(60, i64::MAX, 1)];
@@ -186,4 +259,142 @@ fn split_by_pitch() {
     let (inside, outside) = split_notes(&notes, 60, 40);
     assert_eq!(inside.iter().map(|n| n.pitch).collect::<Vec<_>>(), vec![60, 48]);
     assert_eq!(outside.iter().map(|n| n.pitch).collect::<Vec<_>>(), vec![36, 72]);
+}
+
+/// A run of notes on a few pitches with gaps between repeats, velocities spread out.
+fn phrase() -> Vec<Note> {
+    (0..32).map(|i| Note { velocity: 20 + (i as u8 * 3), ..n(60 + (i % 4) as u8, i64::from(i) * 240, 120) }).collect()
+}
+
+#[test]
+fn humanize_stays_within_its_amounts() {
+    let base = phrase();
+    let mut v = base.clone();
+    humanize(&mut v, None, &HumanizeOptions { velocity: 10, timing: 20, duration: 0.25, ..Default::default() }, 7);
+    assert_ne!(v, base, "nothing changed");
+    for (a, b) in base.iter().zip(&v) {
+        assert!(a.velocity.abs_diff(b.velocity) <= 10, "{a:?} -> {b:?}");
+        assert!(a.start.abs_diff(b.start) <= 20 && b.start >= 0, "{a:?} -> {b:?}");
+        assert!((b.length as f64 - a.length as f64).abs() <= 0.25 * a.length as f64 + 1.0 && b.length >= 1, "{a:?} -> {b:?}");
+        assert_eq!((a.pitch, a.channel), (b.pitch, b.channel));
+    }
+}
+
+#[test]
+fn humanize_leaves_what_it_was_not_asked_to_change() {
+    let base = phrase();
+    let mut v = base.clone();
+    humanize(&mut v, None, &HumanizeOptions { velocity: 30, ..Default::default() }, 1);
+    assert_ne!(v, base);
+    assert!(base.iter().zip(&v).all(|(a, b)| a.start == b.start && a.length == b.length), "velocity only");
+
+    let mut v = base.clone();
+    humanize(&mut v, None, &HumanizeOptions { duration: 0.5, ..Default::default() }, 1);
+    assert_ne!(v, base);
+    assert!(base.iter().zip(&v).all(|(a, b)| a.start == b.start && a.velocity == b.velocity), "duration only");
+
+    // Repeats of one key with gaps smaller than the timing: they move, but keep their lengths.
+    let line: Vec<Note> = (0..16).map(|i| n(42, i * 120, 100)).collect();
+    for seed in 0..10 {
+        let mut v = line.clone();
+        humanize(&mut v, None, &HumanizeOptions { timing: 60, ..Default::default() }, seed);
+        assert_ne!(v, line, "seed {seed}: nothing moved");
+        assert!(line.iter().zip(&v).all(|(a, b)| a.length == b.length && a.velocity == b.velocity), "seed {seed}: timing only: {v:?}");
+    }
+
+    let mut v = base.clone();
+    humanize(&mut v, Some(&[3, 5, 999]), &HumanizeOptions { velocity: 30, timing: 60, duration: 0.5, ..Default::default() }, 1);
+    for (i, (a, b)) in base.iter().zip(&v).enumerate() {
+        if i != 3 && i != 5 {
+            assert_eq!(a, b, "note {i} was not a target");
+        }
+    }
+    assert!(v[3] != base[3] || v[5] != base[5]);
+}
+
+#[test]
+fn humanize_never_makes_repeated_notes_of_one_pitch_overlap() {
+    // A hi-hat line: back-to-back and nearly back-to-back notes on one key, then a looser one on
+    // another channel, with amounts larger than the gaps.
+    let mut base: Vec<Note> = (0..64).map(|i| n(42, i * 120, if i % 2 == 0 { 120 } else { 100 })).collect();
+    base.extend((0..16).map(|i| Note { channel: 9, ..n(42, i * 480, 200) }));
+    for seed in 0..20 {
+        let mut v = base.clone();
+        humanize(&mut v, None, &HumanizeOptions { velocity: 0, timing: 90, duration: 0.5, ..Default::default() }, seed);
+        for ch in [0, 9] {
+            let mut line: Vec<&Note> = v.iter().filter(|x| x.channel == ch).collect();
+            line.sort_by_key(|x| x.start);
+            for w in line.windows(2) {
+                assert!(w[0].end() <= w[1].start, "seed {seed}: {:?} runs into {:?}", w[0], w[1]);
+            }
+        }
+        assert_ne!(v, base, "seed {seed}: nothing moved");
+    }
+}
+
+#[test]
+fn humanize_keeps_same_key_notes_apart_past_an_overlapping_one() {
+    // One key: Z, then A overlapped by B, which holds C. Z, A and C are clear of each other, and Z
+    // of B; only the overlaps A-B and B-C were there before, so only they may be there after.
+    let base = vec![n(42, 0, 10), n(42, 30, 10), n(42, 35, 25), n(42, 42, 10)];
+    let apart = |a: &Note, b: &Note| a.end() <= b.start || b.end() <= a.start;
+    for seed in 0..40 {
+        let mut v = base.clone();
+        humanize(&mut v, None, &HumanizeOptions { timing: 40, duration: 1.0, ..Default::default() }, seed);
+        for i in 0..base.len() {
+            for j in i + 1..base.len() {
+                if apart(&base[i], &base[j]) {
+                    assert!(apart(&v[i], &v[j]), "seed {seed}: {:?} now overlaps {:?}", v[i], v[j]);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn humanize_keeps_notes_where_their_clip_plays_them() {
+    // Different pitches, so only the clip's end bounds them: inside it, across it, and past it, and
+    // one held from the start. Moved, or lengthened and shortened: as written; played at twice
+    // their length (a track's duration setting); with the clip ending between ticks, so a note-off
+    // on tick 1000 is cut; and with notes before tick 100 started there (a negative MIDI delay).
+    let base = vec![n(60, 900, 30), n(62, 960, 40), n(64, 990, 30), n(65, 1050, 30), n(67, 0, 880), n(69, 959, 40)];
+    let end = ClipEnd { at: 1000, last_off: 1000, first_on: 0, length_scale: 1.0 };
+    for clip_end in [end, ClipEnd { length_scale: 2.0, ..end }, ClipEnd { last_off: 999, ..end }, ClipEnd { first_on: 100, ..end }] {
+        let played_end = |x: &Note| x.start.max(clip_end.first_on) + (x.length as f64 * clip_end.length_scale) as i64;
+        for (timing, duration) in [(120, 0.0), (0, 1.0)] {
+            let case = format!("{clip_end:?}, timing {timing}, duration {duration}");
+            let opts = HumanizeOptions { timing, duration, clip_end: Some(clip_end), ..Default::default() };
+            let mut earlier = false;
+            for seed in 0..40 {
+                let mut v = base.clone();
+                humanize(&mut v, None, &opts, seed);
+                for (a, b) in base.iter().zip(&v) {
+                    if played_end(a) <= clip_end.last_off {
+                        assert!(played_end(b) <= clip_end.last_off, "{case}: the clip's end now cuts {a:?} short: {b:?}");
+                        assert!(duration > 0.0 || b.length == a.length, "{case}: moving {a:?} changed its length: {b:?}");
+                    } else if a.start < clip_end.at {
+                        assert!(b.start < clip_end.at, "{case}: {a:?} now starts past the clip's end: {b:?}");
+                    } else {
+                        assert!((clip_end.at..=a.start).contains(&b.start), "{case}: {a:?}, past the clip's end, moved later or into it: {b:?}");
+                    }
+                    earlier |= b.start < a.start;
+                }
+            }
+            assert!(duration > 0.0 || earlier, "{case}: notes still move earlier");
+        }
+    }
+}
+
+#[test]
+fn humanize_extreme_notes_stay_in_bounds() {
+    let base = vec![n(60, 0, i64::MAX), n(61, i64::MAX - 1, i64::MAX), n(62, -50, 10), n(63, i64::MIN, 1)];
+    let mut v = base.clone();
+    humanize(&mut v, None, &HumanizeOptions { velocity: 127, timing: i64::MAX, duration: 1.0, ..Default::default() }, 3);
+    for (a, b) in base.iter().zip(&v) {
+        assert!(b.length >= 1 && (1..=127).contains(&b.velocity), "{b:?}");
+        assert!(b.start >= a.start.min(0), "{a:?} moved below where it may go: {b:?}");
+    }
+    let mut v = base.clone();
+    humanize(&mut v, None, &HumanizeOptions { velocity: 0, timing: -5, duration: f32::NAN, ..Default::default() }, 3);
+    assert_eq!(v, base, "negative timing and a NaN duration change nothing");
 }

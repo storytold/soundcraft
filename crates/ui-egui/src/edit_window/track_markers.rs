@@ -1,6 +1,7 @@
 //! Track markers: memory locations that belong to one track, drawn in a thin lane under that
 //! track's main playlist while View > Marker Displays > Track Lane is on. The lane is for the
 //! pointer; Memory Locations lists every track marker with its track for the keyboard.
+use super::input::snap;
 use super::layout::{sample_at, x_of};
 use super::{Color32, Rect, Sense, Session, SoundApp, Stroke, Tokens, Track, TrackKind, Ui, json, pos2, regular, rgb};
 use egui::Pos2;
@@ -75,6 +76,11 @@ fn bands<'a>(s: &Session, tl: Rect, markers: &'a [MemoryLocation]) -> Vec<Band<'
     out
 }
 
+/// The fill of a marker's band in its `colour`: the lane shows through, so the name on it reads.
+pub(crate) fn marker_band(colour: Color32) -> Color32 {
+    colour.gamma_multiply(0.35)
+}
+
 fn marker_colour(m: &MemoryLocation) -> Color32 {
     m.color.map_or(Color32::from_rgb(232, 200, 64), rgb)
 }
@@ -109,7 +115,7 @@ pub(super) fn marker_lane(app: &mut SoundApp, ui: &mut Ui, track: &Track, lane: 
         let first = b.markers[0];
         let col = marker_colour(first);
         let band = Rect::from_min_max(pos2(x0.max(lane.min.x - 1.0), lane.min.y + 2.0), pos2(x1.min(lane.max.x + 1.0), lane.max.y - 1.0));
-        painter.rect_filled(band, 0.0, col.gamma_multiply(0.35));
+        painter.rect_filled(band, 0.0, marker_band(col));
         // Start lines and names mark where markers begin without relying on colour.
         for m in &b.markers {
             painter.vline(x_of(&s, tl, m.start), band.y_range(), Stroke::new(2.0, marker_colour(m)));
@@ -141,7 +147,7 @@ pub(super) fn marker_lane(app: &mut SoundApp, ui: &mut Ui, track: &Track, lane: 
                     let _ = app.dialogs.open_edit_marker(&app.engine, b.markers[0].id);
                 }
                 _ => {
-                    let _ = app.run("markers.add", json!({"at": sample_at(&s, tl, p.x).max(0), "track": track.id.0}));
+                    let _ = app.run("markers.add", json!({"at": snap(&s, sample_at(&s, tl, p.x).max(0)), "track": track.id.0}));
                 }
             }
         } else if resp.clicked()
@@ -152,8 +158,8 @@ pub(super) fn marker_lane(app: &mut SoundApp, ui: &mut Ui, track: &Track, lane: 
             if b.markers.len() > 1 {
                 open_picker(ui, pick_id, b, lane);
             } else {
-                let command = if modifiers.alt { "markers.delete" } else { "markers.recall" };
-                let _ = app.run(command, json!({"number": b.markers[0].number}));
+                let marker = json!({"number": b.markers[0].number});
+                let _ = if modifiers.alt { app.run("markers.delete", marker) } else { app.recall_clicked_marker(marker) };
             }
         }
     }
@@ -194,7 +200,7 @@ fn band_label(painter: &egui::Painter, clip: Rect, b: &Band, left: f32, right: f
     }
 }
 
-pub(super) fn position_line(s: &Session, m: &MemoryLocation) -> String {
+pub(crate) fn position_line(s: &Session, m: &MemoryLocation) -> String {
     let at = s.format_position(m.start, s.edit.main_counter);
     crate::localized_format!("{name} at {at}.", name = m.name, at = at)
 }

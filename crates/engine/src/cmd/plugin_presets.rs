@@ -1,5 +1,6 @@
 //! Preset files of hosted plugins (`mix.plugin_presets`, `mix.load_plugin_preset`): VST3's `.vstpreset` and Audio
-//! Units' `.aupreset`. A file names its plugin, so a list goes by what the files say, not by how folders are named.
+//! Units' `.aupreset`, and the `.nam` files the Captured Amp plays. A preset file names its plugin, so a list goes by
+//! what the files say, not by how folders are named.
 use super::mix::{PluginSlot, linked_plugin_tracks, plugin_mut, plugin_ref, plugin_slot_index, track_plugin_slot};
 use super::plugin_params::pagination;
 use super::{CommandSpec, bad, has_selection, str_param};
@@ -22,7 +23,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "List Plugin Presets",
             [],
             None,
-            "{track?, slot: 0..9 | a..j | \"instrument\", folder?: look here instead of the standard preset folders, filter?: part of the path, offset?: 0, limit?: 200 (1..1000)} → {plugin, total, offset, limit, next_offset (null on the last page), presets: [{name, path}], folders: [searched], skipped: [{path, reason}]: the first 100 folders and files not looked at, skipped_total, truncated: true when there was too much to look at all of it}. The preset files (.vstpreset for VST3, .aupreset for Audio Units) made for the plugin in the slot. Looks up to eight folders down and follows no links to folders. Under automation roots a standard folder outside the read roots is skipped, and such a `folder` is an error. CLAP and built-in plugins have no preset files here.",
+            "{track?, slot: 0..9 | a..j | \"instrument\", folder?: look here instead of the standard preset folders, filter?: part of the path, offset?: 0, limit?: 200 (1..1000)} → {plugin, total, offset, limit, next_offset (null on the last page), presets: [{name, path}], folders: [searched], skipped: [{path, reason}]: the first 100 folders and files not looked at, skipped_total, truncated: true when there was too much to look at all of it}. The preset files (.vstpreset for VST3, .aupreset for Audio Units) made for the plugin in the slot; for the Captured Amp, `.nam` files. Looks up to eight folders down and follows no links to folders. Under automation roots a standard folder outside the read roots is skipped, and such a `folder` is an error. CLAP and other built-in plugins have no preset files here.",
             has_selection,
             list
         ),
@@ -31,7 +32,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Load Plugin Preset",
             [],
             None,
-            "{track?, slot: 0..9 | a..j | \"instrument\", path: a .vstpreset or .aupreset file} → {track, slot, plugin, preset, linked: [tracks whose linked insert took it too], skipped: linked tracks with another plugin there}. Replaces all the plugin's settings with the file's. The plugin is loaded once to try the preset, which can take seconds for a large one. A preset of another plugin, one the plugin refuses, or a plugin that can't be loaded is an error and changes nothing.",
+            "{track?, slot: 0..9 | a..j | \"instrument\", path: a .vstpreset or .aupreset file, or a .nam file for the Captured Amp} → {track, slot, plugin, preset, linked: [tracks whose linked insert took it too], skipped: linked tracks with another plugin there}. Replaces all the plugin's settings with the file's; the Captured Amp plays the file and keeps its levels. The plugin is loaded once to try the preset, which can take seconds for a large one. A preset of another plugin, one the plugin refuses, or a plugin that can't be loaded is an error and changes nothing.",
             has_selection,
             load
         ),
@@ -42,11 +43,15 @@ pub fn specs() -> Vec<CommandSpec> {
 enum Format {
     Vst3,
     Au,
+    /// An amp for the Captured Amp.
+    Nam,
 }
 
 impl Format {
     fn of(plugin: &str) -> std::result::Result<Self, String> {
-        if plugin.starts_with(soundcraft_vst3_host::ID_PREFIX) {
+        if soundcraft_dsp::keeps_file(plugin) {
+            Ok(Self::Nam)
+        } else if plugin.starts_with(soundcraft_vst3_host::ID_PREFIX) {
             Ok(Self::Vst3)
         } else if plugin.starts_with(soundcraft_au_host::ID_PREFIX) {
             if cfg!(target_os = "macos") { Ok(Self::Au) } else { Err(format!("Audio Units need macOS (`{plugin}`)")) }
@@ -61,6 +66,7 @@ impl Format {
         match self {
             Self::Vst3 => "vstpreset",
             Self::Au => "aupreset",
+            Self::Nam => "nam",
         }
     }
 
@@ -69,6 +75,7 @@ impl Format {
         match self {
             Self::Vst3 => soundcraft_vst3_host::PRESET_HEAD,
             Self::Au => MAX_PRESET_BYTES,
+            Self::Nam => 1,
         }
     }
 
@@ -77,6 +84,8 @@ impl Format {
         match self {
             Self::Vst3 => soundcraft_vst3_host::preset_is_for(data, plugin),
             Self::Au => soundcraft_au_host::preset_id(data).map(|id| id == plugin),
+            // Only the whole file shows whether it can be played, which loading it says.
+            Self::Nam => Some(true),
         }
     }
 }
@@ -180,6 +189,10 @@ fn load(e: &mut Engine, p: &Value) -> Result<Value> {
     let state = match format {
         Format::Vst3 => soundcraft_vst3_host::preset_state(&data).ok_or_else(|| refuse("damaged, or holds no plugin state"))?,
         Format::Au => data,
+        Format::Nam => {
+            soundcraft_dsp::plugins::captured_amp::Capture::read(&data).map_err(|why| refuse(&format!("can't be played: {why}")))?;
+            data
+        }
     };
     if state.len() > MAX_PRESET_BYTES {
         return Err(refuse("too large for a preset"));
@@ -199,7 +212,10 @@ fn load(e: &mut Engine, p: &Value) -> Result<Value> {
     for &track in std::iter::once(&t).chain(&linked) {
         let ins = plugin_mut(e.session_mut(), track, slot, LOAD)?;
         // Stored values are sent to the plugin after its state: the old ones would undo the preset.
-        ins.params.retain(|id, value| tried.plugin.param(id).filter(|v| v.is_finite()).map(|v| *value = v).is_some());
+        // A `.nam` file has none.
+        if !matches!(format, Format::Nam) {
+            ins.params.retain(|id, value| tried.plugin.param(id).filter(|v| v.is_finite()).map(|v| *value = v).is_some());
+        }
         ins.set_state_bytes(&state);
         ins.preset.clone_from(&preset);
         e.replace_plugin_state(track, index);

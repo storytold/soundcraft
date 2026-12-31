@@ -140,7 +140,8 @@ mod during_a_trim {
             frame(&ctx, &mut app, vec![]);
         }
         let body = ctx.data(|d| d.get_temp::<Rect>(Id::unique("soundcraft-midi-body"))).unwrap();
-        let rows = [(200.0, 40.0), (300.0, 60.0), (400.0, 80.0)];
+        // Below the header and the toolbar.
+        let rows = [(200.0, 90.0), (300.0, 110.0), (400.0, 130.0)];
         for (x, y) in rows {
             let at = pos2(body.left() + x, body.top() + y);
             frame(&ctx, &mut app, vec![Event::PointerMoved(at)]);
@@ -211,6 +212,33 @@ mod during_a_trim {
         app.midi.selected = vec![1];
         press(&ctx, &mut app, Key::Delete, 1);
         assert_eq!(notes(&app, clip).len(), 2, "Delete removes the selected note again");
+    }
+
+    #[test]
+    fn a_selection_box_let_go_over_the_mix_window_takes_no_note_along_later() {
+        let (ctx, mut app, clip, at) = holding_a_trim();
+        frame(&ctx, &mut app, vec![button(at, false)]);
+        let before = notes(&app, clip);
+        let body = ctx.data(|d| d.get_temp::<Rect>(Id::unique("soundcraft-midi-body"))).unwrap().min;
+        let drag = |app: &mut SoundApp, from: Pos2, to: Pos2| {
+            for event in [Event::PointerMoved(from), button(from, true), Event::PointerMoved(from.lerp(to, 0.5)), Event::PointerMoved(to)] {
+                frame(&ctx, app, vec![event]);
+            }
+        };
+        let corner = body + vec2(150.0, 170.0);
+        drag(&mut app, corner, corner + vec2(100.0, -40.0));
+        assert!(app.midi.band.is_some(), "a box is held");
+        app.run("window.mix", json!({"value": true})).unwrap();
+        frame(&ctx, &mut app, vec![button(corner, false)]);
+        app.run("window.edit", json!({"value": true})).unwrap();
+        frame(&ctx, &mut app, vec![]);
+        let (first, to) = (body + vec2(170.0, 90.0), body + vec2(420.0, 90.0));
+        drag(&mut app, first, to);
+        assert!(app.midi.drag.as_ref().is_some_and(|d| d.trim.is_none() && d.index == 0), "the first note is held, not its end");
+        frame(&ctx, &mut app, vec![button(to, false)]);
+        let after = notes(&app, clip);
+        assert!(!after.contains(&before[0]), "the note that is dragged moves");
+        assert!(before[1..].iter().all(|n| after.contains(n)), "no other note does: {before:?} to {after:?}");
     }
 }
 

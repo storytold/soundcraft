@@ -1,5 +1,7 @@
-use super::{Rect, Samples, Session, Track, TrackId, pos2};
+use super::{Arc, Pos2, Rect, Samples, Session, Track, TrackId, Ui, pos2};
 use soundcraft_engine::Engine;
+use soundcraft_engine::cmd::INSERT_SECTIONS;
+use soundcraft_model::ZoomState;
 
 pub const HEADER_W: f32 = 136.0;
 
@@ -11,26 +13,32 @@ const PLUGIN_COLUMN_W: f32 = 75.0;
 /// The track colour strip at the left of each track header.
 pub(super) const STRIP_W: f32 = 14.0;
 
-/// The row under the rulers that holds the column titles, when any column is shown.
+/// The strip under the rulers that holds the view selector and the column titles.
 pub(super) const COLUMN_TITLES_H: f32 = 16.0;
 
 /// An optional Edit-window column: view id, menu label, title and width.
 pub(super) type Column = (&'static str, &'static str, &'static str, f32);
 
-pub(super) const COLUMNS: [Column; 7] = [
-    ("instruments", "Instruments", "INSTRUMENT", PLUGIN_COLUMN_W),
-    ("inserts_ae", "Inserts A-E", "INSERTS A-E", PLUGIN_COLUMN_W),
-    ("inserts_fj", "Inserts F-J", "INSERTS F-J", PLUGIN_COLUMN_W),
-    ("sends_ae", "Sends A-E", "SENDS A-E", PLUGIN_COLUMN_W),
-    ("sends_fj", "Sends F-J", "SENDS F-J", PLUGIN_COLUMN_W),
-    ("io", "I/O", "I/O", 94.0),
-    ("comments", "Comments", "COMMENTS", COLUMN_W),
-];
+/// Every optional column, left to right.
+pub(super) fn columns() -> impl Iterator<Item = Column> {
+    let inserts = INSERT_SECTIONS.iter().map(|s| (s.id, s.label, s.title, PLUGIN_COLUMN_W));
+    std::iter::once(("instruments", "Instruments", "INSTRUMENT", PLUGIN_COLUMN_W)).chain(inserts).chain([
+        ("sends_ae", "Sends A-E", "SENDS A-E", PLUGIN_COLUMN_W),
+        ("sends_fj", "Sends F-J", "SENDS F-J", PLUGIN_COLUMN_W),
+        ("io", "I/O", "I/O", 94.0),
+        ("comments", "Comments", "COMMENTS", COLUMN_W),
+    ])
+}
+
+/// Whether column `id` holds insert slots.
+pub(super) fn is_insert_column(id: &str) -> bool {
+    INSERT_SECTIONS.iter().any(|s| s.id == id)
+}
 
 /// Optional Edit-window columns (View › Edit Window Views) that are switched on, left to right.
 pub fn edit_columns(s: &Session) -> Vec<Column> {
     let all = s.edit.flag("edit_view.all");
-    COLUMNS.into_iter().filter(|c| all || s.edit.flag(&format!("edit_view.{}", c.0))).collect()
+    columns().filter(|c| all || s.edit.flag(&format!("edit_view.{}", c.0))).collect()
 }
 
 /// The meter at the right of a track header: one bar per channel as Pro Tools draws it, at the
@@ -40,15 +48,15 @@ pub(super) const METER_W: f32 = 8.0;
 
 /// The width of a track header's meter for `channels` channels.
 pub fn meter_width(channels: usize) -> f32 {
-    let n = channels.clamp(1, soundcraft_mix::MAX_CHANNELS) as f32;
+    let n = channels.clamp(1, crate::METER_BARS) as f32;
     (2.0 + 2.5 * n + (n - 1.0)).max(METER_W)
 }
 
 /// How many bars a track's header meter has: its own channels, or the main output's for the
-/// master fader (as on its Mix window strip).
+/// master fader (as on its Mix window strip), up to [`crate::METER_BARS`].
 pub fn meter_channels(s: &Session, t: &Track) -> usize {
     let format = if t.kind == soundcraft_model::TrackKind::Master { s.main_format() } else { t.format };
-    format.channels().clamp(1, soundcraft_mix::MAX_CHANNELS)
+    format.channels().clamp(1, crate::METER_BARS)
 }
 
 /// The width of the track headers (without the optional columns). Like Pro Tools, it widens to fit
@@ -79,15 +87,24 @@ pub struct EditLayout {
     /// Follow-hold: the view was moved by something other than the playhead
     /// follow (a manual pan, scrollbar, universe jump, or programmatic
     /// scroll) during playback, so timeline auto-scroll stays paused until
-    /// the playhead is scrolled back into view (or the transport
-    /// stops/starts, or a scrolling mode is re-selected). Lets the timeline
-    /// be inspected anywhere while playing.
+    /// the transport stops/starts or a scrolling mode is re-selected; in Page
+    /// (and Center Playhead) scrolling the playhead back into view ends it
+    /// too, and in Continuous the playhead catching up with the middle of the
+    /// window does. Lets the timeline be inspected anywhere while playing.
     pub follow_hold: bool,
-    /// Session `zoom.scroll` seen by the last overlay frame, for telling our
+    /// Session `zoom.scroll` seen by the last follow frame, for telling our
     /// own follow jumps apart from outside view moves.
     pub last_scroll: Samples,
-    /// Follow target issued by the last overlay frame (`None` when none).
+    /// Follow target issued by the last follow frame (`None` when none).
     pub last_follow_to: Option<Samples>,
+    /// Session `zoom.samples_per_px` seen by the last follow frame: a zoom (pointer, key or
+    /// command) moves the scroll too, and that is no manual pan of Continuous scrolling.
+    #[serde(skip)]
+    pub(crate) followed_spp: Option<f64>,
+    /// Whether the playhead was left of the window's middle at the last follow frame: Continuous
+    /// scrolling resumes after a pan when it has caught up with the middle.
+    #[serde(skip)]
+    pub(crate) followed_behind: bool,
     #[serde(skip)]
     pub scroll_carry: f64,
     /// Last pointer position while the middle button owns timeline navigation.
@@ -96,18 +113,77 @@ pub struct EditLayout {
     /// Also suppress lane gestures on the release or cancellation frame.
     #[serde(skip)]
     pub(super) middle_pan_frame: bool,
+    /// The view, with `scroll_y`, in which a button held on the timeline went down.
+    #[serde(skip)]
+    pub(crate) press_view: Option<(ZoomState, f32)>,
+    /// After Playback: where the view and the playhead were at a stop, until the view shows the playhead.
+    #[serde(skip)]
+    pub(crate) stopped: Option<(Samples, Samples)>,
     /// The current swipe's movement per axis until either passes 6 points; it scrolls only along the larger.
     #[serde(skip)]
     pub(super) swipe: egui::Vec2,
+    /// The fingers on a touch screen that went down on the timeline.
+    #[serde(skip)]
+    pub(super) fingers: super::scroll::Fingers,
+    /// What was selected before the press on the timeline that goes on, and whether a pinch takes that press back.
+    #[serde(skip)]
+    pub(crate) selected_before: Option<(Vec<serde_json::Value>, bool)>,
     /// This frame's marker lines, worked out once for the window and every lane.
     #[serde(skip)]
     pub(super) marker_lines: super::overlay::MarkerLines,
+    /// Which zoom axis the active Option/Alt wheel/trackpad gesture owns.
+    #[serde(skip)]
+    pub(super) wheel_zoom: super::scroll::WheelZoom,
+    /// Which zoom axis the last finger swipe owned, kept through its OS inertia.
+    #[serde(skip)]
+    pub(super) wheel_zoom_swipe: super::scroll::WheelZoom,
+    /// Between the `Start` and `End` of a wheel/trackpad gesture (a mouse wheel has neither).
+    #[serde(skip)]
+    pub(super) in_touch: bool,
+    /// Whether the active scroll gesture switched to Shift horizontal panning mid-gesture.
+    #[serde(skip)]
+    pub(super) shift_pan: bool,
 }
 
 impl EditLayout {
     pub(crate) fn cancel_middle_pan(&mut self) {
         self.middle_pan = None;
         self.middle_pan_frame = false;
+        self.fingers.clear();
+    }
+
+    /// What is held down, and where a stop left the view, belong to the session that was replaced.
+    pub(crate) fn forget_presses(&mut self) {
+        (self.press_view, self.stopped, self.selected_before) = (None, None, None);
+        self.fingers.clear();
+    }
+
+    /// Drops the press once no button is held any more: a drag goes on while any button is down, also one pressed
+    /// elsewhere, and also after the window lost its focus. The frame of a release counts too: a click on a ruler moves
+    /// the playhead only in the next one. A new gesture ends the press.
+    pub(crate) fn release_presses(&mut self, input: &egui::InputState) {
+        if !(input.pointer.any_down() || input.pointer.any_released()) || crate::app::starts_gesture(input) {
+            self.press_view = None;
+        }
+    }
+
+    pub(super) fn note_press(&mut self, ui: &Ui, s: &Session, area: Rect) {
+        ui.input(|i| self.release_presses(i));
+        let pressed = ui.input(|i| i.pointer.press_origin().filter(|_| i.pointer.any_pressed()));
+        let on_top = |p: Pos2| ui.clip_rect().contains(p) && ui.ctx().layer_id_at(p).is_none_or(|layer| layer == ui.layer_id());
+        if pressed.is_some_and(|p| area.contains(p) && on_top(p)) {
+            self.press_view = Some((s.edit.zoom, self.scroll_y));
+        }
+    }
+
+    /// The session in the view of the press, and how far the tracks have gone up since: the view may change before the drag begins.
+    pub(super) fn at_press(&self, engine: &Engine) -> (Arc<Session>, f32) {
+        let mut s = engine.session_arc();
+        let Some((zoom, scroll_y)) = self.press_view else { return (s, 0.0) };
+        if zoom != s.edit.zoom {
+            Arc::make_mut(&mut s).edit.zoom = zoom;
+        }
+        (s, self.scroll_y - scroll_y)
     }
 
     pub(super) fn max_scroll_y(&self, view_h: f32) -> f32 {

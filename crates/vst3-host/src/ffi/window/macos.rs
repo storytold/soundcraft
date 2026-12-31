@@ -206,6 +206,12 @@ impl HostWindow {
         }
     }
 
+    pub fn set_title(&self, title: &str) {
+        if let Some(w) = self.get() {
+            w.setTitle(&NSString::from_str(title));
+        }
+    }
+
     /// The window exists and the user has not closed it (AppKit may have hidden it while the
     /// app is inactive). Before the delegate is set, the window's own visibility.
     pub fn is_open(&self) -> bool {

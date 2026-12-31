@@ -2,8 +2,9 @@
 //! else, through the insert's commands, as one undo step per gesture, and every control can be
 //! reached and read by its name.
 
+use super::midi_panel::finger;
 use egui::accesskit::Role;
-use egui::{Event, Key, Modifiers, PointerButton, Pos2, Rect, Shape, vec2};
+use egui::{Event, Key, Modifiers, PointerButton, Pos2, Rect, Shape, TouchPhase, vec2};
 use egui_kittest::{Harness, kittest::Queryable};
 use serde_json::json;
 use soundcraft_dsp::plugins::cleanq::dsp as q;
@@ -294,6 +295,22 @@ fn a_corner_shortcut_adds_its_band_by_click_or_drag() {
     let p = params(&h, track);
     assert_eq!((p["b03_on"], p["b03_type"]), (2.0, 2.0), "a high shelf where it was let go");
     assert!(p["b03_freq"] > 200.0 && p["b03_freq"] < 5000.0, "{}", p["b03_freq"]);
+}
+
+#[test]
+fn a_corner_shortcut_whose_finger_the_system_takes_back_adds_no_band_then_or_later() {
+    let (mut h, track) = harness();
+    let before = params(&h, track);
+    let [from, other] = ["Add a Low Cut", "Add a High Shelf"].map(|name| h.get_by_label(name).rect().center());
+    let to = graph(&h).center();
+    for (phase, pos) in [(TouchPhase::Start, from), (TouchPhase::Move, to), (TouchPhase::Cancel, to)] {
+        finger(&mut h, phase, pos);
+    }
+    // Held long enough to be a drag, which goes nowhere.
+    button(&mut h, other, PointerButton::Primary, true, Modifiers::NONE);
+    h.run_steps(60);
+    button(&mut h, other, PointerButton::Primary, false, Modifiers::NONE);
+    assert_eq!(changed(&before, &params(&h, track)), [""; 0]);
 }
 
 #[test]
