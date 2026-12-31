@@ -143,11 +143,9 @@ pub fn specs() -> Vec<CommandSpec> {
             s.edit.rulers = RULERS.iter().map(|r| r.to_string()).collect();
             Ok(json!({"rulers": s.edit.rulers}))
         }),
-        cmd!(noundo "view.ruler_minimal", "Minimal", ["View", "Rulers"], None, "{} — only the main time ruler and markers", always, |e, _| {
+        cmd!(noundo "view.ruler_minimal", "Minimal", ["View", "Rulers"], None, "{} — only the main time ruler", always, |e, _| {
             let s = e.session_mut();
-            let main = s.edit.main_counter.id().to_string();
-            s.edit.rulers = vec![main, "markers".into()];
-            sort_rulers(&mut s.edit.rulers);
+            s.edit.rulers = vec![s.edit.main_counter.id().to_string()];
             Ok(json!({"rulers": s.edit.rulers}))
         }),
         flag!("view.ruler_tempo_editor", "Tempo Editor", ["View", "Rulers", "Tempo"], "view.ruler.tempo_editor"),
@@ -329,8 +327,12 @@ mod tests {
         assert!(MARKER_RULERS.iter().all(|m| e.session().edit.rulers.iter().any(|r| r == m)));
         e.execute("view.ruler_all", &json!({})).unwrap();
         assert_eq!(e.session().edit.rulers.len(), RULERS.len());
-        e.execute("view.ruler_minimal", &json!({})).unwrap();
-        assert_eq!(e.session().edit.rulers, vec!["min_secs".to_string(), "markers".to_string()]);
+        for main in ["min_secs", "bars_beats"] {
+            e.execute("view.main_counter", &json!({"format": main})).unwrap();
+            e.execute("view.ruler_all", &json!({})).unwrap();
+            e.execute("view.ruler_minimal", &json!({})).unwrap();
+            assert_eq!(e.session().edit.rulers, [main]);
+        }
     }
 
     #[test]
