@@ -445,3 +445,74 @@ fn a_monitored_input_is_heard_while_a_start_waits_for_the_other_tracks() {
     }
     assert!(held > 0, "some starts waited");
 }
+
+/// A MIDI output plays its notes with the audio, each once, also when a start or a jump waits for the helpers.
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+#[test]
+fn a_midi_output_plays_with_the_audio_when_a_start_waits() {
+    use crate::sync_clock::{DeviceTiming, Publisher, View};
+    use soundcraft_model::MidiOutput;
+    let from = RATE;
+    let (mut s, ids) = song();
+    let src = SourceId(2000);
+    let audio = craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.2; 3 * RATE as usize]] };
+    s.pool.insert(src, Arc::new(SourceAudio::new(audio)));
+    for id in ids {
+        let t = s.track_mut(id).unwrap();
+        t.mixer.inserts.fill(None);
+        t.playlist_mut().unwrap().clips.iter_mut().for_each(|c| *c = Clip::audio(c.id, "c", src, 0, 0, 3 * RATE));
+    }
+    let t = s.add_track(TrackKind::Midi, ChannelFormat::Stereo, None);
+    // At 120 bpm a tick is 25 samples: a note at the start, and 100 and 12,000 samples after it.
+    let note = |tick, pitch| soundcraft_midi::Note { pitch, velocity: 100, release_velocity: 64, channel: 0, start: tick, length: 48 };
+    let notes = vec![note(from / 25, 60), note(from / 25 + 4, 62), note(from / 25 + 480, 64)];
+    let clip = s.new_clip_id();
+    let seq = soundcraft_midi::Sequence { notes, ..Default::default() };
+    s.track_mut(t).unwrap().playlist_mut().unwrap().clips.push(Clip::midi(clip, "m", 0, 3 * RATE, seq));
+    MidiOutput::store(&mut s.edit, t, Some(MidiOutput { device: "DIN", channel: 0 }));
+    let mut waited = 0;
+    for (device, frames, rolling) in [(48_000.0, 256, false), (48_000.0, 1_024, true), (44_100.0, 256, true), (44_100.0, 3_000, false)] {
+        let mut p = Pair::new(&s);
+        let one = &mut p.0[1];
+        one.st.device_rate = device;
+        let view = View::default();
+        one.tx.send(Cmd::Clock(Some(Publisher::new(view.clone(), Arc::default())))).unwrap();
+        let start = Instant::now();
+        let mut heard: Vec<f32> = Vec::new();
+        let mut fill = |one: &mut One| {
+            one.st.device_timing = Some(DeviceTiming::new(start, Some(Duration::ZERO), heard.len()));
+            let mut out = vec![0.0f32; 2 * frames];
+            one.st.fill(&mut out, 2);
+            heard.extend(out.iter().step_by(2));
+            heard.len()
+        };
+        if rolling {
+            one.tx.send(Cmd::Play { id: 0, from: 0, end: None, looped: None }).unwrap();
+        }
+        let asked = (0..10).map(|_| fill(one)).last().unwrap();
+        // No time to get anything ready within a callback, so the start waits for the helpers.
+        one.st.ahead_patience = Some(Duration::ZERO);
+        one.tx.send(if rolling { Cmd::Locate(from) } else { Cmd::Play { id: 1, from, end: None, looped: None } }).unwrap();
+        while fill(one) < asked + (device * 0.6) as usize {
+            std::thread::sleep(Duration::from_micros(300));
+        }
+        let sounds = asked + heard[asked..].iter().position(|x| x.abs() > 0.05).unwrap();
+        waited += usize::from(sounds > asked + 8);
+        let (timeline, mut encoder) = (view.lock().unwrap(), crate::track_midi::TrackMidi::boxed("DIN"));
+        let (mut struck, mut at) = (Vec::new(), start);
+        while at < start + Duration::from_secs_f64(heard.len() as f64 / device) {
+            if let Some(b) = timeline.read(at, true, 0).0 {
+                encoder.update(b, at, &s, &mut |due, m| {
+                    if m[0] & 0xf0 == 0x90 && m[2] > 0 {
+                        struck.push((m[1], due.saturating_duration_since(start).as_secs_f64() - sounds as f64 / device));
+                    }
+                });
+            }
+            at += Duration::from_micros(250);
+        }
+        let expected = [(60, 0.0), (62, 100.0 / 48_000.0), (64, 0.25)];
+        let right = struck.len() == 3 && struck.iter().zip(expected).all(|(a, b)| a.0 == b.0 && (a.1 - b.1).abs() < 0.0005);
+        assert!(right, "{device} Hz, {frames} frames, rolling {rolling}: notes at {struck:.4?} s from the first audio");
+    }
+    assert!(waited > 0, "some starts waited");
+}

@@ -641,6 +641,8 @@ impl Ahead {
         self.drop_stale(lane);
         if lane.filled() == 0
             && let Some(mut back) = take(&lane.back)
+            // Else a block arrived between the look at the ring and the lock: it plays first.
+            && lane.filled() == 0
         {
             lane.active.store(false, Ordering::Release);
             if std::mem::take(&mut back.reset) || back.epoch != self.epoch {
@@ -938,7 +940,9 @@ impl MixEngine {
     /// Whether the instrument of an audition was with the helpers in the last block, and so has not heard it yet. The
     /// host leaves it in [`MixEngine::audition`]: that calls the track back.
     pub fn audition_waits(&self, s: &Session, a: &Audition) -> bool {
-        self.strips.get(&a.track).is_some_and(|st| st.away && !st.lost) && s.track(a.track).is_some_and(is_live)
+        // A track that has no strip yet gets it once the helpers let the new session in.
+        let waits = self.strips.get(&a.track).map_or_else(|| !self.is_synced(s), |st| st.away && !st.lost);
+        waits && s.track(a.track).is_some_and(is_live)
     }
 
     /// Whether tracks are rendered ahead.

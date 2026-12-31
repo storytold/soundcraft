@@ -390,6 +390,9 @@ pub(crate) struct AudioState {
     /// are, and how many are still to be played (fractional).
     #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
     old_tail: Option<(Rendered, f64)>,
+    /// Session frames of silence that wait to be played before a start that was held for the helpers.
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+    held: f64,
     pub(crate) mix: MixEngine,
     /// The playhead: the next frame out.
     pos: Samples,
@@ -670,6 +673,8 @@ impl AudioState {
             rendered: None,
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
             old_tail: None,
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+            held: 0.0,
             pos: 0,
             next: 0,
             rounds_ahead: 0,
@@ -1601,6 +1606,7 @@ impl AudioState {
         #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
         {
             self.old_tail = None;
+            self.held = 0.0;
         }
     }
 
@@ -1736,6 +1742,10 @@ impl AudioState {
                     self.mix.clear_hardware_output(n);
                 }
                 self.queue(n);
+                #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+                {
+                    self.held += n as f64;
+                }
                 return;
             }
             if self.playing {
@@ -2130,7 +2140,8 @@ impl AudioState {
     /// Taken before it renders.
     #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
     fn presentation(&mut self, frames: usize, speed: f64, step: f64) -> Option<super::sync_clock::Presentation> {
-        let sample = if self.playing { self.next_out() } else { self.pos as f64 };
+        // What a start that waits plays first is silence from before its position.
+        let sample = if self.playing { self.next_out() + self.held } else { self.pos as f64 };
         let clock = self.clock.as_mut()?;
         let origin = *clock.origin.get_or_insert(sample.floor() as i64);
         let (heard_at, lead) = match self.device_timing {
@@ -2187,6 +2198,21 @@ impl AudioState {
     #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
     fn publish_presentation(&mut self, block: Option<super::sync_clock::Presentation>, frames: usize, step: f64) {
         let (Some(clock), Some(mut block)) = (&self.clock, block) else { return };
+        if self.held > 0.0 {
+            // Nothing is told of a start before it is heard: the outputs would play its first notes ahead of the audio.
+            self.old_tail = None;
+            let at = (whole(self.held / step).ceil() as usize).min(frames);
+            let into = at as f64 * step - self.held;
+            self.held = (self.held - frames as f64 * step).max(0.0);
+            if at == frames {
+                return;
+            }
+            block.sample += into;
+            block.limit = whole(block.sample + (frames - at) as f64 * step);
+            block.heard_at = self
+                .device_timing
+                .map_or_else(|| super::sync_clock::shift(block.heard_at, at as f64 / self.device_rate), |t| t.heard_instant(self.device_rate, at));
+        }
         if let Some(((generation, sample_rate, system_delay_samples), left)) = self.old_tail {
             let at = (whole(left / step).ceil() as usize).min(frames);
             let limit = whole(block.sample + at as f64 * step);
