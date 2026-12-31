@@ -1153,7 +1153,7 @@ pub fn read_aaf<F: Read + Seek>(file: F, options: &AafOptions, media: &mut dyn M
         let items =
             if seg.is(CLASS_SEQUENCE) { b.store.vector(&seg, PID_SEQUENCE_COMPONENTS, "sequence components", true)? } else { vec![seg.clone()] };
         let mut cursor = 0i64;
-        let mut formats = Vec::new();
+        let mut channels = None;
         let mut clips = Vec::new();
         for item in items {
             count += 1;
@@ -1180,9 +1180,7 @@ pub fn read_aaf<F: Read + Seek>(file: F, options: &AafOptions, media: &mut dyn M
             }
             let source = b.sources.iter().find(|s| s.key == sid).ok_or_else(|| fail("source missing"))?;
             let level = levels.line(level, cursor, rr, source.sample_rate)?;
-            if !formats.contains(&source.channels) {
-                formats.push(source.channels);
-            }
+            channels.get_or_insert(source.channels);
             let source_name = source.name.clone();
             let clip_name = item
                 .bytes::<32>(PID_SOURCE_ID, "SourceID")
@@ -1204,11 +1202,8 @@ pub fn read_aaf<F: Read + Seek>(file: F, options: &AafOptions, media: &mut dyn M
         if seg.is(CLASS_SEQUENCE) && seg.length()? != cursor {
             return Err(fail("Sequence declared length differs from components"));
         }
-        if formats.len() > 1 {
-            return Err(fail(format!("Mixed channel layouts in track: {name}")));
-        }
-        let channels = match formats.first() {
-            Some(c) => *c,
+        let channels = match channels {
+            Some(c) => c,
             None => {
                 b.warnings.push(format!("Empty track {name}: mono layout assumed"));
                 1
@@ -1238,6 +1233,7 @@ pub fn read_aaf<F: Read + Seek>(file: F, options: &AafOptions, media: &mut dyn M
         warnings: b.warnings,
     };
     plan.settle_rate(options.session_rate);
+    plan.settle_layouts()?;
     Ok(plan)
 }
 
@@ -1344,9 +1340,7 @@ fn turnover_plan(cut: turnover::Turnover, options: &AafOptions, media: &mut dyn 
                 }
                 continue;
             };
-            if channels.replace(src.channels).is_some_and(|prev| prev != src.channels) {
-                return Err(fail(format!("Mixed channel layouts in track: {}", t.name)));
-            }
+            channels.get_or_insert(src.channels);
             let name = if c.name.is_empty() { src.name.clone() } else { c.name };
             clips.push(ImportClip {
                 name,
@@ -1380,6 +1374,7 @@ fn turnover_plan(cut: turnover::Turnover, options: &AafOptions, media: &mut dyn 
         warnings,
     };
     plan.settle_rate(options.session_rate);
+    plan.settle_layouts()?;
     Ok(plan)
 }
 
