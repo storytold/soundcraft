@@ -27,6 +27,9 @@ impl SoundApp {
         // What Undo changed, and where the last edit went, was the old session's too.
         self.history_moves.clear();
         self.instrument_panel_step = None;
+        // They name plugins of the old session.
+        self.unasked.clear();
+        self.stayed_open_for.clear();
         // Note indices and gestures belong to the old session's clips (#443); every document
         // replacement (run, Recover, a session the browser read) goes through here.
         self.midi = midi_editor::MidiEditorState::default();
@@ -129,6 +132,8 @@ impl SoundApp {
         // (what replaces a recovery copy is all there)
         if work {
             self.capture_plugin_states();
+            // (the next save says it: not every two minutes)
+            self.unasked.clear();
         }
         if self.has_unsaved_changes() || self.take_plan.is_some() || replacing {
             // Not waited for: writing a big session, or to a slow disk, would stop the window that long.

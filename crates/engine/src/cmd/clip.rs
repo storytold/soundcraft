@@ -1,6 +1,7 @@
 //! Clip menu commands.
 use super::more_util::{render_stretched, replace_clip};
 use super::{CommandSpec, always, bad, clip_ids_param, f64_or, has_range, has_selection, i64_or, position_param, str_param, track_param};
+use soundcraft_dsp::follow::part;
 use soundcraft_model::{Clip, ClipContent, ClipId, Session, TrackId};
 use soundcraft_time::{Range, Samples, TICKS_PER_QUARTER};
 
@@ -125,9 +126,10 @@ pub fn specs() -> Vec<CommandSpec> {
         )),
         cmd!("clip.gain_render", "Render", ["Clip", "Clip Gain"], None, "{clips?}", has_selection, |e, p| {
             let ids = clip_ids_param(e, "clip.gain_render", p)?;
+            let all = ids.len().max(1) as f32;
             let mut n = 0;
-            for id in &ids {
-                if crate::io::render_clip_gain(e, "clip.gain_render", *id, false)? {
+            for (i, id) in ids.iter().enumerate() {
+                if part(i as f32 / all, (i + 1) as f32 / all, || crate::io::render_clip_gain(e, "clip.gain_render", *id, false))? {
                     n += 1
                 }
             }
