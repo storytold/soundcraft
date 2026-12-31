@@ -122,10 +122,11 @@ available.
   clips left it down, then All Notes Off on each channel used.
 - **Locate and loop** while playing send the Note-Offs and pedal up, but no All Notes Off.
 - A note whose clip is edited or deleted while it sounds still ends when it was due to.
-- **Mute** on a MIDI track, a solo on another track (unless this one is Solo Safe) and mute
-  automation stop the track's output and end its sounding notes. On an instrument track, Mute and
-  solo act on the audio only, so its MIDI output keeps playing; set its output to **No MIDI
-  output** to silence it.
+- **Mute** on a MIDI or instrument track, a solo on another track (unless this one is Solo Safe) and
+  mute automation stop the track's MIDI output and end its sounding notes. So do Mute and mute
+  automation on the track's VCA Master.
+- To hear your synth through an audio or aux track and solo that track, make the track that plays the
+  synth Solo Safe, or solo it too.
 - **Changing a track's port or channel while playing**, and muting it, making it inactive or
   deleting it, ends its sounding notes on the old port and channel; if no other track plays
   there, the sustain pedal goes up there too. A track that starts playing to a port and channel

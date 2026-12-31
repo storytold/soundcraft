@@ -1465,6 +1465,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "craft-browse"
+version = "0.1.0"
+source = "git+https://github.com/storytold/craft-libs?rev=2583574b78016f3be7f54336f52cf62546833370#2583574b78016f3be7f54336f52cf62546833370"
+dependencies = [
+ "craft-docpath",
+ "craft-host",
+ "craft-i18n",
+ "craft-platform",
+ "craft-settings",
+ "craft-theme",
+ "serde",
+]
+
+[[package]]
 name = "craft-cfb"
 version = "0.1.0"
 source = "git+https://github.com/storytold/craft-libs?rev=2583574b78016f3be7f54336f52cf62546833370#2583574b78016f3be7f54336f52cf62546833370"
@@ -2243,6 +2257,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ce6e4c961d6cd6c9a86db418387425e8bdeaf05b3c8bc1411e6dca4c252f1453"
 dependencies = [
  "hybrid-array",
+]
+
+[[package]]
+name = "ctrlc"
+version = "3.5.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9e3856ec917bc75acd6f710368fe26b352b5d274c20642d2c0a3ee620e27f818"
+dependencies = [
+ "dispatch2",
+ "nix",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -6815,6 +6840,7 @@ dependencies = [
  "clap_mangen",
  "craft-atomic",
  "craft-audio",
+ "ctrlc",
  "log",
  "same-file",
  "serde",
@@ -6823,6 +6849,7 @@ dependencies = [
  "soundcraft-clap-host",
  "soundcraft-dsp",
  "soundcraft-engine",
+ "soundcraft-playback",
  "soundcraft-vst3-host",
  "thiserror 2.0.24",
 ]
@@ -6855,6 +6882,7 @@ dependencies = [
  "craft-scraft-format",
  "craft-xml",
  "icu_normalizer",
+ "image",
  "log",
  "nix",
  "objc2-foundation 0.3.2",
@@ -6975,6 +7003,7 @@ dependencies = [
  "craft-audio",
  "craft-automation",
  "craft-behavior",
+ "craft-browse",
  "craft-control",
  "craft-fonts-build",
  "craft-host",

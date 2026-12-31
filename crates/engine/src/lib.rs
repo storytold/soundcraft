@@ -31,6 +31,7 @@ pub use io::managed;
 pub mod no_input;
 pub mod plugin_catalog;
 pub mod plugin_scan;
+pub mod plugin_thumbnails;
 pub mod record_safe;
 pub mod recovery;
 pub mod score;
@@ -772,6 +773,7 @@ struct HeldInputs {
 }
 
 pub use cmd::midi_clipboard::NoteClipboard;
+pub use cmd::view::{MIDI_ZOOM_KEY, midi_zoom};
 /// A take recording placed. Undo hands out the ids of what it takes back again, so a take goes by a
 /// number of its own.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -931,6 +933,9 @@ pub struct Engine {
     /// file has: a track ID from here up may no longer be the saved file's track of that ID. Undo and
     /// Redo alone change nothing here. Recovered work starts at 0: its file is an older session.
     id_floor: u64,
+    /// What the session's file held when this session was last opened from it or saved to it, for
+    /// [`io::changed_on_disk`].
+    pub(crate) file_seen: Option<blake3::Hash>,
     /// `is_dirty` as of a revision.
     dirty_at: Cell<(u64, bool)>,
     /// Gesture key for undo coalescing (see `execute_merged`).
@@ -1118,6 +1123,9 @@ fn open_with_view_in_range(s: &mut Session) {
     z.samples_per_px = z.samples_per_px.clamp(cmd::view::MIN_SPP, cmd::view::MAX_SPP);
     z.waveform_zoom = z.waveform_zoom.clamp(cmd::view::MIN_WAVEFORM_ZOOM, cmd::view::MAX_WAVEFORM_ZOOM);
     z.scroll = z.scroll.clamp(0, soundcraft_time::MAX_POSITION);
+    if let Some(m) = s.edit.values.get_mut(cmd::view::MIDI_ZOOM_KEY) {
+        *m = f64::from(cmd::view::clamp_midi_zoom(*m));
+    }
 }
 
 /// Options > Monitor Input on Record-Enabled Tracks always starts off: a saved "on" is ignored,
@@ -1126,6 +1134,24 @@ fn open_with_view_in_range(s: &mut Session) {
 fn open_with_armed_input_monitoring_off(s: &mut Session) {
     if s.edit.flag(soundcraft_mix::MONITOR_ARMED_INPUT) {
         s.edit.set_flag(soundcraft_mix::MONITOR_ARMED_INPUT, false);
+    }
+}
+
+/// Pre-PR Mod Delay inserts store only the left side's settings and no `link` toggle. Copy each
+/// stored left value into its missing right partner so the window and any `link` automation match
+/// what already plays.
+pub(crate) fn upgrade_legacy_mod_delays(s: &mut Session) {
+    for t in &mut s.tracks {
+        for ins in t.mixer.inserts.iter_mut().flatten() {
+            if ins.params.contains_key("link") {
+                continue;
+            }
+            for (left, right) in soundcraft_dsp::linked_side_pairs(&ins.plugin) {
+                if let Some(&v) = ins.params.get(left) {
+                    ins.params.entry(right.to_string()).or_insert(v);
+                }
+            }
+        }
     }
 }
 
@@ -1170,6 +1196,7 @@ impl Engine {
     pub fn new(mut session: Session) -> Self {
         install_panic_hook();
         no_input::upgrade_legacy_inputs(&mut session);
+        upgrade_legacy_mod_delays(&mut session);
         folders::normalize_folder_order(&mut session);
         open_with_zoom_toggle_off(&mut session);
         open_with_view_in_range(&mut session);
@@ -1220,6 +1247,7 @@ impl Engine {
             dirty: false,
             file_replaced: false,
             id_floor: u64::MAX,
+            file_seen: None,
             dirty_at: Cell::new((0, false)),
             merge_key: None,
             merge_hold: None,
@@ -1317,6 +1345,11 @@ impl Engine {
         self.plugin_marks.sync_saved_folders();
         disk_cache::load(dir);
         self.settings_dir = Some(dir.to_path_buf());
+    }
+
+    /// The settings folder given to [`Engine::set_settings_dir`], when there is one.
+    pub fn settings_dir(&self) -> Option<&std::path::Path> {
+        self.plugin_marks.dir()
     }
 
     /// Changes `plugins.*` commands (and inserts, which note recent plugins) have made through this engine, and the
@@ -1539,6 +1572,12 @@ impl Engine {
         &mut Arc::make_mut(&mut self.doc).edit.zoom
     }
 
+    /// Like `zoom_mut`, for view-only entries in `edit.values` without bumping `revision`.
+    pub(crate) fn view_values_mut(&mut self) -> &mut std::collections::BTreeMap<String, f64> {
+        self.dirty = true;
+        &mut Arc::make_mut(&mut self.doc).edit.values
+    }
+
     /// Replace the whole document (open / new); clears history. A session saved before "no
     /// input" existed is upgraded ([`no_input::upgrade_legacy_inputs`]), and one whose folder
     /// members don't directly follow their folder is put back in order
@@ -1548,6 +1587,7 @@ impl Engine {
         self.protect_recovered_streams = false;
         self.recovered = None;
         no_input::upgrade_legacy_inputs(&mut s);
+        upgrade_legacy_mod_delays(&mut s);
         folders::normalize_folder_order(&mut s);
         open_with_zoom_toggle_off(&mut s);
         open_with_view_in_range(&mut s);
@@ -1592,6 +1632,7 @@ impl Engine {
         self.dirty = false;
         self.file_replaced = false;
         self.id_floor = u64::MAX;
+        self.file_seen = None;
         self.serial = next_session_serial();
         self.disk_trouble_at_open = soundcraft_mix::disk_trouble();
     }
@@ -1699,11 +1740,20 @@ impl Engine {
     /// this session was opened from or saved to, only a save brings the rest back.
     /// In the browser a save is a download, which replaces nothing.
     pub(crate) fn wrote_other_session(&mut self, file: &std::path::Path) {
-        if !cfg!(target_arch = "wasm32") && self.path.as_ref().is_some_and(|own| io::same_path(std::path::Path::new(own), file)) {
+        if self.saw_own_file(file) {
             self.file_replaced = true;
             // (the app autosaves on a new revision)
             self.revision = self.revision.wrapping_add(1);
         }
+    }
+    /// Call after a command wrote `file`: when that is this session's own file, the next save doesn't
+    /// take that for a change made elsewhere. Returns whether it is.
+    pub(crate) fn saw_own_file(&mut self, file: &std::path::Path) -> bool {
+        let own = !cfg!(target_arch = "wasm32") && self.path.as_ref().is_some_and(|own| io::same_path(std::path::Path::new(own), file));
+        if own {
+            self.file_seen = io::held_by(file);
+        }
+        own
     }
     pub fn mark_clean(&mut self) {
         self.dirty = false;
@@ -2032,6 +2082,14 @@ impl Engine {
         self.undo.drain(..excess - from_redo);
     }
 
+    /// Undo or Redo keeps the solo mode in effect: solos the document it restores held outside PFL
+    /// (whose own mode was `restored`) don't come back into PFL, as a switch to PFL clears them.
+    fn keep_pfl_clear(&mut self, restored: Option<soundcraft_mix::ListenMode>) {
+        if cmd::afl_pfl::history_brings_solos_into_pfl(&self.doc, restored) {
+            cmd::afl_pfl::clear_for_pfl(Arc::make_mut(&mut self.doc), restored);
+        }
+    }
+
     /// Restore the previous document while retaining current edit mode, tool, view, Options and Setup
     /// settings, tracks' MIDI settings and live input flags (and, during a record pass, the inputs of
     /// the audio tracks being recorded).
@@ -2048,6 +2106,7 @@ impl Engine {
         let cur = std::mem::replace(&mut self.doc, h.doc);
         let gens = std::mem::replace(&mut self.state_gens, h.gens);
         let takes = std::mem::replace(&mut self.takes, h.takes);
+        let listen_restored = soundcraft_mix::listen_mode(&self.doc);
         self.zoom_fit.forget_gone(&cur, &self.doc);
         self.clipboard.forget_gone_tracks(&self.doc, true);
         self.keep_edit_mode(&cur);
@@ -2055,6 +2114,7 @@ impl Engine {
         self.forget_dropped_plugins(&cur, &gens);
         let restored = self.with_frozen_tracks();
         let (before, after) = self.keep_options(&cur, &h.before, &h.after, &mut h.midi_moved);
+        self.keep_pfl_clear(listen_restored);
         if let Some(restored) = restored {
             self.settle_restored(restored);
         }
@@ -2083,6 +2143,7 @@ impl Engine {
         let cur = std::mem::replace(&mut self.doc, h.doc);
         let gens = std::mem::replace(&mut self.state_gens, h.gens);
         let takes = std::mem::replace(&mut self.takes, h.takes);
+        let listen_restored = soundcraft_mix::listen_mode(&self.doc);
         self.zoom_fit.forget_gone(&cur, &self.doc);
         self.clipboard.forget_gone_tracks(&self.doc, true);
         self.keep_edit_mode(&cur);
@@ -2090,6 +2151,7 @@ impl Engine {
         self.forget_dropped_plugins(&cur, &gens);
         let restored = self.with_frozen_tracks();
         let (after, before) = self.keep_options(&cur, &h.after, &h.before, &mut h.midi_moved);
+        self.keep_pfl_clear(listen_restored);
         if let Some(restored) = restored {
             self.settle_restored(restored);
         }
@@ -2185,6 +2247,23 @@ impl Engine {
         let covered = self.doc.edit.timeline_selection;
         if let Some(step) = self.undo.last_mut().filter(|step| step.doc.edit.timeline_selection == covered) {
             step.played_to = Some(covered);
+        }
+    }
+
+    /// [`Engine::note_pass`] for a take that is placed only after Stop moved the selection to `left`
+    /// ([`Engine::follow_playback`]): its Undo goes back to `covered`, the edit and timeline selections of the pass.
+    pub fn note_late_pass(&mut self, covered: (Range, Range), left: Range) {
+        if self.doc.edit.timeline_selection != left {
+            return self.note_pass();
+        }
+        if let Some(step) = self.undo.last_mut().filter(|step| step.doc.edit.timeline_selection == left) {
+            let edit = &mut Arc::make_mut(&mut step.doc).edit;
+            // An edit selection made since Stop stays: unlinked, the timeline's doesn't move with it.
+            if edit.selection == left {
+                edit.selection = covered.0;
+            }
+            edit.timeline_selection = covered.1;
+            step.played_to = Some(left);
         }
     }
 

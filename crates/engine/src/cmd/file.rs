@@ -76,8 +76,11 @@ pub fn specs() -> Vec<CommandSpec> {
             e.session_mut().comments = comments;
             Ok(json!({}))
         }),
-        cmd!(noundo "session.revert", "Revert Session to Saved...", ["File"], None, "{}", |e| if e.path.is_some() { Ok(()) } else { Err("the session has not been saved".into()) }, |e, _| {
+        cmd!(noundo "session.revert", "Revert Session to Saved...", ["File"], None, "{replace?: false}", |e| if e.path.is_some() { Ok(()) } else { Err("the session has not been saved".into()) }, |e, p| {
             let path = e.path.clone().ok_or_else(|| bad("session.revert", "the session has not been saved"))?;
+            if e.is_dirty() && !cmd::flag_param(p, "session.revert", "replace")? {
+                return Err(bad("session.revert", "the open session has unsaved changes: pass `replace: true` to discard them"));
+            }
             // Reloading the saved file keeps the same session's track IDs, so copied track markers whose track
             // ID is still the saved file's track stay. Not when the file was written over with something else,
             // nor for an ID that Undo made free for another track since the save.
@@ -339,6 +342,10 @@ pub(super) fn refuse_replacing(e: &Engine, id: &str, file: &std::path::Path, p: 
     crate::file_access::check_write(file).map_err(EngineError::Io)?;
     if crate::io::replaces(e, id, file) && !bool_or(p, "replace", false) {
         return Err(bad(id, format!("{} already exists: pass `replace: true` to replace it", file.display())));
+    }
+    if !bool_or(p, "replace", false) && crate::io::changed_on_disk(e, id, file) {
+        let why = "was changed outside this session since it was last opened or saved";
+        return Err(bad(id, format!("{} {why}: pass `replace: true` to replace it, or save under another name", file.display())));
     }
     Ok(())
 }

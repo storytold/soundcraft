@@ -3458,6 +3458,38 @@ fn an_aaf_that_ends_like_an_omf_is_still_read_as_aaf() {
     assert_eq!(p["tracks"][0]["importable"], true, "{p}");
 }
 
+/// A stereo WAV at a rate no session has is left out, and the mono WAV on the same track comes in, by both readers.
+/// Two layouts that could both come in are still refused.
+#[test]
+fn a_file_that_is_left_out_does_not_count_as_a_second_layout_on_its_track() {
+    use craft_aaf::{model::Document, time::FrameRate, time::Tick};
+    struct Files(u32);
+    impl MediaResolver for Files {
+        fn resolve(&mut self, locator: &std::path::Path) -> Result<MediaInfo, MediaError> {
+            let odd = locator.ends_with("Odd.wav");
+            let (channels, sample_rate) = if odd { (2, self.0) } else { (1, 48_000) };
+            Ok(MediaInfo { path: locator.to_string_lossy().into(), relinked_from: None, channels, frames: u64::from(sample_rate), sample_rate })
+        }
+    }
+    for (rate, comes_in) in [(4_000, true), (48_000, false)] {
+        for items in [vec![cut(0, 0, 10), cut(1, 0, 10)], vec![cut(1, 0, 10), cut(0, 0, 10)]] {
+            let f = DocAaf::new();
+            let mut odd = f.source("Odd.wav", 1, false);
+            (odd.sample_rate, odd.channels, odd.file_channels, odd.length) = (rate, 2, 2, Tick::from_units(rate.into(), rate.into()));
+            let sources = vec![odd, f.source("Voice.wav", 48_000, false)];
+            f.write(&Document { compositions: vec![sound_composition("Song", FrameRate::FPS_25, items)], sources, ..Default::default() });
+            let options = AafOptions { composition: None, base_dir: &f.dir, default_name: "Song", session_rate: None };
+            let open = || std::fs::File::open(f.path()).unwrap();
+            for plan in [read_turnover_from(open(), &options, &mut Files(rate)), read_aaf(open(), &options, &mut Files(rate))] {
+                match plan {
+                    Ok(p) => assert_eq!((comes_in, p.tracks[0].channels, p.tracks[0].clips.len()), (true, 1, 1), "{:?}", p.warnings),
+                    Err(e) => assert!(!comes_in && e.to_string().contains("Mixed channel layouts"), "{e}"),
+                }
+            }
+        }
+    }
+}
+
 /// Takes every locator as a stereo WAV, so a damaged copy is read as far as it goes.
 struct AnyMedia;
 impl MediaResolver for AnyMedia {
