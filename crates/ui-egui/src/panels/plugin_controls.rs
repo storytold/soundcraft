@@ -2,29 +2,44 @@
 //! control edits its parameter as a row of the parameter list does.
 
 use egui::{Align2, Color32, CornerRadius, Pos2, Rect, Sense, Stroke, StrokeKind, Vec2, pos2, vec2};
-use soundcraft_dsp::{ParamInfo, PluginInfo};
+use soundcraft_dsp::{ParamInfo, PluginInfo, Unit};
 
 use super::plugins::{ParamAt, edit_param, value_text};
 use super::{SoundApp, Tokens, Ui, bold, regular};
 use crate::knob::Knob;
 use crate::localization::text;
-use crate::skin::Skin;
+use crate::skin::{self, Skin};
 use crate::theme::{is_light, mono};
 use crate::widgets::{focus_ring, shade};
 
 /// The parameter values a window shows.
 pub(super) type Values = std::collections::BTreeMap<String, f32>;
 
-/// The box a value stands in, number and unit together, as `skin` or the theme draws it. The Flat look has no box.
-fn value_box(p: &egui::Painter, rect: Rect, value: &str, skin: Option<&Skin>) {
+/// The box a value stands in, number and unit together, as `skin` or the theme draws it. The Flat look has no box: with
+/// `left` its value stands under its name, else in the middle.
+fn value_box(p: &egui::Painter, rect: Rect, value: &str, skin: Option<&Skin>, left: bool) {
     match skin {
-        Some(skin) if skin.flat => return skin.words(p, rect, value),
+        Some(skin) if skin.flat => return skin.words(p, rect, value, left),
         Some(skin) => return skin.reading(p, rect, value),
         None => {}
     }
     let t = Tokens::current();
     p.rect(rect, 3.0, t.slot_bg, Stroke::new(1.0, t.button_border), StrokeKind::Inside);
     p.with_clip_rect(rect.intersect(p.clip_rect())).text(rect.center(), Align2::CENTER_CENTER, value, mono(11.0), t.text);
+}
+
+/// From a panel's edge to its words.
+pub(super) const INSET: f32 = 12.0;
+/// How many segments a level's bar has.
+const SEGMENTS: u8 = 60;
+
+/// Where a control stands in its panel: its name and value from `x`, its knob round `knob`, both at height `y`.
+pub(super) struct Row {
+    pub x: f32,
+    pub y: f32,
+    pub field: f32,
+    pub knob: f32,
+    pub radius: f32,
 }
 
 /// One panel of a plugin's window being drawn.
@@ -38,6 +53,8 @@ pub(super) struct Panel<'a> {
     pub lit: bool,
     /// What draws the panel and its controls, unless they are drawn in the theme's colours.
     pub skin: Option<&'a Skin>,
+    /// Whether values stand under their names, not under their knobs.
+    pub left: bool,
 }
 
 impl Panel<'_> {
@@ -48,6 +65,26 @@ impl Panel<'_> {
     /// A point `x` from the panel's middle and `y` below its top.
     pub(super) fn spot(&self, x: f32, y: f32) -> Pos2 {
         pos2(self.rect.center().x + x, self.rect.top() + y)
+    }
+
+    /// A point from the panel's left top corner.
+    pub(super) fn inside(&self, x: f32, y: f32) -> Pos2 {
+        self.rect.min + vec2(x, y)
+    }
+
+    pub(super) fn titled(&self, ui: &Ui, title: &str) {
+        self.face(ui);
+        let room = self.rect.width() - 2.0 * INSET;
+        self.words(ui, (self.inside(INSET, 17.0), Align2::LEFT_CENTER), text(title), bold(12.5), Tokens::current().text, room);
+    }
+
+    /// The parameter `id`: its name `label` over its value, and its knob to the right of them.
+    pub(super) fn row(&mut self, ui: &mut Ui, id: &str, label: &str, row: &Row, look: impl FnOnce(Knob<'_>) -> Knob<'_>) {
+        let Some(p) = self.info.param(id) else { return };
+        let room = row.knob - row.radius - 10.0 - row.x;
+        self.words(ui, (self.inside(row.x, row.y - 13.0), Align2::LEFT_CENTER), label, regular(11.5), Tokens::current().text, room);
+        let value = Rect::from_min_size(self.inside(row.x, row.y - 1.0), vec2(row.field, 20.0));
+        self.knob_of(ui, (p, label), self.inside(row.knob, row.y), row.radius, look, value);
     }
 
     pub(super) fn face(&self, ui: &Ui) {
@@ -67,13 +104,14 @@ impl Panel<'_> {
         self.skin.map_or(font.clone(), |skin| skin.font(font))
     }
 
-    /// Words centred at `at`, cut short at `width`.
-    pub(super) fn words(&self, ui: &Ui, (at, align): (Pos2, Align2), words: &str, font: egui::FontId, color: Color32, width: f32) {
+    /// Words at `at`, cut short at `width`. Returns where they end.
+    pub(super) fn words(&self, ui: &Ui, (at, align): (Pos2, Align2), words: &str, font: egui::FontId, color: Color32, width: f32) -> f32 {
         let mut job = egui::text::LayoutJob::simple_singleline(words.to_owned(), self.font(font), color);
         job.wrap = egui::text::TextWrapping::truncate_at_width(width.max(1.0));
         let galley = ui.painter().layout_job(job);
         let rect = align.anchor_size(at, galley.size());
         ui.painter().galley(rect.min, galley, color);
+        rect.right()
     }
 
     /// A caption under a knob.
@@ -121,7 +159,7 @@ impl Panel<'_> {
         }
         let shown = edit_param(self.app, &mut own, self.at, p, name, [v, x], Some(Some(field)));
         if !typing {
-            value_box(ui.painter(), field, &value_text(ui, p, shown), self.skin);
+            value_box(ui.painter(), field, &value_text(ui, p, shown), self.skin, self.left);
         }
     }
 
@@ -140,18 +178,21 @@ impl Panel<'_> {
         }
     }
 
-    /// The choices of `p` side by side in `row`: words, or a number whose unit stands under the row.
+    /// The choices of `p`, or its Off and On, side by side in `row`: words, or a number whose unit stands under the row.
     pub(super) fn segments(&mut self, ui: &mut Ui, p: &ParamInfo, row: Rect) {
         let t = Tokens::current();
         let now = self.value(p.id).round().max(0.0) as usize;
         let mut picked = None;
-        let last = p.choices.len().saturating_sub(1);
-        let width = row.width() / p.choices.len().max(1) as f32;
-        // In the Hardware look two choices are a lever between them, which points at the chosen one.
-        let lever = self.skin.filter(|skin| skin.hardware && p.choices.len() == 2);
-        let grip = row.center() - vec2(20.0, 0.0);
+        let toggle = p.unit == Unit::Toggle;
+        let choices = if toggle { &["Off", "On"] } else { p.choices };
+        let last = choices.len().saturating_sub(1);
+        let width = row.width() / choices.len().max(1) as f32;
+        // In the Hardware look two choices are a lever between them, which points at the chosen one. A toggle's is up while it
+        // is on, and stands at the end of the row, which starts with the word it is set to.
+        let lever = self.skin.filter(|skin| skin.hardware && choices.len() == 2);
+        let grip = if toggle { row.right_center() - vec2(29.0, 0.0) } else { row.center() - vec2(20.0, 0.0) };
         match self.skin {
-            Some(skin) if lever.is_some() => skin.lever(ui.painter(), grip, now == 0),
+            Some(skin) if lever.is_some() => skin.lever(ui.painter(), grip, (now == 0) != toggle),
             Some(skin) if skin.hardware => {
                 ui.painter().rect_filled(row.expand(2.0), 4.0, Color32::from_gray(7));
             }
@@ -160,10 +201,11 @@ impl Panel<'_> {
                 ui.painter().rect_filled(row.expand(1.0), 5.0, t.border);
             }
         }
-        for (i, choice) in p.choices.iter().enumerate() {
+        for (i, choice) in choices.iter().enumerate() {
             let cell = if lever.is_some() {
                 let y = row.center().y;
-                Rect::from_x_y_ranges(row.center().x - 40.0..=row.center().x + 40.0, if i == 0 { y - 17.0..=y } else { y..=y + 17.0 })
+                let across = if toggle { row.x_range() } else { (row.center().x - 40.0..=row.center().x + 40.0).into() };
+                Rect::from_x_y_ranges(across, if (i == 0) != toggle { y - 17.0..=y } else { y..=y + 17.0 })
             } else {
                 Rect::from_min_size(row.min + vec2(width * i as f32, 0.0), vec2(width, row.height()))
             };
@@ -185,9 +227,12 @@ impl Panel<'_> {
                 picked = Some(if ui.input(|i| i.modifiers.alt) { p.default } else { choice as f32 });
             }
             if lever.is_some() {
-                // Both stand beside the lever, the chosen one bold.
+                // Two kinds both stand beside the lever, the chosen one bold. A toggle says only what it is set to.
                 let font = if on { bold(11.5) } else { regular(11.5) };
-                self.words(ui, (pos2(row.center().x, cell.center().y), Align2::LEFT_CENTER), text(choice), font, t.text, 46.0);
+                let (at, room) = if toggle { (row.left_center(), grip.x - 12.0 - row.left()) } else { (pos2(row.center().x, cell.center().y), 46.0) };
+                if on || !toggle {
+                    self.words(ui, (at, Align2::LEFT_CENTER), text(choice), font, t.text, room);
+                }
                 if resp.has_focus() {
                     focus_ring(ui.painter(), cell);
                 }
@@ -196,43 +241,7 @@ impl Panel<'_> {
             }
             let end = |edge: bool| if edge { 4 } else { 1 };
             let corners = CornerRadius { nw: end(i == 0), sw: end(i == 0), ne: end(i == last), se: end(i == last) };
-            let fill = match (on, self.lit) {
-                (true, true) => self.color,
-                (true, false) => t.text_dim,
-                _ if resp.hovered() => t.button_hi,
-                _ => t.button,
-            };
-            let face = cell.shrink2(vec2(0.5, 0.0));
-            // The Flat look paints only the chosen key.
-            let flat = self.skin.is_some_and(|skin| skin.flat);
-            if !flat {
-                ui.painter().rect_filled(face, corners, fill);
-            } else if on || resp.hovered() {
-                ui.painter().rect_filled(cell, 4.0, fill);
-            }
-            let number = choice.split(' ').next().filter(|n| n.parse::<u8>().is_ok());
-            let ink = match self.skin {
-                Some(skin) if skin.hardware => skin.key(ui.painter(), face, [on, self.lit], t.text),
-                Some(skin) if skin.flat && !on => t.text,
-                Some(skin) => {
-                    skin.sheen(ui.painter(), face, 2.0);
-                    t.text_on(fill)
-                }
-                None => t.text_on(fill),
-            };
-            self.words(
-                ui,
-                (cell.center(), Align2::CENTER_CENTER),
-                number.unwrap_or(text(choice)),
-                if on { bold(11.0) } else { regular(11.0) },
-                ink,
-                width - 4.0,
-            );
-            if on {
-                // A line under the words: the choice is told by more than its colour.
-                let under = cell.center().x - 6.0..=cell.center().x + 6.0;
-                ui.painter().hline(under, cell.bottom() - 3.0, Stroke::new(1.5, ink));
-            }
+            self.segment_key(ui, (cell, corners), choice, on, resp.hovered());
             if resp.has_focus() {
                 focus_ring(ui.painter(), cell);
             }
@@ -240,6 +249,48 @@ impl Panel<'_> {
         }
         if let Some(x) = picked {
             self.set(ui, p, x);
+        }
+    }
+
+    /// One key of [`Self::segments`] in `cell`, its corners rounded as `corners`.
+    fn segment_key(&self, ui: &Ui, (cell, corners): (Rect, CornerRadius), choice: &str, on: bool, hovered: bool) {
+        let t = Tokens::current();
+        let fill = match (on, self.lit) {
+            (true, true) => self.color,
+            (true, false) => t.text_dim,
+            _ if hovered => t.button_hi,
+            _ => t.button,
+        };
+        let face = cell.shrink2(vec2(0.5, 0.0));
+        // The Flat look paints only the chosen key.
+        let flat = self.skin.is_some_and(|skin| skin.flat);
+        if !flat {
+            ui.painter().rect_filled(face, corners, fill);
+        } else if on || hovered {
+            ui.painter().rect_filled(cell, 4.0, fill);
+        }
+        let number = choice.split(' ').next().filter(|n| n.parse::<u8>().is_ok());
+        let ink = match self.skin {
+            Some(skin) if skin.hardware => skin.key(ui.painter(), face, [on, self.lit], t.text),
+            Some(skin) if skin.flat && !on => t.text,
+            Some(skin) => {
+                skin.sheen(ui.painter(), face, 2.0);
+                t.text_on(fill)
+            }
+            None => t.text_on(fill),
+        };
+        self.words(
+            ui,
+            (cell.center(), Align2::CENTER_CENTER),
+            number.unwrap_or(text(choice)),
+            if on { bold(11.0) } else { regular(11.0) },
+            ink,
+            cell.width() - 4.0,
+        );
+        if on {
+            // A line under the words: the choice is told by more than its colour.
+            let under = cell.center().x - 6.0..=cell.center().x + 6.0;
+            ui.painter().hline(under, cell.bottom() - 3.0, Stroke::new(1.5, ink));
         }
     }
 
@@ -309,5 +360,80 @@ impl Panel<'_> {
             painter.add(egui::Shape::line(round.collect(), stroke));
             painter.line_segment([at - vec2(0.0, 5.4), at - vec2(0.0, 0.6)], stroke);
         });
+    }
+}
+
+/// A level's dB as its number shows it, so the bar, the number and a screen reader agree, and that number.
+pub(super) fn level_text(level: f32) -> (f32, String) {
+    let db = if level > 0.0 { (20.0 * level.log10() * 10.0).round() / 10.0 } else { f32::NEG_INFINITY };
+    // Without a minus before a zero.
+    let db = if db == 0.0 { 0.0 } else { db };
+    (db, if db.is_finite() { format!("{db:.1}") } else { "−∞".to_owned() })
+}
+
+/// A whole number on a scale, with a true minus sign.
+pub(super) fn minus(db: f32) -> String {
+    if db < 0.0 { format!("−{}", -db) } else { format!("{db}") }
+}
+
+/// The colour of a level's bar at `share` of its height. A skin's bars stand in dark wells in every theme.
+pub(super) fn level_color(share: f32, skin: Option<&Skin>) -> Color32 {
+    let bands = if skin.is_some_and(|skin| !skin.flat) { Tokens::DARK.eq_bands } else { Tokens::current().eq_bands };
+    match share {
+        s if s > 0.95 => bands[5],
+        s if s > 0.8 => bands[4],
+        _ => bands[0],
+    }
+}
+
+/// The level drawn in `area` as a screen reader hears it.
+pub(super) fn level_node(ui: &Ui, area: Rect, name: &str, number: &str, db: f32) {
+    let resp = ui.interact(area, ui.scope_id().with(("level", name)), Sense::hover());
+    resp.widget_info(|| {
+        let mut info = egui::WidgetInfo::labeled(egui::Role::Meter, true, name);
+        info.value = Some(f64::from(db));
+        info
+    });
+    ui.ctx().accesskit_node_builder(resp.id, |node| node.set_value(format!("{number} dB")));
+}
+
+/// A bar of segments in a well centred on `x`, lit for the share `lit` of its length. `color` gives a segment's colour
+/// from how far along the bar it is; the bar starts at the bottom, or at the top with `down`.
+pub(super) fn level_bar(
+    painter: &egui::Painter,
+    x: f32,
+    bars: egui::Rangef,
+    lit: f32,
+    color: impl Fn(f32) -> Color32,
+    down: bool,
+    skin: Option<&Skin>,
+) {
+    let t = Tokens::current();
+    if skin.is_some_and(|skin| skin.flat) {
+        // One piece in one colour.
+        let well = Rect::from_x_y_ranges(x - 8.0..=x + 8.0, bars.expand(3.0));
+        painter.rect_filled(well, 3.0, t.button);
+        let long = well.height() * lit.clamp(0.0, 1.0);
+        if long > 1.0 {
+            let bar = if down { well.with_max_y(well.top() + long) } else { well.with_min_y(well.bottom() - long) };
+            painter.rect_filled(bar, 3.0, color(0.0));
+        }
+        return;
+    }
+    if let Some(skin) = skin {
+        skin.well(painter, skin::well_of(x, bars));
+    } else {
+        let well = Rect::from_x_y_ranges(x - 8.0..=x + 8.0, bars.expand(3.0));
+        painter.rect(well, 3.0, t.slot_bg, Stroke::new(1.0, t.border), StrokeKind::Inside);
+    }
+    let step = bars.span() / f32::from(SEGMENTS);
+    for i in 0..SEGMENTS {
+        let along = (f32::from(i) + 0.5) / f32::from(SEGMENTS);
+        let share = if down { along } else { 1.0 - along };
+        let color = (share <= lit).then(|| color(share));
+        if let Some(color) = skin.map_or(color, |skin| Some(skin.level(color, down))) {
+            let top = bars.min + step * f32::from(i) + 0.5;
+            painter.rect_filled(Rect::from_min_size(pos2(x - 5.0, top), vec2(10.0, step - 1.2)), 0.0, color);
+        }
     }
 }
