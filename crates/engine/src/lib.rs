@@ -933,6 +933,9 @@ pub struct Engine {
     /// file has: a track ID from here up may no longer be the saved file's track of that ID. Undo and
     /// Redo alone change nothing here. Recovered work starts at 0: its file is an older session.
     id_floor: u64,
+    /// What the session's file held when this session was last opened from it or saved to it, for
+    /// [`io::changed_on_disk`].
+    pub(crate) file_seen: Option<blake3::Hash>,
     /// `is_dirty` as of a revision.
     dirty_at: Cell<(u64, bool)>,
     /// Gesture key for undo coalescing (see `execute_merged`).
@@ -1223,6 +1226,7 @@ impl Engine {
             dirty: false,
             file_replaced: false,
             id_floor: u64::MAX,
+            file_seen: None,
             dirty_at: Cell::new((0, false)),
             merge_key: None,
             merge_hold: None,
@@ -1594,6 +1598,7 @@ impl Engine {
         self.dirty = false;
         self.file_replaced = false;
         self.id_floor = u64::MAX;
+        self.file_seen = None;
         self.serial = next_session_serial();
         self.disk_trouble_at_open = soundcraft_mix::disk_trouble();
     }
@@ -1701,11 +1706,20 @@ impl Engine {
     /// this session was opened from or saved to, only a save brings the rest back.
     /// In the browser a save is a download, which replaces nothing.
     pub(crate) fn wrote_other_session(&mut self, file: &std::path::Path) {
-        if !cfg!(target_arch = "wasm32") && self.path.as_ref().is_some_and(|own| io::same_path(std::path::Path::new(own), file)) {
+        if self.saw_own_file(file) {
             self.file_replaced = true;
             // (the app autosaves on a new revision)
             self.revision = self.revision.wrapping_add(1);
         }
+    }
+    /// Call after a command wrote `file`: when that is this session's own file, the next save doesn't
+    /// take that for a change made elsewhere. Returns whether it is.
+    pub(crate) fn saw_own_file(&mut self, file: &std::path::Path) -> bool {
+        let own = !cfg!(target_arch = "wasm32") && self.path.as_ref().is_some_and(|own| io::same_path(std::path::Path::new(own), file));
+        if own {
+            self.file_seen = io::held_by(file);
+        }
+        own
     }
     pub fn mark_clean(&mut self) {
         self.dirty = false;
