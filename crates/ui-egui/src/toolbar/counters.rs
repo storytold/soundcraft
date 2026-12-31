@@ -7,7 +7,7 @@ use crate::widgets::{context_menu, context_menu_by_key, expose_menu_button, show
 use crate::{SoundApp, icons};
 use egui::{Align2, Color32, CornerRadius, Rect, Response, Sense, Stroke, Ui, WidgetInfo, pos2, vec2};
 use serde_json::json;
-use soundcraft_engine::cmd::SHOW_SUB_COUNTER;
+use soundcraft_engine::cmd::shows_sub_counter;
 use soundcraft_model::{TrackId, TrackKind};
 use soundcraft_time::{TimeFormat, format_length};
 
@@ -27,7 +27,7 @@ pub(super) fn counters(app: &mut SoundApp, ui: &mut Ui) {
     let t = Tokens::current();
     let (main_fmt, sub_fmt, sel) = {
         let e = &app.engine.session().edit;
-        (e.main_counter, e.sub_counter.filter(|_| e.flag(SHOW_SUB_COUNTER)), e.selection)
+        (e.main_counter, e.sub_counter.filter(|_| shows_sub_counter(e)), e.selection)
     };
     let pos = app.engine.counter_position();
     section(ui, WIDTH, |ui, r| {
@@ -135,7 +135,8 @@ fn under_pointer(app: &SoundApp, ui: &Ui) -> Option<UnderPointer> {
     }
     let (at, clip) = crate::edit_window::at_pointer(app, pointer)?;
     let s = app.engine.session();
-    Some(UnderPointer { at, level: clip.and_then(|clip| crate::waveform::peak_at(s, clip, at)).map(|peak| 20.0 * peak.log10()) })
+    let peak = clip.and_then(|(track, clip)| crate::waveform::peak_at(s, clip, track.channels(), at));
+    Some(UnderPointer { at, level: peak.map(|peak| 20.0 * peak.log10()) })
 }
 
 /// The joined keys that clear every solo, mute and freeze. Each glows in its colour while there is something to clear.

@@ -98,7 +98,8 @@ pub fn specs() -> Vec<CommandSpec> {
             }
             let visible = visible.unwrap_or(edit.sub_counter.is_some());
             edit.set_flag(SHOW_SUB_COUNTER, visible);
-            Ok(json!({"format": edit.sub_counter, "visible": visible}))
+            edit.set_flag(HIDE_SUB_COUNTER, !visible);
+            Ok(json!({"format": edit.sub_counter, "visible": shows_sub_counter(edit)}))
         }),
         cmd!(noundo "view.grid", "Grid Value", [], Some("Shift+=/-"), "{value?, step?, format?: bars_beats|min_secs|timecode|feet_frames|samples|clips_markers, follow_main?: bool, lines?: bool}", always, |e, p| {
             let current = e.session().edit.grid;
@@ -160,8 +161,17 @@ pub(crate) const MIN_SPP: f64 = 0.25;
 pub(crate) const MAX_SPP: f64 = 1_000_000.0;
 pub(crate) const MIN_WAVEFORM_ZOOM: f32 = 0.25;
 pub(crate) const MAX_WAVEFORM_ZOOM: f32 = 64.0;
-/// The flag that shows the second counter in the toolbar, where the pointer's position is without it.
-pub const SHOW_SUB_COUNTER: &str = "view.sub_counter";
+/// The flags that show the second counter in the toolbar, where the pointer's position is without it, and put it away.
+const SHOW_SUB_COUNTER: &str = "view.sub_counter";
+const HIDE_SUB_COUNTER: &str = "view.sub_counter_away";
+
+/// Whether the toolbar shows the second counter. A session from before it could be put away has neither flag: it is
+/// shown there when its format was chosen, so when it isn't the one a session starts with.
+pub fn shows_sub_counter(edit: &soundcraft_model::EditState) -> bool {
+    let chosen = edit.sub_counter != Some(TimeFormat::Samples) && !edit.flag(HIDE_SUB_COUNTER);
+    edit.sub_counter.is_some() && (chosen || edit.flag(SHOW_SUB_COUNTER))
+}
+
 /// Key in [`soundcraft_model::EditState::values`] for the Edit window's vertical MIDI note zoom.
 pub const MIDI_ZOOM_KEY: &str = "view.midi_zoom";
 pub(crate) const MIN_MIDI_ZOOM: f32 = 0.25;

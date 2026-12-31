@@ -116,6 +116,31 @@ fn a_quieter_clip_shows_a_lower_level() {
     assert!((full - quieter - 6.0).abs() < 0.2, "6 dB less gain is 6 dB less level: {full} and {quieter}");
 }
 
+/// A file that goes on louder than the clip, and a second channel that a mono track doesn't play, are not in the level.
+#[test]
+fn the_level_counts_only_what_the_clip_plays() {
+    use soundcraft_model::{ChannelFormat, Clip, Session, SourceAudio, SourceId, TrackKind};
+    let level = |channels: Vec<Vec<f32>>, format: ChannelFormat, x: f32| {
+        let mut s = Session::new("t", soundcraft_time::SampleRate::HZ_48000);
+        s.edit.zoom.samples_per_px = 48.0;
+        let track = s.add_track(TrackKind::Audio, format, None);
+        let clip = Clip::audio(s.new_clip_id(), "c", SourceId(900), 0, 0, 24_000);
+        s.track_mut(track).unwrap().playlist_mut().unwrap().clips.push(clip);
+        let audio = SourceAudio::new(craft_audio::AudioBuffer { sample_rate: 48_000, channels });
+        s.pool.insert(SourceId(900), std::sync::Arc::new(audio));
+        let mut h = harness(SoundApp::new(soundcraft_engine::Engine::new(s), None, Services::default()));
+        let (left, row) = (h.state().edit_layout.timeline[0], h.state().edit_layout.rows[0].1);
+        point_at(&mut h, pos2(left + x, (row[1] + row[3]) / 2.0));
+        under_pointer(&h).1
+    };
+    let (quiet, loud) = (vec![0.1; 48_000], vec![1.0; 48_000]);
+    // The clip is 500 points wide. The loud half of the file begins where it ends.
+    let louder_later = [vec![0.1; 24_000], vec![1.0; 24_000]].concat();
+    assert_eq!(decibels(&level(vec![louder_later], ChannelFormat::Mono, 496.0)), -20.0);
+    assert_eq!(decibels(&level(vec![quiet.clone(), loud.clone()], ChannelFormat::Mono, 250.0)), -20.0);
+    assert_eq!(decibels(&level(vec![quiet, loud], ChannelFormat::Stereo, 250.0)), 0.0);
+}
+
 #[test]
 fn the_mute_and_freeze_keys_light_and_clear_every_track() {
     let mut app = demo();

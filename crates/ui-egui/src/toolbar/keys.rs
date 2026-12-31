@@ -115,12 +115,20 @@ pub(crate) fn panel_face(p: &Painter, r: Rect, resp: &Response, corners: CornerR
 
 /// What a key of a [`panel_row`] says.
 pub(crate) fn panel_text(p: &Painter, r: Rect, text: &str, ink: Color32) {
-    const SIZE: f32 = 11.2;
-    let galley = p.layout_no_wrap(text.to_owned(), bold(SIZE), ink);
-    // A long word of another language gets smaller, so that it stays on its key.
-    let fits = (r.width() - 3.0) / galley.size().x.max(1.0);
-    let galley = if fits < 1.0 { p.layout_no_wrap(text.to_owned(), bold(SIZE * fits), ink) } else { galley };
+    centred(p, r, text, 11.2, ink);
+}
+
+/// `text` in the middle of the key `r`.
+fn centred(p: &Painter, r: Rect, text: &str, size: f32, ink: Color32) {
+    let galley = word(p, text, bold, size, r.width() - 3.0, ink);
     p.galley(Align2::CENTER_CENTER.anchor_size(r.center(), galley.size()).min, galley, ink);
+}
+
+/// `text` in `size` points of `font`, or smaller where a long word of another language is wider than `room`.
+pub(super) fn word(p: &Painter, text: &str, font: fn(f32) -> egui::FontId, size: f32, room: f32, ink: Color32) -> std::sync::Arc<egui::Galley> {
+    let galley = p.layout_no_wrap(text.to_owned(), font(size), ink);
+    let fits = room / galley.size().x.max(1.0);
+    if fits < 1.0 { p.layout_no_wrap(text.to_owned(), font((size * fits).max(1.0)), ink) } else { galley }
 }
 
 /// The icon of a key's craft-ui button: none, as the toolbar paints the key.
@@ -222,7 +230,7 @@ pub(super) fn readout_key(ui: &mut Ui, button: IconButton<'_>, r: Rect, name: &s
     let t = Tokens::current();
     let (fill, ink) = if on { (t.mode_on, t.mode_on_text) } else { (t.counter_off, t.mode_off_text) };
     green_face(ui.painter(), r, &resp, fill, SMALL_CORNER.into());
-    ui.painter().text(r.center(), Align2::CENTER_CENTER, name, bold(12.0), ink);
+    centred(ui.painter(), r, name, 12.0, ink);
     show_focus_round(ui.painter(), r, SMALL_CORNER.into(), &resp);
     resp
 }

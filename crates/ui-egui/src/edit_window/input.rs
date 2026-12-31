@@ -24,8 +24,8 @@ pub(super) fn clip_at(track: &Track, at: Samples) -> Option<&Clip> {
     track.clips().iter().rev().find(|c| c.range().contains(at))
 }
 
-/// The position under the pointer at `p` over the tracks or their rulers, and the clip there.
-pub(crate) fn at_pointer(app: &SoundApp, p: Pos2) -> Option<(Samples, Option<&Clip>)> {
+/// The position under the pointer at `p` over the tracks or their rulers, and the clip there with its track.
+pub(crate) fn at_pointer(app: &SoundApp, p: Pos2) -> Option<(Samples, Option<(&Track, &Clip)>)> {
     let s = app.engine.session();
     let tl = super::layout::rect(app.edit_layout.timeline);
     let rulers = super::layout::rect(app.edit_layout.body).y_range();
@@ -37,7 +37,7 @@ pub(crate) fn at_pointer(app: &SoundApp, p: Pos2) -> Option<(Samples, Option<&Cl
         let track = s.track(TrackId(id))?;
         lane_rect(s, track, super::layout::rect(row), tl).contains(p).then_some(track)
     });
-    Some((at, track.and_then(|track| clip_at(track, at))))
+    Some((at, track.and_then(|track| Some((track, clip_at(track, at)?)))))
 }
 
 /// The unity-gain end of each existing fade, at the top of the clip body.

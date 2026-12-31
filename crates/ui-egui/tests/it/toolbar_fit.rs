@@ -87,3 +87,17 @@ fn a_scroll_bar_in_a_narrow_window_does_not_cover_the_controls() {
         }
     }
 }
+
+/// The macro buttons come into the toolbar as soon as there is room for them, and never make it scroll.
+#[test]
+fn the_macro_buttons_show_from_the_first_width_that_has_room_for_them() {
+    let without = paint(1470.0).groups.len();
+    let (mut narrow, mut wide) = (1470.0_f32, 2000.0_f32);
+    assert_eq!(paint(wide).groups.len(), without + 1, "a wide window shows them");
+    while wide - narrow > 1.0 {
+        let middle = ((narrow + wide) / 2.0).floor();
+        if paint(middle).groups.len() > without { wide = middle } else { narrow = middle }
+    }
+    let p = paint(wide);
+    assert!(p.bars.is_empty(), "scroll bar at {wide} pt, where they first show: {:?}", p.bars);
+}

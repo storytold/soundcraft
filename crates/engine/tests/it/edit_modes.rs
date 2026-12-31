@@ -2313,3 +2313,15 @@ fn the_sub_counter_is_shown_and_hidden() {
     assert_eq!(run(json!({"visible": false})), (false, timecode.clone()));
     assert_eq!(run(json!({"visible": true})), (true, timecode));
 }
+
+/// A session saved before the Sub counter could be put away keeps the one that was chosen there.
+#[test]
+fn an_older_session_still_shows_the_sub_counter_chosen_in_it() {
+    let mut e = Engine::default();
+    let shown = |e: &Engine| soundcraft_engine::cmd::shows_sub_counter(&e.session().edit);
+    assert!(!shown(&e), "nothing was chosen");
+    e.session_mut().edit.sub_counter = Some(soundcraft_time::TimeFormat::FeetFrames);
+    assert!(shown(&e));
+    e.execute("view.sub_counter", &json!({"visible": false})).unwrap();
+    assert!(!shown(&e));
+}

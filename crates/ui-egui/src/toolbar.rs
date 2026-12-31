@@ -81,6 +81,16 @@ fn paint_fitted(p: &Painter, at: egui::Pos2, text: &str, sizes: [f32; 4], room: 
     p.galley(Align2::RIGHT_CENTER.anchor_size(at, galley.size()).min, galley, color);
 }
 
+/// Paints the word `text`, translated, beside a value: from `at`, its left edge and vertical centre, and at most `room`
+/// wide. Returns where it is.
+fn paint_label(p: &Painter, at: egui::Pos2, text: &str, size: f32, room: f32) -> Rect {
+    let ink = Tokens::current().counter_label;
+    let galley = keys::word(p, crate::localization::text(text), regular, size, room, ink);
+    let place = Align2::LEFT_CENTER.anchor_size(at, galley.size());
+    p.galley(place.min, galley, ink);
+    place
+}
+
 pub fn show(app: &mut SoundApp, ui: &mut Ui) {
     let t = Tokens::current();
     let full = ui.max_rect();
@@ -109,7 +119,8 @@ pub fn show(app: &mut SoundApp, ui: &mut Ui) {
             }
             let after = ui.cursor().min.x;
             output_meter(app, ui);
-            let width = ui.cursor().min.x - start - (after - before);
+            // With the 12 the bar's padding at both ends takes.
+            let width = ui.cursor().min.x - start - (after - before) + 12.0;
             if ui.data(|d| d.get_temp(rest)) != Some(width) {
                 ui.data_mut(|d| d.insert_temp(rest, width));
                 ui.ctx().request_repaint();
@@ -511,13 +522,7 @@ fn grid_nudge(app: &mut SoundApp, ui: &mut Ui) {
         value_menu(app, &resp, "view.grid", grid, grid_follow, clips_markers, true);
 
         let place = place.translate(vec2(0.0, middle - r.min.y - 0.5));
-        let label = ui.painter().text(
-            pos2(r.min.x + 9.0, place.center().y),
-            Align2::LEFT_CENTER,
-            crate::localization::text("Nudge"),
-            regular(12.5),
-            t.counter_label,
-        );
+        let label = paint_label(ui.painter(), pos2(r.min.x + 9.0, place.center().y), "Nudge", 12.5, 60.0);
         let place = Rect::from_min_max(pos2(place.min.x.max(label.max.x + 2.0), place.min.y), place.max);
         let nudge_text = compact_grid_label(app.engine.session(), nudge);
         let resp = increment(ui, "nudge_value", place, Some(nudge), &nudge_text, "Nudge Value");
@@ -988,13 +993,10 @@ fn tempo(app: &mut SoundApp, ui: &mut Ui) {
         let r = readout(ui, r, 0.0, SECTION, t.toolbar_group, t.group_border);
         let (count_y, tempo_y, rule) = (r.min.y + 16.0, r.min.y + 34.0, r.min.y + 48.5);
         let right = r.max.x - 8.0;
-        for (label, y) in [("Count", count_y), ("Tempo", tempo_y)] {
-            let label = crate::localization::text(label);
-            ui.painter().text(pos2(r.min.x + 8.0, y), Align2::LEFT_CENTER, label, regular(11.5), t.counter_label);
-        }
+        paint_label(ui.painter(), pos2(r.min.x + 8.0, count_y), "Count", 11.5, 50.0);
         ui.painter().hline(r.min.x + 6.0..=r.max.x - 6.0, rule, Stroke::new(1.0, t.counter_rule));
         countoff_bars(app, ui, Rect::from_min_max(pos2(r.min.x + 60.0, r.min.y + 5.0), pos2(r.max.x - 3.0, r.min.y + 24.5)), right, bars);
-        tempo_value(app, ui, right, tempo_y, bpm);
+        tempo_value(app, ui, [r.min.x + 8.0, right], tempo_y, bpm);
 
         let row = Rect::from_min_size(r.min + vec2(6.0, 52.0), vec2(121.0, 16.0));
         let [metronome, quantize, tap, count] = keys::panel_row(ui.painter(), row, [24.0, 24.0, 29.0, 39.0]);
@@ -1050,9 +1052,9 @@ fn countoff_bars(app: &mut SoundApp, ui: &Ui, r: Rect, right: f32, bars: u32) {
 /// The size of the tempo's digits.
 const TEMPO_SIZE: f32 = 12.5;
 
-/// The tempo in effect at the playhead, right-aligned at `right`: drag it (Shift for fine steps),
-/// or click and type.
-fn tempo_value(app: &mut SoundApp, ui: &mut Ui, right: f32, y: f32, bpm: f64) {
+/// The label at `left` and the tempo in effect at the playhead, right-aligned at `right`: drag it (Shift for fine
+/// steps), or click and type.
+fn tempo_value(app: &mut SoundApp, ui: &mut Ui, [left, right]: [f32; 2], y: f32, bpm: f64) {
     let t = Tokens::current();
     // Measured with every digit a 4, Inter's widest: the box must not change width as the digits do.
     let widest = format!("{bpm:.4}").replace(|c: char| c.is_ascii_digit(), "4");
@@ -1060,7 +1062,12 @@ fn tempo_value(app: &mut SoundApp, ui: &mut Ui, right: f32, y: f32, bpm: f64) {
     // Up to the group's edge: craft-ui's bar takes a press just beside a field, which egui alone would give to the field,
     // and a selection often starts right of the last digit.
     let rect = Rect::from_min_max(pos2(right - w - 5.0, y - 9.5), pos2(right + 8.0, y + 9.5));
-    icons::draw(ui.painter(), Rect::from_center_size(pos2(right - w - 12.0, y), vec2(12.0, 12.0)), "note", t.counter_text);
+    let label = paint_label(ui.painter(), pos2(left, y), "Tempo", 11.5, rect.min.x - 2.0 - left);
+    let note = Rect::from_center_size(pos2(right - w - 12.0, y), vec2(12.0, 12.0));
+    // A longer word takes the note's place.
+    if label.max.x <= note.min.x {
+        icons::draw(ui.painter(), note, "note", t.counter_text);
+    }
     // The value fills the box and ends at `right`, under the numbers above it, however narrow its digits are.
     let layout = egui::Layout::centered_and_justified(egui::Direction::LeftToRight).with_main_align(egui::Align::Max);
     let mut c = ui.new_child(egui::UiBuilder::new().max_rect(rect).layout(layout));
@@ -1167,6 +1174,21 @@ mod tests {
                 }
             }
             assert_eq!(lay("1|1|000", 80.0), numerals(ui.painter(), "1|1|000", VALUE[0], Color32::WHITE).size());
+        });
+        output.textures_delta.clear();
+    }
+
+    /// The longest translations of the words beside a value get smaller, so that the value keeps its place.
+    #[test]
+    fn a_long_word_leaves_room_for_the_value_beside_it() {
+        let ctx = egui::Context::default();
+        crate::fonts::install(&ctx, false);
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let wide = |text, room| keys::word(ui.painter(), text, regular, 12.5, room, Color32::WHITE).size().x;
+            for text in ["Desplazamiento", "Andamento", "Hienosiirto"] {
+                assert!(wide(text, f32::INFINITY) > 60.0 && wide(text, 60.0) <= 61.0, "{text}");
+            }
+            assert_eq!(wide("Nudge", 60.0), wide("Nudge", f32::INFINITY));
         });
         output.textures_delta.clear();
     }
