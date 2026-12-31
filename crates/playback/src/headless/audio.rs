@@ -10,7 +10,7 @@ use crate::latency::{self, Moment};
 use crate::record::{Recorder, TakeFiles, Trouble};
 use serde_json::{Value, json};
 use soundcraft_engine::io::{self, Recording, Take, TakePlan};
-use soundcraft_engine::{Engine, EngineError};
+use soundcraft_engine::{Engine, EngineError, file_access};
 use soundcraft_time::{Range, Samples};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -74,6 +74,11 @@ pub(super) fn record(devices: &Devices, e: &mut Engine, id: &str, seconds: f64) 
         for (_, _, path) in &mut plan {
             *path = io::take_into(folder, path);
         }
+    }
+    // The take is written on a thread of its own, where an agent's folders are not in force: a link
+    // can lead the folder beside the session out of them. It is read back to be placed.
+    for (_, _, path) in &plan {
+        file_access::check_write(path).and_then(|()| file_access::check_read(path)).map_err(EngineError::Io)?;
     }
     await_input(&mut input, &devices.stop).map_err(refused)?;
     await_output(&player, &devices.stop).map_err(refused)?;
