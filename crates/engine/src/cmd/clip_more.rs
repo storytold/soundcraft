@@ -5,6 +5,7 @@ use super::{CommandSpec, bad, clip_ids_param, has_selection, str_param};
 use super::more_util::{render_stretched, replace_clip};
 use crate::{Engine, Result, cmd};
 use serde_json::{Value, json};
+use soundcraft_dsp::follow::part;
 use soundcraft_midi::Note;
 use soundcraft_model::{Clip, ClipContent, ClipId, Session, TrackId};
 use soundcraft_time::{Range, Samples};
@@ -405,9 +406,10 @@ fn effects_bypass(e: &mut Engine, p: &Value) -> Result<Value> {
 
 fn effects_render(e: &mut Engine, p: &Value) -> Result<Value> {
     let ids = clip_ids_param(e, "clip.effects_render", p)?;
+    let all = ids.len().max(1) as f32;
     let mut n = 0;
-    for id in &ids {
-        if crate::io::render_clip_gain(e, "clip.effects_render", *id, true)? {
+    for (i, id) in ids.iter().enumerate() {
+        if part(i as f32 / all, (i + 1) as f32 / all, || crate::io::render_clip_gain(e, "clip.effects_render", *id, true))? {
             n += 1;
         }
         let s = e.session_mut();
