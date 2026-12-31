@@ -121,7 +121,7 @@ works across the suite) keep the agent to the folders you give it:
 - Every file a command reads must lie inside a **read root**: `open_session`, `session.open`,
   `new_session` and `session.new` with a saved template's path, `import_audio` and
   `file.import_audio`, `file.import_midi`, `file.import_video`, `file.import_clip_groups`,
-  `file.import_session_data`, `track.load_preset`, `mix.sampler_load`,
+  `file.import_session_data`, `file.import_dawproject` (and the audio files it names), `track.load_preset`, `mix.sampler_load`,
   `mix.impulse_load`, `mix.impulse_step` and `mix.load_plugin_preset`. The media a session
   file names is read too, so an opened session whose audio paths lead outside the read roots loads
   without that audio and lists it under `missing`.

@@ -360,6 +360,7 @@ fn open_filter<'a>(purpose: &str, exts: &'a [&'a str]) -> (&'static str, &'a [&'
     match purpose {
         "session.open" | "session.new" | "file.import_session_data" => ("SoundCraft Session", &["scraft"]),
         "file.import_aaf" => ("Session data (AAF, OMF)", &["aaf", "omf"]),
+        "file.import_dawproject" => ("DAWproject", &["dawproject"]),
         "file.import_midi" => ("MIDI", &["mid", "midi", "smf"]),
         "file.import_video" => ("Video", &["mp4", "mov", "m4v", "mkv", "webm"]),
         "file.import_clip_groups" => ("Clip Groups", &[soundcraft_engine::clip_group_file::EXTENSION]),
@@ -1024,6 +1025,7 @@ mod tests {
         for (id, ext) in [
             ("file.import_audio", "wav"),
             ("file.import_aaf", "omf"),
+            ("file.import_dawproject", "dawproject"),
             ("file.import_midi", "mid"),
             ("file.import_video", "mov"),
             ("file.import_video", "mkv"),

@@ -69,6 +69,7 @@ harness = false
 craft-aaf.workspace = true
 egui_kittest = { workspace = true, features = ["wgpu", "snapshot"] }
 tempfile = "3"
+zip.workspace = true
 
 [lints]
 workspace = true

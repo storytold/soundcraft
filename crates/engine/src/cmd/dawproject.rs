@@ -10,14 +10,15 @@ pub fn specs() -> Vec<CommandSpec> {
         }),
         cmd!(
             "file.import_dawproject",
-            "Session Data (DAWproject)",
-            [],
+            "Session Data (DAWproject)...",
+            ["File", "Import"],
             None,
             "{path: .dawproject, selected?: [track indices from file.preview_dawproject] (every track when left out), markers?: true} — new tracks and folders with their audio clips, clip gain, fades, volume, pan, mute and markers; a session with no tracks also takes the song's tempo, meter, sample rate, main fader and solos. The audio is copied into the session. `warnings` names what did not carry over; undoable",
             stopped,
             |e, p| {
                 stopped(e).map_err(|why| bad("file.import_dawproject", why))?;
-                let (session, report) = crate::dawproject::import_into(e, p)?;
+                let offered = e.take_dawproject();
+                let (session, report) = crate::dawproject::import_into(e, p, offered)?;
                 *e.session_mut() = session;
                 Ok(report)
             }

@@ -1076,6 +1076,8 @@ pub struct Engine {
     /// An AAF import whose audio is read ([`Engine::offer_aaf`]). Boxed: it holds the whole song, and engines are
     /// built on the stack.
     aaf: Option<Box<aaf::AafRead>>,
+    /// The same for a DAWproject import ([`Engine::offer_dawproject`]).
+    dawproject: Option<Box<dawproject::DawprojectRead>>,
     /// What a command run on another thread made ([`Engine::offer_work`]).
     offered: Option<work::Offered>,
     /// Versions of the session the engine this one works for holds ([`work::Work`]).
@@ -1329,6 +1331,7 @@ impl Engine {
             #[cfg(any(unix, windows))]
             refreshed: None,
             aaf: None,
+            dawproject: None,
             offered: None,
             kept_elsewhere: Vec::new(),
         }
@@ -1461,11 +1464,22 @@ impl Engine {
         self.aaf.take().map(|read| *read)
     }
 
+    /// Hands over a song read off the UI thread: the next `file.import_dawproject` places it, if it was read for the same
+    /// parameters and a session like the one open then, instead of reading it again.
+    pub fn offer_dawproject(&mut self, read: dawproject::DawprojectRead) {
+        self.dawproject = Some(Box::new(read));
+    }
+
+    pub(crate) fn take_dawproject(&mut self) -> Option<dawproject::DawprojectRead> {
+        self.dawproject.take().map(|read| *read)
+    }
+
     /// Drops what was offered for imports that never ran (the command failed or was not sent).
     pub fn drop_offered_imports(&mut self) {
         self.imports.clear();
         self.movie = None;
         self.aaf = None;
+        self.dawproject = None;
     }
 
     /// Hands over a movie [`io::prepare_movie`] read off the UI thread. Until it is placed or dropped

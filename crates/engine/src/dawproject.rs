@@ -7,14 +7,14 @@ use serde_json::{Value, json};
 use soundcraft_dsp::offline::SrcQuality;
 use soundcraft_interchange::dawproject::{Song, SongClip, SongFile, SongTrack, SongTrackKind, read};
 use soundcraft_model::{
-    ChannelFormat, Clip, ClipId, Fade, FadeShape, FileFormat, MAX_COMMENT_CHARS, MAX_NAME_CHARS, MarkerKind, Route, Session, Source, SourceId, Track,
-    TrackId, TrackKind, truncate_chars,
+    ChannelFormat, Clip, ClipId, Fade, FadeShape, FileFormat, MAX_COMMENT_CHARS, MAX_NAME_CHARS, MarkerKind, Route, Session, Source, SourceAudio,
+    SourceId, Track, TrackId, TrackKind, truncate_chars,
 };
 use soundcraft_time::{MAX_POSITION, SampleRate};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
-    fs::File,
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 /// The largest `project.xml` read.
@@ -31,9 +31,13 @@ fn bad(message: impl Into<String>) -> EngineError {
     EngineError::Io(message.into())
 }
 
+fn stop() -> EngineError {
+    bad("the import was stopped")
+}
+
 /// An opened project file and the song in it.
 struct Project {
-    archive: SeekableArchive<File>,
+    archive: SeekableArchive<crate::io::CheckedFile>,
     /// The folder it is in, for the audio files it keeps beside it.
     folder: PathBuf,
     name: String,
@@ -50,20 +54,14 @@ struct Found {
 
 impl Project {
     fn open(path: &str) -> Result<Self> {
-        crate::file_access::check_read(path).map_err(EngineError::Io)?;
-        let path = Path::new(path);
-        if !path.is_file() {
-            return Err(bad(format!("{}: not a file", path.display())));
-        }
-        let file = File::open(path).map_err(|e| bad(format!("{}: {e}", path.display())))?;
+        let (file, folder) = crate::io::open_checked(path)?;
         let mut archive = SeekableArchive::open(file, LIMITS).map_err(|e| bad(format!("not a DAWproject file: {e}")))?;
         let xml = archive
             .read("project.xml", MAX_SONG_BYTES)
             .map_err(|e| bad(format!("project.xml can't be read: {e}")))?
             .ok_or_else(|| bad("not a DAWproject file: it has no project.xml"))?;
         let song = read(&xml).map_err(|e| bad(e.to_string()))?;
-        let name = path.file_stem().map_or_else(|| "DAWproject".into(), |n| n.to_string_lossy().into_owned());
-        let folder = path.parent().map(Path::to_path_buf).unwrap_or_default();
+        let name = Path::new(path).file_stem().map_or_else(|| "DAWproject".into(), |n| n.to_string_lossy().into_owned());
         Ok(Self { archive, folder, name, song })
     }
 
@@ -79,19 +77,22 @@ impl Project {
         // Beside the project, or at an absolute path. The file names it, so a network or device path is refused.
         let path = self.folder.join(&file.path);
         crate::file_access::refuse_network_and_device(Path::new(&file.path))?;
-        if !path.is_file() {
+        if !crate::io::is_there(&path) {
             return Err("file not found".into());
         }
         crate::io::read_interchange_file(&path, MAX_AUDIO_BYTES).map_err(|e| e.to_string())
     }
 
     /// Looks at each audio file these tracks use, in the order of the song. Those that can't be read are named in `notes`.
-    fn look(&mut self, tracks: &[usize], notes: &mut Notes) -> HashMap<SongFile, Found> {
+    fn look(&mut self, tracks: &[usize], notes: &mut Notes, stopped: &dyn Fn() -> bool) -> Result<HashMap<SongFile, Found>> {
         let mut seen = HashSet::new();
         let mut found = HashMap::new();
         for file in files(&self.song, tracks) {
             if !seen.insert(file.clone()) {
                 continue;
+            }
+            if stopped() {
+                return Err(stop());
             }
             let info = self.bytes(&file).and_then(|bytes| craft_audio::probe(&bytes, extension(&file).as_deref()).map_err(|e| e.to_string()));
             match info {
@@ -102,7 +103,7 @@ impl Project {
                 Err(why) => notes.add(MISSING, format!("{} ({why})", file.path)),
             }
         }
-        found
+        Ok(found)
     }
 }
 
@@ -159,7 +160,7 @@ pub fn preview(engine: &Engine, path: &str) -> Result<Value> {
     let mut project = Project::open(path)?;
     let all: Vec<usize> = (0..project.song.tracks.len()).collect();
     let mut notes = Notes::default();
-    let found = project.look(&all, &mut notes);
+    let found = project.look(&all, &mut notes, &|| false)?;
     let song = &project.song;
     let own = engine.session();
     let rate = if crate::aaf::is_empty(own) { song_rate(&found).unwrap_or(own.sample_rate) } else { own.sample_rate };
@@ -200,29 +201,86 @@ fn chosen(params: &Value, count: usize) -> Result<Vec<usize>> {
     Ok(picked)
 }
 
-/// Reads the project and gives a copy of the session with its tracks, and a report. The session itself doesn't change,
-/// so an import that fails halfway leaves nothing behind.
-pub fn import_into(engine: &Engine, params: &Value) -> Result<(Session, Value)> {
-    let path = params.get("path").and_then(Value::as_str).ok_or_else(|| bad("`path` required"))?;
+/// The session an import goes into, as far as reading the song's audio depends on it.
+#[derive(Clone, Copy, PartialEq)]
+pub struct Target {
+    rate: SampleRate,
+    /// Nothing is in it yet, so it takes the song's sample rate, tempo, main fader and solos.
+    empty: bool,
+    quality: SrcQuality,
+}
+
+impl Target {
+    pub fn of(engine: &Engine) -> Self {
+        let s = engine.session();
+        Self { rate: s.sample_rate, empty: crate::aaf::is_empty(s), quality: engine.src_quality() }
+    }
+}
+
+type Audio = (SongFile, FileFormat, Arc<SourceAudio>);
+
+/// A song with its audio, read by [`DawprojectRead::new`] and not in the session yet.
+pub struct DawprojectRead {
+    params: Value,
+    target: Target,
+    name: String,
+    song: Song,
+    picked: Vec<usize>,
+    /// The sample rate the audio is at.
+    rate: SampleRate,
+    audio: Vec<Audio>,
+    notes: Notes,
+}
+
+impl DawprojectRead {
+    /// Reads the song and its audio with the parameters of `file.import_dawproject`. An app runs it off the UI thread and gives
+    /// the result to [`Engine::offer_dawproject`]. It gives up, with an error, soon after `stopped` says to.
+    pub fn new(target: Target, params: &Value, stopped: &dyn Fn() -> bool) -> Result<Self> {
+        let path = params.get("path").and_then(Value::as_str).ok_or_else(|| bad("`path` required"))?;
+        let mut project = Project::open(path)?;
+        let picked = chosen(params, project.song.tracks.len())?;
+        let mut notes = Notes::default();
+        let found = project.look(&picked, &mut notes, stopped)?;
+        let rate = if target.empty { song_rate(&found).unwrap_or(target.rate) } else { target.rate };
+        let audio = read_audio(&mut project, &picked, &found, (rate, target.quality), &mut notes, stopped)?;
+        let Project { name, song, .. } = project;
+        Ok(Self { params: params.clone(), target, name, song, picked, rate, audio, notes })
+    }
+
+    /// Whether it was read for a session like the one that is open now.
+    pub fn fits(&self, engine: &Engine) -> bool {
+        self.target == Target::of(engine)
+    }
+}
+
+/// Gives a copy of the session with the song's tracks, and a report. The session itself doesn't change, so an import that
+/// fails halfway leaves nothing behind. A song that [`DawprojectRead::new`] read for the same parameters and a session like this
+/// one is taken from `offered`; otherwise it is read here.
+pub fn import_into(engine: &Engine, params: &Value, offered: Option<DawprojectRead>) -> Result<(Session, Value)> {
     let with_markers = params.get("markers").map_or(Ok(true), |v| v.as_bool().ok_or_else(|| bad("`markers` must be true or false")))?;
-    let mut project = Project::open(path)?;
-    let picked = chosen(params, project.song.tracks.len())?;
-    let mut notes = Notes::default();
-    let found = project.look(&picked, &mut notes);
+    let read = match offered.filter(|read| read.params == *params && read.fits(engine)) {
+        Some(read) => read,
+        None => DawprojectRead::new(Target::of(engine), params, &|| false)?,
+    };
+    let DawprojectRead { name, song, picked, rate, audio, mut notes, target: Target { empty: new_session, .. }, .. } = read;
     let mut target = engine.session().clone();
-    let new_session = crate::aaf::is_empty(&target);
     if new_session {
-        target.sample_rate = song_rate(&found).unwrap_or(target.sample_rate);
-        target.tempo = project.song.tempo.clone();
+        target.sample_rate = rate;
+        target.tempo = song.tempo.clone();
         if target.name == "Untitled" {
-            target.name.clone_from(&project.name);
+            target.name = name;
             truncate_chars(&mut target.name, MAX_NAME_CHARS);
         }
-    } else if target.tempo != project.song.tempo {
+    } else if target.tempo != song.tempo {
         notes.add("The session keeps its own tempo: the clips are at their places in time", "");
     }
-    let sources = read_audio(&mut project, &picked, &found, &mut target, engine.src_quality(), &mut notes)?;
-    let mut add = Adding { song: &project.song, sources, session: target, new_session, ids: HashMap::new(), notes };
+    let mut sources = HashMap::new();
+    for (file, format, audio) in audio {
+        let name = file.path.rsplit(['/', '\\']).next().unwrap_or(&file.path);
+        let id = crate::io::add_source_audio(&mut target, name, audio, None, format);
+        sources.insert(file, id);
+    }
+    let mut add = Adding { song: &song, sources, session: target, new_session, ids: HashMap::new(), notes };
     for index in &picked {
         add.track(*index)?;
     }
@@ -232,24 +290,24 @@ pub fn import_into(engine: &Engine, params: &Value) -> Result<(Session, Value)> 
     let Adding { session, ids, sources, notes, .. } = add;
     let tracks: Vec<TrackId> = picked.iter().filter_map(|i| ids.get(i).copied()).collect();
     let clips = session.tracks.iter().filter(|t| tracks.contains(&t.id)).map(|t| t.clips().len()).sum::<usize>();
-    let mut warnings = project.song.left_out.clone();
+    let mut warnings = song.left_out.clone();
     warnings.extend(notes.lines());
-    let markers = if with_markers { project.song.markers.len() } else { 0 };
+    let markers = if with_markers { song.markers.len() } else { 0 };
     let report = json!({"tracks": tracks, "clips": clips, "sources": sources.len(), "markers": markers,
-        "sample_rate": session.sample_rate.hz(), "application": project.song.application, "warnings": warnings});
+        "sample_rate": session.sample_rate.hz(), "application": song.application, "warnings": warnings});
     Ok((session, report))
 }
 
-/// Reads the found files into the session at its sample rate.
+/// Reads the found files, at the sample rate and conversion quality given.
 fn read_audio(
     project: &mut Project,
     picked: &[usize],
     found: &HashMap<SongFile, Found>,
-    target: &mut Session,
-    quality: SrcQuality,
+    (rate, quality): (SampleRate, SrcQuality),
     notes: &mut Notes,
-) -> Result<HashMap<SongFile, SourceId>> {
-    let rate = target.sample_rate.hz();
+    stopped: &dyn Fn() -> bool,
+) -> Result<Vec<Audio>> {
+    let rate = rate.hz();
     let mut held = 0u64;
     for f in found.values() {
         let samples = (u128::from(f.frames) * u128::from(rate)).div_ceil(u128::from(f.rate)) * u128::from(f.channels);
@@ -258,22 +316,23 @@ fn read_audio(
     if held > crate::io::MAX_IMPORT_SAMPLES as u64 {
         return Err(bad("the song's audio exceeds the import memory limit; select fewer tracks"));
     }
-    let mut sources = HashMap::new();
+    let (mut audio, mut read) = (Vec::new(), HashSet::new());
     for file in files(&project.song, picked) {
-        let Some(f) = found.get(&file).filter(|_| !sources.contains_key(&file)) else { continue };
+        let Some(f) = found.get(&file).filter(|_| read.insert(file.clone())) else { continue };
+        if stopped() {
+            return Err(stop());
+        }
         let bytes = project.bytes(&file).map_err(|why| bad(format!("{}: {why}", file.path)))?;
-        let (info, audio) = crate::io::decode_import_bytes(&file.path, &bytes, rate, quality)?;
+        let (info, decoded) = crate::io::decode_import_bytes(&file.path, &bytes, rate, quality)?;
         if (info.sample_rate, info.channels) != (f.rate, f.channels) {
             return Err(bad(format!("{} changed while it was read", file.path)));
         }
         if f.rate != rate {
             notes.add("Converted to the session's sample rate", format!("{} from {} Hz", file.path, f.rate));
         }
-        let name = file.path.rsplit(['/', '\\']).next().unwrap_or(&file.path);
-        let id = crate::io::add_source_audio(target, name, audio, None, FileFormat::of(&info));
-        sources.insert(file, id);
+        audio.push((file, FileFormat::of(&info), decoded));
     }
-    Ok(sources)
+    Ok(audio)
 }
 
 struct Adding<'a> {
@@ -515,5 +574,4 @@ fn mix(track: &mut Track, t: &SongTrack, solo: bool) {
 }
 
 #[cfg(test)]
-#[path = "dawproject_tests.rs"]
 mod tests;

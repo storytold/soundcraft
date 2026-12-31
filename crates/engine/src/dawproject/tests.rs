@@ -2,7 +2,7 @@
 //! The project files here are made by the tests, written from the format's schema; none was exported by another program.
 use super::*;
 use craft_audio::{AudioBuffer, BitDepth, EncodeFormat, EncodeOptions};
-use std::io::Write;
+use std::{fs::File, io::Write};
 
 /// A WAV of `seconds` that is `level` throughout.
 fn wav(rate: u32, channels: usize, seconds: f64, level: f32) -> Vec<u8> {
@@ -257,4 +257,24 @@ fn a_gain_line_starts_and_ends_with_its_clip() {
     assert_eq!(cut(vec![(0, 0.0), (10, -10.0)], 5), [(0, 0.0), (5, -5.0)]);
     assert_eq!(cut(vec![(0, 0.0), (5, -5.0), (10, -10.0)], 5), [(0, 0.0), (5, -5.0)]);
     assert_eq!(cut(vec![(20, -3.0)], 5), [(0, -3.0)]);
+}
+
+/// An app reads the song on a thread of its own, and the import then places it without opening the file again.
+#[test]
+fn a_song_read_ahead_is_placed_without_its_file() {
+    let (f, mut e) = (band(), existing());
+    let read = |e: &Engine, stop: bool| {
+        let (target, params) = (Target::of(e), f.params());
+        std::thread::spawn(move || DawprojectRead::new(target, &params, &|| stop)).join().unwrap()
+    };
+    assert!(read(&e, true).is_err());
+    let (first, second) = (read(&e, false).unwrap(), read(&e, false).unwrap());
+    std::fs::remove_file(f.dir.path().join("Song.dawproject")).unwrap();
+    assert!(!first.fits(&empty()) && first.fits(&e));
+    e.offer_dawproject(first);
+    f.import(&mut e);
+    assert_eq!(e.session().tracks.len(), 4);
+    e.offer_dawproject(second);
+    e.drop_offered_imports();
+    assert!(e.execute("file.import_dawproject", &f.params()).is_err(), "it reads the file, which is gone");
 }
