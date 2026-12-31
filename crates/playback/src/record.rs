@@ -501,7 +501,7 @@ pub struct Recorder {
     pub sample_rate: u32,
     pub channels: usize,
     /// The names the device gives these channels, read when it opened (see
-    /// [`crate::Player::input_channel_names`]).
+    /// [`crate::input_layout`]).
     pub channel_names: Vec<String>,
     /// How fast the timeline runs while the next take records (1.0 is normal speed).
     speed: f32,

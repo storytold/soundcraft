@@ -194,7 +194,7 @@ pub(crate) fn strip_output(app: &SoundApp, track: &Track, hovered: bool) -> Midi
     if plays_out && track.kind == TrackKind::Midi && track.instrument.is_none() {
         return midi_output_selector(app, track);
     }
-    let details = app.player.as_ref().filter(|_| hovered).and_then(|player| route_details(app, track, false, &player.device_channel_names));
+    let details = app.player.as_ref().filter(|_| hovered).and_then(|player| route_details(app, track, false, player.device_channel_names()));
     if !plays_out {
         let tooltip = details.unwrap_or_else(|| crate::localization::text("Output").to_string());
         return MidiOutputSelector { text: audio, missing: false, tooltip };
@@ -344,15 +344,20 @@ pub(crate) fn route_popup(app: &mut SoundApp, resp: &egui::Response, id: TrackId
             midi_input_menu(app, ui, id);
             return;
         }
-        // Query only when opening the selector, never on each frame of the popup. The output
-        // selector lists the output paths, whatever the device's width.
+        // The input is read anew when the selector opens, not on each frame of the popup, and in
+        // the background: what is known shows meanwhile. The output selector lists the output
+        // paths, whatever the device's width.
         let (channels, names) = if input {
             if !was_open {
-                ui.data_mut(|data| data.remove::<CachedInput<(usize, Vec<String>)>>(input_key));
+                ui.data_mut(|data| data.remove::<Looked>(input_key));
             }
-            cached_input(app, ui, input_key, SoundApp::available_input_layout)
+            let again = looks_anew(app, ui, input_key);
+            if app.read_input(again) {
+                ui.ctx().request_repaint_after(ANSWER_CHECK);
+            }
+            app.available_input_layout()
         } else {
-            (0, app.player.as_ref().map(|player| player.device_channel_names.clone()).unwrap_or_default())
+            (0, app.player.as_ref().map(|player| player.device_channel_names().to_vec()).unwrap_or_default())
         };
         route_menu(app, ui, id, input, channels, &names);
     });
@@ -512,55 +517,61 @@ pub(crate) fn route_details(app: &SoundApp, track: &Track, input: bool, names: &
     (detailed != label).then_some(detailed)
 }
 
-/// What a selector read of the audio input: the pass it last asked in, the devices' generation
-/// then, and what was read.
-type CachedInput<T> = (u64, u64, T);
+/// When a selector last showed the audio input: the pass, and the devices' generation then.
+type Looked = (u64, u64);
 
-/// What `read` finds out about the audio input, for a selector's hover or menu at `key`. It is read
-/// once while the selector asks in every pass, and again after a pass in which it did not, or when
-/// the audio devices have been replaced. Nothing is kept while an input is open (it answers itself)
-/// or while the output device has not answered (`read` then finds nothing yet).
-fn cached_input<T: Clone + Send + Sync + 'static>(app: &SoundApp, ui: &Ui, key: egui::Id, read: impl FnOnce(&SoundApp) -> T) -> T {
+/// How often a selector that waits for the input to be read looks for the answer.
+const ANSWER_CHECK: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// Whether the selector at `key` has just begun to show the audio input, so the input is to be
+/// read again: it did not show it in the pass before, or the audio devices have been replaced
+/// since. Nothing is remembered while an input is open (it answers itself) or while the output
+/// device has not answered (nothing is read then).
+fn looks_anew(app: &SoundApp, ui: &Ui, key: egui::Id) -> bool {
     if app.recorder.is_some() || !app.input_answers() {
-        ui.data_mut(|data| data.remove::<CachedInput<T>>(key));
-        return read(app);
+        ui.data_mut(|data| data.remove::<Looked>(key));
+        return false;
     }
     let (pass, generation) = (ui.ctx().cumulative_pass_nr(), app.input_generation());
-    let kept = ui.data(|data| data.get_temp::<CachedInput<T>>(key)).filter(|(asked, of, _)| asked + 1 >= pass && *of == generation);
-    let found = kept.map_or_else(|| read(app), |(.., found)| found);
-    ui.data_mut(|data| data.insert_temp(key, (pass, generation, found.clone())));
-    found
+    let kept = ui.data(|data| data.get_temp::<Looked>(key)).is_some_and(|(asked, of)| asked + 1 >= pass && of == generation);
+    ui.data_mut(|data| data.insert_temp(key, (pass, generation)));
+    !kept
 }
 
 /// The tooltip of a track's input or output selector at `rect`: [`route_details`] while the
-/// pointer is over it, else `fallback` ("Input" or "Output", translated). The input's names are
-/// read once per hover ([`cached_input`]), since with no input open they are asked of the device
-/// (on Core Audio on macOS only; other audio systems give no names, and the device is not asked).
-pub(crate) fn selector_tooltip(app: &SoundApp, ui: &Ui, rect: egui::Rect, track: &Track, input: bool, fallback: &str) -> String {
-    tooltip_reading(app, ui, rect, track, input, fallback, SoundApp::available_input_channel_names)
+/// pointer is over it, else `fallback` ("Input" or "Output", translated). With no input open the
+/// input's names are read in the background, once per hover (on Core Audio on macOS only; other
+/// audio systems give no names, and the device is not asked): `fallback` shows until the first
+/// answer.
+pub(crate) fn selector_tooltip(app: &mut SoundApp, ui: &Ui, rect: egui::Rect, track: &Track, input: bool, fallback: &str) -> String {
+    tooltip_reading(app, ui, rect, track, input, fallback, SoundApp::read_input_names)
 }
 
-/// [`selector_tooltip`], reading the input's names with `read`.
+/// [`selector_tooltip`], having the input read with `read` ([`SoundApp::read_input_names`]).
 fn tooltip_reading(
-    app: &SoundApp,
+    app: &mut SoundApp,
     ui: &Ui,
     rect: egui::Rect,
     track: &Track,
     input: bool,
     fallback: &str,
-    read: impl FnOnce(&SoundApp) -> Vec<String>,
+    read: impl FnOnce(&mut SoundApp, bool) -> bool,
 ) -> String {
-    // One cache for each selector drawn: the Edit window and a Mix window of its own show the same
+    // One mark for each selector drawn: the Edit window and a Mix window of its own show the same
     // track, and the one without the pointer must not clear the other's.
     let key = ui.scope_id().with(("route-selector-names", ui.ctx().viewport_id(), track.id.0, input));
     if !ui.rect_contains_pointer(rect) {
-        ui.data_mut(|data| data.remove::<CachedInput<Vec<String>>>(key));
+        ui.data_mut(|data| data.remove::<Looked>(key));
         return fallback.to_string();
     }
     let names = if input {
-        cached_input(app, ui, key, read)
+        let again = looks_anew(app, ui, key);
+        if read(app, again) {
+            ui.ctx().request_repaint_after(ANSWER_CHECK);
+        }
+        app.available_input_channel_names()
     } else {
-        app.player.as_ref().map(|player| player.device_channel_names.clone()).unwrap_or_default()
+        app.player.as_ref().map(|player| player.device_channel_names().to_vec()).unwrap_or_default()
     };
     route_details(app, track, input, &names).unwrap_or_else(|| fallback.to_string())
 }
@@ -1465,9 +1476,11 @@ mod tests {
                     let rect = egui::Rect::from_min_size(egui::pos2(10.0, top), egui::vec2(80.0, 20.0));
                     let child = ui.new_child(egui::UiBuilder::new().id_salt(window).max_rect(rect));
                     if shown.get() {
-                        super::tooltip_reading(app, &child, rect, &track, true, "Input", |_| {
-                            counted.set(counted.get() + 1);
-                            Vec::new()
+                        super::tooltip_reading(app, &child, rect, &track, true, "Input", |_, again| {
+                            if again {
+                                counted.set(counted.get() + 1);
+                            }
+                            false
                         });
                     }
                 }
@@ -1486,6 +1499,52 @@ mod tests {
         h.state_mut().set_player(Some(replaced));
         h.run_steps(3);
         assert_eq!(reads.get(), 3, "asked again of the new devices");
+    }
+
+    /// An input device that never answers holds up neither a hover nor `ui.audio_device`: it is
+    /// read on a thread of its own, and both say what is known meanwhile. Once a device answers,
+    /// both show its names.
+    #[test]
+    fn a_stuck_input_holds_up_neither_a_hover_nor_the_audio_device_command() {
+        use crate::app::InputDriver;
+        let hovering = |layout: fn(&soundcraft_playback::AudioConfig) -> (usize, Vec<String>)| {
+            let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+            app.run("track.new", json!({"format": "mono"})).unwrap();
+            app.player = Some(soundcraft_playback::Player::lost_for_tests(app.engine.session_arc(), "UFX", false));
+            app.input_width.driver = InputDriver { layout, names_channels: |_| true };
+            let track = app.engine.session().tracks[0].clone();
+            let shown = std::rc::Rc::new(std::cell::RefCell::new(String::new()));
+            let tooltip = shown.clone();
+            let mut h = Harness::builder().with_size(egui::vec2(360.0, 200.0)).build_ui_state(
+                move |ui, app: &mut SoundApp| {
+                    let rect = egui::Rect::from_min_size(egui::pos2(10.0, 10.0), egui::vec2(80.0, 20.0));
+                    *tooltip.borrow_mut() = super::selector_tooltip(app, ui, rect, &track, true, "Input");
+                },
+                app,
+            );
+            h.hover_at(egui::pos2(20.0, 20.0));
+            h.run_steps(3);
+            (h, shown)
+        };
+        let names = |app: &mut SoundApp| app.run("ui.audio_device", json!({})).unwrap()["device"]["input_channel_names"].clone();
+
+        let (mut stuck, shown) = hovering(|_| {
+            loop {
+                std::thread::park();
+            }
+        });
+        assert!(stuck.state().input_width.reading(), "the hover asked for the input");
+        assert_eq!(*shown.borrow(), "Input");
+        assert_eq!(names(stuck.state_mut()), json!([]));
+
+        let (mut answering, shown) = hovering(|_| (1, vec!["Mic 1".to_string()]));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while *shown.borrow() != "In 1 (Mic 1)" {
+            assert!(std::time::Instant::now() < deadline, "the answer never arrived");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            answering.run_steps(1);
+        }
+        assert_eq!(names(answering.state_mut()), json!(["Mic 1"]));
     }
 }
 

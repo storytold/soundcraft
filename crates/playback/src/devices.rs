@@ -176,13 +176,16 @@ pub(crate) fn channel_names(device: &cpal::Device, input: bool, channels: usize)
 
 /// `read()` (the names a device of audio system `system()` gives its channels) on Core Audio on
 /// macOS only (`os` is a `std::env::consts::OS` value), else none without calling it; off macOS
-/// `system` is not called either. Only Core Audio names channels (see [`channel_names`]); reading
-/// them for an input that is not open lists the input devices and probes the device's
-/// configurations on the UI thread, which on WASAPI, ALSA and the others would return no names.
-/// Output there is unchanged: no names, and the selectors' tooltips fall back to "Input" and
-/// "Output".
+/// `system` is not called either. Only Core Audio names channels (see [`channel_names`]); on
+/// WASAPI, ALSA and the others there is nothing to read: no names, and the selectors' tooltips
+/// fall back to "Input" and "Output".
 pub(crate) fn names_where_given(os: &str, system: impl FnOnce() -> &'static str, read: impl FnOnce() -> Vec<String>) -> Vec<String> {
-    if os == "macos" && system() == "CoreAudio" { read() } else { Vec::new() }
+    if gives_names(os, system) { read() } else { Vec::new() }
+}
+
+/// Whether audio system `system()` on `os` names channels (see [`names_where_given`]).
+pub(crate) fn gives_names(os: &str, system: impl FnOnce() -> &'static str) -> bool {
+    os == "macos" && system() == "CoreAudio"
 }
 
 /// A device as its audio system knows it: its name, which other devices may have too, and its id

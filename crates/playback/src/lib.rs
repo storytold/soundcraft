@@ -37,10 +37,23 @@ pub fn loops(range: Range) -> bool {
     range.len() > 64
 }
 
-/// Input width at the selected rate without opening a recording stream: the width the
-/// recorder would open, for new-track defaults.
-pub fn input_channels(cfg: &AudioConfig) -> usize {
-    configured_input(cfg).map_or(0, |(_, config)| usize::from(config.channels()))
+/// The width of the input the recorder would open at the selected rate, and the names of its
+/// channels (see [`Player::device_channel_names`]), both of one device and configuration, without
+/// opening a recording stream: for new-track defaults, the input menu and the selectors' tooltips.
+/// This asks the audio driver, which may never answer: call it off the UI thread. Names are read
+/// only where [`names_channels`] says so.
+pub fn input_layout(cfg: &AudioConfig) -> (usize, Vec<String>) {
+    let Some((device, config)) = configured_input(cfg) else { return (0, Vec::new()) };
+    let channels = usize::from(config.channels());
+    let names =
+        devices::names_where_given(std::env::consts::OS, || devices::host(cfg).id().name(), || devices::channel_names(&device, true, channels));
+    (channels, names)
+}
+
+/// Whether the audio system `cfg` chooses names the channels of its devices (only Core Audio on
+/// macOS does). No device is asked.
+pub fn names_channels(cfg: &AudioConfig) -> bool {
+    devices::gives_names(std::env::consts::OS, || devices::host(cfg).id().name())
 }
 
 /// The first input candidate with a usable configuration, without opening a stream.
@@ -334,6 +347,9 @@ struct Shared {
     /// Core Audio has moved the stream to a new default output, which leaves [`Player::device_id`] as it was, and
     /// not where one id stands for several devices ([`devices::one_device`]).
     one_device: AtomicBool,
+    /// Core Audio has moved the stream to a new default output: what was read of the device it
+    /// opened on ([`Player::device_channel_names`]) no longer says what it plays on.
+    moved: AtomicBool,
     /// When session samples are heard, from the output callbacks (see [`Player::heard_at`]).
     heard: latency::HeardStamps,
     /// Notes the editor auditions, for the callback ([`Player::audition`]).
@@ -351,6 +367,7 @@ impl Shared {
             meters: Mutex::new(MeterSnapshot::with_room()),
             output_latency: latency::ReportedLatency::default(),
             one_device: AtomicBool::new(true),
+            moved: AtomicBool::new(false),
             heard: latency::HeardStamps::default(),
             audition: audition::AuditionQueue::default(),
             preview: Arc::default(),
@@ -442,9 +459,8 @@ pub struct Player {
     /// Hardware outputs: the channels the device was opened with, and those of the further devices
     /// (0 for the silent clock).
     pub device_channels: u16,
-    /// The names the main device gives its output channels ("Analog 1", "ADAT 3"), an empty string
-    /// for a channel without one; empty when the audio system names none (only Core Audio does).
-    pub device_channel_names: Vec<String>,
+    /// The names read when the device opened (see [`Player::device_channel_names`]).
+    channel_names: Vec<String>,
     /// The buffer in frames the device was opened with when one was chosen, which is longer than a
     /// choice too short to run (`None`: the device default, also when the chosen size was refused or
     /// the default had to be asked for by size).
@@ -627,27 +643,11 @@ impl Player {
         self
     }
 
-    /// The width of the input the recorder would open (see [`input_channels`]) and the names of
-    /// its channels (see [`Player::input_channel_names`]), both of one device and configuration,
-    /// for the input menu.
-    pub fn input_layout(&self, cfg: &AudioConfig) -> (usize, Vec<String>) {
-        let Some((device, config)) = configured_input(cfg) else { return (0, Vec::new()) };
-        let channels = usize::from(config.channels());
-        let names =
-            devices::names_where_given(std::env::consts::OS, || devices::host(cfg).id().name(), || devices::channel_names(&device, true, channels));
-        (channels, names)
-    }
-
-    /// The names the input device gives its channels (see [`Player::device_channel_names`]),
-    /// without opening a recording stream: for the routing menus and the selectors' tooltips.
-    /// Only on Core Audio on macOS is the device read (see [`devices::names_where_given`]);
-    /// elsewhere this returns no names without listing devices.
-    pub fn input_channel_names(&self, cfg: &AudioConfig) -> Vec<String> {
-        devices::names_where_given(
-            std::env::consts::OS,
-            || devices::host(cfg).id().name(),
-            || configured_input(cfg).map_or_else(Vec::new, |(device, config)| devices::channel_names(&device, true, usize::from(config.channels()))),
-        )
+    /// The names the main device gives its output channels ("Analog 1", "ADAT 3"), an empty
+    /// string for a channel without one; empty when the audio system names none (only Core Audio
+    /// does), and once the stream has moved to a new default output, whose names were not read.
+    pub fn device_channel_names(&self) -> &[String] {
+        if self.shared.moved.load(Ordering::Relaxed) { &[] } else { &self.channel_names }
     }
 
     /// The further output devices ([`AudioConfig::extra_outputs`]) and how each is doing.
@@ -1068,7 +1068,7 @@ impl Player {
                     device_channels: u16::try_from(extras.width(usize::from(config.channels))).unwrap_or(config.channels),
                     extras,
                     main_device_channels: config.channels,
-                    device_channel_names: channel_names,
+                    channel_names,
                     device_buffer: match config.buffer_size {
                         cpal::BufferSize::Fixed(n) => Some(n),
                         cpal::BufferSize::Default => None,
@@ -1174,7 +1174,7 @@ impl Player {
             device_id: String::new(),
             device_rate: rate,
             device_channels: 0,
-            device_channel_names: Vec::new(),
+            channel_names: Vec::new(),
             extras: extra::Extras::default(),
             main_device_channels: 0,
             device_buffer: None,
@@ -1211,7 +1211,7 @@ impl Player {
             device_id: String::new(),
             device_rate: session.sample_rate.hz(),
             device_channels: 0,
-            device_channel_names: Vec::new(),
+            channel_names: Vec::new(),
             extras: extra::Extras::default(),
             main_device_channels: 0,
             device_buffer: None,

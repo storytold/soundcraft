@@ -1467,7 +1467,10 @@ pub fn audio_load_command(app: &mut SoundApp, p: &serde_json::Value) -> Result<s
 /// outputs (`channels`: its own). Always returns the choice, the open device (with its `id`, the
 /// driver's `buffer_range`, null when it reports none, `buffer_running`, the size the stream
 /// reports it runs at, and `output_channel_names` and `input_channel_names`, which Core Audio
-/// provides when available), a `buffer_note` when the device does not run at the chosen buffer size
+/// provides when available: the output's are empty once the stream has moved to a new default
+/// output; the input's are the open input's, else those last read of the device it would open,
+/// empty until a first read has answered (the call starts a read and does not wait for it)), a
+/// `buffer_note` when the device does not run at the chosen buffer size
 /// (`input_buffer_note` for the open input), the `latency` the backend reports for the output
 /// and input (`{samples, ms}` each, the typical full-period report of the last half to one second;
 /// null when nothing was reported, the report was zero, or the stream was lost) and the
@@ -1506,13 +1509,17 @@ pub fn audio_device_command(app: &mut SoundApp, p: &serde_json::Value) -> Result
     if changed {
         app.apply_audio_config(cfg)?;
     }
+    // Without waiting for the driver: the input's names already read, with a read started for
+    // the next call.
+    app.read_input_names(true);
+    let input_names = app.available_input_channel_names();
     let device = app.player().map(|pl| {
         let range = pl.device_buffer_range.map(|(min, max)| json!({"min": min, "max": max}));
         json!({
             "name": pl.device_name, "id": pl.device_id, "sample_rate": pl.device_rate, "channels": pl.main_device_channels,
             "outputs": pl.device_channels, "buffer_size": pl.device_buffer, "buffer_range": range, "buffer_running": pl.device_buffer_running,
             "silent": pl.silent, "lost": pl.lost(), "pending": pl.output_pending(), "extra_outputs": pl.extra_outputs(),
-            "output_channel_names": pl.device_channel_names, "input_channel_names": app.available_input_channel_names(),
+            "output_channel_names": pl.device_channel_names(), "input_channel_names": input_names,
         })
     });
     if let Some(offset) = record_offset {
@@ -1816,7 +1823,7 @@ fn bus_rows(app: &mut SoundApp, ui: &mut egui::Ui) {
 fn output_paths(app: &mut SoundApp, ui: &mut egui::Ui, channels: usize) {
     use soundcraft_model::ChannelFormat;
     let paths = app.engine.session().outputs.clone();
-    let names = app.player.as_ref().map(|player| player.device_channel_names.clone()).unwrap_or_default();
+    let names = app.player.as_ref().map(|player| player.device_channel_names().to_vec()).unwrap_or_default();
     let (new_output, default) = ui
         .horizontal(|ui| {
             let new_output = ui.button(crate::localization::text("New Output")).clicked();
