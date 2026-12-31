@@ -1,6 +1,6 @@
-//! The MIDI Editor header's menus: Actions runs whole-clip operations on the edited clip, Grid sets
-//! the grid the editor snaps to and names it, and Quantize's options pass strength and swing to the
-//! quantize command. Each menu opens from the keyboard.
+//! The MIDI Editor toolbar's menus: Actions runs operations on the edited clip, Grid sets the grid
+//! the editor snaps to and names it, and the strength and swing beside Quantize go to the quantize
+//! command. Each menu opens from the keyboard.
 use egui::accesskit::{Live, Role};
 use egui::{Event, Key, Modifiers, vec2};
 use egui_kittest::{
@@ -38,7 +38,7 @@ fn press(h: &mut Harness<'_, SoundApp>, key: Key) {
     h.run_steps(2);
 }
 
-/// Focus the header menu button named `name` and open it with the keyboard.
+/// Focus the toolbar menu button named `name` and open it with the keyboard.
 fn open(h: &mut Harness<'_, SoundApp>, name: &str) {
     h.get_by_role_and_label(Role::Button, name).focus();
     h.run_steps(2);
@@ -89,6 +89,7 @@ fn a_velocity_change_keeps_the_selection() {
     h.state_mut().run("midi.note_add", json!({"clip": clip, "pitch": 64, "start_ticks": 960, "length_ticks": 240, "velocity": 80})).unwrap();
     h.state_mut().midi.selected = vec![1];
     h.run_steps(2);
+    open(&mut h, "Actions");
     h.get_by_role_and_label(Role::Button, "Vel +10").click();
     h.run_steps(3);
     let notes = h.state_mut().run("midi.notes", json!({"clip": clip})).unwrap()["notes"].clone();
@@ -99,26 +100,85 @@ fn a_velocity_change_keeps_the_selection() {
 #[test]
 fn the_grid_menu_names_and_sets_the_editor_grid() {
     let (mut h, _) = harness(480);
-    open(&mut h, "Grid: 1/4 note");
+    open(&mut h, "Grid: 1/4");
     h.get_by_label("1/8 note").click();
     h.run_steps(3);
     // The menu's name follows, in the words of its items, so the value is heard without opening it.
-    h.get_by_role_and_label(Role::Button, "Grid: 1/8 note");
-    open(&mut h, "Grid: 1/8 note");
+    h.get_by_role_and_label(Role::Button, "Grid: 1/8");
+    open(&mut h, "Grid: 1/8");
     h.get_by_label("Triplet").click();
     h.run_steps(3);
-    h.get_by_role_and_label(Role::Button, "Grid: 1/8 note, triplet");
+    h.get_by_role_and_label(Role::Button, "Grid: 1/8, triplet");
 }
 
 #[test]
-fn quantize_options_pass_their_strength() {
+fn quantize_uses_the_strength_typed_beside_it() {
     // Three quarters of a beat in, on a quarter-note grid: full strength would land on the beat.
     let quarter = soundcraft_time::TICKS_PER_QUARTER;
     let from = quarter * 3 / 4;
     let (mut h, clip) = harness(from);
-    open(&mut h, "Quantize options");
-    h.get_by_label("Quantize at 50% strength").click();
+    h.get_by_label("Strength").focus();
+    h.run_steps(2);
+    h.event(Event::Text("50".into()));
+    h.run_steps(1);
+    press(&mut h, Key::Enter);
+    h.get_by_role_and_label(Role::Button, "Quantize").click();
     h.run_steps(3);
     let start = note(&mut h, &clip)["start"].as_i64().unwrap();
     assert!(from < start && start < quarter, "half strength moves the note part of the way: {start}");
+}
+
+/// A note with room for it shows its pitch name inside its rectangle (#2118); a short one shows none.
+/// Actions › Show Note Names hides them from the keyboard, and says whether they are shown.
+#[test]
+fn notes_show_their_names_until_the_menu_hides_them() {
+    let (mut h, clip) = harness(480);
+    h.state_mut().run("midi.note_edit", json!({"clip": clip, "index": 0, "pitch": 61})).unwrap();
+    h.state_mut().run("midi.note_add", json!({"clip": clip, "pitch": 63, "start_ticks": 960, "length_ticks": 10, "velocity": 80})).unwrap();
+    h.run_steps(3);
+    let painted = |h: &Harness<'_, SoundApp>, name: &str| {
+        h.output()
+            .shapes
+            .iter()
+            .any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == name && s.clip_rect.contains(t.visual_bounding_rect().center())))
+    };
+    assert!(painted(&h, "C#3"), "the long note is named");
+    assert!(!painted(&h, "D#3"), "a note narrower than its name is not");
+
+    let box_state = |h: &Harness<'_, SoundApp>| h.get_by_role_and_label(Role::CheckBox, "Show Note Names").accesskit_node().toggled();
+    // Edited while the names show, so Undo below goes back to a session that shows them.
+    h.state_mut().run("midi.note_edit", json!({"clip": clip, "index": 0, "velocity": 50})).unwrap();
+    let steps = h.state().engine.undo_history().len();
+    open(&mut h, "Actions");
+    assert_eq!(box_state(&h), Some(egui::accesskit::Toggled::True));
+    assert!(painted(&h, "Show Note Names"), "the Actions menu paints the checkbox label");
+    h.get_by_role_and_label(Role::CheckBox, "Show Note Names").focus();
+    h.run_steps(2);
+    press(&mut h, Key::Space);
+    assert_eq!(h.state_mut().run("midi.editor_note_names", json!({"value": false})).unwrap()["value"], false);
+    assert!(!painted(&h, "C#3"), "hidden");
+    assert_eq!(h.state().engine.undo_history().len(), steps, "how the editor looks is no undo step");
+    h.state_mut().run("edit.undo", json!({})).unwrap();
+    h.run_steps(2);
+    assert!(!painted(&h, "C#3"), "edit.undo leaves them hidden");
+    h.state_mut().run("midi.editor_note_names", json!({})).unwrap();
+    h.run_steps(2);
+    assert!(painted(&h, "C#3"), "the command turns them back on");
+    // The step to redo was saved with the names hidden; the newer choice stays.
+    h.state_mut().run("edit.redo", json!({})).unwrap();
+    h.run_steps(2);
+    assert!(painted(&h, "C#3"), "edit.redo leaves them shown");
+}
+
+/// The fretboard always names its notes, so its Actions menu doesn't offer to hide them.
+#[test]
+fn the_fretboard_does_not_offer_to_hide_note_names() {
+    let (mut h, _) = harness(480);
+    for (view, offered) in [("fretboard", false), ("piano_roll", true)] {
+        h.state_mut().run("midi.editor_view", json!({"view": view})).unwrap();
+        h.run_steps(3);
+        open(&mut h, "Actions");
+        assert_eq!(h.query_by_role_and_label(Role::CheckBox, "Show Note Names").is_some(), offered, "{view}");
+        press(&mut h, Key::Escape);
+    }
 }

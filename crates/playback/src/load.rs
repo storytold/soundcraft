@@ -1,5 +1,5 @@
 //! The audio callback's load: how long each device callback takes to render, against how long its
-//! buffer lasts. `record` runs on the audio thread; `reset` (UI) clears the published atomics.
+//! buffer lasts. `record` runs on the audio thread; `take` (UI) reads and clears the published atomics.
 //! Both are lock-free and allocation-free. The values are separate atomics, not one snapshot: a
 //! reader can see them from different callbacks, and a callback already running when a reset
 //! lands can still publish its own load and count itself (but not the counts from before).
@@ -8,9 +8,13 @@
 //! before the callback returned, which is heard as a dropout. The callback's timing also feeds
 //! `Fault::note_callback` (`audio.health`), which counts the same late callbacks over the whole
 //! stream and adds the underruns the device reports; this meter adds the half-second average and
-//! peak the System Usage window shows, with a reset of its own.
+//! peak the System Usage window shows, and its own count of those underruns, with a reset of its
+//! own (so resetting the window does not reset `audio.health`).
 
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{
+    AtomicBool, AtomicU32, AtomicU64,
+    Ordering::{Acquire, Relaxed, Release},
+};
 
 /// Audio the average and peak are taken over before they are published, in seconds.
 const WINDOW_S: f64 = 0.5;
@@ -32,6 +36,11 @@ pub struct AudioLoad {
     pub late: u64,
     /// Callbacks timed since the stream opened, or since the last reset.
     pub callbacks: u64,
+    /// Dropouts the output device itself reported (xruns), since the stream opened or the last
+    /// reset. None when the audio system doesn't report them for playback, which says nothing
+    /// about whether there were any. The device can drop audio for its own reasons, but one
+    /// dropout can also count here and as a late callback, so the two don't add up.
+    pub xruns: Option<u64>,
     /// How long the last callback's buffer lasts, in milliseconds.
     pub buffer_ms: f32,
 }
@@ -45,6 +54,9 @@ pub(crate) struct LoadMeter {
     worst: AtomicU32,
     late: AtomicU64,
     callbacks: AtomicU64,
+    xruns: AtomicU64,
+    /// The audio system reports playback dropouts, so a count of 0 means there were none.
+    reports_xruns: bool,
     buffer_ms: AtomicU32,
     /// Asked by the UI; published values are cleared at once, and the audio thread drops the
     /// in-progress window at its next callback. A callback already past that check finishes
@@ -60,7 +72,18 @@ pub(crate) struct LoadWindow {
     peak: f64,
 }
 
+/// Whether cpal reports playback dropouts on audio system `host`. Its WASAPI host reports them
+/// only for recording, and its PulseAudio and web hosts not at all.
+fn reports_output_xruns(host: &str) -> bool {
+    matches!(host, "CoreAudio" | "ALSA" | "ASIO" | "JACK" | "PipeWire" | "AAudio")
+}
+
 impl LoadMeter {
+    /// A meter for an output stream on audio system `host` (cpal's name for it).
+    pub(crate) fn new(host: Option<&str>) -> Self {
+        Self { reports_xruns: host.is_some_and(reports_output_xruns), ..Self::default() }
+    }
+
     /// One callback: `busy` seconds rendering `audio` seconds of output. Audio thread only.
     pub(crate) fn record(&self, w: &mut LoadWindow, busy: f64, audio: f64) {
         if !(audio > 0.0 && audio.is_finite() && busy.is_finite() && busy >= 0.0) {
@@ -72,9 +95,12 @@ impl LoadMeter {
         if !(load.is_finite() && load_f.is_finite() && buffer_ms_f.is_finite()) {
             return;
         }
-        if self.reset.swap(false, Relaxed) {
+        if self.reset.swap(false, Acquire) {
             *w = LoadWindow::default();
-            self.clear_published();
+            // A callback that was running during the reset can have published these after it. The
+            // counts stay: whatever is in them came after the reset's reading.
+            self.average.store(0, Relaxed);
+            self.peak.store(0, Relaxed);
         }
         // Read-modify-write in one atomic step, so a reset in between is not undone by writing
         // back a count or worst load read before it.
@@ -110,25 +136,39 @@ impl LoadMeter {
             worst: f(&self.worst),
             late: self.late.load(Relaxed),
             callbacks: self.callbacks.load(Relaxed),
+            xruns: self.shown_xruns(self.xruns.load(Relaxed)),
             buffer_ms: f(&self.buffer_ms),
         }
     }
 
-    /// Clears the published load and the counts. The in-progress window is dropped on the next
-    /// callback. Lock-free, and not one atomic step with `record`: a callback already running
-    /// can still publish its own load and count itself after the clear.
-    pub(crate) fn reset(&self) {
-        self.reset.store(true, Relaxed);
-        self.clear_published();
+    /// The load so far, then cleared. The in-progress window is dropped on the next callback. Each
+    /// count is swapped for zero, so a dropout reported meanwhile lands in this reading or the
+    /// next, never in neither. Lock-free.
+    pub(crate) fn take(&self) -> AudioLoad {
+        let f = |a: &AtomicU32| f32::from_bits(a.swap(0, Relaxed));
+        let taken = AudioLoad {
+            measured: self.measured.load(Relaxed),
+            average: f(&self.average),
+            peak: f(&self.peak),
+            worst: f(&self.worst),
+            late: self.late.swap(0, Relaxed),
+            callbacks: self.callbacks.swap(0, Relaxed),
+            xruns: self.shown_xruns(self.xruns.swap(0, Relaxed)),
+            buffer_ms: f(&self.buffer_ms),
+        };
+        // Last: the callback that sees it clears the average and peak, which must not happen before
+        // they are read here.
+        self.reset.store(true, Release);
+        taken
     }
 
-    fn clear_published(&self) {
-        self.average.store(0, Relaxed);
-        self.peak.store(0, Relaxed);
-        self.worst.store(0, Relaxed);
-        self.late.store(0, Relaxed);
-        self.callbacks.store(0, Relaxed);
-        self.buffer_ms.store(0, Relaxed);
+    fn shown_xruns(&self, count: u64) -> Option<u64> {
+        (self.reports_xruns || count > 0).then_some(count)
+    }
+
+    /// The device reported an underrun. Lock-free; any thread.
+    pub(crate) fn note_xrun(&self) {
+        self.xruns.fetch_add(1, Relaxed);
     }
 }
 
@@ -165,11 +205,36 @@ mod tests {
         assert!((s.worst - 1.2).abs() < 1e-6);
         assert_eq!((s.late, s.callbacks), (1, 8));
 
-        m.reset();
+        m.take();
         m.record(&mut w, 0.0375, 0.125);
         let s = m.snapshot();
         assert_eq!((s.late, s.callbacks), (0, 1));
         assert!((s.worst - 0.3).abs() < 1e-6);
+    }
+
+    #[test]
+    fn a_reset_returns_every_dropout_it_clears_and_keeps_later_ones() {
+        let m = LoadMeter::new(Some("CoreAudio"));
+        let mut w = LoadWindow::default();
+        m.note_xrun();
+        m.record(&mut w, 0.15, 0.125);
+        let taken = m.take();
+        assert_eq!((taken.late, taken.xruns), (1, Some(1)));
+        assert_eq!((m.snapshot().late, m.snapshot().xruns), (0, Some(0)));
+        // From a callback that was already running at the reset, before the one that drops the
+        // window: they stay.
+        m.note_xrun();
+        m.late.fetch_add(1, Relaxed);
+        m.record(&mut w, 0.01, 0.125);
+        assert_eq!((m.snapshot().late, m.snapshot().xruns), (1, Some(1)));
+    }
+
+    /// On WASAPI cpal reports only recording dropouts, so a 0 would clear a device it knows
+    /// nothing about.
+    #[test]
+    fn a_system_that_reports_no_playback_dropouts_shows_no_count() {
+        assert_eq!(LoadMeter::new(Some("WASAPI")).snapshot().xruns, None);
+        assert_eq!(LoadMeter::new(Some("ASIO")).snapshot().xruns, Some(0));
     }
 
     #[test]
@@ -203,7 +268,7 @@ mod tests {
         }
         let before = m.snapshot();
         assert!(before.measured && before.average > 0.0 && before.late == 1 && before.callbacks == 4);
-        m.reset();
+        m.take();
         let s = m.snapshot();
         assert!(s.measured);
         assert_eq!((s.average, s.peak, s.worst, s.buffer_ms), (0.0, 0.0, 0.0, 0.0));
@@ -213,7 +278,7 @@ mod tests {
     #[test]
     fn reset_then_snapshot_before_any_callback_is_clear() {
         let m = LoadMeter::default();
-        m.reset();
+        m.take();
         assert_eq!(m.snapshot(), AudioLoad::default());
     }
 
@@ -224,7 +289,7 @@ mod tests {
         m.record(&mut w, 0.1, 0.125);
         assert_eq!(m.snapshot().average, 0.0);
         assert!((m.snapshot().worst - 0.8).abs() < 1e-6);
-        m.reset();
+        m.take();
         assert_eq!(m.snapshot().worst, 0.0);
         for _ in 0..4 {
             m.record(&mut w, 0.0125, 0.125);

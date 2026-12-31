@@ -11,6 +11,7 @@ fn the_audio_load_is_unmeasured_without_an_audio_engine() {
         for key in ["average", "peak", "worst", "late", "callbacks", "buffer_ms"] {
             assert!(r[key].is_number(), "{key}: {r}");
         }
+        assert!(r["xruns"].is_null(), "no device, so nothing reports dropouts: {r}");
     }
     assert!(soundcraft_ui_egui::menus::UI_COMMANDS.iter().any(|c| c.0 == "ui.audio_load"), "listed for agents");
 }
