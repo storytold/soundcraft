@@ -14,8 +14,10 @@ use std::sync::Arc;
 
 /// The commands that can run this way. They only change the document and the
 /// clipboard.
-const COMMANDS: [&str; 7] = [
+const COMMANDS: [&str; 9] = [
     "audiosuite.process",
+    "clip.effects_render",
+    "clip.gain_render",
     "edit.consolidate",
     "edit.copy_audio_as_midi",
     "edit.separate_at_transients",
