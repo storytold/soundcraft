@@ -76,7 +76,7 @@ fn bounce(e: &mut Engine, path: &Path, end: u32) -> Result<Value, soundcraft_eng
 #[test]
 fn step1_build_save_and_reopen_keeps_every_edit() {
     let dir = scratch("step1");
-    let mut e = build(&dir, 6);
+    let mut e = build(&dir, 10);
     let mut built = inspect(&mut e);
     assert_eq!(built["tracks"].as_array().unwrap().len(), 10);
     assert_eq!(built["sample_rate"], RATE);
@@ -107,11 +107,31 @@ fn step1_build_save_and_reopen_keeps_every_edit() {
     drop((e, reopened));
 }
 
+/// The big project (the 100-track one with fewer tracks): each audio track has a file of its own and
+/// its own inserts, and sends to both returns. Without that load it plays fine on any computer.
+#[test]
+fn big_project_gives_each_audio_track_its_own_file_inserts_and_sends() {
+    let dir = scratch("big");
+    let mut e = build(&dir, 12);
+    let session = run(&mut e, "session.inspect", json!({"detail": "full"}));
+    let tracks = session["tracks"].as_array().unwrap();
+    assert_eq!(tracks.len(), 12);
+    let audio: Vec<&Value> = tracks.iter().filter(|t| t["kind"] == "audio").collect();
+    let mut files: Vec<Vec<u8>> = (0..audio.len()).map(|i| std::fs::read(dir.join(format!("source-{i}.wav"))).unwrap()).collect();
+    files.sort();
+    files.dedup();
+    assert_eq!(files.len(), audio.len(), "two tracks play the same audio");
+    for track in audio {
+        assert!(track["inserts"].as_array().unwrap().len() >= 3, "too few inserts: {track}");
+        assert_eq!(track["sends"].as_array().unwrap().len(), 2, "not on both returns: {track}");
+    }
+}
+
 /// Step 2: the float bounce has audio, keeps headroom, has the length set, and repeats bit for bit.
 #[test]
 fn step2_float_bounce_is_audible_within_headroom_and_repeatable() {
     let dir = scratch("step2");
-    let mut e = build(&dir, 6);
+    let mut e = build(&dir, 10);
     let (first, second) = (dir.join("first.wav"), dir.join("second.wav"));
     bounce(&mut e, &first, SECONDS).unwrap();
     bounce(&mut e, &second, SECONDS).unwrap();
@@ -137,7 +157,7 @@ fn with_bytes<R>(path: &Path, bytes: &[u8], f: impl FnOnce() -> R) -> R {
 #[test]
 fn step3_damaged_session_and_audio_file_report_an_error() {
     let dir = scratch("step3");
-    let mut e = build(&dir, 6);
+    let mut e = build(&dir, 10);
     let file = dir.join("typical.scraft");
     save(&mut e, &file);
     let audio = std::fs::read_dir(dir.join("Audio Files")).unwrap().map(|f| f.unwrap().path()).min().unwrap();
@@ -182,7 +202,7 @@ fn read_only<R>(path: &Path, f: impl FnOnce() -> R) -> R {
 #[test]
 fn step4_failed_save_over_a_read_only_file_keeps_the_old_file() {
     let dir = scratch("step4-save");
-    let mut e = build(&dir, 6);
+    let mut e = build(&dir, 10);
     let file = dir.join("typical.scraft");
     save(&mut e, &file);
     run(&mut e, "markers.add", json!({"name": "Late edit", "at": seconds(1)}));
@@ -196,7 +216,7 @@ fn step4_failed_save_over_a_read_only_file_keeps_the_old_file() {
 #[test]
 fn step4_failed_export_over_a_read_only_file_keeps_the_old_file() {
     let dir = scratch("step4-export");
-    let mut e = build(&dir, 6);
+    let mut e = build(&dir, 10);
     let wav = dir.join("mix.wav");
     bounce(&mut e, &wav, 1).unwrap();
     let before = std::fs::read(&wav).unwrap();
