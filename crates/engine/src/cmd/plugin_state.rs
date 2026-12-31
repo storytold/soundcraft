@@ -54,7 +54,11 @@ fn insert_in(s: &soundcraft_model::Session, track: soundcraft_model::TrackId, sl
     }
 }
 
-fn insert_mut(s: &mut soundcraft_model::Session, track: soundcraft_model::TrackId, slot: Option<usize>) -> Option<&mut soundcraft_model::Insert> {
+pub(crate) fn insert_mut(
+    s: &mut soundcraft_model::Session,
+    track: soundcraft_model::TrackId,
+    slot: Option<usize>,
+) -> Option<&mut soundcraft_model::Insert> {
     let tr = s.track_mut(track)?;
     match slot {
         Some(i) => tr.mixer.inserts.get_mut(i).and_then(Option::as_mut),
@@ -96,7 +100,7 @@ fn param_writes(e: &Engine, track: soundcraft_model::TrackId, slot: Option<usize
         return Ok(Vec::new());
     }
     let ins = stored_insert(e, track, slot).ok_or_else(|| bad(CMD, "empty slot"))?;
-    let info = super::clap::plugin_info(&ins.plugin).ok_or_else(|| bad(CMD, format!("unknown plugin `{}`", ins.plugin)))?;
+    let info = super::clap::plugin_info(&ins.plugin).ok_or_else(|| bad(CMD, super::clap::no_plugin(&ins.plugin)))?;
     let mut unknown = Vec::new();
     let mut non_numeric = Vec::new();
     for (k, v) in obj {

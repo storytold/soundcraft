@@ -24,7 +24,7 @@ over stdio. There are two setups.
 The agent works in the SoundCraft window you have open: it sees and changes the session you are
 working on, and the window's tools (`screenshot`, `click`, `key`, ...) work.
 
-1. Let agents in: in SoundCraft, open *Preferences › AI Agents*, turn on *Let AI agents use this window* (off by
+1. Let agents in: in SoundCraft, open *Settings › AI Agents*, turn on *Let AI agents use this window* (off by
    default) and leave *Allow Agent Control* on. The window starts serving agents at once, on a
    loopback port only (the *Control Port*; 0, the default, picks a free one), with a token readable
    only by your user account (on Linux and macOS a file of mode `0600`; on Windows a file whose
@@ -51,7 +51,7 @@ so the documents don't move under the agent: restart the MCP session in your cli
 window after letting agents in.
 
 In the window an agent's files stay inside the agent folders: the folders saved in `agents.json`
-(`readRoot`, `writeRoot`; shown on *Preferences › AI Agents* where the suite's `AI-MCP` flag is
+(`readRoot`, `writeRoot`; shown on *Settings › AI Agents* where the suite's `AI-MCP` flag is
 on), or `Documents/ArtCraft/Agents/SoundCraft` for one left empty. Every file a command reads or
 writes, what its queued input runs and a screenshot path go through the same checks as the
 automation roots [below](#confining-file-access), and nothing is written in SoundCraft's settings
@@ -249,10 +249,10 @@ left in them, but the window's own unsaved work is for the person at the window.
 | `list_commands` | Discover every command (id, label, menu path, shortcut, params doc, enabled). |
 | `execute` | Run one command with JSON params. |
 | `batch` | Run up to 1000 commands in order (`keep_going` optional). Larger batches return `isError: true` before executing any command. Any failed call makes the tool result `isError: true`; with `keep_going` the remaining calls still run and every result is listed. |
-| `inspect_session` | Verify work: tracks, clips, mixer, plugins, sends, automation, markers, selection; each `sources[]` entry includes `loaded` (decoded audio in the pool). |
-| `new_session`, `open_session`, `save_session` | Session files (`.scraft`, audio in `Audio Files/`). `new_session` starts blank, from the demo, or from a saved template's path (its tracks, routing and settings, no clips, at its own sample rate), and refuses to replace a dirty open session unless `replace` is true. `open_session` returns `missing`: the media files that could not be loaded, or that hold less audio than the session saved for them (empty when nothing is missing), and refuses to replace a dirty open session unless `replace` is true. `save_session` won't save over another existing file unless `replace` is true. |
+| `inspect_session` | Verify work: tracks, clips, mixer, plugins, sends, automation, markers, selection; each `sources[]` entry includes `loaded` (audio in the pool) and `streamed` (plays from disk), with its memory use and missed samples, or why it is held in memory (`in_memory`). `session.audio_health` adds them up under `streaming`. |
+| `new_session`, `open_session`, `save_session` | Session files (`.scraft`, audio in `Audio Files/`). `new_session` starts blank, from the demo, or from a saved template's path (its tracks, routing and settings, no clips, at its own sample rate), and refuses to replace a dirty open session unless `replace` is true. `open_session` returns `missing`: the media files that could not be loaded, or that hold less audio than the session saved for them (empty when nothing is missing), and refuses to replace a dirty open session unless `replace` is true. `save_session` won't save over another existing file, or over the session's own file when that was changed outside this session, unless `replace` is true. |
 | `import_audio` | WAV, AIFF, FLAC, MP3, OGG, AAC/M4A, ALAC, CAF onto a new or existing track. Takes either `path` or `paths` (a list), not both; `at`; `track`; `new_tracks`; `link` (play the files from where they are instead of copying them); and `media_folder` (copy them into that Media Folder instead of the session). By default each file goes onto a new track of its own; `new_tracks: false` uses the selected audio track unless `track` is given. An existing track accepts one file, so several files with `track` or `new_tracks: false` are refused. |
-| `bounce_mix` | Render to WAV/AIFF/FLAC; returns peak dBFS and integrated LUFS. `normalize` peaks at -0.1 dBFS; `target_lufs` (with `true_peak_ceiling_db`, default -1) normalizes the loudness instead, and the true peak never ends over that ceiling (audio too short, quiet or silent to measure is not normalized, only lowered to the ceiling when it is over it), and gives a `warning` when the ceiling kept it short of the target, when the written file still measures off target, or when the audio is silent, too short or too quiet to measure. A plugin that puts out invalid audio is left out from there on: the `warning` says so and `failed_plugins` lists each with its `plugin` and `track`. Audio whose file is missing is left out too: the `warning` says so and `missing_audio` lists each file with its `audio` name and `track`. |
+| `bounce_mix` | Render to WAV/AIFF/FLAC; returns peak dBFS and integrated LUFS. `normalize` peaks at -0.1 dBFS; `target_lufs` (with `true_peak_ceiling_db`, default -1) normalizes the loudness instead, and the true peak never ends over that ceiling (audio too short, quiet or silent to measure is not normalized, only lowered to the ceiling when it is over it), and gives a `warning` when the ceiling kept it short of the target, when the written file still measures off target, or when the audio is silent, too short or too quiet to measure. A plugin that puts out invalid audio is left out from there on: the `warning` says so and `failed_plugins` lists each with its `plugin` and `track`. Audio whose file is missing is left out too: the `warning` says so and `missing_audio` lists each file with its `audio` name and `track`. `missing_plugins` does so for plugins that could not be loaded, with the `reason`. |
 | `parity` | Feature-parity report. |
 | `agent_folders` | The folders this session may open and save files in (`read_folder`, `write_folder`), or that it isn't confined. |
 | `screenshot`, `ui_inspect`, `ui_set`, `menu_invoke`, `click`, `drag`, `key` | The open window only (plain `mcp` while SoundCraft lets agents in); the headless server has none. A screenshot without `path` comes back in the reply. |
@@ -271,8 +271,10 @@ to set or replace a key signature at a position. Both detail levels of `inspect_
 ## Conventions
 
 - Programmatic calls never open dialogs; empty params act on the current selection.
-- Headless, nothing plays or records: `transport.play`, `transport.record` and the other commands that
-  start either fail and say they need the open window. `bounce_mix` renders without it.
+- Headless, `transport.play` plays and `transport.record` records MIDI for the `seconds` given, and
+  the call returns when they are over ([midi-input.md](midi-input.md#5-without-the-window)). Without
+  `seconds` they fail and say they need the open window, as the other commands that start playback or
+  recording do. `bounce_mix` renders without it.
 - Positions: samples, `{"seconds": x}`, or `"bars_beats:5|1|000"`-style strings.
 - Tracks by name or id; clips by id. `tracks` and `clips` take a list, also for a single one; `track` and `clip` take one. A value of another type is refused: it never means the selection. `null` for `tracks`, `clips` or `clip` is the same as leaving it out. The command then acts on the selection, unless it has a default of its own: `mix.insert` takes the first selected track, `track.group_modify` keeps the group's members and `file.export_midi` writes all MIDI and instrument tracks, for example. For `mix.insert` and `mix.insert_bypass`, `tracks` can also be `"selected"` or `"all"`.
 - Use `mix.plugin_params` through `execute` to discover parameter ids and metadata for an insert or instrument, including hosted plugins without an editor.

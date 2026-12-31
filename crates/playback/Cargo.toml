@@ -13,6 +13,9 @@ craft-audio.workspace = true
 soundcraft-model.workspace = true
 soundcraft-mix.workspace = true
 soundcraft-dsp.workspace = true
+# `headless` runs the engine's commands on the devices.
+soundcraft-engine.workspace = true
+serde_json.workspace = true
 log.workspace = true
 serde.workspace = true
 web-time.workspace = true
@@ -24,6 +27,9 @@ cpal.workspace = true
 # Already in the tree through cpal; its property calls are safe.
 [target.'cfg(target_os = "macos")'.dependencies]
 coreaudio-rs = { version = "0.14.2", default-features = false, features = ["core_audio", "audio_toolbox"] }
+# The run loop CoreMIDI tells of devices that come and go through (midi.rs). In the tree through
+# cpal and winit; its calls are safe.
+objc2-core-foundation = { version = "0.3", default-features = false, features = ["std", "CFDate", "CFRunLoop", "CFString"] }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 cpal = { workspace = true, features = ["wasm-bindgen"] }
@@ -42,11 +48,13 @@ cpal = { workspace = true, features = ["realtime"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 soundcraft-winmm-midi.workspace = true
+# The names of the installed ASIO drivers, read without loading them (`asio` feature).
+asio-sys = { workspace = true, optional = true }
 
 [features]
 # ASIO on Windows (cpal's ASIO host). Off by default: building it downloads Steinberg's ASIO SDK
 # (its own licence) and needs LLVM (libclang) for the bindings. `cargo build -p soundcraft --features asio`.
-asio = ["cpal/asio"]
+asio = ["cpal/asio", "dep:asio-sys"]
 
 [dev-dependencies]
 # Tracks set up as a user does, for the test of takes from many inputs.

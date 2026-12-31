@@ -479,6 +479,30 @@ fn the_output_search_finds_a_track_to_route_into() {
     assert_eq!(s.track_by_name("Vox").unwrap().mixer.output, Route::Bus(bus));
 }
 
+/// #4024: a Master fader's output can't go to a track, so its Output menu has no Track submenu and its search finds none.
+#[test]
+fn a_master_faders_output_menu_offers_no_tracks() {
+    let mut engine = vox();
+    engine.execute("track.new", &json!({"name": "Verb", "kind": "aux"})).unwrap();
+    engine.execute("track.new", &json!({"name": "Mix", "kind": "master"})).unwrap();
+    let verb = engine.session().track_by_name("Verb").unwrap().id.0;
+    engine.execute("track.input", &json!({"tracks": [verb], "input": "none"})).unwrap();
+    let mut h = harness(engine);
+    // The app has a Track menu of its own.
+    let closed = h.query_all_by_label("Track").count();
+    for (strip, more) in [("Vox", 1), ("Mix", 0)] {
+        open(&mut h, &format!("Output for {strip}"));
+        assert!(h.query_by_label("no output").is_some(), "the menu of {strip} is open");
+        assert_eq!(h.query_all_by_label("Track").count(), closed + more, "{strip}");
+        type_text(&mut h, "v");
+        assert_eq!(h.query_all_by_label("Track: Verb").count(), more, "{strip}");
+        for _ in 0..2 {
+            press(&mut h, Key::Escape);
+        }
+        assert!(h.query_by_label("no output").is_none(), "the menu of {strip} is closed");
+    }
+}
+
 /// A bus may be named like a numbered input. The hardware row and the bus row of the Input menu each pick their own path,
 /// by click and from the search field.
 #[test]

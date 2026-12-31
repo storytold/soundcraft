@@ -64,6 +64,129 @@ fn a_session_that_ends_unsaved_is_recovered_with_its_audio() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+fn recovered_vocal(root: &Path) -> (Engine, PathBuf) {
+    let mut before = session(root);
+    run(&mut before, "track.new", json!({"name": "Vocal"}));
+    drop(before);
+    let mut e = session(root);
+    let left = found(&mut e);
+    let opened = run(&mut e, "session.recovery.open", json!({"dir": left[0]["dir"]}));
+    assert_eq!(opened["removed"], true);
+    let active = std::fs::read_dir(root).unwrap().next().unwrap().unwrap().path();
+    (e, active)
+}
+
+fn check_saved_vocal(song: &Path) {
+    let mut back = Engine::default();
+    back.execute("session.open", &json!({"path": song})).unwrap();
+    assert!(back.session().track_by_name("Vocal").is_some());
+}
+
+#[test]
+fn recovered_work_can_be_saved_when_the_active_folder_is_gone_or_its_marker_cannot_be_written() {
+    for gone in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("Autosave");
+        let (mut e, active) = recovered_vocal(&root);
+        let song = dir.path().join("New/Song.scraft");
+        let dest = dir.path().canonicalize().unwrap().join("New");
+        let key = blake3::hash(dest.as_os_str().as_encoded_bytes());
+        let marker = active.join(format!("confirm-directory-{key}"));
+        if gone {
+            std::fs::remove_dir_all(&active).unwrap();
+        } else {
+            // Block creation of the marker even on Windows, without changing ACLs.
+            std::fs::write(&marker, b"unrelated").unwrap();
+        }
+        let params = json!({"path": song});
+        confine(Some(&AutomationRoots::local()), || {
+            assert!(e.execute("session.save_as", &params).is_err());
+        });
+        assert!(e.is_dirty() && !dest.exists());
+        let saved = run(&mut e, "session.save_as", params);
+        assert!(saved["warning"].as_str().unwrap().contains("recovery folder"));
+        assert!(!e.is_dirty() && e.needs_recovery_copy());
+        check_saved_vocal(&song);
+        if !gone {
+            assert_eq!(std::fs::read(&marker).unwrap(), b"unrelated");
+            std::fs::remove_file(marker).unwrap();
+        }
+        run(&mut e, "session.save", json!({}));
+        if !gone {
+            assert!(!e.needs_recovery_copy());
+        }
+        drop(e);
+        assert!(leftovers(&root).is_empty());
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn recovered_work_can_be_saved_to_another_folder_when_the_autosave_is_read_only() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("Autosave");
+    let (mut e, active) = recovered_vocal(&root);
+    let original = active.metadata().unwrap().permissions();
+    std::fs::set_permissions(&active, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let song = dir.path().join("New/Song.scraft");
+    let saved = e.execute("session.save_as", &json!({"path": song}));
+    std::fs::set_permissions(&active, original).unwrap();
+    saved.unwrap();
+    assert!(!e.is_dirty());
+    check_saved_vocal(&song);
+    run(&mut e, "session.save", json!({}));
+    drop(e);
+    assert!(leftovers(&root).is_empty());
+}
+
+#[test]
+fn scoped_save_keeps_the_replacement_until_an_unscoped_save_confirms_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("Autosave");
+    let (mut e, _) = recovered_vocal(&root);
+    let song = dir.path().join("New/Song.scraft");
+    confine(Some(&AutomationRoots::local()), || {
+        run(&mut e, "session.save_as", json!({"path":song}));
+    });
+    assert!(!e.is_dirty() && e.needs_recovery_copy());
+    drop(e);
+    let mut e = session(&root);
+    let left = found(&mut e);
+    assert_eq!(left.len(), 1);
+    let opened = run(&mut e, "session.recovery.open", json!({"dir":left[0]["dir"]}));
+    assert_eq!(opened["removed"], false);
+    assert!(e.session().track_by_name("Vocal").is_some());
+    run(&mut e, "session.save_as", json!({"path":song,"replace":true}));
+    drop(e);
+    assert!(leftovers(&root).is_empty());
+}
+
+#[test]
+fn opening_a_second_recovery_keeps_the_first_after_a_scoped_save() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("Autosave");
+    let (mut e, _) = recovered_vocal(&root);
+    confine(Some(&AutomationRoots::local()), || {
+        run(&mut e, "session.save_as", json!({"path": dir.path().join("Song.scraft")}));
+    });
+    assert!(!e.is_dirty() && e.needs_recovery_copy());
+
+    let mut other = session(&root);
+    run(&mut other, "track.new", json!({"name": "Drums"}));
+    drop(other);
+    let drums = found(&mut e);
+    assert_eq!(drums.len(), 1);
+    run(&mut e, "session.recovery.open", json!({"dir": drums[0]["dir"]}));
+    assert!(e.session().track_by_name("Drums").is_some());
+
+    let mut next = session(&root);
+    let vocal = found(&mut next);
+    assert_eq!(vocal.len(), 1);
+    run(&mut next, "session.recovery.open", json!({"dir": vocal[0]["dir"]}));
+    assert!(next.session().track_by_name("Vocal").is_some());
+}
+
 #[test]
 fn a_replaced_session_leaves_nothing_and_the_new_one_is_autosaved() {
     let dir = folder("replaced");
@@ -332,7 +455,7 @@ fn work_being_recovered_is_not_opened_or_deleted_by_another() {
     drop(e);
     let left = leftovers(&dir).remove(0);
     let claim = autosave::claim(&left).unwrap();
-    assert!(autosave::claim(&left).is_err() && !autosave::discard(&left) && left.dir.join("session.scraft").is_file());
+    assert!(autosave::claim(&left).is_err() && autosave::discard(&left).is_err() && left.dir.join("session.scraft").is_file());
     assert!(claim.discard() && !left.dir.exists());
     assert!(autosave::claim(&left).is_err());
     let _ = std::fs::remove_dir_all(&dir);
@@ -412,8 +535,18 @@ fn a_link_in_a_recovery_folder_is_not_followed() {
     std::fs::write(planted.join("lock"), "").unwrap();
     let secret = dir.join("secret.json");
     std::fs::write(&secret, json!({"name": "SECRET"}).to_string()).unwrap();
-    std::os::unix::fs::symlink(&secret, planted.join("session.scraft")).unwrap();
-    confine(AutomationRoots::new(&[&work], &[&work]).unwrap().as_ref(), || assert!(found(&mut session(&dir)).is_empty()));
+    std::fs::write(planted.join("session.scraft"), json!({"name": "Planted"}).to_string()).unwrap();
+    let listed = || confine(AutomationRoots::new(&[&work], &[&work]).unwrap().as_ref(), || found(&mut session(&dir)).len());
+    assert_eq!(listed(), 1, "plain files are listed");
+    for name in ["links", "take-folders.json", "session.scraft"] {
+        let _ = std::fs::remove_file(planted.join(name));
+        std::os::unix::fs::symlink(&secret, planted.join(name)).unwrap();
+        assert_eq!(listed(), 0, "{name}");
+        std::fs::remove_file(planted.join(name)).unwrap();
+        if name == "links" {
+            assert_eq!(listed(), 1, "without the link it is listed again");
+        }
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
 

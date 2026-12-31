@@ -9,7 +9,7 @@ use soundcraft_model::{BusId, Route, SEND_SLOTS, Session, TrackId, TrackKind};
 use std::collections::HashSet;
 
 /// Why `destination` cannot take `source`'s output or send through a bus, or `None` when it can.
-/// A destination is an active track whose strip plays the bus on its input (an Aux Input or a
+/// A destination is an active track whose strip always plays the bus on its input (an Aux Input or a
 /// Routing Folder), whose input is a bus or no input, and which is not the source itself and
 /// does not already feed it (no loop).
 pub fn route_to_track_refusal(s: &Session, source: TrackId, destination: TrackId) -> Option<&'static str> {
@@ -24,7 +24,7 @@ fn refusal(s: &Session, source: TrackId, destination: TrackId, feeding: &HashSet
         return Some("a track cannot feed its own input");
     }
     if !matches!(d.kind, TrackKind::Aux | TrackKind::Folder) {
-        return Some("only Aux Input and Routing Folder tracks play a bus on their input");
+        return Some("the destination must be an Aux Input or Routing Folder track");
     }
     if d.inactive {
         return Some("the track is inactive");
@@ -42,6 +42,11 @@ fn refusal(s: &Session, source: TrackId, destination: TrackId, feeding: &HashSet
         return Some("it already feeds the source track, so routing to it would make a loop");
     }
     None
+}
+
+/// Whether tracks of `kind` have an output `track.route_to_track` can route. A Master fader's goes to a path or a bus only.
+pub fn output_routes_to_track(kind: TrackKind) -> bool {
+    !matches!(kind, TrackKind::Master | TrackKind::Vca)
 }
 
 /// The tracks `source`'s Track submenu lists, in track order.
@@ -93,8 +98,8 @@ pub(super) fn route_to_track(e: &mut Engine, p: &Value) -> Result<Value> {
             let name = s.track(destination).map_or_else(String::new, |t| t.name.clone());
             return Err(bad(id, format!("cannot route to `{name}`: {why}")));
         }
-        if slot.is_none() && s.track(source).is_some_and(|t| matches!(t.kind, TrackKind::Master | TrackKind::Vca)) {
-            return Err(bad(id, "this track has no output to route"));
+        if slot.is_none() && s.track(source).is_some_and(|t| !output_routes_to_track(t.kind)) {
+            return Err(bad(id, "this track's output cannot go to a track"));
         }
     }
     let mut result = None;

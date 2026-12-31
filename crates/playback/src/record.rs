@@ -4,16 +4,20 @@
 //! block into a preallocated lock-free ring (it never locks or allocates), and a writer thread
 //! streams the ring into one WAV file per take, rewriting the header every second so a crash leaves
 //! a playable file. A take that fills its file goes on in a new one ([`TakeFiles`]).
+//!
+//! A take of a bus needs no device ([`Recorder::of_bus`]): the output callback copies the bus from the
+//! mix into the ring, with every block of the pass it plays ([`crate::Player::record_busses`]).
 
 use std::fs::File;
 use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
-use soundcraft_mix::RecordedOverview;
-use soundcraft_model::TrackId;
+use soundcraft_mix::{MAX_CHANNELS, MixEngine, RecordedOverview};
+use soundcraft_model::{BusId, ChannelFormat, TrackId};
+use soundcraft_time::{Range, Samples};
 
 /// What [`Recorder::finish`] returns: the files of the takes that hold audio, a take's files in
 /// order, and the first problem met.
@@ -52,6 +56,8 @@ const RING_SECONDS: usize = 4;
 const STALL: Duration = Duration::from_secs(2);
 const GONE: u8 = 1;
 const BROKEN: u8 = 2;
+/// The stream was invalidated on a device that is still present (see `devices::stream_reset`).
+const RESET: u8 = 3;
 /// How long an input may deliver nothing but exact zeros on every channel, from the moment its
 /// stream opened, before it counts as delivering no signal (see [`Recorder::signal`]).
 pub const SILENT_AFTER: Duration = Duration::from_secs(1);
@@ -89,6 +95,10 @@ impl InputSignal {
 pub enum Trouble {
     /// The device went away or stopped sending audio, or its callback hit a bug.
     Device(String),
+    /// The device is still present but asked for the stream to be rebuilt (cpal's
+    /// `StreamInvalidated` on any audio system, such as an ASIO driver's reset request). Reopening
+    /// the device restores input.
+    Reset(String),
     /// Writing a take failed (a full disk, say).
     Disk(String),
     /// Writing a take hit a bug.
@@ -155,6 +165,10 @@ struct Shared {
     ring: CaptureRing,
     /// Samples lost while the ring was full.
     dropped: AtomicUsize,
+    /// Samples the input sent since the take was armed.
+    sent: AtomicUsize,
+    /// The device skipped input during the take ([`Recorder::skipped`]).
+    skipped: AtomicBool,
     /// Input callbacks so far, to tell a device that stopped sending.
     beats: AtomicU64,
     /// Set from the input stream when it can't go on: `GONE` or `BROKEN`.
@@ -202,6 +216,8 @@ impl Shared {
             armed: AtomicBool::new(false),
             ring,
             dropped: AtomicUsize::new(0),
+            sent: AtomicUsize::new(0),
+            skipped: AtomicBool::new(false),
             beats,
             fault,
             failed,
@@ -378,6 +394,111 @@ impl Shared {
         let kept = if *owed == 0 { self.ring.push(data.len(), |i| data.get(i).copied().map_or(0.0, finite)) } else { 0 };
         *owed = owed.saturating_add(data.len() - kept);
         self.dropped.fetch_add(data.len() - kept, Ordering::Relaxed);
+        self.sent.fetch_add(data.len(), Ordering::Relaxed);
+    }
+
+    /// The input stream reported `e`; `settled` is how many samples a take holds before a skip
+    /// counts. An input is often opened just before the take, and some drivers report a skip
+    /// while they start up, when nothing worth keeping has come in yet.
+    fn note_error(&self, e: &cpal::Error, settled: usize) {
+        if crate::devices::stream_lost(e) {
+            let code = if crate::devices::stream_reset(e) { RESET } else { GONE };
+            let _ = self.fault.compare_exchange(0, code, Ordering::Relaxed, Ordering::Relaxed);
+            self.input_latency.lose();
+        } else if e.kind() == cpal::ErrorKind::Xrun && self.armed.load(Ordering::Acquire) && self.sent.load(Ordering::Relaxed) >= settled {
+            self.skipped.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
+/// A ring that holds [`RING_SECONDS`] of input for the writer.
+fn ring_for(rate: u32, channels: usize) -> CaptureRing {
+    CaptureRing::new((rate as usize).saturating_mul(channels * RING_SECONDS).min(1 << 25))
+}
+
+/// A take of a bus as the output callback fills it. Only the callback uses the counts.
+pub(crate) struct BusTap {
+    bus: BusId,
+    /// The bus is recorded as a track of this format hears it.
+    format: ChannelFormat,
+    /// Where the take starts on the timeline; `None`: with the first block it is given.
+    start: Option<Samples>,
+    shared: Arc<Shared>,
+    /// Frames the pass has played since the start of the take ([`BusTap::UNSET`] before the first block).
+    played: AtomicI64,
+    /// Frames the take holds, silence that is due included.
+    held: AtomicI64,
+    /// Samples due as silence (see [`Shared::capture`]).
+    owed: AtomicUsize,
+}
+
+impl BusTap {
+    const UNSET: i64 = i64::MIN;
+
+    /// How many frames the bus is behind the mix's position by its delay compensation; 0 when it isn't being recorded.
+    pub(crate) fn behind(&self, mix: &MixEngine) -> Samples {
+        if self.shared.armed.load(Ordering::Relaxed) { Samples::try_from(mix.bus_latency(self.bus)).unwrap_or(0) } else { 0 }
+    }
+
+    /// The output callback's work after a block of a record pass: add what the bus holds, the `n` frames `mix` has just
+    /// rendered at `pos`. The bus is late by its delay compensation, and the take lines up with the tracks it was made
+    /// from: what the bus holds of the time before the take, or after the `end` of the pass, is left out, and what it doesn't
+    /// hold (any more) is silence. `scratch` has room for a block of the widest format.
+    pub(crate) fn capture(
+        &self,
+        mix: &MixEngine,
+        pos: Samples,
+        end: Option<Samples>,
+        looped: Option<Range>,
+        n: usize,
+        scratch: &mut (Vec<Vec<f32>>, Vec<f32>),
+    ) {
+        if !self.shared.armed.load(Ordering::Acquire) {
+            return;
+        }
+        let channels = self.format.channels().clamp(1, MAX_CHANNELS);
+        let mut played = self.played.load(Ordering::Relaxed);
+        if played == Self::UNSET {
+            // Punched in while playing, the take starts before this block, in the round before if the loop went round.
+            played = pos.saturating_sub(self.start.unwrap_or(pos));
+            if let Some(l) = looped.filter(|_| played < 0) {
+                played = played.saturating_add(l.len());
+            }
+        }
+        self.played.store(played.saturating_add(n as i64), Ordering::Relaxed);
+        // Where in the take the block belongs, how much of it the take holds already and how much is before the end. That
+        // changes when the delay does.
+        let from = played.saturating_sub(self.behind(mix));
+        let length = end.map_or(i64::MAX, |end| played.saturating_add(end.saturating_sub(pos)));
+        let held = self.held.load(Ordering::Relaxed);
+        let within = |at: i64| usize::try_from(at.saturating_sub(from)).unwrap_or(0).min(n);
+        let (skip, kept) = (within(held), within(length).saturating_sub(within(held)));
+        let missing = usize::try_from(from.min(length).saturating_sub(held)).unwrap_or(0);
+        self.held.fetch_add((missing + kept) as i64, Ordering::Relaxed);
+        let mut owed = self.owed.load(Ordering::Relaxed).saturating_add(missing.saturating_mul(channels));
+        let (heard, frames) = scratch;
+        if let (Some(heard), Some(frames)) = (heard.get_mut(..channels), frames.get_mut(..kept * channels)) {
+            mix.read_bus(self.bus, self.format, n, heard);
+            for (i, x) in frames.iter_mut().enumerate() {
+                *x = heard.get(i % channels).and_then(|c| c.get(skip + i / channels)).copied().unwrap_or(0.0);
+            }
+            self.shared.capture(frames, &mut owed);
+        }
+        self.owed.store(owed, Ordering::Relaxed);
+    }
+}
+
+/// Why capture could not be opened on the player's audio device.
+#[derive(Debug)]
+pub struct InputOpenError {
+    pub message: String,
+    /// CPAL may have discarded the active ASIO output buffers while opening capture.
+    pub rebuild_output: bool,
+}
+
+impl From<String> for InputOpenError {
+    fn from(message: String) -> Self {
+        Self { message, rebuild_output: false }
     }
 }
 
@@ -386,7 +507,11 @@ pub struct Recorder {
     /// Live input for monitoring (always fed while the input stream runs).
     pub monitor: Arc<InputRing>,
     _stream: Option<cpal::Stream>,
+    /// The bus it records, as a track of this format hears it, instead of a device's input.
+    bus: Option<(BusId, ChannelFormat)>,
     pub device_name: String,
+    /// The audio system (cpal host name) the device was opened on.
+    pub audio_system: Option<String>,
     /// The open device's id, as in [`crate::devices::DeviceInfo::id`].
     pub device_id: String,
     /// True when the chosen input isn't there, or the system default would not open or the host
@@ -395,6 +520,8 @@ pub struct Recorder {
     pub fell_back: bool,
     pub sample_rate: u32,
     pub channels: usize,
+    /// How fast the timeline runs while the next take records (1.0 is normal speed).
+    speed: f32,
     /// The buffer it was opened with (`None`: the device default), the range its driver reports
     /// and the size the stream reports it runs at ([`Recorder::buffer_note`]).
     buffer: Option<u32>,
@@ -411,6 +538,45 @@ pub struct Recorder {
     take_inputs: Vec<(TrackId, Vec<usize>)>,
 }
 
+/// One input callback's samples (`data`, interleaved, in the device's sample type): converted to
+/// f32 in `scratch` (allocated with the stream, so nothing allocates here), fed to the monitor, and
+/// captured while armed: before each part of it (`frame` samples to a frame), `first` hears how many
+/// frames into the callback that part starts.
+fn receive_input<T>(data: &[T], frame: usize, scratch: &mut [f32], mon: &InputRing, sh: &Shared, owed: &mut usize, first: impl Fn(usize))
+where
+    T: cpal::SizedSample,
+    f32: cpal::FromSample<T>,
+{
+    use cpal::Sample;
+    let (chunk, frame) = (scratch.len().max(1), frame.max(1));
+    // The whole delivery, before it is cut to the scratch buffer: the monitor plans its reserve by
+    // what the device delivers at once.
+    mon.delivery(data.len() / frame);
+    for (index, part) in data.chunks(chunk).enumerate() {
+        let Some(s) = scratch.get_mut(..part.len()) else { return };
+        for (o, x) in s.iter_mut().zip(part) {
+            *o = f32::from_sample(*x);
+        }
+        sh.listen(s, frame);
+        mon.push(s);
+        if sh.armed.load(Ordering::Acquire) {
+            first(index * chunk / frame);
+            sh.take_in(s, frame, owed);
+        } else {
+            *owed = 0;
+        }
+    }
+}
+
+/// The buffer size `device` runs its input at now, read from a stream that is built at cpal's
+/// default buffer and dropped without starting. `None` when it cannot be read.
+fn input_buffer_now(device: &cpal::Device, config: cpal::StreamConfig, format: cpal::SampleFormat) -> Option<u32> {
+    use cpal::traits::{DeviceTrait, StreamTrait};
+    let config = cpal::StreamConfig { buffer_size: cpal::BufferSize::Default, ..config };
+    let stream = device.build_input_stream_raw(config, format, |_: &cpal::Data, _: &cpal::InputCallbackInfo| {}, |_| {}, None).ok()?;
+    stream.buffer_size().ok()
+}
+
 /// The input stream: device samples are converted to f32 in a scratch buffer allocated here (so
 /// the callback never allocates), then feed the monitor ring and, while armed, the capture.
 fn build_input<T>(
@@ -423,13 +589,11 @@ where
     T: cpal::SizedSample,
     f32: cpal::FromSample<T>,
 {
-    use cpal::Sample;
     use cpal::traits::DeviceTrait;
     let (sh, errors) = (Arc::clone(shared), Arc::clone(shared));
     let mon = Arc::clone(monitor);
     let channels = usize::from(config.channels).max(1);
     let mut scratch = vec![0.0f32; PUSH_FRAMES * channels];
-    let chunk = scratch.len();
     let frame = usize::from(config.channels).max(1);
     let rate = f64::from(config.sample_rate).max(1.0);
     let mut owed = 0;
@@ -439,6 +603,7 @@ where
     let moved = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let moved_by = Arc::clone(&moved);
     let hz = config.sample_rate;
+    let settled = hz as usize / 10 * frame;
     #[cfg(not(target_arch = "wasm32"))]
     let (mut priority, give_back) = crate::priority::AskOnce::new();
     device.build_input_stream(
@@ -452,32 +617,17 @@ where
             let called = std::time::Instant::now();
             let clock = crate::latency::clock_still_usable(shared_clock, device_latency, moved.load(Ordering::Relaxed));
             let captured = crate::latency::capture_clock(info, device_latency, clock);
-            sh.guarded(|| {
-                // The whole delivery, before it is cut to the scratch buffer: the monitor plans
-                // its reserve by what the device delivers at once.
-                mon.delivery(data.len() / channels);
-                for (index, part) in data.chunks(chunk).enumerate() {
-                    let Some(s) = scratch.get_mut(..part.len()) else { return };
-                    for (o, x) in s.iter_mut().zip(part) {
-                        *o = f32::from_sample(*x);
-                    }
-                    sh.listen(s, frame);
-                    mon.push(s);
-                    if sh.armed.load(Ordering::Acquire) {
-                        // The take's first sample: this part's first frame, captured the reported
-                        // input latency before the callback, and so on the stream clock.
-                        let latency = sh.capture_latency();
-                        let into = (index * chunk / frame) as f64 / rate;
-                        let back = latency.unwrap_or_default().as_secs_f64();
-                        if let Some(at) = crate::latency::shift(called, into - back) {
-                            sh.latch_first_capture(at, captured.map(|c| c + into), latency);
-                        }
-                        sh.take_in(s, frame, &mut owed);
-                    } else {
-                        owed = 0;
-                    }
+            // The take's first sample: a part's first frame, captured the reported input latency
+            // before the callback, and so on the stream clock.
+            let first = |frames: usize| {
+                let latency = sh.capture_latency();
+                let into = frames as f64 / rate;
+                let back = latency.unwrap_or_default().as_secs_f64();
+                if let Some(at) = crate::latency::shift(called, into - back) {
+                    sh.latch_first_capture(at, captured.map(|c| c + into), latency);
                 }
-            });
+            };
+            sh.guarded(|| receive_input(data, frame, &mut scratch, &mon, &sh, &mut owed, first));
         },
         move |e: cpal::Error| {
             // Possibly the audio thread (see `crate::mark_audio_thread`).
@@ -486,11 +636,9 @@ where
             give_back.on_error(&e);
             // cpal 0.18 reports every operation through one error type; a device that went away
             // or a stream that must be rebuilt (`StreamInvalidated`) stops capture.
-            // `DeviceChanged` (a rerouted default device) and an xrun are not faults.
-            if crate::devices::stream_lost(&e) {
-                let _ = errors.fault.compare_exchange(0, GONE, Ordering::Relaxed, Ordering::Relaxed);
-                errors.input_latency.lose();
-            }
+            // `DeviceChanged` (a rerouted default device) and an xrun are not faults; an xrun
+            // during a take is remembered for when it ends.
+            errors.note_error(&e, settled);
             if crate::latency::rerouted(&e) {
                 moved_by.store(true, Ordering::Relaxed);
                 errors.reroutes.fetch_add(1, Ordering::Release);
@@ -516,6 +664,56 @@ fn pick_input_config(configs: &[cpal::SupportedStreamConfigRange], rate: u32) ->
         })
         .min_by_key(|(rank, channels, _)| (*rank, *channels))
         .map(|(_, _, config)| config)
+}
+
+#[cfg(any(test, not(target_os = "freebsd")))]
+fn input_config_at_rate(
+    configs: &[cpal::SupportedStreamConfigRange],
+    preferred_rate: Option<u32>,
+    required_rate: Option<u32>,
+) -> Result<Option<cpal::SupportedStreamConfig>, String> {
+    if let Some(rate) = required_rate {
+        if configs.is_empty() {
+            return Err("the active ASIO device reports no input configurations".into());
+        }
+        // An active ASIO input and output share the same driver clock.
+        return pick_input_config(configs, rate).map(Some).ok_or_else(|| format!("ASIO input does not support the active output rate ({rate} Hz)"));
+    }
+    Ok(preferred_rate.and_then(|rate| pick_input_config(configs, rate)))
+}
+
+/// The width of the input [`Recorder::open_on_device`] opens on `device` at the output's `rate`, for
+/// the input menus: 0 when it cannot open there.
+#[cfg(all(windows, feature = "asio"))]
+pub(crate) fn shared_input_channels(device: &cpal::Device, audio: &crate::AudioConfig, rate: u32) -> usize {
+    use cpal::traits::DeviceTrait;
+    let configs: Vec<cpal::SupportedStreamConfigRange> = device.supported_input_configs().map(Iterator::collect).unwrap_or_default();
+    input_config_at_rate(&configs, audio.sample_rate, Some(rate)).ok().flatten().map_or(0, |config| usize::from(config.channels()))
+}
+
+#[cfg(any(test, not(target_os = "freebsd")))]
+fn start_capture<S, E: std::fmt::Display>(
+    mut config: cpal::StreamConfig,
+    shared_asio: bool,
+    mut build: impl FnMut(cpal::StreamConfig) -> Result<S, E>,
+    play: impl FnOnce(&S) -> Result<(), E>,
+) -> Result<S, InputOpenError> {
+    let stream = match build(config) {
+        Err(e) if !shared_asio && config.buffer_size != cpal::BufferSize::Default => {
+            log::warn!("cannot open the input with buffer {:?}: {e}; using the device default", config.buffer_size);
+            config.buffer_size = cpal::BufferSize::Default;
+            build(config)
+        }
+        result => result,
+    };
+    // CPAL 0.18 may remove the output buffers before a duplex build fails. Retrying here
+    // could succeed with capture only. Let the player restore output before another attempt.
+    stream
+        .and_then(|stream| {
+            play(&stream)?;
+            Ok(stream)
+        })
+        .map_err(|error| InputOpenError { message: error.to_string(), rebuild_output: shared_asio })
 }
 
 /// Feeds a [`Recorder::without_device`] while something else holds it, as an input device would.
@@ -552,20 +750,21 @@ pub(crate) fn input_config(device: &cpal::Device, audio: &crate::AudioConfig) ->
         .ok_or_else(|| format!("unsupported input sample format {:?}", default.sample_format()))
 }
 
-/// An input stream (not yet started) on `device` with its capture ring and monitor, at the chosen
-/// buffer size first and, if the device refuses it, its default.
+/// A started input stream on `device` with its capture ring and monitor, at the chosen buffer size
+/// first and, if the device refuses it or will not start with it, its default by size when that is
+/// known, then cpal's default (`devices::buffer_attempts`).
 fn open_input(
     device: &cpal::Device,
     audio: &crate::AudioConfig,
     cfg: &cpal::SupportedStreamConfig,
 ) -> Result<(cpal::Stream, Arc<Shared>, Arc<InputRing>, cpal::StreamConfig), String> {
+    use cpal::traits::StreamTrait;
     let format = cfg.sample_format();
     let mut config = cfg.config();
     let want = crate::devices::runnable_buffer(device, audio.buffer_size, config.sample_rate);
     config.buffer_size = crate::devices::buffer_size(want, cfg.buffer_size());
     let channels = usize::from(config.channels).max(1);
-    let ring = CaptureRing::new((config.sample_rate as usize).saturating_mul(channels * RING_SECONDS).min(1 << 25));
-    let shared = Arc::new(Shared::new(ring, channels, config.sample_rate));
+    let shared = Arc::new(Shared::new(ring_for(config.sample_rate, channels), channels, config.sample_rate));
     // The monitor ring is sized for the stream's callbacks before the stream starts; when the
     // host picks the buffer size, for the largest one Setup offers.
     let monitor_for = |buffer: cpal::BufferSize| {
@@ -581,16 +780,35 @@ fn open_input(
         cpal::SampleFormat::I16 => build_input::<i16>(device, config, &shared, monitor),
         _ => build_input::<f32>(device, config, &shared, monitor),
     };
-    let stream = match build(config, &monitor) {
-        Ok(s) => s,
-        Err(e) if config.buffer_size != cpal::BufferSize::Default => {
-            log::warn!("cannot open the input with buffer {:?}: {e}; using the device default", config.buffer_size);
-            config.buffer_size = cpal::BufferSize::Default;
-            monitor = monitor_for(config.buffer_size);
-            build(config, &monitor).map_err(|e| e.to_string())?
+    // Buffer sizes in order: the chosen fixed size, the device's remembered default, then cpal's
+    // default (`devices::buffer_attempts`).
+    let asked = config.buffer_size;
+    let default = crate::devices::default_buffer(device, asked, {
+        let device = device.clone();
+        move || input_buffer_now(&device, config, format)
+    });
+    let mut stream = Err("no buffer size to try".to_string());
+    for buffer_size in crate::devices::buffer_attempts(asked, default) {
+        config.buffer_size = buffer_size;
+        monitor = monitor_for(buffer_size);
+        // An attempt ends the loop once its stream has started, as for the output: a size that
+        // builds but will not start leaves the next size to try.
+        match build(config, &monitor).map_err(|e| e.to_string()).and_then(|s| s.play().map(|()| s).map_err(|e| e.to_string())) {
+            Ok(s) => {
+                stream = Ok(s);
+                break;
+            }
+            Err(e) => {
+                log::warn!("cannot open the input with buffer {buffer_size:?}: {e}");
+                stream = Err(e);
+            }
         }
-        Err(e) => return Err(e.to_string()),
-    };
+    }
+    let stream = stream?;
+    // The default stays reported as the default when it was asked for by size.
+    if config.buffer_size != asked {
+        config.buffer_size = cpal::BufferSize::Default;
+    }
     Ok((stream, shared, monitor, config))
 }
 
@@ -618,7 +836,6 @@ impl Recorder {
     /// as it is when the chosen device isn't there and the default opens instead; a chosen device
     /// that is there has no fallback. The error is the first device's.
     pub fn open_with(audio: &crate::AudioConfig) -> Result<Recorder, String> {
-        use cpal::traits::StreamTrait;
         let (candidates, is_default, expected) = crate::devices::candidates(audio, false);
         let (i, device, ((stream, shared, monitor, config), buffer_range)) = crate::stream::first_open(
             candidates,
@@ -628,7 +845,7 @@ impl Recorder {
                 })
             },
             |device, cfg| {
-                let opened = open_input(device, audio, cfg).and_then(|opened| opened.0.play().map(|()| opened).map_err(|e| e.to_string()));
+                let opened = open_input(device, audio, cfg);
                 opened.map(|opened| (opened, crate::devices::buffer_range(cfg.buffer_size()))).inspect_err(|e| {
                     log::warn!("cannot start audio input {}: {e}", crate::devices::device_name(device).unwrap_or_default());
                 })
@@ -646,6 +863,8 @@ impl Recorder {
             cpal::BufferSize::Fixed(n) => Some(n),
             cpal::BufferSize::Default => None,
         };
+        crate::devices::keep_opened(&device, false, is_default && i < expected);
+        let audio_system = crate::devices::system_of(&device);
         let (device_id, seen) = (crate::devices::device_id(&device), (0, Instant::now()));
         Ok(Recorder {
             monitor,
@@ -654,7 +873,9 @@ impl Recorder {
             buffer_range,
             buffer_running: crate::stream::running_buffer(&stream),
             _stream: Some(stream),
+            bus: None,
             device_name: name,
+            audio_system,
             device_id,
             fell_back,
             sample_rate: config.sample_rate,
@@ -663,6 +884,102 @@ impl Recorder {
             seen,
             silent_in_take: Vec::new(),
             take_inputs: Vec::new(),
+            speed: 1.0,
+        })
+    }
+
+    /// A recorder for a take of `bus` as a track of `format` hears it, at the session's rate. It has no device: once
+    /// armed, [`crate::Player::record_busses`] makes the output callback feed it.
+    pub fn of_bus(bus: BusId, format: ChannelFormat, sample_rate: u32) -> Recorder {
+        let channels = format.channels().clamp(1, MAX_CHANNELS);
+        Recorder {
+            shared: Arc::new(Shared::new(ring_for(sample_rate, channels), channels, sample_rate)),
+            monitor: InputRing::new(1, 0),
+            _stream: None,
+            bus: Some((bus, format)),
+            device_name: String::new(),
+            audio_system: None,
+            device_id: String::new(),
+            fell_back: false,
+            sample_rate,
+            channels,
+            // The mix makes a bus on the timeline: half speed only slows what is heard down.
+            speed: 1.0,
+            buffer: None,
+            buffer_range: None,
+            buffer_running: None,
+            writer: None,
+            seen: (0, Instant::now()),
+            silent_in_take: Vec::new(),
+            take_inputs: Vec::new(),
+        }
+    }
+
+    /// What the output callback needs to feed the take of a bus that starts at `start` (see [`BusTap::start`]).
+    pub(crate) fn tap(&self, start: Option<Samples>) -> Option<BusTap> {
+        let (bus, format) = self.bus?;
+        let (shared, played) = (Arc::clone(&self.shared), AtomicI64::new(BusTap::UNSET));
+        Some(BusTap { bus, format, start, shared, played, held: AtomicI64::new(0), owed: AtomicUsize::new(0) })
+    }
+
+    /// Open the input on `device`, the ASIO output's device, whose shared driver clock runs at
+    /// `output`'s rate and buffer size: the input has no choice of either, and no fallback to the
+    /// device's default buffer, since a build that fails may have taken the output down with it
+    /// (see [`InputOpenError::rebuild_output`]).
+    #[cfg(not(target_os = "freebsd"))]
+    pub fn open_on_device(device: &cpal::Device, audio: &crate::AudioConfig, output: (u32, cpal::BufferSize)) -> Result<Recorder, InputOpenError> {
+        use cpal::traits::{DeviceTrait, StreamTrait};
+        let (rate, buffer) = output;
+        let name = crate::devices::device_name(device).unwrap_or_else(|| "Input".into());
+        let configs: Vec<cpal::SupportedStreamConfigRange> = device.supported_input_configs().map_err(|e| e.to_string())?.collect();
+        let cfg = input_config_at_rate(&configs, audio.sample_rate, Some(rate))?
+            .ok_or_else(|| format!("ASIO input does not support the active output rate ({rate} Hz)"))?;
+        let format = cfg.sample_format();
+        if crate::devices::format_rank(format).is_none() {
+            return Err(format!("unsupported input sample format {format:?}").into());
+        }
+        let mut config = cfg.config();
+        config.buffer_size = buffer;
+        let channels = usize::from(config.channels).max(1);
+        let ring = ring_for(config.sample_rate, channels);
+        let shared = Arc::new(Shared::new(ring, channels, config.sample_rate));
+        let callback = match buffer {
+            cpal::BufferSize::Fixed(n) => n as usize,
+            cpal::BufferSize::Default => InputRing::LARGEST_CALLBACK,
+        };
+        let monitor = InputRing::sized(usize::from(config.channels), config.sample_rate, callback);
+        let build = |config: cpal::StreamConfig| match format {
+            cpal::SampleFormat::I32 => build_input::<i32>(device, config, &shared, &monitor),
+            cpal::SampleFormat::I24 => build_input::<cpal::I24>(device, config, &shared, &monitor),
+            cpal::SampleFormat::I16 => build_input::<i16>(device, config, &shared, &monitor),
+            _ => build_input::<f32>(device, config, &shared, &monitor),
+        };
+        let stream = start_capture(config, true, build, StreamTrait::play)?;
+        crate::devices::keep_opened(device, false, false);
+        let audio_system = crate::devices::system_of(device);
+        let (device_id, seen) = (crate::devices::device_id(device), (0, Instant::now()));
+        Ok(Recorder {
+            monitor,
+            shared,
+            buffer: match buffer {
+                cpal::BufferSize::Fixed(n) => Some(n),
+                cpal::BufferSize::Default => None,
+            },
+            buffer_range: crate::devices::buffer_range(cfg.buffer_size()),
+            buffer_running: crate::stream::running_buffer(&stream),
+            _stream: Some(stream),
+            bus: None,
+            device_name: name,
+            audio_system,
+            device_id,
+            fell_back: false,
+            sample_rate: config.sample_rate,
+            channels,
+            writer: None,
+            seen,
+            silent_in_take: Vec::new(),
+            take_inputs: Vec::new(),
+            speed: 1.0,
         })
     }
 
@@ -702,16 +1019,32 @@ impl Recorder {
         self.shared.input_latency.recent()
     }
 
+    /// How fast the timeline runs while the takes armed next record: 0.5 at half speed.
+    pub fn set_speed(&mut self, speed: f32) {
+        self.speed = if speed.is_finite() && speed > 0.0 { speed } else { 1.0 };
+    }
+
+    /// How fast the timeline runs for the takes ([`Recorder::set_speed`]).
+    pub fn speed(&self) -> f32 {
+        self.speed
+    }
+
+    /// The sample rate the take files are written at: the input's at normal speed. With the
+    /// timeline at half speed it is twice that, so a take lasts as long on the timeline as what
+    /// was played to it. Played back at normal speed it is twice as fast and an octave up, as with
+    /// tape.
+    pub fn take_rate(&self) -> u32 {
+        (f64::from(self.sample_rate) / f64::from(self.speed)).round() as u32
+    }
+
     /// Create each take's file and start recording into them: a track's take records the given
     /// input channels into a new file, and into further files as `files` says.
     pub fn arm(&mut self, takes: Vec<(TrackId, Vec<usize>, PathBuf)>, files: TakeFiles) -> Result<(), String> {
         if self.writer.is_some() {
             return Err("already recording".into());
         }
-        let takes = takes
-            .into_iter()
-            .map(|(id, inputs, path)| TakeWriter::create(id, inputs, path, self.sample_rate, files))
-            .collect::<Result<Vec<_>, _>>()?;
+        let rate = self.take_rate();
+        let takes = takes.into_iter().map(|(id, inputs, path)| TakeWriter::create(id, inputs, path, rate, files)).collect::<Result<Vec<_>, _>>()?;
         let live = takes.iter().map(|t| (t.id, Arc::clone(&t.made), Arc::clone(&t.live))).collect();
         self.take_inputs = takes.iter().map(|t| (t.id, t.inputs.clone())).collect();
         let recorded: Vec<usize> = takes.iter().flat_map(|t| t.inputs.iter().copied()).collect();
@@ -720,6 +1053,8 @@ impl Recorder {
         let ring = &self.shared.ring;
         ring.tail.store(ring.head.load(Ordering::Acquire), Ordering::Release);
         *self.shared.failed.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        self.shared.sent.store(0, Ordering::Relaxed);
+        self.shared.skipped.store(false, Ordering::Relaxed);
         self.shared.clear_first_capture();
         self.shared.taken.store(0, Ordering::Release);
         self.shared.armed.store(true, Ordering::Release);
@@ -747,9 +1082,14 @@ impl Recorder {
         if let Some(trouble) = self.shared.failed.lock().unwrap_or_else(PoisonError::into_inner).take() {
             return Some(trouble);
         }
+        if self.bus.is_some() {
+            // Fed by the output, whose trouble the player reports ([`crate::Player::trouble`]).
+            return None;
+        }
         let name = &self.device_name;
         match self.shared.fault.load(Ordering::Relaxed) {
             GONE => return Some(Trouble::Device(format!("“{name}” is unavailable."))),
+            RESET => return Some(Trouble::Reset(format!("“{name}” asked to be reopened"))),
             BROKEN => return Some(Trouble::Device("the audio input hit an internal error (see the log)".into())),
             _ => {}
         }
@@ -818,7 +1158,9 @@ impl Recorder {
             shared: Arc::new(Shared::new(CaptureRing::new(1 << 16), channels, sample_rate)),
             monitor: InputRing::new(channels, sample_rate),
             _stream: None,
+            bus: None,
             device_name: device_name.into(),
+            audio_system: None,
             device_id: String::new(),
             fell_back: false,
             buffer: None,
@@ -827,6 +1169,7 @@ impl Recorder {
             sample_rate,
             channels,
             writer: None,
+            speed: 1.0,
             seen: (0, Instant::now()),
             silent_in_take: Vec::new(),
             take_inputs: Vec::new(),
@@ -901,7 +1244,9 @@ impl Recorder {
             shared: Arc::new(Shared::new(ring, channels, sample_rate)),
             monitor: InputRing::new(channels, sample_rate),
             _stream: None,
+            bus: None,
             device_name: "No input device".into(),
+            audio_system: None,
             device_id: String::new(),
             fell_back: false,
             buffer: None,
@@ -912,6 +1257,7 @@ impl Recorder {
             writer: None,
             silent_in_take: Vec::new(),
             take_inputs: Vec::new(),
+            speed: 1.0,
             seen: (0, Instant::now()),
         }
     }
@@ -933,6 +1279,12 @@ impl Recorder {
     pub fn lost_ms(&self) -> u64 {
         let frames = self.shared.dropped.load(Ordering::Relaxed) / self.channels.max(1);
         (frames as u64).saturating_mul(1000) / u64::from(self.sample_rate.max(1))
+    }
+
+    /// True when the device reported that it skipped input during the current or last take. The
+    /// skipped part is missing from the take, so what follows it comes too early.
+    pub fn skipped(&self) -> bool {
+        self.shared.skipped.load(Ordering::Relaxed)
     }
 
     /// Stops taking in input from now on, without ending the take: the writer finishes what was
@@ -1456,6 +1808,44 @@ mod tests {
     }
 
     #[test]
+    fn only_a_skip_inside_a_take_marks_it() {
+        let shared = Shared::new(CaptureRing::new(64), 1, 0);
+        let mut owed = 0;
+        let xrun = || cpal::Error::with_message(cpal::ErrorKind::Xrun, "test");
+        let marked = |s: &Shared| s.skipped.load(Ordering::Relaxed);
+        shared.note_error(&xrun(), 4);
+        assert!(!marked(&shared), "not recording yet");
+        shared.armed.store(true, Ordering::Release);
+        shared.capture(&[0.5; 2], &mut owed);
+        shared.note_error(&xrun(), 4);
+        assert!(!marked(&shared), "the input is still starting up");
+        shared.capture(&[0.5; 2], &mut owed);
+        shared.note_error(&cpal::Error::with_message(cpal::ErrorKind::DeviceChanged, "test"), 4);
+        assert!(!marked(&shared), "a rerouted device is not a skip");
+        shared.armed.store(false, Ordering::Release);
+        shared.note_error(&xrun(), 4);
+        assert!(!marked(&shared), "the take has ended");
+        shared.armed.store(true, Ordering::Release);
+        shared.note_error(&xrun(), 4);
+        assert!(marked(&shared));
+        assert_eq!(shared.fault.load(Ordering::Relaxed), 0, "the take goes on");
+    }
+
+    #[test]
+    fn a_new_take_forgets_the_skip_of_the_one_before() {
+        let shared = Arc::new(Shared::new(CaptureRing::new(64), 1, 0));
+        let mut r = recorder(&shared);
+        r.arm(Vec::new(), ONE_FILE).unwrap();
+        shared.capture(&[0.5; 4], &mut 0);
+        shared.note_error(&cpal::Error::with_message(cpal::ErrorKind::Xrun, "test"), 4);
+        r.finish();
+        assert!(r.skipped(), "still known once the take is finished");
+        r.arm(Vec::new(), ONE_FILE).unwrap();
+        assert!(!r.skipped());
+        r.finish();
+    }
+
+    #[test]
     fn nan_and_infinite_input_records_as_silence() {
         let shared = Shared::new(CaptureRing::new(8), 2, 0);
         let (mut owed, mut out) = (0, Vec::new());
@@ -1486,6 +1876,75 @@ mod tests {
         assert!(pick_input_config(&configs, 192_001).is_none(), "an unsupported rate falls back to the device default");
     }
 
+    /// An interface that sends packed 24-bit samples (the TASCAM Model 12 under ASIO): the
+    /// callback hears them at full scale on the monitor and in the take, across more samples than
+    /// its scratch buffer holds.
+    #[test]
+    fn packed_24_bit_input_reaches_the_monitor_and_the_take_at_full_scale() {
+        let i24 = |v: i32| cpal::I24::new(v).unwrap();
+        let data = [i24(-8_388_608), i24(4_194_304), i24(8_388_607), i24(0), i24(-4_194_304)];
+        let expected = [-1.0, 0.5, 8_388_607.0 / 8_388_608.0, 0.0, -0.5];
+        let shared = Shared::new(CaptureRing::new(16), 1, 48_000);
+        shared.armed.store(true, Ordering::Release);
+        let monitor = InputRing::new(1, 48_000);
+        let (mut scratch, mut owed, mut take) = (vec![0.0; 2], 0, Vec::new());
+        receive_input(&data, 1, &mut scratch, &monitor, &shared, &mut owed, |_| ());
+        shared.ring.pop_all(&mut take);
+        assert_eq!(take, expected);
+        // The monitor holds every sample as it came; it plays them once it has its reserve.
+        let heard: Vec<f32> = (0..monitor.head.load(Ordering::Acquire)).map(|at| monitor.sample(at)).collect();
+        assert_eq!(heard, expected);
+    }
+
+    #[test]
+    fn input_config_accepts_a_twelve_channel_packed_pcm_device() {
+        let configs = [range(12, 44_100, 48_000, cpal::SampleFormat::I24)];
+        let config = pick_input_config(&configs, 48_000).unwrap();
+        assert_eq!(config.channels(), 12);
+        assert_eq!(config.sample_format(), cpal::SampleFormat::I24);
+    }
+
+    #[test]
+    fn shared_asio_input_cannot_fall_back_to_another_rate() {
+        assert_eq!(input_config_at_rate(&[], None, Some(48_000)).unwrap_err(), "the active ASIO device reports no input configurations");
+        let configs = [range(12, 44_100, 48_000, cpal::SampleFormat::I24)];
+        let config = input_config_at_rate(&configs, None, Some(48_000)).unwrap().unwrap();
+        assert_eq!(config.sample_rate(), 48_000);
+        assert!(input_config_at_rate(&configs, None, Some(96_000)).is_err());
+        assert!(input_config_at_rate(&configs, Some(96_000), None).unwrap().is_none());
+    }
+
+    #[test]
+    fn shared_asio_build_failure_requires_output_restore_before_retry() {
+        let config = cpal::StreamConfig { channels: 2, sample_rate: 48_000, buffer_size: cpal::BufferSize::Fixed(256) };
+        let mut attempted = Vec::new();
+        let build = |config: cpal::StreamConfig| {
+            attempted.push(config.buffer_size);
+            if config.buffer_size == cpal::BufferSize::Default { Ok(()) } else { Err("duplex build refused") }
+        };
+        let error = start_capture(config, true, build, |()| Ok(())).unwrap_err();
+        assert!(error.rebuild_output);
+        assert_eq!(error.message, "duplex build refused");
+        assert_eq!(attempted, [cpal::BufferSize::Fixed(256)]);
+    }
+
+    #[test]
+    fn standalone_capture_can_retry_and_shared_capture_can_succeed() {
+        let config = cpal::StreamConfig { channels: 2, sample_rate: 48_000, buffer_size: cpal::BufferSize::Fixed(256) };
+        let fallback = start_capture(
+            config,
+            false,
+            |attempt| match attempt.buffer_size {
+                cpal::BufferSize::Default => Ok(attempt.buffer_size),
+                cpal::BufferSize::Fixed(_) => Err("fixed buffer refused"),
+            },
+            |_| Ok(()),
+        );
+        assert_eq!(fallback.unwrap(), cpal::BufferSize::Default);
+        let duplex = start_capture(config, true, |attempt| Ok(attempt.buffer_size), |_| Ok::<(), &str>(()));
+        assert_eq!(duplex.unwrap(), cpal::BufferSize::Fixed(256));
+    }
+
     /// The input that opens is "another one" unless it is the chosen device or the default itself,
     /// also when the host has no default and a fallback is the first candidate.
     #[test]
@@ -1506,7 +1965,9 @@ mod tests {
             shared: Arc::clone(shared),
             monitor: InputRing::new(1, 48_000),
             _stream: None,
+            bus: None,
             device_name: "Mic In".into(),
+            audio_system: None,
             device_id: "mic".into(),
             fell_back: false,
             sample_rate: 48_000,
@@ -1515,6 +1976,7 @@ mod tests {
             buffer_range: None,
             buffer_running: None,
             writer: None,
+            speed: 1.0,
             seen: (0, Instant::now()),
             silent_in_take: Vec::new(),
             take_inputs: Vec::new(),
@@ -1704,6 +2166,24 @@ mod tests {
         let gone = Arc::new(Shared::new(CaptureRing::new(64), 2, 0));
         gone.fault.store(GONE, Ordering::Relaxed);
         assert_eq!(recorder(&gone).trouble(), Some(Trouble::Device("“Mic In” is unavailable.".into())));
+        let reset = Arc::new(Shared::new(CaptureRing::new(64), 2, 0));
+        reset.fault.store(RESET, Ordering::Relaxed);
+        assert_eq!(recorder(&reset).trouble(), Some(Trouble::Reset("“Mic In” asked to be reopened".into())));
+    }
+
+    /// It has no device that could stop sending audio.
+    #[test]
+    fn only_the_disk_is_trouble_for_a_take_of_a_bus() {
+        let shared = Arc::new(Shared::new(CaptureRing::new(64), 1, 0));
+        let mut r = recorder(&shared);
+        r.bus = Some((BusId(1), ChannelFormat::Mono));
+        shared.armed.store(true, Ordering::Release);
+        r.seen.1 = Instant::now().checked_sub(STALL).unwrap();
+        assert_eq!(r.trouble(), None);
+        for trouble in [Trouble::Disk("Vox_01.wav: no space left".into()), Trouble::Bug("writer stopped".into())] {
+            *shared.failed.lock().unwrap() = Some(trouble.clone());
+            assert_eq!(r.trouble(), Some(trouble));
+        }
     }
 
     #[test]
@@ -1726,6 +2206,27 @@ mod tests {
         assert_eq!(r.trouble(), None, "reported once");
         shared.armed.store(false, Ordering::Release);
         assert!(writer.join().unwrap().0.1.is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Recorded while the timeline runs at half speed, a take lasts as long as the timeline moved.
+    #[test]
+    fn a_take_recorded_at_half_speed_is_as_long_as_what_was_played() {
+        let dir = std::env::temp_dir().join(format!("soundcraft-half-speed-take-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let seconds = |speed: f32, name: &str| {
+            let mut r = Recorder::without_device(48_000, 1);
+            r.set_speed(speed);
+            r.arm(vec![(TrackId(1), vec![0], dir.join(name))], ONE_FILE).unwrap();
+            r.feed(&[0.5; 9_600]);
+            let (done, problem) = r.finish();
+            assert_eq!(problem, None);
+            let take = craft_audio::decode(&std::fs::read(&done[0].1).unwrap(), None).unwrap().1;
+            (take.channels[0].len() as f64 / f64::from(take.sample_rate), take.channels[0].len())
+        };
+        let (full, half) = (seconds(1.0, "Full.wav"), seconds(0.5, "Half.wav"));
+        assert_eq!(full.1, half.1, "every sample of the input is kept");
+        assert!((half.0 * 2.0 - full.0).abs() < 1e-9, "{full:?} {half:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1787,9 +2288,16 @@ mod tests {
             let mut recorder = recorder(&shared);
             recorder.channels = inputs;
             let plan = io::plan_takes(&e, &dir, inputs).unwrap();
-            let takes = plan.iter().map(|(track, from, path)| io::Take { track: *track, path: path.clone(), channels: from.len() }).collect();
+            let takes = plan
+                .iter()
+                .map(|(track, from, path)| io::Take { track: *track, path: path.clone(), channels: from.channels(), bus: false })
+                .collect();
             let files = TakeFiles { samples: u64::MAX, create_parent: true, part: io::take_part, header: io::take_header };
-            recorder.arm(plan, files).unwrap();
+            let plan = plan.into_iter().map(|(track, from, path)| {
+                let io::TakePlan::Input(channels) = from else { panic!("expected hardware input") };
+                (track, channels, path)
+            });
+            recorder.arm(plan.collect(), files).unwrap();
             let input: Vec<f32> = (0..FRAMES).flat_map(|frame| (0..inputs).map(move |i| sound(i, frame))).collect();
             let mut owed = 0;
             // Blocks that end inside a frame, as when the ring is full: each comes once the writer took the one before,
