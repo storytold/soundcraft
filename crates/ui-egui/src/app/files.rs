@@ -70,6 +70,7 @@ impl SoundApp {
         self.take_notice = None;
         self.take_just_ended = false;
         self.take_unsaved = false;
+        self.finishing = None;
         self.file_drops.forget_times();
         #[cfg(any(unix, windows))]
         {
@@ -95,7 +96,7 @@ impl SoundApp {
     /// taken (see `editor_states_due`), or held instrument parameters are still queued outside
     /// the document. Closing must not discard that queue.
     pub(crate) fn has_unsaved_changes(&self) -> bool {
-        self.engine.is_dirty() || !self.editor_states.is_empty() || !self.editor_instrument_params.is_empty()
+        self.engine.is_dirty() || !self.editor_states.is_empty() || !self.editor_instrument_params.is_empty() || self.finishing.is_some()
     }
 
     /// Try again to read the plugins whose last change couldn't be read, so one that can be read by
@@ -116,15 +117,20 @@ impl SoundApp {
         // are read once it is over. What else changes is still saved within a second ([`Self::autosave_changes`]).
         let busy = self.engine.transport.recording || self.freeze.is_some();
         // A take plan waiting for recovery is written again too, in case its last write failed.
-        let due = self.has_unsaved_changes() || self.take_plan.is_some() || !self.unstored_plugins.is_empty();
-        if last.elapsed().as_secs() < 120 || !due || busy {
+        let work = self.has_unsaved_changes() || self.take_plan.is_some() || !self.unstored_plugins.is_empty();
+        // So is what should replace a recovery copy.
+        let replacing = self.late_copy == crate::LateCopy::Replacing;
+        if last.elapsed().as_secs() < 120 || !(work || replacing) || busy {
             return;
         }
         // Set also when there turns out to be nothing to save: reading every plugin can take long, so a
         // plugin that still can't be read waits two minutes for its next try too.
         self.last_autosave = Some(std::time::Instant::now());
-        self.capture_plugin_states();
-        if self.has_unsaved_changes() || self.take_plan.is_some() {
+        // (what replaces a recovery copy is all there)
+        if work {
+            self.capture_plugin_states();
+        }
+        if self.has_unsaved_changes() || self.take_plan.is_some() || replacing {
             // Not waited for: writing a big session, or to a slow disk, would stop the window that long.
             // `autosave_changes` reports a failure.
             self.queue_autosave(dir);
@@ -148,6 +154,9 @@ impl SoundApp {
                 self.waiting_take_saved();
             }
         }
+        if self.late_copy == crate::LateCopy::Replacing && self.autosaver.as_ref().is_some_and(soundcraft_engine::autosave::Autosaver::newest_saved) {
+            self.late_copy = crate::LateCopy::None;
+        }
         if let Some(e) = self.autosaver.as_ref().and_then(soundcraft_engine::autosave::Autosaver::failure) {
             // (Stop's notice says it already while it shows)
             if !self.failed_autosave_said() {
@@ -164,6 +173,11 @@ impl SoundApp {
             // (an import Redo can bring back may have its autosave's copy as all that is left of it)
             if !self.engine.plays_unsaved_original() && !self.engine.needs_recovery_copy() {
                 self.release_autosave(false);
+            } else if self.late_copy != crate::LateCopy::None
+                && let Some(root) = self.autosave_dir.clone()
+            {
+                // The folder stays, but not with older settings and a note about a plugin that has answered.
+                self.queue_autosave(root);
             }
         } else if let Some(root) = self.autosave_dir.clone() {
             self.queue_autosave(root);
@@ -229,6 +243,9 @@ impl SoundApp {
     /// Hand the session to the autosaver for its folder under `root`.
     pub(super) fn queue_autosave(&mut self, root: std::path::PathBuf) {
         self.autosaved_rev = self.engine.revision;
+        if self.late_copy == crate::LateCopy::Stands {
+            self.late_copy = crate::LateCopy::Replacing;
+        }
         let w = self.autosaver.get_or_insert_with(|| soundcraft_engine::autosave::Autosaver::new(root));
         let stopped = self.take_plan_stopped && !self.engine.transport.recording;
         w.write_plan(self.engine.session_arc(), self.engine.path.clone(), self.take_plan.clone(), stopped);
@@ -317,6 +334,7 @@ impl SoundApp {
     /// so, instead of refusing every switch. True when the plan was kept, and that status, for
     /// a switch that has something to say of its own.
     pub(crate) fn preserve_unplaced_take(&mut self) -> Result<(bool, Option<String>), String> {
+        self.finish_waiting_pass();
         if self.take_plan.is_none() || self.engine.transport.recording {
             return Ok((false, None));
         }
@@ -346,21 +364,35 @@ impl SoundApp {
             self.write_autosave();
             return true;
         }
+        self.replace_late_copy();
         self.keep_recovery_copy()
+    }
+
+    /// Before the folder of a session with nothing unsaved is left for the next launch: the copy made while a plugin was
+    /// late goes there too, when no frame came since.
+    fn replace_late_copy(&mut self) {
+        if self.late_copy != crate::LateCopy::None
+            && !self.engine.is_dirty()
+            && self.keep_recovery_copy()
+            && let Some(root) = self.autosave_dir.clone()
+        {
+            self.queue_autosave(root);
+        }
     }
 
     /// Done with this session's autosave folder: keep it for the next launch, or delete it.
     pub(crate) fn release_autosave(&mut self, keep: bool) {
+        self.late_copy = crate::LateCopy::None;
         if let Some(w) = &self.autosaver {
             w.close(keep);
         }
     }
 
     /// SoundCraft's Quit, from the command or the control channel: the window closes without
-    /// asking. A take still recording or in its punch tail then is noted, so it stays (see
+    /// asking. A take still recording, in its punch tail or being finished then is noted, so it stays (see
     /// `close_autosave`) even when its tail ends before the window closes.
     pub(crate) fn request_quit(&mut self) {
-        self.take_at_quit |= self.engine.transport.recording || self.take_tail.is_some();
+        self.take_at_quit |= self.engine.transport.recording || self.take_tail.is_some() || self.finishing.is_some();
         self.quit_requested = true;
     }
 
@@ -373,11 +405,12 @@ impl SoundApp {
     /// autosave folder nothing stays: Stop and a session switch drop that plan,
     /// [`Self::drop_plan_without_autosave`].)
     pub fn close_autosave(&mut self) {
-        let recording = self.take_at_quit || self.engine.transport.recording || self.take_tail.is_some();
+        let recording = self.take_at_quit || self.engine.transport.recording || self.take_tail.is_some() || self.finishing.is_some();
         if self.engine.transport.recording {
             self.stop_play_unasked();
         }
         self.settle_take_tail();
+        self.finish_waiting_pass();
         let asked_to_drop = self.quit_requested && !self.quit_keeps_work && self.recovery_retention != RecoveryRetention::UnsavedCommand;
         let keeps = recording || !asked_to_drop;
         if keeps {
@@ -389,6 +422,8 @@ impl SoundApp {
             self.apply_editor_edits();
             self.capture_plugin_states();
             self.write_autosave();
+        } else {
+            self.replace_late_copy();
         }
         self.release_autosave(write || self.keep_recovery_copy());
         if let Some(w) = &self.autosaver {
@@ -423,6 +458,7 @@ impl SoundApp {
         // A punch still in its tail is unsaved work too: placed before anything asks for that.
         if id == "session.recovery.open" {
             self.settle_take_tail();
+            self.finish_waiting_pass();
             if !self.engine.transport.recording {
                 // So is a plugin's change that couldn't be read and may be readable by now.
                 self.retry_unstored_plugins();
@@ -499,7 +535,9 @@ impl SoundApp {
         // A failed recovery leaves the current document open. Saving it still
         // needs the live writer to confirm the previous save's directories.
         keep_current |= self.engine.needs_recovery_copy();
-        if !keep_current {
+        if keep_current {
+            self.replace_late_copy();
+        } else {
             self.close_autosave();
         }
         match claim.recover(&mut self.engine) {
@@ -531,6 +569,9 @@ impl SoundApp {
                         n = n
                     ),
                 };
+                if let Some(u) = left.unanswered() {
+                    status = format!("{status} {}", super::unanswered_note(u));
+                }
                 if let Some(why) = keep_plan {
                     use soundcraft_engine::autosave::PlanKept;
                     let kept = match why {

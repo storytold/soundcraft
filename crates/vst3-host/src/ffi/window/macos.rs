@@ -212,9 +212,6 @@ impl HostWindow {
         }
     }
 
-    /// Per-frame service (#1447): only Windows starves editor timers/paints while repaints run.
-    pub fn service(&self) {}
-
     /// The window exists and the user has not closed it (AppKit may have hidden it while the
     /// app is inactive). Before the delegate is set, the window's own visibility.
     pub fn is_open(&self) -> bool {
@@ -256,6 +253,9 @@ impl HostWindow {
         }
     }
 }
+
+/// Per-frame service (#1447): only Windows starves editor timers/paints while repaints run.
+pub fn service(_window: *mut c_void) {}
 
 /// Resizes a host window's content (`window` from [`HostWindow::raw`]); main thread only.
 pub fn resize(window: *mut c_void, w: f64, h: f64) {

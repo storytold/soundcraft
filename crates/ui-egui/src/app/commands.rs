@@ -78,8 +78,10 @@ impl SoundApp {
         // Stop's take is a step of its own: an edit, Undo or Redo after it must find it placed. An
         // edit that took its track away would otherwise lose the take, and its file.
         let edits = matches!(id, "edit.undo" | "edit.redo") || soundcraft_engine::find_command(id).is_some_and(|c| c.undoable);
-        if replacing || edits || ["session.save", "file.bounce", "file.export", "edit.copy"].iter().any(|p| id.starts_with(p)) {
+        if replacing || edits || ["session.save", "file.bounce", "file.export", "track.bounce", "edit.copy"].iter().any(|p| id.starts_with(p)) {
             self.settle_take_tail();
+            // A long take the tail left is finished on a thread: it is waited for too.
+            self.finish_waiting_pass();
         }
     }
 
@@ -629,12 +631,16 @@ impl SoundApp {
         if !releasing_audition && let Some(result) = bounce::publication_command(self, id) {
             return result;
         }
+        self.finish_waiting_pass_for(id);
         self.finish_picks_for(id)?;
         // A command that names a plugin needs to know it, and answers with how it went: it waits for the plugin's try. The
         // window's own picks come here only after it (`pick_tried`).
         let names_one = command_names_hosted_plugin(id, &params);
         let _wait = names_one.then(|| soundcraft_mix::TryWaiting::set(true));
         self.add_timeline_width(id, &mut params);
+        if !releasing_audition && crate::work::refuses(self, id) {
+            return Err(self.ui.status.clone());
+        }
         midi_editor::patterns::name_open_clip(self, id, &mut params);
         if matches!(id, "session.new" | "session.open" | "session.close" | "session.revert" | "session.recovery.open")
             && bounce::refuses_session_switch(self)
@@ -653,6 +659,7 @@ impl SoundApp {
         }
         if crate::export::is_detached(id) {
             self.settle_take_tail();
+            self.finish_waiting_pass();
             return self.run_detached_export(id, &params);
         }
         self.count_device_inputs(id, &params);
@@ -669,7 +676,8 @@ impl SoundApp {
         self.settle_take_tail_for(id, replacing);
         let stored = self.store_moved_plugin_states(id, &params)?;
         let mut unread = Vec::new();
-        if !stored && stores_plugin_settings(id) {
+        // (not when its result from the background waits: a session changed now would cost that)
+        if !stored && !self.engine.has_offer(id) && stores_plugin_settings(id) {
             // Third-party plugins keep state the session can't see: store it first, so it is
             // saved and heard however the command was reached. An edit made in a plugin's editor
             // since the last poll is taken first, or a queued older value would be stored beside
@@ -782,6 +790,7 @@ impl SoundApp {
                 self.say_warning(id, &v);
                 self.follow_solo_mode_after(id, &v);
                 if id == "app.quit" {
+                    crate::work::cancel(self);
                     self.request_quit();
                     // Only a quit sent by a request keeps unsaved work: `control` sets this again after.
                     self.quit_keeps_work = false;
@@ -789,6 +798,7 @@ impl SoundApp {
                 if id == "options.scrolling" {
                     // Re-selecting a scrolling mode resumes the playhead follow.
                     self.edit_layout.follow_hold = false;
+                    self.midi.resume_follow();
                 }
                 if id == "view.zoom_toggle_cancel" && v["canceled"] == true {
                     self.edit_layout.forget_zoom_back();

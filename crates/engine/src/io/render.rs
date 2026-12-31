@@ -1,5 +1,8 @@
-pub(crate) use super::import::{RENDER_BLOCK, Render, RenderOut, add_rendered, add_whole, begin_rendered, copy_blocks, end_rendered, render_audio};
-use super::import::{RenderFolder, add_source};
+pub(crate) use super::import::{
+    RENDER_BLOCK, Render, RenderOut, RenderedFiles, add_rendered, add_whole, begin_rendered, copy_blocks, end_rendered, go_on, render_audio,
+    take_rendered,
+};
+use super::import::{RenderFolder, add_source, collect_blocks};
 #[cfg(test)]
 use super::midi::{MAX_MIDI_METERS, MAX_MIDI_TEMPOS, MAX_MIDI_TRACKS, import_midi_bytes};
 use super::{AudioBuffer, Clip, ClipContent, Engine, EngineError, FileFormat, Range, Result, Samples, Session, TrackId, TrackKind};
@@ -81,6 +84,20 @@ pub(crate) fn render_clips_to(s: &Session, track: TrackId, range: Range, label: 
         }
         Ok(())
     })
+}
+
+/// All of what [`render_clips_to`] hands over, in memory: at most what one offline render holds.
+pub(crate) fn render_clips_whole(s: &Session, track: TrackId, range: Range, label: &str) -> Result<Vec<Vec<f32>>> {
+    render_clips_within(s, track, range, label, soundcraft_mix::MAX_RENDER_SAMPLES)
+}
+
+/// [`render_clips_whole`] of at most `most` samples, all channels together: memory is taken for no
+/// more than that, however long the range is.
+fn render_clips_within(s: &Session, track: TrackId, range: Range, label: &str, most: usize) -> Result<Vec<Vec<f32>>> {
+    let channels = s.track(track).map_or(1, |t| t.channels().max(1));
+    let frames = usize::try_from(range.len()).unwrap_or(0).min(most / channels);
+    let range = Range::new(range.start, range.start.saturating_add(Samples::try_from(frames).unwrap_or(Samples::MAX)));
+    collect_blocks(channels, frames, |out| render_clips_to(s, track, range, label, out))
 }
 
 fn checked_blocks(s: &Session, track: TrackId, range: Range, label: &str, render: impl FnOnce() -> Result<()>) -> Result<()> {
@@ -950,6 +967,18 @@ mod long_render_tests {
         e.execute("edit.consolidate", &json!({"tracks": [track], "start": 0, "end": LEN})).unwrap();
     }
 
+    /// However long the range is, a render held in memory takes no more of it than it may, and that
+    /// much of it is the same.
+    #[test]
+    fn a_render_in_memory_takes_no_more_than_the_limit() {
+        let (e, t, _) = session_with_a_clip();
+        let (s, t, most) = (e.session(), TrackId(t), 3_000);
+        let some = render_clips_within(s, t, Range::new(0, soundcraft_time::MAX_POSITION), "Vox", most).unwrap();
+        assert!(some.iter().map(Vec::capacity).sum::<usize>() <= most);
+        let all = render_clips_whole(s, t, Range::new(0, LEN), "Vox").unwrap();
+        assert!(!some[0].is_empty() && some.iter().zip(&all).all(|(some, all)| all.starts_with(some)));
+    }
+
     /// Every command that renders audio leaves a long result on disk, not in memory,
     /// once the session has a folder, and it sounds the same as one held in memory. Undo, Redo, the
     /// next save and opening the session again all use that one file.
@@ -1307,5 +1336,310 @@ mod long_render_tests {
             assert!(e.execute(command, &params).is_err(), "{command}");
             assert_eq!((e.session().sources.len(), dir.audio_files("Song").len()), before, "{command}");
         }
+    }
+
+    fn offered(e: &mut Engine, command: &str, params: &Value) {
+        let done = e.work(command, params).unwrap().run().unwrap();
+        assert!(e.offer_work(done), "{command}");
+    }
+
+    type Call = (&'static str, fn(u64, u64) -> Value);
+
+    /// What can run on a worker thread: one of each kind.
+    const APART: [Call; 8] = [
+        ("edit.consolidate", |t, _| json!({"tracks": [t], "start": 0, "end": LEN})),
+        ("audiosuite.process", |_, c| json!({"process": "gain", "params": {"db": 3.0}, "clips": [c]})),
+        ("audiosuite.process", |_, c| json!({"process": "maximizer", "clips": [c]})),
+        ("audiosuite.process", |_, c| json!({"process": "normalize", "clips": [c]})),
+        ("audiosuite.process", |_, c| json!({"process": "pitch_shift", "params": {"semitones": 3.0}, "clips": [c]})),
+        ("audiosuite.process", |t, _| json!({"process": "signal_generator", "tracks": [t], "start": 0, "end": LEN})),
+        ("track.commit", |t, _| json!({"tracks": [t]})),
+        ("track.split_into_mono", |t, _| json!({"tracks": [t]})),
+    ];
+
+    /// Run on a worker thread, a command does what it does run at once: the same document and audio,
+    /// one step with the same name, the same answer. The session's own audio is shared, not copied.
+    #[test]
+    fn a_command_run_apart_does_the_same() {
+        let dir = Dir::new("apart");
+        for (n, (command, params)) in APART.into_iter().enumerate() {
+            for saved in [false, true] {
+                let what = format!("{command} ({n}, saved: {saved})");
+                let make = |name: &str| {
+                    let (mut e, t, c) = session_with_a_clip();
+                    if saved {
+                        save_session(&mut e, &dir.session(name)).unwrap();
+                    }
+                    (e, params(t, c))
+                };
+                let (mut at_once, p) = make(&format!("A{n}"));
+                let (mut e, _) = make(&format!("B{n}"));
+                let _threshold = StreamThreshold::set(1_000);
+                let answer = at_once.execute(command, &p).unwrap();
+
+                let before = e.session_arc();
+                let work = e.work(command, &p).unwrap();
+                let follow = work.follow();
+                let done = std::thread::scope(|s| {
+                    let run = || {
+                        let _threshold = StreamThreshold::set(1_000);
+                        work.run()
+                    };
+                    s.spawn(run).join().unwrap().unwrap()
+                });
+                assert!(Arc::ptr_eq(&before, &e.session_arc()), "{what}: the session changed before the result was used");
+                assert!(follow.progress() > 0.9, "{what}: {}", follow.progress());
+                assert!(e.offer_work(done), "{what}");
+                assert_eq!(e.execute(command, &p).unwrap(), answer, "{what}");
+
+                assert_eq!(e.session().tracks, at_once.session().tracks, "{what}");
+                assert_eq!(e.undo_history(), at_once.undo_history(), "{what}");
+                assert_eq!(e.journal, at_once.journal, "{what}");
+                assert!(mix(&e) == mix(&at_once), "{what}: it sounds different");
+                let first = e.session().sources[0].id;
+                assert!(Arc::ptr_eq(&audio(&e, first), before.pool.get(first).unwrap()), "{what}: the audio was copied");
+                let made = e.session().sources.last().unwrap().id;
+                assert_eq!(soundcraft_mix::streamed(&audio(&e, made)).is_some(), saved, "{what}");
+                let after = e.session_arc();
+                assert!(e.undo() && e.session().tracks == before.tracks && e.redo() && e.session().tracks == after.tracks, "{what}");
+            }
+        }
+    }
+
+    /// Cancelled, failed, never used, or no longer fitting: the session stays as it was, and the files
+    /// it wrote are gone.
+    #[test]
+    fn a_command_run_apart_and_not_used_leaves_nothing() {
+        let dir = Dir::new("unused");
+        for (n, (command, params)) in APART.into_iter().enumerate() {
+            let what = format!("{command} ({n})");
+            let (mut e, t, c) = session_with_a_clip();
+            let name = format!("Song{n}");
+            save_session(&mut e, &dir.session(&name)).unwrap();
+            let (files, p) = (dir.audio_files(&name), params(t, c));
+            let _threshold = StreamThreshold::set(1_000);
+            let before = e.session_arc();
+
+            let work = e.work(command, &p).unwrap();
+            work.follow().cancel();
+            assert!(work.run().is_err(), "{what}");
+            assert_eq!(dir.audio_files(&name), files, "{what}: cancelled");
+
+            let done = e.work(command, &p).unwrap().run().unwrap();
+            assert!(dir.audio_files(&name).len() > files.len(), "{what}");
+            drop(done);
+            assert_eq!(dir.audio_files(&name), files, "{what}: dropped");
+            assert!(Arc::ptr_eq(&before, &e.session_arc()) && !e.can_undo(), "{what}");
+
+            let done = e.work(command, &p).unwrap().run().unwrap();
+            e.execute("clip.gain", &json!({"clips": [c], "db": -9.0})).unwrap();
+            let (edited, steps) = (e.session_arc(), e.undo_history());
+            assert!(!e.offer_work(done), "{what}: the clip changed");
+            assert_eq!(dir.audio_files(&name), files, "{what}: the clip changed");
+
+            // One offered and then not asked for does not answer another call.
+            offered(&mut e, command, &p);
+            e.execute("transport.stop", &json!({})).unwrap();
+            assert_eq!(dir.audio_files(&name), files, "{what}: another command ran");
+            assert!(e.session().tracks == edited.tracks && e.undo_history() == steps, "{what}");
+        }
+        let (e, t, _) = session_with_a_clip();
+        assert!(e.work("edit.consolidate", &json!({"tracks": [t], "start": 5, "end": 5})).unwrap().run().is_err());
+    }
+
+    /// The commands that only listen to the audio do what they do run at once too, and stop when they
+    /// are cancelled.
+    #[test]
+    fn a_command_that_listens_to_audio_runs_apart_too() {
+        let make = || {
+            let mut e = Engine::default();
+            let s = e.session_mut();
+            let tone = |i: i64| if (48_000..96_000).contains(&i) { 0.0 } else { (i as f32 * 0.03).sin() * 0.5 };
+            let audio = AudioBuffer { sample_rate: 48_000, channels: vec![(0..144_000).map(tone).collect()] };
+            let src = add_source(s, "Vox", audio, None, FileFormat::Wav);
+            let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, Some("Vox"));
+            let clip = Clip::audio(s.new_clip_id(), "Vox", src, 0, 0, 144_000);
+            s.track_mut(t).unwrap().playlist_mut().unwrap().clips.push(clip);
+            (e, json!({"tracks": [t.0], "start": 0, "end": 144_000}))
+        };
+        for command in ["edit.separate_at_transients", "edit.strip_silence", "edit.copy_audio_as_midi"] {
+            let ((mut at_once, p), (mut e, _)) = (make(), make());
+            let answer = at_once.execute(command, &p).unwrap();
+            let (before, clipboard) = (e.session_arc(), e.clipboard.clone());
+
+            let work = e.work(command, &p).unwrap();
+            work.follow().cancel();
+            assert!(work.run().is_err(), "{command}: cancelled");
+            let work = e.work(command, &p).unwrap();
+            let follow = work.follow();
+            let done = work.run().unwrap();
+            assert!(follow.progress() > 0.9, "{command}: {}", follow.progress());
+            assert!(Arc::ptr_eq(&before, &e.session_arc()) && e.clipboard == clipboard, "{command}: too early");
+
+            assert!(e.offer_work(done), "{command}");
+            assert_eq!(e.execute(command, &p).unwrap(), answer, "{command}");
+            assert_eq!(e.session().tracks, at_once.session().tracks, "{command}");
+            assert_eq!(e.undo_history(), at_once.undo_history(), "{command}");
+            assert_eq!(e.clipboard, at_once.clipboard, "{command}");
+            assert!(e.session().tracks != before.tracks || e.clipboard != clipboard, "{command}: did nothing");
+        }
+    }
+
+    /// A hosted plugin stays on the thread that made it, so a commit through one doesn't leave it.
+    #[test]
+    fn a_commit_through_a_hosted_plugin_does_not_run_apart() {
+        let (mut e, t, _) = session_with_a_clip();
+        e.execute("track.new", &json!({"format": "stereo"})).unwrap();
+        let other = e.session().tracks[1].id;
+        let commit = |e: &Engine, tracks: Value| e.work("track.commit", &json!({"tracks": tracks})).is_ok();
+        e.session_mut().track_mut(other).unwrap().mixer.inserts[1] = Some(soundcraft_model::Insert::new("clap:does.not.exist"));
+        assert!(commit(&e, json!([t])) && !commit(&e, json!([other.0])) && !commit(&e, json!([t, other.0])));
+    }
+
+    /// What a plugin's window, playback or a scroll changes meanwhile is kept, and Undo takes back
+    /// the command alone.
+    #[test]
+    fn a_command_run_apart_keeps_mixer_automation_and_view_changes() {
+        let (mut e, t, c) = session_with_a_clip();
+        let p = json!({"process": "reverse", "clips": [c]});
+        let done = e.work("audiosuite.process", &p).unwrap().run().unwrap();
+        e.execute("mix.volume", &json!({"track": t, "db": -7.0})).unwrap();
+        e.execute("automation.set_point", &json!({"track": t, "param": "volume", "at": 100, "value": -3.0})).unwrap();
+        e.execute("edit.select", &json!({"start": 10, "end": 20})).unwrap();
+        e.execute("view.scroll", &json!({"to": 500})).unwrap();
+        let now = e.session_arc();
+        assert!(e.offer_work(done));
+        e.execute("audiosuite.process", &p).unwrap();
+        let (was, is) = (&now.tracks[0], &e.session().tracks[0]);
+        assert!(is.mixer == was.mixer && is.automation == was.automation && e.session().edit == now.edit);
+        assert!(is.playlists != was.playlists);
+        assert!(e.undo() && e.session().tracks == now.tracks);
+    }
+
+    /// Commit and Split into Mono give the track's fader and automation to the tracks they make. One that moved
+    /// meanwhile (automation written while it plays, say) would stay behind on the old track without a word, so the
+    /// result isn't used then. Nor is a commit's when a plugin's knob moved or it was bypassed, as the new audio has its
+    /// old sound. A split leaves the plugins behind, so there it doesn't matter.
+    #[test]
+    fn a_strip_that_moved_while_new_tracks_took_it_over_is_not_left_behind() {
+        type Change = fn(&mut soundcraft_model::Track);
+        fn lane(t: &mut soundcraft_model::Track, param: AutoParam) {
+            let mut lane = soundcraft_model::AutomationLane::new(param);
+            lane.set_point(100, -3.0);
+            t.automation.push(lane);
+        }
+        for command in ["track.commit", "track.split_into_mono"] {
+            let split = command == "track.split_into_mono";
+            let changes: [(Change, bool); 5] = [
+                (|t| t.mixer.volume_db = -7.0, false),
+                (|t| lane(t, AutoParam::Volume), false),
+                (|t| t.mixer.inserts[0].as_mut().unwrap().params.extend([("gain".into(), 3.0)]), split),
+                (|t| t.mixer.inserts[0].as_mut().unwrap().bypass = true, split),
+                (|t| lane(t, AutoParam::Plugin { slot: 0, param: "gain".into() }), split),
+            ];
+            for (i, (change, fits)) in changes.into_iter().enumerate() {
+                let (mut e, t, _) = session_with_a_clip();
+                e.session_mut().track_mut(TrackId(t)).unwrap().mixer.inserts[0] = Some(soundcraft_model::Insert::new("gain"));
+                let other = e.session_mut().add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+                let p = json!({"tracks": [t]});
+                let done = e.work(command, &p).unwrap().run().unwrap();
+                e.session_mut().track_mut(other).unwrap().mixer.volume_db = -9.0;
+                change(e.session_mut().track_mut(TrackId(t)).unwrap());
+                let tracks = e.session().tracks.len();
+                assert_eq!(e.offer_work(done), fits, "{command}, change {i}");
+                if fits {
+                    e.execute(command, &p).unwrap();
+                    assert!(e.session().tracks.len() > tracks);
+                    assert_eq!(e.session().track(other).unwrap().mixer.volume_db, -9.0);
+                }
+            }
+        }
+    }
+
+    /// A comment typed in the separate Mix window during the run doesn't throw the result away.
+    #[test]
+    fn a_command_run_apart_keeps_a_comment_typed_meanwhile() {
+        let (mut e, t, c) = session_with_a_clip();
+        let p = json!({"process": "reverse", "clips": [c]});
+        let done = e.work("audiosuite.process", &p).unwrap().run().unwrap();
+        e.execute_merged("track.comments", &json!({"track": t, "comments": "louder in reel 2"}), "comments:1").unwrap();
+        assert!(e.offer_work(done), "the finished work was turned down because of a comment");
+        e.execute("audiosuite.process", &p).unwrap();
+        assert_eq!(e.session().tracks[0].comments, "louder in reel 2");
+    }
+
+    /// Moving the playhead during the run takes away the selection the command began with. It is
+    /// used all the same.
+    #[test]
+    fn a_command_run_apart_outlives_its_selection() {
+        let (mut e, t, _) = session_with_a_clip();
+        e.execute("edit.select", &json!({"tracks": [t], "start": 0, "end": LEN})).unwrap();
+        e.session_mut().edit.selected_clips.clear();
+        let none = json!({});
+        let done = e.work("edit.consolidate", &none).unwrap().run().unwrap();
+        e.execute("transport.locate", &json!({"at": 2 * LEN})).unwrap();
+        assert!(e.work("edit.consolidate", &none).is_err(), "nothing is selected any more");
+        assert!(e.offer_work(done));
+        assert_eq!(e.execute("edit.consolidate", &none).unwrap(), json!({"consolidated": 1}));
+    }
+
+    /// The render of a clip conformed to tempo takes away the lengths kept for it. A scroll or a zoom meanwhile, also the
+    /// one that follows playback, is kept beside that. A setting both changed is not guessed.
+    #[test]
+    fn a_scroll_meanwhile_leaves_the_render_of_a_conformed_clip() {
+        let make = || {
+            let (mut e, _, c) = session_with_a_clip();
+            e.execute("clip.conform_to_tempo", &json!({"clips": [c]})).unwrap();
+            let c = e.session().tracks[0].clips()[0].id.0;
+            (e, format!("clip.len0.{c}"), json!({"process": "reverse", "clips": [c]}))
+        };
+        let (mut at_once, length, p) = make();
+        assert!(at_once.session().edit.values.contains_key(&length));
+        at_once.execute("audiosuite.process", &p).unwrap();
+        let (mut e, ..) = make();
+        let done = e.work("audiosuite.process", &p).unwrap().run().unwrap();
+        e.execute("view.scroll", &json!({"to": 500})).unwrap();
+        e.session_mut().edit.values.insert("click.volume_db".into(), -9.0);
+        let view = e.session().edit.clone();
+        assert!(e.offer_work(done), "the finished render was turned down because of a scroll");
+        e.execute("audiosuite.process", &p).unwrap();
+        let edit = &e.session().edit;
+        assert!(edit.zoom == view.zoom && edit.value("click.volume_db", 0.0) == -9.0);
+        assert_eq!(edit.values.contains_key(&length), at_once.session().edit.values.contains_key(&length));
+        assert!(e.session().tracks == at_once.session().tracks);
+
+        let (mut e, ..) = make();
+        let done = e.work("audiosuite.process", &p).unwrap().run().unwrap();
+        e.session_mut().edit.values.insert(length, 5.0);
+        assert!(!e.offer_work(done));
+    }
+
+    /// Targets given as null count as not given, as they do at once.
+    #[test]
+    fn a_command_run_apart_leaves_out_null_targets() {
+        let (mut e, t, _) = session_with_a_clip();
+        let p = json!({"process": "signal_generator", "tracks": [t], "clips": null, "start": 0, "end": LEN});
+        let done = e.work("audiosuite.process", &p).unwrap().run().unwrap();
+        assert!(e.offer_work(done));
+        let sources = e.session().sources.len();
+        assert_eq!(e.execute("audiosuite.process", &p).unwrap()["processed"], 1);
+        assert_eq!(e.session().sources.len(), sources + 1);
+    }
+
+    /// A file only Redo still uses keeps its name.
+    #[test]
+    fn a_command_run_apart_leaves_the_files_of_undo_and_redo() {
+        let dir = Dir::new("names");
+        let (mut e, t, c) = session_with_a_clip();
+        save_session(&mut e, &dir.session("Song")).unwrap();
+        let _threshold = StreamThreshold::set(1_000);
+        let p = APART[0].1(t, c);
+        e.execute("edit.consolidate", &p).unwrap();
+        let redone = std::path::PathBuf::from(&e.session().sources.last().unwrap().path);
+        assert!(e.undo());
+        std::fs::remove_file(&redone).unwrap();
+        offered(&mut e, "edit.consolidate", &p);
+        e.execute("edit.consolidate", &p).unwrap();
+        assert_ne!(std::path::PathBuf::from(&e.session().sources.last().unwrap().path), redone);
     }
 }
