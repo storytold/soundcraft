@@ -1413,6 +1413,7 @@ impl SoundApp {
                 self.take_plan_stopped = !unasked;
                 self.last_take_kept = true;
                 self.finishing = Some(FinishingPass { ended, rx, roots, why: None });
+                self.take_just_ended = true;
                 self.ui.status = crate::localization::text("Finishing the recording…").into();
                 if !unasked {
                     self.autosave_after_stop();
@@ -1489,6 +1490,9 @@ impl SoundApp {
     fn place_finishing(&mut self, finishing: FinishingPass, published: soundcraft_engine::io::PublishedTakes) {
         use soundcraft_engine::file_access;
         let held = self.shows_audio_problem();
+        // Placing the take says nothing about when the recording ended. When the input was checked since, what the
+        // recorder reports next is a new fault.
+        let just_ended = self.take_just_ended;
         self.engine.end_merge();
         match &finishing.roots {
             Some(roots) => file_access::confine(Some(roots), || self.place_pass(finishing.ended, published)),
@@ -1502,8 +1506,7 @@ impl SoundApp {
                 self.audio_problem = Some((self.ui.status.clone(), true));
             }
         }
-        // The recorder reported what it had when the recording ended, some time ago.
-        self.take_just_ended = false;
+        self.take_just_ended = just_ended && self.take_unread;
     }
 
     /// The status says why a recording just ended. A long take is placed only later, with a status
@@ -4245,6 +4248,67 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(same_stop, notice, "the fault of the recording that just ended leaves the notice alone");
         assert!(later.contains("Audio input: ") && later.contains("Vox_02.wav"), "{later}");
+    }
+
+    /// The same for a long take, which is placed some time after its Stop: what counts is whether the input was checked
+    /// since the Stop, not since the take was placed.
+    #[test]
+    fn a_disk_fault_after_a_long_take_is_placed_goes_by_the_check_since_its_stop() {
+        use soundcraft_engine::io::{Recording, Take};
+        use soundcraft_playback::record::Trouble;
+        for checked in [false, true] {
+            let dir = std::env::temp_dir().join(format!("soundcraft-long-take-fault-{checked}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            let media = dir.join("Stage");
+            std::fs::create_dir_all(&media).unwrap();
+            let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+            app.autosave_dir = Some(dir.join("Autosave"));
+            app.run("media.configure", json!({"enabled": true, "folders": [media], "record_to": media})).unwrap();
+            app.run("track.new", json!({"count": 1, "format": "mono"})).unwrap();
+            let track = app.engine.session().tracks[0].id;
+            let take = soundcraft_engine::io::take_into(&media, std::path::Path::new("Vox_01.wav"));
+            let frames = FINISH_IN_BACKGROUND / 4;
+            let header = soundcraft_engine::io::take_header(&take, 48_000, 1, frames).unwrap();
+            let len = header.len() as u64 + frames * 4;
+            std::fs::write(&take, header).unwrap();
+            std::fs::OpenOptions::new().write(true).open(&take).unwrap().set_len(len).unwrap();
+            app.take_plan = Some(Recording {
+                start: 0,
+                pass: None,
+                punch: None,
+                placement_offset: 0,
+                record_offset: 0,
+                rate: 48_000,
+                takes: vec![Take { track, path: take, channels: 1, bus: false }],
+                new_playlists: false,
+            });
+            app.start_play(0, None, None);
+            app.engine.transport.recording = true;
+            app.stop_play();
+            // The drive goes away once the thread is done with the file.
+            let done = app.finishing.as_mut().expect("finished in the background");
+            let published = done.rx.recv().unwrap();
+            let (tx, rx) = std::sync::mpsc::channel();
+            tx.send(published).unwrap();
+            done.rx = rx;
+            std::fs::rename(&media, dir.join("aside")).unwrap();
+            if checked {
+                app.watch_input();
+            }
+            app.finish_waiting_pass();
+            let (notice, unread) = (app.ui.status.clone(), app.take_unread);
+            app.input_failed(Trouble::Disk("Vox_01.wav: Input/output error".into()));
+            let after = app.ui.status.clone();
+            app.close_autosave();
+            drop(app);
+            let _ = std::fs::remove_dir_all(&dir);
+            assert!(unread, "{notice}");
+            if checked {
+                assert!(after.starts_with(&notice) && after.contains("Vox_01.wav: Input/output error"), "a new fault is said: {after}");
+            } else {
+                assert_eq!(after, notice, "the fault of the recording that just ended leaves the notice alone");
+            }
+        }
     }
 
     /// An autosave tried again after the one at Stop failed fails too, a moment later or with the one every two
