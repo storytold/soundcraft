@@ -96,13 +96,13 @@ fn find(finder: &mut Finder, src: &Source, rate: u32, stopped: &dyn Fn() -> bool
     let path = PathBuf::from(&src.path);
     match finder.load_aaf(src, &path, None, rate, stopped) {
         Ok(direct) => {
-            finder.agrees(identity, &path, direct.digest)?;
+            finder.agrees(identity, &path, direct.digest, stopped)?;
             Ok((path, direct.digest, direct.audio))
         }
         Err(why) if !finder.enabled() || stopped() => Err(why),
         Err(why) => {
             let found = finder
-                .find_instead_of(identity, &path)
+                .find_instead_of(identity, &path, stopped)
                 .and_then(|(path, digest)| Ok((finder.load_aaf(src, &path, Some(digest), rate, stopped)?, path)));
             let (loaded, path) = found.map_err(|err| bad(format!("{why}; {err}")))?;
             Ok((path, loaded.digest, loaded.audio))
@@ -130,6 +130,7 @@ mod tests {
             channels: 1,
             frames: 0,
             sample_rate: 48_000,
+            missing: false,
         };
         let got = hint(&Engine::default(), &media, &dir);
         let _ = std::fs::remove_dir_all(&dir);
@@ -165,6 +166,7 @@ mod tests {
             channels: 1,
             frames: 0,
             sample_rate: 48_000,
+            missing: false,
         };
         let started = std::time::Instant::now();
         let got = hint(&e, &media, &media_dir);
@@ -199,6 +201,7 @@ mod tests {
             channels: 1,
             frames: 0,
             sample_rate: 48_000,
+            missing: false,
         };
         let started = std::time::Instant::now();
         let got = hint(&Engine::default(), &media, &dir);

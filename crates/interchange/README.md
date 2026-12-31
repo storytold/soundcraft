@@ -25,9 +25,11 @@ warning for each. The engine tries it first and, if it refuses the file, rewinds
 For a PCM descriptor, SoundCraft recognizes mono and stereo WAV or uncompressed AIFF
 from the file header, even if the filename has an unexpected extension or none.
 Import checks the container, sample rate, channels and length against the preview.
-Save writes the complete decoded source to Audio Files. A missing file is
-reported by name, even when a WAV with the same stem exists. AIFF-C and dedicated
-AIFCDescriptor support are outside this path.
+Save writes the complete decoded source to Audio Files. A missing file is reported
+by name. When the turnover identifies its channel layout, its clips stay on the
+timeline without sound. Restore the exact filename in the same folder and reopen
+the session to hear them. A WAV with the same stem and another extension stays
+separate. AIFF-C and dedicated AIFCDescriptor support are outside this path.
 
 ## Untrusted input and provenance
 
