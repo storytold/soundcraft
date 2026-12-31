@@ -107,10 +107,13 @@ pub struct TransportStatus {
     pub position: Samples,
     /// True after Pause: the next Play continues from `position` instead of the edit selection.
     /// It holds only while the edit selection is still the one Pause left ([`Engine::is_paused`]);
-    /// `edit.select` with a start or clips clears it, even onto the same selection.
+    /// `edit.select` with a start or clips clears it, even onto the same selection. So does a
+    /// locate that lands on the start of the edit selection (the usual locate, which moves the
+    /// insertion there): Play then starts at that point in the normal way, with its pre-roll.
+    /// A locate inside a range that stays selected keeps the pause and moves the playhead.
     pub paused: bool,
-    /// The edit selection at the moment of Pause (and of a Locate while paused). A different
-    /// selection since then ends the pause.
+    /// The edit selection at the moment of Pause, updated by a locate that keeps the pause. A
+    /// different selection since then ends the pause. The host clears it with `paused`.
     #[serde(skip)]
     pub paused_selection: Option<soundcraft_time::Range>,
 }

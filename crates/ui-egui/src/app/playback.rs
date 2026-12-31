@@ -42,6 +42,7 @@ impl SoundApp {
         self.engine.transport.playing = true;
         self.engine.transport.paused = false;
         self.engine.transport.paused_selection = None;
+        self.paused_play_range = None;
         self.engine.transport.position = from;
         self.last_write_at = i64::MIN;
         // A fresh start resumes the playhead follow: clear a manual hold and
@@ -66,6 +67,7 @@ impl SoundApp {
         self.engine.transport.playing = false;
         self.engine.transport.paused = false;
         self.engine.transport.paused_selection = None;
+        self.paused_play_range = None;
         self.engine.transport.recording = false;
         self.follow_stopped_position();
     }
@@ -127,6 +129,9 @@ impl SoundApp {
         self.engine.transport.recording = false;
         let pos = self.engine.transport.position;
         self.engine.session_mut().edit.playhead = pos;
+        // Insertion Follows Playback is about to turn the selection into a point: keep the range
+        // that was playing, so a resume still loops or ends where it did.
+        self.paused_play_range = Some(self.engine.session().edit.selection);
         // The same follow-up as Stop: Insertion Follows Playback and After Playback scrolling.
         self.follow_stopped_position();
         // Remember the selection as it stands now (Insertion Follows Playback may have moved
@@ -436,13 +441,19 @@ impl SoundApp {
     /// Play from the selection, honouring loop playback and selection end.
     /// After Pause, continue from the playhead instead of restarting the selection.
     pub fn play_from_selection(&mut self) {
+        let paused = self.engine.is_paused();
         let s = self.engine.session();
-        let sel = s.edit.selection;
+        let mut sel = s.edit.selection;
         let preroll = if s.edit.pre_post_roll { s.edit.pre_roll } else { 0 };
         let postroll = if s.edit.pre_post_roll { s.edit.post_roll } else { 0 };
         // Paused and the selection untouched since: continue from the playhead. A click or a new
         // range after the pause plays from there instead (below).
-        if self.engine.is_paused() {
+        if paused {
+            // The range that was playing at Pause, even when the insertion has since followed
+            // the playhead and the selection is only a point.
+            if let Some(range) = self.paused_play_range {
+                sel = range;
+            }
             let from = self.engine.transport.position.max(0);
             // A playhead past the end of the selection is outside its loop, which would send
             // the first block back to the loop start: play on from it without looping.
@@ -547,6 +558,7 @@ impl SoundApp {
                         if sel.start == at {
                             self.engine.transport.paused = false;
                             self.engine.transport.paused_selection = None;
+                            self.paused_play_range = None;
                         } else {
                             self.engine.transport.paused_selection = Some(sel);
                         }

@@ -298,6 +298,31 @@ fn pause_follows_the_stop_options_for_the_insertion() {
 }
 
 #[test]
+fn resuming_after_the_insertion_followed_the_pause_still_loops() {
+    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    app.run("options.loop_playback", json!({"value": true})).unwrap();
+    app.run("options.insertion_follows_playback", json!({"value": true})).unwrap();
+    let range = soundcraft_time::Range::new(0, 96_000);
+    app.run("edit.select", json!({"start": range.start, "end": range.end})).unwrap();
+    app.run("transport.play", json!({})).unwrap();
+    app.handle_transport(0.25);
+    app.run("transport.toggle", json!({})).unwrap();
+    app.handle_transport(0.0);
+    let paused_at = app.position();
+    assert!(paused_at > 0 && paused_at < range.end);
+    assert_eq!(app.engine.session().edit.selection, soundcraft_time::Range::point(paused_at));
+    assert!(app.engine.is_paused());
+    app.run("transport.toggle", json!({})).unwrap();
+    app.handle_transport(0.0);
+    assert!(app.is_playing());
+    assert_eq!(app.play_loop, Some(range), "the resume loops the range that was paused");
+    // Well past the original end: the playhead wrapped instead of running on.
+    app.handle_transport(3.0);
+    assert!(app.is_playing());
+    assert!(app.position() < range.end, "playback wrapped inside the loop, at {}", app.position());
+}
+
+#[test]
 fn resuming_past_the_loop_end_keeps_the_paused_position() {
     let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
     app.run("options.loop_playback", json!({"value": true})).unwrap();
