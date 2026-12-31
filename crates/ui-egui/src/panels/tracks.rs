@@ -339,7 +339,17 @@ pub fn tracks_and_groups(app: &mut SoundApp, ui: &mut Ui, window: crate::MainWin
                 && !crate::widgets::context_menu_by_key(&resp)
                 && !crate::panels::palette_retarget(app, crate::panels::PaletteTarget::Groups, id)
             {
-                let _ = app.run("track.group_toggle", json!({"group": id}));
+                // A double click selects the group's tracks: its second click also takes back what the first did to a
+                // suspended group.
+                let resumes = resp.id.with("resumes");
+                let resume = if resp.double_clicked() {
+                    ui.data_mut(|d| d.remove_temp::<bool>(resumes)).unwrap_or(false)
+                } else {
+                    let now = app.engine.group_resumes(soundcraft_model::GroupId(id));
+                    ui.data_mut(|d| d.insert_temp(resumes, now));
+                    false
+                };
+                let _ = app.run("track.group_toggle", json!({"group": id, "resume": resume}));
             }
             let members: Vec<u64> =
                 app.engine.session().groups.iter().find(|g| g.id.0 == id).map(|g| g.members.iter().map(|m| m.0).collect()).unwrap_or_default();

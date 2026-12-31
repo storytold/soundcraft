@@ -1833,6 +1833,10 @@ impl AudioState {
     /// Fill a part of an interleaved device buffer of `device_frames` frames, whose parts are all
     /// filled in one device callback: no input arrives between them.
     pub(crate) fn fill_part(&mut self, out: &mut [f32], channels: usize, device_frames: usize) {
+        if let Some(at) = self.callback_at.filter(|_| self.chunk_offset == 0) {
+            let latency = &self.shared.output_latency;
+            latency.clock.asked_for(device_frames, at, latency.last_report());
+        }
         let mut unplayable: soundcraft_mix::OutputMask = [0; soundcraft_mix::MAX_HARDWARE_CHANNELS / 64];
         for (bits, word) in unplayable.iter_mut().zip(&self.shared.unplayable) {
             *bits = word.load(Ordering::Relaxed);
@@ -1841,6 +1845,13 @@ impl AudioState {
         self.fill_session(out, channels, device_frames);
         let main = self.mix.main_device_outputs(channels.max(1));
         self.preview.mix(&self.shared.preview, out, channels, main);
+        // Only a quiet, stopped device can send a measurement. Work after the mix so
+        // the signal cannot enter a track, meter, send, print or recorded take.
+        if let Some(at) = self.callback_at {
+            self.shared.probe.send(at, device_frames, channels, out, || {
+                !self.playing && !self.recording && !soundcraft_mix::monitors_audio_input(&self.session, self.input.is_some())
+            });
+        }
     }
 
     /// The session's part of it: silence while nothing plays or is monitored.

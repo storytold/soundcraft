@@ -83,8 +83,6 @@ pub struct Devices {
     open_midi: Box<dyn Fn(Vec<String>) -> MidiInputs>,
     open_output: fn(&Engine) -> Player,
     open_input: Box<dyn Fn() -> Result<Recorder, String>>,
-    /// Whether audio tracks record.
-    records_audio: bool,
     stop: StopSwitch,
     /// The most `seconds` a command takes.
     longest: f64,
@@ -123,16 +121,9 @@ impl Devices {
             open_midi: Box::new(open),
             open_output: default_output,
             open_input: Box::new(Recorder::open),
-            records_audio: false,
             stop: StopSwitch::default(),
             longest: MAX_SECONDS,
         }
-    }
-
-    /// Devices that also record audio, from the default input.
-    pub fn with_audio_input(mut self) -> Devices {
-        self.records_audio = true;
-        self
     }
 
     /// Devices whose commands `stop` ends.
@@ -224,12 +215,7 @@ impl Devices {
         let seconds = seconds(id, p, self.longest)?;
         let refused = |why: &str| Err(EngineError::Disabled(id.into(), why.into()));
         if e.session().tracks.iter().any(|t| t.mixer.record_arm && !t.inactive && t.kind == soundcraft_model::TrackKind::Audio) {
-            if self.records_audio {
-                return audio::record(self, e, id, seconds);
-            }
-            return refused(
-                "an audio track is record-enabled, and recording audio needs the open SoundCraft window: without it only MIDI and instrument tracks record",
-            );
+            return audio::record(self, e, id, seconds);
         }
         if !soundcraft_engine::io::records_midi(e) {
             return refused("no audio, MIDI or instrument track is record-enabled (`mix.record_arm`)");
@@ -532,7 +518,7 @@ mod tests {
         }
         e.execute("track.new", &json!({"name": "Voice", "kind": "audio", "format": "mono"})).unwrap();
         e.execute("mix.record_arm", &json!({"track": "Voice", "value": true})).unwrap();
-        assert!(record(&mut e, json!({"seconds": 1})).contains("audio track"));
+        assert!(record(&mut e, json!({"seconds": 1})).contains("audio and MIDI tracks"));
         let short = keyboard(|_| {}).1.at_most(5.0).execute(&mut e, "transport.record", &json!({"seconds": 6}));
         assert!(short.unwrap().unwrap_err().to_string().contains("at most 5"));
         assert!(record(&mut Engine::default(), json!({"seconds": 1})).contains("record-enabled"));

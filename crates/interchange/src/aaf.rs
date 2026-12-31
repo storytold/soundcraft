@@ -175,6 +175,12 @@ pub enum MediaError {
 /// to resolve, confine and relink it.
 pub trait MediaResolver {
     fn resolve(&mut self, locator: &Path) -> std::result::Result<MediaInfo, MediaError>;
+
+    /// Whether the host can convert this WAV to `rate`. One it can't is left out of the plan.
+    fn converts(&self, wav: &Media, rate: u32) -> bool {
+        let _ = (wav, rate);
+        true
+    }
 }
 
 pub struct AafOptions<'a> {
@@ -1236,6 +1242,7 @@ pub fn read_aaf<F: Read + Seek>(file: F, options: &AafOptions, media: &mut dyn M
         warnings: b.warnings,
     };
     plan.settle_rate(options.session_rate);
+    plan.leave_out_unconverted(|wav, rate| media.converts(wav, rate));
     plan.settle_layouts()?;
     Ok(plan)
 }
@@ -1407,6 +1414,7 @@ fn turnover_plan(cut: turnover::Turnover, options: &AafOptions, media: &mut dyn 
         warnings,
     };
     plan.settle_rate(options.session_rate);
+    plan.leave_out_unconverted(|wav, rate| media.converts(wav, rate));
     plan.settle_layouts()?;
     let mut kept: HashMap<String, usize> = HashMap::new();
     for c in plan.tracks.iter().flat_map(|t| &t.clips) {

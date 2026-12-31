@@ -155,7 +155,7 @@ impl Read for ClientInput {
 /// The devices for `run` and `script`.
 pub(crate) fn new() -> Devices {
     #[cfg(feature = "devices")]
-    return Devices::default().with_audio_input().stopped_by(STOP.clone());
+    return Devices::default().stopped_by(STOP.clone());
     #[cfg(not(feature = "devices"))]
     Devices::default()
 }
