@@ -460,18 +460,23 @@ fn tempo_ops(app: &mut SoundApp, ctx: &egui::Context) {
     let window =
         egui::Window::new(crate::localization::text("Tempo Operations")).id(egui::Id::unique("Tempo Operations")).default_size(vec2(360.0, 200.0));
     crate::os_dialog::tool(ctx, window, &mut open, "Tempo Operations", crate::os_dialog::Size::Free(vec2(360.0, 200.0), egui::Vec2::ZERO), |ui| {
-        egui::ComboBox::from_label(crate::localization::text("Curve")).selected_text(crate::localization::text(&app.ops.tempo_curve)).show_ui(
-            ui,
-            |ui| {
+        crate::widgets::value_box(egui::ComboBox::from_label(crate::localization::text("Curve")))
+            .selected_text(crate::localization::text(&app.ops.tempo_curve))
+            .show_ui(ui, |ui| {
                 for c in ["constant", "linear", "parabolic", "s-curve", "scale", "stretch"] {
                     ui.selectable_value(&mut app.ops.tempo_curve, c.to_string(), crate::localization::text(c));
                 }
-            },
-        );
-        ui.add(egui::DragValue::new(&mut app.ops.tempo_start).range(5.0..=999.0).prefix(crate::localization::text("start bpm ")))
-            .accessible_name(crate::localization::text("Start tempo (BPM)"));
-        ui.add(egui::DragValue::new(&mut app.ops.tempo_end).range(5.0..=999.0).prefix(crate::localization::text("end bpm ")))
-            .accessible_name(crate::localization::text("End tempo (BPM)"));
+            });
+        ui.add(
+            crate::widgets::value_box(egui::DragValue::new(&mut app.ops.tempo_start))
+                .range(5.0..=999.0)
+                .prefix(crate::localization::text("start bpm ")),
+        )
+        .accessible_name(crate::localization::text("Start tempo (BPM)"));
+        ui.add(
+            crate::widgets::value_box(egui::DragValue::new(&mut app.ops.tempo_end)).range(5.0..=999.0).prefix(crate::localization::text("end bpm ")),
+        )
+        .accessible_name(crate::localization::text("End tempo (BPM)"));
         ui.label(
             egui::RichText::new(crate::localization::text(
                 "Applies across the edit selection (constant: at the insertion point; scale: factor = end / start; stretch: factor = start / end).",
@@ -500,29 +505,32 @@ fn time_ops(app: &mut SoundApp, ctx: &egui::Context) {
     let window =
         egui::Window::new(crate::localization::text("Time Operations")).id(egui::Id::unique("Time Operations")).default_size(vec2(360.0, 200.0));
     crate::os_dialog::tool(ctx, window, &mut open, "Time Operations", crate::os_dialog::Size::Free(vec2(360.0, 200.0), egui::Vec2::ZERO), |ui| {
-        egui::ComboBox::from_label(crate::localization::text("Operation")).selected_text(crate::localization::text(&app.ops.time_op)).show_ui(
-            ui,
-            |ui| {
+        crate::widgets::value_box(egui::ComboBox::from_label(crate::localization::text("Operation")))
+            .selected_text(crate::localization::text(&app.ops.time_op))
+            .show_ui(ui, |ui| {
                 for c in ["insert", "cut", "change meter", "move song start"] {
                     ui.selectable_value(&mut app.ops.time_op, c.to_string(), crate::localization::text(c));
                 }
-            },
-        );
+            });
         match app.ops.time_op.as_str() {
             "change meter" => {
                 ui.horizontal(|ui| {
-                    ui.add(egui::DragValue::new(&mut app.ops.meter_num).range(1..=64)).accessible_name(crate::localization::text("Meter numerator"));
+                    ui.add(crate::widgets::value_box(egui::DragValue::new(&mut app.ops.meter_num)).range(1..=64))
+                        .accessible_name(crate::localization::text("Meter numerator"));
                     ui.label(crate::localization::text("/"));
-                    let den = egui::ComboBox::from_id_salt("den").selected_text(app.ops.meter_den.to_string()).show_ui(ui, |ui| {
-                        for d in [2u32, 4, 8, 16] {
-                            ui.selectable_value(&mut app.ops.meter_den, d, d.to_string());
-                        }
-                    });
+                    let den = crate::widgets::value_box(egui::ComboBox::from_id_salt("den")).selected_text(app.ops.meter_den.to_string()).show_ui(
+                        ui,
+                        |ui| {
+                            for d in [2u32, 4, 8, 16] {
+                                ui.selectable_value(&mut app.ops.meter_den, d, d.to_string());
+                            }
+                        },
+                    );
                     den.response.accessible_name(crate::localization::text("Meter denominator"));
                 });
             }
             "insert" => {
-                ui.add(egui::DragValue::new(&mut app.ops.time_seconds).range(0.0..=3600.0).suffix(" s"))
+                ui.add(crate::widgets::value_box(egui::DragValue::new(&mut app.ops.time_seconds)).range(0.0..=3600.0).suffix(" s"))
                     .accessible_name(crate::localization::text("Time (seconds)"));
             }
             _ => {
@@ -566,21 +574,22 @@ fn midi_ops(app: &mut SoundApp, ctx: &egui::Context) {
     let window =
         egui::Window::new(crate::localization::text("MIDI Operations")).id(egui::Id::unique("MIDI Operations")).default_size(vec2(360.0, 220.0));
     crate::os_dialog::tool(ctx, window, &mut open, "MIDI Operations", crate::os_dialog::Size::Free(vec2(360.0, 220.0), egui::Vec2::ZERO), |ui| {
-        egui::ComboBox::from_label(crate::localization::text("Operation")).selected_text(crate::localization::text(&app.ops.midi_op)).show_ui(
-            ui,
-            |ui| {
+        crate::widgets::value_box(egui::ComboBox::from_label(crate::localization::text("Operation")))
+            .selected_text(crate::localization::text(&app.ops.midi_op))
+            .show_ui(ui, |ui| {
                 for c in ["quantize", "transpose", "change velocity", "change duration", "humanize", "flatten performance", "restore performance"] {
                     ui.selectable_value(&mut app.ops.midi_op, c.to_string(), crate::localization::text(c));
                 }
-            },
-        );
+            });
         match app.ops.midi_op.as_str() {
             "quantize" => {
-                egui::ComboBox::from_label(crate::localization::text("Grid")).selected_text(app.ops.quant_grid.clone()).show_ui(ui, |ui| {
-                    for g in ["1/4", "1/8", "1/8t", "1/16", "1/16t", "1/32"] {
-                        ui.selectable_value(&mut app.ops.quant_grid, g.to_string(), g);
-                    }
-                });
+                crate::widgets::value_box(egui::ComboBox::from_label(crate::localization::text("Grid")))
+                    .selected_text(app.ops.quant_grid.clone())
+                    .show_ui(ui, |ui| {
+                        for g in ["1/4", "1/8", "1/8t", "1/16", "1/16t", "1/32"] {
+                            ui.selectable_value(&mut app.ops.quant_grid, g.to_string(), g);
+                        }
+                    });
                 crate::widgets::add_slider(
                     ui,
                     egui::Slider::new(&mut app.ops.quant_strength, 0.0..=100.0).text(crate::localization::text("Strength %")),
@@ -595,27 +604,34 @@ fn midi_ops(app: &mut SoundApp, ctx: &egui::Context) {
             }
             "change duration" => {
                 let current = DURATION_MODES.iter().find(|(mode, _)| *mode == app.ops.duration_mode).unwrap_or(&DURATION_MODES[0]).1;
-                egui::ComboBox::from_label(crate::localization::text("Change")).selected_text(crate::localization::text(current)).show_ui(ui, |ui| {
-                    for (mode, label) in DURATION_MODES {
-                        ui.selectable_value(&mut app.ops.duration_mode, mode.to_string(), crate::localization::text(label));
-                    }
-                });
+                crate::widgets::value_box(egui::ComboBox::from_label(crate::localization::text("Change")))
+                    .selected_text(crate::localization::text(current))
+                    .show_ui(ui, |ui| {
+                        for (mode, label) in DURATION_MODES {
+                            ui.selectable_value(&mut app.ops.duration_mode, mode.to_string(), crate::localization::text(label));
+                        }
+                    });
                 match app.ops.duration_mode.as_str() {
                     "set" => {
-                        egui::ComboBox::from_label(crate::localization::text("Length")).selected_text(app.ops.duration_note.clone()).show_ui(
-                            ui,
-                            |ui| {
+                        crate::widgets::value_box(egui::ComboBox::from_label(crate::localization::text("Length")))
+                            .selected_text(app.ops.duration_note.clone())
+                            .show_ui(ui, |ui| {
                                 for (note, _) in NOTE_LENGTHS {
                                     ui.selectable_value(&mut app.ops.duration_note, note.to_string(), note);
                                 }
-                            },
-                        );
+                            });
                     }
                     "legato" => {
-                        ui.add(egui::Slider::new(&mut app.ops.duration_gap, 0..=480).text(crate::localization::text("Gap (ticks)")));
+                        crate::widgets::add_slider(
+                            ui,
+                            egui::Slider::new(&mut app.ops.duration_gap, 0..=480).text(crate::localization::text("Gap (ticks)")),
+                        );
                     }
                     _ => {
-                        ui.add(egui::Slider::new(&mut app.ops.duration_scale, 10.0..=400.0).text(crate::localization::text("Length %")));
+                        crate::widgets::add_slider(
+                            ui,
+                            egui::Slider::new(&mut app.ops.duration_scale, 10.0..=400.0).text(crate::localization::text("Length %")),
+                        );
                     }
                 }
             }
@@ -863,7 +879,7 @@ fn midi_offset_row(
                 let speed = if own_drag { rate.samples(0.001) as f64 / 4.0 } else { 1.0 };
                 // An offset from a session file can lie outside the range: only one entered here is held to it.
                 let field = egui::DragValue::new(&mut value).range(-limit..=limit).clamp_existing_to_range(false);
-                ui.add(field.speed(speed).update_while_editing(false))
+                ui.add(crate::widgets::value_box(field).speed(speed).update_while_editing(false))
             })
             .inner
         })

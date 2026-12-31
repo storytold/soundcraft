@@ -811,8 +811,8 @@ pub(crate) fn play_button(app: &mut SoundApp, ui: &mut Ui, size: egui::Vec2, fac
     let (r, resp) = ui.allocate_exact_size(size, Sense::click());
     let name = crate::localization::text(if looped { "Play (Loop Playback)" } else { "Play" });
     resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), playing, name));
-    (face.paint)(ui.painter(), r, &resp, if playing { Color32::from_rgb(40, 90, 50) } else { (face.off)(&resp) });
-    let ink = if playing { Color32::from_rgb(120, 255, 140) } else { t.counter_text };
+    (face.paint)(ui.painter(), r, &resp, if playing { t.play_on } else { (face.off)(&resp) });
+    let ink = if playing { t.play_on_mark } else { t.counter_text };
     if looped {
         icons::draw(ui.painter(), r, "loop", ink);
         icons::draw(ui.painter(), Rect::from_center_size(r.center(), vec2(12.0, 10.0)), "play", ink);
@@ -898,7 +898,7 @@ fn transport(app: &mut SoundApp, ui: &mut Ui) {
         // macOS gives Cmd+Space to Spotlight unless the user frees it, so name F12 first.
         let name = tip_with("Record (F12 or Cmd+Space)", "transport.record", Some("F12"), mac);
         let resp = keys::button(id, &name).selected(recording).show_at(&mut top, r).response;
-        face(ui.painter(), r, &resp, if recording { Color32::from_rgb(110, 30, 30) } else { off_fill(&t, resp.hovered()) }, corners);
+        face(ui.painter(), r, &resp, if recording { t.record_on } else { off_fill(&t, resp.hovered()) }, corners);
         show_focus_round(ui.painter(), r, corners, &resp);
         icons::draw(ui.painter(), r.shrink(3.0), "record", t.rec);
         if let Some(why) = app.record_hint() {
