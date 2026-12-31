@@ -139,6 +139,7 @@ impl SoundApp {
     }
 
     pub(crate) fn run_detached_export(&mut self, id: &str, params: &serde_json::Value) -> Result<serde_json::Value, String> {
+        let status_before = self.ui.status.clone();
         self.take_editor_edits_for_export();
         let (mut exporter, unread) = self.export_engine_checked();
         exporter.keep_saved_copy();
@@ -151,8 +152,10 @@ impl SoundApp {
                 self.say_warning(id, reply);
                 crate::bounce::explain_what_is_missing(self, reply);
                 self.report_settings_not_saved(id, &unread, reply);
+                self.tell_unasked_settings(id, &status_before, reply);
             }
             Err(error) => {
+                self.unasked.clear();
                 self.ui.say(crate::localization::error_text(error));
                 log::warn!("{id}: {error}");
             }
