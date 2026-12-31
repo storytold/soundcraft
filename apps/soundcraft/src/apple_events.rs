@@ -365,12 +365,12 @@ mod tests {
         }
     }
 
-    /// Answers the Save Changes question with Don't Save, as its button does: the action it
-    /// carries on with runs, and an open is told that the changes may go.
+    /// Answers the Save Changes question with Don't Save, authorizing session replacement before
+    /// running the pending action.
     fn dont_save(app: &mut SoundApp) {
         let Some(Dialog::SaveChanges { then: (cmd, mut params) }) = app.dialogs.open.take() else { panic!("no Save Changes question") };
-        if cmd == "session.open" {
-            params["replace"] = json!(true);
+        if let (true, serde_json::Value::Object(map)) = (matches!(cmd.as_str(), "session.new" | "session.open" | "session.close"), &mut params) {
+            map.insert("replace".into(), json!(true));
         }
         app.run(&cmd, params).unwrap();
     }

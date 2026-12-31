@@ -42,6 +42,7 @@ fn main() {
 /// A CLAP plugin hands over its start values with the first block, long after its window opened.
 fn a_window_opened_before_the_first_play_leaves_the_stored_value(id: &str, kind: &str, param: &str, closed_again: bool) {
     let (mut h, _dir) = saved_and_opened(id, kind, param);
+    let opened = h.state().engine.session_arc();
     settle(&mut h);
     let track = h.state().engine.session().tracks[0].id;
     let slot = if kind == "instrument" { soundcraft_mix::INSTRUMENT_SLOT } else { 0 };
@@ -57,7 +58,17 @@ fn a_window_opened_before_the_first_play_leaves_the_stored_value(id: &str, kind:
     settle(&mut h);
     assert!(h.state().player().unwrap().position() > 0, "it plays");
     assert_eq!(values(&h, param), vec![Some(0.5)], "{id}: playing with its window open keeps the stored value");
-    assert!(!h.state().engine.is_dirty(), "{id}: playing a song is not a change");
+    let changed = changes(&opened, h.state().engine.session());
+    assert!(!h.state().engine.is_dirty(), "{id}: playing a song is not a change, closed again: {closed_again}, {changed:#?}");
+}
+
+/// What differs between two sessions, for a message: the lines only one of them has.
+fn changes(before: &soundcraft_model::Session, now: &soundcraft_model::Session) -> Vec<String> {
+    let lines = |s| serde_json::to_string_pretty(s).unwrap().lines().map(str::to_string).collect::<Vec<_>>();
+    let (before, now) = (lines(before), lines(now));
+    let gone = before.iter().filter(|l| !now.contains(l)).map(|l| format!("- {}", l.trim()));
+    let new = now.iter().filter(|l| !before.contains(l)).map(|l| format!("+ {}", l.trim()));
+    gone.chain(new).collect()
 }
 
 /// "Mode" is set in SoundCraft's own panel right after opening, and moves the gain once a block runs.

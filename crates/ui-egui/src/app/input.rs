@@ -323,8 +323,13 @@ impl SoundApp {
         // The files of the response this drop loads: a true-stereo set is four, usually dropped
         // together. Taken or refused, none of them is left to the shell, which would import it.
         let mut response: Vec<std::path::PathBuf> = Vec::new();
-        for (file, pos) in std::mem::take(&mut self.pending_drops) {
-            if response.iter().any(|part| part == file.path()) {
+        let mut drops = std::mem::take(&mut self.pending_drops).into_iter();
+        while let Some((file, pos)) = drops.next() {
+            let in_response = |file: &std::path::Path| response.iter().any(|part| part == file);
+            // (false again with the last one)
+            self.imports.more_dropped =
+                drops.as_slice().iter().any(|(next, _)| crate::edit_window::file_drop::placeable(next.path()) && !in_response(next.path()));
+            if in_response(file.path()) {
                 continue;
             }
             // As before, one dropped audio file goes to the window or track under the pointer;

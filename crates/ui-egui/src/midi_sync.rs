@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct Compensation {
     /// Delay MIDI and instrument tracks' external output by the audio output latency and the
     /// mixer's plug-in delay, so it sounds with the audio.
@@ -412,5 +412,11 @@ mod tests {
         assert!(app.run("ui.midi_output_compensation", json!({"value": "no"})).is_err());
         assert!(!app.ui.midi_sync.compensation.notes);
         assert_eq!(app.run("ui.midi_output_compensation", json!({})).unwrap()["value"], false);
+    }
+
+    #[test]
+    fn compensation_ignores_unknown_fields_like_midi_sync() {
+        let parsed: Compensation = serde_json::from_value(json!({"notes": false, "clock": false})).unwrap();
+        assert!(!parsed.notes);
     }
 }
