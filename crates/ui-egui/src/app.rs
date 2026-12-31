@@ -84,6 +84,7 @@ impl SoundApp {
             input_width: InputWidth::default(),
             low_latency_said: None,
             stop_note: Vec::new(),
+            stopped_take: None,
             lost_refusal: None,
             stall: None,
             lost_output: false,
