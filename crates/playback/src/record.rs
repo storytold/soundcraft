@@ -552,12 +552,19 @@ pub struct Recorder {
     take_inputs: Vec<(TrackId, Vec<usize>)>,
 }
 
-/// One input callback's samples (`data`, interleaved, in the device's sample type): converted to
-/// f32 in `scratch` (allocated with the stream, so nothing allocates here), fed to the monitor, and
-/// captured while armed: before each part of it (`frame` samples to a frame), `first` hears how many
-/// frames into the callback that part starts.
-fn receive_input<T>(data: &[T], frame: usize, scratch: &mut [f32], mon: &InputRing, sh: &Shared, owed: &mut usize, first: impl Fn(usize))
-where
+/// One input callback's samples (`data`, interleaved, in the device's sample type), which came at
+/// `called`: noted on the input's clock, converted to f32 in `scratch` (allocated with the stream, so
+/// nothing allocates here), fed to the monitor, and captured while armed: before each part of it
+/// (`frame` samples to a frame), `first` hears how many frames into the callback that part starts.
+fn receive_input<T>(
+    (data, called): (&[T], Instant),
+    frame: usize,
+    scratch: &mut [f32],
+    mon: &InputRing,
+    sh: &Shared,
+    owed: &mut usize,
+    first: impl Fn(usize),
+) where
     T: cpal::SizedSample,
     f32: cpal::FromSample<T>,
 {
@@ -566,6 +573,7 @@ where
     // The whole delivery, before it is cut to the scratch buffer: the monitor plans its reserve by
     // what the device delivers at once.
     mon.delivery(data.len() / frame);
+    sh.input_latency.clock.brought(data.len() / frame, called);
     for (index, part) in data.chunks(chunk).enumerate() {
         let Some(s) = scratch.get_mut(..part.len()) else { return };
         for (o, x) in s.iter_mut().zip(part) {
@@ -629,7 +637,6 @@ where
             sh.input_latency.observe(crate::latency::input_report(info), data.len() / frame, hz);
             sh.period.store((data.len() / frame) as u64, Ordering::Relaxed);
             let called = std::time::Instant::now();
-            sh.input_latency.clock.brought(data.len() / frame, called);
             let clock = crate::latency::clock_still_usable(shared_clock, device_latency, moved.load(Ordering::Relaxed));
             let captured = crate::latency::capture_clock(info, device_latency, clock);
             // The take's first sample: a part's first frame, captured the reported input latency
@@ -642,7 +649,7 @@ where
                     sh.latch_first_capture(at, captured.map(|c| c + into), latency);
                 }
             };
-            sh.guarded(|| receive_input(data, frame, &mut scratch, &mon, &sh, &mut owed, first));
+            sh.guarded(|| receive_input((data, called), frame, &mut scratch, &mon, &sh, &mut owed, first));
         },
         move |e: cpal::Error| {
             // Possibly the audio thread (see `crate::mark_audio_thread`).
@@ -742,6 +749,18 @@ impl TestInput {
     /// One input callback with this interleaved block, as [`Recorder::feed`].
     pub fn send(&self, block: &[f32]) {
         self.shared.deliver(block, self.channels);
+    }
+
+    /// The input stream's own callback, come at `called` with this block, once the take writer is
+    /// less than half a second behind.
+    #[cfg(test)]
+    pub(crate) fn call(&self, block: &[f32], called: Instant) {
+        let sh = &self.shared;
+        while sh.ring.head.load(Ordering::Acquire) - sh.ring.tail.load(Ordering::Acquire) > 24_000 * self.channels {
+            std::thread::sleep(Duration::from_micros(200));
+        }
+        let monitor = InputRing::new(self.channels, 48_000);
+        receive_input((block, called), self.channels, &mut vec![0.0; block.len()], &monitor, sh, &mut 0, |_| ());
     }
 }
 
@@ -1379,7 +1398,7 @@ fn write_takes(shared: &Shared, mut takes: Vec<TakeWriter>, channels: usize, mut
         shared.ring.pop_all(&mut block);
         let whole = block.len() - block.len() % channels.max(1);
         let came = &block[..whole];
-        let in_time = follower.as_mut().map_or(came, |f| f.follow(came, Instant::now()));
+        let in_time = follower.as_mut().map_or(came, |f| f.follow(came));
         takes.iter_mut().for_each(|t| t.guarded(|t| t.write(in_time, channels)));
         if let Some(f) = &follower {
             // In this order: `Recorder::taken` may count a frame as left out twice, never not at all.
@@ -1938,7 +1957,7 @@ mod tests {
         shared.armed.store(true, Ordering::Release);
         let monitor = InputRing::new(1, 48_000);
         let (mut scratch, mut owed, mut take) = (vec![0.0; 2], 0, Vec::new());
-        receive_input(&data, 1, &mut scratch, &monitor, &shared, &mut owed, |_| ());
+        receive_input((&data, Instant::now()), 1, &mut scratch, &monitor, &shared, &mut owed, |_| ());
         shared.ring.pop_all(&mut take);
         assert_eq!(take, expected);
         // The monitor holds every sample as it came; it plays them once it has its reserve.

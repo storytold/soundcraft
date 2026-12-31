@@ -10246,36 +10246,47 @@ fn a_late_click_recorded_by_another_device_lands_on_itself() {
         tx.send(Cmd::Recording(true, 0)).unwrap();
         tx.send(Cmd::Play { id: 1, from: 0, end: None, looped: None }).unwrap();
         let t0 = Instant::now() + Duration::from_secs(1);
-        let (out_clock, in_clock) = (Arc::<drift::FrameClock>::default(), Arc::<drift::FrameClock>::default());
-        let mut follower = drift::Follower::new((Arc::clone(&in_clock), 48_000), (Arc::clone(&out_clock), 48_000), 1, vec![0]);
+        let path = std::env::temp_dir().join(format!("soundcraft-late-click-{buffer}-{}.wav", std::process::id()));
+        let files = record::TakeFiles {
+            create_parent: true,
+            samples: u64::MAX,
+            part: |first, _| first.to_path_buf(),
+            header: |_, rate, channels, frames| craft_audio::wav_float_header(rate, channels, frames).map_err(std::io::Error::other),
+        };
+        let mut recorder = record::Recorder::without_device(48_000, 1);
+        recorder.follow(Some((Arc::clone(&st.shared.output_latency.clock), 48_000)));
+        recorder.arm(vec![(TrackId(1), vec![0], path.clone())], files).unwrap();
+        let input = recorder.test_input();
         // The input takes a frame of the cable every `step` frames of the output.
         let step = 1.0 / (1.0 + ppm * 1e-6);
         let mut cable = vec![0.0f32; out_delay];
-        let (mut captured_frames, mut take) = (0usize, Vec::new());
+        let (mut captured_frames, mut block) = (0usize, Vec::new());
         for k in 0..(SECONDS * 48_000).div_ceil(buffer) {
             let begins = t0 + frames((k * buffer) as f64);
             st.callback_at = Some(begins);
-            out_clock.asked_for(buffer, begins);
             let mut out = vec![0.0; buffer * 2];
             st.fill(&mut out, 2);
             cable.extend(out.as_chunks::<2>().0.iter().map(|f| f[0]));
             // What the input has captured of it by now, a block at a time.
             while (captured_frames + buffer) as f64 * step <= (k * buffer) as f64 {
                 let delivered = t0 + frames((captured_frames + buffer) as f64 * step);
-                in_clock.brought(buffer, delivered);
-                let block: Vec<f32> = (captured_frames..captured_frames + buffer)
-                    .map(|n| {
-                        let at = n as f64 * step - in_delay as f64;
-                        let (i, part) = (at.floor(), at.fract() as f32);
-                        let frame = |i: f64| if i < 0.0 { 0.0 } else { cable.get(i as usize).copied().unwrap_or(0.0) };
-                        frame(i) * (1.0 - part) + frame(i + 1.0) * part
-                    })
-                    .collect();
-                take.extend_from_slice(follower.follow(&block, delivered));
+                block.clear();
+                block.extend((captured_frames..captured_frames + buffer).map(|n| {
+                    let at = n as f64 * step - in_delay as f64;
+                    let (i, part) = (at.floor(), at.fract() as f32);
+                    let frame = |i: f64| if i < 0.0 { 0.0 } else { cable.get(i as usize).copied().unwrap_or(0.0) };
+                    frame(i) * (1.0 - part) + frame(i + 1.0) * part
+                }));
+                input.call(&block, delivered);
                 captured_frames += buffer;
             }
         }
-        take.extend_from_slice(follower.finish());
+        let told = st.shared.output_latency.clock.read().and_then(|t| t.latency);
+        assert_eq!(told, st.shared.output_latency.last_report(), "a change of the latency is told from a gap by it");
+        let (_, problem) = recorder.finish();
+        assert_eq!(problem, None);
+        let take = craft_audio::decode(&std::fs::read(&path).unwrap(), None).unwrap().1.channels.remove(0);
+        let _ = std::fs::remove_file(&path);
         let captured = latency::Moment { at: t0 - frames(in_delay as f64), clock: None };
         let (heard, output) = st.shared.heard.take_start_heard(0.0, RATE, None, Some(captured), Some(frames(in_delay as f64))).unwrap();
         let offset = latency::placement_offset(heard, captured, RATE, output.map(|o| o + frames(in_delay as f64)));
