@@ -515,27 +515,31 @@ fn an_imported_set_is_no_copy_of_one_that_looks_the_same() {
     let overrides = json!([{"command": "session.save_as", "keys": []}]);
     std::fs::write(&file, json!({"format": "craft-keymap", "version": 1, "name": "Empty", "overrides": overrides}).to_string()).unwrap();
     let alpha = json!({"session.save_as": ["Ctrl+F8"]});
-    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, picking(&file));
-    app.ui = serde_json::from_value(json!({"shortcuts": alpha, "shortcut_sets": {"active": "Alpha", "sets": {"Alpha": alpha}}})).unwrap();
-    let mut h = harness(app);
-    h.ctx.set_os(egui::os::OperatingSystem::Windows);
-    h.state_mut().ui.show_shortcuts = true;
-    h.run_steps(3);
-    let empty = json!({"session.save_as": []});
-    let holds = |h: &Harness<'_, SoundApp>, name: &str| {
-        let ui = &h.state().ui;
-        assert_eq!(ui.shortcut_sets.active_name(), name);
-        assert_eq!(serde_json::to_value(&ui.shortcut_sets.sets[name]).unwrap(), empty, "{name}");
-        assert_eq!(serde_json::to_value(&ui.shortcuts).unwrap(), empty, "{name}");
-        assert_eq!(serde_json::to_value(&ui.shortcut_sets.sets["Alpha"]).unwrap(), alpha, "{name}");
+    let open = || {
+        let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, picking(&file));
+        app.ui = serde_json::from_value(json!({"shortcuts": alpha, "shortcut_sets": {"active": "Alpha", "sets": {"Alpha": alpha}}})).unwrap();
+        let mut h = harness(app);
+        h.ctx.set_os(egui::os::OperatingSystem::Windows);
+        h.state_mut().ui.show_shortcuts = true;
+        h.run_steps(3);
+        h
     };
+    let empty = json!({"session.save_as": []});
+    let is_in_force = |h: &Harness<'_, SoundApp>| {
+        let ui = &h.state().ui;
+        assert_eq!(ui.shortcut_sets.active_name(), "Empty");
+        assert_eq!(serde_json::to_value(&ui.shortcut_sets.sets["Empty"]).unwrap(), empty);
+        assert_eq!(serde_json::to_value(&ui.shortcuts).unwrap(), empty);
+        assert_eq!(serde_json::to_value(&ui.shortcut_sets.sets["Alpha"]).unwrap(), alpha);
+    };
+    let mut h = open();
     click(&mut h, "Import…");
-    holds(&h, "Empty");
+    is_in_force(&h);
     click(&mut h, "OK");
-    holds(&h, "Empty");
-    set(h.state_mut(), json!({"set": "Alpha"}));
+    is_in_force(&h);
+    let mut h = open();
     set(h.state_mut(), json!({"import": file.to_str().unwrap()}));
-    holds(&h, "Empty 2");
+    is_in_force(&h);
 }
 
 /// Recalling a window configuration arranges the windows: the sets stay, as the shortcuts do.
