@@ -311,25 +311,68 @@ pub(crate) fn curve_for_clip(
     out
 }
 
+/// The place in `to` of the bar and beat that is at `at` in `from`, wherever between two ticks it is. What is on the sample
+/// of a tick there is on the sample of that tick here: a sample off a bar line is several at a slower tempo.
+fn at_same_beat(at: Samples, from: TimeCtx<'_>, to: TimeCtx<'_>) -> Samples {
+    let whole = from.ticks(at);
+    if from.tempo.tick_to_samples(whole, from.sr) == at {
+        return to.tempo.tick_to_samples(whole, to.sr).clamp(-MAX_POSITION, MAX_POSITION);
+    }
+    let ticks = from.tempo.samples_to_ticks_f(at, from.sr);
+    let tick = ticks.floor();
+    let [before, after] = [0, 1].map(|n| to.tempo.tick_to_samples((tick as i64).saturating_add(n), to.sr));
+    let place = before as f64 + (ticks - tick) * after.saturating_sub(before) as f64;
+    soundcraft_time::to_samples(place).clamp(-MAX_POSITION, MAX_POSITION)
+}
+
+/// Puts a MIDI track from a session with the time of `from` on the bars and beats it has there: its clips, with their
+/// length and fades, and its automation. Its notes count ticks, so they play at the tempo of `to` in any case, and a clip
+/// that kept its length in samples would end before its last notes at a slower tempo.
+pub(crate) fn midi_track_at_same_beats(tr: &mut soundcraft_model::Track, from: TimeCtx<'_>, to: TimeCtx<'_>) {
+    let place = |at: Samples| at_same_beat(at, from, to);
+    for lane in &mut tr.automation {
+        // A ramp over a tempo change gets a point there, or the notes in it would play at other levels.
+        lane.points = with_tempo_points(&lane.points, &lane.param, (from, 0), (to, 0));
+        place_points(&mut lane.points, |p| &mut p.at, place);
+    }
+    tr.playlists.iter_mut().for_each(|pl| drop_collapsed(&mut pl.clips, place));
+    for c in tr.playlists.iter_mut().flat_map(|pl| &mut pl.clips) {
+        let (start, end) = (c.start, c.end());
+        c.start = place(start);
+        let into_clip = |at: Samples| place(start.saturating_add(at)).saturating_sub(place(start));
+        c.fade_out.len = place(end).saturating_sub(place(end.saturating_sub(c.fade_out.len)));
+        c.fade_in.len = into_clip(c.fade_in.len);
+        c.sync_point = into_clip(c.sync_point);
+        place_points(&mut c.gain_env, |(at, _)| at, into_clip);
+        c.length = place(end).saturating_sub(c.start).max(1);
+        c.clamp_fades();
+        c.sync_point = c.sync_point.clamp(0, c.length);
+    }
+}
+
 /// Drops the clips of one playlist or lane, at `from` Hz, that [`clip_at_rate`] could not give a place at `to` Hz: one
 /// shorter than a sample there, followed by a clip that begins on its sample or before it. The one sample that
 /// [`clip_at_rate`] gives such a clip would lie under the next clip, which the model does not allow. Clips that overlapped
 /// before, as over a crossfade, are not counted as followers. Call it before the clips are converted.
 pub(crate) fn drop_collapsed_at_rate(clips: &mut Vec<Clip>, from: u32, to: u32) {
-    if from == to {
-        return;
+    if from != to {
+        drop_collapsed(clips, |at| at_rate(at, from, to));
     }
+}
+
+/// [`drop_collapsed_at_rate`] for clips whose times go where `place` puts them.
+fn drop_collapsed(clips: &mut Vec<Clip>, place: impl Fn(Samples) -> Samples) {
     let mut order: Vec<usize> = (0..clips.len()).collect();
     order.sort_by_key(|&i| clips[i].start);
     let mut dropped = HashSet::new();
     for (n, &i) in order.iter().enumerate() {
         let c = &clips[i];
-        let start = at_rate(c.start, from, to);
-        if at_rate(c.end(), from, to) > start {
+        let start = place(c.start);
+        if place(c.end()) > start {
             continue;
         }
         let next = order[n + 1..].iter().map(|&j| &clips[j]).find(|d| d.start >= c.end());
-        if next.is_some_and(|d| at_rate(d.start, from, to) <= start) {
+        if next.is_some_and(|d| place(d.start) <= start) {
             dropped.insert(i);
         }
     }
