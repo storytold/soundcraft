@@ -56,6 +56,29 @@ fn a_clip_group_brings_the_clip_effects_along() {
 }
 
 #[test]
+fn a_clip_group_brings_the_step_swing_along() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("keys.scgrp");
+    let mut e = demo_engine();
+    let keys = clips(&e, "Keys")[0].id;
+    e.execute("midi.step_swing", &json!({"clip": keys.0, "amount": 60})).unwrap();
+    export(&mut e, &path, &[keys]);
+    let written = std::fs::read_to_string(&path).unwrap();
+    let mut file: Value = serde_json::from_str(&written).unwrap();
+    // The second file has a swing that no clip can have.
+    for (swing, kept) in [(60.0, 60), (900.0, 0)] {
+        file["beside"][keys.0.to_string()]["step_swing"] = json!(swing);
+        std::fs::write(&path, file.to_string()).unwrap();
+        let mut n = Engine::default();
+        let r = n.execute("file.import_clip_groups", &json!({"path": path, "at": 0})).unwrap();
+        let id = placed(&n, &r)[0].id.0;
+        assert_eq!(n.execute("midi.step_grid", &json!({"clip": id})).unwrap()["swing"], kept);
+    }
+    let first: Value = serde_json::from_str(&written).unwrap();
+    assert_eq!(first["beside"][keys.0.to_string()]["step_swing"], 60.0, "the export writes it");
+}
+
+#[test]
 fn a_clip_group_brings_the_original_midi_performance_along() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("keys.scgrp");
@@ -244,6 +267,36 @@ fn absurd_beats_and_performances_in_a_clip_group_do_no_harm() {
         let note = &n.session().midi_originals[&here.id.0].notes[0];
         assert!(note.start < i64::MAX && note.length > 0);
     }
+}
+
+/// A file edited by hand can hold any number of settings for a clip, and the mixer visits all of a clip's at every block.
+#[test]
+fn a_clip_group_brings_only_the_clip_effects_the_mixer_reads() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("kick.scgrp");
+    let mut e = demo_engine();
+    let kick = clips(&e, "Kick")[0].id;
+    export(&mut e, &path, &[kick]);
+    let eq = format!("eq.{}", soundcraft_dsp::plugin_info("eq_7band").unwrap().params[0].id);
+    let mut file: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    let mut effects = serde_json::Map::new();
+    effects.insert("gain".into(), json!(1e9));
+    effects.insert(eq.clone(), json!(1.0));
+    for n in 0..5_000 {
+        effects.insert(format!("other.{n}"), json!(1.0));
+    }
+    file["beside"][kick.0.to_string()]["effects"] = Value::Object(effects);
+    std::fs::write(&path, file.to_string()).unwrap();
+
+    let mut n = Engine::default();
+    let r = n.execute("file.import_clip_groups", &json!({"path": path, "at": 0})).unwrap();
+    let id = placed(&n, &r)[0].id.0;
+    let prefix = format!("clip_fx.{id}.");
+    let kept: Vec<_> = n.session().edit.values.iter().filter_map(|(key, value)| Some((key.strip_prefix(&prefix)?, *value))).collect();
+    assert_eq!(kept.len(), 2, "{kept:?}");
+    assert_eq!(n.session().edit.values.get(&format!("{prefix}{eq}")), Some(&1.0));
+    let gain = n.session().edit.values[&format!("{prefix}gain")];
+    assert!(gain > 0.0 && gain < 1e9, "the gain is capped like clip.effects_set does: {gain}");
 }
 
 /// At another tempo the copies of a loop can differ by a sample. They are still one loop.

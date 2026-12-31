@@ -403,6 +403,112 @@ fn automation_follows_shuffle_moves_trims_and_drops() {
 }
 
 #[test]
+fn a_shuffle_move_keeps_the_levels_around_the_lift() {
+    for (ramp, across, closes) in [(true, false, true), (false, true, true), (false, true, false)] {
+        let (mut e, t, ids) = long("shuffle", &[(0, 1000, 0), (1000, 1000, 0), (2000, 1000, 0), (3000, 1000, 0)]);
+        let dest = if across { new_track(&mut e) } else { t };
+        e.session_mut().find_clip_mut(ids[3]).unwrap().time_locked = true;
+        e.session_mut().find_clip_mut(ids[2]).unwrap().time_locked = !closes;
+        let lane = e.session_mut().track_mut(t).unwrap().lane_mut(&AutoParam::Volume);
+        lane.set_point(1500, 0.1);
+        if ramp {
+            lane.set_point(2500, 1.0);
+        }
+        let before = lane.clone();
+        run(&mut e, "edit.move_clips", json!({"clips": [ids[1].0], "by": 1000, "track": dest.0}));
+        let next = if closes { 1000 } else { 2000 };
+        assert_eq!([start(&e, ids[0]), start(&e, ids[2]), start(&e, ids[3])], [0, next, 3000]);
+        let (track, moved) = e.session().find_clip(ids[1]).unwrap();
+        assert_eq!((track, moved.start), (dest, if across { 0 } else { 2000 }));
+        let landed = e.session().track(dest).unwrap().lane(&AutoParam::Volume).unwrap();
+        assert!(landed.points.iter().any(|p| p.at == moved.start + 500 && p.value == 0.1));
+        let after = e.session().track(t).unwrap().lane(&AutoParam::Volume).unwrap();
+        for (old, new) in [(0, 0), (2000, next), (3000, 3000)] {
+            for i in 0..1000 {
+                let expected = before.value_at(old + i, 0.0);
+                let actual = after.value_at(new + i, 0.0);
+                assert!((actual - expected).abs() < 1e-4, "ramp {ramp}, closes {closes}, sample {}: {expected} became {actual}", new + i);
+            }
+        }
+        assert!(e.undo());
+        assert_eq!(e.session().track(t).unwrap().lane(&AutoParam::Volume).unwrap(), &before);
+    }
+}
+
+#[test]
+fn shuffle_insert_keeps_the_neighbours_levels_after_copied_points_land() {
+    for paste in [false, true] {
+        let (mut e, to, _) = long("shuffle", &[(0, 1000, 0), (1000, 1000, 0)]);
+        let from = new_track(&mut e);
+        let s = e.session_mut();
+        let clip = s.new_clip_id();
+        s.track_mut(from).unwrap().playlist_mut().unwrap().clips.push(Clip::audio(clip, "copy", SourceId(8), 0, 0, 1000));
+        set_points(&mut e, to, &[500, 1500]);
+        run(&mut e, "automation.set_point", json!({"track": from.0, "param": "volume", "at": 500, "value": 0.0}));
+        if paste {
+            run(&mut e, "edit.copy", json!({"tracks": [from.0], "start": 0, "end": 1000}));
+            run(&mut e, "edit.paste", json!({"tracks": [to.0], "at": 1000}));
+        } else {
+            run(&mut e, "edit.move_clips", json!({"clips": [clip.0], "track": to.0, "by": 1000, "copy": true}));
+        }
+        assert_eq!(clips(&e, to), [(0, 1000), (1000, 1000), (2000, 1000)]);
+        let lane = e.session().track(to).unwrap().lane(&AutoParam::Volume).unwrap();
+        assert_eq!(lane.value_at(1500, 0.0), 0.0);
+        for at in (0..1000).chain(2000..3000) {
+            assert_eq!(lane.value_at(at, 0.0), -6.0, "paste {paste}, sample {at}");
+        }
+    }
+}
+
+#[test]
+fn shuffle_insert_on_an_unautomated_lane_leaves_the_neighbours_at_the_static_level() {
+    for how in ["paste", "copy", "move"] {
+        let (mut e, to, _) = long("shuffle", &[(0, 1000, 0), (1000, 1000, 0)]);
+        e.session_mut().track_mut(to).unwrap().mixer.volume_db = -3.0;
+        let from = new_track(&mut e);
+        let s = e.session_mut();
+        let clip = s.new_clip_id();
+        s.track_mut(from).unwrap().playlist_mut().unwrap().clips.push(Clip::audio(clip, "in", SourceId(8), 0, 0, 1000));
+        run(&mut e, "automation.set_point", json!({"track": from.0, "param": "volume", "at": 500, "value": -12.0}));
+        if how == "paste" {
+            run(&mut e, "edit.copy", json!({"tracks": [from.0], "start": 0, "end": 1000}));
+            run(&mut e, "edit.paste", json!({"tracks": [to.0], "at": 1000}));
+        } else {
+            run(&mut e, "edit.move_clips", json!({"clips": [clip.0], "track": to.0, "by": 1000, "copy": how == "copy"}));
+        }
+        assert_eq!(clips(&e, to), [(0, 1000), (1000, 1000), (2000, 1000)], "{how}");
+        let lane = e.session().track(to).unwrap().lane(&AutoParam::Volume).unwrap();
+        for at in 0..3000 {
+            let level = if (1000..2000).contains(&at) { -12.0 } else { -3.0 };
+            assert_eq!(lane.value_at(at, 0.0), level, "{how}, sample {at}");
+        }
+        assert!(e.undo());
+        assert!(points(&e, to).is_empty(), "{how}");
+    }
+}
+
+#[test]
+fn shuffle_start_trim_moves_the_automation_and_undo_puts_it_back() {
+    let (mut e, t, ids) = long("shuffle", &[(0, 1000, 0), (1000, 1000, 1000), (2000, 1000, 0)]);
+    set_points(&mut e, t, &[500, 1700, 2500]);
+    run(&mut e, "edit.trim_clip", json!({"clip": ids[1].0, "start": 1400}));
+    assert_eq!(points(&e, t), [500, 1300, 2100], "the points under and after the clip move with its audio");
+    assert!(e.undo());
+    assert_eq!(points(&e, t), [500, 1700, 2500]);
+
+    // The clip's level, set in the trimmed head, holds; undo takes away the points that kept it.
+    let (mut e, t, ids) = long("shuffle", &[(0, 1000, 0), (1000, 1000, 1000), (2000, 1000, 0)]);
+    for (at, value) in [(999, 0.0), (1000, -20.0)] {
+        run(&mut e, "automation.set_point", json!({"track": t.0, "param": "volume", "at": at, "value": value}));
+    }
+    run(&mut e, "edit.trim_clip", json!({"clip": ids[1].0, "start": 1400}));
+    let level = |e: &Engine, at| e.session().track(t).unwrap().lane(&AutoParam::Volume).unwrap().value_at(at, 0.0);
+    assert!(level(&e, 1000) < -19.0 && level(&e, 999) > -1.0, "{:?}", points(&e, t));
+    assert!(e.undo());
+    assert_eq!(points(&e, t), [999, 1000]);
+}
+
+#[test]
 fn shuffle_automation_stops_at_locked_clips_and_needs_automation_follows_edit() {
     let (mut e, t, ids) = long("shuffle", &[(0, 1000, 0), (1000, 1000, 0), (3000, 1000, 0)]);
     e.session_mut().find_clip_mut(ids[2]).unwrap().time_locked = true;
@@ -575,6 +681,61 @@ fn shuffle_clear_by_clip_id_closes_each_gap() {
     }
 }
 
+/// Clear and Cut with `clips` take those clips alone: one that overlaps them on the same track stays whole,
+/// also when only a part of the clip is asked for, and Cut puts none of it on the clipboard.
+#[test]
+fn clear_and_cut_of_given_clips_leave_an_overlapping_clip_whole() {
+    for mode in ["slip", "shuffle"] {
+        for cmd in ["edit.clear", "edit.cut"] {
+            for (range, left) in [(json!({}), vec![]), (json!({"start": 6_000, "end": 8_000}), vec![(0, 6_000), (8_000, 2_000)])] {
+                let (mut e, t, ids) = long(mode, &[(0, 10_000, 0), (5_000, 10_000, 0)]);
+                run(&mut e, "edit.select", json!({"clips": [ids[0].0]}));
+                let mut params = range.clone();
+                params["clips"] = json!([ids[0].0]);
+                run(&mut e, cmd, params);
+                let (_, other) = e.session().find_clip(ids[1]).expect("the other clip stays");
+                assert_eq!(other.length, 10_000, "{mode} {cmd} {range}");
+                let mut kept = clips(&e, t);
+                kept.retain(|c| c.1 != 10_000);
+                if mode == "slip" {
+                    assert_eq!(kept, left, "{cmd} {range}");
+                }
+                assert_eq!(kept.iter().map(|c| c.1).sum::<i64>(), left.iter().map(|c| c.1).sum::<i64>(), "{mode} {cmd} {range}");
+                if cmd == "edit.cut" {
+                    let result = e.execute("edit.paste", &json!({"tracks": [t.0], "at": 50_000})).unwrap();
+                    assert_eq!(result["pasted"], 1, "{mode} {range}: only the clip that was cut");
+                }
+            }
+        }
+    }
+}
+
+/// Cut takes the automation under the clip with it, but not where another clip that stays overlaps it.
+#[test]
+fn cutting_a_clip_by_id_keeps_the_automation_under_an_overlapping_clip() {
+    for mode in ["slip", "shuffle"] {
+        let (mut e, t, ids) = long(mode, &[(0, 10_000, 0), (5_000, 10_000, 0)]);
+        set_points(&mut e, t, &[2_000, 7_000, 12_000]);
+        run(&mut e, "edit.cut", json!({"clips": [ids[1].0]}));
+        // What's before and after the part that went keeps its level, so there is a point at each edge.
+        let left: &[i64] = if mode == "slip" { &[2_000, 7_000, 10_000, 15_000] } else { &[2_000, 7_000, 9_999, 15_000] };
+        assert_eq!(points(&e, t), left, "{mode}");
+    }
+}
+
+/// A locked clip can't be cut, and what was copied before stays on the clipboard.
+#[test]
+fn cutting_a_locked_clip_by_id_keeps_the_clipboard() {
+    let (mut e, t, ids) = long("slip", &[(0, 10_000, 0), (5_000, 10_000, 0)]);
+    run(&mut e, "edit.copy", json!({"tracks": [t.0], "start": 12_000, "end": 15_000}));
+    e.session_mut().find_clip_mut(ids[0]).unwrap().edit_locked = true;
+    let before = clips(&e, t);
+    run(&mut e, "edit.select", json!({"clips": [ids[0].0]}));
+    assert!(e.execute("edit.cut", &json!({"clips": [ids[0].0]})).is_err());
+    assert_eq!(clips(&e, t), before);
+    assert_eq!(e.clipboard.length, 3_000);
+}
+
 #[test]
 fn relative_grid_pastes_land_on_grid_lines_at_any_tempo() {
     let (mut e, t, [a, _]) = engine("relative_grid");
@@ -655,6 +816,9 @@ fn undo_leaves_the_edit_mode_and_shuffle_lock_alone() {
 #[test]
 fn undo_and_redo_leave_the_options_settings_alone() {
     let (mut e, t, _) = engine("slip");
+    // The AFL and PFL solo modes need an AFL/PFL path, an undo step of its own made before the cut.
+    run(&mut e, "setup.io", json!({"action": "create_output", "name": "Phones", "first_channel": 2}));
+    run(&mut e, "setup.afl_pfl_path", json!({"path": "Phones"}));
     let before = clips(&e, t);
     run(&mut e, "edit.cut", json!({"tracks": [t.0], "start": 0, "end": 500}));
     let cut = clips(&e, t);
@@ -662,7 +826,8 @@ fn undo_and_redo_leave_the_options_settings_alone() {
     // Each round gives every Options setting a new value, then undoes or redoes the cut.
     for (round, step, clips_now) in [(0, Engine::undo as fn(&mut Engine) -> bool, &before), (1, Engine::redo, &cut)] {
         let mut changed = std::collections::BTreeSet::new();
-        for spec in soundcraft_engine::command_specs().iter().filter(|s| s.id.starts_with("options.") && !s.undoable) {
+        let is_option = |id: &str| id.starts_with("options.") || id == "video.online";
+        for spec in soundcraft_engine::command_specs().iter().filter(|s| is_option(s.id) && !s.undoable) {
             let p = match (spec.id, round) {
                 ("options.scrolling", 0) => json!({"mode": "center"}),
                 ("options.scrolling", _) => json!({"mode": "page"}),
@@ -1205,6 +1370,146 @@ fn event_time_edits_split_and_move_locked_clips() {
     }
 }
 
+/// Insert Time and Cut Time move the clips on every playlist of a track, not only the one it shows.
+#[test]
+fn event_time_edits_change_every_playlist() {
+    for command in ["event.insert_time", "event.cut_time"] {
+        let (mut e, t, _) = long("slip", &[(0, 48_000, 0), (50_000, 1_000, 0)]);
+        run(&mut e, "track.playlist_duplicate", json!({"track": t.0}));
+        let shown = e.session().track(t).unwrap().active_playlist;
+        run(&mut e, command, json!({"start": 12_000, "end": 36_000}));
+        let track = e.session().track(t).unwrap();
+        assert_eq!(track.active_playlist, shown);
+        let spans: Vec<Vec<_>> = track.playlists.iter().map(|pl| pl.clips.iter().map(|c| (c.start, c.length)).collect()).collect();
+        assert_eq!(spans[0].len(), 3, "{command}: split where the time goes in or out");
+        assert_eq!(spans[0], spans[1], "{command}");
+    }
+}
+
+/// The automation on either side of the time that goes in or out keeps its values, whatever it does in between.
+#[test]
+fn event_time_edits_keep_the_automation_around_them() {
+    let curves: [(&str, &[(i64, f64)]); 5] = [
+        ("volume", &[(0, 0.0), (60_000, -20.0)]),
+        ("volume", &[(20_000, 0.0), (24_000, -20.0)]),
+        ("volume", &[(1_000, -3.0), (11_999, -3.0), (12_000, -9.0), (36_000, -30.0), (40_000, 0.0)]),
+        ("mute", &[(0, 0.0), (20_000, 1.0)]),
+        ("volume", &[(5_000, -6.0)]),
+    ];
+    for (param, points) in curves {
+        for (command, start, by) in [("event.insert_time", 12_000, 24_000), ("event.cut_time", 36_000, -24_000), ("event.cut_time", 24_000, -24_000)]
+        {
+            let (mut e, t, _) = long("slip", &[(0, 60_000, 0)]);
+            for (at, value) in points {
+                run(&mut e, "automation.set_point", json!({"track": t.0, "param": param, "at": at, "value": value}));
+            }
+            let lane = |e: &Engine| e.session().track(t).unwrap().automation.iter().find(|l| l.param.label() == param).unwrap().clone();
+            let before = lane(&e);
+            let range = if by > 0 { (start, start + by) } else { (start + by, start) };
+            run(&mut e, command, json!({"start": range.0, "end": range.1}));
+            let after = lane(&e);
+            let level = |l: &soundcraft_model::AutomationLane, at: i64| l.value_at(at, 0.0);
+            let what = format!("{param} {points:?} {command} {range:?}");
+            for at in (0..range.0).step_by(500).chain([range.0 - 1]).filter(|at| (0..range.0).contains(at)) {
+                assert!((level(&before, at) - level(&after, at)).abs() < 1e-3, "{what}: before it, at {at}");
+            }
+            for at in (start..70_000).step_by(500) {
+                assert!((level(&before, at) - level(&after, at + by)).abs() < 1e-3, "{what}: after it, at {at}");
+            }
+            if points.len() == 1 {
+                assert_eq!(after.points.len(), 1, "a level that never changes needs no more points");
+            }
+        }
+    }
+}
+
+/// Clear and Cut in Shuffle close the gap, and what closes up keeps its automation, whether a range or a clip goes. A locked
+/// clip stays where it is, and so does its automation; right after what goes, it keeps the gap open.
+#[test]
+fn deleting_in_shuffle_keeps_the_automation_of_what_closes_up() {
+    let curves: [&[(i64, f64)]; 3] = [
+        &[(0, 0.0), (100_000, -20.0)],
+        &[(0, 0.0), (15_000, 0.0), (16_000, -20.0)],
+        &[(0, 0.0), (15_000, -20.0), (30_000, -20.0), (45_000, 0.0), (55_000, -10.0)],
+    ];
+    for points in curves {
+        // The clip to lock, if any: the last one, or the one right after what goes.
+        for locked in [None, Some(3), Some(2)] {
+            for (command, select) in
+                [("edit.clear", "range"), ("edit.clear", "clip"), ("edit.cut", "range"), ("edit.cut", "clip"), ("edit.cut", "named")]
+            {
+                let (mut e, t, ids) = long("shuffle", &[(0, 10_000, 0), (10_000, 10_000, 0), (20_000, 20_000, 0), (50_000, 10_000, 0)]);
+                if let Some(id) = locked.and_then(|i: usize| ids.get(i)) {
+                    run(&mut e, "clip.edit_lock", json!({"clips": [id.0]}));
+                }
+                for (at, value) in points {
+                    run(&mut e, "automation.set_point", json!({"track": t.0, "param": "volume", "at": at, "value": value}));
+                }
+                let before = e.session().track(t).unwrap().automation[0].clone();
+                match select {
+                    "range" => run(&mut e, command, json!({"tracks": [t.0], "start": 10_000, "end": 20_000})),
+                    "named" => run(&mut e, command, json!({"clips": [ids[1].0]})),
+                    _ => {
+                        run(&mut e, "edit.select", json!({"clips": [ids[1].0]}));
+                        run(&mut e, command, json!({}))
+                    }
+                };
+                let (third, last) = match locked {
+                    None => (10_000, 40_000),
+                    Some(3) => (10_000, 50_000),
+                    _ => (20_000, 50_000),
+                };
+                assert_eq!(clips(&e, t), [(0, 10_000), (third, 20_000), (last, 10_000)], "{command} {select}");
+                let after = &e.session().track(t).unwrap().automation[0];
+                let same = |old: i64, new: i64| {
+                    let (old_level, level) = (before.value_at(old, 0.0), after.value_at(new, 0.0));
+                    assert!(
+                        (old_level - level).abs() < 1e-3,
+                        "{points:?} locked {locked:?}, {command} {select}: {old} at {old_level}, now {new} at {level}"
+                    );
+                };
+                for at in (0..10_000).step_by(500).chain([9_999]) {
+                    same(at, at);
+                }
+                for at in (20_000..40_000).step_by(500).chain([39_999]) {
+                    same(at, third + at - 20_000);
+                }
+                for at in (50_000..60_000).step_by(500) {
+                    same(at, last + at - 50_000);
+                }
+                // Cut leaves a line between the edge values over a gap that stays open. Clear over a selection leaves the curve.
+                if locked == Some(2) && command == "edit.cut" {
+                    let (from, to) = (before.value_at(10_000, 0.0), before.value_at(20_000, 0.0));
+                    for at in (10_000..20_000).step_by(500) {
+                        let want = from + (to - from) * (at - 10_000) as f32 / 10_000.0;
+                        let level = after.value_at(at, 0.0);
+                        assert!((level - want).abs() < 1e-3, "{points:?}, {command} {select}: {at} at {level}, not {want}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Cutting the end of the last clip in Shuffle leaves the level before the cut, and pasting it back leaves a fade-out as
+/// it was up to its last point.
+#[test]
+fn cutting_the_end_in_shuffle_and_pasting_it_back_keeps_the_fade() {
+    let (mut e, t, _) = long("shuffle", &[(0, 48_000, 0)]);
+    for (at, value) in [(10_000, 0.0), (40_000, -60.0)] {
+        run(&mut e, "automation.set_point", json!({"track": t.0, "param": "volume", "at": at, "value": value}));
+    }
+    let level = |e: &Engine, at: i64| e.session().track(t).unwrap().automation[0].value_at(at, 0.0);
+    run(&mut e, "edit.cut", json!({"tracks": [t.0], "start": 30_000, "end": 48_000}));
+    for at in (0..30_000).step_by(1_000) {
+        assert!((level(&e, at) - (at - 10_000).max(0) as f32 * -0.002).abs() < 0.01, "after Cut, at {at}: {}", level(&e, at));
+    }
+    run(&mut e, "edit.paste", json!({"tracks": [t.0], "at": 30_000}));
+    for at in (0..48_000).step_by(1_000) {
+        assert!((level(&e, at) - ((at - 10_000).max(0) as f32 * -0.002).max(-60.0)).abs() < 0.01, "after Paste, at {at}: {}", level(&e, at));
+    }
+}
+
 /// Clear and Cut over a range leave a time- or edit-locked clip inside it whole, in Slip and Shuffle, while the
 /// unlocked clips in the range go. Pro Tools: an Edit-locked clip "cannot be moved, deleted, or edited". In
 /// Shuffle the clip after the range stays put, since a locked clip and everything after it are not displaced.
@@ -1447,12 +1752,8 @@ fn moving_a_selection_to_a_playlist_leaves_a_locked_clip_only_in_the_main_playli
             };
             assert_eq!(playlist(&e, t, 0), main, "{ctx}: main playlist");
             let dest = if cmd == "edit.move_to_duplicate_playlist" {
-                // The duplicate starts as a copy of the whole main playlist, locked clips included.
-                if lock.is_some() {
-                    vec![(10_000, 10_000), (25_000, 3_000), (29_000, 5_000)]
-                } else {
-                    vec![(10_000, 10_000), (25_000, 3_000), (29_000, 1_000), (30_000, 4_000)]
-                }
+                // The duplicate is a copy of the whole main playlist, locked clips included, with no cut at the selection's end.
+                vec![(10_000, 10_000), (25_000, 3_000), (29_000, 5_000)]
             } else {
                 moved
             };
@@ -1898,6 +2199,38 @@ fn moving_to_the_next_track_keeps_the_automation_under_a_locked_clip() {
     assert_eq!(points(&e, second), [0, 300, 499, 500, 600, 1200]);
 }
 
+/// #3196: a locked clip plays at the levels it had in every Edit mode, on the track the clips leave and on the one they
+/// land on, also when the points that shaped its curve lie outside it and go.
+#[test]
+fn moving_to_the_next_track_keeps_the_levels_at_a_locked_clip() {
+    for mode in ["shuffle", "slip", "grid", "grid_relative", "spot"] {
+        for locked_on_source in [false, true] {
+            let (mut e, first, ids) = long(mode, &[(0, 1000, 0), (2000, 1000, 0)]);
+            let second = new_track(&mut e);
+            let s = e.session_mut();
+            let lock = s.new_clip_id();
+            let mut clip = Clip::audio(lock, "locked", SourceId(7), 0, 500, 2000);
+            clip.edit_locked = true;
+            let at = if locked_on_source { first } else { second };
+            s.track_mut(at).and_then(|t| t.playlist_mut()).unwrap().clips.push(clip);
+            s.edit.automation_follows_edit = true;
+            for (t, points) in [(first, [(100, -3.0), (2900, -9.0)]), (second, [(200, 0.0), (2800, -12.0)])] {
+                let lane = s.track_mut(t).unwrap().lane_mut(&AutoParam::Volume);
+                points.into_iter().for_each(|(at, value)| lane.set_point(at, value));
+            }
+            let level = |e: &Engine, t, at| e.session().track(t).unwrap().lane(&AutoParam::Volume).unwrap().value_at(at, 0.0);
+            let under_lock = |e: &Engine| [500, 1500, 2499].map(|t| level(e, at, t));
+            let (held, moved) = (under_lock(&e), level(&e, first, 300));
+            run(&mut e, "edit.move_clips_down", json!({"clips": [ids[0].0, ids[1].0]}));
+            assert_eq!(e.session().find_clip(ids[0]).unwrap().0, second);
+            for (now, was) in under_lock(&e).into_iter().zip(held) {
+                assert!((now - was).abs() < 0.01, "{mode}, locked on source: {locked_on_source}: {now} dB was {was} dB");
+            }
+            assert!((level(&e, second, 300) - moved).abs() < 0.01, "{mode}: the moved clip keeps its own level");
+        }
+    }
+}
+
 /// #1623: only the track changes, also for a clip a paste put partly before the session's start.
 #[test]
 fn moving_to_the_next_track_keeps_a_start_before_zero() {
@@ -1952,4 +2285,43 @@ fn moving_to_the_next_track_keeps_a_linked_timeline_selection_in_step() {
         assert_eq!(edit.selection, e.session().find_clip(b).unwrap().1.range());
         assert_eq!(edit.timeline_selection, if linked { edit.selection } else { before }, "linked: {linked}");
     }
+}
+
+/// Cut in Shuffle over an audio track and an aux: the aux doesn't close up, so after the range it plays as before.
+#[test]
+fn cut_in_shuffle_leaves_the_level_of_an_aux_after_the_range() {
+    let (mut e, t, _) = long("shuffle", &[(0, 100_000, 0)]);
+    let aux = TrackId(e.execute("track.new", &json!({"kind": "aux"})).unwrap()["tracks"][0].as_u64().unwrap());
+    for (at, value) in [(0, 0.0), (49_999, 0.0), (50_000, -20.0)] {
+        run(&mut e, "automation.set_point", json!({"track": aux.0, "param": "volume", "at": at, "value": value}));
+    }
+    run(&mut e, "edit.cut", json!({"tracks": [t.0, aux.0], "start": 40_000, "end": 60_000}));
+    let level = |at| e.session().track(aux).unwrap().automation[0].value_at(at, 0.0);
+    assert_eq!((level(39_999), level(60_000), level(90_000)), (0.0, -20.0, -20.0));
+}
+
+/// The Sub counter can be put away and shown again in the format it had.
+#[test]
+fn the_sub_counter_is_shown_and_hidden() {
+    let mut e = Engine::default();
+    let mut run = |p| {
+        let r = e.execute("view.sub_counter", &p).unwrap();
+        (r["visible"] == true, r["format"].clone())
+    };
+    let (shown, timecode) = run(json!({"format": "timecode"}));
+    assert!(shown && !timecode.is_null(), "choosing a format shows it");
+    assert_eq!(run(json!({"visible": false})), (false, timecode.clone()));
+    assert_eq!(run(json!({"visible": true})), (true, timecode));
+}
+
+/// A session saved before the Sub counter could be put away keeps the one that was chosen there.
+#[test]
+fn an_older_session_still_shows_the_sub_counter_chosen_in_it() {
+    let mut e = Engine::default();
+    let shown = |e: &Engine| soundcraft_engine::cmd::shows_sub_counter(&e.session().edit);
+    assert!(!shown(&e), "nothing was chosen");
+    e.session_mut().edit.sub_counter = Some(soundcraft_time::TimeFormat::FeetFrames);
+    assert!(shown(&e));
+    e.execute("view.sub_counter", &json!({"visible": false})).unwrap();
+    assert!(!shown(&e));
 }
