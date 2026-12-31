@@ -404,6 +404,145 @@ fn clicking_select_all_in_a_preset_fields_menu_keeps_the_popup_open() {
     h.run_steps(2);
     right_click_select_all(&mut h, "Folder to scan", "/tmp/new");
 }
+
+/// Right-clicks the text input `field` to open Craft's edit menu.
+fn open_fields_edit_menu(h: &mut Harness<'_, SoundApp>, field: &str) {
+    use egui::{Event, PointerButton};
+    let pos = h.get_by_role_and_label(Role::TextInput, field).rect().center();
+    h.event(Event::PointerMoved(pos));
+    h.step();
+    for pressed in [true, false] {
+        h.event(Event::PointerButton { pos, button: PointerButton::Secondary, pressed, modifiers: Modifiers::NONE });
+        h.run_steps(2);
+    }
+    assert!(h.query_by_role_and_label(Role::MenuItem, "Select All").is_some(), "{field}: edit menu opened");
+}
+
+/// Pressing ArrowDown to `Select All` and then Enter in a field's right-click edit menu opened over an
+/// egui popup activates Select All, closes the edit menu, keeps the surrounding popup open, and returns
+/// focus to the field so typing replaces the selected text.
+#[test]
+fn down_and_enter_in_a_preset_fields_edit_menu_runs_select_all_and_keeps_popup_open() {
+    use egui::Event;
+    let dir = tempfile::tempdir().unwrap();
+    let mut h = preset_list(dir.path());
+
+    let down_enter_select_all = |h: &mut Harness<'_, SoundApp>, field: &str, replacement: &str| {
+        open_fields_edit_menu(h, field);
+        let mut focused = false;
+        for _ in 0..16 {
+            if h.get_by_role_and_label(Role::MenuItem, "Select All").is_focused() {
+                focused = true;
+                break;
+            }
+            h.key_press(Key::ArrowDown);
+            h.run_steps(2);
+        }
+        assert!(focused, "{field}: ArrowDown should reach Select All");
+        h.key_press(Key::Enter);
+        h.run_steps(4);
+        assert!(h.query_by_role_and_label(Role::MenuItem, "Select All").is_none(), "{field}: Enter closed the edit menu");
+        assert!(h.query_by_role_and_label(Role::TextInput, field).is_some(), "{field}: surrounding popup stayed open");
+        assert!(h.get_by_role_and_label(Role::TextInput, field).is_focused(), "{field}: focus returned to the text field");
+        h.event(Event::Text(replacement.into()));
+        h.run_steps(3);
+        assert_eq!(
+            h.get_by_role_and_label(Role::TextInput, field).value().as_deref(),
+            Some(replacement),
+            "{field}: typing after Down+Enter on Select All replaced the entire text"
+        );
+    };
+
+    // 1) Plugin Browser user preset context menu ("New name").
+    h.get_by_label("Quiet, preset").click_secondary();
+    h.run_steps(3);
+    down_enter_select_all(&mut h, "New name", "Bright");
+    h.key_press(Key::Escape);
+    h.run_steps(3);
+    assert!(h.query_by_role_and_label(Role::TextInput, "New name").is_none());
+
+    // 2) Plugin Browser "Save current" menu ("Preset name").
+    h.get_by_label("Save current").click();
+    h.run_steps(3);
+    down_enter_select_all(&mut h, "Preset name", "Warmth");
+    h.key_press(Key::Escape);
+    h.run_steps(3);
+    assert!(h.query_by_role_and_label(Role::TextInput, "Preset name").is_none());
+
+    // 3) Plugin window "Presets" menu ("Preset name").
+    let track = h.state().engine.session().track_by_name("Kick").unwrap().id;
+    h.state_mut().ui.plugin_windows.push((track, 0));
+    h.run_steps(4);
+    h.get_by_label("Presets v").click();
+    h.run_steps(3);
+    down_enter_select_all(&mut h, "Preset name", "Crisp");
+    h.key_press(Key::Escape);
+    h.run_steps(3);
+    assert!(h.query_by_role_and_label(Role::TextInput, "Preset name").is_none());
+
+    // 4) Plugin Manager "Add folder…" menu ("Folder to scan").
+    h.state_mut().run("window.plugins", json!({})).unwrap();
+    h.run_steps(4);
+    h.get_by_label("Add folder…").click();
+    h.run_steps(3);
+    h.event(Event::Text("/tmp/old".into()));
+    h.run_steps(2);
+    down_enter_select_all(&mut h, "Folder to scan", "/tmp/new");
+}
+
+/// Pressing Escape while a field's right-click edit menu is open over a preset popup closes only the
+/// edit menu, keeping the popup open and the typed name intact; a second Escape closes the popup.
+#[test]
+fn escape_closes_only_the_edit_menu_and_keeps_typed_preset_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut h = preset_list(dir.path());
+
+    let check_two_escapes = |h: &mut Harness<'_, SoundApp>, field: &str, typed: &str| {
+        h.get_by_role_and_label(Role::TextInput, field).click();
+        h.run_steps(3);
+        retype(h, typed);
+        assert_eq!(h.get_by_role_and_label(Role::TextInput, field).value().as_deref(), Some(typed));
+        open_fields_edit_menu(h, field);
+
+        // First Escape closes only the edit menu; the popup and typed name remain intact.
+        h.key_press(Key::Escape);
+        h.run_steps(4);
+        assert!(h.query_by_role_and_label(Role::MenuItem, "Select All").is_none(), "{field}: 1st Escape closed the edit menu");
+        assert!(h.query_by_role_and_label(Role::TextInput, field).is_some(), "{field}: 1st Escape kept the popup open");
+        assert_eq!(h.get_by_role_and_label(Role::TextInput, field).value().as_deref(), Some(typed), "{field}: 1st Escape kept the typed name");
+        assert!(h.get_by_role_and_label(Role::TextInput, field).is_focused(), "{field}: 1st Escape returned focus to the field");
+
+        // Second Escape closes the surrounding popup.
+        h.key_press(Key::Escape);
+        h.run_steps(4);
+        assert!(h.query_by_role_and_label(Role::TextInput, field).is_none(), "{field}: 2nd Escape closed the popup");
+    };
+
+    // 1) Plugin Browser user preset context menu ("New name").
+    h.get_by_label("Quiet, preset").click_secondary();
+    h.run_steps(3);
+    check_two_escapes(&mut h, "New name", "DraftRename");
+
+    // 2) Plugin Browser "Save current" menu ("Preset name").
+    h.get_by_label("Save current").click();
+    h.run_steps(3);
+    check_two_escapes(&mut h, "Preset name", "DraftSave");
+
+    // 3) Plugin window "Presets" menu ("Preset name").
+    let track = h.state().engine.session().track_by_name("Kick").unwrap().id;
+    h.state_mut().ui.plugin_windows.push((track, 0));
+    h.run_steps(4);
+    h.get_by_label("Presets v").click();
+    h.run_steps(3);
+    check_two_escapes(&mut h, "Preset name", "DraftWindowSave");
+
+    // 4) Plugin Manager "Add folder…" menu ("Folder to scan").
+    h.state_mut().run("window.plugins", json!({})).unwrap();
+    h.run_steps(4);
+    h.get_by_label("Add folder…").click();
+    h.run_steps(3);
+    check_two_escapes(&mut h, "Folder to scan", "/tmp/draft-folder");
+}
 #[test]
 fn long_press_opens_the_menu_of_the_held_preset() {
     let dir = tempfile::tempdir().unwrap();

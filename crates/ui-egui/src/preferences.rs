@@ -1394,9 +1394,10 @@ fn section_ui_columns(ui: &mut egui::Ui, page: PreferencesPage, section: Section
 fn control_ui(ui: &mut egui::Ui, page: PreferencesPage, section: &str, index: usize, control: Control, search: &str, draft: &mut PreferencesDraft) {
     let t = Tokens::current();
     let hit = text_matches(&control.search_text(), search);
+    let match_color = (!search.is_empty() && hit).then_some(t.meter_yellow);
     let label = |text: &'static str| {
         let text = crate::localization::text(text);
-        if !search.is_empty() && hit { RichText::new(text).color(t.meter_yellow) } else { RichText::new(text) }
+        if let Some(color) = match_color { RichText::new(text).color(color) } else { RichText::new(text) }
     };
     let id = ("preference", page, section, index);
     match control {
@@ -1438,7 +1439,12 @@ fn control_ui(ui: &mut egui::Ui, page: PreferencesPage, section: &str, index: us
             });
         }
         Control::MidiNoteCompensation => {
-            crate::widgets::checkbox(ui, &mut draft.midi_note_compensation, crate::localization::text("MIDI Notes and Controllers"));
+            crate::widgets::checkbox_colored(
+                ui,
+                &mut draft.midi_note_compensation,
+                crate::localization::text("MIDI Notes and Controllers"),
+                match_color,
+            );
         }
         Control::SendsDefault => {
             crate::controls::Picker::labelled(id, label("Sends Default to"))
@@ -1459,7 +1465,12 @@ fn control_ui(ui: &mut egui::Ui, page: PreferencesPage, section: &str, index: us
                 });
         }
         Control::LoopRecordNewPlaylists => {
-            crate::widgets::checkbox(ui, &mut draft.loop_record_new_playlists, crate::localization::text("Create New Playlists when Loop Recording"));
+            crate::widgets::checkbox_colored(
+                ui,
+                &mut draft.loop_record_new_playlists,
+                crate::localization::text("Create New Playlists when Loop Recording"),
+                match_color,
+            );
         }
         Control::GlobalMidiOffset => {
             // Within ±10,000 samples, as `event.midi_track_offsets` keeps it.
@@ -2566,5 +2577,78 @@ mod tests {
         let gap_before = desc_rect.top() - prev_rect.bottom();
         let gap_after = next_rect.top() - desc_rect.bottom();
         assert!(gap_after > gap_before, "gap after description ({gap_after}) should exceed gap to its own setting ({gap_before})");
+    }
+
+    #[test]
+    fn search_highlights_matching_checkbox_captions_in_dark_and_light_themes() {
+        let _palette = crate::theme::lock_test_palette();
+        let text_color = |shapes: &[egui::epaint::ClippedShape], wanted: &str| -> egui::Color32 {
+            shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    egui::Shape::Text(text) if text.galley.text() == wanted => {
+                        let section = text.galley.job.sections.first().map(|sec| sec.format.color).unwrap_or(egui::Color32::PLACEHOLDER);
+                        Some(if section == egui::Color32::PLACEHOLDER { text.fallback_color } else { section })
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("missing painted text {wanted:?}"))
+        };
+
+        for mode in [ThemeMode::Dark, ThemeMode::Light] {
+            let mut app = SoundApp::new(Engine::default(), None, crate::Services::default());
+            app.ui.theme = mode;
+            app.ui.show_preferences = true;
+            app.ui.preferences_page = PreferencesPage::Midi;
+            let mut h =
+                Harness::builder().with_context_setup(crate::framework::install_headless).with_size(egui::vec2(1280.0, 1000.0)).build_ui_state(
+                    |ui, app: &mut SoundApp| {
+                        app.logic(ui.ctx());
+                        show(app, ui.ctx());
+                    },
+                    app,
+                );
+            let step = |h: &mut Harness<'_, SoundApp>, n: usize| {
+                for _ in 0..n {
+                    let ctx = h.ctx.clone();
+                    h.state_mut().before_input(&ctx, &egui::RawInput::default());
+                    h.step();
+                }
+            };
+            step(&mut h, 4);
+            let normal_midi = text_color(&h.output().shapes, "MIDI Notes and Controllers");
+            let t = Tokens::current();
+
+            h.state_mut().preferences.search = "MIDI".into();
+            step(&mut h, 4);
+            let matched_checkbox = text_color(&h.output().shapes, "MIDI Notes and Controllers");
+            let matched_offset = text_color(&h.output().shapes, "Global MIDI Playback Offset");
+            assert_eq!(matched_checkbox, matched_offset, "{mode:?}: checkbox should match Global MIDI Playback Offset");
+            assert_eq!(matched_checkbox, t.meter_yellow, "{mode:?}: checkbox should use the search highlight colour");
+            assert_ne!(matched_checkbox, normal_midi, "{mode:?}: highlighted checkbox should differ from unmatched text");
+            let before = h.state().preferences.draft.unwrap().midi_note_compensation;
+            h.get_by_label("MIDI Notes and Controllers").click();
+            step(&mut h, 3);
+            assert_ne!(h.state().preferences.draft.unwrap().midi_note_compensation, before, "{mode:?}: highlighted MIDI checkbox still toggles");
+
+            h.state_mut().preferences.search.clear();
+            h.state_mut().ui.preferences_page = PreferencesPage::Operation;
+            step(&mut h, 4);
+            let normal_loop = text_color(&h.output().shapes, "Create New Playlists when Loop Recording");
+
+            h.state_mut().preferences.search = "Loop Recording".into();
+            step(&mut h, 4);
+            let matched_loop = text_color(&h.output().shapes, "Create New Playlists when Loop Recording");
+            assert_eq!(matched_loop, t.meter_yellow, "{mode:?}: Loop Recording checkbox should use the search highlight colour");
+            assert_ne!(matched_loop, normal_loop, "{mode:?}: highlighted Loop Recording checkbox should differ from unmatched text");
+            let before = h.state().preferences.draft.unwrap().loop_record_new_playlists;
+            h.get_by_label("Create New Playlists when Loop Recording").click();
+            step(&mut h, 3);
+            assert_ne!(
+                h.state().preferences.draft.unwrap().loop_record_new_playlists,
+                before,
+                "{mode:?}: highlighted Loop Recording checkbox still toggles"
+            );
+        }
     }
 }

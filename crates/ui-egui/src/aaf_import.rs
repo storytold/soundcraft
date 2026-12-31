@@ -353,11 +353,9 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
                 let preview = state.preview.clone();
                 let embedded = preview.as_ref().is_some_and(|p| p["plan"].get("embedded_aaf").is_some());
                 let linked = preview.as_ref().and_then(|p| p["linked"].as_u64()).unwrap_or(0);
-                ui.horizontal_top(|ui| {
-                    // The import that is running was started with what is chosen here.
-                    if state.importing.is_some() {
-                        ui.disable();
-                    }
+                // The import that is running was started with what is chosen here.
+                crate::controls::enabled_ui(ui, state.importing.is_none(), |ui| {
+                    ui.horizontal_top(|ui| {
                 ui.vertical(|ui| {
                     ui.set_width(300.0);
                     ui.group(|ui| {
@@ -442,6 +440,7 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
                     }
                 });
             });
+                });
                 ui.rule();
                 ui.horizontal(|ui| {
                     if ui.action("Cancel").clicked() {

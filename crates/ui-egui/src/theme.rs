@@ -938,6 +938,36 @@ pub(crate) fn shared_theme() -> Arc<ThemeDef> {
     Arc::clone(&active().theme)
 }
 
+/// [`shared_theme`] with `ColorToken::TextNormal` pinned to `color` in both modes, cached per look generation and
+/// colour so a scoped Craft control (such as a search-matched Preferences checkbox) resolves its tokens once and
+/// reuses the same `Arc` across frames.
+pub(crate) fn theme_with_text_color(color: Color32) -> Arc<ThemeDef> {
+    use craft_theme::edit::{Edit, PinSlot};
+    type Cache = (u64, std::collections::HashMap<Color32, Arc<ThemeDef>>);
+    thread_local! {
+        static CACHE: std::cell::RefCell<Cache> = std::cell::RefCell::new((u64::MAX, std::collections::HashMap::new()));
+    }
+    let generation = look_generation();
+    CACHE.with_borrow_mut(|(cached_generation, map)| {
+        if *cached_generation != generation {
+            map.clear();
+            *cached_generation = generation;
+        }
+        Arc::clone(map.entry(color).or_insert_with(|| {
+            let mut def = (*shared_theme()).clone();
+            let rgba = to_rgba(color);
+            for mode in [Mode::Dark, Mode::Light] {
+                if let Ok(next) =
+                    craft_theme::edit::apply(&def, &Edit::SetPin { slot: PinSlot::theme(), mode, token: ColorToken::TextNormal, color: rgba })
+                {
+                    def = next;
+                }
+            }
+            Arc::new(def)
+        }))
+    })
+}
+
 pub(crate) fn to_rgba(c: Color32) -> Rgba {
     Rgba(c.to_srgba_unmultiplied())
 }

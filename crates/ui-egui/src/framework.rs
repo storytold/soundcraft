@@ -150,6 +150,105 @@ impl egui::Plugin for ConfirmKeyRepeats {
     }
 }
 
+/// While an egui popup is open underneath one of Craft's own popups (such as a text field's right-click edit menu
+/// opened inside a preset popup), Craft's key stage marks `foreign` for the underlying egui popup and leaves plain
+/// Escape and Enter in egui's input. That lets Escape dismiss both layers together (losing typed edits) and keeps
+/// Enter from activating the focused Craft menu row.
+///
+/// Registered after [`ConfirmKeyRepeats`] and before Craft's input hook, this routes plain Escape directly to the
+/// top Craft popup and rewrites a fresh plain Enter on a Space-activatable Craft stop to Space so Craft executes the
+/// row cleanly without closing or submitting the underlying egui popup.
+#[derive(Default)]
+struct OverlayOverPopupKeys {
+    /// Viewports where a fresh plain Enter press was rewritten to Space, so its matching release rewrites too and
+    /// leaves neither Craft nor egui thinking Space is still held.
+    enter_as_space: std::collections::HashSet<egui::ViewportId>,
+    /// Viewports where a fresh plain Escape press closed the top Craft popup, so repeats of that same held Escape
+    /// cannot also dismiss the underlying egui popup.
+    swallowed_escape: std::collections::HashSet<egui::ViewportId>,
+}
+
+impl egui::Plugin for OverlayOverPopupKeys {
+    fn debug_name(&self) -> &'static str {
+        "soundcraft.overlay_over_popup_keys"
+    }
+
+    fn input_hook(&mut self, ctx: &egui::Context, input: &mut egui::RawInput) {
+        let viewport = input.viewport_id;
+        if !input.focused && input.viewports.values().all(|v| v.focused == Some(false)) {
+            self.enter_as_space.clear();
+            self.swallowed_escape.clear();
+        }
+        let top_popup = overlay::top(ctx).filter(|&id| {
+            overlay::entry(ctx, id).is_some_and(|layer| {
+                layer.rank == overlay::Rank::Popup
+                    && matches!(layer.keys, craft_behavior::OwnerClass::Menu | craft_behavior::OwnerClass::PassivePopup)
+            })
+        });
+        let active = top_popup.is_some() && egui::Popup::is_any_open(ctx) && !ctx.text_edit_focused();
+        let focused = active.then(|| craft_ui::runtime::focus::focused_rec(ctx)).flatten();
+        let active = active && focused.as_ref().is_none_or(|rec| !rec.stop.text);
+        let space_activates = active && focused.is_some_and(|rec| !rec.stop.host && rec.stop.keys.activate.space());
+        let mut close_escape = false;
+
+        input.events.retain_mut(|event| {
+            match event {
+                egui::Event::WindowFocused(false) => {
+                    self.enter_as_space.remove(&viewport);
+                    self.swallowed_escape.remove(&viewport);
+                    return true;
+                }
+                egui::Event::Key { key: egui::Key::Space, pressed: false, .. } => {
+                    self.enter_as_space.remove(&viewport);
+                    return true;
+                }
+                egui::Event::Key { key: egui::Key::Escape, pressed, repeat, modifiers, .. } => {
+                    if !*pressed {
+                        self.swallowed_escape.remove(&viewport);
+                        return true;
+                    }
+                    if *repeat && self.swallowed_escape.contains(&viewport) {
+                        return false;
+                    }
+                    if active && modifiers.is_none() {
+                        if !*repeat {
+                            close_escape = true;
+                            self.swallowed_escape.insert(viewport);
+                        }
+                        return false;
+                    }
+                }
+                egui::Event::Key { key: key @ egui::Key::Enter, physical_key, pressed, repeat, modifiers } => {
+                    if !*pressed {
+                        if self.enter_as_space.remove(&viewport) {
+                            *key = egui::Key::Space;
+                            *physical_key = None;
+                        }
+                        return true;
+                    }
+                    if *repeat && self.enter_as_space.contains(&viewport) {
+                        return false;
+                    }
+                    if space_activates && modifiers.is_none() {
+                        if *repeat {
+                            return false;
+                        }
+                        *key = egui::Key::Space;
+                        *physical_key = None;
+                        self.enter_as_space.insert(viewport);
+                        return true;
+                    }
+                }
+                _ => {}
+            }
+            true
+        });
+        if close_escape && let Some(top) = top_popup {
+            overlay::request_close(ctx, top, overlay::CloseReason::Escape);
+        }
+    }
+}
+
 pub(crate) fn install_with(ctx: &egui::Context, shell: ShellInfo, system: Arc<dyn WindowSystem>) -> Result<(), String> {
     let shell = without_system_menu(shell);
     let scripted = ScriptedButton::default();
@@ -159,6 +258,7 @@ pub(crate) fn install_with(ctx: &egui::Context, shell: ShellInfo, system: Arc<dy
     ctx.add_plugin(ConfirmKeyRepeats::default());
     #[cfg(target_os = "macos")]
     ctx.add_plugin(crate::os_dialog::Escape::default());
+    ctx.add_plugin(OverlayOverPopupKeys::default());
     embed::install(ctx, spec, &ui_fonts()).map(drop).map_err(|error| format!("the UI runtime could not be installed: {error}"))
 }
 

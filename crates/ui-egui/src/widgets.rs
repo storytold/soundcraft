@@ -1332,6 +1332,21 @@ pub fn checkbox(ui: &mut Ui, on: &mut bool, label: &str) -> Response {
     checkbox_enabled(ui, true, on, label)
 }
 
+/// A [`checkbox`] whose caption is painted in `color` when `Some`, using a scoped Craft theme so the box, hit target,
+/// keyboard focus and accessibility stay Craft's own (used for Preferences search highlights).
+pub fn checkbox_colored(ui: &mut Ui, on: &mut bool, label: &str, color: Option<Color32>) -> Response {
+    let Some(color) = color else {
+        return checkbox(ui, on, label);
+    };
+    use craft_ui::contract::{Bind, Gap, Props as _, Show as _, ShowContainer as _, ThemeScope};
+    let scope = ThemeScope::new().theme(crate::theme::theme_with_text_color(color));
+    let mut response = None;
+    let shown = craft_ui::layout_components::Row::new().gap(Gap::None).theme(scope).show(ui, |ui, _| {
+        response = Some(craft_ui::choice::Checkbox::new(Bind::bound(on)).label(label.to_owned()).show(ui).response);
+    });
+    response.unwrap_or(shown.output)
+}
+
 /// A [`checkbox`] that is disabled unless `enabled`, in the caller's own `Ui`, so a drag from its neighbours still
 /// reaches it (and passes over it without changing it while disabled).
 pub fn checkbox_enabled(ui: &mut Ui, enabled: bool, on: &mut bool, label: &str) -> Response {
