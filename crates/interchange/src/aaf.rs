@@ -1048,6 +1048,7 @@ impl<F: Read + Seek> Builder<'_, F> {
             channels: info.channels,
             frames: info.frames,
             sample_rate: info.sample_rate,
+            missing: false,
         });
         Ok((key, offset))
     }
@@ -1256,6 +1257,26 @@ fn op_atom(src: &turnover::FileSource) -> bool {
     src.kind == DescriptorKind::Pcm && (src.mxf_container || named())
 }
 
+/// The channels of a WAV that isn't there, as far as its own entry tells: only a mono file can carry
+/// a physical track number. `Some(0)` when the entry contradicts itself.
+fn missing_channels(src: &turnover::FileSource) -> Option<u32> {
+    match (src.channels, src.physical_track.unwrap_or(0) > 0) {
+        (None | Some(1), true) => Some(1),
+        (Some(_), true) => Some(0),
+        (channels, false) => channels,
+    }
+}
+
+/// The channels of the file at `source`, from another file on one of its tracks: a track has one layout.
+fn track_channels(tracks: &[turnover::AudioTrack], sources: &[turnover::FileSource], source: usize) -> Option<u32> {
+    let on_track = tracks.iter().filter(|t| t.cuts.iter().any(|c| c.source == source));
+    on_track.flat_map(|t| &t.cuts).filter_map(|c| sources.get(c.source)).find_map(missing_channels)
+}
+
+fn file_stem(path: &str) -> String {
+    Path::new(path).file_stem().and_then(|v| v.to_str()).unwrap_or("Audio").to_owned()
+}
+
 fn turnover_plan(cut: turnover::Turnover, options: &AafOptions, media: &mut dyn MediaResolver) -> Result<Plan> {
     // Preserve the old WAV-only channel rules. Mixed MXF turnovers already allow
     // editorial channel numbers on independent mono recordings.
@@ -1263,7 +1284,7 @@ fn turnover_plan(cut: turnover::Turnover, options: &AafOptions, media: &mut dyn 
     let mut warnings = cut.warnings;
     warnings.push("AAF imports audio edits. Plugins, routing and automation are not transferred.".into());
     let mut sources: Vec<Media> = Vec::new();
-    // Each turnover file's place in `sources`; `None` for a WAV that is missing.
+    // Each turnover file's place in `sources`; `None` for a missing WAV that can't be kept.
     let mut placed = Vec::new();
     let mut missing = Vec::new();
     for (i, src) in cut.sources.iter().enumerate() {
@@ -1292,8 +1313,16 @@ fn turnover_plan(cut: turnover::Turnover, options: &AafOptions, media: &mut dyn 
             let info = match media.resolve(&locator) {
                 Ok(info) => info,
                 Err(MediaError::Missing(path)) => {
-                    missing.push((i, path, src.locator.clone().unwrap_or_default()));
-                    placed.push(None);
+                    missing.push((i, path.clone(), src.locator.clone().unwrap_or_default()));
+                    // Its clips are kept when its layout is known.
+                    let channels = missing_channels(src).or_else(|| track_channels(&cut.tracks, &cut.sources, i)).and_then(|n| u16::try_from(n).ok());
+                    let channels = channels.filter(|n| matches!(n, 1 | 2));
+                    placed.push(channels.filter(|_| !path.is_empty()).map(|_| sources.len()));
+                    if let (Some(channels), false) = (channels, path.is_empty()) {
+                        let name = if src.name.is_empty() { file_stem(&path) } else { src.name.clone() };
+                        let (key, frames, sample_rate) = (i.to_string(), src.frames, src.sample_rate);
+                        sources.push(Media { file_reference: None, key, name, path, channels, frames, sample_rate, missing: true });
+                    }
                     continue;
                 }
                 Err(MediaError::Invalid(msg)) => return Err(fail(msg)),
@@ -1321,27 +1350,32 @@ fn turnover_plan(cut: turnover::Turnover, options: &AafOptions, media: &mut dyn 
             }
             (info.path, info.channels, None)
         };
-        let stem = || Path::new(&path).file_stem().and_then(|v| v.to_str()).unwrap_or("Audio").to_owned();
-        let name = if src.name.is_empty() { stem() } else { src.name.clone() };
+        let name = if src.name.is_empty() { file_stem(&path) } else { src.name.clone() };
         placed.push(Some(sources.len()));
-        sources.push(Media { file_reference, key: i.to_string(), name, path, channels, frames: src.frames, sample_rate: src.sample_rate });
+        sources.push(Media {
+            file_reference,
+            key: i.to_string(),
+            name,
+            path,
+            channels,
+            frames: src.frames,
+            sample_rate: src.sample_rate,
+            missing: false,
+        });
     }
-    let Some(sample_rate) = sources.first().map(|s| s.sample_rate) else {
+    let Some(sample_rate) = sources.iter().find(|s| !s.missing).map(|s| s.sample_rate) else {
         return Err(no_audio_sources(missing.iter().map(|(_, path, _)| path.as_str())));
     };
     let rational = |r: turnover::Ratio| Rational(r.0, r.1);
-    let mut skipped = vec![0usize; cut.sources.len()];
+    let mut edits = vec![0usize; cut.sources.len()];
     let mut tracks = Vec::new();
     for t in cut.tracks {
-        let mut clips = Vec::new();
-        let mut channels = None;
+        let (mut channels, mut clips) = (None, Vec::new());
         for c in t.cuts {
-            let Some(src) = placed.get(c.source).copied().flatten().and_then(|i| sources.get(i)) else {
-                if let Some(n) = skipped.get_mut(c.source) {
-                    *n += 1;
-                }
-                continue;
-            };
+            if let Some(n) = edits.get_mut(c.source) {
+                *n += 1;
+            }
+            let Some(src) = placed.get(c.source).copied().flatten().and_then(|i| sources.get(i)) else { continue };
             channels.get_or_insert(src.channels);
             let name = if c.name.is_empty() { src.name.clone() } else { c.name };
             clips.push(ImportClip {
@@ -1354,9 +1388,6 @@ fn turnover_plan(cut: turnover::Turnover, options: &AafOptions, media: &mut dyn 
             });
         }
         tracks.push(ImportTrack { name: t.name, channels: channels.unwrap_or(1), clips });
-    }
-    for (i, path, url) in missing {
-        warnings.push(format!("Missing media: {path}; locator={url}; {} edit(s) skipped", skipped.get(i).copied().unwrap_or(0)));
     }
     let (timecode_start, frame_rate) = match cut.timecode {
         Some((start, rate, drop)) => (rational(start), Some(TimecodeRate { rate: rational(rate), drop })),
@@ -1377,6 +1408,16 @@ fn turnover_plan(cut: turnover::Turnover, options: &AafOptions, media: &mut dyn 
     };
     plan.settle_rate(options.session_rate);
     plan.settle_layouts()?;
+    let mut kept: HashMap<String, usize> = HashMap::new();
+    for c in plan.tracks.iter().flat_map(|t| &t.clips) {
+        *kept.entry(c.source.clone()).or_default() += 1;
+    }
+    plan.sources.retain(|s| !s.missing || kept.contains_key(&s.key));
+    for (i, path, url) in missing {
+        let (all, n) = (edits.get(i).copied().unwrap_or(0), kept.get(&i.to_string()).copied().unwrap_or(0));
+        let kept = if n > 0 { format!("{n} edit(s) kept without sound, ") } else { String::new() };
+        plan.warnings.push(format!("Missing media: {path}; locator={url}; {kept}{} edit(s) skipped", all - n));
+    }
     Ok(plan)
 }
 

@@ -113,7 +113,7 @@ fn audio_health_opens_relink_and_browse_restores_media_without_stale_report() {
 
 #[test]
 fn recovery_clears_the_previous_choice_and_consent_even_when_source_ids_match() {
-    use soundcraft_engine::autosave::{Autosaver, leftovers};
+    use soundcraft_engine::autosave::Autosaver;
     let f = Fixture::new();
     let (mut first, id) = app(&f.audio("first.wav", 0.25));
     let (mut second, reused) = app(&f.audio("second.wav", 0.5));
@@ -125,7 +125,7 @@ fn recovery_clears_the_previous_choice_and_consent_even_when_source_ids_match() 
     writer.write(second.engine.session_arc(), None, None);
     writer.flush().unwrap();
     drop(writer);
-    let left = leftovers(&root).pop().unwrap();
+    let left = crate::unsaved_work::leftover(&root);
 
     first.ui.show_audio_health = true;
     let mut h = harness(first);
@@ -143,7 +143,7 @@ fn recovery_clears_the_previous_choice_and_consent_even_when_source_ids_match() 
     assert_eq!(current.dialogs.open_name(), Some("relink_audio"));
     assert!(current.audio_health_report.is_some());
     current.engine.transport.recording = false;
-    current.recover(&left);
+    crate::unsaved_work::recover_in(current, &root);
     assert_eq!(current.engine.session().name, "Recovered take");
     assert_eq!(current.engine.session().sources[0].id, id);
     assert!(current.dialogs.open.is_none());

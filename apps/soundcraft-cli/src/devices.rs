@@ -155,7 +155,7 @@ impl Read for ClientInput {
 /// The devices for `run` and `script`.
 pub(crate) fn new() -> Devices {
     #[cfg(feature = "devices")]
-    return Devices::default().stopped_by(STOP.clone());
+    return Devices::default().with_audio_input().stopped_by(STOP.clone());
     #[cfg(not(feature = "devices"))]
     Devices::default()
 }
@@ -187,7 +187,7 @@ pub(crate) fn for_mcp() -> Box<dyn soundcraft_automation::DeviceCommands> {
     #[cfg(feature = "devices")]
     {
         SERVES.store(true, Ordering::Release);
-        Box::new(McpDevices { devices: new().at_most(MCP_SECONDS) })
+        Box::new(McpDevices { devices: Devices::default().stopped_by(STOP.clone()).at_most(MCP_SECONDS) })
     }
     #[cfg(not(feature = "devices"))]
     {

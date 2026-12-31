@@ -20,7 +20,7 @@ mod clip_list;
 mod clip_more;
 mod edit;
 mod edit_more;
-mod event;
+pub(crate) mod event;
 pub(crate) mod event_more;
 mod file;
 pub mod folder_block;
