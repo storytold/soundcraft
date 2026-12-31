@@ -86,7 +86,7 @@ impl DeviceInfo {
     }
 
     /// How many outputs open for a main mix of `width` channels where only that many are asked for
-    /// (all systems but Core Audio): the most up to `width`, else what the device has.
+    /// (all systems except Core Audio and direct ALSA devices, [`is_direct`]): the most up to `width`, else what the device has.
     pub fn opened_outputs(&self, width: u16) -> u16 {
         self.channel_counts.iter().copied().filter(|n| (2..=width.max(2)).contains(n)).max().unwrap_or(self.max_channels)
     }
@@ -116,6 +116,15 @@ impl DeviceInfo {
 /// device that names no card, such as `default` and `pipewire`.
 fn behind_server(host: &str, id: &str) -> bool {
     host == "ALSA" && !id.contains("CARD=")
+}
+
+/// Whether the device `id` (with display `name`) of `host` (cpal's names) is an interface's own outputs with nothing
+/// in between that mixes or spreads channels: ALSA's `hw:` devices. Its other devices (`default`, `plughw:`, `dmix:`)
+/// take widths the hardware doesn't have and fold or copy the channels. The loopback card isn't one either: it takes
+/// any width, and the program that listens at its other end then has to take the same; checking `name` too catches its
+/// numbered entry (`hw:CARD=2,DEV=0`).
+pub(crate) fn is_direct(host: &str, id: &str, name: &str) -> bool {
+    host == "ALSA" && id.split(':').next() == Some("hw") && !id.contains("Loopback") && !name.contains("Loopback")
 }
 
 /// The shortest buffer a stream runs with behind a sound server at `rate`: 64 frames at 48 kHz.

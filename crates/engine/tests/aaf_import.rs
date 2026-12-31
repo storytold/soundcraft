@@ -2628,6 +2628,116 @@ fn long_opatom_turnover_streams_across_save_and_reopen() {
     check(&reopened);
 }
 
+/// A song whose linked WAVs are longer together than an import may hold in memory comes in: the long
+/// ones play from disk, from where they are until a save copies them into the session.
+#[cfg(any(unix, windows))]
+#[test]
+fn a_song_of_long_linked_wavs_plays_from_disk_and_a_save_copies_it() {
+    use craft_aaf::model::{CKind, CTrack, Document};
+    use craft_aaf::time::{FrameRate, Tick};
+    use std::io::Write;
+    let f = DocAaf::new();
+    let sample = |n: usize| (n % 251) as i16 * 100;
+    // The vocal has sound in it. The other is one empty WAV, longer than 1 << 27 samples.
+    let (vocal, long) = ((1usize << 23) + 123, (1usize << 27) + 1);
+    let mut sources = vec![f.source("Vocal.wav", 1, false), f.source("Room.wav", 1, false)];
+    for (src, frames) in sources.iter_mut().zip([vocal, long]) {
+        src.length = Tick::from_units(frames as i64, 48000);
+        let mut wav = std::fs::File::create(f.dir.join(&src.name)).unwrap();
+        wav.write_all(&craft_audio::pcm_wav_header(frames as u32 * 2, 1, 48000, 16)).unwrap();
+        if frames == vocal {
+            wav.write_all(&(0..frames).flat_map(|n| sample(n).to_le_bytes()).collect::<Vec<_>>()).unwrap();
+        }
+        wav.set_len(44 + frames as u64 * 2).unwrap();
+    }
+    let mut c = sound_composition("Song", FrameRate::FPS_25, vec![cut(0, 0, 1000), cut(0, 1_920_000, 1000)]);
+    c.tracks.push(CTrack { kind: CKind::Sound, name: "Room".into(), number: 2, channels: 1, items: vec![cut(1, 0, 1000)] });
+    f.write(&Document { compositions: vec![c], sources, ..Default::default() });
+    let mut e = Engine::default();
+    let preview = e.execute("file.preview_aaf", &json!({"path": f.path(), "media_dir": f.dir})).unwrap();
+    let args = |selected: Value| json!({"plan": preview["plan"], "media_dir": f.dir, "selected": selected});
+    e.execute("file.import_aaf", &args(json!([0, 1]))).unwrap();
+    let on_disk = |e: &Engine| e.session().sources.iter().all(|s| soundcraft_mix::streamed(e.session().pool.get(s.id).unwrap()).is_some());
+    assert_eq!(e.session().sources.len(), 2);
+    assert!(on_disk(&e));
+
+    let mut e = Engine::default();
+    e.execute("file.import_aaf", &args(json!([0]))).unwrap();
+    let check = |e: &Engine| {
+        assert!(on_disk(e));
+        let clip = &e.session().tracks[0].clips()[1];
+        let audio = e.session().pool.get(clip.source().unwrap()).unwrap();
+        for start in [clip.source_offset() as usize, soundcraft_mix::STREAM_BLOCK - 1, vocal - 3] {
+            let heard = soundcraft_mix::source_span(audio, start, 3).unwrap();
+            let expected: Vec<_> = (start..start + 3).map(|n| f32::from(sample(n)) / 32768.0).collect();
+            assert_eq!(heard[0], expected, "from {start}");
+        }
+    };
+    check(&e);
+    let session = json!({"path": f.dir.join("Saved").join("Song.scraft")});
+    std::fs::create_dir(f.dir.join("Saved")).unwrap();
+    e.execute("session.save", &session).unwrap();
+    std::fs::remove_file(f.dir.join("Vocal.wav")).unwrap();
+    check(&e);
+    let mut reopened = Engine::default();
+    reopened.execute("session.open", &session).unwrap();
+    check(&reopened);
+}
+
+/// A silent mono WAV without its samples on the disk: `width` bytes each, integers (`tag` 1) or
+/// floating-point (3), with `after` at its end.
+fn sparse_wav(path: &std::path::Path, rate: u32, tag: u16, width: u16, frames: u32, after: &[u8]) {
+    use std::io::{Seek, SeekFrom, Write};
+    let mut header = craft_audio::pcm_wav_header(frames * u32::from(width), 1, rate, width * 8);
+    header[20..22].copy_from_slice(&tag.to_le_bytes());
+    let size = header.len() as u64 + u64::from(frames) * u64::from(width);
+    let mut file = std::fs::File::create(path).unwrap();
+    file.write_all(&header).unwrap();
+    file.set_len(size).unwrap();
+    file.seek(SeekFrom::Start(size)).unwrap();
+    file.write_all(after).unwrap();
+}
+
+/// A long WAV is counted as playing from disk before it is read, so it has to be what the plan says:
+/// one that would be converted, and so held whole, is refused.
+#[cfg(any(unix, windows))]
+#[test]
+fn a_long_linked_wav_must_be_what_the_plan_says() {
+    use craft_aaf::model::Document;
+    use craft_aaf::time::{FrameRate, Tick};
+    let long = (1u32 << 23) + 124;
+    let f = DocAaf::new();
+    let mut src = f.source("Long.wav", 1, false);
+    src.length = Tick::from_units(i64::from(long), 48_000);
+    let file = f.dir.join(&src.name);
+    sparse_wav(&file, 48_000, 1, 2, long, &[]);
+    f.write(&Document {
+        compositions: vec![sound_composition("Song", FrameRate::FPS_25, vec![cut(0, 0, 25)])],
+        sources: vec![src],
+        ..Default::default()
+    });
+    let plan = Engine::default().execute("file.preview_aaf", &json!({"path": f.path(), "media_dir": f.dir})).unwrap()["plan"].clone();
+    let import = || {
+        let mut e = Engine::default();
+        let result = e.execute("file.import_aaf", &json!({"plan": plan, "media_dir": f.dir, "selected": [0]}));
+        assert_eq!(e.session().sources.is_empty(), result.is_err());
+        result.map_err(|e| e.to_string())
+    };
+    import().unwrap();
+
+    // Swapped after the preview for one as long at another rate.
+    sparse_wav(&file, 96_000, 1, 2, long, &[]);
+    let err = import().unwrap_err();
+    assert!(err.contains("changed since analysis"), "{err}");
+
+    // A second description after the audio, which a decoder may follow: 96 kHz and 8-bit.
+    let mut second = b"fmt \x10\0\0\0".to_vec();
+    second.extend(&craft_audio::pcm_wav_header(0, 1, 96_000, 8)[20..36]);
+    sparse_wav(&file, 48_000, 1, 2, long, &second);
+    let err = import().unwrap_err();
+    assert!(err.contains("changed since analysis"), "{err}");
+}
+
 #[cfg(any(unix, windows))]
 #[test]
 fn opatom_preflight_rejects_oversize_and_checks_the_real_recording() {
@@ -3165,6 +3275,32 @@ fn damaged_aaf_files_are_read_as_plans_or_errors_never_panics() {
     assert!(read > 0, "some damaged copies still read, so the sweep reaches past the file's header");
 }
 
+/// A long linked WAV that another program writes again, shorter, before the first save: the save says so.
+#[cfg(any(unix, windows))]
+#[test]
+fn a_long_wav_cut_short_before_the_first_save_is_named() {
+    use craft_aaf::model::Document;
+    use craft_aaf::time::{FrameRate, Tick};
+    let f = DocAaf::new();
+    let frames = (1usize << 23) + 5;
+    let mut src = f.source("Vocal.wav", 1, false);
+    src.length = Tick::from_units(frames as i64, 48_000);
+    let file = f.dir.join("Vocal.wav");
+    let wav = |frames: usize| [craft_audio::pcm_wav_header(frames as u32 * 2, 1, 48_000, 16), 8_000i16.to_le_bytes().repeat(frames)].concat();
+    std::fs::write(&file, wav(frames)).unwrap();
+    let composition = sound_composition("Song", FrameRate::FPS_25, vec![cut(0, 0, 25)]);
+    f.write(&Document { compositions: vec![composition], sources: vec![src], ..Default::default() });
+    let mut e = Engine::default();
+    let p = e.execute("file.preview_aaf", &json!({"path": f.path(), "media_dir": f.dir})).unwrap();
+    e.execute("file.import_aaf", &json!({"plan": p["plan"], "media_dir": f.dir, "selected": [0]})).unwrap();
+    // Its start was read last, as when the clip is cued.
+    soundcraft_mix::source_span(e.session().pool.get(e.session().sources[0].id).unwrap(), 0, 100).unwrap();
+    std::fs::write(&file, wav(100_000)).unwrap();
+    std::fs::create_dir(f.dir.join("Saved")).unwrap();
+    let saved = e.execute("session.save", &json!({"path": f.dir.join("Saved/Song.scraft")})).unwrap();
+    assert!(saved["warning"].as_str().is_some_and(|w| w.contains("Vocal.wav")), "{saved}");
+}
+
 /// An AAF with audio inside, as an editor sends it: fades of both curves, a drawn gain line and two
 /// markers arrive in the session, moved with the clips.
 #[test]
@@ -3352,6 +3488,10 @@ fn an_aaf_whose_track_names_repeat_and_whose_song_has_none_imports() {
 
 /// A generated PCMDescriptor with a locator, as opposed to embedded essence.
 fn linked_aiff(channels: u32, extension: &str, sample_rate: u32) -> (DocAaf, PathBuf) {
+    linked_aiff_after(channels, extension, sample_rate, 0)
+}
+
+fn linked_aiff_after(channels: u32, extension: &str, sample_rate: u32, leading: usize) -> (DocAaf, PathBuf) {
     use craft_aaf::model::{CClip, CItem, Document, Source};
     use craft_aaf::time::{FrameRate, Tick};
     let f = DocAaf::new();
@@ -3359,10 +3499,11 @@ fn linked_aiff(channels: u32, extension: &str, sample_rate: u32) -> (DocAaf, Pat
     std::fs::create_dir(&folder).unwrap();
     let name = if extension.is_empty() { "Room tone".to_owned() } else { format!("Room tone.{extension}") };
     let path = folder.join(&name);
-    let frames = 9600;
+    let frames = leading + 9600;
+    let offset = leading + 73;
     let mut audio = AudioBuffer { sample_rate, channels: vec![vec![0.0; frames]; channels as usize] };
     for (ch, samples) in audio.channels.iter_mut().enumerate() {
-        samples[73 + 120] = if ch == 0 { 0.25 } else { -0.5 };
+        samples[offset + 120] = if ch == 0 { 0.25 } else { -0.5 };
     }
     let options = EncodeOptions::new(craft_audio::EncodeFormat::Aiff).with_bit_depth(BitDepth::Int16);
     std::fs::write(&path, craft_audio::encode(&audio, &options).unwrap()).unwrap();
@@ -3374,9 +3515,9 @@ fn linked_aiff(channels: u32, extension: &str, sample_rate: u32) -> (DocAaf, Pat
         file_channels: channels,
         sample_rate,
         length: Tick::from_units(frames as i64, hz),
-        ..f.source(&name, frames, true)
+        ..f.source(&name, 1, true)
     };
-    let edit = CClip { source: 0, start: Tick::from_units(73, hz), len: Tick::from_units(4, 25), gain: None, name };
+    let edit = CClip { source: 0, start: Tick::from_units(offset as i64, hz), len: Tick::from_units(4, 25), gain: None, name };
     let mut composition = sound_composition("Room", FrameRate::FPS_25, vec![CItem::Filler(Tick::from_units(3, 25)), CItem::Clip(edit)]);
     composition.sample_rate = sample_rate;
     composition.tracks[0].channels = channels;
@@ -3433,6 +3574,42 @@ fn linked_aiff_keeps_its_edit_and_plays_after_save_and_reopen() {
         assert_eq!(reopened.session().sources[0].format, soundcraft_model::FileFormat::Wav);
         assert_eq!(before, check(&reopened));
     }
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn a_long_linked_aiff_plays_from_disk_before_and_after_the_first_save() {
+    // Exercise the real disk reader with a late edit in a stereo AIFF named as WAV.
+    // Two channels need this many leading frames to reach the production streaming threshold.
+    let leading = 1 << 22;
+    let (f, path) = linked_aiff_after(2, "wav", 48000, leading);
+    let mut e = Engine::default();
+    let dir = path.parent().unwrap();
+    let p = e.execute("file.preview_aaf", &json!({"path": f.path(), "media_dir": dir})).unwrap();
+    e.execute("file.import_aaf", &json!({"plan": p["plan"], "media_dir": dir, "selected": [0]})).unwrap();
+    let check = |e: &Engine| {
+        let s = e.session();
+        let c = &s.tracks[0].clips()[0];
+        assert_eq!((c.start, c.length, c.source_offset()), (5760, 7680, leading as i64 + 73));
+        let audio = s.pool.get(c.source().unwrap()).unwrap();
+        assert!(soundcraft_mix::streamed(audio).is_some());
+        assert_eq!(soundcraft_mix::source_frames(audio), leading + 9600);
+        let heard = soundcraft_mix::source_span(audio, leading + 193, 1).unwrap();
+        assert_eq!((heard[0][0], heard[1][0]), (0.25, -0.5));
+        let out = soundcraft_mix::render_range(s, soundcraft_time::Range::new(0, 14000), 64);
+        assert!(out[0][5880] > 0.1 && out[1][5880] < -0.2);
+        out
+    };
+    assert_eq!(e.session().sources[0].format, soundcraft_model::FileFormat::Aiff);
+    let before = check(&e);
+    let saved = json!({"path": f.dir.join("Copy/Room.scraft")});
+    e.execute("session.save", &saved).unwrap();
+    std::fs::remove_file(path).unwrap();
+    assert!(before == check(&e), "the saved copy changed the mix");
+    let mut reopened = Engine::default();
+    reopened.execute("session.open", &saved).unwrap();
+    assert_eq!(reopened.session().sources[0].format, soundcraft_model::FileFormat::Wav);
+    assert!(before == check(&reopened), "the reopened session changed the mix");
 }
 
 #[test]
