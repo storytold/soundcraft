@@ -3303,11 +3303,11 @@ fn unfinished_takes(
     let (folders, media) = (take_folders(left, listed), media_folders(e));
     // How long the part of a take recorded at `path` is, if Stop placed it, unless that was undone or
     // the session has no audio for it. Its source may play from another file by now. After an Undo the
-    // id can be another source's, even one of the same name: an import, say. So the source must hold
-    // the identity of that recording.
+    // id can be another source's, even one of the same name: an import, say. So the source must be
+    // that recording.
     let placed_by_stop = |path: &Path| {
         plan.placed.iter().filter(|(done, _)| done == path).find_map(|(_, id)| {
-            let source = s.sources.iter().find(|src| src.id == *id && crate::io::is_take(src, path))?;
+            let source = s.sources.iter().find(|src| src.id == *id && crate::io::is_take(src, path, s.sample_rate.hz()))?;
             len(source)
         })
     };
@@ -7208,6 +7208,46 @@ mod tests {
             assert_eq!(heard, audio, "{parts:?}: the whole take, once");
             assert!(clips[0].start == 120 && clips.windows(2).all(|c| c[1].start == c[0].start + c[0].length), "{parts:?}");
         }
+    }
+
+    /// The first file of a take in the session's folder was undone, and a file imported since got its
+    /// name and id: the whole take is recovered beside it.
+    #[test]
+    fn an_undone_part_in_the_sessions_folder_is_recovered_though_an_import_has_its_name() {
+        let dir = folder("autosave-session-same-name");
+        let _gone = Gone(dir.clone());
+        let (song, root, audio_files) = (dir.join("Song.scraft"), dir.join("Autosave"), dir.join("Audio Files"));
+        let mut e = Engine::default();
+        let made = e.execute("track.new", &json!({"name": "Vox", "format": "mono"})).unwrap();
+        let track = soundcraft_model::TrackId(made["tracks"][0].as_u64().unwrap());
+        e.execute("session.save", &json!({"path": song})).unwrap();
+        std::fs::create_dir_all(&audio_files).unwrap();
+        let take = audio_files.join("Vox_01.wav");
+        let files = [take.clone(), take_part(&take, 2)];
+        for path in &files {
+            let header = crate::io::take_header(path, 48_000, 1, 1_200).unwrap();
+            std::fs::write(path, [header, 0.5_f32.to_le_bytes().repeat(1_200)].concat()).unwrap();
+        }
+        let plan = json!({"start": 120, "pass": null, "punch": null, "rate": 48_000, "takes": [{"track": track, "path": take, "channels": 1}]});
+        let plan: Recording = serde_json::from_value(plan).unwrap();
+        fail_reads_of(&files[1], true);
+        let (_, kept) = crate::io::finish_recording_keeping(&mut e, &plan, files.iter().map(|f| (track, f.clone())).collect());
+        crate::io::FAIL_TAKE_READ_OF.set(None);
+        assert_eq!(kept.as_ref().map(|k| k.placed.len()), Some(1));
+        let undone = e.session().sources[0].clone();
+        e.execute("edit.undo", &json!({})).unwrap();
+        let other = dir.join("Vox_01.wav");
+        std::fs::write(&other, [take_header(1, 48_000, 500).unwrap(), vec![0; 2_000]].concat()).unwrap();
+        e.execute("file.import_audio", &json!({"path": other})).unwrap();
+        let import = &e.session().sources[0];
+        assert_eq!((import.id, &import.name), (undone.id, &undone.name));
+        let w = Autosaver::new(root.clone());
+        w.write(e.session_arc(), song.to_str().map(str::to_owned), kept);
+        drop(w);
+        let mut r = Engine::default();
+        assert_eq!(recover_with_status(&mut r, &leftovers(&root).remove(0)).unwrap(), (Vec::new(), None));
+        let clips: Vec<_> = r.session().track(track).unwrap().clips().iter().map(|c| (c.start, c.length)).collect();
+        assert_eq!(clips, [(120, 1_200), (1_320, 1_200)]);
     }
 
     /// A loop take in the session's folder whose second file Stop can't read: the pass that goes on

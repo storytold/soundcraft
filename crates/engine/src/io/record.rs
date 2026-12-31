@@ -183,12 +183,16 @@ fn capture(path: &Path) -> Option<craft_media_catalog::ManagedWave> {
     craft_media_catalog::ManagedWave::from_capture(path)
 }
 
-/// Whether `src` is the take recorded at `path` in a Media Folder, by the identity the recording got
+/// Whether `src` is the take recorded at `path`. In a Media Folder, by the identity the recording got
 /// before it began: `src` plays it under the name it was published under there, or keeps its audio
-/// with the session because it couldn't be published ([`recording_identity`]).
-pub(crate) fn is_take(src: &soundcraft_model::Source, path: &Path) -> bool {
+/// with the session because it couldn't be published ([`recording_identity`]). One in the session's
+/// own folder has no identity: its name and its file's length at the session's rate `hz` must fit.
+pub(crate) fn is_take(src: &soundcraft_model::Source, path: &Path, hz: u32) -> bool {
     let recorded = recording_identity(path);
-    recorded.is_some() && (src.media_identity == recorded || src.original_media_identity == recorded)
+    if recorded.is_some() {
+        return src.media_identity == recorded || src.original_media_identity == recorded;
+    }
+    src.name == take_name(path) && measure_take_file(path, hz).is_ok_and(|file| u64::try_from(file.len) == Ok(src.frames))
 }
 
 /// The identity of the recording at `path`, when it is one in a Media Folder. A source that keeps the
