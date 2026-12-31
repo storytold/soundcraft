@@ -2464,6 +2464,50 @@ fn missing_files_never_hold_back_the_audio_inside_the_aaf() {
     assert!(there(back.session(), 1, 0) && there(back.session(), 3, 1), "{opened}");
 }
 
+/// A separate WAV that was copied only in part keeps out the tracks that use it, not the audio inside the AAF.
+#[test]
+fn a_separate_wav_that_is_cut_short_keeps_out_only_its_own_tracks() {
+    let f = mixed_storage();
+    let wav = f.dir.join("Beside.wav");
+    let whole = std::fs::read(&wav).unwrap();
+    std::fs::write(&wav, &whole[..whole.len() / 2]).unwrap();
+    let mut e = Engine::default();
+    let p = e.execute("file.preview_aaf", &json!({"path": f.path(), "media_dir": f.dir})).unwrap();
+    let tracks = p["tracks"].as_array().unwrap();
+    let importable: Vec<_> = (0..tracks.len()).filter(|&i| tracks[i]["importable"] == json!(true)).collect();
+    let args = json!({"plan": p["plan"], "media_dir": f.dir, "selected": importable});
+    e.execute("file.import_aaf", &args).unwrap();
+    assert_eq!(importable, [0, 2], "{p}");
+    assert!(tracks[1]["problem"].as_str().unwrap().contains("cut short"), "{p}");
+    let s = e.session();
+    assert!(s.pool.contains(s.tracks[0].clips()[0].source().unwrap()));
+}
+
+/// Files that aren't there take no memory, so many long ones don't refuse a song with audio inside the AAF.
+#[test]
+fn long_missing_files_do_not_hold_back_the_audio_inside_the_aaf() {
+    use craft_aaf::model::{CKind, CTrack, Document};
+    use craft_aaf::time::{FrameRate, Tick};
+    let f = DocAaf::new();
+    let mut sources = vec![f.source("Inside", 48_000, true)];
+    let mut c = sound_composition("Song", FrameRate::FPS_25, vec![cut(0, 0, 25)]);
+    for n in 1..=8 {
+        let name = format!("Reel {n}.wav");
+        let mut hour = f.source(&name, 1, false);
+        std::fs::remove_file(f.dir.join(&name)).unwrap();
+        (hour.sample_rate, hour.length) = (44_100, Tick::from_units(44_100 * 3600, 44_100));
+        sources.push(hour);
+        c.tracks.push(CTrack { kind: CKind::Sound, name, number: n + 1, channels: 1, items: vec![cut(0, 0, 5), cut(n as usize, 0, 25)] });
+    }
+    f.write(&Document { compositions: vec![c], sources, ..Default::default() });
+    let mut e = Engine::default();
+    let p = e.execute("file.preview_aaf", &json!({"path": f.path(), "media_dir": f.dir})).unwrap();
+    let args = json!({"plan": p["plan"], "media_dir": f.dir, "selected": (0..9).collect::<Vec<_>>()});
+    let report = e.execute("file.import_aaf", &args).unwrap();
+    assert_eq!(report["offline"].as_array().unwrap().len(), 8, "{report}");
+    assert_eq!(e.session().tracks.iter().map(|t| t.clips().len()).collect::<Vec<_>>(), [1, 2, 2, 2, 2, 2, 2, 2, 2]);
+}
+
 /// Two tracks that each mean one channel of a stereo WAV don't come in as the whole file twice. The rest does.
 #[test]
 fn one_channel_of_a_separate_stereo_file_is_not_taken_for_the_whole_file() {

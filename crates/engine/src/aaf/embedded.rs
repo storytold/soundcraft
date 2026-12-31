@@ -167,6 +167,8 @@ impl Media {
     /// How much of the import's memory a source takes, with `frames` at the song's rate `sr`.
     fn cost(&self, source: usize, frames: u64, sr: u32) -> Option<u64> {
         match self.linked(source) {
+            // It isn't there.
+            Some(file) if file.missing => Some(0),
             Some(file) => super::held_cost(frames, file.channels, file.sample_rate != sr),
             None => frames.checked_mul(self.document().sources[source].channels.into()),
         }
@@ -519,6 +521,9 @@ fn link<'a>(
         }
         if file.file_reference.is_none() {
             file.path = crate::io::media_file_path(&file.path, &folder)?;
+            if !file.missing {
+                crate::io::check_whole_wav(Path::new(&file.path))?;
+            }
         } else if file.sample_rate != rate {
             return Err(bad(format!("an MXF recording at {} Hz can't be used in a song at {rate} Hz", file.sample_rate)));
         } else {

@@ -5628,6 +5628,26 @@ pub(crate) fn media_file_path(path: &str, media_dir: &MediaFolder) -> Result<Str
     Ok(given.join(name).to_string_lossy().into_owned())
 }
 
+/// Refuses a WAV that ends before its audio does, such as one that was copied only in part: its header still tells the
+/// whole length.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn check_whole_wav(path: &Path) -> Result<()> {
+    use std::io::{Read, Seek, SeekFrom};
+    let named = |e: &dyn std::fmt::Display| EngineError::Io(format!("{}: {e}", path.display()));
+    let mut file = std::io::BufReader::new(std::fs::File::open(path).map_err(|e| named(&e))?);
+    // It stops where the audio begins, right after the audio's size.
+    soundcraft_interchange::aaf::wav_info(&mut file).map_err(|e| named(&e))?;
+    let mut size = [0; 4];
+    file.seek(SeekFrom::Current(-4)).and_then(|_| file.read_exact(&mut size)).map_err(|e| named(&e))?;
+    let size = u64::from(u32::from_le_bytes(size));
+    let begins = file.stream_position().map_err(|e| named(&e))?;
+    let there = file.get_ref().metadata().map_err(|e| named(&e))?.len().saturating_sub(begins);
+    if there < size {
+        return Err(named(&format!("the file is cut short, with {there} of the {size} bytes of its audio")));
+    }
+    Ok(())
+}
+
 /// Bounded, root-checked media read for interchange imports.
 pub(crate) fn read_interchange_file(path: &Path, limit: u64) -> Result<Vec<u8>> {
     use std::io::Read;
