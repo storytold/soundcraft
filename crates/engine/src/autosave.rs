@@ -3453,6 +3453,8 @@ thread_local! {
     /// A take file, the test's drive it is on, and where to move that drive just before Stop reads
     /// the file, once.
     static AWAY_AT_TAKE: std::cell::RefCell<Option<(PathBuf, PathBuf, PathBuf)>> = const { std::cell::RefCell::new(None) };
+    /// Whether that drive goes only as the file is decoded, after its length was read.
+    static AWAY_AT_DECODE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// A test's Media Folder and where to move it while recovery looks for the next part of a
     /// take, once: as a drive that goes away for that moment and is back before placement.
     static AWAY_FOR_NEXT_PART: std::cell::RefCell<Option<(PathBuf, PathBuf, bool)>> = const { std::cell::RefCell::new(None) };
@@ -3460,8 +3462,10 @@ thread_local! {
 
 /// The test's drive goes away ([`AWAY_AT_TAKE`]) if `take` is the file it waits for.
 #[cfg(test)]
-pub(crate) fn drive_goes_away_at(take: &Path) {
-    if let Some((_, drive, away)) = AWAY_AT_TAKE.with_borrow_mut(|at| at.take_if(|(waits_for, ..)| waits_for == take)) {
+pub(crate) fn drive_goes_away_at(take: &Path, decoding: bool) {
+    if AWAY_AT_DECODE.get() == decoding
+        && let Some((_, drive, away)) = AWAY_AT_TAKE.with_borrow_mut(|at| at.take_if(|(waits_for, ..)| waits_for == take))
+    {
         std::fs::rename(drive, away).expect("the test moves its drive away");
     }
 }
@@ -7259,22 +7263,25 @@ mod tests {
         assert_eq!(crate::io::finish_recording_keeping(&mut damaged, &plan, recorded()).1, None);
         std::fs::write(&files[1], good).unwrap();
 
-        // Only the second file can't be read, or the whole drive is gone and not even the first can be loaded.
+        // Only the second file can't be read, or the whole drive is gone: not even the first can be loaded, or it was
+        // just before the drive went.
         let session = e.session().clone();
-        for (gone, now) in [(false, &audio[..1_200]), (true, &[][..])] {
+        for (gone, late, now) in [(false, false, &audio[..1_200]), (true, false, &[][..]), (true, true, &audio[..1_200])] {
             let mut e = Engine::default();
             *e.session_mut() = session.clone();
             let aside = dir.join("aside.wav");
             if gone {
+                AWAY_AT_DECODE.set(late);
                 AWAY_AT_TAKE.set(Some((files[1].clone(), drive.clone(), away.clone())));
             } else {
                 std::fs::rename(&files[1], &aside).unwrap();
                 std::fs::create_dir(&files[1]).unwrap();
             }
             let kept = crate::io::finish_recording_keeping(&mut e, &plan, recorded()).1;
-            assert_eq!(kept.as_ref().map(|k| &k.takes), Some(&plan.takes), "drive gone: {gone}");
-            assert_eq!(heard(&e), now, "drive gone: {gone}");
-            let root = root.join(gone.to_string());
+            AWAY_AT_DECODE.set(false);
+            assert_eq!(kept.as_ref().map(|k| &k.takes), Some(&plan.takes), "drive gone: {gone}, late: {late}");
+            assert_eq!(heard(&e), now, "drive gone: {gone}, late: {late}");
+            let root = root.join(format!("{gone}-{late}"));
             let w = Autosaver::new(root.clone());
             w.write(e.session_arc(), song.to_str().map(str::to_owned), kept);
             drop(w);
@@ -7287,7 +7294,7 @@ mod tests {
             }
             let mut r = Engine::default();
             assert_eq!(recover_with_status(&mut r, &leftovers(&root).remove(0)).unwrap(), (Vec::new(), None));
-            assert_eq!(heard(&r), audio, "every pass, once; drive gone: {gone}");
+            assert_eq!(heard(&r), audio, "every pass, once; drive gone: {gone}, late: {late}");
         }
     }
 

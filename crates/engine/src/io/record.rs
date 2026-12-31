@@ -859,6 +859,8 @@ struct TakeLoad {
 
 /// A take file's audio at the session's rate `hz` (converted at `quality`), and what the file says about itself.
 fn decode_take(path: &Path, hz: u32, quality: SrcQuality) -> Result<(AudioBuffer, craft_audio::AudioInfo), EngineError> {
+    #[cfg(test)]
+    crate::autosave::drive_goes_away_at(path, true);
     let bytes = read_file(path)?;
     let (info, mut buf) = craft_audio::decode(&bytes, None).map_err(|err| EngineError::Io(format!("{}: {err}", path.display())))?;
     if buf.sample_rate != hz && buf.sample_rate > 0 {
@@ -906,7 +908,7 @@ thread_local! {
 /// [`FAIL_TAKE_READ_OF`]).
 #[cfg(test)]
 fn injected_read_failure(path: &Path) -> Result<(), EngineError> {
-    crate::autosave::drive_goes_away_at(path);
+    crate::autosave::drive_goes_away_at(path, false);
     let named = FAIL_TAKE_READ_OF.with_borrow(|name| name.is_some_and(|name| path.file_name().is_some_and(|f| f.to_string_lossy().contains(name))));
     if FAIL_TAKE_READS.get() || named {
         let err = std::io::Error::other("injected read failure");
@@ -1067,7 +1069,7 @@ fn place_take(
 /// from what was decoded: a pass it cuts short is kept only past its middle, as when recording
 /// stops (of any length when the pass was cut off). When no pass is kept (a loop take stopped before the middle of its first pass), the
 /// take's files are returned as unused, so a finished recording removes them; a kept take keeps
-/// them all. A take in a Media Folder that ends at a file that can't be read keeps every pass it
+/// them all. A take that ends at a file that can't be read now, but may be later, keeps every pass it
 /// reached, since recovery goes on after what is placed now. In that recovery, the files placed
 /// before hold their place in the take, and only what the others hold of each pass is placed.
 fn place_loop_take(
@@ -1123,7 +1125,8 @@ fn place_loop_take(
         }
         covered = span.end;
     }
-    let goes_on = goes_on || (managed && !problems.is_empty());
+    // (the drive of a take in the session's folder can also go after a file's length was read)
+    let goes_on = goes_on || problems.iter().any(|(path, _)| managed || crate::autosave::may_come_back(path));
     if kept_passes.last().is_some_and(|(_, kept, _)| kept.end > covered) {
         kept_passes = kept_of(covered, if goes_on { Ended::CutOff } else { ended });
     }
