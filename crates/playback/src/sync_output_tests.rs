@@ -638,18 +638,14 @@ fn stopping_an_already_stopped_presentation_does_not_expect_another_transition()
     let (audio, callback) = channel();
     output.send_transport(true, || audio.send(Cmd::Stop).is_ok());
     assert!(matches!(callback.try_recv(), Ok(Cmd::Stop)));
-    // MIDI Thru still hears of the Stop: no transport will be seen to stop.
+    assert!(matches!(requests.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)));
+    // The user's Stop tells MIDI Thru, stopped or not.
+    output.release_thru();
     assert!(matches!(requests.try_recv(), Ok(Update::ThruStop)));
-    assert!(matches!(requests.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)));
-    // A Stop while playing leaves Thru to the transport's stop, which the worker sees.
-    output.view.lock().unwrap().push(block(Instant::now(), 0., 480., Duration::ZERO));
-    output.send_transport(true, || audio.send(Cmd::Stop).is_ok());
-    assert!(matches!(requests.try_recv(), Ok(Update::Wake(_, true))));
-    assert!(matches!(requests.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)));
 }
 
-/// With the transport stopped, a key and the pedal held through MIDI Thru: Stop lets go of them,
-/// as a Stop while playing does.
+/// With the transport stopped, a key and the pedal held through MIDI Thru: the user's Stop lets go
+/// of them, as a Stop while playing does.
 #[test]
 fn a_stop_while_stopped_ends_what_thru_holds() {
     use soundcraft_model::{ChannelFormat, MidiOutput, TrackKind};
@@ -691,6 +687,19 @@ fn a_stop_while_stopped_ends_what_thru_holds() {
     assert_eq!(ended, [vec![0x83, 60, 0], vec![0xB3, 64, 0]]);
     feed.receive(0, &[0x80, 60, 0]);
     assert!(got.recv_timeout(Duration::from_millis(100)).is_err(), "the key's release sends nothing more");
+    // All MIDI Notes Off while Thru holds a key: Thru lets go first, so the channel still gets
+    // All Notes Off and All Sound Off.
+    feed.receive(0, &[0x90, 62, 100]);
+    assert_eq!(got.recv_timeout(Duration::from_secs(2)).unwrap(), [0x93, 62, 100]);
+    tx.send(Update::Panic(crate::track_midi::panic_messages)).unwrap();
+    worker.unpark();
+    let mut panic = Vec::new();
+    while let Ok(m) = got.recv_timeout(Duration::from_millis(300)) {
+        panic.push(m);
+    }
+    for m in [vec![0x83, 62, 0], vec![0xB3, 123, 0], vec![0xB3, 120, 0]] {
+        assert!(panic.contains(&m), "{m:02x?} in {panic:02x?}");
+    }
     drop(tx);
     worker.unpark();
     handle.join().unwrap();

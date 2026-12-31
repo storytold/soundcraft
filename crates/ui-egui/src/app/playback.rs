@@ -444,6 +444,14 @@ impl SoundApp {
         follows
     }
 
+    /// The user's Stop ends what they hold through MIDI Thru, also when the transport was stopped
+    /// already.
+    fn release_thru(&self) {
+        if let Some(p) = &self.player {
+            p.release_thru();
+        }
+    }
+
     /// Stop, with `rest` asked for right after it. A move among those set the insertion when its command ran, before
     /// this Stop, so the insertion ends where the last one went and not where the Stop was.
     fn stop_before(&mut self, rest: &[TransportRequest]) {
@@ -2592,10 +2600,12 @@ impl SoundApp {
                 TransportRequest::Stop | TransportRequest::Pause => {
                     self.drop_record_request();
                     self.stop_before(reqs.as_slice());
+                    self.release_thru();
                 }
                 TransportRequest::TogglePlay => {
                     if self.is_playing() {
                         self.stop_before(reqs.as_slice());
+                        self.release_thru();
                     } else {
                         self.play_from_selection();
                     }

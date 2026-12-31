@@ -178,8 +178,8 @@ enum Update {
     /// The callback was sent a transport command: what it had published last before that, and
     /// whether the command is a Stop.
     Wake(Option<(u64, bool)>, bool),
-    /// Stop while the transport was not playing: MIDI Thru lets go of what it holds, as it does
-    /// when the transport stops.
+    /// The user pressed Stop: MIDI Thru lets go of what it holds, as it does when the transport
+    /// stops ([`Output::release_thru`]).
     ThruStop,
 }
 impl Output {
@@ -292,8 +292,11 @@ impl Output {
         if (send() || stop) && !already_stopped {
             let _ = tx.send(Update::Wake(before, stop));
         }
-        // No playing transport will be seen to stop: MIDI Thru is told of the Stop itself.
-        if stop && !before.is_some_and(|(_, playing)| playing) {
+    }
+    /// The user pressed Stop: MIDI Thru lets go of what it holds now, also when the transport was
+    /// stopped already or its stop is never published (the audio device went away).
+    pub(crate) fn release_thru(&self) {
+        if let Some((tx, _)) = &self.worker {
             let _ = tx.send(Update::ThruStop);
         }
     }
@@ -839,9 +842,9 @@ fn same_feed(a: Option<&Arc<MidiFeed>>, b: Option<&Arc<MidiFeed>>) -> bool {
 fn play_position(view: &View, now: Instant) -> i64 {
     view.lock().unwrap_or_else(std::sync::PoisonError::into_inner).read(now, false, 0).0.map_or(0, |b| b.sample_index_at(now))
 }
-/// Stop the route `index` of `port`. Its notes end one by one; its pedal up and All Notes Off are
-/// not sent on a channel where MIDI Thru holds a key or the pedal, which the player still holds
-/// (a route replaced by an offset change, say: [`thru_holds`]). All MIDI Notes Off, and a port
+/// Stop the route `index` of `port`. Its notes end one by one; All Notes Off is not sent on a
+/// channel where MIDI Thru holds a key or the pedal, nor its pedal up where Thru holds the pedal,
+/// which the player still holds (a route replaced by an offset change, say: [`thru_holds`]). All MIDI Notes Off, and a port
 /// that closes, end Thru's notes too.
 fn clear_route<C: SyncPort>(name: &str, port: &mut Port<C>, index: usize, stats: &Stats) {
     port.future.retain(|event| event.route != index);

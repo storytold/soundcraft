@@ -257,9 +257,10 @@ fn a_loss_ends_only_what_arrived_up_to_it() {
     assert!(thru.holds(), "the key and pedal from after the loss stay down");
     assert_eq!(play(&mut thru, &s, &names, &[ev(0, 0x80, 64, 0), ev(0, 0xB0, 64, 0)]), [w("SYN", &[0x80, 64, 0]), w("SYN", &[0xB0, 64, 0])]);
     assert!(!thru.holds());
-    // A key pressed again after the loss is held from then.
-    thru.route(&s, &names, 0, 10, &ev(0, 0x90, 60, 100), &mut |_, _| {});
-    thru.route(&s, &names, 0, 40, &ev(0, 0x90, 60, 100), &mut |_, _| {});
+    // A key pressed again, and the pedal put down again, after the loss are held from then.
+    for (arrived, e) in [(10, ev(0, 0x90, 60, 100)), (10, ev(0, 0xB0, 64, 127)), (40, ev(0, 0x90, 60, 100)), (40, ev(0, 0xB0, 64, 127))] {
+        thru.route(&s, &names, 0, arrived, &e, &mut |_, _| {});
+    }
     thru.release_ports(midi_port_bit(0), &|_| 30, &mut |_, _| panic!("pressed again after the loss"));
     assert!(thru.holds());
 }

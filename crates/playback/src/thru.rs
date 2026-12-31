@@ -15,7 +15,7 @@
 //! it then; the MIDI output worker keeps the two apart, see `sync_output.rs`). Notes and pedals are let go of by Thru itself when their owner no longer
 //! reaches the destination ([`Thru::follow`]: the track was taken out of record, muted, routed
 //! elsewhere, its input changed, MIDI Thru switched off), when their input port lost events
-//! ([`Thru::release_ports`]: those that arrived before the loss), when their output port loses its last route and closes, or is
+//! ([`Thru::release_ports`]: those that arrived up to the loss), when their output port loses its last route and closes, or is
 //! closed as no longer listed or bound to another port now ([`Thru::release_dest`]), and on Stop and All MIDI Notes Off ([`Thru::release_all`]); a key
 //! released after that sends nothing more.
 //!
@@ -27,7 +27,7 @@ use soundcraft_mix::{LiveMidi, MidiPorts, midi_output_muted, midi_port_bit, midi
 use soundcraft_model::{MidiInput, MidiOutput};
 
 /// A note Thru started on a destination.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 struct Held {
     /// Input port index ([`MidiPorts`]) and channel the key came from.
     port: u8,
@@ -49,7 +49,7 @@ impl Held {
 
 /// A sustain pedal Thru put down on a destination, who put it there, and when the pedal down
 /// arrived.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 struct Pedal {
     port: u8,
     channel: u8,

@@ -1835,6 +1835,15 @@ impl Player {
         self.side().give_busses(&self.tx, taps);
     }
 
+    /// The user pressed Stop (after [`Self::stop`]): MIDI Thru lets go of the notes and pedals it
+    /// holds on the MIDI outputs at once, whether or not the transport was playing. A stop the
+    /// user did not ask for (the end of the playback, a refused start) leaves them to the
+    /// transport's own stop.
+    pub fn release_thru(&self) {
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+        self.sync_output.lock().unwrap_or_else(PoisonError::into_inner).release_thru();
+    }
+
     /// Stop. Auditions sent before this never sound after it, even when they reach the audio
     /// thread in the same callback as the Stop. A preview ends too.
     pub fn stop(&self) {
