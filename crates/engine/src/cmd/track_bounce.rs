@@ -233,7 +233,7 @@ fn plan(e: &Engine, p: &Value) -> Result<Plan> {
             if format == EncodeFormat::Flac && (render.format.channels() > 8 || e.session().sample_rate.hz() > 655_350) {
                 return Err(bad(ID, "FLAC supports at most eight channels and 655350 Hz"));
             }
-            crate::io::preflight_bounce_destination(e, &file, false)?;
+            crate::io::preflight_export_destination(e, ID, &file, false)?;
             Ok(render)
         })();
         match result {
