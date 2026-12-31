@@ -511,9 +511,10 @@ fn preset_names(dir: &std::path::Path) -> Result<Vec<String>, String> {
 
 type Listed = Result<std::sync::Arc<[String]>, std::sync::Arc<str>>;
 
-/// `preset_names` for a menu: read when the menu opens, not on every frame it stays open.
+/// `preset_names` for a menu: read when the menu opens, not on every frame it stays open. Each window
+/// counts its own frames, so each keeps its own list.
 pub(crate) fn listed_presets(ui: &egui::Ui, dir: &std::path::Path) -> Listed {
-    let id = egui::Id::unique(("listed_presets", dir));
+    let id = egui::Id::unique(("listed_presets", dir, ui.ctx().viewport_id()));
     let frame = ui.ctx().cumulative_frame_nr();
     let shown = ui.ctx().data(|d| d.get_temp::<(u64, Listed)>(id));
     let listed = shown
@@ -1360,6 +1361,10 @@ pub struct SoundApp {
     last_frame: Option<f64>,
     /// Plugin scans started from the native menu bar that have not finished (#2632).
     menu_scans: crate::menus::dynamic::MenuScans,
+    /// The Track Presets folder as the native menu bar last listed it, and when: the bar refreshes
+    /// several times a second, so the folder is read again only after a short while
+    /// (`track_presets::native_listing`).
+    native_presets: Option<(std::path::PathBuf, web_time::Instant, Listed)>,
     last_meter_poll: f64,
     /// When a meter take last brought new audio blocks (uptime, seconds).
     last_meter_block: f64,

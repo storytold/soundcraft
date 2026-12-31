@@ -105,7 +105,7 @@ pub(crate) fn choosing_key(chars: &str) -> Option<egui::Key> {
     }
 }
 
-/// One of `menus::dynamic::SUBMENUS` (Open Recent, Instrument): its Cocoa submenu, rebuilt
+/// One of `menus::dynamic::SUBMENUS` (Open Recent, Instrument, Recall Track Preset): its Cocoa submenu, rebuilt
 /// whenever what it should show changes.
 struct Dynamic {
     /// Its index in `SUBMENUS`, and in what `dynamic::submenus` returns.
