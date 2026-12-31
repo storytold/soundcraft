@@ -232,7 +232,7 @@ impl Devices {
             );
         }
         if !soundcraft_engine::io::records_midi(e) {
-            return refused("no track is record-enabled (`mix.record_arm`)");
+            return refused("no audio, MIDI or instrument track is record-enabled (`mix.record_arm`)");
         }
         let _running = self.stop.start();
         let mut inputs = (self.open_midi)(self.disabled.clone());

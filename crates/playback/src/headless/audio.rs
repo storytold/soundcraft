@@ -74,6 +74,10 @@ pub(super) fn record(devices: &Devices, e: &mut Engine, id: &str, seconds: f64) 
         }
     }
     await_input(&mut input, &devices.stop).map_err(refused)?;
+    if devices.stop.asked() {
+        let problems = ["stopped before the recording started: nothing was recorded"];
+        return Ok(json!({"clips": [], "from": start, "to": start, "audio_device": null, "audio_input": input.device_name, "problems": problems}));
+    }
     let player = devices.player(e, id)?;
     let pass = Pass { from: start, end: Some(end), looped: None, punch: Some(Range::new(start, end)), seconds };
     // Before the input is armed: a slow read is no part of the take.
