@@ -346,6 +346,36 @@ fn a_switched_off_plugin_gets_automation_from_another_track_only_where_it_has_so
     }
 }
 
+/// Clips of two tracks go one track down each. What a clip brings must not be lost because the track it goes to gave its
+/// own automation away in the same move.
+#[test]
+fn two_clips_shuffled_down_together_lose_no_automation_to_a_switched_off_plugin() {
+    use soundcraft_dsp::plugin_activity::{Action, Note, hold};
+    // Holds are for the whole process: a plugin no other test here uses.
+    hold(&[Note { plugin: "Fixture Wide 49 ports".into(), format: "CLAP".into(), action: Action::SetUp }]);
+    let (mut e, [_, to], clip) = a_clip_with_plugin_automation_beside_the_fixture();
+    let gain = AutoParam::Plugin { slot: 0, param: "7".into() };
+    let s = e.session_mut();
+    s.edit.automation_follows_edit = true;
+    let last = s.add_track(TrackKind::Audio, ChannelFormat::Mono, Some("Last"));
+    let second = s.new_clip_id();
+    let t = s.track_mut(to).unwrap();
+    t.mixer.inserts[0] = Some(Insert::new("clap:org.soundcraft.test.wide49ports"));
+    t.playlist_mut().unwrap().clips = vec![Clip::audio(second, "dc", SourceId(77), 0, 0, 1000)];
+    t.automation.clear();
+    t.lane_mut(&gain).set_point(500, 0.25);
+    e.execute("edit.mode", &json!({"mode": "shuffle"})).unwrap();
+    let r = e.execute("edit.move_clips", &json!({"clips": [clip.0, second.0], "track": to.0, "by": 0})).unwrap();
+    assert_eq!(r["moved"], 2);
+    let values = |e: &Engine| {
+        let lanes = e.session().tracks.iter().filter_map(|t| t.lane(&gain));
+        lanes.flat_map(|l| l.points.iter().map(|p| p.value)).collect::<Vec<_>>()
+    };
+    let kept = values(&e);
+    assert!(kept.contains(&1.0) && kept.contains(&0.25), "{kept:?}: {r}");
+    assert!(e.session().track(last).unwrap().lane(&gain).is_some_and(|l| l.points.iter().any(|p| p.value == 0.25)));
+}
+
 /// A bounce, stems and a commit without a plugin that is switched off say so in their `warning`, as they do for one that
 /// could not be loaded.
 #[test]

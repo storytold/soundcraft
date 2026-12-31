@@ -3230,13 +3230,23 @@ pub fn shuffle_clips(s: &mut Session, ids: &[ClipId], delta: Samples, dest: &[(T
     let moving: HashSet<ClipId> = ids.iter().copied().collect();
     let sources: Vec<TrackId> = s.tracks.iter().filter(|t| t.clips().iter().any(|c| moving.contains(&c.id) && !locked(c))).map(|t| t.id).collect();
     let mut lifted = Vec::new();
+    let mut left_out = LeftOut::new();
     for t in sources {
         let d = lands(dest, t);
         // What the other track can't take isn't lifted off this one. Nothing is looked up unless automation follows.
+        // Settled here for the landing too: the other track's own clips may take its automation away in between.
         let stay = if d != t && s.edit.automation_follows_edit { refused_lanes(s, (t, d)) } else { HashSet::new() };
-        lifted.extend(lift_all(s, t, &moving, Lifted::Moved(&stay)).into_iter().map(|(c, points)| (t, d, c, points)));
+        for (c, mut points) in lift_all(s, t, &moving, Lifted::Moved(&stay)) {
+            points.retain(|(param, _)| {
+                let comes = !stay.contains(param);
+                if !comes {
+                    left_out.insert((t, param.clone()));
+                }
+                comes
+            });
+            lifted.push((t, d, c, points));
+        }
     }
-    let mut left_out = LeftOut::new();
     for (d, first, at) in groups {
         let block: Vec<&mut (TrackId, TrackId, Clip, Vec<(AutoParam, AutomationPoint)>)> = lifted.iter_mut().filter(|l| l.1 == d).collect();
         let clips: Vec<Clip> = block.iter().map(|l| landed(s, d, &l.2, first, at)).collect();
@@ -3245,11 +3255,7 @@ pub fn shuffle_clips(s: &mut Session, ids: &[ClipId], delta: Samples, dest: &[(T
         let mut placed = Vec::new();
         let room = Range::new(at, at.saturating_add(len));
         keep_shuffle_insert_levels(s, d, room, |s| {
-            for ((t, _, from, points), c) in block.into_iter().zip(clips) {
-                // On its own track a clip keeps the automation that is there already.
-                if *t != d {
-                    leave_out(s, (*t, d), points, &mut left_out);
-                }
+            for ((_, _, from, points), c) in block.into_iter().zip(clips) {
                 automation_with_notes(s, &c, from.start, points);
                 put_automation(s, d, c.start, points);
                 placed.push(c);

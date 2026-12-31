@@ -1108,6 +1108,8 @@ fn a_switched_off_instrument_is_not_committed_unasked_nor_written_over() {
     let dir = folder("recovery-commit");
     std::fs::create_dir_all(&dir).unwrap();
     let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+    // A Commit that takes longer goes on in the background, with the new track made some frames later.
+    app.work.wait = std::time::Duration::from_secs(60);
     let id = app.run("track.new", json!({"kind": "instrument", "name": "Keys"})).unwrap()["tracks"][0].as_u64().unwrap();
     app.engine.session_mut().tracks[0].instrument = Some(soundcraft_model::Insert::new(SYNTH));
     let clip = app.run("midi.new_clip", json!({"track": id, "start": 0, "end": 48_000})).unwrap()["clip"].clone();
