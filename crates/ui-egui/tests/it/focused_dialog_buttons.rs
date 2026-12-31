@@ -403,7 +403,8 @@ fn a_held_enter_leaves_it_open(app: &mut SoundApp, name: &str) {
     soundcraft_ui_egui::framework::install_headless(&ctx);
     run_frame(&ctx, app, vec![enter_key(false)]);
     for _ in 0..3 {
-        run_frame(&ctx, app, vec![enter_key(true)]);
+        // Desktop windows deliver held key presses with `repeat: false`.
+        run_frame(&ctx, app, vec![enter_key(false)]);
     }
     assert_eq!(app.dialogs.open_name(), Some(name), "the held Enter's repeats don't press Cancel");
     run_frame(&ctx, app, vec![enter_up()]);
@@ -441,10 +442,10 @@ fn a_held_enter_leaves_dialogs_that_start_on_cancel_open() {
     a_held_enter_leaves_it_open(&mut app, "clip_looping");
 }
 
-/// Only the Delete Track question ignores a held Enter on its focused OK (#1978). Every other dialog's OK, such as
-/// Group's, still answers a repeated Enter when it has the focus, as before.
+/// With `ConfirmKeys`, Group is the only modal dialog whose focused OK still answers a repeated Enter; every other
+/// modal dialog ignores a held key's repeats (#1978).
 #[test]
-fn a_held_enter_still_presses_another_dialogs_focused_ok() {
+fn a_held_enter_still_presses_the_group_dialogs_focused_ok() {
     let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
     let groups = app.engine.session().groups.len();
     app.run("edit.select", json!({"tracks": ["Kick"]})).unwrap();
@@ -712,4 +713,31 @@ fn held_enter_after_a_failed_template(tag: &str, focus: impl Fn(&mut Harness<'st
     h.run_steps(2);
     assert_eq!(h.state().engine.session().name, "Song C", "{tag}: a fresh Enter makes it");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The key that answers a dialog does nothing in the session behind it while it is still held: Enter opens no New Memory
+/// Location, Space starts no playback and Escape closes no tool window.
+#[test]
+fn a_key_held_on_after_it_answered_a_dialog_does_nothing_behind_it() {
+    for key in [Key::Enter, Key::Space, Key::Escape] {
+        let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+        app.run("window.beat_detective", json!({})).unwrap();
+        let kick = app.engine.session().track_by_name("Kick").unwrap().id;
+        assert!(app.dialogs.open_delete_tracks(&app.engine, vec![kick]));
+        let mut h = harness(app);
+        let press = |h: &mut Harness<'_, SoundApp>, pressed| {
+            h.event(Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE });
+            h.run_steps(3);
+        };
+        let behind =
+            |h: &Harness<'_, SoundApp>| (h.state().dialogs.open_name(), h.state().is_playing(), h.query_by_label("Capture Selection").is_some());
+        for _ in 0..4 {
+            press(&mut h, true);
+            assert_eq!(behind(&h), (None, false, true), "a held {key:?} only answers the dialog");
+        }
+        assert_eq!(h.state().engine.session().track(kick).is_some(), key == Key::Escape, "{key:?} answers the dialog");
+        press(&mut h, false);
+        press(&mut h, true);
+        assert_ne!(behind(&h), (None, false, true), "a new press of {key:?} is the session's");
+    }
 }

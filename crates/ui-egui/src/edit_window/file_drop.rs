@@ -13,7 +13,7 @@ use egui::{Align2, Pos2, Rect, Stroke, StrokeKind, pos2};
 use serde_json::json;
 use soundcraft_engine::io::DecodedImport;
 use soundcraft_model::{Track, TrackId, TrackKind};
-use soundcraft_time::Samples;
+use soundcraft_time::{MAX_POSITION, Range, Samples};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -227,12 +227,12 @@ pub(crate) fn take(app: &mut SoundApp, ctx: &egui::Context, path: &Path, pos: Op
     let Ok(text) = crate::dialogs::unicode(path) else { return false };
     let mut params = json!({"path": text, "at": land.at});
     // Several files dropped on a lane: the first goes on that track, the others beside it.
-    if let Some((track, _)) = land.track.filter(|_| !app.file_drops.lane_used)
+    let lane = land.track.filter(|_| !app.file_drops.lane_used).map(|(track, _)| track);
+    if let Some(track) = lane
         && let Some(o) = params.as_object_mut()
     {
         o.insert("track".into(), json!(track.0));
         o.insert("new_tracks".into(), json!(false));
-        app.file_drops.lane_used = true;
     }
     let rate = app.engine.session().sample_rate.hz();
     // What hovering already has of this file: its audio, or the decode under way, which the import waits for.
@@ -249,6 +249,19 @@ pub(crate) fn take(app: &mut SoundApp, ctx: &egui::Context, path: &Path, pos: Op
         }
         _ => Prepared::No,
     };
+    // On a lane the file goes over what lies there, as far as it is long: to the end of the timeline while that
+    // isn't known.
+    if let Some(track) = lane {
+        let end = match &prepared {
+            Prepared::Ready(decoded) => land.at.saturating_add(Samples::try_from(decoded.frames()).unwrap_or(Samples::MAX)),
+            _ => MAX_POSITION,
+        };
+        if app.would_cover_unshown_take(&[(track, Range::new(land.at, end))]) {
+            super::drag::refuse_changed_drop(app);
+            return true;
+        }
+        app.file_drops.lane_used = true;
+    }
     crate::import::place(app, params, prepared);
     true
 }

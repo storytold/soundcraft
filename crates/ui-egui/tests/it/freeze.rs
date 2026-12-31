@@ -14,6 +14,10 @@ fn harness() -> Harness<'static, SoundApp> {
     let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
     app.run("track.height", json!({"tracks": ["Kick"], "height": "medium"})).unwrap();
     app.run("edit.select", json!({"tracks": ["Kick", "Bass"]})).unwrap();
+    shown(app)
+}
+
+fn shown(app: SoundApp) -> Harness<'static, SoundApp> {
     let mut h = Harness::builder()
         .with_context_setup(soundcraft_ui_egui::framework::install_headless)
         .with_size(vec2(1400.0, 900.0))
@@ -348,6 +352,92 @@ fn a_change_that_could_not_be_read_at_first_still_unfreezes() {
     gives(&app, "Snare", None);
     app.run("track.freeze", json!({"tracks": ["Snare"]})).unwrap_err();
     assert!(!is_frozen(&app, "Snare"));
+}
+
+/// A plugin that never came back when it was asked for its settings isn't asked again: its track is frozen with the last
+/// known ones, and the reply says so. Trying again would never help.
+#[test]
+fn a_track_is_frozen_with_the_last_known_settings_of_a_plugin_that_is_not_asked() {
+    let root = std::env::temp_dir().join(format!("soundcraft-freeze-not-asked-autosave-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("plugins-that-never-answer.json"), json!(["clap:org.soundcraft.test.gain"]).to_string()).unwrap();
+    let mut app = opened("not-asked", |_| ());
+    app.autosave_dir = Some(root.clone());
+    let kick = app.engine.session().track_by_name("Kick").unwrap().id;
+    report(&app, "Kick", Vec::new());
+    app.player().unwrap().open_editor(kick, 0).unwrap();
+    app.player().unwrap().close_editor(kick, 0);
+    let reply = app.run("track.freeze", json!({"tracks": ["Kick"]})).unwrap();
+    assert!(is_frozen(&app, "Kick"));
+    assert!(reply["unread_plugin_settings"].as_str().is_some_and(|said| said.contains("Kick")), "{reply}");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Opening a window on a frozen track asks the plugin for its settings, to tell a later edit from none. One that isn't
+/// asked any more would hold SoundCraft up there, in the very window that has Ask Again.
+#[test]
+fn a_plugin_that_is_not_asked_can_have_its_window_opened_on_a_frozen_track() {
+    let root = std::env::temp_dir().join(format!("soundcraft-freeze-window-autosave-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("plugins-that-never-answer.json"), json!(["clap:org.soundcraft.test.gain"]).to_string()).unwrap();
+    let mut app = opened("not-asked-window", |e| freeze(e, &["Kick"]));
+    app.autosave_dir = Some(root.clone());
+    let kick = app.engine.session().track_by_name("Kick").unwrap().id;
+    // (the first read looks up who isn't to be asked, as sending the opened session does)
+    app.run("session.save_copy", json!({"path": root.join("Copy.scraft")})).unwrap();
+    report(&app, "Kick", Vec::new());
+    let asked = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+    let count = std::sync::Arc::clone(&asked);
+    let read = move || {
+        count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Some(b"new".to_vec())
+    };
+    app.player().unwrap().set_state_reader(kick, 0, Box::new(read));
+    app.player().unwrap().open_editor(kick, 0).unwrap();
+    assert_eq!(asked.load(std::sync::atomic::Ordering::Relaxed), 0);
+    // Ask Again does ask it, and what it changed meanwhile isn't in the render.
+    assert_eq!(app.run("window.plugin_ask_again", json!({"track": kick.0, "slot": 0})).unwrap()["answered"], true);
+    assert!(!is_frozen(&app, "Kick"));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// The song of [`opened`] in a window. Its plugins aren't asked for their settings, but a second one on Kick is.
+fn with_one_not_asked(name: &str) -> (std::path::PathBuf, Harness<'static, SoundApp>) {
+    let root = std::env::temp_dir().join(format!("soundcraft-freeze-{name}-autosave-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("plugins-that-never-answer.json"), json!(["clap:org.soundcraft.test.gain"]).to_string()).unwrap();
+    let mut app = opened(name, |e| {
+        let state: Vec<u8> = [1.0f64, 0.0].into_iter().flat_map(f64::to_le_bytes).collect();
+        e.execute("mix.insert", &json!({"track": "Kick", "slot": "b", "plugin": "clap:org.soundcraft.test.reporter"})).unwrap();
+        e.execute("mix.insert_state", &json!({"track": "Kick", "slot": "b", "state": soundcraft_model::b64::encode(&state)})).unwrap();
+    });
+    app.autosave_dir = Some(root.clone());
+    app.run("edit.select", json!({"tracks": ["Kick"]})).unwrap();
+    (root, shown(app))
+}
+
+/// Track > Freeze renders over many frames: what it says at the end names the plugins it rendered with older settings.
+#[test]
+fn a_freeze_from_the_menu_says_at_its_end_which_plugins_were_not_asked() {
+    let (root, mut h) = with_one_not_asked("not-asked-menu");
+    freeze_from_menu(&mut h);
+    finish(&mut h);
+    let _ = std::fs::remove_dir_all(&root);
+    let said = &h.state().ui.status;
+    assert_eq!(frozen(&h), ["Kick"], "{said}");
+    assert!(said.starts_with("Frozen tracks: 1") && said.contains("on Kick"), "{said}");
+}
+
+/// A width change refused for another plugin made nothing again, so nothing is as last saved.
+#[test]
+fn a_refused_width_change_says_nothing_of_a_plugin_that_is_not_asked() {
+    let (root, mut h) = with_one_not_asked("not-asked-width");
+    let kick = h.state().engine.session().track_by_name("Kick").unwrap().id;
+    h.state().player().unwrap().set_state_reader(kick, 1, Box::new(|| None));
+    let refused = h.state_mut().run("track.change_width", json!({"tracks": [kick.0], "format": "stereo"})).unwrap_err();
+    h.run_steps(2);
+    let _ = std::fs::remove_dir_all(&root);
+    assert_eq!(h.state().ui.status, refused);
 }
 
 #[test]

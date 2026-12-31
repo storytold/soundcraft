@@ -1001,3 +1001,120 @@ fn unloop_leaves_the_pieces_of_a_split_clip_when_the_tempo_changes_after_the_spl
         }
     }
 }
+
+/// A note played twice in one clip of a loop doesn't make its copies pieces of a split one: they are as long as that clip.
+#[test]
+fn unloop_takes_the_copies_of_a_clip_that_got_the_same_note_again() {
+    for (count, edited) in [(3, 0), (4, 0), (4, 1), (5, 2)] {
+        for selected in 0..count {
+            let (mut e, old) = two_bars(false);
+            e.execute("edit.clear", &json!({"clips": old})).unwrap();
+            e.execute("midi.new_clip", &json!({"track": "Keys", "start": 0, "length": 2 * SECOND})).unwrap();
+            let first = clips(&e, 0)[0].id;
+            e.execute("midi.note_add", &json!({"clip": first, "pitch": 60, "start_ticks": 0, "length_ticks": 200})).unwrap();
+            e.execute("clip.loop", &json!({"clip": first, "count": count})).unwrap();
+            let clip = clips(&e, 0)[edited].id;
+            e.execute("midi.note_add", &json!({"clip": clip, "pitch": 60, "start_ticks": 960, "length_ticks": 200})).unwrap();
+            let all = clips(&e, 0);
+            let case = format!("{count} clips, {edited} edited, {selected} selected");
+            e.execute("clip.unloop", &json!({"clip": all[selected].id})).unwrap_or_else(|why| panic!("{case}: {why}"));
+            assert_eq!(clips(&e, 0), all[..1], "{case}");
+        }
+    }
+}
+
+/// The halves of a clip that plays a phrase twice are the same, and at twice the tempo as long in beats as the whole clip was.
+/// Unloop still leaves both.
+#[test]
+fn unloop_leaves_the_same_halves_of_a_split_clip_when_the_tempo_doubles() {
+    for selected in 0..4 {
+        let (mut e, old) = two_bars(false);
+        e.execute("edit.clear", &json!({"clips": old})).unwrap();
+        e.execute("midi.new_clip", &json!({"track": "Keys", "start": 0, "length": 2 * SECOND})).unwrap();
+        let first = clips(&e, 0)[0].id;
+        for start in [0, 1920] {
+            e.execute("midi.note_add", &json!({"clip": first, "pitch": 60, "start_ticks": start, "length_ticks": 200})).unwrap();
+        }
+        e.execute("clip.loop", &json!({"clip": first, "count": 3})).unwrap();
+        e.execute("edit.separate", &json!({"tracks": ["Keys"], "at": 5 * SECOND})).unwrap();
+        e.execute("event.tempo", &json!({"bpm": 240, "at": 4 * SECOND})).unwrap();
+        let split = clips(&e, 0);
+        assert!(split.len() == 4 && split[2].length == SECOND && split[3].length == SECOND);
+        let _ = e.execute("clip.unloop", &json!({"clip": split[selected].id}));
+        assert_eq!(clips(&e, 4 * SECOND), split[2..], "clip {selected} selected");
+    }
+}
+
+/// Clips of a drum loop at one tempo were edited: two copies in a row lost their last two hits, or one clip got a second hit. Two of
+/// them then hold what another one has one behind the other, like the halves of a split copy. Nothing was split, so all copies go.
+#[test]
+fn unloop_takes_edited_copies_of_a_phrase_that_repeats() {
+    for (hits, shorter, longer) in [(4, 1..3, None), (1, 0..0, Some(0)), (1, 0..0, Some(1))] {
+        for selected in 0..4 {
+            let (mut e, old) = two_bars(false);
+            e.execute("edit.clear", &json!({"clips": old})).unwrap();
+            e.execute("midi.new_clip", &json!({"track": "Keys", "start": 0, "length": 2 * SECOND})).unwrap();
+            let hit = |beat: i64, clip: ClipId| json!({"clip": clip, "pitch": 42, "start_ticks": beat * 960, "length_ticks": 200});
+            let first = clips(&e, 0)[0].id;
+            for beat in 0..hits {
+                e.execute("midi.note_add", &hit(beat, first)).unwrap();
+            }
+            e.execute("clip.loop", &json!({"clip": first, "count": 4})).unwrap();
+            let all: Vec<ClipId> = clips(&e, 0).iter().map(|c| c.id).collect();
+            for copy in &all[shorter.clone()] {
+                e.execute("midi.note_delete", &json!({"clip": copy, "indices": [2, 3]})).unwrap();
+            }
+            if let Some(clip) = longer {
+                e.execute("midi.note_add", &hit(1, all[clip])).unwrap();
+            }
+            e.execute("clip.unloop", &json!({"clip": all[selected]})).unwrap();
+            let left: Vec<ClipId> = clips(&e, 0).iter().map(|c| c.id).collect();
+            assert_eq!(left, [first], "{hits} hits, {longer:?} got one more, clip {selected} selected");
+        }
+    }
+}
+
+/// Two copies in a row were edited in different ways: one keeps the first hit of a drum loop and the next one the first two. Together
+/// they have hits the whole clip has too, but both are as long as it, so all copies go.
+#[test]
+fn unloop_takes_copies_that_were_edited_in_different_ways() {
+    for selected in 0..4 {
+        let (mut e, old) = two_bars(false);
+        e.execute("edit.clear", &json!({"clips": old})).unwrap();
+        e.execute("midi.new_clip", &json!({"track": "Keys", "start": 0, "length": 2 * SECOND})).unwrap();
+        let first = clips(&e, 0)[0].id;
+        for beat in 0..4 {
+            e.execute("midi.note_add", &json!({"clip": first, "pitch": 42, "start_ticks": beat * 960, "length_ticks": 200})).unwrap();
+        }
+        e.execute("clip.loop", &json!({"clip": first, "count": 4})).unwrap();
+        let all = clips(&e, 0);
+        e.execute("midi.note_delete", &json!({"clip": all[1].id, "indices": [1, 2, 3]})).unwrap();
+        e.execute("midi.note_delete", &json!({"clip": all[2].id, "indices": [2, 3]})).unwrap();
+        e.execute("clip.unloop", &json!({"clip": all[selected].id})).unwrap();
+        assert_eq!(clips(&e, 0), all[..1], "clip {selected} selected");
+    }
+}
+
+/// The halves of a split clip can end up as long as every other clip of the loop when the tempo gets faster there. The notes still
+/// tell them apart from edited copies: the second half has them earlier than the whole clip does. Unloop leaves both.
+#[test]
+fn unloop_leaves_halves_that_became_as_long_as_the_whole_clips() {
+    for selected in 0..3 {
+        let (mut e, old) = two_bars(false);
+        e.execute("edit.clear", &json!({"clips": old})).unwrap();
+        e.execute("event.tempo", &json!({"bpm": 120, "at": SLOW})).unwrap();
+        e.execute("midi.new_clip", &json!({"track": "Keys", "start": 0, "length": 2 * SECOND})).unwrap();
+        let first = clips(&e, 0)[0].id;
+        for beat in 0..4 {
+            e.execute("midi.note_add", &json!({"clip": first, "pitch": 60 + beat, "start_ticks": beat * 960, "length_ticks": 200})).unwrap();
+        }
+        e.execute("event.tempo", &json!({"bpm": 240, "at": 2 * SECOND})).unwrap();
+        e.execute("clip.loop", &json!({"clip": first, "count": 2})).unwrap();
+        e.execute("edit.separate", &json!({"tracks": ["Keys"], "at": SECOND})).unwrap();
+        e.execute("event.tempo", &json!({"bpm": 240, "at": 0})).unwrap();
+        let all = clips(&e, 0);
+        assert!(all.len() == 3 && all.iter().all(|c| c.length == SECOND));
+        let _ = e.execute("clip.unloop", &json!({"clip": all[selected].id}));
+        assert_eq!(clips(&e, 0)[..2], all[..2], "clip {selected} selected");
+    }
+}

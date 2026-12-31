@@ -638,7 +638,7 @@ fn a_copy_saved_where_the_moved_session_was_leaves_each_clip_its_audio() {
 
 /// Waits until the recovery copy for a plugin that is late is in `root`, then has it answer.
 fn late(app: &mut SoundApp, watch: soundcraft_engine::autosave::SettingsRead, at: (TrackId, usize), root: &std::path::Path) {
-    watch.asking(at, "Late");
+    watch.asking(at, "late", "Late");
     let start = std::time::Instant::now();
     while !app.autosaver.as_ref().unwrap().worked() {
         assert!(start.elapsed() < std::time::Duration::from_secs(20), "no copy in {}", root.display());

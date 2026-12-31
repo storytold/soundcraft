@@ -469,29 +469,23 @@ pub fn commit_track(e: &mut Engine, t: TrackId, failed: &mut Vec<FailedPlugin>, 
         return Err(EngineError::BadParams("track.commit".into(), format!("a sample is unavailable for a plug-in on `{}`", tr.name)));
     }
     let name = format!("{}.cm", tr.name);
-    let late = std::cell::RefCell::new(Vec::new());
-    let slots = std::cell::RefCell::new((Vec::new(), Vec::new()));
+    let played = std::cell::RefCell::new(crate::hosted::Played::default());
     let run = |out: &mut RenderOut| {
-        let mut render = soundcraft_mix::PreFaderRender::new(s, t, range);
         checked_blocks(s, t, range, &tr.name, || {
-            while let Some((block, n)) = render.next_block() {
-                out(block, n)?;
-            }
-            slots.replace((render.failed_plugins(), render.missing_plugins()));
-            late.replace(render.into_late());
+            played.replace(crate::hosted::render_pre_fader(s, t, range, out)?);
             Ok(())
         })
     };
     let audio = render_audio(s, RenderFolder::for_session(e).as_ref(), &Render { name: &name, channels: fmt.channels(), frames, run: &run })?;
-    let (failed_slots, missing_slots) = slots.into_inner();
-    note_failed_plugins(failed, s, &failed_slots);
-    note_missing_plugins(missing, s, &missing_slots);
+    let played = played.into_inner();
+    note_failed_plugins(failed, s, &played.failed);
+    note_missing_plugins(missing, s, &played.missing);
     let (mut mixer, mut automation) = (tr.mixer.clone(), tr.automation.clone());
     automation.retain(|lane| !matches!(lane.param, AutoParam::Plugin { slot, .. } if slot != u8::MAX));
     // The mixer reads a curve where its sound comes from on the timeline (docs/send-automation.md). Where the clip is
     // late against the timeline it can't tell that any more, so the points go with the sound.
     for lane in &mut automation {
-        move_curve(lane, &late.borrow());
+        move_curve(lane, &played.late);
     }
     if fmt.channels() > tr.channels() {
         mixer.pan = soundcraft_mix::mono_instrument_pan(mixer.pan.first().copied().unwrap_or(0.0)).to_vec();
@@ -1346,7 +1340,7 @@ mod long_render_tests {
     type Call = (&'static str, fn(u64, u64) -> Value);
 
     /// What can run on a worker thread: one of each kind.
-    const APART: [Call; 8] = [
+    const APART: [Call; 10] = [
         ("edit.consolidate", |t, _| json!({"tracks": [t], "start": 0, "end": LEN})),
         ("audiosuite.process", |_, c| json!({"process": "gain", "params": {"db": 3.0}, "clips": [c]})),
         ("audiosuite.process", |_, c| json!({"process": "maximizer", "clips": [c]})),
@@ -1355,6 +1349,8 @@ mod long_render_tests {
         ("audiosuite.process", |t, _| json!({"process": "signal_generator", "tracks": [t], "start": 0, "end": LEN})),
         ("track.commit", |t, _| json!({"tracks": [t]})),
         ("track.split_into_mono", |t, _| json!({"tracks": [t]})),
+        ("clip.gain_render", |_, c| json!({"clips": [c]})),
+        ("clip.effects_render", |_, c| json!({"clips": [c]})),
     ];
 
     /// Run on a worker thread, a command does what it does run at once: the same document and audio,
@@ -1485,15 +1481,51 @@ mod long_render_tests {
         }
     }
 
-    /// A hosted plugin stays on the thread that made it, so a commit through one doesn't leave it.
+    /// A commit through a hosted plugin says that this thread has to render it, and doesn't run without.
     #[test]
-    fn a_commit_through_a_hosted_plugin_does_not_run_apart() {
+    fn a_commit_through_a_hosted_plugin_asks_for_this_thread() {
         let (mut e, t, _) = session_with_a_clip();
         e.execute("track.new", &json!({"format": "stereo"})).unwrap();
         let other = e.session().tracks[1].id;
-        let commit = |e: &Engine, tracks: Value| e.work("track.commit", &json!({"tracks": tracks})).is_ok();
         e.session_mut().track_mut(other).unwrap().mixer.inserts[1] = Some(soundcraft_model::Insert::new("clap:does.not.exist"));
-        assert!(commit(&e, json!([t])) && !commit(&e, json!([other.0])) && !commit(&e, json!([t, other.0])));
+        let work = |tracks: Value| e.work("track.commit", &json!({"tracks": tracks})).unwrap();
+        let asks = |tracks: Value| work(tracks).hosted().is_some();
+        assert!(!asks(json!([t])) && asks(json!([other.0])) && asks(json!([t, other.0])));
+        assert!(work(json!([t])).run().is_ok() && work(json!([other.0])).run().is_err());
+    }
+
+    /// When the disk fills up, the thread with the hosted plugins renders the track again, for memory.
+    #[test]
+    fn a_disk_that_fills_up_has_the_hosted_plugins_play_again() {
+        use super::super::import::BLOCKS_UNTIL_FULL;
+        let dir = Dir::new("hosted-full");
+        let (mut e, t, _) = session_with_a_clip();
+        // (not installed: it stands for one, and lets the sound through)
+        e.session_mut().tracks[0].mixer.inserts[1] = Some(soundcraft_model::Insert::new("clap:does.not.exist"));
+        save_session(&mut e, &dir.session("Song")).unwrap();
+        let files = dir.audio_files("Song").len();
+        let params = json!({"tracks": [t]});
+        let mut work = e.work("track.commit", &params).unwrap();
+        let mut hosted = work.hosted().unwrap();
+        let worker = std::thread::spawn(move || {
+            let _threshold = StreamThreshold::set(1_000);
+            BLOCKS_UNTIL_FULL.set(Some(3));
+            let done = work.run();
+            (done, BLOCKS_UNTIL_FULL.take())
+        });
+        while !worker.is_finished() {
+            hosted.step(|| true);
+            std::thread::yield_now();
+        }
+        let (done, left) = worker.join().unwrap();
+        assert_eq!(left, Some(0), "the render got as far as the full disk");
+        assert!(e.offer_work(done.unwrap()));
+        e.execute("track.commit", &params).unwrap();
+        let made = e.session().sources.last().unwrap().id;
+        assert!(soundcraft_mix::streamed(&audio(&e, made)).is_none());
+        assert_eq!(dir.audio_files("Song").len(), files);
+        let start = &samples(&e, made)[0][..LEN as usize];
+        assert!(start[..4_000].iter().any(|x| x.abs() > 0.5) && start[20_000..].iter().any(|x| x.abs() > 0.5));
     }
 
     /// What a plugin's window, playback or a scroll changes meanwhile is kept, and Undo takes back
@@ -1566,6 +1598,39 @@ mod long_render_tests {
         assert!(e.offer_work(done), "the finished work was turned down because of a comment");
         e.execute("audiosuite.process", &p).unwrap();
         assert_eq!(e.session().tracks[0].comments, "louder in reel 2");
+    }
+
+    /// Clip Effects are kept with the view settings. Rendering them takes them off the clip, also when
+    /// the view scrolled meanwhile, and leaves another clip's alone.
+    #[test]
+    fn rendering_clip_effects_apart_takes_them_off_while_the_view_scrolls() {
+        let (mut e, t, c) = session_with_a_clip();
+        e.execute("edit.duplicate", &json!({"tracks": [t], "start": 0, "end": LEN})).unwrap();
+        let other = e.session().track(TrackId(t)).unwrap().clips().iter().map(|c| c.id.0).find(|id| *id != c).unwrap();
+        for clip in [c, other] {
+            e.execute("clip.effects_set", &json!({"clips": [clip], "params": {"gain": 3.0}})).unwrap();
+        }
+        let effects = |e: &Engine, clip: u64| e.session().edit.values.keys().any(|k| k.starts_with(&format!("clip_fx.{clip}.")));
+        assert!(effects(&e, c) && effects(&e, other));
+        let p = json!({"clips": [c]});
+        let render = |e: &Engine| e.work("clip.effects_render", &p).unwrap().run().unwrap();
+
+        let done = render(&e);
+        e.execute("view.scroll", &json!({"to": 500})).unwrap();
+        let view = e.session().edit.clone();
+        assert!(e.offer_work(done));
+        e.execute("clip.effects_render", &p).unwrap();
+        assert!(!effects(&e, c) && effects(&e, other));
+        let mut now = e.session().edit.clone();
+        let of_c = format!("clip_fx.{c}.");
+        now.values.extend(view.values.iter().filter(|(k, _)| k.starts_with(&of_c)).map(|(k, v)| (k.clone(), *v)));
+        assert!(now == view, "the scrolled view stays");
+        assert!(e.undo() && effects(&e, c));
+
+        // Changed while they were rendered, they aren't what was heard.
+        let done = render(&e);
+        e.execute("clip.effects_set", &json!({"clips": [c], "params": {"gain": 6.0}})).unwrap();
+        assert!(!e.offer_work(done));
     }
 
     /// Moving the playhead during the run takes away the selection the command began with. It is

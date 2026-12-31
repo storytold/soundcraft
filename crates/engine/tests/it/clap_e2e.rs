@@ -750,3 +750,76 @@ fn a_mono_in_clap_plugin_makes_a_mono_aux_stereo_and_hears_both_sides() {
     assert!(e.undo());
     assert_eq!(e.session().track(aux).unwrap().format, ChannelFormat::Mono);
 }
+
+/// Two tracks with a clip each, the first through a hosted gain and the second through a hosted plugin
+/// that only finds its latency while it runs.
+fn two_hosted_tracks(len: usize) -> (Engine, [u64; 2]) {
+    let mut e = Engine::default();
+    let s = e.session_mut();
+    let tone = (0..len).map(|i| (i as f32 * 0.03).sin() * 0.25).collect();
+    s.pool.insert(SourceId(77), Arc::new(SourceAudio::new(AudioBuffer { sample_rate: 48_000, channels: vec![tone] })));
+    let tracks = [0, 1].map(|_| {
+        let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+        let id = s.new_clip_id();
+        s.track_mut(t).unwrap().playlist_mut().unwrap().clips.push(Clip::audio(id, "tone", SourceId(77), 0, 0, len as i64));
+        t.0
+    });
+    // (Mode C is the one with the late latency)
+    for (t, mode) in tracks.into_iter().zip([0.0, 2.0]) {
+        e.execute("mix.insert", &json!({"track": t, "plugin": "clap:org.soundcraft.test.gain", "params": {"7": 2.0, "3": mode}})).unwrap();
+    }
+    (e, tracks)
+}
+
+/// Commit on a worker thread, with the hosted plugins rendered here a slice at a time, makes the same
+/// audio as at once.
+#[test]
+fn a_commit_through_hosted_plugins_runs_apart_with_its_plugins_here() {
+    install_fixture();
+    // (more blocks than may wait for the worker)
+    let (mut at_once, tracks) = two_hosted_tracks(200_000);
+    let mut e = Engine::new(at_once.session().clone());
+    let params = json!({"tracks": tracks});
+    let answer = at_once.execute("track.commit", &params).unwrap();
+
+    let mut work = e.work("track.commit", &params).unwrap();
+    let mut hosted = work.hosted().unwrap();
+    let worker = std::thread::spawn(move || work.run());
+    let mut slices = 0;
+    while !worker.is_finished() {
+        let mut blocks = 0;
+        let more = hosted.step(|| {
+            blocks += 1;
+            blocks < 8
+        });
+        slices += usize::from(more);
+        std::thread::yield_now();
+    }
+    assert!(slices > 10, "it came in {slices} slices");
+    let done = worker.join().unwrap().unwrap();
+    assert!(e.offer_work(done));
+    assert_eq!(e.execute("track.commit", &params).unwrap(), answer);
+    assert!(e.session().tracks == at_once.session().tracks && e.session().tracks.len() == 4);
+    let audio = |e: &Engine| e.session().sources.iter().map(|s| e.session().pool.get(s.id).unwrap().buffer.channels.clone()).collect::<Vec<_>>();
+    assert!(audio(&e) == audio(&at_once), "it sounds different");
+    assert!(audio(&e).iter().all(|c| c[0].iter().any(|x| x.abs() > 0.1)));
+}
+
+/// Cancel and Quit let go of the half that renders: the worker stops, and nothing comes of it.
+#[test]
+fn a_commit_stops_when_its_hosted_plugins_are_dropped() {
+    install_fixture();
+    let (e, tracks) = two_hosted_tracks(400_000);
+    for slices in [0, 1] {
+        let mut work = e.work("track.commit", &json!({"tracks": tracks})).unwrap();
+        let mut hosted = work.hosted().unwrap();
+        let worker = std::thread::spawn(move || work.run());
+        for _ in 0..slices {
+            while !hosted.step(|| false) {
+                std::thread::yield_now();
+            }
+        }
+        drop(hosted);
+        assert!(worker.join().unwrap().is_err_and(|e| e.to_string().contains("cancelled")), "after {slices} slices");
+    }
+}
