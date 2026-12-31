@@ -103,13 +103,16 @@ fn delay_times(value: impl Fn(usize) -> f32, tempo: f64, unit: u32) -> [f32; 2] 
                 2 => 1.5,
                 _ => 1.0,
             };
-        // Groove moves the repeat by up to a quarter of a beat either way.
-        let quarters = note + f64::from(value(side + 8)) / 100.0 * beat / 4.0;
-        let mut ms = quarters * 60_000.0 / tempo.max(1.0);
-        while ms > MAX_NOTE_MS {
-            ms *= 0.5;
+        let ms_per_quarter = 60_000.0 / tempo.max(1.0);
+        let mut note_ms = note * ms_per_quarter;
+        let mut scale = 1.0;
+        while note_ms > MAX_NOTE_MS {
+            note_ms *= 0.5;
+            scale *= 0.5;
         }
-        (ms as f32).max(MIN_DELAY_MS)
+        // Groove moves the repeat by up to a quarter of a beat either way, scaled with the note.
+        let groove_ms = f64::from(value(side + 8)) / 100.0 * beat / 4.0 * ms_per_quarter * scale;
+        ((note_ms + groove_ms) as f32).clamp(MIN_DELAY_MS, MAX_NOTE_MS as f32)
     })
 }
 
@@ -120,6 +123,19 @@ pub fn mod_delay_times(params: &[(&str, f32)], tempo: f64, denominator: u32) -> 
     let value =
         |i: usize| DELAY_PARAMS.get(i).map_or(0.0, |info| params.iter().find(|(id, _)| *id == info.id).map_or(info.default, |(_, v)| info.clamp(*v)));
     delay_times(value, tempo, denominator)
+}
+
+/// Matching left and right parameter definitions for a built-in plugin with linkable sides
+/// (Mod Delay). Empty for other plugins.
+fn side_param_pairs(plugin: &str) -> impl Iterator<Item = (&'static ParamInfo, &'static ParamInfo)> {
+    let (left, right, len) = if plugin == DELAY_INFO.id { (DELAY_SIDES[0], DELAY_SIDES[1], DELAY_SIDE_PARAMS) } else { (0, 0, 0) };
+    DELAY_PARAMS.iter().skip(left).take(len).zip(DELAY_PARAMS.iter().skip(right).take(len))
+}
+
+/// Matching `(left_id, right_id)` parameter pairs for a built-in plugin with linkable sides
+/// (Mod Delay). Empty for other plugins.
+pub fn linked_side_pairs(plugin: &str) -> impl Iterator<Item = (&'static str, &'static str)> {
+    side_param_pairs(plugin).map(|(left, right)| (left.id, right.id))
 }
 
 /// What else changes when the settings `set` are stored in the built-in plugin `plugin`, which holds
@@ -136,9 +152,7 @@ pub fn linked_sides(plugin: &str, set: &[(String, f32)], held: impl Fn(&str) -> 
     if !was && !linked {
         return also;
     }
-    let sides = DELAY_SIDES.map(|side| DELAY_PARAMS.iter().skip(side).take(DELAY_SIDE_PARAMS));
-    let [lefts, rights] = sides;
-    for (left, right) in lefts.zip(rights) {
+    for (left, right) in side_param_pairs(plugin) {
         let stored = held(left.id).unwrap_or(left.default);
         match (linked, new(left.id), new(right.id)) {
             (true, Some(v), _) => also.push((right.id.to_string(), v)),

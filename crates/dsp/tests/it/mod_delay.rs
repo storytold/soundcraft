@@ -107,6 +107,21 @@ fn groove_is_a_share_of_the_beat_and_long_notes_stay_on_it() {
 }
 
 #[test]
+fn groove_near_the_five_second_limit_moves_smoothly_without_flipping_halving() {
+    let at = |tempo: f64, groove: f32| mod_delay_times(&[("note", 1.0), ("groove", groove), ("sync", 1.0)], tempo, 4)[0];
+    // Whole note at 50 bpm is 4800 ms (fits): late groove pushes up and caps at 5000 ms instead of halving to 2550 ms.
+    near(at(50.0, 0.0), 4800.0, "50 bpm ungrooved");
+    near(at(50.0, 60.0), 4980.0, "50 bpm +60%");
+    near(at(50.0, 100.0), 5000.0, "50 bpm +100% capped");
+    // Whole note at 47 bpm is ~5106 ms (halved once to ~2553 ms): early groove scales by the same 0.5 instead of jumping to ~4787 ms.
+    let quarter_beat_ms = 60_000.0 / 47.0 / 4.0;
+    let base = 4.0 * 60_000.0 / 47.0 * 0.5;
+    near(at(47.0, 0.0), base as f32, "47 bpm ungrooved");
+    near(at(47.0, -100.0), (base - quarter_beat_ms * 0.5) as f32, "47 bpm -100% scaled");
+    near(at(47.0, 100.0), (base + quarter_beat_ms * 0.5) as f32, "47 bpm +100% scaled");
+}
+
+#[test]
 fn linking_again_brings_the_modulation_back_in_step_without_a_click() {
     let modulated = [("time", 20.0), ("right_time", 20.0), ("mod_depth", 100.0), ("right_mod_depth", 100.0), ("mod_rate", 1.0)];
     let x = tone(3 * 48_000);

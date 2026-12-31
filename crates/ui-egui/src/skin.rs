@@ -24,6 +24,7 @@ pub(crate) use choice::{command, menu};
 pub(crate) enum Window {
     Dynamics,
     Equalizer,
+    SingleBand,
     ModDelay,
 }
 
@@ -32,7 +33,7 @@ impl Window {
     fn meter(self) -> Option<&'static Scale> {
         match self {
             Self::Dynamics => Some(&COMPRESSOR),
-            Self::Equalizer | Self::ModDelay => None,
+            Self::Equalizer | Self::SingleBand | Self::ModDelay => None,
         }
     }
 
@@ -41,6 +42,7 @@ impl Window {
         match self {
             Self::Dynamics => &[(14.0, false), (20.0, false), (25.0, false), (25.0, true)],
             Self::Equalizer => &[(18.0, false), (20.0, false), (22.0, true), (12.0, true), (22.0, false), (12.0, false)],
+            Self::SingleBand => &[(25.0, true), (25.0, false), (13.0, true), (15.0, false)],
             Self::ModDelay => &[(14.0, false), (17.0, false), (31.0, true)],
         }
     }
@@ -137,6 +139,10 @@ impl Picture {
             (Art::Meter, true, true) => art!("meter-hardware-light"),
             (Art::Glass, false, _) => art!("glass-metal"),
             (Art::Glass, true, _) => art!("glass-hardware"),
+            (Art::Wear(Window::SingleBand), false, false) => art!("wear-eq1-metal-dark"),
+            (Art::Wear(Window::SingleBand), false, true) => art!("wear-eq1-metal-light"),
+            (Art::Wear(Window::SingleBand), true, false) => art!("wear-eq1-hardware-dark"),
+            (Art::Wear(Window::SingleBand), true, true) => art!("wear-eq1-hardware-light"),
             (Art::Parts, _, false) => art!("parts-dark"),
             (Art::Parts, _, true) => art!("parts-light"),
             (Art::Knob { cap: true, .. }, false, false) => art!("metal-dark-knob-capped"),
@@ -897,6 +903,7 @@ mod tests {
                 Art::Wear(Window::ModDelay),
                 Art::Meter,
                 Art::Glass,
+                Art::Wear(Window::SingleBand),
                 Art::Parts,
                 Art::Knob { side: 48, cap: false },
                 Art::Knob { side: 48, cap: true },

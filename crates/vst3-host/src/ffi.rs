@@ -47,12 +47,12 @@ mod sizer;
 
 pub(crate) use editor::EditorLink;
 pub(crate) use host::HostContext;
-#[cfg(test)]
-use instance::apply_transport;
 pub(crate) use instance::{
-    Hosted, Instance, PARAM_AUTOMATABLE, PARAM_BYPASS, PARAM_HIDDEN, PARAM_READ_ONLY, ProcessInput, RawParam, Release, any_waiting, release_dropped,
-    release_waiting, split_state,
+    ControlPoint, Hosted, Instance, PARAM_AUTOMATABLE, PARAM_BYPASS, PARAM_HIDDEN, PARAM_READ_ONLY, ProcessInput, ProgramParams, RawParam, Release,
+    any_waiting, release_dropped, release_waiting, split_state,
 };
+#[cfg(test)]
+use instance::{apply_transport, program_assignments};
 pub(crate) use module::{Bundle, exit_modules, hex};
 use process::QUEUE_POINTS;
 pub(crate) use process::{BusBuffers, NoteEvent};
@@ -173,6 +173,8 @@ pub(crate) fn on_registered_ui_thread() -> bool {
 /// VST3's numbers for the MIDI controllers that aren't CCs.
 pub(crate) const AFTERTOUCH: usize = sv::ControllerNumbers_::kAfterTouch as usize;
 pub(crate) const PITCH_BEND: usize = sv::ControllerNumbers_::kPitchBend as usize;
+pub(crate) const PROGRAM_CHANGE: usize = sv::ControllerNumbers_::kCtrlProgramChange as usize;
+pub(crate) const MIDI_CHANNELS: usize = 16;
 
 /// The platform host window for plugin views.
 #[cfg(target_os = "macos")]
@@ -248,7 +250,7 @@ mod tests {
     }
 
     /// Asks the host for an object the way a plugin does.
-    fn create<I: Interface>(host: &ComWrapper<HostContext>, cid: [u8; 16]) -> Option<ComPtr<I>> {
+    pub(super) fn create<I: Interface>(host: &ComWrapper<HostContext>, cid: [u8; 16]) -> Option<ComPtr<I>> {
         let app = host.to_com_ptr::<sv::IHostApplication>()?;
         let (mut c, mut i) = (tuid(cid), tuid(I::IID));
         let mut obj: *mut c_void = std::ptr::null_mut();
@@ -308,14 +310,61 @@ mod tests {
             bar_start: 3.0,
             ..Transport::default()
         };
-        apply_transport(&mut c, &t);
+        apply_transport(&mut c, &t, 0);
         let playing = kPlaying as u32;
         assert_eq!(c.state & playing, playing);
         assert_eq!(c.state & kRecording as u32, 0);
         assert_eq!((c.tempo, c.timeSigNumerator, c.timeSigDenominator), (90.0, 3, 4));
         assert_eq!((c.projectTimeSamples, c.projectTimeMusic, c.barPositionMusic), (96_000, 3.5, 3.0));
-        apply_transport(&mut c, &Transport { playing: false, ..t });
+        apply_transport(&mut c, &Transport { playing: false, ..t }, 0);
         assert_eq!(c.state & playing, 0);
+    }
+
+    #[test]
+    fn sub_block_transport_crosses_a_bar_without_accumulating_offsets() {
+        // SAFETY: ProcessContext is plain data and all-zero is valid.
+        let mut c: sv::ProcessContext = unsafe { std::mem::zeroed() };
+        c.sampleRate = 48_000.0;
+        let t = Transport {
+            playing: true,
+            tempo: 120.0,
+            numerator: 4,
+            denominator: 4,
+            samples: 48_000,
+            quarters: 3.9,
+            bar_start: 0.0,
+            ..Transport::default()
+        };
+        apply_transport(&mut c, &t, 4_800);
+        assert_eq!(c.projectTimeSamples, 52_800);
+        assert!((c.projectTimeMusic - 4.1).abs() < 1e-12);
+        assert_eq!(c.barPositionMusic, 4.0);
+        apply_transport(&mut c, &t, 9_600);
+        assert_eq!(c.projectTimeSamples, 57_600);
+        assert!((c.projectTimeMusic - 4.3).abs() < 1e-12);
+        assert_eq!(c.barPositionMusic, 4.0);
+    }
+
+    #[test]
+    fn stopped_sub_blocks_keep_the_project_position_fixed() {
+        // SAFETY: ProcessContext is plain data and all-zero is valid.
+        let mut c: sv::ProcessContext = unsafe { std::mem::zeroed() };
+        c.sampleRate = 48_000.0;
+        let t = Transport {
+            playing: false,
+            tempo: 120.0,
+            numerator: 4,
+            denominator: 4,
+            samples: 48_000,
+            quarters: 3.9,
+            bar_start: 0.0,
+            ..Transport::default()
+        };
+        for offset in [0, 4_800, 9_600] {
+            apply_transport(&mut c, &t, offset);
+            assert_eq!((c.projectTimeSamples, c.projectTimeMusic, c.barPositionMusic), (48_000, 3.9, 0.0));
+            assert_eq!(c.state & sv::ProcessContext_::StatesAndFlags_::kPlaying as u32, 0);
+        }
     }
 
     #[test]
@@ -419,6 +468,55 @@ mod tests {
         want[QUEUE_POINTS - 1] = (1000, 0.5);
         assert_eq!(points(&pc, 0), want);
         assert_eq!(points(&pc, 1), [(1, 0.5)], "a full queue leaves its neighbour alone");
+    }
+
+    /// A queue is made for the latest write of a parameter at an offset, not for its first: a host
+    /// value handed over first still comes after an older controller point of another parameter.
+    #[test]
+    fn param_queues_are_made_in_the_order_of_the_winning_points() {
+        let point = |seq, offset, order, id| process::HostPoint { offset, order, seq, id, value: 0.0 };
+        let pc = ParamChanges::new(3, QUEUE_POINTS);
+        // A host value (9, call 4), then controller points: 5 (call 1), 7 (call 2), 5 again (call 3).
+        let mut points = vec![point(0, 0, 4, 9), point(1, 0, 1, 5), point(2, 0, 2, 7), point(3, 0, 3, 5)];
+        pc.set_all(&mut points);
+        // SAFETY: test calls through our own implementation.
+        let ids: Vec<u32> = pc.queues.iter().map(|q| unsafe { q.as_com_ref::<sv::IParamValueQueue>().unwrap().getParameterId() }).collect();
+        assert_eq!(ids, [7, 5, 9]);
+    }
+
+    /// A 130-per-channel table answers Program Change with the next channel's Bank Select; the last
+    /// channel has none to compare with.
+    #[test]
+    fn program_change_answers_past_a_channels_row_are_refused() {
+        let past_the_row: [Option<u32>; MIDI_CHANNELS] = std::array::from_fn(|channel| Some(101 + channel as u32));
+        let bank = |channel: usize| Some(100 + channel as u32);
+        assert_eq!(program_assignments(past_the_row, bank, |_| false), [None; MIDI_CHANNELS]);
+        // A parameter that says it is a Program Change one is one, wherever it sits.
+        assert_eq!(program_assignments(past_the_row, bank, |_| true), past_the_row);
+        // Without any sign of the overread, unflagged answers stand, the last channel's too.
+        let honest = [Some(7); MIDI_CHANNELS];
+        assert_eq!(program_assignments(honest, bank, |_| false), honest);
+        // Only channel 3 shows the overread: it and the last channel are refused, the others stand.
+        let mut one = [Some(7); MIDI_CHANNELS];
+        one[2] = Some(103);
+        let mut kept = one;
+        kept[2] = None;
+        kept[MIDI_CHANNELS - 1] = None;
+        assert_eq!(program_assignments(one, bank, |_| false), kept);
+    }
+
+    #[test]
+    fn restart_flags_that_touch_program_parameters_are_noted() {
+        let h = HostContext::default();
+        // SAFETY: a host object called as a plugin would, with plain flags.
+        assert_eq!(unsafe { h.restartComponent(sv::RestartFlags_::kLatencyChanged as i32) }, sb::kResultOk);
+        assert!(!h.program_params_changed.load(Ordering::Relaxed), "a latency change says nothing of the programs");
+        for flag in [sv::RestartFlags_::kMidiCCAssignmentChanged, sv::RestartFlags_::kParamTitlesChanged] {
+            h.program_params_changed.store(false, Ordering::Relaxed);
+            // SAFETY: as above.
+            assert_eq!(unsafe { h.restartComponent(flag as i32) }, sb::kResultOk);
+            assert!(h.program_params_changed.load(Ordering::Relaxed), "restart flag {flag:#x} rereads the program parameters");
+        }
     }
 
     #[test]

@@ -71,7 +71,7 @@ pub(super) fn window(app: &mut SoundApp, ctx: &egui::Context, cid: ClipId) {
                 let v = &mut state.typed;
                 let field = |ui: &mut egui::Ui, label: &str, value: egui::DragValue<'_>| {
                     let name = ui.label(label).id;
-                    ui.add(value).labelled_by(name);
+                    ui.add(crate::widgets::value_box(value)).labelled_by(name);
                     ui.end_row();
                 };
                 field(ui, crate::localization::text("Start (ticks)"), egui::DragValue::new(&mut v.start).range(0..=i64::MAX));
