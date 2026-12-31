@@ -15,13 +15,13 @@ const ROW_BUTTON_WIDTH: f32 = 22.0;
 /// Track kinds in the order the picker lists them, one slice per separated group: folders,
 /// then the tracks that carry audio and MIDI, then the special kinds.
 const KIND_GROUPS: [&[TrackKind]; 3] = [
-    &[TrackKind::Folder],
+    &[TrackKind::Folder, TrackKind::BasicFolder],
     &[TrackKind::Audio, TrackKind::Aux, TrackKind::Master, TrackKind::Midi, TrackKind::Instrument],
     &[TrackKind::Vca, TrackKind::Video],
 ];
 
-/// Every track kind in picker order, each with its group; kinds missing from `KIND_GROUPS`
-/// form a last group so a newly added kind still appears.
+/// Every track kind, in picker order, each with its group; kinds missing
+/// from `KIND_GROUPS` form a last group so a newly added kind still appears.
 fn picker_kinds() -> impl Iterator<Item = (usize, TrackKind)> {
     let listed = KIND_GROUPS.iter().enumerate().flat_map(|(group, kinds)| kinds.iter().map(move |k| (group, *k)));
     let rest = TrackKind::ALL.into_iter().filter(|k| !KIND_GROUPS.iter().any(|g| g.contains(k))).map(|k| (KIND_GROUPS.len(), k));
@@ -373,12 +373,12 @@ pub(crate) fn set_new_track_kind(kind: &mut String, name: &mut String, next: Tra
 
 /// Reports whether a track kind exposes a channel-format control.
 fn has_format(kind: &str) -> bool {
-    !matches!(TrackKind::from_id(kind), Some(TrackKind::Midi | TrackKind::Vca | TrackKind::Video))
+    !matches!(TrackKind::from_id(kind), Some(TrackKind::Midi | TrackKind::Vca | TrackKind::BasicFolder | TrackKind::Video))
 }
 
-/// Reports whether a track kind exposes a samples/ticks control.
+/// Reports whether a track kind exposes a samples/ticks control. A basic folder holds neither clips nor automation.
 fn has_timebase(kind: &str) -> bool {
-    !matches!(TrackKind::from_id(kind), Some(TrackKind::Video))
+    !matches!(TrackKind::from_id(kind), Some(TrackKind::BasicFolder | TrackKind::Video))
 }
 
 /// The timebase a new track of this kind has when `track.new` is given none.
@@ -437,9 +437,9 @@ mod tests {
         h.run_steps(4);
     }
 
-    /// The order and groups #2203 asks for, written out apart from `KIND_GROUPS`.
+    /// The order and groups #2203 asks for, with #2202's basic folder beside the routing one, written out apart from `KIND_GROUPS`.
     const EXPECTED_GROUPS: [&[TrackKind]; 3] = [
-        &[TrackKind::Folder],
+        &[TrackKind::Folder, TrackKind::BasicFolder],
         &[TrackKind::Audio, TrackKind::Aux, TrackKind::Master, TrackKind::Midi, TrackKind::Instrument],
         &[TrackKind::Vca, TrackKind::Video],
     ];
@@ -515,7 +515,7 @@ mod tests {
     /// instrument tracks.
     #[test]
     fn a_kind_chosen_in_the_list_or_with_the_keys_brings_its_own_timebase() {
-        for (kind, keys) in TrackKind::ALL.into_iter().flat_map(|kind| [(kind, false), (kind, true)]) {
+        for (kind, keys) in expected_order().into_iter().flat_map(|kind| [(kind, false), (kind, true)]) {
             let mut h = harness();
             if keys {
                 let steps = expected_order().iter().cycle().skip_while(|k| **k != TrackKind::Audio).position(|k| *k == kind).unwrap();
@@ -602,11 +602,13 @@ mod tests {
             assert_eq!((current_name.min.x, current_name.width()), (name.min.x, name.width()));
         }
 
-        tracks_mut(&mut h).rows[0].kind = TrackKind::Video.id().to_string();
-        h.run_steps(2);
-        assert_eq!(h.get_all_by_role(Role::ComboBox).count(), all_fields - 2);
-        let current_name = h.get_by_role_and_label(Role::TextInput, "Name:").rect();
-        assert_eq!((current_name.min.x, current_name.width()), (name.min.x, name.width()));
+        for kind in [TrackKind::BasicFolder, TrackKind::Video] {
+            tracks_mut(&mut h).rows[0].kind = kind.id().to_string();
+            h.run_steps(2);
+            assert_eq!(h.get_all_by_role(Role::ComboBox).count(), all_fields - 2, "{}", kind.label());
+            let current_name = h.get_by_role_and_label(Role::TextInput, "Name:").rect();
+            assert_eq!((current_name.min.x, current_name.width()), (name.min.x, name.width()));
+        }
     }
 
     /// Submitted rows omit controls that are hidden for their selected track kind.

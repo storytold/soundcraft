@@ -17,7 +17,16 @@ path = "src/main.rs"
 [lints]
 workspace = true
 
+[features]
+default = ["devices"]
+# Play, record MIDI and list the MIDI devices without the window. On Linux this needs the ALSA
+# library (libasound), to build and to run; `--no-default-features` leaves it out.
+devices = ["dep:soundcraft-playback", "dep:ctrlc", "dep:signal-hook"]
+
 [dependencies]
+soundcraft-playback = { workspace = true, optional = true }
+# Ctrl+C while recording stops the take instead of losing it.
+ctrlc = { version = "3.5.4", features = ["termination"], optional = true }
 soundcraft-vst3-host.workspace = true
 soundcraft-clap-host.workspace = true
 soundcraft-engine.workspace = true
@@ -31,6 +40,10 @@ thiserror.workspace = true
 log.workspace = true
 clap.workspace = true
 same-file.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+# The same when a parent (`nohup`) ignored one of the signals, which `ctrlc` refuses.
+signal-hook = { version = "0.4.6", optional = true }
 
 [dev-dependencies]
 clap_complete.workspace = true

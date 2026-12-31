@@ -69,7 +69,9 @@ A send's fader that is moved during playback gets to its new level over the next
 in dB, as the track's fader does. It starts at its own level in the first block after the transport
 was moved, and when it wasn't in its slot, went to another bus or was on an inactive track in the
 block before. A move made while the send is muted isn't heard later. With automation of its level,
-the send follows the curve alone.
+the send follows the curve alone. Past the curve's last point its level holds, as a fader's does: when that
+level changes, as it does while a ride is written, the send gets to the new one in the same way. So it does
+from the curve to the first level of a ride that is made over it.
 
 ## Routing compatibility
 

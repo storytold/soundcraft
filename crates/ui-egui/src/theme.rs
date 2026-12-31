@@ -109,6 +109,20 @@ impl ThemeMode {
     }
 }
 
+/// The small joined keys inside the counter panels, dimmer than the toolbar's other keys: the faces and what is on them.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PanelKeyTokens {
+    /// Around the keys, and between them.
+    pub line: Color32,
+    /// Off: the face, then the ink. As in the pairs below.
+    pub off: [Color32; 2],
+    pub on: [Color32; 2],
+    /// The keys that clear every solo, mute and freeze, while there is one.
+    pub solo: [Color32; 2],
+    pub mute: [Color32; 2],
+    pub freeze: [Color32; 2],
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Tokens {
     pub window_bg: Color32,
@@ -216,8 +230,9 @@ pub struct Tokens {
     pub mode_slip: Color32,
     pub mode_grid: Color32,
     pub mode_grid_relative: Color32,
-    /// Counter-panel toggle (Grid, Count Off), off.
+    /// Counter-panel toggle (Grid), off.
     pub counter_off: Color32,
+    pub panel_keys: PanelKeyTokens,
     /// Outline of the counter panels.
     pub counter_border: Color32,
     /// Divider inside the counter panels.
@@ -276,6 +291,14 @@ pub struct Tokens {
     pub fret_note_text: Color32,
     pub fret_cursor: Color32,
     pub fret_cursor_text: Color32,
+    /// The outline of an idle control on a panel, quieter than text but still 3:1 on `panel_bg2`.
+    pub control_outline: Color32,
+    /// The MIDI Editor's notes when they are colored by velocity, from the softest to the loudest.
+    pub midi_velocity: [Color32; 4],
+    /// The same colored by pitch (the first twelve, from C) and by MIDI channel.
+    pub midi_notes: [Color32; 16],
+    /// The MIDI Editor's piano roll.
+    pub midi: MidiRollTokens,
     /// EQ 7-Band's bands, low to high: a band's circle and area on the graph and its knobs are one colour. `text_on`
     /// gives the text on them.
     pub eq_bands: [Color32; 7],
@@ -466,6 +489,78 @@ impl RulerColours {
     pub const LIGHT: RulerColours = Self::DARK;
 }
 
+/// Hues for the MIDI Editor's notes, ordered so that neighbours differ, on the dark roll.
+const MIDI_NOTES: [Color32; 16] = [
+    Color32::from_rgb(240, 98, 88),
+    Color32::from_rgb(96, 190, 236),
+    Color32::from_rgb(246, 166, 62),
+    Color32::from_rgb(128, 138, 248),
+    Color32::from_rgb(238, 222, 84),
+    Color32::from_rgb(196, 122, 240),
+    Color32::from_rgb(158, 214, 78),
+    Color32::from_rgb(244, 118, 186),
+    Color32::from_rgb(70, 194, 118),
+    Color32::from_rgb(206, 138, 96),
+    Color32::from_rgb(64, 206, 192),
+    Color32::from_rgb(188, 176, 236),
+    Color32::from_rgb(214, 214, 214),
+    Color32::from_rgb(150, 160, 104),
+    Color32::from_rgb(250, 186, 166),
+    Color32::from_rgb(140, 156, 176),
+];
+const MIDI_VELOCITY: [Color32; 4] =
+    [Color32::from_rgb(84, 126, 232), Color32::from_rgb(76, 200, 132), Color32::from_rgb(240, 212, 70), Color32::from_rgb(250, 84, 58)];
+/// The same hues in ink dark enough for the light roll.
+const MIDI_NOTES_LIGHT: [Color32; 16] = [
+    Color32::from_rgb(184, 38, 32),
+    Color32::from_rgb(20, 104, 156),
+    Color32::from_rgb(156, 86, 0),
+    Color32::from_rgb(72, 78, 196),
+    Color32::from_rgb(118, 104, 0),
+    Color32::from_rgb(136, 56, 188),
+    Color32::from_rgb(70, 114, 8),
+    Color32::from_rgb(176, 40, 118),
+    Color32::from_rgb(12, 118, 60),
+    Color32::from_rgb(138, 80, 44),
+    Color32::from_rgb(0, 114, 108),
+    Color32::from_rgb(104, 92, 158),
+    Color32::from_rgb(94, 94, 94),
+    Color32::from_rgb(94, 102, 50),
+    Color32::from_rgb(166, 82, 66),
+    Color32::from_rgb(72, 90, 116),
+];
+const MIDI_VELOCITY_LIGHT: [Color32; 4] =
+    [Color32::from_rgb(44, 84, 188), Color32::from_rgb(12, 118, 68), Color32::from_rgb(134, 100, 0), Color32::from_rgb(188, 40, 24)];
+
+/// Colours of the MIDI Editor's piano roll.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MidiRollTokens {
+    /// Rows of white and black keys when no scale is highlighted.
+    pub row_white: Color32,
+    pub row_black: Color32,
+    /// Rows of pitches in the highlighted scale, and outside it: neutral greys, so any track colour
+    /// reads on them, a mild difference that is not the only signal.
+    pub row_in_scale: Color32,
+    pub row_out_scale: Color32,
+    /// The strip marking each in-scale row and the line under the root's rows (at least 3:1
+    /// against the rows they are drawn on).
+    pub scale_mark: Color32,
+    pub key_white: Color32,
+    pub key_black: Color32,
+    /// Note names on white and black keys.
+    pub key_label: Color32,
+    pub key_label_on_black: Color32,
+    /// The line under each C, and the grid's beat and bar lines.
+    pub octave_line: Color32,
+    pub grid_line: Color32,
+    pub bar_line: Color32,
+    /// The velocity lane's background.
+    pub lane_bg: Color32,
+    /// Selected notes and velocity stems, and every note's outline.
+    pub note_selected: Color32,
+    pub note_outline: Color32,
+}
+
 /// The colours of CleanQ's editor. Its graph and cards keep a look of their own, so they have their
 /// own tokens; the Light set keeps the same roles with ink dark enough for a light ground.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -581,6 +676,11 @@ impl CleanQColours {
 }
 
 impl Tokens {
+    /// The fill and the text of the main timebase ruler: its row is lit, and its text stands out more than the others'.
+    pub fn main_ruler(&self) -> (Color32, Color32) {
+        (self.ruler_bg.lerp_to_gamma(self.text, 0.12), self.ruler_text.lerp_to_gamma(self.text, 0.45))
+    }
+
     /// Text drawn on a coloured fill (the accent, a category colour): of the theme's text colours, the one that
     /// reads best on it.
     pub fn text_on(&self, fill: Color32) -> Color32 {
@@ -668,10 +768,10 @@ impl Tokens {
         name_field_sel: Color32::from_rgb(232, 232, 232),
         ruler_bg: Color32::from_rgb(40, 40, 41),
         ruler_label_bg: Color32::from_rgb(40, 40, 41),
-        ruler_text: Color32::from_rgb(178, 178, 180),
+        ruler_text: Color32::from_rgb(150, 150, 152),
         ruler_tick: Color32::from_rgb(96, 96, 98),
-        tempo_ruler: Color32::from_rgb(46, 116, 78),
-        meter_ruler: Color32::from_rgb(44, 108, 140),
+        tempo_ruler: Color32::from_rgb(38, 100, 66),
+        meter_ruler: Color32::from_rgb(36, 94, 122),
         marker_ruler: Color32::from_rgb(46, 46, 48),
         readouts: ReadoutColours::DARK,
         missing: Color32::from_rgb(190, 42, 38),
@@ -721,6 +821,14 @@ impl Tokens {
         mode_grid: Color32::from_rgb(86, 162, 238),
         mode_grid_relative: Color32::from_rgb(176, 134, 238),
         counter_off: Color32::from_rgb(30, 50, 32),
+        panel_keys: PanelKeyTokens {
+            line: Color32::from_rgb(28, 38, 30),
+            off: [Color32::from_rgb(11, 18, 12), Color32::from_rgb(80, 154, 92)],
+            on: [Color32::from_rgb(43, 99, 56), Color32::from_rgb(180, 245, 191)],
+            solo: [Color32::from_rgb(55, 49, 15), Color32::from_rgb(230, 205, 72)],
+            mute: [Color32::from_rgb(59, 38, 13), Color32::from_rgb(240, 160, 70)],
+            freeze: [Color32::from_rgb(18, 41, 61), Color32::from_rgb(116, 185, 240)],
+        },
         counter_border: Color32::from_rgb(50, 50, 50),
         counter_rule: Color32::from_rgb(40, 40, 40),
         tool_bracket_off: Color32::from_rgb(64, 64, 66),
@@ -754,6 +862,26 @@ impl Tokens {
         fret_note_text: Color32::from_rgb(255, 255, 255),
         fret_cursor: Color32::from_rgb(236, 186, 40),
         fret_cursor_text: Color32::from_rgb(20, 20, 20),
+        control_outline: Color32::from_rgb(120, 120, 123),
+        midi_velocity: MIDI_VELOCITY,
+        midi_notes: MIDI_NOTES,
+        midi: MidiRollTokens {
+            row_white: Color32::from_rgb(40, 40, 42),
+            row_black: Color32::from_rgb(30, 30, 32),
+            row_in_scale: Color32::from_rgb(44, 44, 48),
+            row_out_scale: Color32::from_rgb(27, 27, 30),
+            scale_mark: Color32::from_rgb(150, 150, 158),
+            key_white: Color32::from_rgb(225, 225, 225),
+            key_black: Color32::from_rgb(20, 20, 20),
+            key_label: Color32::from_rgb(40, 40, 40),
+            key_label_on_black: Color32::from_rgb(232, 232, 232),
+            octave_line: Color32::from_rgb(64, 64, 68),
+            grid_line: Color32::from_rgb(50, 50, 54),
+            bar_line: Color32::from_rgb(80, 80, 86),
+            lane_bg: Color32::from_rgb(28, 28, 30),
+            note_selected: Color32::WHITE,
+            note_outline: Color32::BLACK,
+        },
         eq_bands: [
             Color32::from_rgb(163, 174, 189),
             Color32::from_rgb(169, 150, 245),
@@ -779,7 +907,7 @@ impl Tokens {
         text_dark: Color32::from_rgb(16, 17, 20),
         header_text: Color32::from_rgb(30, 32, 36),
         counter_bg: Color32::from_rgb(224, 226, 228),
-        counter_text: Color32::from_rgb(18, 108, 40),
+        counter_text: Color32::from_rgb(14, 100, 36),
         counter_label: Color32::from_rgb(54, 57, 63),
         accent: Color32::from_rgb(62, 116, 180),
         accent_dark: Color32::from_rgb(43, 88, 145),
@@ -850,6 +978,14 @@ impl Tokens {
         mode_grid: Color32::from_rgb(62, 116, 180),
         mode_grid_relative: Color32::from_rgb(124, 82, 178),
         counter_off: Color32::from_rgb(192, 212, 198),
+        panel_keys: PanelKeyTokens {
+            line: Color32::from_rgb(169, 179, 172),
+            off: [Color32::from_rgb(216, 222, 218), Color32::from_rgb(71, 101, 77)],
+            on: [Color32::from_rgb(143, 196, 155), Color32::from_rgb(6, 51, 15)],
+            solo: [Color32::from_rgb(230, 217, 154), Color32::from_rgb(87, 69, 0)],
+            mute: [Color32::from_rgb(239, 203, 164), Color32::from_rgb(107, 52, 0)],
+            freeze: [Color32::from_rgb(181, 208, 232), Color32::from_rgb(15, 68, 112)],
+        },
         counter_border: Color32::from_rgb(118, 121, 127),
         counter_rule: Color32::from_rgb(188, 191, 196),
         tool_bracket_off: Color32::from_rgb(172, 175, 181),
@@ -883,6 +1019,26 @@ impl Tokens {
         fret_note_text: Color32::from_rgb(255, 255, 255),
         fret_cursor: Color32::from_rgb(236, 186, 40),
         fret_cursor_text: Color32::from_rgb(20, 20, 20),
+        control_outline: Color32::from_rgb(116, 119, 125),
+        midi_velocity: MIDI_VELOCITY_LIGHT,
+        midi_notes: MIDI_NOTES_LIGHT,
+        midi: MidiRollTokens {
+            row_white: Color32::from_rgb(236, 236, 238),
+            row_black: Color32::from_rgb(222, 222, 226),
+            row_in_scale: Color32::from_rgb(220, 220, 224),
+            row_out_scale: Color32::from_rgb(242, 242, 243),
+            scale_mark: Color32::from_rgb(112, 112, 120),
+            key_white: Color32::from_rgb(250, 250, 250),
+            key_black: Color32::from_rgb(60, 60, 64),
+            key_label: Color32::from_rgb(60, 60, 60),
+            key_label_on_black: Color32::from_rgb(240, 240, 240),
+            octave_line: Color32::from_rgb(168, 168, 176),
+            grid_line: Color32::from_rgb(200, 200, 208),
+            bar_line: Color32::from_rgb(160, 160, 170),
+            lane_bg: Color32::from_rgb(226, 226, 230),
+            note_selected: Color32::from_rgb(36, 36, 44),
+            note_outline: Color32::from_rgb(40, 40, 48),
+        },
         eq_bands: [
             Color32::from_rgb(86, 98, 115),
             Color32::from_rgb(101, 70, 184),
@@ -896,7 +1052,7 @@ impl Tokens {
 
     /// The active palette, resolved from SoundCraft's craft-theme definition with the user's custom look on top.
     pub fn current() -> Tokens {
-        active().resolved[usize::from(is_light())]
+        OWN.get().unwrap_or_else(|| active().resolved[usize::from(is_light())])
     }
 
     /// Fill of the edit-mode key while `mode` is the active one.
@@ -930,17 +1086,18 @@ pub(crate) const SEMANTIC: [(ColorToken, fn(&mut Tokens) -> &mut Color32); 16] =
     (ColorToken::LineControlEdge, |t| &mut t.button_border),
     (ColorToken::TextNormal, |t| &mut t.text),
     (ColorToken::TextMuted, |t| &mut t.text_dim),
-    (ColorToken::AccentSolid, |t| &mut t.accent),
+    (ColorToken::AccentIndicator, |t| &mut t.accent),
     (ColorToken::OverlayGrid, |t| &mut t.grid_line),
     (ColorToken::OverlayCaret, |t| &mut t.insertion),
 ];
 
 /// craft-theme tokens no `Tokens` field names, pinned to the values SoundCraft's entry in craft-theme's suite theme
-/// gave them before SoundCraft had its own theme: accent-coloured text (links, accent-ink buttons) and the text on an
-/// accent fill (key tips), which would otherwise be derived, and change.
+/// gave them before SoundCraft had its own theme: accent-coloured text (links, accent-ink buttons) and the marks on the
+/// accent (check boxes), which would otherwise be derived, and change. Fills with text on them (key tips, menu rows)
+/// stay derived: craft-theme darkens them until white text on them has its contrast.
 fn accent_ink(mode: Mode) -> [(ColorToken, Rgba); 2] {
     let accent_text = if mode == Mode::Light { [0x3b, 0x6e, 0xab, 0xff] } else { [0xc4, 0xd9, 0xed, 0xff] };
-    [(ColorToken::AccentText, Rgba(accent_text)), (ColorToken::TextOnAccent, Rgba([0xff; 4]))]
+    [(ColorToken::AccentText, Rgba(accent_text)), (ColorToken::TextOnAccentIndicator, Rgba([0xff; 4]))]
 }
 
 /// The theme in force and both palettes resolved from it: SoundCraft's built-in theme with a custom look's colours
@@ -1038,6 +1195,9 @@ pub(crate) fn builtin_theme() -> ThemeDef {
         id: ThemeId::parse("soundcraft").unwrap_or_else(|_| ThemeId::suite_default()),
         name: "SoundCraft".to_owned(),
         version: 1,
+        based_on: None,
+        author: None,
+        description: None,
         seeds: Seeds { neutral: to_rgba(d.panel_bg), accent: to_rgba(d.accent), status: status(&d) },
         mode_seeds: ModeSeeds {
             light: SeedOverrides { neutral: Some(to_rgba(l.panel_bg)), accent: Some(to_rgba(l.accent)), status: light_status.map(|c| Some(*c)) },
@@ -1049,6 +1209,7 @@ pub(crate) fn builtin_theme() -> ThemeDef {
         high_contrast: ModePins::default(),
         contrast_intent: ContrastIntent::Standard,
         icon_pack: None,
+        app_icons: None,
         apps: Default::default(),
     }
 }
@@ -1292,7 +1453,42 @@ fn selected_lane(lane: Color32, text: Color32, mode: Mode) -> Color32 {
 
 /// Whether the Light palette is the active one.
 pub fn is_light() -> bool {
-    LIGHT_THEME.load(Ordering::Relaxed)
+    LIGHT_THEME.load(Ordering::Relaxed) && !IN_DARK.get()
+}
+
+thread_local! {
+    /// Set while a dark display draws itself in a light window.
+    static IN_DARK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The colours of a window that has its own, while it draws itself.
+    static OWN: std::cell::Cell<Option<Tokens>> = const { std::cell::Cell::new(None) };
+}
+
+/// Runs `draw` with `t` in place of the theme's colours, in `ui`'s own controls too.
+pub(crate) fn in_colors<R>(ui: &mut egui::Ui, t: Tokens, draw: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    struct Before(Option<Tokens>);
+    impl Drop for Before {
+        fn drop(&mut self) {
+            OWN.set(self.0);
+        }
+    }
+    let own = visuals(&t, is_light());
+    let v = ui.visuals_mut();
+    (v.widgets, v.extreme_bg_color, v.window_fill, v.panel_fill) = (own.widgets, own.extreme_bg_color, own.window_fill, own.panel_fill);
+    let _before = Before(OWN.replace(Some(t)));
+    draw(ui)
+}
+
+/// Runs `draw` with SoundCraft's own Dark palette whatever the theme.
+pub(crate) fn in_dark<R>(draw: impl FnOnce() -> R) -> R {
+    struct Before(bool, Option<Tokens>);
+    impl Drop for Before {
+        fn drop(&mut self) {
+            IN_DARK.set(self.0);
+            OWN.set(self.1);
+        }
+    }
+    let _before = Before(IN_DARK.replace(true), OWN.replace(Some(builtin_tokens(Mode::Dark))));
+    draw()
 }
 
 /// The OS theme Follow System uses: the one `reported` for the coming pass, or with none reported (Linux) the
@@ -1417,6 +1613,36 @@ pub fn regular(size: f32) -> FontId {
     FontId::new(size, FontFamily::Proportional)
 }
 
+/// The size of the `|` between the numbers of a position, of the digits' size: Inter's bar is far taller than its digits,
+/// and at this size about as tall as they are.
+const BAR_SCALE: f32 = 0.75;
+
+/// Lays `text` out in the interface face with digits of one width, so a running counter does not shift, and with the
+/// `|` between numbers about as tall as the digits.
+pub fn numerals(painter: &egui::Painter, text: impl Into<String>, size: f32, color: Color32) -> std::sync::Arc<egui::Galley> {
+    let mut format = egui::TextFormat::simple(regular(size), color);
+    format.font_features = egui::epaint::text::FontFeatures::new([(b"tnum", 1)]);
+    let bar = egui::TextFormat { font_id: regular(size * BAR_SCALE), valign: egui::Align::Center, ..format.clone() };
+    let mut job = egui::text::LayoutJob::default();
+    for part in text.into().split_inclusive('|') {
+        let digits = part.trim_end_matches('|');
+        if !digits.is_empty() {
+            job.append(digits, 0.0, format.clone());
+        }
+        if digits.len() < part.len() {
+            job.append(&part[digits.len()..], 0.0, bar.clone());
+        }
+    }
+    painter.layout_job(job)
+}
+
+/// Paints `text` as [`numerals`], its right edge and vertical centre at `at`.
+pub fn paint_numerals(painter: &egui::Painter, at: egui::Pos2, text: impl Into<String>, size: f32, color: Color32) {
+    let galley = numerals(painter, text, size, color);
+    let rect = egui::Align2::RIGHT_CENTER.anchor_size(at, galley.size());
+    painter.galley(rect.min, galley, color);
+}
+
 pub fn mono(size: f32) -> FontId {
     FontId::new(size, FontFamily::Monospace)
 }
@@ -1536,8 +1762,8 @@ impl egui::theme::StyleProvider<CheckboxStyle> for BoxStyle {
 /// Marks a number box or a drop-down list, which egui styles as a button; see [`crate::widgets::value_box`].
 pub(crate) const VALUE_BOX: egui::class::ClassName = egui::class::ClassName::from_static("soundcraft::value_box");
 
-/// egui's own button style, with an outline around a [`VALUE_BOX`]: at rest, where egui draws none, and while its list
-/// is open, where egui's is faint.
+/// egui's own button style, with an outline around a [`VALUE_BOX`]: at rest, whether or not a window already gives its
+/// controls a line, and while its list is open, where egui's is faint.
 struct ValueStyle;
 
 impl egui::theme::StyleProvider<ButtonStyle> for ValueStyle {
@@ -1550,7 +1776,9 @@ impl egui::theme::StyleProvider<ButtonStyle> for ValueStyle {
         let frame = &mut style.atom_layout.frame;
         if frame.stroke.width == 0.0 {
             *frame = frame.apply_stroke_and_expansion_without_layout_shift(edge, 0.0);
-        } else if args.classes.has_class(&egui::ComboBox::CLASS_OPEN) {
+        } else if args.state == WidgetState::Inactive || args.classes.has_class(&egui::ComboBox::CLASS_OPEN) {
+            // A window may give its controls a line of its own at rest (the MIDI track offsets do): the outline
+            // replaces its colour and keeps its width. Hovered and pressed boxes keep their own.
             frame.stroke.color = edge.color;
         }
         style
@@ -1921,7 +2149,7 @@ mod tests {
             (ColorToken::LineControlEdge, |t| t.button_border),
             (ColorToken::TextNormal, |t| t.text),
             (ColorToken::TextMuted, |t| t.text_dim),
-            (ColorToken::AccentSolid, |t| t.accent),
+            (ColorToken::AccentIndicator, |t| t.accent),
             (ColorToken::OverlayGrid, |t| t.grid_line),
             (ColorToken::OverlayCaret, |t| t.insertion),
         ];
@@ -2009,7 +2237,7 @@ mod tests {
     #[test]
     fn craft_ui_accent_ink_reads_as_it_did_in_the_suite_theme() {
         // Before SoundCraft gave craft-ui its own theme, the runtime resolved the suite theme with SoundCraft's entry in
-        // it. Accent-coloured text and the text on an accent fill must read the same with SoundCraft's own theme.
+        // it. Accent-coloured text and the marks on the accent must read the same with SoundCraft's own theme.
         let suite = craft_theme::builtins().iter().find(|t| t.id.as_str() == "craft.artcraft").expect("the suite theme is built in");
         let app = craft_theme::AppId::parse("soundcraft").unwrap();
         let ours = builtin_theme();
@@ -2018,7 +2246,7 @@ mod tests {
                 Appearance { mode, contrast: Contrast::Standard, size: Size::Compact, text_size: TextSize::Small, reduced_motion: false };
             let before = craft_theme::resolve(suite, appearance, Some(&app)).tokens.color;
             let now = craft_theme::resolve(&ours, appearance, Some(&app)).tokens.color;
-            for token in [ColorToken::AccentText, ColorToken::TextOnAccent] {
+            for token in [ColorToken::AccentText, ColorToken::TextOnAccentIndicator] {
                 assert_eq!(now.get(token), before.get(token), "{token:?} in {mode:?}");
             }
         }
@@ -2173,11 +2401,16 @@ mod tests {
         assert_eq!(app.run("ui.language", json!({})), Ok(json!({"language": "en"})));
         assert_eq!(app.run("ui.language", json!({"language": "pt-BR"})), Ok(json!({"language": "pt-BR"})));
         assert_eq!(app.ui.language, crate::localization::Language::PortugueseBrazil);
-        assert!(app.run("ui.language", json!({"language": "xx"})).is_err());
+        let error = app.run("ui.language", json!({"language": "xx"})).unwrap_err();
+        for language in crate::localization::Language::ALL {
+            assert!(error.contains(language.id()), "{error} does not list {}", language.id());
+        }
         assert_eq!(app.ui.language, crate::localization::Language::PortugueseBrazil);
         assert!(crate::menus::UI_COMMANDS.iter().any(|command| command.0 == "ui.language"));
         assert_eq!(app.run("ui.language", json!({"language": "zh-Hans"})), Ok(json!({"language": "zh-Hans"})));
         assert_eq!(app.ui.language, crate::localization::Language::SimplifiedChinese);
+        assert_eq!(app.run("ui.language", json!({"language": "cs"})), Ok(json!({"language": "cs"})));
+        assert_eq!(app.ui.language, crate::localization::Language::Czech);
     }
 
     #[test]
@@ -2313,6 +2546,34 @@ mod tests {
     }
 
     #[test]
+    fn midi_scale_rows_are_marked_by_more_than_their_tint() {
+        let ratio = contrast_ratio;
+        for (name, t) in [("dark", Tokens::DARK), ("light", Tokens::LIGHT)] {
+            let m = t.midi;
+            assert_ne!(m.row_in_scale, m.row_out_scale, "{name}");
+            // The in-scale strip and the root line are drawn on in-scale rows.
+            let mark = ratio(m.scale_mark, m.row_in_scale);
+            assert!(mark >= 3.0, "{name}: scale mark against in-scale rows {mark:.2} is below 3:1");
+            let label = ratio(m.key_label_on_black, m.key_black);
+            assert!(label >= 4.5, "{name}: a root's name on a black key {label:.2} is below 4.5:1");
+        }
+    }
+
+    #[test]
+    fn the_midi_roll_is_readable_in_both_themes() {
+        let ratio = contrast_ratio;
+        for (name, t) in [("dark", Tokens::DARK), ("light", Tokens::LIGHT)] {
+            let m = t.midi;
+            let label = ratio(m.key_label, m.key_white);
+            assert!(label >= 4.5, "{name}: note names on the keys {label:.2} is below 4.5:1");
+            for (row, bg) in [("white", m.row_white), ("black", m.row_black)] {
+                let selected = ratio(m.note_selected, bg);
+                assert!(selected >= 3.0, "{name}: a selected note on a {row}-key row {selected:.2} is below 3:1");
+            }
+        }
+    }
+
+    #[test]
     fn cleanq_control_edges_stand_out_in_both_palettes() {
         for (name, c) in [("dark", CleanQColours::DARK), ("light", CleanQColours::LIGHT)] {
             for (what, ground) in [("field", c.field), ("card", c.card), ("panel", c.panel), ("ground", c.ground)] {
@@ -2420,6 +2681,7 @@ mod tests {
     fn small_text_reads_on_the_faces_it_is_painted_on() {
         for (name, t) in [("dark", Tokens::DARK), ("light", Tokens::LIGHT)] {
             let slot = t.slot_face[0].lerp_to_gamma(t.slot_face[1], 0.5);
+            let track_marker = composite(crate::edit_window::marker_band(rgb(crate::edit_window::DEFAULT_MARKER_COLOR)), t.marker_ruler);
             let mut pairs = vec![
                 ("dimmed text on a panel", t.text_dim, t.panel_bg2),
                 ("dimmed text on a selected strip", t.text_dim, t.strip_selected),
@@ -2428,14 +2690,18 @@ mod tests {
                 ("an idle counter key", t.mode_off_text, t.counter_off),
                 ("a track's readout", t.readouts.text, t.readouts.ground),
                 ("a track's readout under the pointer", t.readouts.text, t.readouts.hover),
-                ("the tempo ruler", t.marker_text, t.tempo_ruler),
+                ("the tempo ruler", t.text, t.tempo_ruler),
                 ("the label on a clip whose file is missing", t.missing_text, t.missing),
                 ("the Renderer window's text", t.surround.text, t.surround.room),
                 ("an object's name in the Renderer window", t.surround.object_text, t.surround.room),
                 ("the Video Universe window's message", t.video.status, t.video.strip),
                 ("a message in the Video window", t.video.message, Color32::BLACK),
                 ("the tempo graph", t.rulers.tempo_graph_text, t.rulers.tempo_graph),
-                ("the meter ruler", t.marker_text, t.meter_ruler),
+                ("the meter ruler", t.text, t.meter_ruler),
+                ("a ruler's name", t.ruler_text, t.panel_bg),
+                ("a ruler's numbers", t.ruler_text, t.ruler_bg),
+                ("the main ruler's name and numbers", t.main_ruler().1, t.main_ruler().0),
+                ("a track marker's name on its band", t.marker_text, track_marker),
             ];
             for mode in [t.auto_read, t.auto_write, t.auto_touch, t.auto_latch] {
                 pairs.extend([("an automation mode in Edit", mode, slot), ("an automation mode in Mix", mode, t.button)]);
@@ -2446,6 +2712,9 @@ mod tests {
             for lit in [t.solo, t.mute, t.input, t.accent] {
                 pairs.push(("a lit key", t.text_on(lit), lit));
             }
+            pairs.extend([("a value on a counter", t.counter_text, t.counter_bg), ("a value on a grey panel", t.counter_text, t.toolbar_group)]);
+            let keys = t.panel_keys;
+            pairs.extend([keys.off, keys.on, keys.solo, keys.mute, keys.freeze].map(|[fill, ink]| ("a small key in a counter panel", ink, fill)));
             for (what, ink, fill) in pairs {
                 let ratio = contrast_ratio(ink, fill);
                 assert!(ratio >= 4.5, "{name}, {what}: {ink:?} on {fill:?} is {ratio:.2}");
@@ -2459,7 +2728,7 @@ mod tests {
             assert_eq!(resolve_palette(&builtin_theme(), mode).0.on_selection, own.on_selection, "SoundCraft's own accent keeps its text");
             for accent in [[0, 0, 0], [255, 255, 255], [192, 64, 0], [250, 220, 60], [40, 20, 90], [119, 119, 119]].map(rgb) {
                 let mut look = crate::look::CustomLook::default();
-                look.set(mode, ColorToken::AccentSolid, Some(accent));
+                look.set(mode, ColorToken::AccentIndicator, Some(accent));
                 let t = resolve_palette(&crate::look::theme_with(builtin_theme(), &look), mode).0;
                 let ratio = contrast_ratio(t.on_selection, t.accent);
                 assert!(ratio >= 4.5, "{mode:?} {accent:?}: {ratio:.2} to 1");
@@ -2472,7 +2741,7 @@ mod tests {
     fn text_on_a_translucent_accent_reads() {
         for (mode, accent) in [(Mode::Light, "#3e74b440"), (Mode::Light, "#3e74b480"), (Mode::Light, "#fadc3c80"), (Mode::Dark, "#4084c480")] {
             let mut look = crate::look::CustomLook::default();
-            look.set(mode, ColorToken::AccentSolid, crate::look::parse_color(accent));
+            look.set(mode, ColorToken::AccentIndicator, crate::look::parse_color(accent));
             let t = resolve_palette(&crate::look::theme_with(builtin_theme(), &look), mode).0;
             assert!(t.accent.a() < 255, "{mode:?} {accent}: the accent stays see-through");
             let ratio = contrast_ratio(t.on_selection, composite(t.accent, t.panel_bg));
@@ -2489,7 +2758,7 @@ mod tests {
             for accent in ["#3e74b440", "#3e74b480", "#fadc3c80", "#000000a0", "#ffffff60"] {
                 for panel in [None, Some("#101010"), Some("#f0f0f0")] {
                     let mut look = crate::look::CustomLook::default();
-                    look.set(mode, ColorToken::AccentSolid, crate::look::parse_color(accent));
+                    look.set(mode, ColorToken::AccentIndicator, crate::look::parse_color(accent));
                     look.set(mode, ColorToken::SurfacePanel, panel.and_then(crate::look::parse_color));
                     set_custom_look(&look);
                     let shapes = painted(light, |ui| {
@@ -2517,7 +2786,7 @@ mod tests {
     fn text_on_a_translucent_accent_reads_on_the_window_fill_too() {
         let mode = Mode::Light;
         let mut look = crate::look::CustomLook::default();
-        look.set(mode, ColorToken::AccentSolid, crate::look::parse_color("#b2b2b280"));
+        look.set(mode, ColorToken::AccentIndicator, crate::look::parse_color("#b2b2b280"));
         look.set(mode, ColorToken::SurfacePanel, crate::look::parse_color("#000000"));
         look.set(mode, ColorToken::SurfaceRaised, crate::look::parse_color("#ffffff"));
         let t = resolve_palette(&crate::look::theme_with(builtin_theme(), &look), mode).0;
@@ -2548,7 +2817,7 @@ mod tests {
     #[test]
     fn a_controls_edge_stands_out_from_the_panels() {
         type Add = fn(&mut egui::Ui);
-        let controls: [(&str, Add); 7] = [
+        let controls: [(&str, Add); 8] = [
             ("tick box", |ui| {
                 ui.checkbox(&mut false, "Hide");
             }),
@@ -2562,6 +2831,11 @@ mod tests {
                 crate::widgets::add_slider(ui, egui::Slider::new(&mut 0.5, 0.0..=1.0).show_value(false));
             }),
             ("number box", |ui| {
+                ui.add(crate::widgets::value_box(egui::DragValue::new(&mut 4)));
+            }),
+            ("number box in a window with a line of its own", |ui| {
+                // As the MIDI track offsets window: the line is already there, and has the colour of the panel.
+                ui.visuals_mut().widgets.inactive.bg_stroke = egui::Stroke::new(1.0, Tokens::current().panel_bg);
                 ui.add(crate::widgets::value_box(egui::DragValue::new(&mut 4)));
             }),
             ("drop-down list", |ui| {
@@ -2590,6 +2864,29 @@ mod tests {
                     let ratio = contrast_ratio(edge, behind);
                     assert!(ratio >= 3.0, "{name}, light {light}: {edge:?} on {behind:?} is {ratio:.2}");
                 }
+            }
+        }
+        apply(&egui::Context::default(), false);
+    }
+
+    /// The number box beside a slider is outlined by the slider's own style, not by the rail's fill. The rail is the
+    /// first rectangle and the handle sits on it, so the box is the first one that begins past the rail's end.
+    #[test]
+    fn a_sliders_number_box_edge_stands_out_from_the_panels() {
+        let _palette = lock_test_palette();
+        for light in [false, true] {
+            let shapes = painted(light, |ui| {
+                crate::widgets::add_slider(ui, egui::Slider::new(&mut 0.5, 0.0..=1.0).show_value(true));
+            });
+            let mut rects = shapes.iter().filter_map(|s| if let egui::Shape::Rect(r) = s { Some(r) } else { None });
+            let rail = rects.next().expect("the rail").rect;
+            let number_box = rects.find(|r| r.rect.min.x >= rail.max.x).expect("the number box");
+            // Its line, or its fill when it has none.
+            let edge = if number_box.stroke.width > 0.0 { number_box.stroke.color } else { number_box.fill };
+            let t = Tokens::current();
+            for behind in [t.panel_bg, t.panel_bg2] {
+                let ratio = contrast_ratio(edge, behind);
+                assert!(ratio >= 3.0, "light {light}: {edge:?} on {behind:?} is {ratio:.2}");
             }
         }
         apply(&egui::Context::default(), false);
