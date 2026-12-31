@@ -86,7 +86,7 @@ impl DeviceInfo {
     }
 
     /// How many outputs open for a main mix of `width` channels where only that many are asked for
-    /// (all systems but Core Audio): the most up to `width`, else what the device has.
+    /// (all systems except Core Audio and direct ALSA devices, [`is_direct`]): the most up to `width`, else what the device has.
     pub fn opened_outputs(&self, width: u16) -> u16 {
         self.channel_counts.iter().copied().filter(|n| (2..=width.max(2)).contains(n)).max().unwrap_or(self.max_channels)
     }
@@ -116,6 +116,15 @@ impl DeviceInfo {
 /// device that names no card, such as `default` and `pipewire`.
 fn behind_server(host: &str, id: &str) -> bool {
     host == "ALSA" && !id.contains("CARD=")
+}
+
+/// Whether the device `id` (with display `name`) of `host` (cpal's names) is an interface's own outputs with nothing
+/// in between that mixes or spreads channels: ALSA's `hw:` devices. Its other devices (`default`, `plughw:`, `dmix:`)
+/// take widths the hardware doesn't have and fold or copy the channels. The loopback card isn't one either: it takes
+/// any width, and the program that listens at its other end then has to take the same; checking `name` too catches its
+/// numbered entry (`hw:CARD=2,DEV=0`).
+pub(crate) fn is_direct(host: &str, id: &str, name: &str) -> bool {
+    host == "ALSA" && id.split(':').next() == Some("hw") && !id.contains("Loopback") && !name.contains("Loopback")
 }
 
 /// The shortest buffer a stream runs with behind a sound server at `rate`: 64 frames at 48 kHz.
@@ -224,6 +233,12 @@ fn added(id: &str) -> String {
 fn saved_with_id(saved: &str, name: &str, id: &str) -> bool {
     let added = added(id);
     !id.is_empty() && saved.ends_with(&added) && saved.trim_end_matches(&added) == name.trim_end_matches(&added)
+}
+
+/// Whether the saved choice `saved` means the open device of this name and id.
+#[cfg(any(test, all(windows, feature = "asio")))]
+pub(crate) fn saved_as(saved: &str, name: &str, id: &str) -> bool {
+    saved == name || saved_with_id(saved, name, id)
 }
 
 /// The names `devices` are shown, chosen and saved under, so that each means one device. cpal's
@@ -1576,6 +1591,18 @@ mod tests {
         assert!(!one("CoreAudio", "Desk", cpal::InterfaceType::Aggregate));
         assert!(one("ALSA", "hw:CARD=USB,DEV=0", cpal::InterfaceType::Unknown));
         assert!(!one("ALSA", "desk", cpal::InterfaceType::Unknown));
+    }
+
+    /// Under ASIO a device's id is its driver's name (cpal's ASIO `Device::id`), and an input opened on the open output's
+    /// driver has that id too: it is the interface that plays, so Low Latency Monitoring can leave
+    /// its monitored inputs to it. Another driver's input is not.
+    #[test]
+    fn an_input_on_the_open_asio_driver_is_the_interface_that_plays() {
+        for driver in ["ASIO4ALL v2", "Model Mixer ASIO", "ASIO Fireface USB"] {
+            assert!(names_one_interface("ASIO", driver, Some(cpal::InterfaceType::Unknown)), "{driver}");
+            assert!(one_clock((driver, driver), (driver, driver)), "{driver}");
+        }
+        assert!(!one_clock(("ASIO4ALL v2", "ASIO4ALL v2"), ("Model Mixer ASIO", "Model Mixer ASIO")));
     }
 
     /// Two devices of one name: the window says which one is open, not which one was chosen.

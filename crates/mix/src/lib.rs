@@ -130,8 +130,8 @@ pub use meter::{Late, Loudness, StripMeter};
 pub use midi::{ClipEvent, chase_events, clip_events, delayed_tick, midi_offset, rtp_delay};
 use midi::{sync_impulse, sync_sample};
 pub use offline::{
-    Alignment, MAX_RENDER_SAMPLES, PreFader, RangeRender, fold_down_stereo, render_bus, render_clips, render_one_clip, render_range,
-    render_track_pre_fader, source_channels,
+    Alignment, ClipsRender, MAX_RENDER_SAMPLES, PreFader, PreFaderRender, RangeRender, fold_down_stereo, render_bus, render_clips, render_one_clip,
+    render_range, render_track_pre_fader, source_channels,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use overview::{BuiltOverview, Keep, OverviewStore, RecordedOverview, forget_recorded};
@@ -151,7 +151,7 @@ pub use stream::playback_reading;
 #[cfg(not(target_arch = "wasm32"))]
 pub use stream::{MAX_STREAM_CHANNELS, Scan, can_stream, open_streamed_audio, open_streamed_kept, open_streamed_mono};
 pub use stream::{
-    OVERVIEW_FRAMES, STREAM_BLOCK, STREAM_CACHE_BLOCKS, STREAM_CACHE_MAX, STREAM_CACHE_MIN, StreamedAudio, cue_streams, open_streamed,
+    OVERVIEW_FRAMES, STREAM_BLOCK, STREAM_CACHE_BLOCKS, STREAM_CACHE_MAX, STREAM_CACHE_MIN, StreamedAudio, cue_streams, hand_over, open_streamed,
     open_streamed_until, prime_streams, read_failures, read_failures_by_source, read_failures_in, read_failures_since, registry_misses,
     set_stream_cache_limit, source_frames, source_span, stream_cache_default, stream_cache_limit, stream_cache_used, streamed, track_read_failures,
     whole,
@@ -1182,6 +1182,7 @@ impl MixEngine {
             // well, not in the first block that filters.
             if t.inactive {
                 strip.lfe.reset();
+                strip.clip_fx.values_mut().for_each(clips::ClipFx::end_block);
                 strip.forget_faders();
                 // Nor is it on the listen bus: once active again it starts there from nothing.
                 strip.forget_listen();
