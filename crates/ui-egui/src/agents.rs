@@ -423,10 +423,70 @@ mod tests {
         crate::control::run_request(&mut app, &ctx, &text);
         assert!(app.agent_input_roots.is_some(), "the agent's typing would run outside its folders");
         app.release_agent_input();
+        app.end_agent_input();
         assert!(app.agent_input_roots.is_some(), "released before the input was applied");
         app.synthetic.clear();
         app.gesture_acks.clear();
+        app.end_agent_input();
+        assert!(app.agent_input_roots.is_some(), "released before a UI pass saw the input");
         app.release_agent_input();
+        assert!(app.agent_input_roots.is_some(), "a menu row the input picked would run outside the agent's folders");
+        app.end_agent_input();
         assert!(app.agent_input_roots.is_none(), "the person's input stays confined after the agent's was applied");
+    }
+
+    /// A frame may take several UI passes: the folders still stay for the row the input picked, which runs at the start
+    /// of the next frame, and go before that frame's own input.
+    #[test]
+    fn an_agents_folders_outlast_every_pass_of_the_frame_and_end_with_the_next() {
+        let ctx = context();
+        let mut app = app();
+        let scope = Arc::new(AgentScope { roots: AutomationRoots::none(), folders: json!({}) });
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let text = ControlRequest::for_agent("ui.text".into(), json!({"text": "a"}), tx, scope);
+        crate::control::run_request(&mut app, &ctx, &text);
+        app.synthetic.clear();
+        app.gesture_acks.clear();
+        app.release_agent_input();
+        app.release_agent_input();
+        assert!(app.agent_input_roots.is_some(), "a second pass released the folders before the picked row ran");
+        app.before_input(&ctx, &egui::RawInput::default());
+        assert!(app.agent_input_roots.is_none(), "the next frame's own input is still confined");
+    }
+
+    /// A window that never paints drops an agent's input when it expires: the folders go too, so the first thing the
+    /// person does afterwards is not confined.
+    #[test]
+    fn an_agents_expired_input_leaves_no_folders_behind() {
+        let ctx = context();
+        let mut app = app();
+        let scope = Arc::new(AgentScope { roots: AutomationRoots::none(), folders: json!({}) });
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let text = ControlRequest::for_agent("ui.text".into(), json!({"text": "a"}), tx, scope);
+        crate::control::run_request(&mut app, &ctx, &text);
+        let now = app.clock_now();
+        app.gesture_acks.iter_mut().for_each(|ack| ack.deadline = now);
+        app.injected_acks.iter_mut().for_each(|ack| ack.deadline = now);
+        app.raw_input_hook(&ctx, &mut egui::RawInput::default());
+        app.before_input(&ctx, &egui::RawInput::default());
+        assert!(app.agent_input_roots.is_none(), "expired input still confines the person's");
+    }
+
+    /// Between the pass that applied an agent's input and the next frame, no other request may run: it could replace
+    /// the folders of the row that input picked.
+    #[test]
+    fn no_request_runs_before_the_row_an_agents_input_picked() {
+        let ctx = context();
+        let mut app = app();
+        let (tx, rx) = std::sync::mpsc::channel();
+        app.control_rx = Some(rx);
+        app.agent_input_roots = Some(AutomationRoots::none());
+        let (request, answer) = ControlRequest::new("ui.inspect", json!({}));
+        tx.send(request).unwrap();
+        crate::control::drain(&mut app, &ctx);
+        assert!(answer.try_recv().is_err(), "a request ran between the pick and its row");
+        app.before_input(&ctx, &egui::RawInput::default());
+        crate::control::drain(&mut app, &ctx);
+        assert!(answer.try_recv().is_ok(), "the request waits no longer than the next frame");
     }
 }

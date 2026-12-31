@@ -4,6 +4,7 @@
 //! so a screen reader says it; a click anywhere, or a few seconds, takes it away.
 
 use super::{Stroke, Tokens, Ui};
+use crate::controls::EditorUi as _;
 use egui::Rect;
 
 /// How long a notice stays up, unless a click dismisses it first.
@@ -51,7 +52,7 @@ pub(super) fn show(ui: &Ui, r: Rect, at: egui::Id) {
     egui::Area::new(notice_id()).order(egui::Order::Tooltip).fixed_pos(r.left_bottom() + egui::vec2(0.0, 2.0)).show(ctx, |ui| {
         egui::Frame::popup(ui.style()).stroke(Stroke::new(1.5, t.mute)).show(ui, |ui| {
             ui.set_max_width(260.0);
-            let label = ui.label(egui::RichText::new(&refusal.why).color(t.text));
+            let label = ui.caption(egui::RichText::new(&refusal.why).color(t.text));
             ctx.accesskit_node_builder(label.id, |node| {
                 node.set_role(egui::accesskit::Role::Alert);
                 node.set_label(refusal.why.clone());

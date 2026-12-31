@@ -27,7 +27,8 @@ const ESSENTIAL: u64 = 3;
 /// Streams that take turns at nearly the same rank don't push each other's blocks out.
 const DISPLACE: u64 = 4;
 /// How long a block an offline read used is kept from read-ahead: a bounce comes back to its
-/// block for every mixer block.
+/// block for every mixer block. The blocks its clips are in stay for that long whatever else needs
+/// room ([`Used::rendered`]).
 const OFFLINE_HOLD: std::time::Duration = std::time::Duration::from_millis(250);
 /// The longest the worker leaves a block alone after it could not be read. Room is made before a
 /// read, so trying at every pass would keep pushing out what other streams read. The first try
@@ -145,9 +146,9 @@ impl Budget {
     /// Evicts blocks until `bytes` more fit: first the ones nothing wants, unused for longest
     /// first, then read-ahead that is less urgent than `rank`, the least urgent first, and
     /// for an [`ESSENTIAL`] block also what offline reads used within [`OFFLINE_HOLD`]. What plays
-    /// now or next stays, and so does the block an offline read of each stream is in. Read-ahead
-    /// evicts nothing unless that makes the room it needs, or it would push blocks out only for
-    /// them to be read again.
+    /// now or next stays, and so do the blocks offline reads are in: the last one read of each
+    /// stream, and one for every clip of the latest two mixer blocks. Read-ahead evicts nothing
+    /// unless that makes the room it needs, or it would push blocks out only for them to be read again.
     /// False when nothing was evicted.
     fn evict_for(self: &Arc<Self>, bytes: u64, rank: u64) -> bool {
         let limit = self.limit.load(Ordering::Relaxed);
@@ -168,13 +169,18 @@ impl Budget {
             }
             let want = st.wanted_ranked();
             let cache = lock(&st.cache);
-            let offline = |at: Option<std::time::Instant>| at.is_some_and(|at| now.saturating_duration_since(at) < OFFLINE_HOLD);
-            let reading = cache.blocks.iter().filter(|b| offline(b.3)).max_by_key(|b| b.3).map(|b| b.0);
-            for (idx, block, used, at) in &cache.blocks {
+            let offline = |by: Option<Used>| by.is_some_and(|by| now.saturating_duration_since(by.at) < OFFLINE_HOLD);
+            let reading = cache.blocks.iter().filter(|b| offline(b.3)).max_by_key(|b| b.3.map(|by| by.at)).map(|b| b.0);
+            let rounds: Vec<Round> = cache.blocks.iter().filter_map(|b| b.3?.rendered).collect();
+            // Another thread's bounce counts its own rounds.
+            let rendering = |by: Option<Used>| {
+                by.and_then(|by| by.rendered).is_some_and(|(who, n)| !rounds.iter().any(|r| r.0 == who && r.1 > n.saturating_add(1)))
+            };
+            for (idx, block, used, by) in &cache.blocks {
                 let (class, order) = match want.iter().find(|w| w.1 == *idx).map(|w| w.0) {
-                    _ if reading == Some(*idx) => continue,
+                    _ if reading == Some(*idx) || offline(*by) && rendering(*by) => continue,
                     Some(w) if w <= ESSENTIAL => continue,
-                    _ if offline(*at) => (2, *used),
+                    _ if offline(*by) => (2, *used),
                     Some(w) => (1, u64::MAX - w),
                     None => (0, *used),
                 };
@@ -227,7 +233,7 @@ pub fn stream_cache_default() -> u64 {
 /// lets the app use of it.
 fn installed_memory() -> Option<u64> {
     use sysinfo::{MemoryRefreshKind, ProcessRefreshKind, ProcessesToUpdate, RefreshKind, System};
-    let mut system = System::new_with_specifics(RefreshKind::nothing().with_memory(MemoryRefreshKind::nothing().with_ram()));
+    let mut system = System::new_with_specifics(RefreshKind::nothing().with_memory(MemoryRefreshKind::nothing().with_ram())).ok()?;
     let total = system.total_memory();
     // The limits on the app's own cgroup and those above it, else the one at the root it sees,
     // which is a container's when its own path can't be followed.
@@ -264,11 +270,22 @@ pub fn set_stream_cache_limit(bytes: u64) {
     BUDGET.trim();
 }
 
+/// A mixer block: the thread that renders it, and its count there ([`next_render_round`]).
+type Round = (u64, u64);
+
+/// When an offline read last used a block.
+#[derive(Clone, Copy)]
+struct Used {
+    at: std::time::Instant,
+    /// The mixer block in which a clip was left in this block: the next one goes on there.
+    rendered: Option<Round>,
+}
+
 #[derive(Default)]
 struct Cache {
-    /// Block number, block, when it was last wanted ([`Budget::tick`]) and when an offline read
-    /// last used it.
-    blocks: Vec<(u64, Block, u64, Option<std::time::Instant>)>,
+    /// Block number, block, when it was last wanted ([`Budget::tick`]) and by which offline read it
+    /// was last used.
+    blocks: Vec<(u64, Block, u64, Option<Used>)>,
 }
 
 impl Cache {
@@ -337,6 +354,12 @@ pub struct StreamedAudio {
     gate: Mutex<()>,
     misses: AtomicU64,
     failed: AtomicU64,
+    background_failed: AtomicU64,
+    /// Blocks whose background read failed and that no read has stored since, so the worker's retry
+    /// of one bad block is counted once. Held only briefly, never across a read.
+    background_failing: Mutex<std::collections::BTreeSet<u64>>,
+    /// [`prime_streams`] couldn't read it since playback started, and leaves it to the worker.
+    prime_failed: AtomicBool,
     whole_reads: AtomicU64,
     playback_error: AtomicBool,
     /// The blocks the worker could not read, when it last tried each, and how long it waits before
@@ -388,7 +411,8 @@ impl StreamedAudio {
         &self.overview.peaks
     }
 
-    /// Whether the overview was loaded from a file ([`OverviewStore`]) instead of built by reading
+    /// Whether the overview was loaded from a file ([`OverviewStore`]) or summed up while the take
+    /// was recorded ([`RecordedOverview`](crate::RecordedOverview)), instead of built by reading
     /// the whole take.
     pub fn overview_loaded(&self) -> bool {
         self.overview_loaded
@@ -426,6 +450,12 @@ impl StreamedAudio {
         self.misses.load(Ordering::Relaxed)
     }
 
+    /// Counts a sample played as silence, on this stream and for [`disk_trouble`].
+    fn miss(&self) {
+        self.misses.fetch_add(1, Ordering::Relaxed);
+        STREAM_MISSES.fetch_add(1, Ordering::Relaxed);
+    }
+
     /// A background read failed since this stream opened. Cache misses alone do not set this.
     pub fn playback_error(&self) -> bool {
         self.playback_error.load(Ordering::Relaxed)
@@ -433,6 +463,13 @@ impl StreamedAudio {
 
     pub fn read_failures(&self) -> u64 {
         self.failed.load(Ordering::Relaxed)
+    }
+
+    /// Background (read-ahead) block reads that failed since this stream opened. A block that
+    /// stays unreadable is counted once, not on each retry, until it reads successfully again.
+    /// Not part of [`read_failures`](Self::read_failures), which exports charge.
+    pub fn background_failures(&self) -> u64 {
+        self.background_failed.load(Ordering::Relaxed)
     }
 
     /// Times the whole file was decoded into memory ([`decode_whole`](Self::decode_whole)).
@@ -445,13 +482,20 @@ impl StreamedAudio {
         Decoder::open(Arc::clone(file), ext.as_deref(), &DecodeOptions::default()).map_err(|e| e.to_string())
     }
 
-    fn read_block(&self, idx: u64) -> Option<Block> {
+    /// Reads block `idx` from the file and caches it in `room`.
+    fn read_block(&self, idx: u64, room: Room<'_>) -> Option<Block> {
         let start = idx.checked_mul(STREAM_BLOCK as u64).filter(|&s| s < self.frames)?;
         let len = usize::try_from((self.frames - start).min(STREAM_BLOCK as u64)).ok()?;
         if let Backing::Mono(read) = &self.backing {
-            return read(start, len).ok().filter(|b| b.len() == len).map(|b| Arc::new(vec![b]));
+            let b = Arc::new(vec![read(start, len).ok().filter(|b| b.len() == len)?]);
+            self.store(idx, Arc::clone(&b), room);
+            return Some(b);
         }
         let mut reader = lock(&self.reader);
+        // Whoever held the decoder meanwhile may have read this very block, and cached it before letting go.
+        if let Some(b) = self.cached(idx) {
+            return Some(b);
+        }
         if reader.is_none() {
             *reader = self.open_decoder().ok();
         }
@@ -460,7 +504,9 @@ impl StreamedAudio {
         if read.is_none() {
             *reader = None;
         }
-        read.map(Arc::new)
+        let b = Arc::new(read?);
+        self.store(idx, Arc::clone(&b), room);
+        Some(b)
     }
 
     fn cached(&self, idx: u64) -> Option<Block> {
@@ -475,6 +521,9 @@ impl StreamedAudio {
     /// the audio thread never frees one. [`ESSENTIAL`] blocks stay, also when there are more of them
     /// than the cache holds for the moment after a jump: evicting one would only have it read again.
     fn store(&self, idx: u64, block: Block, room: Room<'_>) {
+        // A block that is read now is no longer failing, whoever read it (the worker, a cue or an
+        // offline read): a later failure of it is a new one.
+        lock(&self.background_failing).remove(&idx);
         // Whoever read it, the block can be read again: a wait from an earlier failure is over.
         lock(&self.read_failed).retain(|f| f.0 != idx);
         let mut cache = lock(&self.cache);
@@ -507,7 +556,7 @@ impl StreamedAudio {
         let mut cache = lock(&self.cache);
         let want = self.wanted_ranked();
         let essential = |idx: u64| want.iter().any(|w| w.1 == idx && w.0 <= ESSENTIAL);
-        let out = |b: &(u64, Block, u64, Option<std::time::Instant>)| idxs.contains(&b.0) && b.3.is_none_or(|at| at < chosen) && !essential(b.0);
+        let out = |b: &(u64, Block, u64, Option<Used>)| idxs.contains(&b.0) && b.3.is_none_or(|by| by.at < chosen) && !essential(b.0);
         let (out, keep): (Vec<_>, Vec<_>) = std::mem::take(&mut cache.blocks).into_iter().partition(out);
         cache.blocks = keep;
         if out.is_empty() {
@@ -561,9 +610,16 @@ impl StreamedAudio {
     fn load(&self, idx: u64) -> Option<Block> {
         let block = self.load_with(idx, |bytes| self.budget.take(bytes, 0))?;
         if let Some(b) = lock(&self.cache).blocks.iter_mut().find(|b| b.0 == idx) {
-            b.3 = Some(std::time::Instant::now());
+            b.3 = Some(Used { at: std::time::Instant::now(), rendered: b.3.and_then(|by| by.rendered) });
         }
         Some(block)
+    }
+
+    /// An offline read of a clip ends in block `idx` in the mixer block being rendered.
+    fn left_in(&self, idx: u64) {
+        if let Some(by) = lock(&self.cache).blocks.iter_mut().find(|b| b.0 == idx).and_then(|b| b.3.as_mut()) {
+            by.rendered = Some(RENDER_ROUND.get());
+        }
     }
 
     /// Block `idx`, read if it isn't cached and `room` finds room for its bytes.
@@ -572,9 +628,7 @@ impl StreamedAudio {
             return Some(b);
         }
         let room = room(self.size_of_block(idx))?;
-        let b = self.read_block(idx)?;
-        self.store(idx, Arc::clone(&b), room);
-        Some(b)
+        self.read_block(idx, room)
     }
 
     /// Asks the worker to read ahead from `frame` for a clip of the mixer block being rendered
@@ -582,7 +636,8 @@ impl StreamedAudio {
     /// one block keeps its own slot (up to [`HINTS`]) instead of overwriting the others. A clip
     /// that plays (`playing`) takes a slot from the first one up, before any clip about to start,
     /// which only takes a slot from the last one down while one is free: a playing clip is never
-    /// left without read-ahead by clips that have not started. Only the audio thread writes.
+    /// left without read-ahead by clips that have not started. Only the audio thread writes, and
+    /// [`hand_over`] before the audio thread has the stream.
     fn hint(&self, frame: u64, playing: bool) {
         let block = render_round();
         self.budget.round.store(block, Ordering::Relaxed);
@@ -715,7 +770,8 @@ impl StreamedAudio {
     /// Keeps the blocks from `frame` cached while the stream plays elsewhere: where playback
     /// starts, or a loop starts again. Takes the next free of [`CUES`] slots unless the block is
     /// cued already; false when it is, or every slot is taken. [`cue_streams`] clears the slots
-    /// before a new round, and reads the cued blocks.
+    /// before a new round, and reads the cued blocks. [`prime_streams`] takes one for a stream that
+    /// has none in this round.
     fn cue(&self, frame: u64) -> bool {
         let at = frame / STREAM_BLOCK as u64;
         let cued = |h: &AtomicU64| {
@@ -778,10 +834,10 @@ impl StreamedAudio {
             }
             return Ok(());
         }
-        let mut dec = self.open_decoder()?;
+        let mut dec = self.open_decoder().map_err(|e| format!("{}: could not be read: {e}", self.path.display()))?;
         let mut left = self.frames;
         while left > 0 {
-            let Some(b) = dec.next_block().map_err(|e| e.to_string())? else { break };
+            let Some(b) = dec.next_block().map_err(|e| format!("{}: could not be read: {e}", self.path.display()))? else { break };
             if b.channels.len() != self.channels {
                 return Err(format!("{}: could not be read", self.path.display()));
             }
@@ -865,7 +921,7 @@ impl Reader<'_> {
                     match found {
                         Some(at) => *last = at,
                         None => {
-                            st.misses.fetch_add(1, Ordering::Relaxed);
+                            st.miss();
                             return 0.0;
                         }
                     }
@@ -874,7 +930,7 @@ impl Reader<'_> {
             }
             Reader::Busy(st) => {
                 if x < st.frames {
-                    st.misses.fetch_add(1, Ordering::Relaxed);
+                    st.miss();
                 }
                 0.0
             }
@@ -886,6 +942,8 @@ impl Reader<'_> {
                     let b = st.load(idx);
                     if b.is_none() {
                         st.failed.fetch_add(1, Ordering::Relaxed);
+                        crate::track_bounce::failed_read();
+                        STREAM_FAILURES.fetch_add(1, Ordering::Relaxed);
                     }
                     *cur = Some((idx, b));
                 }
@@ -986,11 +1044,9 @@ pub fn read_failures_since(s: &soundcraft_model::Session, range: soundcraft_time
 fn sources_in(s: &soundcraft_model::Session, range: Option<soundcraft_time::Range>) -> std::collections::BTreeSet<soundcraft_model::SourceId> {
     s.tracks
         .iter()
-        .flat_map(|t| t.clips())
-        .filter(|c| range.is_none_or(|r| c.range().overlaps(&r)))
-        .filter_map(|c| match c.content {
-            soundcraft_model::ClipContent::Audio { source, .. } => Some(source),
-            _ => None,
+        .flat_map(|t| {
+            let clips = t.clips().iter().filter(|c| range.is_none_or(|r| c.range().overlaps(&r)));
+            clips.filter_map(soundcraft_model::Clip::source).chain(crate::frozen_source(s, t))
         })
         .collect()
 }
@@ -1036,6 +1092,40 @@ pub fn source_span(audio: &SourceAudio, start: usize, len: usize) -> Result<Vec<
     }
 }
 
+/// Gives `to`, a copy of `from` in another file, the blocks playback wants of `from` that are read
+/// already, and the places cued and played. Playback that moves from one to the other goes on without
+/// waiting for the disk. Does nothing unless both play from disk and have the same length. Call it
+/// before the audio thread has `to`.
+pub fn hand_over(from: &SourceAudio, to: &SourceAudio) {
+    let (Some(old), Some(new)) = (streamed(from), streamed(to)) else { return };
+    if (old.frames, old.channels, old.rate) != (new.frames, new.channels, new.rate) || Arc::ptr_eq(&old, &new) {
+        return;
+    }
+    for (was, now) in old.cues.iter().zip(&new.cues) {
+        now.store(was.load(Ordering::Relaxed), Ordering::Relaxed);
+    }
+    new.next_cue.store(old.next_cue.load(Ordering::Relaxed), Ordering::Relaxed);
+    // The playback hints too: until the audio thread asks for `new` itself, what plays stays cached
+    // in it as in `old`, also when the cache is full.
+    let round = old.round.load(Ordering::Acquire);
+    for ((frame, at), (to_frame, to_at)) in old.hints.iter().flatten().zip(new.hints.iter().flatten()) {
+        let at = at.load(Ordering::Acquire);
+        to_frame.store(frame.load(Ordering::Acquire), Ordering::Release);
+        to_at.store(at, Ordering::Release);
+    }
+    new.round.store(round, Ordering::Release);
+    new.round_block.store(old.round_block.load(Ordering::Relaxed), Ordering::Relaxed);
+    // Least urgent first, so the most urgent blocks get the newest ticks in `new`.
+    for (_, idx) in old.wanted_ranked().into_iter().rev() {
+        // The samples are shared, not copied: the cache of `from` goes when nothing plays it.
+        // Each cache counts its own entries so evicting or dropping either stream stays exact.
+        if let Some(block) = old.cached(idx) {
+            let room = new.budget.take_anyway(block_bytes(&block));
+            new.store(idx, block, room);
+        }
+    }
+}
+
 /// Cues the stream of every audio clip that plays within a few seconds of each of `positions`
 /// ([`StreamedAudio::cue`]), the first position first: called before playback starts, with
 /// where it starts and where a loop starts again. Then reads the cued blocks on this thread,
@@ -1053,20 +1143,26 @@ pub fn cue_streams(s: &soundcraft_model::Session, positions: &[soundcraft_time::
         for (_, st) in streams.iter() {
             st.cues.iter().for_each(|h| h.store(IDLE, Ordering::Relaxed));
             st.next_cue.store(0, Ordering::Relaxed);
+            st.prime_failed.store(false, Ordering::Relaxed);
         }
         // (place, about to start, stream, frame) for every clip near each place.
         let mut near: Vec<(usize, bool, Arc<StreamedAudio>, u64)> = Vec::new();
         for (n, &pos) in positions.iter().enumerate() {
             for t in &s.tracks {
+                // A frozen track plays its render from the start of the timeline, and none of its clips.
+                if let Some(st) = crate::frozen_source(s, t).and_then(|id| s.pool.get(id)).filter(|a| is_stub(a)).and_then(|a| find(&streams, a)) {
+                    near.push((n, false, st, pos.max(0) as u64));
+                    if !t.mixer.record_arm && !t.mixer.input_monitor {
+                        continue;
+                    }
+                }
                 for c in t.clips() {
                     let soundcraft_model::ClipContent::Audio { source, offset } = c.content else { continue };
                     if pos >= c.end() || c.start > pos.saturating_add((AHEAD * STREAM_BLOCK as u64) as i64) {
                         continue;
                     }
                     let Some(st) = s.pool.get(source).filter(|a| is_stub(a)).and_then(|a| find(&streams, a)) else { continue };
-                    let stretch = if c.stretch.is_finite() && c.stretch > 0.0 { c.stretch } else { 1.0 };
-                    let rel = pos.saturating_sub(c.start).max(0) as f64 / stretch;
-                    near.push((n, c.start > pos, st, (offset as f64 + rel).max(0.0) as u64));
+                    near.push((n, c.start > pos, st, clip_frame(c, offset, pos)));
                 }
             }
         }
@@ -1107,6 +1203,69 @@ pub fn cue_streams(s: &soundcraft_model::Session, positions: &[soundcraft_time::
             );
         }
     }
+}
+
+/// Reads what a playhead at `at` needs now or within a block, on this thread and for up to
+/// [`CUE_READ_BUDGET`] (the worker reads the rest). Called before a session changed during
+/// playback goes to the audio thread, so audio just rendered to disk under the playhead plays on
+/// without a gap. `loop_start` is where a loop starts again: a stream with nothing cued yet keeps
+/// that place cached too. Muted clips and inactive tracks are not read, as nothing plays them,
+/// and a stream that can't be read is tried once, not at every edit. What is cached already costs a look-up.
+pub fn prime_streams(s: &soundcraft_model::Session, at: soundcraft_time::Samples, loop_start: Option<soundcraft_time::Samples>) {
+    // As in [`cue_streams`], the registry is let go of before any file is read.
+    let mut wanted: Vec<(Arc<StreamedAudio>, u64)> = Vec::new();
+    // The streams this call cues: each clip of one takes a slot of its own, while there is one.
+    let mut cueing: Vec<Arc<StreamedAudio>> = Vec::new();
+    {
+        let Ok(streams) = STREAMS.read() else { return };
+        if streams.is_empty() {
+            return;
+        }
+        for (pos, looped) in std::iter::once((at, false)).chain(loop_start.map(|l| (l, true))) {
+            let clips = s.tracks.iter().filter(|t| !t.inactive).flat_map(|t| t.clips()).filter(|c| !c.muted);
+            for c in clips.filter(|c| c.start < pos.saturating_add(STREAM_BLOCK as i64) && pos < c.end()) {
+                let soundcraft_model::ClipContent::Audio { source, offset } = c.content else { continue };
+                let Some(st) = s.pool.get(source).filter(|a| is_stub(a)).and_then(|a| find(&streams, a)) else { continue };
+                let frame = clip_frame(c, offset, pos);
+                if looped {
+                    if !cueing.iter().any(|c| Arc::ptr_eq(c, &st)) {
+                        if st.next_cue.load(Ordering::Relaxed) > 0 {
+                            continue;
+                        }
+                        cueing.push(Arc::clone(&st));
+                    }
+                    if !st.cue(frame) {
+                        continue;
+                    }
+                }
+                wanted.push((st, frame / STREAM_BLOCK as u64));
+            }
+        }
+    }
+    let start = std::time::Instant::now();
+    for k in 0..=1 {
+        for (st, block) in &wanted {
+            // Every read counts here, unlike before playback starts: an edit must not wait on a slow disk.
+            if start.elapsed() >= CUE_READ_BUDGET {
+                return;
+            }
+            let block = block.saturating_add(k);
+            if block.saturating_mul(STREAM_BLOCK as u64) < st.frames
+                && !st.prime_failed.load(Ordering::Relaxed)
+                && st.load_with(block, |bytes| st.budget.take(bytes, 0)).is_none()
+            {
+                st.prime_failed.store(true, Ordering::Relaxed);
+            }
+        }
+    }
+}
+
+/// The frame of its source that `c`, which starts at `offset` in it, plays at `pos` (its first
+/// one before the clip starts).
+fn clip_frame(c: &soundcraft_model::Clip, offset: soundcraft_time::Samples, pos: soundcraft_time::Samples) -> u64 {
+    let stretch = if c.stretch.is_finite() && c.stretch > 0.0 { c.stretch } else { 1.0 };
+    let rel = pos.saturating_sub(c.start).max(0) as f64 / stretch;
+    (offset as f64 + rel).max(0.0) as u64
 }
 
 /// The worker is reading blocks that playback needs soon.
@@ -1159,11 +1318,14 @@ fn worker_step() {
                     break;
                 };
                 READING.store(true, Ordering::Relaxed);
-                if let Some(b) = st.read_block(idx) {
-                    st.store(idx, b, room);
-                } else {
+                if st.read_block(idx, room).is_none() {
                     st.playback_error.store(true, Ordering::Relaxed);
                     st.note_failed(idx);
+                    // A block that stays unreadable is tried again on every pass: count it once.
+                    if lock(&st.background_failing).insert(idx) {
+                        st.background_failed.fetch_add(1, Ordering::Relaxed);
+                        STREAM_FAILURES.fetch_add(1, Ordering::Relaxed);
+                    }
                     break;
                 }
             }
@@ -1232,7 +1394,7 @@ fn open_streamed_file(
     let dec = Decoder::open(Arc::clone(&file), ext.as_deref(), &DecodeOptions::default()).map_err(|e| e.to_string())?;
     let source: Arc<dyn craft_audio::ByteSource + Send + Sync> = Arc::clone(&file) as _;
     let keep = store.map(|store| Keep { audio: &file, store });
-    open_streamed_audio(path, rate, min_samples, source, ext, dec, Scan { stop, keep })
+    open_streamed_audio(path, rate, min_samples, source, ext, dec, Scan { stop, keep, recorded: Some(&file) })
 }
 
 /// How a take's overview is made.
@@ -1242,6 +1404,9 @@ pub struct Scan<'a> {
     pub stop: &'a dyn Fn() -> bool,
     /// Where the overview is kept, as [`open_streamed_kept`] does.
     pub keep: Option<Keep<'a>>,
+    /// The take's file, when it may be one just recorded: its overview summed up while recording
+    /// is then used if there is no `keep`.
+    pub recorded: Option<&'a std::fs::File>,
 }
 
 /// Continue from the decoder used to check a recording's metadata, retaining the same bytes for later reads.
@@ -1270,7 +1435,7 @@ pub fn open_streamed_mono(
     read: impl Fn(u64, usize) -> Result<Vec<f32>, String> + Send + Sync + 'static,
     keep: Option<Keep<'_>>,
 ) -> Result<Arc<SourceAudio>, String> {
-    register(path, rate, 1, Backing::Mono(Box::new(read)), None, frames, Scan { stop: &|| false, keep })?
+    register(path, rate, 1, Backing::Mono(Box::new(read)), None, frames, Scan { stop: &|| false, keep, recorded: None })?
         .ok_or_else(|| "could not start playback from disk".to_string())
 }
 
@@ -1330,7 +1495,10 @@ fn register(
         return Ok(None);
     }
     let kept = scan.keep.and_then(|keep| Kept::new(keep, rate, channels, length));
-    let loaded = kept.as_ref().and_then(Kept::load);
+    // With a store, a miss builds the overview and hands it over, as before: the one summed up
+    // while recording isn't in a form the store takes, so it is left for a take opened without one.
+    let recorded = || if scan.keep.is_some() { None } else { overview::take_recorded(path, scan.recorded?, rate, channels, length) };
+    let loaded = kept.as_ref().and_then(Kept::load).or_else(recorded);
     let overview_loaded = loaded.is_some();
     let (overview, frames) = match loaded {
         Some(overview) => (overview, length),
@@ -1366,6 +1534,9 @@ fn register(
         gate: Mutex::new(()),
         misses: AtomicU64::new(0),
         failed: AtomicU64::new(0),
+        background_failed: AtomicU64::new(0),
+        background_failing: Mutex::new(std::collections::BTreeSet::new()),
+        prime_failed: AtomicBool::new(false),
         whole_reads: AtomicU64::new(0),
         playback_error: AtomicBool::new(false),
         read_failed: Mutex::default(),
@@ -1391,6 +1562,19 @@ pub fn registry_misses() -> u64 {
     REGISTRY_MISSES.load(Ordering::Relaxed)
 }
 
+/// Every stream's misses and failed reads in the whole run, kept here as well because a stream's
+/// own counts are out of reach once its file leaves the session.
+static STREAM_MISSES: AtomicU64 = AtomicU64::new(0);
+static STREAM_FAILURES: AtomicU64 = AtomicU64::new(0);
+
+/// The late samples and failed reads of files played from disk in the whole run so far.
+pub fn disk_trouble() -> crate::DiskTrouble {
+    crate::DiskTrouble {
+        late_samples: STREAM_MISSES.load(Ordering::Relaxed).saturating_add(registry_misses()),
+        failed_reads: STREAM_FAILURES.load(Ordering::Relaxed),
+    }
+}
+
 #[cfg(test)]
 thread_local! {
     /// [`REGISTRY_MISSES`] counted on this thread only: another test's registry changes don't
@@ -1401,29 +1585,49 @@ thread_local! {
 thread_local! {
     /// Mixer blocks rendered on this thread: a block that renders the same position again (a
     /// short loop) still starts a new hint round.
-    static RENDER_ROUND: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static RENDER_ROUND: std::cell::Cell<Round> = {
+        static THREADS: AtomicU64 = AtomicU64::new(0);
+        std::cell::Cell::new((THREADS.fetch_add(1, Ordering::Relaxed), 0))
+    };
 }
 
 /// Starts the hint round of a new mixer block ([`StreamedAudio::hint`]).
 pub(crate) fn next_render_round() {
-    RENDER_ROUND.with(|r| r.set(r.get().wrapping_add(1)));
+    let (who, n) = RENDER_ROUND.get();
+    RENDER_ROUND.set((who, n.wrapping_add(1)));
 }
 
 fn render_round() -> u64 {
-    RENDER_ROUND.with(std::cell::Cell::get)
+    RENDER_ROUND.get().1
+}
+
+/// The mixer block this thread renders, for a worker that renders a part of it.
+pub(crate) fn current_round() -> Round {
+    RENDER_ROUND.get()
+}
+
+/// Goes on in `round`, and returns the one this thread was in.
+pub(crate) fn join_round(round: Round) -> Round {
+    RENDER_ROUND.replace(round)
 }
 
 /// Lets the worker read the first blocks of `clip` before it starts playing: called on the
 /// audio thread for a clip that starts within a block after the one being rendered.
 pub(crate) fn hint_upcoming(s: &soundcraft_model::Session, clip: &soundcraft_model::Clip) {
     let soundcraft_model::ClipContent::Audio { source, offset } = clip.content else { return };
-    let Some(audio) = s.pool.get(source).filter(|a| is_stub(a)) else { return };
-    if !crate::on_audio_thread() {
+    if let Some(audio) = s.pool.get(source) {
+        hint_audio(audio, offset);
+    }
+}
+
+/// Lets the worker read `audio` from `frame` on, which may play soon. Does nothing off the audio thread.
+pub(crate) fn hint_audio(audio: &std::sync::Arc<SourceAudio>, frame: i64) {
+    if !is_stub(audio) || !crate::on_audio_thread() {
         return;
     }
     let Ok(streams) = STREAMS.try_read() else { return };
     if let Some((_, st)) = streams.iter().find(|(w, _)| std::ptr::eq(w.as_ptr(), &**audio) && w.strong_count() > 0) {
-        st.hint(u64::try_from(offset).unwrap_or(0), false);
+        st.hint(u64::try_from(frame).unwrap_or(0), false);
     }
 }
 
@@ -1439,6 +1643,9 @@ pub(crate) fn render_streamed(audio: &SourceAudio, each: impl FnOnce(&mut dyn Fn
         let Some(st) = streamed(audio) else { return false };
         let mut reader = st.reader(false);
         each(&mut |ch, x| reader.at(ch, x));
+        if let Reader::Blocking { cur: Some((idx, _)), .. } = reader {
+            st.left_in(idx);
+        }
         return true;
     }
     let Ok(streams) = STREAMS.try_read() else {
@@ -1510,12 +1717,16 @@ mod tests {
         path
     }
 
+    /// How long a test waits for the others to leave the stream registry alone.
+    const BUSY_LIMIT: std::time::Duration = std::time::Duration::from_secs(30);
+
     /// Runs `f` as the audio thread until a run sees no stream registry miss: another test that
     /// drops a source makes the worker change the registry, and the audio thread then plays
     /// silence on purpose ([`a_busy_registry_plays_silence_that_is_counted`]).
     fn on_audio_thread<T: Send + 'static>(f: impl Fn() -> T + Send + Sync + 'static) -> T {
         let f = Arc::new(f);
-        for _ in 0..50 {
+        let started = std::time::Instant::now();
+        while started.elapsed() < BUSY_LIMIT {
             let before = registry_misses();
             let g = Arc::clone(&f);
             let out = std::thread::spawn(move || {
@@ -1527,6 +1738,7 @@ mod tests {
             if registry_misses() == before {
                 return out;
             }
+            std::thread::sleep(std::time::Duration::from_millis(1));
         }
         panic!("the stream registry stayed busy");
     }
@@ -1557,6 +1769,56 @@ mod tests {
             pl.clips = clips;
         }
         (s, t)
+    }
+
+    #[test]
+    fn track_bounce_refuses_failed_source_reads_instead_of_delivering_silence() {
+        use crate::track_bounce::{Options, plan, render};
+
+        let dir = Scratch::new("track-bounce-read-fail");
+        let (path, _) = write_wav(&dir.0, BitDepth::Int24, "wav", EncodeFormat::Wav);
+        let stub = open_streamed(&path, 48_000, 0).unwrap().unwrap();
+        let (mut s, track) = session(Arc::clone(&stub));
+        // The generic stream fixture also makes intentionally beyond-EOF clips.
+        // Keep a valid source so export can reach the simulated disk-read failure.
+        s.track_mut(track).unwrap().playlist_mut().unwrap().clips.truncate(1);
+        let start = STREAM_BLOCK as i64;
+        let end = start + 4096;
+        let p = plan(&s, track, Range::new(start, end), end, Options { volume: false, pan: false }).unwrap();
+
+        // A second reader can lose the same source during our render. Restore
+        // the synthetic file before this render needs it and compare every sample.
+        let expected = render(&s, &p).unwrap();
+        let st = streamed(&stub).unwrap();
+        let calls = std::cell::Cell::new(0);
+        let actual = crate::track_bounce::render_with_cancel(&s, &p, || {
+            calls.set(calls.get() + 1);
+            if calls.get() == 2 {
+                clear_cache(&st);
+                *lock(&st.reader) = None;
+                // The stream owns an open handle, so moving the path does not
+                // simulate a short read. Truncate and restore this fixture in place.
+                let bytes = std::fs::read(&path).unwrap();
+                std::fs::OpenOptions::new().write(true).open(&path).unwrap().set_len(4096).unwrap();
+                let before = st.read_failures();
+                std::thread::scope(|scope| {
+                    scope.spawn(|| st.reader(false).at(0, start)).join().unwrap();
+                });
+                std::fs::write(&path, bytes).unwrap();
+                assert!(st.read_failures() > before);
+            }
+            false
+        })
+        .unwrap();
+        assert!(calls.get() >= 2);
+        assert_eq!(actual, expected);
+
+        let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        file.set_len(4096).unwrap();
+        let st = streamed(&stub).unwrap();
+        clear_cache(&st);
+        *lock(&st.reader) = None;
+        assert!(render(&s, &p).unwrap_err().contains("could not read a source file"));
     }
 
     /// Empties a stream's cache and the views the audio thread reads.
@@ -1705,6 +1967,7 @@ mod tests {
         let stub = open_streamed(&path, 48_000, 0).unwrap().unwrap();
         let (s, t) = session(Arc::clone(&stub));
         assert_eq!(read_failures(&s), 0);
+        let before = disk_trouble().failed_reads;
         let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
         file.set_len(4_096).unwrap();
         let st = streamed(&stub).unwrap();
@@ -1714,6 +1977,8 @@ mod tests {
         assert!(out.iter().flatten().all(|&v| v == 0.0));
         let n = read_failures(&s);
         assert!((1..=2).contains(&n), "a failure per block, not per sample: {n}");
+        drop((s, st, stub));
+        assert!(disk_trouble().failed_reads >= before + n, "kept for the run when the stream is gone");
     }
 
     #[test]
@@ -1732,6 +1997,7 @@ mod tests {
         .unwrap();
         let stream = streamed(&audio).unwrap();
         assert!(!stream.playback_error());
+        let before = disk_trouble().failed_reads;
         {
             // The reader thread, which runs beside every test, sees the hint the next time it takes this stream.
             let _paused = lock(&stream.gate);
@@ -1742,7 +2008,21 @@ mod tests {
         // That pass leaves the stream to the reader thread if it has it: then wait until it is done.
         drop(lock(&stream.gate));
         assert!(stream.playback_error());
+        let counted = stream.background_failures();
+        assert!(counted >= 1, "counted for System Usage");
+        assert!(disk_trouble().failed_reads >= before + counted, "and in the run's count");
         assert_eq!(stream.read_failures(), 0);
+        worker_step();
+        assert_eq!(stream.background_failures(), counted, "the same bad block, tried again, is not counted again");
+        // Once the file reads again and a block is cached (here by a cue or an offline read, not the
+        // worker), a failure of that block later is a new one.
+        broken.store(false, Ordering::Relaxed);
+        let failing: Vec<u64> = lock(&stream.background_failing).iter().copied().collect();
+        assert!(!failing.is_empty());
+        for idx in failing {
+            assert!(stream.load(idx).is_some());
+        }
+        assert!(lock(&stream.background_failing).is_empty(), "a block read since is not failing any more");
     }
 
     #[test]
@@ -2065,6 +2345,36 @@ mod tests {
         assert!(blocks < 10, "{blocks} blocks read for 3");
     }
 
+    /// Clips that overlap play one file from several places: in every mixer block each of them pushed
+    /// out the block the next one was in, and read it again.
+    #[test]
+    fn a_bounce_keeps_the_block_of_every_clip_that_overlaps() {
+        let _own = own_budget(8 * MONO_BLOCK);
+        let playing = mono_streams(4, 40);
+        playing.iter().for_each(|(_, st)| st.hint(10 * STREAM_BLOCK as u64, true));
+        (0..5).for_each(|_| worker_step());
+        let read = Arc::new(AtomicUsize::new(0));
+        let bounced = counted_streams(3, 40, &read);
+        read.store(0, Ordering::Relaxed);
+        let (clips, blocks) = ([0, 10, 20, 30], 5);
+        for frame in (0..blocks * STREAM_BLOCK as i64).step_by(512) {
+            next_render_round();
+            for (audio, _) in &bounced {
+                for clip in clips {
+                    let at = clip * STREAM_BLOCK as i64 + frame;
+                    assert!(render_streamed(audio, |sample| assert_eq!(sample(0, at), 0.5), None));
+                }
+            }
+        }
+        let read = read.load(Ordering::Relaxed) / STREAM_BLOCK;
+        let once = bounced.len() * clips.len() * blocks as usize;
+        // A slow computer may take longer over a block than it is held for.
+        assert!(read < 2 * once, "{read} blocks read for {once}");
+        // What the clips have played doesn't stay: each keeps the block it is in, and the one it was in.
+        let kept = held(&bounced) / MONO_BLOCK;
+        assert!(kept <= 2 * (bounced.len() * clips.len()) as u64, "{kept} blocks kept");
+    }
+
     /// Read-ahead that finds too little to push out pushes nothing out: a smaller block would be
     /// read again at once, and pushed out again.
     #[test]
@@ -2195,6 +2505,25 @@ mod tests {
         assert!(essential.len() > STREAM_CACHE_BLOCKS, "{}", essential.len());
         essential.iter().for_each(|&idx| assert!(st.load(idx).is_some()));
         assert!(essential.iter().all(|&idx| st.cached(idx).is_some()));
+        // Nor when playback is about to move to a copy of the file.
+        let copy = mono_streams(1, 400);
+        hand_over(&streams[0].0, &copy[0].0);
+        assert!(essential.iter().all(|&idx| copy[0].1.cached(idx).is_some()));
+    }
+
+    /// The copy isn't rendered yet when the cache is trimmed: what plays stays in it all the same.
+    #[test]
+    fn what_was_handed_to_a_copy_stays_when_there_is_no_room() {
+        let _cues = cue_round();
+        let own = own_budget(1);
+        let streams = mono_streams(2, 40);
+        let (was, now) = (&streams[0].1, &streams[1].1);
+        next_render_round();
+        was.hint(10 * STREAM_BLOCK as u64, true);
+        assert!(was.load(10).is_some() && was.load(11).is_some());
+        hand_over(&streams[0].0, &streams[1].0);
+        own.trim();
+        assert!(now.cached(10).is_some() && now.cached(11).is_some());
     }
 
     /// Going to another file is what takes long on a hard disk.
@@ -2300,6 +2629,51 @@ mod tests {
         assert!(!st.wanted().contains(&3), "a new round drops the old cue");
     }
 
+    /// A save moves playback to the copy it wrote: what was read of the old file plays on at once.
+    #[test]
+    fn playback_moves_to_a_copy_of_the_file_without_a_gap() {
+        let _cues = cue_round();
+        let own = own_budget(STREAM_CACHE_DEFAULT);
+        let dir = Scratch::new("handed");
+        let (path, _) = write_wav(&dir.0, BitDepth::Int24, "wav", EncodeFormat::Wav);
+        let copy = dir.0.join("copy.wav");
+        std::fs::copy(&path, &copy).unwrap();
+        let (old, new) = (open_streamed(&path, 48_000, 0).unwrap().unwrap(), open_streamed(&copy, 48_000, 0).unwrap().unwrap());
+        let (was, now) = (streamed(&old).unwrap(), streamed(&new).unwrap());
+        let _paused_was = lock(&was.gate);
+        let _paused_now = lock(&now.gate);
+        let (before, t) = session(Arc::clone(&old));
+        let (after, _) = session(Arc::clone(&new));
+        let at = STREAM_BLOCK as i64 + 100;
+        let range = Range::new(at, at + 1024);
+        let live = |s: Session| on_audio_thread(move || render_clips(&s, t, range));
+        clear_cache(&now);
+        cue_streams(&before, &[at]);
+        let want = live(before);
+        assert!(want[0].iter().any(|v| v.abs() > 0.1));
+        let was_bytes = was.cached_bytes() as u64;
+        assert!(was_bytes > 0);
+        assert_eq!(own.used.load(Ordering::Relaxed), was_bytes);
+        hand_over(&old, &new);
+        let now_bytes = now.cached_bytes() as u64;
+        assert!(now_bytes > 0);
+        assert_eq!(own.used.load(Ordering::Relaxed), was_bytes + now_bytes, "handed-over blocks are accounted in the budget");
+        assert_eq!(live(after), want);
+        assert_eq!(now.misses(), 0);
+        // Handing over again keeps existing entries without double-charging.
+        hand_over(&old, &new);
+        assert_eq!(own.used.load(Ordering::Relaxed), was_bytes + now_bytes);
+        // Dropping `old` and then `new` returns every counted byte without leak or underflow.
+        drop(_paused_was);
+        drop((was, old));
+        reap(&STREAMS);
+        assert_eq!(own.used.load(Ordering::Relaxed), now_bytes, "dropping the old stream returns only its bytes");
+        drop(_paused_now);
+        drop((now, new));
+        reap(&STREAMS);
+        assert_eq!(own.used.load(Ordering::Relaxed), 0, "dropping both streams returns all bytes");
+    }
+
     #[test]
     fn the_audio_thread_plays_only_cached_blocks_and_never_reads_the_file() {
         let _cues = cue_round();
@@ -2336,6 +2710,61 @@ mod tests {
         assert!(lock(&st.cache).find(block).is_some(), "the cue read the block before it returned");
         assert_eq!(live(disk), want, "a cue fetches blocks before playback asks");
         assert!(st.cached_bytes() <= bound(&st));
+    }
+
+    /// A session changed during playback can bring a stream that has read nothing yet under the
+    /// playhead: primed, it plays there at once, and a loop's start is kept for it too.
+    #[test]
+    fn a_new_stream_under_the_playhead_plays_at_once_when_primed() {
+        let _cues = cue_round();
+        let dir = Scratch::new("primed");
+        let (path, decoded) = write_wav(&dir.0, BitDepth::Int24, "wav", EncodeFormat::Wav);
+        let stub = open_streamed(&path, 48_000, 0).unwrap().unwrap();
+        let st = streamed(&stub).unwrap();
+        let _paused = lock(&st.gate);
+        let (disk, t) = session(Arc::clone(&stub));
+        let (full, _) = session(decoded);
+        let at = STREAM_BLOCK as i64 + 100;
+        let range = Range::new(at, at + 1024);
+        let live = |s: Session| on_audio_thread(move || render_clips(&s, t, range));
+        assert!(live(disk.clone()).iter().flatten().all(|&v| v == 0.0), "a new stream has nothing to play");
+        let mut silent = disk.clone();
+        silent.track_mut(t).unwrap().playlist_mut().unwrap().clips.iter_mut().for_each(|c| c.muted = true);
+        prime_streams(&silent, at, None);
+        assert_eq!(st.cached_bytes(), 0, "a muted clip needs nothing");
+        prime_streams(&disk, at, Some(4 * STREAM_BLOCK as i64));
+        assert_eq!(live(disk.clone()), render_clips(&full, t, range));
+        let looped = clip_frame(&disk.track(t).unwrap().clips()[1], 2 * STREAM_BLOCK as i64 - 50, 4 * STREAM_BLOCK as i64);
+        assert!(st.cues.iter().any(|c| c.load(Ordering::Relaxed) == looped), "the loop start stays cached");
+
+        // Two clips of the new stream at the loop start each keep their own place in it.
+        st.cues.iter().for_each(|c| c.store(IDLE, Ordering::Relaxed));
+        st.next_cue.store(0, Ordering::Relaxed);
+        let mut pair = disk.clone();
+        let clips = &mut pair.track_mut(t).unwrap().playlist_mut().unwrap().clips;
+        let mut other = clips[1].clone();
+        let soundcraft_model::ClipContent::Audio { offset, .. } = &mut other.content else { panic!("not audio") };
+        *offset = 0;
+        clips.push(other);
+        clear_cache(&st);
+        // With the playhead after the last clip, only the loop start is read.
+        prime_streams(&pair, pair.content_end(), Some(4 * STREAM_BLOCK as i64));
+        let cued = st.cues.iter().filter(|c| c.load(Ordering::Relaxed) != IDLE).count();
+        assert_eq!(cued, 2, "one clip left the other without its loop start");
+        let start = 4 * STREAM_BLOCK as i64;
+        for c in pair.track(t).unwrap().clips().iter().filter(|c| c.start <= start && start < c.end()) {
+            let soundcraft_model::ClipContent::Audio { offset, .. } = c.content else { panic!("not audio") };
+            let block = clip_frame(c, offset, start) / STREAM_BLOCK as u64;
+            assert!(lock(&st.cache).find(block).is_some(), "the loop start in block {block} was not read");
+        }
+
+        // So does a clip the playhead is about to reach.
+        clear_cache(&st);
+        let soon = Range::new(3 * STREAM_BLOCK as i64 - 100, 3 * STREAM_BLOCK as i64 + 924);
+        prime_streams(&disk, soon.start, None);
+        let want = render_clips(&full, t, soon);
+        assert!(want[0].iter().any(|v| v.abs() > 0.1));
+        assert_eq!(on_audio_thread(move || render_clips(&disk, t, soon)), want);
     }
 
     /// The audio thread reads a stream's views while a publisher writes them back to back: a
@@ -2489,6 +2918,58 @@ mod tests {
         (block * STREAM_BLOCK as u64) as i64
     }
 
+    /// A soloed track makes a frozen return play live. When the solo ends, the return's delays are
+    /// filled from its render, which can be further back than the block before the playhead.
+    #[test]
+    fn a_frozen_return_keeps_what_its_delays_need_while_it_plays_live() {
+        struct Late(Box<dyn soundcraft_dsp::Plugin>);
+        impl soundcraft_dsp::Plugin for Late {
+            fn info(&self) -> &'static soundcraft_dsp::PluginInfo {
+                self.0.info()
+            }
+            fn prepare(&mut self, sr: f32, block: usize, ch: usize) {
+                self.0.prepare(sr, block, ch);
+            }
+            fn reset(&mut self) {
+                self.0.reset();
+            }
+            fn set_param(&mut self, id: &str, v: f32) -> bool {
+                self.0.set_param(id, v)
+            }
+            fn param(&self, id: &str) -> Option<f32> {
+                self.0.param(id)
+            }
+            fn process(&mut self, io: &mut [Vec<f32>], frames: usize) {
+                self.0.process(io, frames);
+            }
+            fn latency(&self) -> usize {
+                3 * STREAM_BLOCK
+            }
+        }
+        let dir = Scratch::new("frozen-return");
+        let (mut s, st) = shared_source(&dir, 60);
+        let vox = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+        let verb = s.add_track(TrackKind::Aux, ChannelFormat::Mono, None);
+        let slot = s.track_mut(vox).unwrap();
+        slot.mixer.inserts[0] = Some(soundcraft_model::Insert::new("clap:test.late"));
+        slot.mixer.solo = true;
+        crate::set_frozen_source(&mut s, verb, Some(SourceId(7)));
+        let _paused = lock(&st.gate);
+        on_audio_thread(move || {
+            let mut eng = crate::MixEngine::new(48_000.0, 512);
+            eng.set_external_instances(true);
+            let mut gain = soundcraft_dsp::create("gain").unwrap();
+            gain.prepare(48_000.0, 512, 1);
+            eng.adopt(vec![crate::PreparedInstance { track: vox, slot: 0, id: "clap:test.late".into(), ch: 1, plugin: Box::new(Late(gain)) }]);
+            let mut out = vec![vec![0.0f32; 512]; 2];
+            for n in 0..3 {
+                eng.render(&s, block_offset(50) + 512 * n, 512, &mut out);
+            }
+        });
+        let want = st.wanted();
+        assert!((47..=51).all(|b| want.contains(&b)), "{want:?}");
+    }
+
     /// Clips of one source playing in the same block each keep their read-ahead: one clip's
     /// hint does not push another's out. The clips are further apart than one clip's read-ahead,
     /// so each block wanted comes from its own clip's hint.
@@ -2514,7 +2995,7 @@ mod tests {
     #[test]
     fn a_clip_behind_a_punch_out_is_read_before_it_is_heard() {
         // (built anew on each attempt)
-        let silent_after = |armed: bool, option: bool, monitor: bool| {
+        let silent_after = |armed: bool, option: bool, monitor: bool, bus: bool, direct: bool| {
             on_audio_thread(move || {
                 let stub = open_streamed_mono(Path::new("take.mxf"), 48_000, 12 * STREAM_BLOCK as u64, |_, n| Ok(vec![0.5; n]), None).unwrap();
                 let st = streamed(&stub).unwrap();
@@ -2523,10 +3004,16 @@ mod tests {
                 s.edit.click = false;
                 let t = one_clip_tracks(&mut s, &[(0, 0)])[0];
                 s.edit.set_flag(crate::MONITOR_ARMED_INPUT, option);
+                if bus {
+                    let input = s.add_bus("Mix", ChannelFormat::Mono);
+                    s.track_mut(t).unwrap().mixer.input = soundcraft_model::Route::Bus(input);
+                }
                 let track = s.track_mut(t).unwrap();
                 track.playlist_mut().unwrap().clips[0].length = block_offset(12);
                 (track.mixer.record_arm, track.mixer.input_monitor) = (armed, monitor);
+                s.edit.set_flag("options.low_latency_monitoring", direct);
                 let mut eng = crate::MixEngine::new(48_000.0, 512);
+                eng.direct_monitor_available = direct;
                 let mut out = vec![vec![0.0; 512]; 2];
                 (eng.recording, eng.input) = (armed, vec![vec![0.0; 512]]);
                 let punch_out = block_offset(5);
@@ -2546,9 +3033,13 @@ mod tests {
                 out[0].iter().filter(|v| **v == 0.0).count()
             })
         };
-        assert_eq!(silent_after(false, false, false), 0, "an unarmed track plays on");
+        assert_eq!(silent_after(false, false, false, false, false), 0, "an unarmed track plays on");
+        assert_eq!(silent_after(true, true, false, true, false), 0, "an armed track monitoring its bus");
         for (armed, option, monitor) in [(true, false, false), (true, true, false), (false, false, true)] {
-            assert_eq!(silent_after(armed, option, monitor), 0, "armed {armed}, option {option}, monitored {monitor}");
+            for direct in [false, true] {
+                let silent = silent_after(armed, option, monitor, false, direct);
+                assert_eq!(silent, 0, "armed {armed}, option {option}, monitored {monitor}, by the interface {direct}");
+            }
         }
     }
 
@@ -2601,17 +3092,19 @@ mod tests {
         let mut s = Session::default();
         s.pool.insert(SourceId(7), Arc::clone(&stub));
         one_clip_tracks(&mut s, &[(2_000, 4 * STREAM_BLOCK as i64)]);
-        // A hint is skipped while another test's dropped source has the registry locked; the
-        // blocks before the clip each hint again, as playback renders them.
+        // A hint is skipped while another test has the registry locked, which can take long on a
+        // busy computer; the blocks before the clip each hint again, as playback renders them.
         let hinted = Arc::clone(&st);
         on_audio_thread(move || {
             let mut eng = crate::MixEngine::new(48_000.0, 512);
             let mut out = vec![vec![0.0; 512]; 2];
-            for pos in (0..1_536).step_by(512).cycle().take(300) {
+            let started = std::time::Instant::now();
+            for pos in (0..1_536).step_by(512).cycle().take_while(|_| started.elapsed() < BUSY_LIMIT) {
                 eng.render(&s, pos, 512, &mut out);
                 if hinted.wanted().contains(&4) {
                     break;
                 }
+                std::thread::sleep(std::time::Duration::from_millis(1));
             }
         });
         assert!(st.wanted().contains(&4), "{:?}", st.wanted());

@@ -1,6 +1,7 @@
 //! The IR Reverb's plugin window: Load Impulse Response… picks an audio file and the
 //! reverb plays it, the window names what is loaded, and Clear takes it away, each one undo step.
-//! An audio file dropped on the window loads the same way.
+//! An audio file dropped on the window loads the same way. Previous and Next go through a folder of
+//! responses that is chosen once.
 
 use craft_audio::{AudioBuffer, BitDepth, EncodeOptions};
 use egui::{DroppedFile, Event, vec2};
@@ -29,7 +30,11 @@ fn harness(picked: Option<PathBuf>) -> (Harness<'static, SoundApp>, TrackId) {
         let pick: Box<dyn Fn(&str, &[&str]) -> Option<PathBuf>> = Box::new(move |purpose, _| (purpose == "mix.impulse_load").then(|| p.clone()));
         pick
     });
-    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services { pick_open, ..Services::default() });
+    harness_with(Services { pick_open, ..Services::default() })
+}
+
+fn harness_with(services: Services) -> (Harness<'static, SoundApp>, TrackId) {
+    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, services);
     let kick = app.engine.session().track_by_name("Kick").unwrap().id;
     app.run("mix.insert", json!({"track": kick.0, "slot": 0, "plugin": "ir_reverb"})).unwrap();
     app.ui.plugin_windows.push((kick, 0));
@@ -54,6 +59,17 @@ fn loaded(h: &Harness<'_, SoundApp>, t: TrackId) -> Option<String> {
 }
 
 #[test]
+fn space_with_load_focused_plays_without_opening_the_file_chooser() {
+    let services = Services { pick_open: Some(Box::new(|_, _| panic!("Space opened the file chooser"))), ..Services::default() };
+    let (mut h, _) = harness_with(services);
+    h.get_by_label("Load Impulse Response…").focus();
+    h.run_steps(2);
+    h.key_press(egui::Key::Space);
+    h.run_steps(3);
+    assert!(h.state().is_playing());
+}
+
+#[test]
 fn the_window_loads_a_picked_response_names_it_and_clears_it() {
     let dir = std::env::temp_dir().join(format!("sc-impulse-window-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
@@ -71,6 +87,17 @@ fn the_window_loads_a_picked_response_names_it_and_clears_it() {
     let _ = h.get_by_label("stone hall · 0.50 s · stereo · 48.0 kHz");
     // The reverb's own controls are below it.
     assert!(h.query_all_by_label("Pre-Delay").next().is_some());
+
+    // Space is playback even on a focused Clear. A click still clears the response.
+    h.get_by_label("Clear Impulse Response").focus();
+    h.run_steps(2);
+    h.key_press(egui::Key::Space);
+    h.run_steps(3);
+    assert!(h.state().is_playing());
+    assert_eq!(loaded(&h, kick).as_deref(), Some("stone hall"));
+    h.key_press(egui::Key::Space);
+    h.run_steps(3);
+    assert!(!h.state().is_playing());
 
     h.get_by_label("Clear Impulse Response").click();
     h.run_steps(3);
@@ -157,4 +184,70 @@ fn the_picture_dims_what_length_leaves_out() {
     assert!((soundcraft_ui_egui::panels::impulse_window::heard_share(&ins) - 1.0).abs() < 1e-6, "all of it by default");
     ins.params.insert("length".into(), 25.0);
     assert!((soundcraft_ui_egui::panels::impulse_window::heard_share(&ins) - 0.25).abs() < 1e-6);
+}
+
+#[test]
+fn next_and_previous_load_the_neighbour() {
+    let dir = std::env::temp_dir().join(format!("sc-impulse-window-folder-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("Halls")).unwrap();
+    for file in ["cellar.wav", "Halls/large.wav", "Halls/small.wav"] {
+        response(&dir.join(file));
+    }
+    let picked = dir.clone();
+    let (mut h, kick) = harness_with(Services { pick_folder: Some(Box::new(move |_| Some(picked.clone()))), ..Services::default() });
+    let press = |h: &mut Harness<'_, SoundApp>, button: &str| {
+        let had = loaded(h, kick);
+        h.get_by_label(button).click();
+        for _ in 0..3 {
+            h.step();
+            // The line is read out as it changes, so it must be right in every frame.
+            let none = h.query_by_label("No impulse response: the track passes unchanged").is_some();
+            assert!(!none || had.is_none(), "{button} after {had:?}");
+        }
+        loaded(h, kick)
+    };
+    assert!(h.get_by_label("Next Response").accesskit_node().is_disabled(), "no folder to go through yet");
+    assert_eq!(press(&mut h, "Response Folder…"), None, "choosing the folder loads nothing");
+    assert_eq!(press(&mut h, "Next Response").as_deref(), Some("cellar"));
+    assert_eq!(press(&mut h, "Next Response").as_deref(), Some("Halls/large"));
+    let _ = h.get_by_label("Halls/large · 0.50 s · stereo · 48.0 kHz · 2 of 3");
+    assert_eq!(press(&mut h, "Next Response").as_deref(), Some("Halls/small"));
+    assert_eq!(press(&mut h, "Next Response").as_deref(), Some("Halls/small"));
+    assert_eq!(h.state().ui.status, "This is the last impulse response in the folder");
+    assert_eq!(press(&mut h, "Previous Response").as_deref(), Some("Halls/large"));
+    // Going through the folder was one undo step.
+    h.state_mut().run("edit.undo", json!({})).unwrap();
+    assert_eq!(loaded(&h, kick), None);
+    // The folder is this computer's, not part of a window layout.
+    let layout = serde_json::to_value(soundcraft_ui_egui::UiState::default()).unwrap();
+    let folder = h.state().ui.impulse_folder.clone();
+    soundcraft_ui_egui::panels::windows::recall_configuration(h.state_mut(), &layout).unwrap();
+    assert_eq!((h.state().ui.impulse_folder.as_str(), Path::new(&folder)), (folder.as_str(), dir.as_path()));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn impulse_response_line_can_be_selected_and_copied_while_keeping_live_region() {
+    let (mut h, _) = harness(None);
+    let expected = "No impulse response: the track passes unchanged";
+    let line = h.get_by_label(expected);
+    assert_eq!(line.accesskit_node().live(), egui::accesskit::Live::Polite, "response line keeps its polite live region");
+    let rect = line.rect();
+    let start = egui::pos2(rect.left() + 2.0, rect.center().y);
+    let end = egui::pos2((start.x + 80.0).min(rect.right() - 2.0), rect.center().y);
+    h.event(Event::PointerMoved(start));
+    h.event(Event::PointerButton { pos: start, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE });
+    h.step();
+    h.event(Event::PointerMoved(end));
+    h.step();
+    h.event(Event::PointerButton { pos: end, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE });
+    h.step();
+    h.event(Event::Copy);
+    h.step();
+    let copied = h.output().platform_output.commands.iter().find_map(|c| match c {
+        egui::OutputCommand::CopyText(text) => Some(text.as_str()),
+        _ => None,
+    });
+    assert!(copied.is_some_and(|t| !t.is_empty() && expected.contains(t)), "impulse response line should copy selected text, got {copied:?}");
 }
