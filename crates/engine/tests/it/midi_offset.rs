@@ -288,6 +288,8 @@ fn a_bounce_and_a_commit_last_until_the_last_note_ends() {
     let bounced = e.execute("file.bounce_mix", &json!({"path": path, "replace": true})).unwrap();
     let _ = std::fs::remove_file(&path);
     assert_eq!(bounced["frames"], 384_000);
+    let bounced = e.execute("track.bounce_preview", &json!({"track": track, "path": path})).unwrap();
+    assert_eq!(bounced["files"][0]["frames"], 384_000);
     e.execute("track.commit", &json!({"tracks": [track]})).unwrap();
     let audio = e.session().tracks.iter().flat_map(|t| t.clips()).find(|c| c.is_audio()).expect("the committed clip");
     assert!(audio.end() >= 384_000, "the note is committed to its end: {}", audio.end());

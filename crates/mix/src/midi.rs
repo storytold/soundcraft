@@ -374,6 +374,10 @@ fn starts_before(s: &Session, start: i64, edge_tick: i64, edge: Samples) -> bool
     apart < -1 || (apart <= 1 && s.tempo.tick_to_samples(start, s.sample_rate) < edge)
 }
 
+/// How long after its clip a render, a score or an exported file lets a note go on, in seconds. A
+/// note whose end got lost (a file without its note-off) must not make them endless.
+pub const MOST_RING_SECS: f64 = 600.0;
+
 /// Where the last note of the track's clips ends, which can be after the last clip. 0 without notes.
 /// A note counts as ending no later than `most_ring` samples after its own clip.
 pub fn notes_end(s: &Session, t: &Track, most_ring: Samples) -> Samples {

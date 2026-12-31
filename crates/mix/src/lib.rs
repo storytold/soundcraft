@@ -128,7 +128,8 @@ pub use live_midi::{
 };
 pub use meter::{Late, Loudness, StripMeter};
 pub use midi::{
-    ClipEvent, chase_events, clip_events, delayed_tick, end_note_at, midi_offset, notes_end, notes_ringing_at, notes_ringing_up_to, rtp_delay,
+    ClipEvent, MOST_RING_SECS, chase_events, clip_events, delayed_tick, end_note_at, midi_offset, notes_end, notes_ringing_at, notes_ringing_up_to,
+    rtp_delay,
 };
 use midi::{sync_impulse, sync_sample};
 pub use offline::{

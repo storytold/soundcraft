@@ -374,19 +374,15 @@ pub fn render_clip_gain(e: &mut Engine, cmd: &str, id: soundcraft_model::ClipId,
     Ok(true)
 }
 
-/// How long after its clip a render, a score or an exported file lets a note go on, in seconds. A
-/// note whose end got lost (a file without its note-off) must not make them endless.
-const MOST_RING_SECS: f64 = 600.0;
-
-/// The last tick a note of `clip` can reach (see [`MOST_RING_SECS`]).
+/// The last tick a note of `clip` can reach (see [`soundcraft_mix::MOST_RING_SECS`]).
 pub(crate) fn last_ring_tick(s: &Session, clip: &Clip) -> i64 {
-    s.tempo.samples_to_ticks(clip.end().saturating_add(s.sample_rate.samples(MOST_RING_SECS)), s.sample_rate)
+    s.tempo.samples_to_ticks(clip.end().saturating_add(s.sample_rate.samples(soundcraft_mix::MOST_RING_SECS)), s.sample_rate)
 }
 
 /// The end of the last clip of `t`, or of its last note if that is later. 0 without clips.
 fn track_end(s: &Session, t: &soundcraft_model::Track) -> Samples {
     let end = t.clips().iter().map(Clip::end).max().unwrap_or(0);
-    end.max(soundcraft_mix::notes_end(s, t, s.sample_rate.samples(MOST_RING_SECS)))
+    end.max(soundcraft_mix::notes_end(s, t, s.sample_rate.samples(soundcraft_mix::MOST_RING_SECS)))
 }
 
 /// Whether anything of `t` can reach the mix: it isn't muted, or it has a send before the fader that
