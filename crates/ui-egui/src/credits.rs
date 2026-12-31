@@ -387,7 +387,9 @@ pub fn contributors_ui(ui: &mut egui::Ui) {
     contributors_toolbar(ui, &mut v);
     let sort_key = SortCacheKey { names: v.names, key: v.key, ascending: v.ascending };
     let list = cached_sorted(ui, sort_key);
-    ui.caption(RichText::new(crate::localized_format!("{} contributors · {} commits", list.len(), group(TOTAL_COMMITS))).small().weak());
+    ui.add(crate::controls::report_text(
+        RichText::new(crate::localized_format!("{} contributors · {} commits", list.len(), group(TOTAL_COMMITS))).small().weak(),
+    ));
     ui.rule();
     if list.is_empty() {
         ui.caption(crate::localization::text("No contributor data was built into this copy."));
@@ -585,7 +587,7 @@ fn table(ui: &mut egui::Ui, sort_key: SortCacheKey, list: &[&'static Contributor
                 });
                 for (offset, text) in cells.iter().enumerate() {
                     draw_cell(offset + 1, &mut |ui| {
-                        aligned(ui, true, |ui| ui.caption(text.as_str()));
+                        aligned(ui, true, |ui| ui.add(crate::controls::report_text(text.as_str())));
                     });
                 }
                 if row_focused {
@@ -610,8 +612,12 @@ pub fn models_ui(ui: &mut egui::Ui) {
     egui::ScrollArea::horizontal().id_salt("credits_models").auto_shrink([false, false]).show(ui, |ui| {
         fitted_table(ui, "credits_models", &cached.widths, &MODEL_GROW)
             .header(h + 4.0, |mut header| {
-                for (title, r) in titles.into_iter().zip(right) {
+                for ((title, r), &width) in titles.into_iter().zip(right).zip(cached.widths.iter()) {
                     header.col(|ui| {
+                        // The body builds only the rows in view, so a double-click auto-size needs the cached widest width.
+                        if ui.is_sizing_pass() {
+                            ui.set_min_width(width);
+                        }
                         aligned(ui, r, |ui| ui.caption(RichText::new(crate::localization::text(title)).strong()));
                     });
                 }
@@ -621,7 +627,7 @@ pub fn models_ui(ui: &mut egui::Ui) {
                     let cells = &cached.rows[row.index()];
                     for (text, r) in cells.iter().zip(right) {
                         row.col(|ui| {
-                            aligned(ui, r, |ui| ui.caption(text.as_str()));
+                            aligned(ui, r, |ui| ui.add(crate::controls::report_text(text.as_str())));
                         });
                     }
                 });
@@ -992,5 +998,88 @@ mod tests {
             t.galley.text() == full && !t.galley.elided && link.intersect(s.clip_rect).expand(1.0).contains_rect(t.visual_bounding_rect())
         });
         assert!(fits, "the fitted column shows the full name");
+    }
+
+    #[test]
+    fn double_clicking_models_column_edge_after_scrolling_keeps_widest_first_row_unelided() {
+        use egui_kittest::{Harness, kittest::Queryable};
+
+        assert!(MODELS.len() > 6, "fixture needs enough model rows to scroll past the first row");
+        let first_lines = format!("+{} / −{}", group(MODELS[0].lines_added), group(MODELS[0].lines_deleted));
+        let mut h = Harness::builder()
+            .with_context_setup(crate::framework::install_headless)
+            .with_size(egui::vec2(760.0, 120.0))
+            .with_step_dt(1.0 / 60.0)
+            .build_ui(models_ui);
+        h.run_steps(4);
+
+        let first_fits = |h: &Harness<'_, ()>| {
+            h.output().shapes.iter().any(|s| {
+                let egui::Shape::Text(t) = &s.shape else { return false };
+                t.galley.text() == first_lines && !t.galley.elided && s.clip_rect.expand(1.0).contains_rect(t.visual_bounding_rect())
+            })
+        };
+        assert!(first_fits(&h), "widest first row {first_lines:?} should fit initially");
+
+        // Scroll past the first row so only shorter later rows are in view.
+        let header = h.get_by_label("Lines +/−").rect();
+        let body_point = egui::pos2(header.center().x, header.bottom() + 24.0);
+        h.hover_at(body_point);
+        h.step();
+        for _ in 0..8 {
+            h.event(egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: egui::vec2(0.0, -120.0),
+                phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Unknown,
+                modifiers: egui::Modifiers::NONE,
+            });
+            h.run_steps(2);
+        }
+        assert!(
+            !h.output().shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == first_lines)),
+            "first row {first_lines:?} should be scrolled out of view before auto-sizing"
+        );
+
+        // Double-click the right edge of the "Lines +/−" column while the widest first row is offscreen.
+        let hdr_rect = h.get_by_label("Lines +/−").rect();
+        let edge = egui::pos2(hdr_rect.right() + 4.0, hdr_rect.center().y);
+        // Drag it narrower first, then double-click to auto-size.
+        let narrow = edge - egui::vec2(70.0, 0.0);
+        for ev in [
+            egui::Event::PointerMoved(edge),
+            egui::Event::PointerButton { pos: edge, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE },
+            egui::Event::PointerMoved(edge - egui::vec2(35.0, 0.0)),
+            egui::Event::PointerMoved(narrow),
+            egui::Event::PointerButton { pos: narrow, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE },
+        ] {
+            h.event(ev);
+            h.step();
+        }
+        h.run_steps(4);
+        let after_drag = h.get_by_label("Lines +/−").rect();
+        let edge2 = egui::pos2(after_drag.right() + 4.0, after_drag.center().y);
+        h.hover_at(edge2);
+        h.step();
+        for pressed in [true, false, true, false] {
+            h.event(egui::Event::PointerButton { pos: edge2, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE });
+            h.step();
+        }
+        h.run_steps(4);
+
+        // Scroll back to the top and confirm the first row's widest value still fits without elision.
+        h.hover_at(body_point);
+        h.step();
+        for _ in 0..10 {
+            h.event(egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: egui::vec2(0.0, 120.0),
+                phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Unknown,
+                modifiers: egui::Modifiers::NONE,
+            });
+            h.run_steps(2);
+        }
+        assert!(first_fits(&h), "widest first row {first_lines:?} should still fit without elision after auto-sizing while scrolled down");
     }
 }

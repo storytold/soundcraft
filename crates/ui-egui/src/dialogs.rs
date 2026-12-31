@@ -1385,7 +1385,7 @@ fn show_clip_gain(
         .area(egui::Modal::default_area(dialog_id).accessible_name(title))
         .show(ctx, |ui| {
             ui.caption(egui::RichText::new(title).heading());
-            ui.caption(&clip.name);
+            ui.add(crate::controls::report_text(&clip.name));
             let label = format!("{title} (dB)");
             let slider = crate::widgets::FineSlider::new(&mut db, -144.0..=36.0).text(&label).suffix(" dB").default_value(0.0).show(ui);
             // The prior modal layer can still belong to Search on the handoff pass.

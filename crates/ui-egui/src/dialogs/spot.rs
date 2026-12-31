@@ -358,7 +358,7 @@ fn spot_field_row(ui: &mut Ui, s: &Session, d: &mut Spot, i: usize, label: &str)
             select_all(ui, id, &d.text[i]);
         }
     } else {
-        ui.caption(RichText::new(show(d.value(s, i), d.format)).font(mono(13.0)));
+        ui.add(crate::controls::report_text(RichText::new(show(d.value(s, i), d.format)).font(mono(13.0))));
     }
     ui.end_row();
 }
@@ -366,7 +366,7 @@ fn spot_field_row(ui: &mut Ui, s: &Session, d: &mut Spot, i: usize, label: &str)
 fn original_time_stamp_row(ui: &mut Ui, s: &Session, d: &mut Spot, at: Samples) {
     ui.caption(crate::localization::text("Original Time Stamp"));
     ui.horizontal(|ui| {
-        ui.caption(RichText::new(s.format_position(at, TimeFormat::Timecode)).font(mono(13.0)));
+        ui.add(crate::controls::report_text(RichText::new(s.format_position(at, TimeFormat::Timecode)).font(mono(13.0))));
         if ui.action(crate::localization::text("Use")).on_hover_text(crate::localization::text("Spot to where it was recorded")).clicked() {
             d.start = at;
         }
@@ -393,7 +393,7 @@ pub fn fields(ui: &mut Ui, s: &Session, d: &mut Spot) {
         let (start, len) = d.duration_at(s);
         ui.caption(crate::localization::text("Duration"));
         let duration = format_length(start, len, d.format, s.sample_rate, &s.tempo, s.frame_rate);
-        ui.caption(RichText::new(&duration).font(mono(13.0)));
+        ui.add(crate::controls::report_text(RichText::new(&duration).font(mono(13.0))));
         ui.end_row();
         announce_changes(ui, s, d, duration);
         if let Some(at) = d.stamp {

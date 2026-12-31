@@ -442,10 +442,10 @@ fn a_held_enter_leaves_dialogs_that_start_on_cancel_open() {
     a_held_enter_leaves_it_open(&mut app, "clip_looping");
 }
 
-/// Only the Delete Track question ignores a held Enter on its focused OK (#1978). Every other dialog's OK, such as
-/// Group's, still answers a repeated Enter when it has the focus, as before.
+/// With `ConfirmKeys`, Group is the only modal dialog whose focused OK still answers a repeated Enter; every other
+/// modal dialog ignores a held key's repeats (#1978).
 #[test]
-fn a_held_enter_still_presses_another_dialogs_focused_ok() {
+fn a_held_enter_still_presses_the_group_dialogs_focused_ok() {
     let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
     let groups = app.engine.session().groups.len();
     app.run("edit.select", json!({"tracks": ["Kick"]})).unwrap();

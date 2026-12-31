@@ -1257,3 +1257,28 @@ fn the_delete_confirmation_leaves_session_keys_alone_after_work_begins() {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+#[test]
+fn recovery_prompt_session_line_can_be_selected_and_copied() {
+    let _one = one_at_a_time();
+    let (dir, _, mut h) = launch_with_a_leftover("recovery-copy");
+    let rect = h.get_by_label_contains("“Song” has").rect();
+    let start = egui::pos2(rect.left() + 1.0, rect.center().y);
+    let end = egui::pos2((start.x + 80.0).min(rect.right() - 1.0), rect.center().y);
+    h.event(egui::Event::PointerMoved(start));
+    h.event(egui::Event::PointerButton { pos: start, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE });
+    h.step();
+    h.event(egui::Event::PointerMoved(end));
+    h.step();
+    h.event(egui::Event::PointerButton { pos: end, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE });
+    h.step();
+    h.event(egui::Event::Copy);
+    h.step();
+    let copied = h.output().platform_output.commands.iter().find_map(|c| match c {
+        egui::OutputCommand::CopyText(text) => Some(text.as_str()),
+        _ => None,
+    });
+    assert!(copied.is_some_and(|t| t.contains("Song")), "recovery prompt should copy session name, got {copied:?}");
+    drop(h);
+    let _ = std::fs::remove_dir_all(&dir);
+}

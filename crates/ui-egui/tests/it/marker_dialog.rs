@@ -1134,7 +1134,8 @@ fn scrolling_memory_locations_across_a_row_boundary_does_not_jump() {
     }
 }
 
-/// Long selections (e.g. 20+ minutes) keep the Type, Track and action columns aligned across every row.
+/// Long selections (e.g. 20+ minutes, or a shorter span at a faster tempo with more bars) keep the Type, Track and
+/// action columns aligned across every row.
 #[test]
 fn memory_locations_columns_stay_aligned_with_a_long_selection() {
     use soundcraft_time::TimeFormat;
@@ -1151,6 +1152,27 @@ fn memory_locations_columns_stay_aligned_with_a_long_selection() {
         let x2 = edit_x("Edit #2 Short");
         let x3 = edit_x("Edit #3 Long");
         assert!((x1 - x2).abs() < 0.5 && (x1 - x3).abs() < 0.5, "{format:?}: action column shifted: Verse={x1}, Short={x2}, Long={x3}");
+    }
+
+    // With a tempo change, 120 s at 30 BPM is 15 bars while 100 s at 300 BPM is 125 bars (fewer samples, wider in Bars|Beats).
+    let mut app = SoundApp::new(engine(), None, Services::default());
+    app.run("ui.dock", json!({"operation": "open", "panel": "memory"})).unwrap();
+    app.run("event.tempo", json!({"bpm": 30.0, "at": 0})).unwrap();
+    app.run("event.tempo", json!({"bpm": 300.0, "at": 48_000 * 120})).unwrap();
+    app.run("markers.add", json!({"name": "Slow", "kind": "selection", "start": 0, "end": 48_000 * 120})).unwrap();
+    app.run("markers.add", json!({"name": "Fast", "kind": "selection", "start": 48_000 * 120, "end": 48_000 * 220})).unwrap();
+    let mut h = harness(app);
+    for format in [TimeFormat::BarsBeats, TimeFormat::MinSecs, TimeFormat::Timecode, TimeFormat::Samples] {
+        h.state_mut().engine.session_mut().edit.main_counter = format;
+        h.run_steps(3);
+        let edit_x = |label: &str| h.get_by_role_and_label(Role::Button, label).rect().left();
+        let x1 = edit_x("Edit #1 Verse");
+        let x2 = edit_x("Edit #2 Slow");
+        let x3 = edit_x("Edit #3 Fast");
+        assert!(
+            (x1 - x2).abs() < 0.5 && (x1 - x3).abs() < 0.5,
+            "{format:?} with tempo change: action column shifted: Verse={x1}, Slow={x2}, Fast={x3}"
+        );
     }
 }
 

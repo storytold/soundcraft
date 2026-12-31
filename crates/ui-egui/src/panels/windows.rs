@@ -424,10 +424,10 @@ fn event_list(app: &mut SoundApp, ctx: &egui::Context) {
                     let bg = (i % 2 == 1).then(|| ui.painter().add(egui::Shape::Noop));
                     let row = ui.horizontal(|ui| {
                         fixed_cell(ui, col_start, row_height, |ui| {
-                            ui.caption(egui::RichText::new(n.start.to_string()).font(mono(11.0)));
+                            ui.add(crate::controls::report_text(egui::RichText::new(n.start.to_string()).font(mono(11.0))));
                         });
                         fixed_cell(ui, col_note, row_height, |ui| {
-                            ui.caption(soundcraft_midi::note_name(n.pitch));
+                            ui.add(crate::controls::report_text(soundcraft_midi::note_name(n.pitch)));
                         });
                         fixed_cell(ui, col_vel, row_height, |ui| {
                             let mut v = i64::from(n.velocity);
@@ -448,7 +448,7 @@ fn event_list(app: &mut SoundApp, ctx: &egui::Context) {
                             }
                         });
                         fixed_cell(ui, col_len, row_height, |ui| {
-                            ui.caption(n.length.to_string());
+                            ui.add(crate::controls::report_text(n.length.to_string()));
                         });
                         fixed_cell(ui, col_del, row_height, |ui| {
                             let delete = crate::widgets::close_button(ui, "Delete note");

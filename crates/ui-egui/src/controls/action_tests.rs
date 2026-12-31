@@ -384,3 +384,69 @@ fn a_disabled_compact_or_wide_action_dims_its_label() {
     }
     crate::theme::apply(&ctx, false);
 }
+
+#[test]
+fn formatted_choice_and_action_truncate_with_ellipsis_in_a_narrow_cell() {
+    let _palette = crate::theme::lock_test_palette();
+    let ctx = Context::default();
+    crate::framework::install_headless(&ctx);
+    crate::theme::apply(&ctx, false);
+
+    let cell_width = 36.0;
+    for (label, selected, frameless, right_aligned) in [
+        ("Commits", Some(false), false, true),
+        ("Commits", Some(true), false, true),
+        ("Name", Some(false), false, false),
+        ("MAKER ▲", None, true, false),
+    ] {
+        let mut cell = Rect::NOTHING;
+        let mut button = Rect::NOTHING;
+        let mut out = egui::FullOutput::default();
+        for _ in 0..3 {
+            out = ctx.run_ui(RawInput::default(), |ui| {
+                let layout = if right_aligned { Layout::right_to_left(Align::Center) } else { Layout::left_to_right(Align::Center) };
+                cell = ui
+                    .allocate_ui_with_layout(vec2(cell_width, 24.0), layout, |ui| {
+                        ui.set_max_width(cell_width);
+                        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+                        if frameless {
+                            ui.spacing_mut().button_padding.x = 0.0;
+                        }
+                        let rich = egui::RichText::new(label).strong();
+                        button = match selected {
+                            Some(on) => ui.choice(on, rich).rect,
+                            None => ui.add(Action::new(rich).frame(!frameless)).rect,
+                        };
+                    })
+                    .response
+                    .rect;
+            });
+            out.textures_delta.clear();
+        }
+        assert!(button.width() <= cell_width + 0.5, "{label}: button {button:?} exceeds cell {cell_width}");
+        let (galley, bounds, clip) = out
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                Shape::Text(t) if t.galley.text() == label => Some((&t.galley, t.visual_bounding_rect(), s.clip_rect)),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("missing painted text for {label}"));
+        assert!(galley.elided, "{label} (selected={selected:?}, frameless={frameless}) should elide in a {cell_width}pt cell");
+        let shown = galley.rows[0].row.text();
+        let first = label.chars().next().unwrap();
+        assert!(
+            shown.starts_with(first) && shown.ends_with('…') && shown.chars().count() < label.chars().count(),
+            "{label}: expected leading char {first:?} and trailing ellipsis, got {shown:?}"
+        );
+        assert!(
+            bounds.left() >= cell.left() - 0.5 && bounds.right() <= cell.right() + 0.5,
+            "{label}: painted bounds {bounds:?} should stay inside cell {cell:?}"
+        );
+        assert!(
+            bounds.left() >= clip.left() - 0.5 && bounds.right() <= clip.right() + 0.5,
+            "{label}: painted bounds {bounds:?} should not be clipped by {clip:?}"
+        );
+    }
+    crate::theme::apply(&ctx, false);
+}

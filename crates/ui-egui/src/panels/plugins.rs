@@ -263,7 +263,7 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
                             });
                             buttons_from = ui.min_rect().right();
                         } else {
-                            ui.caption(egui::RichText::new(&ins.preset).color(Tokens::current().text_dim));
+                            ui.add(crate::controls::report_text(egui::RichText::new(&ins.preset).color(Tokens::current().text_dim)));
                         }
                         if let Some(layer) = crate::skin::menu(app, ui, &ins.plugin) {
                             popups.push((layer, at));
@@ -453,7 +453,7 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
                                 if p.choices.is_empty() {
                                     crate::widgets::say_value(&resp, || shown.clone());
                                 }
-                                ui.caption(egui::RichText::new(shown).font(mono(11.0)));
+                                ui.add(crate::controls::report_text(egui::RichText::new(shown).font(mono(11.0))));
                             }
                             ui.end_row();
                         }

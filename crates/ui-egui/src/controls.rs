@@ -486,26 +486,27 @@ impl Action {
         });
         let text = if let Some(choices) = choices {
             choices.layout(ui, &label)
-        } else if ui.wrap_mode() == TextWrapMode::Wrap {
-            styled.into_galley(ui, Some(TextWrapMode::Wrap), (ui.available_width() - 2. * pad.x - shortcut).max(0.), TextStyle::Button)
+        } else if matches!(ui.wrap_mode(), TextWrapMode::Wrap | TextWrapMode::Truncate) {
+            styled.into_galley(ui, Some(ui.wrap_mode()), (ui.available_width() - 2. * pad.x - shortcut).max(0.), TextStyle::Button)
         } else {
             styled.into_galley(ui, Some(TextWrapMode::Extend), f32::INFINITY, TextStyle::Button)
         };
-        // Keep the measured line breaks on Craft's button and shortcut faces.
-        let formatted = formatted || text.rows.len() > 1;
+        // Keep the measured line breaks and truncation on Craft's button and shortcut faces.
+        let formatted = formatted || text.rows.len() > 1 || text.elided;
         let mut size = text.size() + 2. * pad;
         size.x += shortcut;
         if !self.small {
             size.y = size.y.max(ui.spacing().interact_size.y);
         }
         if ui.wrap_mode() == TextWrapMode::Truncate {
-            size.x = size.x.min(ui.available_width());
+            size.x = size.x.min(ui.available_width().max(0.));
         }
         let (auto, rect) = ui.allocate_space(size.max(self.minimum));
         let id = auto.with("action");
-        let text_start = |ui: &Ui, size| {
+        let text_start = |ui: &Ui, size: Vec2| {
+            let pad_x = ((rect.width() - size.x) * 0.5).clamp(0., pad.x);
             let align = egui::Align2([ui.layout().horizontal_align(), egui::Align::Center]);
-            align.align_size_within_rect(size, rect.shrink2(egui::vec2(pad.x, 0.))).min
+            align.align_size_within_rect(size, rect.shrink2(egui::vec2(pad_x, 0.))).min
         };
         if craft_ui::runtime::measure::active(ui.ctx()) || !ui.is_visible() {
             return ui.interact(rect, id, egui::Sense::hover());

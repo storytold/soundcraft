@@ -41,18 +41,33 @@ fn column_widths(ui: &mut Ui, s: &soundcraft_model::Session, avail: f32) -> Colu
     };
     let header_w = |label: &str| measure_body(egui::RichText::new(crate::localization::text(label)).strong().into());
 
+    let counter = s.edit.main_counter;
+    let selection_rank = |start: soundcraft_time::Samples, span: soundcraft_time::Samples| {
+        if counter == soundcraft_time::TimeFormat::BarsBeats {
+            let t0 = s.tempo.samples_to_ticks(start, s.sample_rate);
+            let t1 = s.tempo.samples_to_ticks(start.saturating_add(span), s.sample_rate);
+            let m = s.tempo.meter_at_tick(t0);
+            let d = t1.saturating_sub(t0).max(0);
+            let tpb = m.ticks_per_bar().max(1);
+            (d / tpb, (d % tpb) / m.ticks_per_beat().max(1))
+        } else {
+            (span, 0)
+        }
+    };
+
     let mut max_num = 1u32;
     let mut max_pos = s.sample_rate.samples(3600.0);
-    let mut longest_selection: Option<(soundcraft_time::Samples, soundcraft_time::Samples)> = None;
+    let mut longest_selection: Option<(soundcraft_time::Samples, soundcraft_time::Samples, (i64, i64))> = None;
     let mut has_none = false;
     let mut tracks = Vec::new();
     for m in &s.markers {
         max_num = max_num.max(m.number);
         max_pos = max_pos.max(m.start);
         if m.kind == soundcraft_model::MarkerKind::Selection {
-            let span = (m.end - m.start).max(0);
-            if longest_selection.is_none_or(|(_, best)| span >= best) {
-                longest_selection = Some((m.start, span));
+            let span = m.end.saturating_sub(m.start).max(0);
+            let rank = selection_rank(m.start, span);
+            if longest_selection.is_none_or(|(_, _, best)| rank >= best) {
+                longest_selection = Some((m.start, span, rank));
             }
         }
         has_none |= m.kind == soundcraft_model::MarkerKind::None;
@@ -71,11 +86,10 @@ fn column_widths(ui: &mut Ui, s: &soundcraft_model::Session, avail: f32) -> Colu
     let num = header_w("#").max(measure_btn(&num_sample));
 
     // Representative width for the active counter format, widened for any longer position or selection in the session.
-    let counter = s.edit.main_counter;
     let sample_pos = s.format_position(max_pos, counter);
     let loc = header_w("Location").max(measure_body(egui::RichText::new(sample_pos).font(mono(11.0)).into()));
 
-    let len = if let Some((start, span)) = longest_selection {
+    let len = if let Some((start, span, _)) = longest_selection {
         let baseline = soundcraft_time::format_length(0, s.sample_rate.samples(60.0), counter, s.sample_rate, &s.tempo, s.frame_rate);
         let longest = soundcraft_time::format_length(start, span, counter, s.sample_rate, &s.tempo, s.frame_rate);
         let measure_len = |text| measure_body(egui::RichText::new(text).font(mono(11.0)).into());
@@ -169,16 +183,16 @@ fn draw_row(
         }
     });
     cell(ui, cols.loc, row_height, |ui| {
-        ui.caption(egui::RichText::new(loc).font(mono(11.0)));
+        ui.add(crate::controls::report_text(egui::RichText::new(loc).font(mono(11.0))));
     });
     cell(ui, cols.len, row_height, |ui| {
-        ui.caption(egui::RichText::new(len).font(mono(11.0)));
+        ui.add(crate::controls::report_text(egui::RichText::new(len).font(mono(11.0))));
     });
     cell(ui, cols.kind, row_height, |ui| {
         ui.caption(crate::localization::text(kind));
     });
     cell(ui, cols.track, row_height, |ui| {
-        ui.caption(track);
+        ui.add(crate::controls::report_text(track));
     });
     cell(ui, cols.actions, row_height, |ui| {
         // Every field of the location, track markers included, from the keyboard.

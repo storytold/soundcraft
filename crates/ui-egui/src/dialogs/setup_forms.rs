@@ -8,7 +8,6 @@
 use super::value_forms::Outcome;
 use super::{Dialog, rename_forms};
 use crate::SoundApp;
-use crate::controls::EditorUi as _;
 use crate::theme::Tokens;
 use craft_ui::contract::Bind;
 use craft_ui::dialog::{DialogId, DialogResult};
@@ -481,15 +480,15 @@ fn template_preview(ui: &mut egui::Ui, chosen: &str, listed: &[Value]) {
     });
     egui::Grid::new("new_session_template_tracks").num_columns(2).spacing([12.0, 2.0]).show(ui, |ui| {
         for track in t["tracks"].as_array().map_or(&[][..], Vec::as_slice) {
-            ui.caption(track["name"].as_str().unwrap_or_default());
+            ui.add(crate::controls::report_text(track["name"].as_str().unwrap_or_default()));
             let what = track["instrument"].as_str().or_else(|| track["kind"].as_str()).unwrap_or_default();
-            ui.caption(dim(what.to_owned()));
+            ui.add(crate::controls::report_text(dim(what.to_owned())));
             ui.end_row();
         }
     });
     let busses: Vec<&str> = t["busses"].as_array().map_or(&[][..], Vec::as_slice).iter().filter_map(Value::as_str).collect();
     if !busses.is_empty() {
-        ui.caption(dim(crate::localized_format!("Busses: {names}", names = busses.join(" · "))));
+        ui.add(crate::controls::report_text(dim(crate::localized_format!("Busses: {names}", names = busses.join(" · ")))));
     }
 }
 

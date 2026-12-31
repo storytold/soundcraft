@@ -892,7 +892,7 @@ fn midi_offset_row(
             value = offset;
         }
     }
-    ui.caption(crate::localized_format!("{ms:.2} ms", ms = rate.seconds(value) * 1000.0));
+    ui.add(crate::controls::report_text(crate::localized_format!("{ms:.2} ms", ms = rate.seconds(value) * 1000.0)));
     (!dragging && value != offset).then_some(value)
 }
 
