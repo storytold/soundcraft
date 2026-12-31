@@ -3053,7 +3053,8 @@ fn clips_of(h: &Harness<SoundApp>, track: TrackId) -> Vec<(Samples, Samples)> {
 
 /// A long take that is still being finished isn't drawn yet, so a clip dropped where it goes would
 /// cover it unseen: that drop is cancelled, also when Save placed the take in the input the clip is
-/// let go in, and so is a file dragged there from the Clip List. A drop beside it goes ahead.
+/// let go in, and so is a file dragged there from the Clip List, before Spot mode asks where. A drop beside it goes ahead;
+/// in Spot mode the take is there by the time the dialog asks.
 #[test]
 fn a_clip_drop_never_covers_a_take_that_is_still_being_finished() {
     #[derive(Debug, PartialEq)]
@@ -3062,30 +3063,46 @@ fn a_clip_drop_never_covers_a_take_that_is_still_being_finished() {
         Beside,
         SavedAtRelease,
         FromClipList,
+        SpotFromClipList,
+        SpotBeside,
     }
     let dir = std::env::temp_dir().join(format!("soundcraft-drop-on-finishing-take-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
-    for case in [Case::On, Case::Beside, Case::SavedAtRelease, Case::FromClipList] {
+    for case in [Case::On, Case::Beside, Case::SavedAtRelease, Case::FromClipList, Case::SpotFromClipList, Case::SpotBeside] {
         let media = dir.join(format!("Stage {case:?}"));
         let (mut h, track) = take_harness(&media);
         h.state_mut().run("edit.tool", json!({"tool": "grabber"})).unwrap();
+        let spot = matches!(case, Case::SpotFromClipList | Case::SpotBeside);
+        let listed = spot || case == Case::FromClipList;
+        if spot {
+            h.state_mut().run("edit.mode", json!({"mode": "spot"})).unwrap();
+        }
         h.step();
         let lane = row(&h, 0);
         let at = |h: &Harness<SoundApp>, sample| pos2(x_of(h.state().engine.session(), timeline(h), sample), lane.min.y + lane.height() * 0.75);
-        // A press on a clip drags it; the Clip List's file is dragged in from empty room.
-        let grab = at(&h, if case == Case::FromClipList { 90_000 } else { 56_000 });
+        // A press on a clip drags it; the Clip List's file is dragged in from outside the lane.
+        let grab = at(
+            &h,
+            match case {
+                Case::SpotBeside => 5_000,
+                _ if listed => 90_000,
+                _ => 56_000,
+            },
+        );
         let to = match case {
             Case::Beside => grab + vec2(30.0, 0.0),
-            Case::FromClipList => grab,
+            Case::FromClipList | Case::SpotFromClipList | Case::SpotBeside => grab,
             Case::On | Case::SavedAtRelease => grab + vec2(160.0, 0.0),
         };
-        h.hover_at(grab);
-        h.drag_at(grab);
+        let press = if listed { pos2(grab.x, lane.max.y + 40.0) } else { grab };
+        h.hover_at(press);
+        h.drag_at(press);
         h.step();
         let mut delta = 0;
-        if case == Case::FromClipList {
+        if listed {
             let source = h.state().engine.session().sources[0].id;
             egui::DragAndDrop::set_payload(&h.ctx, crate::DragSource(source.0));
+            h.hover_at(grab);
             h.step();
         } else {
             h.hover_at(grab + vec2(25.0, 0.0));
@@ -3110,7 +3127,9 @@ fn a_clip_drop_never_covers_a_take_that_is_still_being_finished() {
         let moves = case == Case::Beside;
         let clip = 40_000 + if moves { delta } else { 0 };
         assert_eq!(clips_of(&h, track), [(clip, 32_000), (80_000, frames as i64)], "{case:?}: the take is whole");
-        assert_eq!(h.state().ui.status.contains("cancelled"), !moves, "{case:?}: {}", h.state().ui.status);
+        let goes_ahead = moves || case == Case::SpotBeside;
+        assert_eq!(h.state().ui.status.contains("cancelled"), !goes_ahead, "{case:?}: {}", h.state().ui.status);
+        assert_eq!(matches!(h.state().dialogs.open, Some(Dialog::Spot(_))), case == Case::SpotBeside, "{case:?}");
     }
     let _ = std::fs::remove_dir_all(&dir);
 }

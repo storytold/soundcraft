@@ -1207,6 +1207,9 @@ automation	trim	微调
 	Bounced {} (peak {:.1} dBFS, {:.1} LUFS, true peak {:.1} dBTP)	已导出 {}（峰值 {:.1} dBFS，{:.1} LUFS，真峰值 {:.1} dBTP）
 	Bouncing {name}	正在导出 {name}
 	Commands Keyboard Focus (single-key editing)	命令键盘焦点（单键编辑）
+	Tap	敲击
+	Tap Tempo	敲击速度
+	Click on the beat to set the tempo	跟着节拍点击以设置速度
 	Fill window with session (Alt+A)	让会话填满窗口 (Alt+A)
 	Finish or cancel the bounce first	请先完成或取消当前导出
 	Go to End (End)	到结尾 (End)

@@ -23,8 +23,8 @@ pub fn midi_tempo_replaced() -> &'static str {
 #[derive(Default)]
 pub struct Imports {
     queue: VecDeque<Queued>,
-    /// What the files imported since the queue was last empty could not do, with the session each
-    /// went into: said until the queue is empty again, not only until the next file lands.
+    /// What the files of this batch could not do (one that failed, a damaged one), with the session each went into:
+    /// said until the batch is over ([`end_batch`]), not only until the next file lands.
     warnings: Vec<(u64, String)>,
     /// More files of the same drop follow the one being placed now, so it isn't the last yet.
     pub(crate) more_dropped: bool,
@@ -448,6 +448,25 @@ pub fn step(app: &mut SoundApp, ctx: &egui::Context) {
             }
         }
     }
+    // Here, after the files were placed: the last of the queue can be placed at once, and another can be asked for
+    // before the next step.
+    end_batch(app);
+}
+
+/// Forgets what the files of a batch could not do, once nothing is imported or waiting. Not as soon as a file is placed:
+/// several dropped together, with their audio ready, are placed one by one, and those the window left to the shell
+/// ([`SoundApp::take_dropped_files`]) are part of the drop until the shell has opened them.
+pub(crate) fn end_batch(app: &mut SoundApp) {
+    if !app.imports.busy() && app.host_drops.is_empty() {
+        app.imports.warnings.clear();
+    }
+}
+
+/// The shell has opened the files of a drop the window left to it ([`crate::dialogs::open_dropped_files`]). What one
+/// said of itself at once does not hide what a file the window placed from the same drop could not do.
+pub(crate) fn drop_opened(app: &mut SoundApp) {
+    keep_warnings(app);
+    end_batch(app);
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -522,19 +541,36 @@ fn spawn(app: &mut SoundApp, job: Queued, ctx: &egui::Context) {
         let _ = tx.send(r);
         ctx.request_repaint();
     };
-    match std::thread::Builder::new().name("audio-import".into()).spawn(work) {
+    match worker(work) {
         // No status line here: it may hold the previous file's failure, and the progress note names this file.
         Ok(_) => app.imports.running = Some(Running { job, name, rate, session, converts_into, rx: Worker::Queue(rx), cancel, cancelled: false }),
         // No thread to spare. A movie is read on a worker or not at all: decoding its soundtrack here would hold
         // the window up.
         Err(why) if kind == Kind::Movie => {
-            app.ui.say(crate::localized_format!("{name}: could not start reading it ({why})", name = name, why = why));
+            say_problem(app, crate::localized_format!("{name}: could not start reading it ({why})", name = name, why = why));
+            keep_warnings(app);
         }
         // An audio file is imported the old way rather than not at all.
         Err(_) => {
             run_job(app, job);
         }
     }
+}
+
+/// Starts the import worker `work` on a thread of its own.
+#[cfg(not(target_arch = "wasm32"))]
+fn worker(work: impl FnOnce() + Send + 'static) -> std::io::Result<()> {
+    #[cfg(test)]
+    if NO_WORKER.get() {
+        return Err(std::io::Error::other("no thread to spare"));
+    }
+    std::thread::Builder::new().name("audio-import".into()).spawn(work).map(drop)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Set by a test: no worker thread can start, as on a system with none to spare.
+    static NO_WORKER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -593,7 +629,7 @@ fn finish(app: &mut SoundApp) {
             app.engine.drop_offered_imports();
         }
         Err(e) => {
-            app.ui.say(crate::localization::error_text(&e));
+            say_problem(app, crate::localization::error_text(&e));
             keep_warnings(app);
         }
     }
@@ -609,17 +645,22 @@ fn run_job(app: &mut SoundApp, job: Queued) {
     let placed = result.is_some() && app.ui.announcements == before;
     let mut in_part = false;
     match result {
-        Some(result) if job.kind == Kind::Movie => {
-            app.ui.status = movie_status(&name, &result);
-            in_part = app.ui.status != imported(&name);
-        }
+        Some(result) if job.kind == Kind::Movie => match movie_status(&name, &result) {
+            Ok(done) => app.ui.status = done,
+            Err(problem) => {
+                app.imports.warnings.push((app.engine.session_serial(), problem.clone()));
+                app.ui.status = problem;
+                in_part = true;
+            }
+        },
         // The status line has the warning.
         Some(result) if !result["warning"].is_null() => app.imports.warnings.push((app.engine.session_serial(), app.ui.status.clone())),
         Some(_) if linking(&job.params) => app.ui.status = crate::localized_format!("Linked {name}", name = name),
         Some(_) => app.ui.status = imported(&name),
         #[cfg(not(target_arch = "wasm32"))]
         None if app.engine.offered_movie_was_refused() => read_again(app, job, &name),
-        None => {}
+        // The status line has the failure.
+        None => app.imports.warnings.push((app.engine.session_serial(), app.ui.status.clone())),
     }
     keep_warnings(app);
     // Heard for the last file waiting: with a folder full, one message per file would keep a screen reader talking.
@@ -627,6 +668,12 @@ fn run_job(app: &mut SoundApp, job: Queued) {
     if placed && (in_part || !(app.imports.busy() || app.imports.more_dropped)) {
         app.ui.announce_status();
     }
+}
+
+/// Says what an import could not do, and keeps it for the rest of the queue ([`keep_warnings`]).
+fn say_problem(app: &mut SoundApp, problem: String) {
+    app.imports.warnings.push((app.engine.session_serial(), problem.clone()));
+    app.ui.say(problem);
 }
 
 /// The command refused what the worker made of a movie: its file changed since, or the path names another file now.
@@ -640,33 +687,53 @@ fn read_again(app: &mut SoundApp, mut job: Queued, name: &str) {
         app.ui.say(crate::localized_format!("{name}: the file changed while it was read. Reading it again.", name = name));
         app.imports.queue.push_front(job);
     } else {
-        app.ui.say(crate::localized_format!("{name}: the file kept changing while it was read. Import it again when it is complete.", name = name));
+        say_problem(
+            app,
+            crate::localized_format!("{name}: the file kept changing while it was read. Import it again when it is complete.", name = name),
+        );
     }
 }
 
-/// Shows what earlier files of the queue could not do again after the status line of the latest one,
-/// and forgets it with the last file, or with the session.
+/// Shows what earlier files of the batch could not do again after the status line of the latest one,
+/// and forgets it with the session. [`end_batch`] forgets it once the batch is over.
 fn keep_warnings(app: &mut SoundApp) {
     let session = app.engine.session_serial();
     app.imports.warnings.retain(|(s, _)| *s == session);
     // (compared whole: the name of one file can end like another's)
     let mut earlier: Vec<&str> = Vec::new();
     for (_, w) in &app.imports.warnings {
-        if *w != app.ui.status && !earlier.contains(&w.as_str()) {
+        if !says(&app.ui.status, w) && !earlier.contains(&w.as_str()) {
             earlier.push(w);
         }
     }
+    // A status line just announced is announced as it now reads: another text would silence it.
+    let announced = app.ui.announcement == app.ui.status;
     if !earlier.is_empty() {
-        // A status line just announced is announced as it now reads: another text would silence it.
-        let announced = app.ui.announcement == app.ui.status;
         app.ui.status = format!("{} · {}", app.ui.status, earlier.join(" · "));
         if announced {
             app.ui.announce_status();
         }
     }
-    if !app.imports.busy() {
-        app.imports.warnings.clear();
+    if announced && !app.imports.warnings.is_empty() {
+        keep_announcement(&mut app.ui);
     }
+}
+
+/// Whether the status line `line` says `part`, whole: alone, or among what is joined with " · " (the name of one file
+/// can end like another's).
+fn says(line: &str, part: &str) -> bool {
+    format!(" · {line} · ").contains(&format!(" · {part} · "))
+}
+
+/// Keeps the announcement just made until a UI pass has published it: another file placed in the same frame takes the
+/// status line before then. It takes the place of those not published yet that it says again.
+fn keep_announcement(ui: &mut crate::UiState) {
+    let (number, message) = (ui.announcements, ui.announcement.clone());
+    if ui.kept_announcements.iter().any(|kept| kept.number == number && kept.until.is_some()) {
+        return;
+    }
+    ui.kept_announcements.retain(|kept| kept.until.is_some() || !kept.message.split(" · ").all(|part| says(&message, part)));
+    ui.kept_announcements.push(crate::KeptAnnouncement { number, message, until: None });
 }
 
 fn file_name(path: &str) -> String {
@@ -689,19 +756,19 @@ fn run_now(app: &mut SoundApp, kind: Kind, params: Value) -> Option<Value> {
     }
 }
 
-/// The status line for a movie the command placed (`file.import_video`'s result): a movie that came in only in part
-/// says which part and why, instead of plainly "Imported". A movie that has no soundtrack to begin with is no problem.
-fn movie_status(name: &str, result: &Value) -> String {
-    if let Some(why) = result.get("video_error").and_then(Value::as_str) {
-        return only_sound_status(name, why);
-    }
+/// The status line for a movie the command placed (`file.import_video`'s result): a movie that came in only in part, or
+/// with a damaged soundtrack, has a problem that says which part and why, instead of plainly "Imported". A movie that
+/// has no soundtrack to begin with is no problem.
+fn movie_status(name: &str, result: &Value) -> Result<String, String> {
+    let mut problems = Vec::new();
     let has_audio = result.pointer("/video/info/has_audio").and_then(Value::as_bool) == Some(true);
-    match result.get("audio_error").and_then(Value::as_str) {
-        Some(why) if has_audio => {
-            crate::localized_format!("{name}: imported without its soundtrack, which could not be used: {why}", name = name, why = why)
-        }
-        _ => imported(name),
+    if let Some(why) = result.get("video_error").and_then(Value::as_str) {
+        problems.push(only_sound_status(name, why));
+    } else if let Some(why) = result.get("audio_error").and_then(Value::as_str).filter(|_| has_audio) {
+        problems.push(crate::localized_format!("{name}: imported without its soundtrack, which could not be used: {why}", name = name, why = why));
     }
+    problems.extend(result.pointer("/audio/warning").and_then(Value::as_str).map(crate::localization::error_text));
+    if problems.is_empty() { Ok(imported(name)) } else { Err(problems.join("; ")) }
 }
 
 fn imported(name: &str) -> String {
@@ -738,6 +805,8 @@ pub fn cancel_imports(app: &mut SoundApp) {
         app.imports.cancel();
         app.ui.say(crate::localization::text("Import cancelled").into());
         keep_warnings(app);
+        // The queue ends here, also when another file is queued before the next step.
+        app.imports.warnings.clear();
     }
 }
 
@@ -794,7 +863,9 @@ mod tests {
         start_video(&mut app, json!({"path": mkv}));
         start(&mut app, json!({"path": tone_wav("last.wav")}));
         settle(&mut app, &ctx);
-        assert_eq!((app.ui.announcement.as_str(), app.ui.announcements), ("Imported last.wav", 2));
+        // What the movie could not do stays on the status line until the batch is over.
+        assert!(app.ui.announcement.starts_with("Imported last.wav") && app.ui.announcement.contains("only the sound was imported"));
+        assert_eq!(app.ui.announcements, 2);
     }
 
     #[cfg(any(unix, windows))]
@@ -1050,6 +1121,164 @@ mod tests {
         assert!(app.ui.status.starts_with("Imported bg.wav"), "{}", app.ui.status);
         app.run("edit.undo", json!({})).unwrap();
         assert!(app.engine.session().tracks.is_empty());
+    }
+
+    /// Issue #550: the status line keeps the warning that a file is damaged instead of reporting a
+    /// plain import, and an intact file gets no warning.
+    #[test]
+    fn a_damaged_file_warns_on_the_status_line_and_an_intact_one_does_not() {
+        let ctx = egui::Context::default();
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+        let path = tone_wav("take.flac");
+        let buf = craft_audio::decode(&std::fs::read(&path).unwrap(), None).unwrap().1;
+        let mut bytes = craft_audio::encode(&buf, &craft_audio::EncodeOptions::new(craft_audio::EncodeFormat::Flac)).unwrap();
+        std::fs::write(&path, &bytes).unwrap();
+        start(&mut app, json!({"path": path}));
+        settle(&mut app, &ctx);
+        assert_eq!(app.ui.status, "Imported take.flac");
+        let mid = bytes.len() / 2;
+        bytes[mid] ^= 0xFF;
+        std::fs::write(&path, &bytes).unwrap();
+        start(&mut app, json!({"path": path}));
+        settle(&mut app, &ctx);
+        assert_eq!(app.engine.session().tracks.len(), 2, "what can be read is still imported");
+        assert!(app.ui.status.contains("take.flac") && app.ui.status.contains("damaged"), "{}", app.ui.status);
+        assert_eq!(app.ui.announcement, app.ui.status, "screen readers hear the warning");
+    }
+
+    /// `tone_wav` as FLAC with a byte in the middle of its audio flipped.
+    fn damaged_flac(name: &str) -> String {
+        let path = tone_wav(name);
+        let buf = craft_audio::decode(&std::fs::read(&path).unwrap(), None).unwrap().1;
+        let mut bytes = craft_audio::encode(&buf, &craft_audio::EncodeOptions::new(craft_audio::EncodeFormat::Flac)).unwrap();
+        let mid = bytes.len() / 2;
+        bytes[mid] ^= 0xFF;
+        std::fs::write(&path, &bytes).unwrap();
+        path
+    }
+
+    /// Issue #550: in a batch of several files, an intact file after a damaged one does not
+    /// replace the warning on the status line; the next batch starts clean.
+    #[test]
+    fn a_damaged_files_warning_stays_on_the_status_line_until_its_batch_is_done() {
+        let ctx = egui::Context::default();
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+        let (damaged, intact) = (damaged_flac("batch-damaged.flac"), tone_wav("batch-intact.wav"));
+        start(&mut app, json!({"paths": [damaged, intact]}));
+        settle(&mut app, &ctx);
+        assert_eq!(app.engine.session().tracks.len(), 2, "both files are imported");
+        assert!(app.ui.status.contains("batch-damaged.flac") && app.ui.status.contains("damaged"), "{}", app.ui.status);
+        start(&mut app, json!({"paths": [tone_wav("batch-next.wav")]}));
+        settle(&mut app, &ctx);
+        assert_eq!(app.ui.status, "Imported batch-next.wav");
+    }
+
+    /// Issue #550: cancelling a batch drops its warnings with it, also when the next batch is
+    /// queued before the app's next frame.
+    #[test]
+    fn a_cancelled_batch_leaves_no_warning_for_the_next_one() {
+        let ctx = egui::Context::default();
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+        start(&mut app, json!({"paths": [damaged_flac("cancelled-damaged.flac"), tone_wav("cancelled-intact.wav")]}));
+        for _ in 0..400 {
+            if !app.imports.warnings.is_empty() {
+                break;
+            }
+            step(&mut app, &ctx);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(app.ui.status.contains("cancelled-damaged.flac"), "{}", app.ui.status);
+        cancel_imports(&mut app);
+        start(&mut app, json!({"paths": [tone_wav("after-cancel.wav")]}));
+        settle(&mut app, &ctx);
+        assert_eq!(app.ui.status, "Imported after-cancel.wav");
+    }
+
+    /// Issue #550: a file imported on the app's own thread, as when no worker thread can start,
+    /// keeps its warning on the status line until the batch is done, as one a worker decoded does.
+    #[test]
+    fn a_warning_from_an_import_without_a_worker_stays_until_its_batch_is_done() {
+        let ctx = egui::Context::default();
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+        start(&mut app, json!({"paths": [damaged_flac("threadless-damaged.flac"), tone_wav("threadless-intact.wav")]}));
+        NO_WORKER.set(true);
+        step(&mut app, &ctx);
+        NO_WORKER.set(false);
+        assert_eq!(app.engine.session().tracks.len(), 1, "the damaged file is imported at once");
+        settle(&mut app, &ctx);
+        assert_eq!(app.engine.session().tracks.len(), 2);
+        assert!(app.ui.status.contains("threadless-damaged.flac") && app.ui.status.contains("damaged"), "{}", app.ui.status);
+        // The queue can end in such a file: a batch asked for before the next step starts clean.
+        start(&mut app, json!({"path": damaged_flac("threadless-last.flac")}));
+        NO_WORKER.set(true);
+        step(&mut app, &ctx);
+        NO_WORKER.set(false);
+        assert!(!app.imports.busy() && app.ui.status.contains("threadless-last.flac"), "{}", app.ui.status);
+        start(&mut app, json!({"path": tone_wav("threadless-next.wav")}));
+        settle(&mut app, &ctx);
+        assert_eq!(app.ui.status, "Imported threadless-next.wav");
+    }
+
+    /// What screen readers find in the status line's live region in the next frame.
+    fn heard(app: &mut SoundApp) -> Vec<String> {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let mut out = ctx.run_ui(Default::default(), |ui| crate::app::status_live_region(ui, &mut app.ui, false));
+        out.textures_delta.clear();
+        let nodes = out.platform_output.accesskit_update.into_iter().flat_map(|update| update.nodes);
+        nodes.filter_map(|(_, node)| node.label().map(str::to_owned)).collect()
+    }
+
+    /// Issue #550: a damaged file a worker finished and a clean one whose audio waited behind it are placed in
+    /// successive steps. Screen readers hear the warning, and a batch asked for before the next step starts clean.
+    #[test]
+    fn a_ready_file_placed_in_the_same_step_does_not_silence_a_warning() {
+        let ctx = egui::Context::default();
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+        let rate = app.engine.session().sample_rate.hz();
+        let decode = |path: &str| soundcraft_engine::io::decode_import(path, rate, soundcraft_engine::SrcQuality::Better).unwrap();
+        let (damaged, intact) = (damaged_flac("same-step-damaged.flac"), tone_wav("same-step-intact.wav"));
+        let (tx, rx) = std::sync::mpsc::channel();
+        place(&mut app, json!({"path": damaged}), Prepared::Decoding { rate, rx });
+        place(&mut app, json!({"path": intact}), Prepared::Ready(Box::new(decode(&intact))));
+        tx.send(Ok(decode(&damaged))).unwrap();
+        step(&mut app, &ctx);
+        // After a message the next file waits a frame, so the clean one is placed in the next step.
+        assert!(app.imports.busy(), "the clean file waits a frame");
+        assert!(app.ui.status.contains("same-step-damaged.flac: damaged"), "{}", app.ui.status);
+        let first = heard(&mut app);
+        assert_eq!(first.iter().filter(|line| line.contains("same-step-damaged.flac: damaged")).count(), 1, "{first:?}");
+        step(&mut app, &ctx);
+        assert!(!app.imports.busy(), "both were placed");
+        assert!(app.ui.status.contains("same-step-damaged.flac: damaged"), "{}", app.ui.status);
+        let said = heard(&mut app);
+        assert!(
+            said.iter().any(|line| line.contains("same-step-intact.wav") && line.contains("same-step-damaged.flac: damaged")),
+            "the warning is heard again with the last file: {said:?}"
+        );
+        start(&mut app, json!({"path": tone_wav("same-step-next.wav")}));
+        settle(&mut app, &ctx);
+        assert_eq!(app.ui.status, "Imported same-step-next.wav");
+    }
+
+    /// Issue #550: a damaged file whose audio was ready when it was dropped warns too, and an intact one
+    /// placed after it in the same batch does not hide that.
+    #[test]
+    fn a_damaged_file_dropped_with_ready_audio_warns() {
+        let ctx = egui::Context::default();
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+        let rate = app.engine.session().sample_rate.hz();
+        let ready =
+            |path: &str| Prepared::Ready(Box::new(soundcraft_engine::io::decode_import(path, rate, soundcraft_engine::SrcQuality::Better).unwrap()));
+        let (damaged, intact) = (damaged_flac("ready-damaged.flac"), tone_wav("ready-intact.wav"));
+        place(&mut app, json!({"path": damaged}), ready(&damaged));
+        assert!(app.ui.status.contains("ready-damaged.flac") && app.ui.status.contains("damaged"), "{}", app.ui.status);
+        place(&mut app, json!({"path": intact}), ready(&intact));
+        assert!(app.ui.status.contains("ready-damaged.flac"), "{}", app.ui.status);
+        settle(&mut app, &ctx);
+        step(&mut app, &ctx);
+        place(&mut app, json!({"path": intact}), ready(&intact));
+        assert_eq!(app.ui.status, "Imported ready-intact.wav");
     }
 
     #[test]
@@ -1372,17 +1601,35 @@ mod tests {
         assert!(status.contains("start together"), "the reason is shown: {status}");
     }
 
+    /// Issue #550: Import Video says that a soundtrack is damaged, as Import Audio does, and the file after it in the
+    /// queue does not hide that.
+    #[test]
+    fn a_movie_with_a_damaged_soundtrack_warns_on_the_status_line() {
+        let ctx = egui::Context::default();
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+        start_video(&mut app, json!({"path": damaged_flac("hurt-movie.flac")}));
+        start(&mut app, json!({"path": tone_wav("after-hurt-movie.wav")}));
+        settle(&mut app, &ctx);
+        assert_eq!(app.engine.session().tracks.len(), 2);
+        let status = &app.ui.status;
+        assert!(status.contains("hurt-movie audio.flac: damaged"), "{status}");
+        assert!(app.ui.announcement.contains("hurt-movie audio.flac: damaged"), "screen readers hear the warning");
+    }
+
     /// What the status line says of the result `file.import_video` gives: a soundtrack that could not be used is a
     /// problem only when the movie has one; a movie without sound is imported plainly.
     #[test]
     fn the_status_of_a_movie_names_what_could_not_be_imported() {
         let lost = json!({"video": {"info": {"has_audio": true}}, "audio": null, "audio_error": "too long to hold in memory"});
-        let status = movie_status("long.mp4", &lost);
+        let status = movie_status("long.mp4", &lost).unwrap_err();
         assert_eq!(status, "long.mp4: imported without its soundtrack, which could not be used: too long to hold in memory");
         let silent = json!({"video": {"info": {"has_audio": false}}, "audio": null, "audio_error": "no audio"});
-        assert_eq!(movie_status("silent.mp4", &silent), "Imported silent.mp4");
+        assert_eq!(movie_status("silent.mp4", &silent).unwrap(), "Imported silent.mp4");
         let whole = json!({"video": {"info": {"has_audio": true}}, "audio": {}, "audio_error": null});
-        assert_eq!(movie_status("whole.mp4", &whole), "Imported whole.mp4");
+        assert_eq!(movie_status("whole.mp4", &whole).unwrap(), "Imported whole.mp4");
+        let damaged =
+            json!({"video": {"info": {"has_audio": true}}, "audio": {"warning": "hurt audio.mp4: damaged in 2 place(s)"}, "audio_error": null});
+        assert_eq!(movie_status("hurt.mp4", &damaged).unwrap_err(), "hurt audio.mp4: damaged in 2 place(s)");
     }
 
     /// A movie written again while the worker read it: what the worker hands over is of a file that is gone.
