@@ -43,7 +43,7 @@ impl Window {
             Self::Dynamics => &[(14.0, false), (20.0, false), (25.0, false), (25.0, true)],
             Self::Equalizer => &[(18.0, false), (20.0, false), (22.0, true), (12.0, true), (22.0, false), (12.0, false)],
             Self::SingleBand => &[(25.0, true), (25.0, false), (13.0, true), (15.0, false)],
-            Self::Reverb => &[(21.0, false), (42.0, true)],
+            Self::Reverb => &[(15.0, false), (29.0, true)],
         }
     }
 }
@@ -399,7 +399,7 @@ impl Skin {
     }
 
     /// The light on a painted key or bar: brighter at the top.
-    pub fn sheen(&self, p: &Painter, rect: Rect, radius: f32) {
+    pub fn sheen(&self, p: &Painter, rect: Rect, radius: impl Into<CornerRadius>) {
         if !self.hardware && !self.flat {
             rounded_vgradient(p, rect, radius, Color32::from_white_alpha(44), Color32::from_black_alpha(34));
         }
@@ -589,18 +589,19 @@ impl Skin {
         p.rect_filled(rect, 4.0, hex(0x07090aff));
     }
 
-    /// A key of a row of choices, and the ink on it. One that is `on` is grey while what it belongs to isn't `lit`.
-    pub fn key(&self, p: &Painter, rect: Rect, [on, lit]: [bool; 2], text: Color32) -> Color32 {
+    /// A key of a row of choices with `corners`, and the ink on it. One that is `on` is grey while what it belongs to isn't
+    /// `lit`.
+    pub fn key(&self, p: &Painter, (rect, corners): (Rect, CornerRadius), [on, lit]: [bool; 2], text: Color32) -> Color32 {
         if on && !lit {
             let fill = Tokens::current().text_dim;
-            p.rect_filled(rect, 2.0, fill);
+            p.rect_filled(rect, corners, fill);
             return Tokens::current().text_on(fill);
         }
         if on {
-            rounded_vgradient(p, rect, 2.0, hex(0xffd79aff), hex(0xff9d3cff));
+            rounded_vgradient(p, rect, corners, hex(0xffd79aff), hex(0xff9d3cff));
             return hex(0x1a0d00ff);
         }
-        rounded_vgradient(p, rect, 2.0, self.pick(0x4a4c50ff, 0xf5f6f7ff), self.pick(0x2b2c2fff, 0xbfc1c6ff));
+        rounded_vgradient(p, rect, corners, self.pick(0x4a4c50ff, 0xf5f6f7ff), self.pick(0x2b2c2fff, 0xbfc1c6ff));
         text
     }
 
