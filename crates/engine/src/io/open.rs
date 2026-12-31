@@ -93,6 +93,8 @@ pub struct LoadedSession {
     /// It is a backup: once open, Save asks where to put it.
     pub(super) backup: bool,
     pub(super) missing: Vec<String>,
+    /// The fingerprint of the file as it was read ([`super::changed_on_disk`]).
+    pub(super) seen: blake3::Hash,
 }
 
 impl Engine {

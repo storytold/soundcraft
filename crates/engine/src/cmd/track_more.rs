@@ -274,6 +274,8 @@ fn extract_midi(e: &mut Engine, p: &Value) -> Result<Value> {
         }
         let midi: Vec<Clip> = src.clips().iter().filter(|c| matches!(c.content, ClipContent::Midi { .. })).cloned().collect();
         let nt = s.add_track(TrackKind::Midi, ChannelFormat::Mono, Some(&format!("{} MIDI", src.name)));
+        let key_names = super::key_names::key_names_of_copy(&s.edit, *t, nt);
+        s.edit.flags.extend(key_names);
         if let (Some(i), Some(ni)) = (s.track_index(*t), s.track_index(nt)) {
             let tr = s.tracks.remove(ni);
             s.tracks.insert((i + 1).min(s.tracks.len()), tr);
@@ -1285,6 +1287,52 @@ mod tests {
         let folder = e.session().track(TrackId(aux)).unwrap();
         assert_eq!(folder.kind, TrackKind::Folder);
         assert!(!folder.mixer.solo_safe);
+    }
+
+    /// A preset gives another track the same plugins with their settings, the same sends and the same mixer
+    /// settings, in one undo step. A track that plays no notes gets the mix without the instrument.
+    #[test]
+    fn a_preset_gives_another_track_its_plugin_settings_and_sends() {
+        let dir = std::env::temp_dir().join(format!("sc-preset-settings-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("keys.json").to_string_lossy().into_owned();
+        let mut e = crate::demo::demo_engine();
+        e.execute("edit.select", &json!({"tracks": ["Keys"]})).unwrap();
+        e.execute("mix.insert", &json!({"slot": 2, "plugin": "eq_7band"})).unwrap();
+        {
+            let keys = e.session().track_by_name("Keys").unwrap().id;
+            let bus = e.session_mut().add_bus("Keys", ChannelFormat::Stereo);
+            let mixer = &mut e.session_mut().track_mut(keys).unwrap().mixer;
+            mixer.output = Route::Bus(bus);
+            let eq = mixer.inserts.iter_mut().flatten().find(|i| i.plugin == "eq_7band").unwrap();
+            for value in eq.params.values_mut() {
+                *value += 1.0;
+            }
+            mixer.sends[0].as_mut().unwrap().pre_fader = true;
+            for value in e.session_mut().track_mut(keys).unwrap().instrument.as_mut().unwrap().params.values_mut() {
+                *value += 1.0;
+            }
+        }
+        e.execute("track.save_preset", &json!({"path": path})).unwrap();
+        e.execute("edit.select", &json!({"tracks": ["Lead", "Pad"]})).unwrap();
+        let before = e.session().clone();
+        e.execute("track.load_preset", &json!({"path": path})).unwrap();
+        let s = e.session();
+        let keys = s.track_by_name("Keys").unwrap();
+        for name in ["Lead", "Pad"] {
+            let (to, was) = (s.track_by_name(name).unwrap(), before.track_by_name(name).unwrap());
+            assert_eq!(to.mixer.inserts, keys.mixer.inserts, "{name}: plugins and their settings");
+            assert_eq!(to.mixer.sends, keys.mixer.sends, "{name}: sends");
+            assert_eq!(to.mixer.volume_db, keys.mixer.volume_db, "{name}: level");
+            assert_eq!(to.mixer.output, was.mixer.output, "{name}: keeps its own output");
+        }
+        assert!(before.track_by_name("Lead").unwrap().mixer.inserts != keys.mixer.inserts, "the preset had something to change");
+        assert_ne!(before.track_by_name("Lead").unwrap().instrument, keys.instrument, "the preset had an instrument to change");
+        assert_eq!(s.track_by_name("Lead").unwrap().instrument, keys.instrument);
+        assert_eq!(s.track_by_name("Pad").unwrap().instrument, None, "an audio track takes the mix, not the instrument");
+        e.execute("edit.undo", &json!({})).unwrap();
+        assert!(e.session().tracks == before.tracks, "one Undo takes the preset back from both tracks");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A preset transfers persistent mix settings without replacing live destination states.

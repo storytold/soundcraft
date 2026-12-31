@@ -70,7 +70,7 @@ struct Hover {
     /// The file's size and modification time when the decode started. A drop reuses the decode only if the file
     /// still has them: one written to meanwhile is read again. `None` when they could not be read.
     stamp: Option<Stamp>,
-    /// The worker's answer to come; `None` once it came (or the worker is gone).
+    /// The worker's answer to come; `None` once it came (or the worker is gone), and for a file kept online.
     rx: Option<Receiver<Result<DecodedImport, String>>>,
     decoded: Option<DecodedImport>,
     /// The length of a file that is not decoded before it is dropped, once it is known (0 until then).
@@ -212,7 +212,7 @@ pub(crate) fn is_movie(path: &Path) -> bool {
 }
 
 /// A file this app can place from its path: audio by its name, named in full. Movies are left to the shell.
-fn placeable(path: &Path) -> bool {
+pub(crate) fn placeable(path: &Path) -> bool {
     path.is_absolute() && !is_movie(path) && crate::sampler_window::is_audio_name(path)
 }
 
@@ -257,7 +257,8 @@ impl Hover {
     #[cfg(not(target_arch = "wasm32"))]
     /// Starts decoding `path` on a worker that holds `running` until it is done (converting at `quality`).
     /// A `saved` session gets its own copy of a file long enough to play from disk, made when it is dropped:
-    /// until then only its header is read.
+    /// until then only its header is read. A file kept online is left alone: reading it would download it,
+    /// and it may never be released here.
     fn start(
         path: &Path,
         rate: u32,
@@ -269,6 +270,9 @@ impl Hover {
         let text = crate::dialogs::unicode(path).ok()?.to_string();
         // Taken before the file is read, so a write during the decode shows.
         let stamp = stamp(path);
+        if std::fs::metadata(path).is_ok_and(|m| soundcraft_engine::io::kept_online(&m)) {
+            return Some(Hover { path: path.to_path_buf(), rate, quality, stamp, rx: None, decoded: None, length: Arc::default() });
+        }
         let (tx, rx) = std::sync::mpsc::channel();
         let ctx = ctx.clone();
         let length = Arc::new(AtomicUsize::new(0));
@@ -353,7 +357,7 @@ pub(crate) fn show(app: &mut SoundApp, ctx: &egui::Context) {
     if land.is_some() && app.file_drops.hover.is_none() && std::sync::Arc::strong_count(&app.file_drops.decoding) == 1 {
         app.file_drops.hover = Hover::start(&path, rate, app.engine.src_quality(), app.engine.path.is_some(), ctx, app.file_drops.decoding.clone());
         #[cfg(test)]
-        if app.file_drops.hover.is_some() {
+        if app.file_drops.hover.as_ref().is_some_and(|h| h.rx.is_some()) {
             app.file_drops.hover_starts += 1;
         }
     }

@@ -26,17 +26,7 @@ pub fn specs() -> Vec<CommandSpec> {
         cmd!("mix.pan", "Set Pan", [], None, "{tracks?, pan: -1..1, index?: 0|1 (stereo: required, 0 = left, 1 = right)}", has_selection, pan),
         cmd!("mix.mute", "Mute", [], Some("Shift+M"), "{tracks?, value?: bool}", has_selection, mute),
         cmd!("mix.solo", "Solo", [], Some("Shift+S"), "{tracks?, value?: bool, exclusive?: bool}", has_selection, solo),
-        cmd!("mix.solo_safe", "Solo Safe", [], None, "{tracks?, value?: bool}", has_selection, |e, p| toggle(
-            e,
-            p,
-            "mix.solo_safe",
-            |s, t, v| {
-                if let Some(tr) = s.track_mut(t) {
-                    tr.mixer.solo_safe = v
-                }
-            },
-            |tr| tr.mixer.solo_safe
-        )),
+        cmd!("mix.solo_safe", "Solo Safe", [], None, "{tracks?, value?: bool} — refused for a track soloed in AFL or PFL", has_selection, solo_safe),
         cmd!("mix.clear_solos", "Clear All Solos", [], None, "{}", always, |e, _| {
             // With nothing soloed there's nothing to undo: leave the document, and so Redo, alone.
             if !e.session().tracks.iter().any(|t| t.mixer.solo) {
@@ -58,7 +48,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Record Enable",
             [],
             Some("Shift+R"),
-            "{tracks?, value?: bool, follow_groups?: true} — follow_groups: false changes only the listed tracks. Tracks in Record Safe are left out and listed as `record_safe`; when all of `tracks` that can record are, the call is refused, unless `value` is false",
+            "{tracks?, value?: bool, follow_groups?: true} — follow_groups: false changes only the listed tracks. Tracks in Record Safe are left out and listed as `record_safe`; when all of `tracks` that can record are, the call is refused, unless `value` is false. While recording, an audio track keeps its record enable and is listed as `unchanged`; a call that would change only audio tracks is refused",
             has_selection,
             record_arm
         ),
@@ -553,10 +543,20 @@ pub(super) fn with_refused_takes(e: &Engine, mut reply: Value) -> Value {
     reply
 }
 
-/// Record-enable tracks and their group siblings, except those in Record Safe.
+/// Record-enable tracks and their group siblings, except those in Record Safe. During a record
+/// pass an audio track keeps its record enable: its take was settled when the pass started. A MIDI
+/// or instrument track follows the change, and so does its take: put in record, it records from
+/// that moment; taken out, its take ends there. A call that would change only audio tracks during
+/// a pass is refused; one that also names MIDI tracks changes those and lists the audio tracks it
+/// left (`unchanged`, each once), and is not refused when the MIDI tracks it names already are as
+/// asked. Without a `value`, such a call toggles by the tracks it can change: the MIDI tracks it
+/// names, or else those their record groups reach; the audio tracks it leaves do not count, and
+/// every audio track it names is listed as left.
 fn record_arm(e: &mut Engine, p: &Value) -> Result<Value> {
     const CMD: &str = "mix.record_arm";
-    let mut tracks = audible_tracks(e, CMD, p)?;
+    let recording = e.transport.recording;
+    let named = audible_tracks(e, CMD, p)?;
+    let mut tracks = named.clone();
     // `"false"` read as the default would change tracks the caller meant to leave out.
     let follow_groups = p.get("follow_groups").is_none() || super::flag_param(p, CMD, "follow_groups")?;
     let s = e.session();
@@ -568,8 +568,23 @@ fn record_arm(e: &mut Engine, p: &Value) -> Result<Value> {
     if value != Some(false) && !recordable.is_empty() && recordable.iter().all(|tr| safe::is_on(s, tr.id)) {
         return Err(EngineError::Disabled(CMD.into(), safe::REFUSAL.into()));
     }
+    let midi = |t: &TrackId| s.track(*t).is_some_and(|tr| tr.kind.is_midi());
+    let names_midi = named.iter().any(midi);
+    // The tracks that decide which way a toggle goes: during a pass those that can change.
+    let mut deciding: Vec<TrackId> = recordable.iter().map(|tr| tr.id).collect();
+    if recording {
+        let mut changeable: Vec<TrackId> = named.iter().copied().filter(midi).collect();
+        if changeable.is_empty() && follow_groups {
+            changeable = named.iter().flat_map(|t| grouped_ids(s, *t, "record")).filter(midi).collect();
+        }
+        if !changeable.is_empty() {
+            deciding = changeable;
+        }
+    }
     // A track that can't be armed (a safe one, a bus) has no say in which way the others switch.
-    let v = value.unwrap_or_else(|| recordable.is_empty() || recordable.iter().any(|tr| !tr.mixer.record_arm && !safe::is_on(s, tr.id)));
+    let v = value.unwrap_or_else(|| {
+        deciding.is_empty() || deciding.iter().filter_map(|t| s.track(*t)).any(|tr| !tr.mixer.record_arm && !safe::is_on(s, tr.id))
+    });
     if follow_groups {
         for t in tracks.clone() {
             // A safe track that is not armed doesn't arm its group either.
@@ -582,12 +597,28 @@ fn record_arm(e: &mut Engine, p: &Value) -> Result<Value> {
     tracks.retain(|t| seen.insert(*t) && s.track(*t).is_some_and(|tr| tr.kind.has_playlist()));
     let (kept_out, change): (Vec<_>, Vec<_>) = tracks.into_iter().partition(|t| v && safe::is_on(s, *t));
     let s = e.runtime_session_mut();
+    let mut unchanged = Vec::new();
+    let mut changed = false;
     for t in change {
-        if let Some(tr) = s.track_mut(t) {
+        let Some(tr) = s.track_mut(t) else { continue };
+        if recording && !tr.kind.is_midi() {
+            // Left as it is: worth telling when it is not as asked, or when it was named to be
+            // toggled (the value then comes from the MIDI tracks, not from this one).
+            if tr.mixer.record_arm != v || (value.is_none() && named.contains(&t)) {
+                unchanged.push(t.0);
+            }
+        } else if tr.mixer.record_arm != v {
             tr.mixer.record_arm = v;
+            changed = true;
         }
     }
-    let reply = json!({"value": v, "record_safe": kept_out});
+    let mut reply = json!({"value": v, "record_safe": kept_out});
+    if !unchanged.is_empty() {
+        if !changed && !names_midi {
+            return Err(EngineError::audio_record_arm_locked());
+        }
+        reply["unchanged"] = json!(unchanged);
+    }
     Ok(if v { with_refused_takes(e, reply) } else { reply })
 }
 
@@ -816,6 +847,32 @@ fn pan(e: &mut Engine, p: &Value) -> Result<Value> {
     Ok(json!({"pan": v, "pans": pans}))
 }
 
+/// Solo Safe keeps a track from the mute of other tracks' solos. A track listened in AFL or PFL
+/// can't be made Solo Safe; any other track can, for when the mode is SIP again.
+fn solo_safe(e: &mut Engine, p: &Value) -> Result<Value> {
+    let s = e.session();
+    // The tracks it acts on: a basic folder has no audio path, so neither a solo nor Solo Safe.
+    let tracks = audible_tracks(e, "mix.solo_safe", p)?;
+    let safe = |t: &TrackId| s.track(*t).is_some_and(|t| t.mixer.solo_safe);
+    let on = p.get("value").and_then(Value::as_bool).unwrap_or_else(|| !tracks.iter().all(safe));
+    let soloed = |t: &TrackId| s.track(*t).is_some_and(|t| t.mixer.solo);
+    // Taking Solo Safe off stays allowed.
+    if on && soundcraft_mix::listen_mode(s).is_some() && tracks.iter().any(soloed) {
+        return Err(bad("mix.solo_safe", "a track soloed in AFL or PFL can't be Solo Safe"));
+    }
+    toggle(
+        e,
+        p,
+        "mix.solo_safe",
+        |s, t, v| {
+            if let Some(tr) = s.track_mut(t) {
+                tr.mixer.solo_safe = v
+            }
+        },
+        |tr| tr.mixer.solo_safe,
+    )
+}
+
 fn solo(e: &mut Engine, p: &Value) -> Result<Value> {
     let tracks = audible_tracks(e, "mix.solo", p)?;
     let exclusive = bool_or(p, "exclusive", e.session().edit.solo_mode.contains("xor"));
@@ -915,7 +972,7 @@ pub(super) fn plugin_ref<'a>(s: &'a Session, t: TrackId, slot: PluginSlot, cmd: 
 
 /// An optional `slot`: absent (or null) means "first free"; a present but invalid value is
 /// an error, never silently treated as absent.
-fn optional_slot(p: &Value, cmd: &str, max: usize) -> Result<Option<usize>> {
+pub(super) fn optional_slot(p: &Value, cmd: &str, max: usize) -> Result<Option<usize>> {
     match p.get("slot") {
         None | Some(Value::Null) => Ok(None),
         Some(_) => slot_of(p, "slot", max).map(Some).ok_or_else(|| slot_error(cmd, max)),
@@ -1578,12 +1635,12 @@ fn new_insert(e: &mut Engine, p: &Value, info: &soundcraft_dsp::PluginInfo, rate
         if at.is_none() {
             sources.live = None;
         }
-        // `ins` takes each value as it resolves, so the resolver keeps its own copy of the defaults.
         let mut resolver = ParameterValueResolver::new("mix.insert", ins.clone(), rate, t, slot, sources);
+        let mut set = Vec::with_capacity(bound.len());
         for (pi, v) in bound {
-            let val = resolver.resolve(pi, v)?;
-            ins.params.insert(pi.id.to_string(), val);
+            set.push((pi.id.to_string(), resolver.resolve(pi, v)?));
         }
+        ins.params.extend(with_linked_sides(&ins, set));
     }
     Ok(ins)
 }
@@ -1908,12 +1965,13 @@ fn insert_param(e: &mut Engine, p: &Value) -> Result<Value> {
         resolver.resolve(pi, value)?
     };
     let ins = plugin_mut(e.session_mut(), t, slot, "mix.insert_param")?;
-    let changed = ins.params.insert(pi.id.to_string(), v) != Some(v);
+    let given = vec![(pi.id.to_string(), v)];
+    let mut edits = Vec::new();
+    store_params(ins, t, &given, &mut edits);
     let plugin = ins.plugin.clone();
     // Linked controls belong to an insert slot; an instrument has none.
     let (linked, skipped) = match slot {
         PluginSlot::Insert(i) => {
-            let mut edits = if changed { vec![(t, pi.id.to_string(), v)] } else { Vec::new() };
             let (mut linked, skipped) = linked_plugin_tracks(e.session(), t, i, &plugin);
             if e.keeps_freeze_of(t, i) {
                 // The plugin reported the value by itself. It must not reach a track a freeze holds
@@ -1921,7 +1979,7 @@ fn insert_param(e: &mut Engine, p: &Value) -> Result<Value> {
                 let held = crate::freeze::held(e.session(), |t| t.frozen);
                 linked.retain(|t| !held.contains(t));
             }
-            link_plugin_controls(e.session_mut(), &linked, i, &[(pi.id.to_string(), v)], None, &mut edits);
+            link_plugin_controls(e.session_mut(), &linked, i, &given, None, &mut edits);
             for (id, k, v) in edits {
                 e.stage_insert_edit(id, i, k, v);
             }
@@ -1930,6 +1988,22 @@ fn insert_param(e: &mut Engine, p: &Value) -> Result<Value> {
         PluginSlot::Instrument => (Vec::new(), 0),
     };
     Ok(json!({"value": v, "param": pi.id, "id": pi.id, "name": pi.name, "linked": linked, "skipped": skipped}))
+}
+
+/// `set`, and after it the settings of `ins` that move along with those (Mod Delay's linked sides).
+fn with_linked_sides(ins: &Insert, mut set: Vec<(String, f32)>) -> Vec<(String, f32)> {
+    let also = soundcraft_dsp::linked_sides(&ins.plugin, &set, |id| ins.params.get(id).copied());
+    set.extend(also);
+    set
+}
+
+/// Stores `values` in `ins` on track `t`, with what moves along there. Each value that changes goes to `edits`.
+fn store_params(ins: &mut Insert, t: TrackId, values: &[(String, f32)], edits: &mut Vec<(TrackId, String, f32)>) {
+    for (k, v) in with_linked_sides(ins, values.to_vec()) {
+        if ins.params.insert(k.clone(), v) != Some(v) {
+            edits.push((t, k, v));
+        }
+    }
 }
 
 /// Linked plugin controls: the siblings in `linked` ([`linked_plugin_tracks`]) take the same values,
@@ -1946,11 +2020,7 @@ fn link_plugin_controls(
 ) {
     for &id in linked {
         if let Some(i) = s.track_mut(id).and_then(|tr| tr.mixer.inserts.get_mut(slot)).and_then(Option::as_mut) {
-            for (k, v) in values {
-                if i.params.insert(k.clone(), *v) != Some(*v) {
-                    edits.push((id, k.clone(), *v));
-                }
-            }
+            store_params(i, id, values, edits);
             if let Some(p) = preset {
                 name_settings(i, p);
             }
@@ -1996,14 +2066,10 @@ fn insert_params(e: &mut Engine, p: &Value) -> Result<Value> {
             values.push((pi.id.to_string(), resolver.resolve(pi, value)?));
         }
     }
-    let set: Vec<(String, f32)> = values;
+    let set = values;
     let ins = plugin_mut(e.session_mut(), t, slot, "mix.insert_params")?;
     let mut edits = Vec::new();
-    for (k, value) in &set {
-        if ins.params.insert(k.clone(), *value) != Some(*value) {
-            edits.push((t, k.clone(), *value));
-        }
-    }
+    store_params(ins, t, &set, &mut edits);
     if let Some(name) = &preset {
         name_settings(ins, name);
     }
@@ -2308,7 +2374,7 @@ const NO_SENDS: &str = "no sends on this kind of track";
 
 /// Assign a send to a bus (`bus`) or to an output path (`output`: the main
 /// path or a path in I/O Setup, see [`output_path_route`]). Giving both is refused.
-fn send(e: &mut Engine, p: &Value) -> Result<Value> {
+pub(super) fn send(e: &mut Engine, p: &Value) -> Result<Value> {
     let bus = str_param(p, "bus").map(str::to_string);
     let output = str_param(p, "output").map(str::to_string);
     let (t, explicit) = send_slot_target(e, p)?;

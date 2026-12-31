@@ -45,8 +45,10 @@ fn key_steps(ui: &Ui, id: egui::Id) -> Option<i64> {
 
 pub(super) fn show(app: &mut SoundApp, ui: &mut Ui, g: &Roll<'_>, cid: ClipId) {
     let color = crate::theme::Tokens::current().text;
-    let ends =
-        [(true, g.x_of(0), 1.0, crate::localization::text("Clip Start")), (false, g.x_of(g.len_ticks), -1.0, crate::localization::text("Clip End"))];
+    let ends = [
+        (true, g.x_of(0), 1.0, crate::localization::text("Clip Start")),
+        (false, g.x_at_tick(g.span_ticks), -1.0, crate::localization::text("Clip End")),
+    ];
     for (start, end_x, inward, name) in ends {
         // Rounding can leave an end that is in view a hair outside.
         let x = end_x.clamp(g.roll.min.x, g.roll.max.x);
