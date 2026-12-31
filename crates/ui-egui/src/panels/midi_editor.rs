@@ -2,6 +2,7 @@
 //! Its piano keys, frets and notes sound on the track's instrument ([`audition`]).
 
 mod audition;
+mod follow;
 mod fretboard;
 pub(crate) mod patterns;
 mod roll_focus;
@@ -63,6 +64,8 @@ pub struct MidiEditorState {
     pub drag: Option<NoteDrag>,
     /// What the piano roll shows: zoom and scroll on both axes.
     pub view: MidiView,
+    /// Playback follow state belongs to this editor and is reset on clip changes.
+    follow: follow::State,
     /// When the wheel last moved in a run that began beside the notes, and where the pointer was beside them.
     pub(crate) wheel_beside: Option<(f64, egui::Pos2)>,
     pub clip: Option<ClipId>,
@@ -174,12 +177,18 @@ impl VelocityDrag {
 }
 
 impl MidiEditorState {
+    /// Resume playback follow after a stop or a scrolling-mode selection.
+    pub(crate) fn resume_follow(&mut self) {
+        self.follow = follow::State::default();
+    }
+
     /// Start editing `id`. Note indices only mean something inside one clip, so the selection and
     /// any gesture in progress are dropped when the clip changes. So are the other tracks seen: the
     /// edited track is never among them, so they differ by clip without anyone changing them. The new
     /// clip is shown whole; its rows are centred when the roll first shows it ([`sync_view`]).
     pub(crate) fn switch_clip(&mut self, id: ClipId) {
         if self.clip != Some(id) {
+            self.follow = follow::State::default();
             self.clear_note_interaction();
             self.note_cursor = 0;
             self.seen_notes.clear();
@@ -1176,6 +1185,9 @@ pub fn show(app: &mut SoundApp, ui: &mut Ui) {
     }
     draw_hint(app, ui, header, menu_x + map.map_or(0.0, |width| width + SWITCH_GAP), header.max.x, sequence.notes.len(), reference.as_deref());
     let (body_top, preview) = toolbar::show(app, ui, full, header.max.y, Some(cid), grid_ticks);
+    // A command of the toolbar may have put the notes in another order: from here on they are as it left them.
+    let Some(clip) = app.engine.session().find_clip(cid).map(|(_, c)| c.clone()) else { return };
+    let ClipContent::Midi { sequence } = &clip.content else { return };
     if MidiEditorView::current(app.engine.session()) == MidiEditorView::Fretboard {
         let at = {
             let s = app.engine.session();
@@ -1211,6 +1223,22 @@ pub fn show(app: &mut SoundApp, ui: &mut Ui) {
     }
     app.midi.reference = Some(shown);
     scroll_and_zoom(app, ui, full, [roll, keys, vel]);
+    // A click is handled on release, even if the pointer has left the editor.
+    // Keep both event frames still, including a press and release in one frame.
+    let (pointer_event, down, origin) =
+        ui.input(|i| (i.pointer.any_pressed() || i.pointer.any_released(), i.pointer.any_down(), i.pointer.press_origin()));
+    let pressed_in_editor = origin.is_some_and(|p| full.intersect(ui.clip_rect()).contains(p));
+    let interacting = pointer_event
+        || (down && (pressed_in_editor || ui.rect_contains_pointer(full)))
+        || app.midi.drag.is_some()
+        || app.midi.band.is_some()
+        || app.midi.edge_drag.is_some()
+        || app.midi.vel_drag.is_some()
+        || app.midi.erasing.is_some();
+    let playing = app.is_playing();
+    let at = app.position();
+    let play_tick = (playing && clip.start <= at && at < clip.end()).then(|| s.tempo.samples_to_ticks_f(at, sr) - start_tick);
+    follow::update(&mut app.midi.follow, &mut app.midi.view, &s.edit.scrolling, playing, play_tick, interacting);
     let preview = preview.filter(|p| p.len() == sequence.notes.len());
     let g = roll_geometry(app, sequence, preview.as_deref(), [roll, keys, vel], start_tick, grid_ticks, names);
     let painter = ui.painter().with_clip_rect(roll.union(keys));

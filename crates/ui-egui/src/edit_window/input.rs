@@ -2,7 +2,7 @@ use super::automation::{automation_id, breakpoint_at, plugin_range, shown_automa
 use super::clips::fade_control_position;
 use super::drag::{ClipDrag, crossfade_drag_range, crossfade_drag_span, drag_snap, fade_curve_drag_value, fade_drag_range, refuse_drop, spot_or_run};
 use super::gain_line::{self, GainHit, GainLane};
-use super::layout::{sample_at, x_of};
+use super::layout::{lane_rect, sample_at, x_of};
 use super::{
     Align2, Arc, AutoParam, Clip, ClipContent, ClipId, Color32, Dialog, EditMode, Gesture, GridValue, NoteValue, Pos2, Range, Rect, Samples, Sense,
     Session, SoundApp, Spot, Stroke, StrokeKind, Tokens, Tool, Track, TrackId, Ui, json, ops, pos2, regular, vec2,
@@ -22,6 +22,22 @@ pub(super) fn snapping(s: &Session) -> bool {
 
 pub(super) fn clip_at(track: &Track, at: Samples) -> Option<&Clip> {
     track.clips().iter().rev().find(|c| c.range().contains(at))
+}
+
+/// The position under the pointer at `p` over the tracks or their rulers, and the clip there with its track.
+pub(crate) fn at_pointer(app: &SoundApp, p: Pos2) -> Option<(Samples, Option<(&Track, &Clip)>)> {
+    let s = app.engine.session();
+    let tl = super::layout::rect(app.edit_layout.timeline);
+    let rulers = super::layout::rect(app.edit_layout.body).y_range();
+    if !tl.is_positive() || !tl.x_range().contains(p.x) || !(rulers.min..=tl.max.y).contains(&p.y) {
+        return None;
+    }
+    let at = sample_at(s, tl, p.x);
+    let track = app.edit_layout.rows.iter().filter(|_| tl.contains(p)).find_map(|&(id, row)| {
+        let track = s.track(TrackId(id))?;
+        lane_rect(s, track, super::layout::rect(row), tl).contains(p).then_some(track)
+    });
+    Some((at, track.and_then(|track| Some((track, clip_at(track, at)?)))))
 }
 
 /// The unity-gain end of each existing fade, at the top of the clip body.
@@ -166,7 +182,14 @@ fn lane_menu_and_drops(app: &mut SoundApp, ui: &mut Ui, track: &Track, lane: Rec
         } else {
             let at = drag_snap(s, sample_at(s, tl, p.x).max(0), ui.input(|i| i.modifiers.command));
             let spot = Spot::source(s, source, track.id, at);
-            spot_or_run(app, spot);
+            let length = s.source(source).map_or(0, |f| i64::try_from(f.frames).unwrap_or(i64::MAX)).max(1);
+            // Shuffle makes room for the file and Spot asks first; the other modes put it over what lies there.
+            let covers = !matches!(s.edit.edit_mode, EditMode::Shuffle | EditMode::Spot);
+            if covers && app.would_cover_unshown_take(&[(track.id, Range::new(at, at.saturating_add(length)))]) {
+                super::drag::refuse_changed_drop(app);
+            } else {
+                spot_or_run(app, spot);
+            }
         }
     }
     // Outlined only where the file can land.
@@ -807,9 +830,13 @@ pub(super) fn midi_clip_span(s: &Session, track: TrackId, from: Samples, to: Sam
 }
 
 pub(super) fn new_midi_clip(app: &mut SoundApp, s: &Session, track: TrackId, from: Samples, to: Samples) {
-    if let Some(r) = midi_clip_span(s, track, from, to)
-        && let Ok(v) = app.run("midi.new_clip", json!({"track": track.0, "start": r.start, "end": r.end}))
-    {
+    let Some(r) = midi_clip_span(s, track, from, to) else { return };
+    // The new clip takes the place of what lies there.
+    if app.would_cover_unshown_take(&[(track, r)]) {
+        super::drag::refuse_changed_drop(app);
+        return;
+    }
+    if let Ok(v) = app.run("midi.new_clip", json!({"track": track.0, "start": r.start, "end": r.end})) {
         let _ = app.run("edit.select", json!({"clips": [v["clip"]]}));
     }
 }

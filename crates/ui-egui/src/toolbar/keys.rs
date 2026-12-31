@@ -1,12 +1,13 @@
-//! How the Edit toolbar's own keys look: square, and darker than the raised keys of the other windows. The grey and blue
-//! ones have a lit top edge; the green ones of the readouts and edit modes are solid.
+//! How the Edit toolbar's own keys look: raised, with a lit top edge, and darker than the keys of the other windows. Keys
+//! that belong together are joined into one group with round ends. The small keys inside the counter panels are flatter
+//! and dimmer.
 //!
 //! Each key is craft-ui's icon button, which has the presses, the keyboard, the tooltip and the accessible name. The
 //! toolbar paints the key over it: craft-ui's buttons can't be given a face of an app's own yet (craft-libs #7440).
 
 use crate::icons;
 use crate::theme::{Tokens, bold, composite, contrast_ratio};
-use crate::widgets::{PRESSED_SHADE, shade, show_focus, vgradient};
+use crate::widgets::{PRESSED_SHADE, inside, rounded_vgradient, shade, show_focus, show_focus_round, vgradient};
 use craft_ui::buttons::{ActiveLook, ButtonOutput, IconButton};
 use craft_ui::contract::{MemoKey, MemoProps, Props as _, Show as _};
 use craft_ui::primitives::{Glyph, IconSpec};
@@ -40,48 +41,94 @@ fn lit_ink(t: &Tokens) -> Color32 {
     if worst(Color32::WHITE) >= worst(Color32::BLACK) { Color32::WHITE } else { Color32::BLACK }
 }
 
+/// How round the ends of a row of large keys are, and of a row of small ones.
+pub(super) const LARGE_CORNER: u8 = 4;
+pub(super) const SMALL_CORNER: u8 = 3;
+
+/// The corners of key `i` of `n` joined ones: only the ends of the row are round.
+pub(super) fn joined(radius: u8, i: usize, n: usize) -> CornerRadius {
+    let (left, right) = (if i == 0 { radius } else { 0 }, if i + 1 == n { radius } else { 0 });
+    CornerRadius { nw: left, sw: left, ne: right, se: right }
+}
+
 /// A key's face in `fill` with a lit top edge, which goes out while it is pressed. The caller shows the focus.
-pub(super) fn face(p: &Painter, r: Rect, resp: &Response, fill: Color32) {
-    flat(p, r, resp, fill, Tokens::current().button_border);
-    if !resp.is_pointer_button_down_on() {
-        let inner = r.shrink(1.0);
-        fade(p, inner);
-        p.hline(inner.x_range(), inner.min.y + 0.5, Stroke::new(1.0, LIGHT));
-    }
+pub(super) fn face(p: &Painter, r: Rect, resp: &Response, fill: Color32, corners: CornerRadius) {
+    raised(p, r, resp, fill, corners, Tokens::current().button_border);
 }
 
 /// The light on the top edge of a key.
 const LIGHT: Color32 = Color32::from_rgba_premultiplied(44, 44, 44, 44);
 
 /// The light from above on a key's face.
-fn fade(p: &Painter, r: Rect) {
-    vgradient(p, r, Color32::from_white_alpha(16), Color32::from_black_alpha(16));
+fn fade(p: &Painter, r: Rect, corners: CornerRadius) {
+    rounded_vgradient(p, r, corners, Color32::from_white_alpha(16), Color32::from_black_alpha(16));
 }
 
-/// The look of [`face`] for the frame around the Smart Tool's keys, whose top corners are round: the light follows them.
+/// The face of the frame around the Smart Tool's keys, whose top corners are round.
 pub(super) fn frame_face(p: &Painter, r: Rect, resp: &Response, fill: Color32) {
-    let top = |radius| CornerRadius { nw: radius, ne: radius, sw: 0, se: 0 };
-    let border = Stroke::new(1.0, Tokens::current().button_border);
-    let inner = r.shrink(1.0);
-    if resp.is_pointer_button_down_on() {
-        p.rect_filled(r, top(3), shade(fill, PRESSED_SHADE[0]));
-    } else {
-        p.rect_filled(r, top(3), fill);
-        p.rect_filled(inner, top(2), LIGHT);
-        p.rect_filled(Rect::from_min_max(inner.min + Vec2::new(0.0, 1.0), inner.max), top(2), fill);
-        fade(p, inner);
+    face(p, r, resp, fill, CornerRadius { nw: LARGE_CORNER, ne: LARGE_CORNER, sw: 0, se: 0 });
+}
+
+/// The face of a green key. The caller shows the focus.
+pub(super) fn green_face(p: &Painter, r: Rect, resp: &Response, fill: Color32, corners: CornerRadius) {
+    raised(p, r, resp, fill, corners, Tokens::current().group_border);
+}
+
+fn raised(p: &Painter, r: Rect, resp: &Response, fill: Color32, corners: CornerRadius, border: Color32) {
+    let pressed = resp.is_pointer_button_down_on();
+    let fill = if pressed { shade(fill, PRESSED_SHADE[0]) } else { fill };
+    p.rect(r, corners, fill, Stroke::new(1.0, border), StrokeKind::Inside);
+    if !pressed {
+        let (inner, corners) = (r.shrink(1.0), inside(corners));
+        fade(p, inner, corners);
+        let light = inner.min.x + f32::from(corners.nw)..=inner.max.x - f32::from(corners.ne);
+        p.hline(light, inner.min.y + 0.5, Stroke::new(1.0, LIGHT));
     }
-    p.rect_stroke(r, top(3), border, StrokeKind::Inside);
 }
 
-/// The solid face of a green key. The caller shows the focus.
-pub(super) fn solid_face(p: &Painter, r: Rect, resp: &Response, fill: Color32) {
-    flat(p, r, resp, fill, Tokens::current().group_border);
+/// The place of each key in a joined row of small keys in a counter panel, one point apart, on the row's backdrop in `r`.
+pub(super) fn panel_row<const N: usize>(p: &Painter, r: Rect, widths: [f32; N]) -> [Rect; N] {
+    p.rect_filled(r, SMALL_CORNER, Tokens::current().panel_keys.line);
+    let mut x = r.min.x;
+    widths.map(|w| {
+        x += 1.0 + w;
+        Rect::from_min_max(egui::pos2(x - w, r.min.y + 1.0), egui::pos2(x, r.max.y - 1.0))
+    })
 }
 
-fn flat(p: &Painter, r: Rect, resp: &Response, fill: Color32, border: Color32) {
-    let fill = if resp.is_pointer_button_down_on() { shade(fill, PRESSED_SHADE[0]) } else { fill };
-    p.rect(r, 0.0, fill, Stroke::new(1.0, border), StrokeKind::Inside);
+/// The face of a key of a [`panel_row`], and its focus. `[face, ink]` are its colours. Returns the ink.
+pub(crate) fn panel_face(p: &Painter, r: Rect, resp: &Response, corners: CornerRadius, [fill, ink]: [Color32; 2]) -> Color32 {
+    let fill = if resp.is_pointer_button_down_on() {
+        shade(fill, PRESSED_SHADE[0])
+    } else if resp.hovered() {
+        shade(fill, 0.06)
+    } else {
+        fill
+    };
+    let corners = inside(corners);
+    p.rect_filled(r, corners, fill);
+    let light = r.min.x + f32::from(corners.nw)..=r.max.x - f32::from(corners.ne);
+    p.hline(light, r.min.y + 0.5, Stroke::new(1.0, Color32::from_white_alpha(20)));
+    show_focus_round(p, r, corners, resp);
+    ink
+}
+
+/// What a key of a [`panel_row`] says.
+pub(crate) fn panel_text(p: &Painter, r: Rect, text: &str, ink: Color32) {
+    centred(p, r, text, 11.2, ink);
+}
+
+/// `text` in the middle of the key `r`.
+fn centred(p: &Painter, r: Rect, text: &str, size: f32, ink: Color32) {
+    let galley = word(p, text, bold, size, r.width() - 3.0, ink);
+    p.galley(Align2::CENTER_CENTER.anchor_size(r.center(), galley.size()).min, galley, ink);
+}
+
+/// `text` in `size` points of `font`, or smaller where a long word of another language is wider than `room`.
+pub(super) fn word(p: &Painter, text: &str, font: fn(f32) -> egui::FontId, size: f32, room: f32, ink: Color32) -> std::sync::Arc<egui::Galley> {
+    let galley = p.layout_no_wrap(text.to_owned(), font(size), ink);
+    let fits = room / galley.size().x.max(1.0);
+    if fits < 1.0 { p.layout_no_wrap(text.to_owned(), font((size * fits).max(1.0)), ink) } else { galley }
 }
 
 /// The icon of a key's craft-ui button: none, as the toolbar paints the key.
@@ -111,27 +158,41 @@ pub(crate) fn button(id: Id, name: &str) -> IconButton<'static> {
 
 /// A key with an icon, blue while `on`; `None` for a key that runs an action and has no pressed state. `tip` is also its
 /// name.
-pub(super) fn icon_key(ui: &mut Ui, size: Vec2, icon: &str, on: impl Into<Option<bool>>, tip: &str) -> ButtonOutput {
-    key(ui, size, on.into(), crate::localization::text(tip), None, |p, r, ink| {
-        icons::draw(p, Rect::from_center_size(r.center(), Vec2::splat(r.size().min_elem() * 0.84)), icon, ink);
+pub(super) fn icon_key(ui: &mut Ui, size: Vec2, icon: &str, on: impl Into<Option<bool>>, tip: &str, corners: CornerRadius) -> ButtonOutput {
+    // How much of the key's height the icon's square takes: the solid arrows of the transport fill less of theirs.
+    let share = match icon {
+        "rtz" | "rewind" | "ffwd" | "end" => 0.84,
+        "zoom_toggle" => 0.6,
+        _ => 0.72,
+    };
+    key(ui, size, on.into(), crate::localization::text(tip), None, corners, |p, r, ink| {
+        icons::draw(p, Rect::from_center_size(r.center(), Vec2::splat(r.size().min_elem() * share)), icon, ink);
     })
 }
 
 /// A key with a short text, blue while `on`. `tip` is also its name.
-pub(super) fn text_key(ui: &mut Ui, size: Vec2, text: &str, on: bool, tip: &str) -> ButtonOutput {
-    key(ui, size, Some(on), crate::localization::text(tip), None, |p, r, ink| paint_text(p, r, text, ink))
+pub(super) fn text_key(ui: &mut Ui, size: Vec2, text: &str, on: bool, tip: &str, corners: CornerRadius) -> ButtonOutput {
+    key(ui, size, Some(on), crate::localization::text(tip), None, corners, |p, r, ink| paint_text(p, r, text, ink))
 }
 
 /// A key with a short text that runs an action, named `name`: for keys that share the tooltip `tip`.
-pub(super) fn preset_key(ui: &mut Ui, size: Vec2, text: &str, name: &str, tip: &str) -> ButtonOutput {
-    key(ui, size, None, name, Some(crate::localization::text(tip)), |p, r, ink| paint_text(p, r, text, ink))
+pub(super) fn preset_key(ui: &mut Ui, size: Vec2, text: &str, name: &str, tip: &str, corners: CornerRadius) -> ButtonOutput {
+    key(ui, size, None, name, Some(crate::localization::text(tip)), corners, |p, r, ink| paint_text(p, r, text, ink))
 }
 
-fn paint_text(p: &Painter, r: Rect, text: &str, ink: Color32) {
+pub(super) fn paint_text(p: &Painter, r: Rect, text: &str, ink: Color32) {
     p.text(r.center(), Align2::CENTER_CENTER, text, bold(11.5), ink);
 }
 
-fn key(ui: &mut Ui, size: Vec2, on: Option<bool>, name: &str, tooltip: Option<&str>, paint: impl FnOnce(&Painter, Rect, Color32)) -> ButtonOutput {
+fn key(
+    ui: &mut Ui,
+    size: Vec2,
+    on: Option<bool>,
+    name: &str,
+    tooltip: Option<&str>,
+    corners: CornerRadius,
+    paint: impl FnOnce(&Painter, Rect, Color32),
+) -> ButtonOutput {
     let (id, r) = ui.allocate_space(size);
     let mut button = button(id, name);
     // craft-ui reports any selected value, `false` too, as a pressed state: give one only to a key that has it.
@@ -144,9 +205,9 @@ fn key(ui: &mut Ui, size: Vec2, on: Option<bool>, name: &str, tooltip: Option<&s
     let resp = button.show_at(ui, r);
     let t = Tokens::current();
     let (fill, ink) = if on == Some(true) { (lit_fill(&t), lit_ink(&t)) } else { (off_fill(&t, resp.hovered()), t.text) };
-    face(ui.painter(), r, &resp, fill);
+    face(ui.painter(), r, &resp, fill, corners);
     paint(ui.painter(), r, ink);
-    show_focus(ui.painter(), r, &resp);
+    show_focus_round(ui.painter(), r, corners, &resp);
     resp
 }
 
@@ -163,15 +224,14 @@ pub(super) fn show_unpainted(ui: &mut Ui, button: IconButton<'_>, hit: Rect) -> 
     resp
 }
 
-/// The green key of a readout, showing its name in `size` points at `r`. `button` is its craft-ui button, which takes the
-/// presses in `hit`.
-pub(crate) fn readout_key(ui: &mut Ui, button: IconButton<'_>, hit: Rect, r: Rect, name: &str, size: f32, on: bool) -> ButtonOutput {
-    let resp = show_unpainted(ui, button.selected(on), hit);
+/// The green key of a readout, showing its name at `r`. `button` is its craft-ui button.
+pub(super) fn readout_key(ui: &mut Ui, button: IconButton<'_>, r: Rect, name: &str, on: bool) -> ButtonOutput {
+    let resp = show_unpainted(ui, button.selected(on), r);
     let t = Tokens::current();
     let (fill, ink) = if on { (t.mode_on, t.mode_on_text) } else { (t.counter_off, t.mode_off_text) };
-    solid_face(ui.painter(), r, &resp, fill);
-    ui.painter().text(r.center(), Align2::CENTER_CENTER, name, bold(size), ink);
-    show_focus(ui.painter(), r, &resp);
+    green_face(ui.painter(), r, &resp, fill, SMALL_CORNER.into());
+    centred(ui.painter(), r, name, 12.0, ink);
+    show_focus_round(ui.painter(), r, SMALL_CORNER.into(), &resp);
     resp
 }
 
@@ -246,19 +306,19 @@ fn zoom_drag(ui: &Ui, resp: &Response, horizontal: bool) -> (bool, f32, bool) {
 }
 
 /// A horizontal zoom arrow key supporting both clicks and horizontal drag-to-zoom.
-pub(super) fn horizontal_zoom_key(ui: &mut Ui, size: Vec2, icon: &str, label: &str, tooltip: &str) -> ZoomKey {
+pub(super) fn horizontal_zoom_key(ui: &mut Ui, size: Vec2, icon: &str, corners: CornerRadius, (label, tooltip): (&str, &str)) -> ZoomKey {
     let (id, r) = ui.allocate_space(size);
     let resp = show_unpainted(ui, button(id, label).tooltip(tooltip.to_owned()), r);
     let (clicked, drag_px, dragging) = zoom_drag(ui, &resp.response, true);
     let t = Tokens::current();
     let p = ui.painter();
     if resp.is_pointer_button_down_on() || dragging {
-        p.rect(r, 0.0, shade(off_fill(&t, false), PRESSED_SHADE[0]), Stroke::new(1.0, t.button_border), StrokeKind::Inside);
+        p.rect(r, corners, shade(off_fill(&t, false), PRESSED_SHADE[0]), Stroke::new(1.0, t.button_border), StrokeKind::Inside);
     } else {
-        face(p, r, &resp, off_fill(&t, resp.hovered()));
+        face(p, r, &resp, off_fill(&t, resp.hovered()), corners);
     }
     icons::draw(p, Rect::from_center_size(r.center(), Vec2::splat(r.size().min_elem() * 0.84)), icon, t.text);
-    show_focus(p, r, &resp);
+    show_focus_round(p, r, corners, &resp);
     ZoomKey { button: resp, clicked, drag_px }
 }
 

@@ -23,25 +23,57 @@ static END_INPUT: OnceLock<Box<dyn Fn() + Send + Sync>> = OnceLock::new();
 
 /// Make Ctrl+C, and a request to end this process, act as Stop while a command plays or records.
 /// `run` and `script` then go on, so the take is saved; a second Ctrl+C ends the program at once.
-/// While nothing runs they end it as before. Uses `try_set_handler` so a signal ignored by the
-/// parent (such as `SIGHUP` under `nohup`) stays ignored.
+/// While nothing runs they end it as before. A signal the parent ignored (`SIGHUP` under `nohup`)
+/// stays ignored.
 pub fn stop_on_ctrl_c() {
     #[cfg(feature = "devices")]
-    if let Err(e) = ctrlc::try_set_handler(|| {
-        if SERVES.load(Ordering::Acquire) {
-            STOP.close();
-            if let Some(end) = END_INPUT.get() {
-                end();
-            }
-            // The server answers, keeps the take and ends the process, unless something holds it.
-            std::thread::sleep(std::time::Duration::from_secs(10));
-        } else if STOP.stop() {
-            return;
-        }
-        std::process::exit(130);
-    }) {
+    if let Err(e) = listen() {
         log::warn!("Ctrl+C will end the program without saving a take: {e}");
     }
+}
+
+#[cfg(feature = "devices")]
+fn asked_to_end() {
+    if SERVES.load(Ordering::Acquire) {
+        STOP.close();
+        if let Some(end) = END_INPUT.get() {
+            end();
+        }
+        // The server answers, keeps the take and ends the process, unless something holds it.
+        std::thread::sleep(std::time::Duration::from_secs(10));
+    } else if STOP.stop() {
+        return;
+    }
+    std::process::exit(130);
+}
+
+#[cfg(feature = "devices")]
+fn listen() -> Result<(), Box<dyn std::error::Error>> {
+    match ctrlc::try_set_handler(asked_to_end) {
+        // It takes all of its signals or none: one that is ignored must not cost the others.
+        #[cfg(unix)]
+        Err(ctrlc::Error::MultipleHandlers) => listen_to_the_rest(),
+        done => Ok(done?),
+    }
+}
+
+/// Listens to those of the signals that end a program which the parent did not ignore.
+#[cfg(all(feature = "devices", unix))]
+fn listen_to_the_rest() -> Result<(), Box<dyn std::error::Error>> {
+    use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
+    // Only Linux says which are ignored. Elsewhere it is taken to be `nohup`'s.
+    let ignored = std::fs::read_to_string("/proc/self/status").ok().and_then(|s| ignored_signals(&s)).unwrap_or(1 << (SIGHUP - 1));
+    let heard = [SIGINT, SIGTERM, SIGHUP].into_iter().filter(|signal| ignored & (1 << (signal - 1)) == 0);
+    let mut signals = signal_hook::iterator::Signals::new(heard)?;
+    std::thread::Builder::new().name("signals".into()).spawn(move || signals.forever().for_each(|_| asked_to_end()))?;
+    Ok(())
+}
+
+/// The signals `status` (`/proc/self/status`) lists as ignored, signal 1 in the lowest bit.
+#[cfg(all(feature = "devices", unix))]
+fn ignored_signals(status: &str) -> Option<u64> {
+    let mask = status.lines().find_map(|line| line.strip_prefix("SigIgn:"))?;
+    u64::from_str_radix(mask.trim(), 16).ok()
 }
 
 /// What an MCP client sends, read ahead on a thread: a command that plays or records holds the
