@@ -2637,8 +2637,11 @@ fn velocity_merge_key(cid: ClipId) -> String {
 /// and the drag on their notes.
 fn set_velocities(app: &mut SoundApp, cid: ClipId, targets: &[usize], values: &serde_json::Value, key: &str) {
     let params = json!({"clip": cid.0, "indices": targets, "values": values});
+    // This goes past `run_note_edit`, which takes the keyboard's note along.
+    let focus = notes_under_focus(app);
     if let Ok(reply) = app.engine.execute_merged("midi.notes_velocity", &params, key) {
         app.midi.follow_moves(&reply);
+        follow_focused_note(app, focus, &reply);
     }
 }
 
@@ -2761,7 +2764,8 @@ fn velocity_drag_step(drag: &mut VelocityDrag, notes: &[soundcraft_midi::Note], 
 
 impl MidiEditorState {
     /// Follows the notes a `midi.notes_velocity` reply says changed places (none, unless the notes
-    /// were stored out of order), so the selection and the drag keep their notes.
+    /// were stored out of order), so the selection and the drag keep their notes. The keyboard's note follows the
+    /// command itself ([`follow_focused_note`]): moving it here too would take it to another note.
     pub(super) fn follow_moves(&mut self, reply: &serde_json::Value) {
         let Ok(mut moved) = serde_json::from_value::<Vec<[usize; 2]>>(reply["moved"].clone()) else { return };
         if moved.is_empty() {
@@ -3170,6 +3174,31 @@ mod tests {
         velocity_lane_input(&mut app, cid, x_of, vel, frame(false, true, 40.0));
         assert_eq!(velocities(&app), [50], "the note left at that index keeps its velocity");
         assert!(app.midi.vel_drag.is_none(), "and the drag is over");
+    }
+
+    /// Notes stored out of order are sorted by the drag's first edit, which the keyboard's note follows once.
+    #[test]
+    fn the_keyboards_note_stays_the_same_through_a_velocity_drag() {
+        use soundcraft_model::{ChannelFormat, TrackKind};
+        let mut e = soundcraft_engine::Engine::default();
+        let t = e.session_mut().add_track(TrackKind::Instrument, ChannelFormat::Stereo, Some("Keys"));
+        let clip = e.execute("midi.new_clip", &json!({"track": t.0})).unwrap()["clip"].clone();
+        for (start, pitch) in [(0, 60), (480, 64)] {
+            e.execute("midi.note_add", &json!({"clip": clip, "pitch": pitch, "start_ticks": start})).unwrap();
+        }
+        let cid = ClipId(clip.as_u64().unwrap() as _);
+        if let Some(ClipContent::Midi { sequence }) = e.session_mut().find_clip_mut(cid).map(|c| &mut c.content) {
+            sequence.notes.reverse();
+        }
+        let mut app = SoundApp::new(e, None, crate::Services::default());
+        app.midi.clip = Some(cid);
+        app.midi.selected = vec![0, 1];
+        app.midi.seen_notes = clip_notes(app.engine.session(), cid).unwrap().to_vec();
+        set_velocities(&mut app, cid, &[0, 1], &json!([110, 90]), "vel");
+        let now = clip_notes(app.engine.session(), cid).unwrap();
+        assert!(now[0].start < now[1].start, "the notes were sorted");
+        assert_eq!(now[app.midi.note_cursor].pitch, 64, "the keyboard went to the other note");
+        assert_eq!(app.midi.seen_notes, now, "a later look at the notes would move it again");
     }
 
     #[test]

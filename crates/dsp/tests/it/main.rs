@@ -3,6 +3,7 @@
 mod auto_pan;
 mod cleanq;
 mod fuzz;
+mod mod_delay;
 mod offline_meters;
 mod offline_normalize;
 mod param_text;

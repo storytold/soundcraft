@@ -411,6 +411,7 @@ fn open_one(
         attempts,
         |config: &cpal::StreamConfig| match format {
             cpal::SampleFormat::I32 => build::<i32>(&device, *config, feed, playing),
+            cpal::SampleFormat::I24 => build::<cpal::I24>(&device, *config, feed, playing),
             cpal::SampleFormat::I16 => build::<i16>(&device, *config, feed, playing),
             _ => build::<f32>(&device, *config, feed, playing),
         },
@@ -445,7 +446,7 @@ where
                 let Some(s) = scratch.get_mut(..out.len()) else { return };
                 reader.fill(s, width);
                 for (o, x) in out.iter_mut().zip(s.iter()) {
-                    *o = T::from_sample(*x);
+                    *o = super::stream::output_sample(*x);
                 }
             }
             asking.confirm(playing);

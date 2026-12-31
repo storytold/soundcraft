@@ -9,6 +9,7 @@ use super::more_util::{activate_playlist, new_playlist_name, toggle_flag};
 use crate::edit as ops;
 use crate::{Clipboard, Engine, Result, cmd};
 use serde_json::{Value, json};
+use soundcraft_dsp::follow::part;
 use soundcraft_model::{Clip, ClipContent, ClipId, EditMode, Fade, FadeShape, Session, TrackId, TrackKind};
 
 pub fn specs() -> Vec<CommandSpec> {
@@ -1134,7 +1135,9 @@ fn separate_at_transients(e: &mut Engine, p: &Value) -> Result<Value> {
     let r = range_param(e, "edit.separate_at_transients", p)?;
     let sens = f32_or(p, "sensitivity", 0.5).clamp(0.0, 1.0);
     // Every track is analysed before any is cut, so a refused read leaves the session as it was.
-    let hits = tracks.iter().map(|t| crate::io::transients_in(e.session(), *t, r, sens)).collect::<Result<Vec<_>>>()?;
+    let all = tracks.len().max(1) as f32;
+    let find = |(i, t): (usize, &TrackId)| part(i as f32 / all, (i + 1) as f32 / all, || crate::io::transients_in(e.session(), *t, r, sens));
+    let hits = tracks.iter().enumerate().map(find).collect::<Result<Vec<_>>>()?;
     let s = e.session_mut();
     let mut n = 0;
     for (t, hits) in tracks.iter().zip(hits) {
@@ -1327,8 +1330,9 @@ fn strip_silence(e: &mut Engine, p: &Value) -> Result<Value> {
     let s = e.session_mut();
     let mut kept = 0;
     let mut named = 0;
-    for t in &tracks {
-        kept += crate::io::strip_silence(s, *t, r, thr, min_len, (pre, post), mode, names.is_some())?;
+    let all = tracks.len().max(1) as f32;
+    for (i, t) in tracks.iter().enumerate() {
+        kept += part(i as f32 / all, (i + 1) as f32 / all, || crate::io::strip_silence(s, *t, r, thr, min_len, (pre, post), mode, names.is_some()))?;
         if let Some(names) = &names {
             named += crate::io::name_stripped_clips(s, *t, r, names, named);
         }
@@ -2030,9 +2034,9 @@ fn consolidate(e: &mut Engine, p: &Value) -> Result<Value> {
         return Err(bad("edit.consolidate", ops::LOCKED_IN_RANGE));
     }
     let midi = tracks.iter().filter(|&&t| crate::edit::consolidate_midi(e.session_mut(), t, r)).count();
-    let mut n = 0;
-    for t in tracks {
-        if crate::io::consolidate(e, "edit.consolidate", t, r)? {
+    let (mut n, all) = (0, tracks.len() as f32);
+    for (i, t) in tracks.into_iter().enumerate() {
+        if part(i as f32 / all, (i + 1) as f32 / all, || crate::io::consolidate(e, "edit.consolidate", t, r))? {
             n += 1;
         }
     }
