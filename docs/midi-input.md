@@ -190,8 +190,8 @@ Opening the dialog and cancelling it leaves the current filter unchanged. MIDI T
 play incoming messages independently of this recording filter.
 
 With **Input Quantize** on, the notes of a take go to the nearest line of its grid when the pass ends,
-or part of the way when its strength is under 100. The grid counts from the start of the session,
-wherever the recording starts. Controllers stay where they were played, and so do a key held into the
+or part of the way when its strength is under 100. The grid counts from the bar the recording
+starts in, as **Event › Event Operations › Quantize…** counts it for a clip. Controllers stay where they were played, and so do a key held into the
 recording and a note that would leave the clip. Repeats of one pitch played one after another stay
 apart: when several would go to the same line only the nearest does, and a note ends by the time the
 next one starts. Notes of one pitch that sounded together may still share a line. **Event › MIDI
