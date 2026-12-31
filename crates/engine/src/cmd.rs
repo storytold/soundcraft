@@ -20,7 +20,7 @@ mod clip_list;
 mod clip_more;
 mod edit;
 mod edit_more;
-mod event;
+pub(crate) mod event;
 pub(crate) mod event_more;
 mod file;
 pub mod folder_block;
@@ -274,7 +274,7 @@ pub fn find_command(id: &str) -> Option<&'static CommandSpec> {
 
 /// Commands only the open desktop window runs, as it is their subject: this registry doesn't
 /// have them. The UI crate checks that it registers each one.
-pub const WINDOW_ONLY: &[&str] = &["window.plugin", "window.plugin_close", "window.plugin_keep"];
+pub const WINDOW_ONLY: &[&str] = &["window.plugin", "window.plugin_close", "window.plugin_keep", "window.plugin_ask_again"];
 
 /// Commands that start playback or recording. This registry has them, but all they do is ask the open
 /// window's audio engine to start.

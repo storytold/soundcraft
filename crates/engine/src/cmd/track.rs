@@ -333,6 +333,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     tr.active_playlist = idx;
                 }
                 let clips = crate::edit::copy_range(s, t, r);
+                let performances = crate::edit::copied_performances(s, t, r, &clips);
                 if let Some(tr) = s.track_mut(t) {
                     tr.active_playlist = active;
                 }
@@ -341,6 +342,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 // last, leave the main playlist's material where it is.
                 let ids = crate::edit::paste(s, t, r.start, &clips, r.len(), false).unwrap_or_default();
                 crate::clip_effects::share_copy(s, clips.iter().map(|c| c.id).zip(ids.iter().copied()), r.start);
+                crate::edit::keep_performances(s, &ids, performances);
                 Ok(json!({"clips": ids}))
             }
         ),
@@ -2197,8 +2199,11 @@ fn move_track(e: &mut Engine, p: &Value) -> Result<Value> {
 
 /// Whether `track.commit` would play one of the tracks through a hosted plugin.
 pub(crate) fn commit_runs_hosted_plugins(e: &Engine, p: &Value) -> bool {
-    let hosted = |t: &Track| t.mixer.inserts.iter().flatten().chain(&t.instrument).any(|i| soundcraft_mix::is_third_party(&i.plugin));
-    tracks_required(e, "track.commit", p).is_ok_and(|tracks| tracks.iter().filter_map(|t| e.session().track(*t)).any(hosted))
+    tracks_required(e, "track.commit", p).is_ok_and(|tracks| tracks.iter().filter_map(|t| e.session().track(*t)).any(has_hosted_plugins))
+}
+
+pub(crate) fn has_hosted_plugins(t: &Track) -> bool {
+    t.mixer.inserts.iter().flatten().chain(&t.instrument).any(|i| soundcraft_mix::is_third_party(&i.plugin))
 }
 
 fn commit(e: &mut Engine, p: &Value) -> Result<Value> {
@@ -2256,9 +2261,7 @@ fn new_playlist(e: &mut Engine, p: &Value, dup: bool) -> Result<Value> {
         if dup && let Some(tr) = s.track(*t) {
             clips = tr.clips().to_vec();
         }
-        for c in &mut clips {
-            c.id = crate::clip_effects::id_for_copy(s, c.id);
-        }
+        crate::edit::renew_ids(s, &mut clips);
         if let Some(tr) = s.track_mut(*t) {
             let n = name.clone().unwrap_or_else(|| new_playlist_name(tr));
             tr.playlists.push(Playlist { name: n, clips });

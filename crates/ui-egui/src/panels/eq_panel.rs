@@ -74,7 +74,7 @@ pub(super) fn eq_panel(app: &mut SoundApp, ui: &mut Ui, at: &ParamAt<'_>, info: 
             left = rect.right() + GAP;
             rect
         };
-        let mut panel = Panel { app, at, info, params, rect: next(LEVELS), color: Tokens::current().text_dim, lit: true, skin };
+        let mut panel = Panel { app, at, info, params, rect: next(LEVELS), color: Tokens::current().text_dim, lit: true, skin, left: false };
         panel.levels(ui);
         let colors = Tokens::current().eq_bands;
         for (n, band) in view.bands.iter().enumerate() {

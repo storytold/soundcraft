@@ -2,6 +2,7 @@
 //! bounce can be cancelled.
 
 use crate::SoundApp;
+use crate::controls::EditorUi as _;
 use crate::theme::{Tokens, bold};
 use serde_json::Value;
 use soundcraft_engine::file_access;
@@ -48,7 +49,9 @@ pub fn start(app: &mut SoundApp, params: &Value) -> bool {
     app.settle_take_tail();
     app.finish_waiting_pass();
     app.take_editor_edits_for_export();
-    match soundcraft_engine::cmd::bounce_job(&app.export_engine(), params) {
+    let e = app.export_engine();
+    app.bounce_unasked = app.unasked_settings_status();
+    match soundcraft_engine::cmd::bounce_job(&e, params) {
         Ok(job) => app.bounce = Some(job.with_background_publication()),
         Err(e) => app.ui.say(crate::localization::error_text(&e.to_string())),
     }
@@ -232,6 +235,13 @@ pub fn step(app: &mut SoundApp, ctx: &egui::Context) {
             }
             Some(crate::localization::error_text(&e.to_string()))
         }
+    };
+    let old = app.bounce_unasked.take().filter(|_| succeeded);
+    // (stems say theirs themselves, before this)
+    let status = match (status, old) {
+        (Some(status), Some(old)) => Some(format!("{status} {old}")),
+        (None, Some(old)) if !app.ui.status.is_empty() => Some(format!("{} {old}", app.ui.status)),
+        (status, old) => status.or(old),
     };
     if let Some(status) = status {
         app.ui.say(status);
@@ -471,15 +481,15 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
         } else {
             crate::localized_format!("Bouncing {name}", name = name)
         };
-        ui.label(egui::RichText::new(heading).font(bold(13.0)));
+        ui.caption(egui::RichText::new(heading).font(bold(13.0)));
         if publishing && one_file {
-            ui.spinner();
-            ui.label(crate::localization::text("Writing the finished file"));
+            ui.busy();
+            ui.caption(crate::localization::text("Writing the finished file"));
         } else {
-            ui.add(egui::ProgressBar::new(progress));
+            ui.progress(progress);
             ui.horizontal(|ui| {
-                cancel |= ui.add_enabled(!publishing, egui::Button::new(crate::localization::text("Cancel"))).clicked();
-                ui.label(egui::RichText::new(state).color(Tokens::current().text_dim));
+                cancel |= ui.add_enabled_control(!publishing, crate::controls::Action::new(crate::localization::text("Cancel"))).clicked();
+                ui.caption(egui::RichText::new(state).color(Tokens::current().text_dim));
             });
         }
     });

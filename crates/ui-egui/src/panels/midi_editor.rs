@@ -7,6 +7,7 @@ mod fretboard;
 pub(crate) mod patterns;
 mod roll_focus;
 mod toolbar;
+use crate::controls::EditorUi as _;
 pub(crate) use fretboard::has_keyboard as fret_has_keyboard;
 pub(crate) use roll_focus::has_keyboard as roll_has_keyboard;
 
@@ -1682,7 +1683,7 @@ fn humanize_popup(app: &mut SoundApp, button: &egui::Response, cid: ClipId) -> O
                     n => crate::localized_format!("Humanize {n} selected notes", n = n),
                 }
             };
-            ui.label(egui::RichText::new(heading).strong());
+            ui.caption(egui::RichText::new(heading).strong());
             let first = humanize_controls(ui, &mut app.ops);
             if opening {
                 first.request_focus();
@@ -1695,10 +1696,10 @@ fn humanize_popup(app: &mut SoundApp, button: &egui::Response, cid: ClipId) -> O
             let (variation, apply) = ui
                 .horizontal(|ui| {
                     let apply = ui
-                        .add_enabled(ready, egui::Button::new(crate::localization::text("Apply")))
+                        .add_enabled_control(ready, crate::controls::Action::new(crate::localization::text("Apply")))
                         .on_disabled_hover_text(crate::localization::text("Set velocity, timing or duration above 0."));
                     let variation = ui
-                        .add_enabled(ready, egui::Button::new(crate::localization::text("New Variation")))
+                        .add_enabled_control(ready, crate::controls::Action::new(crate::localization::text("New Variation")))
                         .on_hover_text(crate::localization::text("Try another random pattern with the same amounts"));
                     (variation, apply)
                 })
@@ -1723,7 +1724,7 @@ fn humanize_popup(app: &mut SoundApp, button: &egui::Response, cid: ClipId) -> O
                 }
             }
             if let Some(e) = &app.midi.humanize_error {
-                ui.label(egui::RichText::new(crate::localization::error_text(e)).small().color(Tokens::current().rec));
+                ui.add(crate::controls::report_text(egui::RichText::new(crate::localization::error_text(e)).small().color(Tokens::current().rec)));
             }
             let p = humanize_params(&app.ops, Some(target))?;
             soundcraft_engine::cmd::humanize_preview(app.engine.session(), cid, &p).ok()
@@ -2168,8 +2169,8 @@ fn note_drag_held(app: &SoundApp, ui: &Ui) -> bool {
 /// held, or the notes are behind Preferences, a dialog that holds back the shortcuts, or a modal.
 fn note_keys_held(app: &SoundApp, ui: &Ui) -> bool {
     (crate::framework::widget_has_keyboard(ui.ctx()) && !roll_focus::has_keyboard(ui.ctx()))
-        // A popup (the Humanize popup, say, with its preview showing) has the keys, even once its slider lost the focus.
-        || egui::Popup::is_any_open(ui.ctx())
+        // A popup (the Humanize popup or an edit menu, say) has the keys, even once its widget lost the focus.
+        || crate::framework::any_popup_open(ui.ctx())
         || note_drag_held(app, ui)
         || crate::shortcuts::shortcuts_held(app)
         || app.midi.keys_elsewhere

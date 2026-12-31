@@ -42,7 +42,7 @@ been checked; macOS virtual recording and saved-clip playback passed on main, an
 Windows virtual recording was measured. Current physical checks and a Windows record-and-playback
 check are still needed; see [MIDI input verification](docs/midi-input.md#midi-input-verification).
 There is no MIDI input on FreeBSD or the web. Session interchange is still incomplete: a strict
-external-WAV AAF import subset works, but AAF export, OMF and `.ptx` do not.
+external-WAV AAF import subset and a first AAF export (not yet tried in another program) work, but OMF and `.ptx` do not.
 Readiness (~40 %) sits right at the alpha bar, but a gate failure keeps the app pre-alpha. The
 2026-10-07 estimate ("~65 % overall, 110–150 h to 100 %") counted feature presence. This one
 measures readiness and adds hardware, localization and field bug reports.
@@ -109,7 +109,7 @@ Ranked; the alpha gate, the alpha checklist and the beta plan are in [docs/roadm
 
 1. **Alpha blocker:** audio interfaces: duplex stream on one clock, hardware input mapping, ASIO in official builds (G-01); device, rate and buffer choice is in. 35–55 h.
 2. **Alpha blocker:** MIDI devices: input and recording are in (see [verification](docs/midi-input.md#midi-input-verification)); tracks play to external MIDI ports (checked on macOS with a hardware synth, and on Windows with virtual ports and a TASCAM Model 12 over USB); current physical checks, Windows record-and-playback verification, thru to gear, clock and loop/merge recording remain (G-02). 8–15 h.
-3. **Alpha blocker:** complete AAF/OMF interchange (G-03): strict external-WAV AAF import works; AAF export and OMF import/export remain. 50–90 h.
+3. **Alpha blocker:** complete AAF/OMF interchange (G-03): strict external-WAV AAF import and a first AAF export work; trying that export in other programs and OMF import/export remain. 50–90 h.
 4. macOS plugin entitlement (#153), then embedded CLAP editors on macOS (G-05). 1 h for the entitlement (needed for the mix row), then 5–10 h; AU editors are hosted (#501).
 5. Land the open bug-fix PRs and clear the correctness backlog (G-04). 15–25 h.
 6. PR CI running `cargo xtask ci` on three OSes (G-14). 5–10 h.

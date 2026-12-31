@@ -652,7 +652,7 @@ impl SoundApp {
 
     /// Whether the status still shows what Stop said about the take it couldn't read back.
     pub(super) fn take_notice_shown(&self) -> bool {
-        self.take_unread && self.ui.status.contains(super::playback::take_unread())
+        self.take_unread && [true, false].into_iter().any(|in_media| self.ui.status.contains(super::playback::take_unread(in_media)))
     }
 
     /// `said`, after that notice while it still shows. The notice is the one Stop left, not the
@@ -828,9 +828,10 @@ impl SoundApp {
         self.attach_midi(&player);
         player.locate(at);
         let mut said = crate::localized_format!("Audio output: “{name}” has answered and is in use.", name = player.device_name);
-        if let Some(lost) = unread_settings_status(self.engine.session(), &unread) {
+        if let Some(lost) = unread_settings_status(&named_plugins(self.engine.session(), &unread)) {
             said = format!("{said} {lost}");
         }
+        self.unasked.clear();
         if self.recorder_failed {
             // Why the input failed was on the status line only until the wait for the output was said there.
             let input =
@@ -846,7 +847,8 @@ impl SoundApp {
 
     /// Says which plugins save command `id` wrote with older settings, because the current ones of those in `unread`
     /// could not be read: on the status line, where screen readers hear it, and in the command's `reply`
-    /// (`unread_plugins`, and a sentence in `warning`). Does nothing for other commands.
+    /// (`unread_plugins`, and a sentence in `warning`). Does nothing for other commands. Those that aren't asked at all are
+    /// left to [`Self::tell_unasked_settings`].
     pub(crate) fn report_settings_not_saved(&mut self, id: &str, unread: &[(soundcraft_model::TrackId, usize)], reply: &mut serde_json::Value) {
         if !id.starts_with("session.save") {
             return;
@@ -855,9 +857,10 @@ impl SoundApp {
         if matches!(id, "session.save" | "session.save_as") && self.save_note.take().is_some_and(|note| note == self.ui.status) {
             self.ui.status.clear();
         }
+        let unread: Vec<_> = unread.iter().copied().filter(|slot| !self.is_unanswering(*slot)).collect();
         let session = self.engine.session();
-        let Some(said) = unread_settings_status(session, unread) else { return };
-        let plugins = plugins_in(session, unread).into_iter().map(|(plugin, track)| serde_json::json!({"plugin": plugin, "track": track}));
+        let Some(said) = unread_settings_status(&named_plugins(session, &unread)) else { return };
+        let plugins = plugins_in(session, &unread).into_iter().map(|(plugin, track)| serde_json::json!({"plugin": plugin, "track": track}));
         reply["unread_plugins"] = plugins.collect();
         // What the save itself had to leave out comes first, there and on the status line.
         let before = reply["warning"].as_str().map(str::to_owned);
@@ -865,7 +868,7 @@ impl SoundApp {
         // Replies are in English whatever the interface's language.
         let english = {
             let _english = crate::localization::enter(crate::localization::Language::English);
-            unread_settings_status(session, unread)
+            unread_settings_status(&named_plugins(session, &unread))
         };
         reply["warning"] = before.into_iter().chain(english).collect::<Vec<_>>().join("\n").into();
         self.save_note = Some(said.clone());
@@ -955,15 +958,7 @@ impl SoundApp {
         if self.player.is_none() {
             return false;
         }
-        let session = self.session_to_play();
-        self.player.as_ref().is_some_and(|p| {
-            // A command during playback can put audio not read from disk yet under the playhead: a
-            // new render, one Redo or unmuting brings back, or the copies Save As plays from.
-            if self.engine.transport.playing {
-                soundcraft_mix::prime_streams(&session, self.engine.transport.position, self.play_loop.map(|l| l.start));
-            }
-            p.update_session_with(session, self.engine.state_generations(), auditions)
-        })
+        self.send_session_to_player(auditions)
     }
 
     /// Takes back the states read for the new device (`polled` from the editors, then `captured`,
@@ -1139,11 +1134,14 @@ fn plugins_in<'a>(s: &'a soundcraft_model::Session, slots: &[(soundcraft_model::
     slots.iter().filter_map(named).collect()
 }
 
-/// What to say about the plugins in `slots`, whose current settings could not be read before the
-/// player they ran in was replaced, or for a save: each by name and track. `None` when there are none.
-fn unread_settings_status(s: &soundcraft_model::Session, slots: &[(soundcraft_model::TrackId, usize)]) -> Option<String> {
-    let named: Vec<String> =
-        plugins_in(s, slots).into_iter().map(|(name, track)| crate::localized_format!("{name} on {track}", name = name, track = track)).collect();
+/// The plugins in `slots`, each by name and track.
+pub(super) fn named_plugins(s: &soundcraft_model::Session, slots: &[(soundcraft_model::TrackId, usize)]) -> Vec<String> {
+    plugins_in(s, slots).into_iter().map(|(name, track)| crate::localized_format!("{name} on {track}", name = name, track = track)).collect()
+}
+
+/// What to say about the plugins `named` (see [`named_plugins`]), whose current settings could not be read before they
+/// were saved, rendered or made again. `None` when there are none.
+pub(super) fn unread_settings_status(named: &[String]) -> Option<String> {
     if named.is_empty() {
         return None;
     }
@@ -1528,12 +1526,34 @@ fn one_driver_per_process(cfg: &soundcraft_playback::AudioConfig) -> bool {
     cfg.system.as_deref().is_some_and(|s| s.eq_ignore_ascii_case("ASIO"))
 }
 
+/// How far a meter falls in `dt` seconds: ~26 dB/s.
+fn release(dt: f32) -> f32 {
+    10f32.powf(-26.0 * dt / 20.0)
+}
+
+/// Fold one reading of each insert into a strip's meter, falling as the strip's own does; `None` is silence.
+pub(super) fn feed_inserts(d: &mut MeterDisplay, reading: Option<&soundcraft_mix::StripMeter>, dt: f32) {
+    let fall = release(dt);
+    // Below `least`, less than what a window shows, a value is at rest.
+    let feed = |shown: &mut f32, now: f32, least: f32| {
+        let next = if now.is_finite() { now } else { 0.0 }.max(*shown * fall);
+        *shown = if next < least { 0.0 } else { next };
+    };
+    for (slot, (gr, levels)) in d.insert_gr.iter_mut().zip(&mut d.insert_levels).enumerate() {
+        feed(gr, reading.and_then(|m| m.insert_gain_reduction_db.get(slot)).copied().unwrap_or(0.0), 0.05);
+        let now = reading.and_then(|m| m.insert_levels.get(slot)).copied().unwrap_or_default();
+        for (shown, now) in levels.as_flattened_mut().iter_mut().zip(now.before.into_iter().chain(now.after)) {
+            feed(shown, now, 1e-5);
+        }
+    }
+}
+
 /// Fold one reading into a strip's meter. `peak` is the stereo pair (a mono strip repeats its one
 /// channel), `peaks` every channel of the strip: channels from the third on read from `peaks`,
 /// and the last bar takes the loudest of the channels that have none of their own.
 pub(super) fn feed_meter(d: &mut MeterDisplay, peak: [f32; 2], peaks: &[f32], gr: f32, dt: f32) {
     // Instant attack, ~26 dB/s release, 2 s peak hold.
-    let fall = 10f32.powf(-26.0 * dt / 20.0);
+    let fall = release(dt);
     // Each channel times its own hold, so activity on one channel cannot keep another's hold up.
     let channels = d.level.iter_mut().zip(&mut d.hold).zip(&mut d.hold_age).enumerate();
     for (c, ((lvl, hold), age)) in channels {
@@ -1963,7 +1983,7 @@ mod reopen_tests {
 
 #[cfg(test)]
 mod unread_settings_tests {
-    use super::unread_settings_status;
+    use super::{named_plugins, unread_settings_status};
     use serde_json::json;
 
     #[test]
@@ -1973,9 +1993,9 @@ mod unread_settings_tests {
         let effect = soundcraft_dsp::plugins().iter().find(|p| !p.is_instrument).unwrap();
         e.execute("mix.insert", &json!({"track": t, "slot": 2, "plugin": effect.id})).unwrap();
         let track = soundcraft_model::TrackId(t);
-        assert_eq!(unread_settings_status(e.session(), &[]), None);
-        assert_eq!(unread_settings_status(e.session(), &[(track, 0)]), None, "an empty slot has nothing to name");
-        let said = unread_settings_status(e.session(), &[(track, 2)]).unwrap();
+        assert_eq!(unread_settings_status(&named_plugins(e.session(), &[])), None);
+        assert_eq!(unread_settings_status(&named_plugins(e.session(), &[(track, 0)])), None, "an empty slot has nothing to name");
+        let said = unread_settings_status(&named_plugins(e.session(), &[(track, 2)])).unwrap();
         assert!(said.contains(&format!("{} on Voice", effect.name)), "{said}");
     }
 }

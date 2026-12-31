@@ -50,6 +50,26 @@ fn stripped(track: TrackId) -> Vec<(i64, i64)> {
     app.engine.session().track(track).unwrap().clips().iter().map(|c| (c.start, c.end())).collect()
 }
 
+/// Transport Space must never press a focused edit button as a side effect.
+#[test]
+fn space_only_runs_transport_with_a_strip_silence_action_focused() {
+    let (mut h, track, before) = strip_silence_dialog();
+    let history = h.state().engine.undo_history();
+    for label in ["Extract", "Separate", "Rename…", "Cancel", "Strip Silence"] {
+        h.get_by_role_and_label(Role::Button, label).focus();
+        h.run_steps(2);
+        assert!(h.get_by_role_and_label(Role::Button, label).is_focused());
+        for playing in [true, false] {
+            h.key_press(Key::Space);
+            h.run_steps(2);
+            assert_eq!(clips(&h, track), before, "Space on {label} changed the clips");
+            assert_eq!(h.state().engine.undo_history(), history, "{label}");
+            assert_eq!(h.state().dialogs.open_name(), Some("strip_silence"), "{label}");
+            assert_eq!(h.state().is_playing(), playing, "{label}");
+        }
+    }
+}
+
 #[test]
 fn strip_silence_extract_keeps_what_strip_removes() {
     let (mut h, track, before) = strip_silence_dialog();

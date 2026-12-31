@@ -46,3 +46,36 @@ fn hide_all_floating_windows_hides_the_loudness_window() {
     app.run("window.hide_floating", json!({})).unwrap();
     assert_eq!(app.run("window.loudness", json!({})).unwrap(), json!({"value": true}), "it was hidden, so this shows it again");
 }
+
+#[test]
+fn loudness_readings_can_be_selected_and_copied_while_keeping_accessible_names() {
+    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    app.run("window.loudness", json!({})).unwrap();
+    let mut h =
+        Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(egui::vec2(1600.0, 1000.0)).build_ui_state(
+            |ui, app: &mut SoundApp| {
+                let ctx = ui.ctx().clone();
+                app.logic(&ctx);
+                app.ui(ui);
+            },
+            app,
+        );
+    h.run_steps(4);
+    let rect = h.get_by_label("Momentary: not measured").rect();
+    let start = egui::pos2(rect.left() + 1.0, rect.center().y);
+    let end = egui::pos2(rect.right() - 1.0, rect.center().y);
+    h.event(egui::Event::PointerMoved(start));
+    h.event(egui::Event::PointerButton { pos: start, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE });
+    h.step();
+    h.event(egui::Event::PointerMoved(end));
+    h.step();
+    h.event(egui::Event::PointerButton { pos: end, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE });
+    h.step();
+    h.event(egui::Event::Copy);
+    h.step();
+    let copied = h.output().platform_output.commands.iter().find_map(|c| match c {
+        egui::OutputCommand::CopyText(text) => Some(text.as_str()),
+        _ => None,
+    });
+    assert!(copied.is_some_and(|t| !t.is_empty() && "– LUFS".contains(t)), "loudness value should copy selected text, got {copied:?}");
+}

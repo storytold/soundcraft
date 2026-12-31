@@ -54,7 +54,7 @@ Synth to other tracks. The WAV contains the resulting session mix. With neither 
 release or effects to decay, add `--start 0 --end 12.5`, replacing `12.5` with an end time in seconds
 that extends far enough past the last note.
 
-## Play and record MIDI without the window
+## Play and record without the window
 
 `setup.midi_input_devices` lists the MIDI devices of this computer. `transport.record` records them
 onto the record-enabled MIDI and instrument tracks, and `transport.play` plays the session through the
@@ -67,8 +67,22 @@ soundcraft-cli run --cmd 'track.new={"name":"Keys","kind":"instrument","format":
 soundcraft-cli run --in take.scraft --cmd 'transport.play={"seconds":30}'
 ```
 
-The [MIDI input guide](midi-input.md#5-without-the-window) has the details. Recording audio needs the
-open window. On Linux this uses the ALSA library; a `soundcraft-cli` built with
+A record-enabled audio track records the default audio input the same way, from the insertion point
+or into the timeline selection. Its take goes in the `Audio Files` folder beside the session, so the
+session has to be saved first, and again after the take:
+
+```sh
+soundcraft-cli run --cmd 'track.new={"name":"Voice","kind":"audio","format":"mono"}' \
+  --cmd 'mix.record_arm={"value":true}' --cmd 'session.save={"path":"song.scraft"}' \
+  --cmd 'transport.record={"seconds":30}' --save song.scraft
+```
+
+The take is placed by the latencies the devices report, without the app's record offset. The input
+isn't heard while it records. The reply names the input (`audio_input`), and `problems` says when it
+delivered only silence, which on macOS can mean that the terminal may not use the microphone. Loop
+Record, pre- and post-roll, recording a bus, and audio together with MIDI need the open window.
+
+The [MIDI input guide](midi-input.md#5-without-the-window) has the details. On Linux this uses the ALSA library; a `soundcraft-cli` built with
 `--no-default-features` does without it, and without these commands.
 
 ## Commands that need the open window

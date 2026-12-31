@@ -846,7 +846,7 @@ impl SourceReader {
             Ok(path) => match if unresolved { self.finder.load_candidate(src, path, None, want) } else { load_source(src, path, want) } {
                 Ok(loaded) => {
                     if unresolved && let Some(identity) = &src.media_identity {
-                        self.finder.agrees(identity, path, loaded.digest).map_err(|err| err.to_string())?;
+                        self.finder.agrees(identity, path, loaded.digest, &|| false).map_err(|err| err.to_string())?;
                     }
                     return Ok((path.clone(), loaded.audio, Some(loaded.digest)));
                 }
