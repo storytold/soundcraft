@@ -1270,6 +1270,18 @@ impl MixEngine {
         if !self.external {
             self.retired.clear();
         }
+        self.sync_busses(s, mb);
+        // The listen bus's lookup tables, sized with the strips: the first solo heard finds their room.
+        if self.external && !self.listen.tables_fit(s.tracks.len()) {
+            self.offered.made_here();
+        }
+        self.listen.fit_tables(s.tracks.len());
+        self.place_auditions();
+        self.place_watched();
+    }
+
+    /// Gives each bus of the session its buffers, `mb` frames long, and hands back those of the busses gone.
+    fn sync_busses(&mut self, s: &Session, mb: usize) {
         for b in &s.busses {
             if self.busses.get(&b.id).is_none_or(|bus| bus.buf.len() != bus_channels(b)) {
                 let made = self.offered.bus(b.id).filter(|bus| bus.buf.len() == bus_channels(b)).unwrap_or_else(|| {
@@ -1287,13 +1299,6 @@ impl MixEngine {
         for (_, bus) in self.busses.extract_if(|id, _| s.bus(*id).is_none()) {
             self.offered.hand_back_bus(bus);
         }
-        // The listen bus's lookup tables, sized with the strips: the first solo heard finds their room.
-        if self.external && !self.listen.tables_fit(s.tracks.len()) {
-            self.offered.made_here();
-        }
-        self.listen.fit_tables(s.tracks.len());
-        self.place_auditions();
-        self.place_watched();
     }
 
     /// Measure the level before and after these inserts of `track` ([`StripMeter::insert_levels`]), one bit per slot;

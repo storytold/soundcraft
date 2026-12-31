@@ -366,6 +366,18 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
                         }
                     }
                 });
+                if app.is_unanswering(at) {
+                    ui.horizontal_wrapped(|ui| {
+                        let said = crate::localization::text(
+                            "SoundCraft stopped responding when it last asked this plugin for its settings, so it doesn't ask any more. Changes made in the plugin's own editor may not be saved.",
+                        );
+                        ui.label(egui::RichText::new(said).strong());
+                        let ask = ui.button(crate::localization::text("Ask Again"));
+                        if ask.on_hover_text(crate::localization::text("SoundCraft can stop responding again. Your work is copied for recovery if it does.")).clicked() {
+                            let _ = app.run("window.plugin_ask_again", json!({"track": tid.0, "slot": slot_value(slot)}));
+                        }
+                    });
+                }
                 if instrument && soundcraft_mix::is_third_party(&ins.plugin) {
                     // A hosted instrument keeps its sounds and settings in its own editor.
                     ui.label(
@@ -446,12 +458,14 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
                                 let mut idx = x.round().max(0.0) as usize;
                                 let selected = p.choices.get(idx).copied().unwrap_or("?");
                                 let selected_text = if localize_params { crate::localization::text(selected) } else { selected };
-                                let r = egui::ComboBox::from_id_salt(("pc", tid.0, slot, p.id)).selected_text(selected_text).show_ui(ui, |ui| {
-                                    for (i, c) in p.choices.iter().enumerate() {
-                                        let choice_text = if localize_params { crate::localization::text(c) } else { c };
-                                        ui.selectable_value(&mut idx, i, choice_text);
-                                    }
-                                });
+                                let r = crate::widgets::value_box(egui::ComboBox::from_id_salt(("pc", tid.0, slot, p.id)))
+                                    .selected_text(selected_text)
+                                    .show_ui(ui, |ui| {
+                                        for (i, c) in p.choices.iter().enumerate() {
+                                            let choice_text = if localize_params { crate::localization::text(c) } else { c };
+                                            ui.selectable_value(&mut idx, i, choice_text);
+                                        }
+                                    });
                                 x = idx as f32;
                                 // An Alt-click (Option-click on a Mac) returns the choice to its
                                 // default, as on the sliders, instead of opening the list.

@@ -155,7 +155,7 @@ pub(crate) fn theme_with(mut theme: ThemeDef, look: &CustomLook) -> ThemeDef {
     theme
 }
 
-fn pinned(theme: &ThemeDef, mode: Mode, token: ColorToken, color: Color32) -> Result<ThemeDef, String> {
+pub(crate) fn pinned(theme: &ThemeDef, mode: Mode, token: ColorToken, color: Color32) -> Result<ThemeDef, String> {
     craft_theme::edit::apply(theme, &Edit::SetPin { slot: PinSlot::theme(), mode, token, color: to_rgba(color) }).map_err(|e| e.to_string())
 }
 
@@ -444,7 +444,7 @@ pub(crate) fn params_doc(id: &str) -> Option<&'static str> {
             " and `id` is null for what a reset leaves of a look, and \"soundcraft\" once no custom colour is left"
         ),
         "ui.plugin_skin" => concat!(
-            "{plugin?: \"eq_7band\", skin?: \"flat\"|\"stock\"|\"metal\"|\"hardware\"|\"preferences\"} — set how the windows of ",
+            "{plugin?: \"eq_7band\"|\"compressor\", skin?: \"flat\"|\"stock\"|\"metal\"|\"hardware\"|\"preferences\"} — set how the windows of ",
             "`plugin` look, or without it those of every built-in plugin without a skin of its own; \"preferences\" takes a ",
             "plugin's own away. Without `skin` it reads. Reply: {plugin, skin, same_as_preferences}, or {skin}"
         ),
@@ -530,7 +530,7 @@ fn set_color(app: &mut SoundApp, p: &Value) -> Result<Value, String> {
     }
     let look = &app.ui.custom_look;
     // Not refused: a pair below its minimum is the user's call. Said, so an agent can tell the user too.
-    let theme = theme_with(crate::theme::builtin_theme(), look);
+    let theme = crate::theme::controls_follow_panel(theme_with(crate::theme::builtin_theme(), look));
     let warnings = new_warnings(mode, failing_pairs(&resolve(&theme, mode)));
     let warnings: Vec<Value> = warnings_for(token, &warnings)
         .map(|(other, w)| json!({"with": other.path(), "ratio": (w.ratio * 100.0).round() / 100.0, "minimum": w.minimum}))

@@ -12,6 +12,7 @@ use soundcraft_model::{BitDepthSetting, BusId, Clip, ClipContent, ClipId, GroupI
 use soundcraft_time::Samples;
 use std::sync::Arc;
 
+mod aaf_export;
 mod audiosuite;
 pub mod delete_playlists;
 mod files;
@@ -222,6 +223,8 @@ pub enum Dialog {
     SaveChanges {
         then: (String, Value),
     },
+    AafExport(aaf_export::AafExport),
+    AafExported(aaf_export::AafExported),
     /// `load`ed a track preset too old to describe its audio: whether to use what this session has under its ids.
     OldPreset {
         load: (String, Value),
@@ -442,6 +445,8 @@ impl Dialogs {
             Dialog::DeleteTracks { .. } => "delete_tracks",
             Dialog::DeletePlaylists { .. } => "delete_unused_playlists",
             Dialog::PathPrompt { .. } => "path",
+            Dialog::AafExport(_) => "aaf_export",
+            Dialog::AafExported(_) => "aaf_exported",
             Dialog::Number { .. } => "number",
             Dialog::TempoChange { .. } => "tempo_change",
             Dialog::KeyChange { .. } => "key_change",
@@ -795,6 +800,11 @@ impl Dialogs {
         self.after_save.take_if(|(then, _)| then == id);
     }
 
+    /// Drops what was to follow a save chosen in `SaveChanges`; whether there was anything.
+    pub(crate) fn stay_after_save(&mut self) -> bool {
+        self.after_save.take().is_some()
+    }
+
     /// Open the dialog for a command; false when it opens none: the command has no dialog, or nothing to show in it, or
     /// must wait for the take being recorded (running it then says why). A pending Save-then-continue action is then left
     /// in place.
@@ -835,6 +845,7 @@ impl Dialogs {
                 return self.open_clear(e, ed.selected_clips.clone(), ed.selected_sources.clone());
             }
             "clip.unloop" => Dialog::Unloop { clips: unloop_clips },
+            "file.export_aaf" => Dialog::AafExport(aaf_export::AafExport::new(e, &home)),
             "track.delete" => return self.open_delete_tracks(e, e.target_tracks()),
             // The command says why there is nothing to scroll to.
             "track.scroll_to" if e.session().tracks.is_empty() => return false,
@@ -1116,7 +1127,7 @@ fn import_folder(app: &mut SoundApp, ui: &mut egui::Ui) -> Option<std::path::Pat
         return None;
     }
     let shown = chosen.as_ref().map_or_else(|| text("The session's folder").to_owned(), |f| f.display().to_string());
-    egui::ComboBox::from_label(text("Copy to")).selected_text(shown).width(300.0).truncate().show_ui(ui, |ui| {
+    crate::widgets::value_box(egui::ComboBox::from_label(text("Copy to"))).selected_text(shown).width(300.0).truncate().show_ui(ui, |ui| {
         ui.selectable_value(chosen, None, text("The session's folder"));
         for folder in folders {
             ui.selectable_value(chosen, Some(folder.clone()), folder.display().to_string());
@@ -1132,7 +1143,7 @@ fn import_folder(_: &mut SoundApp, _: &mut egui::Ui) -> Option<std::path::PathBu
 
 fn bit_depth_combo(ui: &mut egui::Ui, bit_depth: &mut String) {
     let selected = crate::localized_format!("{b}-bit", b = bit_depth);
-    egui::ComboBox::from_label(crate::localization::text("Bit Depth")).selected_text(selected).show_ui(ui, |ui| {
+    crate::widgets::value_box(egui::ComboBox::from_label(crate::localization::text("Bit Depth"))).selected_text(selected).show_ui(ui, |ui| {
         for b in ["16", "24", "32f"] {
             ui.selectable_value(bit_depth, b.to_string(), crate::localized_format!("{b}-bit", b = b));
         }
@@ -1473,6 +1484,7 @@ fn dialog_title(d: &Dialog) -> &str {
         Dialog::NewSession { .. } => "New Session",
         Dialog::TrackBounce(_) => "Bounce Tracks to Audio",
         Dialog::Bounce { .. } => "Bounce Mix",
+        Dialog::AafExport(_) | Dialog::AafExported(_) => "Export AAF",
         Dialog::ClipGain { .. } => "Clip Gain",
         Dialog::ScrollToTrack(_) => "Scroll to Track",
         Dialog::RenameTrack { .. } => "Rename Track",
@@ -1657,23 +1669,27 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
             Dialog::Bounce { path, format, bit_depth, sample_rate, normalize, dither } => {
                 bounce_file_row(app, ui, path, format);
                 ui.horizontal(|ui| {
-                    egui::ComboBox::from_label(crate::localization::text("Format")).selected_text(format.container().name()).show_ui(ui, |ui| {
-                        for &f in EncodeFormat::ALL {
-                            ui.selectable_value(format, f, f.container().name());
-                        }
-                    });
+                    crate::widgets::value_box(egui::ComboBox::from_label(crate::localization::text("Format")))
+                        .selected_text(format.container().name())
+                        .show_ui(ui, |ui| {
+                            for &f in EncodeFormat::ALL {
+                                ui.selectable_value(format, f, f.container().name());
+                            }
+                        });
                     bit_depth_combo(ui, bit_depth);
                 });
                 ui.horizontal(|ui| {
                     let label = ui.label(crate::localization::text("Sample Rate"));
-                    let presets = egui::ComboBox::from_id_salt("bounce_sample_rate").selected_text(format!("{sample_rate} Hz")).show_ui(ui, |ui| {
-                        for rate in soundcraft_time::SampleRate::COMMON {
-                            ui.selectable_value(sample_rate, rate, format!("{rate} Hz"));
-                        }
-                    });
+                    let presets = crate::widgets::value_box(egui::ComboBox::from_id_salt("bounce_sample_rate"))
+                        .selected_text(format!("{sample_rate} Hz"))
+                        .show_ui(ui, |ui| {
+                            for rate in soundcraft_time::SampleRate::COMMON {
+                                ui.selectable_value(sample_rate, rate, format!("{rate} Hz"));
+                            }
+                        });
                     presets.response.labelled_by(label.id);
                     let custom = ui.label(crate::localization::text("Custom"));
-                    ui.add(egui::DragValue::new(sample_rate).range(8_000..=768_000).suffix(" Hz")).labelled_by(custom.id);
+                    ui.add(crate::widgets::value_box(egui::DragValue::new(sample_rate)).range(8_000..=768_000).suffix(" Hz")).labelled_by(custom.id);
                 });
                 crate::widgets::checkbox(ui, normalize, crate::localization::text("Normalize to -0.1 dBFS"));
                 // 32-bit float keeps every sample as it is: there is nothing to dither. Disabled in place, not in a
@@ -1978,6 +1994,8 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
                     });
                 }
             }
+            Dialog::AafExport(form) => action = form.show(app, ui, enter),
+            Dialog::AafExported(done) => keep &= !done.show(ui, enter),
         }
     };
     // Hosted forms handle their own keys. Strip Silence keeps its layer for deciding which Enter can remove audio.
@@ -2065,7 +2083,13 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
     let mut done = false;
     let saving = action.as_ref().is_some_and(|(cmd, _)| cmd.starts_with("session.save"));
     if let Some((cmd, params)) = action {
-        (keep, done) = submit_dialog(app, ctx, &mut d, &cmd, params);
+        if cmd == "file.export_aaf" {
+            let result = run_then(app, &cmd, params, crate::opening::run);
+            done = result.is_ok();
+            keep = aaf_export::finish(app, &mut d, result);
+        } else {
+            (keep, done) = submit_dialog(app, ctx, &mut d, &cmd, params);
+        }
     }
     // A publication began before the save: it is refused, so what waited on it is dropped. Say so.
     if saving && crate::bounce::publishing(app) && app.dialogs.after_save.take().is_some() {
@@ -2428,7 +2452,7 @@ fn group_attribute_presets(app: &mut SoundApp, ui: &mut egui::Ui, flags: &mut [b
         ui.ctx().memory(|m| m.data.get_temp::<(String, Vec<bool>)>(shown_key)).filter(|(_, was)| was.as_slice() == &*flags).map(|(n, _)| n);
     let mut chosen = None;
     // The folder is read when the list opens and kept while it stays open, not every frame.
-    let open = egui::ComboBox::from_label(crate::localization::text("Attribute preset"))
+    let open = crate::widgets::value_box(egui::ComboBox::from_label(crate::localization::text("Attribute preset")))
         .selected_text(shown.clone().unwrap_or_else(|| crate::localization::text("None").to_owned()))
         .show_ui(ui, |ui| {
             let names: Vec<String> = ui.ctx().memory(|m| m.data.get_temp(list_key)).unwrap_or_else(|| attribute_preset_names(&dir));

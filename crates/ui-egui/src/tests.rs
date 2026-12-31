@@ -1425,10 +1425,11 @@ fn set_player_installs_live_plugins_and_none_clears_them() {
 #[test]
 fn playback_is_told_which_plugin_windows_opened_and_closed() {
     let (a, b) = (TrackId(1), TrackId(2));
-    let changes = |before: &[_], now: &[_]| super::app::watch_changes(before, now).into_iter().collect::<Vec<_>>();
+    let changes = super::app::watch_changes;
     assert_eq!(changes(&[], &[(a, 0), (b, 3), (a, 2)]), [(a, 0b101), (b, 0b1000)]);
     assert_eq!(changes(&[(a, 0), (b, 3), (a, 2)], &[(b, 3), (a, 2)]), [(a, 0b100)], "one of two on a track closed");
     assert_eq!(changes(&[(a, 2), (b, 3)], &[(b, 3)]), [(a, 0)], "the track's last one closed");
+    assert_eq!(changes(&[(b, 0)], &[(a, 0)]), [(b, 0), (a, 1)], "a closed one makes room first");
 }
 
 /// A device change retires the old player before it opens the new device: on ASIO the old player is

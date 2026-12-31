@@ -6,6 +6,7 @@
 #[path = "../../../clap-host/tests/common/mod.rs"]
 pub(crate) mod common;
 
+mod aaf_export_dialog;
 mod appearance;
 mod audio_device;
 mod audio_load;

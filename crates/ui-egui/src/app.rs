@@ -138,6 +138,10 @@ impl SoundApp {
             autosave_dir: None,
             fallback_take_dir: None,
             autosaver: None,
+            unanswering: None,
+            unasked: Vec::new(),
+            stayed_open_for: Default::default(),
+            bounce_unasked: None,
             autosaved_rev: 0,
             late_copy: crate::LateCopy::None,
             recovery_retention: crate::RecoveryRetention::Normal,
@@ -301,6 +305,7 @@ impl SoundApp {
             track_bounce: None,
             freeze: None,
             freeze_storing: false,
+            freeze_unasked: None,
             stems: None,
             imports: import::Imports::default(),
             work: crate::work::Works::default(),
@@ -373,6 +378,7 @@ impl SoundApp {
             watch_inserts(&player, &[], &self.shown_plugin_windows);
             self.last_audition_rev = self.engine.auditions_rev();
             self.player = Some(player);
+            self.ready_to_read_settings();
             // The new player's MIDI output starts with no ports.
             self.applied_midi_output = None;
         }
@@ -585,6 +591,7 @@ impl SoundApp {
         // over are read from the player's instances and stored by track and slot, so they must
         // be the instances of the plugins the session has there, not of ones just replaced.
         self.await_output();
+        self.say_unasked_settings();
         // While hidden the pointer state is stale (see above): a held audition ends.
         self.follow_auditions(!hidden && ctx.input(|i| i.pointer.any_down()));
         // Auditions go after the session that has their track.
@@ -1021,13 +1028,17 @@ fn watch_inserts(player: &Player, before: &[(TrackId, usize)], now: &[(TrackId, 
 }
 
 /// The tracks whose open plugin windows differ between `before` and `now`, with the slots open now, one bit each.
-pub(crate) fn watch_changes(before: &[(TrackId, usize)], now: &[(TrackId, usize)]) -> std::collections::BTreeMap<TrackId, u32> {
+/// Tracks with none left come first: playback watches only so many, and their places are free for the others then.
+pub(crate) fn watch_changes(before: &[(TrackId, usize)], now: &[(TrackId, usize)]) -> Vec<(TrackId, u32)> {
     let slots_of = |windows: &[(TrackId, usize)], track| {
         let bits = windows.iter().filter(|(t, _)| *t == track).filter_map(|(_, slot)| 1u32.checked_shl(u32::try_from(*slot).ok()?));
         bits.fold(0, |slots, bit| slots | bit)
     };
-    let tracks = before.iter().chain(now).map(|(track, _)| *track);
-    tracks.filter(|t| slots_of(now, *t) != slots_of(before, *t)).map(|t| (t, slots_of(now, t))).collect()
+    let tracks: std::collections::BTreeSet<TrackId> = before.iter().chain(now).map(|(track, _)| *track).collect();
+    let changed = tracks.into_iter().filter(|t| slots_of(now, *t) != slots_of(before, *t));
+    let mut changes: Vec<_> = changed.map(|t| (t, slots_of(now, t))).collect();
+    changes.sort_by_key(|(_, slots)| *slots != 0);
+    changes
 }
 
 /// The status line's message as a polite live region while it is one a feature asked screen

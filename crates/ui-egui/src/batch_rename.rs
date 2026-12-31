@@ -222,7 +222,7 @@ impl BatchRename {
                     count(ui, "Increment", &mut self.increment, u64::MAX);
                     ui.horizontal(|ui| {
                         let label = ui.label(text("Places"));
-                        ui.add(egui::DragValue::new(&mut self.places).range(1..=20)).labelled_by(label.id);
+                        ui.add(crate::widgets::value_box(egui::DragValue::new(&mut self.places)).range(1..=20)).labelled_by(label.id);
                     });
                     field(ui, "Separator", &mut self.separator);
                 });
@@ -272,7 +272,7 @@ fn count(ui: &mut egui::Ui, label: &str, value: &mut u64, max: u64) {
     ui.horizontal(|ui| {
         let label = text(label);
         let lbl = ui.label(label);
-        ui.add(egui::DragValue::new(value).range(0..=max)).labelled_by(lbl.id);
+        ui.add(crate::widgets::value_box(egui::DragValue::new(value)).range(0..=max)).labelled_by(lbl.id);
     });
 }
 
