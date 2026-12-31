@@ -1002,24 +1002,19 @@ pub fn draw_lane(app: &mut SoundApp, painter: &Painter, s: &Session, clips: &[&C
                 break 'thumbs;
             }
             let p = painter.with_clip_rect(vis);
+            let colours = crate::theme::Tokens::current().video;
             let Some(v) = s.video(source) else {
                 p.text(
                     vis.center(),
                     egui::Align2::CENTER_CENTER,
                     crate::localization::text("movie missing from session"),
                     regular(10.0),
-                    Color32::from_rgb(220, 120, 120),
+                    colours.missing,
                 );
                 break 'thumbs;
             };
             if !on {
-                p.text(
-                    vis.center(),
-                    egui::Align2::CENTER_CENTER,
-                    crate::localization::text("Video Track Offline"),
-                    regular(10.0),
-                    Color32::from_gray(170),
-                );
+                p.text(vis.center(), egui::Align2::CENTER_CENTER, crate::localization::text("Video Track Offline"), regular(10.0), colours.message);
                 break 'thumbs;
             }
             if let Some(why) = &v.offline {
@@ -1028,7 +1023,7 @@ pub fn draw_lane(app: &mut SoundApp, painter: &Painter, s: &Session, clips: &[&C
                     egui::Align2::CENTER_CENTER,
                     crate::localized_format!("media offline: {why}", why = crate::localization::text(why)),
                     regular(10.0),
-                    Color32::from_rgb(220, 120, 120),
+                    colours.missing,
                 );
                 break 'thumbs;
             }
@@ -1039,7 +1034,7 @@ pub fn draw_lane(app: &mut SoundApp, painter: &Painter, s: &Session, clips: &[&C
                     egui::Align2::CENTER_CENTER,
                     crate::localized_format!("media offline: {e}", e = crate::localization::text(e)),
                     regular(10.0),
-                    Color32::from_rgb(220, 120, 120),
+                    colours.missing,
                 );
                 app.video.retry_open(&ctx, key, &v.path);
                 break 'thumbs;
@@ -1066,7 +1061,7 @@ pub fn draw_lane(app: &mut SoundApp, painter: &Painter, s: &Session, clips: &[&C
                         p.image(tex.id(), Rect::from_min_max(full.min, pos2(r.max.x, full.max.y)), uv, Color32::WHITE);
                     }
                     None => {
-                        p.rect_filled(r.shrink(1.0), 0.0, Color32::from_rgb(24, 24, 26));
+                        p.rect_filled(r.shrink(1.0), 0.0, colours.thumb);
                     }
                 }
                 p.line_segment([pos2(tx, body.min.y), pos2(tx, body.max.y)], egui::Stroke::new(1.0, Color32::from_black_alpha(160)));
