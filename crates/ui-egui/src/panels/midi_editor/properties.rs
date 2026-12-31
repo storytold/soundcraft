@@ -78,30 +78,44 @@ pub(super) fn window(app: &mut SoundApp, ctx: &egui::Context, cid: ClipId) {
                     ui.end_row();
                     resp
                 }
-                field_focused |= craft_ui::runtime::focus::has(
-                    ctx,
-                    field(ui, crate::localization::text("Start (ticks)"), crate::controls::Number::new(&mut v.start).range(0..=i64::MAX)).id,
+                fn number_field(ui: &mut egui::Ui, label: &str, value: impl egui::Widget, focused: &mut bool) {
+                    let resp = field(ui, label, value);
+                    *focused |= craft_ui::runtime::focus::has(ui.ctx(), resp.id) || crate::controls::number_escaped(&resp);
+                }
+                number_field(
+                    ui,
+                    crate::localization::text("Start (ticks)"),
+                    crate::controls::Number::new(&mut v.start).range(0..=i64::MAX),
+                    &mut field_focused,
                 );
                 let pitch = egui::DragValue::new(&mut v.pitch)
                     .range(0..=127)
                     .custom_formatter(|p, _| soundcraft_midi::note_name(p as u8))
                     .custom_parser(pitch_of);
                 field(ui, crate::localization::text("Pitch"), pitch);
-                field_focused |= craft_ui::runtime::focus::has(
-                    ctx,
-                    field(ui, crate::localization::text("Velocity"), crate::controls::Number::new(&mut v.velocity).range(1..=127)).id,
+                number_field(
+                    ui,
+                    crate::localization::text("Velocity"),
+                    crate::controls::Number::new(&mut v.velocity).range(1..=127),
+                    &mut field_focused,
                 );
-                field_focused |= craft_ui::runtime::focus::has(
-                    ctx,
-                    field(ui, crate::localization::text("Release Velocity"), crate::controls::Number::new(&mut v.release_velocity).range(0..=127)).id,
+                number_field(
+                    ui,
+                    crate::localization::text("Release Velocity"),
+                    crate::controls::Number::new(&mut v.release_velocity).range(0..=127),
+                    &mut field_focused,
                 );
-                field_focused |= craft_ui::runtime::focus::has(
-                    ctx,
-                    field(ui, crate::localization::text("Length (ticks)"), crate::controls::Number::new(&mut v.length).range(1..=i64::MAX)).id,
+                number_field(
+                    ui,
+                    crate::localization::text("Length (ticks)"),
+                    crate::controls::Number::new(&mut v.length).range(1..=i64::MAX),
+                    &mut field_focused,
                 );
-                field_focused |= craft_ui::runtime::focus::has(
-                    ctx,
-                    field(ui, crate::localization::text("Channel"), crate::controls::Number::new(&mut v.channel).range(1..=16)).id,
+                number_field(
+                    ui,
+                    crate::localization::text("Channel"),
+                    crate::controls::Number::new(&mut v.channel).range(1..=16),
+                    &mut field_focused,
                 );
             });
             ui.horizontal(|ui| {

@@ -42,32 +42,50 @@ fn column_widths(ui: &mut Ui, s: &soundcraft_model::Session, avail: f32) -> Colu
     let header_w = |label: &str| measure_body(egui::RichText::new(crate::localization::text(label)).strong().into());
 
     let counter = s.edit.main_counter;
-    let selection_rank = |start: soundcraft_time::Samples, span: soundcraft_time::Samples| {
-        if counter == soundcraft_time::TimeFormat::BarsBeats {
-            let t0 = s.tempo.samples_to_ticks(start, s.sample_rate);
-            let t1 = s.tempo.samples_to_ticks(start.saturating_add(span), s.sample_rate);
-            let m = s.tempo.meter_at_tick(t0);
-            let d = t1.saturating_sub(t0).max(0);
-            let tpb = m.ticks_per_bar().max(1);
-            (d / tpb, (d % tpb) / m.ticks_per_beat().max(1))
-        } else {
-            (span, 0)
-        }
+    let bars_beats_len = |start: soundcraft_time::Samples, span: soundcraft_time::Samples| {
+        let t0 = s.tempo.samples_to_ticks(start, s.sample_rate);
+        let t1 = s.tempo.samples_to_ticks(start.saturating_add(span), s.sample_rate);
+        let m = s.tempo.meter_at_tick(t0);
+        let d = t1.saturating_sub(t0).max(0);
+        let tpb = m.ticks_per_bar().max(1);
+        let beat = m.ticks_per_beat().max(1);
+        let rem = d % tpb;
+        (d / tpb, rem / beat, rem % beat)
     };
 
     let mut max_num = 1u32;
-    let mut max_pos = s.sample_rate.samples(3600.0);
-    let mut longest_selection: Option<(soundcraft_time::Samples, soundcraft_time::Samples, (i64, i64))> = None;
+    let baseline_pos = s.sample_rate.samples(3600.0);
+    let mut max_pos = baseline_pos;
+    let baseline_bb = s.tempo.bar_beat_at(baseline_pos, s.sample_rate);
+    let mut loc_neg = baseline_bb.bar < 0;
+    let mut loc_bars = baseline_bb.bar.unsigned_abs();
+    let mut loc_beats = baseline_bb.beat;
+    let mut loc_ticks = baseline_bb.tick;
+    let (mut len_bars, mut len_beats, mut len_ticks) = bars_beats_len(0, s.sample_rate.samples(60.0));
+    let mut longest_selection: Option<(soundcraft_time::Samples, soundcraft_time::Samples)> = None;
+    let mut has_selection = false;
     let mut has_none = false;
     let mut tracks = Vec::new();
     for m in &s.markers {
         max_num = max_num.max(m.number);
         max_pos = max_pos.max(m.start);
+        if counter == soundcraft_time::TimeFormat::BarsBeats {
+            let bb = s.tempo.bar_beat_at(m.start, s.sample_rate);
+            loc_neg |= bb.bar < 0;
+            loc_bars = loc_bars.max(bb.bar.unsigned_abs());
+            loc_beats = loc_beats.max(bb.beat);
+            loc_ticks = loc_ticks.max(bb.tick);
+        }
         if m.kind == soundcraft_model::MarkerKind::Selection {
+            has_selection = true;
             let span = m.end.saturating_sub(m.start).max(0);
-            let rank = selection_rank(m.start, span);
-            if longest_selection.is_none_or(|(_, _, best)| rank >= best) {
-                longest_selection = Some((m.start, span, rank));
+            if counter == soundcraft_time::TimeFormat::BarsBeats {
+                let (b, bt, tk) = bars_beats_len(m.start, span);
+                len_bars = len_bars.max(b);
+                len_beats = len_beats.max(bt);
+                len_ticks = len_ticks.max(tk);
+            } else if longest_selection.is_none_or(|(_, best)| span >= best) {
+                longest_selection = Some((m.start, span));
             }
         }
         has_none |= m.kind == soundcraft_model::MarkerKind::None;
@@ -86,20 +104,33 @@ fn column_widths(ui: &mut Ui, s: &soundcraft_model::Session, avail: f32) -> Colu
     let num = header_w("#").max(measure_btn(&num_sample));
 
     // Representative width for the active counter format, widened for any longer position or selection in the session.
-    let sample_pos = s.format_position(max_pos, counter);
+    // For Bars|Beats, measure a synthetic sample combining the independent maxima of bars, beats, and ticks so a row
+    // with more beat digits (e.g. `22| 11| 000` in 12/8) never overflows a column sized for `25| 1| 000`.
+    let sample_pos = if counter == soundcraft_time::TimeFormat::BarsBeats {
+        format!("{}{loc_bars}| {loc_beats}| {loc_ticks:03}", if loc_neg { "-" } else { "" })
+    } else {
+        s.format_position(max_pos, counter)
+    };
     let loc = header_w("Location").max(measure_body(egui::RichText::new(sample_pos).font(mono(11.0)).into()));
 
-    let len = if let Some((start, span, _)) = longest_selection {
-        let baseline = soundcraft_time::format_length(0, s.sample_rate.samples(60.0), counter, s.sample_rate, &s.tempo, s.frame_rate);
-        let longest = soundcraft_time::format_length(start, span, counter, s.sample_rate, &s.tempo, s.frame_rate);
+    let len = if has_selection {
         let measure_len = |text| measure_body(egui::RichText::new(text).font(mono(11.0)).into());
-        header_w("Length").max(measure_len(baseline)).max(measure_len(longest))
+        if counter == soundcraft_time::TimeFormat::BarsBeats {
+            let sample_len = format!("{len_bars}| {len_beats}| {len_ticks:03}");
+            header_w("Length").max(measure_len(sample_len))
+        } else if let Some((start, span)) = longest_selection {
+            let baseline = soundcraft_time::format_length(0, s.sample_rate.samples(60.0), counter, s.sample_rate, &s.tempo, s.frame_rate);
+            let longest = soundcraft_time::format_length(start, span, counter, s.sample_rate, &s.tempo, s.frame_rate);
+            header_w("Length").max(measure_len(baseline)).max(measure_len(longest))
+        } else {
+            header_w("Length")
+        }
     } else {
         header_w("Length")
     };
 
     let mut kind = header_w("Type").max(measure_body(crate::localization::text("marker").into()));
-    if longest_selection.is_some() {
+    if has_selection {
         kind = kind.max(measure_body(crate::localization::text("selection").into()));
     }
     if has_none {

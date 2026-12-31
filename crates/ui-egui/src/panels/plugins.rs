@@ -507,7 +507,7 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
 /// The transport keys still reach the shortcuts then, as with the session view focused (#2007).
 pub(crate) fn plugin_window_has_keyboard(app: &SoundApp, ctx: &egui::Context) -> bool {
     // A text field types the space; an open menu or choice list keeps its keys.
-    if ctx.text_edit_focused() || egui::Popup::is_any_open(ctx) {
+    if ctx.text_edit_focused() || crate::framework::any_popup_open(ctx) {
         return false;
     }
     let Some(layer) = ctx.memory(|m| m.focused()).and_then(|id| ctx.read_response(id)).map(|r| r.layer_id) else {

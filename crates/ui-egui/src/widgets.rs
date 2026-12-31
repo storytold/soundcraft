@@ -1856,9 +1856,15 @@ pub fn context_menu_by_key(resp: &Response) -> bool {
 }
 
 /// `Ui::menu_button` for a menu with a text field in it: a click inside leaves the menu open, so the field can be typed
-/// in. Its items close it themselves (`Ui::close`).
+/// in. Its items close it themselves (`Ui::close`). While a Craft popup opened from that field (its right-click edit
+/// menu) is up, clicks outside this popup's rect are ignored so rows extending past its edge run without closing it.
 pub fn menu_with_a_field<R>(ui: &mut egui::Ui, label: &str, items: impl FnOnce(&mut egui::Ui) -> R) -> egui::InnerResponse<Option<R>> {
-    let stays = egui::containers::menu::MenuConfig::new().close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
+    let close = if crate::framework::craft_popup_open(ui.ctx()) {
+        egui::PopupCloseBehavior::IgnoreClicks
+    } else {
+        egui::PopupCloseBehavior::CloseOnClickOutside
+    };
+    let stays = egui::containers::menu::MenuConfig::new().close_behavior(close);
     let (response, menu) = egui::containers::menu::MenuButton::new(label).config(stays).ui(ui, items);
     egui::InnerResponse::new(menu.map(|menu| menu.inner), response)
 }

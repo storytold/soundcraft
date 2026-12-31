@@ -1143,9 +1143,13 @@ fn path_prompt_form(
 ) -> Option<(String, Value)> {
     let label = if key == "dir" { crate::localization::text("Folder path") } else { crate::localization::text("File path") };
     let field = ui.add(crate::controls::Input::new(path).desired_width(420.0));
-    // Craft can route Enter to the field before the dialog sees it. Ignore the key that opened the prompt.
-    let enter =
-        enter || !first_frame && field.has_focus() && crate::widgets::fresh_press(ui.ctx(), |key, mods| key == egui::Key::Enter && mods.is_none());
+    // Craft can route Enter to the field before the dialog sees it. Ignore the key that opened the prompt,
+    // and leave Enter to any open popup (such as the field's own edit menu).
+    let enter = enter
+        || !first_frame
+            && !crate::framework::any_popup_open(ui.ctx())
+            && field.has_focus()
+            && crate::widgets::fresh_press(ui.ctx(), |key, mods| key == egui::Key::Enter && mods.is_none());
     // The path takes the focus as the dialog opens: Enter in it follows the dialog's Enter rule (it never replaces
     // another session), where a focused Replace button would take Enter as a click.
     if !focus_is_in_dialog(ui.ctx(), ui.layer_id()) {
@@ -2620,10 +2624,13 @@ pub(crate) fn focus_is_on_layer(ctx: &egui::Context, layer: egui::LayerId) -> bo
     ctx.memory(|m| m.focused()).is_some_and(|id| ctx.read_response(id).is_none_or(|r| r.layer_id == layer))
 }
 
-/// `focus_is_on_layer` for a dialog's window: also true while a list one of its controls opened is up. The list is a
-/// layer of its own above the window, and keeps the focus until it closes.
+/// `focus_is_on_layer` for a dialog's window: also true while a list or edit menu one of its controls opened is up,
+/// including on the pass a Craft menu opens and moves focus to a foreground layer above `window` (before
+/// `craft_popup_open` sees it on the next pass).
 fn focus_is_in_dialog(ctx: &egui::Context, window: egui::LayerId) -> bool {
-    egui::Popup::is_any_open(ctx) || focus_is_on_layer(ctx, window)
+    crate::framework::any_popup_open(ctx)
+        || focus_is_on_layer(ctx, window)
+        || ctx.memory(|m| m.focused()).is_some_and(|id| ctx.read_response(id).is_some_and(|r| r.layer_id.order > window.order))
 }
 
 /// Whether this pass's only Enter or Space presses are a held key's repeats, which egui takes as clicks on the focused

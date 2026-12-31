@@ -972,6 +972,7 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
         // ownership before drawing so Enter in Search cannot also apply and close the window.
         let typing = crate::framework::widget_has_keyboard(&keys);
         let craft_popup_was_open = crate::framework::craft_popup_open(&keys);
+        let had_own_focus = keys.memory(|m| m.focused()).is_some_and(|id| keys.read_response(id).is_some_and(|r| r.layer_id == ui.layer_id()));
         let (_, own_focus) = craft_ui::runtime::focus::focus_in_run(&keys, || {
             ui.horizontal(|ui| {
                 let (icon_rect, _) = ui.allocate_exact_size(vec2(18.0, 18.0), egui::Sense::hover());
@@ -1041,8 +1042,11 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
         });
         let popup_open = keys.any_popup_open() || craft_popup_was_open;
         app.preferences.popup_open = keys.any_popup_open();
-        // A focused Craft text or number field takes Escape before window intents see it.
-        let own_field_escape = own_focus.is_some() && !popup_open && !popup_was_open && !craft_ui::runtime::keys::escape_places(&keys).is_empty();
+        // A focused Craft text or number field takes Escape before window intents see it (and may surrender focus during the pass).
+        let own_field_escape = (own_focus.is_some() || had_own_focus || crate::controls::number_escaped_on_layer(&keys, ui.layer_id()))
+            && !popup_open
+            && !popup_was_open
+            && !craft_ui::runtime::keys::escape_places(&keys).is_empty();
         esc = crate::framework::escape_pressed(&keys) || own_field_escape;
         if esc && !popup_was_open && !craft_popup_was_open {
             keys.memory_mut(egui::Memory::stop_text_input);
@@ -1434,7 +1438,7 @@ fn control_ui(ui: &mut egui::Ui, page: PreferencesPage, section: &str, index: us
             });
         }
         Control::MidiNoteCompensation => {
-            ui.checkbox(&mut draft.midi_note_compensation, label("MIDI Notes and Controllers"));
+            crate::widgets::checkbox(ui, &mut draft.midi_note_compensation, crate::localization::text("MIDI Notes and Controllers"));
         }
         Control::SendsDefault => {
             crate::controls::Picker::labelled(id, label("Sends Default to"))
@@ -1446,27 +1450,31 @@ fn control_ui(ui: &mut egui::Ui, page: PreferencesPage, section: &str, index: us
                 });
         }
         Control::SrcQuality => {
-            egui::ComboBox::new(id, label("Sample Rate Conversion Quality"))
+            crate::controls::Picker::labelled(id, label("Sample Rate Conversion Quality"))
                 .selected_text(crate::localization::text(src_quality_label(draft.src_quality)))
                 .show_ui(ui, |ui| {
                     for q in soundcraft_dsp::offline::SrcQuality::ALL {
-                        ui.selectable_value(&mut draft.src_quality, q, crate::localization::text(src_quality_label(q)));
+                        ui.choose(&mut draft.src_quality, q, crate::localization::text(src_quality_label(q)));
                     }
                 });
         }
         Control::LoopRecordNewPlaylists => {
-            ui.checkbox(&mut draft.loop_record_new_playlists, label("Create New Playlists when Loop Recording"));
+            crate::widgets::checkbox(ui, &mut draft.loop_record_new_playlists, crate::localization::text("Create New Playlists when Loop Recording"));
         }
         Control::GlobalMidiOffset => {
             // Within ±10,000 samples, as `event.midi_track_offsets` keeps it.
             let limit = soundcraft_mix::GLOBAL_MIDI_OFFSET_LIMIT;
             ui.horizontal(|ui| {
-                let caption = ui.label(label("Global MIDI Playback Offset"));
-                ui.add(egui::DragValue::new(&mut draft.midi_offset).range(-limit..=limit).suffix(crate::localization::text(" samples")))
-                    .labelled_by(caption.id)
-                    .on_hover_text(crate::localization::text(
-                        "Every MIDI and instrument track plays this many samples later (earlier when negative), on top of its own MIDI Track Offset. Saved with the session; live MIDI input is not delayed.",
-                    ));
+                let caption = ui.caption(label("Global MIDI Playback Offset"));
+                ui.add(
+                    crate::controls::Number::new(&mut draft.midi_offset)
+                        .range(-limit..=limit)
+                        .unit(crate::localization::text(" samples")),
+                )
+                .labelled_by(caption.id)
+                .on_hover_text(crate::localization::text(
+                    "Every MIDI and instrument track plays this many samples later (earlier when negative), on top of its own MIDI Track Offset. Saved with the session; live MIDI input is not delayed.",
+                ));
             });
         }
         Control::Check(text) => {
@@ -2307,31 +2315,63 @@ mod tests {
         assert!(harness.state().ui.show_preferences);
     }
 
-    /// One Escape closes Preferences and discards pending changes from its Search field or Levels of Undo.
+    /// One Escape closes Preferences and discards pending changes from its Search field, Levels of Undo,
+    /// or Global MIDI Playback Offset (including with RootEnv::escape_leaves_fields enabled via before_input).
     #[test]
     fn escape_closes_preferences_from_search_and_levels_of_undo() {
-        let mut harness = preferences_harness(egui::vec2(1280.0, 1000.0));
-        harness.run_steps(4);
-        harness.get_by_role_and_label(egui::accesskit::Role::TextInput, "Search").focus();
-        harness.run_steps(3);
-        harness.event(egui::Event::Text("undo".into()));
-        harness.run_steps(2);
-        harness.key_press(Key::Escape);
-        harness.run_steps(3);
-        assert!(!harness.state().ui.show_preferences, "Escape closes Preferences from Search");
+        for with_before_input in [false, true] {
+            let step = |h: &mut Harness<'_, SoundApp>, count: usize| {
+                for _ in 0..count {
+                    if with_before_input {
+                        let raw = h.input().clone();
+                        let ctx = h.ctx.clone();
+                        h.state_mut().before_input(&ctx, &raw);
+                    }
+                    h.step();
+                }
+            };
+            let build = |page: PreferencesPage| {
+                let mut harness = preferences_harness(egui::vec2(1280.0, 1000.0));
+                harness.state_mut().ui.preferences_page = page;
+                harness
+            };
 
-        let mut harness = preferences_harness(egui::vec2(1280.0, 1000.0));
-        let before = harness.state().ui.undo_levels;
-        harness.state_mut().ui.preferences_page = PreferencesPage::Editing;
-        harness.run_steps(4);
-        harness.get_by_role_and_label(egui::accesskit::Role::SpinButton, "Levels of Undo").focus();
-        harness.run_steps(3);
-        harness.event(egui::Event::Text("42".into()));
-        harness.run_steps(2);
-        harness.key_press(Key::Escape);
-        harness.run_steps(3);
-        assert!(!harness.state().ui.show_preferences, "Escape closes Preferences from Levels of Undo");
-        assert_eq!(harness.state().ui.undo_levels, before, "Escape discards staged undo levels");
+            let mut harness = build(PreferencesPage::Display);
+            step(&mut harness, 4);
+            harness.get_by_role_and_label(egui::accesskit::Role::TextInput, "Search").focus();
+            step(&mut harness, 3);
+            harness.event(egui::Event::Text("undo".into()));
+            step(&mut harness, 2);
+            harness.key_press(Key::Escape);
+            step(&mut harness, 3);
+            assert!(!harness.state().ui.show_preferences, "with_before_input={with_before_input}: Escape closes Preferences from Search");
+
+            let mut harness = build(PreferencesPage::Editing);
+            let before = harness.state().ui.undo_levels;
+            step(&mut harness, 4);
+            harness.get_by_role_and_label(egui::accesskit::Role::SpinButton, "Levels of Undo").focus();
+            step(&mut harness, 3);
+            harness.event(egui::Event::Text("42".into()));
+            step(&mut harness, 2);
+            harness.key_press(Key::Escape);
+            step(&mut harness, 3);
+            assert!(!harness.state().ui.show_preferences, "with_before_input={with_before_input}: Escape closes Preferences from Levels of Undo");
+            assert_eq!(harness.state().ui.undo_levels, before, "Escape discards staged undo levels");
+
+            let mut harness = build(PreferencesPage::Midi);
+            step(&mut harness, 4);
+            harness.get_by_role_and_label(egui::accesskit::Role::SpinButton, "Global MIDI Playback Offset").focus();
+            step(&mut harness, 3);
+            harness.event(egui::Event::Text("480".into()));
+            step(&mut harness, 2);
+            harness.key_press(Key::Escape);
+            step(&mut harness, 3);
+            assert!(
+                !harness.state().ui.show_preferences,
+                "with_before_input={with_before_input}: Escape closes Preferences from Global MIDI Playback Offset"
+            );
+            assert_eq!(harness.state().engine.session().edit.value(soundcraft_mix::GLOBAL_MIDI_OFFSET, 0.0), 0.0);
+        }
     }
 
     /// Turning the mouse wheel over a focused Levels of Undo field scrolls Preferences without changing the number.

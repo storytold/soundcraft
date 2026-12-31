@@ -1174,6 +1174,39 @@ fn memory_locations_columns_stay_aligned_with_a_long_selection() {
             "{format:?} with tempo change: action column shifted: Verse={x1}, Slow={x2}, Fast={x3}"
         );
     }
+
+    // In 12/8, `22| 11| 000` is wider than `25| 1| 000` (2 beat digits vs 1), and the same applies to Location
+    // when an earlier bar has a 2-digit beat while a later bar (or baseline) has a 1-digit beat.
+    let mut app = SoundApp::new(engine(), None, Services::default());
+    app.run("ui.dock", json!({"operation": "open", "panel": "memory"})).unwrap();
+    app.run("event.meter", json!({"numerator": 12, "denominator": 8, "at": 0})).unwrap();
+    let (sr, tempo) = {
+        let s = app.engine.session();
+        (s.sample_rate, s.tempo.clone())
+    };
+    let bar_ticks = tempo.meter_at_tick(0).ticks_per_bar();
+    let beat_ticks = tempo.meter_at_tick(0).ticks_per_beat();
+    let at = |bars: i64, beats: i64| tempo.tick_to_samples(bars * bar_ticks + beats * beat_ticks, sr);
+    // Selections: 25| 1| 000 (more bars, 1-digit beat) vs 22| 11| 000 (fewer bars, 2-digit beat).
+    app.run("markers.add", json!({"name": "LongOneBeat", "kind": "selection", "start": 0, "end": at(25, 1)})).unwrap();
+    app.run("markers.add", json!({"name": "WideElevenBeats", "kind": "selection", "start": 0, "end": at(22, 11)})).unwrap();
+    // Locations: 1200| 11| 000 (earlier bar, 2-digit beat) vs 1205| 1| 000 (later bar, 1-digit beat).
+    app.run("markers.add", json!({"name": "LocElevenBeats", "at": at(1199, 10)})).unwrap();
+    app.run("markers.add", json!({"name": "LocOneBeat", "at": at(1204, 0)})).unwrap();
+    let mut h = harness(app);
+    h.state_mut().engine.session_mut().edit.main_counter = TimeFormat::BarsBeats;
+    h.run_steps(3);
+    let edit_x = |label: &str| h.get_by_role_and_label(Role::Button, label).rect().left();
+    let xs = [
+        edit_x("Edit #1 Verse"),
+        edit_x("Edit #2 LongOneBeat"),
+        edit_x("Edit #3 WideElevenBeats"),
+        edit_x("Edit #4 LocElevenBeats"),
+        edit_x("Edit #5 LocOneBeat"),
+    ];
+    for x in &xs[1..] {
+        assert!((xs[0] - x).abs() < 0.5, "12/8 BarsBeats: action column shifted: {xs:?}");
+    }
 }
 
 /// Marker numbers with five or more digits keep the Name and action columns lined up across every row.

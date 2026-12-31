@@ -1551,7 +1551,12 @@ fn presets(app: &mut SoundApp, ui: &mut Ui, t: &Tokens, at: usize, p: &Plugin, a
                 if by_key {
                     egui::Popup::open_id(ui.ctx(), popup_id);
                 }
-                let mut menu = egui::Popup::context_menu(&row).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
+                let close = if crate::framework::craft_popup_open(ui.ctx()) {
+                    egui::PopupCloseBehavior::IgnoreClicks
+                } else {
+                    egui::PopupCloseBehavior::CloseOnClickOutside
+                };
+                let mut menu = egui::Popup::context_menu(&row).close_behavior(close);
                 if keyed_menu {
                     menu = menu.open_memory(None);
                 }

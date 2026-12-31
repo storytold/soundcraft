@@ -248,6 +248,44 @@ fn a_second_escape_in_the_same_pass_as_the_release_counts() {
     assert_eq!([shown(&h, "Transport"), shown(&h, "Big Counter")], [false, false], "windows left after two presses");
 }
 
+/// Clicking a number field in a floating tool window (Tempo Operations start tempo, Beat Analysis Sensitivity)
+/// lets the first Escape leave the field (and revert any draft) and the second Escape close the window.
+#[test]
+fn two_escapes_leave_a_tool_windows_number_field_and_close_the_window() {
+    for (command, title, field_label) in
+        [("window.tempo_ops", "Tempo Operations", "Start tempo (BPM)"), ("window.beat_detective", "Beat Analysis", "Sensitivity")]
+    {
+        let mut h = harness();
+        h.state_mut().run(command, json!({})).unwrap();
+        h.run_steps(3);
+        assert!(shown(&h, title), "{title} opened");
+        h.get_by_role_and_label(Role::SpinButton, field_label).click();
+        h.run_steps(3);
+        assert!(h.ctx.text_edit_focused(), "{title}: clicking {field_label} enters text edit");
+        escape(&mut h);
+        assert!(shown(&h, title), "{title}: first Escape leaves the window open");
+        assert!(!h.ctx.text_edit_focused(), "{title}: first Escape leaves {field_label}");
+        escape(&mut h);
+        assert!(!shown(&h, title), "{title}: second Escape closes the window");
+    }
+
+    // With a typed draft in Tempo Operations, first Escape reverts the draft and leaves the field; second closes.
+    let mut h = harness();
+    h.state_mut().run("window.tempo_ops", json!({})).unwrap();
+    h.run_steps(3);
+    let before = h.state().ops.tempo_start;
+    h.get_by_role_and_label(Role::SpinButton, "Start tempo (BPM)").click();
+    h.run_steps(3);
+    h.event(egui::Event::Text("222".into()));
+    h.run_steps(2);
+    escape(&mut h);
+    assert!(shown(&h, "Tempo Operations"), "first Escape leaves Tempo Operations open");
+    assert!(!h.ctx.text_edit_focused(), "first Escape leaves the number field");
+    assert_eq!(h.state().ops.tempo_start, before, "first Escape reverts the typed draft");
+    escape(&mut h);
+    assert!(!shown(&h, "Tempo Operations"), "second Escape closes Tempo Operations");
+}
+
 /// Escape in a Craft text or number field's context menu inside a tool window closes only the menu, leaving the tool
 /// window open; once focus leaves the field, Escape closes the window.
 #[test]

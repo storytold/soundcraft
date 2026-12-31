@@ -2141,8 +2141,8 @@ fn note_drag_held(app: &SoundApp, ui: &Ui) -> bool {
 /// held, or the notes are behind Preferences, a dialog that holds back the shortcuts, or a modal.
 fn note_keys_held(app: &SoundApp, ui: &Ui) -> bool {
     (crate::framework::widget_has_keyboard(ui.ctx()) && !roll_focus::has_keyboard(ui.ctx()))
-        // A popup (the Humanize popup, say, with its preview showing) has the keys, even once its slider lost the focus.
-        || egui::Popup::is_any_open(ui.ctx())
+        // A popup (the Humanize popup or an edit menu, say) has the keys, even once its widget lost the focus.
+        || crate::framework::any_popup_open(ui.ctx())
         || note_drag_held(app, ui)
         || crate::shortcuts::shortcuts_held(app)
         || app.midi.keys_elsewhere

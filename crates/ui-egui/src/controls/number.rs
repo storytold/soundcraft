@@ -100,11 +100,23 @@ impl<T: Numeric> Number<'_, T> {
             return ui.allocate_response(size, egui::Sense::hover());
         }
         let (id, rect) = ui.allocate_space(size);
+        let had_focus = craft_ui::runtime::focus::has(ui.ctx(), id);
+        let menu_open = crate::framework::craft_popup_open(ui.ctx());
         let edit = field.id(id).show_at(ui, rect).edit;
         // The text part owns a child focus ID. Return Space to playback after
         // a scrub or Enter, without disturbing a new Tab target or an arrow edit.
+        // An Escape not taken by the field's own menu also leaves focus so a
+        // floating tool window closes on the next Escape instead of trapping it.
         let scrubbed = edit.events.ended().is_some() && ui.input(|i| i.pointer.primary_released());
-        if (edit.submitted || scrubbed) && craft_ui::runtime::focus::has(ui.ctx(), id) {
+        let escaped = had_focus
+            && !menu_open
+            && (edit.escaped
+                || crate::widgets::fresh_press(ui.ctx(), |key, mods| key == egui::Key::Escape && mods.is_none())
+                || crate::framework::escape_pressed(ui.ctx()));
+        if escaped {
+            record_number_escaped(ui.ctx(), id, ui.layer_id());
+        }
+        if (edit.submitted || scrubbed || escaped) && craft_ui::runtime::focus::has(ui.ctx(), id) {
             ui.memory_mut(egui::Memory::stop_text_input);
         }
         // Clearing a draft is reported as a provisional return to its initial
@@ -128,6 +140,30 @@ impl<T: Numeric> Number<'_, T> {
         }
         response
     }
+}
+
+fn number_escaped_layer_id() -> egui::Id {
+    egui::Id::unique("soundcraft.number_escaped_layer")
+}
+
+fn record_number_escaped(ctx: &egui::Context, id: egui::Id, layer: egui::LayerId) {
+    let pass = ctx.cumulative_pass_nr();
+    ctx.data_mut(|d| {
+        d.insert_temp(id.with("number_escaped"), pass);
+        d.insert_temp(number_escaped_layer_id(), (layer, pass));
+    });
+}
+
+/// Whether the [`Number`] field behind `response` left focus on Escape in this pass.
+pub(crate) fn number_escaped(response: &Response) -> bool {
+    let pass = response.ctx.cumulative_pass_nr();
+    response.ctx.data(|d| d.get_temp::<u64>(response.id.with("number_escaped"))) == Some(pass)
+}
+
+/// Whether any [`Number`] field drawn on `layer` left focus on Escape in this pass.
+pub(crate) fn number_escaped_on_layer(ctx: &egui::Context, layer: egui::LayerId) -> bool {
+    let pass = ctx.cumulative_pass_nr();
+    ctx.data(|d| d.get_temp::<(egui::LayerId, u64)>(number_escaped_layer_id())) == Some((layer, pass))
 }
 
 /// The event operations panels pair a drag track with a typed input.

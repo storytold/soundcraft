@@ -139,8 +139,38 @@ impl EditorUi for Ui {
 /// A user can drag across several report lines, including a path, and copy
 /// them as one selection. Craft's SelectableText selects one run at a time
 /// and takes press focus away from the session or dialog.
-pub fn report_text(text: impl Into<WidgetText>) -> egui::Label {
-    egui::Label::new(text).selectable(true)
+pub struct ReportText(egui::Label);
+
+impl ReportText {
+    pub fn truncate(self) -> Self {
+        Self(self.0.truncate())
+    }
+    pub fn wrap(self) -> Self {
+        Self(self.0.wrap())
+    }
+    pub fn show_tooltip_when_elided(self, show: bool) -> Self {
+        Self(self.0.show_tooltip_when_elided(show))
+    }
+}
+
+impl Widget for ReportText {
+    fn ui(self, ui: &mut Ui) -> Response {
+        // Like `caption`, keep the host's single fade inside `enabled_ui(_, false, _)`
+        // where egui's own disabled opacity was restored for Craft controls.
+        if !ui.is_enabled() && ui.stack().iter().any(|entry| entry.info.tags.contains(DISABLED_CONTROLS)) {
+            let opacity = ui.opacity();
+            ui.multiply_opacity(ui.visuals().disabled_alpha());
+            let response = self.0.ui(ui);
+            ui.set_opacity(opacity);
+            response
+        } else {
+            self.0.ui(ui)
+        }
+    }
+}
+
+pub fn report_text(text: impl Into<WidgetText>) -> ReportText {
+    ReportText(egui::Label::new(text).selectable(true))
 }
 
 /// Resolve existing typography roles, including font overrides and coloured
@@ -972,6 +1002,7 @@ fn picker_moves_focus_and_activates_the_focused_choice() {
 
 mod number;
 pub use number::{Number, duration_slider, slider};
+pub(crate) use number::{number_escaped, number_escaped_on_layer};
 
 const DISABLED_CONTROLS: &str = "disabled_craft_controls";
 
@@ -1131,6 +1162,34 @@ mod enabled_ui_tests {
             });
             enabled_ui(ui, false, |ui| {
                 ui.caption("Craft");
+            });
+        });
+        let opacity = |name: &str| {
+            out.shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    egui::Shape::Text(text) if text.galley.text() == name => Some(text.fallback_color.a()),
+                    _ => None,
+                })
+                .unwrap()
+        };
+        assert!(opacity("Host") < opacity("Active"));
+        assert_eq!(opacity("Craft"), opacity("Host"));
+        out.textures_delta.clear();
+    }
+
+    #[test]
+    fn report_text_beside_disabled_controls_keeps_the_hosts_single_fade() {
+        use super::report_text;
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(Default::default(), |ui| {
+            ui.set_opacity(0.8);
+            ui.add(report_text("Active"));
+            ui.add_enabled_ui(false, |ui| {
+                ui.add(report_text("Host"));
+            });
+            enabled_ui(ui, false, |ui| {
+                ui.add(report_text("Craft"));
             });
         });
         let opacity = |name: &str| {

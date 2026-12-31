@@ -281,12 +281,14 @@ impl SoundApp {
         self.end_agent_input();
         let mode = if light { craft_theme::Mode::Light } else { craft_theme::Mode::Dark };
         // SoundCraft zooms with Cmd/Ctrl+scroll itself, so a smooth Ctrl+wheel stays a wheel event. craft-ui's widgets
-        // take SoundCraft's own theme, so they draw with its colours in both modes.
-        let root = RootEnv::new()
+        // take SoundCraft's own theme, so they draw with its colours in both modes. Escape leaves focused fields outside
+        // closing dialogs so floating tool windows close on the next Escape instead of staying trapped in a field.
+        let mut root = RootEnv::new()
             .library_theme(crate::theme::shared_theme())
             .mode(mode)
             .scale(Scale::new(self.extra.applied_scale()))
             .ctrl_wheel_pinch(false);
+        root.escape_leaves_fields = true;
         let host = Arc::clone(&self.framework_host);
         let overrides = command_overrides(&self.ui.shortcuts, mac);
         let states = crate::menubar::edit_states(self);
