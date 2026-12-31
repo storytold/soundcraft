@@ -49,6 +49,7 @@ use crate::{ImportClip, ImportError, ImportTrack, LevelPoint, Media, Plan, Ratio
 use craft_aaf::aaf::linked_audio::{AudioFileDescriptor, DescriptorFieldError, DescriptorKind, DescriptorProperty};
 use craft_aaf::aaf::properties::{Properties, Property, PropertyError};
 use craft_aaf::aaf::turnover;
+use soundcraft_time::SampleRate;
 use std::{
     collections::{HashMap, HashSet},
     io::{Read, Seek, SeekFrom},
@@ -1371,10 +1372,9 @@ fn turnover_plan(cut: turnover::Turnover, options: &AafOptions, media: &mut dyn 
     for t in cut.tracks {
         let mut clips = Vec::new();
         let source = |c: &turnover::Cut| placed.get(c.source).copied().flatten().and_then(|i| sources.get(i));
-        // The files that are there decide the track's layout.
-        let present = t.cuts.iter().filter_map(source).find(|s| !s.missing);
-        let mut offline = t.cuts.iter().filter_map(source);
-        let channels = present.or_else(|| offline.next()).map_or(1, |s| s.channels);
+        // The files that are there decide the track's layout, but not one that will be left out for its rate.
+        let settles = |s: &&Media| (SampleRate::new(s.sample_rate).is_err(), s.missing);
+        let channels = t.cuts.iter().filter_map(source).min_by_key(settles).map_or(1, |s| s.channels);
         for c in t.cuts {
             let src = source(&c).filter(|s| !s.missing || s.channels == channels);
             let Some(src) = src else {

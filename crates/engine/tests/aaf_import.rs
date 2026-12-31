@@ -842,6 +842,29 @@ fn long_missing_wavs_do_not_use_up_the_memory_of_an_import() {
     assert_eq!(e.session().tracks.iter().map(|t| t.clips().len()).collect::<Vec<_>>(), [1, 2, 2, 2, 2, 2, 2, 2, 2]);
 }
 
+/// A stereo WAV that is left out for its sample rate doesn't decide which layout a missing WAV on its track needs.
+#[test]
+fn a_missing_wav_keeps_its_clips_beside_a_file_that_is_left_out() {
+    use craft_aaf::model::Document;
+    use craft_aaf::time::{FrameRate, Tick};
+    let f = DocAaf::new();
+    let mut odd = f.source("Odd.wav", 1, false);
+    (odd.sample_rate, odd.channels, odd.file_channels, odd.length) = (4_000, 2, 2, Tick::from_units(4_000, 4_000));
+    let audio = AudioBuffer { sample_rate: 4_000, channels: vec![vec![0.25; 4_000]; 2] };
+    let options = EncodeOptions::new(craft_audio::EncodeFormat::Wav).with_bit_depth(BitDepth::Int16);
+    std::fs::write(f.dir.join("Odd.wav"), craft_audio::encode(&audio, &options).unwrap()).unwrap();
+    let sources = vec![odd, f.source("Gone.wav", 48_000, false), f.source("Here.wav", 48_000, false)];
+    let mut song = sound_composition("Song", FrameRate::FPS_25, vec![cut(0, 0, 10), cut(1, 0, 10)]);
+    song.tracks.extend(sound_composition("", FrameRate::FPS_25, vec![cut(2, 0, 10)]).tracks);
+    song.tracks[1].number = 2;
+    f.write(&Document { compositions: vec![song], sources, ..Default::default() });
+    std::fs::remove_file(f.dir.join("Gone.wav")).unwrap();
+    let p = Engine::default().execute("file.preview_aaf", &json!({"path": f.path(), "media_dir": f.dir})).unwrap();
+    let track = &p["plan"]["tracks"][0];
+    assert_eq!((&track["channels"], track["clips"].as_array().unwrap().len()), (&json!(1), 1), "{p}");
+    assert!(p["plan"]["warnings"].to_string().contains("1 edit(s) kept without sound"), "{p}");
+}
+
 /// A session saved beside the `Audio Files` its AAF points to looks for a missing WAV in the folder it
 /// writes new audio to. New audio of that name doesn't take the missing file's place.
 #[test]
