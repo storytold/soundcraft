@@ -1,12 +1,13 @@
 //! Clip Effects: a clip's own equalizer, compressor and gain. The session keeps them beside the clip, by its id: the
 //! settings as `clip_fx.<clip>.<setting>` in `EditState::values`, and the flag `clip_fx.bypass.<clip>` while they are
 //! bypassed. The flag `clip_gain.bypass.<clip>`, set while the clip's gain line is bypassed, goes with them.
-//! A piece or a copy of a clip has an id of its own, so whatever makes one gives it these as well.
+//! A piece or a copy of a clip has an id of its own, so whatever makes one gives it these as well, and with them
+//! the tempo that Conform to Tempo recorded for the clip, `clip.bpm.<clip>`.
 //! The Step Sequencer's swing of a clip is kept beside it in the same way, as `midi.step_swing.<clip>`, and goes along.
 
 use serde::{Deserialize, Serialize};
 use soundcraft_midi::{CtrlEvent, CtrlKind, Note};
-use soundcraft_model::{ClipContent, ClipId, Session, Track};
+use soundcraft_model::{Clip, ClipContent, ClipId, Session, Track};
 use soundcraft_time::Samples;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::Arc;
@@ -186,7 +187,7 @@ impl SwingState {
     }
 }
 
-/// The Clip Effects of one clip, whether its clip gain is bypassed, and its step swing.
+/// The Clip Effects of one clip, whether its clip gain is bypassed, its step swing, and the tempo recorded for its audio.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct ClipEffects {
     settings: Vec<(String, f64)>,
@@ -194,6 +195,11 @@ pub struct ClipEffects {
     step_swing: Option<f64>,
     step_swing_state: Option<String>,
     gain_bypassed: bool,
+    /// Not for a warped clip: its audio was rendered at another speed, and only the clip itself can go back to the original.
+    tempo: Option<f64>,
+    /// Of a clip that is as long as Conform to Tempo made it: its length at the speed of its file, and the one it got. With
+    /// them a clip that had to stop at the next one gets its end back.
+    lengths: Option<(f64, f64)>,
 }
 
 // RoomTone stores the effective gain in the session document. Keep the rest in edit
@@ -271,20 +277,25 @@ impl ClipEffects {
             .range(swing_prefix.clone()..)
             .take_while(|key| key.starts_with(&swing_prefix))
             .find_map(|key| key.strip_prefix(&swing_prefix).map(str::to_string));
+        let warped = s.edit.values.contains_key(&format!("elastic.{}.src", clip.0));
+        let tempo = s.edit.values.get(&tempo(clip)).copied().filter(|_| !warped);
         ClipEffects {
             settings,
             bypassed: s.edit.flag(&bypass(clip)),
             step_swing: s.edit.values.get(&step_swing_key(clip)).copied(),
             step_swing_state,
             gain_bypassed: soundcraft_mix::clip_gain_bypassed(s, clip),
+            tempo,
+            lengths: None,
         }
     }
 
     /// Those of the part of `clip` from `from` on, as a copy of that range has them: a MIDI clip whose start the copy cuts
     /// off counts its notes from the new start, and so does its swing state.
-    pub(crate) fn of_copy(s: &Session, clip: ClipId, from: Samples) -> ClipEffects {
-        let mut effects = ClipEffects::of(s, clip);
-        let source = s.tracks.iter().flat_map(|t| &t.playlists).flat_map(|pl| &pl.clips).find(|c| c.id == clip);
+    pub(crate) fn of_copy(s: &Session, clip: &Clip, from: Samples) -> ClipEffects {
+        let mut effects = ClipEffects::of(s, clip.id);
+        effects.lengths = conformed_lengths(s, clip.id, clip.length, effects.tempo);
+        let source = s.tracks.iter().flat_map(|t| &t.playlists).flat_map(|pl| &pl.clips).find(|c| c.id == clip.id);
         if let Some(c) = source.filter(|c| from > c.start && matches!(c.content, ClipContent::Midi { .. })) {
             let ticks = |at| s.tempo.samples_to_ticks(at, s.sample_rate);
             let delta = ticks(from).saturating_sub(ticks(c.start));
@@ -310,6 +321,13 @@ impl ClipEffects {
         if self.gain_bypassed {
             bypass_gain(s, clip, true);
         }
+        if let Some(bpm) = self.tempo {
+            s.edit.values.insert(tempo(clip), bpm);
+        }
+        if let Some((len0, conformed)) = self.lengths {
+            s.edit.values.insert(format!("clip.len0.{}", clip.0), len0);
+            s.edit.values.insert(format!("clip.conformed_len.{}", clip.0), conformed);
+        }
     }
 }
 
@@ -319,6 +337,17 @@ fn prefix(clip: ClipId) -> String {
 
 fn bypass(clip: ClipId) -> String {
     format!("clip_fx.bypass.{}", clip.0)
+}
+
+fn tempo(clip: ClipId) -> String {
+    format!("clip.bpm.{}", clip.0)
+}
+
+fn conformed_lengths(s: &Session, clip: ClipId, length: Samples, tempo: Option<f64>) -> Option<(f64, f64)> {
+    tempo?;
+    let value = |key: &str| s.edit.values.get(&format!("clip.{key}.{}", clip.0)).copied();
+    let whole = || s.find_clip(clip).is_none_or(|(_, c)| c.length == length);
+    value("len0").zip(value("conformed_len")).filter(|(_, len)| *len == length as f64 && whole())
 }
 
 const STEP_SWING: &str = "midi.step_swing.";
@@ -387,8 +416,11 @@ pub(crate) fn put_back_gains(tr: &mut Track, lifted: LiftedGains) {
 
 const GAIN_BYPASS: &str = "clip_gain.bypass.";
 
-/// The clip whose Clip Effects the key of a value, or a flag, belongs to.
+/// The clip whose Clip Effects or recorded tempo the key of a value, or a flag, belongs to.
 fn owner(key: &str) -> Option<ClipId> {
+    if let Some(id) = ["clip.bpm.", "clip.len0.", "clip.conformed_len."].iter().find_map(|family| key.strip_prefix(family)) {
+        return id.parse().ok().map(ClipId);
+    }
     if let Some(id) = key.strip_prefix(GAIN_BYPASS).or_else(|| key.strip_prefix(STEP_SWING)) {
         return id.parse().ok().map(ClipId);
     }
@@ -419,7 +451,7 @@ fn left_behind(s: &Session) -> BTreeSet<ClipId> {
     clips
 }
 
-/// Drops the Clip Effects of the clips that an edit, which found the session as `before`, took out of `s`. Many an edit
+/// Drops the Clip Effects and recorded tempos of the clips that an edit, which found the session as `before`, took out of `s`. Many an edit
 /// makes pieces only to throw them away, so what they leave behind would add up.
 pub(crate) fn forget_gone(before: &Session, s: &mut Arc<Session>) {
     let mut gone = left_behind(s);
@@ -458,21 +490,27 @@ pub(crate) fn forget_edited_swing(before: &Session, s: &mut Arc<Session>) {
     }
 }
 
-/// The id for a copy of `clip`, which gets the same Clip Effects.
+/// The id for a copy of `clip`, which gets the same Clip Effects and recorded tempo.
 pub(crate) fn id_for_copy(s: &mut Session, clip: ClipId) -> ClipId {
     let copy = s.new_clip_id();
     share(s, [(clip, copy)]);
+    if let Some((_, c)) = s.find_clip(clip)
+        && let Some((len0, conformed)) = conformed_lengths(s, clip, c.length, s.edit.values.get(&tempo(copy)).copied())
+    {
+        s.edit.values.insert(format!("clip.len0.{}", copy.0), len0);
+        s.edit.values.insert(format!("clip.conformed_len.{}", copy.0), conformed);
+    }
     copy
 }
 
 /// The id for a copy of the material of `clip` from `from` on, which gets the Clip Effects as [`share_copy`] gives them.
-pub(crate) fn id_for_part(s: &mut Session, clip: ClipId, from: Samples) -> ClipId {
+pub(crate) fn id_for_part(s: &mut Session, clip: &Clip, from: Samples) -> ClipId {
     let copy = s.new_clip_id();
     share_copy(s, [(clip, copy)], from);
     copy
 }
 
-/// Gives each new clip, the second of a pair, the Clip Effects of the clip it was made from, the first.
+/// Gives each new clip, the second of a pair, the Clip Effects and recorded tempo of the clip it was made from, the first.
 pub(crate) fn share(s: &mut Session, pairs: impl IntoIterator<Item = (ClipId, ClipId)>) {
     for (clip, new) in pairs {
         ClipEffects::of(s, clip).give(s, new);
@@ -487,7 +525,7 @@ pub(crate) fn share(s: &mut Session, pairs: impl IntoIterator<Item = (ClipId, Cl
 }
 
 /// [`share`] for new clips made from the material of the clips of `pairs` from `from` on ([`ClipEffects::of_copy`]).
-pub(crate) fn share_copy(s: &mut Session, pairs: impl IntoIterator<Item = (ClipId, ClipId)>, from: Samples) {
+pub(crate) fn share_copy<'a>(s: &mut Session, pairs: impl IntoIterator<Item = (&'a Clip, ClipId)>, from: Samples) {
     for (clip, new) in pairs {
         ClipEffects::of_copy(s, clip, from).give(s, new);
     }

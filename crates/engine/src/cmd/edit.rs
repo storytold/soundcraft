@@ -1305,7 +1305,7 @@ fn copy_to_new_playlist(e: &mut Engine, p: &Value) -> Result<Value> {
         let performances = ops::copied_performances(s, *t, r, &clips);
         let mut fresh = Vec::new();
         for (mut c, performance) in clips.into_iter().zip(performances) {
-            c.id = crate::clip_effects::id_for_part(s, c.id, r.start);
+            c.id = crate::clip_effects::id_for_part(s, &c, r.start);
             c.start += r.start;
             ops::keep_performances(s, &[c.id], vec![performance]);
             fresh.push(c);

@@ -829,25 +829,11 @@ fn split_at(s: &mut Session, track: TrackId, at: Samples, auto_name: impl Fn(&Cl
         }
     }
     let count = pieces.len();
-    share_tempo(s, &pieces);
     crate::clip_effects::share(s, pieces);
     for (clip, state) in swing_updates {
         crate::clip_effects::set_swing_state(s, clip, &state);
     }
     count
-}
-
-/// Gives each new piece, the second of a pair, the tempo that Conform to Tempo recorded for the clip it was cut from.
-/// Not for a warped clip: its audio was rendered at another speed, and only the clip itself can go back to the original.
-fn share_tempo(s: &mut Session, pieces: &[(ClipId, ClipId)]) {
-    for (clip, piece) in pieces {
-        if s.edit.values.contains_key(&format!("elastic.{}.src", clip.0)) {
-            continue;
-        }
-        if let Some(bpm) = s.edit.values.get(&format!("clip.bpm.{}", clip.0)).copied() {
-            s.edit.values.insert(format!("clip.bpm.{}", piece.0), bpm);
-        }
-    }
 }
 
 /// Split every audio clip on a track's active playlist at each of `points`, except time- or
@@ -924,7 +910,6 @@ fn split_at_points(s: &mut Session, track: TrackId, points: &[Samples], skip: im
     pl.clips = out;
     pl.sort();
     s.midi_originals = performances;
-    share_tempo(s, &pieces);
     crate::clip_effects::share(s, pieces);
     for (clip, state) in swing_states {
         crate::clip_effects::set_swing_state(s, clip, &state);
@@ -2454,13 +2439,8 @@ fn heal_pair(
         return Err("looped");
     }
     // Pieces of one clip have the same Clip Effects, and so does the clip they are joined to.
-    // The same goes for the tempo that Conform to Tempo recorded.
-    let tempo = |c: &Clip| s.edit.values.get(&format!("clip.bpm.{}", c.id.0));
-    if crate::ClipEffects::of(s, a.id) != crate::ClipEffects::of(s, b.id)
-        || tempo(a) != tempo(b)
-        || has_heal_metadata(s, a.id)
-        || has_heal_metadata(s, b.id)
-    {
+    // The same goes for the tempo that Conform to Tempo recorded, which `ClipEffects` holds too.
+    if crate::ClipEffects::of(s, a.id) != crate::ClipEffects::of(s, b.id) || has_heal_metadata(s, a.id) || has_heal_metadata(s, b.id) {
         return Err("clip_metadata");
     }
     Ok((length, parent))
@@ -2468,9 +2448,7 @@ fn heal_pair(
 
 fn has_heal_metadata(s: &Session, id: ClipId) -> bool {
     let has_prefix = |prefix: String| s.edit.values.range(prefix.clone()..).next().is_some_and(|(key, _)| key.starts_with(&prefix));
-    has_prefix(format!("elastic.{}.", id.0))
-        || ["pitch", "len0"].iter().any(|key| s.edit.values.contains_key(&format!("clip.{key}.{}", id.0)))
-        || s.midi_originals.contains_key(&id.0)
+    has_prefix(format!("elastic.{}.", id.0)) || s.edit.values.contains_key(&format!("clip.pitch.{}", id.0)) || s.midi_originals.contains_key(&id.0)
 }
 
 /// Heal source-contiguous audio splits and cut gaps; refused pairs remain unchanged.

@@ -354,7 +354,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 // Neither playlist's held notes ring into the other's material.
                 crate::edit::end_held_notes(s, t, part.start, true);
                 let ids = crate::edit::paste(s, t, r.start, &clips, r.len(), false).unwrap_or_default();
-                crate::clip_effects::share_copy(s, clips.iter().map(|c| c.id).zip(ids.iter().copied()), r.start);
+                crate::clip_effects::share_copy(s, clips.iter().zip(ids.iter().copied()), r.start);
                 crate::edit::keep_performances(s, &ids, performances);
                 crate::edit::end_held_notes(s, t, part.end, true);
                 Ok(json!({"clips": ids}))
