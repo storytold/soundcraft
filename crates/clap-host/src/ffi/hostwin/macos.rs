@@ -2,7 +2,7 @@ use super::sizer::GuiSizer;
 use clap_sys::ext::gui::clap_window_handle;
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
-use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send};
+use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send};
 use objc2_app_kit::{
     NSApplication, NSBackingStoreType, NSFloatingWindowLevel, NSWindow, NSWindowCollectionBehavior, NSWindowDelegate, NSWindowStyleMask,
 };
@@ -45,11 +45,15 @@ define_class!(
         }
 
         /// The zoom button: zoom to the largest size the plugin accepts within the default
-        /// (screen) frame, keeping the window's top edge.
+        /// (screen) frame, keeping the window's top edge. An editor that needs more room than
+        /// that is not zoomed (the window keeps its frame).
         #[unsafe(method(windowWillUseStandardFrame:defaultFrame:))]
         fn window_standard_frame(&self, window: &NSWindow, default_frame: NSRect) -> NSRect {
             let sizer = self.ivars().sizer.clone();
             let mut frame = constrained_frame(&sizer, window, default_frame);
+            if frame.size.width > default_frame.size.width || frame.size.height > default_frame.size.height {
+                return window.frame();
+            }
             frame.origin.y = default_frame.origin.y + default_frame.size.height - frame.size.height;
             frame
         }
@@ -192,11 +196,17 @@ impl HostWindow {
         }
     }
 
-    /// Tells the plugin the size the window really has when it is not the last one the plugin took.
-    pub fn settle(&self, sizer: &GuiSizer) {
-        if let Some(w) = self.get() {
-            settle(sizer, w);
-        }
+    /// The negotiation of the size the window really has, to run once the editor lock is
+    /// released (it calls into the plugin, which may pump a nested event loop). It tells the plugin
+    /// only when that size is not the last one the plugin took. It holds its own retain of the
+    /// window and the sizer; `None` when the window or its view is unavailable. Main thread only.
+    pub fn settle_later(&self, sizer: &Arc<GuiSizer>) -> Option<Box<dyn FnOnce()>> {
+        let window = self.get()?.retain();
+        let size = window.contentView()?.frame().size;
+        let sizer = Arc::clone(sizer);
+        Some(Box::new(move || {
+            sizer.settle(size.width, size.height, |w, h| window.setContentSize(NSSize::new(w, h)));
+        }))
     }
 
     /// The content view (`NSView*`) the plugin adds its view to; null when unavailable.

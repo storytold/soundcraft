@@ -205,6 +205,18 @@ impl GuiSizer {
         Some((f64::from(w), f64::from(h)))
     }
 
+    /// The host resized the window itself (a plugin's `request_resize`) and its client area ended
+    /// at `w`×`h`, which the window system may have shortened to fit the screen. Does nothing
+    /// when that is the size the plugin took last: the plugin asked for it, and its drag rules
+    /// (`adjust_size`) don't apply to it. Otherwise negotiated like [`GuiSizer::user_resized`].
+    #[cfg(any(target_os = "macos", test))]
+    pub fn settle(&self, w: f64, h: f64, set_window: impl FnOnce(f64, f64)) {
+        if (px(w), px(h)) == self.last() {
+            return;
+        }
+        self.user_resized(w, h, set_window);
+    }
+
     /// The window's client area was resized to `w`×`h` by the user (or the window manager):
     /// settles on the plugin's adjusted size, makes the window follow it through `set_window`
     /// when it differs, and tells the plugin with `set_size`. Ignored while the host applies a
@@ -441,6 +453,39 @@ mod tests {
         assert!(!sizer.resizable());
         sizer.user_resized(500.0, 500.0, |_, _| panic!("no plugin"));
         assert_eq!(sizes().len(), 4);
+    }
+
+    /// `set_size` calls reaching the plugin of the settle test.
+    static SETTLE_SIZES: Mutex<Vec<(u32, u32)>> = Mutex::new(Vec::new());
+
+    /// Accepts any width, and heights of 150 and more.
+    unsafe extern "C" fn tall_adjust(_p: *const clap_plugin, _w: *mut u32, h: *mut u32) -> bool {
+        // SAFETY: the sizer passes valid out-pointers.
+        unsafe { *h = (*h).max(150) };
+        true
+    }
+
+    unsafe extern "C" fn settle_set_size(_p: *const clap_plugin, w: u32, h: u32) -> bool {
+        SETTLE_SIZES.lock().unwrap().push((w, h));
+        true
+    }
+
+    /// A window the host resized to what the plugin asked for is not put through `adjust_size`
+    /// (which would move it to the plugin's drag rules); one that ended at another size (kept on
+    /// its screen) is negotiated.
+    #[test]
+    fn a_window_at_the_size_the_plugin_asked_for_is_not_negotiated_again() {
+        let sizer = GuiSizer::new(300, 200);
+        sizer.set_target(Some(SizeTarget { plugin: std::ptr::null(), adjust_size: Some(tall_adjust), set_size: Some(settle_set_size) }), true);
+        sizer.requested(300, 120);
+        sizer.settle(300.0, 120.0, |_, _| panic!("the window has the size the plugin asked for"));
+        assert!(SETTLE_SIZES.lock().unwrap().is_empty(), "the plugin was told a size again");
+        assert_eq!(sizer.last(), (300, 120));
+
+        let mut set = None;
+        sizer.settle(300.0, 100.0, |w, h| set = Some((w, h)));
+        assert_eq!(set, Some((300.0, 150.0)), "a shortened window follows the plugin's rules");
+        assert_eq!(*SETTLE_SIZES.lock().unwrap(), vec![(300, 150)]);
     }
 
     /// The sizer the fake `adjust_size` below closes the editor of, and the target it reopens

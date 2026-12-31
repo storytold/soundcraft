@@ -28,6 +28,9 @@ pub(crate) fn on_main_thread() -> bool {
     std::thread::current().name() == Some("main")
 }
 
+/// A window size negotiation with the plugin, held back until the editor lock is released.
+pub(super) type Deferred = Box<dyn FnOnce()>;
+
 /// The windowing API of this platform.
 fn window_api() -> Option<&'static CStr> {
     if cfg!(target_os = "macos") {
@@ -180,7 +183,13 @@ impl GuiLink {
         if !unsafe { supported(g.plugin, api.as_ptr(), true) } {
             // SAFETY: as above.
             if hostwin::SUPPORTED && unsafe { supported(g.plugin, api.as_ptr(), false) } {
-                return self.open_embedded(&mut g, vt, api, title);
+                let settle = self.open_embedded(&mut g, vt, api, title)?;
+                if let Some(settle) = settle {
+                    // Whatever the window needs from the plugin goes through, with the editor
+                    // published and the lock released.
+                    drop(self.settle_unlocked(g, settle));
+                }
+                return Ok(());
             }
             return Err("this plugin offers only an embedded editor, which SoundCraft hosts on macOS, Windows and X11 (Linux, BSDs) only".into());
         }
@@ -261,8 +270,38 @@ impl GuiLink {
         true
     }
 
-    /// Embeds the editor in a host window of ours (plugins that offer no floating editor).
-    fn open_embedded(&self, g: &mut GuiInner, vt: clap_plugin_gui, api: &CStr, title: &str) -> Result<(), String> {
+    /// What a host window has to negotiate with the plugin about its size (see
+    /// [`GuiLink::settle_unlocked`]): `None` where the window system never changes a size the host
+    /// applied.
+    #[cfg(target_os = "macos")]
+    fn settle_later(win: &hostwin::HostWindow, sizer: &Arc<GuiSizer>) -> Option<Deferred> {
+        win.settle_later(sizer)
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn settle_later(_win: &hostwin::HostWindow, _sizer: &Arc<GuiSizer>) -> Option<Deferred> {
+        None
+    }
+
+    /// Runs `settle` (a negotiation with the plugin about the window's size, which can pump a
+    /// nested event loop that closes the editor or drops its instance) with the editor lock
+    /// released, and takes the lock again. `None` when the editor is no longer there to go on with
+    /// (the instance is gone, the editor was closed or is closing): the rest is for the next
+    /// `idle`.
+    pub(super) fn settle_unlocked<'a>(
+        &'a self,
+        g: std::sync::MutexGuard<'a, GuiInner>,
+        settle: Deferred,
+    ) -> Option<std::sync::MutexGuard<'a, GuiInner>> {
+        drop(g);
+        settle();
+        let g = self.lock();
+        (g.alive && g.created && !g.closing).then_some(g)
+    }
+
+    /// Embeds the editor in a host window of ours (plugins that offer no floating editor). Returns
+    /// the window's size negotiation that is left to do, which must run without the lock held.
+    fn open_embedded(&self, g: &mut GuiInner, vt: clap_plugin_gui, api: &CStr, title: &str) -> Result<Option<Deferred>, String> {
         let (Some(create), Some(set_parent)) = (vt.create, vt.set_parent) else { return Err("incomplete clap.gui extension".into()) };
         self.host.gui_closed.store(0, Ordering::Relaxed);
         self.host.gui_hide.store(false, Ordering::Relaxed);
@@ -328,21 +367,23 @@ impl GuiLink {
         sizer.set_target(Some(target), resizable);
         #[cfg(any(windows, target_os = "macos", test))]
         sizer.set_host(Arc::clone(&self.host));
+        let mut settle = None;
         if let Some(win) = &mut g.window {
             win.set_sizer(&sizer);
             // The frame change of the new sizing border is not a user resize: the window gives
-            // the client area back to the plugin's size, with nothing negotiated meanwhile.
+            // the client area back to the plugin's size, with nothing negotiated meanwhile, and
+            // nor does showing the window (the lock is held: the plugin is not called into).
             let applying = sizer.applying();
             win.set_resizable(resizable);
-            // macOS shortens a resizable window that is taller than its screen as it shows it: the
-            // plugin has to hear of that size.
-            let applying = (!cfg!(target_os = "macos")).then_some(applying);
             win.raise();
             drop(applying);
+            // macOS shortens a resizable window that is taller than its screen as it shows it: the
+            // plugin has to hear of that size, once the caller has released the lock.
+            settle = GuiLink::settle_later(win, &sizer);
         }
         g.sizer = Some(sizer);
         g.visible = true;
-        Ok(())
+        Ok(settle)
     }
 
     /// Closes the editor: destroys its GUI, or, when this thread is inside a call into the plugin
@@ -501,6 +542,7 @@ impl GuiLink {
             GuiLink::close_gui(&mut g);
         } else if g.created {
             let resize = self.host.gui_resize.swap(0, Ordering::Relaxed);
+            let mut settle = None;
             // An editor whose window the user closed is freed below: it is not told a size any more.
             if resize != 0
                 && let Some(win) = g.window.as_ref().filter(|w| w.is_open())
@@ -523,10 +565,18 @@ impl GuiLink {
                 }
                 drop(applying);
                 // macOS may have given the window less than the plugin asked for (it is kept on its
-                // screen): the plugin follows the window, as after a user resize.
-                #[cfg(target_os = "macos")]
+                // screen): the plugin follows the window, as after a user resize. That calls into
+                // the plugin, so it waits until the lock is released.
                 if let Some(s) = &g.sizer {
-                    win.settle(s);
+                    settle = GuiLink::settle_later(win, s);
+                }
+            }
+            if let Some(settle) = settle {
+                // A plugin that pumps a nested event loop there may close the editor or drop its
+                // instance, which need the lock: the state is checked again once it is back.
+                match self.settle_unlocked(g, settle) {
+                    Some(back) => g = back,
+                    None => return self.take_edits(),
                 }
             }
             if g.window.as_ref().is_some_and(|w| !w.is_open()) {
@@ -553,6 +603,11 @@ impl GuiLink {
             }
         }
         drop(g);
+        self.take_edits()
+    }
+
+    /// The parameter edits reported since the last call.
+    fn take_edits(&self) -> Vec<(u32, f64)> {
         let mut e = self.host.edits.lock().unwrap_or_else(PoisonError::into_inner);
         let out = e.clone();
         e.clear();

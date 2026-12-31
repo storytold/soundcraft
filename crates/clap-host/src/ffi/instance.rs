@@ -585,6 +585,7 @@ impl Drop for Instance {
 #[cfg(not(target_os = "macos"))]
 mod tests {
     use super::super::clap_plugin_gui;
+    use super::super::gui::Deferred;
     use super::super::sizer::{GuiSizer, SizeTarget};
     use super::*;
     use std::cell::RefCell;
@@ -793,6 +794,55 @@ mod tests {
             #[cfg(windows)]
             // SAFETY: `IsWindow` accepts any value.
             assert_eq!(unsafe { windows_sys::Win32::UI::WindowsAndMessaging::IsWindow(window) }, 0, "the host window outlived its instance");
+        });
+    }
+
+    /// A size negotiation of the host window that follows a resize the host applied (what `idle`
+    /// does on macOS) runs without the editor lock: a plugin that closes its editor from a nested
+    /// event loop in it, or has its instance dropped on another thread (which waits for that
+    /// lock), neither deadlocks nor finds the editor still there afterwards.
+    #[test]
+    fn a_host_applied_resize_settles_without_the_editor_lock() {
+        on_main(|| {
+            // Nothing happens to the editor: it is handed back for the rest of the frame.
+            let inst = instance(&GUI, None);
+            let link = inst.gui.clone();
+            let probe = link.clone();
+            let settle: Deferred = Box::new(move || assert!(probe.inner.try_lock().is_ok(), "the editor lock is held while the plugin is called"));
+            let back = link.settle_unlocked(link.lock(), settle);
+            assert!(back.is_some(), "the editor is still open");
+            drop(back);
+
+            // The plugin closes the editor from inside the call.
+            let closer = link.clone();
+            let settle: Deferred = Box::new(move || closer.close());
+            assert!(link.settle_unlocked(link.lock(), settle).is_none(), "the closed editor is gone");
+            assert_eq!(events(), ["gui destroyed"]);
+            drop(inst);
+            release_dropped();
+            gone_once(&["gui destroyed", "plugin destroyed"]);
+        });
+    }
+
+    /// As above, with the instance dropped on another thread while the main thread settles.
+    #[test]
+    fn an_instance_dropped_elsewhere_while_the_window_settles_waits_for_it() {
+        on_main(|| {
+            let inst = instance(&GUI, None);
+            let link = inst.gui.clone();
+            let main = link.clone();
+            let settle: Deferred = Box::new(move || {
+                assert!(main.inner.try_lock().is_ok(), "the editor lock is held while the plugin is called");
+                // The drop waits for the main thread, and takes the lock to say so.
+                std::thread::Builder::new().name("audio".into()).spawn(move || drop(inst)).expect("spawn").join().expect("no panic");
+                main.close();
+                let _ = main.idle();
+                event("settled");
+            });
+            assert!(link.settle_unlocked(link.lock(), settle).is_none(), "the dropped instance's editor is gone");
+            assert_eq!(events(), ["settled"], "torn down under the call");
+            release_dropped();
+            gone_once(&["settled", "gui destroyed", "plugin destroyed"]);
         });
     }
 
