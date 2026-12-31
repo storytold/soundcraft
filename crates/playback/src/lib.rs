@@ -111,6 +111,10 @@ mod load;
 pub mod midi;
 pub mod record;
 
+#[cfg(not(target_arch = "wasm32"))]
+pub mod headless;
+pub mod midi_pass;
+
 pub use devices::AudioConfig;
 pub use load::AudioLoad;
 pub use preview::{PreviewFile, PreviewStatus, Wanted};
@@ -496,15 +500,16 @@ pub struct Player {
 }
 
 #[cfg(any(test, all(windows, feature = "asio")))]
-fn reuses_output_device(selected_input: Option<&str>, opened_output: &str) -> bool {
-    selected_input.is_none_or(|name| name == opened_output)
+fn reuses_output_device(selected_input: Option<&str>, opened_output: &str, id: &str) -> bool {
+    selected_input.is_none_or(|saved| devices::saved_as(saved, opened_output, id))
 }
 
 #[test]
 fn shared_asio_capture_requires_the_opened_output_or_default_input() {
-    assert!(reuses_output_device(None, "USB Mixer"));
-    assert!(reuses_output_device(Some("USB Mixer"), "USB Mixer"));
-    assert!(!reuses_output_device(Some("Other Input"), "USB Mixer"));
+    assert!(reuses_output_device(None, "USB Mixer", "usb"));
+    assert!(reuses_output_device(Some("USB Mixer"), "USB Mixer", "usb"));
+    assert!(reuses_output_device(Some("USB Mixer (usb)"), "USB Mixer", "usb"), "a choice saved with the device's id");
+    assert!(!reuses_output_device(Some("Other Input"), "USB Mixer", "usb"));
 }
 
 /// How long opening the output device may hold the calling thread (the UI thread: at startup the
@@ -664,7 +669,29 @@ impl Player {
     /// Input width at the selected rate without opening a recording stream: the width the
     /// recorder would open, for the routing menus.
     pub fn input_channels(&self, cfg: &AudioConfig) -> usize {
-        input_channels(cfg)
+        self.shared_input_channels(cfg).unwrap_or_else(|| input_channels(cfg))
+    }
+
+    /// The input width when the input `cfg` chooses opens on the open ASIO output device
+    /// ([`Player::open_input`]), read from that driver: listing the drivers, as [`input_channels`]
+    /// does, finds nothing while one is loaded. `None` when the input is not shared that way.
+    pub fn shared_input_channels(&self, cfg: &AudioConfig) -> Option<usize> {
+        #[cfg(all(windows, feature = "asio"))]
+        if let Some(device) = self.shared_input_device(cfg) {
+            let cfg = &self.input_config(cfg);
+            return Some(record::shared_input_channels(device, cfg, self.device_rate));
+        }
+        let _ = cfg;
+        None
+    }
+
+    /// The ASIO device the output plays on, when the input `cfg` chooses is that device too.
+    #[cfg(all(windows, feature = "asio"))]
+    fn shared_input_device(&self, cfg: &AudioConfig) -> Option<&cpal::Device> {
+        // While an idle recovery waits for the device, the old one may be gone: nothing to read yet.
+        self.asio_device
+            .as_ref()
+            .filter(|_| !self.awaiting_asio_output() && reuses_output_device(cfg.input.as_deref(), &self.device_name, &self.device_id))
     }
 
     /// The further output devices ([`AudioConfig::extra_outputs`]) and how each is doing.
@@ -762,10 +789,10 @@ impl Player {
     pub fn open_input(&self, cfg: &AudioConfig) -> Result<record::Recorder, record::InputOpenError> {
         let cfg = &self.input_config(cfg);
         #[cfg(all(windows, feature = "asio"))]
-        if let Some(device) = &self.asio_device
-            && reuses_output_device(cfg.input.as_deref(), &self.device_name)
-        {
-            let buffer = self.device_buffer.map_or(cpal::BufferSize::Default, cpal::BufferSize::Fixed);
+        if let Some(device) = self.shared_input_device(cfg) {
+            // The size the output runs at: one opened at the device's own size by number reports
+            // `Default`, and asking the driver for its default could then ask for another size.
+            let buffer = self.device_buffer.or(self.device_buffer_running).map_or(cpal::BufferSize::Default, cpal::BufferSize::Fixed);
             return record::Recorder::open_on_device(device, cfg, (self.device_rate, buffer));
         }
         record::Recorder::open_with(cfg).map_err(Into::into)

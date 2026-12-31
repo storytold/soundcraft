@@ -514,6 +514,8 @@ impl SoundApp {
         // would replace that plan, and with it where the take goes. Refused before anything
         // starts: the recorder, MIDI, the transport, the autosave and the session stay as they are.
         if self.take_plan.is_some() {
+            // The refusal replaces the stop message in every case, so don't repeat it inside the retry's error.
+            self.stopped_take = None;
             let why =
                 crate::localization::text("Cannot record: the last take couldn't be read from its Media Folder and is still waiting to be placed.");
             // Quitting only helps once the plan is on disk: a save that failed at Stop is tried again here.
@@ -666,6 +668,8 @@ impl SoundApp {
         // A pass started: an audio device problem said before it no longer holds the status line,
         // so a MIDI device lost during this pass is said.
         self.audio_problem = None;
+        // Nor does the message of an earlier stopped take hold the line while a new pass records.
+        self.stopped_take = None;
         self.record_selection = Some(soundcraft_engine::playback_range(self.engine.session()));
         // A selection kept from an earlier pass that was punched out on the fly is not this one's.
         self.selection_cued = false;
@@ -1058,6 +1062,7 @@ impl SoundApp {
     fn end_record_pass(&mut self, midi_pass: Option<u64>, cut: bool, unasked: bool) {
         self.engine.transport.recording = false;
         self.stop_note.clear();
+        self.stopped_take = None;
         // A selection to play made during the pass (a drag in the track area, while linked) stays after Stop.
         if self.record_selection.take().is_some_and(|at_start| at_start != soundcraft_engine::playback_range(self.engine.session())) {
             self.selection_cued = true;
@@ -3735,6 +3740,98 @@ mod tests {
         assert!(!after.contains("before you quit") && !after.contains("Autosave failed"), "{after}");
         assert!(after.ends_with(" Audio output: gone."), "{after}");
         assert_eq!(announced, after);
+    }
+
+    /// An app whose take couldn't be read back when `input_failed` ended the recording.
+    fn app_stopped_by_disk_with_unread_take(name: &str, autosaves: bool) -> (SoundApp, std::path::PathBuf) {
+        use soundcraft_engine::io::{Recording, Take, take_into};
+        use soundcraft_playback::record::Trouble;
+        let dir = std::env::temp_dir().join(format!("soundcraft-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (media, root) = (dir.join("Stage"), dir.join("Autosave"));
+        std::fs::create_dir_all(&media).unwrap();
+        if !autosaves {
+            std::fs::write(&root, b"a file where the folder goes").unwrap();
+        }
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        app.autosave_dir = Some(root);
+        app.run("media.configure", json!({"enabled": true, "folders": [media], "record_to": media})).unwrap();
+        app.run("track.new", json!({"count": 1, "format": "mono"})).unwrap();
+        let track = app.engine.session().tracks[0].id;
+        let path = take_into(&media, std::path::Path::new("Vox_01.wav"));
+        app.take_plan = Some(Recording {
+            start: 0,
+            pass: None,
+            punch: None,
+            placement_offset: 0,
+            record_offset: 0,
+            rate: 48_000,
+            takes: vec![Take { track, path, channels: 1, bus: false }],
+            new_playlists: false,
+        });
+        app.start_play(0, None, None);
+        app.engine.transport.recording = true;
+        app.input_failed(Trouble::Disk("The disk is full.".into()));
+        assert!(app.ui.status.starts_with("Recording stopped") && app.ui.status.contains(take_unread()), "{}", app.ui.status);
+        (app, dir)
+    }
+
+    /// Pressing Record while an unread take waits after a failed autosave retries the save and reports
+    /// "Autosave failed" once, without repeating the stop message inside the refusal.
+    #[test]
+    fn record_refused_for_an_unread_take_reports_autosave_failure_once() {
+        let (mut app, dir) = app_stopped_by_disk_with_unread_take("record-retry-unread", false);
+        assert!(app.take_unsaved && app.ui.status.matches("Autosave failed").count() == 1, "{}", app.ui.status);
+        app.start_recording(None);
+        let status = app.ui.status.clone();
+        app.close_autosave();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(status.starts_with("Cannot record:"), "{status}");
+        assert!(!status.contains("Recording stopped"), "{status}");
+        assert_eq!(status.matches("Autosave failed").count(), 1, "{status}");
+    }
+
+    /// When an unread take's autosave works at an automatic stop, then fails, then works again, the trailing
+    /// failure text is dropped and not announced. When the autosave failed at the stop and worked later,
+    /// `stopped_take` is updated too so a subsequent failure still keeps the "Recording stopped" message.
+    #[test]
+    fn waiting_take_saved_clears_a_later_autosave_failure_and_keeps_stopped_take_in_sync() {
+        // Worked at stop -> failed later -> worked again.
+        let (mut app, dir) = app_stopped_by_disk_with_unread_take("saved-again-unread", true);
+        let stopped = app.ui.status.clone();
+        assert!(!app.take_unsaved && !stopped.contains("Autosave failed"), "{stopped}");
+        let root = app.autosave_dir.clone().unwrap();
+        std::fs::remove_dir_all(&root).unwrap();
+        std::fs::write(&root, b"blocked").unwrap();
+        assert!(!app.write_autosave());
+        let failed = app.ui.status.clone();
+        assert!(app.take_unsaved && failed.starts_with(&stopped) && failed.contains("Autosave failed"), "{failed}");
+        std::fs::remove_file(&root).unwrap();
+        app.queue_autosave(root.clone());
+        app.autosaver.as_ref().unwrap().flush().unwrap();
+        app.autosave_changes();
+        let (recovered, announced) = (app.ui.status.clone(), app.ui.announcement.clone());
+        app.close_autosave();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(recovered, stopped, "trailing failure text should be dropped");
+        assert!(!announced.contains("Autosave failed") && !recovered.contains("Autosave failed"), "{recovered} / {announced}");
+
+        // Failed at stop -> worked later -> failed again.
+        let (mut app, dir) = app_stopped_by_disk_with_unread_take("saved-then-failed-unread", false);
+        let root = app.autosave_dir.clone().unwrap();
+        std::fs::remove_file(&root).unwrap();
+        app.queue_autosave(root.clone());
+        app.autosaver.as_ref().unwrap().flush().unwrap();
+        app.autosave_changes();
+        let saved = app.ui.status.clone();
+        assert!(!app.take_unsaved && !saved.contains("Autosave failed") && !saved.contains("before you quit"), "{saved}");
+        std::fs::remove_dir_all(&root).unwrap();
+        std::fs::write(&root, b"blocked").unwrap();
+        assert!(!app.write_autosave());
+        let failed_again = app.ui.status.clone();
+        app.close_autosave();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(failed_again.starts_with("Recording stopped") && failed_again.contains("Autosave failed"), "{failed_again}");
     }
 
     /// An older autosave that works while the one with the take's plan is still to come leaves the notice alone: quitting

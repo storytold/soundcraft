@@ -73,8 +73,9 @@ pub use render::{
     render_clip_gain, render_limit, sanitize_name,
 };
 pub(crate) use render::{
-    add_rendered, begin_rendered, end_rendered, missing_audio, note_failed_plugins, note_missing_plugins, refuse_missing_clip, render_track_checked,
-    report_failed_plugins, report_missing_audio, report_missing_plugins, with_ending,
+    RENDER_BLOCK, Render, RenderOut, add_rendered, add_whole, begin_rendered, copy_blocks, end_rendered, missing_audio, note_failed_plugins,
+    note_missing_plugins, refuse_missing_clip, render_audio, render_clips_to, render_track_checked, report_failed_plugins, report_missing_audio,
+    report_missing_plugins, with_ending,
 };
 #[cfg(test)]
 pub(crate) use session::StreamThreshold;
@@ -5511,7 +5512,7 @@ fn file_name(path: &str) -> Option<String> {
 /// A file name as take names are compared: lowercased and in its composed Unicode form (NFC) on every system, as the
 /// folder may be on a volume that ignores case, or, as on a Mac, finds a file by either form of its name (`한` as one
 /// character or as its three letters), whatever the system. Where they matter, that only skips a free name.
-fn fold_case(name: &str) -> String {
+pub(crate) fn fold_case(name: &str) -> String {
     icu_normalizer::ComposingNormalizerBorrowed::new_nfc().normalize(&name.to_lowercase()).into_owned()
 }
 
@@ -6886,6 +6887,32 @@ mod export_replacement_tests {
             recover_interrupted_save(&opened).unwrap();
             assert_eq!(std::fs::read(&saved).unwrap(), b"the old contents");
             assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "the copy is gone");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+    /// The copy an interrupted save keeps can be damaged itself. One that is cut short, or whose first lines no
+    /// longer say what it holds, is never written over the preset, and it stays, since it may be all there is.
+    #[cfg(unix)]
+    #[test]
+    fn a_damaged_copy_of_an_interrupted_save_is_never_put_back() {
+        use std::os::unix::fs::MetadataExt as _;
+        let dir = scratch("damaged-copy");
+        let file = dir.join("Vox.json");
+        std::fs::write(&file, b"cut sh").unwrap();
+        let m = std::fs::metadata(&file).unwrap();
+        let copy = encode_saving_copy(m.dev(), m.ino(), b"the old contents", b"cut short");
+        let header = copy.len() - b"the old contents".len() - b"cut short".len();
+        let mut damaged: Vec<Vec<u8>> = (0..copy.len()).map(|end| copy[..end].to_vec()).collect();
+        damaged.push([copy.as_slice(), b"!"].concat());
+        for lengths in ["", "16", "16 9 1", "-16 9", "17 9", "18446744073709551615 9", "18446744073709551616 9", "18446744073709551615 26"] {
+            let head = format!("{} {} {lengths}\n", m.dev(), m.ino());
+            damaged.push([SAVING_COPY_MAGIC, head.as_bytes(), &copy[header..]].concat());
+        }
+        for copy in damaged {
+            std::fs::write(saving_backup(&file), &copy).unwrap();
+            assert!(recover_interrupted_save(&file).is_err(), "{:?}", String::from_utf8_lossy(&copy));
+            assert_eq!(std::fs::read(&file).unwrap(), b"cut sh");
+            assert_eq!(std::fs::read(saving_backup(&file)).unwrap(), copy, "the copy stays");
         }
         std::fs::remove_dir_all(dir).unwrap();
     }
