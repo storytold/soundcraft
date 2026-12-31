@@ -1841,6 +1841,13 @@ impl AudioState {
         self.fill_session(out, channels, device_frames);
         let main = self.mix.main_device_outputs(channels.max(1));
         self.preview.mix(&self.shared.preview, out, channels, main);
+        // Only a quiet, stopped device can send a measurement. Work after the mix so
+        // the signal cannot enter a track, meter, send, print or recorded take.
+        if let Some(at) = self.callback_at {
+            self.shared.probe.send(at, device_frames, channels, out, || {
+                !self.playing && !self.recording && !soundcraft_mix::monitors_audio_input(&self.session, self.input.is_some())
+            });
+        }
     }
 
     /// The session's part of it: silence while nothing plays or is monitored.

@@ -852,10 +852,29 @@ fn run_on_notes(app: &mut SoundApp, cid: ClipId, label: &str, id: &str, mut para
             if !follow_note_map(app, cid, &reply, old_len, new_len) && !unchanged {
                 app.midi.selected.clear();
             }
-            announce(app, crate::localized_format!("Done: {action}", action = label));
+            if !say_left_in_place(app, id, &reply) {
+                announce(app, crate::localized_format!("Done: {action}", action = label));
+            }
         }
         Err(e) => refuse(app, &e),
     }
+}
+
+/// Says so when Quantize, the command `id`, left notes where they were, as their grid line is outside the clip. The status
+/// line shows it until Quantize next succeeds. Whether any stayed.
+fn say_left_in_place(app: &mut SoundApp, id: &str, reply: &Value) -> bool {
+    let words = match reply.get("left_in_place").and_then(Value::as_u64) {
+        None | Some(0) => return false,
+        Some(1) => text("Quantize left 1 note in place: its grid line is outside the clip.").to_owned(),
+        Some(n) => crate::localized_format!("Quantize left {n} notes in place: their grid lines are outside the clip.", n = n),
+    };
+    app.show_command_error_text(id, words.clone());
+    // It is about notes of this session: opening another one takes it away.
+    app.document_command_status = Some(app.ui.status.clone());
+    // As in [`refuse`], it is said here.
+    app.ui.announcement.clear();
+    announce(app, words);
+    true
 }
 
 #[cfg(test)]
