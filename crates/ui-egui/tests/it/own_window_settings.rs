@@ -107,23 +107,19 @@ impl Song {
     }
 
     /// Whether a crash now brings back `gain`: a copy of the autosave, since this app still holds its
-    /// own. It is written in the background.
+    /// own. It is written in the background, and copied only once that is done: reading the folder
+    /// meanwhile can make the write fail on Windows, and it is tried again only with the next change.
     fn brings_back(&self, gain: f64) -> bool {
+        self.app.finish_autosaves().unwrap();
         let copy = self.dir.join("crash");
-        (0..200).any(|_| {
-            let _ = std::fs::remove_dir_all(&copy);
-            copy_dir(&self.dir.join("Autosave"), &copy);
-            let found = leftovers(&copy).first().is_some_and(|left| {
-                let mut e = Engine::default();
-                recover(&mut e, left).is_ok_and(|_| {
-                    let held = e.session().track(self.vox).and_then(|t| t.mixer.inserts[0].as_ref()?.state_bytes());
-                    held == Some(state(gain))
-                })
-            });
-            if !found {
-                std::thread::sleep(Duration::from_millis(25));
-            }
-            found
+        let _ = std::fs::remove_dir_all(&copy);
+        copy_dir(&self.dir.join("Autosave"), &copy);
+        leftovers(&copy).first().is_some_and(|left| {
+            let mut e = Engine::default();
+            recover(&mut e, left).is_ok_and(|_| {
+                let held = e.session().track(self.vox).and_then(|t| t.mixer.inserts[0].as_ref()?.state_bytes());
+                held == Some(state(gain))
+            })
         })
     }
 }

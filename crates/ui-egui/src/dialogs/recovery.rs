@@ -71,6 +71,9 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
             what = what,
             age = age
         )));
+        if let Some(u) = left.unanswered() {
+            ui.add(crate::controls::report_text(crate::app::unanswered_note(u)));
+        }
         // Warn before the user chooses the latest or an earlier version.
         if newer {
             ui.caption(crate::localization::text(

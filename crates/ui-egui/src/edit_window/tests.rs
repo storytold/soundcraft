@@ -1778,6 +1778,16 @@ fn a_quick_clip_drag_keeps_the_clip_under_the_pointer() {
 
 /// The Edit window, and from where to where to drag in it for `what`.
 fn drag_for(what: &str) -> (Harness<'static, SoundApp>, Pos2, Pos2) {
+    // (each kind in a function of its own: a test build keeps the window of every arm on the stack)
+    match what {
+        "a selection" | "a take" | "a zoom" | "a new MIDI clip" | "a breakpoint" | "a pencil stroke" => drag_in_a_lane(what),
+        "a range on a ruler" | "a marker" | "a tempo change" | "a marker by its name at the view's edge" => drag_on_a_ruler(what),
+        "a folder's block" | "a selection over a folder's block" => drag_on_a_folder(what),
+        _ => drag_on_a_clip(what),
+    }
+}
+
+fn drag_in_a_lane(what: &str) -> (Harness<'static, SoundApp>, Pos2, Pos2) {
     let with = |tool: &str, kind: &str| {
         let mut engine = soundcraft_engine::Engine::default();
         engine.execute("track.new", &json!({"count": 3, "kind": kind})).unwrap();
@@ -1804,6 +1814,12 @@ fn drag_for(what: &str) -> (Harness<'static, SoundApp>, Pos2, Pos2) {
             let (h, _, [a, b], _) = breakpoints_over_a_clip("pencil");
             (h, a + vec2(20.0, 0.0), b + vec2(20.0, -15.0))
         }
+        _ => panic!("no such drag: {what}"),
+    }
+}
+
+fn drag_on_a_ruler(what: &str) -> (Harness<'static, SoundApp>, Pos2, Pos2) {
+    match what {
         "a range on a ruler" => {
             let h = harness_with_ruler("min_secs", &[("edit.mode", json!({"mode": "grid"}))]);
             let from = ruler_point(&h, 110.0);
@@ -1824,42 +1840,43 @@ fn drag_for(what: &str) -> (Harness<'static, SoundApp>, Pos2, Pos2) {
             let from = ruler_point(&h, 50.0);
             (h, from, from + vec2(120.0, 0.0))
         }
-        "a folder's block" | "a selection over a folder's block" => {
-            let mut engine = soundcraft_engine::demo::demo_engine();
-            let folder = engine.execute("track.move_to_new_folder", &json!({"tracks": ["Kick", "Snare", "Hats"]})).unwrap()["folder"].clone();
-            engine.execute("track.folder_toggle", &json!({"track": folder, "open": false})).unwrap();
-            engine.execute("edit.tool", &json!({"tool": "smart"})).unwrap();
-            engine.execute("edit.mode", &json!({"mode": "slip"})).unwrap();
-            let h = harness_with(engine);
-            let row = row(&h, row_ids(&h).iter().position(|id| folder == json!(id.0)).unwrap());
-            let half = if what == "a folder's block" { 8.0 } else { -8.0 };
-            let from = pos2(timeline(&h).min.x + 100.0, row.center().y + half);
-            (h, from, from + vec2(60.0, 0.0))
-        }
-        _ => {
-            let mut h = smart_demo();
-            let tl = timeline(&h);
-            let (clip, lane) = clip_on_screen(&h, |xs, xe| xs > tl.min.x + 30.0 && xe < tl.max.x - 100.0 && xe - xs > 200.0);
-            let s = h.state().engine.session();
-            let (xs, xe) = (x_of(s, tl, clip.start), x_of(s, tl, clip.end()));
-            let low = lane.min.y + lane.height() * 0.75;
-            let (mut from, by) = match what {
-                "a clip's start" => (pos2(xs + 2.0, low), vec2(60.0, 0.0)),
-                "a clip's end" => (pos2(xe - 2.0, low), vec2(-60.0, 0.0)),
-                "a clip" => (pos2((xs + xe) / 2.0, low), vec2(60.0, 0.0)),
-                "a fade" => (pos2(xs + 6.0, lane.min.y + 4.0), vec2(60.0, 0.0)),
-                "a clip's gain" | "the gain of a clip cut off at the view's edge" => {
-                    (clip_gain_icon(s, tl, lane, &clip).unwrap().center(), vec2(0.0, 40.0))
-                }
-                _ => panic!("no such drag: {what}"),
-            };
-            if what.ends_with("at the view's edge") {
-                scroll_by(&mut h, from.x - tl.min.x + 60.0);
-                from.x = tl.min.x + 8.0;
-            }
-            (h, from, from + by)
-        }
+        _ => panic!("no such drag: {what}"),
     }
+}
+
+fn drag_on_a_folder(what: &str) -> (Harness<'static, SoundApp>, Pos2, Pos2) {
+    let mut engine = soundcraft_engine::demo::demo_engine();
+    let folder = engine.execute("track.move_to_new_folder", &json!({"tracks": ["Kick", "Snare", "Hats"]})).unwrap()["folder"].clone();
+    engine.execute("track.folder_toggle", &json!({"track": folder, "open": false})).unwrap();
+    engine.execute("edit.tool", &json!({"tool": "smart"})).unwrap();
+    engine.execute("edit.mode", &json!({"mode": "slip"})).unwrap();
+    let h = harness_with(engine);
+    let row = row(&h, row_ids(&h).iter().position(|id| folder == json!(id.0)).unwrap());
+    let half = if what == "a folder's block" { 8.0 } else { -8.0 };
+    let from = pos2(timeline(&h).min.x + 100.0, row.center().y + half);
+    (h, from, from + vec2(60.0, 0.0))
+}
+
+fn drag_on_a_clip(what: &str) -> (Harness<'static, SoundApp>, Pos2, Pos2) {
+    let mut h = smart_demo();
+    let tl = timeline(&h);
+    let (clip, lane) = clip_on_screen(&h, |xs, xe| xs > tl.min.x + 30.0 && xe < tl.max.x - 100.0 && xe - xs > 200.0);
+    let s = h.state().engine.session();
+    let (xs, xe) = (x_of(s, tl, clip.start), x_of(s, tl, clip.end()));
+    let low = lane.min.y + lane.height() * 0.75;
+    let (mut from, by) = match what {
+        "a clip's start" => (pos2(xs + 2.0, low), vec2(60.0, 0.0)),
+        "a clip's end" => (pos2(xe - 2.0, low), vec2(-60.0, 0.0)),
+        "a clip" => (pos2((xs + xe) / 2.0, low), vec2(60.0, 0.0)),
+        "a fade" => (pos2(xs + 6.0, lane.min.y + 4.0), vec2(60.0, 0.0)),
+        "a clip's gain" | "the gain of a clip cut off at the view's edge" => (clip_gain_icon(s, tl, lane, &clip).unwrap().center(), vec2(0.0, 40.0)),
+        _ => panic!("no such drag: {what}"),
+    };
+    if what.ends_with("at the view's edge") {
+        scroll_by(&mut h, from.x - tl.min.x + 60.0);
+        from.x = tl.min.x + 8.0;
+    }
+    (h, from, from + by)
 }
 
 /// A button pressed or let go, for the input of a frame that gets more than that.

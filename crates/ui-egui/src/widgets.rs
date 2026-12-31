@@ -26,7 +26,7 @@ pub fn vgradient(p: &Painter, r: Rect, top: Color32, bottom: Color32) {
 }
 
 /// A rounded rectangle shaded from `top` to `bottom`, with egui's anti-aliased edges.
-pub fn rounded_vgradient(p: &Painter, r: Rect, radius: f32, top: Color32, bottom: Color32) {
+pub fn rounded_vgradient(p: &Painter, r: Rect, radius: impl Into<egui::CornerRadius>, top: Color32, bottom: Color32) {
     let options = p.ctx().tessellation_options(|o| *o);
     let mut tessellator = egui::epaint::Tessellator::new(p.pixels_per_point(), options, [1, 1], Vec::new());
     let mut mesh = Mesh::default();
@@ -604,12 +604,23 @@ pub(crate) fn focus_ring(p: &Painter, r: Rect) {
 /// The tones of [`focus_ring`] along the inside of `r` while `resp` has the keyboard focus. Every control that paints
 /// itself calls this: inside its own edge no neighbour paints over it, and no clip rectangle cuts it off.
 pub(crate) fn show_focus(p: &Painter, r: Rect, resp: &Response) {
+    show_focus_round(p, r, egui::CornerRadius::ZERO, resp);
+}
+
+/// [`show_focus`] for a control with round `corners`.
+pub(crate) fn show_focus_round(p: &Painter, r: Rect, corners: egui::CornerRadius, resp: &Response) {
     if !resp.has_focus() {
         return;
     }
     let [outer, inner] = focus_ring_colors(&Tokens::current());
-    p.rect_stroke(r, 0.0, Stroke::new(1.0, outer), StrokeKind::Inside);
-    p.rect_stroke(r.shrink(1.0), 0.0, Stroke::new(1.0, inner), StrokeKind::Inside);
+    p.rect_stroke(r, corners, Stroke::new(1.0, outer), StrokeKind::Inside);
+    p.rect_stroke(r.shrink(1.0), inside(corners), Stroke::new(1.0, inner), StrokeKind::Inside);
+}
+
+/// The corners of a rectangle one point inside one with these `corners`.
+pub(crate) fn inside(corners: egui::CornerRadius) -> egui::CornerRadius {
+    let egui::CornerRadius { nw, ne, sw, se } = corners;
+    egui::CornerRadius { nw: nw.saturating_sub(1), ne: ne.saturating_sub(1), sw: sw.saturating_sub(1), se: se.saturating_sub(1) }
 }
 
 /// The dB scale of a [`meter`] drawn in `r`, its numbers ending at `x`.
