@@ -30,7 +30,7 @@ fn ev(port: u8, status: u8, data1: u8, data2: u8) -> LiveMidi {
 fn play(thru: &mut Thru, s: &Session, names: &MidiPorts, events: &[LiveMidi]) -> Wire {
     let mut wire = Wire::new();
     for e in events {
-        thru.route(s, names, 0, e, &mut |d, m| wire.push((d.to_owned(), m.to_vec())));
+        thru.route(s, names, 0, 0, e, &mut |d, m| wire.push((d.to_owned(), m.to_vec())));
     }
     wire
 }
@@ -204,7 +204,7 @@ fn a_lost_port_stop_and_a_reopened_port_end_what_thru_holds() {
     let mut thru = Thru::default();
     play(&mut thru, &s, &names, &[ev(0, 0x90, 60, 100), ev(1, 0x90, 62, 100), ev(1, 0xB0, 64, 100)]);
     let mut wire = Wire::new();
-    thru.release_ports(midi_port_bit(1), &mut |d, m| wire.push((d.to_owned(), m.to_vec())));
+    thru.release_ports(midi_port_bit(1), &|_| 0, &mut |d, m| wire.push((d.to_owned(), m.to_vec())));
     wire.sort();
     assert_eq!(wire, [w("Other", &[0x83, 62, 0]), w("Other", &[0xB3, 64, 0]), w("PC1X", &[0x82, 62, 0]), w("PC1X", &[0xB2, 64, 0])]);
     wire.clear();
@@ -228,7 +228,7 @@ fn a_reopened_port_quiets_every_channel_thru_played_on_since_it_was_opened_even_
     let mut thru = Thru::default();
     play(&mut thru, &s, &names, &[ev(0, 0x90, 60, 100), ev(0, 0xB0, 64, 127)]);
     let mut lost = Wire::new();
-    thru.release_ports(midi_port_bit(0), &mut |d, m| lost.push((d.to_owned(), m.to_vec())));
+    thru.release_ports(midi_port_bit(0), &|_| 0, &mut |d, m| lost.push((d.to_owned(), m.to_vec())));
     assert!(!thru.holds() && !lost.is_empty(), "released (the sends may have failed)");
     assert_eq!(thru.reopened("SYN"), 1 << 0);
     assert_eq!(thru.reopened("Other"), 1 << 5);
@@ -236,4 +236,30 @@ fn a_reopened_port_quiets_every_channel_thru_played_on_since_it_was_opened_even_
     // A controller alone leaves nothing sounding.
     play(&mut thru, &s, &names, &[ev(0, 0xB0, 1, 20)]);
     assert_eq!(thru.reopened("SYN"), 0);
+}
+
+/// The worker learns of a port's loss one service late: a key pressed after the loss has already
+/// been sent on and is held. The loss ends what arrived up to it, also with the loss's own stamp,
+/// and leaves the later key and pedal to their own release.
+#[test]
+fn a_loss_ends_only_what_arrived_up_to_it() {
+    let (mut s, names) = (session(), names());
+    track(&mut s, TrackKind::Midi, "SYN", 0);
+    let mut thru = Thru::default();
+    let mut wire = Wire::new();
+    for (arrived, e) in [(10, ev(0, 0x90, 60, 100)), (20, ev(0, 0x90, 62, 100)), (30, ev(0, 0x90, 64, 100)), (30, ev(0, 0xB0, 64, 127))] {
+        thru.route(&s, &names, 0, arrived, &e, &mut |d, m| wire.push((d.to_owned(), m.to_vec())));
+    }
+    wire.clear();
+    thru.release_ports(midi_port_bit(0), &|_| 20, &mut |d, m| wire.push((d.to_owned(), m.to_vec())));
+    wire.sort();
+    assert_eq!(wire, [w("SYN", &[0x80, 60, 0]), w("SYN", &[0x80, 62, 0])]);
+    assert!(thru.holds(), "the key and pedal from after the loss stay down");
+    assert_eq!(play(&mut thru, &s, &names, &[ev(0, 0x80, 64, 0), ev(0, 0xB0, 64, 0)]), [w("SYN", &[0x80, 64, 0]), w("SYN", &[0xB0, 64, 0])]);
+    assert!(!thru.holds());
+    // A key pressed again after the loss is held from then.
+    thru.route(&s, &names, 0, 10, &ev(0, 0x90, 60, 100), &mut |_, _| {});
+    thru.route(&s, &names, 0, 40, &ev(0, 0x90, 60, 100), &mut |_, _| {});
+    thru.release_ports(midi_port_bit(0), &|_| 30, &mut |_, _| panic!("pressed again after the loss"));
+    assert!(thru.holds());
 }

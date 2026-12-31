@@ -1085,9 +1085,17 @@ impl MidiFeed {
     }
 
     /// Worker: the ports ([`midi_port_bit`]) whose input was lost or closed since it last asked:
-    /// the notes they hold through thru have to be released.
+    /// the notes they hold through thru have to be released, those that arrived up to
+    /// [`Self::thru_lost_at`].
     pub(crate) fn take_thru_lost(&self) -> u64 {
         self.thru.lost.swap(0, Ordering::AcqRel)
+    }
+
+    /// Worker: when `port` last lost input for thru, on the clock of the events' stamps
+    /// (`i64::MIN`: never). Read after [`Self::take_thru_lost`]: it covers every loss that
+    /// returned.
+    pub(crate) fn thru_lost_at(&self, port: u8) -> i64 {
+        self.thru.lost_at.get(lost_bit(port)).map_or(i64::MIN, |at| at.load(Ordering::Acquire))
     }
 
     /// Worker: `bytes` is about to go out on the output port `output`, from `sender`. The same
@@ -3857,6 +3865,27 @@ mod tests {
         assert!(feed.next_thru().is_some());
     }
 
+    /// Two ALSA loopback ports: what goes out on one and comes back on it is its echo; the same
+    /// message arriving on the other at once is played, not taken for that echo.
+    #[test]
+    fn an_echo_on_one_alsa_loopback_port_is_not_taken_from_the_other() {
+        let raw = ["Midi Through:Midi Through Port-0 14:0", "Midi Through:Midi Through Port-1 14:1"];
+        let inputs = unique_names(raw.map(String::from));
+        let outputs = port_base_names(raw);
+        assert_eq!(inputs, ["Midi Through 0", "Midi Through 1"]);
+        let feed = MidiFeed::default();
+        let ports: Vec<u8> = inputs.iter().map(|name| feed.ports().assign(name)).collect();
+        feed.attach_thru(std::thread::current());
+        feed.set_clock(1_000_000);
+        feed.sent(&outputs[0], &[0x92, 60, 100], SentBy::Thru);
+        feed.receive(ports[1], &[0x92, 60, 100]);
+        assert_eq!(feed.thru_echoes(), 0, "port 1 is not port 0");
+        assert_eq!(std::iter::from_fn(|| feed.next()).map(|(_, e)| e.port).collect::<Vec<_>>(), [ports[1]]);
+        feed.receive(ports[0], &[0x92, 60, 100]);
+        assert_eq!(feed.thru_echoes(), 1, "port 0's echo is still known");
+        assert!(feed.next().is_none());
+    }
+
     #[test]
     fn a_closed_connection_does_not_use_up_the_echo_the_new_one_brings() {
         let feed = MidiFeed::default();
@@ -4056,8 +4085,8 @@ mod tests {
         feed.receive(keys, &[0x80, 60, 0]);
         feed.receive(keys, &[0xB0, 64, 0]);
         let (mut thru, mut wire) = (crate::thru::Thru::default(), Vec::new());
-        while let Some((_, e)) = feed.next_thru() {
-            thru.route(&s, feed.ports(), 0, &e, &mut |_, m| wire.push(m.to_vec()));
+        while let Some((arrived, e)) = feed.next_thru() {
+            thru.route(&s, feed.ports(), 0, arrived, &e, &mut |_, m| wire.push(m.to_vec()));
         }
         assert_eq!(wire, [vec![0x94, 60, 100], vec![0xB4, 64, 127], vec![0x84, 60, 0], vec![0xB4, 64, 0]]);
         assert!(!thru.holds(), "nothing hangs on the synth");

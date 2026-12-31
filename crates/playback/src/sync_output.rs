@@ -178,6 +178,9 @@ enum Update {
     /// The callback was sent a transport command: what it had published last before that, and
     /// whether the command is a Stop.
     Wake(Option<(u64, bool)>, bool),
+    /// Stop while the transport was not playing: MIDI Thru lets go of what it holds, as it does
+    /// when the transport stops.
+    ThruStop,
 }
 impl Output {
     pub(crate) fn restore_port_ids(&self, ids: &BTreeMap<String, String>) {
@@ -288,6 +291,10 @@ impl Output {
         // A Stop that no callback gets still ends the notes that sound.
         if (send() || stop) && !already_stopped {
             let _ = tx.send(Update::Wake(before, stop));
+        }
+        // No playing transport will be seen to stop: MIDI Thru is told of the Stop itself.
+        if stop && !before.is_some_and(|(_, playing)| playing) {
+            let _ = tx.send(Update::ThruStop);
         }
     }
     pub(crate) fn trouble(&self) -> Option<String> {
@@ -444,8 +451,18 @@ fn pedal(bytes: &[u8]) -> Option<(u8, bool)> {
 }
 /// Whether MIDI Thru has the key of this clip Note-Off sounding (`keys`, [`Port::thru_keys`]), or
 /// the pedal of this clip pedal up down (`pedal`, [`Port::thru_pedal`]): the clip's message is
-/// held back, and Thru's own ends the note or lifts the pedal.
+/// held back, and Thru's own ends the note or lifts the pedal. So is the clips' All Notes Off or
+/// All Sound Off on a channel where Thru holds a key or the pedal, whenever it is sent (a Stop
+/// the output delay sends after Thru played a new key, a route replaced, the audio running out):
+/// the player still holds those. The clips end their own notes one by one before it. The
+/// quieting of a reopened port and All MIDI Notes Off go out after Thru let go of the port.
 fn thru_holds(keys: &[u128; 16], pedal_down: u16, bytes: &[u8]) -> bool {
+    if let [status, 120 | 123, ..] = bytes
+        && status & 0xf0 == 0xb0
+    {
+        let channel = status & 0x0f;
+        return keys[usize::from(channel)] != 0 || pedal_down & (1 << channel) != 0;
+    }
     if let Some((channel, false)) = pedal(bytes) {
         return pedal_down & (1 << channel) != 0;
     }
@@ -556,19 +573,9 @@ impl<C: SyncPort> Port<C> {
                             self.future.retain(|e| e.route != route_index || releases(&e.bytes[..e.len]));
                             pending.retain(|e| e.route != route_index || releases(&e.bytes[..e.len]));
                             log::warn!("MIDI output {name}: no audio for {AUDIO_RAN_OUT:?} while playing; notes ended");
-                            // All Notes Off and All Sound Off would cut what MIDI Thru plays
-                            // on a channel (see `clear_route`); its Note-Offs and pedal up are
-                            // held back below as for any clip message.
-                            let (keys, pedal) = (self.thru_keys, self.thru_pedal);
-                            r.encoder.output_lost(&mut |m| {
-                                if let [status, 120 | 123, ..] = m
-                                    && status & 0xf0 == 0xb0
-                                    && (keys[usize::from(status & 0x0f)] != 0 || pedal & (1 << (status & 0x0f)) != 0)
-                                {
-                                    return;
-                                }
-                                pending.extend(Event::new(route_index, transport, now, m));
-                            });
+                            // What would cut what MIDI Thru plays is held back below
+                            // ([`thru_holds`]), as for any clip message.
+                            r.encoder.output_lost(&mut |m| pending.extend(Event::new(route_index, transport, now, m)));
                         }
                         // Woken by the next block, should the callback come back. Armed under
                         // the lock, then read again: a block published since the read above is
@@ -787,12 +794,12 @@ impl LiveThru {
         let thru = &mut self.thru;
         let lost = f.take_thru_lost();
         if lost != 0 {
-            thru.release_ports(lost, &mut |name, msg| send_thru(ports, name, msg, f, stats, None));
+            thru.release_ports(lost, &|port| f.thru_lost_at(port), &mut |name, msg| send_thru(ports, name, msg, f, stats, None));
         }
         let mut at = None;
         while let Some((arrived, e)) = f.next_thru() {
             let at = *at.get_or_insert_with(|| play_position(view, now));
-            thru.route(session, f.ports(), at, &e, &mut |name, msg| send_thru(ports, name, msg, f, stats, Some(arrived)));
+            thru.route(session, f.ports(), at, arrived, &e, &mut |name, msg| send_thru(ports, name, msg, f, stats, Some(arrived)));
         }
         let playing = view.lock().unwrap_or_else(std::sync::PoisonError::into_inner).transport_state().is_some_and(|(_, playing)| playing);
         if std::mem::replace(&mut self.was_playing, playing) && !playing {
@@ -834,20 +841,12 @@ fn play_position(view: &View, now: Instant) -> i64 {
 }
 /// Stop the route `index` of `port`. Its notes end one by one; its pedal up and All Notes Off are
 /// not sent on a channel where MIDI Thru holds a key or the pedal, which the player still holds
-/// (a route replaced by an offset change, say). All MIDI Notes Off, and a port that closes, end
-/// Thru's notes too.
+/// (a route replaced by an offset change, say: [`thru_holds`]). All MIDI Notes Off, and a port
+/// that closes, end Thru's notes too.
 fn clear_route<C: SyncPort>(name: &str, port: &mut Port<C>, index: usize, stats: &Stats) {
     port.future.retain(|event| event.route != index);
     if let Some(mut route) = port.routes[index].take() {
-        route.encoder.stop(&mut |msg| {
-            if let [status, 123, ..] = msg
-                && status & 0xf0 == 0xb0
-                && (port.thru_keys[usize::from(status & 0x0f)] != 0 || port.thru_pedal & (1 << (status & 0x0f)) != 0)
-            {
-                return;
-            }
-            send_now(name, port, msg, stats);
-        });
+        route.encoder.stop(&mut |msg| send_now(name, port, msg, stats));
     }
 }
 /// The port `name` was opened again: send the clips' quieting now ([`SyncEncoder::quiet`]),
@@ -1124,6 +1123,7 @@ fn drive_ports<C: SyncPort>(
                         messages(&mut |msg| send_now(name, p, msg, &stats));
                     }
                 }
+                Update::ThruStop => live.release_all(&mut ports, &stats),
                 Update::Wake(before, stop) => {
                     // A Stop the callback has not answered yet still ends the notes, by its own
                     // deadline, when another command follows it.

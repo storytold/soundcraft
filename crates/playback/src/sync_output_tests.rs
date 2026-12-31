@@ -638,7 +638,62 @@ fn stopping_an_already_stopped_presentation_does_not_expect_another_transition()
     let (audio, callback) = channel();
     output.send_transport(true, || audio.send(Cmd::Stop).is_ok());
     assert!(matches!(callback.try_recv(), Ok(Cmd::Stop)));
+    // MIDI Thru still hears of the Stop: no transport will be seen to stop.
+    assert!(matches!(requests.try_recv(), Ok(Update::ThruStop)));
     assert!(matches!(requests.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)));
+    // A Stop while playing leaves Thru to the transport's stop, which the worker sees.
+    output.view.lock().unwrap().push(block(Instant::now(), 0., 480., Duration::ZERO));
+    output.send_transport(true, || audio.send(Cmd::Stop).is_ok());
+    assert!(matches!(requests.try_recv(), Ok(Update::Wake(_, true))));
+    assert!(matches!(requests.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)));
+}
+
+/// With the transport stopped, a key and the pedal held through MIDI Thru: Stop lets go of them,
+/// as a Stop while playing does.
+#[test]
+fn a_stop_while_stopped_ends_what_thru_holds() {
+    use soundcraft_model::{ChannelFormat, MidiOutput, TrackKind};
+    struct Sink(Sender<Vec<u8>>);
+    impl SyncPort for Sink {
+        fn send_at(&mut self, _at: Instant, b: &[u8]) -> Result<Instant, String> {
+            self.0.send(b.to_vec()).unwrap();
+            Ok(Instant::now())
+        }
+    }
+    let mut s = Session::new("t", soundcraft_time::SampleRate::HZ_48000);
+    let t = s.add_track(TrackKind::Midi, ChannelFormat::Stereo, None);
+    MidiOutput::store(&mut s.edit, t, Some(MidiOutput { device: "DIN", channel: 3 }));
+    s.track_mut(t).unwrap().mixer.record_arm = true;
+    let view = View::default();
+    view.lock().unwrap().push(Presentation { playing: false, ..block(Instant::now(), 0., 0., Duration::ZERO) });
+    let (tx, rx) = channel();
+    let (evt, got) = channel();
+    let stats = Arc::new(Stats::default());
+    let feed = Arc::new(MidiFeed::default());
+    let (worker_view, worker_stats, session) = (view.clone(), stats.clone(), Arc::new(s));
+    let handle =
+        std::thread::spawn(move || drive(worker_view, session, rx, Default::default(), worker_stats, move |_| Ok((Sink(evt.clone()), None))));
+    let worker = handle.thread().clone();
+    tx.send(routes(&[("DIN", 0)], false)).unwrap();
+    tx.send(Update::Feed(Some(feed.clone()))).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !(feed.thru_attached() && stats.connected().contains("DIN")) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    feed.receive(0, &[0x90, 60, 100]);
+    feed.receive(0, &[0xB0, 64, 127]);
+    assert_eq!(got.recv_timeout(Duration::from_secs(2)).unwrap(), [0x93, 60, 100]);
+    assert_eq!(got.recv_timeout(Duration::from_secs(2)).unwrap(), [0xB3, 64, 127]);
+    tx.send(Update::ThruStop).unwrap();
+    worker.unpark();
+    let mut ended = [got.recv_timeout(Duration::from_secs(2)).unwrap(), got.recv_timeout(Duration::from_secs(2)).unwrap()];
+    ended.sort();
+    assert_eq!(ended, [vec![0x83, 60, 0], vec![0xB3, 64, 0]]);
+    feed.receive(0, &[0x80, 60, 0]);
+    assert!(got.recv_timeout(Duration::from_millis(100)).is_err(), "the key's release sends nothing more");
+    drop(tx);
+    worker.unpark();
+    handle.join().unwrap();
 }
 
 #[test]
@@ -1963,5 +2018,39 @@ fn when_the_audio_runs_out_the_clips_quieting_leaves_what_thru_holds() {
         for controller in [64, 123, 120] {
             assert!(got.contains(&vec![0xb0 | channel, controller, 0]), "controller {controller} 0 on channel {}: {got:02x?}", channel + 1);
         }
+    }
+}
+
+/// The clips stop with a delay (compensation, a positive offset): their Stop is sent after MIDI
+/// Thru played a new key on the same channel. The clips' note ends on its own; their All Notes Off
+/// is held back, so the key Thru holds keeps sounding. With nothing held by Thru it goes out.
+#[test]
+fn a_clip_stop_sent_after_thru_played_a_key_leaves_that_key_sounding() {
+    use soundcraft_model::{ChannelFormat, Clip, MidiOutput, TrackKind};
+    let mut s = Session::new("t", soundcraft_time::SampleRate::HZ_48000);
+    let t = s.add_track(TrackKind::Midi, ChannelFormat::Stereo, None);
+    let note = soundcraft_midi::Note { pitch: 60, velocity: 100, release_velocity: 64, channel: 0, start: 0, length: 480_000 };
+    let seq = soundcraft_midi::Sequence { notes: vec![note], ..Default::default() };
+    let id = s.new_clip_id();
+    s.track_mut(t).unwrap().playlist_mut().unwrap().clips.push(Clip::midi(id, "m", 0, 480_000, seq));
+    MidiOutput::store(&mut s.edit, t, Some(MidiOutput { device: "DIN", channel: 0 }));
+    for thru_plays in [true, false] {
+        let mut port = active_port(0, false);
+        port.routes[0].as_mut().unwrap().encoder = crate::track_midi::TrackMidi::boxed("DIN");
+        let (view, stats) = (View::default(), Stats::default());
+        let start = Instant::now();
+        view.lock().unwrap().push(block(start, 0., 480., Duration::ZERO));
+        port.poll("DIN", start, &s, &view, &stats, &mut Vec::new());
+        let sent = |port: &Port<FakePort>| port.link.as_ref().unwrap().messages.iter().map(|(_, m)| m.clone()).collect::<Vec<_>>();
+        assert!(sent(&port).contains(&vec![0x90, 60, 100]), "the clip note starts: {:02x?}", sent(&port));
+        // The transport stopped; before the clips' Stop goes out, MIDI Thru plays E4 on channel 1.
+        if thru_plays {
+            port.thru_keys[0] |= 1u128 << 64;
+        }
+        view.lock().unwrap().push(Presentation { playing: false, ..block(start, 480., 480., Duration::ZERO) });
+        port.poll("DIN", start + Duration::from_millis(20), &s, &view, &stats, &mut Vec::new());
+        let got = sent(&port);
+        assert!(got.contains(&vec![0x80, 60, 0]), "the clip's note ends: {got:02x?}");
+        assert_eq!(got.contains(&vec![0xb0, 123, 0]), !thru_plays, "All Notes Off, Thru playing: {thru_plays}: {got:02x?}");
     }
 }

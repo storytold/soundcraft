@@ -171,12 +171,13 @@ you play it. This is MIDI Thru (Options › MIDI Thru, on by default), as in an 
 - Notes you hold through thru are ended (Note-Off, then sustain pedal up) when the track is taken
   out of record or its monitor goes off, its output or input is changed, it is made inactive or
   deleted, the track is muted (or soloed out), MIDI Thru is switched off, the keyboard is
-  unplugged, the transport stops, the output port is unplugged or its name is bound to another
+  unplugged, the transport stops (or **Stop** is pressed while it is stopped), the output port is unplugged or its name is bound to another
   port, or with **Event › All MIDI Notes Off**. Letting go of the key afterwards sends nothing
   more. A port that is unplugged gets none of these: a device that missed the Note-Off can keep
   the note sounding until the port is back and SoundCraft quiets that channel (see above).
 - When the clips stop on a port while you hold a key or the sustain pedal there through thru
-  (their output offset is changed, say), their notes end one by one and no pedal up or All Notes
+  (their output offset is changed, say, or a Stop reaches them after the output delay while you
+  already play a new key), their notes end one by one and no pedal up, All Notes Off or All Sound
   Off is sent on that channel, so what you hold keeps sounding.
 - **Mute**, a solo on another track and mute automation (also on the track's VCA Master) stop
   thru on MIDI and instrument tracks alike, as they stop the clips' MIDI output (see above), and
@@ -196,7 +197,8 @@ you play it. This is MIDI Thru (Options › MIDI Thru, on by default), as in an 
 - Input from another device is never taken for an echo: a keyboard on the same channel as the
   synth it plays can repeat a key, a pad or a controller value as fast as it likes. SoundCraft
   tells devices apart by name: an input and an output with the same name (apart from a number
-  the list adds, such as `Keys (2)`) are one device.
+  the list adds, such as `Keys (2)`) are one device. Numbered ALSA loopback ports (`Midi Through
+  0`, `Midi Through 1`) are different devices.
 - After MIDI Thru ends a note or lifts the pedal itself (Stop, All MIDI Notes Off, a change of
   channel or device), the key's own release sends nothing more, but the pedal's own release
   still goes through when you let go of it: a second pedal-up is harmless.

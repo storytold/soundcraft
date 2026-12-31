@@ -105,11 +105,28 @@ impl std::fmt::Display for MidiOutputError<'_> {
 /// port, a USB interface's DIN port). Also told apart as the lists do: ALSA's client prefix and
 /// address (`Client:Port 28:0`), WinMM's `MIDIIN2 (Model 12)` / `MIDIOUT2 (Model 12)` for a
 /// device's further ports, and the number a list adds to a repeated name (`Keys (2)`), which is
-/// not the same on both lists: two devices with one name count as one. Any ALSA "Midi Through"
-/// port is the same as any other. Does not allocate.
+/// not the same on both lists: two devices with one name count as one. ALSA's loopback ports
+/// keep their number (`Midi Through 0`, `Midi Through:Midi Through Port-0 14:0`): ports with
+/// different numbers are different ports. The plain `Midi Through` the lists show while there is
+/// only one is that one. Does not allocate.
 pub fn same_midi_device(input: &str, output: &str) -> bool {
     let (a, b) = (device_base(input), device_base(output));
-    !a.is_empty() && a == b
+    match (through_port(a), through_port(b)) {
+        (Some(a), Some(b)) => a.is_none() || b.is_none() || a == b,
+        (None, None) => !a.is_empty() && a == b,
+        _ => false,
+    }
+}
+
+/// For an ALSA loopback port (`Midi Through`, `Midi Through 1`, `Midi Through Port-1`), its
+/// number, `None` when the name has none.
+fn through_port(base: &str) -> Option<Option<&str>> {
+    let rest = base.strip_prefix("Midi Through")?;
+    if rest.is_empty() {
+        return Some(None);
+    }
+    let n = rest.strip_prefix(" Port-").or_else(|| rest.strip_prefix(' '))?;
+    (!n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())).then_some(Some(n))
 }
 
 /// The part of a port name that is the same for its input and its output.
@@ -147,7 +164,7 @@ fn device_base(name: &str) -> &str {
     {
         s = port.trim();
     }
-    if s.starts_with("Midi Through") { "Midi Through" } else { s }
+    s
 }
 
 #[cfg(test)]
@@ -213,6 +230,12 @@ mod tests {
         assert!(same_midi_device("MIDIIN3 (Model 12)", "Model 12"));
         assert!(same_midi_device("UM-ONE MIDI 1", "UM-ONE:UM-ONE MIDI 1 20:0"));
         assert!(same_midi_device("Midi Through", "Midi Through:Midi Through Port-0 14:0"));
+        // ALSA's loopback ports keep their numbers.
+        assert!(same_midi_device("Midi Through 0", "Midi Through 0"));
+        assert!(same_midi_device("Midi Through 1", "Midi Through:Midi Through Port-1 14:1"));
+        assert!(!same_midi_device("Midi Through 1", "Midi Through 0"));
+        assert!(!same_midi_device("Midi Through 0", "Midi Through:Midi Through Port-1 14:1"));
+        assert!(!same_midi_device("Midi Through 0", "Midi Throughput"));
         // Different devices never are, nor the MIDI Keyboard window.
         assert!(!same_midi_device("KB", "SYN"));
         assert!(!same_midi_device("IAC Driver Bus 1", "IAC Driver Bus 2"));
