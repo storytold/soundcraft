@@ -257,12 +257,12 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
                     ui.group(|ui| {
                         ui.caption(RichText::new("Source Properties").strong());
                         if let Some(p)=&preview {
-                            ui.caption(format!("Name: {}",p["name"].as_str().unwrap_or("")));
-                            ui.caption(crate::localization::text(if embedded&&p["format"]=="omf" {"OMF with embedded audio"} else if embedded {"AAF with embedded audio"} else if linked>0 {"Type: AAF • external MXF recordings"} else {"Type: AAF • external PCM WAV"}));
-                            ui.caption(format!("Start: {}",p["start_timecode"].as_str().unwrap_or("")));
-                            ui.caption(format!("Frame rate: {} fps",p["frame_rate"].as_str().unwrap_or("")));
-                            ui.caption(format!("Sample rate: {} Hz",p["sample_rate"]));
-                            ui.caption(format!("Source files: {}",p["sources"]));
+                            ui.add(crate::controls::report_text(format!("Name: {}",p["name"].as_str().unwrap_or(""))));
+                            ui.add(crate::controls::report_text(crate::localization::text(if embedded&&p["format"]=="omf" {"OMF with embedded audio"} else if embedded {"AAF with embedded audio"} else if linked>0 {"Type: AAF • external MXF recordings"} else {"Type: AAF • external PCM WAV"})));
+                            ui.add(crate::controls::report_text(format!("Start: {}",p["start_timecode"].as_str().unwrap_or(""))));
+                            ui.add(crate::controls::report_text(format!("Frame rate: {} fps",p["frame_rate"].as_str().unwrap_or(""))));
+                            ui.add(crate::controls::report_text(format!("Sample rate: {} Hz",p["sample_rate"])));
+                            ui.add(crate::controls::report_text(format!("Source files: {}",p["sources"])));
                         } else { ui.caption("Choose an AAF and analyze it to preview the montage."); }
                     });
                     ui.add_space(8.0);
@@ -286,7 +286,7 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
                         ui.caption(RichText::new("Timecode Mapping").strong());
                         crate::controls::options(ui,"Timecode Mapping",&mut state.absolute,[(true,"Maintain absolute timecode"),(false,"Relative to session start")]);
                         ui.horizontal(|ui|{let label=ui.caption("Offset (samples)");ui.add(crate::controls::Input::new(&mut state.offset).desired_width(110.0)).labelled_by(label.id);});
-                        ui.caption(RichText::new(format!("Destination: {} Hz • {} fps",app.engine.session().sample_rate.hz(),app.engine.session().frame_rate.label())).small());
+                        ui.add(crate::controls::report_text(RichText::new(format!("Destination: {} Hz • {} fps",app.engine.session().sample_rate.hz(),app.engine.session().frame_rate.label())).small()));
                         ui.caption(RichText::new("An empty destination adopts the source rate and timecode. No sample-rate conversion.").small());
                     });
                     ui.add_space(8.0);
@@ -376,13 +376,13 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
             crate::os_dialog::Size::Free(egui::Vec2::from([640.0, 400.0]), egui::Vec2::ZERO),
             |ui| {
                 ui.caption(egui::RichText::new("Session data imported").heading());
-                ui.caption(crate::localized_format!(
+                ui.add(crate::controls::report_text(crate::localized_format!(
                     "{tracks} new tracks • {sources} audio sources",
                     tracks = report["tracks"].as_array().map_or(0, Vec::len),
                     sources = report["sources"].as_u64().unwrap_or(0)
-                ));
+                )));
                 if let Some(n) = report["markers"].as_u64().filter(|n| *n > 0) {
-                    ui.caption(crate::localized_format!("Markers: {n}", n = n));
+                    ui.add(crate::controls::report_text(crate::localized_format!("Markers: {n}", n = n)));
                 }
                 ui.caption("Clips remain editable. Use Save Session to collect copied media.");
                 if ui.action("Go to first imported clip").clicked()

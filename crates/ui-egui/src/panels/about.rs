@@ -26,7 +26,7 @@ pub(super) fn about(app: &mut SoundApp, ctx: &egui::Context) {
             _ => {
                 let channel = crate::os_window::name_for(crate::os_window::identity());
                 ui.caption(egui::RichText::new(channel).font(bold(22.0)));
-                ui.caption(crate::localized_format!("Version {}", crate::build_version()));
+                ui.add(crate::controls::report_text(crate::localized_format!("Version {}", crate::build_version())));
                 if crate::os_window::identity() == crate::os_window::LaunchIdentity::NightlyV1 {
                     ui.caption(crate::localization::text("Updated by ArtCraft Launcher."));
                     ui.web_link(crate::localization::text("Report a problem"), "https://github.com/storytold/soundcraft/issues");
@@ -93,5 +93,37 @@ mod tests {
             _ => None,
         });
         assert!(copied.is_some_and(|t| !t.is_empty()), "dragging across Session Info text and copying copies selected text");
+    }
+
+    #[test]
+    fn about_version_can_be_selected_and_copied() {
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+        app.ui.show_about = true;
+        let mut h = Harness::builder().with_context_setup(crate::framework::install_headless).with_size(vec2(1200.0, 800.0)).build_ui_state(
+            |ui, app: &mut SoundApp| {
+                app.logic(&ui.ctx().clone());
+                app.ui(ui);
+            },
+            app,
+        );
+        h.run_steps(4);
+        let expected = format!("Version {}", crate::build_version());
+        let rect = h.get_by_label(&expected).rect();
+        let start = egui::pos2(rect.left() + 2.0, rect.center().y);
+        let end = egui::pos2(rect.right() - 2.0, rect.center().y);
+        h.event(Event::PointerMoved(start));
+        h.event(Event::PointerButton { pos: start, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE });
+        h.step();
+        h.event(Event::PointerMoved(end));
+        h.step();
+        h.event(Event::PointerButton { pos: end, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE });
+        h.step();
+        h.event(Event::Copy);
+        h.step();
+        let copied = h.output().platform_output.commands.iter().find_map(|c| match c {
+            egui::OutputCommand::CopyText(text) => Some(text.as_str()),
+            _ => None,
+        });
+        assert!(copied.is_some_and(|t| !t.is_empty() && expected.contains(t)), "About version should copy selected text, got {copied:?}");
     }
 }

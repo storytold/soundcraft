@@ -4,7 +4,6 @@
 //! they undo and script like any edit.
 
 use crate::SoundApp;
-use crate::controls::EditorUi as _;
 use crate::theme::{Tokens, mono, regular};
 use egui::{Align2, Color32, CursorIcon, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
 use serde_json::json;
@@ -187,7 +186,7 @@ pub fn sample_strip(app: &mut SoundApp, ui: &mut Ui, tid: TrackId, ins: &Insert)
         (Some(src), None) => format!("{}: missing", src.name),
         _ => "No sample".to_string(),
     };
-    ui.caption(egui::RichText::new(info).font(mono(11.0)).color(t.text_dim));
+    ui.add(crate::controls::report_text(egui::RichText::new(info).font(mono(11.0)).color(t.text_dim)));
     let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width().max(300.0), 96.0), Sense::click_and_drag());
     let p = ui.painter_at(r);
     p.rect_filled(r, 4.0, t.playlist_bg);

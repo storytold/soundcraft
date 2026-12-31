@@ -1174,3 +1174,23 @@ fn memory_locations_columns_stay_aligned_with_large_marker_numbers() {
     let x3 = edit_x("Edit #123456 Big");
     assert!((x1 - x2).abs() < 0.5 && (x1 - x3).abs() < 0.5, "action column shifted: Verse={x1}, TenK={x2}, Big={x3}");
 }
+
+/// Deleting a middle memory location from the keyboard keeps focus on the delete button of the location
+/// that moves into its slot, rather than dropping focus from the list.
+#[test]
+fn deleting_a_middle_memory_location_by_keyboard_keeps_focus_on_the_next_delete_button() {
+    let mut app = SoundApp::new(engine(), None, Services::default());
+    app.run("markers.add", json!({"number": 2, "name": "Chorus", "at": 144_000})).unwrap();
+    app.run("markers.add", json!({"number": 3, "name": "Bridge", "at": 192_000})).unwrap();
+    app.run("ui.dock", json!({"operation": "open", "panel": "memory"})).unwrap();
+    let mut h = harness(app);
+    h.get_by_role_and_label(Role::Button, "Delete marker #2 Chorus").focus();
+    h.run_steps(2);
+    assert!(h.get_by_role_and_label(Role::Button, "Delete marker #2 Chorus").is_focused());
+    press(&mut h, Key::Enter);
+    assert_eq!(markers(&h).iter().map(|m| m.name.as_str()).collect::<Vec<_>>(), ["Verse", "Bridge"]);
+    assert!(
+        h.get_by_role_and_label(Role::Button, "Delete marker #3 Bridge").is_focused(),
+        "focus stays on the delete button of the location that moved into the deleted slot"
+    );
+}

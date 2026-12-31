@@ -379,7 +379,7 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
                 });
                 if let Some(said) = refusal {
                     // In the theme's text colour, which reads in every theme; the words say it is a refusal.
-                    ui.caption(egui::RichText::new(said).color(Tokens::current().text).strong());
+                    ui.add(crate::controls::report_text(egui::RichText::new(said).color(Tokens::current().text).strong()));
                 }
                 if super::eq_panel::shows(&at_param) {
                     super::eq_panel::eq_panel(app, ui, &at_param, info, &ins.params, skin.as_ref());

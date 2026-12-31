@@ -776,10 +776,11 @@ fn table(ui: &mut Ui, t: &Tokens, view: &TableView<'_>, height: f32, asks: &mut 
                     ui.caption(egui::RichText::new(crate::localization::text(format_label(&r.format))).font(bold(10.5)).color(t.text));
                 });
                 row.col(|ui| {
-                    ui.caption(text(&r.vendor));
+                    ui.add(crate::controls::report_text(text(&r.vendor)));
                 });
                 row.col(|ui| {
-                    ui.caption(egui::RichText::new(&r.name).font(bold(12.0)).color(t.text)).on_hover_text(r.path.as_deref().unwrap_or_default());
+                    ui.add(crate::controls::report_text(egui::RichText::new(&r.name).font(bold(12.0)).color(t.text)))
+                        .on_hover_text(r.path.as_deref().unwrap_or_default());
                     if new {
                         let badge = ui.caption(
                             egui::RichText::new(crate::localization::text("NEW")).font(bold(9.5)).color(t.text_dark).background_color(t.meter_green),
@@ -791,7 +792,7 @@ fn table(ui: &mut Ui, t: &Tokens, view: &TableView<'_>, height: f32, asks: &mut 
                     ui.caption(text(crate::localization::text(category_label(&r.category))));
                 });
                 row.col(|ui| {
-                    ui.caption(text(&r.version));
+                    ui.add(crate::controls::report_text(text(&r.version)));
                 });
                 row.col(|ui| {
                     let (label, colour) = match r.status.as_str() {
@@ -1172,5 +1173,76 @@ mod tests {
                 |c| matches!(c, egui::OutputCommand::CopyText(text) if !text.is_empty() && text.len() < full.len() && full.contains(text.as_str())),
             );
         assert!(copied, "the failed status copies the selected text");
+    }
+
+    #[test]
+    fn plugin_manager_maker_name_and_version_can_be_selected_and_copied() {
+        let row = Row::from_value(&json!({
+            "id": "vst3:/plugins/Delay.vst3",
+            "format": "vst3",
+            "vendor": "Studio Labs",
+            "name": "Tape Delay",
+            "category": "delay",
+            "version": "2.3.1",
+            "path": "/plugins/Delay.vst3",
+            "status": "scanned"
+        }))
+        .unwrap();
+        let mut h = egui_kittest::Harness::builder()
+            .with_context_setup(|ctx| {
+                crate::framework::install_headless(ctx);
+                crate::fonts::install(ctx, true);
+            })
+            .with_step_dt(0.25)
+            .with_size(egui::vec2(1000.0, 260.0))
+            .build_ui(|ui| {
+                let view = super::TableView { shown: &[&row], new_here: &Default::default(), sort: Column::Format, descending: false };
+                super::table(ui, &crate::theme::Tokens::current(), &view, 200.0, &mut Vec::new());
+            });
+        h.run_steps(3);
+
+        let button =
+            |pos, pressed| egui::Event::PointerButton { pos, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE };
+        for expected in ["Studio Labs", "Tape Delay", "2.3.1"] {
+            let ink = h
+                .output()
+                .shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    egui::Shape::Text(t) if t.galley.text() == expected => Some(t.visual_bounding_rect().intersect(s.clip_rect)),
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("missing painted text {expected:?}"));
+            let start = egui::pos2(ink.left() + 1.0, ink.center().y);
+            let end = egui::pos2(ink.right() - 1.0, ink.center().y);
+            h.hover_at(start);
+            h.step();
+            for event in [button(start, true), egui::Event::PointerMoved(end), button(end, false), egui::Event::Copy] {
+                h.event(event);
+                h.step();
+            }
+            let copied = h.output().platform_output.commands.iter().find_map(|c| match c {
+                egui::OutputCommand::CopyText(text) => Some(text.as_str()),
+                _ => None,
+            });
+            assert!(copied.is_some_and(|t| !t.is_empty() && expected.contains(t)), "{expected:?} should copy selected text, got {copied:?}");
+        }
+
+        // Hovering the plugin name still reveals its file path tooltip.
+        let name_rect = h
+            .output()
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text() == "Tape Delay" => Some(t.visual_bounding_rect()),
+                _ => None,
+            })
+            .expect("plugin name painted");
+        h.hover_at(name_rect.center());
+        h.run_steps(5);
+        assert!(
+            h.output().shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == "/plugins/Delay.vst3")),
+            "hovering the plugin name shows its path tooltip"
+        );
     }
 }

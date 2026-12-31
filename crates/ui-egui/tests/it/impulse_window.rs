@@ -226,3 +226,28 @@ fn next_and_previous_load_the_neighbour() {
     assert_eq!((h.state().ui.impulse_folder.as_str(), Path::new(&folder)), (folder.as_str(), dir.as_path()));
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn impulse_response_line_can_be_selected_and_copied_while_keeping_live_region() {
+    let (mut h, _) = harness(None);
+    let expected = "No impulse response: the track passes unchanged";
+    let line = h.get_by_label(expected);
+    assert_eq!(line.accesskit_node().live(), egui::accesskit::Live::Polite, "response line keeps its polite live region");
+    let rect = line.rect();
+    let start = egui::pos2(rect.left() + 2.0, rect.center().y);
+    let end = egui::pos2((start.x + 80.0).min(rect.right() - 2.0), rect.center().y);
+    h.event(Event::PointerMoved(start));
+    h.event(Event::PointerButton { pos: start, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE });
+    h.step();
+    h.event(Event::PointerMoved(end));
+    h.step();
+    h.event(Event::PointerButton { pos: end, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE });
+    h.step();
+    h.event(Event::Copy);
+    h.step();
+    let copied = h.output().platform_output.commands.iter().find_map(|c| match c {
+        egui::OutputCommand::CopyText(text) => Some(text.as_str()),
+        _ => None,
+    });
+    assert!(copied.is_some_and(|t| !t.is_empty() && expected.contains(t)), "impulse response line should copy selected text, got {copied:?}");
+}

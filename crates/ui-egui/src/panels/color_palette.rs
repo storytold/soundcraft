@@ -369,7 +369,7 @@ fn current_chip(ui: &mut Ui, color: Option<[u8; 3]>) {
         }
         p.rect_stroke(r, 3.0, Stroke::new(1.0, swatch_outline(&t)), StrokeKind::Inside);
         resp.on_hover_text(&name);
-        ui.caption(egui::RichText::new(code).monospace());
+        ui.add(crate::controls::report_text(egui::RichText::new(code).monospace()));
     });
 }
 

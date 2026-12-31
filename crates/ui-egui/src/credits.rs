@@ -460,13 +460,15 @@ fn fitted_table<'a>(ui: &'a mut egui::Ui, id: &str, natural: &[f32], grow: &[f32
     let measured = (natural.to_vec(), ui.clip_rect().width());
     let refit = ui.data_mut(|d| d.get_temp::<(Vec<f32>, f32)>(fit)).as_ref() != Some(&measured);
     ui.data_mut(|d| d.insert_temp(fit, measured));
+    let resize_id = ui.scope_id().with(egui::IdSalt::new(id)).with("resize_column");
+    let auto_size: Vec<bool> = (0..widths.len()).map(|i| ui.ctx().read_response(resize_id.with(i)).is_some_and(|r| r.double_clicked())).collect();
     let mut t =
         egui_extras::TableBuilder::new(ui).id_salt(id).striped(true).resizable(true).auto_shrink([false, false]).max_scroll_height(f32::INFINITY);
     if refit {
         t.reset();
     }
-    for w in widths {
-        t = t.column(egui_extras::Column::initial(w).at_least(MIN_COLUMN).clip(true));
+    for (w, auto) in widths.into_iter().zip(auto_size) {
+        t = t.column(egui_extras::Column::initial(w).at_least(MIN_COLUMN).clip(true).auto_size_this_frame(auto));
     }
     t
 }

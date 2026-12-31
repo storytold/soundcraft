@@ -5,7 +5,6 @@
 //! `mix.impulse_clear`, so it undoes and scripts like any edit.
 
 use crate::SoundApp;
-use crate::controls::EditorUi as _;
 use crate::theme::{Tokens, mono, regular};
 use egui::{Align2, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
 use serde_json::json;
@@ -71,7 +70,7 @@ pub fn impulse_strip(app: &mut SoundApp, ui: &mut Ui, tid: TrackId, slot: usize,
     if let Some((place, of)) = ins.sample.and_then(|id| app.engine.impulse_place(id, Path::new(&app.ui.impulse_folder))) {
         line.push_str(&crate::localized_format!(" · {place} of {of}", place = place, of = of));
     }
-    let said = ui.caption(egui::RichText::new(line).font(mono(11.0)).color(Tokens::current().text_dim));
+    let said = ui.add(crate::controls::report_text(egui::RichText::new(line).font(mono(11.0)).color(Tokens::current().text_dim)));
     // A screen reader hears the new response when one is loaded or cleared.
     ui.ctx().accesskit_node_builder(said.id, |node| node.set_live(egui::accesskit::Live::Polite));
     response_picture(app, ui, ins);

@@ -243,7 +243,7 @@ pub(crate) fn memory_locations(app: &mut SoundApp, ui: &mut Ui) {
                 return false;
             };
             let m = &s.markers[index];
-            ui.push_id(m.id, |ui| {
+            ui.push_id(index, |ui| {
                 let bg = (index % 2 == 1).then(|| ui.painter().add(egui::Shape::Noop));
                 let row = ui.horizontal(|ui| draw_row(ui, s, m, &cols, row_height, &mut actions));
                 if let Some(bg) = bg {

@@ -176,13 +176,16 @@ fn disk_usage(app: &mut SoundApp, ctx: &egui::Context) {
     win(ctx, &mut open, "Disk Usage", vec2(360.0, 160.0), |ui| {
         let s = app.engine.session();
         let bytes: u64 = s.sources.iter().map(|x| x.frames * u64::from(x.channels) * 4).sum();
-        ui.caption(crate::localized_format!(
+        ui.add(crate::controls::report_text(crate::localized_format!(
             "Session media: {} files, {:.1} MB in memory (32-bit float)",
             s.sources.len(),
             bytes as f64 / 1_048_576.0
-        ));
+        )));
         let per_min = f64::from(s.sample_rate.hz()) * 60.0 * 3.0 / 1_048_576.0;
-        ui.caption(crate::localized_format!("Recording at 24-bit uses {per_min:.1} MB per mono track-minute", per_min = per_min));
+        ui.add(crate::controls::report_text(crate::localized_format!(
+            "Recording at 24-bit uses {per_min:.1} MB per mono track-minute",
+            per_min = per_min
+        )));
         if let Some(p) = &app.engine.path {
             ui.add(crate::controls::report_text(crate::localized_format!("Session file: {p}", p = p)));
         }
@@ -196,57 +199,65 @@ fn system_usage(app: &mut SoundApp, ctx: &egui::Context) {
         let t = Tokens::current();
         // The figures change without input: look again when the memory sampler has a new reading.
         ui.ctx().request_repaint_after(crate::system_usage::SAMPLE_EVERY);
-        ui.caption(crate::localized_format!("UI frame time: {:.1} ms", app.frame_ms));
+        ui.add(crate::controls::report_text(crate::localized_format!("UI frame time: {:.1} ms", app.frame_ms)));
         crate::widgets::checkbox(ui, &mut app.ui.show_frame_time, crate::localization::text("Show frame time in the status bar"));
-        ui.caption(crate::localized_format!(
+        ui.add(crate::controls::report_text(crate::localized_format!(
             "Audio: {}",
             app.player().map_or_else(
                 || crate::localization::text("No engine").to_owned(),
                 |p| crate::localized_format!("{} @ {} Hz", p.device_name, p.device_rate)
             )
-        ));
+        )));
         let load = app.player.as_ref().map(|p| p.audio_load()).unwrap_or_default();
         if load.measured {
-            ui.caption(crate::localized_format!("Audio load: {} of {:.1} ms", load_pct(load.average), load.buffer_ms));
+            ui.add(crate::controls::report_text(crate::localized_format!("Audio load: {} of {:.1} ms", load_pct(load.average), load.buffer_ms)));
             let overload = load.peak > 1.0 || load.late > 0;
             let peak = if load.peak.is_finite() { load.peak.clamp(0.0, 1.0) } else { 0.0 };
             // Beside the bar, not on it: text over the fill cannot read against both the fill and the track.
             // The bar is linked to the label so it keeps the label as its accessible name.
-            let peak_label = ui.caption(crate::localized_format!("peak {}", load_pct(load.peak)));
+            let peak_label = ui.add(crate::controls::report_text(crate::localized_format!("peak {}", load_pct(load.peak))));
             let mut bar = egui::ProgressBar::new(peak);
             if overload {
                 bar = bar.fill(t.meter_red);
             }
             ui.add(bar).labelled_by(peak_label.id);
             let late = crate::localized_format!("Late callbacks (dropouts): {} · worst {}", load.late, load_pct(load.worst));
-            ui.caption(if load.late > 0 { egui::RichText::new(late).color(t.meter_red) } else { egui::RichText::new(late) });
+            ui.add(crate::controls::report_text(if load.late > 0 {
+                egui::RichText::new(late).color(t.meter_red)
+            } else {
+                egui::RichText::new(late)
+            }));
             let xruns = match load.xruns {
                 Some(n) => crate::localized_format!("Device dropouts (xruns): {}", n),
                 None => crate::localization::text("Device dropouts (xruns): not reported by this audio system").to_owned(),
             };
-            ui.caption(if load.xruns.is_some_and(|n| n > 0) { egui::RichText::new(xruns).color(t.meter_red) } else { egui::RichText::new(xruns) });
+            ui.add(crate::controls::report_text(if load.xruns.is_some_and(|n| n > 0) {
+                egui::RichText::new(xruns).color(t.meter_red)
+            } else {
+                egui::RichText::new(xruns)
+            }));
             if ui.compact_action(crate::localization::text("Reset")).clicked() {
                 let _ = app.run("ui.audio_load", json!({"reset": true}));
             }
         } else {
             let why = unmeasured_why(app.player.as_ref().map(|p| p.silent), cfg!(target_arch = "wasm32"));
-            ui.caption(crate::localized_format!("Audio load: not measured ({why})", why = crate::localization::text(why)));
+            ui.add(crate::controls::report_text(crate::localized_format!("Audio load: not measured ({why})", why = crate::localization::text(why))));
         }
         ctx.request_repaint_after(std::time::Duration::from_millis(250));
         let plugins = active_plugin_instances(app.engine.session());
-        ui.caption(crate::localized_format!("Active plugin instances: {plugins}", plugins = plugins));
-        ui.caption(crate::localized_format!("Tracks: {}", app.engine.session().tracks.len()));
-        ui.caption(crate::localized_format!("Undo steps: {}", app.engine.undo_history().len()));
+        ui.add(crate::controls::report_text(crate::localized_format!("Active plugin instances: {plugins}", plugins = plugins)));
+        ui.add(crate::controls::report_text(crate::localized_format!("Tracks: {}", app.engine.session().tracks.len())));
+        ui.add(crate::controls::report_text(crate::localized_format!("Undo steps: {}", app.engine.undo_history().len())));
         let u = crate::system_usage::usage(app.engine.session(), app.engine.disk_trouble_at_open());
         use crate::system_usage::mib;
         let process =
             u.process_bytes.map_or_else(|| crate::localization::text("not reported").to_string(), |b| crate::localized_format!("{:.0} MB", mib(b)));
-        ui.caption(crate::localized_format!(
+        ui.add(crate::controls::report_text(crate::localized_format!(
             "Memory: SoundCraft {}; session audio in memory {:.1} MB; disk read-ahead {:.1} MB",
             process,
             mib(u.audio_bytes),
             mib(u.disk_cache_bytes)
-        ));
+        )));
         let late = u.late_samples > 0 || u.failed_reads > 0;
         let disk = crate::localized_format!(
             "Disk: {} files played from disk; {} samples read late, {} reads failed",
@@ -254,11 +265,8 @@ fn system_usage(app: &mut SoundApp, ctx: &egui::Context) {
             u.late_samples,
             u.failed_reads
         );
-        if late {
-            ui.add(crate::controls::report_text(egui::RichText::new(disk).color(ui.visuals().warn_fg_color)));
-        } else {
-            ui.caption(disk);
-        }
+        let disk = if late { egui::RichText::new(disk).color(ui.visuals().warn_fg_color) } else { egui::RichText::new(disk) };
+        ui.add(crate::controls::report_text(disk));
     });
     app.ui.show_system_usage = open;
 }
@@ -1121,7 +1129,7 @@ fn disk_cache_row(app: &mut SoundApp, ui: &mut egui::Ui) {
         });
         combo.response.accessible_name(name);
         let used = soundcraft_mix::stream_cache_used().div_ceil(MB);
-        ui.caption(crate::localized_format!("{n} MB in use", n = used));
+        ui.add(crate::controls::report_text(crate::localized_format!("{n} MB in use", n = used)));
     });
     if limit != now {
         match app.run("setup.disk_cache", json!({"limit_mb": limit})) {
@@ -1223,9 +1231,11 @@ fn midi_inputs(app: &mut SoundApp, ui: &mut egui::Ui) {
     for p in &ports {
         let Some((true, seen)) = debug.get(&p.name) else { continue };
         ui.rule();
-        ui.caption(&p.name);
+        ui.add(crate::controls::report_text(&p.name));
         let yes_no = |b: bool| crate::localization::text(if b { "yes" } else { "no" });
-        ui.caption(egui::RichText::new(crate::localized_format!("Enabled: {}, open: {}", yes_no(p.enabled), yes_no(p.open))).weak());
+        ui.add(crate::controls::report_text(
+            egui::RichText::new(crate::localized_format!("Enabled: {}, open: {}", yes_no(p.enabled), yes_no(p.open))).weak(),
+        ));
         ui.add(crate::controls::report_text(
             egui::RichText::new(match seen {
                 Some((e, n)) => {
@@ -1486,7 +1496,7 @@ fn playback_engine_with_systems(app: &mut SoundApp, ctx: &egui::Context, systems
                 .player()
                 .filter(|p| !p.silent && p.device_rate != sr)
                 .map_or(String::new(), |_| crate::localization::text(" (resampled to the device rate)").to_string());
-            ui.caption(crate::localized_format!("{sr} Hz{note}", sr = sr, note = note));
+            ui.add(crate::controls::report_text(crate::localized_format!("{sr} Hz{note}", sr = sr, note = note)));
             ui.end_row();
         });
         ui.caption(

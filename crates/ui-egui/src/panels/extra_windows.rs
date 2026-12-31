@@ -255,7 +255,7 @@ fn loudness(app: &mut SoundApp, ctx: &egui::Context) {
                         ui.painter().rect_filled(lit, 2.0, t.accent);
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let shown = ui.caption(egui::RichText::new(value(db, unit)).font(bold(12.0)).color(t.text));
+                        let shown = ui.add(crate::controls::report_text(egui::RichText::new(value(db, unit)).font(bold(12.0)).color(t.text)));
                         // One name for the reading: its label, then the value ("Momentary: -23.0 LUFS").
                         shown.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, reading_name(label, db, unit)));
                     });

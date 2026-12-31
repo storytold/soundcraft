@@ -473,7 +473,7 @@ fn template_preview(ui: &mut egui::Ui, chosen: &str, listed: &[Value]) {
         meter = t["meter"].as_str().unwrap_or_default(),
         hz = t["sample_rate"].as_u64().unwrap_or_default()
     );
-    let said = ui.caption(egui::RichText::new(&summary).strong());
+    let said = ui.add(crate::controls::report_text(egui::RichText::new(&summary).strong()));
     ui.ctx().accesskit_node_builder(said.id, |node| {
         node.set_role(egui::accesskit::Role::Status);
         node.set_label(summary.as_str());

@@ -1439,8 +1439,8 @@ fn details(app: &mut SoundApp, ui: &mut Ui, t: &Tokens, asks: &mut Vec<Ask>) {
     }
     ui.vertical(|ui| {
         ui.spacing_mut().item_spacing.y = 2.0;
-        ui.caption(egui::RichText::new(&p.name).font(bold(15.0)).color(t.text));
-        ui.caption(egui::RichText::new(p.details()).font(regular(11.5)).color(t.text_dim));
+        ui.add(crate::controls::report_text(egui::RichText::new(&p.name).font(bold(15.0)).color(t.text)));
+        ui.add(crate::controls::report_text(egui::RichText::new(p.details()).font(regular(11.5)).color(t.text_dim)));
     });
     let destination = destination(app, p.instrument());
     ui.horizontal(|ui| {
