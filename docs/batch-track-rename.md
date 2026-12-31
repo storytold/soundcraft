@@ -65,7 +65,7 @@ playlists are named. A clip's media file and its Auto Rename scheme keep their n
 
 Clips can share a name, so only empty and overlong names stop a batch, and a clip whose name doesn't change
 never does. A batch holds up to 65536 clips. The window lists the first 500 names, starting with any that stop
-the batch, and says how many more there are.
+the batch, then the names that change, and says how many more there are.
 
 Programmatic callers use `clip.batch_rename_preview` and `clip.batch_rename` with the stages above and
 `clips` (ids) or `clip` (one id). Leave both out for the selection. Rows contain `clip`, `track`, `old`, `name` and `error`.

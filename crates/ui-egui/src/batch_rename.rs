@@ -175,9 +175,13 @@ impl BatchRename {
         let rows = self.preview["rows"].as_array().map_or(&[][..], Vec::as_slice);
         let error = |i: &usize| rows.get(*i).and_then(|row| row["error"].as_str());
         self.row_error = (0..rows.len()).find_map(|i| error(&i)).unwrap_or_default().to_owned();
-        // The names that keep Apply off come first, where they are seen without scrolling.
+        // The names that keep Apply off come first, where they are seen without scrolling, then the names that change,
+        // then those that stay. Each group keeps the plan's order, which numbering follows.
+        let changed = |i: &usize| rows.get(*i).is_some_and(|row| row["name"] != row["old"]);
         let bad = (0..rows.len()).filter(|i| error(i).is_some());
-        self.shown = bad.chain((0..rows.len()).filter(|i| error(i).is_none())).take(MAX_SHOWN).collect();
+        let renamed = (0..rows.len()).filter(|i| error(i).is_none() && changed(i));
+        let kept = (0..rows.len()).filter(|i| error(i).is_none() && !changed(i));
+        self.shown = bad.chain(renamed).chain(kept).take(MAX_SHOWN).collect();
     }
 
     /// Returns whether the dialog stays open. The modal owns pointer and keyboard focus.
@@ -226,7 +230,7 @@ impl BatchRename {
     fn show(&mut self, ui: &mut egui::Ui, e: &mut Engine, first_frame: bool) -> (bool, Option<Value>) {
         // The stages and the preview scroll together on a short window, so Cancel and Apply stay on screen.
         let height = (ui.ctx().content_rect().height() - 160.0).max(80.0);
-        egui::ScrollArea::vertical().id_salt("batch_rename_body").max_height(height).show(ui, |ui| {
+        egui::ScrollArea::vertical().id_salt("batch_rename_body").min_scrolled_height(height).max_height(height).show(ui, |ui| {
             ui.label(match self.target {
                 Target::Tracks => crate::localized_format!("{} selected tracks · numbered in session order", self.ids.len()),
                 Target::Clips => crate::localized_format!("Clips to rename: {} · numbered track by track, in time order", self.ids.len()),
@@ -311,10 +315,13 @@ impl BatchRename {
 
     fn name_preview(&self, ui: &mut egui::Ui) {
         let error_ink = Tokens::current().error_ink();
-        if !self.error.is_empty() {
-            ui.colored_label(error_ink, error_text(&self.error));
-        }
-        egui::ScrollArea::vertical().id_salt("batch_track_preview").max_height(180.0).show(ui, |ui| {
+        // One height whatever the preview shows, so ticking a stage never moves the controls.
+        let area =
+            egui::ScrollArea::vertical().id_salt("batch_track_preview").min_scrolled_height(180.0).max_height(180.0).auto_shrink([true, false]);
+        area.show(ui, |ui| {
+            if !self.error.is_empty() {
+                ui.colored_label(error_ink, error_text(&self.error));
+            }
             // Both columns stay in view on a narrow window: they shrink, and long names wrap.
             let half = (ui.available_width() - ui.spacing().item_spacing.x) / 2.0;
             let (min, max) = if half < 230.0 { (half, half) } else { (230.0, 280.0) };
@@ -335,14 +342,14 @@ impl BatchRename {
                     }
                 }
             });
+            let hidden = self.preview["rows"].as_array().map_or(0, Vec::len).saturating_sub(MAX_SHOWN);
+            if hidden > 0 {
+                ui.small(match self.target {
+                    Target::Tracks => crate::localized_format!("More tracks not shown: {}", hidden),
+                    Target::Clips => crate::localized_format!("More clips not shown: {}", hidden),
+                });
+            }
         });
-        let hidden = self.preview["rows"].as_array().map_or(0, Vec::len).saturating_sub(MAX_SHOWN);
-        if hidden > 0 {
-            ui.small(match self.target {
-                Target::Tracks => crate::localized_format!("More tracks not shown: {}", hidden),
-                Target::Clips => crate::localized_format!("More clips not shown: {}", hidden),
-            });
-        }
     }
 }
 

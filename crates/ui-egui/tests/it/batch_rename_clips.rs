@@ -113,6 +113,28 @@ fn a_big_batch_shows_the_names_that_stop_it_and_renames_every_clip() {
     assert!(names(&h).iter().zip(&before).all(|(new, old)| *new == format!("Take {old}")));
 }
 
+/// Past the rows the preview lists, the one name that changes is still listed, ahead of the names that stay.
+#[test]
+fn a_late_change_is_listed_ahead_of_the_names_that_stay() {
+    let (mut app, ids) = app(251);
+    app.run("edit.select", json!({"clips": ids})).unwrap();
+    menus::invoke_menu(&mut app, "clip.batch_rename", "Clip > Batch Rename Clips");
+    let mut h = window(app);
+    h.get_by_label("1. Replace").click();
+    h.run_steps(3);
+    h.get_by_role_and_label(Role::TextInput, "Find").click();
+    h.run_steps(2);
+    h.get_by_role_and_label(Role::TextInput, "Find").type_text("take 250");
+    h.run_steps(3);
+    h.get_by_role_and_label(Role::TextInput, "Replace with").click();
+    h.run_steps(2);
+    h.get_by_role_and_label(Role::TextInput, "Replace with").type_text("last");
+    h.run_steps(3);
+    h.get_by_label("Snare last");
+    h.get_by_label("More clips not shown: 2");
+    assert!(!h.get_by_role_and_label(Role::Button, "Apply").accesskit_node().is_disabled());
+}
+
 #[test]
 fn switching_a_stage_on_leaves_the_window_where_it_is() {
     let (mut app, ids) = app(2);

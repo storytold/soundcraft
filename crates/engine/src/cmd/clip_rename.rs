@@ -127,6 +127,8 @@ fn plan(e: &Engine, p: &Value, cmd: &str) -> Result<Plan> {
     if p.get("clips").and_then(Value::as_array).is_some_and(|clips| clips.len() > MAX_TARGETS) {
         return Err(bad(cmd, TOO_MANY));
     }
+    // A wrong `clips` or `clip` is refused in the words the other clip commands use.
+    super::clip_ids_param(e, cmd, p)?;
     check_text_sizes(p).map_err(|err| bad(cmd, err))?;
     let params = if p.is_null() { Params::default() } else { Params::deserialize(p).map_err(|err| bad(cmd, err.to_string()))? };
     if params.expected_revision.is_some_and(|r| r != e.revision) {
