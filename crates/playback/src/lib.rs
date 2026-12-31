@@ -2527,7 +2527,7 @@ mod input_first_tests {
         // The input opens first with that same request, after a reset too.
         let (asked, rate, first) = open_requests(&cfg, 48_000, Some(44_100), true);
         assert_eq!((asked.sample_rate, rate, first), (None, 44_100, true), "the reset reopen keeps the launch order");
-        assert_eq!(open_requests(&cfg, 48_000, None, true).2, true, "launch, Apply, Reconnect");
+        assert!(open_requests(&cfg, 48_000, None, true).2, "launch, Apply, Reconnect");
         assert!(!open_requests(&cfg, 48_000, Some(44_100), false).2, "a rebuild after a failed input opens none first");
     }
 
