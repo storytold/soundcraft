@@ -72,6 +72,8 @@ struct EndedPass {
     device_channels: usize,
     /// The audio device skipped while it recorded a take.
     skipped: bool,
+    /// As [`TakeEnd::followed`](crate::TakeEnd::followed).
+    followed: Option<((Range, Range), Range)>,
 }
 
 /// A pass whose files a thread is finishing, and where it says it is done.
@@ -511,15 +513,26 @@ impl SoundApp {
         let follows = follow_insertion && !cued;
         if follows {
             let at = self.engine.transport.position;
-            if let Some(tail) = self.take_tail.as_mut() {
-                let edit = &self.engine.session().edit;
-                tail.end.followed = Some(((edit.selection, edit.timeline_selection), Range::point(at)));
+            let edit = &self.engine.session().edit;
+            let covered = (edit.selection, edit.timeline_selection);
+            if let Some(followed) = self.late_take_followed() {
+                *followed = Some((covered, Range::point(at)));
             }
             self.engine.follow_playback(at);
         }
         self.edit_layout.stopped = after_playback.then_some((scroll, self.engine.transport.position));
         self.edit_layout.follow_hold = false;
         follows
+    }
+
+    /// Where a take that is placed after Stop, from its tail or once its files are finished, keeps the selections Stop
+    /// moves ([`TakeEnd::followed`](crate::TakeEnd::followed)).
+    fn late_take_followed(&mut self) -> Option<&mut Option<((Range, Range), Range)>> {
+        match (&mut self.take_tail, &mut self.finishing) {
+            (Some(tail), _) => Some(&mut tail.end.followed),
+            (None, Some(finishing)) => Some(&mut finishing.ended.followed),
+            (None, None) => None,
+        }
     }
 
     /// Stop, with `rest` asked for right after it. A move among those set the insertion when its command ran, before
@@ -546,7 +559,7 @@ impl SoundApp {
         if self.stop_play_following()
             && let Some((at, false)) = moved
         {
-            if let Some((_, left)) = self.take_tail.as_mut().and_then(|tail| tail.end.followed.as_mut()) {
+            if let Some((_, left)) = self.late_take_followed().and_then(Option::as_mut) {
                 *left = Range::point(at);
             }
             self.engine.follow_playback(at);
@@ -1386,6 +1399,7 @@ impl SoundApp {
             device_channels,
             // A bus take is made inside the mix: a device that skips leaves no hole in it.
             skipped: std::mem::take(&mut self.take_skipped) && from_device,
+            followed,
         };
         // The files of a long take in a Media Folder are read whole to finish them: that is done
         // off this thread, and the pass is placed after it. Its plan stays autosaved until then.
@@ -1537,6 +1551,7 @@ impl SoundApp {
             take_inputs,
             device_channels,
             skipped,
+            followed,
         } = ended;
         self.autosaved_rev = 0;
         self.take_unsaved = false;
@@ -3528,6 +3543,56 @@ mod tests {
             drop(app);
             let _ = std::fs::remove_dir_all(&dir);
         }
+    }
+
+    /// A long take is placed after Stop moved the selection along (Insertion Follows Playback), like one in its tail. Its Undo
+    /// goes back to the range it covered all the same, and Redo to where Stop left it.
+    #[test]
+    fn undo_of_a_long_take_finished_after_stop_goes_back_to_its_range() {
+        use soundcraft_engine::io::{Recording, Take};
+        let dir = std::env::temp_dir().join(format!("soundcraft-long-take-undo-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let media = dir.join("Stage");
+        std::fs::create_dir_all(&media).unwrap();
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        app.autosave_dir = Some(dir.join("Autosave"));
+        app.run("media.configure", json!({"enabled": true, "folders": [media], "record_to": media})).unwrap();
+        app.run("track.new", json!({"count": 1, "format": "mono"})).unwrap();
+        let track = app.engine.session().tracks[0].id;
+        let take = soundcraft_engine::io::take_into(&media, std::path::Path::new("Vox_01.wav"));
+        let frames = FINISH_IN_BACKGROUND / 4;
+        let header = soundcraft_engine::io::take_header(&take, 48_000, 1, frames).unwrap();
+        let len = header.len() as u64 + frames * 4;
+        std::fs::write(&take, header).unwrap();
+        std::fs::OpenOptions::new().write(true).open(&take).unwrap().set_len(len).unwrap();
+        app.take_plan = Some(Recording {
+            start: 0,
+            pass: None,
+            punch: None,
+            placement_offset: 0,
+            record_offset: 0,
+            rate: 48_000,
+            takes: vec![Take { track, path: take, channels: 1, bus: false }],
+            new_playlists: false,
+        });
+        app.start_play(0, None, None);
+        app.engine.transport.recording = true;
+        app.engine.transport.position = 96_000;
+        let (range, stopped) = (Range::new(48_000, 480_000), Range::point(96_000));
+        let edit = &mut app.engine.session_mut().edit;
+        (edit.selection, edit.timeline_selection, edit.insertion_follows_playback) = (range, range, true);
+        app.stop_play();
+        assert!(app.finishing.is_some());
+        assert_eq!(soundcraft_engine::playback_range(app.engine.session()), stopped, "Stop takes the insertion along");
+        app.finish_waiting_pass();
+        assert_eq!(app.engine.session().track(track).unwrap().clips().len(), 1);
+        for (id, at) in [("edit.undo", range), ("edit.redo", stopped), ("edit.undo", range)] {
+            app.run(id, json!({})).unwrap();
+            assert_eq!(soundcraft_engine::playback_range(app.engine.session()), at, "{id}");
+        }
+        app.close_autosave();
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A long loop take finished in the background follows the rule of the stop that ended it: cut off before the middle of
