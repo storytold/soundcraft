@@ -63,6 +63,7 @@ impl SoundApp {
             recorder: None,
             bus_recorders: Vec::new(),
             tuner: Default::default(),
+            loopback: Default::default(),
             tuner_opened_input: false,
             tuner_only_input: false,
             window_hidden: false,
@@ -580,6 +581,7 @@ impl SoundApp {
         }
         self.watch_output();
         self.watch_input();
+        crate::panels::loopback::tick(self, ctx);
         self.watch_signal();
         // Stop the old playback before sending a replacement session to the audio thread.
         self.handle_transport(dt);

@@ -101,27 +101,15 @@ fn checked_midi_offset(s: &Session, t: &Track) -> std::result::Result<Samples, S
 /// Last audible source edge, in the same timeline coordinates as realtime note scheduling.
 pub fn source_end(s: &Session, t: &Track) -> std::result::Result<Samples, String> {
     validate_metadata(s, t)?;
-    let offset = if t.kind == TrackKind::Instrument { checked_midi_offset(s, t)? } else { 0 };
     let mut end = 0;
     for c in t.clips().iter().filter(|c| !c.muted) {
         let ce = c.start.checked_add(c.length).filter(|_| c.start >= 0 && c.length > 0).ok_or_else(|| "invalid source clip range".to_string())?;
-        if t.kind == TrackKind::Instrument {
-            if let ClipContent::Midi { sequence } = &c.content {
-                let base = s.tempo.samples_to_ticks(c.start, s.sample_rate);
-                let duration = s.edit.value(&format!("rtp.{}.duration", t.id.0), 100.0).clamp(1.0, 1000.0) / 100.0;
-                let delay = s.edit.value(&format!("rtp.{}.delay", t.id.0), 0.0).clamp(-1e7, 1e7) as i64;
-                for n in &sequence.notes {
-                    let on = base.saturating_add(n.start.saturating_add(delay).max(0));
-                    let off = on.saturating_add(((n.length as f64 * duration) as i64).max(1));
-                    if s.tempo.tick_to_samples(on, s.sample_rate) < ce {
-                        let edge = s.tempo.tick_to_samples(off, s.sample_rate).min(ce);
-                        end = end.max(edge.checked_add(offset).ok_or_else(|| "MIDI source end overflow".to_string())?);
-                    }
-                }
-            }
-        } else {
-            end = end.max(ce);
-        }
+        end = end.max(ce);
+    }
+    if t.kind == TrackKind::Instrument {
+        checked_midi_offset(s, t)?;
+        // The last note's end, which can be after its clip.
+        end = super::midi::notes_end(s, t, s.sample_rate.samples(super::midi::MOST_RING_SECS));
     }
     Ok(end)
 }
@@ -526,7 +514,7 @@ fn check_note_queue(s: &Session, t: &Track, capture_end: Samples) -> Result<(), 
                 continue;
             }
             let end_tick = tick.saturating_add(((note.length as f64 * duration) as i64).max(1));
-            let off = s.tempo.tick_to_samples(end_tick, s.sample_rate).min(clip.end()).max(on);
+            let off = s.tempo.tick_to_samples(end_tick, s.sample_rate).max(on);
             if off.saturating_add(offset) < start {
                 continue;
             }
