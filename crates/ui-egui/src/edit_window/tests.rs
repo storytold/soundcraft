@@ -2997,6 +2997,7 @@ fn stop_a_take(app: &mut SoundApp, media: &std::path::Path, track: TrackId, name
         rate: 48_000,
         takes: vec![Take { track, path, channels: 1, bus: false }],
         new_playlists: false,
+        placed: Vec::new(),
     });
     app.engine.transport.recording = true;
     app.stop_play();
@@ -5811,6 +5812,7 @@ fn a_selection_made_while_recording_leaves_the_live_take_where_it_records() {
             rate: 48_000,
             takes: Vec::new(),
             new_playlists: false,
+            placed: Vec::new(),
         });
         let before = super::clips::live_take_span(&app, 1_500);
         assert!(before.is_some_and(|(_, shown)| shown.start == 2_000), "pass: {pass:?}");
@@ -9798,7 +9800,10 @@ fn context_menu_delete_opens_the_delete_track_dialog() {
     let kick = app.engine.session().track_by_name("Kick").unwrap().id;
     let tracks = app.engine.session().tracks.len();
     let mut h = Harness::builder()
-        .with_context_setup(|ctx| crate::fonts::install(ctx, true))
+        .with_context_setup(|ctx| {
+            crate::framework::install_headless(ctx);
+            crate::fonts::install(ctx, true);
+        })
         .build_ui_state(|ui, app: &mut SoundApp| tracks::track_context_menu(app, ui, kick, egui::Id::unique("context-menu-delete")), app);
     h.run();
     h.get_by_role_and_label(Role::Button, "Delete").click();
@@ -11166,6 +11171,35 @@ fn undo_while_a_tempo_change_is_held_ends_the_drag() {
     h.step();
     assert_eq!(tempos(&h.state().engine), before, "the drag is over");
     assert!(!h.state().ui.status.contains("tempo_move"), "{}", h.state().ui.status);
+}
+
+/// A picked grid line color keeps its hue and covers at most half of a clip, the built-in ones look as they are set, and
+/// a more translucent pick is fainter.
+#[test]
+fn grid_lines_show_the_color_that_was_picked() {
+    use super::clips::grid_veil;
+    use crate::theme::Tokens;
+    for t in [Tokens::DARK, Tokens::LIGHT] {
+        let bg = t.playlist_bg;
+        let shown = |line: Color32| bg.blend(grid_veil(line, bg));
+        let shift = |line: Color32| {
+            let c = shown(line);
+            [(c.r(), bg.r()), (c.g(), bg.g()), (c.b(), bg.b())].map(|(c, b)| i32::from(c) - i32::from(b))
+        };
+        for line in [t.grid_line, t.bar_line] {
+            let (c, w) = (shown(line), line);
+            assert!([(c.r(), w.r()), (c.g(), w.g()), (c.b(), w.b())].iter().all(|(a, b)| a.abs_diff(*b) <= 2), "{line:?} is drawn as {c:?}");
+        }
+        let [r, g, b] = shift(Color32::from_rgb(255, 0, 0));
+        assert!(r > g && r > b, "red stays red: {r} {g} {b}");
+        let [r, g, b] = shift(Color32::from_rgb(0, 60, 255));
+        assert!(b > r && b > g, "blue stays blue: {r} {g} {b}");
+        for line in [Color32::from_rgb(255, 0, 0), Color32::from_rgb(0, 60, 255), Color32::WHITE, Color32::BLACK] {
+            let (full, faint) = (grid_veil(line, bg), grid_veil(line.gamma_multiply(0.4), bg));
+            assert!(full.a() <= 128, "clips show through {line:?}");
+            assert!(faint.a() < full.a(), "the opacity of the pick counts for {line:?}");
+        }
+    }
 }
 
 /// AppKit may keep the mouse-up of a press that became a window move. The framework, installed as the app installs it,

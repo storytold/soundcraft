@@ -2664,7 +2664,7 @@ fn transport_simulation_advances_by_monotonic_elapsed_time_only() {
     let before = app.position();
     let _ = ctx.run_logic(&raw, |ctx| app.logic(ctx));
     let same_frame = app.position() - before;
-    assert!(same_frame.abs() < 480, "a repeated pass advanced {same_frame} samples");
+    assert_eq!(same_frame, 0, "a repeated pass advanced {same_frame} samples");
     app.advance_test_clock(std::time::Duration::from_millis(200));
     let _ = ctx.run_logic(&raw, |ctx| app.logic(ctx));
     let elapsed = app.position() - before;
@@ -3145,6 +3145,7 @@ fn a_file_drop_never_covers_a_take_that_is_still_being_finished() {
         rate: 48_000,
         takes: vec![Take { track: audio, path: take, channels: 2, bus: false }],
         new_playlists: false,
+        placed: Vec::new(),
     });
     app.engine.transport.recording = true;
     app.stop_play();
@@ -6026,6 +6027,7 @@ fn recover_keeps_a_plugin_change_beside_an_unplaced_take() {
         rate: 48_000,
         takes: Vec::new(),
         new_playlists: false,
+        placed: Vec::new(),
     });
     // Busy once more, then it gives its settings.
     let keys = app.engine.session().track_by_name("Keys").unwrap().id;

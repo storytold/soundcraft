@@ -6,6 +6,7 @@
 #[path = "../../../clap-host/tests/common/mod.rs"]
 pub(crate) mod common;
 
+mod aaf_export_dialog;
 mod appearance;
 mod audio_device;
 mod audio_load;
@@ -48,6 +49,7 @@ mod groups_list_actions;
 mod header_meters;
 mod headphone_mix_menu;
 mod hide_floating;
+mod hosted_commit;
 mod idle;
 mod import_browse;
 mod impulse_window;

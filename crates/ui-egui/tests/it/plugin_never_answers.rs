@@ -369,3 +369,38 @@ fn a_command_during_save_as_does_not_say_the_session_was_saved() {
     assert!(saved["unread_plugin_settings"].as_str().unwrap().contains("was saved"), "{saved}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// With keyboard focus on `Ask Again` in an unanswering plugin's window, Space starts playback and does not ask
+/// the plugin for its settings again.
+#[test]
+fn space_on_focused_ask_again_starts_playback_without_asking_the_plugin() {
+    use egui_kittest::kittest::Queryable;
+    crate::track_preset_state::install_clap_fixture();
+    let dir = std::env::temp_dir().join(format!("sc-ask-again-space-{}", std::process::id()));
+    let root = dir.join("Autosave");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("plugins-that-never-answer.json"), json!([PLUGIN]).to_string()).unwrap();
+    let mut e = soundcraft_engine::Engine::default();
+    let t = e.session_mut().add_track(TrackKind::Audio, ChannelFormat::Mono, Some("Vox"));
+    e.execute("mix.insert", &json!({"track": t.0, "slot": 0, "plugin": PLUGIN})).unwrap();
+    e.execute("mix.insert_state", &json!({"track": t.0, "slot": 0, "state": b64::encode(&settings(2.0))})).unwrap();
+    let player = soundcraft_playback::Player::with_generations(e.session_arc(), e.state_generations(), &Default::default());
+    // Session holds older settings so asking the plugin again would replace 0.5 with 2.0.
+    e.session_mut().track_mut(t).unwrap().mixer.inserts[0].as_mut().unwrap().set_state_bytes(&settings(0.5));
+    let mut app = SoundApp::new(e, Some(player), Services::default());
+    app.autosave_dir = Some(root);
+    app.ui.plugin_windows.push((t, 0));
+    let mut h = harness(app);
+    h.run_steps(4);
+    h.get_by_label("Ask Again").focus();
+    h.run_steps(2);
+    assert!(h.get_by_label("Ask Again").is_focused(), "Ask Again holds focus");
+    assert!(!h.state().is_playing());
+    h.key_press(egui::Key::Space);
+    h.run_steps(3);
+    assert!(h.state().is_playing(), "Space starts playback when Ask Again has focus");
+    assert!(h.query_by_label("Ask Again").is_some(), "plugin remains unanswering because Ask Again was not pressed");
+    let stored = h.state().engine.session().track(t).unwrap().mixer.inserts[0].as_ref().unwrap().state_bytes().unwrap();
+    assert_eq!(stored, settings(0.5), "plugin was not asked for its live settings");
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -2,6 +2,7 @@
 //! Quantize. All of them set `event.input_quantize`, so agents and the command line can do the same.
 
 use crate::SoundApp;
+use crate::controls::EditorUi as _;
 use crate::theme::Tokens;
 use crate::toolbar::keys;
 use egui::{CornerRadius, Rect, Sense, Ui, pos2};
@@ -120,9 +121,9 @@ pub(crate) fn toolbar_key(app: &mut SoundApp, ui: &mut Ui, r: Rect) {
     let grid = grid_label(app.engine.session());
     resp.ctx.accesskit_node_builder(resp.id, |node| node.set_description(grid.as_str()));
     let resp = resp.on_hover_ui(|ui| {
-        ui.label(format!("{} ({grid})", crate::localization::text("Input Quantize")));
-        ui.label(crate::localization::text("Put MIDI notes on the grid as they are recorded"));
-        ui.label(crate::localization::text("Right-click or press Shift+F10 for the settings"));
+        ui.caption(format!("{} ({grid})", crate::localization::text("Input Quantize")));
+        ui.caption(crate::localization::text("Put MIDI notes on the grid as they are recorded"));
+        ui.caption(crate::localization::text("Right-click or press Shift+F10 for the settings"));
     });
     menu(app, ui, &resp);
     if resp.clicked() {
