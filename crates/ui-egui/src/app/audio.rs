@@ -2,7 +2,10 @@ use super::{Engine, METER_BARS, MeterDisplay, OutputTrouble, Player, SoundApp, T
 use soundcraft_playback::record::Recorder;
 
 /// The state each plugin slot of a session holds (`None` for a slot with none).
-type StoredStates = std::collections::BTreeMap<(soundcraft_model::TrackId, usize), Option<Vec<u8>>>;
+type StoredStates = std::collections::BTreeMap<PluginSlot, Option<Vec<u8>>>;
+
+/// A track and the insert index on it, or `soundcraft_mix::INSTRUMENT_SLOT`.
+type PluginSlot = (soundcraft_model::TrackId, usize);
 
 pub(super) fn install_live_plugins(engine: &mut Engine, player: &Player) {
     engine.set_live_plugins(Some(player.live_plugins()));
@@ -739,7 +742,7 @@ impl SoundApp {
         // The new player makes its plugins from the stored states and parameters.
         self.apply_last_editor_edits();
         let polled = self.stored_plugin_states();
-        self.capture_plugin_states();
+        let (_, unchanged) = self.capture_plugin_states_for_new_player(&polled);
         let captured = self.stored_plugin_states();
         self.retire_player();
         // The device opened here replaces one a device reset would have reopened, and answers the
@@ -756,6 +759,7 @@ impl SoundApp {
             open_player(self.engine.session_arc(), self.engine.state_generations(), &self.ui.audio, after_reset)
         });
         self.restore_refused_plugin_states(&player, &before, &polled, &captured);
+        self.count_states_as_saved(&unchanged, &polled);
         self.attach_midi(&player);
         player
     }
@@ -793,16 +797,19 @@ impl SoundApp {
         let before = self.stored_plugin_states();
         self.apply_last_editor_edits();
         let polled = self.stored_plugin_states();
-        let unread = self.capture_plugin_states_checked();
+        let (unread, unchanged) = self.capture_plugin_states_for_new_player(&polled);
         let captured = self.stored_plugin_states();
         let Some(p) = &self.player else { return };
         let Some(player) = p.late_output(self.engine.session_arc(), self.engine.state_generations()) else {
+            self.count_states_as_saved(&unchanged, &polled);
+            let Some(p) = &self.player else { return };
             if !p.output_pending() {
                 self.ui.say(output_cannot_open().into());
             }
             return;
         };
         self.restore_refused_plugin_states(&player, &before, &polled, &captured);
+        self.count_states_as_saved(&unchanged, &polled);
         let at = self.position();
         if self.is_playing() {
             self.stop_play();
@@ -968,6 +975,27 @@ impl SoundApp {
                 continue;
             }
             self.restore_plugin_state((t, slot), was.as_deref());
+        }
+    }
+
+    /// Reads every live plugin into the session for a new player. Returns the slots that couldn't be
+    /// read, and those nobody can have changed since the session held `polled`: what they gave is
+    /// only written differently, for [`Self::count_states_as_saved`]. A plugin that said it changed
+    /// isn't one, nor is one whose window was opened: not every plugin says so.
+    fn capture_plugin_states_for_new_player(&mut self, polled: &StoredStates) -> (Vec<PluginSlot>, Vec<PluginSlot>) {
+        let reported: Vec<_> = self.editor_states.iter().chain(&self.unstored_plugins).copied().collect();
+        let unread = self.capture_plugin_states_checked();
+        let captured = self.stored_plugin_states();
+        let differ = captured.iter().filter(|(at, state)| polled.get(at) != Some(state)).map(|(at, _)| *at);
+        let unchanged = differ.filter(|at| !reported.contains(at) && self.untouched(at.0, at.1)).collect();
+        (unread, unchanged)
+    }
+
+    /// Storing the settings of plugins nobody changed isn't an edit: a song without other changes
+    /// doesn't ask to be saved for it.
+    fn count_states_as_saved(&mut self, unchanged: &[PluginSlot], polled: &StoredStates) {
+        for at in unchanged {
+            self.engine.count_state_as_saved(*at, polled.get(at).and_then(Option::as_deref));
         }
     }
 

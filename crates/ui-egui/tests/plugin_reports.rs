@@ -60,6 +60,10 @@ fn a_window_opened_before_the_first_play_leaves_the_stored_value(id: &str, kind:
     assert_eq!(values(&h, param), vec![Some(0.5)], "{id}: playing with its window open keeps the stored value");
     let changed = changes(&opened, h.state().engine.session());
     assert!(!h.state().engine.is_dirty(), "{id}: playing a song is not a change, closed again: {closed_again}, {changed:#?}");
+
+    // Not every plugin says what was changed in its window, so with another audio device this one may have been.
+    h.state_mut().reconnect_audio();
+    assert!(h.state().engine.is_dirty(), "{id}: what may have been changed in its window asks to be saved");
 }
 
 /// What differs between two sessions, for a message: the lines only one of them has.
@@ -105,7 +109,11 @@ fn saved_and_opened(id: &str, kind: &str, param: &str) -> (Harness<'static, Soun
 
     let mut e = Engine::default();
     e.execute("session.open", &path).unwrap();
-    let player = soundcraft_playback::Player::with_generations(e.session_arc(), e.state_generations(), &Default::default());
+    // On the silent clock throughout: a device that answers late would bring a new player, which
+    // makes the plugins again, in the middle of this.
+    let (never, answer) = std::sync::mpsc::channel();
+    std::mem::forget(never);
+    let player = soundcraft_playback::Player::waiting_for_output(e.session_arc(), answer);
     let h = Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).build_ui_state(
         |ui, app: &mut SoundApp| {
             app.raw_input_hook(&ui.ctx().clone(), &mut egui::RawInput::default());
