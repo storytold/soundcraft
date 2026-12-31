@@ -209,12 +209,15 @@ fn alt_click_must_start_on_the_same_gain_icon_even_when_events_are_queued() {
 }
 
 #[test]
-fn gain_reset_uses_the_modifiers_at_release_even_when_they_change_later_in_that_frame() {
+fn gain_reset_uses_the_modifiers_at_release_whatever_comes_later_in_that_frame() {
     use egui::Modifiers;
 
-    for (release_modifiers, later_modifiers, expected_gain, gain_after_undo) in
-        [(Modifiers::ALT, Modifiers::NONE, 0.0, -6.0), (Modifiers::NONE, Modifiers::ALT, -6.0, 3.0)]
-    {
+    for (release_modifiers, later, expected_gain, gain_after_undo) in [
+        (Modifiers::ALT, Event::ModifiersChanged(Modifiers::NONE), 0.0, -6.0),
+        (Modifiers::NONE, Event::ModifiersChanged(Modifiers::ALT), -6.0, 3.0),
+        // A finger was lifted.
+        (Modifiers::ALT, Event::PointerGone, 0.0, -6.0),
+    ] {
         let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
         app.engine.execute("view.clip_gain_info", &json!({"value": true})).unwrap();
         let kick = app.engine.session().track_by_name("Kick").unwrap().clone();
@@ -236,8 +239,8 @@ fn gain_reset_uses_the_modifiers_at_release_even_when_they_change_later_in_that_
         let button_at = |pressed| Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: release_modifiers };
         frame_with_modifiers(&ctx, &mut app, vec![Event::PointerMoved(at)], release_modifiers);
         frame_with_modifiers(&ctx, &mut app, vec![button_at(true)], release_modifiers);
-        let click = frame_with_modifiers(&ctx, &mut app, vec![button_at(false), Event::ModifiersChanged(later_modifiers)], release_modifiers);
-        assert!(click.0, "the modifier change must not cancel the primary click");
+        let click = frame_with_modifiers(&ctx, &mut app, vec![button_at(false), later], release_modifiers);
+        assert!(click.0, "what comes later must not cancel the primary click");
         let gain = |app: &SoundApp, id| app.engine.session().find_clip(id).unwrap().1.gain_db;
         assert_eq!(gain(&app, clip), expected_gain);
         assert_eq!(gain(&app, neighbor), -3.0);
@@ -426,15 +429,12 @@ fn the_clip_gain_slider_uses_the_translated_name_and_keeps_its_db_unit() {
     for (language, label) in cases {
         let (mut h, [narrow, _], _control) = narrow_and_wide();
         if language == Language::SimplifiedChinese {
-            // Keep the app's initialized fonts and use its bundled Han face when the test host has none.
-            let mut fonts = h.ctx.fonts(|fonts| fonts.definitions().clone());
-            let name = "clip-gain-test-han";
-            let han = egui::FontData::from_static(include_bytes!("../../../../assets/fonts/NotoSansSC-SoundCraftSubset.ttf"));
-            fonts.font_data.insert(name.into(), han.into());
-            for chain in fonts.families.values_mut() {
-                chain.push(name.into());
-            }
-            h.ctx.set_fonts(fonts);
+            // Keep the app's initialized fonts and use its bundled Han face when the test host has none. A font
+            // provider, because the language switch below installs the definitions again.
+            h.ctx.add_font_provider(std::sync::Arc::new(|_: &egui::FallbackRequest<'_>| {
+                let han = egui::FontData::from_static(include_bytes!("../../../../assets/fonts/NotoSansSC-SoundCraftSubset.ttf"));
+                Some(egui::FontInsert::new("clip-gain-test-han", han, Vec::new()))
+            }));
         }
         h.state_mut().ui.language = language;
         h.state_mut().run("edit.select", json!({"clips": [narrow.0]})).unwrap();

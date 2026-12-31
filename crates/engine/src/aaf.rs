@@ -7,7 +7,7 @@ mod linked;
 use crate::{Engine, EngineError, Result};
 use serde_json::{Value, json};
 use soundcraft_interchange::{Imported, Plan, build_session};
-use soundcraft_model::{ClipContent, ClipId, Session, SourceAudio, SourceId, TrackId};
+use soundcraft_model::{ClipContent, ClipId, MAX_NAME_CHARS, MarkerId, Session, SourceAudio, SourceId, TrackId};
 use soundcraft_time::MAX_POSITION;
 use std::{
     collections::{HashMap, HashSet},
@@ -17,6 +17,12 @@ use std::{
 
 fn bad(message: impl Into<String>) -> EngineError {
     EngineError::Io(message.into())
+}
+
+/// Whether an import with these parameters brings in the composition's markers.
+#[cfg(not(target_arch = "wasm32"))]
+fn with_markers(params: &Value) -> Result<bool> {
+    params.get("markers").map_or(Ok(true), |v| v.as_bool().ok_or_else(|| bad("`markers` must be true or false")))
 }
 
 pub fn preview(engine: &Engine, path: &str, media_dir: &str, composition: Option<&str>) -> Result<Value> {
@@ -142,11 +148,30 @@ fn finish(destination: &Session, mapping: &str, offset: i64, media: &str, built:
         linked += usize::from(src.media_identity.is_some());
         target.sources.push(src);
     }
-    let mut track_ids = Vec::new();
+    let (mut track_ids, mut renamed) = (Vec::new(), Vec::new());
+    // The names in the session and in the file: a number must not make a name that another of its tracks has.
+    let mut taken: HashSet<String> = target.tracks.iter().chain(&incoming.tracks).map(|t| t.name.clone()).collect();
     for mut track in incoming.tracks {
         track.id = TrackId(target.alloc());
-        track.name = target.unique_track_name(&track.name);
-        let name = track.name.clone();
+        let unique = |base: &str| {
+            let name = target.unique_track_name(base);
+            if name == track.name || !taken.contains(&name) {
+                return name;
+            }
+            (1u64..).map(|i| format!("{base} {i}")).find(|n| !taken.contains(n)).unwrap_or(name)
+        };
+        let mut name = unique(&track.name);
+        if name.chars().nth(MAX_NAME_CHARS).is_some() {
+            // Its number makes it too long, and cut back it would be the taken name again.
+            let mut base = track.name.clone();
+            soundcraft_model::truncate_chars(&mut base, MAX_NAME_CHARS - 8);
+            name = unique(&base);
+        }
+        taken.insert(name.clone());
+        if name != track.name {
+            renamed.push(format!("Track {} is renamed to {name}", track.name));
+        }
+        track.name.clone_from(&name);
         for playlist in &mut track.playlists {
             playlist.name = name.clone();
             for clip in &mut playlist.clips {
@@ -159,8 +184,31 @@ fn finish(destination: &Session, mapping: &str, offset: i64, media: &str, built:
         track_ids.push(track.id);
         target.tracks.push(track);
     }
+    let mut warnings = built.report.warnings;
+    warnings.append(&mut renamed);
+    let (mut markers, mut outside) = (0usize, 0usize);
+    // Numbers after the highest one in use, then any free one below it.
+    let used: HashSet<u32> = target.markers.iter().map(|m| m.number).collect();
+    let highest = used.iter().copied().max().unwrap_or(0);
+    let mut free = (highest.saturating_add(1)..=u32::MAX).chain(1..=highest).filter(|n| !used.contains(n));
+    for mut marker in incoming.markers {
+        let place = |at: i64| at.checked_add(shift).filter(|n| (0..=MAX_POSITION).contains(n));
+        let Some((start, end)) = place(marker.start).zip(place(marker.end)) else {
+            outside += 1;
+            continue;
+        };
+        (marker.start, marker.end) = (start, end);
+        marker.number = free.next().ok_or_else(|| bad("the session has no marker number left"))?;
+        marker.id = MarkerId(target.alloc());
+        target.markers.push(marker);
+        markers += 1;
+    }
+    target.markers.sort_by_key(|m| m.start);
+    if outside > 0 {
+        warnings.push(format!("Markers before the session start or past its time limit were left out ({outside} occurrences)"));
+    }
     let first_clip = target.tracks.iter().filter(|t| track_ids.contains(&t.id)).flat_map(|t| t.clips()).map(|c| c.start).min();
-    let report = json!({"first_clip_sample":first_clip,"tracks":track_ids,"sources":source_ids.len(),"warnings":built.report.warnings,"handles":built.report.handles,"mapping":mapping,"shift_samples":shift,"media":media,"linked":linked,"offline":offline});
+    let report = json!({"first_clip_sample":first_clip,"tracks":track_ids,"sources":source_ids.len(),"markers":markers,"warnings":warnings,"handles":built.report.handles,"mapping":mapping,"shift_samples":shift,"media":media,"linked":linked,"offline":offline});
     Ok((target, report))
 }
 
@@ -177,6 +225,14 @@ fn selection(params: &Value, count: usize) -> Result<HashSet<usize>> {
         return Err(bad("select at least one source track"));
     }
     Ok(selected)
+}
+
+/// How many f32 samples an imported source keeps in memory; `None` for one too long to import.
+fn held_cost(src: &soundcraft_model::Source) -> Option<u64> {
+    #[cfg(any(unix, windows))]
+    return crate::io::managed::linked_cost(src.frames, src.channels);
+    #[cfg(not(any(unix, windows)))]
+    src.frames.checked_mul(u64::from(src.channels))
 }
 
 /// Builds and checks the selected tracks of a plan and returns them with the step that reads the
@@ -208,34 +264,28 @@ fn external(engine: &Engine, plan_value: &Value, params: &Value) -> Result<(Impo
         media.path = linked::hint(engine, media, Path::new(media_dir))?;
     }
     let built = build_session(plan).map_err(|e| bad(e.to_string()))?;
-    let mut total_samples = 0u64;
-    #[cfg(any(unix, windows))]
-    let mut linked_samples = 0u64;
+    let mut held_samples = 0u64;
     for src in &built.session.sources {
+        #[cfg(not(any(unix, windows)))]
         if src.media_identity.is_some() {
-            #[cfg(not(any(unix, windows)))]
             return Err(bad("MXF recordings need the desktop app"));
-            #[cfg(any(unix, windows))]
-            {
-                linked_samples = crate::io::managed::linked_cost(src.frames)
-                    .and_then(|cost| linked_samples.checked_add(cost))
-                    .filter(|n| *n <= crate::io::MAX_IMPORT_SAMPLES as u64)
-                    .ok_or_else(|| bad("selected recordings exceed the import memory limit; select fewer tracks"))?;
-                continue;
+        }
+        held_samples = held_cost(src)
+            .and_then(|cost| held_samples.checked_add(cost))
+            .filter(|n| *n <= crate::io::MAX_IMPORT_SAMPLES as u64)
+            .ok_or_else(|| bad("selected recordings exceed the import memory limit; select fewer tracks"))?;
+        if src.media_identity.is_none() {
+            if !Path::new(&src.path).is_absolute() {
+                return Err(bad("source paths must be absolute"));
             }
+            crate::io::check_in_media_dir(Path::new(&src.path), Path::new(media_dir), true)?;
         }
-        if !Path::new(&src.path).is_absolute() {
-            return Err(bad("source paths must be absolute"));
-        }
-        total_samples = total_samples
-            .checked_add(src.frames.saturating_mul(u64::from(src.channels)))
-            .filter(|n| *n <= 1 << 27)
-            .ok_or_else(|| bad("selected media exceeds the decoded import memory limit (512 MiB)"))?;
-        crate::io::check_in_media_dir(Path::new(&src.path), Path::new(media_dir))?;
     }
     let media_dir = media_dir.to_owned();
     #[cfg(any(unix, windows))]
     let mut finder = crate::io::managed::Finder::for_import(engine, Path::new(&media_dir));
+    #[cfg(any(unix, windows))]
+    let quality = engine.src_quality();
     let _ = engine;
     let decode: Decode = Box::new(move |incoming: &mut Session| {
         #[cfg(any(unix, windows))]
@@ -249,7 +299,20 @@ fn external(engine: &Engine, plan_value: &Value, params: &Value) -> Result<(Impo
                 continue;
             }
             // Confined again right before the read, in case the folder changed since the check above.
-            crate::io::check_in_media_dir(Path::new(&src.path), Path::new(&media_dir))?;
+            crate::io::check_in_media_dir(Path::new(&src.path), Path::new(&media_dir), true)?;
+            // A long WAV plays from where it is until the session is saved, which copies it.
+            #[cfg(any(unix, windows))]
+            if crate::io::managed::plays_from_disk(src.frames, src.channels) {
+                let described = (src.sample_rate, src.channels, src.frames);
+                let loaded = crate::io::managed::load_described(src, Path::new(&src.path), (rate, quality), described)?;
+                // It was counted as playing from disk, not as held whole.
+                if loaded.metadata.0 != soundcraft_model::FileFormat::Wav || soundcraft_mix::streamed(&loaded.audio).is_none() {
+                    return Err(bad(format!("media changed since analysis: {}", src.path)));
+                }
+                src.reference.digest = Some(loaded.digest);
+                incoming.pool.insert(src.id, loaded.audio);
+                continue;
+            }
             let bytes = crate::io::read_interchange_file(Path::new(&src.path), 512 * 1024 * 1024)?;
             let info = craft_audio::probe(&bytes, Some("wav")).map_err(|e| bad(e.to_string()))?;
             if (info.sample_rate, info.channels, info.frames) != (src.sample_rate, src.channels, src.frames)

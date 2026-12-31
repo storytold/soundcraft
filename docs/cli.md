@@ -54,6 +54,30 @@ Synth to other tracks. The WAV contains the resulting session mix. With neither 
 release or effects to decay, add `--start 0 --end 12.5`, replacing `12.5` with an end time in seconds
 that extends far enough past the last note.
 
+## Play and record MIDI without the window
+
+`setup.midi_input_devices` lists the MIDI devices of this computer. `transport.record` records them
+onto the record-enabled MIDI and instrument tracks, and `transport.play` plays the session through the
+default audio output. Nobody can press Stop here, so both need `seconds`: how long to run.
+
+```sh
+soundcraft-cli run --cmd setup.midi_input_devices
+soundcraft-cli run --cmd 'track.new={"name":"Keys","kind":"instrument","format":"stereo"}' \
+  --cmd 'mix.record_arm={"value":true}' --cmd 'transport.record={"seconds":30}' --save take.scraft
+soundcraft-cli run --in take.scraft --cmd 'transport.play={"seconds":30}'
+```
+
+The [MIDI input guide](midi-input.md#5-without-the-window) has the details. Recording audio needs the
+open window. On Linux this uses the ALSA library; a `soundcraft-cli` built with
+`--no-default-features` does without it, and without these commands.
+
+## Commands that need the open window
+
+The other commands that start playback or recording (`edit.play_timeline`, `transport.toggle` and so
+on) fail and say they need the open window, as `window.plugin` does, and so do `transport.play` and
+`transport.record` without `seconds`. `soundcraft-cli app` sends them to a running app. To render a
+session without the window, use `--bounce`.
+
 ## Output and exit codes
 
 Results go to standard output, as JSON where a program is meant to read them. `info` (on an audio
@@ -100,7 +124,12 @@ files are never overwritten by this fallback.
 `run` and `script` take `--in-place` only with `--in`. A `--bounce` naming the `--in` session, and
 `--bounce` and `--save` naming one file, are refused with or without `--in-place`. With
 `--in-place`, an output that is a symbolic link to the input replaces the file it links to; the
-link stays. An existing file that is not an input is replaced without asking.
+link stays. An output that is another hard link to the input is refused (exit 2), since writing it
+would replace that name only and leave the input as it was: name the input itself. An existing file
+that is not an input is replaced without asking.
+
+`--save a.scraft` first writes `a.scraft.tmp` beside it, removing a leftover of that name. A script,
+`--in` session or `--bounce` output with that name is refused, with or without `--in-place`.
 
 ## Environment variables
 
@@ -123,8 +152,11 @@ The desktop app keeps separate scan results. Neither `mcp` nor `app` uses the CL
 
 With persistence enabled, listing plugins can use the cache. Before creating the first
 instance of a plugin ID, the CLI runs one extra helper on the selected bundle to confirm
-that it provides that ID, even after a fresh scan. This includes creating an instance
+that it provides that ID and can make an instance of it without crashing, even after a
+fresh scan. This includes creating an instance
 to read its parameters. Later instances of the same ID in that process reuse the check.
+Without persistence (including `mcp`), a plugin that crashes or hangs that helper is
+refused in the same way.
 
 A plugin that crashes the scanner or times out stays skipped across runs until one of
 those values changes or you force a rescan. If the helper reports a load error or
@@ -164,6 +196,7 @@ The desktop app logs a warning that names the variable.
 | `FILES` | Sessions, audio and MIDI files to open; put `--` before a name that starts with `-` |
 | `--demo` (alias `--sample`) | Start with the demo session |
 | `--no-audio` | Don't open an audio device |
+| `--no-update-check` | Don't look for an update at the start, nor say what the last one came to |
 | `--control <PORT>` | Start the control server on this port (`0` picks a free port and prints it); falls back to `SOUNDCRAFT_CONTROL_PORT` |
 | `--version`, `-V` | Print the version |
 | `--help`, `-h` | Print the flags and the environment variables |
@@ -180,6 +213,39 @@ argument to run the bundled command-line program. For example:
 
 The second command lists bounce commands without opening a window. Relative paths remain relative
 to the directory from which you launched the AppImage.
+
+## Phase 1 checks for testers
+
+Two of the Phase 1 finish lines can't run in CI: they need the desktop app, a screen and, for the
+second, an audio device. `phase1-runner` starts the app itself on a scratch settings folder (your
+own settings, presets and autosaves stay untouched), drives it over the control channel
+([control-protocol.md](control-protocol.md)) and prints `PASS` or `FAIL` with the readings. Its exit
+status is 0 only for `PASS`. Build the app, then run a step:
+
+```sh
+cargo build --release -p soundcraft
+cargo run --release -p soundcraft-cli --example phase1-runner -- --app target/release/soundcraft crash
+cargo run --release -p soundcraft-cli --example phase1-runner -- --app target/release/soundcraft dropouts
+```
+
+| Step | What it does | PASS when |
+|---|---|---|
+| `crash` | Edits a session (two tracks, volumes, a marker), waits for the autosave, kills the app it started, starts it again on the same settings folder and asks you to click Recover | the recovered `session.inspect` (`detail: "full"`, ignoring `path`, `dirty`, `undo`, `redo` and each source's `path`, which moves into the autosave folder; the notes of MIDI clips come from `clip.inspect`) equals the one taken before the kill. What that view leaves out is not compared, for example which folder a track is in, the clips on playlists not shown, fade shapes and an instrument's settings |
+| `dropouts` | Opens the output at 48 kHz and 256 samples, plays the session, calls `audio.health {reset: true}` five seconds into playback and reads it a second before the end (or after `--seconds`) | `xruns` and `late_callbacks` are both 0 and the output ran callbacks; `worst_load` and the device are printed. A run counts as `FAIL` when the output did not open at 256 frames and 48 kHz (or fell back to the silent clock), or when at the end of the reading the transport stands still, the playhead moved over 1 s less than the clock (as after a longer stop or a loop) or the output asked for less than 98% of that time's audio (as after it was opened again). A shorter stop or jump back, or a jump forward, can go unnoticed, so leave the app alone while it reads |
+
+Both steps run on the typical test project (#2880), which the runner builds itself: 2 minutes, 10
+tracks and a Master fader. `--tracks 100` builds the big one from the same parts (the Master is not
+counted), and `--session FILE` takes a session of your own.
+The built project plays quietly (a Master fader at -40 dB); a session of your own plays as loud as it is.
+For the packaged macOS app, `--app` is `SoundCraft.app/Contents/MacOS/SoundCraft`. Ctrl-C leaves the
+scratch folder (`soundcraft-phase1…`, a few hundred MB) in the temp folder, and ending only the runner
+leaves the app open.
+On Windows, ASIO4ALL and WASAPI can report 0 `xruns` while
+callbacks run late: read `late_callbacks`, not only `xruns`. Close other audio programs first and
+say which device ran in your report (`audio.health` names it). Some devices run at one buffer size
+only, such as 480 samples: the run then does not count, so make another output the system's default.
+Without a graphics card, drawing can take all the CPU and cause dropouts of its own: set
+`LP_NUM_THREADS=1`. The runner kills only the app it started.
 
 ## Man pages and completions
 
