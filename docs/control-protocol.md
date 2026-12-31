@@ -239,9 +239,10 @@ after a frame's drain paints SoundCraft's own painting and egui's widgets in tha
 craft-ui's widgets from the next frame.
 
 `ui.plugin_skin {"plugin":"eq_7band","skin":"metal"}` sets how every window of that built-in plugin looks: `flat`,
-`stock`, `metal` or `hardware`, or `preferences` to take the plugin's own skin away. Without `plugin` it sets the skin of
-the plugins without one of their own, and without `skin` it only reads. It returns `{"plugin","skin","same_as_preferences"}`,
-or `{"skin"}` without `plugin`. The choice is saved with the settings, not in the session.
+`stock`, `metal` or `hardware`, or `preferences` to take the plugin's own skin away. EQ 7-Band (`eq_7band`) and the
+Compressor (`compressor`) have skins. Without `plugin` it sets the skin of the plugins without one of their own, and
+without `skin` it only reads. It returns `{"plugin","skin","same_as_preferences"}`, or `{"skin"}` without `plugin`. The
+choice is saved with the settings, not in the session.
 
 `view.scroll_into_view {"track":"Bass"}` (a track id or name; without it, the first selected
 track) brings the track to the top of the Edit window and the left of the Mix window, the same as
@@ -291,7 +292,11 @@ opens a kept window instead, which stays open while the reusable one changes. A 
 is already open brings that window to the front. `slot` is the insert number from 0, its letter,
 or `"instrument"`. `window.plugin_close {"track","slot"}` closes a window. `window.plugin_keep
 {"track","slot","kept"}` switches an open window between kept and reusable, as the Keep this
-window toggle does; making one reusable makes the old reusable window kept. Each reply gives the
+window toggle does; making one reusable makes the old reusable window kept.
+`window.plugin_ask_again {"track","slot"}` asks a plugin for its settings again after SoundCraft
+once stopped responding on it; until then a command that saves, renders or moves it uses the last
+ones known and names it in the reply's `unread_plugin_settings`. Once its window was opened, a move or
+a new track width is refused instead, as its newest settings would be lost. Each reply gives the
 slot's `window` (`"reusable"`, `"kept"` or null) and every open window in `windows`. These are
 the window's own commands: `soundcraft-cli run` and a headless MCP session answer that they need
 the open SoundCraft window. (`transport.play` and `transport.record` work there with `seconds`; see

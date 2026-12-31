@@ -49,7 +49,6 @@ use crate::{ImportClip, ImportError, ImportTrack, LevelPoint, Media, Plan, Ratio
 use craft_aaf::aaf::linked_audio::{AudioFileDescriptor, DescriptorFieldError, DescriptorKind, DescriptorProperty};
 use craft_aaf::aaf::properties::{Properties, Property, PropertyError};
 use craft_aaf::aaf::turnover;
-use soundcraft_time::SampleRate;
 use std::{
     collections::{HashMap, HashSet, hash_map::Entry},
     io::{Read, Seek, SeekFrom},
@@ -747,7 +746,9 @@ fn rate(slot: &Obj) -> Result<Q> {
     Ok(r)
 }
 
-/// Local path from a NetworkLocator URL (`file:` or scheme-less), percent-decoded.
+/// Local path from a NetworkLocator URL (`file:` or scheme-less), percent-decoded. A file on a server
+/// (`file://server/share/a.wav`) gives its path without the server, which is never contacted: the file
+/// is then looked for by its name, like one from another computer's disk.
 fn locator_path(url: &str, base: &Path) -> Result<PathBuf> {
     let mut rest = url;
     let mut scheme = String::new();
@@ -766,7 +767,7 @@ fn locator_path(url: &str, base: &Path) -> Result<PathBuf> {
     }
     let (rest, fragment) = rest.split_once('#').unwrap_or((rest, ""));
     let (path, query) = rest.split_once('?').unwrap_or((rest, ""));
-    if !matches!(scheme.as_str(), "" | "file") || !matches!(netloc, "" | "localhost") {
+    if !matches!(scheme.as_str(), "" | "file") || (scheme.is_empty() && !netloc.is_empty()) {
         return Err(fail(format!("Unsupported non-local locator: {url}")));
     }
     if !query.is_empty() || !fragment.is_empty() {
@@ -1387,26 +1388,16 @@ fn turnover_plan(cut: turnover::Turnover, options: &AafOptions, media: &mut dyn 
         return Err(no_audio_sources(missing.iter().map(|(_, path, _)| path.as_str())));
     };
     let rational = |r: turnover::Ratio| Rational(r.0, r.1);
-    let mut skipped = vec![0usize; cut.sources.len()];
-    let mut kept = skipped.clone();
+    let mut edits = vec![0usize; cut.sources.len()];
     let mut tracks = Vec::new();
     for t in cut.tracks {
-        let mut clips = Vec::new();
-        let source = |c: &turnover::Cut| placed.get(c.source).copied().flatten().and_then(|i| sources.get(i));
-        // The files that are there decide the track's layout, but not one that will be left out for its rate.
-        let settles = |s: &&Media| (SampleRate::new(s.sample_rate).is_err(), s.missing);
-        let channels = t.cuts.iter().filter_map(source).min_by_key(settles).map_or(1, |s| s.channels);
+        let (mut channels, mut clips) = (None, Vec::new());
         for c in t.cuts {
-            let src = source(&c).filter(|s| !s.missing || s.channels == channels);
-            let Some(src) = src else {
-                if let Some(n) = skipped.get_mut(c.source) {
-                    *n += 1;
-                }
-                continue;
-            };
-            if let Some(n) = kept.get_mut(c.source) {
+            if let Some(n) = edits.get_mut(c.source) {
                 *n += 1;
             }
+            let Some(src) = placed.get(c.source).copied().flatten().and_then(|i| sources.get(i)) else { continue };
+            channels.get_or_insert(src.channels);
             let name = if c.name.is_empty() { src.name.clone() } else { c.name };
             clips.push(ImportClip {
                 name,
@@ -1417,15 +1408,8 @@ fn turnover_plan(cut: turnover::Turnover, options: &AafOptions, media: &mut dyn 
                 level: Vec::new(),
             });
         }
-        tracks.push(ImportTrack { name: t.name, channels, clips });
+        tracks.push(ImportTrack { name: t.name, channels: channels.unwrap_or(1), clips });
     }
-    let count = |of: &[usize], i: usize| of.get(i).copied().unwrap_or(0);
-    for (i, path, url) in missing {
-        let kept = count(&kept, i);
-        let kept = if kept > 0 { format!("{kept} edit(s) kept without sound, ") } else { String::new() };
-        warnings.push(format!("Missing media: {path}; locator={url}; {kept}{} edit(s) skipped", count(&skipped, i)));
-    }
-    sources.retain(|s| !s.missing || tracks.iter().flat_map(|t| &t.clips).any(|c| c.source == s.key));
     let (timecode_start, frame_rate) = match cut.timecode {
         Some((start, rate, drop)) => (rational(start), Some(TimecodeRate { rate: rational(rate), drop })),
         None => {
@@ -1445,6 +1429,16 @@ fn turnover_plan(cut: turnover::Turnover, options: &AafOptions, media: &mut dyn 
     };
     plan.settle_rate(options.session_rate);
     plan.settle_layouts()?;
+    let mut kept: HashMap<String, usize> = HashMap::new();
+    for c in plan.tracks.iter().flat_map(|t| &t.clips) {
+        *kept.entry(c.source.clone()).or_default() += 1;
+    }
+    plan.sources.retain(|s| !s.missing || kept.contains_key(&s.key));
+    for (i, path, url) in missing {
+        let (all, n) = (edits.get(i).copied().unwrap_or(0), kept.get(&i.to_string()).copied().unwrap_or(0));
+        let kept = if n > 0 { format!("{n} edit(s) kept without sound, ") } else { String::new() };
+        plan.warnings.push(format!("Missing media: {path}; locator={url}; {kept}{} edit(s) skipped", all - n));
+    }
     Ok(plan)
 }
 
@@ -1714,9 +1708,15 @@ mod tests {
         assert_eq!(locator_path("file://localhost/x.wav", base).unwrap(), PathBuf::from("/x.wav"));
         assert_eq!(locator_path("rel%C3%A1.wav", base).unwrap(), PathBuf::from("/base/relá.wav"));
         assert!(locator_path("http://host/x.wav", base).is_err());
-        assert!(locator_path("file://server/x.wav", base).is_err());
+        assert!(locator_path("//server/x.wav", base).is_err());
         assert!(locator_path("file:///x.wav?y", base).is_err());
         assert!(locator_path("file:///x.wav#y", base).is_err());
+    }
+
+    #[test]
+    fn a_locator_on_a_server_keeps_only_its_path() {
+        let base = Path::new("/base");
+        assert_eq!(locator_path("file://server/Session%20Files/a.wav", base).unwrap(), PathBuf::from("/Session Files/a.wav"));
     }
 
     #[test]
@@ -1746,7 +1746,6 @@ mod tests {
             "file:///base/folder/",
             "",
             "smb://server/share/a.wav",
-            "file://evil.example/a.wav",
             "javascript:alert(1)",
         ] {
             assert!(locator_path(url, base).is_err(), "{url}");
