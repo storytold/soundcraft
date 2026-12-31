@@ -1222,6 +1222,38 @@ mod tests {
         harness.run_steps(3);
     }
 
+    /// A short selection value keeps its full size in its field.
+    #[test]
+    fn short_selection_values_are_not_shrunk() {
+        let ctx = egui::Context::default();
+        crate::fonts::install(&ctx, false);
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            // The room right of the widest label ("Length") in the counters' box, as the counters lay it out.
+            let room = 77.0;
+            for text in ["0", "0:00.000", "1|1|000"] {
+                let galley = fitted(ui.painter(), text, &SMALL_VALUE, room, Color32::WHITE);
+                assert_eq!(galley.size(), numerals(ui.painter(), text, SMALL_VALUE[0], Color32::WHITE).size(), "{text}");
+            }
+        });
+        output.textures_delta.clear();
+    }
+
+    /// Long counter values stay inside their own fields.
+    #[test]
+    fn counter_values_fit_their_complete_field() {
+        let ctx = egui::Context::default();
+        crate::fonts::install(&ctx, false);
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            for text in ["1042:21.177", "17:22:21:05", "3001976512", "−3001976512", "9223372036854775807"] {
+                for room in [156.0, 84.0, 118.0] {
+                    let painted = fitted(ui.painter(), text, &[26.0, 24.0, 20.0, 16.0], room, Color32::WHITE).size();
+                    assert!(painted.x <= room, "{text}: {painted:?} outside {room}");
+                }
+            }
+        });
+        output.textures_delta.clear();
+    }
+
     /// Compact values use their corresponding counter formats and symbols.
     #[test]
     fn compact_grid_values_use_their_counter_formats() {
