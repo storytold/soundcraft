@@ -140,7 +140,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Apply Beat Analysis",
             [],
             None,
-            "{tracks?, start?, end?, sensitivity?: 0.5, subdivision?: note value, separate?: false, set_tempo?: false, separation_points?: [sample], preview_context?: object} — Analyze without either apply flag and echo the returned preview_context unchanged with edited cuts. It binds the running host, session revision, resolved tracks, sample range, sensitivity and subdivision. Refuses more than 2000 cuts; tempo still comes from detection.",
+            "{tracks?, start?, end?, sensitivity?: 0.5, subdivision?: note value, separate?: false, set_tempo?: false, separation_points?: [sample], preview_context?: object, preview_set_tempo?: false} — Analyze without either apply flag and echo the returned preview_context unchanged with edited cuts. With `preview_set_tempo: true` (analysis only, refused with separate or set_tempo) a subdivision's lines follow the detected tempo that Set Tempo would apply, and the session is left unchanged. It binds the running host, session revision, resolved tracks, sample range, sensitivity and subdivision. Refuses more than 2000 cuts; tempo still comes from detection.",
             has_range,
             beat_detective_apply
         ),
@@ -855,6 +855,10 @@ fn run_beat_analysis(e: &mut Engine, p: &Value, command: BeatAnalysisCommand) ->
     };
     let set_tempo = bool_or(p, "set_tempo", false);
     let previewing = command == BeatAnalysisCommand::PreviewApply && !separate && !set_tempo;
+    let tempo_preview = command == BeatAnalysisCommand::PreviewApply && bool_or(p, "preview_set_tempo", false);
+    if tempo_preview && !previewing {
+        return Err(bad(id, "`preview_set_tempo` is for analysis only; leave out `separate` and `set_tempo`"));
+    }
     let context = if edited.is_some() {
         let supplied = p.get("preview_context").ok_or_else(|| bad(id, "edited cuts require `preview_context` from analysis"))?;
         if *supplied != beat_preview_context(e, id, &tracks, r, sens, subdivision)? {
@@ -879,7 +883,7 @@ fn run_beat_analysis(e: &mut Engine, p: &Value, command: BeatAnalysisCommand) ->
         hits.extend(crate::io::transients_in(s, track.id, r, sens)?);
     }
     hits.sort_unstable();
-    let options = BeatAnalysisOptions { separate, set_tempo, subdivision, edited: edited.as_deref() };
+    let options = BeatAnalysisOptions { separate, set_tempo, tempo_preview, subdivision, edited: edited.as_deref() };
     let mut result = apply_beat_analysis(e, command, &tracks, r, &hits, options)?;
     if let Some(context) = context {
         result["preview_context"] = context;
@@ -897,6 +901,8 @@ fn check_beat_analysis_render(s: &Session, id: &str, track: &soundcraft_model::T
 struct BeatAnalysisOptions<'a> {
     separate: bool,
     set_tempo: bool,
+    /// Analysis only: lay the subdivision on the detected tempo without setting it.
+    tempo_preview: bool,
     subdivision: Option<GridValue>,
     edited: Option<&'a [Samples]>,
 }
@@ -934,7 +940,7 @@ fn apply_beat_analysis(
         }
         (b * 100.0).round() / 100.0
     });
-    let tempo = if options.set_tempo
+    let detected_tempo = if (options.set_tempo || options.tempo_preview)
         && let Some(b) = bpm
     {
         let mut tempo = s.tempo.clone();
@@ -946,8 +952,9 @@ fn apply_beat_analysis(
     // Estimate tempo from every hit, then find the hit nearest each requested grid line. With
     // Set Tempo, those lines use the new tempo. A manually edited list takes precedence for cuts.
     if let Some(grid) = options.subdivision {
-        beats = nearest_to_lines(tempo.as_ref().unwrap_or(&s.tempo), s.frame_rate, sr, grid, hits);
+        beats = nearest_to_lines(detected_tempo.as_ref().unwrap_or(&s.tempo), s.frame_rate, sr, grid, hits);
     }
+    let tempo = detected_tempo.filter(|_| options.set_tempo);
     let split_points = options.edited.unwrap_or(&beats);
     if options.separate && command == BeatAnalysisCommand::PreviewApply && split_points.len() > BEAT_ANALYSIS_PREVIEW_LIMIT {
         return Err(bad(id, "Too many edit points to separate. Analyze a shorter range."));
@@ -1714,6 +1721,29 @@ mod tests {
         assert_eq!(e.session().track(t).unwrap().clips().len(), at.len() + 1, "{r}");
     }
 
+    /// The analysis-only option lays the lines on the detected tempo, as Set Tempo does, and leaves the session alone.
+    #[test]
+    fn a_tempo_preview_uses_the_new_lines_without_changing_the_session() {
+        let beat = 48_000.0 * 60.0 / 140.0;
+        let at: Vec<usize> = (1..30).map(|i| (f64::from(i) * beat) as usize).collect();
+        let (mut e, t) = clicks_at(&at, 48_000 * 14);
+        let id = "event.beat_detective_apply";
+        let p = json!({"tracks": [t.0], "start": 0, "end": 48_000 * 14, "subdivision": "1/4"});
+        let before = e.session().tempo.clone();
+        let old = e.execute(id, &p).unwrap();
+        let mut preview = p.clone();
+        preview["preview_set_tempo"] = json!(true);
+        let new = e.execute(id, &preview).unwrap();
+        assert!(old["count"].as_u64() < new["count"].as_u64(), "{old} {new}");
+        assert_eq!(new["count"].as_u64(), Some(at.len() as u64), "{new}");
+        assert_eq!(e.session().tempo, before);
+        let mut applied = p;
+        applied["set_tempo"] = json!(true);
+        assert_eq!(e.execute(id, &applied).unwrap()["beats"], new["beats"], "Apply cuts where the preview listed");
+        preview["separate"] = json!(true);
+        assert!(e.execute(id, &preview).unwrap_err().to_string().contains("analysis only"));
+    }
+
     /// Hits on two tracks closer than 30 ms count as one, but the one on the line is the one to keep.
     #[test]
     fn a_hit_just_before_the_line_does_not_hide_the_one_on_it() {
@@ -1928,7 +1958,7 @@ mod tests {
         let range = Range::new(clip.start, beats[beats.len() - 1] + 1);
         let before = engine.session_arc();
         let revision = engine.revision;
-        let options = BeatAnalysisOptions { separate: true, set_tempo: true, subdivision: None, edited: None };
+        let options = BeatAnalysisOptions { separate: true, set_tempo: true, tempo_preview: false, subdivision: None, edited: None };
         let error = apply_beat_analysis(&mut engine, BeatAnalysisCommand::PreviewApply, &[track], range, &beats, options).unwrap_err();
         assert!(error.to_string().contains("Analyze a shorter range"));
         assert!(std::sync::Arc::ptr_eq(&engine.session_arc(), &before));

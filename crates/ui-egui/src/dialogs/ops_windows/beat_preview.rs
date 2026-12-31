@@ -26,6 +26,8 @@ struct PreviewSource {
     revision: u64,
     capture: u32,
     subdivision: String,
+    /// Set Tempo with a Subdivision: the cuts then lie on the detected tempo's lines, not the session's.
+    set_tempo_grid: bool,
 }
 
 impl PreviewSource {
@@ -37,7 +39,13 @@ impl PreviewSource {
             revision: app.engine.revision,
             capture: app.ops.beat_capture_count,
             subdivision: app.ops.beat_subdivision.clone(),
+            set_tempo_grid: app.ops.beat_set_tempo && !app.ops.beat_subdivision.is_empty(),
         }
+    }
+
+    /// Whether `other` is this source after only the engine revision moved on, as when the playhead or selection moves.
+    fn same_but_revision(&self, other: &Self) -> bool {
+        Self { revision: other.revision, ..self.clone() } == *other
     }
 }
 
@@ -87,16 +95,17 @@ impl BeatPreview {
         self.keyboard_refresh_at = None;
     }
 
-    fn sensitivity_refresh(&mut self, ui: &egui::Ui, slider: &egui::Response, adjusting: bool, arrow_released: bool) -> Refresh {
+    /// `typed` is a change made from the keyboard (arrows, Up and Down, or typed digits in the number box).
+    fn sensitivity_refresh(&mut self, ui: &egui::Ui, slider: &egui::Response, adjusting: bool, arrow_released: bool, typed: bool) -> Refresh {
         if adjusting {
             return Refresh::None;
         }
-        if slider.drag_stopped() || !arrow_released && (slider.changed() || slider.lost_focus() && self.keyboard_refresh_at.is_none()) {
+        if slider.drag_stopped() || !arrow_released && !typed && (slider.changed() || slider.lost_focus() && self.keyboard_refresh_at.is_none()) {
             return Refresh::Immediate;
         }
         let now = ui.input(|input| input.time);
-        if arrow_released {
-            // A later release extends the quiet period without running another analysis.
+        if arrow_released || typed {
+            // A later key extends the quiet period without running another analysis.
             self.keyboard_refresh_at = Some(now + KEYBOARD_QUIET_SECONDS);
         }
         let Some(deadline) = self.keyboard_refresh_at else { return Refresh::None };
@@ -118,7 +127,9 @@ impl BeatPreview {
     fn update_points(&mut self) {
         self.points = self.detected.union(&self.added).filter(|&at| !self.removed.contains(at)).copied().collect();
         self.page = self.page.min(self.points.len().saturating_sub(1) / PAGE_LEN);
-        if self.selected.is_some_and(|at| self.points.binary_search(&at).is_err()) {
+        // Remove and Move act on the selection, so it must be a row of the visible page.
+        let page = self.page;
+        if self.selected.is_some_and(|at| !self.points.binary_search(&at).is_ok_and(|index| index / PAGE_LEN == page)) {
             self.selected = None;
         }
     }
@@ -131,10 +142,10 @@ impl BeatPreview {
     fn add(&mut self, at: Samples) {
         self.removed.remove(&at);
         self.added.insert(at);
-        self.selected = Some(at);
         self.update_points();
         if let Ok(index) = self.points.binary_search(&at) {
             self.page = index / PAGE_LEN;
+            self.selected = Some(at);
         }
     }
 }
@@ -153,21 +164,25 @@ pub(super) fn controls(ui: &mut egui::Ui, app: &mut SoundApp, range: Option<Boun
             (arrows.iter().any(|&key| input.key_down(key)), arrows.iter().any(|&key| input.key_released(key)))
         });
         let focused = sensitivity.has_focus();
+        let pointer =
+            sensitivity.dragged() || sensitivity.drag_stopped() || ui.input(|input| input.pointer.any_down() || input.pointer.any_released());
+        let typed = sensitivity.changed() && (focused || sensitivity.lost_focus()) && !pointer;
         let adjusting = sensitivity.dragged() || focused && arrow_down;
         let refresh = app.ops.beat_preview.as_mut().map_or(Refresh::None, |preview| {
             if preview.source != source || preview.sensitivity == value {
                 preview.cancel_keyboard_refresh();
                 return Refresh::None;
             }
-            preview.sensitivity_refresh(ui, &sensitivity, adjusting, focused && arrow_released)
+            preview.sensitivity_refresh(ui, &sensitivity, adjusting, focused && arrow_released, typed)
         });
         let current = |preview: &BeatPreview| preview.context.is_some() && preview.source == source && preview.sensitivity == value;
         let mut analyze = false;
         let mut apply = false;
         ui.horizontal(|ui| {
             analyze = ui.button(text("Analyze")).clicked();
+            // Only cutting uses the preview's points; setting the tempo alone detects the beats again.
             let can_apply =
-                app.ops.beat_preview.as_ref().is_none_or(|preview| !adjusting && current(preview) && (!app.ops.beat_separate || preview.complete()));
+                app.ops.beat_preview.as_ref().is_none_or(|preview| !adjusting && (!app.ops.beat_separate || current(preview) && preview.complete()));
             apply = ui.add_enabled(can_apply, egui::Button::new(egui::RichText::new(text("Apply")).strong())).clicked();
         });
         if analyze || refresh == Refresh::Immediate {
@@ -219,9 +234,21 @@ pub(super) fn refresh_keyboard(app: &mut SoundApp) {
 fn run_analysis(app: &mut SoundApp, source: &PreviewSource, value: f32) {
     app.ops.cancel_beat_preview_refresh();
     let previous = app.ops.beat_preview.take();
-    match app.run("event.beat_detective_apply", params(source, value)) {
+    let mut request = params(source, value);
+    if source.set_tempo_grid {
+        // Apply will cut on the new tempo's lines, so the points listed must come from them too.
+        request["preview_set_tempo"] = json!(true);
+    }
+    match app.run("event.beat_detective_apply", request) {
         Ok(mut result) => {
-            let mut preview = previous.filter(|preview| &preview.source == source).unwrap_or_else(|| BeatPreview::new(source.clone(), value));
+            // Edits survive a changed revision (the playhead or selection moving) when nothing else differs.
+            let mut preview = match previous {
+                Some(mut kept) if kept.source.same_but_revision(source) => {
+                    kept.source = source.clone();
+                    kept
+                }
+                _ => BeatPreview::new(source.clone(), value),
+            };
             preview.context = result.as_object_mut().and_then(|result| result.remove("preview_context"));
             preview.read(value, &result);
             let count = preview.detected_count;
@@ -261,11 +288,13 @@ fn edit_points(ui: &mut egui::Ui, preview: &mut BeatPreview) {
         ui.horizontal(|ui| {
             if ui.add_enabled(preview.page > 0, egui::Button::new(text("Previous edit-point page"))).clicked() {
                 preview.page -= 1;
+                preview.selected = None;
             }
             let page = preview.page + 1;
             ui.label(crate::localized_format!("Page {page} of {pages}", page = page, pages = pages));
             if ui.add_enabled(page < pages, egui::Button::new(text("Next edit-point page"))).clicked() {
                 preview.page += 1;
+                preview.selected = None;
             }
         });
     }
@@ -311,8 +340,15 @@ mod tests {
 
     #[test]
     fn sensitivity_refresh_preserves_a_point_moved_to_a_removed_detection() {
-        let source =
-            PreviewSource { bounds: (0, 12_000), tracks: vec![TrackId(1)], session_serial: 1, revision: 0, capture: 0, subdivision: String::new() };
+        let source = PreviewSource {
+            bounds: (0, 12_000),
+            tracks: vec![TrackId(1)],
+            session_serial: 1,
+            revision: 0,
+            capture: 0,
+            subdivision: String::new(),
+            set_tempo_grid: false,
+        };
         let mut preview = BeatPreview::new(source, 0.7);
         let (p, q, retained) = (2_000, 4_000, 6_000);
         preview.read(0.7, &json!({"beats": [p, q, retained], "count": 3}));

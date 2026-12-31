@@ -447,3 +447,152 @@ fn the_window_analyzes_by_the_subdivision_chosen() {
     assert_eq!(shown(&h), quarters);
     assert!(!h.get_by_role_and_label(Role::Button, "Apply").accesskit_node().data().is_disabled());
 }
+
+fn disabled(h: &Harness<'_, SoundApp>, label: &str) -> bool {
+    h.get_by_role_and_label(Role::Button, label).accesskit_node().data().is_disabled()
+}
+
+/// The recording of the demo's kick, which plays at another tempo than the session's 60 BPM, selected.
+fn kick_at_another_tempo() -> (SoundApp, TrackId, Bounds) {
+    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let kick = app.engine.session().track_by_name("Kick").unwrap();
+    let (track, start) = (kick.id, kick.clips()[0].start);
+    app.engine.session_mut().tempo.set_tempo(0, 60.0).unwrap();
+    let bounds = (start, start + 8 * 48_000);
+    app.run("edit.select", json!({"tracks": [track.0], "start": bounds.0, "end": bounds.1, "exact": true})).unwrap();
+    (app, track, bounds)
+}
+
+#[test]
+fn separate_with_set_tempo_cuts_the_window_on_the_new_tempos_lines() {
+    let (app, track, bounds) = kick_at_another_tempo();
+    let params = |extra: Value| {
+        let mut all = json!({"tracks": [track.0], "start": bounds.0, "end": bounds.1, "subdivision": "1/4"});
+        all.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        all
+    };
+    let (mut reference, _, _) = kick_at_another_tempo();
+    let on_session_tempo = reference.run("event.beat_detective", params(json!({}))).unwrap()["count"].as_u64().unwrap();
+    let applied = reference.run("event.beat_detective", params(json!({"separate": true, "set_tempo": true}))).unwrap();
+    assert!(on_session_tempo < applied["count"].as_u64().unwrap(), "the recording's tempo keeps more beats than the session's");
+    let expected = clip_starts(&harness(reference), track);
+
+    let mut h = harness(app);
+    h.run_steps(2);
+    h.get_by_role_and_label(Role::ComboBox, "Subdivision").click();
+    h.run_steps(2);
+    h.get_by_label("1/4 note").click();
+    h.run_steps(2);
+    h.get_by_role_and_label(Role::CheckBox, "Set the session tempo from the beats").click();
+    h.run_steps(2);
+    assert!(h.state().ops.beat_separate && h.state().ops.beat_set_tempo);
+    click(&mut h, "Analyze");
+    let shown = serde_json::from_str::<Value>(&h.state().ops.beat_result).unwrap()["count"].as_u64().unwrap();
+    assert_eq!(shown, applied["count"].as_u64().unwrap(), "the preview lists the cuts Apply will make");
+    assert_eq!(h.state().engine.session().tempo.tempos().last().unwrap().bpm, 60.0, "Analyze leaves the tempo alone");
+    click(&mut h, "Apply");
+    assert_eq!(clip_starts(&h, track), expected);
+
+    // Turning Set Tempo off changes the lines the preview was made on.
+    let (app, _, _) = kick_at_another_tempo();
+    let mut h = harness(app);
+    h.run_steps(2);
+    h.get_by_role_and_label(Role::ComboBox, "Subdivision").click();
+    h.run_steps(2);
+    h.get_by_label("1/4 note").click();
+    h.run_steps(2);
+    h.get_by_role_and_label(Role::CheckBox, "Set the session tempo from the beats").click();
+    h.run_steps(2);
+    click(&mut h, "Analyze");
+    assert!(!disabled(&h, "Apply"));
+    h.get_by_role_and_label(Role::CheckBox, "Set the session tempo from the beats").click();
+    h.run_steps(2);
+    assert!(disabled(&h, "Apply"), "a preview made on the new tempo is stale once Set Tempo is off");
+}
+
+#[test]
+fn analyze_after_moving_the_playhead_keeps_manual_edits() {
+    let (app, track, bounds) = kick_at_another_tempo();
+    let mut h = harness(app);
+    h.run_steps(2);
+    click(&mut h, "Analyze");
+    let analysis: Value = serde_json::from_str(&h.state().ops.beat_result).unwrap();
+    let beat = analysis["beats"][1].as_i64().unwrap();
+    let label = format!("Edit point at sample {beat}");
+    h.get_by_label(&label).click();
+    h.run_steps(2);
+    click(&mut h, "Remove edit point");
+    assert!(h.query_by_label(&label).is_none());
+
+    h.state_mut().run("transport.locate", json!({"at": bounds.0 + 1_000})).unwrap();
+    h.run_steps(2);
+    h.get_by_label("Analyze again to edit or apply points for the current range and tracks.");
+    click(&mut h, "Analyze");
+    assert!(h.query_by_label(&label).is_none(), "the removed point stays removed");
+    let before = clip_starts(&h, track);
+    click(&mut h, "Apply");
+    assert!(before.contains(&beat) || !clip_starts(&h, track).contains(&beat), "the removed point is not cut");
+}
+
+#[test]
+fn tempo_only_apply_does_not_need_a_current_preview() {
+    let (app, _, _) = kick_at_another_tempo();
+    let mut h = harness(app);
+    h.run_steps(2);
+    click(&mut h, "Analyze");
+    h.get_by_role_and_label(Role::CheckBox, "Separate clips at detected beats").click();
+    h.get_by_role_and_label(Role::CheckBox, "Set the session tempo from the beats").click();
+    h.run_steps(2);
+    assert!(!h.state().ops.beat_separate && h.state().ops.beat_set_tempo);
+    h.state_mut().run("transport.locate", json!({"at": 1_000})).unwrap();
+    h.run_steps(2);
+    assert!(!disabled(&h, "Apply"), "a preview is not needed to set the tempo");
+    click(&mut h, "Apply");
+    assert_ne!(h.state().engine.session().tempo.tempos().last().unwrap().bpm, 60.0);
+    assert!(!disabled(&h, "Apply"), "the first Apply's revision change does not block the next");
+    h.get_by_role_and_label(Role::CheckBox, "Separate clips at detected beats").click();
+    h.run_steps(2);
+    assert!(disabled(&h, "Apply"), "cutting still needs a current preview");
+}
+
+#[test]
+fn changing_page_leaves_no_hidden_selection() {
+    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let hats = app.engine.session().track_by_name("Hats").unwrap();
+    let (track, start) = (hats.id, hats.clips()[0].start);
+    app.run("edit.select", json!({"tracks": [track.0], "start": start, "end": start + 8 * 48_000, "exact": true})).unwrap();
+    let mut h = harness(app);
+    h.run_steps(2);
+    click(&mut h, "Analyze");
+    let analysis: Value = serde_json::from_str(&h.state().ops.beat_result).unwrap();
+    assert!(analysis["count"].as_u64().unwrap() > 12, "the points need a second page");
+    let first = analysis["beats"][0].as_i64().unwrap();
+    h.get_by_label(&format!("Edit point at sample {first}")).click();
+    h.run_steps(2);
+    assert!(!disabled(&h, "Remove edit point"));
+    click(&mut h, "Next edit-point page");
+    assert!(disabled(&h, "Remove edit point") && disabled(&h, "Move edit point"));
+    click(&mut h, "Previous edit-point page");
+    assert!(disabled(&h, "Remove edit point"), "the selection is not restored");
+}
+
+#[test]
+fn typing_or_stepping_the_sensitivity_value_refreshes_once_after_the_keys_stop() {
+    let (app, _, _) = kick_at_another_tempo();
+    let mut h = beat_harness(app, Harness::builder().with_step_dt(1.0 / 32.0));
+    h.run_steps(2);
+    click(&mut h, "Analyze");
+    let value = h.get_by_role_and_label(Role::SpinButton, "Sensitivity");
+    value.focus();
+    h.run_steps(2);
+    let before = h.state().ops.beat_sensitivity;
+    for _ in 0..3 {
+        h.event(Event::Key { key: Key::ArrowUp, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE });
+        h.event(Event::Key { key: Key::ArrowUp, physical_key: None, pressed: false, repeat: false, modifiers: Modifiers::NONE });
+        h.step();
+        assert_ne!(h.state().ops.beat_sensitivity, before);
+        assert!(disabled(&h, "Apply"));
+    }
+    h.run_steps(8);
+    assert!(!disabled(&h, "Apply"), "an analysis follows the last key");
+}
