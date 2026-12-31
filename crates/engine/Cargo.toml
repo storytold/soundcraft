@@ -72,5 +72,10 @@ winsafe = { version = "0.0.29", features = ["psapi"] }
 [target.'cfg(target_os = "macos")'.dev-dependencies]
 nix = { version = "0.32", features = ["resource"] }
 
+# Needs the main thread, where the standard harness runs no test.
+[[test]]
+name = "bounce_without_a_run_loop"
+harness = false
+
 [lints]
 workspace = true

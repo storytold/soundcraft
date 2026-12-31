@@ -32,6 +32,9 @@
 //! - "Fixture Kit Synth" (`Instrument|Synth`): "Fixture Synth", but silent until it has loaded its
 //!   sounds. On Windows a thread reads them from a file piece by piece, and posts each piece to the
 //!   hidden window of the thread that made the plugin; it reads the next one once that arrived.
+//! - "Fixture Late Synth" (`Instrument|Synth`): "Fixture Synth", but on macOS silent until the main thread's
+//!   queue has run a few times.
+//! - "Fixture Shy Synth" (`Instrument|Synth`): "Fixture Synth", but on macOS silent once that queue has run.
 //! - "Fixture CC Synth" (`Instrument|Synth`): a single-component instrument that hosts MIDI
 //!   controllers the way JUCE does: 16 × 130 visible stand-in parameters (`IMidiMapping` on every
 //!   channel), each change played as that controller, CC 121 resetting the channel's controllers.
@@ -89,6 +92,8 @@ const CC_SYNTH_CID: TUID = uid(0x5C0A1D0A, 0x11112222, 0x33334444, 0x55556666);
 const SYNTH_CH1_CID: TUID = uid(0x5C0A1D0B, 0x11112222, 0x33334444, 0x55556666);
 const CC_CID: TUID = uid(0x5C0A1D0C, 0x11112222, 0x33334444, 0x55556666);
 const KIT_SYNTH_CID: TUID = uid(0x5C0A1D0D, 0x11112222, 0x33334444, 0x55556666);
+const LATE_SYNTH_CID: TUID = uid(0x5C0A1D10, 0x11112222, 0x33334444, 0x55556666);
+const SHY_SYNTH_CID: TUID = uid(0x5C0A1D11, 0x11112222, 0x33334444, 0x55556666);
 
 fn copy_c8(src: &str, dst: &mut [c_char]) {
     for (d, s) in dst.iter_mut().zip(src.bytes().chain(std::iter::once(0))) {
@@ -1847,7 +1852,7 @@ impl Class for Factory {
     type Interfaces = (IPluginFactory2,);
 }
 
-const CLASSES: [(TUID, &str, &str, &str); 14] = [
+const CLASSES: [(TUID, &str, &str, &str); 16] = [
     (GAIN_CID, "Audio Module Class", "Fixture Gain", "Fx"),
     (GAIN_CTRL_CID, "Component Controller Class", "Fixture Gain", ""),
     (SYNTH_CID, "Audio Module Class", "Fixture Synth", "Instrument|Synth"),
@@ -1862,6 +1867,8 @@ const CLASSES: [(TUID, &str, &str, &str); 14] = [
     (SYNTH_CH1_CID, "Audio Module Class", "Fixture Synth Channel 1", "Instrument|Synth"),
     (CC_CID, "Audio Module Class", "Fixture CC", "Fx"),
     (KIT_SYNTH_CID, "Audio Module Class", "Fixture Kit Synth", "Instrument|Synth"),
+    (LATE_SYNTH_CID, "Audio Module Class", "Fixture Late Synth", "Instrument|Synth"),
+    (SHY_SYNTH_CID, "Audio Module Class", "Fixture Shy Synth", "Instrument|Synth"),
 ];
 
 impl IPluginFactoryTrait for Factory {
@@ -1921,8 +1928,13 @@ impl IPluginFactoryTrait for Factory {
                 _live: Live::new(&OBJECTS),
             })
             .to_com_ptr::<FUnknown>()
-        } else if cid == SYNTH_CID || cid == SYNTH_CH1_CID || cid == KIT_SYNTH_CID {
-            let kit = (cid == KIT_SYNTH_CID).then(messages::Kit::load);
+        } else if cid == SYNTH_CID || cid == SYNTH_CH1_CID || [KIT_SYNTH_CID, LATE_SYNTH_CID, SHY_SYNTH_CID].contains(&cid) {
+            let kit = match cid {
+                KIT_SYNTH_CID => Some(messages::Kit::load()),
+                LATE_SYNTH_CID => Some(messages::Kit::on_the_queue(false)),
+                SHY_SYNTH_CID => Some(messages::Kit::on_the_queue(true)),
+                _ => None,
+            };
             ComWrapper::new(Synth {
                 level: AtomicU32::new(0),
                 context_output: AtomicBool::new(false),
@@ -2233,7 +2245,11 @@ mod messages {
     }
 
     /// Sounds that load in pieces, each finished by a message. Elsewhere than on Windows they are there at once.
-    pub struct Kit(Arc<AtomicU32>);
+    pub struct Kit {
+        arrived: Arc<AtomicU32>,
+        /// Plays until they have arrived instead.
+        shy: bool,
+    }
 
     /// How many pieces there are, and how long a thread is busy with each: more in all than a host that
     /// doesn't see it reading waits for (250 ms).
@@ -2246,11 +2262,47 @@ mod messages {
             let arrived = Arc::new(AtomicU32::new(if cfg!(windows) { 0 } else { PIECES }));
             #[cfg(windows)]
             window::load(&arrived);
-            Kit(arrived)
+            Kit { arrived, shy: false }
+        }
+
+        /// Its pieces come through the main thread's queue on macOS. Elsewhere it plays at once.
+        pub fn on_the_queue(shy: bool) -> Kit {
+            let arrived = Arc::new(AtomicU32::new(if cfg!(target_os = "macos") || shy { 0 } else { PIECES }));
+            #[cfg(target_os = "macos")]
+            queue::load(&arrived);
+            Kit { arrived, shy }
         }
 
         pub fn loaded(&self) -> bool {
-            self.0.load(Ordering::SeqCst) >= PIECES
+            (self.arrived.load(Ordering::SeqCst) >= PIECES) != self.shy
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    mod queue {
+        use super::PIECES;
+        use std::ffi::c_void;
+        use std::sync::atomic::{AtomicU32, Ordering};
+        use std::sync::{Arc, Weak};
+
+        unsafe extern "C" {
+            static _dispatch_main_q: c_void;
+            fn dispatch_async_f(queue: *const c_void, context: *mut c_void, work: unsafe extern "C" fn(*mut c_void));
+        }
+
+        /// One piece is there; asks for the next one.
+        unsafe extern "C" fn arrive(count: *mut c_void) {
+            // SAFETY: from `Weak::into_raw` in `load`, and each piece of work runs once.
+            if let Some(count) = unsafe { Weak::from_raw(count as *const AtomicU32) }.upgrade()
+                && count.fetch_add(1, Ordering::SeqCst) + 1 < PIECES
+            {
+                load(&count);
+            }
+        }
+
+        pub fn load(arrived: &Arc<AtomicU32>) {
+            // SAFETY: the system's main queue; the work owns this `Weak`, and `arrive` takes it back.
+            unsafe { dispatch_async_f(&raw const _dispatch_main_q, Weak::into_raw(Arc::downgrade(arrived)) as *mut c_void, arrive) };
         }
     }
 

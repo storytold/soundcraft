@@ -297,7 +297,10 @@ impl ClipNotes {
     fn strike_all(&self, inst: &mut PluginSlot) {
         for Strike { at, voice: Voice { channel, pitch }, what } in self.strikes.iter().copied() {
             match what {
-                Struck::On { velocity } => inst.plugin.note_on_channel(at, channel, pitch, velocity),
+                Struck::On { velocity } => {
+                    inst.plugin.note_on_channel(at, channel, pitch, velocity);
+                    inst.asked = true;
+                }
                 Struck::Off { .. } => inst.plugin.note_off_channel(at, channel, pitch),
             }
         }

@@ -62,6 +62,36 @@ pub(crate) fn report_missing_plugins(reply: &mut serde_json::Value, missing: &[M
     reply["missing_plugins"] = serde_json::json!(missing);
 }
 
+/// An instrument of another maker that had notes to play and made no sound at all.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct SilentInstrument {
+    /// Its name, or its id when that isn't known.
+    pub plugin: String,
+    pub track: String,
+}
+
+/// The instruments of `tracks` in `s`.
+pub(crate) fn silent_instruments(s: &Session, tracks: &[TrackId]) -> Vec<SilentInstrument> {
+    let named = |t: &soundcraft_model::Track| {
+        Some(SilentInstrument { plugin: crate::cmd::hosted_plugin_name(&t.instrument.as_ref()?.plugin), track: t.name.clone() })
+    };
+    tracks.iter().filter_map(|id| s.track(*id)).filter_map(named).collect()
+}
+
+/// Puts `silent` in a command's `reply` as `silent_instruments`, and says it in its `warning`.
+pub(crate) fn report_silent_instruments(reply: &mut serde_json::Value, silent: &[SilentInstrument]) {
+    if silent.is_empty() {
+        return;
+    }
+    let names: Vec<String> = silent.iter().map(|i| format!("{} on {}", i.plugin, i.track)).collect();
+    let text = format!("made no sound, though there were notes to play: {}", names.join(", "));
+    reply["warning"] = match reply["warning"].as_str() {
+        Some(other) => format!("{other}; {text}").into(),
+        None => text.into(),
+    };
+    reply["silent_instruments"] = serde_json::json!(silent);
+}
+
 /// Render one track and reject unreadable streamed media before replacing or exporting audio.
 pub(crate) fn render_track_checked(
     s: &Session,

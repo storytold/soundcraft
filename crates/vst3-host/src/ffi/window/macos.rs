@@ -5,6 +5,7 @@ use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_se
 use objc2_app_kit::{
     NSApplication, NSBackingStoreType, NSFloatingWindowLevel, NSWindow, NSWindowCollectionBehavior, NSWindowDelegate, NSWindowStyleMask,
 };
+use objc2_core_foundation::{CFRunLoop, CFRunLoopRunResult, kCFRunLoopDefaultMode};
 use objc2_foundation::{NSNotification, NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString};
 use std::ffi::{c_char, c_void};
 use std::sync::Arc;
@@ -285,6 +286,26 @@ pub fn reads_of_process() -> Option<u64> {
 /// How many bytes of memory this process takes up now.
 pub fn memory_of_process() -> Option<u64> {
     usage().map(|usage| usage.ri_phys_footprint)
+}
+
+/// The longest [`run_main_loop`] goes on to a next piece of work.
+const RUN_FOR: std::time::Duration = std::time::Duration::from_millis(2);
+
+/// Whether this is the main thread, and nothing runs its loop: in a program without a window.
+pub fn main_loop_stands_still() -> bool {
+    on_main_thread() && CFRunLoop::main().is_some_and(|main| main.current_mode().is_none())
+}
+
+/// Runs what waits for the main thread's run loop. Only where nothing else does: the app's own events come through
+/// it, and one handled here would be inside of whatever called this.
+pub fn run_main_loop() {
+    if !main_loop_stands_still() {
+        return;
+    }
+    // SAFETY: a constant of the system.
+    let mode = unsafe { kCFRunLoopDefaultMode };
+    let started = std::time::Instant::now();
+    while CFRunLoop::run_in_mode(mode, 0.0, true) == CFRunLoopRunResult::HandledSource && started.elapsed() < RUN_FOR {}
 }
 
 /// Capturing a host window (`window` from [`HostWindow::raw`]) isn't built on this system yet

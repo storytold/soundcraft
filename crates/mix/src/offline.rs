@@ -212,6 +212,18 @@ impl RangeRender {
         self.eng.missing_plugins(s, self.bus(), self.rendered())
     }
 
+    /// The tracks whose hosted instrument was given notes and was never heard so far (see
+    /// [`MixEngine::silent_instruments`]).
+    pub fn silent_instruments(&self, s: &Session) -> Vec<TrackId> {
+        self.eng.silent_instruments(s, self.bus(), self.rendered())
+    }
+
+    /// Does what plugins left for the main thread between blocks ([`soundcraft_vst3_host::run_main_loop`]). Some
+    /// instruments only play then, and some only without. Call before the first block.
+    pub fn run_main_loop(&mut self) {
+        self.eng.runs_main_loop = true;
+    }
+
     /// The engine, for tests that hand it fake hosted plugins.
     #[cfg(test)]
     pub(crate) fn engine(&mut self) -> &mut MixEngine {

@@ -464,6 +464,8 @@ pub struct MixEngine {
     external: bool,
     /// An offline render: the plugins `sync` creates are told so ([`Plugin::set_offline`]).
     offline: bool,
+    /// An offline render does what plugins left for the main thread ([`soundcraft_vst3_host::run_main_loop`]).
+    pub(crate) runs_main_loop: bool,
     /// Instances handed over by the host, waiting for `sync` to place them.
     adopt: HashMap<(TrackId, usize), PreparedInstance>,
     /// Parts made ahead for the next `sync` ([`MixEngine::offer`]).
@@ -659,6 +661,7 @@ impl MixEngine {
             metronome: false,
             external: false,
             offline: false,
+            runs_main_loop: false,
             adopt: HashMap::new(),
             offered: Offered::default(),
             unload: Vec::new(),
@@ -1051,6 +1054,7 @@ impl MixEngine {
     /// or while processing (VST3): it may only delay by it once prepared again. Offline only: it allocates
     /// and sleeps.
     pub(crate) fn continue_warm_up(&mut self, s: &Session, w: &mut WarmUp, wait: &mut Wait) -> Option<bool> {
+        self.run_main_loop();
         for id in &w.waiting {
             if self.strips.get_mut(id).is_some_and(idle_restarts) && !w.restarted.contains(id) {
                 w.restarted.push(*id);
@@ -1112,11 +1116,18 @@ impl MixEngine {
         changed
     }
 
+    fn run_main_loop(&self) {
+        if self.runs_main_loop {
+            soundcraft_vst3_host::run_main_loop();
+        }
+    }
+
     /// Main-thread time for every plugin ([`Plugin::idle`]): offline renders give it between
     /// blocks, the audio thread never does. Not for those of a track that plays its frozen audio: they
     /// aren't heard, and some would load their sounds in it. True when an insert's or an instrument's
     /// latency changed (both are delay-compensated).
     pub(crate) fn idle_plugins(&mut self) -> bool {
+        self.run_main_loop();
         let mut changed = false;
         for s in self.strips.values_mut().filter(|s| !s.plays_frozen) {
             for p in s.plugins.iter_mut().flatten().chain(s.instrument.as_mut()) {
@@ -1388,6 +1399,19 @@ impl MixEngine {
         if !out.is_empty() {
             let heard = self.tracks_heard(s, bus, range);
             out.retain(|(t, _)| heard.contains(t));
+        }
+        out
+    }
+
+    /// The tracks of `s` whose hosted instrument was given notes and was never heard, in track order. Only those heard over
+    /// `range` in the main mix, or in `bus` when one is named.
+    pub fn silent_instruments(&self, s: &Session, bus: Option<BusId>, range: Range) -> Vec<TrackId> {
+        let silent = |i: &strip::PluginSlot| i.asked && !i.sounded && !i.failed && is_third_party(&i.id);
+        let mut out: Vec<_> = s.tracks.iter().map(|t| t.id).collect();
+        out.retain(|id| self.strips.get(id).is_some_and(|strip| strip.instrument.as_ref().is_some_and(silent)));
+        if !out.is_empty() {
+            let heard = self.tracks_heard(s, bus, range);
+            out.retain(|id| heard.contains(id));
         }
         out
     }

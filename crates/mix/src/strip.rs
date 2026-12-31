@@ -179,6 +179,9 @@ pub(crate) struct PluginSlot {
     /// including a lane that names a parameter the plugin does not have.
     by_id: Box<[usize]>,
     pub(crate) failed: bool,
+    /// An instrument that was given a note of a clip, and whether it was heard since.
+    pub(crate) asked: bool,
+    pub(crate) sounded: bool,
     /// A failed plugin is retried once on the next reset; a second failure keeps it out for the
     /// rest of the session, so a plugin that always fails stops oscillating the track's latency
     /// (and the compensation reallocations that go with it) on every stop or seek (#919).
@@ -294,6 +297,8 @@ impl PluginSlot {
             audition: None,
             solo_sent: None,
             failed: false,
+            asked: false,
+            sounded: false,
             retried: false,
             skipped: false,
             impulse,
@@ -1468,6 +1473,9 @@ fn hear_bus(s: &Session, t: &Track, strip: &mut Strip, busses: &HashMap<BusId, B
     (SignalAge::Known(late), from < to && to == blk.frames)
 }
 
+/// What an instrument must put out to count as heard (-120 dBFS): some are never quite silent.
+const SOUNDED: f32 = 1.0e-6;
+
 /// Render the track's instrument into the strip.
 fn render_instrument(s: &Session, t: &Track, strip: &mut Strip, live: &LiveInput<'_>, blk: Block, transport: &Transport) {
     let Block { pos, frames, .. } = blk;
@@ -1570,6 +1578,9 @@ fn render_instrument(s: &Session, t: &Track, strip: &mut Strip, live: &LiveInput
             for (x, y) in c0.iter_mut().zip(strip.scratch.iter()).take(frames) {
                 *x = 0.5 * (*x + *y);
             }
+        }
+        if inst.asked && !inst.sounded {
+            inst.sounded = loudest(&strip.buf, frames) > SOUNDED;
         }
         if contain_failure(inst, &mut strip.buf, frames) {
             strip.failures.record(INSTRUMENT_SLOT);
