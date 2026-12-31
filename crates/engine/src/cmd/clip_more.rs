@@ -206,6 +206,8 @@ fn split_by_notes(s: &Session, clips: &[Clip], c: &Clip) -> bool {
         if let ClipContent::Midi { sequence } = &c.content { &sequence.notes } else { &[] }
     }
     let in_loop = |x: &&Clip| x.loop_id.is_some() && x.loop_id == c.loop_id && x.id != c.id;
+    // In a loop whose clips are all equally long, one with some of the notes of another in their places was only edited.
+    let equally_long = clips.iter().filter(in_loop).all(|x| x.length.abs_diff(c.length) <= 2 && (size(s, x) - size(s, c)).abs() < ROUNDED_TICKS);
     clips.iter().filter(in_loop).filter(|x| x.end() == c.start || x.start == c.end()).any(|x| {
         let (one, two) = if x.start < c.start { (x, c) } else { (c, x) };
         let (first, second) = (notes(one), notes(two));
@@ -218,7 +220,11 @@ fn split_by_notes(s: &Session, clips: &[Clip], c: &Clip) -> bool {
             same_content(one, two) && as_long(one) && as_long(two) && !at_end && !half
         };
         clips.iter().filter(in_loop).filter(|w| w.id != x.id && notes(w).len() >= first.len() + second.len()).any(|w| {
-            let mut behind = places_in(notes(w), second).into_iter();
+            let behind = places_in(notes(w), second);
+            if equally_long && behind.first() == Some(&0) {
+                return false;
+            }
+            let mut behind = behind.into_iter();
             match first.iter().map(|n| n.start).max() {
                 Some(last) => places_in(notes(w), first)
                     .first()
