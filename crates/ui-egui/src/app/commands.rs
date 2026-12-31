@@ -205,9 +205,14 @@ impl SoundApp {
         let count = result["skipped_locked"].as_u64().unwrap_or(0);
         if count == 0 {
             // A later Separate that left nothing whole takes back the message an earlier one left.
-            if self.separate_status.take().is_some_and(|status| status == self.ui.status) {
-                self.ui.status.clear();
-                self.document_command_status = None;
+            // Low Latency Monitoring's note behind it stays: that is still so.
+            if let Some(said) = self.separate_status.take()
+                && let Some(behind) = self.note_after(&said).map(str::to_owned)
+            {
+                self.ui.status = behind;
+                if self.document_command_status.as_deref() == Some(said.as_str()) {
+                    self.document_command_status = None;
+                }
             }
             return;
         }

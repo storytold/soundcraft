@@ -905,7 +905,6 @@ pub fn separate_preview_visits() -> u64 {
 /// once (not at all when they are already in order, as grid lines are) and visits each clip once.
 pub fn separate_preview(s: &Session, track: TrackId, points: &[Samples]) -> (Vec<ClipId>, bool) {
     let clips = s.track(track).map_or(&[][..], |t| t.clips());
-    PREVIEW_VISITS.with(|v| v.set(v.get() + clips.len() as u64));
     let pts: std::borrow::Cow<[Samples]> = if points.is_sorted_by(|a, b| a < b) {
         points.into()
     } else {
@@ -916,6 +915,7 @@ pub fn separate_preview(s: &Session, track: TrackId, points: &[Samples]) -> (Vec
     };
     let (mut left, mut cuts) = (Vec::new(), false);
     for c in clips {
+        PREVIEW_VISITS.with(|v| v.set(v.get() + 1));
         let (lo, hi) = (pts.partition_point(|p| *p <= c.start), pts.partition_point(|p| *p < c.end()));
         if hi > lo {
             if locked(c) {
