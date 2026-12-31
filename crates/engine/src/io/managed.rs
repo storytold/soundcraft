@@ -291,9 +291,9 @@ impl Finder {
 
     /// AAF preflight charged the declared source length. Verify it before
     /// allocating a decoded buffer or building a streamed waveform overview.
-    pub(crate) fn load_aaf(&self, src: &Source, path: &Path, selected: Option<[u8; 32]>, rate: u32) -> Result<Loaded> {
+    pub(crate) fn load_aaf(&self, src: &Source, path: &Path, selected: Option<[u8; 32]>, rate: u32, stop: &dyn Fn() -> bool) -> Result<Loaded> {
         let file = self.open_candidate(path)?;
-        let how = How { described: Some((src.sample_rate, src.channels, src.frames)), ..How::default() };
+        let how = How { described: Some((src.sample_rate, src.channels, src.frames)), stop };
         let loaded = load_open(file, path, src.media_identity.as_ref(), src.reference.digest.or(selected), Want::streamed(rate, self.quality), how)?;
         check_source(src, path, rate, loaded)
     }
@@ -663,6 +663,9 @@ fn load_open(
             }
             let mut audio = craft_audio::AudioBuffer { sample_rate: info.sample_rate, channels: vec![Vec::new(); usize::from(info.channels)] };
             while let Some(block) = dec.next_block().map_err(|e| fail(&e))? {
+                if stop() {
+                    return Err(fail(&"stopped"));
+                }
                 if block.num_channels() != audio.num_channels()
                     || audio.frames().saturating_add(block.frames()).saturating_mul(audio.channels.len()) > MAX_IMPORT_SAMPLES
                 {
@@ -695,10 +698,16 @@ pub(crate) fn load_source(src: &Source, path: &Path, want: Want<'_>) -> Result<L
 }
 
 /// [`load_source`] for a WAV of an AAF import, which must have this sample rate, channel count and
-/// length in frames.
-pub(crate) fn load_described(src: &Source, path: &Path, (rate, quality): (u32, SrcQuality), described: (u32, u16, u64)) -> Result<Loaded> {
+/// length in frames. One at another rate than the session's is read whole and converted.
+pub(crate) fn load_described(
+    src: &Source,
+    path: &Path,
+    (rate, quality): (u32, SrcQuality),
+    described: (u32, u16, u64),
+    stop: &dyn Fn() -> bool,
+) -> Result<Loaded> {
     file_access::check_read(path).map_err(error)?;
-    let how = How { described: Some(described), ..How::default() };
+    let how = How { described: Some(described), stop };
     let loaded = load_open(super::open_regular(path)?, path, None, None, Want::streamed(rate, quality), how)?;
     check_source(src, path, rate, loaded)
 }
@@ -943,7 +952,7 @@ mod tests {
             e.execute("file.import_audio", &json!({"path":path,"link":true})).unwrap();
             let src = e.session().sources.last().unwrap();
             let finder = Finder::for_import(&e, dir.path());
-            let loaded = finder.load_aaf(src, &path, None, 48_000).unwrap();
+            let loaded = finder.load_aaf(src, &path, None, 48_000, &|| false).unwrap();
             assert_eq!(soundcraft_mix::streamed(&loaded.audio).is_some(), frames >= threshold);
             assert_eq!(linked_cost(frames, 1).unwrap() < frames, frames >= threshold);
         }
@@ -972,7 +981,7 @@ mod tests {
         for (bytes, ok) in [(wav, true), (caf, false)] {
             std::fs::write(&path, bytes).unwrap();
             assert!(load(&path, None, None, Want::streamed(48_000, SrcQuality::Better)).is_ok(), "both are readable audio");
-            assert_eq!(load_described(src, &path, (48_000, SrcQuality::Better), (48_000, 1, 1000)).is_ok(), ok);
+            assert_eq!(load_described(src, &path, (48_000, SrcQuality::Better), (48_000, 1, 1000), &|| false).is_ok(), ok);
         }
     }
 

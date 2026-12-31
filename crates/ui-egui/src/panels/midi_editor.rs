@@ -1185,6 +1185,9 @@ pub fn show(app: &mut SoundApp, ui: &mut Ui) {
     }
     draw_hint(app, ui, header, menu_x + map.map_or(0.0, |width| width + SWITCH_GAP), header.max.x, sequence.notes.len(), reference.as_deref());
     let (body_top, preview) = toolbar::show(app, ui, full, header.max.y, Some(cid), grid_ticks);
+    // A command of the toolbar may have put the notes in another order: from here on they are as it left them.
+    let Some(clip) = app.engine.session().find_clip(cid).map(|(_, c)| c.clone()) else { return };
+    let ClipContent::Midi { sequence } = &clip.content else { return };
     if MidiEditorView::current(app.engine.session()) == MidiEditorView::Fretboard {
         let at = {
             let s = app.engine.session();
