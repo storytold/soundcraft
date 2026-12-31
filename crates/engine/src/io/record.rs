@@ -1800,6 +1800,12 @@ mod record_tests {
             assert!(e.execute("setup.disk_allocation", &json!({"path": path})).is_err());
             assert_eq!(e.session(), &before);
         }
+        // Neither the root of the current drive nor a drive's working directory is a fixed destination.
+        #[cfg(windows)]
+        for path in ["/Volumes/Keys", "C:Takes"] {
+            assert!(e.execute("setup.disk_allocation", &json!({"track": id.0, "path": path})).is_err());
+            assert_eq!(e.session(), &before);
+        }
     }
 
     #[cfg(any(unix, windows))]
