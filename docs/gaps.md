@@ -185,7 +185,9 @@ When you close a gap, delete its entry (or shrink it) in the same PR, and bump t
   the driver that plays. An input opened first is dropped when the output falls back to another
   rate. The tuner listens to that input and leaves it open when it closes (UFX: the same 1154 after
   the tuner opened and closed). The automatic reopen after a device reset asks for the rate the
-  device runs at now, for the input too.
+  device runs at now, for the input too. On the UFX, with another copy of the app changing the rate
+  to 44.1 kHz and back, each automatic reopen opened the input first at the new rate, and the round
+  trip was 1154 again afterwards.
 - **Missing:** full hardware input mapping in I/O Setup, outputs past the main mix's width on ASIO,
   ALSA devices behind a sound server and the web, one duplex stream on one clock (input and output are still separate cpal streams),
   ASIO in official builds (owner decision: Steinberg's SDK is proprietary or GPLv3), JACK, and
