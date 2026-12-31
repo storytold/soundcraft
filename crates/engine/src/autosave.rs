@@ -3,6 +3,7 @@
 
 use crate::io::{Recording, followed_from, name_part, open_session_linked, sanitize_name, take_file, take_header, take_part, with_ending};
 use crate::{Engine, EngineError, Result};
+#[cfg(test)]
 use craft_audio::{BitDepth, EncodeOptions};
 use folder::Folder;
 use soundcraft_model::{Session, Source, SourceAudio, SourceId, TrackId};
@@ -2397,10 +2398,9 @@ impl Autosave {
                 crate::io::note_autosaved(audio, path);
                 return Ok(stamp);
             }
-            let opts = EncodeOptions::new(craft_audio::EncodeFormat::Wav).with_bit_depth(BitDepth::Float32);
             let audio = soundcraft_mix::whole(audio).map_err(EngineError::Io)?;
-            let bytes = craft_audio::encode(&audio.buffer, &opts).map_err(|err| EngineError::Io(err.to_string()))?;
-            create_folder(&audio_dir).and_then(|()| write_new_copy(&audio_dir.join(name), &bytes)).map_err(|err| io_error(&audio_dir, err))
+            let write = |file: &mut std::fs::File| crate::io::write_wav(file.try_clone()?, &audio.buffer);
+            create_folder(&audio_dir).and_then(|()| write_copy_with(&audio_dir.join(name), write)).map_err(|err| io_error(&audio_dir, err))
         };
         // The copies of a failed autosave are tracked nowhere, so no later cleanup would find them:
         // they are removed at once.
@@ -4248,12 +4248,13 @@ pub fn create_unique_folder(parent: &Path, prefix: &str) -> std::io::Result<Path
     Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "no unused folder name"))
 }
 
-/// Write a new recovery WAV and remember the metadata of the file actually written,
-/// not that of a replacement opened later. Never truncate a file at this name.
+#[cfg(test)]
 fn write_new_copy(path: &Path, bytes: &[u8]) -> std::io::Result<CopyStamp> {
     write_copy_with(path, |file| file.write_all(bytes).and_then(|()| file.sync_all()))
 }
 
+/// Write a new recovery WAV and remember the metadata of the file actually written,
+/// not that of a replacement opened later. Never truncate a file at this name.
 fn write_copy_with(path: &Path, write: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>) -> std::io::Result<CopyStamp> {
     let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(path)?;
     if let Err(err) = write(&mut f) {
