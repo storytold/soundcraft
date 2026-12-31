@@ -1535,8 +1535,9 @@ pub fn load_sampler_bytes(e: &mut Engine, track: TrackId, name: &str, bytes: &[u
 
 /// Resolve each movie referenced by the session file `session` ([`stored_path`]): keep the
 /// resolved path when its file exists, else look for a file of the same name next to the session
-/// (moved projects) and relink. A movie whose stored path is refused, or resolves to a file that
-/// is not there, and has no such copy is marked offline. Returns the movies still missing.
+/// (moved projects) and relink, if it is the same movie ([`same_movie`]). A movie whose stored path is
+/// refused, or resolves to a file that is not there, and has no such copy is marked offline. Returns
+/// the movies still missing.
 pub fn relink_videos(s: &mut Session, session: &Path) -> Vec<String> {
     relink_videos_saved_to(s, session, None)
 }
@@ -1558,17 +1559,31 @@ pub(crate) fn relink_videos_saved_to(s: &mut Session, session: &Path, origin: Op
             continue;
         }
         let name = Path::new(&v.path).file_name().map(PathBuf::from).unwrap_or_default();
-        let near = [session_dir.join(&name), session_dir.join("Video Files").join(&name)]
-            .into_iter()
-            .find(|c| !name.as_os_str().is_empty() && file_found(c));
-        match (near, p) {
+        let mut near = [session_dir.join(&name), session_dir.join("Video Files").join(&name)];
+        let named = near.iter_mut().filter(|c| !name.as_os_str().is_empty() && file_found(c));
+        let mut other = None;
+        let mut same = None;
+        for c in named {
+            if same_movie(v, c) {
+                same = Some(std::mem::take(c));
+                break;
+            }
+            other.get_or_insert_with(|| std::mem::take(c));
+        }
+        match (same, p) {
             (Some(c), _) => v.path = c.to_string_lossy().into_owned(),
             // The movie is gone: mark it offline, so the Video track never opens the stored
             // string (which the working directory would resolve). The string itself is kept as
             // stored, so saving does not swap a path relative to the session for this folder's.
             (None, Ok(p)) => {
-                missing.push(format!("{} (video)", p.display()));
-                v.offline = Some("file not found".into());
+                if let Some(other) = other {
+                    let why = format!("file not found, and {} doesn't match this movie", other.display());
+                    missing.push(format!("{} (video): {why}", p.display()));
+                    v.offline = Some(why);
+                } else {
+                    missing.push(format!("{} (video)", p.display()));
+                    v.offline = Some("file not found".into());
+                }
             }
             (None, Err(why)) => {
                 missing.push(format!("{} (video): {why}", v.path));
@@ -1577,6 +1592,28 @@ pub(crate) fn relink_videos_saved_to(s: &mut Session, session: &Path, origin: Op
         }
     }
     missing
+}
+
+/// Whether the file at `path` has the picture size, frame rate and length the session keeps of `movie`: another movie
+/// can have the same file name. The codec may differ, as in a copy converted for editing. A session that keeps no size
+/// or length can't tell, so any file of the name will do.
+#[cfg(not(target_arch = "wasm32"))]
+fn same_movie(movie: &soundcraft_model::VideoSource, path: &Path) -> bool {
+    if movie.width == 0 || movie.height == 0 || movie.frame_rate <= 0.0 || movie.duration <= 0.0 {
+        return true;
+    }
+    let Ok(file) = super::open_read(path) else { return false };
+    let Ok(found) = soundcraft_video::Movie::open_source(Arc::new(file)) else { return false };
+    let found = found.info();
+    (found.width, found.height) == (movie.width, movie.height)
+        && (found.frame_rate - movie.frame_rate).abs() < movie.frame_rate * 0.0005
+        && (found.duration - movie.duration).abs() < 0.5 / movie.frame_rate
+}
+
+/// The browser has no files beside a session.
+#[cfg(target_arch = "wasm32")]
+fn same_movie(_: &soundcraft_model::VideoSource, _: &Path) -> bool {
+    true
 }
 
 #[cfg(test)]
