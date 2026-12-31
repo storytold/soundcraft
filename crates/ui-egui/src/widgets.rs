@@ -1912,14 +1912,10 @@ pub(crate) fn menu_field_has_keys(field: &egui::Response) {
         let down = enter_is_down(ctx);
         ctx.data_mut(|d| d.insert_temp(field.id.with("enter_held_since_open"), down));
     }
-    // Escape closes the menu and Tab moves on to its other items: neither takes the keys back to the field.
+    // Escape closes the menu and Tab / Shift+Tab move on to its other items (`controls::Input`): neither takes the keys
+    // back to the field.
     let leaving = ctx.input(|i| i.key_pressed(egui::Key::Escape) || i.key_pressed(egui::Key::Tab))
         || craft_ui::runtime::keys::pass_events(ctx).iter().any(|(_, e)| matches!(e, egui::Event::Key { key: egui::Key::Tab, pressed: true, .. }));
-    // Craft keeps a Tab inside an egui menu on the field's own stop, so the move to the next item is made here: the
-    // first menu item drawn after the field takes the focus (`controls::Action`).
-    if (field.has_focus() || ctx.text_edit_focused()) && fresh_press(ctx, |key, mods| key == egui::Key::Tab && !mods.shift) {
-        crate::controls::hand_focus_to_next_menu_item(ctx);
-    }
     if (opens || ctx.memory(|m| m.focused()).is_none()) && !leaving {
         crate::controls::take_input_focus(field);
     }

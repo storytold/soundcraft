@@ -379,7 +379,8 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
                             "SoundCraft stopped responding when it last asked this plugin for its settings, so it doesn't ask any more. Changes made in the plugin's own editor may not be saved.",
                         );
                         ui.caption(egui::RichText::new(said).strong());
-                        let ask = ui.action(crate::localization::text("Ask Again"));
+                        // The transport owns Space even with Ask Again focused.
+                        let ask = ui.button(crate::localization::text("Ask Again"));
                         if ask
                             .on_hover_text(crate::localization::text(
                                 "SoundCraft can stop responding again. Your work is copied for recovery if it does.",

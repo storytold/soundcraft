@@ -832,3 +832,97 @@ fn the_captured_amps_window_loads_an_amp_file() {
     assert!(h.query_by_role_and_label(Role::Status, "Loaded preset Old Combo").is_some(), "a screen reader hears it");
     assert!(h.get_by_label("Load Amp File…").is_focused(), "the window stays open");
 }
+
+/// Opening a plugin window's Presets menu with Enter focuses `Preset name`; Shift+Tab moves focus up to the
+/// preset row above it, Tab moves forward to `Save`, and while Craft's edit menu is open above the popup
+/// Shift+Tab stays away from the underlying popup rows.
+#[test]
+fn shift_tab_leaves_preset_name_for_the_row_above() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut h = preset_list(dir.path());
+    let track = h.state().engine.session().track_by_name("Kick").unwrap().id;
+    h.state_mut().ui.plugin_windows.push((track, 0));
+    h.run_steps(4);
+
+    // Open Presets with Enter: focus starts in `Preset name`, right below `Warm` (the last user preset row).
+    h.get_by_label("Presets v").focus();
+    h.run_steps(2);
+    h.key_press(Key::Enter);
+    h.run_steps(4);
+    assert!(h.get_by_role_and_label(Role::TextInput, "Preset name").is_focused(), "focus starts in Preset name");
+
+    // Shift+Tab moves focus to the row directly above `Preset name` (`Warm`), then up to `Quiet`, then `<factory default>`.
+    h.key_press_modifiers(Modifiers::SHIFT, Key::Tab);
+    h.run_steps(3);
+    assert!(h.get_by_role_and_label(Role::Button, "Warm").is_focused(), "Shift+Tab leaves Preset name for the row above it");
+
+    // Tab moves back down to `Preset name`, and another Tab moves forward to `Save`.
+    h.key_press(Key::Tab);
+    h.run_steps(3);
+    assert!(h.get_by_role_and_label(Role::TextInput, "Preset name").is_focused(), "Tab returns to Preset name");
+    h.key_press(Key::Tab);
+    h.run_steps(3);
+    assert!(h.get_by_role_and_label(Role::Button, "Save").is_focused(), "Tab moves forward to Save");
+
+    // Shift+Tab from `Save` returns to `Preset name`, and once more reaches `Warm` again.
+    h.key_press_modifiers(Modifiers::SHIFT, Key::Tab);
+    h.run_steps(3);
+    assert!(h.get_by_role_and_label(Role::TextInput, "Preset name").is_focused());
+    // While Craft's edit menu is open on `Preset name`, Shift+Tab does not jump behind it to `Warm`.
+    open_fields_edit_menu(&mut h, "Preset name");
+    h.key_press_modifiers(Modifiers::SHIFT, Key::Tab);
+    h.run_steps(3);
+    assert!(!h.get_by_role_and_label(Role::Button, "Warm").is_focused(), "Shift+Tab does not reach behind an open edit menu");
+    h.key_press(Key::Escape);
+    h.run_steps(3);
+    h.key_press(Key::Escape);
+    h.run_steps(3);
+    assert!(h.query_by_role_and_label(Role::TextInput, "Preset name").is_none());
+
+    // Also verify Shift+Tab / Tab in Plugin Browser's Rename popup ("New name" -> "Rename" / "Delete").
+    h.get_by_label("Quiet, preset").click_secondary();
+    h.run_steps(3);
+    assert!(h.get_by_role_and_label(Role::TextInput, "New name").is_focused());
+    h.key_press(Key::Tab);
+    h.run_steps(3);
+    assert!(h.get_by_role_and_label(Role::Button, "Rename").is_focused());
+    h.key_press_modifiers(Modifiers::SHIFT, Key::Tab);
+    h.run_steps(3);
+    assert!(h.get_by_role_and_label(Role::TextInput, "New name").is_focused());
+    h.key_press_modifiers(Modifiers::SHIFT, Key::Tab);
+    h.run_steps(3);
+    assert!(h.get_by_role_and_label(Role::Button, "Delete").is_focused(), "Shift+Tab wraps from first field to Delete");
+    h.key_press(Key::Escape);
+    h.run_steps(3);
+
+    // Plugin Browser "Save current" menu ("Preset name" <-> "Save").
+    h.get_by_label("Save current").click();
+    h.run_steps(3);
+    assert!(h.get_by_role_and_label(Role::TextInput, "Preset name").is_focused());
+    h.key_press(Key::Tab);
+    h.run_steps(3);
+    assert!(h.get_by_role_and_label(Role::Button, "Save").is_focused());
+    h.key_press_modifiers(Modifiers::SHIFT, Key::Tab);
+    h.run_steps(3);
+    assert!(h.get_by_role_and_label(Role::TextInput, "Preset name").is_focused());
+    h.key_press(Key::Escape);
+    h.run_steps(3);
+
+    // Plugin Manager "Add folder…" menu ("Folder to scan" <-> "Add for CLAP" / "Add for VST3").
+    h.state_mut().run("window.plugins", json!({})).unwrap();
+    h.run_steps(4);
+    h.get_by_label("Add folder…").click();
+    h.run_steps(3);
+    assert!(h.get_by_role_and_label(Role::TextInput, "Folder to scan").is_focused());
+    h.event(egui::Event::Text("/tmp/plugins".into()));
+    h.run_steps(2);
+    h.key_press(Key::Tab);
+    h.run_steps(3);
+    assert!(h.get_by_role_and_label(Role::Button, "Add for CLAP").is_focused());
+    h.key_press_modifiers(Modifiers::SHIFT, Key::Tab);
+    h.run_steps(3);
+    assert!(h.get_by_role_and_label(Role::TextInput, "Folder to scan").is_focused());
+    h.key_press_modifiers(Modifiers::SHIFT, Key::Tab);
+    h.run_steps(3);
+    assert!(h.get_by_role_and_label(Role::Button, "Add for VST3").is_focused());
+}

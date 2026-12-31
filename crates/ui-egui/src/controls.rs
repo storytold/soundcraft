@@ -446,10 +446,44 @@ fn is_menu_list(ui: &Ui) -> bool {
 
 /// While a host egui popup is open, Craft leaves Tab and plain Enter to egui (`keys/input.rs`)
 /// and clears egui's focus direction whenever focus sits on a Craft control (`focus::begin`).
+/// Read a Tab / Shift+Tab focus move from the pass's key events so a focused Craft control can
+/// restore it before registering with `interested_in_focus`.
+fn popup_tab_direction(ui: &Ui) -> Option<egui::FocusDirection> {
+    if !egui::Popup::is_any_open(ui.ctx()) || crate::framework::craft_popup_open(ui.ctx()) {
+        return None;
+    }
+    let mut direction = None;
+    let mut read = |event: &egui::Event| {
+        let egui::Event::Key { key: egui::Key::Tab, pressed: true, modifiers, .. } = event else {
+            return;
+        };
+        if modifiers.is_none() {
+            direction = Some(egui::FocusDirection::Next);
+        } else if modifiers.shift_only() {
+            direction = Some(egui::FocusDirection::Previous);
+        }
+    };
+    let events = craft_ui::runtime::keys::pass_events(ui.ctx());
+    if events.is_empty() {
+        ui.input(|input| {
+            for event in &input.events {
+                read(event);
+            }
+        });
+    } else {
+        for (_, event) in &events {
+            read(event);
+        }
+    }
+    direction
+}
+
+/// While a host egui popup is open, Craft leaves Tab and plain Enter to egui (`keys/input.rs`)
+/// and clears egui's focus direction whenever focus sits on a Craft control (`focus::begin`).
 /// Restore egui's focus move before the Craft control registers with `interested_in_focus`,
 /// and return whether a fresh plain Enter should activate this enabled control.
 fn popup_focus_keys(ui: &Ui, id: egui::Id, menu: bool) -> bool {
-    if !egui::Popup::is_any_open(ui.ctx()) || !ui.memory(|m| m.has_focus(id)) {
+    if !egui::Popup::is_any_open(ui.ctx()) || crate::framework::craft_popup_open(ui.ctx()) || !ui.memory(|m| m.has_focus(id)) {
         return false;
     }
     let mut direction = None;
@@ -518,9 +552,6 @@ impl Action {
             && let Some(rows) = &picker_rows
         {
             rows.lock().unwrap_or_else(std::sync::PoisonError::into_inner).observe(&response, selected == Some(true));
-        }
-        if response.enabled() && ui.data_mut(|data| data.remove_temp::<u64>(next_menu_item_id())) == Some(ui.ctx().cumulative_pass_nr()) {
-            response.request_focus();
         }
         if picker_rows.is_some() {
             response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::ListBoxOption, ui.is_enabled(), label));
@@ -905,7 +936,6 @@ impl Picker {
 
     fn button(ui: &mut Ui, id: egui::Id, rect: egui::Rect, value: &str, open: bool) -> (Response, bool) {
         let button = Button::new(value.to_owned())
-            .variant(craft_ui::buttons::FILLED)
             .id(id)
             .frame(craft_ui::buttons::ButtonFrame::Dropdown)
             .tight()
@@ -1062,11 +1092,50 @@ impl Widget for Input<'_> {
         // A sizing pass of the menu around it (drawn invisibly) is not the pass that takes it.
         let drawn = ui.is_visible() && !craft_ui::runtime::measure::active(ui.ctx());
         let asked = drawn && ui.ctx().data_mut(|d| d.remove_temp::<bool>(id.with("take_focus"))).unwrap_or(false);
-        // A native child window can give focus directly to the outer field id. Forward that
-        // request to the text part so the window reports typing and routes clipboard shortcuts.
-        let window_focus = drawn && self.id.is_some() && ui.ctx().viewport_id() != egui::ViewportId::ROOT && ui.memory(|m| m.has_focus(id));
-        let field = if asked || window_focus { self.field.request_focus(craft_ui::runtime::focus::FocusRequest::Take) } else { self.field };
+        // While a host egui popup is open, Craft clears egui's focus move on its own fields (`focus::begin`).
+        // Restore Tab before the field registers; for Shift+Tab, move directly to the previous focusable control on
+        // this popup layer because TextField senses its outer id before its text part, which would otherwise capture
+        // egui's `FocusDirection::Previous`.
+        let in_popup = egui::Popup::is_id_open(ui.ctx(), ui.layer_id().id) || egui::containers::menu::is_in_menu(ui);
+        let leaving = if drawn && in_popup && craft_ui::runtime::focus::has(ui.ctx(), id) { popup_tab_direction(ui) } else { None };
+        if let Some(direction) = leaving {
+            match direction {
+                egui::FocusDirection::Previous => {
+                    let layer = ui.layer_id();
+                    let focused = ui.memory(|m| m.focused());
+                    let prev = ui.ctx().viewport(|v| {
+                        let keep = |w: &egui::WidgetRect| w.enabled && w.sense.is_focusable() && w.id != id && Some(w.id) != focused;
+                        v.this_pass
+                            .widgets
+                            .get_layer(layer)
+                            .filter(|w| keep(w))
+                            .last()
+                            .or_else(|| v.prev_pass.widgets.get_layer(layer).filter(|w| keep(w)).last())
+                            .map(|w| w.id)
+                    });
+                    if let Some(prev) = prev {
+                        ui.memory_mut(|m| m.request_focus(prev));
+                        ui.ctx().request_repaint();
+                    }
+                }
+                _ => {
+                    ui.memory_mut(|m| m.move_focus(direction));
+                    ui.ctx().request_repaint();
+                }
+            }
+        }
+        // egui's Tab navigation inside a popup and a native child window can give focus directly to the outer field id.
+        // Forward that request to the text part so the field accepts typing, routes clipboard shortcuts and reports
+        // TextInput focus. Elsewhere the outer id keeps the focus it was given.
+        let forwards = drawn && leaving.is_none() && (in_popup || (self.id.is_some() && ui.ctx().viewport_id() != egui::ViewportId::ROOT));
+        let outer_focus = forwards && ui.memory(|m| m.has_focus(id));
+        let field = if asked || outer_focus { self.field.request_focus(craft_ui::runtime::focus::FocusRequest::Take) } else { self.field };
         let edit = field.id(id).show_at(ui, rect);
+        // If egui's Tab / Shift+Tab landed focus on the outer `id` during `show_at`, forward it to the text part in
+        // this pass so `focus::end` enters the text stop instead of dropping the unrecognized outer id.
+        if forwards && in_popup && ui.memory(|m| m.has_focus(id)) {
+            craft_ui::runtime::focus::request(ui.ctx(), craft_ui::runtime::focus::FocusTarget::Id(id));
+        }
         let mut response = edit.response;
         // Ending a live edit can report the same text again. Treating a
         // commit as a change would discard fresh analysis results.
@@ -1096,16 +1165,6 @@ pub(crate) fn input_submitted(input: &Response) -> bool {
 pub(crate) fn take_input_focus(input: &Response) {
     input.ctx.data_mut(|d| d.insert_temp(input.id.with("take_focus"), true));
     input.ctx.request_repaint();
-}
-
-fn next_menu_item_id() -> egui::Id {
-    egui::Id::unique("next_menu_item_takes_focus")
-}
-
-/// A forward Tab inside an egui menu moves from Craft's field to the next enabled menu item in this pass.
-pub(crate) fn hand_focus_to_next_menu_item(ctx: &egui::Context) {
-    let pass = ctx.cumulative_pass_nr();
-    ctx.data_mut(|d| d.insert_temp(next_menu_item_id(), pass));
 }
 
 #[test]

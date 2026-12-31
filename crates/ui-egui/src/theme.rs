@@ -1116,12 +1116,36 @@ struct Active {
 
 impl Active {
     fn of(look: crate::look::CustomLook) -> Self {
-        let theme = Arc::new(controls_follow_panel(crate::look::theme_with(builtin_theme(), &look)));
-        let (dark, dark_warnings) = resolve_palette(&theme, Mode::Dark);
-        let (light, light_warnings) = resolve_palette(&theme, Mode::Light);
+        let base = controls_follow_panel(crate::look::theme_with(builtin_theme(), &look));
+        let (dark, dark_warnings) = resolve_palette(&base, Mode::Dark);
+        let (light, light_warnings) = resolve_palette(&base, Mode::Light);
         let warnings = [crate::look::new_warnings(Mode::Dark, dark_warnings), crate::look::new_warnings(Mode::Light, light_warnings)];
+        let theme = Arc::new(shared_control_outlines(base, &dark, &light));
         Active { look, theme, resolved: [dark, light], warnings }
     }
+}
+
+/// Pins `LineControlEdge` (and `LineFocus` when custom colours hide it) on the theme handed to craft-ui, so Craft's
+/// fields, number boxes and pickers keep a visible 3:1 outline on both the built-in palettes and custom panel colours
+/// without altering SoundCraft's own `Tokens::button_border` or look warnings.
+fn shared_control_outlines(mut theme: ThemeDef, dark: &Tokens, light: &Tokens) -> ThemeDef {
+    for (mode, t) in [(Mode::Dark, dark), (Mode::Light, light)] {
+        let v = visuals(t, mode == Mode::Light);
+        let edge = control_edge(&v);
+        if let Ok(next) = crate::look::pinned(&theme, mode, ColorToken::LineControlEdge, edge) {
+            theme = next;
+        }
+        let appearance = Appearance { mode, contrast: Contrast::Standard, size: Size::Compact, text_size: TextSize::Small, reduced_motion: false };
+        let [r, g, b, a] = craft_theme::resolve(&theme, appearance, None).tokens.color.get(ColorToken::LineFocus).0;
+        let current_focus = Color32::from_rgba_unmultiplied(r, g, b, a);
+        let visible_focus = seen(&v, egui::Stroke::new(2.0, current_focus)).color;
+        if visible_focus != current_focus
+            && let Ok(next) = crate::look::pinned(&theme, mode, ColorToken::LineFocus, visible_focus)
+        {
+            theme = next;
+        }
+    }
+    theme
 }
 
 static ACTIVE: LazyLock<RwLock<Arc<Active>>> = LazyLock::new(|| RwLock::new(Arc::new(Active::of(crate::look::CustomLook::default()))));
@@ -3053,5 +3077,76 @@ mod tests {
                 assert!(contrast_ratio(edge, panel) >= 3.0, "{edge:?} on {panel:?} with {text:?} text");
             }
         }
+    }
+
+    /// Craft's Picker, Number and Input controls paint a visible 3:1 outline in both built-in palettes and with
+    /// custom Panel colours (dark, light, mid-tone and tinted), at rest and while focused.
+    #[test]
+    fn craft_picker_and_number_outlines_stand_out_on_default_and_custom_panels() {
+        fn stroke_in(shapes: &[egui::epaint::ClippedShape], rect: egui::Rect) -> Option<Color32> {
+            fn find(shape: &egui::Shape, rect: egui::Rect) -> Option<Color32> {
+                match shape {
+                    egui::Shape::Vec(list) => list.iter().find_map(|s| find(s, rect)),
+                    egui::Shape::Rect(r)
+                        if r.stroke.width > 0.0
+                            && r.stroke.color.a() > 0
+                            && r.rect.intersects(rect)
+                            && (r.rect.width() - rect.width()).abs() <= 4.0 =>
+                    {
+                        Some(r.stroke.color)
+                    }
+                    _ => None,
+                }
+            }
+            shapes.iter().find_map(|c| find(&c.shape, rect))
+        }
+        let _palette = lock_test_palette();
+        let ctx = egui::Context::default();
+        crate::framework::install_headless(&ctx);
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+        let cases: &[(ThemeMode, Mode, Option<&str>)] = &[
+            (ThemeMode::Dark, Mode::Dark, None),
+            (ThemeMode::Light, Mode::Light, None),
+            (ThemeMode::Dark, Mode::Dark, Some("#000000")),
+            (ThemeMode::Dark, Mode::Dark, Some("#5a5a5a")),
+            (ThemeMode::Dark, Mode::Dark, Some("#322846")),
+            (ThemeMode::Light, Mode::Light, Some("#ffffff")),
+            (ThemeMode::Light, Mode::Light, Some("#8c8c8c")),
+        ];
+        for &(theme_mode, mode, panel_hex) in cases {
+            app.ui.theme = theme_mode;
+            let mut look = crate::look::CustomLook::default();
+            if let Some(hex) = panel_hex {
+                let c = crate::look::parse_color(hex);
+                look.set(mode, ColorToken::SurfacePanel, c);
+                look.set(mode, ColorToken::SurfaceRaised, c);
+            }
+            app.ui.custom_look = look;
+            let mut value = 120u32;
+            let mut text = String::from("Song");
+            let mut rects = [egui::Rect::NOTHING; 3];
+            let mut shapes = Vec::new();
+            for _ in 0..4 {
+                app.before_input(&ctx, &egui::RawInput::default());
+                let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                    app.logic(ui.ctx());
+                    rects[0] = crate::controls::Picker::new("outline-picker").selected_text("48 kHz").show_ui(ui, |_| {}).response.rect;
+                    rects[1] = ui.add(crate::controls::Number::new(&mut value).range(1..=999).label("Tempo")).rect;
+                    rects[2] = ui.add(crate::controls::Input::new(&mut text)).rect;
+                });
+                out.textures_delta.clear();
+                shapes = out.shapes;
+            }
+            let t = Tokens::current();
+            for (name, rect) in [("Picker", rects[0]), ("Number", rects[1]), ("Input", rects[2])] {
+                let edge = stroke_in(&shapes, rect).unwrap_or_else(|| panic!("{name} has no outline ({theme_mode:?}, panel={panel_hex:?})"));
+                for (where_, bg) in [("panel", t.panel_bg), ("window", t.panel_bg2), ("well", t.slot_bg)] {
+                    let ratio = contrast_ratio(composite(edge, bg), bg);
+                    assert!(ratio >= 3.0, "{name} outline {edge:?} on {where_} {bg:?} is {ratio:.2}:1 ({theme_mode:?}, panel={panel_hex:?})");
+                }
+            }
+        }
+        set_custom_look(&crate::look::CustomLook::default());
+        apply(&egui::Context::default(), false);
     }
 }

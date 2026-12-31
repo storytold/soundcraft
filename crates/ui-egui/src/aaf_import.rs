@@ -353,9 +353,9 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
                 let preview = state.preview.clone();
                 let embedded = preview.as_ref().is_some_and(|p| p["plan"].get("embedded_aaf").is_some());
                 let linked = preview.as_ref().and_then(|p| p["linked"].as_u64()).unwrap_or(0);
-                // The import that is running was started with what is chosen here.
+                // The import that is running was started with what is chosen here; the compatibility report stays readable.
+                ui.horizontal_top(|ui| {
                 crate::controls::enabled_ui(ui, state.importing.is_none(), |ui| {
-                    ui.horizontal_top(|ui| {
                 ui.vertical(|ui| {
                     ui.set_width(300.0);
                     ui.group(|ui| {
@@ -397,9 +397,11 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
                     ui.caption(RichText::new("Initial import scope").strong());
                     if embedded { ui.caption(RichText::new(crate::localization::text("Clip gain, gain lines, fades and markers are transferred. See the import warnings for effects and approximations.")).small()); } else { ui.caption(RichText::new(crate::localization::text("New tracks and editable clips. The compatibility and media report says which clip levels are transferred. Automation other than level envelopes on edits, parametric fades, video, plugins and routing are not. Existing playlists are not replaced.")).small()); }
                 });
+                });
                 ui.add_space(12.0);
                 ui.vertical(|ui| {
                     ui.set_min_width(450.0);
+                    crate::controls::enabled_ui(ui, state.importing.is_none(), |ui| {
                     ui.horizontal(|ui|{
                         let label=ui.caption("Tracks");ui.add(crate::controls::Input::new(&mut state.filter)).labelled_by(label.id);
                         if ui.action("All").clicked() && let Some(p)=&state.preview {state.selected=importable(p);}
@@ -427,6 +429,7 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
                             }
                         });
                     });
+                    });
                     ui.rule();
                     let warnings=preview.as_ref().and_then(|p|p["warnings"].as_array());
                     ui.collapsing(format!("Compatibility and media report ({} notices)",warnings.map_or(0,Vec::len)),|ui|{
@@ -434,13 +437,14 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
                             if let Some(warnings)=warnings {for w in warnings{ui.add(crate::controls::report_text(RichText::new(w.as_str().unwrap_or("")).small()));}}
                         });
                     });
+                    crate::controls::enabled_ui(ui, state.importing.is_none(), |ui| {
                     ui.caption(format!("{} tracks selected",state.selected.iter().filter(|x|**x).count()));
                     if let Some(n)=preview.as_ref().and_then(|p|p["markers"].as_u64()).filter(|n|*n>0) {
                         crate::widgets::checkbox(ui, &mut state.markers,&crate::localized_format!("Import markers ({n})",n=n));
                     }
+                    });
                 });
             });
-                });
                 ui.rule();
                 ui.horizontal(|ui| {
                     if ui.action("Cancel").clicked() {
@@ -823,5 +827,30 @@ mod tests {
         }
         let app = h.state();
         assert_eq!((app.aaf_import.error.as_deref(), app.engine.session().tracks.len()), (None, 4));
+    }
+
+    #[test]
+    fn compatibility_report_can_be_opened_while_import_is_running() {
+        use egui_kittest::kittest::Queryable;
+        let (_tx, rx) = std::sync::mpsc::channel();
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        app.aaf_import.open = true;
+        app.aaf_import.preview = Some(json!({
+            "plan": {"embedded_aaf": {}},
+            "tracks": [{"name": "Vocal", "channels": 1, "clips": 1}],
+            "warnings": ["Clip gain approximated on 1 edit"],
+        }));
+        app.aaf_import.selected = vec![true];
+        app.aaf_import.importing =
+            Some(Box::new(Importing { params: json!({}), session: 0, stop: Arc::new(AtomicBool::new(false)), rx, read: None }));
+        let mut h = egui_kittest::Harness::builder()
+            .with_context_setup(crate::framework::install_headless)
+            .with_size(egui::vec2(1400.0, 900.0))
+            .build_ui_state(|ui, app: &mut SoundApp| show(app, ui.ctx()), app);
+        h.run_steps(3);
+        assert!(h.query_by_label("Clip gain approximated on 1 edit").is_none(), "collapsed by default");
+        h.get_by_label("Compatibility and media report (1 notices)").click();
+        h.run_steps(3);
+        assert!(h.query_by_label("Clip gain approximated on 1 edit").is_some(), "report opens and shows its notices during an active import");
     }
 }
