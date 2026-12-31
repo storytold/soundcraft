@@ -3415,10 +3415,8 @@ fn write_session_at(
                 }
             }
             make_dir(&audio_dir)?;
-            let opts = EncodeOptions::new(craft_audio::EncodeFormat::Wav).with_bit_depth(craft_audio::BitDepth::Float32);
             let audio = soundcraft_mix::whole(audio).map_err(EngineError::Io)?;
-            let bytes = craft_audio::encode(&audio.buffer, &opts).map_err(|err| EngineError::Io(err.to_string()))?;
-            store_wav(&audio_dir, stem, &bytes, &named, &mut made).map(Ok)
+            store_wav(&audio_dir, stem, &audio.buffer, &named, &mut made).map(Ok)
         };
         let stored = store().inspect_err(|_| {
             // With the session's whole folder away, its files come back with it. The empty folder of a bare
@@ -3881,20 +3879,19 @@ fn stored_name(stem: &str, k: u32) -> String {
     with_ending(stem, &if k == 0 { ".wav".into() } else { format!("_{k:02}.wav") })
 }
 
-/// Store `bytes` as the first of `<stem>.wav`, `<stem>_01.wav`, … in `dir` that is free or already
-/// holds exactly these bytes, so saving never replaces audio; returns the name and whether it was
-/// written. A name that is `named` by other audio isn't free while its file is missing. `made` gets the
+/// Store `audio` as a 32-bit float WAV, the first of `<stem>.wav`, `<stem>_01.wav`, … in `dir` that is free
+/// or already holds exactly the bytes it is written as, so saving never replaces audio; returns the name and
+/// whether it was written. It is written and compared a block at a time. A name that is `named` by other audio isn't free while its file is missing. `made` gets the
 /// name of a file made here that is still there, and whether it is whole. Where the automation roots allow writing
 /// in `dir` but not reading (only a write root), an existing file is never compared, so each save writes
 /// a new numbered WAV.
 pub(crate) fn store_wav(
     dir: &Path,
     stem: &str,
-    bytes: &[u8],
+    audio: &craft_audio::AudioBuffer,
     named: &dyn Fn(&str) -> bool,
     made: &mut dyn FnMut(&str, bool),
 ) -> Result<(String, bool)> {
-    use std::io::Write;
     for k in 0..10_000u32 {
         let name = stored_name(stem, k);
         let path = dir.join(&name);
@@ -3902,8 +3899,8 @@ pub(crate) fn store_wav(
             continue;
         }
         match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
-            Ok(mut f) => {
-                let done = f.write_all(bytes).and_then(|()| f.sync_all());
+            Ok(f) => {
+                let done = write_wav(f, audio);
                 #[cfg(test)]
                 let done = done.and_then(|()| disk_takes_a_file());
                 if let Err(err) = done {
@@ -3918,10 +3915,8 @@ pub(crate) fn store_wav(
             Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
                 // Reused only when it may be read: whether it equals the audio must not be
                 // learnt about a file the roots allow writing beside but not reading.
-                if crate::file_access::check_read(&path).is_ok()
-                    && std::fs::metadata(&path).is_ok_and(|m| m.len() == bytes.len() as u64)
-                    && std::fs::read(&path).is_ok_and(|b| b == bytes)
-                {
+                #[cfg(not(target_arch = "wasm32"))]
+                if SameBytes::open(&path).is_some_and(|mut same| encode_wav(&mut same, audio).is_ok() && same.matches()) {
                     return Ok((name, false));
                 }
             }
@@ -4236,10 +4231,7 @@ fn holds_streamed(path: &Path, st: &soundcraft_mix::StreamedAudio, rate: u32) ->
     }
     #[cfg(test)]
     STREAMED_COMPARES.with(|n| n.set(n.get() + 1));
-    let Ok(file) = open_read(path) else { return false };
-    let Ok(meta) = file.metadata() else { return false };
-    let (len, modified) = (meta.len(), meta.modified().ok());
-    let mut same = SameBytes { file, len, modified, head: Vec::new(), pos: 0, end: 0, next: SAME_HEAD, chunk: Vec::new(), differs: false };
+    let Some(mut same) = SameBytes::open(path) else { return false };
     encode_streamed(&mut same, st, rate).is_ok() && same.matches()
 }
 
@@ -4269,6 +4261,14 @@ struct SameBytes {
 
 #[cfg(not(target_arch = "wasm32"))]
 impl SameBytes {
+    /// To compare with the regular file at `path`, when it may be read.
+    fn open(path: &Path) -> Option<SameBytes> {
+        let file = open_read(path).ok()?;
+        let meta = file.metadata().ok()?;
+        let (len, modified) = (meta.len(), meta.modified().ok());
+        Some(SameBytes { file, len, modified, head: Vec::new(), pos: 0, end: 0, next: SAME_HEAD, chunk: Vec::new(), differs: false })
+    }
+
     fn compare_tail(&mut self, bytes: &[u8]) -> bool {
         use std::io::{Read, Seek};
         let n = bytes.len() as u64;
@@ -4609,6 +4609,32 @@ fn encode_streamed<W: std::io::Write + std::io::Seek>(out: W, st: &soundcraft_mi
     let mut w = enc.finish().map_err(|e| writing(e.to_string()))?;
     w.flush().map_err(|e| writing(e.to_string()))?;
     Ok(w)
+}
+
+/// Encodes `audio` into `out` as a 32-bit float WAV, a block at a time: the bytes [`craft_audio::encode`]
+/// gives, without holding them all.
+fn encode_wav<W: std::io::Write + std::io::Seek>(out: W, audio: &craft_audio::AudioBuffer) -> std::io::Result<W> {
+    const BLOCK: usize = 1 << 16;
+    let failed = |e: craft_audio::AudioError| std::io::Error::other(e.to_string());
+    let frames = audio.channels.first().map_or(0, Vec::len);
+    if audio.channels.iter().any(|c| c.len() != frames) {
+        return Err(std::io::Error::other("the channels differ in length"));
+    }
+    let width = u16::try_from(audio.channels.len()).map_err(|_| std::io::Error::other("too many channels"))?;
+    let opts = EncodeOptions::new(craft_audio::EncodeFormat::Wav).with_bit_depth(craft_audio::BitDepth::Float32).with_dither(false);
+    let mut enc = craft_audio::FileEncoder::new(out, &opts, audio.sample_rate, width).map_err(failed)?;
+    for at in (0..frames).step_by(BLOCK) {
+        let end = (at + BLOCK).min(frames);
+        let block: Vec<&[f32]> = audio.channels.iter().filter_map(|c| c.get(at..end)).collect();
+        enc.write(&block, end - at).map_err(failed)?;
+    }
+    enc.finish().map_err(failed)
+}
+
+/// [`encode_wav`] to `file`, made sure of on the disk.
+pub(crate) fn write_wav(file: std::fs::File, audio: &craft_audio::AudioBuffer) -> std::io::Result<()> {
+    let out = encode_wav(std::io::BufWriter::new(file), audio)?;
+    out.into_inner().map_err(std::io::IntoInnerError::into_error)?.sync_all()
 }
 
 /// Audio files decoded so far, by path: a session may name one file thousands of times.
@@ -8459,6 +8485,81 @@ mod clip_tests {
         }
         assert_eq!(super::clip_file("clips", "Take", "wav", &mut names, on_disk).unwrap(), std::path::Path::new("clips").join("Take.wav"));
         assert_eq!((looked.get(), names.taken.len()), (501, 501));
+    }
+}
+
+#[cfg(test)]
+mod wav_in_blocks_tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+    use craft_audio::AudioBuffer;
+
+    fn sound(channels: usize, frames: usize) -> AudioBuffer {
+        let channel = |c: usize| (0..frames).map(|i| ((i * 7 + c * 31) % 1_999) as f32 / 500.0 - 2.0).collect();
+        AudioBuffer { sample_rate: 48_000, channels: (0..channels).map(channel).collect() }
+    }
+
+    fn whole(audio: &AudioBuffer) -> Vec<u8> {
+        craft_audio::encode(audio, &EncodeOptions::new(craft_audio::EncodeFormat::Wav).with_bit_depth(craft_audio::BitDepth::Float32)).unwrap()
+    }
+
+    /// What the encoder writes at once at most.
+    struct Largest(std::io::Cursor<Vec<u8>>, usize);
+
+    impl std::io::Write for Largest {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.1 = self.1.max(bytes.len());
+            self.0.write(bytes)
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl std::io::Seek for Largest {
+        fn seek(&mut self, to: std::io::SeekFrom) -> std::io::Result<u64> {
+            self.0.seek(to)
+        }
+    }
+
+    #[test]
+    fn audio_in_memory_is_written_a_block_at_a_time_as_the_same_file() {
+        for channels in [1, 2, 6] {
+            for frames in [0, 1, 65_535, 65_536, 65_537, 300_000] {
+                let audio = sound(channels, frames);
+                let out = encode_wav(Largest(std::io::Cursor::new(Vec::new()), 0), &audio).unwrap();
+                assert!(out.0.get_ref() == &whole(&audio), "{channels} channels of {frames} samples");
+                assert!(out.1 <= channels * 65_536 * 4, "{} bytes at once", out.1);
+            }
+        }
+        let mut uneven = sound(2, 100);
+        uneven.channels[1].pop();
+        assert!(encode_wav(std::io::Cursor::new(Vec::new()), &uneven).is_err());
+    }
+
+    #[test]
+    fn a_file_that_holds_the_same_audio_is_used_again_and_another_is_left_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let audio = sound(2, 100_000);
+        let store = |audio: &AudioBuffer| store_wav(dir.path(), "Vox", audio, &|_| false, &mut |_, _| ()).unwrap();
+        assert_eq!(store(&audio), ("Vox.wav".into(), true));
+        assert_eq!(store(&audio), ("Vox.wav".into(), false));
+        // One sample differs, at the start, the end, or past it: a file of its own each.
+        let (mut first, mut last, mut longer) = (audio.clone(), audio.clone(), audio.clone());
+        first.channels[0][0] += 0.5;
+        last.channels[1][99_999] += 0.5;
+        longer.channels.iter_mut().for_each(|c| c.push(0.0));
+        for (audio, name) in [(&first, "Vox_01.wav"), (&last, "Vox_02.wav"), (&longer, "Vox_03.wav")] {
+            assert_eq!(store(audio), (name.into(), true));
+            assert_eq!(store(audio), (name.into(), false));
+            assert!(std::fs::read(dir.path().join(name)).unwrap() == whole(audio));
+        }
+        assert!(std::fs::read(dir.path().join("Vox.wav")).unwrap() == whole(&audio));
+        // One that can't be encoded leaves nothing behind.
+        let mut uneven = audio.clone();
+        uneven.channels[0].pop();
+        assert!(store_wav(dir.path(), "Bad", &uneven, &|_| false, &mut |_, _| ()).is_err());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 4);
     }
 }
 

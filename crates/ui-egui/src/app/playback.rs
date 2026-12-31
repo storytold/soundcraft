@@ -4939,6 +4939,8 @@ mod tests {
         for _ in 0..3 {
             frame(&mut app);
         }
+        // The clock stands still, so a frame longer than the tail doesn't end it.
+        app.advance_test_clock(std::time::Duration::ZERO);
         app.engine.transport_requests.push(TransportRequest::Stop);
         let delay = frame(&mut app);
         assert!(app.take_tail.is_some(), "the Stop started the tail");

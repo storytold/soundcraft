@@ -1116,7 +1116,7 @@ struct Active {
 
 impl Active {
     fn of(look: crate::look::CustomLook) -> Self {
-        let base = controls_follow_panel(crate::look::theme_with(builtin_theme(), &look));
+        let base = theme_in_force(&look);
         let (dark, dark_warnings) = resolve_palette(&base, Mode::Dark);
         let (light, light_warnings) = resolve_palette(&base, Mode::Light);
         let warnings = [crate::look::new_warnings(Mode::Dark, dark_warnings), crate::look::new_warnings(Mode::Light, light_warnings)];
@@ -1335,6 +1335,11 @@ fn steps_for(text: Color32, surface: Color32) -> Tokens {
     if is_light_under(text, surface) { Tokens::LIGHT } else { Tokens::DARK }
 }
 
+/// SoundCraft's theme with `look` applied, and the shades that follow it.
+pub(crate) fn theme_in_force(look: &crate::look::CustomLook) -> ThemeDef {
+    controls_follow_panel(crate::look::theme_with(builtin_theme(), look), look)
+}
+
 /// A button's face beside the picked Panel colour of `t`: dim and normal text read on it, and it stands out from the panels and
 /// the windows, as far as SoundCraft's own (`base`) does or 1.1 to 1. Where there is no room for that away from the
 /// text, as on a white panel, it moves toward it.
@@ -1356,7 +1361,7 @@ fn button_beside(t: &Tokens, base: &Tokens) -> Color32 {
 /// `theme` with buttons and text fields in a shade of a picked Panel colour. They are craft-theme tokens the
 /// customization window doesn't offer, so they are pinned here, where craft-ui's widgets get them too. A mode whose
 /// Panel colour is SoundCraft's own stays exactly as it is.
-pub(crate) fn controls_follow_panel(mut theme: ThemeDef) -> ThemeDef {
+fn controls_follow_panel(mut theme: ThemeDef, look: &crate::look::CustomLook) -> ThemeDef {
     for (mode, table) in [(Mode::Dark, Tokens::DARK), (Mode::Light, Tokens::LIGHT)] {
         let (t, _) = resolve_palette(&theme, mode);
         if t.panel_bg == table.panel_bg {
@@ -1367,12 +1372,20 @@ pub(crate) fn controls_follow_panel(mut theme: ThemeDef) -> ThemeDef {
         let button = button_beside(&t, &base);
         let [hover] = readable([step(base.button_hi)], &[t.text], t.panel_bg, KEY_TOP);
         let [field] = readable([step(base.slot_bg)], &[t.text_dim, t.text], t.panel_bg, 0.0);
-        for (token, color) in [
+        let mut shades = vec![
             (ColorToken::SurfaceControl, button),
             (ColorToken::StateHover, hover),
             (ColorToken::SurfaceSunken, field),
             (ColorToken::LineControlEdge, step(base.button_border)),
-        ] {
+        ];
+        // A light panel in Dark, or a dark one in Light, needs the other mode's selected rows too, unless they are picked.
+        if look.color(mode, ColorToken::StateSelected).is_none() && base.row_selected != table.row_selected {
+            let [row] = readable([base.row_selected], &[t.text_dim, t.text], t.panel_bg, 0.0);
+            // On a panel of about the row's own colour the row would not show: there it is a shade of the panel.
+            let hidden = contrast_ratio(row, t.panel_bg) < 1.1;
+            shades.push((ColorToken::StateSelected, if hidden { selected_lane(t.panel_bg, t.text_dim, mode) } else { row }));
+        }
+        for (token, color) in shades {
             match crate::look::pinned(&theme, mode, token, color) {
                 Ok(next) => theme = next,
                 Err(e) => log::warn!("the shade for {} left out: {e}", token.path()),
@@ -1982,7 +1995,7 @@ mod tests {
         for (token, color) in picks {
             look.set(mode, *token, Some(*color));
         }
-        let theme = controls_follow_panel(crate::look::theme_with(builtin_theme(), &look));
+        let theme = theme_in_force(&look);
         (resolve_palette(&theme, mode).0, theme)
     }
 
@@ -2095,6 +2108,42 @@ mod tests {
                     assert!(ratio >= 3.0, "{panel:?} in {mode:?}: {mark:?} on {on:?} is {ratio:.2}");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn a_selected_row_reads_on_a_panel_made_for_the_other_mode() {
+        for (mode, own, other) in [(Mode::Dark, Tokens::DARK, Tokens::LIGHT), (Mode::Light, Tokens::LIGHT, Tokens::DARK)] {
+            let picks = [(ColorToken::SurfacePanel, other.panel_bg), (ColorToken::TextNormal, other.text), (ColorToken::TextMuted, other.text_dim)];
+            let (t, theme) = picked(mode, &picks);
+            for ink in [t.text, t.text_dim] {
+                let ratio = contrast_ratio(ink, t.row_selected);
+                assert!(ratio >= 4.5, "{mode:?}: {ink:?} on a selected row is {ratio:.2}");
+            }
+            assert_ne!(t.row_selected, t.panel_bg, "{mode:?}: a selected row still stands out");
+            let on_row = |w: &craft_theme::ContrastCheck| w.bg == ColorToken::StateSelected;
+            assert!(!resolve_palette(&theme, mode).1.iter().any(on_row), "{mode:?}: nothing left to warn about");
+
+            let mine = rgb([200, 40, 40]);
+            let (t, _) = picked(mode, &[picks[0], picks[1], picks[2], (ColorToken::StateSelected, mine)]);
+            assert_eq!(t.row_selected, mine, "{mode:?}: a picked row colour stays");
+            let (t, _) = picked(mode, &[picks[0], picks[1], picks[2], (ColorToken::StateSelected, own.row_selected)]);
+            assert_eq!(t.row_selected, own.row_selected, "{mode:?}: also when it is SoundCraft's own");
+            let near = Color32::from_rgb(own.panel_bg.r(), own.panel_bg.g() + 6, own.panel_bg.b());
+            let (t, _) = picked(mode, &[(ColorToken::SurfacePanel, near)]);
+            assert_eq!(t.row_selected, own.row_selected, "{mode:?}: a panel of the mode's own kind keeps its rows");
+        }
+    }
+
+    #[test]
+    fn a_selected_row_shows_on_a_panel_of_its_own_color() {
+        for (mode, panel, other) in [(Mode::Dark, "#b0c4de", Tokens::LIGHT), (Mode::Light, "#3a4a66", Tokens::DARK)] {
+            let panel = crate::look::parse_color(panel).unwrap();
+            let (t, _) =
+                picked(mode, &[(ColorToken::SurfacePanel, panel), (ColorToken::TextNormal, other.text), (ColorToken::TextMuted, other.text_dim)]);
+            let ratio = contrast_ratio(t.row_selected, panel);
+            assert!(ratio >= 1.1, "{mode:?}: the selected row is {ratio:.2} from the panel");
+            assert!(contrast_ratio(t.text, t.row_selected) >= 4.5, "{mode:?}: its name reads");
         }
     }
 
