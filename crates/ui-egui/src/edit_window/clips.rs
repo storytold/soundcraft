@@ -415,7 +415,7 @@ struct ClipGeom<'a> {
     /// How the clip meets its neighbours in its playlist (see [`clip_cuts`]).
     cut: ClipCut,
     /// The pitch range a MIDI clip's notes are drawn across (see [`midi_pitch_span`]).
-    pitches: (u8, u8),
+    pitches: (i16, i16),
     /// The x span drawn in the selected colours: the whole clip when it is selected, the part the
     /// time selection covers when it covers only part, else none. Muted and dimmed clips keep
     /// their own look, so it is none for them.
@@ -476,9 +476,9 @@ pub(super) const GAIN_LINE_ALPHA: u8 = 170;
 
 /// The lowest and highest pitch the lane shows for `notes`, worked out once per clip and frame: theirs
 /// with a little room, or two octaves around middle C when there are none.
-fn midi_pitch_span<'a>(notes: impl Iterator<Item = &'a soundcraft_midi::Note>) -> (u8, u8) {
+fn midi_pitch_span<'a>(notes: impl Iterator<Item = &'a soundcraft_midi::Note>) -> (i16, i16) {
     let (lo, hi) = notes.fold((127u8, 0u8), |(lo, hi), n| (lo.min(n.pitch), hi.max(n.pitch)));
-    if lo > hi { (48, 72) } else { (lo.saturating_sub(2), hi.saturating_add(2)) }
+    if lo > hi { (48, 72) } else { (i16::from(lo) - 2, i16::from(hi) + 2) }
 }
 
 /// Publish a settled clip under its lane's passive list without adding a pointer or focus target.
@@ -704,13 +704,19 @@ fn draw_midi_notes(
     body_r: Rect,
     span: Range,
     notes: &[&[soundcraft_midi::Note]],
-    (lo, hi): (u8, u8),
+    (lo, hi): (i16, i16),
     wave: Color32,
     selected: bool,
 ) {
     let crate::waveform::Canvas { painter: p, s, tl } = canvas;
     let vis = p.clip_rect();
-    let range = f32::from(hi.saturating_sub(lo).max(1));
+    let base_range = f32::from((hi - lo).max(1));
+    let mid = f32::from(lo) + base_range * 0.5;
+    let zoom = soundcraft_engine::midi_zoom(&s.edit);
+    let eff_range = (base_range / zoom).max(1.0);
+    let eff_lo = mid - eff_range * 0.5;
+    let max_nh = (6.0 * zoom).clamp(6.0, 12.0);
+    let nh = ((body_r.height() - 6.0) / eff_range).clamp(1.5, max_nh);
     let base = s.tempo.samples_to_ticks(span.start, s.sample_rate);
     // A note is drawn at least 2 points wide, so one ending up to 2 points before `vis` may still reach
     // into it. A note's ends round to the nearest sample, so the window reaches one sample further each
@@ -728,8 +734,10 @@ fn draw_midi_notes(
         if nx1 < vis.min.x || nx0 > vis.max.x {
             continue;
         }
-        let y = body_r.max.y - 3.0 - (f32::from(n.pitch.saturating_sub(lo)) / range) * (body_r.height() - 6.0);
-        let nh = ((body_r.height() - 6.0) / range).clamp(1.5, 6.0);
+        let y = body_r.max.y - 3.0 - ((f32::from(n.pitch) - eff_lo) / eff_range) * (body_r.height() - 6.0);
+        if y + nh * 0.5 < vis.min.y || y - nh * 0.5 > vis.max.y {
+            continue;
+        }
         let vcol = if crate::theme::is_light() {
             Color32::from_rgb(20, 20 + n.velocity, 40)
         } else {
