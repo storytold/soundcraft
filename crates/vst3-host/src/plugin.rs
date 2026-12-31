@@ -1112,8 +1112,16 @@ impl Plugin for Vst3Plugin {
         {
             let order = self.next_call();
             self.controls.push(ControlPoint { time, id, value, order, program: false });
-            if let Some(moved) = self.ids.iter().position(|i| *i == id).and_then(|i| self.midi_moved.get_mut(i)) {
-                *moved = true;
+            if let Some(i) = self.ids.iter().position(|i| *i == id) {
+                if self.info.params.get(i).is_some_and(|p| p.automatable) {
+                    if let Some(moved) = self.midi_moved.get_mut(i) {
+                        *moved = true;
+                    }
+                } else {
+                    // A stand-in, not a knob: the plugin gets the message, and which of its knobs that moves
+                    // only the plugin knows.
+                    self.midi_moved.fill(true);
+                }
             }
         }
     }

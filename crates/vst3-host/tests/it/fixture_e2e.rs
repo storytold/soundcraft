@@ -1269,6 +1269,22 @@ fn a_value_shown_other_than_saved_is_not_sent_back() {
     set_fixture_gain_shown_doubled(false);
 }
 
+/// A stand-in is no knob: the plugin gets the controller message, and which of its knobs that moves only the plugin
+/// knows. So after one, no knob counts as unmoved until the host sets it again.
+#[test]
+fn a_controller_played_through_a_stand_in_can_move_any_knob() {
+    let mut p = soundcraft_vst3_host::instantiate_plugin(&id_of("Fixture CC Synth")).unwrap();
+    p.prepare(48_000.0, 64, 2);
+    let knob = p.info().params.iter().position(|i| i.automatable).unwrap();
+    let id = p.info().params[knob].id;
+    p.set_param(id, 0.5);
+    assert!(!p.moved_by_midi(knob));
+    p.midi(0, [0xB0, 7, 20]);
+    assert!(p.moved_by_midi(knob), "the synth can have moved it on CC 7");
+    p.set_param(id, 0.5);
+    assert!(!p.moved_by_midi(knob), "the host set it since");
+}
+
 /// A value read before a state load says nothing about the loaded state: when the plugin no longer
 /// reports the parameter, the old value is not sent over the loaded one.
 #[test]
