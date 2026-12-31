@@ -531,17 +531,17 @@ pub use record::{
 pub(crate) use record::{deleted_from_connected_folder, is_take, place_recording_reporting, take_file};
 pub use render::{
     FailedPlugin, MissingAudio, MissingPlugin, NAMED_MISSING_AUDIO, commit_track, consolidate, fit_name, merge_to_stereo, name_part, refuse_longer,
-    render_clip_gain, render_limit, sanitize_name,
+    render_clip_gain, render_limit, sanitize_name, sounding_end,
 };
 pub(crate) use render::{
-    RENDER_BLOCK, Render, RenderOut, RenderedFiles, add_rendered, add_whole, begin_rendered, copy_blocks, end_rendered, go_on, missing_audio,
-    note_failed_plugins, note_missing_plugins, refuse_missing_clip, render_audio, render_clips_to, render_clips_whole, render_track_checked,
-    report_failed_plugins, report_missing_audio, report_missing_plugins, take_rendered, with_ending,
+    RENDER_BLOCK, Render, RenderOut, RenderedFiles, add_rendered, add_whole, begin_rendered, copy_blocks, end_rendered, go_on, last_ring_tick,
+    missing_audio, note_failed_plugins, note_missing_plugins, refuse_missing_clip, render_audio, render_clips_to, render_clips_whole,
+    render_track_checked, report_failed_plugins, report_missing_audio, report_missing_plugins, take_rendered, with_ending,
 };
 #[cfg(test)]
 pub(crate) use session::StreamThreshold;
 pub(crate) use session::{
-    SourceReader, cut_short, followed_from, frames_to_save, linked, open_session_linked, save_session_warned, still_write_again,
+    SourceReader, backup_original, cut_short, followed_from, frames_to_save, linked, open_session_linked, save_session_warned, still_write_again,
 };
 pub use session::{changed_on_disk, follow_saved_copy, open_session, save_copy, save_session, save_session_copy, session_copy_preview};
 pub(crate) use session::{held_by, save_session_copy_to};
@@ -883,6 +883,11 @@ fn check_media_folder(path: &Path) -> Result<()> {
 pub fn stored_path(stored: &str, session: &Path) -> std::result::Result<PathBuf, String> {
     let session = std::path::absolute(session).unwrap_or_else(|_| session.to_path_buf());
     craft_docpath::resolve_absolute(stored, Some(&session)).map_err(|why| format!("not opened: {why}"))
+}
+
+/// Whether there is a file at `path` that the read roots allow to look at.
+fn is_file(path: &Path) -> bool {
+    crate::file_access::check_read(path).is_ok() && path.is_file()
 }
 
 /// The full path of a link that isn't one, stored in the session file `session`, for storing it in
@@ -3732,12 +3737,35 @@ fn back_up(file: &Path) {
     });
     match written {
         Ok(prune) => {
-            for name in prune {
-                let _ = std::fs::remove_file(backups.join(name));
+            for old in prune.into_iter().map(|name| backups.join(name)).filter(|old| !may_be_own(old)) {
+                let _ = std::fs::remove_file(old);
             }
         }
         Err(err) => log::warn!("no backup of {}: {err}", file.display()),
     }
+}
+
+/// Whether the file at `path`, named like a backup, may be a session the user saved there: it has
+/// its own file name in it, where a backup has the name of the session it is a copy of. One that
+/// can't be read, or that a newer version saved, may be one too. A damaged one no longer opens.
+fn may_be_own(path: &Path) -> bool {
+    let Ok(text) = read_session_text(path) else { return true };
+    match Session::from_json(&text) {
+        Ok(s) => is_named(path, &s.name),
+        Err(err) => matches!(err, soundcraft_model::SessionError::Version(_)),
+    }
+}
+
+/// Whether the file at `path` has the name `name`, without its extension. The disk is asked too: a
+/// Mac finds a file with the accents of its name in one character or split.
+fn is_named(path: &Path, name: &str) -> bool {
+    let (Some(stem), Some(ext)) = (path.file_stem().and_then(OsStr::to_str), path.extension().and_then(OsStr::to_str)) else {
+        return false;
+    };
+    // (the name comes from a session file: one with a path in it must not lead to another folder)
+    let file = format!("{name}.{ext}");
+    let plain = Path::new(&file).file_name() == Some(OsStr::new(&file));
+    stem.eq_ignore_ascii_case(name) || (plain && same_path(&path.with_file_name(&file), path))
 }
 
 /// Writes the next backup with `write`, given its number, and returns the backups to prune now that

@@ -869,6 +869,8 @@ fn say_left_in_place(app: &mut SoundApp, id: &str, reply: &Value) -> bool {
         Some(n) => crate::localized_format!("Quantize left {n} notes in place: their grid lines are outside the clip.", n = n),
     };
     app.show_command_error_text(id, words.clone());
+    // It is about notes of this session: opening another one takes it away.
+    app.document_command_status = Some(app.ui.status.clone());
     // As in [`refuse`], it is said here.
     app.ui.announcement.clear();
     announce(app, words);

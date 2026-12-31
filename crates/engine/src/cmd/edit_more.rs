@@ -978,7 +978,7 @@ fn to_playlist(e: &mut Engine, p: &Value, dest: Dest, mv: bool, id: &str) -> Res
         }
         // All at once, so clips that overlap (crossfades) don't cut each other. Without Shuffle nothing refuses.
         let placed = ops::paste(s, *t, r.start, &clips, r.len(), false).unwrap_or_default();
-        crate::clip_effects::share_copy(s, clips.iter().map(|c| c.id).zip(placed.iter().copied()), r.start);
+        crate::clip_effects::share_copy(s, clips.iter().zip(placed.iter().copied()), r.start);
         ops::keep_performances(s, &placed, performances);
         if let Some(tr) = s.track_mut(*t) {
             tr.active_playlist = main;
