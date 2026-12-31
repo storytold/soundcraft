@@ -158,7 +158,7 @@ fn picture_area(ui: &egui::Ui, least: egui::Vec2) -> egui::Vec2 {
 
 /// The status text's font and colour.
 fn status_style() -> (egui::FontId, Color32) {
-    (regular(10.5), crate::theme::Tokens::current().video.status)
+    (regular(10.5), crate::theme::Tokens::current().text_dim)
 }
 
 /// The reason's own row: its font, the colour it reads in and the backing behind it. Black like the picture, so
