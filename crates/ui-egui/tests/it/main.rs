@@ -183,6 +183,7 @@ mod tracks_scroll_bar;
 mod undo_history;
 mod unloop_dialog;
 mod unnamed_controls;
+mod unsaved_work;
 mod value_forms;
 mod vca_menu;
 mod video_separate;
