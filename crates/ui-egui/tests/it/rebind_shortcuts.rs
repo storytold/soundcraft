@@ -5,7 +5,7 @@ use egui::accesskit::Role;
 use egui::os::OperatingSystem;
 use egui::{Key, Modifiers, vec2};
 use egui_kittest::Harness;
-use egui_kittest::kittest::Queryable as _;
+use egui_kittest::kittest::{NodeT as _, Queryable as _};
 use serde_json::json;
 use soundcraft_engine::file_access::AutomationRoots;
 use soundcraft_ui_egui::control::AgentScope;
@@ -74,6 +74,22 @@ fn a_key_with_a_meaning_of_its_own_can_be_given_to_a_command() {
     press(&mut h, Modifiers::NONE, Key::Space);
     assert!(h.state().ui.show_shortcuts, "Space opens the window");
     assert!(!h.state().is_playing(), "and does not play");
+}
+
+/// While the Clip List has the Keyboard Focus a letter is the list's, also one that was given to a command.
+#[test]
+fn a_letter_given_to_a_command_types_into_the_list_that_has_the_keyboard_focus() {
+    let mut app = demo();
+    app.ui.show_clip_list = true;
+    app.run("ui.shortcut", json!({"command": "window.shortcuts", "shortcut": "K"})).unwrap();
+    app.run("options.keyboard_focus", json!({"focus": "clips"})).unwrap();
+    let mut h = harness(app);
+    press(&mut h, Modifiers::NONE, Key::K);
+    assert!(!h.state().ui.show_shortcuts, "K is typed into the list");
+    h.state_mut().run("options.keyboard_focus", json!({"focus": "none"})).unwrap();
+    h.run_steps(3);
+    press(&mut h, Modifiers::NONE, Key::K);
+    assert!(h.state().ui.show_shortcuts, "and runs its command once the list lets go");
 }
 
 #[test]
@@ -810,7 +826,11 @@ fn the_row_of_a_command_with_several_keys_follows_the_one_taken_from_it() {
     h.get_all_by_role_and_label(Role::Button, "Undo").last().unwrap().click();
     h.run_steps(4);
     assert_eq!(h.state().ui.shortcuts, keymap::Rebinds::default());
-    assert!(h.query_by_label(&all).is_some(), "it has F8 again");
+    assert!(h.query_by_label(&all).is_some() && h.query_by_label(&left).is_none(), "it has F8 again");
+    // With the row in sight, Redo takes F8 from it once more.
+    h.get_all_by_role_and_label(Role::Button, "Redo").last().unwrap().click();
+    h.run_steps(4);
+    assert!(h.query_by_label(&left).is_some() && h.query_by_label(&all).is_none(), "the row is \"{left}\" at once");
 }
 
 /// A key taken from a command that keeps its keys leaves the dialog as it is: its search, and each step of its undo.
@@ -868,14 +888,8 @@ fn tooltips_name_the_keys_a_command_has_now() {
     let mut h = harness(demo());
     h.ctx.set_os(OperatingSystem::Mac);
     h.run_steps(3);
-    for name in [
-        "New Tracks… (Cmd+Shift+N)",
-        "New Group… (Cmd+G)",
-        "Zoom in (Cmd+])",
-        "Zoom Toggle (E)",
-        "Loop Playback (Cmd+Shift+L)",
-        "Return to Zero (Home)",
-    ] {
+    for name in ["New Tracks… (Cmd+Shift+N)", "New Group… (Cmd+G)", "Zoom in (Cmd+])", "Zoom Toggle (E)", "Go to End (End)", "Return to Zero (Home)"]
+    {
         assert!(has(&h, name), "{name}");
     }
 
@@ -884,14 +898,13 @@ fn tooltips_name_the_keys_a_command_has_now() {
         ("track.new", json!("Cmd+G")),
         ("view.zoom_in", json!("Cmd+Alt+K")),
         ("view.zoom_toggle", json!("Cmd+Alt+J")),
-        ("options.loop_playback", json!(null)),
+        ("transport.go_to_end", json!(null)),
         ("transport.rtz", json!("Shift+Home")),
     ] {
         h.state_mut().run("ui.shortcut", json!({"command": command, "shortcut": shortcut})).unwrap();
     }
     h.run_steps(3);
-    for name in
-        ["New Tracks… (Cmd+G)", "New Group…", "Zoom in (Cmd+Alt+K)", "Zoom Toggle (Cmd+Alt+J)", "Loop Playback", "Return to Zero (Shift+Home)"]
+    for name in ["New Tracks… (Cmd+G)", "New Group…", "Zoom in (Cmd+Alt+K)", "Zoom Toggle (Cmd+Alt+J)", "Go to End", "Return to Zero (Shift+Home)"]
     {
         assert!(has(&h, name), "{name}");
     }
@@ -911,9 +924,12 @@ fn the_tooltip_of_a_tool_does_not_name_a_key_that_was_given_away() {
         h.state_mut().run("ui.shortcut", json!({"command": command, "shortcut": key})).unwrap();
     }
     h.run_steps(3);
-    for name in ["Grabber", "Selector (F7)", "Smart Tool", "Waveform zoom in"] {
+    for name in ["Grabber", "Selector (F7)", "Waveform zoom in"] {
         assert!(has(&h, name), "{name}");
     }
+    // Smart Tool's name never has keys: its tooltip is its description.
+    let smart = h.get_by_role_and_label(Role::Button, "Smart Tool").accesskit_node().description();
+    assert_eq!(smart.as_deref(), Some("Smart Tool"));
 }
 
 /// F12 records as well as Cmd+Space, and is named with it until it is given to another command.
@@ -990,9 +1006,11 @@ fn agent_sends(
     let scope = std::sync::Arc::new(AgentScope { roots: AutomationRoots::none(), folders: json!({}) });
     tx.send(ControlRequest::for_agent(method.into(), params, reply, scope)).unwrap();
     for _ in 0..20 {
-        // (queued input comes in here in the desktop app)
+        // (queued input comes in here in the desktop app) Then `before_input`, as the host does: it ends the agent's
+        // folders at the start of the next frame, so the person's keys after the agent's are the person's again.
         let (ctx, mut raw) = (h.ctx.clone(), std::mem::take(h.input_mut()));
         h.state_mut().raw_input_hook(&ctx, &mut raw);
+        h.state_mut().before_input(&ctx, &raw);
         *h.input_mut() = raw;
         h.step();
     }
