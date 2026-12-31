@@ -5,7 +5,7 @@ use soundcraft_model::Session;
 
 /// Whether command `id` saves or renders what the hosted plugins are set to.
 /// Track Bounce only renders built-ins. Capturing hosted state would edit the session even on refusal.
-fn stores_plugin_settings(id: &str) -> bool {
+pub(crate) fn stores_plugin_settings(id: &str) -> bool {
     id.starts_with("session.save")
         || id.starts_with("file.bounce")
         || matches!(id, "file.export_selected_tracks_as_session" | "track.save_preset" | "track.commit")

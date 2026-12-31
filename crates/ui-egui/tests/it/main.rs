@@ -49,6 +49,7 @@ mod groups_list_actions;
 mod header_meters;
 mod headphone_mix_menu;
 mod hide_floating;
+mod hosted_commit;
 mod idle;
 mod import_browse;
 mod impulse_window;
