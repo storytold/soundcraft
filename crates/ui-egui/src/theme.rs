@@ -3079,8 +3079,30 @@ mod tests {
         }
     }
 
-    /// Craft's Picker, Number and Input controls paint a visible 3:1 outline in both built-in palettes and with
-    /// custom Panel colours (dark, light, mid-tone and tinted), at rest and while focused.
+    /// The focus outline Craft's controls get stands out from a custom Panel colour too light for the dark mode's
+    /// outline or too dark for the light mode's.
+    #[test]
+    fn craft_focus_outline_stands_out_on_a_panel_of_the_other_brightness() {
+        for (mode, panel) in [(Mode::Dark, "#6aa0d8"), (Mode::Dark, "#ffffff"), (Mode::Light, "#1e4a7a")] {
+            let mut look = crate::look::CustomLook::default();
+            let c = crate::look::parse_color(panel);
+            look.set(mode, ColorToken::SurfacePanel, c);
+            look.set(mode, ColorToken::SurfaceRaised, c);
+            let active = Active::of(look);
+            let t = &active.resolved[usize::from(mode == Mode::Light)];
+            let appearance =
+                Appearance { mode, contrast: Contrast::Standard, size: Size::Compact, text_size: TextSize::Small, reduced_motion: false };
+            let [r, g, b, a] = craft_theme::resolve(&active.theme, appearance, None).tokens.color.get(ColorToken::LineFocus).0;
+            let focus = Color32::from_rgba_unmultiplied(r, g, b, a);
+            for (where_, bg) in [("panel", t.panel_bg), ("window", t.panel_bg2), ("well", t.slot_bg)] {
+                let ratio = contrast_ratio(composite(focus, bg), bg);
+                assert!(ratio >= 3.0, "focus outline {focus:?} on {where_} {bg:?} is {ratio:.2}:1 ({mode:?}, panel={panel})");
+            }
+        }
+    }
+
+    /// Craft's Picker, Number and Input controls paint a visible 3:1 outline at rest in both built-in palettes and
+    /// with custom Panel colours (dark, light, mid-tone and tinted).
     #[test]
     fn craft_picker_and_number_outlines_stand_out_on_default_and_custom_panels() {
         fn stroke_in(shapes: &[egui::epaint::ClippedShape], rect: egui::Rect) -> Option<Color32> {

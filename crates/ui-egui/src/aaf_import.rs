@@ -841,16 +841,18 @@ mod tests {
             "warnings": ["Clip gain approximated on 1 edit"],
         }));
         app.aaf_import.selected = vec![true];
-        app.aaf_import.importing =
-            Some(Box::new(Importing { params: json!({}), session: 0, stop: Arc::new(AtomicBool::new(false)), rx, read: None }));
+        let session = app.engine.session_serial();
+        app.aaf_import.importing = Some(Box::new(Importing { params: json!({}), session, stop: Arc::new(AtomicBool::new(false)), rx, read: None }));
         let mut h = egui_kittest::Harness::builder()
             .with_context_setup(crate::framework::install_headless)
             .with_size(egui::vec2(1400.0, 900.0))
             .build_ui_state(|ui, app: &mut SoundApp| show(app, ui.ctx()), app);
         h.run_steps(3);
+        assert!(h.state().aaf_import.importing.is_some(), "the import is still running");
         assert!(h.query_by_label("Clip gain approximated on 1 edit").is_none(), "collapsed by default");
         h.get_by_label("Compatibility and media report (1 notices)").click();
         h.run_steps(3);
         assert!(h.query_by_label("Clip gain approximated on 1 edit").is_some(), "report opens and shows its notices during an active import");
+        assert!(h.state().aaf_import.importing.is_some(), "the import is still running");
     }
 }

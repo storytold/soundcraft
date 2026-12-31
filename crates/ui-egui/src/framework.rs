@@ -108,10 +108,11 @@ pub(crate) fn hold_scripted_button(ctx: &egui::Context, button: Option<egui::Poi
 /// Craft's runtime has copied raw events into `pass_events`. Mark any second press without an intervening release
 /// before the runtime reads the raw input, so held keys never confirm destructive dialogs. egui is told that the key is
 /// down too: it never saw a first press a shared control took, and would take the next one for a fresh press, which
-/// runs a shortcut or closes a window behind the dialog the key has just answered.
+/// runs a shortcut or closes a window behind the dialog the key has just answered. The keys are held on one keyboard,
+/// not per window: a dialog in its own window closes on the press, and the repeats come up in the window behind it.
 #[derive(Default)]
 struct ConfirmKeyRepeats {
-    held: std::collections::HashMap<egui::ViewportId, [bool; 3]>,
+    held: [bool; 3],
 }
 
 impl egui::Plugin for ConfirmKeyRepeats {
@@ -120,16 +121,13 @@ impl egui::Plugin for ConfirmKeyRepeats {
     }
 
     fn input_hook(&mut self, ctx: &egui::Context, input: &mut egui::RawInput) {
-        let viewport = input.viewport_id;
         if !input.focused && input.viewports.values().all(|v| v.focused == Some(false)) {
-            self.held.clear();
+            *self = Self::default();
         }
         let mut seen = [false; 3];
         for event in &mut input.events {
             match event {
-                egui::Event::WindowFocused(false) => {
-                    self.held.remove(&viewport);
-                }
+                egui::Event::WindowFocused(false) => *self = Self::default(),
                 egui::Event::Key { key, pressed, repeat, .. } => {
                     let index = match key {
                         egui::Key::Enter => 0,
@@ -137,16 +135,15 @@ impl egui::Plugin for ConfirmKeyRepeats {
                         egui::Key::Escape => 2,
                         _ => continue,
                     };
-                    let held = self.held.entry(viewport).or_default();
-                    if *pressed && held[index] {
+                    if *pressed && self.held[index] {
                         *repeat = true;
                         // egui has yet to read this batch. Only restore a press from an earlier frame.
                         if !seen[index] {
-                            ctx.input_mut_for(viewport, |i| i.keys_down.insert(*key));
+                            ctx.input_mut_for(input.viewport_id, |i| i.keys_down.insert(*key));
                         }
                     }
                     seen[index] = true;
-                    held[index] = *pressed;
+                    self.held[index] = *pressed;
                 }
                 _ => {}
             }
@@ -659,6 +656,49 @@ fn window_cancel_pending(ctx: &egui::Context) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A dialog in its own window closes on the Enter that answers it, with the key still down. The repeats then come
+    /// up in the window behind it, where they must not count as a new press.
+    #[test]
+    fn a_key_held_since_another_window_took_it_is_a_repeat() {
+        let ctx = egui::Context::default();
+        install_headless(&ctx);
+        let dialog = egui::ViewportId::from_hash_of("dialog");
+        let enter = || egui::Event::Key { key: egui::Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE };
+        let input = |window: egui::ViewportId, front: egui::ViewportId| egui::RawInput {
+            viewport_id: window,
+            viewports: [egui::ViewportId::ROOT, dialog]
+                .map(|of| {
+                    (
+                        of,
+                        egui::ViewportInfo {
+                            parent: (of != egui::ViewportId::ROOT).then_some(egui::ViewportId::ROOT),
+                            focused: Some(of == front),
+                            ..Default::default()
+                        },
+                    )
+                })
+                .into_iter()
+                .collect(),
+            focused: window == front,
+            events: vec![enter()],
+            ..Default::default()
+        };
+        let repeats = |ui: &egui::Ui| {
+            ui.input(|i| {
+                i.events
+                    .iter()
+                    .find_map(|e| if let egui::Event::Key { key: egui::Key::Enter, pressed: true, repeat, .. } = e { Some(*repeat) } else { None })
+            })
+        };
+        let mut seen = [None; 2];
+        let mut out = ctx.run_ui(input(dialog, dialog), |ui| seen[0] = repeats(ui));
+        out.textures_delta.clear();
+        // The dialog's window is gone, so it never hears that it lost the focus.
+        let mut out = ctx.run_ui(input(egui::ViewportId::ROOT, egui::ViewportId::ROOT), |ui| seen[1] = repeats(ui));
+        out.textures_delta.clear();
+        assert_eq!(seen, [Some(false), Some(true)], "the press in the dialog, then its repeat in the main window");
+    }
 
     #[test]
     fn clearing_preferences_leaves_identify_sync_point_unbound_on_macos() {
