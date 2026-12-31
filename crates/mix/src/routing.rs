@@ -584,22 +584,18 @@ fn muted_with_feeders(s: &Session, i: usize, t: &Track, any_solo: bool, folders:
     })
 }
 
-/// Whether `t`'s external MIDI output is silent at `at`. On a MIDI track that is its Mute, the
-/// solo of other tracks (not when Solo Safe; never in AFL or PFL, where a solo mutes nothing) and
-/// its mute automation, as for the audio. An
-/// instrument track's Mute and solo act on its audio only, so its MIDI output keeps playing.
-/// An inactive track sends nothing.
+/// Whether `t`'s external MIDI output is silent at `at`: by its Mute, the solo of other tracks (not
+/// when Solo Safe; never in AFL or PFL, where a solo mutes nothing), its mute automation, and the
+/// Mute and mute automation of its VCA Master, as for its audio. An inactive track sends nothing.
 pub fn midi_output_muted(s: &Session, t: &Track, at: soundcraft_time::Samples) -> bool {
     if t.inactive {
         return true;
     }
-    if t.kind != TrackKind::Midi {
-        return false;
-    }
+    let vca = active_vca(s, t);
     t.mixer.mute
+        || vca.is_some_and(|v| v.mixer.mute)
         || super::listen::solo_shades(s, t)
-        || (t.mixer.automation_mode.reads()
-            && t.lane(&soundcraft_model::AutoParam::Mute).is_some_and(|lane| !lane.points.is_empty() && lane.value_at(at, 0.0) >= 0.5))
+        || crate::strip::mute_automation_at(t, vca).is_some_and(|muted| muted(at))
 }
 
 #[cfg(test)]
