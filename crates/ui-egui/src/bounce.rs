@@ -46,6 +46,7 @@ pub fn start(app: &mut SoundApp, params: &Value) -> bool {
     // A punch still in its tail is placed first, so the bounce holds it (the dialog comes here
     // without `run`, which does the same for the command).
     app.settle_take_tail();
+    app.finish_waiting_pass();
     app.take_editor_edits_for_export();
     match soundcraft_engine::cmd::bounce_job(&app.export_engine(), params) {
         Ok(job) => app.bounce = Some(job.with_background_publication()),
@@ -88,6 +89,7 @@ pub(crate) fn start_stems(app: &mut SoundApp, params: &Value, reply: std::sync::
     }
     // As in [`start`]: a control request comes here without `run`, too.
     app.settle_take_tail();
+    app.finish_waiting_pass();
     app.take_editor_edits_for_export();
     let first = soundcraft_engine::cmd::stems_job(&app.export_engine(), params).and_then(|mut stems| Ok((stems.next_stem()?, stems)));
     match first {

@@ -135,7 +135,7 @@ pub use mix::{output_routes_to_track, route_to_track_destinations, route_to_trac
 pub(crate) use plugin_state::insert_mut;
 pub use strip_silence::strip_silence_scan;
 pub use tab::tab_stop_ahead;
-pub use track::{can_create_track, can_merge_to_stereo, duplicate_group_name, group_show_only_available, group_show_only_changes, groups_suspended};
+pub use track::{can_merge_to_stereo, duplicate_group_name, group_show_only_available, group_show_only_changes, groups_suspended};
 pub use track_bounce::{TrackBounceJob, track_bounce_job};
 pub use view::shows_sub_counter;
 
