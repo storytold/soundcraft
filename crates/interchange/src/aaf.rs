@@ -49,6 +49,7 @@ use crate::{ImportClip, ImportError, ImportTrack, LevelPoint, Media, Plan, Ratio
 use craft_aaf::aaf::linked_audio::{AudioFileDescriptor, DescriptorFieldError, DescriptorKind, DescriptorProperty};
 use craft_aaf::aaf::properties::{Properties, Property, PropertyError};
 use craft_aaf::aaf::turnover;
+use soundcraft_time::SampleRate;
 use std::{
     collections::{HashMap, HashSet, hash_map::Entry},
     io::{Read, Seek, SeekFrom},
@@ -1160,7 +1161,7 @@ pub fn read_aaf<F: Read + Seek>(file: F, options: &AafOptions, media: &mut dyn M
         let items =
             if seg.is(CLASS_SEQUENCE) { b.store.vector(&seg, PID_SEQUENCE_COMPONENTS, "sequence components", true)? } else { vec![seg.clone()] };
         let mut cursor = 0i64;
-        let mut formats = Vec::new();
+        let mut channels = None;
         let mut clips = Vec::new();
         for item in items {
             count += 1;
@@ -1187,9 +1188,7 @@ pub fn read_aaf<F: Read + Seek>(file: F, options: &AafOptions, media: &mut dyn M
             }
             let source = b.sources.iter().find(|s| s.key == sid).ok_or_else(|| fail("source missing"))?;
             let level = levels.line(level, cursor, rr, source.sample_rate)?;
-            if !formats.contains(&source.channels) {
-                formats.push(source.channels);
-            }
+            channels.get_or_insert(source.channels);
             let source_name = source.name.clone();
             let clip_name = item
                 .bytes::<32>(PID_SOURCE_ID, "SourceID")
@@ -1211,11 +1210,8 @@ pub fn read_aaf<F: Read + Seek>(file: F, options: &AafOptions, media: &mut dyn M
         if seg.is(CLASS_SEQUENCE) && seg.length()? != cursor {
             return Err(fail("Sequence declared length differs from components"));
         }
-        if formats.len() > 1 {
-            return Err(fail(format!("Mixed channel layouts in track: {name}")));
-        }
-        let channels = match formats.first() {
-            Some(c) => *c,
+        let channels = match channels {
+            Some(c) => c,
             None => {
                 b.warnings.push(format!("Empty track {name}: mono layout assumed"));
                 1
@@ -1245,6 +1241,7 @@ pub fn read_aaf<F: Read + Seek>(file: F, options: &AafOptions, media: &mut dyn M
         warnings: b.warnings,
     };
     plan.settle_rate(options.session_rate);
+    plan.settle_layouts()?;
     Ok(plan)
 }
 
@@ -1396,10 +1393,9 @@ fn turnover_plan(cut: turnover::Turnover, options: &AafOptions, media: &mut dyn 
     for t in cut.tracks {
         let mut clips = Vec::new();
         let source = |c: &turnover::Cut| placed.get(c.source).copied().flatten().and_then(|i| sources.get(i));
-        // The files that are there decide the track's layout.
-        let present = t.cuts.iter().filter_map(source).find(|s| !s.missing);
-        let mut offline = t.cuts.iter().filter_map(source);
-        let channels = present.or_else(|| offline.next()).map_or(1, |s| s.channels);
+        // The files that are there decide the track's layout, but not one that will be left out for its rate.
+        let settles = |s: &&Media| (SampleRate::new(s.sample_rate).is_err(), s.missing);
+        let channels = t.cuts.iter().filter_map(source).min_by_key(settles).map_or(1, |s| s.channels);
         for c in t.cuts {
             let src = source(&c).filter(|s| !s.missing || s.channels == channels);
             let Some(src) = src else {
@@ -1408,9 +1404,6 @@ fn turnover_plan(cut: turnover::Turnover, options: &AafOptions, media: &mut dyn 
                 }
                 continue;
             };
-            if src.channels != channels {
-                return Err(fail(format!("Mixed channel layouts in track: {}", t.name)));
-            }
             if let Some(n) = kept.get_mut(c.source) {
                 *n += 1;
             }
@@ -1451,6 +1444,7 @@ fn turnover_plan(cut: turnover::Turnover, options: &AafOptions, media: &mut dyn 
         warnings,
     };
     plan.settle_rate(options.session_rate);
+    plan.settle_layouts()?;
     Ok(plan)
 }
 

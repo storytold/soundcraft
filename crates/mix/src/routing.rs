@@ -442,6 +442,11 @@ impl FolderSolo {
         matches!(self.reach.get(i), Some(Reach::Known(true)))
     }
 
+    /// [`FolderSolo::holds`] for the track with `id`.
+    pub(crate) fn holds_id(&self, id: TrackId) -> bool {
+        self.place(id).is_some_and(|i| self.holds(i))
+    }
+
     /// Index of the track with `id`.
     fn place(&self, id: TrackId) -> Option<usize> {
         let at = self.places.partition_point(|&(other, _)| other < id);
@@ -495,6 +500,13 @@ impl FolderSolo {
 /// basic folder pass no audio, so neither is a source, whatever a session file says.
 fn solo_source(s: &Session, i: usize, t: &Track, folders: &FolderSolo) -> bool {
     !t.inactive && !matches!(t.kind, TrackKind::Vca | TrackKind::BasicFolder) && soloed(s, i, t, folders)
+}
+
+/// `t` makes the solo for AFL/PFL listening ([`super::listen`]): by its own solo or its VCA's, or
+/// as a track a soloed folder holds, however deep ([`FolderSolo`], worked out for this session). A VCA
+/// passes no audio, so it is no source.
+pub(crate) fn own_solo_source(s: &Session, t: &Track, folders: &FolderSolo) -> bool {
+    !t.inactive && !matches!(t.kind, TrackKind::Vca | TrackKind::BasicFolder) && (own_or_vca_solo(s, t) || folders.holds_id(t.id))
 }
 
 /// The solo is on: a track makes it ([`solo_source`]). A soloed VCA with no members solos nothing.
@@ -572,21 +584,18 @@ fn muted_with_feeders(s: &Session, i: usize, t: &Track, any_solo: bool, folders:
     })
 }
 
-/// Whether `t`'s external MIDI output is silent at `at`. On a MIDI track that is its Mute, the
-/// solo of other tracks (not when Solo Safe) and its mute automation, as for the audio. An
-/// instrument track's Mute and solo act on its audio only, so its MIDI output keeps playing.
-/// An inactive track sends nothing.
+/// Whether `t`'s external MIDI output is silent at `at`: by its Mute, the solo of other tracks (not
+/// when Solo Safe; never in AFL or PFL, where a solo mutes nothing), its mute automation, and the
+/// Mute and mute automation of its VCA Master, as for its audio. An inactive track sends nothing.
 pub fn midi_output_muted(s: &Session, t: &Track, at: soundcraft_time::Samples) -> bool {
     if t.inactive {
         return true;
     }
-    if t.kind != TrackKind::Midi {
-        return false;
-    }
+    let vca = active_vca(s, t);
     t.mixer.mute
-        || solo_mutes(s, t)
-        || (t.mixer.automation_mode.reads()
-            && t.lane(&soundcraft_model::AutoParam::Mute).is_some_and(|lane| !lane.points.is_empty() && lane.value_at(at, 0.0) >= 0.5))
+        || vca.is_some_and(|v| v.mixer.mute)
+        || super::listen::solo_shades(s, t)
+        || crate::strip::mute_automation_at(t, vca).is_some_and(|muted| muted(at))
 }
 
 #[cfg(test)]

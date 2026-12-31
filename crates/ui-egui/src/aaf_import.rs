@@ -25,7 +25,8 @@ pub struct ImportState {
     offset: String,
     error: Option<String>,
     busy: Option<Receiver<Result<Value, String>>>,
-    importing: Option<Importing>,
+    /// Boxed: it holds a whole session, and this window's state is part of the app, which is built on the stack.
+    importing: Option<Box<Importing>>,
     /// Import or Stop was pressed with the keyboard, and the other one takes its place.
     move_focus: bool,
     report: Option<Value>,
@@ -173,7 +174,7 @@ fn start_import(state: &mut ImportState, app: &mut SoundApp, ctx: &egui::Context
         ctx.request_repaint();
     };
     match std::thread::Builder::new().name("aaf-import".into()).spawn(work) {
-        Ok(_) => state.importing = Some(Importing { params, session: app.engine.session_serial(), stop, rx, read: None }),
+        Ok(_) => state.importing = Some(Box::new(Importing { params, session: app.engine.session_serial(), stop, rx, read: None })),
         // No thread to spare: import the old way rather than not at all.
         Err(_) => add_tracks(state, app, params),
     }

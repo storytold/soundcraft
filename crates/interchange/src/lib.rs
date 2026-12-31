@@ -169,6 +169,21 @@ impl Plan {
         let out = out.collect();
         self.leave_out(&out);
     }
+
+    /// Gives each track the channels of the files its edits play, which have to agree. After
+    /// [`Plan::settle_rate`]: a file that was left out doesn't count.
+    fn settle_layouts(&mut self) -> Result<()> {
+        let channels: HashMap<&str, u16> = self.sources.iter().map(|s| (s.key.as_str(), s.channels)).collect();
+        for t in &mut self.tracks {
+            let mut of_edits = t.clips.iter().filter_map(|c| channels.get(c.source.as_str()).copied());
+            let Some(first) = of_edits.next() else { continue };
+            if of_edits.any(|n| n != first) {
+                return Err(ImportError(format!("Mixed channel layouts in track: {}", t.name)));
+            }
+            t.channels = first;
+        }
+        Ok(())
+    }
 }
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -308,7 +323,7 @@ pub fn build_session(plan: Plan) -> Result<Imported> {
         // A converted source is recorded as an ordinary import records one: at the session's rate.
         let frames = m.frames_at(sr.hz())?;
         let id = SourceId(s.alloc());
-        if ids.insert(m.key.as_str(), (id, frames, m.channels, converted)).is_some() {
+        if ids.insert(m.key.as_str(), (id, frames, m.channels, converted.then_some(m.sample_rate))).is_some() {
             return Err(invalid("duplicate source key"));
         }
         s.sources.push(Source {
@@ -348,7 +363,7 @@ pub fn build_session(plan: Plan) -> Result<Imported> {
             let mut source_end = offset.checked_add(length).ok_or_else(|| invalid("source window overflow"))?;
             // The edges, the offset and a converted source's length are each rounded to a sample,
             // so an edit up to the end of its file can end one sample past it.
-            if *converted && source_end == *frames as i64 + 1 {
+            if converted.is_some() && source_end == *frames as i64 + 1 {
                 if offset > 0 {
                     offset -= 1
                 } else {
@@ -363,7 +378,7 @@ pub fn build_session(plan: Plan) -> Result<Imported> {
                 return Err(invalid("clip extends beyond source; refusing truncated handles"));
             }
             let mut clip = Clip::audio(ClipId(s.alloc()), &c.name, *source, offset, start, length);
-            gain_line(&mut clip, &c.level, sr.hz(), *converted)?;
+            gain_line(&mut clip, &c.level, sr.hz(), end - start, *converted)?;
             track.playlist_mut().ok_or_else(|| invalid("missing playlist"))?.clips.push(clip);
             report.handles.push(HandleReport { clip: c.name.clone(), before: offset, after: *frames as i64 - source_end });
             previous_end = end;
@@ -376,18 +391,21 @@ pub fn build_session(plan: Plan) -> Result<Imported> {
 }
 
 /// Give `clip` the gain line `level`. One level throughout is the clip's gain; a line that
-/// changes is its gain envelope. The points of a `converted` recording were placed on its own samples: at
-/// the song's rate two can land on one sample, or the last one a sample past the clip.
-fn gain_line(clip: &mut Clip, level: &[LevelPoint], hz: u32, converted: bool) -> Result<()> {
+/// changes is its gain envelope. The points of a recording `converted` from another rate were placed on its own
+/// samples: at the song's rate two can land on one sample, or the last ones a little past the edit, which is `length` long.
+fn gain_line(clip: &mut Clip, level: &[LevelPoint], hz: u32, length: i64, converted: Option<u32>) -> Result<()> {
     if level.len() > level::MAX_POINTS {
         return Err(invalid("clip level has more points than a gain line can have"));
     }
+    // The edit's two ends were each rounded to a sample of the recording, which is up to one of its samples off in all, and
+    // are again to one of the song, as the point itself is: one and a half of those.
+    let past = converted.map_or(0, |from| (2 * i64::from(hz) + 3 * i64::from(from)) / (2 * i64::from(from)));
     let mut line: Vec<(i64, f32)> = Vec::with_capacity(level.len());
     for point in level {
         let mut at = point.at.samples(hz)?;
-        if converted {
-            if at == clip.length.saturating_add(1) {
-                at = clip.length;
+        if converted.is_some() {
+            if at <= length.saturating_add(past) {
+                at = at.min(clip.length);
             }
             if line.last().is_some_and(|(before, _)| *before == at) {
                 // A step: its first point moves to the sample before, when that is free.
@@ -655,6 +673,54 @@ mod tests {
         p.tracks[1].clips[0].level = vec![point(0, 0.0), point(1, -3.0), point(47_999, 0.0), point(48_000, -6.0), point(96_000, -6.0)];
         let s = build_session(p).unwrap().session;
         assert_eq!(s.tracks[1].clips()[0].gain_env, [(0, 0.0), (1, -3.0), (23_999, 0.0), (24_000, -6.0), (48_000, -6.0)]);
+    }
+
+    /// A line that ends with its edit does so in the song too, wherever the edit's ends fall between the samples of the
+    /// recording and of the song. One that goes on after it is still refused.
+    #[test]
+    fn a_gain_line_to_the_end_of_a_converted_edit_fits_it() {
+        for (from, to) in [(44_100, 48_000), (48_000, 44_100), (96_000, 44_100), (32_000, 48_000), (32_000, 192_000)] {
+            for n in 1..400 {
+                let frame = |n: i64| Rational(n * 1001, 30_000);
+                let mut p = plan();
+                p.sample_rate = to;
+                (p.sources[0].sample_rate, p.sources[0].frames) = (from, 480_000);
+                let clip = &mut p.tracks[0].clips[0];
+                (clip.start, clip.end, clip.offset) = (frame(n), frame(n + 11), Rational(0, 1));
+                // As the AAF reader places it: on the recording's samples.
+                let last = clip.end.samples(from).unwrap() - clip.start.samples(from).unwrap();
+                let point = |at, db| LevelPoint { at: Rational(at, i64::from(from)), db };
+                clip.level = vec![point(0, 0.0), point(last - 1, -3.0), point(last, -6.0)];
+                let mut late = clip.level.clone();
+                late[2] = point(last + 10, -6.0);
+                let s = build_session(p).unwrap_or_else(|e| panic!("{from} to {to}, {n}: {e}")).session;
+                let clip = &s.tracks[0].clips()[0];
+                let (at, db) = *clip.gain_env.last().unwrap();
+                assert!(at <= clip.length && db == -6.0, "{from} to {to}, {n}: {at} of {}", clip.length);
+                let mut p = plan();
+                p.sample_rate = to;
+                (p.sources[0].sample_rate, p.sources[0].frames) = (from, 480_000);
+                let clip = &mut p.tracks[0].clips[0];
+                (clip.start, clip.end, clip.offset, clip.level) = (frame(n), frame(n + 11), Rational(0, 1), late);
+                assert!(build_session(p).is_err(), "{from} to {to}, {n}: a line off the edit came in");
+            }
+        }
+    }
+
+    /// The channels of a track are those of the files that come in with it: one that is left out for its rate has no say.
+    #[test]
+    fn a_track_has_the_channels_of_its_usable_files() {
+        let mut p = song(&[(48_000, false), (48_000, false)], Rational(1, 1), None);
+        p.sources[1].channels = 2;
+        let second = p.tracks.remove(1).clips;
+        p.tracks[0].clips.splice(0..0, second);
+        p.tracks[0].channels = 2;
+        assert!(p.settle_layouts().is_err(), "mono and stereo on one track came in");
+        p.sources[1].sample_rate = 100;
+        p.settle_rate(None);
+        p.settle_layouts().unwrap();
+        assert_eq!((p.tracks[0].channels, p.tracks[0].clips.len()), (1, 1));
+        build_session(p).unwrap();
     }
 
     #[test]
