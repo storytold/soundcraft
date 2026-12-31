@@ -7010,6 +7010,7 @@ name = "soundcraft-ui-egui"
 version = "0.21.0"
 dependencies = [
  "chrono",
+ "craft-aaf",
  "craft-audio",
  "craft-automation",
  "craft-behavior",
