@@ -10,10 +10,16 @@ pub(super) fn same_document(saved: &Session, doc: &Session) -> bool {
         && saved.tracks.iter().zip(&doc.tracks).all(|(saved, doc)| track_values(saved) == track_values(doc))
 }
 
+/// Whether a named value in `edit.values` is navigation/view state rather than saved document state.
+fn is_navigation_value(name: &str) -> bool {
+    name.starts_with("playlist.recent.") || name == crate::cmd::MIDI_HELD_CLIP || name == crate::cmd::view::MIDI_ZOOM_KEY
+}
+
 /// Borrow the settings kept by name. Which playlist a track showed before is not one: it is where Toggle Recent
-/// Playlist goes.
+/// Playlist goes. Nor is the clip the MIDI Editor stays on (it follows the selection), nor the Edit window's MIDI
+/// vertical zoom.
 fn settings(edit: &EditState) -> impl Iterator<Item = (&String, &f64)> {
-    edit.values.iter().filter(|(name, _)| !name.starts_with("playlist.recent."))
+    edit.values.iter().filter(|(name, _)| !is_navigation_value(name))
 }
 
 /// Borrow persistent session fields; track fields are compared separately.
@@ -235,9 +241,8 @@ mod tests {
         to.playhead = from.playhead;
         to.zoom = from.zoom;
         to.zoom_toggle.clone_from(&from.zoom_toggle);
-        let recent = |name: &String| name.starts_with("playlist.recent.");
-        to.values.retain(|name, _| !recent(name));
-        to.values.extend(from.values.iter().filter(|(name, _)| recent(name)).map(|(name, playlist)| (name.clone(), *playlist)));
+        to.values.retain(|name, _| !is_navigation_value(name));
+        to.values.extend(from.values.iter().filter(|(name, _)| is_navigation_value(name)).map(|(name, value)| (name.clone(), *value)));
         for (saved, doc) in saved.tracks.iter().zip(&mut doc.tracks) {
             doc.mixer.record_arm = saved.mixer.record_arm;
             doc.mixer.input_monitor = saved.mixer.input_monitor;
@@ -267,6 +272,7 @@ mod tests {
         doc.edit.zoom.presets = [1.0; 5];
         doc.edit.zoom_toggle = Some(ZoomToggle { samples_per_px: 64.0, scroll: 0, heights: Vec::new() });
         doc.edit.values.insert("playlist.recent.50".into(), 1.0);
+        doc.edit.values.insert(crate::cmd::view::MIDI_ZOOM_KEY.into(), 4.0);
         check(&saved, &doc, true, "navigation");
     }
 

@@ -24,6 +24,7 @@ pub(crate) use choice::{command, menu};
 pub(crate) enum Window {
     Dynamics,
     Equalizer,
+    SingleBand,
     Gate,
     DeEsser,
 }
@@ -35,7 +36,7 @@ impl Window {
             Self::Dynamics => Some(&COMPRESSOR),
             Self::Gate => Some(&GATE),
             Self::DeEsser => Some(&DE_ESSER),
-            Self::Equalizer => None,
+            Self::Equalizer | Self::SingleBand => None,
         }
     }
 
@@ -46,6 +47,7 @@ impl Window {
             Self::Gate => &[(14.0, false), (25.0, false), (25.0, true)],
             Self::DeEsser => &[(25.0, false), (25.0, true)],
             Self::Equalizer => &[(18.0, false), (20.0, false), (22.0, true), (12.0, true), (22.0, false), (12.0, false)],
+            Self::SingleBand => &[(25.0, true), (25.0, false), (13.0, true), (15.0, false)],
         }
     }
 }
@@ -135,6 +137,10 @@ impl Picture {
             (Art::Wear(Window::Equalizer), false, true) => art!("wear-eq-metal-light"),
             (Art::Wear(Window::Equalizer), true, false) => art!("wear-eq-hardware-dark"),
             (Art::Wear(Window::Equalizer), true, true) => art!("wear-eq-hardware-light"),
+            (Art::Wear(Window::SingleBand), false, false) => art!("wear-eq1-metal-dark"),
+            (Art::Wear(Window::SingleBand), false, true) => art!("wear-eq1-metal-light"),
+            (Art::Wear(Window::SingleBand), true, false) => art!("wear-eq1-hardware-dark"),
+            (Art::Wear(Window::SingleBand), true, true) => art!("wear-eq1-hardware-light"),
             (Art::Wear(Window::Gate), false, false) => art!("wear-gate-metal-dark"),
             (Art::Wear(Window::Gate), false, true) => art!("wear-gate-metal-light"),
             (Art::Wear(Window::Gate), true, false) => art!("wear-gate-hardware-dark"),
@@ -865,6 +871,7 @@ mod tests {
                 Art::Edge,
                 Art::Wear(Window::Dynamics),
                 Art::Wear(Window::Equalizer),
+                Art::Wear(Window::SingleBand),
                 Art::Wear(Window::Gate),
                 Art::Wear(Window::DeEsser),
                 Art::Meter { wide: false },

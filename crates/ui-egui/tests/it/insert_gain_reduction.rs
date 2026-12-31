@@ -54,7 +54,11 @@ fn each_compressor_window_shows_its_own_gain_reduction() {
     assert!(before.1 > after.1 && after.1 > -60.0, "{before:?} {after:?}");
     // Nothing plays, so it comes to rest.
     h.state_mut().ui.plugin_windows = vec![(vox, 0)];
-    h.run_steps(300);
+    // The meters fall by the clock, a quarter of a second a frame at most: five seconds, however fast the frames come.
+    for _ in 0..20 {
+        h.state_mut().advance_test_clock(std::time::Duration::from_millis(250));
+        h.step();
+    }
     assert_eq!(shown(&h), Some(("0.0 dB".into(), 0.0)));
     assert_eq!(meter(&h, "In level"), Some(("−∞ dB".into(), -60.0)));
 }
