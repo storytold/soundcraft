@@ -80,6 +80,8 @@ struct EndedPass {
     device_channels: usize,
     /// The audio device skipped while it recorded a take.
     skipped: bool,
+    /// As [`TakeEnd::followed`](crate::TakeEnd::followed).
+    followed: Option<((Range, Range), Range)>,
 }
 
 /// A pass whose files a thread is finishing, and where it says it is done.
@@ -518,11 +520,27 @@ impl SoundApp {
         let cued = std::mem::take(&mut self.selection_cued);
         let follows = follow_insertion && !cued;
         if follows {
-            self.engine.follow_playback(self.engine.transport.position);
+            let at = self.engine.transport.position;
+            let edit = &self.engine.session().edit;
+            let covered = (edit.selection, edit.timeline_selection);
+            if let Some(followed) = self.late_take_followed() {
+                *followed = Some((covered, Range::point(at)));
+            }
+            self.engine.follow_playback(at);
         }
         self.edit_layout.stopped = after_playback.then_some((scroll, self.engine.transport.position));
         self.edit_layout.follow_hold = false;
         follows
+    }
+
+    /// Where a take that is placed after Stop, from its tail or once its files are finished, keeps the selections Stop
+    /// moves ([`TakeEnd::followed`](crate::TakeEnd::followed)).
+    fn late_take_followed(&mut self) -> Option<&mut Option<((Range, Range), Range)>> {
+        match (&mut self.take_tail, &mut self.finishing) {
+            (Some(tail), _) => Some(&mut tail.end.followed),
+            (None, Some(finishing)) => Some(&mut finishing.ended.followed),
+            (None, None) => None,
+        }
     }
 
     /// Stop, with `rest` asked for right after it. A move among those set the insertion when its command ran, before
@@ -549,6 +567,9 @@ impl SoundApp {
         if self.stop_play_following()
             && let Some((at, false)) = moved
         {
+            if let Some((_, left)) = self.late_take_followed().and_then(Option::as_mut) {
+                *left = Range::point(at);
+            }
             self.engine.follow_playback(at);
         }
     }
@@ -585,6 +606,8 @@ impl SoundApp {
         // would replace that plan, and with it where the take goes. Refused before anything
         // starts: the recorder, MIDI, the transport, the autosave and the session stay as they are.
         if let Some(in_media) = self.take_plan.as_ref().map(|plan| plan.in_media_folder()) {
+            // The refusal replaces the stop message in every case, so don't repeat it inside the retry's error.
+            self.stopped_take = None;
             let why = crate::localization::text(if in_media {
                 "Cannot record: the last take couldn't be read from its Media Folder and is still waiting to be placed."
             } else {
@@ -742,6 +765,8 @@ impl SoundApp {
         // A pass started: an audio device problem said before it no longer holds the status line,
         // so a MIDI device lost during this pass is said.
         self.audio_problem = None;
+        // Nor does the message of an earlier stopped take hold the line while a new pass records.
+        self.stopped_take = None;
         self.record_selection = Some(soundcraft_engine::playback_range(self.engine.session()));
         // A selection kept from an earlier pass that was punched out on the fly is not this one's.
         self.selection_cued = false;
@@ -1135,6 +1160,7 @@ impl SoundApp {
     fn end_record_pass(&mut self, midi_pass: Option<u64>, cut: bool, unasked: bool) {
         self.engine.transport.recording = false;
         self.stop_note.clear();
+        self.stopped_take = None;
         // A selection to play made during the pass (a drag in the track area, while linked) stays after Stop.
         if self.record_selection.take().is_some_and(|at_start| at_start != soundcraft_engine::playback_range(self.engine.session())) {
             self.selection_cued = true;
@@ -1167,6 +1193,7 @@ impl SoundApp {
             reached: self.punch_reached,
             stopped_at,
             unasked: false,
+            followed: None,
         }
     }
 
@@ -1289,7 +1316,7 @@ impl SoundApp {
     /// The rest of `finish_recording`, once the input has taken in all the punch needs; the take
     /// is placed by the record offset in effect at the punch-out.
     fn complete_take(&mut self, end: TakeEnd) {
-        let TakeEnd { midi_pass, play_loop, record_offset, offset_set, cut, reached, stopped_at, unasked } = end;
+        let TakeEnd { midi_pass, play_loop, record_offset, offset_set, cut, reached, stopped_at, unasked, followed } = end;
         // The audio input stops taking in first: waiting for the MIDI below would otherwise add
         // what the input hears meanwhile to the audio takes. No input device is open when the
         // pass was MIDI only.
@@ -1387,6 +1414,7 @@ impl SoundApp {
             device_channels,
             // A bus take is made inside the mix: a device that skips leaves no hole in it.
             skipped: std::mem::take(&mut self.take_skipped) && from_device,
+            followed,
         };
         // The files of a long take in a Media Folder are read whole to finish them: that is done
         // off this thread, and the pass is placed after it. Its plan stays autosaved until then.
@@ -1538,6 +1566,7 @@ impl SoundApp {
             take_inputs,
             device_channels,
             skipped,
+            followed,
         } = ended;
         self.autosaved_rev = 0;
         self.take_unsaved = false;
@@ -1595,7 +1624,10 @@ impl SoundApp {
         // this one (an automation pass continues the step on top of the history).
         if !ids.is_empty() || midi_clips > 0 {
             self.engine.end_merge();
-            self.engine.note_pass();
+            match followed {
+                Some((covered, left)) => self.engine.note_late_pass(covered, left),
+                None => self.engine.note_pass(),
+            }
         }
         let kept_for_offset = std::mem::take(&mut placed.kept_for_offset);
         let offset_kept = (!kept_for_offset.is_empty()).then(|| self.offset_kept_status(&kept_for_offset, offset_set));
@@ -3533,6 +3565,57 @@ mod tests {
         }
     }
 
+    /// A long take is placed after Stop moved the selection along (Insertion Follows Playback), like one in its tail. Its Undo
+    /// goes back to the range it covered all the same, and Redo to where Stop left it.
+    #[test]
+    fn undo_of_a_long_take_finished_after_stop_goes_back_to_its_range() {
+        use soundcraft_engine::io::{Recording, Take};
+        let dir = std::env::temp_dir().join(format!("soundcraft-long-take-undo-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let media = dir.join("Stage");
+        std::fs::create_dir_all(&media).unwrap();
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        app.autosave_dir = Some(dir.join("Autosave"));
+        app.run("media.configure", json!({"enabled": true, "folders": [media], "record_to": media})).unwrap();
+        app.run("track.new", json!({"count": 1, "format": "mono"})).unwrap();
+        let track = app.engine.session().tracks[0].id;
+        let take = soundcraft_engine::io::take_into(&media, std::path::Path::new("Vox_01.wav"));
+        let frames = FINISH_IN_BACKGROUND / 4;
+        let header = soundcraft_engine::io::take_header(&take, 48_000, 1, frames).unwrap();
+        let len = header.len() as u64 + frames * 4;
+        std::fs::write(&take, header).unwrap();
+        std::fs::OpenOptions::new().write(true).open(&take).unwrap().set_len(len).unwrap();
+        app.take_plan = Some(Recording {
+            start: 0,
+            pass: None,
+            punch: None,
+            placement_offset: 0,
+            record_offset: 0,
+            rate: 48_000,
+            takes: vec![Take { track, path: take, channels: 1, bus: false }],
+            new_playlists: false,
+            placed: Vec::new(),
+        });
+        app.start_play(0, None, None);
+        app.engine.transport.recording = true;
+        app.engine.transport.position = 96_000;
+        let (range, stopped) = (Range::new(48_000, 480_000), Range::point(96_000));
+        let edit = &mut app.engine.session_mut().edit;
+        (edit.selection, edit.timeline_selection, edit.insertion_follows_playback) = (range, range, true);
+        app.stop_play();
+        assert!(app.finishing.is_some());
+        assert_eq!(soundcraft_engine::playback_range(app.engine.session()), stopped, "Stop takes the insertion along");
+        app.finish_waiting_pass();
+        assert_eq!(app.engine.session().track(track).unwrap().clips().len(), 1);
+        for (id, at) in [("edit.undo", range), ("edit.redo", stopped), ("edit.undo", range)] {
+            app.run(id, json!({})).unwrap();
+            assert_eq!(soundcraft_engine::playback_range(app.engine.session()), at, "{id}");
+        }
+        app.close_autosave();
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A long loop take finished in the background follows the rule of the stop that ended it: cut off before the middle of
     /// its first pass it is kept, stopped there by the user it isn't. When it can't be read by then, it waits, and the
     /// status says why the recording ended too.
@@ -4249,6 +4332,99 @@ mod tests {
         assert_eq!(announced, after);
     }
 
+    /// An app whose take couldn't be read back when `input_failed` ended the recording.
+    fn app_stopped_by_disk_with_unread_take(name: &str, autosaves: bool) -> (SoundApp, std::path::PathBuf) {
+        use soundcraft_engine::io::{Recording, Take, take_into};
+        use soundcraft_playback::record::Trouble;
+        let dir = std::env::temp_dir().join(format!("soundcraft-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (media, root) = (dir.join("Stage"), dir.join("Autosave"));
+        std::fs::create_dir_all(&media).unwrap();
+        if !autosaves {
+            std::fs::write(&root, b"a file where the folder goes").unwrap();
+        }
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        app.autosave_dir = Some(root);
+        app.run("media.configure", json!({"enabled": true, "folders": [media], "record_to": media})).unwrap();
+        app.run("track.new", json!({"count": 1, "format": "mono"})).unwrap();
+        let track = app.engine.session().tracks[0].id;
+        let path = take_into(&media, std::path::Path::new("Vox_01.wav"));
+        app.take_plan = Some(Recording {
+            start: 0,
+            pass: None,
+            punch: None,
+            placement_offset: 0,
+            record_offset: 0,
+            rate: 48_000,
+            takes: vec![Take { track, path, channels: 1, bus: false }],
+            new_playlists: false,
+            placed: Vec::new(),
+        });
+        app.start_play(0, None, None);
+        app.engine.transport.recording = true;
+        app.input_failed(Trouble::Disk("The disk is full.".into()));
+        assert!(app.ui.status.starts_with("Recording stopped") && app.ui.status.contains(take_unread(true)), "{}", app.ui.status);
+        (app, dir)
+    }
+
+    /// Pressing Record while an unread take waits after a failed autosave retries the save and reports
+    /// "Autosave failed" once, without repeating the stop message inside the refusal.
+    #[test]
+    fn record_refused_for_an_unread_take_reports_autosave_failure_once() {
+        let (mut app, dir) = app_stopped_by_disk_with_unread_take("record-retry-unread", false);
+        assert!(app.take_unsaved && app.ui.status.matches("Autosave failed").count() == 1, "{}", app.ui.status);
+        app.start_recording(None);
+        let status = app.ui.status.clone();
+        app.close_autosave();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(status.starts_with("Cannot record:"), "{status}");
+        assert!(!status.contains("Recording stopped"), "{status}");
+        assert_eq!(status.matches("Autosave failed").count(), 1, "{status}");
+    }
+
+    /// When an unread take's autosave works at an automatic stop, then fails, then works again, the trailing
+    /// failure text is dropped and not announced. When the autosave failed at the stop and worked later,
+    /// `stopped_take` is updated too so a subsequent failure still keeps the "Recording stopped" message.
+    #[test]
+    fn waiting_take_saved_clears_a_later_autosave_failure_and_keeps_stopped_take_in_sync() {
+        // Worked at stop -> failed later -> worked again.
+        let (mut app, dir) = app_stopped_by_disk_with_unread_take("saved-again-unread", true);
+        let stopped = app.ui.status.clone();
+        assert!(!app.take_unsaved && !stopped.contains("Autosave failed"), "{stopped}");
+        let root = app.autosave_dir.clone().unwrap();
+        std::fs::remove_dir_all(&root).unwrap();
+        std::fs::write(&root, b"blocked").unwrap();
+        assert!(!app.write_autosave());
+        let failed = app.ui.status.clone();
+        assert!(app.take_unsaved && failed.starts_with(&stopped) && failed.contains("Autosave failed"), "{failed}");
+        std::fs::remove_file(&root).unwrap();
+        app.queue_autosave(root.clone());
+        app.autosaver.as_ref().unwrap().flush().unwrap();
+        app.autosave_changes();
+        let (recovered, announced) = (app.ui.status.clone(), app.ui.announcement.clone());
+        app.close_autosave();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(recovered, stopped, "trailing failure text should be dropped");
+        assert!(!announced.contains("Autosave failed") && !recovered.contains("Autosave failed"), "{recovered} / {announced}");
+
+        // Failed at stop -> worked later -> failed again.
+        let (mut app, dir) = app_stopped_by_disk_with_unread_take("saved-then-failed-unread", false);
+        let root = app.autosave_dir.clone().unwrap();
+        std::fs::remove_file(&root).unwrap();
+        app.queue_autosave(root.clone());
+        app.autosaver.as_ref().unwrap().flush().unwrap();
+        app.autosave_changes();
+        let saved = app.ui.status.clone();
+        assert!(!app.take_unsaved && !saved.contains("Autosave failed") && !saved.contains("before you quit"), "{saved}");
+        std::fs::remove_dir_all(&root).unwrap();
+        std::fs::write(&root, b"blocked").unwrap();
+        assert!(!app.write_autosave());
+        let failed_again = app.ui.status.clone();
+        app.close_autosave();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(failed_again.starts_with("Recording stopped") && failed_again.contains("Autosave failed"), "{failed_again}");
+    }
+
     /// An older autosave that works while the one with the take's plan is still to come leaves the notice alone: quitting
     /// isn't safe before the plan is on disk.
     #[test]
@@ -4816,6 +4992,47 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(placed, 1, "the take is kept");
         assert!(app.ui.status.starts_with("Playback stopped"), "{}", app.ui.status);
+    }
+
+    /// The take of a punch still in its tail is placed before a command goes to the background: placed
+    /// later, it would cost that command its result.
+    #[test]
+    fn a_command_in_the_background_comes_after_the_take_of_a_punch() {
+        let dir = std::env::temp_dir().join(format!("soundcraft-work-in-tail-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("Take_01.wav");
+        write_wav(&path, 96_000);
+        let mut app = app_punching(-480);
+        app.engine.transport.recording = false;
+        app.run("track.new", json!({"name": "Vocal", "format": "mono"})).unwrap();
+        app.run("track.new", json!({"name": "Long", "format": "mono"})).unwrap();
+        let s = app.engine.session_mut();
+        let (vocal, long) = (s.tracks[0].id, s.tracks[1].id);
+        let len = 48_000 * 20;
+        let audio = craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.25; len]] };
+        let source = soundcraft_engine::io::add_source(s, "Long", audio, None, soundcraft_model::FileFormat::Wav);
+        let clip = s.new_clip_id();
+        s.track_mut(long).unwrap().playlist_mut().unwrap().clips.push(soundcraft_model::Clip::audio(clip, "Long", source, 0, 0, len as i64));
+        s.edit.selected_clips = vec![clip];
+        s.edit.selected_tracks = vec![long];
+        app.engine.transport.recording = true;
+        app.engine.transport.position = 72_000;
+        app.take_plan.as_mut().unwrap().takes = vec![soundcraft_engine::io::Take { track: vocal, path, channels: 1, bus: false }];
+        app.engine.transport_requests.push(TransportRequest::Record);
+        app.handle_transport(0.0);
+        assert!(app.take_tail.is_some(), "punched out");
+        app.work.wait = std::time::Duration::ZERO;
+        let shift = json!({"process": "pitch_shift", "params": {"semitones": 3.0}});
+        crate::work::run(&mut app, "audiosuite.process", shift).unwrap();
+        app.advance_test_clock(std::time::Duration::from_millis(20));
+        app.poll_take_tail();
+        while app.work.busy() {
+            crate::work::step(&mut app, &egui::Context::default());
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(app.engine.session().track(vocal).unwrap().clips().len(), 1, "the take is kept");
+        assert!(app.engine.session().track(long).unwrap().clips()[0].source() != Some(source), "{}", app.ui.status);
     }
 
     /// An input that went away during the tail gives the take nothing more: the take is finished
@@ -6869,6 +7086,13 @@ mod tests {
     /// A punch 48 000-96 000 at `record_offset`, the input having delivered `packets` packets of
     /// 480 frames from the record start, stopped at the punch end.
     fn app_stopped_after_packets(name: &str, record_offset: Samples, packets: usize) -> (SoundApp, TrackId, std::path::PathBuf) {
+        let (mut app, track, dir) = app_after_packets(name, record_offset, packets);
+        app.stop_play();
+        (app, track, dir)
+    }
+
+    /// [`app_stopped_after_packets`] before its Stop.
+    fn app_after_packets(name: &str, record_offset: Samples, packets: usize) -> (SoundApp, TrackId, std::path::PathBuf) {
         let dir = std::env::temp_dir().join(format!("soundcraft-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -6908,8 +7132,78 @@ mod tests {
             feed_packet(&app);
         }
         app.advance_test_clock(std::time::Duration::ZERO);
-        app.stop_play();
         (app, track, dir)
+    }
+
+    /// The take of a punch in its tail is placed after Stop moved the selection along (Insertion Follows Playback). Its Undo
+    /// goes back to the range it covered all the same, and Redo to where Stop left it, also when Stop is pressed twice. A
+    /// range marked during the tail stays.
+    #[test]
+    fn undo_of_a_take_placed_after_its_tail_goes_back_to_the_punch_range() {
+        let (range, stopped, other) = (Range::new(48_000, 96_000), Range::point(96_000), Range::new(480_000, 960_000));
+        for (linked, marked) in [(true, None), (false, None), (false, Some(other))] {
+            let (mut app, _, dir) = app_after_packets("tail-undo", -142, 100);
+            let edit = &mut app.engine.session_mut().edit;
+            (edit.selection, edit.timeline_selection) = (range, range);
+            (edit.link_timeline_edit, edit.insertion_follows_playback) = (linked, true);
+            app.stop_play();
+            app.stop_play();
+            assert!(app.take_tail.is_some());
+            assert_eq!(soundcraft_engine::playback_range(app.engine.session()), stopped, "Stop takes the insertion along");
+            if let Some(r) = marked {
+                app.run("edit.select", json!({"start": r.start, "end": r.end, "timeline": true})).unwrap();
+            }
+            finish_tail(&mut app);
+            for (id, at) in [("edit.undo", range), ("edit.redo", stopped), ("edit.undo", range)] {
+                app.run(id, json!({})).unwrap();
+                let at = marked.unwrap_or(at);
+                assert_eq!(soundcraft_engine::playback_range(app.engine.session()), at, "{id}, linked: {linked}, marked: {marked:?}");
+            }
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    /// So does a range marked in the Edit window alone, while the selections aren't linked. The timeline goes back to the punch.
+    #[test]
+    fn undo_of_a_take_placed_after_its_tail_keeps_an_edit_selection_made_meanwhile() {
+        let (range, stopped, other) = (Range::new(48_000, 96_000), Range::point(96_000), Range::new(480_000, 960_000));
+        let (mut app, _, dir) = app_after_packets("tail-undo-edit", -142, 100);
+        let edit = &mut app.engine.session_mut().edit;
+        (edit.selection, edit.timeline_selection) = (range, range);
+        (edit.link_timeline_edit, edit.insertion_follows_playback) = (false, true);
+        app.stop_play();
+        app.run("edit.select", json!({"start": other.start, "end": other.end})).unwrap();
+        assert!(app.take_tail.is_some());
+        finish_tail(&mut app);
+        for (id, at) in [("edit.undo", range), ("edit.redo", stopped), ("edit.undo", range)] {
+            app.run(id, json!({})).unwrap();
+            let edit = &app.engine.session().edit;
+            assert_eq!((edit.selection, edit.timeline_selection), (other, at), "{id}");
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Stop and a locate inside the punch range handled in the same frame while the take is in its tail:
+    /// Stop follows playback twice, and Undo still goes back to the punch range rather than the locate point.
+    #[test]
+    fn undo_after_stop_and_locate_inside_the_punch_in_one_frame_goes_back_to_the_punch() {
+        let (range, located) = (Range::new(48_000, 96_000), 60_000);
+        let (mut app, _, dir) = app_after_packets("tail-undo-locate", -142, 100);
+        let edit = &mut app.engine.session_mut().edit;
+        (edit.selection, edit.timeline_selection) = (range, range);
+        (edit.link_timeline_edit, edit.insertion_follows_playback) = (true, true);
+        app.engine.transport_requests.push(TransportRequest::Stop);
+        app.engine.transport_requests.push(TransportRequest::Locate(located));
+        app.handle_transport(0.0);
+        assert!(app.take_tail.is_some());
+        assert_eq!(soundcraft_engine::playback_range(app.engine.session()), Range::point(located));
+        finish_tail(&mut app);
+        for (id, at) in [("edit.undo", range), ("edit.redo", Range::point(located)), ("edit.undo", range)] {
+            app.run(id, json!({})).unwrap();
+            let edit = &app.engine.session().edit;
+            assert_eq!((edit.selection, edit.timeline_selection), (at, at), "{id}");
+        }
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// With no round trip to wait for (no latency reported, record offset 0, no compensation), a

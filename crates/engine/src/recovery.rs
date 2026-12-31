@@ -124,6 +124,23 @@ impl Recovery {
             self.settle();
         }
     }
+
+    /// Wait for the newest autosaved changes to be written (retrying once on failure when an
+    /// autosaver is running), and return the autosave folder holding them or the error.
+    pub fn flush(&mut self) -> std::result::Result<Option<PathBuf>, String> {
+        if self.keeper != Keeper::Commands {
+            return Ok(None);
+        }
+        if self.saver.is_some() {
+            self.write_last();
+        } else {
+            self.check();
+        }
+        if let Some(why) = &self.error {
+            return Err(why.clone());
+        }
+        Ok(self.saver.as_ref().map(|(folder, _)| folder.clone()))
+    }
 }
 
 impl Drop for Recovery {
