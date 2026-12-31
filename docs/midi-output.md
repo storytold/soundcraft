@@ -197,6 +197,28 @@ you play it. This is MIDI Thru (Options › MIDI Thru, on by default), as in an 
   hold a key the clips just released there, or struck again there (the Note-Off that goes out
   before their Note-On comes back the same way), your note ends with the clips' echo. `ui.inspect`
   counts these echoes (`midi_output_status.thru.echoes_dropped`).
+- The same check can take a real message for an echo. When a keyboard is the input and the output
+  of one device and does not echo, a key, pedal or controller value you play within 20 ms of
+  SoundCraft sending the very same bytes to that device (through MIDI Thru, or from the clips also
+  while MIDI Thru is off) is taken for the echo of what was sent: what MIDI Thru sent is then
+  neither played nor recorded, and the clips' is neither played nor recorded on the track that
+  plays them, nor sent on through MIDI Thru unless it is a release. A repeated key or a controller sweeping back and
+  forth on the channel the track sends on is the usual case. To avoid it, connect the keyboard you
+  play and the synth you send to as two devices (a separate port or interface each), so that
+  nothing from the keyboard is ever taken for an echo.
+- When more waits on a device's line than the check keeps track of (over 512 messages to that
+  device still waiting for their echo, or a burst that takes longer than about half a second to
+  come back), an echo can come back after SoundCraft stopped expecting it. So that it does not go
+  round again, MIDI Thru then sends on nothing but releases from that device's inputs until the
+  line has caught up: until something sent after that comes back, or the device has been quiet for
+  20 ms, and for half a second at most. What you play there meanwhile still plays the instrument
+  and is recorded. A keyboard that is input and output of one device can see this pause after a
+  chase of over 512 controllers to it, while you keep a controller or pressure moving; a line
+  more than half a second behind is beyond what the check covers.
+- SoundCraft gives the first 32 input names it sees after it starts a place in its list. A device
+  that comes after them reaches only tracks whose input is All devices, and MIDI Thru does not
+  send it on: without a name, its echoes could not be told from what you play. The MIDI Keyboard
+  window is always sent on: nothing echoes it.
 - Input from another device is never taken for an echo: a keyboard on the same channel as the
   synth it plays can repeat a key, a pad or a controller value as fast as it likes. SoundCraft
   tells devices apart by name: an input and an output with the same name (apart from a number
