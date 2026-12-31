@@ -233,9 +233,9 @@ folder, and no autosave, with `SOUNDCRAFT_NO_PREFS`, or for a Nightly `soundcraf
 root, one that is also inside a read root when there is one; otherwise the work is kept, but the
 session can't read it back. That folder goes when nothing is in it.
 
-When an autosave fails, it is tried again with later calls (every two seconds at most) and when the
-session ends, and
-`autosave_error` says why, in `session.recovery.list` and in `inspect_session`. `autosaving` is false
+When an autosave fails, it is tried again by itself (after five seconds, then less and less often, up to
+every two minutes), with later calls (every two seconds at most) and when the session ends, and
+`autosave_error` says why until a later call sees it written, in `session.recovery.list` and in `inspect_session`. `autosaving` is false
 when there is nowhere to write. `soundcraft-cli run` and `script` don't autosave.
 
 In the open window the commands do what its recovery question does, and the status line reports

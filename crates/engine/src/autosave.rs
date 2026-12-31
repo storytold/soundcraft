@@ -987,6 +987,10 @@ const INTERVAL: Duration = Duration::from_secs(1);
 const STOPPED: &str = "the autosave thread stopped";
 /// How long a plugin may take to give its settings before the session is copied for recovery.
 const ANSWER_TIME: Duration = Duration::from_secs(10);
+/// How long after a failed write it is tried again, with nothing new to write. Twice as long after each further failure,
+/// up to [`RETRY_LIMIT`]: a try may copy a lot of audio.
+const RETRY: Duration = Duration::from_secs(5);
+const RETRY_LIMIT: Duration = Duration::from_secs(120);
 
 /// Writes autosaves on a thread of its own, so the UI never waits on the disk.
 pub struct Autosaver {
@@ -1157,6 +1161,8 @@ struct Snapshot {
 
 enum Job {
     Write(Arc<Session>, Option<String>, Option<(Recording, bool)>),
+    /// As `Write`, but after a failure it waits for the next try.
+    WriteNext(Arc<Session>, Option<String>),
     /// Plugins are being asked for their settings.
     Watch(Arc<Mutex<Reading>>),
     /// This plugin gives its settings after all, or is to be asked again.
@@ -1174,6 +1180,10 @@ impl Autosaver {
 
     /// As [`Autosaver::new`], giving a plugin `answer_time` to give its settings (see [`Autosaver::watch`]).
     pub fn with_answer_time(root: PathBuf, answer_time: Duration) -> Autosaver {
+        Autosaver::start(root, answer_time, RETRY)
+    }
+
+    pub(crate) fn start(root: PathBuf, answer_time: Duration, retry_time: Duration) -> Autosaver {
         let (tx, rx) = channel();
         let failure = Arc::new(Mutex::new(None));
         let worked = Arc::new(AtomicBool::new(false));
@@ -1192,6 +1202,8 @@ impl Autosaver {
             take_folders: Vec::new(),
             last: None,
             written: Ok(()),
+            retry_time,
+            retry: None,
             answer_time,
             reading: None,
             owed_note: None,
@@ -1222,6 +1234,13 @@ impl Autosaver {
     pub fn write_plan(&self, session: Arc<Session>, origin: Option<String>, recording: Option<Recording>, stopped: bool) {
         self.handed.fetch_add(1, Ordering::Relaxed);
         self.send(Job::Write(session, origin, recording.map(|r| (r, stopped))));
+    }
+
+    /// [`Self::write`], but after a write that failed it doesn't try again at once: the next try, which comes by itself,
+    /// writes `session`.
+    pub(crate) fn write_next(&self, session: Arc<Session>, origin: Option<String>) {
+        self.handed.fetch_add(1, Ordering::Relaxed);
+        self.send(Job::WriteNext(session, origin));
     }
 
     /// The plugins of `session` are asked for their settings from now on. When one takes too long, the session is written
@@ -1338,6 +1357,10 @@ struct Writer {
     last: Option<Instant>,
     /// How the newest write into the open folder went, for `Flush`.
     written: std::result::Result<(), String>,
+    /// How long after a failed write it is tried again the first time.
+    retry_time: Duration,
+    /// When the newest write failed, and how long after that it is tried again.
+    retry: Option<(Instant, Duration)>,
     answer_time: Duration,
     /// The settings being read, and the plugin the last recovery copy was made for.
     reading: Option<(Arc<Mutex<Reading>>, Option<Slot>)>,
@@ -1350,10 +1373,10 @@ impl Writer {
     fn run(mut self, jobs: &Receiver<Job>) {
         loop {
             let wait = match (&self.pending, self.last) {
-                // A failed autosave retains at most the latest edit. Retry only on a new
-                // edit, an explicit flush or shutdown, never in a background retry loop.
                 (None, _) => Duration::MAX,
-                (Some(_), _) if self.written.is_err() => Duration::MAX,
+                // A failed autosave retains at most the latest edit. A new edit, a flush or shutdown
+                // tries it at once; without one it is tried less and less often.
+                (Some(_), _) if self.written.is_err() => self.retry.map_or(Duration::ZERO, |(failed, wait)| wait.saturating_sub(failed.elapsed())),
                 (Some(_), last) => last.map_or(Duration::ZERO, |t| INTERVAL.saturating_sub(t.elapsed())),
             };
             let wait = wait.min(self.copy_unanswered()).min(self.write_owed_note());
@@ -1366,10 +1389,16 @@ impl Writer {
                     }
                     self.pending = Some(Snapshot { session, origin, recording, unanswered: None });
                     self.written = Ok(());
+                    self.retry = None;
+                }
+                Ok(Job::WriteNext(session, origin)) => {
+                    self.received += 1;
+                    self.pending = Some(Snapshot { session, origin, recording: None, unanswered: None });
                 }
                 Ok(Job::Watch(reading)) => self.reading = Some((reading, None)),
                 Ok(Job::Answers(id)) => self.list_unanswering(&id, false),
                 Ok(Job::Flush(reply)) => {
+                    self.retry = None;
                     self.write_pending();
                     let _ = reply.send(self.written.clone());
                 }
@@ -1404,6 +1433,9 @@ impl Writer {
                     }
                 }
                 Err(RecvTimeoutError::Timeout) if self.written.is_ok() && self.last.is_none_or(|t| t.elapsed() >= INTERVAL) => self.write_pending(),
+                Err(RecvTimeoutError::Timeout) if self.written.is_err() && self.retry.is_none_or(|(failed, wait)| failed.elapsed() >= wait) => {
+                    self.write_pending();
+                }
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => {
                     self.write_pending();
@@ -1473,6 +1505,7 @@ impl Writer {
             self.note_take_folder(&session.name, origin.as_deref());
         }
         self.pending = Some(Snapshot { session, origin, recording, unanswered: Some(Unanswered { plugin, track, others }) });
+        self.retry = None;
         self.write_pending();
         if self.written.is_err()
             && let Some((_, copied_for)) = &mut self.reading
@@ -1510,8 +1543,9 @@ impl Writer {
         let Some(Snapshot { session, origin, recording, unanswered }) = self.pending.take() else { return };
         self.last = Some(Instant::now());
         let mut folders_noted = true;
-        // This write goes over the last one: how that went no longer matters.
-        self.failure.lock().unwrap_or_else(PoisonError::into_inner).take();
+        // This write goes over the last one: how that went no longer matters, unless it is tried again and nobody has
+        // heard of it yet.
+        let untold = self.failure.lock().unwrap_or_else(PoisonError::into_inner).take().is_some();
         let written = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<()> {
             // Keep the previous folder and its lock if the drive is temporarily unavailable.
             if !self.folder.as_mut().map(Autosave::ensure_locked).transpose()?.unwrap_or(false) {
@@ -1612,6 +1646,11 @@ impl Writer {
             Ok(written) => written.map_err(|e| e.to_string()),
             Err(_) => Err("internal error (see the log)".into()),
         };
+        let again = self.retry.is_some();
+        self.retry = self.written.is_err().then(|| {
+            let wait = self.retry.map_or(self.retry_time, |(_, wait)| wait.saturating_mul(2).min(RETRY_LIMIT));
+            (Instant::now(), wait)
+        });
         match &self.written {
             Ok(()) if folders_noted => {
                 if let Some(folder) = &self.folder {
@@ -1623,7 +1662,10 @@ impl Writer {
             Ok(()) => {}
             Err(e) => {
                 self.pending = Some(Snapshot { session, origin, recording, unanswered });
-                report(&self.failure, e.clone());
+                // (one that failed again by itself is no news)
+                if untold || !again {
+                    report(&self.failure, e.clone());
+                }
             }
         }
     }
@@ -4573,6 +4615,8 @@ mod tests {
             answer_time: ANSWER_TIME,
             reading: None,
             owed_note: None,
+            retry_time: RETRY,
+            retry: None,
         };
         writer.write_pending();
         writer.written.as_ref().unwrap();
@@ -5689,6 +5733,40 @@ mod tests {
         w.flush().unwrap();
         assert!(w.worked() && w.newest_saved());
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Nothing is edited after the write that failed, and nobody waits for it. A session that is closed isn't written
+    /// any more.
+    #[test]
+    fn a_failed_write_is_tried_again_by_itself() {
+        for closed in [false, true] {
+            let dir = Gone(folder(&format!("autosave-by-itself-{closed}")));
+            let root = dir.0.join("Autosave");
+            let mut e = Engine::default();
+            record(&mut e, 0.5);
+            // A file where the folder goes.
+            std::fs::create_dir_all(&dir.0).unwrap();
+            std::fs::write(&root, b"a file where the folder goes").unwrap();
+            let w = Autosaver::start(root.clone(), ANSWER_TIME, Duration::from_millis(20));
+            w.write(e.session_arc(), None, None);
+            wait_for(|| w.failure().is_some());
+            // Long enough for more tries, which say nothing new.
+            std::thread::sleep(Duration::from_millis(300));
+            assert_eq!(w.failure(), None);
+            assert!(!w.newest_saved());
+            if closed {
+                w.close(false);
+                w.flush().unwrap();
+            }
+            std::fs::remove_file(&root).unwrap();
+            if closed {
+                std::thread::sleep(Duration::from_millis(800));
+                assert!(!root.exists());
+            } else {
+                wait_for(|| w.newest_saved());
+                assert!(w.worked());
+            }
+        }
     }
 
     #[test]
@@ -7625,6 +7703,8 @@ mod tests {
                 take_folders: Vec::new(),
                 last: None,
                 written: Ok(()),
+                retry_time: RETRY,
+                retry: None,
                 answer_time: ANSWER_TIME,
                 reading: None,
                 owed_note: None,
