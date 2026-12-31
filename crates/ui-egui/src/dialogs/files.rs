@@ -1,23 +1,19 @@
 use super::{Dialog, SoundApp, Value, json};
 
 /// When `id` would close a session with unsaved changes, ask first; true when the question is
-/// open instead. During a pass there is nothing to ask: `id` is refused, and the take goes on. A
-/// plugin editor change the session hasn't taken yet counts as a change (`SoundApp::has_unsaved_changes`):
-/// Save reads its state, and closing without the question would drop it with the autosave.
+/// open instead. What was last changed in a plugin's own window counts as a change: Save reads its state, and closing
+/// without the question would drop it with the autosave. During a pass there is nothing to ask: `id` is refused, and
+/// the take goes on.
 pub fn ask_to_save(app: &mut SoundApp, id: &str, params: &Value) -> bool {
-    ask_before_replacing(app, id, params, false)
-}
-
-/// [`ask_to_save`], also asking about a session without unsaved changes when a plugin holds an
-/// edit the session couldn't take (`unread`).
-pub(crate) fn ask_before_replacing(app: &mut SoundApp, id: &str, params: &Value, unread: bool) -> bool {
     if !matches!(id, "session.new" | "session.open" | "session.close" | "session.revert" | "app.quit" | OPEN_PENDING)
         || soundcraft_engine::find_command(id).is_some_and(|c| (c.enabled)(&app.engine).is_err())
     {
         return false;
     }
-    // Refused while another session is being opened: the command says so, there is nothing to ask.
-    if id != "app.quit" && (app.opening.busy() || (app.remote_request && app.opening.pending())) {
+    if id == "app.quit" {
+        crate::work::cancel(app);
+    } else if app.opening.busy() || (app.remote_request && app.opening.pending()) {
+        // Refused while another session is being opened: the command says so, there is nothing to ask.
         return false;
     }
     // Refused during a pass, by the command or by who asks: the question would end the take.
@@ -25,8 +21,20 @@ pub(crate) fn ask_before_replacing(app: &mut SoundApp, id: &str, params: &Value,
         return false;
     }
     app.settle_take_tail();
-    if !unread && !app.has_unsaved_changes() {
-        return false;
+    if !app.engine.is_dirty() {
+        // Without a player there is nothing left to read a waiting change from: it counts as it is.
+        let unreadable = app.player.is_none() && !app.editor_states.is_empty();
+        // An insert edit an export held back, or one not polled yet, reaches the session first.
+        app.apply_last_editor_edits();
+        if !app.engine.is_dirty() && (app.has_unsaved_changes() || !app.unstored_plugins.is_empty()) {
+            // A plugin changed in its own window: the session takes that change now. One that can't be read is asked about.
+            // (Another plugin that can't be read but reported no change isn't a reason to ask.)
+            app.capture_plugin_states();
+        }
+        if !app.engine.is_dirty() && app.unstored_plugins.is_empty() && !unreadable {
+            app.editor_states.clear();
+            return false;
+        }
     }
     app.dialogs.set(Dialog::SaveChanges { then: (id.into(), params.clone()) });
     true

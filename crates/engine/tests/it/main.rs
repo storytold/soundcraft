@@ -78,3 +78,4 @@ mod width_pan;
 
 #[cfg(any(unix, windows))]
 mod media_relink;
+mod track_bounce;
