@@ -3,7 +3,10 @@
 use crate::SoundApp;
 use egui::{RichText, ScrollArea};
 use serde_json::{Value, json};
-use std::sync::mpsc::{self, Receiver};
+use soundcraft_engine::aaf::{AafImport, AafRead};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, TryRecvError};
 
 pub struct ImportState {
     pub open: bool,
@@ -22,9 +25,29 @@ pub struct ImportState {
     offset: String,
     error: Option<String>,
     busy: Option<Receiver<Result<Value, String>>>,
-    pending: bool,
+    /// Boxed: it holds a whole session, and this window's state is part of the app, which is built on the stack.
+    importing: Option<Box<Importing>>,
+    /// Import or Stop was pressed with the keyboard, and the other one takes its place.
+    move_focus: bool,
     report: Option<Value>,
 }
+
+/// An import whose audio is being read, for the session that was open when it began.
+struct Importing {
+    params: Value,
+    session: u64,
+    stop: Arc<AtomicBool>,
+    rx: Receiver<Result<AafRead, String>>,
+    /// The audio is read, and playback or a drag has to end first.
+    read: Option<AafRead>,
+}
+
+impl Drop for Importing {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+}
+
 impl Default for ImportState {
     fn default() -> Self {
         Self {
@@ -41,7 +64,8 @@ impl Default for ImportState {
             offset: "0".into(),
             error: None,
             busy: None,
-            pending: false,
+            importing: None,
+            move_focus: false,
             report: None,
         }
     }
@@ -72,10 +96,14 @@ impl ImportState {
     fn invalidate(&mut self) {
         self.preview = None;
         self.busy = None;
+        self.importing = None;
         self.error = None;
     }
+    fn idle(&self) -> bool {
+        self.busy.is_none() && self.importing.is_none()
+    }
     pub fn inspect(&self) -> Value {
-        json!({"open":self.open,"path":self.path,"media_dir":self.media_dir,"busy":self.busy.is_some(),"preview":self.preview,"selected":self.selected,"markers":self.markers,"error":self.error,"report":self.report})
+        json!({"open":self.open,"path":self.path,"media_dir":self.media_dir,"busy":self.busy.is_some(),"importing":self.importing.is_some(),"preview":self.preview,"selected":self.selected,"markers":self.markers,"error":self.error,"report":self.report})
     }
     #[cfg(not(target_arch = "wasm32"))]
     fn analyze(&mut self, ctx: &egui::Context, engine: &soundcraft_engine::Engine) {
@@ -91,7 +119,8 @@ impl ImportState {
             params["composition"] = json!(self.composition);
         }
         let roots = soundcraft_engine::file_access::current();
-        let mut reader = soundcraft_engine::Engine::default();
+        // With the session, whose sample rate the plan goes by when something is in it.
+        let mut reader = soundcraft_engine::Engine::new(engine.session().clone());
         #[cfg(any(unix, windows))]
         {
             reader.set_media_catalog(engine.media_catalog.clone());
@@ -125,6 +154,93 @@ pub fn command(app: &mut SoundApp, p: &Value) -> Result<Value, String> {
     Ok(app.aaf_import.inspect())
 }
 
+/// Checks the import, then reads its audio off the UI thread. [`finish_import`] adds the tracks.
+fn start_import(state: &mut ImportState, app: &mut SoundApp, ctx: &egui::Context) {
+    let indices: Vec<_> = state.selected.iter().enumerate().filter_map(|(i, on)| on.then_some(i)).collect();
+    let params = json!({"plan":state.preview.as_ref().and_then(|v|v.get("plan")),"media_dir":state.media_dir,"selected":indices,"media":"copy","mapping":if state.absolute{"absolute"}else{"relative"},"offset_samples":state.offset.parse::<i64>().ok(),"markers":state.markers});
+    state.error = None;
+    let import = match AafImport::new(&app.engine, &params) {
+        Ok(import) => import,
+        Err(e) => {
+            state.error = Some(e.to_string());
+            return;
+        }
+    };
+    let (tx, rx) = mpsc::channel();
+    let stop = Arc::new(AtomicBool::new(false));
+    let (stopped, ctx) = (Arc::clone(&stop), ctx.clone());
+    let work = move || {
+        let _ = tx.send(import.run(|| stopped.load(Ordering::Relaxed)).map_err(|e| e.to_string()));
+        ctx.request_repaint();
+    };
+    match std::thread::Builder::new().name("aaf-import".into()).spawn(work) {
+        Ok(_) => state.importing = Some(Box::new(Importing { params, session: app.engine.session_serial(), stop, rx, read: None })),
+        // No thread to spare: import the old way rather than not at all.
+        Err(_) => add_tracks(state, app, params),
+    }
+}
+
+/// Adds the tracks of an import whose audio is read.
+fn finish_import(state: &mut ImportState, app: &mut SoundApp) {
+    let Some(importing) = &mut state.importing else { return };
+    if importing.session != app.engine.session_serial() {
+        state.importing = None;
+        state.error = Some(crate::localization::text("Another session was opened, so nothing was imported.").to_owned());
+        return;
+    }
+    if importing.read.is_none() {
+        match importing.rx.try_recv() {
+            Ok(Ok(read)) => importing.read = Some(read),
+            Err(TryRecvError::Empty) => return,
+            Ok(Err(e)) => {
+                state.importing = None;
+                state.error = Some(e);
+                return;
+            }
+            Err(TryRecvError::Disconnected) => {
+                state.importing = None;
+                state.error = Some("AAF reader stopped unexpectedly".into());
+                return;
+            }
+        }
+    }
+    // A drag holds the session as it was when it began, for Undo: let it end first.
+    if app.gesture.is_some() || app.engine.transport.playing || app.engine.transport.recording {
+        return;
+    }
+    let Some(read) = importing.read.take() else { return };
+    let params = std::mem::take(&mut importing.params);
+    state.importing = None;
+    app.engine.offer_aaf(read);
+    add_tracks(state, app, params);
+}
+
+fn add_tracks(state: &mut ImportState, app: &mut SoundApp, params: Value) {
+    let imported = app.run("file.import_aaf", params);
+    // A refused import leaves its audio with the engine.
+    app.engine.drop_offered_imports();
+    match imported {
+        Ok(v) => {
+            state.report = Some(v);
+            state.open = false;
+            let offline = offline(state.report.as_ref()).len();
+            app.ui.say(if offline > 0 {
+                crate::localized_format!("AAF imported, with {n} recording(s) offline.", n = offline)
+            } else {
+                "AAF imported as new editable tracks. Save the session to collect copied media.".into()
+            });
+        }
+        Err(e) => state.error = Some(e),
+    }
+}
+
+/// Gives up an import that is reading. Nothing was added to the session yet.
+fn stop_import(state: &mut ImportState, app: &mut SoundApp) {
+    if state.importing.take().is_some() {
+        app.ui.say(crate::localization::text("AAF import stopped. Nothing was added.").to_owned());
+    }
+}
+
 pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
     let mut state = std::mem::take(&mut app.aaf_import);
     if let Some(rx) = &state.busy {
@@ -152,23 +268,9 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
             }
         }
     }
-    if state.pending {
-        state.pending = false;
-        let indices: Vec<_> = state.selected.iter().enumerate().filter_map(|(i, on)| on.then_some(i)).collect();
-        let params = json!({"plan":state.preview.as_ref().and_then(|v|v.get("plan")),"media_dir":state.media_dir,"selected":indices,"media":"copy","mapping":if state.absolute{"absolute"}else{"relative"},"offset_samples":state.offset.parse::<i64>().ok(),"markers":state.markers});
-        match app.run("file.import_aaf", params) {
-            Ok(v) => {
-                state.report = Some(v);
-                state.open = false;
-                let offline = offline(state.report.as_ref()).len();
-                app.ui.say(if offline > 0 {
-                    crate::localized_format!("AAF imported, with {n} recording(s) offline.", n = offline)
-                } else {
-                    "AAF imported as new editable tracks. Save the session to collect copied media.".into()
-                });
-            }
-            Err(e) => state.error = Some(e),
-        }
+    finish_import(&mut state, app);
+    if state.importing.is_some() {
+        ctx.request_repaint_after(std::time::Duration::from_millis(50));
     }
     if state.open {
         let mut open = true;
@@ -186,7 +288,7 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
                     let before = state.path.clone();
                     let edited = ui
                         .add_enabled(
-                            state.busy.is_none(),
+                            state.idle(),
                             egui::TextEdit::singleline(&mut state.path).desired_width((ui.available_width() - 200.0).max(200.0)),
                         )
                         .labelled_by(label.id)
@@ -194,7 +296,7 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
                     if edited {
                         state.path_edited(&before);
                     }
-                    if ui.add_enabled(state.busy.is_none(), egui::Button::new("Browse…")).clicked()
+                    if ui.add_enabled(state.idle(), egui::Button::new("Browse…")).clicked()
                         && let Some(path) = app.services.pick_open.as_ref().and_then(|pick| pick("file.import_aaf", &["aaf", "omf"]))
                     {
                         match crate::dialogs::unicode(&path) {
@@ -203,7 +305,7 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
                         }
                     }
                     if ui
-                        .add_enabled(state.busy.is_none() && !state.path.is_empty() && !state.media_dir.is_empty(), egui::Button::new("Analyze AAF"))
+                        .add_enabled(state.idle() && !state.path.is_empty() && !state.media_dir.is_empty(), egui::Button::new("Analyze AAF"))
                         .clicked()
                     {
                         state.analyze(ctx, &app.engine);
@@ -224,8 +326,8 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
                             .find(|(_, id)| *id == state.composition)
                             .map_or("Choose one…".to_string(), |(n, _)| n.clone());
                         // Locked while analyzing, so a finished analysis always matches the selection.
-                        ui.add_enabled_ui(state.busy.is_none(), |ui| {
-                            egui::ComboBox::from_id_salt("aaf_composition")
+                        ui.add_enabled_ui(state.idle(), |ui| {
+                            crate::widgets::value_box(egui::ComboBox::from_id_salt("aaf_composition"))
                                 .selected_text(current)
                                 .show_ui(ui, |ui| {
                                     for (name, id) in &state.compositions {
@@ -248,6 +350,10 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
                 let embedded = preview.as_ref().is_some_and(|p| p["plan"].get("embedded_aaf").is_some());
                 let linked = preview.as_ref().and_then(|p| p["linked"].as_u64()).unwrap_or(0);
                 ui.horizontal_top(|ui| {
+                    // The import that is running was started with what is chosen here.
+                    if state.importing.is_some() {
+                        ui.disable();
+                    }
                 ui.vertical(|ui| {
                     ui.set_width(300.0);
                     ui.group(|ui| {
@@ -266,8 +372,8 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
                         ui.label(RichText::new("Media Options").strong());
                         if !embedded {
                         let label=ui.label(if linked>0 {crate::localization::text("Locate source files in:")} else {"Locate source WAV files in:"});
-                        if ui.add_enabled(state.busy.is_none(),egui::TextEdit::singleline(&mut state.media_dir).desired_width(275.0)).labelled_by(label.id).changed(){state.preview=None;}
-                        if ui.add_enabled(state.busy.is_none(),egui::Button::new("Choose media folder…")).clicked()
+                        if ui.add_enabled(state.idle(),egui::TextEdit::singleline(&mut state.media_dir).desired_width(275.0)).labelled_by(label.id).changed(){state.preview=None;}
+                        if ui.add_enabled(state.idle(),egui::Button::new("Choose media folder…")).clicked()
                             && let Some(dir)=app.services.pick_folder.as_ref().and_then(|pick|pick(std::path::Path::new(&state.media_dir))){
                             match crate::dialogs::unicode(&dir) { Ok(d)=>{state.media_dir=d.to_string();state.invalidate();} Err(e)=>state.error=Some(e.to_string()) }
                         }
@@ -284,7 +390,7 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
                         crate::widgets::radio_value(ui, &mut state.absolute,false,"Relative to session start");
                         ui.horizontal(|ui|{let label=ui.label("Offset (samples)");ui.add(egui::TextEdit::singleline(&mut state.offset).desired_width(110.0)).labelled_by(label.id);});
                         ui.small(format!("Destination: {} Hz • {} fps",app.engine.session().sample_rate.hz(),app.engine.session().frame_rate.label()));
-                        ui.small("An empty destination adopts the source rate and timecode. No sample-rate conversion.");
+                        ui.small("An empty destination adopts the source rate and timecode. Files at another rate are converted.");
                     });
                     ui.add_space(8.0);
                     ui.label(RichText::new("Initial import scope").strong());
@@ -336,29 +442,43 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
                 ui.separator();
                 ui.horizontal(|ui| {
                     if ui.button("Cancel").clicked() {
+                        stop_import(&mut state, app);
                         state.open = false;
                     }
+                    let stopped = !app.engine.transport.playing && !app.engine.transport.recording;
                     let ready = state.preview.is_some()
-                        && state.busy.is_none()
+                        && state.idle()
                         && state.selected.iter().any(|x| *x)
                         && state.offset.parse::<i64>().is_ok()
-                        && !app.engine.transport.playing
-                        && !app.engine.transport.recording;
-                    if ui.add_enabled(ready, egui::Button::new("Import")).clicked() {
-                        state.pending = true;
-                        ctx.request_repaint();
+                        && stopped;
+                    let import = ui.add_enabled(ready, egui::Button::new("Import"));
+                    if import.clicked() {
+                        state.move_focus = import.has_focus();
+                        start_import(&mut state, app, ctx);
+                    } else if ready && std::mem::take(&mut state.move_focus) {
+                        import.request_focus();
                     }
-                    if app.engine.transport.playing || app.engine.transport.recording {
-                        ui.label("Stop transport before importing.");
-                    }
-                    if state.pending {
+                    if state.importing.is_some() {
                         ui.spinner();
-                        ui.label("Preparing media and new tracks…");
+                        let note = ui.label("Preparing media and new tracks…");
+                        ui.ctx().accesskit_node_builder(note.id, |node| node.set_live(egui::accesskit::Live::Polite));
+                        let stop = ui.button(crate::localization::text("Stop"));
+                        if stop.clicked() {
+                            state.move_focus = stop.has_focus();
+                            stop_import(&mut state, app);
+                        } else if std::mem::take(&mut state.move_focus) {
+                            stop.request_focus();
+                        }
+                    }
+                    // Last, so it comes and goes without taking the focus from Stop.
+                    if !stopped {
+                        ui.label("Stop transport before importing.");
                     }
                 });
             },
         );
         if !open {
+            stop_import(&mut state, app);
             state.open = false;
         }
     }
@@ -536,6 +656,76 @@ mod tests {
         h.run_steps(3);
         assert!(!h.state().aaf_import.markers);
     }
+    /// Import leaves the window working while the audio is read. Stop gives it up; otherwise the tracks come
+    /// in once playback has stopped, or not at all when another session was opened meanwhile.
+    #[test]
+    fn an_import_reads_in_the_background_and_can_be_stopped() {
+        use egui_kittest::kittest::Queryable;
+        let dir = tempfile::tempdir().unwrap();
+        let wav = dir.path().join("Take.wav");
+        let audio = craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.25; 48_000]] };
+        let options = craft_audio::EncodeOptions::new(craft_audio::EncodeFormat::Wav);
+        std::fs::write(&wav, craft_audio::encode(&audio, &options).unwrap()).unwrap();
+        let plan = json!({"schema_version":1,"name":"Song","sample_rate":48000,"timecode_start":[0,1],"frame_rate":{"rate":[25,1],"drop":false},"warnings":[],
+            "sources":[{"key":"take","name":"Take","path":std::fs::canonicalize(&wav).unwrap(),"channels":1,"frames":48000,"sample_rate":48000}],
+            "tracks":[{"name":"Vocal","channels":1,"clips":[{"name":"Take","source":"take","start":[0,1],"end":[1,1],"offset":[0,1]}]}]});
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        app.aaf_import.open = true;
+        app.aaf_import.media_dir = dir.path().display().to_string();
+        app.aaf_import.preview = Some(json!({"plan": plan, "tracks": [{"name": "Vocal", "channels": 1, "clips": 1}]}));
+        app.aaf_import.selected = vec![true];
+        let mut h = egui_kittest::Harness::builder()
+            .with_context_setup(crate::framework::install_headless)
+            .with_size(egui::vec2(1400.0, 900.0))
+            .build_ui_state(|ui, app: &mut SoundApp| show(app, ui.ctx()), app);
+        let settle = |h: &mut egui_kittest::Harness<SoundApp>, until: &dyn Fn(&SoundApp) -> bool| {
+            let begun = std::time::Instant::now();
+            while !until(h.state()) {
+                assert!(begun.elapsed().as_secs() < 60, "never got there");
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                h.step();
+            }
+        };
+        let drag = || Some(crate::Gesture::SendFader { track: soundcraft_model::TrackId(1), slot: 0 });
+        h.run_steps(2);
+        // Held back by a drag, or playback, the import stays where Stop can be pressed.
+        h.state_mut().gesture = drag();
+        h.get_by_label("Import").focus();
+        h.step();
+        h.key_press(egui::Key::Enter);
+        h.step();
+        settle(&mut h, &|app| app.aaf_import.importing.as_ref().is_some_and(|i| i.read.is_some()));
+        h.state_mut().gesture = None;
+        h.state_mut().engine.transport.playing = true;
+        h.run_steps(2);
+        assert!(h.unnamed_widgets().is_empty(), "{}", h.unnamed_widgets().join("\n"));
+        assert!(h.get_by_label("Stop").is_focused(), "the keyboard follows the button");
+        assert!(h.state().engine.session().tracks.is_empty());
+        h.key_press(egui::Key::Enter);
+        h.run_steps(2);
+        assert!(h.state().aaf_import.importing.is_none() && h.state().aaf_import.open);
+        assert!(h.state().ui.status.contains("stopped"), "{}", h.state().ui.status);
+        h.state_mut().engine.transport.playing = false;
+        h.run_steps(2);
+        assert!(h.state().engine.session().tracks.is_empty() && h.get_by_label("Import").is_focused());
+
+        // Another session was opened while it read.
+        h.state_mut().gesture = drag();
+        h.state_mut().aaf_import.markers = false;
+        h.get_by_label("Import").click();
+        h.step();
+        assert_eq!(h.state().aaf_import.importing.as_ref().unwrap().params["markers"], json!(false), "left out when not wanted");
+        h.state_mut().engine = soundcraft_engine::Engine::default();
+        h.state_mut().gesture = None;
+        settle(&mut h, &|app| app.aaf_import.importing.is_none());
+        assert!(h.state().engine.session().tracks.is_empty() && h.state().aaf_import.error.is_some());
+
+        h.get_by_label("Import").click();
+        h.step();
+        settle(&mut h, &|app| !app.aaf_import.open);
+        assert_eq!(h.state().engine.session().tracks[0].name, "Vocal");
+        assert!(h.state().aaf_import.report.is_some());
+    }
     #[test]
     fn menu_opens_preview_but_programmatic_import_does_not_open_a_dialog() {
         let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
@@ -544,5 +734,92 @@ mod tests {
         crate::menus::invoke_menu(&mut app, "file.import_aaf", "File > Import > Session Data...");
         assert!(app.aaf_import.open);
         assert!(app.engine.session().tracks.is_empty());
+    }
+
+    /// A 48 kHz session with a track in it takes a song whose files are mostly at 44.1 kHz.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_song_analyzed_in_the_window_goes_by_the_sample_rate_of_the_session() {
+        use craft_aaf::model::{CClip, CItem, CKind, CTrack, Composition, Document, Source};
+        use craft_aaf::time::{FrameRate, Tick};
+        use egui_kittest::kittest::Queryable;
+        use soundcraft_model::{ChannelFormat, Session, TrackKind};
+        let dir = tempfile::tempdir().unwrap();
+        let (mut sources, mut tracks) = (Vec::new(), Vec::new());
+        for (i, rate) in [44_100u32, 44_100, 48_000].into_iter().enumerate() {
+            let path = dir.path().join(format!("Take {i}.wav"));
+            let audio = craft_audio::AudioBuffer { sample_rate: rate, channels: vec![vec![0.25; rate as usize]] };
+            std::fs::write(&path, craft_audio::encode(&audio, &craft_audio::EncodeOptions::new(craft_audio::EncodeFormat::Wav)).unwrap()).unwrap();
+            sources.push(Source {
+                key: format!("item:{i}"),
+                name: format!("Take {i}"),
+                kind: CKind::Sound,
+                path: Some(path.display().to_string()),
+                channel: None,
+                channels: 1,
+                file_channels: 1,
+                width: 0,
+                height: 0,
+                frame_rate: FrameRate::FPS_25,
+                sample_rate: rate,
+                bits: 24,
+                length: Tick::from_units(1, 1),
+                offset: Tick::ZERO,
+                start_tc: None,
+                tc_rate: FrameRate::FPS_25,
+                markers: Vec::new(),
+                embedded: None,
+                nested: None,
+            });
+            let clip = CClip { len: Tick::from_units(10, 25), source: i, start: Tick::ZERO, gain: None, name: String::new() };
+            let number = i as u32 + 1;
+            tracks.push(CTrack { kind: CKind::Sound, name: format!("A{number}"), number, channels: 1, items: vec![CItem::Clip(clip)] });
+        }
+        let song = Composition {
+            name: "Song".into(),
+            aaf_mob_id: None,
+            rate: FrameRate::FPS_25,
+            sample_rate: 48_000,
+            width: 1920,
+            height: 1080,
+            start_tc: 0,
+            drop: false,
+            tracks,
+            markers: Vec::new(),
+        };
+        let identity = craft_aaf::Identity { company: "Craft", product: "soundcraft tests", version: "1", platform: "test", product_id: [1; 16] };
+        let options = craft_aaf::aaf::WriteOptions { identity, small_sectors: false };
+        let doc = Document { compositions: vec![song], sources, ..Default::default() };
+        let file = dir.path().join("Song.aaf");
+        std::fs::write(&file, craft_aaf::aaf::write(&doc, &options, &mut craft_aaf::Report::default()).unwrap()).unwrap();
+
+        let mut session = Session::new("Mix", soundcraft_time::SampleRate::HZ_48000);
+        session.add_track(TrackKind::Audio, ChannelFormat::Mono, Some("Guide"));
+        let mut app = SoundApp::new(soundcraft_engine::Engine::new(session), None, crate::Services::default());
+        command(&mut app, &json!({"path": file, "media_dir": dir.path()})).unwrap();
+        let mut h = egui_kittest::Harness::builder()
+            .with_context_setup(crate::framework::install_headless)
+            .with_size(egui::vec2(1400.0, 900.0))
+            .build_ui_state(|ui, app: &mut SoundApp| show(app, ui.ctx()), app);
+        h.run_steps(2);
+        h.get_by_label("Analyze AAF").click();
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        loop {
+            h.run_steps(1);
+            if h.state().aaf_import.preview.is_some() || h.state().aaf_import.error.is_some() || std::time::Instant::now() > until {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(h.state().aaf_import.preview.as_ref().map(|p| p["sample_rate"].clone()), Some(json!(48_000)), "{:?}", h.state().aaf_import.error);
+        h.run_steps(1);
+        h.get_by_label("Import").click();
+        h.run_steps(2);
+        while h.state().aaf_import.importing.is_some() && std::time::Instant::now() < until {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            h.run_steps(1);
+        }
+        let app = h.state();
+        assert_eq!((app.aaf_import.error.as_deref(), app.engine.session().tracks.len()), (None, 4));
     }
 }

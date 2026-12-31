@@ -100,7 +100,7 @@ fn draw_adds_notes_and_erase_removes_them_by_click_and_by_drag() {
     }
     let body = ctx.data(|d| d.get_temp::<Rect>(Id::unique("soundcraft-midi-body"))).unwrap();
     let (a, m, b) =
-        (pos2(body.left() + 200.0, body.top() + 60.0), pos2(body.left() + 300.0, body.top() + 60.0), pos2(body.left() + 400.0, body.top() + 60.0));
+        (pos2(body.left() + 200.0, body.top() + 130.0), pos2(body.left() + 300.0, body.top() + 130.0), pos2(body.left() + 400.0, body.top() + 130.0));
     for at in [a, m, b] {
         click(&ctx, &mut app, at);
     }
@@ -172,7 +172,7 @@ fn an_erase_drag_ends_when_a_command_replaces_or_adds_a_note() {
         frame(&ctx, &mut app, vec![]);
     }
     let body = ctx.data(|d| d.get_temp::<Rect>(Id::unique("soundcraft-midi-body"))).unwrap();
-    let at = |x: f32| pos2(body.left() + x, body.top() + 60.0);
+    let at = |x: f32| pos2(body.left() + x, body.top() + 130.0);
     app.run("midi.editor_tool", json!({"tool": "draw"})).unwrap();
     for x in [200.0, 300.0, 400.0] {
         click(&ctx, &mut app, at(x));
@@ -260,7 +260,7 @@ fn an_erase_drag_is_dropped_when_the_clip_changes_under_it() {
         frame(&ctx, &mut app, vec![]);
     }
     let body = ctx.data(|d| d.get_temp::<Rect>(Id::unique("soundcraft-midi-body"))).unwrap();
-    let at = |x: f32| pos2(body.left() + x, body.top() + 60.0);
+    let at = |x: f32| pos2(body.left() + x, body.top() + 130.0);
     app.run("midi.editor_tool", json!({"tool": "draw"})).unwrap();
     for x in [200.0, 300.0, 400.0] {
         click(&ctx, &mut app, at(x));
@@ -375,14 +375,7 @@ fn at_its_narrowest_the_editor_keeps_every_toolbar_control_whole_and_clickable()
         .find(|l| l.starts_with("Grid: "))
         .expect("the Grid menu is there");
     // Each control, and what a click on it shows: the notes changing, or its menu opening.
-    let controls: [(&str, Option<&str>); 6] = [
-        ("Actions", Some("Legato")),
-        (grid.as_str(), Some("Triplet")),
-        ("Vel −10", None),
-        ("Vel +10", None),
-        ("Quantize", None),
-        ("Quantize options", Some("Quantize at 50% strength")),
-    ];
+    let controls: [(&str, Option<&str>); 3] = [("Actions", Some("Legato")), (grid.as_str(), Some("Triplet")), ("Quantize", None)];
     let real_click = |h: &mut Harness<'_, SoundApp>, at: Pos2| {
         h.event(Event::PointerMoved(at));
         h.run_steps(1);
@@ -407,13 +400,17 @@ fn at_its_narrowest_the_editor_keeps_every_toolbar_control_whole_and_clickable()
             }
         }
     }
-    // An item of the Actions menu runs from there too.
-    let actions = h.get_by_role_and_label(Role::Button, "Actions").rect();
-    real_click(&mut h, actions.center());
-    let legato = h.get_by_label("Legato").rect();
-    let before = app_notes(h.state(), clip);
-    real_click(&mut h, legato.center());
-    assert_ne!(app_notes(h.state(), clip), before, "Legato from the Actions menu runs");
+    // Items of the Actions menu run from there too.
+    for item in ["Vel −10", "Vel +10", "Legato"] {
+        h.state_mut().midi.selected = vec![0, 1];
+        h.run_steps(1);
+        let actions = h.get_by_role_and_label(Role::Button, "Actions").rect();
+        real_click(&mut h, actions.center());
+        let r = h.get_by_label(item).rect();
+        let before = app_notes(h.state(), clip);
+        real_click(&mut h, r.center());
+        assert_ne!(app_notes(h.state(), clip), before, "{item} from the Actions menu runs");
+    }
 }
 
 fn app_notes(app: &SoundApp, clip: u64) -> serde_json::Value {
@@ -439,7 +436,7 @@ fn escape_drops_a_note_move_or_trim() {
         frame(&ctx, &mut app, vec![]);
     }
     let body = ctx.data(|d| d.get_temp::<Rect>(Id::unique("soundcraft-midi-body"))).unwrap();
-    let at = pos2(body.left() + 300.0, body.top() + 60.0);
+    let at = pos2(body.left() + 300.0, body.top() + 130.0);
     click(&ctx, &mut app, at);
     app.run("midi.editor_tool", json!({"tool": "select"})).unwrap();
     frame(&ctx, &mut app, vec![]);

@@ -1,4 +1,5 @@
 use super::args::McpArgs;
+use super::devices::ClientInput;
 use super::error::CliError;
 use soundcraft_automation::agents::{self, LiveConfig};
 use soundcraft_automation::{ControlTarget, Headless, Remote, mcp::Server};
@@ -42,12 +43,11 @@ Settings › AI Agents › Let AI agents use this window; with it, the ArtCraft 
 /// Serves on the process's real stdin and stdout; only the notes go to `err`.
 pub(crate) fn mcp(args: &McpArgs, err: &mut dyn Write) -> Result<(), CliError> {
     let Setup { connect, demo, roots, live } = setup(args)?;
-    let stdin = std::io::stdin();
     let stdout = std::io::stdout();
     let served = if let Some(target) = connect {
         outln!(err, "{CONNECT_DEPRECATED}");
         let mut s = Server::new(Remote::control(&target, None));
-        s.serve(stdin.lock(), stdout.lock())
+        s.serve(std::io::stdin().lock(), stdout.lock())
     } else if let Some(config_dir) = live {
         // Every call looks for the open window first; a headless session on the way is confined
         // per call (to the agent folders while agents are let in), never the whole process.
@@ -60,13 +60,13 @@ pub(crate) fn mcp(args: &McpArgs, err: &mut dyn Write) -> Result<(), CliError> {
                 let mut e = Engine::default();
                 super::session::with_user_settings(&mut e);
                 e.recovery.keeper = Keeper::Commands;
-                Ok(Headless::new(e))
+                Ok(Headless::new(e).with_devices(super::devices::for_mcp()))
             }),
         );
         cfg.when_closed = args.when_closed;
         cfg.launch = agents::launcher();
         let mut s = Server::new(agents::live(cfg));
-        s.serve(stdin.lock(), stdout.lock())
+        s.serve(ClientInput::stdin().map_err(CliError::Serve)?, stdout.lock())
     } else {
         // `--demo` is the operator's own choice, made before the roots come into force.
         let mut e = if demo { soundcraft_engine::demo::demo_engine() } else { Engine::default() };
@@ -75,7 +75,7 @@ pub(crate) fn mcp(args: &McpArgs, err: &mut dyn Write) -> Result<(), CliError> {
         super::session::with_user_settings(&mut e);
         // An agent's session can run for hours: a crash or a closed client must not lose its work.
         e.recovery.keeper = Keeper::Commands;
-        let mut h = Headless::new(e);
+        let mut h = Headless::new(e).with_devices(super::devices::for_mcp());
         if let Some(roots) = roots {
             // Every thread of this process, not only the server's: nothing reaches past the roots.
             file_access::confine_process(roots.clone());
@@ -83,7 +83,7 @@ pub(crate) fn mcp(args: &McpArgs, err: &mut dyn Write) -> Result<(), CliError> {
             h = h.with_automation_roots(Some(roots));
         }
         let mut s = Server::new(h);
-        s.serve(stdin.lock(), stdout.lock())
+        s.serve(ClientInput::stdin().map_err(CliError::Serve)?, stdout.lock())
     };
     served.map_err(CliError::Serve)
 }

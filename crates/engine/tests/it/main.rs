@@ -1,5 +1,6 @@
 //! Integration tests, built as one test binary: each file is a module.
 
+mod aaf_export;
 mod armed_input_monitoring;
 mod automation_follows_slip;
 mod autosave_kill;
@@ -49,6 +50,7 @@ mod muted_clip_audio;
 mod muted_midi_export;
 mod new_track_rows;
 mod paste_tracks;
+mod patterns;
 mod playlist_copies;
 mod plugin_presets;
 #[cfg(windows)]
@@ -77,3 +79,4 @@ mod width_pan;
 
 #[cfg(any(unix, windows))]
 mod media_relink;
+mod track_bounce;

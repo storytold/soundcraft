@@ -415,7 +415,7 @@ struct ClipGeom<'a> {
     /// How the clip meets its neighbours in its playlist (see [`clip_cuts`]).
     cut: ClipCut,
     /// The pitch range a MIDI clip's notes are drawn across (see [`midi_pitch_span`]).
-    pitches: (u8, u8),
+    pitches: (i16, i16),
     /// The x span drawn in the selected colours: the whole clip when it is selected, the part the
     /// time selection covers when it covers only part, else none. Muted and dimmed clips keep
     /// their own look, so it is none for them.
@@ -476,9 +476,9 @@ pub(super) const GAIN_LINE_ALPHA: u8 = 170;
 
 /// The lowest and highest pitch the lane shows for `notes`, worked out once per clip and frame: theirs
 /// with a little room, or two octaves around middle C when there are none.
-fn midi_pitch_span<'a>(notes: impl Iterator<Item = &'a soundcraft_midi::Note>) -> (u8, u8) {
+fn midi_pitch_span<'a>(notes: impl Iterator<Item = &'a soundcraft_midi::Note>) -> (i16, i16) {
     let (lo, hi) = notes.fold((127u8, 0u8), |(lo, hi), n| (lo.min(n.pitch), hi.max(n.pitch)));
-    if lo > hi { (48, 72) } else { (lo.saturating_sub(2), hi.saturating_add(2)) }
+    if lo > hi { (48, 72) } else { (i16::from(lo) - 2, i16::from(hi) + 2) }
 }
 
 /// Publish a settled clip under its lane's passive list without adding a pointer or focus target.
@@ -678,13 +678,10 @@ fn draw_clip_content(cl: &ClipLane<'_>, clip: &Clip, g: &ClipGeom<'_>) {
                     }
                 }
             } else {
-                text_pill(
+                missing_pill(
                     &painter.with_clip_rect(painter.clip_rect().intersect(body_r)),
-                    body_r.center(),
-                    Align2::CENTER_CENTER,
+                    body_r,
                     crate::localization::text("media offline").to_owned(),
-                    regular(10.0),
-                    Color32::WHITE,
                 );
             }
         }
@@ -704,13 +701,19 @@ fn draw_midi_notes(
     body_r: Rect,
     span: Range,
     notes: &[&[soundcraft_midi::Note]],
-    (lo, hi): (u8, u8),
+    (lo, hi): (i16, i16),
     wave: Color32,
     selected: bool,
 ) {
     let crate::waveform::Canvas { painter: p, s, tl } = canvas;
     let vis = p.clip_rect();
-    let range = f32::from(hi.saturating_sub(lo).max(1));
+    let base_range = f32::from((hi - lo).max(1));
+    let mid = f32::from(lo) + base_range * 0.5;
+    let zoom = soundcraft_engine::midi_zoom(&s.edit);
+    let eff_range = (base_range / zoom).max(1.0);
+    let eff_lo = mid - eff_range * 0.5;
+    let max_nh = (6.0 * zoom).clamp(6.0, 12.0);
+    let nh = ((body_r.height() - 6.0) / eff_range).clamp(1.5, max_nh);
     let base = s.tempo.samples_to_ticks(span.start, s.sample_rate);
     // A note is drawn at least 2 points wide, so one ending up to 2 points before `vis` may still reach
     // into it. A note's ends round to the nearest sample, so the window reaches one sample further each
@@ -728,8 +731,10 @@ fn draw_midi_notes(
         if nx1 < vis.min.x || nx0 > vis.max.x {
             continue;
         }
-        let y = body_r.max.y - 3.0 - (f32::from(n.pitch.saturating_sub(lo)) / range) * (body_r.height() - 6.0);
-        let nh = ((body_r.height() - 6.0) / range).clamp(1.5, 6.0);
+        let y = body_r.max.y - 3.0 - ((f32::from(n.pitch) - eff_lo) / eff_range) * (body_r.height() - 6.0);
+        if y + nh * 0.5 < vis.min.y || y - nh * 0.5 > vis.max.y {
+            continue;
+        }
         let vcol = if crate::theme::is_light() {
             Color32::from_rgb(20, 20 + n.velocity, 40)
         } else {
@@ -1040,12 +1045,22 @@ pub(super) const PILL_BG: Color32 = Color32::from_black_alpha(150);
 /// The FX mark's pale yellow, light enough for 4.5:1 on the pill.
 pub(super) const FX_MARK: Color32 = Color32::from_rgb(255, 240, 150);
 
+/// Says in the middle of `body` that a clip's file is missing, on the theme's red so it stands out from the clip.
+pub(crate) fn missing_pill(painter: &egui::Painter, body: Rect, text: String) {
+    let t = Tokens::current();
+    pill(painter, body.center(), Align2::CENTER_CENTER, text, regular(10.0), t.missing_text, t.missing);
+}
+
 /// `text` in `ink` on a dark pill like the name's, placed by `align` at `at`, so it reads on any
 /// clip body.
-fn text_pill(painter: &egui::Painter, at: Pos2, align: Align2, text: String, font: egui::FontId, ink: Color32) {
+pub(crate) fn text_pill(painter: &egui::Painter, at: Pos2, align: Align2, text: String, font: egui::FontId, ink: Color32) {
+    pill(painter, at, align, text, font, ink, PILL_BG);
+}
+
+fn pill(painter: &egui::Painter, at: Pos2, align: Align2, text: String, font: egui::FontId, ink: Color32, ground: Color32) {
     let galley = painter.layout_no_wrap(text, font, ink);
     let rect = align.anchor_size(at, galley.size() + vec2(2.0 * PILL_PAD, 2.0));
-    painter.rect_filled(rect, CornerRadius::same(3), PILL_BG);
+    painter.rect_filled(rect, CornerRadius::same(3), ground);
     painter.galley(rect.center() - galley.size() * 0.5, galley, ink);
 }
 

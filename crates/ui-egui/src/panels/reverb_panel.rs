@@ -77,7 +77,7 @@ pub(super) fn reverb_panel(app: &mut SoundApp, ui: &mut Ui, at: &ParamAt<'_>, in
                 3 => panel.beside(ui, "low_cut"),
                 4 => panel.dry_wet(ui),
                 5 => panel.beside(ui, "width"),
-                _ => panel.output(ui),
+                _ => panel.output_levels(ui),
             }
         }
     });
@@ -105,7 +105,7 @@ impl Panel<'_> {
         self.level_pair(ui, "Input level", levels, ([62.0, INPUT - 18.0], TOP));
     }
 
-    fn output(&mut self, ui: &mut Ui) {
+    fn output_levels(&mut self, ui: &mut Ui) {
         self.titled(ui, "Output");
         self.level_pair(ui, "Output level", self.side_levels(1), ([22.0, OUTPUT - 22.0], 46.0));
     }
