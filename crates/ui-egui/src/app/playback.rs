@@ -546,6 +546,9 @@ impl SoundApp {
     /// placed, a lost output) is refused now, so the button never flashes for a pass that cannot
     /// start.
     fn enter_record_ready(&mut self) {
+        if self.refuse_while_bouncing_or_opening() {
+            return;
+        }
         // A punch still in its tail keeps its plan until it is placed: placed first, as for a pass.
         self.settle_take_tail();
         if self.refuse_while_a_take_waits() || !self.record_enabled_or_hint() || self.refuse_on_lost_output(true) {
@@ -554,6 +557,27 @@ impl SoundApp {
         self.engine.transport.record_ready = true;
         log::info!("Record Ready on");
         self.ui.status = crate::localization::text(RECORD_READY).into();
+    }
+
+    /// `transport.record` is refused while a bounce renders or a session is being read, before it gets here. The
+    /// Record buttons, and Play in Record Ready, are refused here: the same words, and Record Ready stays as it is.
+    fn refuse_while_bouncing_or_opening(&mut self) -> bool {
+        let why = if crate::bounce::under_way(self) {
+            crate::bounce::before_recording()
+        } else if self.opening.busy() {
+            crate::opening::wait_for_it()
+        } else {
+            return false;
+        };
+        self.ui.say(why.to_owned());
+        true
+    }
+
+    /// Play in Record Ready: start the pass (into `asked`, or as Record would from here).
+    fn start_ready_pass(&mut self, asked: Option<Range>) {
+        if !self.refuse_while_bouncing_or_opening() {
+            self.start_recording(asked);
+        }
     }
 
     /// Leave Record Ready without recording: nothing is recorded and no undo step is made. Its
@@ -2633,7 +2657,7 @@ impl SoundApp {
     /// Play or Space from stop: in Record Ready it starts the pass, otherwise playback.
     fn play_request(&mut self) {
         if self.record_ready() {
-            self.start_recording(None);
+            self.start_ready_pass(None);
         } else if !self.is_playing() {
             self.play_from_selection();
         }
@@ -2755,7 +2779,7 @@ impl SoundApp {
                     self.play_range(range);
                 }
                 // In Record Ready the pass starts there, as Record from an insertion point there does.
-                TransportRequest::PlayFrom(at) if self.record_ready() => self.start_recording(Some(Range::point(at))),
+                TransportRequest::PlayFrom(at) if self.record_ready() => self.start_ready_pass(Some(Range::point(at))),
                 TransportRequest::PlayFrom(at) => {
                     self.end_pass_before_starting_over();
                     if self.playback_running() {

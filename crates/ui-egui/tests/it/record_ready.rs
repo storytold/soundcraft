@@ -222,3 +222,38 @@ fn half_speed_in_record_ready_keeps_it_and_says_half_speed_recording_is_not_avai
         assert!(!h.state().ui.status.contains("half-speed"), "{start}: the message goes with Record Ready: {}", h.state().ui.status);
     }
 }
+
+/// Record is refused while a bounce renders: so is the same pass through Record Ready, whether the Record button or
+/// Play comes after the bounce began. Record Ready stays, and Play starts the pass once the bounce is gone.
+#[test]
+fn no_pass_starts_from_record_ready_while_a_bounce_renders() {
+    let dir = std::env::temp_dir().join(format!("soundcraft-record-ready-bounce-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let bounce = |h: &mut Harness<'_, SoundApp>| {
+        let path = dir.join("Mix.wav");
+        assert!(soundcraft_ui_egui::bounce::start(h.state_mut(), &json!({"path": path, "start": 0, "end": RATE * 3600})));
+        h.run_steps(2);
+        assert!(h.state().bounce.is_some(), "{}", h.state().ui.status);
+    };
+    let refused = "Finish or cancel the bounce before recording";
+    let mut h = armed();
+    click(&mut h, "transport.record_ready");
+    bounce(&mut h);
+    key(&mut h, Key::Space, Modifiers::NONE);
+    assert_eq!(state(&mut h), (true, false, false), "Play waits for the bounce: {}", h.state().ui.status);
+    assert_eq!(h.state().ui.status, refused);
+    assert!(h.state().bounce.is_some(), "the bounce goes on");
+    h.state_mut().bounce = None;
+    key(&mut h, Key::Space, Modifiers::NONE);
+    assert_eq!(state(&mut h), (false, true, true), "{}", h.state().ui.status);
+
+    let mut h = armed();
+    bounce(&mut h);
+    h.state_mut().run("transport.record_ready", json!({})).unwrap();
+    h.run_steps(2);
+    assert_eq!(state(&mut h), (false, false, false), "not armed for a pass that can't start");
+    assert_eq!(h.state().ui.status, refused);
+    h.state_mut().bounce = None;
+    drop(h);
+    let _ = std::fs::remove_dir_all(&dir);
+}

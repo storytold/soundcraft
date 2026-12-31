@@ -26,7 +26,7 @@ pub fn specs() -> Vec<CommandSpec> {
         cmd!(noundo "transport.cancel_take", "Cancel Record Take", [], Some("Cmd+."), "{} — while recording, stops and discards the take (Loop Record: every pass); while only playing, stops; stopped, does nothing. Only the person may send it", always, |e, _| cancel_take(e)),
         cmd!(noundo "transport.pause", "Pause", [], None, "{}", always, |e, _| { e.transport_requests.push(TransportRequest::Pause); Ok(json!({})) }),
         // The Record buttons: from stop they arm (Record Ready); `transport.record` records now.
-        cmd!(noundo "transport.record_ready", "Record Ready", [], None, "{} — from stop, arms or disarms the transport (Play starts the pass); while playing or recording, as transport.record", always, |e, _| { e.transport_requests.push(TransportRequest::RecordReady); Ok(json!({})) }),
+        cmd!(noundo "transport.record_ready", "Record Ready", [], None, "{} — from stop, arms or disarms the transport (Play starts the pass); while playing or recording, as transport.record", always, |e, _| { e.transport_requests.push(TransportRequest::RecordReady); Ok(super::mix::with_refused_takes(e, json!({}))) }),
         cmd!(noundo "transport.half_speed", "Half-Speed Playback", [], Some("Shift+Space"), "{} — refused in Record Ready (half-speed recording is not available yet)", always, |e, _| {
             // Armed, it would be a half-speed pass: refused, so scripts see it too.
             if e.record_ready_on() {

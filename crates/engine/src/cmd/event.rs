@@ -1218,10 +1218,10 @@ fn select_and_play(edit: &mut soundcraft_model::EditState, range: soundcraft_tim
     edit.timeline_selection = range;
 }
 
-/// Refuses a jump that would end a take, or one that a Record still waiting in this pass starts.
+/// Refuses a jump that would end a take, or one that a request still waiting in this pass starts (Record, or Play in
+/// Record Ready).
 fn not_recording(e: &Engine) -> std::result::Result<(), String> {
-    let starting = e.transport_requests.iter().any(|r| matches!(r, crate::TransportRequest::Record | crate::TransportRequest::RecordInto(_)));
-    if e.transport.recording || starting { Err("stop recording first".into()) } else { Ok(()) }
+    if e.transport.recording || e.records_on() { Err("stop recording first".into()) } else { Ok(()) }
 }
 
 /// Whether the transport plays, and where it is, once the requests still waiting for the host have run: a Stop just

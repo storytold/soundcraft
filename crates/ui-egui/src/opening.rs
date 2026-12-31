@@ -530,6 +530,35 @@ mod tests {
         assert!(app.opening.inspect().is_null());
     }
 
+    /// Record is refused while a session is read: so are the Record button, and Play in Record Ready.
+    #[test]
+    fn no_pass_starts_from_record_ready_while_a_session_is_read() {
+        let saved = Saved::new("record-ready");
+        let mut app = app();
+        app.midi_inputs = Some(soundcraft_playback::midi::MidiInputs::with_port_names(Vec::new(), vec!["Keys".into()]));
+        app.run("track.new", json!({"name": "Mine", "kind": "instrument"})).unwrap();
+        app.run("mix.record_arm", json!({"value": true})).unwrap();
+        let send = |app: &mut SoundApp, id: &str| {
+            app.run(id, json!({})).unwrap();
+            app.handle_transport(0.0);
+        };
+        send(&mut app, "transport.record_ready");
+        assert!(app.record_ready(), "{}", app.ui.status);
+        let tx = start(&mut app, &saved.song());
+        step(&mut app);
+        assert!(app.opening.busy());
+        send(&mut app, "transport.play");
+        assert!(app.record_ready() && !app.is_playing() && !app.engine.transport.recording);
+        assert_eq!(app.ui.status, wait_for_it());
+        send(&mut app, "transport.record_ready");
+        assert!(!app.record_ready(), "Record again still leaves Record Ready");
+        send(&mut app, "transport.record_ready");
+        assert!(!app.record_ready(), "not armed for a pass that can't start");
+        tx.send(saved.read()).unwrap();
+        step(&mut app);
+        assert_eq!(app.ui.status, "Opened Song");
+    }
+
     #[test]
     fn a_session_that_cannot_be_read_says_so_and_changes_nothing() {
         let saved = Saved::new("broken");
