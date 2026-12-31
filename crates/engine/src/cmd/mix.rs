@@ -1635,12 +1635,12 @@ fn new_insert(e: &mut Engine, p: &Value, info: &soundcraft_dsp::PluginInfo, rate
         if at.is_none() {
             sources.live = None;
         }
-        // `ins` takes each value as it resolves, so the resolver keeps its own copy of the defaults.
         let mut resolver = ParameterValueResolver::new("mix.insert", ins.clone(), rate, t, slot, sources);
+        let mut set = Vec::with_capacity(bound.len());
         for (pi, v) in bound {
-            let val = resolver.resolve(pi, v)?;
-            ins.params.insert(pi.id.to_string(), val);
+            set.push((pi.id.to_string(), resolver.resolve(pi, v)?));
         }
+        ins.params.extend(with_linked_sides(&ins, set));
     }
     Ok(ins)
 }
@@ -1965,12 +1965,13 @@ fn insert_param(e: &mut Engine, p: &Value) -> Result<Value> {
         resolver.resolve(pi, value)?
     };
     let ins = plugin_mut(e.session_mut(), t, slot, "mix.insert_param")?;
-    let changed = ins.params.insert(pi.id.to_string(), v) != Some(v);
+    let given = vec![(pi.id.to_string(), v)];
+    let mut edits = Vec::new();
+    store_params(ins, t, &given, &mut edits);
     let plugin = ins.plugin.clone();
     // Linked controls belong to an insert slot; an instrument has none.
     let (linked, skipped) = match slot {
         PluginSlot::Insert(i) => {
-            let mut edits = if changed { vec![(t, pi.id.to_string(), v)] } else { Vec::new() };
             let (mut linked, skipped) = linked_plugin_tracks(e.session(), t, i, &plugin);
             if e.keeps_freeze_of(t, i) {
                 // The plugin reported the value by itself. It must not reach a track a freeze holds
@@ -1978,7 +1979,7 @@ fn insert_param(e: &mut Engine, p: &Value) -> Result<Value> {
                 let held = crate::freeze::held(e.session(), |t| t.frozen);
                 linked.retain(|t| !held.contains(t));
             }
-            link_plugin_controls(e.session_mut(), &linked, i, &[(pi.id.to_string(), v)], None, &mut edits);
+            link_plugin_controls(e.session_mut(), &linked, i, &given, None, &mut edits);
             for (id, k, v) in edits {
                 e.stage_insert_edit(id, i, k, v);
             }
@@ -1987,6 +1988,22 @@ fn insert_param(e: &mut Engine, p: &Value) -> Result<Value> {
         PluginSlot::Instrument => (Vec::new(), 0),
     };
     Ok(json!({"value": v, "param": pi.id, "id": pi.id, "name": pi.name, "linked": linked, "skipped": skipped}))
+}
+
+/// `set`, and after it the settings of `ins` that move along with those (Mod Delay's linked sides).
+fn with_linked_sides(ins: &Insert, mut set: Vec<(String, f32)>) -> Vec<(String, f32)> {
+    let also = soundcraft_dsp::linked_sides(&ins.plugin, &set, |id| ins.params.get(id).copied());
+    set.extend(also);
+    set
+}
+
+/// Stores `values` in `ins` on track `t`, with what moves along there. Each value that changes goes to `edits`.
+fn store_params(ins: &mut Insert, t: TrackId, values: &[(String, f32)], edits: &mut Vec<(TrackId, String, f32)>) {
+    for (k, v) in with_linked_sides(ins, values.to_vec()) {
+        if ins.params.insert(k.clone(), v) != Some(v) {
+            edits.push((t, k, v));
+        }
+    }
 }
 
 /// Linked plugin controls: the siblings in `linked` ([`linked_plugin_tracks`]) take the same values,
@@ -2003,11 +2020,7 @@ fn link_plugin_controls(
 ) {
     for &id in linked {
         if let Some(i) = s.track_mut(id).and_then(|tr| tr.mixer.inserts.get_mut(slot)).and_then(Option::as_mut) {
-            for (k, v) in values {
-                if i.params.insert(k.clone(), *v) != Some(*v) {
-                    edits.push((id, k.clone(), *v));
-                }
-            }
+            store_params(i, id, values, edits);
             if let Some(p) = preset {
                 name_settings(i, p);
             }
@@ -2053,14 +2066,10 @@ fn insert_params(e: &mut Engine, p: &Value) -> Result<Value> {
             values.push((pi.id.to_string(), resolver.resolve(pi, value)?));
         }
     }
-    let set: Vec<(String, f32)> = values;
+    let set = values;
     let ins = plugin_mut(e.session_mut(), t, slot, "mix.insert_params")?;
     let mut edits = Vec::new();
-    for (k, value) in &set {
-        if ins.params.insert(k.clone(), *value) != Some(*value) {
-            edits.push((t, k.clone(), *value));
-        }
-    }
+    store_params(ins, t, &set, &mut edits);
     if let Some(name) = &preset {
         name_settings(ins, name);
     }
