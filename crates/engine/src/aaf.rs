@@ -372,7 +372,10 @@ fn external(engine: &Engine, plan_value: &Value, params: &Value) -> Result<(Impo
         if converted && !crate::io::fits_whole(file.frames, file.channels, file.sample_rate, rate) {
             return Err(bad(format!("too long to convert: {}", src.path)));
         }
-        held_samples = held_cost(src, converted)
+        // A WAV that isn't there takes no memory.
+        let away = missing.contains(&src.path) && !crate::io::is_there(Path::new(&src.path));
+        let cost = if away { Some(0) } else { held_cost(src, converted) };
+        held_samples = cost
             .and_then(|cost| held_samples.checked_add(cost))
             .filter(|n| *n <= crate::io::MAX_IMPORT_SAMPLES as u64)
             .ok_or_else(|| bad("selected recordings exceed the import memory limit; select fewer tracks"))?;
