@@ -1227,7 +1227,7 @@ impl WavSink {
         self.write(&tail, tail.first().map_or(0, Vec::len))?;
         let mut w = self.enc.finish().map_err(|e| e.to_string())?;
         w.flush().map_err(|e| e.to_string())?;
-        w.get_ref().sync_all().map_err(|e| e.to_string())
+        craft_atomic::sync_file(w.get_ref()).map_err(|e| e.to_string())
     }
 }
 

@@ -335,7 +335,9 @@ fn write_all(
                     )));
                 }
             }
-            std::io::Write::write_all(&mut file, &bytes).and_then(|()| file.sync_all()).map_err(|e| bad(format!("{}: {e}", created.display())))?;
+            std::io::Write::write_all(&mut file, &bytes)
+                .and_then(|()| craft_atomic::sync_file(&file))
+                .map_err(|e| bad(format!("{}: {e}", created.display())))?;
             let name = created.file_name().and_then(|n| n.to_str()).ok_or_else(|| bad("audio file name is not valid text"))?;
             source.path = Some(locator_path(&dir, &format!("{folder}/{name}"), name));
         }

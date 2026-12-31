@@ -117,7 +117,7 @@ pub(crate) fn deliver(
             let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC | OFlags::NOFOLLOW;
             let mut file = std::fs::File::from(openat(dir, file_name, flags, mode).map_err(io)?);
             cleanup.files.push(file_name.to_owned());
-            file.write_all(&bytes).and_then(|()| file.sync_all()).map_err(io)?;
+            file.write_all(&bytes).and_then(|()| craft_atomic::sync_file(&file)).map_err(io)?;
             sizes.push(bytes.len());
         }
         if let Some(dir) = &cleanup.payload {
@@ -178,7 +178,7 @@ pub(crate) fn deliver(
             let bytes = encode(index)?;
             check_canceled(canceled)?;
             let mut out = std::fs::File::create_new(file).map_err(io)?;
-            out.write_all(&bytes).and_then(|()| out.sync_all()).map_err(io)?;
+            out.write_all(&bytes).and_then(|()| craft_atomic::sync_file(&out)).map_err(io)?;
             sizes.push(bytes.len());
         }
         preflight(&target)?;
@@ -267,7 +267,7 @@ fn copy_exclusive(stage: &Cleanup<'_>, name: &std::ffi::OsStr) -> std::io::Resul
         if std::io::copy(&mut source, &mut output)? != source.metadata()?.len() {
             return Err(std::io::Error::other("incomplete bounce copy"));
         }
-        output.sync_all()?;
+        craft_atomic::sync_file(&output)?;
     }
     if let Some(dir) = destination {
         rustix::fs::fsync(dir)?;
