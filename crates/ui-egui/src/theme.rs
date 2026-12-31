@@ -5,7 +5,7 @@ use craft_theme::{
     TextSize, ThemeDef, ThemeId, Variants,
 };
 use egui::class::HasClasses;
-use egui::widget_style::{CheckboxStyle, StyleArgs, TextEditStyle, WidgetState};
+use egui::widget_style::{ButtonStyle, CheckboxStyle, StyleArgs, TextEditStyle, WidgetState};
 use egui::{Color32, FontFamily, FontId};
 use soundcraft_model::EditMode;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -1241,6 +1241,7 @@ pub fn apply(ctx: &egui::Context, light: bool) {
     });
     ctx.replace_widget_theme::<TextEditStyle>(FieldStyle { focus: focus_edge(light) });
     ctx.replace_widget_theme::<CheckboxStyle>(BoxStyle);
+    ctx.replace_widget_theme::<ButtonStyle>(ValueStyle);
 }
 
 /// egui's visuals in the colours of `t`.
@@ -1310,6 +1311,32 @@ impl egui::theme::StyleProvider<CheckboxStyle> for BoxStyle {
         if style.checkbox_frame.stroke.width == 0.0 {
             style.checkbox_frame.fill = args.style.visuals.extreme_bg_color;
             style.checkbox_frame.stroke = egui::Stroke::new(1.0, control_edge(&args.style.visuals));
+        }
+        style
+    }
+}
+
+/// Marks a number box or a drop-down list, which egui styles as a button; see [`crate::widgets::value_box`].
+pub(crate) const VALUE_BOX: egui::class::ClassName = egui::class::ClassName::from_static("soundcraft::value_box");
+
+/// egui's own button style, with an outline around a [`VALUE_BOX`]: at rest, whether or not a window already gives its
+/// controls a line, and while its list is open, where egui's is faint.
+struct ValueStyle;
+
+impl egui::theme::StyleProvider<ButtonStyle> for ValueStyle {
+    fn style(&mut self, args: &StyleArgs<'_>) -> ButtonStyle {
+        let mut style: ButtonStyle = egui::theme::DefaultStyle.style(args);
+        if !args.classes.has_class(&VALUE_BOX) {
+            return style;
+        }
+        let edge = egui::Stroke::new(1.0, control_edge(&args.style.visuals));
+        let frame = &mut style.atom_layout.frame;
+        if frame.stroke.width == 0.0 {
+            *frame = frame.apply_stroke_and_expansion_without_layout_shift(edge, 0.0);
+        } else if args.state == WidgetState::Inactive || args.classes.has_class(&egui::ComboBox::CLASS_OPEN) {
+            // A window may give its controls a line of its own at rest (the MIDI track offsets do): the outline
+            // replaces its colour and keeps its width. Hovered and pressed boxes keep their own.
+            frame.stroke.color = edge.color;
         }
         style
     }
@@ -2105,11 +2132,11 @@ mod tests {
         apply(&egui::Context::default(), false);
     }
 
-    /// Tick boxes, radio buttons, text fields and sliders at rest, in both looks.
+    /// Tick boxes, radio buttons, text fields, sliders, number boxes and drop-down lists, in both looks.
     #[test]
     fn a_controls_edge_stands_out_from_the_panels() {
         type Add = fn(&mut egui::Ui);
-        let controls: [(&str, Add); 4] = [
+        let controls: [(&str, Add); 8] = [
             ("tick box", |ui| {
                 ui.checkbox(&mut false, "Hide");
             }),
@@ -2121,6 +2148,21 @@ mod tests {
             }),
             ("slider rail", |ui| {
                 crate::widgets::add_slider(ui, egui::Slider::new(&mut 0.5, 0.0..=1.0).show_value(false));
+            }),
+            ("number box", |ui| {
+                ui.add(crate::widgets::value_box(egui::DragValue::new(&mut 4)));
+            }),
+            ("number box in a window with a line of its own", |ui| {
+                // As the MIDI track offsets window: the line is already there, and has the colour of the panel.
+                ui.visuals_mut().widgets.inactive.bg_stroke = egui::Stroke::new(1.0, Tokens::current().panel_bg);
+                ui.add(crate::widgets::value_box(egui::DragValue::new(&mut 4)));
+            }),
+            ("drop-down list", |ui| {
+                crate::widgets::value_box(egui::ComboBox::from_id_salt("list")).show_ui(ui, |_| {});
+            }),
+            ("open drop-down list", |ui| {
+                let list = crate::widgets::value_box(egui::ComboBox::from_id_salt("list"));
+                list.with_class(egui::ComboBox::CLASS_OPEN).show_ui(ui, |_| {});
             }),
         ];
         let _palette = lock_test_palette();
@@ -2141,6 +2183,29 @@ mod tests {
                     let ratio = contrast_ratio(edge, behind);
                     assert!(ratio >= 3.0, "{name}, light {light}: {edge:?} on {behind:?} is {ratio:.2}");
                 }
+            }
+        }
+        apply(&egui::Context::default(), false);
+    }
+
+    /// The number box beside a slider is outlined by the slider's own style, not by the rail's fill. The rail is the
+    /// first rectangle and the handle sits on it, so the box is the first one that begins past the rail's end.
+    #[test]
+    fn a_sliders_number_box_edge_stands_out_from_the_panels() {
+        let _palette = lock_test_palette();
+        for light in [false, true] {
+            let shapes = painted(light, |ui| {
+                crate::widgets::add_slider(ui, egui::Slider::new(&mut 0.5, 0.0..=1.0).show_value(true));
+            });
+            let mut rects = shapes.iter().filter_map(|s| if let egui::Shape::Rect(r) = s { Some(r) } else { None });
+            let rail = rects.next().expect("the rail").rect;
+            let number_box = rects.find(|r| r.rect.min.x >= rail.max.x).expect("the number box");
+            // Its line, or its fill when it has none.
+            let edge = if number_box.stroke.width > 0.0 { number_box.stroke.color } else { number_box.fill };
+            let t = Tokens::current();
+            for behind in [t.panel_bg, t.panel_bg2] {
+                let ratio = contrast_ratio(edge, behind);
+                assert!(ratio >= 3.0, "light {light}: {edge:?} on {behind:?} is {ratio:.2}");
             }
         }
         apply(&egui::Context::default(), false);

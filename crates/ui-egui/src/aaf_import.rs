@@ -327,7 +327,7 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
                             .map_or("Choose one…".to_string(), |(n, _)| n.clone());
                         // Locked while analyzing, so a finished analysis always matches the selection.
                         ui.add_enabled_ui(state.idle(), |ui| {
-                            egui::ComboBox::from_id_salt("aaf_composition")
+                            crate::widgets::value_box(egui::ComboBox::from_id_salt("aaf_composition"))
                                 .selected_text(current)
                                 .show_ui(ui, |ui| {
                                     for (name, id) in &state.compositions {
