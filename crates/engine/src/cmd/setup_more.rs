@@ -927,6 +927,7 @@ fn import_session_data_here(e: &mut Engine, p: &Value) -> Result<Value> {
     let text_v = crate::io::read_session_text(&path)?;
     let mut other = Session::from_json(&text_v).map_err(|err| EngineError::Io(format!("{path}: {err}")))?;
     crate::no_input::upgrade_legacy_inputs(&mut other);
+    crate::upgrade_legacy_mod_delays(&mut other);
     let names = list_param(p, id, "tracks", "track names")?;
     let picked: Vec<soundcraft_model::Track> = match names {
         Some(ns) => {

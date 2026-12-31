@@ -1301,10 +1301,12 @@ fn silence_span(strip: &mut Strip, from: usize, to: usize) {
     }
 }
 
-/// Render the audio clips overlapping the block into the strip, through their clip effects.
+/// Render the audio clips overlapping the block into the strip, through their clip effects, and what still
+/// rings in the effects of the clips before it.
 fn render_audio_clips(s: &Session, t: &Track, strip: &mut Strip, blk: Block) {
     let Block { pos, frames, .. } = blk;
     let block = Range { start: pos, end: pos.saturating_add(frames as i64) };
+    let ringing = strip.clip_fx.values().any(|fx| fx.ringing > 0);
     for clip in t.clips() {
         if clip.muted || !clip.is_audio() {
             continue;
@@ -1314,7 +1316,7 @@ fn render_audio_clips(s: &Session, t: &Track, strip: &mut Strip, blk: Block) {
             if clip.start >= block.end && clip.start - block.end < crate::stream::STREAM_BLOCK as i64 {
                 crate::stream::hint_upcoming(s, clip);
             }
-            if !within_lookahead(s, clip, block.end) {
+            if !within_lookahead(s, clip, block.end) && !(ringing && strip.clip_fx.get(&clip.id.0).is_some_and(|fx| fx.ringing > 0)) {
                 continue;
             }
         }
@@ -1338,7 +1340,7 @@ fn render_audio_clips(s: &Session, t: &Track, strip: &mut Strip, blk: Block) {
                     fx.reset();
                 }
                 fx.starting = false;
-                fx.render(s, clip, pos, frames, &mut strip.clipbuf);
+                fx.play(s, clip, pos, frames, &mut strip.clipbuf, playing);
                 for (d, c) in strip.buf.iter_mut().zip(strip.clipbuf.iter()) {
                     for (x, y) in d.iter_mut().zip(c.iter()).take(frames) {
                         *x += *y;
@@ -1778,6 +1780,7 @@ pub(crate) fn process_strip(s: &Session, t: &Track, strip: &mut Strip, busses: &
         if !live.monitor_only {
             render_audio_clips(s, t, strip, blk);
         }
+        strip.clip_fx.values_mut().for_each(ClipFx::end_block);
         monitor_input(t, strip, live, frames);
         strip.gr = 0.0;
         strip.listening = false;
@@ -1877,6 +1880,7 @@ pub(crate) fn process_strip(s: &Session, t: &Track, strip: &mut Strip, busses: &
             c.iter_mut().take(frames).for_each(|x| *x *= trim);
         }
     }
+    strip.clip_fx.values_mut().for_each(ClipFx::end_block);
     run_inserts(t, strip, blk, &transport, input_age);
     if strip.live.auditioning() {
         strip.live.hear(loudest(&strip.buf, frames));

@@ -751,7 +751,7 @@ pub(crate) struct Hosted {
     made_on_ui: bool,
 }
 
-/// The plugins let go of, until the UI thread terminates them ([`release_dropped`]).
+/// The plugins let go of, until the UI thread terminates them with no call into them going on ([`release_dropped`]).
 static DROPPED: Mutex<Vec<Dropped>> = Mutex::new(Vec::new());
 
 /// The most plugins that wait at once, for when many bounces follow each other in one frame. More than one bounce of a
@@ -846,9 +846,14 @@ impl Drop for Hosted {
         // to the copy a bounce just used would find it gone, and take the app down.
         let here = super::window::on_main_thread();
         let round = ROUNDS.load(Ordering::Relaxed);
-        let waits = !here || (round > 0 && !inst.editor.has_window());
-        // (else it goes here and now)
-        if waits && inst.editor.leave_for_main(self.made_on_ui) {
+        // One dropped from inside a call into the plugin waits for that call first: asking it for its window could mean
+        // waiting for this thread's own lock.
+        let waits = if here {
+            inst.editor.leave_until_returned() || (round > 0 && !inst.editor.has_window() && inst.editor.leave_for_main(self.made_on_ui))
+        } else {
+            inst.editor.leave_for_main(self.made_on_ui)
+        };
+        if waits {
             let mut list = dropped();
             list.push(Dropped { inst, round });
             // The one that has waited longest goes now, as it did before any waited.
@@ -857,10 +862,6 @@ impl Drop for Hosted {
             // Not under the lock: a plugin may take its time.
             drop(list);
             drop(oldest);
-        } else if here {
-            // (after the capture of its editor's window, when dropped from inside one)
-            let link = Arc::clone(&inst.editor);
-            drop(link.keep_while_capturing(inst));
         }
         // (else it goes here and now)
     }

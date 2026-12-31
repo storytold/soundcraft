@@ -237,8 +237,8 @@ pub fn specs() -> Vec<CommandSpec> {
             let keep = tracks_required(e, "file.export_selected_tracks_as_session", p)?;
             let mut s = e.session().clone();
             s.tracks.retain(|t| keep.contains(&t.id) || t.kind == soundcraft_model::TrackKind::Master);
+            super::more_util::drop_settings_without_a_track(&mut s);
             s.markers.retain(|m| m.track.is_none_or(|t| s.tracks.iter().any(|kept| kept.id == t)));
-            super::key_names::drop_key_names_without_a_track(&mut s);
             keep_used_media(&mut s);
             let mut tmp = crate::Engine::new(s);
             let (_, why) = crate::io::save_session_warned(&mut tmp, &path)?;
@@ -342,6 +342,10 @@ pub(super) fn refuse_replacing(e: &Engine, id: &str, file: &std::path::Path, p: 
     crate::file_access::check_write(file).map_err(EngineError::Io)?;
     if crate::io::replaces(e, id, file) && !bool_or(p, "replace", false) {
         return Err(bad(id, format!("{} already exists: pass `replace: true` to replace it", file.display())));
+    }
+    if !bool_or(p, "replace", false) && crate::io::changed_on_disk(e, id, file) {
+        let why = "was changed outside this session since it was last opened or saved";
+        return Err(bad(id, format!("{} {why}: pass `replace: true` to replace it, or save under another name", file.display())));
     }
     Ok(())
 }
