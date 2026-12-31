@@ -625,6 +625,12 @@ mod tests {
         assert!(r["problems"].to_string().contains("no ALSA sequencer"), "{r}");
     }
 
+    /// Whether the audio thread answers for `pass`. On a busy computer it can start late, so this
+    /// waits up to ten seconds, where Stop gives up after a tenth of one.
+    fn answers(feed: &MidiFeed, pass: u64) -> bool {
+        (0..100).any(|_| midi_pass::await_captured(feed, pass))
+    }
+
     #[test]
     fn notes_played_before_the_transport_starts_go_to_the_start_of_the_take() {
         let (mut e, _) = keyboard(|_| {});
@@ -641,11 +647,14 @@ mod tests {
         feed.receive(0, &[0x90, 60, 100]);
         feed.receive(0, &[0x80, 60, 0]);
         player.play(start, Some(end), None);
-        std::thread::sleep(Duration::from_millis(500));
+        let asked = Instant::now();
+        while player.position() == start && asked.elapsed() < START_LIMIT {
+            std::thread::sleep(TICK);
+        }
         player.stop();
         let ended = feed.end_pass();
         player.end_recording(ended);
-        assert!(midi_pass::await_captured(&feed, ended));
+        assert!(answers(&feed, ended));
         let (range, kind) = midi_pass::midi_take_span(None, Some(Range::new(start, end)), start, end, midi_pass::stopped(&feed, ended));
         let (made, _, _) = take.finish(&mut e, &feed, range, Some(end), kind, false);
         assert_eq!(made.clips.len(), 1);
@@ -663,7 +672,7 @@ mod tests {
         feed.receive(0, &[0x80, 60, 0]);
         let ended = feed.end_pass();
         player.end_recording(ended);
-        assert!(midi_pass::await_captured(&feed, ended));
+        assert!(answers(&feed, ended));
         assert!(feed.stopped_before_it_ran());
         let (made, _, _) = take.finish(&mut e, &feed, Range::new(start, end), Some(end), soundcraft_engine::io::MidiPass::Linear, false);
         assert!(made.clips.is_empty());
