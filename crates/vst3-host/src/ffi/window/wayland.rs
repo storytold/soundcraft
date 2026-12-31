@@ -621,6 +621,17 @@ impl HostWindow {
         self.0.commit_surface();
     }
 
+    /// Retitles the window.
+    pub fn set_title(&self, title: &str) {
+        if !on_main_thread() {
+            return;
+        }
+        self.0.top.set_title(title.into());
+        let _ = with_shared(|sh| {
+            let _ = sh.queue.flush();
+        });
+    }
+
     /// Whether the window is still shown: not closed by the user, and its connection alive.
     pub fn is_open(&self) -> bool {
         if !on_main_thread() || with_shared(Shared::pump).is_err() {

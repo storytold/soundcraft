@@ -102,10 +102,11 @@ fn app_window(h: &mut Harness<'_, SoundApp>, track: TrackId, slot: usize) {
 fn plugin_window_sliders_move_a_tenth_as_far_with_ctrl_held() {
     let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
     let kick = app.engine.session().track_by_name("Kick").unwrap().id;
+    app.run("mix.insert", json!({"track": kick.0, "slot": 1, "plugin": "expander_gate"})).unwrap();
     app.ui.plugin_windows = vec![(kick, 0)];
     let mut h = harness(app);
-    // EQ 7-Band shows its parameters on knobs, the compressor on sliders.
-    for (slot, plugin, ids) in [(0, "eq_7band", ["input_gain", "hpf_freq"]), (1, "compressor", ["threshold", "attack"])] {
+    // EQ 7-Band shows its parameters on knobs, the gate on sliders.
+    for (slot, plugin, ids) in [(0, "eq_7band", ["input_gain", "hpf_freq"]), (1, "expander_gate", ["threshold", "attack"])] {
         app_window(&mut h, kick, slot);
         let params = slider_params(plugin);
         for id in ids {
@@ -163,14 +164,15 @@ fn toggle_ctrl_during_a_drag(h: &mut Harness<'_, SoundApp>, what: &str, rail: Re
 fn pressing_and_releasing_ctrl_during_a_drag_keeps_the_value_of_a_logarithmic_slider() {
     let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
     let kick = app.engine.session().track_by_name("Kick").unwrap().id;
+    app.run("mix.insert", json!({"track": kick.0, "slot": 1, "plugin": "expander_gate"})).unwrap();
     app.ui.plugin_windows = vec![(kick, 1)];
     let mut h = harness(app);
     let rails = window_sliders(&h, Id::unique(("plugin", kick.0, 1usize)));
-    let p = slider_params("compressor")[2];
+    let p = slider_params("expander_gate")[3];
     assert_eq!(p.id, "attack");
     let read = move |h: &Harness<'_, SoundApp>| f64::from(p.to_normalized(insert_param(h, kick, 1, p) as f32));
-    let plain = drag(&mut h, rails[2], 30.0, Modifiers::NONE, &read);
-    toggle_ctrl_during_a_drag(&mut h, p.name, rails[2], plain, &read);
+    let plain = drag(&mut h, rails[3], 30.0, Modifiers::NONE, &read);
+    toggle_ctrl_during_a_drag(&mut h, p.name, rails[3], plain, &read);
 }
 
 #[test]
@@ -196,24 +198,25 @@ fn pressing_and_releasing_ctrl_during_a_drag_keeps_a_whole_number_slider_whole()
 fn a_small_ctrl_drag_at_the_low_end_of_a_log_slider_moves_the_value() {
     let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
     let kick = app.engine.session().track_by_name("Kick").unwrap().id;
-    let attack = slider_params("compressor")[2];
-    assert_eq!(attack.id, "attack");
-    app.run("mix.insert_param", json!({"track": kick.0, "slot": 1, "param": "attack", "value": attack.min})).unwrap();
+    app.run("mix.insert", json!({"track": kick.0, "slot": 1, "plugin": "freq_shifter"})).unwrap();
+    let frequency = slider_params("freq_shifter")[0];
+    assert_eq!(frequency.id, "frequency");
+    app.run("mix.insert_param", json!({"track": kick.0, "slot": 1, "param": "frequency", "value": frequency.min})).unwrap();
     app.engine.end_merge();
     app.ui.plugin_windows = vec![(kick, 1)];
     let mut h = harness(app);
     let rails = window_sliders(&h, Id::unique(("plugin", kick.0, 1usize)));
-    let from = rails[2].left_center() + vec2(1.0, 0.0);
+    let from = rails[0].left_center() + vec2(1.0, 0.0);
     hold(&mut h, Modifiers::COMMAND);
     move_to(&mut h, from);
     press(&mut h, from, true, Modifiers::COMMAND);
-    let start = insert_param(&h, kick, 1, attack);
-    assert_eq!(start, f64::from(attack.min), "the press moved Attack from its lowest value");
+    let start = insert_param(&h, kick, 1, frequency);
+    assert_eq!(start, f64::from(frequency.min), "the press moved Frequency from its lowest value");
     move_to(&mut h, from + vec2(1.0, 0.0));
-    let moved = insert_param(&h, kick, 1, attack);
+    let moved = insert_param(&h, kick, 1, frequency);
     press(&mut h, from + vec2(1.0, 0.0), false, Modifiers::COMMAND);
-    assert!(moved > start, "a one-point Ctrl-drag left Attack at {moved}");
-    assert_eq!(insert_param(&h, kick, 1, attack), moved, "releasing the button moved the value");
+    assert!(moved > start, "a one-point Ctrl-drag left Frequency at {moved}");
+    assert_eq!(insert_param(&h, kick, 1, frequency), moved, "releasing the button moved the value");
 }
 
 #[test]

@@ -1,5 +1,6 @@
 //! Integration tests, built as one test binary: each file is a module.
 
+mod aaf_export;
 mod armed_input_monitoring;
 mod automation_follows_slip;
 mod autosave_kill;
@@ -36,6 +37,7 @@ mod long_renders;
 mod media_catalog;
 mod merge_to_stereo;
 mod midi_across_tempo;
+mod midi_key_names;
 mod midi_offset;
 mod midi_performance;
 mod midi_quantize_in_clips;
@@ -48,6 +50,7 @@ mod muted_clip_audio;
 mod muted_midi_export;
 mod new_track_rows;
 mod paste_tracks;
+mod patterns;
 mod playlist_copies;
 mod plugin_presets;
 #[cfg(windows)]
@@ -60,6 +63,7 @@ mod recording;
 mod recovery;
 mod selection_repeat;
 mod session_copy;
+mod session_import_tempo;
 mod session_inspect;
 mod session_transport;
 mod split_into_mono;
@@ -76,3 +80,4 @@ mod width_pan;
 
 #[cfg(any(unix, windows))]
 mod media_relink;
+mod track_bounce;
