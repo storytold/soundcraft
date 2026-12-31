@@ -5,6 +5,7 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 pub mod aaf;
 pub mod aaf_export;
+pub mod dawproject;
 pub mod level;
 
 use serde::{Deserialize, Serialize};

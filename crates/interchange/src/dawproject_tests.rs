@@ -1,0 +1,220 @@
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)]
+//! The files here are our own, written from the format's schema; none was exported by another program.
+use super::*;
+
+/// A song at 120 bpm with one audio track, `t1`, whose lane holds `lane`.
+fn song(lane: &str) -> Song {
+    with(r#"<Track contentType="audio" id="t1" name="Vox"/>"#, &format!(r#"<Lanes track="t1">{lane}</Lanes>"#), "")
+}
+
+fn with(tracks: &str, lanes: &str, rest: &str) -> Song {
+    read(xml(tracks, lanes, rest).as_bytes()).unwrap()
+}
+
+fn xml(tracks: &str, lanes: &str, rest: &str) -> String {
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?><Project version="1.0"><Application name="Test" version="1"/>
+        <Transport><Tempo unit="bpm" value="120"/><TimeSignature numerator="4" denominator="4"/></Transport>
+        <Structure>{tracks}</Structure><Arrangement><Lanes timeUnit="beats">{lanes}</Lanes>{rest}</Arrangement></Project>"#
+    )
+}
+
+fn audio(seconds: f64) -> String {
+    format!(r#"<Audio channels="1" duration="{seconds}" sampleRate="48000"><File path="audio/a.wav"/></Audio>"#)
+}
+
+fn near(a: f64, b: f64) -> bool {
+    (a - b).abs() < 1e-6
+}
+
+#[track_caller]
+fn places(song: &Song, expected: &[(f64, f64, f64)]) {
+    let got: Vec<_> = song.tracks[0].clips.iter().map(|c| (c.start, c.length, c.offset)).collect();
+    let same = got.len() == expected.len() && got.iter().zip(expected).all(|(a, b)| near(a.0, b.0) && near(a.1, b.1) && near(a.2, b.2));
+    assert!(same, "start, length and offset in seconds: {got:?}, not {expected:?}");
+}
+
+#[test]
+fn a_clip_in_beats_plays_a_file_in_seconds() {
+    // Two beats in, four beats long, from one second into the file.
+    let s =
+        song(&format!(r#"<Clips><Clip name="Verse" time="2" duration="4" contentTimeUnit="seconds" playStart="1">{}</Clip></Clips>"#, audio(10.0)));
+    places(&s, &[(1.0, 2.0, 1.0)]);
+    let clip = &s.tracks[0].clips[0];
+    assert_eq!((clip.name.as_str(), clip.file.path.as_str(), clip.file.external), ("Verse", "audio/a.wav", false));
+    assert_eq!(clip.speed, 1.0);
+    assert!(s.left_out.is_empty(), "{:?}", s.left_out);
+}
+
+#[test]
+fn a_clip_without_a_length_takes_play_stop_or_the_file() {
+    let clip = |attributes: &str| song(&format!(r#"<Clips><Clip time="2" contentTimeUnit="seconds" {attributes}>{}</Clip></Clips>"#, audio(3.0)));
+    places(&clip(r#"playStart="0.5" playStop="2""#), &[(1.0, 1.5, 0.5)]);
+    places(&clip(""), &[(1.0, 3.0, 0.0)]);
+}
+
+#[test]
+fn a_clip_longer_than_its_file_ends_with_it() {
+    places(&song(&format!(r#"<Clips><Clip time="0" duration="8" contentTimeUnit="seconds">{}</Clip></Clips>"#, audio(3.0))), &[(0.0, 3.0, 0.0)]);
+}
+
+/// A clip inside a clip shows only what the outer one lets through.
+#[test]
+fn nested_clips_are_cut_to_the_outer_one() {
+    let inner = format!(
+        r#"<Clip time="0" duration="4" contentTimeUnit="seconds">{0}</Clip><Clip time="6" duration="4" contentTimeUnit="seconds">{0}</Clip>"#,
+        audio(10.0)
+    );
+    let s = song(&format!(r#"<Clips><Clip time="8" duration="6" playStart="1"><Clips>{inner}</Clips></Clip></Clips>"#));
+    places(&s, &[(4.0, 1.5, 0.5), (6.5, 0.5, 0.0)]);
+}
+
+#[test]
+fn a_loop_repeats_until_the_clip_ends() {
+    // Plays beats 1 to 4, then 2 to 4 again and again, for eight beats.
+    let inner = format!(r#"<Clip time="0" duration="4" contentTimeUnit="seconds">{}</Clip>"#, audio(10.0));
+    let s = song(&format!(r#"<Clips><Clip time="0" duration="8" playStart="1" loopStart="2" loopEnd="4"><Clips>{inner}</Clips></Clip></Clips>"#));
+    places(&s, &[(0.0, 1.5, 0.5), (1.5, 1.0, 1.0), (2.5, 1.0, 1.0), (3.5, 0.5, 1.0)]);
+}
+
+#[test]
+fn warps_that_only_convert_beats_play_at_the_files_own_speed() {
+    let warps = |end: f64| {
+        format!(
+            r#"<Clips><Clip time="4" duration="8"><Warps contentTimeUnit="seconds" timeUnit="beats">{}<Warp time="0" contentTime="0"/><Warp time="8" contentTime="{end}"/></Warps></Clip></Clips>"#,
+            audio(end)
+        )
+    };
+    let s = song(&warps(4.0));
+    places(&s, &[(2.0, 4.0, 0.0)]);
+    assert!(s.left_out.is_empty(), "{:?}", s.left_out);
+    // Three seconds of audio over eight beats, which take four: slowed down, which is left out by name.
+    let s = song(&warps(3.0));
+    places(&s, &[(2.0, 3.0, 0.0)]);
+    assert!(near(s.tracks[0].clips[0].speed, 0.75));
+    assert_eq!(s.left_out, ["Left out: Time stretching: these clips play at their own speed: a"]);
+}
+
+#[test]
+fn a_song_that_changes_tempo_places_beats_by_it() {
+    let tempo = r#"<TempoAutomation timeUnit="beats"><Target/><RealPoint time="0" value="120"/><RealPoint time="4" value="60"/></TempoAutomation>"#;
+    let marker = r##"<Markers><Marker time="6" name="B" color="#ff8000"/><Marker time="2" name="A"/></Markers>"##;
+    let s = with("", "", &format!("{marker}{tempo}"));
+    let markers: Vec<_> = s.markers.iter().map(|m| (m.name.as_str(), m.at, m.color)).collect();
+    assert_eq!(markers, [("A", 1.0, None), ("B", 4.0, Some([255, 128, 0]))]);
+    assert_eq!(s.tempo.tempos().iter().map(|t| (t.tick / TICKS_PER_QUARTER, t.bpm)).collect::<Vec<_>>(), [(0, 120.0), (4, 60.0)]);
+}
+
+/// The time a ramp takes is `beats · 60 · ln(to / from) / (to - from)` seconds.
+#[test]
+fn a_tempo_ramp_takes_as_long_in_steps() {
+    let tempo = r#"<TempoAutomation timeUnit="beats"><Target/><RealPoint time="0" value="60" interpolation="linear"/><RealPoint time="8" value="120"/></TempoAutomation>"#;
+    let s = with("", "", &format!(r#"<Markers><Marker time="8" name="End"/></Markers>{tempo}"#));
+    assert!(near(s.markers[0].at, 8.0 * 60.0 * 2f64.ln() / 60.0), "{}", s.markers[0].at);
+}
+
+#[test]
+fn time_signatures_change_on_their_bar() {
+    let list = r#"<TimeSignatureAutomation timeUnit="beats"><Target/><TimeSignaturePoint time="0" numerator="4" denominator="4"/><TimeSignaturePoint time="8" numerator="6" denominator="8"/></TimeSignatureAutomation>"#;
+    let s = with("", "", list);
+    let meters: Vec<_> = s.tempo.meters().iter().map(|m| (m.tick / TICKS_PER_QUARTER, m.numerator, m.denominator)).collect();
+    assert_eq!(meters, [(0, 4, 4), (8, 6, 8)]);
+}
+
+#[test]
+fn fades_and_a_crossfade_keep_their_lengths() {
+    let clip = |time: &str, fades: &str| {
+        format!(r#"<Clip time="{time}" duration="4" contentTimeUnit="seconds" playStart="1" {fades}>{}</Clip>"#, audio(10.0))
+    };
+    let s = song(&format!(
+        "<Clips>{}{}</Clips>",
+        clip("0", r#"fadeTimeUnit="beats" fadeInTime="1" fadeOutTime="0.5""#),
+        clip("4", r#"fadeTimeUnit="seconds" fadeInTime="-0.25""#)
+    ));
+    // The second starts a quarter of a second early, on what is just before it in the file.
+    places(&s, &[(0.0, 2.0, 1.0), (1.75, 2.25, 0.75)]);
+    let fades: Vec<_> = s.tracks[0].clips.iter().map(|c| (c.fade_in, c.fade_out)).collect();
+    assert!(near(fades[0].0, 0.5) && near(fades[0].1, 0.25) && near(fades[1].0, 0.25) && near(fades[1].1, 0.0), "{fades:?}");
+}
+
+#[test]
+fn a_clips_gain_line_is_in_db_from_its_start() {
+    let gain = r#"<Points unit="linear"><Target expression="gain"/><RealPoint time="0" value="0.5" interpolation="linear"/><RealPoint time="2" value="1"/></Points>"#;
+    let s = song(&format!(r#"<Clips><Clip time="4" duration="4" contentTimeUnit="seconds"><Lanes>{gain}{}</Lanes></Clip></Clips>"#, audio(10.0)));
+    let line = &s.tracks[0].clips[0].gain;
+    assert_eq!(line.len(), 2);
+    assert!(near(line[0].0, 0.0) && (line[0].1 + 6.0206).abs() < 1e-3 && near(line[1].0, 2.0) && line[1].1 == 0.0, "{line:?}");
+}
+
+#[test]
+fn a_linked_clip_plays_the_timeline_it_names_and_a_circle_is_refused() {
+    let first = format!(
+        r#"<Clip time="0" duration="2"><Clips id="c1"><Clip time="0" duration="2" contentTimeUnit="seconds">{}</Clip></Clips></Clip>"#,
+        audio(10.0)
+    );
+    places(&song(&format!(r#"<Clips>{first}<Clip time="6" duration="2" reference="c1"/></Clips>"#)), &[(0.0, 1.0, 0.0), (3.0, 1.0, 0.0)]);
+    let circle = xml(
+        r#"<Track contentType="audio" id="t1"/>"#,
+        r#"<Lanes track="t1"><Clips id="c1"><Clip time="0" duration="2" reference="c1"/></Clips></Lanes>"#,
+        "",
+    );
+    assert!(read(circle.as_bytes()).unwrap_err().to_string().contains("too deep"));
+}
+
+#[test]
+fn tracks_keep_their_folder_mix_and_order() {
+    let mix = r##"<Track contentType="tracks" id="f" name="Drums" color="#102030"><Channel role="submix"><Volume unit="decibel" value="-3"/></Channel>
+        <Track contentType="audio" id="t1" name="Kick"><Channel audioChannels="1" solo="true"><Mute value="true"/><Pan unit="normalized" value="0.25"/><Volume unit="linear" value="0.5"/></Channel></Track></Track>
+        <Track contentType="audio notes" id="m" name="Main"><Channel role="master"><Volume unit="linear" value="0"/></Channel></Track>"##;
+    let s = with(mix, "", "");
+    let tracks: Vec<_> = s.tracks.iter().map(|t| (t.name.as_str(), t.kind, t.folder, t.pan, t.mute, t.solo)).collect();
+    assert_eq!(
+        tracks,
+        [
+            ("Drums", SongTrackKind::Folder, None, 0.0, false, false),
+            ("Kick", SongTrackKind::Audio, Some(0), -0.5, true, true),
+            ("Main", SongTrackKind::Master, None, 0.0, false, false)
+        ]
+    );
+    let levels: Vec<_> = s.tracks.iter().map(|t| t.volume_db).collect();
+    assert!((levels[0] + 3.0).abs() < 1e-3 && (levels[1] + 6.0206).abs() < 1e-3 && levels[2] == -144.0, "{levels:?}");
+    assert_eq!((s.tracks[0].color, s.tracks[1].channels), (Some([16, 32, 48]), Some(1)));
+}
+
+#[test]
+fn what_is_not_read_is_named() {
+    let tracks = r#"<Track contentType="notes" id="b" name="Bass"><Channel><Devices><Vst3Plugin deviceName="Synth" deviceRole="instrument"/></Devices><Sends><Send><Volume unit="linear" value="1"/></Send></Sends></Channel></Track>
+        <Track contentType="audio" id="t1" name="Vox"/><Track id="e" name="Echo"><Channel role="effect"/></Track>"#;
+    let lanes = r#"<Lanes track="b"><Clips><Clip time="0" duration="4"><Notes/></Clip></Clips></Lanes><Lanes track="t1"><Points><Target parameter="v"/></Points></Lanes>"#;
+    let s = with(tracks, lanes, "");
+    assert_eq!(s.tracks.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(), ["Vox"]);
+    assert_eq!(
+        s.left_out,
+        [
+            "Left out: Automation: Vox",
+            "Left out: Effect, group and VCA channels: Echo",
+            "Left out: MIDI and instrument tracks: Bass",
+            "Left out: Plug-ins: Synth on Bass",
+            "Left out: Sends: Bass"
+        ]
+    );
+}
+
+#[test]
+fn damaged_and_hostile_files_are_refused() {
+    let refused = |xml: &str| read(xml.as_bytes()).unwrap_err().to_string();
+    assert!(refused("<Song/>").contains("isn't a DAWproject"));
+    assert!(refused(r#"<Project version="2.0"/>"#).contains("version"));
+    assert!(refused("<Project").contains("can't be read"));
+    let track = r#"<Track contentType="audio" id="t1"/>"#;
+    let clip = |clip: &str| xml(track, &format!(r#"<Lanes track="t1"><Clips>{clip}</Clips></Lanes>"#), "");
+    assert!(refused(&clip(&format!(r#"<Clip time="NaN" duration="1">{}</Clip>"#, audio(1.0)))).contains("time="));
+    // A tiny loop in a long clip would make millions of clips.
+    let looped = format!(
+        r#"<Clip time="0" duration="1000000" loopStart="0" loopEnd="0.0001"><Clips><Clip time="0" duration="1">{}</Clip></Clips></Clip>"#,
+        audio(1.0)
+    );
+    assert!(refused(&clip(&looped)).contains("too many clips"));
+    let deep = format!("{}{}", r#"<Track contentType="tracks">"#.repeat(60), "</Track>".repeat(60));
+    assert!(refused(&xml(&deep, "", "")).contains("nested too deep"));
+}

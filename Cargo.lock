@@ -6945,6 +6945,7 @@ version = "0.21.0"
 dependencies = [
  "cfb",
  "craft-aaf",
+ "craft-xml",
  "serde",
  "serde_json",
  "soundcraft-model",
