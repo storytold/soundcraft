@@ -1084,7 +1084,7 @@ impl Reading {
             });
         }
         for (slot, settings, same_sound) in self.known.states.iter().chain(&self.read) {
-            if settings.len() <= soundcraft_model::b64::MAX_DECODED_BYTES {
+            if fits(settings) {
                 store(*slot, *same_sound, &|i| i.set_state_bytes(settings));
             }
         }
@@ -1097,7 +1097,7 @@ impl Reading {
         Some(s)
     }
 
-    /// Whether hosted plugins of `s` besides the one in `asked` gave no settings so far.
+    /// Whether hosted plugins of `s` besides the one in `asked` gave no settings so far, or some too large for the copy.
     fn unread(&self, s: &Session, asked: Slot) -> bool {
         s.tracks.iter().any(|t| {
             let inserts = t.mixer.inserts.iter().enumerate().filter_map(|(slot, i)| Some((slot, i.as_ref()?)));
@@ -1106,10 +1106,15 @@ impl Reading {
                 let slot = (t.id, slot);
                 soundcraft_mix::is_third_party(&i.plugin)
                     && slot != asked
-                    && !self.known.states.iter().chain(&self.read).any(|(read, ..)| *read == slot)
+                    && !self.known.states.iter().chain(&self.read).rfind(|(read, ..)| *read == slot).is_some_and(|(_, settings, _)| fits(settings))
             })
         })
     }
+}
+
+/// Whether a session can hold these settings of a plugin.
+fn fits(settings: &[u8]) -> bool {
+    settings.len() <= soundcraft_model::b64::MAX_DECODED_BYTES
 }
 
 /// What the writer has to write: the session, the file it was opened from, the recording running in it, and the plugin
@@ -8129,11 +8134,11 @@ mod tests {
     }
 
     /// Whether the plugin that hangs is asked first or last, a knob turned since on the other one is in the copy, and the
-    /// copy says whether what only that plugin knows can be missing.
+    /// copy says whether what only that plugin knows can be missing. Settings too large for a session are missing too.
     #[test]
-    fn a_recovery_copy_tells_of_the_plugins_that_were_not_asked_yet() {
-        for hangs_first in [true, false] {
-            let dir = folder(if hangs_first { "hangs-first" } else { "hangs-last" });
+    fn a_recovery_copy_tells_of_the_plugins_whose_settings_it_lacks() {
+        for (hangs_first, too_large) in [(true, false), (false, false), (false, true)] {
+            let dir = folder(&format!("hangs-{hangs_first}-{too_large}"));
             let (root, (mut e, _, [a, b])) = (dir.join("Autosave"), asked(&dir));
             for i in e.session_mut().track_mut(a.0).unwrap().mixer.inserts.iter_mut().flatten() {
                 i.plugin = "clap:org.soundcraft.test.none".into();
@@ -8144,18 +8149,19 @@ mod tests {
             let reading = saver.watch(e.session_arc(), e.path.clone(), None, KnownSettings::default());
             if !hangs_first {
                 reading.asking(b, "B");
-                reading.answered(Some((b"new".to_vec(), false)));
+                let settings = if too_large { vec![0; soundcraft_model::b64::MAX_DECODED_BYTES + 1] } else { b"new".to_vec() };
+                reading.answered(Some((settings, false)));
             }
             reading.asking(a, "A");
             wait_for(|| named(&root, SESSION) == 1);
             drop(saver);
             let left = leftovers(&root);
-            assert_eq!(left[0].unanswered.as_ref().unwrap().others, hangs_first);
+            assert_eq!(left[0].unanswered.as_ref().unwrap().others, hangs_first || too_large);
             let mut r = Engine::default();
             recover(&mut r, &left[0]).unwrap();
             let other = r.session().track(b.0).unwrap().mixer.inserts[b.1].as_ref().unwrap();
             assert_eq!(other.params.get("gain"), Some(&-7.5));
-            assert_eq!(settings(&r, b), if hangs_first { b"last known".to_vec() } else { b"new".to_vec() });
+            assert_eq!(settings(&r, b), if hangs_first || too_large { b"last known".to_vec() } else { b"new".to_vec() });
             let _ = std::fs::remove_dir_all(&dir);
         }
     }
