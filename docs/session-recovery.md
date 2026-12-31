@@ -13,7 +13,10 @@ when power fails.
 
 1. Restart SoundCraft with the same profile. **Recover Unsaved Work** offers the
    newest usable checkpoint for each abandoned session. **Later** keeps it
-   for another launch.
+   for another launch. Once another open copy of SoundCraft has recovered or
+   discarded a session, this one stops offering it. A history that stays on
+   disk after its recovery is offered again at a later start, until a save
+   or **Discard** retires it.
 2. Choose **Recover** or expand **Earlier versions** to open a previous edit
    as a copy. Recovery keeps the original path only if the project is
    accessible, strictly older than its checkpoint and still the same length.
@@ -62,9 +65,15 @@ When Save As needs to create folders for a recovered project, SoundCraft
 records which parent directories still need confirmation. If the save is
 interrupted, reopening the same checkpoint and saving again checks them
 even if the folders now exist. If the recovery folder is unavailable,
-you can still save to a working drive. SoundCraft confirms the new folders
-during that save and keeps any remaining recovery copy. A failed or incomplete save leaves the
-checkpoint available. If a streamed copy cannot be opened or is shorter
+you can still save to a working drive. SoundCraft places a small
+`.soundcraft-confirm-…` file beside each new folder on that drive.
+Leave these files in place if the save is interrupted. When you recover
+and save again, SoundCraft checks the folders before removing its markers.
+An incomplete marker from an interrupted save stays in place and does
+not block another attempt. If SoundCraft can write the project but cannot
+confirm a new folder, it reports the error and keeps the recovery copy.
+Try saving again when the folder is available.
+If a streamed copy cannot be opened or is shorter
 than the recovered audio, SoundCraft keeps playing the original stream.
 
 The writer syncs new audio before publishing a numbered directory containing
