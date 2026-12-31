@@ -985,6 +985,10 @@ fn remove_range(s: &mut Session, track: TrackId, range: Range, shuffle: bool, ke
     if range.is_empty() {
         return Vec::new();
     }
+    // What comes after the range moves up to its start.
+    if shuffle && !holds_locked(s, track, range) {
+        end_held_notes(s, track, range.start, keep_locked);
+    }
     let separate = if keep_locked { separate_at } else { separate_all_at };
     separate(s, track, range.start);
     separate(s, track, range.end);
@@ -1089,6 +1093,11 @@ fn take_out_clips(s: &mut Session, ids: &[ClipId], shuffle: bool) -> usize {
     let mut gone = Vec::new();
     for track in s.tracks.iter().map(|t| t.id).collect::<Vec<_>>() {
         if shuffle {
+            // What comes after a clip that lifts moves up to its start.
+            let lifted = s.track(track).map(|t| t.clips().iter().filter(|c| ids.contains(&c.id) && !locked(c)).map(|c| c.start).collect::<Vec<_>>());
+            for at in lifted.unwrap_or_default() {
+                end_held_notes(s, track, at, true);
+            }
             gone.extend(lift_all(s, track, &ids, Lifted::Deleted).iter().map(|(c, _)| c.id));
         }
         if let Some(pl) = s.track_mut(track).and_then(|t| t.playlist_mut()) {
@@ -1289,17 +1298,55 @@ pub fn take_range(s: &Session, track: TrackId, range: Range) -> Vec<Clip> {
     copy_range(s, track, range).into_iter().filter(|c| !locked(c)).collect()
 }
 
+/// A note on its way into one sequence with the notes of other clips.
+pub(crate) struct ClipNote {
+    pub note: soundcraft_midi::Note,
+    pub clip: ClipId,
+    /// The tick its clip ends at, on the same time line as the note.
+    pub clip_end: i64,
+    /// Its clip is muted: the note is kept, but it doesn't end another one.
+    pub muted: bool,
+}
+
+/// End the notes that are longer than their clip where they stop sounding once clips are put together
+/// in one sequence: at the next note of the same pitch and channel from another clip. One that starts together with
+/// that note ends with it, so its end doesn't cut the note that sounds. The next note of its own clip takes
+/// it over: the two end together. Notes that end inside their clip overlap as they always did.
+pub(crate) fn end_overlong_notes(notes: &mut [ClipNote]) {
+    notes.sort_by_key(|n| n.note.start);
+    // Going backwards, for each channel and pitch: the start, clip and length of the nearest later note.
+    let mut later: std::collections::HashMap<(u8, u8), (i64, ClipId, i64)> = std::collections::HashMap::new();
+    for ClipNote { note: n, clip, clip_end, muted } in notes.iter_mut().rev() {
+        let end = n.start.saturating_add(n.length);
+        if end > *clip_end
+            && let Some((next, next_clip, length)) =
+                later.get(&(n.channel, n.pitch)).filter(|(next, c, _)| *next < if c == clip { *clip_end } else { end })
+        {
+            let apart = next.saturating_sub(n.start);
+            n.length = if apart == 0 || next_clip == clip { apart.saturating_add(*length) } else { apart };
+        }
+        if !*muted {
+            later.insert((n.channel, n.pitch), (n.start, *clip, n.length));
+        }
+    }
+}
+
 /// Merge the MIDI inside `range` into one clip covering the whole range, gaps included, as it
-/// sounds (muted clips stay silent). Returns false for tracks that aren't MIDI or instrument tracks.
+/// sounds (muted clips stay silent, and a note longer than its clip rings on). Returns false for tracks that aren't MIDI or instrument tracks.
 pub fn consolidate_midi(s: &mut Session, track: TrackId, range: Range) -> bool {
     let Some(name) = s.track(track).filter(|t| t.kind.is_midi()).map(|t| t.name.clone()) else { return false };
     let mut merged = soundcraft_midi::Sequence::default();
+    let mut notes = Vec::new();
     {
         let t = TimeCtx::of(s);
         for c in s.track(track).into_iter().flat_map(|tr| tr.clips()).filter(|c| !c.muted) {
-            add_midi_part(&mut merged, c, range, t);
+            let from = merged.notes.len();
+            let Some(clip_end) = add_whole_notes(&mut merged, c, range, t) else { continue };
+            notes.extend(merged.notes.drain(from..).map(|note| ClipNote { note, clip: c.id, clip_end, muted: false }));
         }
     }
+    end_overlong_notes(&mut notes);
+    merged.notes = notes.into_iter().map(|n| n.note).collect();
     // Not `Sequence::sort`: notes that start together on one pitch keep their order, as in `cmd::midi::sort_tracked`.
     merged.notes.sort_by_key(|n| (n.start, n.pitch));
     merged.ctrls.sort_by_key(|c| c.tick);
@@ -1312,13 +1359,23 @@ pub fn consolidate_midi(s: &mut Session, track: TrackId, range: Range) -> bool {
 /// Add to `into`, a sequence that starts where `range` does, what the MIDI clip `c` holds within
 /// `range`. The caller sorts it.
 pub(crate) fn add_midi_part(into: &mut soundcraft_midi::Sequence, c: &Clip, range: Range, t: TimeCtx<'_>) {
-    let Some(part) = part_of(c, range, t) else { return };
+    let from = into.notes.len();
+    if let Some(end) = add_whole_notes(into, c, range, t) {
+        for n in into.notes.iter_mut().skip(from) {
+            n.length = n.length.min(end - n.start);
+        }
+    }
+}
+
+/// [`add_midi_part`], but a note that is longer than the part keeps its length. Returns the tick where
+/// the part ends in `into`.
+fn add_whole_notes(into: &mut soundcraft_midi::Sequence, c: &Clip, range: Range, t: TimeCtx<'_>) -> Option<i64> {
+    let part = part_of(c, range, t)?;
     let base = t.ticks(range.start);
     let at = t.ticks(range.start.saturating_add(part.start)).saturating_sub(base);
     let len = t.ticks(range.start.saturating_add(part.end())).saturating_sub(base).saturating_sub(at);
-    let ClipContent::Midi { sequence } = part.content else { return };
+    let ClipContent::Midi { sequence } = part.content else { return None };
     for mut n in sequence.notes.into_iter().filter(|n| (0..len).contains(&n.start)) {
-        n.length = n.length.min(len - n.start);
         n.start += at;
         into.notes.push(n);
     }
@@ -1330,6 +1387,7 @@ pub(crate) fn add_midi_part(into: &mut soundcraft_midi::Sequence, c: &Clip, rang
         e.tick += at;
         into.sysex.push(e);
     }
+    Some(at.saturating_add(len))
 }
 
 /// Insert `clips` (positions relative to 0) at `at`. Overwrites what's underneath, from the first
@@ -1368,6 +1426,66 @@ pub fn place_clip(s: &mut Session, track: TrackId, clip: Clip) {
     }
 }
 
+/// End the notes that are still held at `at` there, for an edit that puts other material after it:
+/// they would ring over it. Both a note whose clip goes on past `at` and one that rings on after
+/// its clip. With `keep_locked`, time- and edit-locked clips stay as they are. The notes kept for
+/// Restore Performance end there too, or restoring would bring a held one back.
+pub(crate) fn end_held_notes(s: &mut Session, track: TrackId, at: Samples, keep_locked: bool) {
+    let Some(tr) = s.track(track) else { return };
+    let ended = held_notes_ended(s, tr, at, keep_locked);
+    let mut performed = tr.clone();
+    let mut any = false;
+    for c in performed.playlist_mut().into_iter().flat_map(|pl| &mut pl.clips) {
+        if let (Some(played), ClipContent::Midi { sequence }) = (s.midi_originals.get(&c.id.0), &mut c.content) {
+            sequence.clone_from(played);
+            any = true;
+        }
+    }
+    let performed = if any { held_notes_ended(s, &performed, at, keep_locked) } else { Vec::new() };
+    for (id, i, note) in ended {
+        if let Some(ClipContent::Midi { sequence }) = s.find_clip_mut(id).map(|c| &mut c.content)
+            && let Some(n) = sequence.notes.get_mut(i)
+        {
+            *n = note;
+        }
+    }
+    for (id, i, note) in performed {
+        if let Some(n) = s.midi_originals.get_mut(&id.0).and_then(|played| played.notes.get_mut(i)) {
+            *n = note;
+        }
+    }
+}
+
+/// The notes of `tr` that are still held at `at`, as they are when they end there: each one's clip and
+/// its place in the clip's sequence. Also one that a note starting right at `at` takes over from: the edit may
+/// take that one away. See [`end_held_notes`].
+fn held_notes_ended(s: &Session, tr: &Track, at: Samples, keep_locked: bool) -> Vec<(ClipId, usize, soundcraft_midi::Note)> {
+    let mut ended = Vec::new();
+    let t = TimeCtx::of(s);
+    let ringing = soundcraft_mix::notes_ringing_up_to(s, tr, at);
+    for c in tr.clips().iter().filter(|c| !(keep_locked && locked(c)) && c.start < at) {
+        let ClipContent::Midi { sequence } = &c.content else { continue };
+        let end = t.ticks(at).saturating_sub(t.ticks(c.start));
+        let cut = at < c.end();
+        for (i, n) in sequence.notes.iter().enumerate().filter(|(i, n)| n.start < end && (cut || ringing.contains(&(c.id, *i)))) {
+            let mut short = *n;
+            soundcraft_mix::end_note_at(s, tr, &mut short, end);
+            if short.length != n.length {
+                ended.push((c.id, i, short));
+            }
+        }
+    }
+    ended
+}
+
+/// Place a recorded MIDI take. A note that is still held where the take begins ends there, rather
+/// than ringing over what was just played, whether the take cuts into its clip or comes after it.
+/// Locked clips stay as they are.
+pub fn place_midi_take(s: &mut Session, track: TrackId, take: Clip) {
+    end_held_notes(s, track, take.start, true);
+    place_clip(s, track, take);
+}
+
 /// Place `clip`, a copy of what `from` holds on the same track, as [`place_clip`] does. With
 /// Automation Follows Edit the automation under `from` is copied with it, as [`copy_clips`] does.
 /// Where the tempo differs, each point keeps its musical place in the copy, as its notes do.
@@ -1400,7 +1518,6 @@ pub fn place_copy(s: &mut Session, track: TrackId, from: Range, clip: Clip) -> b
     place_clip(s, track, clip);
     replaced
 }
-
 /// Insert silence: shift material at/after `range.start` right by the range length (Insert Time;
 /// Shuffle mode edits use [`make_room`]).
 pub fn insert_silence(s: &mut Session, track: TrackId, range: Range) {
