@@ -36,7 +36,15 @@ pub fn specs() -> Vec<CommandSpec> {
         ),
         cmd!("track.ungroup", "Delete Group", [], None, "{group: id|name}", always, delete_group),
         cmd!("track.groups_delete_active", "Delete Active Groups", [], None, "{} — inactive groups stay", has_active_groups, delete_active_groups),
-        cmd!("track.group_toggle", "Toggle Group Active", [], None, "{group: id|name}", always, toggle_group),
+        cmd!(
+            "track.group_toggle",
+            "Toggle Group Active",
+            [],
+            None,
+            "{group: id|name, resume?: false} (`resume`: when this turns the group off while all groups are suspended, resuming them brings it back)",
+            always,
+            toggle_group
+        ),
         cmd!(
             "track.group_modify",
             "Modify Group",
@@ -570,13 +578,21 @@ fn delete_active_groups(e: &mut Engine, _: &Value) -> Result<Value> {
 }
 
 fn toggle_group(e: &mut Engine, p: &Value) -> Result<Value> {
-    let g = find_group(e, p, "track.group_toggle")?;
+    const CMD: &str = "track.group_toggle";
+    let g = find_group(e, p, CMD)?;
+    let resume = match p.get("resume") {
+        None => false,
+        Some(v) => v.as_bool().ok_or_else(|| bad(CMD, "`resume` must be a bool"))?,
+    };
     let s = e.session_mut();
     let mut active = false;
     if let Some(gr) = s.groups.iter_mut().find(|x| x.id == g) {
         gr.active = !gr.active;
         active = gr.active;
     }
+    // Chosen by hand during a suspension: resuming leaves the group as it is now, unless it is asked to bring it back.
+    let back = resume && !active && groups_suspended(s);
+    s.edit.set_flag(&suspended_flag(g), back);
     Ok(json!({"active": active}))
 }
 
@@ -592,6 +608,13 @@ pub(super) fn suspended_flag(group: soundcraft_model::GroupId) -> String {
 /// Whether Suspend All Groups is on. A group turned on since then is active all the same.
 pub fn groups_suspended(s: &Session) -> bool {
     s.edit.flag(GROUPS_SUSPENDED)
+}
+
+impl Engine {
+    /// Whether resuming the suspended groups turns `group` on.
+    pub fn group_resumes(&self, group: soundcraft_model::GroupId) -> bool {
+        self.session().edit.flag(&suspended_flag(group))
+    }
 }
 
 /// Suspend All Groups (#1991), as in Pro Tools: every group goes inactive at once, and the next press
@@ -3547,6 +3570,29 @@ mod tests {
         e.execute("track.group_toggle", &json!({"group": drums})).unwrap();
         e.execute("track.group_suspend_all", &json!({})).unwrap();
         assert_eq!(e.session().groups.iter().map(|g| g.active).collect::<Vec<_>>(), [true, true]);
+    }
+
+    /// #4020: a group the suspension turned off, and the user then switched on and off again, stays off. One undo brings
+    /// back both the group and what resuming does with it.
+    #[test]
+    fn resuming_leaves_a_group_off_that_was_switched_on_and_off_during_the_suspension() {
+        let mut e = crate::demo::demo_engine();
+        let drums = e.execute("track.group", &json!({"tracks": ["Kick", "Snare"], "name": "Drums"})).unwrap()["group"].clone();
+        e.execute("track.group", &json!({"tracks": ["Bass", "Pad"], "name": "Low"})).unwrap();
+        let active = |e: &Engine| e.session().groups.iter().map(|g| g.active).collect::<Vec<_>>();
+        e.execute("track.group_suspend_all", &json!({})).unwrap();
+        for on in [true, false] {
+            assert_eq!(e.execute("track.group_toggle", &json!({"group": drums})).unwrap()["active"], on);
+        }
+        e.execute("track.group_suspend_all", &json!({})).unwrap();
+        assert_eq!(active(&e), [false, true]);
+        // Back to before the group was touched: the resume, the click off and the click on.
+        for _ in 0..3 {
+            assert!(e.undo());
+        }
+        assert_eq!(active(&e), [false, false]);
+        e.execute("track.group_suspend_all", &json!({})).unwrap();
+        assert_eq!(active(&e), [true, true]);
     }
 
     /// Chosen playlists go from any tracks in one undo step, the active ones stay active, and a list that no longer
