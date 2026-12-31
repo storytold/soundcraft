@@ -129,6 +129,7 @@ mod tests {
             channels: 1,
             frames: 0,
             sample_rate: 48_000,
+            missing: false,
         };
         let got = hint(&Engine::default(), &media, &dir);
         let _ = std::fs::remove_dir_all(&dir);
@@ -155,8 +156,16 @@ mod tests {
         e.execute("media.configure", &serde_json::json!({"enabled": true, "folders": [media_dir]})).unwrap();
         let identity = MediaIdentity::Mxf { file_package_umid: [1; 32], aaf_source_slot: None, mxf_track_id: None, material_package_umid: None };
         let path = link.join("take.mxf").to_str().unwrap().to_owned();
-        let media =
-            Media { file_reference: Some(identity), key: "k".into(), name: "Dialogue".into(), path, channels: 1, frames: 0, sample_rate: 48_000 };
+        let media = Media {
+            file_reference: Some(identity),
+            key: "k".into(),
+            name: "Dialogue".into(),
+            path,
+            channels: 1,
+            frames: 0,
+            sample_rate: 48_000,
+            missing: false,
+        };
         let started = std::time::Instant::now();
         let got = hint(&e, &media, &media_dir);
         let elapsed = started.elapsed();
@@ -181,8 +190,16 @@ mod tests {
         }
         let identity = MediaIdentity::Mxf { file_package_umid: [1; 32], aaf_source_slot: None, mxf_track_id: None, material_package_umid: None };
         let path = "/elsewhere/take.mxf".to_owned();
-        let media =
-            Media { file_reference: Some(identity), key: "k".into(), name: "Dialogue".into(), path, channels: 1, frames: 0, sample_rate: 48_000 };
+        let media = Media {
+            file_reference: Some(identity),
+            key: "k".into(),
+            name: "Dialogue".into(),
+            path,
+            channels: 1,
+            frames: 0,
+            sample_rate: 48_000,
+            missing: false,
+        };
         let started = std::time::Instant::now();
         let got = hint(&Engine::default(), &media, &dir);
         let elapsed = started.elapsed();
