@@ -519,7 +519,7 @@ pub fn split_clip(clip: &Clip, at: Samples, new_id: ClipId, t: TimeCtx<'_>) -> O
 
 /// Trim a MIDI clip's start: drop notes before the new start and re-anchor the rest. Returns the ticks the notes moved
 /// earlier by (0 for a clip without notes), for what the session keeps by their ticks: the swing state of the clip, which
-/// [`crate::clip_effects::cut_swing_start`] counts from the new start.
+/// [`crate::clip_effects::cut_step_start`] counts from the new start.
 pub(crate) fn rebase_midi_start(clip: &mut Clip, old_start: Samples, t: TimeCtx<'_>) -> i64 {
     let delta = t.ticks(clip.start) - t.ticks(old_start);
     if let ClipContent::Midi { sequence } = &mut clip.content {
@@ -738,7 +738,7 @@ fn trim_performance(performances: &mut Performances, clip: &Clip, start: Samples
     }
 }
 
-/// Counts the swing state of MIDI clip `id` of the session from the new start of a trim that cuts its start at `cut`,
+/// [`crate::clip_effects::cut_step_start`] for MIDI clip `id` of the session and a trim that cuts its start at `cut`,
 /// before that trim is put in place.
 pub(crate) fn trim_kept_swing(s: &mut Session, id: ClipId, cut: Samples) {
     let t = TimeCtx::of(s);
@@ -746,7 +746,7 @@ pub(crate) fn trim_kept_swing(s: &mut Session, id: ClipId, cut: Samples) {
     else {
         return;
     };
-    crate::clip_effects::cut_swing_start(s, id, delta);
+    crate::clip_effects::cut_step_start(s, id, delta);
 }
 
 /// [`trim_performance`] for clip `id` of the session, before the trim that cuts its start at `cut` is put in place.
@@ -829,11 +829,19 @@ fn split_at(s: &mut Session, track: TrackId, at: Samples, auto_name: impl Fn(&Cl
         }
     }
     let count = pieces.len();
-    crate::clip_effects::share(s, pieces);
+    share_with_pieces(s, pieces);
     for (clip, state) in swing_updates {
         crate::clip_effects::set_swing_state(s, clip, &state);
     }
     count
+}
+
+/// Gives each new piece of a split the Clip Effects and swing of its clip. It starts mid-clip, so no step rows.
+fn share_with_pieces(s: &mut Session, pieces: Vec<(ClipId, ClipId)>) {
+    crate::clip_effects::share(s, pieces.iter().copied());
+    for (_, piece) in pieces {
+        crate::clip_effects::drop_step_rows(s, piece);
+    }
 }
 
 /// Split every audio clip on a track's active playlist at each of `points`, except time- or
@@ -910,7 +918,7 @@ fn split_at_points(s: &mut Session, track: TrackId, points: &[Samples], skip: im
     pl.clips = out;
     pl.sort();
     s.midi_originals = performances;
-    crate::clip_effects::share(s, pieces);
+    share_with_pieces(s, pieces);
     for (clip, state) in swing_states {
         crate::clip_effects::set_swing_state(s, clip, &state);
     }
@@ -2169,7 +2177,7 @@ pub fn trim_to(s: &mut Session, track: TrackId, range: Range) -> usize {
     pl.sort();
     s.midi_originals = performances;
     for (id, delta) in cut {
-        crate::clip_effects::cut_swing_start(s, id, delta);
+        crate::clip_effects::cut_step_start(s, id, delta);
     }
     n
 }
@@ -2199,7 +2207,7 @@ pub fn trim_start_to(s: &mut Session, track: TrackId, at: Samples) -> usize {
     }
     s.midi_originals = performances;
     for (id, delta) in cut {
-        crate::clip_effects::cut_swing_start(s, id, delta);
+        crate::clip_effects::cut_step_start(s, id, delta);
     }
     n
 }
@@ -3720,7 +3728,7 @@ pub fn delete_fades(s: &mut Session, track: TrackId, range: Range) -> usize {
     pl.sort();
     s.midi_originals = performances;
     for (id, delta) in cut {
-        crate::clip_effects::cut_swing_start(s, id, delta);
+        crate::clip_effects::cut_step_start(s, id, delta);
     }
     n
 }

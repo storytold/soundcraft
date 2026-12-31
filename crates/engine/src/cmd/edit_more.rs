@@ -653,7 +653,7 @@ fn paste_merge_midi(e: &mut Engine, p: &Value) -> Result<Value> {
                         h.trim_start_to(pos);
                         let cut = ops::rebase_midi_start(h, first_start, ops::TimeCtx { tempo: &tempo, sr });
                         let earlier = tempo.samples_to_ticks(first_start, sr) - tempo.samples_to_ticks(h.start, sr);
-                        crate::clip_effects::cut_swing_start(s, first, cut);
+                        crate::clip_effects::cut_step_start(s, first, cut);
                         // Restore Performance counts from the clip's start as well.
                         if let Some(kept) = s.midi_originals.get_mut(&first.0) {
                             kept.notes.iter_mut().for_each(|n| n.start = n.start.saturating_add(earlier));
@@ -720,6 +720,9 @@ fn paste_merge_midi(e: &mut Engine, p: &Value) -> Result<Value> {
                         }
                         part.id = s.new_clip_id();
                         cb.give_effects(s, std::slice::from_ref(source), &[part.id]);
+                        if range.start > pos {
+                            crate::clip_effects::drop_step_rows(s, part.id);
+                        }
                         // Only locked clips can play here, and the new clip lies over them: there is nothing to clear.
                         if let Some(pl) = s.track_mut(*t).and_then(|tr| tr.playlist_mut()) {
                             pl.clips.push(part);
