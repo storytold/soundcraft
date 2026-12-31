@@ -270,10 +270,6 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
             }
         }
     }
-    finish_import(&mut state, app);
-    if state.importing.is_some() {
-        ctx.request_repaint_after(std::time::Duration::from_millis(50));
-    }
     if state.open {
         let mut open = true;
         let window =
@@ -483,6 +479,11 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
             stop_import(&mut state, app);
             state.open = false;
         }
+    }
+    // After the window, so Stop or Cancel pressed in the frame the audio is read in still counts.
+    if state.importing.is_some() {
+        finish_import(&mut state, app);
+        ctx.request_repaint_after(std::time::Duration::from_millis(if state.importing.is_some() { 50 } else { 0 }));
     }
     if let Some(report) = &state.report {
         let mut open = true;
@@ -703,11 +704,12 @@ mod tests {
         assert!(h.unnamed_widgets().is_empty(), "{}", h.unnamed_widgets().join("\n"));
         assert!(h.get_by_label("Stop").is_focused(), "the keyboard follows the button");
         assert!(h.state().engine.session().tracks.is_empty());
+        // Pressed in the very frame in which the tracks could come in.
+        h.state_mut().engine.transport.playing = false;
         h.key_press(egui::Key::Enter);
         h.run_steps(2);
         assert!(h.state().aaf_import.importing.is_none() && h.state().aaf_import.open);
         assert!(h.state().ui.status.contains("stopped"), "{}", h.state().ui.status);
-        h.state_mut().engine.transport.playing = false;
         h.run_steps(2);
         assert!(h.state().engine.session().tracks.is_empty() && h.get_by_label("Import").is_focused());
 
@@ -722,6 +724,7 @@ mod tests {
         settle(&mut h, &|app| app.aaf_import.importing.is_none());
         assert!(h.state().engine.session().tracks.is_empty() && h.state().aaf_import.error.is_some());
 
+        h.step();
         h.get_by_label("Import").click();
         h.step();
         settle(&mut h, &|app| !app.aaf_import.open);
