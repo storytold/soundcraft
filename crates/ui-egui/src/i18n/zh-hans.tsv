@@ -109,6 +109,7 @@ Beat Analysis	The end cannot be beyond {max} samples.	终点不能超过 {max} �
 	Clear Special	特殊清除
 	Clear Trim Automation	清除微调自动化
 	Click	节拍器
+	Click on the beat to set the tempo	跟着节拍点击以设置速度
 	Click/Countoff...	节拍器/预备拍...
 	Clip	片段
 	Clip Effects	片段效果
@@ -235,6 +236,9 @@ Beat Analysis	The end cannot be beyond {max} samples.	终点不能超过 {max} �
 	Heal Separation	修复分离
 	Hide All Floating Windows	隐藏全部浮动窗口
 	Hide automation	隐藏自动化
+	Hide Others	隐藏其他
+	Hide SoundCraft	隐藏 SoundCraft
+	Quit SoundCraft	退出 SoundCraft
 	I/O	I/O
 	I/O...	I/O...
 	Identify Beat...	识别节拍...
@@ -416,7 +420,10 @@ Beat Analysis	The end cannot be beyond {max} samples.	终点不能超过 {max} �
 	Rulers	标尺
 	S-Curve...	S 曲线...
 	Scroll Into View	滚动到可见位置
+	Services	服务
 	Set Preferences	设置首选项
+	Settings...	设置...
+	Show All	全部显示
 	Show volume automation	显示音量自动化
 	SIP (Solo In Place)	就地独奏 (SIP)
 	Samples	采样
@@ -491,6 +498,8 @@ Beat Analysis	The end cannot be beyond {max} samples.	终点不能超过 {max} �
 	System Usage	系统使用情况
 	TCE Edit to Timeline Selection	TCE 编辑到时间线选区
 	Tab to Transient	Tab 至瞬态
+	Tap	敲击
+	Tap Tempo	敲击速度
 	Target Playlist	目标播放列表
 	Task Manager	任务管理器
 	Tempo	速度
@@ -1438,6 +1447,7 @@ automation	trim	微调
 	German	德语
 	Spanish	西班牙语
 	Finnish	芬兰语
+	Russian	俄语
 	Report a problem	报告问题
 	Updated by ArtCraft Launcher.	由 ArtCraft Launcher 更新。
 	The device allows {}–{} samples; it runs at its default buffer, {} samples.	设备允许 {}–{} 个采样；它以默认缓冲区运行，{} 个采样。

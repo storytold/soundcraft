@@ -90,8 +90,9 @@ impl SoundApp {
             unread.retain(|&(t, slot)| p.state_generation(t, slot).is_none_or(|g| g == self.engine.state_generation(t, slot)));
             failed = unread;
             failed.extend(self.store_plugin_states(states));
-            // A slot that now reads and stores holds nothing back any more.
-            self.editor_states_unread.retain(|k| failed.contains(k));
+            // Of the slots that failed, those with a change are remembered, as the poll forgets them.
+            let changed: Vec<_> = self.editor_states.iter().chain(&self.unstored_plugins).copied().collect();
+            self.unstored_plugins = failed.iter().filter(|k| changed.contains(k)).copied().collect();
         }
         // Anything still queued belongs to a track the capture did not return. A save must not
         // write the session without those values, and `state: null` would clear a stored blob.
@@ -852,7 +853,7 @@ impl SoundApp {
             let queued = self.queued_instrument_tracks();
             self.persist_queued_instrument_params(&queued);
             self.editor_states.clear();
-            self.editor_states_unread.clear();
+            self.unstored_plugins.clear();
             self.panel_corrections.clear();
             return;
         };
@@ -862,21 +863,23 @@ impl SoundApp {
         let known = |k: &(TrackId, usize)| changed.contains(k) || self.editor_states.contains(k) || reports.iter().any(|e| (e.0, e.1) == *k);
         let settled: Vec<_> = p.take_settled().into_iter().filter(|k| !known(k)).collect();
         changed.extend(&settled);
-        let mut read = Vec::new();
+        let mut asked = Vec::new();
         let (edits, states, missed) = editor_changes(
             &mut self.editor_states,
             reports,
             changed,
             |(t, slot)| !p.editor_open(t, slot),
             |due| {
-                read = due.to_vec();
+                asked.extend_from_slice(due);
                 p.capture_states_of(due)
             },
         );
+        // (one read only in case keeps the change it couldn't give before)
+        self.unstored_plugins.retain(|k| !asked.contains(k) || settled.contains(k));
         // A gesture that ended is read once: a plugin that gave no state leaves its edit out of the session.
         // One that can't give a state at all has nothing to read: what its editor reported is all there is.
-        read.retain(|k| !states.iter().any(|(t, slot, _)| (*t, *slot) == *k) && !settled.contains(k) && p.reads_state(k.0, k.1));
-        self.finish_editor_capture(edits, states, &missed, read);
+        asked.retain(|k| !states.iter().any(|(t, slot, _)| (*t, *slot) == *k) && !settled.contains(k) && p.reads_state(k.0, k.1));
+        self.finish_editor_capture(edits, states, &missed, asked);
     }
 
     /// As [`Self::apply_editor_edits`], now and with every open window given its turn first: for a
@@ -907,8 +910,8 @@ impl SoundApp {
         for k in unread {
             // An instrument's queued parameters stored instead of its state are the edit, in the session.
             let stored_instead = k.1 == soundcraft_mix::INSTRUMENT_SLOT && queued.contains(&k.0) && !left.contains(&k.0);
-            if !stored_instead && !self.editor_states_unread.contains(&k) {
-                self.editor_states_unread.push(k);
+            if !stored_instead && !self.unstored_plugins.contains(&k) {
+                self.unstored_plugins.push(k);
             }
         }
     }
@@ -986,10 +989,10 @@ impl SoundApp {
         // What is stored holds nothing back; what couldn't be stored (too large, say) does.
         let stored: Vec<(TrackId, usize)> = states.iter().map(|(t, slot, _)| (*t, *slot)).collect();
         let failed = self.store_plugin_states(states);
-        self.editor_states_unread.retain(|k| !stored.contains(k));
+        self.unstored_plugins.retain(|k| !stored.contains(k));
         for k in &failed {
-            if !self.editor_states_unread.contains(k) {
-                self.editor_states_unread.push(*k);
+            if !self.unstored_plugins.contains(k) {
+                self.unstored_plugins.push(*k);
             }
         }
         failed
@@ -1916,6 +1919,25 @@ mod tests {
         }
     }
 
+    /// Closing the session is the last time its plugins are read: a change in a window still waiting for its turn is
+    /// asked about, wherever that window stands in the queue.
+    #[test]
+    fn closing_asks_about_the_last_edit_of_a_window_still_waiting_for_its_turn() {
+        for changed in 0..2 {
+            let (mut app, t, _) = app_with_editors();
+            let track = soundcraft_model::TrackId(t);
+            let player = app.player.as_ref().unwrap();
+            let turned = [(); 2].map(|()| std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)));
+            for (slot, turned) in turned.iter().enumerate() {
+                player.set_editor(track, slot, SlowWindow::new(turned, ("threshold", -12.0)));
+            }
+            assert!(player.idle().is_empty(), "a frame before any knob is turned");
+            app.engine.mark_clean();
+            turned[changed].store(true, std::sync::atomic::Ordering::Relaxed);
+            assert!(crate::dialogs::ask_to_save(&mut app, "app.quit", &json!({})), "insert {changed}");
+        }
+    }
+
     /// Undo takes back a knob just turned in an instrument's window, not the step before it, wherever the window stands
     /// in the queue of slow ones.
     #[test]
@@ -2003,5 +2025,111 @@ mod tests {
         app.run("window.plugin_close", json!({"track": t, "slot": 0})).unwrap();
         app.open_inserted();
         assert!(!open[0].load(std::sync::atomic::Ordering::Relaxed), "no editor opens without its window");
+    }
+
+    /// A plugin editor that can't open while `.0` is set.
+    struct Stuck(std::sync::Arc<std::sync::atomic::AtomicBool>, bool);
+
+    impl soundcraft_dsp::PluginEditor for Stuck {
+        fn open(&mut self) -> Result<(), String> {
+            if self.0.load(std::sync::atomic::Ordering::Relaxed) {
+                return Err("no room on this screen".into());
+            }
+            self.1 = true;
+            Ok(())
+        }
+        fn close(&mut self) {
+            self.1 = false;
+        }
+        fn is_open(&self) -> bool {
+            self.1
+        }
+        fn idle(&mut self) -> Vec<(String, f32)> {
+            Vec::new()
+        }
+    }
+
+    /// A plugin that only says it has no view once it is asked for one.
+    struct NoView(bool);
+
+    impl soundcraft_dsp::PluginEditor for NoView {
+        fn open(&mut self) -> Result<(), String> {
+            self.0 = true;
+            Err("it has no view".into())
+        }
+        fn close(&mut self) {}
+        fn is_open(&self) -> bool {
+            false
+        }
+        fn has_window(&self) -> bool {
+            !self.0
+        }
+        fn idle(&mut self) -> Vec<(String, f32)> {
+            Vec::new()
+        }
+    }
+
+    #[test]
+    fn window_plugin_says_what_became_of_the_plugins_own_editor() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let (mut app, t, open) = app_with_editors();
+        let track = soundcraft_model::TrackId(t);
+        app.run("mix.insert", json!({"track": t, "slot": 2, "plugin": "compressor"})).unwrap();
+        let ask = |app: &mut crate::SoundApp, slot: usize| {
+            let r = app.run("window.plugin", json!({"track": t, "slot": slot, "keep": true})).unwrap();
+            (r["editor"].as_str().unwrap_or("missing").to_string(), r["editor_reason"].as_str().map(str::to_string))
+        };
+        assert_eq!(ask(&mut app, 2).0, "none", "a built-in effect never gets an editor, so there is none to wait for");
+        ask(&mut app, 0);
+        let insert = |app: &mut crate::SoundApp, slot: usize, plugin: &str| {
+            app.engine.session_mut().tracks[0].mixer.inserts[slot].as_mut().unwrap().plugin = plugin.into();
+        };
+        insert(&mut app, 0, "au:no.such.plugin");
+        assert_eq!(app.editor_report((track, 0)).0, "pending", "the player hasn't taken the new insert yet");
+        insert(&mut app, 0, "compressor");
+        assert_eq!(app.editor_report((track, 0)).0, "none", "the player still holds the replaced plugin's editor");
+        let player = soundcraft_playback::Player::new(std::sync::Arc::new(app.engine.session().clone()));
+        player.set_editor(track, 0, Box::new(Editor(open[0].clone())));
+        app.player = Some(player);
+        (app.last_rev, app.last_gen_count) = (app.engine.revision, app.engine.state_generation_count());
+        app.open_inserted();
+        assert_eq!(ask(&mut app, 0), ("open".into(), None));
+        open[0].store(false, Relaxed);
+        assert_eq!(ask(&mut app, 0), ("closed".into(), None), "the user closed it");
+
+        let (editor, reason) = ask(&mut app, 2);
+        assert_eq!(editor, "none", "a built-in effect has no editor of its own");
+        assert!(reason.unwrap().contains("no editor"));
+
+        let stuck = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        app.player.as_ref().unwrap().set_editor(track, 1, Box::new(Stuck(stuck.clone(), false)));
+        assert_eq!(ask(&mut app, 1), ("failed".into(), Some("no room on this screen".into())));
+        assert_eq!(ask(&mut app, 1).0, "failed", "asking again still says why it isn't there");
+        stuck.store(false, Relaxed);
+        app.player.as_ref().unwrap().open_editor(track, 1).unwrap();
+        assert_eq!(ask(&mut app, 1), ("open".into(), None));
+        app.player.as_ref().unwrap().close_editor(track, 1);
+        assert_eq!(ask(&mut app, 1), ("closed".into(), None), "the old failure is forgotten once it opened");
+
+        app.run("window.plugin_close", json!({"track": t, "slot": 1})).unwrap();
+        app.player.as_ref().unwrap().set_state_refused(track, 1);
+        assert_eq!(ask(&mut app, 1).0, "held");
+        stuck.store(true, Relaxed);
+        app.player.as_ref().unwrap().open_editor(track, 1).unwrap_err();
+        let (editor, reason) = ask(&mut app, 1);
+        assert_eq!(editor, "held", "a failed try doesn't lift the hold");
+        assert!(reason.unwrap().contains("no room on this screen"), "and the reply says why it failed");
+
+        let player = app.player.as_ref().unwrap();
+        player.set_editor(track, 1, Box::new(NoView(false)));
+        player.open_editor(track, 1).unwrap_err();
+        let (editor, reason) = ask(&mut app, 1);
+        assert_eq!(editor, "held", "having no view doesn't lift the hold either");
+        assert!(reason.unwrap().contains("it has no view"));
+
+        app.engine.session_mut().tracks[0].mixer.inserts[2].as_mut().unwrap().plugin = "au:no.such.plugin".into();
+        assert_eq!(app.editor_report((track, 2)).0, "unavailable", "a hosted plugin that didn't load");
+        app.player = None;
+        assert_eq!(ask(&mut app, 0).0, "unavailable");
     }
 }

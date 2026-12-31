@@ -96,8 +96,122 @@ fn output_config_uses_the_first_requested_rate_the_device_offers() {
     assert!(pick_output_config(&configs, &[192_000], 8).is_none());
 }
 
+/// An interface that offers only more channels than the mix (an RME Fireface UFX on Core Audio
+/// lists one 30-channel configuration) still opens at the chosen rate. The device default would
+/// be the rate the interface happens to run at; opening the input at the chosen rate then
+/// switches the device and ends the output stream.
+#[test]
+fn a_wider_only_device_still_opens_at_the_chosen_rate() {
+    let ufx = [range(30, 44_100, 192_000, cpal::SampleFormat::F32)];
+    assert!(pick_output_config(&ufx, &[48_000], 2).is_none(), "the main-width pick leaves it to the fallback");
+    let (config, buffers, format) = pick_wider_output_config(&ufx, &[48_000]).unwrap();
+    assert_eq!((config.sample_rate, config.channels, format), (48_000, 30, cpal::SampleFormat::F32));
+    assert_eq!(buffers, cpal::SupportedBufferSize::Range { min: 64, max: 1024 });
+    // The fewest channels above the mix win, then a preferred format; rates are tried in order.
+    let configs = [
+        range(16, 44_100, 48_000, cpal::SampleFormat::F32),
+        range(8, 44_100, 48_000, cpal::SampleFormat::I16),
+        range(8, 44_100, 48_000, cpal::SampleFormat::F32),
+        range(4, 96_000, 96_000, cpal::SampleFormat::F32),
+    ];
+    let (config, _, format) = pick_wider_output_config(&configs, &[192_000, 48_000]).unwrap();
+    assert_eq!((config.sample_rate, config.channels, format), (48_000, 8, cpal::SampleFormat::F32));
+    // Mono only, or no requested rate: the device default after all.
+    assert!(pick_wider_output_config(&[range(1, 44_100, 48_000, cpal::SampleFormat::F32)], &[48_000]).is_none());
+    assert!(pick_wider_output_config(&ufx, &[22_050]).is_none());
+}
+
+/// When the stream at the picked rate will not build (a device that refuses the rate change or
+/// does not settle in time), the device default is tried last, before the silent clock, with the
+/// chosen buffer size first. A default equal to the picked config is not tried twice. Each is
+/// tried at the device's own buffer by size, when that is known, before cpal's default, and an
+/// attempt at another size than the one asked for is reported as the device's default buffer.
+#[test]
+fn a_device_that_refuses_the_picked_rate_falls_back_to_its_default_config() {
+    let config = |rate, channels, buffer| cpal::StreamConfig { channels, sample_rate: rate, buffer_size: buffer };
+    let picked = (config(48_000, 30, cpal::BufferSize::Fixed(256)), cpal::SampleFormat::F32, Some((15, 3072)));
+    let default = (config(44_100, 30, cpal::BufferSize::Fixed(256)), cpal::SampleFormat::I32, None);
+    let attempts = output_attempts(Some(picked), Some(default), None);
+    let summary: Vec<_> = attempts.iter().map(|a| (a.config.sample_rate, a.config.buffer_size, a.default)).collect();
+    assert_eq!(
+        summary,
+        vec![
+            (48_000, cpal::BufferSize::Fixed(256), false),
+            (48_000, cpal::BufferSize::Default, false),
+            (44_100, cpal::BufferSize::Fixed(256), true),
+            (44_100, cpal::BufferSize::Default, true),
+        ]
+    );
+    let mut tried = Vec::new();
+    let won = first_started(
+        attempts,
+        |a: &OutputAttempt| {
+            tried.push(a.config.sample_rate);
+            if a.config.sample_rate == 48_000 { Err("the device did not settle at 48000 Hz".to_string()) } else { Ok(Fake { starts: true }) }
+        },
+        start_stream,
+    );
+    let (won, _) = won.expect("the default config opens");
+    assert_eq!((won.config.sample_rate, won.format, won.default), (44_100, cpal::SampleFormat::I32, true));
+    assert_eq!(won.config.buffer_size, cpal::BufferSize::Fixed(256), "the chosen buffer size still comes first");
+    assert_eq!(won.buffer_range, None, "the range reported is the one of the config that opened");
+    assert_eq!(tried, vec![48_000, 48_000, 44_100]);
+    // A default that is the picked config adds nothing; without a pick the default is all there is.
+    assert_eq!(output_attempts(Some(picked), Some(picked), None).len(), 2);
+    let only_default = output_attempts(None, Some(default), None);
+    assert!(only_default.iter().all(|a| a.default && a.config.sample_rate == 44_100) && only_default.len() == 2);
+    // With the device's own buffer known by size (Core Audio), it comes between the chosen size
+    // and cpal's default, for the picked config and the default alike.
+    let attempts = output_attempts(Some(picked), Some(default), Some(512));
+    let summary: Vec<_> = attempts.iter().map(|a| (a.config.sample_rate, a.config.buffer_size, a.default)).collect();
+    assert_eq!(
+        summary,
+        vec![
+            (48_000, cpal::BufferSize::Fixed(256), false),
+            (48_000, cpal::BufferSize::Fixed(512), false),
+            (48_000, cpal::BufferSize::Default, false),
+            (44_100, cpal::BufferSize::Fixed(256), true),
+            (44_100, cpal::BufferSize::Fixed(512), true),
+            (44_100, cpal::BufferSize::Default, true),
+        ]
+    );
+    let reported: Vec<_> = attempts.iter().map(|a| a.reported().buffer_size).collect();
+    let (asked, default_buffer) = (cpal::BufferSize::Fixed(256), cpal::BufferSize::Default);
+    assert_eq!(reported, [asked, default_buffer, default_buffer, asked, default_buffer, default_buffer]);
+    // Asked for the default: the device's own size by number first, reported as the default.
+    let asked_default = (config(48_000, 30, cpal::BufferSize::Default), cpal::SampleFormat::F32, None);
+    let attempts = output_attempts(Some(asked_default), None, Some(512));
+    let tried: Vec<_> = attempts.iter().map(|a| (a.config.buffer_size, a.reported().buffer_size)).collect();
+    assert_eq!(tried, [(cpal::BufferSize::Fixed(512), cpal::BufferSize::Default), (cpal::BufferSize::Default, cpal::BufferSize::Default)]);
+}
+
+/// The device's own buffer is read at the picked rate, which a Core Audio device was just switched
+/// to (a probe at the default configuration's rate would switch it back), with the first fixed
+/// size of either configuration as the size asked for.
+#[test]
+fn the_buffer_probe_runs_at_the_picked_rate() {
+    let config = |rate, buffer| cpal::StreamConfig { channels: 2, sample_rate: rate, buffer_size: buffer };
+    let picked = (config(48_000, cpal::BufferSize::Default), cpal::SampleFormat::F32, None);
+    let default = (config(44_100, cpal::BufferSize::Fixed(256)), cpal::SampleFormat::I32, None);
+    let (probe, format, want) = probe_config(Some(picked), Some(default)).unwrap();
+    assert_eq!((probe.sample_rate, format, want), (48_000, cpal::SampleFormat::F32, cpal::BufferSize::Fixed(256)));
+    let (probe, _, want) = probe_config(None, Some(default)).unwrap();
+    assert_eq!((probe.sample_rate, want), (44_100, cpal::BufferSize::Fixed(256)));
+    let (_, _, want) = probe_config(Some(picked), None).unwrap();
+    assert_eq!(want, cpal::BufferSize::Default);
+    assert!(probe_config(None, None).is_none());
+    // Both fixed: the picked size is the one asked for.
+    let picked = (config(48_000, cpal::BufferSize::Fixed(128)), cpal::SampleFormat::F32, None);
+    assert_eq!(probe_config(Some(picked), Some(default)).unwrap().2, cpal::BufferSize::Fixed(128));
+    // A throwaway gives the device's size only when it set none itself; one at a fixed size has
+    // set that size, so nothing is read from it.
+    assert_eq!(throwaway_read(true, || Some(512)), Some(512));
+    assert_eq!(throwaway_read(false, || panic!("a fixed-size throwaway is not read")), None);
+}
+
 /// At a supported rate, a preferred sample format wins over more channels; output stays between stereo and the
-/// requested channel cap, and mono-only or wider devices take the default path.
+/// requested channel cap. A mono-only device takes the default path, and a wider one is left to
+/// `pick_wider_output_config`.
 #[test]
 fn output_config_prefers_format_over_channels_and_needs_stereo_within_the_cap() {
     let configs = [range(8, 44_100, 48_000, cpal::SampleFormat::I16), range(2, 44_100, 48_000, cpal::SampleFormat::F32)];
@@ -122,9 +236,8 @@ fn output_config_can_use_the_full_device_width() {
 #[test]
 fn core_audio_opens_every_interface_output() {
     // An interface that offers a stereo configuration besides its full width: named paths on
-    // outputs 3 and up need the full width. (A device offering only its full width, as an RME
-    // Fireface UFX does under Core Audio, opens it at the rate it runs at; see
-    // `a_widened_output_opens_at_the_rate_the_interface_runs_at`.)
+    // outputs 3 and up need the full width. (A device offering only its full width opens all of
+    // its outputs at the chosen rate; see `a_widened_output_opens_at_the_chosen_rate`.)
     use crate::stream::output_width;
     let interface = [range(2, 44_100, 192_000, cpal::SampleFormat::F32), range(30, 44_100, 192_000, cpal::SampleFormat::F32)];
     let opened = |host: &str| pick_output_config(&interface, &[48_000], output_width(host, 2)).map(|(c, _, _)| c.channels);
@@ -138,41 +251,31 @@ fn core_audio_opens_every_interface_output() {
     }
 }
 
-/// Opening every output of an interface must not switch its hardware rate: an interface that
-/// lists only its full width (an RME Fireface UFX lists one 30-channel configuration per rate
-/// range under Core Audio) opens at the rate it runs at, and the mix resamples, as it did before
-/// the output was widened. Switching the device to the chosen rate made the late rate report end
-/// the stream (smoke check 3).
+/// An interface that lists only its full width (an RME Fireface UFX lists one 30-channel configuration per rate range
+/// under Core Audio) opens all of it at the chosen rate, and so does one that lists a stereo configuration besides.
+/// `settle_rate_switch` switches the device first, so the late rate report doesn't end the stream.
 #[test]
-fn a_widened_output_opens_at_the_rate_the_interface_runs_at() {
-    use crate::stream::pick_device_output_config;
+fn a_widened_output_opens_at_the_chosen_rate() {
+    use crate::stream::output_width;
     let ufx = [
         range(30, 44_100, 48_000, cpal::SampleFormat::F32),
         range(30, 88_200, 96_000, cpal::SampleFormat::F32),
         range(30, 176_400, 192_000, cpal::SampleFormat::F32),
     ];
-    let open = |host: &str, rates: &[u32], current: Option<u32>| {
-        pick_device_output_config(host, &ufx, rates, 2, || current).map(|(c, _, _)| (c.channels, c.sample_rate))
+    let open = |host: &str, configs: &[cpal::SupportedStreamConfigRange], rates: &[u32]| {
+        let picked = pick_output_config(configs, rates, output_width(host, 2)).or_else(|| pick_wider_output_config(configs, rates));
+        picked.map(|(c, _, _)| (c.channels, c.sample_rate))
     };
-    // Chosen 96 kHz (then the session's 44.1 kHz) while the interface runs at 48 kHz.
-    assert_eq!(open("CoreAudio", &[96_000, 44_100], Some(48_000)), Some((30, 48_000)));
-    assert_eq!(open("CoreAudio", &[44_100], Some(96_000)), Some((30, 96_000)));
-    // The interface's rate cannot be read: no picked configuration, so the caller opens the
-    // device's default configuration (at the rate it runs at) as before.
-    assert_eq!(open("CoreAudio", &[96_000], None), None);
-    // Hosts that open only the main mix's width find no stereo configuration here and fall back
-    // to the default configuration, as before.
-    assert_eq!(open("WASAPI", &[96_000], Some(48_000)), None);
-    // A device with a configuration within the main mix's width keeps the chosen rate, as before
-    // the output was widened (built-in speakers).
+    for host in ["CoreAudio", "WASAPI"] {
+        assert_eq!(open(host, &ufx, &[96_000, 44_100]), Some((30, 96_000)), "{host}");
+        assert_eq!(open(host, &ufx, &[22_050, 44_100]), Some((30, 44_100)), "{host}: the session's rate next");
+        assert_eq!(open(host, &ufx, &[22_050]), None, "{host}: the device's default");
+    }
     let builtin = [range(2, 44_100, 96_000, cpal::SampleFormat::F32)];
-    let picked = pick_device_output_config("CoreAudio", &builtin, &[96_000], 2, || Some(48_000));
-    assert_eq!(picked.map(|(c, _, _)| (c.channels, c.sample_rate)), Some((2, 96_000)));
-    // An interface listing a stereo configuration besides its full width opens all of it at the
-    // rate the stereo configuration would have used.
+    assert_eq!(open("CoreAudio", &builtin, &[96_000]), Some((2, 96_000)));
     let both = [range(2, 44_100, 192_000, cpal::SampleFormat::F32), range(30, 44_100, 192_000, cpal::SampleFormat::F32)];
-    let picked = pick_device_output_config("CoreAudio", &both, &[96_000], 2, || Some(48_000));
-    assert_eq!(picked.map(|(c, _, _)| (c.channels, c.sample_rate)), Some((30, 96_000)));
+    assert_eq!(open("CoreAudio", &both, &[96_000]), Some((30, 96_000)));
+    assert_eq!(open("WASAPI", &both, &[96_000]), Some((2, 96_000)), "no wider than the mix where it needn't be");
 }
 
 #[test]
@@ -298,6 +401,7 @@ pub(crate) fn spike_session(spike_at: usize) -> (Arc<Shared>, AudioState, Sender
         heard: Default::default(),
         audition: Default::default(),
         preview: Default::default(),
+        unplayable: Default::default(),
     });
     let (tx, rx) = channel();
     let st = AudioState::new(rx, Arc::clone(&shared), Arc::new(s), 48_000.0, channel().0);
@@ -383,6 +487,32 @@ fn named_output_uses_its_physical_channel_and_remaps_on_session_edit() {
     publish(&mut side, &tx, session);
     audio.fill(&mut frames, 10);
     assert!(frames.iter().all(|sample| *sample == 0.0), "a path that does not fit must not play on the wrong port");
+}
+
+/// The AFL/PFL listen bus reaches the meter snapshot the UI and agents read, on its path's channels.
+#[test]
+fn the_listen_bus_is_metered_in_the_snapshot() {
+    use soundcraft_model::{ChannelFormat, OutputPath};
+    let (shared, mut audio, tx, track) = spike_session(0);
+    let mut side = Side::new(48_000.0, channel().1);
+    audio.set_hardware_channels(4);
+    let mut session = (**audio.session).clone();
+    session.outputs.push(OutputPath { name: "Phones".into(), first_channel: 2, format: ChannelFormat::Stereo });
+    session.edit.flags.insert(format!("{}=Phones", soundcraft_mix::AFL_PFL_PATH_KEY));
+    session.edit.solo_mode = "afl".into();
+    publish(&mut side, &tx, session.clone());
+    let mut frames = [0.0; 4 * 512];
+    let mut ui = MeterSnapshot::default();
+    audio.fill(&mut frames, 4);
+    take_meter_snapshot(&mut shared.meters.lock().unwrap(), &mut ui);
+    assert!(ui.listen.iter().all(|p| *p == 0.0), "nothing soloed, nothing listened");
+    session.track_mut(track).unwrap().mixer.solo = true;
+    publish(&mut side, &tx, session);
+    for _ in 0..4 {
+        audio.fill(&mut frames, 4);
+    }
+    assert!(take_meter_snapshot(&mut shared.meters.lock().unwrap(), &mut ui));
+    assert!(ui.listen[0] > 0.005 && ui.listen[1] > 0.005, "{:?}", &ui.listen[..2]);
 }
 
 /// Outputs on further devices leave the main mix as the main device plays it: folded to what that
@@ -554,6 +684,7 @@ fn tone_session() -> (Arc<Shared>, AudioState, Sender<Cmd>) {
         heard: Default::default(),
         audition: Default::default(),
         preview: Default::default(),
+        unplayable: Default::default(),
     });
     let (tx, rx) = channel();
     let st = AudioState::new(rx, Arc::clone(&shared), Arc::new(s), 48_000.0, channel().0);
@@ -767,6 +898,7 @@ fn a_block_that_panics_goes_silent_and_is_reported_once() {
         heard: Default::default(),
         audition: Default::default(),
         preview: Default::default(),
+        unplayable: Default::default(),
     };
     let fault = Fault::default();
     let mut out = [0.5f32; 8];
@@ -1045,6 +1177,7 @@ fn underruns_and_late_callbacks_are_counted_until_taken() {
     assert!(!f.gone.load(Ordering::Relaxed), "an underrun is not a lost device");
     assert_eq!(f.take_health(), h);
     assert_eq!(f.health(), AudioHealth::default());
+    assert_eq!(f.dropouts(), 2, "a recording's own count goes on");
     f.note_callback(Duration::from_millis(2), 512, 48_000.0);
     assert_eq!(f.health().callbacks, 1);
     assert!(!f.note_stream_error(&error(cpal::ErrorKind::DeviceNotAvailable)), "a lost device is not an underrun");
@@ -1064,6 +1197,7 @@ fn audio_state_plays_and_stops_at_end() {
         heard: Default::default(),
         audition: Default::default(),
         preview: Default::default(),
+        unplayable: Default::default(),
     });
     let (tx, rx) = channel();
     let mut st = AudioState::new(rx, Arc::clone(&shared), s, 48_000.0, channel().0);
@@ -1087,6 +1221,7 @@ fn short_device_callbacks_render_short_mix_blocks() {
         heard: Default::default(),
         audition: Default::default(),
         preview: Default::default(),
+        unplayable: Default::default(),
     });
     let (tx, rx) = channel();
     let mut st = AudioState::new(rx, Arc::clone(&shared), s, 48_000.0, channel().0);
@@ -1131,6 +1266,7 @@ fn audio_output_state_with(
         heard: Default::default(),
         audition: Default::default(),
         preview: Default::default(),
+        unplayable: Default::default(),
     });
     let (tx, rx) = channel();
     let st = AudioState::new(rx, shared, Arc::new(s), 48_000.0, channel().0);
@@ -1880,6 +2016,7 @@ fn surround_main_maps_to_device_channels_or_folds_down() {
         heard: Default::default(),
         audition: Default::default(),
         preview: Default::default(),
+        unplayable: Default::default(),
     });
     let (tx, rx) = channel();
     let mut st = AudioState::new(rx, Arc::clone(&shared), Arc::clone(&s), 48_000.0, channel().0);
@@ -1918,6 +2055,7 @@ fn instances_arrive_with_the_session_and_leave_through_the_return_channel() {
         heard: Default::default(),
         audition: Default::default(),
         preview: Default::default(),
+        unplayable: Default::default(),
     });
     let (tx, rx) = channel();
     let (gtx, grx) = channel();
@@ -2235,6 +2373,7 @@ fn the_audio_state_comes_back_even_when_the_callback_is_released_late_on_another
         heard: Default::default(),
         audition: Default::default(),
         preview: Default::default(),
+        unplayable: Default::default(),
     });
     let session = Arc::new(Session::new("t", soundcraft_time::SampleRate::new(48_000).unwrap()));
     let st = AudioState::new(channel().1, shared, session, 48_000.0, channel().0);
@@ -2264,6 +2403,7 @@ fn sessions_stop_going_out_once_the_audio_state_has_come_back_but_removed_editor
             heard: Default::default(),
             audition: Default::default(),
             preview: Default::default(),
+            unplayable: Default::default(),
         })
     };
     let (tx, rx) = channel();
@@ -2289,6 +2429,27 @@ fn sessions_stop_going_out_once_the_audio_state_has_come_back_but_removed_editor
     assert!(!p.has_editor(removed.0, removed.1), "the removed plugin's editor handle goes");
     assert!(closed.lock().unwrap().is_some(), "and its window is closed");
     drop(p);
+}
+
+/// The editors stay until a reconnect makes a new player, so a rename still has to reach them.
+#[test]
+fn a_rename_reaches_the_editors_while_the_output_is_gone() {
+    use soundcraft_model::{ChannelFormat, Insert, TrackKind};
+    let p = silent_player();
+    let mut s = Session::default();
+    let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+    s.track_mut(t).unwrap().mixer.inserts[0] = Some(Insert::new("clap:kept"));
+    s.track_mut(t).unwrap().name = "Kick".into();
+    let got = Arc::new(Mutex::new(Vec::new()));
+    p.side().shadow.insert((t, 0), ("clap:kept".into(), 1, true));
+    p.side().add_editor((t, 0), Box::new(Named(got.clone())));
+    p.side().name_tracks(&s);
+    p.fault.gone.store(true, Ordering::Relaxed);
+    s.track_mut(t).unwrap().name = "Kick In".into();
+    for _ in 0..2 {
+        assert!(!p.update_session_with(Arc::new(s.clone()), &StateGenerations::new(), None), "the output is gone");
+    }
+    assert_eq!(*got.lock().unwrap(), ["Kick", "Kick In"]);
 }
 
 /// An open editor that records the thread that closed it.
@@ -2321,6 +2482,7 @@ fn dropping_the_player_closes_its_editors_on_the_dropping_thread() {
         heard: Default::default(),
         audition: Default::default(),
         preview: Default::default(),
+        unplayable: Default::default(),
     });
     let (tx, rx) = channel();
     let (gtx, grx) = channel();
@@ -2330,6 +2492,35 @@ fn dropping_the_player_closes_its_editors_on_the_dropping_thread() {
     assert!(p.editor_open(TrackId(1), 0));
     drop(p);
     assert_eq!(*closed.lock().unwrap(), Some(std::thread::current().id()), "closed on the dropping thread, before the audio side goes");
+}
+
+/// An editor that can't open or come forward, and whether it is open.
+struct Unraisable(Arc<AtomicBool>);
+
+impl PluginEditor for Unraisable {
+    fn open(&mut self) -> Result<(), String> {
+        Err("no view".into())
+    }
+    fn close(&mut self) {}
+    fn is_open(&self) -> bool {
+        self.0.load(Ordering::Relaxed)
+    }
+    fn idle(&mut self) -> Vec<(String, f32)> {
+        Vec::new()
+    }
+}
+
+#[test]
+fn an_open_editor_that_cant_come_forward_leaves_no_reason_for_later() {
+    let mut side = Side::new(48_000.0, channel().1);
+    let k = (TrackId(1), 0);
+    let open = Arc::new(AtomicBool::new(true));
+    side.editors.insert(k, Box::new(Unraisable(open.clone())));
+    assert!(side.open_editor(k).is_err());
+    assert!(side.editor_errors.is_empty(), "the editor had opened");
+    open.store(false, Ordering::Relaxed);
+    assert!(side.open_editor(k).is_err());
+    assert_eq!(side.editor_errors.get(&k).map(String::as_str), Some("no view"), "a closed one that can't open says why");
 }
 
 /// An editor that reports an edit at every poll.
@@ -2820,6 +3011,29 @@ impl PluginEditor for Dirty {
     }
 }
 
+/// A slot replaced since its instance was made still holds the old plugin's editor: its picture isn't taken for the
+/// new plugin.
+#[test]
+fn an_editor_picture_comes_only_from_the_plugin_asked_for() {
+    let mut side = Side::new(48_000.0, channel().1);
+    let k = (TrackId(1), 0);
+    side.shadow.insert(k, ("clap:old".to_string(), 2, true));
+    side.editors.insert(k, Box::new(Dirty(false)));
+    let replaced = side.capture(k, "clap:new").unwrap_err();
+    assert!(replaced.contains("still loading"), "{replaced}");
+    let same = side.capture(k, "clap:old").unwrap_err();
+    assert!(!same.contains("still loading"), "the right plugin reaches its editor: {same}");
+    let built_in = side.capture((TrackId(2), 0), "gain").unwrap_err();
+    assert!(built_in.contains("no window"), "a built-in plugin never loads here: {built_in}");
+    // A hosted plugin replaced by a built-in one whose update hasn't reached playback: its open editor still sits in
+    // the slot, and its picture isn't the built-in's.
+    let k2 = (TrackId(3), 0);
+    side.shadow.insert(k2, ("clap:old".to_string(), 2, true));
+    side.editors.insert(k2, Box::new(Dirty(false)));
+    let replaced_by_built_in = side.capture(k2, "gain").unwrap_err();
+    assert_eq!(replaced_by_built_in, built_in, "refused before the old editor is reached");
+}
+
 #[test]
 fn changed_states_are_reported_once_and_read_for_the_session() {
     let mut side = Side::new(48_000.0, channel().1);
@@ -2848,6 +3062,91 @@ fn a_state_marked_changed_while_loading_is_not_a_change() {
     side.states.insert(k, Box::new(|| Some(b"loaded".to_vec())));
     side.add_editor(k, Box::new(Dirty(true)));
     assert!(side.changed_states().is_empty());
+}
+
+/// An editor that records the track names it is given.
+struct Named(Arc<Mutex<Vec<String>>>);
+
+impl PluginEditor for Named {
+    fn open(&mut self) -> Result<(), String> {
+        Ok(())
+    }
+    fn close(&mut self) {}
+    fn is_open(&self) -> bool {
+        false
+    }
+    fn idle(&mut self) -> Vec<(String, f32)> {
+        Vec::new()
+    }
+    fn set_track_name(&mut self, name: &str) {
+        self.0.lock().unwrap().push(name.to_string());
+    }
+}
+
+/// A plugin learns the name of its track when its editor arrives and again when the track is
+/// renamed, not on every session update; a new editor in the slot learns it too. Also when the
+/// update goes out inside an earlier one that no callback has taken yet.
+#[test]
+fn editors_learn_their_track_name_once_and_again_on_rename() {
+    use soundcraft_model::{ChannelFormat, TrackKind};
+    let (tx, _rx) = channel();
+    let mut side = Side::new(48_000.0, channel().1);
+    let mut s = Session::default();
+    let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+    s.track_mut(t).unwrap().name = "Kick".into();
+    let got = Arc::new(Mutex::new(Vec::new()));
+    side.add_editor((t, 0), Box::new(Named(got.clone())));
+    publish(&mut side, &tx, s.clone());
+    publish(&mut side, &tx, s.clone());
+    assert_eq!(*got.lock().unwrap(), ["Kick"], "told once");
+    s.track_mut(t).unwrap().name = "Kick In".into();
+    publish(&mut side, &tx, s.clone());
+    assert_eq!(side.publications.len(), 1, "the later updates went out inside the first");
+    assert_eq!(*got.lock().unwrap(), ["Kick", "Kick In"], "told again on rename");
+    let again = Arc::new(Mutex::new(Vec::new()));
+    side.add_editor((t, 0), Box::new(Named(again.clone())));
+    side.seal_publication();
+    publish(&mut side, &tx, s);
+    assert_eq!(side.publications.len(), 2, "an update of its own");
+    assert_eq!(*again.lock().unwrap(), ["Kick In"], "a new editor in the slot");
+}
+
+/// An editor whose plugin keeps its track's name in its state, so each name it is told changes that.
+struct KeepsName(bool);
+
+impl PluginEditor for KeepsName {
+    fn open(&mut self) -> Result<(), String> {
+        Ok(())
+    }
+    fn close(&mut self) {}
+    fn is_open(&self) -> bool {
+        false
+    }
+    fn idle(&mut self) -> Vec<(String, f32)> {
+        Vec::new()
+    }
+    fn state_changed(&mut self) -> bool {
+        std::mem::take(&mut self.0)
+    }
+    fn set_track_name(&mut self, _name: &str) {
+        self.0 = true;
+    }
+}
+
+/// Opening a session tells every plugin its track's name, which leaves the session unchanged.
+#[test]
+fn a_state_marked_changed_by_the_first_track_name_is_not_a_change() {
+    use soundcraft_model::{ChannelFormat, TrackKind};
+    let (tx, _rx) = channel();
+    let mut side = Side::new(48_000.0, channel().1);
+    let mut s = Session::default();
+    let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+    side.add_editor((t, 0), Box::new(KeepsName(false)));
+    publish(&mut side, &tx, s.clone());
+    assert!(side.changed_states().is_empty(), "the first name belongs to loading the plugin");
+    s.track_mut(t).unwrap().name = "Kick In".into();
+    publish(&mut side, &tx, s);
+    assert_eq!(side.changed_states(), [(t, 0)], "a rename is a change");
 }
 
 #[test]
@@ -2979,6 +3278,7 @@ fn the_silent_clock_hands_its_audio_state_back_when_stopped() {
         heard: Default::default(),
         audition: Default::default(),
         preview: Default::default(),
+        unplayable: Default::default(),
     });
     let (tx, rx) = channel();
     let (gtx, grx) = channel();
@@ -3359,6 +3659,7 @@ fn replaced_sessions_are_freed_on_the_ui_thread() {
         heard: Default::default(),
         audition: Default::default(),
         preview: Default::default(),
+        unplayable: Default::default(),
     });
     let (tx, rx) = channel();
     let (gtx, grx) = channel();
@@ -3393,6 +3694,7 @@ fn looping_wraps() {
         heard: Default::default(),
         audition: Default::default(),
         preview: Default::default(),
+        unplayable: Default::default(),
     });
     let (tx, rx) = channel();
     let mut st = AudioState::new(rx, Arc::clone(&shared), s, 48_000.0, channel().0);
@@ -3419,6 +3721,7 @@ fn playing_from_before_a_loop_reaches_its_end_then_stays_inside_it() {
         heard: Default::default(),
         audition: Default::default(),
         preview: Default::default(),
+        unplayable: Default::default(),
     });
     let (tx, rx) = channel();
     let mut st = AudioState::new(rx, Arc::clone(&shared), s, 48_000.0, channel().0);
@@ -3464,6 +3767,7 @@ fn locate_while_playing_drops_the_old_position_audio() {
             heard: Default::default(),
             audition: Default::default(),
             preview: Default::default(),
+            unplayable: Default::default(),
         });
         let (tx, rx) = channel();
         let mut st = AudioState::new(rx, Arc::clone(&shared), Arc::new(s), 48_000.0, channel().0);
@@ -3511,6 +3815,7 @@ fn play_again_from_the_start_hears_nothing_of_the_last_pass() {
             heard: Default::default(),
             audition: Default::default(),
             preview: Default::default(),
+            unplayable: Default::default(),
         });
         let (tx, rx) = channel();
         let mut st = AudioState::new(rx, Arc::clone(&shared), Arc::new(s), 48_000.0, channel().0);
@@ -3797,6 +4102,7 @@ fn only_input_monitored_tracks_are_heard_and_metered_after_playback_stops() {
         heard: Default::default(),
         audition: Default::default(),
         preview: Default::default(),
+        unplayable: Default::default(),
     });
     let (tx, rx) = channel();
     let mut st = AudioState::new(rx, Arc::clone(&shared), Arc::new(s), 48_000.0, channel().0);
@@ -3842,6 +4148,7 @@ fn the_armed_input_option_keeps_a_stopped_armed_track_heard() {
         heard: Default::default(),
         audition: Default::default(),
         preview: Default::default(),
+        unplayable: Default::default(),
     });
     let (tx, rx) = channel();
     let mut st = AudioState::new(rx, Arc::clone(&shared), Arc::new(s), 48_000.0, channel().0);
@@ -3886,6 +4193,7 @@ fn monitoring_turned_off_while_stopped_does_not_replay_rendered_input() {
         heard: Default::default(),
         audition: Default::default(),
         preview: Default::default(),
+        unplayable: Default::default(),
     });
     let (tx, rx) = channel();
     let mut st = AudioState::new(rx, Arc::clone(&shared), Arc::new(s), 48_000.0, channel().0);
@@ -3923,6 +4231,7 @@ fn monitoring_turned_on_while_stopped_starts_with_the_newest_input() {
         heard: Default::default(),
         audition: Default::default(),
         preview: Default::default(),
+        unplayable: Default::default(),
     });
     let (tx, rx) = channel();
     let mut st = AudioState::new(rx, Arc::clone(&shared), Arc::new(s), 48_000.0, channel().0);
@@ -3959,6 +4268,7 @@ fn monitor_session(session_rate: u32, device_rate: u32) -> (AudioState, Sender<C
         heard: Default::default(),
         audition: Default::default(),
         preview: Default::default(),
+        unplayable: Default::default(),
     });
     let (tx, rx) = channel();
     let st = AudioState::new(rx, shared, Arc::new(s.clone()), f64::from(device_rate), channel().0);
@@ -4290,6 +4600,7 @@ fn keyboard_session() -> (AudioState, Sender<Cmd>, Arc<midi::MidiFeed>, soundcra
         heard: Default::default(),
         audition: Default::default(),
         preview: Default::default(),
+        unplayable: Default::default(),
     });
     let (tx, rx) = channel();
     let st = AudioState::new(rx, shared, Arc::new(s.clone()), 48_000.0, channel().0);
@@ -4325,6 +4636,7 @@ fn a_punch_reaches_the_mix_and_ends_with_its_pass() {
         heard: Default::default(),
         audition: Default::default(),
         preview: Default::default(),
+        unplayable: Default::default(),
     });
     let (tx, rx) = channel();
     let mut st = AudioState::new(rx, Arc::clone(&shared), Arc::new(s), 48_000.0, channel().0);
@@ -5178,6 +5490,7 @@ fn live_midi_keeps_its_order_and_its_time_at_another_device_rate() {
         heard: Default::default(),
         audition: Default::default(),
         preview: Default::default(),
+        unplayable: Default::default(),
     });
     let (tx2, rx) = channel();
     drop(tx);
@@ -5345,6 +5658,7 @@ fn the_age_of_a_midi_event_is_counted_at_the_transport_speed() {
         heard: Default::default(),
         audition: Default::default(),
         preview: Default::default(),
+        unplayable: Default::default(),
     });
     let (tx, rx) = channel();
     let mut st = AudioState::new(rx, shared, Arc::new(s), 48_000.0, channel().0);
@@ -7299,6 +7613,7 @@ fn a_disarmed_frozen_track_is_read_once_the_audio_thread_has_it() {
         heard: Default::default(),
         audition: Default::default(),
         preview: Default::default(),
+        unplayable: Default::default(),
     });
     let mut audio = AudioState::new(rx, shared, Arc::new(Session::default()), 48_000.0, channel().0);
     let mut out = vec![0.0f32; 2 * 512];
@@ -8151,6 +8466,7 @@ pub(super) fn test_shared() -> Arc<Shared> {
         heard: Default::default(),
         audition: Default::default(),
         preview: Default::default(),
+        unplayable: Default::default(),
     })
 }
 
@@ -8370,6 +8686,158 @@ fn sealing_for_transport_does_not_reclaim_before_the_command_is_sent() {
     st.fill(&mut [0.0; 256], 2);
     side.collect_garbage();
     assert_eq!(old.strong_count(), 0, "idle collection owns reclamation");
+}
+
+/// Core Audio can report a rate switch only after the stream that caused it is listening for it,
+/// which then ends that stream ("Device sample rate changed", seen on a Fireface UFX, BlackHole and
+/// the built-in speakers). There, a device that runs at another rate is switched by a throwaway
+/// stream first, and its late report is waited for, so the stream that plays opens with no switch.
+#[test]
+fn a_rate_switch_settles_on_a_throwaway_stream_before_the_stream_that_plays() {
+    use std::time::{Duration, Instant};
+    // Already at the rate, or a rate that cannot be read: nothing is built.
+    let mut built = 0;
+    assert!(!settle_rate_switch(
+        "macos",
+        || Some(48_000),
+        48_000,
+        |_, _| {
+            built += 1;
+            Some(())
+        },
+        Duration::from_secs(5)
+    ));
+    assert!(!settle_rate_switch(
+        "macos",
+        || None,
+        48_000,
+        |_, _| {
+            built += 1;
+            Some(())
+        },
+        Duration::from_secs(5)
+    ));
+    assert_eq!(built, 0);
+    // At another rate: the throwaway is built, and its late report ends the wait early.
+    let start = Instant::now();
+    let switched = settle_rate_switch(
+        "macos",
+        || Some(44_100),
+        48_000,
+        |_, report| {
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(50));
+                let _ = report.send(());
+            });
+            Some(())
+        },
+        Duration::from_secs(5),
+    );
+    assert!(switched);
+    assert!(start.elapsed() < Duration::from_secs(2), "waited {:?} after the report", start.elapsed());
+    // No report comes (the throwaway keeps its sender): the wait ends after its limit.
+    let start = Instant::now();
+    assert!(settle_rate_switch("macos", || Some(44_100), 48_000, |_, report| Some(report), Duration::from_millis(100)));
+    assert!(start.elapsed() >= Duration::from_millis(100));
+    // A throwaway that will not build at all switched nothing.
+    assert!(!settle_rate_switch("macos", || Some(44_100), 48_000, |_, _| None::<()>, Duration::from_secs(5)));
+    // The throwaway is built at the device's own buffer first, which sets no buffer size on the
+    // device (so the size it ran at can still be read). cpal switches a Core Audio device's rate
+    // before it sets the buffer size, so if that one is refused, one at the chosen buffer size
+    // takes the report, and is waited for.
+    let mut tried = Vec::new();
+    let start = Instant::now();
+    let switched = settle_rate_switch(
+        "macos",
+        || Some(44_100),
+        48_000,
+        |device_buffer, report| {
+            tried.push(device_buffer);
+            (!device_buffer).then_some(report)
+        },
+        Duration::from_millis(100),
+    );
+    assert!(switched);
+    assert_eq!(tried, [true, false], "the device's buffer first, then the chosen one");
+    assert!(start.elapsed() >= Duration::from_millis(100), "the second throwaway's report is waited for");
+    // The device's buffer builds: no throwaway at the chosen size.
+    let mut tried = Vec::new();
+    assert!(settle_rate_switch(
+        "macos",
+        || Some(44_100),
+        48_000,
+        |device_buffer, report| {
+            tried.push(device_buffer);
+            Some(report)
+        },
+        Duration::ZERO
+    ));
+    assert_eq!(tried, [true]);
+}
+
+/// A reopen after a device reset asks for the rate the device runs at now (another application
+/// may have set it), with no chosen rate. Even on an interface that offers its rates only at full
+/// width, the pick is then that rate, so the rate-switch settle finds the device already there and
+/// builds nothing; the chosen rate would switch it back.
+#[test]
+fn a_reopen_after_a_reset_keeps_the_present_rate_and_switches_nothing() {
+    use std::time::Duration;
+    let ufx = [range(30, 44_100, 192_000, cpal::SampleFormat::F32)];
+    // A normal open: the chosen rate first, which on this device is a rate to switch to.
+    assert_eq!(requested_rates(Some(48_000), 96_000), [48_000, 96_000]);
+    let normal = requested_rates(Some(48_000), 96_000);
+    assert_eq!(pick_wider_output_config(&ufx, &normal).unwrap().0.sample_rate, 48_000);
+    // After a reset: only the present rate (no chosen rate, the present one as the session's).
+    let rates = requested_rates(None, 96_000);
+    assert_eq!(rates, [96_000]);
+    let picked = pick_output_config(&ufx, &rates, 30).or_else(|| pick_wider_output_config(&ufx, &rates)).unwrap();
+    assert_eq!((picked.0.sample_rate, picked.0.channels), (96_000, 30));
+    let mut built = 0;
+    let switched = settle_rate_switch(
+        "macos",
+        || Some(96_000),
+        picked.0.sample_rate,
+        |_, report| {
+            built += 1;
+            Some(report)
+        },
+        Duration::ZERO,
+    );
+    assert!(!switched);
+    assert_eq!(built, 0, "a device already at the present rate gets no throwaway");
+}
+
+/// Only Core Audio reports a device's own rate switch late (see `settle_rate_switch`). WASAPI
+/// shared mode and ALSA send no such report, so a settle there would wait its whole
+/// budget on the UI thread for nothing and build an extra stream. The host is passed as a value, so
+/// this runs every host's case on whichever system runs the tests.
+#[test]
+fn a_rate_switch_reads_and_builds_nothing_off_core_audio() {
+    use std::cell::Cell;
+    use std::time::Duration;
+    let settle = |os: &str| {
+        let (read, built) = (Cell::new(0), Cell::new(0));
+        let switched = settle_rate_switch(
+            os,
+            || {
+                read.set(read.get() + 1);
+                Some(44_100)
+            },
+            48_000,
+            |_, report| {
+                built.set(built.get() + 1);
+                Some(report)
+            },
+            Duration::ZERO,
+        );
+        (switched, read.get(), built.get())
+    };
+    // The same device at another rate: Core Audio switches it on a throwaway stream...
+    assert_eq!(settle("macos"), (true, 1, 1));
+    // ...and every other host neither reads its rate nor builds a stream.
+    for os in ["windows", "linux", "freebsd", "android"] {
+        assert_eq!(settle(os), (false, 0, 0), "{os} must not settle a rate switch");
+    }
 }
 
 #[test]
@@ -9466,4 +9934,18 @@ fn a_reset_reopened_player_does_not_ask_the_input_for_the_chosen_rate() {
     let opened = Player::with_config(session, &cfg);
     assert_eq!(opened.input_config(&cfg).sample_rate, cfg.sample_rate);
     opened.stop();
+}
+
+/// The outputs the player found no device for reach the mix with the next block: it hears the
+/// AFL/PFL path only where all of it plays.
+#[test]
+fn the_unplayable_outputs_reach_the_mix_with_the_next_block() {
+    let (mut st, _tx, _ring, _s, _t) = monitor_session(48_000, 48_000);
+    st.shared.unplayable[0].store(0b1100, Ordering::Relaxed);
+    let mut out = vec![0.0f32; 512 * 2];
+    st.fill_part(&mut out, 2, 512);
+    assert_eq!(st.mix.unplayable_outputs()[0], 0b1100);
+    st.shared.unplayable[0].store(0, Ordering::Relaxed);
+    st.fill_part(&mut out, 2, 512);
+    assert_eq!(st.mix.unplayable_outputs()[0], 0);
 }

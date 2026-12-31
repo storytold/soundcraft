@@ -13,7 +13,10 @@ when power fails.
 
 1. Restart SoundCraft with the same profile. **Recover Unsaved Work** offers the
    newest usable checkpoint for each abandoned session. **Later** keeps it
-   for another launch.
+   for another launch. Once another open copy of SoundCraft has recovered or
+   discarded a session, this one stops offering it. A history that stays on
+   disk after its recovery is offered again at a later start, until a save
+   or **Discard** retires it.
 2. Choose **Recover** or expand **Earlier versions** to open a previous edit
    as a copy. Recovery keeps the original path only if the project is
    accessible, strictly older than its checkpoint and still the same length.

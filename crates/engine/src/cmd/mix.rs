@@ -26,17 +26,7 @@ pub fn specs() -> Vec<CommandSpec> {
         cmd!("mix.pan", "Set Pan", [], None, "{tracks?, pan: -1..1, index?: 0|1 (stereo: required, 0 = left, 1 = right)}", has_selection, pan),
         cmd!("mix.mute", "Mute", [], Some("Shift+M"), "{tracks?, value?: bool}", has_selection, mute),
         cmd!("mix.solo", "Solo", [], Some("Shift+S"), "{tracks?, value?: bool, exclusive?: bool}", has_selection, solo),
-        cmd!("mix.solo_safe", "Solo Safe", [], None, "{tracks?, value?: bool}", has_selection, |e, p| toggle(
-            e,
-            p,
-            "mix.solo_safe",
-            |s, t, v| {
-                if let Some(tr) = s.track_mut(t) {
-                    tr.mixer.solo_safe = v
-                }
-            },
-            |tr| tr.mixer.solo_safe
-        )),
+        cmd!("mix.solo_safe", "Solo Safe", [], None, "{tracks?, value?: bool} — refused for a track soloed in AFL or PFL", has_selection, solo_safe),
         cmd!("mix.clear_solos", "Clear All Solos", [], None, "{}", always, |e, _| {
             // With nothing soloed there's nothing to undo: leave the document, and so Redo, alone.
             if !e.session().tracks.iter().any(|t| t.mixer.solo) {
@@ -857,6 +847,32 @@ fn pan(e: &mut Engine, p: &Value) -> Result<Value> {
     Ok(json!({"pan": v, "pans": pans}))
 }
 
+/// Solo Safe keeps a track from the mute of other tracks' solos. A track listened in AFL or PFL
+/// can't be made Solo Safe; any other track can, for when the mode is SIP again.
+fn solo_safe(e: &mut Engine, p: &Value) -> Result<Value> {
+    let s = e.session();
+    // The tracks it acts on: a basic folder has no audio path, so neither a solo nor Solo Safe.
+    let tracks = audible_tracks(e, "mix.solo_safe", p)?;
+    let safe = |t: &TrackId| s.track(*t).is_some_and(|t| t.mixer.solo_safe);
+    let on = p.get("value").and_then(Value::as_bool).unwrap_or_else(|| !tracks.iter().all(safe));
+    let soloed = |t: &TrackId| s.track(*t).is_some_and(|t| t.mixer.solo);
+    // Taking Solo Safe off stays allowed.
+    if on && soundcraft_mix::listen_mode(s).is_some() && tracks.iter().any(soloed) {
+        return Err(bad("mix.solo_safe", "a track soloed in AFL or PFL can't be Solo Safe"));
+    }
+    toggle(
+        e,
+        p,
+        "mix.solo_safe",
+        |s, t, v| {
+            if let Some(tr) = s.track_mut(t) {
+                tr.mixer.solo_safe = v
+            }
+        },
+        |tr| tr.mixer.solo_safe,
+    )
+}
+
 fn solo(e: &mut Engine, p: &Value) -> Result<Value> {
     let tracks = audible_tracks(e, "mix.solo", p)?;
     let exclusive = bool_or(p, "exclusive", e.session().edit.solo_mode.contains("xor"));
@@ -956,7 +972,7 @@ pub(super) fn plugin_ref<'a>(s: &'a Session, t: TrackId, slot: PluginSlot, cmd: 
 
 /// An optional `slot`: absent (or null) means "first free"; a present but invalid value is
 /// an error, never silently treated as absent.
-fn optional_slot(p: &Value, cmd: &str, max: usize) -> Result<Option<usize>> {
+pub(super) fn optional_slot(p: &Value, cmd: &str, max: usize) -> Result<Option<usize>> {
     match p.get("slot") {
         None | Some(Value::Null) => Ok(None),
         Some(_) => slot_of(p, "slot", max).map(Some).ok_or_else(|| slot_error(cmd, max)),
@@ -2349,7 +2365,7 @@ const NO_SENDS: &str = "no sends on this kind of track";
 
 /// Assign a send to a bus (`bus`) or to an output path (`output`: the main
 /// path or a path in I/O Setup, see [`output_path_route`]). Giving both is refused.
-fn send(e: &mut Engine, p: &Value) -> Result<Value> {
+pub(super) fn send(e: &mut Engine, p: &Value) -> Result<Value> {
     let bus = str_param(p, "bus").map(str::to_string);
     let output = str_param(p, "output").map(str::to_string);
     let (t, explicit) = send_slot_target(e, p)?;
