@@ -1680,6 +1680,8 @@ pub(crate) struct KeyHold {
     control: egui::Id,
     /// When it is let go (app uptime, seconds).
     until: f64,
+    /// An arrow key was down on it when it was last drawn.
+    down: bool,
 }
 
 impl SoundApp {
@@ -1699,9 +1701,13 @@ impl SoundApp {
         }
     }
 
-    /// The same once the keys have rested for [`KEY_REST`].
-    pub(crate) fn expire_key_hold(&mut self) {
-        if self.key_hold.is_some_and(|hold| self.uptime >= hold.until) {
+    /// The same once the keys have rested for [`KEY_REST`]. After a gap that long between two frames a key may still be
+    /// down: the fader then looks first, in the frame that follows.
+    pub(crate) fn expire_key_hold(&mut self, ctx: &egui::Context) {
+        let Some(hold) = self.key_hold.as_mut().filter(|hold| self.uptime >= hold.until) else { return };
+        if std::mem::take(&mut hold.down) {
+            ctx.request_repaint();
+        } else {
             self.end_key_hold();
         }
     }
@@ -1748,8 +1754,10 @@ pub(crate) fn fader_edit(app: &mut SoundApp, ui: &Ui, pass: &SliderPass, key: &s
             // Pressed again after a loop wrap, it is grabbed again.
             app.write_pass.held_over_wrap = false;
         }
-        app.key_hold = Some(KeyHold { control: pass.id, until: app.uptime + KEY_REST });
+        app.key_hold = Some(KeyHold { control: pass.id, until: app.uptime + KEY_REST, down: pass.key_down });
         ui.ctx().request_repaint_after_for(std::time::Duration::from_secs_f64(KEY_REST), egui::ViewportId::ROOT);
+    } else if let Some(hold) = app.key_hold.as_mut().filter(|hold| hold.control == pass.id) {
+        hold.down = false;
     }
 }
 

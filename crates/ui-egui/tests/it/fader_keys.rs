@@ -420,6 +420,30 @@ fn assistive_technology_reads_steps_and_sets_a_fader_and_a_pan_knob() {
     }
 }
 
+/// On a Mac, VoiceOver's slider keys set a value far away where one is taken. There a set value, which macOS lets through
+/// although only the steps are offered, does nothing.
+#[test]
+fn on_a_mac_assistive_technology_only_steps_a_fader_and_a_pan_knob() {
+    for (name, value) in [(KICK, kick_level as Value), (KICK_PAN, kick_pan)] {
+        for mac in [false, true] {
+            let mut h = open(|_| {});
+            if mac {
+                h.ctx.set_os(egui::os::OperatingSystem::Mac);
+                h.run_steps(2);
+            }
+            let offers = |h: &App, action| h.get_by_role_and_label(Role::Slider, name).accesskit_node().data().supports_action(action);
+            assert!(offers(&h, Action::Increment) && offers(&h, Action::Decrement), "{name}, Mac {mac}");
+            assert_eq!(offers(&h, Action::SetValue), !mac, "{name}, Mac {mac}");
+            let start = value(&h);
+            request(&mut h, name, Action::SetValue, Some(7.8));
+            assert_eq!(value(&h) == start, mac, "{name}, Mac {mac}");
+            let before = value(&h);
+            request(&mut h, name, Action::Increment, None);
+            assert!(value(&h) > before, "{name}, Mac {mac}: stepped");
+        }
+    }
+}
+
 /// Requests for one fader while the focus is on another control are undo steps of their own too.
 #[test]
 fn requests_beside_the_focus_are_undo_steps_of_their_own() {
@@ -532,6 +556,71 @@ fn a_held_key_goes_on_writing_until_it_is_let_go() {
     let after = points(&h);
     h.run_steps(6);
     assert_eq!(points(&h), after, "let go");
+}
+
+/// A window that draws nothing for a while doesn't let go of a fader whose key is still down.
+#[test]
+fn a_held_key_holds_the_fader_over_a_long_frame() {
+    let mut h = playing("touch");
+    let start = kick_level(&h);
+    h.event(key(Key::ArrowDown, true, Modifiers::NONE));
+    h.run_steps(2);
+    h.state_mut().advance_test_clock(std::time::Duration::from_secs(2));
+    h.run_steps(8);
+    assert!(h.state().gesture.is_some(), "still held");
+    assert!(points(&h).last().unwrap().1 < start, "and written where it is: {:?}", points(&h));
+    // Let go during such a gap, it goes as usual.
+    h.state_mut().advance_test_clock(std::time::Duration::from_secs(2));
+    h.event(key(Key::ArrowDown, false, Modifiers::NONE));
+    h.run_steps(3);
+    assert!(h.state().gesture.is_none(), "let go");
+    // Let go before the gap, it doesn't outlast it.
+    press(&mut h, Key::ArrowDown);
+    assert!(h.state().gesture.is_some(), "held for a while after a press");
+    h.state_mut().advance_test_clock(std::time::Duration::from_secs(2));
+    h.run_steps(1);
+    assert!(h.state().gesture.is_none(), "let go in the first frame after the gap");
+}
+
+/// An arrow key and Undo in one frame act in the order they came, on the first step of a visit, on a later one and
+/// during a ride.
+#[test]
+fn an_arrow_key_and_undo_in_one_frame_keep_their_order() {
+    for (presses, ride) in [(0, false), (1, false), (1, true)] {
+        let mut h = if ride { playing("touch") } else { open(|_| {}) };
+        focus(&mut h, KICK);
+        let (start, before) = (kick_level(&h), steps(&h));
+        for _ in 0..presses {
+            press(&mut h, Key::ArrowDown);
+        }
+        h.input_mut().events.extend([key(Key::ArrowDown, true, Modifiers::NONE), key(Key::Z, true, FINE)]);
+        h.run_steps(1);
+        h.input_mut().events.extend([key(Key::ArrowDown, false, Modifiers::NONE), key(Key::Z, false, FINE)]);
+        rest(&mut h);
+        assert_eq!((kick_level(&h), steps(&h)), (start, before), "{presses} presses before, ride {ride}: all taken back");
+        redo(&mut h);
+        assert!(near(kick_level(&h), start - 1.0 - presses as f32), "{presses} presses before, ride {ride}: Redo is kept");
+    }
+}
+
+/// Nor does a key after that Undo in the same frame make it run before the arrow key.
+#[test]
+fn a_key_after_an_undo_that_waits_for_an_arrow_key_waits_too() {
+    let again = Event::Key { key: Key::Z, physical_key: None, pressed: true, repeat: true, modifiers: FINE };
+    for (next, plays) in [(key(Key::Space, true, Modifiers::NONE), true), (again, false)] {
+        let mut h = open(|_| {});
+        focus(&mut h, KICK);
+        let (start, before) = (kick_level(&h), steps(&h));
+        h.input_mut().events.extend([key(Key::ArrowDown, true, Modifiers::NONE), key(Key::Z, true, FINE), next.clone()]);
+        h.run_steps(1);
+        h.input_mut().events.extend([Key::ArrowDown, Key::Z, Key::Space].map(|k| key(k, false, Modifiers::NONE)));
+        h.run_steps(2);
+        assert_eq!((kick_level(&h), steps(&h)), (start, before), "{next:?}: the step is taken back");
+        assert_eq!(h.state().engine.transport.playing, plays, "{next:?}");
+        h.state_mut().run("transport.stop", json!({})).unwrap();
+        redo(&mut h);
+        assert!(kick_level(&h) < start, "{next:?}: Redo is kept");
+    }
 }
 
 /// Undo right after a press, with the fader still held, takes the ride back whole and leaves Redo.

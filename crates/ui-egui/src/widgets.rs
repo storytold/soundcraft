@@ -632,6 +632,8 @@ pub fn fader(ui: &mut Ui, r: Rect, db: f32, id: egui::Id, name: &str) -> (Option
     let resp = ui.interact(r, id, Sense::click_and_drag());
     slider_info(ui, &resp, name, db, Scale::Level);
     say_value(&resp, || format!("{} dB", db_text(db)));
+    // Without one VoiceOver calls it a circular slider, which only a knob is.
+    ui.ctx().accesskit_node_builder(resp.id, |node| node.set_orientation(egui::accesskit::Orientation::Vertical));
     let p = ui.painter();
     let slot = fader_slot(r);
     let cap_w = (r.width() * 0.4).clamp(16.0, 18.0);
@@ -1250,10 +1252,19 @@ pub(crate) fn painted_slider_has_keyboard(ctx: &egui::Context) -> bool {
     slider.is_some() && ctx.memory(|m| m.focused()) == slider
 }
 
+/// Whether assistive technology may set the value of a painted slider, besides stepping it. Not on a Mac: where a set
+/// value was taken, VoiceOver's slider keys (macOS 13) set one 5% of the range away instead of making a step. A level
+/// reaches macOS as text, which they counted as 0, so each press put a fader at +7.8 or -7.8 dB. macOS shows the value as
+/// settable all the same (AccessKit/accesskit#900), so it is not enough to leave the action out: a set value is ignored.
+fn takes_values(ctx: &egui::Context) -> bool {
+    !ctx.os().is_mac()
+}
+
 /// Makes a painted control a slider to assistive technology, and keeps the arrow keys for it while it has the focus.
 fn slider_info(ui: &Ui, resp: &Response, name: &str, v: f32, scale: Scale) {
     use egui::accesskit::Action;
     resp.widget_info(|| egui::WidgetInfo::slider(ui.is_enabled(), scale.shown(v), name));
+    let takes_values = takes_values(ui.ctx());
     let _ = ui.ctx().accesskit_node_builder(resp.id, |node| {
         let (min, max) = scale.range();
         node.set_min_numeric_value(scale.shown(min));
@@ -1263,8 +1274,11 @@ fn slider_info(ui: &Ui, resp: &Response, name: &str, v: f32, scale: Scale) {
         if !ui.is_enabled() {
             return;
         }
-        for action in [Action::SetValue, Action::Increment, Action::Decrement] {
+        for action in [Action::Increment, Action::Decrement] {
             node.add_action(action);
+        }
+        if takes_values {
+            node.add_action(Action::SetValue);
         }
     });
     if resp.has_focus() {
@@ -1303,6 +1317,7 @@ fn slider_events(ui: &Ui, start: (f32, f32), ids: [egui::Id; 2], scale: Scale, k
     if !ui.is_enabled() {
         return SliderMoves::default();
     }
+    let takes_values = takes_values(ui.ctx());
     ui.input(|i| {
         let (mut stepped, mut pressed) = (false, false);
         let at =
@@ -1316,7 +1331,7 @@ fn slider_events(ui: &Ui, start: (f32, f32), ids: [egui::Id; 2], scale: Scale, k
                         Some(axis) => {
                             let v = if axis == 0 { x } else { y };
                             let to = match (r.action, &r.data) {
-                                (Action::SetValue, Some(ActionData::NumericValue(p))) if p.is_finite() => Some(scale.asked(*p)),
+                                (Action::SetValue, Some(ActionData::NumericValue(p))) if takes_values && p.is_finite() => Some(scale.asked(*p)),
                                 (Action::Increment, _) => Some(scale.nudged(v, 1.0, false)),
                                 (Action::Decrement, _) => Some(scale.nudged(v, -1.0, false)),
                                 _ => None,

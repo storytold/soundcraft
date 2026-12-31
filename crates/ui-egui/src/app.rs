@@ -525,7 +525,7 @@ impl SoundApp {
             updates_ui::tick(self, ctx);
         }
         let keep_merge = std::mem::take(&mut self.keep_merge);
-        self.expire_key_hold();
+        self.expire_key_hold(ctx);
         if !self.pointer_down {
             if self.key_hold.is_none() && matches!(self.gesture, Some(Gesture::Fader { .. } | Gesture::SendFader { .. })) {
                 self.gesture = None;
