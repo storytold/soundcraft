@@ -1504,7 +1504,8 @@ fn a_nested_tracks_color_strip_shifts_right_and_still_opens_the_palette() {
     let i = row_ids(&h).iter().position(|id| *id == child).unwrap();
     let (s, head) = (h.state().engine.session(), row(&h, i));
     let strip = tracks::strip_rect(s, s.track(child).unwrap(), head);
-    assert!(strip.min.x > head.min.x, "the nested track's strip is not shifted");
+    let outer = s.track(s.track(child).unwrap().folder.unwrap()).unwrap();
+    assert!(strip.min.x >= tracks::strip_rect(s, outer, head).max.x, "the nested track's strip is not clear of its folder's");
     let at = pos2(head.min.x + layout::STRIP_W + 1.0, head.center().y);
     assert!(strip.contains(at), "the shifted strip should reach past an unnested strip's edge");
     click(&mut h, at);
@@ -5208,6 +5209,14 @@ fn collapsed_folder_previews_keep_separate_tracks_visible_and_accessible() {
     for (child, folder) in [(nested, parent), (first, parent), (deep, nested), (last, parent), (extra, parent), (beyond, offscreen)] {
         session.track_mut(child).unwrap().folder = Some(folder);
     }
+    // The header is as wide as the deepest nested track shown needs, so these keep the timeline in place while the others fold.
+    let mut inner = None;
+    for name in ["Open", "Open inside", "Open innermost"] {
+        let folder = session.add_track(TrackKind::Folder, channel, Some(name));
+        let track = session.track_mut(folder).unwrap();
+        (track.folder, track.folder_open) = (inner, true);
+        inner = Some(folder);
+    }
     let colors = [[177, 23, 111], [22, 137, 191], [184, 141, 31], [125, 51, 187]];
     for (track, color) in [first, deep, last, extra].into_iter().zip(colors) {
         session.track_mut(track).unwrap().color = color;
@@ -7567,6 +7576,23 @@ fn the_members_of_a_hidden_folder_get_wide_gutters_on_both_sides() {
     let plain = below(2);
     assert!(below(0) > plain, "above the hidden folder's member: {} vs {plain}", below(0));
     assert_eq!(below(0), below(1), "the gutter above the member matches the one below it");
+}
+
+#[test]
+fn only_an_outermost_folder_is_set_apart_from_the_rows_around_it() {
+    let mut h = harness(3);
+    let (before, child, after) = (row_ids(&h)[0], row_ids(&h)[1], row_ids(&h)[2]);
+    let e = &mut h.state_mut().engine;
+    let mut inner = child;
+    for _ in 0..2 {
+        inner = TrackId(e.execute("track.move_to_new_folder", &json!({"tracks": [inner.0]})).unwrap()["folder"].as_u64().unwrap());
+    }
+    h.run_steps(2);
+    let ids = row_ids(&h);
+    assert_eq!((ids.len(), ids[0], ids[3], ids[4]), (5, before, child, after));
+    let gap = |i: usize| row(&h, i + 1).min.y - row(&h, i).max.y;
+    assert_eq!(gap(1), gap(2), "a folder in a folder sits as close as any track in it");
+    assert!(gap(0) > gap(1) && gap(3) > gap(1), "the outer folder is set apart");
 }
 
 #[test]

@@ -5,7 +5,7 @@ use super::clips::{
 use super::drag::move_lane_preview;
 use super::header::{header_column, insert_list_columns, track_header};
 use super::input::{lane_interaction, snap};
-use super::layout::{Column, LANE_H, STRIP_W, is_insert_column, lane_rect, sample_at, x_of};
+use super::layout::{Column, GUTTER, LANE_H, STRIP_W, is_insert_column, lane_rect, sample_at, x_of};
 use super::track_markers::{marker_lane, marker_lane_height};
 use super::{
     Align2, AutoParam, Clip, Gesture, Pos2, Range, Rect, Sense, Session, SoundApp, Stroke, Tokens, Tool, Track, TrackHeight, TrackId, TrackKind, Ui,
@@ -27,29 +27,17 @@ pub(crate) fn height_targets(s: &Session, m: egui::Modifiers, own: &[TrackId]) -
     s.tracks.iter().filter(|t| own.contains(&t.id) || (m.alt && extra(t))).map(|t| t.id.0).collect()
 }
 
-/// How many folders this track sits in, for the name's indent (at most 6 shown).
-pub(super) fn folder_depth(s: &Session, track: &Track) -> usize {
-    let mut current = track.folder;
-    let mut depth = 0;
-    while let Some(folder) = current.and_then(|folder| s.track(folder))
-        && depth < 6
-    {
-        depth += 1;
-        current = folder.folder;
-    }
-    depth
-}
+/// How far each enclosing folder moves a nested track's header in: the width of the folder's own strip.
+const NEST_STEP: f32 = STRIP_W;
 
-/// Width of the band each enclosing folder adds left of a nested track's colour strip.
-const NEST_BAND_W: f32 = 3.0;
+/// Width of the line in each enclosing folder's colour, running down from its strip beside everything inside it.
+const NEST_LINE_W: f32 = 2.0;
 
-/// Folder levels that shift the colour strip; deeper tracks keep that shift, so the strip's
-/// buttons stay clear of the record key, and their names keep indenting.
-const NEST_BANDS: usize = 3;
+/// Folder levels that move a header in; deeper tracks stay at that step.
+const NEST_BANDS: usize = 6;
 
 /// The colours of the outermost folders a track sits in, outermost first, at most [`NEST_BANDS`]:
-/// one band each, left of the track's colour strip. Each band lines up with that folder's own
-/// strip, so a folder's colour runs down beside everything inside it.
+/// one line each, left of the track's colour strip, where that folder's own strip starts.
 pub(super) fn nest_bands(s: &Session, track: &Track) -> Vec<[u8; 3]> {
     let mut colors = Vec::new();
     let mut current = track.folder;
@@ -65,22 +53,30 @@ pub(super) fn nest_bands(s: &Session, track: &Track) -> Vec<[u8; 3]> {
     colors
 }
 
-/// Where a track header's colour strip sits: shifted right past its folder bands.
-pub(super) fn strip_rect(s: &Session, track: &Track, head: Rect) -> Rect {
-    let bands = nest_bands(s, track).len() as f32;
-    Rect::from_min_size(pos2(head.min.x + bands * NEST_BAND_W, head.min.y), vec2(STRIP_W, head.height()))
+/// How far a track's header moves in for the folders it sits in.
+pub(super) fn nest_inset(s: &Session, track: &Track) -> f32 {
+    nest_bands(s, track).len() as f32 * NEST_STEP
 }
 
-/// Paint a track header's folder bands and colour strip.
-fn paint_strip(ui: &Ui, s: &Session, track: &Track, head: Rect) {
-    let t = Tokens::current();
+/// The part of the header `head` that is the track's own: right of its folder lines.
+pub(super) fn own_head(s: &Session, track: &Track, head: Rect) -> Rect {
+    head.with_min_x(head.min.x + nest_inset(s, track))
+}
+
+/// Where a track header's colour strip sits: at the left of its own part.
+pub(super) fn strip_rect(s: &Session, track: &Track, head: Rect) -> Rect {
+    own_head(s, track, head).with_max_x(own_head(s, track, head).min.x + STRIP_W)
+}
+
+/// Paint the space left of a nested track's header with a line for each of its folders, over the gutter below too so the
+/// lines run on unbroken.
+fn paint_nesting(ui: &Ui, s: &Session, track: &Track, head: Rect) {
+    let space = head.with_max_x(own_head(s, track, head).min.x).with_max_y(head.max.y + GUTTER);
+    ui.painter().rect_filled(space, 0.0, Tokens::current().window_bg);
     for (i, color) in nest_bands(s, track).into_iter().enumerate() {
-        let band = Rect::from_min_size(pos2(head.min.x + i as f32 * NEST_BAND_W, head.min.y), vec2(NEST_BAND_W, head.height()));
-        ui.painter().rect_filled(band, 0.0, rgb(color));
-        // An edge keeps neighbouring bands apart, and a band beside a strip of the same colour.
-        ui.painter().vline(band.max.x - 0.5, head.y_range(), Stroke::new(1.0, t.border));
+        let line = Rect::from_min_size(pos2(head.min.x + i as f32 * NEST_STEP, space.min.y), vec2(NEST_LINE_W, space.height()));
+        ui.painter().rect_filled(line, 0.0, rgb(color));
     }
-    ui.painter().rect_filled(strip_rect(s, track, head), 0.0, rgb(track.color));
 }
 
 /// How far a folder header's body sits below its tab: the height of the name row, so the tab holds
@@ -401,12 +397,13 @@ pub(super) fn track_row(app: &mut SoundApp, ui: &mut Ui, id: TrackId, row: Rect,
     });
 
     ui.painter().rect_filled(head, 0.0, head_bg);
-    paint_strip(ui, &s, track, head);
+    ui.painter().rect_filled(strip_rect(&s, track, head), 0.0, rgb(track.color));
     ui.painter().hline(head.min.x..=tl.min.x, row.max.y + 0.5, Stroke::new(1.0, t.column_line));
+    paint_nesting(ui, &s, track, head);
     ui.painter().hline(tl.min.x..=tl.max.x, row.max.y + 0.5, Stroke::new(1.0, t.border));
     ui.painter().hline(strip_rect(&s, track, head).max.x..=head.max.x, head.min.y + 0.5, Stroke::new(1.0, t.edge_light));
     if track.is_folder() {
-        paint_folder_shape(ui, head, strip_rect(&s, track, head).max.x, head_bg);
+        paint_folder_shape(ui, own_head(&s, track, head), strip_rect(&s, track, head).max.x, head_bg);
     }
     let omitted_rows = folder.as_ref().map_or(0, |(preview, _)| preview.omitted.len());
     track_header(app, ui, track, head, selected, head_bg, omitted_rows);

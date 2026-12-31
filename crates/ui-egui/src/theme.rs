@@ -251,6 +251,8 @@ pub struct Tokens {
     pub marker_text: Color32,
     /// Alternate-playlist lanes.
     pub playlist_lane: Color32,
+    /// The ground of the waveforms in the sampler, impulse and Workspace displays.
+    pub waveform_ground: Color32,
     /// Universe overview background.
     pub universe_bg: Color32,
     /// Universe visible-area outline.
@@ -854,6 +856,7 @@ impl Tokens {
         strip_selected: Color32::from_rgb(54, 58, 64),
         marker_text: Color32::from_rgb(236, 236, 236),
         playlist_lane: Color32::from_rgb(30, 30, 31),
+        waveform_ground: Color32::from_rgb(30, 30, 31),
         universe_bg: Color32::from_rgb(18, 18, 19),
         universe_view: Color32::from_rgb(255, 255, 255),
         meter_bg: Color32::from_rgb(8, 8, 8),
@@ -1022,6 +1025,7 @@ impl Tokens {
         strip_selected: Color32::from_rgb(184, 200, 224),
         marker_text: Color32::from_rgb(24, 25, 28),
         playlist_lane: Color32::from_rgb(181, 181, 181),
+        waveform_ground: Color32::from_rgb(210, 212, 216),
         universe_bg: Color32::from_rgb(198, 200, 204),
         universe_view: Color32::from_rgb(40, 42, 48),
         meter_bg: Color32::from_rgb(52, 54, 58),
@@ -1037,7 +1041,7 @@ impl Tokens {
         column_bg: Color32::from_rgb(44, 44, 44),
         column_line: Color32::from_rgb(26, 26, 26),
         column_slot: Color32::from_rgb(66, 66, 66),
-        column_mark: Color32::from_rgb(150, 150, 150),
+        column_mark: Color32::from_rgb(160, 160, 160),
         column_text: Color32::from_rgb(206, 206, 206),
         column_title_bg: Color32::from_rgb(72, 72, 72),
         column_title_text: Color32::from_rgb(232, 232, 232),
@@ -1493,6 +1497,7 @@ fn resolve_palette(theme: &ThemeDef, mode: Mode) -> (Tokens, Vec<craft_theme::Co
     }
     if t.playlist_bg != table.playlist_bg {
         t.playlist_alt = selected_lane(t.playlist_bg, t.text, mode);
+        t.waveform_ground = t.playlist_bg;
     }
     // Text on the accent has no token the look sets, so on a custom accent it is black or white where SoundCraft's own
     // colour stops reading. A see-through accent shows what is behind it: the panel, or the window's own fill, so the
@@ -1513,6 +1518,9 @@ fn resolve_palette(theme: &ThemeDef, mode: Mode) -> (Tokens, Vec<craft_theme::Co
         let strips = strips_beside(t.panel_bg, base.panel_bg, [base.strip_bg, base.strip_selected, base.strip_section]);
         [t.strip_bg, t.strip_selected, t.strip_section] = readable(strips, &[t.text_dim], t.panel_bg, crate::mix_window::BODY_SHADE);
         surfaces_follow_panel(&mut t);
+    }
+    if t.text != table.text {
+        [t.comment_bg] = readable([t.comment_bg], &[t.text], t.panel_bg, 0.0);
     }
     if t.toolbar_bg != table.toolbar_bg {
         let base = steps_for(t.text, t.toolbar_bg);
@@ -2778,7 +2786,7 @@ mod tests {
                 ("an active counter key", t.mode_on_text, t.mode_on),
                 ("an idle counter key", t.mode_off_text, t.counter_off),
                 ("the name on an automation lane", t.text, t.playlist_bg),
-                ("a prompt where a waveform goes", t.text_dim, t.playlist_lane),
+                ("a prompt where a waveform goes", t.text_dim, t.waveform_ground),
                 ("a track's name", t.name_bar_text, t.name_bar),
                 ("a selected track's name", t.name_sel_text, t.name_field_sel),
                 ("a folder's name", t.text, t.track_head),
