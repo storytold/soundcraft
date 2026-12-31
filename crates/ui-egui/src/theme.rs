@@ -693,6 +693,14 @@ impl Tokens {
         best
     }
 
+    /// `ink` for something drawn on a selected list row, or black or white where a look's row colour hides `ink`:
+    /// below `least` to 1 on the row, over a panel or in a window.
+    pub fn on_row(&self, ink: Color32, least: f32) -> Color32 {
+        let rows = [self.panel_bg, self.panel_bg2].map(|under| composite(self.row_selected, under));
+        let reads = |c: &Color32| rows.iter().all(|row| contrast_ratio(*c, *row) >= least);
+        [ink, Color32::BLACK, Color32::WHITE].into_iter().find(reads).unwrap_or(ink)
+    }
+
     /// The thumb of a scroll bar drawn on `bg`: `bg` mixed toward the text colour just far enough to read as a
     /// control (3:1), and further (4.5:1) while the pointer is on the bar or drags it (`active`). When custom colours
     /// leave the text too close to `bg`, it mixes toward the better of the theme's light and dark selection edges, or
@@ -2132,6 +2140,23 @@ mod tests {
             let near = Color32::from_rgb(own.panel_bg.r(), own.panel_bg.g() + 6, own.panel_bg.b());
             let (t, _) = picked(mode, &[(ColorToken::SurfacePanel, near)]);
             assert_eq!(t.row_selected, own.row_selected, "{mode:?}: a panel of the mode's own kind keeps its rows");
+        }
+    }
+
+    #[test]
+    fn a_selected_row_reads_in_every_ready_made_look() {
+        for (mode, own) in [(Mode::Dark, Tokens::DARK), (Mode::Light, Tokens::LIGHT)] {
+            for (ink, least) in [(own.text, 4.5), (own.text_dim, 4.5), (own.visible_dot, 3.0)] {
+                assert_eq!(own.on_row(ink, least), ink, "{mode:?}: SoundCraft's own rows keep their colours");
+            }
+            for look in crate::look::PRESETS.iter() {
+                let t = resolve_palette(&theme_in_force(&look.look), mode).0;
+                let row = composite(t.row_selected, t.panel_bg);
+                for (ink, least) in [(t.text, 4.5), (t.text_dim, 4.5), (t.visible_dot, 3.0)] {
+                    let ratio = contrast_ratio(t.on_row(ink, least), row);
+                    assert!(ratio >= least, "{}, {mode:?}: {ink:?} on {row:?} is {ratio:.2}", look.id);
+                }
+            }
         }
     }
 
