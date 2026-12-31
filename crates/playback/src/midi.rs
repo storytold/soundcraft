@@ -430,8 +430,8 @@ struct Sent {
 
 /// Whether the echo of a message sent `at` may still come at `now`, the output's last echo having
 /// come at `echoed`: `(within ECHO_WINDOW_US of the send or of that echo, not past ECHO_BURST_US)`;
-/// it may when both hold. What was sent there before the last echo is gone
-/// ([`MidiFeed::echo_of`]), so a chain of echoes extends only what is still on the line.
+/// it may when both hold. What was sent there before the last echo, longer than the window before
+/// it, is gone ([`MidiFeed::echo_of`]), so a chain of echoes extends only what is still on the line.
 fn expected(at: i64, echoed: i64, now: i64) -> (bool, bool) {
     let waiting = (0..=ECHO_WINDOW_US).contains(&now.saturating_sub(at.max(echoed)));
     (waiting, now.saturating_sub(at) <= ECHO_BURST_US)
@@ -1249,10 +1249,12 @@ impl MidiFeed {
         } else {
             sent.behind(o, now);
         }
-        // A line sends in the order it was given: what went out there before this one is not still
-        // coming, and is not kept alive by the echoes after it.
+        // A line sends in the order it was given: what went out there before this one and longer
+        // ago than the window is not still coming, and is not kept alive by the echoes after it.
+        // What went out within it may be: this can have been the player's own message on that
+        // device, with the same bytes. The next echo found drops it once it is older.
         let mut before = 0..i;
-        sent.recent.retain(|&(_, _, o, _)| before.next().is_none() || o != out);
+        sent.recent.retain(|&(at, _, o, _)| before.next().is_none() || o != out || now.saturating_sub(at) <= ECHO_WINDOW_US);
         if let Some(echoed) = sent.echoed.get_mut(usize::from(out)) {
             *echoed = now;
         }
@@ -4139,6 +4141,51 @@ mod tests {
         play(1_400_000, &[0xB0, 64, 0]);
         assert_eq!(played.iter().filter(|m| **m == [0xB0, 64]).count(), 2, "both pedal-ups are played");
         assert_eq!(feed.thru_echoes(), taken);
+    }
+
+    /// A keyboard that is input and output, echoes, and is played itself: a key let go there just after Thru sent
+    /// the same Note-Off is taken for its echo. What went out a moment before is still on its way back: its echo is not
+    /// taken for a key pressed there.
+    #[test]
+    fn an_echo_taken_too_early_leaves_those_still_on_their_way() {
+        let feed = MidiFeed::default();
+        let keys = feed.ports().assign("Keys");
+        feed.attach_thru(std::thread::current());
+        feed.set_clock(1_000_000);
+        feed.sent("Keys", &[0x90, 62, 100], SentBy::Thru);
+        feed.sent("Keys", &[0x80, 60, 0], SentBy::Thru);
+        feed.set_clock(1_001_000);
+        feed.receive(keys, &[0x80, 60, 0]);
+        feed.set_clock(1_002_000);
+        feed.receive(keys, &[0x90, 62, 100]);
+        assert!(feed.next_thru().is_none(), "the echo of the Note-On is no key pressed there");
+        // The echo of the Note-Off then ends the key let go.
+        feed.receive(keys, &[0x80, 60, 0]);
+        assert_eq!(feed.next_thru().map(|(_, e)| [e.status, e.data1]), Some([0x80, 60]));
+    }
+
+    /// A device that echoes its notes but not its controllers: each controller sent just before a
+    /// note is kept past that note's echo for the window only, and the next echo drops it. The
+    /// line is never taken to be behind, so a key pressed there afterwards is sent on.
+    #[test]
+    fn a_message_passed_by_a_later_echo_does_not_hold_the_line_behind() {
+        let feed = MidiFeed::default();
+        let keys = feed.ports().assign("Keys");
+        feed.attach_thru(std::thread::current());
+        let mut at = 1_000_000;
+        for i in 0..100u8 {
+            feed.set_clock(at);
+            feed.sent("Keys", &[0xB0, 1, i], SentBy::Thru);
+            feed.sent("Keys", &[0x90, 20 + i % 50, 100], SentBy::Thru);
+            feed.set_clock(at + 1_000);
+            feed.receive(keys, &[0x90, 20 + i % 50, 100]);
+            assert!(feed.next_thru().is_none(), "the note's echo");
+            at += 10_000;
+        }
+        assert_eq!(feed.thru_echoes(), 100);
+        feed.set_clock(at);
+        feed.receive(keys, &[0x90, 100, 90]);
+        assert_eq!(feed.next_thru().map(|(_, e)| [e.status, e.data1]), Some([0x90, 100]), "a key pressed there");
     }
 
     #[test]
