@@ -1574,8 +1574,8 @@ impl Writer {
             // that can't be written leaves the last one, with its own.
             let last = self.owed_note.as_ref().map_or_else(|| std::fs::read(a.dir.join(UNANSWERED)).ok(), |(note, _)| note.clone());
             let new = unanswered.as_ref().map(serde_json::to_vec).transpose().map_err(|err| EngineError::Io(err.to_string()))?;
-            if new.is_some()
-                && let Err(err) = put_note(&a.dir, &new)
+            if let Some(u) = &unanswered
+                && let Err(err) = note_beside_last(u, new.as_ref(), last.as_ref()).and_then(|note| put_note(&a.dir, &note))
             {
                 log::warn!("{err}");
             }
@@ -1631,6 +1631,15 @@ impl Writer {
 
 /// What [`UNANSWERED`] holds; `None` without the file.
 type Note = Option<Vec<u8>>;
+
+/// The note while the last copy, with the note `last`, is still the newest: `new`, about `next`, which also says that
+/// others may be missing when the last copy's own note, that this one goes over, was another.
+fn note_beside_last(next: &Unanswered, new: Option<&Vec<u8>>, last: Option<&Vec<u8>>) -> Result<Note> {
+    if last.is_none() || last == new {
+        return Ok(new.cloned());
+    }
+    serde_json::to_vec(&Unanswered { others: true, ..next.clone() }).map(Some).map_err(|err| EngineError::Io(err.to_string()))
+}
 
 /// Brings [`UNANSWERED`] in the autosave folder `dir` to `note`. True once it is there.
 fn put_note(dir: &Path, note: &Note) -> Result<bool> {
@@ -8554,6 +8563,21 @@ mod tests {
         wait_for(|| note().is_some_and(|(_, plugin)| plugin == "A"));
         drop((reading, saver));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A crash before the next copy is there leaves the last one with the next one's note: it still tells that the plugin
+    /// the last one was written for may be missing.
+    #[test]
+    fn the_note_of_the_next_copy_does_not_hide_what_the_last_one_misses() {
+        let late = |plugin: &str| Unanswered { plugin: plugin.into(), track: "Vox".into(), others: false };
+        let text = |u: &Unanswered| serde_json::to_vec(u).unwrap();
+        let beside = |last: Option<&Unanswered>| {
+            let note = note_beside_last(&late("B"), Some(&text(&late("B"))), last.map(text).as_ref()).unwrap().unwrap();
+            serde_json::from_slice::<Unanswered>(&note).unwrap()
+        };
+        assert_eq!(beside(Some(&late("A"))), Unanswered { others: true, ..late("B") });
+        assert_eq!(beside(None), late("B"));
+        assert_eq!(beside(Some(&late("B"))), late("B"));
     }
 
     fn noted(root: &Path) -> Option<(PathBuf, String)> {
