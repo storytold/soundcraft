@@ -651,7 +651,7 @@ impl AudioState {
     ) -> Self {
         let sr = session.sample_rate.as_f64() as f32;
         let nch = main_channels(&session);
-        let mut unsent = MeterSnapshot::default();
+        let mut unsent = MeterSnapshot::with_room();
         ensure_meter_tracks(&mut unsent, &session);
         let bus_cap = session.busses.len();
         AudioState {
@@ -747,7 +747,7 @@ impl AudioState {
             before_commands: None,
             #[cfg(test)]
             before_capture: None,
-            unsent: MeterSnapshot::with_room(),
+            unsent,
             #[cfg(test)]
             forget_shared: Vec::new(),
             meters_due: Vec::with_capacity(soundcraft_mix::MAX_OFFERS),
