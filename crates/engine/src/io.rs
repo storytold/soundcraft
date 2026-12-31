@@ -5761,6 +5761,11 @@ impl soundcraft_interchange::aaf::MediaResolver for BesideAaf {
             found => found,
         }
     }
+
+    /// Converting needs the whole file in memory.
+    fn converts(&self, wav: &soundcraft_interchange::Media, rate: u32) -> bool {
+        fits_whole(wav.frames, wav.channels, wav.sample_rate, rate)
+    }
 }
 
 /// Resolves AAF locators to local WAV files, optionally relinking by exact file name.
