@@ -2316,8 +2316,17 @@ mod tests {
             }
             let (done, problem) = recorder.finish();
             assert_eq!(problem, None);
-            let recording =
-                io::Recording { start: 0, pass: None, punch: None, placement_offset: 0, record_offset: 0, rate: 48_000, takes, new_playlists: false };
+            let recording = io::Recording {
+                start: 0,
+                pass: None,
+                punch: None,
+                placement_offset: 0,
+                record_offset: 0,
+                rate: 48_000,
+                takes,
+                new_playlists: false,
+                placed: Vec::new(),
+            };
             io::place_recording(&mut e, &recording, done);
 
             let s = e.session();

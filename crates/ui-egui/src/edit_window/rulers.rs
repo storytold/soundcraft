@@ -4,6 +4,7 @@ use super::{
     Align2, Color32, GridValue, NoteValue, Range, Rect, Samples, Sense, Session, Shape, SoundApp, Stroke, TimeFormat, Tokens, Ui, bold,
     format_position, json, pos2, regular, rgb, vec2,
 };
+use crate::controls::EditorUi as _;
 use soundcraft_model::{MarkerId, MarkerKind, MemoryLocation};
 
 // ---- rulers ----------------------------------------------------------------------------------
@@ -36,8 +37,8 @@ pub fn ruler_height(id: &str) -> f32 {
 
 /// The tempo editor: a graph of tempo over time. Click adds a change, Alt-click removes the nearest.
 fn tempo_editor(app: &mut SoundApp, ui: &mut Ui, painter: &egui::Painter, s: &Session, tl: Rect, row: Rect) {
-    let sr = s.sample_rate;
-    painter.rect_filled(row, 0.0, Color32::from_rgb(24, 40, 32));
+    let (colours, sr) = (Tokens::current().rulers, s.sample_rate);
+    painter.rect_filled(row, 0.0, colours.tempo_graph);
     let (lo, hi) = s.tempo.tempos().iter().fold((f64::MAX, f64::MIN), |(a, b), e| (a.min(e.bpm), b.max(e.bpm)));
     let (lo, hi) = ((lo - 20.0).max(20.0), (hi + 20.0).min(400.0));
     let y_of = |bpm: f64| row.max.y - 4.0 - ((bpm - lo) / (hi - lo).max(1.0)) as f32 * (row.height() - 8.0);
@@ -48,11 +49,11 @@ fn tempo_editor(app: &mut SoundApp, ui: &mut Ui, painter: &egui::Painter, s: &Se
         let x_next = evs.get(k + 1).map_or(tl.max.x, |n| x_of(s, tl, s.tempo.tick_to_samples(n.tick, sr)));
         pts.push(pos2(x, y_of(e.bpm)));
         pts.push(pos2(x_next.min(tl.max.x), y_of(e.bpm)));
-        painter.circle_filled(pos2(x, y_of(e.bpm)), 3.0, Color32::from_rgb(140, 230, 160));
+        painter.circle_filled(pos2(x, y_of(e.bpm)), 3.0, colours.tempo_graph_line);
     }
-    painter.add(Shape::line(pts, Stroke::new(1.5, Color32::from_rgb(140, 230, 160))));
-    painter.text(pos2(tl.min.x + 4.0, row.min.y + 8.0), Align2::LEFT_CENTER, format!("{hi:.0}"), regular(9.0), Color32::from_rgb(120, 160, 130));
-    painter.text(pos2(tl.min.x + 4.0, row.max.y - 8.0), Align2::LEFT_CENTER, format!("{lo:.0}"), regular(9.0), Color32::from_rgb(120, 160, 130));
+    painter.add(Shape::line(pts, Stroke::new(1.5, colours.tempo_graph_line)));
+    painter.text(pos2(tl.min.x + 4.0, row.min.y + 8.0), Align2::LEFT_CENTER, format!("{hi:.0}"), regular(9.0), colours.tempo_graph_text);
+    painter.text(pos2(tl.min.x + 4.0, row.max.y - 8.0), Align2::LEFT_CENTER, format!("{lo:.0}"), regular(9.0), colours.tempo_graph_text);
     let resp = ui.interact(row, ui.scope_id().with("tempo_editor"), Sense::CLICK);
     if resp.clicked()
         && let Some(p) = resp.interact_pointer_pos()
@@ -88,7 +89,7 @@ fn tempo_ruler(app: &mut SoundApp, ui: &mut Ui, painter: &egui::Painter, s: &Ses
         let x = x_of(s, tl, at);
         painter.add(Shape::convex_polygon(
             vec![pos2(x, row.min.y + 3.0), pos2(x + 7.0, row.center().y), pos2(x, row.max.y - 3.0)],
-            Color32::from_rgb(220, 60, 50),
+            t.rulers.tempo_flag,
             Stroke::NONE,
         ));
         let mut right = x + 9.0;
@@ -1070,7 +1071,7 @@ fn marker_ruler(app: &mut SoundApp, ui: &mut Ui, painter: &egui::Painter, s: &Se
     let RulerRow { tl, row, .. } = *place;
     let t = Tokens::current();
     let lane = marker_lane(id).unwrap_or(1);
-    painter.rect_filled(row, 0.0, if id == "chords" { Color32::from_rgb(40, 56, 60) } else { t.marker_ruler });
+    painter.rect_filled(row, 0.0, if id == "chords" { t.rulers.chords } else { t.marker_ruler });
     let session_end = super::universe::content_end(app, ui.ctx());
     let stops = marker_stops(&s.markers, lane, session_end);
     let xs: Vec<f32> = stops.iter().map(|stop| x_of(s, tl, stop.markers[0].start)).collect();
@@ -1436,8 +1437,8 @@ fn marker_menu(app: &mut SoundApp, ui: &mut Ui, s: &Session, m: &MemoryLocation,
     // The focus follows only the keyboard: after a mouse click, Space must still play.
     let by_key = |resp: &egui::Response| !resp.clicked_by(egui::PointerButton::Primary);
     ui.set_max_width(160.0);
-    ui.add(egui::Label::new(egui::RichText::new(&m.name).strong()).truncate());
-    let go = ui.button(crate::localization::text("Go To"));
+    ui.add(crate::controls::Caption::new(egui::RichText::new(&m.name).strong()).truncate());
+    let go = ui.action(crate::localization::text("Go To"));
     if go.clicked() {
         if by_key(&go) {
             go_to_and_say(app, s, m);
@@ -1446,14 +1447,14 @@ fn marker_menu(app: &mut SoundApp, ui: &mut Ui, s: &Session, m: &MemoryLocation,
         }
         ui.close();
     }
-    let edit = ui.button(crate::localization::text("Edit…"));
+    let edit = ui.action(crate::localization::text("Edit…"));
     if edit.clicked() {
         if app.dialogs.open_edit_marker(&app.engine, m.id) && by_key(&edit) {
             app.dialogs.return_focus_to(control);
         }
         ui.close();
     }
-    let delete = ui.button(crate::localization::text("Delete"));
+    let delete = ui.action(crate::localization::text("Delete"));
     if delete.clicked() {
         if app.run("markers.delete", json!({"id": m.id.0})).is_ok() {
             app.ui.status = crate::localized_format!("Deleted {name}.", name = m.name);
@@ -1705,11 +1706,11 @@ pub(super) fn views_button(app: &mut SoundApp, ui: &Ui, area: Rect) {
                 let _ = app.run(&format!("view.edit_{id}"), json!({"value": on}));
             }
         }
-        ui.separator();
-        if ui.button(crate::localization::text("All")).clicked() {
+        ui.rule();
+        if ui.action(crate::localization::text("All")).clicked() {
             let _ = app.run("view.edit_all", json!({}));
         }
-        if ui.button(crate::localization::text("Minimal")).clicked() {
+        if ui.action(crate::localization::text("Minimal")).clicked() {
             let _ = app.run("view.edit_minimal", json!({}));
         }
     });
