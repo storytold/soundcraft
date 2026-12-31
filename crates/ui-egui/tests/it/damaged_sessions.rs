@@ -5,7 +5,7 @@ use serde_json::{Value, json};
 use soundcraft_ui_egui::{Services, SoundApp};
 
 /// JSON pointers to every number in `v`.
-fn numbers(v: &Value, path: String, out: &mut Vec<String>) {
+pub fn numbers(v: &Value, path: String, out: &mut Vec<String>) {
     match v {
         Value::Number(_) => out.push(path),
         Value::Array(a) => a.iter().enumerate().for_each(|(i, x)| numbers(x, format!("{path}/{i}"), out)),
@@ -14,7 +14,7 @@ fn numbers(v: &Value, path: String, out: &mut Vec<String>) {
     }
 }
 
-fn draw(ctx: &egui::Context, app: &mut SoundApp) {
+pub fn draw(ctx: &egui::Context, app: &mut SoundApp) {
     let raw = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1600.0, 1000.0))), ..Default::default() };
     let mut out = ctx.run_ui(raw, |ui| {
         app.logic(ui.ctx());
