@@ -2905,3 +2905,78 @@ fn a_long_import_whose_file_ends_while_it_is_copied_says_so() {
     assert!(imported["warning"].is_string(), "{} of 20000000 frames, and no warning", e.session().sources[0].frames);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+fn with_track(name: &str) -> Engine {
+    let mut e = Engine::default();
+    add_track(&mut e, name);
+    e
+}
+
+fn add_track(e: &mut Engine, name: &str) {
+    e.execute("track.new", &json!({"count": 1, "format": "mono", "name": name})).unwrap();
+}
+
+/// Two copies of the app with one session open: a save of the second doesn't replace what the first
+/// saved, unless told to.
+#[test]
+fn a_save_does_not_replace_what_another_copy_saved() {
+    let dir = tempfile::tempdir().unwrap();
+    let song = dir.path().join("Song.scraft");
+    let mut first = with_track("Kick");
+    first.execute("session.save_as", &json!({"path": song})).unwrap();
+    let mut second = Engine::default();
+    second.execute("session.open", &json!({"path": song})).unwrap();
+    add_track(&mut second, "Vocals");
+    second.execute("session.save", &json!({})).unwrap();
+    let theirs = std::fs::read(&song).unwrap();
+
+    add_track(&mut first, "Bass");
+    for (id, params, why) in [
+        ("session.save", json!({}), "changed outside this session"),
+        ("session.save_as", json!({"path": song}), "changed outside this session"),
+        ("session.save_copy", json!({"path": song}), "choose a destination other than the open session"),
+    ] {
+        let refused = first.execute(id, &params).unwrap_err().to_string();
+        assert!(refused.contains(why), "{id}: {refused}");
+        assert_eq!(std::fs::read(&song).unwrap(), theirs, "{id}");
+    }
+    assert!(first.is_dirty());
+
+    first.execute("session.save", &json!({"replace": true})).unwrap();
+    add_track(&mut first, "Keys");
+    first.execute("session.save", &json!({})).unwrap();
+    assert!(second.execute("session.save", &json!({})).is_err(), "now the other copy holds the older session");
+    second.execute("session.revert", &json!({"replace": true})).unwrap();
+    second.execute("session.save", &json!({})).unwrap();
+}
+
+/// Nothing was changed elsewhere: a newer date, a file that is gone and what this session wrote to its own file.
+#[test]
+fn a_save_goes_ahead_when_nothing_else_changed_the_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let song = dir.path().join("Song.scraft");
+    let mut e = with_track("Kick");
+    e.execute("session.save_as", &json!({"path": song})).unwrap();
+    let mut change_and_save = |what: &str, change: &dyn Fn(&mut Engine)| {
+        change(&mut e);
+        add_track(&mut e, what);
+        e.execute("session.save", &json!({})).unwrap_or_else(|err| panic!("{what}: {err}"));
+    };
+    change_and_save("written again as it was", &|_| std::fs::write(&song, std::fs::read(&song).unwrap()).unwrap());
+    change_and_save("gone", &|_| std::fs::remove_file(&song).unwrap());
+    change_and_save("a template over itself", &|e| {
+        e.execute("session.save_template", &json!({"path": song, "replace": true})).unwrap();
+    });
+}
+
+/// With only a write root the file can't be read, and a refusal would tell that it changed.
+#[test]
+fn a_save_into_a_folder_that_can_not_be_read_compares_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let song = dir.path().join("Song.scraft");
+    let mut e = with_track("Kick");
+    e.execute("session.save_as", &json!({"path": song})).unwrap();
+    std::fs::write(&song, b"something else").unwrap();
+    let roots = crate::file_access::AutomationRoots::new(&[], &[dir.path()]).unwrap();
+    crate::file_access::confine(roots.as_ref(), || e.execute("session.save", &json!({}))).unwrap();
+}

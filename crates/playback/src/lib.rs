@@ -157,10 +157,10 @@ use callback::{OPENING, STALL, copy_meter_snapshot};
 #[cfg(not(target_arch = "wasm32"))]
 use callback::{guarded_block, stalled};
 #[cfg(test)]
-use stream::{NoneWorked, first_open, pick_output_config, pick_wider_output_config, requested_rates, throwaway_read};
+use stream::{NoneWorked, first_open, first_started, pick_output_config, pick_wider_output_config, requested_rates, throwaway_read};
 use stream::{
-    Opened, Output, OutputAttempt, RATE_SETTLE, ReturnedOnDrop, Source, Throwaway, build_format, first_started, first_working, output_attempts,
-    output_config, probe_config, running_buffer, settle_rate_switch, start_stream, throwaway_output,
+    Opened, Output, OutputAttempt, RATE_SETTLE, ReturnedOnDrop, Source, Throwaway, after_open_error, build_format, first_output_started,
+    first_working, output_attempts, output_config, probe_config, running_buffer, settle_rate_switch, start_stream, throwaway_output,
 };
 
 /// The highest peak of each channel of the AFL/PFL listen bus (an array this wide has no `Default`).
@@ -2066,11 +2066,12 @@ impl LivePlugins for PlayerLive {
     }
 }
 
-/// Open the output device `cfg` chooses for `session` and start its stream, trying the configuration
-/// picked for the chosen rate before the device's default configuration, each at the requested
+/// Open the output device `cfg` chooses for `session` and start its stream, trying the configurations
+/// picked for the chosen rate (empty when none matches; a direct ALSA device tries narrower widths
+/// only after `UnsupportedConfig`) before the device's default configuration, each at the requested
 /// buffer size, then the device default by size when it is known, then cpal's default
 /// (`output_attempts`, `devices::buffer_attempts`). On Core Audio, a device at another rate than
-/// the picked configuration is switched first (`settle_rate_switch`). When the system default
+/// the first picked configuration is switched first (`settle_rate_switch`). When the system default
 /// device cannot open or start, the fallback outputs are tried (see [`devices::fallback_devices`]).
 ///
 /// `keep_device_rate` (a reopen after a device reset, [`Player::reopened_after_reset`]): the devices
@@ -2106,7 +2107,7 @@ fn try_output(session: &Arc<Session>, cfg: &AudioConfig, keep_device_rate: bool)
             // A reopen after a reset asks for the first device's present rate, so that device,
             // already at it, is not switched; a fallback device at another rate is switched to it.
             let read = std::cell::Cell::new(None);
-            if let Some((config, format, _)) = *picked {
+            if let Some((config, format, _)) = picked.first().copied() {
                 use cpal::traits::DeviceTrait;
                 let current = || device.default_output_config().ok().map(|c| c.sample_rate());
                 let target = config.sample_rate;
@@ -2121,7 +2122,7 @@ fn try_output(session: &Arc<Session>, cfg: &AudioConfig, keep_device_rate: bool)
             }
             // The device's own buffer by size (`devices::default_buffer`; Core Audio only), read
             // at the picked rate, which a settle that built a throwaway has switched it to.
-            let (probe, format, want) = probe_config(*picked, *default)?;
+            let (probe, format, want) = probe_config(picked.first().copied(), *default)?;
             let read = read.get();
             let device_buffer = devices::default_buffer(device, want, {
                 let device = device.clone();
@@ -2130,10 +2131,10 @@ fn try_output(session: &Arc<Session>, cfg: &AudioConfig, keep_device_rate: bool)
                     None => stream::buffer_now(&device, probe, format),
                 }
             });
-            // The config picked for the chosen rate first, then the device default, each at the
+            // The configs picked for the chosen rate first, then the device default, each at the
             // buffer sizes in order (see `output_attempts`).
-            first_started(
-                output_attempts(*picked, *default, device_buffer),
+            first_output_started(
+                output_attempts(picked.iter().copied(), *default, device_buffer),
                 |attempt: &OutputAttempt| -> Result<(Opened, extra::Extras), cpal::Error> {
                     let config = attempt.config;
                     let rate = config.sample_rate;
@@ -2181,6 +2182,7 @@ fn try_output(session: &Arc<Session>, cfg: &AudioConfig, keep_device_rate: bool)
                     ))
                 },
                 |(opened, _)| start_stream(&opened.stream),
+                after_open_error,
             )
         },
     );

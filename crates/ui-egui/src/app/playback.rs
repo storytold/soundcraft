@@ -432,7 +432,12 @@ impl SoundApp {
         let cued = std::mem::take(&mut self.selection_cued);
         let follows = follow_insertion && !cued;
         if follows {
-            self.engine.follow_playback(self.engine.transport.position);
+            let at = self.engine.transport.position;
+            if let Some(tail) = self.take_tail.as_mut() {
+                let edit = &self.engine.session().edit;
+                tail.end.followed = Some(((edit.selection, edit.timeline_selection), Range::point(at)));
+            }
+            self.engine.follow_playback(at);
         }
         self.edit_layout.stopped = after_playback.then_some((scroll, self.engine.transport.position));
         self.edit_layout.follow_hold = false;
@@ -463,6 +468,9 @@ impl SoundApp {
         if self.stop_play_following()
             && let Some((at, false)) = moved
         {
+            if let Some((_, left)) = self.take_tail.as_mut().and_then(|tail| tail.end.followed.as_mut()) {
+                *left = Range::point(at);
+            }
             self.engine.follow_playback(at);
         }
     }
@@ -1074,6 +1082,7 @@ impl SoundApp {
             reached: self.punch_reached,
             stopped_at,
             unasked: false,
+            followed: None,
         }
     }
 
@@ -1196,7 +1205,7 @@ impl SoundApp {
     /// The rest of `finish_recording`, once the input has taken in all the punch needs; the take
     /// is placed by the record offset in effect at the punch-out.
     fn complete_take(&mut self, end: TakeEnd) {
-        let TakeEnd { midi_pass, play_loop, record_offset, offset_set, cut, reached, stopped_at, unasked } = end;
+        let TakeEnd { midi_pass, play_loop, record_offset, offset_set, cut, reached, stopped_at, unasked, followed } = end;
         // The audio input stops taking in first: waiting for the MIDI below would otherwise add
         // what the input hears meanwhile to the audio takes. No input device is open when the
         // pass was MIDI only.
@@ -1330,7 +1339,10 @@ impl SoundApp {
         // this one (an automation pass continues the step on top of the history).
         if !ids.is_empty() || midi_clips > 0 {
             self.engine.end_merge();
-            self.engine.note_pass();
+            match followed {
+                Some((covered, left)) => self.engine.note_late_pass(covered, left),
+                None => self.engine.note_pass(),
+            }
         }
         let kept_for_offset = std::mem::take(&mut placed.kept_for_offset);
         let offset_kept = (!kept_for_offset.is_empty()).then(|| self.offset_kept_status(&kept_for_offset, offset_set));
@@ -6317,6 +6329,13 @@ mod tests {
     /// A punch 48 000-96 000 at `record_offset`, the input having delivered `packets` packets of
     /// 480 frames from the record start, stopped at the punch end.
     fn app_stopped_after_packets(name: &str, record_offset: Samples, packets: usize) -> (SoundApp, TrackId, std::path::PathBuf) {
+        let (mut app, track, dir) = app_after_packets(name, record_offset, packets);
+        app.stop_play();
+        (app, track, dir)
+    }
+
+    /// [`app_stopped_after_packets`] before its Stop.
+    fn app_after_packets(name: &str, record_offset: Samples, packets: usize) -> (SoundApp, TrackId, std::path::PathBuf) {
         let dir = std::env::temp_dir().join(format!("soundcraft-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -6355,8 +6374,78 @@ mod tests {
             feed_packet(&app);
         }
         app.advance_test_clock(std::time::Duration::ZERO);
-        app.stop_play();
         (app, track, dir)
+    }
+
+    /// The take of a punch in its tail is placed after Stop moved the selection along (Insertion Follows Playback). Its Undo
+    /// goes back to the range it covered all the same, and Redo to where Stop left it, also when Stop is pressed twice. A
+    /// range marked during the tail stays.
+    #[test]
+    fn undo_of_a_take_placed_after_its_tail_goes_back_to_the_punch_range() {
+        let (range, stopped, other) = (Range::new(48_000, 96_000), Range::point(96_000), Range::new(480_000, 960_000));
+        for (linked, marked) in [(true, None), (false, None), (false, Some(other))] {
+            let (mut app, _, dir) = app_after_packets("tail-undo", -142, 100);
+            let edit = &mut app.engine.session_mut().edit;
+            (edit.selection, edit.timeline_selection) = (range, range);
+            (edit.link_timeline_edit, edit.insertion_follows_playback) = (linked, true);
+            app.stop_play();
+            app.stop_play();
+            assert!(app.take_tail.is_some());
+            assert_eq!(soundcraft_engine::playback_range(app.engine.session()), stopped, "Stop takes the insertion along");
+            if let Some(r) = marked {
+                app.run("edit.select", json!({"start": r.start, "end": r.end, "timeline": true})).unwrap();
+            }
+            finish_tail(&mut app);
+            for (id, at) in [("edit.undo", range), ("edit.redo", stopped), ("edit.undo", range)] {
+                app.run(id, json!({})).unwrap();
+                let at = marked.unwrap_or(at);
+                assert_eq!(soundcraft_engine::playback_range(app.engine.session()), at, "{id}, linked: {linked}, marked: {marked:?}");
+            }
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    /// So does a range marked in the Edit window alone, while the selections aren't linked. The timeline goes back to the punch.
+    #[test]
+    fn undo_of_a_take_placed_after_its_tail_keeps_an_edit_selection_made_meanwhile() {
+        let (range, stopped, other) = (Range::new(48_000, 96_000), Range::point(96_000), Range::new(480_000, 960_000));
+        let (mut app, _, dir) = app_after_packets("tail-undo-edit", -142, 100);
+        let edit = &mut app.engine.session_mut().edit;
+        (edit.selection, edit.timeline_selection) = (range, range);
+        (edit.link_timeline_edit, edit.insertion_follows_playback) = (false, true);
+        app.stop_play();
+        app.run("edit.select", json!({"start": other.start, "end": other.end})).unwrap();
+        assert!(app.take_tail.is_some());
+        finish_tail(&mut app);
+        for (id, at) in [("edit.undo", range), ("edit.redo", stopped), ("edit.undo", range)] {
+            app.run(id, json!({})).unwrap();
+            let edit = &app.engine.session().edit;
+            assert_eq!((edit.selection, edit.timeline_selection), (other, at), "{id}");
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Stop and a locate inside the punch range handled in the same frame while the take is in its tail:
+    /// Stop follows playback twice, and Undo still goes back to the punch range rather than the locate point.
+    #[test]
+    fn undo_after_stop_and_locate_inside_the_punch_in_one_frame_goes_back_to_the_punch() {
+        let (range, located) = (Range::new(48_000, 96_000), 60_000);
+        let (mut app, _, dir) = app_after_packets("tail-undo-locate", -142, 100);
+        let edit = &mut app.engine.session_mut().edit;
+        (edit.selection, edit.timeline_selection) = (range, range);
+        (edit.link_timeline_edit, edit.insertion_follows_playback) = (true, true);
+        app.engine.transport_requests.push(TransportRequest::Stop);
+        app.engine.transport_requests.push(TransportRequest::Locate(located));
+        app.handle_transport(0.0);
+        assert!(app.take_tail.is_some());
+        assert_eq!(soundcraft_engine::playback_range(app.engine.session()), Range::point(located));
+        finish_tail(&mut app);
+        for (id, at) in [("edit.undo", range), ("edit.redo", Range::point(located)), ("edit.undo", range)] {
+            app.run(id, json!({})).unwrap();
+            let edit = &app.engine.session().edit;
+            assert_eq!((edit.selection, edit.timeline_selection), (at, at), "{id}");
+        }
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// With no round trip to wait for (no latency reported, record offset 0, no compensation), a

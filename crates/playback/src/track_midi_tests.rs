@@ -209,11 +209,18 @@ fn an_edit_that_deletes_a_sounding_note_still_ends_it_at_its_original_time() {
     assert_eq!(off.0, b.instant_for((480 * TICK) as f64));
 }
 
+/// Makes `track` a member of a new VCA Master.
+fn join_vca(s: &mut Session, track: TrackId) -> TrackId {
+    let vca = s.add_track(TrackKind::Vca, ChannelFormat::Mono, None);
+    s.track_mut(track).unwrap().mixer.vca = Some(vca.0);
+    vca
+}
+
 #[test]
-fn mute_and_solo_silence_a_midi_track_and_release_its_notes_but_not_an_instrument_track() {
+fn mute_and_solo_silence_a_tracks_midi_output_and_release_its_notes() {
     let base = Instant::now();
     type Change = fn(&mut Session, TrackId, TrackId);
-    let cases: [(&str, Change, bool); 5] = [
+    let cases: [(&str, Change, bool); 8] = [
         ("mute", |s, t, _| s.track_mut(t).unwrap().mixer.mute = true, true),
         ("another track soloed", |s, _, o| s.track_mut(o).unwrap().mixer.solo = true, true),
         (
@@ -234,6 +241,34 @@ fn mute_and_solo_silence_a_midi_track_and_release_its_notes_but_not_an_instrumen
             },
             true,
         ),
+        (
+            "mute of its VCA",
+            |s, t, _| {
+                let vca = join_vca(s, t);
+                s.track_mut(vca).unwrap().mixer.mute = true;
+            },
+            true,
+        ),
+        (
+            "mute automation of its VCA",
+            |s, t, _| {
+                let vca = join_vca(s, t);
+                let vca = s.track_mut(vca).unwrap();
+                vca.mixer.automation_mode = soundcraft_model::AutomationMode::Read;
+                let lane = vca.lane_mut(&AutoParam::Mute);
+                lane.points = vec![AutomationPoint { at: 0, value: 0.0 }, AutomationPoint { at: 600 * TICK, value: 1.0 }];
+            },
+            true,
+        ),
+        (
+            "mute of its VCA, which is inactive",
+            |s, t, _| {
+                let vca = join_vca(s, t);
+                let vca = s.track_mut(vca).unwrap();
+                (vca.mixer.mute, vca.inactive) = (true, true);
+            },
+            false,
+        ),
         ("nothing", |_, _, _| {}, false),
     ];
     for (case, change, silenced) in cases {
@@ -250,14 +285,13 @@ fn mute_and_solo_silence_a_midi_track_and_release_its_notes_but_not_an_instrumen
             let before = wire.len();
             run(&mut enc, &s, b, Duration::from_millis(310), Duration::from_millis(2000), &mut wire);
             let ons = note_ons(&wire[before..]).len();
-            let muted = silenced && kind == TrackKind::Midi;
-            assert_eq!(ons == 0, muted, "{case} on {kind:?}: {ons} note-ons");
-            if muted {
+            assert_eq!(ons == 0, silenced, "{case} on {kind:?}: {ons} note-ons");
+            if silenced {
                 // Every note it held ended when it went silent, before its own end (from 500 ms).
                 let held = note_ons(&wire[..before]).len();
                 let offs: Vec<_> = wire.iter().filter(|(_, m)| m[0] & 0xf0 == 0x80).collect();
-                assert_eq!(offs.len(), held, "{case}");
-                assert!(offs.iter().all(|(at, _)| *at < base + Duration::from_millis(320)), "{case}: {offs:?}");
+                assert_eq!(offs.len(), held, "{case} on {kind:?}");
+                assert!(offs.iter().all(|(at, _)| *at < base + Duration::from_millis(320)), "{case} on {kind:?}: {offs:?}");
             }
         }
     }
