@@ -5512,7 +5512,7 @@ fn file_name(path: &str) -> Option<String> {
 /// A file name as take names are compared: lowercased and in its composed Unicode form (NFC) on every system, as the
 /// folder may be on a volume that ignores case, or, as on a Mac, finds a file by either form of its name (`한` as one
 /// character or as its three letters), whatever the system. Where they matter, that only skips a free name.
-fn fold_case(name: &str) -> String {
+pub(crate) fn fold_case(name: &str) -> String {
     icu_normalizer::ComposingNormalizerBorrowed::new_nfc().normalize(&name.to_lowercase()).into_owned()
 }
 
