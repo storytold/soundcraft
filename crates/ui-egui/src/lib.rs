@@ -21,6 +21,7 @@ mod batch_rename;
 pub mod bounce;
 pub mod channel_titles;
 pub mod control;
+mod controls;
 pub mod credits;
 pub mod dialogs;
 pub mod docking;
@@ -52,16 +53,20 @@ pub mod panels;
 pub mod plugin_browser;
 pub mod plugin_manager;
 pub mod plugin_slot;
+pub mod plugin_thumbnails;
 pub mod plugin_windows;
 pub mod preferences;
 pub mod shortcuts;
+pub mod skin;
 pub mod system_usage;
 pub mod theme;
 pub mod toolbar;
+mod track_bounce;
 pub mod updates_ui;
 pub mod video_track;
 pub mod waveform;
 pub mod widgets;
+pub mod work;
 
 use serde_json::{Value, json};
 use soundcraft_engine::{Engine, TransportRequest};
@@ -270,6 +275,8 @@ pub struct UiState {
     /// window then always shows Edit.
     pub mix_separate: bool,
     pub show_io_setup: bool,
+    /// The AFL or PFL level window a Command-click on a Solo button opens.
+    pub show_listen_level: bool,
     pub show_shortcuts: bool,
     pub show_clip_effects: bool,
     pub show_beat_detective: bool,
@@ -302,6 +309,8 @@ pub struct UiState {
     pub workspace_volume: f64,
     pub workspace_loop: bool,
     pub workspace_auto_play: bool,
+    /// The folders the user keeps at hand there.
+    pub workspace_favorites: Vec<std::path::PathBuf>,
     pub configurations: Vec<(String, Value)>,
     /// Interface language (`ui.language`).
     pub language: localization::Language,
@@ -313,6 +322,8 @@ pub struct UiState {
     pub look_id: Option<String>,
     /// The user's own colours that `ui.theme.look` last replaced, which it offers again as `custom`.
     pub kept_look: Option<look::CustomLook>,
+    /// How the windows of the built-in plugins look (`ui.plugin_skin`).
+    pub plugin_skins: skin::PluginSkins,
     /// The main window's size (logical points) and maximized state, and the interface scale, as
     /// the desktop app last saw them; it restores them at launch.
     pub window_size: [f32; 2],
@@ -437,6 +448,7 @@ impl Default for UiState {
             record_offset: 0,
             mix_separate: false,
             show_io_setup: false,
+            show_listen_level: false,
             show_shortcuts: false,
             show_clip_effects: false,
             show_beat_detective: false,
@@ -461,12 +473,14 @@ impl Default for UiState {
             workspace_volume: 0.0,
             workspace_loop: false,
             workspace_auto_play: false,
+            workspace_favorites: Vec::new(),
             configurations: Vec::new(),
             language: localization::Language::default(),
             theme: theme::ThemeMode::Dark,
             custom_look: look::CustomLook::default(),
             look_id: None,
             kept_look: None,
+            plugin_skins: skin::PluginSkins::default(),
             window_size: [1600.0, 1000.0],
             window_maximized: false,
             ui_scale: 1.0,
@@ -515,15 +529,21 @@ pub struct MeterDisplay {
     pub hold_age: [f32; METER_BARS],
     pub clip: bool,
     pub gr: f32,
+    /// Gain reduction of each insert, dB, by slot.
+    pub insert_gr: [f32; soundcraft_model::INSERT_SLOTS],
+    /// The peaks going into and coming out of each insert whose window is open (linear), by slot: the first channel's and
+    /// the loudest of the others'.
+    pub insert_levels: [[[f32; 2]; 2]; soundcraft_model::INSERT_SLOTS],
     /// [`soundcraft_mix::PluginFailures::count`] as last seen.
     pub plugin_failures: u32,
 }
 
 impl MeterDisplay {
-    /// Whether any channel still shows a level or a peak hold, so the meter keeps falling (or its
-    /// hold has yet to expire) and needs repainting.
+    /// Whether any channel still shows a level or a peak hold, or an insert its levels or gain reduction, so the
+    /// meter keeps falling (or its hold has yet to expire) and needs repainting.
     pub fn is_moving(&self) -> bool {
         self.level.iter().chain(&self.hold).any(|v| *v > 0.0001)
+            || self.insert_gr.iter().chain(self.insert_levels.as_flattened().as_flattened()).any(|v| *v > 0.0)
     }
 }
 
@@ -721,6 +741,38 @@ pub(crate) struct QueuedInstrumentParam {
     pub(crate) generation: u64,
 }
 
+/// The tracks of a pick for several. One that is given another plugin while the pick waits is taken out.
+pub(crate) type PickTracks = std::rc::Rc<std::cell::RefCell<Vec<TrackId>>>;
+
+/// A plugin picked for a slot while a helper process still tries it (`SoundApp::pick_tried`).
+pub(crate) struct WaitingPick {
+    pub plugin: String,
+    /// The slot it was picked for, and the plugin that held it then.
+    pub slot: Option<(TrackId, usize)>,
+    /// The tracks it goes on in that slot, when it was picked for more than the slot's own.
+    pub tracks: Option<PickTracks>,
+    pub held: Option<String>,
+    /// The state generation of the slot then: another one means that its plugin was replaced, by the same one too.
+    pub generation: u64,
+    /// The folders its script may use. `None` for what the user picked in the window.
+    pub roots: Option<std::sync::Arc<soundcraft_engine::file_access::AutomationRoots>>,
+    /// The session it was picked in.
+    pub epoch: u64,
+    /// The newest Undo step then ([`Engine::newest_step`]).
+    pub step: Option<u64>,
+    /// Not a pick, but a render started after one, which waits for its plugin.
+    pub render: bool,
+    /// The file of the bounce that waits, when it is one: it shows its progress window meanwhile.
+    pub bounce: Option<std::path::PathBuf>,
+    /// Why it didn't go in, once that is known.
+    pub lost: std::rc::Rc<std::cell::OnceCell<String>>,
+    /// `lost` of the picks that waited when this was asked for.
+    pub after: Vec<std::rc::Rc<std::cell::OnceCell<String>>>,
+    /// The reusable plugin window then.
+    pub window: Option<(TrackId, usize)>,
+    pub run: Box<dyn FnOnce(&mut SoundApp)>,
+}
+
 /// A plugin window (or a hosted plugin's own editor) to open once the audio engine has the
 /// instance a command just gave `key`. The request holds for that instance only: once the document
 /// is replaced, or the slot is given another state (an Undo, another move onto it), it is dropped.
@@ -730,6 +782,8 @@ pub(crate) struct DeferredOpen {
     /// editor, which was open without a window.
     pub(crate) window: bool,
     pub(crate) kept: bool,
+    /// Its plugin was tried first, so it opens a while after the pick.
+    pub(crate) late: bool,
     epoch: u64,
     generation: u64,
 }
@@ -767,6 +821,23 @@ struct TakeEnd {
     reached: bool,
     /// Where the transport was.
     stopped_at: Samples,
+    /// No Stop the user asked for ended the pass (the device went, the disk failed, the session
+    /// closes): every loop pass it reached is kept.
+    unasked: bool,
+    /// Stop moved the selection along before the take was placed: the edit and timeline selections of the pass, and where
+    /// they went.
+    followed: Option<((Range, Range), Range)>,
+}
+
+/// The recovery copy in the autosave folder that was made while a plugin didn't give its settings, once it has.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum LateCopy {
+    #[default]
+    None,
+    /// It is there, with older settings and a note about the plugin.
+    Stands,
+    /// What replaces it was handed to the autosaver, and may still fail.
+    Replacing,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -827,6 +898,12 @@ pub struct SoundApp {
     /// MIDI take (and its preview while the pass records) starts that much earlier: MIDI is
     /// placed where it was heard.
     record_heard_lag: Samples,
+    /// Whether a Stop the user asked for kept `take_plan` (a take Stop couldn't read), so recovery
+    /// places it by the Stop's rule; false for a plan a stop nobody asked for kept.
+    take_plan_stopped: bool,
+    /// Whether the pass that ended last left anything: a clip, a take waiting to be placed, or a
+    /// file that couldn't be read. Read by the status of a stop nobody asked for.
+    last_take_kept: bool,
     /// Punch range to trim the take to (pre/post-roll recordings), or the loop range the passes
     /// start at when loop recording.
     punch: Option<Range>,
@@ -868,6 +945,8 @@ pub struct SoundApp {
     /// What the last Stop found wrong with a take's files, or met writing it (each as the status shows it, and the
     /// words that say it), for the status of a stop the app makes on its own.
     stop_note: Vec<(String, String)>,
+    /// The status of the last stop the app made on its own during a take, until the next take ends.
+    stopped_take: Option<String>,
     /// The refusal of Play or Record on a lost output last shown, and whether a Record was refused
     /// since the last Stop (a Play then is the same record attempt: Record, then Play).
     lost_refusal: Option<(String, bool)>,
@@ -920,6 +999,9 @@ pub struct SoundApp {
     midi_preview: app::MidiPreview,
     /// Per-track routes and the recording filter captured when this pass started.
     midi_take_inputs: Vec<soundcraft_engine::io::MidiRecordInput>,
+    /// The MIDI takes of the current pass that start or end during it: a track put in or taken
+    /// out of record, or given another input.
+    midi_take_changes: app::MidiTakeChanges,
     /// What was played outside record passes, for Retrospective Record (see `app::midi`).
     pub(crate) retro: app::RetroBuffer,
     /// The loop the transport is playing round, when it was started with one.
@@ -929,6 +1011,10 @@ pub struct SoundApp {
     /// Where the takes being recorded go, autosaved with the session so a crash can't lose them.
     /// After Stop, the plan of the takes in a Media Folder it couldn't read, for recovery to place.
     take_plan: Option<soundcraft_engine::io::Recording>,
+    /// The output's dropout count ([`soundcraft_playback::Player::dropouts`]) when the record
+    /// pass began, and whether the audio device skipped during the pass that ended last.
+    pass_dropouts: u64,
+    take_skipped: bool,
     /// Stands in for opening the audio input and making the take files at the next Record.
     #[cfg(test)]
     arm_in_test: Option<ArmInTest>,
@@ -945,6 +1031,10 @@ pub struct SoundApp {
     take_just_ended: bool,
     /// The plan in `take_plan` isn't known to be in an autosave: the last write of it failed.
     take_unsaved: bool,
+    /// The pass Stop ended whose takes aren't placed yet: their files are still being finished.
+    finishing: Option<app::playback::FinishingPass>,
+    /// The session as it was before a take was placed that the Edit window hasn't drawn yet.
+    before_unshown_take: Option<std::sync::Arc<soundcraft_model::Session>>,
     pub ui: UiState,
     /// The selected section of the combined audio setup window. This is transient menu intent.
     playback_engine_section: PlaybackEngineSection,
@@ -972,8 +1062,17 @@ pub struct SoundApp {
     fallback_take_dir: Option<std::path::PathBuf>,
     /// Writes the open session's autosaves in the background, once there is something to write.
     autosaver: Option<soundcraft_engine::autosave::Autosaver>,
+    /// The ids of the plugins that never came back from giving their settings, once they are looked up.
+    unanswering: Option<std::collections::BTreeSet<String>>,
+    /// Such plugins whose settings would have been read since that was last told, each by name and track.
+    unasked: Vec<String>,
+    /// Those that a save on the way out has kept this session open for, to say it.
+    stayed_open_for: std::collections::BTreeSet<String>,
+    /// What to say about them when the running bounce is done.
+    bounce_unasked: Option<String>,
     /// The document revision last handed to the autosaver (0 once that autosave is stale).
     autosaved_rev: u64,
+    late_copy: LateCopy,
     recovery_retention: RecoveryRetention,
     /// Unsaved work that earlier runs left in the autosave folder, offered for recovery.
     pub leftovers: Vec<soundcraft_engine::autosave::Leftover>,
@@ -995,6 +1094,27 @@ pub struct SoundApp {
     pub(crate) updates_rt: updates_ui::Runtime,
     pub meters: HashMap<TrackId, MeterDisplay>,
     pub main_meter: MeterDisplay,
+    /// The AFL/PFL listen bus's meter, with the same fall and peak hold as the others.
+    pub(crate) listen_meter: MeterDisplay,
+    /// The pointer press still going on closed the AFL/PFL level window: the click it ends (a
+    /// Command-click on a Solo button) leaves the window closed rather than opening it again.
+    pub(crate) listen_level_closed_by_press: bool,
+    /// The solo mode the status line last said ([`SoundApp::follow_solo_mode`]), whether a switch
+    /// into PFL just cleared the solos, and whether a session was just opened.
+    pub(crate) solo_seen: Option<crate::panels::io_listen_paths::SoloSeen>,
+    /// The announcement count when the solo mode was last said, and at the end of the last frame:
+    /// its line joins only one said since, not its own.
+    pub(crate) solo_said_at: u64,
+    pub(crate) solo_frame_mark: u64,
+    pub(crate) solos_cleared: bool,
+    pub(crate) solo_after_open: bool,
+    /// The AFL/PFL Path row of I/O Setup takes the keyboard focus the next time it is drawn.
+    pub(crate) focus_afl_pfl_path: bool,
+    /// A Command-press on a Solo button the AFL/PFL level window follows, where it opened, and
+    /// whether its fader takes the keyboard focus next.
+    pub(crate) level_press: Option<crate::panels::io_listen_paths::LevelPress>,
+    pub(crate) listen_level_at: Option<egui::Pos2>,
+    pub(crate) focus_listen_level: bool,
     /// Reused meter snapshot, taken from the player at an adaptive rate by `logic`: the highest
     /// peaks since the previous take. The only reader of the player's meters; windows read this.
     pub(crate) meter_snapshot: soundcraft_playback::MeterSnapshot,
@@ -1141,6 +1261,18 @@ pub struct SoundApp {
     /// A plugin just picked or moved, opened once the audio engine has its instance (see
     /// [`DeferredOpen`]).
     pub(crate) pending_open: Option<DeferredOpen>,
+    /// Plugins picked that a helper process tries first (`follow_tries`).
+    pub(crate) waiting_picks: Vec<WaitingPick>,
+    /// Whether a text field had the keyboard in the last pass.
+    typing: bool,
+    /// Tries ended whose picks haven't been carried out yet.
+    picks_due: bool,
+    /// How many tries had ended when `follow_tries` last looked.
+    pub(crate) tries_ended: u64,
+    /// The player gets the session again though it didn't change: a plugin it was missing can be made now.
+    pub(crate) player_due: bool,
+    /// How many of the player's plugins are loaded and how many there are to load, while some aren't yet.
+    pub(crate) loading_plugins: Option<(usize, usize)>,
     /// Plugin editors a loaded preset closes, to open again.
     pub(crate) reopening: Vec<DeferredOpen>,
     /// Slots whose window was shown before the audio engine had their plugin's instance: the
@@ -1162,6 +1294,9 @@ pub struct SoundApp {
     last_gen_count: u64,
     fonts_ready: bool,
     fonts_installed: bool,
+    /// The interface language the fonts were installed for; a switch reorders the CJK fallbacks
+    /// (Han before Hangul except under Korean), so the fonts are installed again.
+    font_language: localization::Language,
     /// Whether the system fonts are loaded next to the bundled ones; set before the first frame.
     system_fonts: bool,
     /// The palette last applied to the context (light?, and the custom look's generation), so visuals are set only
@@ -1210,9 +1345,9 @@ pub struct SoundApp {
     write_pass: WritePass,
     /// Plugins changed in their editors whose state the session hasn't taken yet (see `editor_states_due`).
     editor_states: Vec<(TrackId, usize)>,
-    /// Plugins whose edit left their editor but whose state the session doesn't hold: the plugin gave
-    /// none, or the session couldn't store it. Opening another session asks about them (see `opening`).
-    editor_states_unread: Vec<(TrackId, usize)>,
+    /// Plugins whose last change the session doesn't hold: their settings couldn't be read or stored. Leaving the
+    /// session asks about them.
+    unstored_plugins: Vec<(TrackId, usize)>,
     /// The states width changes stored in each plugin slot, oldest first, each with the one it replaced (see
     /// `update_player_session`).
     replaced_states: std::collections::BTreeMap<(TrackId, usize), Vec<(Vec<u8>, Option<Vec<u8>>)>>,
@@ -1262,14 +1397,20 @@ pub struct SoundApp {
     pub video: video_track::VideoPool,
     /// The Bounce Mix in progress, rendered a slice per frame.
     pub bounce: Option<soundcraft_engine::io::Bounce>,
+    #[cfg(not(target_arch = "wasm32"))]
+    track_bounce: Option<track_bounce::Running>,
     /// The Freeze in progress, rendered a slice per frame, and what it was asked for.
     pub(crate) freeze: Option<(soundcraft_engine::freeze::FreezeJob, serde_json::Value)>,
     /// That Freeze is rendered and being stored: the only `track.freeze` that may run beside it.
     pub(crate) freeze_storing: bool,
+    /// What to say when that Freeze is done about plugins that weren't asked for their settings.
+    pub(crate) freeze_unasked: Option<String>,
     /// The stems bounce that [`Self::bounce`] renders one stem of.
     pub(crate) stems: Option<bounce::StemsExport>,
     /// Audio files importing in the background (issue #597).
     pub imports: import::Imports,
+    /// The command rendering audio in the background.
+    pub work: work::Works,
     /// The session being read in the background, to open next.
     pub opening: opening::Opening,
     #[cfg(any(unix, windows))]

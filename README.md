@@ -299,7 +299,8 @@ edit, mix and bounce work end to end, but choosing an audio interface and buffer
 recording MIDI from a controller and broader session interchange remain on the alpha checklist.
 [Desktop-only AAF audio import](docs/file-format-parity.md) supports external PCM WAV or selected
 tracks with embedded packed PCM. When a composition uses embedded audio, its external WAV tracks
-are unavailable for import. AAF export, OMF import/export and native Pro Tools session (.ptx)
+are unavailable for import. AAF export writes audio tracks, clips, fades, clip gain and markers; no
+other audio program has opened one yet. OMF import/export and native Pro Tools session (.ptx)
 exchange are unavailable.
 
 Czech (`cs`) is available under `Setup › Appearance › Language` or through `ui.language` with `{"language":"cs"}`, with the same catalog coverage as pt-BR and its own catalog tests (AI-assisted, skimmed by a native speaker, not reviewed line by line).
@@ -388,7 +389,7 @@ Choose `aarch64` for Apple silicon or `x86_64` for Intel wherever the filename u
 | Format | x86_64 | aarch64 (ARM64) | Notes |
 |---|---|---|---|
 | AppImage | `soundcraft-<ver>-linux-x86_64.AppImage` | `soundcraft-<ver>-linux-aarch64.AppImage` | Runs anywhere; updates itself with [AppImageUpdate](https://github.com/AppImageCommunity/AppImageUpdate) (`.zsync` files) |
-| Flatpak | `soundcraft-<ver>-linux-x86_64.flatpak` | `soundcraft-<ver>-linux-aarch64.flatpak` | Sandboxed; `flatpak install --user <file>` |
+| Flatpak | `soundcraft-<ver>-linux-x86_64.flatpak` | `soundcraft-<ver>-linux-aarch64.flatpak` | Sandboxed; `flatpak install --user <file>`. For a signed bundle, [check it against the release key](docs/releasing.md#linux) |
 | Debian/Ubuntu | `soundcraft-<ver>-linux-x86_64.deb` | `soundcraft-<ver>-linux-aarch64.deb` | |
 | Fedora/RHEL/openSUSE | `soundcraft-<ver>-linux-x86_64.rpm` | `soundcraft-<ver>-linux-aarch64.rpm` | |
 | Arch Linux | `soundcraft-<ver>-linux-x86_64.pkg.tar.zst` | `soundcraft-<ver>-linux-aarch64.pkg.tar.zst` | |

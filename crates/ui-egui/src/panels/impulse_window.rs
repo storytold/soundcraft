@@ -40,6 +40,7 @@ pub fn response_line(app: &SoundApp, ins: &Insert) -> String {
 pub fn impulse_strip(app: &mut SoundApp, ui: &mut Ui, tid: TrackId, slot: usize, ins: &Insert) {
     ui.horizontal(|ui| {
         let can_pick = app.services.pick_open.is_some();
+        // Like Bypass, leave Space for the transport before the focused button can act.
         let load = ui.add_enabled(can_pick, egui::Button::new(crate::localization::text("Load Impulse Response…")));
         let load = if can_pick {
             load
@@ -69,7 +70,7 @@ pub fn impulse_strip(app: &mut SoundApp, ui: &mut Ui, tid: TrackId, slot: usize,
     if let Some((place, of)) = ins.sample.and_then(|id| app.engine.impulse_place(id, Path::new(&app.ui.impulse_folder))) {
         line.push_str(&crate::localized_format!(" · {place} of {of}", place = place, of = of));
     }
-    let said = ui.label(egui::RichText::new(line).font(mono(11.0)).color(Tokens::current().text_dim));
+    let said = ui.add(crate::controls::report_text(egui::RichText::new(line).font(mono(11.0)).color(Tokens::current().text_dim)));
     // A screen reader hears the new response when one is loaded or cleared.
     ui.ctx().accesskit_node_builder(said.id, |node| node.set_live(egui::accesskit::Live::Polite));
     response_picture(app, ui, ins);
