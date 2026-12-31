@@ -6522,6 +6522,60 @@ fn a_stereo_lane_is_divided_between_its_channels_while_it_shows_waveforms() {
     assert!(!divided(&h, stereo), "nor is an automation lane");
 }
 
+/// The lane's channel lines stop at a clip, which may have fewer channels than its track and be see-through.
+#[test]
+fn a_lanes_channel_lines_stay_beside_its_clips() {
+    let mut engine = soundcraft_engine::Engine::default();
+    let session = engine.session_mut();
+    let id = session.add_track(TrackKind::Audio, soundcraft_model::ChannelFormat::Stereo, None);
+    let clip = test_clip(session.new_clip_id().0, 48_000, 48_000);
+    session.track_mut(id).unwrap().playlist_mut().unwrap().clips.push(clip);
+    let h = harness_with(engine);
+    let s = h.state().engine.session_arc();
+    let track = s.track(id).unwrap();
+    let (tl, r) = (timeline(&h), row(&h, 0));
+    let lane = lane_rect(&s, track, r, tl);
+    let clip = clips::clip_rect(&s, tl, lane, &track.clips()[0]);
+    let line = crate::widgets::shade(Tokens::current().playlist_bg, -0.4);
+    let lines: Vec<(f32, f32)> = (h.output().shapes.iter())
+        .filter_map(|c| match &c.shape {
+            Shape::LineSegment { points: [a, b], stroke } if a.y == b.y && lane.contains(pos2(lane.center().x, a.y)) && stroke.color == line => {
+                Some((a.x, b.x))
+            }
+            _ => None,
+        })
+        .collect();
+    assert!(!lines.is_empty(), "the empty part of the lane is divided");
+    assert!(lines.iter().all(|&(a, b)| b <= clip.min.x || a >= clip.max.x), "{lines:?} run under the clip {clip:?}");
+}
+
+/// An alternate playlist's name starts right of its track's colour strip, however deep the track is nested.
+#[test]
+fn a_nested_tracks_alternate_playlist_names_stay_clear_of_its_strip() {
+    let mut h = harness(1);
+    let id = row_ids(&h)[0];
+    h.state_mut().run("track.playlist_new", json!({"track": id.0})).unwrap();
+    h.state_mut().run("track.view", json!({"track": id.0, "view": "playlists"})).unwrap();
+    let mut inner = id;
+    for _ in 0..2 {
+        let made = h.state_mut().engine.execute("track.move_to_new_folder", &json!({"tracks": [inner.0]})).unwrap();
+        inner = TrackId(made["folder"].as_u64().unwrap());
+    }
+    h.run_steps(2);
+    let s = h.state().engine.session_arc();
+    let track = s.track(id).unwrap();
+    let alternate = track.playlists.iter().enumerate().find(|(i, _)| *i != track.active_playlist).unwrap().1;
+    let r = row(&h, row_ids(&h).iter().position(|t| *t == id).unwrap());
+    let main_bottom = lane_rect(&s, track, r, timeline(&h)).max.y;
+    let x = (h.output().shapes.iter())
+        .find_map(|c| match &c.shape {
+            Shape::Text(t) if t.galley.text() == alternate.name && t.pos.y >= main_bottom && t.pos.x < timeline(&h).min.x => Some(t.pos.x),
+            _ => None,
+        })
+        .expect("the alternate playlist's name");
+    assert!(x >= tracks::strip_rect(&s, track, r).max.x, "the name at {x} is on the strip or the folder lines");
+}
+
 /// The edit cursor stands still beside the moving playback line while playing: in both themes
 /// they must be two clearly different greys, and the line must still read on the lanes.
 #[test]

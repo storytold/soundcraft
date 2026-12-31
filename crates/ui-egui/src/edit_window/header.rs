@@ -432,7 +432,7 @@ fn name_plate(app: &mut SoundApp, ui: &mut Ui, track: &Track, head: Rect, cells:
     };
     // An inactive track's name is dimmed.
     let name_color = match (selected, track.inactive) {
-        (true, true) => t.name_sel_text.lerp_to_gamma(t.name_field_sel, 0.25),
+        (true, true) => t.name_sel_inactive(),
         (false, true) if bar => t.name_bar_text.lerp_to_gamma(t.name_bar, 0.35),
         (false, true) => t.text_dim,
         _ => name_color,

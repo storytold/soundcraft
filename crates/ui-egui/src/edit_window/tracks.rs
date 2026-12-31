@@ -411,23 +411,7 @@ pub(super) fn track_row(app: &mut SoundApp, ui: &mut Ui, id: TrackId, row: Rect,
     ui.painter().vline(tl.min.x - 0.5, row.y_range(), Stroke::new(1.0, t.border));
     let painter = ui.painter().with_clip_rect(bounds);
     painter.rect_filled(lane, 0.0, lane_bg);
-    for y in channel_dividers(track, lane) {
-        painter.hline(lane.x_range(), y, Stroke::new(1.0, crate::widgets::shade(lane_bg, CHANNEL_DIVIDER_SHADE)));
-    }
     let s = app.engine.session_arc();
-    // Shown grid lines go over the clips; otherwise the bar lines stay behind them.
-    if !s.edit.grid_lines {
-        grid.draw(&painter, lane);
-    }
-    let view = Range::new(sample_at(&s, tl, tl.min.x), sample_at(&s, tl, tl.max.x));
-    if let Some((preview, preview_view)) = &folder {
-        draw_folder_preview(&painter, &s, preview, tl);
-        super::folder_block::draw_drag(app, &painter, &s, track, preview, tl, lane);
-        describe_folder_preview(ui, &s, track, members, preview, *preview_view, bounds);
-    }
-    // Marker lines go over the lane, a folder's preview included, and under the clips.
-    app.edit_layout.marker_lines.draw(&painter, lane);
-    let auto_view = super::automation::lane_automation(track);
     // A trim drag draws the lane as the release would leave it: the trimmed clip's preview in
     // place, and in Shuffle an extended clip over the neighbours the release will push along.
     let preview = trim_lane_preview(app, &s, track);
@@ -442,20 +426,37 @@ pub(super) fn track_row(app: &mut SoundApp, ui: &mut Ui, id: TrackId, row: Rect,
         on_top = top.then_some(p.id);
     }
     let sorted = clips.is_sorted_by_key(|c| c.start);
+    let clip_spans = || {
+        clips.iter().map(|c| {
+            let r = clip_rect(&s, tl, lane, c);
+            (r.min.x, r.max.x)
+        })
+    };
+    // Beside the clips only: a see-through clip may have fewer channels than its track.
+    let divider = Stroke::new(1.0, crate::widgets::shade(lane_bg, CHANNEL_DIVIDER_SHADE));
+    for y in channel_dividers(track, lane) {
+        for (x0, x1) in spans_beside((lane.min.x, lane.max.x), clip_spans()) {
+            painter.hline(x0..=x1, y, divider);
+        }
+    }
+    // Shown grid lines go over the clips; otherwise the bar lines stay behind them.
+    if !s.edit.grid_lines {
+        grid.draw(&painter, lane);
+    }
+    let view = Range::new(sample_at(&s, tl, tl.min.x), sample_at(&s, tl, tl.max.x));
+    if let Some((preview, preview_view)) = &folder {
+        draw_folder_preview(&painter, &s, preview, tl);
+        super::folder_block::draw_drag(app, &painter, &s, track, preview, tl, lane);
+        describe_folder_preview(ui, &s, track, members, preview, *preview_view, bounds);
+    }
+    // Marker lines go over the lane, a folder's preview included, and under the clips.
+    app.edit_layout.marker_lines.draw(&painter, lane);
+    let auto_view = super::automation::lane_automation(track);
     let cut_of = clip_cuts(&clips);
     // Empty lane inside the time selection gets a neutral veil; clips draw over it in their own
     // selected colours.
     if let Some(span) = selection_span(app, &s, track, tl, lane) {
-        draw_selection_veil(
-            &painter,
-            &t,
-            lane,
-            span,
-            clips.iter().map(|c| {
-                let r = clip_rect(&s, tl, lane, c);
-                (r.min.x, r.max.x)
-            }),
-        );
+        draw_selection_veil(&painter, &t, lane, span, clip_spans());
     }
     // Stacking order: the lane's order, with a promoted clip moved to the end.
     let mut drawn: Vec<&Clip> = clips.iter().copied().filter(|c| c.range().overlaps(&view)).collect();
@@ -588,19 +589,27 @@ fn draw_selection_edge(painter: &egui::Painter, t: &Tokens, lane: Rect, (x0, x1)
     }
 }
 
-/// The neutral veil over the empty lane inside the selection. It leaves out the clips' spans
-/// (`clips`, as x ranges), so it never tints a clip drawn with transparency.
-fn draw_selection_veil(painter: &egui::Painter, t: &Tokens, lane: Rect, (x0, x1): (f32, f32), clips: impl Iterator<Item = (f32, f32)>) {
-    let (a, b) = (x0.max(lane.min.x), x1.min(lane.max.x));
+/// The parts of the x range `a..b` that `clips` (x ranges, in any order) leave empty.
+fn spans_beside((a, b): (f32, f32), clips: impl Iterator<Item = (f32, f32)>) -> Vec<(f32, f32)> {
     let mut spans: Vec<(f32, f32)> = clips.filter(|&(c0, c1)| c1 > a && c0 < b).collect();
     spans.sort_by(|p, q| p.0.total_cmp(&q.0));
+    let mut empty = Vec::new();
     let mut x = a;
     for (c0, c1) in spans.into_iter().chain(std::iter::once((b, b))) {
         let end = c0.min(b);
         if end > x {
-            painter.rect_filled(Rect::from_x_y_ranges(x..=end, lane.y_range()), 0.0, t.selection_veil);
+            empty.push((x, end));
         }
         x = x.max(c1);
+    }
+    empty
+}
+
+/// The neutral veil over the empty lane inside the selection. It leaves out the clips' spans
+/// (`clips`, as x ranges), so it never tints a clip drawn with transparency.
+fn draw_selection_veil(painter: &egui::Painter, t: &Tokens, lane: Rect, (x0, x1): (f32, f32), clips: impl Iterator<Item = (f32, f32)>) {
+    for (a, b) in spans_beside((x0.max(lane.min.x), x1.min(lane.max.x)), clips) {
+        painter.rect_filled(Rect::from_x_y_ranges(a..=b, lane.y_range()), 0.0, t.selection_veil);
     }
 }
 
@@ -619,11 +628,11 @@ fn playlist_lanes(app: &mut SoundApp, ui: &mut Ui, track: &Track, row: Rect, mai
             continue;
         }
         let lane = Rect::from_min_max(pos2(tl.min.x, y), pos2(tl.max.x, y + LANE_H));
-        let head = Rect::from_min_max(pos2(row.min.x + 12.0, y), pos2(tl.min.x, y + LANE_H));
         ui.painter().rect_filled(lane, 0.0, t.playlist_lane);
         // A file dragged in from outside and released on an alternate lane lands on its track's active playlist.
         app.file_drops.alternate_lane(track, lane);
-        ui.painter().text(pos2(head.min.x + 4.0, head.center().y), Align2::LEFT_CENTER, &pl.name, regular(10.5), t.text_dim);
+        let name_at = pos2(strip_rect(&s, track, row).max.x + 2.0, lane.center().y);
+        ui.painter().text(name_at, Align2::LEFT_CENTER, &pl.name, regular(10.5), t.text);
         let painter = ui.painter().with_clip_rect(lane.intersect(ui.clip_rect()));
         app.edit_layout.marker_lines.draw(&painter, lane);
         let sorted = pl.clips.is_sorted_by_key(|c| c.start);

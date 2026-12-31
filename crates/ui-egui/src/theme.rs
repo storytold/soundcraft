@@ -694,6 +694,11 @@ impl CleanQColours {
 }
 
 impl Tokens {
+    /// An inactive track's name while it is selected: dimmed, but still readable on its plate.
+    pub fn name_sel_inactive(&self) -> Color32 {
+        self.name_sel_text.lerp_to_gamma(self.name_field_sel, 0.15)
+    }
+
     /// The fill and the text of the main timebase ruler: its row is lit, and its text stands out more than the others'.
     pub fn main_ruler(&self) -> (Color32, Color32) {
         (self.ruler_bg.lerp_to_gamma(self.text, 0.12), self.ruler_text.lerp_to_gamma(self.text, 0.45))
@@ -2789,7 +2794,8 @@ mod tests {
                 ("a prompt where a waveform goes", t.text_dim, t.waveform_ground),
                 ("a track's name", t.name_bar_text, t.name_bar),
                 ("a selected track's name", t.name_sel_text, t.name_field_sel),
-                ("a folder's name", t.text, t.track_head),
+                ("a selected inactive track's name", t.name_sel_inactive(), t.name_field_sel),
+                ("a folder's or an alternate playlist's name", t.text, t.track_head),
                 ("a comment", t.text, t.comment_bg),
                 ("a track column's title", t.column_title_text, t.column_title_bg),
                 ("an empty send's letter", t.column_text, t.column_slot),
