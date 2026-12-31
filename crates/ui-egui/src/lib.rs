@@ -338,7 +338,8 @@ pub struct UiState {
     pub src_quality: String,
 }
 
-/// An announcement of [`UiState::say_for_sure`].
+/// An announcement of [`UiState::say_for_sure`], or of an import's warning, which another file of the same frame must
+/// not silence.
 #[derive(Clone, Debug)]
 pub struct KeptAnnouncement {
     /// Its count in `UiState::announcements`.

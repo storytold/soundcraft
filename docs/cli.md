@@ -100,8 +100,10 @@ pretty-print it; `--compact` prints the same JSON on one line. The result lines 
 `script` (`ID: JSON`) and the `--bounce` and `--save` results are always one line each. `commands`
 (without `--json`), `plugins`, `parity` and the `.scraft` summary of `info` are text. The
 `enabled` and `disabled_reason` fields of `describe` and `commands --json` are worked out against
-an empty session, not a session you have open. Errors go to standard error as `error: <message>`, and so do the warnings and errors SoundCraft and the plugin hosts log (`warning: <message>`, `error: <message>`), such as a plugin that fails to load. `mcp` writes only the protocol
-to standard output.
+an empty session, not a session you have open. Errors go to standard error as `error: <message>`, and so do the warnings and errors SoundCraft and the plugin hosts log (`warning: <message>`, `error: <message>`), such as a plugin that fails to load.
+The CLI escapes control characters and line separators in log records and in engine warnings from
+`run` and `script`, so each diagnostic occupies one line. `mcp` writes only the protocol to standard
+output.
 
 | Exit code | Meaning |
 |---|---|
