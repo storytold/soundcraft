@@ -1167,6 +1167,11 @@ fn a_switched_off_instrument_is_not_committed_unasked_nor_written_over() {
     assert!(release("CLAP", "Fixture Synth"));
     h.state_mut().run("edit.select", json!({"tracks": [id], "start": 0, "end": 48_000})).unwrap();
     commit(&mut h);
+    let started = std::time::Instant::now();
+    while h.state().work.busy() {
+        h.step();
+        assert!(started.elapsed() < std::time::Duration::from_secs(60), "{}", h.state().ui.status);
+    }
     assert_eq!(tracks(&h), 2, "nothing to ask with the instrument loaded");
     drop(h);
     let _ = std::fs::remove_dir_all(&dir);
