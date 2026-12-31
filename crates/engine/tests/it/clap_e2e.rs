@@ -5,7 +5,7 @@
 use craft_audio::AudioBuffer;
 use serde_json::json;
 use soundcraft_engine::Engine;
-use soundcraft_model::{AutoParam, ChannelFormat, Clip, Insert, SourceAudio, SourceId, TrackKind};
+use soundcraft_model::{AutoParam, AutomationLane, ChannelFormat, Clip, Insert, SourceAudio, SourceId, TrackKind};
 use soundcraft_time::Range;
 use std::path::Path;
 use std::sync::Arc;
@@ -300,6 +300,110 @@ fn a_track_that_is_left_and_reached_at_once_keeps_what_its_clip_could_not_take_a
         assert!(under.contains(&left) && under.iter().all(|(_, value)| *value == left.1), "brings: {brings}: {under:?}");
         assert_eq!(mode_and_gain_points(&e, bottom, 0)[0], None, "brings: {brings}");
     }
+}
+
+/// While a plugin is switched off nobody knows where its settings stand, so there is no value to go back to around the
+/// clip: an empty lane stays empty. A lane that has points gives its own.
+#[test]
+fn a_switched_off_plugin_gets_automation_from_another_track_only_where_it_has_some() {
+    use soundcraft_dsp::plugin_activity::{Action, Note, hold};
+    // Holds are for the whole process: a plugin no other test here uses.
+    hold(&[Note { plugin: "Fixture Wide 49 ports".into(), format: "CLAP".into(), action: Action::SetUp }]);
+    for (how, params) in [
+        ("edit.paste", json!({"at": 2000})),
+        ("edit.paste", json!({"at": 2000, "copied_with": "edit.copy_all_automation"})),
+        ("edit.move_clips", json!({"by": 0})),
+        ("edit.move_clips", json!({"by": 0, "copy": true})),
+        ("edit.move_clips_down", json!({})),
+    ] {
+        for mode in ["slip", "shuffle"] {
+            let what = format!("{how} {params} {mode}");
+            let (mut e, [from, to], clip) = a_clip_with_plugin_automation_beside_the_fixture();
+            let slot = &mut e.session_mut().track_mut(to).unwrap().mixer.inserts[0];
+            *slot = Some(soundcraft_model::Insert::new("clap:org.soundcraft.test.wide49ports"));
+            let mut lane = AutomationLane::new(AutoParam::Plugin { slot: 0, param: "7".into() });
+            lane.set_point(9000, 0.25);
+            e.session_mut().track_mut(to).unwrap().automation.push(lane);
+            e.execute("edit.mode", &json!({"mode": mode})).unwrap();
+            let mut params = params.clone();
+            if how == "edit.paste" {
+                let copy = params.as_object_mut().unwrap().remove("copied_with");
+                let copy = copy.as_ref().and_then(|c| c.as_str()).unwrap_or("edit.copy");
+                e.execute(copy, &json!({"tracks": [from.0], "start": 0, "end": 1000})).unwrap();
+                params["tracks"] = json!([to.0]);
+            } else {
+                params["clips"] = json!([clip.0]);
+                params["track"] = json!(to.0);
+            }
+            let r = e.execute(how, &params).unwrap();
+            assert_eq!(r["skipped_lanes"], 1, "{what}");
+            let [mode, gain] = mode_and_gain_points(&e, to, 0);
+            assert!(mode.unwrap_or(0) == 0 && gain > Some(1), "{what}: {mode:?}, {gain:?}");
+            assert!(e.session().find_clip(clip).is_some(), "{what}");
+            let lane = e.session().track(to).unwrap().lane(&AutoParam::Plugin { slot: 0, param: "7".into() }).unwrap();
+            assert!(lane.points.iter().all(|p| p.value == 1.0 || p.value == 0.25), "{what}: {:?}", lane.points);
+        }
+    }
+}
+
+/// Clips of two tracks go one track down each. What a clip brings must not be lost because the track it goes to gave its
+/// own automation away in the same move.
+#[test]
+fn two_clips_shuffled_down_together_lose_no_automation_to_a_switched_off_plugin() {
+    use soundcraft_dsp::plugin_activity::{Action, Note, hold};
+    // Holds are for the whole process: a plugin no other test here uses.
+    hold(&[Note { plugin: "Fixture Wide 49 ports".into(), format: "CLAP".into(), action: Action::SetUp }]);
+    let (mut e, [_, to], clip) = a_clip_with_plugin_automation_beside_the_fixture();
+    let gain = AutoParam::Plugin { slot: 0, param: "7".into() };
+    let s = e.session_mut();
+    s.edit.automation_follows_edit = true;
+    let last = s.add_track(TrackKind::Audio, ChannelFormat::Mono, Some("Last"));
+    let second = s.new_clip_id();
+    let t = s.track_mut(to).unwrap();
+    t.mixer.inserts[0] = Some(Insert::new("clap:org.soundcraft.test.wide49ports"));
+    t.playlist_mut().unwrap().clips = vec![Clip::audio(second, "dc", SourceId(77), 0, 0, 1000)];
+    t.automation.clear();
+    t.lane_mut(&gain).set_point(500, 0.25);
+    e.execute("edit.mode", &json!({"mode": "shuffle"})).unwrap();
+    let r = e.execute("edit.move_clips", &json!({"clips": [clip.0, second.0], "track": to.0, "by": 0})).unwrap();
+    assert_eq!(r["moved"], 2);
+    let values = |e: &Engine| {
+        let lanes = e.session().tracks.iter().filter_map(|t| t.lane(&gain));
+        lanes.flat_map(|l| l.points.iter().map(|p| p.value)).collect::<Vec<_>>()
+    };
+    let kept = values(&e);
+    assert!(kept.contains(&1.0) && kept.contains(&0.25), "{kept:?}: {r}");
+    assert!(e.session().track(last).unwrap().lane(&gain).is_some_and(|l| l.points.iter().any(|p| p.value == 0.25)));
+}
+
+/// A bounce, stems and a commit without a plugin that is switched off say so in their `warning`, as they do for one that
+/// could not be loaded.
+#[test]
+fn a_render_without_a_switched_off_plugin_warns() {
+    use soundcraft_dsp::plugin_activity::{Action, Note, hold};
+    install_fixture();
+    // Holds are for the whole process: a plugin no other test here uses.
+    hold(&[Note { plugin: "Fixture Reporter".into(), format: "CLAP".into(), action: Action::SetUp }]);
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("left-out-warning-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut e = Engine::default();
+    let s = e.session_mut();
+    let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, Some("Vox"));
+    s.pool.insert(SourceId(77), Arc::new(SourceAudio::new(AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.25; 4800]] })));
+    let id = s.new_clip_id();
+    s.track_mut(t).unwrap().playlist_mut().unwrap().clips.push(Clip::audio(id, "dc", SourceId(77), 0, 0, 4800));
+    s.track_mut(t).unwrap().mixer.inserts[0] = Some(Insert::new("clap:org.soundcraft.test.reporter"));
+    for (command, params) in [
+        ("file.bounce_mix", json!({"path": dir.join("Mix.wav"), "end": 4800})),
+        ("file.bounce_stems", json!({"dir": dir, "end": 4800})),
+        ("track.commit", json!({"tracks": [t.0]})),
+    ] {
+        let r = e.execute(command, &params).unwrap();
+        assert_eq!(r["left_out"], json!(["Fixture Reporter"]), "{command}: {r}");
+        assert!(r["warning"].as_str().is_some_and(|w| w.contains("Fixture Reporter, switched off after a crash")), "{command}: {r}");
+        assert!(r.get("missing_plugins").is_none(), "{command}: {r}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Such automation can be there from before the plugin was, and it stays with the clip it is under.
@@ -749,4 +853,77 @@ fn a_mono_in_clap_plugin_makes_a_mono_aux_stereo_and_hears_both_sides() {
     assert!(out[0][2000].abs() > 0.01 && out[1][2000].abs() > 0.01, "the right side of the bus is heard: {} {}", out[0][2000], out[1][2000]);
     assert!(e.undo());
     assert_eq!(e.session().track(aux).unwrap().format, ChannelFormat::Mono);
+}
+
+/// Two tracks with a clip each, the first through a hosted gain and the second through a hosted plugin
+/// that only finds its latency while it runs.
+fn two_hosted_tracks(len: usize) -> (Engine, [u64; 2]) {
+    let mut e = Engine::default();
+    let s = e.session_mut();
+    let tone = (0..len).map(|i| (i as f32 * 0.03).sin() * 0.25).collect();
+    s.pool.insert(SourceId(77), Arc::new(SourceAudio::new(AudioBuffer { sample_rate: 48_000, channels: vec![tone] })));
+    let tracks = [0, 1].map(|_| {
+        let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+        let id = s.new_clip_id();
+        s.track_mut(t).unwrap().playlist_mut().unwrap().clips.push(Clip::audio(id, "tone", SourceId(77), 0, 0, len as i64));
+        t.0
+    });
+    // (Mode C is the one with the late latency)
+    for (t, mode) in tracks.into_iter().zip([0.0, 2.0]) {
+        e.execute("mix.insert", &json!({"track": t, "plugin": "clap:org.soundcraft.test.gain", "params": {"7": 2.0, "3": mode}})).unwrap();
+    }
+    (e, tracks)
+}
+
+/// Commit on a worker thread, with the hosted plugins rendered here a slice at a time, makes the same
+/// audio as at once.
+#[test]
+fn a_commit_through_hosted_plugins_runs_apart_with_its_plugins_here() {
+    install_fixture();
+    // (more blocks than may wait for the worker)
+    let (mut at_once, tracks) = two_hosted_tracks(200_000);
+    let mut e = Engine::new(at_once.session().clone());
+    let params = json!({"tracks": tracks});
+    let answer = at_once.execute("track.commit", &params).unwrap();
+
+    let mut work = e.work("track.commit", &params).unwrap();
+    let mut hosted = work.hosted().unwrap();
+    let worker = std::thread::spawn(move || work.run());
+    let mut slices = 0;
+    while !worker.is_finished() {
+        let mut blocks = 0;
+        let more = hosted.step(|| {
+            blocks += 1;
+            blocks < 8
+        });
+        slices += usize::from(more);
+        std::thread::yield_now();
+    }
+    assert!(slices > 10, "it came in {slices} slices");
+    let done = worker.join().unwrap().unwrap();
+    assert!(e.offer_work(done));
+    assert_eq!(e.execute("track.commit", &params).unwrap(), answer);
+    assert!(e.session().tracks == at_once.session().tracks && e.session().tracks.len() == 4);
+    let audio = |e: &Engine| e.session().sources.iter().map(|s| e.session().pool.get(s.id).unwrap().buffer.channels.clone()).collect::<Vec<_>>();
+    assert!(audio(&e) == audio(&at_once), "it sounds different");
+    assert!(audio(&e).iter().all(|c| c[0].iter().any(|x| x.abs() > 0.1)));
+}
+
+/// Cancel and Quit let go of the half that renders: the worker stops, and nothing comes of it.
+#[test]
+fn a_commit_stops_when_its_hosted_plugins_are_dropped() {
+    install_fixture();
+    let (e, tracks) = two_hosted_tracks(400_000);
+    for slices in [0, 1] {
+        let mut work = e.work("track.commit", &json!({"tracks": tracks})).unwrap();
+        let mut hosted = work.hosted().unwrap();
+        let worker = std::thread::spawn(move || work.run());
+        for _ in 0..slices {
+            while !hosted.step(|| false) {
+                std::thread::yield_now();
+            }
+        }
+        drop(hosted);
+        assert!(worker.join().unwrap().is_err_and(|e| e.to_string().contains("cancelled")), "after {slices} slices");
+    }
 }

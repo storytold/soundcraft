@@ -7,6 +7,7 @@ use super::{
     Align2, Arc, AutoParam, Clip, ClipContent, ClipId, Dialog, EditMode, Gesture, GridValue, NoteValue, Pos2, Range, Rect, Samples, Sense, Session,
     SoundApp, Spot, Stroke, StrokeKind, Tokens, Tool, Track, TrackId, Ui, json, ops, pos2, regular, vec2,
 };
+use crate::controls::EditorUi as _;
 
 // ---- interaction -----------------------------------------------------------------------------
 
@@ -184,8 +185,9 @@ fn lane_menu_and_drops(app: &mut SoundApp, ui: &mut Ui, track: &Track, lane: Rec
             let at = drag_snap(s, sample_at(s, tl, p.x).max(0), ui.input(|i| i.modifiers.command));
             let spot = Spot::source(s, source, track.id, at);
             let length = s.source(source).map_or(0, |f| i64::try_from(f.frames).unwrap_or(i64::MAX)).max(1);
-            // Shuffle makes room for the file and Spot asks first; the other modes put it over what lies there.
-            let covers = !matches!(s.edit.edit_mode, EditMode::Shuffle | EditMode::Spot);
+            // Shuffle makes room for the file; the other modes put it over what lies there. Spot asks where first, but its
+            // dialog says nothing about a take that isn't drawn yet.
+            let covers = s.edit.edit_mode != EditMode::Shuffle;
             if covers && app.would_cover_unshown_take(&[(track.id, Range::new(at, at.saturating_add(length)))]) {
                 super::drag::refuse_changed_drop(app);
             } else {
@@ -844,13 +846,13 @@ pub(super) fn new_midi_clip(app: &mut SoundApp, s: &Session, track: TrackId, fro
 
 fn clip_context_menu(app: &mut SoundApp, ui: &mut Ui, clip: Option<ClipId>) {
     let Some(c) = clip else {
-        if ui.button(crate::localization::text("Paste")).clicked() {
+        if ui.action(crate::localization::text("Paste")).clicked() {
             let _ = app.run("edit.paste", json!({}));
         }
         return;
     };
     if crate::dialogs::audio_clip(app.engine.session(), c).is_some()
-        && ui.button(crate::localization::text(crate::menus::CLIP_GAIN_DIALOG_LABEL)).clicked()
+        && ui.action(crate::localization::text(crate::menus::CLIP_GAIN_DIALOG_LABEL)).clicked()
     {
         app.dialogs.open_clip_gain(app.engine.session(), c);
         ui.close();
@@ -880,14 +882,14 @@ fn clip_context_menu(app: &mut SoundApp, ui: &mut Ui, clip: Option<ClipId>) {
     // when it would change something there.
     let edits = clip_edit_items(app.engine.session(), c);
     if !edits.is_empty() {
-        ui.separator();
+        ui.rule();
         for (label, cmd) in edits {
             if menu_button(ui, label, cmd, true) {
                 let _ = crate::work::run(app, cmd, json!({}));
             }
         }
     }
-    ui.separator();
+    ui.rule();
     // Rename's shortcut renames the first of those clips.
     if menu_button(ui, "Rename...", "clip.rename", shortcut_clips.first() == Some(&c)) {
         let name = app.engine.session().find_clip(c).map(|(_, x)| x.name.clone()).unwrap_or_default();
@@ -919,7 +921,7 @@ fn clip_context_menu(app: &mut SoundApp, ui: &mut Ui, clip: Option<ClipId>) {
 /// `cmd` does, it shows that shortcut as the menu bar does; otherwise it shows none, so the menu promises nothing the
 /// keys would not do.
 fn menu_button(ui: &mut Ui, label: &str, cmd: &str, same_as_shortcut: bool) -> bool {
-    let mut button = egui::Button::new(crate::localization::text(label));
+    let mut button = crate::controls::Action::new(crate::localization::text(label));
     let mac = ui.ctx().os().is_mac();
     let shortcut = crate::keymap::shortcut_on(cmd, mac).map(|s| crate::shortcuts::display_shortcut(&s, mac));
     // No empty shortcut text (no shortcut, or a Mac Control chord off a Mac): it would leave a trailing space in the

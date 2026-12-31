@@ -4,7 +4,7 @@
 use serde_json::json;
 use soundcraft_dsp::PluginEditor;
 use soundcraft_engine::Engine;
-use soundcraft_engine::autosave::{leftovers, recover};
+use soundcraft_engine::autosave::recover;
 use soundcraft_model::{TrackId, b64};
 use soundcraft_playback::Player;
 use soundcraft_ui_egui::{Services, SoundApp};
@@ -114,13 +114,14 @@ impl Song {
         let copy = self.dir.join("crash");
         let _ = std::fs::remove_dir_all(&copy);
         copy_dir(&self.dir.join("Autosave"), &copy);
-        leftovers(&copy).first().is_some_and(|left| {
+        let mut held = None;
+        crate::unsaved_work::recover_with(&copy, |left| {
             let mut e = Engine::default();
-            recover(&mut e, left).is_ok_and(|_| {
-                let held = e.session().track(self.vox).and_then(|t| t.mixer.inserts[0].as_ref()?.state_bytes());
-                held == Some(state(gain))
-            })
-        })
+            recover(&mut e, left).map_err(|e| e.to_string())?;
+            held = e.session().track(self.vox).and_then(|t| t.mixer.inserts[0].as_ref()?.state_bytes());
+            Ok(())
+        });
+        held == Some(state(gain))
     }
 }
 

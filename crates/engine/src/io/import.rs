@@ -526,6 +526,8 @@ pub struct DecodedImport {
     pub(crate) rate: u32,
     /// The file's format, its time stamp at `rate`, and the format of a new track made for it.
     metadata: (FileFormat, u64, ChannelFormat),
+    /// The places where the file's audio was lost ([`craft_audio::AudioInfo::damaged`]).
+    damaged: u64,
     pub(crate) audio: Arc<SourceAudio>,
     /// The file the session plays from instead of holding its audio: the imported file itself
     /// ([`decode_link`]), or its copy in a Media Folder ([`decode_into`]).
@@ -733,6 +735,7 @@ pub fn decode_import_into(path: &str, rate: u32, quality: SrcQuality, large: Opt
             key: key.clone(),
             rate,
             metadata: metadata(&info, rate),
+            damaged: info.damaged,
             audio,
             link: None,
             #[cfg(any(unix, windows))]
@@ -778,6 +781,7 @@ pub fn decode_import_into(path: &str, rate: u32, quality: SrcQuality, large: Opt
                 key,
                 rate,
                 metadata: metadata(&info, rate),
+                damaged: info.damaged,
                 audio,
                 link: None,
                 #[cfg(any(unix, windows))]
@@ -829,6 +833,7 @@ fn decode_in_place(path: &str, rate: u32, quality: SrcQuality, warning: Option<S
         key: file_key(file),
         rate,
         metadata: loaded.metadata,
+        damaged: loaded.damaged,
         audio: loaded.audio,
         link: None,
         copy: None,
@@ -886,6 +891,8 @@ pub fn decode_into(path: &str, rate: u32, quality: SrcQuality, folders: &super::
         key: file_key(file),
         rate,
         metadata: (FileFormat::Wav, time_reference, track_format),
+        // The copy holds the silence where the file's audio was lost.
+        damaged: info.damaged,
         audio,
         link: Some(link),
         copy: Some((folder.to_owned(), Arc::new(std::sync::Mutex::new(Some(copy))))),
@@ -910,6 +917,7 @@ pub fn decode_link(path: &str, rate: u32, quality: SrcQuality, folders: &super::
         key: file_key(&full),
         rate,
         metadata: loaded.metadata,
+        damaged: loaded.damaged,
         audio: loaded.audio,
         link: Some(Link { path: stored, identity, digest: loaded.digest }),
         #[cfg(any(unix, windows))]
@@ -1004,6 +1012,7 @@ fn read_movie(path: &str, rate: u32, quality: SrcQuality, large: Option<&LargeIm
         key: file_key(Path::new(path)),
         rate,
         metadata: metadata(&info, rate),
+        damaged: info.damaged,
         audio,
         link: None,
         #[cfg(any(unix, windows))]
@@ -1026,6 +1035,7 @@ fn read_movie(path: &str, rate: u32, quality: SrcQuality, _: Option<&LargeImport
         key: file_key(Path::new(path)),
         rate,
         metadata: metadata(&info, rate),
+        damaged: info.damaged,
         audio,
         link: None,
         converted: None,
@@ -1327,7 +1337,9 @@ fn decode_blocks(
         }
         Ok(())
     })();
-    info.damaged += damaged;
+    // What the decoder concealed is only known once it has read the audio, so the info taken
+    // before the loop doesn't have it yet; the blocks of another width replaced here add to it.
+    info.damaged = dec.info().damaged + damaged;
     let Some(s) = sink else {
         run?;
         if held.is_empty() {
@@ -1371,7 +1383,21 @@ fn decode_blocks(
 pub fn import_audio_bytes(e: &mut Engine, name: &str, bytes: &[u8], path: Option<&str>, target: Option<TrackId>, at: Samples) -> Result<Value> {
     let (info, audio) = decode_import_bytes(name, bytes, e.session().sample_rate.hz(), e.src_quality())?;
     let metadata = metadata(&info, e.session().sample_rate.hz());
-    place_import(e, name, metadata, audio, path, target, at)
+    let placed = place_import(e, name, metadata, audio, path, target, at)?;
+    Ok(note_damage(e, placed, name, info.damaged))
+}
+
+/// The result of an import, with a `warning` when the file's audio has damage: what was lost is
+/// silence, or missing from the end, and must not pass for the file's audio (#550). It comes after
+/// what else the import could not do, and is a message too, as that is.
+fn note_damage(e: &mut Engine, mut placed: Value, name: &str, damaged: u64) -> Value {
+    if damaged > 0 {
+        let why = format!("{name}: damaged in {damaged} place(s), the lost audio is silent or missing");
+        let both = placed["warning"].as_str().map_or_else(|| why.clone(), |first| format!("{first}\n{why}"));
+        placed["warning"] = json!(both);
+        e.message(why);
+    }
+    placed
 }
 
 /// A file converted for an import, removed unless [`Placed::keep`] is called: the command that
@@ -1399,12 +1425,13 @@ pub(crate) fn place_decoded(
     target: Option<TrackId>,
     at: Samples,
 ) -> Result<(Value, Placed)> {
+    let damaged = d.damaged;
     if let Some(link) = d.link {
         let placed = place_import(e, name, d.metadata, d.audio, Some(&link.path), target, at)?;
         if let Some(src) = e.session_mut().sources.last_mut() {
             link.attach(src);
         }
-        return Ok((placed, Placed(None)));
+        return Ok((note_damage(e, placed, name, damaged), Placed(None)));
     }
     if let (Some(original), Some(path)) = (d.in_place, path) {
         // (absolute, as below)
@@ -1421,9 +1448,12 @@ pub(crate) fn place_decoded(
             r["warning"] = json!(both);
             e.message(why);
         }
-        return Ok((r, Placed(None)));
+        return Ok((note_damage(e, r, name, damaged), Placed(None)));
     }
-    let Some(file) = d.converted else { return Ok((place_import(e, name, d.metadata, d.audio, path, target, at)?, Placed(None))) };
+    let Some(file) = d.converted else {
+        let placed = place_import(e, name, d.metadata, d.audio, path, target, at)?;
+        return Ok((note_damage(e, placed, name, damaged), Placed(None)));
+    };
     // On failure `file` is dropped unplaced and removed: nothing plays it.
     // Stored absolute, as a link's path is: a session opened by a relative path keeps that path,
     // and a relative source path means one beside the session file.
@@ -1433,7 +1463,7 @@ pub(crate) fn place_decoded(
         src.format = FileFormat::Wav;
         src.unsaved = false;
     }
-    Ok((r, Placed(Some(file))))
+    Ok((note_damage(e, r, name, damaged), Placed(Some(file))))
 }
 
 /// The format of a new audio track made for a file with `channels` channels. Up to 16 it has as many as the file,
@@ -1535,8 +1565,9 @@ pub fn load_sampler_bytes(e: &mut Engine, track: TrackId, name: &str, bytes: &[u
 
 /// Resolve each movie referenced by the session file `session` ([`stored_path`]): keep the
 /// resolved path when its file exists, else look for a file of the same name next to the session
-/// (moved projects) and relink. A movie whose stored path is refused, or resolves to a file that
-/// is not there, and has no such copy is marked offline. Returns the movies still missing.
+/// (moved projects) and relink, if it is the same movie ([`same_movie`]). A movie whose stored path is
+/// refused, or resolves to a file that is not there, and has no such copy is marked offline. Returns
+/// the movies still missing.
 pub fn relink_videos(s: &mut Session, session: &Path) -> Vec<String> {
     relink_videos_saved_to(s, session, None)
 }
@@ -1558,25 +1589,107 @@ pub(crate) fn relink_videos_saved_to(s: &mut Session, session: &Path, origin: Op
             continue;
         }
         let name = Path::new(&v.path).file_name().map(PathBuf::from).unwrap_or_default();
-        let near = [session_dir.join(&name), session_dir.join("Video Files").join(&name)]
-            .into_iter()
-            .find(|c| !name.as_os_str().is_empty() && file_found(c));
-        match (near, p) {
+        let mut near = [session_dir.join(&name), session_dir.join("Video Files").join(&name)];
+        let named = near.iter_mut().filter(|c| !name.as_os_str().is_empty() && file_found(c));
+        let mut other = None;
+        let mut same = None;
+        for c in named {
+            if same_movie(v, c) {
+                same = Some(std::mem::take(c));
+                break;
+            }
+            other.get_or_insert_with(|| std::mem::take(c));
+        }
+        let other = other.map(|c: PathBuf| format!("{} doesn't match this movie", c.display()));
+        match (same, p) {
             (Some(c), _) => v.path = c.to_string_lossy().into_owned(),
             // The movie is gone: mark it offline, so the Video track never opens the stored
             // string (which the working directory would resolve). The string itself is kept as
             // stored, so saving does not swap a path relative to the session for this folder's.
             (None, Ok(p)) => {
-                missing.push(format!("{} (video)", p.display()));
-                v.offline = Some("file not found".into());
+                if let Some(other) = other {
+                    let why = format!("file not found, and {other}");
+                    missing.push(format!("{} (video): {why}", p.display()));
+                    v.offline = Some(why);
+                } else {
+                    missing.push(format!("{} (video)", p.display()));
+                    v.offline = Some("file not found".into());
+                }
             }
             (None, Err(why)) => {
+                let why = other.map_or_else(|| why.clone(), |other| format!("{why}; {other}"));
                 missing.push(format!("{} (video): {why}", v.path));
                 v.offline = Some(why);
             }
         }
     }
     missing
+}
+
+/// Whether the file at `path` has the picture size, frame rate and length the session keeps of `movie`: another movie
+/// can have the same file name. The codec may differ, as in a copy converted for editing. A session that keeps no size
+/// or length can't tell, so any file of the name will do.
+#[cfg(not(target_arch = "wasm32"))]
+fn same_movie(movie: &soundcraft_model::VideoSource, path: &Path) -> bool {
+    if movie.width == 0 || movie.height == 0 || movie.frame_rate <= 0.0 || movie.duration <= 0.0 {
+        return true;
+    }
+    let Ok(file) = super::open_read(path) else { return false };
+    let Ok(found) = soundcraft_video::Movie::open_source(Arc::new(file)) else { return false };
+    same_picture(movie, found.info())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn same_picture(movie: &soundcraft_model::VideoSource, found: &soundcraft_video::MovieInfo) -> bool {
+    let long = |secs: f64| (secs - movie.duration).abs() < 0.5 / movie.frame_rate;
+    (found.width, found.height) == (movie.width, movie.height)
+        // A file that counts in 1/600 s gives 24 for 23.976, 0.1 % more. The length tells a real 24 from it.
+        && (found.frame_rate - movie.frame_rate).abs() < movie.frame_rate * 0.002
+        // macOS holds the last picture of an H.264 copy for some frames, as many as it reorders. Counting the pictures
+        // leaves that out.
+        && (long(found.duration) || long(found.frame_count as f64 / found.frame_rate))
+}
+
+/// The browser has no files beside a session.
+#[cfg(target_arch = "wasm32")]
+fn same_movie(_: &soundcraft_model::VideoSource, _: &Path) -> bool {
+    true
+}
+
+#[cfg(test)]
+mod movie_tests {
+    use super::*;
+
+    /// A converted copy can measure a little differently and is still the same movie. Another cut, or the film at 24
+    /// frames a second instead of 23.976, is not.
+    #[test]
+    fn a_copy_that_measures_a_little_differently_is_the_same_movie() {
+        // One minute at 23.976.
+        let film = 24_000.0 / 1_001.0;
+        let mut found = soundcraft_video::probe(&soundcraft_video::synth::h264_mp4(30, 10).unwrap()).unwrap();
+        (found.frame_rate, found.frame_count, found.duration) = (film, 1_440, 1_440.0 / film);
+        let movie = soundcraft_model::VideoSource {
+            id: SourceId(1),
+            name: "picture".into(),
+            path: "picture.mov".into(),
+            width: found.width,
+            height: found.height,
+            frame_rate: found.frame_rate,
+            duration: found.duration,
+            codec: "prores".into(),
+            offline: None,
+        };
+        let with = |frame_rate: f64, frame_count: usize, duration: f64| {
+            let mut copy = found.clone();
+            (copy.frame_rate, copy.frame_count, copy.duration) = (frame_rate, frame_count, duration);
+            same_picture(&movie, &copy)
+        };
+        assert!(with(film, 1_440, found.duration));
+        assert!(with(24.0, 1_440, found.duration), "counted in 1/600 s, the rate reads as 24");
+        assert!(with(film, 1_440, found.duration + 2.0 / film), "the last picture is held for two more frames");
+        assert!(!with(film, 1_441, 1_441.0 / film), "one frame longer");
+        assert!(!with(24.0, 1_440, 60.0), "the same film at 24");
+    }
 }
 
 #[cfg(test)]

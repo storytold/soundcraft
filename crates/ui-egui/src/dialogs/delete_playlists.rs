@@ -1,5 +1,6 @@
 //! Delete Unused Playlists: the playlists no track plays, over all tracks, each with a box to choose it.
 use super::{Dialog, Dialogs, buttons_enabled};
+use crate::controls::EditorUi as _;
 use serde_json::{Value, json};
 use soundcraft_engine::Engine;
 use soundcraft_model::{ClipId, Playlist, Session, Track, TrackId};
@@ -63,7 +64,7 @@ pub(crate) fn say_none(app: &mut crate::SoundApp) {
 /// The form. Returns the parameters of `track.playlist_delete_unused` once Delete is pressed.
 pub(super) fn form(ui: &mut egui::Ui, rows: &mut [Row], enter: bool, first_frame: bool) -> Option<Value> {
     ui.set_min_width(320.0);
-    ui.label(crate::localization::text("Choose the unused playlists to delete. The playlist each track plays stays."));
+    ui.caption(crate::localization::text("Choose the unused playlists to delete. The playlist each track plays stays."));
     let mut all = rows.iter().all(|r| r.delete);
     let select_all = crate::widgets::checkbox(ui, &mut all, crate::localization::text("Select All"));
     if first_frame {
@@ -72,7 +73,7 @@ pub(super) fn form(ui: &mut egui::Ui, rows: &mut [Row], enter: bool, first_frame
     if select_all.changed() {
         rows.iter_mut().for_each(|r| r.delete = all);
     }
-    ui.separator();
+    ui.rule();
     egui::ScrollArea::vertical().id_salt("unused_playlists").max_height(LIST_HEIGHT).show(ui, |ui| {
         ui.set_min_width(ui.available_width());
         for (i, row) in rows.iter_mut().enumerate() {

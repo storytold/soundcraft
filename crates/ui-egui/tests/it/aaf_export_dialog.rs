@@ -142,3 +142,32 @@ fn a_failed_export_keeps_the_form_open_and_says_why() {
     let announced = h.query_all_by_label(&error).any(|node| node.accesskit_node().data().live() == Some(egui::accesskit::Live::Assertive));
     assert!(announced, "a screen reader hears why without moving focus");
 }
+
+#[test]
+fn enter_in_focused_file_field_exports_new_aaf_file() {
+    let dir = scratch("enter-new");
+    let path = dir.join("Fresh.aaf");
+    assert!(!path.exists());
+    let mut h = harness(&path, false);
+    h.get_by_role_and_label(Role::TextInput, "File").focus();
+    h.run_steps(2);
+    assert!(h.get_by_role_and_label(Role::TextInput, "File").is_focused());
+    h.key_press(egui::Key::Enter);
+    h.run_steps(3);
+    assert!(path.exists(), "Enter in focused File writes the new AAF file");
+    assert!(matches!(h.state().dialogs.open, Some(Dialog::AafExported(_))), "dialog advances to the export summary");
+}
+
+#[test]
+fn escape_in_focused_file_field_closes_dialog_without_writing() {
+    let dir = scratch("escape-file");
+    let path = dir.join("Cancelled.aaf");
+    let mut h = harness(&path, false);
+    h.get_by_role_and_label(Role::TextInput, "File").focus();
+    h.run_steps(2);
+    assert!(h.get_by_role_and_label(Role::TextInput, "File").is_focused());
+    h.key_press(egui::Key::Escape);
+    h.run_steps(3);
+    assert!(h.state().dialogs.open.is_none(), "one Escape closes the dialog from focused File");
+    assert!(!path.exists(), "cancelling writes no AAF file");
+}

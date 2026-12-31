@@ -2,6 +2,7 @@
 //! the export could not carry over.
 
 use super::{Dialog, SoundApp, Value, json, unicode};
+use crate::controls::EditorUi as _;
 use crate::theme::Tokens;
 
 #[derive(Debug, Clone)]
@@ -46,16 +47,23 @@ impl AafExport {
     }
 
     /// The form; the command to run once it is confirmed.
-    pub(super) fn show(&mut self, app: &mut SoundApp, ui: &mut egui::Ui, enter: bool) -> Option<(String, Value)> {
+    pub(super) fn show(&mut self, app: &mut SoundApp, ui: &mut egui::Ui, enter: bool, first_frame: bool) -> Option<(String, Value)> {
         let web = cfg!(target_arch = "wasm32");
+        let mut enter = enter;
         ui.horizontal(|ui| {
-            ui.label(crate::localization::text("File"));
-            crate::widgets::named_text_field(
-                ui.add(egui::TextEdit::singleline(&mut self.path).desired_width(420.0)),
+            ui.caption(crate::localization::text("File"));
+            let field = crate::widgets::named_text_field(
+                ui.add(crate::controls::Input::new(&mut self.path).desired_width(420.0)),
                 crate::localization::text("File"),
             );
+            // Craft can route Enter to the field before the dialog sees it. Ignore the key that opened the dialog,
+            // and leave Enter to any open popup (such as the field's own edit menu).
+            enter |= !first_frame
+                && !crate::framework::any_popup_open(ui.ctx())
+                && field.has_focus()
+                && crate::widgets::fresh_press(ui.ctx(), |key, mods| key == egui::Key::Enter && mods.is_none());
             if let Some(pick) = &app.services.pick_save
-                && ui.button(crate::localization::text("Browse…")).clicked()
+                && ui.action(crate::localization::text("Browse…")).clicked()
                 && let Some(p) = pick("file.export_aaf", std::path::Path::new(&self.path))
             {
                 match unicode(&p) {
@@ -65,50 +73,64 @@ impl AafExport {
             }
         });
         ui.horizontal(|ui| {
-            ui.label(crate::localization::text("Audio"));
-            ui.add_enabled_ui(!web, |ui| ui.radio_value(&mut self.embedded, false, crate::localization::text("Separate WAV files")));
-            ui.radio_value(&mut self.embedded, true, crate::localization::text("Inside the AAF file"));
+            use craft_ui::choice::{Radio, RadioGroup};
+            use craft_ui::contract::{Bind, Props as _, Show as _, ShowContainer as _};
+            use craft_ui::layout_components::Row;
+            ui.caption(crate::localization::text("Audio"));
+            RadioGroup::new(crate::localization::text("Audio"), Bind::bound(&mut self.embedded)).show(ui, |ui, _| {
+                Row::new().show(ui, |ui, _| {
+                    Radio::new(false)
+                        .label(crate::localization::text("Separate WAV files").to_owned())
+                        .enabled(!web)
+                        .size(craft_theme::ControlSize::Sm)
+                        .show(ui);
+                    Radio::new(true).label(crate::localization::text("Inside the AAF file").to_owned()).size(craft_theme::ControlSize::Sm).show(ui);
+                });
+            });
         });
-        egui::ComboBox::from_label(crate::localization::text("Bit Depth"))
+        crate::controls::Picker::from_label(crate::localization::text("Bit Depth"))
             .selected_text(crate::localized_format!("{b}-bit", b = self.bit_depth))
             .show_ui(ui, |ui| {
                 for b in [16, 24] {
-                    ui.selectable_value(&mut self.bit_depth, b, crate::localized_format!("{b}-bit", b = b));
+                    ui.choose(&mut self.bit_depth, b, crate::localized_format!("{b}-bit", b = b));
                 }
             });
         let selected = app.engine.session().edit.selected_tracks.clone();
         // Still enabled while checked, so it can be cleared after the selection empties.
-        ui.add_enabled_ui(!selected.is_empty() || self.selected_only, |ui| {
-            crate::widgets::checkbox(ui, &mut self.selected_only, crate::localization::text("Selected tracks only"));
-        });
+        crate::widgets::checkbox_enabled(
+            ui,
+            !selected.is_empty() || self.selected_only,
+            &mut self.selected_only,
+            crate::localization::text("Selected tracks only"),
+        );
         let nothing_selected = self.selected_only && selected.is_empty();
         if nothing_selected {
-            ui.label(crate::localization::text("No tracks are selected."));
+            ui.caption(crate::localization::text("No tracks are selected."));
         }
         let dim = |text: &str| egui::RichText::new(crate::localization::text(text)).small().color(Tokens::current().text_dim);
-        ui.label(dim(
+        ui.caption(dim(
             "Both modes use full recordings, even for short edits; time-stretched clips use only their edited part. Per channel, allow about 46 min at 48 kHz, 23 min at 96 kHz or 11 min at 192 kHz.",
         ));
-        ui.label(dim("Mixer settings, plugins and automation are not exported. OMF export is not available yet."));
+        ui.caption(dim("Mixer settings, plugins and automation are not exported. OMF export is not available yet."));
         // The button says what it will do: replacing is never the quiet default.
         let exists = !web && std::path::Path::new(&self.path).exists();
         if exists {
-            ui.label(crate::localization::text("A file with this name already exists."));
+            ui.caption(crate::localization::text("A file with this name already exists."));
         }
         // Windows cannot yet keep another export out while a file is swapped, so it only writes new files.
         let refused = exists && cfg!(windows);
         if refused {
-            ui.label(crate::localization::text("Replacing an existing AAF is not available on Windows yet. Choose a new file name."));
+            ui.caption(crate::localization::text("Replacing an existing AAF is not available on Windows yet. Choose a new file name."));
         }
         if let Some(error) = &self.error {
             // Announced when it appears: focus stays on the button that failed.
-            let resp = ui.label(error);
+            let resp = ui.add(crate::controls::report_text(error.as_str()));
             let _ = resp.ctx.accesskit_node_builder(resp.id, |node| node.set_live(egui::accesskit::Live::Assertive));
         }
         let ready = !self.path.trim().is_empty() && !nothing_selected && !refused;
         // Enter exports to a new file only. Replacing takes a click, an assistive-technology click or a fresh Enter or
         // Space on a focused Replace: a held Enter's repeats, such as one carried over from the field, do not press it.
-        super::dialog_buttons(ui, if exists { "Replace" } else { "Export" }, enter && !exists, ready, false, exists)
+        super::dialog_buttons(ui, if exists { "Replace" } else { "Export" }, enter && !exists, ready, false, super::ConfirmKeys::Fresh)
             .then(|| ("file.export_aaf".to_string(), self.params(&selected, exists)))
     }
 }
@@ -137,19 +159,18 @@ impl AafExported {
     /// True when the window should close.
     pub(super) fn show(&self, ui: &mut egui::Ui, enter: bool) -> bool {
         ui.set_max_width(460.0);
-        ui.label(&self.summary);
+        ui.add(crate::controls::report_text(&self.summary));
         if !self.notes.is_empty() {
-            ui.label(crate::localization::text("Not carried over, or only approximately:"));
+            ui.caption(crate::localization::text("Not carried over, or only approximately:"));
             egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
                 for note in &self.notes {
-                    ui.label(format!("• {note}"));
+                    ui.add(crate::controls::report_text(format!("• {note}")));
                 }
             });
         }
-        ui.separator();
+        ui.rule();
         // Nothing to cancel: the files are written.
-        let ok = egui::Button::new(egui::RichText::new(crate::localization::text("OK")).strong()).fill(Tokens::current().accent);
-        ui.add(ok).clicked() || enter
+        ui.add(crate::widgets::primary_button(crate::localization::text("OK"))).clicked() || enter
     }
 }
 

@@ -10,7 +10,7 @@ use crate::{Engine, Result, cmd};
 use serde_json::{Value, json};
 use soundcraft_dsp::follow::part;
 use soundcraft_model::{
-    AutoParam, AutomationLane, ChannelFormat, ClipContent, Group, GroupId, Playlist, Route, Session, Track, TrackHeight, TrackId, TrackKind,
+    AutoParam, AutomationLane, ChannelFormat, ClipContent, ClipId, Group, GroupId, Playlist, Route, Session, Track, TrackHeight, TrackId, TrackKind,
 };
 
 /// Returns the track command specifications exposed to UI and automation clients.
@@ -36,7 +36,15 @@ pub fn specs() -> Vec<CommandSpec> {
         ),
         cmd!("track.ungroup", "Delete Group", [], None, "{group: id|name}", always, delete_group),
         cmd!("track.groups_delete_active", "Delete Active Groups", [], None, "{} — inactive groups stay", has_active_groups, delete_active_groups),
-        cmd!("track.group_toggle", "Toggle Group Active", [], None, "{group: id|name}", always, toggle_group),
+        cmd!(
+            "track.group_toggle",
+            "Toggle Group Active",
+            [],
+            None,
+            "{group: id|name, resume?: false} (`resume`: when this turns the group off while all groups are suspended, resuming them brings it back)",
+            always,
+            toggle_group
+        ),
         cmd!(
             "track.group_modify",
             "Modify Group",
@@ -215,7 +223,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Commit...",
             ["Track"],
             Some("Alt+Shift+C"),
-            "{tracks?} → tracks; a warning, failed_plugins and missing_plugins as file.bounce_mix gives them",
+            "{tracks?} → tracks; a warning, failed_plugins, missing_plugins and left_out as file.bounce_mix gives them",
             has_selection,
             commit
         ),
@@ -333,14 +341,22 @@ pub fn specs() -> Vec<CommandSpec> {
                     tr.active_playlist = idx;
                 }
                 let clips = crate::edit::copy_range(s, t, r);
+                let performances = crate::edit::copied_performances(s, t, r, &clips);
                 if let Some(tr) = s.track_mut(t) {
                     tr.active_playlist = active;
                 }
                 // From the first clip copied to the last, the main playlist takes what the source holds,
                 // its gaps included. The empty edges of the range, before the first clip and after the
                 // last, leave the main playlist's material where it is.
+                let first = clips.iter().map(|c| c.start).min().unwrap_or(0);
+                let last = clips.iter().map(|c| c.end()).max().unwrap_or(0);
+                let part = soundcraft_time::Range::new(r.start + first, r.start + last);
+                // Neither playlist's held notes ring into the other's material.
+                crate::edit::end_held_notes(s, t, part.start, true);
                 let ids = crate::edit::paste(s, t, r.start, &clips, r.len(), false).unwrap_or_default();
-                crate::clip_effects::share_copy(s, clips.iter().map(|c| c.id).zip(ids.iter().copied()), r.start);
+                crate::clip_effects::share_copy(s, clips.iter().zip(ids.iter().copied()), r.start);
+                crate::edit::keep_performances(s, &ids, performances);
+                crate::edit::end_held_notes(s, t, part.end, true);
                 Ok(json!({"clips": ids}))
             }
         ),
@@ -465,7 +481,7 @@ pub(super) fn new_track_row(e: &mut Engine, p: &Value, inputs: &mut NewTrackInpu
         Some(value) => {
             let id = value.as_str().ok_or_else(|| bad("track.new", "`instrument` must be a plugin id string"))?;
             if kind == TrackKind::Instrument {
-                let info = super::clap::plugin_info(id).ok_or_else(|| bad("track.new", super::clap::no_plugin(id)))?;
+                let info = super::clap::plugin_info(id).ok_or_else(|| super::clap::unknown_plugin("track.new", id))?;
                 if !info.is_instrument {
                     return Err(bad("track.new", format!("`{id}` is not an instrument")));
                 }
@@ -562,13 +578,21 @@ fn delete_active_groups(e: &mut Engine, _: &Value) -> Result<Value> {
 }
 
 fn toggle_group(e: &mut Engine, p: &Value) -> Result<Value> {
-    let g = find_group(e, p, "track.group_toggle")?;
+    const CMD: &str = "track.group_toggle";
+    let g = find_group(e, p, CMD)?;
+    let resume = match p.get("resume") {
+        None => false,
+        Some(v) => v.as_bool().ok_or_else(|| bad(CMD, "`resume` must be a bool"))?,
+    };
     let s = e.session_mut();
     let mut active = false;
     if let Some(gr) = s.groups.iter_mut().find(|x| x.id == g) {
         gr.active = !gr.active;
         active = gr.active;
     }
+    // Chosen by hand during a suspension: resuming leaves the group as it is now, unless it is asked to bring it back.
+    let back = resume && !active && groups_suspended(s);
+    s.edit.set_flag(&suspended_flag(g), back);
     Ok(json!({"active": active}))
 }
 
@@ -584,6 +608,13 @@ pub(super) fn suspended_flag(group: soundcraft_model::GroupId) -> String {
 /// Whether Suspend All Groups is on. A group turned on since then is active all the same.
 pub fn groups_suspended(s: &Session) -> bool {
     s.edit.flag(GROUPS_SUSPENDED)
+}
+
+impl Engine {
+    /// Whether resuming the suspended groups turns `group` on.
+    pub fn group_resumes(&self, group: soundcraft_model::GroupId) -> bool {
+        self.session().edit.flag(&suspended_flag(group))
+    }
 }
 
 /// Suspend All Groups (#1991), as in Pro Tools: every group goes inactive at once, and the next press
@@ -1891,7 +1922,10 @@ fn delete(e: &mut Engine, p: &Value) -> Result<Value> {
             }
         }
     }
+    let deleted = s.tracks.iter().filter(|t| tracks.contains(&t.id));
+    let clips: Vec<ClipId> = deleted.flat_map(|t| &t.playlists).flat_map(|p| &p.clips).map(|c| c.id).collect();
     s.tracks.retain(|t| !tracks.contains(&t.id));
+    crate::edit::forget_performances(s, &clips);
     s.edit.selected_tracks.retain(|t| !tracks.contains(t));
     drop_settings_without_a_track(s);
     for g in &mut s.groups {
@@ -2197,22 +2231,29 @@ fn move_track(e: &mut Engine, p: &Value) -> Result<Value> {
 
 /// Whether `track.commit` would play one of the tracks through a hosted plugin.
 pub(crate) fn commit_runs_hosted_plugins(e: &Engine, p: &Value) -> bool {
-    let hosted = |t: &Track| t.mixer.inserts.iter().flatten().chain(&t.instrument).any(|i| soundcraft_mix::is_third_party(&i.plugin));
-    tracks_required(e, "track.commit", p).is_ok_and(|tracks| tracks.iter().filter_map(|t| e.session().track(*t)).any(hosted))
+    tracks_required(e, "track.commit", p).is_ok_and(|tracks| tracks.iter().filter_map(|t| e.session().track(*t)).any(has_hosted_plugins))
+}
+
+pub(crate) fn has_hosted_plugins(t: &Track) -> bool {
+    t.mixer.inserts.iter().flatten().chain(&t.instrument).any(|i| soundcraft_mix::is_third_party(&i.plugin))
 }
 
 fn commit(e: &mut Engine, p: &Value) -> Result<Value> {
     let tracks = tracks_required(e, "track.commit", p)?;
     let all = tracks.len().max(1) as f32;
-    let (mut out, mut failed, mut missing) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut out, mut held, mut failed, mut missing) = (Vec::new(), std::collections::BTreeSet::new(), Vec::new(), Vec::new());
     for (i, t) in tracks.into_iter().enumerate() {
+        // Asked first: committing leaves the track inactive.
+        let without = e.switched_off_on(t);
         if let Some(id) = part(i as f32 / all, (i + 1) as f32 / all, || crate::io::commit_track(e, t, &mut failed, &mut missing))? {
             out.push(id);
+            held.extend(without.into_iter().map(|(name, _)| name));
         }
     }
     let mut reply = json!({"tracks": out});
     crate::io::report_failed_plugins(&mut reply, &failed);
     crate::io::report_missing_plugins(&mut reply, &missing);
+    crate::io::name_left_out(&mut reply, &held);
     Ok(reply)
 }
 
@@ -2252,9 +2293,7 @@ fn new_playlist(e: &mut Engine, p: &Value, dup: bool) -> Result<Value> {
         if dup && let Some(tr) = s.track(*t) {
             clips = tr.clips().to_vec();
         }
-        for c in &mut clips {
-            c.id = crate::clip_effects::id_for_copy(s, c.id);
-        }
+        crate::edit::renew_ids(s, &mut clips);
         if let Some(tr) = s.track_mut(*t) {
             let n = name.clone().unwrap_or_else(|| new_playlist_name(tr));
             tr.playlists.push(Playlist { name: n, clips });
@@ -2299,9 +2338,10 @@ fn delete_unused_playlists(e: &mut Engine, p: &Value) -> Result<Value> {
     doomed.dedup();
     if !doomed.is_empty() {
         let s = e.session_mut();
+        let mut clips: Vec<ClipId> = Vec::new();
         for (t, i) in &doomed {
             if let Some(tr) = s.track_mut(*t).filter(|tr| *i < tr.playlists.len()) {
-                tr.playlists.remove(*i);
+                clips.extend(tr.playlists.remove(*i).clips.iter().map(|c| c.id));
                 if *i < tr.active_playlist {
                     tr.active_playlist -= 1;
                 }
@@ -2315,6 +2355,7 @@ fn delete_unused_playlists(e: &mut Engine, p: &Value) -> Result<Value> {
                 }
             }
         }
+        crate::edit::forget_performances(s, &clips);
     }
     Ok(json!({"deleted": doomed.len()}))
 }
@@ -3533,6 +3574,29 @@ mod tests {
         e.execute("track.group_toggle", &json!({"group": drums})).unwrap();
         e.execute("track.group_suspend_all", &json!({})).unwrap();
         assert_eq!(e.session().groups.iter().map(|g| g.active).collect::<Vec<_>>(), [true, true]);
+    }
+
+    /// #4020: a group the suspension turned off, and the user then switched on and off again, stays off. One undo brings
+    /// back both the group and what resuming does with it.
+    #[test]
+    fn resuming_leaves_a_group_off_that_was_switched_on_and_off_during_the_suspension() {
+        let mut e = crate::demo::demo_engine();
+        let drums = e.execute("track.group", &json!({"tracks": ["Kick", "Snare"], "name": "Drums"})).unwrap()["group"].clone();
+        e.execute("track.group", &json!({"tracks": ["Bass", "Pad"], "name": "Low"})).unwrap();
+        let active = |e: &Engine| e.session().groups.iter().map(|g| g.active).collect::<Vec<_>>();
+        e.execute("track.group_suspend_all", &json!({})).unwrap();
+        for on in [true, false] {
+            assert_eq!(e.execute("track.group_toggle", &json!({"group": drums})).unwrap()["active"], on);
+        }
+        e.execute("track.group_suspend_all", &json!({})).unwrap();
+        assert_eq!(active(&e), [false, true]);
+        // Back to before the group was touched: the resume, the click off and the click on.
+        for _ in 0..3 {
+            assert!(e.undo());
+        }
+        assert_eq!(active(&e), [false, false]);
+        e.execute("track.group_suspend_all", &json!({})).unwrap();
+        assert_eq!(active(&e), [true, true]);
     }
 
     /// Chosen playlists go from any tracks in one undo step, the active ones stay active, and a list that no longer
