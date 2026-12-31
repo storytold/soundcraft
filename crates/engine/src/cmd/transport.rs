@@ -57,14 +57,14 @@ fn only_without_window(id: &str, p: &Value) -> Result<()> {
     Ok(())
 }
 
-/// A cancelled take is gone for good, and its files may lie outside the folders an agent may write to: only the person
-/// throws one away. An agent's request, input it queued included, runs with those folders in force.
 /// The Record buttons: they name the tracks that can't be recorded, as Record does, unless they only disarm.
 fn record_ready(e: &mut Engine) -> Result<Value> {
     e.transport_requests.push(TransportRequest::RecordReady);
     if e.records_on() || e.record_ready_on() { Ok(super::mix::with_refused_takes(e, json!({}))) } else { Ok(json!({})) }
 }
 
+/// A cancelled take is gone for good, and its files may lie outside the folders an agent may write to: only the person
+/// throws one away. An agent's request, input it queued included, runs with those folders in force.
 fn cancel_take(e: &mut Engine) -> Result<Value> {
     if crate::file_access::current().is_some_and(|roots| !roots.is_local()) {
         return Err(bad("transport.cancel_take", "it deletes the take for good, so only the person can do that; `transport.stop` keeps the take"));
