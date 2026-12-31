@@ -41,11 +41,22 @@ pub struct Recording {
     /// Autosave plans written before this field read as off.
     #[serde(default)]
     pub new_playlists: bool,
-    /// The files of `takes` Stop placed before the one it couldn't read, by the names they were
-    /// recorded under, and the source each became: recovery places only the rest. Empty in a
-    /// plan whose recording is still running.
+    /// The files of `takes` Stop placed before the one it couldn't read: recovery places only the
+    /// rest. Empty in a plan whose recording is still running.
     #[serde(default)]
-    pub placed: Vec<(PathBuf, SourceId)>,
+    pub placed: Vec<PlacedFile>,
+}
+
+/// A take file Stop placed, by the name it was recorded under, and the source it became. The length
+/// and time stamp tell that source from another one that got its ID and name after an Undo.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct PlacedFile {
+    pub path: PathBuf,
+    pub source: SourceId,
+    #[serde(default)]
+    pub frames: u64,
+    #[serde(default)]
+    pub time_reference: u64,
 }
 
 impl Recording {
@@ -183,16 +194,17 @@ fn capture(path: &Path) -> Option<craft_media_catalog::ManagedWave> {
     craft_media_catalog::ManagedWave::from_capture(path)
 }
 
-/// Whether `src` is the take recorded at `path`. In a Media Folder, by the identity the recording got
-/// before it began: `src` plays it under the name it was published under there, or keeps its audio
-/// with the session because it couldn't be published ([`recording_identity`]). One in the session's
-/// own folder has no identity: its name and its file's length at the session's rate `hz` must fit.
-pub(crate) fn is_take(src: &soundcraft_model::Source, path: &Path, hz: u32) -> bool {
-    let recorded = recording_identity(path);
+/// Whether `src` is the take file `done`, which Stop placed. In a Media Folder, by the identity the
+/// recording got before it began: `src` plays it under the name it was published under there, or keeps
+/// its audio with the session because it couldn't be published ([`recording_identity`]). One in the
+/// session's own folder has no identity: `src` must have the name, length and time stamp Stop gave it.
+/// Its file isn't asked: it can be away, cut off or gone while the session has the audio.
+pub(crate) fn is_take(src: &soundcraft_model::Source, done: &PlacedFile) -> bool {
+    let recorded = recording_identity(&done.path);
     if recorded.is_some() {
         return src.media_identity == recorded || src.original_media_identity == recorded;
     }
-    src.name == take_name(path) && measure_take_file(path, hz).is_ok_and(|file| u64::try_from(file.len) == Ok(src.frames))
+    src.name == take_name(&done.path) && (src.frames, src.time_reference) == (done.frames, done.time_reference)
 }
 
 /// The identity of the recording at `path`, when it is one in a Media Folder. A source that keeps the
@@ -342,8 +354,8 @@ struct PlacedTake {
     recorder_sources: Vec<SourceId>,
     /// Loop recording with new playlists: the clips of each one, to add as a step of their own.
     playlists: Vec<Vec<Clip>>,
-    /// The files placed, by the names they were recorded under, and the source of each.
-    placed: Vec<(PathBuf, SourceId)>,
+    /// The files placed.
+    placed: Vec<PlacedFile>,
 }
 
 /// Place recorded take files as `plan` says, as one undo step ("Record"), and then the new
@@ -595,8 +607,8 @@ struct Placed {
     take_sources: Vec<(TrackId, SourceId)>,
     /// The new playlists of a loop recording, each track's in order ([`PlacedRecording::new_playlists`]).
     new_playlists: Vec<(TrackId, Vec<Clip>)>,
-    /// The files placed of the takes in `retry`, as they were recorded, and the source of each.
-    placed: Vec<(PathBuf, SourceId)>,
+    /// The files placed of the takes in `retry`.
+    placed: Vec<PlacedFile>,
 }
 
 impl Placed {
@@ -1045,9 +1057,9 @@ fn place_take(
                 Some(link) => link.attach(x),
                 None => x.original_media_identity = recording_identity(&file.recorded),
             }
+            placed.push(PlacedFile { path: file.recorded, source: src, frames: x.frames, time_reference: x.time_reference });
         }
         sources.push((src, name, span));
-        placed.push((file.recorded, src));
     }
     let mut out = Vec::new();
     for (_, kept, clip_start) in kept_passes {
@@ -1371,8 +1383,8 @@ fn place_loop_takes(
                     Some(link) => link.attach(x),
                     None => x.original_media_identity = recording_identity(&f.recorded),
                 }
+                placed.push(PlacedFile { path: f.recorded, source: src, frames: x.frames, time_reference: x.time_reference });
             }
-            placed.push((f.recorded, src));
             src
         }));
     }
