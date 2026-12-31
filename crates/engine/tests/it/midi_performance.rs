@@ -378,3 +378,20 @@ fn trimming_a_closed_folder_keeps_the_performance_where_it_was_played() {
     restore(&mut e, &[id]);
     assert_eq!(heard(&e, track), [(62, 1900), (64, 2900)]);
 }
+
+/// Delete Fades gives a crossfade's later clip a new start: its performance is counted from there too, so Restore Performance
+/// puts the notes where they were played.
+#[test]
+fn restore_after_delete_fades_puts_the_notes_where_they_were_played() {
+    let (mut e, track, id) = quantized_take(&[(60, 20), (62, 1900), (64, 2900)]);
+    let s = e.session_mut();
+    let before = s.new_clip_id();
+    // It reaches 1920 ticks into the take, so the take gives up its first 960.
+    let clip = Clip::midi(before, "before", at(-960), 2880 * TICK, Sequence::default());
+    s.track_mut(track).unwrap().playlist_mut().unwrap().clips.insert(0, clip);
+    e.execute("edit.fades_delete", &json!({"tracks": [track], "start": 0, "end": at(9600)})).unwrap();
+    assert_eq!(e.session().find_clip(id).unwrap().1.start, at(960));
+    assert_eq!(heard(&e, track), [(62, 1920), (64, 2880)]);
+    restore(&mut e, &[id]);
+    assert_eq!(heard(&e, track), [(62, 1900), (64, 2900)]);
+}

@@ -30,6 +30,42 @@ fn midi_track_offset_moves_the_notes_like_moving_the_clip() {
 }
 
 #[test]
+fn the_global_midi_offset_adds_to_every_tracks_own_offset() {
+    let mut e = Engine::default();
+    let mut tracks = Vec::new();
+    for name in ["A", "B"] {
+        let r = e.execute("track.new", &json!({"kind": "instrument", "name": name, "instrument": "subtractive_synth"})).unwrap();
+        let track = r["tracks"][0].as_u64().unwrap();
+        let r = e.execute("midi.new_clip", &json!({"track": track, "start": 12_000, "length": 96_000})).unwrap();
+        let clip = r["clip"].as_u64().unwrap();
+        e.execute("midi.note_add", &json!({"clip": clip, "pitch": 60, "start_ticks": 0, "length_ticks": 960, "velocity": 100})).unwrap();
+        tracks.push((track, clip));
+    }
+    let baseline = render(&e);
+    let r = e.execute("event.midi_track_offsets", &json!({"global": 6_000})).unwrap();
+    assert_eq!(r["global"], 6_000.0);
+    // Track A also has its own offset: the two add up.
+    e.execute("event.midi_track_offsets", &json!({"track": tracks[0].0, "offset": 18_000})).unwrap();
+    let offset = render(&e);
+    assert!(offset != baseline, "the global offset must change the render");
+
+    // The same as moving A's clip by 24000 samples and B's by 6000, without any offset.
+    e.execute("event.midi_track_offsets", &json!({"global": 0})).unwrap();
+    e.execute("event.midi_track_offsets", &json!({"track": tracks[0].0, "offset": 0})).unwrap();
+    assert!(render(&e) == baseline, "zero offsets play as before");
+    e.execute("edit.move_clips", &json!({"clip": tracks[0].1, "by": 24_000})).unwrap();
+    e.execute("edit.move_clips", &json!({"clip": tracks[1].1, "by": 6_000})).unwrap();
+    assert!(render(&e) == offset, "the global offset moves every track by as much as moving its clips");
+
+    // Kept within ±10,000 samples, and listed with the track offsets.
+    let r = e.execute("event.midi_track_offsets", &json!({"global": {"seconds": -60.0}})).unwrap();
+    assert_eq!(r["global"], -10_000.0);
+    let r = e.execute("event.midi_track_offsets", &json!({"global": 25_000})).unwrap();
+    assert_eq!(r["global"], 10_000.0);
+    assert_eq!(r["offsets"].as_array().unwrap().len(), 2);
+}
+
+#[test]
 fn export_midi_leaves_out_what_a_trimmed_clip_no_longer_plays() {
     let mut e = Engine::default();
     let r = e.execute("track.new", &json!({"kind": "instrument", "name": "Trim", "instrument": "subtractive_synth"})).unwrap();
