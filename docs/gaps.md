@@ -268,7 +268,9 @@ When you close a gap, delete its entry (or shrink it) in the same PR, and bump t
 - Edits of mono OP-Atom MXF recordings are linked by file package (#1946). The recording is found in
   the chosen media folder or the Media Folders. One that isn't there keeps its edits and comes online later.
 - Songs whose files have several sample rates come in: WAVs and embedded audio at another rate than
-  the song are converted and named in the notes. An MXF recording at another rate is left out.
+  the song are converted and named in the notes. Left out with their edits, and named: a linked WAV too
+  long to convert in memory (about 93 minutes in a 48 kHz song) or at a rate SoundCraft doesn't support,
+  and an MXF recording at another rate.
 - **Missing:** for AAFs with external media, clip gain, fades, transitions, markers and split channels
   (one channel of a stereo file); for embedded media, compressed essence, nested compositions with
   more than one edit or with gaps, and marker colors; transition curves other than linear and
