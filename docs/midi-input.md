@@ -169,10 +169,10 @@ parameter change sent during the pass goes into the clip at the place it began, 
 as they came. A long message takes time to arrive (a 4 KiB dump over a 5-pin MIDI cable about
 1.3 s): it is placed where the player heard the music when its first byte arrived, not when its
 last one did, as in Pro Tools, where a dump recorded with Wait for Note starts at the insertion
-point (Reference Guide p.1057). In loop recording that is in the round it began in. On macOS
-(CoreMIDI) and Linux (ALSA) the MIDI library hands a message that arrives in several parts over
-only once it is whole, so there such a message is placed where its last part arrived; Windows
-hands over each part as it comes. A SysEx message has no channel, so a track
+point (Reference Guide p.1057). In loop recording that is in the round it began in. On Linux
+(ALSA) the MIDI library hands a message that arrives in several parts over only once it is whole,
+so there such a message is placed where its last part arrived; Windows and macOS hand over each
+part as it comes. A SysEx message has no channel, so a track
 takes the SysEx of the device its input listens to (of every device when the input is *All*),
 whatever channel it is set to. A pass that received only SysEx still makes a clip. As in Pro Tools, only what arrives while recording is
 recorded: SysEx sent while the transport is stopped is not kept. A message longer than one
@@ -190,8 +190,8 @@ Opening the dialog and cancelling it leaves the current filter unchanged. MIDI T
 play incoming messages independently of this recording filter.
 
 With **Input Quantize** on, the notes of a take go to the nearest line of its grid when the pass ends,
-or part of the way when its strength is under 100. The grid counts from the start of the session,
-wherever the recording starts. Controllers stay where they were played, and so do a key held into the
+or part of the way when its strength is under 100. The grid counts from the bar the recording
+starts in, as **Event › Event Operations › Quantize…** counts it for a clip. Controllers stay where they were played, and so do a key held into the
 recording and a note that would leave the clip. Repeats of one pitch played one after another stay
 apart: when several would go to the same line only the nearest does, and a note ends by the time the
 next one starts. Notes of one pitch that sounded together may still share a line. **Event › MIDI
@@ -200,9 +200,8 @@ before you trim or split the clip or record over part of it. As with any clip th
 performance, Duplicate and Repeat refuse a selection that covers only part of it, and Heal Separation
 doesn't join its pieces again.
 
-Switch it with the **Input Quantize** key in the Edit toolbar. The grid under the key opens the
-settings: Grid, Strength and Swing. Where the window is too narrow for the key it only shows while
-Input Quantize is on, after the transport buttons; **Event › MIDI Operations › Input Quantize…** opens the same settings
+Switch it with the **IQ** key in the Edit toolbar, beside the metronome. Right-click the key (or press
+Shift+F10 on it) for the settings: Grid, Strength and Swing. **Event › MIDI Operations › Input Quantize…** opens the same settings
 anywhere. Scripts and agents use
 `event.input_quantize {"enabled": true, "grid": "1/16", "strength": 100, "swing": 0}`. The settings
 are saved with the session, and a change during recording applies to the next pass.
@@ -265,8 +264,9 @@ another program holds, a device that disconnects during the take (even if it com
 take ends), dropped SysEx messages, or a system MIDI error (during `transport.play` as well) are
 reported in `problems` too. The command returns when it is over; an MCP client can ask for at most
 600 seconds at a time. Ctrl+C ends it early and keeps the take, and `--save` still saves it; a second
-Ctrl+C ends the program at once. (If the parent ignored SIGINT, SIGTERM or SIGHUP — as under `nohup`
-— the handler is not installed and those signals stay ignored.) In `run` and `script`, if a later
+Ctrl+C ends the program at once. A request to end the program (SIGTERM, or SIGHUP when its terminal
+closes) does the same. A signal the parent ignored, as `nohup` does with SIGHUP, stays ignored, and the
+others still keep the take. In `run` and `script`, if a later
 command or `--bounce`/`--save` fails after `transport.record` made clips, the take is autosaved for
 recovery and the error names the recovery folder. When an MCP client closes its connection, or the
 server is asked to end, Play and Record stop at once. A take that was not saved, also one from

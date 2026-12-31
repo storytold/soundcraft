@@ -529,6 +529,18 @@ mod tests {
         assert_eq!(now.params.get("root_note"), was.params.get("root_note"), "with its settings: {r}");
         assert_eq!(now.sample, None, "but not its sample by id alone: {r}");
         assert!(unverified(&r), "the result says why the Sampler is empty: {r}");
+        // It names what this session has under the id, and binds it once the caller says it is the one.
+        assert_eq!(r["session_sources"], json!([{"source": was.sample.unwrap().0, "name": "tone"}]), "{r}");
+        let confirm = |e: &mut Engine, t: TrackId, ids: serde_json::Value| {
+            e.execute("track.load_preset", &json!({"path": preset.to_string_lossy(), "tracks": [t.0], "use_sources": ids})).unwrap()
+        };
+        let r = confirm(&mut a, fresh, json!([was.sample.unwrap().0 + 1_000]));
+        assert!(instrument(&a, fresh).unwrap().sample.is_none() && unverified(&r), "another id confirms nothing: {r}");
+        let r = confirm(&mut a, fresh, json!([was.sample.unwrap().0]));
+        assert_eq!(instrument(&a, fresh), Some(was.clone()), "confirmed, the preset is whole: {r}");
+        assert!(r.get("missing_samples").is_none() && r.get("warning").is_none() && r.get("session_sources").is_none(), "{r}");
+        assert!(a.undo());
+        assert_eq!(instrument(&a, fresh).unwrap().sample, None);
         // Relinking on purpose keeps the preset's Sampler settings.
         a.execute("mix.sampler_load", &json!({"track": fresh.0, "path": wav.to_string_lossy()})).unwrap();
         let relinked = instrument(&a, fresh).unwrap();
@@ -540,6 +552,14 @@ mod tests {
         let r = load(&mut b, fresh);
         assert_eq!(instrument(&b, fresh).unwrap().sample, None, "other audio under that id doesn't stand in: {r}");
         assert!(unverified(&r), "{r}");
+        assert_eq!(r["session_sources"][0]["name"], "other", "it is offered by its own name: {r}");
+
+        // A session with nothing under that id has nothing to offer.
+        let mut c = Engine::default();
+        c.execute("track.new", &json!({"kind": "midi"})).unwrap();
+        let only = c.session().tracks.last().unwrap().id;
+        let r = confirm(&mut c, only, json!([was.sample.unwrap().0]));
+        assert!(instrument(&c, only).unwrap().sample.is_none() && unverified(&r) && r.get("session_sources").is_none(), "{r}");
         let _ = std::fs::remove_dir_all(d);
     }
 

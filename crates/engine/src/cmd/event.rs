@@ -723,26 +723,31 @@ fn quantize(e: &mut Engine, p: &Value) -> Result<Value> {
     Ok(reply)
 }
 
-/// Quantizes the notes of a clip to the session's beat: the grid counts from the start of the bar the clip begins in, as
-/// a clip can begin anywhere in a bar after a split, a trim or a recording. One that begins less than half a grid step
-/// ahead of a bar counts from that bar. A note the grid would take out of the clip, before its start or where it does not
-/// play, stays where it is, and so do the notes the clip hides past its end. Returns how many notes that play stayed.
-fn quantize_in_clip(notes: &mut [soundcraft_midi::Note], clip: ClipPlace, tempo: &TempoMap, sr: SampleRate, opts: &QuantizeOptions) -> usize {
-    let start = tempo.samples_to_ticks(clip.range.start, sr);
+/// How far into the quantize grid a clip that begins at tick `start` is. The grid counts from the start of the bar the clip
+/// begins in, as a clip can begin anywhere in a bar after a split, a trim or a recording. One that begins less than half a
+/// grid step ahead of a bar counts from that bar.
+pub(crate) fn ticks_into_grid(tempo: &TempoMap, start: i64, grid: i64) -> i64 {
     let bar = tempo.bar_beat_at_tick(start).bar;
     let next = tempo.bar_start_tick(bar.saturating_add(1));
     let (into_bar, to_next) = (start.saturating_sub(tempo.bar_start_tick(bar)), next.saturating_sub(start));
     // Counted from the next bar the clip begins before 0, where notes can't be: two steps on, the grid is the same.
-    let into_bar = if to_next < into_bar.min(opts.grid_ticks / 2) { opts.grid_ticks.saturating_mul(2).saturating_sub(to_next) } else { into_bar };
+    if to_next < into_bar.min(grid / 2) { grid.saturating_mul(2).saturating_sub(to_next) } else { into_bar }
+}
+
+/// Quantizes the notes of a clip to the session's beat, on the grid of [`ticks_into_grid`]. A note the grid would take out
+/// of the clip, before its start or where it does not play, stays where it is, and so do the notes the clip hides past its
+/// end. Returns how many notes that play stayed.
+fn quantize_in_clip(notes: &mut [soundcraft_midi::Note], clip: ClipPlace, tempo: &TempoMap, sr: SampleRate, opts: &QuantizeOptions) -> usize {
+    let into_grid = ticks_into_grid(tempo, tempo.samples_to_ticks(clip.range.start, sr), opts.grid_ticks);
     let plays = |n: &soundcraft_midi::Note| clip.plays(n.start, tempo, sr);
     let before = notes.to_vec();
     for n in notes.iter_mut() {
-        n.start = n.start.saturating_add(into_bar);
+        n.start = n.start.saturating_add(into_grid);
     }
     soundcraft_midi::ops::quantize(notes, opts);
     let mut stayed = 0;
     for (n, old) in notes.iter_mut().zip(&before) {
-        n.start = n.start.saturating_sub(into_bar);
+        n.start = n.start.saturating_sub(into_grid);
         let played = plays(old);
         // As the mixer does, a note before the clip's start plays at it; a grid line there is outside the clip all the same.
         if !played || n.start < 0 || !plays(n) {

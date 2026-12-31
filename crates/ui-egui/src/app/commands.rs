@@ -1,10 +1,11 @@
+use super::audio::unread_settings_status;
 use super::{HashMap, SoundApp, TrackId, Value, bounce, menus, midi_editor};
 use soundcraft_engine::cmd::{INSERT_SECTIONS, groups_suspended, send_level_target, send_slot_target};
 use soundcraft_model::Session;
 
 /// Whether command `id` saves or renders what the hosted plugins are set to.
 /// Track Bounce only renders built-ins. Capturing hosted state would edit the session even on refusal.
-fn stores_plugin_settings(id: &str) -> bool {
+pub(crate) fn stores_plugin_settings(id: &str) -> bool {
     id.starts_with("session.save")
         || id.starts_with("file.bounce")
         || matches!(id, "file.export_selected_tracks_as_session" | "track.save_preset" | "track.commit")
@@ -78,8 +79,10 @@ impl SoundApp {
         // Stop's take is a step of its own: an edit, Undo or Redo after it must find it placed. An
         // edit that took its track away would otherwise lose the take, and its file.
         let edits = matches!(id, "edit.undo" | "edit.redo") || soundcraft_engine::find_command(id).is_some_and(|c| c.undoable);
-        if replacing || edits || ["session.save", "file.bounce", "file.export", "edit.copy"].iter().any(|p| id.starts_with(p)) {
+        if replacing || edits || ["session.save", "file.bounce", "file.export", "track.bounce", "edit.copy"].iter().any(|p| id.starts_with(p)) {
             self.settle_take_tail();
+            // A long take the tail left is finished on a thread: it is waited for too.
+            self.finish_waiting_pass();
         }
     }
 
@@ -456,7 +459,14 @@ impl SoundApp {
         self.apply_last_editor_edits();
         let failed = self.capture_plugin_states_checked();
         self.keep_replaced_states(before);
-        if self.engine.plugin_slots_moved(id, params).iter().any(|k| failed.contains(k)) {
+        // (One that isn't asked any more goes with its last known settings if nobody touched it, and the reply says so.)
+        let mut unread = self.engine.plugin_slots_moved(id, params);
+        unread.retain(|k| failed.contains(k) && !self.goes_as_last_known(*k));
+        if let Some(why) = self.refused_unasked(&unread) {
+            self.ui.say(why.clone());
+            return Err(why);
+        }
+        if !unread.is_empty() {
             let why = if widens {
                 "couldn't read the current settings of the track's plugins, so nothing was inserted"
             } else if id.ends_with("_preset") {
@@ -485,6 +495,29 @@ impl SoundApp {
         let _ = self.engine.execute_merged("track.comments", &params, &format!("comments:{}", track.0));
     }
 
+    /// Adds to the status line and to a command's reply which plugins weren't asked for their settings: what was saved,
+    /// rendered or moved has older ones. Said last, after what the command itself said: the status line was `before` it.
+    pub(crate) fn tell_unasked_settings(&mut self, id: &str, before: &str, reply: &mut Value) {
+        let named = self.take_unasked();
+        let Some(mut old) = unread_settings_status(&named) else { return };
+        // Saved on the way out: the session stays open once for these plugins, or nobody could read it. Not again: one
+        // that keeps changing would hold it open for good. (Another command can run while Save As waits for a name.)
+        let saved = matches!(id, "session.save" | "session.save_as");
+        if saved && named.iter().any(|n| !self.stayed_open_for.contains(n)) && self.dialogs.stay_after_save() {
+            self.stayed_open_for.extend(named);
+            old = format!("{old} {}", crate::localization::text("The session was saved and is still open."));
+        }
+        let said = if self.ui.status == before || self.ui.status.is_empty() { old.clone() } else { format!("{} {old}", self.ui.status) };
+        if saved {
+            // Out of date once a later save has them.
+            self.save_note = Some(said.clone());
+        }
+        self.ui.say(said);
+        if let Some(reply) = reply.as_object_mut() {
+            reply.insert("unread_plugin_settings".into(), Value::from(old));
+        }
+    }
+
     /// Run a command; errors go to the status line, and screen readers hear them. Returns the result.
     pub fn run(&mut self, id: &str, params: Value) -> Result<Value, String> {
         let revision = self.engine.revision;
@@ -506,7 +539,11 @@ impl SoundApp {
                     Ok(result)
                 }
             }
-            err => err,
+            err => {
+                // Refused: nothing was made again with older settings.
+                self.unasked.clear();
+                err
+            }
         };
         if revision != self.engine.revision {
             self.audio_health_report = None;
@@ -567,6 +604,10 @@ impl SoundApp {
         let unstored = self.capture_plugin_states_of(&slots, rewidens);
         // Also when the change is refused below: what was stored is then what the next try finds.
         self.keep_replaced_states(before);
+        if rewidens && let Some(why) = self.refused_unasked(&unstored) {
+            self.ui.say(why.clone());
+            return Err(why);
+        }
         if rewidens && !unstored.is_empty() {
             let why = "couldn't store the plugins' current settings, so the width wasn't changed";
             self.ui.say(crate::localization::text(why).to_string());
@@ -629,12 +670,16 @@ impl SoundApp {
         if !releasing_audition && let Some(result) = bounce::publication_command(self, id) {
             return result;
         }
+        self.finish_waiting_pass_for(id);
         self.finish_picks_for(id)?;
         // A command that names a plugin needs to know it, and answers with how it went: it waits for the plugin's try. The
         // window's own picks come here only after it (`pick_tried`).
         let names_one = command_names_hosted_plugin(id, &params);
         let _wait = names_one.then(|| soundcraft_mix::TryWaiting::set(true));
         self.add_timeline_width(id, &mut params);
+        if !releasing_audition && crate::work::refuses(self, id) {
+            return Err(self.ui.status.clone());
+        }
         midi_editor::patterns::name_open_clip(self, id, &mut params);
         if matches!(id, "session.new" | "session.open" | "session.close" | "session.revert" | "session.recovery.open")
             && bounce::refuses_session_switch(self)
@@ -653,6 +698,7 @@ impl SoundApp {
         }
         if crate::export::is_detached(id) {
             self.settle_take_tail();
+            self.finish_waiting_pass();
             return self.run_detached_export(id, &params);
         }
         self.count_device_inputs(id, &params);
@@ -667,9 +713,11 @@ impl SoundApp {
         }
         let replacing = matches!(id, "session.new" | "session.open" | "session.close" | "session.revert");
         self.settle_take_tail_for(id, replacing);
+        let status_before = self.ui.status.clone();
         let stored = self.store_moved_plugin_states(id, &params)?;
         let mut unread = Vec::new();
-        if !stored && stores_plugin_settings(id) {
+        // (not when its result from the background waits: a session changed now would cost that)
+        if !stored && !self.engine.has_offer(id) && stores_plugin_settings(id) {
             // Third-party plugins keep state the session can't see: store it first, so it is
             // saved and heard however the command was reached. An edit made in a plugin's editor
             // since the last poll is taken first, or a queued older value would be stored beside
@@ -782,6 +830,7 @@ impl SoundApp {
                 self.say_warning(id, &v);
                 self.follow_solo_mode_after(id, &v);
                 if id == "app.quit" {
+                    crate::work::cancel(self);
                     self.request_quit();
                     // Only a quit sent by a request keeps unsaved work: `control` sets this again after.
                     self.quit_keeps_work = false;
@@ -789,6 +838,7 @@ impl SoundApp {
                 if id == "options.scrolling" {
                     // Re-selecting a scrolling mode resumes the playhead follow.
                     self.edit_layout.follow_hold = false;
+                    self.midi.resume_follow();
                 }
                 if id == "view.zoom_toggle_cancel" && v["canceled"] == true {
                     self.edit_layout.forget_zoom_back();
@@ -818,10 +868,12 @@ impl SoundApp {
                 }
                 self.follow_record_changes(id, &v);
                 self.mix_find.follow(self.engine.session());
+                self.tell_unasked_settings(id, &status_before, &mut v);
                 Ok(v)
             }
             Err(e) => {
                 self.keep_waiting_take(replacing, waiting_take);
+                self.unasked.clear();
                 self.show_command_error(id, &e);
                 log::warn!("{id}: {e}");
                 Err(e.to_string())

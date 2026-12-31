@@ -536,6 +536,10 @@ impl<'a> ClipsRender<'a> {
     /// Adds the next `n` samples to `out`, clip after clip: a sum of floats depends on its order.
     fn add_next(&mut self, out: &mut [Vec<f32>], n: usize) {
         let (from, to) = (self.done, self.done + n);
+        if !super::on_audio_thread() {
+            // What each clip reads from disk stays for the next block, as in the mixer.
+            super::stream::next_render_round();
+        }
         for ClipRender { clip, how } in &mut self.clips {
             if let ClipState::Plain(step) = how {
                 *step = render_clip_part(self.s, clip, self.start, self.len, Part { samples: from..to, step: *step, hint: true }, out);
@@ -633,6 +637,10 @@ fn pre_fader_session(s: &Session, track: TrackId) -> (Session, Option<BusId>) {
             t.mixer.vca = None;
         } else {
             t.inactive = true;
+            // Not heard, so its plugins needn't be made either: a hosted one takes long to load, and may only be
+            // made on the main thread.
+            t.mixer.inserts.iter_mut().for_each(|i| *i = None);
+            t.instrument = None;
         }
     }
     (solo, bus)
@@ -675,6 +683,12 @@ impl PreFaderRender {
 
     fn channels(&self) -> usize {
         if self.mono { 1 } else { source_channels(&self.solo, self.bus) }
+    }
+
+    /// How many plugins it made.
+    #[cfg(test)]
+    pub(crate) fn plugin_count(&self) -> usize {
+        self.render.eng.strips.values().map(|s| s.plugins.iter().flatten().count() + usize::from(s.instrument.is_some())).sum()
     }
 
     /// The next samples of the range, as [`RangeRender::next_block`] gives them.

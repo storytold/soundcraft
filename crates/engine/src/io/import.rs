@@ -242,16 +242,42 @@ pub(crate) fn begin_rendered() -> usize {
 /// back, leaves nothing that plays what it rendered: those files are removed. One that worked
 /// keeps its files, unless a command it ran inside fails later.
 pub(crate) fn end_rendered(mark: usize, failed: bool) {
-    let files = RENDERED.with_borrow_mut(|r| {
+    let mut files = take_rendered(mark);
+    if !failed {
+        // The command this one ran in, if any, answers for them now.
+        RENDERED.with_borrow_mut(|r| {
+            if r.running > 0 {
+                r.files.append(&mut files.0);
+            }
+        });
+        files.keep();
+    }
+}
+
+/// Ends the command that began at `mark`, giving the files it wrote.
+pub(crate) fn take_rendered(mark: usize) -> RenderedFiles {
+    RenderedFiles(RENDERED.with_borrow_mut(|r| {
         r.running = r.running.saturating_sub(1);
-        let mark = if failed { mark.min(r.files.len()) } else { r.files.len() };
-        let files = r.files.split_off(mark);
-        if r.running == 0 {
-            r.files.clear();
-        }
-        files
-    });
-    files.iter().for_each(|f| super::remove_written(f));
+        r.files.split_off(mark.min(r.files.len()))
+    }))
+}
+
+/// Files rendered for a session that doesn't use them yet: removed when this is dropped, unless
+/// they are kept.
+#[derive(Debug)]
+pub(crate) struct RenderedFiles(Vec<PathBuf>);
+
+impl RenderedFiles {
+    /// The session uses them now.
+    pub(crate) fn keep(mut self) {
+        self.0.clear();
+    }
+}
+
+impl Drop for RenderedFiles {
+    fn drop(&mut self) {
+        self.0.iter().for_each(|f| super::remove_written(f));
+    }
 }
 
 /// Audio a command renders for the session, at the session's rate.
@@ -283,17 +309,30 @@ pub(crate) fn render_audio(s: &Session, folder: Option<&RenderFolder>, r: &Rende
     if let Some(audio) = render_to_file(s, folder, r)? {
         return Ok(audio);
     }
-    let mut channels: Vec<Vec<f32>> = (0..r.channels).map(|_| Vec::with_capacity(r.frames)).collect();
-    (r.run)(&mut |block, n| {
-        for (c, b) in channels.iter_mut().zip(block) {
-            c.extend_from_slice(b.get(..n).unwrap_or(b));
-        }
-        Ok(())
-    })?;
+    let channels = collect_blocks(r.channels, r.frames, r.run)?;
     if channels.iter().any(|c| c.len() != r.frames) {
         return Err(wrong_length(r));
     }
     Ok(RenderedAudio::Memory(AudioBuffer { sample_rate: s.sample_rate.hz(), channels }))
+}
+
+/// All the audio `run` hands over, in memory.
+pub(super) fn collect_blocks(channels: usize, frames: usize, run: impl FnOnce(&mut RenderOut) -> Result<()>) -> Result<Vec<Vec<f32>>> {
+    let mut all: Vec<Vec<f32>> = (0..channels).map(|_| Vec::with_capacity(frames)).collect();
+    let mut done = 0usize;
+    run(&mut |block, n| {
+        for (c, b) in all.iter_mut().zip(block) {
+            c.extend_from_slice(b.get(..n).unwrap_or(b));
+        }
+        done = done.saturating_add(n);
+        go_on(done, frames)
+    })?;
+    Ok(all)
+}
+
+/// Says that `done` of `all` frames are rendered, and stops the render when it was cancelled.
+pub(crate) fn go_on(done: usize, all: usize) -> Result<()> {
+    if soundcraft_dsp::follow::at(done, all) { Ok(()) } else { Err(EngineError::Io("cancelled".into())) }
 }
 
 /// [`render_audio`] when the result belongs in a file. `None` when it doesn't, or when the file
@@ -415,7 +454,8 @@ fn store_rendered(
         sink.write(block, n).map_err(|why| {
             full = Some(why.clone());
             EngineError::Io(why)
-        })
+        })?;
+        go_on(frames, r.frames)
     });
     if let Some(why) = full {
         return Err(io(why));
@@ -1495,8 +1535,9 @@ pub fn load_sampler_bytes(e: &mut Engine, track: TrackId, name: &str, bytes: &[u
 
 /// Resolve each movie referenced by the session file `session` ([`stored_path`]): keep the
 /// resolved path when its file exists, else look for a file of the same name next to the session
-/// (moved projects) and relink. A movie whose stored path is refused, or resolves to a file that
-/// is not there, and has no such copy is marked offline. Returns the movies still missing.
+/// (moved projects) and relink, if it is the same movie ([`same_movie`]). A movie whose stored path is
+/// refused, or resolves to a file that is not there, and has no such copy is marked offline. Returns
+/// the movies still missing.
 pub fn relink_videos(s: &mut Session, session: &Path) -> Vec<String> {
     relink_videos_saved_to(s, session, None)
 }
@@ -1518,25 +1559,107 @@ pub(crate) fn relink_videos_saved_to(s: &mut Session, session: &Path, origin: Op
             continue;
         }
         let name = Path::new(&v.path).file_name().map(PathBuf::from).unwrap_or_default();
-        let near = [session_dir.join(&name), session_dir.join("Video Files").join(&name)]
-            .into_iter()
-            .find(|c| !name.as_os_str().is_empty() && file_found(c));
-        match (near, p) {
+        let mut near = [session_dir.join(&name), session_dir.join("Video Files").join(&name)];
+        let named = near.iter_mut().filter(|c| !name.as_os_str().is_empty() && file_found(c));
+        let mut other = None;
+        let mut same = None;
+        for c in named {
+            if same_movie(v, c) {
+                same = Some(std::mem::take(c));
+                break;
+            }
+            other.get_or_insert_with(|| std::mem::take(c));
+        }
+        let other = other.map(|c: PathBuf| format!("{} doesn't match this movie", c.display()));
+        match (same, p) {
             (Some(c), _) => v.path = c.to_string_lossy().into_owned(),
             // The movie is gone: mark it offline, so the Video track never opens the stored
             // string (which the working directory would resolve). The string itself is kept as
             // stored, so saving does not swap a path relative to the session for this folder's.
             (None, Ok(p)) => {
-                missing.push(format!("{} (video)", p.display()));
-                v.offline = Some("file not found".into());
+                if let Some(other) = other {
+                    let why = format!("file not found, and {other}");
+                    missing.push(format!("{} (video): {why}", p.display()));
+                    v.offline = Some(why);
+                } else {
+                    missing.push(format!("{} (video)", p.display()));
+                    v.offline = Some("file not found".into());
+                }
             }
             (None, Err(why)) => {
+                let why = other.map_or_else(|| why.clone(), |other| format!("{why}; {other}"));
                 missing.push(format!("{} (video): {why}", v.path));
                 v.offline = Some(why);
             }
         }
     }
     missing
+}
+
+/// Whether the file at `path` has the picture size, frame rate and length the session keeps of `movie`: another movie
+/// can have the same file name. The codec may differ, as in a copy converted for editing. A session that keeps no size
+/// or length can't tell, so any file of the name will do.
+#[cfg(not(target_arch = "wasm32"))]
+fn same_movie(movie: &soundcraft_model::VideoSource, path: &Path) -> bool {
+    if movie.width == 0 || movie.height == 0 || movie.frame_rate <= 0.0 || movie.duration <= 0.0 {
+        return true;
+    }
+    let Ok(file) = super::open_read(path) else { return false };
+    let Ok(found) = soundcraft_video::Movie::open_source(Arc::new(file)) else { return false };
+    same_picture(movie, found.info())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn same_picture(movie: &soundcraft_model::VideoSource, found: &soundcraft_video::MovieInfo) -> bool {
+    let long = |secs: f64| (secs - movie.duration).abs() < 0.5 / movie.frame_rate;
+    (found.width, found.height) == (movie.width, movie.height)
+        // A file that counts in 1/600 s gives 24 for 23.976, 0.1 % more. The length tells a real 24 from it.
+        && (found.frame_rate - movie.frame_rate).abs() < movie.frame_rate * 0.002
+        // macOS holds the last picture of an H.264 copy for some frames, as many as it reorders. Counting the pictures
+        // leaves that out.
+        && (long(found.duration) || long(found.frame_count as f64 / found.frame_rate))
+}
+
+/// The browser has no files beside a session.
+#[cfg(target_arch = "wasm32")]
+fn same_movie(_: &soundcraft_model::VideoSource, _: &Path) -> bool {
+    true
+}
+
+#[cfg(test)]
+mod movie_tests {
+    use super::*;
+
+    /// A converted copy can measure a little differently and is still the same movie. Another cut, or the film at 24
+    /// frames a second instead of 23.976, is not.
+    #[test]
+    fn a_copy_that_measures_a_little_differently_is_the_same_movie() {
+        // One minute at 23.976.
+        let film = 24_000.0 / 1_001.0;
+        let mut found = soundcraft_video::probe(&soundcraft_video::synth::h264_mp4(30, 10).unwrap()).unwrap();
+        (found.frame_rate, found.frame_count, found.duration) = (film, 1_440, 1_440.0 / film);
+        let movie = soundcraft_model::VideoSource {
+            id: SourceId(1),
+            name: "picture".into(),
+            path: "picture.mov".into(),
+            width: found.width,
+            height: found.height,
+            frame_rate: found.frame_rate,
+            duration: found.duration,
+            codec: "prores".into(),
+            offline: None,
+        };
+        let with = |frame_rate: f64, frame_count: usize, duration: f64| {
+            let mut copy = found.clone();
+            (copy.frame_rate, copy.frame_count, copy.duration) = (frame_rate, frame_count, duration);
+            same_picture(&movie, &copy)
+        };
+        assert!(with(film, 1_440, found.duration));
+        assert!(with(24.0, 1_440, found.duration), "counted in 1/600 s, the rate reads as 24");
+        assert!(with(film, 1_440, found.duration + 2.0 / film), "the last picture is held for two more frames");
+        assert!(!with(film, 1_441, 1_441.0 / film), "one frame longer");
+        assert!(!with(24.0, 1_440, 60.0), "the same film at 24");
+    }
 }
 
 #[cfg(test)]
