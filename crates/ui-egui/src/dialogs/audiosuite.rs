@@ -24,6 +24,10 @@ pub(super) fn audiosuite_window(app: &mut SoundApp, ctx: &egui::Context) {
         let mut params: std::collections::BTreeMap<String, f32> = ui.ctx().memory(|m| m.data.get_temp(key)).unwrap_or_default();
         if let Some(info) = soundcraft_dsp::plugin_info(&process) {
             for p in info.params {
+                params.entry(p.id.to_string()).or_insert(p.default);
+            }
+            let before = params.clone();
+            for p in info.params {
                 let v = params.entry(p.id.to_string()).or_insert(p.default);
                 let mut wide = f64::from(*v);
                 crate::widgets::FineSlider::new(&mut wide, f64::from(p.min)..=f64::from(p.max))
@@ -32,6 +36,8 @@ pub(super) fn audiosuite_window(app: &mut SoundApp, ctx: &egui::Context) {
                     .show(ui);
                 *v = wide as f32;
             }
+            let moved: Vec<(String, f32)> = params.iter().filter(|(k, v)| before.get(*k) != Some(v)).map(|(k, v)| (k.clone(), *v)).collect();
+            params.extend(soundcraft_dsp::linked_sides(&process, &moved, |id| before.get(id).copied()));
         } else {
             match process.as_str() {
                 "normalize" => {
