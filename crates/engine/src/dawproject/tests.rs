@@ -313,3 +313,12 @@ fn audio_that_turns_out_damaged_is_named_and_the_rest_comes_in() {
     assert_eq!(e.session().tracks[0].clips().len(), 1);
     assert!(warnings(&report)[0].starts_with("Audio files that can't be read, with their clips: bad.flac"), "{report}");
 }
+
+#[test]
+fn endless_clips_over_each_other_are_refused() {
+    let clips = clip(0.0, 4.0, "a.wav", r#"fadeTimeUnit="beats" fadeInTime="4""#).repeat(5_000);
+    let f = Fixture::new(&xml(r#"<Track contentType="audio" id="v" name="Vox"/>"#, &lane("v", &clips), ""), &[("a.wav", &wav(48_000, 1, 2.0, 0.5))]);
+    let mut e = empty();
+    let why = e.execute("file.import_dawproject", &f.params()).unwrap_err().to_string();
+    assert!(why.contains("over each other") && e.session().tracks.is_empty(), "{why}");
+}

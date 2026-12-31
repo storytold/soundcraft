@@ -25,6 +25,8 @@ const MAX_AUDIO_BYTES: u64 = 2 << 30;
 const LIMITS: SeekableLimits = SeekableLimits { max_entries: 100_000, max_metadata_bytes: 64 << 20, max_total_bytes: 16 << 30 };
 /// Clip gain and faders in dB, as the session holds them.
 const GAIN_DB: (f32, f32) = (-144.0, 36.0);
+/// How often a clip may be compared with one it lies over, all together: far more than any song asks.
+const MAX_OVERLAPS: usize = 10_000_000;
 const FADER_DB: (f32, f32) = (-144.0, 12.0);
 
 fn bad(message: impl Into<String>) -> EngineError {
@@ -282,7 +284,7 @@ pub fn import_into(engine: &Engine, params: &Value, offered: Option<DawprojectRe
         let id = crate::io::add_source_audio(&mut target, name, audio, None, format);
         sources.insert(file, id);
     }
-    let mut add = Adding { song: &song, sources, session: target, new_session, ids: HashMap::new(), notes };
+    let mut add = Adding { song: &song, sources, session: target, new_session, ids: HashMap::new(), overlaps: 0, notes };
     for index in &picked {
         add.track(*index)?;
     }
@@ -311,13 +313,16 @@ fn read_audio(
 ) -> Result<Vec<Audio>> {
     let rate = rate.hz();
     let mut held = 0u64;
+    let too_much = || bad("the song's audio exceeds the import memory limit; select fewer tracks");
     for f in found.values() {
         let samples = (u128::from(f.frames) * u128::from(rate)).div_ceil(u128::from(f.rate)) * u128::from(f.channels);
         held = held.saturating_add(u64::try_from(samples).unwrap_or(u64::MAX));
     }
     if held > crate::io::MAX_IMPORT_SAMPLES as u64 {
-        return Err(bad("the song's audio exceeds the import memory limit; select fewer tracks"));
+        return Err(too_much());
     }
+    // Counted again as it comes in: a file beside the project can have grown since.
+    let mut held = 0;
     let (mut audio, mut read) = (Vec::new(), HashSet::new());
     for file in files(&project.song, picked) {
         let Some(f) = found.get(&file).filter(|_| read.insert(file.clone())) else { continue };
@@ -337,6 +342,10 @@ fn read_audio(
                 continue;
             }
         };
+        held += decoded.buffer.channels.iter().map(|c| c.len()).sum::<usize>();
+        if held > crate::io::MAX_IMPORT_SAMPLES {
+            return Err(too_much());
+        }
         if f.rate != rate {
             notes.add("Converted to the session's sample rate", format!("{} from {} Hz", file.path, f.rate));
         }
@@ -353,6 +362,8 @@ struct Adding<'a> {
     new_session: bool,
     /// The tracks made so far, by their place in the song.
     ids: HashMap<usize, TrackId>,
+    /// See [`MAX_OVERLAPS`].
+    overlaps: usize,
     notes: Notes,
 }
 
@@ -455,6 +466,10 @@ impl Adding<'_> {
                 self.notes.add("Left out: Clips that lie outside their file or are shorter than a sample", &*c.name);
                 continue;
             };
+            self.overlaps += sounding.len();
+            if self.overlaps > MAX_OVERLAPS {
+                return Err(bad("too many clips lie over each other"));
+            }
             sounding.retain(|i| clips.get(*i).is_some_and(|before| before.end() > clip.start));
             for i in &sounding {
                 let Some(before) = clips.get_mut(*i) else { continue };
