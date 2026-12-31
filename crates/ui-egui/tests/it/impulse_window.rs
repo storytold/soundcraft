@@ -222,6 +222,18 @@ fn a_true_stereo_set_dropped_together_becomes_one_response() {
     let pad = s.track_by_name("Pad").unwrap().id;
     let line = soundcraft_ui_egui::panels::impulse_window::response_line(app, pad, &reverb);
     assert_eq!(line, "hall · 0.50 s · true stereo (LL, LR, RL, RR) · 48.0 kHz");
+    // No file of the set is still waited for: the next import is heard at once.
+    let other = dir.join("speech.wav");
+    part(&other, 48_000);
+    soundcraft_ui_egui::import::start(h.state_mut(), json!({"path": other}));
+    for _ in 0..2000 {
+        step(&mut h);
+        if h.state().ui.status == "Imported speech.wav" {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert_eq!(h.state().ui.announcement, "Imported speech.wav");
     let _ = std::fs::remove_dir_all(dir);
 }
 
