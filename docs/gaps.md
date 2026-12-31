@@ -207,7 +207,7 @@ When you close a gap, delete its entry (or shrink it) in the same PR, and bump t
   the clip walk the instrument path uses, on the shared MIDI output worker
   (`crates/playback/src/sync_output.rs`, `track_midi.rs`). MIDI Track Offsets and delay
   compensation apply; start and locate chase controllers and programs; Stop sends Note-Offs,
-  pedal up and All Notes Off; MIDI-track mute, solo and mute automation silence the output;
+  pedal up and All Notes Off; mute, solo and mute automation, also of a VCA Master, silence the output;
   All MIDI Notes Off reaches the ports; routing changes while playing lift a pedal left behind
   and chase the arriving track; a missing port reads "unavailable" on the selector and in the
   status line, with its tracks named, and an unplugged port is noticed and reopened. User guide:
@@ -216,7 +216,7 @@ When you close a gap, delete its entry (or shrink it) in the same PR, and bump t
   software synth, and on Linux to an ALSA sequencer client (`aseqdump`); no hardware synth on
   Linux yet.
 - **Missing:** MIDI Thru to external gear, note chasing, a default program and bank per track,
-  several destinations per track, MIDI mute and solo on instrument tracks, the Global MIDI
+  several destinations per track, a separate MIDI mute and solo on instrument tracks, the Global MIDI
   Playback Offset, MIDI clock/MTC out, loop and merge recording (a MIDI take replaces what it covers; a loop pass piles every
   pass into one clip), audition from the MIDI editor (`midi_editor.rs:288`), MIDI
   input on FreeBSD and the web. `setup.midi_input_devices` switches the devices in the app. Setup › MIDI › MIDI Studio opens Audio MIDI Setup
