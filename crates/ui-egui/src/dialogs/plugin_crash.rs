@@ -6,13 +6,15 @@ use egui::{Align2, vec2};
 use soundcraft_dsp::plugin_activity::{Action, Note};
 
 /// Show the notices of the last crash, one at a time, then open the files that waited for them.
-pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
+/// `esc_taken` when a dialog, Preferences or Search was open in this pass: an Esc then closes that one.
+pub fn show(app: &mut SoundApp, ctx: &egui::Context, esc_taken: bool) {
     let Some(note) = app.plugin_crash_notices.first().cloned() else {
         open_waiting(app);
         return;
     };
     let mut open = true;
-    let mut seen = crate::framework::escape_pressed(ctx);
+    // Taken, so the question a waiting session may ask in this pass doesn't get the same Escape.
+    let mut seen = !esc_taken && crate::framework::take_escape(ctx);
     egui::Window::new(egui::RichText::new(crate::localization::text("SoundCraft Closed Unexpectedly")).font(bold(13.0)))
         .id(egui::Id::unique("SoundCraft Closed Unexpectedly"))
         .open(&mut open)

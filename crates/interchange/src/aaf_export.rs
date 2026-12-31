@@ -627,7 +627,7 @@ pub fn build_with_frames(session: &Session, only: Option<&[TrackId]>, source_fra
                 b.missing.add("MIDI, instrument and video tracks were left out", &track.name)
             }
             TrackKind::Aux | TrackKind::Master | TrackKind::Vca => b.missing.add("Aux, master and VCA tracks were left out", &track.name),
-            TrackKind::Folder => b.missing.add("Folder tracks were left out", &track.name),
+            TrackKind::Folder | TrackKind::BasicFolder => b.missing.add("Folder tracks were left out", &track.name),
         }
     }
     // An AAF sequence holds at least one segment: a track without clips is silence as long as the longest track.

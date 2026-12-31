@@ -24,8 +24,8 @@ const INSTRUCTIONS: &str = "SoundCraft is a digital audio workstation (Pro Tools
 command: call `list_commands` to discover ids and their params, then `execute` (or `batch`). Positions are samples \
 (integers), `{\"seconds\": x}`, or time strings like \"bars_beats:5|1|000\" / \"0:12.500\". MIDI ticks are 960 per quarter \
 note (3840 per 4/4 bar). Tracks are referenced by id \
-or name. Verify your work with `inspect_session` (tracks, clips, mixer, automation, markers, selection). Programmatic \
-calls never open dialogs. Tools marked APP_ONLY need the open SoundCraft window (plain `soundcraft-cli mcp` while SoundCraft lets agents in: without the suite's AI-MCP flag, Let AI agents use this window and Allow Agent Control on Preferences › AI Agents; with it, the ArtCraft Launcher's Settings › AI agents switch). `agent_folders` says where files may be opened and saved.";
+or name. Verify your work with `inspect_session` (tracks, clips, mixer, automation, markers, key signatures, selection). Programmatic \
+calls never open dialogs. Tools marked APP_ONLY need the open SoundCraft window (plain `soundcraft-cli mcp` while SoundCraft lets agents in: without the suite's AI-MCP flag, Let AI agents use this window and Allow Agent Control on Settings › AI Agents; with it, the ArtCraft Launcher's Settings › AI agents switch). `agent_folders` says where files may be opened and saved.";
 
 struct SoundcraftTools<B: Backend> {
     backend: B,
@@ -79,7 +79,7 @@ pub fn tool_definitions() -> Vec<Value> {
         tool(
             "inspect_session",
             "Inspect Session",
-            "The whole session as JSON: tracks (clips, inserts, sends, automation), busses, markers, groups, selection, transport.",
+            "The whole session as JSON: tracks (clips, inserts, sends, automation), busses, markers, groups, selection, transport. Both summary and full include key_signatures, a list of {at, key} entries ordered by sample position.",
             json!({"detail": {"type": "string", "enum": ["summary", "full"]}}),
             &[],
             Effect::ReadOnly,
@@ -103,6 +103,10 @@ pub fn tool_definitions() -> Vec<Value> {
                     "enum": [16, 24, 32, "16", "24", "32", "32f"],
                     "description": "Session bit depth: 16, 24, or 32 (float, also \"32f\"). Left out, a blank or demo session is 24-bit and a saved template keeps its own depth.",
                 },
+                "replace": {
+                    "type": "boolean",
+                    "description": "true to discard unsaved changes in the open session. Without it, a session with unsaved changes is kept and the call is refused.",
+                },
             }),
             &[],
             // A saved template is a session file read from disk, as `open_session` reads one.
@@ -119,7 +123,7 @@ pub fn tool_definitions() -> Vec<Value> {
         tool(
             "save_session",
             "Save Session",
-            "Save the session (path required the first time; replace: true to save over another existing file).",
+            "Save the session (path required the first time; replace: true to save over another existing file, or over this one when it was changed outside this session).",
             json!({"path": {"type": "string"}, "replace": {"type": "boolean"}}),
             &[],
             Effect::Files,

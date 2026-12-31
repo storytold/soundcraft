@@ -6,7 +6,8 @@ use super::layout::{sample_at, x_of};
 use super::tracks::FolderPreview;
 use super::{Gesture, Pos2, Rect, Samples, Session, SoundApp, Spot, Stroke, StrokeKind, Tokens, Tool, Track, TrackId, Ui, json, pos2, rgb};
 use soundcraft_engine::cmd::folder_block as engine;
-use soundcraft_model::ClipId;
+use soundcraft_engine::edit::{Moving, TimeCtx, landing, limited_move};
+use soundcraft_model::{ClipContent, ClipId};
 use soundcraft_time::Range;
 
 /// How near a block's edge a press takes the edge, as on a clip.
@@ -59,18 +60,24 @@ impl BlockDrag {
 
     /// The block's clips where the release leaves them: each one's track and range.
     fn landing(&self, s: &Session) -> Vec<(TrackId, Range)> {
-        let trimmed = match self.part {
-            Part::Body => Vec::new(),
-            _ => engine::trimmed(s, &self.block, self.part == Part::Start, self.edge().saturating_add(self.by)).unwrap_or_default(),
-        };
-        let by = if self.part == Part::Body { self.by } else { 0 };
-        engine::clips_in(s, &self.block)
-            .into_iter()
-            .map(|(track, c)| {
-                let r = trimmed.iter().find(|t| t.id == c.id).unwrap_or(c).range();
-                (track, Range::new(r.start.saturating_add(by), r.end.saturating_add(by)))
-            })
-            .collect()
+        let clips = engine::clips_in(s, &self.block);
+        if self.part == Part::Body {
+            let (origin, by) = limited_move(s, &self.block.clips, self.by, &[], None);
+            let time = TimeCtx::of(s);
+            return clips
+                .into_iter()
+                .map(|(track, clip)| {
+                    let moving = Moving {
+                        range: clip.range(),
+                        midi: matches!(clip.content, ClipContent::Midi { .. }),
+                        on_bars: s.track(track).is_some_and(|t| t.ticks_timebase),
+                    };
+                    (track, landing(time, moving, origin, by))
+                })
+                .collect();
+        }
+        let trimmed = engine::trimmed(s, &self.block, self.part == Part::Start, self.edge().saturating_add(self.by)).unwrap_or_default();
+        clips.into_iter().map(|(track, c)| (track, trimmed.iter().find(|t| t.id == c.id).unwrap_or(c).range())).collect()
     }
 }
 
@@ -113,8 +120,9 @@ fn hit(s: &Session, track: &Track, tl: Rect, lane: Rect, p: Pos2) -> Option<(eng
     })
 }
 
-/// Runs a closed folder's lane where the pointer is on a block. False leaves the press to the lane.
-pub(super) fn interaction(app: &mut SoundApp, ui: &Ui, resp: &egui::Response, track: &Track, lane: Rect, tl: Rect) -> bool {
+/// Runs a closed folder's lane where the pointer is on a block. False leaves the press to the lane. When a drag starts,
+/// `lane` and `s` are in the view of its press.
+pub(super) fn interaction(app: &mut SoundApp, ui: &Ui, resp: &egui::Response, track: &Track, lane: Rect, tl: Rect, s: &Session) -> bool {
     if let Some(Gesture::Block(d)) = app.gesture.as_ref().filter(|g| matches!(g, Gesture::Block(d) if d.folder == track.id)) {
         ui.ctx().set_cursor_icon(match d.part {
             Part::Body if d.copy => egui::CursorIcon::Copy,
@@ -130,28 +138,27 @@ pub(super) fn interaction(app: &mut SoundApp, ui: &Ui, resp: &egui::Response, tr
         return false;
     }
     let origin = if resp.drag_started() { ui.input(|i| i.pointer.press_origin()).unwrap_or(p) } else { p };
-    let s = app.engine.session_arc();
-    let Some((block, part)) = hit(&s, track, tl, lane, origin) else { return false };
+    let Some((block, part)) = hit(s, track, tl, lane, origin) else { return false };
     if resp.hovered() && app.gesture.is_none() {
         ui.ctx().set_cursor_icon(if part == Part::Body { egui::CursorIcon::Grab } else { egui::CursorIcon::ResizeHorizontal });
         let painter = ui.painter().with_clip_rect(lane.intersect(ui.clip_rect()));
-        outline(&painter, block_rect(&s, tl, lane, block.range));
+        outline(&painter, block_rect(s, tl, lane, block.range));
     }
     if resp.drag_started() {
         let refusal = match part {
-            Part::Body => engine::move_refusal(&s, &block),
-            Part::Start => engine::trimmed(&s, &block, true, block.range.start).err(),
-            Part::End => engine::trimmed(&s, &block, false, block.range.end).err(),
+            Part::Body => engine::move_refusal(s, &block),
+            Part::Start => engine::trimmed(s, &block, true, block.range.start).err(),
+            Part::End => engine::trimmed(s, &block, false, block.range.end).err(),
         };
         if let Some(why) = refusal {
             refuse_drop(app, crate::localization::error_text(why));
         } else {
-            let (clips, grab_at) = (places(&s, &block), sample_at(&s, tl, origin.x).max(0));
+            let (clips, grab_at) = (places(s, &block), sample_at(s, tl, origin.x).max(0));
             app.gesture = Some(Gesture::Block(BlockDrag { folder: track.id, block, clips, part, grab_at, by: 0, copy: false }));
             ui.ctx().request_repaint();
         }
     } else if resp.clicked() && matches!(s.edit.tool, Tool::Smart | Tool::Trim) {
-        place_insertion(app, ui, &s, track.id, sample_at(&s, tl, p.x).max(0), mods.shift);
+        place_insertion(app, ui, s, track.id, sample_at(s, tl, p.x).max(0), mods.shift);
     }
     true
 }
@@ -223,6 +230,51 @@ mod tests {
     use super::*;
     use egui::{Event, Modifiers, PointerButton, accesskit::Role};
     use egui_kittest::{Harness, kittest::Queryable};
+
+    #[test]
+    fn a_folder_block_preview_matches_move_and_copy_across_a_tempo_change() {
+        let mut e = soundcraft_engine::demo::demo_engine();
+        let take = e.session().track_by_name("Kick").unwrap().clips()[0].clone();
+        let mut s = Session::new("Folder block", e.session().sample_rate);
+        s.sources = e.session().sources.clone();
+        let audio = s.add_track(soundcraft_model::TrackKind::Audio, soundcraft_model::ChannelFormat::Mono, Some("Take"));
+        let mut take = take;
+        let sec = s.sample_rate.as_f64() as Samples;
+        (take.id, take.start, take.length) = (s.new_clip_id(), 0, 2 * sec);
+        s.track_mut(audio).unwrap().playlist_mut().unwrap().clips.push(take);
+        s.edit.edit_mode = soundcraft_model::EditMode::Slip;
+        e = soundcraft_engine::Engine::new(s);
+        for (name, ticks) in [("Keys", true), ("Bass", false)] {
+            e.execute("track.new", &json!({"kind": "instrument", "name": name})).unwrap();
+            e.execute("track.timebase", &json!({"tracks": [name], "ticks": ticks})).unwrap();
+            e.execute("midi.new_clip", &json!({"track": name, "start": sec, "length": sec})).unwrap();
+        }
+        let by = 8 * sec;
+        e.execute("event.tempo", &json!({"bpm": 60, "at": by})).unwrap();
+        e.execute("track.move_to_new_folder", &json!({"tracks": ["Take", "Keys", "Bass"], "name": "Band"})).unwrap();
+        e.execute("track.folder_toggle", &json!({"track": "Band", "open": false})).unwrap();
+        let s = e.session();
+        let folder = s.track_by_name("Band").unwrap().id;
+        let blocks = engine::blocks(s, folder);
+        let [block] = blocks.as_slice() else { panic!("all three clips overlap") };
+        let originals = places(s, block);
+        let before = s.clone();
+        for copy in [false, true] {
+            let mut app = SoundApp::new(soundcraft_engine::Engine::new(before.clone()), None, crate::Services::default());
+            let drag = BlockDrag { folder, block: block.clone(), clips: originals.clone(), part: Part::Body, grab_at: sec, by, copy };
+            let shown = drag.landing(app.engine.session());
+            release(&mut app, &drag);
+            let s = app.engine.session();
+            let landed: Vec<_> = s.tracks.iter().flat_map(|t| t.clips().iter().filter(|c| c.start >= by).map(|c| (t.id, c.range()))).collect();
+            assert_eq!(shown, landed, "copy={copy}: the preview shows where all clips land");
+            let at = |track| landed.iter().find(|(t, _)| *t == track).unwrap().1;
+            let keys = s.track_by_name("Keys").unwrap().id;
+            let bass = s.track_by_name("Bass").unwrap().id;
+            assert!(at(keys).start > at(bass).start, "only the bars-and-beats clip grows its offset");
+            assert!(at(bass).len() > sec, "MIDI grows at the slower tempo even on a samples track");
+            assert_eq!(at(audio), Range::new(by, by + 2 * sec), "audio keeps its sample range");
+        }
+    }
 
     /// Held past the edge, the timeline scrolls: the block is drawn under the pointer as it is after that, where
     /// letting go drops it.

@@ -292,6 +292,42 @@ fn apply_plugin_compensates_latency() {
     assert!(out[0].len() > 100 + 48_000);
 }
 
+/// A plugin that looks ahead must see silence after the end of the audio, not what its block still
+/// held.
+#[test]
+fn a_plugin_hears_silence_after_the_end() {
+    let x = noise(10_007, 5, 0.9);
+    let mut padded = vec![x.clone()];
+    padded[0].resize(3 * 10_007, 0.0);
+    let mut short = vec![x];
+    for audio in [&mut padded, &mut short] {
+        let mut p = create("maximizer").unwrap();
+        p.set_param("threshold", -12.0);
+        offline::apply_plugin(audio, p.as_mut(), 48_000.0);
+    }
+    assert!(short[0][..] == padded[0][..10_007]);
+}
+
+/// A plugin that delays the audio gives the same samples however the audio comes in.
+#[test]
+fn a_plugin_run_in_pieces_gives_the_samples_of_one_over_the_whole() {
+    let x = vec![noise(10_007, 3, 0.9), noise(10_007, 4, 0.9)];
+    let mut whole = x.clone();
+    offline::apply_plugin(&mut whole, create("pitch_shifter").unwrap().as_mut(), 48_000.0);
+    for piece in [1, 700, 1_024, 5_000] {
+        let mut p = create("pitch_shifter").unwrap();
+        let mut run = offline::PluginRun::new(p.as_mut(), 2, 48_000.0, 10_007);
+        let mut got = vec![Vec::new(); 2];
+        for at in (0..10_007).step_by(piece) {
+            let n = piece.min(10_007 - at);
+            let block: Vec<Vec<f32>> = x.iter().map(|c| c[at..at + n].to_vec()).collect();
+            run.push(&block, n, &mut got);
+        }
+        run.finish(&mut got);
+        assert!(got == whole, "in pieces of {piece}");
+    }
+}
+
 #[test]
 fn spectrum_edge_cases() {
     assert!(magnitude_db(&[], 1).is_empty());

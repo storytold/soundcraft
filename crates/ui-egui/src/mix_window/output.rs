@@ -45,9 +45,10 @@ fn output_window_contents(app: &mut SoundApp, ctx: &egui::Context) {
                         ui.spacing_mut().item_spacing.x = 4.0;
                         ui.add_space(((ui.available_width() - 48.0) / 2.0).max(0.0));
                         let solo = text_toggle(ui, vec2(22.0, 18.0), "S", track.mixer.solo, t.solo, &format!("{name} output solo"));
-                        if track.mixer.solo_safe {
+                        if crate::solo_mute::shows_solo_safe(app.engine.session(), &track) {
                             crate::solo_mute::mark_solo_safe(ui, &solo, track.mixer.solo);
                         }
+                        crate::solo_mute::solo_press(app, &solo);
                         if solo.clicked() {
                             crate::solo_mute::solo_click(app, id, ui.input(|i| i.modifiers));
                         }
@@ -285,7 +286,7 @@ mod tests {
         let (mut h, kick) = edit_window_with_io();
         open_kick_and_type_volume(&mut h, "-20");
 
-        h.state_mut().run("session.new", json!({"template": "demo"})).unwrap();
+        h.state_mut().run("session.new", json!({"template": "demo", "replace": true})).unwrap();
         assert_eq!(h.state().engine.session().track_by_name("Kick").unwrap().id, kick, "the new Kick reuses the id");
         let new_kick_db = kick_mixer(&h, kick).volume_db;
         h.run_steps(2);
