@@ -282,7 +282,7 @@ fn group_dialog_saves_and_loads_attribute_presets() {
     h.get_by_role_and_label(Role::Button, "Save preset").click();
     h.run_steps(2);
     assert_eq!(preset_announcements(&h, SAVE_REFUSAL), 1, "the reopened dialog announces a new refusal");
-    h.state_mut().run("session.new", json!({})).unwrap();
+    h.state_mut().run("session.new", json!({"replace": true})).unwrap();
     h.state_mut().run("track.new", json!({"count": 1, "name": "Solo", "format": "mono"})).unwrap();
     let solo = h.state().engine.session().tracks[0].id.0;
     h.state_mut().run("edit.select", json!({"tracks": [solo], "exact": true})).unwrap();
@@ -411,7 +411,12 @@ fn tab_to_a_clipped_attribute_scrolls_it_into_view() {
     let ok_top = ok.top();
     // The lowest box of the form starts below the part that shows. A box the scroll area hides
     // reports its rect clipped to the visible part, so it shows up as shorter than a whole box.
-    let boxes: Vec<_> = h.query_all_by_role(Role::CheckBox).filter_map(|n| n.accesskit_node().label().map(|l| (l, n.rect()))).collect();
+    // The show dots of the track list behind it are check boxes too.
+    let boxes: Vec<_> = h
+        .query_all_by_role(Role::CheckBox)
+        .filter_map(|n| n.accesskit_node().label().map(|l| (l, n.rect())))
+        .filter(|(l, _)| !l.starts_with("Show "))
+        .collect();
     let whole = boxes.iter().map(|b| b.1.height()).fold(0.0_f32, f32::max);
     let (label, start) = boxes.into_iter().max_by(|a, b| a.1.top().total_cmp(&b.1.top())).expect("the form's check boxes");
     assert!(start.top() >= ok_top || start.height() < whole, "`{label}` starts out of view: {start:?}, OK at {ok_top}");

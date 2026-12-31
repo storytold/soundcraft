@@ -149,7 +149,7 @@ fn saving_a_preset_again_updates_it_when_its_name_had_to_be_changed() {
         h.state_mut().run("mix.insert_params", serde_json::json!({"track": kick.0, "slot": 0, "params": {"input_gain": input_gain}})).unwrap();
         h.state_mut().ui.status.clear();
         if h.query_by_role_and_label(Role::TextInput, "Preset name").is_none() {
-            h.get_by_label("Presets v").click();
+            h.get_by_label("Presets").click();
             h.run_steps(3);
         }
         if first {

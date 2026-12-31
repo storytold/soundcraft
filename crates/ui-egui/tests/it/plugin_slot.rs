@@ -1,6 +1,6 @@
 //! The slot panel an empty insert slot opens: the grouping and view it keeps, the slots it refuses, and the hand-off
 //! to the full browser.
-use crate::plugin_browser::{app, harness, unique_effect};
+use crate::plugin_browser::{app, harness, press, unique_effect};
 use egui::Event;
 use egui::accesskit::Role;
 use egui_kittest::kittest::{NodeT, Queryable};
@@ -171,6 +171,42 @@ fn full_browser_does_not_aim_at_a_slot_filled_meanwhile() {
     assert!(h.state().plugin_browser.note.contains("no longer empty"), "{}", h.state().plugin_browser.note);
 }
 
+/// Escape on a group heading or on a chip, a switch or a button goes back to the search too: let go of there, the
+/// keyboard would be the Edit window's, and Backspace would clear the selected clips.
+#[test]
+fn escape_anywhere_in_the_panel_goes_back_to_the_search() {
+    let services = soundcraft_ui_egui::Services::default();
+    let mut h = harness(soundcraft_ui_egui::SoundApp::new(soundcraft_engine::demo::demo_engine(), None, services));
+    let clips = |h: &egui_kittest::Harness<'_, soundcraft_ui_egui::SoundApp>| {
+        h.state().engine.session().tracks.iter().map(|t| t.clips().len()).sum::<usize>()
+    };
+    let track = h.state().engine.session().tracks[0].id;
+    h.state_mut().run("edit.select_all", json!({})).unwrap();
+    h.state_mut().run("ui.plugin_slot", json!({"track": track.0, "slot": 7})).unwrap();
+    h.run_steps(4);
+    let before = clips(&h);
+    let search = Some(soundcraft_ui_egui::plugin_slot::search_id());
+    let heading = h.query_all_by_role(Role::Button).filter_map(|n| n.accesskit_node().label()).find(|l| l.ends_with(" plugins"));
+    let controls = [
+        (Role::Button, heading.expect("the first group's heading")),
+        (Role::Button, "★ Favorites".into()),
+        (Role::ComboBox, "Category".into()),
+        (Role::RadioButton, "Maker".into()),
+        (Role::RadioButton, "Grid view".into()),
+        (Role::Button, "Full browser".into()),
+    ];
+    for (role, name) in controls {
+        h.get_by_role_and_label(role, &name).focus();
+        h.run_steps(2);
+        assert_ne!(h.ctx.memory(egui::Memory::focused), search, "{name} has the keyboard");
+        press(&mut h, egui::Key::Escape);
+        h.run_steps(2);
+        let back = h.ctx.memory(egui::Memory::focused);
+        press(&mut h, egui::Key::Backspace);
+        assert_eq!((back, clips(&h)), (search, before), "Escape on {name}, then Backspace");
+    }
+}
+
 #[test]
 fn an_empty_slot_brings_the_docked_panel_from_behind_clips_aimed_at_it() {
     use craft_behavior::dock::PanelState;
@@ -265,6 +301,95 @@ fn a_grid_preset_line_inserts_by_keyboard() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Grid tiles drawn with a texture other than egui's own (fonts and plain fills use the default one).
+fn pictures(h: &egui_kittest::Harness<'_, soundcraft_ui_egui::SoundApp>) -> usize {
+    h.output().shapes.iter().filter(|s| matches!(&s.shape, egui::epaint::Shape::Rect(r) if r.fill_texture_id() != egui::TextureId::default())).count()
+}
+
+/// A plugin whose thumbnail was kept shows that picture on its grid tile; once cleared, its tile is the coloured one
+/// again, without restarting the panel.
+#[test]
+fn a_kept_thumbnail_is_drawn_on_the_grid_tile_until_it_is_cleared() {
+    let dir = std::env::temp_dir().join(format!("sc-slot-thumbnail-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut a = app(true);
+    a.engine.set_settings_dir(&dir);
+    a.run("plugins.set_view", json!({"setting": "slot_view", "value": "grid"})).unwrap();
+    let mut h = harness(a);
+    let (plugin, name) = unique_effect();
+    h.state_mut().run("ui.plugin_slot", json!({"slot": 0})).unwrap();
+    h.run_steps(4);
+    h.event(Event::Text(name.clone()));
+    h.run_steps(4);
+    assert_eq!(h.state().plugin_slot.view, View::Grid);
+    assert_eq!(pictures(&h), 0, "no thumbnail yet: the coloured tile");
+    let grab = dir.join("grab.png");
+    image::RgbaImage::from_pixel(400, 250, image::Rgba([30, 160, 90, 255])).save(&grab).unwrap();
+    h.state_mut().run("plugins.set_thumbnail", json!({"plugin": plugin, "file": grab})).unwrap();
+    h.run_steps(4);
+    assert!(pictures(&h) > 0, "the kept picture is drawn on {name}'s tile");
+    h.state_mut().run("plugins.clear_thumbnail", json!({"plugin": plugin})).unwrap();
+    h.run_steps(4);
+    assert_eq!(pictures(&h), 0, "cleared: the coloured tile again");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A stored thumbnail is read as hostile input: one larger than any thumbnail (swapped in on disk) isn't decoded or
+/// drawn; the tile stays the coloured one.
+#[test]
+fn a_stored_picture_larger_than_a_thumbnail_is_not_drawn() {
+    let dir = std::env::temp_dir().join(format!("sc-slot-big-thumbnail-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let (plugin, name) = unique_effect();
+    let at = soundcraft_engine::plugin_thumbnails::path(&dir, &plugin);
+    std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+    image::RgbaImage::from_pixel(2400, 1500, image::Rgba([200, 60, 30, 255])).save(&at).unwrap();
+    let mut a = app(true);
+    a.engine.set_settings_dir(&dir);
+    a.run("plugins.set_view", json!({"setting": "slot_view", "value": "grid"})).unwrap();
+    let mut h = harness(a);
+    h.state_mut().run("ui.plugin_slot", json!({"slot": 0})).unwrap();
+    h.run_steps(4);
+    h.event(Event::Text(name.clone()));
+    h.run_steps(4);
+    assert!(h.query_by_label_contains(&format!("{name}, ")).is_some(), "{name}'s tile is shown");
+    assert_eq!(pictures(&h), 0, "the oversized picture isn't drawn");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Capturing needs a plugin window open: with no audio engine (so no editor), the command says why instead of keeping
+/// an empty picture.
+#[test]
+fn capturing_without_an_open_plugin_window_is_refused_and_keeps_nothing() {
+    let dir = std::env::temp_dir().join(format!("sc-slot-capture-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut a = app(true);
+    a.engine.set_settings_dir(&dir);
+    let (plugin, _) = unique_effect();
+    a.run("mix.insert", json!({"plugin": plugin, "slot": 0})).unwrap();
+    let err = a.run("ui.plugin_thumbnail", json!({"slot": 0})).unwrap_err();
+    assert!(err.contains("window"), "{err}");
+    assert!(a.run("ui.plugin_thumbnail", json!({"slot": 1})).unwrap_err().contains("no plugin"));
+    assert!(!soundcraft_engine::plugin_thumbnails::path(&dir, &plugin).exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A `track` that names no track (a fraction, a negative number, an unknown name) is refused, never taken as the
+/// selected track's plugin.
+#[test]
+fn a_thumbnail_for_a_mistyped_track_is_refused_not_taken_from_the_selected_one() {
+    let mut a = app(true);
+    let (plugin, _) = unique_effect();
+    a.run("mix.insert", json!({"plugin": plugin, "slot": 0})).unwrap();
+    for track in [json!(1.5), json!(-1), json!("No such track"), json!(true)] {
+        let err = a.run("ui.plugin_thumbnail", json!({"track": track, "slot": 0})).unwrap_err();
+        assert!(err.contains("track") && !err.contains("window"), "{track}: {err}");
+    }
+}
+
 #[test]
 fn a_browser_handed_an_empty_slot_never_replaces_what_filled_it_meanwhile() {
     let _hosts = crate::plugin_manager::stable_hosts();
@@ -295,7 +420,7 @@ fn a_new_session_forgets_both_pickers_slots() {
     h.state_mut().plugin_browser.open_for(Target::Insert(v, 1));
     h.state_mut().run("ui.plugin_slot", json!({"slot": 0})).unwrap();
     h.run_steps(3);
-    h.state_mut().run("session.new", json!({})).unwrap();
+    h.state_mut().run("session.new", json!({"replace": true})).unwrap();
     h.run_steps(3);
     assert_eq!(h.state().plugin_browser.target, None, "the browser's slot was the old session's");
     assert_eq!(h.state().plugin_slot.slot, None, "and so was the panel's");

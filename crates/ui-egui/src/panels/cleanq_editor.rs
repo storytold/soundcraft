@@ -197,6 +197,20 @@ struct BandCurve {
     db: Vec<f32>,
 }
 
+/// A wheel run that began on a node and has not gone far enough to say whether it turns the Q or scrolls the view.
+#[derive(Clone, Copy)]
+struct Begun {
+    /// The band it began on: movement over another band does not add to it.
+    slot: usize,
+    /// Its movement so far, in notches.
+    way: Vec2,
+    /// The scrolling held back from the view meanwhile: given back when the run turns out to scroll or the wheel goes on
+    /// elsewhere, dropped when it turns this band's Q.
+    held: Vec2,
+    /// When it last moved.
+    at: f64,
+}
+
 /// Everything the editor holds that is not a parameter: the selection, the gestures in progress,
 /// the A/B snapshot and the curves. Kept per insert in egui's memory.
 #[derive(Clone)]
@@ -218,6 +232,11 @@ struct Editor {
     wheel_run: u64,
     /// Wheel movement short of a whole notch (a trackpad scrolls in small steps).
     wheel_rest: f32,
+    /// When the wheel last moved in a run that didn't begin on a node, or went on beside the one it turned: such a run
+    /// scrolls, and turns no Q.
+    scrolled: Option<f64>,
+    /// The wheel's movement on a node before its way is clear.
+    begun: Option<Begun>,
     /// The engine's count of inserts retaken as of last frame (see `Engine::inserts_retaken`).
     moves: u64,
     /// The newest parameter edit read as of last frame (see `Engine::insert_edits_since`).
@@ -245,6 +264,8 @@ impl Default for Editor {
             wheel: None,
             wheel_run: 0,
             wheel_rest: 0.0,
+            scrolled: None,
+            begun: None,
             moves: 0,
             edits: 0,
             curves: Vec::new(),
@@ -503,8 +524,43 @@ fn snapshot(ins: &Insert) -> Vec<(&'static str, f32)> {
 }
 
 // ---------------------------------------------------------------- the editor
+/// Seconds without movement that end a run of the wheel.
+const WHEEL_PAUSE: f64 = 0.4;
+/// What the plugin window adds above and below the editor: its title, its row of buttons and its margins.
+const WINDOW_CHROME: Vec2 = vec2(20.0, 84.0);
+
+/// The editor in its window: whole where the screen has room, and scrolling on a screen too small for it.
+pub(super) fn show(app: &mut SoundApp, ui: &mut Ui, tid: TrackId, slot: usize, ins: &Insert) {
+    let room = ui.ctx().content_rect().size() - WINDOW_CHROME;
+    if room.x >= SIZE.x && room.y >= SIZE.y {
+        editor(app, ui, tid, slot, ins);
+        return;
+    }
+    // The bar of a view that scrolls one way takes room from the other.
+    let bar = ui.spacing().scroll.allocated_width();
+    let wanted = SIZE + vec2(if room.y < SIZE.y { bar } else { 0.0 }, if room.x < SIZE.x { bar } else { 0.0 });
+    let view = wanted.min(room);
+    egui::ScrollArea::both()
+        .id_salt(("cleanq-scroll", tid.0, slot))
+        .max_width(view.x)
+        .max_height(view.y)
+        .min_scrolled_width(view.x)
+        .min_scrolled_height(view.y)
+        .show(ui, |ui| {
+            editor(app, ui, tid, slot, ins);
+            // egui doesn't scroll to a control Tab moves the focus to: bring one of the editor's into view. A press with
+            // the pointer doesn't: the control is under it, and scrolling would pull it away from a drag.
+            let ctx = ui.ctx().clone();
+            let pressed = ctx.input(|i| i.pointer.any_pressed());
+            let gained = ctx.memory(|m| m.focused().filter(|id| !pressed && !m.had_focus_last_frame(*id)));
+            if let Some(rect) = gained.and_then(|id| ctx.read_response(id)).map(|r| r.rect).filter(|r| ui.min_rect().contains(r.center())) {
+                ui.scroll_to_rect(rect, None);
+            }
+        });
+}
+
 /// Draws CleanQ's editor for the insert in `slot` of track `tid`.
-pub(super) fn editor(app: &mut SoundApp, ui: &mut Ui, tid: TrackId, slot: usize, ins: &Insert) {
+fn editor(app: &mut SoundApp, ui: &mut Ui, tid: TrackId, slot: usize, ins: &Insert) {
     let (ed, _) = ui.allocate_exact_size(SIZE, Sense::hover());
     let id = Id::unique(("cleanq-editor", tid.0, slot));
     let mut st = ui.data_mut(|d| std::mem::take(d.get_temp_mut_or_default::<Editor>(id)));
@@ -582,7 +638,7 @@ pub(super) fn editor(app: &mut SoundApp, ui: &mut Ui, tid: TrackId, slot: usize,
     // A wheel run on a node ends once the wheel rests.
     let now = ui.input(|i| i.time);
     if let Some((band, at)) = st.wheel
-        && now - at > 0.4
+        && now - at > WHEEL_PAUSE
     {
         // Only the wheel's own step ends here: a drag begun since keeps its merge.
         if app.engine.merge_key() == Some(merge_key(&cx, &wheel_key(&st, band)).as_str()) {
@@ -748,7 +804,10 @@ fn out_box(app: &mut SoundApp, ui: &mut Ui, cx: &Cx, r: Rect) {
 fn overlays(ui: &Ui, cx: &Cx, st: &Editor, ed: Rect) {
     let c = cx.c;
     let ga = cx.graph;
-    let fg = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Foreground, Id::unique(("cleanq-over", cx.tid.0, cx.slot)))).with_clip_rect(ed);
+    let fg = ui
+        .ctx()
+        .layer_painter(egui::LayerId::new(egui::Order::Foreground, Id::unique(("cleanq-over", cx.tid.0, cx.slot))))
+        .with_clip_rect(ed.intersect(ui.clip_rect()));
     if let Some((kind, at)) = st.shortcut {
         let over = ga.contains(at);
         let col = if over { cx.band_colour(cx.first_free().unwrap_or(0)) } else { c.text_faint };

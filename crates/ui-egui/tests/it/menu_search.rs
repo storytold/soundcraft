@@ -124,7 +124,8 @@ fn an_insert_menu_searches_as_soon_as_it_opens() {
     assert!(h.query_by_label(reverbs[0].name).is_some(), "typing went to the search");
     assert!(h.query_by_label_contains("Dynamics").is_none(), "the matches replace the categories");
 
-    h.get_by_role(Role::TextInput).click();
+    // Not one of the boxes over the Tracks and Groups lists.
+    h.get_all_by_role(Role::TextInput).find(|n| !n.accesskit_node().label().is_some_and(|l| l.starts_with("Find "))).unwrap().click();
     h.run_steps(3);
     assert!(h.query_by_label(reverbs[0].name).is_some(), "a click in the field keeps the menu open");
 
@@ -348,16 +349,10 @@ fn output_menu_groups_destinations_without_changing_their_routes() {
     assert_eq!(h.state().engine.session().busses.len(), 1);
 }
 
-/// The I/O menus' search finds the hardware inputs, the main output and "no input/output", not just buses.
+/// The output menu's search finds the main output and "no output", not just buses.
 #[test]
-fn io_menus_search_every_route_not_just_buses() {
+fn output_menu_searches_main_and_no_output() {
     let mut h = harness(vox());
-    open(&mut h, "Input for Vox");
-    type_text(&mut h, "in 3");
-    assert!(h.query_by_label("In 4").is_none(), "only the matches are listed");
-    press(&mut h, Key::Enter);
-    assert_eq!(h.state().engine.session().tracks[0].mixer.input, Route::Hardware("In 3".into()));
-
     open(&mut h, "Output for Vox");
     type_text(&mut h, "no out");
     press(&mut h, Key::Enter);
@@ -368,6 +363,51 @@ fn io_menus_search_every_route_not_just_buses() {
     type_text(&mut h, &main.to_lowercase());
     press(&mut h, Key::Enter);
     assert_eq!(h.state().engine.session().tracks[0].mixer.output, Route::Main);
+}
+
+/// The output menu's "new bus..." choice is the explicit creation opt-in: it makes the bus and
+/// routes the track through it. Without `create_bus: true` the engine refuses that unknown name.
+#[test]
+fn the_output_menus_new_bus_choice_creates_and_routes_the_bus() {
+    let mut h = harness(vox());
+    open(&mut h, "Output for Vox");
+    h.get_by_label("new bus...").click();
+    h.run_steps(3);
+
+    let session = &h.state().engine.session();
+    assert_eq!(session.busses.len(), 1, "the explicit choice made one bus");
+    assert_eq!(session.tracks[0].mixer.output, Route::Bus(session.busses[0].id), "the track routes through it");
+    assert!(h.query_by_label("new bus...").is_none(), "picking closes the menu");
+}
+
+/// "new bus..." never picks a name an I/O-setup output path already has: it would route the track
+/// to that hardware path instead of making a bus.
+#[test]
+fn the_new_bus_choice_skips_names_of_output_paths() {
+    let mut engine = vox();
+    engine.session_mut().outputs.push(soundcraft_model::OutputPath {
+        name: "bus 1".into(),
+        first_channel: 2,
+        format: soundcraft_model::ChannelFormat::Stereo,
+    });
+    let mut h = harness(engine);
+    open(&mut h, "Output for Vox");
+    h.get_by_label("new bus...").click();
+    h.run_steps(3);
+
+    let session = &h.state().engine.session();
+    assert_eq!(session.busses.len(), 1, "a bus was made");
+    assert_eq!(session.busses[0].name, "Bus 2");
+    assert_eq!(session.tracks[0].mixer.output, Route::Bus(session.busses[0].id));
+}
+
+#[test]
+fn offline_input_menu_can_assign_a_numbered_input() {
+    let mut h = harness(vox());
+    open(&mut h, "Input for Vox");
+    type_text(&mut h, "in 3");
+    press(&mut h, Key::Enter);
+    assert_eq!(h.state().engine.session().tracks[0].mixer.input, Route::Hardware("In 3".into()));
 }
 
 /// Scripted typing and Enter reach a menu search even when the host window is unfocused.
@@ -439,6 +479,30 @@ fn the_output_search_finds_a_track_to_route_into() {
     assert_eq!(s.track_by_name("Vox").unwrap().mixer.output, Route::Bus(bus));
 }
 
+/// #4024: a Master fader's output can't go to a track, so its Output menu has no Track submenu and its search finds none.
+#[test]
+fn a_master_faders_output_menu_offers_no_tracks() {
+    let mut engine = vox();
+    engine.execute("track.new", &json!({"name": "Verb", "kind": "aux"})).unwrap();
+    engine.execute("track.new", &json!({"name": "Mix", "kind": "master"})).unwrap();
+    let verb = engine.session().track_by_name("Verb").unwrap().id.0;
+    engine.execute("track.input", &json!({"tracks": [verb], "input": "none"})).unwrap();
+    let mut h = harness(engine);
+    // The app has a Track menu of its own.
+    let closed = h.query_all_by_label("Track").count();
+    for (strip, more) in [("Vox", 1), ("Mix", 0)] {
+        open(&mut h, &format!("Output for {strip}"));
+        assert!(h.query_by_label("no output").is_some(), "the menu of {strip} is open");
+        assert_eq!(h.query_all_by_label("Track").count(), closed + more, "{strip}");
+        type_text(&mut h, "v");
+        assert_eq!(h.query_all_by_label("Track: Verb").count(), more, "{strip}");
+        for _ in 0..2 {
+            press(&mut h, Key::Escape);
+        }
+        assert!(h.query_by_label("no output").is_none(), "the menu of {strip} is closed");
+    }
+}
+
 /// A bus may be named like a numbered input. The hardware row and the bus row of the Input menu each pick their own path,
 /// by click and from the search field.
 #[test]
@@ -502,12 +566,12 @@ fn a_path_another_track_uses_is_bold_in_the_io_menus() {
     for (name, format, input, output) in [("Vox", "mono", "In 3", "Verb"), ("Drums", "stereo", "In 5-6", "main"), ("Keys", "mono", "In 1", "Delay")] {
         let track = engine.execute("track.new", &json!({"name": name, "format": format})).unwrap()["tracks"][0].clone();
         engine.execute("track.input", &json!({"tracks": [track], "input": input})).unwrap();
-        engine.execute("track.output", &json!({"tracks": [track], "output": output})).unwrap();
+        engine.execute("track.output", &json!({"tracks": [track], "output": output, "create_bus": true})).unwrap();
     }
     // A MIDI track plays into its output only when it has an instrument of its own.
     for (name, output, plugin) in [("Pads", "Synth", Some("drum_synth")), ("Cues", "Click", None)] {
         let track = engine.execute("track.new", &json!({"name": name, "kind": "midi"})).unwrap()["tracks"][0].clone();
-        engine.execute("track.output", &json!({"tracks": [track], "output": output})).unwrap();
+        engine.execute("track.output", &json!({"tracks": [track], "output": output, "create_bus": true})).unwrap();
         if let Some(plugin) = plugin {
             engine.execute("mix.instrument", &json!({"track": track, "plugin": plugin})).unwrap();
         }
