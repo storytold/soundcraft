@@ -6652,32 +6652,60 @@ fn latent_keyboard_session(frames: u64) -> (AudioState, Sender<Cmd>, Arc<midi::M
     (st, tx, feed)
 }
 
-#[test]
-fn short_post_roll_drains_midi_without_moving_the_playhead_past_the_end() {
+/// Fills `out` as one device callback does: in parts of `part` frames, each told the callback's whole frame
+/// count. A `part` of 0 fills the whole buffer in one part.
+fn fill_callback(st: &mut AudioState, out: &mut [f32], part: usize) {
+    let frames = out.len() / 2;
+    if part == 0 {
+        st.fill(out, 2);
+        return;
+    }
+    for (index, chunk) in out.chunks_mut(part * 2).enumerate() {
+        st.chunk_offset = index * part;
+        st.fill_part(chunk, 2, frames);
+    }
+    st.chunk_offset = 0;
+}
+
+/// The short post-roll drain, with the device buffer filled in parts of `part` frames.
+fn short_post_roll_drains(part: usize) {
     let (mut st, tx, feed) = latent_keyboard_session(480);
     tx.send(Cmd::Recording(true, 0)).unwrap();
     tx.send(Cmd::Punch(Some(Range::new(48_000, 48_960)), true)).unwrap();
     tx.send(Cmd::Play { id: 0, from: 48_000, end: Some(49_080), looped: None }).unwrap();
-    st.fill(&mut [0.0; 2400], 2);
-    assert!(st.shared.playing.load(Ordering::Relaxed));
+    fill_callback(&mut st, &mut [0.0; 2400], part);
+    assert!(st.shared.playing.load(Ordering::Relaxed), "part {part}");
     assert_eq!(st.shared.position.load(Ordering::Relaxed), 49_080);
     feed.set_clock(18_000);
     feed.receive(0, &[0x90, 60, 100]);
     feed.set_clock(26_000);
     let mut monitored = [0.0; 960];
-    st.fill(&mut monitored, 2);
+    fill_callback(&mut st, &mut monitored, part);
     assert!(monitored.iter().any(|x| *x != 0.0), "live MIDI still sounds during the drain");
-    assert!(st.shared.playing.load(Ordering::Relaxed));
+    assert!(st.shared.playing.load(Ordering::Relaxed), "part {part}");
     assert_eq!(st.shared.position.load(Ordering::Relaxed), 49_080);
     feed.set_clock(29_000);
     feed.receive(0, &[0x80, 60, 0]);
     feed.set_clock(36_000);
-    st.fill(&mut monitored, 2);
+    fill_callback(&mut st, &mut monitored, part);
     assert!(!st.shared.playing.load(Ordering::Relaxed));
     assert_eq!(st.shared.position.load(Ordering::Relaxed), 49_080);
     let mut events = Vec::new();
     feed.take_recorded(&mut events);
     assert_eq!(events.iter().map(|e| e.at).collect::<Vec<_>>(), [48_336, 48_864]);
+}
+
+#[test]
+fn short_post_roll_drains_midi_without_moving_the_playhead_past_the_end() {
+    short_post_roll_drains(0);
+}
+
+#[test]
+fn short_post_roll_drains_midi_when_the_device_buffer_is_filled_in_parts() {
+    // Parts that end before, at and after the end of the timeline, and one longer than the whole buffer.
+    for part in [100, 256, 480, 1_000, 5_000] {
+        short_post_roll_drains(part);
+    }
 }
 
 #[test]

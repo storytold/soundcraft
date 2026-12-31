@@ -444,6 +444,9 @@ pub(crate) struct AudioState {
     punch: Option<Range>,
     /// Whether this selected pass has MIDI to monitor beyond a short post-roll.
     midi_drain: bool,
+    /// Whether this device callback has kept monitoring past the end of a short post-roll. Its later parts
+    /// do too: the playhead moves on between parts, but the callback began before the heard punch-out.
+    drained: bool,
     /// The takes of busses the recording fills ([`crate::Player::record_busses`]).
     taps: Option<Arc<[record::BusTap]>>,
     /// Scratch for them: a block of the widest bus, planar and interleaved.
@@ -683,6 +686,7 @@ impl AudioState {
             recording: false,
             punch: None,
             midi_drain: false,
+            drained: false,
             taps: None,
             tapped: (vec![vec![0.0; BLOCK]; MAX_CHANNELS], vec![0.0; BLOCK * MAX_CHANNELS]),
             midi: None,
@@ -1610,7 +1614,7 @@ impl AudioState {
     fn draining_midi(&self, end: Samples) -> bool {
         let Some(punch) = self.punch.filter(|_| self.midi_drain) else { return false };
         let heard_end = punch.end.saturating_add(self.heard_lag(self.session.sample_rate.as_f64(), self.speed()));
-        punch.end < end && end < heard_end && self.pos < heard_end
+        punch.end < end && end < heard_end && (self.pos < heard_end || self.drained)
     }
 
     fn queue_silence(&mut self, n: usize) {
@@ -1638,6 +1642,7 @@ impl AudioState {
         } else if let Some(e) = self.render_end() {
             if self.next >= e && self.end.is_some_and(|end| self.draining_midi(end)) {
                 draining = true;
+                self.drained = true;
             } else if self.next >= e {
                 // A record pass is not over yet: the UI ends it. What was played up to here
                 // still belongs to it.
@@ -1859,6 +1864,9 @@ impl AudioState {
     fn fill_session(&mut self, out: &mut [f32], channels: usize, device_frames: usize) {
         let channels = channels.max(1);
         let callback_frames = out.len() / channels;
+        if self.chunk_offset == 0 {
+            self.drained = false;
+        }
         // The speed is read once: the callback renders at the speed it keeps for the ages of
         // the events the next one takes.
         let speed = self.speed();

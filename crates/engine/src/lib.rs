@@ -2104,7 +2104,8 @@ impl Engine {
     /// added leave the document and those Undo and Redo hold, while the edits made since stay. A take Undo has
     /// taken back leaves Redo, with what was undone after it. False, changing nothing, when the step has left the
     /// history, or a later edit changed the clips of a playlist the take went on, changed the stored timing of
-    /// a MIDI clip the take cut or added, changed settings on a clip that would go, or used the audio elsewhere.
+    /// a MIDI clip the take cut or added, changed settings on a clip that would go, or used the audio
+    /// elsewhere: on a clip, as the room tone, or in a plugin.
     pub fn discard_take(&mut self, step: u64) -> bool {
         if let Some(at) = self.redo.iter().position(|h| h.step == step) {
             // The last entry is the next Redo: those before it were undone earlier, so they come after the take.
@@ -2152,6 +2153,13 @@ impl Engine {
                 && after.edit.flags.iter().filter(|k| would_go(k)).eq(doc.edit.flags.iter().filter(|k| would_go(k)))
         };
         let untouched = |doc: &Session| {
+            // The room tone and a plugin's sample (a Sampler, an IR Reverb) play a source with no clip on it.
+            let played = |source: &SourceId| {
+                doc.room_tone.is_some_and(|tone| tone.source == *source) || doc.tracks.iter().any(|t| plugin_sources(t).any(|used| used == *source))
+            };
+            if sources.iter().any(played) {
+                return false;
+            }
             if !added.is_empty() && !std::ptr::eq(doc, after.as_ref()) && !settings_match(doc) {
                 return false;
             }

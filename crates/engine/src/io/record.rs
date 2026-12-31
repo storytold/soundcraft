@@ -3438,6 +3438,38 @@ mod record_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// The room tone and a plugin's sample play the take's audio without changing any clip.
+    #[test]
+    fn cancel_take_keeps_a_take_the_room_tone_or_a_plugin_plays() {
+        let dir = std::env::temp_dir().join(format!("soundcraft-discard-played-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        for plugin in [false, true] {
+            let mut e = Engine::default();
+            let vox = armed(&mut e, "Vox", "mono", "In 1");
+            let take = dir.join(format!("Audio Files/Vox-{plugin}.wav"));
+            write_take(&take, 24_000);
+            let clip = add_recording(&mut e, 0, vec![(vox, take)], None)[0];
+            let step = e.undo_step().unwrap();
+            let source = e.session().find_clip(clip).unwrap().1.source().unwrap();
+            if plugin {
+                let keys = e.execute("track.new", &json!({"kind": "instrument", "name": "Keys"})).unwrap()["tracks"][0].as_u64().unwrap();
+                e.session_mut().track_mut(TrackId(keys)).unwrap().instrument.as_mut().unwrap().sample = Some(source);
+            } else {
+                e.execute("edit.room_tone_set", &json!({"clip": clip.0})).unwrap();
+                assert_eq!(e.session().room_tone.map(|t| t.source), Some(source));
+            }
+            // No clip changed: only the room tone or the plugin plays the audio besides the take.
+            let doc = e.session_arc();
+            assert!(!e.discard_take(step), "plugin: {plugin}");
+            assert!(Arc::ptr_eq(&doc, &e.session_arc()) && e.session().sources.iter().any(|s| s.id == source));
+            assert!(e.session().pool.get(source).is_some());
+            // Redo and Undo still hold what plays it.
+            assert!(e.undo());
+            assert!(!e.discard_take(step), "plugin: {plugin}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Only the left piece keeps its id. A setting on the other piece has nowhere to go after Cancel Take.
     #[test]
     fn cancel_take_protects_later_clip_settings_on_either_side_of_the_punch() {
