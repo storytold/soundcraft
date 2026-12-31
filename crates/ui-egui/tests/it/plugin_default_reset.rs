@@ -135,23 +135,28 @@ fn alt_drag_leaves_a_plugin_window_slider_where_it_is() {
 
 #[test]
 fn alt_click_returns_a_plugin_window_choice_to_its_default_without_opening_the_list() {
-    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
-    let kick = app.engine.session().track_by_name("Kick").unwrap().id;
-    let kind = param("eq_1band", "type");
-    app.run("mix.insert", json!({"track": kick.0, "slot": 4, "plugin": "eq_1band"})).unwrap();
-    app.run("mix.insert_param", json!({"track": kick.0, "slot": 4, "param": "type", "value": kind.max})).unwrap();
-    app.engine.end_merge();
-    app.ui.plugin_windows = vec![(kick, 4)];
-    let mut h = harness(app);
-    assert_ne!(kind.default, kind.max);
-    let combo = h.get_by_role_and_label(Role::ComboBox, "Type").rect();
-    let steps = undo_steps(&h);
-    alt_press(&mut h, combo.center(), 0.0);
-    assert_eq!(insert_param(&h, kick, 4, kind), kind.default, "Alt-click did not return Type to its default");
-    assert!(!egui::Popup::is_any_open(&h.ctx), "Alt-click opened the list");
-    assert_eq!(undo_steps(&h), steps + 1, "Alt-click is not one undo step");
-    h.state_mut().engine.execute("edit.undo", &json!({})).unwrap();
-    assert_eq!(insert_param(&h, kick, 4, kind), kind.max, "Undo did not bring Type back");
+    // A choice in the parameter list, and EQ 1-Band's keys, each a choice.
+    for (plugin, id, role, name) in
+        [("signal_generator", "waveform", Role::ComboBox, "Waveform"), ("eq_1band", "type", Role::RadioButton, "Band Pass, Type")]
+    {
+        let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+        let kick = app.engine.session().track_by_name("Kick").unwrap().id;
+        let kind = param(plugin, id);
+        app.run("mix.insert", json!({"track": kick.0, "slot": 4, "plugin": plugin})).unwrap();
+        app.run("mix.insert_param", json!({"track": kick.0, "slot": 4, "param": id, "value": kind.max})).unwrap();
+        app.engine.end_merge();
+        app.ui.plugin_windows = vec![(kick, 4)];
+        let mut h = harness(app);
+        assert_ne!(kind.default, kind.max);
+        let choice = h.get_by_role_and_label(role, name).rect();
+        let steps = undo_steps(&h);
+        alt_press(&mut h, choice.center(), 0.0);
+        assert_eq!(insert_param(&h, kick, 4, kind), kind.default, "Alt-click did not return {name} to its default");
+        assert!(!egui::Popup::is_any_open(&h.ctx), "Alt-click opened the list");
+        assert_eq!(undo_steps(&h), steps + 1, "Alt-click is not one undo step");
+        h.state_mut().engine.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(insert_param(&h, kick, 4, kind), kind.max, "Undo did not bring {name} back");
+    }
 }
 
 #[test]
@@ -711,6 +716,19 @@ fn alt_click_returns_audiosuite_parameter_sliders_to_their_defaults() {
     alt_press(&mut h, at, 0.0);
     assert_eq!(read(&h)["threshold"], threshold.default, "Alt-click on the value box did not return Threshold to its default");
     assert_eq!(h.ctx.memory(|m| m.focused()), focus, "Alt-click opened Threshold's value box for typing");
+}
+
+#[test]
+fn a_linked_delay_moves_both_sides_in_the_audiosuite_window() {
+    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    app.ui.audiosuite = Some("mod_delay".into());
+    let mut h = harness(app);
+    let time = param("mod_delay", "time");
+    let rail = h.get_by_role_and_label(Role::Slider, time.name).rect();
+    plain_click(&mut h, near_left(rail));
+    let params: BTreeMap<String, f32> = h.ctx.data(|d| d.get_temp(Id::unique(("as_params", "mod_delay".to_string())))).unwrap_or_default();
+    assert_ne!(params["time"], time.default, "a plain click did not move Time");
+    assert_eq!(params["right_time"], params["time"]);
 }
 
 #[test]

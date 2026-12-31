@@ -30,20 +30,25 @@
 //! closing it hides it until the link tears it down); on Linux and the BSDs it is embedded into
 //! an X11 window of ours (`kPlatformTypeX11EmbedWindowID`, through XWayland on Wayland desktops),
 //! and the frame is also the view's `Linux::IRunLoop`, whose descriptors and timers the handle's
-//! `idle` services. On macOS and Windows, when the view `canResize`, the window gets a resize
-//! handle: user resizes are constrained live by `checkSizeConstraint` (the window delegate's
+//! `idle` services. On Linux a view that supports VST3 3.8's `kPlatformTypeWaylandSurfaceID`
+//! may instead put its editor under the surface of a Wayland window of ours (the host context is
+//! its `IWaylandHost`, the frame its `IWaylandFrame`): always when it supports nothing else, and
+//! first when the compositor draws title bars; a view that fails to attach there is tried on X11
+//! with a fresh view, and one whose window the compositor gives no title bar after all is tried
+//! on X11 too. On macOS and Windows, when the view `canResize`, the window gets a resize handle:
+//! user resizes are constrained live by `checkSizeConstraint` (the window delegate's
 //! `windowWillResize:toSize:` / `WM_SIZING`) and applied with `onSize` once the window has its
 //! new size (`windowDidResize:` / `WM_SIZE`); the zoom button zooms to a constrained size. Window
 //! notifications caused by the host's own resizes (a plugin's `resizeView`, or snapping the
 //! window to a constrained size) are not negotiated again, and `resizeView` is accepted only
 //! from the attached view and refused (`kResultFalse`) while another one is in progress, so
-//! neither side can make resizes recurse. X11 windows keep the plugin's size. Content scaling
-//! (`IPlugViewContentScaleSupport`) is not hosted yet.
+//! neither side can make resizes recurse. X11 and Wayland windows keep the plugin's size. Content
+//! scaling (`IPlugViewContentScaleSupport`) is not hosted yet.
 //! [`Plugin::open_editor`] opens it directly; [`Plugin::editor`] returns a handle usable on the
 //! registered UI thread while the instance processes on the audio thread (VST3's own threading
 //! model: the controller and its views live on the UI thread). Parameter edits made in the editor
-//! (`IComponentHandler::performEdit`) are reported by the handle's `idle` so the host can write
-//! them into the session. The host creates `IMessage`/`IAttributeList` objects for the plugin
+//! (`IComponentHandler::performEdit`) are passed on to the processor with the next block, and
+//! reported by the handle's `idle` so the host can write them into the session. The host creates `IMessage`/`IAttributeList` objects for the plugin
 //! and proxies the component and controller connection points: their `notify` calls queue on the
 //! sender's side and are delivered on the registered UI thread, so a processor posting every
 //! block never runs controller work on the audio thread.
@@ -127,6 +132,8 @@ pub enum Vst3Error {
     NotFound(String),
     #[error("cannot create VST3 plugin `{0}`: {1}")]
     Instantiate(String, String),
+    #[error("VST3 plugin `{0}` is still being tried in a separate process, before its first use")]
+    Trying(String),
     #[error("VST3 processing: {0}")]
     Process(String),
     #[error("VST3 plugins are not supported on this platform")]
@@ -218,16 +225,39 @@ mod api {
     pub fn mono_to_stereo(id: &str) -> bool {
         registry::mono_to_stereo(id)
     }
+    pub fn failure_reason(id: &str) -> Option<String> {
+        registry::failure_reason(id)
+    }
+    pub fn trying(id: &str) -> bool {
+        crate::isolated::trying(id)
+    }
+    pub fn tries() -> (usize, u64) {
+        crate::isolated::tries()
+    }
+    pub fn set_waiting(on: bool) -> bool {
+        crate::isolated::set_waiting(on)
+    }
     pub fn release_dropped() {
-        ffi::release_dropped();
+        ffi::release_dropped(ffi::Release::Frame);
     }
     pub fn shutdown() {
         crate::isolated::stop_helpers();
-        ffi::release_dropped();
+        ffi::release_dropped(ffi::Release::All);
         ffi::exit_modules();
+    }
+    pub fn component_state(state: &[u8]) -> &[u8] {
+        ffi::split_state(state).map_or(state, |(component, _)| component)
     }
     pub fn register_ui_thread() {
         ffi::register_ui_thread();
+    }
+    #[cfg(windows)]
+    pub fn reads_of_process() -> Option<u64> {
+        ffi::window::reads_of_process()
+    }
+    #[cfg(not(windows))]
+    pub fn reads_of_process() -> Option<u64> {
+        None
     }
 }
 
@@ -308,9 +338,27 @@ mod api {
     pub fn mono_to_stereo(_id: &str) -> bool {
         false
     }
+    pub fn failure_reason(_id: &str) -> Option<String> {
+        None
+    }
+    pub fn trying(_id: &str) -> bool {
+        false
+    }
+    pub fn tries() -> (usize, u64) {
+        (0, 0)
+    }
+    pub fn set_waiting(_on: bool) -> bool {
+        true
+    }
     pub fn release_dropped() {}
     pub fn shutdown() {}
+    pub fn component_state(state: &[u8]) -> &[u8] {
+        state
+    }
     pub fn register_ui_thread() {}
+    pub fn reads_of_process() -> Option<u64> {
+        None
+    }
 }
 
 /// Every plugin in the standard VST3 folders, `VST3_PATH` and folders added with
@@ -472,6 +520,12 @@ pub fn register_ui_thread() {
     api::register_ui_thread()
 }
 
+/// How many times this process has read from files and devices so far, plugins included (Windows; `None` elsewhere). No
+/// plugin says when it has loaded its sounds, but while one does, this goes up.
+pub fn reads_of_process() -> Option<u64> {
+    api::reads_of_process()
+}
+
 /// Paints the app's window from a helper thread. Windows sends a paint only once no other message
 /// waits, which plugin windows can keep up for good; one asked for here waits its turn among them.
 /// It is not sent directly: that would start a frame inside whatever call of a plugin looks for
@@ -497,9 +551,10 @@ pub fn shutdown() {
     api::shutdown()
 }
 
-/// Lets go of the plugins that were dropped on another thread than the UI thread that made them:
-/// VST3 wants that done there, so they wait for this. Call it on the UI thread now and then (a
-/// no-op elsewhere); making a plugin there and [`shutdown`] do it too.
+/// Lets go of the plugins that were dropped: on another thread than the UI thread that made them (VST3 wants that done
+/// there), or on the UI thread since the call before last (their own windows may still have had messages on the way).
+/// Call it on the UI thread once per frame (a no-op elsewhere). Making a plugin there and [`shutdown`] do it too. A
+/// program that never calls it has no window, and there a plugin dropped on the UI thread goes at once.
 pub fn release_dropped() {
     api::release_dropped();
 }
@@ -522,11 +577,18 @@ pub fn instantiate_plugin(id: &str) -> Result<Vst3Plugin, Vst3Error> {
     registry::instantiate_plugin(id)
 }
 
+/// The component's part of a state from [`Plugin::save_state`]: all that the plugin sounds by. The edit controller's
+/// part holds what its editor shows. Bytes that are not such a state come back whole.
+pub fn component_state(state: &[u8]) -> &[u8] {
+    api::component_state(state)
+}
+
 /// Creates a plugin by `vst3:<class id>`; `None` if unknown or it fails to load.
 pub fn create(id: &str) -> Option<Box<dyn Plugin>> {
     parse_id(id)?;
     match api::instantiate(id) {
         Ok(p) => Some(p),
+        Err(Vst3Error::Trying(_)) => None,
         Err(e) => {
             log::warn!("{e}");
             None
@@ -550,6 +612,28 @@ pub fn held_name(id: &str) -> Option<String> {
 /// [`plugin_info`]; false for one that can't be loaded.
 pub fn mono_to_stereo(id: &str) -> bool {
     api::mono_to_stereo(id)
+}
+
+/// Why [`plugin_info`] has nothing for `id`, a listed plugin that was tried and failed to start (or that crashed the
+/// helper process it was tried in). `None` when it wasn't tried or isn't known.
+pub fn failure_reason(id: &str) -> Option<String> {
+    api::failure_reason(id)
+}
+
+/// Whether plugin `id` is being tried in a separate process now, before its first use here.
+pub fn trying(id: &str) -> bool {
+    api::trying(id)
+}
+
+/// How many plugins are being tried now, and how many tries ended since the program started.
+pub fn tries() -> (usize, u64) {
+    api::tries()
+}
+
+/// Whether this thread waits for a plugin that is being tried (`true` until told otherwise); returns what it was. With
+/// `false`, [`plugin_info`] and [`create`] start the try and have nothing for that plugin until it ends.
+pub fn set_waiting(on: bool) -> bool {
+    api::set_waiting(on)
 }
 
 /// Whether this thread may ask a VST3 plugin to turn text into a value. The plugin's parser is
