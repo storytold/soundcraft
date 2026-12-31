@@ -979,75 +979,8 @@ impl AudioState {
                     self.rendered_since_reset = false;
                     self.mix.reset();
                 }
-                Cmd::Scrub { track, at } => {
-                    if self.recording {
-                        continue;
-                    }
-                    self.playing = false;
-                    self.pending_len = 0;
-                    self.read = 0.0;
-                    self.end = None;
-                    self.looped = None;
-                    let target = at.max(0) as f64;
-                    if !self.scrub.active || self.scrub.track != Some(track) {
-                        self.scrub = ScrubState {
-                            active: true,
-                            ending: false,
-                            shuttle: false,
-                            shuttle_speed: 0.0,
-                            track: Some(track),
-                            pos: target,
-                            target,
-                            vel: 0.0,
-                            gain: 0.0,
-                        };
-                    } else {
-                        self.scrub.shuttle = false;
-                        self.scrub.target = target;
-                        self.scrub.ending = false;
-                    }
-                }
-                Cmd::Shuttle { track, start, speed } => {
-                    if self.recording {
-                        if let Some((_, seq)) = start {
-                            let _ = self.shared.shuttle_pending_seq.compare_exchange(seq, 0, Ordering::AcqRel, Ordering::Relaxed);
-                        }
-                        continue;
-                    }
-                    self.playing = false;
-                    self.pending_len = 0;
-                    self.read = 0.0;
-                    self.end = None;
-                    self.looped = None;
-                    let speed = f64::from(speed).clamp(-4.0, 4.0);
-                    if !self.scrub.active || self.scrub.track != Some(track) {
-                        let pos = start.map_or(self.scrub.pos, |(at, _)| at.max(0) as f64);
-                        self.scrub = ScrubState {
-                            active: true,
-                            ending: false,
-                            shuttle: true,
-                            shuttle_speed: speed,
-                            track: Some(track),
-                            pos,
-                            target: pos,
-                            vel: 0.0,
-                            gain: 0.0,
-                        };
-                    } else {
-                        if let Some((at, _)) = start {
-                            self.scrub.pos = at.max(0) as f64;
-                            self.scrub.target = self.scrub.pos;
-                            self.scrub.vel = 0.0;
-                        }
-                        self.scrub.shuttle = true;
-                        self.scrub.shuttle_speed = speed;
-                        self.scrub.ending = false;
-                    }
-                    if let Some((at, seq)) = start {
-                        self.shared.position.store(at.max(0), Ordering::Release);
-                        let _ = self.shared.shuttle_pending_seq.compare_exchange(seq, 0, Ordering::AcqRel, Ordering::Relaxed);
-                    }
-                }
+                Cmd::Scrub { track, at } => self.apply_scrub(track, at),
+                Cmd::Shuttle { track, start, speed } => self.apply_shuttle(track, start, speed),
                 Cmd::ScrubEnd => {
                     if self.scrub.active {
                         self.scrub.ending = true;
@@ -2231,6 +2164,77 @@ impl AudioState {
         }
         block.system_delay_samples = self.system_delay();
         clock.publish(block);
+    }
+
+    fn apply_scrub(&mut self, track: TrackId, at: Samples) {
+        if self.recording {
+            return;
+        }
+        self.playing = false;
+        self.pending_len = 0;
+        self.read = 0.0;
+        self.end = None;
+        self.looped = None;
+        let target = at.max(0) as f64;
+        if !self.scrub.active || self.scrub.track != Some(track) {
+            self.scrub = ScrubState {
+                active: true,
+                ending: false,
+                shuttle: false,
+                shuttle_speed: 0.0,
+                track: Some(track),
+                pos: target,
+                target,
+                vel: 0.0,
+                gain: 0.0,
+            };
+        } else {
+            self.scrub.shuttle = false;
+            self.scrub.target = target;
+            self.scrub.ending = false;
+        }
+    }
+
+    fn apply_shuttle(&mut self, track: TrackId, start: Option<(Samples, u64)>, speed: f32) {
+        if self.recording {
+            if let Some((_, seq)) = start {
+                let _ = self.shared.shuttle_pending_seq.compare_exchange(seq, 0, Ordering::AcqRel, Ordering::Relaxed);
+            }
+            return;
+        }
+        self.playing = false;
+        self.pending_len = 0;
+        self.read = 0.0;
+        self.end = None;
+        self.looped = None;
+        let speed = f64::from(speed).clamp(-4.0, 4.0);
+        if !self.scrub.active || self.scrub.track != Some(track) {
+            let pos = start.map_or(self.scrub.pos, |(at, _)| at.max(0) as f64);
+            self.scrub = ScrubState {
+                active: true,
+                ending: false,
+                shuttle: true,
+                shuttle_speed: speed,
+                track: Some(track),
+                pos,
+                target: pos,
+                vel: 0.0,
+                gain: 0.0,
+            };
+        } else {
+            if let Some((at, _)) = start {
+                self.scrub.pos = at.max(0) as f64;
+                self.scrub.target = self.scrub.pos;
+                self.scrub.vel = 0.0;
+            }
+            self.scrub.shuttle = true;
+            self.scrub.shuttle_speed = speed;
+            self.scrub.ending = false;
+        }
+        if let Some((at, seq)) = start {
+            self.shared.position.store(at.max(0), Ordering::Release);
+            let _ = self.shared.shuttle_pending_seq.compare_exchange(seq, 0, Ordering::AcqRel, Ordering::Relaxed);
+        }
     }
 
     /// Render tape-style forward/backward audition-solo scrub directly into `out`.
@@ -4070,10 +4074,8 @@ fn fold_gains(s: &Session) -> [(f32, f32); MAX_MAIN_CHANNELS] {
 #[cfg(test)]
 mod scrub_tests {
     use super::*;
-    use crate::{AtomicI64, Mutex};
     use craft_audio::AudioBuffer;
     use soundcraft_model::{ChannelFormat, Clip, ClipId, SourceAudio, SourceId};
-    use std::sync::atomic::AtomicU64;
 
     #[test]
     fn scrub_plays_soloed_track_forward_and_backward_and_fades_out() {
