@@ -495,7 +495,8 @@ pub struct Player {
     /// The input opened before the output on its device, until the app takes it
     /// ([`Player::take_opened_input`]).
     opened_input: Mutex<Option<record::Recorder>>,
-    /// Opened by [`Player::reopened_after_reset`]: the input does not ask for the chosen rate
+    /// Opened by a reopen after a reset ([`Player::reopened_after_reset`],
+    /// [`Player::reopened_after_reset_with_input`]): the input does not ask for the chosen rate
     /// either.
     keeps_device_rate: bool,
 }
@@ -2184,6 +2185,13 @@ fn output_request(cfg: &AudioConfig, want: u32, present: Option<u32>) -> (AudioC
     }
 }
 
+/// What the input opened first asks for when `input_first`: the output's request
+/// ([`output_request`]: `asked` at `rate`), also on a reopen after a reset. `None`: no input opens
+/// first.
+fn first_request(input_first: bool, asked: &AudioConfig, rate: u32) -> Option<(&AudioConfig, u32)> {
+    input_first.then_some((asked, rate))
+}
+
 /// The rate the output opens at first (see `stream::output_attempts`): that of the first
 /// configuration picked for the chosen rate, else the device's default configuration's.
 fn first_output_rate(picked: &[stream::OutputConfig], default: Option<&stream::OutputConfig>) -> Option<u32> {
@@ -2251,7 +2259,7 @@ fn try_output(session: &Arc<Session>, cfg: &AudioConfig, keep_device_rate: bool,
     // What the output asks for; the input opened first asks for the same, so that it opens at the
     // rate the output opens at, also on a reopen after a reset.
     let (asked, rate) = output_request(cfg, want, present);
-    let first = if input_first { open_input_first(&host, &asked, rate, want_ch) } else { None };
+    let first = first_request(input_first, &asked, rate).and_then(|(asked, rate)| open_input_first(&host, asked, rate, want_ch));
     // The output streams built: one built after another failed (or would not start) is not the
     // first stream tried, which an input opened first on ASIO does not survive.
     let builds = std::cell::Cell::new(0usize);
@@ -2501,7 +2509,7 @@ mod tests;
 
 #[cfg(test)]
 mod input_first_tests {
-    use super::{first_output_rate, input_first_dropped, input_first_rate, input_survives_output_open, output_request};
+    use super::{first_output_rate, first_request, input_first_dropped, input_first_rate, input_survives_output_open, output_request};
     use crate::AudioConfig;
 
     /// A reopen after a reset asks for the rate the device runs at now and no chosen rate, for the
@@ -2514,6 +2522,10 @@ mod input_first_tests {
         assert_eq!((asked.sample_rate, rate), (None, 44_100), "another app's rate stays");
         let (asked, rate) = output_request(&cfg, 48_000, None);
         assert_eq!((asked.sample_rate, rate), (Some(96_000), 48_000));
+        // The input opened first asks for that same request, after a reset too.
+        let (asked, rate) = output_request(&cfg, 48_000, Some(44_100));
+        assert_eq!(first_request(true, &asked, rate).map(|(a, r)| (a.sample_rate, r)), Some((None, 44_100)));
+        assert!(first_request(false, &asked, rate).is_none(), "a rebuild after a failed input opens none first");
     }
 
     #[test]

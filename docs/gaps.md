@@ -174,7 +174,8 @@ When you close a gap, delete its entry (or shrink it) in the same PR, and bump t
   opened (ASIO, Core Audio) and the input and output are one device (by the audio system's device
   id, so a Bluetooth headset's two devices of one name are two), the input opens before the output,
   at launch, on Apply, on Reconnect and on the automatic reopen after a device reset, at the
-  rate the output opens at. The output callback then mixes the input of the same device cycle. On an RME UFX under Core Audio the monitor round trip
+  rate the output opens at. The output callback then mixes the input of the same device
+  cycle. On an RME UFX under Core Audio the monitor round trip
   fell by one buffer against `main`: 1154 against 1410 samples at 256 frames and 386 against 450
   at 64 (the reported input plus output is 623 and 239; the rest is the monitor ring's reserve),
   at launch and after Apply; takes land where they did on `main`. The callback order is the
