@@ -10341,6 +10341,26 @@ fn a_monitored_input_leaves_its_aux_automation_with_the_played_tracks() {
     }
 }
 
+/// A track rendered alone gets no plugins of the tracks it silences, and sounds as if they had none.
+#[test]
+fn a_track_rendered_alone_makes_no_plugins_of_the_others() {
+    let mut s = synth_session(-6.0);
+    let played = s.tracks[0].id;
+    let range = Range::new(0, 24_000);
+    let alone = render_track_pre_fader(&s, played, range).audio;
+    assert!(alone[0].iter().any(|v| v.abs() > 0.01));
+    for kind in [TrackKind::Instrument, TrackKind::Aux, TrackKind::Master] {
+        let t = s.add_track(kind, ChannelFormat::Stereo, None);
+        let track = s.track_mut(t).unwrap();
+        track.mixer.inserts[0] = Some(Insert::new("compressor"));
+        track.instrument = (kind == TrackKind::Instrument).then(|| Insert::new("subtractive_synth"));
+    }
+    let mut render = PreFaderRender::new(&s, played, range);
+    assert!(render.next_block().is_some());
+    assert_eq!(render.plugin_count(), 1, "the played track's own instrument");
+    assert_eq!(render_track_pre_fader(&s, played, range).audio, alone);
+}
+
 /// Three stems on outputs of their own play together, whichever of them has a plugin that takes time.
 #[test]
 fn stems_on_outputs_of_their_own_stay_together() {

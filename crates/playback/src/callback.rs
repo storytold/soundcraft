@@ -3001,6 +3001,11 @@ impl Side {
         self.capture_states_checked().0
     }
 
+    /// The slots whose instance can be asked for its state.
+    pub(crate) fn state_slots(&self) -> Vec<(TrackId, usize)> {
+        self.states.keys().filter(|k| !matches!(self.refused.get(*k), Some(Refused::Unopened(_)))).copied().collect()
+    }
+
     /// Every live instance's state, and the slots whose instance failed to give one.
     pub(crate) fn capture_states_checked(&mut self) -> (PluginStates, Vec<(TrackId, usize)>) {
         self.read_states(|_| true)

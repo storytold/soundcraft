@@ -430,7 +430,7 @@ where
     )
 }
 
-fn output_sample<T: cpal::SizedSample + cpal::FromSample<f32>>(sample: f32) -> T {
+pub(crate) fn output_sample<T: cpal::SizedSample + cpal::FromSample<f32>>(sample: f32) -> T {
     // The I24 conversion scales +1.0 to 0x800000, which is negative full scale
     // when ASIO packs it into three bytes.
     const I24_POSITIVE_FULL_SCALE: f32 = 8_388_607.0 / 8_388_608.0;

@@ -13,6 +13,7 @@ mod color_palette;
 mod dynamics_panel;
 mod eq_graph;
 mod eq_panel;
+mod eq_strip;
 pub(crate) mod escape;
 mod history;
 pub(crate) mod io_listen_paths;
