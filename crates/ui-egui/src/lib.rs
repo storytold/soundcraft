@@ -702,10 +702,19 @@ pub enum Gesture {
     },
     ZoomBox {
         start: f32,
-        current: f32,
-        lane_y: [f32; 2],
     },
-    ZoomOut,
+}
+
+/// What a Zoom drag (a [`Gesture::ZoomBox`]) keeps besides where it started: kept here, not in the public
+/// [`Gesture`], so that enum keeps its shape. Only read while the gesture is a `ZoomBox`, and set when one begins.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct ZoomDrag {
+    /// A zoom-out drag (chosen by Alt at the press): it draws no box and zooms out on release.
+    pub(crate) out: bool,
+    /// The pointer's latest x, clamped to the timeline.
+    pub(crate) current: f32,
+    /// The top and bottom of the track the box is drawn over.
+    pub(crate) lane_y: [f32; 2],
 }
 
 /// One instrument parameter edited in the plugin's own editor, held until the gesture ends.
@@ -1040,6 +1049,8 @@ pub struct SoundApp {
     /// peaks since the previous take. The only reader of the player's meters; windows read this.
     pub(crate) meter_snapshot: soundcraft_playback::MeterSnapshot,
     pub gesture: Option<Gesture>,
+    /// The live state of a Zoom drag, read only while `gesture` is a [`Gesture::ZoomBox`].
+    pub(crate) zoom_drag: ZoomDrag,
     /// Whether a fader gesture was last set in the separate Mix window's pass, not in the main window's. A touch that the
     /// system takes back there ends only a gesture of its own window.
     pub(crate) fader_gesture_in_mix: bool,

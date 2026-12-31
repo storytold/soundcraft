@@ -1134,7 +1134,7 @@ fn alt_click_and_alt_drag_zoom_out_without_drawing_a_box() {
         dragged.drag_at(from);
         dragged.hover_at(to);
         dragged.step();
-        assert!(matches!(dragged.state().gesture, Some(Gesture::ZoomOut)));
+        assert!(matches!(dragged.state().gesture, Some(Gesture::ZoomBox { .. })) && dragged.state().zoom_drag.out);
         dragged.drop_at(to);
         dragged.step();
         dragged.event(egui::Event::ModifiersChanged(egui::Modifiers::NONE));
@@ -1198,8 +1198,8 @@ fn zoom_drag_release_outside_timeline_matches_the_preview() {
     h.hover_at(outside);
     h.step();
     h.step();
-    let Some(Gesture::ZoomBox { current, .. }) = &h.state().gesture else { panic!("zoom box was not active") };
-    assert_eq!(*current, tl.max.x);
+    assert!(matches!(h.state().gesture, Some(Gesture::ZoomBox { .. })), "zoom box was not active");
+    assert_eq!(h.state().zoom_drag.current, tl.max.x);
     h.drop_at(outside);
     h.step();
 
@@ -1223,6 +1223,27 @@ fn escape_cancels_a_zoom_drag_without_consuming_single_zoom() {
     assert_eq!(h.state().engine.session().edit.tool, Tool::Zoom);
 }
 
+/// With a framework control such as a panel tab focused, Escape is the window's cancel, not an egui key.
+#[test]
+fn escape_cancels_a_zoom_drag_with_a_framework_tab_focused() {
+    let mut h = zoom_demo("single");
+    let from = lane_point(&h, 0);
+    let before = h.state().engine.session().edit.zoom;
+    start_drag(&mut h, from);
+    assert!(matches!(h.state().gesture, Some(Gesture::ZoomBox { .. })));
+
+    h.get_by_role_and_label(egui::accesskit::Role::Tab, "Clips").focus();
+    h.step();
+    assert_ne!(h.ctx.memory(|m| m.focused()), Some(crate::framework::session_view_id(true)), "the tab took the focus");
+    h.event(egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE });
+    h.step();
+    assert!(h.state().gesture.is_none());
+    h.drop_at(from + vec2(180.0, 0.0));
+    h.step();
+    assert_eq!(h.state().engine.session().edit.zoom, before);
+    assert_eq!(h.state().engine.session().edit.tool, Tool::Zoom);
+}
+
 #[test]
 fn zoom_cursor_stays_with_the_gesture_chosen_when_the_drag_started() {
     let from_zoom_in = |alt_at_start: bool| {
@@ -1232,7 +1253,7 @@ fn zoom_cursor_stays_with_the_gesture_chosen_when_the_drag_started() {
             h.event(egui::Event::ModifiersChanged(egui::Modifiers::ALT));
         }
         start_drag(&mut h, from);
-        let box_drag = matches!(h.state().gesture, Some(Gesture::ZoomBox { .. }));
+        let box_drag = matches!(h.state().gesture, Some(Gesture::ZoomBox { .. })) && !h.state().zoom_drag.out;
         assert_eq!(box_drag, !alt_at_start);
         h.event(egui::Event::ModifiersChanged(if alt_at_start { egui::Modifiers::NONE } else { egui::Modifiers::ALT }));
         h.hover_at(from + vec2(40.0, 0.0));

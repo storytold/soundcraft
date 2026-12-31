@@ -139,7 +139,10 @@ pub(super) fn overlay(app: &mut SoundApp, ui: &mut Ui, tl: Rect, area: Rect) {
         let x = x_of(s, tl, to);
         painter.line_segment([pos2(x, r[1]), pos2(x, r[3])], Stroke::new(2.0, Color32::WHITE));
     }
-    if let Some(Gesture::ZoomBox { start, current, lane_y }) = &app.gesture {
+    if let Some(Gesture::ZoomBox { start }) = &app.gesture
+        && !app.zoom_drag.out
+    {
+        let crate::ZoomDrag { current, lane_y, .. } = &app.zoom_drag;
         let (x0, x1) = (start.min(*current).clamp(tl.min.x, tl.max.x), start.max(*current).clamp(tl.min.x, tl.max.x));
         let box_rect = Rect::from_min_max(pos2(x0, lane_y[0].max(tl.min.y)), pos2(x1, lane_y[1].min(tl.max.y)));
         let zoom_painter = painter.with_clip_rect(tl);

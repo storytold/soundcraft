@@ -167,9 +167,8 @@ pub(super) fn drive_drag(app: &mut SoundApp, ctx: &egui::Context) {
     if app.gesture.is_none() || matches!(app.gesture, Some(Gesture::Fader { .. } | Gesture::SendFader { .. })) {
         return;
     }
-    if matches!(app.gesture, Some(Gesture::ZoomBox { .. } | Gesture::ZoomOut))
-        && (ctx.input(|i| i.key_pressed(egui::Key::Escape)) || app.engine.session().edit.tool != Tool::Zoom)
-    {
+    // Escape reaches a Zoom drag as an egui key or, with a framework control focused, as the window's cancel.
+    if matches!(app.gesture, Some(Gesture::ZoomBox { .. })) && (crate::framework::take_escape(ctx) || app.engine.session().edit.tool != Tool::Zoom) {
         app.gesture = None;
         return;
     }
@@ -356,8 +355,8 @@ fn follow_pointer(app: &mut SoundApp, ctx: &egui::Context, p: Pos2, held: bool) 
                 }
             }
         }
-        Some(Gesture::ZoomBox { current, .. }) => {
-            *current = inside.x;
+        Some(Gesture::ZoomBox { .. }) => {
+            app.zoom_drag.current = inside.x;
             ctx.request_repaint();
         }
         _ => {}
@@ -447,19 +446,20 @@ fn finish_drag(app: &mut SoundApp, s: &Session, tl: Rect, p: Option<Pos2>) {
                 write_stroke(app, track, &automation_id(&param), &points);
             }
         }
-        Some(Gesture::ZoomBox { start, current, .. }) => {
-            let release_x = p.map_or(current, |point| point.x.clamp(tl.min.x, tl.max.x));
-            let (a, b) = zoom_drag_samples(s, tl, start, release_x);
-            if b > a {
-                let spp = ((b - a) as f64 / f64::from(tl.width())).max(0.25);
-                let _ = app.run("view.zoom_set", json!({"samples_per_px": spp}));
-                let _ = app.run("view.scroll", json!({"to": a}));
+        Some(Gesture::ZoomBox { start }) => {
+            let crate::ZoomDrag { out, current, .. } = std::mem::take(&mut app.zoom_drag);
+            if out {
+                let _ = app.run("view.zoom_out", json!({}));
+            } else {
+                let release_x = p.map_or(current, |point| point.x.clamp(tl.min.x, tl.max.x));
+                let (a, b) = zoom_drag_samples(s, tl, start, release_x);
+                if b > a {
+                    let spp = ((b - a) as f64 / f64::from(tl.width())).max(0.25);
+                    let _ = app.run("view.zoom_set", json!({"samples_per_px": spp}));
+                    let _ = app.run("view.scroll", json!({"to": a}));
+                }
             }
             // A box that covers no samples still ends the gesture, as a click does.
-            let _ = app.run("edit.zoom_complete", json!({}));
-        }
-        Some(Gesture::ZoomOut) => {
-            let _ = app.run("view.zoom_out", json!({}));
             let _ = app.run("edit.zoom_complete", json!({}));
         }
         _ => {}

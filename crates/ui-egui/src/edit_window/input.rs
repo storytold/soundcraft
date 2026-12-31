@@ -429,10 +429,10 @@ fn start_gesture(app: &mut SoundApp, ui: &mut Ui, c: &LaneCtx<'_>, resp: &egui::
                     super::automation::auto_value(lane, super::automation::lane_range(track, &param), origin.y),
                 )],
             }),
-            Tool::Zoom if mods.alt => Some(Gesture::ZoomOut),
             Tool::Zoom => {
                 let start = x_of(app.engine.session(), inp.tl, at_origin);
-                Some(Gesture::ZoomBox { start, current: start, lane_y: [lane.min.y, lane.max.y] })
+                app.zoom_drag = crate::ZoomDrag { out: mods.alt, current: start, lane_y: [lane.min.y, lane.max.y] };
+                Some(Gesture::ZoomBox { start })
             }
         };
     }
@@ -654,7 +654,7 @@ pub(super) fn lane_interaction(app: &mut SoundApp, ui: &mut Ui, track: &Track, l
             Tool::Selector => egui::CursorIcon::Text,
             // A running Zoom gesture keeps the cursor of the gesture chosen when the drag started.
             Tool::Zoom => match app.gesture {
-                Some(Gesture::ZoomOut) => egui::CursorIcon::ZoomOut,
+                Some(Gesture::ZoomBox { .. }) if app.zoom_drag.out => egui::CursorIcon::ZoomOut,
                 Some(Gesture::ZoomBox { .. }) => egui::CursorIcon::ZoomIn,
                 _ if mods.alt => egui::CursorIcon::ZoomOut,
                 _ => egui::CursorIcon::ZoomIn,
