@@ -574,7 +574,7 @@ pub(crate) fn show_stopped(app: &mut SoundApp, ui: &Ui) {
 
 /// Edit-window auto-scroll mode for [`follow_mode_update`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum ScrollFollowMode {
+pub(crate) enum ScrollFollowMode {
     None,
     Page,
     Continuous,
@@ -582,7 +582,7 @@ pub(super) enum ScrollFollowMode {
 
 impl ScrollFollowMode {
     /// `center` pages like `page` here: Center Playhead has no behaviour of its own yet.
-    pub(super) fn parse(mode: &str) -> Self {
+    pub(crate) fn parse(mode: &str) -> Self {
         match mode {
             "page" | "center" => Self::Page,
             "continuous" => Self::Continuous,
@@ -608,7 +608,7 @@ pub(super) fn centered_scroll(pos: Samples, width_px: f32, samples_per_px: f64) 
 ///   until playback restarts or the mode is re-selected, or until the playhead catches up with the
 ///   middle of the window (the caller clears `hold` then). A zoom is no pan: the caller reports it
 ///   by passing the scroll it left as `last_scroll`, and the view is centred again.
-pub(super) fn follow_mode_update(mode: ScrollFollowMode, frame: FollowFrame, width_px: f32, samples_per_px: f64) -> (bool, Option<Samples>) {
+pub(crate) fn follow_mode_update(mode: ScrollFollowMode, frame: FollowFrame, width_px: f32, samples_per_px: f64) -> (bool, Option<Samples>) {
     match mode {
         ScrollFollowMode::None => (false, None),
         ScrollFollowMode::Page => follow_update(FollowFrame { mode_follow: true, ..frame }),
@@ -686,15 +686,15 @@ pub(super) fn follow_playhead(app: &mut SoundApp, tl: Rect) {
 
 /// One frame's inputs to [`follow_update`].
 #[derive(Clone, Copy)]
-pub(super) struct FollowFrame {
-    pub(super) playing: bool,
-    pub(super) mode_follow: bool,
-    pub(super) playhead_visible: bool,
-    pub(super) cur: Samples,
-    pub(super) last_scroll: Samples,
-    pub(super) last_follow_to: Option<Samples>,
-    pub(super) hold: bool,
-    pub(super) pos: Samples,
+pub(crate) struct FollowFrame {
+    pub(crate) playing: bool,
+    pub(crate) mode_follow: bool,
+    pub(crate) playhead_visible: bool,
+    pub(crate) cur: Samples,
+    pub(crate) last_scroll: Samples,
+    pub(crate) last_follow_to: Option<Samples>,
+    pub(crate) hold: bool,
+    pub(crate) pos: Samples,
 }
 
 /// Next follow state after observing one frame: `(hold, follow_to)`.

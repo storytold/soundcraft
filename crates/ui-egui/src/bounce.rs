@@ -2,6 +2,7 @@
 //! bounce can be cancelled.
 
 use crate::SoundApp;
+use crate::controls::EditorUi as _;
 use crate::theme::{Tokens, bold};
 use serde_json::Value;
 use soundcraft_engine::file_access;
@@ -46,8 +47,11 @@ pub fn start(app: &mut SoundApp, params: &Value) -> bool {
     // A punch still in its tail is placed first, so the bounce holds it (the dialog comes here
     // without `run`, which does the same for the command).
     app.settle_take_tail();
+    app.finish_waiting_pass();
     app.take_editor_edits_for_export();
-    match soundcraft_engine::cmd::bounce_job(&app.export_engine(), params) {
+    let e = app.export_engine();
+    app.bounce_unasked = app.unasked_settings_status();
+    match soundcraft_engine::cmd::bounce_job(&e, params) {
         Ok(job) => app.bounce = Some(job.with_background_publication()),
         Err(e) => app.ui.say(crate::localization::error_text(&e.to_string())),
     }
@@ -88,6 +92,7 @@ pub(crate) fn start_stems(app: &mut SoundApp, params: &Value, reply: std::sync::
     }
     // As in [`start`]: a control request comes here without `run`, too.
     app.settle_take_tail();
+    app.finish_waiting_pass();
     app.take_editor_edits_for_export();
     let first = soundcraft_engine::cmd::stems_job(&app.export_engine(), params).and_then(|mut stems| Ok((stems.next_stem()?, stems)));
     match first {
@@ -98,7 +103,7 @@ pub(crate) fn start_stems(app: &mut SoundApp, params: &Value, reply: std::sync::
         // Every track is inactive, or muted and sends nothing the mix still plays.
         Ok((None, stems)) => {
             let done = stems.reply();
-            explain_what_is_missing(app, &done);
+            explain_what_is_missing(app, BOUNCE_STEMS_ID, &done);
             let _ = reply.send(crate::control::ok(done));
         }
         Err(error) => {
@@ -136,7 +141,7 @@ fn stem_done(app: &mut SoundApp, mut export: StemsExport, path: std::path::PathB
         }
         Ok(None) => {
             let reply = export.stems.reply();
-            explain_what_is_missing(app, &reply);
+            explain_what_is_missing(app, BOUNCE_STEMS_ID, &reply);
             let _ = export.reply.send(crate::control::ok(reply));
             Ok(true)
         }
@@ -218,8 +223,9 @@ pub fn step(app: &mut SoundApp, ctx: &egui::Context) {
             let audio: Vec<(&str, &str)> = done.missing_audio.iter().map(|m| (m.audio.as_str(), m.track.as_str())).collect();
             let missing: Vec<(&str, &str)> = done.missing_plugins.iter().map(|m| (m.plugin.as_str(), m.track.as_str())).collect();
             let failed: Vec<(&str, &str)> = done.failed_plugins.iter().map(|f| (f.plugin.as_str(), f.track.as_str())).collect();
-            // First, so a narrow window doesn't cut it off.
-            let said = [missing_audio(&audio), missing_plugins(&missing), failed_plugins(&failed), Some(bounced)];
+            let off: Vec<&str> = done.left_out.iter().map(String::as_str).collect();
+            // What is missing comes first, so a narrow window doesn't cut it off.
+            let said = [missing_audio(&audio), missing_plugins(&missing), failed_plugins(&failed), switched_off(&off), Some(bounced)];
             Some(said.into_iter().flatten().collect::<Vec<_>>().join(" "))
         }
         Err(e) => {
@@ -229,6 +235,13 @@ pub fn step(app: &mut SoundApp, ctx: &egui::Context) {
             }
             Some(crate::localization::error_text(&e.to_string()))
         }
+    };
+    let old = app.bounce_unasked.take().filter(|_| succeeded);
+    // (stems say theirs themselves, before this)
+    let status = match (status, old) {
+        (Some(status), Some(old)) => Some(format!("{status} {old}")),
+        (None, Some(old)) if !app.ui.status.is_empty() => Some(format!("{} {old}", app.ui.status)),
+        (status, old) => status.or(old),
     };
     if let Some(status) = status {
         app.ui.say(status);
@@ -370,8 +383,29 @@ fn missing_audio(missing: &[(&str, &str)]) -> Option<String> {
     }
 }
 
-/// Puts what a command's `reply` says is missing from what it rendered on the status line.
-pub(crate) fn explain_what_is_missing(app: &mut SoundApp, reply: &Value) {
+/// The status line about plugins a render went without because they are switched off after a crash.
+fn switched_off(names: &[&str]) -> Option<String> {
+    (!names.is_empty()).then(|| crate::localized_format!("Rendered without {plugins}, switched off after a crash.", plugins = names.join(", ")))
+}
+
+/// The status line about the switched-off plugins that command `id` says it went without, or left alone.
+fn left_out(id: &str, reply: &Value) -> Option<String> {
+    let off: Vec<&str> = reply["left_out"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+    match (id, off.as_slice()) {
+        (
+            "automation.write_to_all"
+            | "edit.automation_trim_to_all"
+            | "edit.automation_glide_to_all"
+            | "edit.automation_trim_to_current"
+            | "edit.automation_glide_to_current",
+            [_, ..],
+        ) => Some(crate::localized_format!("The automation of {plugins} stays as it is: switched off after a crash.", plugins = off.join(", "))),
+        (_, off) => switched_off(off),
+    }
+}
+
+/// Puts what `reply` says command `id` went without, or left alone, on the status line.
+pub(crate) fn explain_what_is_missing(app: &mut SoundApp, id: &str, reply: &Value) {
     let listed = |list: &str, name: &str| -> Vec<(&str, &str)> {
         let all = reply[list].as_array().into_iter().flatten();
         all.filter_map(|x| Some((x[name].as_str()?, x["track"].as_str()?))).collect()
@@ -379,7 +413,7 @@ pub(crate) fn explain_what_is_missing(app: &mut SoundApp, reply: &Value) {
     let audio = missing_audio(&listed("missing_audio", "audio"));
     let missing = missing_plugins(&listed("missing_plugins", "plugin"));
     let failed = failed_plugins(&listed("failed_plugins", "plugin"));
-    let status: Vec<String> = [audio, missing, failed].into_iter().flatten().collect();
+    let status: Vec<String> = [audio, missing, failed, left_out(id, reply)].into_iter().flatten().collect();
     if !status.is_empty() {
         app.ui.say(status.join(" "));
     }
@@ -447,15 +481,15 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
         } else {
             crate::localized_format!("Bouncing {name}", name = name)
         };
-        ui.label(egui::RichText::new(heading).font(bold(13.0)));
+        ui.caption(egui::RichText::new(heading).font(bold(13.0)));
         if publishing && one_file {
-            ui.spinner();
-            ui.label(crate::localization::text("Writing the finished file"));
+            ui.busy();
+            ui.caption(crate::localization::text("Writing the finished file"));
         } else {
-            ui.add(egui::ProgressBar::new(progress));
+            ui.progress(progress);
             ui.horizontal(|ui| {
-                cancel |= ui.add_enabled(!publishing, egui::Button::new(crate::localization::text("Cancel"))).clicked();
-                ui.label(egui::RichText::new(state).color(Tokens::current().text_dim));
+                cancel |= ui.add_enabled_control(!publishing, crate::controls::Action::new(crate::localization::text("Cancel"))).clicked();
+                ui.caption(egui::RichText::new(state).color(Tokens::current().text_dim));
             });
         }
     });

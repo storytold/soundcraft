@@ -21,6 +21,7 @@ mod batch_rename;
 pub mod bounce;
 pub mod channel_titles;
 pub mod control;
+mod controls;
 pub mod credits;
 pub mod dialogs;
 pub mod docking;
@@ -270,6 +271,9 @@ pub struct UiState {
     /// is placed, for a driver whose reported latency is off. Positive places takes later.
     /// Within ±[`RECORD_OFFSET_LIMIT`].
     pub record_offset: i64,
+    /// Last explicitly saved measurement, in ui.json on this machine only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub loopback_profile: Option<soundcraft_playback::loopback::Profile>,
     /// The Mix window lives in its own native window (Window › Mix in Separate Window); the main
     /// window then always shows Edit.
     pub mix_separate: bool,
@@ -335,7 +339,8 @@ pub struct UiState {
     pub src_quality: String,
 }
 
-/// An announcement of [`UiState::say_for_sure`].
+/// An announcement of [`UiState::say_for_sure`], or of an import's warning, which another file of the same frame must
+/// not silence.
 #[derive(Clone, Debug)]
 pub struct KeptAnnouncement {
     /// Its count in `UiState::announcements`.
@@ -445,6 +450,7 @@ impl Default for UiState {
             audio: soundcraft_playback::AudioConfig::default(),
             midi_sync: Default::default(),
             record_offset: 0,
+            loopback_profile: None,
             mix_separate: false,
             show_io_setup: false,
             show_listen_level: false,
@@ -528,15 +534,21 @@ pub struct MeterDisplay {
     pub hold_age: [f32; METER_BARS],
     pub clip: bool,
     pub gr: f32,
+    /// Gain reduction of each insert, dB, by slot.
+    pub insert_gr: [f32; soundcraft_model::INSERT_SLOTS],
+    /// The peaks going into and coming out of each insert whose window is open (linear), by slot: the first channel's and
+    /// the loudest of the others'.
+    pub insert_levels: [[[f32; 2]; 2]; soundcraft_model::INSERT_SLOTS],
     /// [`soundcraft_mix::PluginFailures::count`] as last seen.
     pub plugin_failures: u32,
 }
 
 impl MeterDisplay {
-    /// Whether any channel still shows a level or a peak hold, so the meter keeps falling (or its
-    /// hold has yet to expire) and needs repainting.
+    /// Whether any channel still shows a level or a peak hold, or an insert its levels or gain reduction, so the
+    /// meter keeps falling (or its hold has yet to expire) and needs repainting.
     pub fn is_moving(&self) -> bool {
         self.level.iter().chain(&self.hold).any(|v| *v > 0.0001)
+            || self.insert_gr.iter().chain(self.insert_levels.as_flattened().as_flattened()).any(|v| *v > 0.0)
     }
 }
 
@@ -822,6 +834,17 @@ struct TakeEnd {
     followed: Option<((Range, Range), Range)>,
 }
 
+/// The recovery copy in the autosave folder that was made while a plugin didn't give its settings, once it has.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum LateCopy {
+    #[default]
+    None,
+    /// It is there, with older settings and a note about the plugin.
+    Stands,
+    /// What replaces it was handed to the autosaver, and may still fail.
+    Replacing,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum RecoveryRetention {
     Normal,
@@ -866,6 +889,7 @@ pub struct SoundApp {
     /// The takes of busses in the record pass under way.
     bus_recorders: Vec<soundcraft_playback::record::Recorder>,
     pub tuner: panels::tuner::Tuner,
+    pub(crate) loopback: panels::loopback::Panel,
     /// The open input was opened for the tuner alone: it closes with the tuner, once nothing else uses it.
     tuner_opened_input: bool,
     /// No track or take has asked for the input since the tuner did, whether it opened or not.
@@ -1013,6 +1037,10 @@ pub struct SoundApp {
     take_just_ended: bool,
     /// The plan in `take_plan` isn't known to be in an autosave: the last write of it failed.
     take_unsaved: bool,
+    /// The pass Stop ended whose takes aren't placed yet: their files are still being finished.
+    finishing: Option<app::playback::FinishingPass>,
+    /// The session as it was before a take was placed that the Edit window hasn't drawn yet.
+    before_unshown_take: Option<std::sync::Arc<soundcraft_model::Session>>,
     pub ui: UiState,
     /// The selected section of the combined audio setup window. This is transient menu intent.
     playback_engine_section: PlaybackEngineSection,
@@ -1040,8 +1068,17 @@ pub struct SoundApp {
     fallback_take_dir: Option<std::path::PathBuf>,
     /// Writes the open session's autosaves in the background, once there is something to write.
     autosaver: Option<soundcraft_engine::autosave::Autosaver>,
+    /// The ids of the plugins that never came back from giving their settings, once they are looked up.
+    unanswering: Option<std::collections::BTreeSet<String>>,
+    /// Such plugins whose settings would have been read since that was last told, each by name and track.
+    unasked: Vec<String>,
+    /// Those that a save on the way out has kept this session open for, to say it.
+    stayed_open_for: std::collections::BTreeSet<String>,
+    /// What to say about them when the running bounce is done.
+    bounce_unasked: Option<String>,
     /// The document revision last handed to the autosaver (0 once that autosave is stale).
     autosaved_rev: u64,
+    late_copy: LateCopy,
     recovery_retention: RecoveryRetention,
     /// Unsaved work that earlier runs left in the autosave folder, offered for recovery.
     pub leftovers: Vec<soundcraft_engine::autosave::Leftover>,
@@ -1261,6 +1298,8 @@ pub struct SoundApp {
     shown_plugin_windows: Vec<(TrackId, usize)>,
     /// `Engine::state_generation_count` as of the last session handed to the player.
     last_gen_count: u64,
+    /// The player was last given the session with this many crashed plugins switched on again.
+    last_releases: u64,
     fonts_ready: bool,
     fonts_installed: bool,
     /// The interface language the fonts were installed for; a switch reorders the CJK fallbacks
@@ -1375,6 +1414,8 @@ pub struct SoundApp {
     pub(crate) freeze: Option<(soundcraft_engine::freeze::FreezeJob, serde_json::Value)>,
     /// That Freeze is rendered and being stored: the only `track.freeze` that may run beside it.
     pub(crate) freeze_storing: bool,
+    /// What to say when that Freeze is done about plugins that weren't asked for their settings.
+    pub(crate) freeze_unasked: Option<String>,
     /// The stems bounce that [`Self::bounce`] renders one stem of.
     pub(crate) stems: Option<bounce::StemsExport>,
     /// Audio files importing in the background (issue #597).

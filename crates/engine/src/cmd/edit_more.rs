@@ -252,7 +252,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Trim to Current",
             ["Edit", "Automation"],
             None,
-            "{tracks?, start?, end?} — edit.automation_trim_to_all for the parameter each track shows (volume if its view is no parameter)",
+            "{tracks?, start?, end?} — edit.automation_trim_to_all for the parameter each track shows (volume if its view is no parameter) → {lanes, left_out?}",
             has_range,
             |e, p| trim_glide_shown(e, p, false, "edit.automation_trim_to_current")
         ),
@@ -261,7 +261,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Glide to Current",
             ["Edit", "Automation"],
             None,
-            "{tracks?, start?, end?} — edit.automation_glide_to_all for the parameter each track shows (volume if its view is no parameter)",
+            "{tracks?, start?, end?} — edit.automation_glide_to_all for the parameter each track shows (volume if its view is no parameter) → {lanes, left_out?}",
             has_range,
             |e, p| trim_glide_shown(e, p, true, "edit.automation_glide_to_current")
         ),
@@ -270,7 +270,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Trim to All Enabled",
             ["Edit", "Automation"],
             None,
-            "{tracks?, start?, end?} — offsets every enabled lane in the selection so it starts at the current control value",
+            "{tracks?, start?, end?} — offsets every enabled lane in the selection so it starts at the current control value → {lanes, left_out?} as automation.write_to_all gives it",
             has_range,
             |e, p| trim_glide(e, p, false, false, "edit.automation_trim_to_all")
         ),
@@ -279,7 +279,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Glide to All Enabled",
             ["Edit", "Automation"],
             None,
-            "{tracks?, start?, end?} — ramps every enabled lane from its value at the start to the current value at the end",
+            "{tracks?, start?, end?} — ramps every enabled lane from its value at the start to the current value at the end → {lanes, left_out?} as automation.write_to_all gives it",
             has_range,
             |e, p| trim_glide(e, p, true, false, "edit.automation_glide_to_all")
         ),
@@ -954,9 +954,7 @@ fn to_playlist(e: &mut Engine, p: &Value, dest: Dest, mv: bool, id: &str) -> Res
             Dest::New | Dest::Duplicate => {
                 let mut clips: Vec<Clip> =
                     if dest == Dest::Duplicate { s.track(*t).map(|tr| tr.clips().to_vec()).unwrap_or_default() } else { Vec::new() };
-                for c in &mut clips {
-                    c.id = crate::clip_effects::id_for_copy(s, c.id);
-                }
+                ops::renew_ids(s, &mut clips);
                 let Some(tr) = s.track_mut(*t) else { continue };
                 let name = new_playlist_name(tr);
                 tr.playlists.push(Playlist { name, clips });
@@ -973,13 +971,15 @@ fn to_playlist(e: &mut Engine, p: &Value, dest: Dest, mv: bool, id: &str) -> Res
         }
         // A move carries only what it clears from the main playlist; locked clips stay there.
         let clips = if mv { ops::take_range(s, *t, r) } else { ops::copy_range(s, *t, r) };
+        let performances = ops::copied_performances(s, *t, r, &clips);
         let main = s.track(*t).map_or(0, |tr| tr.active_playlist);
         if let Some(tr) = s.track_mut(*t) {
             tr.active_playlist = idx;
         }
         // All at once, so clips that overlap (crossfades) don't cut each other. Without Shuffle nothing refuses.
         let placed = ops::paste(s, *t, r.start, &clips, r.len(), false).unwrap_or_default();
-        crate::clip_effects::share_copy(s, clips.iter().map(|c| c.id).zip(placed), r.start);
+        crate::clip_effects::share_copy(s, clips.iter().zip(placed.iter().copied()), r.start);
+        ops::keep_performances(s, &placed, performances);
         if let Some(tr) = s.track_mut(*t) {
             tr.active_playlist = main;
         }
@@ -1223,9 +1223,14 @@ fn trim_glide_lanes(e: &mut Engine, p: &Value, glide: bool, id: &str, params: im
     // A plugin parameter the insert doesn't store has no current value to go to (see
     // `stored_current`). With no lane left the session isn't touched: no undo step, Redo stays.
     let (mut lanes, mut skipped) = (Vec::new(), 0);
+    let mut left_out = std::collections::BTreeSet::new();
     for t in &tracks {
         let Some(tr) = e.session().track(*t) else { continue };
         for param in params(tr) {
+            if let Some(name) = super::clap::held_lane(tr, &param) {
+                left_out.insert(name);
+                continue;
+            }
             match super::mix::stored_current(tr, &param) {
                 Some(cur) => lanes.push((*t, cur, param)),
                 None => skipped += 1,
@@ -1240,7 +1245,11 @@ fn trim_glide_lanes(e: &mut Engine, p: &Value, glide: bool, id: &str, params: im
             }
         }
     }
-    Ok(json!({"lanes": lanes.len(), "skipped": skipped}))
+    let mut reply = json!({"lanes": lanes.len(), "skipped": skipped});
+    if !left_out.is_empty() {
+        reply["left_out"] = json!(left_out);
+    }
+    Ok(reply)
 }
 
 fn trim_glide(e: &mut Engine, p: &Value, glide: bool, pan_only: bool, id: &str) -> Result<Value> {

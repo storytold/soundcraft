@@ -250,7 +250,7 @@ mod tests {
     }
 
     /// Asks the host for an object the way a plugin does.
-    fn create<I: Interface>(host: &ComWrapper<HostContext>, cid: [u8; 16]) -> Option<ComPtr<I>> {
+    pub(super) fn create<I: Interface>(host: &ComWrapper<HostContext>, cid: [u8; 16]) -> Option<ComPtr<I>> {
         let app = host.to_com_ptr::<sv::IHostApplication>()?;
         let (mut c, mut i) = (tuid(cid), tuid(I::IID));
         let mut obj: *mut c_void = std::ptr::null_mut();

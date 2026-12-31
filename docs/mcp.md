@@ -30,7 +30,8 @@ working on, and the window's tools (`screenshot`, `click`, `key`, ...) work.
    only by your user account (on Linux and macOS a file of mode `0600`; on Windows a file whose
    access list names only your account and SYSTEM, and a token file other accounts may read is
    refused), and writes where in its settings folder (`agent-connection.json`).
-   Turning *Let AI agents use this window* or *Allow Agent Control* off stops serving at once. The
+   Turning *Let AI agents use this window* or *Allow Agent Control* off stops serving at once,
+   also when the choice can't be saved; the message then says that it doesn't last across a restart. The
    choice is saved as `connectAgents` in `agents.json`; a file without it (also one saved before
    the setting existed, whatever Control Port it names) leaves it off. Where the suite's `AI-MCP`
    flag is on, the ArtCraft Launcher's *Settings › AI agents* switch lets agents in instead, and
@@ -197,8 +198,8 @@ scanning it would load its plug-in files as native code that the roots don't bin
 folder can't be added either, being searched already). An agent's scan walks a saved folder, and
 loads each plug-in file in it, only where its read roots allow (links followed), so a link inside
 an allowed folder can't reach a binary outside them.
-Recording is only
-reachable in the desktop app. Anything that reads or writes a path goes through one place in the
+A take is written on
+a thread of its own, so where it goes is checked before the recording starts. Anything that reads or writes a path goes through one place in the
 engine (`io::read_file`, `io::write_file` and the helpers beside them in `crates/engine/src/io.rs`);
 a test keeps the rest of the engine from touching the file system on its own.
 
@@ -233,9 +234,9 @@ folder, and no autosave, with `SOUNDCRAFT_NO_PREFS`, or for a Nightly `soundcraf
 root, one that is also inside a read root when there is one; otherwise the work is kept, but the
 session can't read it back. That folder goes when nothing is in it.
 
-When an autosave fails, it is tried again with later calls (every two seconds at most) and when the
-session ends, and
-`autosave_error` says why, in `session.recovery.list` and in `inspect_session`. `autosaving` is false
+When an autosave fails, it is tried again by itself (after five seconds, then less and less often, up to
+every two minutes), with later calls (every two seconds at most) and when the session ends, and
+`autosave_error` says why until a later call sees it written, in `session.recovery.list` and in `inspect_session`. `autosaving` is false
 when there is nowhere to write. `soundcraft-cli run` and `script` don't autosave.
 
 In the open window the commands do what its recovery question does, and the status line reports
@@ -272,7 +273,10 @@ to set or replace a key signature at a position. Both detail levels of `inspect_
 
 - Programmatic calls never open dialogs; empty params act on the current selection.
 - Headless, `transport.play` plays and `transport.record` records MIDI for the `seconds` given, and
-  the call returns when they are over ([midi-input.md](midi-input.md#5-without-the-window)). Without
+  the call returns when they are over ([midi-input.md](midi-input.md#5-without-the-window)). On a
+  record-enabled audio track `transport.record` records the default audio input, once the session was
+  saved ([cli.md](cli.md#play-and-record-without-the-window)). With automation roots the take's folder
+  must lie inside a write root and a read root, as the take is read back to be placed. Without
   `seconds` they fail and say they need the open window, as the other commands that start playback or
   recording do. `bounce_mix` renders without it.
 - Positions: samples, `{"seconds": x}`, or `"bars_beats:5|1|000"`-style strings.
