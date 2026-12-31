@@ -764,3 +764,25 @@ fn the_velocity_buttons_keep_the_focused_note() {
     assert!(now[0].start < now[1].start, "the notes were sorted");
     assert_eq!(on(&h), before, "the focus went to the other note");
 }
+
+/// Also when the change leaves one note as loud as the other was before it: the roll never goes back to the notes
+/// from before the button.
+#[test]
+fn the_velocity_buttons_keep_the_focused_note_beside_one_as_loud() {
+    let (mut h, clip) = harness(&[60, 64]);
+    store(&mut h, clip, |notes| {
+        notes[0].velocity = 90;
+        notes[1].velocity = 100;
+    });
+    focus_roll(&mut h);
+    h.state_mut().midi.selected = vec![0, 1];
+    h.state_mut().midi.note_cursor = 1;
+    h.run_steps(2);
+    h.get_by_role_and_label(Role::Button, "Actions").click();
+    h.run_steps(3);
+    h.get_by_role_and_label(Role::Button, "Vel +10").click();
+    h.run_steps(3);
+    let now = notes(&h, clip);
+    assert_eq!(now[0].velocity, 100, "as loud as the other was");
+    assert_eq!(now[h.state().midi.note_cursor].pitch, 64, "the focus went to the other note");
+}
