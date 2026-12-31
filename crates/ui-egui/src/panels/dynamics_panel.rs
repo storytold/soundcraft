@@ -1,14 +1,15 @@
 //! The Compressor's window: its levels in and out and its gain reduction beside what it does to them. Every control edits
 //! its parameter as a row of the parameter list does.
 
-use egui::{Align2, FontId, Rect, Sense, Shape, Stroke, Vec2, pos2, vec2};
+use egui::{Align2, FontId, Rect, Response, Sense, Shape, Stroke, Vec2, pos2, vec2};
 use soundcraft_dsp::PluginInfo;
 
 use super::plugin_controls::{INSET, Panel, Row, Values, level_bar, level_color, level_node, level_text, minus};
 use super::plugins::ParamAt;
 use super::{SoundApp, Tokens, Ui, bold, mono, regular};
 use crate::localization::text;
-use crate::skin::{self, Skin};
+use crate::skin::{self, Display, Skin};
+use crate::widgets::focus_ring;
 
 /// The plugin whose window has these controls in place of the parameter list.
 pub(super) const PLUGIN: &str = "compressor";
@@ -44,9 +45,16 @@ pub(super) fn shows(at: &ParamAt<'_>) -> bool {
     !at.instrument && at.plugin == PLUGIN
 }
 
-/// The panels of the compressor at `at`.
-pub(super) fn dynamics_panel(app: &mut SoundApp, ui: &mut Ui, at: &ParamAt<'_>, info: &'static PluginInfo, params: &Values, skin: Option<&Skin>) {
-    egui::ScrollArea::both().show(ui, |ui| {
+/// The panels of the compressor at `at`. While the display's menu is open, gives the layer it is on.
+pub(super) fn dynamics_panel(
+    app: &mut SoundApp,
+    ui: &mut Ui,
+    at: &ParamAt<'_>,
+    info: &'static PluginInfo,
+    params: &Values,
+    skin: Option<&Skin>,
+) -> Option<egui::LayerId> {
+    let shown = egui::ScrollArea::both().show(ui, |ui| {
         let (all, _) = ui.allocate_exact_size(vec2(ui.available_width().max(WIDTH), HEIGHT), Sense::hover());
         let part = |left: f32, top: f32, right: f32, bottom: f32| Rect::from_min_max(pos2(left, top), pos2(right, bottom));
         let options = all.left() + LEVELS + GAP;
@@ -73,15 +81,14 @@ pub(super) fn dynamics_panel(app: &mut SoundApp, ui: &mut Ui, at: &ParamAt<'_>, 
         panel.rect = options;
         panel.options(ui);
         panel.rect = display;
-        match skin {
-            Some(skin) if !skin.flat => panel.needle(ui, skin),
-            _ => panel.level_curve(ui),
-        }
+        let menu = panel.display(ui);
         panel.rect = chain;
         panel.side_chain(ui);
         panel.rect = main;
         panel.main(ui);
+        menu
     });
+    shown.inner
 }
 
 impl Panel<'_> {
@@ -139,11 +146,34 @@ impl Panel<'_> {
         (self.lit, self.color) = (true, t.text);
     }
 
+    /// The meter or the graph, as picked in its menu. Gives the layer the menu is on while it is open.
+    fn display(&mut self, ui: &mut Ui) -> Option<egui::LayerId> {
+        // One control whatever it shows, so the focus stays on it when that changes.
+        let resp = ui.interact(self.rect, ui.scope_id().with("display"), Sense::click());
+        if resp.gained_focus() {
+            resp.scroll_to_me(None);
+        }
+        match self.app.ui.plugin_skins.display(self.at.plugin) {
+            Display::Meter => self.needle(ui, &resp),
+            Display::Graph => match self.skin.filter(|skin| !skin.flat) {
+                Some(skin) => {
+                    skin.frame(ui.painter(), self.rect);
+                    let glass = self.rect.shrink(skin::GLASS_FRAME);
+                    skin.display(|| self.level_curve(ui, &resp, glass));
+                    skin.glare(ui.painter(), glass, true);
+                }
+                None => self.level_curve(ui, &resp, self.rect),
+            },
+        }
+        if resp.has_focus() {
+            focus_ring(ui.painter(), self.rect);
+        }
+        skin::display_menu(self.app, &resp, self.at.plugin)
+    }
+
     /// What the plugin does to a level: across what goes in, up what comes out.
-    fn level_curve(&self, ui: &mut Ui) {
+    fn level_curve(&self, ui: &Ui, resp: &Response, area: Rect) {
         let t = Tokens::current();
-        let id = ui.scope_id().with("curve");
-        let resp = ui.interact(self.rect, id, Sense::hover());
         let out = |db: f32| soundcraft_dsp::compressed_level_db(db, |id| self.value(id));
         resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Image, true, text("Output level by input level")));
         // As the numbers show it, without a minus before a zero.
@@ -152,7 +182,10 @@ impl Panel<'_> {
         ui.ctx().accesskit_node_builder(resp.id, |node| node.set_value(says));
         let p = ui.painter();
         let edge = if self.skin.is_some() { Stroke::NONE } else { Stroke::new(1.0, t.border) };
-        p.rect(self.rect, 4.0, t.slot_bg, edge, egui::StrokeKind::Inside);
+        p.rect(area, 4.0, t.slot_bg, edge, egui::StrokeKind::Inside);
+        if let Some(skin) = self.skin {
+            skin.glare(p, area, false);
+        }
         let plot = Rect::from_min_max(self.rect.min + vec2(36.0, 14.0), self.rect.max - vec2(14.0, 26.0));
         let x = |db: f32| egui::remap(db, FLOOR..=0.0, plot.x_range());
         let y = |db: f32| egui::remap(db.max(FLOOR), FLOOR..=0.0, plot.bottom()..=plot.top());
@@ -180,15 +213,14 @@ impl Panel<'_> {
     }
 
     /// How much is taken off, as a needle on a scale.
-    fn needle(&self, ui: &mut Ui, skin: &Skin) {
+    fn needle(&self, ui: &Ui, resp: &Response) {
         let db = self.reduction();
-        let resp = ui.interact(self.rect, ui.scope_id().with("needle"), Sense::hover());
         resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Image, true, text("Gain reduction")));
         let number = format!("{:.1} dB", if db > 0.0 { -db } else { 0.0 });
         ui.ctx().accesskit_node_builder(resp.id, |node| node.set_value(number.as_str()));
         // It has a little weight, so it swings to a level instead of jumping there.
         let shown = ui.ctx().animate_value_with_time(resp.id, db, 0.12);
-        skin.needle(ui.painter(), skin::Window::Dynamics, self.rect, shown, [text("Gain reduction"), &number]);
+        skin::needle(ui.painter(), self.skin, skin::Window::Dynamics, self.rect, shown, [text("Gain reduction"), &number]);
     }
 
     /// What this plugin takes off now, dB, as its number shows it.
