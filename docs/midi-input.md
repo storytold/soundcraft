@@ -204,9 +204,8 @@ before you trim or split the clip or record over part of it. As with any clip th
 performance, Duplicate and Repeat refuse a selection that covers only part of it, and Heal Separation
 doesn't join its pieces again.
 
-Switch it with the **Input Quantize** key in the Edit toolbar. The grid under the key opens the
-settings: Grid, Strength and Swing. Where the window is too narrow for the key it only shows while
-Input Quantize is on, after the transport buttons; **Event › MIDI Operations › Input Quantize…** opens the same settings
+Switch it with the **IQ** key in the Edit toolbar, beside the metronome. Right-click the key (or press
+Shift+F10 on it) for the settings: Grid, Strength and Swing. **Event › MIDI Operations › Input Quantize…** opens the same settings
 anywhere. Scripts and agents use
 `event.input_quantize {"enabled": true, "grid": "1/16", "strength": 100, "swing": 0}`. The settings
 are saved with the session, and a change during recording applies to the next pass.

@@ -4395,6 +4395,47 @@ mod tests {
         assert!(app.ui.status.starts_with("Playback stopped"), "{}", app.ui.status);
     }
 
+    /// The take of a punch still in its tail is placed before a command goes to the background: placed
+    /// later, it would cost that command its result.
+    #[test]
+    fn a_command_in_the_background_comes_after_the_take_of_a_punch() {
+        let dir = std::env::temp_dir().join(format!("soundcraft-work-in-tail-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("Take_01.wav");
+        write_wav(&path, 96_000);
+        let mut app = app_punching(-480);
+        app.engine.transport.recording = false;
+        app.run("track.new", json!({"name": "Vocal", "format": "mono"})).unwrap();
+        app.run("track.new", json!({"name": "Long", "format": "mono"})).unwrap();
+        let s = app.engine.session_mut();
+        let (vocal, long) = (s.tracks[0].id, s.tracks[1].id);
+        let len = 48_000 * 20;
+        let audio = craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.25; len]] };
+        let source = soundcraft_engine::io::add_source(s, "Long", audio, None, soundcraft_model::FileFormat::Wav);
+        let clip = s.new_clip_id();
+        s.track_mut(long).unwrap().playlist_mut().unwrap().clips.push(soundcraft_model::Clip::audio(clip, "Long", source, 0, 0, len as i64));
+        s.edit.selected_clips = vec![clip];
+        s.edit.selected_tracks = vec![long];
+        app.engine.transport.recording = true;
+        app.engine.transport.position = 72_000;
+        app.take_plan.as_mut().unwrap().takes = vec![soundcraft_engine::io::Take { track: vocal, path, channels: 1, bus: false }];
+        app.engine.transport_requests.push(TransportRequest::Record);
+        app.handle_transport(0.0);
+        assert!(app.take_tail.is_some(), "punched out");
+        app.work.wait = std::time::Duration::ZERO;
+        let shift = json!({"process": "pitch_shift", "params": {"semitones": 3.0}});
+        crate::work::run(&mut app, "audiosuite.process", shift).unwrap();
+        app.advance_test_clock(std::time::Duration::from_millis(20));
+        app.poll_take_tail();
+        while app.work.busy() {
+            crate::work::step(&mut app, &egui::Context::default());
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(app.engine.session().track(vocal).unwrap().clips().len(), 1, "the take is kept");
+        assert!(app.engine.session().track(long).unwrap().clips()[0].source() != Some(source), "{}", app.ui.status);
+    }
+
     /// An input that went away during the tail gives the take nothing more: the take is finished
     /// at once, without holding the frame for the rest of the tail (up to 2 s).
     #[test]

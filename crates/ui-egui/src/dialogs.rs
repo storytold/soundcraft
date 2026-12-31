@@ -21,6 +21,7 @@ mod strip_silence;
 #[cfg(test)]
 use audiosuite::SPEED_RAMP_CHOICES;
 use audiosuite::audiosuite_window;
+pub(crate) use audiosuite::title as audiosuite_title;
 pub use files::{NotUnicode, ask_to_save, open_path, open_session_bytes, opens_session, run_or_ask, takes_path, unicode};
 use files::{OPEN_PENDING, open_pending_session, path_dialog, templates_folder};
 pub(crate) use files::{default_dir, opened};
@@ -1565,6 +1566,7 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
     crate::bounce::show(app, ctx);
     crate::freeze::show(app, ctx);
     crate::import::show(app, ctx);
+    let working = crate::work::show(app, ctx);
     // Whichever window shows, closing Strip Silence drops its rectangles and stops their scan.
     if !matches!(app.dialogs.open, Some(Dialog::StripSilence { .. } | Dialog::StripSilenceRename { .. })) {
         app.dialogs.strip_rectangles = StripRectangles::default();
@@ -1629,7 +1631,7 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
         let context = ui.ctx().clone();
         let ctx = &context;
         let enter = !first_frame && owns_enter && ctx.input(fresh_enter) && (!crate::framework::widget_has_keyboard(ctx) || ctx.text_edit_focused());
-        esc |= crate::framework::escape_pressed(ctx);
+        esc |= !working && crate::framework::escape_pressed(ctx);
         // Escape owns the whole frame: no focused button or other control may act first.
         if esc {
             return;
@@ -3510,6 +3512,8 @@ mod tests {
         let end = e.session().content_end();
         e.execute("edit.select", &json!({"tracks": [kick.0], "start": 0, "end": end})).unwrap();
         let mut app = SoundApp::new(e, None, crate::Services::default());
+        // (the command is done when the click is handled, however busy the computer is)
+        app.work.wait = std::time::Duration::from_secs(60);
         assert!(app.dialogs.open_for_command(&app.engine, "edit.strip_silence"));
         for _ in 0..3 {
             dialog_frame(&ctx, &mut app, vec![]);
