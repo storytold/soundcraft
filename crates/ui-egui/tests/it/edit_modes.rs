@@ -1,5 +1,5 @@
 use egui::{Event, Key, Modifiers, PointerButton, Pos2, RawInput, Rect, pos2, vec2};
-use egui_kittest::kittest::Queryable;
+use egui_kittest::kittest::{NodeT, Queryable};
 use serde_json::json;
 use soundcraft_engine::Engine;
 use soundcraft_engine::edit::{RELATIVE_GRID, SHUFFLE_LOCK, SNAP_TO_GRID};
@@ -154,7 +154,7 @@ fn spot_drags_ask_where_before_moving() {
 fn a_spot_dialog_that_replaces_an_open_dialog_ignores_the_enter_of_its_first_frame() {
     let (mut app, ctx, t, ids) = app("spot", "grabber", &[(SEC, SEC)]);
     // A dialog in SoundCraft's own window, which leaves the timeline behind it live.
-    app.dialogs.open_rename_track(t, "Audio 1");
+    assert!(app.dialogs.open_clear(&app.engine, ids.clone(), vec![]));
     frame(&ctx, &mut app, vec![]);
     frame(&ctx, &mut app, vec![]);
     let (from, to) = (point(&app, t, SEC * 3 / 2), point(&app, t, SEC * 5 / 2));
@@ -174,7 +174,7 @@ fn a_spot_dialog_that_a_click_opens_over_an_open_dialog_ignores_the_enter_of_its
     for (tool, at) in [("grabber", SEC * 3 / 2), ("trim", SEC + SEC / 8)] {
         let (mut app, ctx, t, ids) = app("spot", tool, &[(SEC, SEC)]);
         // A dialog in SoundCraft's own window, which leaves the timeline behind it live.
-        app.dialogs.open_rename_track(t, "Audio 1");
+        assert!(app.dialogs.open_clear(&app.engine, ids.clone(), vec![]));
         frame(&ctx, &mut app, vec![]);
         frame(&ctx, &mut app, vec![]);
         let at = point(&app, t, at);
@@ -277,6 +277,11 @@ fn toolbar_clicks_add_snap_to_grid_lock_shuffle_and_switch_grid_modes_despite_th
         let ed = &h.state().engine.session().edit;
         (ed.edit_mode, ed.flag(SNAP_TO_GRID), ed.flag(SHUFFLE_LOCK))
     };
+    // One of four to a screen reader, not four switches.
+    for mode in ["SHUFFLE", "SPOT", "SLIP", "GRID"] {
+        let node = h.get_by_role_and_label(egui::accesskit::Role::RadioButton, mode);
+        assert_eq!(node.accesskit_node().toggled(), Some((mode == "SLIP").into()), "{mode}");
+    }
     click(&mut h, "GRID", Modifiers::SHIFT);
     assert_eq!(state(&h), (EditMode::Slip, true, false));
     click(&mut h, "SPOT", Modifiers::NONE);

@@ -48,7 +48,7 @@ fn assert_audio_eq(actual: &[Vec<f32>], expected: &[Vec<f32>]) {
 
 #[test]
 fn commit_keeps_every_renderable_exact_format_and_processed_channel_order() {
-    for format in ChannelFormat::ALL.into_iter().filter(|format| format.channels() <= soundcraft_mix::MAX_CHANNELS) {
+    for format in ChannelFormat::ALL {
         let (mut e, track, signal) = fixture(format);
         let committed = commit(&mut e, track);
         assert_eq!(e.session().track(committed).unwrap().format, format, "{}", format.label());
@@ -147,15 +147,19 @@ fn oversized_or_overflowing_commit_rolls_back_all_selected_tracks() {
 }
 
 #[test]
-fn commit_rejects_formats_wider_than_the_renderer_without_replacing_tracks() {
-    for format in ChannelFormat::ALL.into_iter().filter(|format| format.channels() > soundcraft_mix::MAX_CHANNELS) {
-        let (mut e, track, _) = fixture(format);
-        let before = e.session_arc();
-        let result = e.execute("track.commit", &json!({"tracks": [track.0]}));
-        assert!(result.unwrap_err().to_string().contains("at most 16 channels"));
-        assert!(Arc::ptr_eq(&before, &e.session_arc()));
-        assert!(!e.session().track(track).unwrap().inactive);
-        assert!(!e.session().track(track).unwrap().hidden);
-        assert!(!e.can_undo());
+fn commit_of_a_vca_member_keeps_following_its_active_vca() {
+    for (db, mute) in [(-12.0, false), (0.0, true)] {
+        let (mut e, track, _) = fixture(ChannelFormat::Stereo);
+        let vca = e.session_mut().add_track(TrackKind::Vca, ChannelFormat::Mono, Some("VCA"));
+        e.session_mut().track_mut(track).unwrap().mixer.vca = Some(vca.0);
+        let range = Range::new(0, SIGNAL_FRAMES as i64);
+        let free = soundcraft_mix::render_range(e.session(), range, 64);
+        let master = e.session_mut().track_mut(vca).unwrap();
+        (master.mixer.volume_db, master.mixer.mute) = (db, mute);
+        let before = soundcraft_mix::render_range(e.session(), range, 64);
+        assert_ne!(before, free, "the VCA at {db} dB, muted: {mute}, changes the mix");
+        let committed = commit(&mut e, track);
+        assert_eq!(e.session().track(committed).unwrap().mixer.vca, Some(vca.0));
+        assert_audio_eq(&soundcraft_mix::render_range(e.session(), range, 64), &before);
     }
 }

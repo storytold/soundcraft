@@ -4,9 +4,8 @@
 use egui::vec2;
 use egui_kittest::Harness;
 use serde_json::json;
-use soundcraft_mix::MAX_CHANNELS;
 use soundcraft_ui_egui::edit_window::{HEADER_W, meter_channels, meter_width, track_header_width};
-use soundcraft_ui_egui::{Services, SoundApp};
+use soundcraft_ui_egui::{METER_BARS, Services, SoundApp};
 
 fn harness(app: SoundApp) -> Harness<'static, SoundApp> {
     let mut h =
@@ -32,12 +31,12 @@ fn meter_widths_follow_the_channel_count() {
     // Mono and stereo keep the meter the headers always had.
     assert_eq!(meter_width(1), meter_width(2));
     // Every channel past the pair adds a bar.
-    for n in 2..MAX_CHANNELS {
+    for n in 2..METER_BARS {
         assert!(meter_width(n + 1) > meter_width(n), "{n} → {}", n + 1);
     }
     // Hostile counts are clamped, not trusted.
     assert_eq!(meter_width(0), meter_width(1));
-    assert_eq!(meter_width(usize::MAX), meter_width(MAX_CHANNELS));
+    assert_eq!(meter_width(usize::MAX), meter_width(METER_BARS));
 }
 
 #[test]
