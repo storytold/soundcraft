@@ -2,8 +2,8 @@
 
 use serde_json::json;
 use soundcraft_engine::Engine;
-use soundcraft_engine::autosave::{Autosaver, leftovers};
-use soundcraft_model::b64;
+use soundcraft_engine::autosave::{Autosaver, leftovers, recover};
+use soundcraft_model::{AutoParam, Insert, b64};
 use soundcraft_playback::Player;
 use soundcraft_ui_egui::{Services, SoundApp};
 
@@ -114,7 +114,7 @@ fn reverting_a_session_brings_back_its_plugin_settings() {
     app.player().unwrap().set_state_reader(vox, 0, Box::new(|| Some(gain_state(1.5))));
     app.capture_plugin_states();
     assert_eq!(stored(&app), Some(gain_state(1.5)));
-    app.run("session.revert", json!({})).unwrap();
+    app.run("session.revert", json!({"replace": true})).unwrap();
     next_frame(&app);
     assert_eq!(live(&app), gain_state(0.5));
     let _ = std::fs::remove_dir_all(&dir);
@@ -724,5 +724,65 @@ fn settings_refused_at_play_are_taken_back_when_the_output_fails_right_after() {
     h.run_steps(2);
     h.state_mut().run("session.save", json!({})).unwrap();
     assert_eq!(stored(h.state()), before);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A plugin this computer can't load (removed, or its file is broken) is only silent: saving the session here, or
+/// recovering it after a crash, keeps its settings for the day the plugin is back.
+#[test]
+fn a_plugin_that_cannot_be_loaded_keeps_its_settings() {
+    crate::track_preset_state::install_clap_fixture();
+    let dir = std::env::temp_dir().join(format!("soundcraft-session-plugin-states-missing-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut e = Engine::default();
+    e.execute("track.new", &json!({"name": "Keys", "kind": "instrument"})).unwrap();
+    let mut missing = Insert::new("clap:org.soundcraft.test.not-installed");
+    missing.params.insert("7".into(), 0.25);
+    missing.preset = "Warm".into();
+    missing.set_state_bytes(b"what the plugin saved");
+    let lanes = [1, soundcraft_model::INSTRUMENT_AUTO_SLOT].map(|slot| AutoParam::Plugin { slot, param: "7".into() });
+    let track = &mut e.session_mut().tracks[0];
+    track.instrument = Some(missing.clone());
+    // Beside one that loads, whose settings are read from the live plugin at every save.
+    track.mixer.inserts[0] = Some(Insert::new("clap:org.soundcraft.test.gain"));
+    track.mixer.inserts[1] = Some(missing.clone());
+    for lane in &lanes {
+        track.lane_mut(lane).set_point(480, 0.75);
+    }
+    let path = dir.join("Song.scraft").to_string_lossy().into_owned();
+    e.execute("session.save_as", &json!({"path": path})).unwrap();
+
+    let e = Engine::default();
+    let player = Player::with_generations(e.session_arc(), e.state_generations(), &Default::default());
+    let mut app = SoundApp::new(e, Some(player), Services::default());
+    app.run("session.open", json!({"path": path})).unwrap();
+    next_frame(&app);
+    app.run("mix.volume", json!({"track": "Keys", "db": -6})).unwrap();
+    next_frame(&app);
+    app.run("session.save", json!({})).unwrap();
+    assert!(stored(&app).is_some(), "the plugin that loads was read");
+
+    let mut saved = Engine::default();
+    saved.execute("session.open", &json!({"path": path})).unwrap();
+    app.run("mix.volume", json!({"track": "Keys", "db": -9})).unwrap();
+    app.capture_plugin_states();
+    // A recovery copy is offered when it is newer than the session file, and both can be written in one clock tick.
+    let earlier = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
+    std::fs::File::options().write(true).open(&path).unwrap().set_modified(earlier).unwrap();
+    let autosaves = dir.join("Autosave");
+    Autosaver::new(autosaves.clone()).write(app.engine.session_arc(), Some(path), None);
+    let mut recovered = Engine::default();
+    recover(&mut recovered, &leftovers(&autosaves)[0]).unwrap();
+    for (what, e) in [("saved", saved), ("recovered", recovered)] {
+        let track = &e.session().tracks[0];
+        for (place, found) in [("insert", &track.mixer.inserts[1]), ("instrument", &track.instrument)] {
+            assert_eq!(serde_json::to_value(found).unwrap(), serde_json::to_value(&missing).unwrap(), "{what}, {place}");
+        }
+        for lane in &lanes {
+            let points = track.lane(lane).map(|l| l.points.iter().map(|p| (p.at, p.value)).collect::<Vec<_>>());
+            assert_eq!(points, Some(vec![(480, 0.75)]), "{what}: its automation ({lane:?})");
+        }
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }

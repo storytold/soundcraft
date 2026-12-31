@@ -1,11 +1,10 @@
 //! Input Quantize: the Edit toolbar's key with its menu, and the window behind Event › MIDI Operations › Input
 //! Quantize. All of them set `event.input_quantize`, so agents and the command line can do the same.
 
-use crate::theme::{Tokens, bold, paint_numerals};
-use crate::toolbar;
-use crate::{SoundApp, icons};
-use craft_ui::contract::Props as _;
-use egui::{Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
+use crate::SoundApp;
+use crate::theme::Tokens;
+use crate::toolbar::keys;
+use egui::{CornerRadius, Rect, Sense, Ui, pos2};
 use serde_json::json;
 use soundcraft_model::Session;
 use soundcraft_time::TICKS_PER_QUARTER;
@@ -81,12 +80,6 @@ pub fn window(app: &mut SoundApp, ctx: &egui::Context) {
     app.ui.show_input_quantize = open;
 }
 
-/// The key's text and the width of the toolbar group around it.
-fn group_width(ui: &Ui) -> f32 {
-    let label = ui.painter().layout_no_wrap(crate::localization::text("Input Quantize").into(), bold(11.0), Tokens::current().text);
-    label.size().x + 22.0
-}
-
 /// What the toolbar remembers between frames.
 #[derive(Clone, Copy, Default)]
 struct Shown {
@@ -113,67 +106,47 @@ pub(crate) fn menu_open(ctx: &egui::Context) -> bool {
         .is_some_and(|shown| shown.open && shown.pass == ctx.cumulative_pass_nr())
 }
 
-/// Whether the group fits beside the rest of the toolbar (`others` wide) in a window `width` wide.
-pub fn fits(ui: &Ui, others: f32, width: f32) -> bool {
-    others + toolbar::section_width(group_width(ui)) <= width
-}
-
-/// Whether the toolbar shows the group even where it doesn't fit: while Input Quantize is on or its menu is open.
-pub fn in_use(app: &SoundApp, ui: &Ui) -> bool {
-    is_on(app) || Shown::load(ui.ctx()).open
-}
-
-fn focus_ring(ui: &Ui, resp: &egui::Response, t: &Tokens) {
-    if resp.has_focus() {
-        ui.painter().rect_stroke(resp.rect.expand(1.0), 0.0, Stroke::new(1.5, t.accent), StrokeKind::Outside);
+/// The toolbar's key: a click switches Input Quantize, and a right-click or Shift+F10 opens its settings. Not craft-ui's
+/// button, which reports no secondary click.
+pub(crate) fn toolbar_key(app: &mut SoundApp, ui: &mut Ui, r: Rect) {
+    let on = is_on(app);
+    let resp = ui.interact(r, ui.scope_id().with("input_quantize"), Sense::click());
+    // What the key says leads its name, in every language.
+    let name = format!("IQ, {}", crate::localization::text("Input Quantize"));
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), on, &name));
+    let colours = Tokens::current().panel_keys;
+    let ink = keys::panel_face(ui.painter(), r, &resp, CornerRadius::ZERO, if on { colours.on } else { colours.off });
+    keys::panel_text(ui.painter(), r, "IQ", ink);
+    let grid = grid_label(app.engine.session());
+    resp.ctx.accesskit_node_builder(resp.id, |node| node.set_description(grid.as_str()));
+    let resp = resp.on_hover_ui(|ui| {
+        ui.label(format!("{} ({grid})", crate::localization::text("Input Quantize")));
+        ui.label(crate::localization::text("Put MIDI notes on the grid as they are recorded"));
+        ui.label(crate::localization::text("Right-click or press Shift+F10 for the settings"));
+    });
+    menu(app, ui, &resp);
+    if resp.clicked() {
+        let _ = app.run(COMMAND, json!({"enabled": !on}));
     }
 }
 
-/// The toolbar group: a key that switches Input Quantize, and its grid, which opens the settings.
-pub fn toolbar_group(app: &mut SoundApp, ui: &mut Ui) {
-    let t = Tokens::current();
-    let on = is_on(app);
-    toolbar::section(ui, group_width(ui), |ui, r| {
-        let r = toolbar::readout(ui, r, toolbar::TWO_LINES[0], toolbar::TWO_LINES[1]);
-
-        let cell = Rect::from_min_max(pos2(r.min.x + 6.0, r.min.y + 5.0), pos2(r.max.x - 6.0, r.min.y + 20.0));
-        let name = crate::localization::text("Input Quantize");
-        let button = toolbar::keys::button(ui.scope_id().with("input_quantize"), name)
-            .tooltip(crate::localization::text("Put MIDI notes on the grid as they are recorded"));
-        if toolbar::keys::readout_key(ui, button, cell, cell, name, 11.0, on).clicked() {
-            let _ = app.run(COMMAND, json!({"enabled": !on}));
-        }
-
-        let cell = Rect::from_min_max(pos2(r.min.x + 6.0, r.min.y + 24.0), pos2(r.max.x - 4.0, r.min.y + 43.0));
-        let resp = ui.interact(cell, ui.scope_id().with("input_quantize_grid"), Sense::click());
-        let grid = grid_label(app.engine.session());
-        paint_numerals(ui.painter(), pos2(cell.max.x - 14.0, cell.center().y), &grid, 11.0, t.counter_text);
-        icons::draw(ui.painter(), Rect::from_center_size(pos2(cell.max.x - 6.0, cell.center().y), vec2(10.0, 10.0)), "triangle_down", t.text_dim);
-        focus_ring(ui, &resp, &t);
-        menu(app, ui, resp, &grid);
-    });
-}
-
-/// The settings under the toolbar's grid value `resp`.
-fn menu(app: &mut SoundApp, ui: &Ui, resp: egui::Response, grid: &str) {
+/// The settings under the toolbar's key `resp`.
+fn menu(app: &mut SoundApp, ui: &Ui, resp: &egui::Response) {
     let ctx = ui.ctx().clone();
     let id = egui::Id::unique("input_quantize_menu");
     let mut shown = Shown::load(&ctx);
     let was_open = shown.open;
-    let name = crate::localized_format!("{grid}, Input Quantize settings", grid = grid);
-    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), &name));
     ctx.accesskit_node_builder(resp.id, |node| node.set_expanded(was_open));
-    let resp = resp.on_hover_text(crate::localization::text("Input Quantize settings"));
-    if resp.clicked() {
-        let by_mouse = resp.clicked_by(egui::PointerButton::Primary);
-        shown = Shown { open: !was_open, focus: !was_open && !by_mouse, pass: 0 };
+    let by_key = resp.has_focus() && ctx.input_mut(|i| i.consume_key(egui::Modifiers::SHIFT, egui::Key::F10));
+    if resp.secondary_clicked() || by_key {
+        shown = Shown { open: !was_open, focus: !was_open && by_key, pass: 0 };
     }
     // A dialog over the toolbar gets the keyboard and its Escape to itself.
     if crate::framework::dialog_open(app, &ctx) {
         shown.open = false;
     }
     if shown.open {
-        let popup = egui::Popup::from_response(&resp)
+        let popup = egui::Popup::from_response(resp)
             .id(id.with("popup"))
             .kind(egui::PopupKind::Popup)
             .width(260.0)
@@ -187,7 +160,7 @@ fn menu(app: &mut SoundApp, ui: &Ui, resp: egui::Response, grid: &str) {
                 switch.request_focus();
                 shown.focus = false;
             }
-            let outside = was_open && popup.response.clicked_elsewhere() && !resp.clicked();
+            let outside = was_open && popup.response.clicked_elsewhere() && !resp.secondary_clicked();
             // The Grid list is a popup of its own: a click in it, or Escape, closes the list and not this menu.
             if list_open {
                 shown.open = true;

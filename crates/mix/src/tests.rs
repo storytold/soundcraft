@@ -2173,6 +2173,61 @@ fn nan_from_an_instrument_or_a_master_insert_is_contained() {
     assert_eq!((failed(&eng, &s, None), failed(&eng, &s, Some(bus))), (all.to_vec(), vec![]));
 }
 
+/// A render names the plugins that could not be made, but only those it would have been heard with.
+#[test]
+fn a_render_names_the_plugins_missing_from_it() {
+    let mut s = synth_session(-6.0);
+    let synth = s.tracks[0].id;
+    s.track_mut(synth).unwrap().instrument = Some(Insert::new("clap:test.gone"));
+    let missing = |s: &Session, bus| {
+        let mut render = RangeRender::new(s, bus, Range::new(0, 64), 64);
+        render.next_block(s);
+        render.missing_plugins(s)
+    };
+    let the_synth = [(synth, INSTRUMENT_SLOT)];
+    assert_eq!(missing(&s, None), the_synth);
+
+    let bus = s.add_bus("Verb", ChannelFormat::Stereo);
+    let aux = s.add_track(TrackKind::Aux, ChannelFormat::Stereo, None);
+    s.track_mut(aux).unwrap().mixer.input = Route::Bus(bus);
+    s.track_mut(aux).unwrap().mixer.inserts[1] = Some(Insert::new("vst3:gone"));
+    assert_eq!(missing(&s, Some(bus)), [], "nothing plays into the bus");
+    s.track_mut(synth).unwrap().mixer.sends[0] = Some(soundcraft_model::SendSlot::new(Route::Bus(bus)));
+    s.track_mut(synth).unwrap().mixer.sends[0].as_mut().unwrap().level_db = 0.0;
+    s.track_mut(synth).unwrap().mixer.sends[0].as_mut().unwrap().pre_fader = true;
+    s.track_mut(synth).unwrap().mixer.mute = true;
+    assert_eq!(missing(&s, Some(bus)), the_synth);
+    assert_eq!(missing(&s, None), [(synth, INSTRUMENT_SLOT), (aux, 1)], "a muted synth is heard through its pre-fader send");
+    s.track_mut(aux).unwrap().mixer.mute = true;
+    assert_eq!(missing(&s, None), []);
+    s.track_mut(aux).unwrap().mixer.mute = false;
+    s.track_mut(aux).unwrap().mixer.inserts[1].as_mut().unwrap().bypass = true;
+    assert_eq!(missing(&s, None), the_synth, "a bypassed plugin isn't missed");
+    s.track_mut(synth).unwrap().mixer.sends[0].as_mut().unwrap().mute = true;
+    assert_eq!(missing(&s, None), []);
+    s.track_mut(synth).unwrap().lane_mut(&AutoParam::SendMute(0)).set_point(0, 0.0);
+    assert_eq!(missing(&s, None), the_synth, "automation opens the send");
+    // Mute automation silences it like the mute itself, unless it opens somewhere in the range.
+    s.track_mut(synth).unwrap().mixer.mute = false;
+    s.track_mut(synth).unwrap().mixer.sends[0] = None;
+    assert_eq!(missing(&s, None), the_synth);
+    for (at, value) in [(0, 1.0), (32, 0.0)] {
+        s.track_mut(synth).unwrap().lane_mut(&AutoParam::Mute).set_point(at, value);
+    }
+    assert_eq!(missing(&s, None), the_synth, "it is heard from halfway on");
+    s.track_mut(synth).unwrap().lane_mut(&AutoParam::Mute).set_point(32, 1.0);
+    assert_eq!(missing(&s, None), []);
+    s.track_mut(synth).unwrap().mixer.automation_mode = soundcraft_model::AutomationMode::Off;
+    assert_eq!(missing(&s, None), the_synth, "the lane isn't read");
+    // So does that of its VCA Master.
+    let vca = s.add_track(TrackKind::Vca, ChannelFormat::Stereo, None);
+    s.track_mut(synth).unwrap().mixer.vca = Some(vca.0);
+    s.track_mut(vca).unwrap().lane_mut(&AutoParam::Mute).set_point(0, 1.0);
+    assert_eq!(missing(&s, None), []);
+    s.track_mut(vca).unwrap().lane_mut(&AutoParam::Mute).set_point(32, 0.0);
+    assert_eq!(missing(&s, None), the_synth, "the VCA Master opens it halfway");
+}
+
 #[test]
 fn failed_inserts_stop_contributing_latency_until_reset() {
     for kind in [TrackKind::Audio, TrackKind::Aux, TrackKind::Folder, TrackKind::Master] {
@@ -3952,7 +4007,7 @@ fn strip_workspace_keeps_its_allocation_between_blocks() {
 }
 
 /// The place of the buffers the engine and its strips, busses and meters render with.
-fn places(eng: &MixEngine) -> Vec<(usize, usize)> {
+pub(crate) fn places(eng: &MixEngine) -> Vec<(usize, usize)> {
     use crate::strip::place;
     let mut strips: Vec<_> = eng.strips.iter().collect();
     strips.sort_by_key(|(id, _)| **id);
@@ -6085,6 +6140,42 @@ fn consolidate_clip_effects_keep_the_reference_chunk_grid() {
         for (i, (a, b)) in got[0].iter().zip(&want[0]).enumerate() {
             assert!((a - b).abs() < 1e-5, "clip at {offset}, sample {i}: {a} vs {b}");
         }
+    }
+}
+
+/// Fades, gain points, stretched and overlapping clips, and effects with a lookahead and a tail: none
+/// of them may start again, or drop anything, where one block ends and the next begins.
+#[test]
+fn clips_rendered_in_blocks_are_the_same_to_the_bit() {
+    let mut s = Session::default();
+    let t = s.add_track(TrackKind::Audio, ChannelFormat::Stereo, None);
+    let tone = |k: f32| (0..20_000).map(|i| (i as f32 * k).sin() * 0.7).collect::<Vec<f32>>();
+    s.pool.insert(SourceId(900), Arc::new(SourceAudio::new(AudioBuffer { sample_rate: 48_000, channels: vec![tone(0.03), tone(0.071)] })));
+    let fx: [&[(&str, f64)]; 5] =
+        [&[], &[("comp.lookahead", 5.0), ("comp.threshold", -20.0)], &[("eq.low_shelf_gain", 12.0)], &[], &[("gain", -3.0)]];
+    for (k, params) in fx.into_iter().enumerate() {
+        let id = s.new_clip_id();
+        let mut c = Clip::audio(id, "c", SourceId(900), 11 * k as i64, 37 + 2_900 * k as i64, 9_001);
+        c.gain_db = -1.7;
+        c.fade_in.len = 777;
+        c.fade_out.len = 1_003;
+        c.gain_env = vec![(100, 0.0), (4_321, -9.0), (8_000, 2.0)];
+        c.stretch = if k == 3 { 1.37 } else { 1.0 };
+        s.track_mut(t).unwrap().playlist_mut().unwrap().clips.push(c);
+        for (param, value) in params {
+            s.edit.values.insert(format!("clip_fx.{}.{param}", id.0), *value);
+        }
+    }
+    let range = Range::new(5, 40_000);
+    let whole = render_clips(&s, t, range);
+    for most in [7, 1_000, 4_096, 9_999] {
+        let mut render = ClipsRender::new(&s, t, range);
+        let mut got = vec![Vec::new(); 2];
+        while let Some((block, n)) = render.next_block(most) {
+            assert!(n <= most);
+            got.iter_mut().zip(block).for_each(|(g, b)| g.extend_from_slice(&b[..n]));
+        }
+        assert!(got == whole, "in blocks of {most}");
     }
 }
 
@@ -10115,6 +10206,26 @@ fn a_monitored_input_leaves_its_aux_automation_with_the_played_tracks() {
         };
         assert_eq!(falls_at(true), falls_at(false), "{way}, another aux returns onto the bus: {returned}");
     }
+}
+
+/// A track rendered alone gets no plugins of the tracks it silences, and sounds as if they had none.
+#[test]
+fn a_track_rendered_alone_makes_no_plugins_of_the_others() {
+    let mut s = synth_session(-6.0);
+    let played = s.tracks[0].id;
+    let range = Range::new(0, 24_000);
+    let alone = render_track_pre_fader(&s, played, range).audio;
+    assert!(alone[0].iter().any(|v| v.abs() > 0.01));
+    for kind in [TrackKind::Instrument, TrackKind::Aux, TrackKind::Master] {
+        let t = s.add_track(kind, ChannelFormat::Stereo, None);
+        let track = s.track_mut(t).unwrap();
+        track.mixer.inserts[0] = Some(Insert::new("compressor"));
+        track.instrument = (kind == TrackKind::Instrument).then(|| Insert::new("subtractive_synth"));
+    }
+    let mut render = PreFaderRender::new(&s, played, range);
+    assert!(render.next_block().is_some());
+    assert_eq!(render.plugin_count(), 1, "the played track's own instrument");
+    assert_eq!(render_track_pre_fader(&s, played, range).audio, alone);
 }
 
 /// Three stems on outputs of their own play together, whichever of them has a plugin that takes time.

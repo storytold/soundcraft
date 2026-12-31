@@ -40,6 +40,8 @@ struct Registry {
     mono_to_stereo: HashSet<String>,
     /// Ids that failed to instantiate (not retried every UI frame), with the file that failed: another copy is tried.
     failed: HashMap<String, PathBuf>,
+    /// Why each of them failed.
+    reasons: HashMap<String, String>,
     /// Each file the last scan read, with its modified time and the plugins in it, so a scan for new plugins reads
     /// only files that are new or changed.
     files: HashMap<PathBuf, (Stamp, Vec<ClapDescriptor>)>,
@@ -61,6 +63,12 @@ impl Registry {
     fn publish(&mut self, list: Option<Vec<ClapDescriptor>>) {
         self.scanned = list;
         self.published = self.published.wrapping_add(1);
+    }
+
+    /// `id`, made from the file `path`, failed to start.
+    fn fail(&mut self, id: &str, path: &Path, why: &ClapError) {
+        self.failed.insert(id.to_string(), path.to_path_buf());
+        self.reasons.insert(id.to_string(), why.to_string());
     }
 
     /// Publishes the list the files' plugins make.
@@ -149,6 +157,12 @@ fn info_for(r: &Registry, id: &str) -> Option<&'static PluginInfo> {
 /// `id` failed to start, and the copy that failed is the one it would be made from now.
 fn failed_now(r: &Registry, id: &str) -> bool {
     r.failed.get(id).is_some_and(|p| copy_for(r, id).is_some_and(|d| d.path == *p))
+}
+
+/// Why `id` can't be used now, if it was tried and failed.
+pub fn failure_reason(id: &str) -> Option<String> {
+    let r = lock();
+    failed_now(&r, id).then(|| r.reasons.get(id).cloned()).flatten()
 }
 
 fn registry() -> &'static Mutex<Registry> {
@@ -584,6 +598,7 @@ pub fn scan_reporting(all: bool) -> crate::ScanRead {
     if all {
         r.publish(None);
         r.failed.clear();
+        crate::isolated::forget_tries(None);
         r.force_next = true;
     }
     let known = r.scanned.is_some();
@@ -610,6 +625,7 @@ pub fn rescan_file(path: &Path) -> Result<usize, ClapError> {
     let result = results.into_iter().next().unwrap_or_else(|| Err(ClapError::Load(path.display().to_string(), "it was not read".into())));
     let in_process = !crate::isolated::enabled() || loaded.contains(path);
     record_rescan(&mut r, path, stamp, &result, in_process);
+    crate::isolated::forget_tries(Some(path));
     r.publish_merged();
     result.map(|ds| ds.len())
 }
@@ -776,6 +792,7 @@ pub fn rescan() -> Vec<ClapDescriptor> {
     let mut r = wait_idle(lock());
     r.publish(None);
     r.failed.clear();
+    crate::isolated::forget_tries(None);
     r.force_next = true;
     ensure_scanned(r).scanned.clone().unwrap_or_default()
 }
@@ -825,6 +842,7 @@ pub fn rescan_file_in_background(path: PathBuf) -> Option<Receiver<Result<usize,
 /// for a plugin waits for the whole scan. When nothing asked for a plugin in this run yet and the last run's results are
 /// `on_disk`, those are taken in first, so there is a list to keep.
 fn reread_all(on_disk: bool, walk_with: impl FnOnce(&[PathBuf], &[PathBuf]) -> Walk) -> crate::ScanRead {
+    crate::isolated::forget_tries(None);
     let mut r = wait_idle(lock());
     if on_disk && r.scanned.is_none() {
         r = ensure_scanned_idle(r);
@@ -1017,10 +1035,19 @@ fn instantiate_raw(id: &str) -> Result<(Instance, &'static PluginInfo), ClapErro
         (desc, r.infos.contains_key(id))
     };
     // The first successful instance pins the verified copy and its info for this id.
-    if !known && let Err(why) = crate::isolated::confirm_first_load(&mut desc) {
-        lock().failed.insert(id.to_string(), desc.path.clone());
-        return Err(helper_error(&desc.path, why));
+    if !known && let Err(refused) = crate::isolated::first_use(&mut desc) {
+        let crate::isolated::Refused::Because(why) = refused else { return Err(ClapError::Trying(id.to_string())) };
+        let e = helper_error(&desc.path, why);
+        log::warn!("{e}");
+        lock().fail(id, &desc.path, &e);
+        return Err(e);
     }
+    // On a thread that must not stand still, one plugin's code runs per turn.
+    if !known && !crate::isolated::waits() && soundcraft_dsp::load_turn::used_up() {
+        soundcraft_dsp::load_turn::put_off(id);
+        return Err(ClapError::Trying(id.to_string()));
+    }
+    soundcraft_dsp::load_turn::take(id);
     // The file as it is just before its code is loaded: that is the copy this process then keeps.
     let at_load = stamp(&desc.path);
     let activity = note(crate::FORMAT, &desc.name, Action::Load);
@@ -1055,10 +1082,21 @@ fn instantiate_raw(id: &str) -> Result<(Instance, &'static PluginInfo), ClapErro
             Ok((inst, info))
         }
         Err(e) => {
-            r.failed.insert(id.to_string(), desc.path.clone());
+            r.fail(id, &desc.path, &e);
             Err(e)
         }
     }
+}
+
+/// In a helper process: makes plugin `id` in `path`, reads its parameters, prepares it and drops it, as its first use in
+/// the app does.
+pub(crate) fn try_out(path: &Path, id: &str) -> Result<ClapDescriptor, ClapError> {
+    let plugin_id = parse_id(id).ok_or_else(|| ClapError::NotFound(id.to_string()))?;
+    let desc = load_bundle(path)?.into_iter().find(|d| d.id == id).ok_or_else(|| ClapError::NotFound(id.to_string()))?;
+    let inst = Bundle::load(path)?.instantiate(plugin_id)?;
+    let info = build_info(&desc, &inst);
+    ClapPlugin::new(inst, info).prepare(48_000.0, 1024, 2);
+    Ok(desc)
 }
 
 pub fn instantiate(id: &str) -> Result<Box<dyn Plugin>, ClapError> {

@@ -206,8 +206,11 @@ impl HostWindow {
         }
     }
 
-    /// Per-frame service (#1447): only Windows starves editor timers/paints while repaints run.
-    pub fn service(&self) {}
+    pub fn set_title(&self, title: &str) {
+        if let Some(w) = self.get() {
+            w.setTitle(&NSString::from_str(title));
+        }
+    }
 
     /// The window exists and the user has not closed it (AppKit may have hidden it while the
     /// app is inactive). Before the delegate is set, the window's own visibility.
@@ -251,6 +254,9 @@ impl HostWindow {
     }
 }
 
+/// Per-frame service (#1447): only Windows starves editor timers/paints while repaints run.
+pub fn service(_window: *mut c_void) {}
+
 /// Resizes a host window's content (`window` from [`HostWindow::raw`]); main thread only.
 pub fn resize(window: *mut c_void, w: f64, h: f64) {
     if MainThreadMarker::new().is_none() {
@@ -279,4 +285,10 @@ pub fn reads_of_process() -> Option<u64> {
 /// How many bytes of memory this process takes up now.
 pub fn memory_of_process() -> Option<u64> {
     usage().map(|usage| usage.ri_phys_footprint)
+}
+
+/// Capturing a host window (`window` from [`HostWindow::raw`]) isn't built on this system yet
+/// (see `PluginEditor::capture`).
+pub fn capture(_window: *mut c_void) -> Result<(u32, u32, Vec<u8>), String> {
+    Err(soundcraft_dsp::CAPTURE_UNSUPPORTED.into())
 }

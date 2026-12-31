@@ -934,7 +934,7 @@ pub(crate) fn track_context_menu_among(app: &mut SoundApp, ui: &mut Ui, id: Trac
                     app.dialogs.return_focus_to(opener);
                 }
             } else {
-                let _ = app.run(cmd, json!({"tracks": selection}));
+                app.run_chosen(cmd, json!({"tracks": selection}));
             }
         }
         // After the single-track Rename, which stays the first item a keyboard-opened menu focuses.

@@ -66,6 +66,26 @@ fn local_ui_state_command_remains_available() {
 }
 
 #[test]
+fn implicit_plugin_automation_commands_wait_for_plugin_tries() {
+    for (id, params) in [
+        ("automation.write_to_current", json!({})),
+        ("automation.write_to_current", json!({"track": 1})),
+        ("automation.write_to_all", json!({})),
+        ("automation.write_to_all", json!({"track": 1})),
+        ("mix.instrument_param", json!({"track": 1, "param": "cutoff", "value": 0.5})),
+        ("automation.set_point", json!({"track": 1, "param": "plugin:a:7", "at": 0, "value": 0.5})),
+        ("mix.insert_params", json!({"track": 1, "slot": 0, "params": {}})),
+    ] {
+        assert!(control_command_waits_for_try(id, &params), "{id} {params}");
+    }
+    for (id, params) in
+        [("automation.set_point", json!({"track": 1, "param": "volume", "at": 0, "value": 0.0})), ("mix.volume", json!({"track": 1, "db": -3.0}))]
+    {
+        assert!(!control_command_waits_for_try(id, &params), "{id} {params}");
+    }
+}
+
+#[test]
 fn inspecting_the_ui_tells_an_agent_nothing_of_where_drives_are_mounted() {
     let mut app = app();
     app.ui.media_catalog.mounts.insert(PathBuf::from("/media/drive/audio"), PathBuf::from("/media/drive"));
@@ -193,6 +213,8 @@ fn a_capture_for_another_file_is_written_while_a_bounce_publishes() {
     warm(&mut a, &ctx);
     let dir = tempfile::tempdir().unwrap();
     let shot = dir.path().join("shot.png");
+    // Keep the screenshot deadline independent of the wait for bounce publication.
+    a.advance_test_clock(Duration::ZERO);
     let reply = request(&mut a, Some(&shot));
     let out = frame(&mut a, &ctx, raw_input(800.0, 600.0, 8192));
     let callback = take_callback(&out).expect("the request is issued from the UI pass");
@@ -605,8 +627,8 @@ fn a_command_sent_right_after_stop_runs_once_the_take_has_ended() {
         a.run("transport.record", json!({})).unwrap();
         a.handle_transport(0.0);
         assert!(a.engine.transport.recording);
-        a.midi_take.push(RecordedMidi { at: 2_400, port: 0, status: 0x90, data1: 60, data2: 100 });
-        a.midi_take.push(RecordedMidi { at: 4_800, port: 0, status: 0x80, data1: 60, data2: 0 });
+        a.midi_take.push(RecordedMidi { at: 2_400, port: 0, status: 0x90, data1: 60, data2: 100, arrived: 0 });
+        a.midi_take.push(RecordedMidi { at: 4_800, port: 0, status: 0x80, data1: 60, data2: 0, arrived: 0 });
         a.handle_transport(0.5);
 
         let (tx, rx) = channel();
@@ -1421,8 +1443,9 @@ fn menu_invoke_refuses_the_object_view_leaf_given_its_id() {
     assert_eq!(v["ok"], true, "a supported leaf still runs: {v}");
 }
 
-/// `ui.menu.invoke` refuses the Solo Mode leaves for AFL, PFL and Momentary, which the engine
-/// refuses too, instead of answering that it invoked them; SIP, Latch and X-OR still run.
+/// `ui.menu.invoke` refuses the Solo Mode leaf for Momentary, which the engine refuses too, instead
+/// of answering that it invoked it. AFL and PFL with no AFL/PFL path open the prompt that offers I/O
+/// Setup and say so; SIP, Latch and X-OR run, and AFL and PFL once a path is chosen.
 #[test]
 fn menu_invoke_refuses_the_unavailable_solo_modes() {
     let mut app = app();
@@ -1432,12 +1455,22 @@ fn menu_invoke_refuses_the_unavailable_solo_modes() {
         let (req, _reply) = ControlRequest::new("ui.menu.invoke", params);
         handle(app, &ctx, &req).expect("answered at once")
     };
-    for leaf in ["AFL (After Fader Listen)", "PFL (Pre Fader Listen)", "Momentary"] {
+    let v = invoke(&mut app, "Momentary");
+    assert_eq!(v["ok"], false, "{v}");
+    assert!(v["error"].as_str().is_some_and(|e| e.contains("isn't available yet")), "{v}");
+    for leaf in ["AFL (After Fader Listen)", "PFL (Pre Fader Listen)"] {
         let v = invoke(&mut app, leaf);
-        assert_eq!(v["ok"], false, "{leaf}: {v}");
-        assert!(v["error"].as_str().is_some_and(|e| e.contains("isn't available yet")), "{leaf}: {v}");
+        assert_eq!(v["ok"], true, "{leaf}: {v}");
+        assert_eq!(v["result"]["dialog"], "afl_pfl_path_prompt", "{leaf}: offers to open I/O Setup: {v}");
+        assert_eq!(app.engine.session().edit.solo_mode, "sip", "{leaf}: the mode stays");
+        app.dialogs.open = None;
     }
     for leaf in ["X-OR (Cancels Previous Solo)", "Latch", "SIP (Solo In Place)"] {
+        let v = invoke(&mut app, leaf);
+        assert_eq!(v["ok"], true, "{leaf}: {v}");
+    }
+    app.engine.execute("setup.afl_pfl_path", &json!({"path": app.engine.session().outputs[0].name.clone()})).unwrap();
+    for leaf in ["AFL (After Fader Listen)", "PFL (Pre Fader Listen)"] {
         let v = invoke(&mut app, leaf);
         assert_eq!(v["ok"], true, "{leaf}: {v}");
     }

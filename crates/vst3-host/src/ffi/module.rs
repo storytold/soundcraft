@@ -499,6 +499,7 @@ impl Bundle {
             max_frames: 0,
             process_mode: sv::ProcessModes_::kRealtime as i32,
             in_params: ComWrapper::new(ParamChanges::new(0, 0)),
+            points: Vec::new(),
             out_params: ComWrapper::new(ParamChanges::new(PARAM_QUEUE_CAP, 1)),
             in_events: ComWrapper::new(EventList::new(EVENT_CAP)),
             out_events: ComWrapper::new(EventList::new(EVENT_CAP)),
@@ -572,6 +573,7 @@ impl Bundle {
                 conn,
                 ..EditorInner::default()
             }),
+            ..EditorLink::default()
         });
         Ok(inst)
     }
