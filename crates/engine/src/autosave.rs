@@ -5,7 +5,7 @@ use crate::io::{Recording, followed_from, name_part, open_session_linked, saniti
 use crate::{Engine, EngineError, Result};
 use craft_audio::{BitDepth, EncodeOptions};
 use folder::Folder;
-use soundcraft_model::{Session, SourceAudio, SourceId};
+use soundcraft_model::{Session, SourceAudio, SourceId, TrackId};
 use soundcraft_time::MAX_POSITION;
 use std::collections::BTreeMap;
 use std::io::Write;
@@ -18,7 +18,10 @@ use std::time::{Duration, Instant, SystemTime};
 mod history {
     //! Immutable, numbered crash checkpoints. Only the writer that allocated a
     //! generation can retire it. A directory rename publishes all its parts together.
-    use super::{Anchor, LINKS, Leftover, ORIGIN, ORIGIN_LEN, RECORDING, SESSION, io_error, saved_name, saved_since, write_synced};
+    use super::{
+        Anchor, LINKS, Leftover, Mark, ORIGIN, ORIGIN_LEN, RECORDING, RECOVERED, RECOVERED_TMP, SESSION, io_error, saved_name, saved_since,
+        write_synced,
+    };
     use crate::{EngineError, Result};
     use std::collections::{BTreeMap, BTreeSet, VecDeque};
     use std::fs;
@@ -177,6 +180,8 @@ mod history {
         next: u64,
         live: VecDeque<Version>,
         started: Option<std::time::Instant>,
+        #[cfg(test)]
+        pub(super) fixed_elapsed: Option<u64>,
         // Both the flat session and a checkpoint taken over by another
         // project can outlive the numbered versions that share their media.
         mirrored: BTreeSet<String>,
@@ -344,6 +349,8 @@ mod history {
             }
             result?;
             let elapsed = self.started.get_or_insert_with(std::time::Instant::now).elapsed().as_secs();
+            #[cfg(test)]
+            let elapsed = self.fixed_elapsed.unwrap_or(elapsed);
             self.last_submission = Some(submission);
             self.live.push_back(Version { elapsed, dir: committed, digest: sum, media, remaining: None });
             Ok(())
@@ -479,6 +486,17 @@ mod history {
         (s.len() as u64 <= max).then_some(s)
     }
 
+    /// The token in [`RECOVERED`] in `dir`, `Some(None)` when nothing marked it, and `None` when
+    /// that can't be told.
+    pub(super) fn recovery_mark(dir: &Path) -> Option<Option<String>> {
+        let file = dir.join(RECOVERED);
+        match file.try_exists() {
+            Ok(false) => Some(None),
+            Ok(true) => read_small(&file).map(Some),
+            Err(_) => None,
+        }
+    }
+
     struct Checkpoint {
         origin: String,
         origin_len: Option<u64>,
@@ -590,6 +608,14 @@ mod history {
         pub(super) fn handled(&self) -> bool {
             self.latest && self.digest.as_ref().is_some_and(|sum| read_small(&self.location().join("saved")).as_ref() == Some(sum))
         }
+        fn matches_origin(&self, stored: &str) -> bool {
+            match (&self.origin, self.redacted_origin) {
+                (Some(path), None) => path == stored && crate::file_access::check_read(path).is_ok(),
+                (None, Some(hash)) => blake3::hash(stored.as_bytes()) == hash,
+                (None, None) => stored.is_empty(),
+                (Some(_), Some(_)) => false,
+            }
+        }
         // Return the very bytes covered by the checksum. Never reopen the
         // recording plan after validation or borrow it from the flat mirror.
         pub(super) fn validated_plan(&self) -> Result<Option<String>> {
@@ -600,7 +626,7 @@ mod history {
             let current = current
                 .filter(|c| {
                     self.digest.as_ref() == Some(&c.digest)
-                        && self.origin.as_deref().unwrap_or_default() == c.origin
+                        && self.matches_origin(&c.origin)
                         && self.origin_len == c.origin_len
                         && self.recording == c.plan.is_some()
                 })
@@ -709,12 +735,19 @@ mod history {
                 if kind.is_file() {
                     let known = name == marker
                         || (writer.is_none() && name == super::DISCARDED || super::sync_marker(name)) && super::empty_marker(&self.dir, name)
-                        || matches!(name, SESSION | ORIGIN | ORIGIN_LEN | RECORDING | LINKS | super::TAKE_FOLDERS | ".DS_Store")
+                        || matches!(name, SESSION | ORIGIN | ORIGIN_LEN | RECORDING | LINKS | super::TAKE_FOLDERS | super::UNANSWERED | ".DS_Store")
+                        || matches!(name, RECOVERED | RECOVERED_TMP)
                         || marker == "lock" && matches!(name, "saved" | ".saved.tmp")
                         || self.number != 0
                             && matches!(
                                 name,
-                                "session.tmp" | "origin.tmp" | "origin-length.tmp" | "recording.tmp" | "links.tmp" | "take-folders.tmp"
+                                "session.tmp"
+                                    | "origin.tmp"
+                                    | "origin-length.tmp"
+                                    | "recording.tmp"
+                                    | "links.tmp"
+                                    | "take-folders.tmp"
+                                    | "unanswered-plugin.tmp"
                             );
                     known.then_some(())?;
                 } else if !kind.is_dir() {
@@ -808,6 +841,10 @@ mod history {
             Some(())
         }
         pub(super) fn newest(dir: PathBuf) -> Option<Self> {
+            Self::scan(dir, None)
+        }
+
+        pub(super) fn scan(dir: PathBuf, selected: Option<&Self>) -> Option<Self> {
             let mut ids = Vec::new();
             for entry in fs::read_dir(&dir).ok()?.flatten() {
                 if entry.file_type().is_ok_and(|t| t.is_dir())
@@ -817,6 +854,7 @@ mod history {
                 }
             }
             ids.sort_unstable_by(|a, b| b.cmp(a));
+            let seen = Mark(recovery_mark(&dir));
             let candidate = |(index, number): (usize, u64)| {
                 let path = if number == 0 { dir.clone() } else { dir.join(format!("version-{number:016}")) };
                 let mut copy = index != 0;
@@ -831,7 +869,14 @@ mod history {
                 } else {
                     (read_small(&path.join(ORIGIN)).unwrap_or_default(), mirrored_len(&path), path.join(RECORDING).is_file(), None)
                 };
-                let origin = (!origin.is_empty() && crate::file_access::check_read(&origin).is_ok()).then_some(origin);
+                // Remember a hidden origin only by its hash. When a later save
+                // rechecks the history outside the original scope, keep those
+                // paths hidden and compare the same metadata as at selection.
+                let hidden = selected.is_some_and(|s| s.versions().any(|v| v.number == number && v.redacted_origin.is_some()));
+                let redacted_origin =
+                    (!origin.is_empty() && (hidden || crate::file_access::check_read(&origin).is_err())).then(|| blake3::hash(origin.as_bytes()));
+                let origin = (!origin.is_empty() && redacted_origin.is_none()).then_some(origin);
+                copy |= redacted_origin.is_some();
                 let session = path.join(SESSION);
                 let saved = fs::metadata(&session).ok()?.modified().ok()?;
                 let name = saved_name(&session)
@@ -840,6 +885,7 @@ mod history {
                     dir: dir.clone(),
                     name,
                     origin,
+                    redacted_origin,
                     origin_len,
                     latest: index == 0 && digest.is_some(),
                     digest,
@@ -848,6 +894,8 @@ mod history {
                     number,
                     copy,
                     earlier: Vec::new(),
+                    unanswered: None,
+                    seen: seen.clone(),
                 };
                 left.copy = left.requires_copy();
                 Some(left)
@@ -869,6 +917,9 @@ mod history {
                 return Some(fallback);
             };
             newest.earlier = found.collect();
+            if newest.latest {
+                newest.unanswered = read_small(&dir.join(super::UNANSWERED)).and_then(|u| serde_json::from_str(&u).ok());
+            }
             Some(newest)
         }
     }
@@ -885,6 +936,8 @@ const LINKS: &str = "links";
 const LEGACY_LOCK: &str = "lock";
 /// Empty, and there while the folder is being deleted: what is left without a session is no work then.
 const DISCARDED: &str = "discarded";
+/// The [`Unanswered`] plugin a recovery copy was written for, beside the newest checkpoint.
+const UNANSWERED: &str = "unanswered-plugin.json";
 /// The plan of a recording still running when the folder was written.
 const RECORDING: &str = "recording.json";
 /// The key in [`RECORDING`] that marks a plan a Stop the user asked for kept.
@@ -892,6 +945,11 @@ const STOPPED_PLAN: &str = "stopped";
 /// The folders that recording's session has recorded into since it started: saving the session
 /// somewhere else meanwhile leaves the running takes where they were begun.
 const TAKE_FOLDERS: &str = "take-folders.json";
+/// A new token each time the work in the folder is recovered: a SoundCraft that found the folder
+/// before stops offering it. The folder itself can stay, to be offered at a later start.
+const RECOVERED: &str = "recovered";
+/// [`RECOVERED`] while it is written.
+const RECOVERED_TMP: &str = "recovered.tmp";
 
 /// Keep the recording's own folders under the checkpoint checksum. The flat
 /// list changes on the next recording, even if an earlier plan still needs it.
@@ -925,6 +983,8 @@ fn plan_stopped(text: &str) -> bool {
 /// While changes keep coming, the newest is written at most this often.
 const INTERVAL: Duration = Duration::from_secs(1);
 const STOPPED: &str = "the autosave thread stopped";
+/// How long a plugin may take to give its settings before the session is copied for recovery.
+const ANSWER_TIME: Duration = Duration::from_secs(10);
 
 /// Writes autosaves on a thread of its own, so the UI never waits on the disk.
 pub struct Autosaver {
@@ -938,8 +998,158 @@ pub struct Autosaver {
     saved: Arc<AtomicU64>,
 }
 
+/// A plugin that didn't give its settings when a recovery copy was written.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Unanswered {
+    /// Its name.
+    pub plugin: String,
+    /// The name of its track.
+    pub track: String,
+    /// Other plugins hadn't given theirs by then either: changes made in their windows may be missing as well.
+    #[serde(default)]
+    pub others: bool,
+}
+
+/// The slot of a plugin: its track and insert slot (`soundcraft_mix::INSTRUMENT_SLOT` for the instrument).
+type Slot = (TrackId, usize);
+
+/// What is known of the plugins' settings that the session doesn't hold yet, when a read of others starts.
+/// Each comes with whether its plugin still sounds the same (nobody changed it: it only wrote its settings
+/// differently), so that a freeze it is heard in stays right.
+#[derive(Debug, Default)]
+pub struct KnownSettings {
+    /// Whole states read before.
+    pub states: Vec<((TrackId, usize), Vec<u8>, bool)>,
+    /// Values of single parameters.
+    pub params: Vec<((TrackId, usize), String, f32, bool)>,
+}
+
+/// The plugins' settings being read on the main thread, which a plugin can hold up for good: then the [`Autosaver`]
+/// writes what is known so far as a recovery copy. The one who reads says before each plugin that it asks it, and after
+/// it what came.
+pub struct SettingsRead(Arc<Mutex<Reading>>);
+
+#[derive(Default)]
+struct Reading {
+    /// The session to copy, until the read is over.
+    session: Option<Arc<Session>>,
+    origin: Option<String>,
+    /// With it, whether a Stop the user asked for kept it ([`Autosaver::write_plan`]).
+    recording: Option<(Recording, bool)>,
+    known: KnownSettings,
+    /// The plugin being asked (its slot and name), and since when.
+    asking: Option<(Slot, String, Instant)>,
+    /// What came so far, and whether the plugin still sounds the same.
+    read: Vec<(Slot, Vec<u8>, bool)>,
+    /// A recovery copy was made.
+    copied: bool,
+}
+
+impl SettingsRead {
+    /// The plugin called `name` in `slot` is asked for its settings now.
+    pub fn asking(&self, slot: (TrackId, usize), name: &str) {
+        self.lock().asking = Some((slot, name.to_owned(), Instant::now()));
+    }
+
+    /// The plugin asked last came back, with its settings unless it has none to give, and whether it still sounds the
+    /// same with them (see [`KnownSettings`]).
+    pub fn answered(&self, settings: Option<(Vec<u8>, bool)>) {
+        let mut r = self.lock();
+        if let (Some((slot, ..)), Some((settings, same_sound))) = (r.asking.take(), settings) {
+            r.read.push((slot, settings, same_sound));
+        }
+    }
+
+    /// Every plugin came back: what they gave, and whether a recovery copy was made meanwhile. No copy is made from here
+    /// on, and the session isn't held any longer.
+    pub fn finish(self) -> (Vec<(TrackId, usize, Vec<u8>)>, bool) {
+        let done = std::mem::take(&mut *self.lock());
+        (done.read.into_iter().map(|((track, slot), settings, _)| (track, slot, settings)).collect(), done.copied)
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Reading> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl Drop for SettingsRead {
+    /// A read that ended early (a panic) isn't watched any longer, or its older session would be written later.
+    fn drop(&mut self) {
+        *self.lock() = Reading::default();
+    }
+}
+
+impl Reading {
+    /// The session with the settings known so far. The others keep the last ones it holds. A frozen track whose
+    /// render was made with other settings is unfrozen, as it would be when the session takes them.
+    fn copy(&self) -> Option<Arc<Session>> {
+        let session = self.session.as_ref()?;
+        let mut s = Session::clone(session);
+        // What the renders were made with: a plugin that still sounds the same counts as what it is now.
+        let mut before = s.tracks.iter().any(|t| t.frozen).then(|| Session::clone(session));
+        let insert = |s: &mut Session, (track, slot): Slot, set: &dyn Fn(&mut soundcraft_model::Insert)| {
+            if let Some(i) = crate::cmd::insert_mut(s, track, (slot != soundcraft_mix::INSTRUMENT_SLOT).then_some(slot)) {
+                set(i);
+            }
+        };
+        let mut store = |slot: Slot, same_sound: bool, set: &dyn Fn(&mut soundcraft_model::Insert)| {
+            insert(&mut s, slot, set);
+            if let Some(before) = before.as_mut().filter(|_| same_sound) {
+                insert(before, slot, set);
+            }
+        };
+        for (slot, param, value, same_sound) in &self.known.params {
+            store(*slot, *same_sound, &|i| {
+                i.params.insert(param.clone(), *value);
+            });
+        }
+        for (slot, settings, same_sound) in self.known.states.iter().chain(&self.read) {
+            if fits(settings) {
+                store(*slot, *same_sound, &|i| i.set_state_bytes(settings));
+            }
+        }
+        let mut s = Arc::new(s);
+        if let Some(before) = before {
+            for name in crate::freeze::settle(Some(&before), &mut s) {
+                log::info!("the recovery copy has {name} unfrozen: a plugin it plays changed");
+            }
+        }
+        Some(s)
+    }
+
+    /// Whether hosted plugins of `s` besides the one in `asked` gave no settings so far, or some too large for the copy.
+    fn unread(&self, s: &Session, asked: Slot) -> bool {
+        s.tracks.iter().any(|t| {
+            let inserts = t.mixer.inserts.iter().enumerate().filter_map(|(slot, i)| Some((slot, i.as_ref()?)));
+            let instrument = t.instrument.as_ref().map(|i| (soundcraft_mix::INSTRUMENT_SLOT, i));
+            inserts.chain(instrument).any(|(slot, i)| {
+                let slot = (t.id, slot);
+                soundcraft_mix::is_third_party(&i.plugin)
+                    && slot != asked
+                    && !self.known.states.iter().chain(&self.read).rfind(|(read, ..)| *read == slot).is_some_and(|(_, settings, _)| fits(settings))
+            })
+        })
+    }
+}
+
+/// Whether a session can hold these settings of a plugin.
+fn fits(settings: &[u8]) -> bool {
+    settings.len() <= soundcraft_model::b64::MAX_DECODED_BYTES
+}
+
+/// What the writer has to write: the session, the file it was opened from, the recording running in it, and the plugin
+/// this copy is made for, if any.
+struct Snapshot {
+    session: Arc<Session>,
+    origin: Option<String>,
+    recording: Option<(Recording, bool)>,
+    unanswered: Option<Unanswered>,
+}
+
 enum Job {
     Write(Arc<Session>, Option<String>, Option<(Recording, bool)>),
+    /// Plugins are being asked for their settings.
+    Watch(Arc<Mutex<Reading>>),
     /// Done with the session's folder: keep it for the next launch, or delete it.
     Close(bool),
     Flush(Sender<std::result::Result<(), String>>),
@@ -948,6 +1158,11 @@ enum Job {
 impl Autosaver {
     /// A writer for autosave folders under `root`.
     pub fn new(root: PathBuf) -> Autosaver {
+        Autosaver::with_answer_time(root, ANSWER_TIME)
+    }
+
+    /// As [`Autosaver::new`], giving a plugin `answer_time` to give its settings (see [`Autosaver::watch`]).
+    pub fn with_answer_time(root: PathBuf, answer_time: Duration) -> Autosaver {
         let (tx, rx) = channel();
         let failure = Arc::new(Mutex::new(None));
         let worked = Arc::new(AtomicBool::new(false));
@@ -966,6 +1181,9 @@ impl Autosaver {
             take_folders: Vec::new(),
             last: None,
             written: Ok(()),
+            answer_time,
+            reading: None,
+            owed_note: None,
         };
         let thread = std::thread::Builder::new().name("soundcraft-autosave".into()).spawn(move || writer.run(&rx));
         if let Err(e) = &thread {
@@ -993,6 +1211,15 @@ impl Autosaver {
     pub fn write_plan(&self, session: Arc<Session>, origin: Option<String>, recording: Option<Recording>, stopped: bool) {
         self.handed.fetch_add(1, Ordering::Relaxed);
         self.send(Job::Write(session, origin, recording.map(|r| (r, stopped))));
+    }
+
+    /// The plugins of `session` are asked for their settings from now on. When one takes too long, the session is written
+    /// to its autosave folder as [`Autosaver::write`] would, with the settings read so far and the `known` ones it
+    /// doesn't hold yet; [`Leftover::unanswered`] names the plugin.
+    pub fn watch(&self, session: Arc<Session>, origin: Option<String>, recording: Option<(Recording, bool)>, known: KnownSettings) -> SettingsRead {
+        let reading = Arc::new(Mutex::new(Reading { session: Some(session), origin, recording, known, ..Default::default() }));
+        self.send(Job::Watch(Arc::clone(&reading)));
+        SettingsRead(reading)
     }
 
     /// Done with the open session's folder: keep it for the next launch, or delete it.
@@ -1089,12 +1316,18 @@ struct Writer {
     /// A missing directory may return after a successor has been created.
     previous: Vec<Autosave>,
     /// The newest session not written yet.
-    pending: Option<(Arc<Session>, Option<String>, Option<(Recording, bool)>)>,
+    pending: Option<Snapshot>,
     /// Where the takes of the recording still running can be (see [`TAKE_FOLDERS`]).
     take_folders: Vec<PathBuf>,
     last: Option<Instant>,
     /// How the newest write into the open folder went, for `Flush`.
     written: std::result::Result<(), String>,
+    answer_time: Duration,
+    /// The settings being read, and the plugin the last recovery copy was made for.
+    reading: Option<(Arc<Mutex<Reading>>, Option<Slot>)>,
+    /// What [`UNANSWERED`] should hold beside the newest copy in the open folder, while it couldn't be brought to that,
+    /// and when that was tried last. It goes only once that is done, or with the folder.
+    owed_note: Option<(Note, Instant)>,
 }
 
 impl Writer {
@@ -1107,19 +1340,18 @@ impl Writer {
                 (Some(_), _) if self.written.is_err() => Duration::MAX,
                 (Some(_), last) => last.map_or(Duration::ZERO, |t| INTERVAL.saturating_sub(t.elapsed())),
             };
+            let wait = wait.min(self.copy_unanswered()).min(self.write_owed_note());
             match jobs.recv_timeout(wait) {
                 Ok(Job::Write(session, origin, recording)) => {
                     self.received += 1;
                     // Noted for every change handed over, as only the newest of them is written.
                     if recording.is_some() {
-                        let folder = take_folder(&self.root, &session.name, origin.as_deref());
-                        if !self.take_folders.contains(&folder) {
-                            self.take_folders.push(folder);
-                        }
+                        self.note_take_folder(&session.name, origin.as_deref());
                     }
-                    self.pending = Some((session, origin, recording));
+                    self.pending = Some(Snapshot { session, origin, recording, unanswered: None });
                     self.written = Ok(());
                 }
+                Ok(Job::Watch(reading)) => self.reading = Some((reading, None)),
                 Ok(Job::Flush(reply)) => {
                     self.write_pending();
                     let _ = reply.send(self.written.clone());
@@ -1127,7 +1359,9 @@ impl Writer {
                 Ok(Job::Close(keep)) => {
                     if keep {
                         self.write_pending();
+                        self.settle_owed_note();
                     }
+                    self.owed_note = None;
                     // A handle to this session must never follow the next one.
                     {
                         let mut state = self.published.lock().unwrap_or_else(PoisonError::into_inner);
@@ -1152,17 +1386,88 @@ impl Writer {
                         a.discard();
                     }
                 }
-                Err(RecvTimeoutError::Timeout) => self.write_pending(),
+                Err(RecvTimeoutError::Timeout) if self.written.is_ok() && self.last.is_none_or(|t| t.elapsed() >= INTERVAL) => self.write_pending(),
+                Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => {
                     self.write_pending();
+                    self.settle_owed_note();
                     return;
                 }
             }
         }
     }
 
+    fn note_take_folder(&mut self, name: &str, origin: Option<&str>) {
+        let folder = take_folder(&self.root, name, origin);
+        if !self.take_folders.contains(&folder) {
+            self.take_folders.push(folder);
+        }
+    }
+
+    /// Writes a recovery copy when a plugin asked for its settings has taken too long, once for each such plugin.
+    /// Returns when to look again.
+    fn copy_unanswered(&mut self) -> Duration {
+        let Some((reading, copied_for)) = &mut self.reading else { return Duration::MAX };
+        let mut r = reading.lock().unwrap_or_else(PoisonError::into_inner);
+        if r.session.is_none() {
+            drop(r);
+            self.reading = None;
+            return Duration::MAX;
+        }
+        let Some((slot, plugin, since)) = &r.asking else { return self.answer_time };
+        let left = self.answer_time.saturating_sub(since.elapsed());
+        if *copied_for == Some(*slot) || !left.is_zero() {
+            return if left.is_zero() { self.answer_time } else { left };
+        }
+        *copied_for = Some(*slot);
+        let (slot, plugin) = (*slot, plugin.clone());
+        let Some(session) = r.copy() else { return self.answer_time };
+        let others = r.unread(&session, slot);
+        let (origin, recording) = (r.origin.clone(), r.recording.clone());
+        // From here on the main thread sees that there is a copy to replace, once it goes on.
+        r.copied = true;
+        drop(r);
+        let track = session.track(slot.0).map(|t| t.name.clone()).unwrap_or_default();
+        log::warn!("the plugin {plugin} on {track} hasn't given its settings: writing a recovery copy of “{}”", session.name);
+        if recording.is_some() {
+            self.note_take_folder(&session.name, origin.as_deref());
+        }
+        self.pending = Some(Snapshot { session, origin, recording, unanswered: Some(Unanswered { plugin, track, others }) });
+        self.write_pending();
+        if self.written.is_err()
+            && let Some((_, copied_for)) = &mut self.reading
+        {
+            // Tried again after the same time: the plugin may never answer, and the disk may be back by then.
+            *copied_for = None;
+        }
+        self.answer_time
+    }
+
+    /// Tries an owed note again each time a plugin would have been waited for, also once every plugin has answered: the
+    /// copy it belongs to is what recovery offers until another one is written. Returns when to look again.
+    fn write_owed_note(&mut self) -> Duration {
+        let left = |tried: &Instant| self.answer_time.saturating_sub(tried.elapsed());
+        match self.owed_note.as_ref().map(|(_, tried)| left(tried)) {
+            None => return Duration::MAX,
+            Some(left) if !left.is_zero() => return left,
+            Some(_) => self.settle_owed_note(),
+        }
+        if self.owed_note.is_some() { self.answer_time } else { Duration::MAX }
+    }
+
+    fn settle_owed_note(&mut self) {
+        let (Some((note, tried)), Some(a)) = (&mut self.owed_note, &mut self.folder) else { return };
+        *tried = Instant::now();
+        match a.ensure_locked().and_then(|held| if held { put_note(&a.dir, note) } else { Ok(false) }) {
+            Ok(true) => self.owed_note = None,
+            // (the folder isn't there now, and may come back)
+            Ok(false) => {}
+            Err(err) => log::warn!("{err}"),
+        }
+    }
+
     fn write_pending(&mut self) {
-        let Some((session, origin, recording)) = self.pending.take() else { return };
+        let Some(Snapshot { session, origin, recording, unanswered }) = self.pending.take() else { return };
         self.last = Some(Instant::now());
         let mut folders_noted = true;
         // This write goes over the last one: how that went no longer matters.
@@ -1176,6 +1481,8 @@ impl Writer {
                     old.copies.clear();
                     old.stamps.clear();
                     self.previous.push(old);
+                    // (that note is about the copy in the old folder)
+                    self.owed_note = None;
                 }
             }
             let Some(a) = &mut self.folder else { return Ok(()) };
@@ -1223,7 +1530,26 @@ impl Writer {
             } else {
                 None
             };
-            a.write(&session, origin.as_deref(), recording.as_ref().map(|(r, stopped)| (r, *stopped)))?;
+            // The name of the plugin is there before the copy it belongs to, and goes after that is replaced. A copy
+            // that can't be written leaves the last one, with its own.
+            let last = self.owed_note.as_ref().map_or_else(|| std::fs::read(a.dir.join(UNANSWERED)).ok(), |(note, _)| note.clone());
+            let new = unanswered.as_ref().map(serde_json::to_vec).transpose().map_err(|err| EngineError::Io(err.to_string()))?;
+            if new.is_some()
+                && let Err(err) = put_note(&a.dir, &new)
+            {
+                log::warn!("{err}");
+            }
+            let wrote = a.write(&session, origin.as_deref(), recording.as_ref().map(|(r, stopped)| (r, *stopped)));
+            // Recovery takes the newest checkpoint, also when something failed after it was published.
+            let note = if a.published { new } else { last };
+            // (a failed write that named no plugin left the note alone, and what is owed)
+            if a.published || unanswered.is_some() {
+                self.owed_note = put_note(&a.dir, &note).err().map(|err| {
+                    log::warn!("{err}");
+                    (note, Instant::now())
+                });
+            }
+            wrote?;
             // Retire reachable predecessors only once a new snapshot is committed.
             #[cfg(any(unix, windows))]
             self.previous.retain_mut(|old| {
@@ -1256,11 +1582,28 @@ impl Writer {
             }
             Ok(()) => {}
             Err(e) => {
-                self.pending = Some((session, origin, recording));
+                self.pending = Some(Snapshot { session, origin, recording, unanswered });
                 report(&self.failure, e.clone());
             }
         }
     }
+}
+
+/// What [`UNANSWERED`] holds; `None` without the file.
+type Note = Option<Vec<u8>>;
+
+/// Brings [`UNANSWERED`] in the autosave folder `dir` to `note`. True once it is there.
+fn put_note(dir: &Path, note: &Note) -> Result<bool> {
+    let path = dir.join(UNANSWERED);
+    match note {
+        Some(text) if std::fs::read(&path).is_ok_and(|there| there == *text) => {}
+        Some(text) => write_atomically(&path, text)?,
+        None => match std::fs::remove_file(&path) {
+            Err(err) if err.kind() != std::io::ErrorKind::NotFound => return Err(io_error(&path, err)),
+            _ => {}
+        },
+    }
+    Ok(true)
 }
 
 fn report(failure: &Mutex<Option<String>>, e: String) {
@@ -1511,6 +1854,8 @@ struct Autosave {
     /// A recording's plan is in the folder.
     recording: bool,
     history: history::History,
+    /// The last [`Autosave::write`] got as far as the checkpoint recovery takes, even if it failed later.
+    published: bool,
     /// The anchor of the snapshot in the folder.
     anchor: Option<Anchor>,
 }
@@ -1561,8 +1906,13 @@ impl CopyStamp {
 /// Pick an unused name, including when another program has created a file at the
 /// next numbered name. The later exclusive create actually reserves it.
 fn fresh_copy_name(audio_dir: &Path, name: &str, next: &mut u64) -> Result<String> {
+    let name = sanitize_name(name.trim_start_matches(['.', ' ']));
     loop {
-        let candidate = with_ending(&sanitize_name(name), &format!(" {next}.autosave.wav"));
+        let ending = format!(" {next}.autosave.wav");
+        // Fitting can expose a space at the cut. The stem must still pass
+        // interrupted_copy's name check after a crash during Discard.
+        let stem = crate::io::fit_name(&name, &ending).trim_end();
+        let candidate = format!("{stem}{ending}");
         *next = next.checked_add(1).ok_or_else(|| EngineError::Io("no unused autosave copy number".into()))?;
         let path = audio_dir.join(&candidate);
         match std::fs::symlink_metadata(&path) {
@@ -1639,6 +1989,7 @@ impl Autosave {
             stamps: BTreeMap::new(),
             next: 1,
             recording: false,
+            published: false,
             anchor: None,
         })
     }
@@ -1815,6 +2166,16 @@ impl Autosave {
                     return Err(EngineError::Io(format!("{}: autosave folder changed", self.dir.display())));
                 }
             }
+            // A verified remount can change the device number. Only refresh
+            // the published identity after the lock checks, and retry here
+            // if reopening the folder failed on the previous write.
+            if self.active.1 != self.directory {
+                let active = ActiveFolder::register(&self.dir)?;
+                if active.1 != self.directory {
+                    return Err(EngineError::Io(format!("{}: autosave folder changed", self.dir.display())));
+                }
+                self.active = Arc::new(active);
+            }
             Ok(true)
         }
         #[cfg(not(any(unix, windows)))]
@@ -1841,6 +2202,7 @@ impl Autosave {
     /// memory is copied, once per recording or render.
     /// With the plan, whether a Stop the user asked for kept it ([`Autosaver::write_plan`]).
     fn write(&mut self, session: &Session, origin: Option<&str>, recording: Option<(&SavedRecording, bool)>) -> Result<()> {
+        self.published = false;
         self.history.resume_rotation(&self.dir)?;
         // Relative paths mean the folder this state of the session was saved in, which isn't the one of
         // `origin` when Undo went back past a Save As.
@@ -2016,6 +2378,7 @@ impl Autosave {
         let plan = prepare.inspect_err(|_| remove(&stamps))?;
         // From publication onward the checkpoint owns the copies, even if
         // rotation, a directory sync or a later mirror replacement fails.
+        self.published = true;
         self.next = next;
         self.history.note_stamps(&stamps);
         self.stamps = stamps;
@@ -2088,8 +2451,9 @@ pub struct Leftover {
     pub dir: PathBuf,
     /// The session's name.
     pub name: String,
-    /// The session file it was autosaved from, if it had one.
+    /// The session file it was autosaved from, if visible to the caller.
     pub origin: Option<String>,
+    redacted_origin: Option<blake3::Hash>,
     pub saved: SystemTime,
     /// A recording was still running in it.
     pub recording: bool,
@@ -2099,6 +2463,19 @@ pub struct Leftover {
     latest: bool,
     copy: bool,
     earlier: Vec<Self>,
+    unanswered: Option<Unanswered>,
+    seen: Mark,
+}
+
+/// What [`history::recovery_mark`] said when the folder was looked at.
+#[derive(Debug, Clone)]
+struct Mark(Option<Option<String>>);
+
+/// Recovering the work changes the mark and nothing of the work, so it doesn't tell offers apart.
+impl PartialEq for Mark {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
 }
 
 pub(crate) enum Recovery {
@@ -2111,6 +2488,133 @@ const SYNC_PREFIX: &str = "confirm-directory-";
 
 fn sync_marker(name: &str) -> bool {
     name.strip_prefix(SYNC_PREFIX).is_some_and(|id| id.len() == 64 && id.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
+}
+
+// When the autosave drive is unavailable, record each new directory on the
+// destination drive before creating it. A retry can find the notes by walking
+// its own path, without trusting a path supplied by a file or checkpoint.
+pub(crate) struct DestinationNotes(Vec<DestinationNote>);
+
+#[derive(PartialEq, Eq)]
+struct DestinationNote {
+    path: PathBuf,
+    #[cfg(any(unix, windows))]
+    handle: same_file::Handle,
+}
+
+impl DestinationNotes {
+    const CONTENTS: &'static [u8] = b"SoundCraft pending directory confirmation v1\n";
+
+    fn marker(child: &Path) -> PathBuf {
+        // The filesystem can return another case or Unicode spelling on retry.
+        let name = child.file_name().unwrap_or_default();
+        let folded = name.to_str().map(crate::io::fold_case);
+        let key = blake3::hash(folded.as_deref().map_or(name.as_encoded_bytes(), str::as_bytes));
+        child.with_file_name(format!(".soundcraft-confirm-{key}"))
+    }
+
+    fn identify(path: &Path) -> Option<DestinationNote> {
+        use std::io::Read;
+        marker_file(path.parent()?, path.file_name()?.to_str()?, Self::CONTENTS.len() as u64).then_some(())?;
+        let mut file = open_plain(path)?;
+        let mut bytes = [0; Self::CONTENTS.len()];
+        file.read_exact(&mut bytes).ok()?;
+        (bytes == Self::CONTENTS).then_some(())?;
+        Some(DestinationNote {
+            path: path.to_owned(),
+            #[cfg(any(unix, windows))]
+            handle: same_file::Handle::from_file(file).ok()?,
+        })
+    }
+
+    pub(crate) fn prepare(base: &Path, missing: &Path, fallback: bool, parents: &mut Vec<PathBuf>, confirm: fn(&Path) -> Result<()>) -> Result<Self> {
+        let dest = base.join(missing);
+        let mut notes = Vec::new();
+        if fallback {
+            let new: Vec<_> = dest.ancestors().take_while(|d| *d != base).collect();
+            for child in new.into_iter().rev() {
+                let path = Self::marker(child);
+                // A stop after create_new can leave an empty note. Any entry requires
+                // confirmation below, but only an intact, recognized note may be removed.
+                match std::fs::File::create_new(&path) {
+                    Ok(mut file) => {
+                        // Never unlink by name on a write failure. A retry can use the partial note.
+                        file.write_all(Self::CONTENTS).and_then(|()| file.sync_all()).map_err(|e| io_error(&path, e))?;
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+                    Err(err) => return Err(io_error(&path, err)),
+                }
+                let parent = child.parent().ok_or_else(|| EngineError::Io("Missing session folder".into()))?;
+                // A directory can accept writes even when it cannot be opened for sync.
+                // Confirmation after writing the session is still mandatory.
+                if let Err(err) = confirm(parent) {
+                    log::warn!("could not confirm the note for a new folder: {err}");
+                }
+                std::fs::create_dir(child).map_err(|e| io_error(child, e))?;
+                parents.push(parent.to_owned());
+            }
+        }
+        // A previous attempt can have created part or all of this path.
+        // Even a damaged note requires confirmation, but we never remove it.
+        for child in dest.ancestors() {
+            let Some(parent) = child.parent() else { break };
+            let path = Self::marker(child);
+            match std::fs::symlink_metadata(&path) {
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(err) => return Err(io_error(&path, err)),
+                Ok(_) => {
+                    parents.push(parent.to_owned());
+                    notes.extend(Self::identify(&path));
+                }
+            }
+        }
+        parents.sort_unstable_by_key(|dir| std::cmp::Reverse(dir.components().count()));
+        parents.dedup();
+        Ok(Self(notes))
+    }
+
+    pub(crate) fn confirmed(self) {
+        for note in self.0 {
+            if Self::identify(&note.path).as_ref() == Some(&note) {
+                remove_file_logged(note.path);
+            }
+        }
+    }
+}
+
+#[test]
+fn an_interrupted_destination_note_still_requires_confirmation_but_does_not_block_a_retry() {
+    let root = tempfile::tempdir().unwrap();
+    let base = root.path().canonicalize().unwrap();
+    let missing = Path::new("New");
+    let child = base.join(missing);
+    let note = DestinationNotes::marker(&child);
+    // The writer stopped after creating the note, before writing its contents or making the folder.
+    std::fs::File::create_new(&note).unwrap();
+    let mut parents = Vec::new();
+    let notes = DestinationNotes::prepare(&base, missing, true, &mut parents, history::sync).unwrap();
+    assert!(child.is_dir());
+    assert_eq!(parents, std::slice::from_ref(&base));
+    notes.confirmed();
+    assert!(std::fs::read(&note).unwrap().is_empty());
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn directory_notes_follow_normalized_names_and_never_delete_a_replacement() {
+    let root = tempfile::tempdir().unwrap();
+    let base = root.path().canonicalize().unwrap();
+    let missing = Path::new("Caf\u{e9}");
+    let marker = DestinationNotes::marker(&base.join("Cafe\u{301}"));
+    // A previous save stopped after recording the intent, before mkdir.
+    write_synced(&marker, DestinationNotes::CONTENTS).unwrap();
+    let mut parents = Vec::new();
+    let notes = DestinationNotes::prepare(&base, missing, false, &mut parents, history::sync).unwrap();
+    assert_eq!(parents, std::slice::from_ref(&base));
+    std::fs::rename(&marker, base.join("old")).unwrap();
+    write_synced(&marker, DestinationNotes::CONTENTS).unwrap();
+    notes.confirmed();
+    assert!(marker.is_file());
 }
 
 impl Recovery {
@@ -2180,6 +2684,35 @@ impl Recovery {
 }
 
 impl Leftover {
+    /// The plugin that didn't give its settings, when this was written because of it: they may be out of date.
+    pub fn unanswered(&self) -> Option<&Unanswered> {
+        self.unanswered.as_ref()
+    }
+
+    /// Another SoundCraft recovered, saved or discarded it since it was found: its session is no
+    /// longer there, or the folder that stays says so. When that can't be told, it counts as still
+    /// there.
+    pub fn gone(&self) -> bool {
+        matches!(self.location().join(SESSION).try_exists(), Ok(false))
+            || self.handled()
+            || matches!((&self.seen.0, history::recovery_mark(&self.dir)), (Some(then), Some(Some(now))) if then.as_ref() != Some(&now))
+    }
+
+    /// Say that the work has been recovered, to whoever else offers it. The folder is claimed.
+    fn mark_recovered(&self) {
+        use std::hash::{BuildHasher as _, Hasher as _};
+        let random = || std::collections::hash_map::RandomState::new().build_hasher().finish();
+        let tmp = self.dir.join(RECOVERED_TMP);
+        // One a crash left behind would stop the write.
+        if crate::file_access::check_write(&tmp).is_ok() {
+            remove_file_logged(&tmp);
+        }
+        let token = format!("{:016x}{:016x}", random(), random());
+        if write_atomically(&self.dir.join(RECOVERED), token.as_bytes()).is_err() {
+            log::warn!("autosave: a recovery couldn't be marked, so another SoundCraft may still offer it");
+        }
+    }
+
     /// The newest published checkpoint or a complete, unnumbered legacy autosave.
     pub fn is_latest(&self) -> bool {
         self.latest
@@ -2219,7 +2752,7 @@ impl Leftover {
     }
 
     fn current_contents(&self) -> Option<()> {
-        let mut current = Self::newest(self.dir.clone())?;
+        let mut current = Self::scan(self.dir.clone(), Some(self))?;
         // Saving the project can turn this same checkpoint into a copy.
         // Compare everything else, including the verified earlier versions.
         if self.latest {
@@ -2419,7 +2952,7 @@ fn unheld(dir: &Path) -> Option<Option<(Leftover, bool)>> {
         Ok(meta) => meta.is_file(),
         Err(err) => err.kind() == std::io::ErrorKind::NotFound,
     };
-    if ![LOCK, LEGACY_LOCK, ORIGIN, ORIGIN_LEN, LINKS, SESSION, RECORDING, TAKE_FOLDERS, DISCARDED].into_iter().all(plain) {
+    if ![LOCK, LEGACY_LOCK, ORIGIN, ORIGIN_LEN, LINKS, SESSION, RECORDING, TAKE_FOLDERS, UNANSWERED, DISCARDED].into_iter().all(plain) {
         return None;
     }
     if matches!(dir.join(SESSION).try_exists(), Ok(false)) && holds_no_work(dir) {
@@ -2435,8 +2968,12 @@ fn unheld(dir: &Path) -> Option<Option<(Leftover, bool)>> {
 
 // A second name for someone else's file is never our marker.
 fn empty_marker(dir: &Path, name: &str) -> bool {
+    marker_file(dir, name, 0)
+}
+
+fn marker_file(dir: &Path, name: &str, len: u64) -> bool {
     let Ok(meta) = std::fs::symlink_metadata(dir.join(name)) else { return false };
-    if !meta.is_file() || meta.len() != 0 {
+    if !meta.is_file() || meta.len() != len {
         return false;
     }
     #[cfg(unix)]
@@ -2464,7 +3001,7 @@ fn empty_marker(dir: &Path, name: &str) -> bool {
             return false;
         };
         file.GetFileInformationByHandle()
-            .is_ok_and(|info| info.nNumberOfLinks == 1 && info.nFileSize() == 0 && !info.dwFileAttributes.has(co::FILE_ATTRIBUTE::REPARSE_POINT))
+            .is_ok_and(|info| info.nNumberOfLinks == 1 && info.nFileSize() == len && !info.dwFileAttributes.has(co::FILE_ATTRIBUTE::REPARSE_POINT))
     }
     #[cfg(not(any(unix, windows)))]
     {
@@ -2473,7 +3010,7 @@ fn empty_marker(dir: &Path, name: &str) -> bool {
 }
 
 /// The autosave folder `dir`, which has no session file, is certain to hold no work: only the files
-/// that say which session it was for and where its takes were going, and no audio. Anything else
+/// that say which session it was for, where its takes were going and which plugin stopped answering, and no audio. Anything else
 /// counts as work, such as the `session.tmp` a crash leaves just before it becomes the session
 /// file, and so does a folder that can't be listed. After a discard, recognize the files
 /// that could still be waiting for removal.
@@ -2485,7 +3022,20 @@ fn holds_no_work(dir: &Path) -> bool {
         let name = entry.file_name();
         let empty = match name.to_str() {
             Some(
-                LOCK | "lock" | ORIGIN | ORIGIN_LEN | LINKS | TAKE_FOLDERS | "origin.tmp" | "origin-length.tmp" | "links.tmp" | "take-folders.tmp",
+                LOCK
+                | "lock"
+                | ORIGIN
+                | ORIGIN_LEN
+                | LINKS
+                | TAKE_FOLDERS
+                | UNANSWERED
+                | "unanswered-plugin.tmp"
+                | RECOVERED
+                | RECOVERED_TMP
+                | "origin.tmp"
+                | "origin-length.tmp"
+                | "links.tmp"
+                | "take-folders.tmp",
             ) => entry.file_type().is_ok_and(|t| t.is_file()),
             Some(DISCARDED | RECORDING | "session.tmp" | "recording.tmp" | "saved" | ".saved.tmp" | ".DS_Store") if discarded => {
                 entry.file_type().is_ok_and(|t| t.is_file())
@@ -2571,7 +3121,9 @@ impl Claim {
     /// Keep the same lock through validation, reading the audio, and any replacement autosave.
     pub fn recover(&self, e: &mut Engine) -> Result<(Vec<String>, Option<PlanKept>)> {
         let left = self.selected.as_ref().ok_or_else(|| EngineError::Io("No recovery version selected".into()))?;
-        recover_with_reader(e, left, open_session_linked)
+        let done = recover_with_reader(e, left, open_session_linked)?;
+        left.mark_recovered();
+        Ok(done)
     }
 
     /// Only replace a single, complete checkpoint once a fresh autosave holds all its audio.
@@ -2600,6 +3152,9 @@ fn recover_with_reader(
     left: &Leftover,
     read: impl FnOnce(&mut Engine, &Path, &Path, Option<&Path>) -> Result<Vec<String>>,
 ) -> Result<(Vec<String>, Option<PlanKept>)> {
+    if let Some(u) = &left.unanswered {
+        log::warn!("recovering “{}”: the plugin {} on {} didn't give its settings, so they may be out of date", left.name, u.plugin, u.track);
+    }
     let mut r = Engine::default();
     r.set_src_quality(e.src_quality());
     #[cfg(any(unix, windows))]
@@ -2657,6 +3212,7 @@ fn recover_with_reader(
     // The recovered work is not what the file at `path` holds, and the Undo that led to it is gone: no track ID is
     // known to be the file's own track (Revert drops copied track markers).
     e.id_floor = 0;
+    e.file_seen = e.path.as_deref().and_then(|own| crate::io::held_by(Path::new(own)));
     if let Some((plan, takes, placed)) = unfinished {
         // A take repaired in a Media Folder whose drive went away before it could be read is
         // placed by recovering again from the plan, once the drive is back.
@@ -3159,7 +3715,8 @@ impl Claim {
         self.remove().is_ok()
     }
 
-    fn remove(self) -> Result<()> {
+    /// Like [`Self::discard`], saying why some of it is still there.
+    pub fn remove(self) -> Result<()> {
         let Claim { dir, lock, marker, selected } = self;
         if let Some(left) = selected {
             left.current_contents().ok_or_else(|| EngineError::Io("The backup has changed or contains other files.".into()))?;
@@ -3679,6 +4236,14 @@ mod tests {
         std::fs::File::options().write(true).open(path).unwrap().set_modified(then).unwrap();
     }
 
+    // These tests need a burst, where rotation retires the oldest checkpoint first.
+    // Slow disk writes can otherwise span enough time to keep it as a restore point.
+    fn burst(root: &Path) -> Autosave {
+        let mut writer = Autosave::create(root, "Song").unwrap();
+        writer.history.fixed_elapsed = Some(0);
+        writer
+    }
+
     fn record(e: &mut Engine, level: f32) {
         let before = e.session_arc();
         let s = e.session_mut();
@@ -3722,6 +4287,30 @@ mod tests {
     }
 
     #[test]
+    fn interrupted_discard_recognizes_fitted_multibyte_copy_names() {
+        let root = tempfile::tempdir().unwrap();
+        let mut writer = Autosave::create(root.path(), "Song").unwrap();
+        let mut e = Engine::default();
+        record(&mut e, 0.5);
+        record(&mut e, -0.5);
+        // The next character after the space won't fit before the suffix.
+        let note = "\u{97f3}";
+        e.session_mut().sources[0].name = format!("{} {}", note.repeat(79), note.repeat(20));
+        e.session_mut().sources[1].name = ". . take".into();
+        writer.write(e.session(), None, None).unwrap();
+        let dir = writer.dir.clone();
+        drop(writer);
+        let audio = dir.join("Audio Files");
+        assert_eq!(std::fs::read_dir(&audio).unwrap().count(), 2);
+        assert!(Leftover::discard_remnant(&audio, "Audio Files"));
+        // Discard removed the document but stopped before deleting the WAVs.
+        std::fs::write(dir.join(DISCARDED), "").unwrap();
+        std::fs::remove_file(dir.join(SESSION)).unwrap();
+        sweep(root.path());
+        assert!(!dir.exists());
+    }
+
+    #[test]
     fn saved_audio_is_referenced_and_takes_are_copied_once() {
         let dir = folder("autosave-copies");
         let path = dir.join("Song/Song.scraft");
@@ -3742,6 +4331,28 @@ mod tests {
         assert_eq!(paths, [(true, false), (false, true)]);
         assert_eq!(levels(&r), [0.5, -0.25]);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A recovery that has its session's file notices when another copy saves there before it does.
+    #[test]
+    fn a_recovery_does_not_replace_what_is_saved_to_its_file_later() {
+        let dir = Gone(folder("autosave-saved-after"));
+        let path = dir.0.join("Song/Song.scraft");
+        let mut e = Engine::default();
+        record(&mut e, 0.5);
+        crate::io::save_session(&mut e, &path.to_string_lossy()).unwrap();
+        backdate(&path);
+        record(&mut e, -0.25);
+        let mut a = Autosave::create(&dir.0.join("Autosave"), "Song").unwrap();
+        a.write(e.session(), e.path.as_deref(), None).unwrap();
+        drop(a);
+        let left = leftovers(&dir.0.join("Autosave"));
+        let mut r = Engine::default();
+        recover(&mut r, &left[0]).unwrap();
+        assert_eq!(r.path.as_deref(), path.to_str());
+        std::fs::write(&path, b"another copy's work").unwrap();
+        assert!(r.execute("session.save", &serde_json::json!({})).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"another copy's work");
     }
 
     #[cfg(unix)]
@@ -3801,6 +4412,49 @@ mod tests {
         assert!(active.relock_after_remount().is_err());
         active.discard();
         assert_eq!(std::fs::read(&path).unwrap(), b"another owner");
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn a_write_after_a_verified_remount_refreshes_the_replacement_folder() {
+        let root = tempfile::tempdir().unwrap();
+        let mut folder = Autosave::create(root.path(), "Open").unwrap();
+        folder.write(&Session::default(), None, None).unwrap();
+        let path = folder.dir.canonicalize().unwrap();
+        // Model the state after relocking the original folder on a new device.
+        // Its lock and directory are current, but the published handle is stale.
+        Arc::get_mut(&mut folder.active).unwrap().1 = same_file::Handle::from_path(root.path()).unwrap();
+        let published = Arc::new(Mutex::new(Published { folder: Arc::downgrade(&folder.active), ..Published::default() }));
+        let replacement = Replacement { published: Arc::downgrade(&published), epoch: 0 };
+        assert!(replacement.active().is_none());
+        let mut writer = Writer {
+            published,
+            root: root.path().to_owned(),
+            failure: Arc::default(),
+            worked: Arc::default(),
+            received: 1,
+            saved: Arc::default(),
+            folder: Some(folder),
+            previous: Vec::new(),
+            pending: Some(Snapshot {
+                session: Arc::new(Session { name: "After remount".into(), ..Session::default() }),
+                origin: None,
+                recording: None,
+                unanswered: None,
+            }),
+            take_folders: Vec::new(),
+            last: None,
+            written: Ok(()),
+            answer_time: ANSWER_TIME,
+            reading: None,
+            owed_note: None,
+        };
+        writer.write_pending();
+        writer.written.as_ref().unwrap();
+        assert!(replacement.active().is_some_and(|active| active.0 == path));
+        assert!(inside_active_folder(&path));
+        drop(writer);
+        assert!(!inside_active_folder(&path));
     }
 
     #[cfg(windows)]
@@ -6134,7 +6788,7 @@ mod tests {
             }
             // The writer thread reports it as it reports any failed autosave.
             let failure = Arc::new(Mutex::new(None));
-            let pending = Some((e.session_arc(), None, None));
+            let pending = Some(Snapshot { session: e.session_arc(), origin: None, recording: None, unanswered: None });
             let mut w = Writer {
                 published: Arc::default(),
                 root: dir.0.join("Writer"),
@@ -6148,6 +6802,9 @@ mod tests {
                 take_folders: Vec::new(),
                 last: None,
                 written: Ok(()),
+                answer_time: ANSWER_TIME,
+                reading: None,
+                owed_note: None,
             };
             w.write_pending();
             let reported = failure.lock().unwrap().take().unwrap_or_default();
@@ -6176,7 +6833,7 @@ mod tests {
         let root = dir.path().join("Autosave");
         let wav = dir.path().join("long.wav");
         let (mut e, tone) = streamed_import(&wav);
-        let mut writer = Autosave::create(&root, "Song").unwrap();
+        let mut writer = burst(&root);
         writer.write(e.session(), None, None).unwrap();
         std::fs::write(&wav, b"gone").unwrap();
         assert!(e.undo());
@@ -6408,7 +7065,7 @@ mod tests {
     fn a_project_added_to_an_active_checkpoint_survives_rotation_and_close() {
         for rotate in [false, true] {
             let root = tempfile::tempdir().unwrap();
-            let mut writer = Autosave::create(root.path(), "Song").unwrap();
+            let mut writer = burst(root.path());
             let mut e = Engine::default();
             record(&mut e, 0.25);
             writer.write(e.session(), None, None).unwrap();
@@ -6459,7 +7116,7 @@ mod tests {
     fn finder_metadata_does_not_prevent_rotation_or_authorize_saved_markers() {
         for marker in [None, Some("saved"), Some(".saved.tmp")] {
             let root = tempfile::tempdir().unwrap();
-            let mut writer = Autosave::create(root.path(), "Song").unwrap();
+            let mut writer = burst(root.path());
             let first = writer.dir.join("version-0000000000000001");
             writer.write(&Session::default(), None, None).unwrap();
             std::fs::write(first.join(".DS_Store"), b"Finder").unwrap();
@@ -6486,7 +7143,7 @@ mod tests {
         use std::os::windows::fs::OpenOptionsExt as _;
         for file in [SESSION, ORIGIN] {
             let root = tempfile::tempdir().unwrap();
-            let mut writer = Autosave::create(root.path(), "Song").unwrap();
+            let mut writer = burst(root.path());
             let mut e = Engine::default();
             writer.write(e.session(), None, None).unwrap();
             let first = writer.dir.join("version-0000000000000001");
@@ -6609,7 +7266,7 @@ mod tests {
     #[test]
     fn inconclusive_mirror_metadata_keeps_the_take_until_replacement() {
         let root = tempfile::tempdir().unwrap();
-        let mut writer = Autosave::create(root.path(), "Song").unwrap();
+        let mut writer = burst(root.path());
         let flat = writer.dir.join(SESSION);
         let blocker = flat.with_extension("tmp");
         std::fs::create_dir(&blocker).unwrap();
@@ -6633,7 +7290,7 @@ mod tests {
     #[test]
     fn a_blocked_first_mirror_does_not_pin_every_new_take() {
         let root = tempfile::tempdir().unwrap();
-        let mut writer = Autosave::create(root.path(), "Song").unwrap();
+        let mut writer = burst(root.path());
         std::fs::create_dir(writer.dir.join(SESSION).with_extension("tmp")).unwrap();
         let mut e = Engine::default();
         record(&mut e, 0.25);
@@ -6652,7 +7309,7 @@ mod tests {
         use std::os::windows::fs::OpenOptionsExt as _;
         for action in ["retry", "close", "replace"] {
             let root = tempfile::tempdir().unwrap();
-            let mut writer = Autosave::create(root.path(), "Song").unwrap();
+            let mut writer = burst(root.path());
             let mut e = Engine::default();
             record(&mut e, 0.25);
             writer.write(e.session(), None, None).unwrap();
@@ -6687,7 +7344,7 @@ mod tests {
         for action in ["discard", "save", "replace"] {
             let dir = tempfile::tempdir().unwrap();
             let root = dir.path().join("Autosave");
-            let mut writer = Autosave::create(&root, "Song").unwrap();
+            let mut writer = burst(&root);
             let mut e = Engine::default();
             record(&mut e, 0.25);
             writer.write(e.session(), None, None).unwrap();
@@ -6728,7 +7385,7 @@ mod tests {
     #[test]
     fn rotation_keeps_audio_for_the_flat_session_until_a_successful_retry() {
         let root = tempfile::tempdir().unwrap();
-        let mut writer = Autosave::create(root.path(), "Song").unwrap();
+        let mut writer = burst(root.path());
         let mut e = Engine::default();
         record(&mut e, 0.25);
         writer.write(e.session(), None, None).unwrap();
@@ -6760,7 +7417,7 @@ mod tests {
     #[test]
     fn versions_rotate_only_after_publication_and_keep_shared_takes() {
         let root = tempfile::tempdir().unwrap();
-        let mut writer = Autosave::create(root.path(), "Song").unwrap();
+        let mut writer = burst(root.path());
         let mut e = Engine::default();
         record(&mut e, 0.25);
         for n in 0..15 {
@@ -7015,7 +7672,7 @@ mod tests {
             for save in [false, true] {
                 let root = tempfile::tempdir().unwrap();
                 let backups = root.path().join("Backups");
-                let mut writer = Autosave::create(&backups, "Song").unwrap();
+                let mut writer = burst(&backups);
                 let mut e = Engine::default();
                 record(&mut e, 0.5);
                 writer.write(e.session(), None, None).unwrap();
@@ -7153,6 +7810,51 @@ mod tests {
             assert!(open_session(&mut e, &project).unwrap().is_empty());
             assert_eq!(levels(&e), [0.5], "{location}");
         }
+    }
+
+    #[test]
+    fn a_scoped_recovery_opens_as_a_copy_when_the_original_is_outside_the_roots() {
+        use crate::file_access::{AutomationRoots, confine};
+        let dir = tempfile::tempdir().unwrap();
+        let work = dir.path().join("work");
+        std::fs::create_dir(&work).unwrap();
+        let root = work.join(AGENT_FOLDER);
+        let song = dir.path().join("Song.scraft");
+        let mut source = Engine::default();
+        crate::io::save_session(&mut source, song.to_str().unwrap()).unwrap();
+        backdate(&song);
+        let original = std::fs::read(&song).unwrap();
+        let mut writer = Autosave::create(&root, "Song").unwrap();
+        writer.write(source.session(), source.path.as_deref(), None).unwrap();
+        source.execute("track.new", &json!({"name": "Vocal"})).unwrap();
+        writer.write(source.session(), source.path.as_deref(), None).unwrap();
+        drop(writer);
+
+        let mut e = Engine::default();
+        let roots = AutomationRoots::new(&[&work], &[&work]).unwrap();
+        confine(roots.as_ref(), || {
+            let listed = e.execute("session.recovery.list", &json!({})).unwrap();
+            let entry = &listed["found"][0];
+            assert!(entry["session_file"].is_null());
+            let left = find(&root).unwrap().remove(0).0;
+            assert!(left.is_copy() && left.origin.is_none());
+            assert!(left.earlier()[0].origin.is_none());
+            // Changing the stored origin must still invalidate the offer.
+            let origin = left.location().join(ORIGIN);
+            let before = std::fs::read(&origin).unwrap();
+            std::fs::write(&origin, b"another project").unwrap();
+            assert!(recover(&mut e, &left).is_err());
+            std::fs::write(origin, before).unwrap();
+
+            let opened = e.execute("session.recovery.open", &json!({"dir": entry["dir"]})).unwrap();
+            assert!(opened["path"].is_null() && e.path.is_none());
+            assert!(e.is_dirty() && e.session().track_by_name("Vocal").is_some());
+        });
+        // Leaving the scope must not grant an implicit write-back.
+        assert!(e.execute("session.save", &json!({})).is_err());
+        e.execute("session.save_as", &json!({"path": work.join("Recovered.scraft")})).unwrap();
+        assert!(!e.needs_recovery_copy() && leftovers(&root).is_empty());
+        assert_eq!(std::fs::read(song).unwrap(), original);
     }
 
     #[test]
@@ -7668,10 +8370,338 @@ mod tests {
         for file in std::fs::read_dir(cut_off.join("Audio Files")).unwrap() {
             std::fs::remove_file(file.unwrap().path()).unwrap();
         }
-        for file in ["origin.tmp", "links.tmp", TAKE_FOLDERS, "take-folders.tmp"] {
+        for file in ["origin.tmp", "links.tmp", TAKE_FOLDERS, "take-folders.tmp", UNANSWERED, "unanswered-plugin.tmp"] {
             std::fs::write(cut_off.join(file), "").unwrap();
         }
         assert!(leftovers(&root.0).is_empty());
         assert!(!started.exists() && !cut_off.exists());
+    }
+
+    /// Two plugins, `a` with settings the song hasn't got yet, and `b`.
+    fn asked(dir: &Path) -> (Engine, PathBuf, [(TrackId, usize); 2]) {
+        std::fs::create_dir_all(dir).unwrap();
+        let mut e = Engine::default();
+        let t = e.session_mut().add_track(TrackKind::Audio, ChannelFormat::Mono, Some("Vox"));
+        for slot in 0..2 {
+            e.execute("mix.insert", &json!({"track": t.0, "slot": slot, "plugin": "gain"})).unwrap();
+            e.execute("mix.insert_state", &json!({"track": t.0, "slot": slot, "state": soundcraft_model::b64::encode(b"last known")})).unwrap();
+        }
+        let song = dir.join("Song.scraft");
+        e.execute("session.save_as", &json!({"path": song})).unwrap();
+        (e, song, [(t, 0), (t, 1)])
+    }
+
+    fn settings(e: &Engine, (track, slot): (TrackId, usize)) -> Vec<u8> {
+        e.session().track(track).unwrap().mixer.inserts[slot].as_ref().unwrap().state_bytes().unwrap()
+    }
+
+    fn wait_for(what: impl Fn() -> bool) {
+        let start = Instant::now();
+        while !what() {
+            assert!(start.elapsed() < Duration::from_secs(20), "it never came");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// Files of that name in the folders under `root`.
+    fn named(root: &Path, name: &str) -> usize {
+        std::fs::read_dir(root).into_iter().flatten().flatten().filter(|d| d.path().join(name).is_file()).count()
+    }
+
+    #[test]
+    fn a_plugin_that_never_answers_leaves_a_recovery_copy_and_the_song_alone() {
+        let dir = folder("never-answers");
+        let (root, (e, song, [a, b])) = (dir.join("Autosave"), asked(&dir));
+        let before = std::fs::read(&song).unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        let saver = Autosaver::with_answer_time(root.clone(), Duration::from_millis(30));
+        // An autosave of the older session is still waiting its turn: the copy is the newer one.
+        saver.write(e.session_arc(), e.path.clone(), None);
+        saver.write(e.session_arc(), e.path.clone(), None);
+        let reading = saver.watch(e.session_arc(), e.path.clone(), None, KnownSettings::default());
+        reading.asking(a, "A");
+        reading.answered(Some((b"new".to_vec(), false)));
+        reading.asking(b, "B");
+        wait_for(|| named(&root, UNANSWERED) == 1);
+        // (killed here; ending the writer lets its folder go as that would)
+        drop(saver);
+        let left = leftovers(&root);
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].unanswered, Some(Unanswered { plugin: "B".into(), track: "Vox".into(), others: false }));
+        let mut r = Engine::default();
+        recover(&mut r, &left[0]).unwrap();
+        assert_eq!((settings(&r, a), settings(&r, b)), (b"new".to_vec(), b"last known".to_vec()));
+        assert_eq!(std::fs::read(&song).unwrap(), before);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Whether the plugin that hangs is asked first or last, a knob turned since on the other one is in the copy, and the
+    /// copy says whether what only that plugin knows can be missing. Settings too large for a session are missing too.
+    #[test]
+    fn a_recovery_copy_tells_of_the_plugins_whose_settings_it_lacks() {
+        for (hangs_first, too_large) in [(true, false), (false, false), (false, true)] {
+            let dir = folder(&format!("hangs-{hangs_first}-{too_large}"));
+            let (root, (mut e, _, [a, b])) = (dir.join("Autosave"), asked(&dir));
+            for i in e.session_mut().track_mut(a.0).unwrap().mixer.inserts.iter_mut().flatten() {
+                i.plugin = "clap:org.soundcraft.test.none".into();
+            }
+            e.session_mut().track_mut(b.0).unwrap().mixer.inserts[b.1].as_mut().unwrap().params.insert("gain".into(), -7.5);
+            std::thread::sleep(Duration::from_millis(20));
+            let saver = Autosaver::with_answer_time(root.clone(), Duration::from_millis(30));
+            let reading = saver.watch(e.session_arc(), e.path.clone(), None, KnownSettings::default());
+            if !hangs_first {
+                reading.asking(b, "B");
+                let settings = if too_large { vec![0; soundcraft_model::b64::MAX_DECODED_BYTES + 1] } else { b"new".to_vec() };
+                reading.answered(Some((settings, false)));
+            }
+            reading.asking(a, "A");
+            wait_for(|| named(&root, SESSION) == 1);
+            drop(saver);
+            let left = leftovers(&root);
+            assert_eq!(left[0].unanswered.as_ref().unwrap().others, hangs_first || too_large);
+            let mut r = Engine::default();
+            recover(&mut r, &left[0]).unwrap();
+            let other = r.session().track(b.0).unwrap().mixer.inserts[b.1].as_ref().unwrap();
+            assert_eq!(other.params.get("gain"), Some(&-7.5));
+            assert_eq!(settings(&r, b), if hangs_first || too_large { b"last known".to_vec() } else { b"new".to_vec() });
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn a_recovery_copy_that_could_not_be_written_is_tried_again() {
+        let dir = folder("copy-again");
+        let (root, (e, _, [a, _])) = (dir.join("Autosave"), asked(&dir));
+        std::thread::sleep(Duration::from_millis(20));
+        // A file where the folder has to go.
+        std::fs::write(&root, "").unwrap();
+        let saver = Autosaver::with_answer_time(root.clone(), Duration::from_millis(30));
+        let reading = saver.watch(e.session_arc(), e.path.clone(), None, KnownSettings::default());
+        reading.asking(a, "A");
+        wait_for(|| saver.failure().is_some());
+        std::fs::remove_file(&root).unwrap();
+        wait_for(|| named(&root, SESSION) == 1);
+        drop(saver);
+        assert!(leftovers(&root)[0].unanswered.is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A second plugin is late too, and its copy can't be written: the first copy stays, and still names its plugin.
+    #[test]
+    fn a_recovery_copy_keeps_its_note_when_the_next_one_cannot_be_written() {
+        let dir = folder("copy-keeps-note");
+        let (root, (e, _, [a, b])) = (dir.join("Autosave"), asked(&dir));
+        let saver = Autosaver::with_answer_time(root.clone(), Duration::from_millis(30));
+        let reading = saver.watch(e.session_arc(), e.path.clone(), None, KnownSettings::default());
+        let note = || noted(&root);
+        reading.asking(a, "A");
+        wait_for(|| saver.worked());
+        let (folder, _) = note().unwrap();
+        // A folder where the session file has to go.
+        std::fs::rename(folder.join(SESSION), folder.join("aside")).unwrap();
+        std::fs::create_dir(folder.join(SESSION)).unwrap();
+        reading.answered(Some((b"A".to_vec(), false)));
+        reading.asking(b, "B");
+        wait_for(|| saver.failure().is_some());
+        // (each new try names its own plugin for a moment)
+        wait_for(|| note().is_some_and(|(_, plugin)| plugin == "A"));
+        drop((reading, saver));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn noted(root: &Path) -> Option<(PathBuf, String)> {
+        let folder = std::fs::read_dir(root).ok()?.flatten().find(|d| d.path().join(UNANSWERED).is_file())?.path();
+        let note: Unanswered = serde_json::from_slice(&std::fs::read(folder.join(UNANSWERED)).ok()?).ok()?;
+        Some((folder, note.plugin))
+    }
+
+    /// The second copy is there for recovery, though writing it failed further on: the note names its plugin.
+    #[test]
+    fn a_note_goes_with_the_copy_that_recovery_takes() {
+        let dir = folder("note-of-the-newest");
+        let (root, (e, _, [a, b])) = (dir.join("Autosave"), asked(&dir));
+        std::thread::sleep(Duration::from_millis(20));
+        let saver = Autosaver::with_answer_time(root.clone(), Duration::from_millis(30));
+        let reading = saver.watch(e.session_arc(), e.path.clone(), None, KnownSettings::default());
+        reading.asking(a, "A");
+        wait_for(|| saver.worked());
+        // In the way of the file that is replaced after the checkpoint is published.
+        let blocker = noted(&root).unwrap().0.join("session.tmp");
+        std::fs::create_dir(&blocker).unwrap();
+        reading.answered(Some((b"new".to_vec(), false)));
+        reading.asking(b, "B");
+        wait_for(|| saver.failure().is_some());
+        drop((reading, saver));
+        std::fs::remove_dir(&blocker).unwrap();
+        assert_eq!(noted(&root).unwrap().1, "B");
+        let left = leftovers(&root);
+        let mut r = Engine::default();
+        recover(&mut r, &left[0]).unwrap();
+        assert_eq!(settings(&r, a), b"new");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_note_that_could_not_be_written_is_tried_again_while_the_plugin_is_late() {
+        let dir = folder("note-again");
+        let (root, (e, _, [a, b])) = (dir.join("Autosave"), asked(&dir));
+        let saver = Autosaver::with_answer_time(root.clone(), Duration::from_millis(30));
+        saver.write(e.session_arc(), e.path.clone(), None);
+        saver.flush().unwrap();
+        let folder = std::fs::read_dir(&root).unwrap().flatten().find(|d| d.path().join(SESSION).is_file()).unwrap().path();
+        let blocker = folder.join("unanswered-plugin.tmp");
+        std::fs::create_dir(&blocker).unwrap();
+        let reading = saver.watch(e.session_arc(), e.path.clone(), None, KnownSettings::default());
+        reading.asking(a, "A");
+        reading.answered(Some((b"new".to_vec(), false)));
+        reading.asking(b, "B");
+        let new = soundcraft_model::b64::encode(b"new");
+        wait_for(|| std::fs::read_to_string(folder.join(SESSION)).is_ok_and(|s| s.contains(&new)));
+        assert!(noted(&root).is_none());
+        std::fs::remove_dir(&blocker).unwrap();
+        wait_for(|| noted(&root).is_some_and(|(_, plugin)| plugin == "B"));
+        drop((reading, saver));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The first copy is still what recovery offers when the next write fails: its note is written once that works,
+    /// though the plugin has answered by then.
+    #[test]
+    fn a_note_still_owed_outlives_a_write_that_failed() {
+        let dir = folder("note-after-a-failed-write");
+        let (root, (mut e, _, [a, _])) = (dir.join("Autosave"), asked(&dir));
+        let saver = Autosaver::with_answer_time(root.clone(), Duration::from_millis(30));
+        saver.write(e.session_arc(), e.path.clone(), None);
+        saver.flush().unwrap();
+        saver.worked();
+        let folder = std::fs::read_dir(&root).unwrap().flatten().find(|d| d.path().join(SESSION).is_file()).unwrap().path();
+        let blocker = folder.join("unanswered-plugin.tmp");
+        std::fs::create_dir(&blocker).unwrap();
+        let reading = saver.watch(e.session_arc(), e.path.clone(), None, KnownSettings::default());
+        reading.asking(a, "A");
+        wait_for(|| saver.worked());
+        reading.answered(None);
+        reading.finish();
+        // In the way of the next checkpoint.
+        std::fs::remove_file(folder.join(SESSION)).unwrap();
+        std::fs::create_dir(folder.join(SESSION)).unwrap();
+        e.session_mut().name = "Later".into();
+        saver.write(e.session_arc(), e.path.clone(), None);
+        saver.flush().unwrap_err();
+        assert!(noted(&root).is_none());
+        std::fs::remove_dir(&blocker).unwrap();
+        wait_for(|| noted(&root).is_some_and(|(_, plugin)| plugin == "A"));
+        let left = Leftover::newest(folder.clone()).unwrap();
+        assert_ne!(left.name, "Later");
+        assert_eq!(left.unanswered().map(|u| u.plugin.as_str()), Some("A"));
+        drop(saver);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_note_that_could_not_be_removed_goes_later() {
+        let dir = folder("note-in-use");
+        let (root, (e, _, [a, _])) = (dir.join("Autosave"), asked(&dir));
+        let saver = Autosaver::with_answer_time(root.clone(), Duration::from_millis(30));
+        let reading = saver.watch(e.session_arc(), e.path.clone(), None, KnownSettings::default());
+        reading.asking(a, "A");
+        wait_for(|| saver.worked());
+        reading.answered(None);
+        reading.finish();
+        let note = noted(&root).unwrap().0.join(UNANSWERED);
+        let text = std::fs::read(&note).unwrap();
+        // (a folder can't be removed as a file)
+        std::fs::remove_file(&note).unwrap();
+        std::fs::create_dir(&note).unwrap();
+        saver.write(e.session_arc(), e.path.clone(), None);
+        saver.flush().unwrap();
+        std::fs::remove_dir(&note).unwrap();
+        std::fs::write(&note, text).unwrap();
+        wait_for(|| !note.exists());
+        drop(saver);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The old render must not play beside new settings. A plugin that only wrote its settings differently keeps it.
+    #[test]
+    fn a_recovery_copy_unfreezes_a_track_whose_plugin_changed() {
+        for (how, same_sound) in [("read", false), ("known", false), ("value", false), ("read", true), ("value", true)] {
+            let dir = folder(&format!("frozen-{how}-{same_sound}"));
+            let (root, (mut e, song, [a, b])) = (dir.join("Autosave"), asked(&dir));
+            record(&mut e, 0.5);
+            e.execute("track.freeze", &json!({"tracks": [a.0.0], "value": true})).unwrap();
+            e.execute("session.save_as", &json!({"path": song})).unwrap();
+            std::thread::sleep(Duration::from_millis(20));
+            let mut known = KnownSettings::default();
+            match how {
+                "known" => known.states.push((a, b"new".to_vec(), same_sound)),
+                "value" => known.params.push((a, "gain".into(), -7.5, same_sound)),
+                _ => {}
+            }
+            let saver = Autosaver::with_answer_time(root.clone(), Duration::from_millis(30));
+            let reading = saver.watch(e.session_arc(), e.path.clone(), None, known);
+            if how == "read" {
+                reading.asking(a, "A");
+                reading.answered(Some((b"new".to_vec(), same_sound)));
+            }
+            reading.asking(b, "B");
+            wait_for(|| saver.worked());
+            drop((reading, saver));
+            let mut r = Engine::default();
+            recover(&mut r, &leftovers(&root)[0]).unwrap();
+            let track = r.session().track(a.0).unwrap();
+            assert_eq!(track.frozen, same_sound, "{how}");
+            let plugin = track.mixer.inserts[a.1].as_ref().unwrap();
+            let new = if how == "value" { plugin.params.get("gain") == Some(&-7.5) } else { plugin.state_bytes().unwrap() == b"new" };
+            assert!(new, "{how}");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn an_autosave_after_a_late_answer_replaces_the_recovery_copy() {
+        let dir = folder("late-answer");
+        let (root, (mut e, _, [a, b])) = (dir.join("Autosave"), asked(&dir));
+        std::thread::sleep(Duration::from_millis(20));
+        let saver = Autosaver::with_answer_time(root.clone(), Duration::from_millis(30));
+        let reading = saver.watch(e.session_arc(), e.path.clone(), None, KnownSettings::default());
+        // Two are late, one after the other: the copy goes with the times.
+        for (slot, name) in [(a, "A"), (b, "B")] {
+            reading.asking(slot, name);
+            wait_for(|| {
+                std::fs::read_dir(&root).into_iter().flatten().flatten().any(|d| {
+                    std::fs::read(d.path().join(UNANSWERED))
+                        .ok()
+                        .and_then(|u| serde_json::from_slice::<Unanswered>(&u).ok())
+                        .is_some_and(|u| u.plugin == name)
+                })
+            });
+            reading.answered(Some((name.as_bytes().to_vec(), false)));
+        }
+        let (states, copied) = reading.finish();
+        assert!(copied);
+        assert_eq!(states, [(a.0, a.1, b"A".to_vec()), (b.0, b.1, b"B".to_vec())]);
+        e.session_mut().name = "Later".into();
+        saver.write(e.session_arc(), e.path.clone(), None);
+        saver.flush().unwrap();
+        assert_eq!((named(&root, SESSION), named(&root, UNANSWERED)), (1, 0));
+        drop(saver);
+        assert_eq!(leftovers(&root)[0].name, "Later");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn plugins_that_answer_in_time_leave_nothing_behind() {
+        let dir = folder("answers-in-time");
+        let (root, (e, _, [a, _])) = (dir.join("Autosave"), asked(&dir));
+        let saver = Autosaver::with_answer_time(root.clone(), Duration::from_millis(40));
+        let reading = saver.watch(e.session_arc(), None, None, KnownSettings::default());
+        reading.asking(a, "A");
+        reading.answered(None);
+        assert_eq!(reading.finish(), (Vec::new(), false));
+        std::thread::sleep(Duration::from_millis(120));
+        saver.flush().unwrap();
+        assert!(!root.exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

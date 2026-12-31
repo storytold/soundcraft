@@ -24,6 +24,7 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
     configurations(app, ctx);
     playback_engine(app, ctx);
     io_setup(app, ctx);
+    super::io_listen_paths::listen_level(app, ctx);
     shortcuts_window(app, ctx);
     clip_effects(app, ctx);
 }
@@ -281,23 +282,29 @@ fn active_plugin_instances(session: &soundcraft_model::Session) -> usize {
 fn task_manager(app: &mut SoundApp, ctx: &egui::Context) {
     let mut open = app.ui.show_task_manager;
     win(ctx, &mut open, "Task Manager", vec2(320.0, 120.0), |ui| {
-        match (&app.bounce, &app.freeze) {
-            (_, Some((job, _))) => {
+        match (&app.bounce, &app.freeze, app.work.progress()) {
+            (_, Some((job, _)), _) => {
                 ui.label(crate::localized_format!("Freezing {name}", name = job.track_name()));
                 ui.add(egui::ProgressBar::new(job.progress()));
             }
-            (Some(b), None) => {
+            (Some(b), None, _) => {
                 ui.label(crate::localized_format!("Bouncing {} ({:.0}%)", b.path().display(), crate::bounce::progress(app) * 100.0));
                 ui.add(egui::ProgressBar::new(crate::bounce::progress(app)));
             }
-            (None, None) => {
+            (None, None, Some((name, progress))) => {
+                ui.label(format!("{name} ({:.0}%)", progress * 100.0));
+                ui.add(egui::ProgressBar::new(progress));
+            }
+            (None, None, None) => {
                 ui.label(crate::localization::text("No background tasks are running."));
             }
         }
         ui.label(
-            egui::RichText::new(crate::localization::text("Renders and AudioSuite processes run to completion before returning."))
-                .small()
-                .color(Tokens::current().text_dim),
+            egui::RichText::new(crate::localization::text(
+                "Bounce Mix and long edits show their progress. Other renders finish before the window answers again.",
+            ))
+            .small()
+            .color(Tokens::current().text_dim),
         );
     });
     app.ui.show_task_manager = open;
@@ -343,11 +350,14 @@ pub(crate) const EVENT_LIST: &str = "MIDI Event List";
 fn event_list(app: &mut SoundApp, ctx: &egui::Context) {
     let mut open = app.ui.show_event_list;
     let editing = win(ctx, &mut open, EVENT_LIST, vec2(420.0, 360.0), |ui| {
-        let Some(cid) = crate::midi_editor::target_clip(app) else {
+        let Some(cid) = crate::midi_editor::show_selected_clip(app) else {
             ui.label(crate::localization::text("Select a MIDI clip."));
             return;
         };
-        app.midi.switch_clip(cid);
+        // While the editor stays on another clip, its notes keep their selection.
+        if !app.ui.show_midi_editor || crate::midi_editor::target_clip(app) == Some(cid) {
+            app.midi.switch_clip(cid);
+        }
         let notes = match app.engine.session().find_clip(cid).map(|(_, c)| c.content.clone()) {
             Some(ClipContent::Midi { sequence }) => sequence.notes,
             _ => Vec::new(),
@@ -617,7 +627,7 @@ fn midi_keyboard(app: &mut SoundApp, ctx: &egui::Context) {
         if !app.engine.transport.recording
             && !plays_after_queue(&app.engine)
             && let Some(p) = activated
-            && let Some(cid) = crate::midi_editor::target_clip(app)
+            && let Some(cid) = crate::midi_editor::selected_clip(app)
         {
             step_input(app, cid, p);
         }
@@ -662,7 +672,7 @@ fn workspace(app: &mut SoundApp, ctx: &egui::Context) {
     let shown = egui::Window::new(crate::localization::text("Workspace"))
         .id(super::workspace::window_id())
         .open(&mut open)
-        .default_size(vec2(760.0, 480.0))
+        .default_size(vec2(900.0, 500.0))
         .min_width(380.0)
         .show(ctx, |ui| {
             let dir = if app.ui.workspace_dir.is_empty() { crate::dialogs::default_dir() } else { app.ui.workspace_dir.clone() };
@@ -873,6 +883,7 @@ pub fn recall_configuration(app: &mut SoundApp, saved: &Value) -> Result<(), Str
     st.impulse_folder.clone_from(&app.ui.impulse_folder);
     // How the Workspace window plays files is a way of working, not part of a layout.
     st.workspace_volume = app.ui.workspace_volume;
+    st.workspace_favorites = app.ui.workspace_favorites.clone();
     st.workspace_loop = app.ui.workspace_loop;
     st.workspace_auto_play = app.ui.workspace_auto_play;
     // The palette's Hold and what it colours aren't saved with a configuration, so recalling one keeps them, as
@@ -978,12 +989,28 @@ fn chosen_device<'a>(devices: &'a [DeviceInfo], name: Option<&str>) -> Option<&'
     name.and_then(|n| soundcraft_playback::devices::saved_device(devices, n)).or_else(|| devices.iter().find(|d| d.is_default))
 }
 
-/// Device picker with a Default entry and channel counts, labelled for accessibility.
-fn device_combo(ui: &mut egui::Ui, id: &str, name: &str, value: &mut Option<String>, devices: &[DeviceInfo]) {
+/// Whether an input left at Default opens on the output's device: under ASIO it does
+/// (`Player::open_input`), since only one ASIO driver can be loaded at a time.
+fn input_default_is_output(system: Option<&AudioSystem>) -> bool {
+    system.is_some_and(|s| s.name.eq_ignore_ascii_case("ASIO"))
+}
+
+/// The Default entry of a device picker: the system default device by name, or "same as output"
+/// when the default input opens on the output's device.
+fn default_device_label(devices: &[DeviceInfo], same_as_output: bool) -> String {
+    if same_as_output {
+        return crate::localization::text("Default (same as output)").to_string();
+    }
     let default = devices.iter().find(|d| d.is_default).map_or_else(|| crate::localization::text("none").to_string(), |d| d.name.clone());
-    let shown = value.clone().unwrap_or_else(|| crate::localized_format!("Default ({default})", default = default));
+    crate::localized_format!("Default ({default})", default = default)
+}
+
+/// Device picker with a Default entry and channel counts, labelled for accessibility.
+fn device_combo(ui: &mut egui::Ui, id: &str, name: &str, value: &mut Option<String>, devices: &[DeviceInfo], same_as_output: bool) {
+    let default = default_device_label(devices, same_as_output);
+    let shown = value.clone().unwrap_or_else(|| default.clone());
     let combo = egui::ComboBox::from_id_salt(id).width(300.0).selected_text(shown).show_ui(ui, |ui| {
-        ui.selectable_value(value, None, crate::localized_format!("Default ({default})", default = default));
+        ui.selectable_value(value, None, default);
         for d in devices {
             // A driver known by name only (ASIO, while another one is open) has no channel count yet.
             let label = if d.name_only { d.name.clone() } else { format!("{} ({} ch)", d.name, d.max_channels) };
@@ -1261,13 +1288,13 @@ fn playback_engine_with_systems(app: &mut SoundApp, ctx: &egui::Context, systems
             ui.end_row();
             let sys = chosen_system(&systems, &draft);
             ui.label(crate::localization::text("Output device"));
-            device_combo(ui, "pe-out", "Output device", &mut draft.output, sys.map_or(&[][..], |s| &s.outputs));
+            device_combo(ui, "pe-out", "Output device", &mut draft.output, sys.map_or(&[][..], |s| &s.outputs), false);
             ui.end_row();
             if let Some(sys) = sys {
                 super::more_outputs::choice(app, ui, &mut draft, sys);
             }
             ui.label(crate::localization::text("Input device"));
-            device_combo(ui, "pe-in", "Input device", &mut draft.input, sys.map_or(&[][..], |s| &s.inputs));
+            device_combo(ui, "pe-in", "Input device", &mut draft.input, sys.map_or(&[][..], |s| &s.inputs), input_default_is_output(sys));
             ui.end_row();
             let out = sys.and_then(|s| chosen_device(&s.outputs, draft.output.as_deref()));
             ui.label(crate::localization::text("Sample rate"));
@@ -1728,40 +1755,44 @@ pub fn io_setup(app: &mut SoundApp, ctx: &egui::Context) {
         ctx.data_mut(|data| data.remove::<String>(io_error_id()));
     }
     win(ctx, &mut open, "I/O Setup", vec2(510.0, 465.0), |ui| {
-        // Why the last edit here was refused, until one succeeds.
-        if let Some(error) = ui.data(|data| data.get_temp::<String>(io_error_id())) {
-            ui.colored_label(ui.visuals().error_fg_color, error);
-        }
-        ui.label(egui::RichText::new(crate::localization::text("Busses")).strong());
-        bus_rows(app, ui);
-        if ui.button(crate::localization::text("New Bus")).clicked() {
-            let name = crate::mix_window::free_bus_name(app.engine.session());
-            let _ = io_run(app, ui.ctx(), "mix.new_bus", json!({"name": name}));
-        }
-        ui.separator();
-        ui.label(egui::RichText::new(crate::localization::text("Outputs")).strong());
-        // Main output format: stereo, or a surround format (the mix and master faders follow).
-        let main = app.engine.session().main_format();
-        ui.horizontal(|ui| {
-            let main_label = ui.label(crate::localization::text("Main output"));
-            let format =
-                egui::ComboBox::from_id_salt("main_output_format").selected_text(crate::localization::text(main.label())).show_ui(ui, |ui| {
-                    for f in
-                        soundcraft_model::ChannelFormat::ALL.into_iter().filter(|f| (2..=soundcraft_mix::MAX_MAIN_CHANNELS).contains(&f.channels()))
-                    {
-                        if ui.selectable_label(f == main, crate::localization::text(f.label())).clicked() && f != main {
-                            let _ = io_run(app, ui.ctx(), "setup.main_format", json!({"format": f.label()}));
-                        }
-                    }
-                });
-            format.response.labelled_by(main_label.id);
-            ui.label(egui::RichText::new(crate::localized_format!("{n} ch", n = main.channels())).small());
-        });
-        lfe_lowpass_row(app, ui, main);
-        let channels = app.player.as_ref().map_or(0, |player| usize::from(player.device_channels));
-        output_paths(app, ui, channels);
+        // Scrolled, so the outputs and the AFL/PFL Path row stay reachable below a long bus list.
+        egui::ScrollArea::vertical().id_salt("io_setup_scroll").auto_shrink([false, false]).show(ui, |ui| io_setup_body(app, ui));
     });
     app.ui.show_io_setup = open;
+}
+
+/// What I/O Setup shows: busses, outputs, and the AFL/PFL path.
+fn io_setup_body(app: &mut SoundApp, ui: &mut egui::Ui) {
+    // Why the last edit here was refused, until one succeeds.
+    if let Some(error) = ui.data(|data| data.get_temp::<String>(io_error_id())) {
+        ui.colored_label(ui.visuals().error_fg_color, error);
+    }
+    ui.label(egui::RichText::new(crate::localization::text("Busses")).strong());
+    bus_rows(app, ui);
+    if ui.button(crate::localization::text("New Bus")).clicked() {
+        let name = crate::mix_window::free_bus_name(app.engine.session());
+        let _ = io_run(app, ui.ctx(), "mix.new_bus", json!({"name": name}));
+    }
+    ui.separator();
+    ui.label(egui::RichText::new(crate::localization::text("Outputs")).strong());
+    // Main output format: stereo, or a surround format (the mix and master faders follow).
+    let main = app.engine.session().main_format();
+    ui.horizontal(|ui| {
+        let main_label = ui.label(crate::localization::text("Main output"));
+        let format = egui::ComboBox::from_id_salt("main_output_format").selected_text(crate::localization::text(main.label())).show_ui(ui, |ui| {
+            for f in soundcraft_model::ChannelFormat::ALL.into_iter().filter(|f| (2..=soundcraft_mix::MAX_MAIN_CHANNELS).contains(&f.channels())) {
+                if ui.selectable_label(f == main, crate::localization::text(f.label())).clicked() && f != main {
+                    let _ = io_run(app, ui.ctx(), "setup.main_format", json!({"format": f.label()}));
+                }
+            }
+        });
+        format.response.labelled_by(main_label.id);
+        ui.label(egui::RichText::new(crate::localized_format!("{n} ch", n = main.channels())).small());
+    });
+    lfe_lowpass_row(app, ui, main);
+    let channels = app.player.as_ref().map_or(0, |player| usize::from(player.device_channels));
+    output_paths(app, ui, channels);
+    super::io_listen_paths::afl_pfl_path_row(app, ui, channels);
 }
 
 fn bus_rows(app: &mut SoundApp, ui: &mut egui::Ui) {
@@ -1930,14 +1961,14 @@ fn output_paths(app: &mut SoundApp, ui: &mut egui::Ui, channels: usize) {
 }
 
 /// Id of the I/O Setup's last refusal.
-fn io_error_id() -> egui::Id {
+pub(super) fn io_error_id() -> egui::Id {
     egui::Id::unique("io_setup_error")
 }
 
 /// Run an I/O Setup edit. A refusal is said in the window until an edit succeeds, and in the
 /// status line, without the command's name, so the window itself says what to correct. It is
 /// announced as well: focus stays in the field just left, away from the message.
-fn io_run(app: &mut SoundApp, ctx: &egui::Context, id: &str, args: Value) -> Result<Value, String> {
+pub(super) fn io_run(app: &mut SoundApp, ctx: &egui::Context, id: &str, args: Value) -> Result<Value, String> {
     let result = app.run(id, args);
     match &result {
         Ok(_) => ctx.data_mut(|data| data.remove::<String>(io_error_id())),
@@ -2084,6 +2115,47 @@ pub fn clip_effects(app: &mut SoundApp, ctx: &egui::Context) {
     });
     app.wants_keyboard |= editing;
     app.ui.show_clip_effects = open;
+}
+
+#[cfg(test)]
+mod device_label_tests {
+    use super::*;
+
+    fn system(name: &str) -> AudioSystem {
+        let device = |name: &str| DeviceInfo {
+            name: name.into(),
+            id: String::new(),
+            is_default: true,
+            max_channels: 2,
+            channel_counts: vec![2],
+            sample_rates: vec![48_000],
+            rate_ranges: Vec::new(),
+            buffer_min: None,
+            buffer_max: None,
+            server: false,
+            name_only: false,
+        };
+        AudioSystem { name: name.into(), is_default: true, outputs: vec![device("Speakers")], inputs: vec![device("Microphone")] }
+    }
+
+    /// The Default input entry as the Playback Engine window builds it for `system`.
+    fn default_input(system: &AudioSystem) -> String {
+        default_device_label(&system.inputs, input_default_is_output(Some(system)))
+    }
+
+    #[test]
+    fn under_asio_the_default_input_stops_naming_the_system_default_device() {
+        let asio = system("ASIO");
+        // Under ASIO the default input opens on the output's device, not the first driver.
+        assert!(!default_input(&asio).contains("Microphone"));
+        for other in ["WASAPI", "CoreAudio"] {
+            let other = system(other);
+            assert!(default_input(&other).contains("Microphone"));
+            assert_ne!(default_input(&asio), default_input(&other));
+        }
+        // The output picker keeps naming its default device under ASIO too.
+        assert!(default_device_label(&asio.outputs, false).contains("Speakers"));
+    }
 }
 
 #[cfg(test)]

@@ -10,13 +10,13 @@ pub(crate) fn is_detached(id: &str) -> bool {
 }
 
 pub(crate) struct PendingEdit {
-    edit: soundcraft_playback::EditorEdit,
+    pub(crate) edit: soundcraft_playback::EditorEdit,
     generation: u64,
     held: Option<f32>,
 }
 
 impl PendingEdit {
-    fn current(&self, app: &SoundApp) -> bool {
+    pub(crate) fn current(&self, app: &SoundApp) -> bool {
         let (track, slot, ref param, _) = self.edit;
         self.generation == app.engine.state_generation(track, slot)
             && app.live_generation(track, slot).is_none_or(|g| g == self.generation)
@@ -62,13 +62,13 @@ impl SoundApp {
         std::mem::take(&mut self.export_edits).into_iter().filter(|e| e.current(self)).map(|e| e.edit).collect()
     }
 
-    pub(crate) fn export_engine(&self) -> Engine {
+    pub(crate) fn export_engine(&mut self) -> Engine {
         self.export_engine_checked().0
     }
 
     /// The engine an export runs on, and the slots whose live state it doesn't hold: their instance failed to give it,
     /// or it couldn't be stored.
-    fn export_engine_checked(&self) -> (Engine, Vec<(TrackId, usize)>) {
+    fn export_engine_checked(&mut self) -> (Engine, Vec<(TrackId, usize)>) {
         let (states, mut unread) = self.export_states();
         // The copy knows nothing of the live plugins, so it is told whose sound is still the frozen one.
         let same_sound = |t, slot, state: &[u8]| self.engine.plugin_state_keeps_freeze(t, slot, state, !self.untouched(t, slot));
@@ -125,19 +125,17 @@ impl SoundApp {
     }
 
     /// The live plugins' states, and the slots whose instance failed to give one.
-    fn export_states(&self) -> (soundcraft_playback::PluginStates, Vec<(TrackId, usize)>) {
+    fn export_states(&mut self) -> (soundcraft_playback::PluginStates, Vec<(TrackId, usize)>) {
         #[cfg(test)]
         if let Some(states) = &self.captured_states_for_test {
-            let states = current_states(&self.engine, states.clone(), |track, slot| {
-                self.captured_generation_for_test.filter(|&(t, s, _)| t == track && s == slot).map(|(_, _, generation)| generation)
-            });
+            // (the captures of a test, by the same rule as those of the live plugins)
+            let made_for = |track, slot| self.captured_generation_for_test.filter(|&(t, s, _)| t == track && s == slot).map(|(_, _, g)| g);
+            let mut states = states.clone();
+            states.retain(|&(t, s, _)| crate::app::is_current(&self.engine, (t, s), made_for(t, s)));
             return (states, Vec::new());
         }
-        let Some(player) = &self.player else { return Default::default() };
-        let (states, mut unread) = player.capture_states_checked();
-        // As for a save of the open session: an instance the slot was since given another state for holds nothing needed.
-        unread.retain(|&(track, slot)| player.state_generation(track, slot).is_none_or(|g| g == self.engine.state_generation(track, slot)));
-        (current_states(&self.engine, states, |track, slot| player.state_generation(track, slot)), unread)
+        let slots = self.player.as_ref().map(soundcraft_playback::Player::state_slots).unwrap_or_default();
+        self.read_plugin_states(&slots, false)
     }
 
     pub(crate) fn run_detached_export(&mut self, id: &str, params: &serde_json::Value) -> Result<serde_json::Value, String> {
@@ -161,16 +159,6 @@ impl SoundApp {
         }
         result
     }
-}
-
-// Compare against the open engine: the detached copy starts with fresh generations.
-fn current_states(
-    engine: &Engine,
-    mut states: soundcraft_playback::PluginStates,
-    generation: impl Fn(TrackId, usize) -> Option<u64>,
-) -> soundcraft_playback::PluginStates {
-    states.retain(|&(track, slot, _)| generation(track, slot).is_none_or(|g| g == engine.state_generation(track, slot)));
-    states
 }
 
 /// A copy of `original` with `states` stored in it, and the slots whose state couldn't be stored. `same_sound` says

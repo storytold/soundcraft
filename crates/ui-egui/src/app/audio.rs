@@ -104,8 +104,17 @@ impl SoundApp {
         if let Some(recorder) = &self.recorder {
             return recorder.channels;
         }
-        if !self.player.as_ref().is_some_and(|player| !player.output_pending()) {
-            return 0;
+        // Nor while an idle ASIO recovery waits for its device: the width read then would be kept.
+        let Some(player) = self.player.as_ref().filter(|player| !player.output_pending() && !player.awaiting_asio_output()) else { return 0 };
+        // An input on the open ASIO device is read from that driver, once for this player (a new
+        // player resets the cache): a probe of its own would list the drivers, and finds none while
+        // one is loaded.
+        if let Some(known) = self.input_width.poll() {
+            return known;
+        }
+        if let Some(channels) = player.shared_input_channels(&self.ui.audio) {
+            self.input_width.known = Some(channels);
+            return channels;
         }
         self.input_width.get_or_probe(&self.ui.audio, soundcraft_playback::input_channels).unwrap_or(0)
     }
@@ -185,26 +194,55 @@ impl SoundApp {
                 self.recorder = Some(r);
                 self.signal_measured_anew();
             }
-            Err(e) => {
-                if e.rebuild_output {
-                    // CPAL may have taken the output down with the capture: open it again, as Reconnect
-                    // does. An output that a reset reopened is rebuilt the same way.
-                    let at = self.position();
-                    if self.is_playing() {
-                        self.stop_play_unasked();
-                    }
-                    let after_reset = self.player.as_ref().is_some_and(Player::keeps_device_rate);
-                    let player = self.reopen_player(after_reset);
-                    player.locate(at);
-                    self.set_player(Some(player));
-                    self.output_wait_said = false;
-                    self.sync_live_audio();
-                    self.settle_lost_refusal();
-                }
-                self.recorder_failed = true;
-                self.say_audio_problem(crate::localized_format!("No audio input: {e}", e = e.message), false);
-            }
+            Err(e) => self.input_open_failed(&e, |app| {
+                // An output that a reset reopened is rebuilt the same way.
+                let after_reset = app.player.as_ref().is_some_and(Player::keeps_device_rate);
+                app.reopen_player(after_reset)
+            }),
         }
+    }
+
+    /// The input could not open: it is not tried again until Reconnect audio device. When the
+    /// failed shared ASIO capture took the output down with it (`rebuild_output`), the transport
+    /// stops and the output reopens (`reopen`: [`Self::reopen_player`], or a stand-in in a test) at
+    /// the same position, with the MIDI inputs handed over.
+    fn input_open_failed(&mut self, e: &soundcraft_playback::record::InputOpenError, reopen: impl FnOnce(&mut Self) -> Player) {
+        let (recording, was_playing) = (self.engine.transport.recording, self.is_playing());
+        let mut said = input_failure_status(&e.message, e.rebuild_output, was_playing);
+        if e.rebuild_output {
+            // The failure took the device down, whoever asked: the tuner doesn't forget it on closing, nor a track on
+            // arming, or the next one would take the output down again. Only Reconnect audio device tries it again.
+            (self.tuner_opened_input, self.tuner_only_input) = (false, false);
+            let at = self.position();
+            if was_playing {
+                self.stop_play_unasked();
+            }
+            // A pass that records only MIDI can be running: its take is kept, and what Stop told about it is said.
+            // Read before the reopen, which may say something of its own.
+            let then = crate::localization::text("Use Reconnect audio device in Setup › Playback Engine.");
+            if recording && self.take_unread {
+                said = self.stopped_with_take_unread(&e.message, Some(then));
+            } else if recording {
+                said = self.with_stop_note(crate::localized_format!(
+                    "Recording stopped: {cause} The take is kept up to there. {then}",
+                    cause = e.message,
+                    then = then
+                ));
+            } else {
+                said = self.after_take_notice(said);
+            }
+            let restored = reopen(self);
+            if restored.silent && !restored.output_pending() {
+                said = format!("{said} {}", output_cannot_open());
+            }
+            restored.locate(at);
+            self.set_player(Some(restored));
+            self.output_wait_said = false;
+            self.sync_live_audio();
+            self.settle_lost_refusal();
+        }
+        self.recorder_failed = true;
+        self.say_audio_problem(said, recording && e.rebuild_output);
     }
 
     /// The tuner is closed: closes the input too, unless a track or a take uses it. One opened for the tuner closes
@@ -630,13 +668,14 @@ impl SoundApp {
     /// `stopped`, the status of a stop the app made on its own, with what that Stop found wrong with a take's files
     /// or met writing it, except what it says already. The notes stay, so a Play or Record refused right after it
     /// still names the take's file.
-    pub(super) fn with_stop_note(&self, mut stopped: String) -> String {
+    pub(super) fn with_stop_note(&mut self, mut stopped: String) -> String {
         for (shown, said) in &self.stop_note {
             // (the cause of the stop is often the failure the writer met, which Stop reports too)
             if !stopped.contains(said.as_str()) {
                 stopped = format!("{stopped} {shown}");
             }
         }
+        self.stopped_take = Some(stopped.clone());
         stopped
     }
 
@@ -753,12 +792,7 @@ impl SoundApp {
         let Some(p) = &self.player else { return };
         let Some(player) = p.late_output(self.engine.session_arc(), self.engine.state_generations()) else {
             if !p.output_pending() {
-                self.ui.say(
-                    crate::localization::text(
-                        "Audio output: the device cannot be opened. Check it, then use Reconnect audio device in Setup › Playback Engine.",
-                    )
-                    .into(),
-                );
+                self.ui.say(output_cannot_open().into());
             }
             return;
         };
@@ -767,14 +801,24 @@ impl SoundApp {
         if self.is_playing() {
             self.stop_play();
         }
-        // The input feeds the player it was opened for; it reopens on the next record or monitor.
+        // The input feeds the player it was opened for; it reopens on the next record or monitor, one
+        // that failed too: it may have answered by now as well. On ASIO that one still waits for
+        // Reconnect audio device: a shared capture that failed reopened this output (see
+        // `input_open_failed`), and trying it again here would take the output down again, each time
+        // a slow driver answers.
         self.recorder = None;
-        self.recorder_failed = false;
+        self.recorder_failed &= one_driver_per_process(&self.ui.audio);
         self.attach_midi(&player);
         player.locate(at);
         let mut said = crate::localized_format!("Audio output: “{name}” has answered and is in use.", name = player.device_name);
         if let Some(lost) = unread_settings_status(self.engine.session(), &unread) {
             said = format!("{said} {lost}");
+        }
+        if self.recorder_failed {
+            // Why the input failed was on the status line only until the wait for the output was said there.
+            let input =
+                crate::localization::text("The audio input did not open: use Reconnect audio device in Setup › Playback Engine to try it again.");
+            said = format!("{said} {input}");
         }
         self.ui.say(said);
         // The old player's plugin editors close with it, here on the main thread, and the engine's
@@ -1092,6 +1136,12 @@ fn unread_settings_status(s: &soundcraft_model::Session, slots: &[(soundcraft_mo
     ))
 }
 
+/// Whether save `reply` warns of audio it had to leave out, and not only of the plugins
+/// [`SoundApp::report_settings_not_saved`] adds, which come on a line of their own.
+pub(crate) fn save_left_audio_out(reply: &serde_json::Value) -> bool {
+    reply["warning"].as_str().is_some_and(|why| reply["unread_plugins"].is_null() || why.contains('\n'))
+}
+
 /// An input SoundCraft opened: its audio system, device and rate.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct OpenInput {
@@ -1110,7 +1160,7 @@ pub(crate) struct SignalWatch {
     /// The silence status shown, to go once the signal comes back or the devices open again.
     shown: Option<String>,
     /// The status that said the last take is silent, to go once the devices open again.
-    take_note: Option<String>,
+    pub(super) take_note: Option<String>,
     /// The recorded inputs (device channels) said to deliver only exact zeros now, while recording
     /// (see `SoundApp::watch_recorded_inputs`), and the status that said so.
     quiet: Vec<usize>,
@@ -2165,10 +2215,211 @@ mod reset_tests {
     }
 }
 
+/// The status line when there is no output device to play on.
+fn output_cannot_open() -> &'static str {
+    crate::localization::text("Audio output: the device cannot be opened. Check it, then use Reconnect audio device in Setup › Playback Engine.")
+}
+
+/// The status line when the input cannot open. The input is not tried again until Reconnect
+/// audio device (or a new device choice). When a shared ASIO capture took the output down
+/// (`output_reopened`), the output was reopened and the transport stopped: say so, and how to try
+/// the input again.
+fn input_failure_status(message: &str, output_reopened: bool, was_playing: bool) -> String {
+    if !output_reopened {
+        return crate::localized_format!("No audio input: {e}", e = message);
+    }
+    let then = crate::localization::text("Use Reconnect audio device in Setup › Playback Engine.");
+    if was_playing {
+        crate::localized_format!("Playback stopped: {cause} {then}", cause = message, then = then)
+    } else {
+        crate::localized_format!("Audio input: {what} {then}", what = message, then = then)
+    }
+}
+
 #[cfg(test)]
 mod audio_input_tests {
-    use super::{LowLatency, wants_audio_input};
+    use super::{LowLatency, input_failure_status, wants_audio_input};
     use soundcraft_model::{ChannelFormat, Route, Session, TrackKind};
+    use soundcraft_playback::record::InputOpenError;
+
+    /// A shared ASIO capture that fails reopens the output and stops the transport; the input is
+    /// tried again only on Reconnect audio device, so the status says both.
+    #[test]
+    fn a_failed_shared_capture_says_playback_stopped_and_how_to_retry() {
+        let reconnect = "Use Reconnect audio device in Setup › Playback Engine.";
+        let playing = input_failure_status("duplex build refused", true, true);
+        assert!(playing.starts_with("Playback stopped: duplex build refused"), "{playing}");
+        assert!(playing.ends_with(reconnect), "{playing}");
+        let stopped = input_failure_status("duplex build refused", true, false);
+        assert!(stopped.starts_with("Audio input: duplex build refused"), "{stopped}");
+        assert!(stopped.ends_with(reconnect), "{stopped}");
+        assert_eq!(input_failure_status("no audio input device", false, true), "No audio input: no audio input device");
+    }
+
+    /// The output reopened after a failed shared capture is the one the engine asks for plugin text
+    /// and values, as after Apply and Reconnect.
+    #[test]
+    fn the_output_reopened_after_a_failed_shared_capture_is_the_engines_plugin_source() {
+        let engine = soundcraft_engine::Engine::default();
+        let player = soundcraft_playback::Player::new(engine.session_arc());
+        let mut app = crate::SoundApp::new(engine, Some(player), crate::Services::default());
+        // Nothing installed now, so only the reopen can install a source.
+        app.engine.set_live_plugins(None);
+        app.input_open_failed(&InputOpenError { message: "duplex build refused".into(), rebuild_output: true }, |app| app.reopen_player(false));
+        assert!(app.engine.has_live_plugins(), "the reopened player is the engine's plugin source");
+    }
+
+    /// The output a failed shared ASIO capture took down is reopened where the transport was, with
+    /// the transport stopped; a capture that failed on its own leaves the output alone.
+    #[test]
+    fn a_shared_capture_that_took_the_output_down_reopens_it_where_it_was() {
+        let engine = soundcraft_engine::Engine::default();
+        let player = soundcraft_playback::Player::new(engine.session_arc());
+        let mut app = crate::SoundApp::new(engine, Some(player), crate::Services::default());
+        let mark = |app: &mut crate::SoundApp| app.player.as_mut().unwrap().device_name = "the player before".into();
+        let name = |app: &crate::SoundApp| app.player.as_ref().unwrap().device_name.clone();
+        app.engine.execute("edit.select", &serde_json::json!({"start": 96_000, "end": 96_000})).unwrap();
+        mark(&mut app);
+        app.input_open_failed(&InputOpenError { message: "no input".into(), rebuild_output: false }, |app| app.reopen_player(false));
+        assert_eq!(name(&app), "the player before", "an input that failed alone keeps the output");
+        app.recorder_failed = false;
+        app.input_open_failed(&InputOpenError { message: "duplex build refused".into(), rebuild_output: true }, |app| app.reopen_player(false));
+        assert_ne!(name(&app), "the player before", "the output is reopened");
+        assert_eq!(app.player.as_ref().unwrap().position(), 96_000, "where the transport was");
+        assert!(app.recorder_failed, "the input waits for Reconnect audio device");
+        // While playing: the transport stops.
+        app.recorder_failed = false;
+        app.engine.execute("transport.play", &serde_json::json!({})).unwrap();
+        app.handle_transport(1.0 / 60.0);
+        assert!(app.is_playing());
+        mark(&mut app);
+        app.input_open_failed(&InputOpenError { message: "duplex build refused".into(), rebuild_output: true }, |app| app.reopen_player(false));
+        assert_ne!(name(&app), "the player before");
+        assert!(!app.is_playing(), "the transport stops");
+        assert!(app.ui.status.starts_with("Playback stopped"), "{}", app.ui.status);
+        app.player.as_ref().unwrap().stop();
+    }
+
+    /// A failed shared ASIO capture that only the tuner asked for still waits for Reconnect audio device: closing the
+    /// tuner doesn't forget it, so opening the tuner again or arming a track doesn't take the output down again.
+    #[test]
+    fn a_failed_shared_capture_the_tuner_asked_for_waits_for_reconnect() {
+        let engine = soundcraft_engine::Engine::default();
+        let player = soundcraft_playback::Player::new(engine.session_arc());
+        let mut app = crate::SoundApp::new(engine, Some(player), crate::Services::default());
+        (app.tuner_opened_input, app.tuner_only_input) = (true, true);
+        app.input_open_failed(&InputOpenError { message: "duplex build refused".into(), rebuild_output: true }, |app| app.reopen_player(false));
+        assert!(app.recorder_failed);
+        app.release_tuner_input();
+        assert!(app.recorder_failed, "closing the tuner keeps the failure");
+        assert!(!app.tuner_only_input, "and a track that arms later doesn't forget it either");
+        // A failure that took nothing down stays the tuner's own, as before.
+        app.recorder_failed = false;
+        app.tuner_only_input = true;
+        app.input_open_failed(&InputOpenError { message: "no input".into(), rebuild_output: false }, |app| app.reopen_player(false));
+        app.release_tuner_input();
+        assert!(!app.recorder_failed);
+    }
+
+    /// Shows frames until the output that had not answered has, or can't be opened.
+    fn wait_for_output(app: &mut crate::SoundApp) {
+        let start = std::time::Instant::now();
+        while app.player.as_ref().unwrap().output_pending() && start.elapsed() < std::time::Duration::from_secs(5) {
+            app.await_output();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(!app.player.as_ref().unwrap().output_pending(), "the output has answered");
+    }
+
+    /// The output a failed shared ASIO capture took down can take longer than the time limit to
+    /// reopen. Taking up its late answer must not try the input again: it would fail again and
+    /// take the output down once more, over and over. On another audio system the input can't take
+    /// the output down, and may be there by now as well: it is tried again.
+    #[test]
+    fn an_output_that_answers_late_retries_a_failed_input_except_on_asio() {
+        for (system, still_failed) in [("ASIO", true), ("WASAPI", false)] {
+            let engine = soundcraft_engine::Engine::default();
+            let (answer, answered) = std::sync::mpsc::channel();
+            let player = soundcraft_playback::Player::waiting_for_output(engine.session_arc(), answered);
+            let mut app = crate::SoundApp::new(engine, Some(player), crate::Services::default());
+            app.ui.audio.system = Some(system.into());
+            app.recorder_failed = true;
+            answer.send(true).unwrap();
+            wait_for_output(&mut app);
+            assert_eq!(app.player.as_ref().unwrap().device_name, "Late device", "the late output is taken up");
+            assert_eq!(app.recorder_failed, still_failed, "{system}: the input waits for Reconnect audio device");
+            assert_eq!(app.ui.status.contains("Reconnect audio device"), still_failed, "and the user is told: {}", app.ui.status);
+        }
+    }
+
+    /// A pass that records only MIDI runs without the audio input. Arming an audio track meanwhile opens it, and a
+    /// shared ASIO capture that fails then ends the pass: the status says that a recording stopped, not just playback.
+    #[test]
+    fn a_shared_capture_that_ends_a_midi_recording_says_the_recording_stopped() {
+        let engine = soundcraft_engine::Engine::default();
+        let player = soundcraft_playback::Player::new(engine.session_arc());
+        let mut app = crate::SoundApp::new(engine, Some(player), crate::Services::default());
+        app.engine.execute("transport.play", &serde_json::json!({})).unwrap();
+        app.handle_transport(1.0 / 60.0);
+        app.engine.transport.recording = true;
+        app.input_open_failed(&InputOpenError { message: "duplex build refused".into(), rebuild_output: true }, |app| app.reopen_player(false));
+        assert!(!app.engine.transport.recording && !app.is_playing());
+        assert!(app.ui.status.starts_with("Recording stopped: duplex build refused"), "{}", app.ui.status);
+        assert!(app.ui.status.contains("The take is kept"), "{}", app.ui.status);
+    }
+
+    /// An output that can't be reopened at once leaves the silent clock with nothing pending: the status says that
+    /// there is no output, not only that the input failed.
+    #[test]
+    fn a_failed_shared_capture_says_when_the_output_is_gone_too() {
+        let engine = soundcraft_engine::Engine::default();
+        let player = soundcraft_playback::Player::new(engine.session_arc());
+        let mut app = crate::SoundApp::new(engine, Some(player), crate::Services::default());
+        app.input_open_failed(&InputOpenError { message: "duplex build refused".into(), rebuild_output: true }, |app| {
+            let (answer, answered) = std::sync::mpsc::channel();
+            let player = soundcraft_playback::Player::waiting_for_output(app.engine.session_arc(), answered);
+            answer.send(false).unwrap();
+            while player.output_pending() {
+                assert!(player.late_output(app.engine.session_arc(), app.engine.state_generations()).is_none());
+            }
+            player
+        });
+        assert!(app.player.as_ref().unwrap().silent);
+        assert!(app.ui.status.starts_with("Audio input: duplex build refused"), "{}", app.ui.status);
+        assert!(app.ui.status.contains("cannot be opened"), "{}", app.ui.status);
+    }
+
+    /// A shared ASIO capture that fails, and then an output that can't be reopened either: the
+    /// transport is stopped where it was, the status says that there is no output and how to get it
+    /// back, neither device is tried over and over, and Play still runs, silently.
+    #[test]
+    fn a_failed_shared_capture_whose_output_does_not_come_back_leaves_a_working_silent_transport() {
+        let engine = soundcraft_engine::Engine::default();
+        let player = soundcraft_playback::Player::new(engine.session_arc());
+        let mut app = crate::SoundApp::new(engine, Some(player), crate::Services::default());
+        app.ui.audio.system = Some("ASIO".into());
+        app.engine.execute("edit.select", &serde_json::json!({"start": 96_000, "end": 96_000})).unwrap();
+        app.engine.execute("transport.play", &serde_json::json!({})).unwrap();
+        app.handle_transport(1.0 / 60.0);
+        assert!(app.is_playing());
+        let (answer, answered) = std::sync::mpsc::channel();
+        let failed = InputOpenError { message: "duplex build refused".into(), rebuild_output: true };
+        app.input_open_failed(&failed, |app| soundcraft_playback::Player::waiting_for_output(app.engine.session_arc(), answered));
+        answer.send(false).unwrap();
+        wait_for_output(&mut app);
+        let player = app.player.as_ref().unwrap();
+        assert!(player.silent && !app.is_playing(), "stopped, with no output");
+        assert!(player.position() >= 96_000, "where the transport was");
+        assert!(app.ui.status.contains("cannot be opened") && app.ui.status.contains("Reconnect audio device"), "{}", app.ui.status);
+        let said = app.ui.status.clone();
+        app.ensure_input();
+        assert!(app.recorder.is_none() && app.recorder_failed, "the input waits for Reconnect audio device");
+        assert_eq!(app.ui.status, said, "and isn't tried again meanwhile");
+        app.engine.execute("transport.play", &serde_json::json!({})).unwrap();
+        app.handle_transport(1.0 / 60.0);
+        assert!(app.is_playing(), "the silent clock runs");
+        app.player.as_ref().unwrap().stop();
+    }
 
     /// A track on a channel the input lacks is refused with the reason.
     #[test]

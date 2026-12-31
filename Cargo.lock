@@ -1465,6 +1465,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "craft-browse"
+version = "0.1.0"
+source = "git+https://github.com/storytold/craft-libs?rev=2583574b78016f3be7f54336f52cf62546833370#2583574b78016f3be7f54336f52cf62546833370"
+dependencies = [
+ "craft-docpath",
+ "craft-host",
+ "craft-i18n",
+ "craft-platform",
+ "craft-settings",
+ "craft-theme",
+ "serde",
+]
+
+[[package]]
 name = "craft-cfb"
 version = "0.1.0"
 source = "git+https://github.com/storytold/craft-libs?rev=2583574b78016f3be7f54336f52cf62546833370#2583574b78016f3be7f54336f52cf62546833370"
@@ -2243,6 +2257,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ce6e4c961d6cd6c9a86db418387425e8bdeaf05b3c8bc1411e6dca4c252f1453"
 dependencies = [
  "hybrid-array",
+]
+
+[[package]]
+name = "ctrlc"
+version = "3.5.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9e3856ec917bc75acd6f710368fe26b352b5d274c20642d2c0a3ee620e27f818"
+dependencies = [
+ "dispatch2",
+ "nix",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -5693,9 +5718,9 @@ dependencies = [
 
 [[package]]
 name = "proc-macro2"
-version = "1.0.107"
+version = "1.0.112"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "985e7ec9bb745e6ce6535b544d84d6cd6f7ad8bd711c398938ae983b91a766d9"
+checksum = "98498feb02bb59e43915480cf71e8e2f2fa2e787c29705f563aab7b4a7916263"
 dependencies = [
  "unicode-ident",
 ]
@@ -6537,6 +6562,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
 
 [[package]]
+name = "signal-hook"
+version = "0.4.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "49f7447afd772ca79ad17ae0a3972a6b0df0cb4b80990fd82707593e9e012a74"
+dependencies = [
+ "libc",
+ "signal-hook-registry",
+]
+
+[[package]]
 name = "signal-hook-registry"
 version = "1.4.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6815,14 +6850,17 @@ dependencies = [
  "clap_mangen",
  "craft-atomic",
  "craft-audio",
+ "ctrlc",
  "log",
  "same-file",
  "serde",
  "serde_json",
+ "signal-hook",
  "soundcraft-automation",
  "soundcraft-clap-host",
  "soundcraft-dsp",
  "soundcraft-engine",
+ "soundcraft-playback",
  "soundcraft-vst3-host",
  "thiserror 2.0.24",
 ]
@@ -6855,6 +6893,7 @@ dependencies = [
  "craft-scraft-format",
  "craft-xml",
  "icu_normalizer",
+ "image",
  "log",
  "nix",
  "objc2-foundation 0.3.2",
@@ -6974,6 +7013,7 @@ dependencies = [
  "craft-audio",
  "craft-automation",
  "craft-behavior",
+ "craft-browse",
  "craft-control",
  "craft-fonts-build",
  "craft-host",
@@ -7071,7 +7111,7 @@ name = "soundcraft-winmm-midi"
 version = "0.21.0"
 dependencies = [
  "log",
- "windows-sys 0.61.2",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]

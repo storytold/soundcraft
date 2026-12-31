@@ -70,6 +70,15 @@ fn a_question_that_throws_work_away_starts_on_cancel() {
 }
 
 #[test]
+fn file_changed_is_an_alert_dialog() {
+    let mut h = harness();
+    h.state_mut().dialogs.open = Some(Dialog::FileChanged { save: ("session.save".into(), json!({})) });
+    h.run_steps(4);
+    let dialog = h.get_by_role_and_label(Role::AlertDialog, "Session File Changed");
+    assert!(dialog.accesskit_node().is_modal());
+}
+
+#[test]
 fn a_list_in_a_dialog_can_be_used_from_the_keyboard() {
     let mut h = harness();
     let bounce = Dialog::Bounce {

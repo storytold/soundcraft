@@ -26,7 +26,7 @@ pub fn vgradient(p: &Painter, r: Rect, top: Color32, bottom: Color32) {
 }
 
 /// A rounded rectangle shaded from `top` to `bottom`, with egui's anti-aliased edges.
-pub fn rounded_vgradient(p: &Painter, r: Rect, radius: f32, top: Color32, bottom: Color32) {
+pub fn rounded_vgradient(p: &Painter, r: Rect, radius: impl Into<egui::CornerRadius>, top: Color32, bottom: Color32) {
     let options = p.ctx().tessellation_options(|o| *o);
     let mut tessellator = egui::epaint::Tessellator::new(p.pixels_per_point(), options, [1, 1], Vec::new());
     let mut mesh = Mesh::default();
@@ -285,6 +285,35 @@ pub(crate) fn track_name_galley(painter: &egui::Painter, name: &str, size: f32, 
     painter.layout_job(egui::text::LayoutJob::single_section(name.to_owned(), format))
 }
 
+/// Gives a hand-painted click area the push-button role and `name`, so screen readers hear a named
+/// button instead of an unnamed object of unknown type. `name` is already translated.
+pub fn expose_button(resp: &Response, name: &str) {
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, resp.enabled(), name));
+}
+
+/// Gives a hand-painted on/off control the toggle-button role, `name` and its pressed state.
+pub fn expose_toggle(resp: &Response, name: &str, on: bool) {
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, resp.enabled(), on, name));
+}
+
+/// Gives a hand-painted control that opens a menu the button role, `name` and a menu popup.
+pub fn expose_menu_button(resp: &Response, name: &str) {
+    expose_button(resp, name);
+    resp.ctx.accesskit_node_builder(resp.id, |b| b.set_has_popup(egui::accesskit::HasPopup::Menu));
+}
+
+/// Reports a button that runs an action (and stays up) as a push button. The shared icon and text
+/// buttons always report a pressed state, which screen readers announce as a toggle button.
+pub fn as_push_button(resp: Response) -> Response {
+    resp.ctx.accesskit_node_builder(resp.id, |b| b.clear_toggled());
+    resp
+}
+
+/// An icon button that runs an action and has no on/off state, such as Zoom In or Rewind.
+pub fn icon_action(ui: &mut Ui, size: egui::Vec2, icon: &str, tip: &str) -> Response {
+    as_push_button(icon_button(ui, size, icon, false, tip))
+}
+
 /// Square text toggle used for S / M / I / record etc.
 pub fn text_toggle(ui: &mut Ui, size: egui::Vec2, text: &str, on: bool, on_color: Color32, tip: &str) -> Response {
     let t = Tokens::current();
@@ -529,12 +558,23 @@ pub(crate) fn focus_ring(p: &Painter, r: Rect) {
 /// The tones of [`focus_ring`] along the inside of `r` while `resp` has the keyboard focus. Every control that paints
 /// itself calls this: inside its own edge no neighbour paints over it, and no clip rectangle cuts it off.
 pub(crate) fn show_focus(p: &Painter, r: Rect, resp: &Response) {
+    show_focus_round(p, r, egui::CornerRadius::ZERO, resp);
+}
+
+/// [`show_focus`] for a control with round `corners`.
+pub(crate) fn show_focus_round(p: &Painter, r: Rect, corners: egui::CornerRadius, resp: &Response) {
     if !resp.has_focus() {
         return;
     }
     let [outer, inner] = focus_ring_colors(&Tokens::current());
-    p.rect_stroke(r, 0.0, Stroke::new(1.0, outer), StrokeKind::Inside);
-    p.rect_stroke(r.shrink(1.0), 0.0, Stroke::new(1.0, inner), StrokeKind::Inside);
+    p.rect_stroke(r, corners, Stroke::new(1.0, outer), StrokeKind::Inside);
+    p.rect_stroke(r.shrink(1.0), inside(corners), Stroke::new(1.0, inner), StrokeKind::Inside);
+}
+
+/// The corners of a rectangle one point inside one with these `corners`.
+pub(crate) fn inside(corners: egui::CornerRadius) -> egui::CornerRadius {
+    let egui::CornerRadius { nw, ne, sw, se } = corners;
+    egui::CornerRadius { nw: nw.saturating_sub(1), ne: ne.saturating_sub(1), sw: sw.saturating_sub(1), se: se.saturating_sub(1) }
 }
 
 /// The dB scale of a [`meter`] drawn in `r`, its numbers ending at `x`.

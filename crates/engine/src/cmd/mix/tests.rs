@@ -4427,3 +4427,99 @@ fn insert_active_flips_or_sets_one_plugin_and_keeps_the_rest_of_it() {
     assert!(!held(&e).active);
     e.execute("mix.insert_active", &json!({"tracks": ["Vox"], "slot": 1, "value": true})).unwrap();
 }
+
+#[test]
+fn a_linked_delay_moves_both_sides_and_unlinks_without_a_change() {
+    let mut e = Engine::new(Session::default());
+    let t = e.session_mut().add_track(TrackKind::Audio, ChannelFormat::Stereo, Some("Delay"));
+    e.execute("mix.insert", &json!({"track": t.0, "slot": 0, "plugin": "mod_delay"})).unwrap();
+    // As an old song has it: only the settings there were.
+    let ins = e.session_mut().track_mut(t).unwrap().mixer.inserts[0].as_mut().unwrap();
+    ins.params = [("time".to_string(), 400.0)].into();
+    let value = |e: &Engine, id: &str| e.session().track(t).unwrap().mixer.inserts[0].as_ref().unwrap().params.get(id).copied();
+    let r = e.execute("mix.insert_params", &json!({"track": t.0, "slot": 0, "params": {"feedback": 60}})).unwrap();
+    assert_eq!((r["set"].as_u64(), value(&e, "right_feedback")), (Some(1), Some(60.0)));
+    e.execute("mix.insert_param", &json!({"track": t.0, "slot": 0, "param": "link", "value": "Off"})).unwrap();
+    assert_eq!((value(&e, "right_time"), value(&e, "right_feedback")), (Some(400.0), Some(60.0)));
+    e.execute("mix.insert_param", &json!({"track": t.0, "slot": 0, "param": "right_time", "value": 100})).unwrap();
+    assert_eq!((value(&e, "time"), value(&e, "right_time")), (Some(400.0), Some(100.0)));
+    e.execute("edit.undo", &json!({})).unwrap();
+    e.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!((value(&e, "link"), value(&e, "right_time")), (None, None), "one step for both sides");
+}
+
+#[test]
+fn a_linked_delay_is_inserted_with_both_sides_alike() {
+    let mut e = Engine::new(Session::default());
+    let t = e.session_mut().add_track(TrackKind::Audio, ChannelFormat::Stereo, Some("Delay"));
+    let mut times = |params: Value| {
+        e.execute("mix.insert", &json!({"track": t.0, "slot": 0, "plugin": "mod_delay", "params": params})).unwrap();
+        let ins = e.session().track(t).unwrap().mixer.inserts[0].as_ref().unwrap();
+        (ins.params["time"], ins.params["right_time"])
+    };
+    assert_eq!(times(json!({"time": 500})), (500.0, 500.0));
+    assert_eq!(times(json!({"right_time": 500})), (500.0, 500.0));
+    assert_eq!(times(json!({"time": 500, "link": 0})), (500.0, 500.0));
+    assert_eq!(times(json!({"time": 500, "right_time": 100, "link": 0})), (500.0, 100.0));
+}
+
+#[test]
+fn a_grouped_delay_keeps_its_own_right_side_unless_it_is_linked_itself() {
+    let mut e = Engine::new(Session::default());
+    let tracks = [0, 1].map(|_| e.session_mut().add_track(TrackKind::Audio, ChannelFormat::Stereo, None));
+    for (t, params) in tracks.iter().zip([json!({}), json!({"link": 0, "right_time": 100})]) {
+        e.execute("mix.insert", &json!({"track": t.0, "slot": 0, "plugin": "mod_delay", "params": params})).unwrap();
+    }
+    e.execute("track.group", &json!({"tracks": [tracks[0].0, tracks[1].0], "attributes": ["insert_a_controls"]})).unwrap();
+    e.execute("mix.insert_param", &json!({"track": tracks[0].0, "slot": 0, "param": "time", "value": 500})).unwrap();
+    let times = tracks.map(|t| {
+        let ins = e.session().track(t).unwrap().mixer.inserts[0].as_ref().unwrap();
+        (ins.params["time"], ins.params["right_time"])
+    });
+    assert_eq!(times, [(500.0, 500.0), (500.0, 100.0)]);
+}
+
+#[test]
+fn opening_a_legacy_mod_delay_fills_in_missing_right_settings() {
+    let legacy_session = || {
+        let mut s = Session::default();
+        let t = s.add_track(TrackKind::Audio, ChannelFormat::Stereo, Some("Delay"));
+        let mut ins = soundcraft_model::Insert::new("mod_delay");
+        ins.params = [("time".to_string(), 400.0)].into();
+        s.track_mut(t).unwrap().mixer.inserts[0] = Some(ins);
+        // An insert that already stores `link` is not a pre-PR insert and is left alone.
+        let mut unlinked = soundcraft_model::Insert::new("mod_delay");
+        unlinked.params = [("time".to_string(), 400.0), ("link".to_string(), 0.0)].into();
+        s.track_mut(t).unwrap().mixer.inserts[1] = Some(unlinked);
+        // A missing right id is filled while an existing right id is preserved.
+        let mut partial = soundcraft_model::Insert::new("mod_delay");
+        partial.params = [("time".to_string(), 400.0), ("feedback".to_string(), 55.0), ("right_time".to_string(), 125.0)].into();
+        s.track_mut(t).unwrap().mixer.inserts[2] = Some(partial);
+        (s, t)
+    };
+    let check = |e: &Engine, t: TrackId| {
+        let val = |slot: usize, id: &str| e.session().track(t).unwrap().mixer.inserts[slot].as_ref().unwrap().params.get(id).copied();
+        assert_eq!((val(0, "time"), val(0, "right_time"), val(0, "link")), (Some(400.0), Some(400.0), None));
+        assert_eq!((val(1, "time"), val(1, "right_time"), val(1, "link")), (Some(400.0), None, Some(0.0)));
+        assert_eq!((val(2, "right_time"), val(2, "right_feedback")), (Some(125.0), Some(55.0)));
+    };
+    // Engine::new
+    let (s, t) = legacy_session();
+    let mut e = Engine::new(s);
+    check(&e, t);
+    // Engine::replace_session
+    let (s2, t2) = legacy_session();
+    e.replace_session(s2);
+    check(&e, t2);
+    // file.import_session_data
+    let (donor, _) = legacy_session();
+    let dir = std::env::temp_dir().join(format!("soundcraft-legacy-mod-delay-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("donor.json");
+    std::fs::write(&path, serde_json::to_string(&donor).unwrap()).unwrap();
+    let mut target = Engine::new(Session::default());
+    target.execute("file.import_session_data", &json!({"path": path.to_string_lossy()})).unwrap();
+    let imported = target.session().track_by_name("Delay").unwrap().id;
+    check(&target, imported);
+    let _ = std::fs::remove_dir_all(&dir);
+}

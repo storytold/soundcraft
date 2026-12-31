@@ -41,6 +41,7 @@ fn clear_of_slot_panel(ctx: &egui::Context, window: egui::Rect) -> egui::Pos2 {
 fn drawn_window(plugin: &str) -> Option<(egui::Vec2, crate::skin::Window)> {
     match plugin {
         super::eq_panel::PLUGIN => Some((super::eq_panel::WINDOW, crate::skin::Window::Equalizer)),
+        super::eq_strip::PLUGIN => Some((super::eq_strip::WINDOW, crate::skin::Window::SingleBand)),
         _ => None,
     }
 }
@@ -69,6 +70,32 @@ fn top_row_style(ui: &mut Ui, look: crate::skin::Look) {
         state.weak_bg_fill = crate::widgets::shade(face, lift);
         state.bg_stroke = if flat { egui::Stroke::NONE } else { egui::Stroke::new(1.0, t.border) };
         state.expansion = 0.0;
+    }
+}
+
+/// The Skin menu, where the plugin has looks, and Bypass for the insert at `at`. In a `strip` they fill the row.
+fn skin_and_bypass(
+    app: &mut SoundApp,
+    ui: &mut Ui,
+    at: (TrackId, usize),
+    ins: &soundcraft_model::Insert,
+    popups: &mut Vec<(egui::LayerId, (TrackId, usize))>,
+    strip: bool,
+) {
+    let label = crate::localization::text(if ins.bypass { "BYPASSED" } else { "Bypass" });
+    let room = strip.then(|| {
+        let font = egui::TextStyle::Body.resolve(ui.style());
+        let words = ui.painter().layout_no_wrap(label.to_owned(), font, egui::Color32::PLACEHOLDER).size().x;
+        let bypass = words + 2.0 * ui.spacing().button_padding.x + ui.spacing().item_spacing.x;
+        (ui.available_width() - bypass.ceil()).max(60.0)
+    });
+    if let Some(layer) = crate::skin::menu(app, ui, &ins.plugin, room) {
+        popups.push((layer, at));
+    }
+    let bypass = ui.button(label);
+    bypass.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), ins.bypass, label));
+    if bypass.clicked() {
+        let _ = app.run("mix.insert_bypass", json!({"track": at.0.0, "slot": at.1}));
     }
 }
 
@@ -137,7 +164,11 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
         let mut open = true;
         // A window with a drawing of its own shows its role on the toggle in its top row.
         let drawn = drawn_window(&ins.plugin).filter(|_| !instrument);
-        let title = if drawn.is_some() {
+        // A strip has two rows of buttons, and no room in its title for the track.
+        let strip = drawn.is_some_and(|(_, window)| window == crate::skin::Window::SingleBand);
+        let title = if strip {
+            egui::RichText::new(format!("{} · {}", crate::plugin_windows::slot_name(slot), info.name)).size(13.0)
+        } else if drawn.is_some() {
             egui::RichText::new(format!("{place} · {}", info.name)).size(14.0)
         } else {
             egui::RichText::new(format!("{place} · {} · {role_name}", info.name))
@@ -155,6 +186,15 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
         if let Some((whole, _)) = drawn {
             let room = ctx.content_rect().size() - egui::vec2(24.0, 60.0);
             window = window.min_width(whole.x.min(room.x)).default_height(whole.y.min(room.y));
+        }
+        // A window that was as narrow as a strip, or becomes one, keeps nothing of the size it had for the plugin before.
+        let was_strip = ctx.data_mut(|d| d.get_temp_mut_or_default::<Option<bool>>(window_id(at).with("strip")).replace(strip));
+        if strip {
+            window = window.max_width(size.x);
+        }
+        if was_strip.is_some_and(|was| was != strip) {
+            let height = size.y.min(ctx.content_rect().height() - 60.0);
+            window = window.min_width(size.x).min_height(height).max_height(height);
         }
         // A window that just opened keeps clear of the Insert Plugin panel for its first passes, in which it grows to its
         // contents. Later it stays where the user puts it. The reusable window now showing another plugin starts out
@@ -204,6 +244,14 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
                 if drawn.is_some() {
                     top_row_style(ui, look);
                 }
+                if strip {
+                    ui.spacing_mut().item_spacing.y = 6.0;
+                    // egui writes buttons in the body font.
+                    if let Some(font) = ui.style_mut().text_styles.get_mut(&egui::TextStyle::Body) {
+                        font.size = 11.5;
+                    }
+                    ui.horizontal(|ui| skin_and_bypass(app, ui, at, &ins, &mut popups, true));
+                }
                 ui.horizontal(|ui| {
                     let mut kept = role == Role::Kept;
                     let toggle =
@@ -237,7 +285,6 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
                     }
                     // Bypass and presets act on insert slots.
                     if !instrument {
-                        let label = crate::localization::text(if ins.bypass { "BYPASSED" } else { "Bypass" });
                         let mut presets_label = crate::localization::text("Presets v");
                         // How wide the buttons were the last time they were drawn.
                         let row_id = window_id(at).with(("top row", look, ins.bypass, crate::localization::current_language().id()));
@@ -261,13 +308,8 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
                         } else {
                             ui.label(egui::RichText::new(&ins.preset).color(Tokens::current().text_dim));
                         }
-                        if let Some(layer) = crate::skin::menu(app, ui, &ins.plugin) {
-                            popups.push((layer, at));
-                        }
-                        let bypass = ui.button(label);
-                        bypass.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), ins.bypass, label));
-                        if bypass.clicked() {
-                            let _ = app.run("mix.insert_bypass", json!({"track": tid.0, "slot": slot}));
+                        if !strip {
+                            skin_and_bypass(app, ui, at, &ins, &mut popups, false);
                         }
                         let presets = crate::widgets::menu_with_a_field(ui, presets_label, |ui| {
                             popups.push((ui.layer_id(), at));
@@ -309,6 +351,13 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
                             } else if let Err(e) = p.open_editor(tid, slot) {
                                 app.ui.say(format!("{}: {}", info.name, crate::localization::error_text(&e.to_string())));
                             }
+                        }
+                        if open
+                            && crate::plugin_thumbnails::CAN_CAPTURE
+                            && ui.button(crate::localization::text("Capture Thumbnail")).clicked()
+                            && let Err(e) = app.run("ui.plugin_thumbnail", json!({"track": tid.0, "slot": slot_value(slot)}))
+                        {
+                            app.ui.say(crate::localization::error_text(&e));
                         }
                     }
                 });
@@ -370,6 +419,10 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
                 }
                 if super::eq_panel::shows(&at_param) {
                     super::eq_panel::eq_panel(app, ui, &at_param, info, &ins.params, skin.as_ref());
+                    return;
+                }
+                if super::eq_strip::shows(&at_param) {
+                    super::eq_strip::eq_strip(app, ui, &at_param, info, &ins.params, skin.as_ref());
                     return;
                 }
                 egui::ScrollArea::vertical().show(ui, |ui| {
@@ -455,6 +508,14 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
         // Focus moved only if the window's body was drawn; otherwise the next frame tries again.
         let body_drawn = shown.as_ref().is_some_and(|w| w.inner.is_some());
         if let Some(w) = shown {
+            if strip {
+                // Its title has no room for the track: screen readers say it, and a hint on the title does.
+                let whole = format!("{place} · {}", info.name);
+                ctx.accesskit_node_builder(w.response.id, |node| node.set_label(whole.as_str()));
+                if let Some(title) = ctx.read_response(window_id(at).with("__title_click")) {
+                    title.on_hover_text(whole);
+                }
+            }
             if instrument && ins.plugin == crate::sampler_window::SAMPLER {
                 crate::sampler_window::drop_target(app, ctx, w.response.layer_id, w.response.rect, tid);
             } else if !instrument && ins.plugin == super::impulse_window::REVERB {
