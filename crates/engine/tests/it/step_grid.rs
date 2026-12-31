@@ -2572,3 +2572,20 @@ fn an_inverted_clip_takes_its_rows_along() {
     assert!(e.undo() && e.undo());
     assert_eq!(read_row(&mut e, clip, 36)["length"], 3, "one undo step takes the notes and the row back");
 }
+
+#[test]
+fn an_inverted_row_takes_no_note_that_the_clip_end_hides() {
+    let (mut e, clip) = fixture_at(0, 2 * CLIP_LEN);
+    set(&mut e, clip, 36, 0, true);
+    row(&mut e, clip, json!({"length": 3}));
+    for step in [0, 18] {
+        set(&mut e, clip, 38, step, true);
+    }
+    let length = |e: &mut Engine, to: i64| e.session_mut().tracks[0].playlist_mut().unwrap().clips[0].length = to;
+    length(&mut e, CLIP_LEN);
+    // The hit on step 18 of 38 is past the end now and keeps its pitch, where the row of three steps would come.
+    e.execute("event.invert_pitches", &json!({"clips": [clip]})).unwrap();
+    set(&mut e, clip, 38, 0, false);
+    length(&mut e, 2 * CLIP_LEN);
+    assert!(starts(&mut e, clip, 38).contains(&(18 * S)), "{:?}", starts(&mut e, clip, 38));
+}

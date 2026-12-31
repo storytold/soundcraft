@@ -1539,6 +1539,25 @@ fn a_held_drag_ends_when_the_step_width_of_its_row_changes() {
     assert_eq!(velocities(&h), before, "the drag left the notes of the new width alone");
 }
 
+/// The session opened next can have a clip of the same id and the same row.
+#[test]
+fn a_held_drag_ends_when_another_session_opens() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("Beat.scraft");
+    let mut h = three_step_kick();
+    let clip = soundcraft_ui_egui::midi_editor::target_clip(h.state()).unwrap();
+    h.state_mut().run("session.save_as", json!({"path": path})).unwrap();
+    let saved = velocities(&h);
+    pointer_at(&mut h, 1, 0.3, Some(true));
+    assert_ne!(velocities(&h), saved, "the drag writes");
+    h.state_mut().run("session.open", json!({"path": path, "replace": true})).unwrap();
+    h.state_mut().run("edit.select", json!({"clips": [clip.0]})).unwrap();
+    h.run_steps(2);
+    pointer_at(&mut h, 1, 0.9, None);
+    pointer_at(&mut h, 1, 0.9, Some(false));
+    assert_eq!(velocities(&h), saved, "the drag left the opened session alone");
+}
+
 fn row_length(h: &mut Harness<'_, SoundApp>, pitch: u8) -> Option<i64> {
     let clip = soundcraft_ui_egui::midi_editor::target_clip(h.state()).unwrap();
     let grid = h.state_mut().engine.execute("midi.step_grid", &json!({"clip": clip.0})).unwrap();

@@ -533,10 +533,11 @@ struct Lane<'a> {
 /// The merge key of a lane drag: one undo step. Writes that do not belong to the drag (a plugin editor's, say) stay out of it.
 pub(crate) const VELOCITY_GESTURE: &str = "step_velocity";
 
-/// Which lane a drag started on: clip, row, page, and the grid's mapping of notes to steps (where step 0 starts, how many
-/// steps there are, whether they are the row's own, how long one is). A change of any of them ends the drag's memory, so a meter, tempo or step
-/// width edit, or a move of the clip, that puts other notes in the columns does not leave the drag writing the notes of the old ones.
-type Gesture = (u64, u8, i64, i64, i64, bool, i64);
+/// Which lane a drag started on: document (`SoundApp::doc_epoch`), clip, row, page, and the grid's mapping of notes to steps
+/// (where step 0 starts, how many steps there are, whether they are the row's own, how long one is). A change of any of them
+/// ends the drag's memory, so a meter, tempo or step width edit, or a move of the clip, that puts other notes in the columns
+/// does not leave the drag writing the notes of the old ones. Another session can have a clip of the same id.
+type Gesture = (u64, u64, u8, i64, i64, i64, bool, i64);
 
 /// What a lane drag keeps between frames.
 #[derive(Clone, Default)]
@@ -654,7 +655,7 @@ fn velocity_lane(app: &mut SoundApp, ui: &mut egui::Ui, l: &Lane, on: &HashMap<(
     let last_key = Id::unique("step_grid_lane_last");
     let at = |i: i64| l.first_step + i;
     let mut shown: HashMap<i64, u8> = (0..l.count).filter_map(|i| Some((at(i), *on.get(&(l.pitch, at(i)))?))).collect();
-    let gesture = (l.clip, l.pitch, l.first_step, l.origin, l.steps, l.own, l.step_ticks);
+    let gesture = (app.doc_epoch, l.clip, l.pitch, l.first_step, l.origin, l.steps, l.own, l.step_ticks);
     // egui presses a widget with any button. The release frame still carries the drag's last position.
     let (down, released) = ui.input(|i| (i.pointer.primary_down(), i.pointer.primary_released()));
     // A press here is a drag at once: before egui has told a drag from a click, a release that also moved the

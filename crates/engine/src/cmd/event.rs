@@ -693,13 +693,15 @@ fn invert_pitches(e: &mut Engine, p: &Value) -> Result<Value> {
             if let (Some(low), Some(high)) = (pitches().min(), pitches().max())
                 && low < high
             {
-                rows.push((id, low + high));
+                let hidden: std::collections::BTreeSet<_> =
+                    seq.notes.iter().filter(|n| !place.plays(n.start, &tempo, sr)).map(|n| i64::from(n.pitch)).collect();
+                rows.push((id, low + high, hidden));
             }
         }
     }
     let reply = note_op(e, p, CMD, |notes, _| soundcraft_midi::ops::invert(notes))?;
-    for (id, sum) in rows {
-        crate::clip_effects::invert_step_rows(e.session_mut(), id, sum);
+    for (id, sum, hidden) in rows {
+        crate::clip_effects::invert_step_rows(e.session_mut(), id, sum, &hidden);
     }
     Ok(reply)
 }

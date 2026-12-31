@@ -309,10 +309,11 @@ pub(crate) fn transpose_step_rows(s: &mut Session, clip: ClipId, semitones: i64)
 }
 
 /// Moves the step rows of `clip` with its notes after all that play were inverted; `sum` is their lowest and highest
-/// pitch together, so a note goes from `pitch` to `sum - pitch`.
-pub(crate) fn invert_step_rows(s: &mut Session, clip: ClipId, sum: i64) {
+/// pitch together, so a note goes from `pitch` to `sum - pitch`. The notes that don't play keep their pitch: a row that
+/// would come to one of these `hidden` pitches becomes an ordinary one, as its next edit would take their notes along.
+pub(crate) fn invert_step_rows(s: &mut Session, clip: ClipId, sum: i64, hidden: &BTreeSet<i64>) {
     let rows = ClipEffects::of(s, clip).step_rows;
-    move_step_rows(s, clip, rows, |pitch| Some(sum - pitch));
+    move_step_rows(s, clip, rows, |pitch| Some(sum - pitch).filter(|to| *to == pitch || !hidden.contains(to)));
 }
 
 /// Puts each of `rows` at the pitch `to` gives for its own; one without a pitch there becomes an ordinary row.
