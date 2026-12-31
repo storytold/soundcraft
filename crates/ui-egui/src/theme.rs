@@ -1208,6 +1208,43 @@ pub(crate) fn builtin_theme() -> ThemeDef {
     }
 }
 
+/// A surface as far from `picked` as the built-in `ours` is from the built-in `base`: it keeps its own step lighter or
+/// darker beside a surface the user picked a colour for, and is exactly `ours` while they haven't.
+fn beside(picked: Color32, base: Color32, ours: Color32) -> Color32 {
+    let step = |picked: u8, base: u8, ours: u8| (i16::from(picked) + i16::from(ours) - i16::from(base)).clamp(0, 255) as u8;
+    Color32::from_rgb(step(picked.r(), base.r(), ours.r()), step(picked.g(), base.g(), ours.g()), step(picked.b(), base.b(), ours.b()))
+}
+
+/// The body, the selected body and the sections of a strip, `ours`, each [`beside`] a picked panel. Close to white or
+/// black there is no room for their steps: where the selected body would lose its own, all three move back together.
+fn strips_beside(picked: Color32, base: Color32, ours: [Color32; 3]) -> [Color32; 3] {
+    let step = |[plain, selected, _]: [Color32; 3]| (0..3).map(|i| u32::from(plain[i].abs_diff(selected[i]))).max().unwrap_or(0);
+    let strips = ours.map(|c| beside(picked, base, c));
+    if 4 * step(strips) >= 3 * step(ours) {
+        return strips;
+    }
+    let steps = ours.map(|c| [0, 1, 2].map(|i| i16::from(picked[i]) + i16::from(c[i]) - i16::from(base[i])));
+    let (least, most) = steps.iter().flatten().fold((0, 255), |(lo, hi), v| (lo.min(*v), hi.max(*v)));
+    let back = most - 255 + least;
+    steps.map(|c| rgb(c.map(|v| (v - back).clamp(0, 255) as u8)))
+}
+
+/// `strips` moved together, away from `ink`, until it reads on each of them, their lighter tops too, as far as it does
+/// on `panel`: on a mid-tone panel the step up to a strip would otherwise hide the numbers beside the fader.
+fn readable_strips(strips: [Color32; 3], ink: Color32, panel: Color32) -> [Color32; 3] {
+    let goal = contrast_ratio(ink, panel).min(4.5);
+    let away = if contrast_ratio(ink, Color32::BLACK) > contrast_ratio(ink, Color32::WHITE) { Color32::BLACK } else { Color32::WHITE };
+    let moved = |i: u8| strips.map(|c| c.lerp_to_gamma(away, f32::from(i) / 100.0));
+    let reads = |c: &Color32| [*c, crate::widgets::shade(*c, crate::mix_window::BODY_SHADE)].iter().all(|bg| contrast_ratio(ink, *bg) >= goal);
+    (0..=60u8).map(moved).find(|strips| strips.iter().all(reads)).unwrap_or(strips)
+}
+
+/// `ours`, or `text` where `ours` does not read on one of `surfaces` and `text` reads better there.
+pub(crate) fn caption(ours: Color32, text: Color32, surfaces: &[Color32]) -> Color32 {
+    let worst = |ink: Color32| surfaces.iter().map(|bg| contrast_ratio(ink, *bg)).fold(f32::MAX, f32::min);
+    if worst(ours) < 4.5 && worst(text) > worst(ours) { text } else { ours }
+}
+
 /// `theme` resolved for `mode`: the table's values with each [`SEMANTIC`] field taken from the resolved tokens, and
 /// the contrast pairs below their minimum ([`crate::look::failing_pairs`]).
 fn resolve_palette(theme: &ThemeDef, mode: Mode) -> (Tokens, Vec<craft_theme::ContrastCheck>) {
@@ -1237,6 +1274,16 @@ fn resolve_palette(theme: &ThemeDef, mode: Mode) -> (Tokens, Vec<craft_theme::Co
         let accent = composite(t.accent, t.panel_bg);
         let pages = [t.panel_bg, t.panel_bg2];
         t.accent_dark = dark_accent(accent, if mode == Mode::Light { &pages } else { &[] });
+    }
+    if t.panel_bg != table.panel_bg {
+        let strips = strips_beside(t.panel_bg, table.panel_bg, [table.strip_bg, table.strip_selected, table.strip_section]);
+        [t.strip_bg, t.strip_selected, t.strip_section] = readable_strips(strips, t.text_dim, t.panel_bg);
+    }
+    t.menu_bar = beside(t.toolbar_bg, table.toolbar_bg, table.menu_bar);
+    // The captions have no token the look sets either: they take the text's colour where a picked surface hides them.
+    if [t.panel_bg, t.panel_bg2] != [table.panel_bg, table.panel_bg2] {
+        t.header_text = caption(t.header_text, t.text, &[t.panel_bg2]);
+        t.section_label = caption(t.section_label, t.text, &[t.panel_bg2, t.strip_section]);
     }
     let failing = crate::look::failing_pairs(&resolved);
     (t, failing)
@@ -1627,6 +1674,18 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn the_selected_strip_stands_out_on_a_white_and_a_black_panel() {
+        for (mode, own, panel) in [(Mode::Dark, Tokens::DARK, 255), (Mode::Light, Tokens::LIGHT, 0)] {
+            let mut look = crate::look::CustomLook::default();
+            look.set(mode, ColorToken::SurfacePanel, Some(Color32::from_gray(panel)));
+            look.set(mode, ColorToken::TextMuted, Some(Color32::from_gray(255 - panel)));
+            let t = resolve_palette(&crate::look::theme_with(builtin_theme(), &look), mode).0;
+            let step = |a: Color32, b: Color32| (0..3).map(|i| a[i].abs_diff(b[i])).max();
+            assert_eq!(step(t.strip_bg, t.strip_selected), step(own.strip_bg, own.strip_selected), "{mode:?}");
+        }
+    }
+
+    #[test]
     fn test_palette_lock_is_reentrant_and_excludes_other_threads() {
         // Regression for the parallel-run flakes: the process-wide palette must be owned for a
         // whole test, re-entrant on the owning thread (so `SoundApp::new` can take it too), and
@@ -1682,6 +1741,59 @@ mod tests {
         let theme = builtin_theme();
         assert_eq!(resolve_palette(&theme, Mode::Dark).0, Tokens::DARK);
         assert_eq!(resolve_palette(&theme, Mode::Light).0, Tokens::LIGHT);
+    }
+
+    #[test]
+    fn the_mixer_and_the_menu_bar_follow_the_picked_surfaces() {
+        for (mode, own) in [(Mode::Dark, Tokens::DARK), (Mode::Light, Tokens::LIGHT)] {
+            let with = |token, color| {
+                let mut look = crate::look::CustomLook::default();
+                look.set(mode, token, Some(color));
+                resolve_palette(&crate::look::theme_with(builtin_theme(), &look), mode).0
+            };
+            let greener = |c: Color32, than: Color32| c.g() > than.g() && c.r() < than.r() && c.b() < than.b();
+            let green = Color32::from_rgb(own.panel_bg.r() - 30, own.panel_bg.g() + 30, own.panel_bg.b() - 30);
+            let t = with(ColorToken::SurfacePanel, green);
+            for (new, old) in [(t.strip_bg, own.strip_bg), (t.strip_section, own.strip_section), (t.strip_selected, own.strip_selected)] {
+                assert!(greener(new, old), "{mode:?}: a strip stayed {new:?}");
+            }
+            assert_ne!(t.strip_bg, t.strip_selected, "{mode:?}: the selected strip still differs");
+            let green = Color32::from_rgb(own.toolbar_bg.r() - 20, own.toolbar_bg.g() + 20, own.toolbar_bg.b() - 20);
+            assert!(greener(with(ColorToken::SurfaceChrome, green).menu_bar, own.menu_bar), "{mode:?}: the menu bar stayed");
+        }
+    }
+
+    #[test]
+    fn captions_and_strip_numbers_read_wherever_the_picked_text_reads() {
+        for mode in [Mode::Dark, Mode::Light] {
+            for (panel, raised, text) in
+                [([102; 3], [110; 3], [255; 3]), ([243, 227, 195], [251, 240, 216], [51, 34, 15]), ([7, 4, 15], [18, 10, 36], [216, 255, 216])]
+            {
+                let mut look = crate::look::CustomLook::default();
+                let picks = [
+                    (ColorToken::SurfacePanel, panel),
+                    (ColorToken::SurfaceRaised, raised),
+                    (ColorToken::TextNormal, text),
+                    (ColorToken::TextMuted, text),
+                ];
+                for (token, color) in picks {
+                    look.set(mode, token, Some(rgb(color)));
+                }
+                let t = resolve_palette(&crate::look::theme_with(builtin_theme(), &look), mode).0;
+                let top = |c| crate::widgets::shade(c, crate::mix_window::BODY_SHADE);
+                let pairs = [
+                    ("panel title", t.header_text, t.panel_bg2),
+                    ("strip caption", t.section_label, t.strip_section),
+                    ("column title", t.section_label, t.panel_bg2),
+                    ("strip number", t.text_dim, top(t.strip_bg)),
+                    ("selected strip number", t.text_dim, top(t.strip_selected)),
+                ];
+                for (what, ink, on) in pairs {
+                    let ratio = contrast_ratio(ink, on);
+                    assert!(ratio >= 4.5, "{mode:?}, {what}: {ink:?} on {on:?} is {ratio:.2}");
+                }
+            }
+        }
     }
 
     #[test]

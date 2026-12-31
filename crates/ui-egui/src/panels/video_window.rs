@@ -262,7 +262,11 @@ fn status(app: &SoundApp, ui: &mut egui::Ui, p: &Picture, slot: Rect, row_reason
     if text.is_empty() || slot.width() <= 0.0 || row_reason.is_some_and(|why| why == crate::localization::text(&text)) {
         return;
     }
-    let (font, color) = status_style();
+    let (font, _) = status_style();
+    // A window of its own is painted like a panel, the one inside SoundCraft like a raised panel.
+    let t = crate::theme::Tokens::current();
+    let behind = if app.ui.video_separate { t.panel_bg } else { t.panel_bg2 };
+    let color = crate::theme::caption(t.text_dim, t.text, &[behind]);
     let mut slot = ui.new_child(egui::UiBuilder::new().max_rect(slot).layout(egui::Layout::left_to_right(egui::Align::Center)));
     slot.add(egui::Label::new(egui::RichText::new(text).font(font).color(color)).truncate());
 }
