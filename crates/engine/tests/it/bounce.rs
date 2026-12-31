@@ -623,7 +623,8 @@ fn bounce_reserves_missing_media_case_variants() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-const PINNED: [[u32; 3]; 2] = [[0xc195_6706, 0xc093_0031, 0xc093_0031], [0xc162_e790, 0xbdcc_ccbf, 0xbdcc_ccbf]];
+// (LUFS, true peak, peak. A filter of 512 samples reads the true peaks as -4.39 and +0.10: the demo goes up to 24 kHz.)
+const PINNED: [[u32; 3]; 2] = [[0xc195_6706, 0xc090_c3e9, 0xc093_0031], [0xc162_e790, 0xbcf6_eb74, 0xbdcc_ccbf]];
 
 #[test]
 fn demo_bounce_levels_are_pinned() {
