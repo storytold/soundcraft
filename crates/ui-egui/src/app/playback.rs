@@ -549,7 +549,7 @@ impl SoundApp {
         // playback in any mode.
         let skipped_audio = self.skips_audio_punch();
         if skipped_audio && !midi_ready {
-            self.ui.status = crate::localization::text(PUNCH_RECORDING_OFF).into();
+            self.ui.say(crate::localization::text(PUNCH_RECORDING_OFF).into());
             return;
         }
         let audio_tracks = audio_tracks && !skipped_audio;
@@ -623,10 +623,20 @@ impl SoundApp {
                 self.ui.say(why);
             }
         }
+        // What was said about the tracks left out stays on the status line beside the MIDI-only message.
+        let refused_said = if refused.is_empty() { None } else { Some(self.ui.status.clone()) };
         if already_playing {
             self.begin_midi_take(None);
         }
         self.begin_recording(takes, asked);
+        if skipped_audio {
+            // The pass records MIDI only: the audio tracks were not punched in.
+            let midi_only = crate::localization::text(PUNCH_RECORDING_MIDI_ONLY);
+            self.ui.say(match refused_said {
+                Some(said) => format!("{said} {midi_only}"),
+                None => midi_only.into(),
+            });
+        }
     }
 
     /// Whether a Record now leaves the record-enabled audio tracks out: audio punches in on the
@@ -694,9 +704,6 @@ impl SoundApp {
             self.record_heard_lag = self.player.as_ref().map_or(0, |p| p.heard_lag(rate));
             self.punch = None;
             self.plan_recording(takes, None);
-            if skipped_audio {
-                self.ui.status = crate::localization::text(PUNCH_RECORDING_MIDI_ONLY).into();
-            }
             return;
         }
         let PassFromStop { from, end, looped, punch } = self.pass_from_stop(asked);
@@ -7902,6 +7909,7 @@ mod tests {
             assert!(app.take_plan.is_none(), "{mode:?}: nothing armed for a take");
             assert!(app.is_playing(), "{mode:?}: playback goes on");
             assert!(app.ui.status.contains("Punch Recording"), "{mode:?}: {}", app.ui.status);
+            assert_eq!(app.ui.announcement, app.ui.status, "{mode:?}: screen readers hear it");
         }
     }
 
@@ -7946,6 +7954,31 @@ mod tests {
         assert!(app.engine.transport.recording);
         assert!(app.take_plan.as_ref().is_some_and(|p| p.takes.is_empty()), "no audio take is armed");
         assert!(app.ui.status.contains("only the MIDI tracks"), "{}", app.ui.status);
+        assert_eq!(app.ui.announcement, app.ui.status, "screen readers hear it");
+    }
+
+    /// A track that would record its own output is named when the pass is MIDI-only too: the
+    /// MIDI-only message comes beside the warning and does not replace it.
+    #[test]
+    fn the_midi_only_message_keeps_the_warning_about_a_track_that_cannot_be_recorded() {
+        let mut app = playing_with_armed("midi");
+        let mut armed_audio = |name: &str, looped: bool| {
+            let id = app.run("track.new", json!({"name": name, "format": "mono"})).unwrap()["tracks"][0].clone();
+            if looped {
+                app.run("track.input", json!({"tracks": [id], "input": "Mix", "create_bus": true})).unwrap();
+                app.run("track.output", json!({"tracks": [id], "output": "Mix"})).unwrap();
+            }
+            app.run("mix.record_arm", json!({"tracks": [id], "value": true})).unwrap();
+        };
+        armed_audio("Own", true);
+        armed_audio("Plain", false);
+        app.engine.transport_requests.push(TransportRequest::Record);
+        app.handle_transport(1.0 / 60.0);
+        assert!(app.engine.transport.recording, "{}", app.ui.status);
+        assert!(app.take_plan.as_ref().is_some_and(|p| p.takes.is_empty()), "no audio take is armed");
+        assert!(app.ui.status.contains("“Own” can't record “Mix”"), "{}", app.ui.status);
+        assert!(app.ui.status.contains("only the MIDI tracks"), "{}", app.ui.status);
+        assert_eq!(app.ui.announcement, app.ui.status, "screen readers hear both");
     }
 
     /// Record Safe takes the track out of record at once, but an audio take under way is placed whole.

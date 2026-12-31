@@ -298,6 +298,20 @@ mod record_mode_tests {
         }
     }
 
+    /// A `value` that is not a boolean changes nothing for DestructivePunch, as it does for the Options
+    /// toggles of `toggle_flag`: only a missing one toggles.
+    #[test]
+    fn destructive_punch_refuses_a_value_that_is_not_a_boolean() {
+        let mut e = Engine::default();
+        e.execute("options.loop_record", &json!({"value": true})).unwrap();
+        for value in [json!("false"), json!(0), json!(null), json!("true")] {
+            assert!(e.execute("options.destructive_punch", &json!({"value": value})).is_err(), "{value}");
+            assert_eq!(record_mode_name(&e.session().edit), "loop", "{value}: the Record mode is as it was");
+            assert!(!e.session().edit.flag(DESTRUCTIVE_PUNCH), "{value}");
+        }
+        assert_eq!(e.execute("options.destructive_punch", &json!({})).unwrap()["record_mode"], "destructive_punch");
+    }
+
     /// `{value: false}` turns off that mode only; it never switches another mode off.
     #[test]
     fn turning_a_mode_off_leaves_the_others_alone() {
