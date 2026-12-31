@@ -74,7 +74,7 @@ fn a_pass_waiting_in_record_ready_counts_as_a_waiting_record() {
     }
 }
 
-/// The Record button says which tracks can't be recorded, as Record does.
+/// The Record button says which tracks can't be recorded, as Record does, unless it only disarms.
 #[test]
 fn record_ready_names_the_tracks_that_cannot_be_recorded() {
     let mut e = Engine::default();
@@ -86,6 +86,10 @@ fn record_ready_names_the_tracks_that_cannot_be_recorded() {
     assert!(ready["warnings"][0].as_str().is_some_and(|w| w.contains("Vox")), "{ready}");
     e.transport_requests.clear();
     assert_eq!(ready, e.execute("transport.record", &json!({})).unwrap());
+    // Pressed again from stop it only disarms: nothing to warn about.
+    e.transport_requests.clear();
+    e.execute("transport.record_ready", &json!({})).unwrap();
+    assert_eq!(e.execute("transport.record_ready", &json!({})).unwrap(), json!({}));
 }
 
 /// Half-Speed is refused in Record Ready, judged by the requests still waiting: a Record button queued before it

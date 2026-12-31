@@ -2620,12 +2620,12 @@ impl Engine {
 
     /// Whether a take runs once the requests already waiting for the host have run. A Play or Space
     /// in Record Ready (on now, or turned on by a Record button waiting before it) starts one.
-    pub(crate) fn records_on(&self) -> bool {
+    pub fn records_on(&self) -> bool {
         self.after_requests().0
     }
 
     /// Whether the transport is in Record Ready once the requests already waiting for the host have run.
-    pub(crate) fn record_ready_on(&self) -> bool {
+    pub fn record_ready_on(&self) -> bool {
         self.after_requests().1
     }
 

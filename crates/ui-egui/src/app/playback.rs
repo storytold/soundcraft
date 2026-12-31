@@ -560,7 +560,8 @@ impl SoundApp {
     }
 
     /// `transport.record` is refused while a bounce renders or a session is being read, before it gets here. The
-    /// Record buttons, and Play in Record Ready, are refused here: the same words, and Record Ready stays as it is.
+    /// Record buttons (from stop or while playing), and Play in Record Ready, are refused here: the same words, and
+    /// Record Ready stays as it is.
     fn refuse_while_bouncing_or_opening(&mut self) -> bool {
         let why = if crate::bounce::under_way(self) {
             crate::bounce::before_recording()
@@ -2703,6 +2704,10 @@ impl SoundApp {
                 self.stop_play();
             }
         } else {
+            // `transport.record` was refused before it got here; the Record buttons are refused now.
+            if r == TransportRequest::RecordReady && self.refuse_while_bouncing_or_opening() {
+                return;
+            }
             let asked = match r {
                 TransportRequest::RecordInto(sel) => Some(sel),
                 _ => None,
