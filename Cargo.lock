@@ -172,6 +172,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "allocation-counter"
+version = "0.8.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "beb9e990c0a33699f1984d85a6abead615ccc72dd8130bf3e15dcabe2ca149c9"
+
+[[package]]
 name = "allocator-api2"
 version = "0.2.21"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2898,6 +2904,18 @@ checksum = "8be9f3dfaaffdae2972880079a491a1a8bb7cbed0b8dd7a347f668b4150a3b93"
 dependencies = [
  "event-listener",
  "pin-project-lite",
+]
+
+[[package]]
+name = "exacl"
+version = "0.13.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8de9e551ced9d700a31dacb8b168129640240fcd7a279a3fa4d59608b84ebcae"
+dependencies = [
+ "bitflags 2.13.2",
+ "log",
+ "scopeguard",
+ "uuid",
 ]
 
 [[package]]
@@ -6562,6 +6580,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
 
 [[package]]
+name = "signal-hook"
+version = "0.4.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "49f7447afd772ca79ad17ae0a3972a6b0df0cb4b80990fd82707593e9e012a74"
+dependencies = [
+ "libc",
+ "signal-hook-registry",
+]
+
+[[package]]
 name = "signal-hook-registry"
 version = "1.4.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6845,6 +6873,7 @@ dependencies = [
  "same-file",
  "serde",
  "serde_json",
+ "signal-hook",
  "soundcraft-automation",
  "soundcraft-clap-host",
  "soundcraft-dsp",
@@ -6881,6 +6910,7 @@ dependencies = [
  "craft-score",
  "craft-scraft-format",
  "craft-xml",
+ "exacl",
  "icu_normalizer",
  "image",
  "log",
@@ -6904,6 +6934,7 @@ dependencies = [
  "soundcraft-vst3-host",
  "tempfile",
  "thiserror 2.0.24",
+ "web-time",
  "winsafe",
  "zip",
 ]
@@ -6966,6 +6997,7 @@ dependencies = [
 name = "soundcraft-playback"
 version = "0.21.0"
 dependencies = [
+ "allocation-counter",
  "asio-sys",
  "coreaudio-rs",
  "cpal",
@@ -6999,6 +7031,7 @@ name = "soundcraft-ui-egui"
 version = "0.21.0"
 dependencies = [
  "chrono",
+ "craft-aaf",
  "craft-audio",
  "craft-automation",
  "craft-behavior",

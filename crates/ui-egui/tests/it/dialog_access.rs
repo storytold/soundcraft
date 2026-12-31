@@ -37,6 +37,29 @@ fn ask(h: &mut Harness<'_, SoundApp>, then: &str) {
 }
 
 #[test]
+fn escape_cancels_a_file_dialog_with_the_keyboard_in_a_field() {
+    for (command, role, field) in [
+        ("session.save_as", Role::TextInput, "File path"),
+        ("session.open", Role::TextInput, "File path"),
+        ("session.save_template", Role::TextInput, "File path"),
+        ("file.import_audio", Role::TextInput, "File path"),
+        ("file.import_midi", Role::TextInput, "File path"),
+        ("file.bounce_mix", Role::TextInput, "File"),
+        ("file.bounce_mix", Role::SpinButton, "Custom"),
+    ] {
+        let mut h = harness();
+        let app = h.state_mut();
+        assert!(app.dialogs.open_for_command(&app.engine, command));
+        h.run_steps(5);
+        h.get_by_role_and_label(role, field).focus();
+        h.run_steps(3);
+        h.key_press(Key::Escape);
+        h.run_steps(3);
+        assert_eq!(h.state().dialogs.open_name(), None, "{command}: {field}");
+    }
+}
+
+#[test]
 fn a_question_takes_the_focus_keeps_tab_inside_and_gives_the_focus_back() {
     let mut h = harness();
     h.get_by_label("SHUFFLE").focus();
@@ -108,4 +131,21 @@ fn a_list_in_a_dialog_can_be_used_from_the_keyboard() {
     h.run_steps(3);
     let Some(Dialog::Bounce { bit_depth, .. }) = &h.state().dialogs.open else { panic!("the dialog stays open") };
     assert_ne!(bit_depth, "24", "the item was chosen");
+    let chosen = bit_depth.clone();
+    let picker = h.get_by_role_and_label(Role::ComboBox, "Bit Depth");
+    assert_eq!(picker.accesskit_node().data().is_expanded(), Some(false), "Enter closes the list");
+    assert!(picker.accesskit_node().is_focused(), "the picker gets the focus back");
+    h.key_press(Key::Space);
+    h.run_steps(4);
+    assert_eq!(h.get_by_role_and_label(Role::ComboBox, "Bit Depth").accesskit_node().data().is_expanded(), Some(true), "Space reopens it");
+    h.key_press(Key::Escape);
+    h.run_steps(3);
+    let Some(Dialog::Bounce { bit_depth, .. }) = &h.state().dialogs.open else { panic!("Escape closes only the list") };
+    assert_eq!(bit_depth, &chosen);
+    let picker = h.get_by_role_and_label(Role::ComboBox, "Bit Depth");
+    assert_eq!(picker.accesskit_node().data().is_expanded(), Some(false));
+    assert!(picker.accesskit_node().is_focused(), "Escape returns focus to the picker");
+    h.key_press(Key::Escape);
+    h.run_steps(3);
+    assert!(h.state().dialogs.open.is_none(), "a second Escape closes the dialog");
 }

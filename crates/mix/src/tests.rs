@@ -782,6 +782,26 @@ fn short_fades_and_close_gain_points_play_as_drawn() {
 }
 
 #[test]
+fn bent_fades_play_as_drawn_at_every_length() {
+    use soundcraft_model::{Fade, FadeShape};
+    let (mut s, t) = session_with_dc(1.0, 48_000);
+    for shape in FadeShape::ALL {
+        for (len, curvature) in [(600, 0.3), (2400, 1.0), (2400, -1.0), (2400, 0.6), (9000, 1.0), (9000, -1.0), (24_000, 1.0)] {
+            let fade = Fade { len, shape, curvature };
+            let c = &mut s.track_mut(t).unwrap().playlist_mut().unwrap().clips[0];
+            (c.fade_in, c.fade_out) = (fade, fade);
+            let clip = c.clone();
+            for block in [512, 100] {
+                let out = render_range(&s, Range::new(0, 48_000), block);
+                let off =
+                    out[0].iter().enumerate().map(|(k, v)| (v - clip.gain_at(k as i64) * std::f32::consts::FRAC_1_SQRT_2).abs()).fold(0.0, f32::max);
+                assert!(off < 7e-3, "{fade:?}, block {block}: up to {off} off the curve");
+            }
+        }
+    }
+}
+
+#[test]
 fn sends_feed_aux_via_bus() {
     let (mut s, t) = session_with_dc(0.5, 4800);
     let bus = s.add_bus("Verb", ChannelFormat::Stereo);
@@ -10090,24 +10110,157 @@ fn the_master_meter_shows_the_gain_reduction_of_its_inserts() {
     assert_eq!(shown(master, true), 0.0, "bypassed");
 }
 
+/// The one that turns down less comes second, so it can't be mistaken for the strip's own reading.
 #[test]
-fn a_master_made_inactive_shows_no_level_and_no_gain_reduction() {
-    let (mut s, _) = session_with_dc(0.9, 48_000);
+fn each_insert_shows_its_own_gain_reduction() {
+    let (mut s, t) = session_with_dc(0.9, 48_000);
     let master = s.add_track(TrackKind::Master, ChannelFormat::Stereo, None);
-    let mut compressor = Insert::new("compressor");
-    compressor.params.insert("threshold".into(), -40.0);
-    compressor.params.insert("ratio".into(), 10.0);
-    s.track_mut(master).unwrap().mixer.inserts[0] = Some(compressor);
+    let compressor = |threshold: f32| {
+        let mut ins = Insert::new("compressor");
+        ins.params.insert("threshold".into(), threshold);
+        ins.params.insert("ratio".into(), 2.0);
+        ins
+    };
+    for on in [t, master] {
+        for id in [t, master] {
+            let inserts = &mut s.track_mut(id).unwrap().mixer.inserts;
+            (inserts[1], inserts[3]) = if id == on { (Some(compressor(-40.0)), Some(compressor(-24.0))) } else { (None, None) };
+        }
+        let mut eng = MixEngine::new(48_000.0, 512);
+        let mut out = vec![vec![0.0f32; 512]; 2];
+        let mut shown = |s: &Session| {
+            for block in 0..40 {
+                eng.render(s, block * 512, 512, &mut out);
+            }
+            (eng.meters[&on].gain_reduction_db, eng.meters[&on].insert_gain_reduction_db)
+        };
+        let (strip, each) = shown(&s);
+        assert!(each[1] > each[3] + 1.0 && each[3] > 1.0, "{each:?}");
+        assert_eq!(strip, each[1], "the strip shows its first");
+        assert!(each.iter().enumerate().all(|(slot, db)| matches!(slot, 1 | 3) || *db == 0.0), "{each:?}");
+
+        s.track_mut(on).unwrap().mixer.inserts[1].as_mut().unwrap().bypass = true;
+        let (strip, each) = shown(&s);
+        assert!(each[1] == 0.0 && each[3] > 1.0, "the first is bypassed: {each:?}");
+        assert_eq!(strip, each[3]);
+    }
+}
+
+/// Only a watched insert is measured, and watching it changes no sample.
+#[test]
+fn a_watched_insert_shows_the_level_before_and_after_it() {
+    let (mut s, t) = session_with_dc(0.02, 48_000);
+    let master = s.add_track(TrackKind::Master, ChannelFormat::Stereo, None);
+    for id in [t, master] {
+        for slot in [1, 3] {
+            let mut makeup = Insert::new("compressor");
+            makeup.params.insert("threshold".into(), 0.0);
+            makeup.params.insert("makeup".into(), 6.0);
+            s.track_mut(id).unwrap().mixer.inserts[slot] = Some(makeup);
+        }
+    }
+    let play = |eng: &mut MixEngine, s: &Session| {
+        let mut out = vec![vec![0.0f32; 512]; 2];
+        (0..20).flat_map(|block| (eng.render(s, block * 512, 512, &mut out), out.concat()).1).collect::<Vec<f32>>()
+    };
+    let plain = play(&mut MixEngine::new(48_000.0, 512), &s);
+    for on in [t, master] {
+        let mut eng = MixEngine::new(48_000.0, 512);
+        // The window can be open before playback has the track.
+        eng.watch_inserts(on, 1 << 3);
+        assert_eq!(play(&mut eng, &s), plain, "it sounds the same");
+        let levels = eng.meters[&on].insert_levels;
+        for (before, after) in levels[3].before.into_iter().zip(levels[3].after) {
+            let gain = 20.0 * (after / before).log10();
+            assert!(before > 0.0 && (gain - 6.0).abs() < 0.1, "{before} {after}");
+        }
+        let silent = InsertLevels::default();
+        assert!(levels.iter().enumerate().all(|(slot, l)| slot == 3 || *l == silent), "{levels:?}");
+        let other = if on == t { master } else { t };
+        assert_eq!(eng.meters[&other].insert_levels, [silent; soundcraft_model::INSERT_SLOTS]);
+
+        let mut wider = s.clone();
+        wider.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+        play(&mut eng, &wider);
+        assert_ne!(eng.meters[&on].insert_levels[3], silent, "still watched after an edit");
+        wider.track_mut(on).unwrap().mixer.inserts[3].as_mut().unwrap().bypass = true;
+        play(&mut eng, &wider);
+        let passed = eng.meters[&on].insert_levels[3];
+        assert!(passed.before[0] > 0.0 && passed.before == passed.after, "bypassed, the sound goes past it: {passed:?}");
+        eng.watch_inserts(on, 1 << 1);
+        play(&mut eng, &wider);
+        assert_ne!(eng.meters[&on].insert_levels[1], silent, "another window");
+        eng.watch_inserts(on, 0);
+        play(&mut eng, &wider);
+        assert_eq!(eng.meters[&on].insert_levels, [silent; soundcraft_model::INSERT_SLOTS], "closed");
+    }
+}
+
+/// A limiter, gate or de-esser reads as much as it really takes off, beside another of its kind that does nothing, on
+/// whichever channel the sound is.
+#[test]
+fn a_limiter_gate_and_de_esser_each_show_their_own_levels_and_gain_reduction() {
+    // The plugin, the level and pitch it hears, how it is set to work and to rest, and its gain apart from the reduction.
+    type Case = (&'static str, f32, f32, &'static [(&'static str, f32)], &'static [(&'static str, f32)], f32);
+    let cases: [Case; 3] = [
+        ("maximizer", 0.5, 1_000.0, &[("threshold", -12.0), ("ceiling", -6.0)], &[("ceiling", 0.0)], 12.0),
+        ("expander_gate", 0.01, 1_000.0, &[("threshold", -20.0), ("range", 15.0), ("release", 5.0)], &[("threshold", -80.0)], 0.0),
+        ("de_esser", 0.5, 12_000.0, &[("threshold", -30.0), ("range", 9.0), ("freq", 3_000.0)], &[("threshold", 0.0)], 0.0),
+    ];
+    for (plugin, level, pitch, works, rests, drive) in cases {
+        for (format, loud) in [(ChannelFormat::Mono, 0), (ChannelFormat::Stereo, 1), (ChannelFormat::Surround51, 4)] {
+            let mut s = Session::default();
+            let t = s.add_track(TrackKind::Audio, format, None);
+            let tone: Vec<f32> = (0..48_000).map(|i| level * (std::f32::consts::TAU * pitch * i as f32 / 48_000.0).sin()).collect();
+            let channels = (0..format.channels()).map(|c| if c == loud { tone.clone() } else { vec![0.0; tone.len()] }).collect();
+            s.pool.insert(SourceId(901), Arc::new(SourceAudio::new(AudioBuffer { sample_rate: 48_000, channels })));
+            let id = s.new_clip_id();
+            let track = s.track_mut(t).unwrap();
+            track.playlist_mut().unwrap().clips.push(Clip::audio(id, "tone", SourceId(901), 0, 0, 48_000));
+            for (slot, params) in [(1, rests), (2, works)] {
+                let mut insert = Insert::new(plugin);
+                insert.params.extend(params.iter().map(|(k, v)| ((*k).to_owned(), *v)));
+                track.mixer.inserts[slot] = Some(insert);
+            }
+            let mut eng = MixEngine::new(48_000.0, 512);
+            eng.watch_inserts(t, 0b110);
+            let mut out = vec![vec![0.0f32; 512]; 2];
+            for block in 0..60 {
+                eng.render(&s, block * 512, 512, &mut out);
+            }
+            let m = &eng.meters[&t];
+            let gain = |slot: usize| {
+                let [before, after] = [m.insert_levels[slot].before, m.insert_levels[slot].after].map(|p| p[0].max(p[1]));
+                20.0 * (after / before).log10()
+            };
+            let taken = m.insert_gain_reduction_db;
+            assert!(taken[2] > 4.0 && (drive - taken[2] - gain(2)).abs() < 0.5, "{plugin}, {format:?}: {taken:?}, {}", gain(2));
+            assert!(taken[1] < 1e-6 && gain(1).abs() < 0.1, "{plugin} at rest, {format:?}: {taken:?}, {}", gain(1));
+        }
+    }
+}
+
+#[test]
+fn a_track_or_master_made_inactive_shows_no_level_and_no_gain_reduction() {
+    let (mut s, track) = session_with_dc(0.9, 48_000);
+    let master = s.add_track(TrackKind::Master, ChannelFormat::Stereo, None);
     let mut eng = MixEngine::new(48_000.0, 512);
     let mut out = vec![vec![0.0f32; 512]; 2];
-    let mut shown = |s: &Session| {
-        eng.render(s, 0, 512, &mut out);
-        (eng.meters[&master].peak[0], eng.meters[&master].gain_reduction_db)
-    };
-    let (peak, reduction) = shown(&s);
-    assert!(peak > 0.0 && reduction > 0.0, "{peak} {reduction}");
-    s.track_mut(master).unwrap().inactive = true;
-    assert_eq!(shown(&s), (0.0, 0.0));
+    for on in [master, track] {
+        let mut compressor = Insert::new("compressor");
+        compressor.params.insert("threshold".into(), -40.0);
+        compressor.params.insert("ratio".into(), 10.0);
+        s.track_mut(on).unwrap().mixer.inserts[0] = Some(compressor);
+        let mut shown = |s: &Session| {
+            eng.render(s, 0, 512, &mut out);
+            let m = &eng.meters[&on];
+            [m.peak[0], m.gain_reduction_db, m.insert_gain_reduction_db[0]]
+        };
+        let playing = shown(&s);
+        assert!(playing.iter().all(|v| *v > 0.0), "{playing:?}");
+        s.track_mut(on).unwrap().inactive = true;
+        assert_eq!(shown(&s), [0.0; 3]);
+    }
 }
 
 /// A surround mix folded onto a stereo main device plays on that device's two outputs only, so a

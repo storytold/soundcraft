@@ -159,7 +159,7 @@ A save (`session.save`, `session.save_as`, `session.save_copy`, `session.save_te
 
 When other transport requests are waiting (a `transport.play` sent just before, say), the reply is `{"result": "queued", reason}`: the cancel runs after them, its outcome is not reported, and its deletion does not make that path check, just as when the key is pressed in the app.
 
-A track preset (`track.save_preset`) holds no audio. For the sampler's sample (`sample`) and the impulse response of the IR Reverb in each insert slot (`insert_samples`, one entry per slot, `null` where there is none) it keeps the name, the length, the channel count and a fingerprint of the samples; `file` has the same for the audio file at its own rate, where that is known, so that a session at another rate finds it too. `track.load_preset` looks for that audio among the sources of the open session, whatever their names or ids. What it doesn't find is left out: the plugin loads with its settings, `missing_samples` has the names, and `warning` says what to load again. An older preset without these entries has only the source ids of the session that saved it, which are never used: the plugin loads without that audio, with `unverified_sample: true`.
+A track preset (`track.save_preset`) holds no audio. For the sampler's sample (`sample`) and the impulse response of the IR Reverb in each insert slot (`insert_samples`, one entry per slot, `null` where there is none) it keeps the name, the length, the channel count and a fingerprint of the samples; `file` has the same for the audio file at its own rate, where that is known, so that a session at another rate finds it too. `track.load_preset` looks for that audio among the sources of the open session, whatever their names or ids. What it doesn't find is left out: the plugin loads with its settings, `missing_samples` has the names, and `warning` says what to load again. An older preset without these entries has only the source ids of the session that saved it, which are never used by themselves: the plugin loads without that audio, with `unverified_sample: true`. Where the open session has audio under such an id, `session_sources` lists it (`[{source, name}]`); if it is the right audio, load the preset again with those ids in `use_sources`. In the window, Load Track Preset asks that question.
 
 In the window, `options.low_latency_monitoring` also answers with `direct_monitoring`: whether the audio interface, and not SoundCraft, plays the monitored inputs now. It is `false` when no input is open, and when the input and the output aren't known to be one interface.
 
@@ -239,9 +239,10 @@ after a frame's drain paints SoundCraft's own painting and egui's widgets in tha
 craft-ui's widgets from the next frame.
 
 `ui.plugin_skin {"plugin":"eq_7band","skin":"metal"}` sets how every window of that built-in plugin looks: `flat`,
-`stock`, `metal` or `hardware`, or `preferences` to take the plugin's own skin away. Without `plugin` it sets the skin of
-the plugins without one of their own, and without `skin` it only reads. It returns `{"plugin","skin","same_as_preferences"}`,
-or `{"skin"}` without `plugin`. The choice is saved with the settings, not in the session.
+`stock`, `metal` or `hardware`, or `preferences` to take the plugin's own skin away. EQ 7-Band (`eq_7band`) and the
+Compressor (`compressor`) have skins. Without `plugin` it sets the skin of the plugins without one of their own, and
+without `skin` it only reads. It returns `{"plugin","skin","same_as_preferences"}`, or `{"skin"}` without `plugin`. The
+choice is saved with the settings, not in the session.
 
 `view.scroll_into_view {"track":"Bass"}` (a track id or name; without it, the first selected
 track) brings the track to the top of the Edit window and the left of the Mix window, the same as
@@ -291,7 +292,11 @@ opens a kept window instead, which stays open while the reusable one changes. A 
 is already open brings that window to the front. `slot` is the insert number from 0, its letter,
 or `"instrument"`. `window.plugin_close {"track","slot"}` closes a window. `window.plugin_keep
 {"track","slot","kept"}` switches an open window between kept and reusable, as the Keep this
-window toggle does; making one reusable makes the old reusable window kept. Each reply gives the
+window toggle does; making one reusable makes the old reusable window kept.
+`window.plugin_ask_again {"track","slot"}` asks a plugin for its settings again after SoundCraft
+once stopped responding on it; until then a command that saves, renders or moves it uses the last
+ones known and names it in the reply's `unread_plugin_settings`. Once its window was opened, a move or
+a new track width is refused instead, as its newest settings would be lost. Each reply gives the
 slot's `window` (`"reusable"`, `"kept"` or null) and every open window in `windows`. These are
 the window's own commands: `soundcraft-cli run` and a headless MCP session answer that they need
 the open SoundCraft window. (`transport.play` and `transport.record` work there with `seconds`; see

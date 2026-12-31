@@ -296,6 +296,10 @@ impl MeterSnapshot {
 /// Plugin states read from the live instances: `(track, slot or INSTRUMENT_SLOT, state)`.
 pub type PluginStates = Vec<(TrackId, usize, Vec<u8>)>;
 
+/// How [`Player::update_session_with`] reads the settings of the live plugin in a slot: given the slot and the read
+/// itself, which the plugin can hold up for good. `None` keeps those the session has.
+pub type ReadState<'a> = &'a mut dyn FnMut((TrackId, usize), &mut dyn FnMut() -> Option<Vec<u8>>) -> Option<Vec<u8>>;
+
 /// Per plugin slot `(track, slot or INSTRUMENT_SLOT)`, the generation of the state the session
 /// holds for it (absent = 0), as the engine keeps them: a slot whose generation is not the one its
 /// live instance was made for gets a new instance from the stored state.
@@ -350,6 +354,8 @@ enum Cmd {
     Forget(Vec<TrackId>),
     /// Bands held soloed for listening, outside the session (see [`soundcraft_mix::BandAudition`]).
     Auditions(Auditions),
+    /// Measure the level before and after these inserts (see [`MixEngine::watch_inserts`]).
+    WatchInserts(TrackId, u32),
     /// Start the loudness measurement of the main mix again from nothing.
     ResetLoudness,
     /// A plugin may have left the session's value of this parameter: it gets that value again.
@@ -1301,7 +1307,7 @@ impl Player {
     /// given to its slot on purpose, which `gens` (the engine's) tells from a live instance's own
     /// state read back. Call on the UI thread.
     pub fn update_session(&self, s: Arc<Session>, gens: &StateGenerations) {
-        let _ = self.send_session(s, gens, None, false);
+        let _ = self.send_session(s, gens, None, false, &mut |_, read| read());
     }
 
     /// [`Player::update_session`], with the auditions that changed with it (`Some`). The callback
@@ -1309,9 +1315,10 @@ impl Player {
     /// moved while it is auditioned). False when the output is gone or failed: the player then keeps the instances it
     /// has, so what it says about them ([`Player::state_refused`]) isn't about `s`. On a thread that takes turns
     /// ([`soundcraft_dsp::load_turn`]) it makes one third-party plugin of several, and the next calls make the others
-    /// ([`Player::waiting_plugins`]).
-    pub fn update_session_with(&self, s: Arc<Session>, gens: &StateGenerations, auditions: Option<Auditions>) -> bool {
-        self.send_session(s, gens, auditions, true)
+    /// ([`Player::waiting_plugins`]). A plugin made again for a track's new width goes on from its settings of now, which
+    /// are read through `read`.
+    pub fn update_session_with(&self, s: Arc<Session>, gens: &StateGenerations, auditions: Option<Auditions>, read: ReadState<'_>) -> bool {
+        self.send_session(s, gens, auditions, true, read)
     }
 
     /// Another document is open now: its plugins take over from none of those here.
@@ -1330,7 +1337,7 @@ impl Player {
         side.waiting.iter().filter_map(|k| side.shadow.get(k)).map(|(id, ..)| id.clone()).collect()
     }
 
-    fn send_session(&self, s: Arc<Session>, gens: &StateGenerations, auditions: Option<Auditions>, by_turns: bool) -> bool {
+    fn send_session(&self, s: Arc<Session>, gens: &StateGenerations, auditions: Option<Auditions>, by_turns: bool, read: ReadState<'_>) -> bool {
         if self.output_released() || self.fault.gone.load(Ordering::Relaxed) || self.fault.failed.load(Ordering::Relaxed) {
             // Nothing would take the snapshot or its instances; they would pile up until the
             // player goes. A reconnect makes a new player for the current session. The editors
@@ -1347,7 +1354,7 @@ impl Player {
         {
             side.revision = self.sync_output.lock().unwrap_or_else(PoisonError::into_inner).configure(&s, &self.tx);
         }
-        side.publish_session(&self.tx, s, gens, auditions)
+        side.publish_session(&self.tx, s, gens, auditions, read)
     }
 
     /// The third-party plugins that didn't start as the session has them, of those the player was to start since the
@@ -1398,6 +1405,18 @@ impl Player {
         self.side().capture_states()
     }
 
+    /// The id of the plugin whose instance is live in this slot, which can be another than the session's until the player
+    /// has that session.
+    pub fn live_plugin(&self, track: TrackId, slot: usize) -> Option<String> {
+        self.side().shadow.get(&(track, slot)).map(|(id, ..)| id.clone())
+    }
+
+    /// The plugins with these ids never came back from giving their state: the player doesn't ask them for it by itself
+    /// when one is touched on a frozen track. [`Player::capture_states_of`] still does.
+    pub fn leave_alone(&self, ids: std::collections::BTreeSet<String>) {
+        self.side().left_alone = ids;
+    }
+
     /// As [`Player::capture_states`], also naming the slots whose live instance failed to give
     /// its state (their stored state may be out of date).
     pub fn capture_states_checked(&self) -> (PluginStates, Vec<(TrackId, usize)>) {
@@ -1415,6 +1434,11 @@ impl Player {
     /// started in them, like a preset that loads for a while, may still come.
     pub fn take_settled(&self) -> Vec<(TrackId, usize)> {
         self.side().take_settled()
+    }
+
+    /// The slots whose live plugins can be asked for their state ([`Player::capture_states_of_checked`]).
+    pub fn state_slots(&self) -> Vec<(TrackId, usize)> {
+        self.side().state_slots()
     }
 
     /// Reads the state of the plugins in `slots`.
@@ -1567,6 +1591,11 @@ impl Player {
     /// reports because of it don't count as edits.
     pub fn editor_show_param(&self, track: TrackId, slot: usize, id: &str, value: f32) -> bool {
         self.side().editor_show_param((track, slot), id, value)
+    }
+
+    /// Whether the plugin in this slot has an editor that shows the values it is given.
+    pub fn editor_shows_values(&self, track: TrackId, slot: usize) -> bool {
+        self.side().editors.get(&(track, slot)).is_some_and(|e| e.shows_host_values())
     }
 
     /// Sends the plugin in this slot the session's value of a parameter again, in case it changed it
@@ -1873,6 +1902,13 @@ impl Player {
         let mut side = self.side();
         side.seal_publication();
         let _ = self.tx.send(Cmd::Auditions(a));
+    }
+
+    /// Measure the level before and after these inserts of `track`, one bit per slot, until the next call for it;
+    /// 0 stops it (see [`MixEngine::watch_inserts`]). The readings come with the meters
+    /// ([`soundcraft_mix::StripMeter::insert_levels`]).
+    pub fn watch_inserts(&self, track: TrackId, slots: u32) {
+        let _ = self.tx.send(Cmd::WatchInserts(track, slots));
     }
 
     /// Start the loudness measurement of the main mix ([`MeterSnapshot::loudness`]) again from

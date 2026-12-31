@@ -587,8 +587,8 @@ impl Class for ConnProxy {
 }
 
 impl ConnProxy {
-    /// Delivers every queued message to the connected peer. Called on the main thread under
-    /// the link lock that keeps the plugin's objects alive, apart from the one connect-time
+    /// Delivers every queued message to the connected peer. Called on the main thread,
+    /// counted in the link's `calls`, which keeps the plugin's objects alive, apart from the one connect-time
     /// round before a new instance is visible anywhere else.
     pub(super) fn deliver(&self) {
         // Refusals are raised in the sender's `notify` (often the audio thread) but logged here,
@@ -617,7 +617,7 @@ impl ConnProxy {
             let as_sent = contents.and_then(|c| HostMessage::with(c).into_com());
             let m = as_sent.as_ref().unwrap_or(&message);
             // SAFETY: the peer's connection point lives while the instance does; the caller
-            // holds the link lock that guards that lifetime.
+            // counts this delivery with the link, which guards that lifetime.
             let r = unsafe { t.notify(m.as_ptr()) };
             // The sender cannot see this result — it already got its `kResultOk` for accepted-
             // for-dispatch back in `notify` — so a peer's refusal is at least diagnosable here.
