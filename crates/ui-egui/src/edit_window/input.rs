@@ -183,7 +183,14 @@ fn lane_menu_and_drops(app: &mut SoundApp, ui: &mut Ui, track: &Track, lane: Rec
         } else {
             let at = drag_snap(s, sample_at(s, tl, p.x).max(0), ui.input(|i| i.modifiers.command));
             let spot = Spot::source(s, source, track.id, at);
-            spot_or_run(app, spot);
+            let length = s.source(source).map_or(0, |f| i64::try_from(f.frames).unwrap_or(i64::MAX)).max(1);
+            // Shuffle makes room for the file and Spot asks first; the other modes put it over what lies there.
+            let covers = !matches!(s.edit.edit_mode, EditMode::Shuffle | EditMode::Spot);
+            if covers && app.would_cover_unshown_take(&[(track.id, Range::new(at, at.saturating_add(length)))]) {
+                super::drag::refuse_changed_drop(app);
+            } else {
+                spot_or_run(app, spot);
+            }
         }
     }
     // Outlined only where the file can land.
@@ -824,9 +831,13 @@ pub(super) fn midi_clip_span(s: &Session, track: TrackId, from: Samples, to: Sam
 }
 
 pub(super) fn new_midi_clip(app: &mut SoundApp, s: &Session, track: TrackId, from: Samples, to: Samples) {
-    if let Some(r) = midi_clip_span(s, track, from, to)
-        && let Ok(v) = app.run("midi.new_clip", json!({"track": track.0, "start": r.start, "end": r.end}))
-    {
+    let Some(r) = midi_clip_span(s, track, from, to) else { return };
+    // The new clip takes the place of what lies there.
+    if app.would_cover_unshown_take(&[(track, r)]) {
+        super::drag::refuse_changed_drop(app);
+        return;
+    }
+    if let Ok(v) = app.run("midi.new_clip", json!({"track": track.0, "start": r.start, "end": r.end})) {
         let _ = app.run("edit.select", json!({"clips": [v["clip"]]}));
     }
 }
@@ -862,7 +873,7 @@ fn clip_context_menu(app: &mut SoundApp, ui: &mut Ui, clip: Option<ClipId>) {
         ("Send to Back", "clip.send_to_back"),
     ] {
         if menu_button(ui, label, cmd, same_clips) {
-            let _ = app.run(cmd, target.clone());
+            let _ = crate::work::run(app, cmd, target.clone());
         }
     }
     // Split and join act on the edit selection, as their Edit menu items do; each is offered only

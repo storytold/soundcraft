@@ -276,9 +276,10 @@ pub(crate) fn shortcuts_held(app: &SoundApp) -> bool {
 }
 
 /// Whether Tab, or with `shift` Shift+Tab, has something to do in the focused session view: the shortcuts run and
-/// `edit.tab` has a stop ahead.
+/// `edit.tab` has a stop ahead, or may have one on a selected track once it has placed the take still being finished.
 pub(crate) fn tab_has_work(app: &SoundApp, shift: bool) -> bool {
-    !dialog_open(app) && soundcraft_engine::cmd::tab_stop_ahead(app.engine.session(), shift)
+    let s = app.engine.session();
+    !dialog_open(app) && (soundcraft_engine::cmd::tab_stop_ahead(s, shift) || app.finishing.is_some() && !s.edit.selected_tracks.is_empty())
 }
 
 #[derive(Clone, Default)]
