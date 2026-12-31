@@ -195,10 +195,10 @@ starts in, as **Event › Event Operations › Quantize…** counts it for a cli
 recording and a note that would leave the clip. Repeats of one pitch played one after another stay
 apart: when several would go to the same line only the nearest does, and a note ends by the time the
 next one starts. Notes of one pitch that sounded together may still share a line. **Event › MIDI
-Operations › Restore Performance…** puts the notes of the take back as they were played; do that
-before you trim or split the clip or record over part of it. As with any clip that keeps its
-performance, Duplicate and Repeat refuse a selection that covers only part of it, and Heal Separation
-doesn't join its pieces again.
+Operations › Restore Performance…** puts the notes of the take back as they were played, in the
+pieces of a split or trimmed clip and in copies of a part of it too. Do that before you record over
+part of it. As with any clip that keeps its performance, Heal Separation doesn't join its pieces
+again.
 
 Switch it with the **IQ** key in the Edit toolbar, beside the metronome. Right-click the key (or press
 Shift+F10 on it) for the settings: Grid, Strength and Swing. **Event › MIDI Operations › Input Quantize…** opens the same settings
