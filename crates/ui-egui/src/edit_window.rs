@@ -48,6 +48,7 @@ pub use folder_block::BlockDrag;
 pub(crate) use header::arrow;
 #[cfg(test)]
 use header::{header_column, header_selector};
+pub(crate) use input::at_pointer;
 pub use input::{CLIP_FADER_TRAVEL, clip_gain_icon};
 #[cfg(test)]
 use input::{clip_at, fade_midpoint};

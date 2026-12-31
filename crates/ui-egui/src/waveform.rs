@@ -31,6 +31,37 @@ pub fn draw(canvas: Canvas<'_>, clip: &Clip, audio: &SourceAudio, channels: usiz
     }
 }
 
+/// The highest level around timeline position `at` of the audio `clip` plays there on a track of `channels`, 1.0 being full
+/// scale, with the clip's gain and fades. `None` where the clip has no audio.
+pub(crate) fn peak_at(s: &Session, clip: &Clip, channels: usize, at: Samples) -> Option<f32> {
+    /// Long enough to hold a whole wave of a low note, so that the level does not jump between its zero crossings.
+    const SECONDS: f64 = 0.025;
+    let soundcraft_model::ClipContent::Audio { source, .. } = &clip.content else { return None };
+    let audio = s.pool.get(*source)?;
+    let plain = soundcraft_mix::without_bypassed_gain(s, clip);
+    let clip = plain.as_ref().unwrap_or(clip);
+    let timing = Timing::of(clip);
+    // Only what the clip plays: past its edges the file can go on with something louder.
+    let half = SECONDS / 2.0 * f64::from(s.sample_rate.hz());
+    let start = timing.frame((at as f64 - half).max(clip.start as f64));
+    let end = timing.frame((at as f64 + half).min(clip.end().saturating_sub(1) as f64));
+    let cols = Columns { count: 1, step: (end - start).max(f64::MIN_POSITIVE), overlap: 0.0 };
+    // A mono track plays and draws only the first channel of a stereo file.
+    let channels = channels.max(1);
+    let spans: Vec<Option<(f32, f32)>> = if let Some(st) = soundcraft_mix::streamed(audio) {
+        let runs = st.overview().iter().zip(st.power()).take(channels);
+        runs.flat_map(|(ranges, power)| Runs { ranges, power, len: soundcraft_mix::OVERVIEW_FRAMES, frames: st.frames() }.spans(start, cols, false))
+            .collect()
+    } else {
+        (0..audio.peaks.len().min(channels))
+            .filter_map(|ch| Some((audio.channel(ch)?, audio.peaks.get(ch)?)))
+            .flat_map(|(samples, peaks)| sample_spans(samples, peaks, start, cols, false))
+            .collect()
+    };
+    let peak = spans.into_iter().flatten().map(|(lo, hi)| lo.abs().max(hi.abs())).reduce(f32::max)?;
+    Some(peak * clip.gain_at(at.saturating_sub(clip.start).clamp(0, clip.length.max(0))))
+}
+
 /// How many channel bands [`draw`] splits `audio` into.
 pub fn lanes(audio: &SourceAudio) -> usize {
     soundcraft_mix::streamed(audio).map_or(audio.peaks.len(), |st| st.channels())
