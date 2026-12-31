@@ -1265,7 +1265,7 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
             // reporting a check that will never run.
             if !app.update_services_allowed() {
                 let message = "SoundCraft Nightly is updated by ArtCraft Launcher; this build has no update check".to_owned();
-                app.ui.say(message.clone());
+                app.ui.say(app.ui.language.text(&message).to_owned());
                 return Some(Err(message));
             }
             crate::updates_ui::check(app);

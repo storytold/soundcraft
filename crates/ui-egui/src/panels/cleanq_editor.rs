@@ -717,8 +717,8 @@ fn top_bar(app: &mut SoundApp, ui: &mut Ui, cx: &Cx, st: &mut Editor, bar: Rect)
         Rect::from_min_size(pos2(right, row.top()), vec2(w, BTN_H))
     };
     let byp = cx.ins.bypass;
-    let byp_r = take_r(widgets::pref_w(ui, "Byp", 18.0));
-    if button(ui, byp_r, &c, Btn::new("Byp").on(byp).warn().name(tr("Byp, bypass"))).clicked() {
+    let byp_r = take_r(widgets::pref_w(ui, tr("Byp"), 18.0));
+    if button(ui, byp_r, &c, Btn::new(tr("Byp")).on(byp).warn().name(tr("Byp, bypass"))).clicked() {
         end_gesture(app);
         if let Err(e) = app.engine.execute("mix.insert_bypass", &json!({"track": cx.tid.0, "slot": cx.slot, "value": !byp})) {
             app.ui.status = e.to_string();

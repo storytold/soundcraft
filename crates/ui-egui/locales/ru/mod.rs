@@ -336,6 +336,629 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "32-bit float" => "32 бит (float)",
         "clip" => "клип",
         "file" => "файл",
+        " ticks" => " тиков",
+        "1 clip" => "1 клип",
+        "960 ticks = one quarter note" => "960 тиков = одна четвертная нота",
+        "AAF with embedded audio" => "AAF со встроенным аудио",
+        "AI Agents" => "ИИ-агенты",
+        "Add random variation to velocity, timing and duration" => "Добавить случайные отклонения велосити, тайминга и длительности",
+        "Analyses the captured range on the selected tracks." => "Анализирует захваченный диапазон на выбранных дорожках.",
+        "Analyze at most {minutes} minutes at a time." => "За один раз можно анализировать не более {minutes} мин.",
+        "Another memory location already has this number." => "Этот номер уже занят другой ячейкой памяти.",
+        "Audio input: {what}. {then}" => "Аудиовход: {what}. {then}",
+        "Audio load: not measured ({why})" => "Нагрузка на звуковой движок: не измерена ({why})",
+        "Audio load: {} of {:.1} ms" => "Нагрузка на звуковой движок: {} из {:.1} мс",
+        "Audio output: {cause}. {then}" => "Аудиовыход: {cause}. {then}",
+        "Bounced {} (peak {:.1} dBFS, {:.1} LUFS, true peak {:.1} dBTP)" => "Сведено: {} (пик {:.1} dBFS, {:.1} LUFS, истинный пик {:.1} dBTP)",
+        "Browse… isn't available on this page yet: type the folder's path." => "«Обзор…» на этой странице пока недоступен: введите путь к папке.",
+        "Cannot import: {}" => "Не удалось импортировать: {}",
+        "Capture Selection" => "Захватить выделение",
+        "Captured analysis range from {start} to {end} samples." => "Захвачен диапазон анализа: от {start} до {end} сэмплов.",
+        "Choose the app's light or dark appearance, or follow the system setting." => {
+            "Выберите светлое или тёмное оформление приложения или следуйте настройке системы."
+        }
+        "Choose the starting level for new sends in the Mix window." => "Выберите начальный уровень для новых посылов в окне микшера.",
+        "Clear Room Tone" => "Очистить тон помещения",
+        "Click on the beat to set the tempo" => "Щёлкайте в долю, чтобы задать темп",
+        "Clips retain all available audio before and after each edit." => "Клипы сохраняют всё доступное аудио до и после каждой склейки.",
+        "Collapsed folder. Clips play at these times. {times}" => "Свёрнутая папка. Клипы звучат в эти моменты. {times}",
+        "Collapsed folder. No clips in view." => "Свёрнутая папка. В видимой области клипов нет.",
+        "Collapsed folder. No clips on the active playlists." => "Свёрнутая папка. В активных плейлистах клипов нет.",
+        "Copy full sources when saving" => "Копировать исходные файлы целиком при сохранении",
+        "Could not open the system's MIDI studio setup: {}" => "Не удалось открыть системную настройку MIDI-студии: {}",
+        "Create 1 new" => "Создать 1 новую",
+        "Create next to current track" => "Создать рядом с текущей дорожкой",
+        "Czech" => "Чешский",
+        "Device default ({} samples)" => "По умолчанию для устройства (сэмплов: {})",
+        "Disk: {} files played from disk; {} samples read late, {} reads failed" => {
+            "Диск: файлов, воспроизводимых с диска: {}; сэмплов прочитано с опозданием: {}, сбоев чтения: {}"
+        }
+        "Enabled: {}, open: {}" => "Включено: {}, открыто: {}",
+        "Enter a start and an end in samples, with the end after the start." => "Введите начало и конец в сэмплах, конец должен быть позже начала.",
+        "Expanded folder. Clips are shown on their tracks." => "Развёрнутая папка. Клипы показаны на своих дорожках.",
+        "File path" => "Путь к файлу",
+        "Fill Gaps with Room Tone" => "Заполнить пробелы тоном помещения",
+        "Finnish" => "Финский",
+        "Fit to Grid" => "Подогнать к сетке",
+        "Folder path" => "Путь к папке",
+        "From {start} to {end}." => "С {start} по {end}.",
+        "Groups resumed" => "Группы возобновлены",
+        "Groups suspended" => "Группы приостановлены",
+        "Hide SoundCraft" => "Скрыть SoundCraft",
+        "Humanize" => "Очеловечить",
+        "Humanize 1 selected note" => "Очеловечить 1 выбранную ноту",
+        "Humanize all notes in the clip" => "Очеловечить все ноты клипа",
+        "Humanize {n} selected notes" => "Очеловечить выбранные ноты ({n})",
+        "Humanized 1 note." => "Очеловечена 1 нота.",
+        "Humanized {n} notes." => "Очеловечено нот: {n}.",
+        "Humanize…" => "Очеловечить…",
+        "INST" => "ИНСТР",
+        "Identify beat beats" => "Определить долю: доли",
+        "Identify meter denominator" => "Определить долю: знаменатель размера",
+        "Identify meter numerator" => "Определить долю: числитель размера",
+        "Last received: nothing yet" => "Последнее получено: пока ничего",
+        "Last received: {}" => "Последнее получено: {}",
+        "Late callbacks (dropouts): {} · worst {}" => "Поздние вызовы (выпадения): {} · худший {}",
+        "Let AI agents use this window" => "Разрешить ИИ-агентам пользоваться этим окном",
+        "MIDI Studio is not available on this system yet: SoundCraft lists MIDI devices by the names the system gives them." => {
+            "MIDI-студия в этой системе пока недоступна: SoundCraft показывает устройства MIDI под именами, которые даёт им система."
+        }
+        "MIDI devices are not supported on this system yet" => "Устройства MIDI в этой системе пока не поддерживаются",
+        "MIDI input {name} is connected again." => "MIDI-вход {name} снова подключён.",
+        "MIDI input {name} was disconnected. Notes held on it were released." => "MIDI-вход {name} отключён. Удерживаемые на нём ноты отпущены.",
+        "MIDI inputs" => "MIDI-входы",
+        "MIDI inputs {names} are connected again." => "MIDI-входы {names} снова подключены.",
+        "MIDI inputs {names} were disconnected. Notes held on them were released." => {
+            "MIDI-входы {names} отключены. Удерживаемые на них ноты отпущены."
+        }
+        "Make Active" => "Сделать активной",
+        "Make the track active to use its instrument" => "Сделайте дорожку активной, чтобы использовать её инструмент",
+        "Marker" => "Маркер",
+        "Memory: SoundCraft {}; session audio in memory {:.1} MB; disk read-ahead {:.1} MB" => {
+            "Память: SoundCraft {}; аудио сессии в памяти {:.1} МБ; упреждающее чтение с диска {:.1} МБ"
+        }
+        "Mix blocks follow the device callback at the session sample rate, up to 512 samples. Larger callbacks are handled in multiple blocks." => {
+            "Блоки микса следуют за вызовами устройства на частоте дискретизации сессии, до 512 сэмплов. Более крупные вызовы обрабатываются несколькими блоками."
+        }
+        "Multichannel" => "Многоканальный",
+        "New Track" => "Новая дорожка",
+        "New Variation" => "Новый вариант",
+        "No audio engine, so MIDI devices are not opened." => "Звукового движка нет, поэтому устройства MIDI не открываются.",
+        "No color" => "Без цвета",
+        "Notes" => "Заметки",
+        "Original color" => "Исходный цвет",
+        "Play and record from this device" => "Воспроизводить и записывать с этого устройства",
+        "Playback stopped: {cause}. {then}" => "Воспроизведение остановлено: {cause}. {then}",
+        "Quit SoundCraft" => "Завершить SoundCraft",
+        "Recording from “{name}”: the default audio input did not open." => "Запись с «{name}»: аудиовход по умолчанию не открылся.",
+        "Recording stopped: {cause}. The take is kept up to there. {then}" => "Запись остановлена: {cause}. Дубль сохранён до этого места. {then}",
+        "Recording stopped: {what}. The take is kept up to there. {then}" => "Запись остановлена: {what}. Дубль сохранён до этого места. {then}",
+        "Recovered “{name}”, but {n} audio file(s) are missing or cut off. Save it to keep the changes." => {
+            "Проект «{name}» восстановлен, но аудиофайлы отсутствуют или обрезаны (их число: {n}). Сохраните его, чтобы не потерять изменения."
+        }
+        "Reduce optional animation and decoration during playback or all the time." => {
+            "Уменьшить необязательную анимацию и украшения во время воспроизведения или всегда."
+        }
+        "Remove deletes the loop iterations and keeps the source clip. Flatten keeps each loop iteration as its own clip." => {
+            "«Удалить» убирает повторы цикла и оставляет исходный клип. «Разложить» сохраняет каждый повтор цикла как отдельный клип."
+        }
+        "Report a problem" => "Сообщить о проблеме",
+        "Room Tone" => "Тон помещения",
+        "Send {which} to {name}: {db} dB\nClick for the send fader · drag vertically to adjust · {fine_drag} or Shift-drag for fine control · Alt-click for 0 dB · {mute_key}-click to mute · right-click for options" => {
+            "Посыл {which} на {name}: {db} dB\nЩелчок: фейдер посыла · перетаскивание по вертикали: регулировка · {fine_drag} или Shift+перетаскивание: точная настройка · Alt+щелчок: 0 dB · {mute_key}+щелчок: заглушить · правый щелчок: параметры"
+        }
+        "Set Room Tone" => "Задать тон помещения",
+        "Set how many recent edits can be undone." => "Задайте, сколько последних правок можно отменить.",
+        "Set velocity, timing or duration above 0." => "Задайте велосити, тайминг или длительность больше 0.",
+        "Settings..." => "Настройки...",
+        "Show unavailable settings" => "Показывать недоступные настройки",
+        "Show what arrives from this device" => "Показывать, что поступает с этого устройства",
+        "Simplified Chinese" => "Китайский (упрощённый)",
+        "SoundCraft reopened it." => "SoundCraft открыл его заново.",
+        "SoundCraft reopens it in a moment." => "SoundCraft сейчас откроет его заново.",
+        "SoundCraft reopens it when it is back." => "SoundCraft откроет его заново, когда оно вернётся.",
+        "Suspend All Groups" => "Приостановить все группы",
+        "SysEx messages were dropped during the take (too large, broken, or not finished when recording stopped): it is incomplete" => {
+            "Во время дубля были отброшены сообщения SysEx (слишком большие, повреждённые или не завершённые к остановке записи): дубль неполный"
+        }
+        "Tap" => "Тап",
+        "Tap Tempo" => "Темп касанием",
+        "Teal" => "Бирюзовый",
+        "The audio settings were changed outside this window; your unapplied changes were replaced." => {
+            "Настройки аудио изменены вне этого окна; ваши непринятые изменения заменены."
+        }
+        "The device allows {}–{} samples; it runs at its default buffer, {} samples." => {
+            "Устройство допускает от {} до {} сэмплов; оно работает с буфером по умолчанию, сэмплов: {}."
+        }
+        "The device allows {}–{} samples; it runs at its default buffer." => {
+            "Устройство допускает от {} до {} сэмплов; оно работает с буфером по умолчанию."
+        }
+        "The device did not take {} samples; it runs at its default buffer, {} samples." => {
+            "Устройство не приняло значение {} сэмплов; оно работает с буфером по умолчанию, сэмплов: {}."
+        }
+        "The device did not take {} samples; it runs at its default buffer." => {
+            "Устройство не приняло значение {} сэмплов; оно работает с буфером по умолчанию."
+        }
+        "The device runs at {} samples, not {}." => "Размер буфера устройства: {} сэмплов, а не {}.",
+        "The device runs only at {} samples." => "Устройство работает только с буфером {} сэмплов.",
+        "The end cannot be beyond {max} samples." => "Конец не может быть дальше {max} сэмплов.",
+        "The end is before the start." => "Конец раньше начала.",
+        "The end is not a position." => "Конец не является позицией.",
+        "The start cannot be negative." => "Начало не может быть отрицательным.",
+        "The start is not a position." => "Начало не является позицией.",
+        "These settings are saved as you change them; Cancel doesn't undo them." => {
+            "Эти настройки сохраняются по мере изменения; «Отмена» их не откатывает."
+        }
+        "Timing" => "Тайминг",
+        "Track height" => "Высота дорожки",
+        "Track height for {name}" => "Высота дорожки: {name}",
+        "Try another random pattern with the same amounts" => "Попробовать другой случайный рисунок с теми же значениями",
+        "Type: AAF • external PCM WAV" => "Тип: AAF • внешний PCM WAV",
+        "Unloop" => "Убрать цикл",
+        "Unspecified" => "Не указано",
+        "Updated by ArtCraft Launcher." => "Обновляется через ArtCraft Launcher.",
+        "Volume" => "Громкость",
+        "aftertouch {} on note {}, channel {}" => "афтертач {} на ноте {}, канал {}",
+        "aftertouch {}, channel {}" => "афтертач {}, канал {}",
+        "asked to be reopened" => "просит открыть заново",
+        "beat(s) at" => "долей в размере",
+        "connected" => "подключено",
+        "controller {} = {}, channel {}" => "контроллер {} = {}, канал {}",
+        "could not be opened" => "не удалось открыть",
+        "humanize" => "очеловечивание",
+        "is available again" => "снова в доступе",
+        "message {}" => "сообщение {}",
+        "new mono bus" => "новая моношина",
+        "new stereo bus" => "новая стереошина",
+        "new track..." => "новая дорожка...",
+        "no" => "нет",
+        "no audio device" => "нет аудиоустройства",
+        "no playback engine running" => "система воспроизведения не запущена",
+        "not measured in the browser" => "в браузере не измеряется",
+        "not reported" => "не сообщается",
+        "note {} off, channel {}" => "нота {} выключена, канал {}",
+        "note {} on, velocity {}, channel {}" => "нота {} включена, велосити {}, канал {}",
+        "peak {}" => "пик {}",
+        "pitch bend {}, channel {}" => "питч-бенд {}, канал {}",
+        "program {}, channel {}" => "программа {}, канал {}",
+        "select an active VCA master" => "выберите активный мастер VCA",
+        "stopped providing audio at its configured rate" => "не выдаёт аудио с заданной частотой",
+        "the system's MIDI service failed" => "сбой системной службы MIDI",
+        "waiting for the first device callback" => "ожидание первого вызова от устройства",
+        "yes" => "да",
+        "{:.0} MB" => "{:.0} МБ",
+        "{name} clip preview" => "Предпросмотр клипа {name}",
+        "{n} clip(s) were not looped: {reason}" => "Клипов, не зацикленных: {n}. Причина: {reason}",
+        "{n} clips" => "Клипов: {n}",
+        "{n} day ago" => "{n} день назад",
+        "{n} days ago" => "Дней назад: {n}",
+        "{n} hour ago" => "{n} час назад",
+        "{n} hours ago" => "Часов назад: {n}",
+        "{n} minute ago" => "{n} минуту назад",
+        "{n} minutes ago" => "Минут назад: {n}",
+        "{tracks} new tracks • {sources} audio sources" => "Новых дорожек: {tracks} • аудиоисточников: {sources}",
+        "{} (message {} of all devices)" => "{} (сообщение {} из всех устройств)",
+        "{} folder: {}" => "Папка {}: {}",
+        "{} opened: name your MIDI devices in its MIDI Studio window (Window > Show MIDI Studio). SoundCraft lists MIDI ports by the names the system reports." => {
+            "Открыто: {}. Дайте имена своим устройствам MIDI в окне MIDI-студии этой программы (Окно > Показать MIDI-студию). SoundCraft перечисляет порты MIDI под именами, которые сообщает система."
+        }
+        "{} track name" => "Имя дорожки {}",
+        "AAF Import Report" => "Отчёт об импорте AAF",
+        "AAF file" => "Файл AAF",
+        "AAF import needs the desktop app: its media files are read from a local folder" => {
+            "Для импорта AAF нужно настольное приложение: медиафайлы читаются из локальной папки"
+        }
+        "AAF import stopped. Nothing was added." => "Импорт AAF остановлен. Ничего не добавлено.",
+        "AAF imported as new editable tracks. Save the session to collect copied media." => {
+            "AAF импортирован как новые редактируемые дорожки. Сохраните сессию, чтобы собрать скопированные медиафайлы."
+        }
+        "AAF imported, with {n} recording(s) offline." => "AAF импортирован, недоступных записей: {n}.",
+        "AAF reader stopped unexpectedly" => "Чтение AAF неожиданно прервалось",
+        "An empty destination adopts the source rate and timecode. Files at another rate are converted." => {
+            "Пустая сессия назначения принимает частоту и таймкод источника. Файлы с другой частотой преобразуются."
+        }
+        "Analyze AAF" => "Анализировать AAF",
+        "Another session was opened, so nothing was imported." => "Открыта другая сессия, поэтому ничего не импортировано.",
+        "Choose an AAF and analyze it to preview the montage." => "Выберите файл AAF и проанализируйте его, чтобы просмотреть монтаж.",
+        "Choose media folder…" => "Выбрать папку с медиафайлами…",
+        "Choose one…" => "Выберите…",
+        "Clip gain, gain lines, fades and markers are transferred. See the import warnings for effects and approximations." => {
+            "Усиление клипов, линии усиления, фейды и маркеры переносятся. Об эффектах и приближениях смотрите в предупреждениях импорта."
+        }
+        "Clips remain editable. Use Save Session to collect copied media." => {
+            "Клипы остаются редактируемыми. Чтобы собрать скопированные медиафайлы, выполните «Сохранить сессию»."
+        }
+        "Compatibility and media report ({} notices)" => "Отчёт о совместимости и медиафайлах (замечаний: {})",
+        "Composition" => "Композиция",
+        "Copy complete report" => "Копировать полный отчёт",
+        "Destination" => "Назначение",
+        "Destination: {} Hz • {} fps" => "Назначение: {} Гц • {} кадр/с",
+        "Frame rate: {} fps" => "Частота кадров: {} кадр/с",
+        "Go to first imported clip" => "Перейти к первому импортированному клипу",
+        "Import / Source" => "Импорт / источник",
+        "Import Session Data — AAF" => "Импорт данных сессии: AAF",
+        "Import markers ({n})" => "Импортировать маркеры ({n})",
+        "Initial import scope" => "Что импортируется",
+        "Locate source WAV files in:" => "Искать исходные файлы WAV в папке:",
+        "Locate source files in:" => "Искать исходные файлы в папке:",
+        "MXF recordings are not copied. They play from where they are, and are found in the Media Folders by their file package." => {
+            "Записи MXF не копируются. Они воспроизводятся со своего места, а в папках медиафайлов их находят по файловому пакету."
+        }
+        "Maintain absolute timecode" => "Сохранять абсолютный таймкод",
+        "Markers: {n}" => "Маркеров: {n}",
+        "Media Options" => "Параметры медиафайлов",
+        "Name: {}" => "Имя: {}",
+        "New tracks and editable clips. The compatibility and media report says which clip levels are transferred. Automation other than level envelopes on edits, parametric fades, video, plugins and routing are not. Existing playlists are not replaced." => {
+            "Новые дорожки и редактируемые клипы. Какие уровни клипов переносятся, указано в отчёте о совместимости и медиафайлах. Автоматизация, кроме огибающих уровня на клипах, параметрические фейды, видео, плагины и маршрутизация не переносятся. Существующие плейлисты не заменяются."
+        }
+        "Offset (samples)" => "Смещение (сэмплы)",
+        "Preparing media and new tracks…" => "Подготовка медиафайлов и новых дорожек…",
+        "Reading source properties and locating media…" => "Чтение свойств источника и поиск медиафайлов…",
+        "Relative to session start" => "Относительно начала сессии",
+        "Sample rate: {} Hz" => "Частота дискретизации: {} Гц",
+        "Save the session before moving or removing original files." => "Сохраните сессию, прежде чем перемещать или удалять исходные файлы.",
+        "Session data imported" => "Данные сессии импортированы",
+        "Source Properties" => "Свойства источника",
+        "Source files: {}" => "Исходных файлов: {}",
+        "Start: {}" => "Начало: {}",
+        "Stop transport before importing." => "Остановите транспорт перед импортом.",
+        "Timecode Mapping" => "Привязка таймкода",
+        "{name} output level" => "{name}: уровень выхода",
+        "{name} output mute" => "{name}: заглушить выход",
+        "{name} output solo" => "{name}: солировать выход",
+        "{name} output volume" => "{name}: громкость выхода",
+        "{name} · Output" => "{name} · Выход",
+        "{} output pan {} (drag; double-click centres)" => "{}: панорама выхода {} (перетаскивание; двойной щелчок: центр)",
+        "{} output pan {} value" => "{}: значение панорамы выхода {}",
+        "{} tracks selected" => "Выбрано дорожек: {}",
+        "A copied to the other slot" => "A скопирован в другой слот",
+        "A to B, copy to the other slot" => "A в B, копировать в другой слот",
+        "Add a" => "Добавить:",
+        "All 24 bands are in use" => "Заняты все 24 полосы",
+        "Auto, auto gain" => "Auto, автоусиление",
+        "B copied to the other slot" => "B скопирован в другой слот",
+        "B to A, copy to the other slot" => "B в A, копировать в другой слот",
+        "Band" => "Полоса",
+        "Byp, bypass" => "Byp, обход",
+        "Close the band card" => "Закрыть карточку полосы",
+        "Cut it" => "Срезать",
+        "DYNAMICS" => "ДИНАМИКА",
+        "Dyn" => "Дин.",
+        "Dyn, dynamic" => "Дин., динамический режим",
+        "Frequency response" => "Частотная характеристика",
+        "Remove the band" => "Удалить полосу",
+        "Slope" => "Крутизна",
+        "Sweep" => "Свип",
+        "add a band" => "добавить полосу",
+        "band on" => "полоса включена",
+        "gain range" => "диапазон усиления",
+        "switch between A and B" => "переключение между A и B",
+        "Ø, polarity invert" => "Ø, инверсия полярности",
+        "Accent" => "Акцент",
+        "Accent-colored text" => "Текст акцентного цвета",
+        "Add Key Change" => "Добавить смену тональности",
+        "Add Marker" => "Добавить маркер",
+        "Add Media Folder…" => "Добавить медиапапку…",
+        "Add Meter Change" => "Добавить смену размера",
+        "Add Tempo Change" => "Добавить смену темпа",
+        "Add to Favorites" => "Добавить в избранное",
+        "Adjust Clip Gain..." => "Настроить усиление клипа...",
+        "Agent Settings" => "Настройки агентов",
+        "All Except" => "Все, кроме",
+        "All Groups" => "Все группы",
+        "Also sets Interface scale to 100 % and Reduce visual effects to Never." => {
+            "Также задаёт масштаб интерфейса 100% и отключает уменьшение визуальных эффектов («Никогда»)."
+        }
+        "Also shows Insert slots in sections of five." => "Также показывает слоты вставок секциями по пять.",
+        "Alt-click and Alt-Shift-click: same as a plain click, mix groups still apply" => {
+            "Alt-щелчок и Alt-Shift-щелчок: как обычный щелчок, группы микширования продолжают действовать"
+        }
+        "Alt-click: all tracks · Alt-Shift-click: selected tracks · Video tracks are not switched on" => {
+            "Alt-щелчок: все дорожки · Alt-Shift-щелчок: выбранные дорожки · Видеодорожки не включаются"
+        }
+        "Ask Plugin for Its Settings Again" => "Заново запросить настройки у плагина",
+        "Audio Load" => "Нагрузка на аудиосистему",
+        "Batch Rename Tracks" => "Пакетное переименование дорожек",
+        "Best (Slowest)" => "Наилучшее (медленнее всего)",
+        "Better" => "Выше",
+        "Both modes use full recordings, even for short edits; time-stretched clips use only their edited part. Per channel, allow about 46 min at 48 kHz, 23 min at 96 kHz or 11 min at 192 kHz." => {
+            "В обоих режимах используются записи целиком, даже для коротких фрагментов; у клипов с растяжением по времени берётся только используемая часть. На канал помещается около 46 мин при 48 кГц, 23 мин при 96 кГц или 11 мин при 192 кГц."
+        }
+        "Buttons" => "Кнопки",
+        "Buttons under the pointer" => "Кнопки под указателем",
+        "Byp" => "Обход",
+        "Cancel Import" => "Отменить импорт",
+        "Cancel Opening Session" => "Отменить открытие сессии",
+        "Cannot trim the end" => "Конец подрезать нельзя",
+        "Cannot trim the start" => "Начало подрезать нельзя",
+        "Capture Thumbnail" => "Снять миниатюру",
+        "Check marks" => "Флажки",
+        "Choose Look" => "Выбрать оформление",
+        "Choose how the windows of built-in plugins with a Skin menu look, unless that menu picks another." => {
+            "Выберите, как выглядят окна встроенных плагинов с меню обложек, если в этом меню не выбрана другая."
+        }
+        "Clear All Freezes" => "Снять все заморозки",
+        "Clears the Dark look's colors. Light keeps its own colors." => "Очищает цвета тёмного оформления. Светлое сохраняет свои цвета.",
+        "Clears the Light look's colors. Dark keeps its own colors." => "Очищает цвета светлого оформления. Тёмное сохраняет свои цвета.",
+        "Click to add a clip gain breakpoint" => "Щёлкните, чтобы добавить точку усиления клипа",
+        "Click to add an automation point" => "Щёлкните, чтобы добавить точку автоматизации",
+        "Clip List Keyboard Focus (type a name to select its clip)" => "Клавиатурный фокус списка клипов (наберите имя, чтобы выделить клип)",
+        "Clips cannot be set to no color yet" => "Клипам пока нельзя убрать цвет",
+        "Clips in Clip List" => "Клипы в списке клипов",
+        "Clips in Tracks" => "Клипы на дорожках",
+        "Close Plugin Window" => "Закрыть окно плагина",
+        "Cmd-click: Record Safe, so the track can't be record-enabled" => {
+            "Cmd-щелчок: защита от записи, чтобы дорожку нельзя было поставить на запись"
+        }
+        "Compressor" => "Компрессор",
+        "Control Change" => "Контроллеры (CC)",
+        "Copy to" => "Копировать в",
+        "Count" => "Отсчёт",
+        "Ctrl-click: Record Safe, so the track can't be record-enabled" => {
+            "Ctrl-щелчок: защита от записи, чтобы дорожку нельзя было поставить на запись"
+        }
+        "Current Feet+Frames Position" => "Текущая позиция в футах и кадрах",
+        "Current Timecode Position" => "Текущая позиция по таймкоду",
+        "Cursor" => "Курсор",
+        "Custom Colors" => "Свои цвета",
+        "Dark outline" => "Тёмный контур",
+        "Delay Compensation for External MIDI Notes" => "Компенсация задержки внешних MIDI-нот",
+        "Delay MIDI and instrument tracks' external MIDI output by the audio output latency and the mixer's plug-in delay, so it sounds with the audio." => {
+            "Задерживать внешний MIDI-выход MIDI- и инструментальных дорожек на задержку аудиовыхода и плагинов микшера, чтобы он звучал вместе с аудио."
+        }
+        "Delay picture by" => "Задержать изображение на",
+        "Delete all recovery versions" => "Удалить все версии восстановления",
+        "Desktop" => "Рабочий стол",
+        "Dim text" => "Приглушённый текст",
+        "Downloads" => "Загрузки",
+        "Drives" => "Диски",
+        "Edit Groups" => "Группы редактирования",
+        "Edit window" => "Окно редактирования",
+        "Editing the Dark look. Light keeps its own colors." => "Изменяется тёмное оформление. Светлое сохраняет свои цвета.",
+        "Editing the Light look. Dark keeps its own colors." => "Изменяется светлое оформление. Тёмное сохраняет свои цвета.",
+        "Enable Media Catalog" => "Включить медиакаталог",
+        "Error text" => "Текст ошибки",
+        "Every section reset" => "Все разделы сброшены",
+        "Export Look" => "Экспортировать оформление",
+        "Extra folders" => "Дополнительные папки",
+        "Factory" => "Заводские",
+        "Faint text" => "Бледный текст",
+        "Find Mix Strips" => "Найти канальные линейки",
+        "Find strips" => "Найти линейки",
+        "Finish or cancel the bounce before recording" => "Перед записью завершите или отмените сведение",
+        "Fit Clip in MIDI Editor" => "Вписать клип в MIDI-редактор",
+        "Focus outline" => "Рамка фокуса",
+        "Formats" => "Форматы",
+        "From beginning" => "С начала",
+        "From end" => "С конца",
+        "Give the memory location the default marker color" => "Дать ячейке памяти цвет маркера по умолчанию",
+        "Give the selected tracks the color a new track in their place would get (Shift: the selected clips follow their track)" => {
+            "Дать выбранным дорожкам цвет, который получила бы новая дорожка на их месте (Shift: выбранные клипы берут цвет своей дорожки)"
+        }
+        "Grid lines" => "Линии сетки",
+        "Groups Keyboard Focus (type a group's letter to turn it on or off)" => {
+            "Клавиатурный фокус групп (нажмите букву группы, чтобы включить или выключить её)"
+        }
+        "Groups have no automatic color to go back to." => "У групп нет автоматического цвета, к которому можно вернуться.",
+        "Hardware" => "Оборудование",
+        "High Cut" => "Обрезка верха",
+        "High mid" => "Верхняя середина",
+        "Hold Palette Color" => "Удержать цвет палитры",
+        "How audio imported or recorded at another sample rate is converted to the session's: higher keeps more of the top of the band and lets less alias through, and takes longer." => {
+            "Как аудио, импортированное или записанное с другой частотой дискретизации, преобразуется к частоте сессии: чем выше качество, тем больше сохраняется верх полосы и тем меньше наложения спектров, но преобразование идёт дольше."
+        }
+        "Import Look" => "Импортировать оформление",
+        "Import Session Data (AAF)" => "Импорт данных сессии (AAF)",
+        "In Record Safe: Cmd-click the Record button to allow recording" => {
+            "Дорожка защищена от записи: Cmd-щелчок по кнопке записи разрешает запись"
+        }
+        "In Record Safe: Ctrl-click the Record button to allow recording" => {
+            "Дорожка защищена от записи: Ctrl-щелчок по кнопке записи разрешает запись"
+        }
+        "In level" => "Уровень на входе",
+        "In one scrolling list" => "Одним прокручиваемым списком",
+        "In sections of five" => "Секциями по пять",
+        "Increment" => "Шаг",
+        "Info text" => "Информационный текст",
+        "Input Quantize" => "Квантизация на входе",
+        "Input fields" => "Поля ввода",
+        "Insert Slots Layout" => "Расположение слотов вставки",
+        "Insert the plugin on the track first: Save current keeps its settings there." => {
+            "Сначала вставьте плагин на дорожку: «Сохранить текущие» сохраняет его настройки оттуда."
+        }
+        "Insert {} bypass" => "Вставка {}: обход",
+        "Insert {} controls" => "Вставка {}: управление",
+        "Insertion point" => "Точка вставки",
+        "Integrated" => "Интегральная",
+        "Interface Scale" => "Масштаб интерфейса",
+        "Invert Clip Mute" => "Инвертировать заглушение клипов",
+        "Invert Pitches" => "Инвертировать высоту нот",
+        "Keep Plugin Window" => "Оставить окно плагина открытым",
+        "Key Signature Ruler" => "Линейка тональности",
+        "Look exported" => "Оформление экспортировано",
+        "Look imported" => "Оформление импортировано",
+        "Loop Record also copies each take but the last to a new playlist of its track." => {
+            "При циклической записи каждый дубль, кроме последнего, копируется ещё и в новый плейлист своей дорожки."
+        }
+        "Loudness" => "Громкость по LUFS",
+        "Low (Fastest)" => "Низкое (быстрее всего)",
+        "Low mid" => "Нижняя середина",
+        "MIDI Editor Shorter Rows" => "MIDI-редактор: строки ниже",
+        "MIDI Editor Taller Rows" => "MIDI-редактор: строки выше",
+        "MIDI Editor Zoom In" => "Увеличить в MIDI-редакторе",
+        "MIDI Editor Zoom Out" => "Уменьшить в MIDI-редакторе",
+        "MIDI Keyboard Note" => "Нота MIDI-клавиатуры",
+        "Major" => "Мажор",
+        "Make the group black" => "Сделать группу чёрной",
+        "Make the selected tracks black (not available for clips yet)" => "Сделать выбранные дорожки чёрными (для клипов пока недоступно)",
+        "Maker" => "Производитель",
+        "Max momentary" => "Макс. моментная",
+        "Media Catalog" => "Медиакаталог",
+        "Media Folders" => "Медиапапки",
+        "Merge into Stereo" => "Объединить в стерео",
+        "Metal" => "Металл",
+        "Mid" => "Середина",
+        "Milliseconds" => "Миллисекунды",
+        "Minor" => "Минор",
+        "Mix Groups" => "Группы микширования",
+        "Mixer settings, plugins and automation are not exported. OMF export is not available yet." => {
+            "Настройки микшера, плагины и автоматизация не экспортируются. Экспорт в OMF пока недоступен."
+        }
+        "Monitor Input on Record-Enabled Tracks" => "Мониторинг входа на дорожках, поставленных на запись",
+        "Mono Aftertouch" => "Монофонический афтертач",
+        "Move to" => "Переместить в",
+        "Move to Track Above" => "Переместить на дорожку выше",
+        "Move to Track Below" => "Переместить на дорожку ниже",
+        "Music" => "Музыка",
+        "Next Response" => "Следующий отклик",
+        "No clips are selected" => "Клипы не выбраны",
+        "No file chooser here: export the look with the ui.theme.export command" => {
+            "Здесь нет выбора файлов: экспортируйте оформление командой ui.theme.export"
+        }
+        "No file chooser here: import a look with the ui.theme.import command" => {
+            "Здесь нет выбора файлов: импортируйте оформление командой ui.theme.import"
+        }
+        "No groups" => "Нет групп",
+        "No memory locations" => "Нет ячеек памяти",
+        "No plugins match." => "Подходящих плагинов нет.",
+        "Nothing inserted lately." => "Недавно ничего не вставлялось.",
+        "Only" => "Только",
+        "Out" => "Выход",
+        "Out level" => "Уровень на выходе",
+        "Pan: click for sliders, Alt-click to reset" => "Панорама: щелчок открывает ползунки, Alt-щелчок сбрасывает",
+        "Pitch Bend" => "Питч-бенд",
+        "Places" => "Места",
+        "Play every MIDI and instrument track this many samples later (earlier when negative), on top of its own MIDI Track Offset." => {
+            "Воспроизводить все MIDI- и инструментальные дорожки на столько сэмплов позже (при отрицательном значении раньше), сверх собственного смещения MIDI-дорожки."
+        }
+        "Plugin Browser" => "Браузер плагинов",
+        "Plugin Manager" => "Диспетчер плагинов",
+        "Plugin Skin" => "Обложка плагина",
+        "Poly Aftertouch" => "Полифонический афтертач",
+        "Post-roll flag" => "Флажок постролла",
+        "Pre-roll flag" => "Флажок преролла",
+        "Presets for instruments aren't supported yet: the engine applies presets to inserts only." => {
+            "Пресеты для инструментов пока не поддерживаются: движок применяет пресеты только к вставкам."
+        }
+        "Pressed buttons" => "Нажатые кнопки",
+        "Previous Response" => "Предыдущий отклик",
+        "Program Change" => "Смена программы",
+        "Raised panels" => "Приподнятые панели",
+        "Read Loudness" => "Считать громкость по LUFS",
+        "Record Safe off" => "Защита от записи выключена",
+        "Record Safe on" => "Защита от записи включена",
+        "Record Safe: Cmd-click to allow recording on this track" => "Защита от записи: Cmd-щелчок разрешает запись на эту дорожку",
+        "Record Safe: Ctrl-click to allow recording on this track" => "Защита от записи: Ctrl-щелчок разрешает запись на эту дорожку",
+        "Relink Audio" => "Пересвязать аудио",
+        "Remove from Favorites" => "Убрать из избранного",
+        "Replace with" => "Заменить на",
+        "Reset Custom Colors" => "Сбросить свои цвета",
+        "Reset Loudness" => "Сбросить измерение громкости",
+        "Restore Previously Shown Tracks" => "Вернуть ранее показанные дорожки",
+        "Retrospective Record: nothing of what was played on a MIDI input during the last playback was kept; some of what was played was lost" => {
+            "Ретроспективная запись: из сыгранного на MIDI-входе во время последнего воспроизведения ничего не сохранилось; часть сыгранного потеряна"
+        }
+        "Retrospective Record: nothing was played on a MIDI input during the last playback" => {
+            "Ретроспективная запись: во время последнего воспроизведения на MIDI-входе ничего не играли"
+        }
+        "Reverse Notes" => "Расположить ноты в обратном порядке",
+        "Saving a hosted plugin's settings as a preset isn't supported yet: its own state wouldn't be kept." => {
+            "Сохранение настроек стороннего плагина в пресет пока не поддерживается: его собственное состояние не сохранилось бы."
+        }
+        "Scan" => "Сканировать",
+        "Scanning for CLAP and VST3 plugins isn't available in this version of SoundCraft." => {
+            "Поиск плагинов CLAP и VST3 в этой версии SoundCraft недоступен."
+        }
+        "Select tracks using this path" => "Выделить дорожки, использующие этот путь",
+        "Selected rows" => "Выбранные строки",
+        "Send pan (drag; double-click centres)" => "Панорама посыла (перетаскивание; двойной щелчок ставит по центру)",
+        "Send {} level" => "Посыл {}: уровень",
+        "Send {} mute" => "Посыл {}: заглушение",
+        "Send {} pan" => "Посыл {}: панорама",
+        "Separator" => "Разделитель",
+        "Set Custom Color" => "Задать свой цвет",
+        "Set Keyboard Shortcut" => "Назначить сочетание клавиш",
+        "Set MIDI Editor View" => "Задать вид MIDI-редактора",
+        "Show Clips in Clip List" => "Показывать клипы в списке клипов",
+        "Show Files in Clip List" => "Показывать файлы в списке клипов",
+        "Show Plugin Window" => "Показать окно плагина",
+        "Show only tracks using this path" => "Показать только дорожки, использующие этот путь",
+        "Show tracks using this path" => "Показать дорожки, использующие этот путь",
+        "Skipped: this file is kept online. Preview or import it to download it." => {
+            "Пропущено: этот файл хранится в сети. Чтобы загрузить его, прослушайте или импортируйте."
+        }
+        "SoundCraft Closed Unexpectedly" => "SoundCraft неожиданно завершил работу",
+        "SoundCraft Nightly is updated by ArtCraft Launcher; this build has no update check" => {
+            "SoundCraft Nightly обновляется через ArtCraft Launcher; в этой сборке нет проверки обновлений"
+        }
+        "SoundCraft stopped responding when it last asked this plugin for its settings, so it doesn't ask any more. Changes made in the plugin's own editor may not be saved." => {
+            "SoundCraft перестал отвечать, когда в прошлый раз запрашивал настройки у этого плагина, поэтому больше их не запрашивает. Изменения, сделанные в собственном редакторе плагина, могут не сохраниться."
+        }
+        "Spill in Mix" => "Развернуть в микшере",
+        "Step Sequencer" => "Пошаговый секвенсор",
+        "Stock" => "Штатная",
+        "Stop finding strips" => "Прекратить поиск линеек",
+        "Success text" => "Текст успеха",
+        "System Exclusive" => "Системные эксклюзивные (SysEx)",
+        "System Realtime" => "Системные реального времени",
+        "Take the clips' own color away, so they follow their track" => "Убрать собственный цвет клипов, чтобы они брали цвет дорожки",
+        "Tempo Ruler" => "Линейка темпа",
+        "Text on selected rows" => "Текст на выбранных строках",
+        "Text on the accent" => "Текст на акцентном фоне",
+        "The Clip List hides clips" => "Список клипов скрывает клипы",
+        "The Clip List hides files" => "Список клипов скрывает файлы",
+        "The Clip List shows clips" => "Список клипов показывает клипы",
+        "The Clip List shows files" => "Список клипов показывает файлы",
+        "The audio output stopped. Use Reconnect audio device in Setup › Playback Engine." => {
+            "Аудиовыход остановился. Выполните «Подключить аудиоустройство заново» в Настройка › Система воспроизведения."
+        }
+        "The end is later than a session can reach." => "Конец находится дальше, чем может достигать сессия.",
+        "The note about a take that was being recorded can't be read, so that take isn't placed. Its audio may be in {folder}. SoundCraft offers “{name}” again at every start until you discard it." => {
+            "Не удалось прочитать сведения о записывавшемся дубле, поэтому он не размещён. Его аудио может быть в папке {folder}. SoundCraft будет предлагать «{name}» при каждом запуске, пока вы не откажетесь от восстановления."
+        }
+        "The position in a second format. Click to choose another, or to show where the pointer is" => {
+            "Позиция во втором формате. Щёлкните, чтобы выбрать другой формат или показывать положение указателя"
+        }
+        "The selected tracks have no clips" => "На выбранных дорожках нет клипов",
+        "The session was saved, but a plugin's newest settings couldn't be read. Save tries again, Don't Save goes on without them." => {
+            "Сессия сохранена, но не удалось считать последние настройки плагина. «Сохранить» повторит попытку, «Не сохранять» продолжит без них."
+        }
+        "The start is later than a session can reach." => "Начало находится дальше, чем может достигать сессия.",
+        "This is the first impulse response in the folder" => "Это первый импульсный отклик в папке",
+        "This is the last impulse response in the folder" => "Это последний импульсный отклик в папке",
+        "This step starts before the clip, so its note starts with the clip" => {
+            "Этот шаг начинается раньше клипа, поэтому его нота начинается вместе с клипом"
+        }
+        "Thresh" => "Порог",
+        "Title bars" => "Заголовки окон",
+        "Track Bounce unavailable" => "Сведение дорожки недоступно",
+        "Track lanes" => "Полосы дорожек",
+        "Transport controls" => "Управление транспортом",
+        "Transport options" => "Параметры транспорта",
+        "Trim the end in either direction" => "Подрезать конец в любую сторону",
+        "Trim the end to the left only" => "Подрезать конец только влево",
+        "Trim the end to the right only" => "Подрезать конец только вправо",
+        "Trim the start in either direction" => "Подрезать начало в любую сторону",
+        "Trim the start to the left only" => "Подрезать начало только влево",
+        "Trim the start to the right only" => "Подрезать начало только вправо",
+        "True peak" => "Истинный пик",
+        "Tuner" => "Тюнер",
+        "Tuner Input, Reference and Reading" => "Вход, эталон и показания тюнера",
+        "Use Sound" => "Использовать звук",
+        "Vel" => "Велос.",
+        "Video Full Screen" => "Видео на весь экран",
+        "Video Sync Offset" => "Смещение синхронизации видео",
+        "Video in Separate Window" => "Видео в отдельном окне",
+        "Volume: click for a fader, Alt-click for 0 dB" => "Громкость: щелчок открывает фейдер, Alt-щелчок ставит 0 dB",
+        "Wait for the bounce to finish publishing" => "Дождитесь, пока сохранится готовый файл сведения",
+        "Warning text" => "Текст предупреждения",
+        "Waveform zoom out (Cmd+Alt+[)" => "Уменьшить масштаб формы волны (Cmd+Alt+[)",
+        "Where the pointer is over the tracks. Click to show a second counter here" => {
+            "Положение указателя над дорожками. Щёлкните, чтобы показать здесь второй счётчик"
+        }
+        "Window background" => "Фон окна",
+        "Your presets" => "Ваши пресеты",
+        "Zoom MIDI Editor" => "Масштабировать MIDI-редактор",
         _ => return menu_translate(source),
     })
 }
