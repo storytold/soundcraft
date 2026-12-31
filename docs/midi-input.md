@@ -264,8 +264,9 @@ another program holds, a device that disconnects during the take (even if it com
 take ends), dropped SysEx messages, or a system MIDI error (during `transport.play` as well) are
 reported in `problems` too. The command returns when it is over; an MCP client can ask for at most
 600 seconds at a time. Ctrl+C ends it early and keeps the take, and `--save` still saves it; a second
-Ctrl+C ends the program at once. (If the parent ignored SIGINT, SIGTERM or SIGHUP — as under `nohup`
-— the handler is not installed and those signals stay ignored.) In `run` and `script`, if a later
+Ctrl+C ends the program at once. A request to end the program (SIGTERM, or SIGHUP when its terminal
+closes) does the same. A signal the parent ignored, as `nohup` does with SIGHUP, stays ignored, and the
+others still keep the take. In `run` and `script`, if a later
 command or `--bounce`/`--save` fails after `transport.record` made clips, the take is autosaved for
 recovery and the error names the recovery folder. When an MCP client closes its connection, or the
 server is asked to end, Play and Record stop at once. A take that was not saved, also one from
