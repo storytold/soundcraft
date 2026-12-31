@@ -90,17 +90,20 @@ fn read(path: &Path) -> Result<Response> {
 /// A true-stereo set ([`SET`]): its name, and its four files.
 pub(super) type Set = (String, [PathBuf; 4]);
 
-/// The set that the file at `path` is one of. `None` for a file with none of the others beside it,
-/// which is a response of its own.
+/// The set that the file at `path` is one of. `None` for a file with none of the others beside it and
+/// for one that isn't mono, whatever its name: each is a response of its own.
 pub(super) fn set_of(path: &Path) -> Option<Set> {
     let (stem, ext) = (path.file_stem()?.to_str()?, path.extension()?.to_str()?);
     let room = SET.iter().find_map(|end| stem.strip_suffix(end)).filter(|room| !room.is_empty())?;
-    // One of them may be in another format; one in the format of `path` comes first.
+    if crate::io::probe_file(path).is_ok_and(|info| info.channels != 1) {
+        return None;
+    }
+    // One of the others may be in another format; one in the format of `path` comes first.
     let files = SET.map(|end| {
         let named = |ext: &str| path.with_file_name(format!("{room}{end}.{ext}"));
         let same = named(ext);
         let other = || craft_audio::DECODE_EXTENSIONS.iter().map(|ext| named(ext)).find(|f| crate::io::file_found(f));
-        if crate::io::file_found(&same) { same } else { other().unwrap_or(same) }
+        if same == path || crate::io::file_found(&same) { same } else { other().unwrap_or(same) }
     });
     let beside = files.iter().any(|f| f != path && crate::io::file_found(f));
     beside.then(|| (format!("{room}.{ext}"), files))
@@ -113,9 +116,18 @@ pub fn impulse_files(path: &Path) -> Vec<PathBuf> {
 }
 
 /// Why a set of which some files are missing is refused. `None` when all four are there.
-pub(super) fn incomplete(files: &[PathBuf; 4]) -> Option<String> {
+fn incomplete(files: &[PathBuf; 4]) -> Option<String> {
     let missing: Vec<&str> = files.iter().filter(|f| !crate::io::file_found(f)).filter_map(|f| f.file_name()?.to_str()).collect();
     (!missing.is_empty()).then(|| format!("a true-stereo set has four files, and its folder lacks {}", missing.join(", ")))
+}
+
+/// Why the headers of its files say that a set can't be loaded, if they do.
+pub(super) fn unfit(files: &[PathBuf; 4]) -> Option<String> {
+    let odd = |file: &PathBuf| {
+        let channels = crate::io::probe_file(file).ok().filter(|info| info.channels != 1)?.channels;
+        Some(format!("{}: {channels} channels; the four files of a true-stereo set are mono", file.file_name()?.to_str()?))
+    };
+    incomplete(files).or_else(|| files.iter().find_map(odd))
 }
 
 /// Reads the four files of a set as one response of four channels, as long as the longest of them.
@@ -491,6 +503,10 @@ mod tests {
             let r = e.execute("mix.impulse_load", &json!({"track": t, "slot": 0, "path": picked.to_string_lossy()})).unwrap();
             assert_eq!((r["name"].as_str(), r["channels"].as_u64()), (Some("Hall"), Some(4)), "{r}");
         }
+        // The file that is asked for is never replaced by one of the same name.
+        let gone = file("L.R", "wav");
+        let e = e.execute("mix.impulse_load", &json!({"track": t, "slot": 0, "path": gone.to_string_lossy()})).unwrap_err().to_string();
+        assert!(e.contains("Hall.L.R.wav"), "{e}");
         std::fs::remove_dir_all(&d).unwrap();
     }
 
@@ -511,6 +527,11 @@ mod tests {
         wav(&file("L.R"), 48_000, one());
         wav(&file("R.L"), 48_000, vec![click(4800, 480, 0.5); 2]);
         assert!(load(&mut e).unwrap_err().to_string().contains("Hall.R.L.wav: 2 channels"));
+        assert_eq!(e.session().sources.len(), before, "no source was added by a refused load");
+        // The stereo file is no part of a set: it is loaded by itself.
+        let stereo = e.execute("mix.impulse_load", &json!({"track": t, "slot": 0, "path": file("R.L").to_string_lossy()})).unwrap();
+        assert_eq!((stereo["name"].as_str(), stereo["channels"].as_u64()), (Some("Hall.R.L"), Some(2)));
+        let before = e.session().sources.len();
         wav(&file("R.L"), 96_000, one());
         assert!(load(&mut e).unwrap_err().to_string().contains("96000 Hz"));
         assert_eq!(e.session().sources.len(), before, "no source was added by a refused load");

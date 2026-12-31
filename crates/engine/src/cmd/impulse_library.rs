@@ -1,7 +1,7 @@
 //! A folder of impulse responses for the IR Reverb: `mix.impulse_list` says what is in it, and
 //! `mix.impulse_step` loads the next or the previous one in the same order, so a whole library can
 //! be tried without a file dialog for each response.
-use super::impulse::{MAX_IMPULSE_VALUES, Set, check_channels, incomplete, load_file, reverb_slot, set_of};
+use super::impulse::{MAX_IMPULSE_VALUES, Set, check_channels, load_file, reverb_slot, set_of, unfit};
 use super::{CommandSpec, always, bad, has_selection, str_param};
 
 use crate::{Engine, EngineError, Result, cmd};
@@ -151,13 +151,12 @@ fn in_folder(library: &Path, files: impl Iterator<Item = PathBuf>) -> Vec<Respon
     for (name, parts) in sets {
         // Four stereo files with such names are four responses. Only the headers of a set are read.
         let whole = parts.len() == 4 && parts.values().all(|(path, _)| crate::io::probe_file(path).is_ok_and(|info| info.channels == 1));
-        let some_missing = parts.len() < 4;
         for (path, mut place) in parts.into_values() {
             if !whole {
-                // A part of an incomplete set is refused here as it is by `mix.impulse_load`.
-                let lacks = if some_missing { set_of(&path).and_then(|(_, files)| incomplete(&files)) } else { None };
+                // A part of a set that can't be loaded is refused here as it is by `mix.impulse_load`.
+                let refused = set_of(&path).and_then(|(_, files)| unfit(&files));
                 let mut own = response(path, place);
-                own.error = own.error.or(lacks);
+                own.error = own.error.or(refused);
                 found.push(own);
                 continue;
             }
@@ -610,13 +609,24 @@ mod tests {
     fn stereo_files_named_like_a_set_are_responses_of_their_own() {
         let files = ["Nave.L.L.wav", "Nave.L.R.wav", "Nave.R.L.wav", "Nave.R.R.wav"];
         let d = library(&files);
-        wav(&d.path().join(files[2]), 2);
+        files.iter().for_each(|file| wav(&d.path().join(file), 2));
         let (mut e, t) = reverb();
         for (i, file) in files.iter().enumerate() {
             let r = step(&mut e, t, d.path(), 1);
             assert_eq!((r["place"].as_u64(), r["of"].as_u64()), (Some(i as u64 + 1), Some(4)), "{r}");
             assert_eq!(r["path"].as_str(), d.path().join(file).to_str(), "{r}");
         }
+    }
+
+    /// With one stereo file among three mono ones, only that one is a response: each of the others is a quarter of one.
+    #[test]
+    fn a_step_goes_past_the_mono_files_of_a_set_with_a_stereo_one() {
+        let d = library(&["Nave.L.L.wav", "Nave.L.R.wav", "Nave.R.L.wav", "Nave.R.R.wav"]);
+        wav(&d.path().join("Nave.R.L.wav"), 2);
+        let (mut e, t) = reverb();
+        let r = step(&mut e, t, d.path(), 1);
+        assert_eq!(r["path"].as_str(), d.path().join("Nave.R.L.wav").to_str(), "{r}");
+        assert!(r["skipped"].as_array().is_some_and(|s| s.len() == 2 && s[0].to_string().contains("Nave.R.L.wav: 2 channels")), "{r}");
     }
 
     #[test]
