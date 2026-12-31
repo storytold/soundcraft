@@ -3091,8 +3091,11 @@ mod tests {
         let gain_key = format!("clip_fx.{}.gain", old_id.0);
         let s = e.session_mut();
         s.edit.values.insert(gain_key, -6.0);
-        let extra = 65_536 - s.edit.values.len() - s.edit.flags.len();
-        s.edit.values.extend((0..extra).map(|i| (format!("other-setting-{i}"), 0.0)));
+        // The copy needs one entry for each setting of the clip: one more than the limit allows.
+        let own = |key: &String| key.ends_with(&format!(".{}", old_id.0)) || key.contains(&format!(".{}.", old_id.0));
+        let held = s.edit.values.keys().chain(s.edit.flags.iter()).filter(|key| own(key)).count();
+        let extra = 65_537 - held;
+        s.edit.values.extend((0..extra).map(|i| (format!("elastic.{}.{i}", old_id.0), 0.0)));
 
         let moved_volume = original_volume - 1.0;
         e.execute_merged("mix.volume", &json!({"track": "Kick", "db": moved_volume}), "fader").unwrap();
@@ -3109,12 +3112,35 @@ mod tests {
         assert!(e.cancel_merge("fader"));
         assert_eq!(e.session().track_by_name("Kick").unwrap().mixer.volume_db, original_volume);
 
-        e.session_mut().edit.values.remove("other-setting-0");
+        // Exactly at the limit, the copy is accepted.
+        let held_before = {
+            let s = e.session_mut();
+            s.edit.values.remove(&format!("elastic.{}.0", old_id.0));
+            s.edit.values.len() + s.edit.flags.len()
+        };
         e.execute("track.duplicate", &params).unwrap();
         let s = e.session();
         let new = s.track_by_name("Kick.dup").unwrap().clips()[0].id;
         assert_eq!(s.edit.values.get(&format!("clip_fx.{}.gain", new.0)), Some(&-6.0));
-        assert_eq!(s.edit.values.len() + s.edit.flags.len(), 65_536);
+        assert_eq!(s.edit.values.len() + s.edit.flags.len(), held_before + 65_536);
+    }
+
+    #[test]
+    fn duplicating_a_track_counts_only_the_settings_the_copy_adds() {
+        let mut e = crate::demo::demo_engine();
+        let old_id = e.session().track_by_name("Kick").unwrap().clips()[0].id;
+        let s = e.session_mut();
+        s.edit.values.insert(format!("clip_fx.{}.gain", old_id.0), -6.0);
+        let extra = 65_536 - s.edit.values.len().min(65_536) - s.edit.flags.len().min(65_536);
+        s.edit.values.extend((0..extra).map(|i| (format!("other-setting-{i}"), 0.0)));
+        let held = s.edit.values.len() + s.edit.flags.len();
+        assert!(held >= 65_536);
+
+        e.execute("track.duplicate", &json!({"tracks": ["Kick"], "playlists": true})).unwrap();
+        let s = e.session();
+        let new = s.track_by_name("Kick.dup").unwrap().clips()[0].id;
+        assert_eq!(s.edit.values.get(&format!("clip_fx.{}.gain", new.0)), Some(&-6.0));
+        assert_eq!(s.edit.values.len() + s.edit.flags.len(), held + 1);
     }
 
     /// Copying a range of an alternate playlist to the main one: between the first and the last clip
