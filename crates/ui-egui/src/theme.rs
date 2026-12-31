@@ -1228,8 +1228,25 @@ fn resolve_palette(theme: &ThemeDef, mode: Mode) -> (Tokens, Vec<craft_theme::Co
     if ink(t.on_selection) < 4.5 {
         t.on_selection = if ink(Color32::BLACK) > ink(Color32::WHITE) { Color32::BLACK } else { Color32::WHITE };
     }
+    if t.accent != table.accent {
+        // A see-through accent shows the panel behind it. Links are read on panels and, in windows, on raised ones.
+        let accent = composite(t.accent, t.panel_bg);
+        let pages = [t.panel_bg, t.panel_bg2];
+        t.accent_dark = dark_accent(accent, if mode == Mode::Light { &pages } else { &[] });
+    }
     let failing = crate::look::failing_pairs(&resolved);
     (t, failing)
+}
+
+/// The dark shade of a custom accent, which no theme token carries: about as far below it as SoundCraft's own is, and
+/// further where white text would not read on it (the open tab under the tracks, the copy badge) or it would not read as
+/// a link on one of `pages`.
+fn dark_accent(accent: Color32, pages: &[Color32]) -> Color32 {
+    let shades = || (30..=100u8).map(|i| accent.lerp_to_gamma(Color32::BLACK, f32::from(i) / 100.0));
+    let on_white = |c: &Color32| contrast_ratio(Color32::WHITE, *c) >= 4.5;
+    // On pages picked darker than any link can be, the tab's text still counts.
+    let link = shades().find(|c| on_white(c) && pages.iter().all(|page| contrast_ratio(*page, *c) >= 4.5));
+    link.or_else(|| shades().find(on_white)).unwrap_or(Color32::BLACK)
 }
 
 /// The contrast ratio between a custom lane colour and the selected lane made from it.
@@ -1683,6 +1700,43 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_custom_accent_shows_on_the_open_tab_too() {
+        for (mode, own) in [(Mode::Dark, Tokens::DARK), (Mode::Light, Tokens::LIGHT)] {
+            for accent in [[0, 200, 60], [255, 220, 0], [120, 0, 0], [255, 255, 255]].map(rgb) {
+                let mut look = crate::look::CustomLook::default();
+                look.set(mode, ColorToken::AccentIndicator, Some(accent));
+                let t = resolve_palette(&crate::look::theme_with(builtin_theme(), &look), mode).0;
+                assert_ne!(t.accent_dark, own.accent_dark, "{mode:?} {accent:?}: the open tab must follow the picked accent");
+                let reads = contrast_ratio(Color32::WHITE, t.accent_dark);
+                assert!(reads >= 4.5, "{mode:?} {accent:?}: its white text must read ({reads:.2} to 1)");
+                let link = contrast_ratio(t.panel_bg, t.accent_dark);
+                assert!(mode == Mode::Dark || link >= 4.5, "{accent:?}: a link must read on the light panels ({link:.2} to 1)");
+            }
+        }
+    }
+
+    #[test]
+    fn the_open_tab_and_links_read_with_a_see_through_accent_and_picked_windows() {
+        let with = |mode, picks: &[(ColorToken, &str)]| {
+            let mut look = crate::look::CustomLook::default();
+            for (token, color) in picks {
+                look.set(mode, *token, crate::look::parse_color(color));
+            }
+            resolve_palette(&crate::look::theme_with(builtin_theme(), &look), mode).0
+        };
+        for accent in ["#3e74b440", "#fadc3c80", "#ffffff80"] {
+            for mode in [Mode::Dark, Mode::Light] {
+                let t = with(mode, &[(ColorToken::AccentIndicator, accent)]);
+                let ratio = contrast_ratio(Color32::WHITE, composite(t.accent_dark, t.panel_bg2));
+                assert!(ratio >= 4.5, "{mode:?} {accent}: white on the open tab is {ratio:.2}");
+            }
+        }
+        let t = with(Mode::Light, &[(ColorToken::AccentIndicator, "#00c83c"), (ColorToken::SurfaceRaised, "#a0a0a0")]);
+        let ratio = contrast_ratio(t.accent_dark, t.panel_bg2);
+        assert!(ratio >= 4.5, "a link in a window is {ratio:.2}");
     }
 
     #[test]
