@@ -11,6 +11,7 @@ mod bus_aux_interval;
 mod bypassed_insert_forgets;
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod clip_effects_start;
+mod clip_effects_tail;
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod fidelity;
 mod folder_solo;

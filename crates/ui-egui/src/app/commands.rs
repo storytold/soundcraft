@@ -2,11 +2,12 @@ use super::{HashMap, SoundApp, TrackId, Value, bounce, menus, midi_editor};
 use soundcraft_engine::cmd::{INSERT_SECTIONS, groups_suspended, send_level_target, send_slot_target};
 use soundcraft_model::Session;
 
-/// Whether command `id` saves or renders what the plugins are set to.
+/// Whether command `id` saves or renders what the hosted plugins are set to.
+/// Track Bounce only renders built-ins. Capturing hosted state would edit the session even on refusal.
 fn stores_plugin_settings(id: &str) -> bool {
     id.starts_with("session.save")
         || id.starts_with("file.bounce")
-        || matches!(id, "file.export_selected_tracks_as_session" | "track.save_preset" | "track.commit" | "track.bounce")
+        || matches!(id, "file.export_selected_tracks_as_session" | "track.save_preset" | "track.commit")
 }
 
 /// Which insert section opened for a plugin, and in which windows, from the reply of `mix.insert`; `None` when none did.
@@ -266,6 +267,8 @@ impl SoundApp {
     fn announce_opened(&mut self, result: &Value, take_note: Option<String>) {
         if let Some(missing) = result["missing"].as_array() {
             self.ui.say(crate::dialogs::opened(&self.engine.session().name, missing.len(), take_note));
+            // The solo mode the session plays in, if it differs, is said after this.
+            self.solo_after_open = true;
         }
     }
 
@@ -324,17 +327,13 @@ impl SoundApp {
         self.copy_to_send_status = Some(self.ui.status.clone());
     }
 
-    /// After command `id` succeeded, forget the plugin edits a save couldn't read, and let go of the
-    /// autosave of a session it replaced (`replacing`; kept when `keep`), or of one a save made
-    /// unneeded, unless a take Stop couldn't read still waits in its plan, or an import that plays
-    /// its original and that Undo or Redo can bring back is not saved yet.
+    /// After command `id` succeeded, let go of the autosave of a session it replaced (`replacing`;
+    /// kept when `keep`), or of one a save made unneeded, unless a take Stop couldn't read still
+    /// waits in its plan, or an import that plays its original and that Undo or Redo can bring back
+    /// is not saved yet.
     fn release_autosave_after(&mut self, id: &str, replacing: bool, keep: bool) {
-        // What a save couldn't take from a plugin was best effort: it isn't an unsaved change to ask about again.
-        if matches!(id, "session.save" | "session.save_as") {
-            self.editor_states_unread.clear();
-            if !self.engine.is_dirty() && self.engine.needs_recovery_copy() {
-                self.recovery_retention = crate::RecoveryRetention::PendingSave;
-            }
+        if matches!(id, "session.save" | "session.save_as") && !self.engine.is_dirty() && self.engine.needs_recovery_copy() {
+            self.recovery_retention = crate::RecoveryRetention::PendingSave;
         }
         if replacing {
             self.release_autosave(keep);
@@ -636,6 +635,9 @@ impl SoundApp {
         let names_one = command_names_hosted_plugin(id, &params);
         let _wait = names_one.then(|| soundcraft_mix::TryWaiting::set(true));
         self.add_timeline_width(id, &mut params);
+        if !releasing_audition && crate::work::refuses(self, id) {
+            return Err(self.ui.status.clone());
+        }
         midi_editor::patterns::name_open_clip(self, id, &mut params);
         if matches!(id, "session.new" | "session.open" | "session.close" | "session.revert" | "session.recovery.open")
             && bounce::refuses_session_switch(self)
@@ -670,7 +672,8 @@ impl SoundApp {
         self.settle_take_tail_for(id, replacing);
         let stored = self.store_moved_plugin_states(id, &params)?;
         let mut unread = Vec::new();
-        if !stored && stores_plugin_settings(id) {
+        // (not when its result from the background waits: a session changed now would cost that)
+        if !stored && !self.engine.has_offer(id) && stores_plugin_settings(id) {
             // Third-party plugins keep state the session can't see: store it first, so it is
             // saved and heard however the command was reached. An edit made in a plugin's editor
             // since the last poll is taken first, or a queued older value would be stored beside
@@ -781,7 +784,9 @@ impl SoundApp {
                 midi_editor::follow_focused_note(self, focus_before, &v);
                 self.release_autosave_after(id, replacing, keep_take || keep_recovered);
                 self.say_warning(id, &v);
+                self.follow_solo_mode_after(id, &v);
                 if id == "app.quit" {
+                    crate::work::cancel(self);
                     self.request_quit();
                     // Only a quit sent by a request keeps unsaved work: `control` sets this again after.
                     self.quit_keeps_work = false;

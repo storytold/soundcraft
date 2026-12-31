@@ -18,7 +18,7 @@ mod playback;
 pub(crate) mod plugin_watch;
 mod plugins;
 
-pub(crate) use audio::{InputWidth, LowLatency, PendingReopen, SignalWatch, Stall};
+pub(crate) use audio::{InputWidth, LowLatency, PendingReopen, SignalWatch, Stall, save_left_audio_out};
 pub(crate) use commands::shown_section_text;
 pub(crate) use input::{HeldPress, mix_raw_input};
 pub(crate) use midi::MidiPreview;
@@ -84,6 +84,7 @@ impl SoundApp {
             input_width: InputWidth::default(),
             low_latency_said: None,
             stop_note: Vec::new(),
+            stopped_take: None,
             lost_refusal: None,
             stall: None,
             lost_output: false,
@@ -151,6 +152,17 @@ impl SoundApp {
             updates_rt: updates_ui::Runtime::default(),
             meters: HashMap::new(),
             main_meter: MeterDisplay::default(),
+            listen_meter: MeterDisplay::default(),
+            listen_level_closed_by_press: false,
+            solo_seen: None,
+            solo_said_at: 0,
+            solo_frame_mark: 0,
+            solos_cleared: false,
+            solo_after_open: false,
+            focus_afl_pfl_path: false,
+            level_press: None,
+            listen_level_at: None,
+            focus_listen_level: false,
             meter_snapshot: soundcraft_playback::MeterSnapshot::default(),
             gesture: None,
             fader_gesture_in_mix: false,
@@ -254,8 +266,8 @@ impl SoundApp {
             last_write_at: i64::MIN,
             write_pass: crate::WritePass::default(),
             editor_states: Vec::new(),
+            unstored_plugins: Vec::new(),
             replaced_states: Default::default(),
-            editor_states_unread: Vec::new(),
             linked_echoes: LinkEchoes::default(),
             history_moves: Vec::new(),
             plugin_turn: None,
@@ -280,10 +292,13 @@ impl SoundApp {
             last_meter_block: f64::NEG_INFINITY,
             video: video_track::VideoPool::default(),
             bounce: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            track_bounce: None,
             freeze: None,
             freeze_storing: false,
             stems: None,
             imports: import::Imports::default(),
+            work: crate::work::Works::default(),
             opening: opening::Opening::default(),
             #[cfg(any(unix, windows))]
             media: Default::default(),
@@ -302,6 +317,8 @@ impl SoundApp {
         // text only through the running instance.
         app.engine.set_temporary_plugins(false);
         app.set_player(player);
+        // The solo mode it starts in is no news: what changes it is.
+        app.take_solo_mode();
         app
     }
 
@@ -482,6 +499,8 @@ impl SoundApp {
         // Before the drain: a command would end the press's undo step, and what it selects would be replaced.
         edit_window::scroll::undo_pinched_press(self, ctx);
         edit_window::scroll::drain(self, ctx);
+        // A device with more or fewer outputs, or a session no command opened (a recovery).
+        self.follow_solo_frame();
         crate::control::drain(self, ctx);
         #[cfg(target_os = "macos")]
         crate::os_dialog::follow_control(self, ctx);
@@ -516,6 +535,7 @@ impl SoundApp {
             opening::step(self);
             crate::freeze::step(self, ctx);
             import::step(self, ctx);
+            crate::work::step(self, ctx);
             #[cfg(any(unix, windows))]
             crate::media_catalog::step(self, ctx);
             updates_ui::tick(self, ctx);
@@ -868,7 +888,7 @@ impl SoundApp {
             let smooth_scroll = self.is_playing() && self.engine.session().edit.scrolling == "continuous";
             let hz = if self.ui.window == MainWindow::Mix || smooth_scroll { 60 } else { 30 };
             ctx.request_repaint_after(std::time::Duration::from_millis(1000 / hz));
-        } else if self.main_meter.is_moving() || self.meters.values().any(MeterDisplay::is_moving) {
+        } else if self.main_meter.is_moving() || self.listen_meter.is_moving() || self.meters.values().any(MeterDisplay::is_moving) {
             ctx.request_repaint_after(std::time::Duration::from_millis(80));
         } else if !self.pending_shots.is_empty() || !self.synthetic.is_empty() {
             ctx.request_repaint();

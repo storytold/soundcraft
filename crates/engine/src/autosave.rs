@@ -608,6 +608,14 @@ mod history {
         pub(super) fn handled(&self) -> bool {
             self.latest && self.digest.as_ref().is_some_and(|sum| read_small(&self.location().join("saved")).as_ref() == Some(sum))
         }
+        fn matches_origin(&self, stored: &str) -> bool {
+            match (&self.origin, self.redacted_origin) {
+                (Some(path), None) => path == stored && crate::file_access::check_read(path).is_ok(),
+                (None, Some(hash)) => blake3::hash(stored.as_bytes()) == hash,
+                (None, None) => stored.is_empty(),
+                (Some(_), Some(_)) => false,
+            }
+        }
         // Return the very bytes covered by the checksum. Never reopen the
         // recording plan after validation or borrow it from the flat mirror.
         pub(super) fn validated_plan(&self) -> Result<Option<String>> {
@@ -618,7 +626,7 @@ mod history {
             let current = current
                 .filter(|c| {
                     self.digest.as_ref() == Some(&c.digest)
-                        && self.origin.as_deref().unwrap_or_default() == c.origin
+                        && self.matches_origin(&c.origin)
                         && self.origin_len == c.origin_len
                         && self.recording == c.plan.is_some()
                 })
@@ -827,6 +835,10 @@ mod history {
             Some(())
         }
         pub(super) fn newest(dir: PathBuf) -> Option<Self> {
+            Self::scan(dir, None)
+        }
+
+        pub(super) fn scan(dir: PathBuf, selected: Option<&Self>) -> Option<Self> {
             let mut ids = Vec::new();
             for entry in fs::read_dir(&dir).ok()?.flatten() {
                 if entry.file_type().is_ok_and(|t| t.is_dir())
@@ -851,7 +863,14 @@ mod history {
                 } else {
                     (read_small(&path.join(ORIGIN)).unwrap_or_default(), mirrored_len(&path), path.join(RECORDING).is_file(), None)
                 };
-                let origin = (!origin.is_empty() && crate::file_access::check_read(&origin).is_ok()).then_some(origin);
+                // Remember a hidden origin only by its hash. When a later save
+                // rechecks the history outside the original scope, keep those
+                // paths hidden and compare the same metadata as at selection.
+                let hidden = selected.is_some_and(|s| s.versions().any(|v| v.number == number && v.redacted_origin.is_some()));
+                let redacted_origin =
+                    (!origin.is_empty() && (hidden || crate::file_access::check_read(&origin).is_err())).then(|| blake3::hash(origin.as_bytes()));
+                let origin = (!origin.is_empty() && redacted_origin.is_none()).then_some(origin);
+                copy |= redacted_origin.is_some();
                 let session = path.join(SESSION);
                 let saved = fs::metadata(&session).ok()?.modified().ok()?;
                 let name = saved_name(&session)
@@ -860,6 +879,7 @@ mod history {
                     dir: dir.clone(),
                     name,
                     origin,
+                    redacted_origin,
                     origin_len,
                     latest: index == 0 && digest.is_some(),
                     digest,
@@ -1587,8 +1607,13 @@ impl CopyStamp {
 /// Pick an unused name, including when another program has created a file at the
 /// next numbered name. The later exclusive create actually reserves it.
 fn fresh_copy_name(audio_dir: &Path, name: &str, next: &mut u64) -> Result<String> {
+    let name = sanitize_name(name.trim_start_matches(['.', ' ']));
     loop {
-        let candidate = with_ending(&sanitize_name(name), &format!(" {next}.autosave.wav"));
+        let ending = format!(" {next}.autosave.wav");
+        // Fitting can expose a space at the cut. The stem must still pass
+        // interrupted_copy's name check after a crash during Discard.
+        let stem = crate::io::fit_name(&name, &ending).trim_end();
+        let candidate = format!("{stem}{ending}");
         *next = next.checked_add(1).ok_or_else(|| EngineError::Io("no unused autosave copy number".into()))?;
         let path = audio_dir.join(&candidate);
         match std::fs::symlink_metadata(&path) {
@@ -1840,6 +1865,16 @@ impl Autosave {
                 if !self.still_ours()? || !self.check_lock()? {
                     return Err(EngineError::Io(format!("{}: autosave folder changed", self.dir.display())));
                 }
+            }
+            // A verified remount can change the device number. Only refresh
+            // the published identity after the lock checks, and retry here
+            // if reopening the folder failed on the previous write.
+            if self.active.1 != self.directory {
+                let active = ActiveFolder::register(&self.dir)?;
+                if active.1 != self.directory {
+                    return Err(EngineError::Io(format!("{}: autosave folder changed", self.dir.display())));
+                }
+                self.active = Arc::new(active);
             }
             Ok(true)
         }
@@ -2114,8 +2149,9 @@ pub struct Leftover {
     pub dir: PathBuf,
     /// The session's name.
     pub name: String,
-    /// The session file it was autosaved from, if it had one.
+    /// The session file it was autosaved from, if visible to the caller.
     pub origin: Option<String>,
+    redacted_origin: Option<blake3::Hash>,
     pub saved: SystemTime,
     /// A recording was still running in it.
     pub recording: bool,
@@ -2149,6 +2185,133 @@ const SYNC_PREFIX: &str = "confirm-directory-";
 
 fn sync_marker(name: &str) -> bool {
     name.strip_prefix(SYNC_PREFIX).is_some_and(|id| id.len() == 64 && id.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
+}
+
+// When the autosave drive is unavailable, record each new directory on the
+// destination drive before creating it. A retry can find the notes by walking
+// its own path, without trusting a path supplied by a file or checkpoint.
+pub(crate) struct DestinationNotes(Vec<DestinationNote>);
+
+#[derive(PartialEq, Eq)]
+struct DestinationNote {
+    path: PathBuf,
+    #[cfg(any(unix, windows))]
+    handle: same_file::Handle,
+}
+
+impl DestinationNotes {
+    const CONTENTS: &'static [u8] = b"SoundCraft pending directory confirmation v1\n";
+
+    fn marker(child: &Path) -> PathBuf {
+        // The filesystem can return another case or Unicode spelling on retry.
+        let name = child.file_name().unwrap_or_default();
+        let folded = name.to_str().map(crate::io::fold_case);
+        let key = blake3::hash(folded.as_deref().map_or(name.as_encoded_bytes(), str::as_bytes));
+        child.with_file_name(format!(".soundcraft-confirm-{key}"))
+    }
+
+    fn identify(path: &Path) -> Option<DestinationNote> {
+        use std::io::Read;
+        marker_file(path.parent()?, path.file_name()?.to_str()?, Self::CONTENTS.len() as u64).then_some(())?;
+        let mut file = open_plain(path)?;
+        let mut bytes = [0; Self::CONTENTS.len()];
+        file.read_exact(&mut bytes).ok()?;
+        (bytes == Self::CONTENTS).then_some(())?;
+        Some(DestinationNote {
+            path: path.to_owned(),
+            #[cfg(any(unix, windows))]
+            handle: same_file::Handle::from_file(file).ok()?,
+        })
+    }
+
+    pub(crate) fn prepare(base: &Path, missing: &Path, fallback: bool, parents: &mut Vec<PathBuf>, confirm: fn(&Path) -> Result<()>) -> Result<Self> {
+        let dest = base.join(missing);
+        let mut notes = Vec::new();
+        if fallback {
+            let new: Vec<_> = dest.ancestors().take_while(|d| *d != base).collect();
+            for child in new.into_iter().rev() {
+                let path = Self::marker(child);
+                // A stop after create_new can leave an empty note. Any entry requires
+                // confirmation below, but only an intact, recognized note may be removed.
+                match std::fs::File::create_new(&path) {
+                    Ok(mut file) => {
+                        // Never unlink by name on a write failure. A retry can use the partial note.
+                        file.write_all(Self::CONTENTS).and_then(|()| file.sync_all()).map_err(|e| io_error(&path, e))?;
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+                    Err(err) => return Err(io_error(&path, err)),
+                }
+                let parent = child.parent().ok_or_else(|| EngineError::Io("Missing session folder".into()))?;
+                // A directory can accept writes even when it cannot be opened for sync.
+                // Confirmation after writing the session is still mandatory.
+                if let Err(err) = confirm(parent) {
+                    log::warn!("could not confirm the note for a new folder: {err}");
+                }
+                std::fs::create_dir(child).map_err(|e| io_error(child, e))?;
+                parents.push(parent.to_owned());
+            }
+        }
+        // A previous attempt can have created part or all of this path.
+        // Even a damaged note requires confirmation, but we never remove it.
+        for child in dest.ancestors() {
+            let Some(parent) = child.parent() else { break };
+            let path = Self::marker(child);
+            match std::fs::symlink_metadata(&path) {
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(err) => return Err(io_error(&path, err)),
+                Ok(_) => {
+                    parents.push(parent.to_owned());
+                    notes.extend(Self::identify(&path));
+                }
+            }
+        }
+        parents.sort_unstable_by_key(|dir| std::cmp::Reverse(dir.components().count()));
+        parents.dedup();
+        Ok(Self(notes))
+    }
+
+    pub(crate) fn confirmed(self) {
+        for note in self.0 {
+            if Self::identify(&note.path).as_ref() == Some(&note) {
+                remove_file_logged(note.path);
+            }
+        }
+    }
+}
+
+#[test]
+fn an_interrupted_destination_note_still_requires_confirmation_but_does_not_block_a_retry() {
+    let root = tempfile::tempdir().unwrap();
+    let base = root.path().canonicalize().unwrap();
+    let missing = Path::new("New");
+    let child = base.join(missing);
+    let note = DestinationNotes::marker(&child);
+    // The writer stopped after creating the note, before writing its contents or making the folder.
+    std::fs::File::create_new(&note).unwrap();
+    let mut parents = Vec::new();
+    let notes = DestinationNotes::prepare(&base, missing, true, &mut parents, history::sync).unwrap();
+    assert!(child.is_dir());
+    assert_eq!(parents, std::slice::from_ref(&base));
+    notes.confirmed();
+    assert!(std::fs::read(&note).unwrap().is_empty());
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn directory_notes_follow_normalized_names_and_never_delete_a_replacement() {
+    let root = tempfile::tempdir().unwrap();
+    let base = root.path().canonicalize().unwrap();
+    let missing = Path::new("Caf\u{e9}");
+    let marker = DestinationNotes::marker(&base.join("Cafe\u{301}"));
+    // A previous save stopped after recording the intent, before mkdir.
+    write_synced(&marker, DestinationNotes::CONTENTS).unwrap();
+    let mut parents = Vec::new();
+    let notes = DestinationNotes::prepare(&base, missing, false, &mut parents, history::sync).unwrap();
+    assert_eq!(parents, std::slice::from_ref(&base));
+    std::fs::rename(&marker, base.join("old")).unwrap();
+    write_synced(&marker, DestinationNotes::CONTENTS).unwrap();
+    notes.confirmed();
+    assert!(marker.is_file());
 }
 
 impl Recovery {
@@ -2281,7 +2444,7 @@ impl Leftover {
     }
 
     fn current_contents(&self) -> Option<()> {
-        let mut current = Self::newest(self.dir.clone())?;
+        let mut current = Self::scan(self.dir.clone(), Some(self))?;
         // Saving the project can turn this same checkpoint into a copy.
         // Compare everything else, including the verified earlier versions.
         if self.latest {
@@ -2497,8 +2660,12 @@ fn unheld(dir: &Path) -> Option<Option<(Leftover, bool)>> {
 
 // A second name for someone else's file is never our marker.
 fn empty_marker(dir: &Path, name: &str) -> bool {
+    marker_file(dir, name, 0)
+}
+
+fn marker_file(dir: &Path, name: &str, len: u64) -> bool {
     let Ok(meta) = std::fs::symlink_metadata(dir.join(name)) else { return false };
-    if !meta.is_file() || meta.len() != 0 {
+    if !meta.is_file() || meta.len() != len {
         return false;
     }
     #[cfg(unix)]
@@ -2526,7 +2693,7 @@ fn empty_marker(dir: &Path, name: &str) -> bool {
             return false;
         };
         file.GetFileInformationByHandle()
-            .is_ok_and(|info| info.nNumberOfLinks == 1 && info.nFileSize() == 0 && !info.dwFileAttributes.has(co::FILE_ATTRIBUTE::REPARSE_POINT))
+            .is_ok_and(|info| info.nNumberOfLinks == 1 && info.nFileSize() == len && !info.dwFileAttributes.has(co::FILE_ATTRIBUTE::REPARSE_POINT))
     }
     #[cfg(not(any(unix, windows)))]
     {
@@ -2722,6 +2889,7 @@ fn recover_with_reader(
     // The recovered work is not what the file at `path` holds, and the Undo that led to it is gone: no track ID is
     // known to be the file's own track (Revert drops copied track markers).
     e.id_floor = 0;
+    e.file_seen = e.path.as_deref().and_then(|own| crate::io::held_by(Path::new(own)));
     if let Some((plan, takes, placed)) = unfinished {
         // A take repaired in a Media Folder whose drive went away before it could be read is
         // placed by recovering again from the plan, once the drive is back.
@@ -3796,6 +3964,30 @@ mod tests {
     }
 
     #[test]
+    fn interrupted_discard_recognizes_fitted_multibyte_copy_names() {
+        let root = tempfile::tempdir().unwrap();
+        let mut writer = Autosave::create(root.path(), "Song").unwrap();
+        let mut e = Engine::default();
+        record(&mut e, 0.5);
+        record(&mut e, -0.5);
+        // The next character after the space won't fit before the suffix.
+        let note = "\u{97f3}";
+        e.session_mut().sources[0].name = format!("{} {}", note.repeat(79), note.repeat(20));
+        e.session_mut().sources[1].name = ". . take".into();
+        writer.write(e.session(), None, None).unwrap();
+        let dir = writer.dir.clone();
+        drop(writer);
+        let audio = dir.join("Audio Files");
+        assert_eq!(std::fs::read_dir(&audio).unwrap().count(), 2);
+        assert!(Leftover::discard_remnant(&audio, "Audio Files"));
+        // Discard removed the document but stopped before deleting the WAVs.
+        std::fs::write(dir.join(DISCARDED), "").unwrap();
+        std::fs::remove_file(dir.join(SESSION)).unwrap();
+        sweep(root.path());
+        assert!(!dir.exists());
+    }
+
+    #[test]
     fn saved_audio_is_referenced_and_takes_are_copied_once() {
         let dir = folder("autosave-copies");
         let path = dir.join("Song/Song.scraft");
@@ -3816,6 +4008,28 @@ mod tests {
         assert_eq!(paths, [(true, false), (false, true)]);
         assert_eq!(levels(&r), [0.5, -0.25]);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A recovery that has its session's file notices when another copy saves there before it does.
+    #[test]
+    fn a_recovery_does_not_replace_what_is_saved_to_its_file_later() {
+        let dir = Gone(folder("autosave-saved-after"));
+        let path = dir.0.join("Song/Song.scraft");
+        let mut e = Engine::default();
+        record(&mut e, 0.5);
+        crate::io::save_session(&mut e, &path.to_string_lossy()).unwrap();
+        backdate(&path);
+        record(&mut e, -0.25);
+        let mut a = Autosave::create(&dir.0.join("Autosave"), "Song").unwrap();
+        a.write(e.session(), e.path.as_deref(), None).unwrap();
+        drop(a);
+        let left = leftovers(&dir.0.join("Autosave"));
+        let mut r = Engine::default();
+        recover(&mut r, &left[0]).unwrap();
+        assert_eq!(r.path.as_deref(), path.to_str());
+        std::fs::write(&path, b"another copy's work").unwrap();
+        assert!(r.execute("session.save", &serde_json::json!({})).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"another copy's work");
     }
 
     #[cfg(unix)]
@@ -3875,6 +4089,41 @@ mod tests {
         assert!(active.relock_after_remount().is_err());
         active.discard();
         assert_eq!(std::fs::read(&path).unwrap(), b"another owner");
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn a_write_after_a_verified_remount_refreshes_the_replacement_folder() {
+        let root = tempfile::tempdir().unwrap();
+        let mut folder = Autosave::create(root.path(), "Open").unwrap();
+        folder.write(&Session::default(), None, None).unwrap();
+        let path = folder.dir.canonicalize().unwrap();
+        // Model the state after relocking the original folder on a new device.
+        // Its lock and directory are current, but the published handle is stale.
+        Arc::get_mut(&mut folder.active).unwrap().1 = same_file::Handle::from_path(root.path()).unwrap();
+        let published = Arc::new(Mutex::new(Published { folder: Arc::downgrade(&folder.active), ..Published::default() }));
+        let replacement = Replacement { published: Arc::downgrade(&published), epoch: 0 };
+        assert!(replacement.active().is_none());
+        let mut writer = Writer {
+            published,
+            root: root.path().to_owned(),
+            failure: Arc::default(),
+            worked: Arc::default(),
+            received: 1,
+            saved: Arc::default(),
+            folder: Some(folder),
+            previous: Vec::new(),
+            pending: Some((Arc::new(Session { name: "After remount".into(), ..Session::default() }), None, None)),
+            take_folders: Vec::new(),
+            last: None,
+            written: Ok(()),
+        };
+        writer.write_pending();
+        writer.written.as_ref().unwrap();
+        assert!(replacement.active().is_some_and(|active| active.0 == path));
+        assert!(inside_active_folder(&path));
+        drop(writer);
+        assert!(!inside_active_folder(&path));
     }
 
     #[cfg(windows)]
@@ -7227,6 +7476,51 @@ mod tests {
             assert!(open_session(&mut e, &project).unwrap().is_empty());
             assert_eq!(levels(&e), [0.5], "{location}");
         }
+    }
+
+    #[test]
+    fn a_scoped_recovery_opens_as_a_copy_when_the_original_is_outside_the_roots() {
+        use crate::file_access::{AutomationRoots, confine};
+        let dir = tempfile::tempdir().unwrap();
+        let work = dir.path().join("work");
+        std::fs::create_dir(&work).unwrap();
+        let root = work.join(AGENT_FOLDER);
+        let song = dir.path().join("Song.scraft");
+        let mut source = Engine::default();
+        crate::io::save_session(&mut source, song.to_str().unwrap()).unwrap();
+        backdate(&song);
+        let original = std::fs::read(&song).unwrap();
+        let mut writer = Autosave::create(&root, "Song").unwrap();
+        writer.write(source.session(), source.path.as_deref(), None).unwrap();
+        source.execute("track.new", &json!({"name": "Vocal"})).unwrap();
+        writer.write(source.session(), source.path.as_deref(), None).unwrap();
+        drop(writer);
+
+        let mut e = Engine::default();
+        let roots = AutomationRoots::new(&[&work], &[&work]).unwrap();
+        confine(roots.as_ref(), || {
+            let listed = e.execute("session.recovery.list", &json!({})).unwrap();
+            let entry = &listed["found"][0];
+            assert!(entry["session_file"].is_null());
+            let left = find(&root).unwrap().remove(0).0;
+            assert!(left.is_copy() && left.origin.is_none());
+            assert!(left.earlier()[0].origin.is_none());
+            // Changing the stored origin must still invalidate the offer.
+            let origin = left.location().join(ORIGIN);
+            let before = std::fs::read(&origin).unwrap();
+            std::fs::write(&origin, b"another project").unwrap();
+            assert!(recover(&mut e, &left).is_err());
+            std::fs::write(origin, before).unwrap();
+
+            let opened = e.execute("session.recovery.open", &json!({"dir": entry["dir"]})).unwrap();
+            assert!(opened["path"].is_null() && e.path.is_none());
+            assert!(e.is_dirty() && e.session().track_by_name("Vocal").is_some());
+        });
+        // Leaving the scope must not grant an implicit write-back.
+        assert!(e.execute("session.save", &json!({})).is_err());
+        e.execute("session.save_as", &json!({"path": work.join("Recovered.scraft")})).unwrap();
+        assert!(!e.needs_recovery_copy() && leftovers(&root).is_empty());
+        assert_eq!(std::fs::read(song).unwrap(), original);
     }
 
     #[test]
