@@ -390,6 +390,9 @@ fn a_replacement_process_gets_the_unsaved_work_or_the_saved_session() {
         .unwrap();
     app.run("track.new", json!({"name": "Bass"})).unwrap();
     app.prepare_graphics_restart();
+    // A window recreation that fails does not end the session: work can still change before the
+    // process fallback is chosen, and the handover asked then must contain it, not the first autosave.
+    app.run("track.new", json!({"name": "Keys"})).unwrap();
     let Some(SessionHandover::Recover(kept)) = app.hand_over_session() else { panic!("unsaved work is recovered") };
     let left = leftovers(&root);
     assert!(left.iter().any(|l| l.dir == kept), "the replacement process can recover it: {left:?}");
@@ -397,6 +400,7 @@ fn a_replacement_process_gets_the_unsaved_work_or_the_saved_session() {
     let mut next = launch(&root);
     assert!(next.recover(&left[0]));
     assert!(next.engine.session().track_by_name("Bass").is_some());
+    assert!(next.engine.session().track_by_name("Keys").is_some(), "work after the first window loss is handed over too");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
