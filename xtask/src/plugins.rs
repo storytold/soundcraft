@@ -54,7 +54,7 @@ impl Options {
 
 /// How a `soundcraft-cli` process ended.
 #[derive(Debug, PartialEq)]
-enum Ended {
+pub(super) enum Ended {
     /// What it printed, a line for each command, and what it warned of.
     Fine(String, Vec<String>),
     /// Its own error message, and what it warned of.
@@ -63,28 +63,35 @@ enum Ended {
     TimedOut,
 }
 
-struct Runner {
-    cli: PathBuf,
+pub(super) struct Runner {
+    pub(super) cli: PathBuf,
     /// The run's folder: settings, sessions and renders.
-    dir: PathBuf,
-    timeout: Duration,
+    pub(super) dir: PathBuf,
+    pub(super) timeout: Duration,
 }
 
 impl Runner {
-    fn file(&self, name: &str) -> PathBuf {
+    pub(super) fn file(&self, name: &str) -> PathBuf {
         self.dir.join(name)
     }
 
-    /// `soundcraft-cli run`, starting from the session `from` and saving to `save`.
-    fn run(&self, from: Option<&str>, commands: &[(&str, Value)], save: Option<&str>, timeout: Duration) -> Result<Ended, String> {
+    /// `soundcraft-cli` in the run's folder, with settings of its own.
+    pub(super) fn command(&self) -> Result<Command, String> {
         let mut c = Command::new(&self.cli);
-        c.arg("run").current_dir(&self.dir).env("SOUNDCRAFT_CONFIG_DIR", self.file("settings")).env("SOUNDCRAFT_NO_PREFS", "0");
+        c.current_dir(&self.dir).env("SOUNDCRAFT_CONFIG_DIR", self.file(SETTINGS)).env("SOUNDCRAFT_NO_PREFS", "0");
         // The CLI runs in another folder: one named from here would be looked for there.
         for var in ["CLAP_PATH", "VST3_PATH"] {
             if let Some(folders) = std::env::var_os(var) {
                 c.env(var, whole_paths(&folders).map_err(|e| format!("{var}: {e}"))?);
             }
         }
+        Ok(c)
+    }
+
+    /// `soundcraft-cli run`, starting from the session `from` and saving to `save`.
+    fn run(&self, from: Option<&str>, commands: &[(&str, Value)], save: Option<&str>, timeout: Duration) -> Result<Ended, String> {
+        let mut c = self.command()?;
+        c.arg("run");
         if let Some(from) = from {
             c.arg("--in").arg(self.file(from));
         }
@@ -98,7 +105,7 @@ impl Runner {
     }
 
     /// Runs `c` for at most `timeout`. Its output goes through files: a full pipe can't stop it.
-    fn wait(&self, mut c: Command, timeout: Duration) -> Result<Ended, String> {
+    pub(super) fn wait(&self, mut c: Command, timeout: Duration) -> Result<Ended, String> {
         let (out, err) = (self.file("out.txt"), self.file("err.txt"));
         let create = |p: &Path| std::fs::File::create(p).map_err(|e| format!("{}: {e}", p.display()));
         let mut child =
@@ -159,7 +166,7 @@ fn ended(status: ExitStatus, out: String, err: &str) -> Ended {
 /// What the command `id` answered in the output of a run. A plugin loaded in the process can print
 /// to the same stream, even without ending its line: the answer is the first `id: ` whose rest is
 /// the JSON of one line, wherever in the line it starts.
-fn answer(out: &str, id: &str) -> Result<Value, String> {
+pub(super) fn answer(out: &str, id: &str) -> Result<Value, String> {
     let marker = format!("{id}: ");
     let mut said = out.lines().filter_map(|l| l.find(&marker).map(|at| &l[at + marker.len()..]));
     let first = said.next().ok_or_else(|| format!("no answer from {id}"))?;
@@ -226,8 +233,9 @@ struct Row {
 
 impl Row {
     /// Something here deserves a look.
-    fn suspect(&self) -> bool {
+    fn suspect(&self, plugin: &Plugin) -> bool {
         self.loads != "yes"
+            || (plugin.instrument && self.sound == "silent")
             || !matches!(self.sound.as_str(), "yes" | "silent" | "unchanged")
             || self.setting.starts_with(FAILED)
             || self.setting.starts_with("crashed")
@@ -319,7 +327,7 @@ fn check(r: &Runner, p: &Plugin, dry: &[Vec<f32>]) -> Result<Row, String> {
 /// Whether the saved `session` still sounds like `was` once it is opened again.
 fn reopened(r: &Runner, p: &Plugin, session: &str, was: Option<&Vec<Vec<f32>>>) -> Result<String, String> {
     let path = r.file("reopened.wav");
-    let bounce = json!({"path": path.to_string_lossy(), "start": 0, "end": FRAMES, "bit_depth": "32f", "dither": false});
+    let bounce = json!({"path": path.to_string_lossy(), "start": 0, "end": FRAMES, "bit_depth": "32f", "dither": false, "replace": true});
     if let Some(bad) = trouble(&r.run(Some(session), &[("file.bounce_mix", bounce.clone())], None, r.timeout)?, p) {
         return Ok(bad);
     }
@@ -409,7 +417,7 @@ fn sound(channels: &[Vec<f32>]) -> String {
 }
 
 /// The largest difference between two renders; endless when one is longer or holds no number.
-fn far_apart(a: &[Vec<f32>], b: &[Vec<f32>]) -> f32 {
+pub(super) fn far_apart(a: &[Vec<f32>], b: &[Vec<f32>]) -> f32 {
     if a.len() != b.len() || a.iter().zip(b).any(|(a, b)| a.len() != b.len()) {
         return f32::INFINITY;
     }
@@ -449,7 +457,7 @@ fn lag(dry: &[Vec<f32>], wet: &[Vec<f32>]) -> String {
 }
 
 /// The channels of a 32-bit float WAV, as the bounce writes it.
-fn read_wav(path: &Path) -> Result<Vec<Vec<f32>>, String> {
+pub(super) fn read_wav(path: &Path) -> Result<Vec<Vec<f32>>, String> {
     let bytes = std::fs::read(path).map_err(|e| format!("the bounce can't be read: {e}"))?;
     parse_wav(&bytes).ok_or_else(|| "the bounce isn't a 32-bit float WAV".to_owned())
 }
@@ -553,7 +561,7 @@ const HEADER: &str =
     "| Plugin | Maker | Version | Format | Loads | Sound | Repeats | Setting | Reopens | Delay left |\n|---|---|---|---|---|---|---|---|---|---|\n";
 
 /// `soundcraft-cli` from an optimized build, built first when none was named.
-fn cli(named: Option<PathBuf>) -> Result<PathBuf, String> {
+pub(super) fn cli(named: Option<PathBuf>) -> Result<PathBuf, String> {
     if let Some(cli) = named {
         return std::path::absolute(cli).map_err(|e| e.to_string());
     }
@@ -584,6 +592,13 @@ pub fn run(args: &[String]) -> Result<(), String> {
     let cli = cli(o.cli.clone())?;
     remove_stopped_runs(&dir);
     let (work, running) = work_folder(&dir)?;
+    if let Some(user) = user_settings_dir(|name| std::env::var_os(name)) {
+        match add_user_folders(&work.join(SETTINGS), &user) {
+            Ok(0) => {}
+            Ok(n) => println!("searching {n} plugin folder(s) added in SoundCraft"),
+            Err(e) => eprintln!("couldn't take the plugin folders added in SoundCraft: {e}"),
+        }
+    }
     let r = Runner { cli, dir: work, timeout: o.timeout };
     let done = check_all(&r, &o, &dir.join("results.md"));
     drop(running);
@@ -591,17 +606,52 @@ pub fn run(args: &[String]) -> Result<(), String> {
     done
 }
 
+/// The folder the app and `soundcraft-cli` keep the user's settings in, where the folders added in
+/// the app are saved (`plugins.json`), found as the CLI finds it. `None` when the platform's
+/// variable is not set.
+fn user_settings_dir(env: impl Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
+    if let Some(dir) = env("SOUNDCRAFT_CONFIG_DIR") {
+        return (!dir.is_empty()).then(|| PathBuf::from(dir));
+    }
+    if cfg!(target_os = "macos") {
+        env("HOME").map(|h| PathBuf::from(h).join("Library/Application Support/SoundCraft"))
+    } else if cfg!(windows) {
+        env("APPDATA").map(|a| PathBuf::from(a).join("SoundCraft"))
+    } else {
+        env("XDG_CONFIG_HOME").map(PathBuf::from).or_else(|| env("HOME").map(|h| PathBuf::from(h).join(".config"))).map(|c| c.join("soundcraft"))
+    }
+}
+
+/// Gives the run the plugin folders the user added in the app: a `plugins.json` in its own settings
+/// folder `settings` holding the `folders` of the user's (`user/plugins.json`), which the scan's
+/// `soundcraft-cli` searches as the app does. The user's other marks (hidden plugins, formats
+/// switched off) stay out, so every plugin they added is still checked. Returns how many folders
+/// were taken.
+fn add_user_folders(settings: &Path, user: &Path) -> Result<usize, String> {
+    let source = user.join("plugins.json");
+    let text = match std::fs::read_to_string(&source) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(e) => return Err(format!("{}: {e}", source.display())),
+    };
+    let marks: Value = serde_json::from_str(&text).map_err(|e| format!("{}: {e}", source.display()))?;
+    let Some(folders) = marks.get("folders").and_then(Value::as_array).filter(|f| !f.is_empty()) else { return Ok(0) };
+    let target = settings.join("plugins.json");
+    std::fs::write(&target, json!({"folders": folders}).to_string()).map_err(|e| format!("{}: {e}", target.display()))?;
+    Ok(folders.len())
+}
+
 /// The file in a run's folder that the run keeps locked: the system lets go of it however the run ends.
 const RUNNING: &str = "running";
 /// What is in it, which tells a run's folder from somebody's own.
 const OURS: &str = "SoundCraft's plugin check made this folder and deletes it with everything in it.\n";
 /// The folder for the run's settings, in the run's folder.
-const SETTINGS: &str = "settings";
+pub(super) const SETTINGS: &str = "settings";
 
 /// Removes the folders in `dir` of runs that were stopped (Ctrl-C, a closed terminal) and couldn't
 /// do it themselves. One whose file is locked belongs to a run still going, and one whose file doesn't
 /// say it is ours is somebody's own, or a run's that is just starting: it writes that once it has the lock.
-fn remove_stopped_runs(dir: &Path) {
+pub(super) fn remove_stopped_runs(dir: &Path) {
     for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
         let work = entry.path();
         if !entry.file_name().to_string_lossy().starts_with("run-") || !entry.file_type().is_ok_and(|t| t.is_dir()) {
@@ -626,7 +676,7 @@ fn remove_stopped_runs(dir: &Path) {
 }
 
 /// Removes a run's folder, or says why it can't. What marks it as a run's goes last, so the next run tries again.
-fn remove_run(work: &Path) {
+pub(super) fn remove_run(work: &Path) {
     let remove = || -> std::io::Result<()> {
         for entry in std::fs::read_dir(work)? {
             let entry = entry?;
@@ -646,7 +696,7 @@ fn remove_run(work: &Path) {
 /// A new folder in `dir` for the run's own files. Never one that is there: that may be somebody's,
 /// or of a run still going, and an old scan would leave out a plugin that couldn't load then.
 /// The file that comes with it is its [`RUNNING`], locked until it is dropped.
-fn work_folder(dir: &Path) -> Result<(PathBuf, std::fs::File), String> {
+pub(super) fn work_folder(dir: &Path) -> Result<(PathBuf, std::fs::File), String> {
     for n in 1..1_000 {
         let work = dir.join(format!("run-{}-{n}", std::process::id()));
         match std::fs::create_dir(&work) {
@@ -711,7 +761,7 @@ fn check_all(r: &Runner, o: &Options, table: &Path) -> Result<(), String> {
         let line = line(p, &row);
         println!("{}/{count} {line}", i + 1);
         let _ = writeln!(text, "{line}");
-        if row.suspect() {
+        if row.suspect(p) {
             suspects.push(line);
         }
         // Written as it goes: a run stopped halfway keeps what it has.
@@ -836,11 +886,22 @@ mod tests {
     }
 
     #[test]
+    fn a_silent_instrument_needs_a_listen_even_when_the_bounces_match() {
+        let mut row = Row { loads: "yes".into(), sound: sound(&[vec![0.0; 64]]), repeats: "yes".into(), reopens: "same".into(), ..Row::default() };
+        let instrument = Plugin::read(&json!({"format":"au","kind":"instrument"})).unwrap();
+        let effect = Plugin::read(&json!({"format":"au","kind":"effect"})).unwrap();
+        assert!(!row.suspect(&effect));
+        assert!(row.suspect(&instrument));
+        row.sound = sound(&[vec![0.0002; 64]]);
+        assert!(!row.suspect(&instrument));
+    }
+
+    #[test]
     fn a_row_names_no_folder_and_keeps_its_columns() {
         let p = plugin();
         let why = Ended::Error("mix.insert: /plugins/ours/a.vst3 can't be loaded\nsee above".into(), vec![]);
         let row = Row { loads: problem(&why, &p), ..Row::default() };
-        assert!(row.suspect());
+        assert!(row.suspect(&p));
         assert_eq!(line(&p, &row), "| A \\| B | Us | 1 | vst3 | no: mix.insert: …/a.vst3 can't be loaded see above | – | – | – | – | – |");
         assert_eq!(HEADER.lines().next().unwrap().matches('|').count(), 11);
         assert_eq!(problem(&Ended::TimedOut, &p), "stopped at the time limit");
@@ -867,7 +928,7 @@ mod tests {
         let settling = "a plugin's latency kept changing on the first block; the render may not line up with the timeline";
         assert_eq!(about(settling), None, "it loaded and was rendered");
         assert!(unsettled(settling));
-        assert!(Row { loads: "yes".into(), sound: "yes".into(), reopens: "same".into(), setting: "no: x".into(), ..Row::default() }.suspect());
+        assert!(Row { loads: "yes".into(), sound: "yes".into(), reopens: "same".into(), setting: "no: x".into(), ..Row::default() }.suspect(&p));
     }
 
     #[test]
@@ -956,6 +1017,34 @@ mod tests {
         let here = std::env::current_dir().unwrap();
         let list = std::env::join_paths([Path::new("ours"), &dir]).unwrap();
         assert_eq!(std::env::split_paths(&whole_paths(&list).unwrap()).collect::<Vec<_>>(), [here.join("ours"), dir]);
+    }
+
+    /// The folders the user added in the app reach the run's scan, and their other marks don't.
+    #[test]
+    fn the_folders_a_user_added_in_the_app_are_searched_by_a_run() {
+        let root = std::env::temp_dir().join(format!("xtask-plugins-folders-{}", std::process::id()));
+        let (user, run) = (root.join("user"), root.join("run").join(SETTINGS));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&user).unwrap();
+        std::fs::create_dir_all(&run).unwrap();
+        assert_eq!(add_user_folders(&run, &user), Ok(0), "nothing added: no file is made");
+        assert!(!run.join("plugins.json").exists());
+        let folders = json!(["clap:/opt/plugins/clap", "vst3:/opt/plugins/vst3"]);
+        std::fs::write(user.join("plugins.json"), json!({"folders": folders, "hidden": ["vst3:x"], "formats_off": ["au"]}).to_string()).unwrap();
+        assert_eq!(add_user_folders(&run, &user), Ok(2));
+        let written: Value = serde_json::from_str(&std::fs::read_to_string(run.join("plugins.json")).unwrap()).unwrap();
+        assert_eq!(written["folders"], folders);
+        assert!(written.get("hidden").is_none() && written.get("formats_off").is_none(), "the user's marks stay out of the check: {written}");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// The folder the app keeps its settings in follows `SOUNDCRAFT_CONFIG_DIR`, else the
+    /// platform's own place; with neither there is no folder to read.
+    #[test]
+    fn the_user_settings_folder_is_found_as_the_cli_finds_it() {
+        let named = |value: &'static str| user_settings_dir(move |name| (name == "SOUNDCRAFT_CONFIG_DIR").then(|| OsString::from(value)));
+        assert_eq!(named("/tmp/soundcraft-settings").as_deref(), Some(Path::new("/tmp/soundcraft-settings")));
+        assert_eq!(user_settings_dir(|_| None), None);
     }
 
     #[test]
