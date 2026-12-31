@@ -83,6 +83,10 @@ pub struct Media {
     /// then converts the audio.
     pub frames: u64,
     pub sample_rate: u32,
+    /// A WAV that isn't there: `path` is where it is looked for, and the rest is what the
+    /// interchange file says of it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub missing: bool,
 }
 impl Media {
     /// The length in frames once the audio is at `rate`, rounded to the nearest frame.
@@ -128,10 +132,14 @@ impl Plan {
     /// theirs, and those at another rate are left out.
     fn settle_rate(&mut self, session: Option<u32>) {
         let usable = |r: u32| SampleRate::new(r).is_ok();
+        // Nobody has checked the rate of a file that isn't there: it counts only when none is.
+        let known = self.sources.iter().any(|s| !s.missing);
         let linked = self.sources.iter().any(|s| s.file_reference.is_some() && usable(s.sample_rate));
         // Each rate with its first file's place and how many files have it.
         let mut votes: HashMap<u32, (usize, usize)> = HashMap::new();
-        for (i, s) in self.sources.iter().enumerate().filter(|(_, s)| usable(s.sample_rate) && (!linked || s.file_reference.is_some())) {
+        for (i, s) in
+            self.sources.iter().enumerate().filter(|(_, s)| usable(s.sample_rate) && (!linked || s.file_reference.is_some()) && !(known && s.missing))
+        {
             votes.entry(s.sample_rate).or_insert((i, 0)).1 += 1;
         }
         let edges: Vec<Rational> = self.tracks.iter().flat_map(|t| &t.clips).flat_map(|c| [c.start, c.end]).collect();
@@ -164,16 +172,18 @@ impl Plan {
     }
 
     /// Gives each track the channels of the files its edits play, which have to agree. After
-    /// [`Plan::settle_rate`]: a file that was left out doesn't count.
+    /// [`Plan::settle_rate`]: a file that was left out doesn't count. Edits of a file that isn't there
+    /// stay only when it has the channels of those that are.
     fn settle_layouts(&mut self) -> Result<()> {
-        let channels: HashMap<&str, u16> = self.sources.iter().map(|s| (s.key.as_str(), s.channels)).collect();
+        let files: HashMap<&str, (bool, u16)> = self.sources.iter().map(|s| (s.key.as_str(), (s.missing, s.channels))).collect();
         for t in &mut self.tracks {
-            let mut of_edits = t.clips.iter().filter_map(|c| channels.get(c.source.as_str()).copied());
-            let Some(first) = of_edits.next() else { continue };
-            if of_edits.any(|n| n != first) {
+            let file = |c: &ImportClip| files.get(c.source.as_str()).copied();
+            let Some((_, channels)) = t.clips.iter().filter_map(file).min_by_key(|(missing, _)| *missing) else { continue };
+            if t.clips.iter().filter_map(file).any(|(missing, n)| !missing && n != channels) {
                 return Err(ImportError(format!("Mixed channel layouts in track: {}", t.name)));
             }
-            t.channels = first;
+            t.clips.retain(|c| file(c).is_none_or(|(_, n)| n == channels));
+            t.channels = channels;
         }
         Ok(())
     }
@@ -309,7 +319,7 @@ pub fn build_session(plan: Plan) -> Result<Imported> {
         if m.frames == 0 || m.frames > MAX_POSITION as u64 || (m.path.is_empty() && m.file_reference.is_none()) {
             return Err(invalid("invalid media metadata"));
         }
-        if converted {
+        if converted && !m.missing {
             let (from, to) = (m.sample_rate, sr.hz());
             report.warnings.push(format!("Converted to the song's sample rate: {} is {from} Hz, the song {to} Hz", m.label()));
         }
@@ -445,6 +455,7 @@ mod tests {
                 channels: 1,
                 frames: 480000,
                 sample_rate: 48000,
+                missing: false,
             }],
             tracks: vec![ImportTrack {
                 name: "DX".into(),

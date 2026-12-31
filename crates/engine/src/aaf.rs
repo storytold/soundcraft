@@ -25,6 +25,10 @@ fn with_markers(params: &Value) -> Result<bool> {
     params.get("markers").map_or(Ok(true), |v| v.as_bool().ok_or_else(|| bad("`markers` must be true or false")))
 }
 
+fn stop() -> EngineError {
+    bad("the import was stopped")
+}
+
 pub fn preview(engine: &Engine, path: &str, media_dir: &str, composition: Option<&str>) -> Result<Value> {
     // OMF is read only through the embedded reader, which the web build does not have: say so
     // rather than let the external AAF reader fail on it.
@@ -76,18 +80,71 @@ pub fn preview(engine: &Engine, path: &str, media_dir: &str, composition: Option
 }
 
 /// Reads the decoded audio of an incoming session's sources into its pool. An import builds and
-/// checks its tracks first and runs this only after the destination's checks pass.
-type Decode = Box<dyn FnOnce(&mut Session) -> Result<()>>;
+/// checks its tracks first and runs this only after the destination's checks pass. It gives up, with
+/// an error, soon after the second argument says to.
+type Decode = Box<dyn FnOnce(&mut Session, &dyn Fn() -> bool) -> Result<()> + Send>;
+
+/// How an import places what it brings in.
+struct Placing {
+    mapping: String,
+    offset: i64,
+    media: String,
+}
+
+/// The reading step of an AAF import, for an app to run off the UI thread: it borrows nothing. The
+/// checks an import makes before it reads anything have passed. Give the result to
+/// [`Engine::offer_aaf`], then run `file.import_aaf` with the same parameters.
+pub struct AafImport {
+    params: Value,
+    built: Imported,
+    decode: Decode,
+    roots: Option<Arc<crate::file_access::AutomationRoots>>,
+}
+
+/// The tracks of an AAF import with their audio, read by [`AafImport::run`].
+pub struct AafRead {
+    params: Value,
+    built: Imported,
+}
+
+impl AafImport {
+    /// Checks an import with the parameters of `file.import_aaf`, as the command does before it reads.
+    pub fn new(engine: &Engine, params: &Value) -> Result<Self> {
+        let placing = placing(params)?;
+        let (built, decode) = build(engine, params)?;
+        place(engine.session(), &placing, &mut built.session.clone())?;
+        Ok(Self { params: params.clone(), built, decode, roots: crate::file_access::current() })
+    }
+
+    /// Reads the audio, giving up (with an error) soon after `stopped` says to.
+    pub fn run(self, stopped: impl Fn() -> bool) -> Result<AafRead> {
+        let Self { params, mut built, decode, roots } = self;
+        crate::file_access::confine(roots.as_ref(), || decode(&mut built.session, &stopped))?;
+        Ok(AafRead { params, built })
+    }
+}
 
 /// No destination mutation until all options, times and decoded source files have been checked.
 /// External WAV sources are confined to the supplied media folder, and MXF recordings to it and the
 /// Media Folders. Embedded sources are
 /// read from the original AAF after checking its preview token and automation roots.
 /// Source audio is read only after the destination's sample rate and the mapped clip positions
-/// are checked, so an import refused for either reads no media.
-pub fn import_into(engine: &Engine, params: &Value) -> Result<(Session, Value)> {
-    let destination = engine.session();
-    let plan_value = params.get("plan").ok_or_else(|| bad("`plan` from file.preview_aaf is required"))?;
+/// are checked, so an import refused for either reads no media. Tracks that [`AafImport::run`] read
+/// for the same parameters are taken from `offered`; they are checked against the destination as it is
+/// now.
+pub fn import_into(engine: &Engine, params: &Value, offered: Option<AafRead>) -> Result<(Session, Value)> {
+    let placing = placing(params)?;
+    if let Some(mut read) = offered.filter(|read| read.params == *params) {
+        let shift = place(engine.session(), &placing, &mut read.built.session)?;
+        return merge(engine.session(), &placing, shift, read.built);
+    }
+    let (mut built, decode) = build(engine, params)?;
+    let shift = place(engine.session(), &placing, &mut built.session)?;
+    decode(&mut built.session, &|| false)?;
+    merge(engine.session(), &placing, shift, built)
+}
+
+fn placing(params: &Value) -> Result<Placing> {
     let media = params.get("media").and_then(Value::as_str).unwrap_or("copy");
     if media != "copy" {
         return Err(bad("only copy is supported: WAVs are copied into the session, and MXF recordings stay where they are"));
@@ -100,15 +157,17 @@ pub fn import_into(engine: &Engine, params: &Value) -> Result<(Session, Value)> 
         None => 0,
         Some(v) => v.as_i64().filter(|n| n.abs_diff(0) <= MAX_POSITION as u64).ok_or_else(|| bad("invalid track offset in samples"))?,
     };
+    Ok(Placing { mapping: mapping.to_owned(), offset, media: media.to_owned() })
+}
+
+/// Builds and checks the selected tracks, and returns them with the step that reads their audio.
+fn build(engine: &Engine, params: &Value) -> Result<(Imported, Decode)> {
+    let plan_value = params.get("plan").ok_or_else(|| bad("`plan` from file.preview_aaf is required"))?;
     #[cfg(not(target_arch = "wasm32"))]
-    let (built, decode) = if let Some(token) = plan_value.get("embedded_aaf") {
-        embedded::import(token, params, engine.src_quality())?
-    } else {
-        external(engine, plan_value, params)?
-    };
-    #[cfg(target_arch = "wasm32")]
-    let (built, decode) = external(engine, plan_value, params)?;
-    finish(destination, mapping, offset, media, built, decode)
+    if let Some(token) = plan_value.get("embedded_aaf") {
+        return embedded::import(token, params, engine.src_quality());
+    }
+    external(engine, plan_value, params)
 }
 
 /// Whether nothing is in the session yet, so that it takes the song's sample rate and timecode.
@@ -116,10 +175,8 @@ fn is_empty(session: &Session) -> bool {
     session.tracks.is_empty() && session.sources.is_empty()
 }
 
-/// Checks the built tracks against the destination, maps their positions, then reads their audio
-/// with `decode` and merges them into a copy of the destination.
-fn finish(destination: &Session, mapping: &str, offset: i64, media: &str, built: Imported, decode: Decode) -> Result<(Session, Value)> {
-    let mut incoming = built.session;
+/// Checks the built tracks against the destination and maps their positions. Returns the shift.
+fn place(destination: &Session, placing: &Placing, incoming: &mut Session) -> Result<i64> {
     let empty = is_empty(destination);
     if !empty && incoming.sample_rate != destination.sample_rate {
         return Err(bad(format!(
@@ -129,8 +186,8 @@ fn finish(destination: &Session, mapping: &str, offset: i64, media: &str, built:
         )));
     }
     let origin = if empty { incoming.timecode_start } else { destination.timecode_start };
-    let shift = if mapping == "absolute" { incoming.timecode_start.checked_sub(origin) } else { Some(0) }
-        .and_then(|n| n.checked_add(offset))
+    let shift = if placing.mapping == "absolute" { incoming.timecode_start.checked_sub(origin) } else { Some(0) }
+        .and_then(|n| n.checked_add(placing.offset))
         .ok_or_else(|| bad("time mapping overflow"))?;
     for t in &mut incoming.tracks {
         for c in &mut t.playlist_mut().ok_or_else(|| bad("source playlist missing"))?.clips {
@@ -144,7 +201,13 @@ fn finish(destination: &Session, mapping: &str, offset: i64, media: &str, built:
             }
         }
     }
-    decode(&mut incoming)?;
+    Ok(shift)
+}
+
+/// Merges placed tracks, whose audio was read, into a copy of the destination.
+fn merge(destination: &Session, placing: &Placing, shift: i64, built: Imported) -> Result<(Session, Value)> {
+    let incoming = built.session;
+    let empty = is_empty(destination);
     let mut target = destination.clone();
     if empty {
         target.sample_rate = incoming.sample_rate;
@@ -161,7 +224,7 @@ fn finish(destination: &Session, mapping: &str, offset: i64, media: &str, built:
         src.id = SourceId(target.alloc());
         match incoming.pool.get(old) {
             Some(audio) => target.pool.insert(src.id, audio.clone()),
-            // An MXF recording that isn't found now keeps its edits, to come online later.
+            // A recording that isn't found now keeps its edits, to come online later.
             None => offline.push(match &src.reference.location {
                 Some(Err(why)) => format!("Offline: {}: {why}", src.name),
                 _ => return Err(bad("decoded media missing")),
@@ -234,7 +297,7 @@ fn finish(destination: &Session, mapping: &str, offset: i64, media: &str, built:
         warnings.push(format!("Markers before the session start or past its time limit were left out ({outside} occurrences)"));
     }
     let first_clip = target.tracks.iter().filter(|t| track_ids.contains(&t.id)).flat_map(|t| t.clips()).map(|c| c.start).min();
-    let report = json!({"first_clip_sample":first_clip,"tracks":track_ids,"sources":source_ids.len(),"markers":markers,"warnings":warnings,"handles":built.report.handles,"mapping":mapping,"shift_samples":shift,"media":media,"linked":linked,"offline":offline});
+    let report = json!({"first_clip_sample":first_clip,"tracks":track_ids,"sources":source_ids.len(),"markers":markers,"warnings":warnings,"handles":built.report.handles,"mapping":placing.mapping,"shift_samples":shift,"media":placing.media,"linked":linked,"offline":offline});
     Ok((target, report))
 }
 
@@ -266,7 +329,7 @@ fn held_cost(src: &soundcraft_model::Source, converted: bool) -> Option<u64> {
 }
 
 /// Builds and checks the selected tracks of a plan and returns them with the step that reads the
-/// WAVs and MXF recordings they use, which [`finish`] runs after the destination's checks.
+/// WAVs and MXF recordings they use, which runs after the destination's checks.
 fn external(engine: &Engine, plan_value: &Value, params: &Value) -> Result<(Imported, Decode)> {
     let mut plan: Plan = serde_json::from_value(plan_value.clone()).map_err(|e| bad(e.to_string()))?;
     // The plan comes from the caller, so its media is confined again here, not only at analysis.
@@ -293,6 +356,7 @@ fn external(engine: &Engine, plan_value: &Value, params: &Value) -> Result<(Impo
     for media in plan.sources.iter_mut().filter(|m| m.file_reference.is_some()) {
         media.path = linked::hint(engine, media, Path::new(media_dir))?;
     }
+    let missing: HashSet<String> = plan.sources.iter().filter(|m| m.missing && m.file_reference.is_none()).map(|m| m.path.clone()).collect();
     // What the plan says each file holds, to check it against: a converted source, made from it
     // below, is described at the song's rate.
     let files: Vec<Media> = plan.sources.clone();
@@ -308,7 +372,10 @@ fn external(engine: &Engine, plan_value: &Value, params: &Value) -> Result<(Impo
         if converted && !crate::io::fits_whole(file.frames, file.channels, file.sample_rate, rate) {
             return Err(bad(format!("too long to convert: {}", src.path)));
         }
-        held_samples = held_cost(src, converted)
+        // A WAV that isn't there takes no memory.
+        let away = missing.contains(&src.path) && !crate::io::is_there(Path::new(&src.path));
+        let cost = if away { Some(0) } else { held_cost(src, converted) };
+        held_samples = cost
             .and_then(|cost| held_samples.checked_add(cost))
             .filter(|n| *n <= crate::io::MAX_IMPORT_SAMPLES as u64)
             .ok_or_else(|| bad("selected recordings exceed the import memory limit; select fewer tracks"))?;
@@ -316,7 +383,9 @@ fn external(engine: &Engine, plan_value: &Value, params: &Value) -> Result<(Impo
             if !Path::new(&src.path).is_absolute() {
                 return Err(bad("source paths must be absolute"));
             }
-            crate::io::check_in_media_dir(Path::new(&src.path), Path::new(media_dir), true)?;
+            if !missing.contains(&src.path) {
+                crate::io::check_in_media_dir(Path::new(&src.path), Path::new(media_dir), true)?;
+            }
         }
     }
     let media_dir = media_dir.to_owned();
@@ -324,13 +393,27 @@ fn external(engine: &Engine, plan_value: &Value, params: &Value) -> Result<(Impo
     let mut finder = crate::io::managed::Finder::for_import(engine, Path::new(&media_dir));
     let quality = engine.src_quality();
     let _ = engine;
-    let decode: Decode = Box::new(move |incoming: &mut Session| {
+    let decode: Decode = Box::new(move |incoming: &mut Session, stopped: &dyn Fn() -> bool| {
         for (src, file) in incoming.sources.iter_mut().zip(&files) {
+            if stopped() {
+                return Err(stop());
+            }
             #[cfg(any(unix, windows))]
             if src.media_identity.is_some() {
-                if let Some(audio) = linked::load(&mut finder, src, rate) {
+                let audio = linked::load(&mut finder, src, rate, stopped);
+                // Not a recording that is offline: it wasn't read to its end.
+                if stopped() {
+                    return Err(stop());
+                }
+                if let Some(audio) = audio {
                     incoming.pool.insert(src.id, audio);
                 }
+                continue;
+            }
+            // A WAV the preview didn't find keeps its edits, and plays once a session that names it is
+            // opened with the file in place.
+            if missing.contains(&src.path) && !crate::io::is_there(Path::new(&src.path)) {
+                src.reference.location = Some(Err(format!("{}: file not found", src.path)));
                 continue;
             }
             // Confined again right before the read, in case the folder changed since the check above.
@@ -341,7 +424,7 @@ fn external(engine: &Engine, plan_value: &Value, params: &Value) -> Result<(Impo
             #[cfg(any(unix, windows))]
             if crate::io::managed::plays_from_disk(file.frames, file.channels) {
                 let described = (file.sample_rate, file.channels, file.frames);
-                let loaded = crate::io::managed::load_described(src, Path::new(&src.path), (rate, quality), described)?;
+                let loaded = crate::io::managed::load_described(src, Path::new(&src.path), (rate, quality), described, stopped)?;
                 let streamed = soundcraft_mix::streamed(&loaded.audio).is_some();
                 // Only a converted one was counted as held whole.
                 if loaded.metadata.0 != soundcraft_model::FileFormat::Wav || streamed == (file.sample_rate != rate) {

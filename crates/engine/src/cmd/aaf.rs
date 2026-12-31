@@ -37,7 +37,8 @@ pub fn specs() -> Vec<CommandSpec> {
             stopped,
             |e, p| {
                 stopped(e).map_err(|why| bad("file.import_aaf", why))?;
-                let (session, report) = crate::aaf::import_into(e, p)?;
+                let offered = e.take_aaf();
+                let (session, report) = crate::aaf::import_into(e, p, offered)?;
                 *e.session_mut() = session;
                 Ok(report)
             }

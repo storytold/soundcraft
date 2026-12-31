@@ -141,6 +141,44 @@ fn the_level_counts_only_what_the_clip_plays() {
     assert_eq!(decibels(&level(vec![quiet, loud], ChannelFormat::Stereo, 250.0)), 0.0);
 }
 
+/// Audio played from disk has only an overview in memory, in runs that go on past the clip's edges. What is louder there
+/// never counts, and the clip's own last samples do once they have been read.
+#[test]
+fn the_level_of_audio_played_from_disk_ends_with_the_clip() {
+    use soundcraft_model::{ChannelFormat, Clip, Session, SourceId, TrackKind};
+    const CLIP: std::ops::Range<u64> = 1_000..25_000;
+    // Full scale around the clip, and half of it in the clip's first and last ten samples.
+    let sample = |frame: u64| match frame {
+        f if !CLIP.contains(&f) => 1.0,
+        f if !(CLIP.start + 10..CLIP.end - 10).contains(&f) => 0.5,
+        _ => 0.1,
+    };
+    let read = move |start: u64, n: usize| Ok((start..start + n as u64).map(sample).collect());
+    let mut s = Session::new("t", soundcraft_time::SampleRate::HZ_48000);
+    s.edit.zoom.samples_per_px = 48.0;
+    let track = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+    let clip = Clip::audio(s.new_clip_id(), "c", SourceId(900), CLIP.start as i64, 0, (CLIP.end - CLIP.start) as i64);
+    s.track_mut(track).unwrap().playlist_mut().unwrap().clips.push(clip);
+    s.pool.insert(SourceId(900), soundcraft_mix::open_streamed_mono("t".as_ref(), 48_000, 480_000, read, None).unwrap());
+    let mut h = harness(SoundApp::new(soundcraft_engine::Engine::new(s), None, Services::default()));
+    let (left, row) = (h.state().edit_layout.timeline[0], h.state().edit_layout.rows[0].1);
+    // The clip is 500 points wide.
+    for x in [2.0, 498.0] {
+        point_at(&mut h, pos2(left + x, (row[1] + row[3]) / 2.0));
+        let start = std::time::Instant::now();
+        loop {
+            let level = decibels(&under_pointer(&h).1);
+            assert!(level <= -6.0, "{level} dB at {x}: louder than the clip");
+            if level == -6.0 {
+                break;
+            }
+            assert!(start.elapsed().as_secs() < 20, "still {level} dB at {x}");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            h.run_steps(1);
+        }
+    }
+}
+
 #[test]
 fn the_mute_and_freeze_keys_light_and_clear_every_track() {
     let mut app = demo();
