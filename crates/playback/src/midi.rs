@@ -1,5 +1,5 @@
-//! MIDI device input (midir: ALSA sequencer on Linux, CoreMIDI on macOS; WinMM on Windows through
-//! soundcraft-winmm-midi).
+//! MIDI device input (the ALSA sequencer on Linux through midir, CoreMIDI on macOS through coremidi, WinMM on
+//! Windows through soundcraft-winmm-midi).
 //!
 //! [`MidiInputs`] (UI thread) keeps a connection to every enabled input port and follows devices
 //! being plugged in and removed ([`MidiInputs::rescan`]). Each connection's callback runs on a
@@ -51,8 +51,8 @@
 //! channel message, stamped with when the `F0` arrived: the audio thread gives it the timeline
 //! position where the message began (a long one arrives over its transfer time: a 4 KiB dump over
 //! DIN takes about 1.3 s) and writes it into the take, without playing it and without touching
-//! the bytes. (midir hands a message that arrives in several parts over part by part on WinMM,
-//! but whole on CoreMIDI and ALSA: there its `F0` arrives here with its `F7`.) The UI thread gets the bytes back with
+//! the bytes. (WinMM and CoreMIDI hand a message that arrives in several parts over part by part, but
+//! midir on ALSA whole: there its `F0` arrives here with its `F7`.) The UI thread gets the bytes back with
 //! [`MidiFeed::take_recorded_sysex`]. A message that does not fit the store
 //! ([`MAX_SYSEX_BYTES`] for the messages kept and the ones still coming in together, at most
 //! [`MAX_SYSEX_MESSAGES`] in a pass), whose placeholder does not fit the full queue (the port
@@ -1924,6 +1924,32 @@ fn unavailable(reason: impl std::fmt::Display) -> String {
     format!("MIDI is not available: {reason}")
 }
 
+/// The messages in what CoreMIDI delivered at once, each as [`MidiFeed::receive`] takes it: a SysEx message or the piece of
+/// one that is there, up to its `F7` or the next status byte, and every other message by itself. Real-time bytes (clock,
+/// active sensing) between messages are left out.
+#[cfg(any(test, target_os = "macos"))]
+fn messages(packet: &[u8]) -> impl Iterator<Item = &[u8]> {
+    let mut rest = packet;
+    std::iter::from_fn(move || {
+        rest = &rest[rest.iter().take_while(|b| **b >= 0xF8).count()..];
+        let first = *rest.first()?;
+        let data = |most: usize| 1 + rest.iter().skip(1).take(most).take_while(|b| **b < 0x80).count();
+        let len = match first {
+            SYSEX_END => 1,
+            0..=0x7F | RecordedMidi::SYSEX => {
+                let more = rest.iter().skip(1).take_while(|b| !(0x80..0xF8).contains(*b)).count();
+                1 + more + usize::from(rest.get(1 + more) == Some(&SYSEX_END))
+            }
+            0xC0..=0xDF | 0xF1 | 0xF3 => data(1),
+            0x80..=0xEF | 0xF2 => data(2),
+            _ => 1,
+        };
+        let (message, after) = rest.split_at_checked(len)?;
+        rest = after;
+        Some(message)
+    })
+}
+
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 mod backend {
     use super::{ANSWER_LIMIT, FailedPorts, Found, Gate, MidiFeed, MidiPort, Scan, Worker, assign_names};
@@ -2100,8 +2126,73 @@ mod backend {
         Ok((gate, connection))
     }
 
-    /// The system's MIDI service through midir (ALSA sequencer, CoreMIDI).
-    #[cfg(not(target_os = "windows"))]
+    /// CoreMIDI through coremidi. midir joins a SysEx message itself, without a limit, and takes all that follows one that
+    /// never ends for more of it, notes too. Here each packet goes to the feed as it comes in (#2255).
+    #[cfg(target_os = "macos")]
+    mod sys {
+        use coremidi::{Client, InputPort, Source, Sources};
+
+        const CLIENT: &str = crate::midi::INPUT_CLIENT;
+
+        pub(super) struct Scanner(#[allow(dead_code)] Client);
+
+        /// The port is closed before the client that made it.
+        pub(super) struct Connection {
+            _port: InputPort,
+            _client: Client,
+        }
+
+        /// A port that comes back is heard by a connection opened next to the old ones.
+        pub(super) const REOPEN_ALL_FOR_NEW: bool = false;
+
+        /// A port the system lists, with what tells it apart from another with the same name: CoreMIDI's unique id for it,
+        /// with its name.
+        pub(super) struct Port {
+            pub(super) identity: String,
+            pub(super) raw: String,
+            source: Source,
+        }
+
+        fn failed(what: &str, status: i32) -> String {
+            format!("{what} (CoreMIDI error {status})")
+        }
+
+        impl Scanner {
+            pub(super) fn new() -> Result<Scanner, String> {
+                Client::new(CLIENT).map(Scanner).map_err(|e| crate::midi::unavailable(failed("no client", e)))
+            }
+
+            pub(super) fn ports(&self) -> Vec<Port> {
+                Sources
+                    .into_iter()
+                    .map(|source| {
+                        let raw = source.display_name().unwrap_or_default();
+                        Port { identity: format!("{}\u{1f}{raw}", source.unique_id().unwrap_or(0)), raw, source }
+                    })
+                    .collect()
+            }
+        }
+
+        pub(super) fn is_stuck(_port: &Port) -> bool {
+            false
+        }
+
+        pub(super) fn connect(port: &Port, mut on_message: impl FnMut(&[u8]) + Send + 'static) -> Result<Connection, String> {
+            let client = Client::new(CLIENT).map_err(|e| failed("no client", e))?;
+            let input = client
+                .input_port("in", move |packets| {
+                    for p in packets.iter() {
+                        crate::midi::messages(p.data()).for_each(&mut on_message);
+                    }
+                })
+                .map_err(|e| failed("no input port", e))?;
+            input.connect_source(&port.source).map_err(|e| failed("the port can't be opened", e))?;
+            Ok(Connection { _port: input, _client: client })
+        }
+    }
+
+    /// The system's MIDI service through midir (ALSA sequencer).
+    #[cfg(target_os = "linux")]
     mod sys {
         use midir::{Ignore, MidiInput, MidiInputConnection, MidiInputPort};
 
@@ -2114,7 +2205,7 @@ mod backend {
         pub(super) const REOPEN_ALL_FOR_NEW: bool = false;
 
         /// A port the system lists, with what tells it apart from another with the same name:
-        /// the system's id for it (an ALSA address, a CoreMIDI unique id), with its name.
+        /// the system's id for it (an ALSA address), with its name.
         pub(super) struct Port {
             pub(super) identity: String,
             pub(super) raw: String,
@@ -3148,6 +3239,35 @@ mod tests {
         assert_eq!(closed_ports(&[], &after).count(), 0);
     }
 
+    #[test]
+    fn a_packet_is_split_into_its_messages() {
+        let split = |p: &'static [u8]| messages(p).collect::<Vec<_>>();
+        assert_eq!(split(&[0x90, 60, 100]), [&[0x90, 60, 100][..]]);
+        assert_eq!(split(&[0x90, 60, 100, 0xC1, 5, 0xE0, 0, 64]), [&[0x90, 60, 100][..], &[0xC1, 5], &[0xE0, 0, 64]]);
+        assert_eq!(split(&[0xF0, 1, 2, 0xF7, 0x80, 60, 0]), [&[0xF0, 1, 2, 0xF7][..], &[0x80, 60, 0]]);
+        // Pieces of a message, with clock in one of them, and one that a note cuts off.
+        assert_eq!(split(&[0xF0, 1, 2]), [&[0xF0, 1, 2][..]]);
+        assert_eq!(split(&[3, 0xF8, 4, 0xF7]), [&[3, 0xF8, 4, 0xF7][..]]);
+        assert_eq!(split(&[0xF7]), [&[0xF7][..]]);
+        assert_eq!(split(&[5, 6, 0x90, 60, 100]), [&[5, 6][..], &[0x90, 60, 100]]);
+        // Clock alone, a note cut short and nothing at all.
+        assert_eq!(split(&[0xF8, 0xFE, 0x90, 60]), [&[0x90, 60][..]]);
+        assert_eq!(split(&[0x90, 0x80, 60, 0]), [&[0x90][..], &[0x80, 60, 0]]);
+        assert!(split(&[]).is_empty());
+        // Any bytes end, and none but real-time ones are left out.
+        let mut x = 7u32;
+        for len in 0..2_000 {
+            let bytes: Vec<u8> = std::iter::repeat_with(|| {
+                x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (x >> 24) as u8
+            })
+            .take(len % 40)
+            .collect();
+            let kept = |b: &[u8]| b.iter().copied().filter(|b| *b < 0xF8).collect::<Vec<_>>();
+            assert_eq!(kept(&messages(&bytes).collect::<Vec<_>>().concat()), kept(&bytes), "{bytes:02X?}");
+        }
+    }
+
     /// End to end with the system's MIDI service: a virtual device shows up in the port list, what
     /// it sends arrives, and when it goes away its port is closed and marked as having lost input.
     /// Skipped where there is no MIDI service (a CI machine without the ALSA sequencer).
@@ -3188,6 +3308,14 @@ mod tests {
         assert!(until(&mut || feed.activity().0 > before), "the note arrives");
         let last = feed.activity().1.unwrap();
         assert_eq!((last.port, last.status, last.data1, last.data2), (index, 0x92, 60, 100));
+        // A SysEx message whose end never comes, from a cable that is pulled halfway, is over with the next note.
+        #[cfg(target_os = "macos")]
+        {
+            device.send(&[0xF0, 0x7D, 1, 2, 3]).unwrap();
+            device.send(&[0x92, 62, 100]).unwrap();
+            let heard = until(&mut || feed.activity().1.is_some_and(|e| (e.port, e.status, e.data1) == (index, 0x92, 62)));
+            assert!(heard, "the note after it isn't heard: {:?}", feed.activity());
+        }
         // Switched off: closed, and what it held is to be released. On again: open.
         feed.take_lost();
         inputs.set_enabled(&port.name, false);
