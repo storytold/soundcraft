@@ -378,8 +378,10 @@ fn a_damaged_picture_does_not_decode_the_rest_of_the_movie() {
         assert!(matches!(&r, Err(VideoError::Decode(_))), "{r:?}");
         let read = src.reads.load(Ordering::Relaxed) - before;
         assert!(read < 30, "{read} samples read for one picture");
-        // The picture after it is there.
+        // The picture after it is there, already decoded on the way.
+        let before = src.reads.load(Ordering::Relaxed);
         assert_solid(&m.frame(11).unwrap(), expected_rgb(11), 1);
+        assert_eq!(src.reads.load(Ordering::Relaxed), before, "nothing is read again for the next picture");
     }
 }
 
