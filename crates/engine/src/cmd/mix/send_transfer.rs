@@ -1,15 +1,16 @@
 //! `mix.send_transfer`: a send dragged (or Option-dragged) onto another send slot, on its own
 //! track or another.
 
-use super::{Engine, Result, TrackId, Value, bad, json, slot_of, track_param, track_slot};
-use soundcraft_model::{AutoParam, AutomationLane, BusId, Route, SEND_SLOTS, Session};
-use std::collections::HashSet;
+use super::{Engine, NO_AUDIO_PATH, Result, TrackId, Value, bad, json, slot_of, track_param, track_slot};
+use soundcraft_model::{AutoParam, AutomationLane, BusId, Route, SEND_SLOTS, Session, TrackKind};
+use std::collections::{HashMap, HashSet};
 
 /// Moves (or copies) a send to another send slot. It keeps its destination, level, pan, pre/post
 /// and mute, and its automation lanes (keyed by slot) go with it; whatever the slot held is
 /// replaced, with its lanes. A send copied, or moved to another track, that would feed the
 /// receiving track's own output back into that track, through busses and the tracks that read
-/// them, is refused, as is one to a bus that no longer exists. A move within one track changes no
+/// them, is refused, as is one to a bus that no longer exists. So is any onto a basic folder, which
+/// has no audio path to send from. A move within one track changes no
 /// routing, so it is never refused for either.
 pub(super) fn send_transfer(e: &mut Engine, p: &Value) -> Result<Value> {
     const CMD: &str = "mix.send_transfer";
@@ -25,6 +26,12 @@ pub(super) fn send_transfer(e: &mut Engine, p: &Value) -> Result<Value> {
     let src = s.track(t).ok_or_else(|| bad(CMD, "no track"))?;
     let snd = src.mixer.sends.get(from).cloned().flatten().ok_or_else(|| bad(CMD, "empty slot"))?;
     let dst = s.track(to_t).ok_or_else(|| bad(CMD, "no track"))?;
+    if dst.kind == TrackKind::BasicFolder {
+        return Err(bad(CMD, NO_AUDIO_PATH));
+    }
+    if !soundcraft_mix::has_pan_and_sends(dst.kind) {
+        return Err(bad(CMD, super::NO_SENDS));
+    }
     // A move within its track changes no routing: a send that already loops (a feedback delay) or
     // whose bus is gone can still change slots.
     let reroutes = copy || t != to_t;
@@ -61,11 +68,16 @@ pub(super) fn send_transfer(e: &mut Engine, p: &Value) -> Result<Value> {
     if let Some(a) = shown {
         tr.view = view_id(&on_slot(&a, to8));
     }
+    // The slot's send is another one now (the one it held is replaced), and a moved send has left its slot.
+    e.replace_send(to_t, to);
+    if !copy {
+        e.replace_send(t, from);
+    }
     Ok(json!({"track": to_t, "slot": to}))
 }
 
 /// The send slot a send lane belongs to.
-fn send_of(a: &AutoParam) -> Option<u8> {
+pub(super) fn send_of(a: &AutoParam) -> Option<u8> {
     match a {
         AutoParam::SendLevel(i) | AutoParam::SendPan(i) | AutoParam::SendMute(i) => Some(*i),
         _ => None,
@@ -91,18 +103,45 @@ fn view_id(a: &AutoParam) -> String {
     format!("send_{}_{what}", char::from(b'a'.saturating_add(send_of(a).unwrap_or(0))))
 }
 
-/// Whether audio sent to `bus` reaches `track`: through an aux or folder track that reads the bus
-/// as its input (no other kind reads one) and
-/// whose output or sends write another bus, and so on. `leaving` is a send not counted (one being
-/// moved off its slot).
-fn feeds(s: &Session, bus: BusId, track: TrackId, leaving: Option<(TrackId, usize)>) -> bool {
+/// Every bus for which [`feeds`] (with no send left out) is true for `track`, found in one pass over the tracks: the
+/// busses `track` reads, then backwards the input bus of each reader whose output or a send writes a bus already found.
+pub(super) fn busses_feeding(s: &Session, track: TrackId) -> HashSet<BusId> {
+    // Each bus a track writes to, with the input busses of the reading tracks that write to it.
+    let mut readers_into: HashMap<BusId, Vec<BusId>> = HashMap::new();
+    let mut found = HashSet::new();
+    let mut todo = Vec::new();
+    for tr in s.tracks.iter().filter(|tr| soundcraft_mix::can_play_bus(tr)) {
+        let Route::Bus(input) = tr.mixer.input else { continue };
+        if tr.id == track && found.insert(input) {
+            todo.push(input);
+        }
+        for r in std::iter::once(&tr.mixer.output).chain(tr.mixer.sends.iter().flatten().map(|x| &x.target)) {
+            if let Route::Bus(written) = r {
+                readers_into.entry(*written).or_default().push(input);
+            }
+        }
+    }
+    while let Some(b) = todo.pop() {
+        for &input in readers_into.get(&b).into_iter().flatten() {
+            if found.insert(input) {
+                todo.push(input);
+            }
+        }
+    }
+    found
+}
+
+/// Whether audio sent to `bus` can reach `track`: through a track that can play the bus that is its
+/// input (an audio track may hear its input at any time) and whose output or sends write another
+/// bus, and so on. `leaving` is a send not counted (one being moved off its slot).
+pub(super) fn feeds(s: &Session, bus: BusId, track: TrackId, leaving: Option<(TrackId, usize)>) -> bool {
     let mut seen = HashSet::new();
     let mut todo = vec![bus];
     while let Some(b) = todo.pop() {
         if !seen.insert(b) {
             continue;
         }
-        for tr in s.tracks.iter().filter(|tr| tr.mixer.input == Route::Bus(b) && soundcraft_mix::reads_bus(tr)) {
+        for tr in s.tracks.iter().filter(|tr| tr.mixer.input == Route::Bus(b) && soundcraft_mix::can_play_bus(tr)) {
             if tr.id == track {
                 return true;
             }

@@ -100,7 +100,7 @@ fn draw_adds_notes_and_erase_removes_them_by_click_and_by_drag() {
     }
     let body = ctx.data(|d| d.get_temp::<Rect>(Id::unique("soundcraft-midi-body"))).unwrap();
     let (a, m, b) =
-        (pos2(body.left() + 200.0, body.top() + 60.0), pos2(body.left() + 300.0, body.top() + 60.0), pos2(body.left() + 400.0, body.top() + 60.0));
+        (pos2(body.left() + 200.0, body.top() + 130.0), pos2(body.left() + 300.0, body.top() + 130.0), pos2(body.left() + 400.0, body.top() + 130.0));
     for at in [a, m, b] {
         click(&ctx, &mut app, at);
     }
@@ -157,6 +157,97 @@ fn draw_adds_notes_and_erase_removes_them_by_click_and_by_drag() {
     assert_eq!(notes(&app, clip), 3);
 }
 
+/// A command that changes the notes ends an Erase drag, also when the values at the crossed indices
+/// still match: a crossed note deleted and an identical one added in its place before the next
+/// frame, or a note added further on (#2919).
+#[test]
+fn an_erase_drag_ends_when_a_command_replaces_or_adds_a_note() {
+    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    app.ui.show_midi_editor = true;
+    let clip = app.run("midi.new_clip", json!({"track": "Keys", "start": 0, "length": 96000})).unwrap()["clip"].as_u64().unwrap();
+    app.run("edit.select", json!({"clips": [clip]})).unwrap();
+    let ctx = egui::Context::default();
+    soundcraft_ui_egui::framework::install_headless(&ctx);
+    for _ in 0..6 {
+        frame(&ctx, &mut app, vec![]);
+    }
+    let body = ctx.data(|d| d.get_temp::<Rect>(Id::unique("soundcraft-midi-body"))).unwrap();
+    let at = |x: f32| pos2(body.left() + x, body.top() + 130.0);
+    app.run("midi.editor_tool", json!({"tool": "draw"})).unwrap();
+    for x in [200.0, 300.0, 400.0] {
+        click(&ctx, &mut app, at(x));
+    }
+    assert_eq!(notes(&app, clip), 3);
+    app.run("midi.editor_tool", json!({"tool": "erase"})).unwrap();
+    // Across the middle note only.
+    frame(&ctx, &mut app, vec![Event::PointerMoved(at(270.0))]);
+    frame(&ctx, &mut app, vec![button(at(270.0), true)]);
+    for x in [290.0, 310.0, 330.0] {
+        frame(&ctx, &mut app, vec![Event::PointerMoved(at(x))]);
+    }
+    assert!(app.midi.erasing.as_ref().is_some_and(|d| d.notes.iter().map(|(i, _)| *i).eq([1])), "the drag crossed the middle note");
+    // Another client replaces the middle note with an identical one before the editor draws again.
+    let middle = app.run("midi.notes", json!({"clip": clip})).unwrap()["notes"][1].clone();
+    app.run("midi.note_delete", json!({"clip": clip, "indices": [1]})).unwrap();
+    let add = json!({"clip": clip, "pitch": middle["pitch"], "velocity": middle["velocity"], "channel": middle["channel"], "start_ticks": middle["start"], "length_ticks": middle["length"]});
+    assert_eq!(app.run("midi.note_add", add).unwrap()["index"], 1, "the replacement sits where the crossed note was");
+    frame(&ctx, &mut app, vec![Event::PointerMoved(at(330.0))]);
+    frame(&ctx, &mut app, vec![button(at(330.0), false)]);
+    assert_eq!(notes(&app, clip), 3, "the replacement is not erased");
+    assert!(app.ui.status.contains("nothing was erased"), "and the status line says why: {}", app.ui.status);
+
+    // A note added ahead of the drag, past every note it crossed: those keep their places, but
+    // the rest of the drag must not take the new note.
+    app.ui.status.clear();
+    frame(&ctx, &mut app, vec![Event::PointerMoved(at(270.0))]);
+    frame(&ctx, &mut app, vec![button(at(270.0), true)]);
+    for x in [290.0, 310.0, 330.0] {
+        frame(&ctx, &mut app, vec![Event::PointerMoved(at(x))]);
+    }
+    assert!(app.midi.erasing.as_ref().is_some_and(|d| d.notes.iter().map(|(i, _)| *i).eq([1])), "the drag crossed the middle note");
+    let all = app.run("midi.notes", json!({"clip": clip})).unwrap()["notes"].clone();
+    let start = |i: usize| all[i]["start"].as_i64().unwrap();
+    let ahead = json!({"clip": clip, "pitch": all[2]["pitch"], "start_ticks": 2 * start(2) - start(1), "length_ticks": all[2]["length"]});
+    assert_eq!(app.run("midi.note_add", ahead).unwrap()["index"], 3, "the new note is the last");
+    frame(&ctx, &mut app, vec![Event::PointerMoved(at(530.0))]);
+    frame(&ctx, &mut app, vec![button(at(530.0), false)]);
+    assert_eq!(notes(&app, clip), 4, "neither the crossed notes nor the new one are erased");
+    assert!(app.ui.status.contains("nothing was erased"), "and the status line says why: {}", app.ui.status);
+
+    // The editor's own edit counts too: an arrow key nudges the selected last note, still ahead of
+    // the drag.
+    app.ui.status.clear();
+    frame(&ctx, &mut app, vec![Event::PointerMoved(at(270.0))]);
+    frame(&ctx, &mut app, vec![button(at(270.0), true)]);
+    for x in [290.0, 310.0, 330.0] {
+        frame(&ctx, &mut app, vec![Event::PointerMoved(at(x))]);
+    }
+    assert!(app.midi.erasing.as_ref().is_some_and(|d| !d.notes.is_empty()), "the drag crossed a note");
+    app.midi.selected = vec![3];
+    let last = |app: &mut SoundApp| app.run("midi.notes", json!({"clip": clip})).unwrap()["notes"][3]["start"].as_i64().unwrap();
+    let before = last(&mut app);
+    let key = |pressed| Event::Key { key: Key::ArrowLeft, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE };
+    frame(&ctx, &mut app, vec![key(true), key(false)]);
+    assert!(last(&mut app) < before, "the arrow key moved the note");
+    frame(&ctx, &mut app, vec![Event::PointerMoved(at(530.0))]);
+    frame(&ctx, &mut app, vec![button(at(530.0), false)]);
+    assert_eq!(notes(&app, clip), 4, "nothing is erased after the nudge");
+    assert!(app.ui.status.contains("nothing was erased"), "and the status line says why: {}", app.ui.status);
+
+    // Undo (here of the nudge) ends the drag with the same notice.
+    app.ui.status.clear();
+    frame(&ctx, &mut app, vec![Event::PointerMoved(at(270.0))]);
+    frame(&ctx, &mut app, vec![button(at(270.0), true)]);
+    for x in [290.0, 310.0, 330.0] {
+        frame(&ctx, &mut app, vec![Event::PointerMoved(at(x))]);
+    }
+    assert!(app.midi.erasing.as_ref().is_some_and(|d| !d.notes.is_empty()), "the drag crossed a note");
+    app.run("edit.undo", json!({})).unwrap();
+    frame(&ctx, &mut app, vec![button(at(330.0), false)]);
+    assert_eq!(notes(&app, clip), 4, "nothing is erased after the Undo");
+    assert!(app.ui.status.contains("nothing was erased"), "and the status line says why: {}", app.ui.status);
+}
+
 #[test]
 fn an_erase_drag_is_dropped_when_the_clip_changes_under_it() {
     let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
@@ -169,7 +260,7 @@ fn an_erase_drag_is_dropped_when_the_clip_changes_under_it() {
         frame(&ctx, &mut app, vec![]);
     }
     let body = ctx.data(|d| d.get_temp::<Rect>(Id::unique("soundcraft-midi-body"))).unwrap();
-    let at = |x: f32| pos2(body.left() + x, body.top() + 60.0);
+    let at = |x: f32| pos2(body.left() + x, body.top() + 130.0);
     app.run("midi.editor_tool", json!({"tool": "draw"})).unwrap();
     for x in [200.0, 300.0, 400.0] {
         click(&ctx, &mut app, at(x));
@@ -284,14 +375,7 @@ fn at_its_narrowest_the_editor_keeps_every_toolbar_control_whole_and_clickable()
         .find(|l| l.starts_with("Grid: "))
         .expect("the Grid menu is there");
     // Each control, and what a click on it shows: the notes changing, or its menu opening.
-    let controls: [(&str, Option<&str>); 6] = [
-        ("Actions", Some("Legato")),
-        (grid.as_str(), Some("Triplet")),
-        ("Vel −10", None),
-        ("Vel +10", None),
-        ("Quantize", None),
-        ("Quantize options", Some("Quantize at 50% strength")),
-    ];
+    let controls: [(&str, Option<&str>); 3] = [("Actions", Some("Legato")), (grid.as_str(), Some("Triplet")), ("Quantize", None)];
     let real_click = |h: &mut Harness<'_, SoundApp>, at: Pos2| {
         h.event(Event::PointerMoved(at));
         h.run_steps(1);
@@ -316,13 +400,17 @@ fn at_its_narrowest_the_editor_keeps_every_toolbar_control_whole_and_clickable()
             }
         }
     }
-    // An item of the Actions menu runs from there too.
-    let actions = h.get_by_role_and_label(Role::Button, "Actions").rect();
-    real_click(&mut h, actions.center());
-    let legato = h.get_by_label("Legato").rect();
-    let before = app_notes(h.state(), clip);
-    real_click(&mut h, legato.center());
-    assert_ne!(app_notes(h.state(), clip), before, "Legato from the Actions menu runs");
+    // Items of the Actions menu run from there too.
+    for item in ["Vel −10", "Vel +10", "Legato"] {
+        h.state_mut().midi.selected = vec![0, 1];
+        h.run_steps(1);
+        let actions = h.get_by_role_and_label(Role::Button, "Actions").rect();
+        real_click(&mut h, actions.center());
+        let r = h.get_by_label(item).rect();
+        let before = app_notes(h.state(), clip);
+        real_click(&mut h, r.center());
+        assert_ne!(app_notes(h.state(), clip), before, "{item} from the Actions menu runs");
+    }
 }
 
 fn app_notes(app: &SoundApp, clip: u64) -> serde_json::Value {
@@ -348,7 +436,7 @@ fn escape_drops_a_note_move_or_trim() {
         frame(&ctx, &mut app, vec![]);
     }
     let body = ctx.data(|d| d.get_temp::<Rect>(Id::unique("soundcraft-midi-body"))).unwrap();
-    let at = pos2(body.left() + 300.0, body.top() + 60.0);
+    let at = pos2(body.left() + 300.0, body.top() + 130.0);
     click(&ctx, &mut app, at);
     app.run("midi.editor_tool", json!({"tool": "select"})).unwrap();
     frame(&ctx, &mut app, vec![]);

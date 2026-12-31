@@ -9,8 +9,8 @@ use crate::SoundApp;
 use crate::theme::{Tokens, bold};
 use serde_json::Value;
 use soundcraft_dsp::follow::Follow;
-use soundcraft_engine::file_access;
 use soundcraft_engine::work::Done;
+use soundcraft_engine::{TransportRequest, file_access};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
@@ -86,16 +86,24 @@ impl Works {
 /// Runs command `id` as [`SoundApp::run`] does. One that renders a lot of audio goes on in the
 /// background when it isn't done in a moment; the answer is then null.
 pub(crate) fn run(app: &mut SoundApp, id: &str, params: Value) -> Result<Value, String> {
-    // The browser has no threads. A take being recorded is placed in the session when it stops, and an
-    // import when it is read: neither can wait for the command, so it runs the old way then.
+    // The browser has no threads. A take being recorded is placed in the session when it stops, an import
+    // when it is read, a freeze when it is rendered, and a session being opened takes this one's place: none
+    // of them can wait for the command, so it runs the old way then.
+    let records = |r: &TransportRequest| matches!(r, TransportRequest::Record | TransportRequest::RecordInto(_));
     let now = cfg!(target_arch = "wasm32")
         || app.work.at_once
         || app.work.busy()
+        || crate::bounce::publishing(app)
         || app.engine.transport.recording
+        || app.engine.transport_requests.iter().any(records)
+        || app.freeze.is_some()
+        || app.opening.pending()
         || !soundcraft_engine::work::runs_apart(id);
     if now {
         return app.run(id, params);
     }
+    // The take of a punch still in its tail is placed first: placed later, it would cost the command its result.
+    app.settle_take_tail();
     // (when the command isn't available, running it says why)
     let Ok(work) = app.engine.work(id, &params) else { return app.run(id, params) };
     let (roots, follow) = (file_access::current(), work.follow());
@@ -127,6 +135,7 @@ fn name(id: &str, params: &Value) -> String {
         // (two menus have an item that is called just Render)
         _ if id == "clip.effects_render" => crate::localization::text("Render Clip Effects").to_owned(),
         _ if id == "clip.gain_render" => crate::localization::text("Render Clip Gain").to_owned(),
+        // (without the dots that say a menu item opens a window)
         _ => crate::localization::text(soundcraft_engine::find_command(id).map_or("", |c| c.label)).trim_end_matches(['.', '…']).to_owned(),
     }
 }
@@ -146,6 +155,11 @@ fn finish(app: &mut SoundApp, r: Running, done: Result<Done, String>) -> Result<
 pub(crate) fn step(app: &mut SoundApp, ctx: &egui::Context) {
     app.work.stopping.retain(|rx| matches!(rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
     let Some(r) = &app.work.running else { return };
+    // No command runs while a bounce publishes its file: the result waits for that, or it would be lost.
+    if crate::bounce::publishing(app) {
+        ctx.request_repaint_after(Duration::from_millis(50));
+        return;
+    }
     let done = match r.rx.try_recv() {
         Ok(done) => done,
         Err(mpsc::TryRecvError::Empty) => {
@@ -278,6 +292,8 @@ mod tests {
             assert!(app.run(id, json!({})).is_err_and(|e| e.contains("Pitch Shift") || e.contains("pitch shift")), "{id}: {}", app.ui.status);
         }
         assert!(app.run("track.folder_toggle", json!({})).is_err_and(|e| e.contains("first")));
+        assert!(crate::opening::run(&mut app, "session.open", json!({"path": "Other.scraft"})).is_err_and(|e| e.contains("first")));
+        assert!(app.work.busy() && !app.opening.pending(), "another session was read meanwhile");
         assert!(app.run("session.inspect", json!({})).is_ok(), "{}", app.ui.status);
         assert!(app.run("transport.play", json!({})).is_ok() && app.run("view.scroll", json!({"to": 100})).is_ok());
         assert!(app.engine.session().tracks == before.tracks && !app.engine.is_dirty());
@@ -291,6 +307,84 @@ mod tests {
         assert!(app.engine.session().tracks[0].playlists == before.tracks[0].playlists);
     }
 
+    /// A freeze is stored once its render is done. A command asked for meanwhile runs at once, as during a take: in the
+    /// background it would refuse the freeze, and the render would be lost.
+    #[test]
+    fn a_freeze_that_renders_meanwhile_is_kept() {
+        let mut app = app_with_a_clip();
+        let s = app.engine.session_mut();
+        let other = s.add_track(TrackKind::Audio, ChannelFormat::Mono, Some("Other"));
+        let mut clip = s.tracks[0].clips()[0].clone();
+        clip.id = s.new_clip_id();
+        s.track_mut(other).unwrap().playlist_mut().unwrap().clips.push(clip);
+        crate::freeze::start(&mut app, json!({"tracks": ["Other"]}));
+        assert!(app.freeze.is_some(), "{}", app.ui.status);
+        run(&mut app, "audiosuite.process", shift()).unwrap();
+        let ctx = egui::Context::default();
+        while app.freeze.is_some() || app.work.busy() {
+            crate::freeze::step(&mut app, &ctx);
+            if app.freeze.is_none() {
+                step(&mut app, &ctx);
+            }
+        }
+        assert!(app.engine.session().track(other).unwrap().frozen, "{}", app.ui.status);
+        assert_eq!(app.engine.undo_history().len(), 2, "{:?}", app.engine.undo_history());
+    }
+
+    /// A note tried in the MIDI Editor just before ends when it is let go.
+    #[test]
+    fn a_note_can_end_while_a_command_works() {
+        let mut app = app_with_a_clip();
+        let keys = app.engine.session_mut().add_track(TrackKind::Instrument, ChannelFormat::Stereo, Some("Keys"));
+        let note = |on: bool| json!({"track": keys.0, "note": 60, "on": on});
+        start(&mut app);
+        assert!(app.run("midi.audition", note(false)).is_ok(), "{}", app.ui.status);
+        assert!(app.work.busy());
+        app.work.stop();
+    }
+
+    /// Record waits for the next frame: a command after it in the same one doesn't go on beside the take.
+    #[test]
+    fn no_command_goes_to_the_background_once_record_was_asked_for() {
+        let mut app = app_with_a_clip();
+        app.engine.transport_requests.push(TransportRequest::Record);
+        assert_ne!(run(&mut app, "audiosuite.process", shift()), Ok(Value::Null));
+        assert!(!app.work.busy());
+    }
+
+    /// A bounce writing its file holds back every command. The result waits for that instead of being lost,
+    /// and comes in afterwards.
+    #[test]
+    fn a_result_waits_while_a_bounce_publishes() {
+        let mut app = app_with_a_clip();
+        let ctx = egui::Context::default();
+        let before = app.engine.session_arc();
+        start(&mut app);
+        let dir = tempfile::tempdir().unwrap();
+        crate::bounce::start(&mut app, &json!({"path": dir.path().join("Mix.wav"), "start": 0, "end": 1024}));
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !crate::bounce::publishing(&app) {
+            assert!(app.bounce.is_some() && Instant::now() < deadline, "{}", app.ui.status);
+            crate::bounce::step(&mut app, &ctx);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        // (long enough for the command to be done)
+        while app.work.progress().is_some_and(|(_, done)| done < 1.0) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        std::thread::sleep(Duration::from_millis(100));
+        step(&mut app, &ctx);
+        assert!(app.work.busy() && app.engine.session().tracks == before.tracks, "{}", app.ui.status);
+        while app.bounce.is_some() {
+            assert!(Instant::now() < deadline, "{}", app.ui.status);
+            crate::bounce::step(&mut app, &ctx);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        wait(&mut app);
+        assert!(app.engine.session().tracks != before.tracks, "{}", app.ui.status);
+        assert_eq!(app.engine.undo_history().len(), 1);
+    }
+
     /// A session changed in a way the result doesn't fit is left as it is, and the person is told.
     #[test]
     fn a_result_that_no_longer_fits_is_not_used() {
@@ -301,6 +395,30 @@ mod tests {
         wait(&mut app);
         assert!(Arc::ptr_eq(&changed, &app.engine.session_arc()) && !app.engine.can_undo());
         assert!(app.ui.status.contains("Run it again"), "{}", app.ui.status);
+    }
+
+    /// A Commit reads what third-party plugins are set to when it runs at once. Done in the background, it doesn't at its
+    /// end: that would change the session under its result, and it would all be rendered again with the window standing
+    /// still.
+    #[test]
+    fn a_commit_in_the_background_is_not_thrown_away_for_a_plugins_new_settings() {
+        let mut app = app_with_a_clip();
+        let track = app.engine.session().tracks[0].id;
+        let s = app.engine.session_mut();
+        let other = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+        s.track_mut(other).unwrap().mixer.inserts[0] = Some(soundcraft_model::Insert::new("clap:does.not.exist"));
+        let commit = json!({"tracks": [track]});
+        assert_eq!(run(&mut app, "track.commit", commit.clone()), Ok(Value::Null), "{}", app.ui.status);
+        app.captured_states_for_test = Some(vec![(other, 0, b"turned meanwhile".to_vec())]);
+        let state = |app: &SoundApp| app.engine.session().track(other).unwrap().mixer.inserts[0].clone();
+        let before = state(&app);
+        wait(&mut app);
+        assert_eq!(app.engine.session().tracks.len(), 3, "{}", app.ui.status);
+        assert!(state(&app) == before, "the session changed before the result was in it");
+        assert_eq!(app.ui.status, "Commit finished");
+        // Run at once, it takes them.
+        app.run("track.commit", commit).unwrap();
+        assert!(state(&app) != before);
     }
 
     #[test]
