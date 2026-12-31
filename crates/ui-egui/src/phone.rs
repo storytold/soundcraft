@@ -1,6 +1,7 @@
 //! The mixer on a phone (Setup › Phone Mixer): the app serves a page on the local network, and phones that were paired move
 //! its faders, keys and transport as a control surface does. Off until it is turned on.
 
+mod musician;
 mod server;
 pub(crate) mod window;
 
@@ -13,7 +14,7 @@ use orion_playback::mcu;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use server::{Server, Shared, lock};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 const PORT: u16 = 7950;
@@ -27,6 +28,9 @@ pub struct Phone {
     pub name: String,
     /// The hash of its token: the token itself is only on the phone.
     pub token: String,
+    /// The headphone mix it is for, by its track's name: it reaches nothing else. The whole console without one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub headphones: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -114,7 +118,7 @@ struct Texts {
 }
 
 /// The page's words by what it calls them.
-const WORDS: [(&str, &str); 19] = [
+const WORDS: [(&str, &str); 20] = [
     ("connect", "Connect this phone"),
     ("code", "Type the six digits that Orion-Studio shows in Setup › Phone Mixer."),
     ("join", "Connect"),
@@ -134,6 +138,7 @@ const WORDS: [(&str, &str); 19] = [
     ("arm", "Record Enable"),
     ("close", "Close"),
     ("browser", "Browser"),
+    ("missing", "This session has no headphone mix with your name. Ask at the computer."),
 ];
 
 /// The phone mixer as it runs now.
@@ -150,6 +155,13 @@ pub(crate) struct PhoneMixer {
     /// The computer's addresses, and the one in the picture.
     addresses: Vec<std::net::Ipv4Addr>,
     address: usize,
+    /// Whose headphones the code on show opens; the whole console without a name.
+    whose: Option<String>,
+    /// The controls in musicians' hands, by phone and finger.
+    own_hands: BTreeMap<(usize, u8), Control>,
+    followed: musician::Followed,
+    /// The name and the outputs of the mix about to be made.
+    new_mix: (String, u16),
 }
 
 impl SoundApp {
@@ -189,8 +201,8 @@ fn follow_settings(app: &mut SoundApp, ctx: &egui::Context) {
     let mut pairing = lock(&server.shared.pairing);
     if !app.phone.open {
         pairing.code = None;
-    } else if pairing.code.is_none() {
-        pairing.code = server::new_code();
+    } else if pairing.code.is_none() || pairing.whose != app.phone.whose {
+        *pairing = server::Pairing::new(app.phone.whose.clone());
     }
     drop(pairing);
     let language = crate::localization::current_language();
@@ -201,7 +213,16 @@ fn follow_settings(app: &mut SoundApp, ctx: &egui::Context) {
     }
 }
 
-fn handle(app: &mut SoundApp, phone: usize, asked: Do) {
+fn handle(app: &mut SoundApp, token: &str, asked: Do) {
+    // One that was taken off the list meanwhile is out.
+    let Some(phone) = app.ui.phones.phones.iter().position(|p| p.token == token) else { return };
+    if let Some(name) = app.ui.phones.phones.get(phone).and_then(|p| p.headphones.clone()) {
+        let finger = match asked {
+            Do::Hold { finger, .. } | Do::Move { finger, .. } | Do::Drop { finger } => finger,
+            _ => 0,
+        };
+        return musician::handle(app, &name, (phone, finger), &asked);
+    }
     let set = |app: &mut SoundApp, id: &str, track: u64, value: bool| {
         let _ = app.run(id, json!({"tracks": [track], "value": value}));
     };
@@ -226,8 +247,8 @@ fn handle(app: &mut SoundApp, phone: usize, asked: Do) {
 }
 
 /// Where a run of moves of the same finger ended.
-fn settled(asked: Vec<(usize, Do)>) -> Vec<(usize, Do)> {
-    let mut out: Vec<(usize, Do)> = Vec::with_capacity(asked.len());
+fn settled(asked: Vec<(String, Do)>) -> Vec<(String, Do)> {
+    let mut out: Vec<(String, Do)> = Vec::with_capacity(asked.len());
     for (phone, d) in asked {
         if let (Some((last, Do::Move { finger: a, way })), Do::Move { finger: b, way: to }) = (out.last_mut(), &d)
             && *last == phone
@@ -243,6 +264,7 @@ fn settled(asked: Vec<(usize, Do)>) -> Vec<(usize, Do)> {
 
 /// Follows the phones, once a frame, before the control surfaces.
 pub(crate) fn step(app: &mut SoundApp, ctx: &egui::Context) {
+    musician::follow_tracks(app);
     if !app.ui.phones.on && app.phone.server.is_none() {
         return;
     }
@@ -250,7 +272,7 @@ pub(crate) fn step(app: &mut SoundApp, ctx: &egui::Context) {
     let Some(server) = &app.phone.server else { return };
     let asked = std::mem::take(&mut *lock(&server.shared.waiting));
     for (phone, d) in settled(asked) {
-        handle(app, phone, d);
+        handle(app, &phone, d);
     }
 }
 
@@ -282,7 +304,7 @@ fn strip(app: &SoundApp, id: TrackId) -> Option<Value> {
     Some(json!({
         "id": id.0, "name": track.name, "color": format!("#{r:02x}{g:02x}{b:02x}"), "way": round(way), "text": db, "pan": pans,
         "mute": m.mute, "solo": (track.kind != TrackKind::Master).then_some(m.solo), "arm": records.then_some(m.record_arm),
-        "inserts": inserts, "sends": sends,
+        "inserts": inserts, "sends": sends, "master": track.kind == TrackKind::Master,
     }))
 }
 
@@ -294,7 +316,10 @@ fn marks() -> Vec<Value> {
 /// Tells the phones what the mixer shows, once a frame, after the app is where it will be.
 pub(crate) fn show(app: &mut SoundApp, ctx: &egui::Context) {
     let Some(server) = &app.phone.server else { return };
-    if lock(&server.shared.watching).is_empty() {
+    let shared = Arc::clone(&server.shared);
+    let watching = lock(&shared.watching).clone();
+    let roles: BTreeSet<Option<String>> = app.ui.phones.phones.iter().filter(|p| watching.contains(&p.token)).map(|p| p.headphones.clone()).collect();
+    if roles.is_empty() {
         return;
     }
     if app.is_playing() {
@@ -305,22 +330,32 @@ pub(crate) fn show(app: &mut SoundApp, ctx: &egui::Context) {
         ctx.request_repaint_after(std::time::Duration::from_secs_f64(wait));
         return;
     }
+    for role in &roles {
+        let (state, meters) = role.as_ref().map_or_else(|| console(app), |name| musician::show(app, name));
+        shared.tell(role.as_deref(), &state.to_string(), &meters.to_string());
+    }
+    app.phone.told_at = app.uptime;
+}
+
+/// How loud a track is, from 0 to 100 as meters show it, `by` decibels off.
+fn loud(app: &SoundApp, track: TrackId, by: f32) -> u8 {
+    let peak = app.meters.get(&track).map_or(0.0, |m| m.level.into_iter().fold(0.0f32, f32::max));
+    (crate::widgets::meter_pos(20.0 * peak.max(1e-7).log10() + by) * 100.0).round() as u8
+}
+
+/// The whole console, for the engineer's phones.
+fn console(app: &SoundApp) -> (Value, Value) {
     let tracks = mix::shown_tracks(app);
     let s = app.engine.session();
     let strips: Vec<Value> = tracks.iter().filter_map(|t| strip(app, *t)).collect();
     let state =
         json!({"session": s.name, "playing": app.is_playing(), "recording": app.engine.transport.recording, "marks": marks(), "tracks": strips});
-    let loud = |t: &TrackId| {
-        let peak = app.meters.get(t).map_or(0.0, |m| m.level.into_iter().fold(0.0f32, f32::max));
-        (crate::widgets::meter_pos(20.0 * peak.max(1e-7).log10()) * 100.0).round() as u8
-    };
-    let meters = json!({"at": s.format_position(app.position(), s.edit.main_counter), "loud": tracks.iter().map(loud).collect::<Vec<u8>>()});
-    server.shared.tell_state(&state.to_string());
-    server.shared.tell_meters(&meters.to_string());
-    app.phone.told_at = app.uptime;
+    let loud: Vec<u8> = tracks.iter().map(|t| loud(app, *t, 0.0)).collect();
+    (state, json!({"at": s.format_position(app.position(), s.edit.main_counter), "loud": loud}))
 }
 
-/// `ui.phone_mixer`: `{on?: bool, forget?: name}` → the settings, the address and the phones.
+/// `ui.phone_mixer`: `{on?: bool, forget?: name, whose?: a headphone mix, or null for the console}` → the settings, the address
+/// and the phones.
 pub(crate) fn run(app: &mut SoundApp, p: &Value) -> Result<Value, String> {
     if let Some(on) = p.get("on").and_then(Value::as_bool) {
         app.ui.phones.on = on;
@@ -329,6 +364,13 @@ pub(crate) fn run(app: &mut SoundApp, p: &Value) -> Result<Value, String> {
     if let Some(name) = p.get("forget").and_then(Value::as_str) {
         forget(app, |phone| phone.name == name);
     }
+    if let Some(whose) = p.get("whose") {
+        let name = whose.as_str().map(str::to_owned);
+        if let Some(name) = name.as_ref().filter(|n| !musician::mixes(app).any(|t| t.name == **n)) {
+            return Err(format!("no headphone mix named \"{name}\""));
+        }
+        app.phone.whose = name;
+    }
     let names: Vec<&str> = app.ui.phones.phones.iter().map(|p| p.name.as_str()).collect();
     Ok(json!({"on": app.ui.phones.on, "running": app.phone.server.is_some(), "address": address(app), "phones": names, "trouble": app.phone.trouble}))
 }
@@ -336,6 +378,20 @@ pub(crate) fn run(app: &mut SoundApp, p: &Value) -> Result<Value, String> {
 fn address(app: &SoundApp) -> Option<String> {
     let server = app.phone.server.as_ref()?;
     server::addresses().first().map(|ip| format!("http://{ip}:{}", server.port))
+}
+
+/// The phones of the headphone mix called `was` go on with it as `name`.
+fn rename_mix(app: &mut SoundApp, was: &str, name: &str) {
+    let old = Some(was.to_owned());
+    if app.phone.whose == old {
+        app.phone.whose = Some(name.to_owned());
+    }
+    for phone in app.ui.phones.phones.iter_mut().filter(|p| p.headphones == old) {
+        phone.headphones = Some(name.to_owned());
+    }
+    if let Some(server) = &app.phone.server {
+        lock(&server.shared.phones).clone_from(&app.ui.phones.phones);
+    }
 }
 
 /// Takes the phones `which` picks off the list: they are out at once.

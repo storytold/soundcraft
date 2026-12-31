@@ -1189,7 +1189,7 @@ mod tests {
     fn import_session_data_makes_no_bus_with_an_output_path_name() {
         let dir = std::env::temp_dir().join(format!("sc-import-bus-name-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("donor.scraft").to_string_lossy().into_owned();
+        let path = dir.join("donor.orion").to_string_lossy().into_owned();
         let mut donor = Engine::default();
         donor.execute("track.new", &json!({"name": "Vox", "format": "mono"})).unwrap();
         donor.execute("mix.new_bus", &json!({"name": "Cue"})).unwrap();
@@ -1258,7 +1258,7 @@ mod tests {
     fn import_session_data_carries_output_paths_and_reports_conflicts() {
         let dir = std::env::temp_dir().join(format!("sc-import-outputs-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("donor.scraft").to_string_lossy().into_owned();
+        let path = dir.join("donor.orion").to_string_lossy().into_owned();
         let mut donor = Engine::default();
         for name in ["Vox", "Keys", "Gtr"] {
             donor.execute("track.new", &json!({"name": name, "format": "mono"})).unwrap();
@@ -1678,7 +1678,7 @@ mod tests {
     fn import_session_data_brings_tracks_and_audio() {
         let dir = std::env::temp_dir().join(format!("sc-import-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("donor.scraft").to_string_lossy().into_owned();
+        let path = dir.join("donor.orion").to_string_lossy().into_owned();
         let mut donor = crate::demo::demo_engine();
         crate::io::save_session(&mut donor, &path).unwrap();
         let mut e = Engine::default();
@@ -1696,7 +1696,7 @@ mod tests {
     #[test]
     fn import_session_data_brings_the_groups_of_the_tracks() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("donor.scraft").to_string_lossy().into_owned();
+        let path = dir.path().join("donor.orion").to_string_lossy().into_owned();
         let mut donor = crate::demo::demo_engine();
         donor.session_mut().groups.clear();
         donor.execute("track.group", &json!({"name": "Rhythm", "tracks": ["Kick", "Snare", "Keys"], "edit": false, "attributes": ["pan"]})).unwrap();
@@ -1732,7 +1732,7 @@ mod tests {
     #[test]
     fn import_session_data_keeps_the_group_letters_that_are_free() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("donor.scraft").to_string_lossy().into_owned();
+        let path = dir.path().join("donor.orion").to_string_lossy().into_owned();
         let mut donor = crate::demo::demo_engine();
         donor.session_mut().groups.clear();
         for (name, tracks) in [("Drums", ["Kick", "Snare"]), ("Low", ["Kick", "Bass"]), ("Music", ["Keys", "Pad"])] {
@@ -1751,7 +1751,7 @@ mod tests {
     #[test]
     fn import_session_data_keeps_free_group_letters_of_a_file_that_uses_them_all() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("donor.scraft").to_string_lossy().into_owned();
+        let path = dir.path().join("donor.orion").to_string_lossy().into_owned();
         let mut donor = crate::demo::demo_engine();
         donor.session_mut().groups.clear();
         for c in 'a'..='z' {
@@ -1776,7 +1776,7 @@ mod tests {
     #[test]
     fn import_session_data_replaces_a_group_letter_outside_a_to_z() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("donor.scraft").to_string_lossy().into_owned();
+        let path = dir.path().join("donor.orion").to_string_lossy().into_owned();
         let mut donor = crate::demo::demo_engine();
         donor.session_mut().groups.clear();
         donor.execute("track.group", &json!({"name": "Rhythm", "tracks": ["Kick", "Snare"]})).unwrap();
@@ -1791,7 +1791,7 @@ mod tests {
     #[test]
     fn import_session_data_groups_every_copy_of_a_track_picked_twice() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("donor.scraft").to_string_lossy().into_owned();
+        let path = dir.path().join("donor.orion").to_string_lossy().into_owned();
         let mut donor = crate::demo::demo_engine();
         donor.session_mut().groups.clear();
         donor.execute("track.group", &json!({"name": "Rhythm", "tracks": ["Kick", "Snare"]})).unwrap();
@@ -1809,7 +1809,7 @@ mod tests {
     fn import_session_data_names_a_file_that_was_cut_off() {
         let scratch = tempfile::tempdir().unwrap();
         let dir = scratch.path();
-        let path = dir.join("donor.scraft").to_string_lossy().into_owned();
+        let path = dir.join("donor.orion").to_string_lossy().into_owned();
         let mut donor = crate::demo::demo_engine();
         // A linked file at a rate of its own, whose length is rounded one way at 48 kHz and another at 96.
         let take = craft_audio::AudioBuffer { sample_rate: 44_100, channels: vec![vec![0.25; 4_416]] };
@@ -1824,7 +1824,7 @@ mod tests {
             let mut e = Engine::default();
             e.session_mut().sample_rate = orion_time::SampleRate::new(rate).unwrap();
             let missing = e.execute("file.import_session_data", &json!({"path": path, "tracks": ["Kick", "take"]})).unwrap()["missing"].clone();
-            let saved = dir.join(format!("{folder} {rate}/Song.scraft")).to_string_lossy().into_owned();
+            let saved = dir.join(format!("{folder} {rate}/Song.orion")).to_string_lossy().into_owned();
             crate::io::save_session(&mut e, &saved).unwrap();
             [missing, json!(crate::io::open_session(&mut Engine::default(), saved).unwrap())]
         };
@@ -1850,14 +1850,14 @@ mod tests {
         let mut donor = Engine::default();
         donor.execute("file.import_audio", &json!({"path": dir.join("take.wav"), "link": true})).unwrap();
         donor.session_mut().sources[0].frames *= 2;
-        let path = dir.join("Donor.scraft").to_string_lossy().into_owned();
+        let path = dir.join("Donor.orion").to_string_lossy().into_owned();
         crate::io::save_session(&mut donor, &path).unwrap();
 
         let mut e = Engine::default();
         e.session_mut().sample_rate = orion_time::SampleRate::new(96_000).unwrap();
         let reply = e.execute("file.import_session_data", &json!({"path": path})).unwrap();
         assert_eq!(reply["missing"].as_array().unwrap().len(), 1, "{reply}");
-        let saved = dir.join("Mix/Song.scraft").to_string_lossy().into_owned();
+        let saved = dir.join("Mix/Song.orion").to_string_lossy().into_owned();
         crate::io::save_session(&mut e, &saved).unwrap();
         let mut again = Engine::default();
         assert_eq!(crate::io::open_session(&mut again, saved).unwrap(), Vec::<String>::new());
@@ -1868,7 +1868,7 @@ mod tests {
     fn import_session_data_brings_auto_rename_schemes_under_new_keys() {
         let dir = std::env::temp_dir().join(format!("sc-import-names-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("donor.scraft").to_string_lossy().into_owned();
+        let path = dir.join("donor.orion").to_string_lossy().into_owned();
         let mut donor = crate::demo::demo_engine();
         let kick: Vec<_> = donor.session().track_by_name("Kick").unwrap().clips().iter().map(|c| c.id.0).collect();
         donor.execute("clip.auto_rename", &json!({"clips": kick, "name": "Hit", "number": 5})).unwrap();
@@ -1894,7 +1894,7 @@ mod tests {
         use orion_model::{AutoParam, Clip, FileFormat};
         let dir = std::env::temp_dir().join(format!("sc-import-rate-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("donor.scraft").to_string_lossy().into_owned();
+        let path = dir.join("donor.orion").to_string_lossy().into_owned();
         let mut donor = Engine::default();
         donor.execute("session.new", &json!({"sample_rate": 96_000})).unwrap();
         let s = donor.session_mut();
@@ -1932,7 +1932,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("sc-import-stamp-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         for (from, to) in [(96_000, 48_000), (44_100, 48_000), (48_000, 96_000)] {
-            let path = dir.join(format!("donor-{from}.scraft")).to_string_lossy().into_owned();
+            let path = dir.join(format!("donor-{from}.orion")).to_string_lossy().into_owned();
             let mut donor = Engine::new(Session::new("Donor", SampleRate::new(from).unwrap()));
             let s = donor.session_mut();
             let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, Some("Vox"));
@@ -1957,7 +1957,7 @@ mod tests {
     fn import_session_data_keeps_a_clip_of_a_whole_file_within_its_audio_at_another_sample_rate() {
         let dir = std::env::temp_dir().join(format!("sc-import-whole-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("donor.scraft").to_string_lossy().into_owned();
+        let path = dir.join("donor.orion").to_string_lossy().into_owned();
         let mut donor = Engine::default();
         donor.execute("session.new", &json!({"sample_rate": 44_100})).unwrap();
         let s = donor.session_mut();
@@ -1992,7 +1992,7 @@ mod tests {
         let mut donor = Engine::default();
         donor.execute("track.new", &json!({"count": 1, "name": "Pads", "kind": "instrument"})).unwrap();
         donor.execute("mix.sampler_load", &json!({"track": "Pads", "path": wav.to_string_lossy()})).unwrap();
-        let path = dir.join("donor.scraft").to_string_lossy().into_owned();
+        let path = dir.join("donor.orion").to_string_lossy().into_owned();
         crate::io::save_session(&mut donor, &path).unwrap();
         let mut e = crate::demo::demo_engine();
         e.execute("file.import_session_data", &json!({"path": path, "tracks": ["Pads"]})).unwrap();
@@ -2007,7 +2007,7 @@ mod tests {
     fn import_from(donor: &mut Engine, name: &str, tracks: &[&str]) -> Engine {
         let dir = std::env::temp_dir().join(format!("sc-import-{name}-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("donor.scraft").to_string_lossy().into_owned();
+        let path = dir.join("donor.orion").to_string_lossy().into_owned();
         crate::io::save_session(donor, &path).unwrap();
         let mut e = Engine::default();
         e.execute("track.new", &json!({"name": "Vox"})).unwrap();

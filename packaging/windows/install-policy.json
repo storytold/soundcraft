@@ -85,6 +85,12 @@
     [
       "-1",
       "Software\\Classes\\Applications\\orion-studio.exe\\SupportedTypes",
+      ".orion",
+      ""
+    ],
+    [
+      "-1",
+      "Software\\Classes\\Applications\\orion-studio.exe\\SupportedTypes",
       ".scraft",
       ""
     ],

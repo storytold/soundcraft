@@ -400,12 +400,12 @@ mod tests {
         let [Contents { enabled, entries, .. }, _] = submenus(&mut app);
         assert!(enabled);
         assert!(matches!(entries.as_slice(), [Entry::Item { enabled: false, action: None, .. }]), "only a disabled note");
-        app.ui.recent_sessions = vec!["/nowhere/Song.scraft".into()];
+        app.ui.recent_sessions = vec!["/nowhere/Song.orion".into()];
         let [Contents { entries, .. }, _] = submenus(&mut app);
         assert!(
             entries
                 .iter()
-                .any(|e| matches!(e, Entry::Item { action: Some(Action::OpenRecent(p)), enabled: false, .. } if p == "/nowhere/Song.scraft"))
+                .any(|e| matches!(e, Entry::Item { action: Some(Action::OpenRecent(p)), enabled: false, .. } if p == "/nowhere/Song.orion"))
         );
         run(&mut app, &Action::ClearRecent);
         assert!(app.ui.recent_sessions.is_empty());
@@ -416,7 +416,7 @@ mod tests {
         let mut app = app();
         let dir = std::env::temp_dir().join(format!("sc-recent-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("Back.scraft");
+        let path = dir.join("Back.orion");
         let _ = std::fs::remove_file(&path);
         app.ui.recent_sessions = vec![path.to_string_lossy().into_owned()];
         let enabled = |app: &mut SoundApp| {
@@ -439,7 +439,7 @@ mod tests {
         let mut app = app();
         let dir = std::env::temp_dir().join(format!("sc-recent-pass-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("Other.scraft");
+        let path = dir.join("Other.orion");
         std::fs::write(&path, b"").unwrap();
         app.run("track.new", json!({"kind": "audio"})).unwrap();
         app.ui.recent_sessions = vec![path.to_string_lossy().into_owned()];
@@ -537,7 +537,7 @@ mod tests {
     #[test]
     fn nothing_runs_while_preferences_is_open() {
         let mut app = app();
-        app.ui.recent_sessions = vec!["/nowhere/Song.scraft".into()];
+        app.ui.recent_sessions = vec!["/nowhere/Song.orion".into()];
         app.ui.show_preferences = true;
         run(&mut app, &Action::ClearRecent);
         assert_eq!(app.ui.recent_sessions.len(), 1, "a pick from a menu one refresh behind is ignored");

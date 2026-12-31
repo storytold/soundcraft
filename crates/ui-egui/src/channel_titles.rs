@@ -37,14 +37,14 @@ mod tests {
     fn nightly_native_caption_keeps_channel_across_document_dirty_and_menu_bar_states() {
         let channel = "Orion-Studio Nightly";
         assert_eq!(os_title(channel, None), channel);
-        assert_eq!(os_title(channel, Some("my session.scraft")), "my session.scraft \u{2014} Orion-Studio Nightly");
+        assert_eq!(os_title(channel, Some("my session.orion")), "my session.orion \u{2014} Orion-Studio Nightly");
         assert_eq!(
-            os_title_with_section(channel, Some(("my session.scraft", false)), "Edit"),
-            "my session.scraft \u{2014} Orion-Studio Nightly \u{2014} Edit"
+            os_title_with_section(channel, Some(("my session.orion", false)), "Edit"),
+            "my session.orion \u{2014} Orion-Studio Nightly \u{2014} Edit"
         );
         for section in ["Edit", "Mix"] {
-            let shown = os_title_with_section(channel, Some(("my session.scraft", true)), section);
-            assert_eq!(shown, format!("my session.scraft * \u{2014} Orion-Studio Nightly \u{2014} {section}"));
+            let shown = os_title_with_section(channel, Some(("my session.orion", true)), section);
+            assert_eq!(shown, format!("my session.orion * \u{2014} Orion-Studio Nightly \u{2014} {section}"));
         }
     }
 }

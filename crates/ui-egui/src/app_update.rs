@@ -365,7 +365,7 @@ mod tests {
     fn only_the_helpers_arguments_start_the_helper() {
         let args = |list: &[&str]| list.iter().map(std::ffi::OsString::from).collect::<Vec<_>>();
         assert_eq!(finish(&args(&[])), None);
-        assert_eq!(finish(&args(&["session.scraft"])), None);
+        assert_eq!(finish(&args(&["session.orion"])), None);
         assert_eq!(finish(&args(&["a", "b", "c", "d", "e", "f"])), None);
     }
 

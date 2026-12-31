@@ -70,9 +70,12 @@
           <Shortcut Id="StartMenuShortcut" Directory="ProgramMenuFolder" Name="Orion-Studio" Description="Orion-Studio digital audio workstation" WorkingDirectory="INSTALLFOLDER" Advertise="yes" Icon="OrionIcon.ico" IconIndex="0" />
         </File>
 
-        <!-- .scraft: Orion-Studio's own session format; Orion-Studio is its default app. -->
+        <!-- .orion: Orion-Studio's own session format; Orion-Studio is its default app. .scraft is its earlier name. -->
         <ProgId Id="Orion-Studio.Session" Description="Orion-Studio Session" Icon="OrionExe" IconIndex="0">
-          <Extension Id="scraft" ContentType="application/x-orion-session">
+          <Extension Id="orion" ContentType="application/x-orion-session">
+            <Verb Id="open" Command="Open" TargetFile="OrionExe" Argument="&quot;%1&quot;" />
+          </Extension>
+          <Extension Id="scraft">
             <Verb Id="open" Command="Open" TargetFile="OrionExe" Argument="&quot;%1&quot;" />
           </Extension>
         </ProgId>
@@ -93,6 +96,7 @@
         <!-- "Open with" app list and the Run dialog (Win+R "orion-studio"). -->
         <RegistryValue Root="HKMU" Key="Software\Classes\Applications\orion-studio.exe" Name="FriendlyAppName" Value="Orion-Studio" Type="string" />
         <RegistryValue Root="HKMU" Key="Software\Classes\Applications\orion-studio.exe\shell\open\command" Value="&quot;[#OrionExe]&quot; &quot;%1&quot;" Type="string" />
+        <RegistryValue Root="HKMU" Key="Software\Classes\Applications\orion-studio.exe\SupportedTypes" Name=".orion" Value="" Type="string" />
         <RegistryValue Root="HKMU" Key="Software\Classes\Applications\orion-studio.exe\SupportedTypes" Name=".scraft" Value="" Type="string" />
         <RegistryValue Root="HKMU" Key="Software\Classes\Applications\orion-studio.exe\SupportedTypes" Name=".wav" Value="" Type="string" />
         <RegistryValue Root="HKMU" Key="Software\Classes\Applications\orion-studio.exe\SupportedTypes" Name=".aif" Value="" Type="string" />

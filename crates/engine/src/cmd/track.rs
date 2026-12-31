@@ -1713,7 +1713,7 @@ fn reroute_deleted_bus(s: &mut Session, bus: orion_model::BusId, replacement: &R
     }
 }
 
-fn delete(e: &mut Engine, p: &Value) -> Result<Value> {
+pub(crate) fn delete(e: &mut Engine, p: &Value) -> Result<Value> {
     let tracks = tracks_required(e, "track.delete", p)?;
     let s = e.session_mut();
     let removed_busses: Vec<_> = tracks

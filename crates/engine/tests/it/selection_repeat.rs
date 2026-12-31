@@ -290,7 +290,7 @@ fn copied_effect_identity_is_exact_and_survives_native_save_reopen() {
         std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
     ));
     std::fs::create_dir(&directory).unwrap();
-    let path = directory.join("Repeat.scraft");
+    let path = directory.join("Repeat.orion");
     e.execute("session.save", &json!({"path": path})).unwrap();
     let mut reopened = Engine::default();
     reopened.execute("session.open", &json!({"path": path})).unwrap();

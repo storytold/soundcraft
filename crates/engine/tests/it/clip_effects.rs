@@ -155,7 +155,7 @@ fn a_pasted_clip_has_the_clip_effects_it_was_copied_with() {
 fn imported_tracks_keep_the_clip_effects_of_their_clips() {
     let dir = std::env::temp_dir().join(format!("sc-import-clip-effects-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("donor.scraft").to_string_lossy().into_owned();
+    let path = dir.join("donor.orion").to_string_lossy().into_owned();
     let (mut donor, _, clip) = voice(-6.0, true);
     io::save_session(&mut donor, &path).unwrap();
     // A clip here has the number of the donor's clip, and other settings.

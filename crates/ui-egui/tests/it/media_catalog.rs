@@ -251,7 +251,7 @@ fn the_clips_panel_finds_recordings_and_links_one_as_an_undoable_import() {
 fn opening_a_session_looks_for_its_moved_recordings_in_the_background() {
     let dir = Scratch::new("open");
     let take = dir.take("take.wav");
-    let session = dir.0.join("mix.scraft");
+    let session = dir.0.join("mix.orion");
     let mut h = harness(Services::default());
     h.state_mut().engine.catalog_index = Some(dir.0.join("index.sqlite"));
     configure(&mut h, &dir.media());
@@ -311,7 +311,7 @@ fn import_audio_copies_its_file_to_the_media_folder_chosen_for_it() {
             h.get_by_label(&dir.media().display().to_string()).click();
             h.run_steps(3);
             let app = h.state_mut();
-            app.run("session.save", json!({"path":dir.0.join("saved.scraft")})).unwrap();
+            app.run("session.save", json!({"path":dir.0.join("saved.orion")})).unwrap();
             assert!(!app.dialogs.open_for_command(&app.engine, "session.save"));
             h.run_steps(3);
         }

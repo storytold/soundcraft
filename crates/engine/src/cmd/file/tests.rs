@@ -59,7 +59,7 @@ fn session_open_places_a_session_read_by_a_worker() {
     use crate::io::{OpenProgress, OpenRequest};
     let dir = std::env::temp_dir().join(format!("sc-open-offered-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
-    let (song, other) = (dir.join("Song.scraft"), dir.join("Other.scraft"));
+    let (song, other) = (dir.join("Song.orion"), dir.join("Other.orion"));
     crate::demo::demo_engine().execute("session.save", &json!({"path": song})).unwrap();
     Engine::default().execute("session.save", &json!({"path": other})).unwrap();
     let mut plain = Engine::default();
@@ -399,7 +399,7 @@ fn remove_media(dir: &std::path::Path) {
         let p = entry.path();
         if p.is_dir() {
             remove_media(&p);
-        } else if p.extension().is_some_and(|x| x != "scraft") {
+        } else if p.extension().is_some_and(|x| x != "orion") {
             let _ = std::fs::remove_file(&p);
         }
     }
@@ -410,7 +410,7 @@ fn session_open_reports_missing_media() {
     let mut e = crate::demo::demo_engine();
     let dir = std::env::temp_dir().join(format!("orion-open-missing-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
-    let path = dir.join("Gone.scraft").to_string_lossy().into_owned();
+    let path = dir.join("Gone.orion").to_string_lossy().into_owned();
     e.execute("session.save_as", &json!({"path": path})).unwrap();
     let mut ok = Engine::default();
     assert!(ok.execute("session.open", &json!({"path": path})).unwrap()["missing"].as_array().is_some_and(Vec::is_empty));
@@ -434,7 +434,7 @@ fn saving_missing_audio_from_a_folder_that_is_not_unicode_is_refused() {
     let root = std::env::temp_dir().join(format!("orion-save-non-unicode-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     let (mut e, _) = tone_engine();
-    e.execute("session.save_as", &json!({"path": root.join("old").join("S.scraft").to_string_lossy()})).unwrap();
+    e.execute("session.save_as", &json!({"path": root.join("old").join("S.orion").to_string_lossy()})).unwrap();
     let old = root.join(name);
     if std::fs::rename(root.join("old"), &old).is_err() {
         // The file system takes no such name here.
@@ -443,8 +443,8 @@ fn saving_missing_audio_from_a_folder_that_is_not_unicode_is_refused() {
     }
     remove_media(&old);
     let mut r = Engine::default();
-    crate::io::open_session(&mut r, old.join("S.scraft")).unwrap();
-    let copy = root.join("new").join("S.scraft");
+    crate::io::open_session(&mut r, old.join("S.orion")).unwrap();
+    let copy = root.join("new").join("S.orion");
     let err = crate::io::save_session_copy(&r, &copy.to_string_lossy()).unwrap_err();
     assert!(err.to_string().contains("not valid Unicode"), "{err}");
     assert!(!copy.exists());
@@ -456,7 +456,7 @@ fn session_open_refuses_to_discard_unsaved_changes() {
     let dir = std::env::temp_dir().join(format!("orion-open-dirty-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("Song.scraft").to_string_lossy().into_owned();
+    let path = dir.join("Song.orion").to_string_lossy().into_owned();
     let mut e = Engine::default();
     e.execute("session.save_as", &json!({"path": path})).unwrap();
     e.execute("track.new", &json!({"count": 1, "name": "Keys", "format": "mono"})).unwrap();
@@ -508,7 +508,7 @@ fn new_and_close_refuse_to_discard_unsaved_changes() {
 fn saving_a_session_without_audio_creates_its_folder() {
     let dir = std::env::temp_dir().join(format!("orion-new-folder-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
-    let path = dir.join("Song").join("Song.scraft");
+    let path = dir.join("Song").join("Song.orion");
     Engine::default().execute("session.save_as", &json!({"path": path.to_string_lossy()})).unwrap();
     assert!(path.exists());
     let _ = std::fs::remove_dir_all(&dir);
@@ -766,7 +766,7 @@ fn a_7_0_clip_comes_back_as_7_0() {
     let mut e = Engine::default();
     let clip = e.execute("file.import_audio", &json!({"path": dir.join("bed.wav")})).unwrap()["imported"][0]["clip"].clone();
     e.execute("file.export_clips", &json!({"dir": dir.join("Out"), "clips": [clip]})).unwrap();
-    e.execute("session.save_as", &json!({"path": dir.join("Song.scraft")})).unwrap();
+    e.execute("session.save_as", &json!({"path": dir.join("Song.orion")})).unwrap();
     for folder in ["Out", "Audio Files"] {
         let file = std::fs::read_dir(dir.join(folder)).unwrap().next().unwrap().unwrap().path();
         e.execute("file.import_audio", &json!({"path": file})).unwrap();
@@ -804,7 +804,7 @@ fn repeated_consolidate_keeps_distinct_audio_files() {
     let dir = std::env::temp_dir().join(format!("sc-consolidate-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("Tone.scraft");
+    let path = dir.join("Tone.orion");
     e.execute("session.save_as", &json!({"path": path.to_string_lossy()})).unwrap();
     let mut opened = Engine::default();
     opened.execute("session.open", &json!({"path": path.to_string_lossy()})).unwrap();
@@ -822,13 +822,13 @@ fn save_copy_leaves_the_open_session_alone() {
     let dir = std::env::temp_dir().join(format!("sc-save-copy-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    let original = dir.join("Original.scraft");
+    let original = dir.join("Original.orion");
     e.execute("session.save_as", &json!({"path": original.to_string_lossy()})).unwrap();
     e.execute("track.new", &json!({"count": 1, "name": "Extra", "format": "mono"})).unwrap();
     assert!(e.is_dirty());
     let copy_dir = dir.join("copy");
     std::fs::create_dir_all(&copy_dir).unwrap();
-    let copy = copy_dir.join("Copy.scraft");
+    let copy = copy_dir.join("Copy.orion");
     e.execute("session.save_copy", &json!({"path": copy.to_string_lossy()})).unwrap();
     assert_eq!(e.path.as_deref(), Some(original.to_string_lossy().as_ref()));
     assert_eq!(e.session().name, "Original");
@@ -863,7 +863,7 @@ fn new_sessions_show_clip_gain_info_and_opened_ones_keep_their_choice() {
     let dir = std::env::temp_dir().join(format!("sc-gain-info-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("Off.scraft");
+    let path = dir.join("Off.orion");
     e.execute("view.clip_gain_info", &json!({"value": false})).unwrap();
     e.execute("session.save_as", &json!({"path": path.to_string_lossy()})).unwrap();
     let mut opened = Engine::default();
@@ -964,7 +964,7 @@ fn import_audio_converts_a_long_file_into_the_saved_sessions_folder() {
     let mut e = Engine::default();
     let err = e.execute("file.import_audio", &json!({"path": flac})).unwrap_err().to_string();
     assert!(err.contains("too large") || err.contains("limit"), "{err}");
-    let session = dir.join("Song").join("Song.scraft");
+    let session = dir.join("Song").join("Song.orion");
     crate::io::save_session(&mut e, &session.to_string_lossy()).unwrap();
     let audio_dir = dir.join("Song").join("Audio Files");
     e.execute("file.import_audio", &json!({"path": flac})).unwrap();
@@ -1098,7 +1098,7 @@ fn saving_a_long_import_elsewhere_copies_its_file_without_decoding_it_whole() {
 
     let _threshold = crate::io::StreamThreshold::set(1);
     let song = dir.join("Song");
-    let path = song.join("Song.scraft").to_string_lossy().into_owned();
+    let path = song.join("Song.orion").to_string_lossy().into_owned();
     crate::io::save_session(&mut e, &path).unwrap();
     assert_eq!(first.whole_reads(), 0, "the save never held the whole take in memory");
     assert_eq!(files_in(&song.join("Audio Files")), 1);
@@ -1121,7 +1121,7 @@ fn saving_a_long_import_elsewhere_copies_its_file_without_decoding_it_whole() {
 fn a_long_import_gets_another_name_than_a_missing_file() {
     let dir = fresh_dir("import-missing-name");
     let flac = tone_flac(&dir, "long.flac");
-    let path = dir.join("Song/Song.scraft").to_string_lossy().into_owned();
+    let path = dir.join("Song/Song.orion").to_string_lossy().into_owned();
     let mut e = Engine::default();
     let short = craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.5; 480]] };
     crate::io::add_source(e.session_mut(), "long", short, None, orion_model::FileFormat::Wav);
@@ -1158,7 +1158,7 @@ fn a_repeated_session_copy_reuses_its_copy_of_a_long_import() {
     e.execute("file.import_audio", &json!({"path": flac})).unwrap();
     let st = orion_mix::streamed(e.session().pool.get(e.session().sources[0].id).unwrap()).unwrap();
     let copy = dir.join("Copy");
-    let path = copy.join("Song.scraft").to_string_lossy().into_owned();
+    let path = copy.join("Song.orion").to_string_lossy().into_owned();
     assert_eq!(crate::io::save_session_copy(&e, &path).unwrap(), 1);
     let opened = crate::io::streamed_outputs();
     assert_eq!(crate::io::save_session_copy(&e, &path).unwrap(), 0, "the second copy writes no audio");
@@ -1202,7 +1202,7 @@ fn a_copy_of_a_long_import_under_a_later_name_is_reused() {
     e.offer_import(d);
     e.execute("file.import_audio", &json!({"path": flac})).unwrap();
     let copy = dir.join("Copy");
-    let path = copy.join("Song.scraft").to_string_lossy().into_owned();
+    let path = copy.join("Song.orion").to_string_lossy().into_owned();
     assert_eq!(crate::io::save_session_copy(&e, &path).unwrap(), 1);
     let saved = std::fs::read_dir(copy.join("Audio Files")).unwrap().next().unwrap().unwrap().path();
     let stem = saved.file_stem().unwrap().to_string_lossy().into_owned();
@@ -1232,7 +1232,7 @@ fn a_copy_of_a_long_import_in_a_folder_that_cannot_be_listed_is_reused() {
     e.offer_import(d);
     e.execute("file.import_audio", &json!({"path": flac})).unwrap();
     let copy = dir.join("Copy");
-    let path = copy.join("Song.scraft").to_string_lossy().into_owned();
+    let path = copy.join("Song.orion").to_string_lossy().into_owned();
     assert_eq!(crate::io::save_session_copy(&e, &path).unwrap(), 1);
     let media = copy.join("Audio Files");
     std::fs::set_permissions(&media, std::fs::Permissions::from_mode(0o300)).unwrap();
@@ -1269,7 +1269,7 @@ fn a_copy_of_a_long_import_after_a_gap_is_reused_when_the_folder_is_unlisted() {
     e.offer_import(d);
     e.execute("file.import_audio", &json!({"path": flac})).unwrap();
     let copy = dir.join("Copy");
-    let path = copy.join("Song.scraft").to_string_lossy().into_owned();
+    let path = copy.join("Song.orion").to_string_lossy().into_owned();
     assert_eq!(crate::io::save_session_copy(&e, &path).unwrap(), 1);
     let media = copy.join("Audio Files");
     let saved = std::fs::read_dir(&media).unwrap().next().unwrap().unwrap().path();
@@ -1303,7 +1303,7 @@ fn a_copy_of_a_long_import_named_in_another_case_is_reused() {
     e.offer_import(d);
     e.execute("file.import_audio", &json!({"path": flac})).unwrap();
     let copy = dir.join("Copy");
-    let path = copy.join("Song.scraft").to_string_lossy().into_owned();
+    let path = copy.join("Song.orion").to_string_lossy().into_owned();
     assert_eq!(crate::io::save_session_copy(&e, &path).unwrap(), 1);
     let media = copy.join("Audio Files");
     let saved = std::fs::read_dir(&media).unwrap().next().unwrap().unwrap().path();
@@ -1354,7 +1354,7 @@ fn a_copy_of_a_long_import_spelt_decomposed_on_disk_is_reused() {
     e.offer_import(d);
     e.execute("file.import_audio", &json!({"path": flac})).unwrap();
     let copy = dir.join("Copy");
-    let path = copy.join("Song.scraft").to_string_lossy().into_owned();
+    let path = copy.join("Song.orion").to_string_lossy().into_owned();
     assert_eq!(crate::io::save_session_copy(&e, &path).unwrap(), 1);
     let media = copy.join("Audio Files");
     let saved = std::fs::read_dir(&media).unwrap().next().unwrap().unwrap().file_name().into_string().unwrap();
@@ -1400,7 +1400,7 @@ fn a_copy_of_a_long_import_named_with_a_sigma_is_reused() {
     e.offer_import(d);
     e.execute("file.import_audio", &json!({"path": flac})).unwrap();
     let copy = dir.join("Copy");
-    let path = copy.join("Song.scraft").to_string_lossy().into_owned();
+    let path = copy.join("Song.orion").to_string_lossy().into_owned();
     assert_eq!(crate::io::save_session_copy(&e, &path).unwrap(), 1);
     let media = copy.join("Audio Files");
     let saved = std::fs::read_dir(&media).unwrap().next().unwrap().unwrap().file_name();
@@ -1437,7 +1437,7 @@ fn copy_beside_a_dangling_link(tag: &str, confined: bool) {
     e.offer_import(d);
     e.execute("file.import_audio", &json!({"path": flac})).unwrap();
     // The name the take is saved under, from a first copy elsewhere.
-    let first = dir.join("First").join("Song.scraft");
+    let first = dir.join("First").join("Song.orion");
     crate::io::save_session_copy(&e, &first.to_string_lossy()).unwrap();
     let saved = std::fs::read_dir(dir.join("First").join("Audio Files")).unwrap().next().unwrap().unwrap().path();
     let stem = saved.file_stem().unwrap().to_string_lossy().into_owned();
@@ -1455,7 +1455,7 @@ fn copy_beside_a_dangling_link(tag: &str, confined: bool) {
         let _ = std::fs::remove_dir_all(&dir);
         return;
     }
-    let path = dir.join("Copy").join("Song.scraft").to_string_lossy().into_owned();
+    let path = dir.join("Copy").join("Song.orion").to_string_lossy().into_owned();
     let roots = if confined { crate::file_access::AutomationRoots::new(&[&dir], &[&dir]).unwrap() } else { None };
     let written = crate::file_access::confine(roots.as_ref(), || crate::io::save_session_copy(&e, &path));
     assert_eq!(written.unwrap(), 1, "the take is written");
@@ -1529,7 +1529,7 @@ fn the_session_serial_changes_with_the_session_not_with_a_save() {
     let mut e = Engine::default();
     let first = e.session_serial();
     assert_ne!(Engine::default().session_serial(), first, "two engines share a serial");
-    crate::io::save_session(&mut e, &dir.join("A.scraft").to_string_lossy()).unwrap();
+    crate::io::save_session(&mut e, &dir.join("A.orion").to_string_lossy()).unwrap();
     assert_eq!(e.session_serial(), first, "saving changed it");
     e.replace_session(orion_model::Session::default());
     assert_ne!(e.session_serial(), first, "another session kept it");
@@ -1559,7 +1559,7 @@ fn a_file_too_long_at_its_own_rate_is_never_read_whole() {
 #[test]
 fn a_saved_template_opens_as_a_new_untitled_session_with_its_tracks_and_no_clips() {
     let dir = template_dir("new");
-    let file = dir.join("Band.scraft");
+    let file = dir.join("Band.orion");
     let mut e = crate::demo::demo_engine();
     let rate = e.session().sample_rate.hz();
     e.execute("session.save_template", &json!({"path": file.to_string_lossy()})).unwrap();
@@ -1568,7 +1568,7 @@ fn a_saved_template_opens_as_a_new_untitled_session_with_its_tracks_and_no_clips
     assert!(!tracks.is_empty() && e.session().tracks.iter().any(|t| !t.clips().is_empty()), "the demo has tracks with clips");
 
     // Open something else first, saved to a path, so the template visibly replaces it.
-    let other = dir.join("Other.scraft");
+    let other = dir.join("Other.orion");
     let mut opened = Engine::default();
     opened.execute("track.new", &json!({"name": "Old"})).unwrap();
     opened.execute("session.save_as", &json!({"path": other.to_string_lossy()})).unwrap();
@@ -1586,7 +1586,7 @@ fn a_saved_template_opens_as_a_new_untitled_session_with_its_tracks_and_no_clips
     assert_eq!(got["name"], "Song B");
     // The template itself is untouched by saving the new session elsewhere.
     let before = std::fs::read(&file).unwrap();
-    let song = dir.join("Song B.scraft");
+    let song = dir.join("Song B.orion");
     opened.execute("session.save", &json!({"path": song.to_string_lossy()})).unwrap();
     assert_eq!(std::fs::read(&file).unwrap(), before);
     let _ = std::fs::remove_dir_all(&dir);
@@ -1595,7 +1595,7 @@ fn a_saved_template_opens_as_a_new_untitled_session_with_its_tracks_and_no_clips
 #[test]
 fn a_template_keeps_its_own_rate_and_refuses_a_different_one() {
     let dir = template_dir("rate");
-    let file = dir.join("At44.scraft");
+    let file = dir.join("At44.orion");
     let mut e = Engine::default();
     e.execute("session.new", &json!({"sample_rate": 44_100})).unwrap();
     e.execute("track.new", &json!({"name": "Vox"})).unwrap();
@@ -1622,22 +1622,22 @@ fn a_template_keeps_its_own_rate_and_refuses_a_different_one() {
 #[test]
 fn a_template_that_cannot_be_used_is_refused_and_the_open_session_stays() {
     let dir = template_dir("refused");
-    let malformed = dir.join("Broken.scraft");
+    let malformed = dir.join("Broken.orion");
     std::fs::write(&malformed, b"{ not a session").unwrap();
-    let large = dir.join("Large.scraft");
+    let large = dir.join("Large.orion");
     let mut e = crate::demo::demo_engine();
     e.execute("session.save_template", &json!({"path": large.to_string_lossy()})).unwrap();
-    let open = dir.join("Open.scraft");
+    let open = dir.join("Open.orion");
     e.execute("session.save_as", &json!({"path": open.to_string_lossy()})).unwrap();
     e.execute("mix.mute", &json!({"track": "Kick"})).unwrap();
     let revision = e.revision;
     let before = e.session().to_json().unwrap();
 
-    let missing = dir.join("Missing.scraft");
+    let missing = dir.join("Missing.orion");
     let cases = [
-        (missing.to_string_lossy().into_owned(), "Missing.scraft"),
+        (missing.to_string_lossy().into_owned(), "Missing.orion"),
         (dir.to_string_lossy().into_owned(), "not a regular file"),
-        (malformed.to_string_lossy().into_owned(), "Broken.scraft"),
+        (malformed.to_string_lossy().into_owned(), "Broken.orion"),
     ];
     for (path, needle) in cases {
         let err = e.execute("session.new", &json!({"template": path})).unwrap_err().to_string();
@@ -1679,11 +1679,11 @@ fn a_template_carries_no_midi_performances_or_selected_clips() {
             && s.tracks.iter().all(|t| t.instrument.as_ref().is_none_or(|i| i.sample.is_none()))
     };
     // Save As Template leaves them out of the file.
-    let template = dir.join("T.scraft");
+    let template = dir.join("T.orion");
     e.execute("session.save_template", &json!({"path": template.to_string_lossy()})).unwrap();
     assert!(empty(&Session::from_json(&std::fs::read_to_string(&template).unwrap()).unwrap()), "Save As Template kept them");
     // A full session used as a template doesn't bring them into the new session either.
-    let full = dir.join("Full.scraft");
+    let full = dir.join("Full.orion");
     e.execute("session.save_as", &json!({"path": full.to_string_lossy()})).unwrap();
     assert!(!empty(&Session::from_json(&std::fs::read_to_string(&full).unwrap()).unwrap()), "the full session has them");
     let mut opened = Engine::default();
@@ -1709,7 +1709,7 @@ fn selected_tracks_as_new_session_leaves_out_the_audio_of_other_tracks() {
     let all = e.session().sources.len();
     for (tracks, used, tone) in [(vec![kick], vec![kick_file], false), (vec![kick, keys], vec![kick_file, sample], true)] {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("Part.scraft");
+        let path = dir.path().join("Part.orion");
         e.execute("file.export_selected_tracks_as_session", &json!({"path": path, "tracks": tracks.iter().map(|t| t.0).collect::<Vec<_>>()}))
             .unwrap();
         let mut part = Engine::default();
@@ -1741,7 +1741,7 @@ fn selected_tracks_as_new_session_keeps_what_their_clips_go_back_to() {
         e.session_mut().midi_originals.insert(clip.0, sequence.clone());
     }
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("Part.scraft");
+    let path = dir.path().join("Part.orion");
     e.execute("file.export_selected_tracks_as_session", &json!({"path": path, "tracks": [pad.0, keys.0]})).unwrap();
     let mut part = Engine::default();
     crate::io::open_session(&mut part, &path).unwrap();
@@ -1775,12 +1775,12 @@ fn an_export_over_the_open_session_leaves_it_with_unsaved_changes() {
     let mut e = crate::demo::demo_engine();
     let kick = e.session().track_by_name("Kick").unwrap().id;
     let dir = tempfile::tempdir().unwrap();
-    let own = dir.path().join("Song.scraft");
+    let own = dir.path().join("Song.orion");
     e.execute("session.save_as", &json!({"path": own})).unwrap();
     let export = |e: &mut Engine, params: serde_json::Value| e.execute("file.export_selected_tracks_as_session", &params);
     let err = export(&mut e, json!({"path": own, "tracks": [kick.0]})).unwrap_err().to_string();
     assert!(err.contains("already exists"), "{err}");
-    export(&mut e, json!({"path": dir.path().join("Part.scraft"), "tracks": [kick.0]})).unwrap();
+    export(&mut e, json!({"path": dir.path().join("Part.orion"), "tracks": [kick.0]})).unwrap();
     assert!(!e.is_dirty(), "a file of its own changes nothing here");
     export(&mut e, json!({"path": own, "tracks": [kick.0], "replace": true})).unwrap();
     assert!(e.is_dirty(), "its file lacks the other tracks now");
@@ -1795,9 +1795,9 @@ fn an_export_over_the_open_session_leaves_it_with_unsaved_changes() {
 fn a_template_over_the_open_session_leaves_it_with_unsaved_changes() {
     let mut e = crate::demo::demo_engine();
     let dir = tempfile::tempdir().unwrap();
-    let own = dir.path().join("Song.scraft");
+    let own = dir.path().join("Song.orion");
     e.execute("session.save_as", &json!({"path": own})).unwrap();
-    e.execute("session.save_template", &json!({"path": dir.path().join("Start.scraft")})).unwrap();
+    e.execute("session.save_template", &json!({"path": dir.path().join("Start.orion")})).unwrap();
     assert!(!e.is_dirty(), "a file of its own changes nothing here");
     e.execute("session.save_template", &json!({"path": own, "replace": true})).unwrap();
     assert!(e.is_dirty(), "its file has no clips now");
@@ -1815,7 +1815,7 @@ fn a_midi_text_score_clip_or_preset_file_over_the_open_session_leaves_it_with_un
     let clip = e.session().track_by_name("Kick").unwrap().clips()[0].id;
     e.execute("edit.select", &json!({"tracks": ["Kick"], "clips": [clip.0]})).unwrap();
     let dir = tempfile::tempdir().unwrap();
-    let own = dir.path().join("Song.scraft");
+    let own = dir.path().join("Song.orion");
     e.execute("session.save_as", &json!({"path": own})).unwrap();
     for id in [
         "file.export_midi",
@@ -1846,7 +1846,7 @@ fn selected_tracks_as_new_session_drops_the_markers_of_tracks_it_leaves_out() {
     e.execute("markers.add", &json!({"name": "Left", "at": 2000, "track": left.0})).unwrap();
     e.execute("markers.add", &json!({"name": "Song", "at": 3000})).unwrap();
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("Part.scraft");
+    let path = dir.path().join("Part.orion");
     e.execute("file.export_selected_tracks_as_session", &json!({"path": path.to_string_lossy(), "tracks": [kept.0]})).unwrap();
     for name in ["Kept", "Left", "Song"] {
         assert!(e.session().markers.iter().any(|m| m.name == name), "the open session keeps every marker: {name}");

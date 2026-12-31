@@ -24,11 +24,31 @@ Le téléphone reste jumelé : il suffit ensuite de rouvrir la page. « Sur l'é
 
 Les mouvements s'annulent et s'écrivent en automation comme ceux de la souris.
 
+## Un mix casque par musicien
+
+Chaque musicien peut régler ses propres niveaux depuis son téléphone, sans toucher à votre mix.
+
+<img src="images/telephone-casque.png" width="300" alt="Le casque de Marie dans un téléphone : un fader par piste et son volume">
+
+Il faut une carte son avec plus de deux sorties : les enceintes prennent la première paire, et chaque casque en prend une autre.
+
+1. Dans **Casques des musiciens**, tapez un nom, choisissez les sorties et cliquez sur **Ajouter**.
+2. La liste **Ce code ouvre** passe sur son casque : le musicien vise le QR code.
+
+- Le casque démarre avec les niveaux de votre mix. Ensuite, vos faders, vos mutes et vos solos ne le changent plus.
+- Sur sa page, le musicien a un fader et un muet par piste, le métronome (**Clic**) et son **Volume** général.
+- Les pistes que vous créez ensuite arrivent toutes seules dans les casques. Pour en retirer une, enlevez son départ dans la console.
+- **Copier le mix principal** remet le casque sur votre mix du moment.
+- Dans la console, chaque casque est une piste auxiliaire à son nom : vous pouvez y mettre un limiteur, par exemple.
+- `Ctrl+Z` n'annule jamais ce qu'un musicien a réglé.
+- Chaque casque occupe un départ par piste, et une piste en a dix.
+
 ## Sécurité
 
 - La console est éteinte par défaut, et ne répond qu'aux adresses du réseau local.
 - Chaque code jumelle un seul téléphone, et seulement pendant que la fenêtre est ouverte. Il change après cinq erreurs.
 - Un téléphone jumelé ne peut que mixer et piloter le transport : il n'a accès ni aux fichiers ni aux autres commandes.
+- Le téléphone d'un musicien ne règle que son casque : il ne voit ni la console ni le transport.
 - **Retirer** coupe un téléphone aussitôt.
 - La liaison n'est pas chiffrée. Utilisez-la sur votre propre Wi-Fi, pas sur un réseau public.
 

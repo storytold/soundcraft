@@ -1972,6 +1972,29 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Browser" => "Navigateur",
         "Phone connected" => "Connecté",
         "Phone not connected" => "Non connecté",
+        "This session has no headphone mix with your name. Ask at the computer." => {
+            "Cette session n'a pas de mix casque à votre nom. Demandez à la personne qui est à l'ordinateur."
+        }
+        "{name}'s headphones" => "Casque de {name}",
+        "The whole console" => "Toute la console",
+        "This code opens:" => "Ce code ouvre :",
+        "Outputs {pair}" => "Sorties {pair}",
+        "Musicians' headphones" => "Casques des musiciens",
+        "Each musician sets the levels in their own headphones, and nothing else. The main mix doesn't change." => {
+            "Chaque musicien règle les niveaux dans son propre casque, et rien d'autre. Le mix principal ne change pas."
+        }
+        "Delete {name}'s headphones" => "Supprimer le casque de {name}",
+        "As the Main Mix" => "Copier le mix principal",
+        "Set {name}'s headphones as the main mix" => "Copier le mix principal dans le casque de {name}",
+        "The audio device has no other pair of outputs free. Each pair of headphones needs one, beside the speakers'." => {
+            "La carte son n'a pas d'autre paire de sorties libre. Chaque casque en demande une, en plus de celle des enceintes."
+        }
+        "Musician's name" => "Nom du musicien",
+        "Outputs of the headphones" => "Sorties du casque",
+        "New Headphone Mix" => "Nouveau mix casque",
+        "Delete Headphone Mix" => "Supprimer le mix casque",
+        "Set Headphone Mix" => "Régler le mix casque",
+        "Add Tracks to Headphone Mix" => "Ajouter des pistes au mix casque",
         "A bounce is already running" => "Un bounce est déjà en cours",
         "a clip on the timeline, which is removed too." => "un clip de la timeline, qui est aussi retiré.",
         "About" => "À propos",

@@ -23,7 +23,7 @@ fn with_formats(cell: &'static OnceLock<String>, before: &str, list: &[&str], af
 
 fn info_file_help() -> &'static str {
     static C: OnceLock<String> = OnceLock::new();
-    with_formats(&C, "An audio file ", DECODE_EXTENSIONS, " or a .scraft session")
+    with_formats(&C, "An audio file ", DECODE_EXTENSIONS, " or a .orion session")
 }
 
 fn read_help() -> &'static str {
@@ -58,12 +58,12 @@ pub(crate) enum Command {
     Plugins,
 }
 
-/// Print an audio file's format as JSON, or a .scraft session's summary
+/// Print an audio file's format as JSON, or a .orion session's summary
 #[derive(Args)]
 pub(crate) struct InfoArgs {
     #[arg(help = info_file_help())]
     pub(crate) file: PathBuf,
-    /// One line of JSON instead of pretty-printed (a .scraft summary is text and ignores it)
+    /// One line of JSON instead of pretty-printed (a .orion summary is text and ignores it)
     #[arg(long)]
     pub(crate) compact: bool,
 }
@@ -101,7 +101,7 @@ pub(crate) struct ConvertArgs {
 #[derive(Args)]
 pub(crate) struct EngineArgs {
     /// Open this session first
-    #[arg(long = "in", value_name = "S.scraft", conflicts_with = "demo")]
+    #[arg(long = "in", value_name = "S.orion", conflicts_with = "demo")]
     pub(crate) input: Option<PathBuf>,
     /// Start from the demo session
     #[arg(long, visible_alias = "sample")]
@@ -119,7 +119,7 @@ pub(crate) struct EngineArgs {
     #[arg(long, value_name = "T", allow_negative_numbers = true, requires = "bounce", value_parser = time_arg)]
     pub(crate) end: Option<TimeArg>,
     /// Save the session to this file at the end, replacing it
-    #[arg(long, value_name = "S.scraft")]
+    #[arg(long, value_name = "S.orion")]
     pub(crate) save: Option<PathBuf>,
     /// Print the session as JSON at the end
     #[arg(long)]
@@ -247,7 +247,7 @@ impl EngineArgs {
         self.save_file().map(|save| in_place_target(self.in_place, self.input.as_deref(), &save).into_owned())
     }
 
-    /// `--save s` writes `s.scraft`: the engine adds the extension. A path that isn't Unicode never gets there.
+    /// `--save s` writes `s.orion`: the engine adds the extension. A path that isn't Unicode never gets there.
     fn save_file(&self) -> Option<PathBuf> {
         self.save.as_ref().map(|save| save.to_str().map_or_else(|| save.clone(), orion_engine::io::session_file))
     }
@@ -281,8 +281,8 @@ impl EngineArgs {
         {
             return Err(OutputError::HardLinkOfInput { output: "--save", input: "--in session", path: save.clone() });
         }
-        // A save stages `<name>.scraft.tmp` beside the file it writes, removing what has that name.
-        if let Some(staging) = self.save_path().map(|save| save.with_extension("scraft.tmp")) {
+        // A save stages `<name>.orion.tmp` beside the file it writes, removing what has that name.
+        if let Some(staging) = self.save_path().map(|save| save.with_extension("orion.tmp")) {
             let named = [("script file", script), ("--in session", self.input.as_deref()), ("--bounce file", self.bounce.as_deref())];
             for (file, path) in named {
                 if let Some(path) = path

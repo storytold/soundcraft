@@ -189,12 +189,12 @@ fn a_drag_moves_the_flag_that_shows_where_it_was_pressed() {
 #[test]
 fn non_audio_drops_are_left_to_the_shell() {
     let (mut h, keys) = harness();
-    drop_on_window(&mut h, keys, Dropped { path: PathBuf::from("/tmp/song.scraft"), bytes: Vec::new() });
+    drop_on_window(&mut h, keys, Dropped { path: PathBuf::from("/tmp/song.orion"), bytes: Vec::new() });
     assert_eq!(instrument(&h, keys).plugin, "subtractive_synth");
     assert!(h.state_mut().take_sample_reads().is_empty());
     let host = h.state_mut().take_dropped_files();
     assert_eq!(host.len(), 1, "a session drop is handed to the shell once");
-    assert!(host.first().is_some_and(|f| f.path().ends_with("song.scraft")));
+    assert!(host.first().is_some_and(|f| f.path().ends_with("song.orion")));
     assert!(h.state_mut().take_dropped_files().is_empty(), "later steps do not replay it");
 }
 

@@ -92,7 +92,7 @@
 | **Plug-ins** | VST3 et CLAP, avec sidechain et ARA 2 |
 | **Matériel externe** | RELAY insère un appareil réel (compresseur, réverbération…) dans une piste et mesure le retard tout seul |
 | **Surfaces de contrôle** | Protocole Mackie Control |
-| **Console sur téléphone** | Faders, vumètres et transport dans le navigateur d'un téléphone ou d'une tablette, sur le Wi-Fi local |
+| **Console sur téléphone** | Faders, vumètres et transport dans le navigateur d'un téléphone ou d'une tablette, sur le Wi-Fi local ; un mix casque par musicien |
 | **Fichiers** | WAV, AIFF et FLAC en lecture et en écriture ; MP3, Ogg, AAC et ALAC en lecture ; MIDI, AAF et OMF, MusicXML |
 
 ## Installer
@@ -171,9 +171,3 @@ Le code d'Orion-Studio est ouvert, et une partie vient d'autres auteurs, dont le
 - **La gravure des partitions** vient de [Verovio](https://github.com/rism-digital/verovio) (LGPL-3.0).
 
 VST et ASIO sont des marques de Steinberg Media Technologies GmbH. ARA est une marque de Celemony Software GmbH.
-
----
-
-<sub><b>In English:</b> Orion-Studio is an open-source digital audio workstation for Windows, written in Rust.
-Its interface is in French first and also available in English. See the
-<a href="docs/technical-guide.md">technical guide</a> to build and script it.</sub>

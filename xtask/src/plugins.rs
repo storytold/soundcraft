@@ -269,12 +269,12 @@ fn check(r: &Runner, p: &Plugin, dry: &[Vec<f32>]) -> Result<Row, String> {
     }
     // 1: load it, and render twice.
     let (base, insert) = if p.instrument {
-        ("notes.scraft", ("mix.instrument", json!({"track": 1, "plugin": p.id})))
+        ("notes.orion", ("mix.instrument", json!({"track": 1, "plugin": p.id})))
     } else {
-        ("sound.scraft", ("mix.insert", json!({"track": 1, "slot": 0, "plugin": p.id})))
+        ("sound.orion", ("mix.insert", json!({"track": 1, "slot": 0, "plugin": p.id})))
     };
     let list = ("mix.plugin_params", json!({"track": 1, "slot": p.slot(), "limit": 1000}));
-    let (out, warned) = match r.run(Some(base), &[insert, list, bounce("first.wav"), bounce("again.wav")], Some("one.scraft"), r.timeout)? {
+    let (out, warned) = match r.run(Some(base), &[insert, list, bounce("first.wav"), bounce("again.wav")], Some("one.orion"), r.timeout)? {
         Ended::Fine(out, warned) => (out, warned),
         bad => {
             row.loads = problem(&bad, p);
@@ -301,12 +301,12 @@ fn check(r: &Runner, p: &Plugin, dry: &[Vec<f32>]) -> Result<Row, String> {
     // 2: open the session again, change a setting, and render that.
     let Some((key, value)) = setting(&answer(&out, "mix.plugin_params")?) else {
         row.setting = "none".into();
-        row.reopens = reopened(r, p, "one.scraft", repeats.then_some(&first))?;
+        row.reopens = reopened(r, p, "one.orion", repeats.then_some(&first))?;
         return Ok(row);
     };
     let change = ("mix.insert_params", json!({"track": 1, "slot": p.slot(), "params": {key: value}}));
     // (rendered before and after in one process: some plugins sound different in every process)
-    let ended = r.run(Some("one.scraft"), &[bounce("before.wav"), change, bounce("changed.wav")], Some("two.scraft"), r.timeout)?;
+    let ended = r.run(Some("one.orion"), &[bounce("before.wav"), change, bounce("changed.wav")], Some("two.orion"), r.timeout)?;
     if let Some(bad) = trouble(&ended, p) {
         row.setting = bad;
         return Ok(row);
@@ -319,7 +319,7 @@ fn check(r: &Runner, p: &Plugin, dry: &[Vec<f32>]) -> Result<Row, String> {
     }
     .into();
     // 3: open that session once more: it has to sound as it did.
-    row.reopens = reopened(r, p, "two.scraft", repeats.then_some(&changed))?;
+    row.reopens = reopened(r, p, "two.orion", repeats.then_some(&changed))?;
     Ok(row)
 }
 
@@ -537,12 +537,12 @@ fn prepare(r: &Runner) -> Result<Vec<Vec<f32>>, String> {
     let dry = r.file("dry.wav").to_string_lossy().into_owned();
     let import = ("file.import_audio", json!({"path": sound, "track": 1, "new_tracks": false}));
     let bounce = ("file.bounce_mix", json!({"path": dry, "start": 0, "end": FRAMES, "bit_depth": "32f", "dither": false}));
-    fine(r.run(None, &[new(), track("audio"), import, bounce], Some("sound.scraft"), r.timeout)?)?;
+    fine(r.run(None, &[new(), track("audio"), import, bounce], Some("sound.orion"), r.timeout)?)?;
     let clip = ("midi.new_clip", json!({"track": 1, "start": 0, "length": 2 * RATE}));
-    let out = fine(r.run(None, &[new(), track("instrument"), clip], Some("clip.scraft"), r.timeout)?)?;
+    let out = fine(r.run(None, &[new(), track("instrument"), clip], Some("clip.orion"), r.timeout)?)?;
     let clip = answer(&out, "midi.new_clip")?["clip"].clone();
     let note = |pitch: u8| ("midi.note_add", json!({"clip": clip, "pitch": pitch, "start_ticks": 0, "length_ticks": 1_440}));
-    fine(r.run(Some("clip.scraft"), &[note(48), note(60), note(64)], Some("notes.scraft"), r.timeout)?)?;
+    fine(r.run(Some("clip.orion"), &[note(48), note(60), note(64)], Some("notes.orion"), r.timeout)?)?;
     read_wav(&r.file("dry.wav"))
 }
 

@@ -83,7 +83,7 @@ fn lane_commands_survive_folder_and_bundle_save_reopen_with_exact_pcm() {
     assert!(expected.iter().flatten().any(|v| v.abs() > 0.05));
     let dir = std::env::temp_dir().join(format!("orion-send-automation-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
-    let path = dir.join("Original/Send.scraft").to_string_lossy().into_owned();
+    let path = dir.join("Original/Send.orion").to_string_lossy().into_owned();
     io::save_session(&mut e, &path).unwrap();
     let mut reopened = Engine::default();
     assert!(io::open_session(&mut reopened, &path).unwrap().is_empty());
@@ -94,7 +94,7 @@ fn lane_commands_survive_folder_and_bundle_save_reopen_with_exact_pcm() {
     assert!(!reopened.can_undo());
     let (bundle, _) = io::session_bundle(e.session()).unwrap();
     let mut bundled = Engine::default();
-    io::open_session_bytes(&mut bundled, "Send.scraftz", &bundle).unwrap();
+    io::open_session_bytes(&mut bundled, "Send.orionz", &bundle).unwrap();
     assert_eq!(render(&bundled), expected);
     std::fs::remove_dir_all(dir).unwrap();
 }

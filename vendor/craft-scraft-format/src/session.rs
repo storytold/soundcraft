@@ -8,7 +8,15 @@ use crate::{
 };
 
 /// Native session file extension.
-pub const SESSION_EXTENSION: &str = "scraft";
+pub const SESSION_EXTENSION: &str = "orion";
+
+/// The extensions of the sessions that open: the one they are saved with, and the one they had before.
+pub const SESSION_EXTENSIONS: [&str; 2] = [SESSION_EXTENSION, "scraft"];
+
+/// Whether `path` is named as a session is.
+pub fn is_session_path(path: impl AsRef<std::path::Path>) -> bool {
+    path.as_ref().extension().is_some_and(|x| SESSION_EXTENSIONS.iter().any(|known| x.eq_ignore_ascii_case(known)))
+}
 
 /// `EditState::values` key holding the feet+frames reading of sample 0, in frames.
 pub const FEET_FRAMES_START: &str = "feet_frames.start";

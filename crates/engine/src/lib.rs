@@ -674,6 +674,7 @@ struct MergeStart {
 /// Most decoded imports [`Engine::offer_import`] holds at once (each can be gigabytes).
 const MAX_OFFERED_IMPORTS: usize = 4;
 
+pub use cmd::headphones;
 pub use cmd::midi_clipboard::NoteClipboard;
 
 /// Where send slot 0 sits in [`StateGenerations`]: past every plugin slot, below `orion_mix::INSTRUMENT_SLOT`.
@@ -1265,6 +1266,15 @@ impl Engine {
         let displaced =
             self.merge_start.iter_mut().flat_map(|m| m.redo.iter_mut().chain(&mut m.evicted).chain(m.undo_before_zoom_cancel.iter_mut().flatten()));
         self.undo.iter_mut().chain(&mut self.redo).chain(displaced).map(|entry| &mut entry.doc)
+    }
+
+    /// Changes the session and every version of it that Undo and Redo hold: what a musician sets in their own headphones is
+    /// no step of the engineer's, and isn't taken back by one.
+    pub(crate) fn change_throughout(&mut self, mut change: impl FnMut(&mut Session)) {
+        for doc in self.past_sessions() {
+            change(Arc::make_mut(doc));
+        }
+        change(self.session_mut());
     }
 
     /// Changes what media is online, in the session and in every version of it Undo, Redo and the

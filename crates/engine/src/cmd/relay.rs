@@ -122,7 +122,7 @@ mod tests {
         e.execute("mix.relay_measured", &json!({"track": "Vox", "slot": 0, "latency": 611, "inverted": true, "setup": 77})).unwrap();
         let p = &relay(&e).params;
         assert_eq!((p["latency"], p["invert"], p[SETUP]), (611.0, 1.0, 77.0));
-        let path = std::env::temp_dir().join(format!("sc-relay-{}.scraft", std::process::id()));
+        let path = std::env::temp_dir().join(format!("sc-relay-{}.orion", std::process::id()));
         crate::io::save_session(&mut e, &path.to_string_lossy()).unwrap();
         let mut back = Engine::default();
         back.execute("session.open", &json!({"path": path.to_string_lossy()})).unwrap();

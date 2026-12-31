@@ -109,7 +109,7 @@ fn split_sources_survive_save_and_reopen_with_distinct_audio_files() {
     let paths: std::collections::BTreeSet<_> = saved.sources.iter().map(|source| &source.path).collect();
     assert_eq!(paths.len(), 3);
     let mut reopened = Engine::default();
-    assert!(io::open_session_bytes(&mut reopened, "split.scraftz", &bytes).unwrap().is_empty());
+    assert!(io::open_session_bytes(&mut reopened, "split.orionz", &bytes).unwrap().is_empty());
     for id in tracks {
         let expected = orion_mix::render_clips(e.session(), id, Range::new(0, 192));
         let actual = orion_mix::render_clips(reopened.session(), id, Range::new(0, 192));

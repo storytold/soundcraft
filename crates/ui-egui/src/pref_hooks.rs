@@ -204,7 +204,7 @@ fn backup(app: &mut SoundApp) {
 fn backups_of(path: &std::path::Path) -> Vec<(u32, std::path::PathBuf)> {
     let Some((folder, name)) = path.parent().zip(path.file_stem().and_then(std::ffi::OsStr::to_str)) else { return Vec::new() };
     let start = format!("{name}.backup-");
-    let number = |file: &str| file.strip_prefix(&start)?.strip_suffix(".scraft")?.parse().ok();
+    let number = |file: &str| orion_model::is_session_path(file).then(|| file.strip_prefix(&start)?.rsplit_once('.')?.0.parse().ok())?;
     let found = std::fs::read_dir(folder).into_iter().flatten().flatten();
     let mut all: Vec<_> = found.filter_map(|f| Some((number(f.file_name().to_str()?)?, f.path()))).collect();
     all.sort_unstable();
@@ -215,7 +215,7 @@ fn write_backup(app: &SoundApp, path: &std::path::Path, kept: usize) -> Result<(
     let have = backups_of(path);
     let next = have.last().map_or(1, |(n, _)| n.saturating_add(1));
     let name = path.file_stem().and_then(std::ffi::OsStr::to_str).ok_or("the session's file has no name")?;
-    let to = path.with_file_name(format!("{name}.backup-{next:03}.scraft"));
+    let to = path.with_file_name(format!("{name}.backup-{next:03}.orion"));
     orion_engine::io::save_copy(&app.engine, &to.to_string_lossy()).map_err(|e| e.to_string())?;
     for (_, old) in have.iter().take((have.len() + 1).saturating_sub(kept.max(1))) {
         std::fs::remove_file(old).map_err(|e| e.to_string())?;

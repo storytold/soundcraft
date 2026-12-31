@@ -80,7 +80,7 @@ fn step1_build_save_and_reopen_keeps_every_edit() {
     let mut built = inspect(&mut e);
     assert_eq!(built["tracks"].as_array().unwrap().len(), 10);
     assert_eq!(built["sample_rate"], RATE);
-    let file = dir.join("typical.scraft");
+    let file = dir.join("typical.orion");
     save(&mut e, &file);
     let saved = inspect(&mut e);
     // Saving names the session after its file and moves the sources into `Audio Files`; nothing else changes.
@@ -137,7 +137,7 @@ fn with_bytes<R>(path: &Path, bytes: &[u8], f: impl FnOnce() -> R) -> R {
 fn step3_damaged_session_and_audio_file_report_an_error() {
     let dir = scratch("step3");
     let mut e = build(&dir, 6);
-    let file = dir.join("typical.scraft");
+    let file = dir.join("typical.orion");
     save(&mut e, &file);
     let audio = std::fs::read_dir(dir.join("Audio Files")).unwrap().map(|f| f.unwrap().path()).min().unwrap();
 
@@ -182,7 +182,7 @@ fn read_only<R>(path: &Path, f: impl FnOnce() -> R) -> R {
 fn step4_failed_save_over_a_read_only_file_keeps_the_old_file() {
     let dir = scratch("step4-save");
     let mut e = build(&dir, 6);
-    let file = dir.join("typical.scraft");
+    let file = dir.join("typical.orion");
     save(&mut e, &file);
     run(&mut e, "markers.add", json!({"name": "Late edit", "at": seconds(1)}));
     let before = std::fs::read(&file).unwrap();

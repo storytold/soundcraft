@@ -4,7 +4,7 @@ use super::{Arc, Engine, EngineError, OsStr, Path, Result, Session, SourceAudio,
 
 // ─── Hosts without a filesystem (the browser) ─────────────────────────────────────────────────
 
-/// Extension of a session bundle: one zip file holding the `.scraft` session and its
+/// Extension of a session bundle: one zip file holding the `.orion` session and its
 /// `Audio Files/`, the same layout as a saved session folder. The browser has no folders, so it
 /// saves and opens sessions as bundles.
 pub const BUNDLE_EXTENSION: &str = craft_scraft_format::BUNDLE_EXTENSION;
@@ -19,7 +19,7 @@ pub(super) struct BundleLimits {
 
 const BUNDLE_LIMITS: BundleLimits = BundleLimits { entries: 10_000, bytes: 1 << 30 };
 
-/// The session as a bundle: `<name>.scraft` plus every source's audio as 32-bit float WAV under
+/// The session as a bundle: `<name>.orion` plus every source's audio as 32-bit float WAV under
 /// `Audio Files/` (stored, not compressed: audio barely compresses). Returns the bytes and the
 /// session with its source paths pointing into the bundle.
 pub fn session_bundle(session: &Session) -> Result<(Vec<u8>, Session)> {
@@ -50,7 +50,7 @@ pub(super) fn save_session_bundle(e: &mut Engine, path: &str) -> Result<usize> {
 }
 
 /// Open a session from bytes (the browser has no paths): a bundle ([`session_bundle`]) or a bare
-/// `.scraft`, whose audio is then reported missing. Returns the missing media, like
+/// `.orion`, whose audio is then reported missing. Returns the missing media, like
 /// [`open_session`].
 pub fn open_session_bytes(e: &mut Engine, name: &str, bytes: &[u8]) -> Result<Vec<String>> {
     let (text, mut files) = if bytes.starts_with(b"PK\x03\x04") {
@@ -102,8 +102,8 @@ mod bundle_tests {
         // #892: a session the browser hands over as bytes has the cap a session file has. The
         // bytes are zeroed on allocation and never read, so they take no memory.
         let huge = vec![0u8; usize::try_from(super::super::MAX_SESSION_BYTES).unwrap() + 1];
-        let err = open_session_bytes(&mut Engine::default(), "Huge.scraft", &huge).unwrap_err().to_string();
-        assert_eq!(err, "Huge.scraft is too large to open (over 256 MiB)");
+        let err = open_session_bytes(&mut Engine::default(), "Huge.orion", &huge).unwrap_err().to_string();
+        assert_eq!(err, "Huge.orion is too large to open (over 256 MiB)");
     }
 
     #[test]
@@ -117,16 +117,16 @@ mod bundle_tests {
         {
             let _limit = super::super::SessionLimit::set(inside.max(bare.len() as u64));
             assert!(session_bundle(e.session()).is_ok());
-            assert!(open_session_bytes(&mut Engine::default(), "Song.scraftz", &bundle).is_ok());
-            assert!(open_session_bytes(&mut Engine::default(), "Song.scraft", bare.as_bytes()).is_ok());
+            assert!(open_session_bytes(&mut Engine::default(), "Song.orionz", &bundle).is_ok());
+            assert!(open_session_bytes(&mut Engine::default(), "Song.orion", bare.as_bytes()).is_ok());
         }
         let _limit = super::super::SessionLimit::set(inside.min(bare.len() as u64) - 1);
         let err = session_bundle(e.session()).unwrap_err().to_string();
         assert!(err.starts_with("the session is too large to save"), "{err}");
-        let err = open_session_bytes(&mut Engine::default(), "Song.scraftz", &bundle).unwrap_err().to_string();
-        assert!(err.starts_with("bundle: ") && err.contains(".scraft is too large to open"), "{err}");
-        let err = open_session_bytes(&mut Engine::default(), "Song.scraft", bare.as_bytes()).unwrap_err().to_string();
-        assert!(err.starts_with("Song.scraft is too large to open"), "{err}");
+        let err = open_session_bytes(&mut Engine::default(), "Song.orionz", &bundle).unwrap_err().to_string();
+        assert!(err.starts_with("bundle: ") && err.contains(".orion is too large to open"), "{err}");
+        let err = open_session_bytes(&mut Engine::default(), "Song.orion", bare.as_bytes()).unwrap_err().to_string();
+        assert!(err.starts_with("Song.orion is too large to open"), "{err}");
     }
 
     #[test]
@@ -137,7 +137,7 @@ mod bundle_tests {
         assert!(bytes.starts_with(b"PK\x03\x04"));
         assert!(fresh.sources.iter().all(|s| s.path.starts_with("Audio Files/") && !s.unsaved));
         let mut r = Engine::default();
-        let missing = open_session_bytes(&mut r, "Midnight Groove.scraftz", &bytes).unwrap();
+        let missing = open_session_bytes(&mut r, "Midnight Groove.orionz", &bytes).unwrap();
         assert!(missing.is_empty(), "{missing:?}");
         assert_eq!(r.session().track_by_name("Kick").unwrap().mixer.volume_db, -7.0);
         assert_eq!(r.session().tracks.len(), e.session().tracks.len());
@@ -146,7 +146,7 @@ mod bundle_tests {
             assert_eq!(a.buffer.channels, b.buffer.channels, "{}: float WAV keeps every sample", src.name);
         }
         assert!(!r.is_dirty());
-        assert_eq!(r.path.as_deref(), Some("Midnight Groove.scraftz"));
+        assert_eq!(r.path.as_deref(), Some("Midnight Groove.orionz"));
     }
 
     /// #2920: as from a session folder.
@@ -155,7 +155,7 @@ mod bundle_tests {
         let mut s = crate::demo::demo_engine().session().clone();
         s.sources[0].frames += 1;
         let (bytes, fresh) = session_bundle(&s).unwrap();
-        let missing = open_session_bytes(&mut Engine::default(), "Song.scraftz", &bytes).unwrap();
+        let missing = open_session_bytes(&mut Engine::default(), "Song.orionz", &bytes).unwrap();
         let (file, frames) = (&fresh.sources[0].path, s.sources[0].frames);
         assert_eq!(missing, [format!("{file}: its audio is shorter than the session expects ({} of {frames} frames)", frames - 1)]);
     }
@@ -195,12 +195,12 @@ mod bundle_tests {
         let opts = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored).large_file(true);
         zip.start_file("Audio Files/Legacy Lead.wav", opts).unwrap();
         zip.write_all(&wav).unwrap();
-        zip.start_file("Legacy.scraft", opts).unwrap();
+        zip.start_file("Legacy.orion", opts).unwrap();
         zip.write_all(session.to_json().unwrap().as_bytes()).unwrap();
         let legacy = zip.finish().unwrap().into_inner();
 
         let mut opened = Engine::default();
-        let missing = open_session_bytes(&mut opened, "Legacy.scraftz", &legacy).unwrap();
+        let missing = open_session_bytes(&mut opened, "Legacy.orionz", &legacy).unwrap();
         assert!(missing.is_empty(), "{missing:?}");
         assert_eq!(opened.session().pool.get(id).unwrap().buffer.channels[0], samples);
     }
@@ -219,11 +219,11 @@ mod bundle_tests {
             w.start_file(path.as_str(), opts).unwrap();
             w.write_all(&files[path]).unwrap();
         }
-        w.start_file("Song.scraft", opts).unwrap();
+        w.start_file("Song.orion", opts).unwrap();
         w.write_all(s.to_json().unwrap().as_bytes()).unwrap();
         let bundle = w.finish().unwrap().into_inner();
         let mut r = Engine::default();
-        let missing = open_session_bytes(&mut r, "Song.scraftz", &bundle).unwrap();
+        let missing = open_session_bytes(&mut r, "Song.orionz", &bundle).unwrap();
         assert!(missing.is_empty(), "{missing:?}");
         for src in &r.session().sources {
             assert!(r.session().pool.get(src.id).is_some(), "{} has no audio", src.name);
@@ -247,10 +247,10 @@ mod bundle_tests {
             w.start_file(path.as_str(), opts).unwrap();
             w.write_all(bytes).unwrap();
         }
-        w.start_file("Song.scraft", opts).unwrap();
+        w.start_file("Song.orion", opts).unwrap();
         w.write_all(s.to_json().unwrap().as_bytes()).unwrap();
         let bundle = w.finish().unwrap().into_inner();
-        let missing = open_session_bytes(&mut Engine::default(), "Song.scraftz", &bundle).unwrap();
+        let missing = open_session_bytes(&mut Engine::default(), "Song.orionz", &bundle).unwrap();
         assert_eq!(missing.len(), 1, "{missing:?}");
         assert!(missing[0].starts_with(&format!("{}: its audio is shorter", s.sources[0].path)), "{missing:?}");
     }
@@ -260,7 +260,7 @@ mod bundle_tests {
         use std::io::Write as _;
         let mut w = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
         let opts = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
-        w.start_file("Song.scraft", opts).unwrap();
+        w.start_file("Song.orion", opts).unwrap();
         w.write_all(Session::default().to_json().unwrap().as_bytes()).unwrap();
         w.start_file("Audio Files/a.wav", opts).unwrap();
         w.write_all(&[7u8; 4096]).unwrap();
@@ -298,7 +298,7 @@ mod bundle_tests {
         let paths: std::collections::HashSet<_> = fresh.sources.iter().map(|s| s.path.clone()).collect();
         assert_eq!(paths.len(), n);
         let mut r = Engine::default();
-        assert!(open_session_bytes(&mut r, "x.scraftz", &bytes).unwrap().is_empty());
+        assert!(open_session_bytes(&mut r, "x.orionz", &bytes).unwrap().is_empty());
     }
 
     #[test]
@@ -307,7 +307,7 @@ mod bundle_tests {
         let (_, fresh) = session_bundle(e.session()).unwrap();
         let text = fresh.to_json().unwrap();
         let mut r = Engine::default();
-        let missing = open_session_bytes(&mut r, "Song.scraft", text.as_bytes()).unwrap();
+        let missing = open_session_bytes(&mut r, "Song.orion", text.as_bytes()).unwrap();
         assert_eq!(missing.len(), fresh.sources.len());
         assert_eq!(r.session().tracks.len(), fresh.tracks.len());
     }
@@ -316,13 +316,13 @@ mod bundle_tests {
     fn hostile_bundles_are_errors_not_panics() {
         let mut r = Engine::default();
         for bad in [&b"PK\x03\x04 not really a zip"[..], b"", b"{ not json", b"\xff\xfe\x00"] {
-            assert!(open_session_bytes(&mut r, "bad.scraftz", bad).is_err());
+            assert!(open_session_bytes(&mut r, "bad.orionz", bad).is_err());
         }
         // A valid zip without a session inside.
         let mut w = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
         w.start_file("Audio Files/a.wav", zip::write::SimpleFileOptions::default()).unwrap();
         let only_audio = w.finish().unwrap().into_inner();
-        assert!(open_session_bytes(&mut r, "a.scraftz", &only_audio).is_err());
+        assert!(open_session_bytes(&mut r, "a.orionz", &only_audio).is_err());
         assert_eq!(r.session().tracks.len(), 0, "a failed open leaves the document alone");
     }
 

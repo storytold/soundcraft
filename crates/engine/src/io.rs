@@ -52,6 +52,7 @@ pub use midi_take::{
     midi_record_inputs, records_midi,
 };
 pub use open::{LoadedSession, OpenProgress, OpenRequest};
+pub use orion_model::{SESSION_EXTENSION, SESSION_EXTENSIONS, is_session_path};
 #[cfg(test)]
 pub(crate) use record::{FAIL_TAKE_READ_OF, FAIL_TAKE_READS, REFUSE_PUBLICATION};
 pub use record::{
@@ -220,7 +221,7 @@ fn utf8(path: &Path, bytes: Vec<u8>) -> Result<String> {
     String::from_utf8(bytes).map_err(|err| EngineError::Io(format!("{}: {err}", path.display())))
 }
 
-/// The largest session (`.scraft`) Orion-Studio opens or saves. A session is read whole and parsed
+/// The largest session (`.orion`) Orion-Studio opens or saves. A session is read whole and parsed
 /// in one go, so a larger one is refused by its size before it is read, and never written (it
 /// could not be opened again); real sessions are far smaller.
 pub const MAX_SESSION_BYTES: u64 = 256 << 20;
@@ -273,7 +274,7 @@ pub(crate) fn read_session_text(path: impl AsRef<Path>) -> Result<String> {
         .map_err(|error| EngineError::Io(error.to_string()))
 }
 
-/// A bare `.scraft` handed over as bytes (the browser) as text: refused, uncopied, past
+/// A bare `.orion` handed over as bytes (the browser) as text: refused, uncopied, past
 /// [`session_limit`].
 pub(crate) fn session_bytes_text(name: &str, bytes: &[u8]) -> Result<String> {
     craft_scraft_format::read_session_bytes(name, bytes, session_limit()).map_err(|error| EngineError::Io(error.to_string()))
@@ -456,7 +457,7 @@ pub(crate) fn make_dir(dir: impl AsRef<Path>) -> Result<()> {
         return Ok(());
     }
     let dir = dir.as_ref();
-    // The empty folder of a bare file name ("t.scraft") is the working directory, which the root
+    // The empty folder of a bare file name ("t.orion") is the working directory, which the root
     // check would refuse as an empty path.
     let checked = if dir.as_os_str().is_empty() { Path::new(".") } else { dir };
     crate::file_access::check_write(checked).map_err(EngineError::Io)?;
@@ -1544,7 +1545,7 @@ impl Drop for Bounce {
 // Protect both the saved media name and the file a source was actually linked to.
 fn bounce_targets_media(session: &Session, destination: &Path, original_document: Option<&Path>, replace: bool) -> bool {
     let matches = |media: &Path| bounce_media_matches(destination, media, replace);
-    let document = session.folder.as_deref().unwrap_or(Path::new(".")).join("session.scraft");
+    let document = session.folder.as_deref().unwrap_or(Path::new(".")).join("session.orion");
     let saved_matches = |stored: &str| {
         !stored.is_empty()
             && std::iter::once(document.as_path()).chain(original_document).any(|base| stored_path(stored, base).is_ok_and(|path| matches(&path)))
@@ -2393,7 +2394,7 @@ fn write_session_at(session: &Session, p: PathBuf, overwrite: bool, given: &mut 
             if !same_dir
                 && Path::new(&src.path).is_relative()
                 && let Some(f) = &from
-                && let Some(original) = path_from(&src.path, &f.join("session.scraft")).map_err(EngineError::Io)?
+                && let Some(original) = path_from(&src.path, &f.join("session.orion")).map_err(EngineError::Io)?
             {
                 src.path = original.into_os_string().into_string().map_err(|_| EngineError::Io("linked file path is not valid Unicode".into()))?;
             }
@@ -2540,7 +2541,7 @@ fn write_session_at(session: &Session, p: PathBuf, overwrite: bool, given: &mut 
     };
     make_dir(&dir)?;
     // Atomic-ish write: temp file then rename.
-    let tmp = p.with_extension("scraft.tmp");
+    let tmp = p.with_extension("orion.tmp");
     if !overwrite && read_file(&p).is_ok_and(|old| old != text.as_bytes()) {
         back_up(&p);
     }
@@ -2640,14 +2641,14 @@ fn back_up(file: &Path) {
         return;
     }
     // #917: only names in `1..=BACKUP_RUN_LIMIT` take part. A planted
-    // `Song backup 4294967295.scraft` used to make every save bail out (`checked_add` overflows)
-    // and turn backups off for good, and a planted `Song backup 4294967285.scraft` made every
+    // `Song backup 4294967295.orion` used to make every save bail out (`checked_add` overflows)
+    // and turn backups off for good, and a planted `Song backup 4294967285.orion` made every
     // save prune the real backups, because pruning kept only the ten highest. Names outside the
     // range are now never numbered from and never pruned.
     // Only regular files are backups: a folder or link named like one can't be pruned, so it
     // would hold one of the ten places for good (and at `BACKUP_RUN_LIMIT` make the numbering
     // look wrapped). Its name is still taken, so the next backup steps past it.
-    // Only the name a save writes counts: `Song backup 010.scraft` or `+10` parses to 10 too, but
+    // Only the name a save writes counts: `Song backup 010.orion` or `+10` parses to 10 too, but
     // is no backup, so it is never numbered from, never takes a name and never pruned. Each backup
     // keeps its own file name, so a prune deletes exactly the file the plan chose.
     // The folder is made before it is read, and a folder that can't be made or read stops the
@@ -2716,8 +2717,8 @@ fn back_up(file: &Path) {
 /// it is written (see [`backup_plan`]).
 ///
 /// A name the scan didn't see can still be taken: on a volume that ignores case, renaming
-/// `song.scraft` to `Song.scraft` leaves `song backup 1.scraft`, which isn't this session's backup
-/// but holds the name `Song backup 1.scraft`. When `write` finds its name taken (`AlreadyExists`),
+/// `song.orion` to `Song.orion` leaves `song backup 1.orion`, which isn't this session's backup
+/// but holds the name `Song backup 1.orion`. When `write` finds its name taken (`AlreadyExists`),
 /// that name counts as taken and the next free one is tried; each try takes one more number, so
 /// this ends when the numbers run out. Any other failure ends it at once.
 fn write_backup<T: Clone>(
@@ -2792,7 +2793,7 @@ fn backup_plan<T: Clone>(found: &[(u32, Option<std::time::SystemTime>, T)], take
     Some((next, by_age.split_off((BACKUPS_KEPT - 1).min(by_age.len())).into_iter().map(|(.., name)| name).collect()))
 }
 
-/// The file a session saved to `path` goes to: `path`, with `.scraft` added when it has no
+/// The file a session saved to `path` goes to: `path`, with `.orion` added when it has no
 /// extension and isn't an existing file.
 pub fn session_file(path: &str) -> PathBuf {
     let p = PathBuf::from(path);
@@ -4383,7 +4384,7 @@ fn hard_link_export_error() -> std::io::Error {
     std::io::Error::other("refusing to overwrite a hard-linked file; choose a new export path")
 }
 
-/// Unpack a bundle: the one `.scraft` at its top level and the files beside it, by relative path.
+/// Unpack a bundle: the one `.orion` at its top level and the files beside it, by relative path.
 fn read_bundle(bytes: &[u8], limits: BundleLimits) -> Result<(String, std::collections::HashMap<String, Vec<u8>>)> {
     craft_scraft_format::read_bundle(
         bytes,
@@ -4592,7 +4593,7 @@ fn in_audio_files(dir: &Path, file: &str) -> bool {
 #[cfg(not(target_arch = "wasm32"))]
 fn leads_to_audio_files(dir: &Path, file: &str) -> bool {
     let dir = std::path::absolute(Path::new(".").join(dir)).unwrap_or_else(|_| dir.to_path_buf());
-    let Ok(path) = stored_path(file, &dir.join("session.scraft")) else { return false };
+    let Ok(path) = stored_path(file, &dir.join("session.orion")) else { return false };
     let Some(folder) = path.parent() else { return false };
     // Without the folder it can't be told whether it is `Audio Files`, and a name kept for nothing
     // only skips a free one.
@@ -5315,7 +5316,7 @@ mod exclusive_tests {
     #[test]
     fn a_planted_link_at_the_part_name_is_not_written_through() {
         let dir = scratch("part-link");
-        let (target, part) = (dir.join("elsewhere"), dir.join("session.scraft.tmp"));
+        let (target, part) = (dir.join("elsewhere"), dir.join("session.orion.tmp"));
         std::os::unix::fs::symlink(&target, &part).unwrap();
         write_synced(&part, b"new").unwrap();
         assert!(!target.exists(), "the link's target was created");
@@ -5611,8 +5612,8 @@ mod export_replacement_tests {
     #[test]
     fn replace_file_refuses_a_readonly_target_and_keeps_its_bytes() {
         let dir = tempfile::tempdir().unwrap();
-        let path = readonly_file(dir.path(), "readonly.scraft");
-        let tmp = dir.path().join("readonly.scraft.tmp");
+        let path = readonly_file(dir.path(), "readonly.orion");
+        let tmp = dir.path().join("readonly.orion.tmp");
         let result = replace_file(&tmp, &path, b"new");
         let left_over = tmp.exists();
         let bytes = std::fs::read(&path).unwrap();
@@ -5633,7 +5634,7 @@ mod export_replacement_tests {
     #[test]
     fn saving_over_a_readonly_session_changes_nothing_beside_it() {
         let dir = tempfile::tempdir().unwrap();
-        let path = readonly_file(dir.path(), "readonly.scraft");
+        let path = readonly_file(dir.path(), "readonly.orion");
         let e = crate::Engine::default();
         let refused = save_session_copy(&e, path.to_str().unwrap());
         assert!(refused.is_err());

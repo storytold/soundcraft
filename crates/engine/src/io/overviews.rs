@@ -390,7 +390,7 @@ mod tests {
         let take = dir.join("Take.wav");
         let audio = craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.5; 200_000]] };
         std::fs::write(&take, craft_audio::encode(&audio, &craft_audio::EncodeOptions::default()).unwrap()).unwrap();
-        let session = dir.join("Song.scraft");
+        let session = dir.join("Song.orion");
         let overviews = Overviews::of_session(&session, &Engine::default()).unwrap();
         // Nobody takes the jobs until the end.
         let most = 50_000;

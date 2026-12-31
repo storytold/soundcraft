@@ -147,7 +147,7 @@ mod tests {
 
     #[test]
     fn the_hint_offers_the_ways_to_start_then_only_recent_sessions_that_exist() {
-        let recent: Vec<String> = (0..6).map(|i| format!("/s/{i}.scraft")).collect();
+        let recent: Vec<String> = (0..6).map(|i| format!("/s/{i}.orion")).collect();
         let exists = [true, false, true, true, true, true];
         let got = actions(&recent, &exists);
         let starts = got.iter().take_while(|a| !matches!(a, Start::Open(_))).count();

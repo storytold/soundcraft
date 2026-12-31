@@ -100,7 +100,7 @@ fn document_command_status_clears_only_when_the_replacement_commits() {
     assert_eq!(h.state().engine.session().name, "Fresh Session");
     assert!(h.state().ui.status.contains("`path` required"), "{}", h.state().ui.status);
     open_bytes(&mut h);
-    assert_eq!(h.state().ui.status, "Opened Other.scraft");
+    assert_eq!(h.state().ui.status, "Opened Other.orion");
 }
 
 #[test]
@@ -168,7 +168,7 @@ fn replacement_preserves_a_newer_device_warning_or_explicit_status() {
 fn save_in_the_question_saves_before_closing() {
     let dir = std::env::temp_dir().join(format!("orion-save-changes-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
-    let path = dir.join("Song.scraft").to_string_lossy().into_owned();
+    let path = dir.join("Song.orion").to_string_lossy().into_owned();
 
     let mut h = harness();
     mute_kick(&mut h);
@@ -198,7 +198,7 @@ fn save_in_the_question_saves_before_closing() {
 fn dont_save_lets_open_session_replace_the_modified_one() {
     let dir = std::env::temp_dir().join(format!("orion-save-changes-open-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
-    let path = dir.join("Song.scraft").to_string_lossy().into_owned();
+    let path = dir.join("Song.orion").to_string_lossy().into_owned();
 
     let mut h = harness();
     h.state_mut().run("session.save_as", json!({"path": path})).unwrap();
@@ -241,7 +241,7 @@ fn session_bytes() -> Vec<u8> {
 }
 
 fn open_bytes(h: &mut Harness<'_, SoundApp>) {
-    dialogs::open_session_bytes(h.state_mut(), "Other.scraft".into(), session_bytes());
+    dialogs::open_session_bytes(h.state_mut(), "Other.orion".into(), session_bytes());
     steps(h);
 }
 
@@ -273,7 +273,7 @@ fn a_session_read_in_the_browser_asks_before_replacing_a_modified_one() {
 fn save_in_the_question_saves_before_opening_a_session_read_in_the_browser() {
     let dir = std::env::temp_dir().join(format!("orion-save-changes-bytes-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
-    let path = dir.join("Song.scraft").to_string_lossy().into_owned();
+    let path = dir.join("Song.orion").to_string_lossy().into_owned();
 
     let mut h = harness();
     mute_kick(&mut h);
@@ -297,7 +297,7 @@ fn save_in_the_question_saves_before_opening_a_session_read_in_the_browser() {
 fn close_and_quit_keep_a_song_whose_save_failed() {
     for leave in ["session.close", "app.quit"] {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("Song.scraft").to_string_lossy().into_owned();
+        let path = dir.path().join("Song.orion").to_string_lossy().into_owned();
         let audio = dir.path().join("Audio Files");
         let mut h = harness();
         h.state_mut().run("session.save_as", json!({"path": path})).unwrap();

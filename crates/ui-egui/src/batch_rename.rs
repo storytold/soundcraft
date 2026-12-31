@@ -498,14 +498,14 @@ mod tests {
         use std::sync::atomic::{AtomicU64, Ordering};
         static NEXT: AtomicU64 = AtomicU64::new(1);
         let dir = std::env::temp_dir().join(format!("orion-batch-rename-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
-        let path = dir.join("session.scraft");
+        let path = dir.join("session.orion");
         let mut app = app();
         app.run("session.save_as", json!({"path":path,"replace":true})).unwrap();
         for (cmd, params) in [
             ("session.save", json!({})),
             ("session.save_as", json!({"path":path,"replace":true})),
-            ("session.save_copy", json!({"path":dir.join("copy.scraft")})),
-            ("session.open", json!({"path":dir.join("missing.scraft")})),
+            ("session.save_copy", json!({"path":dir.join("copy.orion")})),
+            ("session.open", json!({"path":dir.join("missing.orion")})),
             ("session.new", json!({"sample_rate":0})),
         ] {
             assert!(app.dialogs.open_for_command(&app.engine, "track.batch_rename"));
@@ -513,7 +513,7 @@ mod tests {
             assert_eq!(result.is_ok(), cmd.starts_with("session.save"), "{cmd}: {result:?}");
             assert!(app.dialogs.batch_rename_open(), "{cmd}");
         }
-        app.engine.path = Some(dir.join("missing.scraft").to_string_lossy().into_owned());
+        app.engine.path = Some(dir.join("missing.orion").to_string_lossy().into_owned());
         assert!(app.run("session.revert", json!({})).is_err());
         assert!(app.dialogs.batch_rename_open());
         for (cmd, params) in

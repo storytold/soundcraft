@@ -16,11 +16,13 @@ const CMD: &str = "mix.headphone_mix";
 /// again. A track that can't get a send is named in `left_out` with the reason, and the others still get theirs. A solo
 /// is only for the moment, so it mutes no send.
 pub(super) fn headphone_mix(e: &mut Engine, p: &Value) -> Result<Value> {
-    let output = str_param(p, "output").ok_or_else(|| bad(CMD, "`output` required: the name of an output path in I/O Setup"))?;
+    let output = str_param(p, "output").ok_or_else(|| bad(CMD, "`output` required: an output path in I/O Setup or a musician's headphones"))?;
     let reset = flag_param(p, CMD, "reset")?;
     let tracks = tracks_required(e, CMD, p)?;
-    let at = e.counter_position();
     let s = e.session();
+    if let Some(bus) = super::headphones::by_name(s, output).and_then(super::headphones::bus) {
+        return give_sends(e, &tracks, &Route::Bus(bus), reset);
+    }
     let target = match output_path_route(s, output) {
         Some(Route::Main) => return Err(bad(CMD, "the main output plays the main mix: choose another output path")),
         Some(target) => target,
@@ -32,16 +34,23 @@ pub(super) fn headphone_mix(e: &mut Engine, p: &Value) -> Result<Value> {
             format!("\"{output}\" plays on the same outputs as the main mix, which would then sound twice: choose another output path"),
         ));
     }
+    give_sends(e, &tracks, &target, reset)
+}
+
+/// Gives `tracks` their sends to `target`, see [`headphone_mix`].
+pub(super) fn give_sends(e: &mut Engine, tracks: &[TrackId], target: &Route, reset: bool) -> Result<Value> {
+    let at = e.counter_position();
+    let s = e.session();
     // One slot for all of them, where there is one, so the mix is one row of sends in the Mix window.
     let free = |t: &Track, slot: usize| t.mixer.sends.get(slot).is_some_and(Option::is_none);
     let chosen: Vec<&Track> = tracks.iter().filter_map(|id| s.track(*id)).collect();
-    let needs_slot = |t: &&&Track| refusal(s, t, &chosen, &target).is_none() && send_to(t, &target).is_none();
+    let needs_slot = |t: &&&Track| refusal(s, t, &chosen, target).is_none() && send_to(t, target).is_none();
     let common = (0..SEND_SLOTS).find(|slot| chosen.iter().filter(needs_slot).all(|t| free(t, *slot)));
 
     let (mut sends, mut left_out) = (Vec::new(), Vec::new());
     for t in &chosen {
-        let old = send_to(t, &target);
-        if let Some(why) = refusal(s, t, &chosen, &target) {
+        let old = send_to(t, target);
+        if let Some(why) = refusal(s, t, &chosen, target) {
             left_out.push(json!({"track": t.id, "name": t.name, "why": why}));
             continue;
         }
@@ -97,7 +106,7 @@ fn shares_the_main_outputs(s: &Session, target: &Route) -> bool {
 }
 
 /// The slot of `t`'s send to `target`.
-fn send_to(t: &Track, target: &Route) -> Option<usize> {
+pub(super) fn send_to(t: &Track, target: &Route) -> Option<usize> {
     t.mixer.sends.iter().position(|x| x.as_ref().is_some_and(|x| x.target == *target))
 }
 
@@ -114,6 +123,9 @@ fn has_sound(t: &Track) -> bool {
 fn refusal(s: &Session, t: &Track, chosen: &[&Track], target: &Route) -> Option<String> {
     if !has_sound(t) {
         return Some("this kind of track has no sound of its own to send".into());
+    }
+    if t.mixer.headphones.is_some() {
+        return Some("it is a musician's headphone mix itself".into());
     }
     if t.inactive {
         return Some("the track is inactive".into());

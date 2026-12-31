@@ -1228,7 +1228,7 @@ mod tests {
     #[test]
     fn configuration_recall_keeps_recent_sessions_and_devices() {
         let mut app = SoundApp::new(Engine::default(), None, crate::Services::default());
-        app.ui.recent_sessions = vec!["/old.scraft".into()];
+        app.ui.recent_sessions = vec!["/old.orion".into()];
         app.ui.audio.output = Some("Old interface".into());
         app.ui.midi_inputs_off = vec!["Old keyboard".into()];
         app.ui.workspace_dir = "/old".into();
@@ -1237,7 +1237,7 @@ mod tests {
         app.run("window.config_new", json!({})).unwrap();
         let saved = app.ui.configurations[0].1.clone();
 
-        app.ui.recent_sessions = vec!["/new.scraft".into(), "/old.scraft".into()];
+        app.ui.recent_sessions = vec!["/new.orion".into(), "/old.orion".into()];
         app.ui.audio.output = Some("New interface".into());
         app.ui.midi_inputs_off = vec!["New keyboard".into()];
         app.ui.workspace_dir = "/new".into();

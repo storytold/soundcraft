@@ -2565,7 +2565,7 @@ mod tests {
         use orion_engine::io::{Recording, Take};
         let dir = std::env::temp_dir().join(format!("orion-stop-unread-take-{quit}-{switch}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let (media, root, song) = (dir.join("Stage"), dir.join("Autosave"), dir.join("Song.scraft"));
+        let (media, root, song) = (dir.join("Stage"), dir.join("Autosave"), dir.join("Song.orion"));
         std::fs::create_dir_all(&media).unwrap();
         let launch = || {
             let mut app = SoundApp::new(orion_engine::Engine::default(), None, crate::Services::default());
@@ -2850,7 +2850,7 @@ mod tests {
     fn opening_a_session_keeps_the_note_that_a_waiting_take_is_not_placed() {
         use orion_engine::io::{Recording, Take};
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("Song.scraft");
+        let path = dir.path().join("Song.orion");
         let mut app = SoundApp::new(orion_engine::Engine::default(), None, crate::Services::default());
         app.autosave_dir = None;
         app.run("track.new", json!({"count": 1, "format": "mono"})).unwrap();
@@ -2889,7 +2889,7 @@ mod tests {
     fn a_waiting_take_stays_when_another_session_is_not_opened() {
         use orion_engine::io::{Recording, Take};
         let dir = tempfile::tempdir().unwrap();
-        let (song, missing) = (dir.path().join("Song.scraft"), dir.path().join("Missing.scraft"));
+        let (song, missing) = (dir.path().join("Song.orion"), dir.path().join("Missing.orion"));
         let mut app = SoundApp::new(orion_engine::Engine::default(), None, crate::Services::default());
         app.run("session.save_as", json!({"path": song})).unwrap();
         app.run("track.new", json!({"count": 1, "format": "mono"})).unwrap();
@@ -2941,7 +2941,7 @@ mod tests {
         let broken = orion_engine::autosave::Leftover { dir: dir.path().join("Broken"), ..left[0].clone() };
         std::fs::create_dir(&broken.dir).unwrap();
         std::fs::write(broken.dir.join("lock"), "").unwrap();
-        std::fs::write(broken.dir.join("session.scraft"), "not a session").unwrap();
+        std::fs::write(broken.dir.join("session.orion"), "not a session").unwrap();
         for (what, leftover, own) in [("recovered", &left[0], "Recovered "), ("failed", &broken, "Couldn't recover ")] {
             let mut app = SoundApp::new(orion_engine::Engine::default(), None, crate::Services::default());
             app.autosave_dir = None;
@@ -3434,7 +3434,7 @@ mod tests {
         use orion_engine::io::{Recording, Take};
         let dir = std::env::temp_dir().join(format!("orion-record-after-unread-take-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let (media, root, song) = (dir.join("Stage"), dir.join("Autosave"), dir.join("Song.scraft"));
+        let (media, root, song) = (dir.join("Stage"), dir.join("Autosave"), dir.join("Song.orion"));
         std::fs::create_dir_all(&media).unwrap();
         let mut app = SoundApp::new(orion_engine::Engine::default(), None, crate::Services::default());
         app.autosave_dir = Some(root.clone());

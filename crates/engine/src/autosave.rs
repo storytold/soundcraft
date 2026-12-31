@@ -15,7 +15,9 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::{Duration, Instant, SystemTime};
 
-const SESSION: &str = "session.scraft";
+const SESSION: &str = "session.orion";
+/// Its name before.
+const OLD_SESSION: &str = "session.scraft";
 const ORIGIN: &str = "origin";
 /// The length of the session file `ORIGIN` names, as it was when the folder was written.
 const ORIGIN_LEN: &str = "origin-length";
@@ -679,11 +681,15 @@ fn unheld(dir: &Path) -> Option<Option<(Leftover, bool)>> {
         return None;
     }
     let plain = |name: &str| std::fs::symlink_metadata(dir.join(name)).map_or(true, |m| m.is_file());
-    if ![LOCK, ORIGIN, ORIGIN_LEN, LINKS, SESSION, RECORDING, TAKE_FOLDERS, DISCARDED].into_iter().all(plain) {
+    if ![LOCK, ORIGIN, ORIGIN_LEN, LINKS, SESSION, OLD_SESSION, RECORDING, TAKE_FOLDERS, DISCARDED].into_iter().all(plain) {
         return None;
     }
     let lock = std::fs::OpenOptions::new().write(true).open(dir.join(LOCK)).ok()?;
     lock.try_lock().ok()?;
+    // Left by an earlier version: from here on it is as one of today's.
+    if matches!(dir.join(SESSION).try_exists(), Ok(false)) && dir.join(OLD_SESSION).is_file() {
+        std::fs::rename(dir.join(OLD_SESSION), dir.join(SESSION)).ok()?;
+    }
     // Automation roots, when in force, keep the session file named here from being looked up
     // outside them: anyone may have written the folder.
     let origin = std::fs::read_to_string(dir.join(ORIGIN)).ok().filter(|o| !o.is_empty() && crate::file_access::check_read(o).is_ok());
@@ -1714,7 +1720,7 @@ mod tests {
     #[test]
     fn saved_audio_is_referenced_and_takes_are_copied_once() {
         let dir = folder("autosave-copies");
-        let path = dir.join("Song/Song.scraft");
+        let path = dir.join("Song/Song.orion");
         let mut e = Engine::default();
         record(&mut e, 0.5);
         crate::io::save_session(&mut e, &path.to_string_lossy()).unwrap();
@@ -1742,11 +1748,11 @@ mod tests {
         let mut e = Engine::default();
         record(&mut e, 0.5);
         record(&mut e, -0.25);
-        crate::io::save_session(&mut e, &dir.0.join("First/Song.scraft").to_string_lossy()).unwrap();
+        crate::io::save_session(&mut e, &dir.0.join("First/Song.orion").to_string_lossy()).unwrap();
         let before = e.session_arc();
         e.session_mut().sources.remove(0);
         e.push_undo("Clear Unused", before);
-        let second = dir.0.join("Second/Song.scraft");
+        let second = dir.0.join("Second/Song.orion");
         crate::io::save_session(&mut e, &second.to_string_lossy()).unwrap();
         backdate(&second);
         e.undo();
@@ -1767,11 +1773,11 @@ mod tests {
         let dir = Gone(folder("autosave-undone-refused"));
         let mut e = Engine::default();
         record(&mut e, 0.5);
-        crate::io::save_session(&mut e, &dir.0.join("COM0/Song.scraft").to_string_lossy()).unwrap();
+        crate::io::save_session(&mut e, &dir.0.join("COM0/Song.orion").to_string_lossy()).unwrap();
         let before = e.session_arc();
         e.session_mut().comments = "an edit".into();
         e.push_undo("Edit", before);
-        let second = dir.0.join("Second/Song.scraft");
+        let second = dir.0.join("Second/Song.orion");
         crate::io::save_session(&mut e, &second.to_string_lossy()).unwrap();
         backdate(&second);
         e.undo();
@@ -1784,7 +1790,7 @@ mod tests {
         assert_eq!(recover(&mut r, &left).unwrap(), Vec::<String>::new());
         assert_eq!(levels(&r), [0.5]);
         // Saved again, the audio is in the new session's own folder.
-        let third = dir.0.join("Third/Song.scraft");
+        let third = dir.0.join("Third/Song.orion");
         crate::io::save_session(&mut r, &third.to_string_lossy()).unwrap();
         std::fs::remove_dir_all(dir.0.join("COM0")).unwrap();
         let mut again = Engine::default();
@@ -1801,7 +1807,7 @@ mod tests {
         let dir = Gone(folder("autosave-undone-share-link"));
         let mut e = Engine::default();
         record(&mut e, 0.5);
-        crate::io::save_session(&mut e, &dir.0.join("Old/Song.scraft").to_string_lossy()).unwrap();
+        crate::io::save_session(&mut e, &dir.0.join("Old/Song.orion").to_string_lossy()).unwrap();
         let src = &mut e.session_mut().sources[0];
         src.path = r"\\localhost\orion-no-share\linked.wav".into();
         src.reference.external = true;
@@ -1817,7 +1823,7 @@ mod tests {
             codec: String::new(),
             offline: None,
         });
-        let saved_to = r"\\localhost\orion-no-share\Song.scraft";
+        let saved_to = r"\\localhost\orion-no-share\Song.orion";
         e.path = Some(saved_to.into());
 
         let mut a = Autosave::create(&dir.0.join("Autosave"), "Song").unwrap();
@@ -1861,7 +1867,7 @@ mod tests {
             }
             let old = Path::new(r"\\localhost\old");
             s.folder = Some(old.to_path_buf());
-            follow_from_saved_to(s, &old.join("Song.scraft"), Path::new(r"\\localhost\new\Song.scraft"));
+            follow_from_saved_to(s, &old.join("Song.orion"), Path::new(r"\\localhost\new\Song.orion"));
             assert_eq!(s.folder.as_deref() == Some(old), missing);
         }
     }
@@ -1871,7 +1877,7 @@ mod tests {
     #[test]
     fn an_interrupted_write_keeps_the_snapshots_session_files() {
         let dir = Gone(folder("autosave-interrupted-session-files"));
-        let file = |name: &str| dir.0.join(name).join("Song.scraft").to_string_lossy().into_owned();
+        let file = |name: &str| dir.0.join(name).join("Song.orion").to_string_lossy().into_owned();
         let (first, later) = (file("First"), file("Later"));
         let mut e = Engine::default();
         record(&mut e, 0.5);
@@ -1891,10 +1897,10 @@ mod tests {
     fn a_session_undone_past_a_save_as_to_the_folder_above_keeps_its_audio() {
         let dir = Gone(folder("autosave-undone-to-above"));
         let old = dir.0.join("Film/Old");
-        let above = dir.0.join("Film/Song.scraft");
+        let above = dir.0.join("Film/Song.orion");
         let mut e = Engine::default();
         record(&mut e, 0.5);
-        crate::io::save_session(&mut e, &old.join("Song.scraft").to_string_lossy()).unwrap();
+        crate::io::save_session(&mut e, &old.join("Song.orion").to_string_lossy()).unwrap();
         let before = e.session_arc();
         e.session_mut().comments = "an edit".into();
         e.push_undo("Edit", before);
@@ -1921,7 +1927,7 @@ mod tests {
     #[test]
     fn a_recovered_session_saved_while_audio_is_missing_still_names_it() {
         let dir = Gone(folder("autosave-missing-saved"));
-        let path = dir.0.join("Song/Song.scraft");
+        let path = dir.0.join("Song/Song.orion");
         let mut e = Engine::default();
         record(&mut e, 0.5);
         crate::io::save_session(&mut e, &path.to_string_lossy()).unwrap();
@@ -1952,7 +1958,7 @@ mod tests {
     #[test]
     fn a_recovery_of_a_session_saved_since_gets_no_file() {
         let dir = Gone(folder("autosave-saved-since"));
-        let path = dir.0.join("Song/Song.scraft");
+        let path = dir.0.join("Song/Song.orion");
         let mut e = Engine::default();
         record(&mut e, 0.5);
         crate::io::save_session(&mut e, &path.to_string_lossy()).unwrap();
@@ -1978,7 +1984,7 @@ mod tests {
     #[test]
     fn a_recovery_of_a_session_saved_in_the_autosaves_tick_gets_no_file() {
         let dir = Gone(folder("autosave-saved-same-tick"));
-        let path = dir.0.join("Song/Song.scraft");
+        let path = dir.0.join("Song/Song.orion");
         let mut e = Engine::default();
         record(&mut e, 0.5);
         crate::io::save_session(&mut e, &path.to_string_lossy()).unwrap();
@@ -2007,7 +2013,7 @@ mod tests {
     #[test]
     fn a_recovery_without_a_readable_origin_length_gets_no_file() {
         let dir = Gone(folder("autosave-no-origin-length"));
-        let path = dir.0.join("Song/Song.scraft");
+        let path = dir.0.join("Song/Song.orion");
         let mut e = Engine::default();
         record(&mut e, 0.5);
         crate::io::save_session(&mut e, &path.to_string_lossy()).unwrap();
@@ -2062,7 +2068,7 @@ mod tests {
         let dir = folder("autosave-link-home");
         std::fs::create_dir_all(&dir).unwrap();
         let wav = dir.join("linked.wav");
-        let song = dir.join("Song.scraft");
+        let song = dir.join("Song.orion");
         let audio = AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.5; 4_800]] };
         std::fs::write(&wav, craft_audio::encode(&audio, &EncodeOptions::default()).unwrap()).unwrap();
         let mut e = Engine::default();
@@ -2091,7 +2097,7 @@ mod tests {
         let project = root.path().join("Project");
         let dir = project.join("Audio Files");
         std::fs::create_dir_all(&dir).unwrap();
-        let origin = project.join("Song.scraft");
+        let origin = project.join("Song.orion");
         let take = dir.join("Take.wav");
         let audio = AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.5; 4_800]] };
         let original = craft_audio::encode(&audio, &EncodeOptions::default()).unwrap();
@@ -2166,7 +2172,7 @@ mod tests {
         let dir = folder("autosave-device-folder");
         let root = dir.join("Autosave");
         std::fs::create_dir_all(dir.join("AUX")).unwrap();
-        let path = dir.join("AUX/Song.scraft").to_string_lossy().into_owned();
+        let path = dir.join("AUX/Song.orion").to_string_lossy().into_owned();
         let mut e = Engine::default();
         record(&mut e, 0.5);
         crate::io::save_session(&mut e, &path).unwrap();
@@ -2223,7 +2229,7 @@ mod tests {
             let mut t = Engine::default();
             let track =
                 orion_model::TrackId(t.execute("track.new", &json!({"name": "Vox", "format": "mono"})).unwrap()["tracks"][0].as_u64().unwrap());
-            let song = dir.join("AUX/Vox.scraft").to_string_lossy().into_owned();
+            let song = dir.join("AUX/Vox.orion").to_string_lossy().into_owned();
             crate::io::save_session(&mut t, &song).unwrap();
             backdate(Path::new(&song));
             let file = dir.join("AUX/Audio Files/Vox_01.wav");
@@ -2270,7 +2276,7 @@ mod tests {
         let take = dir.0.join("Take.wav");
         std::fs::write(&take, craft_audio::encode(&audio, &EncodeOptions::default()).unwrap()).unwrap();
         std::fs::copy(&take, home.join("Audio Files/Take.wav")).unwrap();
-        let song = home.join("Song.scraft").to_string_lossy().into_owned();
+        let song = home.join("Song.orion").to_string_lossy().into_owned();
         let mut e = Engine::default();
         e.execute("file.import_audio", &json!({"path": take, "link": true})).unwrap();
         // As a session moved into the folder keeps it: linking a file there is refused.
@@ -2313,7 +2319,7 @@ mod tests {
         let mut a = Autosave::create(&dir.0.join("Interrupted"), "Song").unwrap();
         a.write(e.session(), Some(&song), None).unwrap();
         let snapshot = std::fs::read(a.dir.join(SESSION)).unwrap();
-        let elsewhere = dir.0.join("Elsewhere/Song.scraft").to_string_lossy().into_owned();
+        let elsewhere = dir.0.join("Elsewhere/Song.orion").to_string_lossy().into_owned();
         // As Save As leaves the session: in its new folder.
         let mut moved = e.session().clone();
         moved.folder = Path::new(&elsewhere).parent().map(Path::to_path_buf);
@@ -2486,7 +2492,7 @@ mod tests {
             let dir = Gone(folder(&format!("autosave-link-{outdated}")));
             let (root, elsewhere) = (dir.0.join("Autosave"), dir.0.join("Elsewhere"));
             std::fs::create_dir_all(&root).unwrap();
-            let song = dir.0.join("Song.scraft");
+            let song = dir.0.join("Song.orion");
             std::fs::write(&song, "").unwrap();
             let mut e = Engine::default();
             record(&mut e, 0.5);
@@ -2665,7 +2671,7 @@ mod tests {
         for (from, flush) in [(None, true), (None, false), (Some("First"), true), (Some("First"), false)] {
             let dir = Gone(folder("autosave-take-saved-elsewhere"));
             let root = dir.0.join("Autosave");
-            let file = |folder: &str| dir.0.join(folder).join("Song.scraft").to_string_lossy().into_owned();
+            let file = |folder: &str| dir.0.join(folder).join("Song.orion").to_string_lossy().into_owned();
             let mut e = Engine::default();
             let track =
                 orion_model::TrackId(e.execute("track.new", &json!({"name": "Vox", "format": "mono"})).unwrap()["tracks"][0].as_u64().unwrap());
@@ -2708,7 +2714,7 @@ mod tests {
         use crate::io::Take;
         let dir = Gone(folder("autosave-take-failed-write"));
         let root = dir.0.join("Autosave");
-        let file = |folder: &str| dir.0.join(folder).join("Song.scraft").to_string_lossy().into_owned();
+        let file = |folder: &str| dir.0.join(folder).join("Song.orion").to_string_lossy().into_owned();
         let mut e = Engine::default();
         let track = orion_model::TrackId(e.execute("track.new", &json!({"name": "Vox", "format": "mono"})).unwrap()["tracks"][0].as_u64().unwrap());
         let plan = |folder: &str| {
@@ -2749,7 +2755,7 @@ mod tests {
         use crate::io::Take;
         let dir = Gone(folder("autosave-take-plan-stays"));
         let root = dir.0.join("Autosave");
-        let file = |folder: &str| dir.0.join(folder).join("Song.scraft").to_string_lossy().into_owned();
+        let file = |folder: &str| dir.0.join(folder).join("Song.orion").to_string_lossy().into_owned();
         let mut e = Engine::default();
         let track = orion_model::TrackId(e.execute("track.new", &json!({"name": "Vox", "format": "mono"})).unwrap()["tracks"][0].as_u64().unwrap());
         let plan = |folder: &str| Recording {
@@ -2785,7 +2791,7 @@ mod tests {
         use crate::io::Take;
         let dir = Gone(folder("autosave-take-list-stale"));
         let root = dir.0.join("Autosave");
-        let file = |folder: &str| dir.0.join(folder).join("Song.scraft").to_string_lossy().into_owned();
+        let file = |folder: &str| dir.0.join(folder).join("Song.orion").to_string_lossy().into_owned();
         let mut e = Engine::default();
         let track = orion_model::TrackId(e.execute("track.new", &json!({"name": "Vox", "format": "mono"})).unwrap()["tracks"][0].as_u64().unwrap());
         let plan = |folder: &str| {
@@ -3560,7 +3566,7 @@ mod tests {
     #[test]
     fn unsaved_work_is_offered_once_its_session_closes() {
         let dir = folder("autosave-leftovers");
-        let path = dir.join("Song.scraft").to_string_lossy().into_owned();
+        let path = dir.join("Song.orion").to_string_lossy().into_owned();
         let root = dir.join("Autosave");
         std::fs::create_dir_all(&dir).unwrap();
         let mut e = Engine::default();
@@ -3676,12 +3682,12 @@ mod tests {
         let dir = Gone(folder("autosave-undone-then-recorded"));
         let mut e = Engine::default();
         record(&mut e, 0.5);
-        let first = dir.0.join("First/Song.scraft");
+        let first = dir.0.join("First/Song.orion");
         crate::io::save_session(&mut e, &first.to_string_lossy()).unwrap();
         let before = e.session_arc();
         e.session_mut().comments = "an edit".into();
         e.push_undo("Edit", before);
-        let second = dir.0.join("Second/Song.scraft");
+        let second = dir.0.join("Second/Song.orion");
         crate::io::save_session(&mut e, &second.to_string_lossy()).unwrap();
         backdate(&second);
         e.undo();
@@ -3733,6 +3739,18 @@ mod tests {
         let mut a = Autosave::create(root, "Song").unwrap();
         a.write(e.session(), None, Some(&plan)).unwrap();
         a.dir.clone()
+    }
+
+    /// Work that a crash of an earlier version left is offered as well.
+    #[test]
+    fn unsaved_work_with_the_extension_of_before_is_offered() {
+        let dir = Gone(folder("autosave-old-extension"));
+        let left = crashed(&dir.0);
+        std::fs::rename(left.join(SESSION), left.join(OLD_SESSION)).unwrap();
+        let found = find(&dir.0).unwrap();
+        assert_eq!(found.len(), 1);
+        assert!(claim(&found[0].0).is_ok());
+        assert!(left.join(SESSION).is_file() && !left.join(OLD_SESSION).exists());
     }
 
     #[test]
@@ -3787,7 +3805,7 @@ mod tests {
     fn an_outdated_leftover_whose_recording_plan_cant_be_checked_is_kept() {
         let dir = Gone(folder("autosave-plan-unknown"));
         let left = crashed(&dir.0.join("Autosave"));
-        let project = dir.0.join("Song.scraft");
+        let project = dir.0.join("Song.orion");
         std::fs::write(&project, "saved since").unwrap();
         let later = SystemTime::now() + Duration::from_secs(60);
         std::fs::File::options().write(true).open(&project).unwrap().set_modified(later).unwrap();

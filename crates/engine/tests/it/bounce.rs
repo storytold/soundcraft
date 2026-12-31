@@ -230,7 +230,7 @@ fn bounce_mix_preserves_original_media_named_by_a_saved_file_url() {
     let original = std::fs::read(&media).unwrap();
     let (_, audio) = craft_audio::decode(&original, Some("wav")).unwrap();
 
-    let document = dir.join("Session.scraft");
+    let document = dir.join("Session.orion");
     let stored = format!("file://{}/Source%20Take.wav", dir.display());
     add_source(e.session_mut(), "Source Take", audio, Some(&stored), FileFormat::Wav);
     std::fs::write(&document, e.session().to_json().unwrap()).unwrap();
@@ -1390,7 +1390,7 @@ fn with_missing_audio(dir: &std::path::Path, tracks: &[&str]) -> orion_engine::E
             orion_engine::edit::place_clip(s, track, clip);
         }
     }
-    let path = dir.join("Song.scraft");
+    let path = dir.join("Song.orion");
     orion_engine::io::save_session(&mut e, &path.to_string_lossy()).unwrap();
     std::fs::remove_dir_all(dir.join("Audio Files")).unwrap();
     let mut e = orion_engine::Engine::default();

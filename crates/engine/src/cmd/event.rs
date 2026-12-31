@@ -1478,7 +1478,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("sc-track-markers-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("Markers.scraft");
+        let path = dir.join("Markers.orion");
         e.execute("session.save_as", &json!({"path": path.to_string_lossy()})).unwrap();
         let mut reopened = crate::Engine::default();
         reopened.execute("session.open", &json!({"path": path.to_string_lossy()})).unwrap();

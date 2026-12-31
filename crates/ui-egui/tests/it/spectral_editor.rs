@@ -150,7 +150,7 @@ fn closing_asks_and_saving_applies_what_was_edited() {
     assert!(h.state_mut().run("window.spectral", json!({})).is_ok());
     let dir = std::env::temp_dir().join(format!("spectral-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    h.state_mut().run("session.save_as", json!({"path": dir.join("a.scraft").to_str().unwrap()})).unwrap();
+    h.state_mut().run("session.save_as", json!({"path": dir.join("a.orion").to_str().unwrap()})).unwrap();
     h.run_steps(3);
     assert_eq!(state(&mut h)["unapplied"], false);
     assert!((level(&h, 0, 4000.0) + 30.5).abs() < 0.5, "{}", level(&h, 0, 4000.0));

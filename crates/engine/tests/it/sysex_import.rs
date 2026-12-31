@@ -81,7 +81,7 @@ fn sysex_survives_a_real_session_save_reopen_and_midi_export() {
     let mut e = Engine::default();
     io::import_midi_bytes(&mut e, &fixture(), 0, false).unwrap();
     let before = exported(&e);
-    let path = std::env::temp_dir().join(format!("orion-sysex-roundtrip-{}.scraft", std::process::id()));
+    let path = std::env::temp_dir().join(format!("orion-sysex-roundtrip-{}.orion", std::process::id()));
     io::save_session(&mut e, &path.to_string_lossy()).unwrap();
     let mut reopened = Engine::default();
     assert!(io::open_session(&mut reopened, &path).unwrap().is_empty());

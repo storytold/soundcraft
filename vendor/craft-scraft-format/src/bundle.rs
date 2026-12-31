@@ -1,14 +1,12 @@
-//! The optional `.scraftz` ZIP container for a `.scraft` session and its embedded audio files.
+//! The optional `.orionz` ZIP container for a `.orion` session and its embedded audio files.
 
 use crate::{FileFormat, MAX_SESSION_BYTES, SESSION_EXTENSION, Session};
 use craft_audio::{BitDepth, EncodeFormat, EncodeOptions, encode};
 use craft_zip::{Archive, Compression, Limits, Writer};
 use std::collections::{HashMap, HashSet};
-use std::ffi::OsStr;
-use std::path::Path;
 
-/// Extension of a ZIP bundle containing a `.scraft` session and its audio files.
-pub const BUNDLE_EXTENSION: &str = "scraftz";
+/// Extension of a ZIP bundle containing a `.orion` session and its audio files.
+pub const BUNDLE_EXTENSION: &str = "orionz";
 
 /// The limits applied to a bundle in both directions.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -38,7 +36,7 @@ pub enum BundleError {
     Audio(String),
 }
 
-/// Write a session and its decoded audio as a deterministic `.scraftz` ZIP bundle.
+/// Write a session and its decoded audio as a deterministic `.orionz` ZIP bundle.
 ///
 /// Audio entries use the same float WAV representation as Orion-Studio's desktop bundle writer.
 /// The returned session has each included source's path rewritten to `Audio Files/<name>.wav`,
@@ -95,7 +93,7 @@ pub fn write_bundle(session: &Session, limits: BundleLimits) -> Result<(Vec<u8>,
     Ok((bytes, fresh))
 }
 
-/// Read the first root-level `.scraft` and retain other files by their archive path.
+/// Read the first root-level `.orion` and retain other files by their archive path.
 ///
 /// Duplicate entry names, non-text names and entries whose file data overlaps another entry are
 /// refused before payloads are copied. The session byte cap is checked against the ZIP's declared
@@ -118,7 +116,7 @@ pub fn read_bundle(bytes: &[u8], limits: BundleLimits) -> Result<(String, HashMa
             continue;
         }
         let name = archive.entry_name(index).map_err(zip_error)?.ok_or_else(|| BundleError::Invalid("missing entry".into()))?;
-        let is_session = !name.contains('/') && Path::new(&name).extension().and_then(OsStr::to_str) == Some(SESSION_EXTENSION);
+        let is_session = !name.contains('/') && crate::is_session_path(&name);
         let size = archive.declared_size(&name).ok_or_else(|| BundleError::Invalid(format!("{name}: missing entry")))?;
         if is_session && session.is_none() {
             check_session_size(&name, size, limits.session_bytes, false).map_err(bundle_context)?;
@@ -130,7 +128,7 @@ pub fn read_bundle(bytes: &[u8], limits: BundleLimits) -> Result<(String, HashMa
             files.insert(name, data);
         }
     }
-    let session = session.ok_or_else(|| BundleError::Invalid("no .scraft session inside".into()))?;
+    let session = session.ok_or_else(|| BundleError::Invalid("no .orion session inside".into()))?;
     Ok((session, files))
 }
 
@@ -382,7 +380,7 @@ mod tests {
         let mut zip = Writer::new();
         zip.add("Audio Files/a.wav", b"audio", Compression::Stored).unwrap();
         let bytes = zip.finish().unwrap();
-        assert_eq!(read_bundle(&bytes, DEFAULT_BUNDLE_LIMITS).unwrap_err().to_string(), "bundle: no .scraft session inside");
+        assert_eq!(read_bundle(&bytes, DEFAULT_BUNDLE_LIMITS).unwrap_err().to_string(), "bundle: no .orion session inside");
     }
 
     #[test]

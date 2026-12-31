@@ -20,7 +20,7 @@ fn a_short_run_saves_the_overview_of_a_long_take_before_it_exits() {
     let dir = std::env::temp_dir().join(format!("sc-cli-waveform-cache-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    let (take, session) = (dir.join("take.wav"), dir.join("Song").join("Song.scraft"));
+    let (take, session) = (dir.join("take.wav"), dir.join("Song").join("Song.orion"));
     let buf = craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![(0..SAMPLES).map(|i| (i % 200) as f32 / 400.0).collect()] };
     let options = craft_audio::EncodeOptions::new(craft_audio::EncodeFormat::Wav).with_bit_depth(craft_audio::BitDepth::Int16);
     std::fs::write(&take, craft_audio::encode(&buf, &options).unwrap()).unwrap();

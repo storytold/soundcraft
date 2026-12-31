@@ -175,30 +175,30 @@ mod tests {
     #[test]
     fn newest_first_without_duplicates_and_capped() {
         let mut l = Vec::new();
-        assert!(note(&mut l, "a.scraft"));
-        assert!(note(&mut l, "b.scraft"));
-        assert!(!note(&mut l, "b.scraft"), "already at the front");
-        assert!(note(&mut l, "a.scraft"));
-        assert_eq!(l, ["a.scraft", "b.scraft"]);
+        assert!(note(&mut l, "a.orion"));
+        assert!(note(&mut l, "b.orion"));
+        assert!(!note(&mut l, "b.orion"), "already at the front");
+        assert!(note(&mut l, "a.orion"));
+        assert_eq!(l, ["a.orion", "b.orion"]);
         for i in 0..20 {
-            note(&mut l, &format!("{i}.scraft"));
+            note(&mut l, &format!("{i}.orion"));
         }
         assert_eq!(l.len(), MAX_RECENT);
-        assert_eq!(l.first().map(String::as_str), Some("19.scraft"));
+        assert_eq!(l.first().map(String::as_str), Some("19.orion"));
         assert!(!note(&mut l, ""), "an empty path is never recorded");
     }
 
     #[test]
     fn windows_paths_match_regardless_of_case_and_separator() {
-        let mut l = vec![r"C:\Songs\Mix.scraft".to_string()];
-        note(&mut l, "c:/songs/mix.scraft");
+        let mut l = vec![r"C:\Songs\Mix.orion".to_string()];
+        note(&mut l, "c:/songs/mix.orion");
         assert_eq!(l.len(), if cfg!(windows) { 1 } else { 2 });
     }
 
     #[test]
     fn label_names_the_session_and_its_folder() {
-        assert_eq!(label("/x/on the mob/on the mob.scraft"), "on the mob  —  on the mob");
-        assert_eq!(label("solo.scraft"), "solo");
+        assert_eq!(label("/x/on the mob/on the mob.orion"), "on the mob  —  on the mob");
+        assert_eq!(label("solo.orion"), "solo");
     }
 
     #[test]
@@ -212,7 +212,7 @@ mod tests {
     /// Cutting it tells the host to save, so the file is corrected without waiting for a clean exit.
     #[test]
     fn an_oversized_saved_list_is_capped_on_the_first_frame() {
-        let paths = |count: usize| (0..count).map(|i| format!("{i}.scraft")).collect::<Vec<_>>();
+        let paths = |count: usize| (0..count).map(|i| format!("{i}.orion")).collect::<Vec<_>>();
         for (saved, kept) in [(1000, MAX_RECENT), (MAX_RECENT + 1, MAX_RECENT), (MAX_RECENT, MAX_RECENT), (3, 3), (0, 0)] {
             let mut app = SoundApp::new(orion_engine::Engine::default(), None, crate::Services::default());
             app.ui = serde_json::from_value(json!({"recent_sessions": paths(saved)})).unwrap();

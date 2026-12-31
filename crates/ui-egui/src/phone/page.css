@@ -25,6 +25,11 @@ header button[data-do=clear_solos] { margin-left: auto; background: var(--solo);
 #at { font-size: 17px; font-variant-numeric: tabular-nums; margin-left: 6px; white-space: nowrap; }
 #session { color: var(--dim); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; margin-left: 6px; }
 
+.musician header button, .musician .solo, .musician .arm { display: none !important; }
+.musician .keys { grid-template-columns: 1fr; }
+.musician #session { order: -1; color: var(--text); font-size: 17px; font-weight: 600; margin-left: 4px; }
+.musician #at { margin-left: auto; color: var(--dim); }
+#missing { margin: auto; padding: 24px; max-width: 320px; text-align: center; line-height: 1.5; }
 #strips { flex: 1; min-height: 0; display: flex; gap: 1px; overflow-x: auto; overflow-y: hidden; overscroll-behavior: contain; padding: 0 env(safe-area-inset-right) 0 env(safe-area-inset-left); scrollbar-width: none; }
 #strips::-webkit-scrollbar { display: none; }
 .strip { flex: 0 0 78px; display: flex; flex-direction: column; background: var(--strip); min-height: 0; }

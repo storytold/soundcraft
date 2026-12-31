@@ -3,7 +3,7 @@
 use crate::theme::{Tokens, mono};
 use crate::{RECORD_OFFSET_LIMIT, SoundApp};
 use egui::{Color32, Sense, vec2};
-use orion_model::{AutomationMode, ClipContent, SESSION_EXTENSION};
+use orion_model::{AutomationMode, ClipContent, SESSION_EXTENSIONS};
 use orion_playback::AudioConfig;
 use orion_playback::devices::{AudioSystem, DeviceInfo, open_name};
 use serde_json::{Value, json};
@@ -467,7 +467,11 @@ fn read_workspace(dir: &str) -> WorkspaceRead {
         }
         let is_dir = e.file_type().is_ok_and(|t| t.is_dir());
         let ext = path.extension().and_then(std::ffi::OsStr::to_str).unwrap_or("").to_ascii_lowercase();
-        if is_dir || craft_audio::DECODE_EXTENSIONS.contains(&ext.as_str()) || ["mid", "midi", SESSION_EXTENSION].contains(&ext.as_str()) {
+        if is_dir
+            || craft_audio::DECODE_EXTENSIONS.contains(&ext.as_str())
+            || ["mid", "midi"].contains(&ext.as_str())
+            || SESSION_EXTENSIONS.contains(&ext.as_str())
+        {
             entries.push((path, name, is_dir));
         }
     }

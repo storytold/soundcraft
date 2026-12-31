@@ -793,7 +793,7 @@ fn a_send_targets_an_output_path() {
 
     let dir = std::env::temp_dir().join(format!("sc-send-output-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("sends.scraft");
+    let path = dir.join("sends.orion");
     crate::io::save_session(&mut e, &path.to_string_lossy()).unwrap();
     let mut reopened = Engine::default();
     reopened.execute("session.open", &json!({"path": path.to_string_lossy()})).unwrap();
@@ -3584,7 +3584,7 @@ fn a_sidechain_follows_its_tracks_into_another_session_and_through_a_commit() {
     use orion_mix::KeySource;
     let dir = std::env::temp_dir().join(format!("sc-insert-key-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("donor.scraft").to_string_lossy().into_owned();
+    let path = dir.join("donor.orion").to_string_lossy().into_owned();
     let mut donor = crate::demo::demo_engine();
     donor.execute("mix.insert", &json!({"track": "Keys", "slot": 0, "plugin": "compressor"})).unwrap();
     donor.execute("mix.insert_key", &json!({"track": "Keys", "slot": 0, "source_track": "Kick"})).unwrap();

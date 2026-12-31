@@ -1,6 +1,6 @@
 # craft-scraft-format
 
-The native Orion-Studio session document, `.scraft` JSON schema and typed reader/writer. `Session`
+The native Orion-Studio session document, `.orion` JSON schema and typed reader/writer. `Session`
 and its nested types are the wire representation; the library checks `format_version` before
 parsing, deserializes the document directly (without building a `serde_json::Value` tree), then
 sanitizes and validates the resulting session. `Session::to_json` writes the same pretty JSON

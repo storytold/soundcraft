@@ -147,14 +147,14 @@ fn unknown_subcommand_is_a_usage_error() {
 #[test]
 fn every_subcommand_has_help_listing_its_arguments() {
     let engine = [
-        "--in <S.scraft>",
+        "--in <S.orion>",
         "--demo",
         "--sample",
         "--bounce <OUT>",
         "--replace",
         "--start <T>",
         "--end <T>",
-        "--save <S.scraft>",
+        "--save <S.orion>",
         "--inspect",
         "--compact",
         "--in-place",
@@ -200,8 +200,7 @@ fn help_wins_over_a_mistake_before_it() {
 
 #[test]
 fn run_and_script_value_flags_without_a_value_are_usage_errors() {
-    for (flag, name) in [("--cmd", "ID[=JSON]"), ("--in", "S.scraft"), ("--save", "S.scraft"), ("--bounce", "OUT"), ("--start", "T"), ("--end", "T")]
-    {
+    for (flag, name) in [("--cmd", "ID[=JSON]"), ("--in", "S.orion"), ("--save", "S.orion"), ("--bounce", "OUT"), ("--start", "T"), ("--end", "T")] {
         let message = format!("a value is required for '{flag} <{name}>' but none was supplied");
         assert_usage_error(&invoke(&["run", flag]), &message);
         if flag != "--cmd" {
@@ -340,8 +339,8 @@ fn run_command_failures() {
         &invoke(&["run", "--cmd", "window.plugin"]),
         "window.plugin: `window.plugin` is not available: it needs the open Orion-Studio window: run it through `orion-cli app` while Orion-Studio is open",
     );
-    assert_fails(&invoke(&["run", "--in", "nope.scraft"]), &format!("nope.scraft: {}", not_found()));
-    assert_fails(&invoke(&["run", "--in=nope.scraft"]), &format!("nope.scraft: {}", not_found()));
+    assert_fails(&invoke(&["run", "--in", "nope.orion"]), &format!("nope.orion: {}", not_found()));
+    assert_fails(&invoke(&["run", "--in=nope.orion"]), &format!("nope.orion: {}", not_found()));
 }
 
 /// Relations and typed values are checked by clap: exit 2, the message names the flag, and nothing runs.
@@ -352,8 +351,8 @@ fn flag_relations_and_typed_values_are_usage_errors() {
         (&["convert", "in.wav", "o.wav", "--rate", "0"], "invalid value '0' for '--rate <HZ>'"),
         (&["convert", "in.wav", "o.wav", "--rate=abc"], "invalid value 'abc' for '--rate <HZ>'"),
         (&["convert", "in.wav", "o.wav", "--bit-depth", "8"], "invalid value '8' for '--bit-depth <16|24|32f>'"),
-        (&["run", "--in", "s.scraft", "--demo"], "the argument '--in <S.scraft>' cannot be used with '--demo'"),
-        (&["script", "s.txt", "--in", "s.scraft", "--sample"], "the argument '--in <S.scraft>' cannot be used with '--demo'"),
+        (&["run", "--in", "s.orion", "--demo"], "the argument '--in <S.orion>' cannot be used with '--demo'"),
+        (&["script", "s.txt", "--in", "s.orion", "--sample"], "the argument '--in <S.orion>' cannot be used with '--demo'"),
         (&["run", "--start", "1"], "the following required arguments were not provided:\n  --bounce <OUT>"),
         (&["script", "s.txt", "--end", "1"], "the following required arguments were not provided:\n  --bounce <OUT>"),
         (&["run", "--bounce", "b.wav", "--start", ""], "invalid value '' for '--start <T>'"),

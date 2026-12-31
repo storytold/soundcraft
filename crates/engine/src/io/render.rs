@@ -551,7 +551,7 @@ mod name_tests {
     fn audio_of_a_track_named_like_a_device_opens_again() {
         let dir = std::env::temp_dir().join(format!("orion-device-names-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let path = dir.join("Song.scraft");
+        let path = dir.join("Song.orion");
         let mut s = Session::default();
         let names = ["AUX", "con", "Aux.L", "COM1", "Auxiliary"];
         for name in names {
@@ -572,7 +572,7 @@ mod name_tests {
     fn audio_with_a_name_too_long_for_a_file_opens_again() {
         let dir = std::env::temp_dir().join(format!("orion-long-names-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let path = dir.join("Song.scraft");
+        let path = dir.join("Song.orion");
         let mut s = Session::default();
         // There is room for 83 kana and `.wav`, but not for a number too. The last two differ in what is cut off.
         let kana = |n: usize| "か".repeat(n);
@@ -844,7 +844,7 @@ mod long_render_tests {
         }
 
         fn session(&self, name: &str) -> String {
-            self.0.join(name).join(format!("{name}.scraft")).to_string_lossy().into_owned()
+            self.0.join(name).join(format!("{name}.orion")).to_string_lossy().into_owned()
         }
 
         fn audio_files(&self, name: &str) -> Vec<std::path::PathBuf> {

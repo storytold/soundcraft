@@ -506,6 +506,21 @@ impl SendSlot {
     }
 }
 
+/// What makes an aux track the mix in a musician's headphones: it reads the bus that the tracks send to for them, and plays
+/// on their pair of outputs.
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct Headphones {
+    /// The metronome in them, beside the track's own fader. -144 is silent.
+    pub click_db: f32,
+}
+
+impl Default for Headphones {
+    fn default() -> Self {
+        Headphones { click_db: 0.0 }
+    }
+}
+
 /// The channel strip.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Mixer {
@@ -538,6 +553,9 @@ pub struct Mixer {
     /// Surround panner, used when the output is multichannel (None = the stereo pan to L/R).
     #[serde(default)]
     pub surround: Option<SurroundPan>,
+    /// Set for an aux track that is a musician's headphone mix.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub headphones: Option<Headphones>,
 }
 
 impl Mixer {
@@ -553,6 +571,7 @@ impl Mixer {
             mute: false,
             solo: false,
             solo_safe: false,
+            headphones: None,
             record_arm: false,
             input_monitor: false,
             phase_invert: false,

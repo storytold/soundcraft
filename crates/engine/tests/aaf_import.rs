@@ -82,7 +82,7 @@ fn empty_session_adopts_source_clock_and_save_collects_the_whole_source() {
     e.execute("file.import_aaf", &f.params).unwrap();
     assert_eq!(e.session().timecode_start, 172800000);
     assert_eq!(e.session().tracks[0].clips()[0].start, 48000);
-    let dest = f.dir.join("Saved/session.scraft");
+    let dest = f.dir.join("Saved/session.orion");
     orion_engine::io::save_session(&mut e, &dest.to_string_lossy()).unwrap();
     let file = f.dir.join("Saved").join(&e.session().sources[0].path);
     let info = craft_audio::probe(&std::fs::read(file).unwrap(), Some("wav")).unwrap();
@@ -2301,7 +2301,7 @@ fn direct_mxf_conflict_survives_save_and_reopen_until_resolved() {
     let import = json!({"plan": preview["plan"], "media_dir": args["media_dir"], "selected": [0]});
     let report = e.execute("file.import_aaf", &import).unwrap();
     assert!(report["offline"].to_string().contains("conflict"), "{report}");
-    let session = json!({"path": f.dir.join("conflict.scraft")});
+    let session = json!({"path": f.dir.join("conflict.orion")});
     e.execute("session.save", &session).unwrap();
     let mut without_catalog = Engine::default();
     without_catalog.execute("session.open", &session).unwrap();
@@ -2344,7 +2344,7 @@ fn mxf_recordings_are_found_by_file_package_and_missing_ones_come_online_later()
     let aaf = dir.join("Separate mono.aaf");
     let recording = recordings(&f);
     let (first, second) = (recording(0, 1), recording(1, -1));
-    let (stage, media, turnover) = (dir.join("Stage"), dir.join("Media"), dir.join("turnover.scraft"));
+    let (stage, media, turnover) = (dir.join("Stage"), dir.join("Media"), dir.join("turnover.orion"));
     fs::create_dir(&stage).unwrap();
     fs::create_dir(&media).unwrap();
     // The first recording holds the file name of the second.
@@ -2455,7 +2455,7 @@ fn long_opatom_conflict_requires_resolution_before_streaming() {
         assert!(orion_mix::source_span(audio, 0, 1).unwrap()[0][0] > 0.0);
     };
     check(&e);
-    let saved = json!({"path":dir.join("resolved.scraft")});
+    let saved = json!({"path":dir.join("resolved.orion")});
     e.execute("session.save", &saved).unwrap();
     drop(e);
     let mut reopened = Engine::default();
@@ -2496,7 +2496,7 @@ fn long_opatom_turnover_streams_across_save_and_reopen() {
         }
     };
     check(&e);
-    let session = json!({"path": f.dir.join("Long.scraft")});
+    let session = json!({"path": f.dir.join("Long.orion")});
     e.execute("session.save", &session).unwrap();
     drop(e);
     let mut reopened = Engine::default();
@@ -2560,7 +2560,7 @@ fn split_folder_conflict_stays_offline_across_refresh_and_reopen() {
     offline(&e);
     e.execute("media.refresh", &json!({})).unwrap();
     offline(&e);
-    let session = json!({"path":f.dir.join("split.scraft")});
+    let session = json!({"path":f.dir.join("split.orion")});
     e.execute("session.save", &session).unwrap();
     for defer in [false, true] {
         e.defer_catalog = defer;
@@ -2587,7 +2587,7 @@ fn foreign_mxf_hint_recovers_by_package_on_open_and_refresh() {
     // A Windows drive on Unix, or a macOS filename with a colon on Windows.
     let hint = if cfg!(windows) { "/Volumes/Reel/09:15/take.mxf" } else { r"C:\Recordings\take.mxf" };
     e.session_mut().sources[0].path = hint.into();
-    let session = json!({"path": f.dir.join("foreign.scraft")});
+    let session = json!({"path": f.dir.join("foreign.orion")});
     e.execute("session.save", &session).unwrap();
     let media = f.dir.join("Media");
     let correct = std::fs::read(media.join("Dialogue.A1.mxf")).unwrap();
@@ -2629,8 +2629,8 @@ fn a_session_with_a_foreign_mxf_hint_is_saved_to_another_folder() {
     };
     for (i, hint) in hints.iter().enumerate() {
         e.session_mut().sources[0].path = (*hint).into();
-        e.execute("session.save", &json!({"path": f.dir.join(format!("first{i}.scraft"))})).unwrap();
-        let moved = json!({"path": f.dir.join(format!("elsewhere{i}/second.scraft"))});
+        e.execute("session.save", &json!({"path": f.dir.join(format!("first{i}.orion"))})).unwrap();
+        let moved = json!({"path": f.dir.join(format!("elsewhere{i}/second.orion"))});
         e.execute("session.save", &moved).unwrap_or_else(|err| panic!("{hint}: {err}"));
         let mut reader = Engine::default();
         reader.execute("session.open", &moved).unwrap();
@@ -2638,25 +2638,25 @@ fn a_session_with_a_foreign_mxf_hint_is_saved_to_another_folder() {
         assert_eq!(reader.session().tracks[0].clips().len(), e.session().tracks[0].clips().len());
     }
     // A path from the old session's folder still leads to the same file.
-    e.execute("session.save", &json!({"path": f.dir.join("third.scraft")})).unwrap();
+    e.execute("session.save", &json!({"path": f.dir.join("third.orion")})).unwrap();
     e.session_mut().sources[0].path = "Media/take.mxf".into();
-    e.execute("session.save", &json!({"path": f.dir.join("elsewhere0/third.scraft")})).unwrap();
+    e.execute("session.save", &json!({"path": f.dir.join("elsewhere0/third.orion")})).unwrap();
     let kept = std::path::absolute(f.dir.join("Media").join("take.mxf")).unwrap();
     assert_eq!(std::path::Path::new(&e.session().sources[0].path), kept);
     // From the top of the old session's drive: saving on another drive must not move it there.
     #[cfg(windows)]
     {
-        e.execute("session.save", &json!({"path": f.dir.join("fourth.scraft")})).unwrap();
+        e.execute("session.save", &json!({"path": f.dir.join("fourth.orion")})).unwrap();
         e.session_mut().sources[0].path = r"\Media\take.mxf".into();
-        e.execute("session.save", &json!({"path": f.dir.join("elsewhere0/fourth.scraft")})).unwrap();
+        e.execute("session.save", &json!({"path": f.dir.join("elsewhere0/fourth.orion")})).unwrap();
         let kept = std::path::absolute(&f.dir).unwrap().ancestors().last().unwrap().join(r"Media\take.mxf");
         assert_eq!(std::path::Path::new(&e.session().sources[0].path), kept);
     }
     // One that names no file from the old folder could name one from the new folder.
-    e.execute("session.save", &json!({"path": f.dir.join("fifth.scraft")})).unwrap();
+    e.execute("session.save", &json!({"path": f.dir.join("fifth.orion")})).unwrap();
     let climbs = "../".repeat(f.dir.components().count() + 1) + "take.mxf";
     e.session_mut().sources[0].path = climbs;
-    let deeper = f.dir.join("elsewhere0/a/b/c/fifth.scraft");
+    let deeper = f.dir.join("elsewhere0/a/b/c/fifth.orion");
     assert!(e.execute("session.save", &json!({"path": deeper})).is_err());
     assert!(!deeper.exists());
 }

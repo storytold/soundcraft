@@ -772,14 +772,14 @@ mod tests {
     fn an_unresolvable_settings_folder_denies_every_write() {
         let (base, roots) = folders("settings-unresolvable");
         let guarded = AutomationRoots::denying_writes_in(&roots, Path::new(""));
-        let e = guarded.check(s(base.join("out/new.scraft")), Access::Write).unwrap_err();
+        let e = guarded.check(s(base.join("out/new.orion")), Access::Write).unwrap_err();
         assert!(e.contains("write authority is absent"), "{e}");
-        assert_eq!(guarded.check(s(base.join("in/a.scraft")), Access::Read), Ok(()));
+        assert_eq!(guarded.check(s(base.join("in/a.orion")), Access::Read), Ok(()));
         // A settings folder that resolves still only denies writes inside it.
         let settings = base.join("out/settings");
         std::fs::create_dir_all(&settings).unwrap();
         let guarded = AutomationRoots::denying_writes_in(&roots, &settings);
-        assert_eq!(guarded.check(s(base.join("out/new.scraft")), Access::Write), Ok(()));
+        assert_eq!(guarded.check(s(base.join("out/new.orion")), Access::Write), Ok(()));
         assert!(guarded.check(s(settings.join("agents.json")), Access::Write).is_err());
         let _ = std::fs::remove_dir_all(base);
     }
@@ -823,12 +823,12 @@ mod tests {
         }
         let local = AutomationRoots::local();
         for access in [Access::Read, Access::Write] {
-            let e = local.check(s(alias.join("x.scraft")), access).unwrap_err();
+            let e = local.check(s(alias.join("x.orion")), access).unwrap_err();
             assert!(e.contains("UNC paths are refused"), "{e}");
-            assert_eq!(local.check(s(base.join("in/a.scraft")), access), Ok(()));
+            assert_eq!(local.check(s(base.join("in/a.orion")), access), Ok(()));
         }
         // A name Windows trims is refused as written: it could hide such a link from the walk.
-        let e = local.check(s(base.join("in").join("remote ").join("x.scraft")), Access::Read).unwrap_err();
+        let e = local.check(s(base.join("in").join("remote ").join("x.orion")), Access::Read).unwrap_err();
         assert!(e.contains("a name Windows trims"), "{e}");
         let _ = std::fs::remove_dir(&alias);
         let _ = std::fs::remove_dir_all(base);
@@ -888,7 +888,7 @@ mod tests {
     fn a_settings_folder_on_another_share_leaves_the_write_roots() {
         let (base, roots) = folders("settings-share");
         let guarded = AutomationRoots::denying_writes_in(&roots, Path::new(r"\\203.0.113.5\s\settings"));
-        assert_eq!(guarded.check(s(base.join("out/new.scraft")), Access::Write), Ok(()));
+        assert_eq!(guarded.check(s(base.join("out/new.orion")), Access::Write), Ok(()));
         let _ = std::fs::remove_dir_all(base);
     }
 
@@ -899,8 +899,8 @@ mod tests {
         for d in ["in/sub", "out", "outside", "in2"] {
             std::fs::create_dir_all(base.join(d)).unwrap();
         }
-        std::fs::write(base.join("in/a.scraft"), "x").unwrap();
-        std::fs::write(base.join("outside/secret.scraft"), "x").unwrap();
+        std::fs::write(base.join("in/a.orion"), "x").unwrap();
+        std::fs::write(base.join("outside/secret.orion"), "x").unwrap();
         let roots = AutomationRoots::new(&[&base.join("in")], &[&base.join("out")]).unwrap().unwrap();
         (base, roots)
     }
@@ -912,14 +912,14 @@ mod tests {
     #[test]
     fn paths_inside_the_roots_pass_and_others_dont() {
         let (base, roots) = folders("inside");
-        assert_eq!(roots.check(s(base.join("in/a.scraft")), Access::Read), Ok(()));
+        assert_eq!(roots.check(s(base.join("in/a.orion")), Access::Read), Ok(()));
         assert_eq!(roots.check(s(base.join("in")), Access::Read), Ok(()), "the root itself");
-        assert_eq!(roots.check(s(base.join("in/sub/new.scraft")), Access::Read), Ok(()), "missing files are checked by their folder");
+        assert_eq!(roots.check(s(base.join("in/sub/new.orion")), Access::Read), Ok(()), "missing files are checked by their folder");
         assert_eq!(roots.check(s(base.join("out/new/deeper/x.wav")), Access::Write), Ok(()), "and by their nearest folder");
-        let e = roots.check(s(base.join("outside/secret.scraft")), Access::Read).unwrap_err();
+        let e = roots.check(s(base.join("outside/secret.orion")), Access::Read).unwrap_err();
         assert!(e.starts_with("automation path rejected: outside the read root"), "{e}");
         // Read and write access are separate.
-        let e = roots.check(s(base.join("in/a.scraft")), Access::Write).unwrap_err();
+        let e = roots.check(s(base.join("in/a.orion")), Access::Write).unwrap_err();
         assert!(e.contains("outside the write root"), "{e}");
         assert!(roots.check(s(base.join("out/x.wav")), Access::Read).unwrap_err().contains("outside the read root"));
         let _ = std::fs::remove_dir_all(base);
@@ -928,9 +928,9 @@ mod tests {
     #[test]
     fn a_sibling_with_the_same_prefix_is_outside() {
         let (base, roots) = folders("prefix");
-        std::fs::write(base.join("in2/b.scraft"), "x").unwrap();
-        assert!(roots.check(s(base.join("in2/b.scraft")), Access::Read).is_err(), "in2 is not inside in");
-        assert!(roots.check(format!("{}2/c.scraft", s(base.join("in"))), Access::Read).is_err());
+        std::fs::write(base.join("in2/b.orion"), "x").unwrap();
+        assert!(roots.check(s(base.join("in2/b.orion")), Access::Read).is_err(), "in2 is not inside in");
+        assert!(roots.check(format!("{}2/c.orion", s(base.join("in"))), Access::Read).is_err());
         let _ = std::fs::remove_dir_all(base);
     }
 
@@ -938,11 +938,11 @@ mod tests {
     fn parent_traversal_is_resolved_or_refused() {
         let (base, roots) = folders("dotdot");
         let sep = std::path::MAIN_SEPARATOR;
-        let up = format!("{}{sep}..{sep}outside{sep}secret.scraft", s(base.join("in")));
+        let up = format!("{}{sep}..{sep}outside{sep}secret.orion", s(base.join("in")));
         assert!(roots.check(up, Access::Read).unwrap_err().contains("outside the read root"), "`..` out of the root");
-        let back = format!("{}{sep}..{sep}a.scraft", s(base.join("in/sub")));
+        let back = format!("{}{sep}..{sep}a.orion", s(base.join("in/sub")));
         assert_eq!(roots.check(back, Access::Read), Ok(()), "`..` that stays inside");
-        let missing = format!("{}{sep}nope{sep}..{sep}..{sep}outside{sep}x.scraft", s(base.join("out")));
+        let missing = format!("{}{sep}nope{sep}..{sep}..{sep}outside{sep}x.orion", s(base.join("out")));
         let e = roots.check(missing, Access::Write).unwrap_err();
         // Windows resolves `..` by name first (so does opening the file there): then it's outside.
         assert!(e.contains("parent traversal below a folder that doesn't exist") || e.contains("outside the write root"), "{e}");
@@ -953,7 +953,7 @@ mod tests {
     fn relative_paths_resolve_against_the_working_directory() {
         let (base, roots) = folders("relative");
         // The tests' working directory is the crate's folder: not inside the roots.
-        assert!(roots.check("a.scraft", Access::Read).unwrap_err().contains("outside the read root"));
+        assert!(roots.check("a.orion", Access::Read).unwrap_err().contains("outside the read root"));
         assert!(roots.check("", Access::Read).unwrap_err().contains("path is empty"));
         let _ = std::fs::remove_dir_all(base);
     }
@@ -963,7 +963,7 @@ mod tests {
         let (base, _) = folders("missing");
         let e = AutomationRoots::new(&[&base.join("nope")], &[]).unwrap_err().to_string();
         assert!(e.starts_with("cannot open the automation read root"), "{e}");
-        let e = AutomationRoots::new(&[], &[&base.join("in/a.scraft")]).unwrap_err().to_string();
+        let e = AutomationRoots::new(&[], &[&base.join("in/a.orion")]).unwrap_err().to_string();
         assert!(
             e.starts_with("cannot open the automation write root")
                 && e.ends_with(&std::io::Error::from(std::io::ErrorKind::NotADirectory).to_string()),
@@ -973,7 +973,7 @@ mod tests {
         assert!(AutomationRoots::new(&[], &[]).unwrap().is_none());
         // One root alone grants only its own access.
         let read_only = AutomationRoots::new(&[&base.join("in")], &[]).unwrap().unwrap();
-        let e = read_only.check(s(base.join("in/x.scraft")), Access::Write).unwrap_err();
+        let e = read_only.check(s(base.join("in/x.orion")), Access::Write).unwrap_err();
         assert!(e.contains("write authority is absent"), "{e}");
         let _ = std::fs::remove_dir_all(base);
     }
@@ -992,25 +992,25 @@ mod tests {
         #[cfg(not(any(unix, windows)))]
         let made = |_: &Path, _: &Path| false;
         // Windows needs Developer Mode or elevation to make links: nothing to test without them.
-        if !made(&base.join("outside/secret.scraft"), &base.join("in/leak.scraft")) {
+        if !made(&base.join("outside/secret.orion"), &base.join("in/leak.orion")) {
             eprintln!("skipped: symbolic links can't be made here");
             let _ = std::fs::remove_dir_all(base);
             return;
         }
-        assert!(roots.check(s(base.join("in/leak.scraft")), Access::Read).unwrap_err().contains("outside the read root"), "a file link out");
+        assert!(roots.check(s(base.join("in/leak.orion")), Access::Read).unwrap_err().contains("outside the read root"), "a file link out");
         assert!(made(&base.join("outside"), &base.join("out/away")));
         let e = roots.check(s(base.join("out/away/new.wav")), Access::Write).unwrap_err();
         assert!(e.contains("outside the write root"), "a folder link out: {e}");
-        assert!(made(&base.join("outside/gone.scraft"), &base.join("out/dangling.wav")));
+        assert!(made(&base.join("outside/gone.orion"), &base.join("out/dangling.wav")));
         let e = roots.check(s(base.join("out/dangling.wav")), Access::Write).unwrap_err();
         assert!(e.contains("a link that leads nowhere"), "writing would create the file outside: {e}");
         // A link to a folder inside the root stays inside.
         assert!(made(&base.join("in/sub"), &base.join("in/alias")));
-        assert_eq!(roots.check(s(base.join("in/alias/x.scraft")), Access::Read), Ok(()));
+        assert_eq!(roots.check(s(base.join("in/alias/x.orion")), Access::Read), Ok(()));
         // A root given through a link is the folder it leads to.
         assert!(made(&base.join("in"), &base.join("in-link")));
         let linked = AutomationRoots::new(&[&base.join("in-link")], &[]).unwrap().unwrap();
-        assert_eq!(linked.check(s(base.join("in/a.scraft")), Access::Read), Ok(()));
+        assert_eq!(linked.check(s(base.join("in/a.orion")), Access::Read), Ok(()));
         let _ = std::fs::remove_dir_all(base);
     }
 
@@ -1020,28 +1020,28 @@ mod tests {
     fn several_roots_of_a_kind_each_grant_their_access() {
         let (base, _) = folders("several");
         std::fs::create_dir_all(base.join("out2")).unwrap();
-        std::fs::write(base.join("in2/b.scraft"), "x").unwrap();
-        std::fs::write(base.join("parent.scraft"), "x").unwrap();
+        std::fs::write(base.join("in2/b.orion"), "x").unwrap();
+        std::fs::write(base.join("parent.orion"), "x").unwrap();
         let roots = AutomationRoots::new(&[&base.join("in"), &base.join("in2")], &[&base.join("out"), &base.join("out2")]).unwrap().unwrap();
-        assert_eq!(roots.check(s(base.join("in/a.scraft")), Access::Read), Ok(()));
-        assert_eq!(roots.check(s(base.join("in2/b.scraft")), Access::Read), Ok(()));
-        let e = roots.check(s(base.join("outside/secret.scraft")), Access::Read).unwrap_err();
+        assert_eq!(roots.check(s(base.join("in/a.orion")), Access::Read), Ok(()));
+        assert_eq!(roots.check(s(base.join("in2/b.orion")), Access::Read), Ok(()));
+        let e = roots.check(s(base.join("outside/secret.orion")), Access::Read).unwrap_err();
         assert!(e.starts_with("automation path rejected: outside the read roots ") && e.contains(", "), "{e}");
         // Two sibling roots don't make their parent a root.
-        assert!(roots.check(s(base.join("parent.scraft")), Access::Read).unwrap_err().contains("outside the read roots"));
+        assert!(roots.check(s(base.join("parent.orion")), Access::Read).unwrap_err().contains("outside the read roots"));
         assert!(roots.check(s(base.clone()), Access::Read).is_err());
         assert_eq!(roots.check(s(base.join("out/x.wav")), Access::Write), Ok(()));
         assert_eq!(roots.check(s(base.join("out2/new/x.wav")), Access::Write), Ok(()));
         assert!(roots.check(s(base.join("outside/x.wav")), Access::Write).unwrap_err().contains("outside the write roots"));
         assert!(roots.check(s(base.join("x.wav")), Access::Write).is_err());
-        assert!(roots.check(s(base.join("in2/b.scraft")), Access::Write).is_err());
+        assert!(roots.check(s(base.join("in2/b.orion")), Access::Write).is_err());
         assert!(roots.check(s(base.join("out2/x.wav")), Access::Read).is_err());
         // `..` out of one root is outside, also when it lands next to another root.
         let sep = std::path::MAIN_SEPARATOR;
-        let up = format!("{}{sep}..{sep}outside{sep}secret.scraft", s(base.join("in2")));
+        let up = format!("{}{sep}..{sep}outside{sep}secret.orion", s(base.join("in2")));
         assert!(roots.check(up, Access::Read).is_err());
         // `..` from one root into another stays inside.
-        let across = format!("{}{sep}..{sep}in{sep}a.scraft", s(base.join("in2")));
+        let across = format!("{}{sep}..{sep}in{sep}a.orion", s(base.join("in2")));
         assert_eq!(roots.check(across, Access::Read), Ok(()));
         // A folder given twice (here once through `..`) counts once.
         let twice = AutomationRoots::new(&[&base.join("in"), &base.join("in/sub/..")], &[]).unwrap().unwrap();
@@ -1058,14 +1058,14 @@ mod tests {
     #[test]
     fn links_between_several_roots() {
         let (base, _) = folders("several-links");
-        std::fs::write(base.join("in2/b.scraft"), "x").unwrap();
-        std::os::unix::fs::symlink(base.join("in2/b.scraft"), base.join("in/to-in2.scraft")).unwrap();
-        std::os::unix::fs::symlink(base.join("outside/secret.scraft"), base.join("in2/leak.scraft")).unwrap();
+        std::fs::write(base.join("in2/b.orion"), "x").unwrap();
+        std::os::unix::fs::symlink(base.join("in2/b.orion"), base.join("in/to-in2.orion")).unwrap();
+        std::os::unix::fs::symlink(base.join("outside/secret.orion"), base.join("in2/leak.orion")).unwrap();
         std::os::unix::fs::symlink(&base, base.join("in2/up")).unwrap();
         let roots = AutomationRoots::new(&[&base.join("in"), &base.join("in2")], &[]).unwrap().unwrap();
-        assert_eq!(roots.check(s(base.join("in/to-in2.scraft")), Access::Read), Ok(()));
-        assert!(roots.check(s(base.join("in2/leak.scraft")), Access::Read).unwrap_err().contains("outside the read roots"));
-        assert!(roots.check(s(base.join("in2/up/outside/secret.scraft")), Access::Read).unwrap_err().contains("outside the read roots"));
+        assert_eq!(roots.check(s(base.join("in/to-in2.orion")), Access::Read), Ok(()));
+        assert!(roots.check(s(base.join("in2/leak.orion")), Access::Read).unwrap_err().contains("outside the read roots"));
+        assert!(roots.check(s(base.join("in2/up/outside/secret.orion")), Access::Read).unwrap_err().contains("outside the read roots"));
         let _ = std::fs::remove_dir_all(base);
     }
 
@@ -1073,9 +1073,9 @@ mod tests {
     #[test]
     fn windows_resolves_case_and_refuses_devices() {
         let (base, roots) = folders("case");
-        let upper = s(base.join("IN/a.scraft"));
+        let upper = s(base.join("IN/a.orion"));
         assert_eq!(roots.check(&upper, Access::Read), Ok(()), "{upper}");
-        assert_eq!(roots.check(s(base.join("In/Sub/New.scraft")), Access::Read), Ok(()));
+        assert_eq!(roots.check(s(base.join("In/Sub/New.orion")), Access::Read), Ok(()));
         let e = roots.check(s(base.join("out/NUL")), Access::Write).unwrap_err();
         assert!(e.contains("reserved device names"), "{e}");
         assert!(roots.check(s(base.join("out/com1.txt")), Access::Write).is_err());
@@ -1086,7 +1086,7 @@ mod tests {
     /// A path with no Windows prefix, a drive letter, and every path off Windows have no off-disk prefix to refuse.
     #[test]
     fn a_local_path_has_no_off_disk_prefix() {
-        for p in ["/home/me/a.scraft", "a.scraft", r"C:\Projects\a.scraft", r"\\?\C:\Projects\a.scraft"] {
+        for p in ["/home/me/a.orion", "a.orion", r"C:\Projects\a.orion", r"\\?\C:\Projects\a.orion"] {
             assert!(OffDisk::of(Path::new(p)).is_none(), "{p}");
             assert_eq!(refused_prefix(Path::new(p), &[]), None, "{p}");
         }
@@ -1100,17 +1100,17 @@ mod tests {
     fn a_network_path_is_refused_before_it_is_opened() {
         let (base, roots) = folders("unc");
         let paths = [
-            (r"\\203.0.113.5\s\x.scraft", "UNC"),
-            (r"\\?\UNC\203.0.113.5\s\x.scraft", "UNC"),
-            ("//203.0.113.5/s/x.scraft", "UNC"),
-            (r"\\host@SSL\share\x.scraft", "UNC"),
-            (r"\\host@SSL@443\share\x.scraft", "UNC"),
+            (r"\\203.0.113.5\s\x.orion", "UNC"),
+            (r"\\?\UNC\203.0.113.5\s\x.orion", "UNC"),
+            ("//203.0.113.5/s/x.orion", "UNC"),
+            (r"\\host@SSL\share\x.orion", "UNC"),
+            (r"\\host@SSL@443\share\x.orion", "UNC"),
             (r"\\203.0.113.5", "UNC"),
-            (r"\\\203.0.113.5\s\x.scraft", "UNC"),
+            (r"\\\203.0.113.5\s\x.orion", "UNC"),
             ("//203.0.113.5", "UNC"),
             (r"\\.\PhysicalDrive0", "device path"),
-            (r"\\?\GLOBALROOT\Device\Mup\203.0.113.5\s\x.scraft", "verbatim path"),
-            (r"\??\UNC\203.0.113.5\s\x.scraft", "device path"),
+            (r"\\?\GLOBALROOT\Device\Mup\203.0.113.5\s\x.orion", "verbatim path"),
+            (r"\??\UNC\203.0.113.5\s\x.orion", "device path"),
         ];
         for (p, kind) in paths {
             for access in [Access::Read, Access::Write] {
@@ -1120,9 +1120,9 @@ mod tests {
                 assert!(!e.contains("cannot resolve") && !e.to_ascii_lowercase().contains("os error"), "{p}: {e}");
             }
         }
-        let e = roots.check(s(base.join("outside/secret.scraft")), Access::Read).unwrap_err();
+        let e = roots.check(s(base.join("outside/secret.orion")), Access::Read).unwrap_err();
         assert!(e.contains("outside the read root"), "a local path is still judged by its folder: {e}");
-        let verbatim = format!(r"\\?\{}", s(base.join("in").join("a.scraft")));
+        let verbatim = format!(r"\\?\{}", s(base.join("in").join("a.orion")));
         assert_eq!(roots.check(&verbatim, Access::Read), Ok(()), "a verbatim disk path is a local path: {verbatim}");
         let _ = std::fs::remove_dir_all(base);
     }
@@ -1134,12 +1134,12 @@ mod tests {
         assert!(OffDisk::of(Path::new(r"\\?\Volume{00000000-0000-0000-0000-000000000000}\x")).is_none(), "a volume by GUID is local");
         assert!(OffDisk::of(Path::new(r"\\?\Volume{remote}\x")).is_some(), "a name that is not a GUID is not a volume");
         let share = [Path::new(r"\\?\UNC\FileServer\Projects\work")];
-        assert_eq!(refused_prefix(Path::new(r"\\fileserver\projects\a.scraft"), &share), None);
-        assert_eq!(refused_prefix(Path::new(r"\\?\UNC\FILESERVER\PROJECTS\a.scraft"), &share), None);
-        assert!(refused_prefix(Path::new(r"\\fileserver\secret\a.scraft"), &share).is_some(), "another share");
-        assert!(refused_prefix(Path::new(r"\\203.0.113.5\Projects\a.scraft"), &share).is_some(), "another server");
+        assert_eq!(refused_prefix(Path::new(r"\\fileserver\projects\a.orion"), &share), None);
+        assert_eq!(refused_prefix(Path::new(r"\\?\UNC\FILESERVER\PROJECTS\a.orion"), &share), None);
+        assert!(refused_prefix(Path::new(r"\\fileserver\secret\a.orion"), &share).is_some(), "another share");
+        assert!(refused_prefix(Path::new(r"\\203.0.113.5\Projects\a.orion"), &share).is_some(), "another server");
         let work = [Path::new(r"\\?\UNC\work\Projects\w")];
-        assert!(refused_prefix(Path::new("\\\\wor\u{212a}\\Projects\\a.scraft"), &work).is_some(), "U+212A is not k");
+        assert!(refused_prefix(Path::new("\\\\wor\u{212a}\\Projects\\a.orion"), &work).is_some(), "U+212A is not k");
         assert!(refused_prefix(Path::new(r"\\.\PhysicalDrive0"), &share).is_some(), "a share is not a device");
         let device = [Path::new(r"\\.\PhysicalDrive0")];
         assert!(refused_prefix(Path::new(r"\\.\PhysicalDrive0"), &device).is_some(), "a device is refused even when a root names it");
@@ -1157,7 +1157,7 @@ mod tests {
             let _ = std::fs::remove_dir_all(base);
             return;
         }
-        let e = roots.check(s(link.join("x.scraft")), Access::Read).unwrap_err();
+        let e = roots.check(s(link.join("x.orion")), Access::Read).unwrap_err();
         assert!(e.contains("UNC"), "{e}");
         assert!(!e.contains("cannot resolve") && !e.to_ascii_lowercase().contains("os error"), "{e}");
         let _ = std::fs::remove_dir_all(base);
@@ -1179,7 +1179,7 @@ mod tests {
                 return;
             }
         }
-        assert_eq!(roots.check(s(folder.join("l1").join("x.scraft")), Access::Read), Ok(()));
+        assert_eq!(roots.check(s(folder.join("l1").join("x.orion")), Access::Read), Ok(()));
         let _ = std::fs::remove_dir_all(base);
     }
 
@@ -1212,7 +1212,7 @@ mod tests {
             let _ = std::fs::remove_dir_all(base);
             return;
         }
-        let e = roots.check(s(link.join("x.scraft")), Access::Read).unwrap_err();
+        let e = roots.check(s(link.join("x.orion")), Access::Read).unwrap_err();
         assert!(e.contains("device path"), "{e}");
         assert!(!e.contains("cannot resolve") && !e.to_ascii_lowercase().contains("os error"), "{e}");
         let _ = std::fs::remove_dir_all(base);
@@ -1230,7 +1230,7 @@ mod tests {
             let _ = std::fs::remove_dir_all(base);
             return;
         }
-        let e = roots.check(s(link.join("x.scraft")), Access::Read).unwrap_err();
+        let e = roots.check(s(link.join("x.orion")), Access::Read).unwrap_err();
         assert!(e.contains("name Windows trims"), "{e}");
         assert!(!e.contains("cannot resolve") && !e.to_ascii_lowercase().contains("os error"), "{e}");
         let _ = std::fs::remove_dir_all(base);
@@ -1248,7 +1248,7 @@ mod tests {
             let _ = std::fs::remove_dir_all(base);
             return;
         }
-        let e = roots.check(s(link.join("x.scraft")), Access::Read).unwrap_err();
+        let e = roots.check(s(link.join("x.orion")), Access::Read).unwrap_err();
         assert!(e.contains("reserved device name"), "{e}");
         assert!(!e.contains("cannot resolve") && !e.to_ascii_lowercase().contains("os error"), "{e}");
         let _ = std::fs::remove_dir_all(base);
@@ -1303,7 +1303,7 @@ mod tests {
     #[test]
     fn a_path_with_a_name_windows_trims_is_refused() {
         let (base, roots) = folders("trimmed-path");
-        let e = roots.check(s(base.join("in").join("remote ").join("x.scraft")), Access::Read).unwrap_err();
+        let e = roots.check(s(base.join("in").join("remote ").join("x.orion")), Access::Read).unwrap_err();
         assert!(e.contains("name Windows trims"), "{e}");
         assert!(!e.contains("cannot resolve") && !e.to_ascii_lowercase().contains("os error"), "{e}");
         let _ = std::fs::remove_dir_all(base);
@@ -1322,7 +1322,7 @@ mod tests {
             return;
         }
         assert!(std::os::windows::fs::symlink_dir(r"missing\..\remote", &alias).is_ok());
-        let e = roots.check(s(alias.join("x.scraft")), Access::Read).unwrap_err();
+        let e = roots.check(s(alias.join("x.orion")), Access::Read).unwrap_err();
         assert!(e.contains("UNC"), "{e}");
         assert!(!e.contains("cannot resolve") && !e.to_ascii_lowercase().contains("os error"), "{e}");
         let _ = std::fs::remove_dir_all(base);
@@ -1334,15 +1334,15 @@ mod tests {
     #[test]
     fn a_link_to_a_network_path_is_refused_before_it_is_followed() {
         let (base, roots) = folders("unc-link");
-        let file_link = base.join("in/leak.scraft");
-        if std::os::windows::fs::symlink_file(r"\\203.0.113.5\s\x.scraft", &file_link).is_err() {
+        let file_link = base.join("in/leak.orion");
+        if std::os::windows::fs::symlink_file(r"\\203.0.113.5\s\x.orion", &file_link).is_err() {
             eprintln!("skipped: symbolic links can't be made here");
             let _ = std::fs::remove_dir_all(base);
             return;
         }
         let folder_link = base.join("in/folder-leak");
         assert!(std::os::windows::fs::symlink_dir(r"\\203.0.113.5\s", &folder_link).is_ok());
-        for path in [file_link, folder_link.join("x.scraft")] {
+        for path in [file_link, folder_link.join("x.orion")] {
             let e = roots.check(s(path.clone()), Access::Read).unwrap_err();
             assert!(e.contains("UNC"), "{}: {e}", path.display());
             assert!(!e.contains("cannot resolve") && !e.to_ascii_lowercase().contains("os error"), "{}: {e}", path.display());
@@ -1375,29 +1375,29 @@ mod tests {
         for d in ["Work/sub", "work"] {
             std::fs::create_dir_all(cs.join(d)).unwrap();
         }
-        std::fs::write(cs.join("Work/a.scraft"), "x").unwrap();
-        std::fs::write(cs.join("work/secret.scraft"), "x").unwrap();
+        std::fs::write(cs.join("Work/a.orion"), "x").unwrap();
+        std::fs::write(cs.join("work/secret.orion"), "x").unwrap();
         let roots = AutomationRoots::new(&[&cs.join("Work")], &[&cs.join("Work")]).unwrap().unwrap();
         for access in [Access::Read, Access::Write] {
-            assert_eq!(roots.check(s(cs.join("Work/a.scraft")), access), Ok(()));
-            assert_eq!(roots.check(s(cs.join("Work/sub/New.scraft")), access), Ok(()));
+            assert_eq!(roots.check(s(cs.join("Work/a.orion")), access), Ok(()));
+            assert_eq!(roots.check(s(cs.join("Work/sub/New.orion")), access), Ok(()));
             // The other folder exists, and so does a name no folder has: both are outside.
-            for outside in ["work/secret.scraft", "work/new.scraft", "WORK/new.scraft"] {
+            for outside in ["work/secret.orion", "work/new.orion", "WORK/new.orion"] {
                 let e = roots.check(s(cs.join(outside)), access).unwrap_err();
                 assert!(e.contains("outside the"), "{outside}: {e}");
             }
         }
         // A root on the lower-case folder grants that one only.
         let lower = AutomationRoots::new(&[&cs.join("work")], &[]).unwrap().unwrap();
-        assert_eq!(lower.check(s(cs.join("work/secret.scraft")), Access::Read), Ok(()));
-        assert!(lower.check(s(cs.join("Work/a.scraft")), Access::Read).is_err());
+        assert_eq!(lower.check(s(cs.join("work/secret.orion")), Access::Read), Ok(()));
+        assert!(lower.check(s(cs.join("Work/a.orion")), Access::Read).is_err());
         let _ = std::fs::remove_dir_all(base);
     }
 
     #[test]
     fn scopes_nest_and_stay_on_their_thread() {
         let (base, roots) = folders("scopes");
-        let outside = s(base.join("outside/secret.scraft"));
+        let outside = s(base.join("outside/secret.orion"));
         assert_eq!(check_read(&outside), Ok(()), "nothing is confined by default");
         confine(Some(&roots), || {
             assert!(check_read(&outside).is_err());
@@ -1418,10 +1418,10 @@ mod tests {
     /// Reserved device names are told with an extension, a colon and the superscript digits, and ordinary names are not.
     #[test]
     fn device_names() {
-        for d in ["CON", "nul", "Com1", "LPT9.txt", "aux.scraft", "NUL ", "COM¹", "Lpt²", "lpt³.txt", "COM1:", "nul:x"] {
+        for d in ["CON", "nul", "Com1", "LPT9.txt", "aux.orion", "NUL ", "COM¹", "Lpt²", "lpt³.txt", "COM1:", "nul:x"] {
             assert!(is_device_name(d), "{d}");
         }
-        for f in ["console", "com10", "COM0", "lpt", "a.scraft", "nul-x", "COM⁴", "com¹0", "console:x"] {
+        for f in ["console", "com10", "COM0", "lpt", "a.orion", "nul-x", "COM⁴", "com¹0", "console:x"] {
             assert!(!is_device_name(f), "{f}");
         }
     }

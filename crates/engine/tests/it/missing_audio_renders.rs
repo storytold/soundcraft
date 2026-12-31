@@ -18,7 +18,7 @@ fn with_missing_audio(dir: &Path) -> (Engine, u64, ClipId) {
     let source = io::add_source(s, "Take", buf, None, FileFormat::Wav);
     let id = s.new_clip_id();
     orion_engine::edit::place_clip(s, track, Clip::audio(id, "Take", source, 0, 0, 48_000));
-    let path = dir.join("Song.scraft");
+    let path = dir.join("Song.orion");
     io::save_session(&mut e, &path.to_string_lossy()).unwrap();
     std::fs::remove_file(dir.join("Audio Files/Take.wav")).unwrap();
     let mut e = Engine::default();

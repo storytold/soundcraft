@@ -7922,3 +7922,33 @@ fn a_surround_mix_is_listened_to_in_stereo_and_bounced_as_it_is() {
     let bounced = render_range(&s, Range::new(0, 2048), 512);
     assert!(bounced.len() == 6 && bounced[0][1000].abs() < 1e-3 && bounced[4][1000] > 0.4);
 }
+
+/// A musician hears the metronome as loud as they set it, and what their track sends, whatever the main fader and Mute do.
+#[test]
+fn a_headphone_mix_has_its_own_metronome_and_levels() {
+    let mut s = Session::default();
+    s.outputs.push(orion_model::OutputPath { name: "Out 3-4".into(), first_channel: 2, format: ChannelFormat::Stereo });
+    s.edit.click = true;
+    let bus = s.add_bus("Marie", ChannelFormat::Stereo);
+    let mix = s.add_track(TrackKind::Aux, ChannelFormat::Stereo, Some("Marie"));
+    let m = &mut s.track_mut(mix).unwrap().mixer;
+    (m.input, m.output, m.headphones) = (Route::Bus(bus), Route::Hardware("Out 3-4".into()), Some(orion_model::Headphones { click_db: -6.0206 }));
+    let play = |s: &Session, metronome: bool| {
+        let mut e = MixEngine::new(48_000.0, 512);
+        e.set_hardware_channels(4);
+        e.metronome = metronome;
+        e.clear_hardware_output(512);
+        let mut out = vec![vec![0.0; 512]; 2];
+        e.render(s, 0, 512, &mut out);
+        let peak = |c: &[f32]| c.iter().fold(0.0f32, |m, x| m.max(x.abs()));
+        (peak(&out[0]), e.hardware_output().iter().map(|c| peak(c)).collect::<Vec<_>>())
+    };
+    let (main, heard) = play(&s, true);
+    assert!(main > 0.1 && (heard[2] - main / 2.0).abs() < 0.001 && heard[3] == heard[2], "{main} {heard:?}");
+    assert_eq!(heard[..2], [0.0, 0.0]);
+    assert_eq!(play(&s, false).1, [0.0; 4]);
+    s.track_mut(mix).unwrap().mixer.volume_db = -6.0206;
+    assert!((play(&s, true).1[2] - main / 4.0).abs() < 0.001, "their own volume holds for it too");
+    s.track_mut(mix).unwrap().mixer.mute = true;
+    assert_eq!(play(&s, true).1, [0.0; 4]);
+}

@@ -1607,7 +1607,7 @@ mod tests {
             let dir = std::env::temp_dir().join(format!("orion-inputs-{inputs}-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&dir);
             let mut e = Engine::default();
-            e.execute("session.save_as", &json!({"path": dir.join("Song.scraft")})).unwrap();
+            e.execute("session.save_as", &json!({"path": dir.join("Song.orion")})).unwrap();
             // From the last input down: a mono track, a stereo one that starts on an even input, and so on.
             let (mut tracks, mut left) = (Vec::new(), inputs);
             while left > 0 {

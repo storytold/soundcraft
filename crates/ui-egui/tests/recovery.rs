@@ -38,7 +38,7 @@ fn eventually(done: impl Fn() -> bool) -> bool {
 
 fn autosaved(root: &Path) -> String {
     let folders = std::fs::read_dir(root).into_iter().flatten().flatten();
-    folders.map(|d| std::fs::read_to_string(d.path().join("session.scraft")).unwrap_or_default()).collect()
+    folders.map(|d| std::fs::read_to_string(d.path().join("session.orion")).unwrap_or_default()).collect()
 }
 
 fn launch(root: &Path) -> SoundApp {
@@ -53,7 +53,7 @@ fn an_exit_without_quit_offers_unsaved_changes_at_the_next_launch() {
     let _one = one_at_a_time();
     let dir = folder("recovery-quit");
     let root = dir.join("Autosave");
-    let path = dir.join("Song.scraft");
+    let path = dir.join("Song.orion");
     let mut first = launch(&root);
     first.run("session.save_as", json!({"path": path})).unwrap();
     // Leftovers are offered only when newer than their session file; on filesystems with coarse
@@ -210,7 +210,7 @@ fn recovering_says_that_a_file_may_be_cut_off() {
     let root = dir.join("Autosave");
     let mut first = launch(&root);
     first.engine = orion_engine::demo::demo_engine();
-    let path = dir.join("Song").join("Song.scraft");
+    let path = dir.join("Song").join("Song.orion");
     first.run("session.save_as", json!({"path": path})).unwrap();
     // The autosave must be newer than the session file, also with coarse timestamps (#579).
     let then = std::time::SystemTime::now() - std::time::Duration::from_secs(1);
@@ -457,7 +457,7 @@ fn recovering_keeps_a_folder_whose_audio_could_not_be_read() {
 fn launch_with_a_leftover(name: &str) -> (PathBuf, PathBuf, Harness<'static, SoundApp>) {
     let dir = folder(name);
     let root = dir.join("Autosave");
-    let path = dir.join("Song.scraft");
+    let path = dir.join("Song.orion");
     let mut first = launch(&root);
     first.run("session.save_as", json!({"path": path})).unwrap();
     let then = std::time::SystemTime::now() - std::time::Duration::from_secs(1);
@@ -684,7 +684,7 @@ fn the_plugin_that_was_running_at_a_crash_is_named_before_recovery_is_offered() 
     let second = Note { plugin: "Bad Delay".into(), format: "CLAP".into(), action: Action::SetUp };
     app.plugin_crash_notices = vec![note, second];
     // A session given at launch or dropped on the window may hold the same plugin.
-    let song = dir.join("Song.scraft");
+    let song = dir.join("Song.orion");
     let mut other = SoundApp::new(orion_engine::Engine::default(), None, Services::default());
     other.run("session.save_as", json!({"path": song})).unwrap();
     orion_ui_egui::dialogs::open_path(&mut app, &song);
@@ -733,7 +733,7 @@ fn a_session_opened_before_the_crash_notice_is_closed_stays_open() {
     let _one = one_at_a_time();
     let dir = folder("recovery-later-choice");
     let mut app = launch(&dir.join("Autosave"));
-    app.open_after_crash_notice = vec![(dir.join("Launch.scraft"), None)];
+    app.open_after_crash_notice = vec![(dir.join("Launch.orion"), None)];
     app.run("session.new", json!({})).unwrap();
     assert!(app.open_after_crash_notice.is_empty());
     drop(app);
@@ -774,7 +774,7 @@ fn a_recording_note_that_can_not_be_read_is_kept_and_reported() {
         let whole = std::fs::read(&note).unwrap();
         std::fs::write(&note, damage).unwrap();
         // A Save As while it recorded: the session would record elsewhere now, the take is where it was.
-        let saved_as = autosave::Leftover { origin: Some(dir.join(case).join("Moved/Song.scraft").display().to_string()), ..left.clone() };
+        let saved_as = autosave::Leftover { origin: Some(dir.join(case).join("Moved/Song.orion").display().to_string()), ..left.clone() };
         let mut next = launch(&root);
         next.recover(&saved_as);
         assert!(next.engine.session().track_by_name("Vocal").is_some());

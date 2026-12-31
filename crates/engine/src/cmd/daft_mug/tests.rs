@@ -74,7 +74,7 @@ fn pads_play_undo_and_come_back_with_the_session() {
     assert_eq!(pads(&e, copy), pads(&e, t));
     let both = heard(&mut e, t, 36);
     assert!((both / quieter - 2.0).abs() < 0.01, "both tracks play it");
-    let file = d.join("Song").join("Song.scraft").to_string_lossy().into_owned();
+    let file = d.join("Song").join("Song.orion").to_string_lossy().into_owned();
     std::fs::create_dir_all(d.join("Song")).unwrap();
     run(&mut e, "session.save_as", json!({"path": file}));
     let mut back = Engine::default();

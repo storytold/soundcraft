@@ -102,8 +102,9 @@ fn mixer_values(mixer: &Mixer) -> impl PartialEq + '_ {
         trim_db,
         vca,
         surround,
+        headphones,
     } = mixer;
-    ((volume_db, pan, mute, solo, solo_safe, phase_invert, input, output, inserts, sends, automation_mode), (trim_db, vca, surround))
+    ((volume_db, pan, mute, solo, solo_safe, phase_invert, input, output, inserts, sends, automation_mode), (trim_db, vca, surround, headphones))
 }
 
 /// Borrow edit settings while normalizing transient navigation to the saved values.
@@ -364,6 +365,7 @@ mod tests {
             ("mute", |m| m.mute = true),
             ("solo", |m| m.solo = true),
             ("solo_safe", |m| m.solo_safe = true),
+            ("headphones", |m| m.headphones = Some(orion_model::Headphones::default())),
             ("phase_invert", |m| m.phase_invert = true),
             ("input", |m| m.input = Route::Hardware("Mic".into())),
             ("output", |m| m.output = Route::Bus(BusId(900))),

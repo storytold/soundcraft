@@ -1593,6 +1593,7 @@ impl MixEngine {
                 click::render(s, pos, frames, &mut self.click);
                 self.add_click(frames);
             }
+            self.click_in_headphones(s, pos, frames);
         }
         let (from, step) = (self.listen_share, self.listen_step(self.listens));
         if self.listening.is_some() {
@@ -1678,6 +1679,25 @@ impl MixEngine {
     /// What a listen fade adds in one sample, in or out.
     fn listen_step(&self, up: bool) -> f32 {
         (if up { 1.0 } else { -1.0 }) / (LISTEN_FADE_SECONDS * self.sample_rate).max(1.0)
+    }
+
+    /// Plays the metronome in the musicians' headphones, each as loud as they have it.
+    fn click_in_headphones(&mut self, s: &Session, pos: Samples, frames: usize) {
+        let mut rendered = false;
+        for t in s.tracks.iter().filter(|t| !t.inactive && !t.mixer.mute) {
+            let Some(click) = t.mixer.headphones.map(|h| h.click_db).filter(|db| *db > -100.0 && t.mixer.volume_db > -100.0) else { continue };
+            let Route::Hardware(name) = &t.mixer.output else { continue };
+            let Some(path) = s.outputs.iter().skip(1).find(|path| path.name.eq_ignore_ascii_case(name)) else { continue };
+            let Some(outputs) = fitted_channels(path, self.physical.len()).and_then(|c| self.physical.get_mut(c)) else { continue };
+            if !std::mem::replace(&mut rendered, true) {
+                self.click.iter_mut().for_each(|c| c.iter_mut().take(frames).for_each(|x| *x = 0.0));
+                click::render(s, pos, frames, &mut self.click);
+            }
+            let gain = db_to_gain(click + t.mixer.volume_db);
+            for (out, c) in outputs.iter_mut().zip(&self.click) {
+                out.iter_mut().zip(c).take(frames).for_each(|(o, x)| *o += x * gain);
+            }
+        }
     }
 
     /// Adds the metronome (`click`) to the listen bus, by as much as the mix gives way to it.

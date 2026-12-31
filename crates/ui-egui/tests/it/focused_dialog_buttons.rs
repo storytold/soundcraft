@@ -82,7 +82,7 @@ fn enter_on_a_focused_dont_save_closes_without_saving() {
 
 #[test]
 fn enter_on_a_focused_browse_browses_without_pressing_ok() {
-    let picked = "picked/Song.scraft";
+    let picked = "picked/Song.orion";
     let services = Services { pick_open: Some(Box::new(move |_, _| Some(PathBuf::from(picked)))), ..Services::default() };
     let mut app = SoundApp::new(orion_engine::demo::demo_engine(), None, services);
     menus::invoke_menu(&mut app, "session.open", "File > Open Session...");
@@ -106,7 +106,7 @@ fn enter_on_a_focused_browse_in_bounce_mix_does_not_bounce() {
 
 #[test]
 fn browse_in_save_as_template_asks_where_to_save() {
-    let picked = "picked/Mine.scraft";
+    let picked = "picked/Mine.orion";
     let pick_save: Box<dyn Fn(&str, &std::path::Path) -> Option<PathBuf>> =
         Box::new(move |purpose, _| (purpose == "session.save_template").then(|| PathBuf::from(picked)));
     // The app sets both pickers: a second Browse that opens files must not show up next to it.
@@ -395,7 +395,7 @@ fn a_held_enter_leaves_it_open(app: &mut SoundApp, name: &str) {
 fn a_held_enter_leaves_dialogs_that_start_on_cancel_open() {
     let dir = tempfile::tempdir().unwrap();
     let mut app = SoundApp::new(orion_engine::demo::demo_engine(), None, Services::default());
-    app.run("session.save_as", json!({"path": dir.path().join("Song.scraft")})).unwrap();
+    app.run("session.save_as", json!({"path": dir.path().join("Song.orion")})).unwrap();
     app.run("track.new", json!({"kind": "audio"})).unwrap();
     let tracks = app.engine.session().tracks.len();
 
@@ -450,7 +450,7 @@ fn file_new_starts_from_a_template_picked_by_keyboard() {
     let dir = std::env::temp_dir().join(format!("sc-ui-template-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    let file = dir.join("Band.scraft");
+    let file = dir.join("Band.orion");
     let mut demo = orion_engine::demo::demo_engine();
     demo.execute("session.save_template", &json!({"path": file.to_string_lossy()})).unwrap();
     let tracks: Vec<String> = demo.session().tracks.iter().map(|t| t.name.clone()).collect();
@@ -482,7 +482,7 @@ fn file_new_starts_from_a_template_picked_by_keyboard() {
 fn file_new_lists_the_templates_folder_and_starts_from_the_one_picked_with_the_arrow_keys() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path().to_path_buf();
-    let file = dir.join("Hard Techno.scraft");
+    let file = dir.join("Hard Techno.orion");
     let mut maker = orion_engine::Engine::default();
     maker.execute("event.tempo", &json!({"bpm": 150.0, "at": 0})).unwrap();
     maker.execute("track.new", &json!({"name": "HT Drums", "kind": "instrument"})).unwrap();
@@ -538,7 +538,7 @@ fn file_new_opens_at_once_and_a_late_template_list_reaches_only_its_own_form() {
     let list = std::sync::Arc::new(move |_: &str| {
         let _ = wait.lock().unwrap().recv();
         counted.fetch_add(1, Ordering::SeqCst);
-        Ok(vec![json!({"path": "Late.scraft", "name": "Late", "bpm": 99.0, "meter": "4/4", "sample_rate": 48_000, "tracks": [], "busses": []})])
+        Ok(vec![json!({"path": "Late.orion", "name": "Late", "bpm": 99.0, "meter": "4/4", "sample_rate": 48_000, "tracks": [], "busses": []})])
     });
     let mut app = SoundApp::new(orion_engine::Engine::default(), None, Services { list_templates: Some(list.clone()), ..Services::default() });
     // Each reading thread holds a clone of `list` until it has published its result: back at this count, none runs.
@@ -586,7 +586,7 @@ fn file_new_opens_at_once_and_a_late_template_list_reaches_only_its_own_form() {
 
 #[test]
 fn a_template_that_cannot_be_used_keeps_the_new_session_form_open() {
-    let missing = std::env::temp_dir().join(format!("sc-ui-template-missing-{}", std::process::id())).join("Gone.scraft");
+    let missing = std::env::temp_dir().join(format!("sc-ui-template-missing-{}", std::process::id())).join("Gone.orion");
     let mut app = SoundApp::new(orion_engine::demo::demo_engine(), None, Services::default());
     let tracks = app.engine.session().tracks.len();
     let template = missing.to_string_lossy().into_owned();
@@ -634,7 +634,7 @@ fn the_new_session_status_gives_the_demo_its_own_rate() {
 #[test]
 fn browse_refuses_a_template_name_that_is_not_unicode() {
     #[cfg(unix)]
-    let name: std::ffi::OsString = <std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(b"Band\xff.scraft").to_os_string();
+    let name: std::ffi::OsString = <std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(b"Band\xff.orion").to_os_string();
     #[cfg(windows)]
     let name: std::ffi::OsString = std::os::windows::ffi::OsStringExt::from_wide(&[0x42, 0xD800, 0x2E, 0x73]);
     #[cfg(not(any(unix, windows)))]
@@ -667,7 +667,7 @@ fn a_held_enter_does_not_create_again_after_a_template_fails() {
 fn held_enter_after_a_failed_template(tag: &str, focus: impl Fn(&mut Harness<'static, SoundApp>)) {
     let dir = std::env::temp_dir().join(format!("sc-ui-template-held-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
-    let path = dir.join("Later.scraft");
+    let path = dir.join("Later.orion");
     let template = path.to_string_lossy().into_owned();
     let mut app = SoundApp::new(orion_engine::demo::demo_engine(), None, Services::default());
     app.dialogs.open = Some(Dialog::NewSession { name: "Song C".into(), sample_rate: 48_000, demo: false, template: template.clone() });

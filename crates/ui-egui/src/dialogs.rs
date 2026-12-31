@@ -810,7 +810,7 @@ impl Dialogs {
                 cmd: if id == "session.save_copy" { id } else { "session.save_as" }.into(),
                 title: "Save Session As".into(),
                 // The browser has no folders: the name becomes the bundle file's name.
-                path: if home.is_empty() { format!("{name}.{}", orion_engine::io::BUNDLE_EXTENSION) } else { format!("{home}/{name}/{name}.scraft") },
+                path: if home.is_empty() { format!("{name}.{}", orion_engine::io::BUNDLE_EXTENSION) } else { format!("{home}/{name}/{name}.orion") },
                 key: "path".into(),
             },
             "edit.repeat" => Dialog::Number { cmd: id.into(), title: "Repeat".into(), key: "count".into(), value: 2.0, suffix: "times".into() },
@@ -2805,11 +2805,11 @@ mod tests {
     fn non_unicode_paths_are_reported_not_mangled() {
         use std::os::unix::ffi::OsStrExt;
         assert_eq!(unicode(std::path::Path::new("/a/café.wav")), Ok("/a/café.wav"));
-        let latin1 = std::path::Path::new(std::ffi::OsStr::from_bytes(b"/a/caf\xe9.scraft"));
+        let latin1 = std::path::Path::new(std::ffi::OsStr::from_bytes(b"/a/caf\xe9.orion"));
         assert_eq!(unicode(latin1), Err(NotUnicode(latin1.to_path_buf())));
         let mut app = SoundApp::new(Engine::default(), None, crate::Services::default());
         open_path(&mut app, latin1);
-        assert_eq!(app.ui.status, r#""/a/caf\xE9.scraft" is not valid Unicode"#);
+        assert_eq!(app.ui.status, r#""/a/caf\xE9.orion" is not valid Unicode"#);
         assert!(app.engine.path.is_none() && app.dialogs.open.is_none());
     }
 
@@ -2847,14 +2847,14 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// `orion-studio clip.mp4 song.scraft`: the movie is queued before the session opens, and goes into that session
+    /// `orion-studio clip.mp4 song.orion`: the movie is queued before the session opens, and goes into that session
     /// rather than being dropped as one chosen in the session it replaced.
     #[test]
     fn a_movie_opened_before_a_session_file_goes_into_that_session() {
         let dir = tempfile::tempdir().unwrap();
         let movie = dir.path().join("clip.mp4");
         std::fs::write(&movie, orion_video::synth::h264_mp4(30, 10).unwrap()).unwrap();
-        let song = dir.path().join("song.scraft");
+        let song = dir.path().join("song.orion");
         let mut saved = SoundApp::new(Engine::default(), None, crate::Services::default());
         saved.run("track.new", json!({"count": 1, "format": "mono", "name": "Vox"})).unwrap();
         saved.run("session.save_as", json!({"path": song})).unwrap();
@@ -3850,8 +3850,8 @@ mod tests {
                 match way {
                     "quit" => assert!(run_or_ask(&mut app, "app.quit", json!({})).is_err()),
                     "close" => assert!(close_window(&mut app), "the window stays open"),
-                    "drop" => open_path(&mut app, std::path::Path::new("Other.scraft")),
-                    _ => open_session_bytes(&mut app, "Other.scraft".into(), bytes.clone()),
+                    "drop" => open_path(&mut app, std::path::Path::new("Other.orion")),
+                    _ => open_session_bytes(&mut app, "Other.orion".into(), bytes.clone()),
                 }
                 assert!(app.engine.transport.recording, "{way}: the take goes on");
                 assert!(app.dialogs.open.is_none() && !app.quit_requested && !app.opening.pending(), "{way}");

@@ -5,6 +5,7 @@ use super::{Do, Phone, Texts};
 use craft_automation::security;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -31,7 +32,15 @@ const MOST_PHONES: usize = 16;
 #[derive(Default)]
 pub(super) struct Pairing {
     pub(super) code: Option<String>,
+    /// The headphone mix that the code opens, or the whole console.
+    pub(super) whose: Option<String>,
     wrong: u32,
+}
+
+impl Pairing {
+    pub(super) fn new(whose: Option<String>) -> Pairing {
+        Pairing { code: new_code(), whose, wrong: 0 }
+    }
 }
 
 /// What the app shows the phones, as it was last told to them.
@@ -43,9 +52,10 @@ struct Published {
 
 #[derive(Default)]
 pub(super) struct Shared {
-    published: Mutex<Published>,
+    /// By the headphone mix they are of; the whole console's without one.
+    published: Mutex<BTreeMap<Option<String>, Published>>,
     changed: Condvar,
-    pub(super) waiting: Mutex<Vec<(usize, Do)>>,
+    pub(super) waiting: Mutex<Vec<(String, Do)>>,
     pub(super) pairing: Mutex<Pairing>,
     pub(super) phones: Mutex<Vec<Phone>>,
     /// The phones that look at the page now, by their place in `phones`' tokens.
@@ -60,18 +70,18 @@ pub(super) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl Shared {
-    pub(super) fn tell_state(&self, state: &str) {
-        let mut now = lock(&self.published);
-        if &*now.state.1 != state {
-            now.state = (now.state.0 + 1, state.into());
-            self.changed.notify_all();
+    /// What the phones of `whose` headphones, or of the console, are to show.
+    pub(super) fn tell(&self, whose: Option<&str>, state: &str, meters: &str) {
+        let mut all = lock(&self.published);
+        let now = all.entry(whose.map(str::to_owned)).or_default();
+        let mut told = false;
+        for (held, new) in [(&mut now.state, state), (&mut now.meters, meters)] {
+            if &*held.1 != new {
+                *held = (held.0 + 1, new.into());
+                told = true;
+            }
         }
-    }
-
-    pub(super) fn tell_meters(&self, meters: &str) {
-        let mut now = lock(&self.published);
-        if &*now.meters.1 != meters {
-            now.meters = (now.meters.0 + 1, meters.into());
+        if told {
             self.changed.notify_all();
         }
     }
@@ -82,25 +92,26 @@ impl Shared {
         lock(&self.phones).iter().position(|p| p.token == hash).map(|i| (i, hash))
     }
 
-    /// Pairs a phone that knows the code. The code is used up.
-    fn pair(&self, code: &str, name: &str) -> Option<String> {
+    /// Pairs a phone that knows the code, in the place of the pairing it had `before`. The code is used up.
+    fn pair(&self, code: &str, name: &str, before: Option<&str>) -> Option<String> {
         let mut pairing = lock(&self.pairing);
         let right = pairing.code.as_deref()?;
         if right != code.trim() {
             pairing.wrong += 1;
             if pairing.wrong >= TRIES {
-                *pairing = Pairing { code: Some(new_code()?), wrong: 0 };
+                *pairing = Pairing::new(pairing.whose.take());
             }
             return None;
         }
         let token = new_token()?;
         let mut phones = lock(&self.phones);
+        phones.retain(|p| Some(p.token.as_str()) != before);
         if phones.len() >= MOST_PHONES {
             return None;
         }
         let name: String = name.chars().filter(|c| !c.is_control()).take(40).collect();
-        phones.push(Phone { name, token: hash(&token) });
-        *pairing = Pairing { code: Some(new_code()?), wrong: 0 };
+        phones.push(Phone { name, token: hash(&token), headphones: pairing.whose.clone() });
+        *pairing = Pairing::new(pairing.whose.take());
         Some(token)
     }
 }
@@ -307,7 +318,8 @@ fn serve(stream: &TcpStream, shared: &Arc<Shared>, ctx: &egui::Context) -> std::
             ("GET", "/app.webmanifest") => answer(stream, "200 OK", "application/manifest+json", "", MANIFEST.as_bytes())?,
             ("GET", "/paired") => answer(stream, if phone.is_some() { "200 OK" } else { "401 Unauthorized" }, "text/plain", "", b"")?,
             ("POST", "/pair") if r.own => {
-                let paired = serde_json::from_slice::<Ask>(&r.body).ok().and_then(|a| shared.pair(&a.code, &a.name));
+                let paired =
+                    serde_json::from_slice::<Ask>(&r.body).ok().and_then(|a| shared.pair(&a.code, &a.name, phone.as_ref().map(|(_, h)| h.as_str())));
                 ctx.request_repaint();
                 match paired {
                     Some(token) => {
@@ -327,13 +339,13 @@ fn serve(stream: &TcpStream, shared: &Arc<Shared>, ctx: &egui::Context) -> std::
                 }
             }
             ("POST", "/do") if r.own => {
-                let (Some((at, _)), Ok(asked)) = (phone, serde_json::from_slice::<Vec<Do>>(&r.body)) else {
+                let (Some((_, token)), Ok(asked)) = (phone, serde_json::from_slice::<Vec<Do>>(&r.body)) else {
                     answer(stream, "400 Bad Request", "text/plain", "", b"")?;
                     continue;
                 };
                 let mut waiting = lock(&shared.waiting);
                 let room = MOST_WAITING.saturating_sub(waiting.len());
-                waiting.extend(asked.into_iter().take(room).map(|d| (at, d)));
+                waiting.extend(asked.into_iter().take(room).map(|d| (token.clone(), d)));
                 drop(waiting);
                 ctx.request_repaint();
                 answer(stream, "200 OK", "text/plain", "", b"")?;
@@ -372,11 +384,21 @@ fn events(mut to: &TcpStream, shared: &Shared, ctx: &egui::Context, hash: String
     let watch = Watch(shared, hash);
     ctx.request_repaint();
     let (mut state, mut meters) = (0, 0);
+    let mut showing = None;
     loop {
+        // One that is no longer paired is out, and one whose headphone mix got another name goes on with it.
+        let Some(whose) = lock(&shared.phones).iter().find(|p| p.token == watch.1).map(|p| p.headphones.clone()) else { return Ok(()) };
+        if showing.as_ref() != Some(&whose) {
+            (state, meters) = (0, 0);
+            showing = Some(whose.clone());
+        }
         let now = {
             let held = lock(&shared.published);
-            let same = |p: &mut Published| p.state.0 == state && p.meters.0 == meters && !shared.stop.load(Ordering::SeqCst);
-            shared.changed.wait_timeout_while(held, Duration::from_secs(3), same).unwrap_or_else(PoisonError::into_inner).0.clone()
+            let same = |all: &mut BTreeMap<Option<String>, Published>| {
+                all.get(&whose).is_none_or(|p| p.state.0 == state && p.meters.0 == meters) && !shared.stop.load(Ordering::SeqCst)
+            };
+            let held = shared.changed.wait_timeout_while(held, Duration::from_secs(3), same).unwrap_or_else(PoisonError::into_inner).0;
+            held.get(&whose).cloned().unwrap_or_default()
         };
         if shared.stop.load(Ordering::SeqCst) || !lock(&shared.phones).iter().any(|p| p.token == watch.1) {
             return Ok(());

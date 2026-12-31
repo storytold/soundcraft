@@ -14,7 +14,7 @@ use craft_ui::contract::Bind;
 use craft_ui::dialog::{DialogId, DialogResult};
 use craft_ui::patterns::form_dialogs::{DialogFields, FieldValue, HostedParamDialog, Param, ParamDialog, ParamKind};
 use craft_ui::runtime::requests::PathKind;
-use orion_model::SESSION_EXTENSION;
+use orion_model::SESSION_EXTENSIONS;
 use serde_json::{Value, json};
 use std::sync::{Arc, OnceLock};
 
@@ -217,7 +217,7 @@ fn params(d: &Dialog, can_pick: bool, templates: &Templates) -> Vec<Param> {
             rows.extend([
                 Param::new("name", text("Name"), ParamKind::text(name.clone())),
                 Param::new("template", text("Template"), ParamKind::text(template.clone()))
-                    .browse(PathKind::open_file(&[SESSION_EXTENSION]))
+                    .browse(PathKind::open_file(&SESSION_EXTENSIONS))
                     .browse_enabled(can_pick)
                     .hint(text("None (blank session)"))
                     .on_change(start_follows),
@@ -523,7 +523,7 @@ pub(super) fn show(app: &mut SoundApp, ctx: &egui::Context, d: &mut Dialog, titl
                 // Browse on the template row: the app's file picker answers it.
                 if let Some(request) = form.pick_path()
                     && let Some(pick) = &app.services.pick_open
-                    && let Some(path) = pick(key, &[SESSION_EXTENSION])
+                    && let Some(path) = pick(key, &SESSION_EXTENSIONS)
                 {
                     // A name that is not valid Unicode would reach the field as a lossy rendering, naming another
                     // file: keep the field as it was and say why in the status line.

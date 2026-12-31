@@ -252,7 +252,7 @@ mod tests {
     fn saving_while_auditioning_saves_the_stored_solo() {
         let (mut e, t) = engine();
         let dir = std::env::temp_dir().join(format!("sc-audition-save-{}", std::process::id()));
-        let path = dir.join("audition.scraft");
+        let path = dir.join("audition.orion");
         audition(&mut e, t, 0, Some(2.0));
         e.execute("session.save_as", &json!({"path": path.to_string_lossy()})).unwrap();
         let mut opened = Engine::default();

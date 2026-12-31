@@ -52,7 +52,7 @@ fn a_session_that_ends_unsaved_is_recovered_with_its_audio() {
     assert_eq!((&opened["missing"], &opened["removed"]), (&json!([]), &json!(true)), "{opened}");
     assert!(!Path::new(left[0]["dir"].as_str().unwrap()).exists());
     assert!(next.session().track_by_name("Vocal").is_some() && next.is_dirty());
-    let song = dir.join("Song.scraft");
+    let song = dir.join("Song.orion");
     run(&mut next, "session.save", json!({"path": song}));
     drop(next);
     assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0, "saved work leaves nothing to recover");
@@ -93,7 +93,7 @@ fn recovered_work_can_be_recovered_again_until_it_is_saved() {
     assert_eq!(left.len(), 1);
     run(&mut e, "session.recovery.open", json!({"dir": left[0]["dir"]}));
     assert!(["Vocal", "Drums"].iter().all(|name| e.session().track_by_name(name).is_some()));
-    run(&mut e, "session.save", json!({"path": dir.join("Song.scraft")}));
+    run(&mut e, "session.save", json!({"path": dir.join("Song.orion")}));
     run(&mut e, "track.new", json!({"name": "Bass"}));
     run(&mut e, "session.new", json!({"replace": true}));
     assert!(found(&mut e).is_empty(), "the work is in its session file now");
@@ -126,7 +126,7 @@ fn recovering_never_drops_unsaved_changes_unasked() {
 #[test]
 fn listing_keeps_work_older_than_its_session_file() {
     let dir = folder("older");
-    let song = dir.join("Song.scraft");
+    let song = dir.join("Song.orion");
     let root = dir.join("Autosave");
     let mut e = session(&root);
     run(&mut e, "session.save", json!({"path": song}));
@@ -150,7 +150,7 @@ fn the_autosave_in_the_old_folder_stays_until_the_new_one_has_the_work() {
     let (old, new) = (dir.join("Old"), dir.join("New"));
     // Which of the two tracks each autosave under a folder has.
     let kept = |root: &Path| -> Vec<[bool; 2]> {
-        let sessions = std::fs::read_dir(root).into_iter().flatten().flatten().map(|d| d.path().join("session.scraft"));
+        let sessions = std::fs::read_dir(root).into_iter().flatten().flatten().map(|d| d.path().join("session.orion"));
         let sessions = sessions.filter_map(|file| std::fs::read(file).ok()).map(|bytes| serde_json::from_slice::<Value>(&bytes).unwrap());
         sessions.map(|s| ["Vocal", "Drums"].map(|name| s["tracks"].as_array().unwrap().iter().any(|t| t["name"] == name))).collect()
     };
@@ -223,7 +223,7 @@ fn edits_waiting_after_a_failed_autosave_stay_when_the_session_is_replaced() {
     run(&mut e, "session.recovery.open", json!({"dir": left["dir"]}));
 
     // A folder in the session's place can't be replaced by a file.
-    let file = std::fs::read_dir(&root).unwrap().next().unwrap().unwrap().path().join("session.scraft");
+    let file = std::fs::read_dir(&root).unwrap().next().unwrap().unwrap().path().join("session.orion");
     std::fs::remove_file(&file).unwrap();
     std::fs::create_dir(&file).unwrap();
     run(&mut e, "track.new", json!({"name": "Bass"}));
@@ -281,8 +281,8 @@ fn a_failing_autosave_does_not_pile_up_audio() {
     let before = audio();
     assert!(before > 0);
     // A folder in the session's place can't be replaced by a file.
-    std::fs::remove_file(made.join("session.scraft")).unwrap();
-    std::fs::create_dir(made.join("session.scraft")).unwrap();
+    std::fs::remove_file(made.join("session.orion")).unwrap();
+    std::fs::create_dir(made.join("session.orion")).unwrap();
     e.replace_session(orion_engine::demo::demo_session());
     for _ in 0..3 {
         w.write(e.session_arc(), None, None);
@@ -301,7 +301,7 @@ fn a_file_missing_during_a_recovery_is_found_when_it_is_back() {
     let song = dir.join("Song");
     let mut e = session(&dir.join("Autosave"));
     e.replace_session(orion_engine::demo::demo_session());
-    let file = song.join("Song.scraft");
+    let file = song.join("Song.orion");
     run(&mut e, "session.save_as", json!({"path": file}));
     let wav = std::fs::read_dir(song.join("Audio Files")).unwrap().next().unwrap().unwrap().path();
     let away = dir.join("away.wav");
@@ -314,7 +314,7 @@ fn a_file_missing_during_a_recovery_is_found_when_it_is_back() {
     let left = found(&mut e).remove(0);
     let opened = run(&mut e, "session.recovery.open", json!({"dir": left["dir"]}));
     assert!(!opened["missing"].as_array().unwrap().is_empty(), "{opened}");
-    let saved = if opened["path"].is_null() { song.join("Recovered.scraft") } else { file };
+    let saved = if opened["path"].is_null() { song.join("Recovered.orion") } else { file };
     run(&mut e, "session.save_as", json!({"path": saved}));
     std::fs::rename(&away, &wav).unwrap();
     run(&mut e, "session.open", json!({"path": saved}));
@@ -332,7 +332,7 @@ fn work_being_recovered_is_not_opened_or_deleted_by_another() {
     drop(e);
     let left = leftovers(&dir).remove(0);
     let claim = autosave::claim(&left).unwrap();
-    assert!(autosave::claim(&left).is_err() && !autosave::discard(&left) && left.dir.join("session.scraft").is_file());
+    assert!(autosave::claim(&left).is_err() && !autosave::discard(&left) && left.dir.join("session.orion").is_file());
     assert!(claim.discard() && !left.dir.exists());
     assert!(autosave::claim(&left).is_err());
     let _ = std::fs::remove_dir_all(&dir);
@@ -349,7 +349,7 @@ fn saving_leaves_no_autosave_folder_in_an_agents_write_root() {
         // (waits for the write)
         found(&mut e);
         assert!(work.join(AGENT_FOLDER).is_dir());
-        run(&mut e, "session.save", json!({"path": work.join("Song.scraft")}));
+        run(&mut e, "session.save", json!({"path": work.join("Song.orion")}));
         let gone = (0..1000).any(|_| {
             std::thread::sleep(std::time::Duration::from_millis(10));
             !work.join(AGENT_FOLDER).exists()
@@ -412,7 +412,7 @@ fn a_link_in_a_recovery_folder_is_not_followed() {
     std::fs::write(planted.join("lock"), "").unwrap();
     let secret = dir.join("secret.json");
     std::fs::write(&secret, json!({"name": "SECRET"}).to_string()).unwrap();
-    std::os::unix::fs::symlink(&secret, planted.join("session.scraft")).unwrap();
+    std::os::unix::fs::symlink(&secret, planted.join("session.orion")).unwrap();
     confine(AutomationRoots::new(&[&work], &[&work]).unwrap().as_ref(), || assert!(found(&mut session(&dir)).is_empty()));
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -432,7 +432,7 @@ fn a_planted_recovery_folder_reaches_nothing_outside_the_roots() {
     std::fs::write(&take, &bytes).unwrap();
     let mut e = Engine::default();
     let track = e.execute("track.new", &json!({"name": "Vox", "format": "stereo"})).unwrap()["tracks"][0].clone();
-    let song = outside.join("Song.scraft");
+    let song = outside.join("Song.orion");
     e.execute("session.save", &json!({"path": song})).unwrap();
     let plan = json!({"start": 0, "pass": 0, "punch": null, "rate": 48_000, "takes": [{"track": track, "path": take, "channels": 2}]});
     let w = Autosaver::new(work.join(AGENT_FOLDER));

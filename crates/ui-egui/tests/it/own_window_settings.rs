@@ -66,7 +66,7 @@ impl Song {
             ("track.new", json!({"name": "Vox", "format": "stereo"})),
             ("mix.insert", json!({"track": "Vox", "slot": "a", "plugin": "clap:org.orion-studio.test.gain"})),
             ("mix.insert_state", json!({"track": "Vox", "slot": "a", "state": b64::encode(&state(OLD))})),
-            ("session.save_as", json!({"path": dir.join("song.scraft").to_string_lossy()})),
+            ("session.save_as", json!({"path": dir.join("song.orion").to_string_lossy()})),
         ] {
             e.execute(id, &p).unwrap();
         }

@@ -328,7 +328,7 @@ fn showing_a_plugin_that_refused_its_settings_keeps_them_in_the_next_save() {
     let dir = std::env::temp_dir().join(format!("orion-refused-settings-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    h.state_mut().run("session.save_as", json!({"path": dir.join("Song.scraft")})).unwrap();
+    h.state_mut().run("session.save_as", json!({"path": dir.join("Song.orion")})).unwrap();
     let kept = h.state().engine.session().track(vox).unwrap().mixer.inserts[0].as_ref().unwrap().state_bytes();
     assert_eq!(kept, Some(unreadable));
     let _ = std::fs::remove_dir_all(&dir);

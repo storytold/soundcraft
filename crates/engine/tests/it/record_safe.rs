@@ -103,7 +103,7 @@ fn undo_and_redo_of_record_safe_never_leave_a_safe_track_armed() {
 fn record_safe_is_saved_and_goes_with_copies_of_the_track() {
     let dir = std::env::temp_dir().join(format!("sc-record-safe-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("song.scraft").to_string_lossy().into_owned();
+    let path = dir.join("song.orion").to_string_lossy().into_owned();
     let mut e = demo_engine();
     run(&mut e, "session.save_as", json!({"path": path}));
     run(&mut e, "mix.record_safe", json!({"track": "Kick"}));

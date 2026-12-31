@@ -43,14 +43,14 @@ pub fn specs() -> Vec<CommandSpec> {
     ]
 }
 
-/// The session templates in `folder` for File › New: its regular `.scraft` files with a Unicode name (`session.new`
+/// The session templates in `folder` for File › New: its regular `.orion` files with a Unicode name (`session.new`
 /// takes the path as text), by name, each with what it starts (tempo, meter, tracks, busses), or why it can't be read.
 /// None when the folder isn't there; an error when the read root leaves it out or it is there but can't be listed.
 // shortcut: reads every template whole, fine for a folder of stripped templates; page it if folders grow large.
 fn templates(folder: &std::path::Path) -> crate::Result<Vec<Value>> {
     let mut files: Vec<(String, String)> = crate::io::folder_files(folder)?
         .into_iter()
-        .filter(|p| p.extension().is_some_and(|x| x.eq_ignore_ascii_case(orion_model::SESSION_EXTENSION)))
+        .filter(|p| orion_model::is_session_path(p))
         .filter_map(|p| Some((p.file_stem()?.to_str()?.to_owned(), p.to_str()?.to_owned())))
         .filter(|(name, _)| !name.starts_with('.'))
         .collect();
@@ -94,14 +94,14 @@ mod tests {
     fn templates_lists_the_folders_sessions_by_name_and_says_why_one_cannot_be_read() {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path();
-        std::fs::create_dir_all(dir.join("folder.scraft")).unwrap();
+        std::fs::create_dir_all(dir.join("folder.orion")).unwrap();
         let mut e = Engine::default();
         e.execute("event.tempo", &json!({"bpm": 150.0, "at": 0})).unwrap();
         e.execute("track.new", &json!({"name": "Kick", "kind": "instrument"})).unwrap();
-        e.execute("session.save_template", &json!({"path": dir.join("hard techno.scraft").to_string_lossy()})).unwrap();
-        e.execute("session.save_template", &json!({"path": dir.join("Ambient.scraft").to_string_lossy()})).unwrap();
-        std::fs::copy(dir.join("Ambient.scraft"), dir.join("Loud.SCRAFT")).unwrap();
-        std::fs::write(dir.join("Broken.scraft"), b"not a session").unwrap();
+        e.execute("session.save_template", &json!({"path": dir.join("hard techno.orion").to_string_lossy()})).unwrap();
+        e.execute("session.save_template", &json!({"path": dir.join("Ambient.orion").to_string_lossy()})).unwrap();
+        std::fs::copy(dir.join("Ambient.orion"), dir.join("Loud.SCRAFT")).unwrap();
+        std::fs::write(dir.join("Broken.orion"), b"not a session").unwrap();
         std::fs::write(dir.join("notes.txt"), b"not a template").unwrap();
 
         let r = e.execute("session.templates", &json!({"folder": dir.to_string_lossy()})).unwrap();

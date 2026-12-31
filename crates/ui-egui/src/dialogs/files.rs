@@ -93,7 +93,7 @@ pub fn open_path(app: &mut SoundApp, path: &std::path::Path) {
         }
     };
     let lower = p.to_ascii_lowercase();
-    let r = if lower.ends_with(".scraft") {
+    let r = if orion_model::is_session_path(&lower) {
         run_or_ask(app, "session.open", json!({"path": p}))
     } else if lower.ends_with(".aaf") || lower.ends_with(".omf") {
         app.run("window.import_aaf", json!({"path": p}))
@@ -205,7 +205,7 @@ pub(super) fn path_dialog(id: &str, home: &str, name: &str) -> Option<Dialog> {
         "file.print_score" => ".pdf",
         "file.export_clip_groups" => ".scgrp",
         "file.export_session_text" => ".txt",
-        _ if id.contains("session") => ".scraft",
+        _ if id.contains("session") => ".orion",
         _ => "",
     };
     let path = if importing || key == "dir" { format!("{home}/") } else { format!("{home}/{name}{ext}") };

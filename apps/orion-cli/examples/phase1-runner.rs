@@ -183,7 +183,7 @@ fn session_file(args: &Args, scratch: &Path) -> Result<PathBuf, Fail> {
     // Many tracks of the same tones add up to far over full scale: played quietly, at the same load (the Master comes last).
     let master = engine.execute("track.new", &json!({"kind": "master"})).map_err(|e| Fail::Setup(format!("track.new: {e}")))?["tracks"][0].clone();
     engine.execute("mix.volume", &json!({"tracks": [master], "db": -40})).map_err(|e| Fail::Setup(format!("mix.volume: {e}")))?;
-    let file = scratch.join("project").join("typical.scraft");
+    let file = scratch.join("project").join("typical.orion");
     std::fs::create_dir(scratch.join("project")).map_err(|e| Fail::Setup(format!("{}: {e}", file.display())))?;
     engine.execute("session.save", &json!({"path": file})).map_err(|e| Fail::Setup(format!("session.save: {e}")))?;
     Ok(file)
@@ -234,7 +234,7 @@ fn wait_for_autosave(config: &Path, marker: &str) -> Result<(), Fail> {
     let quoted = format!("\"{marker}\"");
     let found = || {
         let mut folders = std::fs::read_dir(config.join("Autosave")).into_iter().flatten().flatten();
-        folders.any(|d| std::fs::read_to_string(d.path().join("session.scraft")).is_ok_and(|s| s.contains(&quoted)))
+        folders.any(|d| std::fs::read_to_string(d.path().join("session.orion")).is_ok_and(|s| s.contains(&quoted)))
     };
     for _ in 0..100 {
         if found() {

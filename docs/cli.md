@@ -10,7 +10,7 @@ flags, values and defaults. This page does not repeat them.
 
 | Subcommand | What it does |
 |---|---|
-| `info` | Prints an audio file's format as JSON, or a `.scraft` session's summary |
+| `info` | Prints an audio file's format as JSON, or a `.orion` session's summary |
 | `convert` | Converts an audio file: resample, change the bit depth, normalize |
 | `run` | Runs engine commands on a new, demo or saved session; can bounce, save and inspect |
 | `script` | Runs a file of engine commands, one `ID JSON` per line |
@@ -23,10 +23,10 @@ flags, values and defaults. This page does not repeat them.
 ```sh
 orion-cli --version                 # also -V; there is no `version` subcommand
 orion-cli help convert              # the same as `convert --help`
-orion-cli info session.scraft
+orion-cli info session.orion
 orion-cli convert in.wav out.flac --bit-depth 16 --rate 44100
 orion-cli run --demo --cmd 'mix.volume={"track":"Kick","db":-6}' --bounce mix.wav
-orion-cli script steps.txt --demo --keep-going --save out.scraft
+orion-cli script steps.txt --demo --keep-going --save out.orion
 orion-cli commands bounce
 orion-cli commands --json --compact
 orion-cli describe file.bounce_mix
@@ -66,7 +66,7 @@ Results go to standard output, as JSON where a program is meant to read them. `i
 file), `describe`, `commands --json`, `app` and the `--inspect` output of `run` and `script`
 pretty-print it; `--compact` prints the same JSON on one line. The result lines of `run` and
 `script` (`ID: JSON`) and the `--bounce` and `--save` results are always one line each. `commands`
-(without `--json`), `plugins`, `parity` and the `.scraft` summary of `info` are text. The
+(without `--json`), `plugins`, `parity` and the `.orion` summary of `info` are text. The
 `enabled` and `disabled_reason` fields of `describe` and `commands --json` are worked out against
 an empty session, not a session you have open. Errors go to standard error as `error: <message>`, and so do the warnings and errors Orion-Studio and the plugin hosts log (`warning: <message>`, `error: <message>`), such as a plugin that fails to load. `mcp` writes only the protocol
 to standard output.
@@ -88,7 +88,7 @@ those paths must be valid Unicode (`--bounce`, `--save`, and the `--in` session 
 `--in-place`: exit 1).
 
 An output that is one of the inputs is a usage error too, however the path is spelt (`a.wav`,
-`./a.wav`, a symbolic or hard link, or `--save a`, which writes `a.scraft` unless there is a file `a`):
+`./a.wav`, a symbolic or hard link, or `--save a`, which writes `a.orion` unless there is a file `a`):
 
 | Subcommand | Inputs | Outputs | `--in-place` lets an output replace |
 |---|---|---|---|
@@ -110,7 +110,7 @@ link stays. An output that is another hard link to the input is refused (exit 2)
 would replace that name only and leave the input as it was: name the input itself. An existing file
 that is not an input is replaced without asking.
 
-`--save a.scraft` first writes `a.scraft.tmp` beside it, removing a leftover of that name. A script,
+`--save a.orion` first writes `a.orion.tmp` beside it, removing a leftover of that name. A script,
 `--in` session or `--bounce` output with that name is refused, with or without `--in-place`.
 
 ## Environment variables
@@ -255,7 +255,7 @@ output replacing an input without `--in-place`, and the ast-grep rules in `lint/
 
 Rules not followed yet:
 
-- **JSON flag (rule 1.3).** `plugins`, `parity` and the `info` summary of a `.scraft` session
+- **JSON flag (rule 1.3).** `plugins`, `parity` and the `info` summary of a `.orion` session
   print text and have no `--json` flag (`commands` has one). Whether such listings need one is an open question
   in the RFC itself.
 - **`string-error` rule (section 3).** Its ast-grep rule is on for the CLI code and the shared flags,

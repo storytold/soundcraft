@@ -27,7 +27,7 @@ pub fn write_session(dir: &Path, tracks: usize, frames: usize) -> Result<PathBuf
         enc.finish().map_err(|e| e.to_string())?;
         e.execute("file.import_audio", &json!({"path": path, "link": true})).map_err(|e| e.to_string())?;
     }
-    let session = dir.join("Long takes.scraft");
+    let session = dir.join("Long takes.orion");
     e.execute("session.save", &json!({"path": session})).map_err(|e| e.to_string())?;
     Ok(session)
 }

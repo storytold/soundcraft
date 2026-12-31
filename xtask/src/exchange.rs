@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 const USAGE: &str =
-    "usage: cargo xtask exchange <song.aaf|song.omf> [--media <folder>] [--from <session.scraft>] [--cli <orion-cli>] [--out <page.md>]";
+    "usage: cargo xtask exchange <song.aaf|song.omf> [--media <folder>] [--from <session.orion>] [--cli <orion-cli>] [--out <page.md>]";
 /// How far apart two renders may be, sample by sample, and still count as the same: about -100 dB.
 const SAME: f32 = 1e-5;
 
@@ -166,7 +166,7 @@ fn check(r: &Runner, o: &Options) -> Result<(), String> {
     let (selected, left_out): (Vec<usize>, Vec<usize>) = (0..tracks.len()).partition(|i| tracks[*i]["importable"] != false);
     let rate = preview["sample_rate"].as_u64().or(plan["sample_rate"].as_u64()).ok_or("the preview names no sample rate")?;
 
-    let (session, first, again) = (r.file("song.scraft"), r.file("first.wav"), r.file("again.wav"));
+    let (session, first, again) = (r.file("song.orion"), r.file("first.wav"), r.file("again.wav"));
     let out = script(
         r,
         None,
@@ -367,7 +367,7 @@ mod tests {
     #[test]
     fn options_are_read() {
         let parse = |args: &[&str]| Options::parse(&args.iter().map(|a| (*a).to_owned()).collect::<Vec<_>>());
-        let o = parse(&["song.aaf", "--media", "Audio", "--from", "song.scraft"]).unwrap();
+        let o = parse(&["song.aaf", "--media", "Audio", "--from", "song.orion"]).unwrap();
         assert!(o.song.is_absolute() && o.song.ends_with("song.aaf") && o.media.unwrap().ends_with("Audio") && o.from.is_some());
         for wrong in [&[][..], &["--media"], &["a.aaf", "b.aaf"], &["a.aaf", "--nope", "x"], &["a.aaf", "--out", "a.aaf"]] {
             assert!(parse(wrong).is_err(), "{wrong:?}");

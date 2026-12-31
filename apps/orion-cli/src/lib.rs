@@ -150,7 +150,7 @@ mod launcher_protocol_tests {
     #[test]
     fn the_launcher_only_protocol_is_a_usage_error_not_a_file() {
         for args in [
-            vec!["--launch-profile", "nightly-v1", "--profile-root", "/tmp/profile", "--", "song.scraft"],
+            vec!["--launch-profile", "nightly-v1", "--profile-root", "/tmp/profile", "--", "song.orion"],
             vec!["--launch-profile=nightly-v1"],
             vec!["--profile-root=/tmp/profile"],
             vec!["convert", "in.wav", "--launch-profile", "nightly-v1"],

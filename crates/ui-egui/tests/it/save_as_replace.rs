@@ -9,7 +9,7 @@ fn saving_over_another_session_takes_the_replace_button() {
     let dir = std::env::temp_dir().join(format!("orion-ui-replace-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("Song.scraft");
+    let path = dir.join("Song.orion");
     orion_engine::Engine::default().execute("session.save_as", &json!({"path": path})).unwrap();
     let other = std::fs::read(&path).unwrap();
     let mut app = SoundApp::new(orion_engine::demo::demo_engine(), None, Services::default());
@@ -62,7 +62,7 @@ fn exporting_over_a_file_takes_the_replace_button() {
         ("file.print_score", "Take"),
         ("file.export_clip_groups", "Take.scgrp"),
         ("track.save_preset", "Take"),
-        ("file.export_selected_tracks_as_session", "Take.scraft"),
+        ("file.export_selected_tracks_as_session", "Take.orion"),
     ] {
         for (typed, written) in [("Take", written), ("Take.out", "Take.out")] {
             let file = dir.join(written);

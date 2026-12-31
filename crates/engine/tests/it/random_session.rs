@@ -647,7 +647,7 @@ fn play_steps(steps: &[Step], saved: Option<&str>, sound: Option<i64>, log: &std
     let first = e.session_arc();
     let fault = |kind: String, detail: String, ran: &[String]| Fault { kind, detail, ran: ran.to_vec() };
     let dir = tempfile::tempdir().unwrap();
-    let file = |name: &str| dir.path().join(name).join("Song.scraft").to_string_lossy().into_owned();
+    let file = |name: &str| dir.path().join(name).join("Song.orion").to_string_lossy().into_owned();
     for step in steps {
         // Now and then a take or an import. Some are undone and stay so: what comes next may use their numbers.
         if (2..6).contains(&(step.0 % 40)) {
@@ -815,7 +815,7 @@ fn random_sessions_survive_save_undo_and_redo() {
     let most = if var("ORION_RANDOM_SEEDS").is_some() { 1_440_000 } else { 96_000 };
     let steps = var("ORION_RANDOM_STEPS").and_then(|v| v.parse().ok()).unwrap_or(60);
     let dir = tempfile::tempdir().unwrap();
-    let demo = dir.path().join("Demo").join("Demo.scraft").to_string_lossy().into_owned();
+    let demo = dir.path().join("Demo").join("Demo.orion").to_string_lossy().into_owned();
     io::save_session(&mut orion_engine::demo::demo_engine(), &demo).unwrap();
     let mut faults = 0;
     for seed in seeds {

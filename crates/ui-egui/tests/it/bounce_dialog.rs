@@ -16,7 +16,7 @@ fn bounce_starts_in_the_session_folder_and_browse_picks_the_file_and_format() {
         Some("/Mixes/Final Mix.FLAC".into())
     });
     let mut engine = orion_engine::demo::demo_engine();
-    engine.path = Some("/Songs/Midnight Groove/Midnight Groove.scraft".into());
+    engine.path = Some("/Songs/Midnight Groove/Midnight Groove.orion".into());
     let mut app = SoundApp::new(engine, None, Services { pick_save: Some(pick_save), ..Default::default() });
     assert!(app.dialogs.open_for_command(&app.engine, "file.bounce_mix"));
     let mut h = Harness::builder().with_context_setup(orion_ui_egui::framework::install_headless).with_size(vec2(1600.0, 1000.0)).build_ui_state(
@@ -40,7 +40,7 @@ fn bounce_starts_in_the_session_folder_and_browse_picks_the_file_and_format() {
 #[test]
 fn bounce_of_a_session_with_a_relative_path_starts_in_the_default_folder() {
     let mut engine = orion_engine::demo::demo_engine();
-    engine.path = Some("Midnight Groove.scraft".into());
+    engine.path = Some("Midnight Groove.orion".into());
     let name = engine.session().name.clone();
     let mut app = SoundApp::new(engine, None, Services::default());
     assert!(app.dialogs.open_for_command(&app.engine, "file.bounce_mix"));

@@ -28,11 +28,11 @@ pub use clip::{Clip, ClipContent, Fade, FadeShape};
 pub use ids::{BusId, ClipId, GroupId, MarkerId, SourceId, TrackId};
 pub use markers::{Group, MarkerKind, MemoryLocation};
 pub use mixer::{
-    Bus, ChannelFormat, INSERT_SLOTS, Insert, Mixer, OutputPath, PLUGIN_SLOTS, PREAMP_SLOT, Route, SEND_SLOTS, SendSlot, Speaker, SurroundPan, fader_db_to_pos, fader_pos_to_db,
+    Bus, ChannelFormat, INSERT_SLOTS, Insert, Mixer, OutputPath, PLUGIN_SLOTS, PREAMP_SLOT, Route, SEND_SLOTS, Headphones, SendSlot, Speaker, SurroundPan, fader_db_to_pos, fader_pos_to_db,
 };
 pub use room_tone::RoomTone;
 pub use session::{
-    AutoName, BitDepthSetting, EditMode, EditState, FEET_FRAMES_START, MAX_COMMENT_CHARS, MAX_NAME_CHARS, SESSION_EXTENSION, Session, SessionError,
+    AutoName, BitDepthSetting, EditMode, EditState, FEET_FRAMES_START, MAX_COMMENT_CHARS, MAX_NAME_CHARS, SESSION_EXTENSION, SESSION_EXTENSIONS, Session, is_session_path, SessionError,
     Tool, TrackView, ZoomState, ZoomToggle, truncate_chars,
 };
 pub use source::{FileFormat, MediaIdentity, Source, SourceAudio, SourcePool, SourceReference, VideoSource};
@@ -40,16 +40,16 @@ pub use track::{Playlist, TRACK_COLORS, Track, TrackHeight, TrackKind};
 
 pub use orion_time as time;
 
-/// Largest `.scraft` session opened or written by Orion-Studio.
+/// Largest `.orion` session opened or written by Orion-Studio.
 pub const MAX_SESSION_BYTES: u64 = 256 << 20;
 
-/// Read a bare `.scraft` file after enforcing the caller's byte limit.
+/// Read a bare `.orion` file after enforcing the caller's byte limit.
 pub fn read_session_bytes(name: &str, bytes: &[u8], limit: u64) -> Result<String, BundleError> {
     check_session_size(name, u64::try_from(bytes.len()).unwrap_or(u64::MAX), limit, false)?;
     read_session_data(name, bytes.to_vec(), limit)
 }
 
-/// Turn already-read `.scraft` bytes into text without making another copy.
+/// Turn already-read `.orion` bytes into text without making another copy.
 pub fn read_session_data(name: &str, bytes: Vec<u8>, limit: u64) -> Result<String, BundleError> {
     check_session_size(name, u64::try_from(bytes.len()).unwrap_or(u64::MAX), limit, false)?;
     String::from_utf8(bytes).map_err(|_| BundleError::Session(format!("{name}: not a Orion-Studio session")))
@@ -72,7 +72,7 @@ pub fn session_json_len(session: &Session) -> Result<u64, BundleError> {
     Ok(count.0)
 }
 
-/// Serialize a `.scraft` session, refusing output larger than the caller's read limit while
+/// Serialize a `.orion` session, refusing output larger than the caller's read limit while
 /// keeping the temporary allocation within that limit.
 pub fn write_session(session: &Session, limit: u64) -> Result<String, BundleError> {
     write_session_named(session, "the session", limit)
@@ -144,8 +144,8 @@ mod session_io_tests {
 
     #[test]
     fn bare_session_reader_checks_size_and_utf8() {
-        assert!(read_session_bytes("song.scraft", b"{}", 1).is_err());
-        assert!(read_session_bytes("song.scraft", &[0xff], 10).is_err());
-        assert_eq!(read_session_bytes("song.scraft", b"{}", 2).unwrap(), "{}");
+        assert!(read_session_bytes("song.orion", b"{}", 1).is_err());
+        assert!(read_session_bytes("song.orion", &[0xff], 10).is_err());
+        assert_eq!(read_session_bytes("song.orion", b"{}", 2).unwrap(), "{}");
     }
 }

@@ -93,7 +93,7 @@ fn copy_to_send_says_how_many_tracks_it_left_out() {
 fn opening_a_session_that_lacks_audio_says_so() {
     let scratch = tempfile::tempdir().unwrap();
     let dir = scratch.path();
-    let path = dir.join("Song.scraft");
+    let path = dir.join("Song.orion");
     let mut app = SoundApp::new(orion_engine::demo::demo_engine(), None, Services::default());
     app.run("session.save_as", json!({"path": path})).unwrap();
     app.run("session.open", json!({"path": path})).unwrap();
@@ -119,8 +119,8 @@ fn opening_a_session_that_lacks_audio_says_so() {
     // As the browser opens it: a session file alone brings no audio.
     let bytes = app.engine.session().to_json().unwrap().into_bytes();
     let before = app.ui.announcements;
-    crate::dialogs::open_session_bytes(&mut app, "Song.scraft".into(), bytes);
-    assert_eq!(app.ui.status, format!("Opened Song.scraft ({} missing media)", files.len()));
+    crate::dialogs::open_session_bytes(&mut app, "Song.orion".into(), bytes);
+    assert_eq!(app.ui.status, format!("Opened Song.orion ({} missing media)", files.len()));
     assert!(app.ui.announcements > before && app.ui.announcement == app.ui.status, "read in the browser: heard as well as seen");
 }
 
@@ -133,7 +133,7 @@ fn importing_a_file_that_was_cut_off_leaves_a_search_of_the_media_folders_alone(
     let dir = scratch.path();
     std::fs::create_dir_all(dir.join("Media")).unwrap();
     let mut donor = orion_engine::demo::demo_engine();
-    let path = dir.join("Donor.scraft").to_string_lossy().into_owned();
+    let path = dir.join("Donor.orion").to_string_lossy().into_owned();
     orion_engine::io::save_session(&mut donor, &path).unwrap();
     let kick = donor.session().track_by_name("Kick").unwrap().clips()[0].source().unwrap();
     let wav = dir.join(&donor.session().source(kick).unwrap().path);
@@ -1005,7 +1005,7 @@ fn exporting_tracks_as_a_session_takes_an_edit_the_editor_had_not_yet_handed_ove
     app.editor_poll_due = false;
     let dir = std::env::temp_dir().join(format!("orion-ui-export-tracks-edit-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
-    let path = dir.join("Part.scraft");
+    let path = dir.join("Part.orion");
     app.run("file.export_selected_tracks_as_session", json!({"path": path, "tracks": [keys.0]})).unwrap();
     assert_eq!(polls.get(), 1, "the export polled the editors before storing");
     let mut part = orion_engine::Engine::default();
@@ -1035,7 +1035,7 @@ fn a_detached_export_takes_an_edit_the_editor_had_not_yet_handed_over() {
         app.editor_poll_fixture = Some(poll_fixture(&reports, &latest, &polls, &captures));
         app.editor_poll_due = false;
         let params = match id {
-            "session.save_copy" => json!({"path": dir.join("Copy.scraft")}),
+            "session.save_copy" => json!({"path": dir.join("Copy.orion")}),
             "file.bounce_mix" => json!({"path": dir.join("Mix.wav"), "start": 0, "end": 32}),
             "bounce dialog" => json!({"path": dir.join("Dialog.wav"), "start": 0, "end": 32}),
             _ => json!({"dir": dir.join("Stems"), "start": 0, "end": 32}),
@@ -1049,7 +1049,7 @@ fn a_detached_export_takes_an_edit_the_editor_had_not_yet_handed_over() {
         assert_eq!(polls.get(), 1, "{id} polled the editors before the copy was made");
         if id == "session.save_copy" {
             let mut copy = orion_engine::Engine::default();
-            orion_engine::io::open_session(&mut copy, dir.join("Copy.scraft")).unwrap();
+            orion_engine::io::open_session(&mut copy, dir.join("Copy.orion")).unwrap();
             let cutoff = orion_dsp::plugin_info("subtractive_synth").and_then(|i| i.param("cutoff")).unwrap();
             let stored = copy.session().track(keys).and_then(|t| t.instrument.as_ref()).and_then(|i| i.params.get("cutoff").copied());
             assert_eq!(stored, Some(660.0f32.clamp(cutoff.min, cutoff.max)));
@@ -1512,7 +1512,7 @@ fn a_drop_before_fonts_are_ready_is_imported_once_after_layout() {
     let mut app = super::SoundApp::new(orion_engine::Engine::default(), None, super::Services::default());
     let mut first =
         egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1400.0, 900.0))), ..Default::default() };
-    first.dropped_files.push(std::sync::Arc::new(TestDrop(std::path::PathBuf::from("/tmp/orion-drop.scraft"))));
+    first.dropped_files.push(std::sync::Arc::new(TestDrop(std::path::PathBuf::from("/tmp/orion-drop.orion"))));
     let mut out = ctx.run_ui(first, |ui| app.ui(ui));
     out.textures_delta.clear();
     assert!(app.take_dropped_files().is_empty(), "the drop is queued, not dropped on the font gate");
@@ -1528,7 +1528,7 @@ fn a_drop_before_fonts_are_ready_is_imported_once_after_layout() {
     }
     let dropped = app.take_dropped_files();
     assert_eq!(dropped.len(), 1, "the session file reached the shell once");
-    assert!(dropped.first().is_some_and(|f| f.path().ends_with("orion-drop.scraft")));
+    assert!(dropped.first().is_some_and(|f| f.path().ends_with("orion-drop.orion")));
     assert!(app.take_dropped_files().is_empty(), "later ticks do not replay the drop");
 }
 
@@ -5171,7 +5171,7 @@ fn exporting_tracks_as_a_session_stores_the_plugins_settings_first() {
     push_queued_param(&mut app, keys, "cutoff", 440.0);
     let dir = std::env::temp_dir().join(format!("orion-ui-export-tracks-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
-    let path = dir.join("Part.scraft");
+    let path = dir.join("Part.orion");
     app.run("file.export_selected_tracks_as_session", json!({"path": path, "tracks": [keys.0]})).unwrap();
     let mut part = orion_engine::Engine::default();
     orion_engine::io::open_session(&mut part, &path).unwrap();

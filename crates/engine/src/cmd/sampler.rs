@@ -338,14 +338,14 @@ mod tests {
         // Saved before the session: the session save renames the source's file.
         let (mut a, t) = with_sample(&one.join("tone.wav"));
         a.execute("track.save_preset", &json!({"path": preset, "track": t.0})).unwrap();
-        a.execute("session.save_as", &json!({"path": one.join("A.scraft").to_string_lossy()})).unwrap();
+        a.execute("session.save_as", &json!({"path": one.join("A.orion").to_string_lossy()})).unwrap();
         let fresh = a.session().tracks.last().unwrap().id;
         let r = a.execute("track.load_preset", &json!({"path": preset, "tracks": [fresh.0]})).unwrap();
         assert_eq!(sample(&a, fresh), sample(&a, t), "the same audio, under its new file: {r}");
         // Saved after: its file is now `Audio Files/...`, a name another session can use for other audio.
         a.execute("track.save_preset", &json!({"path": preset, "track": t.0, "replace": true})).unwrap();
         let (mut b, u) = with_sample(&two.join("tone.wav"));
-        b.execute("session.save_as", &json!({"path": two.join("B.scraft").to_string_lossy()})).unwrap();
+        b.execute("session.save_as", &json!({"path": two.join("B.orion").to_string_lossy()})).unwrap();
         let path_of = |e: &Engine, t: TrackId| e.session().sources.iter().find(|x| Some(x.id) == sample(e, t)).map(|x| x.path.clone());
         assert_eq!(path_of(&a, t), path_of(&b, u), "both sessions keep their sample under the same name");
         let fresh = b.session().tracks.last().unwrap().id;
@@ -426,7 +426,7 @@ mod tests {
         assert!(found.is_some() && found == b.session().sources.first().map(|s| s.id), "the imported file is found: {r}");
         assert!(r.get("missing_samples").is_none(), "{r}");
 
-        let song = d.join("song.scraft").to_string_lossy().into_owned();
+        let song = d.join("song.orion").to_string_lossy().into_owned();
         imported().execute("session.save_as", &json!({"path": song})).unwrap();
         let mut c = Engine::default();
         c.execute("session.open", &json!({"path": song})).unwrap();
@@ -691,7 +691,7 @@ mod tests {
         add_notes(&mut e, t, &[(64, 0, 1)]);
         e.execute("mix.sampler_load", &json!({"track": t.0, "path": wav.to_string_lossy(), "params": {"root_note": 64, "loop_mode": 1}})).unwrap();
         let before = render(&e, 1);
-        let path = d.join("song.scraft");
+        let path = d.join("song.orion");
         e.execute("session.save_as", &json!({"path": path.to_string_lossy()})).unwrap();
         std::fs::remove_file(&wav).unwrap();
         let mut e2 = Engine::default();

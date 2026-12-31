@@ -220,7 +220,7 @@ pub fn step(app: &mut SoundApp) {
         app.imports.aim_from(queued, app.doc_epoch);
         // The rest were for a session that didn't open. (One that waits for a crash notice hasn't failed: they wait
         // behind it.)
-        let session = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("scraft"));
+        let session = orion_model::is_session_path(&path);
         if session && app.plugin_crash_notices.is_empty() && !app.opening.pending() && !asking(app) && app.engine.session_serial() == open {
             return;
         }
@@ -369,7 +369,7 @@ mod tests {
     use orion_engine::Engine;
     use std::sync::mpsc::Sender;
 
-    /// A folder with the demo session saved in it as `Song.scraft`, removed when the test ends.
+    /// A folder with the demo session saved in it as `Song.orion`, removed when the test ends.
     struct Saved(PathBuf);
 
     impl Saved {
@@ -377,12 +377,12 @@ mod tests {
             let dir = std::env::temp_dir().join(format!("sc-ui-opening-{tag}-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(&dir).unwrap();
-            orion_engine::demo::demo_engine().execute("session.save", &json!({"path": dir.join("Song.scraft")})).unwrap();
+            orion_engine::demo::demo_engine().execute("session.save", &json!({"path": dir.join("Song.orion")})).unwrap();
             Self(dir)
         }
 
         fn song(&self) -> PathBuf {
-            self.0.join("Song.scraft")
+            self.0.join("Song.orion")
         }
 
         fn read(&self) -> Result<LoadedSession, String> {
@@ -495,13 +495,13 @@ mod tests {
         let _ = run(&mut app, "session.open", json!({"path": saved.song()}));
         settle(&mut app);
         assert!(app.engine.session().track_by_name("Mine").is_some());
-        assert!(app.ui.status.starts_with("Could not open Song.scraft"), "{}", app.ui.status);
+        assert!(app.ui.status.starts_with("Could not open Song.orion"), "{}", app.ui.status);
         app.ui.status.clear();
         // A worker that panics is a failure too, not a wait without end.
         drop(start(&mut app, &saved.song()));
         step(&mut app);
         assert!(!app.opening.busy());
-        assert!(app.ui.status.starts_with("Could not open Song.scraft"), "{}", app.ui.status);
+        assert!(app.ui.status.starts_with("Could not open Song.orion"), "{}", app.ui.status);
     }
 
     #[test]
@@ -667,7 +667,7 @@ mod tests {
         let mut app = app();
         app.run("track.new", json!({"name": "Mine"})).unwrap();
         app.run("transport.play", json!({})).unwrap();
-        let _tx = start(&mut app, Path::new("Song.scraft"));
+        let _tx = start(&mut app, Path::new("Song.orion"));
         let mut h = harness(app);
         h.run_steps(2);
         h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Z);
@@ -688,7 +688,7 @@ mod tests {
         app.run("ui.shortcut", json!({"command": "view.zoom_in", "shortcut": "Space"})).unwrap();
         app.run("ui.shortcut", json!({"command": "app.quit", "shortcut": "Cmd+Alt+K"})).unwrap();
         app.run("transport.play", json!({})).unwrap();
-        let _tx = start(&mut app, Path::new("Song.scraft"));
+        let _tx = start(&mut app, Path::new("Song.orion"));
         let mut h = harness(app);
         h.run_steps(2);
         h.key_press(egui::Key::Space);
@@ -796,7 +796,7 @@ mod tests {
         use egui::accesskit::Role;
         use egui_kittest::kittest::Queryable;
         let saved = Saved::new("quit");
-        let mine = saved.0.join("Mine.scraft");
+        let mine = saved.0.join("Mine.orion");
         let on_disk = || Session::from_json(&std::fs::read_to_string(&mine).unwrap()).unwrap().track_by_name("Late").is_some();
         for by_window in [false, true] {
             for answer in ["Save", "Don't Save", "Cancel", "Esc"] {
@@ -873,7 +873,7 @@ mod tests {
     #[test]
     fn a_file_after_a_broken_session_stays_out_of_the_open_one() {
         let saved = Saved::new("after-broken");
-        let (wav, broken) = (extra(&saved), saved.0.join("Broken.scraft"));
+        let (wav, broken) = (extra(&saved), saved.0.join("Broken.orion"));
         std::fs::write(&broken, b"{").unwrap();
         let mut app = app();
         let tx = start(&mut app, &saved.song());
@@ -883,7 +883,7 @@ mod tests {
         settle(&mut app);
         let s = app.engine.session();
         assert!(s.track_by_name("Kick").is_some() && !s.sources.iter().any(|x| x.name.contains("extra")));
-        assert!(app.ui.status.starts_with("Could not open Broken.scraft"), "{}", app.ui.status);
+        assert!(app.ui.status.starts_with("Could not open Broken.orion"), "{}", app.ui.status);
     }
 
     #[test]
@@ -936,7 +936,7 @@ mod tests {
             app.apply_editor_edits();
         };
         app.run("mix.instrument_param", json!({"track": track.0, "param": "cutoff", "value": 1000})).unwrap();
-        app.run("session.save", json!({"path": saved.0.join("Mine.scraft"), "replace": true})).unwrap();
+        app.run("session.save", json!({"path": saved.0.join("Mine.orion"), "replace": true})).unwrap();
         app.editor_instrument_params.push(crate::QueuedInstrumentParam {
             track,
             param: "cutoff".into(),
@@ -947,10 +947,10 @@ mod tests {
         ends_without_state(&mut app);
         assert!(app.editor_instrument_params.is_empty() && app.editor_states_unread.is_empty(), "the parameters were stored instead");
         // With nothing else to hold the edit, the question is asked, and a save ends it.
-        app.run("session.save", json!({"path": saved.0.join("Mine.scraft"), "replace": true})).unwrap();
+        app.run("session.save", json!({"path": saved.0.join("Mine.orion"), "replace": true})).unwrap();
         ends_without_state(&mut app);
         assert_eq!(app.editor_states_unread, [(track, slot)]);
-        app.run("session.save", json!({"path": saved.0.join("Mine.scraft"), "replace": true})).unwrap();
+        app.run("session.save", json!({"path": saved.0.join("Mine.orion"), "replace": true})).unwrap();
         assert!(app.editor_states_unread.is_empty());
     }
 
@@ -1038,7 +1038,7 @@ mod tests {
         use orion_dsp::plugin_activity::{Action, Note};
         let mut app = app();
         app.plugin_crash_notices = vec![Note { plugin: "Bad Reverb".into(), format: "VST3".into(), action: Action::SetUp }];
-        let _tx = start(&mut app, Path::new("Song.scraft"));
+        let _tx = start(&mut app, Path::new("Song.orion"));
         let mut h = harness(app);
         h.run_steps(3);
         h.key_press(egui::Key::Escape);

@@ -33,7 +33,7 @@ fn two_sessions_with(dir: &std::path::Path, set_up: impl Fn(&mut Engine, f64)) -
     let paths = [("First", 0.5), ("Second", 1.5)].map(|(name, value)| {
         let mut e = Engine::default();
         set_up(&mut e, value);
-        let path = dir.join(format!("{name}.scraft")).to_string_lossy().into_owned();
+        let path = dir.join(format!("{name}.orion")).to_string_lossy().into_owned();
         e.execute("session.save_as", &json!({"path": path})).unwrap();
         path
     });
@@ -619,9 +619,9 @@ fn every_save_says_which_plugin_did_not_hand_over_its_settings() {
     let mut app = with_a_silent_plugin(&dir);
     for (id, params) in [
         ("session.save", json!({})),
-        ("session.save_as", json!({"path": dir.join("As.scraft")})),
-        ("session.save_copy", json!({"path": dir.join("Copy.scraft")})),
-        ("session.save_template", json!({"path": dir.join("Template.scraft")})),
+        ("session.save_as", json!({"path": dir.join("As.orion")})),
+        ("session.save_copy", json!({"path": dir.join("Copy.orion")})),
+        ("session.save_template", json!({"path": dir.join("Template.orion")})),
     ] {
         app.ui.status.clear();
         app.ui.announcement.clear();
@@ -685,7 +685,7 @@ fn the_note_stays_after_the_save_dialog_closes() {
         let mut app = with_a_silent_plugin(&dir);
         orion_ui_egui::menus::invoke_menu(&mut app, id, "");
         let Some(Dialog::PathPrompt { path, .. }) = &mut app.dialogs.open else { panic!("no save prompt: {:?}", app.dialogs.open) };
-        *path = dir.join("Dialog.scraft").to_string_lossy().into_owned();
+        *path = dir.join("Dialog.orion").to_string_lossy().into_owned();
         let mut h = egui_kittest::Harness::builder().with_context_setup(orion_ui_egui::framework::install_headless).build_ui_state(
             |ui, app: &mut SoundApp| {
                 let ctx = ui.ctx().clone();
@@ -698,7 +698,7 @@ fn the_note_stays_after_the_save_dialog_closes() {
         h.key_press(egui::Key::Enter);
         h.run_steps(20);
         assert!(h.state().dialogs.open.is_none(), "{id}: {:?}", h.state().dialogs.open);
-        assert!(dir.join("Dialog.scraft").exists(), "{id}");
+        assert!(dir.join("Dialog.orion").exists(), "{id}");
         assert!(told(h.state()), "{id}: {:?}", h.state().ui.status);
         drop(h);
         let _ = std::fs::remove_dir_all(&dir);

@@ -91,7 +91,7 @@ fn the_transcript_lists_finds_and_goes_to_the_words() {
 #[test]
 fn the_dashboard_offers_the_recent_sessions_and_a_new_one() {
     let mut app = demo();
-    app.ui.recent_sessions = vec!["/nowhere/Album/Titre.scraft".into()];
+    app.ui.recent_sessions = vec!["/nowhere/Album/Titre.orion".into()];
     let mut h = harness(app);
     choose(&mut h, "File > Dashboard...");
     h.get_by_label("Titre  —  Album  (missing)");
@@ -103,7 +103,7 @@ fn the_dashboard_offers_the_recent_sessions_and_a_new_one() {
 #[test]
 fn the_dashboard_closes_stays_away_at_startup_and_clears_its_list() {
     let mut app = demo();
-    app.ui.recent_sessions = vec!["/nowhere/Album/Titre.scraft".into()];
+    app.ui.recent_sessions = vec!["/nowhere/Album/Titre.orion".into()];
     let mut h = harness(app);
     choose(&mut h, "File > Dashboard...");
     for on in [false, true] {

@@ -141,7 +141,7 @@ mod tests {
         assert_eq!(e.undo_history().len(), undo_steps, "Cancel remains a non-undoable view command");
 
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("cancelled.scraft");
+        let path = dir.path().join("cancelled.orion");
         crate::io::save_session(&mut e, path.to_str().unwrap()).unwrap();
         let mut reopened = Engine::default();
         crate::io::open_session(&mut reopened, &path).unwrap();

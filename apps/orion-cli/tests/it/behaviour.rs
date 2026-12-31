@@ -174,12 +174,12 @@ fn assert_refused(got: &Invoke, port: u16) {
 #[test]
 fn logged_warnings_reach_standard_error() {
     let dir = sandbox("log");
-    let first = invoke(&dir, &["run", "--save", "s.scraft"]);
+    let first = invoke(&dir, &["run", "--save", "s.orion"]);
     assert_eq!(first.code, 0, "{}", first.stderr);
     // A file where the backups folder should go: the next save that changes the session can't
     // back the old one up.
     std::fs::write(dir.join("Backups"), b"not a folder").unwrap();
-    let again = invoke(&dir, &["run", "--in", "s.scraft", "--cmd", r#"track.new={"count":1}"#, "--save", "s.scraft", "--in-place"]);
+    let again = invoke(&dir, &["run", "--in", "s.orion", "--cmd", r#"track.new={"count":1}"#, "--save", "s.orion", "--in-place"]);
     assert_eq!(again.code, 0, "{}", again.stderr);
     assert!(again.stderr.contains("warning: no backup of"), "{}", again.stderr);
     assert!(!again.stdout.contains("no backup"), "results only on standard output: {}", again.stdout);
@@ -192,11 +192,11 @@ fn logged_warnings_reach_standard_error() {
 fn unknown_flags_stop_the_work_before_it_starts() {
     let dir = sandbox("unknown-flag-reject");
     assert_usage_error(&invoke(&dir, &["convert", "in.wav", "out.wav", "--bogus"]), "unexpected argument '--bogus' found");
-    assert_usage_error(&invoke(&dir, &["run", "--bogus", "--save", "s.scraft"]), "unexpected argument '--bogus' found");
+    assert_usage_error(&invoke(&dir, &["run", "--bogus", "--save", "s.orion"]), "unexpected argument '--bogus' found");
     assert_usage_error(&invoke(&dir, &["script", "s.txt", "--bogus"]), "unexpected argument '--bogus' found");
     // A single-dash word is a flag too.
     assert_usage_error(&invoke(&dir, &["convert", "in.wav", "out.wav", "-x"]), "unexpected argument '-x' found");
-    assert!(!dir.join("out.wav").exists() && !dir.join("s.scraft").exists());
+    assert!(!dir.join("out.wav").exists() && !dir.join("s.orion").exists());
 }
 
 #[test]
@@ -247,7 +247,7 @@ fn repeated_flags_are_usage_errors_in_either_spelling() {
         &["convert", "in.wav", "a.wav", "--rate=22050", "--rate", "44100"],
         &["convert", "in.wav", "a.wav", "--bit-depth", "16", "--bit-depth", "24"],
         &["convert", "in.wav", "a.wav", "--normalize", "--normalize"],
-        &["run", "--save", "a.scraft", "--save", "b.scraft"],
+        &["run", "--save", "a.orion", "--save", "b.orion"],
         &["run", "--demo", "--demo"],
         &["run", "--demo", "--sample"],
         &["script", "s.txt", "--keep-going", "--keep-going"],
@@ -257,7 +257,7 @@ fn repeated_flags_are_usage_errors_in_either_spelling() {
         assert_usage_error(&got, "the argument '--");
         assert_eq!(got.code, 2, "{args:?}");
     }
-    assert!(!dir.join("a.wav").exists() && !dir.join("a.scraft").exists());
+    assert!(!dir.join("a.wav").exists() && !dir.join("a.orion").exists());
 }
 
 #[test]
@@ -276,13 +276,13 @@ fn run_value_flags_take_a_separate_or_inline_value() {
     let tracks = "track.new: {\"tracks\":[1]}\n";
     assert_eq!(invoke(&dir, &["run", "--cmd", "track.new"]).stdout, tracks);
     assert_eq!(invoke(&dir, &["run", "--cmd=track.new"]).stdout, tracks);
-    let save = invoke(&dir, &["run", "--save", "s1.scraft"]);
-    assert_eq!((save.code, save.stdout.as_str()), (0, "{\"audio_files_written\":0,\"path\":\"s1.scraft\"}\n"));
-    let save = invoke(&dir, &["run", "--save=s2.scraft"]);
-    assert_eq!((save.code, save.stdout.as_str()), (0, "{\"audio_files_written\":0,\"path\":\"s2.scraft\"}\n"));
-    assert!(dir.join("s1.scraft").exists() && dir.join("s2.scraft").exists());
+    let save = invoke(&dir, &["run", "--save", "s1.orion"]);
+    assert_eq!((save.code, save.stdout.as_str()), (0, "{\"audio_files_written\":0,\"path\":\"s1.orion\"}\n"));
+    let save = invoke(&dir, &["run", "--save=s2.orion"]);
+    assert_eq!((save.code, save.stdout.as_str()), (0, "{\"audio_files_written\":0,\"path\":\"s2.orion\"}\n"));
+    assert!(dir.join("s1.orion").exists() && dir.join("s2.orion").exists());
     // --in in both spellings loads the saved session.
-    for args in [["run", "--in", "s1.scraft", "--inspect"], ["run", "--in=s1.scraft", "--inspect", ""]] {
+    for args in [["run", "--in", "s1.orion", "--inspect"], ["run", "--in=s1.orion", "--inspect", ""]] {
         let args: Vec<&str> = args.into_iter().filter(|a| !a.is_empty()).collect();
         let got = invoke(&dir, &args);
         assert_eq!(got.code, 0, "{args:?}: {}", got.stderr);
@@ -318,7 +318,7 @@ fn bounce_output_is_only_replaced_with_explicit_permission() {
 #[test]
 fn a_saved_template_starts_a_new_session_headless() {
     let dir = sandbox("template");
-    let saved = invoke(&dir, &["run", "--demo", "--cmd", r#"session.save_template={"path":"band.scraft"}"#]);
+    let saved = invoke(&dir, &["run", "--demo", "--cmd", r#"session.save_template={"path":"band.orion"}"#]);
     assert_eq!(saved.code, 0, "{}", saved.stderr);
     let inspect = |args: &[&str]| -> serde_json::Value {
         let got = invoke(&dir, args);
@@ -327,14 +327,14 @@ fn a_saved_template_starts_a_new_session_headless() {
         serde_json::from_str(got.stdout.lines().last().unwrap()).unwrap()
     };
     let demo = inspect(&["run", "--demo", "--inspect", "--compact"]);
-    let new = inspect(&["run", "--cmd", r#"session.new={"template":"band.scraft","name":"Song B"}"#, "--inspect", "--compact"]);
+    let new = inspect(&["run", "--cmd", r#"session.new={"template":"band.orion","name":"Song B"}"#, "--inspect", "--compact"]);
     let names = |s: &serde_json::Value| s["tracks"].as_array().unwrap().iter().map(|t| t["name"].clone()).collect::<Vec<_>>();
     assert_eq!(names(&new), names(&demo), "the template's tracks");
     assert!(new["tracks"].as_array().unwrap().iter().all(|t| t["clips"].as_array().unwrap().is_empty()), "no clips");
     assert_eq!(new["name"], "Song B");
     assert!(new["path"].is_null(), "not saved anywhere yet");
     // A missing template fails the run.
-    let missing = invoke(&dir, &["run", "--cmd", r#"session.new={"template":"gone.scraft"}"#]);
+    let missing = invoke(&dir, &["run", "--cmd", r#"session.new={"template":"gone.orion"}"#]);
     assert_eq!(missing.code, 1);
     assert!(missing.stderr.contains("cannot use the template"), "{}", missing.stderr);
 }
@@ -350,9 +350,9 @@ fn a_session_saved_elsewhere_finds_audio_that_was_missing_then() {
         assert_eq!(got.code, 0, "{args:?}: {}", got.stderr);
         got
     };
-    ok("", &["run", "--cmd", "track.new", "--cmd", import, "--save", "a/s.scraft"]);
+    ok("", &["run", "--cmd", "track.new", "--cmd", import, "--save", "a/s.orion"]);
     let (audio, away) = (dir.join("a/Audio Files"), dir.join("away"));
-    for (folder, old, new) in [("", "a/s.scraft", "b/s.scraft"), ("a", "s.scraft", "../c/s.scraft")] {
+    for (folder, old, new) in [("", "a/s.orion", "b/s.orion"), ("a", "s.orion", "../c/s.orion")] {
         std::fs::rename(&audio, &away).unwrap();
         assert!(ok(folder, &["run", "--in", old, "--save", new]).stderr.contains("missing"));
         std::fs::rename(&away, &audio).unwrap();
@@ -420,13 +420,13 @@ fn script_runs_lines_and_takes_options_before_or_after_the_file() {
     let dir = sandbox("script");
     let got = invoke(&dir, &["script", "s.txt"]);
     assert_eq!((got.code, got.stdout.as_str(), got.stderr.as_str()), (0, "track.new: {\"tracks\":[1]}\n", ""));
-    let got = invoke(&dir, &["script", "s.txt", "--save", "sv.scraft"]);
-    assert_eq!(got.stdout, "track.new: {\"tracks\":[1]}\n{\"audio_files_written\":0,\"path\":\"sv.scraft\"}\n");
-    assert!(dir.join("sv.scraft").exists());
+    let got = invoke(&dir, &["script", "s.txt", "--save", "sv.orion"]);
+    assert_eq!(got.stdout, "track.new: {\"tracks\":[1]}\n{\"audio_files_written\":0,\"path\":\"sv.orion\"}\n");
+    assert!(dir.join("sv.orion").exists());
     assert_eq!(invoke(&dir, &["script", "s.txt", "--keep-going"]).stdout, "track.new: {\"tracks\":[1]}\n");
     assert_eq!(invoke(&dir, &["script", "--keep-going", "s.txt"]).stdout, "track.new: {\"tracks\":[1]}\n");
     assert_fails(&invoke(&dir, &["script", "nope.txt"]), &format!("nope.txt: {}", not_found()));
-    assert_fails(&invoke(&dir, &["script", "s.txt", "--in=nope.scraft"]), &format!("nope.scraft: {}", not_found()));
+    assert_fails(&invoke(&dir, &["script", "s.txt", "--in=nope.orion"]), &format!("nope.orion: {}", not_found()));
 }
 
 #[test]
@@ -500,10 +500,10 @@ fn parity_writes_a_report_with_write_in_both_spellings() {
 
 // ---- outputs that replace an input ----
 
-/// `in.wav`, `s.txt` and a saved session `s.scraft`.
+/// `in.wav`, `s.txt` and a saved session `s.orion`.
 fn sandbox_with_session(tag: &str) -> PathBuf {
     let dir = sandbox(tag);
-    assert_eq!(invoke(&dir, &["run", "--save", "s.scraft"]).code, 0);
+    assert_eq!(invoke(&dir, &["run", "--save", "s.orion"]).code, 0);
     dir
 }
 
@@ -512,7 +512,7 @@ fn an_output_that_is_an_input_is_refused_before_any_work() {
     let dir = sandbox_with_session("out-is-in");
     std::fs::hard_link(dir.join("in.wav"), dir.join("hard.wav")).unwrap();
     let (wav, session, script) =
-        (std::fs::read(dir.join("in.wav")).unwrap(), std::fs::read(dir.join("s.scraft")).unwrap(), std::fs::read(dir.join("s.txt")).unwrap());
+        (std::fs::read(dir.join("in.wav")).unwrap(), std::fs::read(dir.join("s.orion")).unwrap(), std::fs::read(dir.join("s.txt")).unwrap());
     let in_wav = dir.join("in.wav");
     let absolute = in_wav.to_str().unwrap();
     for out in ["in.wav", "./in.wav", "../{}/in.wav", absolute, "hard.wav"] {
@@ -522,17 +522,17 @@ fn an_output_that_is_an_input_is_refused_before_any_work() {
     }
     // Nothing ran: no --cmd result, no bounce, no save.
     let refused: &[(&[&str], &str)] = &[
-        (&["run", "--in", "s.scraft", "--cmd", "track.new", "--save", "s.scraft"], "--save s.scraft is the --in session"),
-        (&["run", "--in=./s.scraft", "--cmd", "track.new", "--bounce", "s.scraft"], "--bounce s.scraft is the --in session"),
+        (&["run", "--in", "s.orion", "--cmd", "track.new", "--save", "s.orion"], "--save s.orion is the --in session"),
+        (&["run", "--in=./s.orion", "--cmd", "track.new", "--bounce", "s.orion"], "--bounce s.orion is the --in session"),
         // --in-place lets only --save replace the session.
         (
-            &["run", "--in", "s.scraft", "--in-place", "--cmd", "track.new", "--bounce", "./s.scraft"],
-            "--bounce ./s.scraft is the --in session, which it would replace with audio: choose another file",
+            &["run", "--in", "s.orion", "--in-place", "--cmd", "track.new", "--bounce", "./s.orion"],
+            "--bounce ./s.orion is the --in session, which it would replace with audio: choose another file",
         ),
-        (&["script", "s.txt", "--in", "s.scraft", "--in-place", "--bounce", "s.scraft"], "--bounce s.scraft is the --in session"),
-        (&["script", "s.txt", "--in", "s.scraft", "--save", "./s.scraft"], "--save ./s.scraft is the --in session"),
+        (&["script", "s.txt", "--in", "s.orion", "--in-place", "--bounce", "s.orion"], "--bounce s.orion is the --in session"),
+        (&["script", "s.txt", "--in", "s.orion", "--save", "./s.orion"], "--save ./s.orion is the --in session"),
         (&["script", "s.txt", "--save", "./s.txt"], "--save ./s.txt is the script file, which it would replace: choose another file"),
-        (&["script", "s.txt", "--in", "s.scraft", "--in-place", "--bounce", "s.txt"], "--bounce s.txt is the script file"),
+        (&["script", "s.txt", "--in", "s.orion", "--in-place", "--bounce", "s.txt"], "--bounce s.txt is the script file"),
         (&["run", "--demo", "--cmd", "track.new", "--bounce", "b.wav", "--save", "./b.wav"], "--bounce and --save both name ./b.wav"),
     ];
     for (args, message) in refused {
@@ -541,12 +541,12 @@ fn an_output_that_is_an_input_is_refused_before_any_work() {
         assert!(got.stderr.contains("\nUsage: orion-cli "), "{}", got.stderr);
     }
     assert_eq!(std::fs::read(dir.join("in.wav")).unwrap(), wav);
-    assert_eq!(std::fs::read(dir.join("s.scraft")).unwrap(), session);
+    assert_eq!(std::fs::read(dir.join("s.orion")).unwrap(), session);
     assert_eq!(std::fs::read(dir.join("s.txt")).unwrap(), script);
     assert!(!dir.join("b.wav").exists());
     assert_usage_error(
-        &invoke(&dir, &["run", "--in-place", "--save", "s.scraft"]),
-        "the following required arguments were not provided:\n  --in <S.scraft>",
+        &invoke(&dir, &["run", "--in-place", "--save", "s.orion"]),
+        "the following required arguments were not provided:\n  --in <S.orion>",
     );
 }
 
@@ -555,80 +555,80 @@ fn an_output_that_is_an_input_is_refused_before_any_work() {
 fn an_in_place_output_that_is_another_hard_link_to_the_input_is_refused() {
     let dir = sandbox_with_session("in-place-hard-link");
     std::fs::hard_link(dir.join("in.wav"), dir.join("hard.wav")).unwrap();
-    std::fs::hard_link(dir.join("s.scraft"), dir.join("hard.scraft")).unwrap();
-    let (wav, session) = (std::fs::read(dir.join("in.wav")).unwrap(), std::fs::read(dir.join("s.scraft")).unwrap());
+    std::fs::hard_link(dir.join("s.orion"), dir.join("hard.orion")).unwrap();
+    let (wav, session) = (std::fs::read(dir.join("in.wav")).unwrap(), std::fs::read(dir.join("s.orion")).unwrap());
     assert_usage_error(
         &invoke(&dir, &["convert", "in.wav", "hard.wav", "--rate", "44100", "--in-place"]),
         "<OUT> hard.wav is another hard link to the <IN> file",
     );
-    for save in ["hard.scraft", "hard"] {
+    for save in ["hard.orion", "hard"] {
         assert_usage_error(
-            &invoke(&dir, &["run", "--in", "s.scraft", "--cmd", "track.new", "--save", save, "--in-place"]),
-            "--save hard.scraft is another hard link to the --in session",
+            &invoke(&dir, &["run", "--in", "s.orion", "--cmd", "track.new", "--save", save, "--in-place"]),
+            "--save hard.orion is another hard link to the --in session",
         );
     }
     // The input's file name in another folder is another name too.
     std::fs::create_dir(dir.join("sub")).unwrap();
-    std::fs::hard_link(dir.join("s.scraft"), dir.join("sub/s.scraft")).unwrap();
+    std::fs::hard_link(dir.join("s.orion"), dir.join("sub/s.orion")).unwrap();
     assert_usage_error(
-        &invoke(&dir, &["run", "--in", "s.scraft", "--cmd", "track.new", "--save", "sub/s.scraft", "--in-place"]),
-        "--save sub/s.scraft is another hard link to the --in session",
+        &invoke(&dir, &["run", "--in", "s.orion", "--cmd", "track.new", "--save", "sub/s.orion", "--in-place"]),
+        "--save sub/s.orion is another hard link to the --in session",
     );
     assert_eq!(std::fs::read(dir.join("in.wav")).unwrap(), wav);
-    assert_eq!(std::fs::read(dir.join("s.scraft")).unwrap(), session);
+    assert_eq!(std::fs::read(dir.join("s.orion")).unwrap(), session);
     // The input's own name is still replaced, though the file has a second one.
-    let got = invoke(&dir, &["run", "--in", "s.scraft", "--cmd", "track.new", "--save", "./s.scraft", "--in-place"]);
+    let got = invoke(&dir, &["run", "--in", "s.orion", "--cmd", "track.new", "--save", "./s.orion", "--in-place"]);
     assert_eq!(got.code, 0, "{}", got.stderr);
-    assert_ne!(std::fs::read(dir.join("s.scraft")).unwrap(), session);
+    assert_ne!(std::fs::read(dir.join("s.orion")).unwrap(), session);
 }
 
-/// `--save s` writes `s.scraft`, so that is the file that may not be the session.
+/// `--save s` writes `s.orion`, so that is the file that may not be the session.
 #[test]
 fn a_save_without_its_extension_is_refused_too_when_it_would_replace_the_session() {
     let dir = sandbox_with_session("out-is-in-short");
-    let session = std::fs::read(dir.join("s.scraft")).unwrap();
+    let session = std::fs::read(dir.join("s.orion")).unwrap();
     for (args, out) in [
-        (&["run", "--in", "s.scraft", "--cmd", "track.new", "--save", "s"][..], "s.scraft"),
-        (&["script", "s.txt", "--in", "./s.scraft", "--save", "./s"], "./s.scraft"),
+        (&["run", "--in", "s.orion", "--cmd", "track.new", "--save", "s"][..], "s.orion"),
+        (&["script", "s.txt", "--in", "./s.orion", "--save", "./s"], "./s.orion"),
     ] {
         assert_usage_error(&invoke(&dir, args), &format!("--save {out} is the --in session"));
     }
-    assert_eq!(std::fs::read(dir.join("s.scraft")).unwrap(), session);
+    assert_eq!(std::fs::read(dir.join("s.orion")).unwrap(), session);
 }
 
-/// The bounce makes a file `mix`, and then `--save mix` would write that one instead of `mix.scraft`.
+/// The bounce makes a file `mix`, and then `--save mix` would write that one instead of `mix.orion`.
 #[test]
 fn a_bounce_and_a_save_with_the_same_name_are_refused_without_an_extension_too() {
     let dir = sandbox_with_session("one-name-for-both");
     for (args, name) in [
         (&["run", "--demo", "--cmd", "track.new", "--bounce", "mix", "--save", "./mix"][..], "./mix"),
-        (&["script", "s.txt", "--bounce", "mix.scraft", "--save", "mix"], "mix.scraft"),
+        (&["script", "s.txt", "--bounce", "mix.orion", "--save", "mix"], "mix.orion"),
     ] {
         assert_usage_error(&invoke(&dir, args), &format!("--bounce and --save both name {name}"));
     }
-    assert!(!dir.join("mix").exists() && !dir.join("mix.scraft").exists());
+    assert!(!dir.join("mix").exists() && !dir.join("mix.orion").exists());
 }
 
-/// A save to `out` stages `out.scraft.tmp` and removes what has that name first.
+/// A save to `out` stages `out.orion.tmp` and removes what has that name first.
 #[test]
 fn a_file_at_the_staging_name_of_a_save_is_not_deleted() {
     let dir = sandbox_with_session("staging-name");
-    let staging = dir.join("out.scraft.tmp");
+    let staging = dir.join("out.orion.tmp");
     std::fs::copy(dir.join("s.txt"), &staging).unwrap();
     let bytes = std::fs::read(&staging).unwrap();
     for (args, file) in [
-        (&["script", "out.scraft.tmp", "--save", "out"][..], "script file"),
-        (&["run", "--in", "out.scraft.tmp", "--save", "out.scraft"], "--in session"),
-        (&["run", "--demo", "--bounce", "out.scraft.tmp", "--replace", "--save", "out.scraft"], "--bounce file"),
+        (&["script", "out.orion.tmp", "--save", "out"][..], "script file"),
+        (&["run", "--in", "out.orion.tmp", "--save", "out.orion"], "--in session"),
+        (&["run", "--demo", "--bounce", "out.orion.tmp", "--replace", "--save", "out.orion"], "--bounce file"),
     ] {
-        assert_usage_error(&invoke(&dir, args), &format!("the {file} out.scraft.tmp has the name --save stages the session under"));
+        assert_usage_error(&invoke(&dir, args), &format!("the {file} out.orion.tmp has the name --save stages the session under"));
     }
     assert_eq!(std::fs::read(&staging).unwrap(), bytes);
-    assert!(!dir.join("out.scraft").exists());
+    assert!(!dir.join("out.orion").exists());
     // A leftover no argument names doesn't stop the save.
     let got = invoke(&dir, &["script", "s.txt", "--save", "out"]);
     assert_eq!(got.code, 0, "{}", got.stderr);
-    assert!(dir.join("out.scraft").is_file());
+    assert!(dir.join("out.orion").is_file());
 }
 
 #[cfg(unix)]
@@ -638,7 +638,7 @@ fn an_output_linked_to_the_input_is_refused() {
     std::os::unix::fs::symlink("in.wav", dir.join("link.wav")).unwrap();
     std::os::unix::fs::symlink(".", dir.join("here")).unwrap();
     assert_usage_error(&invoke(&dir, &["convert", "in.wav", "link.wav"]), "<OUT> link.wav is the <IN> file");
-    assert_usage_error(&invoke(&dir, &["run", "--in", "s.scraft", "--save", "here/s.scraft"]), "--save here/s.scraft is the --in session");
+    assert_usage_error(&invoke(&dir, &["run", "--in", "s.orion", "--save", "here/s.orion"]), "--save here/s.orion is the --in session");
     // Two outputs that don't exist yet, one through a linked folder.
     assert_usage_error(&invoke(&dir, &["run", "--bounce", "here/b.wav", "--save", "b.wav"]), "--bounce and --save both name b.wav");
     assert_eq!(rate_of(&dir, "in.wav"), 48_000);
@@ -650,24 +650,24 @@ fn in_place_replaces_the_input_and_other_files_are_still_replaced() {
     let got = invoke(&dir, &["convert", "in.wav", "./in.wav", "--rate", "44100", "--in-place"]);
     assert_eq!(got.code, 0, "{}", got.stderr);
     assert_eq!(rate_of(&dir, "in.wav"), 44_100);
-    let got = invoke(&dir, &["run", "--in", "s.scraft", "--cmd", "track.new", "--save", "s.scraft", "--in-place"]);
-    assert_eq!(got.stdout, "track.new: {\"tracks\":[1]}\n{\"audio_files_written\":0,\"path\":\"s.scraft\"}\n", "{}", got.stderr);
+    let got = invoke(&dir, &["run", "--in", "s.orion", "--cmd", "track.new", "--save", "s.orion", "--in-place"]);
+    assert_eq!(got.stdout, "track.new: {\"tracks\":[1]}\n{\"audio_files_written\":0,\"path\":\"s.orion\"}\n", "{}", got.stderr);
     // The saved session holds that track, so the next one is the second.
-    assert_eq!(invoke(&dir, &["run", "--in", "s.scraft", "--cmd", "track.new"]).stdout, "track.new: {\"tracks\":[2]}\n");
+    assert_eq!(invoke(&dir, &["run", "--in", "s.orion", "--cmd", "track.new"]).stdout, "track.new: {\"tracks\":[2]}\n");
     // An existing file that is no input is replaced without --in-place.
     for rate in ["32000", "22050"] {
         let got = invoke(&dir, &["convert", "in.wav", "o.wav", "--rate", rate]);
         assert_eq!(got.code, 0, "{}", got.stderr);
     }
     assert_eq!(rate_of(&dir, "o.wav"), 22_050);
-    // other.scraft gets the script's track, then is replaced by s.scraft as it is.
+    // other.orion gets the script's track, then is replaced by s.orion as it is.
     let next_track = |session: &str| invoke(&dir, &["run", "--in", session, "--cmd", "track.new"]).stdout;
-    let got = invoke(&dir, &["script", "s.txt", "--in", "s.scraft", "--save", "other.scraft"]);
+    let got = invoke(&dir, &["script", "s.txt", "--in", "s.orion", "--save", "other.orion"]);
     assert_eq!(got.code, 0, "{}", got.stderr);
-    assert_eq!(next_track("other.scraft"), "track.new: {\"tracks\":[3]}\n");
-    let got = invoke(&dir, &["run", "--in", "s.scraft", "--save", "other.scraft"]);
+    assert_eq!(next_track("other.orion"), "track.new: {\"tracks\":[3]}\n");
+    let got = invoke(&dir, &["run", "--in", "s.orion", "--save", "other.orion"]);
     assert_eq!(got.code, 0, "{}", got.stderr);
-    assert_eq!(next_track("other.scraft"), "track.new: {\"tracks\":[2]}\n");
+    assert_eq!(next_track("other.orion"), "track.new: {\"tracks\":[2]}\n");
 }
 
 /// The input's own name is known by its path, even in a folder that can be written but not listed.
@@ -713,22 +713,22 @@ fn failed_in_place_convert_keeps_the_input() {
 fn in_place_through_a_link_replaces_the_linked_input() {
     let dir = sandbox_with_session("in-place-link");
     std::os::unix::fs::symlink("in.wav", dir.join("link.wav")).unwrap();
-    std::os::unix::fs::symlink("s.scraft", dir.join("link.scraft")).unwrap();
+    std::os::unix::fs::symlink("s.orion", dir.join("link.orion")).unwrap();
     let got = invoke(&dir, &["convert", "in.wav", "link.wav", "--rate", "44100", "--in-place"]);
     assert_eq!(got.stdout, "wrote link.wav (1 ch, 44100 Hz, 0.00 s)\n", "{}", got.stderr);
     assert_eq!(rate_of(&dir, "in.wav"), 44_100);
-    let got = invoke(&dir, &["run", "--in", "s.scraft", "--cmd", "track.new", "--save", "link.scraft", "--in-place"]);
+    let got = invoke(&dir, &["run", "--in", "s.orion", "--cmd", "track.new", "--save", "link.orion", "--in-place"]);
     assert_eq!(got.code, 0, "{}", got.stderr);
-    // s.scraft holds that track, so the next one is the second. The save adds the extension that is left out here.
-    let got = invoke(&dir, &["run", "--in", "s.scraft", "--cmd", "track.new", "--save", "link", "--in-place"]);
+    // s.orion holds that track, so the next one is the second. The save adds the extension that is left out here.
+    let got = invoke(&dir, &["run", "--in", "s.orion", "--cmd", "track.new", "--save", "link", "--in-place"]);
     assert_eq!(got.stdout.lines().next(), Some("track.new: {\"tracks\":[2]}"), "{}", got.stderr);
-    assert_eq!(invoke(&dir, &["run", "--in", "s.scraft", "--cmd", "track.new"]).stdout, "track.new: {\"tracks\":[3]}\n");
-    // The save is staged beside s.scraft, not beside the link.
-    std::fs::copy(dir.join("s.txt"), dir.join("s.scraft.tmp")).unwrap();
-    let got = invoke(&dir, &["script", "s.scraft.tmp", "--in", "s.scraft", "--save", "link.scraft", "--in-place"]);
-    assert_usage_error(&got, "the script file s.scraft.tmp has the name --save stages the session under");
-    assert!(dir.join("s.scraft.tmp").is_file());
-    for link in ["link.wav", "link.scraft"] {
+    assert_eq!(invoke(&dir, &["run", "--in", "s.orion", "--cmd", "track.new"]).stdout, "track.new: {\"tracks\":[3]}\n");
+    // The save is staged beside s.orion, not beside the link.
+    std::fs::copy(dir.join("s.txt"), dir.join("s.orion.tmp")).unwrap();
+    let got = invoke(&dir, &["script", "s.orion.tmp", "--in", "s.orion", "--save", "link.orion", "--in-place"]);
+    assert_usage_error(&got, "the script file s.orion.tmp has the name --save stages the session under");
+    assert!(dir.join("s.orion.tmp").is_file());
+    for link in ["link.wav", "link.orion"] {
         assert!(dir.join(link).symlink_metadata().unwrap().file_type().is_symlink(), "{link}");
     }
 }
@@ -796,9 +796,9 @@ fn non_unicode_file_names() {
     assert_eq!(code, 0, "{err}");
     assert!(std::fs::metadata(latin1("flac")).unwrap().len() > 0);
     // A session opens by path; only paths that go into the engine's JSON must be Unicode.
-    let (code, err) = run(vec!["run".into(), "--demo".into(), "--save".into(), dir.join("s.scraft").into()]);
+    let (code, err) = run(vec!["run".into(), "--demo".into(), "--save".into(), dir.join("s.orion").into()]);
     assert_eq!(code, 0, "{err}");
-    std::fs::rename(dir.join("s.scraft"), latin1("scraft")).unwrap();
+    std::fs::rename(dir.join("s.orion"), latin1("scraft")).unwrap();
     let (code, err) = run(vec!["info".into(), latin1("scraft").into()]);
     assert_eq!(code, 0, "{err}");
     let _ = std::fs::remove_dir_all(&dir);
@@ -813,7 +813,7 @@ fn non_unicode_session_outputs_are_rejected() {
     use std::os::unix::ffi::OsStringExt;
 
     let dir = sandbox("nonunicode-outputs");
-    for (flag, name) in [("--bounce", b"caf\xe9.wav".as_slice()), ("--save", b"caf\xe9.scraft".as_slice())] {
+    for (flag, name) in [("--bounce", b"caf\xe9.wav".as_slice()), ("--save", b"caf\xe9.orion".as_slice())] {
         let path = dir.join(OsString::from_vec(name.to_vec()));
         let (mut out, mut err) = (Vec::new(), Vec::new());
         let code = orion_cli::run(vec!["run".into(), "--demo".into(), flag.into(), path.into_os_string()], &mut out, &mut err);

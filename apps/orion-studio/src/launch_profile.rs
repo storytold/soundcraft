@@ -164,7 +164,7 @@ mod tests {
     fn direct_nightly_launch_self_isolates_into_canonical_profile_root() {
         let spec = spec();
         let expected_root = canonical_profile_root("orion-studio").unwrap();
-        let argv = args(&["--demo", "song.scraft"]);
+        let argv = args(&["--demo", "song.orion"]);
         let launch = parse_startup(BuildFlavor::NightlyV1, &spec, argv.clone(), &StartupOptions::new()).unwrap();
         assert_eq!(launch.profile, Profile::NightlyV1(expected_root));
         assert_eq!(launch.passthrough_args, argv);
@@ -175,7 +175,7 @@ mod tests {
     fn explicit_launcher_invocation_round_trips_and_preserves_file_arguments() {
         let spec = spec();
         let root = PathBuf::from(absolute());
-        let user_args = args(&["--profile-root", "session with spaces.scraft"]);
+        let user_args = args(&["--profile-root", "session with spaces.orion"]);
         let argv = launch_arguments(&root, &user_args);
         let launch = parse_startup(BuildFlavor::NightlyV1, &spec, argv, &StartupOptions::new()).unwrap();
         assert_eq!(launch.profile, Profile::NightlyV1(root));
@@ -185,7 +185,7 @@ mod tests {
     #[test]
     fn stable_build_keeps_arguments_and_refuses_nightly_flags() {
         let spec = spec();
-        for argv in [args(&[]), args(&["--demo", "a.scraft"]), args(&["--", "--launch-profile", "file.scraft"])] {
+        for argv in [args(&[]), args(&["--demo", "a.orion"]), args(&["--", "--launch-profile", "file.orion"])] {
             let launch = parse_startup(BuildFlavor::Stable, &spec, argv.clone(), &StartupOptions::new()).unwrap();
             assert_eq!(launch.profile, Profile::Stable);
             assert_eq!(launch.passthrough_args, argv);

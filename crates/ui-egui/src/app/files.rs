@@ -478,7 +478,7 @@ impl SoundApp {
         for d in std::fs::read_dir(dir).ok()?.flatten() {
             for f in std::fs::read_dir(d.path()).into_iter().flatten().flatten() {
                 let p = f.path();
-                if p.extension().and_then(std::ffi::OsStr::to_str) == Some("scraft")
+                if orion_model::is_session_path(&p)
                     && let Ok(m) = f.metadata().and_then(|m| m.modified())
                     && best.as_ref().is_none_or(|(t, _)| m > *t)
                 {
@@ -502,7 +502,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let mut app = SoundApp::new(orion_engine::demo::demo_engine(), None, crate::Services::default());
         app.autosave_dir = Some(dir.join("Autosave"));
-        let path = dir.join("Song").join("Song.scraft");
+        let path = dir.join("Song").join("Song.orion");
         app.run("session.save_as", serde_json::json!({"path": path})).unwrap();
         app.autosave_changes();
         assert!(app.latest_autosave().is_none());
@@ -566,7 +566,7 @@ mod tests {
         before.close_autosave();
         let left = autosave::leftovers(&root);
         let session = before.latest_autosave().unwrap();
-        let away = dir.path().join("away.scraft");
+        let away = dir.path().join("away.orion");
         std::fs::rename(&session, &away).unwrap();
         let mut app = app();
         app.recover(&left[0]);

@@ -941,7 +941,7 @@ mod record_tests {
         assert_eq!(plan, vec![(vox, vec![1], dir.join("Audio Files/Vox_02.wav")), (gtr, vec![2, 3], dir.join("Audio Files/Gtr_01.wav"))]);
         assert_eq!(plan_takes(&e, &dir, 2).unwrap()[1].1, vec![0, 1]);
 
-        let session = dir.join("Song.scraft").to_string_lossy().into_owned();
+        let session = dir.join("Song.orion").to_string_lossy().into_owned();
         e.execute("session.save_as", &json!({"path": session})).unwrap();
         write_take(&plan[0].2, 4_800);
         let clips = add_recording(&mut e, 96_000, vec![(vox, plan[0].2.clone())], None);
@@ -963,7 +963,7 @@ mod record_tests {
         let mut e = Engine::default();
         let vox = armed(&mut e, "Vox", "mono", "In 1");
         assert_eq!(add_recording(&mut e, 1_000, vec![(vox, path.clone())], Some(400)).len(), 3);
-        assert_eq!(save_copy(&e, &dir.join("Untitled.scraft").to_string_lossy()).unwrap(), 0);
+        assert_eq!(save_copy(&e, &dir.join("Untitled.orion").to_string_lossy()).unwrap(), 0);
         let t = e.session().track(vox).unwrap();
         let passes: Vec<_> = t.playlists.iter().flat_map(|p| p.clips.iter().map(|c| (c.source_offset(), c.start, c.length))).collect();
         assert_eq!(passes, vec![(0, 1_000, 400), (400, 1_000, 400), (800, 1_000, 250)]);
@@ -1114,7 +1114,7 @@ mod record_tests {
         let _ = std::fs::remove_dir_all(&dir);
         let mut e = Engine::default();
         let vox = armed(&mut e, "Vox", "mono", "In 1");
-        e.execute("session.save_as", &json!({"path": dir.join("Song.scraft").to_string_lossy()})).unwrap();
+        e.execute("session.save_as", &json!({"path": dir.join("Song.orion").to_string_lossy()})).unwrap();
         let plan = |start: Samples, path: &Path| Recording {
             punches: None,
             start,
@@ -1317,7 +1317,7 @@ mod record_tests {
     #[test]
     fn takes_go_into_the_allocated_folder_and_stay_there() {
         let (dir, disk, other) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-        let session = dir.path().join("Song.scraft").to_string_lossy().into_owned();
+        let session = dir.path().join("Song.orion").to_string_lossy().into_owned();
         let mut e = Engine::default();
         let vox = armed(&mut e, "Vox", "mono", "In 1");
         let gtr = armed(&mut e, "Gtr", "mono", "In 2");
@@ -1532,7 +1532,7 @@ mod record_tests {
             Some(&named.to_string_lossy()),
             FileFormat::Wav,
         );
-        e.execute("session.save_as", &json!({"path": dir.join("Song.scraft").to_string_lossy()})).unwrap();
+        e.execute("session.save_as", &json!({"path": dir.join("Song.orion").to_string_lossy()})).unwrap();
         // The file the saved session names for the source, wherever the save put it.
         let saved = e.session().sources.iter().find(|src| src.id == linked).map(|src| dir.join(&src.path)).unwrap();
         assert!(saved.exists());
@@ -1571,7 +1571,7 @@ mod record_tests {
         let _ = std::fs::remove_dir_all(&rel);
         let mut e = Engine::default();
         let vox = armed(&mut e, "Vox", "mono", "In 1");
-        e.execute("session.save_as", &json!({"path": session.join("Song.scraft").to_string_lossy()})).unwrap();
+        e.execute("session.save_as", &json!({"path": session.join("Song.orion").to_string_lossy()})).unwrap();
         let named = rel.join("Audio Files/Vox_01.wav");
         let take = std::env::current_dir().unwrap().join(&named);
         write_take(&take, 1_000);
@@ -2042,7 +2042,7 @@ mod record_tests {
         let _threshold = super::super::session::StreamThreshold::set(1 << 12);
         let mut e = Engine::default();
         let vox = armed(&mut e, "Vox", "mono", "In 1");
-        let session = dir.join("Song/Song.scraft").to_string_lossy().into_owned();
+        let session = dir.join("Song/Song.orion").to_string_lossy().into_owned();
         e.execute("session.save_as", &json!({"path": session})).unwrap();
         let path = dir.join("Song/Audio Files/Vox_01.wav");
         write_take(&path, 20_000);
@@ -2051,7 +2051,7 @@ mod record_tests {
         let range = Range::new(0, 25_000);
         let heard = orion_mix::render_range(e.session(), range, 1_024);
         assert_eq!(save_session(&mut e, &session).unwrap(), 0, "the take is saved where it was recorded");
-        let copy = dir.join("Copy/Song.scraft").to_string_lossy().into_owned();
+        let copy = dir.join("Copy/Song.orion").to_string_lossy().into_owned();
         super::super::session::save_session_copy(&e, &copy).unwrap();
         for saved in [&session, &copy] {
             let mut back = Engine::default();

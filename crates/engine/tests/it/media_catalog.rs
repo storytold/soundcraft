@@ -84,7 +84,7 @@ fn a_recording_is_found_on_another_drive_and_its_edits_survive_while_it_is_offli
     fs::write(&original, &bytes).unwrap();
     fs::write(&moved, &bytes).unwrap();
     fs::write(stage.join("take.mxf"), mxf("lav", -1)).unwrap();
-    let session = dir.join("mix.scraft");
+    let session = dir.join("mix.orion");
 
     let mut e = engine(&dir, &[&shuttle, &stage]);
     assert_eq!(run(&mut e, "media.refresh", json!({}))["files"].as_array().unwrap().len(), 3);
@@ -146,7 +146,7 @@ fn a_session_whose_recordings_are_in_place_does_not_use_the_catalog() {
     let media = folder(&dir, "Media");
     let path = media.join("take.wav");
     fs::write(&path, wave(Some([7; 16]), 0.25)).unwrap();
-    let session = dir.join("mix.scraft");
+    let session = dir.join("mix.orion");
     let mut e = engine(&dir, &[&media]);
     link(&mut e, &path);
     assert!(e.session().sources[0].media_identity.is_some());
@@ -166,7 +166,7 @@ fn a_moved_wave_is_found_and_the_file_at_its_old_path_is_not_taken_for_it() {
     let folders = [folder(&dir, "Cart"), folder(&dir, "Stage")];
     let source = folders[0].join("take.wav");
     fs::write(&source, wave(Some([7; 16]), 0.375)).unwrap();
-    let session = dir.join("wave.scraft");
+    let session = dir.join("wave.orion");
     let mut e = engine(&dir, &[&folders[0], &folders[1]]);
     link(&mut e, &source);
     run(&mut e, "session.save", json!({"path": session}));
@@ -191,7 +191,7 @@ fn an_ordinary_link_rejects_a_different_take_at_the_saved_path() {
     let (_tmp, dir) = scratch();
     let path = dir.join("take.wav");
     let media = folder(&dir, "Media");
-    let session = dir.join("mix.scraft");
+    let session = dir.join("mix.orion");
     let original = wave(None, 0.375);
     fs::write(&path, &original).unwrap();
     let mut e = engine(&dir, &[&media]);
@@ -224,7 +224,7 @@ fn an_ordinary_link_rejects_a_different_take_at_the_saved_path() {
 fn an_old_link_without_a_digest_does_not_validate_another_link_at_the_same_path() {
     let (_tmp, dir) = scratch();
     let path = dir.join("take.wav");
-    let session = dir.join("mix.scraft");
+    let session = dir.join("mix.orion");
     fs::write(&path, wave(Some([5; 16]), 0.25)).unwrap();
     let mut e = Engine::default();
     link(&mut e, &path);
@@ -250,14 +250,14 @@ fn a_linked_file_stays_where_it_is_when_its_session_is_saved_copied_or_imported(
     let mut e = Engine::default();
     link(&mut e, &path);
     let audio_folders = |names: &[&str]| names.iter().filter(|n| dir.join(n).join("Audio Files").exists()).count();
-    let session = folder(&dir, "A").join("mix.scraft");
+    let session = folder(&dir, "A").join("mix.orion");
     run(&mut e, "session.save", json!({"path": session}));
-    run(&mut e, "session.save_copy", json!({"path": folder(&dir, "B").join("copy.scraft")}));
+    run(&mut e, "session.save_copy", json!({"path": folder(&dir, "B").join("copy.orion")}));
     let mut other = Engine::default();
     run(&mut other, "file.import_session_data", json!({"path": session}));
-    run(&mut other, "session.save", json!({"path": folder(&dir, "C").join("other.scraft")}));
+    run(&mut other, "session.save", json!({"path": folder(&dir, "C").join("other.orion")}));
     assert_eq!(audio_folders(&["A", "B", "C"]), 0);
-    for session in [session, dir.join("B/copy.scraft"), dir.join("C/other.scraft")] {
+    for session in [session, dir.join("B/copy.orion"), dir.join("C/other.orion")] {
         let mut r = Engine::default();
         assert_eq!(run(&mut r, "session.open", json!({"path": session}))["missing"], json!([]));
         assert_eq!(location(&r.session().sources[0]), Ok(path.as_path()));
@@ -288,7 +288,7 @@ fn audio_imported_into_a_media_folder_is_a_recording_of_its_own_there() {
     bwf.time_reference = 24_000;
     let bytes = encode(&audio, &EncodeOptions::default().with_bwf(bwf)).unwrap();
     fs::write(&original, &bytes).unwrap();
-    let session = dir.join("mix.scraft");
+    let session = dir.join("mix.orion");
 
     let mut e = engine(&dir, &[&stage, &archive]);
     for _ in 0..2 {
@@ -413,7 +413,7 @@ fn a_take_recorded_into_a_media_folder_plays_from_there() {
         assert_eq!((clips[0].start, clips[1].start, clips[2].start), (120, clips[0].end(), clips[1].end()));
         let expected = render(&e);
         assert!(expected[0].iter().any(|v| v.abs() > 0.1));
-        let session = dir.join("mix.scraft");
+        let session = dir.join("mix.orion");
         run(&mut e, "session.save", json!({"path": session}));
         assert!(!dir.join("Audio Files").exists());
 
@@ -441,7 +441,7 @@ fn a_take_its_media_folder_refuses_is_kept_with_the_session() {
     assert_eq!(io::place_recording(&mut e, &plan, files.clone()).clips.len(), 1);
     assert_eq!(fs::read(&files[0].1).unwrap(), bytes);
     let expected = render(&e);
-    let session = dir.join("mix.scraft");
+    let session = dir.join("mix.orion");
     run(&mut e, "session.save", json!({"path": session}));
     fs::remove_dir_all(&media).unwrap();
     assert!(io::record_folder(&e).is_err(), "nothing is recorded anywhere else while the folder is away");
@@ -543,7 +543,7 @@ fn recover_media_take(publish_first: bool) {
             assert_eq!(before, identities);
         }
         assert_eq!(e.session().track(track).unwrap().clips()[0].start, 120);
-        let saved = json!({"path": dir.join(format!("recovered-{attempt}.scraft"))});
+        let saved = json!({"path": dir.join(format!("recovered-{attempt}.orion"))});
         run(&mut e, "session.save", saved.clone());
         let mut fresh = engine(&dir, &[&media]);
         run(&mut fresh, "session.open", saved);
@@ -723,7 +723,7 @@ fn a_recording_is_not_taken_from_the_folder_a_drive_that_is_away_left_behind() {
         let take = media.join("take.mxf");
         fs::write(&take, mxf("boom", 1)).unwrap();
         let folders = if around { vec![&volumes, &media] } else { vec![&media] };
-        let session = dir.join("mix.scraft");
+        let session = dir.join("mix.orion");
         let mut e = engine(&dir, &folders);
         run(&mut e, "media.refresh", json!({}));
         link(&mut e, &take);
@@ -761,7 +761,7 @@ fn what_an_away_drive_left_behind_does_not_dispute_a_connected_copy() {
     let (media, other) = (folder(&dir, "Stage"), folder(&dir, "Archive"));
     let (take, copy) = (media.join("take.mxf"), other.join("copy.mxf"));
     fs::write(&take, mxf("boom", 1)).unwrap();
-    let session = dir.join("mix.scraft");
+    let session = dir.join("mix.orion");
     let mut e = engine(&dir, &[&media, &other]);
     run(&mut e, "media.refresh", json!({}));
     link(&mut e, &take);
@@ -834,7 +834,7 @@ fn a_search_that_ends_after_the_session_changed_touches_only_what_is_still_missi
     let media = folder(&dir, "Media");
     let path = media.join("take.wav");
     fs::write(&path, wave(Some([7; 16]), 0.25)).unwrap();
-    let session = dir.join("mix.scraft");
+    let session = dir.join("mix.orion");
     let mut e = engine(&dir, &[&media]);
     link(&mut e, &path);
     run(&mut e, "session.save", json!({"path": session}));
@@ -861,7 +861,7 @@ fn recovered_media_remains_online_after_rolling_back_a_merged_zoom_cancel() {
     let media = folder(&dir, "Media");
     let original = media.join("take.wav");
     fs::write(&original, wave(Some([7; 16]), 0.25)).unwrap();
-    let session = dir.join("mix.scraft");
+    let session = dir.join("mix.orion");
     let mut e = engine(&dir, &[&media]);
     link(&mut e, &original);
     run(&mut e, "session.save", json!({"path": session}));
@@ -924,7 +924,7 @@ fn refresh_shares_equivalent_sources_and_restores_cleared_audio_on_undo() {
     let mut e = engine(&dir, &[&media]);
     link(&mut e, &path);
     link(&mut e, &path);
-    let session = dir.join("Song.scraft");
+    let session = dir.join("Song.orion");
     run(&mut e, "session.save", json!({"path":session}));
     fs::remove_file(&path).unwrap();
     run(&mut e, "session.open", json!({"path":session}));
@@ -1006,11 +1006,11 @@ fn save_as_from_a_relative_session_keeps_the_original_link() {
     link(&mut e, &take);
     e.session_mut().sources[0].path = "take.wav".into();
     e.session_mut().folder = Some(old.clone());
-    let song = old.join("Mix.scraft");
+    let song = old.join("Mix.orion");
     run(&mut e, "session.save", json!({"path":song}));
     run(&mut e, "session.open", json!({"path":song}));
     assert_eq!(e.session().sources[0].path, "take.wav");
-    let new = temp.path().join("New/Mix.scraft");
+    let new = temp.path().join("New/Mix.orion");
     run(&mut e, "session.save", json!({"path":new}));
     run(&mut e, "session.open", json!({"path":new}));
     assert!(online(&e));
@@ -1035,8 +1035,8 @@ fn deferred_import_uses_the_destination_rate_through_save_and_reopen() {
     let (_tmp, dir) = scratch();
     let media = folder(&dir, "Media");
     let file = media.join("take.wav");
-    let donor = dir.join("Donor.scraft");
-    let mix = dir.join("Mix.scraft");
+    let donor = dir.join("Donor.orion");
+    let mix = dir.join("Mix.orion");
     fs::write(&file, wave(Some([6; 16]), 0.25)).unwrap();
     let mut e = engine(&dir, &[&media]);
     link(&mut e, &file);

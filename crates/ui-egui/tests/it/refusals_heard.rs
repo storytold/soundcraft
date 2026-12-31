@@ -53,7 +53,7 @@ fn run_until_said(h: &mut Harness<'_, SoundApp>, words: &str) {
 
 /// A template or a session that isn't there.
 fn gone() -> String {
-    std::env::temp_dir().join("orion-refusals-heard").join("Gone.scraft").to_string_lossy().into_owned()
+    std::env::temp_dir().join("orion-refusals-heard").join("Gone.orion").to_string_lossy().into_owned()
 }
 
 #[test]
@@ -216,7 +216,7 @@ fn a_failing_autosave_is_heard_again_after_one_that_worked() {
         h.state_mut().run("track.new", json!({"kind": "audio"})).unwrap();
         h.state_mut().ui.status.clear();
     };
-    let session = || std::fs::read_dir(&root).ok()?.map(|f| f.unwrap().path().join("session.scraft")).find(|p| p.exists());
+    let session = || std::fs::read_dir(&root).ok()?.map(|f| f.unwrap().path().join("session.orion")).find(|p| p.exists());
     // An edit, until the writer has written it.
     let edit_and_write = |h: &mut Harness<'_, SoundApp>| {
         let written = || session().and_then(|p| std::fs::metadata(p).unwrap().modified().ok());

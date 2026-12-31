@@ -349,7 +349,7 @@ fn an_edited_location_survives_save_and_reopen() {
     let dir = std::env::temp_dir().join(format!("orion-ui-marker-dialog-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("Song.scraft");
+    let path = dir.join("Song.orion");
     let mut engine = engine();
     engine.execute("view.ruler_markers2", &json!({"visible": true})).unwrap();
     engine.execute("markers.add", &json!({"name": "Plain", "at": 300_000, "color": [9, 9, 9]})).unwrap();

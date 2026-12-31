@@ -96,7 +96,7 @@ fn commit_preserves_bus_and_send_audio_after_undo_reopen_and_wav_export() {
 
         let dir = std::env::temp_dir().join(format!("orion-commit-layout-{}-{}", std::process::id(), format.channels()));
         let _ = std::fs::remove_dir_all(&dir);
-        let path = dir.join("Commit.scraft").to_string_lossy().into_owned();
+        let path = dir.join("Commit.orion").to_string_lossy().into_owned();
         io::save_session(&mut e, &path).unwrap();
         let mut reopened = Engine::default();
         assert!(io::open_session(&mut reopened, &path).unwrap().is_empty());

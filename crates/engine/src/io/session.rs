@@ -9,11 +9,11 @@ use super::{
     stored_path, write_session, write_session_at,
 };
 
-/// Save the session to `path` (a `.scraft` file). Audio that only exists in memory is written
+/// Save the session to `path` (a `.orion` file). Audio that only exists in memory is written
 /// as 32-bit float WAV into `Audio Files/` next to it. Returns how many audio files were written.
 ///
 /// In the browser there are no folders: the session and all its audio go out as one bundle file
-/// (`<name>.scraftz`, see [`session_bundle`]) through the host's delivery hook ([`set_deliver`]).
+/// (`<name>.orionz`, see [`session_bundle`]) through the host's delivery hook ([`set_deliver`]).
 pub fn save_session(e: &mut Engine, path: &str) -> Result<usize> {
     if cfg!(target_arch = "wasm32") {
         return save_session_bundle(e, path);
@@ -249,14 +249,14 @@ pub(crate) fn save_session_copy_to(e: &Engine, file: PathBuf) -> Result<usize> {
         return Err(bad("choose a destination without parent traversal through a missing folder"));
     }
     if let Some(open) = e.path.as_deref().map(Path::new)
-        && (super::same_save_destination(open, &file) || super::same_save_destination(open, &file.with_extension("scraft.tmp")))
+        && (super::same_save_destination(open, &file) || super::same_save_destination(open, &file.with_extension("orion.tmp")))
     {
         return Err(bad("choose a destination other than the open session"));
     }
     write_session_at(e.session(), file, false, &mut NewFiles::new()).map(|(_, n, _)| n)
 }
 
-/// Open a `.scraft` session and decode its audio files (files that are missing or were cut short are reported,
+/// Open a `.orion` session and decode its audio files (files that are missing or were cut short are reported,
 /// not fatal).
 pub fn open_session(e: &mut Engine, path: impl AsRef<Path>) -> Result<Vec<String>> {
     let path = path.as_ref();
@@ -587,7 +587,7 @@ mod save_tests {
         // #892: a session file is read whole and parsed; past the cap it is refused by its size.
         // The file's length is set, not written, so it takes no time or space to make.
         let dir = Scratch::new("huge-session");
-        let path = dir.0.join("Huge.scraft");
+        let path = dir.0.join("Huge.orion");
         std::fs::File::create(&path).unwrap().set_len(crate::io::MAX_SESSION_BYTES + 1).unwrap();
         let mut e = crate::demo::demo_engine();
         let err = open_session(&mut e, &path).unwrap_err().to_string();
@@ -603,38 +603,38 @@ mod save_tests {
         // session; the limit is lowered for this test so a small session reaches it.
         let dir = Scratch::new("refused-save");
         let path = |p: &str| dir.0.join(p).to_string_lossy().into_owned();
-        save_session(&mut with_take(0.5), &path("A/Song.scraft")).unwrap();
-        let saved = std::fs::metadata(path("A/Song.scraft")).unwrap().len();
+        save_session(&mut with_take(0.5), &path("A/Song.orion")).unwrap();
+        let saved = std::fs::metadata(path("A/Song.orion")).unwrap().len();
         let untouched = |sub: &str| assert!(!dir.0.join(sub).exists(), "{sub} was written");
         {
             let _limit = crate::io::SessionLimit::set(saved - 1);
             let mut e = with_take(0.5);
-            let err = save_session(&mut e, &path("B/Song.scraft")).unwrap_err().to_string();
-            assert_eq!(err, format!("{} is too large to save: over {} bytes, more than Orion-Studio opens", path("B/Song.scraft"), saved - 1));
+            let err = save_session(&mut e, &path("B/Song.orion")).unwrap_err().to_string();
+            assert_eq!(err, format!("{} is too large to save: over {} bytes, more than Orion-Studio opens", path("B/Song.orion"), saved - 1));
             assert!(e.is_dirty() && e.path.is_none());
-            let err = e.execute("session.save_copy", &json!({"path": path("C/Song.scraft")})).unwrap_err().to_string();
+            let err = e.execute("session.save_copy", &json!({"path": path("C/Song.orion")})).unwrap_err().to_string();
             assert!(err.contains("too large to save"), "{err}");
             for sub in ["B", "C"] {
                 untouched(sub);
             }
             // An open refuses the session saved before, now over the limit.
-            let err = open_session(&mut Engine::default(), path("A/Song.scraft")).unwrap_err().to_string();
+            let err = open_session(&mut Engine::default(), path("A/Song.orion")).unwrap_err().to_string();
             assert!(err.contains("too large to open"), "{err}");
         }
         {
             // A template holds no audio or clips: a smaller limit refuses it.
             let _limit = crate::io::SessionLimit::set(100);
             std::fs::create_dir_all(dir.0.join("D")).unwrap();
-            let err = with_take(0.5).execute("session.save_template", &json!({"path": path("D/Song.scraft")})).unwrap_err().to_string();
+            let err = with_take(0.5).execute("session.save_template", &json!({"path": path("D/Song.orion")})).unwrap_err().to_string();
             assert!(err.contains("too large to save"), "{err}");
-            untouched("D/Song.scraft");
+            untouched("D/Song.orion");
         }
         // Checked before the audio file is named, against the longest name it can get: a
         // session at the limit plus that margin is saved, and is the same size as before.
         let _limit = crate::io::SessionLimit::set(saved + 5);
-        save_session(&mut with_take(0.5), &path("B/Song.scraft")).unwrap();
-        assert_eq!(std::fs::metadata(path("B/Song.scraft")).unwrap().len(), saved);
-        assert_eq!(reopen(&path("B/Song.scraft")).session().sources.len(), 1);
+        save_session(&mut with_take(0.5), &path("B/Song.orion")).unwrap();
+        assert_eq!(std::fs::metadata(path("B/Song.orion")).unwrap().len(), saved);
+        assert_eq!(reopen(&path("B/Song.orion")).session().sources.len(), 1);
     }
 
     #[test]
@@ -648,7 +648,7 @@ mod save_tests {
         assert_eq!(Session::from_json(&text).unwrap(), old);
         let mut r = Engine::default();
         let dir = Scratch::new("reparse");
-        let path = dir.0.join("Song.scraft").to_string_lossy().into_owned();
+        let path = dir.0.join("Song.orion").to_string_lossy().into_owned();
         save_session(&mut e, &path).unwrap();
         assert_eq!(open_session(&mut r, &path).unwrap(), Vec::<String>::new());
         assert_eq!(r.session().tracks, e.session().tracks);
@@ -658,7 +658,7 @@ mod save_tests {
     #[test]
     fn opening_names_a_file_that_was_cut_off() {
         let dir = Scratch::new("cut-off");
-        let path = dir.0.join("Song.scraft").to_string_lossy().into_owned();
+        let path = dir.0.join("Song.orion").to_string_lossy().into_owned();
         save_session(&mut with_take(0.5), &path).unwrap();
         let wav = dir.0.join("Audio Files/Audio 1_02.wav");
         let whole = std::fs::metadata(&wav).unwrap().len();
@@ -692,7 +692,7 @@ mod save_tests {
         let mut e = crate::demo::demo_engine();
         e.execute("mix.volume", &serde_json::json!({"track": "Kick", "db": -7.0})).unwrap();
         let dir = std::env::temp_dir().join(format!("orion-autosave-{}", std::process::id()));
-        let path = dir.join("Midnight Groove.scraft");
+        let path = dir.join("Midnight Groove.orion");
         let p = path.to_string_lossy().into_owned();
         let n1 = save_copy(&e, &p).unwrap();
         let n2 = save_copy(&e, &p).unwrap();
@@ -727,7 +727,7 @@ mod save_tests {
     #[test]
     fn undo_past_a_save_into_a_moved_folder_keeps_each_clips_audio() {
         let dir = Scratch::new("moved-undo");
-        let path = dir.0.join("Song/Song.scraft").to_string_lossy().into_owned();
+        let path = dir.0.join("Song/Song.orion").to_string_lossy().into_owned();
         let import = |e: &mut Engine, level: f32| {
             let audio = AudioBuffer { sample_rate: 48_000, channels: vec![vec![level; 4_800]] };
             let file = dir.0.join(format!("{level}/Vox.wav"));
@@ -762,7 +762,7 @@ mod save_tests {
     #[test]
     fn undo_past_a_save_leaves_a_file_that_sources_share_alone() {
         let dir = Scratch::new("shared-undo");
-        let path = dir.0.join("Song/Song.scraft").to_string_lossy().into_owned();
+        let path = dir.0.join("Song/Song.orion").to_string_lossy().into_owned();
         let mut e = Engine::default();
         let s = e.session_mut();
         for _ in 0..2 {
@@ -795,7 +795,7 @@ mod save_tests {
     #[test]
     fn a_take_brought_back_after_a_save_into_a_moved_folder_keeps_its_audio() {
         let dir = Scratch::new("moved-take");
-        let path = dir.0.join("Song/Song.scraft").to_string_lossy().into_owned();
+        let path = dir.0.join("Song/Song.orion").to_string_lossy().into_owned();
         let mut e = Engine::default();
         let track = e.execute("track.new", &json!({"name": "Vox", "format": "mono"})).unwrap()["tracks"][0].as_u64().unwrap();
         e.execute("mix.record_arm", &json!({"tracks": [track], "value": true})).unwrap();
@@ -828,7 +828,7 @@ mod save_tests {
     fn a_save_works_again_once_the_sessions_drive_is_back() {
         let dir = Scratch::new("drive-away");
         let (drive, away) = (dir.0.join("Drive"), dir.0.join("Away"));
-        let path = drive.join("Song/Song.scraft").to_string_lossy().into_owned();
+        let path = drive.join("Song/Song.orion").to_string_lossy().into_owned();
         let mut e = with_take(0.5);
         save_session(&mut e, &path).unwrap();
         e.execute("mix.volume", &json!({"track": e.session().tracks[0].id.0, "db": -3.0})).unwrap();
@@ -856,7 +856,7 @@ mod save_tests {
 
     fn undo_past_a_failed_save(folder: &str, names: [&str; 2]) {
         let dir = Scratch::new(folder);
-        let path = dir.0.join("Song/Song.scraft").to_string_lossy().into_owned();
+        let path = dir.0.join("Song/Song.orion").to_string_lossy().into_owned();
         let mut e = Engine::default();
         let add = |e: &mut Engine, name: &str, level: f32| {
             let s = e.session_mut();
@@ -895,7 +895,7 @@ mod save_tests {
     fn two_takes_that_name_one_file_keep_their_own_audio() {
         for (tag, save_between) in [("moved-takes-saved", true), ("moved-takes-unsaved", false)] {
             let dir = Scratch::new(tag);
-            let path = dir.0.join("Song/Song.scraft").to_string_lossy().into_owned();
+            let path = dir.0.join("Song/Song.orion").to_string_lossy().into_owned();
             let mut e = Engine::default();
             let track = e.execute("track.new", &json!({"name": "Vox", "format": "mono"})).unwrap()["tracks"][0].as_u64().unwrap();
             e.execute("mix.record_arm", &json!({"tracks": [track], "value": true})).unwrap();
@@ -928,7 +928,7 @@ mod save_tests {
     /// Three clips named "Vox" saved in `Song`, the first one deleted and the folder then moved away: the
     /// next save gives the names of the last two one down.
     fn moved_away(dir: &Scratch, names: [&str; 3]) -> (Engine, String) {
-        let path = dir.0.join("Song/Song.scraft").to_string_lossy().into_owned();
+        let path = dir.0.join("Song/Song.orion").to_string_lossy().into_owned();
         let mut e = Engine::default();
         let mut ids = Vec::new();
         for (name, level) in names.into_iter().zip([0.25, 0.5, 0.75]) {
@@ -1001,7 +1001,7 @@ mod save_tests {
     fn an_unfinished_file_is_not_taken_for_the_audio_it_was_written_for() {
         for streamed in [false, true] {
             let dir = Scratch::new(&format!("disk-goes-own-{streamed}"));
-            let path = dir.0.join("Song/Song.scraft").to_string_lossy().into_owned();
+            let path = dir.0.join("Song/Song.orion").to_string_lossy().into_owned();
             let mut e = with_take(0.5);
             save_session(&mut e, &path).unwrap();
             let id = e.session().sources[0].id;
@@ -1032,7 +1032,7 @@ mod save_tests {
     fn a_song_whose_audio_found_no_room_counts_as_changed() {
         for (streamed, renamed) in [(false, false), (true, false), (false, true)] {
             let dir = Scratch::new(&format!("disk-full-{streamed}-{renamed}"));
-            let path = dir.0.join("Song/Song.scraft").to_string_lossy().into_owned();
+            let path = dir.0.join("Song/Song.orion").to_string_lossy().into_owned();
             let mut e = with_take(0.5);
             save_session(&mut e, &path).unwrap();
             if renamed {
@@ -1074,7 +1074,7 @@ mod save_tests {
             return;
         }
         let mut e = with_take(0.5);
-        e.execute("session.save_as", &json!({"path": "Song.scraft"})).unwrap();
+        e.execute("session.save_as", &json!({"path": "Song.orion"})).unwrap();
         std::fs::remove_file(&e.session().sources[0].path).unwrap();
         let full = crate::io::DiskGoes::full();
         assert!(e.execute("session.save", &json!({})).is_err());
@@ -1082,7 +1082,7 @@ mod save_tests {
         assert!(e.is_dirty(), "only memory has the audio");
         e.execute("session.save", &json!({})).unwrap();
         assert!(!e.is_dirty(), "a save settles it");
-        reopen("Song.scraft");
+        reopen("Song.orion");
     }
 
     /// With the disk away, nothing tells that `vox.wav` and `Vox.wav` are one file on it.
@@ -1128,7 +1128,7 @@ mod save_tests {
             clip.fade_in.len = 2_000;
             crate::edit::place_clip(s, t, clip);
         }
-        let path = dir.0.join("Long/Long.scraft").to_string_lossy().into_owned();
+        let path = dir.0.join("Long/Long.orion").to_string_lossy().into_owned();
         save_session(&mut e, &path).unwrap();
         path
     }
@@ -1160,7 +1160,7 @@ mod save_tests {
         assert!(held * 2 < sample_bytes(&decoded), "{held} bytes held for {} decoded", sample_bytes(&decoded));
         let health = disk.execute("session.audio_health", &json!({})).unwrap();
         assert_eq!(health["healthy"], true, "{health}");
-        let copy = dir.0.join("Copy/Long.scraft").to_string_lossy().into_owned();
+        let copy = dir.0.join("Copy/Long.orion").to_string_lossy().into_owned();
         save_session_copy(&disk, &copy).unwrap();
         drop(_threshold);
         let copied = reopen(&copy);
@@ -1214,7 +1214,7 @@ mod save_tests {
                 std::fs::OpenOptions::new().write(true).open(&copy).unwrap().set_modified(time).unwrap();
             }
         }
-        assert_eq!(loaded(&reopen(&dir.0.join("Copied/Long.scraft").to_string_lossy())), [true, true]);
+        assert_eq!(loaded(&reopen(&dir.0.join("Copied/Long.orion").to_string_lossy())), [true, true]);
     }
 
     #[test]
@@ -1223,7 +1223,7 @@ mod save_tests {
         let path = long_takes(&dir, 1, 5 * orion_mix::STREAM_BLOCK);
         let _threshold = StreamThreshold::set(1 << 10);
         let mut e = reopen(&path);
-        let copy = dir.0.join("Other/Other.scraft").to_string_lossy().into_owned();
+        let copy = dir.0.join("Other/Other.orion").to_string_lossy().into_owned();
         save_session(&mut e, &copy).unwrap();
         assert_eq!(loaded(&e), [false], "the copy is scanned once, by the save");
         assert_eq!(loaded(&reopen(&copy)), [true]);
@@ -1241,7 +1241,7 @@ mod save_tests {
         let _threshold = StreamThreshold::set(1 << 10);
         let mut e = Engine::default();
         e.execute("file.import_audio", &json!({"link": true, "path": take})).unwrap();
-        let linked = dir.0.join("Linked/Linked.scraft").to_string_lossy().into_owned();
+        let linked = dir.0.join("Linked/Linked.orion").to_string_lossy().into_owned();
         save_session(&mut e, &linked).unwrap();
         assert!(e.session().sources[0].reference.digest.is_some(), "the take is checked by its digest on each open");
         assert_eq!(loaded(&reopen(&linked)), [false]);
@@ -1412,7 +1412,7 @@ mod save_tests {
         let s = e.session_mut();
         let cid = s.new_clip_id();
         crate::edit::place_clip(s, t, Clip::midi(cid, "notes", 0, 48_000 * 2, seq));
-        let path = dir.0.join("Sampler/Sampler.scraft").to_string_lossy().into_owned();
+        let path = dir.0.join("Sampler/Sampler.orion").to_string_lossy().into_owned();
         save_session(&mut e, &path).unwrap();
         let range = Range::new(0, 48_000);
         let before = orion_mix::render_range(e.session(), range, 512);
@@ -1575,7 +1575,7 @@ mod save_tests {
         let want = orion_mix::render_range(decoded.session(), range, 1_024);
         let _threshold = StreamThreshold::set(1 << 20);
         let mut e = reopen(&path);
-        let moved = dir.0.join("Moved/Moved.scraft").to_string_lossy().into_owned();
+        let moved = dir.0.join("Moved/Moved.orion").to_string_lossy().into_owned();
         save_session(&mut e, &moved).unwrap();
         let st = &takes(&e)[0];
         assert!(st.path().starts_with(dir.0.join("Moved")), "{}", st.path().display());
@@ -1593,7 +1593,7 @@ mod save_tests {
         let (track, source) = (e.session().tracks[0].id, e.session().sources[0].id);
         e.execute("edit.copy", &json!({"tracks": [track], "start": 0, "end": 10_000})).unwrap();
         let before = e.session().pool.get(source).unwrap().clone();
-        let moved = dir.0.join("Moved/Moved.scraft").to_string_lossy().into_owned();
+        let moved = dir.0.join("Moved/Moved.orion").to_string_lossy().into_owned();
         save_session(&mut e, &moved).unwrap();
         assert!(!Arc::ptr_eq(&before, e.session().pool.get(source).unwrap()), "the save replaced the audio handle");
         let n = e.session().sources.len();
@@ -1629,7 +1629,7 @@ mod save_tests {
         use craft_audio::{BwfInfo, BwfUmid, EncodeOptions};
         let dir = Scratch::new("sampler-undo");
         let file = dir.0.join("take.wav");
-        let session = dir.0.join("Mix.scraft");
+        let session = dir.0.join("Mix.orion");
         let opts = EncodeOptions::default().with_bwf(BwfInfo::default().with_umid(BwfUmid::from_material_uuid([5; 16])));
         let wav = craft_audio::encode(&AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.25; 4096]] }, &opts).unwrap();
         std::fs::write(&file, &wav).unwrap();
@@ -1671,7 +1671,7 @@ mod save_tests {
         for (name, bytes) in [("voice.wav", wav), ("boom.mxf", mxf)] {
             let dir = Scratch::new(name);
             let file = dir.0.join(name);
-            let session = dir.0.join("Mix.scraft");
+            let session = dir.0.join("Mix.orion");
             let moved = dir.0.join(format!("copy-{name}"));
             std::fs::write(&file, &bytes).unwrap();
             let mut e = Engine::default();
@@ -1728,7 +1728,7 @@ mod save_tests {
             orion_mix::streamed(e.session().pool.get(src.id).unwrap()).expect("the take plays from disk").path().to_path_buf()
         };
         let mut e = reopen(&path);
-        let moved = dir.0.join("Moved/Moved.scraft").to_string_lossy().into_owned();
+        let moved = dir.0.join("Moved/Moved.orion").to_string_lossy().into_owned();
         save_session(&mut e, &moved).unwrap();
         for e in [&e, &reopen(&moved)] {
             assert_eq!(stream(e), file, "Save As leaves a linked take where it is");
@@ -1790,11 +1790,11 @@ mod save_tests {
         let dir = std::env::temp_dir().join(format!("orion-no-replace-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let path = |p: &str| dir.join(p).to_string_lossy().into_owned();
-        save_session(&mut with_take(0.5), &path("A/A.scraft")).unwrap();
-        save_session(&mut with_take(-0.25), &path("A/A v2.scraft")).unwrap();
-        save_session(&mut with_take(0.75), &path("B/B.scraft")).unwrap();
-        save_session(&mut reopen(&path("B/B.scraft")), &path("A/B.scraft")).unwrap();
-        let levels = ["A/A.scraft", "A/A v2.scraft", "B/B.scraft", "A/B.scraft"].map(|p| {
+        save_session(&mut with_take(0.5), &path("A/A.orion")).unwrap();
+        save_session(&mut with_take(-0.25), &path("A/A v2.orion")).unwrap();
+        save_session(&mut with_take(0.75), &path("B/B.orion")).unwrap();
+        save_session(&mut reopen(&path("B/B.orion")), &path("A/B.orion")).unwrap();
+        let levels = ["A/A.orion", "A/A v2.orion", "B/B.orion", "A/B.orion"].map(|p| {
             let r = reopen(&path(p));
             r.session().pool.get(r.session().sources[0].id).unwrap().buffer.channels[0][0]
         });
@@ -1806,7 +1806,7 @@ mod save_tests {
     fn consolidating_twice_keeps_both_renders() {
         let dir = std::env::temp_dir().join(format!("orion-consolidate-twice-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let path = dir.join("Song.scraft").to_string_lossy().into_owned();
+        let path = dir.join("Song.orion").to_string_lossy().into_owned();
         let mut e = crate::demo::demo_engine();
         let kick = e.session().track_by_name("Kick").unwrap().id;
         let end = e.session().content_end();
@@ -1823,7 +1823,7 @@ mod save_tests {
     fn saving_after_undo_reuses_the_saved_audio() {
         let dir = std::env::temp_dir().join(format!("orion-undo-resave-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let path = dir.join("Song.scraft").to_string_lossy().into_owned();
+        let path = dir.join("Song.orion").to_string_lossy().into_owned();
         let mut e = with_take(0.5);
         e.execute("track.new", &json!({})).unwrap();
         assert_eq!(save_session(&mut e, &path).unwrap(), 1);
@@ -1839,24 +1839,24 @@ mod save_tests {
         let _ = std::fs::remove_dir_all(&dir);
         let path = |p: &str| dir.join(p).to_string_lossy().into_owned();
         let level = |r: &Engine| r.session().pool.get(r.session().sources[0].id).unwrap().buffer.channels[0][0];
-        save_session(&mut with_take(-0.25), &path("B/Other.scraft")).unwrap();
+        save_session(&mut with_take(-0.25), &path("B/Other.orion")).unwrap();
         let mut e = with_take(0.5);
-        save_session(&mut e, &path("A/A.scraft")).unwrap();
+        save_session(&mut e, &path("A/A.orion")).unwrap();
         e.execute("track.new", &json!({})).unwrap();
-        save_session(&mut e, &path("B/B.scraft")).unwrap();
+        save_session(&mut e, &path("B/B.orion")).unwrap();
         e.execute("edit.undo", &json!({})).unwrap();
         e.execute("session.save", &json!({})).unwrap();
-        assert_eq!(level(&reopen(&path("B/B.scraft"))), 0.5);
-        e.execute("session.save_copy", &json!({"path": path("A/Copy.scraft")})).unwrap();
+        assert_eq!(level(&reopen(&path("B/B.orion"))), 0.5);
+        e.execute("session.save_copy", &json!({"path": path("A/Copy.orion")})).unwrap();
         e.execute("session.save", &json!({})).unwrap();
-        assert_eq!(level(&reopen(&path("B/B.scraft"))), 0.5);
+        assert_eq!(level(&reopen(&path("B/B.orion"))), 0.5);
         std::fs::remove_file(dir.join("A/Audio Files/Audio 1_02.wav")).unwrap();
         let mut missing = Engine::default();
-        open_session(&mut missing, path("A/A.scraft")).unwrap();
-        save_session(&mut missing, &path("B/Moved.scraft")).unwrap();
+        open_session(&mut missing, path("A/A.orion")).unwrap();
+        save_session(&mut missing, &path("B/Moved.orion")).unwrap();
         let mut r = Engine::default();
         assert_eq!(
-            open_session(&mut r, path("B/Moved.scraft")).unwrap(),
+            open_session(&mut r, path("B/Moved.orion")).unwrap(),
             vec![dir.join("A").join("Audio Files").join("Audio 1_02.wav").display().to_string()]
         );
         let _ = std::fs::remove_dir_all(&dir);
@@ -1866,7 +1866,7 @@ mod save_tests {
     fn saving_over_another_session_needs_replace() {
         let dir = std::env::temp_dir().join(format!("orion-replace-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let path = dir.join("Song.scraft").to_string_lossy().into_owned();
+        let path = dir.join("Song.orion").to_string_lossy().into_owned();
         let mut first = with_take(0.5);
         first.execute("session.save_as", &json!({"path": path})).unwrap();
         first.execute("session.save", &json!({})).unwrap();
@@ -1879,7 +1879,7 @@ mod save_tests {
             assert!(err.to_string().contains("`replace: true`"), "{id}: {err}");
         }
         assert_eq!(std::fs::read_dir(dir.join("Audio Files")).unwrap().count(), 1);
-        Engine::default().execute("session.save_as", &json!({"path": dir.join("New/New.scraft")})).unwrap();
+        Engine::default().execute("session.save_as", &json!({"path": dir.join("New/New.orion")})).unwrap();
         std::fs::copy(&path, dir.join("Song")).unwrap();
         let mut bare = Engine::default();
         open_session(&mut bare, dir.join("Song")).unwrap();
@@ -1895,7 +1895,7 @@ mod save_tests {
         let dir = std::env::temp_dir().join(format!("orion-backups-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("Song.scraft");
+        let path = dir.join("Song.orion");
         let mut e = Engine::default();
         let mut versions = Vec::new();
         for i in 0..12 {
@@ -1904,13 +1904,13 @@ mod save_tests {
             save_session(&mut e, &path.to_string_lossy()).unwrap();
             versions.push(std::fs::read(&path).unwrap());
         }
-        let backup = |n: usize| std::fs::read(dir.join(format!("Backups/Song backup {n}.scraft"))).ok();
+        let backup = |n: usize| std::fs::read(dir.join(format!("Backups/Song backup {n}.orion"))).ok();
         assert_eq!(std::fs::read_dir(dir.join("Backups")).unwrap().count(), 10);
         assert_eq!((backup(1), backup(2), backup(11)), (None, Some(versions[1].clone()), Some(versions[10].clone())));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// The contents of every backup of `Song.scraft` in `dir` (every file in `Backups/`), sorted.
+    /// The contents of every backup of `Song.orion` in `dir` (every file in `Backups/`), sorted.
     fn backup_contents(dir: &std::path::Path) -> Vec<Vec<u8>> {
         let mut found: Vec<Vec<u8>> = std::fs::read_dir(dir.join("Backups"))
             .unwrap()
@@ -1929,7 +1929,7 @@ mod save_tests {
         let dir = std::env::temp_dir().join(format!("orion-backups-recent-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("Song.scraft");
+        let path = dir.join("Song.orion");
         let mut replaced: Vec<Vec<u8>> = Vec::new();
         for i in 0..30 {
             let version = format!("version {i}").into_bytes();
@@ -1950,11 +1950,11 @@ mod save_tests {
         let dir = std::env::temp_dir().join(format!("orion-backups-wrap-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("Backups")).unwrap();
-        let path = dir.join("Song.scraft");
+        let path = dir.join("Song.orion");
         let mut replaced: Vec<Vec<u8>> = Vec::new();
         for n in BACKUP_RUN_LIMIT - 4..=BACKUP_RUN_LIMIT {
             let version = format!("old {n}").into_bytes();
-            std::fs::write(dir.join(format!("Backups/Song backup {n}.scraft")), &version).unwrap();
+            std::fs::write(dir.join(format!("Backups/Song backup {n}.orion")), &version).unwrap();
             replaced.push(version);
         }
         for i in 0..12 {
@@ -1977,11 +1977,11 @@ mod save_tests {
         let dir = std::env::temp_dir().join(format!("orion-backups-sparse-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("Backups")).unwrap();
-        let path = dir.join("Song.scraft");
+        let path = dir.join("Song.orion");
         let mut replaced: Vec<Vec<u8>> = Vec::new();
         for n in (1..=9).chain([500_010]) {
             let version = format!("old {n}").into_bytes();
-            std::fs::write(dir.join(format!("Backups/Song backup {n}.scraft")), &version).unwrap();
+            std::fs::write(dir.join(format!("Backups/Song backup {n}.orion")), &version).unwrap();
             replaced.push(version);
         }
         for i in 0..12 {
@@ -2003,11 +2003,11 @@ mod save_tests {
     fn a_folder_named_like_a_backup_does_not_take_a_place() {
         let dir = std::env::temp_dir().join(format!("orion-backups-folder-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let planted = dir.join(format!("Backups/Song backup {}.scraft", BACKUP_RUN_LIMIT));
+        let planted = dir.join(format!("Backups/Song backup {}.orion", BACKUP_RUN_LIMIT));
         std::fs::create_dir_all(&planted).unwrap();
         // One at a number the saves would otherwise use, too.
-        std::fs::create_dir_all(dir.join("Backups/Song backup 2.scraft")).unwrap();
-        let path = dir.join("Song.scraft");
+        std::fs::create_dir_all(dir.join("Backups/Song backup 2.orion")).unwrap();
+        let path = dir.join("Song.orion");
         let mut replaced: Vec<Vec<u8>> = Vec::new();
         for i in 0..14 {
             let version = format!("version {i}").into_bytes();
@@ -2029,9 +2029,9 @@ mod save_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// Writes backup `n` of `Song.scraft` in `dir` holding `version`, last modified `hours_ago`.
+    /// Writes backup `n` of `Song.orion` in `dir` holding `version`, last modified `hours_ago`.
     fn old_backup(dir: &std::path::Path, n: u32, version: &[u8], hours_ago: u64) {
-        let file = dir.join(format!("Backups/Song backup {n}.scraft"));
+        let file = dir.join(format!("Backups/Song backup {n}.orion"));
         std::fs::write(&file, version).unwrap();
         let when = std::time::SystemTime::now() - std::time::Duration::from_secs(hours_ago * 3600);
         std::fs::File::options().write(true).open(&file).unwrap().set_modified(when).unwrap();
@@ -2056,7 +2056,7 @@ mod save_tests {
             old_backup(&dir, n, &version, u64::from(40 - n));
             replaced.push(version);
         }
-        let path = dir.join("Song.scraft");
+        let path = dir.join("Song.orion");
         for i in 0..12 {
             let version = format!("version {i}").into_bytes();
             std::fs::write(&path, &version).unwrap();
@@ -2081,12 +2081,12 @@ mod save_tests {
         let ahead = std::time::SystemTime::now() + std::time::Duration::from_secs(1000 * 3600);
         for n in 1..=10 {
             let version = format!("future {n}").into_bytes();
-            let file = dir.join(format!("Backups/Song backup {n}.scraft"));
+            let file = dir.join(format!("Backups/Song backup {n}.orion"));
             std::fs::write(&file, &version).unwrap();
             std::fs::File::options().write(true).open(&file).unwrap().set_modified(ahead).unwrap();
             replaced.push(version);
         }
-        let path = dir.join("Song.scraft");
+        let path = dir.join("Song.orion");
         for i in 0..12 {
             let version = format!("version {i}").into_bytes();
             std::fs::write(&path, &version).unwrap();
@@ -2115,16 +2115,16 @@ mod save_tests {
     fn a_freed_name_after_a_wrap_keeps_the_numbering_in_order() {
         let dir = std::env::temp_dir().join(format!("orion-backups-wrap-gap-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let held = dir.join("Backups/Song backup 2.scraft");
+        let held = dir.join("Backups/Song backup 2.orion");
         std::fs::create_dir_all(&held).unwrap();
         let mut replaced: Vec<Vec<u8>> = Vec::new();
         for n in BACKUP_RUN_LIMIT - 9..=BACKUP_RUN_LIMIT {
             let version = format!("old {n}").into_bytes();
-            std::fs::write(dir.join(format!("Backups/Song backup {n}.scraft")), &version).unwrap();
+            std::fs::write(dir.join(format!("Backups/Song backup {n}.orion")), &version).unwrap();
             replaced.push(version);
         }
         same_time_for_all_backups(&dir);
-        let path = dir.join("Song.scraft");
+        let path = dir.join("Song.orion");
         for i in 0..12 {
             if i == 2 {
                 std::fs::remove_dir(&held).unwrap();
@@ -2148,16 +2148,16 @@ mod save_tests {
     fn a_wrap_past_a_folder_at_the_last_number_keeps_the_numbering_in_order() {
         let dir = std::env::temp_dir().join(format!("orion-backups-wrap-folder-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let held = dir.join(format!("Backups/Song backup {BACKUP_RUN_LIMIT}.scraft"));
+        let held = dir.join(format!("Backups/Song backup {BACKUP_RUN_LIMIT}.orion"));
         std::fs::create_dir_all(&held).unwrap();
         let mut replaced: Vec<Vec<u8>> = Vec::new();
         for n in BACKUP_RUN_LIMIT - 10..BACKUP_RUN_LIMIT {
             let version = format!("old {n}").into_bytes();
-            std::fs::write(dir.join(format!("Backups/Song backup {n}.scraft")), &version).unwrap();
+            std::fs::write(dir.join(format!("Backups/Song backup {n}.orion")), &version).unwrap();
             replaced.push(version);
         }
         same_time_for_all_backups(&dir);
-        let path = dir.join("Song.scraft");
+        let path = dir.join("Song.orion");
         for i in 0..12 {
             let version = format!("version {i}").into_bytes();
             std::fs::write(&path, &version).unwrap();
@@ -2172,8 +2172,8 @@ mod save_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// A session renamed by case only (`song.scraft` to `Song.scraft`): on a volume that ignores
-    /// case, the old `song backup 1.scraft` holds the name `Song backup 1.scraft` though the scan
+    /// A session renamed by case only (`song.orion` to `Song.orion`): on a volume that ignores
+    /// case, the old `song backup 1.orion` holds the name `Song backup 1.orion` though the scan
     /// doesn't count it. The save steps past such names instead of giving up, and the old backups
     /// are left as they were. (On a volume that tells case apart nothing collides, and the same
     /// holds; `a_backup_steps_past_a_name_taken_behind_the_scan` covers the stepping on any volume.)
@@ -2182,12 +2182,12 @@ mod save_tests {
         let dir = std::env::temp_dir().join(format!("orion-backups-case-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let lower = dir.join("song.scraft");
+        let lower = dir.join("song.orion");
         for i in 0..2 {
             std::fs::write(&lower, format!("lower {i}")).unwrap();
             back_up(&lower);
         }
-        let upper = dir.join("Song.scraft");
+        let upper = dir.join("Song.orion");
         std::fs::rename(&lower, &upper).unwrap();
         std::fs::write(&upper, "upper").unwrap();
         back_up(&upper);
@@ -2231,7 +2231,7 @@ mod save_tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("Backups"), b"not a folder").unwrap();
-        let path = dir.join("Song.scraft");
+        let path = dir.join("Song.orion");
         std::fs::write(&path, b"session").unwrap();
         back_up(&path);
         assert_eq!(std::fs::read(dir.join("Backups")).unwrap(), b"not a folder");
@@ -2254,7 +2254,7 @@ mod save_tests {
             old_backup(&dir, n, &version, u64::from(20 - n));
             replaced.push(version);
         }
-        let path = dir.join("Song.scraft");
+        let path = dir.join("Song.orion");
         let server_now = |i: u64| std::time::SystemTime::now() + std::time::Duration::from_secs(3600 + i * 60);
         let stamp = |file: &std::path::Path, when| std::fs::File::options().write(true).open(file).unwrap().set_modified(when).unwrap();
         for i in 0..12 {
@@ -2273,7 +2273,7 @@ mod save_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// `Song backup 010.scraft` parses to 10 but is not the name a save writes. It is not a
+    /// `Song backup 010.orion` parses to 10 but is not the name a save writes. It is not a
     /// backup: a save neither counts nor prunes it, and pruning never deletes the real backup 10
     /// in its place.
     #[test]
@@ -2284,14 +2284,14 @@ mod save_tests {
         for n in 1..=10 {
             old_backup(&dir, n, format!("ours {n}").as_bytes(), u64::from(20 - n));
         }
-        let padded = dir.join("Backups/Song backup 010.scraft");
+        let padded = dir.join("Backups/Song backup 010.orion");
         std::fs::write(&padded, b"padded").unwrap();
         let when = std::time::SystemTime::now() - std::time::Duration::from_secs(100 * 3600);
         std::fs::File::options().write(true).open(&padded).unwrap().set_modified(when).unwrap();
-        let path = dir.join("Song.scraft");
+        let path = dir.join("Song.orion");
         std::fs::write(&path, b"version 0").unwrap();
         back_up(&path);
-        assert_eq!(std::fs::read(dir.join("Backups/Song backup 10.scraft")).unwrap(), b"ours 10", "the newest backup is kept");
+        assert_eq!(std::fs::read(dir.join("Backups/Song backup 10.orion")).unwrap(), b"ours 10", "the newest backup is kept");
         assert_eq!(std::fs::read(&padded).unwrap(), b"padded", "the padded name is left alone");
         let mut kept: Vec<Vec<u8>> = (2..=10).map(|n| format!("ours {n}").into_bytes()).chain([b"padded".to_vec(), b"version 0".to_vec()]).collect();
         kept.sort();
@@ -2306,14 +2306,14 @@ mod save_tests {
     fn a_held_name_after_a_wrap_does_not_stop_backups() {
         let dir = std::env::temp_dir().join(format!("orion-backups-wrap-held-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(dir.join("Backups/Song backup 3.scraft")).unwrap();
+        std::fs::create_dir_all(dir.join("Backups/Song backup 3.orion")).unwrap();
         let mut replaced: Vec<Vec<u8>> = Vec::new();
         for (n, hours_ago) in [(4, 50), (5, 49), (BACKUP_RUN_LIMIT, 10), (1, 9), (2, 8)] {
             let version = format!("old {n}").into_bytes();
             old_backup(&dir, n, &version, hours_ago);
             replaced.push(version);
         }
-        let path = dir.join("Song.scraft");
+        let path = dir.join("Song.orion");
         for i in 0..12 {
             let version = format!("version {i}").into_bytes();
             std::fs::write(&path, &version).unwrap();
@@ -2343,7 +2343,7 @@ mod save_tests {
         std::fs::create_dir_all(&elsewhere).unwrap();
         std::fs::create_dir_all(dir.join("Project")).unwrap();
         for n in 1..=12 {
-            std::fs::write(elsewhere.join(format!("Song backup {n}.scraft")), b"theirs").unwrap();
+            std::fs::write(elsewhere.join(format!("Song backup {n}.orion")), b"theirs").unwrap();
         }
         #[cfg(unix)]
         std::os::unix::fs::symlink(&elsewhere, dir.join("Project/Backups")).unwrap();
@@ -2356,7 +2356,7 @@ mod save_tests {
             let _ = std::fs::remove_dir_all(&dir);
             return;
         }
-        let path = dir.join("Project/Song.scraft");
+        let path = dir.join("Project/Song.orion");
         std::fs::write(&path, b"session").unwrap();
         back_up(&path);
         let names = |d: &std::path::Path| std::fs::read_dir(d).unwrap().flatten().map(|f| f.file_name()).collect::<std::collections::BTreeSet<_>>();
@@ -2372,13 +2372,13 @@ mod save_tests {
         let dir = std::env::temp_dir().join(format!("orion-backups-full-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("Backups")).unwrap();
-        let path = dir.join("Song.scraft");
+        let path = dir.join("Song.orion");
         std::fs::write(&path, b"session").unwrap();
-        let last = dir.join(format!("Backups/Song backup {}.scraft", u32::MAX));
+        let last = dir.join(format!("Backups/Song backup {}.orion", u32::MAX));
         std::fs::write(&last, b"sentinel").unwrap();
         back_up(&path);
         assert_eq!(std::fs::read(&last).unwrap(), b"sentinel");
-        let dest = dir.join("Backups/Song backup 1.scraft");
+        let dest = dir.join("Backups/Song backup 1.orion");
         std::fs::write(&dest, b"taken").unwrap();
         assert!(copy_new(&path, &dest).is_err());
         assert_eq!(std::fs::read(&dest).unwrap(), b"taken");
@@ -2393,17 +2393,17 @@ mod save_tests {
         std::fs::create_dir_all(dir.join("Project/Backups")).unwrap();
         let outside = dir.join("outside.txt");
         std::fs::write(&outside, b"sentinel").unwrap();
-        let path = dir.join("Project/Song.scraft");
+        let path = dir.join("Project/Song.orion");
         std::fs::write(&path, b"session").unwrap();
-        std::os::unix::fs::symlink(&outside, dir.join(format!("Project/Backups/Song backup {}.scraft", u32::MAX))).unwrap();
+        std::os::unix::fs::symlink(&outside, dir.join(format!("Project/Backups/Song backup {}.orion", u32::MAX))).unwrap();
         back_up(&path);
         // #917: the planted `u32::MAX` name no longer takes part in numbering, so the backup
         // lands on the run the app actually writes and the link is left alone.
-        let made = dir.join("Project/Backups/Song backup 1.scraft");
+        let made = dir.join("Project/Backups/Song backup 1.orion");
         assert_eq!(std::fs::read(&made).unwrap(), b"session", "the real backup was written");
         assert_eq!(std::fs::read(&outside).unwrap(), b"sentinel", "the link target is untouched");
         // A link at the number this save would use is still refused rather than followed.
-        let taken = dir.join("Project/Backups/Song backup 2.scraft");
+        let taken = dir.join("Project/Backups/Song backup 2.orion");
         std::os::unix::fs::symlink(&outside, &taken).unwrap();
         back_up(&path);
         assert!(copy_new(&path, &taken).is_err());
@@ -2411,7 +2411,7 @@ mod save_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// #917: a planted `Song backup 4294967295.scraft` in a shared folder used to turn backups
+    /// #917: a planted `Song backup 4294967295.orion` in a shared folder used to turn backups
     /// off silently and permanently — `max().checked_add(1)` overflowed, so every save logged
     /// "numbers are exhausted" and wrote nothing. Numbering now walks the run from 1.
     #[test]
@@ -2419,12 +2419,12 @@ mod save_tests {
         let dir = std::env::temp_dir().join(format!("orion-backups-planted-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("Backups")).unwrap();
-        let path = dir.join("Song.scraft");
+        let path = dir.join("Song.orion");
         std::fs::write(&path, b"session").unwrap();
-        std::fs::write(dir.join(format!("Backups/Song backup {}.scraft", u32::MAX)), b"planted").unwrap();
+        std::fs::write(dir.join(format!("Backups/Song backup {}.orion", u32::MAX)), b"planted").unwrap();
         back_up(&path);
-        assert_eq!(std::fs::read(dir.join("Backups/Song backup 1.scraft")).unwrap(), b"session");
-        assert_eq!(std::fs::read(dir.join(format!("Backups/Song backup {}.scraft", u32::MAX))).unwrap(), b"planted");
+        assert_eq!(std::fs::read(dir.join("Backups/Song backup 1.orion")).unwrap(), b"session");
+        assert_eq!(std::fs::read(dir.join(format!("Backups/Song backup {}.orion", u32::MAX))).unwrap(), b"planted");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2436,12 +2436,12 @@ mod save_tests {
         let dir = std::env::temp_dir().join(format!("orion-backups-run-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("Backups")).unwrap();
-        let path = dir.join("Song.scraft");
+        let path = dir.join("Song.orion");
         for n in 1..=4 {
             std::fs::write(&path, format!("version {n}").as_bytes()).unwrap();
             back_up(&path);
         }
-        std::fs::write(dir.join("Backups/Song backup 900.scraft"), b"planted").unwrap();
+        std::fs::write(dir.join("Backups/Song backup 900.orion"), b"planted").unwrap();
         // Enough saves that pruning runs: 4 + the planted one + 8 makes 13, of which 10 stay.
         for n in 5..=12 {
             std::fs::write(&path, format!("version {n}").as_bytes()).unwrap();
@@ -2452,7 +2452,7 @@ mod save_tests {
         for n in 4..=12 {
             assert!(found.contains(&format!("version {n}").into_bytes()), "version {n} was kept");
         }
-        assert_eq!(std::fs::read(dir.join("Backups/Song backup 900.scraft")).unwrap(), b"planted");
+        assert_eq!(std::fs::read(dir.join("Backups/Song backup 900.orion")).unwrap(), b"planted");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2467,7 +2467,7 @@ mod save_tests {
         let dir = std::env::temp_dir().join(format!("orion-shared-path-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("Shared.scraft");
+        let path = dir.join("Shared.orion");
         save_session(&mut e, &path.to_string_lossy()).unwrap();
         let paths: Vec<_> = e.session().sources.iter().map(|src| src.path.clone()).collect();
         assert_eq!(paths.len(), 2);
@@ -2496,7 +2496,7 @@ mod open_tests {
         for _ in 0..3 {
             add_source(&mut s, "k", audio.clone(), Some("k.wav"), FileFormat::Wav);
         }
-        let path = dir.join("Song.scraft").to_string_lossy().into_owned();
+        let path = dir.join("Song.orion").to_string_lossy().into_owned();
         std::fs::write(&path, s.to_json().unwrap()).unwrap();
         let mut e = Engine::default();
         assert!(open_session(&mut e, &path).unwrap().is_empty());
@@ -2518,19 +2518,19 @@ mod open_tests {
             add_source(&mut s, "k", audio.clone(), Some("Audio Files/k.wav"), FileFormat::Wav);
         }
         s.sources.iter_mut().for_each(|src| src.unsaved = false);
-        let path = dir.join("Song.scraft").to_string_lossy().into_owned();
+        let path = dir.join("Song.orion").to_string_lossy().into_owned();
         std::fs::write(&path, s.to_json().unwrap()).unwrap();
         let mut e = Engine::default();
         open_session(&mut e, &path).unwrap();
         assert_eq!(save_session(&mut e, &path).unwrap(), 0);
         assert!(e.session().sources.iter().all(|src| src.path == "Audio Files/k.wav"));
-        assert_eq!(save_copy(&e, &dir.join("copy/Song.scraft").to_string_lossy()).unwrap(), 1);
+        assert_eq!(save_copy(&e, &dir.join("copy/Song.orion").to_string_lossy()).unwrap(), 1);
         assert_eq!(std::fs::read_dir(dir.join("copy/Audio Files")).unwrap().count(), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
     #[test]
     fn stored_paths_are_taken_from_the_session_folder() {
-        let session = std::env::temp_dir().join("s").join("Song.scraft");
+        let session = std::env::temp_dir().join("s").join("Song.orion");
         assert_eq!(stored_path("Audio Files/k.wav", &session), Ok(session.with_file_name("Audio Files").join("k.wav")));
         #[cfg(windows)]
         assert_eq!(stored_path("Audio Files/take:2.wav", &session), Err("not opened: the path is not valid".into()));
@@ -2552,7 +2552,7 @@ mod open_tests {
         crate::edit::place_clip(&mut saved, t, Clip::audio(id, "k", src, 0, 0, 480));
         // In a folder of its own, so a movie named `k.wav` is not relinked to a file beside it.
         std::fs::create_dir_all(dir.join("s")).unwrap();
-        let path = dir.join("s").join("Song.scraft").to_string_lossy().into_owned();
+        let path = dir.join("s").join("Song.orion").to_string_lossy().into_owned();
         let mut stored = vec![r"\\192.0.2.1\share\x.wav".to_string(), "file://192.0.2.1/s/x.wav".to_string()];
         // Linux reads `//tmp/…` as the local `/tmp/…`, so only the path check keeps it from being read.
         if cfg!(unix) {
@@ -2605,7 +2605,7 @@ mod open_tests {
         for f in ["Movies/here.mov", "near.mov", "Video Files/filed.mov", "remote_copy.mov"] {
             std::fs::write(dir.join(f), b"movie").unwrap();
         }
-        let session = dir.join("Song.scraft");
+        let session = dir.join("Song.orion");
         let mut s = Session::default();
         let stored = [
             "Movies/here.mov",
@@ -2669,7 +2669,7 @@ mod open_tests {
             codec: String::new(),
             offline: None,
         });
-        let session = first.join("Song.scraft");
+        let session = first.join("Song.orion");
         std::fs::write(&session, s.to_json().unwrap()).unwrap();
         let mut e = Engine::default();
         let missing = open_session(&mut e, &session).unwrap();
@@ -2677,7 +2677,7 @@ mod open_tests {
         let v = &e.session().videos[0];
         assert_eq!((v.path.as_str(), v.offline.as_deref()), ("Movies/gone.mov", Some("file not found")));
         // Saved next to the movie's new home, the session opens it.
-        let session = moved.join("Song.scraft");
+        let session = moved.join("Song.orion");
         save_session(&mut e, session.to_str().unwrap()).unwrap();
         std::fs::write(moved.join("Movies").join("gone.mov"), b"movie").unwrap();
         let mut r = Engine::default();
@@ -2705,7 +2705,7 @@ mod pipe_tests {
         let mut s = Session::default();
         let audio = AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.0; 10]] };
         add_source(&mut s, "pipe", audio, Some(&fifo.to_string_lossy()), FileFormat::Wav);
-        let path = dir.join("Song.scraft").to_string_lossy().into_owned();
+        let path = dir.join("Song.orion").to_string_lossy().into_owned();
         std::fs::write(&path, s.to_json().unwrap()).unwrap();
         let (tx, rx) = std::sync::mpsc::channel();
         let pipe = fifo.to_string_lossy().into_owned();
@@ -2725,10 +2725,10 @@ mod pipe_tests {
 #[test]
 fn save_session_copy_writes_the_exact_checked_extensionless_path() {
     // The extensionless file is chosen while it exists. If it disappears before writing, the
-    // normal path resolver would otherwise redirect this copy over the open .scraft file.
+    // normal path resolver would otherwise redirect this copy over the open .orion file.
     let dir = std::env::temp_dir().join(format!("orion-copy-resolved-path-{}", std::process::id()));
     std::fs::create_dir(&dir).unwrap();
-    let open = dir.join("Song.scraft");
+    let open = dir.join("Song.orion");
     let extensionless = dir.join("Song");
     let mut e = Engine::default();
     save_session(&mut e, open.to_str().unwrap()).unwrap();
@@ -2742,4 +2742,27 @@ fn save_session_copy_writes_the_exact_checked_extensionless_path() {
     assert!(extensionless.is_file());
     assert_eq!(std::fs::read(&open).unwrap(), before);
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Sessions of earlier versions end in `.scraft`: they open, keep their file on Save, and get today's extension from Save As.
+#[cfg(test)]
+#[test]
+#[allow(clippy::unwrap_used)]
+fn a_session_with_the_extension_of_before_opens_and_saves() {
+    use serde_json::json;
+    let dir = tempfile::tempdir().unwrap();
+    let at = |name: &str| dir.path().join(name);
+    let mut e = Engine::default();
+    e.execute("track.new", &json!({"name": "Vox"})).unwrap();
+    e.execute("session.save_as", &json!({"path": at("Song")})).unwrap();
+    std::fs::rename(at("Song.orion"), at("Old.scraft")).unwrap();
+    let mut e = Engine::default();
+    e.execute("session.open", &json!({"path": at("Old.scraft")})).unwrap();
+    assert_eq!(e.session().tracks[0].name, "Vox");
+    e.execute("track.new", &json!({"name": "Bass"})).unwrap();
+    e.execute("session.save", &json!({})).unwrap();
+    assert!(at("Old.scraft").is_file() && !at("Old.orion").exists(), "Save writes the file that is open");
+    e.execute("session.save_as", &json!({"path": at("New")})).unwrap();
+    assert!(at("New.orion").is_file());
+    assert!(orion_model::is_session_path("a/B.SCRAFT") && orion_model::is_session_path("b.orion") && !orion_model::is_session_path("b.orions"));
 }

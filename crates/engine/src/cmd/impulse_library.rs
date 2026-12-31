@@ -684,7 +684,7 @@ mod tests {
         let (one, two, saved) = (library(&files), library(&files), tempfile::tempdir().unwrap());
         let (mut e, t) = reverb();
         step(&mut e, t, one.path(), 1);
-        e.execute("session.save_as", &json!({"path": saved.path().join("film.scraft").to_string_lossy()})).unwrap();
+        e.execute("session.save_as", &json!({"path": saved.path().join("film.orion").to_string_lossy()})).unwrap();
         let r = step(&mut e, t, two.path(), 1);
         assert_eq!(r["path"].as_str(), two.path().join("close.wav").to_str(), "{r}");
     }
@@ -722,7 +722,7 @@ mod tests {
         let d = library(&["Hall.wav", "Hall/one.wav", "Room/two.wav"]);
         let saved = tempfile::tempdir().unwrap();
         let (mut e, t) = reverb();
-        e.execute("session.save_as", &json!({"path": saved.path().join("film.scraft").to_string_lossy()})).unwrap();
+        e.execute("session.save_as", &json!({"path": saved.path().join("film.orion").to_string_lossy()})).unwrap();
         for name in ["Hall/one.wav", "Hall.wav", "Room"] {
             assert_eq!(step(&mut e, t, d.path(), 1)["name"], name);
             e.execute("session.save", &json!({})).unwrap();
@@ -738,7 +738,7 @@ mod tests {
         step(&mut e, t, d.path(), 3);
         assert_eq!(playing(&e).as_deref(), Some("Hall/close"));
         let saved = tempfile::tempdir().unwrap();
-        let path = saved.path().join("film.scraft");
+        let path = saved.path().join("film.orion");
         e.execute("session.save_as", &json!({"path": path.to_string_lossy()})).unwrap();
         e.execute("session.open", &json!({"path": path.to_string_lossy()})).unwrap();
         step(&mut e, t, d.path(), 1);

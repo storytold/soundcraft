@@ -388,7 +388,7 @@ fn icon(name: &str, is_dir: bool) -> &'static str {
         "📁"
     } else if super::is_audio(path) {
         "🔊"
-    } else if path.extension().is_some_and(|e| e.eq_ignore_ascii_case(orion_model::SESSION_EXTENSION)) {
+    } else if orion_model::is_session_path(path) {
         "🎼"
     } else {
         "🎹"

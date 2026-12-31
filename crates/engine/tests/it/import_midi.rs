@@ -8,7 +8,7 @@ use std::path::Path;
 
 /// Saves `donor` in `dir` and imports its `tracks` into `e`.
 fn import(e: &mut Engine, donor: &mut Engine, dir: &Path, tracks: &[&str]) -> Value {
-    let path = dir.join("donor.scraft");
+    let path = dir.join("donor.orion");
     donor.execute("session.save_as", &json!({"path": path})).unwrap();
     e.execute("file.import_session_data", &json!({"path": path, "tracks": tracks})).unwrap()
 }

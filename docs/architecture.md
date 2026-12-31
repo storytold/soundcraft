@@ -35,7 +35,7 @@ keeps only `orion_model::FileFormat`, the kind of file a session records for eac
 (inserts, sends, routing, automation lanes), tempo and meter maps, memory locations, groups,
 busses, and `EditState` (selection, tools, modes, view flags). Decoded audio lives in a
 `SourcePool` of `Arc`s that is not serialised; cloning a session is cheap. Sessions save as
-`.scraft` JSON plus an `Audio Files/` folder.
+`.orion` JSON plus an `Audio Files/` folder.
 
 ## Commands and undo
 

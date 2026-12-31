@@ -1797,7 +1797,7 @@ mod tests {
     }
 
     fn recent_paths(count: usize) -> Vec<String> {
-        (0..count).map(|i| format!("{i}.scraft")).collect()
+        (0..count).map(|i| format!("{i}.orion")).collect()
     }
 
     /// `ui.set` keeps the newest `MAX_RECENT` recent sessions, in order, and answers with that list.
@@ -1843,7 +1843,7 @@ mod tests {
         let mut app = SoundApp::new(orion_engine::Engine::default(), None, Services::default());
         app.run("ui.set", json!({"recent_sessions": recent_paths(3), "undo_levels": 7})).unwrap();
         let numbers: Vec<u32> = (0..25).collect();
-        for bad in [json!("a.scraft"), json!(5), json!(null), json!({"0": "a.scraft"}), json!(["a.scraft", 5]), json!(numbers)] {
+        for bad in [json!("a.orion"), json!(5), json!(null), json!({"0": "a.orion"}), json!(["a.orion", 5]), json!(numbers)] {
             let error = app.run("ui.set", json!({"recent_sessions": bad, "undo_levels": 20})).unwrap_err();
             assert!(error.starts_with("bad ui state"), "{bad}: {error}");
             assert_eq!((app.ui.recent_sessions.clone(), app.ui.undo_levels), (recent_paths(3), 7), "{bad} changed the state");
@@ -1918,7 +1918,7 @@ mod tests {
         app.dialogs.open = None;
 
         let dir = std::env::temp_dir().join(format!("orion-save-{}", std::process::id()));
-        let path = dir.join("Song.scraft");
+        let path = dir.join("Song.orion");
         app.run("session.save_as", json!({"path": path.to_string_lossy()})).unwrap();
         app.run("track.new", json!({})).unwrap();
         assert!(!invoke_shortcut_dialog(&mut app, "session.save"));

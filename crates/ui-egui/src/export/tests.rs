@@ -43,7 +43,7 @@ fn fixture() -> (SoundApp, TrackId) {
     instrument.set_state_bytes(b"stored instrument");
     tr.instrument = Some(instrument);
     let mut engine = Engine::new(session);
-    engine.path = Some("original-session.scraft".into());
+    engine.path = Some("original-session.orion".into());
     engine.execute("mix.volume", &json!({"track":track.0,"db":-3})).unwrap();
     engine.execute("mix.volume", &json!({"track":track.0,"db":-6})).unwrap();
     assert!(engine.undo());
@@ -101,7 +101,7 @@ fn captured_insert_and_instrument_bytes_reach_saved_copy_without_editing_origina
     let before = Before::new(&app);
     let (mut copy, _) = detached_engine(&app.engine, capture(track));
     check_states(&copy, track);
-    let path = dir.path("Copy.scraft");
+    let path = dir.path("Copy.orion");
     copy.execute("session.save_copy", &json!({"path":path})).unwrap();
     let mut reopened = Engine::default();
     orion_engine::io::open_session(&mut reopened, path.to_str().unwrap()).unwrap();
@@ -131,7 +131,7 @@ fn direct_file_exports_preserve_dirty_history_and_document_identity() {
     for (id, params) in [
         ("file.bounce_mix", json!({"path":dir.path("mix.wav"),"start":0,"end":32,"dither":false})),
         (BOUNCE_STEMS_ID, json!({"dir":dir.path("stems"),"start":0,"end":32})),
-        ("session.save_copy", json!({"path":dir.path("copy.scraft")})),
+        ("session.save_copy", json!({"path":dir.path("copy.orion")})),
     ] {
         app.run(id, params).unwrap();
         before.check(&app);
@@ -171,7 +171,7 @@ fn detached_exports_keep_the_current_file_gateway_authority() {
     let roots = orion_engine::file_access::AutomationRoots::new(&[], &[&allowed]).unwrap();
     orion_engine::file_access::confine(roots.as_ref(), || {
         for (id, params) in [
-            ("session.save_copy", json!({"path":dir.path("outside.scraft")})),
+            ("session.save_copy", json!({"path":dir.path("outside.orion")})),
             ("file.bounce_mix", json!({"path":dir.path("outside.wav"),"start":0,"end":32})),
             (BOUNCE_STEMS_ID, json!({"dir":dir.path("outside-stems"),"start":0,"end":32})),
         ] {
@@ -179,7 +179,7 @@ fn detached_exports_keep_the_current_file_gateway_authority() {
         }
     });
     before.check(&app);
-    assert!(!dir.path("outside.scraft").exists());
+    assert!(!dir.path("outside.orion").exists());
     assert!(!dir.path("outside.wav").exists());
     assert!(!dir.path("outside-stems").exists());
 }
@@ -203,7 +203,7 @@ fn ordinary_save_and_save_as_still_update_the_active_document() {
     let dir = Folder::new();
     let (mut app, track) = fixture();
     app.captured_states_for_test = Some(capture(track));
-    let first = dir.path("ordinary.scraft");
+    let first = dir.path("ordinary.orion");
     app.run("session.save_as", json!({"path":first})).unwrap();
     assert!(!app.engine.is_dirty());
     assert_eq!(app.engine.path.as_deref(), first.to_str());
@@ -232,7 +232,7 @@ fn direct_save_copy_routes_injected_capture_only_into_the_saved_document() {
     let (mut app, track) = fixture();
     let before = Before::new(&app);
     app.captured_states_for_test = Some(capture(track));
-    let path = dir.path("Captured.scraft");
+    let path = dir.path("Captured.orion");
     app.run("session.save_copy", json!({"path":path})).unwrap();
     let mut reopened = Engine::default();
     orion_engine::io::open_session(&mut reopened, path.to_str().unwrap()).unwrap();
@@ -271,7 +271,7 @@ fn clean_original_save_copy_keeps_the_original_recovery_folder_open() {
     let folders: Vec<_> = std::fs::read_dir(&root).unwrap().map(|entry| entry.unwrap().path()).collect();
     assert_eq!(folders.len(), 1);
     let before = Before::new(&app);
-    app.run("session.save_copy", json!({"path":dir.path("CleanCopy.scraft")})).unwrap();
+    app.run("session.save_copy", json!({"path":dir.path("CleanCopy.orion")})).unwrap();
     before.check(&app);
     let writer = app.autosaver.as_ref().unwrap();
     writer.flush().unwrap();
@@ -286,7 +286,7 @@ fn clean_original_save_copy_keeps_the_original_recovery_folder_open() {
 fn save_copy_leaves_the_open_session_file_unchanged_even_with_replace() {
     let dir = Folder::new();
     let (mut app, track) = fixture();
-    let active = dir.path("Open.scraft");
+    let active = dir.path("Open.orion");
     app.run("session.save_as", json!({"path":active})).unwrap();
     let active_file = orion_engine::io::session_file(active.to_str().unwrap());
     let bytes = std::fs::read(&active_file).unwrap();
@@ -312,7 +312,7 @@ fn save_copy_keeps_replacement_state_if_player_capture_is_stale() {
     app.captured_generation_for_test = Some((track, 0, old_generation));
 
     let before = Before::new(&app);
-    let path = dir.path("Replacement.scraft");
+    let path = dir.path("Replacement.orion");
     app.run("session.save_copy", json!({"path":path})).unwrap();
     let mut reopened = Engine::default();
     orion_engine::io::open_session(&mut reopened, path.to_str().unwrap()).unwrap();
@@ -326,20 +326,20 @@ fn save_copy_keeps_replacement_state_if_player_capture_is_stale() {
 fn save_copy_refuses_the_open_destination_even_when_its_file_is_missing() {
     let dir = Folder::new();
     let (mut app, _) = fixture();
-    let active = dir.path("Moved.scraft");
+    let active = dir.path("Moved.orion");
     app.run("session.save_as", json!({"path":active})).unwrap();
     let active_file = orion_engine::io::session_file(active.to_str().unwrap());
-    let moved = dir.path("Kept.scraft");
+    let moved = dir.path("Kept.orion");
     std::fs::rename(&active_file, &moved).unwrap();
 
     let sub = dir.path("sub");
     std::fs::create_dir(&sub).unwrap();
-    let alias = sub.join("../Moved.scraft");
+    let alias = sub.join("../Moved.orion");
     let error = app.run("session.save_copy", json!({"path":alias})).unwrap_err();
     assert!(error.contains("other than the open session"), "{error}");
     assert!(!active_file.exists());
     assert!(moved.is_file());
-    let copy = dir.path("Different.scraft");
+    let copy = dir.path("Different.orion");
     app.run("session.save_copy", json!({"path":copy})).unwrap();
     assert!(orion_engine::io::session_file(copy.to_str().unwrap()).exists());
 }
@@ -362,7 +362,7 @@ fn export_snapshot_keeps_pending_instrument_values_without_consuming_the_live_qu
     });
     let doc = app.engine.session_arc();
     let rev = app.engine.revision;
-    let copy = dir.path("Queue.scraft");
+    let copy = dir.path("Queue.orion");
     app.run("session.save_copy", json!({"path":copy})).unwrap();
     let mut reopened = Engine::default();
     orion_engine::io::open_session(&mut reopened, &copy).unwrap();
@@ -384,11 +384,11 @@ fn export_snapshot_keeps_pending_instrument_values_without_consuming_the_live_qu
 fn save_copy_cannot_replace_the_open_session_via_a_missing_parent_traversal() {
     let dir = Folder::new();
     let (mut app, track) = fixture();
-    let active = dir.path("Open.scraft");
+    let active = dir.path("Open.orion");
     app.run("session.save_as", json!({"path":active})).unwrap();
     let bytes = std::fs::read(&active).unwrap();
     app.captured_states_for_test = Some(capture(track));
-    let alias = dir.path("new/../Open.scraft");
+    let alias = dir.path("new/../Open.orion");
     assert!(app.run("session.save_copy", json!({"path":alias,"replace":true})).is_err());
     assert_eq!(std::fs::read(&active).unwrap(), bytes);
     assert!(!dir.path("new").exists());
@@ -399,11 +399,11 @@ fn save_copy_cannot_replace_the_open_session_via_a_missing_parent_traversal() {
 fn save_copy_never_removes_the_open_session_as_a_staging_file() {
     let dir = Folder::new();
     let (mut app, track) = fixture();
-    let active = dir.path("Copy.scraft.tmp");
+    let active = dir.path("Copy.orion.tmp");
     app.run("session.save_as", json!({"path":active})).unwrap();
     let bytes = std::fs::read(&active).unwrap();
     app.captured_states_for_test = Some(capture(track));
-    let copy = dir.path("Copy.scraft");
+    let copy = dir.path("Copy.orion");
     assert!(app.run("session.save_copy", json!({"path":copy,"replace":true})).is_err());
     assert_eq!(std::fs::read(&active).unwrap(), bytes);
     assert!(!copy.exists());
@@ -414,7 +414,7 @@ fn save_copy_never_removes_the_open_session_as_a_staging_file() {
 fn direct_and_modal_bounce_refuse_to_replace_the_open_session() {
     let dir = Folder::new();
     let (mut app, _) = fixture();
-    let active = dir.path("Open.scraft");
+    let active = dir.path("Open.orion");
     app.run("session.save_as", json!({"path":active})).unwrap();
     let bytes = std::fs::read(&active).unwrap();
     let before = Before::new(&app);
@@ -451,10 +451,10 @@ fn bounce_stems_refuses_the_open_session_even_with_an_audio_extension() {
 fn save_copy_refuses_case_variant_of_missing_open_session() {
     let dir = Folder::new();
     let (mut app, _) = fixture();
-    let active = dir.path("Open.scraft");
+    let active = dir.path("Open.orion");
     app.run("session.save_as", json!({"path":active})).unwrap();
     std::fs::remove_file(&active).unwrap();
-    let alias = dir.path("open.scraft");
+    let alias = dir.path("open.orion");
     assert!(app.run("session.save_copy", json!({"path":alias})).is_err());
     assert!(!alias.exists());
     assert!(!active.exists());
@@ -465,15 +465,15 @@ fn save_copy_refuses_the_open_session_when_its_folder_is_missing() {
     let dir = Folder::new();
     let (mut app, _) = fixture();
     let folder = dir.path("Song");
-    app.run("session.save_as", json!({"path":folder.join("Open.scraft")})).unwrap();
+    app.run("session.save_as", json!({"path":folder.join("Open.orion")})).unwrap();
     std::fs::remove_dir_all(&folder).unwrap();
-    for alias in ["Song/open.scraft", "song/Open.scraft"] {
+    for alias in ["Song/open.orion", "song/Open.orion"] {
         let error = app.run("session.save_copy", json!({"path":dir.path(alias),"replace":true})).unwrap_err();
         assert!(error.contains("other than the open session"), "{alias}: {error}");
     }
     assert!(!folder.exists());
-    app.run("session.save_copy", json!({"path":folder.join("Different.scraft")})).unwrap();
-    assert!(folder.join("Different.scraft").is_file());
+    app.run("session.save_copy", json!({"path":folder.join("Different.orion")})).unwrap();
+    assert!(folder.join("Different.orion").is_file());
 }
 
 #[test]
@@ -516,7 +516,7 @@ fn control_save_copy_takes_unpolled_editor_values_without_consuming_them() {
     app.editor_poll_fixture = Some(Box::new(move |_| (std::mem::take(&mut reports), vec![], vec![])));
     app.editor_poll_due = false;
     let before = Before::new(&app);
-    for name in ["First.scraft", "Second.scraft"] {
+    for name in ["First.orion", "Second.orion"] {
         let path = dir.path(name);
         let (request, reply) = crate::control::ControlRequest::new("engine.execute", json!({"command":"session.save_copy","params":{"path":path}}));
         crate::control::run_request(&mut app, &egui::Context::default(), &request);

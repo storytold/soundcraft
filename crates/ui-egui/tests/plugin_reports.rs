@@ -81,7 +81,7 @@ fn a_value_that_moves_with_one_set_before_the_first_play_is_stored() {
 /// A song with `id` on its one track and 0.5 stored for `param`, saved and opened again.
 fn saved_and_opened(id: &str, kind: &str, param: &str) -> (Harness<'static, SoundApp>, tempfile::TempDir) {
     let dir = tempfile::tempdir().unwrap();
-    let path = json!({"path": dir.path().join("song.scraft").to_string_lossy()});
+    let path = json!({"path": dir.path().join("song.orion").to_string_lossy()});
     let mut e = Engine::default();
     let slot = if kind == "instrument" {
         e.execute("track.new", &json!({"name": "A", "kind": kind, "instrument": id})).unwrap();

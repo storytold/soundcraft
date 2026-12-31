@@ -181,7 +181,7 @@ fn renders_finite_for(e: &Engine, before: &HashSet<u64>, frames: i64) -> bool {
 
 /// The demo session saved in `dir` with its audio.
 fn saved_session(dir: &Path) -> Value {
-    let path = dir.join("Good.scraft");
+    let path = dir.join("Good.orion");
     demo_engine().execute("session.save_as", &json!({"path": path})).unwrap();
     serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap()
 }
@@ -281,7 +281,7 @@ fn a_take_with_an_impossible_channel_count_is_left_as_it_was() {
 fn a_damaged_view_opens_in_the_range_the_view_commands_keep() {
     let dir = scratch("view");
     let good = saved_session(dir.path());
-    let path = dir.path().join("Damaged.scraft");
+    let path = dir.path().join("Damaged.orion");
     for (key, value, cmd, param) in [
         ("samples_per_px", json!(1e300), "view.zoom_set", "samples_per_px"),
         ("samples_per_px", json!(1e-300), "view.zoom_set", "samples_per_px"),
@@ -308,7 +308,7 @@ fn damaged_session_files_open_or_fail_cleanly() {
     let dir = scratch("session");
     let good = saved_session(dir.path());
     let all = kinds_of_value(&good);
-    let (path, again) = (dir.path().join("Damaged.scraft"), dir.path().join("Again.scraft"));
+    let (path, again) = (dir.path().join("Damaged.orion"), dir.path().join("Again.orion"));
     // Every clip is new here, so a short stretch of each keeps this quick.
     let finite = |e: &Engine| renders_finite_for(e, &HashSet::new(), 1024);
     proptest!(ProptestConfig::with_cases(64), |(picks in picks(), keep in 960u16..1400)| {

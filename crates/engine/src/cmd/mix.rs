@@ -212,6 +212,42 @@ pub fn specs() -> Vec<CommandSpec> {
             headphone_mix::headphone_mix
         ),
         cmd!(
+            "mix.headphones_new",
+            "New Headphone Mix",
+            [],
+            None,
+            "{name?, first_channel?: device output, from 0 (3-4 by default)}: a stereo mix for a musician's headphones on that pair of outputs. An aux track reads a bus of its own, and every track gets a pre-fader send to it as `mix.headphone_mix` makes them → {track, name, output, sends, left_out}",
+            always,
+            headphones::new
+        ),
+        cmd!(
+            "mix.headphones_delete",
+            "Delete Headphone Mix",
+            [],
+            None,
+            "{track}: takes away a mix of `mix.headphones_new`, with its sends, its bus and an output path nothing else uses",
+            always,
+            headphones::delete
+        ),
+        cmd!(
+            noundo "mix.headphones_set",
+            "Set Headphone Mix",
+            [],
+            None,
+            "{track: the headphone mix, of?: a track in it, level_db?, pan?: -1..1, mute?, click_db?} — `of` with level_db, pan and mute sets that track's send, and without it the headphones' own level and mute; click_db is the metronome's. The musician's own changes: they are kept through Undo and Redo",
+            always,
+            headphones::set
+        ),
+        cmd!(
+            noundo "mix.headphones_add",
+            "Add Tracks to Headphone Mix",
+            [],
+            None,
+            "{track: the headphone mix, tracks?}: gives tracks that have none a send there, as they are heard now",
+            always,
+            headphones::add
+        ),
+        cmd!(
             "track.route_to_track",
             "Route to Track",
             [],
@@ -3170,6 +3206,7 @@ fn copy_to_send(e: &mut Engine, p: &Value) -> Result<Value> {
 }
 
 mod headphone_mix;
+pub mod headphones;
 mod linked_moves;
 use linked_moves::Control;
 pub(crate) use linked_moves::LinkedMoves;

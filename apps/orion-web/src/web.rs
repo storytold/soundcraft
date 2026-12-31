@@ -82,7 +82,7 @@ enum Purpose {
     Midi,
 }
 
-const SESSION_EXTS: &[&str] = &[io::BUNDLE_EXTENSION, orion_model::SESSION_EXTENSION];
+const SESSION_EXTS: &[&str] = &[io::BUNDLE_EXTENSION, "scraftz", "orion", "scraft"];
 const MIDI_EXTS: &[&str] = &["mid", "midi", "smf"];
 
 impl Purpose {
@@ -268,11 +268,11 @@ fn download(name: &str, bytes: &[u8]) -> Result<(), String> {
     let opts = web_sys::BlobPropertyBag::new();
     let ext = name.rsplit_once('.').map(|(_, x)| x.to_ascii_lowercase());
     opts.set_type(match ext.as_deref() {
-        Some("scraftz") => "application/zip",
+        Some("orionz" | "scraftz") => "application/zip",
         Some("mid" | "midi") => "audio/midi",
         Some("svg") => "image/svg+xml",
         Some("txt") => "text/plain",
-        Some("json" | "scraft") => "application/json",
+        Some("json" | "orion" | "scraft") => "application/json",
         Some("musicxml") => "application/vnd.recordare.musicxml+xml",
         ext => ext.and_then(craft_audio::encode_format_for).map_or("application/octet-stream", craft_audio::EncodeFormat::mime_type),
     });

@@ -49,7 +49,7 @@ fn with_a_missing_file(path: &Path, name: &str) -> Engine {
 #[test]
 fn a_save_gives_new_audio_another_name_than_a_missing_file() {
     let dir = Folder::new("missing-name-save");
-    let path = dir.0.join("Song.scraft");
+    let path = dir.0.join("Song.orion");
     let mut e = with_a_missing_file(&path, "Vox");
     add(&mut e, "Vox", -0.25);
     save(&mut e, &path);
@@ -65,7 +65,7 @@ fn a_take_gets_another_name_than_a_missing_file() {
     // The first take planned in a session with one source is number 2; a long one goes on in `-2`.
     for missing in ["Vox_02", "Vox_02-2"] {
         let dir = Folder::new("missing-name-take");
-        let mut e = with_a_missing_file(&dir.0.join("Song.scraft"), missing);
+        let mut e = with_a_missing_file(&dir.0.join("Song.orion"), missing);
         let track = e.session_mut().add_track(TrackKind::Audio, ChannelFormat::Mono, None);
         e.execute("track.rename", &json!({"track": track.0, "name": "Vox"})).unwrap();
         e.execute("mix.record_arm", &json!({"tracks": [track.0], "value": true})).unwrap();
@@ -84,7 +84,7 @@ fn a_take_and_a_long_import_keep_off_the_names_of_an_undone_and_of_the_saved_ses
         let track = e.session_mut().add_track(TrackKind::Audio, ChannelFormat::Mono, None);
         e.execute("track.rename", &json!({"track": track.0, "name": "Vox"})).unwrap();
         e.execute("mix.record_arm", &json!({"tracks": [track.0], "value": true})).unwrap();
-        let path = dir.0.join("Song.scraft");
+        let path = dir.0.join("Song.orion");
         save(&mut e, &path);
         let before = e.session_arc();
         add(&mut e, "Vox_01", 0.5);
@@ -122,7 +122,7 @@ fn a_missing_file_keeps_its_name_when_undo_has_the_folder_as_a_relative_path() {
     let up: PathBuf = std::env::current_dir().unwrap().components().skip(1).map(|_| "..").collect();
     // Deeper than the folder the test runs in: from here, the relative path leads somewhere else.
     let deep: PathBuf = up.components().map(|_| "deep").collect();
-    let path = dir.0.join(deep).join("Song.scraft");
+    let path = dir.0.join(deep).join("Song.orion");
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     drop(with_a_missing_file(&path, "Vox"));
     let relative = up.join(path.strip_prefix("/").unwrap());
@@ -141,7 +141,7 @@ fn a_missing_file_keeps_its_name_when_undo_has_the_folder_as_a_relative_path() {
 #[test]
 fn a_path_naming_a_folder_does_not_free_the_name_of_a_missing_file() {
     let dir = Folder::new("missing-name-folder-path");
-    let mut e = with_a_missing_file(&dir.0.join("Song.scraft"), "Vox");
+    let mut e = with_a_missing_file(&dir.0.join("Song.orion"), "Vox");
     let missing = e.session().sources[0].clone();
     for odd in ["Audio Files/.", "Audio Files/..", "Audio Files/", r"Audio Files\.", r"Audio Files\..", r"Audio Files\"] {
         let mut src = missing.clone();
@@ -158,7 +158,7 @@ fn a_path_naming_a_folder_does_not_free_the_name_of_a_missing_file() {
 #[test]
 fn a_refused_file_name_does_not_free_the_name_of_a_missing_file_in_its_folder() {
     let dir = Folder::new("missing-name-refused");
-    let mut e = with_a_missing_file(&dir.0.join("Song.scraft"), "Vox");
+    let mut e = with_a_missing_file(&dir.0.join("Song.orion"), "Vox");
     add_refused_names(&mut e, "Audio Files/");
     for _ in 0..4 {
         assert!(io::LargeImport::for_session(&e, None).unwrap().named.contains("vox.wav"));
@@ -181,7 +181,7 @@ fn add_refused_names(e: &mut Engine, folder: &str) {
 #[test]
 fn undo_after_files_were_written_again_keeps_each_sources_audio() {
     let dir = Folder::new("missing-name-undo");
-    let path = dir.0.join("Song.scraft");
+    let path = dir.0.join("Song.orion");
     let mut e = Engine::default();
     add(&mut e, "Vox", 0.5);
     add(&mut e, "Vox", 0.25);
@@ -205,8 +205,8 @@ fn undo_after_files_were_written_again_keeps_each_sources_audio() {
 fn a_missing_file_keeps_no_name_in_another_folder() {
     for saved_there_before in [false, true] {
         let dir = Folder::new("missing-name-elsewhere");
-        let mut e = with_a_missing_file(&dir.0.join("Old/Song.scraft"), "Vox");
-        let new = dir.0.join("New/Song.scraft");
+        let mut e = with_a_missing_file(&dir.0.join("Old/Song.orion"), "Vox");
+        let new = dir.0.join("New/Song.orion");
         if saved_there_before {
             save(&mut e, &new);
         }
@@ -228,7 +228,7 @@ fn a_save_can_use_the_last_free_name() {
     }
     let mut e = Engine::default();
     add(&mut e, "Vox", 0.5);
-    save(&mut e, &dir.0.join("Song.scraft"));
+    save(&mut e, &dir.0.join("Song.orion"));
     assert!(audio.join("Vox_9999.wav").is_file());
 }
 
@@ -237,19 +237,19 @@ fn a_save_can_use_the_last_free_name() {
 #[test]
 fn a_take_and_a_long_import_keep_off_only_the_missing_names_of_their_own_folder() {
     let dir = Folder::new("missing-name-new-folder");
-    let mut e = with_a_missing_file(&dir.0.join("Old/Song.scraft"), "Vox_02");
+    let mut e = with_a_missing_file(&dir.0.join("Old/Song.orion"), "Vox_02");
     let track = e.session_mut().add_track(TrackKind::Audio, ChannelFormat::Mono, None);
     e.execute("track.rename", &json!({"track": track.0, "name": "Vox"})).unwrap();
     e.execute("mix.record_arm", &json!({"tracks": [track.0], "value": true})).unwrap();
     let new = dir.0.join("New");
-    save(&mut e, &new.join("Song.scraft"));
+    save(&mut e, &new.join("Song.orion"));
     let (_, _, take) = io::plan_takes(&e, &dir.0, 1).unwrap().remove(0);
     assert_eq!(take, new.join("Audio Files/Vox_02.wav"), "free in the new folder");
     let large = io::LargeImport::for_session(&e, None).unwrap();
     assert!(!large.named.contains("vox_02.wav"));
     // Beside the file it is missing from, the name is still taken.
     let mut again = Engine::default();
-    io::open_session(&mut again, dir.0.join("Old/Song.scraft")).unwrap();
+    io::open_session(&mut again, dir.0.join("Old/Song.orion")).unwrap();
     let large = io::LargeImport::for_session(&again, None).unwrap();
     assert!(large.named.contains("vox_02.wav"));
 }
@@ -260,7 +260,7 @@ fn a_take_and_a_long_import_keep_off_only_the_missing_names_of_their_own_folder(
 fn a_missing_file_in_a_sibling_folder_keeps_no_name_in_audio_files() {
     for loaded in [false, true] {
         let dir = Folder::new("missing-name-sibling");
-        let path = dir.0.join("Song.scraft");
+        let path = dir.0.join("Song.orion");
         let mut e = if loaded {
             let mut e = Engine::default();
             add(&mut e, "Vox", 0.5);
@@ -284,10 +284,10 @@ fn a_missing_file_in_a_sibling_folder_keeps_no_name_in_audio_files() {
 #[test]
 fn a_missing_file_keeps_its_name_when_its_folder_is_gone() {
     let dir = Folder::new("missing-name-gone");
-    let mut e = with_a_missing_file(&dir.0.join("Song.scraft"), "Vox");
+    let mut e = with_a_missing_file(&dir.0.join("Song.orion"), "Vox");
     e.session_mut().sources[0].path = dir.0.join("Audio Files/Vox.wav").to_string_lossy().into_owned();
     std::fs::remove_dir_all(dir.0.join("Audio Files")).unwrap();
-    e.path = Some(dir.0.join("Sub/../Song.scraft").to_string_lossy().into_owned());
+    e.path = Some(dir.0.join("Sub/../Song.orion").to_string_lossy().into_owned());
     assert!(io::LargeImport::for_session(&e, None).unwrap().named.contains("vox.wav"));
     // A session written on Windows may separate folders with `\`.
     e.session_mut().sources[0].path = r"Audio Files\Vox.wav".into();
@@ -306,10 +306,10 @@ fn a_missing_file_keeps_its_name_in_a_folder_reached_through_a_link() {
     std::os::unix::fs::symlink(&real, &link).unwrap();
     // Not opened from a file, so that no saved version names the file by another path.
     let mut e = Engine::default();
-    *e.session_mut() = with_a_missing_file(&real.join("Song.scraft"), "Vox").session().clone();
+    *e.session_mut() = with_a_missing_file(&real.join("Song.orion"), "Vox").session().clone();
     // A file name that looking up the path refuses says nothing about the others of that folder.
     e.session_mut().sources[0].path = link.join("Audio Files/Vox.wav").to_string_lossy().into_owned();
-    e.path = Some(real.join("Song.scraft").to_string_lossy().into_owned());
+    e.path = Some(real.join("Song.orion").to_string_lossy().into_owned());
     add_refused_names(&mut e, &format!("{}/", link.join("Audio Files").display()));
     for _ in 0..4 {
         assert!(io::LargeImport::for_session(&e, None).unwrap().named.contains("vox.wav"));
@@ -317,7 +317,7 @@ fn a_missing_file_keeps_its_name_in_a_folder_reached_through_a_link() {
     e.session_mut().sources.truncate(1);
     let mut keeps = |file: String, session: &Path| {
         e.session_mut().sources[0].path = file;
-        e.path = Some(session.join("Song.scraft").to_string_lossy().into_owned());
+        e.path = Some(session.join("Song.orion").to_string_lossy().into_owned());
         io::LargeImport::for_session(&e, None).unwrap().named.contains("vox.wav")
     };
     let file = |folder: &Path| folder.join("Audio Files/Vox.wav").to_string_lossy().into_owned();
@@ -334,15 +334,15 @@ fn a_missing_file_keeps_its_name_in_a_folder_reached_through_a_link() {
     // Save keeps off the name as well.
     keeps(file(&real), &link);
     add(&mut e, "Vox", -0.25);
-    save(&mut e, &link.join("Song.scraft"));
+    save(&mut e, &link.join("Song.orion"));
     assert_eq!(e.session().sources[1].path, "Audio Files/Vox_01.wav");
     // A bare file name and one directly in the root are in different folders: neither decides for the other.
     let rooted = dir.0.join("Rooted");
     std::fs::create_dir(&rooted).unwrap();
     std::os::unix::fs::symlink("/", rooted.join("Audio Files")).unwrap();
     let mut r = Engine::default();
-    *r.session_mut() = with_a_missing_file(&real.join("Song.scraft"), "Vox").session().clone();
-    r.path = Some(rooted.join("Song.scraft").to_string_lossy().into_owned());
+    *r.session_mut() = with_a_missing_file(&real.join("Song.orion"), "Vox").session().clone();
+    r.path = Some(rooted.join("Song.orion").to_string_lossy().into_owned());
     let missing = r.session().sources[0].clone();
     r.session_mut().sources[0].path = "/Vox.wav".into();
     for bare in ["a.wav", "b.wav", "c.wav", "d.wav", "e.wav", "f.wav"] {
@@ -358,8 +358,8 @@ fn a_missing_file_keeps_its_name_in_a_folder_reached_through_a_link() {
     let elsewhere = dir.0.join("Elsewhere");
     std::fs::create_dir(&elsewhere).unwrap();
     let mut e = Engine::default();
-    *e.session_mut() = with_a_missing_file(&real.join("Song.scraft"), "Vox").session().clone();
-    e.path = Some(real.join("Song.scraft").to_string_lossy().into_owned());
+    *e.session_mut() = with_a_missing_file(&real.join("Song.orion"), "Vox").session().clone();
+    e.path = Some(real.join("Song.orion").to_string_lossy().into_owned());
     e.session_mut().sources[0].path = link.join("Audio Files/Vox.wav").to_string_lossy().into_owned();
     let named = |e: &Engine, root: &Path| {
         let roots = AutomationRoots::new(&[root], &[]).unwrap();

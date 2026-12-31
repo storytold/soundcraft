@@ -7,6 +7,7 @@
     <comment>Orion-Studio session</comment>
     <sub-class-of type="application/json"/>
     <icon name="io.github.declic29.orion-studio"/>
+    <glob pattern="*.orion"/>
     <glob pattern="*.scraft"/>
   </mime-type>
 </mime-info>

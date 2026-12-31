@@ -943,7 +943,7 @@ fn cancelled_zoom_toggle_height_survives_undo_of_an_earlier_edit_and_save() {
     assert_eq!(shown(&e, t), Some(fitted));
 
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("cancelled-after-undo.scraft");
+    let path = dir.path().join("cancelled-after-undo.orion");
     orion_engine::io::save_session(&mut e, path.to_str().unwrap()).unwrap();
     let mut reopened = Engine::default();
     orion_engine::io::open_session(&mut reopened, &path).unwrap();

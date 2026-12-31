@@ -181,7 +181,7 @@ function light(color) {
 
 function drawStrip(s, t) {
   // The master stays in sight while the others go by.
-  s.el.classList.toggle("master", t.solo === null);
+  s.el.classList.toggle("master", t.master);
   press(s.mute, t.mute);
   press(s.solo, t.solo === true);
   press(s.arm, t.arm === true);
@@ -214,6 +214,8 @@ function draw() {
     drawStrip(s, t);
   });
   $("session").textContent = state.session;
+  document.body.classList.toggle("musician", state.musician === true);
+  $("missing").hidden = !state.missing;
   press(document.querySelector("[data-do=play]"), state.playing && !state.recording);
   press(document.querySelector("[data-do=record]"), state.recording);
   document.querySelector("[data-do=clear_solos]").hidden = !state.tracks.some((t) => t.solo);
@@ -269,7 +271,7 @@ function drawSheet() {
     close.addEventListener("click", () => openSheet(t.id));
     if (t.pan.length) make("h3", "", sheet).textContent = words.pan;
     sheet.pans = t.pan.map((_, side) => slider(sheet, t.pan.length > 1 ? words.pan + (side ? " R" : " L") : words.pan, { is: "pan", track: t.id, side }, true));
-    make("h3", "", sheet).textContent = words.inserts + (t.inserts.length ? "" : " : " + words.none);
+    if (!state.musician) make("h3", "", sheet).textContent = words.inserts + (t.inserts.length ? "" : " : " + words.none);
     sheet.inserts = t.inserts.map((i) => {
       const b = make("button", "insert", sheet);
       b.textContent = i.name;
@@ -280,7 +282,7 @@ function drawSheet() {
       });
       return b;
     });
-    make("h3", "", sheet).textContent = words.sends + (t.sends.length ? "" : " : " + words.none);
+    if (!state.musician) make("h3", "", sheet).textContent = words.sends + (t.sends.length ? "" : " : " + words.none);
     sheet.sends = t.sends.map((s) => slider(sheet, s.name, { is: "send", track: t.id, slot: s.slot }, false));
   }
   t.pan.forEach(([way, text], i) => { sheet.pans[i].follow(way, text); sheet.pans[i].words.textContent = text; });
@@ -321,7 +323,8 @@ async function connect() {
     const code = /code=(\d{6})/.exec(location.hash);
     if (code) {
       history.replaceState(null, "", "/");
-      if (!paired) paired = await pair(code[1]);
+      // A new code may open something else than the last one did.
+      paired = (await pair(code[1])) || paired;
     }
   } catch {
     lost(true);
@@ -342,6 +345,7 @@ $("pair").querySelector("h1").textContent = words.connect;
 $("pair").querySelector("label").textContent = words.code;
 $("pair").querySelector("button").textContent = words.join;
 $("lost").textContent = words.lost;
+$("missing").textContent = words.missing;
 for (const b of document.querySelectorAll("[data-do]")) {
   b.setAttribute("aria-label", words[b.dataset.do]);
   b.addEventListener("click", () => ask({ do: b.dataset.do }));

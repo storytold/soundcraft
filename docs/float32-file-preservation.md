@@ -9,7 +9,7 @@ NaN as 0 and infinities as ±1. Integer formats stay quantized, dithered and cli
 Recording turns NaN and infinite input samples into silence before they are queued, so a take
 file never holds them.
 
-Generated sources are saved as Float32 WAV in folder saves, Save Copy and `.scraftz` bundles, so
+Generated sources are saved as Float32 WAV in folder saves, Save Copy and `.orionz` bundles, so
 their samples come back bit for bit when the session is reopened. Tests in
 `crates/engine/tests/it/float_source_preservation.rs` check this for a six-channel source with
 headroom, signed zero and subnormal values through save and reopen, Save Copy, and a bundle.

@@ -51,7 +51,7 @@ a page name that is the song or the session. Whether the song sounds right is st
 1. Make the test song in Orion-Studio and export it, once with the audio inside and once with separate files.
 2. Open it in the other program, compare and listen.
 3. Before you blame the other program, check that our file is good:
-   `cargo xtask exchange song.aaf --from song.scraft` also compares its sound with the session it came from.
+   `cargo xtask exchange song.aaf --from song.orion` also compares its sound with the session it came from.
    The result is on the page. A difference there doesn't make the command fail. When that session has audio
    files missing or plugins that failed, the page says it was not compared.
 

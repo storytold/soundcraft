@@ -91,7 +91,7 @@ fn backups_are_kept_beside_the_session_up_to_the_number_chosen() {
     let folder = std::env::temp_dir().join(format!("orion-backups-{}", std::process::id()));
     std::fs::create_dir_all(&folder).unwrap();
     let mut app = app(&[("backups_kept", 2.0)]);
-    let path = folder.join("Chanson.scraft");
+    let path = folder.join("Chanson.orion");
     app.run("session.save_as", json!({"path": path.to_str().unwrap()})).unwrap();
     for _ in 0..4 {
         orion_ui_egui::pref_hooks::write_backup_for_test(&app);
@@ -99,8 +99,8 @@ fn backups_are_kept_beside_the_session_up_to_the_number_chosen() {
     let mut names: Vec<_> =
         std::fs::read_dir(&folder).unwrap().map(|f| f.unwrap().file_name().into_string().unwrap()).filter(|n| n.contains("backup")).collect();
     names.sort();
-    assert_eq!(names, ["Chanson.backup-003.scraft", "Chanson.backup-004.scraft"]);
-    app.run("session.open", json!({"path": folder.join("Chanson.backup-004.scraft").to_str().unwrap(), "replace": true})).unwrap();
+    assert_eq!(names, ["Chanson.backup-003.orion", "Chanson.backup-004.orion"]);
+    app.run("session.open", json!({"path": folder.join("Chanson.backup-004.orion").to_str().unwrap(), "replace": true})).unwrap();
     std::fs::remove_dir_all(folder).unwrap();
 }
 

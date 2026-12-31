@@ -1,6 +1,6 @@
 //! Orion-Studio desktop app.
 //!
-//! Usage: `orion-studio [--demo] [--control <port>] [--no-audio] [--no-update-check] [session.scraft | audio files…]`; `orion-studio --help` lists the flags and `ORION_CONTROL_PORT`.
+//! Usage: `orion-studio [--demo] [--control <port>] [--no-audio] [--no-update-check] [session.orion | audio files…]`; `orion-studio --help` lists the flags and `ORION_CONTROL_PORT`.
 //!
 //! `--control <port>` (or `ORION_CONTROL_PORT`) starts a localhost JSON-lines control server
 //! (`0` picks a free port and prints it): `{"id":1,"method":"ui.inspect","params":{}}` →
@@ -287,7 +287,7 @@ fn open_dialog(name: &str, extensions: &[&str]) -> rfd::FileDialog {
 /// (`exts`, the caller's, for a plugin preset: they depend on the plugin's format).
 fn open_filter<'a>(purpose: &str, exts: &'a [&'a str]) -> (&'static str, &'a [&'a str]) {
     match purpose {
-        "session.open" | "session.new" | "file.import_session_data" => ("Orion-Studio Session", &["scraft"]),
+        "session.open" | "session.new" | "file.import_session_data" => ("Orion-Studio Session", &orion_engine::io::SESSION_EXTENSIONS),
         "file.import_aaf" => ("Session data (AAF, OMF)", &["aaf", "omf"]),
         "file.import_midi" => ("MIDI", &["mid", "midi", "smf"]),
         "file.import_video" => ("Video", &["mp4", "mov", "m4v", "mkv", "webm"]),
@@ -337,7 +337,7 @@ fn save_filter(purpose: &str) -> Option<(&'static str, &'static [&'static str])>
         "file.export_clip_groups" => Some(("Clip Groups", &[orion_engine::clip_group_file::EXTENSION])),
         "track.save_preset" => None,
         "ui.theme.export" => Some(("Theme", &["json"])),
-        _ => Some(("Orion-Studio Session", &["scraft"])),
+        _ => Some(("Orion-Studio Session", &[orion_engine::io::SESSION_EXTENSION])),
     }
 }
 
@@ -801,7 +801,7 @@ mod tests {
         let mut app = orion_ui_egui::SoundApp::new(orion_engine::demo::demo_engine(), None, super::Services::default());
         assert!(!super::launch_files_busy(&app));
         app.plugin_crash_notices = vec![Note { plugin: "Bad Reverb".into(), format: "VST3".into(), action: Action::SetUp }];
-        orion_ui_egui::dialogs::open_path(&mut app, std::path::Path::new("Launch.scraft"));
+        orion_ui_egui::dialogs::open_path(&mut app, std::path::Path::new("Launch.orion"));
         assert!(super::launch_files_busy(&app));
     }
 

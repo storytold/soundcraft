@@ -52,14 +52,14 @@ fn generated_headroom_survives_folder_save_reopen_and_copy() {
     let (mut engine, source, buffer) = generated_source();
     let scratch = Scratch::new("float-source");
     let dir = &scratch.0;
-    let path = dir.join("Original/Headroom.scraft").to_string_lossy().into_owned();
+    let path = dir.join("Original/Headroom.orion").to_string_lossy().into_owned();
     assert_eq!(io::save_session(&mut engine, &path).unwrap(), 1);
     assert_source_bits(&engine, source, &buffer);
     let mut reopened = Engine::default();
     assert!(io::open_session(&mut reopened, &path).unwrap().is_empty());
     assert_source_bits(&reopened, source, &buffer);
 
-    let copy = dir.join("Copy/Headroom.scraft").to_string_lossy().into_owned();
+    let copy = dir.join("Copy/Headroom.orion").to_string_lossy().into_owned();
     assert_eq!(io::save_session_copy(&reopened, &copy).unwrap(), 1);
     let mut copied = Engine::default();
     assert!(io::open_session(&mut copied, &copy).unwrap().is_empty());
@@ -71,6 +71,6 @@ fn generated_headroom_survives_session_bundle_round_trip() {
     let (engine, source, buffer) = generated_source();
     let (bytes, _) = io::session_bundle(engine.session()).unwrap();
     let mut reopened = Engine::default();
-    assert!(io::open_session_bytes(&mut reopened, "Headroom.scraftz", &bytes).unwrap().is_empty());
+    assert!(io::open_session_bytes(&mut reopened, "Headroom.orionz", &bytes).unwrap().is_empty());
     assert_source_bits(&reopened, source, &buffer);
 }

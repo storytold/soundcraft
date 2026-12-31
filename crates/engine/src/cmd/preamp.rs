@@ -213,7 +213,7 @@ mod tests {
         e.execute(CMD, &json!({"track": t[0].0})).unwrap();
         let dir = std::env::temp_dir().join(format!("orion-preamp-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("a.scraft");
+        let path = dir.join("a.orion");
         e.execute("session.save_as", &json!({"path": path.to_string_lossy()})).unwrap();
         let mut e = Engine::default();
         e.execute("session.open", &json!({"path": path.to_string_lossy()})).unwrap();

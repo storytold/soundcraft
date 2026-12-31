@@ -199,3 +199,98 @@ fn a_phone_is_told_what_the_mixer_shows() {
     let state: Value = serde_json::from_str(state).unwrap();
     assert_eq!(state["tracks"][0]["name"], json!(first(&app).name));
 }
+
+/// Marie's headphones, and her phone's cookie.
+fn marie(app: &mut SoundApp, ctx: &egui::Context) -> (u64, String) {
+    let mix = app.run("mix.headphones_new", json!({"name": "Marie"})).unwrap()["track"].as_u64().unwrap();
+    run(app, &json!({"whose": "Marie"})).unwrap();
+    frame(app, ctx);
+    let cookie = pair(port(app), &code(app)).unwrap();
+    frame(app, ctx);
+    assert_eq!(app.ui.phones.phones.last().unwrap().headphones.as_deref(), Some("Marie"));
+    (mix, cookie)
+}
+
+fn in_mix(app: &SoundApp, track: TrackId, mix: u64) -> Option<orion_model::SendSlot> {
+    let s = app.engine.session();
+    let t = s.track(track)?;
+    t.mixer.sends.get(orion_engine::headphones::send_slot(t, s.track(TrackId(mix))?)?)?.clone()
+}
+
+#[test]
+fn a_musicians_phone_sets_their_own_headphones_and_nothing_else() {
+    let (mut app, ctx) = app();
+    let (mix, cookie) = marie(&mut app, &ctx);
+    let id = first(&app).id;
+    let before = app.engine.session_arc();
+    let steps = app.engine.undo_history().len();
+    let console = json!([{"do": "solo", "track": id.0, "value": true}, {"do": "arm", "track": id.0, "value": true}, {"do": "play"}, {"do": "record"},
+        {"do": "insert", "track": id.0, "slot": 0, "value": false}, {"do": "hold", "finger": 3, "on": {"is": "send", "track": id.0, "slot": 0}},
+        {"do": "move", "finger": 3, "way": 0.0}, {"do": "clear_solos"}]);
+    ask(&mut app, &ctx, &cookie, &console);
+    assert_eq!(app.engine.session().tracks, before.tracks);
+    assert!(!app.is_playing() && !app.engine.transport.recording);
+    let hold = |on: Value, db: f32| json!([{"do": "hold", "finger": 0, "on": on}, {"do": "move", "finger": 0, "way": mcu::way(db)}, {"do": "drop", "finger": 0}]);
+    ask(&mut app, &ctx, &cookie, &hold(json!({"is": "volume", "track": id.0}), -12.0));
+    ask(&mut app, &ctx, &cookie, &hold(json!({"is": "volume", "track": mix}), -20.0));
+    ask(&mut app, &ctx, &cookie, &hold(json!({"is": "volume", "track": 0}), -5.0));
+    ask(&mut app, &ctx, &cookie, &json!([{"do": "mute", "track": id.0, "value": true}]));
+    let send = in_mix(&app, id, mix).unwrap();
+    assert!((send.level_db + 12.0).abs() < 0.1 && send.mute);
+    let own = app.engine.session().track(TrackId(mix)).unwrap().mixer.clone();
+    assert!((own.volume_db + 20.0).abs() < 0.1 && (own.headphones.unwrap().click_db + 5.0).abs() < 0.1);
+    let main = |s: &orion_model::Session| (s.track(id).unwrap().mixer.volume_db, s.track(id).unwrap().mixer.mute);
+    assert_eq!(main(app.engine.session()), main(&before), "the main mix is the engineer's");
+    assert_eq!(app.engine.undo_history().len(), steps);
+}
+
+#[test]
+fn a_musicians_page_shows_their_mix_and_follows_the_session() {
+    let (mut app, ctx) = app();
+    let (mix, cookie) = marie(&mut app, &ctx);
+    let (state, meters) = musician::show(&app, "Marie");
+    let strips = state["tracks"].as_array().unwrap().clone();
+    assert_eq!(strips.len(), meters["loud"].as_array().unwrap().len());
+    assert_eq!((strips.last().unwrap()["id"].as_u64(), strips.last().unwrap()["master"].as_bool()), (Some(mix), Some(true)));
+    assert!(strips.iter().all(|s| s["solo"].is_null() && s["arm"].is_null() && s["inserts"] == json!([])));
+    // A track made later is in the headphones at once; one that was taken out stays out.
+    let gone = first(&app).id;
+    let slot = orion_engine::headphones::send_slot(&first(&app), app.engine.session().track(TrackId(mix)).unwrap()).unwrap();
+    app.run("mix.send_remove", json!({"track": gone.0, "slot": slot})).unwrap();
+    frame(&mut app, &ctx);
+    let late = TrackId(app.run("track.new", json!({"name": "Overdub"})).unwrap()["tracks"][0].as_u64().unwrap());
+    frame(&mut app, &ctx);
+    assert!(in_mix(&app, late, mix).is_some() && in_mix(&app, gone, mix).is_none());
+    // The mix gets another name: the phone goes on with it.
+    app.run("track.rename", json!({"track": mix, "name": "Marie-Lou"})).unwrap();
+    frame(&mut app, &ctx);
+    assert_eq!(app.ui.phones.phones[0].headphones.as_deref(), Some("Marie-Lou"));
+    ask(&mut app, &ctx, &cookie, &json!([{"do": "mute", "track": mix, "value": true}]));
+    assert!(app.engine.session().track(TrackId(mix)).unwrap().mixer.mute);
+    // Without the mix the phone shows nothing, and above all not the console.
+    app.run("mix.headphones_delete", json!({"track": mix})).unwrap();
+    frame(&mut app, &ctx);
+    let (state, _) = musician::show(&app, "Marie-Lou");
+    assert_eq!((state["missing"].as_bool(), state["tracks"].as_array().unwrap().len()), (Some(true), 0));
+    ask(&mut app, &ctx, &cookie, &json!([{"do": "mute", "track": late.0, "value": true}]));
+    assert!(!app.engine.session().track(late).unwrap().mixer.mute);
+}
+
+#[test]
+fn a_new_code_changes_what_a_phone_opens() {
+    let (mut app, ctx) = app();
+    let port = port(&app);
+    let old = pair(port, &code(&app)).unwrap();
+    app.run("mix.headphones_new", json!({"name": "Marie"})).unwrap();
+    let before = code(&app);
+    run(&mut app, &json!({"whose": "Marie"})).unwrap();
+    frame(&mut app, &ctx);
+    assert_ne!(code(&app), before, "a code opens one thing only");
+    let body = json!({"code": code(&app), "name": "iPhone"}).to_string();
+    let answer = say(port, "POST", "/pair", &format!("X-Orion: 1\r\nCookie: {old}\r\n"), &body);
+    assert!(answer.contains("Set-Cookie"));
+    frame(&mut app, &ctx);
+    let phones = &app.ui.phones.phones;
+    assert_eq!((phones.len(), phones[0].headphones.as_deref()), (1, Some("Marie")));
+    assert!(run(&mut app, &json!({"whose": "Nobody"})).is_err());
+}

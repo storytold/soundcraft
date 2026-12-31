@@ -131,10 +131,10 @@ mod tests {
 
     #[test]
     fn flags_and_files_are_parsed() {
-        let a = parse_args(&["--demo", "--no-audio", "--no-update-check", "--control", "50494", "a.scraft", "b.wav"]).unwrap();
+        let a = parse_args(&["--demo", "--no-audio", "--no-update-check", "--control", "50494", "a.orion", "b.wav"]).unwrap();
         assert!(a.demo && a.no_audio && a.no_update_check);
         assert_eq!(a.control_port, Some(50494));
-        assert_eq!(a.files, [PathBuf::from("a.scraft"), PathBuf::from("b.wav")]);
+        assert_eq!(a.files, [PathBuf::from("a.orion"), PathBuf::from("b.wav")]);
         assert!(parse_args(&["--sample"]).unwrap().demo);
         let none = parse_args(&[]).unwrap();
         assert!(!none.demo && !none.no_audio && !none.no_update_check && none.control_port.is_none() && none.files.is_empty());

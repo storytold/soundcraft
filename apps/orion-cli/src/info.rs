@@ -8,7 +8,7 @@ use std::io::Write;
 
 pub(crate) fn info(args: &InfoArgs, out: &mut dyn Write, err: &mut dyn Write) -> Result<(), CliError> {
     let path = &args.file;
-    if path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("scraft")) {
+    if orion_engine::io::is_session_path(path) {
         let mut e = Engine::default();
         let missing = orion_engine::io::open_session(&mut e, path)?;
         warn_missing(err, &missing);

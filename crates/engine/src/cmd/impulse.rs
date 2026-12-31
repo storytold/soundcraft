@@ -266,7 +266,7 @@ mod tests {
         e.execute("mix.impulse_load", &json!({"track": t, "slot": 0, "path": room.to_string_lossy()})).unwrap();
         e.execute("mix.insert_param", &json!({"track": t, "slot": 0, "param": "pre_delay", "value": 10.0})).unwrap();
         let before = orion_mix::render_range(e.session(), Range::new(0, 48_000), 512);
-        let path = d.join("film.scraft");
+        let path = d.join("film.orion");
         e.execute("session.save_as", &json!({"path": path.to_string_lossy()})).unwrap();
         // The session keeps its own copy: the file the response came from can go.
         std::fs::remove_file(&room).unwrap();
@@ -298,7 +298,7 @@ mod tests {
         donor.execute("mix.impulse_load", &json!({"track": t, "slot": 0, "path": ir.to_string_lossy()})).unwrap();
         let name = donor.session().tracks.last().unwrap().name.clone();
         let theirs = donor.session().tracks.last().unwrap().mixer.inserts[0].as_ref().unwrap().sample.unwrap();
-        let path = d.join("donor.scraft").to_string_lossy().into_owned();
+        let path = d.join("donor.orion").to_string_lossy().into_owned();
         crate::io::save_session(&mut donor, &path).unwrap();
 
         // Into an empty session, and into one whose own audio is under the donor's source ids.
@@ -331,7 +331,7 @@ mod tests {
         let ir = d.join("room.wav");
         wav(&ir, 48_000, vec![click(4800, 480, 1.0)]);
         e.execute("mix.impulse_load", &json!({"track": t, "slot": 0, "path": ir.to_string_lossy()})).unwrap();
-        let path = d.join("with-reverb.scraft").to_string_lossy().into_owned();
+        let path = d.join("with-reverb.orion").to_string_lossy().into_owned();
         e.execute("session.save_template", &json!({"path": path})).unwrap();
         let mut fresh = Engine::default();
         fresh.execute("session.new", &json!({"template": path})).unwrap();
@@ -453,7 +453,7 @@ mod tests {
         let mut e = Engine::default();
         e.session_mut().sample_rate = orion_time::SampleRate::new(96_000).unwrap();
         e.execute("file.import_audio", &json!({"path": room.to_string_lossy()})).unwrap();
-        let session = d.join("96000.scraft").to_string_lossy().into_owned();
+        let session = d.join("96000.orion").to_string_lossy().into_owned();
         e.execute("session.save_as", &json!({"path": session})).unwrap();
         let e = opened_streaming(&session);
         let file = stream(&e, "room").unwrap().path().to_path_buf();
@@ -479,7 +479,7 @@ mod tests {
         assert_ne!(loudest(&e, 1).0, through_both);
         e.execute("track.new", &json!({"kind": "aux"})).unwrap();
         let aux = e.session().tracks.last().unwrap().id.0;
-        let session = d.join("film.scraft").to_string_lossy().into_owned();
+        let session = d.join("film.orion").to_string_lossy().into_owned();
         e.execute("session.save_as", &json!({"path": session})).unwrap();
         let mut again = Engine::default();
         again.execute("session.open", &json!({"path": session})).unwrap();
@@ -520,7 +520,7 @@ mod tests {
             for file in files {
                 e.execute("mix.impulse_load", &json!({"track": t, "slot": 0, "path": file.to_string_lossy()})).unwrap();
             }
-            e.execute("session.save_as", &json!({"path": d.join(format!("{rate}.scraft")).to_string_lossy()})).unwrap();
+            e.execute("session.save_as", &json!({"path": d.join(format!("{rate}.orion")).to_string_lossy()})).unwrap();
             (e, t, fresh)
         };
         let ((mut a, t, _), (mut b, _, fresh)) = (at(48_000, [&hall, &room]), at(44_100, [&room, &hall]));

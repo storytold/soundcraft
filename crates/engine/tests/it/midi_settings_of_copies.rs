@@ -36,7 +36,7 @@ fn a_duplicate_track_has_the_midi_settings_of_its_track() {
 fn an_imported_track_has_the_midi_settings_it_had_in_its_session() {
     let dir = std::env::temp_dir().join(format!("sc-import-midi-settings-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("donor.scraft").to_string_lossy().into_owned();
+    let path = dir.join("donor.orion").to_string_lossy().into_owned();
     let mut donor = keys_changed();
     donor.execute("session.save_as", &json!({"path": path})).unwrap();
     let keys = json!(donor.session().track_by_name("Keys").unwrap().id);
