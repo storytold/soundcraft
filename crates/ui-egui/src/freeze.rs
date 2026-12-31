@@ -2,6 +2,7 @@
 //! change only when all of them are rendered, in one undo step, so Cancel leaves them as they were.
 
 use crate::SoundApp;
+use crate::controls::EditorUi as _;
 use crate::theme::{Tokens, bold};
 use serde_json::{Value, json};
 
@@ -99,11 +100,11 @@ pub(crate) fn show(app: &mut SoundApp, ctx: &egui::Context) {
     egui::Modal::new(egui::Id::unique("freeze_progress")).show(ctx, |ui| {
         ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
         ui.set_width(320.0);
-        ui.label(egui::RichText::new(crate::localized_format!("Freezing {name}", name = job.track_name())).font(bold(13.0)));
-        ui.add(egui::ProgressBar::new(job.progress()));
+        let title = ui.caption(egui::RichText::new(crate::localized_format!("Freezing {name}", name = job.track_name())).font(bold(13.0)));
+        ui.progress(job.progress()).labelled_by(title.id);
         ui.horizontal(|ui| {
-            cancel |= ui.button(crate::localization::text("Cancel")).clicked();
-            ui.label(egui::RichText::new(format!("{:.0}%", job.progress() * 100.0)).color(Tokens::current().text_dim));
+            cancel |= ui.action(crate::localization::text("Cancel")).clicked();
+            ui.caption(egui::RichText::new(format!("{:.0}%", job.progress() * 100.0)).color(Tokens::current().text_dim));
         });
     });
     if cancel {

@@ -1,4 +1,5 @@
 use super::{SoundApp, Tokens, Ui, bold, json, mono, regular};
+use crate::controls::EditorUi as _;
 use soundcraft_model::TrackId;
 use std::io::Write as _;
 
@@ -93,6 +94,8 @@ fn skin_and_bypass(
     if let Some(layer) = crate::skin::menu(app, ui, &ins.plugin, room) {
         popups.push((layer, at));
     }
+    // The transport owns Space even with Bypass focused.
+    // Only an unclaimed chord (such as Alt+Space) presses it.
     let bypass = ui.button(label);
     bypass.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), ins.bypass, label));
     if bypass.clicked() {
@@ -260,6 +263,9 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
                         ui.style_mut().text_styles.insert(egui::TextStyle::Body, font);
                     }
                     let mut kept = role == Role::Kept;
+                    // With a plug-in control focused, Space is still the session's.
+                    // Use the host controls here so they see the events remaining
+                    // after shortcut dispatch. Open popups keep their own keys.
                     let toggle =
                         if drawn.is_some() { pin(ui, &mut kept) } else { ui.checkbox(&mut kept, crate::localization::text("Keep this window")) };
                     // Every plugin window has this toggle: its name also says which window it is.
@@ -282,7 +288,7 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
                     if let Some((words, left)) = note {
                         // In place of the toggle's hover text, and a click on what it covers still lands there.
                         egui::Popup::from_response(&toggle).kind(egui::PopupKind::Tooltip).interactable(false).show(|ui| {
-                            let said = ui.label(words.as_str());
+                            let said = ui.caption(words.as_str());
                             ui.ctx().accesskit_node_builder(said.id, |node| node.set_live(egui::accesskit::Live::Polite));
                         });
                         ui.ctx().request_repaint_after_secs(left as f32);
@@ -312,7 +318,7 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
                             });
                             buttons_from = ui.min_rect().right();
                         } else {
-                            ui.label(egui::RichText::new(&ins.preset).color(Tokens::current().text_dim));
+                            ui.add(crate::controls::report_text(egui::RichText::new(&ins.preset).color(Tokens::current().text_dim)));
                         }
                         if !strip {
                             skin_and_bypass(app, ui, at, &ins, &mut popups, false);
@@ -372,16 +378,22 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
                         let said = crate::localization::text(
                             "SoundCraft stopped responding when it last asked this plugin for its settings, so it doesn't ask any more. Changes made in the plugin's own editor may not be saved.",
                         );
-                        ui.label(egui::RichText::new(said).strong());
+                        ui.caption(egui::RichText::new(said).strong());
+                        // The transport owns Space even with Ask Again focused.
                         let ask = ui.button(crate::localization::text("Ask Again"));
-                        if ask.on_hover_text(crate::localization::text("SoundCraft can stop responding again. Your work is copied for recovery if it does.")).clicked() {
+                        if ask
+                            .on_hover_text(crate::localization::text(
+                                "SoundCraft can stop responding again. Your work is copied for recovery if it does.",
+                            ))
+                            .clicked()
+                        {
                             let _ = app.run("window.plugin_ask_again", json!({"track": tid.0, "slot": slot_value(slot)}));
                         }
                     });
                 }
                 if instrument && soundcraft_mix::is_third_party(&ins.plugin) {
                     // A hosted instrument keeps its sounds and settings in its own editor.
-                    ui.label(
+                    ui.caption(
                         egui::RichText::new(crate::localization::text("Load and edit sounds in the plugin's own editor."))
                             .color(Tokens::current().text_dim),
                     );
@@ -433,7 +445,7 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
                 });
                 if let Some(said) = refusal {
                     // In the theme's text colour, which reads in every theme; the words say it is a refusal.
-                    ui.label(egui::RichText::new(said).color(Tokens::current().text).strong());
+                    ui.add(crate::controls::report_text(egui::RichText::new(said).color(Tokens::current().text).strong()));
                 }
                 if super::eq_panel::shows(&at_param) {
                     super::eq_panel::eq_panel(app, ui, &at_param, info, &ins.params, skin.as_ref());
@@ -454,7 +466,7 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
                         for p in info.params {
                             let v = ins.params.get(p.id).copied().unwrap_or(p.default);
                             let label_text = if localize_params { crate::localization::text(p.name) } else { p.name };
-                            let label = ui.label(label_text);
+                            let label = ui.caption(label_text);
                             let mut x = v;
                             let resp = if !p.choices.is_empty() {
                                 let mut idx = x.round().max(0.0) as usize;
@@ -517,7 +529,7 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
                                 if p.choices.is_empty() {
                                     crate::widgets::say_value(&resp, || shown.clone());
                                 }
-                                ui.label(egui::RichText::new(shown).font(mono(11.0)));
+                                ui.add(crate::controls::report_text(egui::RichText::new(shown).font(mono(11.0))));
                             }
                             ui.end_row();
                         }
@@ -579,7 +591,7 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
 /// The transport keys still reach the shortcuts then, as with the session view focused (#2007).
 pub(crate) fn plugin_window_has_keyboard(app: &SoundApp, ctx: &egui::Context) -> bool {
     // A text field types the space; an open menu or choice list keeps its keys.
-    if ctx.text_edit_focused() || egui::Popup::is_any_open(ctx) {
+    if ctx.text_edit_focused() || crate::framework::any_popup_open(ctx) {
         return false;
     }
     let Some(layer) = ctx.memory(|m| m.focused()).and_then(|id| ctx.read_response(id)).map(|r| r.layer_id) else {
@@ -1118,7 +1130,7 @@ fn preset_menu(
     info: &soundcraft_dsp::PluginInfo,
     ins: &soundcraft_model::Insert,
 ) {
-    if ui.button(crate::localization::text("<factory default>")).clicked() {
+    if ui.action(crate::localization::text("<factory default>")).clicked() {
         let defaults: serde_json::Map<String, serde_json::Value> = info.params.iter().map(|p| (p.id.to_string(), json!(p.default))).collect();
         let _ = app.run("mix.insert_params", json!({"track": tid.0, "slot": slot, "params": defaults, "preset": "<factory default>"}));
         ui.close();
@@ -1127,14 +1139,14 @@ fn preset_menu(
         ui.close();
     }
     let Some(dir) = preset_dir(app, info.id) else {
-        ui.label(crate::localization::text("User presets need the desktop app."));
+        ui.caption(crate::localization::text("User presets need the desktop app."));
         return;
     };
     // Listed only from a real folder the automation roots in force allow.
     let mut names = preset_names(&dir);
     names.sort();
     for n in &names {
-        if ui.button(n).clicked() {
+        if ui.action(n).clicked() {
             if let Ok(file) = preset_file(&dir, n, false)
                 && let Ok(text) = std::fs::read_to_string(file)
                 && let Ok(v) = serde_json::from_str::<serde_json::Value>(&text)
@@ -1146,7 +1158,7 @@ fn preset_menu(
             ui.close();
         }
     }
-    ui.separator();
+    ui.rule();
     let key = egui::Id::unique(("preset_name", tid.0, slot));
     let draft = ui.ctx().memory(|m| m.data.get_temp::<NameDraft>(key)).filter(|d| d.plugin == info.id);
     let mut offered = draft.as_ref().map_or_else(|| format!("{} preset", info.name), |d| d.offered.clone());
@@ -1154,12 +1166,12 @@ fn preset_menu(
     let mut name = typed.map_or_else(|| offered.clone(), |d| d.typed);
     ui.horizontal(|ui| {
         let field = crate::widgets::named_text_field(
-            ui.add(egui::TextEdit::singleline(&mut name).desired_width(140.0)),
+            ui.add(crate::controls::Input::new(&mut name).desired_width(140.0)),
             crate::localization::text("Preset name"),
         );
         let enter = crate::widgets::entered(&field);
         crate::widgets::menu_field_has_keys(&field);
-        if ui.button(crate::localization::text("Save")).clicked() || enter {
+        if ui.action(crate::localization::text("Save")).clicked() || enter {
             let body = json!({"format": "soundcraft-plugin-preset", "plugin": info.id, "params": ins.params});
             let saved = save_preset_as(&dir, &name, &body);
             app.ui.say(match &saved {
@@ -1175,7 +1187,7 @@ fn preset_menu(
                 ui.close();
             } else {
                 // The menu stays open for another name, and the keys stay with it.
-                field.request_focus();
+                crate::controls::take_input_focus(&field);
             }
         }
     });

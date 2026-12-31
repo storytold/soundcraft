@@ -21,6 +21,7 @@ mod batch_rename;
 pub mod bounce;
 pub mod channel_titles;
 pub mod control;
+mod controls;
 pub mod credits;
 pub mod dialogs;
 pub mod docking;

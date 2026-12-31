@@ -6,6 +6,7 @@
 //! that is done at once shows no window, and calls from the control channel return when it is done.
 
 use crate::SoundApp;
+use crate::controls::EditorUi as _;
 use crate::theme::{Tokens, bold};
 use serde_json::Value;
 use soundcraft_dsp::follow::Follow;
@@ -221,11 +222,11 @@ pub(crate) fn show(app: &mut SoundApp, ctx: &egui::Context) -> bool {
     egui::Modal::new(egui::Id::unique("work_progress")).show(ctx, |ui| {
         ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
         ui.set_width(320.0);
-        ui.label(egui::RichText::new(name).font(bold(13.0)));
-        ui.add(egui::ProgressBar::new(progress));
+        let title = ui.caption(egui::RichText::new(name).font(bold(13.0)));
+        ui.progress(progress).labelled_by(title.id);
         ui.horizontal(|ui| {
-            stop |= ui.button(crate::localization::text("Cancel")).clicked();
-            ui.label(egui::RichText::new(format!("{:.0}%", progress * 100.0)).color(Tokens::current().text_dim));
+            stop |= ui.action(crate::localization::text("Cancel")).clicked();
+            ui.caption(egui::RichText::new(format!("{:.0}%", progress * 100.0)).color(Tokens::current().text_dim));
         });
     });
     if stop {

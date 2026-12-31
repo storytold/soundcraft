@@ -2664,7 +2664,7 @@ fn transport_simulation_advances_by_monotonic_elapsed_time_only() {
     let before = app.position();
     let _ = ctx.run_logic(&raw, |ctx| app.logic(ctx));
     let same_frame = app.position() - before;
-    assert!(same_frame.abs() < 480, "a repeated pass advanced {same_frame} samples");
+    assert_eq!(same_frame, 0, "a repeated pass advanced {same_frame} samples");
     app.advance_test_clock(std::time::Duration::from_millis(200));
     let _ = ctx.run_logic(&raw, |ctx| app.logic(ctx));
     let elapsed = app.position() - before;
