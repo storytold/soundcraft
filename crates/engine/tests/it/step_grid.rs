@@ -782,6 +782,20 @@ fn swing_delays_only_the_off_beat_sixteenths_and_goes_back_exactly() {
 }
 
 #[test]
+fn swing_still_goes_back_after_a_swung_note_is_scaled_in_length_where_it_starts() {
+    for cmd in ["event.double_length", "event.halve_length"] {
+        let (mut e, clip) = fixture();
+        e.execute("midi.step_fill", &json!({"clip": clip, "pitch": 36, "every": 1})).unwrap();
+        swing(&mut e, clip, 60);
+        assert_ne!(starts(&mut e, clip, 36)[1], SIXTEENTH, "the off-beat note is late");
+        // A lone selected note keeps its start with these, and only its length changes.
+        e.execute(cmd, &json!({"clip": clip, "indices": [1]})).unwrap();
+        swing(&mut e, clip, 0);
+        assert_eq!(starts(&mut e, clip, 36)[1], SIXTEENTH, "{cmd}: the swung note goes back to its step");
+    }
+}
+
+#[test]
 fn a_step_set_after_the_swing_lands_where_the_swing_puts_it() {
     let (mut e, clip) = fixture();
     swing(&mut e, clip, 60);

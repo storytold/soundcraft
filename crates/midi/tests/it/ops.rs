@@ -201,6 +201,22 @@ proptest! {
     }
 
     #[test]
+    fn halving_keeps_short_notes_of_one_pitch_apart_that_were_apart(
+        raw in proptest::collection::vec((0u8..2, 0u8..2, 0i64..24, 1i64..4), 0..24),
+        anchor in 0i64..8,
+    ) {
+        let notes: Vec<Note> = raw.into_iter().map(|(channel, pitch, start, length)| Note { channel, ..n(60 + pitch, start, length) }).collect();
+        let mut halved = notes.clone();
+        scale_time(&mut halved, anchor, 1, 2);
+        for (i, j) in (0..notes.len()).flat_map(|i| (0..notes.len()).map(move |j| (i, j))) {
+            if (notes[i].channel, notes[i].pitch) == (notes[j].channel, notes[j].pitch) && notes[i].end() <= notes[j].start {
+                prop_assert!(halved[i].end() <= halved[j].start, "{:?} and {:?} became {:?} and {:?}", notes[i], notes[j], halved[i], halved[j]);
+            }
+        }
+        prop_assert!(halved.iter().all(|n| n.length >= 1));
+    }
+
+    #[test]
     fn scale_time_never_panics(
         raw in proptest::collection::vec((any::<i64>(), any::<i64>()), 0..8),
         anchor in any::<i64>(),
@@ -224,6 +240,20 @@ fn doubling_makes_the_notes_take_twice_as_long_from_the_anchor() {
     for (b, a) in before.iter().zip(&after) {
         assert_eq!(a.length, 2 * b.length);
     }
+}
+
+#[test]
+fn halving_touching_one_tick_notes_moves_the_second_later_and_says_so() {
+    // Both starts round to tick 1 and the first note ends there too, so they would sound together.
+    let mut notes = vec![n(60, 1, 1), n(60, 2, 1), n(62, 2, 1)];
+    let moved = scale_time(&mut notes, 0, 1, 2);
+    assert_eq!(moved, 1, "one note is moved later");
+    assert!(notes[0].end() <= notes[1].start, "the same pitch plays one after the other: {notes:?}");
+    assert_eq!(notes[2].start, 1, "a note of another pitch stays where it is scaled to");
+    // Room enough: nothing moves.
+    let mut roomy = vec![n(60, 0, 4), n(60, 4, 4)];
+    assert_eq!(scale_time(&mut roomy, 0, 1, 2), 0);
+    assert_eq!((roomy[0].start, roomy[0].length, roomy[1].start, roomy[1].length), (0, 2, 2, 2));
 }
 
 #[test]
