@@ -367,6 +367,84 @@ fn a_note_edited_since_goes_by_when_it_was_played() {
     assert_eq!(heard(&e, track), [(60, 20), (60, 1000)]);
 }
 
+/// Make playlist `index` the track's main one.
+fn show_playlist(e: &mut Engine, track: TrackId, index: usize) {
+    e.execute("track.playlist_select", &json!({"track": track, "index": index})).unwrap();
+}
+
+#[test]
+fn copies_on_another_playlist_restore_the_performance() {
+    let played = [(60, 20), (62, 1900), (64, 2900)];
+    let commands = [
+        "track.playlist_duplicate",
+        "edit.copy_to_new_playlist",
+        "edit.copy_to_duplicate_playlist",
+        "edit.move_to_new_playlist",
+        "edit.move_to_duplicate_playlist",
+    ];
+    for command in commands {
+        let (mut e, track, id) = quantized_take(&played);
+        let before = e.session().midi_originals.clone();
+        e.execute(command, &json!({"tracks": [track], "start": at(0), "end": at(7680)})).unwrap();
+        // Saved and opened again.
+        let saved = serde_json::to_string(e.session()).unwrap();
+        let mut opened: Session = serde_json::from_str(&saved).unwrap();
+        opened.edit.edit_mode = EditMode::Slip;
+        let mut o = Engine::new(opened);
+        show_playlist(&mut o, track, 1);
+        let copy = clip_ids(&o, track);
+        assert!(copy.len() == 1 && copy != [id], "{command}");
+        restore(&mut o, &copy);
+        assert_eq!(heard(&o, track), played, "{command}");
+        e.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(e.session().midi_originals, before, "{command}: undo");
+    }
+}
+
+#[test]
+fn comping_part_of_a_take_brings_that_part_of_the_performance() {
+    // The second note was played just before the line it now sits on, and the third just after it.
+    let played = [(60, 20), (62, 1900), (64, 3860), (65, 5000)];
+    let (mut e, track, _) = quantized_take(&played);
+    e.execute("track.playlist_new", &json!({"track": track})).unwrap();
+    // Two parts of the take that meet at the second note's line.
+    for (start, end) in [(0, 1920), (1920, 4800)] {
+        e.execute("track.playlist_promote", &json!({"track": track, "playlist": 0, "start": at(start), "end": at(end)})).unwrap();
+    }
+    let clips = clip_ids(&e, track);
+    assert_eq!(clips.len(), 2);
+    restore(&mut e, &clips);
+    // Every note once, and none from past the end.
+    assert_eq!(heard(&e, track), [(60, 20), (62, 1920), (64, 3860)]);
+    // The take itself keeps its whole performance.
+    show_playlist(&mut e, track, 0);
+    let whole = clip_ids(&e, track);
+    restore(&mut e, &whole);
+    assert_eq!(heard(&e, track), played);
+}
+
+#[test]
+fn a_copy_cut_between_two_ticks_restores_only_what_it_showed() {
+    // The second note is shown past the cut, but was played before it.
+    let (mut e, track, _) = quantized_take(&[(60, 20), (62, 1900)]);
+    e.execute("edit.copy_to_new_playlist", &json!({"tracks": [track], "start": at(0), "end": at(1910) + 10})).unwrap();
+    let copy = clip_ids(&e, track);
+    assert_eq!(heard(&e, track), [(60, 0)]);
+    restore(&mut e, &copy);
+    assert_eq!(heard(&e, track), [(60, 20)]);
+}
+
+/// The part ends five samples after the second note starts, so its copy plays that note, also once restored.
+#[test]
+fn a_note_in_the_last_tick_of_a_copy_comes_back() {
+    let (mut e, track, _) = quantized_take(&[(60, 20), (62, 1950)]);
+    e.execute("edit.copy_to_new_playlist", &json!({"tracks": [track], "start": at(0), "end": at(1920) + 5})).unwrap();
+    assert_eq!(heard(&e, track), [(60, 0), (62, 1920)]);
+    let copy = clip_ids(&e, track);
+    restore(&mut e, &copy);
+    assert_eq!(heard(&e, track), [(60, 20), (62, 1920)]);
+}
+
 #[test]
 fn trimming_a_closed_folder_keeps_the_performance_where_it_was_played() {
     let (mut e, track, id) = quantized_take(&[(60, 20), (62, 1900), (64, 2900)]);
@@ -375,6 +453,23 @@ fn trimming_a_closed_folder_keeps_the_performance_where_it_was_played() {
     s.track_mut(track).unwrap().folder = Some(folder);
     s.track_mut(folder).unwrap().folder_open = false;
     e.execute("edit.trim_block", &json!({"track": folder, "at": at(0), "start": at(960)})).unwrap();
+    restore(&mut e, &[id]);
+    assert_eq!(heard(&e, track), [(62, 1900), (64, 2900)]);
+}
+
+/// Delete Fades gives a crossfade's later clip a new start: its performance is counted from there too, so Restore Performance
+/// puts the notes where they were played.
+#[test]
+fn restore_after_delete_fades_puts_the_notes_where_they_were_played() {
+    let (mut e, track, id) = quantized_take(&[(60, 20), (62, 1900), (64, 2900)]);
+    let s = e.session_mut();
+    let before = s.new_clip_id();
+    // It reaches 1920 ticks into the take, so the take gives up its first 960.
+    let clip = Clip::midi(before, "before", at(-960), 2880 * TICK, Sequence::default());
+    s.track_mut(track).unwrap().playlist_mut().unwrap().clips.insert(0, clip);
+    e.execute("edit.fades_delete", &json!({"tracks": [track], "start": 0, "end": at(9600)})).unwrap();
+    assert_eq!(e.session().find_clip(id).unwrap().1.start, at(960));
+    assert_eq!(heard(&e, track), [(62, 1920), (64, 2880)]);
     restore(&mut e, &[id]);
     assert_eq!(heard(&e, track), [(62, 1900), (64, 2900)]);
 }

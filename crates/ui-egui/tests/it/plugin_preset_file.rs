@@ -252,6 +252,315 @@ fn enter_saves_a_presets_name_and_delete_stays_with_a_refused_one() {
     assert_eq!(kick_clips(&h), clips, "the selected clips stay");
 }
 
+fn preset_list(dir: &std::path::Path) -> Harness<'static, SoundApp> {
+    let folder = dir.join(soundcraft_ui_egui::preset_folder_name("trim"));
+    std::fs::create_dir_all(&folder).unwrap();
+    for name in ["Quiet", "Warm"] {
+        std::fs::write(folder.join(format!("{name}.json")), br#"{"params":{}}"#).unwrap();
+    }
+    let mut app = app_with_a_selected_clip(dir);
+    app.run("window.plugin_browser", json!({})).unwrap();
+    app.plugin_browser.side = soundcraft_ui_egui::plugin_browser::Side::All;
+    let mut h = crate::plugin_browser::harness(app);
+    h.event(egui::Event::Text("trim".into()));
+    h.run_steps(3);
+    h.key_press(Key::ArrowDown);
+    h.run_steps(4);
+    h
+}
+#[test]
+fn a_right_click_cannot_rename_the_neighboring_preset() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut h = preset_list(dir.path());
+    let from = h.get_by_label("Quiet, preset").rect().center_bottom() - vec2(0., 0.5);
+    let to = h.get_by_label("Warm, preset").rect().center_top() + vec2(0., 0.5);
+    for (pos, pressed) in [(from, true), (to, false)] {
+        h.event(egui::Event::PointerMoved(pos));
+        h.step();
+        h.event(egui::Event::PointerButton { pos, button: egui::PointerButton::Secondary, pressed, modifiers: Modifiers::NONE });
+        h.step();
+    }
+    h.run_steps(3);
+    assert_eq!(h.get_by_label("New name").value().as_deref(), Some("Quiet"));
+}
+
+#[test]
+fn shift_f10_on_a_focused_user_preset_opens_its_rename_and_delete_menu() {
+    for (modifiers, key) in [(Modifiers::SHIFT, Key::F10), (Modifiers::NONE, Key::Menu)] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut h = preset_list(dir.path());
+        h.get_by_label("Quiet, preset").focus();
+        h.run_steps(2);
+        h.key_press_modifiers(modifiers, key);
+        h.run_steps(3);
+        assert_eq!(h.get_by_label("New name").value().as_deref(), Some("Quiet"), "{key:?} opens the focused preset's menu");
+        assert!(h.query_by_label("Rename").is_some());
+        assert!(h.query_by_label("Delete").is_some());
+        retype(&mut h, "Still");
+        h.key_press(Key::Enter);
+        h.run_steps(4);
+        assert!(h.query_by_label("Still, preset").is_some() && h.query_by_label("Quiet, preset").is_none(), "{key:?} menu can rename from keyboard");
+    }
+}
+
+/// Closing a user preset's context menu with Escape gives keyboard focus back to that preset row.
+#[test]
+fn escape_in_a_user_presets_menu_returns_focus_to_the_preset_row() {
+    for (modifiers, key) in [(Modifiers::SHIFT, Key::F10), (Modifiers::NONE, Key::Menu)] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut h = preset_list(dir.path());
+        h.get_by_label("Quiet, preset").focus();
+        h.run_steps(2);
+        h.key_press_modifiers(modifiers, key);
+        h.run_steps(3);
+        assert!(h.query_by_label("New name").is_some(), "{key:?} opens the preset menu");
+        h.key_press(Key::Escape);
+        h.run_steps(3);
+        assert!(h.query_by_label("New name").is_none(), "Escape closes the preset menu");
+        assert!(h.get_by_label("Quiet, preset").is_focused(), "the preset row regains focus after {key:?} -> Escape");
+    }
+}
+
+/// Clicking a row in a preset name field's right-click edit menu (Select All) runs without closing the
+/// surrounding preset popup, even when the edit menu extends outside the popup's rect.
+#[test]
+fn clicking_select_all_in_a_preset_fields_menu_keeps_the_popup_open() {
+    use egui::{Event, PointerButton};
+    let dir = tempfile::tempdir().unwrap();
+    let mut h = preset_list(dir.path());
+
+    let right_click_select_all = |h: &mut Harness<'_, SoundApp>, field: &str, replacement: &str| {
+        let field_rect = h.get_by_role_and_label(Role::TextInput, field).rect();
+        let pos = field_rect.center();
+        let popup_layer = h.ctx.layer_id_at(pos).expect("host popup layer under field");
+        let popup_rect = h.ctx.memory(|m| m.area_rect(popup_layer.id)).expect("host popup area rect");
+        h.event(Event::PointerMoved(pos));
+        h.step();
+        for pressed in [true, false] {
+            h.event(Event::PointerButton { pos, button: PointerButton::Secondary, pressed, modifiers: Modifiers::NONE });
+            h.run_steps(2);
+        }
+        let item_pos = h.get_by_role_and_label(Role::MenuItem, "Select All").rect().center();
+        assert!(!popup_rect.contains(item_pos), "{field}: Select All at {item_pos:?} should lie outside the host popup {popup_rect:?}");
+        h.event(Event::PointerMoved(item_pos));
+        h.step();
+        for pressed in [true, false] {
+            h.event(Event::PointerButton { pos: item_pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE });
+            h.step();
+        }
+        h.run_steps(4);
+        assert!(h.query_by_role_and_label(Role::TextInput, field).is_some(), "{field}: clicking Select All kept its popup open");
+        h.event(Event::Text(replacement.into()));
+        h.run_steps(3);
+        assert_eq!(
+            h.get_by_role_and_label(Role::TextInput, field).value().as_deref(),
+            Some(replacement),
+            "{field}: typing after Select All replaced the text"
+        );
+    };
+
+    // 1) Plugin Browser user preset context menu ("New name").
+    h.get_by_label("Quiet, preset").click_secondary();
+    h.run_steps(3);
+    right_click_select_all(&mut h, "New name", "Bright");
+    h.key_press(Key::Escape);
+    h.run_steps(3);
+    if h.query_by_role_and_label(Role::TextInput, "New name").is_some() {
+        h.key_press(Key::Escape);
+        h.run_steps(3);
+    }
+
+    // 2) Plugin Browser "Save current" menu ("Preset name").
+    h.get_by_label("Save current").click();
+    h.run_steps(3);
+    right_click_select_all(&mut h, "Preset name", "Warmth");
+    h.key_press(Key::Escape);
+    h.run_steps(3);
+    if h.query_by_role_and_label(Role::TextInput, "Preset name").is_some() {
+        h.key_press(Key::Escape);
+        h.run_steps(3);
+    }
+
+    // 3) Plugin window "Presets" menu ("Preset name").
+    let track = h.state().engine.session().track_by_name("Kick").unwrap().id;
+    h.state_mut().ui.plugin_windows.push((track, 0));
+    h.run_steps(4);
+    h.get_by_label("Presets v").click();
+    h.run_steps(3);
+    right_click_select_all(&mut h, "Preset name", "Crisp");
+    h.key_press(Key::Escape);
+    h.run_steps(3);
+    if h.query_by_role_and_label(Role::TextInput, "Preset name").is_some() {
+        h.key_press(Key::Escape);
+        h.run_steps(3);
+    }
+
+    // 4) Plugin Manager "Add folder…" menu ("Folder to scan").
+    h.state_mut().run("window.plugins", json!({})).unwrap();
+    h.run_steps(4);
+    h.get_by_label("Add folder…").click();
+    h.run_steps(3);
+    h.event(Event::Text("/tmp/old".into()));
+    h.run_steps(2);
+    right_click_select_all(&mut h, "Folder to scan", "/tmp/new");
+}
+
+/// Right-clicks the text input `field` to open Craft's edit menu.
+fn open_fields_edit_menu(h: &mut Harness<'_, SoundApp>, field: &str) {
+    use egui::{Event, PointerButton};
+    let pos = h.get_by_role_and_label(Role::TextInput, field).rect().center();
+    h.event(Event::PointerMoved(pos));
+    h.step();
+    for pressed in [true, false] {
+        h.event(Event::PointerButton { pos, button: PointerButton::Secondary, pressed, modifiers: Modifiers::NONE });
+        h.run_steps(2);
+    }
+    assert!(h.query_by_role_and_label(Role::MenuItem, "Select All").is_some(), "{field}: edit menu opened");
+}
+
+/// Pressing ArrowDown to `Select All` and then Enter in a field's right-click edit menu opened over an
+/// egui popup activates Select All, closes the edit menu, keeps the surrounding popup open, and returns
+/// focus to the field so typing replaces the selected text.
+#[test]
+fn down_and_enter_in_a_preset_fields_edit_menu_runs_select_all_and_keeps_popup_open() {
+    use egui::Event;
+    let dir = tempfile::tempdir().unwrap();
+    let mut h = preset_list(dir.path());
+
+    let down_enter_select_all = |h: &mut Harness<'_, SoundApp>, field: &str, replacement: &str| {
+        open_fields_edit_menu(h, field);
+        let mut focused = false;
+        for _ in 0..16 {
+            if h.get_by_role_and_label(Role::MenuItem, "Select All").is_focused() {
+                focused = true;
+                break;
+            }
+            h.key_press(Key::ArrowDown);
+            h.run_steps(2);
+        }
+        assert!(focused, "{field}: ArrowDown should reach Select All");
+        h.key_press(Key::Enter);
+        h.run_steps(4);
+        assert!(h.query_by_role_and_label(Role::MenuItem, "Select All").is_none(), "{field}: Enter closed the edit menu");
+        assert!(h.query_by_role_and_label(Role::TextInput, field).is_some(), "{field}: surrounding popup stayed open");
+        assert!(h.get_by_role_and_label(Role::TextInput, field).is_focused(), "{field}: focus returned to the text field");
+        h.event(Event::Text(replacement.into()));
+        h.run_steps(3);
+        assert_eq!(
+            h.get_by_role_and_label(Role::TextInput, field).value().as_deref(),
+            Some(replacement),
+            "{field}: typing after Down+Enter on Select All replaced the entire text"
+        );
+    };
+
+    // 1) Plugin Browser user preset context menu ("New name").
+    h.get_by_label("Quiet, preset").click_secondary();
+    h.run_steps(3);
+    down_enter_select_all(&mut h, "New name", "Bright");
+    h.key_press(Key::Escape);
+    h.run_steps(3);
+    assert!(h.query_by_role_and_label(Role::TextInput, "New name").is_none());
+
+    // 2) Plugin Browser "Save current" menu ("Preset name").
+    h.get_by_label("Save current").click();
+    h.run_steps(3);
+    down_enter_select_all(&mut h, "Preset name", "Warmth");
+    h.key_press(Key::Escape);
+    h.run_steps(3);
+    assert!(h.query_by_role_and_label(Role::TextInput, "Preset name").is_none());
+
+    // 3) Plugin window "Presets" menu ("Preset name").
+    let track = h.state().engine.session().track_by_name("Kick").unwrap().id;
+    h.state_mut().ui.plugin_windows.push((track, 0));
+    h.run_steps(4);
+    h.get_by_label("Presets v").click();
+    h.run_steps(3);
+    down_enter_select_all(&mut h, "Preset name", "Crisp");
+    h.key_press(Key::Escape);
+    h.run_steps(3);
+    assert!(h.query_by_role_and_label(Role::TextInput, "Preset name").is_none());
+
+    // 4) Plugin Manager "Add folder…" menu ("Folder to scan").
+    h.state_mut().run("window.plugins", json!({})).unwrap();
+    h.run_steps(4);
+    h.get_by_label("Add folder…").click();
+    h.run_steps(3);
+    h.event(Event::Text("/tmp/old".into()));
+    h.run_steps(2);
+    down_enter_select_all(&mut h, "Folder to scan", "/tmp/new");
+}
+
+/// Pressing Escape while a field's right-click edit menu is open over a preset popup closes only the
+/// edit menu, keeping the popup open and the typed name intact; a second Escape closes the popup.
+#[test]
+fn escape_closes_only_the_edit_menu_and_keeps_typed_preset_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut h = preset_list(dir.path());
+
+    let check_two_escapes = |h: &mut Harness<'_, SoundApp>, field: &str, typed: &str| {
+        h.get_by_role_and_label(Role::TextInput, field).click();
+        h.run_steps(3);
+        retype(h, typed);
+        assert_eq!(h.get_by_role_and_label(Role::TextInput, field).value().as_deref(), Some(typed));
+        open_fields_edit_menu(h, field);
+
+        // First Escape closes only the edit menu; the popup and typed name remain intact.
+        h.key_press(Key::Escape);
+        h.run_steps(4);
+        assert!(h.query_by_role_and_label(Role::MenuItem, "Select All").is_none(), "{field}: 1st Escape closed the edit menu");
+        assert!(h.query_by_role_and_label(Role::TextInput, field).is_some(), "{field}: 1st Escape kept the popup open");
+        assert_eq!(h.get_by_role_and_label(Role::TextInput, field).value().as_deref(), Some(typed), "{field}: 1st Escape kept the typed name");
+        assert!(h.get_by_role_and_label(Role::TextInput, field).is_focused(), "{field}: 1st Escape returned focus to the field");
+
+        // Second Escape closes the surrounding popup.
+        h.key_press(Key::Escape);
+        h.run_steps(4);
+        assert!(h.query_by_role_and_label(Role::TextInput, field).is_none(), "{field}: 2nd Escape closed the popup");
+    };
+
+    // 1) Plugin Browser user preset context menu ("New name").
+    h.get_by_label("Quiet, preset").click_secondary();
+    h.run_steps(3);
+    check_two_escapes(&mut h, "New name", "DraftRename");
+
+    // 2) Plugin Browser "Save current" menu ("Preset name").
+    h.get_by_label("Save current").click();
+    h.run_steps(3);
+    check_two_escapes(&mut h, "Preset name", "DraftSave");
+
+    // 3) Plugin window "Presets" menu ("Preset name").
+    let track = h.state().engine.session().track_by_name("Kick").unwrap().id;
+    h.state_mut().ui.plugin_windows.push((track, 0));
+    h.run_steps(4);
+    h.get_by_label("Presets v").click();
+    h.run_steps(3);
+    check_two_escapes(&mut h, "Preset name", "DraftWindowSave");
+
+    // 4) Plugin Manager "Add folder…" menu ("Folder to scan").
+    h.state_mut().run("window.plugins", json!({})).unwrap();
+    h.run_steps(4);
+    h.get_by_label("Add folder…").click();
+    h.run_steps(3);
+    check_two_escapes(&mut h, "Folder to scan", "/tmp/draft-folder");
+}
+#[test]
+fn long_press_opens_the_menu_of_the_held_preset() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut h = preset_list(dir.path());
+    let pos = h.get_by_label("Quiet, preset").rect().center();
+    h.event(egui::Event::PointerMoved(pos));
+    h.step();
+    h.input_mut().events.extend([
+        egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE },
+        egui::Event::Touch { device_id: egui::TouchDeviceId(0), id: egui::TouchId(1), phase: egui::TouchPhase::Start, pos, force: None },
+    ]);
+    h.step();
+    let held = h.ctx.input(|i| i.time) + 2.;
+    h.input_mut().time = Some(held);
+    h.run_steps(4);
+    assert_eq!(h.get_by_label("New name").value().as_deref(), Some("Quiet"));
+}
+
 /// The Plugin Browser's two name fields: Enter does what the button beside them does, an emptied name stays empty, and
 /// a menu left without saving or renaming starts over when it opens again.
 #[test]
@@ -522,4 +831,98 @@ fn the_captured_amps_window_loads_an_amp_file() {
     assert!(h.query_by_label("No amp file: the track passes unchanged").is_none());
     assert!(h.query_by_role_and_label(Role::Status, "Loaded preset Old Combo").is_some(), "a screen reader hears it");
     assert!(h.get_by_label("Load Amp File…").is_focused(), "the window stays open");
+}
+
+/// Opening a plugin window's Presets menu with Enter focuses `Preset name`; Shift+Tab moves focus up to the
+/// preset row above it, Tab moves forward to `Save`, and while Craft's edit menu is open above the popup
+/// Shift+Tab stays away from the underlying popup rows.
+#[test]
+fn shift_tab_leaves_preset_name_for_the_row_above() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut h = preset_list(dir.path());
+    let track = h.state().engine.session().track_by_name("Kick").unwrap().id;
+    h.state_mut().ui.plugin_windows.push((track, 0));
+    h.run_steps(4);
+
+    // Open Presets with Enter: focus starts in `Preset name`, right below `Warm` (the last user preset row).
+    h.get_by_label("Presets v").focus();
+    h.run_steps(2);
+    h.key_press(Key::Enter);
+    h.run_steps(4);
+    assert!(h.get_by_role_and_label(Role::TextInput, "Preset name").is_focused(), "focus starts in Preset name");
+
+    // Shift+Tab moves focus to the row directly above `Preset name` (`Warm`), then up to `Quiet`, then `<factory default>`.
+    h.key_press_modifiers(Modifiers::SHIFT, Key::Tab);
+    h.run_steps(3);
+    assert!(h.get_by_role_and_label(Role::Button, "Warm").is_focused(), "Shift+Tab leaves Preset name for the row above it");
+
+    // Tab moves back down to `Preset name`, and another Tab moves forward to `Save`.
+    h.key_press(Key::Tab);
+    h.run_steps(3);
+    assert!(h.get_by_role_and_label(Role::TextInput, "Preset name").is_focused(), "Tab returns to Preset name");
+    h.key_press(Key::Tab);
+    h.run_steps(3);
+    assert!(h.get_by_role_and_label(Role::Button, "Save").is_focused(), "Tab moves forward to Save");
+
+    // Shift+Tab from `Save` returns to `Preset name`, and once more reaches `Warm` again.
+    h.key_press_modifiers(Modifiers::SHIFT, Key::Tab);
+    h.run_steps(3);
+    assert!(h.get_by_role_and_label(Role::TextInput, "Preset name").is_focused());
+    // While Craft's edit menu is open on `Preset name`, Shift+Tab does not jump behind it to `Warm`.
+    open_fields_edit_menu(&mut h, "Preset name");
+    h.key_press_modifiers(Modifiers::SHIFT, Key::Tab);
+    h.run_steps(3);
+    assert!(!h.get_by_role_and_label(Role::Button, "Warm").is_focused(), "Shift+Tab does not reach behind an open edit menu");
+    h.key_press(Key::Escape);
+    h.run_steps(3);
+    h.key_press(Key::Escape);
+    h.run_steps(3);
+    assert!(h.query_by_role_and_label(Role::TextInput, "Preset name").is_none());
+
+    // Also verify Shift+Tab / Tab in Plugin Browser's Rename popup ("New name" -> "Rename" / "Delete").
+    h.get_by_label("Quiet, preset").click_secondary();
+    h.run_steps(3);
+    assert!(h.get_by_role_and_label(Role::TextInput, "New name").is_focused());
+    h.key_press(Key::Tab);
+    h.run_steps(3);
+    assert!(h.get_by_role_and_label(Role::Button, "Rename").is_focused());
+    h.key_press_modifiers(Modifiers::SHIFT, Key::Tab);
+    h.run_steps(3);
+    assert!(h.get_by_role_and_label(Role::TextInput, "New name").is_focused());
+    h.key_press_modifiers(Modifiers::SHIFT, Key::Tab);
+    h.run_steps(3);
+    assert!(h.get_by_role_and_label(Role::Button, "Delete").is_focused(), "Shift+Tab wraps from first field to Delete");
+    h.key_press(Key::Escape);
+    h.run_steps(3);
+
+    // Plugin Browser "Save current" menu ("Preset name" <-> "Save").
+    h.get_by_label("Save current").click();
+    h.run_steps(3);
+    assert!(h.get_by_role_and_label(Role::TextInput, "Preset name").is_focused());
+    h.key_press(Key::Tab);
+    h.run_steps(3);
+    assert!(h.get_by_role_and_label(Role::Button, "Save").is_focused());
+    h.key_press_modifiers(Modifiers::SHIFT, Key::Tab);
+    h.run_steps(3);
+    assert!(h.get_by_role_and_label(Role::TextInput, "Preset name").is_focused());
+    h.key_press(Key::Escape);
+    h.run_steps(3);
+
+    // Plugin Manager "Add folder…" menu ("Folder to scan" <-> "Add for CLAP" / "Add for VST3").
+    h.state_mut().run("window.plugins", json!({})).unwrap();
+    h.run_steps(4);
+    h.get_by_label("Add folder…").click();
+    h.run_steps(3);
+    assert!(h.get_by_role_and_label(Role::TextInput, "Folder to scan").is_focused());
+    h.event(egui::Event::Text("/tmp/plugins".into()));
+    h.run_steps(2);
+    h.key_press(Key::Tab);
+    h.run_steps(3);
+    assert!(h.get_by_role_and_label(Role::Button, "Add for CLAP").is_focused());
+    h.key_press_modifiers(Modifiers::SHIFT, Key::Tab);
+    h.run_steps(3);
+    assert!(h.get_by_role_and_label(Role::TextInput, "Folder to scan").is_focused());
+    h.key_press_modifiers(Modifiers::SHIFT, Key::Tab);
+    h.run_steps(3);
+    assert!(h.get_by_role_and_label(Role::Button, "Add for VST3").is_focused());
 }

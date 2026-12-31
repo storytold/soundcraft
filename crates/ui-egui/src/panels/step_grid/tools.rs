@@ -2,10 +2,12 @@
 //! again and again.
 use super::row_name;
 use crate::SoundApp;
+use crate::controls::EditorUi as _;
 use crate::localization;
 use crate::panels::midi_editor::announce;
 use egui::{Id, Popup, PopupCloseBehavior, Response, Ui};
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 
 /// What the menus are set to, kept while the app runs.
 #[derive(Clone, Copy)]
@@ -17,31 +19,33 @@ struct Settings {
     density: i64,
 }
 
-/// `pitch` is the row the keyboard cursor is in: a menu works on it. `rows` are all rows shown.
-pub(super) fn show(app: &mut SoundApp, ui: &mut Ui, clip: u64, pitch: u8, rows: &[u8], swing: i64) {
+/// `pitch` is the row the keyboard cursor is in: a menu works on it. `rows` are all rows shown, `names` the track's key names.
+pub(super) fn show(app: &mut SoundApp, ui: &mut Ui, clip: u64, pitch: u8, rows: &[u8], names: &BTreeMap<u8, String>, swing: i64) {
     let key = Id::unique("step_grid_tools");
     let mut set = ui.ctx().data(|d| d.get_temp(key)).unwrap_or(Settings { pulses: 4, rotation: 0, steps: true, velocity: false, density: 50 });
     let mut run: Option<(String, &str, Value)> = None;
     let give_back = !crate::framework::dialog_open(app, ui.ctx());
 
-    let fill = ui.button(localization::text("Fill")).on_hover_text(crate::localized_format!("Fill {row} with a pattern", row = row_name(pitch)));
+    // Keep the popup anchors in the host focus order for Shift+Tab and Escape.
+    let fill =
+        ui.button(localization::text("Fill")).on_hover_text(crate::localized_format!("Fill {row} with a pattern", row = row_name(names, pitch)));
     menu(ui, &fill, give_back, Held { clip, pitch, rows: rows.to_vec() }, |ui, pitch, _| {
-        ui.label(row_name(pitch));
+        ui.caption(row_name(names, pitch));
         for (label, every) in [
             (localization::text("Every step"), 1),
             (localization::text("Every 2nd step"), 2),
             (localization::text("Every 3rd step"), 3),
             (localization::text("Every 4th step"), 4),
         ] {
-            if ui.button(label).clicked() {
+            if ui.action(label).clicked() {
                 run = Some((label.to_string(), "midi.step_fill", json!({"clip": clip, "pitch": pitch, "every": every})));
             }
         }
-        ui.separator();
+        ui.rule();
         number(ui, localization::text("Hits in 16 steps"), &mut set.pulses, 0..=16, "");
         number(ui, localization::text("Move right by"), &mut set.rotation, 0..=15, "");
         let label = localization::text("Spread evenly");
-        if ui.button(label).clicked() {
+        if ui.action(label).clicked() {
             run = Some((label.to_string(), "midi.step_fill", json!({"clip": clip, "pitch": pitch, "pulses": set.pulses, "rotation": set.rotation})));
         }
     });
@@ -51,13 +55,14 @@ pub(super) fn show(app: &mut SoundApp, ui: &mut Ui, clip: u64, pitch: u8, rows: 
         ui.checkbox(&mut set.steps, localization::text("Steps"));
         ui.add_enabled_ui(set.steps, |ui| number(ui, localization::text("Density"), &mut set.density, 0..=100, "%"));
         ui.checkbox(&mut set.velocity, localization::text("Velocity"));
-        ui.separator();
+        ui.rule();
+        // The popup draws these command rows with the host menu colors.
         ui.add_enabled_ui(set.steps || set.velocity, |ui| {
             for (label, pitches) in [
-                (crate::localized_format!("Randomize {row}", row = row_name(pitch)), vec![pitch]),
+                (crate::localized_format!("Randomize {row}", row = row_name(names, pitch)), vec![pitch]),
                 (localization::text("Randomize every row").to_string(), rows.to_vec()),
             ] {
-                if ui.button(&label).clicked() {
+                if ui.action(label.as_str()).clicked() {
                     // A seed per click: a try that happens to change nothing must not be drawn again by the next one.
                     let seed = ui.ctx().cumulative_frame_nr();
                     let p =

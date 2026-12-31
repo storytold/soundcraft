@@ -368,6 +368,16 @@ fn unroute_bus(s: &mut Session, bid: BusId) -> Vec<(soundcraft_model::TrackId, u
 }
 
 fn io_setup(e: &mut Engine, p: &Value) -> Result<Value> {
+    let before = soundcraft_mix::listen_mode(e.session());
+    let mut out = io_setup_action(e, p)?;
+    // A path made or renamed to the name the AFL/PFL path holds can bring a stored PFL into effect.
+    if super::afl_pfl::history_brings_solos_into_pfl(e.session(), before) {
+        out["cleared"] = json!(super::afl_pfl::clear_for_pfl(e.session_mut(), before));
+    }
+    Ok(out)
+}
+
+fn io_setup_action(e: &mut Engine, p: &Value) -> Result<Value> {
     let id = "setup.io";
     let action = str_param(p, "action").unwrap_or("list");
     if action == "list" {
@@ -508,14 +518,16 @@ fn io_setup(e: &mut Engine, p: &Value) -> Result<Value> {
     Ok(state)
 }
 
-/// Whether a track output or send uses the output path `name`.
+/// Whether a track output or send uses the output path `name`, or it is the AFL/PFL path.
 fn output_in_use(s: &Session, name: &str) -> bool {
     let uses = |route: &Route| matches!(route, Route::Hardware(path) if path.eq_ignore_ascii_case(name));
-    s.tracks.iter().any(|t| uses(&t.mixer.output) || t.mixer.sends.iter().flatten().any(|send| uses(&send.target)))
+    super::afl_pfl::is_listen_path(s, name)
+        || s.tracks.iter().any(|t| uses(&t.mixer.output) || t.mixer.sends.iter().flatten().any(|send| uses(&send.target)))
 }
 
 /// Point every track output and send on the output path `old` at `new`, or at no output.
 fn rename_output_routes(s: &mut Session, old: &str, new: Option<&str>) {
+    super::afl_pfl::follow_output(s, old, new);
     for t in &mut s.tracks {
         let routes = std::iter::once(&mut t.mixer.output).chain(t.mixer.sends.iter_mut().flatten().map(|send| &mut send.target));
         for route in routes {
@@ -900,11 +912,22 @@ fn import_groups(s: &mut Session, other: &Session, came: impl Iterator<Item = (u
 }
 
 fn import_session_data(e: &mut Engine, p: &Value) -> Result<Value> {
+    let before = soundcraft_mix::listen_mode(e.session());
+    let mut out = import_session_data_here(e, p)?;
+    // An output path brought in under the name the AFL/PFL path holds can bring a stored PFL into effect.
+    if super::afl_pfl::history_brings_solos_into_pfl(e.session(), before) {
+        out["cleared"] = json!(super::afl_pfl::clear_for_pfl(e.session_mut(), before));
+    }
+    Ok(out)
+}
+
+fn import_session_data_here(e: &mut Engine, p: &Value) -> Result<Value> {
     let id = "file.import_session_data";
     let path = str_param(p, "path").filter(|x| !x.trim().is_empty()).ok_or_else(|| bad(id, "`path` required"))?.to_string();
     let text_v = crate::io::read_session_text(&path)?;
     let mut other = Session::from_json(&text_v).map_err(|err| EngineError::Io(format!("{path}: {err}")))?;
     crate::no_input::upgrade_legacy_inputs(&mut other);
+    crate::upgrade_legacy_mod_delays(&mut other);
     let names = list_param(p, id, "tracks", "track names")?;
     let picked: Vec<soundcraft_model::Track> = match names {
         Some(ns) => {
@@ -930,6 +953,7 @@ fn import_session_data(e: &mut Engine, p: &Value) -> Result<Value> {
     needed.sort_by_key(|x| (!samples.contains(x), x.0));
     needed.dedup();
     let sr = e.session().sample_rate.hz();
+    let original = crate::io::backup_original(Path::new(&path), &other).unwrap_or_else(|| Path::new(&path).to_path_buf());
     let mut reader = crate::io::SourceReader::new(e, sr);
     let s = e.session_mut();
     let mut map: std::collections::BTreeMap<u64, SourceId> = Default::default();
@@ -941,8 +965,8 @@ fn import_session_data(e: &mut Engine, p: &Value) -> Result<Value> {
         ns.id = SourceId(s.alloc());
         // (a time stamp counts samples at the session's rate, as the clips' times do)
         ns.time_reference = crate::io::stamp_at_rate(src.time_reference, other.sample_rate.hz(), sr);
-        let read = reader.read(&mut ns, Path::new(&path), samples.contains(&src.id));
-        if let Ok(abs) = crate::io::stored_path(&src.path, Path::new(&path)) {
+        let read = reader.read(&mut ns, &original, samples.contains(&src.id));
+        if let Ok(abs) = crate::io::stored_path(&src.path, &original) {
             ns.path = abs.to_string_lossy().into_owned();
         }
         match read {
@@ -972,6 +996,7 @@ fn import_session_data(e: &mut Engine, p: &Value) -> Result<Value> {
     for mut tr in picked {
         let donor_id = std::mem::replace(&mut tr.id, TrackId(s.alloc()));
         s.edit.values.extend(midi_settings_of_copy(&other.edit, donor_id, tr.id, rate));
+        s.edit.flags.extend(super::key_names::key_names_of_copy(&other.edit, donor_id, tr.id));
         // The MIDI output lives in the donor's edit flags under its track id, not in the track.
         let midi_output = soundcraft_model::MidiOutput::of(&other.edit, donor_id);
         if midi_output.is_some() {
@@ -981,9 +1006,18 @@ fn import_session_data(e: &mut Engine, p: &Value) -> Result<Value> {
         tr.name = s.unique_track_name(&tr.name);
         tr.folder = None;
         tr.mixer.vca = None;
-        tr.automation.iter_mut().for_each(|lane| crate::edit::curve_at_rate(&mut lane.points, |p| &mut p.at, from, sr));
+        // The clips and automation of a ticks-based MIDI track stay on their beats at another tempo. Those of other tracks
+        // keep their time, also of a samples-based MIDI track, though its notes play at the tempo of this session.
+        let on_beats = tr.kind.is_midi() && tr.ticks_timebase && other.tempo.tempos() != s.tempo.tempos();
+        if on_beats {
+            crate::edit::midi_track_at_same_beats(&mut tr, crate::edit::TimeCtx::of(&other), crate::edit::TimeCtx::of(s));
+        } else {
+            tr.automation.iter_mut().for_each(|lane| crate::edit::curve_at_rate(&mut lane.points, |p| &mut p.at, from, sr));
+        }
         for pl in &mut tr.playlists {
-            crate::edit::drop_collapsed_at_rate(&mut pl.clips, from, sr);
+            if !on_beats {
+                crate::edit::drop_collapsed_at_rate(&mut pl.clips, from, sr);
+            }
             for c in &mut pl.clips {
                 // Stretch can round the donor length down before the two ends change rate.
                 // Once converted, a short whole recording looks exactly like an end trim.
@@ -1006,7 +1040,9 @@ fn import_session_data(e: &mut Engine, p: &Value) -> Result<Value> {
                     // A movie that the donor doesn't list gets a new id too: the old one can be that of a movie here.
                     *source = movies.get(&source.0).copied().unwrap_or_else(|| SourceId(s.alloc()));
                 }
-                crate::edit::clip_at_rate(c, from, s);
+                if !on_beats {
+                    crate::edit::clip_at_rate(c, from, s);
+                }
                 if let Some(frames) = whole
                     && c.length != crate::edit::whole_audio_length(s, c, frames)
                 {

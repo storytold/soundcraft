@@ -9,6 +9,8 @@ mod app;
 mod args;
 mod catalog;
 mod convert;
+mod devices;
+pub use devices::stop_on_ctrl_c;
 mod error;
 mod info;
 pub mod logger;

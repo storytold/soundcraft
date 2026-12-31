@@ -4,6 +4,7 @@ use super::{CommandSpec, bad, has_range, range_param, tracks_required};
 
 use crate::{Clipboard, Engine, Result, cmd};
 use serde_json::{Value, json};
+use soundcraft_dsp::follow::part;
 use soundcraft_midi::{Note, Sequence};
 use soundcraft_model::{Clip, ClipId};
 
@@ -26,11 +27,13 @@ fn audio_as_midi(e: &mut Engine, p: &Value) -> Result<Value> {
     }
     let r = crate::io::bounded_to_track(s, t, r);
     let label = s.track(t).map_or("", |x| x.name.as_str());
-    let audio = crate::io::render_track_checked(s, t, r, label, soundcraft_mix::render_clips)?;
+    // (finding the pitches takes nearly all of the time)
+    let audio = part(0.0, 0.05, || crate::io::render_clips_whole(s, t, r, label))?;
     let n = audio.first().map_or(0, Vec::len);
     let k = audio.len().max(1) as f32;
     let mono: Vec<f32> = (0..n).map(|i| audio.iter().map(|c| c.get(i).copied().unwrap_or(0.0)).sum::<f32>() / k).collect();
-    let detected = soundcraft_dsp::pitch_detect::audio_to_notes(&mono, s.sample_rate.as_f64() as f32);
+    let detected = part(0.05, 1.0, || soundcraft_dsp::pitch_detect::audio_to_notes(&mono, s.sample_rate.as_f64() as f32));
+    crate::io::go_on(1, 1)?;
     let base = s.tempo.samples_to_ticks(r.start, s.sample_rate);
     let mut seq = Sequence::default();
     for d in &detected {

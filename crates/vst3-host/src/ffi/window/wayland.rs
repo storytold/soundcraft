@@ -621,6 +621,7 @@ impl HostWindow {
         self.0.commit_surface();
     }
 
+    /// Retitles the window.
     pub fn set_title(&self, title: &str) {
         if !on_main_thread() {
             return;
