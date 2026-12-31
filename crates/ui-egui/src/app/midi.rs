@@ -1141,12 +1141,12 @@ fn unroll(round: &[RetroMidi], l: Range, marked: bool) -> Vec<RetroMidi> {
             if let Some((_, velocity, rounds, echo, began)) = held
                 && wrapped
             {
-                out.push(RetroMidi { at: l.end, status: 0x80 | channel, data2: 64, ..*e });
+                out.push(RetroMidi { at: l.end, status: 0x80 | channel, data2: 64, echo, ..*e });
                 out.push(RetroMidi { at: l.start, status: 0x90 | channel, data2: velocity, echo, ..*e });
                 // Held for a whole round or more: the second note ends where the first began.
                 if marked && (rounds > 1 || e.at >= began) {
                     let release = if e.status & 0xF0 == 0x80 { e.data2 } else { 64 };
-                    out.push(RetroMidi { at: began, status: 0x80 | channel, data2: release, ..*e });
+                    out.push(RetroMidi { at: began, status: 0x80 | channel, data2: release, echo, ..*e });
                     if !press {
                         continue;
                     }

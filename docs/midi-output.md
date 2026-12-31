@@ -206,13 +206,16 @@ you play it. This is MIDI Thru (Options › MIDI Thru, on by default), as in an 
   forth on the channel the track sends on is the usual case. To avoid it, connect the keyboard you
   play and the synth you send to as two devices (a separate port or interface each), so that
   nothing from the keyboard is ever taken for an echo.
-- When more waits on a device's line than the check keeps track of (over 512 messages to that
-  device still waiting for their echo, or a burst that takes longer than about half a second to
-  come back), an echo can come back after SoundCraft stopped expecting it. So that it does not go
-  round again, MIDI Thru then sends on nothing but releases from that device's inputs until the
-  line has caught up: until something sent after that comes back, or the device has been quiet for
-  20 ms, and for half a second at most. What you play there meanwhile still plays the instrument
-  and is recorded. A keyboard that is input and output of one device can see this pause after a
+- When more waits on a device's line than the check keeps track of (over 512 messages to one of
+  its outputs still waiting for their echo, or a burst that takes longer than about half a second
+  to come back), an echo can come back after SoundCraft stopped expecting it. So that it does not
+  go round again, MIDI Thru then sends on from that device's inputs only releases (Note-Offs, a
+  pedal going up) and controls going back to rest (pitch bend to its centre, pressure or the
+  modulation wheel to 0), until the line has caught up: until something sent after that comes
+  back, or the device has been quiet for 20 ms, and at most half a second after the last message
+  it could not keep track of. What you play there meanwhile still plays the instrument and is
+  recorded, and so are those late echoes: the take can then have the notes sent there twice. A
+  keyboard that is input and output of one device can see this pause after a
   chase of over 512 controllers to it, while you keep a controller or pressure moving; a line
   more than half a second behind is beyond what the check covers.
 - SoundCraft gives the first 32 input names it sees after it starts a place in its list. A device

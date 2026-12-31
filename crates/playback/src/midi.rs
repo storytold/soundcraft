@@ -85,10 +85,11 @@
 //!   pedal the player holds.
 //! - When more waits on a line than the check keeps (a record dropped for [`SENT_KEPT`] or after
 //!   [`ECHO_BURST_US`] while its echo may still come), the echo of a message whose record is gone
-//!   would look like input. Thru then passes nothing but releases from that device's inputs until
-//!   the line has caught up: until the echo of something sent after the drop comes back, or the
-//!   device stays quiet for [`ECHO_WINDOW_US`], and for [`ECHO_BURST_US`] after the last drop at
-//!   most. The input still plays and is recorded.
+//!   would look like input. Thru then passes nothing but releases and controls back at rest
+//!   ([`at_rest`]) from that device's inputs until the line has caught up: until the echo of
+//!   something sent after the drop comes back, or the device stays quiet for [`ECHO_WINDOW_US`],
+//!   and for [`ECHO_BURST_US`] after the last drop at most. The input still plays and is recorded,
+//!   late echoes included.
 //! - A device input without an index of its own ([`MidiPorts`] names a few) is not thru'd: it has
 //!   no name for the check to know its device by, so its echoes could not be told from input.
 //!   Input the app feeds in itself (the MIDI Keyboard window) has no device to echo it.
@@ -444,7 +445,7 @@ enum Echo {
     Of(SentBy),
     /// Not known: its device's line is behind what the check keeps ([`Sent::overrun`]), so it may
     /// be the echo of a message whose record is gone. It is played and recorded as input; Thru
-    /// takes only a release from it.
+    /// takes only a release or a control back at rest from it.
     Unsure,
 }
 
@@ -481,6 +482,12 @@ impl Sent {
         *heard = now;
         true
     }
+}
+
+/// Whether a channel message puts a continuous control back at rest: pitch bend at its centre,
+/// channel or key pressure at 0, the modulation wheel at 0, or a pedal (64 to 69) up.
+fn at_rest(status: u8, data1: u8, data2: u8) -> bool {
+    matches!((status & 0xF0, data1 & 0x7F, data2 & 0x7F), (0xE0, 0, 64) | (0xD0, 0, _) | (0xA0, _, 0) | (0xB0, 1, 0) | (0xB0, 64..=69, 0..=63))
 }
 
 /// A channel message as the echo check compares it: status and the data bytes its kind has.
@@ -1047,7 +1054,10 @@ impl MidiFeed {
             // `Thru::route` lets it end only what Thru holds from this port.
             let ev = unpack(*e);
             let release = matches!((ev.status & 0xF0, ev.data1, ev.data2), (0x80, _, _) | (0x90, _, 0) | (0xB0, 64, 0..=63));
-            if live.is_some() && (!thru_held || release) && self.thru.attached.load(Ordering::Acquire) {
+            // While the line is behind, a value back at rest is sent on too, so the synth does not
+            // stay bent, modulated or pressed until it moves again.
+            let unsure_rest = echo == Some(Echo::Unsure) && at_rest(ev.status, ev.data1, ev.data2);
+            if live.is_some() && (!thru_held || release || unsure_rest) && self.thru.attached.load(Ordering::Acquire) {
                 if self.thru.events.push(now, *e) {
                     thru = true;
                 } else {
@@ -4016,6 +4026,28 @@ mod tests {
         feed.set_clock(1_000_000 + 600 * 800 + ECHO_WINDOW_US + 1);
         feed.receive(syn, &[0x90, 60, 100]);
         assert!(feed.next_thru().is_some());
+    }
+
+    /// While a line is behind, a pitch bend, pressure, modulation wheel or pedal back at rest is
+    /// sent on: the synth does not stay bent until the wheel moves again.
+    #[test]
+    fn a_control_back_at_rest_is_sent_on_while_the_line_is_behind() {
+        let feed = MidiFeed::default();
+        let keys = feed.ports().assign("Keys");
+        feed.attach_thru(std::thread::current());
+        feed.set_clock(1_000_000);
+        feed.receive(keys, &[0xE0, 0, 0x60]);
+        assert!(feed.next_thru().is_some(), "the bend up");
+        for n in 0..600u16 {
+            feed.sent("Keys", &[0xB1, u8::try_from(n % 120).unwrap(), u8::try_from(n / 120).unwrap()], SentBy::Clips);
+        }
+        let mut thru = Vec::new();
+        for (i, m) in [[0xE0, 0, 0x50], [0xE0, 0, 0x40], [0xD0, 10, 0], [0xD0, 0, 0], [0xB0, 1, 5], [0xB0, 1, 0], [0xB0, 66, 0]].iter().enumerate() {
+            feed.set_clock(1_001_000 + i64::try_from(i).unwrap() * 5_000);
+            feed.receive(keys, m);
+            thru.extend(std::iter::from_fn(|| feed.next_thru()).map(|(_, e)| [e.status, e.data1, e.data2]));
+        }
+        assert_eq!(thru, [[0xE0, 0, 0x40], [0xD0, 0, 0], [0xB0, 1, 0], [0xB0, 66, 0]]);
     }
 
     /// A keyboard that is input and output and echoes nothing gets a chase too large to keep, then
