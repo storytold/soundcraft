@@ -6103,10 +6103,11 @@ mod tests {
         // not rewrite its header or create a clip from the wrong drive.
         let data = [craft_audio::wav_float_header(48_000, 1, 100).unwrap(), vec![0; 480 * 4]].concat();
         std::fs::write(&path, &data).unwrap();
+        crate::io::bind_take_destinations(&mut e, &plan.takes, &unsaved);
         let writer = Autosaver::new(root.clone());
         writer.write(e.session_arc(), None, Some(plan.clone()));
         e.execute("setup.disk_allocation", &json!({"path":other})).unwrap();
-        writer.write(e.session_arc(), None, Some(plan));
+        writer.write(e.session_arc(), None, Some(plan.clone()));
         drop(writer);
         let left = leftovers(&root);
         let saved: SavedRecording = serde_json::from_str(&left[0].validated_plan().unwrap().unwrap()).unwrap();
@@ -6116,6 +6117,22 @@ mod tests {
         assert_eq!(kept, Some(PlanKept::Away));
         assert!(recovered.session().track(track).unwrap().clips().is_empty());
         assert_eq!(std::fs::read(&path).unwrap(), data);
+
+        // Stop also repairs short WAV headers, before placing the take. A file on
+        // the disk underneath the missing mount must be left alone at that step too.
+        let part = take_part(&path, 2);
+        std::fs::write(&part, &data).unwrap();
+        let (placed, kept) = crate::io::finish_recording_keeping(&mut e, &plan, vec![(track, path.clone()), (track, part.clone())]);
+        assert!(placed.clips.is_empty() && kept.is_some());
+        let files = [path, part];
+        for file in &files {
+            assert!(std::fs::read(file).unwrap() == data, "Stop changed the header of {}", file.display());
+        }
+        // Cancel has only the filenames when it cleans up the pass.
+        assert_eq!(crate::io::delete_takes(&e, &files).len(), 2);
+        for file in files {
+            assert_eq!(std::fs::read(file).unwrap(), data);
+        }
     }
 
     #[test]

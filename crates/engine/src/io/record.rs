@@ -237,8 +237,11 @@ pub struct PublishedTakes {
 /// takes are left as they are.
 pub fn publish_takes(plan: &Recording, takes: &[(TrackId, PathBuf)], session_rate: u32) -> PublishedTakes {
     // A file's name goes by all it holds: a header left short is brought up to date first.
-    let not_covered = cover_unfinished(plan, takes, session_rate);
-    PublishedTakes { links: takes.iter().map(|(_, path)| (path.clone(), publish_take(path))).collect(), not_covered }
+    // Only Media Folder files have a managed name. Other files must wait for the
+    // destination check on the session thread before even their headers can change.
+    let managed = takes.iter().filter(|(_, path)| take_file(path).1);
+    let not_covered = cover_unfinished(plan, managed.clone(), session_rate);
+    PublishedTakes { links: managed.map(|(_, path)| (path.clone(), publish_take(path))).collect(), not_covered }
 }
 
 /// How many bytes [`publish_takes`] has to read for `takes`.
@@ -443,9 +446,9 @@ pub fn place_before_cleanup(
     mut published: PublishedTakes,
 ) -> (PlacedRecording, Option<Recording>, Vec<PathBuf>) {
     // Those files have the names they keep, and their headers were brought up to date before that.
-    let left: Vec<_> = takes.iter().filter(|(_, path)| !published.links.contains_key(path)).cloned().collect();
+    let left = takes.iter().filter(|(_, path)| !published.links.contains_key(path) && !e.take_destinations.drive_away_for_part(path));
     let mut not_covered = std::mem::take(&mut published.not_covered);
-    not_covered.extend(cover_unfinished(plan, &left, e.session().sample_rate.hz()));
+    not_covered.extend(cover_unfinished(plan, left, e.session().sample_rate.hz()));
     let mut placed = add_recording_in(e, plan, takes, &[], ended, published);
     for take in not_covered {
         // What a pass or the punch keeps of it isn't known: none of its files is unused for certain.
@@ -491,8 +494,12 @@ pub fn delete_takes(e: &Engine, files: &[PathBuf]) -> Vec<String> {
     files
         .iter()
         .filter(|path| !used.contains(&super::resolved(path)))
-        .filter_map(|path| super::remove_file(path).err().filter(|_| !super::is_gone(path)))
-        .map(|err| err.to_string())
+        .filter_map(|path| {
+            if e.take_destinations.drive_away_for_part(path) {
+                return Some(format!("{}: recording folder is unavailable", path.display()));
+            }
+            super::remove_file(path).err().filter(|_| !super::is_gone(path)).map(|err| err.to_string())
+        })
         .collect()
 }
 
@@ -500,7 +507,7 @@ pub fn delete_takes(e: &Engine, files: &[PathBuf]) -> Vec<String> {
 /// recovery does: the take writer hit a bug before it wrote the last one. Placed by the old length,
 /// the take would lose its end, and a file no pass or punch keeps any of would be removed with
 /// that audio in it. Returns the files this couldn't be done for, or couldn't be told for.
-fn cover_unfinished(plan: &Recording, takes: &[(TrackId, PathBuf)], session_rate: u32) -> Vec<Unread> {
+fn cover_unfinished<'a>(plan: &Recording, takes: impl Iterator<Item = &'a (TrackId, PathBuf)>, session_rate: u32) -> Vec<Unread> {
     let mut not_covered = Vec::new();
     for (track, path) in takes {
         let Some(take) = plan.takes.iter().find(|t| t.track == *track) else { continue };
@@ -1937,6 +1944,91 @@ mod record_tests {
         assert!(plan_takes(&e, root.path(), 1).is_err(), "the restored track must still wait for its drive");
         e.execute("setup.disk_allocation", &json!({"track": id, "path": null})).unwrap();
         assert_eq!(plan_takes(&e, root.path(), 1).unwrap()[0].2, root.path().join("Audio Files/Vox_01.wav"));
+    }
+
+    #[test]
+    fn a_missing_allocation_can_be_created_but_a_blocked_one_cannot_be_planned() {
+        let root = tempfile::tempdir().unwrap();
+        let mut e = Engine::default();
+        armed(&mut e, "Vox", "mono", "In 1");
+        e.execute("setup.disk_allocation", &json!({"path": "Band/Takes"})).unwrap();
+        let folder = root.path().join("Band/Takes");
+        let first = plan_takes(&e, root.path(), 1).unwrap();
+        assert_eq!(first[0].2, folder.join("Vox_01.wav"));
+        assert!(!folder.exists(), "planning alone creates nothing");
+        std::fs::write(root.path().join("Band"), b"keep").unwrap();
+        // The parent may change between the scan and making the folder.
+        let err = crate::io::prepare_take_folder(&e, first[0].0, &first[0].2).unwrap_err().to_string();
+        assert!(err.contains("Vox") && err.contains(&folder.display().to_string()), "{err}");
+        let err = plan_takes(&e, root.path(), 1).unwrap_err().to_string();
+        assert!(err.contains("Vox") && err.contains(&folder.display().to_string()), "{err}");
+        assert_eq!(std::fs::read(root.path().join("Band")).unwrap(), b"keep");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_unlistable_allocation_cannot_hide_a_later_part_of_a_take() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let folder = root.path().join("Takes");
+        let mut e = Engine::default();
+        armed(&mut e, "Vox", "mono", "In 1");
+        std::fs::create_dir(&folder).unwrap();
+        e.execute("setup.disk_allocation", &json!({"path": folder})).unwrap();
+        let part = folder.join("Vox_01-2.wav");
+        std::fs::write(&part, b"keep").unwrap();
+        // The first file could be made here, but its second part would fail mid-take.
+        std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o300)).unwrap();
+        let readable = std::fs::read_dir(&folder).is_ok();
+        let plan = plan_takes(&e, root.path(), 1);
+        std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o700)).unwrap();
+        if readable {
+            // A privileged process can still see the part.
+            assert_eq!(plan.unwrap()[0].2, folder.join("Vox_02.wav"));
+        } else {
+            let err = plan.unwrap_err().to_string();
+            assert!(err.contains("Vox") && err.contains(&folder.display().to_string()), "{err}");
+        }
+        assert_eq!(plan_takes(&e, root.path(), 1).unwrap()[0].2, folder.join("Vox_02.wav"));
+        assert!(!folder.join("Vox_01.wav").exists());
+        assert_eq!(std::fs::read(part).unwrap(), b"keep");
+    }
+
+    #[test]
+    fn only_the_selected_allocation_reserves_names_from_undo_and_redo() {
+        let root = tempfile::tempdir().unwrap();
+        let folder = root.path().join("Takes");
+        std::fs::create_dir(&folder).unwrap();
+        let mut e = Engine { path: Some(root.path().join("Band.scraft").to_string_lossy().into_owned()), ..Default::default() };
+        e.session_mut().folder = Some(root.path().to_path_buf());
+        armed(&mut e, "Vox", "mono", "In 1");
+        e.execute("setup.disk_allocation", &json!({"path": "Takes"})).unwrap();
+        let before = e.session_arc();
+        let add = |s: &mut Session, path: &str| {
+            add_source(s, "Vox", AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.0]] }, Some(path), FileFormat::Wav);
+        };
+        for i in 1..=1_000 {
+            add(e.session_mut(), &format!("Elsewhere/Vox_{i:02}.wav"));
+        }
+        add(e.session_mut(), "Takes/VOX_01.wav");
+        add(e.session_mut(), &folder.join("Vox_02-2.wav").to_string_lossy());
+        e.session_mut().sources.last_mut().unwrap().reference.external = true;
+        e.push_undo("Import", before);
+        e.execute("edit.undo", &json!({})).unwrap();
+        assert!(e.session().sources.is_empty());
+        assert_eq!(plan_takes(&e, root.path(), 1).unwrap()[0].2, folder.join("Vox_03.wav"), "Redo can restore both missing files");
+        e.execute("edit.redo", &json!({})).unwrap();
+        let before = e.session_arc();
+        e.session_mut().sources.clear();
+        e.push_undo("Clear", before);
+        assert_eq!(plan_takes(&e, root.path(), 1).unwrap()[0].2, folder.join("Vox_03.wav"), "Undo can restore both missing files");
+        #[cfg(unix)]
+        {
+            let alias = root.path().join("Another name");
+            std::os::unix::fs::symlink(&folder, &alias).unwrap();
+            e.execute("setup.disk_allocation", &json!({"path": alias})).unwrap();
+            assert_eq!(plan_takes(&e, root.path(), 1).unwrap()[0].2, alias.join("Vox_03.wav"));
+        }
     }
 
     #[test]

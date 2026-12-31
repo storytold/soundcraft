@@ -5395,6 +5395,11 @@ impl TakeDestinations {
         let _ = (track, path, folder);
         false
     }
+    /// The plan names the first file. A later part has another name in the same folder.
+    fn drive_away_for_part(&self, path: &Path) -> bool {
+        let Some(folder) = path.parent() else { return false };
+        self.0.iter().find(|d| d.4.is_some() && d.1.parent() == Some(folder)).is_some_and(|first| self.original_drive_away(first.0, &first.1, folder))
+    }
     pub(crate) fn custom(&self) -> bool {
         self.0.iter().any(|d| d.2.is_some())
     }
@@ -5471,15 +5476,15 @@ fn session_relative_take(home: &Path, file: &Path) -> Option<String> {
 /// be a disconnected drive, so neither this step nor the recorder creates it.
 pub fn prepare_take_folder(e: &Engine, track: TrackId, path: &Path) -> Result<()> {
     let folder = path.parent().ok_or_else(|| EngineError::Io("missing recording folder".into()))?;
-    crate::file_access::check_write(folder).map_err(EngineError::Io)?;
+    let name = e.session().track(track).map_or("Recording", |t| t.name.as_str());
+    crate::file_access::check_write(folder).map_err(|err| EngineError::Io(format!("{name}: {err}")))?;
     if !may_create_take_folder(e, track) {
         if !allocation_online(e.session(), track, folder) {
-            return Err(EngineError::Io(format!("{}: recording folder is unavailable", folder.display())));
+            return Err(EngineError::Io(format!("{name}: recording folder is unavailable: {}", folder.display())));
         }
-    } else if e.path.is_some() {
-        std::fs::create_dir_all(folder).map_err(|err| EngineError::Io(format!("{}: {err}", folder.display())))?;
     } else {
-        crate::autosave::create_folder(folder).map_err(|err| EngineError::Io(format!("{}: {err}", folder.display())))?;
+        let made = if e.path.is_some() { std::fs::create_dir_all(folder) } else { crate::autosave::create_folder(folder) };
+        made.map_err(|err| EngineError::Io(format!("{name}: {}: {err}", folder.display())))?;
     }
     Ok(())
 }
@@ -5524,11 +5529,6 @@ pub fn plan_takes(e: &Engine, unsaved_dir: &Path, input_channels: usize) -> Resu
     let take_no = s.sources.len() + 1;
     let media = record_folder(e)?.is_some();
     let mut destinations = std::collections::HashMap::new();
-    let mut existing: Vec<String> = std::fs::read_dir(dir.join("Audio Files"))
-        .map(|entries| entries.filter_map(|e| e.ok()?.file_name().into_string().ok()).collect())
-        .unwrap_or_default();
-    let named = named_files(e, dir);
-    existing.extend(named.iter().cloned());
     // Names given to tracks earlier in this plan: two names can sanitize alike ("Vox?", "Vox!").
     let mut chosen: Vec<String> = Vec::new();
     let mut plan = Vec::new();
@@ -5537,7 +5537,7 @@ pub fn plan_takes(e: &Engine, unsaved_dir: &Path, input_channels: usize) -> Resu
         let folder = if let Some(path) = &custom {
             validate_allocation(path)?;
             let dest = dir.join(path);
-            crate::file_access::check_write(&dest).map_err(EngineError::Io)?;
+            crate::file_access::check_write(&dest).map_err(|err| EngineError::Io(format!("{}: {err}", t.name)))?;
             if path.is_absolute() && !allocation_online(s, t.id, &dest) {
                 return Err(EngineError::Io(format!("{}: recording folder is unavailable: {}", t.name, dest.display())));
             }
@@ -5545,19 +5545,18 @@ pub fn plan_takes(e: &Engine, unsaved_dir: &Path, input_channels: usize) -> Resu
         } else {
             dir.join("Audio Files")
         };
-        let (existing, named) = if custom.is_some() {
-            let entry = destinations.entry(folder.clone()).or_insert_with(|| {
-                // A missing file referred to by an undo snapshot is still reserved.
-                let names: std::collections::HashSet<_> =
-                    std::iter::once(s).chain(e.kept_docs()).flat_map(|doc| doc.sources.iter().filter_map(|src| file_name(&src.path))).collect();
-                let mut files: Vec<String> =
-                    std::fs::read_dir(&folder).into_iter().flatten().filter_map(|e| e.ok()?.file_name().into_string().ok()).collect();
+        // Scan each destination once. The Media Folder gives each take a fresh identity
+        // of its own: in that case the session path supplies only the stem.
+        let (existing, named) = match destinations.entry(folder.clone()) {
+            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::hash_map::Entry::Vacant(entry) if media => entry.insert(Default::default()),
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                let mut files = take_file_names(&folder, may_create_take_folder(e, t.id))
+                    .map_err(|err| EngineError::Io(format!("{}: cannot list recording folder {}: {err}", t.name, folder.display())))?;
+                let names = named_files_in(e, dir, &folder, true);
                 files.extend(names.iter().cloned());
-                (files, names)
-            });
-            (&entry.0, &entry.1)
-        } else {
-            (&existing, &named)
+                entry.insert((files, names))
+            }
         };
         if let TakePlan::Input(inputs) = &from {
             let missing: Vec<usize> = inputs.iter().copied().filter(|&i| i >= input_channels && i != crate::no_input::NO_INPUT_CHANNEL).collect();
@@ -5579,12 +5578,42 @@ pub fn plan_takes(e: &Engine, unsaved_dir: &Path, input_channels: usize) -> Resu
         let taken = |p: &Path| p.file_name().and_then(OsStr::to_str).is_some_and(|n| chosen.contains(&fold_case(n)) || named.contains(&fold_case(n)));
         let path = (take_no..take_no + 1_000)
             .map(file)
-            .find(|p| !p.exists() && !has_take_parts(existing, p) && !taken(p))
+            .find(|p| (media || !p.exists()) && !taken(p) && !has_take_parts(existing, p))
             .ok_or_else(|| EngineError::Io(format!("no free take file name for the track \"{}\" in {}", t.name, folder.display())))?;
         chosen.extend(path.file_name().and_then(OsStr::to_str).map(fold_case));
         plan.push((t.id, from, path));
     }
     Ok(plan)
+}
+
+/// An incomplete listing could miss a later part and stop the recording at the split.
+fn take_file_names(folder: &Path, create: bool) -> std::io::Result<Vec<String>> {
+    use std::io::{Error, ErrorKind};
+    crate::file_access::check_read(folder).map_err(Error::other)?;
+    let entries = match std::fs::read_dir(folder) {
+        Ok(entries) => entries,
+        Err(err) if create && err.kind() == ErrorKind::NotFound => {
+            // Only missing components beneath a directory can be made. A dangling link
+            // or a file in the way can also give NotFound.
+            let path = Path::new(".").join(folder);
+            for part in path.ancestors() {
+                match std::fs::symlink_metadata(part) {
+                    Err(e) if e.kind() == ErrorKind::NotFound => continue,
+                    Ok(_) if part != path && part.is_dir() => return Ok(Vec::new()),
+                    _ => break,
+                }
+            }
+            return Err(err);
+        }
+        Err(err) => return Err(err),
+    };
+    let mut names = Vec::new();
+    for entry in entries {
+        if let Ok(name) = entry?.file_name().into_string() {
+            names.push(name);
+        }
+    }
+    Ok(names)
 }
 
 /// The names of the files that the open session, the one last saved and those Undo and Redo can bring
@@ -5593,6 +5622,12 @@ pub fn plan_takes(e: &Engine, unsaved_dir: &Path, input_channels: usize) -> Resu
 /// place. A source whose file is in another folder (a missing one still looked for in the folder the
 /// session was saved from) keeps no name here.
 fn named_files(e: &Engine, dir: &Path) -> std::collections::HashSet<String> {
+    named_files_in(e, dir, &dir.join("Audio Files"), false)
+}
+
+/// An allocated take can also be an external link. Keep its name in the folder
+/// where it was recorded, even if the track now records somewhere else.
+fn named_files_in(e: &Engine, dir: &Path, destination: &Path, include_links: bool) -> std::collections::HashSet<String> {
     // The versions share most of their files and folders, so each path is put together once.
     let mut paths = std::collections::HashSet::new();
     let mut others: std::collections::HashMap<&Path, std::collections::HashSet<&str>> = std::collections::HashMap::new();
@@ -5602,7 +5637,7 @@ fn named_files(e: &Engine, dir: &Path) -> std::collections::HashSet<String> {
         let open = std::ptr::eq(s, e.session());
         let own = open || s.folder.as_deref() == Some(dir);
         let mut other = s.folder.as_deref().filter(|_| !own).map(|folder| others.entry(folder).or_default());
-        for src in s.sources.iter().filter(|src| !linked(src)) {
+        for src in s.sources.iter().filter(|src| include_links || !linked(src)) {
             if own || Path::new(&src.path).is_absolute() {
                 paths.insert(std::borrow::Cow::Borrowed(src.path.as_str()));
             } else if let Some(other) = &mut other {
@@ -5633,7 +5668,7 @@ fn named_files(e: &Engine, dir: &Path) -> std::collections::HashSet<String> {
         if matches!(name, "" | "." | "..") {
             return false;
         }
-        *folders.entry(folder.to_owned()).or_insert_with(|| in_audio_files(dir, &format!("{folder}probe.wav")))
+        *folders.entry(folder.to_owned()).or_insert_with(|| in_folder(dir, &format!("{folder}probe.wav"), destination))
     };
     paths.into_iter().filter(|path| here(path)).filter_map(|path| file_name(&path)).collect()
 }
@@ -5642,8 +5677,12 @@ fn named_files(e: &Engine, dir: &Path) -> std::collections::HashSet<String> {
 /// folder), is directly in the `Audio Files` folder of `dir`. The text of the paths is compared
 /// first, as [`fold_case`] gives it, after resolving `.` and `..`, with `\` separating folders on
 /// every system as when the file is opened: the folder may be gone. A path that names the folder
-/// another way ([`leads_to_audio_files`]) counts too.
+/// another way ([`leads_to_folder`]) counts too.
 fn in_audio_files(dir: &Path, file: &str) -> bool {
+    in_folder(dir, file, &dir.join("Audio Files"))
+}
+
+fn in_folder(dir: &Path, file: &str, destination: &Path) -> bool {
     let normal = |path: &Path| {
         let full = std::path::absolute(Path::new(".").join(path)).unwrap_or_else(|_| path.to_path_buf());
         let mut out = PathBuf::new();
@@ -5659,21 +5698,19 @@ fn in_audio_files(dir: &Path, file: &str) -> bool {
         fold_case(&out.to_string_lossy())
     };
     let text = normal(&dir.join(file.replace('\\', std::path::MAIN_SEPARATOR_STR)));
-    let audio_dir = normal(&dir.join("Audio Files"));
-    Path::new(&text).parent() == Some(Path::new(&audio_dir)) || leads_to_audio_files(dir, file)
+    Path::new(&text).parent() == Some(Path::new(&normal(destination))) || leads_to_folder(dir, file, destination)
 }
 
-/// Whether the stored path `file` reaches the `Audio Files` folder of `dir` under another name, such
+/// Whether the stored path `file` reaches the destination under another name, such
 /// as through a link. Only a path that opening the session would follow is looked up
 /// ([`stored_path`]), and only when none of its links leads to another computer. Where
 /// automation roots are in force and don't cover the folder, its files keep their names.
 #[cfg(not(target_arch = "wasm32"))]
-fn leads_to_audio_files(dir: &Path, file: &str) -> bool {
+fn leads_to_folder(dir: &Path, file: &str, destination: &Path) -> bool {
     let dir = std::path::absolute(Path::new(".").join(dir)).unwrap_or_else(|_| dir.to_path_buf());
     let Ok(path) = stored_path(file, &dir.join("session.scraft")) else { return false };
     let Some(folder) = path.parent() else { return false };
-    // Without the folder it can't be told whether it is `Audio Files`, and a name kept for nothing
-    // only skips a free one.
+    // A folder outside the allowed roots might be an alias. Keep its names without probing it.
     let covered = |folder: &Path| crate::file_access::check_read(folder).is_ok();
     if !covered(folder) {
         return true;
@@ -5681,14 +5718,17 @@ fn leads_to_audio_files(dir: &Path, file: &str) -> bool {
     if !may_look_up_in(folder, &[&dir]) {
         return false;
     }
-    let audio_files = folder.file_name().and_then(OsStr::to_str).is_some_and(|name| fold_case(name) == "audio files");
-    // `Audio Files` itself can be gone, or be a link to a folder of another name.
-    same_path(folder, &dir.join("Audio Files")) || audio_files && folder.parent().is_some_and(|parent| !covered(parent) || same_path(parent, &dir))
+    if same_path(folder, destination) {
+        return true;
+    }
+    // The folder itself can be gone, but its parent may still be reachable through an alias.
+    let name = |p: &Path| p.file_name().and_then(OsStr::to_str).map(fold_case);
+    name(folder) == name(destination) && folder.parent().zip(destination.parent()).is_some_and(|(a, b)| !covered(a) || same_path(a, b))
 }
 
 /// The browser has no folders.
 #[cfg(target_arch = "wasm32")]
-fn leads_to_audio_files(_: &Path, _: &str) -> bool {
+fn leads_to_folder(_: &Path, _: &str, _: &Path) -> bool {
     false
 }
 

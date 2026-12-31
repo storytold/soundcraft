@@ -873,7 +873,9 @@ impl SoundApp {
         }
         // What each take records has to be there. Refused before a folder is made for the takes.
         let channels = self.recorder.as_ref().map_or(0, |r| r.channels);
-        for (_, from) in soundcraft_engine::io::take_inputs(self.engine.session(), channels) {
+        let mut needs_folder = false;
+        for (track, from) in soundcraft_engine::io::take_inputs(self.engine.session(), channels) {
+            needs_folder |= soundcraft_engine::io::may_create_take_folder(&self.engine, track.id);
             match from {
                 TakePlan::Input(_) if self.recorder.is_none() => return Err(crate::localization::text("no audio input device").into()),
                 // The player makes the busses.
@@ -885,9 +887,12 @@ impl SoundApp {
                 _ => {}
             }
         }
-        // Takes recorded into a Media Folder don't need a folder for a session never saved, so
-        // without an autosave folder no temporary one is made for them.
-        let unsaved_dir = if media_folder.is_some() && self.autosave_dir.is_none() { std::path::PathBuf::new() } else { self.unsaved_media_dir()? };
+        // A Media Folder or an absolute destination for every track needs no temporary folder.
+        let unsaved_dir = if self.autosave_dir.is_none() && (media_folder.is_some() || !needs_folder) {
+            std::path::PathBuf::new()
+        } else {
+            self.unsaved_media_dir()?
+        };
         // Punched in while playing at half speed, the timeline runs slower than the input.
         let speed = if self.is_playing() { self.player.as_ref().map_or(1.0, |p| p.speed()) } else { 1.0 };
         // A replacement input is not what the tracks' input routes were set for: a track on a channel
@@ -5364,6 +5369,28 @@ mod tests {
         assert!(a.is_dir());
         assert_eq!(app.fallback_take_dir().unwrap(), a, "the same folder for the rest of the run");
         let _ = std::fs::remove_dir_all(&a);
+    }
+
+    #[test]
+    fn an_absolute_allocation_needs_no_temporary_take_folder() {
+        let root = tempfile::tempdir().unwrap();
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        app.autosave_dir = None;
+        app.run("track.new", json!({"name": "Vox", "kind": "audio", "format": "mono"})).unwrap();
+        let track = app.engine.session().tracks[0].id;
+        app.run("track.input", json!({"tracks": [track.0], "input": "In 1"})).unwrap();
+        app.run("mix.record_arm", json!({"tracks": [track.0], "value": true})).unwrap();
+        app.run("setup.disk_allocation", json!({"path": root.path()})).unwrap();
+        app.recorder = Some(soundcraft_playback::record::Recorder::detached("Test", 48_000, 1));
+        app.start_recording(None);
+        assert!(app.engine.transport.recording, "{}", app.ui.status);
+        app.recorder.as_ref().unwrap().listen_for_test(&[0.25; 128]);
+        app.finish_recording(None);
+        let session = app.engine.session();
+        assert_eq!(session.track(track).unwrap().clips().len(), 1, "{}", app.ui.status);
+        assert_eq!(session.sources[0].frames, 128);
+        assert!(root.path().join("Vox_01.wav").is_file());
+        assert_eq!(app.fallback_take_dir, None);
     }
 
     #[test]

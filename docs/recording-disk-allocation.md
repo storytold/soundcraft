@@ -1,6 +1,6 @@
 # Recording disk allocation
 
-Last updated: 2026-12-29.
+Last updated: 2026-12-31.
 
 `setup.disk_allocation` chooses where new audio takes are written. A per-track setting
 overrides the session setting. Without either setting, takes use `Audio Files` under the
@@ -20,6 +20,15 @@ redirect that track to the session folder. File creation and disk-write failures
 by the take writer. Resetting a track's allocation with `null` restores the session setting;
 resetting the session setting restores `Audio Files`.
 
+Before arming the recorder, SoundCraft checks each destination for earlier
+takes, including later parts of split recordings. If it cannot list the folder
+completely, it names the track and folder and refuses the pass. Restore access
+and try again. SoundCraft can create a missing session-relative folder.
+
+A missing file used by the session, its last save, Undo or Redo keeps its name
+in its own folder. A session that has never been saved needs no temporary
+take folder when every armed audio track uses an absolute destination.
+
 Whitespace at either end is trimmed. An empty setting resets the destination.
 Paths with a parent traversal, NUL or more than 32,768 bytes are refused.
 A configured recording Media Folder takes precedence over these settings.
@@ -29,8 +38,9 @@ Automation confined to write roots binds a relative destination to its full path
 when set, using the session folder or, before first Save, the working directory.
 That directory must exist when recording starts. On Unix, choosing an absolute
 folder on a mounted drive records its mount point. If the drive goes away
-and leaves a writable folder behind, recording is refused. Choose the folder
-again to accept a new location. Older settings without a remembered mount
+and leaves a writable folder behind, recording is refused. If the drive goes
+away during recording, Stop and Cancel leave files at the old mount point
+alone. Choose the folder again to accept a new location. Older settings without a remembered mount
 only check the folder. The mount point alone cannot distinguish another
 drive with the same name. Keep the original drive available when reopening
 a session or recovering a recording. A relative setting
@@ -83,6 +93,7 @@ and the recording files before opening the session in the older build.
 
 | Date | Change |
 |---|---|
+| 2026-12-31 | Document folder checks before recording, missing take names and disconnects during a pass. |
 | 2026-12-29 | Explain recovery after a drive disconnects and how Linux FAT and exFAT recordings are verified. |
 | 2026-10-13 | Document destination precedence, path validation and remaining runtime checks. |
 | 2026-10-12 | Connect persisted session/track allocations to take planning, reject unavailable absolute folders, and document remaining volume-management work. |
