@@ -33,6 +33,17 @@ impl SoundApp {
         // copy appended last time before appending the still-pending batch again: otherwise a
         // single queued key press would arrive once per hidden tick and run N times on restore.
         self.remove_injected(raw);
+        // An Escape pressed in a native plugin window under a dialog of the main window, which sees only its own keys.
+        if raw.viewport_id == egui::ViewportId::ROOT && std::mem::take(&mut self.escape_for_main) {
+            let key = |pressed| egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: Some(egui::Key::Escape),
+                pressed,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            };
+            raw.events.extend([key(true), key(false)]);
+        }
         if !self.synthetic_pointer_active {
             crate::framework::hold_scripted_button(ctx, None);
         }

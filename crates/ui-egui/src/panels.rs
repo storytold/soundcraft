@@ -23,6 +23,7 @@ mod list_search;
 pub(crate) mod lost_output;
 mod memory;
 mod plugin_controls;
+pub(crate) mod plugin_native;
 mod plugin_view;
 mod plugins;
 pub(crate) use plugins::{preset_dir, preset_file, preset_name, preset_names, recallable, rename_preset, save_preset_as, typed_preset_name};

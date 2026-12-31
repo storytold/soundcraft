@@ -130,11 +130,66 @@ fn pin(ui: &mut Ui, kept: &mut bool) -> egui::Response {
     resp
 }
 
+/// The inside of a plugin window that is a window of its own: CleanQ's editor and a list of many parameters are taller
+/// than a window inside the main one opens.
+fn native_size(
+    info: &soundcraft_dsp::PluginInfo,
+    plugin: &str,
+    instrument: bool,
+    drawn: Option<(egui::Vec2, crate::skin::Window)>,
+    width: f32,
+) -> egui::Vec2 {
+    let tall = match info.view() {
+        // With the native window's margins, what the editor takes off for a window's title, buttons and margins.
+        Some(soundcraft_dsp::PluginView::CleanQ) => super::cleanq_editor::SIZE.y + 68.0,
+        Some(_) => 520.0,
+        // The buttons and the picture of the response above the parameters, with a folder chosen.
+        None if !instrument && plugin == super::impulse_window::REVERB => info.params.len() as f32 * 26.0 + 230.0,
+        None => (info.params.len() as f32 * 26.0 + 60.0).clamp(160.0, 520.0),
+    };
+    // The title of a native window is not a part of its inside.
+    match drawn {
+        Some((whole, _)) => whole - egui::vec2(0.0, 42.0),
+        None => egui::vec2(width + 60.0, tall),
+    }
+}
+
+/// Opens out a collapsed window, so focus has a control to move to.
+fn open_out(ctx: &egui::Context, window: egui::Id) {
+    let mut collapsing = egui::collapsing_header::CollapsingState::load_with_default_open(ctx, window.with("collapsing"), true);
+    if !collapsing.is_open() {
+        collapsing.set_open(true);
+        collapsing.store(ctx);
+    }
+}
+
+fn settled_place(app: &mut SoundApp, ctx: &egui::Context, at: crate::plugin_windows::Slot, size: egui::Vec2) -> Option<egui::Rect> {
+    use crate::plugin_windows::window_id;
+    // A window that just opened keeps clear of the Insert Plugin panel for its first passes, in which it grows to its
+    // contents. Later it stays where the user puts it. The reusable window now showing another plugin starts out
+    // where it stood.
+    const SETTLING_PASSES: u8 = 4;
+    let settling = window_id(at).with("settling");
+    let pass = ctx.cumulative_pass_nr();
+    let left = match ctx.data(|d| d.get_temp::<(u64, u8)>(settling)) {
+        Some((last, left)) if last + 1 >= pass => left,
+        _ => SETTLING_PASSES,
+    };
+    ctx.data_mut(|d| d.insert_temp(settling, (pass, left.saturating_sub(1))));
+    let replaced = app.ui.plugin_window_focus.replaced.take_if(|(new, _)| *new == at).map(|(_, old)| old);
+    let (own, stood) = ctx.memory(|m| (m.area_rect(window_id(at)), replaced.and_then(|old| m.area_rect(window_id(old)))));
+    match stood {
+        Some(old) => Some(egui::Rect::from_min_size(old.min, own.map_or(size, |r| r.size()))),
+        None => own.filter(|_| left > 0),
+    }
+}
+
 /// Draw plugin windows for instrument and insert slots that still exist on active tracks, removing closed ones from
 /// the list. Each window's title says its track, slot and whether it is the reusable or a kept
 /// window (#2242), and its first control switches that.
 pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
-    use crate::plugin_windows::{Role, slot_value, window_id};
+    use crate::plugin_windows::{Role, window_id};
+    super::plugin_native::begin(app, ctx);
     if app.ui.plugin_windows.is_empty() {
         return;
     }
@@ -142,7 +197,7 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
     let mut gone = Vec::new();
     let mut closed = Vec::new();
     // Each window's open Skin or Presets menu: its popup layer, which isn't the window's.
-    let mut popups: Vec<(egui::LayerId, (soundcraft_model::TrackId, usize))> = Vec::new();
+    let mut popups = Popups::new();
     // By index: a window's controls may open another window, which joins the end of the list.
     let mut i = 0;
     while let Some(&at) = app.ui.plugin_windows.get(i) {
@@ -182,6 +237,18 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
             Some(_) => 560.0,
             None => 340.0,
         };
+        let look = drawn.map_or(crate::skin::Look::Stock, |_| app.ui.plugin_skins.of(&ins.plugin));
+        let view = Contents { at, ins: &ins, info, place: &place, role, focus_into, drawn, strip, look };
+        if super::plugin_native::on(app, ctx) {
+            let size = native_size(info, &ins.plugin, instrument, drawn, width);
+            if !super::plugin_native::show(app, ctx, &view, title.text(), size, &mut popups) {
+                closed.push(at);
+            }
+            if focus_into {
+                app.ui.plugin_window_focus.into = None;
+            }
+            continue;
+        }
         let size = drawn.map_or(egui::vec2(width, 300.0), |(whole, _)| whole);
         let first = egui::Rect::from_min_size(egui::pos2(ctx.content_rect().width() - 380.0, 120.0), size);
         let mut window = egui::Window::new(title).id(window_id(at)).open(&mut open).default_width(width).default_pos(clear_of_slot_panel(ctx, first));
@@ -200,38 +267,15 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
             let height = size.y.min(ctx.content_rect().height() - 60.0);
             window = window.min_width(size.x).min_height(height).max_height(height);
         }
-        // A window that just opened keeps clear of the Insert Plugin panel for its first passes, in which it grows to its
-        // contents. Later it stays where the user puts it. The reusable window now showing another plugin starts out
-        // where it stood.
-        const SETTLING_PASSES: u8 = 4;
-        let settling = window_id(at).with("settling");
-        let pass = ctx.cumulative_pass_nr();
-        let left = match ctx.data(|d| d.get_temp::<(u64, u8)>(settling)) {
-            Some((last, left)) if last + 1 >= pass => left,
-            _ => SETTLING_PASSES,
-        };
-        ctx.data_mut(|d| d.insert_temp(settling, (pass, left.saturating_sub(1))));
-        let replaced = app.ui.plugin_window_focus.replaced.take_if(|(new, _)| *new == at).map(|(_, old)| old);
-        let (own, stood) = ctx.memory(|m| (m.area_rect(window_id(at)), replaced.and_then(|old| m.area_rect(window_id(old)))));
-        let place_now = match stood {
-            Some(old) => Some(egui::Rect::from_min_size(old.min, own.map_or(size, |r| r.size()))),
-            None => own.filter(|_| left > 0),
-        };
+        let place_now = settled_place(app, ctx, at, size);
         if let Some(r) = place_now {
             // A window that only its title bar drags keeps to where it stood, whatever `current_pos` says.
             window = window.drag_area(egui::WindowDrag::Anywhere).current_pos(clear_of_slot_panel(ctx, r));
         }
         if focus_into {
             ctx.move_to_top(egui::LayerId::new(egui::Order::Middle, window_id(at)));
-            // A collapsed window opens out, so focus has a control to move to.
-            let id = window_id(at).with("collapsing");
-            let mut collapsing = egui::collapsing_header::CollapsingState::load_with_default_open(ctx, id, true);
-            if !collapsing.is_open() {
-                collapsing.set_open(true);
-                collapsing.store(ctx);
-            }
+            open_out(ctx, window_id(at));
         }
-        let look = drawn.map_or(crate::skin::Look::Stock, |_| app.ui.plugin_skins.of(&ins.plugin));
         // The window in front has its title on this colour of the style, which goes back after the window.
         let title = ctx.global_style().visuals.widgets.open.weak_bg_fill;
         let paint = crate::skin::backdrop(look);
@@ -239,304 +283,7 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
             window = window.frame(egui::Frame::window(&ctx.global_style()).fill(paint));
             ctx.global_style_mut(|s| s.visuals.widgets.open.weak_bg_fill = paint);
         }
-        let shown = window.show(ctx, |ui| {
-            let skin = drawn.and_then(|(_, window)| crate::skin::Skin::of(ui, look, window));
-            crate::skin::dress(ui, skin.as_ref(), |ui| {
-                if let Some(skin) = &skin {
-                    skin.plate(ui);
-                }
-                if drawn.is_some() {
-                    top_row_style(ui, look);
-                }
-                if strip {
-                    ui.spacing_mut().item_spacing.y = 6.0;
-                    // egui writes buttons in the body font.
-                    if let Some(font) = ui.style_mut().text_styles.get_mut(&egui::TextStyle::Body) {
-                        font.size = 11.5;
-                    }
-                    ui.horizontal(|ui| skin_and_bypass(app, ui, at, &ins, &mut popups, true));
-                }
-                ui.horizontal(|ui| {
-                    if matches!(drawn, Some((_, crate::skin::Window::Dynamics))) {
-                        // Buttons have the body's font. The EQ 7-Band's still have its own size.
-                        let font = if look == crate::skin::Look::Flat { bold(12.5) } else { regular(11.5) };
-                        ui.style_mut().text_styles.insert(egui::TextStyle::Body, font);
-                    }
-                    let mut kept = role == Role::Kept;
-                    // With a plug-in control focused, Space is still the session's.
-                    // Use the host controls here so they see the events remaining
-                    // after shortcut dispatch. Open popups keep their own keys.
-                    let toggle =
-                        if drawn.is_some() { pin(ui, &mut kept) } else { ui.checkbox(&mut kept, crate::localization::text("Keep this window")) };
-                    // Every plugin window has this toggle: its name also says which window it is.
-                    let name = format!("{}, {place}", crate::localization::text("Keep this window"));
-                    toggle.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, true, kept, &name));
-                    if toggle.changed() {
-                        let _ = app.run("window.plugin_keep", json!({"track": tid.0, "slot": slot_value(slot), "kept": kept}));
-                    }
-                    if focus_into {
-                        toggle.request_focus();
-                    }
-                    // A role another window took from this toggle, said where focus is.
-                    // It is said once and then goes: the words describe a change, not a state.
-                    // As the toggle's tooltip it takes no room in the window, so nothing moves when it comes or goes.
-                    let now = app.last_frame.unwrap_or_default();
-                    let note = app.ui.plugin_window_focus.announce.as_ref().filter(|(s, ..)| *s == at).and_then(|(_, words, made)| {
-                        let left = crate::plugin_windows::ANNOUNCEMENT_SECS - (now - made);
-                        (left > 0.0).then_some((words, left))
-                    });
-                    if let Some((words, left)) = note {
-                        // In place of the toggle's hover text, and a click on what it covers still lands there.
-                        egui::Popup::from_response(&toggle).kind(egui::PopupKind::Tooltip).interactable(false).show(|ui| {
-                            let said = ui.caption(words.as_str());
-                            ui.ctx().accesskit_node_builder(said.id, |node| node.set_live(egui::accesskit::Live::Polite));
-                        });
-                        ui.ctx().request_repaint_after_secs(left as f32);
-                    } else {
-                        toggle.on_hover_text(crate::localization::text("A kept window stays open; the reusable one shows the next insert you click"));
-                    }
-                    // Bypass and presets act on insert slots.
-                    if !instrument {
-                        let mut presets_label = crate::localization::text("Presets v");
-                        // How wide the buttons were the last time they were drawn.
-                        let row_id = window_id(at).with(("top row", look, ins.bypass, crate::localization::current_language().id()));
-                        let mut buttons_from = ui.min_rect().right();
-                        if drawn.is_some() {
-                            presets_label = crate::localization::text("Presets");
-                            let preset = if ins.preset == crate::plugin_browser::FACTORY_DEFAULT {
-                                crate::localization::text("Factory Default")
-                            } else {
-                                &ins.preset
-                            };
-                            // The buttons stand at the window's right edge, and a long preset name gives way to them.
-                            // Until that is known the name gets no room: a row too long would widen the window for good.
-                            let buttons = ui.data(|d| d.get_temp::<f32>(row_id)).unwrap_or(f32::INFINITY);
-                            let room = (ui.available_width() - buttons).max(0.0);
-                            ui.allocate_ui_with_layout(egui::vec2(room, TOP_ROW), egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                                ui.set_min_width(room);
-                                ui.add(egui::Label::new(egui::RichText::new(preset).font(regular(12.0)).color(Tokens::current().text)).truncate());
-                            });
-                            buttons_from = ui.min_rect().right();
-                        } else {
-                            ui.add(crate::controls::report_text(egui::RichText::new(&ins.preset).color(Tokens::current().text_dim)));
-                        }
-                        if !strip {
-                            skin_and_bypass(app, ui, at, &ins, &mut popups, false);
-                        }
-                        let presets = crate::widgets::menu_with_a_field(ui, presets_label, |ui| {
-                            popups.push((ui.layer_id(), at));
-                            preset_menu(app, ui, tid, slot, info, &ins);
-                            ui.will_parent_close()
-                        });
-                        // Read after the menu was shown: a click that closed it this frame has already said so.
-                        let menu_open = egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&presets.response));
-                        ui.ctx().accesskit_node_builder(presets.response.id, |node| {
-                            node.set_has_popup(egui::accesskit::HasPopup::Menu);
-                            node.set_expanded(menu_open);
-                        });
-                        // An item that closed the menu had the focus: it goes back to the menu's button.
-                        if presets.inner == Some(true) {
-                            presets.response.request_focus();
-                        }
-                        let buttons = ui.min_rect().right() - buttons_from;
-                        let was = ui.data(|d| d.get_temp::<f32>(row_id));
-                        if drawn.is_some() && was.is_none_or(|was| (was - buttons).abs() > 0.5) {
-                            ui.data_mut(|d| d.insert_temp(row_id, buttons));
-                            ui.ctx().request_discard("the top row's buttons were measured");
-                        }
-                    }
-                    if soundcraft_mix::is_third_party(&ins.plugin) {
-                        let open = app.player().is_some_and(|p| p.editor_open(tid, slot));
-                        let available = app.player().is_some_and(|p| p.has_editor(tid, slot));
-                        let label = crate::localization::text(if open { "Close Plugin Editor" } else { "Open Plugin Editor" });
-                        let resp = ui.add_enabled(available, egui::Button::new(label));
-                        let resp = if available {
-                            resp
-                        } else {
-                            resp.on_disabled_hover_text(crate::localization::text("This plugin has no editor of its own, or it is not loaded"))
-                        };
-                        if resp.clicked()
-                            && let Some(p) = app.player()
-                        {
-                            if open {
-                                p.close_editor(tid, slot);
-                            } else if let Err(e) = p.open_editor(tid, slot) {
-                                app.ui.say(format!("{}: {}", info.name, crate::localization::error_text(&e.to_string())));
-                            }
-                        }
-                        if open
-                            && crate::plugin_thumbnails::CAN_CAPTURE
-                            && ui.button(crate::localization::text("Capture Thumbnail")).clicked()
-                            && let Err(e) = app.run("ui.plugin_thumbnail", json!({"track": tid.0, "slot": slot_value(slot)}))
-                        {
-                            app.ui.say(crate::localization::error_text(&e));
-                        }
-                    }
-                });
-                if app.is_unanswering(at) {
-                    ui.horizontal_wrapped(|ui| {
-                        let said = crate::localization::text(
-                            "SoundCraft stopped responding when it last asked this plugin for its settings, so it doesn't ask any more. Changes made in the plugin's own editor may not be saved.",
-                        );
-                        ui.caption(egui::RichText::new(said).strong());
-                        // The transport owns Space even with Ask Again focused.
-                        let ask = ui.button(crate::localization::text("Ask Again"));
-                        if ask
-                            .on_hover_text(crate::localization::text(
-                                "SoundCraft can stop responding again. Your work is copied for recovery if it does.",
-                            ))
-                            .clicked()
-                        {
-                            let _ = app.run("window.plugin_ask_again", json!({"track": tid.0, "slot": slot_value(slot)}));
-                        }
-                    });
-                }
-                if instrument && soundcraft_mix::is_third_party(&ins.plugin) {
-                    // A hosted instrument keeps its sounds and settings in its own editor.
-                    ui.caption(
-                        egui::RichText::new(crate::localization::text("Load and edit sounds in the plugin's own editor."))
-                            .color(Tokens::current().text_dim),
-                    );
-                    return;
-                }
-                if instrument && ins.plugin == crate::sampler_window::SAMPLER {
-                    crate::sampler_window::sample_strip(app, ui, tid, &ins);
-                    ui.add_space(4.0);
-                }
-                if !instrument && ins.plugin == super::impulse_window::REVERB {
-                    super::impulse_window::impulse_strip(app, ui, tid, slot, &ins);
-                    ui.add_space(4.0);
-                }
-                if !instrument && soundcraft_dsp::keeps_file(&ins.plugin) {
-                    amp_file_row(app, ui, tid, slot, &ins.plugin);
-                    ui.add_space(4.0);
-                }
-                match info.view() {
-                    // CleanQ's own editor, alone: its top bar, graph and band cards reach every
-                    // parameter (and `mix.insert_params` does headlessly), so no generic list.
-                    Some(soundcraft_dsp::PluginView::CleanQ) if !instrument => {
-                        super::cleanq_editor::show(app, ui, tid, slot, &ins);
-                        return;
-                    }
-                    // The response with a node per band; the parameter list stays below it.
-                    Some(soundcraft_dsp::PluginView::Eq(view)) if !instrument && !soundcraft_mix::is_third_party(&ins.plugin) => {
-                        super::plugin_view::eq_view(app, ui, (tid, slot), info, view, &ins, skin.as_ref());
-                        ui.add_space(4.0);
-                    }
-                    _ => {}
-                }
-                // The window's last refused entry, above the list so it shows wherever the list is
-                // scrolled to, until a value applies (typed, stepped or dragged). It belongs to this window
-                // while it stays open on this plugin: one left from a closed window, or from the plugin
-                // that was in the slot before, is dropped.
-                let at_param = ParamAt { tid, slot, instrument, plugin: &ins.plugin };
-                let refusal_id = at_param.refusal_id();
-                let pass = ui.ctx().cumulative_pass_nr();
-                let refusal = ui.data_mut(|d| match d.get_temp::<Refusal>(refusal_id) {
-                    Some((seen, plugin, said)) if seen + 1 >= pass && plugin == ins.plugin => {
-                        d.insert_temp(refusal_id, (pass, plugin, said.clone()));
-                        Some(said)
-                    }
-                    Some(_) => {
-                        d.remove::<Refusal>(refusal_id);
-                        None
-                    }
-                    None => None,
-                });
-                if let Some(said) = refusal {
-                    // In the theme's text colour, which reads in every theme; the words say it is a refusal.
-                    ui.add(crate::controls::report_text(egui::RichText::new(said).color(Tokens::current().text).strong()));
-                }
-                if super::eq_panel::shows(&at_param) {
-                    super::eq_panel::eq_panel(app, ui, &at_param, info, &ins.params, skin.as_ref());
-                    return;
-                }
-                if super::dynamics_panel::shows(&at_param) {
-                    super::dynamics_panel::dynamics_panel(app, ui, &at_param, info, &ins.params, skin.as_ref());
-                    return;
-                }
-                if super::eq_strip::shows(&at_param) {
-                    super::eq_strip::eq_strip(app, ui, &at_param, info, &ins.params, skin.as_ref());
-                    return;
-                }
-                egui::ScrollArea::vertical().show(ui, |ui| {
-                    egui::Grid::new(("pg", tid.0, slot)).num_columns(3).show(ui, |ui| {
-                        // Built-in parameters are translated; a third-party plugin supplies its own names.
-                        let localize_params = !soundcraft_mix::is_third_party(&ins.plugin);
-                        for p in info.params {
-                            let v = ins.params.get(p.id).copied().unwrap_or(p.default);
-                            let label_text = if localize_params { crate::localization::text(p.name) } else { p.name };
-                            let label = ui.caption(label_text);
-                            let mut x = v;
-                            let resp = if !p.choices.is_empty() {
-                                let mut idx = x.round().max(0.0) as usize;
-                                let selected = p.choices.get(idx).copied().unwrap_or("?");
-                                let selected_text = if localize_params { crate::localization::text(selected) } else { selected };
-                                let r = crate::widgets::value_box(egui::ComboBox::from_id_salt(("pc", tid.0, slot, p.id)))
-                                    .selected_text(selected_text)
-                                    .show_ui(ui, |ui| {
-                                        for (i, c) in p.choices.iter().enumerate() {
-                                            let choice_text = if localize_params { crate::localization::text(c) } else { c };
-                                            ui.selectable_value(&mut idx, i, choice_text);
-                                        }
-                                    });
-                                x = idx as f32;
-                                // An Alt-click (Option-click on a Mac) returns the choice to its
-                                // default, as on the sliders, instead of opening the list.
-                                if r.response.clicked() && ui.input(|i| i.modifiers.alt) {
-                                    x = p.default;
-                                    egui::Popup::close_all(ui.ctx());
-                                }
-                                r.response
-                            } else {
-                                let mut wide = f64::from(x);
-                                let mut sl = crate::widgets::FineSlider::new(&mut wide, f64::from(p.min)..=f64::from(p.max))
-                                    .id_salt(p.id)
-                                    .show_value(false)
-                                    .default_value(f64::from(p.default));
-                                if instrument && crate::sampler_window::whole_number(&ins.plugin, p.id) {
-                                    sl = sl.integer();
-                                }
-                                if p.taper == soundcraft_dsp::Taper::Log && p.min > 0.0 {
-                                    sl = sl.logarithmic(true);
-                                }
-                                if matches!(p.taper, soundcraft_dsp::Taper::Curve(_)) {
-                                    sl = sl.curve(p);
-                                }
-                                let r = sl.show(ui);
-                                x = wide as f32;
-                                r
-                            };
-                            // The grid cell's painted label is not an accesskit name; tie the
-                            // combo box or slider to it so screen readers and label queries find it.
-                            let resp = resp.labelled_by(label.id);
-                            // A built-in continuous parameter's value takes typed text. A third-party
-                            // plugin's keeps the plugin's own readout, and so does a whole-number one
-                            // (the sampler's notes, read by name, and velocities), which takes no fraction.
-                            let whole = instrument && crate::sampler_window::whole_number(&ins.plugin, p.id);
-                            let typed = p.choices.is_empty() && p.unit != soundcraft_dsp::Unit::Toggle && localize_params && !whole;
-                            let x = edit_param(app, ui, &at_param, p, label_text, [v, x], typed.then_some(None));
-                            if typed {
-                                // The field beside the slider writes the region's decimal mark, so the slider says it too.
-                                let decimal = craft_ui::runtime::env::Env::of(ui).units().reader(None).decimal_separator();
-                                crate::widgets::say_value(&resp, || p.format(x).replace('.', decimal.encode_utf8(&mut [0; 4])));
-                            } else {
-                                let shown = if instrument {
-                                    crate::sampler_window::format_param(&ins.plugin, p, x)
-                                } else {
-                                    app.player().and_then(|pl| pl.editor_value_text(tid, slot, p.id, x)).unwrap_or_else(|| p.format(x))
-                                };
-                                if p.choices.is_empty() {
-                                    crate::widgets::say_value(&resp, || shown.clone());
-                                }
-                                ui.add(crate::controls::report_text(egui::RichText::new(shown).font(mono(11.0))));
-                            }
-                            ui.end_row();
-                        }
-                    });
-                });
-            })
-        });
+        let shown = window.show(ctx, |ui| contents(app, ui, &view, &mut popups));
         if paint.is_some() {
             ctx.global_style_mut(|s| s.visuals.widgets.open.weak_bg_fill = title);
         }
@@ -579,12 +326,338 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
     }
     // The window keyboard focus is in, for Hide All to return focus from. Focus in a window's
     // menus is in that window.
+    let holder = focus_holder(app, ctx, &popups);
+    app.ui.plugin_window_focus.holder = holder.filter(|at| app.ui.plugin_windows.contains(at));
+}
+
+/// The plugin window keyboard focus is in, also when it is in one of the window's menus or in a window of its own.
+fn focus_holder(app: &SoundApp, ctx: &egui::Context, popups: &Popups) -> Option<(soundcraft_model::TrackId, usize)> {
     let layer = ctx.memory(|m| m.focused()).and_then(|f| ctx.read_response(f)).map(|r| r.layer_id);
     let holder = layer.and_then(|l| {
         let in_popup = popups.iter().find(|(p, _)| *p == l).map(|(_, at)| *at);
-        in_popup.or_else(|| app.ui.plugin_windows.iter().copied().find(|at| window_id(*at) == l.id))
+        in_popup.or_else(|| app.ui.plugin_windows.iter().copied().find(|at| crate::plugin_windows::window_id(*at) == l.id))
     });
-    app.ui.plugin_window_focus.holder = holder.filter(|at| app.ui.plugin_windows.contains(at));
+    app.native_plugins.focused().or(holder)
+}
+
+/// What a plugin window shows, in the main window or in one of its own.
+pub(super) struct Contents<'a> {
+    pub at: crate::plugin_windows::Slot,
+    pub ins: &'a soundcraft_model::Insert,
+    pub info: &'static soundcraft_dsp::PluginInfo,
+    /// The track and slot in words.
+    pub place: &'a str,
+    pub role: crate::plugin_windows::Role,
+    /// Focus moves into the window in this pass.
+    pub focus_into: bool,
+    /// The room and the skins' window of a window with a drawing of its own.
+    pub drawn: Option<(egui::Vec2, crate::skin::Window)>,
+    /// A strip has two rows of buttons.
+    pub strip: bool,
+    /// The look the window is drawn in.
+    pub look: crate::skin::Look,
+}
+
+/// The plugin windows' open Presets menus: their popup layers, which aren't the windows'.
+pub(super) type Popups = Vec<(egui::LayerId, crate::plugin_windows::Slot)>;
+
+/// Draws the window's controls: its own row, then the plugin's.
+pub(super) fn contents(app: &mut SoundApp, ui: &mut Ui, view: &Contents<'_>, popups: &mut Popups) {
+    use crate::plugin_windows::{Role, slot_value, window_id};
+    let &Contents { at, ins, info, place, role, focus_into, drawn, strip, look } = view;
+    let (tid, slot) = at;
+    let instrument = slot == soundcraft_mix::INSTRUMENT_SLOT;
+    let skin = drawn.and_then(|(_, window)| crate::skin::Skin::of(ui, look, window));
+    crate::skin::dress(ui, skin.as_ref(), |ui| {
+        if let Some(skin) = &skin {
+            skin.plate(ui);
+        }
+        if drawn.is_some() {
+            top_row_style(ui, look);
+        }
+        if strip {
+            ui.spacing_mut().item_spacing.y = 6.0;
+            // egui writes buttons in the body font.
+            if let Some(font) = ui.style_mut().text_styles.get_mut(&egui::TextStyle::Body) {
+                font.size = 11.5;
+            }
+            ui.horizontal(|ui| skin_and_bypass(app, ui, at, ins, popups, true));
+        }
+        ui.horizontal(|ui| {
+            if matches!(drawn, Some((_, crate::skin::Window::Dynamics))) {
+                // Buttons have the body's font. The EQ 7-Band's still have its own size.
+                let font = if look == crate::skin::Look::Flat { bold(12.5) } else { regular(11.5) };
+                ui.style_mut().text_styles.insert(egui::TextStyle::Body, font);
+            }
+            let mut kept = role == Role::Kept;
+            // With a plug-in control focused, Space is still the session's.
+            // Use the host controls here so they see the events remaining
+            // after shortcut dispatch. Open popups keep their own keys.
+            let toggle = if drawn.is_some() { pin(ui, &mut kept) } else { ui.checkbox(&mut kept, crate::localization::text("Keep this window")) };
+            // Every plugin window has this toggle: its name also says which window it is.
+            let name = format!("{}, {place}", crate::localization::text("Keep this window"));
+            toggle.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, true, kept, &name));
+            if toggle.changed() {
+                let _ = app.run("window.plugin_keep", json!({"track": tid.0, "slot": slot_value(slot), "kept": kept}));
+            }
+            if focus_into {
+                toggle.request_focus();
+            }
+            // A role another window took from this toggle, said where focus is.
+            // It is said once and then goes: the words describe a change, not a state.
+            // As the toggle's tooltip it takes no room in the window, so nothing moves when it comes or goes.
+            let now = app.last_frame.unwrap_or_default();
+            let note = app.ui.plugin_window_focus.announce.as_ref().filter(|(s, ..)| *s == at).and_then(|(_, words, made)| {
+                let left = crate::plugin_windows::ANNOUNCEMENT_SECS - (now - made);
+                (left > 0.0).then_some((words, left))
+            });
+            if let Some((words, left)) = note {
+                // In place of the toggle's hover text, and a click on what it covers still lands there.
+                egui::Popup::from_response(&toggle).kind(egui::PopupKind::Tooltip).interactable(false).show(|ui| {
+                    let said = ui.caption(words.as_str());
+                    ui.ctx().accesskit_node_builder(said.id, |node| node.set_live(egui::accesskit::Live::Polite));
+                });
+                ui.ctx().request_repaint_after_secs(left as f32);
+            } else {
+                toggle.on_hover_text(crate::localization::text("A kept window stays open; the reusable one shows the next insert you click"));
+            }
+            // Bypass and presets act on insert slots.
+            if !instrument {
+                let mut presets_label = crate::localization::text("Presets v");
+                // How wide the buttons were the last time they were drawn.
+                let row_id = window_id(at).with(("top row", look, ins.bypass, crate::localization::current_language().id()));
+                let mut buttons_from = ui.min_rect().right();
+                if drawn.is_some() {
+                    presets_label = crate::localization::text("Presets");
+                    let preset =
+                        if ins.preset == crate::plugin_browser::FACTORY_DEFAULT { crate::localization::text("Factory Default") } else { &ins.preset };
+                    // The buttons stand at the window's right edge, and a long preset name gives way to them.
+                    // Until that is known the name gets no room: a row too long would widen the window for good.
+                    let buttons = ui.data(|d| d.get_temp::<f32>(row_id)).unwrap_or(f32::INFINITY);
+                    let room = (ui.available_width() - buttons).max(0.0);
+                    ui.allocate_ui_with_layout(egui::vec2(room, TOP_ROW), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        ui.set_min_width(room);
+                        ui.add(egui::Label::new(egui::RichText::new(preset).font(regular(12.0)).color(Tokens::current().text)).truncate());
+                    });
+                    buttons_from = ui.min_rect().right();
+                } else {
+                    ui.add(crate::controls::report_text(egui::RichText::new(&ins.preset).color(Tokens::current().text_dim)));
+                }
+                if !strip {
+                    skin_and_bypass(app, ui, at, ins, popups, false);
+                }
+                let presets = crate::widgets::menu_with_a_field(ui, presets_label, |ui| {
+                    popups.push((ui.layer_id(), at));
+                    preset_menu(app, ui, tid, slot, info, ins);
+                    ui.will_parent_close()
+                });
+                // Read after the menu was shown: a click that closed it this frame has already said so.
+                let menu_open = egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&presets.response));
+                ui.ctx().accesskit_node_builder(presets.response.id, |node| {
+                    node.set_has_popup(egui::accesskit::HasPopup::Menu);
+                    node.set_expanded(menu_open);
+                });
+                // An item that closed the menu had the focus: it goes back to the menu's button.
+                if presets.inner == Some(true) {
+                    presets.response.request_focus();
+                }
+                let buttons = ui.min_rect().right() - buttons_from;
+                let was = ui.data(|d| d.get_temp::<f32>(row_id));
+                if drawn.is_some() && was.is_none_or(|was| (was - buttons).abs() > 0.5) {
+                    ui.data_mut(|d| d.insert_temp(row_id, buttons));
+                    ui.ctx().request_discard("the top row's buttons were measured");
+                }
+            }
+            if soundcraft_mix::is_third_party(&ins.plugin) {
+                let open = app.player().is_some_and(|p| p.editor_open(tid, slot));
+                let available = app.player().is_some_and(|p| p.has_editor(tid, slot));
+                let label = crate::localization::text(if open { "Close Plugin Editor" } else { "Open Plugin Editor" });
+                let resp = ui.add_enabled(available, egui::Button::new(label));
+                let resp = if available {
+                    resp
+                } else {
+                    resp.on_disabled_hover_text(crate::localization::text("This plugin has no editor of its own, or it is not loaded"))
+                };
+                if resp.clicked()
+                    && let Some(p) = app.player()
+                {
+                    if open {
+                        p.close_editor(tid, slot);
+                    } else if let Err(e) = p.open_editor(tid, slot) {
+                        app.ui.say(format!("{}: {}", info.name, crate::localization::error_text(&e.to_string())));
+                    }
+                }
+                if open
+                    && crate::plugin_thumbnails::CAN_CAPTURE
+                    && ui.button(crate::localization::text("Capture Thumbnail")).clicked()
+                    && let Err(e) = app.run("ui.plugin_thumbnail", json!({"track": tid.0, "slot": slot_value(slot)}))
+                {
+                    app.ui.say(crate::localization::error_text(&e));
+                }
+            }
+        });
+        if app.is_unanswering(at) {
+            ui.horizontal_wrapped(|ui| {
+                let said = crate::localization::text(
+                    "SoundCraft stopped responding when it last asked this plugin for its settings, so it doesn't ask any more. Changes made in the plugin's own editor may not be saved.",
+                );
+                ui.caption(egui::RichText::new(said).strong());
+                // The transport owns Space even with Ask Again focused.
+                let ask = ui.button(crate::localization::text("Ask Again"));
+                if ask
+                    .on_hover_text(crate::localization::text(
+                        "SoundCraft can stop responding again. Your work is copied for recovery if it does.",
+                    ))
+                    .clicked()
+                {
+                    let _ = app.run("window.plugin_ask_again", json!({"track": tid.0, "slot": slot_value(slot)}));
+                }
+            });
+        }
+        if instrument && soundcraft_mix::is_third_party(&ins.plugin) {
+            // A hosted instrument keeps its sounds and settings in its own editor.
+            ui.caption(
+                egui::RichText::new(crate::localization::text("Load and edit sounds in the plugin's own editor.")).color(Tokens::current().text_dim),
+            );
+            return;
+        }
+        if instrument && ins.plugin == crate::sampler_window::SAMPLER {
+            crate::sampler_window::sample_strip(app, ui, tid, ins);
+            ui.add_space(4.0);
+        }
+        if !instrument && ins.plugin == super::impulse_window::REVERB {
+            super::impulse_window::impulse_strip(app, ui, tid, slot, ins);
+            ui.add_space(4.0);
+        }
+        if !instrument && soundcraft_dsp::keeps_file(&ins.plugin) {
+            amp_file_row(app, ui, tid, slot, &ins.plugin);
+            ui.add_space(4.0);
+        }
+        match info.view() {
+            // CleanQ's own editor, alone: its top bar, graph and band cards reach every
+            // parameter (and `mix.insert_params` does headlessly), so no generic list.
+            Some(soundcraft_dsp::PluginView::CleanQ) if !instrument => {
+                super::cleanq_editor::show(app, ui, tid, slot, ins);
+                return;
+            }
+            // The response with a node per band; the parameter list stays below it.
+            Some(soundcraft_dsp::PluginView::Eq(view)) if !instrument && !soundcraft_mix::is_third_party(&ins.plugin) => {
+                super::plugin_view::eq_view(app, ui, (tid, slot), info, view, ins, skin.as_ref());
+                ui.add_space(4.0);
+            }
+            _ => {}
+        }
+        // The window's last refused entry, above the list so it shows wherever the list is
+        // scrolled to, until a value applies (typed, stepped or dragged). It belongs to this window
+        // while it stays open on this plugin: one left from a closed window, or from the plugin
+        // that was in the slot before, is dropped.
+        let at_param = ParamAt { tid, slot, instrument, plugin: &ins.plugin };
+        let refusal_id = at_param.refusal_id();
+        let pass = refusal_pass(ui.ctx());
+        let refusal = ui.data_mut(|d| match d.get_temp::<Refusal>(refusal_id) {
+            Some((seen, plugin, said)) if seen + 1 >= pass && plugin == ins.plugin => {
+                d.insert_temp(refusal_id, (pass, plugin, said.clone()));
+                Some(said)
+            }
+            Some(_) => {
+                d.remove::<Refusal>(refusal_id);
+                None
+            }
+            None => None,
+        });
+        if let Some(said) = refusal {
+            // In the theme's text colour, which reads in every theme; the words say it is a refusal.
+            ui.add(crate::controls::report_text(egui::RichText::new(said).color(Tokens::current().text).strong()));
+        }
+        if super::eq_panel::shows(&at_param) {
+            super::eq_panel::eq_panel(app, ui, &at_param, info, &ins.params, skin.as_ref());
+            return;
+        }
+        if super::dynamics_panel::shows(&at_param) {
+            super::dynamics_panel::dynamics_panel(app, ui, &at_param, info, &ins.params, skin.as_ref());
+            return;
+        }
+        if super::eq_strip::shows(&at_param) {
+            super::eq_strip::eq_strip(app, ui, &at_param, info, &ins.params, skin.as_ref());
+            return;
+        }
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            egui::Grid::new(("pg", tid.0, slot)).num_columns(3).show(ui, |ui| {
+                // Built-in parameters are translated; a third-party plugin supplies its own names.
+                let localize_params = !soundcraft_mix::is_third_party(&ins.plugin);
+                for p in info.params {
+                    let v = ins.params.get(p.id).copied().unwrap_or(p.default);
+                    let label_text = if localize_params { crate::localization::text(p.name) } else { p.name };
+                    let label = ui.caption(label_text);
+                    let mut x = v;
+                    let resp = if !p.choices.is_empty() {
+                        let mut idx = x.round().max(0.0) as usize;
+                        let selected = p.choices.get(idx).copied().unwrap_or("?");
+                        let selected_text = if localize_params { crate::localization::text(selected) } else { selected };
+                        let r = crate::widgets::value_box(egui::ComboBox::from_id_salt(("pc", tid.0, slot, p.id)))
+                            .selected_text(selected_text)
+                            .show_ui(ui, |ui| {
+                                for (i, c) in p.choices.iter().enumerate() {
+                                    let choice_text = if localize_params { crate::localization::text(c) } else { c };
+                                    ui.selectable_value(&mut idx, i, choice_text);
+                                }
+                            });
+                        x = idx as f32;
+                        // An Alt-click (Option-click on a Mac) returns the choice to its
+                        // default, as on the sliders, instead of opening the list.
+                        if r.response.clicked() && ui.input(|i| i.modifiers.alt) {
+                            x = p.default;
+                            egui::Popup::close_all(ui.ctx());
+                        }
+                        r.response
+                    } else {
+                        let mut wide = f64::from(x);
+                        let mut sl = crate::widgets::FineSlider::new(&mut wide, f64::from(p.min)..=f64::from(p.max))
+                            .id_salt(p.id)
+                            .show_value(false)
+                            .default_value(f64::from(p.default));
+                        if instrument && crate::sampler_window::whole_number(&ins.plugin, p.id) {
+                            sl = sl.integer();
+                        }
+                        if p.taper == soundcraft_dsp::Taper::Log && p.min > 0.0 {
+                            sl = sl.logarithmic(true);
+                        }
+                        if matches!(p.taper, soundcraft_dsp::Taper::Curve(_)) {
+                            sl = sl.curve(p);
+                        }
+                        let r = sl.show(ui);
+                        x = wide as f32;
+                        r
+                    };
+                    // The grid cell's painted label is not an accesskit name; tie the
+                    // combo box or slider to it so screen readers and label queries find it.
+                    let resp = resp.labelled_by(label.id);
+                    // A built-in continuous parameter's value takes typed text. A third-party
+                    // plugin's keeps the plugin's own readout, and so does a whole-number one
+                    // (the sampler's notes, read by name, and velocities), which takes no fraction.
+                    let whole = instrument && crate::sampler_window::whole_number(&ins.plugin, p.id);
+                    let typed = p.choices.is_empty() && p.unit != soundcraft_dsp::Unit::Toggle && localize_params && !whole;
+                    let x = edit_param(app, ui, &at_param, p, label_text, [v, x], typed.then_some(None));
+                    if typed {
+                        // The field beside the slider writes the region's decimal mark, so the slider says it too.
+                        let decimal = craft_ui::runtime::env::Env::of(ui).units().reader(None).decimal_separator();
+                        crate::widgets::say_value(&resp, || p.format(x).replace('.', decimal.encode_utf8(&mut [0; 4])));
+                    } else {
+                        let shown = if instrument {
+                            crate::sampler_window::format_param(&ins.plugin, p, x)
+                        } else {
+                            app.player().and_then(|pl| pl.editor_value_text(tid, slot, p.id, x)).unwrap_or_else(|| p.format(x))
+                        };
+                        if p.choices.is_empty() {
+                            crate::widgets::say_value(&resp, || shown.clone());
+                        }
+                        ui.add(crate::controls::report_text(egui::RichText::new(shown).font(mono(11.0))));
+                    }
+                    ui.end_row();
+                }
+            });
+        });
+    })
 }
 
 /// Whether a control in an open plugin window has the keyboard, it is not one that takes typing and no popup is open.
@@ -597,6 +670,9 @@ pub(crate) fn plugin_window_has_keyboard(app: &SoundApp, ctx: &egui::Context) ->
     let Some(layer) = ctx.memory(|m| m.focused()).and_then(|id| ctx.read_response(id)).map(|r| r.layer_id) else {
         return false;
     };
+    if app.native_plugins.has(ctx.viewport_id()) {
+        return true;
+    }
     app.ui.plugin_windows.iter().any(|&at| layer.id == crate::plugin_windows::window_id(at))
 }
 
@@ -629,7 +705,7 @@ pub(super) fn edit_param(
 ) -> f32 {
     let ParamAt { tid, slot, instrument, plugin } = *at;
     let refusal_id = at.refusal_id();
-    let pass = ui.ctx().cumulative_pass_nr();
+    let pass = refusal_pass(ui.ctx());
     // A typed value is an undo step of its own, apart from a drag before or after it;
     // a drag stays one step, as its frames merge.
     let mut fence = false;
@@ -874,6 +950,12 @@ fn value_field(ui: &mut Ui, name: &str, p: &soundcraft_dsp::ParamInfo, x: f32, r
     (if entered { Entry::Value(v) } else { Entry::Scrubbed(v) }, edges)
 }
 
+/// The pass a refusal is stamped with, on the main window's clock: a native plugin window's own begins again when it
+/// opens again.
+fn refusal_pass(ctx: &egui::Context) -> u64 {
+    ctx.cumulative_pass_nr_for(egui::ViewportId::ROOT)
+}
+
 /// Says that the entry in `name`'s field was refused, through the live region.
 fn refused(ui: &Ui, name: &str) -> Entry {
     let said = format!("{name}: {}", crate::localization::text("Not a value for this parameter"));
@@ -1073,7 +1155,8 @@ fn preset_file_button(app: &mut SoundApp, ui: &mut Ui, tid: soundcraft_model::Tr
     } else {
         load.on_disabled_hover_text(crate::localization::text("No file chooser here: load a preset with the mix.load_plugin_preset command"))
     };
-    if !load.clicked() {
+    let key = egui::Id::unique(("mix.load_plugin_preset", tid.0, slot, plugin));
+    if !super::plugin_native::file_dialog_due(app, ui.ctx(), key, load.clicked()) {
         return false;
     }
     if let Some(pick) = &app.services.pick_open
@@ -1145,19 +1228,24 @@ fn preset_menu(
     // Listed only from a real folder the automation roots in force allow.
     let mut names = preset_names(&dir);
     names.sort();
-    for n in &names {
-        if ui.action(n).clicked() {
-            if let Ok(file) = preset_file(&dir, n, false)
-                && let Ok(text) = std::fs::read_to_string(file)
-                && let Ok(v) = serde_json::from_str::<serde_json::Value>(&text)
-            {
-                // An old preset may name other parameters than the plugin has now.
-                let params = v.get("params").and_then(serde_json::Value::as_object).map(|p| recallable(info, p)).unwrap_or_default();
-                let _ = app.run("mix.insert_params", json!({"track": tid.0, "slot": slot, "params": params, "preset": n}));
+    // The menu can't leave its window, and a native one can be small: a long list scrolls, so the name field stays in
+    // reach.
+    let room = (ui.ctx().content_rect().height() - 110.0).max(40.0);
+    egui::ScrollArea::vertical().max_height(room).min_scrolled_height(40.0).show(ui, |ui| {
+        for n in &names {
+            if ui.action(n).clicked() {
+                if let Ok(file) = preset_file(&dir, n, false)
+                    && let Ok(text) = std::fs::read_to_string(file)
+                    && let Ok(v) = serde_json::from_str::<serde_json::Value>(&text)
+                {
+                    // An old preset may name other parameters than the plugin has now.
+                    let params = v.get("params").and_then(serde_json::Value::as_object).map(|p| recallable(info, p)).unwrap_or_default();
+                    let _ = app.run("mix.insert_params", json!({"track": tid.0, "slot": slot, "params": params, "preset": n}));
+                }
+                ui.close();
             }
-            ui.close();
         }
-    }
+    });
     ui.rule();
     let key = egui::Id::unique(("preset_name", tid.0, slot));
     let draft = ui.ctx().memory(|m| m.data.get_temp::<NameDraft>(key)).filter(|d| d.plugin == info.id);

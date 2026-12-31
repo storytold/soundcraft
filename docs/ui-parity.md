@@ -52,7 +52,7 @@ Legend: ✅ matches · 🟡 partial · ❌ missing.
 | I/O Setup | 🟡 | Busses and output paths with format and first hardware channel; Default restores the device's default output paths; no input mapping (G-01); LFE low-pass (Off, 80 Hz, 120 Hz) for what surround panners send to the LFE (#1311) |
 | Preferences | 🟡 | Many settings stored, fewer honoured |
 | Window configurations, Tile/Cascade | 🟡 | Configurations ✅; Tile/Cascade in PR #151 |
-| Plugin windows | 🟡 | Generic parameter sliders; Pro Tools plugins have bespoke GUIs (#138 asks for skeuomorphic design); multi-page plugin views (#6); Alt/Option-click returns a parameter to its default |
+| Plugin windows | 🟡 | Generic parameter sliders; Pro Tools plugins have bespoke GUIs (#138 asks for skeuomorphic design); multi-page plugin views (#6); Alt/Option-click returns a parameter to its default; native windows of their own, also on another monitor (Window › Plugins in Separate Windows) ✅ |
 | A plugin opens when it's inserted | ✅ | #486; a hosted plugin's own editor, else its plugin window |
 | One reusable plugin window, kept extras | ✅ | #2242; a click on an insert shows it in the reusable window, a second click closes it, Shift-click keeps an extra window, Keep this window switches; `window.plugin`, `window.plugin_close`, `window.plugin_keep`. `window.plugin_ask_again` asks a plugin for its settings again that SoundCraft once stopped responding on (its window says so and has the button). Instrument slots too. A hosted plugin's own editor opens with its slot's window, on every click as on inserting (#2683), closes with it and comes forward with it; a click still opens SoundCraft's window too, not the editor alone (#1043) |
 | Command palette (Search) | ✅ | Over every command |
@@ -72,6 +72,7 @@ Legend: ✅ matches · 🟡 partial · ❌ missing.
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-12-27 | minor | Plugin windows: Plugins in Separate Windows, so they can stand on another monitor. Readiness estimate unchanged |
 | 2026-12-23 | minor | Mix in Separate Window: the shortcuts work in the Mix window too, except the keys that change what only Edit shows, and the Mix/Edit key brings the other window forward (#635). Readiness estimate unchanged |
 | 2026-12-21 | minor | I/O Setup: LFE low-pass, a session setting that low-passes (24 dB/octave) what surround panners send to the LFE (`mix.lfe_lowpass`, #1311). Readiness estimate unchanged |
 | 2026-12-21 | minor | Loudness window (opened from Search): momentary, short-term and integrated LUFS, highest momentary loudness and true peak of the main mix during playback, with Reset (#1633). Readiness estimate unchanged |

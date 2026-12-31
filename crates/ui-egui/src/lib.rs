@@ -274,6 +274,8 @@ pub struct UiState {
     /// The Mix window lives in its own native window (Window › Mix in Separate Window); the main
     /// window then always shows Edit.
     pub mix_separate: bool,
+    /// Plugin windows are native windows of their own (Window › Plugins in Separate Windows).
+    pub plugins_separate: bool,
     pub show_io_setup: bool,
     /// The AFL or PFL level window a Command-click on a Solo button opens.
     pub show_listen_level: bool,
@@ -447,6 +449,7 @@ impl Default for UiState {
             midi_sync: Default::default(),
             record_offset: 0,
             mix_separate: false,
+            plugins_separate: false,
             show_io_setup: false,
             show_listen_level: false,
             show_shortcuts: false,
@@ -1144,11 +1147,15 @@ pub struct SoundApp {
     pub preferences: preferences::PreferencesState,
     /// The window to bring to the front next, while Mix has a window of its own.
     pub(crate) forward: Option<mix_window::Forward>,
+    /// An Escape pressed in a native plugin window that the main window's dialog is to take: the next input of the
+    /// main window gets it, as that window sees only its own keys.
+    pub(crate) escape_for_main: bool,
     /// Whether a text field had the keyboard in the separate Mix window when it last drew. egui
     /// keeps keyboard focus per window, so the main window's `text_edit_focused` can't see it,
     /// and the macOS menu bar needs to. Counts only while Mix is in its own window.
     pub text_focused_in_other_window: bool,
     pub(crate) video_window: video_window::SeparateState,
+    pub(crate) native_plugins: panels::plugin_native::NativeWindows,
     /// The first PRE value per changed send, to speak only its final state on the next focused draw.
     pending_send_pre_fader: HashMap<(TrackId, usize), bool>,
     /// The document a Move Song Start that lost changes left behind: its changes-lost warning on the status line tells

@@ -650,12 +650,13 @@ fn toolbar(app: &mut SoundApp, ui: &mut Ui, t: &Tokens, asks: &mut Vec<Ask>) {
                         asks.push(Ask::RemoveFolder(format.to_string(), path.clone()));
                     }
                 }
+                let mut choose = None;
                 crate::widgets::menu_with_a_field(ui, crate::localization::text("Add folder…"), |ui| {
                     if app.services.pick_folder.is_some() {
                         for f in ["clap", "vst3"] {
                             let label = crate::localized_format!("{format} folder…", format = crate::localization::text(format_label(f)));
                             if ui.action(label).clicked() {
-                                asks.push(Ask::PickFolder(f.to_string()));
+                                choose = Some(f);
                                 ui.close();
                             }
                         }
@@ -676,6 +677,13 @@ fn toolbar(app: &mut SoundApp, ui: &mut Ui, t: &Tokens, asks: &mut Vec<Ask>) {
                         });
                     }
                 });
+                // Asked for outside the menu, which is closed by the time the folder chooser opens.
+                for f in ["clap", "vst3"] {
+                    let key = egui::Id::unique(("plugins.add_folder", f));
+                    if crate::panels::plugin_native::file_dialog_due(app, ui.ctx(), key, choose == Some(f)) {
+                        asks.push(Ask::PickFolder(f.to_string()));
+                    }
+                }
             });
         });
         group(ui, t, "Scan", |ui| {
