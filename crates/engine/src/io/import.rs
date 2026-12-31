@@ -1606,16 +1606,60 @@ fn same_movie(movie: &soundcraft_model::VideoSource, path: &Path) -> bool {
     }
     let Ok(file) = super::open_read(path) else { return false };
     let Ok(found) = soundcraft_video::Movie::open_source(Arc::new(file)) else { return false };
-    let found = found.info();
+    same_picture(movie, found.info())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn same_picture(movie: &soundcraft_model::VideoSource, found: &soundcraft_video::MovieInfo) -> bool {
+    let long = |secs: f64| (secs - movie.duration).abs() < 0.5 / movie.frame_rate;
     (found.width, found.height) == (movie.width, movie.height)
-        && (found.frame_rate - movie.frame_rate).abs() < movie.frame_rate * 0.0005
-        && (found.duration - movie.duration).abs() < 0.5 / movie.frame_rate
+        // A file that counts in 1/600 s gives 24 for 23.976, 0.1 % more. The length tells a real 24 from it.
+        && (found.frame_rate - movie.frame_rate).abs() < movie.frame_rate * 0.002
+        // macOS holds the last picture of an H.264 copy for some frames, as many as it reorders. Counting the pictures
+        // leaves that out.
+        && (long(found.duration) || long(found.frame_count as f64 / found.frame_rate))
 }
 
 /// The browser has no files beside a session.
 #[cfg(target_arch = "wasm32")]
 fn same_movie(_: &soundcraft_model::VideoSource, _: &Path) -> bool {
     true
+}
+
+#[cfg(test)]
+mod movie_tests {
+    use super::*;
+
+    /// A converted copy can measure a little differently and is still the same movie. Another cut, or the film at 24
+    /// frames a second instead of 23.976, is not.
+    #[test]
+    fn a_copy_that_measures_a_little_differently_is_the_same_movie() {
+        // One minute at 23.976.
+        let film = 24_000.0 / 1_001.0;
+        let mut found = soundcraft_video::probe(&soundcraft_video::synth::h264_mp4(30, 10).unwrap()).unwrap();
+        (found.frame_rate, found.frame_count, found.duration) = (film, 1_440, 1_440.0 / film);
+        let movie = soundcraft_model::VideoSource {
+            id: SourceId(1),
+            name: "picture".into(),
+            path: "picture.mov".into(),
+            width: found.width,
+            height: found.height,
+            frame_rate: found.frame_rate,
+            duration: found.duration,
+            codec: "prores".into(),
+            offline: None,
+        };
+        let with = |frame_rate: f64, frame_count: usize, duration: f64| {
+            let mut copy = found.clone();
+            (copy.frame_rate, copy.frame_count, copy.duration) = (frame_rate, frame_count, duration);
+            same_picture(&movie, &copy)
+        };
+        assert!(with(film, 1_440, found.duration));
+        assert!(with(24.0, 1_440, found.duration), "counted in 1/600 s, the rate reads as 24");
+        assert!(with(film, 1_440, found.duration + 2.0 / film), "the last picture is held for two more frames");
+        assert!(!with(film, 1_441, 1_441.0 / film), "one frame longer");
+        assert!(!with(24.0, 1_440, 60.0), "the same film at 24");
+    }
 }
 
 #[cfg(test)]
