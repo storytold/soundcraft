@@ -161,6 +161,10 @@ pub fn start(app: &mut SoundApp, ctx: &egui::Context, params: &Value) -> Result<
     if app.track_bounce.is_some() {
         return Err(text("A Track Bounce is already running.").into());
     }
+    // The dialog comes here without `run`, which does the same for the command: a take still in its
+    // tail, or being finished, is placed first. The preview didn't have it then, and is made again.
+    app.settle_take_tail();
+    app.finish_waiting_pass();
     let job = soundcraft_engine::cmd::track_bounce_job(&app.engine, params).map_err(|error| crate::localization::error_text(&error.to_string()))?;
     #[cfg(target_arch = "wasm32")]
     finish(app, Ok(job.deliver(|| false).map_err(|error| crate::localization::error_text(&error.to_string()))?));
