@@ -1435,7 +1435,19 @@ pub fn open_streamed_mono(
     read: impl Fn(u64, usize) -> Result<Vec<f32>, String> + Send + Sync + 'static,
     keep: Option<Keep<'_>>,
 ) -> Result<Arc<SourceAudio>, String> {
-    register(path, rate, 1, Backing::Mono(Box::new(read)), None, frames, Scan { stop: &|| false, keep, recorded: None })?
+    open_streamed_mono_until(path, rate, frames, read, keep, &|| false)
+}
+
+/// [`open_streamed_mono`], giving up as [`open_streamed_until`] does.
+pub fn open_streamed_mono_until(
+    path: &Path,
+    rate: u32,
+    frames: u64,
+    read: impl Fn(u64, usize) -> Result<Vec<f32>, String> + Send + Sync + 'static,
+    keep: Option<Keep<'_>>,
+    stop: &dyn Fn() -> bool,
+) -> Result<Arc<SourceAudio>, String> {
+    register(path, rate, 1, Backing::Mono(Box::new(read)), None, frames, Scan { stop, keep, recorded: None })?
         .ok_or_else(|| "could not start playback from disk".to_string())
 }
 
