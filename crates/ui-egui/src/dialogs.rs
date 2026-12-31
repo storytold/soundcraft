@@ -1690,7 +1690,14 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
             && !popup_open
             && (crate::framework::escape_pressed(ctx)
                 || !first_frame
-                    && matches!(&d, Dialog::PathPrompt { .. } | Dialog::Bounce { .. } | Dialog::Loop(_) | Dialog::StripSilenceRename { .. })
+                    && matches!(
+                        &d,
+                        Dialog::PathPrompt { .. }
+                            | Dialog::Bounce { .. }
+                            | Dialog::AafExport(_)
+                            | Dialog::Loop(_)
+                            | Dialog::StripSilenceRename { .. }
+                    )
                     && crate::widgets::fresh_press(ctx, |key, mods| key == egui::Key::Escape && mods.is_none()));
         // Escape owns the whole frame: no focused button or other control may act first.
         if esc {
@@ -2032,7 +2039,7 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
                     });
                 }
             }
-            Dialog::AafExport(form) => action = form.show(app, ui, enter),
+            Dialog::AafExport(form) => action = form.show(app, ui, enter, first_frame),
             Dialog::AafExported(done) => keep &= !done.show(ui, enter),
         }
     };
