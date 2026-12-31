@@ -48,11 +48,12 @@ fn frame_limit(name: &str, ratio: f64, semitones: f32, sr: f64, to: u32, selecti
 /// Process each target clip's audio and replace the clip with one backed by a new source.
 fn process(e: &mut Engine, p: &Value) -> Result<Value> {
     let name = str_param(p, "process").or_else(|| str_param(p, "plugin")).ok_or_else(|| bad("audiosuite.process", "`process` required"))?.to_string();
-    let params: Vec<(String, f32)> = p
+    let mut params: Vec<(String, f32)> = p
         .get("params")
         .and_then(Value::as_object)
         .map(|o| o.iter().filter_map(|(k, v)| v.as_f64().filter(|x| x.is_finite()).map(|x| (k.clone(), x as f32))).collect())
         .unwrap_or_default();
+    params.extend(soundcraft_dsp::linked_sides(&name, &params, |_| None));
     let get = |k: &str, d: f32| params.iter().find(|(n, _)| n == k).map_or(d, |(_, v)| *v);
     let known = soundcraft_dsp::plugin_info(&name).is_some()
         || matches!(
@@ -654,6 +655,30 @@ mod tests {
             let apart = play(&e).iter().zip(&inserted).flat_map(|(a, b)| a.iter().zip(b)).fold(0.0f32, |m, (a, b)| m.max((a - b).abs()));
             assert!(apart < 1e-3, "link {link}, {tempo} bpm, {beats}/4: {apart}");
         }
+    }
+
+    #[test]
+    fn a_delay_follows_the_songs_tempo_and_its_own_link() {
+        let echo = |bpm: f64, params: Value| {
+            let mut s = Session::default();
+            s.tempo.set_tempo(0, bpm).unwrap();
+            let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, Some("Click"));
+            let mut click = vec![0.0; 48_000];
+            click[0] = 0.5;
+            let src = crate::io::add_source(&mut s, "click", AudioBuffer { sample_rate: 48_000, channels: vec![click] }, None, FileFormat::Wav);
+            let id = s.new_clip_id();
+            crate::edit::place_clip(&mut s, t, Clip::audio(id, "click", src, 0, 0, 48_000));
+            let mut e = Engine::new(s);
+            e.execute("audiosuite.process", &json!({"process": "mod_delay", "params": params, "clips": [id.0]})).unwrap();
+            let clip = e.session().tracks[0].clips()[0].clone();
+            let out = soundcraft_mix::render_clips(e.session(), t, clip.range());
+            out[0].iter().enumerate().max_by(|a, b| a.1.abs().total_cmp(&b.1.abs())).unwrap().0
+        };
+        let eighth = json!({"note": 4, "sync": 1, "mix": 100, "lpf": 20_000});
+        let (slow, fast) = (echo(90.0, eighth.clone()), echo(180.0, eighth));
+        assert!(fast > 0 && slow.abs_diff(2 * fast) <= 4, "an eighth at 90 bpm {slow}, at 180 bpm {fast}");
+        let right = echo(120.0, json!({"right_time": 500, "right_mix": 100}));
+        assert!(right.abs_diff(24_000) <= 4, "the right side's time counts for both while linked: {right}");
     }
 
     #[test]
