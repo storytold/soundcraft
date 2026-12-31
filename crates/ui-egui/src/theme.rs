@@ -160,6 +160,8 @@ pub struct Tokens {
     pub tempo_ruler: Color32,
     pub meter_ruler: Color32,
     pub marker_ruler: Color32,
+    /// The rulers' own colours: the tempo flags, the tempo graph and the chords row (see [`RulerColours`]).
+    pub rulers: RulerColours,
     pub playlist_bg: Color32,
     pub playlist_alt: Color32,
     pub grid_line: Color32,
@@ -282,6 +284,32 @@ pub struct Tokens {
     /// EQ 7-Band's bands, low to high: a band's circle and area on the graph and its knobs are one colour. `text_on`
     /// gives the text on them.
     pub eq_bands: [Color32; 7],
+}
+
+/// The colours of the rulers that keep a look of their own.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RulerColours {
+    /// The flag at each tempo change on the tempo ruler.
+    pub tempo_flag: Color32,
+    /// The tempo graph's ground, its line and points, and the tempos at its top and bottom.
+    pub tempo_graph: Color32,
+    pub tempo_graph_line: Color32,
+    pub tempo_graph_text: Color32,
+    /// The chords row's ground.
+    pub chords: Color32,
+}
+
+impl RulerColours {
+    pub const DARK: RulerColours = RulerColours {
+        tempo_flag: Color32::from_rgb(220, 60, 50),
+        tempo_graph: Color32::from_rgb(24, 40, 32),
+        tempo_graph_line: Color32::from_rgb(140, 230, 160),
+        tempo_graph_text: Color32::from_rgb(120, 160, 130),
+        chords: Color32::from_rgb(40, 56, 60),
+    };
+
+    /// The same as Dark: these rows are dark in both modes.
+    pub const LIGHT: RulerColours = Self::DARK;
 }
 
 /// Hues for the MIDI Editor's notes, ordered so that neighbours differ, on the dark roll.
@@ -565,6 +593,7 @@ impl Tokens {
         tempo_ruler: Color32::from_rgb(38, 100, 66),
         meter_ruler: Color32::from_rgb(36, 94, 122),
         marker_ruler: Color32::from_rgb(46, 46, 48),
+        rulers: RulerColours::DARK,
         playlist_bg: Color32::from_rgb(36, 36, 37),
         playlist_alt: Color32::from_rgb(40, 40, 41),
         grid_line: Color32::from_rgb(52, 52, 54),
@@ -709,6 +738,7 @@ impl Tokens {
         tempo_ruler: Color32::from_rgb(92, 156, 112),
         meter_ruler: Color32::from_rgb(80, 144, 172),
         marker_ruler: Color32::from_rgb(186, 189, 194),
+        rulers: RulerColours::LIGHT,
         playlist_bg: Color32::from_rgb(210, 212, 216),
         playlist_alt: Color32::from_rgb(202, 204, 208),
         grid_line: Color32::from_rgb(188, 191, 196),
@@ -2023,6 +2053,7 @@ mod tests {
                 ("an active counter key", t.mode_on_text, t.mode_on),
                 ("an idle counter key", t.mode_off_text, t.counter_off),
                 ("the tempo ruler", t.text, t.tempo_ruler),
+                ("the tempo graph", t.rulers.tempo_graph_text, t.rulers.tempo_graph),
                 ("the meter ruler", t.text, t.meter_ruler),
                 ("a ruler's name", t.ruler_text, t.panel_bg),
                 ("a ruler's numbers", t.ruler_text, t.ruler_bg),
