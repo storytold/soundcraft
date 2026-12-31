@@ -304,3 +304,48 @@ fn apply_in_humanize_popup_keeps_a_button_frame_and_dims_while_disabled() {
         );
     }
 }
+
+/// Framed Craft buttons inside the Humanize popup answer Tab, Shift+Tab and Enter, and a held Enter
+/// repeat only activates once.
+#[test]
+fn the_buttons_of_the_humanize_popup_answer_tab_and_enter() {
+    let (mut h, clip) = harness();
+    let before = notes(&mut h, &clip);
+
+    h.get_by_role_and_label(Role::Button, "Humanize…").focus();
+    h.run_steps(2);
+    h.key_press(Key::Enter);
+    h.run_steps(3);
+    assert!(h.get_by_role_and_label(Role::Slider, "Velocity").is_focused(), "opening the popup moves focus into it");
+
+    h.get_by_role_and_label(Role::Button, "Apply").focus();
+    h.run_steps(2);
+    assert!(h.get_by_role_and_label(Role::Button, "Apply").is_focused(), "Apply took focus");
+
+    h.key_press(Key::Tab);
+    h.run_steps(2);
+    assert!(h.get_by_role_and_label(Role::Button, "New Variation").is_focused(), "Tab moves from Apply to New Variation");
+
+    let seed = h.state().ops.humanize_seed;
+    h.key_down(Key::Enter);
+    h.run_steps(2);
+    assert_eq!(h.state().ops.humanize_seed, seed.wrapping_add(1), "Enter presses New Variation once");
+    assert!(h.get_by_role_and_label(Role::Button, "New Variation").is_focused(), "New Variation keeps focus while popup stays open");
+
+    h.event(egui::Event::Key { key: Key::Enter, physical_key: None, pressed: true, repeat: true, modifiers: egui::Modifiers::NONE });
+    h.run_steps(2);
+    assert_eq!(h.state().ops.humanize_seed, seed.wrapping_add(1), "a held Enter repeat must not press New Variation again");
+    h.key_up(Key::Enter);
+    h.run_steps(2);
+
+    h.key_press_modifiers(egui::Modifiers::SHIFT, Key::Tab);
+    h.run_steps(2);
+    assert!(h.get_by_role_and_label(Role::Button, "Apply").is_focused(), "Shift+Tab moves back from New Variation to Apply");
+
+    h.key_press(Key::Enter);
+    h.run_steps(3);
+    let after = notes(&mut h, &clip);
+    assert!([61, 63].iter().any(|&p| by_pitch(&after, p) != by_pitch(&before, p)), "Enter on Apply humanized the selected notes");
+    assert!(h.query_by_role_and_label(Role::Button, "Apply").is_none(), "Enter on Apply closed the popup");
+    assert!(h.get_by_role_and_label(Role::Button, "Humanize…").is_focused(), "closing returned focus to Humanize…");
+}

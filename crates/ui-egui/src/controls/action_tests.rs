@@ -450,3 +450,76 @@ fn formatted_choice_and_action_truncate_with_ellipsis_in_a_narrow_cell() {
     }
     crate::theme::apply(&ctx, false);
 }
+
+#[test]
+fn popup_actions_and_choices_answer_tab_and_fresh_enter_only_when_enabled() {
+    use egui::accesskit::Role;
+    use egui::{Event, Key, Modifiers};
+    use egui_kittest::{Harness, kittest::Queryable as _};
+
+    #[derive(Default)]
+    struct State {
+        toggled: u32,
+        clicked: u32,
+        disabled_clicked: u32,
+        chosen: bool,
+        blocked_id: Option<egui::Id>,
+    }
+
+    let mut h = Harness::builder().with_context_setup(crate::framework::install_headless).with_size(vec2(320.0, 200.0)).build_ui_state(
+        |ui, state: &mut State| {
+            let trigger = ui.action("Open");
+            let popup_id = egui::Popup::default_response_id(&trigger);
+            egui::Popup::open_id(ui.ctx(), popup_id);
+            egui::Popup::from_response(&trigger).open_memory(None).show(|ui| {
+                if ui.choice(state.chosen, "Choice").clicked() {
+                    state.chosen = !state.chosen;
+                    state.toggled += 1;
+                }
+                if ui.action("Confirm").clicked() {
+                    state.clicked += 1;
+                }
+                let blocked = ui.add_enabled_control(false, Action::new("Blocked"));
+                state.blocked_id = Some(blocked.id);
+                if blocked.clicked() {
+                    state.disabled_clicked += 1;
+                }
+            });
+        },
+        State::default(),
+    );
+    h.run_steps(3);
+
+    h.get_by_role_and_label(Role::Button, "Choice").focus();
+    h.run_steps(2);
+    assert!(h.get_by_role_and_label(Role::Button, "Choice").is_focused());
+
+    // Enter activates ToggleButton once; held repeat does not.
+    h.key_down(Key::Enter);
+    h.run_steps(2);
+    assert_eq!(h.state().toggled, 1);
+    assert!(h.state().chosen);
+    h.event(Event::Key { key: Key::Enter, physical_key: None, pressed: true, repeat: true, modifiers: Modifiers::NONE });
+    h.run_steps(2);
+    assert_eq!(h.state().toggled, 1);
+    h.key_up(Key::Enter);
+    h.run_steps(2);
+
+    // Tab moves from ToggleButton to Button, Enter activates Button once, Shift+Tab returns.
+    h.key_press(Key::Tab);
+    h.run_steps(2);
+    assert!(h.get_by_role_and_label(Role::Button, "Confirm").is_focused());
+    h.key_press(Key::Enter);
+    h.run_steps(2);
+    assert_eq!(h.state().clicked, 1);
+    h.key_press_modifiers(Modifiers::SHIFT, Key::Tab);
+    h.run_steps(2);
+    assert!(h.get_by_role_and_label(Role::Button, "Choice").is_focused());
+
+    // A disabled action inside a popup must not activate on Enter even if focus targets its id.
+    let blocked_id = h.state().blocked_id.unwrap();
+    h.ctx.memory_mut(|m| m.request_focus(blocked_id));
+    h.key_press(Key::Enter);
+    h.run_steps(2);
+    assert_eq!(h.state().disabled_clicked, 0);
+}

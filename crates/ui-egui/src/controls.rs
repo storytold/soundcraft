@@ -414,6 +414,58 @@ fn is_menu_list(ui: &Ui) -> bool {
             && ui.visuals().widgets.inactive.bg_stroke == egui::Stroke::NONE)
 }
 
+/// While a host egui popup is open, Craft leaves Tab and plain Enter to egui (`keys/input.rs`)
+/// and clears egui's focus direction whenever focus sits on a Craft control (`focus::begin`).
+/// Restore egui's focus move before the Craft control registers with `interested_in_focus`,
+/// and return whether a fresh plain Enter should activate this enabled control.
+fn popup_focus_keys(ui: &Ui, id: egui::Id, menu: bool) -> bool {
+    if !egui::Popup::is_any_open(ui.ctx()) || !ui.memory(|m| m.has_focus(id)) {
+        return false;
+    }
+    let mut direction = None;
+    let mut enter = false;
+    let mut read = |event: &egui::Event, repeated: bool| {
+        let egui::Event::Key { key, pressed: true, repeat, modifiers, .. } = event else {
+            return;
+        };
+        if modifiers.is_none() {
+            match key {
+                egui::Key::Tab => direction = Some(egui::FocusDirection::Next),
+                egui::Key::ArrowDown if menu => direction = Some(egui::FocusDirection::Down),
+                egui::Key::ArrowUp if menu => direction = Some(egui::FocusDirection::Up),
+                egui::Key::Enter if !repeat && !repeated => enter = true,
+                _ => {}
+            }
+        } else if *key == egui::Key::Tab && modifiers.shift_only() {
+            direction = Some(egui::FocusDirection::Previous);
+        }
+    };
+    let events = craft_ui::runtime::keys::pass_events(ui.ctx());
+    if events.is_empty() {
+        ui.input(|input| {
+            for event in &input.events {
+                read(event, false);
+            }
+        });
+    } else {
+        for (place, event) in &events {
+            let repeated = craft_ui::runtime::keys::key_repeat_at(ui.ctx(), *place) == Some(true);
+            read(event, repeated);
+        }
+    }
+    if let Some(direction) = direction {
+        ui.memory_mut(|m| m.move_focus(direction));
+        ui.ctx().request_repaint();
+    }
+    enter && ui.is_enabled()
+}
+
+fn mark_clicked_if(response: &mut Response, activated: bool) {
+    if response.enabled() && activated && !response.clicked() {
+        response.flags.insert(egui::response::Flags::FAKE_PRIMARY_CLICKED);
+    }
+}
+
 impl Widget for Action {
     fn ui(self, ui: &mut Ui) -> Response {
         self.show_in(ui, None)
@@ -524,7 +576,8 @@ impl Action {
             });
             return response;
         }
-        if menu {
+        let popup_enter = popup_focus_keys(ui, id, menu);
+        let mut response = if menu {
             let mut item = MenuItem::new(craft_keymap::mnemonic::literal(&label)).id(id).no_icon(true);
             if let Some(key) = self.key {
                 item = item.shortcut(key.text().to_owned());
@@ -532,14 +585,6 @@ impl Action {
             if let Some(selected) = self.selected {
                 item = item.entry_checked(selected);
             }
-            // The host popup can give a shortcut row focus before Craft
-            // establishes a menu navigation scope.
-            let keyed = ui.is_enabled()
-                && ui.memory(|m| m.has_focus(id))
-                && craft_ui::runtime::keys::pass_events(ui.ctx()).iter().any(|(_, event)| {
-                    matches!(event,
-                    egui::Event::Key{key:egui::Key::Enter | egui::Key::Space, pressed:true,repeat:false,modifiers,..} if modifiers.is_none())
-                });
             if formatted {
                 let ink = if ui.is_enabled() { ui.visuals().text_color() } else { disabled_text_color(ui) };
                 let face = craft_ui::primitives::FacePaint::new(id.value(), move |cx, area| {
@@ -550,9 +595,7 @@ impl Action {
             }
             let output = shortcut_row(ui, item, rect);
             let mut response = output.response;
-            if response.enabled() && (output.ran || keyed) && !response.clicked() {
-                response.flags.insert(egui::response::Flags::FAKE_PRIMARY_CLICKED);
-            }
+            mark_clicked_if(&mut response, output.ran);
             response
         } else if let Some(selected) = self.selected {
             // Preferences uses the application selection colours. Keep the toggle's
@@ -611,7 +654,9 @@ impl Action {
             }
             response.rect = rect;
             response
-        }
+        };
+        mark_clicked_if(&mut response, popup_enter);
+        response
     }
 }
 type PickerRows = std::sync::Arc<std::sync::Mutex<PickerFocus>>;

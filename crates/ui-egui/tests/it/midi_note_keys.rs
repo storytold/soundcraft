@@ -704,3 +704,65 @@ fn a_cut_event_of_keys_given_to_a_command_leaves_the_notes_alone() {
     assert!(h.state().ui.show_shortcuts, "the command runs");
     assert_eq!(notes(&clip(&h).0), notes(&before));
 }
+
+/// Arrows and Tab walk through every enabled row of the Shift+F10 note menu, across rows both with
+/// and without shortcut text, and Enter activates whichever row is focused.
+#[test]
+fn the_arrows_and_tab_go_through_the_keyboards_note_menu() {
+    let mut h = harness();
+    let before = notes(&clip(&h).0).len();
+    press(&mut h, Key::F10, Modifiers::SHIFT);
+    h.run_steps(3);
+    assert!(h.get_by_label_contains("Cut").is_focused(), "menu opens on Cut");
+
+    press(&mut h, Key::ArrowDown, Modifiers::NONE);
+    h.run_steps(2);
+    assert!(h.get_by_label_contains("Copy").is_focused(), "ArrowDown moves Cut -> Copy");
+
+    press(&mut h, Key::ArrowDown, Modifiers::NONE);
+    h.run_steps(2);
+    assert!(h.get_by_label_contains("Duplicate").is_focused(), "ArrowDown skips disabled Paste Here -> Duplicate");
+
+    press(&mut h, Key::Tab, Modifiers::NONE);
+    h.run_steps(2);
+    assert!(h.get_by_label("Delete").is_focused(), "Tab moves Duplicate (shortcut) -> Delete (no shortcut)");
+
+    press(&mut h, Key::Tab, Modifiers::NONE);
+    h.run_steps(2);
+    assert!(h.get_by_label_contains("Split Here").is_focused(), "Tab moves Delete (no shortcut) -> Split Here (shortcut)");
+
+    press(&mut h, Key::ArrowDown, Modifiers::NONE);
+    h.run_steps(2);
+    assert!(h.get_by_label("Split on Grid").is_focused(), "ArrowDown moves Split Here -> Split on Grid");
+
+    press(&mut h, Key::ArrowUp, Modifiers::NONE);
+    h.run_steps(2);
+    assert!(h.get_by_label_contains("Split Here").is_focused(), "ArrowUp moves Split on Grid -> Split Here");
+
+    press(&mut h, Key::ArrowUp, Modifiers::NONE);
+    h.run_steps(2);
+    assert!(h.get_by_label("Delete").is_focused(), "ArrowUp moves Split Here -> Delete");
+
+    press(&mut h, Key::Tab, Modifiers::SHIFT);
+    h.run_steps(2);
+    assert!(h.get_by_label_contains("Duplicate").is_focused(), "Shift+Tab moves Delete -> Duplicate");
+
+    press(&mut h, Key::Enter, Modifiers::NONE);
+    h.run_steps(3);
+    assert_eq!(notes(&clip(&h).0).len(), before + 2, "Enter activates the focused shortcut row (Duplicate)");
+    assert!(h.query_by_label_contains("Duplicate").is_none(), "Duplicate closed the menu");
+
+    // Reopen and verify Enter also activates a non-shortcut row reached by keys.
+    press(&mut h, Key::F10, Modifiers::SHIFT);
+    h.run_steps(3);
+    assert!(h.get_by_label_contains("Cut").is_focused());
+    for (key, mods) in [(Key::ArrowDown, Modifiers::NONE), (Key::ArrowDown, Modifiers::NONE), (Key::Tab, Modifiers::NONE)] {
+        press(&mut h, key, mods);
+        h.run_steps(2);
+    }
+    assert!(h.get_by_label("Delete").is_focused(), "reached Delete by keyboard");
+    press(&mut h, Key::Enter, Modifiers::NONE);
+    h.run_steps(3);
+    assert_eq!(notes(&clip(&h).0).len(), before, "Enter activates the focused non-shortcut row (Delete)");
+    assert!(h.query_by_label("Delete").is_none(), "Delete closed the menu");
+}
