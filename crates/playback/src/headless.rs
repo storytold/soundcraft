@@ -460,16 +460,23 @@ mod tests {
 
     #[test]
     fn a_loop_goes_round_and_keeps_every_round() {
-        let (mut e, mut d) = keyboard(|feed| {
+        // The third note ends the recording: on a busy machine a fixed time would end it before that.
+        let stop = StopSwitch::default();
+        let press = stop.clone();
+        let (mut e, d) = keyboard(move |feed| {
             for _ in 0..3 {
                 one_note(Arc::clone(&feed));
             }
+            assert!(press.stop());
         });
+        let mut d = d.stopped_by(stop);
         e.execute("options.loop_record", &json!({"value": true})).unwrap();
         e.execute("edit.select", &json!({"start": 0, "end": 28_800})).unwrap();
-        let r = d.execute(&mut e, "transport.record", &json!({"seconds": 1.7})).unwrap().unwrap();
-        assert!(notes(&e).len() >= 3, "{r}");
+        let r = d.execute(&mut e, "transport.record", &json!({"seconds": 60})).unwrap().unwrap();
+        assert!(notes(&e).len() >= 3, "{r}: {:?}", notes(&e));
         assert_eq!(e.session().tracks[0].clips()[0].range().end, 28_800);
+        // Its `seconds` end a loop too.
+        keyboard(|_| {}).1.execute(&mut e, "transport.record", &json!({"seconds": 0.1})).unwrap().unwrap();
     }
 
     #[test]
