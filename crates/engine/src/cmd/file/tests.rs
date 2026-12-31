@@ -1864,7 +1864,7 @@ fn import_of_a_damaged_flac_keeps_its_length_and_warns() {
         std::fs::write(&path, bytes).unwrap();
         let mut e = Engine::default();
         let read = e.execute("file.import_audio", &json!({"path": path})).unwrap();
-        e.offer_import(crate::io::decode_import(&path, e.session().sample_rate.hz(), crate::SrcQuality::Better).unwrap());
+        e.offer_import(crate::io::decode_import(&path, e.session().sample_rate.hz(), crate::SrcQuality::Better, u64::MAX).unwrap());
         let offered = e.execute("file.import_audio", &json!({"path": path})).unwrap();
         let mut results = vec![("read", read), ("offered", offered)];
         if cfg!(any(unix, windows)) {
@@ -1896,20 +1896,23 @@ fn warns_damaged(r: &Value, name: &str) -> bool {
 }
 
 /// Issue #550: a damaged file decoded a block at a time still warns, whether it is held in memory
-/// (it does not say how long it is) or converted to a file played from disk (too long to hold).
+/// (it does not say how long it is) or converted to a file played from disk (too long to hold, or
+/// the session has no room left for it).
 #[test]
 fn a_damaged_file_decoded_a_block_at_a_time_warns() {
     let dir = fresh_dir("import-damaged-streamed");
     let large = large_in(&dir);
     let held = unknown_length_flac(&dir, "stream.flac");
     let long = tone_flac(&dir, "long.flac");
-    for path in [&held, &long] {
+    let no_room = tone_flac(&dir, "no-room.flac");
+    for path in [&held, &long, &no_room] {
         let rate = 48_000;
-        let intact = crate::io::decode_import(path, rate, crate::SrcQuality::Better).unwrap().frames();
+        let intact = crate::io::decode_import(path, rate, crate::SrcQuality::Better, u64::MAX).unwrap().frames();
         damage(path);
         let _limit = (path == &long).then(|| crate::io::ImportLimit::set(10_000));
-        let d = crate::io::decode_import_into(path, rate, crate::SrcQuality::Better, Some(&large)).unwrap();
-        assert_eq!(soundcraft_mix::streamed(&d.audio).is_some(), path == &long, "{path}");
+        let room = if path == &no_room { 1_000 } else { u64::MAX };
+        let d = crate::io::decode_import_into(path, rate, crate::SrcQuality::Better, room, Some(&large)).unwrap();
+        assert_eq!(soundcraft_mix::streamed(&d.audio).is_some(), path != &held, "{path}");
         assert_eq!(d.frames(), intact, "{path}: the lost audio is silence, not missing");
         let mut e = Engine::default();
         e.offer_import(d);
@@ -1936,7 +1939,7 @@ fn a_damaged_file_warns_copied_into_a_media_folder_and_imported_from_bytes() {
         let r = e.execute("file.import_audio", &json!({"path": flac, "media_folder": media})).unwrap();
         assert!(warns_damaged(&r, "take.flac"), "copied: {r}");
         // Decoded by the app's worker thread first, then placed.
-        let d = crate::io::decode_into(&flac, 48_000, crate::SrcQuality::Better, &e.media_catalog, &media).unwrap();
+        let d = crate::io::decode_into(&flac, 48_000, crate::SrcQuality::Better, u64::MAX, &e.media_catalog, &media).unwrap();
         e.offer_import(d);
         let r = e.execute("file.import_audio", &json!({"path": flac, "media_folder": media})).unwrap();
         assert!(warns_damaged(&r, "take.flac"), "copied by the worker: {r}");

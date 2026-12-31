@@ -1258,7 +1258,7 @@ mod tests {
         let ctx = egui::Context::default();
         let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
         let rate = app.engine.session().sample_rate.hz();
-        let decode = |path: &str| soundcraft_engine::io::decode_import(path, rate, soundcraft_engine::SrcQuality::Better).unwrap();
+        let decode = |path: &str| soundcraft_engine::io::decode_import(path, rate, soundcraft_engine::SrcQuality::Better, u64::MAX).unwrap();
         let (damaged, intact) = (damaged_flac("same-step-damaged.flac"), tone_wav("same-step-intact.wav"));
         let (tx, rx) = std::sync::mpsc::channel();
         place(&mut app, json!({"path": damaged}), Prepared::Decoding { rate, rx });
@@ -1290,8 +1290,9 @@ mod tests {
         let ctx = egui::Context::default();
         let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
         let rate = app.engine.session().sample_rate.hz();
-        let ready =
-            |path: &str| Prepared::Ready(Box::new(soundcraft_engine::io::decode_import(path, rate, soundcraft_engine::SrcQuality::Better).unwrap()));
+        let ready = |path: &str| {
+            Prepared::Ready(Box::new(soundcraft_engine::io::decode_import(path, rate, soundcraft_engine::SrcQuality::Better, u64::MAX).unwrap()))
+        };
         let (damaged, intact) = (damaged_flac("ready-damaged.flac"), tone_wav("ready-intact.wav"));
         place(&mut app, json!({"path": damaged}), ready(&damaged));
         assert!(app.ui.status.contains("ready-damaged.flac") && app.ui.status.contains("damaged"), "{}", app.ui.status);
