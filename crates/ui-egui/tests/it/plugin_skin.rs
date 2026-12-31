@@ -1,4 +1,4 @@
-//! The looks of the EQ 7-Band window and the Skin menu that picks them: they change how the window looks, not what is in
+//! The looks of the plugin windows and the Skin menu that picks them: they change how the window looks, not what is in
 //! it, where it is or what it does.
 
 use egui::accesskit::Role;
@@ -14,9 +14,14 @@ const SLOT: usize = 4;
 
 /// An EQ 7-Band's window in `look`, its pictures ready.
 fn harness(look: Look) -> (Harness<'static, SoundApp>, TrackId) {
+    harness_of("eq_7band", look)
+}
+
+/// The window of a `plugin` in `look`, its pictures ready.
+fn harness_of(plugin: &str, look: Look) -> (Harness<'static, SoundApp>, TrackId) {
     let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
     let track = app.engine.session().tracks[0].id;
-    app.engine.execute("mix.insert", &json!({"track": track.0, "slot": SLOT, "plugin": "eq_7band"})).unwrap();
+    app.engine.execute("mix.insert", &json!({"track": track.0, "slot": SLOT, "plugin": plugin})).unwrap();
     app.ui.plugin_windows = vec![(track, SLOT)];
     let mut h =
         Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(vec2(1600.0, 1000.0)).build_ui_state(
@@ -26,7 +31,7 @@ fn harness(look: Look) -> (Harness<'static, SoundApp>, TrackId) {
             },
             app,
         );
-    h.state_mut().run("ui.plugin_skin", json!({"plugin": "eq_7band", "skin": look.id()})).unwrap();
+    h.state_mut().run("ui.plugin_skin", json!({"plugin": plugin, "skin": look.id()})).unwrap();
     // Enough for the window to settle.
     h.run_steps(12);
     // The window is in the stock look until all the pictures are there.
@@ -41,7 +46,7 @@ fn harness(look: Look) -> (Harness<'static, SoundApp>, TrackId) {
 }
 
 fn knobs(h: &Harness<'_, SoundApp>) -> Vec<(String, Rect)> {
-    let title = h.get_by(|n| n.role() == Role::Window && n.label().is_some_and(|l| l.contains("EQ 7-Band")));
+    let title = h.get_by(|n| n.role() == Role::Window && n.label().is_some_and(|l| l.contains("EQ 7-Band") || l.contains("Compressor")));
     title.get_all_by_role(Role::Slider).map(|n| (n.accesskit_node().label().unwrap_or_default(), n.rect())).collect()
 }
 
@@ -60,6 +65,37 @@ fn a_look_keeps_every_control_and_its_work() {
         h.run_steps(2);
         let insert = h.state().engine.session().track(track).unwrap().mixer.inserts[SLOT].clone().unwrap();
         assert_eq!(insert.params.get("low_shelf_type"), Some(&1.0), "{look:?}");
+    }
+}
+
+/// The looks with pictures show the compressor's gain reduction on a needle meter in the curve's place. Everything else
+/// stays where it is and does what it did.
+#[test]
+fn a_look_keeps_the_compressors_controls_and_shows_its_reduction() {
+    let (stock, _) = harness_of("compressor", Look::Stock);
+    let before = knobs(&stock);
+    let curve = stock.get_by_label("Output level by input level").rect();
+    for look in [Look::Flat, Look::Metal, Look::Hardware] {
+        let (mut h, track) = harness_of("compressor", look);
+        assert_eq!(knobs(&h), before, "{look:?}");
+        let limits = |h: &Harness<'_, SoundApp>| {
+            h.state().engine.session().track(track).unwrap().mixer.inserts[SLOT].as_ref().unwrap().params.get("limiter").is_some_and(|on| *on >= 0.5)
+        };
+        for (name, on) in [("On, Limit", true), ("Off, Limit", false)] {
+            h.get_by_label(name).focus();
+            h.run_steps(2);
+            h.key_press(Key::Enter);
+            h.run_steps(2);
+            assert_eq!(limits(&h), on, "{look:?}: {name}");
+        }
+        let needle = h.query_by_role_and_label(Role::Image, "Gain reduction").map(|n| n.rect());
+        assert_eq!(needle, (look != Look::Flat).then_some(curve), "{look:?}");
+        if needle.is_some() {
+            h.state_mut().meters.entry(track).or_default().insert_gr[SLOT] = 9.0;
+            h.step();
+            let says = h.get_by_role_and_label(Role::Image, "Gain reduction").accesskit_node().value().unwrap();
+            assert!(says.starts_with('-') && says != "0.0 dB", "{look:?}: {says}");
+        }
     }
 }
 

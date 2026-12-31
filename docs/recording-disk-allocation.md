@@ -4,7 +4,8 @@ Last updated: 2026-12-29.
 
 `setup.disk_allocation` chooses where new audio takes are written. A per-track setting
 overrides the session setting. Without either setting, takes use `Audio Files` under the
-session folder (or the recovery folder for an unsaved session).
+session folder (or the recovery folder for an unsaved session). A session can keep a
+folder setting on any track. Only audio tracks use it to record take files.
 
 ```json
 {"command":"setup.disk_allocation","params":{"path":"Recorded Audio"}}

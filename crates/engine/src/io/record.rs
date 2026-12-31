@@ -222,6 +222,31 @@ fn publish_take(_: &Path) -> Result<Option<Link>, EngineError> {
     Ok(None)
 }
 
+/// Takes that got their names in their Media Folder ahead of being placed ([`publish_takes`]).
+#[derive(Default)]
+pub struct PublishedTakes {
+    /// By the names they were recorded under.
+    links: std::collections::HashMap<PathBuf, Result<Option<Link>, EngineError>>,
+    /// The files whose headers couldn't be brought up to date before that.
+    not_covered: Vec<Unread>,
+}
+
+/// Gives `takes`, recorded as `plan` says into a session at `session_rate`, their names in their
+/// Media Folder, which reads each of those files whole for its digest: slow for a long take, so an
+/// app does it off its UI thread and hands the result to [`finish_recording_published`]. Other
+/// takes are left as they are.
+pub fn publish_takes(plan: &Recording, takes: &[(TrackId, PathBuf)], session_rate: u32) -> PublishedTakes {
+    // A file's name goes by all it holds: a header left short is brought up to date first.
+    let not_covered = cover_unfinished(plan, takes, session_rate);
+    PublishedTakes { links: takes.iter().map(|(_, path)| (path.clone(), publish_take(path))).collect(), not_covered }
+}
+
+/// How many bytes [`publish_takes`] has to read for `takes`.
+pub fn bytes_to_publish(takes: &[(TrackId, PathBuf)]) -> u64 {
+    let managed = takes.iter().filter(|(_, path)| take_file(path).1);
+    managed.filter_map(|(_, path)| super::file_stamp(path).ok().flatten()).map(|(len, _)| len).sum()
+}
+
 /// The most samples (frames × channels) one take file recorded at `rate` holds in a session at
 /// `session_rate`, so that each file can be placed and the saved session opened again: no more
 /// than an import ([`MAX_IMPORT_SAMPLES`]), and, when the take is converted to the session's rate,
@@ -288,7 +313,7 @@ struct PlacedTake {
 /// that places no clip (a loop take stopped before the middle of its first pass, or one whose file
 /// could not be read) adds no step.
 pub fn place_recording(e: &mut Engine, plan: &Recording, takes: Vec<(TrackId, PathBuf)>) -> PlacedRecording {
-    let mut placed = add_recording_in(e, plan, takes, &[], Ended::Stopped).recording();
+    let mut placed = add_recording_in(e, plan, takes, &[], Ended::Stopped, PublishedTakes::default()).recording();
     add_loop_playlists(e, &mut placed);
     placed
 }
@@ -350,7 +375,7 @@ pub(crate) fn place_recording_reporting(
     stopped: bool,
 ) -> (Vec<soundcraft_model::ClipId>, Vec<Unread>) {
     let ended = if stopped { Ended::Stopped } else { Ended::CutOff };
-    let mut placed = add_recording_in(e, plan, takes, placed, ended);
+    let mut placed = add_recording_in(e, plan, takes, placed, ended, PublishedTakes::default());
     let unread = std::mem::take(&mut placed.unread);
     let mut placed = placed.recording();
     add_loop_playlists(e, &mut placed);
@@ -379,7 +404,7 @@ pub fn finish_recording(e: &mut Engine, plan: &Recording, takes: Vec<(TrackId, P
 /// nor one whose file was deleted from its connected Media Folder
 /// ([`deleted_from_connected_folder`]) while another file of the recording is still there.
 pub fn finish_recording_keeping(e: &mut Engine, plan: &Recording, takes: Vec<(TrackId, PathBuf)>) -> (PlacedRecording, Option<Recording>) {
-    finish_recording_as(e, plan, takes, Ended::Stopped)
+    finish_recording_published(e, plan, takes, false, PublishedTakes::default())
 }
 
 /// [`finish_recording_keeping`] for a pass that something other than a Stop ended: the audio
@@ -387,11 +412,20 @@ pub fn finish_recording_keeping(e: &mut Engine, plan: &Recording, takes: Vec<(Tr
 /// the middle of its first pass is discarded is for a Stop only; here every pass the take reached
 /// is placed, however short, and its files stay. A take cut off in the pre-roll reached none.
 pub fn finish_recording_cut_off(e: &mut Engine, plan: &Recording, takes: Vec<(TrackId, PathBuf)>) -> (PlacedRecording, Option<Recording>) {
-    finish_recording_as(e, plan, takes, Ended::CutOff)
+    finish_recording_published(e, plan, takes, true, PublishedTakes::default())
 }
 
-fn finish_recording_as(e: &mut Engine, plan: &Recording, takes: Vec<(TrackId, PathBuf)>, ended: Ended) -> (PlacedRecording, Option<Recording>) {
-    let (placed, kept, unused) = place_before_cleanup(e, plan, takes, ended);
+/// [`finish_recording_cut_off`] when `cut_off`, else [`finish_recording_keeping`], for takes
+/// [`publish_takes`] was given first: none of those files is read whole here for its digest.
+pub fn finish_recording_published(
+    e: &mut Engine,
+    plan: &Recording,
+    takes: Vec<(TrackId, PathBuf)>,
+    cut_off: bool,
+    published: PublishedTakes,
+) -> (PlacedRecording, Option<Recording>) {
+    let ended = if cut_off { Ended::CutOff } else { Ended::Stopped };
+    let (placed, kept, unused) = place_before_cleanup(e, plan, takes, ended, published);
     for err in delete_takes(e, &unused) {
         log::warn!("recording: couldn't remove the unused take: {err}");
     }
@@ -406,9 +440,13 @@ pub fn place_before_cleanup(
     plan: &Recording,
     takes: Vec<(TrackId, PathBuf)>,
     ended: Ended,
+    mut published: PublishedTakes,
 ) -> (PlacedRecording, Option<Recording>, Vec<PathBuf>) {
-    let not_covered = cover_unfinished(plan, &takes, e.session().sample_rate.hz());
-    let mut placed = add_recording_in(e, plan, takes, &[], ended);
+    // Those files have the names they keep, and their headers were brought up to date before that.
+    let left: Vec<_> = takes.iter().filter(|(_, path)| !published.links.contains_key(path)).cloned().collect();
+    let mut not_covered = std::mem::take(&mut published.not_covered);
+    not_covered.extend(cover_unfinished(plan, &left, e.session().sample_rate.hz()));
+    let mut placed = add_recording_in(e, plan, takes, &[], ended, published);
     for take in not_covered {
         // What a pass or the punch keeps of it isn't known: none of its files is unused for certain.
         placed.unused.retain(|(track, _)| *track != take.track);
@@ -492,7 +530,7 @@ fn cover_unfinished(plan: &Recording, takes: &[(TrackId, PathBuf)], session_rate
 pub fn add_recording(e: &mut Engine, start: Samples, takes: Vec<(TrackId, PathBuf)>, pass: Option<Samples>) -> Vec<soundcraft_model::ClipId> {
     let rate = e.session().sample_rate.hz();
     let plan = Recording { start, pass, punch: None, placement_offset: 0, record_offset: 0, rate, takes: Vec::new(), new_playlists: false };
-    add_recording_in(e, &plan, takes, &[], Ended::Stopped).clips
+    add_recording_in(e, &plan, takes, &[], Ended::Stopped, PublishedTakes::default()).clips
 }
 
 /// What [`add_recording_in`] placed and left.
@@ -544,8 +582,16 @@ impl Placed {
 /// around the punch isn't overwritten; a loop's passes start at it, after any pre-roll. Also tells
 /// which takes nothing was placed from, and which files couldn't be read ([`Placed`]). The files in
 /// `placed` are already in the session ([`place_recording_reporting`]). `ended` says how the pass
-/// ended, which decides whether a partial last loop pass is kept whatever its length.
-fn add_recording_in(e: &mut Engine, plan: &Recording, takes: Vec<(TrackId, PathBuf)>, placed: &[PathBuf], ended: Ended) -> Placed {
+/// ended, which decides whether a partial last loop pass is kept whatever its length. The files in
+/// `published` have their names in their Media Folder already, or were refused one.
+fn add_recording_in(
+    e: &mut Engine,
+    plan: &Recording,
+    takes: Vec<(TrackId, PathBuf)>,
+    placed: &[PathBuf],
+    ended: Ended,
+    mut published: PublishedTakes,
+) -> Placed {
     let Recording { start, pass, punch, new_playlists, .. } = *plan;
     let before = e.session_arc();
     let hz = e.session().sample_rate.hz();
@@ -640,7 +686,10 @@ fn add_recording_in(e: &mut Engine, plan: &Recording, takes: Vec<(TrackId, PathB
             let local = !in_media && home.as_deref().is_some_and(|d| super::session_relative_take(d, &file).is_some());
             // A take that can't be named in its Media Folder is kept like any unsaved audio, read
             // from where it is.
-            let link = publish_take(&path)
+            let link = published
+                .links
+                .remove(&path)
+                .unwrap_or_else(|| publish_take(&path))
                 .and_then(|link| {
                     #[cfg(any(unix, windows))]
                     if !in_media && allocated && !local {
@@ -795,17 +844,15 @@ struct TakeLoad {
     stream: bool,
 }
 
-/// A take file's audio at the session's rate `hz` (converted at `quality`), and whether it was
-/// recorded at another rate.
-fn decode_take(path: &Path, hz: u32, quality: SrcQuality) -> Result<(AudioBuffer, bool), EngineError> {
+/// A take file's audio at the session's rate `hz` (converted at `quality`), and what the file says about itself.
+fn decode_take(path: &Path, hz: u32, quality: SrcQuality) -> Result<(AudioBuffer, craft_audio::AudioInfo), EngineError> {
     let bytes = read_file(path)?;
-    let (_, mut buf) = craft_audio::decode(&bytes, None).map_err(|err| EngineError::Io(format!("{}: {err}", path.display())))?;
-    let resampled = buf.sample_rate != hz && buf.sample_rate > 0;
-    if resampled {
+    let (info, mut buf) = craft_audio::decode(&bytes, None).map_err(|err| EngineError::Io(format!("{}: {err}", path.display())))?;
+    if buf.sample_rate != hz && buf.sample_rate > 0 {
         buf.channels = soundcraft_dsp::offline::resample_with(&buf.channels, buf.sample_rate, hz, quality);
         buf.sample_rate = hz;
     }
-    Ok((buf, resampled))
+    Ok((buf, info))
 }
 
 /// A take file's audio at the session's rate `hz`, and whether it was recorded at another rate.
@@ -822,8 +869,10 @@ fn load_take(path: &Path, hz: u32, load: TakeLoad) -> Result<(Arc<SourceAudio>, 
     {
         return Ok((audio, false));
     }
-    let (buf, resampled) = decode_take(path, hz, load.quality)?;
-    Ok((Arc::new(SourceAudio::new(buf)), resampled))
+    let (buf, info) = decode_take(path, hz, load.quality)?;
+    let audio = Arc::new(SourceAudio::new(buf));
+    super::in_memory::note(&audio, &info, hz);
+    Ok((audio, info.sample_rate != hz && info.sample_rate > 0))
 }
 
 #[cfg(test)]
@@ -1866,6 +1915,28 @@ mod record_tests {
         assert!(plan_takes(&e, dir.path(), 1).is_err());
         e.execute("setup.disk_allocation", &json!({"path":folder})).unwrap();
         assert!(plan_takes(&e, dir.path(), 1).is_ok(), "reselection accepts the current drive");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn undo_and_redo_keep_the_mount_with_its_track_folder() {
+        let root = tempfile::tempdir().unwrap();
+        let mut e = Engine::default();
+        let id = e.execute("track.new", &json!({"name": "Vox", "kind": "audio"})).unwrap()["tracks"][0].as_u64().unwrap();
+        e.execute("setup.disk_allocation", &json!({"track": id, "path": root.path()})).unwrap();
+        // This folder used to be a mount point. Now it is on its parent's disk.
+        let hint = format!("disk.track.{id}.mount=");
+        e.session_mut().edit.flags.retain(|f| !f.starts_with(&hint));
+        e.session_mut().edit.flags.insert(format!("{hint}{}", root.path().display()));
+
+        e.execute("edit.undo", &json!({})).unwrap();
+        assert!(e.session().track(TrackId(id)).is_none());
+        assert!(!e.session().edit.flags.iter().any(|f| f.starts_with(&hint)), "a missing track left its mount in the session");
+        e.execute("edit.redo", &json!({})).unwrap();
+        e.execute("mix.record_arm", &json!({"tracks": [id], "value": true})).unwrap();
+        assert!(plan_takes(&e, root.path(), 1).is_err(), "the restored track must still wait for its drive");
+        e.execute("setup.disk_allocation", &json!({"track": id, "path": null})).unwrap();
+        assert_eq!(plan_takes(&e, root.path(), 1).unwrap()[0].2, root.path().join("Audio Files/Vox_01.wav"));
     }
 
     #[test]
@@ -3654,6 +3725,8 @@ mod record_tests {
         let (src, streamed) = last_take(&e);
         assert!(!streamed && src.unsaved, "{src:?}");
         assert!(src.frames > frames, "converted up to the session's rate: {}", src.frames);
+        let audio = e.session().pool.get(src.id).expect("its audio");
+        assert_eq!(crate::io::noted(audio), Some(crate::io::InMemory::Rate { file: 44_100, session: 48_000 }), "and the report says so");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

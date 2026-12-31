@@ -73,6 +73,7 @@ fn a_unit_that_does_not_fit_is_refused() {
     assert_eq!(param(Unit::Ms).parse("2 dB"), None);
     // A unit is read whole, once: nothing may follow it.
     assert_eq!(param(Unit::Ratio).parse("4:1:1"), None);
+    assert_eq!(["4:1", "4 :1", "4.0 : 1"].map(|text| param(Unit::Ratio).parse(text)), [Some(4.0); 3]);
     assert_eq!(param(Unit::Db).parse("-6 dB dB"), None);
     assert_eq!(param(Unit::Hz).parse("2.5kk"), None);
 }

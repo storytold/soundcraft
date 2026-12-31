@@ -48,6 +48,7 @@ pub use folder_block::BlockDrag;
 pub(crate) use header::arrow;
 #[cfg(test)]
 use header::{header_column, header_selector};
+pub(crate) use input::at_pointer;
 pub use input::{CLIP_FADER_TRAVEL, clip_gain_icon};
 #[cfg(test)]
 use input::{clip_at, fade_midpoint};
@@ -71,6 +72,8 @@ use scroll::{FollowFrame, ScrollFollowMode, centered_scroll, follow_mode_update,
 use scroll::{bar_drag, follow_playhead, follow_zoom_toggle, hscrollbar, scroll_and_zoom, scroll_into_view};
 pub(crate) use scroll::{leave_room_for_gutters, show_stopped};
 pub use scroll::{zoom_toggle, zoom_toggle_to_track_area};
+#[cfg(test)]
+pub(crate) use track_markers::marker_band;
 pub(crate) use track_markers::position_line;
 #[cfg(test)]
 pub(crate) use tracks::track_menu_item_enabled;
@@ -241,7 +244,7 @@ pub(crate) fn main_area(app: &mut SoundApp, ui: &mut Ui) {
     if session.edit.flag("view.ruler.tempo_editor") && session.edit.rulers.iter().any(|ruler| ruler == "tempo") {
         ruler_height_total += ruler_height("tempo_editor");
     }
-    let minimum = vec2(header_width(session, &edit_columns(session)) + 64.0, ruler_height_total + 100.0);
+    let minimum = vec2(header_width(session, &edit_columns(session)) + 64.0, ruler_height_total + COLUMN_TITLES_H + 100.0);
     crate::docking::minimum_body(ui, minimum, |ui| main_area_content(app, ui));
 }
 
@@ -261,8 +264,7 @@ fn edit_rulers(s: &soundcraft_model::Session) -> Vec<String> {
 /// command has just changed.
 pub(crate) fn track_area(s: &soundcraft_model::Session, full: Rect) -> Rect {
     let cols = edit_columns(s);
-    let titles_h = if cols.is_empty() { 0.0 } else { COLUMN_TITLES_H };
-    let rulers_h = edit_rulers(s).iter().map(|r| ruler_height(r)).sum::<f32>() + 6.0 + titles_h;
+    let rulers_h = edit_rulers(s).iter().map(|r| ruler_height(r)).sum::<f32>() + 6.0 + COLUMN_TITLES_H;
     let hscroll_h = 14.0;
     let hw = track_header_width(s) + cols.iter().map(|c| c.3).sum::<f32>();
     Rect::from_min_max(pos2(full.min.x + hw, full.min.y + rulers_h), pos2(full.max.x - 12.0, full.max.y - hscroll_h))
@@ -292,8 +294,8 @@ fn main_area_content(app: &mut SoundApp, ui: &mut Ui) {
     show_stopped(app, ui);
     follow_playhead(app, tl);
     draw_rulers(app, ui, rulers_rect, tl, &rulers);
-    views_button(app, ui, rulers_rect);
     column_titles(ui, app.engine.session(), rulers_rect, &cols, app.ui.insert_slots == crate::mix_window::InsertLayout::List);
+    views_button(app, ui, rulers_rect);
     if let Some(id) = app.edit_scroll_into_view.take() {
         scroll_into_view(app, id, tl.height());
     }
