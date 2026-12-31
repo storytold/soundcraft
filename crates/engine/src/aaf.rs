@@ -72,8 +72,8 @@ pub fn preview(engine: &Engine, path: &str, media_dir: &str, composition: Option
 
 /// Reads the decoded audio of an incoming session's sources into its pool. An import builds and
 /// checks its tracks first and runs this only after the destination's checks pass. It gives up, with
-/// an error, soon after the second argument says to.
-type Decode = Box<dyn FnOnce(&mut Session, &dyn Fn() -> bool) -> Result<()> + Send>;
+/// an error, soon after the second argument says to. Gives what the report has to say of what it read.
+type Decode = Box<dyn FnOnce(&mut Session, &dyn Fn() -> bool) -> Result<Vec<String>> + Send>;
 
 /// How an import places what it brings in.
 struct Placing {
@@ -110,7 +110,8 @@ impl AafImport {
     /// Reads the audio, giving up (with an error) soon after `stopped` says to.
     pub fn run(self, stopped: impl Fn() -> bool) -> Result<AafRead> {
         let Self { params, mut built, decode, roots } = self;
-        crate::file_access::confine(roots.as_ref(), || decode(&mut built.session, &stopped))?;
+        let notes = crate::file_access::confine(roots.as_ref(), || decode(&mut built.session, &stopped))?;
+        built.report.warnings.extend(notes);
         Ok(AafRead { params, built })
     }
 }
@@ -131,7 +132,8 @@ pub fn import_into(engine: &Engine, params: &Value, offered: Option<AafRead>) ->
     }
     let (mut built, decode) = build(engine, params)?;
     let shift = place(engine.session(), &placing, &mut built.session)?;
-    decode(&mut built.session, &|| false)?;
+    let notes = decode(&mut built.session, &|| false)?;
+    built.report.warnings.extend(notes);
     merge(engine.session(), &placing, shift, built)
 }
 
@@ -386,7 +388,7 @@ fn external(engine: &Engine, plan_value: &Value, params: &Value) -> Result<(Impo
                 incoming.pool.insert(src.id, audio);
             }
         }
-        Ok(())
+        Ok(Vec::new())
     });
     Ok((built, decode))
 }

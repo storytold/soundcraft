@@ -352,8 +352,7 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
                 let embedded = preview.as_ref().is_some_and(|p| p["plan"].get("embedded_aaf").is_some());
                 let linked = preview.as_ref().and_then(|p| p["linked"].as_u64()).unwrap_or(0);
                 // A song with audio inside the AAF may have the rest of it in files, which can need another folder.
-                let has_files =
-                    !embedded || preview.as_ref().and_then(|p| p["tracks"].as_array()).is_some_and(|t| t.iter().any(|t| t.get("storage").is_some()));
+                let has_files = !embedded || preview.as_ref().is_some_and(|p| p["separate_files"] == true);
                 // The import that is running was started with what is chosen here; the compatibility report stays readable.
                 ui.horizontal_top(|ui| {
                 crate::controls::enabled_ui(ui, state.importing.is_none(), |ui| {
@@ -680,16 +679,15 @@ mod tests {
             // The window's text fields have no names yet (#2980).
             .with_accessibility_check(false)
             .build_ui_state(|ui, app: &mut SoundApp| show(app, ui.ctx()), app);
-        let mut offered = |track: Value| {
-            let mut track = track;
-            (track["name"], track["channels"], track["clips"]) = (json!("Vocal"), json!(1), json!(1));
+        let mut offered = |separate_files: bool| {
+            let track = json!({"name": "Vocal", "channels": 1, "clips": 1, "importable": false, "problem": "cut short"});
             h.state_mut().aaf_import.selected = vec![true];
-            h.state_mut().aaf_import.preview = Some(json!({"plan": {"embedded_aaf": {}}, "tracks": [track]}));
+            h.state_mut().aaf_import.preview = Some(json!({"plan": {"embedded_aaf": {}}, "separate_files": separate_files, "tracks": [track]}));
             h.run_steps(3);
             h.query_by_label("Choose media folder…").is_some()
         };
-        assert!(!offered(json!({})), "all of it is inside");
-        assert!(offered(json!({"storage": {"embedded": 0, "wav": 1, "mxf": 0, "offline": 1}})));
+        assert!(!offered(false), "all of it is inside");
+        assert!(offered(true), "also when no track can come in");
     }
     /// Import leaves the window working while the audio is read. Stop gives it up; otherwise the tracks come
     /// in once playback has stopped, or not at all when another session was opened meanwhile.

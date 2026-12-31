@@ -2499,6 +2499,9 @@ fn missing_files_never_hold_back_the_audio_inside_the_aaf() {
     assert_eq!(state, [(true, Some(0)), (true, Some(1)), (true, Some(1)), (true, Some(1))], "{p}");
     let report = e.execute("file.import_aaf", &json!({"plan": p["plan"], "media_dir": f.dir, "selected": [0, 1, 2, 3]})).unwrap();
     assert_eq!(report["offline"].as_array().unwrap().len(), 2, "{report}");
+    let notes = |v: &Value| v["warnings"].as_array().unwrap().iter().filter(|w| w.to_string().contains("Clips of ")).cloned().collect::<Vec<_>>();
+    assert!(notes(&report).contains(&json!("Clips of Mxf: 1 in MXF recordings, 1 offline")), "{report}");
+    assert_eq!(notes(&report), notes(&p), "the report says of each track what the preview does");
     let s = e.session();
     assert_eq!(s.tracks.iter().map(|t| t.clips().len()).collect::<Vec<_>>(), [1, 1, 1, 3]);
     let there = |s: &Session, t: usize, c: usize| s.pool.contains(s.tracks[t].clips()[c].source().unwrap());
@@ -2511,6 +2514,81 @@ fn missing_files_never_hold_back_the_audio_inside_the_aaf() {
     let mut back = Engine::default();
     let opened = back.execute("session.open", &session).unwrap();
     assert!(there(back.session(), 1, 0) && there(back.session(), 3, 1), "{opened}");
+}
+
+/// A song none of whose tracks can come in still says that it has separate files, so that another folder can be chosen.
+#[test]
+fn a_song_kept_out_by_a_separate_file_says_that_it_has_some() {
+    use craft_aaf::model::Document;
+    use craft_aaf::time::FrameRate;
+    let f = DocAaf::new();
+    let sources = vec![f.source("Inside", 48_000, true), f.source("Beside.wav", 48_000, false)];
+    let song = sound_composition("Song", FrameRate::FPS_25, vec![cut(0, 0, 10), cut(1, 0, 10)]);
+    f.write(&Document { compositions: vec![song], sources, ..Default::default() });
+    let wav = f.dir.join("Beside.wav");
+    let whole = std::fs::read(&wav).unwrap();
+    std::fs::write(&wav, &whole[..whole.len() / 2]).unwrap();
+    let p = Engine::default().execute("file.preview_aaf", &json!({"path": f.path(), "media_dir": f.dir})).unwrap();
+    assert_eq!((&p["tracks"][0]["importable"], &p["separate_files"]), (&json!(false), &json!(true)), "{p}");
+}
+
+/// What the rest of the song tells of a missing WAV holds also when only some of its tracks are chosen, and through
+/// another missing WAV, whichever comes first in the file.
+#[test]
+fn a_track_the_preview_offers_comes_in_without_the_others() {
+    use craft_aaf::model::{CKind, CTrack, Document};
+    use craft_aaf::time::FrameRate;
+    let f = DocAaf::new();
+    let sources = vec![f.source("Inside", 48_000, true), f.source("Last.wav", 48_000, false), f.source("Between.wav", 48_000, false)];
+    let mut song = sound_composition("Song", FrameRate::FPS_25, vec![cut(0, 0, 10), cut(2, 0, 10)]);
+    for (number, name, items) in [(2, "Two files", vec![cut(2, 0, 10), cut(1, 0, 10)]), (3, "One file", vec![cut(1, 0, 10)])] {
+        song.tracks.push(CTrack { kind: CKind::Sound, name: name.into(), number, channels: 1, items });
+    }
+    f.write(&Document { compositions: vec![song], sources, ..Default::default() });
+    const CHANNELS: u16 = 0x3d07;
+    const PHYSICAL_TRACK: u16 = 0x4804;
+    edit_properties(&f.path(), |props| {
+        let all = props.len();
+        // The audio inside keeps its channels: it has no file name.
+        let linked = props.iter().any(|p| p.0 == 0x2f01);
+        props.retain(|p| p.0 != PHYSICAL_TRACK && !(linked && p.0 == CHANNELS));
+        props.len() < all
+    });
+    for name in ["Last.wav", "Between.wav"] {
+        std::fs::remove_file(f.dir.join(name)).unwrap();
+    }
+    let mut e = Engine::default();
+    let p = e.execute("file.preview_aaf", &json!({"path": f.path(), "media_dir": f.dir})).unwrap();
+    assert!(p["tracks"].as_array().unwrap().iter().all(|t| t["importable"] == json!(true)), "{p}");
+    let report = e.execute("file.import_aaf", &json!({"plan": p["plan"], "media_dir": f.dir, "selected": [2]})).unwrap();
+    assert_eq!(e.session().tracks.iter().map(|t| t.clips().len()).collect::<Vec<_>>(), [1]);
+    assert!(!report.to_string().contains("Between.wav"), "a file of the tracks left out: {report}");
+}
+
+/// Missing MXF recordings take no memory either, however many there are.
+#[cfg(any(unix, windows))]
+#[test]
+fn many_long_missing_recordings_do_not_hold_back_the_audio_inside_the_aaf() {
+    use craft_aaf::model::Document;
+    use craft_aaf::time::{FrameRate, Tick};
+    let f = DocAaf::new();
+    let mut sources = vec![f.source("Inside", 48_000, true)];
+    let mut items = vec![cut(0, 0, 5)];
+    for n in 1..=230 {
+        let name = format!("Reel {n}.mxf");
+        let mut hour = f.source(&name, 1, false);
+        std::fs::remove_file(f.dir.join(&name)).unwrap();
+        hour.length = Tick::from_units(48_000 * 3600, 48_000);
+        sources.push(hour);
+        items.push(cut(n, 0, 1));
+    }
+    f.write(&Document { compositions: vec![sound_composition("Song", FrameRate::FPS_25, items)], sources, ..Default::default() });
+    let mut e = Engine::default();
+    let p = e.execute("file.preview_aaf", &json!({"path": f.path(), "media_dir": f.dir})).unwrap();
+    assert_eq!(p["tracks"][0]["importable"], json!(true), "{}", p["tracks"]);
+    let report = e.execute("file.import_aaf", &json!({"plan": p["plan"], "media_dir": f.dir, "selected": [0]})).unwrap();
+    assert_eq!(report["offline"].as_array().unwrap().len(), 230);
+    assert_eq!(e.session().tracks[0].clips().len(), 231);
 }
 
 /// A separate WAV that was copied only in part keeps out the tracks that use it, not the audio inside the AAF.
@@ -4321,12 +4399,34 @@ fn a_separate_file_with_two_sample_rates_keeps_only_its_own_track_out() {
 
 /// Describes the file outside the AAF as a WAVE file, by a copy of its header that has `rate`. Its other sample rate stays.
 fn give_the_linked_file_a_wave_header_at(path: &std::path::Path, rate: u32) {
+    const SUMMARY: u16 = 0x3801;
     const LOCATOR: u16 = 0x2f01;
     const AUDIO_RATE: u16 = 0x3d03;
-    const SUMMARY: u16 = 0x3801;
+    let streams = edit_properties(path, |props| {
+        if ![LOCATOR, AUDIO_RATE].iter().all(|pid| props.iter().any(|p| p.0 == *pid)) {
+            return false;
+        }
+        props.retain(|p| p.0 < 0x3d00);
+        let mut header = b"RIFF\x24\0\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0".to_vec();
+        header.extend([rate, rate * 2].iter().flat_map(|n| n.to_le_bytes()));
+        header.extend(b"\x02\0\x10\0data\0\0\0\0");
+        props.push((SUMMARY, 0x82, header));
+        true
+    });
+    assert_eq!(streams.len(), 1, "one file outside the AAF");
+    let mut aaf = cfb::open_rw(path).unwrap();
+    for stream in streams {
+        aaf.set_storage_clsid(stream.parent().unwrap(), "0d010101-0101-2c00-060e-2b3402060101".parse().unwrap()).unwrap();
+    }
+    aaf.flush().unwrap();
+}
+
+/// Lets `change` edit the properties (number, form and value) of each object in an AAF. Gives the streams of those
+/// it says it changed.
+fn edit_properties(path: &std::path::Path, change: impl Fn(&mut Vec<(u16, u16, Vec<u8>)>) -> bool) -> Vec<PathBuf> {
     let mut aaf = cfb::open_rw(path).unwrap();
     let streams: Vec<_> = aaf.walk().filter(|e| e.is_stream() && e.name() == "properties").map(|e| e.path().to_path_buf()).collect();
-    let mut changed = 0;
+    let mut changed = Vec::new();
     for stream in streams {
         let mut bytes = Vec::new();
         aaf.open_stream(&stream).unwrap().read_to_end(&mut bytes).unwrap();
@@ -4339,14 +4439,9 @@ fn give_the_linked_file_a_wave_header_at(path: &std::path::Path, rate: u32) {
             props.push((u16_at(at), u16_at(at + 2), bytes[data..data + size].to_vec()));
             data += size;
         }
-        if !props.iter().any(|p| p.0 == LOCATOR) || !props.iter().any(|p| p.0 == AUDIO_RATE) {
+        if !change(&mut props) {
             continue;
         }
-        props.retain(|p| p.0 < 0x3d00);
-        let mut header = b"RIFF\x24\0\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0".to_vec();
-        header.extend([rate, rate * 2].iter().flat_map(|n| n.to_le_bytes()));
-        header.extend(b"\x02\0\x10\0data\0\0\0\0");
-        props.push((SUMMARY, 0x82, header));
         let mut out = bytes[..2].to_vec();
         out.extend((props.len() as u16).to_le_bytes());
         for (pid, form, value) in &props {
@@ -4354,9 +4449,8 @@ fn give_the_linked_file_a_wave_header_at(path: &std::path::Path, rate: u32) {
         }
         out.extend(props.iter().flat_map(|p| &p.2));
         std::io::Write::write_all(&mut aaf.create_stream(&stream).unwrap(), &out).unwrap();
-        aaf.set_storage_clsid(stream.parent().unwrap(), "0d010101-0101-2c00-060e-2b3402060101".parse().unwrap()).unwrap();
-        changed += 1;
+        changed.push(stream);
     }
     aaf.flush().unwrap();
-    assert_eq!(changed, 1, "one file outside the AAF");
+    changed
 }

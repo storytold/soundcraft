@@ -43,6 +43,8 @@ enum Media {
         preview: Box<Preview>,
         /// By the document's source: the files that the composition's tracks use beside the embedded audio ([`link`]).
         files: HashMap<usize, Linked>,
+        /// The sources that take none of the import's memory, or are counted only when they are read.
+        free: HashSet<usize>,
     },
     Omf {
         doc: Document,
@@ -155,6 +157,11 @@ impl Media {
         files.get(&source)?.as_ref().ok()
     }
 
+    /// Whether a recording takes none of the import's memory, or is counted when it is read.
+    fn takes_nothing(&self, source: usize) -> bool {
+        matches!(self, Media::Aaf { free, .. } if free.contains(&source))
+    }
+
     fn channels(&self, source: usize) -> u32 {
         self.linked(source).map_or(self.document().sources[source].channels, |file| file.channels.into())
     }
@@ -167,8 +174,7 @@ impl Media {
     /// How much of the import's memory a source takes, with `frames` at the song's rate `sr`.
     fn cost(&self, source: usize, frames: u64, sr: u32) -> Option<u64> {
         match self.linked(source) {
-            // It isn't there.
-            Some(file) if file.missing => Some(0),
+            Some(file) if file.missing || self.takes_nothing(source) => Some(0),
             Some(file) => super::held_cost(frames, file.channels, file.sample_rate != sr),
             None => frames.checked_mul(self.document().sources[source].channels.into()),
         }
@@ -229,7 +235,7 @@ fn open(path: &str, media_dir: &str) -> Result<Option<Opened>> {
         Media::omf(file, stamp.bytes, &mut report)?
     } else {
         match Preview::open(file, &Default::default(), &mut report) {
-            Ok(reader) => Media::Aaf { preview: Box::new(reader), files: HashMap::new() },
+            Ok(reader) => Media::Aaf { preview: Box::new(reader), files: HashMap::new(), free: HashSet::new() },
             Err(_) if stamp.bytes <= 512 << 20 => return Ok(None), // Preserve the external reader's diagnostics.
             Err(e) => return Err(bad(e.to_string())),
         }
@@ -482,12 +488,14 @@ pub(super) enum Analysis {
 
 /// Finds the files outside the AAF that these sound tracks of a composition with embedded audio use, as an import
 /// of a song that has only such files does. One that can't be used says why, and refuses only the tracks that
-/// use it.
+/// use it. Gives the files of the `wanted` tracks, by their place. The others help too to tell what a missing
+/// file is, as they do in the preview.
 fn link<'a>(
     engine: &Engine,
     opened: &Opened,
     rate: u32,
     tracks: impl IntoIterator<Item = &'a CTrack>,
+    wanted: impl Fn(usize) -> bool,
     dir: &str,
     warnings: &mut Vec<String>,
 ) -> Result<HashMap<usize, Linked>> {
@@ -496,8 +504,9 @@ fn link<'a>(
         .into_iter()
         .map(|t| t.items.iter().filter_map(|i| if let CItem::Clip(cl) = i { Some(leaf(doc, cl, rate).ok()?.index) } else { None }).collect())
         .collect();
+    let wanted: BTreeSet<usize> = on_tracks.iter().enumerate().filter(|(t, _)| wanted(*t)).flat_map(|(_, used)| used).copied().collect();
     let outside: BTreeSet<usize> = on_tracks.iter().flatten().copied().filter(|&i| !opened.preview.is_embedded(i)).collect();
-    if outside.is_empty() || !matches!(opened.preview, Media::Aaf { .. }) {
+    if outside.is_disjoint(&wanted) || !matches!(opened.preview, Media::Aaf { .. }) {
         return Ok(HashMap::new());
     }
     let (file, path) = crate::io::open_aaf(opened.token["path"].as_str().unwrap_or_default(), dir)?;
@@ -541,7 +550,7 @@ fn link<'a>(
     let mut relinked = Vec::new();
     let mut keep = |i: usize, found: Result<(soundcraft_interchange::Media, Option<String>)>, files: &mut HashMap<usize, Linked>| {
         let found = found.map_err(|e| e.to_string()).map(|(file, from)| {
-            relinked.extend(from.map(|from| format!("Relinked {from} -> {}", file.path)));
+            relinked.extend(from.filter(|_| wanted.contains(&i)).map(|from| format!("Relinked {from} -> {}", file.path)));
             file
         });
         files.insert(i, found);
@@ -549,18 +558,27 @@ fn link<'a>(
     for &i in &outside {
         keep(i, find(i, None), &mut files);
     }
-    // A WAV that isn't there may not say how many channels it has. The rest of its track does.
+    // A WAV that isn't there may not say how many channels it has. The rest of its track does, and that can be
+    // another such WAV, known from a track of its own.
     let known = |i: usize, files: &HashMap<usize, Linked>| match files.get(&i) {
         Some(file) => file.as_ref().ok().map(|f| u32::from(f.channels)),
         None => Some(doc.sources[i].channels),
     };
-    for &i in outside.iter().filter(|i| doc.sources[**i].channel.is_none()) {
-        if known(i, &files).is_none()
-            && let Some(channels) = on_tracks.iter().filter(|t| t.contains(&i)).flatten().find_map(|&other| known(other, &files))
-        {
-            keep(i, find(i, Some(channels)), &mut files);
+    let mut unknown: Vec<usize> = outside.iter().copied().filter(|&i| doc.sources[i].channel.is_none() && known(i, &files).is_none()).collect();
+    loop {
+        let before = unknown.len();
+        unknown.retain(|&i| {
+            let channels = on_tracks.iter().filter(|t| t.contains(&i)).flatten().find_map(|&other| known(other, &files));
+            if let Some(channels) = channels {
+                keep(i, find(i, Some(channels)), &mut files);
+            }
+            channels.is_none()
+        });
+        if unknown.is_empty() || unknown.len() == before {
+            break;
         }
     }
+    files.retain(|i, _| wanted.contains(i));
     warnings.append(&mut relinked);
     for file in outside.iter().filter_map(|i| files.get(i)?.as_ref().ok()).filter(|f| f.missing) {
         warnings.push(format!("Missing media: {}; its clips are kept without sound", file.path));
@@ -579,15 +597,16 @@ struct Storage {
 }
 
 impl Storage {
-    fn of(reader: &Media, offline: &HashSet<usize>, edits: &[Edit]) -> Self {
+    /// `sources` has the source of each clip, and `offline` those that aren't there.
+    fn of(reader: &Media, offline: &HashSet<usize>, sources: impl IntoIterator<Item = usize>) -> Self {
         let mut out = Self::default();
-        for i in edits.iter().map(|e| e.leaf.index) {
+        for i in sources {
             match reader.linked(i) {
                 None => out.embedded += 1,
                 Some(file) if file.file_reference.is_some() => out.mxf += 1,
                 Some(_) => out.wav += 1,
             }
-            out.offline += usize::from(offline.contains(&i) || reader.linked(i).is_some_and(|f| f.missing));
+            out.offline += usize::from(offline.contains(&i));
         }
         out
     }
@@ -610,7 +629,7 @@ fn set_files(opened: &mut Opened, found: HashMap<usize, Linked>) {
     }
 }
 
-/// The MXF recordings among the files that can't be found now. No audio is decoded.
+/// The files that can't be found now, and why for the MXF recordings: [`link`] names the WAVs. No audio is decoded.
 fn offline(engine: &Engine, reader: &Media, dir: &str, warnings: &mut Vec<String>) -> HashSet<usize> {
     let mut out = HashSet::new();
     #[cfg(any(unix, windows))]
@@ -618,7 +637,9 @@ fn offline(engine: &Engine, reader: &Media, dir: &str, warnings: &mut Vec<String
         let mut finder = crate::io::managed::Finder::for_import(engine, Path::new(dir));
         let files: BTreeMap<usize, &Linked> = files.iter().map(|(i, f)| (*i, f)).collect();
         for (i, file) in files.into_iter().filter_map(|(i, f)| Some((i, f.as_ref().ok()?))) {
-            if let Some(identity) = &file.file_reference
+            if file.missing {
+                out.insert(i);
+            } else if let Some(identity) = &file.file_reference
                 && let Err(why) = finder.peek(identity, Path::new(&file.path))
             {
                 warnings.push(format!("Offline: {}: {why}", file.name));
@@ -644,10 +665,13 @@ pub(super) fn analyze(engine: &Engine, path: &str, dir: &str, id: Option<&str>) 
         return Ok(Analysis::External(c.aaf_mob_id.as_deref().and_then(mob_urn_from_hex)));
     }
     let mut found = Vec::new();
-    let files = link(engine, &opened, c.sample_rate, c.tracks.iter().filter(|t| t.kind == CKind::Sound), dir, &mut found)?;
+    let files = link(engine, &opened, c.sample_rate, c.tracks.iter().filter(|t| t.kind == CKind::Sound), |_| true, dir, &mut found)?;
     let mixed = !files.is_empty();
     set_files(&mut opened, files);
     let offline = offline(engine, &opened.preview, dir, &mut found);
+    if let Media::Aaf { free, .. } = &mut opened.preview {
+        free.clone_from(&offline);
+    }
     opened.warnings.append(&mut found);
     let doc = opened.preview.document();
     let c = composition(doc, id)?;
@@ -687,7 +711,7 @@ pub(super) fn analyze(engine: &Engine, path: &str, dir: &str, id: Option<&str>) 
                     let mut track =
                         json!({"index":index,"name":name,"channels":checked.format().channels(),"clips":checked.edits.len(),"importable":true});
                     if mixed {
-                        let storage = Storage::of(&opened.preview, &offline, &checked.edits);
+                        let storage = Storage::of(&opened.preview, &offline, checked.edits.iter().map(|e| e.leaf.index));
                         stored.push(storage.note(&name));
                         track["storage"] = storage.json();
                     }
@@ -725,7 +749,7 @@ pub(super) fn analyze(engine: &Engine, path: &str, dir: &str, id: Option<&str>) 
     let format = if matches!(opened.preview, Media::Omf { .. }) { "omf" } else { "aaf" };
     Ok(Analysis::Embedded(
         json!({"plan":{"embedded_aaf":opened.token},"format":format,"name":s.name,"sample_rate":c.sample_rate,"frame_rate":s.frame_rate.label(),"timecode_start":s.timecode_start,
-        "linked":linked,"start_timecode":s.format_position(0,TimeFormat::Timecode),"tracks":tracks,"sources":used.len(),"markers":c.markers.len(),"warnings":opened.warnings}),
+        "linked":linked,"separate_files":mixed,"start_timecode":s.format_position(0,TimeFormat::Timecode),"tracks":tracks,"sources":used.len(),"markers":c.markers.len(),"warnings":opened.warnings}),
     ))
 }
 
@@ -939,12 +963,14 @@ pub(super) fn import(engine: &Engine, token: &Value, params: &Value) -> Result<(
         return Err(bad("AAF changed since analysis; analyze it again"));
     }
     let selected = selection(params, c.tracks.iter().filter(|t| t.kind == CKind::Sound).count())?;
-    let sound = c.tracks.iter().filter(|t| t.kind == CKind::Sound).enumerate();
-    let chosen = sound.filter(|(i, _)| selected.contains(i)).map(|(_, t)| t);
     let mut found = Vec::new();
-    let files = link(engine, &opened, c.sample_rate, chosen, dir, &mut found)?;
+    let files = link(engine, &opened, c.sample_rate, c.tracks.iter().filter(|t| t.kind == CKind::Sound), |t| selected.contains(&t), dir, &mut found)?;
     let mixed = !files.is_empty();
     set_files(&mut opened, files);
+    // Whether an MXF recording is there shows when it is read, which counts it then.
+    if let Media::Aaf { files, free, .. } = &mut opened.preview {
+        free.extend(files.iter().filter(|(_, f)| f.as_ref().is_ok_and(|f| f.file_reference.is_some())).map(|(i, _)| *i));
+    }
     opened.warnings.append(&mut found);
     let c = composition(opened.preview.document(), token["composition"].as_str())?;
     let tracks: Vec<_> = c.tracks.iter().filter(|t| t.kind == CKind::Sound).collect();
@@ -973,7 +999,6 @@ pub(super) fn import(engine: &Engine, token: &Value, params: &Value) -> Result<(
         builder.track(t).map_err(|e| bad(format!("track {} ({}): {e}", i + 1, track_name(t))))?;
     }
     builder.lines.warn(&mut opened.warnings);
-    opened.warnings.extend(builder.stored.take().into_iter().flatten());
     if builder.limited > 0 {
         opened.warnings.push(format!(
             "Clip gain outside the editor's range ({} to +{} dB) was limited to it ({} occurrences)",
@@ -985,19 +1010,26 @@ pub(super) fn import(engine: &Engine, token: &Value, params: &Value) -> Result<(
     let rate = c.sample_rate;
     conversions(&opened.preview, builder.sources.keys().copied(), rate, &mut opened.warnings);
     // All selected edits and the aggregate pool size are checked; no audio has been read yet.
-    let Builder { mut session, sources, handles, .. } = builder;
+    let Builder { mut session, sources, handles, stored, samples: mut held, .. } = builder;
     let Opened { preview, stamp, warnings, .. } = opened;
     let mut report = Report { warnings, handles };
     shorten_names(&mut session, &mut report);
     let mut linked = super::FileReader::new(engine, dir, rate);
     let quality = engine.src_quality();
     let read_audio: super::Decode = Box::new(move |incoming: &mut Session, stopped: &dyn Fn() -> bool| {
+        let mut offline = HashSet::new();
         for (index, id) in sources {
             if let Some(file) = preview.linked(index) {
                 let src = incoming.sources.iter_mut().find(|s| s.id == id).ok_or_else(|| bad("source mapping missing"))?;
-                if let Some(audio) = linked.read(src, file, stopped)? {
-                    incoming.pool.insert(id, audio);
+                let Some(audio) = linked.read(src, file, stopped)? else {
+                    offline.insert(index);
+                    continue;
+                };
+                if file.missing || preview.takes_nothing(index) {
+                    let cost = super::held_cost(src.frames, file.channels, file.sample_rate != rate);
+                    held = add_held(held, cost)?;
                 }
+                incoming.pool.insert(id, audio);
                 continue;
             }
             let buffer = crate::io::at_rate(decode(&preview, index, stopped)?, rate, quality, crate::io::MAX_IMPORT_SAMPLES)
@@ -1006,7 +1038,9 @@ pub(super) fn import(engine: &Engine, token: &Value, params: &Value) -> Result<(
         }
         // A save in place during the reads changes the open file's size or modification time;
         // the caller then discards the staged audio.
-        stamp.check_unchanged()
+        stamp.check_unchanged()?;
+        let note = |(name, clips): (String, Vec<usize>)| Storage::of(&preview, &offline, clips).note(&name);
+        Ok(stored.into_iter().flatten().map(note).collect())
     });
     Ok((Imported { session, report }, read_audio))
 }
@@ -1160,15 +1194,22 @@ struct Builder<'a> {
     /// Clips whose gain was limited to the editor's range.
     limited: usize,
     lines: LineNotes,
-    /// Where the clips of each track are, for a song that has them in several places.
-    stored: Option<Vec<String>>,
+    /// The name of each track and the sources of its clips, for a song that has them in several places.
+    stored: Option<Vec<(String, Vec<usize>)>>,
+}
+
+/// The samples an import holds with one more source of this cost.
+fn add_held(held: u64, cost: Option<u64>) -> Result<u64> {
+    cost.and_then(|n| held.checked_add(n))
+        .filter(|n| *n <= crate::io::MAX_IMPORT_SAMPLES as u64)
+        .ok_or_else(|| bad("selected full sources exceed the decoded import limit; select fewer tracks"))
 }
 impl Builder<'_> {
     fn track(&mut self, t: &CTrack) -> Result<()> {
         let checked = check_track(self.reader, self.session.sample_rate.hz(), t)?;
         self.lines.add(&checked);
         if let Some(stored) = &mut self.stored {
-            stored.push(Storage::of(self.reader, &HashSet::new(), &checked.edits).note(&track_name(t)));
+            stored.push((track_name(t), checked.edits.iter().map(|e| e.leaf.index).collect()));
         }
         let format = checked.format();
         let mut clips = Vec::with_capacity(checked.edits.len());
@@ -1201,12 +1242,7 @@ impl Builder<'_> {
         let frames = u64::try_from(edit.frames).map_err(|_| bad("source length overflow"))?;
         let file = self.reader.linked(edit.leaf.index);
         let channels = u16::try_from(self.reader.channels(edit.leaf.index)).map_err(|_| bad("unsupported channels"))?;
-        self.samples = self
-            .reader
-            .cost(edit.leaf.index, frames, self.session.sample_rate.hz())
-            .and_then(|n| self.samples.checked_add(n))
-            .filter(|n| *n <= crate::io::MAX_IMPORT_SAMPLES as u64)
-            .ok_or_else(|| bad("selected full sources exceed the decoded import limit; select fewer tracks"))?;
+        self.samples = add_held(self.samples, self.reader.cost(edit.leaf.index, frames, self.session.sample_rate.hz()))?;
         let id = SourceId(self.session.alloc());
         self.session.sources.push(Source {
             id,
