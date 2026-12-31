@@ -1357,6 +1357,20 @@ fn legible(ink: Color32, surfaces: &[Color32], goal: f32) -> Color32 {
     (0..=100u8).map(|i| ink.lerp_to_gamma(end, f32::from(i) / 100.0)).find(|c| worst(*c) >= goal).unwrap_or(end)
 }
 
+/// The mute colour of a letter on a black field. Where the control can't be used it is dimmed like the rest of it, as far
+/// as it still reads there.
+pub(crate) fn mute_on_black(t: &Tokens, enabled: bool) -> Color32 {
+    if enabled { t.mute } else { legible(crate::mix_window::dimmed(t.mute, t.text_dim, false), &[Color32::BLACK], 4.5) }
+}
+
+/// The Video window's status text on `behind`: in SoundCraft's own Dark a shade quieter than dim text, elsewhere dim text.
+/// A dim colour the user picked is used as it is.
+pub(crate) fn quiet_caption(t: &Tokens, behind: Color32) -> Color32 {
+    const QUIET: Color32 = Color32::from_gray(150);
+    let dim = caption(t.text_dim, t.text, &[behind]);
+    if t.text_dim == Tokens::DARK.text_dim { caption(QUIET, dim, &[behind]) } else { dim }
+}
+
 /// Whether `surface` is a light one under `text`, whichever mode it was picked in.
 fn is_light_under(text: Color32, surface: Color32) -> bool {
     relative_luminance(surface) > relative_luminance(text)
@@ -2208,6 +2222,26 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Both windows of the Video window have their own background, and a picked colour can change either.
+    #[test]
+    fn the_quiet_caption_reads_and_steps_back_for_picked_colors() {
+        let read = |t: &Tokens| {
+            for behind in [t.panel_bg, t.panel_bg2] {
+                let ratio = contrast_ratio(quiet_caption(t, behind), behind);
+                assert!(ratio >= 4.5, "{ratio:.2} on {behind:?}");
+            }
+        };
+        let (dark, light) = (Tokens::DARK, Tokens::LIGHT);
+        read(&dark);
+        read(&light);
+        assert!(contrast_ratio(quiet_caption(&dark, dark.panel_bg), dark.panel_bg) < contrast_ratio(dark.text_dim, dark.panel_bg));
+        assert_eq!(quiet_caption(&light, light.panel_bg), light.text_dim);
+        // A panel the quiet shade doesn't read on, and a dim colour of the user's own.
+        read(&Tokens { panel_bg: rgb([80; 3]), panel_bg2: rgb([80; 3]), ..dark });
+        let own = Tokens { text_dim: rgb([200, 220, 255]), ..dark };
+        assert_eq!(quiet_caption(&own, own.panel_bg), own.text_dim);
     }
 
     #[test]
