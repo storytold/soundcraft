@@ -2724,6 +2724,7 @@ fn recover_with_reader(
     // The recovered work is not what the file at `path` holds, and the Undo that led to it is gone: no track ID is
     // known to be the file's own track (Revert drops copied track markers).
     e.id_floor = 0;
+    e.file_seen = e.path.as_deref().and_then(|own| crate::io::held_by(Path::new(own)));
     if let Some((plan, takes, placed)) = unfinished {
         // A take repaired in a Media Folder whose drive went away before it could be read is
         // placed by recovering again from the plan, once the drive is back.
@@ -3839,6 +3840,28 @@ mod tests {
         assert_eq!(paths, [(true, false), (false, true)]);
         assert_eq!(levels(&r), [0.5, -0.25]);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A recovery that has its session's file notices when another copy saves there before it does.
+    #[test]
+    fn a_recovery_does_not_replace_what_is_saved_to_its_file_later() {
+        let dir = Gone(folder("autosave-saved-after"));
+        let path = dir.0.join("Song/Song.scraft");
+        let mut e = Engine::default();
+        record(&mut e, 0.5);
+        crate::io::save_session(&mut e, &path.to_string_lossy()).unwrap();
+        backdate(&path);
+        record(&mut e, -0.25);
+        let mut a = Autosave::create(&dir.0.join("Autosave"), "Song").unwrap();
+        a.write(e.session(), e.path.as_deref(), None).unwrap();
+        drop(a);
+        let left = leftovers(&dir.0.join("Autosave"));
+        let mut r = Engine::default();
+        recover(&mut r, &left[0]).unwrap();
+        assert_eq!(r.path.as_deref(), path.to_str());
+        std::fs::write(&path, b"another copy's work").unwrap();
+        assert!(r.execute("session.save", &serde_json::json!({})).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"another copy's work");
     }
 
     #[cfg(unix)]
