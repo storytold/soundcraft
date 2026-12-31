@@ -654,12 +654,7 @@ pub(super) fn load_session(
     progress.begin(&s);
     let mut order: Vec<_> = s.sources.iter_mut().collect();
     // Then what can't play from disk, so that a file that can doesn't take the memory it needs.
-    let rate = reader.rate;
-    let streams = |x: &Source| {
-        use soundcraft_model::FileFormat::{Aiff, Mxf, Wav};
-        x.sample_rate == rate && matches!(x.format, Wav | Aiff | Mxf)
-    };
-    order.sort_by_key(|x| (!samples.contains(&x.id), streams(x)));
+    order.sort_by_key(|x| (!samples.contains(&x.id), may_stream(x, reader.rate)));
     for src in order {
         progress.check()?;
         let from = followed_from(&src.path, links, origin);
@@ -676,6 +671,12 @@ pub(super) fn load_session(
     missing.extend(relink_videos_saved_to(&mut s, links, origin));
     s.folder = Some(path.parent().map(Path::to_path_buf).unwrap_or_default());
     Ok(LoadedSession { session: s, path: path.to_path_buf(), missing, seen })
+}
+
+/// Whether the file of `src` can play from disk in a session at `rate`, by what the session it is named in says of it.
+pub(crate) fn may_stream(src: &Source, rate: u32) -> bool {
+    use soundcraft_model::FileFormat::{Aiff, Mxf, Wav};
+    src.sample_rate == rate && matches!(src.format, Wav | Aiff | Mxf)
 }
 
 /// Make a session [`load_session`] read the open one. Returns the media that couldn't be loaded.
@@ -4189,6 +4190,33 @@ mod open_tests {
         let s = e.session();
         let from_disk: Vec<_> = s.sources.iter().map(|x| soundcraft_mix::streamed(s.pool.get(x.id).unwrap()).is_some()).collect();
         assert_eq!(from_disk, [true, true, false]);
+    }
+
+    /// Import Session Data reads in that order too.
+    #[test]
+    fn an_imported_file_that_cannot_stream_is_read_before_those_that_can() {
+        let dir = tempfile::tempdir().unwrap();
+        let audio = AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.25; 480]] };
+        let mut s = Session::default();
+        let t = s.add_track(soundcraft_model::TrackKind::Audio, soundcraft_model::ChannelFormat::Mono, None);
+        for (name, format) in [("a.wav", FileFormat::Wav), ("b.wav", FileFormat::Wav), ("c.flac", FileFormat::Flac)] {
+            let encode = if format == FileFormat::Flac { craft_audio::EncodeFormat::Flac } else { craft_audio::EncodeFormat::Wav };
+            std::fs::write(dir.path().join(name), craft_audio::encode(&audio, &EncodeOptions::new(encode)).unwrap()).unwrap();
+            let source = add_source(&mut s, name, audio.clone(), Some(name), format);
+            let clip = soundcraft_model::Clip::audio(s.new_clip_id(), name, source, 480 * source.0 as i64, 0, 480);
+            s.track_mut(t).unwrap().playlist_mut().unwrap().clips.push(clip);
+        }
+        let path = dir.path().join("Song.scraft");
+        std::fs::write(&path, s.to_json().unwrap()).unwrap();
+        let _room = crate::io::SessionAudioLimit::set(700);
+        let mut e = Engine::default();
+        e.execute("file.import_session_data", &serde_json::json!({"path": path})).unwrap();
+        let s = e.session();
+        for x in &s.sources {
+            let audio = s.pool.get(x.id).unwrap_or_else(|| panic!("{} is missing", x.path));
+            assert_eq!(soundcraft_mix::streamed(audio).is_some(), x.format != FileFormat::Flac, "{}", x.path);
+        }
+        assert_eq!(s.sources.len(), 3);
     }
 
     /// #882: many small files in a browser session are held to one limit too, and what a bundle may

@@ -83,7 +83,7 @@ pub(crate) use render::{
 #[cfg(test)]
 pub(crate) use session::StreamThreshold;
 pub(crate) use session::{
-    Hold, SourceReader, cut_short, followed_from, frames_to_save, linked, open_session_linked, save_session_warned, still_write_again,
+    Hold, SourceReader, cut_short, followed_from, frames_to_save, linked, may_stream, open_session_linked, save_session_warned, still_write_again,
 };
 pub use session::{changed_on_disk, follow_saved_copy, open_session, save_copy, save_session, save_session_copy, session_copy_preview};
 pub(crate) use session::{held_by, save_session_copy_to};
