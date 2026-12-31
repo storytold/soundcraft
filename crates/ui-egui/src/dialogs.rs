@@ -2940,13 +2940,16 @@ mod tests {
             assert_eq!(track_fields(&app), (1, "Mono", "aux", "samples", "Aux"));
             dialog_frame(&ctx, &mut app, vec![key(egui::Key::ArrowUp, cmd)]);
             assert_eq!(track_fields(&app).2, "audio");
-            // The type list starts with the folder and wraps from it to the last type.
+            // The type list starts with the two folders and wraps from the first to the last type.
+            dialog_frame(&ctx, &mut app, vec![key(egui::Key::ArrowUp, cmd)]);
+            assert_eq!(track_fields(&app).2, "basic_folder");
             dialog_frame(&ctx, &mut app, vec![key(egui::Key::ArrowUp, cmd)]);
             assert_eq!(track_fields(&app).2, "folder");
             dialog_frame(&ctx, &mut app, vec![key(egui::Key::ArrowUp, cmd)]);
             assert_eq!(track_fields(&app).2, "video");
-            dialog_frame(&ctx, &mut app, vec![key(egui::Key::ArrowDown, cmd)]);
-            dialog_frame(&ctx, &mut app, vec![key(egui::Key::ArrowDown, cmd)]);
+            for _ in 0..3 {
+                dialog_frame(&ctx, &mut app, vec![key(egui::Key::ArrowDown, cmd)]);
+            }
             assert_eq!(track_fields(&app).4, "Audio");
             assert!(app.engine.session().tracks.is_empty());
         }
