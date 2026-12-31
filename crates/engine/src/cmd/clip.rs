@@ -568,6 +568,31 @@ fn fit_to_beats(
     Ok(())
 }
 
+/// The copies that loop `c` on `track` at its own length, each with its place and timed from 0: up to `end`, where the last
+/// one is cut short, or as many as make `count` clips. A copy of a MIDI clip fits the tempo where it starts.
+fn repeats(s: &Session, track: TrackId, c: &Clip, end: Option<Samples>, count: i64) -> Result<Vec<(Samples, Clip)>> {
+    let place = crate::edit::TickSpan::of(s, c.range(), c.start);
+    let mut copies: Vec<(Samples, Clip)> = Vec::new();
+    let mut at = c.end();
+    while end.map_or((copies.len() as i64) < count - 1, |end| at < end) {
+        let mut nc = c.clone();
+        nc.start = at;
+        place.fit(s, track, &mut nc, at);
+        if copies.len() as i64 >= MAX_LOOPS {
+            let left = end.unwrap_or(at).saturating_sub(at);
+            let reps = MAX_LOOPS.saturating_add(left / nc.length).saturating_add(i64::from(left % nc.length > 0));
+            return Err(bad("clip.loop", format!("“{}” would need {reps} loops to fill that; a clip loops at most {MAX_LOOPS} times", c.name)));
+        }
+        at = nc.end();
+        if let Some(end) = end.filter(|end| at > *end) {
+            // The trim also shortens the fades to fit and removes a sync point past the cut.
+            nc.trim_end_to(end);
+        }
+        copies.push((std::mem::take(&mut nc.start), nc));
+    }
+    Ok(copies)
+}
+
 /// Loop each selected clip: `count` copies, on to `length` after the start with the last copy cut
 /// short, or on to the next clip (or the session end) with `fill`. `fit` time-stretches each audio
 /// clip to a whole number of beats first, within the room the boundary allows. A clip that cannot
@@ -638,15 +663,18 @@ fn loop_clips(e: &mut Engine, p: &Value) -> Result<Value> {
         }
         reached += 1;
         let len = c.length;
+        // Without `fit` copies repeat at the clip's own length, grid or not: in samples for audio, in
+        // bars and beats for MIDI, whose notes would not fit in at a slower tempo otherwise.
+        let mut copies = if fit { Vec::new() } else { repeats(s, tid, &c, end, count)? };
         // Each repetition has a span of whole beats on the tempo grid, so a fitted loop keeps
-        // landing on grid across a tempo change. Without `fit` copies repeat at the clip's own
-        // length, grid or not, and a tempo change does not touch them.
+        // landing on grid across a tempo change.
         let grid = fit.then(|| grid_ticks(s, &c));
         // Only a fitted loop across a tempo change has repetitions of different lengths; those
         // are rendered from the original material, one render per distinct length.
         let tempo_grid = grid.filter(|_| s.tempo.tempos().len() > 1);
         // Whole iterations, then one cut short to reach `end` exactly.
-        let (reps, last) = match end {
+        let reps = match end {
+            _ if !fit => copies.len() as i64,
             Some(end) => {
                 if let Some(g) = tempo_grid {
                     // The repetitions differ in length, so count them by placing them until `end`.
@@ -665,7 +693,7 @@ fn loop_clips(e: &mut Engine, p: &Value) -> Result<Value> {
                         at = at.saturating_add(full);
                         n += 1;
                     }
-                    (n, len)
+                    n
                 } else {
                     let span = end.saturating_sub(c.end()).max(0);
                     let (whole, rest) = (span / len, span % len);
@@ -676,10 +704,10 @@ fn loop_clips(e: &mut Engine, p: &Value) -> Result<Value> {
                             format!("“{}” would need {reps} loops to fill that; a clip loops at most {MAX_LOOPS} times", c.name),
                         ));
                     }
-                    (reps, if rest > 0 { rest } else { len })
+                    reps
                 }
             }
-            None => ((count - 1).clamp(0, MAX_LOOPS), len),
+            None => (count - 1).clamp(0, MAX_LOOPS),
         };
         if reps > 0 && c.loop_id.is_none() {
             let lid = s.alloc();
@@ -688,7 +716,7 @@ fn loop_clips(e: &mut Engine, p: &Value) -> Result<Value> {
             }
             c.loop_id = Some(lid);
         }
-        let mut copies = Vec::new();
+        copies.iter_mut().for_each(|(_, copy)| copy.loop_id = c.loop_id);
         // The renders made for a tempo change, by length: repetitions of one length share one.
         let mut renders: std::collections::HashMap<Samples, soundcraft_model::SourceId> = std::collections::HashMap::new();
         // Each repetition starts where the previous one ended, so copies butt up exactly and
@@ -696,26 +724,19 @@ fn loop_clips(e: &mut Engine, p: &Value) -> Result<Value> {
         // tick_to_samples rounds independently, which made full repetitions a sample short
         // or long even at a constant tempo.
         let mut cursor: Option<Samples> = None;
-        for k in 1..=reps {
+        for (k, g) in (1..=reps).zip(grid.into_iter().cycle()) {
             let mut nc = c.clone();
             nc.start = 0;
-            let (at, take, full) = if let Some(g) = grid {
-                // The first repetition starts where the fitted clip ends, whichever tick that
-                // rounds to. Each repetition is one grid span at the tempo in effect where it
-                // starts, so the loop keeps landing on grid across tempo changes.
-                let at = cursor.unwrap_or(c.end());
-                let full = repetition_span(s, g, k, len);
-                let take = match end {
-                    Some(e) => full.min(e.saturating_sub(at)).max(0),
-                    None => full,
-                };
-                cursor = Some(at.saturating_add(take));
-                (at, take, full)
-            } else {
-                let at = c.start + c.length * k;
-                let take = if k == reps && last < c.length { last } else { c.length };
-                (at, take, c.length)
+            // The first repetition starts where the fitted clip ends, whichever tick that
+            // rounds to. Each repetition is one grid span at the tempo in effect where it
+            // starts, so the loop keeps landing on grid across tempo changes.
+            let at = cursor.unwrap_or(c.end());
+            let full = repetition_span(s, g, k, len);
+            let take = match end {
+                Some(e) => full.min(e.saturating_sub(at)).max(0),
+                None => full,
             };
+            cursor = Some(at.saturating_add(take));
             if take == 0 {
                 break;
             }

@@ -366,6 +366,7 @@ impl SoundApp {
         // re-sync the follow tracker so the current view is not mistaken for
         // an outside move on the first frame.
         self.edit_layout.follow_hold = false;
+        self.midi.resume_follow();
         self.edit_layout.last_scroll = self.engine.session().edit.zoom.scroll;
         self.edit_layout.last_follow_to = None;
         self.edit_layout.followed_spp = None;
@@ -455,6 +456,7 @@ impl SoundApp {
         }
         self.edit_layout.stopped = after_playback.then_some((scroll, self.engine.transport.position));
         self.edit_layout.follow_hold = false;
+        self.midi.resume_follow();
         follows
     }
 
@@ -2770,6 +2772,7 @@ impl SoundApp {
                     self.write_pass = crate::WritePass::default();
                     self.last_write_at = i64::MIN;
                     self.edit_layout.follow_hold = false;
+                    self.midi.resume_follow();
                     self.meters.clear();
                     self.main_meter = MeterDisplay::default();
                     self.listen_meter = MeterDisplay::default();

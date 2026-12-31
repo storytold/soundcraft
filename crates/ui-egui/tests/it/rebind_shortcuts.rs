@@ -888,14 +888,8 @@ fn tooltips_name_the_keys_a_command_has_now() {
     let mut h = harness(demo());
     h.ctx.set_os(OperatingSystem::Mac);
     h.run_steps(3);
-    for name in [
-        "New Tracks… (Cmd+Shift+N)",
-        "New Group… (Cmd+G)",
-        "Zoom in (Cmd+])",
-        "Zoom Toggle (E)",
-        "Loop Playback (Cmd+Shift+L)",
-        "Return to Zero (Home)",
-    ] {
+    for name in ["New Tracks… (Cmd+Shift+N)", "New Group… (Cmd+G)", "Zoom in (Cmd+])", "Zoom Toggle (E)", "Go to End (End)", "Return to Zero (Home)"]
+    {
         assert!(has(&h, name), "{name}");
     }
 
@@ -904,14 +898,13 @@ fn tooltips_name_the_keys_a_command_has_now() {
         ("track.new", json!("Cmd+G")),
         ("view.zoom_in", json!("Cmd+Alt+K")),
         ("view.zoom_toggle", json!("Cmd+Alt+J")),
-        ("options.loop_playback", json!(null)),
+        ("transport.go_to_end", json!(null)),
         ("transport.rtz", json!("Shift+Home")),
     ] {
         h.state_mut().run("ui.shortcut", json!({"command": command, "shortcut": shortcut})).unwrap();
     }
     h.run_steps(3);
-    for name in
-        ["New Tracks… (Cmd+G)", "New Group…", "Zoom in (Cmd+Alt+K)", "Zoom Toggle (Cmd+Alt+J)", "Loop Playback", "Return to Zero (Shift+Home)"]
+    for name in ["New Tracks… (Cmd+G)", "New Group…", "Zoom in (Cmd+Alt+K)", "Zoom Toggle (Cmd+Alt+J)", "Go to End", "Return to Zero (Shift+Home)"]
     {
         assert!(has(&h, name), "{name}");
     }
