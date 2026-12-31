@@ -215,6 +215,9 @@ fn audio_beside_the_project_is_read_within_the_allowed_folders() {
     let mut e = empty();
     let report = crate::file_access::confine(roots.as_ref(), || f.import(&mut e));
     assert!(e.session().sources.is_empty() && warnings(&report).join("\n").contains("a.wav ("), "{report}");
+    // Nor does it tell whether the file is there.
+    std::fs::remove_file(&secret).unwrap();
+    assert_eq!(crate::file_access::confine(roots.as_ref(), || f.import(&mut empty()))["warnings"], report["warnings"]);
 }
 
 #[test]
@@ -277,4 +280,36 @@ fn a_song_read_ahead_is_placed_without_its_file() {
     e.offer_dawproject(second);
     e.drop_offered_imports();
     assert!(e.execute("file.import_dawproject", &f.params()).is_err(), "it reads the file, which is gone");
+}
+
+/// A crossfade between two clips doesn't save them from a third that starts without one.
+#[test]
+fn a_clip_without_a_fade_cuts_every_clip_under_it() {
+    let clips = clip(0.0, 10.0, "a.wav", r#"fadeTimeUnit="beats" fadeOutTime="5""#)
+        + &clip(5.0, 10.0, "a.wav", r#"fadeTimeUnit="beats" fadeInTime="5""#)
+        + &clip(6.0, 2.0, "a.wav", "");
+    let f = Fixture::new(&xml(r#"<Track contentType="audio" id="v" name="Vox"/>"#, &lane("v", &clips), ""), &[("a.wav", &wav(48_000, 1, 10.0, 0.5))]);
+    let mut e = empty();
+    f.import(&mut e);
+    let places: Vec<_> = e.session().tracks[0].clips().iter().map(|c| (c.start, c.end())).collect();
+    assert_eq!(places, [(0, 144_000), (120_000, 144_000), (144_000, 192_000)]);
+}
+
+/// A file whose header is good and whose audio isn't costs its own clips, not the song.
+#[test]
+fn audio_that_turns_out_damaged_is_named_and_the_rest_comes_in() {
+    let noise: Vec<f32> = (0..96_000u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 16) as f32 / 65_536.0 - 0.5).collect();
+    let options = EncodeOptions::new(EncodeFormat::Flac).with_bit_depth(BitDepth::Int16);
+    let mut flac = craft_audio::encode(&AudioBuffer { sample_rate: 48_000, channels: vec![noise] }, &options).unwrap();
+    flac.truncate(200);
+    assert!(craft_audio::probe(&flac, Some("flac")).is_ok_and(|i| i.frames == 96_000), "its header is still good");
+    let lanes = lane("v", &(clip(0.0, 2.0, "bad.flac", "") + &clip(4.0, 2.0, "a.wav", "")));
+    let f = Fixture::new(
+        &xml(r#"<Track contentType="audio" id="v" name="Vox"/>"#, &lanes, ""),
+        &[("bad.flac", &flac), ("a.wav", &wav(48_000, 1, 10.0, 0.5))],
+    );
+    let mut e = empty();
+    let report = f.import(&mut e);
+    assert_eq!(e.session().tracks[0].clips().len(), 1);
+    assert!(warnings(&report)[0].starts_with("Audio files that can't be read, with their clips: bad.flac"), "{report}");
 }

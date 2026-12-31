@@ -11,6 +11,7 @@ use crate::{ImportError, invalid};
 use craft_xml::El;
 use soundcraft_time::{TICKS_PER_QUARTER, TempoMap};
 use std::collections::{BTreeMap, HashMap};
+use std::rc::Rc;
 
 type Result<T> = std::result::Result<T, ImportError>;
 
@@ -18,6 +19,9 @@ type Result<T> = std::result::Result<T, ImportError>;
 const MAX_NESTING: usize = 32;
 /// The most tracks, clips, markers and tempo changes a song may have, each.
 const MAX_ITEMS: usize = 100_000;
+/// How many elements and gain points are read again for the clips that play them, all together. A clip can name a timeline
+/// written elsewhere, so a small file can ask for any amount of this.
+const MAX_WORK: usize = 10_000_000;
 /// The longest time read, in seconds or beats. Far past what a session holds, and small enough to add up exactly.
 const MAX_TIME: f64 = 1e8;
 /// How far from its own speed a file may play and still count as not stretched.
@@ -116,7 +120,7 @@ pub fn read(xml: &[u8]) -> Result<Song> {
     let mut left_out = LeftOut::default();
     let arrangement = root.child("Arrangement");
     let clock = Clock::read(root.child("Transport"), arrangement, &mut left_out)?;
-    let mut reader = Reader { clock, timelines: HashMap::new(), track_of: HashMap::new(), tracks: Vec::new(), clips: 0, left_out };
+    let mut reader = Reader { clock, timelines: HashMap::new(), track_of: HashMap::new(), tracks: Vec::new(), clips: 0, work: 0, left_out };
     for el in root.descendants() {
         if let Some(id) = el.attr("id") {
             reader.timelines.insert(id, el);
@@ -194,6 +198,8 @@ struct Scope {
 /// The song's tempo, to turn beats (quarter notes) into seconds and back without rounding to ticks.
 struct Clock {
     tempo: TempoMap,
+    /// The same tempos: the beat each starts on, the second that is, and its bpm.
+    steps: Vec<(f64, f64, f64)>,
 }
 
 impl Clock {
@@ -201,7 +207,8 @@ impl Clock {
         let bpm = transport.and_then(|t| t.child("Tempo")).and_then(|t| t.attr_f64("value")).unwrap_or(120.0);
         let (numerator, denominator) = transport.and_then(|t| t.child("TimeSignature")).and_then(meter).unwrap_or((4, 4));
         let tempo = TempoMap::new(bpm, numerator, denominator).map_err(|e| ImportError(e.to_string()))?;
-        let mut clock = Clock { tempo };
+        let bpm = tempo.tempos().first().map_or(bpm, |t| t.bpm);
+        let mut clock = Clock { tempo, steps: vec![(0.0, 0.0, bpm)] };
         let points = |name: &str| arrangement.and_then(|a| a.child(name));
         if let Some(list) = points("TempoAutomation") {
             clock.tempo_changes(list, left_out)?;
@@ -235,7 +242,16 @@ impl Clock {
             if steps > MAX_ITEMS {
                 return Err(invalid("too many tempo changes"));
             }
-            clock.tempo.set_tempo((beat * TICKS_PER_QUARTER as f64).round() as i64, bpm).map_err(|e| ImportError(e.to_string()))
+            let tick = (beat * TICKS_PER_QUARTER as f64).round() as i64;
+            clock.tempo.set_tempo(tick, bpm).map_err(|e| ImportError(e.to_string()))?;
+            // They come in order; one on the beat of the one before it takes its place.
+            let beat = tick as f64 / TICKS_PER_QUARTER as f64;
+            let at = clock.seconds(Scope { unit: Unit::Beats, shift: 0.0 }, beat);
+            while clock.steps.last().is_some_and(|s| s.0 >= beat) {
+                clock.steps.pop();
+            }
+            clock.steps.push((beat, at, bpm));
+            Ok(())
         };
         for (i, &(at, bpm, ramp)) in points.iter().enumerate() {
             // Seconds are turned into beats by the changes before this one, which are in place.
@@ -260,21 +276,19 @@ impl Clock {
         Ok(())
     }
 
+    /// The last tempo that has begun, or the first: the content of a clip can start before the song does.
+    fn step(&self, begun: impl Fn(&(f64, f64, f64)) -> bool) -> (f64, f64, f64) {
+        let i = self.steps.partition_point(begun).saturating_sub(1);
+        self.steps.get(i).copied().unwrap_or((0.0, 0.0, 120.0))
+    }
+
     /// The song's time in seconds of `t` in `scope`.
     fn seconds(&self, scope: Scope, t: f64) -> f64 {
         let at = t + scope.shift;
         if scope.unit == Unit::Seconds {
             return at;
         }
-        let (mut elapsed, mut from, mut bpm) = (0.0, 0.0, 120.0);
-        for e in self.tempo.tempos() {
-            let beat = e.tick as f64 / TICKS_PER_QUARTER as f64;
-            if beat > at {
-                break;
-            }
-            elapsed += (beat - from) * 60.0 / bpm;
-            (from, bpm) = (beat, e.bpm);
-        }
+        let (from, elapsed, bpm) = self.step(|s| s.0 <= at);
         elapsed + (at - from) * 60.0 / bpm
     }
 
@@ -284,15 +298,7 @@ impl Clock {
         if scope.unit == Unit::Beats {
             return at;
         }
-        let (mut elapsed, mut from, mut bpm) = (0.0, 0.0, 120.0);
-        for e in self.tempo.tempos() {
-            let beat = e.tick as f64 / TICKS_PER_QUARTER as f64;
-            let there = elapsed + (beat - from) * 60.0 / bpm;
-            if there > at {
-                break;
-            }
-            (elapsed, from, bpm) = (there, beat, e.bpm);
-        }
+        let (from, elapsed, bpm) = self.step(|s| s.1 <= at);
         from + (at - elapsed) * bpm / 60.0
     }
 
@@ -314,7 +320,7 @@ struct Window {
     to: f64,
     fade_in: f64,
     fade_out: f64,
-    gain: Vec<(f64, f32)>,
+    gain: Rc<Vec<(f64, f32)>>,
     muted: bool,
     color: Option<[u8; 3]>,
 }
@@ -327,6 +333,8 @@ struct Reader<'a> {
     track_of: HashMap<&'a str, Option<usize>>,
     tracks: Vec<SongTrack>,
     clips: usize,
+    /// See [`MAX_WORK`].
+    work: usize,
     left_out: LeftOut,
 }
 
@@ -366,6 +374,8 @@ impl<'a> Reader<'a> {
             } else {
                 if holds("notes") {
                     self.left_out.note("MIDI and instrument tracks", &*name);
+                } else if holds("video") {
+                    self.left_out.note("Video tracks", &*name);
                 }
                 None
             };
@@ -436,7 +446,7 @@ impl<'a> Reader<'a> {
                     to: f64::INFINITY,
                     fade_in: 0.0,
                     fade_out: 0.0,
-                    gain: Vec::new(),
+                    gain: Rc::default(),
                     muted: false,
                     color: None,
                 };
@@ -489,7 +499,7 @@ impl<'a> Reader<'a> {
             to: to.min(window.to),
             fade_in: if fade_in > 0.0 && from >= window.from { fade_in } else { window.fade_in_at(from.max(window.from)) },
             fade_out: if fade_out > 0.0 && to <= window.to { fade_out } else { window.fade_out_at(to.min(window.to)) },
-            gain: window.gain.clone(),
+            gain: Rc::clone(&window.gain),
             muted: window.muted || el.attr_bool("enable") == Some(false),
             color: color(el).or(window.color),
         };
@@ -530,10 +540,17 @@ impl<'a> Reader<'a> {
         if self.clips > MAX_ITEMS { Err(invalid("too many clips")) } else { Ok(()) }
     }
 
+    /// Counts what is read each time a clip plays it.
+    fn work(&mut self, amount: usize) -> Result<()> {
+        self.work = self.work.saturating_add(amount);
+        if self.work > MAX_WORK { Err(invalid("the clips play each other's content too often to read")) } else { Ok(()) }
+    }
+
     fn content(&mut self, el: &'a El, outer: Scope, window: &Window, track: usize, depth: usize) -> Result<()> {
         if depth >= MAX_NESTING {
             return Err(invalid("timelines are nested too deep"));
         }
+        self.work(1 + el.elements().count())?;
         let scope = self.scope_of(el, outer);
         match el.local() {
             "Clips" => self.clips(el, scope, window, track, depth + 1),
@@ -543,7 +560,7 @@ impl<'a> Reader<'a> {
                 for points in el.children("Points") {
                     let target = points.child("Target");
                     match target.and_then(|t| t.attr("expression")) {
-                        Some("gain") => window.gain = self.gain(points, scope, &window)?,
+                        Some("gain") => window.gain = Rc::new(self.gain(points, scope, &window)?),
                         _ => self.left_out.note("Automation inside clips", self.name_of(Some(track))),
                     }
                 }
@@ -570,9 +587,11 @@ impl<'a> Reader<'a> {
         }
     }
 
-    fn gain(&self, points: &El, outer: Scope, window: &Window) -> Result<Vec<(f64, f32)>> {
+    /// The gain line of `points`, on top of the one around it.
+    fn gain(&mut self, points: &El, outer: Scope, window: &Window) -> Result<Vec<(f64, f32)>> {
         let scope = self.scope_of(points, outer);
-        let mut line = window.gain.clone();
+        self.work(points.elements().count() + window.gain.len())?;
+        let mut line = Vec::new();
         let mut held: Option<f32> = None;
         for p in points.children("RealPoint").take(MAX_ITEMS) {
             let (Some(at), Some(db)) = (time(p, "time")?, level_db(points, p.attr("value"))) else { continue };
@@ -585,7 +604,7 @@ impl<'a> Reader<'a> {
             held = (p.attr("interpolation") != Some("linear")).then_some(db);
         }
         line.sort_by(|a, b| a.0.total_cmp(&b.0));
-        Ok(line)
+        Ok(add_lines(&window.gain, line))
     }
 
     /// Audio laid on the song's beats: each `Warp` says where in the file a place on the timeline is.
@@ -617,7 +636,8 @@ impl<'a> Reader<'a> {
             window.name.clone()
         };
         let inside = |at: f64| -> Option<(f64, f64)> {
-            let i = line.partition_point(|p| p.0 <= at).clamp(1, line.len().checked_sub(1)?);
+            let last = line.len().checked_sub(1).filter(|last| *last > 0)?;
+            let i = line.partition_point(|p| p.0 <= at).clamp(1, last);
             let (a, b) = (line.get(i - 1)?, line.get(i)?);
             let speed = (b.1 - a.1) / (b.0 - a.0);
             Some((a.1 + (at - a.0) * speed, speed))
@@ -647,6 +667,7 @@ impl<'a> Reader<'a> {
             return Ok(());
         }
         self.count()?;
+        self.work(window.gain.len())?;
         let fade_in = (window.fade_in - (start - window.from)).clamp(0.0, end - start);
         let fade_out = (window.fade_out - (window.to - end).max(0.0)).clamp(0.0, end - start);
         let gain = window.gain.iter().map(|(at, db)| (at - start, *db)).collect();
@@ -679,6 +700,41 @@ impl Window {
     fn fade_out_at(&self, to: f64) -> f64 {
         if self.to.is_finite() { (self.fade_out - (self.to - to)).max(0.0) } else { 0.0 }
     }
+}
+
+/// Two gain lines in one: both apply, so their dB add up. A line keeps its first level before it and its last after it.
+fn add_lines(a: &[(f64, f32)], b: Vec<(f64, f32)>) -> Vec<(f64, f32)> {
+    if a.is_empty() || b.is_empty() {
+        return if b.is_empty() { a.to_vec() } else { b };
+    }
+    // The levels just before and from `at` on, which differ where the line steps.
+    let levels = |line: &[(f64, f32)], at: f64| -> (f32, f32) {
+        let (from, to) = (line.partition_point(|p| p.0 < at), line.partition_point(|p| p.0 <= at));
+        let (before, after) = (from.checked_sub(1).and_then(|i| line.get(i)), line.get(to));
+        if let (Some(first), Some(last)) = (line.get(from), to.checked_sub(1).and_then(|i| line.get(i)))
+            && from < to
+        {
+            return (first.1, last.1);
+        }
+        let level = match (before, after) {
+            (Some(p), Some(q)) => p.1 + (q.1 - p.1) * ((at - p.0) / (q.0 - p.0)) as f32,
+            (Some(p), None) | (None, Some(p)) => p.1,
+            (None, None) => 0.0,
+        };
+        (level, level)
+    };
+    let mut times: Vec<f64> = a.iter().chain(&b).map(|p| p.0).collect();
+    times.sort_by(f64::total_cmp);
+    times.dedup();
+    let mut out = Vec::with_capacity(times.len());
+    for at in times {
+        let ((a0, a1), (b0, b1)) = (levels(a, at), levels(&b, at));
+        if a0 + b0 != a1 + b1 {
+            out.push((at, a0 + b0));
+        }
+        out.push((at, a1 + b1));
+    }
+    out
 }
 
 fn unit(el: &El, attribute: &str) -> Option<Unit> {

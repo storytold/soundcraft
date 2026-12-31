@@ -218,3 +218,72 @@ fn damaged_and_hostile_files_are_refused() {
     let deep = format!("{}{}", r#"<Track contentType="tracks">"#.repeat(60), "</Track>".repeat(60));
     assert!(refused(&xml(&deep, "", "")).contains("nested too deep"));
 }
+
+/// Content can start before the song does; it does so at the song's tempo.
+#[test]
+fn a_clip_trimmed_at_its_left_keeps_its_place_in_the_file_at_any_tempo() {
+    let warps =
+        r#"<Warps contentTimeUnit="seconds" timeUnit="beats">AUDIO<Warp time="0" contentTime="0"/><Warp time="16" contentTime="16"/></Warps>"#;
+    let clip = format!(
+        r#"<Lanes track="t1"><Clips><Clip time="0" duration="8" playStart="4">{}</Clip></Clips></Lanes>"#,
+        warps.replace("AUDIO", &audio(20.0))
+    );
+    let xml = xml(r#"<Track contentType="audio" id="t1"/>"#, &clip, "").replace(r#"value="120""#, r#"value="60""#);
+    let s = read(xml.as_bytes()).unwrap();
+    places(&s, &[(0.0, 8.0, 4.0)]);
+    assert!(s.left_out.is_empty(), "{:?}", s.left_out);
+}
+
+#[test]
+fn a_warp_with_one_place_is_named_and_not_played() {
+    for points in ["", r#"<Warp time="0" contentTime="0"/>"#, r#"<Warp time="1" contentTime="0"/><Warp time="1" contentTime="2"/>"#] {
+        let warps = format!(r#"<Warps contentTimeUnit="seconds" timeUnit="beats">{}{points}</Warps>"#, audio(4.0));
+        let s = song(&format!(r#"<Clips><Clip name="A" time="0" duration="4">{warps}</Clip></Clips>"#));
+        assert!(s.tracks[0].clips.is_empty());
+        assert_eq!(s.left_out, ["Left out: Clips without a usable warp: A"]);
+    }
+}
+
+#[test]
+fn the_gain_of_a_clip_adds_to_that_of_the_clip_around_it() {
+    let gain = |points: &str| format!(r#"<Points unit="decibel"><Target expression="gain"/>{points}</Points>"#);
+    let level = gain(r#"<RealPoint time="0" value="-6"/>"#);
+    let inner = format!(r#"<Clips><Clip time="0" duration="4" contentTimeUnit="seconds"><Lanes>{level}{}</Lanes></Clip></Clips>"#, audio(10.0));
+    let s = song(&format!(r#"<Clips><Clip time="0" duration="4"><Lanes>{level}{inner}</Lanes></Clip></Clips>"#));
+    assert_eq!(s.tracks[0].clips[0].gain, [(0.0, -12.0)]);
+    // A ramp and a step, each with a line of its own.
+    assert_eq!(
+        add_lines(&[(0.0, 0.0), (4.0, -8.0)], vec![(1.0, -1.0), (2.0, -1.0), (2.0, -3.0)]),
+        [(0.0, -1.0), (1.0, -3.0), (2.0, -5.0), (2.0, -7.0), (4.0, -11.0)]
+    );
+}
+
+#[test]
+fn a_video_track_is_named() {
+    let s = with(
+        r#"<Track contentType="video" id="v" name="Film"/>"#,
+        r#"<Lanes track="v"><Clips><Clip time="0" duration="4"><Video/></Clip></Clips></Lanes>"#,
+        "",
+    );
+    assert!(s.tracks.is_empty());
+    assert_eq!(s.left_out, ["Left out: Video tracks: Film"]);
+}
+
+/// Clips that each play the next list of clips twenty times, and many clips under one long gain line: small files that ask for
+/// far more than any song.
+#[test]
+fn a_small_file_that_asks_for_endless_work_is_refused() {
+    let track = r#"<Track contentType="audio" id="t1"/>"#;
+    let refused =
+        |lane: &str| read(xml(track, &format!(r#"<Lanes track="t1"><Clips>{lane}</Clips></Lanes>"#), "").as_bytes()).unwrap_err().to_string();
+    let twenty = |id: usize| format!(r#"<Clip time="0" duration="1" reference="c{id}"/>"#).repeat(20);
+    let lists: String = (0..9).map(|i| format!(r#"<Clip time="0" duration="1"><Clips id="c{i}">{}</Clips></Clip>"#, twenty(i + 1))).collect();
+    let end = r#"<Clip time="0" duration="1"><Clips id="c9"/></Clip>"#;
+    assert!(refused(&format!("{lists}{end}")).contains("too often"));
+    let points: String = (0..5_000).map(|i| format!(r#"<RealPoint time="{i}" value="-1"/>"#)).collect();
+    let clips = format!(r#"<Clip time="0" duration="1">{}</Clip>"#, audio(4.0)).repeat(5_000);
+    let long = format!(
+        r#"<Clip time="0" duration="4"><Lanes><Points unit="decibel"><Target expression="gain"/>{points}</Points><Clips>{clips}</Clips></Lanes></Clip>"#
+    );
+    assert!(refused(&long).contains("too often"));
+}

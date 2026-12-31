@@ -341,6 +341,15 @@ pub fn start_dawproject(app: &mut SoundApp, params: Value) {
     queue(app, Kind::Dawproject, params);
 }
 
+/// [`start_dawproject`] for a file opened as [`open_movie`] opens one: the session given with it gets the tracks.
+pub(crate) fn open_dawproject(app: &mut SoundApp, params: Value) {
+    let from = app.imports.waiting();
+    start_dawproject(app, params);
+    if let Some(job) = app.imports.queue.get_mut(from) {
+        job.doc = None;
+    }
+}
+
 /// [`start_video`] for a movie opened as a file ([`crate::dialogs::open_path`]) rather than chosen in the open
 /// session: as an opened audio file, it goes to whichever session is open when it is placed. A session file given
 /// after it on the command line, or dropped with it, gets it. As with an audio file, one that a bounce is writing is
@@ -645,6 +654,9 @@ fn run_job(app: &mut SoundApp, job: Queued) {
         Some(result) if job.kind == Kind::Dawproject => {
             app.ui.status = dawproject_status(&name, &result);
             in_part = app.ui.status != imported(&name);
+            if in_part {
+                app.imports.warnings.push((app.engine.session_serial(), app.ui.status.clone()));
+            }
         }
         // The status line has the warning.
         Some(result) if !result["warning"].is_null() => app.imports.warnings.push((app.engine.session_serial(), app.ui.status.clone())),
@@ -1701,5 +1713,13 @@ mod tests {
         assert_eq!(app.ui.announcement, app.ui.status);
         app.run("edit.undo", json!({})).unwrap();
         assert!(app.engine.session().tracks.is_empty(), "one undo step");
+
+        // What didn't come in stays on the line behind a file that follows. The session opened with the song gets both.
+        assert!(crate::dialogs::open_path(&mut app, &path));
+        start(&mut app, json!({"path": tone_wav("after-dawproject.wav")}));
+        app.doc_epoch += 1;
+        settle(&mut app, &ctx);
+        assert!(app.engine.session().tracks.iter().any(|t| t.name == "Vox"));
+        assert!(app.ui.status.contains("Left out: MIDI and instrument tracks"), "{}", app.ui.status);
     }
 }

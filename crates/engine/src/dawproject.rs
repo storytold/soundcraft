@@ -21,8 +21,8 @@ use std::{
 const MAX_SONG_BYTES: u64 = 256 << 20;
 /// The largest audio file read out of the project, or beside it.
 const MAX_AUDIO_BYTES: u64 = 2 << 30;
-/// Opening the file reads each audio file at most once, so this is the most one pass expands to.
-const LIMITS: SeekableLimits = SeekableLimits { max_entries: 100_000, max_metadata_bytes: 64 << 20, max_total_bytes: 8 << 30 };
+/// Each audio file is read twice, for its header and for its audio: 8 GiB of them fit.
+const LIMITS: SeekableLimits = SeekableLimits { max_entries: 100_000, max_metadata_bytes: 64 << 20, max_total_bytes: 16 << 30 };
 /// Clip gain and faders in dB, as the session holds them.
 const GAIN_DB: (f32, f32) = (-144.0, 36.0);
 const FADER_DB: (f32, f32) = (-144.0, 12.0);
@@ -77,6 +77,8 @@ impl Project {
         // Beside the project, or at an absolute path. The file names it, so a network or device path is refused.
         let path = self.folder.join(&file.path);
         crate::file_access::refuse_network_and_device(Path::new(&file.path))?;
+        // Checked first: whether a file is there is not told of a folder that may not be read.
+        crate::file_access::check_read(&path)?;
         if !crate::io::is_there(&path) {
             return Err("file not found".into());
         }
@@ -298,7 +300,7 @@ pub fn import_into(engine: &Engine, params: &Value, offered: Option<DawprojectRe
     Ok((session, report))
 }
 
-/// Reads the found files, at the sample rate and conversion quality given.
+/// Reads the found files, at the sample rate and conversion quality given. One that can't be read after all is named in `notes`.
 fn read_audio(
     project: &mut Project,
     picked: &[usize],
@@ -322,11 +324,19 @@ fn read_audio(
         if stopped() {
             return Err(stop());
         }
-        let bytes = project.bytes(&file).map_err(|why| bad(format!("{}: {why}", file.path)))?;
-        let (info, decoded) = crate::io::decode_import_bytes(&file.path, &bytes, rate, quality)?;
-        if (info.sample_rate, info.channels) != (f.rate, f.channels) {
-            return Err(bad(format!("{} changed while it was read", file.path)));
-        }
+        let decoded =
+            project.bytes(&file).and_then(|bytes| crate::io::decode_import_bytes(&file.path, &bytes, rate, quality).map_err(|e| e.to_string()));
+        let (info, decoded) = match decoded {
+            Ok((info, _)) if (info.sample_rate, info.channels) != (f.rate, f.channels) => {
+                notes.add(MISSING, format!("{} (it changed while it was read)", file.path));
+                continue;
+            }
+            Ok(read) => read,
+            Err(why) => {
+                notes.add(MISSING, format!("{} ({why})", file.path));
+                continue;
+            }
+        };
         if f.rate != rate {
             notes.add("Converted to the session's sample rate", format!("{} from {} Hz", file.path, f.rate));
         }
@@ -434,6 +444,8 @@ impl Adding<'_> {
     /// The track's clips whose files were read, from left to right.
     fn clips(&mut self, t: &SongTrack) -> Result<Vec<Clip>> {
         let mut clips: Vec<Clip> = Vec::with_capacity(t.clips.len());
+        // Those that still play where the next one starts.
+        let mut sounding: Vec<usize> = Vec::new();
         for c in &t.clips {
             let Some(id) = self.sources.get(&c.file).copied() else { continue };
             let Some(frames) = source(&self.session, id).map(|s| s.frames) else { continue };
@@ -443,23 +455,24 @@ impl Adding<'_> {
                 self.notes.add("Left out: Clips that lie outside their file or are shorter than a sample", &*c.name);
                 continue;
             };
-            if let Some(before) = clips.last_mut() {
+            sounding.retain(|i| clips.get(*i).is_some_and(|before| before.end() > clip.start));
+            for i in &sounding {
+                let Some(before) = clips.get_mut(*i) else { continue };
                 let over = before.end() - clip.start;
                 // Two clips that overlap play together here, which is right only for a crossfade.
-                if over > 0 && clip.fade_in.len + 1 < over {
+                if clip.fade_in.len + 1 < over {
                     self.notes.add("Clips that lie under the next one are cut where it starts", &*before.name);
                     before.length -= over;
                     before.fade_out.len = 0;
                     before.fade_in.len = before.fade_in.len.min(before.length.max(0));
                     let length = before.length;
                     cut_line(&mut before.gain_env, length);
-                    if before.length <= 0 {
-                        clips.pop();
-                    }
                 }
             }
+            sounding.push(clips.len());
             clips.push(clip);
         }
+        clips.retain(|c| c.length > 0);
         Ok(clips)
     }
 
