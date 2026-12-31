@@ -9,6 +9,7 @@ use serde_json::{Value, json};
 use soundcraft_model::FileFormat;
 use soundcraft_model::{Clip, ClipContent, EditState, Session, SourceId, Track, TrackId};
 use soundcraft_time::{Range, Samples};
+use std::collections::BTreeSet;
 
 /// Toggle (or set from `value`) a flag in `edit.flags`; returns the new state. Toggles only when
 /// `value` is left out: any other non-boolean (`"false"`, `0`, `null`) is an error that changes nothing.
@@ -101,6 +102,29 @@ pub fn midi_settings_of_copy(edit: &EditState, t: TrackId, copy: TrackId, rate: 
     let of_track = track_key("rtp", t, "");
     let properties = edit.values.iter().filter_map(|(k, v)| Some((track_key("rtp", copy, k.strip_prefix(&of_track)?), *v)));
     offset.into_iter().chain(properties).collect()
+}
+
+/// Drops the settings kept by the number of a track that isn't in the session. Those of Restore Previously Shown Tracks
+/// stay: it needs the number of the newest track it knew, also when that track is gone. Those of Freeze stay for
+/// `freeze::settle`, which drops the frozen audio by them.
+pub fn drop_settings_without_a_track(s: &mut Session) {
+    let settings = [
+        "disk.track.",
+        "midi.key_name.",
+        "midi.offset.",
+        "midi.out.",
+        "midi_editor.reference.",
+        "object.",
+        "playlist.recent.",
+        "playlist.target.",
+        "rtp.",
+        "track.record_safe.",
+    ];
+    let tracks: BTreeSet<u64> = s.tracks.iter().map(|t| t.id.0).collect();
+    let track_of = |key: &str| settings.iter().find_map(|setting| key.strip_prefix(setting))?.split(['.', '=']).next()?.parse::<u64>().ok();
+    let stays = |key: &str| track_of(key).is_none_or(|track| tracks.contains(&track));
+    s.edit.flags.retain(|key| stays(key));
+    s.edit.values.retain(|key, _| stays(key));
 }
 
 /// The track's designated target playlist index, if valid.
