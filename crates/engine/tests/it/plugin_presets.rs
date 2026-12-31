@@ -38,7 +38,8 @@ fn run(e: &mut Engine, id: &str, mut params: Value) -> Result<Value, String> {
     e.execute(id, &params).map_err(|e| e.to_string())
 }
 
-fn class_of(name: &str) -> String {
+/// The class id of the VST3 test plugin called `name`, built and installed for this test process.
+pub fn class_of(name: &str) -> String {
     fixture::fixture_dir();
     soundcraft_vst3_host::scan().into_iter().find(|d| d.name == name).unwrap().class_id
 }

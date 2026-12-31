@@ -1,5 +1,5 @@
 use super::PreparedSendSession;
-use super::clips::{ClipFx, clip_fx_params, render_clip};
+use super::clips::{ClipFx, Part, clip_fx_params, render_clip_part};
 use super::pan::itu_stereo_fold;
 use super::send_automation::{MAX_VALIDITY_BYTES, SignalAge, TrackValidity, prepare_validity};
 use super::strip::strip_channels;
@@ -14,39 +14,29 @@ pub const MAX_RENDER_SAMPLES: usize = 1 << 29;
 /// order). The mix's delay-compensation latency is removed, so the result lines up with the
 /// timeline.
 pub fn render_range(s: &Session, range: Range, block: usize) -> Vec<Vec<f32>> {
-    render_in_memory(s, None, range, block, |_, _| {}).0
+    render_in_memory(s, None, range, block)
 }
 
 /// Offline render of one bus over `range` (planar, the bus format's channel count).
 /// The compensation delay written onto the bus is removed (track inserts, and the aux returns
 /// when an aux returns onto it), so the bus lines up with the timeline. An unknown bus is silent.
 pub fn render_bus(s: &Session, bus: BusId, range: Range, block: usize) -> Vec<Vec<f32>> {
-    render_in_memory(s, Some(bus), range, block, |_, _| {}).0
+    render_in_memory(s, Some(bus), range, block)
 }
 
-/// The audio, and the finished render, which knows the plugins that are missing from it.
-/// `after` is called behind each block, with the render and the number of samples rendered before the block.
-fn render_in_memory(
-    s: &Session,
-    bus: Option<BusId>,
-    range: Range,
-    block: usize,
-    mut after: impl FnMut(&RangeRender, usize),
-) -> (Vec<Vec<f32>>, RangeRender) {
+/// Renders the main mix, or `bus`, over `range` into memory (capped at [`MAX_RENDER_SAMPLES`]).
+fn render_in_memory(s: &Session, bus: Option<BusId>, range: Range, block: usize) -> Vec<Vec<f32>> {
     let nch = source_channels(s, bus);
     let len = usize::try_from(range.len().max(0)).unwrap_or(0).min(MAX_RENDER_SAMPLES / nch.max(1));
     let mut out: Vec<Vec<f32>> = (0..nch).map(|_| Vec::with_capacity(len)).collect();
     let mut render = RangeRender::new(s, bus, Range::new(range.start, range.start + len as i64), block);
-    let mut before = 0;
     let prepared = (len > block.clamp(16, 16_384)).then(|| prepare_validity(s, MAX_VALIDITY_BYTES)).flatten();
     while let Some((chunk, n)) = render.next_block_inner(s, prepared.as_deref()) {
         for (o, c) in out.iter_mut().zip(chunk) {
             o.extend_from_slice(c.get(..n).unwrap_or_default());
         }
-        after(&render, before);
-        before = render.done;
     }
-    (out, render)
+    out
 }
 
 /// Channels of the main mix, or of `bus` (none for an unknown bus).
@@ -392,74 +382,193 @@ pub fn fold_down_stereo(fmt: ChannelFormat, ch: &[Vec<f32>]) -> Vec<Vec<f32>> {
     out
 }
 
-/// Block size for clip effects in [`render_clips`].
-const CLIP_FX_BLOCK: usize = 4096;
-/// Most a clip effect keeps rendering past its clip's end in [`render_clips`], in seconds.
-const MAX_CLIP_FX_TAIL_SECONDS: f64 = 10.0;
+/// Block size for clip effects in [`render_clips`]. That much silence in a row ends their tail.
+pub(crate) const CLIP_FX_BLOCK: usize = 4096;
+/// Most a clip effect keeps rendering past its clip's end, in seconds.
+pub(crate) const MAX_CLIP_FX_TAIL_SECONDS: f64 = 10.0;
 /// Frames an effect works on at a time (the EQ's chunk). Processing starts on a multiple of it from the
 /// selection's start, as a render of the whole selection would, so whatever goes by chunk lines up with it.
 const CLIP_FX_CHUNK: usize = 32;
 /// A tail block whose peak is below this (-180 dBFS) ends a clip effect's tail.
-const CLIP_FX_TAIL_FLOOR: f32 = 1e-9;
+pub(crate) const CLIP_FX_TAIL_FLOOR: f32 = 1e-9;
 
 /// Render only one track's clips (no mixer processing) — Consolidate.
 pub fn render_clips(s: &Session, track: TrackId, range: Range) -> Vec<Vec<f32>> {
-    render_selected_clips(s, track, range, None)
+    ClipsRender::new(s, track, range).whole()
 }
 
 /// [`render_clips`] for one clip alone, without the clips that overlap it on its track — Export Clips.
 pub fn render_one_clip(s: &Session, track: TrackId, clip: soundcraft_model::ClipId, range: Range) -> Vec<Vec<f32>> {
-    render_selected_clips(s, track, range, Some(clip))
+    ClipsRender::of(s, track, range, Some(clip)).whole()
 }
 
-fn render_selected_clips(s: &Session, track: TrackId, range: Range, only: Option<soundcraft_model::ClipId>) -> Vec<Vec<f32>> {
-    let Some(t) = s.track(track) else { return Vec::new() };
-    let len = usize::try_from(range.len().max(0)).unwrap_or(0).min(MAX_RENDER_SAMPLES / t.channels().max(1));
-    let mut out = vec![vec![0.0f32; len]; t.channels().max(1)];
-    let mut scratch = Vec::new();
-    // One reusable block for every clip with effects.
-    let mut block: Vec<Vec<f32>> = Vec::new();
-    let max_tail = s.sample_rate.samples(MAX_CLIP_FX_TAIL_SECONDS).max(0);
-    for c in t.clips().iter().filter(|c| only.is_none_or(|id| c.id == id) && !c.muted && c.range().overlaps(&range)) {
-        match clip_fx_params(s, c.id.0) {
-            None => render_clip(s, c, range.start, len, &mut out, &mut scratch),
-            Some(params) => {
-                if block.len() != out.len() {
-                    block = vec![vec![0.0f32; CLIP_FX_BLOCK]; out.len()];
-                }
-                let mut fx = ClipFx::new(s.sample_rate.as_f64() as f32, out.len());
-                fx.configure(params);
-                fx.reset();
-                // The effects start from silence, so nothing comes out before the clip starts:
-                // process from there through the clip and a bounded tail, not the whole selection.
-                let offset = |at: Samples| usize::try_from(at.saturating_sub(range.start).max(0)).unwrap_or(usize::MAX).min(len);
-                let first = offset(c.start);
-                let clip_end = offset(c.end());
-                let tail_end = offset(c.end().saturating_add(max_tail));
-                // (the clip's own samples start inside the first chunk when `first` is not on the grid)
-                let grid = first - first % CLIP_FX_CHUNK;
-                let mut done = grid;
-                while done < len {
-                    let n = (len - done).min(CLIP_FX_BLOCK);
-                    fx.render(s, c, range.start.saturating_add(done as i64), n, &mut block);
-                    let mut peak = 0.0f32;
-                    for (o, b) in out.iter_mut().zip(block.iter()) {
-                        if let Some(dst) = o.get_mut(done..done + n) {
-                            for (x, y) in dst.iter_mut().zip(b.iter()) {
-                                *x += *y;
-                                peak = peak.max(y.abs());
-                            }
-                        }
-                    }
-                    done += n;
-                    if done >= clip_end && (done >= tail_end || peak < CLIP_FX_TAIL_FLOOR) {
-                        break;
-                    }
-                }
-            }
+/// [`render_clips`] a block at a time, the same to the bit whatever the blocks' lengths.
+pub struct ClipsRender<'a> {
+    s: &'a Session,
+    clips: Vec<ClipRender<'a>>,
+    start: Samples,
+    len: usize,
+    done: usize,
+    channels: usize,
+    block: Vec<Vec<f32>>,
+}
+
+/// How far one clip is rendered.
+struct ClipRender<'a> {
+    clip: &'a super::Clip,
+    how: ClipState,
+}
+
+enum ClipState {
+    /// No effects: where its next gain step starts ([`render_clip_part`]).
+    Plain(usize),
+    /// It has effects, and nothing of it is rendered yet.
+    Waiting,
+    Running(Box<ClipFxRender>),
+    Done,
+}
+
+/// A clip going through its effects. They work in blocks counted from the clip's own start, which
+/// the blocks asked for don't line up with, so the part of one not asked for yet is kept.
+struct ClipFxRender {
+    fx: ClipFx,
+    block: Vec<Vec<f32>>,
+    /// The samples of the range `block` holds.
+    at: usize,
+    end: usize,
+    clip_end: usize,
+    tail_end: usize,
+    last: bool,
+}
+
+impl ClipFxRender {
+    /// Its effects, ready at the start of `c`.
+    fn new(s: &Session, c: &super::Clip, start: Samples, len: usize, channels: usize) -> Self {
+        let mut fx = ClipFx::new(s.sample_rate.as_f64() as f32, channels);
+        if let Some(params) = clip_fx_params(s, c.id.0) {
+            fx.configure(params);
+        }
+        fx.reset();
+        let block = vec![vec![0.0f32; CLIP_FX_BLOCK]; channels];
+        // The effects start from silence, so nothing comes out before the clip starts:
+        // process from there through the clip and a bounded tail, not the whole selection.
+        let grid = fx_start(c, start, len);
+        let max_tail = s.sample_rate.samples(MAX_CLIP_FX_TAIL_SECONDS).max(0);
+        ClipFxRender {
+            fx,
+            block,
+            at: grid,
+            end: grid,
+            clip_end: offset_in(c.end(), start, len),
+            tail_end: offset_in(c.end().saturating_add(max_tail), start, len),
+            last: false,
         }
     }
-    out
+
+    /// Renders the next block. False once the clip and its tail are over.
+    fn next(&mut self, s: &Session, c: &super::Clip, start: Samples, len: usize) -> bool {
+        if self.last || self.end >= len {
+            return false;
+        }
+        self.at = self.end;
+        let n = (len - self.at).min(CLIP_FX_BLOCK);
+        self.fx.render(s, c, start.saturating_add(self.at as i64), n, &mut self.block);
+        self.end = self.at + n;
+        let peak = self.block.iter().flat_map(|b| b.iter().take(n)).fold(0.0f32, |p, y| p.max(y.abs()));
+        self.last = self.end >= self.clip_end && (self.end >= self.tail_end || peak < CLIP_FX_TAIL_FLOOR);
+        true
+    }
+}
+
+/// Where `at` is in the `len` samples from `start`.
+fn offset_in(at: Samples, start: Samples, len: usize) -> usize {
+    usize::try_from(at.saturating_sub(start).max(0)).unwrap_or(usize::MAX).min(len)
+}
+
+/// Where the effects of `c` start: the clip's own samples start inside the first chunk when it
+/// isn't on the grid.
+fn fx_start(c: &super::Clip, start: Samples, len: usize) -> usize {
+    let first = offset_in(c.start, start, len);
+    first - first % CLIP_FX_CHUNK
+}
+
+impl<'a> ClipsRender<'a> {
+    pub fn new(s: &'a Session, track: TrackId, range: Range) -> Self {
+        Self::of(s, track, range, None)
+    }
+
+    fn of(s: &'a Session, track: TrackId, range: Range, only: Option<soundcraft_model::ClipId>) -> Self {
+        let t = s.track(track);
+        let channels = t.map_or(0, |t| t.channels().max(1));
+        let len = usize::try_from(range.len().max(0)).unwrap_or(0).min(MAX_RENDER_SAMPLES / channels.max(1));
+        let clips = t.into_iter().flat_map(|t| t.clips()).filter(|c| only.is_none_or(|id| c.id == id) && !c.muted && c.range().overlaps(&range));
+        let clips = clips.map(|clip| {
+            let how = if clip_fx_params(s, clip.id.0).is_some() { ClipState::Waiting } else { ClipState::Plain(0) };
+            ClipRender { clip, how }
+        });
+        ClipsRender { s, clips: clips.collect(), start: range.start, len, done: 0, channels, block: Vec::new() }
+    }
+
+    /// All of the range at once.
+    fn whole(mut self) -> Vec<Vec<f32>> {
+        let mut out = vec![vec![0.0f32; self.len]; self.channels];
+        self.add_next(&mut out, self.len);
+        out
+    }
+
+    /// The next samples of the range, at most `most`, as `(channels, n)`. `None` once it is done.
+    pub fn next_block(&mut self, most: usize) -> Option<(&[Vec<f32>], usize)> {
+        let n = most.min(self.len - self.done);
+        if n == 0 {
+            return None;
+        }
+        let mut block = std::mem::take(&mut self.block);
+        block.resize_with(self.channels, Vec::new);
+        for ch in &mut block {
+            ch.clear();
+            ch.resize(n, 0.0);
+        }
+        self.add_next(&mut block, n);
+        self.block = block;
+        Some((&self.block, n))
+    }
+
+    /// Adds the next `n` samples to `out`, clip after clip: a sum of floats depends on its order.
+    fn add_next(&mut self, out: &mut [Vec<f32>], n: usize) {
+        let (from, to) = (self.done, self.done + n);
+        for ClipRender { clip, how } in &mut self.clips {
+            if let ClipState::Plain(step) = how {
+                *step = render_clip_part(self.s, clip, self.start, self.len, Part { samples: from..to, step: *step, hint: true }, out);
+                continue;
+            }
+            if matches!(how, ClipState::Waiting) && fx_start(clip, self.start, self.len) < to {
+                *how = ClipState::Running(Box::new(ClipFxRender::new(self.s, clip, self.start, self.len, self.channels)));
+            }
+            let ClipState::Running(fx) = how else { continue };
+            let mut over = false;
+            loop {
+                let (a, b) = (fx.at.max(from), fx.end.min(to));
+                if a < b {
+                    for (o, x) in out.iter_mut().zip(&fx.block) {
+                        if let (Some(o), Some(x)) = (o.get_mut(a - from..b - from), x.get(a - fx.at..b - fx.at)) {
+                            o.iter_mut().zip(x).for_each(|(o, x)| *o += *x);
+                        }
+                    }
+                }
+                if fx.end >= to {
+                    break;
+                }
+                if !fx.next(self.s, clip, self.start, self.len) {
+                    over = true;
+                    break;
+                }
+            }
+            if over {
+                *how = ClipState::Done;
+            }
+        }
+        self.done = to;
+    }
 }
 
 /// The audio of [`render_track_pre_fader`], and how it lies against the timeline.
@@ -478,31 +587,16 @@ pub struct PreFader {
 
 /// Render one track through its inserts (pre-fader) — Commit / Freeze.
 pub fn render_track_pre_fader(s: &Session, track: TrackId, range: Range) -> PreFader {
-    let mut late: Vec<(Samples, Samples)> = Vec::new();
-    let (solo, bus) = pre_fader_session(s, track);
-    let (mut audio, render) = render_in_memory(&solo, bus, range, 1024, |render, before| {
-        // A block that ends inside the head that is taken off left nothing in the audio.
-        if render.done <= render.latency {
-            return;
+    let mut render = PreFaderRender::new(s, track, range);
+    let mut audio = vec![Vec::with_capacity(render.len); render.channels()];
+    while let Some((block, n)) = render.next_block() {
+        for (o, c) in audio.iter_mut().zip(block) {
+            o.extend_from_slice(c.get(..n).unwrap_or_default());
         }
-        let head = Samples::try_from(render.latency).unwrap_or(Samples::MAX);
-        let age = match render.eng.strips.get(&track).map(|strip| strip.send_post_age) {
-            Some(SignalAge::Known(age)) => Samples::try_from(age).unwrap_or(Samples::MAX),
-            _ => 0,
-        };
-        let by = age.saturating_sub(head);
-        if late.last().is_none_or(|&(_, last)| last != by) {
-            late.push((Samples::try_from(before.saturating_sub(render.latency)).unwrap_or(Samples::MAX), by));
-        }
-    });
-    // Mono strips: fold back to one channel (undo the centre pan law).
-    if s.track(track).is_some_and(|t| strip_channels(t, 2) == 1)
-        && let Some(l) = audio.first().cloned()
-    {
-        let g = std::f32::consts::SQRT_2;
-        audio = vec![l.iter().map(|x| x * g).collect()];
     }
-    PreFader { audio, late, failed: render.failed_plugins(&solo), missing: render.missing_plugins(&solo) }
+    let failed = render.failed_plugins();
+    let missing = render.missing_plugins();
+    PreFader { audio, late: render.into_late(), failed, missing }
 }
 
 /// The session in which only `track` plays, and only up to its fader, with the bus it comes out on when it is too
@@ -539,7 +633,98 @@ fn pre_fader_session(s: &Session, track: TrackId) -> (Session, Option<BusId>) {
             t.mixer.vca = None;
         } else {
             t.inactive = true;
+            // Not heard, so its plugins needn't be made either: a hosted one takes long to load, and may only be
+            // made on the main thread.
+            t.mixer.inserts.iter_mut().for_each(|i| *i = None);
+            t.instrument = None;
         }
     }
     (solo, bus)
+}
+
+/// [`render_track_pre_fader`] a block at a time.
+pub struct PreFaderRender {
+    solo: Session,
+    bus: Option<BusId>,
+    prepared: Option<Vec<TrackValidity>>,
+    render: RangeRender,
+    track: TrackId,
+    mono: bool,
+    len: usize,
+    block: Vec<Vec<f32>>,
+    /// See [`PreFader::late`].
+    late: Vec<(Samples, Samples)>,
+}
+
+impl PreFaderRender {
+    pub fn new(s: &Session, track: TrackId, range: Range) -> Self {
+        let (solo, bus) = pre_fader_session(s, track);
+        let nch = source_channels(&solo, bus);
+        let len = usize::try_from(range.len().max(0)).unwrap_or(0).min(MAX_RENDER_SAMPLES / nch.max(1));
+        let render = RangeRender::new(&solo, bus, Range::new(range.start, range.start + len as i64), 1024);
+        let prepared = (len > 1024).then(|| prepare_validity(&solo, MAX_VALIDITY_BYTES)).flatten();
+        let mono = s.track(track).is_some_and(|t| strip_channels(t, 2) == 1);
+        PreFaderRender { solo, bus, prepared, render, track, mono, len, block: vec![Vec::new()], late: Vec::new() }
+    }
+
+    /// See [`PreFader::failed`], of the render so far.
+    pub fn failed_plugins(&self) -> Vec<(TrackId, usize)> {
+        self.render.failed_plugins(&self.solo)
+    }
+
+    /// See [`PreFader::missing`], of the render so far.
+    pub fn missing_plugins(&self) -> Vec<(TrackId, usize)> {
+        self.render.missing_plugins(&self.solo)
+    }
+
+    fn channels(&self) -> usize {
+        if self.mono { 1 } else { source_channels(&self.solo, self.bus) }
+    }
+
+    /// How many plugins it made.
+    #[cfg(test)]
+    pub(crate) fn plugin_count(&self) -> usize {
+        self.render.eng.strips.values().map(|s| s.plugins.iter().flatten().count() + usize::from(s.instrument.is_some())).sum()
+    }
+
+    /// The next samples of the range, as [`RangeRender::next_block`] gives them.
+    pub fn next_block(&mut self) -> Option<(&[Vec<f32>], usize)> {
+        let before = self.render.done;
+        let (_, n) = self.render.next_block_inner(&self.solo, self.prepared.as_deref())?;
+        self.note_delay(before);
+        let block = &self.render.tmp;
+        if !self.mono {
+            return Some((block, n));
+        }
+        // Mono strips: fold back to one channel (undo the centre pan law).
+        let g = std::f32::consts::SQRT_2;
+        if let (Some(out), Some(l)) = (self.block.first_mut(), block.first()) {
+            out.clear();
+            out.extend(l.iter().take(n).map(|x| x * g));
+        }
+        Some((&self.block, n))
+    }
+
+    /// How the audio lies against the timeline, once every block is out: see [`PreFader::late`].
+    pub fn into_late(self) -> Vec<(Samples, Samples)> {
+        self.late
+    }
+
+    /// Notes how far behind the timeline the block that began `before` samples into the render is.
+    fn note_delay(&mut self, before: usize) {
+        let render = &self.render;
+        // A block that ends inside the head that is taken off left nothing in the audio.
+        if render.done <= render.latency {
+            return;
+        }
+        let head = Samples::try_from(render.latency).unwrap_or(Samples::MAX);
+        let age = match render.eng.strips.get(&self.track).map(|strip| strip.send_post_age) {
+            Some(SignalAge::Known(age)) => Samples::try_from(age).unwrap_or(Samples::MAX),
+            _ => 0,
+        };
+        let by = age.saturating_sub(head);
+        if self.late.last().is_none_or(|&(_, last)| last != by) {
+            self.late.push((Samples::try_from(before.saturating_sub(render.latency)).unwrap_or(Samples::MAX), by));
+        }
+    }
 }

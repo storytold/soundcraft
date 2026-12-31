@@ -78,6 +78,15 @@ pub fn window_id(at: Slot) -> egui::Id {
     egui::Id::unique(("plugin", at.0.0, at.1))
 }
 
+/// "Insert A": what a window's title calls its slot.
+pub(crate) fn slot_name(slot: usize) -> String {
+    if slot == soundcraft_mix::INSTRUMENT_SLOT {
+        crate::localization::text("Instrument").to_string()
+    } else {
+        crate::localized_format!("Insert {letter}", letter = char::from(b'A'.saturating_add(slot as u8)))
+    }
+}
+
 impl SoundApp {
     /// The role of `at`'s plugin window, if it is open.
     pub fn plugin_window_role(&self, at: Slot) -> Option<Role> {
@@ -334,12 +343,7 @@ impl SoundApp {
     /// "Vox · Insert A": the track and slot a window shows, as its title starts.
     pub(crate) fn slot_place(&self, at: Slot) -> String {
         let track = self.engine.session().track(at.0).map(|t| t.name.clone()).unwrap_or_default();
-        let slot = if at.1 == soundcraft_mix::INSTRUMENT_SLOT {
-            crate::localization::text("Instrument").to_string()
-        } else {
-            crate::localized_format!("Insert {letter}", letter = char::from(b'A'.saturating_add(at.1 as u8)))
-        };
-        format!("{track} · {slot}")
+        format!("{track} · {}", slot_name(at.1))
     }
 
     /// `at` no longer has a window: forget where it was opened from, and close the plugin's own
@@ -416,7 +420,7 @@ pub(crate) fn slot_value(slot: usize) -> Value {
     if slot == soundcraft_mix::INSTRUMENT_SLOT { json!("instrument") } else { json!(slot) }
 }
 
-/// The params doc of `window.plugin`, `window.plugin_close` and `window.plugin_keep`.
+/// The params doc of `window.plugin`, `window.plugin_close`, `window.plugin_keep` and `ui.plugin_thumbnail`.
 pub(crate) fn params_doc(id: &str) -> Option<&'static str> {
     Some(match id {
         "window.plugin" => concat!(
@@ -433,6 +437,10 @@ pub(crate) fn params_doc(id: &str) -> Option<&'static str> {
         "window.plugin_keep" => concat!(
             "{track: id|name, slot, kept: bool} — make an open plugin window kept, or the reusable one (the old reusable window ",
             "becomes kept). Needs the open window. Reply: {track, slot, window, windows}"
+        ),
+        "ui.plugin_thumbnail" => concat!(
+            "{track?: id|name, slot: 0..|\"instrument\"} — keep a picture of the slot's open plugin editor as that plugin's tile ",
+            "(Windows only so far; track defaults to the selected one). Needs the open window. Reply: {plugin, thumbnail: path}"
         ),
         _ => return None,
     })

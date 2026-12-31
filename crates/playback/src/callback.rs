@@ -53,6 +53,8 @@ pub(crate) struct Fault {
     late_callbacks: std::sync::atomic::AtomicU64,
     worst_load: AtomicU32,
     callbacks: std::sync::atomic::AtomicU64,
+    /// Underruns the device reported since the stream opened; [`Player::take_health`] leaves it.
+    dropouts: std::sync::atomic::AtomicU64,
 }
 
 /// How the realtime audio path keeps up, for the UI and for stress tests: since the output
@@ -147,9 +149,14 @@ impl Fault {
             self.note_lost(devices::stream_reset(e));
         } else if e.kind() == cpal::ErrorKind::Xrun {
             self.xruns.fetch_add(1, Ordering::Relaxed);
+            self.dropouts.fetch_add(1, Ordering::Relaxed);
             return true;
         }
         false
+    }
+
+    pub(crate) fn dropouts(&self) -> u64 {
+        self.dropouts.load(Ordering::Relaxed)
     }
 
     pub(crate) fn health(&self) -> AudioHealth {
@@ -1703,6 +1710,7 @@ impl AudioState {
     /// UI has not taken yet. If the UI holds the snapshot right now, they wait in `unsent`.
     fn publish_meters(&mut self) {
         self.unsent.accumulate(&self.mix.main_meter, &self.mix.meters);
+        self.unsent.accumulate_listen(&self.mix.listen_peaks());
         // Monitoring an input with the transport stopped comes through here too.
         self.unsent.loudness = if self.playing { self.mix.main_loudness } else { self.mix.main_loudness.while_stopped() };
         self.forget_meters();
@@ -1711,6 +1719,7 @@ impl AudioState {
             && let Ok(mut m) = self.shared.meters.try_lock()
         {
             m.accumulate(&self.unsent.main, &self.unsent.tracks);
+            m.accumulate_listen(&self.unsent.listen.0);
             m.loudness = self.unsent.loudness;
             m.loudness_resets_done = self.unsent.loudness_resets_done;
             self.unsent.reset_levels();
@@ -1821,6 +1830,11 @@ impl AudioState {
     /// Fill a part of an interleaved device buffer of `device_frames` frames, whose parts are all
     /// filled in one device callback: no input arrives between them.
     pub(crate) fn fill_part(&mut self, out: &mut [f32], channels: usize, device_frames: usize) {
+        let mut unplayable: soundcraft_mix::OutputMask = [0; soundcraft_mix::MAX_HARDWARE_CHANNELS / 64];
+        for (bits, word) in unplayable.iter_mut().zip(&self.shared.unplayable) {
+            *bits = word.load(Ordering::Relaxed);
+        }
+        self.mix.set_unplayable_outputs(unplayable);
         self.fill_session(out, channels, device_frames);
         let main = self.mix.main_device_outputs(channels.max(1));
         self.preview.mix(&self.shared.preview, out, channels, main);
@@ -2975,12 +2989,18 @@ pub(crate) fn copy_meter_snapshot(source: &MeterSnapshot, out: &mut MeterSnapsho
         out.tracks.entry(*id).or_default().copy_from(meter);
     }
     out.main.copy_from(&source.main);
+    out.listen = source.listen;
     out.loudness = source.shown_loudness();
 }
 
 impl Side {
     pub(crate) fn capture_states(&mut self) -> PluginStates {
         self.capture_states_checked().0
+    }
+
+    /// The slots whose instance can be asked for its state.
+    pub(crate) fn state_slots(&self) -> Vec<(TrackId, usize)> {
+        self.states.keys().filter(|k| !matches!(self.refused.get(*k), Some(Refused::Unopened(_)))).copied().collect()
     }
 
     /// Every live instance's state, and the slots whose instance failed to give one.
@@ -3181,6 +3201,24 @@ impl Side {
         self.heard.remove(&key);
         self.named.remove(&key);
         self.editors.insert(key, e);
+    }
+
+    /// The open editor's picture, only from an instance of `plugin`: a slot replaced since its instance was made
+    /// still holds the old plugin's editor until the next session update, and its picture isn't the new one's.
+    pub(crate) fn capture(&mut self, key: (TrackId, usize), plugin: &str) -> Result<soundcraft_dsp::EditorImage, String> {
+        // A built-in plugin has no window of its own: refused before anything is read, whatever editor the slot still
+        // holds from the plugin it replaced. Only a hosted one gets an instance (and may still be loading).
+        if !soundcraft_mix::is_third_party(plugin) {
+            return Err("this plugin has no window of its own".into());
+        }
+        if self.shadow.get(&key).is_none_or(|(id, _, _)| id != plugin) {
+            return Err("the plugin in that slot is still loading; open its window once it has loaded".into());
+        }
+        let e = self.editors.get_mut(&key).ok_or_else(|| "this plugin has no window of its own (or it is not loaded)".to_string())?;
+        if !e.is_open() {
+            return Err("open the plugin's window first".into());
+        }
+        e.capture()
     }
 
     /// Shows a value set elsewhere in the open editor at `key`. False when there is none, or it

@@ -575,6 +575,19 @@ fn a_later_command_supersedes_an_insert_edit_drained_by_a_refused_export() {
     assert_eq!(gain(&app.engine), -12.0);
 }
 
+/// A knob turned in a plug-in's window just before a copy was saved still waits for the open session: leaving asks.
+#[test]
+fn leaving_asks_about_an_insert_edit_an_export_holds_back() {
+    let (mut app, track) = fixture();
+    app.engine.execute("mix.insert", &json!({"track": track.0, "slot": 0, "plugin": "gain"})).unwrap();
+    app.engine.mark_clean();
+    let mut reports = vec![(track, 0, "gain".into(), -6.0)];
+    app.editor_poll_fixture = Some(Box::new(move |_| (std::mem::take(&mut reports), vec![], vec![])));
+    assert!(app.run("session.save_copy", json!({})).is_err());
+    assert!(!app.engine.is_dirty(), "the open session doesn't have the edit yet");
+    assert!(crate::dialogs::ask_to_save(&mut app, "session.new", &json!({})));
+}
+
 /// Save Copy In next to the open session gives the copy's audio the names of files that are gone.
 #[test]
 fn a_copy_saved_where_the_moved_session_was_leaves_each_clip_its_audio() {
@@ -620,5 +633,173 @@ fn a_copy_saved_where_the_moved_session_was_leaves_each_clip_its_audio() {
         let played: Vec<_> =
             s.tracks.iter().flat_map(|t| t.clips()).map(|c| s.pool.get(c.source().unwrap()).unwrap().buffer.channels[0][0]).collect();
         assert_eq!(played, levels, "copied: {copied}, saved first: {saved_first}");
+    }
+}
+
+/// Waits until the recovery copy for a plugin that is late is in `root`, then has it answer.
+fn late(app: &mut SoundApp, watch: soundcraft_engine::autosave::SettingsRead, at: (TrackId, usize), root: &std::path::Path) {
+    watch.asking(at, "Late");
+    let start = std::time::Instant::now();
+    while !app.autosaver.as_ref().unwrap().worked() {
+        assert!(start.elapsed() < std::time::Duration::from_secs(20), "no copy in {}", root.display());
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    watch.answered(None);
+    app.settings_read(watch);
+}
+
+/// What a plugin's window reported and what was read before in the same look are in the copy made when the next plugin
+/// is late, though the session takes them only afterwards.
+#[test]
+fn a_recovery_copy_has_what_the_session_is_still_to_take() {
+    let dir = Folder::new();
+    let (mut app, track) = fixture();
+    let instrument = soundcraft_mix::INSTRUMENT_SLOT;
+    app.engine.session_mut().track_mut(track).unwrap().instrument.as_mut().unwrap().params.insert("tone".into(), 0.25);
+    let root = dir.path("Autosave");
+    app.autosave_dir = Some(root.clone());
+    app.set_plugin_answer_time(std::time::Duration::from_millis(30));
+    // Drained for a bounce, and still in hand while the window's reports are gone through.
+    app.editor_poll_fixture = Some(Box::new(move |_| {
+        (vec![(track, instrument, "tone".into(), 0.75), (track, instrument, "only in its state".into(), 0.5)], Vec::new(), Vec::new())
+    }));
+    app.take_editor_edits_for_export();
+    let reports = [(track, 0, "level".to_string(), 0.5), (track, 0, "broken".to_string(), f32::NAN)];
+    let states = vec![(track, instrument, b"live instrument".to_vec())];
+    let watch = app.watch_settings_read(&states, &reports).unwrap();
+    late(&mut app, watch, (track, 0), &root);
+    drop(app);
+
+    let mut recovered = Engine::default();
+    soundcraft_engine::autosave::recover(&mut recovered, &soundcraft_engine::autosave::leftovers(&root)[0]).unwrap();
+    let t = recovered.session().track(track).unwrap();
+    let plugin = t.instrument.as_ref().unwrap();
+    assert_eq!(plugin.state_bytes().unwrap(), b"live instrument");
+    assert_eq!(plugin.params.iter().collect::<Vec<_>>(), [(&"tone".to_string(), &0.75)]);
+    let insert = t.mixer.inserts[0].as_ref().unwrap();
+    assert_eq!(insert.params.iter().collect::<Vec<_>>(), [(&"level".to_string(), &0.5)]);
+}
+
+/// The folder of a session recovered and saved elsewhere stays, but its note goes once the plugin has answered: in the
+/// next frame, on the way out before that, or later when the disk refused it at first.
+#[test]
+fn a_recovery_folder_that_stays_loses_the_note_about_a_plugin_that_answered() {
+    for how in ["next frame", "closed", "another recovered", "refused"] {
+        check_kept_folder(how);
+    }
+}
+
+fn check_kept_folder(how: &str) {
+    use soundcraft_engine::file_access::{AutomationRoots, confine};
+    let dir = Folder::new();
+    let root = dir.path("Autosave");
+    let (mut first, track) = fixture();
+    first.engine.path = None;
+    first.autosave_dir = Some(root.clone());
+    first.close_autosave();
+    let (mut app, _) = fixture();
+    app.autosave_dir = Some(root.clone());
+    app.set_plugin_answer_time(std::time::Duration::from_millis(30));
+    app.recover(&soundcraft_engine::autosave::leftovers(&root)[0]);
+    let project = dir.path("New").join("Song.scraft");
+    confine(Some(&AutomationRoots::local()), || app.run("session.save_as", json!({"path": project}))).unwrap();
+    app.autosave_changes();
+    app.autosaver.as_ref().unwrap().flush().unwrap();
+    app.autosaver.as_ref().unwrap().worked();
+    assert!(!app.engine.is_dirty());
+    assert!(app.engine.needs_recovery_copy());
+
+    let files = |name: &str| std::fs::read_dir(&root).unwrap().flatten().filter(|d| d.path().join(name).is_file()).count();
+    let watch = app.watch_settings_read(&Vec::new(), &[]).unwrap();
+    late(&mut app, watch, (track, 0), &root);
+    assert_eq!(files("unanswered-plugin.json"), 1);
+    let folders = files("session.scraft");
+    match how {
+        "closed" => app.close_autosave(),
+        "another recovered" => {
+            let other = dir.path("Other");
+            let (mut third, _) = fixture();
+            third.engine.path = None;
+            third.autosave_dir = Some(other.clone());
+            third.close_autosave();
+            app.recover(&soundcraft_engine::autosave::leftovers(&other)[0]);
+        }
+        "refused" => {
+            let folder = |d: std::fs::DirEntry| Some(d.path()).filter(|d| d.join("unanswered-plugin.json").is_file());
+            let session = std::fs::read_dir(&root).unwrap().flatten().find_map(folder).unwrap().join("session.scraft");
+            let text = std::fs::read(&session).unwrap();
+            std::fs::remove_file(&session).unwrap();
+            std::fs::create_dir(&session).unwrap();
+            app.autosave_changes();
+            app.autosaver.as_ref().unwrap().flush().unwrap_err();
+            std::fs::remove_dir(&session).unwrap();
+            std::fs::write(&session, text).unwrap();
+            app.autosave_changes();
+            assert_eq!(files("unanswered-plugin.json"), 1, "still the older copy");
+            app.last_autosave = std::time::Instant::now().checked_sub(std::time::Duration::from_secs(121));
+            app.autosave();
+            // (not by a flush, which tries a refused write again by itself)
+            let start = std::time::Instant::now();
+            while files("unanswered-plugin.json") > 0 {
+                assert!(start.elapsed() < std::time::Duration::from_secs(20), "not tried again");
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
+        _ => app.autosave_changes(),
+    }
+    app.autosaver.as_ref().unwrap().flush().unwrap();
+    let folders = folders + usize::from(how == "another recovered");
+    assert_eq!((files("unanswered-plugin.json"), files("session.scraft")), (0, folders), "{how}");
+    app.autosave_changes();
+    assert_eq!(app.late_copy, crate::LateCopy::None, "{how}");
+}
+
+/// A recovery copy takes what plugin windows reported right after Undo or a linked edit by the rules the session does.
+#[test]
+fn a_recovery_copy_tells_echoes_from_edits_as_the_session_does() {
+    use crate::tests::{gain_report, linked_gain, linked_gain_pair};
+    for (shows, undo, wait, reports) in [
+        (false, true, 0, vec![-9.0]),
+        (true, true, 0, vec![-9.0]),
+        (false, true, 0, vec![-6.0]),
+        (false, true, 0, vec![-9.0, -6.0]),
+        (false, false, 0, vec![-3.0]),
+        (true, false, 0, vec![-3.0]),
+        (false, false, 0, vec![-6.0]),
+        (false, false, 0, vec![-9.0, -6.0]),
+        (true, false, 0, vec![-9.0, -3.0]),
+        // (long after the links, so it is an edit)
+        (true, false, 5, vec![-3.0]),
+    ] {
+        let dir = Folder::new();
+        let (mut app, kick, snare) = linked_gain_pair();
+        let root = dir.path("Autosave");
+        app.autosave_dir = Some(root.clone());
+        app.set_plugin_answer_time(std::time::Duration::from_millis(30));
+        if !shows {
+            app.editor_corrections = None;
+        }
+        let at = if undo {
+            gain_report(&mut app, kick, -6.0);
+            app.run("edit.undo", json!({})).unwrap();
+            kick
+        } else {
+            gain_report(&mut app, kick, -3.0);
+            gain_report(&mut app, kick, -6.0);
+            snare
+        };
+        app.advance_test_clock(std::time::Duration::from_secs(wait));
+        let shown = app.editor_corrections.clone();
+        let reports: Vec<_> = reports.into_iter().map(|v| (at, 1, "gain".to_string(), v)).collect();
+        let watch = app.watch_settings_read(&Vec::new(), &reports).unwrap();
+        late(&mut app, watch, (at, 1), &root);
+        assert_eq!(app.editor_corrections, shown, "nothing is shown for the copy");
+        app.store_editor_changes(reports.clone(), Vec::new());
+        let stored = [kick, snare].map(|t| linked_gain(&app, t));
+        app.autosaver = None;
+        let mut recovered = Engine::default();
+        soundcraft_engine::autosave::recover(&mut recovered, &soundcraft_engine::autosave::leftovers(&root)[0]).unwrap();
+        let copy = [kick, snare].map(|t| recovered.session().track(t).unwrap().mixer.inserts[1].as_ref().unwrap().params["gain"]);
+        assert_eq!(copy, stored, "shows {shows}, undo {undo}, after {wait} s, {reports:?}");
     }
 }

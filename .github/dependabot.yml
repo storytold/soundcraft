@@ -20,6 +20,8 @@ updates:
         update-types: ["version-update:semver-major", "version-update:semver-minor"]
       - dependency-name: "egui_kittest"
         update-types: ["version-update:semver-major", "version-update:semver-minor"]
+      # craft-host (craft-libs) and sibling apps pin fmv-macos-events = "=0.1.0"; bump with craft-libs.
+      - dependency-name: "fmv-macos-events"
     commit-message:
       prefix: "chore(deps)"
 

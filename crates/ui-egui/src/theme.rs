@@ -109,6 +109,20 @@ impl ThemeMode {
     }
 }
 
+/// The small joined keys inside the counter panels, dimmer than the toolbar's other keys: the faces and what is on them.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PanelKeyTokens {
+    /// Around the keys, and between them.
+    pub line: Color32,
+    /// Off: the face, then the ink. As in the pairs below.
+    pub off: [Color32; 2],
+    pub on: [Color32; 2],
+    /// The keys that clear every solo, mute and freeze, while there is one.
+    pub solo: [Color32; 2],
+    pub mute: [Color32; 2],
+    pub freeze: [Color32; 2],
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Tokens {
     pub window_bg: Color32,
@@ -196,8 +210,9 @@ pub struct Tokens {
     pub mode_slip: Color32,
     pub mode_grid: Color32,
     pub mode_grid_relative: Color32,
-    /// Counter-panel toggle (Grid, Count Off), off.
+    /// Counter-panel toggle (Grid), off.
     pub counter_off: Color32,
+    pub panel_keys: PanelKeyTokens,
     /// Outline of the counter panels.
     pub counter_border: Color32,
     /// Divider inside the counter panels.
@@ -456,6 +471,11 @@ impl CleanQColours {
 }
 
 impl Tokens {
+    /// The fill and the text of the main timebase ruler: its row is lit, and its text stands out more than the others'.
+    pub fn main_ruler(&self) -> (Color32, Color32) {
+        (self.ruler_bg.lerp_to_gamma(self.text, 0.12), self.ruler_text.lerp_to_gamma(self.text, 0.45))
+    }
+
     /// Text drawn on a coloured fill (the accent, a category colour): of the theme's text colours, the one that
     /// reads best on it.
     pub fn text_on(&self, fill: Color32) -> Color32 {
@@ -540,10 +560,10 @@ impl Tokens {
         name_field_sel: Color32::from_rgb(232, 232, 232),
         ruler_bg: Color32::from_rgb(40, 40, 41),
         ruler_label_bg: Color32::from_rgb(40, 40, 41),
-        ruler_text: Color32::from_rgb(178, 178, 180),
+        ruler_text: Color32::from_rgb(150, 150, 152),
         ruler_tick: Color32::from_rgb(96, 96, 98),
-        tempo_ruler: Color32::from_rgb(46, 116, 78),
-        meter_ruler: Color32::from_rgb(44, 108, 140),
+        tempo_ruler: Color32::from_rgb(38, 100, 66),
+        meter_ruler: Color32::from_rgb(36, 94, 122),
         marker_ruler: Color32::from_rgb(46, 46, 48),
         playlist_bg: Color32::from_rgb(36, 36, 37),
         playlist_alt: Color32::from_rgb(40, 40, 41),
@@ -583,6 +603,14 @@ impl Tokens {
         mode_grid: Color32::from_rgb(86, 162, 238),
         mode_grid_relative: Color32::from_rgb(176, 134, 238),
         counter_off: Color32::from_rgb(30, 50, 32),
+        panel_keys: PanelKeyTokens {
+            line: Color32::from_rgb(28, 38, 30),
+            off: [Color32::from_rgb(11, 18, 12), Color32::from_rgb(80, 154, 92)],
+            on: [Color32::from_rgb(43, 99, 56), Color32::from_rgb(180, 245, 191)],
+            solo: [Color32::from_rgb(55, 49, 15), Color32::from_rgb(230, 205, 72)],
+            mute: [Color32::from_rgb(59, 38, 13), Color32::from_rgb(240, 160, 70)],
+            freeze: [Color32::from_rgb(18, 41, 61), Color32::from_rgb(116, 185, 240)],
+        },
         counter_border: Color32::from_rgb(50, 50, 50),
         counter_rule: Color32::from_rgb(40, 40, 40),
         tool_bracket_off: Color32::from_rgb(64, 64, 66),
@@ -661,7 +689,7 @@ impl Tokens {
         text_dark: Color32::from_rgb(16, 17, 20),
         header_text: Color32::from_rgb(30, 32, 36),
         counter_bg: Color32::from_rgb(224, 226, 228),
-        counter_text: Color32::from_rgb(18, 108, 40),
+        counter_text: Color32::from_rgb(14, 100, 36),
         counter_label: Color32::from_rgb(54, 57, 63),
         accent: Color32::from_rgb(62, 116, 180),
         accent_dark: Color32::from_rgb(43, 88, 145),
@@ -719,6 +747,14 @@ impl Tokens {
         mode_grid: Color32::from_rgb(62, 116, 180),
         mode_grid_relative: Color32::from_rgb(124, 82, 178),
         counter_off: Color32::from_rgb(192, 212, 198),
+        panel_keys: PanelKeyTokens {
+            line: Color32::from_rgb(169, 179, 172),
+            off: [Color32::from_rgb(216, 222, 218), Color32::from_rgb(71, 101, 77)],
+            on: [Color32::from_rgb(143, 196, 155), Color32::from_rgb(6, 51, 15)],
+            solo: [Color32::from_rgb(230, 217, 154), Color32::from_rgb(87, 69, 0)],
+            mute: [Color32::from_rgb(239, 203, 164), Color32::from_rgb(107, 52, 0)],
+            freeze: [Color32::from_rgb(181, 208, 232), Color32::from_rgb(15, 68, 112)],
+        },
         counter_border: Color32::from_rgb(118, 121, 127),
         counter_rule: Color32::from_rgb(188, 191, 196),
         tool_bracket_off: Color32::from_rgb(172, 175, 181),
@@ -1952,14 +1988,19 @@ mod tests {
     fn small_text_reads_on_the_faces_it_is_painted_on() {
         for (name, t) in [("dark", Tokens::DARK), ("light", Tokens::LIGHT)] {
             let slot = t.slot_face[0].lerp_to_gamma(t.slot_face[1], 0.5);
+            let track_marker = composite(crate::edit_window::marker_band(rgb(crate::edit_window::DEFAULT_MARKER_COLOR)), t.marker_ruler);
             let mut pairs = vec![
                 ("dimmed text on a panel", t.text_dim, t.panel_bg2),
                 ("dimmed text on a selected strip", t.text_dim, t.strip_selected),
                 ("dimmed text on a selector", t.text_dim, slot),
                 ("an active counter key", t.mode_on_text, t.mode_on),
                 ("an idle counter key", t.mode_off_text, t.counter_off),
-                ("the tempo ruler", t.marker_text, t.tempo_ruler),
-                ("the meter ruler", t.marker_text, t.meter_ruler),
+                ("the tempo ruler", t.text, t.tempo_ruler),
+                ("the meter ruler", t.text, t.meter_ruler),
+                ("a ruler's name", t.ruler_text, t.panel_bg),
+                ("a ruler's numbers", t.ruler_text, t.ruler_bg),
+                ("the main ruler's name and numbers", t.main_ruler().1, t.main_ruler().0),
+                ("a track marker's name on its band", t.marker_text, track_marker),
             ];
             for mode in [t.auto_read, t.auto_write, t.auto_touch, t.auto_latch] {
                 pairs.extend([("an automation mode in Edit", mode, slot), ("an automation mode in Mix", mode, t.button)]);
@@ -1970,6 +2011,9 @@ mod tests {
             for lit in [t.solo, t.mute, t.input, t.accent] {
                 pairs.push(("a lit key", t.text_on(lit), lit));
             }
+            pairs.extend([("a value on a counter", t.counter_text, t.counter_bg), ("a value on a grey panel", t.counter_text, t.toolbar_group)]);
+            let keys = t.panel_keys;
+            pairs.extend([keys.off, keys.on, keys.solo, keys.mute, keys.freeze].map(|[fill, ink]| ("a small key in a counter panel", ink, fill)));
             for (what, ink, fill) in pairs {
                 let ratio = contrast_ratio(ink, fill);
                 assert!(ratio >= 4.5, "{name}, {what}: {ink:?} on {fill:?} is {ratio:.2}");

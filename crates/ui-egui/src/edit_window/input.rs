@@ -2,7 +2,7 @@ use super::automation::{automation_id, breakpoint_at, plugin_range, shown_automa
 use super::clips::fade_control_position;
 use super::drag::{ClipDrag, crossfade_drag_range, crossfade_drag_span, drag_snap, fade_curve_drag_value, fade_drag_range, refuse_drop, spot_or_run};
 use super::gain_line::{self, GainHit, GainLane};
-use super::layout::{sample_at, x_of};
+use super::layout::{lane_rect, sample_at, x_of};
 use super::{
     Align2, Arc, AutoParam, Clip, ClipContent, ClipId, Color32, Dialog, EditMode, Gesture, GridValue, NoteValue, Pos2, Range, Rect, Samples, Sense,
     Session, SoundApp, Spot, Stroke, StrokeKind, Tokens, Tool, Track, TrackId, Ui, json, ops, pos2, regular, vec2,
@@ -22,6 +22,22 @@ pub(super) fn snapping(s: &Session) -> bool {
 
 pub(super) fn clip_at(track: &Track, at: Samples) -> Option<&Clip> {
     track.clips().iter().rev().find(|c| c.range().contains(at))
+}
+
+/// The position under the pointer at `p` over the tracks or their rulers, and the clip there with its track.
+pub(crate) fn at_pointer(app: &SoundApp, p: Pos2) -> Option<(Samples, Option<(&Track, &Clip)>)> {
+    let s = app.engine.session();
+    let tl = super::layout::rect(app.edit_layout.timeline);
+    let rulers = super::layout::rect(app.edit_layout.body).y_range();
+    if !tl.is_positive() || !tl.x_range().contains(p.x) || !(rulers.min..=tl.max.y).contains(&p.y) {
+        return None;
+    }
+    let at = sample_at(s, tl, p.x);
+    let track = app.edit_layout.rows.iter().filter(|_| tl.contains(p)).find_map(|&(id, row)| {
+        let track = s.track(TrackId(id))?;
+        lane_rect(s, track, super::layout::rect(row), tl).contains(p).then_some(track)
+    });
+    Some((at, track.and_then(|track| Some((track, clip_at(track, at)?)))))
 }
 
 /// The unity-gain end of each existing fade, at the top of the clip body.
@@ -855,7 +871,7 @@ fn clip_context_menu(app: &mut SoundApp, ui: &mut Ui, clip: Option<ClipId>) {
         ui.separator();
         for (label, cmd) in edits {
             if menu_button(ui, label, cmd, true) {
-                let _ = app.run(cmd, json!({}));
+                let _ = crate::work::run(app, cmd, json!({}));
             }
         }
     }
