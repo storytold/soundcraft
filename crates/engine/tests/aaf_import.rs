@@ -865,6 +865,40 @@ fn a_missing_wav_keeps_its_clips_beside_a_file_that_is_left_out() {
     assert!(p["plan"]["warnings"].to_string().contains("1 edit(s) kept without sound"), "{p}");
 }
 
+/// An MXF recording that is left out, at another rate than the song's, has no say in it either.
+#[test]
+fn a_missing_wav_goes_by_the_files_that_come_in_on_its_track() {
+    use craft_aaf::{model::Document, time::FrameRate, time::Tick};
+    struct Files;
+    impl MediaResolver for Files {
+        fn resolve(&mut self, locator: &std::path::Path) -> Result<MediaInfo, MediaError> {
+            let path = locator.to_string_lossy().into_owned();
+            if locator.ends_with("Gone.wav") {
+                return Err(MediaError::Missing(path));
+            }
+            Ok(MediaInfo { path, relinked_from: None, channels: 2, frames: 48_000, sample_rate: 48_000 })
+        }
+    }
+    // The missing file's channels, what is on its track, and which of them come in.
+    for (gone, items, comes_in) in [(2, vec![0, 3], vec!["Gone.wav"]), (1, vec![0, 4, 3], vec!["Here.wav"])] {
+        let f = DocAaf::new();
+        let mut sources: Vec<_> = ["Slow.mxf", "One.mxf", "Two.mxf", "Gone.wav", "Here.wav"].map(|n| f.source(n, 48_000, false)).into();
+        (sources[0].sample_rate, sources[0].length) = (44_100, Tick::from_units(1, 1));
+        (sources[3].channels, sources[3].file_channels) = (gone, gone);
+        (sources[4].channels, sources[4].file_channels) = (2, 2);
+        let track = |items: Vec<usize>| sound_composition("Song", FrameRate::FPS_25, items.into_iter().map(|n| cut(n, 0, 10)).collect());
+        let mut song = track(items);
+        for (n, recording) in [(2, 1), (3, 2)] {
+            song.tracks.extend(track(vec![recording]).tracks.into_iter().map(|t| craft_aaf::model::CTrack { number: n, ..t }));
+        }
+        f.write(&Document { compositions: vec![song], sources, ..Default::default() });
+        let options = AafOptions { composition: None, base_dir: &f.dir, default_name: "Song", session_rate: None };
+        let plan = read_turnover_from(std::fs::File::open(f.path()).unwrap(), &options, &mut Files).unwrap();
+        let clips: Vec<_> = plan.tracks[0].clips.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!((plan.tracks[0].channels, clips), (2, comes_in), "{:?}", plan.warnings);
+    }
+}
+
 /// A session saved beside the `Audio Files` its AAF points to looks for a missing WAV in the folder it
 /// writes new audio to. New audio of that name doesn't take the missing file's place.
 #[test]

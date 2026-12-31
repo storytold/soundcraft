@@ -172,16 +172,18 @@ impl Plan {
     }
 
     /// Gives each track the channels of the files its edits play, which have to agree. After
-    /// [`Plan::settle_rate`]: a file that was left out doesn't count.
+    /// [`Plan::settle_rate`]: a file that was left out doesn't count. Edits of a file that isn't there
+    /// stay only when it has the channels of those that are.
     fn settle_layouts(&mut self) -> Result<()> {
-        let channels: HashMap<&str, u16> = self.sources.iter().map(|s| (s.key.as_str(), s.channels)).collect();
+        let files: HashMap<&str, (bool, u16)> = self.sources.iter().map(|s| (s.key.as_str(), (s.missing, s.channels))).collect();
         for t in &mut self.tracks {
-            let mut of_edits = t.clips.iter().filter_map(|c| channels.get(c.source.as_str()).copied());
-            let Some(first) = of_edits.next() else { continue };
-            if of_edits.any(|n| n != first) {
+            let file = |c: &ImportClip| files.get(c.source.as_str()).copied();
+            let Some((_, channels)) = t.clips.iter().filter_map(file).min_by_key(|(missing, _)| *missing) else { continue };
+            if t.clips.iter().filter_map(file).any(|(missing, n)| !missing && n != channels) {
                 return Err(ImportError(format!("Mixed channel layouts in track: {}", t.name)));
             }
-            t.channels = first;
+            t.clips.retain(|c| file(c).is_none_or(|(_, n)| n == channels));
+            t.channels = channels;
         }
         Ok(())
     }
