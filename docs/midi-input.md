@@ -240,6 +240,42 @@ Quantize applies, on the session's grid (a note it would move out of the clip st
 played), and Event › Restore Performance brings back the notes as played. One **Undo** removes the
 clip.
 
+## 5. Without the window
+
+`soundcraft-cli` and a headless MCP session reach the same devices. They open them only while a
+command runs, so nothing is taken from another program in between.
+
+- `setup.midi_input_devices {}` lists the devices, with `open` true for each one that could be opened.
+  `{"disable": ["Drum Pad"]}` leaves a device out for the rest of that run; the switches in the
+  window's Playback Engine are not read or changed. Give the whole name as listed; one that matches no
+  device comes back in `not_connected`.
+- `transport.record {"seconds": 30}` records onto the record-enabled MIDI and instrument tracks, from
+  the insertion point or into the timeline selection (the edit selection while the two are linked),
+  with pre- and post-roll and Loop Record as in the window (from an insertion point with pre-roll on,
+  the pre-roll only plays and recording punches in at the insertion point). It ends after `seconds`,
+  or at the end of the selection when that comes first. The reply gives the new `clips`, the range
+  they cover (`from`, `to`), and `problems`, which is empty when the take is complete.
+- `transport.play {"seconds": 30}` plays from the timeline selection (the edit selection while the
+  two are linked), with pre- and post-roll and Loop Playback as in the window (looped playback plays
+  the pre-roll once before the first round), or from `from`.
+
+The keyboard is heard through the track's instrument, on the default audio output. Without an audio
+output the take is still recorded, and `problems` says that nothing could be heard. A device that
+another program holds, a device that disconnects during the take (even if it comes back before the
+take ends), dropped SysEx messages, or a system MIDI error (during `transport.play` as well) are
+reported in `problems` too. The command returns when it is over; an MCP client can ask for at most
+600 seconds at a time. Ctrl+C ends it early and keeps the take, and `--save` still saves it; a second
+Ctrl+C ends the program at once. (If the parent ignored SIGINT, SIGTERM or SIGHUP — as under `nohup`
+— the handler is not installed and those signals stay ignored.) In `run` and `script`, if a later
+command or `--bounce`/`--save` fails after `transport.record` made clips, the take is autosaved for
+recovery and the error names the recovery folder. When an MCP client closes its connection, or the
+server is asked to end, Play and Record stop at once. A take that was not saved, also one from
+earlier, is kept as unsaved work by the engine's recovery: the window offers it when it starts. In a
+confined session (plain `mcp` using the agent folders, or `--automation-write-root`), it is in
+`SoundCraft Autosave` in the agent write folder instead, a session file with its audio. When it
+cannot be written, `problems` says so. It refuses to record while an audio track is record-enabled:
+recording audio needs the window.
+
 ## If something is lost
 
 The path from a device to the engine has a fixed size. From all MIDI inputs together it plays about
@@ -280,7 +316,8 @@ far; each delivery of a SysEx message counts, so the number keeps moving during 
 `midi_events_dropped`. See [control-protocol.md](control-protocol.md).
 
 `setup.midi_input_devices {"enable": [names], "disable": [names]}` switches devices as the
-checkboxes do; the reply lists each device's `name`, `enabled` and `open`.
+checkboxes do; the reply lists each device's `name`, `enabled` and `open`. Without the window it
+switches them for that run only (section 5).
 
 `setup.midi_studio` replies with the `devices` names kept in the session (a list it stores,
 nothing more). In the desktop app the reply also has `ports`, the MIDI input ports as the system
