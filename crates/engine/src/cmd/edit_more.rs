@@ -954,9 +954,7 @@ fn to_playlist(e: &mut Engine, p: &Value, dest: Dest, mv: bool, id: &str) -> Res
             Dest::New | Dest::Duplicate => {
                 let mut clips: Vec<Clip> =
                     if dest == Dest::Duplicate { s.track(*t).map(|tr| tr.clips().to_vec()).unwrap_or_default() } else { Vec::new() };
-                for c in &mut clips {
-                    c.id = crate::clip_effects::id_for_copy(s, c.id);
-                }
+                ops::renew_ids(s, &mut clips);
                 let Some(tr) = s.track_mut(*t) else { continue };
                 let name = new_playlist_name(tr);
                 tr.playlists.push(Playlist { name, clips });
@@ -973,13 +971,15 @@ fn to_playlist(e: &mut Engine, p: &Value, dest: Dest, mv: bool, id: &str) -> Res
         }
         // A move carries only what it clears from the main playlist; locked clips stay there.
         let clips = if mv { ops::take_range(s, *t, r) } else { ops::copy_range(s, *t, r) };
+        let performances = ops::copied_performances(s, *t, r, &clips);
         let main = s.track(*t).map_or(0, |tr| tr.active_playlist);
         if let Some(tr) = s.track_mut(*t) {
             tr.active_playlist = idx;
         }
         // All at once, so clips that overlap (crossfades) don't cut each other. Without Shuffle nothing refuses.
         let placed = ops::paste(s, *t, r.start, &clips, r.len(), false).unwrap_or_default();
-        crate::clip_effects::share_copy(s, clips.iter().map(|c| c.id).zip(placed), r.start);
+        crate::clip_effects::share_copy(s, clips.iter().map(|c| c.id).zip(placed.iter().copied()), r.start);
+        ops::keep_performances(s, &placed, performances);
         if let Some(tr) = s.track_mut(*t) {
             tr.active_playlist = main;
         }

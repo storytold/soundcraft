@@ -63,6 +63,7 @@ mod recording;
 mod recovery;
 mod selection_repeat;
 mod session_copy;
+mod session_import_tempo;
 mod session_inspect;
 mod session_transport;
 mod split_into_mono;
