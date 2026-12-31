@@ -221,6 +221,87 @@ impl SoundApp {
         self.autosave_dir.clone().is_some_and(|root| self.autosave_to(&root, Some(limit)).is_ok())
     }
 
+    /// Prepare for the window and graphics device to be recreated: take plugin states out of any
+    /// open editors, close those native editor windows, and write unsaved changes now rather than
+    /// waiting for the next timed autosave. Playback, the engine and the session stay open.
+    pub fn prepare_graphics_restart(&mut self) -> crate::GraphicsRestartSave {
+        self.capture_plugin_states();
+        if let Some(player) = &self.player {
+            player.close_editors();
+        }
+        // The replacement window gets a fresh egui context: input queued for the dead one, texture
+        // handles and context-bound panel state cannot carry over. Failing those control requests
+        // is part of the restart contract; session state (including undo) stays open.
+        crate::control::abort_window_bound_requests(self);
+        self.video = Default::default();
+        self.fonts_ready = false;
+        self.fonts_installed = false;
+        self.theme_applied = None;
+        self.docking_context = None;
+        self.sample_drop_targets.clear();
+        self.pending_drops.clear();
+        self.host_drops.clear();
+        self.impulse_drop_targets.clear();
+        self.sample_drop_fronts.clear();
+        self.impulse_drop_fronts.clear();
+        self.file_drops = Default::default();
+        self.video_window = Default::default();
+        self.host_geometry = None;
+        self.frame_os_theme = None;
+        if !self.has_unsaved_changes() {
+            crate::GraphicsRestartSave::NoChanges
+        } else if self.autosave_dir.is_none() {
+            crate::GraphicsRestartSave::Unavailable
+        } else if self.write_autosave() {
+            crate::GraphicsRestartSave::Written
+        } else {
+            crate::GraphicsRestartSave::Failed
+        }
+    }
+
+    /// Close this session for a replacement process, and say what that process opens: the unsaved
+    /// work, or the session file when nothing was unsaved. `None` when the unsaved work could not
+    /// be kept where that process finds it: only this one holds it then, so the session stays open.
+    pub fn hand_over_session(&mut self) -> Option<crate::SessionHandover> {
+        let keep = self.finish_take_for_close();
+        if keep {
+            self.capture_plugin_states();
+            if !self.write_autosave() {
+                return None;
+            }
+        }
+        self.release_autosave(keep);
+        if let Some(w) = &self.autosaver {
+            let _ = w.flush();
+        }
+        if !keep {
+            return Some(self.engine.path.as_ref().map_or(crate::SessionHandover::Nothing, |path| crate::SessionHandover::Open(path.into())));
+        }
+        let kept = self.autosaver.as_ref().and_then(soundcraft_engine::autosave::Autosaver::kept);
+        let found = self.autosave_dir.as_deref().map(soundcraft_engine::autosave::leftovers).unwrap_or_default();
+        if let Some(dir) = kept.filter(|dir| found.iter().any(|left| &left.dir == dir)) {
+            return Some(crate::SessionHandover::Recover(dir));
+        }
+        // The next frame writes it to a new folder.
+        self.autosaved_rev = 0;
+        None
+    }
+
+    /// Copy the open session, unsaved changes included, into a new folder in `parent`, for a
+    /// process that must end although its autosave can't be written. Returns the session file.
+    pub fn save_unkept_session(&mut self, parent: &std::path::Path) -> Option<std::path::PathBuf> {
+        self.capture_plugin_states();
+        let root = soundcraft_engine::autosave::create_unique_folder(parent, "SoundCraft-unsaved")
+            .inspect_err(|e| log::error!("{}: {e}", parent.display()))
+            .ok()?;
+        let w = soundcraft_engine::autosave::Autosaver::new(root);
+        w.write(self.engine.session_arc(), self.engine.path.clone(), self.take_plan.clone());
+        w.flush().inspect_err(|e| log::error!("the unsaved session could not be copied: {e}")).ok()?;
+        w.close(true);
+        w.flush().ok()?;
+        w.kept().map(|dir| dir.join("session.scraft"))
+    }
+
     /// With no autosave folder nothing can keep the plan of a take waiting to be placed, and no
     /// later launch could recover it: drop it, so a switch, Recover and Record aren't refused for
     /// good. Returns the note for the status when it dropped a plan.
@@ -294,13 +375,7 @@ impl SoundApp {
     /// autosave folder nothing stays: Stop and a session switch drop that plan,
     /// [`Self::drop_plan_without_autosave`].)
     pub fn close_autosave(&mut self) {
-        let recording = self.take_at_quit || self.engine.transport.recording || self.take_tail.is_some();
-        if self.engine.transport.recording {
-            self.stop_play_unasked();
-        }
-        self.settle_take_tail();
-        let asked_to_drop = self.quit_requested && !self.quit_keeps_work && !self.recovered_by_command;
-        let keep = self.take_plan.is_some() || (self.has_unsaved_changes() && (recording || !asked_to_drop));
+        let keep = self.finish_take_for_close();
         if keep {
             self.editor_poll_due = true;
             self.apply_editor_edits();
@@ -311,6 +386,18 @@ impl SoundApp {
         if let Some(w) = &self.autosaver {
             let _ = w.flush();
         }
+    }
+
+    /// Finish a take still recording before the session closes, and say whether the session's
+    /// autosave has to stay (see [`Self::close_autosave`]).
+    fn finish_take_for_close(&mut self) -> bool {
+        let recording = self.take_at_quit || self.engine.transport.recording || self.take_tail.is_some();
+        if self.engine.transport.recording {
+            self.stop_play_unasked();
+        }
+        self.settle_take_tail();
+        let asked_to_drop = self.quit_requested && !self.quit_keeps_work && !self.recovered_by_command;
+        self.take_plan.is_some() || (self.has_unsaved_changes() && (recording || !asked_to_drop))
     }
 
     /// Run part of a frame. If it panics, the session is autosaved (once per change) and the app
@@ -360,11 +447,14 @@ impl SoundApp {
     /// Replace the open session with unsaved work an earlier run left behind; the status line says
     /// how it went. Unsaved changes in the open one go to its autosave first; when they can't be
     /// written there, nothing is replaced. Work that wasn't recovered stays on offer.
-    pub fn recover(&mut self, left: &soundcraft_engine::autosave::Leftover) {
+    /// False when it was not recovered.
+    pub fn recover(&mut self, left: &soundcraft_engine::autosave::Leftover) -> bool {
         if self.try_recover(left, false).is_err() {
             // The autosave is still there: it can be tried again without a restart.
             self.offer_again(left);
+            return false;
         }
+        true
     }
 
     /// [`Self::recover`], returning what `session.recovery.open` answers. `by_command`: that asked for

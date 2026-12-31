@@ -42,6 +42,7 @@ pub struct Autosaver {
     /// How many writes were handed over, and the count the newest one on disk had.
     handed: AtomicU64,
     saved: Arc<AtomicU64>,
+    kept: Arc<Mutex<Option<PathBuf>>>,
 }
 
 enum Job {
@@ -58,12 +59,14 @@ impl Autosaver {
         let failure = Arc::new(Mutex::new(None));
         let worked = Arc::new(AtomicBool::new(false));
         let saved = Arc::new(AtomicU64::new(0));
+        let kept = Arc::new(Mutex::new(None));
         let writer = Writer {
             root,
             failure: Arc::clone(&failure),
             worked: Arc::clone(&worked),
             received: 0,
             saved: Arc::clone(&saved),
+            kept: Arc::clone(&kept),
             folder: None,
             pending: None,
             take_folders: Vec::new(),
@@ -74,7 +77,7 @@ impl Autosaver {
         if let Err(e) = &thread {
             report(&failure, format!("{STOPPED}: {e}"));
         }
-        Autosaver { jobs: Some(tx), thread: thread.ok(), failure, worked, handed: AtomicU64::new(0), saved }
+        Autosaver { jobs: Some(tx), thread: thread.ok(), failure, worked, handed: AtomicU64::new(0), saved, kept }
     }
 
     /// Autosave `session`, opened from the session file `origin`, soon, with the plan of the
@@ -131,6 +134,12 @@ impl Autosaver {
         self.saved.load(Ordering::Relaxed) == self.handed.load(Ordering::Relaxed)
     }
 
+    /// The folder the last closed session was kept in for the next launch, if it was kept. `flush`
+    /// first, so the close has happened.
+    pub fn kept(&self) -> Option<PathBuf> {
+        self.kept.lock().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
     fn send(&self, job: Job) {
         if self.jobs.as_ref().is_none_or(|tx| tx.send(job).is_err()) {
             report(&self.failure, STOPPED.into());
@@ -172,6 +181,8 @@ struct Writer {
     /// How many writes came in, and what that was at the last one without a failure (`Autosaver::newest_saved`).
     received: u64,
     saved: Arc<AtomicU64>,
+    /// See [`Autosaver::kept`].
+    kept: Arc<Mutex<Option<PathBuf>>>,
     /// The open session's folder.
     folder: Option<Autosave>,
     /// The newest session not written yet.
@@ -213,9 +224,9 @@ impl Writer {
                     self.pending = None;
                     self.take_folders.clear();
                     self.written = Ok(());
-                    if let Some(a) = self.folder.take()
-                        && !keep
-                    {
+                    let folder = self.folder.take();
+                    *self.kept.lock().unwrap_or_else(PoisonError::into_inner) = folder.as_ref().filter(|_| keep).map(|a| a.dir.clone());
+                    if let Some(a) = folder.filter(|_| !keep) {
                         a.discard();
                     }
                 }
@@ -3498,6 +3509,7 @@ mod tests {
                 worked: Arc::default(),
                 received: 0,
                 saved: Arc::default(),
+                kept: Arc::default(),
                 folder: None,
                 pending,
                 take_folders: Vec::new(),

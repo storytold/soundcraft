@@ -29,9 +29,13 @@ use objc2_foundation::NSString;
 use soundcraft_ui_egui::menus::dynamic::{self, Action, Contents, Entry};
 use soundcraft_ui_egui::{SoundApp, keymap, menus, shortcuts};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, channel};
-use std::sync::{Arc, Mutex};
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
+
+/// Where a menu-bar choice goes: to the window that is open now. muda keeps the first event
+/// handler it is given for the whole run, so that one looks here.
+static CLICKS: Mutex<Option<(Sender<Chosen>, egui::Context)>> = Mutex::new(None);
 
 struct Leaf {
     parent: Submenu,
@@ -281,8 +285,8 @@ impl NativeMenu {
             native.menu.append(&submenu)?;
         }
         native.menu.init_for_nsapp();
-        let ctx = ctx.clone();
-        MenuEvent::set_event_handler(Some(move |event: MenuEvent| {
+        *CLICKS.lock().unwrap_or_else(PoisonError::into_inner) = Some((tx, ctx.clone()));
+        MenuEvent::set_event_handler(Some(|event| {
             // AppKit calls this on the main thread from the event that chose the item: a key
             // equivalent is a key-down, a click a mouse-up (or Return inside the open menu).
             let current = MainThreadMarker::new().and_then(|mtm| NSApplication::sharedApplication(mtm).currentEvent());
@@ -299,7 +303,9 @@ impl NativeMenu {
                 let chars = e.charactersIgnoringModifiers().map(|chars| chars.to_string()).unwrap_or_default();
                 (modifiers, e.isARepeat(), choosing_key(&chars))
             });
-            if tx.send(Chosen { id: event.id, key_down }).is_ok() {
+            if let Some((tx, ctx)) = &*CLICKS.lock().unwrap_or_else(PoisonError::into_inner)
+                && tx.send(Chosen { id: event.id, key_down }).is_ok()
+            {
                 ctx.request_repaint();
             }
         }));
@@ -564,6 +570,6 @@ fn append(parent: &Submenu, entries: &[Entry], actions: &mut Vec<(MenuId, Action
 impl Drop for NativeMenu {
     fn drop(&mut self) {
         self.menu.remove_for_nsapp();
-        MenuEvent::set_event_handler(None::<fn(MenuEvent)>);
+        *CLICKS.lock().unwrap_or_else(PoisonError::into_inner) = None;
     }
 }

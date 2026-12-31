@@ -50,6 +50,11 @@ craft-automation.workspace = true
 # The start-up check looks at the window's picture (examples/smoke.rs).
 image.workspace = true
 
+# AppKit wants the main thread, which the test harness doesn't give.
+[[test]]
+name = "menu_bar"
+harness = false
+
 [build-dependencies]
 # Icon + VERSIONINFO for soundcraft.exe; build.rs only uses it when the target is Windows.
 winresource = "0.1"
@@ -57,7 +62,7 @@ winresource = "0.1"
 [target.'cfg(target_os = "macos")'.dependencies]
 muda = { version = "0.21.2", default-features = false }
 objc2 = "0.6"
-objc2-app-kit = { version = "0.3", default-features = false, features = ["NSApplication", "NSEvent", "NSPasteboard", "NSResponder", "NSScreen"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["NSApplication", "NSEvent", "NSMenu", "NSMenuItem", "NSPasteboard", "NSResponder", "NSScreen"] }
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSString"] }
 
 [target.'cfg(windows)'.dependencies]

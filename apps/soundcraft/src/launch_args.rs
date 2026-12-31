@@ -28,6 +28,18 @@ pub(crate) struct LaunchArgs {
     /// Don't open an audio device
     #[arg(long)]
     pub(crate) no_audio: bool,
+    /// Internal: this process was started after repeated graphics device losses
+    #[arg(long, hide = true)]
+    pub(crate) gpu_restarted: bool,
+    /// Internal: autosave folder to recover after a graphics-device process restart
+    #[arg(long, hide = true, value_name = "DIR")]
+    pub(crate) gpu_recover: Option<PathBuf>,
+    /// Internal: session file to open after a graphics-device process restart, instead of the files given
+    #[arg(long, hide = true, value_name = "FILE")]
+    pub(crate) gpu_reopen: Option<PathBuf>,
+    /// Internal: simulate a graphics device loss after this many seconds; given again, in the next window too
+    #[arg(long, hide = true, value_name = "SECS")]
+    pub(crate) simulate_device_loss: Vec<f64>,
     /// Don't look for an update at the start, nor say what the last one came to
     #[arg(long)]
     pub(crate) no_update_check: bool,
@@ -138,6 +150,21 @@ mod tests {
         assert!(parse_args(&["--sample"]).unwrap().demo);
         let none = parse_args(&[]).unwrap();
         assert!(!none.demo && !none.no_audio && !none.no_update_check && none.control_port.is_none() && none.files.is_empty());
+    }
+
+    #[test]
+    fn hidden_graphics_recovery_flags_are_parsed_but_not_shown() {
+        let a = parse_args(&["--gpu-restarted", "--gpu-recover", "autosave dir", "--simulate-device-loss", "0.5"]).unwrap();
+        assert!(a.gpu_restarted);
+        assert_eq!(a.gpu_recover, Some(PathBuf::from("autosave dir")));
+        assert_eq!(a.simulate_device_loss, [0.5]);
+        let equals = parse_args(&["--gpu-recover=autosave dir", "--simulate-device-loss=0.5"]).unwrap();
+        assert_eq!(equals.gpu_recover, Some(PathBuf::from("autosave dir")));
+        assert_eq!(equals.simulate_device_loss, [0.5]);
+        let help = command().render_help().to_string();
+        for hidden in ["--gpu-restarted", "--gpu-recover", "--gpu-reopen", "--simulate-device-loss"] {
+            assert!(!help.contains(hidden), "{hidden}: {help}");
+        }
     }
 
     #[test]
