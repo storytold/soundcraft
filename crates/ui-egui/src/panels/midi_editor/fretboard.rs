@@ -387,9 +387,9 @@ fn keyboard(app: &mut SoundApp, ui: &mut Ui, base: Id) {
 /// `SoundApp::run` carries the piano roll's selection over the new note and remembers its string,
 /// for every caller.
 fn write(app: &mut SoundApp, cid: ClipId, at: FretCursor) {
-    let words = match app.run("midi.fret_write", json!({"clip": cid.0, "string": at.string_number(), "fret": at.fret})) {
+    let words = match app.run_quietly("midi.fret_write", json!({"clip": cid.0, "string": at.string_number(), "fret": at.fret})) {
         Ok(_) => crate::localized_format!("Wrote {fret}", fret = fret_name(at, None)),
-        Err(e) => e,
+        Err(e) => crate::localization::error_text(&e),
     };
     announce(app, words);
 }

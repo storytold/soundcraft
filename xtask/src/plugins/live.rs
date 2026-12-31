@@ -129,7 +129,7 @@ impl<'a> Running<'a> {
         let _ = std::fs::remove_dir_all(r.file(SETTINGS).join("Autosave"));
         let out = r.file("app-out.txt");
         let file = |path: &PathBuf| std::fs::File::create(path).map_err(|e| failed(e.to_string()));
-        let mut c = r.command(exe).map_err(failed)?;
+        let mut c = r.command_for(exe).map_err(failed)?;
         c.args(["--control", "0"]).arg(r.file(session)).env("CRAFT_VERSIONS_FILE", r.file(VERSIONS));
         c.stdin(Stdio::null()).stdout(file(&out)?).stderr(file(&r.file("app-err.txt"))?);
         let child = c.spawn().map_err(|e| failed(format!("SoundCraft can't be started: {e}")))?;
