@@ -3,8 +3,8 @@
 //! A message from an input port reaches every active MIDI or instrument track that plays live
 //! input ([`soundcraft_mix::midi_thru`]: Options › MIDI Thru on, record-enabled or
 //! input-monitored), whose MIDI input selector takes its port and channel, that has a MIDI output
-//! and is not muted there ([`midi_output_muted`]: a MIDI track's mute and solo; an instrument
-//! track's mute is for its audio). It goes out on the track's output port and channel, whatever
+//! and is not muted there ([`midi_output_muted`]: the track's mute, mute automation and solo, and
+//! its VCA Master's mute, on MIDI and instrument tracks alike). It goes out on the track's output port and channel, whatever
 //! channel it came in on. No MIDI Track Offset and no delay compensation apply. One message reaches a port and channel once,
 //! however many tracks route it there.
 //!

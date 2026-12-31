@@ -170,7 +170,7 @@ you play it. This is MIDI Thru (Options › MIDI Thru, on by default), as in an 
   instruments nor the external outputs.
 - Notes you hold through thru are ended (Note-Off, then sustain pedal up) when the track is taken
   out of record or its monitor goes off, its output or input is changed, it is made inactive or
-  deleted, a MIDI track is muted (or soloed out), MIDI Thru is switched off, the keyboard is
+  deleted, the track is muted (or soloed out), MIDI Thru is switched off, the keyboard is
   unplugged, the transport stops, the output port is unplugged or its name is bound to another
   port, or with **Event › All MIDI Notes Off**. Letting go of the key afterwards sends nothing
   more. A port that is unplugged gets none of these: a device that missed the Note-Off can keep
@@ -178,8 +178,9 @@ you play it. This is MIDI Thru (Options › MIDI Thru, on by default), as in an 
 - When the clips stop on a port while you hold a key or the sustain pedal there through thru
   (their output offset is changed, say), their notes end one by one and no pedal up or All Notes
   Off is sent on that channel, so what you hold keeps sounding.
-- A **mute** on an instrument track acts on its audio only, as for its clips: its MIDI output
-  keeps playing what you play.
+- **Mute**, a solo on another track and mute automation (also on the track's VCA Master) stop
+  thru on MIDI and instrument tracks alike, as they stop the clips' MIDI output (see above), and
+  end the notes thru holds there.
 - **MIDI loops**: when an output feeds back into an input of the same device (an IAC bus used
   as both, or a device that echoes what it receives), a message that comes back on that input
   within 20 ms of being sent is taken as its echo, once per message sent. What MIDI Thru sent is

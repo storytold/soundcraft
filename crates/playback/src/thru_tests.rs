@@ -185,12 +185,15 @@ fn a_second_track_on_the_destination_keeps_the_notes_another_leaves() {
 }
 
 #[test]
-fn an_instrument_track_mute_is_for_its_audio_and_does_not_stop_thru() {
+fn an_instrument_track_mute_stops_thru_as_it_stops_the_clips_midi_output() {
     let (mut s, names) = (session(), names());
     let t = track(&mut s, TrackKind::Instrument, "PC1X", 0);
-    s.track_mut(t).unwrap().mixer.mute = true;
     let mut thru = Thru::default();
     assert_eq!(play(&mut thru, &s, &names, &[ev(0, 0x90, 60, 100)]).len(), 1);
+    // Muted while the key is held: the note ends, and nothing more goes out.
+    s.track_mut(t).unwrap().mixer.mute = true;
+    assert_eq!(follow(&mut thru, &s, &names).len(), 1, "the held note ends");
+    assert!(play(&mut thru, &s, &names, &[ev(0, 0x90, 62, 100)]).is_empty());
 }
 
 #[test]
