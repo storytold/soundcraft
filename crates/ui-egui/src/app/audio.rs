@@ -630,13 +630,14 @@ impl SoundApp {
     /// `stopped`, the status of a stop the app made on its own, with what that Stop found wrong with a take's files
     /// or met writing it, except what it says already. The notes stay, so a Play or Record refused right after it
     /// still names the take's file.
-    pub(super) fn with_stop_note(&self, mut stopped: String) -> String {
+    pub(super) fn with_stop_note(&mut self, mut stopped: String) -> String {
         for (shown, said) in &self.stop_note {
             // (the cause of the stop is often the failure the writer met, which Stop reports too)
             if !stopped.contains(said.as_str()) {
                 stopped = format!("{stopped} {shown}");
             }
         }
+        self.stopped_take = Some(stopped.clone());
         stopped
     }
 
@@ -1092,6 +1093,12 @@ fn unread_settings_status(s: &soundcraft_model::Session, slots: &[(soundcraft_mo
     ))
 }
 
+/// Whether save `reply` warns of audio it had to leave out, and not only of the plugins
+/// [`SoundApp::report_settings_not_saved`] adds, which come on a line of their own.
+pub(crate) fn save_left_audio_out(reply: &serde_json::Value) -> bool {
+    reply["warning"].as_str().is_some_and(|why| reply["unread_plugins"].is_null() || why.contains('\n'))
+}
+
 /// An input SoundCraft opened: its audio system, device and rate.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct OpenInput {
@@ -1110,7 +1117,7 @@ pub(crate) struct SignalWatch {
     /// The silence status shown, to go once the signal comes back or the devices open again.
     shown: Option<String>,
     /// The status that said the last take is silent, to go once the devices open again.
-    take_note: Option<String>,
+    pub(super) take_note: Option<String>,
     /// The recorded inputs (device channels) said to deliver only exact zeros now, while recording
     /// (see `SoundApp::watch_recorded_inputs`), and the status that said so.
     quiet: Vec<usize>,

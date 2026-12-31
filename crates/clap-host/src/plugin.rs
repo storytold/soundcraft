@@ -124,6 +124,26 @@ impl ClapPlugin {
         self.queue.retain(|e| !matches!(e, Event::Param { .. }));
     }
 
+    /// Hands a parameter's value to `queue`, and remembers it once it is in.
+    fn queue_value(&mut self, id: &str, value: f32, queue: impl FnOnce(&mut Vec<Event>, u32, f64) -> ParamAdmission) -> ParamAdmission {
+        let Some(i) = self.info.params.iter().position(|p| p.id == id) else { return ParamAdmission::Rejected };
+        let (Some(pi), Some(&cid), Some(slot)) = (self.info.params.get(i), self.ids.get(i), self.values.get_mut(i)) else {
+            return ParamAdmission::Rejected;
+        };
+        if cid == u32::MAX {
+            return ParamAdmission::Rejected; // CLAP_INVALID_ID, also used for malformed IDs.
+        }
+        let v = pi.clamp(value);
+        let admission = queue(&mut self.queue, cid, f64::from(v));
+        if admission == ParamAdmission::Accepted {
+            *slot = v;
+            if let Some(k) = self.known.get_mut(i) {
+                *k = true;
+            }
+        }
+        admission
+    }
+
     /// Queues an event other than a note release; see [`push_event`]. A note played while the plugin is off
     /// is dropped here: it is not to sound once the plugin is back.
     fn push(&mut self, e: Event) {
@@ -134,13 +154,20 @@ impl ClapPlugin {
     }
 }
 
-/// Drops the first `count` events, which a block had. When it failed (`ok` is false), the plugin may not have read them:
-/// the parameter changes among them stay for the next block, and its notes are gone.
+/// Removes the first `count` events, which a block had. On failure, it keeps that block's
+/// parameter changes in order at the start of the next block.
 fn finish_block(queue: &mut Vec<Event>, count: usize, ok: bool) {
     let mut i = 0;
-    queue.retain(|e| {
+    queue.retain_mut(|e| {
         i += 1;
-        i > count || (!ok && matches!(e, Event::Param { .. }))
+        if i > count {
+            return true;
+        }
+        if !ok && matches!(e, Event::Param { .. }) {
+            e.set_time(0);
+            return true;
+        }
+        false
     });
 }
 
@@ -156,19 +183,42 @@ fn push_event(queue: &mut Vec<Event>, e: Event, release: bool) -> bool {
     true
 }
 
-/// A newer value for the same queued parameter is admitted even at capacity.
-fn queue_param(queue: &mut Vec<Event>, cid: u32, value: f64) -> ParamAdmission {
-    if let Some(Event::Param { value: pending, .. }) = queue.iter_mut().find(|e| matches!(e, Event::Param { id, .. } if *id == cid)) {
-        *pending = value;
+/// Puts a parameter value at `time`, before the notes there, as the values at a block's start are.
+fn insert_point(queue: &mut Vec<Event>, time: u32, id: u32, value: f64) {
+    let before = |q: &Event| q.time() < time || (q.time() == time && matches!(q, Event::Param { .. }));
+    let pos = queue.iter().rposition(before).map_or(0, |i| i + 1);
+    queue.insert(pos, Event::Param { time, id, value });
+}
+
+/// Whether a parameter that has nothing queued yet may take a slot.
+fn param_fits(queue: &Vec<Event>) -> bool {
+    queue.len() < queue.capacity().saturating_sub(RELEASE_RESERVE + NOTE_HEADROOM)
+}
+
+/// Queues a parameter value at `time` inside the block. When the queue is full the value takes the
+/// place of the parameter's last one, so the parameter still ends the block where it should.
+fn queue_point(queue: &mut Vec<Event>, time: u32, id: u32, value: f64) -> ParamAdmission {
+    if param_fits(queue) {
+        insert_point(queue, time, id, value);
         return ParamAdmission::Accepted;
     }
-    if queue.len() < queue.capacity().saturating_sub(RELEASE_RESERVE + NOTE_HEADROOM)
-        && push_event(queue, Event::Param { time: 0, id: cid, value }, false)
-    {
-        ParamAdmission::Accepted
-    } else {
-        ParamAdmission::Retry
+    let Some(Event::Param { value: last, .. }) = queue.iter_mut().rev().find(|e| matches!(e, Event::Param { id: i, .. } if *i == id)) else {
+        return ParamAdmission::Retry;
+    };
+    *last = value;
+    ParamAdmission::Accepted
+}
+
+/// Queues a parameter value at the block's start, replacing any pending values for that parameter
+/// even at capacity. This includes changes carried over from an earlier block.
+fn queue_param(queue: &mut Vec<Event>, cid: u32, value: f64) -> ParamAdmission {
+    let pending = |e: &Event| matches!(e, Event::Param { id, .. } if *id == cid);
+    if !queue.iter().any(pending) && !param_fits(queue) {
+        return ParamAdmission::Retry;
     }
+    queue.retain(|e| !pending(e));
+    insert_point(queue, 0, cid, value);
+    ParamAdmission::Accepted
 }
 
 /// Whether `e` starts a note (a MIDI note-on at velocity 0 is a release).
@@ -397,22 +447,16 @@ impl Plugin for ClapPlugin {
     }
 
     fn admit_param(&mut self, id: &str, value: f32) -> ParamAdmission {
-        let Some(i) = self.info.params.iter().position(|p| p.id == id) else { return ParamAdmission::Rejected };
-        let (Some(pi), Some(&cid), Some(slot)) = (self.info.params.get(i), self.ids.get(i), self.values.get_mut(i)) else {
-            return ParamAdmission::Rejected;
-        };
-        if cid == u32::MAX {
-            return ParamAdmission::Rejected; // CLAP_INVALID_ID, also used for malformed IDs.
-        }
-        let v = pi.clamp(value);
-        let admission = queue_param(&mut self.queue, cid, f64::from(v));
-        if admission == ParamAdmission::Accepted {
-            *slot = v;
-            if let Some(k) = self.known.get_mut(i) {
-                *k = true;
-            }
-        }
-        admission
+        self.queue_value(id, value, queue_param)
+    }
+
+    fn takes_points(&self) -> bool {
+        true
+    }
+
+    fn admit_param_at(&mut self, offset: usize, id: &str, value: f32) -> ParamAdmission {
+        let time = u32::try_from(offset).unwrap_or(u32::MAX);
+        self.queue_value(id, value, |queue, cid, value| queue_point(queue, time, cid, value))
     }
 
     fn param(&self, id: &str) -> Option<f32> {
@@ -714,6 +758,11 @@ impl PluginEditor for ClapEditor {
         self.window && self.link.host().dirty.swap(false, Ordering::Relaxed)
     }
 
+    fn capture(&mut self) -> Result<soundcraft_dsp::EditorImage, String> {
+        let (width, height, rgba) = self.link.capture()?;
+        Ok(soundcraft_dsp::EditorImage { width, height, rgba })
+    }
+
     fn value_text(&mut self, id: &str, value: f32) -> Option<String> {
         let i = self.info.params.iter().position(|p| p.id == id)?;
         let (&cid, pi) = (self.ids.get(i)?, self.info.params.get(i)?);
@@ -739,15 +788,17 @@ impl PluginEditor for ClapEditor {
 mod tests {
     use super::*;
 
-    /// The next block gets the parameter changes of a failed one, but not its notes.
+    /// A failed block's parameter changes are retried before newer automation points.
     #[test]
     fn a_failed_block_leaves_its_parameter_changes_for_the_next_one() {
-        let param = Event::Param { time: 0, id: 4, value: 0.5 };
-        let later = Event::NoteOff { time: 32, channel: 0, key: 60 };
-        let mut queue = vec![Event::NoteOn { time: 0, channel: 0, key: 60, velocity: 1.0 }, param, later];
-        finish_block(&mut queue, 2, false);
-        assert_eq!(queue, [param, later]);
-        finish_block(&mut queue, 1, true);
+        let initial = Event::Param { time: 0, id: 4, value: 0.25 };
+        let later = Event::NoteOff { time: 600, channel: 0, key: 60 };
+        let mut queue = Vec::with_capacity(EVENT_CAP);
+        queue.extend([initial, Event::NoteOn { time: 0, channel: 0, key: 60, velocity: 1.0 }, Event::Param { time: 500, id: 4, value: 0.5 }, later]);
+        finish_block(&mut queue, 3, false);
+        assert_eq!(queue_point(&mut queue, 200, 4, 0.75), ParamAdmission::Accepted);
+        assert_eq!(queue, [initial, Event::Param { time: 0, id: 4, value: 0.5 }, Event::Param { time: 200, id: 4, value: 0.75 }, later]);
+        finish_block(&mut queue, 3, true);
         assert_eq!(queue, [later]);
     }
 
@@ -878,6 +929,22 @@ mod tests {
             }
             assert_eq!(q.len(), EVENT_CAP);
         }
+    }
+
+    #[test]
+    fn values_inside_a_block_come_before_the_notes_there_and_end_right_when_the_queue_is_full() {
+        let mut q = Vec::with_capacity(EVENT_CAP);
+        assert!(push_event(&mut q, release_event(NoteMode::Clap, 64, 0, 60).unwrap(), true));
+        assert_eq!(queue_point(&mut q, 64, 7, 0.5), ParamAdmission::Accepted);
+        assert_eq!(queue_point(&mut q, 128, 7, 0.75), ParamAdmission::Accepted);
+        assert!(matches!(q[..], [Event::Param { value: 0.5, .. }, Event::NoteOff { .. }, Event::Param { value: 0.75, .. }]), "{q:?}");
+
+        for time in 0..EVENT_CAP as u32 {
+            assert_eq!(queue_point(&mut q, 128 + time, 7, f64::from(time)), ParamAdmission::Accepted);
+        }
+        assert_eq!(q.len(), EVENT_CAP - RELEASE_RESERVE - NOTE_HEADROOM, "room for notes and releases is left");
+        assert!(matches!(q.last(), Some(Event::Param { value, .. }) if *value == EVENT_CAP as f64 - 1.0), "the last value is the one that stays");
+        assert_eq!(queue_point(&mut q, 9, 8, 1.0), ParamAdmission::Retry, "nor is there room for another parameter: it is told");
     }
 
     /// A release that finds the queue full (parameter changes plus duplicate releases) leaves its

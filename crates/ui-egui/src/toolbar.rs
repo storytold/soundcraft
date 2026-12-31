@@ -2,7 +2,7 @@
 
 use crate::keymap::{given_away, tip, tip_of_keys, tip_with};
 use crate::theme::{Tokens, bold, paint_numerals, regular};
-use crate::widgets::show_focus;
+use crate::widgets::{expose_menu_button, expose_toggle, show_focus};
 use crate::{SoundApp, icons};
 use craft_ui::buttons::ButtonOutput;
 use craft_ui::contract::{Props as _, Show as _};
@@ -14,7 +14,7 @@ use soundcraft_time::{FeetFramesValue, GridScale, GridValue, NoteValue, TimeForm
 
 pub(crate) mod keys;
 
-use keys::{face, frame_face, icon_key, lit_fill, off_fill, readout_key, solid_face, text_key};
+use keys::{face, frame_face, horizontal_zoom_key, icon_key, lit_fill, off_fill, preset_key, readout_key, solid_face, text_key, vertical_rocker};
 
 pub const HEIGHT: f32 = 85.0;
 
@@ -139,9 +139,13 @@ fn draw_mode_cell(p: &egui::Painter, cell: Rect, resp: &egui::Response, t: &Toke
     if m == EditMode::Shuffle && state.locked {
         icons::draw(p, Rect::from_center_size(cell.center(), vec2(15.0, 15.0)), "lock", fg);
     } else {
-        let txt = if m == EditMode::Grid && state.cur == EditMode::GridRelative { "REL GRID" } else { label };
-        p.text(cell.center(), Align2::CENTER_CENTER, crate::localization::text(txt), bold(10.5), fg);
+        p.text(cell.center(), Align2::CENTER_CENTER, crate::localization::text(mode_text(m, state.cur, label)), bold(10.5), fg);
     }
+}
+
+/// The English word on the cell of mode `m` while `cur` is the edit mode: Grid's cell tells Relative Grid apart.
+fn mode_text(m: EditMode, cur: EditMode, label: &str) -> &str {
+    if m == EditMode::Grid && cur == EditMode::GridRelative { "REL GRID" } else { label }
 }
 
 /// The Shuffle, Spot, Slip and Grid mode selector with its keyboard hints and relative-grid state.
@@ -180,11 +184,13 @@ fn edit_modes(app: &mut SoundApp, ui: &mut Ui) {
             let on = state.cur == m || (m == EditMode::Grid && state.cur == EditMode::GridRelative);
             // The first of its keys that was not given to another command, or a dash.
             let key = keys.into_iter().find(|k| !given_away(k)).unwrap_or("–");
-            let button = keys::button(ui.scope_id().with(("mode", label)), label).selected(on).tooltip(edit_mode_tooltip(m, state.locked, &cmd, key));
+            // The word on the cell, in the interface language; the id stays with the English one.
+            let name = crate::localization::text(mode_text(m, state.cur, label));
+            let button = keys::button(ui.scope_id().with(("mode", label)), name).selected(on).tooltip(edit_mode_tooltip(m, state.locked, &cmd, key));
             let resp = button.show_at(ui, cell).response;
             draw_mode_cell(ui.painter(), cell, &resp, &t, m, &state, label);
             // One of four, where craft-ui's button is a switch.
-            resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, true, on, label));
+            resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, true, on, name));
             if resp.clicked() {
                 mode_click(app, m, ui.input(|i| i.modifiers));
             }
@@ -246,26 +252,81 @@ fn zoom_group(app: &mut SoundApp, ui: &mut Ui) {
     // Each key shares a border with the next: a row's widths, less a point for each shared border, make 90.
     section(ui, 90.0, |ui, r| {
         let mut top = key_row(ui, r, LARGE);
-        let mut drawn = Vec::with_capacity(9);
-        let fit = ui.ctx().content_rect().width() - 420.0;
-        for (i, (icon, width, tip, command, params)) in [
-            ("minus", 15.0, tip("Zoom out (Cmd+[)", "view.zoom_out", mac), "view.zoom_out", json!({})),
-            ("wave", 32.0, tip_of_keys("Waveform zoom in (Cmd+Alt+])", &["Cmd+Alt+]"]).into(), "view.waveform_zoom", json!({"factor": 2.0})),
-            ("zoom", 31.0, tip("Fill window with session (Alt+A)", "view.zoom_fit", mac), "view.zoom_fit", json!({"width_px": fit})),
-            ("plus", 15.0, tip("Zoom in (Cmd+])", "view.zoom_in", mac), "view.zoom_in", json!({})),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            if i > 0 {
-                top.add_space(-1.0);
-            }
-            let resp = icon_key(&mut top, vec2(width, LARGE[1]), icon, false, &tip);
-            if resp.clicked() {
-                let _ = app.run(command, params);
-            }
-            drawn.push(resp);
+        let mut drawn = Vec::with_capacity(11);
+        let alt = ui.input(|x| x.modifiers.alt);
+        let drag_factor = |px: f32| 2.0_f64.powf((f64::from(px) / 80.0).clamp(-12.0, 12.0));
+
+        let left_label = tip("Zoom out (Cmd+[)", "view.zoom_out", mac);
+        let left_tip = crate::localized_format!("{label}; drag left/right to zoom", label = left_label);
+        let left = horizontal_zoom_key(&mut top, vec2(15.0, LARGE[1]), "triangle_left", &left_label, &left_tip);
+        if left.clicked {
+            let _ = app.run("view.zoom_out", json!({}));
         }
+        drawn.push(left.button);
+
+        top.add_space(-1.0);
+        let audio_up_label = tip_of_keys("Waveform zoom in (Cmd+Alt+])", &["Cmd+Alt+]"]);
+        let audio_down_label = tip_of_keys("Waveform zoom out (Cmd+Alt+[)", &["Cmd+Alt+["]);
+        let audio_up_tip = crate::localized_format!("{label}; drag up/down to zoom, Alt-click to reset", label = audio_up_label);
+        let audio_down_tip = crate::localized_format!("{label}; drag up/down to zoom, Alt-click to reset", label = audio_down_label);
+        let [audio_up, audio_down] = vertical_rocker(
+            &mut top,
+            vec2(32.0, LARGE[1]),
+            icons::ZoomGlyph::Audio,
+            (audio_up_label, &audio_up_tip),
+            (audio_down_label, &audio_down_tip),
+        );
+        if audio_up.clicked {
+            let params = if alt { json!({"value": 1.0}) } else { json!({"factor": 2.0}) };
+            let _ = app.run("view.waveform_zoom", params);
+        }
+        if audio_down.clicked {
+            let params = if alt { json!({"value": 1.0}) } else { json!({"factor": 0.5}) };
+            let _ = app.run("view.waveform_zoom", params);
+        }
+        let audio_drag = audio_up.drag_px + audio_down.drag_px;
+        if audio_drag != 0.0 {
+            let _ = app.run("view.waveform_zoom", json!({"factor": drag_factor(audio_drag)}));
+        }
+        drawn.extend([audio_up.button, audio_down.button]);
+
+        top.add_space(-1.0);
+        let midi_up_label = tip_of_keys("MIDI zoom in (Cmd+Shift+])", &["Cmd+Shift+]"]);
+        let midi_down_label = tip_of_keys("MIDI zoom out (Cmd+Shift+[)", &["Cmd+Shift+["]);
+        let midi_up_tip = crate::localized_format!("{label}; drag up/down to zoom, Alt-click to reset", label = midi_up_label);
+        let midi_down_tip = crate::localized_format!("{label}; drag up/down to zoom, Alt-click to reset", label = midi_down_label);
+        let [midi_up, midi_down] =
+            vertical_rocker(&mut top, vec2(31.0, LARGE[1]), icons::ZoomGlyph::Midi, (midi_up_label, &midi_up_tip), (midi_down_label, &midi_down_tip));
+        if midi_up.clicked {
+            let params = if alt { json!({"value": 1.0}) } else { json!({"factor": 2.0}) };
+            let _ = app.run("view.midi_zoom", params);
+        }
+        if midi_down.clicked {
+            let params = if alt { json!({"value": 1.0}) } else { json!({"factor": 0.5}) };
+            let _ = app.run("view.midi_zoom", params);
+        }
+        let midi_drag = midi_up.drag_px + midi_down.drag_px;
+        if midi_drag != 0.0 {
+            let _ = app.run("view.midi_zoom", json!({"factor": drag_factor(midi_drag)}));
+        }
+        drawn.extend([midi_up.button, midi_down.button]);
+
+        top.add_space(-1.0);
+        let right_label = tip("Zoom in (Cmd+])", "view.zoom_in", mac);
+        let right_tip = crate::localized_format!("{label}; drag left/right to zoom", label = right_label);
+        let right = horizontal_zoom_key(&mut top, vec2(15.0, LARGE[1]), "triangle_right", &right_label, &right_tip);
+        if right.clicked {
+            let _ = app.run("view.zoom_in", json!({}));
+        }
+        drawn.push(right.button);
+
+        let h_drag = left.drag_px + right.drag_px;
+        if h_drag != 0.0 {
+            let [x0, _, x1, _] = app.edit_layout.timeline;
+            let params = if x1 > x0 { json!({"factor": drag_factor(h_drag), "width_px": x1 - x0}) } else { json!({"factor": drag_factor(h_drag)}) };
+            let _ = app.run("view.zoom_by", params);
+        }
+
         row_divider(ui, r);
         let mut presets = key_row(ui, r, SMALL);
         for (i, width) in [(1, 19.0), (2, 19.0), (3, 18.0), (4, 19.0), (5, 19.0)] {
@@ -273,7 +334,9 @@ fn zoom_group(app: &mut SoundApp, ui: &mut Ui) {
                 presets.add_space(-1.0);
             }
             let tip = "Zoom preset (click to recall, Cmd-click to store)";
-            let resp = text_key(&mut presets, vec2(width, SMALL[1]), &i.to_string(), false, tip);
+            // Each preset is named by its number, so the five are told apart.
+            let name = format!("{} {i}", crate::localization::text("Zoom Preset"));
+            let resp = preset_key(&mut presets, vec2(width, SMALL[1]), &i.to_string(), &name, tip);
             if resp.clicked() {
                 let store = ui.input(|x| x.modifiers.command);
                 let _ = app.run("view.zoom_preset", json!({"preset": i, "store": store}));
@@ -336,6 +399,7 @@ fn tools(app: &mut SoundApp, ui: &mut Ui) {
             drawn.push(resp);
         }
         show_joined_focus(ui, &drawn);
+        expose_toggle(&smart, crate::localization::text("Smart Tool"), cur == Tool::Smart);
         // All four sides of it: the toolbar cuts off what sticks out at the top.
         show_focus(ui.painter(), smart.rect.intersect(ui.clip_rect()), &smart);
         if smart.on_hover_text(tip_of_keys("Smart Tool (F6+F7 / F7+F8)", &["F6", "F7", "F8"])).clicked() {
@@ -403,6 +467,7 @@ fn counters(app: &mut SoundApp, ui: &mut Ui) {
         let resp = ui.interact(main_r, ui.scope_id().with("main_counter"), Sense::click());
         icons::draw(ui.painter(), Rect::from_center_size(pos2(main_r.max.x - 9.0, main_r.center().y), vec2(10.0, 10.0)), "triangle_down", t.text_dim);
         show_focus(ui.painter(), main_r, &resp);
+        expose_menu_button(&resp, crate::localization::text("Main Counter"));
         format_menu(app, &resp, main_fmt, "view.main_counter");
         ui.painter().vline(r.min.x + 177.5, r.min.y + 6.0..=r.min.y + 44.0, Stroke::new(1.0, t.counter_rule));
         // Start / End / Length.
@@ -426,6 +491,7 @@ fn counters(app: &mut SoundApp, ui: &mut Ui) {
         let sub_resp = ui.interact(sub_r, ui.scope_id().with("sub_counter"), Sense::click());
         icons::draw(ui.painter(), Rect::from_center_size(pos2(r.min.x + 158.0, y), vec2(8.0, 8.0)), "triangle_down", t.text_dim);
         show_focus(ui.painter(), sub_r, &sub_resp);
+        expose_menu_button(&sub_resp, crate::localization::text("Sub Counter"));
         format_menu(app, &sub_resp, sub_fmt, "view.sub_counter");
         let st = if app.engine.is_dirty() { "modified" } else { "saved" };
         let dev = app.player().map_or("no audio engine", |p| if p.silent { "silent clock" } else { "audio on" });
@@ -461,8 +527,29 @@ fn clear_solos_key(app: &mut SoundApp, ui: &mut Ui, r: Rect) {
     if resp.has_focus() {
         ui.painter().rect_stroke(r.expand(1.0), 0.0, Stroke::new(1.5, t.accent), StrokeKind::Outside);
     }
+    // Its right-click menu picks the solo mode and Latch or X-OR, as Options › Solo Mode does.
+    resp.context_menu(|ui| solo_mode_items(app, ui));
     if resp.clicked() {
         let _ = app.run("mix.clear_solos", json!({}));
+    }
+}
+
+/// The Options › Solo Mode items, enabled and ticked as there, for the Solo key's right-click menu.
+fn solo_mode_items(app: &mut SoundApp, ui: &mut Ui) {
+    const LEAVES: [&str; 5] = ["SIP (Solo In Place)", "AFL (After Fader Listen)", "PFL (Pre Fader Listen)", "X-OR (Cancels Previous Solo)", "Latch"];
+    for (i, leaf) in LEAVES.iter().enumerate() {
+        if i == 3 {
+            ui.separator();
+        }
+        let path = format!("Options > Solo Mode > {leaf}");
+        let Some(id) = crate::menus::command_for_path(&path, &crate::menus::ui_aliases()) else { continue };
+        let (enabled, checked) = crate::menus::item_state(app, &path, Some(&id));
+        let label = crate::localization::text(leaf);
+        let item = ui.add_enabled(enabled, egui::Button::selectable(checked, label));
+        if item.clicked() {
+            crate::menus::invoke_menu(app, &id, &path);
+            ui.close();
+        }
     }
 }
 
@@ -508,9 +595,13 @@ fn grid_nudge(app: &mut SoundApp, ui: &mut Ui) {
         if !clips_markers {
             draw_compact_note_icon(ui.painter(), gr, grid, t.counter_text);
         }
-        paint_numerals(ui.painter(), pos2(gr.max.x - 14.0, gr.center().y), crate::localization::text(&grid_label), 11.0, t.counter_text);
+        let grid_text = crate::localization::text(&grid_label);
+        paint_numerals(ui.painter(), pos2(gr.max.x - 14.0, gr.center().y), grid_text, 11.0, t.counter_text);
         let gresp = ui.interact(gr, ui.scope_id().with("grid_value"), Sense::click());
         show_focus(ui.painter(), gr, &gresp);
+        expose_menu_button(&gresp, crate::localization::text("Grid Value"));
+        // The value is only painted: a screen reader gets it as the description.
+        gresp.ctx.accesskit_node_builder(gresp.id, |node| node.set_description(grid_text));
         value_menu(app, &gresp, "view.grid", grid, grid_follow, clips_markers, true);
         ui.painter().text(
             pos2(r.min.x + 8.0, r.min.y + 33.5),
@@ -521,10 +612,13 @@ fn grid_nudge(app: &mut SoundApp, ui: &mut Ui) {
         );
         let nr = Rect::from_min_max(pos2(r.min.x + 50.0, r.min.y + 24.0), pos2(r.max.x - 4.0, r.min.y + 43.0));
         draw_compact_note_icon(ui.painter(), nr, nudge, t.counter_text);
-        paint_numerals(ui.painter(), pos2(nr.max.x - 14.0, nr.center().y), compact_grid_label(app.engine.session(), nudge), 11.0, t.counter_text);
+        let nudge_text = compact_grid_label(app.engine.session(), nudge);
+        paint_numerals(ui.painter(), pos2(nr.max.x - 14.0, nr.center().y), &nudge_text, 11.0, t.counter_text);
         ui.painter().hline(r.min.x + 6.0..=r.max.x - 6.0, r.min.y + 22.5, Stroke::new(1.0, t.counter_rule));
         let nresp = ui.interact(nr, ui.scope_id().with("nudge_value"), Sense::click());
         show_focus(ui.painter(), nr, &nresp);
+        expose_menu_button(&nresp, crate::localization::text("Nudge Value"));
+        nresp.ctx.accesskit_node_builder(nresp.id, |node| node.set_description(nudge_text));
         value_menu(app, &nresp, "view.nudge", nudge, nudge_follow, false, false);
         for rr in [gr, nr] {
             icons::draw(ui.painter(), Rect::from_center_size(pos2(rr.max.x - 6.0, rr.center().y), vec2(10.0, 10.0)), "triangle_down", t.text_dim);
@@ -897,7 +991,7 @@ fn transport(app: &mut SoundApp, ui: &mut Ui) {
             ("ffwd", "transport.fast_forward", "Fast Forward"),
             ("end", "transport.go_to_end", "Go to End (End)"),
         ] {
-            let resp = icon_key(&mut bottom, SMALL_KEY, icon, false, &tip(name, cmd, mac));
+            let resp = icon_key(&mut bottom, SMALL_KEY, icon, None, &tip(name, cmd, mac));
             // Once when let go, also after a long hold, which `clicked` leaves out.
             if resp.clicks > 0 {
                 let _ = app.run(cmd, json!({}));
@@ -1035,6 +1129,26 @@ mod tests {
     use super::*;
     use crate::Services;
     use egui_kittest::{Harness, kittest::Queryable};
+
+    /// The Solo key's right-click menu offers the solo modes as Options › Solo Mode does: AFL and PFL
+    /// once the session has an AFL/PFL path, and picking one switches the mode.
+    #[test]
+    fn the_solo_keys_menu_switches_the_solo_mode() {
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+        app.run("setup.io", json!({"action": "create_output", "name": "Phones", "first_channel": 2})).unwrap();
+        app.run("setup.afl_pfl_path", json!({"path": "Phones"})).unwrap();
+        let mut harness = Harness::builder()
+            .with_context_setup(crate::framework::install_headless)
+            .with_size(vec2(400.0, 300.0))
+            .build_ui_state(|ui, app: &mut SoundApp| solo_mode_items(app, ui), app);
+        harness.run_steps(2);
+        harness.get_by_label("AFL (After Fader Listen)").click();
+        harness.run_steps(2);
+        assert_eq!(soundcraft_mix::listen_mode(harness.state().engine.session()), Some(soundcraft_mix::ListenMode::Afl));
+        harness.get_by_label("X-OR (Cancels Previous Solo)").click();
+        harness.run_steps(2);
+        assert!(harness.state().engine.session().edit.solo_mode.contains("xor"));
+    }
 
     /// Builds a compact Grid/Nudge toolbar test harness.
     fn harness() -> Harness<'static, SoundApp> {
@@ -1178,5 +1292,197 @@ mod tests {
         icons.sort_unstable();
         icons.dedup();
         assert_eq!(icons.len(), toggles.len(), "every option toggle needs its own icon");
+    }
+
+    #[test]
+    fn zoom_group_controls_horizontal_audio_and_midi_zoom() {
+        use egui::accesskit::Role;
+
+        let app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+        let mut h = Harness::builder().with_context_setup(crate::framework::install_headless).with_size(vec2(1470.0, 200.0)).build_ui_state(
+            |ui, app: &mut SoundApp| {
+                app.logic(ui.ctx());
+                show(app, ui);
+            },
+            app,
+        );
+        h.ctx.set_os(egui::os::OperatingSystem::Mac);
+        h.run_steps(4);
+
+        for label in [
+            "Zoom out (Cmd+[)",
+            "Waveform zoom in (Cmd+Alt+])",
+            "Waveform zoom out (Cmd+Alt+[)",
+            "MIDI zoom in (Cmd+Shift+])",
+            "MIDI zoom out (Cmd+Shift+[)",
+            "Zoom in (Cmd+])",
+        ] {
+            let _ = h.get_by_role_and_label(Role::Button, label);
+        }
+        assert!(h.query_by_label("Fill window with session (Alt+A)").is_none(), "Fill window button was removed from the toolbar");
+
+        let alt_click = |h: &mut Harness<SoundApp>, label: &str| {
+            let pos = h.get_by_role_and_label(Role::Button, label).rect().center();
+            let mods = egui::Modifiers::ALT;
+            h.event(egui::Event::ModifiersChanged(mods));
+            h.event(egui::Event::PointerMoved(pos));
+            h.event(egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, modifiers: mods });
+            h.step();
+            h.event(egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, modifiers: mods });
+            h.step();
+            h.event(egui::Event::ModifiersChanged(egui::Modifiers::NONE));
+            h.run_steps(2);
+        };
+
+        let spp0 = h.state().engine.session().edit.zoom.samples_per_px;
+        h.get_by_role_and_label(Role::Button, "Zoom out (Cmd+[)").click();
+        h.run_steps(3);
+        let spp1 = h.state().engine.session().edit.zoom.samples_per_px;
+        assert!(spp1 > spp0, "zoom out increased spp: {spp0} -> {spp1}");
+        h.get_by_role_and_label(Role::Button, "Zoom in (Cmd+])").click();
+        h.run_steps(3);
+        let spp2 = h.state().engine.session().edit.zoom.samples_per_px;
+        assert!(spp2 < spp1, "zoom in decreased spp: {spp1} -> {spp2}");
+
+        h.get_by_role_and_label(Role::Button, "Waveform zoom in (Cmd+Alt+])").click();
+        h.run_steps(3);
+        assert_eq!(h.state().engine.session().edit.zoom.waveform_zoom, 2.0);
+        alt_click(&mut h, "Waveform zoom in (Cmd+Alt+])");
+        assert_eq!(h.state().engine.session().edit.zoom.waveform_zoom, 1.0);
+        h.get_by_role_and_label(Role::Button, "Waveform zoom out (Cmd+Alt+[)").click();
+        h.run_steps(3);
+        assert_eq!(h.state().engine.session().edit.zoom.waveform_zoom, 0.5);
+        alt_click(&mut h, "Waveform zoom out (Cmd+Alt+[)");
+        assert_eq!(h.state().engine.session().edit.zoom.waveform_zoom, 1.0);
+
+        h.get_by_role_and_label(Role::Button, "MIDI zoom in (Cmd+Shift+])").click();
+        h.run_steps(3);
+        assert_eq!(soundcraft_engine::midi_zoom(&h.state().engine.session().edit), 2.0);
+        alt_click(&mut h, "MIDI zoom in (Cmd+Shift+])");
+        assert_eq!(soundcraft_engine::midi_zoom(&h.state().engine.session().edit), 1.0);
+        h.get_by_role_and_label(Role::Button, "MIDI zoom out (Cmd+Shift+[)").click();
+        h.run_steps(3);
+        assert_eq!(soundcraft_engine::midi_zoom(&h.state().engine.session().edit), 0.5);
+        alt_click(&mut h, "MIDI zoom out (Cmd+Shift+[)");
+        assert_eq!(soundcraft_engine::midi_zoom(&h.state().engine.session().edit), 1.0);
+
+        h.get_by_role_and_label(Role::Button, "MIDI zoom in (Cmd+Shift+])").focus();
+        h.run_steps(1);
+        h.key_press(egui::Key::Enter);
+        h.run_steps(3);
+        assert_eq!(soundcraft_engine::midi_zoom(&h.state().engine.session().edit), 2.0);
+        h.get_by_role_and_label(Role::Button, "MIDI zoom out (Cmd+Shift+[)").focus();
+        h.run_steps(1);
+        h.key_press(egui::Key::Enter);
+        h.run_steps(3);
+        assert_eq!(soundcraft_engine::midi_zoom(&h.state().engine.session().edit), 1.0);
+    }
+
+    #[test]
+    fn zoom_rocker_icons_keep_contrast_in_both_themes() {
+        for (name, t) in [("dark", Tokens::DARK), ("light", Tokens::LIGHT)] {
+            let base = off_fill(&t, false);
+            for (state, fill) in
+                [("rest", base), ("hover", off_fill(&t, true)), ("pressed", crate::widgets::shade(base, crate::widgets::PRESSED_SHADE[0]))]
+            {
+                let ratio = crate::theme::contrast_ratio(t.text, fill);
+                assert!(ratio >= 4.5, "{name} {state}: contrast {ratio:.2}");
+            }
+        }
+    }
+
+    #[test]
+    fn zoom_group_buttons_support_smooth_drag_without_spurious_click() {
+        use egui::accesskit::Role;
+
+        let app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+        let mut h = Harness::builder().with_context_setup(crate::framework::install_headless).with_size(vec2(1470.0, 200.0)).build_ui_state(
+            |ui, app: &mut SoundApp| {
+                app.logic(ui.ctx());
+                show(app, ui);
+            },
+            app,
+        );
+        h.ctx.set_os(egui::os::OperatingSystem::Mac);
+        h.run_steps(4);
+
+        let drag_button = |h: &mut Harness<SoundApp>, label: &str, delta: egui::Vec2, return_to_start: bool| {
+            let start = h.get_by_role_and_label(Role::Button, label).rect().center();
+            let mods = egui::Modifiers::NONE;
+            h.event(egui::Event::PointerMoved(start));
+            h.event(egui::Event::PointerButton { pos: start, button: egui::PointerButton::Primary, pressed: true, modifiers: mods });
+            h.step();
+            let mid = start + delta * 0.5;
+            let end = start + delta;
+            h.event(egui::Event::PointerMoved(mid));
+            h.step();
+            h.event(egui::Event::PointerMoved(end));
+            h.step();
+            let release = if return_to_start {
+                h.event(egui::Event::PointerMoved(mid));
+                h.step();
+                h.event(egui::Event::PointerMoved(start));
+                h.step();
+                start
+            } else {
+                end
+            };
+            h.event(egui::Event::PointerButton { pos: release, button: egui::PointerButton::Primary, pressed: false, modifiers: mods });
+            h.run_steps(2);
+        };
+
+        let spp0 = h.state().engine.session().edit.zoom.samples_per_px;
+        drag_button(&mut h, "Zoom out (Cmd+[)", vec2(44.0, 0.0), false);
+        let spp1 = h.state().engine.session().edit.zoom.samples_per_px;
+        assert!(spp1 < spp0 * 0.8 && spp1 > spp0 * 0.6, "left arrow drag right should smoothly zoom in: {spp0} -> {spp1}");
+        drag_button(&mut h, "Zoom out (Cmd+[)", vec2(-44.0, 0.0), false);
+        let spp2 = h.state().engine.session().edit.zoom.samples_per_px;
+        assert!((spp2 / spp0 - 1.0).abs() < 0.05, "left arrow drag left should smoothly zoom back out: {spp0} -> {spp2}");
+
+        drag_button(&mut h, "Zoom in (Cmd+])", vec2(-44.0, 0.0), false);
+        let spp3 = h.state().engine.session().edit.zoom.samples_per_px;
+        assert!(spp3 > spp2 * 1.25 && spp3 < spp2 * 1.6, "right arrow drag left should smoothly zoom out: {spp2} -> {spp3}");
+        drag_button(&mut h, "Zoom in (Cmd+])", vec2(44.0, 0.0), false);
+        let spp4 = h.state().engine.session().edit.zoom.samples_per_px;
+        assert!((spp4 / spp2 - 1.0).abs() < 0.05, "right arrow drag right should smoothly zoom back in: {spp2} -> {spp4}");
+
+        drag_button(&mut h, "Waveform zoom in (Cmd+Alt+])", vec2(0.0, -44.0), false);
+        let wf1 = h.state().engine.session().edit.zoom.waveform_zoom;
+        assert!((1.3..=1.5).contains(&wf1), "audio drag up should smoothly zoom to ~sqrt(2), got {wf1}");
+        drag_button(&mut h, "Waveform zoom in (Cmd+Alt+])", vec2(0.0, 44.0), false);
+        let wf2 = h.state().engine.session().edit.zoom.waveform_zoom;
+        assert!((wf2 - 1.0).abs() < 0.05, "audio drag down should smoothly return near 1.0, got {wf2}");
+
+        // Dragging away and back over the button before releasing must not fire a discrete click.
+        drag_button(&mut h, "Waveform zoom in (Cmd+Alt+])", vec2(0.0, -44.0), true);
+        let wf3 = h.state().engine.session().edit.zoom.waveform_zoom;
+        assert!((wf3 - 1.0).abs() < 0.05, "returning drag release must not trigger a discrete click, got {wf3}");
+
+        drag_button(&mut h, "Waveform zoom out (Cmd+Alt+[)", vec2(0.0, -44.0), false);
+        let wf4 = h.state().engine.session().edit.zoom.waveform_zoom;
+        assert!((1.3..=1.5).contains(&wf4), "audio bottom half drag up should still zoom in, got {wf4}");
+        let _ = h.state_mut().run("view.waveform_zoom", json!({"value": 1.0}));
+
+        drag_button(&mut h, "MIDI zoom in (Cmd+Shift+])", vec2(0.0, -44.0), false);
+        let m1 = soundcraft_engine::midi_zoom(&h.state().engine.session().edit);
+        assert!((1.3..=1.5).contains(&m1), "MIDI drag up should smoothly zoom to ~sqrt(2), got {m1}");
+        drag_button(&mut h, "MIDI zoom in (Cmd+Shift+])", vec2(0.0, 44.0), false);
+        let m2 = soundcraft_engine::midi_zoom(&h.state().engine.session().edit);
+        assert!((m2 - 1.0).abs() < 0.05, "MIDI drag down should smoothly return near 1.0, got {m2}");
+
+        // A quick drag whose movement arrives in the same frame as the release must still apply.
+        let _ = h.state_mut().run("view.waveform_zoom", json!({"value": 1.0}));
+        h.run_steps(2);
+        let start = h.get_by_role_and_label(Role::Button, "Waveform zoom in (Cmd+Alt+])").rect().center();
+        let mods = egui::Modifiers::NONE;
+        h.event(egui::Event::PointerMoved(start));
+        h.event(egui::Event::PointerButton { pos: start, button: egui::PointerButton::Primary, pressed: true, modifiers: mods });
+        h.step();
+        let end = start + vec2(0.0, -44.0);
+        h.event(egui::Event::PointerMoved(end));
+        h.event(egui::Event::PointerButton { pos: end, button: egui::PointerButton::Primary, pressed: false, modifiers: mods });
+        h.run_steps(2);
+        let wf_quick = h.state().engine.session().edit.zoom.waveform_zoom;
+        assert!((1.3..=1.5).contains(&wf_quick), "same-frame move and release should still smoothly zoom to ~sqrt(2), got {wf_quick}");
     }
 }

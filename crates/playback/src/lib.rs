@@ -109,6 +109,10 @@ mod load;
 pub mod midi;
 pub mod record;
 
+#[cfg(not(target_arch = "wasm32"))]
+pub mod headless;
+pub mod midi_pass;
+
 pub use devices::AudioConfig;
 pub use load::AudioLoad;
 pub use preview::{PreviewFile, PreviewStatus, Wanted};
@@ -155,11 +159,34 @@ use callback::{OPENING, STALL, copy_meter_snapshot};
 #[cfg(not(target_arch = "wasm32"))]
 use callback::{guarded_block, stalled};
 #[cfg(test)]
-use stream::{NoneWorked, first_open, pick_output_config, pick_wider_output_config, requested_rates, throwaway_read};
+use stream::{NoneWorked, first_open, first_started, pick_output_config, pick_wider_output_config, requested_rates, throwaway_read};
 use stream::{
-    Opened, Output, OutputAttempt, RATE_SETTLE, ReturnedOnDrop, Source, Throwaway, build_format, first_started, first_working, output_attempts,
-    output_config, probe_config, running_buffer, settle_rate_switch, start_stream, throwaway_output,
+    Opened, Output, OutputAttempt, RATE_SETTLE, ReturnedOnDrop, Source, Throwaway, after_open_error, build_format, first_output_started,
+    first_working, output_attempts, output_config, probe_config, running_buffer, settle_rate_switch, start_stream, throwaway_output,
 };
+
+/// The highest peak of each channel of the AFL/PFL listen bus (an array this wide has no `Default`).
+#[derive(Debug, Clone, Copy)]
+pub struct ListenPeaks(pub [f32; soundcraft_mix::MAX_CHANNELS]);
+
+impl Default for ListenPeaks {
+    fn default() -> Self {
+        ListenPeaks([0.0; soundcraft_mix::MAX_CHANNELS])
+    }
+}
+
+impl std::ops::Deref for ListenPeaks {
+    type Target = [f32; soundcraft_mix::MAX_CHANNELS];
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for ListenPeaks {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
 
 /// Meter values for the UI: the highest peak (and gain reduction) of every block rendered since
 /// the UI last took them with [`Player::take_meters`]. The audio thread renders blocks faster than
@@ -169,6 +196,9 @@ use stream::{
 pub struct MeterSnapshot {
     pub tracks: HashMap<TrackId, StripMeter>,
     pub main: StripMeter,
+    /// The highest peak of each channel of the AFL/PFL listen bus, after its level (zero while
+    /// nothing is listened).
+    pub listen: ListenPeaks,
     /// Loudness of the main mix as of the latest block played: measured after the master fader,
     /// without the metronome, since the last [`Player::reset_loudness`]. Unlike the peaks it is
     /// not started again by a take, and it stays when playback stops.
@@ -210,9 +240,17 @@ impl MeterSnapshot {
         self.fresh = true;
     }
 
+    /// Fold the listen bus's peaks of a block in (max).
+    fn accumulate_listen(&mut self, peaks: &[f32; soundcraft_mix::MAX_CHANNELS]) {
+        for (d, p) in self.listen.iter_mut().zip(peaks) {
+            *d = d.max(*p);
+        }
+    }
+
     /// Start a new accumulation period, keeping every entry and its storage.
     fn reset_levels(&mut self) {
         self.main.reset_levels();
+        self.listen = ListenPeaks::default();
         self.tracks.values_mut().for_each(StripMeter::reset_levels);
         self.fresh = false;
     }
@@ -341,6 +379,8 @@ struct Shared {
     audition: audition::AuditionQueue,
     /// The file being listened to ([`Player::preview`]).
     preview: Arc<preview::PreviewRing>,
+    /// The hardware outputs no device can play now, for the mix ([`Player::refresh_unplayable_outputs`]).
+    unplayable: [AtomicU64; soundcraft_mix::MAX_HARDWARE_CHANNELS / 64],
 }
 
 impl Shared {
@@ -355,6 +395,7 @@ impl Shared {
             heard: latency::HeardStamps::default(),
             audition: audition::AuditionQueue::default(),
             preview: Arc::default(),
+            unplayable: Default::default(),
         })
     }
 }
@@ -641,6 +682,34 @@ impl Player {
         self.extras.have(usize::from(self.main_device_channels), outputs)
     }
 
+    /// Tell the mix which hardware outputs no device can play now ([`Player::has_outputs`]), so it
+    /// hears the AFL/PFL path only where all of it plays, as the solo status says. Cheap; called
+    /// once a frame, as further devices come and go on their own.
+    pub fn refresh_unplayable_outputs(&self) {
+        let main = usize::from(self.main_device_channels);
+        let end = usize::from(self.device_channels).min(soundcraft_mix::MAX_HARDWARE_CHANNELS);
+        let mut mask: soundcraft_mix::OutputMask = [0; soundcraft_mix::MAX_HARDWARE_CHANNELS / 64];
+        for c in main..end {
+            if !self.extras.have(main, c..c + 1)
+                && let Some(w) = mask.get_mut(c / 64)
+            {
+                *w |= 1 << (c % 64);
+            }
+        }
+        for (word, bits) in self.shared.unplayable.iter().zip(mask) {
+            word.store(bits, Ordering::Relaxed);
+        }
+    }
+
+    /// What [`Player::refresh_unplayable_outputs`] last told the mix.
+    pub fn unplayable_outputs(&self) -> soundcraft_mix::OutputMask {
+        let mut mask: soundcraft_mix::OutputMask = [0; soundcraft_mix::MAX_HARDWARE_CHANNELS / 64];
+        for (bits, word) in mask.iter_mut().zip(&self.shared.unplayable) {
+            *bits = word.load(Ordering::Relaxed);
+        }
+        mask
+    }
+
     /// [`Player::has_outputs`], but only for outputs whose device has already asked for audio: one
     /// still opening may yet be refused.
     pub fn confirmed_outputs(&self, outputs: std::ops::Range<usize>) -> bool {
@@ -783,6 +852,12 @@ impl Player {
     /// worst callback load.
     pub fn health(&self) -> AudioHealth {
         self.fault.health()
+    }
+
+    /// Dropouts the output device has reported since it opened. Unlike [`Player::health`] this never
+    /// starts over, so two readings tell whether there was one in between.
+    pub fn dropouts(&self) -> u64 {
+        self.fault.dropouts()
     }
 
     /// [`Player::health`] so far, then count afresh (a stress run measures from a take). No
@@ -1014,7 +1089,7 @@ impl Player {
                     #[cfg(all(windows, feature = "asio"))]
                     recovery,
                 } = *output;
-                Player {
+                let player = Player {
                     keeps_device_rate: false,
                     shared,
                     asked: asked::Asked::new(&tx),
@@ -1053,7 +1128,11 @@ impl Player {
                     device_buffer_range: buffer_range,
                     device_buffer_running: running,
                     silent: false,
-                }
+                };
+                // The mix knows from its first blocks which outputs no device plays (the numbers
+                // of a removed device stay free), not only from the UI's next frame.
+                player.refresh_unplayable_outputs();
+                player
             }
             Tried::NoStream => {
                 let (tx, rx) = channel();
@@ -1448,6 +1527,13 @@ impl Player {
     /// The slots whose plugin has its window open.
     pub fn open_editors(&self) -> Vec<(TrackId, usize)> {
         self.side().editors.iter().filter(|(_, e)| e.is_open()).map(|(&k, _)| k).collect()
+    }
+
+    /// The pixels of `plugin`'s open editor window in that slot, for its thumbnail. Main thread only.
+    /// An error says why not (no editor open, a window SoundCraft can't read, an unsupported system,
+    /// or a slot whose plugin was replaced and whose new instance isn't loaded yet).
+    pub fn capture_editor(&self, track: TrackId, slot: usize, plugin: &str) -> Result<soundcraft_dsp::EditorImage, String> {
+        self.side().capture((track, slot), plugin)
     }
 
     /// Shows a parameter change made elsewhere in the plugin's open editor. False when there is
@@ -1988,11 +2074,12 @@ impl LivePlugins for PlayerLive {
     }
 }
 
-/// Open the output device `cfg` chooses for `session` and start its stream, trying the configuration
-/// picked for the chosen rate before the device's default configuration, each at the requested
+/// Open the output device `cfg` chooses for `session` and start its stream, trying the configurations
+/// picked for the chosen rate (empty when none matches; a direct ALSA device tries narrower widths
+/// only after `UnsupportedConfig`) before the device's default configuration, each at the requested
 /// buffer size, then the device default by size when it is known, then cpal's default
 /// (`output_attempts`, `devices::buffer_attempts`). On Core Audio, a device at another rate than
-/// the picked configuration is switched first (`settle_rate_switch`). When the system default
+/// the first picked configuration is switched first (`settle_rate_switch`). When the system default
 /// device cannot open or start, the fallback outputs are tried (see [`devices::fallback_devices`]).
 ///
 /// `keep_device_rate` (a reopen after a device reset, [`Player::reopened_after_reset`]): the devices
@@ -2028,7 +2115,7 @@ fn try_output(session: &Arc<Session>, cfg: &AudioConfig, keep_device_rate: bool)
             // A reopen after a reset asks for the first device's present rate, so that device,
             // already at it, is not switched; a fallback device at another rate is switched to it.
             let read = std::cell::Cell::new(None);
-            if let Some((config, format, _)) = *picked {
+            if let Some((config, format, _)) = picked.first().copied() {
                 use cpal::traits::DeviceTrait;
                 let current = || device.default_output_config().ok().map(|c| c.sample_rate());
                 let target = config.sample_rate;
@@ -2043,7 +2130,7 @@ fn try_output(session: &Arc<Session>, cfg: &AudioConfig, keep_device_rate: bool)
             }
             // The device's own buffer by size (`devices::default_buffer`; Core Audio only), read
             // at the picked rate, which a settle that built a throwaway has switched it to.
-            let (probe, format, want) = probe_config(*picked, *default)?;
+            let (probe, format, want) = probe_config(picked.first().copied(), *default)?;
             let read = read.get();
             let device_buffer = devices::default_buffer(device, want, {
                 let device = device.clone();
@@ -2052,10 +2139,10 @@ fn try_output(session: &Arc<Session>, cfg: &AudioConfig, keep_device_rate: bool)
                     None => stream::buffer_now(&device, probe, format),
                 }
             });
-            // The config picked for the chosen rate first, then the device default, each at the
+            // The configs picked for the chosen rate first, then the device default, each at the
             // buffer sizes in order (see `output_attempts`).
-            first_started(
-                output_attempts(*picked, *default, device_buffer),
+            first_output_started(
+                output_attempts(picked.iter().copied(), *default, device_buffer),
                 |attempt: &OutputAttempt| -> Result<(Opened, extra::Extras), cpal::Error> {
                     let config = attempt.config;
                     let rate = config.sample_rate;
@@ -2103,6 +2190,7 @@ fn try_output(session: &Arc<Session>, cfg: &AudioConfig, keep_device_rate: bool)
                     ))
                 },
                 |(opened, _)| start_stream(&opened.stream),
+                after_open_error,
             )
         },
     );

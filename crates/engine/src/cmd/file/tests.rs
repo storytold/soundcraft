@@ -1,7 +1,7 @@
 use super::*;
 use crate::Engine;
 use craft_audio::{AudioBuffer, EncodeOptions};
-use soundcraft_model::ChannelFormat;
+use soundcraft_model::{ChannelFormat, Route};
 
 fn tone_wav(dir: &std::path::Path, name: &str) -> String {
     let tone: Vec<f32> = (0..4_800).map(|i| (i as f32 * 0.1).sin() * 0.2).collect();
@@ -480,6 +480,26 @@ fn session_open_refuses_to_discard_unsaved_changes() {
     // A clean session opens whatever `replace` holds: the flag only matters when there is something to discard.
     e.execute("session.open", &json!({"path": path, "replace": "true"})).unwrap();
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Revert puts the saved session in place of the open one, so it throws the changes away as Open does.
+#[test]
+fn revert_refuses_to_discard_unsaved_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("Song.scraft");
+    let mut e = Engine::default();
+    e.execute("session.save_as", &json!({"path": path})).unwrap();
+    e.execute("session.revert", &json!({})).unwrap_or_else(|err| panic!("a session without changes: {err}"));
+    e.execute("track.new", &json!({"name": "Keys"})).unwrap();
+
+    let err = e.execute("session.revert", &json!({})).unwrap_err().to_string();
+    assert!(err.contains("unsaved changes") && err.contains("`replace: true`"), "{err}");
+    assert!(e.session().track_by_name("Keys").is_some() && e.can_undo() && e.is_dirty(), "the session and its history are kept");
+
+    let err = e.execute("session.revert", &json!({"replace": "true"})).unwrap_err().to_string();
+    assert!(err.contains("`replace` must be true or false"), "{err}");
+    e.execute("session.revert", &json!({"replace": true})).unwrap();
+    assert!(e.session().tracks.is_empty() && !e.is_dirty());
 }
 
 /// New and Close put another session in place of the open one, as Open does (#3446).
@@ -1678,6 +1698,43 @@ fn a_template_that_cannot_be_used_is_refused_and_the_open_session_stays() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A song started from a template sounds like the one it was made from: same routing, sends, plugins with
+/// their settings, instruments, automation, groups and markers.
+#[test]
+fn a_song_from_a_template_has_its_routing_and_plugin_settings() {
+    let dir = template_dir("routing");
+    let file = dir.join("Band.scraft");
+    let mut e = crate::demo::demo_engine();
+    let kick = e.session().track_by_name("Kick").unwrap().id;
+    let before = e.session().track(kick).unwrap().mixer.clone();
+    {
+        let s = e.session_mut();
+        let drums = s.add_bus("Drums", ChannelFormat::Stereo);
+        let mixer = &mut s.track_mut(kick).unwrap().mixer;
+        mixer.output = Route::Bus(drums);
+        for value in mixer.inserts[0].as_mut().unwrap().params.values_mut() {
+            *value += 1.0;
+        }
+    }
+    e.execute("edit.select", &json!({"tracks": ["Kick", "Snare"]})).unwrap();
+    e.execute("track.group", &json!({"name": "Drums"})).unwrap();
+    assert_ne!(e.session().track(kick).unwrap().mixer, before, "the test changed the kick's routing and plugin");
+    e.execute("session.save_template", &json!({"path": file.to_string_lossy()})).unwrap();
+    let mut opened = Engine::default();
+    opened.execute("session.new", &json!({"template": file.to_string_lossy()})).unwrap();
+
+    let (from, to) = (e.session(), opened.session());
+    for (a, b) in from.tracks.iter().zip(&to.tracks) {
+        assert_eq!(a.mixer, b.mixer, "{}: routing, sends, plugins and levels", a.name);
+        assert_eq!(a.instrument, b.instrument, "{}: instrument", a.name);
+        assert_eq!(a.automation, b.automation, "{}: automation", a.name);
+    }
+    assert_eq!(from.busses, to.busses);
+    assert!(!to.groups.is_empty() && from.groups == to.groups, "track groups");
+    assert_eq!(from.markers, to.markers);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn a_template_carries_no_midi_performances_or_selected_clips() {
     let dir = template_dir("midi");
@@ -2292,7 +2349,8 @@ fn a_streamed_source_that_cannot_be_read_is_reported() {
 }
 
 /// A second and a bit of mono, as a long file that is gone once `e` has imported it, beside a
-/// short take; both are named by two sources, as after a clip is copied between sessions.
+/// short take. Two sources name the long file, each with its own clip, as after a clip is copied
+/// between sessions.
 fn lost_import(e: &mut Engine, dir: &std::path::Path) -> (String, crate::io::StreamThreshold) {
     let (wav, _, threshold) = long_wav(dir);
     e.execute("file.import_audio", &json!({"path": wav})).unwrap();
@@ -2304,9 +2362,13 @@ fn lost_import(e: &mut Engine, dir: &std::path::Path) -> (String, crate::io::Str
     let audio = s.pool.get(twin.id).cloned().unwrap();
     twin.id = soundcraft_model::SourceId(9_000);
     s.pool.insert(twin.id, audio);
-    // (a clip plays it too, or an export leaves it out as unused)
-    let clip = soundcraft_model::Clip::audio(soundcraft_model::ClipId(9_001), "Twin", twin.id, 100_000, 0, 100);
-    s.tracks.iter_mut().find_map(|t| t.playlist_mut()).unwrap().clips.push(clip);
+    let playlist = s.tracks[0].playlist_mut().unwrap();
+    let mut clip = playlist.clips[0].clone();
+    (clip.id, clip.start) = (soundcraft_model::ClipId(9_001), clip.start + clip.length);
+    if let soundcraft_model::ClipContent::Audio { source, .. } = &mut clip.content {
+        *source = twin.id;
+    }
+    playlist.clips.push(clip);
     s.sources.push(twin);
     std::fs::write(&wav, b"gone").unwrap();
     (wav, threshold)
@@ -2879,4 +2941,79 @@ fn a_long_import_whose_file_ends_while_it_is_copied_says_so() {
     cut.join().unwrap();
     assert!(imported["warning"].is_string(), "{} of 20000000 frames, and no warning", e.session().sources[0].frames);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn with_track(name: &str) -> Engine {
+    let mut e = Engine::default();
+    add_track(&mut e, name);
+    e
+}
+
+fn add_track(e: &mut Engine, name: &str) {
+    e.execute("track.new", &json!({"count": 1, "format": "mono", "name": name})).unwrap();
+}
+
+/// Two copies of the app with one session open: a save of the second doesn't replace what the first
+/// saved, unless told to.
+#[test]
+fn a_save_does_not_replace_what_another_copy_saved() {
+    let dir = tempfile::tempdir().unwrap();
+    let song = dir.path().join("Song.scraft");
+    let mut first = with_track("Kick");
+    first.execute("session.save_as", &json!({"path": song})).unwrap();
+    let mut second = Engine::default();
+    second.execute("session.open", &json!({"path": song})).unwrap();
+    add_track(&mut second, "Vocals");
+    second.execute("session.save", &json!({})).unwrap();
+    let theirs = std::fs::read(&song).unwrap();
+
+    add_track(&mut first, "Bass");
+    for (id, params, why) in [
+        ("session.save", json!({}), "changed outside this session"),
+        ("session.save_as", json!({"path": song}), "changed outside this session"),
+        ("session.save_copy", json!({"path": song}), "choose a destination other than the open session"),
+    ] {
+        let refused = first.execute(id, &params).unwrap_err().to_string();
+        assert!(refused.contains(why), "{id}: {refused}");
+        assert_eq!(std::fs::read(&song).unwrap(), theirs, "{id}");
+    }
+    assert!(first.is_dirty());
+
+    first.execute("session.save", &json!({"replace": true})).unwrap();
+    add_track(&mut first, "Keys");
+    first.execute("session.save", &json!({})).unwrap();
+    assert!(second.execute("session.save", &json!({})).is_err(), "now the other copy holds the older session");
+    second.execute("session.revert", &json!({"replace": true})).unwrap();
+    second.execute("session.save", &json!({})).unwrap();
+}
+
+/// Nothing was changed elsewhere: a newer date, a file that is gone and what this session wrote to its own file.
+#[test]
+fn a_save_goes_ahead_when_nothing_else_changed_the_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let song = dir.path().join("Song.scraft");
+    let mut e = with_track("Kick");
+    e.execute("session.save_as", &json!({"path": song})).unwrap();
+    let mut change_and_save = |what: &str, change: &dyn Fn(&mut Engine)| {
+        change(&mut e);
+        add_track(&mut e, what);
+        e.execute("session.save", &json!({})).unwrap_or_else(|err| panic!("{what}: {err}"));
+    };
+    change_and_save("written again as it was", &|_| std::fs::write(&song, std::fs::read(&song).unwrap()).unwrap());
+    change_and_save("gone", &|_| std::fs::remove_file(&song).unwrap());
+    change_and_save("a template over itself", &|e| {
+        e.execute("session.save_template", &json!({"path": song, "replace": true})).unwrap();
+    });
+}
+
+/// With only a write root the file can't be read, and a refusal would tell that it changed.
+#[test]
+fn a_save_into_a_folder_that_can_not_be_read_compares_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let song = dir.path().join("Song.scraft");
+    let mut e = with_track("Kick");
+    e.execute("session.save_as", &json!({"path": song})).unwrap();
+    std::fs::write(&song, b"something else").unwrap();
+    let roots = crate::file_access::AutomationRoots::new(&[], &[dir.path()]).unwrap();
+    crate::file_access::confine(roots.as_ref(), || e.execute("session.save", &json!({}))).unwrap();
 }
