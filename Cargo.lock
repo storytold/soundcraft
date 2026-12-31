@@ -7000,6 +7000,7 @@ dependencies = [
  "allocation-counter",
  "asio-sys",
  "coreaudio-rs",
+ "coremidi",
  "cpal",
  "craft-audio",
  "log",

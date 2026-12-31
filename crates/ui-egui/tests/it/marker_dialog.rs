@@ -305,6 +305,28 @@ fn a_text_pasted_into_the_comments_of_a_new_location_ends_where_a_comment_does()
     assert_eq!(named(&h, "Bridge").comments.chars().count(), soundcraft_model::MAX_COMMENT_CHARS);
 }
 
+/// The line stands over the Comments box, so it is in view however tall a pasted text makes the box (#4178).
+#[test]
+fn the_line_about_a_full_comments_box_is_in_view_after_a_long_paste() {
+    let full = "Comments can hold 4096 characters";
+    for line in ["Walking down the road, and we sang\n", "The band comes in late here and the singer holds the last note "] {
+        let mut h = harness(SoundApp::new(engine(), None, Services::default()));
+        add_marker_key(&mut h);
+        h.get_by_role_and_label(Role::MultilineTextInput, "Comments").focus();
+        h.run_steps(1);
+        h.event(Event::Paste(line.repeat(3_000 / line.len())));
+        h.run_steps(3);
+        assert!(h.query_by_role_and_label(Role::Label, full).is_none(), "the box has room left");
+        h.event(Event::Paste(line.repeat(50)));
+        h.run_steps(5);
+        h.state_mut().ui.status.clear();
+        h.run_steps(1);
+        let note = h.get_by_role_and_label(Role::Label, full).rect();
+        // What is scrolled out of the dialog's rows has no height left.
+        assert!(note.height() > 5.0 && note.bottom() < h.get_by_role_and_label(Role::Button, "OK").rect().top(), "{note:?} is not in view");
+    }
+}
+
 #[test]
 fn ok_adds_the_fields_set_through_the_widgets_as_one_undo_step() {
     let mut h = harness(SoundApp::new(engine(), None, Services::default()));
