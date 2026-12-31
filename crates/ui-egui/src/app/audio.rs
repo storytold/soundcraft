@@ -276,8 +276,8 @@ impl SoundApp {
 
     /// The input could not open: it is not tried again until Reconnect audio device. When the
     /// failed shared ASIO capture took the output down with it (`rebuild_output`), the transport
-    /// stops and the output reopens (`reopen`: [`Self::reopen_player`], or a stand-in in a test) at
-    /// the same position, with the MIDI inputs handed over.
+    /// stops and the output reopens (`reopen`: [`Self::reopen_output`], with no input opened
+    /// first, or a stand-in in a test) at the same position, with the MIDI inputs handed over.
     fn input_open_failed(&mut self, e: &soundcraft_playback::record::InputOpenError, reopen: impl FnOnce(&mut Self) -> Player) {
         let (recording, was_playing) = (self.engine.transport.recording, self.is_playing());
         let mut said = input_failure_status(&e.message, e.rebuild_output, was_playing);
@@ -649,22 +649,27 @@ impl SoundApp {
             self.end_take_tail();
         }
         // An input nobody uses (opened first with the output, writing no take, nothing armed or
-        // monitored) that goes away is closed without a word: nothing was lost, and the next record
-        // or monitor opens an input again, as when none opened with the output. Apply at another
-        // rate, another app changing the device's rate, or a driver's reset can end it so. A
-        // chosen input that is no longer there is said as before: the next open would take the
-        // default in its place.
-        if matches!(trouble, Trouble::Device(_)) && !recording && self.closes_quietly() {
+        // monitored) that goes away, or whose device asks for it to be reopened, is closed without
+        // a word: nothing was lost, and the next record or monitor opens an input again, as when
+        // none opened with the output. Apply at another rate, another app changing the device's
+        // rate (Core Audio reports that as a reset), or a driver's reset can end it so. The devices
+        // are not reopened for it: an output that needs it asks for its own reopen. A chosen input
+        // that is no longer there is said as before: the next open would take the default in its
+        // place.
+        if matches!(trouble, Trouble::Device(_) | Trouble::Reset(_)) && !recording && self.closes_quietly() {
             if let Some(r) = self.recorder.take() {
                 if r.broke() {
                     log::warn!(
                         "audio input “{}” stopped on an internal error while unused; it opens again on the next record or monitor",
                         r.device_name
                     );
+                } else if matches!(trouble, Trouble::Reset(_)) {
+                    log::info!("audio input “{}” asked to be reopened while unused; it opens again on the next record or monitor", r.device_name);
                 } else {
                     log::info!("audio input “{}” went away while unused; it opens again on the next record or monitor", r.device_name);
                 }
             }
+            self.input_width.reset();
             self.default_input_unchecked = false;
             return;
         }
@@ -2498,6 +2503,52 @@ mod audio_input_tests {
         assert!(!app.tuner_opened_input && !app.tuner_only_input);
         app.release_tuner_input();
         assert!(app.recorder.is_some());
+    }
+
+    /// The input opened first with the output asks to be reopened (Core Audio reports another
+    /// app's rate change so, and a driver's reset) while no track is armed or monitored: closed
+    /// without a word, as when it goes away, and the devices are not reopened for it (an output
+    /// that needs it asks on its own). The reopen lost the input opened first until the next Apply.
+    #[test]
+    fn an_idle_input_opened_first_that_asks_to_be_reopened_is_closed_without_a_reopen() {
+        let mut app = app();
+        let mut r = Recorder::detached("Interface", 48_000, 1);
+        r.opened_first = true;
+        r.reset_for_test();
+        app.adopt_input(Some(r));
+        app.watch_input();
+        assert!(app.recorder.is_none(), "the input is closed");
+        assert!(!app.recorder_failed, "nobody used it: the next arm opens an input");
+        assert!(app.reopen_pending.is_none(), "no reopen of the devices for an unused input");
+        assert_eq!(app.ui.status, "", "nothing to act on");
+    }
+
+    /// An armed track's input that asks to be reopened still reopens the devices, as on `main`.
+    #[test]
+    fn a_used_input_that_asks_to_be_reopened_still_reopens_the_devices() {
+        let mut app = app();
+        let s = app.engine.session_mut();
+        let id = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+        s.track_mut(id).unwrap().mixer.record_arm = true;
+        let mut r = Recorder::detached("Interface", 48_000, 1);
+        r.opened_first = true;
+        r.reset_for_test();
+        app.adopt_input(Some(r));
+        app.watch_input();
+        assert!(app.recorder.is_none());
+        assert!(app.reopen_pending.is_some(), "the reset reopens the devices: {}", app.ui.status);
+    }
+
+    /// An input opened first that is lost during a take is reported at once, as any input in use.
+    #[test]
+    fn an_input_opened_first_lost_during_a_take_is_reported() {
+        let mut app = app();
+        app.adopt_input(Some(gone("Interface")));
+        app.engine.transport.recording = true;
+        app.engine.transport.playing = true;
+        app.watch_input();
+        assert!(app.recorder.is_none() && app.recorder_failed);
+        assert!(app.ui.status.starts_with("Recording stopped:"), "{}", app.ui.status);
     }
 
     /// A MIDI-only pass records without the audio input: losing the unused input does not stop it.

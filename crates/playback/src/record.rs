@@ -780,6 +780,8 @@ fn open_input(
     let mut monitor = monitor_for(config.buffer_size);
     let build = |config: cpal::StreamConfig, monitor: &Arc<InputRing>| match format {
         cpal::SampleFormat::I32 => build_input::<i32>(device, config, &shared, monitor),
+        // Packed 24-bit samples (some ASIO drivers deliver only these), which `pick_input_config` picks.
+        cpal::SampleFormat::I24 => build_input::<cpal::I24>(device, config, &shared, monitor),
         cpal::SampleFormat::I16 => build_input::<i16>(device, config, &shared, monitor),
         _ => build_input::<f32>(device, config, &shared, monitor),
     };
@@ -1341,6 +1343,13 @@ impl Recorder {
     #[doc(hidden)]
     pub fn lose_for_test(&self) {
         self.shared.fault.store(GONE, Ordering::Relaxed);
+    }
+
+    /// An input whose device asked for it to be reopened (a reset), for tests of what an app does
+    /// then.
+    #[doc(hidden)]
+    pub fn reset_for_test(&self) {
+        self.shared.fault.store(RESET, Ordering::Relaxed);
     }
 
     /// Whether the system's default input is now another device than this input, which opened

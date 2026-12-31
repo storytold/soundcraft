@@ -163,8 +163,8 @@ When you close a gap, delete its entry (or shrink it) in the same PR, and bump t
   offset and the delay compensation alone; this is logged, not shown in the status line. On an RME UFX through its internal
   loopback, ASIO takes moved from 557 samples late to the digital loopback's own 50-sample lead,
   also with a 3 ms render load (2026-11-24); on ASIO4ALL (2026-11-29) placement failed because the
-  input did not open after the output; with the input-first open (2026-12-29) it is not yet
-  re-measured there. WASAPI reports no output latency (above), so there takes are placed
+  input did not open once the output held the driver; with the input-first open (2026-12-29,
+  before the merge with `main` of 2026-12-31) takes landed 0 samples off there. WASAPI reports no output latency (above), so there takes are placed
   by the record offset less the delay compensation: with compensation on a take lands where the
   session without latent plug-ins puts it. On Core Audio (macOS 26.1, the same UFX, a cable through the converters) takes land 1
   sample early at 64, 256 and 1024 frames.
@@ -179,11 +179,12 @@ When you close a gap, delete its entry (or shrink it) in the same PR, and bump t
   at 64 (the reported input plus output is 623 and 239; the rest is the monitor ring's reserve),
   at launch and after Apply; takes land where they did on `main`. The callback order is the
   driver's (measured, not guaranteed). WASAPI and two devices are unchanged: their input opens on
-  the first record or monitor. An input opened this way that goes away while unused is closed
-  without a word and opens again on the next record or monitor; on ASIO a later input opens on the
-  driver that plays. The tuner listens to that input and leaves it open when it closes (UFX: the
-  same 1154 after the tuner opened and closed). A reopen after a device reset opens the input
-  after the output, as before.
+  the first record or monitor. An input opened this way that goes away or asks to be reopened
+  while unused is closed without a word, without reopening the devices, and opens again on the
+  next record or monitor, after the output; on ASIO a later input opens on the driver that plays.
+  An input opened first is dropped when the output falls back to another rate. The tuner listens
+  to that input and leaves it open when it closes (UFX: the same 1154 after the tuner opened and
+  closed). A reopen after a device reset opens the input after the output, as before.
 - **Missing:** full hardware input mapping in I/O Setup, outputs past the main mix's width on ASIO,
   ALSA devices behind a sound server and the web, one duplex stream on one clock (input and output are still separate cpal streams),
   ASIO in official builds (owner decision: Steinberg's SDK is proprietary or GPLv3), JACK, and

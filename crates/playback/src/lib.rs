@@ -664,7 +664,7 @@ impl Player {
     /// uses it. The mix resamples when the rate differs from the session's. When the present rate
     /// cannot be read, the output opens as with `with_config`. The input this player opens later
     /// ([`Player::open_input`]) does not ask for the chosen rate either, for the same reason, and
-    /// it opens after the output, as before the reset (no input opens first here).
+    /// it opens after the output (no input opens first here).
     pub fn reopened_after_reset(session: Arc<Session>, cfg: &AudioConfig) -> Player {
         Player::reopened_after_reset_with_generations(session, &StateGenerations::new(), cfg)
     }
@@ -2154,7 +2154,7 @@ fn open_input_first(host: &cpal::Host, cfg: &AudioConfig, want: u32, want_ch: u1
         // The rate the output opens at first: the first configuration picked for the chosen
         // rate, else the device's default (see `output_attempts`).
         let (picked, default, _) = output_config(output, want, want_ch, cfg).ok()?;
-        let at = picked.first().or(default.as_ref()).map(|(c, ..)| c.sample_rate)?;
+        let at = first_output_rate(&picked, default.as_ref())?;
         let Some(rate) = input_first_rate(at, |rate| record::offers_input_rate(input, rate)) else {
             log::info!("audio input not opened with the output: it does not offer {at} Hz, the rate the output opens at");
             return None;
@@ -2165,6 +2165,12 @@ fn open_input_first(host: &cpal::Host, cfg: &AudioConfig, want: u32, want_ch: u1
             .ok()
     };
     devices::open_in_order(name, find, set_rate, open)
+}
+
+/// The rate the output opens at first (see `stream::output_attempts`): that of the first
+/// configuration picked for the chosen rate, else the device's default configuration's.
+fn first_output_rate(picked: &[stream::OutputConfig], default: Option<&stream::OutputConfig>) -> Option<u32> {
+    picked.first().or(default).map(|(c, ..)| c.sample_rate)
 }
 
 /// The rate an input opened first asks for: the rate the output is about to open at (`output`:
@@ -2183,6 +2189,21 @@ fn input_first_rate(output: u32, offers: impl Fn(u32) -> bool) -> Option<u32> {
 /// stays open but is never called again. Elsewhere each stream has its own.
 fn input_survives_output_open(host: &str, retried: bool) -> bool {
     !(host == "ASIO" && retried)
+}
+
+/// Why an input opened first at `input_rate` is not kept once the output opened at
+/// `output_rate` under audio system `host` (`retried`: see [`input_survives_output_open`]), if it
+/// is not. An output that fell back to another rate (its first configuration did not open)
+/// changed the device's rate under the input: on Core Audio that invalidates the input, and it
+/// would no longer be one device cycle at one rate.
+fn input_first_dropped(host: &str, retried: bool, input_rate: u32, output_rate: u32) -> Option<&'static str> {
+    if !input_survives_output_open(host, retried) {
+        Some("lost its driver buffers to a failed output build")
+    } else if input_rate != output_rate {
+        Some("runs at another rate than the output that opened")
+    } else {
+        None
+    }
 }
 
 /// Open the output device `cfg` chooses for `session` and start its stream, trying the configurations
@@ -2345,8 +2366,10 @@ fn try_output(session: &Arc<Session>, cfg: &AudioConfig, keep_device_rate: bool,
     // The default stays reported as the default when it was asked for by size.
     let OutputAttempt { format, default, buffer_range, .. } = attempt;
     let config = attempt.reported();
-    if input.is_some() && !input_survives_output_open(host_name, i > 0 || builds.get() > 1) {
-        log::info!("audio input opened first lost its driver buffers to a failed output build; it opens again on the next record or monitor");
+    // A build that fails before it touches the driver also counts as a retry here: the input then
+    // only opens later, after the output, as it does on two devices.
+    if let Some(why) = input.as_ref().and_then(|r| input_first_dropped(host_name, i > 0 || builds.get() > 1, r.sample_rate, config.sample_rate)) {
+        log::info!("audio input opened first {why}; it opens again on the next record or monitor");
         input = None;
     }
     let running = running_buffer(&opened.stream);
@@ -2461,7 +2484,26 @@ mod tests;
 
 #[cfg(test)]
 mod input_first_tests {
-    use super::{input_first_rate, input_survives_output_open};
+    use super::{first_output_rate, input_first_dropped, input_first_rate, input_survives_output_open};
+
+    #[test]
+    fn an_input_opened_first_is_dropped_when_the_output_fell_back_to_another_rate() {
+        assert_eq!(input_first_dropped("CoreAudio", false, 48_000, 48_000), None);
+        assert!(input_first_dropped("CoreAudio", true, 48_000, 44_100).is_some(), "the output's default rate changed the device under the input");
+        assert!(input_first_dropped("ASIO", true, 48_000, 48_000).is_some(), "the failed build took the input's buffers");
+        assert_eq!(input_first_dropped("CoreAudio", true, 48_000, 48_000), None, "a retry at the same rate keeps it on Core Audio");
+    }
+
+    /// The input asks for the rate of the output's first configuration: the one picked for the
+    /// chosen (else the session's) rate, and the device's default only where none was picked.
+    #[test]
+    fn the_input_opened_first_follows_the_outputs_first_configuration() {
+        let at =
+            |rate| (cpal::StreamConfig { channels: 2, sample_rate: rate, buffer_size: cpal::BufferSize::Default }, cpal::SampleFormat::F32, None);
+        assert_eq!(first_output_rate(&[at(44_100), at(48_000)], Some(&at(96_000))), Some(44_100), "the first picked");
+        assert_eq!(first_output_rate(&[], Some(&at(96_000))), Some(96_000), "none picked: the device's default");
+        assert_eq!(first_output_rate(&[], None), None);
+    }
 
     #[test]
     fn an_asio_input_whose_buffers_a_failed_output_build_took_is_not_kept() {

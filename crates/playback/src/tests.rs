@@ -4304,7 +4304,7 @@ fn monitor_session(session_rate: u32, device_rate: u32) -> (AudioState, Sender<C
 #[test]
 fn monitoring_an_input_that_runs_first_has_no_gap_at_the_loop_wraps() {
     for (session_rate, device_rate) in [(48_000, 48_000), (44_100, 48_000)] {
-        for n in [64usize, 256, 1024] {
+        for n in [64usize, 256, 512, 1024] {
             let (mut st, tx, ring, mut s, t) = monitor_session(session_rate, device_rate);
             s.track_mut(t).unwrap().mixer.input_monitor = true;
             tx.send(Cmd::Session(Arc::new(s), Vec::new(), None)).unwrap();
