@@ -741,7 +741,7 @@ impl SoundApp {
     /// playhead while playing, or play from the pre-roll into the selection (looped when loop
     /// recording). `asked` is the selection the Record was asked with, when that is no longer the one played.
     /// Its MIDI take was begun ([`Self::begin_midi_take`]).
-    fn begin_recording(&mut self, takes: Vec<soundcraft_engine::io::Take>, asked: Option<Range>) {
+    pub(super) fn begin_recording(&mut self, takes: Vec<soundcraft_engine::io::Take>, asked: Option<Range>) {
         self.lost_shown = 0;
         self.pass_dropouts = self.player.as_ref().map_or(0, soundcraft_playback::Player::dropouts);
         self.punch_reached = false;
@@ -1418,6 +1418,8 @@ impl SoundApp {
                 self.last_take_kept = true;
                 self.finishing = Some(FinishingPass { ended, rx, roots, why: None });
                 self.ui.status = crate::localization::text("Finishing the recording…").into();
+                // What was played since the last frame is in no autosave yet, and its clips come only with the files.
+                self.collect_midi_take();
                 if !unasked {
                     self.autosave_after_stop();
                 }
@@ -3103,7 +3105,7 @@ fn send_lane(slot: usize) -> String {
 mod bus_take_tests;
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     /// Two rounds of a one-second loop, and Stop as the third one starts: both rounds stay whole.
@@ -4535,7 +4537,7 @@ mod tests {
 
     /// What a launch after a crash now would find of the autosave in `folder`: a copy of it, as the open session
     /// still holds the folder's lock.
-    fn left_by_a_crash_now(folder: &std::path::Path) -> (tempfile::TempDir, soundcraft_engine::autosave::Leftover) {
+    pub(in crate::app) fn left_by_a_crash_now(folder: &std::path::Path) -> (tempfile::TempDir, soundcraft_engine::autosave::Leftover) {
         fn copy(from: &std::path::Path, to: &std::path::Path) {
             std::fs::create_dir(to).unwrap();
             for entry in std::fs::read_dir(from).unwrap().flatten() {
@@ -4694,6 +4696,93 @@ mod tests {
         }
     }
 
+    /// SoundCraft crashes while a long take is still being finished: the audio comes back, and the MIDI played beside it
+    /// with every note, those of the last moment before Stop too.
+    #[test]
+    fn midi_beside_a_long_take_comes_back_when_a_crash_comes_before_it_is_placed() {
+        use soundcraft_engine::io::{Recording, Take};
+        for last_moment in [false, true] {
+            let dir = std::env::temp_dir().join(format!("soundcraft-midi-long-take-{last_moment}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            let (media, root) = (dir.join("Stage"), dir.join("Autosave"));
+            std::fs::create_dir_all(&media).unwrap();
+            let engine = soundcraft_engine::Engine::default();
+            let player = soundcraft_playback::Player::new(engine.session_arc());
+            let mut app = SoundApp::new(engine, Some(player), crate::Services::default());
+            app.autosave_dir = Some(root.clone());
+            app.run("media.configure", json!({"enabled": true, "folders": [media], "record_to": media})).unwrap();
+            app.midi_inputs = Some(soundcraft_playback::midi::MidiInputs::with_port_names(Vec::new(), vec!["Keys".into()]));
+            app.attach_midi(app.player.as_ref().unwrap());
+            app.run("track.new", json!({"count": 1, "format": "mono", "name": "Vox"})).unwrap();
+            let vox = app.engine.session().tracks[0].id;
+            let keys = json!({"name": "Keys", "kind": "instrument", "format": "stereo"});
+            let keys = app.engine.execute("track.new", &keys).unwrap()["tracks"][0].clone();
+            app.engine.execute("mix.record_arm", &json!({"tracks": [keys], "value": true})).unwrap();
+            app.start_recording(None);
+            assert!(app.engine.transport.recording, "{}", app.ui.status);
+            let take = soundcraft_engine::io::take_into(&media, std::path::Path::new("Vox_01.wav"));
+            let frames = FINISH_IN_BACKGROUND / 4;
+            let header = soundcraft_engine::io::take_header(&take, 48_000, 1, frames).unwrap();
+            let len = header.len() as u64 + frames * 4;
+            std::fs::write(&take, header).unwrap();
+            std::fs::OpenOptions::new().write(true).open(&take).unwrap().set_len(len).unwrap();
+            app.take_plan = Some(Recording {
+                start: 0,
+                pass: None,
+                punch: None,
+                placement_offset: 0,
+                record_offset: 0,
+                rate: 48_000,
+                takes: vec![Take { track: vox, path: take, channels: 1, bus: false }],
+                new_playlists: false,
+            });
+            let started = std::time::Instant::now();
+            let waiting = || started.elapsed() < std::time::Duration::from_secs(10);
+            while app.player.as_ref().unwrap().position() <= app.record_start && waiting() {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            let feed = std::sync::Arc::clone(app.midi_inputs.as_ref().unwrap().feed());
+            feed.receive(0, &[0x90, 60, 100]);
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            feed.receive(0, &[0x80, 60, 0]);
+            while app.midi_take.len() < 2 && waiting() {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                app.service_midi(0.0);
+            }
+            if last_moment {
+                // Played after the last frame that collected any.
+                feed.receive(0, &[0x90, 64, 100]);
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                feed.receive(0, &[0x80, 64, 0]);
+            }
+            app.stop_play();
+            assert!(app.finishing.is_some(), "{}", app.ui.status);
+            app.autosaver.as_ref().unwrap().flush().unwrap();
+            let folder = std::fs::read_dir(&root).unwrap().flatten().map(|d| d.path()).find(|d| d.join("recording.json").is_file()).unwrap();
+            let (_copy, left) = left_by_a_crash_now(&folder);
+            let mut next = soundcraft_engine::Engine::default();
+            next.execute("media.configure", &json!({"enabled": true, "folders": [media], "record_to": media})).unwrap();
+            soundcraft_engine::autosave::recover(&mut next, &left).unwrap();
+            app.finish_waiting_pass();
+            // Where each clip is, and its notes. A clip's end is where the playhead stood, a moment later at Stop.
+            let clips = |e: &soundcraft_engine::Engine| {
+                let clips = e.session().tracks.iter().flat_map(|t| t.clips());
+                clips
+                    .map(|c| match &c.content {
+                        soundcraft_model::ClipContent::Midi { sequence, .. } => (c.start, sequence.notes.clone()),
+                        _ => (c.start, Vec::new()),
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let (stopped, recovered) = (clips(&app.engine), clips(&next));
+            app.close_autosave();
+            drop((app, next));
+            let _ = std::fs::remove_dir_all(&dir);
+            assert_eq!(stopped.len(), 2, "last moment: {last_moment}");
+            assert_eq!(recovered, stopped, "last moment: {last_moment}");
+        }
+    }
+
     /// What is played in a pass only becomes a clip at Stop: a crash before that must not lose it.
     #[test]
     fn midi_played_before_a_crash_comes_back_on_recovery() {
@@ -4802,7 +4891,7 @@ mod tests {
             app.start_recording(None);
             assert_eq!(app.record_start, on_loop.start - pre_roll.unwrap_or(0));
             let autosaver = app.autosaver.as_ref().unwrap();
-            autosaver.midi_played(played, playhead);
+            autosaver.midi_played(played, Vec::new(), playhead);
             autosaver.flush().unwrap();
 
             let folder = std::fs::read_dir(&dir).unwrap().flatten().map(|d| d.path()).find(|d| d.join("recording.json").is_file()).unwrap();
