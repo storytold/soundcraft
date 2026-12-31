@@ -294,7 +294,8 @@ or `"instrument"`. `window.plugin_close {"track","slot"}` closes a window. `wind
 window toggle does; making one reusable makes the old reusable window kept.
 `window.plugin_ask_again {"track","slot"}` asks a plugin for its settings again after SoundCraft
 once stopped responding on it; until then a command that saves, renders or moves it uses the last
-ones known and names it in the reply's `unread_plugin_settings`. Each reply gives the
+ones known and names it in the reply's `unread_plugin_settings`. Once its window was opened, a move or
+a new track width is refused instead, as its newest settings would be lost. Each reply gives the
 slot's `window` (`"reusable"`, `"kept"` or null) and every open window in `windows`. These are
 the window's own commands: `soundcraft-cli run` and a headless MCP session answer that they need
 the open SoundCraft window. (`transport.play` and `transport.record` work there with `seconds`; see

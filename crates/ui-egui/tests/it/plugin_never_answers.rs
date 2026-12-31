@@ -101,7 +101,8 @@ fn harness(app: SoundApp) -> egui_kittest::Harness<'static, SoundApp> {
         )
 }
 
-/// It is moved, and made again for a new track width, without being asked: neither can hang on it, and neither is refused.
+/// It is moved, and made again for a new track width, without being asked: neither can hang on it, and neither is refused
+/// while nobody touched it.
 #[test]
 fn a_plugin_that_is_left_alone_can_be_moved_and_widened() {
     use egui_kittest::Harness;
@@ -140,6 +141,23 @@ fn a_plugin_that_is_left_alone_can_be_moved_and_widened() {
     assert_eq!(h.state().ui.status.matches("Vox").count(), 1, "{}", h.state().ui.status);
     let moved = h.state_mut().run("mix.insert_move", json!({"track": t.0, "from": 0, "to": 1})).unwrap();
     assert!(moved["unread_plugin_settings"].is_string(), "{moved}");
+    // Once its window was opened it can hold a preset that only it has: that isn't thrown away.
+    h.step();
+    let app = h.state_mut();
+    app.player().unwrap().set_state_reader(t, 1, Box::new(|| Some(settings(2.0))));
+    app.player().unwrap().set_editor(t, 1, Box::new(AlwaysChanging));
+    app.player().unwrap().open_editor(t, 1).unwrap();
+    for (id, params) in
+        [("track.change_width", json!({"track": t.0, "format": "mono"})), ("mix.insert_move", json!({"track": t.0, "from": 1, "to": 2}))]
+    {
+        let refused = app.run(id, params.clone()).unwrap_err();
+        assert!(refused.contains("Vox") && refused.contains("Ask Again"), "{refused}");
+        assert_eq!(app.ui.status, refused);
+    }
+    assert_eq!(app.run("window.plugin_ask_again", json!({"track": t.0, "slot": 1})).unwrap()["answered"], true);
+    app.run("track.change_width", json!({"track": t.0, "format": "mono"})).unwrap();
+    let kept = app.engine.session().track(t).unwrap().mixer.inserts[1].as_ref().unwrap().state_bytes();
+    assert_eq!(kept, Some(settings(2.0)), "the newest settings came along");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

@@ -182,10 +182,12 @@ impl SoundApp {
         if self.player.is_some() {
             let (states, unread) = self.read_plugin_states(slots, false);
             // Some plugins never give their settings: one the session holds none for has none to lose.
-            // One that isn't asked any more goes with its last known settings, and the reply says so.
+            // One that isn't asked any more goes with its last known settings if nobody touched it, and the reply says so.
             let stored = all_or_none.then(|| self.plugin_states_in(&unread));
             unstored.extend(
-                unread.into_iter().filter(|at| stored.as_ref().is_none_or(|s| s.get(at).is_some_and(Option::is_some) && !self.is_unanswering(*at))),
+                unread
+                    .into_iter()
+                    .filter(|at| stored.as_ref().is_none_or(|s| s.get(at).is_some_and(Option::is_some) && !self.goes_as_last_known(*at))),
             );
             if all_or_none {
                 let too_large = states.iter().filter(|(_, _, data)| data.len() > soundcraft_model::b64::MAX_DECODED_BYTES);
@@ -349,6 +351,22 @@ impl SoundApp {
     /// the user wants it ([`Self::ask_plugin_again`]).
     pub(crate) fn is_unanswering(&self, slot: (TrackId, usize)) -> bool {
         self.unanswering.as_ref().is_some_and(|ids| !ids.is_empty() && slot_plugin(self, slot).is_some_and(|id| ids.contains(&id)))
+    }
+
+    /// Whether the plugin in `slot` can be made again from what the session has: it isn't asked any more, and nobody can
+    /// have changed it since it got those settings. One somebody touched may hold a preset that is nowhere else.
+    pub(super) fn goes_as_last_known(&self, slot: (TrackId, usize)) -> bool {
+        self.is_unanswering(slot) && self.untouched(slot.0, slot.1)
+    }
+
+    /// Why a command that makes the plugins in `slots` again isn't done, when one of them isn't asked for its settings.
+    pub(super) fn refused_unasked(&self, slots: &[(TrackId, usize)]) -> Option<String> {
+        let slot = *slots.iter().find(|slot| self.is_unanswering(**slot))?;
+        let plugin = named_plugins(self.engine.session(), &[slot]).pop()?;
+        Some(crate::localized_format!(
+            "Nothing was changed: {plugin} may have newer settings, and they would be lost. Choose Ask Again in its window first.",
+            plugin = plugin
+        ))
     }
 
     /// What to say about the plugins that weren't asked for their settings since the last call, if any.

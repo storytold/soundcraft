@@ -457,8 +457,14 @@ impl SoundApp {
         self.apply_last_editor_edits();
         let failed = self.capture_plugin_states_checked();
         self.keep_replaced_states(before);
-        // (One that isn't asked any more goes with its last known settings, and the reply says so.)
-        if self.engine.plugin_slots_moved(id, params).iter().any(|k| failed.contains(k) && !self.is_unanswering(*k)) {
+        // (One that isn't asked any more goes with its last known settings if nobody touched it, and the reply says so.)
+        let mut unread = self.engine.plugin_slots_moved(id, params);
+        unread.retain(|k| failed.contains(k) && !self.goes_as_last_known(*k));
+        if let Some(why) = self.refused_unasked(&unread) {
+            self.ui.say(why.clone());
+            return Err(why);
+        }
+        if !unread.is_empty() {
             let why = if widens {
                 "couldn't read the current settings of the track's plugins, so nothing was inserted"
             } else if id.ends_with("_preset") {
@@ -596,6 +602,10 @@ impl SoundApp {
         let unstored = self.capture_plugin_states_of(&slots, rewidens);
         // Also when the change is refused below: what was stored is then what the next try finds.
         self.keep_replaced_states(before);
+        if rewidens && let Some(why) = self.refused_unasked(&unstored) {
+            self.ui.say(why.clone());
+            return Err(why);
+        }
         if rewidens && !unstored.is_empty() {
             let why = "couldn't store the plugins' current settings, so the width wasn't changed";
             self.ui.say(crate::localization::text(why).to_string());
