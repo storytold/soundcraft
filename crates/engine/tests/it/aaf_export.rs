@@ -1033,6 +1033,7 @@ fn clip_and_session_details_that_stay_behind_are_named() {
         active: true,
         color: [0; 3],
         attributes: Vec::new(),
+        use_defaults: false,
     });
     s.key_signatures.push((0, "D minor".into()));
     s.comments = "Mixed at night".into();
