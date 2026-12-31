@@ -117,6 +117,16 @@ fn an_audio_input_is_recorded_without_a_window() {
     assert!(s.clips().is_empty(), "one Undo takes it away");
 }
 
+/// It is over before the input delivers its first block, which is awaited.
+#[test]
+fn a_take_shorter_than_an_input_block_is_recorded() {
+    let mut s = Setup::new("short");
+    let plays = playing();
+    let r = record(&mut devices(1, &plays), &mut s.e, json!({"seconds": 0.002})).unwrap();
+    plays.store(false, Ordering::Relaxed);
+    assert_eq!(s.clips()[0].range(), Range::new(0, 96), "{r}");
+}
+
 #[test]
 fn a_selection_bounds_the_take() {
     let mut s = Setup::new("selection");

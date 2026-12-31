@@ -63,6 +63,8 @@ pub(super) fn record(devices: &Devices, e: &mut Engine, id: &str, seconds: f64) 
         end = end.min(sel.end);
     }
     let _running = devices.stop.start();
+    // The output first, as in the window: it may switch the rate of a device that is the input too.
+    let player = devices.player(e, id)?;
     let mut input = (devices.open_input)().map_err(|why| refused(format!("the audio input could not be opened: {why}")))?;
     let mut plan = io::plan_takes(e, Path::new(""), input.channels)?;
     if plan.is_empty() {
@@ -78,7 +80,6 @@ pub(super) fn record(devices: &Devices, e: &mut Engine, id: &str, seconds: f64) 
         let problems = ["stopped before the recording started: nothing was recorded"];
         return Ok(json!({"clips": [], "from": start, "to": start, "audio_device": null, "audio_input": input.device_name, "problems": problems}));
     }
-    let player = devices.player(e, id)?;
     let pass = Pass { from: start, end: Some(end), looped: None, punch: Some(Range::new(start, end)), seconds };
     // Before the input is armed: a slow read is no part of the take.
     cue(e, pass);
@@ -107,6 +108,10 @@ pub(super) fn record(devices: &Devices, e: &mut Engine, id: &str, seconds: f64) 
         end = ran.at.saturating_sub(behind).clamp(start, end);
     }
     player.set_recording(false);
+    if ran.problem.is_none() && end > start {
+        // A short pass can be over before the input's first block, whose timing places the take.
+        ran.problem = await_frames(&mut input, 1);
+    }
     let shift = placed_by(&player, &input, start, rate);
     // What was played at the end reaches the input a round trip later.
     let kept = (end - start).saturating_add(shift).max(0);
