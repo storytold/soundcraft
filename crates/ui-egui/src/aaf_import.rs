@@ -205,8 +205,10 @@ fn finish_import(state: &mut ImportState, app: &mut SoundApp) {
             }
         }
     }
-    // A drag holds the session as it was when it began, for Undo: let it end first.
-    if app.gesture.is_some() || app.engine.transport.playing || app.engine.transport.recording {
+    // A drag holds the session as it was when it began, for Undo. A command in the background and a bounce refuse other
+    // commands, and a session being opened takes this one's place: let them all end first.
+    let held = app.gesture.is_some() || app.work.busy() || crate::bounce::under_way(app) || app.opening.pending();
+    if held || app.engine.transport.playing || app.engine.transport.recording {
         return;
     }
     let Some(read) = importing.read.take() else { return };
@@ -268,10 +270,6 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
                 ctx.request_repaint_after(std::time::Duration::from_millis(50));
             }
         }
-    }
-    finish_import(&mut state, app);
-    if state.importing.is_some() {
-        ctx.request_repaint_after(std::time::Duration::from_millis(50));
     }
     if state.open {
         let mut open = true;
@@ -487,6 +485,11 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
             stop_import(&mut state, app);
             state.open = false;
         }
+    }
+    // After the window, so Stop or Cancel pressed in the frame the audio is read in still counts.
+    if state.importing.is_some() {
+        finish_import(&mut state, app);
+        ctx.request_repaint_after(std::time::Duration::from_millis(if state.importing.is_some() { 50 } else { 0 }));
     }
     if let Some(report) = &state.report {
         let mut open = true;
@@ -707,11 +710,12 @@ mod tests {
         assert!(h.unnamed_widgets().is_empty(), "{}", h.unnamed_widgets().join("\n"));
         assert!(h.get_by_label("Stop").is_focused(), "the keyboard follows the button");
         assert!(h.state().engine.session().tracks.is_empty());
+        // Pressed in the very frame in which the tracks could come in.
+        h.state_mut().engine.transport.playing = false;
         h.key_press(egui::Key::Enter);
         h.run_steps(2);
         assert!(h.state().aaf_import.importing.is_none() && h.state().aaf_import.open);
         assert!(h.state().ui.status.contains("stopped"), "{}", h.state().ui.status);
-        h.state_mut().engine.transport.playing = false;
         h.run_steps(2);
         assert!(h.state().engine.session().tracks.is_empty() && h.get_by_label("Import").is_focused());
 
@@ -726,11 +730,45 @@ mod tests {
         settle(&mut h, &|app| app.aaf_import.importing.is_none());
         assert!(h.state().engine.session().tracks.is_empty() && h.state().aaf_import.error.is_some());
 
+        h.step();
         h.get_by_label("Import").click();
         h.step();
         settle(&mut h, &|app| !app.aaf_import.open);
         assert_eq!(h.state().engine.session().tracks[0].name, "Vocal");
         assert!(h.state().aaf_import.report.is_some());
+    }
+    /// A command that works in the background keeps the session as it is, and refuses others: an import whose audio is
+    /// read meanwhile waits for it, and then comes in.
+    #[test]
+    fn an_import_waits_for_a_command_in_the_background() {
+        let dir = tempfile::tempdir().unwrap();
+        let wav = dir.path().join("Take.wav");
+        let audio = craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.25; 48_000]] };
+        std::fs::write(&wav, craft_audio::encode(&audio, &craft_audio::EncodeOptions::new(craft_audio::EncodeFormat::Wav)).unwrap()).unwrap();
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        app.run("file.import_audio", json!({"path": wav})).unwrap();
+        app.run("edit.select_all", json!({})).unwrap();
+        let undo = app.engine.undo_history().len();
+        let plan = json!({"schema_version":1,"name":"Song","sample_rate":48000,"timecode_start":[0,1],"frame_rate":{"rate":[25,1],"drop":false},"warnings":[],
+            "sources":[{"key":"take","name":"Take","path":std::fs::canonicalize(&wav).unwrap(),"channels":1,"frames":48000,"sample_rate":48000}],
+            "tracks":[{"name":"Vocal","channels":1,"clips":[{"name":"Take","source":"take","start":[0,1],"end":[1,1],"offset":[0,1]}]}]});
+        let params = json!({"plan": plan, "media_dir": dir.path(), "selected": [0]});
+        let read = AafImport::new(&app.engine, &params).unwrap().run(|| false).unwrap();
+        let (_tx, rx) = mpsc::channel();
+        let importing = Importing { params, session: app.engine.session_serial(), stop: Arc::default(), rx, read: Some(read) };
+        let mut state = ImportState { open: true, importing: Some(Box::new(importing)), ..Default::default() };
+
+        app.work.wait = std::time::Duration::ZERO;
+        crate::work::run(&mut app, "audiosuite.process", json!({"process": "reverse"})).unwrap();
+        assert!(app.work.busy(), "{}", app.ui.status);
+        finish_import(&mut state, &mut app);
+        assert!(state.importing.is_some(), "{:?}", state.error);
+        while app.work.busy() {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            crate::work::step(&mut app, &egui::Context::default());
+        }
+        finish_import(&mut state, &mut app);
+        assert_eq!((state.error, app.engine.session().tracks.len(), app.engine.undo_history().len()), (None, 2, undo + 2));
     }
     #[test]
     fn menu_opens_preview_but_programmatic_import_does_not_open_a_dialog() {

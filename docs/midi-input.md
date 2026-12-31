@@ -169,10 +169,10 @@ parameter change sent during the pass goes into the clip at the place it began, 
 as they came. A long message takes time to arrive (a 4 KiB dump over a 5-pin MIDI cable about
 1.3 s): it is placed where the player heard the music when its first byte arrived, not when its
 last one did, as in Pro Tools, where a dump recorded with Wait for Note starts at the insertion
-point (Reference Guide p.1057). In loop recording that is in the round it began in. On macOS
-(CoreMIDI) and Linux (ALSA) the MIDI library hands a message that arrives in several parts over
-only once it is whole, so there such a message is placed where its last part arrived; Windows
-hands over each part as it comes. A SysEx message has no channel, so a track
+point (Reference Guide p.1057). In loop recording that is in the round it began in. On Linux
+(ALSA) the MIDI library hands a message that arrives in several parts over only once it is whole,
+so there such a message is placed where its last part arrived; Windows and macOS hand over each
+part as it comes. A SysEx message has no channel, so a track
 takes the SysEx of the device its input listens to (of every device when the input is *All*),
 whatever channel it is set to. A pass that received only SysEx still makes a clip. As in Pro Tools, only what arrives while recording is
 recorded: SysEx sent while the transport is stopped is not kept. A message longer than one
@@ -190,15 +190,15 @@ Opening the dialog and cancelling it leaves the current filter unchanged. MIDI T
 play incoming messages independently of this recording filter.
 
 With **Input Quantize** on, the notes of a take go to the nearest line of its grid when the pass ends,
-or part of the way when its strength is under 100. The grid counts from the start of the session,
-wherever the recording starts. Controllers stay where they were played, and so do a key held into the
+or part of the way when its strength is under 100. The grid counts from the bar the recording
+starts in, as **Event › Event Operations › Quantize…** counts it for a clip. Controllers stay where they were played, and so do a key held into the
 recording and a note that would leave the clip. Repeats of one pitch played one after another stay
 apart: when several would go to the same line only the nearest does, and a note ends by the time the
 next one starts. Notes of one pitch that sounded together may still share a line. **Event › MIDI
-Operations › Restore Performance…** puts the notes of the take back as they were played; do that
-before you trim or split the clip or record over part of it. As with any clip that keeps its
-performance, Duplicate and Repeat refuse a selection that covers only part of it, and Heal Separation
-doesn't join its pieces again.
+Operations › Restore Performance…** puts the notes of the take back as they were played, in the
+pieces of a split or trimmed clip and in copies of a part of it too. Do that before you record over
+part of it. As with any clip that keeps its performance, Heal Separation doesn't join its pieces
+again.
 
 Switch it with the **IQ** key in the Edit toolbar, beside the metronome. Right-click the key (or press
 Shift+F10 on it) for the settings: Grid, Strength and Swing. **Event › MIDI Operations › Input Quantize…** opens the same settings

@@ -503,7 +503,7 @@ pub fn midi_inputs_of(e: &Engine, tracks: &[TrackId]) -> Vec<MidiRecordInput> {
     s.tracks.iter().filter(|t| tracks.contains(&t.id) && matches!(t.kind, TrackKind::Instrument | TrackKind::Midi)).map(input).collect()
 }
 
-/// Input Quantize `seq`, recorded over `range`, to the grid of the session: a clip may start between two of its lines.
+/// Input Quantize `seq`, recorded over `range`, to the grid Quantize uses: it counts from the bar the take begins in.
 /// Returns the notes as played, for Restore Performance, when any moved. These stay where they were played:
 /// - a note at the very start, which may be a key held into the range or around the loop, and the end of one held to its
 ///   end;
@@ -512,11 +512,12 @@ pub fn midi_inputs_of(e: &Engine, tracks: &[TrackId]) -> Vec<MidiRecordInput> {
 fn input_quantized(s: &Session, range: Range, opts: &QuantizeOptions, seq: &mut Sequence) -> Option<Sequence> {
     let base = s.tempo.samples_to_ticks(range.start, s.sample_rate);
     let length = s.tempo.samples_to_ticks(range.end, s.sample_rate).saturating_sub(base);
+    let into_grid = crate::cmd::event::ticks_into_grid(&s.tempo, base, opts.grid_ticks);
     let played = seq.clone();
     let on_grid = |n: &Note| {
-        let mut moved = Note { start: n.start.saturating_add(base), ..*n };
+        let mut moved = Note { start: n.start.saturating_add(into_grid), ..*n };
         soundcraft_midi::ops::quantize(std::slice::from_mut(&mut moved), opts);
-        moved.start = moved.start.saturating_sub(base);
+        moved.start = moved.start.saturating_sub(into_grid);
         if n.start == 0 || !(0..length).contains(&moved.start) {
             return *n;
         }
@@ -1260,6 +1261,34 @@ mod tests {
         let repeats: Vec<_> = seq.notes.iter().filter(|n| n.pitch == 60).collect();
         assert!(repeats.windows(2).all(|w| w[0].end() <= w[1].start), "{repeats:?}");
         assert!(seq.notes.contains(&other), "a chord moves together");
+    }
+
+    /// One bar of 7/8, then 4/4: the beats of bar 2 aren't on lines that count from the start of the session.
+    #[test]
+    fn input_quantize_keeps_what_is_played_on_the_beat_after_a_bar_of_another_meter() {
+        const BAR_2: i64 = 3360;
+        let take = |from: i64, keys: &[i64]| {
+            let mut e = Engine::default();
+            let track = armed(&mut e, "Keys", "none");
+            e.execute("event.meter", &json!({"numerator": 7, "denominator": 8, "at": 0})).unwrap();
+            e.execute("event.meter", &json!({"numerator": 4, "denominator": 4, "at": BAR_2 * 25})).unwrap();
+            assert_eq!(e.session().tempo.meters()[1].tick, BAR_2);
+            e.execute("event.input_quantize", &json!({"enabled": true, "grid": "1/4"})).unwrap();
+            let press = |at: i64| [ev(at * 25, 0, 0x90, 60, 100), ev((at + 200) * 25, 0, 0x80, 60, 0)];
+            let events: Vec<_> = keys.iter().flat_map(|k| press(BAR_2 + k)).collect();
+            let range = Range::new((BAR_2 + from) * 25, (BAR_2 + 2 * 3840) * 25);
+            add_midi_recording(&mut e, range, &events, &[], false);
+            let starts = |e: &Engine| sequence(e, track, range).notes.iter().map(|n| n.start + from).collect::<Vec<_>>();
+            let recorded = starts(&e);
+            e.execute("edit.select", &json!({"tracks": ["Keys"], "start": range.start, "end": range.end})).unwrap();
+            e.execute("event.quantize", &json!({"grid": "1/4"})).unwrap();
+            assert_eq!(starts(&e), recorded, "Quantize leaves it where Input Quantize put it");
+            recorded
+        };
+        // From the bar line, from beat 3 of the bar, and from just ahead of the bar.
+        assert_eq!(take(0, &[960, 1900, 3000, 4800]), [960, 1920, 2880, 4800]);
+        assert_eq!(take(1920, &[2880, 3900, 4700]), [2880, 3840, 4800]);
+        assert_eq!(take(-100, &[960, 1900]), [960, 1920]);
     }
 
     #[test]

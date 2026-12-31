@@ -91,8 +91,15 @@ fn an_import_read_ahead_is_placed_in_the_session_as_it_is_by_then() {
     let mut other = f.params.clone();
     other["mapping"] = json!("relative");
     assert!(e.execute("file.import_aaf", &other).is_err(), "its file is gone");
-    other["offset_samples"] = json!(-172900000);
-    assert!(AafImport::new(&e, &other).is_err(), "refused before anything is read");
+
+    let f = Fixture::new();
+    let placed_at = |offset: i64| {
+        let mut params = f.params.clone();
+        (params["mapping"], params["offset_samples"]) = (json!("relative"), json!(offset));
+        AafImport::new(&e, &params).map(|_| ()).map_err(|e| e.to_string())
+    };
+    assert_eq!(placed_at(0), Ok(()));
+    assert!(placed_at(-172900000).unwrap_err().contains("precedes session start"), "refused before anything is read");
 }
 /// Stop also ends the reading of an MXF recording, which can be long and on a slow drive.
 #[cfg(any(unix, windows))]

@@ -1466,9 +1466,7 @@ fn publish_loop_take(
 /// over another file: an existing one is used only if it holds these very samples (a recovered
 /// recording placed again). Returns the file's path.
 fn write_take_audio(dir: &Path, name: &str, buf: &AudioBuffer) -> Result<String, EngineError> {
-    let opts = craft_audio::EncodeOptions::new(craft_audio::EncodeFormat::Wav).with_bit_depth(craft_audio::BitDepth::Float32);
-    let bytes = craft_audio::encode(buf, &opts).map_err(|err| EngineError::Io(format!("{}: {err}", dir.join(name).display())))?;
-    let (file, _) = super::store_wav(dir, name, &bytes, &|_| false, &mut |_, _| ())?;
+    let (file, _) = super::store_wav(dir, name, buf, &|_| false, &mut |_, _| ())?;
     Ok(dir.join(file).to_string_lossy().into_owned())
 }
 

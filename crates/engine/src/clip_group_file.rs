@@ -6,7 +6,6 @@
 
 use crate::clip_effects::step_swing_key;
 use crate::{Engine, EngineError, Result};
-use craft_audio::EncodeOptions;
 use serde::{Deserialize, Serialize};
 use soundcraft_model::FileFormat;
 use soundcraft_model::{Clip, ClipContent, ClipId, Session, SourceId, TrackId, TrackKind};
@@ -273,12 +272,10 @@ pub fn export(e: &Engine, ids: &[ClipId], path: &str) -> Result<usize> {
             {
                 let stem = format!("{}_{}", crate::io::sanitize_name(&src.name), source.0);
                 crate::io::make_dir(&audio_dir)?;
-                let opts = EncodeOptions::new(craft_audio::EncodeFormat::Wav).with_bit_depth(craft_audio::BitDepth::Float32);
                 let buf = soundcraft_mix::whole(buf).map_err(EngineError::Io)?;
-                let bytes = craft_audio::encode(&buf.buffer, &opts).map_err(|err| EngineError::Io(err.to_string()))?;
                 // As a session's audio is saved, never over other audio: another group's can be here, from a session
                 // whose source has the same name and id.
-                let (name, _) = crate::io::store_wav(&audio_dir, &stem, &bytes, &|_| false, &mut |_, _| ())?;
+                let (name, _) = crate::io::store_wav(&audio_dir, &stem, &buf.buffer, &|_| false, &mut |_, _| ())?;
                 slot.insert(format!("{audio_dir_name}/{name}"));
             }
             lane.push(c);
