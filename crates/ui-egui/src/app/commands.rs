@@ -898,8 +898,16 @@ impl SoundApp {
         self.ui.announce_status();
     }
 
+    /// The locator Left/Right Arrow last brought to the middle of the view, while the edit selection is still the one
+    /// it was brought there with: what the zoom commands keep in the middle (`locator_at`). A click elsewhere ends it.
+    pub(crate) fn centred_locator(&self) -> Option<i64> {
+        let selection = self.engine.session().edit.selection;
+        self.edit_layout.centred_locator.filter(|&(_, start, end)| (start, end) == (selection.start, selection.end)).map(|(at, _, _)| at)
+    }
+
     /// The zoom commands centre the playhead while playing, else the insertion point (or keep in the middle what
-    /// `view.zoom_in` says stays there), on the timeline, whose width only the window knows.
+    /// `view.zoom_in` says stays there), on the timeline, whose width only the window knows. The locator a Left or
+    /// Right Arrow centred goes with them while the edit selection is unchanged.
     fn add_timeline_width(&self, id: &str, params: &mut Value) {
         let [x0, _, x1, _] = self.edit_layout.timeline;
         if matches!(id, "view.zoom_in" | "view.zoom_out" | "view.zoom_by")
@@ -907,6 +915,9 @@ impl SoundApp {
             && let Some(p) = params.as_object_mut()
         {
             p.entry("width_px").or_insert(serde_json::json!(x1 - x0));
+            if let Some(at) = self.centred_locator() {
+                p.entry("locator_at").or_insert(serde_json::json!(at));
+            }
         }
     }
 

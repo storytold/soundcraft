@@ -253,6 +253,36 @@ fn keyboard_zoom_keeps_a_centred_locator_away_from_the_selection_in_place() {
     }
 }
 
+/// A locator that is only still in the middle (Down set it at the centred insertion point, or Left/Right centred it
+/// before a click) does not hold the view once another insertion point is placed in view: zoom brings that to the middle.
+#[test]
+fn keyboard_zoom_centres_a_newly_placed_insertion_point_beside_a_locator_in_the_middle() {
+    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let ctx = egui::Context::default();
+    soundcraft_ui_egui::framework::install_headless(&ctx);
+    for _ in 0..3 {
+        app_frame(&ctx, &mut app, vec![]);
+    }
+    let (at, clicked) = (100_000, 102_000);
+    for (zoom_key, via_arrow) in [(Key::T, false), (Key::R, false), (Key::T, true), (Key::R, true)] {
+        app.run("view.zoom_set", json!({"samples_per_px": 10.0})).unwrap();
+        app.run("edit.select", json!({"start": at})).unwrap();
+        app.run("edit.left_locator_at_playhead", json!({})).unwrap();
+        if via_arrow {
+            app_frame(&ctx, &mut app, arrow(Key::ArrowLeft));
+        } else {
+            app.run("view.zoom_in", json!({"width_px": app.edit_layout.timeline[2] - app.edit_layout.timeline[0]})).unwrap();
+        }
+        let (x, middle) = x_and_middle(&app, at);
+        assert!((x - middle).abs() < 1.0, "the locator starts in the middle");
+        // Another spot in view, picked without scrolling.
+        app.run("edit.select", json!({"start": clicked})).unwrap();
+        app_frame(&ctx, &mut app, arrow(zoom_key));
+        let (x, middle) = x_and_middle(&app, clicked);
+        assert!((x - middle).abs() < 1.0, "{zoom_key:?}, Left pressed: {via_arrow}: the new insertion point at {x}, the middle at {middle}");
+    }
+}
+
 #[test]
 fn held_r_keeps_the_selection_end_centred_with_a_fractional_timeline_width() {
     let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());

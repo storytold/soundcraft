@@ -355,7 +355,8 @@ pub(super) fn scroll_and_zoom(app: &mut SoundApp, ui: &Ui, area: Rect, tl: Rect)
         if delta.y != 0.0 {
             // In f64 and bounded, so one large frame is a large finite step the engine clamps, not an infinite one.
             let factor = f64::from(zoom_speed * delta.y).clamp(-50.0, 50.0).exp();
-            let _ = app.engine.execute("view.zoom_by", &json!({"factor": factor, "width_px": tl.width()}));
+            let locator_at = app.centred_locator();
+            let _ = app.engine.execute("view.zoom_by", &json!({"factor": factor, "width_px": tl.width(), "locator_at": locator_at}));
         }
         return;
     }

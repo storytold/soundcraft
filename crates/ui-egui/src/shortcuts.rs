@@ -1426,7 +1426,11 @@ fn centre_on_locator(app: &mut SoundApp, right: bool) {
     let (l, r) = soundcraft_engine::cmd::locators(&s.edit);
     let half = timeline_half_width(app) * s.edit.zoom.samples_per_px.max(0.01);
     let at = if right { r } else { l };
-    let _ = app.run("view.scroll", json!({"to": at.saturating_sub(soundcraft_time::to_samples(half)).max(0)}));
+    let selection = s.edit.selection;
+    if app.run("view.scroll", json!({"to": at.saturating_sub(soundcraft_time::to_samples(half)).max(0)})).is_ok() {
+        // Zoom keeps this locator in the middle, as long as the edit selection stays what it is now.
+        app.edit_layout.centred_locator = Some((at, selection.start, selection.end));
+    }
 }
 
 fn timeline_half_width(app: &SoundApp) -> f64 {
