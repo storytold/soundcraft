@@ -319,9 +319,11 @@ pub fn text_toggle(ui: &mut Ui, size: egui::Vec2, text: &str, on: bool, on_color
     let t = Tokens::current();
     let (r, resp) = ui.allocate_exact_size(size, Sense::click());
     resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), on, tip));
-    key(ui.painter(), r, &resp, if on { on_color } else { key_fill(&resp) });
-    // A see-through accent shows the panel behind the key.
-    let col = if on { t.text_on(crate::theme::composite(on_color, t.panel_bg)) } else { t.text };
+    // A see-through accent is blended with the panel colour here: the key also sits on other colours, such as the
+    // toolbar's, and its letters must read there too.
+    let lit = crate::theme::composite(on_color, t.panel_bg);
+    key(ui.painter(), r, &resp, if on { lit } else { key_fill(&resp) });
+    let col = if on { t.text_on(lit) } else { t.text };
     ui.painter().text(r.center(), Align2::CENTER_CENTER, text, bold((size.y * 0.62).clamp(8.0, 13.0)), col);
     resp.on_hover_text(tip)
 }
@@ -1082,7 +1084,7 @@ pub fn surround_panner(
     if div > 0.01 {
         painter.circle(pp, 5.0 + div * half, colours.spread, Stroke::new(1.0, colours.spread_edge));
     }
-    painter.circle(pp, 5.0, t.counter_text, Stroke::new(1.0, Color32::BLACK));
+    painter.circle(pp, 5.0, colours.puck, Stroke::new(1.0, Color32::BLACK));
     if resp.has_focus() || depth.has_focus() {
         focus_ring(ui.painter(), r);
     }
@@ -1109,7 +1111,7 @@ pub fn surround_panner(
         ui.painter().rect_filled(
             Rect::from_min_max(track.min, pos2(track.min.x + track.width() * v.clamp(0.0, 1.0), track.max.y)),
             1.0,
-            t.counter_text,
+            colours.puck,
         );
         let mut pointer = None;
         if sresp.double_clicked() {
