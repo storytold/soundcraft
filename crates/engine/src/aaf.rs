@@ -52,15 +52,6 @@ pub fn preview(engine: &Engine, path: &str, media_dir: &str, composition: Option
     #[cfg(not(any(unix, windows)))]
     let (linked, offline) = (0, Vec::<String>::new());
     let _ = engine;
-    // A WAV too long to be read whole, as converting it needs, is left out, not the whole song.
-    let rate = parsed.sample_rate;
-    let too_long: HashMap<String, String> = parsed
-        .sources
-        .iter()
-        .filter(|m| m.file_reference.is_none() && m.sample_rate != rate && !crate::io::fits_whole(m.frames, m.channels, m.sample_rate, rate))
-        .map(|m| (m.key.clone(), "it is too long to convert".to_owned()))
-        .collect();
-    parsed.leave_out(&too_long);
     if parsed.sources.is_empty() {
         return Err(bad(parsed.warnings.join("; ")));
     }
