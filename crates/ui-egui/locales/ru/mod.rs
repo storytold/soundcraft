@@ -529,7 +529,7 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "{:.0} MB" => "{:.0} МБ",
         "{name} clip preview" => "Предпросмотр клипа {name}",
         "{n} clip(s) were not looped: {reason}" => "Клипов, не зацикленных: {n}. Причина: {reason}",
-        "{n} clips" => "Клипов: {n}",
+        "{n} clips" => "клипы ({n})",
         "{n} day ago" => "{n} день назад",
         "{n} days ago" => "Дней назад: {n}",
         "{n} hour ago" => "{n} час назад",
@@ -668,7 +668,7 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Cannot trim the end" => "Конец подрезать нельзя",
         "Cannot trim the start" => "Начало подрезать нельзя",
         "Capture Thumbnail" => "Снять миниатюру",
-        "Check marks" => "Флажки",
+        "Check marks" => "Галочки",
         "Choose Look" => "Выбрать оформление",
         "Choose how the windows of built-in plugins with a Skin menu look, unless that menu picks another." => {
             "Выберите, как выглядят окна встроенных плагинов с меню обложек, если в этом меню не выбрана другая."
@@ -955,6 +955,1373 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Window background" => "Фон окна",
         "Your presets" => "Ваши пресеты",
         "Zoom MIDI Editor" => "Масштабировать MIDI-редактор",
+        " The tracks inside the folder stay in the session." => " Дорожки внутри папки останутся в сессии.",
+        " These plugins lose the audio they play: {plugins}." => " Эти плагины потеряют аудио, которое воспроизводят: {plugins}.",
+        " This plugin loses the audio it plays: {plugin}." => " Этот плагин потеряет аудио, которое воспроизводит: {plugin}.",
+        " s tail" => " с (хвост)",
+        " samples" => " сэмпл.",
+        " · {place} of {of}" => " · {place} из {of}",
+        "0 dB comes out at {level} dB, before makeup and mix" => "0 дБ на входе даёт {level} дБ на выходе, до компенсации и микса",
+        "1 automation lane left out: its parameter can't be automated on that plugin" => {
+            "1 полоса автоматизации пропущена: её параметр нельзя автоматизировать на этом плагине"
+        }
+        "1 clip was not stretched: its audio file is missing" => "1 клип не растянут: его аудиофайл отсутствует",
+        "1 copied track marker was skipped: its track is gone" => "1 скопированный маркер дорожки пропущен: его дорожки больше нет",
+        "1 file" => "1 файл",
+        "1 note is past the clip's end and won't play until the clip is extended." => {
+            "За концом клипа есть 1 нота: она не прозвучит, пока клип не продлён."
+        }
+        "1 plugin automation lane skipped: the session holds no current value for it" => {
+            "1 полоса автоматизации плагина пропущена: в сессии нет для неё текущего значения"
+        }
+        "1 track in Record Safe was not record-enabled" => "1 дорожка с защитой от записи не поставлена на запись",
+        "1 track skipped: it has no Send {which}" => "1 дорожка пропущена: на ней нет посыла {which}",
+        "1. Replace" => "1. Замена",
+        "2. Trim" => "2. Обрезка",
+        "3. Add" => "3. Добавление",
+        "4. Numbering" => "4. Нумерация",
+        "A MIDI track put in record waits for the audio engine to finish the previous record pass: it records from then on" => {
+            "MIDI-дорожка, поставленная на запись, ждёт, пока аудиоподсистема завершит предыдущий проход записи: запись на неё начнётся после этого"
+        }
+        "A Track Bounce is already running." => "Сведение дорожек уже выполняется.",
+        "A bounce is writing that file: import it when the bounce has finished" => {
+            "В этот файл идёт сведение: импортируйте его, когда сведение завершится"
+        }
+        "A file with this name already exists." => "Файл с таким именем уже существует.",
+        "A kept window stays open; the reusable one shows the next insert you click" => {
+            "Оставленное окно не закрывается; в общем окне показывается следующая вставка, по которой вы щёлкнете"
+        }
+        "A larger ratio is longer and slower: 2 takes twice as long, 0.5 half as long." => {
+            "Чем больше коэффициент, тем длиннее и медленнее: 2 занимает вдвое больше времени, 0.5 вдвое меньше."
+        }
+        "A negative offset plays the track earlier, a positive one later." => {
+            "Отрицательное смещение воспроизводит дорожку раньше, положительное позже."
+        }
+        "A take in the session's folder couldn't be read, and stays on disk: save your work, reconnect the drive it is on and restart SoundCraft, then recover “{name}” again to place it." => {
+            "Дубль в папке сессии не удалось прочитать, он остаётся на диске: сохраните работу, заново подключите диск, на котором он лежит, и перезапустите SoundCraft, затем восстановите «{name}» ещё раз, чтобы разместить его."
+        }
+        "A take recorded into a Media Folder stays on disk while the Media Catalog is off: save your work, turn the Media Catalog back on and restart SoundCraft, then recover “{name}” again to place it." => {
+            "Дубль, записанный в медиапапку, остаётся на диске, пока медиакаталог выключен: сохраните работу, снова включите медиакаталог и перезапустите SoundCraft, затем восстановите «{name}» ещё раз, чтобы разместить его."
+        }
+        "A take recorded into a Media Folder that isn't connected stays on disk: save your work, reconnect that folder and restart SoundCraft, then recover “{name}” again to place it." => {
+            "Дубль, записанный в неподключённую медиапапку, остаётся на диске: сохраните работу, заново подключите эту папку и перезапустите SoundCraft, затем восстановите «{name}» ещё раз, чтобы разместить его."
+        }
+        "A take recorded into a folder that is no longer in the Media Folders list stays on disk: save your work, add that folder back to the Media Folders list in Settings, then recover “{name}” again to place it." => {
+            "Дубль, записанный в папку, которой больше нет в списке «Медиапапки», остаётся на диске: сохраните работу, верните эту папку в список «Медиапапки» в настройках, затем восстановите «{name}» ещё раз, чтобы разместить его."
+        }
+        "AFL and PFL need an AFL/PFL path. Open I/O Setup to choose one?" => {
+            "Для AFL и PFL нужен путь AFL/PFL. Открыть окно «Настройка входов/выходов», чтобы выбрать его?"
+        }
+        "AFL/PFL Path" => "Путь AFL/PFL",
+        "AIFF" => "AIFF",
+        "Actions" => "Действия",
+        "Add General MIDI Drum Names" => "Добавить имена ударных General MIDI",
+        "Add a track, bring in audio or record to begin." => "Чтобы начать, добавьте дорожку, импортируйте аудио или сделайте запись.",
+        "Add an output device…" => "Добавить устройство вывода…",
+        "Add folder…" => "Добавить папку…",
+        "Add for {format}" => "Добавить для {format}",
+        "All effects" => "Все эффекты",
+        "All instruments" => "Все инструменты",
+        "All plugins" => "Все плагины",
+        "Also showing: {names}" => "Также показаны: {names}",
+        "An agent tried to change a keyboard shortcut. Only you can change them." => {
+            "Агент попытался изменить сочетание клавиш. Менять их можете только вы."
+        }
+        "An agent tried to close Keyboard Shortcuts over your changes. Only you can accept or cancel them." => {
+            "Агент попытался закрыть окно «Сочетания клавиш» с вашими изменениями. Принять или отменить их можете только вы."
+        }
+        "An import is using that file: wait for it to finish, or cancel it" => {
+            "Этот файл занят импортом: дождитесь окончания импорта или отмените его"
+        }
+        "An insert can't go in the instrument slot: drop it on an insert slot" => {
+            "Вставку нельзя поместить в слот инструмента: перетащите её в слот вставки"
+        }
+        "An instrument goes only in another instrument or MIDI track's instrument slot" => {
+            "Инструмент можно перенести только в слот инструмента другой инструментальной или MIDI-дорожки"
+        }
+        "Another SoundCraft is using “{name}” right now." => "Сейчас «{name}» использует другой экземпляр SoundCraft.",
+        "Another preset already uses this file name" => "Это имя файла уже использует другой пресет",
+        "Another session is being opened: wait for it or cancel it first" => {
+            "Открывается другая сессия: дождитесь окончания или сначала отмените открытие"
+        }
+        "Applies to the next recording. Restore Performance brings back what you played." => {
+            "Действует со следующей записи. Команда «Восстановить исполнение» вернёт то, что вы сыграли."
+        }
+        "Apply to" => "Применить к",
+        "Arrow keys move, Enter turns a step on or off, plus and minus change its velocity." => {
+            "Стрелки перемещают курсор, Enter включает или выключает шаг, плюс и минус меняют его велосити."
+        }
+        "Ask Again" => "Спросить снова",
+        "Attribute preset" => "Пресет атрибутов",
+        "Attributes" => "Атрибуты",
+        "Audio file" => "Аудиофайл",
+        "Audio input “{name}”: {inputs} deliver only silence. Check the cable or the interface." => {
+            "Аудиовход «{name}»: {inputs} передают только тишину. Проверьте кабель или интерфейс."
+        }
+        "Audio input “{name}”: {inputs} delivers only silence. Check the cable or the interface." => {
+            "Аудиовход «{name}»: {inputs} передаёт только тишину. Проверьте кабель или интерфейс."
+        }
+        "Audio output: the device has not answered yet. There is no sound until it does." => {
+            "Аудиовыход: устройство ещё не ответило. Пока оно не ответит, звука не будет."
+        }
+        "Audio output: “{name}” has answered and is in use." => "Аудиовыход: устройство «{name}» ответило и используется.",
+        "Audio relinked" => "Аудио пересвязано",
+        "Audio sources that will stay linked outside the copy: {}." => "Аудиоисточники, которые останутся ссылками вне копии: {}.",
+        "Auto Play" => "Автовоспроизведение",
+        "Batch Rename Tracks…" => "Пакетное переименование дорожек…",
+        "Beginning" => "В начале",
+        "Blank session" => "Пустая сессия",
+        "Bounce Mix and long edits show their progress. Other renders finish before the window answers again." => {
+            "«Свести микс» и долгие правки показывают ход выполнения. Остальные просчёты завершаются, прежде чем окно снова начнёт отвечать."
+        }
+        "Bounce is available." => "Сведение доступно.",
+        "Bounced {} track(s)" => "Сведено дорожек: {}",
+        "Bouncing tracks" => "Сведение дорожек",
+        "Brought {n} recording(s) online." => "Снова доступных записей: {n}.",
+        "Bus name" => "Имя шины",
+        "Busses: {names}" => "Шины: {names}",
+        "CLAP and VST3 are switched off. Switch one on in the Plugin Manager to scan." => {
+            "CLAP и VST3 выключены. Чтобы сканировать, включите один из них в окне «Диспетчер плагинов»."
+        }
+        "Can't be read: {reason}" => "Не удаётся прочитать: {reason}",
+        "Cancel Track Bounce" => "Отменить сведение дорожек",
+        "Cancel measurement" => "Отменить измерение",
+        "Canceling…" => "Отмена…",
+        "Cancelled: the command was waiting for a plugin" => "Отменено: команда ждала плагин",
+        "Cannot cancel the take while Destructive Record is on" => "Нельзя отменить дубль, пока включена деструктивная запись",
+        "Cannot play: “{name}” is not running. Use Reconnect audio device in Setup › Playback Engine." => {
+            "Воспроизведение невозможно: устройство «{name}» не работает. Выполните «Подключить аудиоустройство заново» в Настройка › Система воспроизведения."
+        }
+        "Cannot record: a take is already being recorded. Stop it first." => "Запись невозможна: дубль уже записывается. Сначала остановите его.",
+        "Cannot record: no record-enabled track can take audio or MIDI (an inactive track or a Basic Folder records nothing)" => {
+            "Запись невозможна: ни одна дорожка, поставленная на запись, не может принимать аудио или MIDI (неактивная дорожка или обычная папка ничего не записывает)"
+        }
+        "Cannot record: the audio output device has not answered yet." => "Запись невозможна: устройство аудиовыхода ещё не ответило.",
+        "Cannot record: “{name}” is not running. Use Reconnect audio device in Setup › Playback Engine." => {
+            "Запись невозможна: устройство «{name}» не работает. Выполните «Подключить аудиоустройство заново» в Настройка › Система воспроизведения."
+        }
+        "Category" => "Категория",
+        "Check that the microphone isn't muted and that SoundCraft may use it (System Settings › Privacy & Security › Microphone)." => {
+            "Убедитесь, что микрофон не выключен и что SoundCraft разрешено его использовать (Системные настройки › Конфиденциальность и безопасность › Микрофон)."
+        }
+        "Choose a command's shortcut and press the new keys. Esc leaves it as it is." => {
+            "Выберите сочетание нужной команды и нажмите новые клавиши. Esc оставляет всё как есть."
+        }
+        "Choose a folder of impulse responses first" => "Сначала выберите папку с импульсными откликами",
+        "Choose an audio file to listen to it before importing it." => "Выберите аудиофайл, чтобы прослушать его перед импортом.",
+        "Choose the unused playlists to delete. The playlist each track plays stays." => {
+            "Выберите неиспользуемые плейлисты для удаления. Текущий плейлист каждой дорожки останется."
+        }
+        "Clear All Key Names" => "Очистить все имена клавиш",
+        "Clear Impulse Response" => "Убрать импульсный отклик",
+        "Clear Name of {key}" => "Очистить имя {key}",
+        "Clear existing name" => "Очистить текущее имя",
+        "Click and hold keys to play the record-enabled or monitored instruments; while stopped, a click also step-enters the note into the selected MIDI clip at the insertion point." => {
+            "Нажимайте и удерживайте клавиши, чтобы играть на инструментах, поставленных на запись или мониторинг; при остановленном транспорте щелчок также пошагово вводит ноту в выбранный MIDI-клип в точке вставки."
+        }
+        "Click to change or remove the send · drag to move it · {alt}drag to copy it" => {
+            "Щёлкните, чтобы изменить или удалить посыл · перетащите, чтобы переместить · {alt}перетаскивание копирует"
+        }
+        "Click to choose a plugin. Right-click for the quick menu. {many}" => "Щёлкните, чтобы выбрать плагин. Правая кнопка: быстрое меню. {many}",
+        "Click to play the file from there without importing it" => "Щёлкните, чтобы воспроизвести файл с этого места без импорта",
+        "Click to replace the plugin" => "Щёлкните, чтобы заменить плагин",
+        "Click to select, double-click to insert with this preset" => "Щелчок выбирает, двойной щелчок вставляет с этим пресетом",
+        "Click: open instrument · right-click: change · drag to another instrument or MIDI track to move it · {alt}drag to copy it" => {
+            "Щелчок: открыть инструмент · правая кнопка: сменить · перетащите на другую инструментальную или MIDI-дорожку, чтобы переместить · {alt}перетаскивание копирует"
+        }
+        "Clip End" => "Конец клипа",
+        "Clip Start" => "Начало клипа",
+        "Clipped: click to clear the clip lights" => "Был клиппинг: щёлкните, чтобы сбросить индикаторы клиппинга",
+        "Clips cannot be set to no color yet; they are unchanged" => "Клипам пока нельзя убрать цвет; они не изменены",
+        "Close" => "Закрыть",
+        "Collapsed folder. Clips in view are on hidden preview rows." => {
+            "Свёрнутая папка. Клипы в видимой области находятся в скрытых строках предпросмотра."
+        }
+        "Color" => "Цвет",
+        "Color {column}, row {row}" => "Цвет: столбец {column}, строка {row}",
+        "Comments can hold {} characters" => "Максимальная длина комментария в символах: {}",
+        "Committing {tracks} gives you silent tracks, because their instruments are off." => {
+            "При фиксации дорожек {tracks} получатся дорожки без звука, потому что их инструменты выключены."
+        }
+        "Committing “{track}” gives you a silent track, because its instrument is off." => {
+            "При фиксации дорожки «{track}» получится дорожка без звука, потому что её инструмент выключен."
+        }
+        "Confirm cable and channels" => "Подтвердите кабель и каналы",
+        "Connect the chosen line output to the line input with a cable. Disconnect speakers and headphones. Turn off direct monitoring and phantom power." => {
+            "Соедините кабелем выбранный линейный выход с линейным входом. Отключите колонки и наушники. Выключите прямой мониторинг и фантомное питание."
+        }
+        "Control-click to toggle Loop Playback when stopped" => "Control-щелчок при остановке включает или выключает «Циклическое воспроизведение»",
+        "Copied 1 clip" => "Скопирован 1 клип",
+        "Copied 1 clip to the main playlist" => "1 клип скопирован в основной плейлист",
+        "Copied the send to {place}" => "Посыл скопирован, место: {place}",
+        "Copied {name} to {place}" => "Скопировано: {name}, место: {place}",
+        "Copied {n} clips" => "Скопировано клипов: {n}",
+        "Copied {n} clips to the main playlist" => "Скопировано клипов в основной плейлист: {n}",
+        "Copy Range" => "Копировать диапазон",
+        "Copy them somewhere safe: the system may clear this temporary folder." => {
+            "Скопируйте их в надёжное место: система может очистить эту временную папку."
+        }
+        "Could not delete the preset: {e}" => "Не удалось удалить пресет: {e}",
+        "Could not load the preset" => "Не удалось загрузить пресет",
+        "Could not preserve the unplaced recording. The session was not changed." => "Не удалось сохранить неразмещённую запись. Сессия не изменена.",
+        "Could not rename the preset: {e}" => "Не удалось переименовать пресет: {e}",
+        "Could not save the preset: {e}" => "Не удалось сохранить пресет: {e}",
+        "Couldn't keep the open session's unsaved changes, so nothing was recovered. Save the open session, then recover again." => {
+            "Не удалось сохранить несохранённые изменения открытой сессии, поэтому ничего не восстановлено. Сохраните открытую сессию и повторите восстановление."
+        }
+        "Couldn't load the file: {reason}" => "Не удалось загрузить файл: {reason}",
+        "Couldn't read the settings of a plugin on {}, so nothing was frozen. Try again." => {
+            "Не удалось считать настройки плагина на дорожке {}, поэтому ничего не заморожено. Повторите попытку."
+        }
+        "Count Off Length" => "Длина отсчёта",
+        "Counts Unicode scalars, including spaces." => "Считаются символы Юникода, включая пробелы.",
+        "Crossfade shortened to the audio both clips have past the boundary" => {
+            "Перекрёстное затухание укорочено до аудио, которое есть у обоих клипов за границей"
+        }
+        "Current color" => "Текущий цвет",
+        "Current color {code}" => "Текущий цвет {code}",
+        "Current color: nothing selected" => "Текущий цвет: ничего не выбрано",
+        "Current name" => "Текущее имя",
+        "Custom" => "Свой вариант",
+        "Custom is the last set of colors of your own." => "«Свой вариант» хранит последний набор ваших цветов.",
+        "Cut Range" => "Вырезать диапазон",
+        "Default (same as output)" => "По умолчанию (как выход)",
+        "Delays every second sixteenth" => "Задерживает каждую вторую шестнадцатую",
+        "Delete Active Groups" => "Удалить активные группы",
+        "Delete Range" => "Удалить диапазон",
+        "Delete Range and Close Gap" => "Удалить диапазон и закрыть промежуток",
+        "Delete bus {name}" => "Удалить шину {name}",
+        "Delete output {name}" => "Удалить выход {name}",
+        "Delete the track \"{name}\"?" => "Удалить дорожку «{name}»?",
+        "Delete {n} tracks ({names})?" => "Удалить дорожки ({n}): {names}?",
+        "Deleted 1 active group" => "Удалена 1 активная группа",
+        "Deleted 1 active group, which this list was not showing" => "Удалена 1 активная группа, которая не была показана в этом списке",
+        "Deleted {name}." => "Удалено: {name}.",
+        "Deleted {n} active groups" => "Удалено активных групп: {n}",
+        "Deleted {n} active groups, {unseen} of them not shown in this list" => {
+            "Удалено активных групп: {n}, из них не показано в этом списке: {unseen}"
+        }
+        "Demo session" => "Демонстрационная сессия",
+        "Density" => "Плотность",
+        "Device dropouts (xruns): not reported by this audio system" => "Выпадения звука на устройстве (xruns): эта аудиосистема о них не сообщает",
+        "Device dropouts (xruns): {}" => "Выпадения звука на устройстве (xruns): {}",
+        "Discard reading" => "Отбросить показание",
+        "Divergence, {track}" => "Дивергенция, {track}",
+        "Done: {action}" => "Готово: {action}",
+        "Drag across a take to use that part in the main playlist" => "Проведите по дублю, чтобы использовать эту часть в основном плейлисте",
+        "Drag to set the length. Alt-drag sets pre- and post-roll to the same length." => {
+            "Перетащите, чтобы задать длину. Alt+перетаскивание задаёт одинаковую длину преролла и постролла."
+        }
+        "Draw" => "Рисование",
+        "Drop an impulse response here" => "Перетащите сюда импульсный отклик",
+        "Duplicated to {pattern}" => "Создана копия: {pattern}",
+        "Duplicated to {pattern}. This replaced automation that was there; Undo brings it back." => {
+            "Создана копия: {pattern}. Она заменила имевшуюся там автоматизацию; команда «Отменить» вернёт её."
+        }
+        "Duplicate…" => "Дублировать…",
+        "Earlier versions" => "Более ранние версии",
+        "Earlier versions open as copies." => "Более ранние версии открываются как копии.",
+        "Edit locked" => "Правка заблокирована",
+        "Edit toolbar" => "Панель инструментов окна редактирования",
+        "Editing {pattern}" => "Редактируется {pattern}",
+        "Edit…" => "Изменить…",
+        "Effects" => "Эффекты",
+        "End Range Here" => "Закончить диапазон здесь",
+        "Enter on a focused slot, with the same keys, acts as a click" => "Enter на слоте в фокусе с теми же клавишами действует как щелчок",
+        "Enter: add a note" => "Enter: добавить ноту",
+        "Erase" => "Стирание",
+        "Erase does nothing on the neck: choose Select or Draw to write a fret" => {
+            "«Стирание» на грифе не действует: выберите «Выбор» или «Рисование», чтобы записать лад"
+        }
+        "Even with a perfect signal match, late audio delivery can shift all three readings together." => {
+            "Даже при идеальном совпадении сигнала позднее поступление звука может сместить все три показания вместе."
+        }
+        "Every 2nd step" => "Каждый 2-й шаг",
+        "Every 3rd step" => "Каждый 3-й шаг",
+        "Every 4th step" => "Каждый 4-й шаг",
+        "Every MIDI and instrument track plays this many samples later (earlier when negative), on top of its own MIDI Track Offset. Saved with the session; live MIDI input is not delayed." => {
+            "Все MIDI- и инструментальные дорожки воспроизводятся на столько сэмплов позже (при отрицательном значении раньше), сверх собственного смещения MIDI-дорожки. Сохраняется вместе с сессией; живой MIDI-вход не задерживается."
+        }
+        "Every hit" => "Каждый удар",
+        "Every step" => "Каждый шаг",
+        "Every strip is shown" => "Показаны все линейки",
+        "Exported {} clip(s) to {}. Cut off at full scale: {}. Choose 32f-bit to keep the level." => {
+            "Экспортировано клипов: {}. Папка: {}. Обрезано на полной шкале: {}. Чтобы сохранить уровень, выберите 32f-bit."
+        }
+        "Exported {} track(s), {} clip(s) and {} marker(s)." => "Экспортировано дорожек: {}, клипов: {}, маркеров: {}.",
+        "Extend Clip End" => "Продлить конец клипа",
+        "Extend Clip Start" => "Продлить начало клипа",
+        "FLAC" => "FLAC",
+        "Failed {count}" => "С ошибкой: {count}",
+        "Failed: {reason}" => "Ошибка: {reason}",
+        "Favorite" => "Избранное",
+        "Favorite folder" => "Избранная папка",
+        "Favorites" => "Избранное",
+        "Favorites and hidden plugins are kept for this run only." => "Избранное и скрытые плагины сохраняются только до закрытия программы.",
+        "Feeding {}" => "Идут в {}",
+        "Files" => "Файлы",
+        "Fill" => "Заполнить",
+        "Fill {row} with a pattern" => "Заполнить строку {row} по шаблону",
+        "Find groups" => "Найти группы",
+        "Find identified recordings in folders on this computer when they aren't where a session saved them." => {
+            "Искать опознанные записи в папках на этом компьютере, если их нет там, где их сохранила сессия."
+        }
+        "Find tracks" => "Найти дорожки",
+        "Finish or cancel the freeze first" => "Сначала завершите или отмените заморозку",
+        "Finish or cancel {name} first" => "Сначала завершите или отмените операцию «{name}»",
+        "Finish recording before bouncing" => "Перед сведением завершите запись",
+        "Finishing the recording…" => "Завершение записи…",
+        "First channel" => "Первый канал",
+        "First channel: {name}" => "Первый канал: {name}",
+        "Fit" => "Вписать",
+        "Fix Overlaps" => "Исправить наложения",
+        "Flat" => "Ниже",
+        "Flatten" => "Разложить",
+        "Folder to scan" => "Папка для сканирования",
+        "Follow Session Key" => "Следовать тональности сессии",
+        "Follow track selection" => "Следовать выбору дорожки",
+        "For an interface that Windows shows as one device for each pair of outputs. These outputs play a moment after the main ones: right for headphones, not for sending to outboard gear and back." => {
+            "Для интерфейса, который Windows показывает как отдельное устройство на каждую пару выходов. Эти выходы звучат чуть позже основных: это подходит для наушников, но не для посыла на внешние приборы и возврата с них."
+        }
+        "For every {plugin}" => "Для всех экземпляров {plugin}",
+        "Format off" => "Формат выключен",
+        "Formats, extra folders and the files that couldn't be loaded" => "Форматы, дополнительные папки и файлы, которые не удалось загрузить",
+        "Found {n} recording(s) in the Media Folders." => "Найдено записей в медиапапках: {n}.",
+        "Freeze cancelled" => "Заморозка отменена",
+        "Freezing {name}" => "Заморозка дорожки {name}",
+        "Fretboard" => "Гриф",
+        "Frozen tracks: {}" => "Замороженных дорожек: {}",
+        "Full Screen" => "На весь экран",
+        "Full browser" => "Полный браузер",
+        "GR" => "GR",
+        "GR, gain reduction" => "GR, снижение усиления",
+        "Gain reduction" => "Снижение усиления",
+        "Gap (ticks)" => "Промежуток (тики)",
+        "Go To" => "Перейти",
+        "Go back to SoundCraft's color" => "Вернуть цвет SoundCraft",
+        "Grid view" => "Вид сеткой",
+        "Grid: {value}" => "Сетка: {value}",
+        "Group attributes" => "Атрибуты группы",
+        "Group by" => "Группировка",
+        "Group {name} is off" => "Группа {name} выключена",
+        "Group {name} is on" => "Группа {name} включена",
+        "Groups Menu" => "Меню групп",
+        "Headphone Mix" => "Микс для наушников",
+        "Headphone mix on {output}: 1 track" => "Микс для наушников на выходе {output}: 1 дорожка",
+        "Headphone mix on {output}: {count} tracks" => "Микс для наушников на выходе {output}: дорожек: {count}",
+        "Healed: {healed}. Skipped: {count}." => "Склеено: {healed}. Пропущено: {count}.",
+        "Hidden" => "Скрытые",
+        "Hidden {count}" => "Скрытые: {count}",
+        "Hide Tracks in Group" => "Скрыть дорожки группы",
+        "Hide {plugin}" => "Скрыть {plugin}",
+        "Hits in 16 steps" => "Ударов на 16 шагов",
+        "Hold Color" => "Удержать цвет",
+        "Hold {all} while choosing to set all tracks, {selected} the selected ones." => {
+            "При выборе удерживайте {all}, чтобы задать всем дорожкам, {selected}, чтобы задать выбранным."
+        }
+        "Hold {all} while choosing to set all tracks, {selected} the selected ones.\nAdd {count} to count the inputs up from this track." => {
+            "При выборе удерживайте {all}, чтобы задать всем дорожкам, {selected}, чтобы задать выбранным.\nДобавьте {count}, чтобы назначать входы по порядку, начиная с этой дорожки."
+        }
+        "Hold {selected} while choosing a plugin to insert it on the selected tracks, {all} on all tracks" => {
+            "При выборе плагина удерживайте {selected} для вставки на выбранные дорожки, {all} для вставки на все"
+        }
+        "Hold {selected} while choosing an effect to insert it on the selected tracks, {all} on all tracks. An instrument goes on this track only, as its instrument" => {
+            "При выборе эффекта удерживайте {selected} для вставки на выбранные дорожки, {all} для вставки на все. Инструмент ставится только на эту дорожку, в качестве её инструмента"
+        }
+        "Horizontal zoom" => "Масштаб по горизонтали",
+        "How far Quantize delays every second grid line" => "Насколько квантизация задерживает каждую вторую линию сетки",
+        "How long to count off before recording" => "Сколько длится отсчёт перед записью",
+        "How much of the way to the grid Quantize moves a note" => "Какую часть пути до сетки нота проходит при квантизации",
+        "I have checked that this is the original audio" => "Подтверждаю, что это исходное аудио",
+        "INSERTS {}-{}" => "ВСТАВКИ {}-{}",
+        "Identify Beat: selection (or up to the cursor) is" => "Определить долю: в выделении (или до курсора)",
+        "If the preset was made in another session, this may be a different sound. Cancel leaves it empty." => {
+            "Если пресет создан в другой сессии, это может быть другой звук. При отмене пресет останется без звука."
+        }
+        "Import Audio…" => "Импорт аудио…",
+        "Import cancelled" => "Импорт отменён",
+        "In folder {}" => "В папке {}",
+        "In folder {}, inside {}" => "В папке {}, внутри {}",
+        "In the quick menu, hold {selected} while choosing a plugin to insert it on the selected tracks, {all} on all tracks" => {
+            "В быстром меню при выборе плагина удерживайте {selected} для вставки на выбранные дорожки, {all} для вставки на все"
+        }
+        "In the quick menu, hold {selected} while choosing an effect to insert it on the selected tracks, {all} on all tracks. An instrument goes on this track only, as its instrument" => {
+            "В быстром меню при выборе эффекта удерживайте {selected} для вставки на выбранные дорожки, {all} для вставки на все. Инструмент ставится только на эту дорожку, в качестве её инструмента"
+        }
+        "In tune" => "Настроено",
+        "In {}-{}" => "Вход {}-{}",
+        "Insert" => "Вставить",
+        "Insert Space" => "Вставить пустое место",
+        "Insert bypass: {} bypassed, {} active" => "Обход вставок: обойдено {}, активно {}",
+        "Insert on {track}" => "Вставить на дорожку {track}",
+        "Insert slots" => "Слоты вставок",
+        "Insert {letter}" => "Вставка {letter}",
+        "Insert {letter}: {plugin}" => "Вставка {letter}: {plugin}",
+        "Insert {slot} is no longer empty: a pick goes on the selected track" => {
+            "Вставка {slot} уже занята: выбранный плагин пойдёт на выбранную дорожку"
+        }
+        "Insert {slot} is no longer empty: pick another slot" => "Вставка {slot} уже занята: выберите другой слот",
+        "Inserted {plugin} on 1 track" => "Плагин {plugin} вставлен на 1 дорожку",
+        "Inserted {plugin} on {n} tracks" => "Плагин {plugin} вставлен, дорожек: {n}",
+        "Inside the AAF file" => "Внутри файла AAF",
+        "Inverted mute on 1 clip" => "Заглушение инвертировано у 1 клипа",
+        "Inverted mute on {count} clips" => "Заглушение инвертировано, клипов: {count}",
+        "Its place in the session couldn't be autosaved: fix that before you quit SoundCraft, or the take can't be recovered." => {
+            "Не удалось автосохранить его место в сессии: исправьте это до выхода из SoundCraft, иначе дубль нельзя будет восстановить."
+        }
+        "Its session file may have changed since, so save this recovery as a new session." => {
+            "Файл его сессии мог с тех пор измениться, поэтому сохраните это восстановление как новую сессию."
+        }
+        "Its session file was saved after this autosave and may hold newer work. Recovering opens this older copy as a new session: save it under another name to keep both." => {
+            "Файл его сессии сохранён позже этого автосохранения и может содержать более новые изменения. Восстановление откроет эту более старую копию как новую сессию: сохраните её под другим именем, чтобы остались обе версии."
+        }
+        "Join Notes" => "Объединить ноты",
+        "Keep It Off" => "Оставить выключенным",
+        "Keep the chosen color marked while the selection changes" => "Сохранять отметку на выбранном цвете при смене выделения",
+        "Keep the selected file available. Matching missing references will share this link." => {
+            "Выбранный файл должен оставаться доступным. Совпадающие отсутствующие ссылки будут вести на него же."
+        }
+        "Keep this window" => "Оставить это окно открытым",
+        "Keeps the hit nearest each line of this note value, by the session's tempo" => {
+            "Оставляет удар, ближайший к каждой линии сетки с этой длительностью, по темпу сессии"
+        }
+        "Keeps the low end from working the compressor" => "Не даёт низким частотам вызывать срабатывание компрессора",
+        "Keyboard: {note}" => "Клавиатура: {note}",
+        "Keyboard: {note}; written: {notes}" => "Клавиатура: {note}; записано: {notes}",
+        "LFE low-pass" => "Фильтр нижних частот LFE",
+        "Latency" => "Задержка",
+        "Latest usable version {n}" => "Последняя пригодная версия: {n}",
+        "Left out: {tracks}" => "Пропущено: {tracks}",
+        "Length %" => "Длина %",
+        "Length (ticks)" => "Длина (тики)",
+        "Length: {value}" => "Длина: {value}",
+        "Level of the clip under the pointer" => "Уровень клипа под указателем",
+        "Link" => "Связать",
+        "Link to the file instead of copying it" => "Ссылаться на файл, а не копировать его",
+        "Link {name}" => "Связать {name}",
+        "Linked Media" => "Связанные медиафайлы",
+        "Linked Media ({n} offline)" => "Связанные медиафайлы (недоступно: {n})",
+        "Linked {name}" => "Связано: {name}",
+        "List view" => "Вид списком",
+        "Listen to the chosen file without importing it" => "Прослушать выбранный файл без импорта",
+        "Listening to “{name}”: the default audio input did not open." => "Сигнал берётся с «{name}»: аудиовход по умолчанию не открылся.",
+        "Listening to “{name}”: “{chosen}” is not connected." => "Сигнал берётся с «{name}»: устройство «{chosen}» не подключено.",
+        "Load Impulse Response…" => "Загрузить импульсный отклик…",
+        "Load It Anyway" => "Всё равно загрузить",
+        "Loaded preset {name}" => "Загружен пресет {name}",
+        "Loaded preset {name}, also on linked tracks: {n}" => "Загружен пресет {name}, а также на связанные дорожки: {n}",
+        "Loading plugins: {done} of {total}" => "Загрузка плагинов: {done} из {total}",
+        "Loading plugins: {done} of {total} | {status}" => "Загрузка плагинов: {done} из {total} | {status}",
+        "Look" => "Оформление",
+        "Look: {}" => "Оформление: {}",
+        "Loop" => "Цикл",
+        "Loop record cancelled: every take of the pass was discarded" => "Циклическая запись отменена: все дубли прохода отброшены",
+        "Loop take discarded: recording stopped before the loop start" => "Дубль цикла отброшен: запись остановлена до начала цикла",
+        "Loop take discarded: recording stopped before the middle of the first pass" => {
+            "Дубль цикла отброшен: запись остановлена до середины первого прохода"
+        }
+        "Loop take not placed" => "Дубль цикла не размещён",
+        "Loop take not placed: its recorded file could not be read" => "Дубль цикла не размещён: не удалось прочитать его записанный файл",
+        "Loop-recorded {} take(s) and {} MIDI clip(s)" => "Записано в цикле дублей: {}, MIDI-клипов: {}",
+        "Loopback profile selected for this computer. Record offset is unchanged." => {
+            "Для этого компьютера выбран профиль петли. «Смещение записи» не изменено."
+        }
+        "Low contrast with {}: {} to 1, needs {} to 1" => "Низкий контраст с цветом «{}»: {} к 1, нужно {} к 1",
+        "Low cut" => "Обрезка низа",
+        "Low-passes what surround panners send to the LFE" => "Срезает верхние частоты в сигнале, который панорамы окружения посылают в LFE",
+        "MIDI Editor: {clip}" => "MIDI-редактор: {clip}",
+        "MIDI Editor: {clip}, also showing: {names}" => "MIDI-редактор: {clip}, также показаны: {names}",
+        "MIDI Editor: {clip}, no other tracks shown" => "MIDI-редактор: {clip}, другие дорожки не показаны",
+        "MIDI Input Filter changed. Reopen it to edit the current settings." => {
+            "Фильтр MIDI-входа изменён. Откройте его снова, чтобы изменить текущие настройки."
+        }
+        "MIDI Keyboard keys" => "Клавиши MIDI-клавиатуры",
+        "MIDI Keyboard window" => "Окно MIDI-клавиатуры",
+        "MIDI input for {}" => "MIDI-вход для {}",
+        "MIDI output" => "MIDI-выход",
+        "MIDI output for {}" => "MIDI-выход для {}",
+        "MIDI output: {output}" => "MIDI-выход: {output}",
+        "Macro Button" => "Кнопка макроса",
+        "Macro buttons can't be given anything to run yet" => "Кнопкам макросов пока нельзя назначить никакое действие",
+        "Make an output path for the headphones first, in Setup > I/O" => "Сначала создайте выходной путь для наушников в Настройка > Входы/выходы",
+        "Make new recordings in this folder instead of the session's. While it isn't connected, Record says so and doesn't start." => {
+            "Делать новые записи в этой папке вместо папки сессии. Пока она не подключена, команда «Запись» сообщает об этом и запись не начинается."
+        }
+        "Make this the main time scale" => "Сделать основной шкалой времени",
+        "Makers" => "Производители",
+        "Matching groups: {n}" => "Подходящих групп: {n}",
+        "Matching tracks: {n}" => "Подходящих дорожек: {n}",
+        "Measure loopback latency" => "Измерить задержку петли",
+        "Measures a cable round trip. Saving a profile keeps it on this computer and leaves Record offset unchanged." => {
+            "Измеряет задержку прохода сигнала по кабелю туда и обратно. Сохранение профиля оставляет его на этом компьютере и не меняет «Смещение записи»."
+        }
+        "Measuring three returns…" => "Измерение трёх возвратов…",
+        "Memory for files played from disk" => "Память для файлов, воспроизводимых с диска",
+        "Merged into stereo without the plug-ins, which stay on the mono tracks" => "Объединено в стерео без плагинов: они остаются на монодорожках",
+        "Merged into stereo without the plug-ins. Not kept: {settings}" => "Объединено в стерео без плагинов. Не сохранено: {settings}",
+        "Merged into stereo. Not kept: {settings}" => "Объединено в стерео. Не сохранено: {settings}",
+        "More outputs" => "Дополнительные выходы",
+        "Move right by" => "Сдвинуть вправо на",
+        "Move to Insertion Point" => "Переместить в точку вставки",
+        "Moved 1 clip" => "Перемещён 1 клип",
+        "Moved the send to {place}" => "Посыл перемещён, место: {place}",
+        "Moved {name} to {place}" => "Перемещено: {name}, место: {place}",
+        "Moved {n} clips" => "Перемещено клипов: {n}",
+        "Moves recorded takes by this many samples: positive places them later, negative earlier." => {
+            "Сдвигает записанные дубли на это число сэмплов: положительное значение ставит их позже, отрицательное раньше."
+        }
+        "Moves the notes toward the grid" => "Сдвигает ноты к сетке",
+        "MusicXML saved to {path}" => "MusicXML сохранён в {path}",
+        "NEW" => "НОВЫЙ",
+        "Name for {key}" => "Имя для {key}",
+        "Name preview" => "Предпросмотр имён",
+        "Name {key}…" => "Назвать {key}…",
+        "Names must be unique and contain 1–64 Unicode scalars. Apply creates one Undo step." => {
+            "Имена должны быть уникальными и содержать от 1 до 64 символов Юникода. «Применить» создаёт один шаг отмены."
+        }
+        "New" => "Новый",
+        "New Group… ({})" => "Новая группа… ({})",
+        "New Output" => "Новый выход",
+        "New Track…" => "Новая дорожка…",
+        "New name" => "Новое имя",
+        "New pattern: {pattern}" => "Новый паттерн: {pattern}",
+        "New {count}" => "Новые: {count}",
+        "Next page" => "Следующая страница",
+        "Next steps" => "Следующие шаги",
+        "No Aux Input or Routing Folder track on a bus or no input that can take this track without a loop" => {
+            "Нет дорожки входа Aux или папки маршрутизации со входом с шины или без входа, которая может принять эту дорожку без петли"
+        }
+        "No MIDI input device found. Plug one in: it shows up here by itself." => {
+            "MIDI-устройства ввода не найдены. Подключите устройство: оно появится здесь само."
+        }
+        "No MIDI output" => "Нет MIDI-выхода",
+        "No MIDI output port found" => "Порт MIDI-выхода не найден",
+        "No amp file: the track passes unchanged" => "Нет файла усилителя: сигнал дорожки проходит без изменений",
+        "No audio input" => "Нет аудиовхода",
+        "No audio output: the note is not heard" => "Нет аудиовыхода: нота не слышна",
+        "No clip there: the main playlist stays as it is" => "Там нет клипа: основной плейлист остаётся без изменений",
+        "No file chooser here: load a preset with the mix.load_plugin_preset command" => {
+            "Здесь нет выбора файлов: загрузите пресет командой mix.load_plugin_preset"
+        }
+        "No file chooser here: load a response with the mix.impulse_load command" => {
+            "Здесь нет окна выбора файлов: загрузите отклик командой mix.impulse_load"
+        }
+        "No file here has that in its name." => "Здесь нет файлов с этим текстом в имени.",
+        "No groups match" => "Нет подходящих групп",
+        "No impulse response: the track passes unchanged" => "Нет импульсного отклика: сигнал дорожки проходит без изменений",
+        "No markers in view." => "В видимой области нет маркеров.",
+        "No markers on this track." => "На этой дорожке нет маркеров.",
+        "No object tracks. Object routing isn't available yet." => "Нет объектных дорожек. Объектная маршрутизация пока недоступна.",
+        "No room for another note before the clip's end" => "До конца клипа нет места для ещё одной ноты",
+        "No slot picked: inserts on {track}'s first free slot" => "Слот не выбран: вставка пойдёт в первый свободный слот дорожки {track}",
+        "No slot picked: select a track, or click an empty insert slot" => "Слот не выбран: выберите дорожку или щёлкните пустой слот вставки",
+        "No sound on {outputs}. See Setup › Playback Engine." => "Нет звука: {outputs}. См. Настройка › Система воспроизведения.",
+        "No sound: no audio output is open." => "Нет звука: аудиовыход не открыт.",
+        "No sound: the audio output “{name}” is not running." => "Нет звука: аудиовыход «{name}» не работает.",
+        "No template: a blank session at the sample rate chosen." => "Без шаблона: пустая сессия с выбранной частотой дискретизации.",
+        "No track has an unused playlist." => "Ни на одной дорожке нет неиспользуемых плейлистов.",
+        "No track matches." => "Подходящих дорожек нет.",
+        "No tracks are selected." => "Дорожки не выбраны.",
+        "No tracks match" => "Нет подходящих дорожек",
+        "No tracks, at the sample rate chosen below" => "Без дорожек, с частотой дискретизации, выбранной ниже",
+        "None (blank session)" => "Нет (пустая сессия)",
+        "None yet" => "Пока нет",
+        "Not a value for this parameter" => "Недопустимое значение для этого параметра",
+        "Not applied: {}" => "Не применено: {}",
+        "Not carried over, or only approximately:" => "Не перенесено или перенесено лишь приблизительно:",
+        "Not connected: {folder}" => "Не подключено: {folder}",
+        "Not rendered, because a plugin picked before it didn't go in: {why}" => {
+            "Просчёт не выполнен, потому что выбранный перед этим плагин не был добавлен: {why}"
+        }
+        "Not rendered: the tracks it was for were deleted meanwhile" => {
+            "Просчёт не выполнен: дорожки, для которых он предназначался, тем временем удалены"
+        }
+        "Not seeing your plugin? Scan for new ones." => "Не видите свой плагин? Просканируйте новые.",
+        "Note Properties" => "Свойства ноты",
+        "Note added: {note}" => "Добавлена нота: {note}",
+        "Note color" => "Цвет нот",
+        "Note color: {value}" => "Цвет нот: {value}",
+        "Notes deleted: {n}" => "Удалено нот: {n}",
+        "Notes moved: {n}. {note}" => "Перемещено нот: {n}. {note}",
+        "Notes selected: {n}" => "Выбрано нот: {n}",
+        "Notes, {editor}" => "Ноты, {editor}",
+        "Nothing could be placed in the session" => "В сессии ничего не удалось разместить",
+        "Nothing is selected: changes every tempo of the session." => "Ничего не выделено: меняются все темпы сессии.",
+        "Nothing to show with this search and these switches." => "При таком поиске и таких переключателях показывать нечего.",
+        "Nothing was changed: {plugin} may have newer settings, and they would be lost. Choose Ask Again in its window first." => {
+            "Ничего не изменено: у плагина {plugin} могут быть более новые настройки, и они бы потерялись. Сначала выберите «Спросить снова» в его окне."
+        }
+        "Offset in samples: {track}" => "Смещение в сэмплах: {track}",
+        "On {}" => "Под управлением {}",
+        "Only a mono track's send has a left/right pan: a wider track's channels keep their places." => {
+            "Панорама влево-вправо есть только у посыла монодорожки: каналы более широкой дорожки остаются на своих местах."
+        }
+        "Only the standard folders" => "Только стандартные папки",
+        "Open version {n} · {age}" => "Открыть версию {n} · {age}",
+        "Open {name}" => "Открыть {name}",
+        "Opening" => "Открывается",
+        "Opening the session was cancelled" => "Открытие сессии отменено",
+        "Opening {name}" => "Открывается {name}",
+        "Output level by input level" => "Уровень на выходе в зависимости от уровня на входе",
+        "Output path name: {name}" => "Имя пути выхода: {name}",
+        "Output {n}" => "Выход {n}",
+        "Output {} on {} ({}) → input {} on {} ({}) · {} Hz" => "Выход {} на {} ({}) → вход {} на {} ({}) · {} Гц",
+        "Output {} to input {} · {} samples ({:.2} ms) · spread {} samples · weakest signal match {:.0}%" => {
+            "Выход {} на вход {} · сэмплов: {} ({:.2} мс) · разброс в сэмплах: {} · худшее совпадение сигнала {:.0}%"
+        }
+        "Output: {output}" => "Выход: {output}",
+        "Outputs {a}–{b}" => "Выходы {a}-{b}",
+        "Part of a name, or several with commas between. Esc shows every strip." => {
+            "Часть имени или несколько частей через запятую. Esc показывает все линейки."
+        }
+        "Paste Here" => "Вставить сюда",
+        "Pattern name" => "Имя паттерна",
+        "Patterns on {track}" => "Паттерны на дорожке {track}",
+        "Peak: {level}" => "Пик: {level}",
+        "Pencil: add · drag: move/select · drag an end: resize · arrows: move · Delete: remove" => {
+            "Карандаш: добавить · перетаскивание: переместить/выбрать · за край: изменить длину · стрелки: переместить · Delete: удалить"
+        }
+        "Piano keys, {key}: press a key, or use Up, Down and Enter, to hear it" => {
+            "Клавиши фортепиано, {key}: нажмите клавишу или используйте Up, Down и Enter, чтобы услышать её"
+        }
+        "Piano roll" => "Пианоролл",
+        "Plain row" => "Обычная строка",
+        "Planned output files" => "Планируемые выходные файлы",
+        "Play a file as soon as it is chosen" => "Воспроизводить файл сразу после выбора",
+        "Play from this folder when several hold the same recording." => "Воспроизводить из этой папки, если одна и та же запись есть в нескольких.",
+        "Play one note" => "Сыграйте одну ноту",
+        "Playhead at bar {bar}, beat {beat} of the clip" => "Курсор воспроизведения: такт {bar}, доля {beat} клипа",
+        "Playing" => "Воспроизводится",
+        "Plugin Browser…" => "Браузер плагинов…",
+        "Plugin Manager…" => "Диспетчер плагинов…",
+        "Plugin settings are kept for this run only." => "Настройки плагинов сохраняются только до закрытия программы.",
+        "Post-fader" => "После фейдера",
+        "Prefer" => "Предпочитать",
+        "Prefer {folder}" => "Предпочитать {folder}",
+        "Presets" => "Пресеты",
+        "Presets for instruments aren't supported yet." => "Пресеты для инструментов пока не поддерживаются.",
+        "Press ★ to keep a folder here." => "Нажмите ★, чтобы сохранить папку здесь.",
+        "Preview" => "Прослушать",
+        "Preview ended" => "Прослушивание завершено",
+        "Preview failed: {error}" => "Ошибка прослушивания: {error}",
+        "Preview of {}" => "Предпросмотр: {}",
+        "Preview position" => "Позиция прослушивания",
+        "Preview rows not shown ({count}): {names}." => "Не показаны строки предпросмотра ({count}): {names}.",
+        "Preview stopped" => "Прослушивание остановлено",
+        "Previewing {name}" => "Прослушивание {name}",
+        "Previous page" => "Предыдущая страница",
+        "Previous steps" => "Предыдущие шаги",
+        "Proposed name" => "Новое имя",
+        "Publishing {name}" => "Сохранение готового файла {name}",
+        "Put MIDI notes on the grid as they are recorded" => "Ставить MIDI-ноты по сетке во время записи",
+        "Quantize MIDI as it is recorded" => "Квантизировать MIDI во время записи",
+        "Quantize left 1 note in place: its grid line is outside the clip." => {
+            "Квантизация оставила на месте 1 ноту: её линия сетки находится за пределами клипа."
+        }
+        "Quantize left {n} notes in place: their grid lines are outside the clip." => {
+            "Квантизация оставила на месте нот: {n}. Их линии сетки находятся за пределами клипа."
+        }
+        "Raised panel" => "Приподнятая панель",
+        "Ramp Down" => "Спад",
+        "Ramp Up" => "Нарастание",
+        "Randomize" => "Рандомизировать",
+        "Randomize every row" => "Рандомизировать все строки",
+        "Randomize {row}" => "Рандомизировать строку {row}",
+        "Read every plugin file again" => "Заново прочитать все файлы плагинов",
+        "Read only plugin files that are new or changed" => "Читать только новые или изменённые файлы плагинов",
+        "Reading the folder…" => "Чтение папки…",
+        "Reading the session" => "Чтение сессии",
+        "Reading the templates folder…" => "Чтение папки шаблонов…",
+        "Ready to bounce {} track(s)" => "Готово к сведению дорожек: {}",
+        "Recent" => "Недавние",
+        "Record Safe" => "Защита от записи",
+        "Record into {folder}" => "Записывать в {folder}",
+        "Record offset" => "Смещение записи",
+        "Record on a New Track" => "Записать на новую дорожку",
+        "Record take cancelled: nothing was kept" => "Запись дубля отменена: ничего не сохранено",
+        "Recording from “{name}”: “{chosen}” is not connected." => "Запись с «{name}»: устройство «{chosen}» не подключено.",
+        "Recording stopped: {cause}." => "Запись остановлена: {cause}.",
+        "Recording stopped: {cause}. Nothing was recorded yet. {then}" => "Запись остановлена: {cause}. Ничего ещё не записано. {then}",
+        "Recording stopped: {what}. Nothing was recorded yet. {then}" => "Запись остановлена: {what}. Ничего ещё не записано. {then}",
+        "Recording: {what} {then}" => "Запись: {what} {then}",
+        "Recovered as a copy. Use Save As to keep it." => "Восстановлено как копия. Чтобы сохранить её, выберите «Сохранить как».",
+        "Recovery will open a copy to protect the original." => "Восстановление откроет копию, чтобы защитить оригинал.",
+        "Reference A" => "Эталон ля",
+        "Refresh Preview" => "Обновить предпросмотр",
+        "Release Velocity" => "Велосити отпускания",
+        "Relink Audio…" => "Пересвязать аудио…",
+        "Remove {folder}" => "Удалить {folder}",
+        "Remove {outputs}: {device}" => "Удалить {outputs}: {device}",
+        "Remove {path}" => "Удалить {path}",
+        "Rename" => "Переименовать",
+        "Renamed to {name}" => "Переименовано в {name}",
+        "Render Clip Effects" => "Просчитать эффекты клипа",
+        "Render Pan" => "Просчитать панораму",
+        "Render Volume" => "Просчитать громкость",
+        "Render range: {} to {} samples" => "Диапазон просчёта: от {} до {} сэмплов",
+        "Rendered without {plugins}, switched off after a crash." => "Просчитано без плагинов, отключённых после сбоя: {plugins}.",
+        "Repeat to the clip's end" => "Повторить до конца клипа",
+        "Replace Insert {} for {}" => "Заменить вставку {} для {}",
+        "Replace overwrites those changes. Save As keeps both versions." => {
+            "«Заменить» перезапишет эти изменения. «Сохранить как» оставит обе версии."
+        }
+        "Replacing an existing AAF is not available on Windows yet. Choose a new file name." => {
+            "Замена существующего AAF в Windows пока недоступна. Выберите новое имя файла."
+        }
+        "Rescan all" => "Сканировать все заново",
+        "Reset All" => "Сбросить всё",
+        "Reset all" => "Сбросить всё",
+        "Reset section" => "Сбросить раздел",
+        "Response Folder…" => "Папка откликов…",
+        "Restore missing or invalid audio before copying (missing: {}, invalid: {})." => {
+            "Восстановите отсутствующее или некорректное аудио перед копированием (отсутствует: {}, некорректно: {})."
+        }
+        "Restore the default output paths of the current device" => "Восстановить пути выхода по умолчанию для текущего устройства",
+        "Retrospective Record: the tracks' inputs took none of what was played" => {
+            "Ретроспективная запись: входы дорожек не приняли ничего из сыгранного"
+        }
+        "Retrospective Record: the tracks' inputs took none of what was played; some of what was played was lost" => {
+            "Ретроспективная запись: входы дорожек не приняли ничего из сыгранного; часть сыгранного потеряна"
+        }
+        "Retrospective Record: {n} clip(s)" => "Ретроспективная запись: клипов: {n}",
+        "Retrospective Record: {n} clip(s); some of what was played was lost" => "Ретроспективная запись: клипов: {n}; часть сыгранного потеряна",
+        "Reverse the selected notes (or the whole clip). Polyphonic aftertouch moves with its note. The sustain pedal and other controllers stay where they are." => {
+            "Расположить выбранные ноты (или весь клип) в обратном порядке. Полифонический афтертач перемещается вместе со своей нотой. Педаль сустейна и другие контроллеры остаются на местах."
+        }
+        "Right-click or press Shift+F10 for playback options" => {
+            "Щёлкните правой кнопкой или нажмите Shift+F10, чтобы открыть параметры воспроизведения"
+        }
+        "Right-click or press Shift+F10 for the settings" => "Настройки: щелчок правой кнопкой или Shift+F10",
+        "Ruler" => "Линейка",
+        "S, Solo: Clear All Solos" => "S, соло: снять все соло",
+        "Same as Preferences ({skin})" => "Как в настройках ({skin})",
+        "Save current" => "Сохранить текущие",
+        "Save local profile" => "Сохранить локальный профиль",
+        "Save preset" => "Сохранить пресет",
+        "Save the session, then record again." => "Сохраните сессию, затем запишите снова.",
+        "Saved with missing audio. Recovery files are still in {folder}." => {
+            "Сохранено без части аудио. Файлы восстановления по-прежнему в папке {folder}."
+        }
+        "Saved with missing audio. Recovery may appear again. Check {folder}." => {
+            "Сохранено без части аудио. Восстановление может быть предложено снова. Проверьте папку {folder}."
+        }
+        "Scale" => "Лад",
+        "Scale root" => "Основной тон лада",
+        "Scan Media Folders" => "Сканировать медиапапки",
+        "Scan finished: {count} new or changed plugins found, {failed} files couldn't be loaded" => {
+            "Сканирование завершено. Найдено новых или изменённых плагинов: {count}, не удалось загрузить файлов: {failed}"
+        }
+        "Scan finished: {count} plugins, {failed} files couldn't be loaded" => {
+            "Сканирование завершено. Плагинов: {count}, не удалось загрузить файлов: {failed}"
+        }
+        "Scan for new" => "Сканировать новые",
+        "Scan for new plugins" => "Сканировать новые плагины",
+        "Scanned" => "Просканирован",
+        "Scanning Media Folders…" => "Сканирование медиапапок…",
+        "Scanning isn't available while automation is limited to its own folders." => {
+            "Сканирование недоступно, пока автоматизация ограничена своими папками."
+        }
+        "Scanning plugins…" => "Сканирование плагинов…",
+        "Scroll the timeline" => "Прокрутка таймлайна",
+        "Scroll the tracks" => "Прокрутка дорожек",
+        "Search installed plugins" => "Поиск среди установленных плагинов",
+        "Search name, maker or category" => "Поиск по названию, производителю или категории",
+        "Search outputs and buses…" => "Искать выходы и шины…",
+        "Search plugins and presets" => "Поиск плагинов и пресетов",
+        "Search this folder" => "Поиск в этой папке",
+        "Select" => "Выбор",
+        "Select Notes in Range" => "Выбрать ноты в диапазоне",
+        "Select a plugin to see its details and presets." => "Выберите плагин, чтобы увидеть сведения о нём и пресеты.",
+        "Select a track first" => "Сначала выберите дорожку",
+        "Select notes to change their velocity" => "Выберите ноты, чтобы изменить их велосити",
+        "Selected tracks only" => "Только выбранные дорожки",
+        "Selected tracks: {}" => "Выбранных дорожек: {}",
+        "Selected {name}" => "Выбрано: {name}",
+        "Selecting a track keeps this clip here" => "При выборе дорожки здесь остаётся этот клип",
+        "Selecting a track shows its clip here" => "При выборе дорожки здесь показывается её клип",
+        "Send three test pulses at −30 dBFS" => "Подать три тестовых импульса на уровне −30 dBFS",
+        "Send {letter}" => "Посыл {letter}",
+        "Send {letter}: {bus}" => "Посыл {letter}: {bus}",
+        "Separate WAV files" => "Отдельные файлы WAV",
+        "Session changed. Reopen Batch Rename to review the current tracks." => {
+            "Сессия изменилась. Откройте «Пакетное переименование дорожек» снова, чтобы проверить текущие дорожки."
+        }
+        "Session key: none" => "Тональность сессии: нет",
+        "Session key: {key}" => "Тональность сессии: {key}",
+        "Set the input of 1 track" => "Вход задан для 1 дорожки",
+        "Set the input of {n} tracks" => "Вход задан, дорожек: {n}",
+        "Set the output of 1 track" => "Выход задан для 1 дорожки",
+        "Set the output of {n} tracks" => "Выход задан, дорожек: {n}",
+        "Settings" => "Настройки",
+        "Shape" => "Форма",
+        "Sharp" => "Выше",
+        "Shift-click for Half-Speed Playback when stopped" => "Shift-щелчок при остановке включает «Воспроизведение вполскорости»",
+        "Show All Tracks" => "Показать все дорожки",
+        "Show Note Names" => "Показывать названия нот",
+        "Show Notes in MIDI Editor: {name}" => "Показать ноты в MIDI-редакторе: {name}",
+        "Show Only Tracks in Group" => "Показать только дорожки группы",
+        "Show frame time in the status bar" => "Показывать время кадра в строке состояния",
+        "Show only this strip, the tracks that go into it and the master" => "Показать только эту линейку, идущие в неё дорожки и мастер",
+        "Show or hide rulers" => "Показать или скрыть линейки",
+        "Show the other strips again (Esc)" => "Снова показать остальные линейки (Esc)",
+        "Show the picture in its own window, e.g. full screen on a second monitor" => {
+            "Показать изображение в отдельном окне, например во весь экран на втором мониторе"
+        }
+        "Show the whole clip" => "Показать весь клип",
+        "Show {name}" => "Показать {name}",
+        "Side-chain low cut" => "Обрезка низа в сайдчейне",
+        "Skin: {skin}" => "Обложка: {skin}",
+        "Skipped {file}" => "Пропущено: {file}",
+        "Skipped {file}, and {n} more" => "Пропущено: {file} и ещё {n}",
+        "Solo Mode: SIP" => "Режим соло: SIP",
+        "Solo Mode: {mode} (to {path})" => "Режим соло: {mode} (на {path})",
+        "Solo Mode: {mode} (to {path}), solos cleared" => "Режим соло: {mode} (на {path}), соло сняты",
+        "Solo Mode: {mode} ({path} unavailable: solos aren't heard)" => "Режим соло: {mode} (путь {path} недоступен: соло не слышны)",
+        "Solo Mode: {mode} ({path} unavailable: solos aren't heard), solos cleared" => {
+            "Режим соло: {mode} (путь {path} недоступен: соло не слышны), соло сняты"
+        }
+        "Some crossfades were not created: neither clip has audio past the boundary" => {
+            "Часть перекрёстных затуханий не создана: ни у одного из клипов нет аудио за границей"
+        }
+        "SoundCraft can stop responding again. Your work is copied for recovery if it does." => {
+            "SoundCraft может снова перестать отвечать. На этот случай копия вашей работы сохраняется для восстановления."
+        }
+        "SoundCraft can't follow another device's time code yet" => "SoundCraft пока не может следовать таймкоду другого устройства",
+        "SoundCraft closed unexpectedly while closing the window of “{plugin}” ({format})." => {
+            "SoundCraft неожиданно закрылся при закрытии окна плагина «{plugin}» ({format})."
+        }
+        "SoundCraft closed unexpectedly while loading “{plugin}” ({format})." => {
+            "SoundCraft неожиданно закрылся при загрузке плагина «{plugin}» ({format})."
+        }
+        "SoundCraft closed unexpectedly while opening the window of “{plugin}” ({format})." => {
+            "SoundCraft неожиданно закрылся при открытии окна плагина «{plugin}» ({format})."
+        }
+        "SoundCraft closed unexpectedly while reading the settings of “{plugin}” ({format})." => {
+            "SoundCraft неожиданно закрылся при чтении настроек плагина «{plugin}» ({format})."
+        }
+        "SoundCraft closed unexpectedly while restoring the settings of “{plugin}” ({format})." => {
+            "SoundCraft неожиданно закрылся при восстановлении настроек плагина «{plugin}» ({format})."
+        }
+        "SoundCraft closed unexpectedly while starting “{plugin}” ({format})." => {
+            "SoundCraft неожиданно закрылся при запуске плагина «{plugin}» ({format})."
+        }
+        "SoundCraft closed unexpectedly while “{plugin}” ({format}) was working in the background." => {
+            "SoundCraft неожиданно закрылся, пока плагин «{plugin}» ({format}) работал в фоне."
+        }
+        "SoundCraft reopened the device. The input opens again when you record or monitor." => {
+            "SoundCraft заново открыл устройство. Вход снова откроется при записи или мониторинге."
+        }
+        "SoundCraft won't ask that plugin again until you choose Ask Again in its window." => {
+            "SoundCraft не будет снова опрашивать этот плагин, пока вы не выберете «Спросить снова» в его окне."
+        }
+        "Split Here" => "Разделить здесь",
+        "Split into mono tracks without its plug-in, which stays on the original track" => {
+            "Разделено на монодорожки без плагина: он остаётся на исходной дорожке"
+        }
+        "Split into mono tracks without the {n} plug-ins, which stay on the original track" => {
+            "Разделено на монодорожки без плагинов (их {n}): они остаются на исходной дорожке"
+        }
+        "Split on Grid" => "Разделить по сетке",
+        "Spread evenly" => "Распределить равномерно",
+        "Start Range Here" => "Начать диапазон здесь",
+        "Start from" => "Основа",
+        "Start the file over at its end" => "Начинать файл заново, когда он закончится",
+        "Steps" => "Шаги",
+        "Steps in the row" => "Шагов в строке",
+        "Steps the row plays before it starts over" => "Сколько шагов строка проигрывает до начала заново",
+        "Steps {from}–{to} of {steps}" => "Шаги {from}-{to} из {steps}",
+        "Stop Preview" => "Остановить прослушивание",
+        "Stop Waiting for the Plugin" => "Прекратить ожидание плагина",
+        "Stop playback to listen to a file." => "Остановите воспроизведение, чтобы прослушать файл.",
+        "Stop repeating; the notes stay" => "Отключить повтор; ноты останутся",
+        "Stopped before the punch-in point: nothing was recorded" => "Остановлено до точки входа панча: ничего не записано",
+        "Strength" => "Сила",
+        "Stretch ratio" => "Коэффициент растяжения",
+        "Subdivision" => "Деление",
+        "Surround pan back to front, {track}" => "Панорама окружения сзади вперёд, {track}",
+        "Surround pan left to right, {track}" => "Панорама окружения слева направо, {track}",
+        "Swing" => "Свинг",
+        "System Exclusive (SysEx)" => "System Exclusive (SysEx)",
+        "Taken back before it was done: the plugin is still being tried" => "Отменено до завершения: плагин всё ещё проверяется",
+        "Template" => "Шаблон",
+        "Templates you save with File › Save As Template are listed here." => {
+            "Здесь перечислены шаблоны, сохранённые через «Файл › Сохранить как шаблон»."
+        }
+        "Test" => "Проверить",
+        "Text" => "Текст",
+        "The Erase tool does nothing on the neck: choose Select or Draw to write a fret" => {
+            "Инструмент «Стирание» на грифе не действует: выберите «Выбор» или «Рисование», чтобы записать лад"
+        }
+        "The MIDI file's tempo and meter replaced the session's." => "Темп и размер из MIDI-файла заменили темп и размер сессии.",
+        "The audio device skipped during this take: what comes after the skip may be out of time." => {
+            "Во время записи этого дубля аудиоустройство допустило пропуск: всё, что идёт после него, может быть смещено по времени."
+        }
+        "The audio driver stopped reporting output timing. Compensated MIDI outputs use the last measured lead ({ms} ms)." => {
+            "Аудиодрайвер перестал сообщать время вывода. Для компенсированных MIDI-выходов используется последнее измеренное опережение ({ms} мс)."
+        }
+        "The audio engine did not answer when the playback stopped: the last MIDI notes played may be missing" => {
+            "Аудиоподсистема не ответила при остановке воспроизведения: последние сыгранные MIDI-ноты могли не сохраниться"
+        }
+        "The audio file of {name} on {track} is missing, so this was rendered without it." => {
+            "Аудиофайл плагина {name} на дорожке {track} отсутствует, поэтому просчёт выполнен без него."
+        }
+        "The audio input did not open: use Reconnect audio device in Setup › Playback Engine to try it again." => {
+            "Аудиовход не открылся: чтобы попробовать снова, выполните «Подключить аудиоустройство заново» в Настройка › Система воспроизведения."
+        }
+        "The automation of {plugins} stays as it is: switched off after a crash." => {
+            "Автоматизация плагинов, отключённых после сбоя, не изменена: {plugins}."
+        }
+        "The demo session, at its own sample rate of {hz} Hz." => "Демонстрационная сессия с собственной частотой дискретизации {hz} Гц.",
+        "The demo song, at its own sample rate" => "Демонстрационная песня с собственной частотой дискретизации",
+        "The device was opened with {} samples, not {}." => "Устройство открыто с другим размером буфера (в сэмплах): {}, а не {}.",
+        "The devices changed. Discard this reading and measure again." => "Устройства изменились. Отбросьте это показание и измерьте снова.",
+        "The drop was cancelled: the clips changed while you dragged them." => "Перетаскивание отменено: клипы изменились, пока вы их тащили.",
+        "The interface may be running at another rate or clock: check its rate and clock source, or choose another rate in Setup › Playback Engine." => {
+            "Возможно, у интерфейса другая частота или другой источник синхронизации: проверьте их или выберите другую частоту в Настройка › Система воспроизведения."
+        }
+        "The interface may be running at another rate: set it to {rate}, or choose {to} in Setup › Playback Engine." => {
+            "Возможно, интерфейс работает на другой частоте: установите на нём {rate} или выберите {to} в Настройка › Система воспроизведения."
+        }
+        "The keys of {command} are fixed: one shortcut cannot say which of its choices to run." => {
+            "Клавиши команды «{command}» фиксированы: одно сочетание не может указать, какой из вариантов запускать."
+        }
+        "The latest settings of these plugins could not be read, so they are as last saved: {plugins}." => {
+            "Не удалось считать последние настройки этих плагинов, поэтому они остались такими, как при последнем сохранении: {plugins}."
+        }
+        "The list scrolls when a track has more plugins than fit. Its size follows the insert sections shown in the View menu: ten rows in the Mix window for two sections or more, and a column for each in the Edit window." => {
+            "Список прокручивается, если на дорожке больше плагинов, чем помещается. Его размер зависит от секций вставок, показанных через меню «Вид»: десять строк в окне микшера при двух и более секциях и по столбцу на каждую в окне редактирования."
+        }
+        "The memory limit applies until SoundCraft closes. It could not be saved." => {
+            "Ограничение памяти действует до закрытия SoundCraft. Сохранить его не удалось."
+        }
+        "The new recording isn't saved yet. If you don't save, it will be lost." => {
+            "Новая запись ещё не сохранена. Если не сохранить, она будет потеряна."
+        }
+        "The notes changed during the drag; nothing was erased" => "Ноты изменились во время перетаскивания; ничего не стёрто",
+        "The plugin is in: {place}" => "Плагин находится здесь: {place}",
+        "The question changed since Clear was chosen; read it again. Nothing was removed." => {
+            "Вопрос изменился после выбора «Очистить»; прочитайте его ещё раз. Ничего не удалено."
+        }
+        "The record offset ({offset} samples) moved {count} take(s) outside the range being recorded: nothing was placed from them, and their files were kept: {files}" => {
+            "Из-за смещения записи (в сэмплах: {offset}) дубли оказались вне записываемого диапазона (их {count}): из них ничего не размещено, а их файлы сохранены: {files}"
+        }
+        "The scan stopped early: {count} new or changed plugins found, {failed} files couldn't be loaded" => {
+            "Сканирование остановлено досрочно. Найдено новых или изменённых плагинов: {count}, не удалось загрузить файлов: {failed}"
+        }
+        "The scan stopped early: {count} plugins, {failed} files couldn't be loaded" => {
+            "Сканирование остановлено досрочно. Плагинов: {count}, не удалось загрузить файлов: {failed}"
+        }
+        "The search of the Media Folders stopped." => "Поиск по медиапапкам прервался.",
+        "The selected clips have different ratios. They keep them unless you enter one." => {
+            "У выбранных клипов разные коэффициенты. Они сохранятся, если не ввести новый."
+        }
+        "The selected clips take the color in the Edit window too" => "Выбранные клипы получают этот цвет и в окне редактирования",
+        "The selected path is not valid Unicode." => "Выбранный путь не является допустимой строкой Юникода.",
+        "The selected track changed: choose the instrument again" => "Выбранная дорожка сменилась: выберите инструмент заново",
+        "The session changed while {name} ran, so nothing was done. Run it again." => {
+            "Пока выполнялась операция «{name}», сессия изменилась, поэтому ничего не сделано. Запустите её ещё раз."
+        }
+        "The session plays the file from where it is. Moving or changing the file changes the session." => {
+            "Сессия воспроизводит файл из его текущего расположения. Перемещение или изменение файла отразится на сессии."
+        }
+        "The session plays without {count} plugins that aren't installed or didn't load ({plugins})." => {
+            "Сессия воспроизводится без плагинов, которые не установлены или не загрузились (их {count}: {plugins})."
+        }
+        "The session was saved and is still open." => "Сессия сохранена и всё ещё открыта.",
+        "The session's folder" => "Папка сессии",
+        "The session's grid is not a note value; the editor snaps to 1/16 notes" => {
+            "Шаг сетки сессии не соответствует длительности ноты; редактор привязывает к нотам 1/16"
+        }
+        "The slot changed while the plugin was tried: choose the plugin again" => "Слот изменился, пока проверялся плагин: выберите плагин снова",
+        "The template's tracks, routing and settings, with no clips, at the template's sample rate." => {
+            "Дорожки, маршрутизация и настройки шаблона без клипов, с частотой дискретизации шаблона."
+        }
+        "The time taken away had tempo, meter, key or automation changes in it, and they went with it. Undo brings them back." => {
+            "В удалённом отрезке были изменения темпа, размера, тональности или автоматизации, и они удалены вместе с ним. Отмена вернёт их."
+        }
+        "The track has no instrument to play the note" => "На дорожке нет инструмента, чтобы сыграть ноту",
+        "The track is inactive, so the note is not heard" => "Дорожка неактивна, поэтому нота не слышна",
+        "The tracks changed since Commit was chosen; nothing was committed." => {
+            "Дорожки изменились после выбора «Зафиксировать»; ничего не зафиксировано."
+        }
+        "The tracks changed since Delete was chosen; nothing was deleted." => "Дорожки изменились после выбора «Удалить»; ничего не удалено.",
+        "The unused playlists changed since the list opened; nothing was deleted." => {
+            "Неиспользуемые плейлисты изменились с момента открытия списка; ничего не удалено."
+        }
+        "There is no audio output to play the file on." => "Нет аудиовыхода, на котором можно воспроизвести файл.",
+        "There is no autosave folder to keep the unplaced recording in, so it won't be placed in the session. The audio stays where it was recorded." => {
+            "Нет папки автосохранения для неразмещённой записи, поэтому она не будет помещена в сессию. Аудио остаётся там, где было записано."
+        }
+        "This file is kept online. Preview or import it to download it." => {
+            "Этот файл хранится в сети. Чтобы загрузить его, прослушайте или импортируйте."
+        }
+        "This folder can't be read: {reason}" => "Не удаётся прочитать эту папку: {reason}",
+        "This folder has no audio, MIDI or session files." => "В этой папке нет аудиофайлов, MIDI-файлов и сессий.",
+        "This plugin's own presets aren't read yet." => "Собственные пресеты этого плагина пока не читаются.",
+        "This preset is from an older version and doesn't say which sound it played." => {
+            "Этот пресет из старой версии, и в нём не указано, какой звук он воспроизводил."
+        }
+        "This session has no MIDI or instrument tracks." => "В этой сессии нет MIDI-дорожек и инструментальных дорожек.",
+        "This session is empty" => "Эта сессия пуста",
+        "This track has no input to trim, but its saved trim of {db} dB still sets its level. Click to set it to 0 dB." => {
+            "У этой дорожки нет входа для подстройки, но сохранённое значение {db} дБ всё ещё влияет на её уровень. Щёлкните, чтобы установить 0 дБ."
+        }
+        "This view is kept for this run only." => "Этот вид сохраняется только до закрытия программы.",
+        "Thumbnail kept for {plugin}" => "Миниатюра сохранена для {plugin}",
+        "Time Range" => "Временной диапазон",
+        "Time locked" => "Время заблокировано",
+        "Time scroll" => "Прокрутка по времени",
+        "Too many notes at once: the note is not heard" => "Слишком много нот одновременно: нота не слышна",
+        "Track Bounce in Progress" => "Выполняется сведение дорожек",
+        "Track name or number" => "Имя или номер дорожки",
+        "Track preset loaded with its sound" => "Пресет дорожки загружен вместе со звуком",
+        "Track {}" => "Дорожка {}",
+        "Transpose down a semitone" => "Транспонировать на полутон вниз",
+        "Transpose down an octave" => "Транспонировать на октаву вниз",
+        "Transpose up a semitone" => "Транспонировать на полутон вверх",
+        "Transpose up an octave" => "Транспонировать на октаву вверх",
+        "Trim Clip to Range" => "Обрезать клип по диапазону",
+        "Trimmed 1 clip" => "Подрезан 1 клип",
+        "Trimmed {n} clips" => "Подрезано клипов: {n}",
+        "Trying a plugin before its first use: the command runs when that's done" => {
+            "Плагин проверяется перед первым использованием: команда выполнится после проверки"
+        }
+        "Trying the plugin before its first use: it goes in when that's done" => {
+            "Плагин проверяется перед первым использованием: он будет добавлен после проверки"
+        }
+        "Trying {name} before its first use" => "Проверка плагина {name} перед первым использованием",
+        "Turn the selected notes (or the whole clip) upside down: the highest and lowest pitches swap" => {
+            "Перевернуть выбранные ноты (или весь клип): самая высокая и самая низкая высоты меняются местами"
+        }
+        "Type {name}" => "Ввести: {name}",
+        "Unavailable" => "Недоступно",
+        "Unfrozen, because what they play changed: {}" => "Разморожено, потому что изменилось то, что они воспроизводят: {}",
+        "Unfrozen, because {} may have changed in its own window or while you played it: {}" => {
+            "Разморожено, потому что плагин {} мог измениться в своём окне или пока вы его играли: {}"
+        }
+        "Use “{name}” from this session?" => "Использовать «{name}» из этой сессии?",
+        "Used by another track" => "Занят другой дорожкой",
+        "VCA" => "VCA",
+        "Value" => "Значение",
+        "Velocity changed, notes: {n}. {note}" => "Изменена велосити, нот: {n}. {note}",
+        "Velocity, {row}" => "Велосити, {row}",
+        "Vertical zoom" => "Масштаб по вертикали",
+        "Video and external plugin assets are not checked." => "Видео и внешние ресурсы плагинов не проверяются.",
+        "Video tracks cannot be consolidated." => "Видеодорожки нельзя объединить.",
+        "WAV" => "WAV",
+        "Wait for the bounce to finish publishing: nothing was saved and the session stays open" => {
+            "Дождитесь сохранения готового файла сведения: ничего не сохранено, сессия остаётся открытой"
+        }
+        "Waiting for the audio device" => "Ожидание аудиоустройства",
+        "What you commit will be without it." => "Зафиксированный результат будет без него.",
+        "What you commit will be without them." => "Зафиксированный результат будет без них.",
+        "Where AFL and PFL solos are heard" => "Где прослушиваются соло AFL и PFL",
+        "Which of these sounds from this session should it use?" => "Какие из этих звуков текущей сессии он должен использовать?",
+        "Whole" => "Целая",
+        "Without helper processes, a scan freezes the window until every plugin has loaded" => {
+            "Без вспомогательных процессов окно при сканировании зависает, пока не загрузятся все плагины"
+        }
+        "Writing the finished file" => "Запись готового файла",
+        "Wrote {fret}" => "Записано: {fret}",
+        "Z (height), {track}" => "Z (высота), {track}",
+        "`{item}` isn't available yet: {why}" => "Команда `{item}` пока недоступна: {why}",
+        "a recorded file could not be read, so a take is missing or ends early" => {
+            "не удалось прочитать записанный файл, поэтому дубль отсутствует или обрывается раньше"
+        }
+        "a take could not be written to disk and is kept in memory until the session is saved" => {
+            "не удалось записать дубль на диск, он хранится в памяти до сохранения сессии"
+        }
+        "arrows: move · Enter: add a note after it · Page Up / Page Down: velocity · Delete: remove · {left} / {right} / Home / End: go to a note, Shift: select more · {all}: select all" => {
+            "стрелки: переместить · Enter: добавить ноту после неё · Page Up / Page Down: велосити · Delete: удалить · {left} / {right} / Home / End: перейти к ноте, Shift: выбрать ещё · {all}: выбрать всё"
+        }
+        "automation mode" => "режим автоматизации",
+        "bar {bar}" => "такт {bar}",
+        "bars {first}–{last}" => "такты {first}-{last}",
+        "click a fret, or use the arrows and Enter, to write it at the insertion point" => {
+            "щёлкните по ладу или используйте стрелки и Enter, чтобы записать его в точку вставки"
+        }
+        "click or drag across notes: erase · Esc: cancel" => "щелчок или перетаскивание по нотам: стереть · Esc: отмена",
+        "could not delete {files}" => "не удалось удалить {files}",
+        "device not answering yet (silent clock)" => "устройство пока не отвечает (отсчёт без звука)",
+        "drag to move · {alt}drag to copy" => "перетаскивание перемещает · {alt}перетаскивание копирует",
+        "drag: move/select · drag an end: resize · arrows: move · Delete: remove" => {
+            "перетаскивание: переместить/выбрать · за край: изменить длину · стрелки: переместить · Delete: удалить"
+        }
+        "frames" => "кадры",
+        "inactive state" => "неактивное состояние",
+        "level" => "уровень",
+        "no audio output device" => "нет устройства аудиовыхода",
+        "no factory default for this plugin" => "для этого плагина нет заводских значений",
+        "no presets folder" => "нет папки пресетов",
+        "not measured" => "не измерено",
+        "not open" => "не открыт",
+        "not used by this type" => "не используется этим типом",
+        "on" => "вкл",
+        "online" => "в сети",
+        "output {} · input {}" => "выход {} · вход {}",
+        "polarity" => "полярность",
+        "recording a bus needs the desktop app" => "для записи шины нужно приложение для компьютера",
+        "reset PREAMP trim" => "сбросить подстройку предусилителя",
+        "saving a hosted plugin's settings as a preset isn't supported yet" => {
+            "сохранение настроек стороннего плагина в пресет пока не поддерживается"
+        }
+        "send pan automation" => "автоматизация панорамы посылов",
+        "sends" => "посылы",
+        "solo" => "соло",
+        "the autosave could not be updated, so the take may come back after a crash" => {
+            "не удалось обновить автосохранение, поэтому после сбоя дубль может появиться снова"
+        }
+        "the plugin isn't on the track" => "этого плагина нет на дорожке",
+        "the preset has no settings" => "в пресете нет настроек",
+        "the replacement input “{name}” has too few channels for the track “{track}”: it needs {needed}" => {
+            "у заменяющего входа «{name}» слишком мало каналов для дорожки «{track}»: требуется {needed}"
+        }
+        "timebase" => "база времени",
+        "type a name for it first" => "сначала введите для него название",
+        "unreadable" => "не читается",
+        "user presets need the desktop app" => "для пользовательских пресетов нужно приложение для компьютера",
+        "{:.1} ms ({} samples)" => "{:.1} мс (сэмплов: {})",
+        "{command} isn't available yet: {why}" => "Команда «{command}» пока недоступна: {why}",
+        "{command} needs a value that a shortcut cannot give it." => "Команде «{command}» нужно значение, которое нельзя передать сочетанием клавиш.",
+        "{command} opens a window: give the keys to `{window}`, which opens it." => {
+            "Команда «{command}» открывает окно: назначьте клавиши команде `{window}`, которая его открывает."
+        }
+        "{count} audio files are missing, so this was rendered without them: {names}." => {
+            "Отсутствуют аудиофайлы (их {count}), поэтому просчёт выполнен без них: {names}."
+        }
+        "{count} channels" => "каналов: {count}",
+        "{count} match" => "Совпадений: {count}",
+        "{count} plugins could not be loaded, so the result is without them: {names}." => {
+            "Не удалось загрузить плагины (их {count}), поэтому результат получен без них: {names}."
+        }
+        "{count} plugins didn't accept their saved settings and play with their defaults ({plugins})." => {
+            "Плагины, не принявшие сохранённые настройки (их {count}: {plugins}), работают с настройками по умолчанию."
+        }
+        "{count} plugins put out invalid audio, so the rest was rendered without them: {names}." => {
+            "Плагины выдали некорректное аудио (их {count}), поэтому остальное просчитано без них: {names}."
+        }
+        "{dest}, Send {which} level for {track}" => "{dest}, уровень посыла {which} для {track}",
+        "{done} for this session only" => "{done}, только до закрытия программы",
+        "{done} for this session only: {reason}" => "{done}, только до закрытия программы: {reason}",
+        "{done} of {all} audio files" => "Аудиофайлов: {done} из {all}",
+        "{done}, but the audio is silent: “{name}” delivered only exact zeros at {rate} Hz. Check the interface's rate and clock." => {
+            "{done}, но в аудио тишина: с устройства «{name}» поступали только нулевые сэмплы на частоте {rate} Гц. Проверьте частоту и синхронизацию интерфейса."
+        }
+        "{done}, but {inputs} recorded only silence (every sample exactly zero). Check the cable or the interface." => {
+            "{done}, но на {inputs} записана только тишина (все сэмплы в точности равны нулю). Проверьте кабель или интерфейс."
+        }
+        "{folder}, remove" => "{folder}, удалить",
+        "{format} folder…" => "Папка {format}…",
+        "{format} switched {state}" => "{format}: {state}",
+        "{fret} · writes at {bar}|{beat}|{tick} · arrows: move · Enter: write" => {
+            "{fret} · запись в {bar}|{beat}|{tick} · стрелки: переход · Enter: записать"
+        }
+        "{fret}, written" => "{fret}, записано",
+        "{fret}, written near the insertion point" => "{fret}, записано рядом с точкой вставки",
+        "{from} renamed to {to}" => "Пресет {from} переименован в {to}",
+        "{group}, {n} plugins" => "{group}, плагинов: {n}",
+        "{head}: {first} to {last}" => "{head}: от {first} до {last}",
+        "{head}; only hardware inputs count up" => "{head}; по порядку назначаются только аппаратные входы",
+        "{head}; {n} skipped: {why}" => "{head}; пропущено: {n}, причина: {why}",
+        "{keys} cannot be a shortcut here." => "{keys} нельзя здесь использовать как сочетание клавиш.",
+        "{key}+wheel: zoom · Alt+wheel: row height" => "{key}+колёсико: масштаб · Alt+колёсико: высота строк",
+        "{label}, {count} plugins" => "{label}, плагинов: {count}",
+        "{label}: show the clips on tracks in the Clip List" => "{label}: показывать клипы с дорожек в списке клипов",
+        "{label}: show whole audio files in the Clip List" => "{label}: показывать целые аудиофайлы в списке клипов",
+        "{label}; drag left/right to zoom" => "{label}; перетаскивайте влево или вправо, чтобы изменить масштаб",
+        "{label}; drag up/down to zoom, Alt-click to reset" => {
+            "{label}; перетаскивайте вверх или вниз, чтобы изменить масштаб, Alt-щелчок сбрасывает"
+        }
+        "{letter}, Send {which} for {track}" => "{letter}, посыл {which} для {track}",
+        "{ms:.2} ms" => "{ms:.2} мс",
+        "{names} and {count} more" => "{names} и ещё {count}",
+        "{names} and {n} more" => "{names} и ещё {n}",
+        "{name} (subset)" => "{name} (фрагмент)",
+        "{name} (unavailable)" => "{name} (недоступно)",
+        "{name} at {at}." => "{name}, позиция: {at}.",
+        "{name} cancelled" => "Отменено: {name}",
+        "{name} clip light" => "{name}: индикатор клиппинга",
+        "{name} finished" => "Завершено: {name}",
+        "{name} is switched off because SoundCraft closed unexpectedly while using it. Restart SoundCraft to load it again." => {
+            "Плагин «{name}» отключён, потому что SoundCraft неожиданно закрылся во время работы с ним. Перезапустите SoundCraft, чтобы загрузить его снова."
+        }
+        "{name} markers" => "Маркеры дорожки {name}",
+        "{name} on {track}" => "{name} на дорожке {track}",
+        "{name} on {track} could not be loaded, so the result is without it." => {
+            "Не удалось загрузить плагин {name} на дорожке {track}, поэтому результат получен без него."
+        }
+        "{name} on {track} put out invalid audio, so the rest was rendered without it." => {
+            "Плагин {name} на дорожке {track} выдал некорректное аудио, поэтому остальное просчитано без него."
+        }
+        "{name} starts at {start}." => "{name}, начало: {start}.",
+        "{name}, bar {bar}" => "{name}, такт {bar}",
+        "{name}, bars {first} to {last}" => "{name}, такты с {first} по {last}",
+        "{name}, favorite" => "{name}, в избранном",
+        "{name}, folder" => "{name}, папка",
+        "{name}, folder track" => "{name}, дорожка-папка",
+        "{name}, hidden" => "{name}, скрыт",
+        "{name}: could not start reading it ({why})" => "{name}: не удалось начать чтение ({why})",
+        "{name}: imported without its soundtrack, which could not be used: {why}" => {
+            "{name}: импортировано без звуковой дорожки, которую не удалось использовать: {why}"
+        }
+        "{name}: offline" => "{name}: недоступно",
+        "{name}: only the sound was imported. The picture could not be used: {why}" => {
+            "{name}: импортирован только звук. Изображение не удалось использовать: {why}"
+        }
+        "{name}: playback read failed" => "{name}: ошибка чтения при воспроизведении",
+        "{name}: the file changed while it was read. Reading it again." => "{name}: файл изменился во время чтения. Выполняется повторное чтение.",
+        "{name}: the file kept changing while it was read. Import it again when it is complete." => {
+            "{name}: файл продолжал меняться во время чтения. Импортируйте его снова, когда он будет готов полностью."
+        }
+        "{name}: {bpm} BPM, {meter}, {hz} Hz" => "{name}: {bpm} BPM, {meter}, {hz} Гц",
+        "{notes} notes" => "Нот: {notes}",
+        "{notes} notes · {selected} selected" => "Нот: {notes} · выбрано: {selected}",
+        "{note} · string {string} ({open}), fret {fret}" => "{note} · струна {string} ({open}), лад {fret}",
+        "{note}, starts at {bar}|{beat}|{tick}, length {beats}|{ticks}, velocity {velocity}" => {
+            "{note}, начало {bar}|{beat}|{tick}, длина {beats}|{ticks}, велосити {velocity}"
+        }
+        "{n} (in use)" => "{n} (занят)",
+        "{n} GB" => "{n} ГБ",
+        "{n} MB" => "{n} МБ",
+        "{n} MB in use" => "Используется {n} МБ",
+        "{n} automation lanes left out: their parameters can't be automated on those plugins" => {
+            "Пропущено полос автоматизации: {n}. Их параметры нельзя автоматизировать на этих плагинах"
+        }
+        "{n} clips were not stretched: their audio files are missing" => "Не растянуто клипов: {n}. Их аудиофайлы отсутствуют",
+        "{n} copied track markers were skipped: their tracks are gone" => "Пропущено скопированных маркеров дорожек: {n}. Их дорожек больше нет",
+        "{n} files" => "файлы ({n})",
+        "{n} more: type to narrow the list" => "Ещё {n}: начните вводить, чтобы сузить список",
+        "{n} notes are past the clip's end and won't play until the clip is extended." => {
+            "Нот за концом клипа: {n}. Они не прозвучат, пока клип не продлён."
+        }
+        "{n} plugin automation lanes skipped: the session holds no current value for them" => {
+            "Пропущено полос автоматизации плагинов: {n}. В сессии нет для них текущих значений"
+        }
+        "{n} ticks" => "Тиков: {n}",
+        "{n} track(s) using this path are nested in too many folders to be shown." => {
+            "Дорожек с этим путём, которые вложены в слишком много папок и не показаны: {n}."
+        }
+        "{n} tracks in Record Safe were not record-enabled" => "Дорожек с защитой от записи, не поставленных на запись: {n}",
+        "{n} tracks skipped: they have no Send {which}" => "Пропущено дорожек: {n}. На них нет посыла {which}",
+        "{n} tracks · {meter}" => "дорожек: {n} · {meter}",
+        "{output} isn't available right now" => "Выход {output} сейчас недоступен",
+        "{path} added. Scan for new reads its plugins." => "Папка {path} добавлена. Кнопка «Сканировать новые» прочитает плагины из неё.",
+        "{path} removed" => "Папка {path} удалена",
+        "{path}: its name isn't valid Unicode" => "{path}: имя не является допустимым Юникодом",
+        "{pattern} is the first pattern" => "{pattern}: это первый паттерн",
+        "{pattern} is the last pattern" => "{pattern}: это последний паттерн",
+        "{place} is now a kept window" => "{place}: это окно теперь остаётся открытым",
+        "{playlist}, alternate playlist of {track}" => "{playlist}, альтернативный плейлист дорожки {track}",
+        "{plugins} are switched off because SoundCraft closed unexpectedly while using them." => {
+            "Плагины {plugins} отключены, потому что SoundCraft неожиданно закрылся во время работы с ними."
+        }
+        "{plugin} didn't accept its saved settings and plays with its defaults." => {
+            "Плагин {plugin} не принял сохранённые настройки и работает с настройками по умолчанию."
+        }
+        "{plugin} gave its settings" => "Плагин {plugin} передал свои настройки",
+        "{plugin} has no settings to give now" => "У плагина {plugin} сейчас нет настроек для передачи",
+        "{plugin} hidden" => "Плагин {plugin} скрыт",
+        "{plugin} in insert {slot} on {track} couldn't be loaded again: {e}" => {
+            "Не удалось заново загрузить плагин {plugin} во вставке {slot} на дорожке {track}: {e}"
+        }
+        "{plugin} in insert {slot} on {track} wasn't running: loading it again from its saved settings" => {
+            "Плагин {plugin} во вставке {slot} на дорожке {track} не работал: он загружается заново с сохранёнными настройками"
+        }
+        "{plugin} inserted on {track}" => "Плагин {plugin} вставлен на дорожку {track}",
+        "{plugin} inserted on {track} with {preset}" => "Плагин {plugin} вставлен на дорожку {track} с пресетом {preset}",
+        "{plugin} inserted on {track}, but {preset} couldn't be loaded: {e}" => {
+            "Плагин {plugin} вставлен на дорожку {track}, но не удалось загрузить пресет {preset}: {e}"
+        }
+        "{plugin} inserted on {track}, replacing {old}" => "Плагин {plugin} вставлен на дорожку {track} вместо {old}",
+        "{plugin} is a favorite" => "Плагин {plugin} добавлен в избранное",
+        "{plugin} is already in insert {slot} on {track}: its settings are kept" => {
+            "Плагин {plugin} уже стоит во вставке {slot} на дорожке {track}: его настройки оставлены без изменений"
+        }
+        "{plugin} is already the instrument on {track}: its settings are kept" => {
+            "Плагин {plugin} уже используется как инструмент на дорожке {track}: его настройки оставлены без изменений"
+        }
+        "{plugin} is an effect: drop it on an insert slot" => "{plugin} является эффектом: перетащите его в слот вставки",
+        "{plugin} is an instrument: drop it on an instrument track's instrument slot" => {
+            "{plugin} является инструментом: перетащите его в слот инструмента на инструментальной дорожке"
+        }
+        "{plugin} is no longer a favorite" => "Плагин {plugin} убран из избранного",
+        "{plugin} is switched off because SoundCraft closed unexpectedly while using it." => {
+            "Плагин {plugin} отключён, потому что SoundCraft неожиданно закрылся во время работы с ним."
+        }
+        "{plugin} isn't installed or didn't load, so the session plays without it." => {
+            "Плагин {plugin} не установлен или не загрузился, поэтому сессия воспроизводится без него."
+        }
+        "{plugin} not inserted: insert {slot} is no longer empty" => "Плагин {plugin} не вставлен: вставка {slot} уже занята",
+        "{plugin} not inserted: {e}" => "Плагин {plugin} не вставлен: {e}",
+        "{plugin} not inserted: {why}" => "Плагин {plugin} не вставлен: {why}",
+        "{plugin} on {track}" => "{plugin} на дорожке {track}",
+        "{plugin} on {track} stopped answering while SoundCraft read its settings. The newest changes to them may be missing from this copy." => {
+            "Плагин {plugin} на дорожке {track} перестал отвечать, пока SoundCraft считывал его настройки. В этой копии могут отсутствовать последние изменения этих настроек."
+        }
+        "{plugin} on {track} stopped answering while SoundCraft read its settings. The newest changes to them, and to those of other plugins, may be missing from this copy." => {
+            "Плагин {plugin} на дорожке {track} перестал отвечать, пока SoundCraft считывал его настройки. В этой копии могут отсутствовать последние изменения его настроек и настроек других плагинов."
+        }
+        "{plugin} preset" => "Пресет {plugin}",
+        "{plugin} preset {preset}, {details}" => "{plugin}, пресет {preset}, {details}",
+        "{plugin} shown" => "Плагин {plugin} снова показан",
+        "{plugin}, the instrument on {track}, couldn't be loaded again: {e}" => {
+            "Не удалось заново загрузить плагин {plugin}, инструмент на дорожке {track}: {e}"
+        }
+        "{plugin}, the instrument on {track}, wasn't running: loading it again from its saved settings" => {
+            "Плагин {plugin}, инструмент на дорожке {track}, не работал: он загружается заново с сохранёнными настройками"
+        }
+        "{plugin}, {details}, favorite" => "{plugin}, {details}, избранное",
+        "{preset} already exists" => "Пресет {preset} уже существует",
+        "{preset} deleted" => "Пресет {preset} удалён",
+        "{preset}, preset" => "{preset}, пресет",
+        "{previous} / {next}: previous / next pattern" => "{previous} / {next}: предыдущий / следующий паттерн",
+        "{row}, step {step}" => "{row}, шаг {step}",
+        "{row}, step {step} velocity" => "{row}, велосити шага {step}",
+        "{section} now shown in the Edit window" => "Раздел «{section}» теперь показан в окне редактирования",
+        "{section} now shown in the Mix and Edit windows" => "Раздел «{section}» теперь показан в окнах микшера и редактирования",
+        "{section} now shown in the Mix window" => "Раздел «{section}» теперь показан в окне микшера",
+        "{shown} of {all} strips" => "Линеек: {shown} из {all}",
+        "{shown} of {total} plugins" => "Плагинов: {shown} из {total}",
+        "{size} step size" => "Размер шага: {size}",
+        "{status} Autosave failed: {e}" => "{status} Ошибка автосохранения: {e}",
+        "{track} · Send {letter}" => "{track} · Посыл {letter}",
+        "{track}, slot {slot}" => "{track}, слот {slot}",
+        "{value}, dotted" => "{value}, с точкой",
+        "{value}, triplet" => "{value}, триоль",
+        "{verdict} · {cents} cents · {hz:.1} Hz" => "{verdict} · центы: {cents} · {hz:.1} Гц",
+        "{} MIDI event(s) arrived faster than they could be played and were dropped; held notes of that device were released." => {
+            "MIDI-события приходили быстрее, чем их можно было воспроизвести, и были отброшены (событий: {}); удерживаемые ноты этого устройства отпущены."
+        }
+        "{} color" => "Цвет: {}",
+        "{} folder, closed" => "Папка {}, закрыта",
+        "{} folder, open" => "Папка {}, открыта",
+        "{} pan {} (drag; double-click centres)" => "{}: панорама {} (перетаскивание; двойной щелчок: центр)",
+        "{} reset" => "{}: сброшено",
+        "{} selected tracks · numbered in session order" => "Выбрано дорожек: {} · нумерация в порядке сессии",
+        "{}, active" => "{}, активен",
+        "{}, bypassed" => "{}, в обходе",
+        "{}, hex color" => "{}, цвет в hex",
+        "{}, inactive" => "{}, неактивен",
+        "{}, stop spilling" => "{}, свернуть",
+        "{}, switched off after a crash" => "{}, отключён после сбоя",
+        "{}: click to open or close · Shift-click to keep an extra window · right-click to change" => {
+            "{}: щелчок открывает или закрывает · Shift-щелчок оставляет дополнительное окно · правая кнопка: изменить"
+        }
+        "· Insert {slot}" => "· Вставка {slot}",
+        "· preset: {preset}" => "· пресет: {preset}",
+        "· {plugin} preset: {preset}" => "· пресет {plugin}: {preset}",
+        "“{name}” delivers only silence at {rate} (every input exactly zero)." => {
+            "С устройства «{name}» идёт только тишина на частоте {rate} (все входы в точности равны нулю)."
+        }
+        "“{name}” is not running. Use Reconnect audio device." => {
+            "Устройство «{name}» не работает. Выполните «Подключить аудиоустройство заново»."
+        }
+        "“{name}” was changed outside this window since you last opened or saved it." => {
+            "Файл «{name}» изменён вне этого окна после того, как вы его открыли или сохранили."
+        }
+        "“{text}” is not a length in {format}" => "«{text}» не является длиной в формате {format}",
+        "⌃⌘-click: make inactive or active" => "⌃⌘-щелчок: сделать неактивным или активным",
+        "★ Favorites" => "★ Избранное",
         _ => return menu_translate(source),
     })
 }
@@ -1563,7 +2930,7 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         "Meter numerator" => "Числитель размера",
         "Meter denominator" => "Знаменатель размера",
         "Time (seconds)" => "Время (секунды)",
-        "no device (silent clock)" => "нет устройства (тихие часы)",
+        "no device (silent clock)" => "нет устройства (отсчёт без звука)",
         "opened on first record or monitor" => "открывается при первой записи или мониторинге",
         " (resampled to the device rate)" => " (пересчитано на частоту устройства)",
         "No sample" => "Нет сэмпла",
@@ -1950,7 +3317,7 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         "send level" => "уровень посыла",
         "send mute" => "заглушение посыла",
         "send pan" => "панорама посыла",
-        "silent clock" => "тихие часы",
+        "silent clock" => "отсчёт без звука",
         "stop recording before changing the audio device" => "перед сменой аудиоустройства остановите запись",
         "stopped asking for audio" => "перестал запрашивать аудио",
         "the audio engine hit an internal error (see the log)" => "внутренняя ошибка аудиоподсистемы (см. журнал)",
