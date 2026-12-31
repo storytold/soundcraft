@@ -378,6 +378,7 @@ impl SoundApp {
         if let Some(ids) = &mut self.unanswering {
             ids.remove(&id);
         }
+        self.leave_unanswering_alone();
         if let Some(w) = &self.autosaver {
             w.answers(&id);
         }
@@ -389,13 +390,21 @@ impl SoundApp {
     }
 
     /// The autosaver, which watches the reads, and the plugins it found never to answer.
-    fn ready_to_read_settings(&mut self) {
+    pub(super) fn ready_to_read_settings(&mut self) {
         let Some(root) = &self.autosave_dir else { return };
         if self.unanswering.is_none() {
             self.unanswering = Some(soundcraft_engine::autosave::unanswering(root));
         }
         if self.autosaver.is_none() {
             self.autosaver = Some(soundcraft_engine::autosave::Autosaver::new(root.clone()));
+        }
+        self.leave_unanswering_alone();
+    }
+
+    /// The player asks some plugins by itself, as when a window opens on a frozen track: not these.
+    fn leave_unanswering_alone(&self) {
+        if let (Some(p), Some(ids)) = (&self.player, &self.unanswering) {
+            p.leave_alone(ids.clone());
         }
     }
 

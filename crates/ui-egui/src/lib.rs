@@ -1392,6 +1392,8 @@ pub struct SoundApp {
     pub(crate) freeze: Option<(soundcraft_engine::freeze::FreezeJob, serde_json::Value)>,
     /// That Freeze is rendered and being stored: the only `track.freeze` that may run beside it.
     pub(crate) freeze_storing: bool,
+    /// What to say when that Freeze is done about plugins that weren't asked for their settings.
+    pub(crate) freeze_unasked: Option<String>,
     /// The stems bounce that [`Self::bounce`] renders one stem of.
     pub(crate) stems: Option<bounce::StemsExport>,
     /// Audio files importing in the background (issue #597).

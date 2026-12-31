@@ -1409,6 +1409,12 @@ impl Player {
         self.side().shadow.get(&(track, slot)).map(|(id, ..)| id.clone())
     }
 
+    /// The plugins with these ids never came back from giving their state: the player doesn't ask them for it by itself
+    /// when one is touched on a frozen track. [`Player::capture_states_of`] still does.
+    pub fn leave_alone(&self, ids: std::collections::BTreeSet<String>) {
+        self.side().left_alone = ids;
+    }
+
     /// As [`Player::capture_states`], also naming the slots whose live instance failed to give
     /// its state (their stored state may be out of date).
     pub fn capture_states_checked(&self) -> (PluginStates, Vec<(TrackId, usize)>) {

@@ -531,7 +531,11 @@ impl SoundApp {
                     Ok(result)
                 }
             }
-            err => err,
+            err => {
+                // Refused: nothing was made again with older settings.
+                self.unasked.clear();
+                err
+            }
         };
         if revision != self.engine.revision {
             self.audio_health_report = None;

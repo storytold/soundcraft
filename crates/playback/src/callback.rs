@@ -2668,6 +2668,8 @@ pub(crate) struct Side {
     /// What plugins on frozen tracks held just before they were first touched, and right after their
     /// window opened.
     untouched: PluginStates,
+    /// The ids of the plugins that aren't asked for their state (see [`super::Player::leave_alone`]).
+    pub(crate) left_alone: std::collections::BTreeSet<String>,
     garbage: Receiver<Vec<Box<dyn Plugin>>>,
     #[cfg(test)]
     old_sessions: Option<Receiver<Arc<Session>>>,
@@ -2807,6 +2809,7 @@ impl Side {
             plays_input: HashSet::new(),
             leaving_input: HashSet::new(),
             untouched: Vec::new(),
+            left_alone: Default::default(),
             garbage,
             #[cfg(test)]
             old_sessions: None,
@@ -3249,10 +3252,13 @@ impl Side {
     }
 
     pub(crate) fn open_editor(&mut self, key: (TrackId, usize)) -> Result<(), String> {
+        let asks = self.asks(key);
         let e = self.editors.get_mut(&key).ok_or_else(|| "this plugin has no editor (or it is not loaded)".to_string())?;
         let was_open = e.is_open();
         // Opening it to have a look must not count as a change.
-        note_untouched(key, &self.frozen, &self.touched, &self.refused, &mut self.states, &mut self.untouched);
+        if asks {
+            note_untouched(key, &self.frozen, &self.touched, &self.refused, &mut self.states, &mut self.untouched);
+        }
         if let Err(reason) = e.open() {
             // An editor that didn't come forward had still opened: once it closes, this isn't why.
             if !was_open {
@@ -3263,13 +3269,15 @@ impl Side {
         self.editor_errors.remove(&key);
         // Some plugins write their settings differently from then on. Nobody can have changed anything
         // in the window yet. Closing it is no such moment: a preset picked there may still be loading.
-        note_untouched(key, &self.frozen, &self.touched, &self.refused, &mut self.states, &mut self.untouched);
+        if asks {
+            note_untouched(key, &self.frozen, &self.touched, &self.refused, &mut self.states, &mut self.untouched);
+        }
         self.touched.insert(key);
         self.settled.remove(&key);
         // Not every plugin says when its state changes, so a later state is compared with this one.
         let mut first_open = false;
         if let Some(Refused::Unopened(ids)) = self.refused.get(&key) {
-            if let Some(state) = self.states.get_mut(&key).and_then(|r| r.save_state()) {
+            if asks && let Some(state) = self.states.get_mut(&key).and_then(|r| r.save_state()) {
                 let params = ids.iter().filter_map(|&id| Some((id, e.param(id)?))).collect();
                 self.refused.insert(key, Refused::Opened { state, params, edited: false, before_close: None });
                 first_open = true;
@@ -3374,12 +3382,19 @@ impl Side {
         due
     }
 
+    /// Whether the plugin at `key` may be asked for its state.
+    fn asks(&self, key: (TrackId, usize)) -> bool {
+        !self.shadow.get(&key).is_some_and(|(id, ..)| self.left_alone.contains(id))
+    }
+
     /// The plugins of the tracks that play a MIDI input can be changed from it.
     fn touch_from_input(&mut self) {
         self.settled.retain(|k, _| !self.plays_input.contains(&k.0));
         let heard: Vec<_> = self.states.keys().filter(|k| self.plays_input.contains(&k.0) && !self.touched.contains(k)).copied().collect();
         for key in heard {
-            note_untouched(key, &self.frozen, &self.touched, &self.refused, &mut self.states, &mut self.untouched);
+            if self.asks(key) {
+                note_untouched(key, &self.frozen, &self.touched, &self.refused, &mut self.states, &mut self.untouched);
+            }
             self.touched.insert(key);
         }
     }
@@ -3762,7 +3777,11 @@ impl Side {
                 }
                 slot.editor = plugin.editor();
                 slot.state = plugin.state_reader();
-                if !refused_state && plan.frozen.contains(&spec.track) && plan.plays_input.contains(&spec.track) {
+                if !refused_state
+                    && plan.frozen.contains(&spec.track)
+                    && plan.plays_input.contains(&spec.track)
+                    && !self.left_alone.contains(&slot.id)
+                {
                     slot.held = slot.state.as_mut().and_then(|r| r.save_state());
                 }
                 plan.instances.push(PreparedInstance { track: spec.track, slot: spec.slot, id: spec.id, ch: spec.ch, plugin });

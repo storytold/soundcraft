@@ -303,6 +303,7 @@ impl SoundApp {
             track_bounce: None,
             freeze: None,
             freeze_storing: false,
+            freeze_unasked: None,
             stems: None,
             imports: import::Imports::default(),
             work: crate::work::Works::default(),
@@ -374,6 +375,7 @@ impl SoundApp {
             player.set_auditions(self.engine.auditions());
             self.last_audition_rev = self.engine.auditions_rev();
             self.player = Some(player);
+            self.ready_to_read_settings();
             // The new player's MIDI output starts with no ports.
             self.applied_midi_output = None;
         }
