@@ -424,7 +424,7 @@ fn reference_flag(t: TrackId) -> String {
 }
 
 /// The MIDI tracks whose notes the MIDI Editor shows behind the edited clip, in track order.
-/// A flag left by a deleted track is ignored, and no later track gets its id: only Undo rewinds the
+/// A flag an older build left for a deleted track is ignored, and no later track gets its id: only Undo rewinds the
 /// ID counter, and [`reference_kept_by_undo`] leaves out the tracks it removes.
 pub fn midi_reference_tracks(s: &Session) -> Vec<TrackId> {
     s.tracks.iter().filter(|t| t.kind.is_midi() && s.edit.flag(&reference_flag(t.id))).map(|t| t.id).collect()

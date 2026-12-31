@@ -500,6 +500,28 @@ impl Clipboard {
         }
     }
 
+    /// The clips a paste at `at` puts on each of `tracks`, relative to `at`, and how much time they take: MIDI clips fit
+    /// the tempo there, and so does the copied range when it holds nothing but MIDI.
+    pub(crate) fn clips_at(&self, s: &Session, tracks: &[TrackId], at: Samples) -> (Vec<Vec<Clip>>, Samples) {
+        let placed: Vec<Vec<Clip>> = tracks
+            .iter()
+            .zip(&self.tracks)
+            .map(|(t, clips)| {
+                let mut clips = clips.clone();
+                for (c, place) in clips.iter_mut().filter_map(|c| self.midi_places.get(&c.id).map(|place| (c, place))) {
+                    c.start = c.start.saturating_add(at);
+                    place.fit(s, *t, c, at);
+                    c.start = c.start.saturating_sub(at);
+                }
+                clips
+            })
+            .collect();
+        let only_midi = !self.midi_places.is_empty() && self.tracks.iter().flatten().all(|c| self.midi_places.contains_key(&c.id));
+        let range = if only_midi { self.range_at(s, at) } else { self.length };
+        let length = placed.iter().flatten().map(Clip::end).fold(range, Samples::max);
+        (placed, length)
+    }
+
     /// Keep a copy of the Auto Rename schemes that the copied clips use, as `s` holds them.
     pub fn keep_auto_names(&mut self, s: &Session) {
         self.auto_names = self.tracks.iter().flatten().filter_map(|c| c.auto_name).filter_map(|k| Some((k, s.auto_names.get(&k)?.clone()))).collect();
@@ -2438,6 +2460,13 @@ impl Engine {
     /// heard on stay frozen.
     pub fn keep_freeze_of(&mut self, track: TrackId, slot: usize) {
         self.same_sound = Some((track, slot));
+    }
+
+    /// The tracks whose insert in `slot` takes a value set on the one of `track`. With `same_sound` the plugin reported it
+    /// by itself: it doesn't reach a track a freeze holds the sound of, which it would unfreeze.
+    pub fn insert_followers(&self, track: TrackId, slot: usize, same_sound: bool) -> Vec<TrackId> {
+        let Some(plugin) = freeze::plugin(&self.doc, track, slot) else { return Vec::new() };
+        cmd::linked_inserts(&self.doc, track, slot, &plugin.plugin, same_sound).0
     }
 
     /// The command now running stores settings `plugin` may have changed without saying what: if that
