@@ -1152,6 +1152,8 @@ struct Snapshot {
 
 enum Job {
     Write(Arc<Session>, Option<String>, Option<(Recording, bool)>),
+    /// As `Write`, but after a failure it waits for the next try.
+    WriteNext(Arc<Session>, Option<String>),
     /// Plugins are being asked for their settings.
     Watch(Arc<Mutex<Reading>>),
     /// Done with the session's folder: keep it for the next launch, or delete it.
@@ -1170,7 +1172,7 @@ impl Autosaver {
         Autosaver::start(root, answer_time, RETRY)
     }
 
-    fn start(root: PathBuf, answer_time: Duration, retry_time: Duration) -> Autosaver {
+    pub(crate) fn start(root: PathBuf, answer_time: Duration, retry_time: Duration) -> Autosaver {
         let (tx, rx) = channel();
         let failure = Arc::new(Mutex::new(None));
         let worked = Arc::new(AtomicBool::new(false));
@@ -1221,6 +1223,13 @@ impl Autosaver {
     pub fn write_plan(&self, session: Arc<Session>, origin: Option<String>, recording: Option<Recording>, stopped: bool) {
         self.handed.fetch_add(1, Ordering::Relaxed);
         self.send(Job::Write(session, origin, recording.map(|r| (r, stopped))));
+    }
+
+    /// [`Self::write`], but after a write that failed it doesn't try again at once: the next try, which comes by itself,
+    /// writes `session`.
+    pub(crate) fn write_next(&self, session: Arc<Session>, origin: Option<String>) {
+        self.handed.fetch_add(1, Ordering::Relaxed);
+        self.send(Job::WriteNext(session, origin));
     }
 
     /// The plugins of `session` are asked for their settings from now on. When one takes too long, the session is written
@@ -1365,6 +1374,10 @@ impl Writer {
                     self.pending = Some(Snapshot { session, origin, recording, unanswered: None });
                     self.written = Ok(());
                     self.retry = None;
+                }
+                Ok(Job::WriteNext(session, origin)) => {
+                    self.received += 1;
+                    self.pending = Some(Snapshot { session, origin, recording: None, unanswered: None });
                 }
                 Ok(Job::Watch(reading)) => self.reading = Some((reading, None)),
                 Ok(Job::Flush(reply)) => {
