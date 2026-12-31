@@ -183,14 +183,23 @@ fn capture(path: &Path) -> Option<craft_media_catalog::ManagedWave> {
     craft_media_catalog::ManagedWave::from_capture(path)
 }
 
-/// Whether `src` plays the take recorded at `path` under the name it got in its Media Folder.
-pub(crate) fn plays_take(src: &soundcraft_model::Source, path: &Path) -> bool {
+/// Whether `src` is the take recorded at `path` in a Media Folder, by the identity the recording got
+/// before it began: `src` plays it under the name it was published under there, or keeps its audio
+/// with the session because it couldn't be published ([`recording_identity`]).
+pub(crate) fn is_take(src: &soundcraft_model::Source, path: &Path) -> bool {
+    let recorded = recording_identity(path);
+    recorded.is_some() && (src.media_identity == recorded || src.original_media_identity == recorded)
+}
+
+/// The identity of the recording at `path`, when it is one in a Media Folder. A source that keeps the
+/// audio of a take that couldn't be published there holds it as its original's.
+fn recording_identity(path: &Path) -> Option<soundcraft_model::MediaIdentity> {
     #[cfg(any(unix, windows))]
-    return capture(path).is_some_and(|wave| src.media_identity == Some(soundcraft_model::MediaIdentity::BroadcastWave(wave.umid())));
+    return capture(path).map(|wave| soundcraft_model::MediaIdentity::BroadcastWave(wave.umid()));
     #[cfg(not(any(unix, windows)))]
     {
-        let _ = (src, path);
-        false
+        let _ = path;
+        None
     }
 }
 
@@ -1026,8 +1035,9 @@ fn place_take(
             x.time_reference = stamp.time_reference;
             // (whole, also where it holds a dot: recovery looks for it)
             x.name.clone_from(&name);
-            if let Some(link) = file.link {
-                link.attach(x);
+            match file.link {
+                Some(link) => link.attach(x),
+                None => x.original_media_identity = recording_identity(&file.recorded),
             }
         }
         sources.push((src, name, span));
@@ -1350,8 +1360,9 @@ fn place_loop_takes(
                 x.name = f.name;
                 x.unsaved = f.unsaved;
                 x.time_reference = stamp.time_reference;
-                if let Some(link) = f.link {
-                    link.attach(x);
+                match f.link {
+                    Some(link) => link.attach(x),
+                    None => x.original_media_identity = recording_identity(&f.recorded),
                 }
             }
             placed.push((f.recorded, src));
