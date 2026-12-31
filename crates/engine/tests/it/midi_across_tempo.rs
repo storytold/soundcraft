@@ -980,3 +980,24 @@ fn unloop_keeps_the_halves_of_a_copy_that_was_split_before_the_tempo_changed() {
         }
     }
 }
+
+/// When the tempo changes after a clip of a loop was split, the pieces can have notes past their ends, or be longer in beats than
+/// each other. Unloop still leaves both, whatever is selected.
+#[test]
+fn unloop_leaves_the_pieces_of_a_split_clip_when_the_tempo_changes_after_the_split() {
+    for (split, bpm, from) in [(5, 60, 0), (5, 60, 4), (5, 60, 5), (5, 240, 5), (1, 60, 2)] {
+        for picked in [0..1, 1..2, 2..3, 3..4, 0..4] {
+            let (mut e, [first, _]) = two_bars(false);
+            e.execute("clip.loop", &json!({"clip": first, "count": 3})).unwrap();
+            e.execute("edit.separate", &json!({"tracks": ["Keys"], "at": split * SECOND})).unwrap();
+            e.execute("event.tempo", &json!({"bpm": bpm, "at": from * SECOND})).unwrap();
+            let all = clips(&e, 0);
+            let pieces: Vec<_> = all.iter().filter(|c| c.length == SECOND).cloned().collect();
+            assert!(all.len() == 4 && pieces.len() == 2);
+            let ids: Vec<_> = all[picked.clone()].iter().map(|c| c.id).collect();
+            let _ = e.execute("clip.unloop", &json!({"clips": ids}));
+            let left: Vec<_> = clips(&e, 0).into_iter().filter(|c| c.length == SECOND).collect();
+            assert_eq!(left, pieces, "split at {split} s, {bpm} bpm from {from} s, clips {picked:?} selected");
+        }
+    }
+}
