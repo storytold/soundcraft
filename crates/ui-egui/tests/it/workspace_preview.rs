@@ -247,8 +247,9 @@ fn the_list_stays_in_order_when_the_person_goes_on_after_a_script() {
     let known = |h: &Harness<'_, SoundApp>, name: &str| {
         h.get_by_role_and_label(Role::ListBoxOption, name).accesskit_node().description().is_some_and(|d| d.contains("8 k"))
     };
-    let in_order = |h: &Harness<'_, SoundApp>| known(h, "Keys.wav") && known(h, "Bass.wav") && row_top(h, "Keys.wav") < row_top(h, "Bass.wav");
-    until(&mut h, in_order);
+    let in_order = |h: &Harness<'_, SoundApp>| row_top(h, "Keys.wav") < row_top(h, "Bass.wav");
+    let described = |h: &Harness<'_, SoundApp>| known(h, "Keys.wav") && known(h, "Bass.wav");
+    until(&mut h, |h| described(h) && in_order(h));
     click(&mut h, Role::ListBoxOption, "Bass.wav");
     until(&mut h, waveform_ready);
     let agent = AutomationRoots::new(&[dir.path()], &[]).unwrap();
@@ -257,17 +258,23 @@ fn the_list_stays_in_order_when_the_person_goes_on_after_a_script() {
         file_access::confine(roots.as_ref(), || h.state_mut().run("ui.set", serde_json::json!({"workspace_volume": -6.0}))).unwrap();
         if reads_anew {
             h.run_steps(1);
-            until(&mut h, |h| in_order(h) && waveform_ready(h));
+            until(&mut h, |h| described(h) && in_order(h) && waveform_ready(h));
         }
         for _ in 0..3 {
             h.run_steps(1);
-            assert!(in_order(&h) && waveform_ready(&h), "after the script");
+            assert!(described(&h) && in_order(&h) && waveform_ready(&h), "after the script");
         }
         h.get_by_role_and_label(Role::ListBoxOption, "Keys.wav").click();
+        // After a takeover the files are read again: until then the rows keep their places, without details.
         for _ in 0..3 {
             h.run_steps(1);
-            assert!(in_order(&h), "after the person's click");
+            assert!(row_top(&h, "Keys.wav") < row_top(&h, "Bass.wav"), "after the person's click");
         }
+        // Both descriptions must return under the person's scope.
+        until(&mut h, |h| {
+            assert!(in_order(h), "while the descriptions reload");
+            described(h)
+        });
         click(&mut h, Role::ListBoxOption, "Bass.wav");
         until(&mut h, waveform_ready);
     }
@@ -467,4 +474,59 @@ fn the_window_keeps_its_size() {
     for (role, name) in [(Role::Button, "Preview"), (Role::Button, "Loop"), (Role::Button, "Auto Play"), (Role::Slider, "Volume")] {
         assert!(narrow.contains_rect(h.get_by_role_and_label(role, name).rect()), "{name}");
     }
+}
+
+#[test]
+fn a_folder_kept_as_a_favorite_is_one_click_away() {
+    let (mut h, dir) = workspace(4);
+    let before = serde_json::to_value(&h.state().ui).unwrap();
+    click(&mut h, Role::Button, "Favorite folder");
+    assert_eq!(h.state().ui.workspace_favorites, [dir.path()]);
+    soundcraft_ui_egui::panels::windows::recall_configuration(h.state_mut(), &before).unwrap();
+    h.run_steps(2);
+    assert_eq!(h.state().ui.workspace_favorites, [dir.path()], "a window configuration from before doesn't take it away");
+    h.get_by_role_and_label(Role::ListBoxOption, "Drums, folder").focus();
+    h.run_steps(2);
+    press(&mut h, Key::Home);
+    press(&mut h, Key::Enter);
+    assert_eq!(std::path::Path::new(&h.state().ui.workspace_dir), dir.path().join("Drums"));
+    let name = dir.path().file_name().unwrap().to_str().unwrap().to_owned();
+    click(&mut h, Role::Button, &name);
+    assert_eq!(std::path::Path::new(&h.state().ui.workspace_dir), dir.path());
+    until(&mut h, |h| h.query_by_role_and_label(Role::ListBoxOption, "Bass.wav").is_some());
+    click(&mut h, Role::Button, "Favorite folder");
+    assert!(h.state().ui.workspace_favorites.is_empty() && h.query_by_role_and_label(Role::Button, &name).is_none());
+}
+
+/// A new favorite is saved at once, as a new recent session is, and not only when the app is closed.
+#[test]
+fn a_new_favorite_is_saved_at_once() {
+    let (mut h, _dir) = workspace(1);
+    h.state_mut().take_recent_changed();
+    click(&mut h, Role::Button, "Favorite folder");
+    assert_eq!(h.state().ui.workspace_favorites.len(), 1);
+    assert!(h.state_mut().take_recent_changed());
+}
+
+/// Going to a favorite opens nothing of the folder that is left, and the list there takes the keyboard.
+#[test]
+fn a_favorite_opens_nothing_of_the_folder_before() {
+    let (mut h, dir) = workspace(1);
+    std::fs::copy(dir.path().join("Bass.wav"), dir.path().join("Drums/Kick.wav")).unwrap();
+    click(&mut h, Role::Button, "Favorite folder");
+    click(&mut h, Role::ListBoxOption, "Drums, folder");
+    press(&mut h, Key::Enter);
+    until(&mut h, |h| h.query_by_role_and_label(Role::ListBoxOption, "Kick.wav").is_some());
+    let tracks = h.state().engine.session().tracks.len();
+    let name = dir.path().file_name().unwrap().to_str().unwrap();
+    h.get_by_role_and_label(Role::Button, name).focus();
+    h.run_steps(2);
+    press(&mut h, Key::Enter);
+    until(&mut h, |h| h.query_by_role_and_label(Role::ListBoxOption, "Bass.wav").is_some());
+    for _ in 0..50 {
+        h.run_steps(1);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(h.state().engine.session().tracks.len(), tracks, "{}", h.state().ui.status);
+    assert_eq!(focused_name(&h).as_deref(), Some("Drums, folder"));
 }
