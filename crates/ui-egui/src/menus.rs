@@ -1420,6 +1420,7 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
             }
             let mut snap = app.ui.clone();
             snap.configurations.clear();
+            snap.loopback_profile = None;
             snap.docking_version = crate::docking::LAYOUT_VERSION;
             let v = serde_json::to_value(&snap).unwrap_or_default();
             if id == "window.config_update" && !app.ui.configurations.is_empty() {
@@ -1575,6 +1576,9 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
                 Some(other) => return Some(Err(format!("`value` must be true or false, not {other}"))),
             }
             json!({"value": app.ui.loop_record_new_playlists})
+        }
+        "ui.set" if p.get("loopback_profile").is_some() => {
+            return Some(Err("Save a measured loopback profile through ui.audio_device.".into()));
         }
         "ui.set" => match serde_json::to_value(&app.ui) {
             Ok(mut cur) => {

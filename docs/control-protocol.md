@@ -329,6 +329,68 @@ turns out not to be audio, or damaged, the preview ends and the status line says
 online (OneDrive, iCloud) is downloaded by playing it; with `"download": false` (true or false, nothing else) it is left alone instead,
 as Auto Play does.
 
+## Measure a line loopback
+
+**Setup › Playback Engine › Measure loopback latency** measures the interval between
+delivering a test signal to the output callback and receiving it back at the input
+callback. The result includes device queues and driver timing. It is a diagnostic.
+SoundCraft already places takes using stream timing and Record offset. Applying the
+whole round trip again would count some delays twice.
+
+1. Stop playback and recording. Disarm tracks and turn off input monitoring, including
+   direct monitoring on the interface. Disconnect speakers and headphones. Turn off
+   phantom power. Connect one line output to a line input with a suitable cable.
+2. Select and open the intended devices. **Window › Tuner** keeps the input open
+   without arming a track. Keep it open while measuring. Use matching sample rates
+   from 44.1 to 192 kHz and stable buffers of 16 to 8,192 frames. Choose
+   individual devices with stable IDs. A fallback or aggregate device cannot
+   establish which physical channels a saved profile describes.
+3. Select the physical input and output channels, numbered from one. Check the
+   devices and levels. Confirm the cable and channels, then choose **Send three
+   test pulses at −30 dBFS**. The pulses go to the selected channel of the main
+   device, outside the session mix. No recording or file is made. Finish or
+   cancel the measurement before starting a take.
+4. Inspect the median in samples and milliseconds, the spread of the three
+   readings and the weakest signal match. The percentage measures similarity to
+   the sent signal. A fixed delay in delivering audio can shift all three readings
+   equally, even with a 100% match and zero spread.
+   Save the profile to replace this computer's last reading, or discard it.
+
+The input is kept in memory for about two seconds. A missing return, clipping,
+a second distinct match, inconsistent polarity or more than 1 ms of spread
+prevents saving. A quieter echo can still match the shape of the signal.
+Only readings from 0 to 400 ms are accepted. That covers an 8,192-frame
+buffer in each direction at 44.1 kHz.
+Peaks within two samples of the strongest match count as one return.
+A stream error, buffer change or a three-second timeout also stops the
+measurement. Recheck after changing clocks, cables or monitoring. A profile only
+matches the same systems, device IDs, rates, channel counts, selected channels
+and buffer configuration. It lives in the local settings, outside the song.
+It never changes recorded audio, Record offset, track timing or compensation.
+
+### Query or measure from an open window
+
+The open-window CLI and MCP can call `ui.audio_device`. The following query
+does not open a device or send sound.
+
+```sh
+soundcraft-cli app --port "$PORT" ui.audio_device '{"loopback":{"action":"status","input":1,"output":2}}'
+```
+
+A ready pair has a `route` and a null `unavailable`. Check the route with the
+operator. Only after physical setup and permission, pass that exact object as
+`route` in a `loopback` request with `action` set to `start` and `confirm` set to
+`true`. Poll `status` until `measuring` is false, then inspect `measurement` or
+`error`. The three `readings`, their median `samples` and their `spread` are in
+sample frames. `correlation` is the weakest absolute match from 0 to 1.
+`inverted` indicates a consistent polarity reversal. `profile_matches` compares
+the saved profile with the chosen device settings and channels.
+
+Send `{"loopback":{"action":"save"}}` to save the reading or
+`{"loopback":{"action":"cancel"}}` to stop or discard. A failed attempt leaves
+the saved profile intact. Each request is separate from device and offset edits.
+A headless engine has no open device pair.
+
 ## MIDI output
 
 MIDI and instrument tracks play their clips to one MIDI output port and channel each

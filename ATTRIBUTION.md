@@ -24,6 +24,10 @@ The CLI test `run_imports_a_midi_file_and_bounces_audible_wav` in
 runtime. The SoundCraft contributors encoded a single quarter-note middle C by hand in format 0
 (MIT OR Apache-2.0).
 
+The loopback measurement and its tests use three original binary sequences generated
+by the SoundCraft contributors in `crates/playback/src/loopback/measure.rs` from a
+fixed seed (MIT OR Apache-2.0). No recording is bundled.
+
 ## Fonts
 
 Interface text draws in Inter Regular and SemiBold (The Inter Project Authors, OFL-1.1), subsets that
@@ -89,6 +93,11 @@ CleanQ, the 24-band dynamic EQ (`crates/dsp/src/plugins/cleanq.rs`, `crates/dsp/
 `crates/ui-egui/src/panels/cleanq_editor.rs` and `crates/ui-egui/src/panels/cleanq_editor/`), is
 @s0lidr0ck's own work. They wrote it in their own repository, s0lidr0ck/FreeDAWm (at `fbe3471`), and
 contribute it here under Apache-2.0 OR MIT. It is not taken from another product.
+
+Drum Kit (`crates/dsp/src/plugins/drum_kit.rs`) is ported, with changes, from the drum machine
+instrument by @s0lidr0ck in https://github.com/s0lidr0ck/FreeDAWm (at `63d967bd`), MIT OR
+Apache-2.0. Copyright (c) 2026 FireStation (the FreeDAWm owner) and the FreeDAWm contributors. No
+samples are included.
 
 ## FreeBSD audio
 

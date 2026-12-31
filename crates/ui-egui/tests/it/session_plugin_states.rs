@@ -2,7 +2,7 @@
 
 use serde_json::json;
 use soundcraft_engine::Engine;
-use soundcraft_engine::autosave::{Autosaver, leftovers, recover};
+use soundcraft_engine::autosave::{Autosaver, recover};
 use soundcraft_model::{AutoParam, Insert, b64};
 use soundcraft_playback::Player;
 use soundcraft_ui_egui::{Services, SoundApp};
@@ -97,7 +97,7 @@ fn a_session_recovered_after_another_was_open_keeps_its_plugin_settings() {
     Autosaver::new(autosaves.clone()).write(lost.session_arc(), None, None);
     app.run("session.open", json!({"path": first})).unwrap();
     next_frame(&app);
-    app.recover(&leftovers(&autosaves)[0]);
+    crate::unsaved_work::recover_in(&mut app, &autosaves);
     app.capture_plugin_states();
     assert_eq!(stored(&app), Some(gain_state(1.5)), "{}", app.ui.status);
     let _ = std::fs::remove_dir_all(&dir);
@@ -773,7 +773,7 @@ fn a_plugin_that_cannot_be_loaded_keeps_its_settings() {
     let autosaves = dir.join("Autosave");
     Autosaver::new(autosaves.clone()).write(app.engine.session_arc(), Some(path), None);
     let mut recovered = Engine::default();
-    recover(&mut recovered, &leftovers(&autosaves)[0]).unwrap();
+    crate::unsaved_work::recover_with(&autosaves, |left| recover(&mut recovered, left).map(|_| ()).map_err(|e| e.to_string()));
     for (what, e) in [("saved", saved), ("recovered", recovered)] {
         let track = &e.session().tracks[0];
         for (place, found) in [("insert", &track.mixer.inserts[1]), ("instrument", &track.instrument)] {
