@@ -154,6 +154,8 @@ struct Lane {
     present: bool,
     out: bool,
     fade: Fade,
+    /// How much of the span the fade takes (see [`FadeEditor::share`]).
+    share: f32,
     clip: Option<ClipId>,
     fill: Color32,
     line: Color32,
@@ -164,8 +166,15 @@ struct Lane {
 impl Lane {
     /// Gain at `u` (0..1) along the span.
     fn gain(&self, u: f32) -> f32 {
-        self.fade.gain(if self.out { 1.0 - u } else { u })
+        gain_along(self.fade, self.out, self.share, u)
     }
+}
+
+/// Gain of `fade` at `u` (0..1) along the span, as playback applies it: a fade in starts with the span and a fade out
+/// ends with it, each over its `share` of the span, and the clip plays at full level outside its fade.
+fn gain_along(fade: Fade, out: bool, share: f32, u: f32) -> f32 {
+    let from_edge = if out { 1.0 - u } else { u };
+    if from_edge < share { fade.gain(from_edge / share) } else { 1.0 }
 }
 
 /// The graph: gain 0..1 up the side, the span of the fade across. Out is amber, in turquoise. Drawn from the dialog's
@@ -181,8 +190,26 @@ fn plot(ui: &mut Ui, ed: &FadeEditor, s: &Session, width: f32) {
     let lanes = view == View::Lanes;
     let cy = |share: f32| if lanes { r.min.y + r.height() * share } else { r.center().y };
     let sides = [
-        Lane { present: kind != Kind::In, out: true, fade: set.output.fade(), clip: ed.a, fill: tn.fill[0], line: tn.line[0], cy: cy(0.25) },
-        Lane { present: kind != Kind::Out, out: false, fade: set.input.fade(), clip: ed.b, fill: tn.fill[1], line: tn.line[1], cy: cy(0.75) },
+        Lane {
+            present: kind != Kind::In,
+            out: true,
+            fade: set.output.fade(),
+            share: ed.share(true),
+            clip: ed.a,
+            fill: tn.fill[0],
+            line: tn.line[0],
+            cy: cy(0.25),
+        },
+        Lane {
+            present: kind != Kind::Out,
+            out: false,
+            fade: set.input.fade(),
+            share: ed.share(false),
+            clip: ed.b,
+            fill: tn.fill[1],
+            line: tn.line[1],
+            cy: cy(0.75),
+        },
     ];
     let (lo, hi) = (r.max.y - 8.0, r.min.y + 8.0);
     let cols = ((r.width() / 2.0) as usize).clamp(32, 400);
@@ -359,11 +386,41 @@ fn menu_row(ui: &mut Ui, shape: FadeShape, out: bool) -> Response {
 
 #[cfg(test)]
 mod tests {
-    use super::column_peaks;
+    use super::{column_peaks, gain_along};
+    use crate::dialogs::FadeTarget;
+    use crate::fade_dialog::FadeEditor;
     use craft_audio::AudioBuffer;
-    use soundcraft_model::{ChannelFormat, Clip, Session, SourceAudio, SourceId, TrackKind};
+    use soundcraft_model::{ChannelFormat, Clip, Fade, FadeShape, Session, SourceAudio, SourceId, TrackKind};
     use soundcraft_time::Range;
     use std::sync::Arc;
+
+    #[test]
+    fn the_plotted_gains_are_the_ones_playback_applies_when_the_fades_are_not_as_long_as_the_overlap() {
+        // A 0..1200 and B 1000..3000 overlap over 200, with fades of other lengths: longer, shorter, as long, or none.
+        for (out_len, in_len) in [(500, 50), (50, 500), (200, 200), (0, 200), (200, 0)] {
+            for shape in [FadeShape::Linear, FadeShape::EqualPower] {
+                let mut s = Session::default();
+                let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+                let (a, b) = (s.new_clip_id(), s.new_clip_id());
+                let (mut ca, mut cb) = (Clip::audio(a, "a", SourceId(1), 0, 0, 1200), Clip::audio(b, "b", SourceId(1), 0, 1000, 2000));
+                ca.fade_out = Fade { len: out_len, shape, curvature: 0.0 };
+                cb.fade_in = Fade { len: in_len, shape, curvature: 0.0 };
+                if let Some(pl) = s.track_mut(t).and_then(|t| t.playlist_mut()) {
+                    pl.clips = vec![ca.clone(), cb.clone()];
+                }
+                let ed = FadeEditor::for_target(&s, FadeTarget::Crossfade { later: b }).expect("a crossfade");
+                let set = ed.shown();
+                for at in (0..200).step_by(10) {
+                    let u = at as f32 / 200.0;
+                    let plotted = [gain_along(set.output.fade(), true, ed.share(true), u), gain_along(set.input.fade(), false, ed.share(false), u)];
+                    let played = [ca.gain_at(1000 + at), cb.gain_at(at)];
+                    for (side, (x, y)) in ["out", "in"].iter().zip(plotted.iter().zip(&played)) {
+                        assert!((x - y).abs() < 1e-4, "{side} {out_len}/{in_len} {shape:?} at {at}: drawn {x}, played {y}");
+                    }
+                }
+            }
+        }
+    }
 
     const COLS: usize = 20;
     const BURST: usize = 32;

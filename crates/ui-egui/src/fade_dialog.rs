@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use soundcraft_engine::Engine;
 use soundcraft_engine::edit::{FadeSpot, fade_spots};
 use soundcraft_model::{Fade, FadeShape, Session, TrackId};
-use soundcraft_time::Range;
+use soundcraft_time::{Range, Samples};
 
 /// Which fade a dialog is about.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -245,6 +245,9 @@ pub struct FadeEditor {
     pub(crate) a: Option<soundcraft_model::ClipId>,
     pub(crate) b: Option<soundcraft_model::ClipId>,
     pub(crate) span: Range,
+    /// How long the outgoing and the incoming fade were when the dialog opened: not always as long as the span, which for
+    /// a crossfade is the overlap.
+    lens: (Samples, Samples),
     pub(crate) now: Settings,
     original: Settings,
     pub(crate) compare: bool,
@@ -255,7 +258,19 @@ pub struct FadeEditor {
 impl FadeEditor {
     fn new(target: FadeTarget, span: Range, (a, b): (Option<soundcraft_model::ClipId>, Option<soundcraft_model::ClipId>), now: Settings) -> Self {
         let now = if matches!(target, FadeTarget::Crossfade { .. }) { now.linked() } else { now };
-        FadeEditor { target, selection: None, a, b, span, now, original: now, compare: false, view: View::Lanes, zoom: 1.0 }
+        FadeEditor {
+            target,
+            selection: None,
+            a,
+            b,
+            span,
+            lens: (span.len(), span.len()),
+            now,
+            original: now,
+            compare: false,
+            view: View::Lanes,
+            zoom: 1.0,
+        }
     }
 
     /// The dialog for the fade or crossfade `target` aims at, open on what it has now. None when the clips are gone.
@@ -276,12 +291,14 @@ impl FadeEditor {
                 let (track, b) = s.find_clip(later)?;
                 let a = crate::edit_window::crossfade_partner(s.track(track)?, b).filter(|a| a.end() <= b.end())?;
                 let (input, output) = (Side::of(b.fade_in), Side::of(a.fade_out));
-                Some(FadeEditor::new(
+                let mut editor = FadeEditor::new(
                     target,
                     Range::new(b.start, a.end()),
                     (Some(a.id), Some(later)),
                     Settings { input, output, link: infer_link(b.fade_in, a.fade_out) },
-                ))
+                );
+                editor.lens = (a.fade_out.len, b.fade_in.len);
+                Some(editor)
             }
         }
     }
@@ -351,7 +368,24 @@ impl FadeEditor {
         self.now = self.now.with(kind, if self.selection.is_some() { stored.unbent() } else { stored });
     }
 
-    /// The command OK runs, or None when there is nothing to change.
+    /// How much of the graph's span the outgoing (`out`) or the incoming fade takes: 1 when it is as long as the span,
+    /// more when it is longer. A side that opened without a fade has none (0) until a setting changes: OK then gives it one
+    /// over the whole span.
+    pub(crate) fn share(&self, out: bool) -> f32 {
+        let (len, span) = (if out { self.lens.0 } else { self.lens.1 }, self.span.len());
+        if len <= 0 {
+            return if self.as_opened(self.shown()) { 0.0 } else { 1.0 };
+        }
+        len as f32 / span.max(1) as f32
+    }
+
+    /// Whether both fades of `set` are the ones the dialog opened with.
+    fn as_opened(&self, set: Settings) -> bool {
+        (set.input, set.output) == (self.original.input, self.original.output)
+    }
+
+    /// The command OK runs, or None when there is nothing to change. On fades that exist it only changes what the dialog
+    /// changed: a fade edited on the timeline since the dialog opened keeps that edit unless its side was changed here.
     pub fn command(&self, s: &Session) -> Option<(String, Value)> {
         let (kind, now) = (self.kind(), self.now);
         let (input, output) = (now.input.fade(), now.output.fade());
@@ -371,6 +405,10 @@ impl FadeEditor {
             }
             return Some(("edit.fades_create".into(), params));
         }
+        if self.as_opened(now) {
+            return None;
+        }
+        let opened = self.original;
         let same = |old: Fade, new: Fade| old.len > 0 && old.shape == new.shape && old.curvature == new.curvature;
         let params = match self.target {
             FadeTarget::Single { clip, fade_in } => {
@@ -384,6 +422,9 @@ impl FadeEditor {
             FadeTarget::Crossfade { later } => {
                 let (track, b) = s.find_clip(later)?;
                 let a = crate::edit_window::crossfade_partner(s.track(track)?, b).filter(|a| a.end() <= b.end())?;
+                // A side the dialog left as it opened is the fade the clip has now.
+                let input = if now.input == opened.input { b.fade_in } else { input };
+                let output = if now.output == opened.output { a.fade_out } else { output };
                 // Another earlier clip since the dialog opened: its fade-out is not the one the dialog shows.
                 if self.a != Some(a.id) || (same(b.fade_in, input) && same(a.fade_out, output)) {
                     return None;
@@ -794,6 +835,24 @@ mod tests {
             let (key, other) = if fade_in { ("in_curvature", "out_curvature") } else { ("out_curvature", "in_curvature") };
             assert_eq!((p.get(key), p.get(other), p.get("curvature")), (Some(&json!(0.0)), None, None), "{fade_in}");
         }
+    }
+
+    #[test]
+    fn a_side_the_dialog_did_not_change_keeps_what_the_timeline_did_to_it_since() {
+        // The dialog opens on two Linear fades. Then the fade-out is bent on the timeline.
+        let (mut s, a, b) = crossfade_session();
+        let mut ed = FadeEditor::for_target(&s, FadeTarget::Crossfade { later: b }).unwrap();
+        if let Some(c) = s.find_clip_mut(a) {
+            (c.fade_out.shape, c.fade_out.curvature) = (FadeShape::SCurve, 0.6);
+        }
+        assert_eq!(ed.command(&s), None, "untouched");
+        // Only the link: still the settings it opened with, on both sides.
+        ed.now.link = Link::None;
+        assert_eq!(ed.command(&s), None, "only the link");
+        // Fade in alone changes: the fade-out keeps its shape, and its bend, as no curvature is given for it.
+        ed.now.input = Side { shape: Shape::Preset(FadeShape::Exponential), ..Side::FACTORY };
+        let (_, p) = ed.command(&s).unwrap();
+        assert_eq!(p, json!({"clip": b.0, "side": "crossfade", "in_shape": "Exponential", "out_shape": "S-Curve", "in_curvature": 0.0}));
     }
 
     #[test]

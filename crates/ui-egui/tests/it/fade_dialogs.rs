@@ -307,6 +307,20 @@ fn enter_is_ok_and_ok_without_a_change_does_nothing() {
     assert_eq!(r.steps(), steps + 1);
 }
 
+#[test]
+fn ok_on_an_untouched_dialog_keeps_a_bend_made_on_the_timeline_while_it_was_open() {
+    let (mut r, ids) = Rig::new("grabber", &[(0, 2 * SEC, Some(FadeShape::EqualPower), None)]);
+    r.open(FadeTarget::Single { clip: ids[0], fade_in: true });
+    // The same fade of the same length, bent since the dialog opened.
+    r.app_mut_bend(ids[0], 0.35);
+    r.frames(2);
+    let (before, steps) = (r.app().engine.session().clone(), r.steps());
+    r.ok();
+    assert!(r.app().dialogs.open.is_none());
+    assert_eq!(r.clip(ids[0]).fade_in, Fade { curvature: 0.35, ..shaped(FadeShape::EqualPower) }, "the later bend stays");
+    assert_eq!((r.app().engine.session(), r.steps()), (&before, steps), "no undo step");
+}
+
 impl Rig {
     fn app_mut_bend(&mut self, clip: ClipId, curvature: f32) {
         self.h.state_mut().engine.session_mut().find_clip_mut(clip).unwrap().fade_in.curvature = curvature;
