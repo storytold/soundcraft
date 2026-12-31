@@ -679,6 +679,29 @@ fn a_shorter_track_header_folds_its_controls_together() {
     }
 }
 
+/// The playlists stay in reach where a short track's keys take the place of the Playlists button.
+#[test]
+fn a_tracks_playlists_can_be_picked_at_every_height() {
+    for height in ["micro", "mini", "small", "medium"] {
+        let (mut h, id, _) = harness("Kick", height, "view.edit_io");
+        for (command, params) in [("playlist_new", json!({"track": id.0})), ("playlist_select", json!({"track": id.0, "index": 0}))] {
+            h.state_mut().run(&format!("track.{command}"), params).unwrap();
+        }
+        for _ in 0..4 {
+            step(&mut h);
+        }
+        let options = h.get_by_label("Track options for Kick").rect().center();
+        click(&mut h, options);
+        let playlists = h.get_by_role_and_label(Role::Button, "Playlists").rect().center();
+        click(&mut h, playlists);
+        assert_eq!(kick(&h).active_playlist, 0, "{height}");
+        let second = kick(&h).playlists[1].name.clone();
+        let choice = h.get_by_label(&second).rect().center();
+        click(&mut h, choice);
+        assert_eq!(kick(&h).active_playlist, 1, "{height}");
+    }
+}
+
 #[test]
 fn small_edit_io_keeps_routes_and_readouts_usable() {
     for height in ["small", "medium"] {

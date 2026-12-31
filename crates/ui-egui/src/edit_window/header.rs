@@ -478,26 +478,30 @@ fn playlist_menu(app: &mut SoundApp, ui: &mut Ui, track: &Track, head: Rect, hea
     ui.painter().rect_filled(pl_r, 1.5, shade(head_bg, if presp.hovered() { hovered } else { rest }));
     arrow(ui.painter(), pos2(pl_r.center().x, pl_r.min.y + 5.75), true, t.text);
     show_focus(ui.painter(), pl_r, &presp);
-    egui::Popup::menu(&presp.on_hover_text(crate::localization::text("Playlists"))).show(|ui| {
-        // Greyed out while a pass makes them wait for the take, as in the Track menu.
-        let free = |app: &SoundApp, cmd: &str| !app.engine.blocked_while_recording(cmd);
-        if ui.add_enabled(free(app, "track.playlist_new"), crate::controls::Action::new(crate::localization::text("New..."))).clicked() {
-            let _ = app.run("track.playlist_new", json!({"track": id.0}));
+    egui::Popup::menu(&presp.on_hover_text(crate::localization::text("Playlists"))).show(|ui| playlist_items(app, ui, track));
+}
+
+/// The items of the Playlists menu, also in the track options, where the shortest tracks have them.
+pub(super) fn playlist_items(app: &mut SoundApp, ui: &mut Ui, track: &Track) {
+    let id = track.id;
+    // Greyed out while a pass makes them wait for the take, as in the Track menu.
+    let free = |app: &SoundApp, cmd: &str| !app.engine.blocked_while_recording(cmd);
+    if ui.add_enabled(free(app, "track.playlist_new"), crate::controls::Action::new(crate::localization::text("New..."))).clicked() {
+        let _ = app.run("track.playlist_new", json!({"track": id.0}));
+    }
+    if ui.add_enabled(free(app, "track.playlist_duplicate"), crate::controls::Action::new(crate::localization::text("Duplicate..."))).clicked() {
+        let _ = app.run("track.playlist_duplicate", json!({"track": id.0}));
+    }
+    if ui.action(crate::localization::text("Delete Unused...")).clicked() && !app.dialogs.open_delete_playlists(&app.engine, &[id]) {
+        crate::dialogs::delete_playlists::say_none(app);
+    }
+    ui.rule();
+    let select = free(app, "track.playlist_select");
+    for (i, p) in track.playlists.iter().enumerate() {
+        if ui.add_enabled(select, crate::controls::Action::choice(i == track.active_playlist, &p.name)).clicked() {
+            let _ = app.run("track.playlist_select", json!({"track": id.0, "index": i}));
         }
-        if ui.add_enabled(free(app, "track.playlist_duplicate"), crate::controls::Action::new(crate::localization::text("Duplicate..."))).clicked() {
-            let _ = app.run("track.playlist_duplicate", json!({"track": id.0}));
-        }
-        if ui.action(crate::localization::text("Delete Unused...")).clicked() && !app.dialogs.open_delete_playlists(&app.engine, &[id]) {
-            crate::dialogs::delete_playlists::say_none(app);
-        }
-        ui.rule();
-        let select = free(app, "track.playlist_select");
-        for (i, p) in track.playlists.iter().enumerate() {
-            if ui.add_enabled(select, crate::controls::Action::choice(i == track.active_playlist, &p.name)).clicked() {
-                let _ = app.run("track.playlist_select", json!({"track": id.0, "index": i}));
-            }
-        }
-    });
+    }
 }
 
 /// Record, input, solo and mute keys.
@@ -787,6 +791,11 @@ pub(super) fn focus_ring_on(bgs: &[Color32], t: &Tokens) -> Color32 {
         return t.accent;
     }
     outline_on(bgs, t)
+}
+
+/// The colour of the marks that show where a dragged track, file or clip lands, on the headers and the lanes.
+pub(crate) fn drop_mark(t: &Tokens) -> Color32 {
+    focus_ring_on(&[t.track_head, t.playlist_bg], t)
 }
 
 /// WCAG contrast ratio between two opaque colours (1 = identical, 21 = black on white), as craft-theme measures it.

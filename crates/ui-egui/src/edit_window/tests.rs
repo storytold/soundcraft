@@ -6590,6 +6590,11 @@ fn the_playback_line_is_set_apart_from_the_insertion_point_in_both_themes() {
 
 /// The colour `overlay` gives the full-height playback line (width 1.5) in this transport state.
 fn playback_line_colour(recording: bool) -> Option<Color32> {
+    line_colours(recording).into_iter().find(|(width, _)| *width == 1.5).map(|(_, colour)| colour)
+}
+
+/// The width and colour of each line `overlay` draws where playback is, in this transport state.
+fn line_colours(recording: bool) -> Vec<(f32, Color32)> {
     use egui::{Rect, pos2};
     let _palette = crate::theme::lock_test_palette();
     let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
@@ -6602,10 +6607,11 @@ fn playback_line_colour(recording: bool) -> Option<Color32> {
     let ctx = egui::Context::default();
     let mut output = ctx.run_ui(egui::RawInput::default(), |ui| overlay(&mut app, ui, tl, area));
     output.textures_delta.clear();
-    output.shapes.iter().find_map(|s| match &s.shape {
-        Shape::LineSegment { points, stroke } if points[0].x == 180.0 && stroke.width == 1.5 => Some(stroke.color),
+    let lines = output.shapes.iter().filter_map(|s| match &s.shape {
+        Shape::LineSegment { points, stroke } if points[0].x == 180.0 => Some((stroke.width, stroke.color)),
         _ => None,
-    })
+    });
+    lines.collect()
 }
 
 #[test]
@@ -6614,6 +6620,71 @@ fn overlay_draws_the_playback_line_neutral_and_the_record_line_red() {
     let t = Tokens::current();
     assert_eq!(playback_line_colour(false), Some(t.playback));
     assert_eq!(playback_line_colour(true), Some(t.playhead));
+}
+
+/// The red record line, or the edge it has, reads on the lanes in both themes, and the red reads on that edge.
+#[test]
+fn the_record_line_reads_on_the_lanes_in_both_themes() {
+    let _palette = crate::theme::lock_test_palette();
+    let line = |width: f32| line_colours(true).into_iter().find(|(w, _)| *w == width).map(|(_, c)| c);
+    for (name, t) in [("dark", Tokens::DARK), ("light", Tokens::LIGHT)] {
+        let edged = line(3.5).is_some();
+        let outer = if edged { t.insertion } else { t.playhead };
+        let reads = contrast(outer, t.playlist_bg);
+        assert!(reads >= 3.0, "{name}: the record line is only {reads:.2}:1 on the lanes");
+        assert!(!edged || contrast(t.playhead, outer) >= 3.0, "{name}: the red doesn't show on its edge");
+    }
+}
+
+/// The outline of the lane a file from the Clip List lands on, and the line where a dragged track lands.
+#[test]
+fn drop_marks_read_on_the_headers_and_the_lanes() {
+    let _palette = crate::theme::lock_test_palette();
+    for theme in [crate::theme::ThemeMode::Dark, crate::theme::ThemeMode::Light] {
+        let mut h = harness_with(soundcraft_engine::demo::demo_engine());
+        h.state_mut().ui.theme = theme;
+        h.run_steps(2);
+        let marks = |h: &Harness<SoundApp>| -> Vec<Color32> {
+            let wide = |s: &Shape| match s {
+                Shape::Rect(r) if r.stroke.width == 2.0 && r.rect.width() > 300.0 => Some(r.stroke.color),
+                Shape::LineSegment { points: [a, b], stroke } if stroke.width == 2.0 && b.x - a.x > 300.0 => Some(stroke.color),
+                _ => None,
+            };
+            h.output().shapes.iter().filter_map(|c| wide(&c.shape)).collect()
+        };
+        assert!(marks(&h).is_empty(), "{theme:?}: nothing is dragged yet");
+        let t = Tokens::current();
+
+        let over = lane_point(&h, 0);
+        let name = pos2(row(&h, 0).min.x + 40.0, row(&h, 0).min.y + 8.0);
+        h.hover_at(over);
+        h.drag_at(over);
+        h.step();
+        let track = row_ids(&h)[0];
+        let s = h.state().engine.session();
+        let source = s.sources.iter().find(|f| ops::source_refusal(s, f.id, track).is_none()).unwrap().id;
+        egui::DragAndDrop::set_payload(&h.ctx, crate::DragSource(source.0));
+        h.step();
+        let lane = marks(&h);
+        assert_eq!(lane.len(), 1, "{theme:?}: the lane is outlined");
+        egui::DragAndDrop::clear_payload(&h.ctx);
+        h.drop_at(over);
+        h.run_steps(2);
+
+        h.hover_at(name);
+        h.drag_at(name);
+        h.hover_at(name + vec2(0.0, 30.0));
+        h.hover_at(name + vec2(0.0, 90.0));
+        h.step();
+        let gap = marks(&h);
+        assert_eq!(gap.len(), 1, "{theme:?}: a line marks the gap");
+        for (what, mark, bg) in
+            [("lane outline", lane[0], t.playlist_bg), ("track line", gap[0], t.playlist_bg), ("track line", gap[0], t.track_head)]
+        {
+            let reads = contrast(mark, bg);
+            assert!(reads >= 3.0, "{theme:?}: the {what} is only {reads:.2}:1 on {bg:?}");
+        }
+    }
 }
 
 /// The demo session with `ruler` as its only ruler.
@@ -10286,7 +10357,7 @@ fn a_stereo_file_dragged_from_the_clip_list_lands_only_where_it_fits() {
         let is_file = |n: &egui_kittest::Node<'_>| n.accesskit_node().label().is_some_and(|l| l == "Door (2ch)");
         let from = h.get_all_by_role(Role::ListBoxOption).find(is_file).expect("the file's row").rect().center();
         let outlined = |h: &Harness<SoundApp>, i: usize| {
-            let lane = Stroke::new(2.0, Tokens::current().accent);
+            let lane = Stroke::new(2.0, drop_mark(&Tokens::current()));
             h.output().shapes.iter().any(|c| matches!(&c.shape, Shape::Rect(r) if r.stroke == lane && row(h, i).contains(r.rect.center())))
         };
         let over = |h: &Harness<SoundApp>, i: usize| pos2(timeline(h).min.x + 60.0, row(h, i).center().y);

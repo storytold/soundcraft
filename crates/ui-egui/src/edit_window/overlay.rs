@@ -97,7 +97,12 @@ pub(super) fn overlay(app: &mut SoundApp, ui: &mut Ui, tl: Rect, area: Rect) {
     }
     if app.is_playing() {
         let x = x_of(s, tl, app.position());
-        painter.line_segment([pos2(x, area.min.y), pos2(x, area.max.y)], Stroke::new(1.5, playhead_colour(&t, app.engine.transport.recording)));
+        let (ends, recording) = ([pos2(x, area.min.y), pos2(x, area.max.y)], app.engine.transport.recording);
+        if recording {
+            // The red alone doesn't stand out from the lanes.
+            painter.line_segment(ends, Stroke::new(3.5, t.insertion));
+        }
+        painter.line_segment(ends, Stroke::new(1.5, playhead_colour(&t, recording)));
     }
     // Outline of where a clip move lands (the lanes draw the clips themselves there). A copy
     // also marks each outline with a plus and shows the copy pointer, so it doesn't rest on colour.
