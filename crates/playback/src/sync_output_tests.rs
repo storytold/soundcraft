@@ -1411,6 +1411,23 @@ fn thru_follows_the_session_while_the_audio_output_is_lost() {
     assert!(got.recv_timeout(Duration::from_millis(100)).is_err(), "nothing thrus now");
 }
 
+/// The audio device went away before any track had a MIDI output: the output given then reaches
+/// the MIDI output worker that starts for it.
+#[test]
+fn a_worker_started_while_the_audio_output_is_lost_has_the_session_as_it_is_now() {
+    use soundcraft_model::{ChannelFormat, MidiOutput, TrackKind};
+    let mut s = Session::new("t", soundcraft_time::SampleRate::HZ_48000);
+    let t = s.add_track(TrackKind::Midi, ChannelFormat::Stereo, None);
+    let player = crate::Player::lost_for_tests(Arc::new(s.clone()), "Interface", false);
+    // The output played before it was lost: it had the session then.
+    player.sync_output.lock().unwrap().session = Some(Arc::new(s.clone()));
+    MidiOutput::store(&mut s.edit, t, Some(MidiOutput { device: "DIN", channel: 0 }));
+    player.update_session(Arc::new(s), &Default::default());
+    let output = player.sync_output.lock().unwrap();
+    let session = output.session.as_ref().unwrap();
+    assert_eq!(MidiOutput::of(&session.edit, t), Some(MidiOutput { device: "DIN", channel: 0 }));
+}
+
 /// An encoder that holds a note: its Stop releases it, and it counts the deliveries the worker
 /// confirms ([`SyncEncoder::delivered`]).
 struct Holding(Arc<AtomicUsize>);

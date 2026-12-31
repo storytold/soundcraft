@@ -206,10 +206,13 @@ impl Output {
         self.generation
     }
     /// The session as it is now, for MIDI Thru, while the audio output is lost and takes no
-    /// snapshot ([`Self::configure`]).
+    /// snapshot ([`Self::configure`]). A worker started later (the first MIDI output given then)
+    /// starts with it too.
     pub(crate) fn follow_session(&mut self, s: &Arc<Session>) {
-        if let Some((tx, _)) = &self.worker {
+        if self.session.is_some() {
             self.session = Some(s.clone());
+        }
+        if let Some((tx, _)) = &self.worker {
             let _ = tx.send(Update::Session(s.clone()));
         }
     }

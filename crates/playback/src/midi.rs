@@ -135,6 +135,11 @@ pub(crate) const ECHO_WINDOW_US: i64 = 20_000;
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 const SENT_KEPT: usize = 512;
 
+/// Longest a message's echo is waited for while the echoes of its output keep coming
+/// ([`ECHO_WINDOW_US`] from the echo before it): a burst of [`SENT_KEPT`] messages on a DIN line,
+/// about 1 ms each, and the window.
+const ECHO_BURST_US: i64 = 532_000;
+
 /// A fixed-size queue of stamped events for one reader and one writer at a time. Lock-free.
 struct Ring {
     stamps: Vec<AtomicI64>,
@@ -410,10 +415,13 @@ struct Sent {
 }
 
 impl Sent {
-    /// Whether the echo of a message sent `at` to the output `out` may still come at `now`.
+    /// Whether the echo of a message sent `at` to the output `out` may still come at `now`: within
+    /// [`ECHO_WINDOW_US`] of the send or of the output's last echo, and never after
+    /// [`ECHO_BURST_US`]. What was sent there before the last echo is gone ([`MidiFeed::echo_of`]),
+    /// so a chain of echoes extends only what is still on the line.
     fn expects(&self, at: i64, out: u16, now: i64) -> bool {
         let since = self.echoed.get(usize::from(out)).map_or(at, |echoed| at.max(*echoed));
-        (0..=ECHO_WINDOW_US).contains(&now.saturating_sub(since))
+        (0..=ECHO_WINDOW_US).contains(&now.saturating_sub(since)) && now.saturating_sub(at) <= ECHO_BURST_US
     }
 }
 
@@ -1120,8 +1128,9 @@ impl MidiFeed {
         if !(0..MAX_MIDI_PORTS).filter_map(|i| ports.name(u8::try_from(i).ok()?)).any(|input| same_midi_device(input, output)) {
             return;
         }
-        let now = self.now();
         let mut sent = self.thru.sent.lock().unwrap_or_else(PoisonError::into_inner);
+        // Read under the lock: an echo noted by another thread is never later than this.
+        let now = self.now();
         let out = match sent.outputs.iter().position(|o| o == output) {
             Some(i) => i,
             None => {
@@ -1143,18 +1152,17 @@ impl MidiFeed {
     fn echo_of(&self, port: u8, bytes: &[u8]) -> Option<SentBy> {
         let key = echo_key(bytes)?;
         let input = self.ports.name(port)?;
-        let now = self.now();
         let mut sent = self.thru.sent.lock().unwrap_or_else(PoisonError::into_inner);
+        // Read under the lock, as in `sent`: the output's last echo is never later than this.
+        let now = self.now();
         let i = sent.recent.iter().position(|&(at, k, out, _)| {
             k == key && sent.expects(at, out, now) && sent.outputs.get(usize::from(out)).is_some_and(|o| same_midi_device(input, o))
         })?;
-        let (at, _, out, sender) = sent.recent.remove(i)?;
-        if now.saturating_sub(at) > ECHO_WINDOW_US {
-            // A line sends in the order it was given: what went out there before this one is not
-            // still coming.
-            let mut before = 0..i;
-            sent.recent.retain(|&(_, _, o, _)| before.next().is_none() || o != out);
-        }
+        let (_, _, out, sender) = sent.recent.remove(i)?;
+        // A line sends in the order it was given: what went out there before this one is not still
+        // coming, and is not kept alive by the echoes after it.
+        let mut before = 0..i;
+        sent.recent.retain(|&(_, _, o, _)| before.next().is_none() || o != out);
         if let Some(echoed) = sent.echoed.get_mut(usize::from(out)) {
             *echoed = now;
         }
@@ -3892,6 +3900,34 @@ mod tests {
             }
         }
         assert!(feed.thru_echoes() <= 4, "{}", feed.thru_echoes());
+    }
+
+    /// A keyboard that is input and output and echoes nothing: pressure that wavers between two
+    /// values is taken for echoes now and then, and those keep the window open. A pedal-up that
+    /// went out before them is not kept with it: the same pedal-up 400 ms later is played.
+    #[test]
+    fn echoes_taken_in_a_row_do_not_keep_an_older_message_waiting_for_its_echo() {
+        let feed = MidiFeed::default();
+        let keys = feed.ports().assign("Keys");
+        feed.attach_thru(std::thread::current());
+        let mut played = Vec::new();
+        let mut play = |at: i64, bytes: &[u8]| {
+            feed.set_clock(at);
+            feed.receive(keys, bytes);
+            while let Some((_, e)) = feed.next_thru() {
+                played.push([e.status, e.data1]);
+                feed.sent("Keys", &[e.status, e.data1, e.data2], SentBy::Thru);
+            }
+        };
+        play(1_000_000, &[0xB0, 64, 0]);
+        for i in 0..80i64 {
+            play(1_005_000 + i * 5_000, &[0xD0, 40 + u8::from(i % 2 == 1), 0]);
+        }
+        let taken = feed.thru_echoes();
+        assert!(taken > 10, "the pressure is taken for echoes now and then: {taken}");
+        play(1_400_000, &[0xB0, 64, 0]);
+        assert_eq!(played.iter().filter(|m| **m == [0xB0, 64]).count(), 2, "both pedal-ups are played");
+        assert_eq!(feed.thru_echoes(), taken);
     }
 
     #[test]

@@ -107,15 +107,18 @@ impl std::fmt::Display for MidiOutputError<'_> {
 /// device's further ports, and the number a list adds to a repeated name (`Keys (2)`), which is
 /// not the same on both lists: two devices with one name count as one. A WinMM device's ports
 /// keep their number: `MIDIIN2 (Model 12)` is `MIDIOUT2 (Model 12)`, and the plain `Model 12` is
-/// its first port, not `MIDIOUT2 (Model 12)`. ALSA's loopback ports keep their number too
+/// its first port, not `MIDIOUT2 (Model 12)`. WinMM cuts names at 31 characters, which takes the
+/// `)` and more off a long one (`MIDIOUT2 (Focusrite Scarlett 18`): the cut name is compared as
+/// the start of the other. ALSA's loopback ports keep their number too
 /// (`Midi Through 0`, `Midi Through:Midi Through Port-0 14:0`): ports with different numbers are
 /// different ports. The plain `Midi Through` the lists show while there is only one is that one.
 /// Does not allocate.
 pub fn same_midi_device(input: &str, output: &str) -> bool {
-    let ((a, a_number), (b, b_number)) = (device_base(input), device_base(output));
-    match (through_port(a), through_port(b)) {
+    let (a, b) = (device_base(input), device_base(output));
+    let same_base = a.base == b.base || (a.cut && b.base.starts_with(a.base)) || (b.cut && a.base.starts_with(b.base));
+    match (through_port(a.base), through_port(b.base)) {
         (Some(a), Some(b)) => a.is_none() || b.is_none() || a == b,
-        (None, None) => !a.is_empty() && a == b && a_number == b_number,
+        (None, None) => !a.base.is_empty() && !b.base.is_empty() && same_base && a.number == b.number,
         _ => false,
     }
 }
@@ -131,10 +134,23 @@ fn through_port(base: &str) -> Option<Option<&str>> {
     (!n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())).then_some(Some(n))
 }
 
-/// The part of a port name that is the same for its input and its output, and the number of a
-/// WinMM device's port: 1 for the plain name, `n` for `MIDIINn (…)` and `MIDIOUTn (…)`.
-fn device_base(name: &str) -> (&str, u32) {
-    let mut number = 1;
+/// What [`device_base`] makes of a port name.
+struct DeviceBase<'a> {
+    /// The part of the name that is the same for its input and its output.
+    base: &'a str,
+    /// The number of a WinMM device's port: 1 for the plain name, `n` for `MIDIINn (…)` and
+    /// `MIDIOUTn (…)`.
+    number: u32,
+    /// WinMM cut the name (`MIDIINn (…` at its 31 characters): `base` may be the start of the
+    /// other direction's.
+    cut: bool,
+}
+
+/// Longest port name WinMM gives, in UTF-16 units (`MAXPNAMELEN` less its terminating zero).
+const WINMM_NAME_MAX: usize = 31;
+
+fn device_base(name: &str) -> DeviceBase<'_> {
+    let (mut number, mut cut) = (1, false);
     let mut s = name.trim();
     // A number the port list added to a repeated name: "Keys (2)".
     if let Some((head, n)) = s.strip_suffix(')').and_then(|r| r.rsplit_once(" ("))
@@ -147,10 +163,12 @@ fn device_base(name: &str) -> (&str, u32) {
         if let Some(rest) = s.strip_prefix(prefix)
             && let Some((n, inner)) = rest.split_once(" (")
             && n.bytes().all(|b| b.is_ascii_digit())
-            && let Some(inner) = inner.strip_suffix(')')
+            && let Some((inner, inner_cut)) =
+                inner.strip_suffix(')').map(|i| (i, false)).or_else(|| (s.encode_utf16().count() == WINMM_NAME_MAX).then_some((inner, true)))
         {
             s = inner.trim();
             number = n.parse().unwrap_or(1);
+            cut = inner_cut;
         }
     }
     // ALSA: "Client:Port name 28:0" without the address, then without a client name the port
@@ -169,7 +187,7 @@ fn device_base(name: &str) -> (&str, u32) {
     {
         s = port.trim();
     }
-    (s, number)
+    DeviceBase { base: s, number, cut }
 }
 
 #[cfg(test)]
@@ -237,6 +255,11 @@ mod tests {
         assert!(!same_midi_device("MIDIIN3 (Model 12)", "Model 12"));
         assert!(!same_midi_device("MIDIIN2 (Model 12)", "MIDIOUT3 (Model 12)"));
         assert!(!same_midi_device("MIDIIN2 (Model 12)", "MIDIOUT2 (Model 24)"));
+        // WinMM cuts names at 31 characters: the cut one is the start of the other.
+        assert!(same_midi_device("MIDIIN2 (Focusrite Scarlett 18i", "MIDIOUT2 (Focusrite Scarlett 18"));
+        assert!(!same_midi_device("MIDIIN2 (Focusrite Scarlett 18i", "MIDIOUT3 (Focusrite Scarlett 18"));
+        assert!(!same_midi_device("MIDIIN2 (Focusrite Scarlett 18i", "MIDIOUT2 (Focusrite Clarett 8Pr"));
+        assert!(!same_midi_device("MIDIIN2 (Focus", "MIDIOUT2 (Focusrite Scarlett 18"), "only a name of 31 is cut");
         // ALSA's client and address.
         assert!(same_midi_device("UM-ONE MIDI 1", "UM-ONE:UM-ONE MIDI 1 20:0"));
         assert!(same_midi_device("Midi Through", "Midi Through:Midi Through Port-0 14:0"));

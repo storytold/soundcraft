@@ -353,7 +353,8 @@ the selector reads "(unavailable)". Port names are the labels `ui.inspect` lists
   `midi_output_status` (the output worker's diagnostics: messages `sent`, lateness percentiles in
   microseconds, the output lead and, per port, `connected`, `notes_enabled` and
   `notes_total_us`, the delay applied; `thru` is MIDI Thru's: `sent`, the messages it handed to a
-  port, `echoes_dropped`, those that came back from a MIDI loop and were not sent on, and the
+  port, `echoes_dropped`, the messages that came back from a MIDI loop as the echo of what
+  MIDI Thru or the clips sent there, and the
   time from a message's arrival to its hand-off to the port, `latency_p50_us`, `latency_p95_us`
   and `latency_max_us`, the percentiles estimated within the fixed buckets of `latency_buckets`).
 
