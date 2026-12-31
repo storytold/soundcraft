@@ -33,7 +33,7 @@ pub fn draw(canvas: Canvas<'_>, clip: &Clip, audio: &SourceAudio, channels: usiz
 
 /// The highest level around timeline position `at` of the audio `clip` plays there on a track of `channels`, 1.0 being full
 /// scale, with the clip's gain and fades. `None` where the clip has no audio.
-pub(crate) fn peak_at(s: &Session, clip: &Clip, channels: usize, at: Samples) -> Option<f32> {
+pub(crate) fn peak_at(ctx: &egui::Context, s: &Session, clip: &Clip, channels: usize, at: Samples) -> Option<f32> {
     /// Long enough to hold a whole wave of a low note, so that the level does not jump between its zero crossings.
     const SECONDS: f64 = 0.025;
     let soundcraft_model::ClipContent::Audio { source, .. } = &clip.content else { return None };
@@ -43,15 +43,13 @@ pub(crate) fn peak_at(s: &Session, clip: &Clip, channels: usize, at: Samples) ->
     let timing = Timing::of(clip);
     // Only what the clip plays: past its edges the file can go on with something louder.
     let half = SECONDS / 2.0 * f64::from(s.sample_rate.hz());
-    let start = timing.frame((at as f64 - half).max(clip.start as f64));
-    let end = timing.frame((at as f64 + half).min(clip.end().saturating_sub(1) as f64));
+    let played = [clip.start as f64, clip.end().saturating_sub(1) as f64];
+    let [start, end] = [(at as f64 - half).max(played[0]), (at as f64 + half).min(played[1])].map(|pos| timing.frame(pos));
     let cols = Columns { count: 1, step: (end - start).max(f64::MIN_POSITIVE), overlap: 0.0 };
     // A mono track plays and draws only the first channel of a stereo file.
     let channels = channels.max(1);
     let spans: Vec<Option<(f32, f32)>> = if let Some(st) = soundcraft_mix::streamed(audio) {
-        let runs = st.overview().iter().zip(st.power()).take(channels);
-        runs.flat_map(|(ranges, power)| Runs { ranges, power, len: soundcraft_mix::OVERVIEW_FRAMES, frames: st.frames() }.spans(start, cols, false))
-            .collect()
+        streamed_ranges(ctx, &st, channels, [start, end], played.map(|pos| timing.frame(pos)))
     } else {
         (0..audio.peaks.len().min(channels))
             .filter_map(|ch| Some((audio.channel(ch)?, audio.peaks.get(ch)?)))
@@ -60,6 +58,48 @@ pub(crate) fn peak_at(s: &Session, clip: &Clip, channels: usize, at: Samples) ->
     };
     let peak = spans.into_iter().flatten().map(|(lo, hi)| lo.abs().max(hi.abs())).reduce(f32::max)?;
     Some(peak * clip.gain_at(at.saturating_sub(clip.start).clamp(0, clip.length.max(0))))
+}
+
+/// The (low, high) of the first `channels` of audio played from disk in the frames from..=to, of which a clip plays
+/// first..=last. The overview's runs can reach past the clip's edge. There the samples are read, and until they are, only
+/// the runs that are all in the clip count.
+fn streamed_ranges(
+    ctx: &egui::Context,
+    st: &Arc<soundcraft_mix::StreamedAudio>,
+    channels: usize,
+    [from, to]: [f64; 2],
+    [first, last]: [f64; 2],
+) -> Vec<Option<(f32, f32)>> {
+    const RUN: usize = soundcraft_mix::OVERVIEW_FRAMES;
+    const BLOCK: usize = detail::BLOCK as usize;
+    let frames = usize::try_from(st.frames()).unwrap_or(usize::MAX);
+    // Rounded, as a stretched clip's first frame can come out a hair before it.
+    let (a, b) = (from.round().max(0.0) as usize, (to.max(0.0) as usize).saturating_add(1).min(frames));
+    let (first, end) = (first.round().max(0.0) as usize, (last.max(0.0) as usize).saturating_add(1).min(frames));
+    if a >= b {
+        return Vec::new();
+    }
+    let (i, j) = (a / RUN, b.div_ceil(RUN));
+    let inside = i * RUN >= first && (j * RUN).min(frames) <= end;
+    let detail = (!inside).then(|| detail::Detail::gather(ctx, st, 1.0, a as f64, (b - 1) as f64));
+    let runs = if inside { i..j } else { a.div_ceil(RUN)..if b == frames { j } else { b / RUN } };
+    let range = |(lo, hi): (f32, f32), &(l, h): &(f32, f32)| (lo.min(l), hi.max(h));
+    let none = (f32::INFINITY, f32::NEG_INFINITY);
+    let overviews = st.overview().iter().take(channels).enumerate();
+    overviews
+        .map(|(ch, overview)| {
+            let samples = detail.as_ref().and_then(|detail| {
+                (a / BLOCK..=(b - 1) / BLOCK).try_fold(none, |found, block| {
+                    let chunk = detail.block(block as u64)?;
+                    let start = chunk.start as usize;
+                    let part = chunk.samples(ch)?.get(a.max(block * BLOCK) - start..b.min((block + 1) * BLOCK) - start)?;
+                    Some(part.iter().fold(found, |found, &v| range(found, &(v, v))))
+                })
+            });
+            let (lo, hi) = samples.or_else(|| Some(overview.get(runs.clone())?.iter().fold(none, range)))?;
+            (lo <= hi).then_some((lo, hi))
+        })
+        .collect()
 }
 
 /// How many channel bands [`draw`] splits `audio` into.

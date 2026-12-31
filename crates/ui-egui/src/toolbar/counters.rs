@@ -136,7 +136,7 @@ fn under_pointer(app: &SoundApp, ui: &Ui) -> Option<UnderPointer> {
     }
     let (at, clip) = crate::edit_window::at_pointer(app, pointer)?;
     let s = app.engine.session();
-    let peak = clip.and_then(|(track, clip)| crate::waveform::peak_at(s, clip, track.channels(), at));
+    let peak = clip.and_then(|(track, clip)| crate::waveform::peak_at(ui.ctx(), s, clip, track.channels(), at));
     Some(UnderPointer { at, level: peak.map(|peak| 20.0 * peak.log10()) })
 }
 
