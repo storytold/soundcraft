@@ -312,7 +312,8 @@ fn selection(params: &Value, count: usize) -> Result<HashSet<usize>> {
 fn held_cost(src: &soundcraft_model::Source, converted: bool) -> Option<u64> {
     #[cfg(any(unix, windows))]
     if !converted {
-        return crate::io::managed::linked_cost(src.frames, src.channels);
+        let cost = if src.media_identity.is_some() { crate::io::managed::linked_cost } else { crate::io::managed::wav_cost };
+        return cost(src.frames, src.channels);
     }
     #[cfg(not(any(unix, windows)))]
     let _ = converted;
