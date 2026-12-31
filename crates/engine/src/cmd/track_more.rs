@@ -88,7 +88,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Load Track Preset",
             [],
             None,
-            "{path, tracks?} — applies a saved track preset's mixer, inserts, sends and instrument; a sampler finds its sample's audio in this session and an IR Reverb its impulse response, else `missing_samples` and `warning` say to load it again (with `unverified_sample` for a preset saved before presets recorded that audio, which never binds by source id)",
+            "{path, tracks?, use_sources?: [source ids]} — applies a saved track preset's mixer, inserts, sends and instrument; a sampler finds its sample's audio in this session and an IR Reverb its impulse response, else `missing_samples` and `warning` say to load it again (with `unverified_sample` for a preset saved before presets recorded that audio, which never binds by source id by itself: `session_sources` lists what this session holds under the preset's ids as {source, name}, and `use_sources` names the ones that are the preset's audio)",
             has_selection,
             load_preset
         ),
@@ -428,17 +428,32 @@ fn load_preset(e: &mut Engine, p: &Value) -> Result<Value> {
     // id the saving session gave it. That id says nothing about the audio: another session, or
     // this one after its sources changed, can hold other audio under it. So such a preset's
     // sampler loads empty and the result says why, and the sample is loaded again on purpose
-    // rather than guessed from the id.
-    let unverified = taken && v.get("sample").is_none() && instrument.as_ref().is_some_and(|i| i.sample.is_some());
+    // rather than guessed from the id. `session_sources` offers what this session has under the
+    // preset's ids by name, and only an id the caller confirms in `use_sources` is bound.
+    let confirmed: Vec<SourceId> = match p.get("use_sources") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(ids) => serde_json::from_value(ids.clone()).map_err(|_| bad(id, "`use_sources` is a list of source ids"))?,
+    };
+    let mut offered = Vec::new();
+    let mut unverified = false;
     if let Some(ins) = instrument.as_mut().filter(|i| taken && i.sample.is_some()) {
-        rebind(e, ins, v.get("sample"), SAMPLE, &mut missing);
+        if v.get("sample").is_some() {
+            rebind(e, ins, v.get("sample"), SAMPLE, &mut missing);
+        } else {
+            unverified = rebind_confirmed(e, ins, &confirmed, SAMPLE, &mut missing, &mut offered);
+        }
     }
     // The same for the impulse response of each reverb in the insert slots, which every destination takes.
     let described = v.get("insert_samples");
     let mut responses = Vec::new();
+    let mut unverified_response = false;
     for (slot, ins) in mixer.inserts.iter_mut().enumerate() {
         if let Some(ins) = ins.as_mut().filter(|i| i.sample.is_some()) {
-            rebind(e, ins, described.and_then(|x| x.get(slot)), RESPONSE, &mut responses);
+            if described.is_some() {
+                rebind(e, ins, described.and_then(|x| x.get(slot)), RESPONSE, &mut responses);
+            } else {
+                unverified_response |= rebind_confirmed(e, ins, &confirmed, RESPONSE, &mut responses, &mut offered);
+            }
         }
     }
     // Each plugin slot the preset gives other contents (another plugin, settings or state): its
@@ -497,7 +512,6 @@ fn load_preset(e: &mut Engine, p: &Value) -> Result<Value> {
     } else if !missing.is_empty() {
         notes.push(format!("the sampler's sample isn't in this session: load {} again", missing.join(", ")));
     }
-    let unverified_response = described.is_none() && !responses.is_empty();
     if unverified_response {
         notes.push(
             "this preset was saved before presets recorded impulse responses, so the IR Reverb loads without one: load the response again"
@@ -514,6 +528,10 @@ fn load_preset(e: &mut Engine, p: &Value) -> Result<Value> {
     if unverified || unverified_response {
         out["unverified_sample"] = json!(true);
     }
+    if !offered.is_empty() {
+        let name = |id: SourceId| e.session().source(id).map(|x| x.name.clone());
+        out["session_sources"] = offered.iter().map(|id| json!({"source": id.0, "name": name(*id)})).collect();
+    }
     Ok(out)
 }
 
@@ -523,19 +541,50 @@ fn load_preset(e: &mut Engine, p: &Value) -> Result<Value> {
 /// the session streams from its file is loaded whole, as opening a session does for its plugins.
 fn rebind(e: &mut Engine, ins: &mut Insert, saved: Option<&Value>, unnamed: &str, missing: &mut Vec<String>) {
     let found = saved.and_then(|x| find_source(e, x));
+    if found.is_none() {
+        push_new(missing, saved.and_then(|x| x.get("name")).and_then(Value::as_str).unwrap_or(unnamed));
+    }
+    bind(e, ins, found);
+}
+
+/// [`rebind`] for a preset that has only the source id of the session it was saved in. `ins` plays the
+/// source this session has under that id when `confirmed` has it; if its audio can't be read, it plays
+/// nothing and `missing` gets the source's name. Otherwise it plays nothing, `missing` gets `unnamed`,
+/// `offered` gets the id if this session has audio under it, and `true` is returned: still unverified.
+fn rebind_confirmed(
+    e: &mut Engine,
+    ins: &mut Insert,
+    confirmed: &[SourceId],
+    unnamed: &str,
+    missing: &mut Vec<String>,
+    offered: &mut Vec<SourceId>,
+) -> bool {
+    let here = ins.sample.filter(|id| e.session().source(*id).is_some() && e.session().pool.get(*id).is_some());
+    let chosen = here.filter(|id| confirmed.contains(id));
+    let found = chosen.and_then(|id| Some((id, soundcraft_mix::whole(e.session().pool.get(id)?).ok()?)));
+    if found.is_none() {
+        let name = chosen.and_then(|id| e.session().source(id)).map_or(unnamed, |x| x.name.as_str());
+        push_new(missing, name);
+    }
+    if chosen.is_none() {
+        offered.extend(here.filter(|id| !offered.contains(id)));
+    }
+    bind(e, ins, found);
+    chosen.is_none()
+}
+
+/// Has `ins` play `found`, a source with its audio in memory, or nothing.
+fn bind(e: &mut Engine, ins: &mut Insert, found: Option<FoundAudio>) {
     ins.sample = found.as_ref().map(|(id, _)| *id);
-    match found {
-        Some((id, audio)) => {
-            // What is known of the file goes with the audio, so the next preset doesn't read it again.
-            // Streamed audio is at its file's own rate, so what was just read says it.
-            let streamed = e.session().pool.get(id).is_some_and(|a| soundcraft_mix::streamed(a).is_some());
-            let file = if streamed { Some(file_identity(&audio.buffer.channels, audio.buffer.sample_rate)) } else { known_file_audio(e, id) };
-            e.session_mut().pool.insert(id, audio);
-            if let Some(file) = file {
-                remember_file_audio(e, id, file);
-            }
+    if let Some((id, audio)) = found {
+        // What is known of the file goes with the audio, so the next preset doesn't read it again.
+        // Streamed audio is at its file's own rate, so what was just read says it.
+        let streamed = e.session().pool.get(id).is_some_and(|a| soundcraft_mix::streamed(a).is_some());
+        let file = if streamed { Some(file_identity(&audio.buffer.channels, audio.buffer.sample_rate)) } else { known_file_audio(e, id) };
+        e.session_mut().pool.insert(id, audio);
+        if let Some(file) = file {
+            remember_file_audio(e, id, file);
         }
-        None => push_new(missing, saved.and_then(|x| x.get("name")).and_then(Value::as_str).unwrap_or(unnamed)),
     }
 }
 
@@ -1283,6 +1332,52 @@ mod tests {
         let folder = e.session().track(TrackId(aux)).unwrap();
         assert_eq!(folder.kind, TrackKind::Folder);
         assert!(!folder.mixer.solo_safe);
+    }
+
+    /// A preset gives another track the same plugins with their settings, the same sends and the same mixer
+    /// settings, in one undo step. A track that plays no notes gets the mix without the instrument.
+    #[test]
+    fn a_preset_gives_another_track_its_plugin_settings_and_sends() {
+        let dir = std::env::temp_dir().join(format!("sc-preset-settings-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("keys.json").to_string_lossy().into_owned();
+        let mut e = crate::demo::demo_engine();
+        e.execute("edit.select", &json!({"tracks": ["Keys"]})).unwrap();
+        e.execute("mix.insert", &json!({"slot": 2, "plugin": "eq_7band"})).unwrap();
+        {
+            let keys = e.session().track_by_name("Keys").unwrap().id;
+            let bus = e.session_mut().add_bus("Keys", ChannelFormat::Stereo);
+            let mixer = &mut e.session_mut().track_mut(keys).unwrap().mixer;
+            mixer.output = Route::Bus(bus);
+            let eq = mixer.inserts.iter_mut().flatten().find(|i| i.plugin == "eq_7band").unwrap();
+            for value in eq.params.values_mut() {
+                *value += 1.0;
+            }
+            mixer.sends[0].as_mut().unwrap().pre_fader = true;
+            for value in e.session_mut().track_mut(keys).unwrap().instrument.as_mut().unwrap().params.values_mut() {
+                *value += 1.0;
+            }
+        }
+        e.execute("track.save_preset", &json!({"path": path})).unwrap();
+        e.execute("edit.select", &json!({"tracks": ["Lead", "Pad"]})).unwrap();
+        let before = e.session().clone();
+        e.execute("track.load_preset", &json!({"path": path})).unwrap();
+        let s = e.session();
+        let keys = s.track_by_name("Keys").unwrap();
+        for name in ["Lead", "Pad"] {
+            let (to, was) = (s.track_by_name(name).unwrap(), before.track_by_name(name).unwrap());
+            assert_eq!(to.mixer.inserts, keys.mixer.inserts, "{name}: plugins and their settings");
+            assert_eq!(to.mixer.sends, keys.mixer.sends, "{name}: sends");
+            assert_eq!(to.mixer.volume_db, keys.mixer.volume_db, "{name}: level");
+            assert_eq!(to.mixer.output, was.mixer.output, "{name}: keeps its own output");
+        }
+        assert!(before.track_by_name("Lead").unwrap().mixer.inserts != keys.mixer.inserts, "the preset had something to change");
+        assert_ne!(before.track_by_name("Lead").unwrap().instrument, keys.instrument, "the preset had an instrument to change");
+        assert_eq!(s.track_by_name("Lead").unwrap().instrument, keys.instrument);
+        assert_eq!(s.track_by_name("Pad").unwrap().instrument, None, "an audio track takes the mix, not the instrument");
+        e.execute("edit.undo", &json!({})).unwrap();
+        assert!(e.session().tracks == before.tracks, "one Undo takes the preset back from both tracks");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A preset transfers persistent mix settings without replacing live destination states.

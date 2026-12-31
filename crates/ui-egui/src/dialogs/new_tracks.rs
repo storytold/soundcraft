@@ -15,17 +15,17 @@ const ROW_BUTTON_WIDTH: f32 = 22.0;
 /// Track kinds in the order the picker lists them, one slice per separated group: folders,
 /// then the tracks that carry audio and MIDI, then the special kinds.
 const KIND_GROUPS: [&[TrackKind]; 3] = [
-    &[TrackKind::Folder],
+    &[TrackKind::Folder, TrackKind::BasicFolder],
     &[TrackKind::Audio, TrackKind::Aux, TrackKind::Master, TrackKind::Midi, TrackKind::Instrument],
     &[TrackKind::Vca, TrackKind::Video],
 ];
 
-/// Every track kind `track.new` can make, in picker order, each with its group; kinds missing
+/// Every track kind, in picker order, each with its group; kinds missing
 /// from `KIND_GROUPS` form a last group so a newly added kind still appears.
 fn picker_kinds() -> impl Iterator<Item = (usize, TrackKind)> {
     let listed = KIND_GROUPS.iter().enumerate().flat_map(|(group, kinds)| kinds.iter().map(move |k| (group, *k)));
     let rest = TrackKind::ALL.into_iter().filter(|k| !KIND_GROUPS.iter().any(|g| g.contains(k))).map(|k| (KIND_GROUPS.len(), k));
-    listed.chain(rest).filter(|(_, k)| soundcraft_engine::cmd::can_create_track(*k))
+    listed.chain(rest)
 }
 
 #[derive(Debug, Clone)]
@@ -200,7 +200,7 @@ impl NewTracks {
                                 ui.memory_mut(|m| m.request_focus(ui.next_auto_id()));
                                 self.focus_count = false;
                             }
-                            ui.add(egui::DragValue::new(&mut row.count).speed(1.0).range(1..=128)).labelled_by(label.id)
+                            ui.add(crate::widgets::value_box(egui::DragValue::new(&mut row.count)).speed(1.0).range(1..=128)).labelled_by(label.id)
                         })
                         .inner;
                     row.count = row.count.clamp(1, 128);
@@ -213,7 +213,7 @@ impl NewTracks {
                     ui.label(crate::localization::text("new"));
                     let format = if has_format(&row.kind) {
                         Some(
-                            egui::ComboBox::from_id_salt("nt_fmt")
+                            crate::widgets::value_box(egui::ComboBox::from_id_salt("nt_fmt"))
                                 .width(widths.format)
                                 .selected_text(crate::localization::text(&row.format))
                                 .show_ui(ui, |ui| {
@@ -228,7 +228,7 @@ impl NewTracks {
                         ui.allocate_space(vec2(widths.format, ui.spacing().interact_size.y));
                         None
                     };
-                    let kind = egui::ComboBox::from_id_salt("nt_kind")
+                    let kind = crate::widgets::value_box(egui::ComboBox::from_id_salt("nt_kind"))
                         .width(widths.kind)
                         .selected_text(crate::localization::text(TrackKind::from_id(&row.kind).map_or("Audio Track", |k| k.label())))
                         .show_ui(ui, |ui| {
@@ -248,7 +248,7 @@ impl NewTracks {
                     let timebase = if has_timebase(&row.kind) {
                         ui.label(crate::localization::text("in"));
                         Some(
-                            egui::ComboBox::from_id_salt("nt_tb")
+                            crate::widgets::value_box(egui::ComboBox::from_id_salt("nt_tb"))
                                 .width(widths.timebase)
                                 .selected_text(crate::localization::text(if row.timebase == "ticks" { "Ticks" } else { "Samples" }))
                                 .show_ui(ui, |ui| {
@@ -373,12 +373,12 @@ pub(crate) fn set_new_track_kind(kind: &mut String, name: &mut String, next: Tra
 
 /// Reports whether a track kind exposes a channel-format control.
 fn has_format(kind: &str) -> bool {
-    !matches!(TrackKind::from_id(kind), Some(TrackKind::Midi | TrackKind::Vca | TrackKind::Video))
+    !matches!(TrackKind::from_id(kind), Some(TrackKind::Midi | TrackKind::Vca | TrackKind::BasicFolder | TrackKind::Video))
 }
 
-/// Reports whether a track kind exposes a samples/ticks control.
+/// Reports whether a track kind exposes a samples/ticks control. A basic folder holds neither clips nor automation.
 fn has_timebase(kind: &str) -> bool {
-    !matches!(TrackKind::from_id(kind), Some(TrackKind::Video))
+    !matches!(TrackKind::from_id(kind), Some(TrackKind::BasicFolder | TrackKind::Video))
 }
 
 /// The timebase a new track of this kind has when `track.new` is given none.
@@ -437,31 +437,26 @@ mod tests {
         h.run_steps(4);
     }
 
-    /// The order and groups #2203 asks for, written out apart from `KIND_GROUPS`.
+    /// The order and groups #2203 asks for, with #2202's basic folder beside the routing one, written out apart from `KIND_GROUPS`.
     const EXPECTED_GROUPS: [&[TrackKind]; 3] = [
-        &[TrackKind::Folder],
+        &[TrackKind::Folder, TrackKind::BasicFolder],
         &[TrackKind::Audio, TrackKind::Aux, TrackKind::Master, TrackKind::Midi, TrackKind::Instrument],
         &[TrackKind::Vca, TrackKind::Video],
     ];
 
-    /// Kinds a session can hold but New Tracks cannot make yet.
-    const NOT_OFFERED: [TrackKind; 1] = [TrackKind::BasicFolder];
-
-    /// Every offered kind in the expected order: the named groups, then any kind they leave out.
+    /// Every kind in the expected order: the named groups, then any kind they leave out.
     fn expected_order() -> Vec<TrackKind> {
         let named = EXPECTED_GROUPS.concat();
-        let rest = TrackKind::ALL.into_iter().filter(|k| !named.contains(k) && !NOT_OFFERED.contains(k));
+        let rest = TrackKind::ALL.into_iter().filter(|k| !named.contains(k));
         named.iter().copied().chain(rest).collect()
     }
 
-    /// The kind picker lists every offered kind exactly once, in the issue's order and groups,
-    /// and leaves out the kinds `track.new` refuses.
+    /// The kind picker lists every kind exactly once, in the issue's order and groups.
     #[test]
     fn kind_picker_lists_every_kind_once_in_the_issue_order_and_groups() {
         let listed: Vec<TrackKind> = picker_kinds().map(|(_, k)| k).collect();
         for k in TrackKind::ALL {
-            let want = usize::from(!NOT_OFFERED.contains(&k));
-            assert_eq!(listed.iter().filter(|other| **other == k).count(), want, "{}", k.label());
+            assert_eq!(listed.iter().filter(|other| **other == k).count(), 1, "{}", k.label());
         }
         assert_eq!(listed, expected_order());
 
@@ -488,9 +483,6 @@ mod tests {
         h.get_by_value("Audio Track").click();
         h.run_steps(2);
         let tops: Vec<f32> = EXPECTED_GROUPS.concat().iter().map(|k| h.get_by_role_and_label(Role::Button, k.label()).rect().min.y).collect();
-        for k in NOT_OFFERED {
-            assert!(h.query_by_label(k.label()).is_none(), "{} is not offered yet", k.label());
-        }
         let gaps: Vec<f32> = tops.windows(2).map(|w| w[1] - w[0]).collect();
         assert!(gaps.iter().all(|g| *g > 0.0), "the list follows the order: {tops:?}");
         let boundaries = [EXPECTED_GROUPS[0].len() - 1, EXPECTED_GROUPS[0].len() + EXPECTED_GROUPS[1].len() - 1];
@@ -610,11 +602,13 @@ mod tests {
             assert_eq!((current_name.min.x, current_name.width()), (name.min.x, name.width()));
         }
 
-        tracks_mut(&mut h).rows[0].kind = TrackKind::Video.id().to_string();
-        h.run_steps(2);
-        assert_eq!(h.get_all_by_role(Role::ComboBox).count(), all_fields - 2);
-        let current_name = h.get_by_role_and_label(Role::TextInput, "Name:").rect();
-        assert_eq!((current_name.min.x, current_name.width()), (name.min.x, name.width()));
+        for kind in [TrackKind::BasicFolder, TrackKind::Video] {
+            tracks_mut(&mut h).rows[0].kind = kind.id().to_string();
+            h.run_steps(2);
+            assert_eq!(h.get_all_by_role(Role::ComboBox).count(), all_fields - 2, "{}", kind.label());
+            let current_name = h.get_by_role_and_label(Role::TextInput, "Name:").rect();
+            assert_eq!((current_name.min.x, current_name.width()), (name.min.x, name.width()));
+        }
     }
 
     /// Submitted rows omit controls that are hidden for their selected track kind.

@@ -221,14 +221,16 @@ fn contributors_toolbar(ui: &mut egui::Ui, v: &mut View) {
         }
         ui.separator();
         let sort = ui.label(crate::localization::text("Sort"));
-        let combo = egui::ComboBox::from_id_salt("credits_sort").selected_text(crate::localization::text(v.key.label().0)).show_ui(ui, |ui| {
-            for k in SortKey::ALL {
-                if ui.selectable_label(v.key == k, crate::localization::text(k.label().0)).clicked() {
-                    v.key = k;
-                    v.ascending = k.default_ascending();
+        let combo = crate::widgets::value_box(egui::ComboBox::from_id_salt("credits_sort"))
+            .selected_text(crate::localization::text(v.key.label().0))
+            .show_ui(ui, |ui| {
+                for k in SortKey::ALL {
+                    if ui.selectable_label(v.key == k, crate::localization::text(k.label().0)).clicked() {
+                        v.key = k;
+                        v.ascending = k.default_ascending();
+                    }
                 }
-            }
-        });
+            });
         combo.response.labelled_by(sort.id);
         if ui.button(if v.ascending { "⏶" } else { "⏷" }).on_hover_text(crate::localization::text("Reverse the order")).clicked() {
             v.ascending = !v.ascending;
