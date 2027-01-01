@@ -541,9 +541,16 @@ pub(crate) fn plays_from_disk(frames: u64, channels: u16) -> bool {
 /// a waveform overview (min, max, power). Allow for vector growth. Keep the
 /// original per-file ceiling even when the file can stream.
 pub(crate) fn linked_cost(frames: u64, channels: u16) -> Option<u64> {
+    frames.checked_mul(u64::from(channels)).filter(|n| *n <= MAX_IMPORT_SAMPLES as u64)?;
+    wav_cost(frames, channels)
+}
+
+/// [`linked_cost`] of a WAV or AIFF, which has no ceiling of its own: a long one always plays from
+/// disk, as after an import of the file itself.
+pub(crate) fn wav_cost(frames: u64, channels: u16) -> Option<u64> {
     use soundcraft_mix::{OVERVIEW_FRAMES, STREAM_BLOCK, STREAM_CACHE_BLOCKS};
     let width = u64::from(channels);
-    let samples = frames.checked_mul(width).filter(|n| *n <= MAX_IMPORT_SAMPLES as u64)?;
+    let samples = frames.checked_mul(width)?;
     if !plays_from_disk(frames, channels) {
         return Some(samples);
     }
@@ -809,7 +816,7 @@ impl Refresh {
         let s = e.session();
         let missing = s.sources.iter().filter(|src| src.media_identity.is_some() && !s.pool.contains(src.id)).cloned().collect();
         // apply() also restores audio in saved and historical sessions. Undo can bring a
-        // cleared Sampler back, and the instrument needs the full buffer (as an IR Reverb does of
+        // cleared Sampler back, and the instrument needs the full buffer (as a Convolution Reverb does of
         // its response); so can a cancelled drag, with the history it puts back.
         let samples = std::iter::once(s).chain(e.kept_docs()).flat_map(|doc| doc.tracks.iter()).flat_map(crate::plugin_sources).collect();
         Ok(Self {
@@ -1013,6 +1020,17 @@ mod tests {
             assert_eq!(soundcraft_mix::streamed(&loaded.audio).is_some(), frames >= threshold);
             assert_eq!(linked_cost(frames, 1).unwrap() < frames, frames >= threshold);
         }
+    }
+
+    /// Three hours of stereo at 96 kHz: over 4 GiB as a file, and little to hold.
+    #[test]
+    fn a_wav_that_plays_from_disk_may_be_longer_than_one_read_whole() {
+        let frames = 3 * 3600 * 96_000;
+        assert!(frames * 2 > MAX_IMPORT_SAMPLES as u64);
+        assert!(wav_cost(frames, 2).unwrap() < frames * 2 / 20);
+        assert_eq!(linked_cost(frames, 2), None);
+        assert_eq!(wav_cost(1 << 24, 2), linked_cost(1 << 24, 2));
+        assert_eq!(wav_cost(u64::MAX, 2), None);
     }
 
     #[test]

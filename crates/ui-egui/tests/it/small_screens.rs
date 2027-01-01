@@ -513,7 +513,8 @@ fn the_momentum_of_a_swipe_from_the_toolbar_leaves_the_notes_alone() {
     h.run_steps(1);
     // As far as the panel goes: with a wide system font the toolbar takes two lines, and the notes begin further down.
     swipe(&mut h, egui::MouseWheelSource::Trackpad, 10, -8.0);
-    assert!(notes_rect(&h).contains(toolbar), "the notes are under the pointer");
+    let notes = notes_rect(&h);
+    assert!(notes.contains(toolbar), "the notes {notes:?} are under the pointer {toolbar:?}");
     swipe(&mut h, egui::MouseWheelSource::Momentum, 40, -8.0);
     assert_eq!(h.state().midi.view.scroll, rows, "the notes stay");
     // A new swipe there is the notes' own, with the pointer where it was.
@@ -576,6 +577,7 @@ fn a_slip_of_the_mouse_keeps_the_wheel_from_the_toolbar_off_the_notes() {
         wheel(&h, egui::MouseWheelUnit::Point, vec2(0.0, -12.0));
         h.run_steps(2);
     }
-    assert!(notes_rect(&h).contains(toolbar), "the notes are under the pointer");
+    let notes = notes_rect(&h);
+    assert!(notes.contains(toolbar), "the notes {notes:?} are under the pointer {toolbar:?}");
     assert_eq!(h.state().midi.view.scroll, rows, "the notes stay");
 }

@@ -2,7 +2,14 @@
 //! one connection per destination label, each bound to the saved native port ID it was opened
 //! with. A port carries one route of each [`RouteKind`], so several kinds of traffic share one
 //! connection (a WinMM port can usually be opened only once).
+//!
+//! The worker also plays live MIDI input through to the tracks' outputs (MIDI Thru,
+//! [`crate::thru`]). The input threads wake it for each message ([`MidiFeed::attach_thru`]), so
+//! its waits are parks that a message cuts short, and thru goes out as soon as it arrives,
+//! outside the deadline queue.
+use crate::midi::{MidiFeed, SentBy};
 use crate::sync_clock::{SessionRevision, delivery_offset};
+use crate::thru::Thru;
 use crate::{
     Cmd, MidiSyncStatus, Session,
     sync_clock::{CallbackMetrics, Publisher, SyncEncoder, View},
@@ -72,8 +79,23 @@ struct Stats {
     session_backlog_drops: AtomicU64,
     buckets: [AtomicU64; 7],
     max: AtomicU64,
+    /// MIDI Thru: messages handed to a port, and how long after they arrived (same buckets).
+    thru_sent: AtomicU64,
+    thru_buckets: [AtomicU64; 7],
+    thru_max: AtomicU64,
 }
 impl Stats {
+    /// A thru message was handed to its port. `us` is how many microseconds after it arrived,
+    /// for a message that came from input; one thru made on its own (a release it generates) has
+    /// no arrival, and is counted as sent only.
+    fn record_thru(&self, us: Option<u64>) {
+        self.thru_sent.fetch_add(1, Relaxed);
+        if let Some(us) = us {
+            let bucket = BOUNDS.partition_point(|&v| v < us);
+            self.thru_buckets[bucket].fetch_add(1, Relaxed);
+            self.thru_max.fetch_max(us, Relaxed);
+        }
+    }
     fn connected(&self) -> std::sync::MutexGuard<'_, BTreeSet<String>> {
         self.connected.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
@@ -94,17 +116,23 @@ fn effective_offset(offset: i64, sr: soundcraft_time::SampleRate) -> i64 {
 /// Joins the failures of several destinations in [`MidiSyncStatus::error`].
 const FAILURE_SEPARATOR: &str = "; ";
 const BOUNDS: [u64; 6] = [500, 1000, 2000, 5000, 10_000, 20_000];
+/// The `p`th percentile of the values counted in `buckets` ([`BOUNDS`]), the largest being
+/// `max`. Only the buckets are known, so the value is estimated as if a bucket's values were
+/// spread evenly from its lower bound to its upper bound, or to `max` when that is lower: never
+/// above `max`, and not the bucket's ceiling (which read 500 µs for latencies of 0.2 ms).
 fn percentile(buckets: [u64; 7], p: u64, max: u64) -> u64 {
     let target = buckets.iter().sum::<u64>().saturating_mul(p).div_ceil(100);
     if target == 0 {
         return 0;
     }
-    let mut sum = 0;
-    for (i, n) in buckets.iter().enumerate() {
-        sum += n;
-        if sum >= target {
-            return BOUNDS.get(i).copied().unwrap_or(max);
+    let mut before = 0;
+    for (i, &n) in buckets.iter().enumerate() {
+        if n > 0 && before + n >= target {
+            let low = if i == 0 { 0 } else { BOUNDS.get(i - 1).copied().unwrap_or(0) }.min(max);
+            let high = BOUNDS.get(i).copied().unwrap_or(max).min(max);
+            return low + (high - low).saturating_mul(target - before) / n;
         }
+        before += n;
     }
     max
 }
@@ -140,13 +168,21 @@ pub(crate) struct Output {
     trouble: Arc<Mutex<Option<String>>>,
     worker: Option<(WorkerSender, std::thread::JoinHandle<()>)>,
     retry_spawn_at: Option<Instant>,
+    /// Live MIDI input, for MIDI Thru.
+    feed: Option<Arc<MidiFeed>>,
 }
 enum Update {
+    /// Live MIDI input to play through to the tracks' outputs (MIDI Thru).
+    Feed(Option<Arc<MidiFeed>>),
     Session(Arc<Session>),
     /// Replace the ports of one route kind. Each newly routed port gets its own encoder.
     Routes(RouteKind, Vec<(String, i64)>, bool, fn(&str) -> Box<dyn SyncEncoder>),
-    /// Send these messages now on every connected port (All MIDI Notes Off).
-    Panic(fn(&mut dyn FnMut(&[u8]))),
+    /// Send these messages now on every connected port (All MIDI Notes Off). The live input
+    /// queued before the request ([`MidiFeed::thru_mark`]) is let go of with the rest.
+    Panic(fn(&mut dyn FnMut(&[u8])), Option<usize>),
+    /// A Stop was asked for, whatever the transport was doing: thru lets go of what it holds
+    /// ([`LiveThru::stop`]), and of the live input queued before the request.
+    Stop(Option<usize>),
     /// The callback was sent a transport command: what it had published last before that, and
     /// whether the command is a Stop.
     Wake(Option<(u64, bool)>, bool),
@@ -298,6 +334,15 @@ impl Output {
         }
         self.generation
     }
+    /// The audio output is gone, so no callback takes `s` ([`Self::configure`]): the MIDI output
+    /// worker takes it alone. Live input keeps going through to the tracks' outputs until the
+    /// player is given up, and follows the tracks as they are now.
+    pub(crate) fn follow_session(&mut self, s: &Arc<Session>) {
+        self.session = Some(s.clone());
+        if let Some((tx, _)) = &self.worker {
+            let _ = tx.send(Update::Session(s.clone()));
+        }
+    }
     fn send(&mut self, u: Update) -> bool {
         if self.worker.is_none() {
             let Some(s) = self.session.clone() else { return false };
@@ -316,6 +361,9 @@ impl Output {
                 Ok(thread) => {
                     let tx = WorkerSender { tx, worker: thread.thread().clone() };
                     lock(&WORKERS).register(tx.clone());
+                    if self.feed.is_some() {
+                        let _ = tx.send(Update::Feed(self.feed.clone()));
+                    }
                     self.worker = Some((tx, thread));
                 }
                 Err(e) => {
@@ -350,11 +398,23 @@ impl Output {
         *routes = next.clone();
         (next.ports.is_empty() && self.worker.is_none()) || self.send(Update::Routes(kind, next.ports, compensate, make))
     }
+    /// Play live input from `feed` through to the tracks' MIDI outputs (MIDI Thru), from the
+    /// worker that owns the ports (started with the first route).
+    pub(crate) fn set_feed(&mut self, feed: Arc<MidiFeed>) {
+        if self.feed.as_ref().is_some_and(|f| Arc::ptr_eq(f, &feed)) {
+            return;
+        }
+        self.feed = Some(feed.clone());
+        if let Some((tx, _)) = &self.worker {
+            let _ = tx.send(Update::Feed(Some(feed)));
+        }
+    }
     /// Send `messages` at once on every connected port. Returns how many ports are connected.
     pub(crate) fn panic(&mut self, messages: fn(&mut dyn FnMut(&[u8]))) -> usize {
         let connected = self.stats.connected().len();
         if self.worker.is_some() {
-            self.send(Update::Panic(messages));
+            let mark = self.feed.as_ref().map(|f| f.thru_mark());
+            self.send(Update::Panic(messages, mark));
         }
         connected
     }
@@ -364,6 +424,13 @@ impl Output {
             send();
             return;
         };
+        if stop {
+            // Whatever the transport does or has done, a Stop the player asked for ends what
+            // thru holds: not only a Stop the worker sees take the transport from playing to
+            // stopped, which an already stopped transport does not show, nor a Stop that a Play
+            // right after it hides.
+            let _ = tx.send(Update::Stop(self.feed.as_ref().map(|f| f.thru_mark())));
+        }
         // The callback may publish before the worker processes this message. Capture
         // its baseline before even enqueueing the corresponding audio command.
         let before = self.view.lock().unwrap_or_else(std::sync::PoisonError::into_inner).transport_state();
@@ -447,6 +514,18 @@ impl Output {
             callback_gap_max_us: self.metrics.max_gap_us.load(Relaxed),
             callback_gaps_over_two_buffers: self.metrics.late_buffers.load(Relaxed),
             lead_clamps: self.metrics.clamps.load(Relaxed),
+            thru: {
+                let buckets = self.stats.thru_buckets.each_ref().map(|v| v.load(Relaxed));
+                let max = self.stats.thru_max.load(Relaxed);
+                crate::sync_status::ThruStatus {
+                    sent: self.stats.thru_sent.load(Relaxed),
+                    echoes_dropped: self.feed.as_ref().map_or(0, |f| f.thru_echoes()),
+                    latency_buckets: buckets,
+                    latency_p50_us: percentile(buckets, 50, max),
+                    latency_p95_us: percentile(buckets, 95, max),
+                    latency_max_us: max,
+                }
+            },
             priority: match self.stats.priority.load(Relaxed) {
                 1 => "raised",
                 2 => "normal (raise unavailable)",
@@ -489,7 +568,128 @@ struct Port<C> {
     timing_epochs: [u64; ROUTE_KINDS],
     waiting_for_timing: bool,
     failure: Option<String>,
+    /// The live input, told of what the clips send here for its echo check
+    /// ([`MidiFeed::sent`]): a port that is also an input may send it straight back.
+    echo: Option<Arc<MidiFeed>>,
+    /// The keys MIDI Thru has sounding here, bit `k` of entry `c` for key `k` on channel `c`.
+    /// The clips and Thru share a key on a channel: the device hears its Note-Off only when the
+    /// last of them lets go, as a device ends notes by key.
+    thru_keys: [u128; 16],
+    /// The channels where MIDI Thru has the sustain pedal down, bit `c` for channel `c`. Shared
+    /// with the clips as a key is: the pedal goes up when the last of them lets go of it.
+    thru_pedal: u16,
+    /// What the device and the loopback listeners were told, whoever sent it.
+    wire: Wire,
 }
+/// What went out on a port, for the messages that reach it from two senders (the clips and MIDI
+/// Thru).
+#[derive(Default)]
+struct Wire {
+    /// The keys with a Note-On sent and no Note-Off since, bit `k` of entry `c`. A Note-On on
+    /// one of them is let go of first, so a receiver that gives each Note-On a voice ends every
+    /// one of them, whoever struck the key.
+    sounding: [u128; 16],
+    /// The keys whose Note-On from the clips went out and whose release listeners on a loopback
+    /// have not heard yet: the release that ends it is theirs ([`SentBy::Clips`]) even when MIDI
+    /// Thru's own message is the one that goes out, as the clips' was held back.
+    heard: [u128; 16],
+    /// The sustain pedal down, by channel, as the device holds it, and the channels where the
+    /// clips' pedal down is the one loopback listeners have not heard lifted.
+    pedal: u16,
+    heard_pedal: u16,
+    /// The channels whose pedal up from a clip route that was replaced waits for the last live
+    /// holder there to let go ([`clear_route`]).
+    owed_pedal: u16,
+}
+impl Wire {
+    /// Note what goes out as `msg` from `sender`: the Note-Off to send before it when it strikes a
+    /// key that sounds, and who the message is from for the echo check.
+    fn account(&mut self, sender: SentBy, msg: &[u8]) -> (Option<([u8; 3], SentBy)>, SentBy) {
+        let mut sender = sender;
+        let mut before = None;
+        if let Some((channel, key)) = note_off(msg) {
+            let (c, bit) = (usize::from(channel), 1u128 << key);
+            self.sounding[c] &= !bit;
+            if self.heard[c] & bit != 0 {
+                self.heard[c] &= !bit;
+                sender = SentBy::Clips;
+            }
+        } else if let [status, key, ..] = msg
+            && status & 0xf0 == 0x90
+        {
+            let (c, bit) = (usize::from(status & 0x0f), 1u128 << (key & 0x7f));
+            if self.sounding[c] & bit != 0 {
+                // When the clips' note is the one that is let go of, it is their release for the
+                // listeners, as the clips' own retrigger would have been.
+                let by = if self.heard[c] & bit != 0 { SentBy::Clips } else { sender };
+                self.heard[c] &= !bit;
+                before = Some(([0x80 | (status & 0x0f), key & 0x7f, 0], by));
+            }
+            self.sounding[c] |= bit;
+            if sender == SentBy::Clips {
+                self.heard[c] |= bit;
+            }
+        } else if let Some((channel, down)) = pedal(msg) {
+            let bit = 1u16 << channel;
+            if down {
+                self.pedal |= bit;
+                if sender == SentBy::Clips {
+                    self.heard_pedal |= bit;
+                }
+            } else {
+                self.pedal &= !bit;
+                if self.heard_pedal & bit != 0 {
+                    self.heard_pedal &= !bit;
+                    sender = SentBy::Clips;
+                }
+            }
+        } else if let [status, 120 | 123, ..] = msg
+            && status & 0xf0 == 0xb0
+        {
+            let c = usize::from(status & 0x0f);
+            self.sounding[c] = 0;
+            if self.heard[c] != 0 || sender == SentBy::Clips {
+                self.heard[c] = 0;
+                sender = SentBy::Clips;
+            }
+        }
+        (before, sender)
+    }
+}
+/// The channel and key of a Note-Off (or Note-On at velocity 0).
+fn note_off(bytes: &[u8]) -> Option<(u8, u8)> {
+    match bytes {
+        [status, key, velocity, ..] if status & 0xf0 == 0x90 && *velocity == 0 => Some((status & 0x0f, key & 0x7f)),
+        [status, key, ..] if status & 0xf0 == 0x80 => Some((status & 0x0f, key & 0x7f)),
+        _ => None,
+    }
+}
+/// The channel of a sustain pedal message (CC 64) and whether it puts the pedal down (64 or more).
+fn pedal(bytes: &[u8]) -> Option<(u8, bool)> {
+    match bytes {
+        [status, 64, value, ..] if status & 0xf0 == 0xb0 => Some((status & 0x0f, *value >= 64)),
+        _ => None,
+    }
+}
+/// Whether MIDI Thru has the key of this clip Note-Off sounding (`keys`, [`Port::thru_keys`]), or
+/// the pedal of this clip pedal up down (`pedal`, [`Port::thru_pedal`]): the clip's message is
+/// held back, and Thru's own ends the note or lifts the pedal.
+fn thru_holds(keys: &[u128; 16], pedal_down: u16, bytes: &[u8]) -> bool {
+    if let Some((channel, false)) = pedal(bytes) {
+        return pedal_down & (1 << channel) != 0;
+    }
+    note_off(bytes).is_some_and(|(channel, key)| keys[usize::from(channel)] & (1u128 << key) != 0)
+}
+/// Whether MIDI Thru holds a key or the sustain pedal on `channel`.
+fn thru_holds_on(keys: &[u128; 16], pedal_down: u16, channel: u8) -> bool {
+    keys[usize::from(channel & 0x0f)] != 0 || pedal_down & (1 << (channel & 0x0f)) != 0
+}
+/// A clip's channel-wide release would also silence any Thru notes on that channel.
+fn thru_holds_channel(keys: &[u128; 16], pedal_down: u16, bytes: &[u8], controllers: &[u8]) -> bool {
+    let [status, controller, ..] = bytes else { return false };
+    status & 0xf0 == 0xb0 && controllers.contains(controller) && thru_holds_on(keys, pedal_down, status & 0x0f)
+}
+
 /// Most future events a port holds. When full, an event that is not a release makes room; when
 /// every queued event is a release, an event that is not one is dropped. Releases are always
 /// kept.
@@ -509,20 +709,55 @@ impl Event {
         Some(Self { route, transport, at, len: msg.len(), bytes })
     }
 }
+/// A message the backend took: when ([`SyncPort::send_at`]), the feed's clock just before the
+/// call, and whether a Note-Off the port added went out before it.
+struct Handed {
+    at: Instant,
+    clock: Option<i64>,
+    retriggered: bool,
+}
+
 impl<C: SyncPort> Port<C> {
+    /// Hand `msg` from `sender`, due `at`, to the backend now, after the Note-Off that lets go of
+    /// a key that sounds before a strike on it ([`Wire::account`]). `feed` is the live input,
+    /// told of each message before it leaves (its echo may be back before the send returns), and
+    /// of the ones the backend refuses. An error is the backend's: the caller closes the port.
+    fn write(&mut self, name: &str, feed: Option<&MidiFeed>, sender: SentBy, at: Instant, msg: &[u8]) -> Result<Handed, String> {
+        let (before, sender) = self.wire.account(sender, msg);
+        let Some(link) = &mut self.link else { return Err(format!("{name}: not open")) };
+        let hand = |link: &mut C, sender: SentBy, msg: &[u8]| {
+            let reserved = feed.and_then(|f| f.sent(name, msg, sender));
+            let clock = feed.map(MidiFeed::clock);
+            link.send_at(at, msg).map(|handed| (handed, clock)).inspect_err(|_| {
+                if let Some(f) = feed {
+                    f.unsent(reserved);
+                }
+            })
+        };
+        let retriggered = match before {
+            Some((off, by)) => hand(link, by, &off).map(|_| true)?,
+            None => false,
+        };
+        let (handed, clock) = hand(link, sender, msg)?;
+        Ok(Handed { at: handed, clock, retriggered })
+    }
+
     /// Close the port after `failure`; it is opened again after a second.
     fn disconnect(&mut self, name: &str, failure: String, now: Instant, stats: &Stats) {
         log::warn!("{failure}");
         self.failure = Some(failure);
         stats.connected().remove(name);
         self.link = None;
+        self.wire = Wire::default();
         self.future.clear();
         self.retry = now + Duration::from_secs(1);
     }
 
     fn poll(&mut self, name: &str, now: Instant, session: &Session, view: &View, stats: &Stats, pending: &mut Vec<Event>) -> Option<Instant> {
         self.waiting_for_timing = false;
-        let Some(port) = &mut self.link else { return Some(self.retry) };
+        if self.link.is_none() {
+            return Some(self.retry);
+        }
         let mut next = None;
         let mut soon = |at: Instant| next = Some(next.map_or(at, |t: Instant| t.min(at)));
         pending.clear();
@@ -595,7 +830,11 @@ impl<C: SyncPort> Port<C> {
                             self.future.retain(|e| e.route != route_index || releases(&e.bytes[..e.len]));
                             pending.retain(|e| e.route != route_index || releases(&e.bytes[..e.len]));
                             log::warn!("MIDI output {name}: no audio for {AUDIO_RAN_OUT:?} while playing; notes ended");
-                            r.encoder.output_lost(&mut |m| pending.extend(Event::new(route_index, transport, now, m)));
+                            r.encoder.output_lost(&mut |m| {
+                                if !thru_holds_channel(&self.thru_keys, self.thru_pedal, m, &[120, 123]) {
+                                    pending.extend(Event::new(route_index, transport, now, m));
+                                }
+                            });
                         }
                         // Woken by the next block, should the callback come back. Armed under
                         // the lock, then read again: a block published since the read above is
@@ -650,9 +889,17 @@ impl<C: SyncPort> Port<C> {
         }
         // A stable sort keeps the emission order of equal deadlines.
         pending.sort_by_key(|m| m.at);
+        let echo = self.echo.clone();
         for e in pending.iter() {
-            match port.send_at(e.at, &e.bytes[..e.len]) {
-                Ok(handed) => stats.record(e.at, handed),
+            let msg = &e.bytes[..e.len];
+            // MIDI Thru's key or pedal ends with its own message, and a note it plays now is
+            // not silenced by the clips' All Notes Off (a delayed Stop arrives after the player
+            // began playing).
+            if thru_holds(&self.thru_keys, self.thru_pedal, msg) || thru_holds_channel(&self.thru_keys, self.thru_pedal, msg, &[120, 123]) {
+                continue;
+            }
+            match self.write(name, echo.as_deref(), SentBy::Clips, e.at, msg) {
+                Ok(handed) => stats.record(e.at, handed.at),
                 Err(err) => {
                     // Reopening resets the encoders, which release what the device may still hold.
                     self.disconnect(name, format!("{name}: {err}"), now, stats);
@@ -676,6 +923,10 @@ fn set_route<C: SyncPort>(map: &mut BTreeMap<String, Port<C>>, index: usize, nam
         waiting_for_timing: false,
         failure: None,
         opened: false,
+        echo: None,
+        thru_keys: [0; 16],
+        thru_pedal: 0,
+        wire: Wire::default(),
     });
     port.routes[index] = Some(route);
 }
@@ -683,46 +934,344 @@ fn set_route<C: SyncPort>(map: &mut BTreeMap<String, Port<C>>, index: usize, nam
 /// encoders.
 fn send_now<C: SyncPort>(name: &str, port: &mut Port<C>, msg: &[u8], stats: &Stats) {
     let now = Instant::now();
-    if let Some(link) = &mut port.link {
-        match link.send_at(now, msg) {
-            Ok(handed) => stats.record(now, handed),
+    if thru_holds(&port.thru_keys, port.thru_pedal, msg) {
+        return;
+    }
+    if port.link.is_some() {
+        let echo = port.echo.clone();
+        match port.write(name, echo.as_deref(), SentBy::Clips, now, msg) {
+            Ok(handed) => stats.record(now, handed.at),
             Err(error) => port.disconnect(name, format!("{name}: {error}"), now, stats),
         }
     }
 }
+/// Send a MIDI Thru message now on the port `name`, if it is open: it is not queued, since a
+/// late note is worse than none when playing live. `arrived` is when its input arrived
+/// ([`MidiFeed::clock`]), for the latency diagnostics; releases thru makes on its own have none.
+/// A failure disconnects the port.
+fn send_thru<C: SyncPort>(ports: &mut BTreeMap<String, Port<C>>, name: &str, msg: &[u8], feed: &MidiFeed, stats: &Stats, arrived: Option<i64>) {
+    if let Some(p) = ports.get_mut(name) {
+        send_thru_on(name, p, msg, feed, stats, arrived);
+    }
+}
+/// [`send_thru`] on the port `p` named `name`.
+fn send_thru_on<C: SyncPort>(name: &str, p: &mut Port<C>, msg: &[u8], feed: &MidiFeed, stats: &Stats, arrived: Option<i64>) {
+    if p.link.is_none() {
+        return;
+    }
+    let mut let_go = None;
+    if let Some((channel, key)) = note_off(msg) {
+        p.thru_keys[usize::from(channel)] &= !(1u128 << key);
+        let_go = Some(channel);
+        // The clips still sound this key here: their own Note-Off ends it.
+        if p.routes.iter().flatten().any(|r| r.encoder.holds(channel, key)) {
+            return owed_pedal_up(name, p, channel, stats);
+        }
+    } else if let [status, key, _, ..] = msg
+        && status & 0xf0 == 0x90
+    {
+        p.thru_keys[usize::from(status & 0x0f)] |= 1u128 << (key & 0x7f);
+    } else if let Some((channel, down)) = pedal(msg) {
+        if down {
+            p.thru_pedal |= 1 << channel;
+        } else {
+            p.thru_pedal &= !(1 << channel);
+            let_go = Some(channel);
+            // The clips still hold the pedal here: their own pedal up lifts it.
+            if p.routes.iter().flatten().any(|r| r.encoder.holds_pedal(channel)) {
+                return owed_pedal_up(name, p, channel, stats);
+            }
+        }
+    }
+    // The feed's clock is read just before the backend is called, so the latency is the time to
+    // get here, not the backend's time to take the message.
+    match p.write(name, Some(feed), SentBy::Thru, Instant::now(), msg) {
+        Ok(handed) => {
+            // Counted once it went out. A message of input has an arrival to measure from; a
+            // release thru makes on its own has none, and counts as sent only.
+            stats.record_thru(arrived.zip(handed.clock).map(|(at, clock)| u64::try_from(clock.saturating_sub(at)).unwrap_or(0)));
+            if handed.retriggered {
+                stats.record_thru(None);
+            }
+        }
+        Err(error) => return p.disconnect(name, format!("{name}: {error}"), Instant::now(), stats),
+    }
+    if let Some(channel) = let_go {
+        owed_pedal_up(name, p, channel, stats);
+    }
+}
+/// The last live holder of `channel` on the port let go: send the pedal up of a clip route that
+/// was replaced while it held ([`clear_route`]), unless the pedal is up on the device already
+/// (the player's own pedal up went out), or a live holder or another clip still has it.
+fn owed_pedal_up<C: SyncPort>(name: &str, p: &mut Port<C>, channel: u8, stats: &Stats) {
+    let bit = 1u16 << channel;
+    if p.link.is_none() || p.wire.owed_pedal & bit == 0 || p.thru_pedal & bit != 0 || p.thru_keys[usize::from(channel)] != 0 {
+        return;
+    }
+    p.wire.owed_pedal &= !bit;
+    if p.wire.pedal & bit != 0 && !p.routes.iter().flatten().any(|r| r.encoder.holds_pedal(channel)) {
+        send_now(name, p, &[0xb0 | channel, 64, 0], stats);
+    }
+}
+/// The worker's MIDI Thru: the live input, what thru holds on the ports, and whether the
+/// transport was playing (a Stop lets go of it).
+#[derive(Default)]
+struct LiveThru {
+    feed: Option<Arc<MidiFeed>>,
+    thru: Thru,
+    was_playing: bool,
+    /// The pass that was playing when a Stop let go of what thru held: the step to stopped it
+    /// brings is that Stop's, and lets go of nothing more.
+    stopped: Option<u64>,
+    /// Every port is kept closed ([`Update::Hold`]): the worker opens and reopens none.
+    held: bool,
+}
+
+/// Most live messages the worker routes before it looks at the clips' deadlines and its control
+/// messages again. Each takes a scan of the routes and a send to each destination, so input that
+/// comes in faster than that is worked off in turns, not in one that has no end.
+const THRU_BATCH: usize = 64;
+impl LiveThru {
+    /// Take live input from `next` from now on. What the old input held is let go of: its keys'
+    /// releases will not come from the new one.
+    fn set_feed<C: SyncPort>(&mut self, next: Option<Arc<MidiFeed>>, ports: &mut BTreeMap<String, Port<C>>, stats: &Stats) {
+        if let Some(old) = self.feed.take() {
+            old.detach_thru(std::thread::current().id());
+            self.thru.release_all(&mut |name, msg| send_thru(ports, name, msg, &old, stats, None));
+        }
+        if let Some(f) = &next {
+            f.attach_thru(std::thread::current());
+        }
+        self.feed = next;
+    }
+    /// The ports that lost their last route are about to close: end what thru holds there while
+    /// they are still open. Once that went out, a later reopen has nothing to quiet.
+    fn release_closing<C: SyncPort>(&mut self, ports: &mut BTreeMap<String, Port<C>>, stats: &Stats) {
+        let Some(f) = &self.feed else { return };
+        for (name, p) in ports.iter_mut().filter(|(_, p)| p.routes.iter().all(Option::is_none)) {
+            self.thru.release_dest(name, &mut |_, msg| send_thru_on(name, p, msg, f, stats, None));
+            if p.link.is_some() {
+                self.thru.reopened(name);
+            }
+        }
+    }
+    /// The port `name` is about to close as it is no longer listed or its label is bound to
+    /// another port now: end what thru holds there while it is open, so that a device still
+    /// there does not keep it sounding. Sent to a port that is gone, it goes nowhere, so the
+    /// channels are still quieted when the label opens again ([`Self::reopened`]).
+    fn release_leaving<C: SyncPort>(&mut self, name: &str, p: &mut Port<C>, stats: &Stats) {
+        if let Some(f) = &self.feed {
+            self.thru.release_dest(name, &mut |_, msg| send_thru_on(name, p, msg, f, stats, None));
+        }
+    }
+    /// Every thru note off and pedal up (All MIDI Notes Off).
+    fn release_all<C: SyncPort>(&mut self, ports: &mut BTreeMap<String, Port<C>>, stats: &Stats) {
+        if let Some(f) = &self.feed {
+            self.thru.release_all(&mut |name, msg| send_thru(ports, name, msg, f, stats, None));
+        }
+    }
+    /// A Stop was asked for ([`Update::Stop`]): the live input queued before it (`mark`) is let
+    /// go of, as is everything thru holds, once, whatever the transport did with the Stop: it may
+    /// have been stopped already, or started again before the worker saw it stopped. A transport
+    /// that was playing and stops answers with a playing to stopped step, which this Stop has
+    /// served already ([`Self::service`]).
+    fn stop<C: SyncPort>(&mut self, mark: Option<usize>, ports: &mut BTreeMap<String, Port<C>>, stats: &Stats, view: &View) {
+        self.discard(mark);
+        self.release_all(ports, stats);
+        let state = view.lock().unwrap_or_else(std::sync::PoisonError::into_inner).transport_state();
+        match state {
+            // Still playing: the step to stopped is yet to come, and is this Stop's.
+            Some((pass, true)) => self.stopped = Some(pass),
+            // Already stopped, and the step to it not seen by [`Self::service`] yet: this Stop
+            // served it. It must not read as a second Stop that cuts off what is played next.
+            _ => {
+                self.stopped = None;
+                self.was_playing = false;
+            }
+        }
+    }
+    /// Drop the live input queued before `mark` ([`MidiFeed::thru_mark`]): a Stop or All MIDI
+    /// Notes Off that came after it let go of what it would start.
+    fn discard(&self, mark: Option<usize>) {
+        if let (Some(f), Some(mark)) = (&self.feed, mark) {
+            f.discard_thru_until(mark);
+        }
+    }
+    /// Send what arrived, and let go of what lost ports, a Stop or a change of the session end.
+    /// At most [`THRU_BATCH`] messages are taken: the worker has the clips' deadlines, control
+    /// and its end to see to as well. Whether more is waiting, so that it comes round again
+    /// without waiting.
+    fn service<C: SyncPort>(&mut self, ports: &mut BTreeMap<String, Port<C>>, stats: &Stats, session: &Session, view: &View, now: Instant) -> bool {
+        let Some(f) = &self.feed else { return false };
+        let thru = &mut self.thru;
+        let lost_at = |port: u8| f.thru_lost_at(port);
+        let lost = f.take_thru_lost();
+        if lost != 0 {
+            thru.release_ports(lost, &lost_at, &mut |name, msg| send_thru(ports, name, msg, f, stats, None));
+        }
+        let mut at = None;
+        let mut routed = 0;
+        while routed < THRU_BATCH
+            && let Some((arrived, e)) = f.next_thru()
+        {
+            routed += 1;
+            let at = *at.get_or_insert_with(|| play_position(view, now));
+            thru.route(session, f.ports(), at, &e, arrived, &mut |name, msg| send_thru(ports, name, msg, f, stats, Some(arrived)));
+        }
+        // A port that lost input while this went on: what it held up to then is let go of now,
+        // and a key struck after the loss is not (the stamps tell them apart).
+        let lost = f.take_thru_lost();
+        if lost != 0 {
+            thru.release_ports(lost, &lost_at, &mut |name, msg| send_thru(ports, name, msg, f, stats, None));
+        }
+        let state = view.lock().unwrap_or_else(std::sync::PoisonError::into_inner).transport_state();
+        let (pass, playing) = state.map_or((None, false), |(pass, playing)| (Some(pass), playing));
+        // A Stop that was asked for let go of everything already ([`Self::stop`]); the step it
+        // brings is not another. Another pass means that step never came.
+        if self.stopped.is_some_and(|stopped| pass != Some(stopped)) {
+            self.stopped = None;
+        }
+        if std::mem::replace(&mut self.was_playing, playing) && !playing && self.stopped.take().is_none() {
+            thru.release_all(&mut |name, msg| send_thru(ports, name, msg, f, stats, None));
+        }
+        if thru.holds() {
+            let at = at.unwrap_or_else(|| play_position(view, now));
+            thru.follow(session, f.ports(), at, &mut |name, msg| send_thru(ports, name, msg, f, stats, None));
+        }
+        f.thru_pending()
+    }
+    /// Maintain the connection and release or quiet notes when the underlying port changes.
+    fn maintain_port<C: SyncPort>(
+        &mut self,
+        name: &str,
+        p: &mut Port<C>,
+        listed: Option<&BTreeSet<String>>,
+        now: Instant,
+        stats: &Stats,
+        open: &mut impl ports::Connect<C>,
+    ) {
+        if self.held {
+            return;
+        }
+        let was_open = p.link.is_some();
+        // Closed below as no longer listed, or as its label is bound to another port now,
+        // which keep_open may open at once.
+        let leaving = was_open && now >= p.retry && listed.is_some_and(|l| !l.contains(name));
+        if leaving {
+            self.release_leaving(name, p, stats);
+        }
+        keep_open(name, p, listed, now, stats, open);
+        if (leaving || !was_open) && p.link.is_some() {
+            self.reopened(name, p, stats);
+            quiet_clips(name, p, stats);
+        }
+    }
+
+    /// The port `name` was opened again: the device may still hold what thru played before it
+    /// went. Quiet those channels (the clip encoder does the same for its own).
+    /// A send that fails closes the port, and the sends after it go nowhere: then every one of
+    /// these channels is quieted again when the port next opens.
+    fn reopened<C: SyncPort>(&mut self, name: &str, p: &mut Port<C>, stats: &Stats) {
+        p.thru_keys = [0; 16];
+        p.thru_pedal = 0;
+        p.wire = Wire::default();
+        let channels = self.thru.reopened(name);
+        for channel in (0..16u8).filter(|c| channels & (1 << c) != 0) {
+            send_now(name, p, &[0xb0 | channel, 64, 0], stats);
+            send_now(name, p, &[0xb0 | channel, 123, 0], stats);
+        }
+        if p.link.is_none() {
+            self.thru.unquieted(name, channels);
+        }
+    }
+}
+fn same_feed(a: Option<&Arc<MidiFeed>>, b: Option<&Arc<MidiFeed>>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+        (None, None) => true,
+        _ => false,
+    }
+}
+/// The play position for MIDI Thru's mute check (mute automation): where the last presented
+/// block puts `now`, 0 before the first.
+fn play_position(view: &View, now: Instant) -> i64 {
+    view.lock().unwrap_or_else(std::sync::PoisonError::into_inner).read(now, false, 0).0.map_or(0, |b| b.sample_index_at(now))
+}
+/// Stop the route `index` of `port`. Its notes end one by one; its pedal up and All Notes Off are
+/// not sent on a channel where MIDI Thru holds a key or the pedal, which the player still holds
+/// (a route replaced by an offset change, say). The pedal up is not lost: it waits
+/// ([`Wire::owed_pedal`]) and goes out when the last live holder of the channel lets go, unless
+/// the pedal is up by then or another clip route has it down. All MIDI Notes Off, and a port that
+/// closes, end Thru's notes too.
 fn clear_route<C: SyncPort>(name: &str, port: &mut Port<C>, index: usize, stats: &Stats) {
     port.future.retain(|event| event.route != index);
     if let Some(mut route) = port.routes[index].take() {
-        route.encoder.stop(&mut |msg| send_now(name, port, msg, stats));
+        route.encoder.stop(&mut |msg| {
+            if thru_holds_channel(&port.thru_keys, port.thru_pedal, msg, &[123]) {
+                return;
+            }
+            if let Some((channel, false)) = pedal(msg)
+                && thru_holds_on(&port.thru_keys, port.thru_pedal, channel)
+            {
+                port.wire.owed_pedal |= 1 << channel;
+                return;
+            }
+            send_now(name, port, msg, stats);
+        });
     }
 }
+
 /// How long past the end of the last block's audio (as heard without the port offset) a playing
 /// transport may go without another block before its notes are ended. Longer than the longest
 /// device buffer (8192 frames at 44.1 kHz, 186 ms) and a late or skipped publication; a live
 /// callback publishes the next block before the last one's audio ends.
 const AUDIO_RAN_OUT: Duration = Duration::from_millis(500);
 
+/// The port `name` was opened again: send the clips' quieting now ([`SyncEncoder::quiet`]),
+/// before MIDI Thru plays there. Run after [`LiveThru::reopened`], which lets go of what Thru held.
+/// A send that fails closes the port; the encoders' next [`SyncEncoder::reset`] keeps what was
+/// not delivered to quiet on the next reopen.
+fn quiet_clips<C: SyncPort>(name: &str, p: &mut Port<C>, stats: &Stats) {
+    let mut routes = std::mem::replace(&mut p.routes, std::array::from_fn(|_| None));
+    for r in routes.iter_mut().flatten() {
+        r.encoder.quiet(&mut |msg| send_now(name, p, msg, stats));
+    }
+    p.routes = routes;
+}
+
 /// Below this, the last stretch of a wait is one plain sleep.
 const FINE_SLEEP: Duration = Duration::from_micros(200);
 
-/// Sleep until `at`. A system may wake a sleeping thread late by a share of the time asked
-/// for (on the macOS test machine half of it: a 4 ms sleep took 6 ms), so sleep in halving
-/// steps; the last one is at most [`FINE_SLEEP`] long.
-fn sleep_until(at: Instant) {
+/// Sleep until `at`, or until live MIDI input is waiting for thru (`thru`): the input threads
+/// unpark the worker. A system may wake a sleeping thread late by a share of the time asked for
+/// (on the macOS test machine half of it: a 4 ms sleep took 6 ms), so sleep in halving steps;
+/// the last one is at most [`FINE_SLEEP`] long.
+fn sleep_until(at: Instant, thru: Option<&MidiFeed>) {
     loop {
-        let left = at.saturating_duration_since(Instant::now());
-        if left <= FINE_SLEEP {
-            std::thread::sleep(left);
+        if thru.is_some_and(MidiFeed::thru_pending) {
             return;
         }
-        std::thread::sleep(left / 2);
+        let left = at.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return;
+        }
+        std::thread::park_timeout(if left <= FINE_SLEEP { left } else { left / 2 });
     }
 }
 
 /// With a timed-out transport command the worker can be woken by either a control
 /// message or the first changed presentation. The thread park token survives a
 /// publication between reading the channel and entering the wait.
-fn wait_for_update(rx: &Receiver<Update>, next: Option<Instant>, connected: bool, wait_for_late_block: bool) -> Result<Option<Update>, ()> {
+///
+/// With live input attached for thru (`thru`), the worker never blocks on the channel alone: it
+/// parks, which both a control message and a live message end.
+fn wait_for_update(
+    rx: &Receiver<Update>,
+    next: Option<Instant>,
+    connected: bool,
+    wait_for_late_block: bool,
+    thru: Option<&MidiFeed>,
+) -> Result<Option<Update>, ()> {
     if let Some(at) = next {
         let delay = at.saturating_duration_since(Instant::now());
         if !connected && delay > Duration::from_millis(100) {
@@ -734,8 +1283,8 @@ fn wait_for_update(rx: &Receiver<Update>, next: Option<Instant>, connected: bool
         }
         // Keep native sub-millisecond precision. Check control and shutdown after at
         // most 10 ms of requested sleep; distant events stay queued across checks.
-        sleep_until(Instant::now() + delay.min(Duration::from_millis(10)));
-    } else if !wait_for_late_block {
+        sleep_until(Instant::now() + delay.min(Duration::from_millis(10)), thru);
+    } else if !wait_for_late_block && thru.is_none() {
         return rx.recv().map(Some).map_err(|_| ());
     }
     let receive = || match rx.try_recv() {
@@ -744,7 +1293,7 @@ fn wait_for_update(rx: &Receiver<Update>, next: Option<Instant>, connected: bool
         Err(_) => Err(()),
     };
     let update = receive()?;
-    if update.is_none() && next.is_none() {
+    if update.is_none() && next.is_none() && !thru.is_some_and(MidiFeed::thru_pending) {
         std::thread::park();
         // A single notification can mean either a published block or a queued
         // command. Consume the command before polling the timeline again.
@@ -1045,6 +1594,7 @@ fn drive_ports<C: SyncPort>(
     let mut update = None;
     let mut pending = Vec::<Event>::new();
     let mut failures = String::new();
+    let mut live = LiveThru::default();
     // Every port is kept closed ([`Update::Hold`]).
     let mut hold = Held::default();
     loop {
@@ -1057,6 +1607,7 @@ fn drive_ports<C: SyncPort>(
             awake = now + Duration::from_millis(150);
             match u {
                 Update::Session(s) => session = s,
+                Update::Feed(next) => live.set_feed(next, &mut ports, &stats),
                 Update::Routes(kind, dest, c, make) => {
                     let index = kind.index();
                     for (name, p) in &mut ports {
@@ -1075,7 +1626,12 @@ fn drive_ports<C: SyncPort>(
                         set_route(&mut ports, index, n, Route { map: None, offset: o, compensate: c, encoder, ran_out: None });
                     }
                 }
-                Update::Panic(messages) => {
+                Update::Stop(mark) => live.stop(mark, &mut ports, &stats, &view),
+                Update::Panic(messages, mark) => {
+                    // What was queued before the request would be played after the releases, and
+                    // sound for good if the release it needed is the one that was missing.
+                    live.discard(mark);
+                    live.release_all(&mut ports, &stats);
                     for (name, p) in &mut ports {
                         release_held(name, p, &stats);
                         messages(&mut |msg| send_now(name, p, msg, &stats));
@@ -1090,8 +1646,14 @@ fn drive_ports<C: SyncPort>(
                     transition = Some((before, unanswered.unwrap_or(now + Duration::from_secs(2)), stop || unanswered.is_some()));
                 }
             }
+            live.release_closing(&mut ports, &stats);
             ports.retain(|_, p| p.routes.iter().any(Option::is_some));
             stats.connected().retain(|n| ports.contains_key(n));
+            for p in ports.values_mut() {
+                if !same_feed(p.echo.as_ref(), live.feed.as_ref()) {
+                    p.echo.clone_from(&live.feed);
+                }
+            }
         }
         let mut next = None;
         let mut soon = |at: Instant| next = Some(next.map_or(at, |t: Instant| t.min(at)));
@@ -1101,23 +1663,25 @@ fn drive_ports<C: SyncPort>(
             wait_for_late_block = view.lock().unwrap_or_else(std::sync::PoisonError::into_inner).late_transport_waiter.is_some();
         }
         let observed_state = transition.and_then(|_| state());
+        // Live input left over from a bounded pass: come round again at once, after the clips and
+        // the control messages have had their turn.
+        if live.service(&mut ports, &stats, &session, &view, now) {
+            soon(now);
+        }
         // A removed device gives no send error (CoreMIDI drops what is sent to a destination
         // that is gone), so once a second the open ports are checked against the port list.
         let due: BTreeSet<String> = ports.iter().filter(|(_, p)| p.link.is_some() && now >= p.retry).map(|(name, _)| name.clone()).collect();
         let listed = if due.is_empty() { None } else { open.listed(&due) };
+        live.held = hold.on;
         for (name, p) in &mut ports {
-            if !hold.on {
-                keep_open(name, p, listed.as_ref(), now, &stats, &mut open);
-            }
+            live.maintain_port(name, p, listed.as_ref(), now, &stats, &mut open);
             if p.link.is_some() && open.lists() {
                 soon(p.retry);
             }
-            if let Some(at) = p.poll(name, now, &session, &view, &stats, &mut pending) {
-                // A closed port's retry does not wake a held worker: nothing opens before the
-                // release, which comes on the channel.
-                if !(hold.on && p.link.is_none()) {
-                    soon(at);
-                }
+            // A closed port's retry does not wake a held worker: nothing opens before the
+            // release, which comes on the channel.
+            if let Some(at) = p.poll(name, now, &session, &view, &stats, &mut pending).filter(|_| !(hold.on && p.link.is_none())) {
+                soon(at);
             }
         }
         if let Some(generation) = ports
@@ -1152,6 +1716,7 @@ fn drive_ports<C: SyncPort>(
                     // The callback may never answer (the audio device went away): the notes
                     // that sound end all the same.
                     if stop {
+                        live.release_all(&mut ports, &stats);
                         for (name, p) in &mut ports {
                             release_held(name, p, &stats);
                         }
@@ -1167,12 +1732,13 @@ fn drive_ports<C: SyncPort>(
             soon(now + Duration::from_millis(1));
         }
         let waiting_for_timing = ports.values().any(|p| p.waiting_for_timing);
-        match wait_for_update(&rx, next, connected, wait_for_late_block || waiting_for_timing) {
+        match wait_for_update(&rx, next, connected, wait_for_late_block || waiting_for_timing, live.feed.as_deref()) {
             Ok(next_update) => update = next_update,
             Err(()) => break,
         }
     }
     view.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear_waiters();
+    live.set_feed(None, &mut ports, &stats);
     for (name, p) in &mut ports {
         for index in 0..ROUTE_KINDS {
             clear_route(name, p, index, &stats);

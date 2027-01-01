@@ -303,7 +303,7 @@ pub struct UiState {
     pub video_fullscreen: bool,
     pub video_window_rect: Option<[f32; 4]>,
     pub workspace_dir: String,
-    /// The folder of impulse responses that the IR Reverb's window goes through: one for all
+    /// The folder of impulse responses that the Convolution Reverb's window goes through: one for all
     /// sessions, and not part of the layout.
     pub impulse_folder: String,
     /// The Workspace window's list: the column it is sorted by, and whether from the largest down.
@@ -1031,7 +1031,7 @@ pub struct SoundApp {
     midi_take_lost: u64,
     /// What the current pass has recorded so far, as the Edit window draws it.
     midi_preview: app::MidiPreview,
-    /// Per-track routes and the recording filter captured when this pass started.
+    /// Per-track routes, MIDI outputs and the recording filter captured when this pass started.
     midi_take_inputs: Vec<soundcraft_engine::io::MidiRecordInput>,
     /// The MIDI takes of the current pass that start or end during it: a track put in or taken
     /// out of record, or given another input.
@@ -1259,7 +1259,7 @@ pub struct SoundApp {
     /// undo step open for that readout, which commits the release position into it before ending it.
     edit_volume_press: bool,
     wants_keyboard: bool,
-    /// Where a dropped audio file becomes an IR Reverb's response: its window, track and slot (last frame's rects).
+    /// Where a dropped audio file becomes a Convolution Reverb's response: its window, track and slot (last frame's rects).
     pub impulse_drop_targets: Vec<(egui::Rect, TrackId, usize)>,
     /// Where a dropped audio file loads into a track's sampler (last frame's rects).
     pub sample_drop_targets: Vec<(egui::Rect, TrackId)>,
@@ -1378,6 +1378,10 @@ pub struct SoundApp {
     sim: Option<(Samples, Option<Samples>, Option<Range>)>,
     /// When Record last found nothing to record on, and why: the Record buttons show it for a moment.
     record_hint: Option<(f64, &'static str)>,
+    /// When a lost device last cancelled Record Ready (uptime), and what was lost: the other side of
+    /// the same device, lost a moment later, adds itself to that message instead of replacing it.
+    /// Cleared when the transport starts or the devices reopen.
+    record_ready_lost: Option<(f64, String)>,
     pub quit_requested: bool,
     /// A take was still recording, or in its punch tail, when Quit was asked for: it stays in the
     /// autosave also when its tail ends, and the take is placed, before the window closes.
