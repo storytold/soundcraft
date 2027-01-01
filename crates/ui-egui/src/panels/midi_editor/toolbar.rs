@@ -1,5 +1,5 @@
 //! The MIDI Editor's toolbar, under its title strip (#2443): the view switch and the tools, the
-//! Actions menu and Humanize, the menus for note color, grid and note length, the scale pickers,
+//! Actions menu and Humanize, the menus for note color, grid and note length, the scale pickers with Snap to Scale,
 //! Quantize with its strength and swing, Fit, and the switch that keeps the editor on the selected
 //! track. Everything it changes goes through a registered command.
 //!
@@ -13,14 +13,16 @@ use super::{
     announce, clip_notes, follow_note_map, header_radio, humanize_popup, note_op_hint, selected_notes, tool_icon_and_name, view_icon_and_name,
 };
 use crate::SoundApp;
+use crate::controls::EditorUi as _;
 use crate::localization::text;
 use crate::theme::{Tokens, bold, regular};
 use crate::toolbar::{note_value_id, note_value_name};
 use crate::widgets::{SelectorLabels, selector_box_named};
-use egui::{Align2, Color32, FontId, Id, Key, Popup, Rect, Role, Sense, Stroke, StrokeKind, Ui, WidgetInfo, pos2, vec2};
+use egui::{Align2, Color32, FontId, Id, Key, PointerButton, Popup, Rect, Role, Sense, Stroke, StrokeKind, Ui, WidgetInfo, pos2, vec2};
 use serde_json::{Value, json};
 use soundcraft_engine::cmd::{
-    MidiEditorTool, MidiEditorView, MidiNoteColor, MidiNoteLength, MidiQuantize, ScaleChoice, midi_editor_scale, midi_follows_track, session_key_at,
+    MidiEditorTool, MidiEditorView, MidiNoteColor, MidiNoteLength, MidiQuantize, ScaleChoice, midi_editor_scale, midi_editor_scale_snap,
+    midi_follows_track, session_key_at,
 };
 use soundcraft_midi::{Note, Scale, pitch_class_name};
 use soundcraft_model::ClipId;
@@ -93,6 +95,7 @@ enum Item {
     Length,
     ScaleRoot,
     Scale,
+    SnapToScale,
     Quantize,
     Strength,
     Swing,
@@ -112,7 +115,7 @@ fn groups(view: MidiEditorView, has_clip: bool) -> Vec<Vec<Item>> {
             let color = (view == MidiEditorView::PianoRoll).then_some(Item::Color);
             groups.push(color.into_iter().chain([Item::Grid, Item::Length]).collect());
             if view == MidiEditorView::PianoRoll {
-                groups.push(vec![Item::ScaleRoot, Item::Scale]);
+                groups.push(vec![Item::ScaleRoot, Item::Scale, Item::SnapToScale]);
             }
             groups.push(vec![Item::Quantize, Item::Strength, Item::Swing]);
         }
@@ -273,6 +276,7 @@ fn width(app: &SoundApp, ui: &Ui, item: Item, size: Size, clip: Option<ClipId>) 
         Item::Actions => text_width(ui, text("Actions"), font()) + PAD + 4.0 + CARET_W,
         Item::Humanize => text_width(ui, text("Humanize…"), font()) + 2.0 * PAD,
         Item::Fit => (text_width(ui, text("Fit"), font()) + 2.0 * PAD).max(size.icon_w),
+        Item::SnapToScale => (text_width(ui, text("Snap to Scale"), font()) + 2.0 * PAD).max(size.icon_w),
         Item::ScaleRoot | Item::Scale => {
             let Some(cid) = clip else { return 0.0 };
             let (label, value) = scale_labelled(app, item, cid);
@@ -449,6 +453,7 @@ fn control(app: &SoundApp, ui: &mut Ui, item: Item, r: Rect, size: Size, clip: O
         }
         Item::Fit => text_button(ui, r, "midi_fit", text("Fit"), text("Show the whole clip")).clicked().then_some(Run::Fit),
         Item::ScaleRoot | Item::Scale => scale_picker(app, ui, item, r, size, clip?),
+        Item::SnapToScale => snap_to_scale(app, ui, r, clip?),
         Item::Color => {
             let current = MidiNoteColor::current(s);
             labelled_menu(app, ui, item, r, size, |ui| {
@@ -490,7 +495,7 @@ fn control(app: &SoundApp, ui: &mut Ui, item: Item, r: Rect, size: Size, clip: O
             };
             labelled_menu(app, ui, item, r, size, |ui| {
                 let grid = crate::widgets::radio(ui, current.is_none(), text("Grid"));
-                ui.separator();
+                ui.rule();
                 // Triplet and Dotted change a fixed length, so they wait for one.
                 let (picked, focus) = note_values(ui, &MidiNoteLength::VALUES, current, current.is_some());
                 let length = if grid.clicked() {
@@ -539,6 +544,26 @@ fn text_button(ui: &mut Ui, r: Rect, key: &str, label: &str, tip: &str) -> egui:
     resp.on_hover_text(tip)
 }
 
+/// The Snap to Scale toggle, which new and moved notes follow. It is off-limits while no scale is
+/// shown, and says why.
+fn snap_to_scale(app: &SoundApp, ui: &mut Ui, r: Rect, cid: ClipId) -> Option<Run> {
+    let s = app.engine.session();
+    let enabled = midi_editor_scale(s).resolve(s, s.find_clip(cid).map_or(0, |(_, c)| c.start)).is_some();
+    let (name, on) = (text("Snap to Scale"), midi_editor_scale_snap(s));
+    let resp = ui.interact(r, ui.scope_id().with("midi_snap_to_scale"), if enabled { Sense::click() } else { Sense::hover() });
+    resp.widget_info(|| WidgetInfo::selected(Role::Button, enabled, on, name));
+    let color = paint_button(ui, r, on, enabled && resp.hovered(), enabled && resp.has_focus());
+    let color = if enabled { color } else { color.gamma_multiply(0.5) };
+    ui.painter().text(r.center(), Align2::CENTER_CENTER, name, font(), color);
+    let tip = if enabled { name } else { text("Choose a scale, or add a session key, to snap to it") };
+    let resp = resp.on_hover_text(tip);
+    // As with the pickers, the mouse leaves the keyboard to the roll; Enter keeps it on the toggle.
+    if resp.clicked_by(PointerButton::Primary) {
+        resp.surrender_focus();
+    }
+    resp.clicked().then(|| Run::Set("midi.scale_snap", json!({"on": !on})))
+}
+
 /// The scale pickers: a root, and a scale or follow the session key or none.
 fn scale_picker(app: &SoundApp, ui: &mut Ui, item: Item, r: Rect, size: Size, cid: ClipId) -> Option<Run> {
     let t = Tokens::current();
@@ -560,25 +585,26 @@ fn scale_picker(app: &SoundApp, ui: &mut Ui, item: Item, r: Rect, size: Size, ci
     let resp = selector_box_named(&mut child, field.width(), CONTROL_H, &value, t.text, SelectorLabels { name, value: &value, tooltip: &tooltip });
     let mut pick: Option<Value> = None;
     picker_menu(&resp, |ui| {
+        let choices = crate::controls::MenuChoices::new(ui);
         if item == Item::ScaleRoot {
             for pc in 0..12u8 {
-                if ui.selectable_label(shown.is_some_and(|k| k.root == pc), pitch_class_name(pc)).clicked() {
+                if choices.choice(ui, shown.is_some_and(|k| k.root == pc), pitch_class_name(pc)).clicked() {
                     // A root on its own keeps the scale shown, or starts at Major.
                     let scale = shown.map_or(Scale::Major, |k| k.scale);
                     pick = Some(json!({"scale": scale.id(), "root": pc}));
                 }
             }
         } else {
-            if ui.selectable_label(choice == ScaleChoice::Follow, text("Follow Session Key")).clicked() {
+            if choices.choice(ui, choice == ScaleChoice::Follow, text("Follow Session Key")).clicked() {
                 pick = Some(json!({"scale": "follow"}));
             }
-            if ui.selectable_label(choice == ScaleChoice::Off, text("None")).clicked() {
+            if choices.choice(ui, choice == ScaleChoice::Off, text("None")).clicked() {
                 pick = Some(json!({"scale": "none"}));
             }
-            ui.separator();
+            ui.rule();
             for scale in Scale::ALL {
                 let on = matches!(choice, ScaleChoice::Fixed(k) if k.scale == scale);
-                if ui.selectable_label(on, text(scale.label())).clicked() {
+                if choices.choice(ui, on, text(scale.label())).clicked() {
                     // Choosing a scale while following keeps the followed root.
                     let root = shown.map_or(0, |k| k.root);
                     pick = Some(json!({"scale": scale.id(), "root": root}));
@@ -717,7 +743,7 @@ fn note_values(ui: &mut Ui, values: &[NoteValue], current: Option<NoteLength>, m
             picked = Some((*v, dotted, triplet));
         }
     }
-    ui.separator();
+    ui.rule();
     if ui.add_enabled(modify, egui::Checkbox::new(&mut triplet, text("Triplet"))).clicked() {
         picked = Some((value, false, triplet));
     }
@@ -745,7 +771,7 @@ fn actions(app: &SoundApp, ui: &mut Ui, r: Rect) -> Option<Run> {
             (text("Remove Duplicate Notes"), "event.remove_duplicate_notes", json!({})),
         ];
         for (label, id, params) in items {
-            let mut resp = ui.button(label);
+            let mut resp = ui.action(label);
             if let Some(hint) = note_op_hint(id) {
                 resp = resp.on_hover_text(hint);
             }
@@ -754,17 +780,17 @@ fn actions(app: &SoundApp, ui: &mut Ui, r: Rect) -> Option<Run> {
                 run = Some(Run::Notes { label, id, params });
             }
         }
-        ui.separator();
+        ui.rule();
         // These change the selected notes only, so they wait for a selection.
         for (label, add) in [(text("Vel −10"), -10), (text("Vel +10"), 10)] {
-            let resp = ui.add_enabled(has_selection, egui::Button::new(label));
+            let resp = ui.add_enabled(has_selection, crate::controls::Action::new(label));
             if resp.on_disabled_hover_text(text("Select notes to change their velocity")).clicked() {
                 run = Some(Run::Velocity { label, add });
             }
         }
         // The fretboard always names the notes on its neck.
         if MidiEditorView::current(app.engine.session()) != MidiEditorView::Fretboard {
-            ui.separator();
+            ui.rule();
             let mut names = soundcraft_engine::cmd::midi_editor_note_names(app.engine.session());
             if ui.checkbox(&mut names, text("Show Note Names")).changed() {
                 run = Some(Run::Set("midi.editor_note_names", json!({"value": names})));
@@ -850,10 +876,29 @@ fn run_on_notes(app: &mut SoundApp, cid: ClipId, label: &str, id: &str, mut para
             if !follow_note_map(app, cid, &reply, old_len, new_len) && !unchanged {
                 app.midi.selected.clear();
             }
-            announce(app, crate::localized_format!("Done: {action}", action = label));
+            if !say_left_in_place(app, id, &reply) {
+                announce(app, crate::localized_format!("Done: {action}", action = label));
+            }
         }
         Err(e) => refuse(app, &e),
     }
+}
+
+/// Says so when Quantize, the command `id`, left notes where they were, as their grid line is outside the clip. The status
+/// line shows it until Quantize next succeeds. Whether any stayed.
+fn say_left_in_place(app: &mut SoundApp, id: &str, reply: &Value) -> bool {
+    let words = match reply.get("left_in_place").and_then(Value::as_u64) {
+        None | Some(0) => return false,
+        Some(1) => text("Quantize left 1 note in place: its grid line is outside the clip.").to_owned(),
+        Some(n) => crate::localized_format!("Quantize left {n} notes in place: their grid lines are outside the clip.", n = n),
+    };
+    app.show_command_error_text(id, words.clone());
+    // It is about notes of this session: opening another one takes it away.
+    app.document_command_status = Some(app.ui.status.clone());
+    // As in [`refuse`], it is said here.
+    app.ui.announcement.clear();
+    announce(app, words);
+    true
 }
 
 #[cfg(test)]

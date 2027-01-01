@@ -5,6 +5,7 @@
 //! `session.open` from the CLI, MCP and the control channel still answers once it is open.
 
 use crate::SoundApp;
+use crate::controls::EditorUi as _;
 use crate::theme::{Tokens, bold};
 use serde_json::{Value, json};
 use soundcraft_engine::file_access::{self, AutomationRoots};
@@ -113,7 +114,7 @@ impl Opening {
 }
 
 /// Runs `id`, reading the session on a worker when it opens one. Null when it is still being read:
-/// [`step`] finishes it.
+/// [`step`] finishes it. Any other command runs as [`crate::work::run`] does.
 pub(crate) fn run(app: &mut SoundApp, id: &str, params: Value) -> Result<Value, String> {
     start_opening(app, id, params, Going::Unasked)
 }
@@ -146,7 +147,7 @@ fn start_opening(app: &mut SoundApp, id: &str, params: Value, going: Going) -> R
     };
     // The browser has no threads. Without a path, or while recording, the command says why not.
     let Some(path) = path.filter(|_| !cfg!(target_arch = "wasm32") && !app.engine.transport.recording) else {
-        return app.run(id, params);
+        return crate::work::run(app, id, params);
     };
     if crate::bounce::refuses_session_switch(app) {
         return Err(app.ui.status.clone());
@@ -243,7 +244,7 @@ pub fn step(app: &mut SoundApp) {
         // The rest were for a session that didn't open. (One that waits for a crash notice hasn't failed: they wait
         // behind it.)
         let session = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("scraft"));
-        if session && app.plugin_crash_notices.is_empty() && !app.opening.pending() && !asking(app) && app.engine.session_serial() == open {
+        if session && !crate::dialogs::plugin_crash::asking(app) && !app.opening.pending() && !asking(app) && app.engine.session_serial() == open {
             return;
         }
     }
@@ -353,15 +354,15 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context, esc_taken: bool) {
     egui::Modal::new(egui::Id::unique("open_progress")).show(ctx, |ui| {
         ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
         ui.set_width(320.0);
-        let title = ui.label(egui::RichText::new(crate::localized_format!("Opening {name}", name = file_name(&job.path))).font(bold(13.0)));
-        ui.add(egui::ProgressBar::new(job.progress.fraction())).labelled_by(title.id);
+        let title = ui.caption(egui::RichText::new(crate::localized_format!("Opening {name}", name = file_name(&job.path))).font(bold(13.0)));
+        ui.progress(job.progress.fraction()).labelled_by(title.id);
         ui.horizontal(|ui| {
-            stop |= ui.button(crate::localization::text("Cancel")).clicked();
+            stop |= ui.action(crate::localization::text("Cancel")).clicked();
             let phase = match job.progress.sources() {
                 Some((done, all)) => crate::localized_format!("{done} of {all} audio files", done = done, all = all),
                 None => crate::localization::text("Reading the session").to_owned(),
             };
-            ui.label(egui::RichText::new(phase).color(Tokens::current().text_dim));
+            ui.caption(egui::RichText::new(phase).color(Tokens::current().text_dim));
         });
     });
     if stop {
@@ -515,6 +516,8 @@ mod tests {
             assert!(app.run(no_undo_step, json!({"feet_frames": "12+08"})).unwrap_err().contains("being opened"), "{no_undo_step}");
         }
         app.run("transport.stop", json!({})).unwrap();
+        // Nor does one start in the background, to end up in the new session or be lost.
+        assert!(crate::work::run(&mut app, "audiosuite.process", json!({"process": "reverse"})).is_err() && !app.work.busy());
         // The new session would cut a take short, and a save could replace the file being read.
         assert!(app.run("transport.record", json!({})).is_err());
         assert!(app.run("session.save", json!({"path": saved.song(), "replace": true})).is_err());
@@ -1158,6 +1161,31 @@ mod tests {
         assert_eq!(app.unstored_plugins, [(track, slot)]);
     }
 
+    /// The plugin that isn't asked for its settings belongs to the session that goes: the one that opens says nothing of it.
+    #[test]
+    fn a_plugin_that_is_left_alone_is_not_named_in_the_session_that_opens() {
+        let saved = Saved::new("left-alone");
+        let e = soundcraft_engine::demo::demo_engine();
+        let (track, slot) = (e.session().track_by_name("Keys").unwrap().id, soundcraft_mix::INSTRUMENT_SLOT);
+        let player = soundcraft_playback::Player::with_generations(e.session_arc(), e.state_generations(), &Default::default());
+        player.set_state_reader(track, slot, Box::new(|| Some(vec![1])));
+        let root = saved.0.join("Autosave");
+        std::fs::create_dir_all(&root).unwrap();
+        // (empty for a plugin of SoundCraft's own, which stands in for an installed one here)
+        let id = player.live_plugin(track, slot).unwrap_or_default();
+        std::fs::write(root.join("plugins-that-never-answer.json"), json!([id]).to_string()).unwrap();
+        let mut app = SoundApp::new(e, Some(player), Services::default());
+        app.autosave_dir = Some(root);
+        // Changed in its own window, and Don't Save was the answer.
+        app.unstored_plugins.push((track, slot));
+        let tx = start(&mut app, &saved.song());
+        app.opening.job.as_mut().unwrap().let_go = vec![(track, slot)];
+        tx.send(saved.read()).unwrap();
+        step(&mut app);
+        assert!(app.engine.session().track_by_name("Kick").is_some() && app.dialogs.open_name().is_none());
+        assert!(app.unasked.is_empty() && !app.ui.status.contains("Keys"), "{}", app.ui.status);
+    }
+
     #[test]
     fn a_file_opened_meanwhile_goes_into_the_new_session() {
         let saved = Saved::new("after");
@@ -1197,32 +1225,42 @@ mod tests {
         }
     }
 
+    /// Puts up a notice about the last run: one that names a plugin, or the question after a crash during playback.
+    fn crash_notice(app: &mut SoundApp, during_playback: bool) {
+        use soundcraft_dsp::plugin_activity::{Action, Note};
+        if during_playback {
+            app.playback_crash = Some("Night Drive".to_owned());
+        } else {
+            app.plugin_crash_notices = vec![Note { plugin: "Bad Reverb".into(), format: "VST3".into(), action: Action::SetUp }];
+        }
+    }
+
     /// A session that opens drops the files that wait for a crash notice. One given while it is read belongs to it.
     #[test]
     fn a_file_opened_meanwhile_under_a_crash_notice_waits_for_the_new_session_first() {
-        use soundcraft_dsp::plugin_activity::{Action, Note};
-        let saved = Saved::new("after-notice");
-        let wav = extra(&saved);
-        let mut app = app();
-        app.plugin_crash_notices = vec![Note { plugin: "Bad Reverb".into(), format: "VST3".into(), action: Action::SetUp }];
-        let tx = start(&mut app, &saved.song());
-        // A session among them waits for the notice too, and what was given after it stays behind it.
-        crate::dialogs::open_path(&mut app, &saved.song());
-        crate::dialogs::open_path(&mut app, &wav);
-        tx.send(saved.read()).unwrap();
-        settle(&mut app);
-        assert!(app.engine.session().track_by_name("Kick").is_some());
-        assert!(app.open_after_crash_notice.iter().map(|(path, _)| path).eq([&saved.song(), &wav]), "they open once the notice is closed");
+        for during_playback in [false, true] {
+            let saved = Saved::new("after-notice");
+            let wav = extra(&saved);
+            let mut app = app();
+            crash_notice(&mut app, during_playback);
+            let tx = start(&mut app, &saved.song());
+            // A session among them waits for the notice too, and what was given after it stays behind it.
+            crate::dialogs::open_path(&mut app, &saved.song());
+            crate::dialogs::open_path(&mut app, &wav);
+            tx.send(saved.read()).unwrap();
+            settle(&mut app);
+            assert!(app.engine.session().track_by_name("Kick").is_some());
+            assert!(app.open_after_crash_notice.iter().map(|(path, _)| path).eq([&saved.song(), &wav]), "they open once the notice is closed");
+        }
     }
 
     /// A session chosen after the files that wait for the notice comes first, also while it is still being read.
     #[test]
     fn a_session_being_opened_comes_before_the_files_that_wait_for_the_crash_notice() {
-        use soundcraft_dsp::plugin_activity::{Action, Note};
         let (launch, later) = (Saved::new("notice-launch"), Saved::new("notice-later"));
-        for opens in [true, false] {
+        for (opens, during_playback) in [(true, false), (false, false), (true, true), (false, true)] {
             let mut app = app();
-            app.plugin_crash_notices = vec![Note { plugin: "Bad Reverb".into(), format: "VST3".into(), action: Action::SetUp }];
+            crash_notice(&mut app, during_playback);
             crate::dialogs::open_path(&mut app, &launch.song());
             let tx = start(&mut app, &later.song());
             let mut h = harness(app);
@@ -1230,7 +1268,7 @@ mod tests {
             // The progress window is modal: Esc is what still reaches the notice.
             h.key_press(egui::Key::Escape);
             h.run_steps(3);
-            assert!(h.state().plugin_crash_notices.is_empty() && h.state().opening.busy());
+            assert!(!crate::dialogs::plugin_crash::asking(h.state()) && h.state().opening.busy());
             tx.send(if opens { later.read() } else { Err("gone".to_owned()) }).unwrap();
             h.run_steps(3);
             settle(h.state_mut());
@@ -1299,38 +1337,41 @@ mod tests {
     /// take the question's place on the same key.
     #[test]
     fn escape_on_a_question_over_the_crash_notice_leaves_the_notice_up() {
-        use soundcraft_dsp::plugin_activity::{Action, Note};
         let (launch, picked) = (Saved::new("notice-esc-launch"), Saved::new("notice-esc-picked"));
-        let mut app = app();
-        app.run("track.new", json!({"name": "Vocal"})).unwrap();
-        app.plugin_crash_notices = vec![Note { plugin: "Bad Reverb".into(), format: "VST3".into(), action: Action::SetUp }];
-        crate::dialogs::open_path(&mut app, &launch.song());
-        crate::dialogs::run_or_ask(&mut app, "session.open", json!({"path": picked.song()})).unwrap();
-        let mut h = harness(app);
-        h.run_steps(3);
-        h.key_press(egui::Key::Escape);
-        h.run_steps(3);
-        assert!(h.state().dialogs.open.is_none(), "{:?}", h.state().dialogs.open);
-        assert_eq!((h.state().plugin_crash_notices.len(), h.state().open_after_crash_notice.len()), (1, 1));
-        h.key_press(egui::Key::Escape);
-        h.run_steps(3);
-        assert!(h.state().plugin_crash_notices.is_empty(), "the next Escape closes the notice");
+        for during_playback in [false, true] {
+            let mut app = app();
+            app.run("track.new", json!({"name": "Vocal"})).unwrap();
+            crash_notice(&mut app, during_playback);
+            crate::dialogs::open_path(&mut app, &launch.song());
+            crate::dialogs::run_or_ask(&mut app, "session.open", json!({"path": picked.song()})).unwrap();
+            let mut h = harness(app);
+            h.run_steps(3);
+            h.key_press(egui::Key::Escape);
+            h.run_steps(3);
+            assert!(h.state().dialogs.open.is_none(), "{:?}", h.state().dialogs.open);
+            assert!(crate::dialogs::plugin_crash::asking(h.state()), "the notice stays");
+            assert_eq!(h.state().open_after_crash_notice.len(), 1);
+            h.key_press(egui::Key::Escape);
+            h.run_steps(3);
+            assert!(!crate::dialogs::plugin_crash::asking(h.state()), "the next Escape closes the notice");
+        }
     }
 
     /// The Escape that closes the notice doesn't answer the question the session that waited for it asks.
     #[test]
     fn escape_on_the_crash_notice_leaves_the_question_of_the_waiting_session_up() {
-        use soundcraft_dsp::plugin_activity::{Action, Note};
-        let launch = Saved::new("notice-esc-asks");
-        let mut app = app();
-        app.run("track.new", json!({"name": "Vocal"})).unwrap();
-        app.plugin_crash_notices = vec![Note { plugin: "Bad Reverb".into(), format: "VST3".into(), action: Action::SetUp }];
-        crate::dialogs::open_path(&mut app, &launch.song());
-        let mut h = harness(app);
-        h.run_steps(3);
-        h.key_press(egui::Key::Escape);
-        h.run_steps(3);
-        assert!(h.state().plugin_crash_notices.is_empty() && h.state().open_after_crash_notice.is_empty());
-        assert_eq!(h.state().dialogs.open_name(), Some("save_changes"), "the launch file asks about the changes");
+        for during_playback in [false, true] {
+            let launch = Saved::new("notice-esc-asks");
+            let mut app = app();
+            app.run("track.new", json!({"name": "Vocal"})).unwrap();
+            crash_notice(&mut app, during_playback);
+            crate::dialogs::open_path(&mut app, &launch.song());
+            let mut h = harness(app);
+            h.run_steps(3);
+            h.key_press(egui::Key::Escape);
+            h.run_steps(3);
+            assert!(!crate::dialogs::plugin_crash::asking(h.state()) && h.state().open_after_crash_notice.is_empty());
+            assert_eq!(h.state().dialogs.open_name(), Some("save_changes"), "the launch file asks about the changes");
+        }
     }
 }

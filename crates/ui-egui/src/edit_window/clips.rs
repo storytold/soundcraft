@@ -307,18 +307,31 @@ pub(super) fn trim_lane_preview(app: &SoundApp, s: &Session, track: &Track) -> O
 }
 
 /// Where the pass's plan will place `len` recorded samples; the selection and Loop Record can change while it runs.
-pub(super) fn live_take_span(app: &SoundApp, len: Samples) -> Option<(Samples, Range)> {
+/// `bus` is for the take of a bus, which the mix has lined up already: no measured delay moves it.
+pub(super) fn live_take_span(app: &SoundApp, len: Samples, bus: bool) -> Option<(Samples, Range)> {
+    // A take the ASIO output's callback clock places is shown where its measured delay puts it.
+    if !bus
+        && app.record_alignment_pending
+        && let Some(plan) = app.take_plan.as_ref().filter(|plan| plan.placement_offset != 0)
+    {
+        let start = plan.pass.and(plan.punch).map_or(plan.start, |loop_range| loop_range.start);
+        // Measured from where the passes start: a loop take's pre-roll is skipped, as placement
+        // skips it.
+        let lead = plan.placement_offset.saturating_add(start.saturating_sub(plan.start));
+        return soundcraft_engine::io::live_span_placed(start, lead, plan.pass, plan.crop(), len);
+    }
     let (start, pass) = app.take_plan.as_ref().map_or((app.record_start, None), |plan| (plan.start, plan.pass));
     soundcraft_engine::io::live_span(start, pass, app.punch, len)
 }
 
 /// The take `track` is recording, drawn in red as it grows, as in Pro Tools.
 pub(super) fn draw_live_take(app: &SoundApp, painter: &egui::Painter, s: &Session, track: &Track, tl: Rect, lane: Rect) {
-    let recording = app.recorder.iter().chain(&app.bus_recorders).find_map(|rec| Some((rec.take_rate(), rec.live_take(track.id)?)));
-    let Some((rate, take)) = recording else { return };
+    let recorders = app.recorder.iter().map(|rec| (false, rec)).chain(app.bus_recorders.iter().map(|rec| (true, rec)));
+    let recording = recorders.into_iter().find_map(|(bus, rec)| Some((bus, rec.take_rate(), rec.live_take(track.id)?)));
+    let Some((bus, rate, take)) = recording else { return };
     let block_len = soundcraft_playback::record::LIVE_BLOCK as f64 * s.sample_rate.as_f64() / f64::from(rate.max(1));
     let len = soundcraft_time::to_samples(take.first().map_or(0, Vec::len) as f64 * block_len);
-    let Some((origin, span)) = live_take_span(app, len) else { return };
+    let Some((origin, span)) = live_take_span(app, len, bus) else { return };
     let r = Rect::from_min_max(pos2(x_of(s, tl, span.start), lane.min.y + 1.0), pos2(x_of(s, tl, span.end), lane.max.y - 1.0));
     let t = Tokens::current();
     let (body, _, wave) = clip_colors([t.rec.r(), t.rec.g(), t.rec.b()], false);
@@ -366,15 +379,19 @@ pub(super) fn draw_live_midi_take(app: &SoundApp, painter: &egui::Painter, s: &S
     }
 }
 
-/// The translucent white or black that turns `bg` into `line`, so grid lines also show over clips.
-fn grid_veil(line: Color32, bg: Color32) -> Color32 {
-    let level = |c: Color32| (f32::from(c.r()) + f32::from(c.g()) + f32::from(c.b())) / 3.0;
-    let (l, b) = (level(line), level(bg));
-    if l > b {
-        Color32::from_white_alpha(((l - b) / (255.0 - b) * 255.0).round() as u8)
-    } else {
-        Color32::from_black_alpha(((b - l) / b.max(1.0) * 255.0).round() as u8)
-    }
+/// The color that draws `line` over `bg` and lets clips under it show through: near white or black for a gray line, the
+/// line's own hue for a colored one. It never covers more than half of what is under it, so a strong picked color stays
+/// readable over clips, and a line that is itself translucent is fainter still.
+pub(crate) fn grid_veil(line: Color32, bg: Color32) -> Color32 {
+    let [r, g, b, opacity] = line.to_srgba_unmultiplied();
+    let channels = [(r, bg.r()), (g, bg.g()), (b, bg.b())].map(|(l, b)| (f32::from(l), f32::from(b)));
+    let needed = |(l, b): (f32, f32)| if l > b { (l - b) / (255.0 - b) } else { (b - l) / b.max(1.0) };
+    // The most translucent color that turns `bg` into the line.
+    let alpha = channels.map(needed).into_iter().fold(0.0, f32::max);
+    let strength = f32::from(opacity) / 255.0 * (0.5 / alpha.max(0.5));
+    // Premultiplied: what is missing after `bg` shows through.
+    let [r, g, b] = channels.map(|(l, b)| ((l - b * (1.0 - alpha)) * strength).round() as u8);
+    Color32::from_rgba_premultiplied(r, g, b, (alpha * strength * 255.0).round() as u8)
 }
 
 /// What `draw_clip` draws into: the app, painter and session, and the track lane the clips sit on.
@@ -678,13 +695,10 @@ fn draw_clip_content(cl: &ClipLane<'_>, clip: &Clip, g: &ClipGeom<'_>) {
                     }
                 }
             } else {
-                text_pill(
+                missing_pill(
                     &painter.with_clip_rect(painter.clip_rect().intersect(body_r)),
-                    body_r.center(),
-                    Align2::CENTER_CENTER,
+                    body_r,
                     crate::localization::text("media offline").to_owned(),
-                    regular(10.0),
-                    Color32::WHITE,
                 );
             }
         }
@@ -1048,12 +1062,22 @@ pub(super) const PILL_BG: Color32 = Color32::from_black_alpha(150);
 /// The FX mark's pale yellow, light enough for 4.5:1 on the pill.
 pub(super) const FX_MARK: Color32 = Color32::from_rgb(255, 240, 150);
 
+/// Says in the middle of `body` that a clip's file is missing, on the theme's red so it stands out from the clip.
+pub(crate) fn missing_pill(painter: &egui::Painter, body: Rect, text: String) {
+    let t = Tokens::current();
+    pill(painter, body.center(), Align2::CENTER_CENTER, text, regular(10.0), t.missing_text, t.missing);
+}
+
 /// `text` in `ink` on a dark pill like the name's, placed by `align` at `at`, so it reads on any
 /// clip body.
-fn text_pill(painter: &egui::Painter, at: Pos2, align: Align2, text: String, font: egui::FontId, ink: Color32) {
+pub(crate) fn text_pill(painter: &egui::Painter, at: Pos2, align: Align2, text: String, font: egui::FontId, ink: Color32) {
+    pill(painter, at, align, text, font, ink, PILL_BG);
+}
+
+fn pill(painter: &egui::Painter, at: Pos2, align: Align2, text: String, font: egui::FontId, ink: Color32, ground: Color32) {
     let galley = painter.layout_no_wrap(text, font, ink);
     let rect = align.anchor_size(at, galley.size() + vec2(2.0 * PILL_PAD, 2.0));
-    painter.rect_filled(rect, CornerRadius::same(3), PILL_BG);
+    painter.rect_filled(rect, CornerRadius::same(3), ground);
     painter.galley(rect.center() - galley.size() * 0.5, galley, ink);
 }
 

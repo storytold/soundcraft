@@ -421,6 +421,26 @@ fn an_edit_by_key_is_announced() {
     assert!(said(&h).contains(&name), "the moved note was not announced: {:?}", said(&h));
 }
 
+/// Snap to Scale holds for the keys of a focused note too, wherever the pointer is, and the new pitch is what is read.
+#[test]
+fn with_snap_to_scale_up_moves_a_focused_note_or_chord_by_a_scale_step() {
+    let (mut h, clip) = harness(&[60, 64, 67]);
+    h.state_mut().run("midi.scale", json!({"scale": "major", "root": "C"})).unwrap();
+    h.state_mut().run("midi.scale_snap", json!({"on": true})).unwrap();
+    focus_roll(&mut h);
+    let pitches = |h: &Harness<'_, SoundApp>| -> Vec<u8> { notes(h, clip).iter().map(|n| n.pitch).collect() };
+    press(&mut h, Key::ArrowUp);
+    assert_eq!(pitches(&h), [62, 64, 67], "C goes to D, past C sharp");
+    let read = focused(&h).unwrap();
+    assert!(read.starts_with(&format!("{},", soundcraft_midi::note_name(62))), "the focus is on {read}");
+    press(&mut h, Key::ArrowDown);
+    press_with(&mut h, Key::A, Modifiers::COMMAND);
+    press(&mut h, Key::ArrowUp);
+    assert_eq!(pitches(&h), [62, 65, 69], "C-E-G goes to D-F-A");
+    press_with(&mut h, Key::ArrowUp, Modifiers::SHIFT);
+    assert_eq!(pitches(&h), [74, 77, 81], "Shift still goes by an octave");
+}
+
 /// Space plays and Undo works from a focused note, as from a fret or a step.
 #[test]
 fn space_and_undo_reach_the_session_from_a_focused_note() {
@@ -763,4 +783,26 @@ fn the_velocity_buttons_keep_the_focused_note() {
     let now = notes(&h, clip);
     assert!(now[0].start < now[1].start, "the notes were sorted");
     assert_eq!(on(&h), before, "the focus went to the other note");
+}
+
+/// Also when the change leaves one note as loud as the other was before it: the roll never goes back to the notes
+/// from before the button.
+#[test]
+fn the_velocity_buttons_keep_the_focused_note_beside_one_as_loud() {
+    let (mut h, clip) = harness(&[60, 64]);
+    store(&mut h, clip, |notes| {
+        notes[0].velocity = 90;
+        notes[1].velocity = 100;
+    });
+    focus_roll(&mut h);
+    h.state_mut().midi.selected = vec![0, 1];
+    h.state_mut().midi.note_cursor = 1;
+    h.run_steps(2);
+    h.get_by_role_and_label(Role::Button, "Actions").click();
+    h.run_steps(3);
+    h.get_by_role_and_label(Role::Button, "Vel +10").click();
+    h.run_steps(3);
+    let now = notes(&h, clip);
+    assert_eq!(now[0].velocity, 100, "as loud as the other was");
+    assert_eq!(now[h.state().midi.note_cursor].pitch, 64, "the focus went to the other note");
 }

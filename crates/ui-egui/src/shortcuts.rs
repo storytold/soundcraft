@@ -276,9 +276,10 @@ pub(crate) fn shortcuts_held(app: &SoundApp) -> bool {
 }
 
 /// Whether Tab, or with `shift` Shift+Tab, has something to do in the focused session view: the shortcuts run and
-/// `edit.tab` has a stop ahead.
+/// `edit.tab` has a stop ahead, or may have one on a selected track once it has placed the take still being finished.
 pub(crate) fn tab_has_work(app: &SoundApp, shift: bool) -> bool {
-    !dialog_open(app) && soundcraft_engine::cmd::tab_stop_ahead(app.engine.session(), shift)
+    let s = app.engine.session();
+    !dialog_open(app) && (soundcraft_engine::cmd::tab_stop_ahead(s, shift) || app.finishing.is_some() && !s.edit.selected_tracks.is_empty())
 }
 
 #[derive(Clone, Default)]
@@ -296,7 +297,7 @@ fn keys_from_tool_windows_id() -> egui::Id {
 /// the window's controls run, as [`handle`] asks. A text field or a menu there keeps every key, any other focused
 /// control the keys it acts on itself ([`passes_focus`]); Escape closes the window and Tab moves the focus in it.
 pub(crate) fn leave_keys_to_session(ctx: &egui::Context) {
-    if text_has_keyboard(ctx) || egui::Popup::is_any_open(ctx) {
+    if text_has_keyboard(ctx) || crate::framework::any_popup_open(ctx) {
         return;
     }
     let focused = crate::framework::widget_has_keyboard(ctx);
@@ -418,7 +419,7 @@ pub fn handle(app: &mut SoundApp, ctx: &egui::Context) {
     // Cmd and Ctrl are separate keys only on macOS (asked at runtime so the web build in a Mac browser agrees).
     let mac = ctx.os() == egui::os::OperatingSystem::Mac;
     let windows = ctx.os() == egui::os::OperatingSystem::Windows;
-    let popup_open = egui::Popup::is_any_open(ctx);
+    let popup_open = crate::framework::any_popup_open(ctx);
     // Read here, not while the input is changed below, which holds the context.
     let text = text_has_keyboard(ctx);
     if transport {
@@ -945,6 +946,17 @@ fn space_command(m: Modifiers, mac: bool) -> Option<&'static str> {
     (!released(Key::Space, keys, mac)).then_some(id)
 }
 
+/// The transport command Space, with Shift or Ctrl (Cmd) or alone, runs from a plugin's editor: by the keys the person set,
+/// else by the defaults. Like a plugin window ([`transport_key`]), an editor passes on nothing but transport commands.
+pub(crate) fn editor_space_command(shift: bool, command: bool) -> Option<&'static str> {
+    let mac = cfg!(target_os = "macos");
+    let mods = Modifiers { shift, command, ctrl: command && !mac, mac_cmd: command && mac, alt: false };
+    match rebound_for(Key::Space, mods, mac) {
+        Some(id) => TRANSPORT.contains(&id).then_some(id),
+        None => space_command(mods, mac),
+    }
+}
+
 /// Whether a press of Space with these modifiers runs a command: the same match [`handle`] dispatches it by
 /// ([`fixed`], then the registry and UI shortcuts).
 fn space_runs_a_command(mods: Modifiers, mac: bool) -> bool {
@@ -1099,8 +1111,12 @@ fn fixed(app: &mut SoundApp, key: Key, m: Modifiers, mac: bool) -> bool {
             cycle_edit_mode(app);
             true
         }
+        Key::F5 if plain => {
+            zoom_tool_key(app);
+            true
+        }
         // F10 is not a tool key: it is the menu bar's key on Windows and Linux (#2164). Pencil is Cmd+6.
-        Key::F5 | Key::F6 | Key::F7 | Key::F8 | Key::F9 if plain => {
+        Key::F6 | Key::F7 | Key::F8 | Key::F9 if plain => {
             let _ = app.run("edit.tool", json!({"tool": tool_key(app, key)}));
             true
         }
@@ -1193,6 +1209,21 @@ fn fixed_more(app: &mut SoundApp, key: Key, m: Modifiers, mac: bool) -> bool {
             }
             None => false,
         },
+    }
+}
+
+/// Select Zoom, or cycle its mode when the shortcut is pressed again. The keyboard lock keeps the
+/// current mode but does not prevent selecting Zoom from another tool.
+fn zoom_tool_key(app: &mut SoundApp) {
+    let edit = &app.engine.session().edit;
+    if edit.tool != soundcraft_model::Tool::Zoom {
+        let _ = app.run("edit.tool", json!({"tool": "zoom"}));
+    } else if !edit.flag("options.edit_tool_mode_keyboard_lock") {
+        let mode = match app.engine.zoom_mode() {
+            soundcraft_engine::ZoomMode::Normal => "single",
+            soundcraft_engine::ZoomMode::Single => "normal",
+        };
+        let _ = app.run("edit.zoom_mode", json!({"mode": mode}));
     }
 }
 
@@ -1293,14 +1324,13 @@ fn edit_mode_key(app: &mut SoundApp, pressed: Key) {
     let _ = app.run("edit.mode", json!({"mode": mode, "snap_to_grid": snap}));
 }
 
-/// F5–F9 choose the Edit tools; F7 with F6 or F8 held, in either order, chooses the Smart Tool.
+/// F6–F9 choose the Edit tools; F7 with F6 or F8 held, in either order, chooses the Smart Tool.
 fn tool_key(app: &SoundApp, pressed: Key) -> &'static str {
     let ctx = app.docking_context.as_ref();
     let held = |k: Key| ctx.is_some_and(|c| c.input(|i| i.key_down(k)));
     match pressed {
         Key::F6 | Key::F8 if held(Key::F7) => "smart",
         Key::F7 if held(Key::F6) || held(Key::F8) => "smart",
-        Key::F5 => "zoom",
         Key::F6 => "trim",
         Key::F7 => "selector",
         Key::F8 => "grabber",

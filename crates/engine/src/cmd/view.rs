@@ -3,7 +3,7 @@ use super::{CommandSpec, always, bad, bool_or, f32_or, f64_or, i64_or, position_
 
 use crate::{Engine, Result, cmd};
 use serde_json::{Value, json};
-use soundcraft_time::{FeetFramesValue, GridScale, GridValue, MAX_POSITION, NoteValue, TimeFormat, TimecodeValue};
+use soundcraft_time::{FeetFramesValue, GridScale, GridValue, MAX_POSITION, NoteValue, Samples, TimeFormat, TimecodeValue};
 
 /// Returns commands that control saved view, counter, Grid, and Nudge state.
 pub fn specs() -> Vec<CommandSpec> {
@@ -48,6 +48,7 @@ pub fn specs() -> Vec<CommandSpec> {
             z.scroll = 0;
             Ok(json!({}))
         }),
+        cmd!(view "view.zoom_reset", "Reset Zoom", [], None, "{width_px?: 1200}", always, reset_zoom),
         cmd!(view "view.scroll", "Scroll Timeline", [], None, "{to?: position, by_px?: n}", always, |e, p| {
             let to = position_param(e, "view.scroll", p, "to")?;
             let by = f64_or(p, "by_px", 0.0);
@@ -90,10 +91,16 @@ pub fn specs() -> Vec<CommandSpec> {
             }
             Ok(json!({"format": f}))
         }),
-        cmd!(noundo "view.sub_counter", "Sub Counter", [], None, "{format?: … | null}", always, |e, p| {
-            let f = str_param(p, "format").and_then(TimeFormat::from_id);
-            e.session_mut().edit.sub_counter = f;
-            Ok(json!({"format": f}))
+        cmd!(noundo "view.sub_counter", "Sub Counter", [], None, "{format?: as view.main_counter's | null, visible?: bool} — shows the second counter in `format`; without one, `visible` alone shows or hides it", always, |e, p| {
+            let visible = p.get("visible").and_then(Value::as_bool);
+            let edit = &mut e.session_mut().edit;
+            if visible.is_none() || p.get("format").is_some() {
+                edit.sub_counter = str_param(p, "format").and_then(TimeFormat::from_id);
+            }
+            let visible = visible.unwrap_or(edit.sub_counter.is_some());
+            edit.set_flag(SHOW_SUB_COUNTER, visible);
+            edit.set_flag(HIDE_SUB_COUNTER, !visible);
+            Ok(json!({"format": edit.sub_counter, "visible": shows_sub_counter(edit)}))
         }),
         cmd!(noundo "view.grid", "Grid Value", [], Some("Shift+=/-"), "{value?, step?, format?: bars_beats|min_secs|timecode|feet_frames|samples|clips_markers, follow_main?: bool, lines?: bool}", always, |e, p| {
             let current = e.session().edit.grid;
@@ -155,6 +162,17 @@ pub(crate) const MIN_SPP: f64 = 0.25;
 pub(crate) const MAX_SPP: f64 = 1_000_000.0;
 pub(crate) const MIN_WAVEFORM_ZOOM: f32 = 0.25;
 pub(crate) const MAX_WAVEFORM_ZOOM: f32 = 64.0;
+/// The flags that show the second counter in the toolbar, where the pointer's position is without it, and put it away.
+const SHOW_SUB_COUNTER: &str = "view.sub_counter";
+const HIDE_SUB_COUNTER: &str = "view.sub_counter_away";
+
+/// Whether the toolbar shows the second counter. A session from before it could be put away has neither flag: it is
+/// shown there when its format was chosen, so when it isn't the one a session starts with.
+pub fn shows_sub_counter(edit: &soundcraft_model::EditState) -> bool {
+    let chosen = edit.sub_counter != Some(TimeFormat::Samples) && !edit.flag(HIDE_SUB_COUNTER);
+    edit.sub_counter.is_some() && (chosen || edit.flag(SHOW_SUB_COUNTER))
+}
+
 /// Key in [`soundcraft_model::EditState::values`] for the Edit window's vertical MIDI note zoom.
 pub const MIDI_ZOOM_KEY: &str = "view.midi_zoom";
 pub(crate) const MIN_MIDI_ZOOM: f32 = 0.25;
@@ -192,6 +210,33 @@ fn zoom(e: &mut Engine, f: f64, x: Option<f64>, p: &Value) -> Result<Value> {
     }
     z.samples_per_px = new;
     Ok(json!({"samples_per_px": new, "scroll": z.scroll}))
+}
+
+/// Restore the default waveform scale and frame the clips on active playlists.
+fn reset_zoom(e: &mut Engine, p: &Value) -> Result<Value> {
+    let width = f64_or(p, "width_px", 1200.0).max(100.0);
+    let clip_bounds = e.session().tracks.iter().flat_map(|track| track.clips()).fold(None::<(Samples, Samples)>, |bounds, clip| {
+        let end = clip.start.saturating_add(clip.length);
+        Some(match bounds {
+            Some((start, previous_end)) => (start.min(clip.start), previous_end.max(end)),
+            None => (clip.start, end),
+        })
+    });
+    let defaults = soundcraft_model::ZoomState::default();
+    let (samples_per_px, scroll) = clip_bounds.map_or((defaults.samples_per_px, defaults.scroll), |(start, end)| {
+        let scroll = start.max(0);
+        let span = end.saturating_sub(scroll).max(1);
+        ((span as f64 * 1.05 / width).clamp(MIN_SPP, MAX_SPP), scroll)
+    });
+    let zoom = e.zoom_mut();
+    zoom.samples_per_px = samples_per_px;
+    zoom.scroll = scroll;
+    zoom.waveform_zoom = defaults.waveform_zoom;
+    Ok(json!({
+        "samples_per_px": zoom.samples_per_px,
+        "scroll": zoom.scroll,
+        "waveform_zoom": zoom.waveform_zoom,
+    }))
 }
 
 fn ruler(e: &mut Engine, p: &Value) -> Result<Value> {
@@ -272,7 +317,7 @@ pub fn grid_param(p: &Value, key: &str) -> Option<GridValue> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use soundcraft_time::Samples;
+    use soundcraft_model::{Clip, ClipId, SourceId};
     /// Grid values accept compact and word-form musical modifiers plus every absolute scale.
     #[test]
     fn grid_values_parse() {
@@ -453,6 +498,37 @@ mod tests {
         assert_eq!(view(&e).1, MAX_POSITION);
         e.execute("view.scroll", &json!({"by_px": -1e300})).unwrap();
         assert_eq!(view(&e).1, 0);
+    }
+
+    #[test]
+    fn zoom_reset_frames_active_clips_and_restores_waveform_scale() {
+        let mut e = Engine::default();
+        e.execute("track.new", &json!({})).unwrap();
+        let track = e.session().tracks[0].id;
+        let playlist = e.session_mut().track_mut(track).unwrap().playlist_mut().unwrap();
+        playlist.clips.push(Clip::audio(ClipId(1), "first", SourceId(1), 0, 48_000, 48_000));
+        playlist.clips.push(Clip::audio(ClipId(2), "last", SourceId(1), 0, 192_000, 48_000));
+        e.execute("view.zoom_set", &json!({"samples_per_px": 17.0})).unwrap();
+        e.execute("view.scroll", &json!({"to": 12_000})).unwrap();
+        e.execute("view.waveform_zoom", &json!({"value": 8.0})).unwrap();
+
+        e.execute("view.zoom_reset", &json!({"width_px": 1000.0})).unwrap();
+
+        assert_eq!(view(&e), (201.6, 48_000));
+        assert_eq!(e.session().edit.zoom.waveform_zoom, 1.0);
+    }
+
+    #[test]
+    fn zoom_reset_uses_defaults_when_the_session_has_no_clips() {
+        let mut e = Engine::default();
+        e.execute("view.zoom_set", &json!({"samples_per_px": 17.0})).unwrap();
+        e.execute("view.scroll", &json!({"to": 12_000})).unwrap();
+        e.execute("view.waveform_zoom", &json!({"value": 8.0})).unwrap();
+
+        e.execute("view.zoom_reset", &json!({"width_px": 1000.0})).unwrap();
+
+        assert_eq!(view(&e), (1024.0, 0));
+        assert_eq!(e.session().edit.zoom.waveform_zoom, 1.0);
     }
 
     #[test]

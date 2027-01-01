@@ -476,7 +476,7 @@ fn every_track_comments_field_is_named_for_its_track() {
         move |ui, app: &mut SoundApp| {
             for (i, track) in tracks.iter().enumerate() {
                 let r = Rect::from_min_size(pos2(i as f32 * 200.0, 0.0), vec2(180.0, 80.0));
-                header_column(app, ui, track, "comments", r, Color32::BLACK);
+                header_column(app, ui, track, "comments", r);
             }
         },
         app,
@@ -487,6 +487,29 @@ fn every_track_comments_field_is_named_for_its_track() {
     }
 }
 
+/// The comments column shows a box only while its field has the focus, and a click low in the column gives it that.
+#[test]
+fn the_comments_box_shows_only_while_it_is_edited() {
+    let app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, crate::Services::default());
+    let r = Rect::from_min_size(pos2(0.0, 0.0), vec2(180.0, 80.0));
+    let mut h = Harness::new_ui_state(
+        move |ui, app: &mut SoundApp| {
+            let track = app.engine.session().tracks[0].clone();
+            header_column(app, ui, &track, "comments", r);
+        },
+        app,
+    );
+    let boxed = |h: &Harness<SoundApp>| h.output().shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(b) if b.stroke.width > 0.0));
+    h.run();
+    assert!(!boxed(&h), "an untouched comment shows no box");
+    let low = pos2(r.center().x, r.max.y - 8.0);
+    h.hover_at(low);
+    h.drag_at(low);
+    h.drop_at(low);
+    h.run_steps(3);
+    assert!(boxed(&h), "clicking the column shows the box");
+}
+
 #[test]
 fn a_text_pasted_into_the_comments_column_ends_where_a_comment_does() {
     let app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, crate::Services::default());
@@ -494,7 +517,7 @@ fn a_text_pasted_into_the_comments_column_ends_where_a_comment_does() {
     let mut h = Harness::new_ui_state(
         |ui, app: &mut SoundApp| {
             let track = app.engine.session().tracks[0].clone();
-            header_column(app, ui, &track, "comments", Rect::from_min_size(pos2(0.0, 0.0), vec2(180.0, 80.0)), Color32::BLACK);
+            header_column(app, ui, &track, "comments", Rect::from_min_size(pos2(0.0, 0.0), vec2(180.0, 80.0)));
         },
         app,
     );
@@ -1014,6 +1037,14 @@ fn smart_demo() -> Harness<'static, SoundApp> {
     harness_with(engine)
 }
 
+fn zoom_demo(mode: &str) -> Harness<'static, SoundApp> {
+    let mut engine = soundcraft_engine::demo::demo_engine();
+    engine.execute("edit.tool", &json!({"tool": "smart"})).unwrap();
+    engine.execute("edit.zoom_mode", &json!({"mode": mode})).unwrap();
+    engine.execute("edit.tool", &json!({"tool": "zoom"})).unwrap();
+    harness_with(engine)
+}
+
 fn row(h: &Harness<SoundApp>, i: usize) -> Rect {
     rect(h.state().edit_layout.rows[i].1)
 }
@@ -1081,6 +1112,238 @@ fn click_with(h: &mut Harness<SoundApp>, at: Pos2, mods: egui::Modifiers) {
     h.event(egui::Event::ModifiersChanged(mods));
     click(h, at);
     h.event(egui::Event::ModifiersChanged(egui::Modifiers::NONE));
+}
+
+#[test]
+fn zoom_cursor_follows_alt_and_shift_alt_without_pointer_movement() {
+    let mut h = zoom_demo("normal");
+    let at = lane_point(&h, 0);
+    h.hover_at(at);
+    h.step();
+    assert_eq!(h.output().platform_output.cursor_icon, egui::CursorIcon::ZoomIn);
+
+    h.event(egui::Event::ModifiersChanged(egui::Modifiers::ALT));
+    h.step();
+    assert_eq!(h.output().platform_output.cursor_icon, egui::CursorIcon::ZoomOut);
+
+    let shift_alt = egui::Modifiers { alt: true, shift: true, ..egui::Modifiers::NONE };
+    h.event(egui::Event::ModifiersChanged(shift_alt));
+    h.step();
+    assert_eq!(h.output().platform_output.cursor_icon, egui::CursorIcon::ZoomOut);
+
+    h.event(egui::Event::ModifiersChanged(egui::Modifiers::NONE));
+    h.step();
+    assert_eq!(h.output().platform_output.cursor_icon, egui::CursorIcon::ZoomIn);
+}
+
+#[test]
+fn alt_click_and_alt_drag_zoom_out_without_drawing_a_box() {
+    let alt = egui::Modifiers::ALT;
+    let shift_alt = egui::Modifiers { alt: true, shift: true, ..egui::Modifiers::NONE };
+
+    let mut clicked = zoom_demo("normal");
+    let at = lane_point(&clicked, 0);
+    let before = clicked.state().engine.session().edit.zoom.samples_per_px;
+    click_with(&mut clicked, at, alt);
+    assert!(clicked.state().engine.session().edit.zoom.samples_per_px > before);
+
+    for mods in [alt, shift_alt] {
+        let mut dragged = zoom_demo("normal");
+        let from = lane_point(&dragged, 0);
+        let to = from + vec2(180.0, 30.0);
+        let before = dragged.state().engine.session().edit.zoom;
+        dragged.event(egui::Event::ModifiersChanged(mods));
+        dragged.hover_at(from);
+        dragged.drag_at(from);
+        dragged.hover_at(to);
+        dragged.step();
+        assert!(matches!(dragged.state().gesture, Some(Gesture::ZoomBox { .. })) && dragged.state().zoom_drag.out);
+        dragged.drop_at(to);
+        dragged.step();
+        dragged.event(egui::Event::ModifiersChanged(egui::Modifiers::NONE));
+        assert!(dragged.state().gesture.is_none());
+        assert!(dragged.state().engine.session().edit.zoom.samples_per_px > before.samples_per_px);
+    }
+}
+
+/// With the insertion point far off screen, an Alt-drag keeps the audio under the press where it was, as an Alt-click does.
+#[test]
+fn alt_drag_keeps_the_pressed_audio_under_the_pointer_with_the_insertion_point_off_screen() {
+    let alt = egui::Modifiers::ALT;
+    let mut h = zoom_demo("normal");
+    let tl = timeline(&h);
+    let spp = h.state().engine.session().edit.zoom.samples_per_px;
+    h.state_mut().engine.execute("edit.select", &json!({"start": 0, "end": 0})).unwrap();
+    h.state_mut().engine.execute("view.scroll", &json!({"to": (f64::from(tl.width()) * spp * 20.0) as i64})).unwrap();
+    h.run_steps(2);
+    assert!(x_of(h.state().engine.session(), tl, 0) < tl.min.x, "the insertion point is off screen");
+
+    let from = lane_point(&h, 0);
+    let to = from + vec2(180.0, 30.0);
+    let under = sample_at(h.state().engine.session(), tl, from.x);
+    let before = h.state().engine.session().edit.zoom;
+    h.event(egui::Event::ModifiersChanged(alt));
+    h.hover_at(from);
+    h.drag_at(from);
+    h.hover_at(to);
+    h.step();
+    h.drop_at(to);
+    h.step();
+    h.event(egui::Event::ModifiersChanged(egui::Modifiers::NONE));
+
+    let after = h.state().engine.session().edit.zoom;
+    assert!(after.samples_per_px > before.samples_per_px, "zoomed out");
+    let now = sample_at(h.state().engine.session(), tl, from.x);
+    assert!((now - under).abs() as f64 <= after.samples_per_px, "the audio under the press moved from {under} to {now}");
+}
+
+#[test]
+fn zoom_drag_draws_its_box_and_single_zoom_returns_to_the_previous_tool() {
+    let mut h = zoom_demo("single");
+    let from = lane_point(&h, 0);
+    let to = from + vec2(180.0, 45.0);
+    let before = h.state().engine.session().edit.zoom.samples_per_px;
+
+    h.hover_at(from);
+    h.drag_at(from);
+    h.hover_at(to);
+    h.step();
+    h.step();
+    assert!(matches!(h.state().gesture, Some(Gesture::ZoomBox { .. })));
+    let zoom_rects: Vec<Rect> = h
+        .output()
+        .shapes
+        .iter()
+        .filter_map(|shape| match &shape.shape {
+            Shape::Rect(rect) if rect.stroke.color == Color32::WHITE && rect.stroke.width == 1.0 => Some(rect.rect),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        zoom_rects.iter().any(|rect| {
+            (rect.min.x - from.x).abs() < 0.1
+                && (rect.max.x - to.x).abs() < 0.1
+                && (rect.min.y - row(&h, 0).min.y).abs() < 0.1
+                && (rect.max.y - row(&h, 0).max.y).abs() < 0.1
+        }),
+        "zoom rectangles: {zoom_rects:?}, expected {from:?} to {to:?}"
+    );
+
+    h.drop_at(to);
+    h.step();
+    assert!(h.state().gesture.is_none());
+    assert!(h.state().engine.session().edit.zoom.samples_per_px < before);
+    assert_eq!(h.state().engine.session().edit.tool, Tool::Smart);
+}
+
+/// Releasing beyond an edge commits the same edge-clamped range shown by the preview.
+#[test]
+fn zoom_drag_release_outside_timeline_matches_the_preview() {
+    let mut h = zoom_demo("normal");
+    let tl = timeline(&h);
+    let from = lane_point(&h, 0);
+    let outside = pos2(tl.max.x + 240.0, from.y);
+    let session = h.state().engine.session_arc();
+    let (want_start, want_end) = super::drag::zoom_drag_samples(&session, tl, from.x, tl.max.x);
+    let want_spp = ((want_end - want_start) as f64 / f64::from(tl.width())).max(0.25);
+
+    h.hover_at(from);
+    h.drag_at(from);
+    h.hover_at(outside);
+    h.step();
+    h.step();
+    assert!(matches!(h.state().gesture, Some(Gesture::ZoomBox { .. })), "zoom box was not active");
+    assert_eq!(h.state().zoom_drag.current, tl.max.x);
+    h.drop_at(outside);
+    h.step();
+
+    let zoom = h.state().engine.session().edit.zoom;
+    assert_eq!(zoom.scroll, want_start);
+    assert!((zoom.samples_per_px - want_spp).abs() < f64::EPSILON, "{} vs {want_spp}", zoom.samples_per_px);
+}
+
+#[test]
+fn escape_cancels_a_zoom_drag_without_consuming_single_zoom() {
+    let mut h = zoom_demo("single");
+    let from = lane_point(&h, 0);
+    let before = h.state().engine.session().edit.zoom;
+    start_drag(&mut h, from);
+    assert!(matches!(h.state().gesture, Some(Gesture::ZoomBox { .. })));
+
+    h.event(egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE });
+    h.step();
+    assert!(h.state().gesture.is_none());
+    assert_eq!(h.state().engine.session().edit.zoom, before);
+    assert_eq!(h.state().engine.session().edit.tool, Tool::Zoom);
+}
+
+/// With a framework control such as a panel tab focused, Escape is the window's cancel, not an egui key.
+#[test]
+fn escape_cancels_a_zoom_drag_with_a_framework_tab_focused() {
+    let mut h = zoom_demo("single");
+    let from = lane_point(&h, 0);
+    let before = h.state().engine.session().edit.zoom;
+    start_drag(&mut h, from);
+    assert!(matches!(h.state().gesture, Some(Gesture::ZoomBox { .. })));
+
+    h.get_by_role_and_label(egui::accesskit::Role::Tab, "Clips").focus();
+    h.step();
+    assert_ne!(h.ctx.memory(|m| m.focused()), Some(crate::framework::session_view_id(true)), "the tab took the focus");
+    h.event(egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE });
+    h.step();
+    assert!(h.state().gesture.is_none());
+    h.drop_at(from + vec2(180.0, 0.0));
+    h.step();
+    assert_eq!(h.state().engine.session().edit.zoom, before);
+    assert_eq!(h.state().engine.session().edit.tool, Tool::Zoom);
+}
+
+#[test]
+fn zoom_cursor_stays_with_the_gesture_chosen_when_the_drag_started() {
+    let from_zoom_in = |alt_at_start: bool| {
+        let mut h = zoom_demo("normal");
+        let from = lane_point(&h, 0);
+        if alt_at_start {
+            h.event(egui::Event::ModifiersChanged(egui::Modifiers::ALT));
+        }
+        start_drag(&mut h, from);
+        let box_drag = matches!(h.state().gesture, Some(Gesture::ZoomBox { .. })) && !h.state().zoom_drag.out;
+        assert_eq!(box_drag, !alt_at_start);
+        h.event(egui::Event::ModifiersChanged(if alt_at_start { egui::Modifiers::NONE } else { egui::Modifiers::ALT }));
+        h.hover_at(from + vec2(40.0, 0.0));
+        h.step();
+        h.output().platform_output.cursor_icon
+    };
+    assert_eq!(from_zoom_in(false), egui::CursorIcon::ZoomIn);
+    assert_eq!(from_zoom_in(true), egui::CursorIcon::ZoomOut);
+}
+
+#[test]
+fn an_empty_zoom_box_still_completes_single_zoom() {
+    let mut h = zoom_demo("single");
+    let from = lane_point(&h, 0);
+    let before = h.state().engine.session().edit.zoom;
+    h.hover_at(from);
+    h.drag_at(from);
+    h.hover_at(from + vec2(0.0, 12.0));
+    h.step();
+    assert!(matches!(h.state().gesture, Some(Gesture::ZoomBox { .. })));
+    h.drop_at(from + vec2(0.0, 12.0));
+    h.step();
+    assert!(h.state().gesture.is_none());
+    assert_eq!(h.state().engine.session().edit.zoom, before);
+    assert_eq!(h.state().engine.session().edit.tool, Tool::Smart);
+}
+
+#[test]
+fn zoom_drag_start_is_clamped_like_the_preview() {
+    let h = zoom_demo("normal");
+    let tl = timeline(&h);
+    let session = h.state().engine.session_arc();
+    assert_eq!(
+        super::drag::zoom_drag_samples(&session, tl, tl.min.x - 50.0, tl.max.x),
+        super::drag::zoom_drag_samples(&session, tl, tl.min.x, tl.max.x)
+    );
 }
 
 fn painted_rows(h: &Harness<SoundApp>, y_of: impl Fn(&Shape) -> Option<f32>) -> Vec<usize> {
@@ -1481,7 +1744,8 @@ fn a_nested_tracks_color_strip_shifts_right_and_still_opens_the_palette() {
     let i = row_ids(&h).iter().position(|id| *id == child).unwrap();
     let (s, head) = (h.state().engine.session(), row(&h, i));
     let strip = tracks::strip_rect(s, s.track(child).unwrap(), head);
-    assert!(strip.min.x > head.min.x, "the nested track's strip is not shifted");
+    let outer = s.track(s.track(child).unwrap().folder.unwrap()).unwrap();
+    assert!(strip.min.x >= tracks::strip_rect(s, outer, head).max.x, "the nested track's strip is not clear of its folder's");
     let at = pos2(head.min.x + layout::STRIP_W + 1.0, head.center().y);
     assert!(strip.contains(at), "the shifted strip should reach past an unnested strip's edge");
     click(&mut h, at);
@@ -1778,6 +2042,16 @@ fn a_quick_clip_drag_keeps_the_clip_under_the_pointer() {
 
 /// The Edit window, and from where to where to drag in it for `what`.
 fn drag_for(what: &str) -> (Harness<'static, SoundApp>, Pos2, Pos2) {
+    // (each kind in a function of its own: a test build keeps the window of every arm on the stack)
+    match what {
+        "a selection" | "a take" | "a zoom" | "a new MIDI clip" | "a breakpoint" | "a pencil stroke" => drag_in_a_lane(what),
+        "a range on a ruler" | "a marker" | "a tempo change" | "a marker by its name at the view's edge" => drag_on_a_ruler(what),
+        "a folder's block" | "a selection over a folder's block" => drag_on_a_folder(what),
+        _ => drag_on_a_clip(what),
+    }
+}
+
+fn drag_in_a_lane(what: &str) -> (Harness<'static, SoundApp>, Pos2, Pos2) {
     let with = |tool: &str, kind: &str| {
         let mut engine = soundcraft_engine::Engine::default();
         engine.execute("track.new", &json!({"count": 3, "kind": kind})).unwrap();
@@ -1804,6 +2078,12 @@ fn drag_for(what: &str) -> (Harness<'static, SoundApp>, Pos2, Pos2) {
             let (h, _, [a, b], _) = breakpoints_over_a_clip("pencil");
             (h, a + vec2(20.0, 0.0), b + vec2(20.0, -15.0))
         }
+        _ => panic!("no such drag: {what}"),
+    }
+}
+
+fn drag_on_a_ruler(what: &str) -> (Harness<'static, SoundApp>, Pos2, Pos2) {
+    match what {
         "a range on a ruler" => {
             let h = harness_with_ruler("min_secs", &[("edit.mode", json!({"mode": "grid"}))]);
             let from = ruler_point(&h, 110.0);
@@ -1824,42 +2104,43 @@ fn drag_for(what: &str) -> (Harness<'static, SoundApp>, Pos2, Pos2) {
             let from = ruler_point(&h, 50.0);
             (h, from, from + vec2(120.0, 0.0))
         }
-        "a folder's block" | "a selection over a folder's block" => {
-            let mut engine = soundcraft_engine::demo::demo_engine();
-            let folder = engine.execute("track.move_to_new_folder", &json!({"tracks": ["Kick", "Snare", "Hats"]})).unwrap()["folder"].clone();
-            engine.execute("track.folder_toggle", &json!({"track": folder, "open": false})).unwrap();
-            engine.execute("edit.tool", &json!({"tool": "smart"})).unwrap();
-            engine.execute("edit.mode", &json!({"mode": "slip"})).unwrap();
-            let h = harness_with(engine);
-            let row = row(&h, row_ids(&h).iter().position(|id| folder == json!(id.0)).unwrap());
-            let half = if what == "a folder's block" { 8.0 } else { -8.0 };
-            let from = pos2(timeline(&h).min.x + 100.0, row.center().y + half);
-            (h, from, from + vec2(60.0, 0.0))
-        }
-        _ => {
-            let mut h = smart_demo();
-            let tl = timeline(&h);
-            let (clip, lane) = clip_on_screen(&h, |xs, xe| xs > tl.min.x + 30.0 && xe < tl.max.x - 100.0 && xe - xs > 200.0);
-            let s = h.state().engine.session();
-            let (xs, xe) = (x_of(s, tl, clip.start), x_of(s, tl, clip.end()));
-            let low = lane.min.y + lane.height() * 0.75;
-            let (mut from, by) = match what {
-                "a clip's start" => (pos2(xs + 2.0, low), vec2(60.0, 0.0)),
-                "a clip's end" => (pos2(xe - 2.0, low), vec2(-60.0, 0.0)),
-                "a clip" => (pos2((xs + xe) / 2.0, low), vec2(60.0, 0.0)),
-                "a fade" => (pos2(xs + 6.0, lane.min.y + 4.0), vec2(60.0, 0.0)),
-                "a clip's gain" | "the gain of a clip cut off at the view's edge" => {
-                    (clip_gain_icon(s, tl, lane, &clip).unwrap().center(), vec2(0.0, 40.0))
-                }
-                _ => panic!("no such drag: {what}"),
-            };
-            if what.ends_with("at the view's edge") {
-                scroll_by(&mut h, from.x - tl.min.x + 60.0);
-                from.x = tl.min.x + 8.0;
-            }
-            (h, from, from + by)
-        }
+        _ => panic!("no such drag: {what}"),
     }
+}
+
+fn drag_on_a_folder(what: &str) -> (Harness<'static, SoundApp>, Pos2, Pos2) {
+    let mut engine = soundcraft_engine::demo::demo_engine();
+    let folder = engine.execute("track.move_to_new_folder", &json!({"tracks": ["Kick", "Snare", "Hats"]})).unwrap()["folder"].clone();
+    engine.execute("track.folder_toggle", &json!({"track": folder, "open": false})).unwrap();
+    engine.execute("edit.tool", &json!({"tool": "smart"})).unwrap();
+    engine.execute("edit.mode", &json!({"mode": "slip"})).unwrap();
+    let h = harness_with(engine);
+    let row = row(&h, row_ids(&h).iter().position(|id| folder == json!(id.0)).unwrap());
+    let half = if what == "a folder's block" { 8.0 } else { -8.0 };
+    let from = pos2(timeline(&h).min.x + 100.0, row.center().y + half);
+    (h, from, from + vec2(60.0, 0.0))
+}
+
+fn drag_on_a_clip(what: &str) -> (Harness<'static, SoundApp>, Pos2, Pos2) {
+    let mut h = smart_demo();
+    let tl = timeline(&h);
+    let (clip, lane) = clip_on_screen(&h, |xs, xe| xs > tl.min.x + 30.0 && xe < tl.max.x - 100.0 && xe - xs > 200.0);
+    let s = h.state().engine.session();
+    let (xs, xe) = (x_of(s, tl, clip.start), x_of(s, tl, clip.end()));
+    let low = lane.min.y + lane.height() * 0.75;
+    let (mut from, by) = match what {
+        "a clip's start" => (pos2(xs + 2.0, low), vec2(60.0, 0.0)),
+        "a clip's end" => (pos2(xe - 2.0, low), vec2(-60.0, 0.0)),
+        "a clip" => (pos2((xs + xe) / 2.0, low), vec2(60.0, 0.0)),
+        "a fade" => (pos2(xs + 6.0, lane.min.y + 4.0), vec2(60.0, 0.0)),
+        "a clip's gain" | "the gain of a clip cut off at the view's edge" => (clip_gain_icon(s, tl, lane, &clip).unwrap().center(), vec2(0.0, 40.0)),
+        _ => panic!("no such drag: {what}"),
+    };
+    if what.ends_with("at the view's edge") {
+        scroll_by(&mut h, from.x - tl.min.x + 60.0);
+        from.x = tl.min.x + 8.0;
+    }
+    (h, from, from + by)
 }
 
 /// A button pressed or let go, for the input of a frame that gets more than that.
@@ -2319,7 +2600,7 @@ fn two_fingers_zoom_while_another_one_holds_something_else() {
             } else {
                 h.state_mut().run("view.edit_io", json!({})).unwrap();
                 h.run_steps(3);
-                h.get_by_role_and_label(Role::Button, "Kick volume -3.0").click();
+                h.get_by_role_and_label(Role::Button, "Kick volume -3.0").click_accesskit();
                 h.run_steps(3);
                 (h.get_by_label("Kick level").rect().center(), vec2(0.0, -12.0))
             };
@@ -2961,6 +3242,165 @@ fn grouped_grabber_cancels_the_whole_preview_if_a_companion_locks_before_release
     let status = h.state().ui.status.clone();
     assert!(status.contains("cancelled"), "the status says the drop was cancelled ({status})");
     assert!(announced(&h, &status), "and the live region speaks it");
+}
+
+/// Record a take of `frames` at `start` on `track` into the Media Folder `media`, and Stop.
+fn stop_a_take(app: &mut SoundApp, media: &std::path::Path, track: TrackId, name: &str, start: Samples, frames: u64) {
+    use soundcraft_engine::io::{Recording, Take};
+    let path = soundcraft_engine::io::take_into(media, std::path::Path::new(name));
+    let header = soundcraft_engine::io::take_header(&path, 48_000, 1, frames).unwrap();
+    let len = header.len() as u64 + frames * 4;
+    std::fs::write(&path, header).unwrap();
+    std::fs::OpenOptions::new().write(true).open(&path).unwrap().set_len(len).unwrap();
+    app.take_plan = Some(Recording {
+        start,
+        pass: None,
+        punch: None,
+        placement_offset: 0,
+        record_offset: 0,
+        rate: 48_000,
+        takes: vec![Take { track, path, channels: 1, bus: false }],
+        new_playlists: false,
+        placed: Vec::new(),
+    });
+    app.engine.transport.recording = true;
+    app.stop_play();
+}
+
+/// A saved Slip-mode session in `media`, its Media Folder, with one mono track holding a clip of
+/// 32,000 samples at 40,000, zoomed to show what lies after it.
+fn take_harness(media: &std::path::Path) -> (Harness<'static, SoundApp>, TrackId) {
+    std::fs::create_dir_all(media).unwrap();
+    let mut engine = soundcraft_engine::Engine::default();
+    engine.execute("track.new", &json!({"count": 1, "format": "mono"})).unwrap();
+    let mut h = harness_with(engine);
+    let track = row_ids(&h)[0];
+    let app = h.state_mut();
+    app.autosave_dir = Some(media.join("Autosave"));
+    app.run("session.save_as", json!({"path": media.join("Song.scraft")})).unwrap();
+    app.run("edit.mode", json!({"mode": "slip"})).unwrap();
+    app.run("view.zoom_set", json!({"samples_per_px": 200})).unwrap();
+    app.run("media.configure", json!({"enabled": true, "folders": [media], "record_to": media})).unwrap();
+    stop_a_take(app, media, track, "Vox_01.wav", 40_000, 32_000);
+    h.run_steps(3);
+    assert_eq!(clips_of(&h, track), [(40_000, 32_000)]);
+    (h, track)
+}
+
+fn clips_of(h: &Harness<SoundApp>, track: TrackId) -> Vec<(Samples, Samples)> {
+    h.state().engine.session().track(track).unwrap().clips().iter().map(|c| (c.start, c.length)).collect()
+}
+
+/// A long take that is still being finished isn't drawn yet, so a clip dropped where it goes would
+/// cover it unseen: that drop is cancelled, also when Save placed the take in the input the clip is
+/// let go in, and so is a file dragged there from the Clip List, before Spot mode asks where. A drop beside it goes ahead;
+/// in Spot mode the take is there by the time the dialog asks.
+#[test]
+fn a_clip_drop_never_covers_a_take_that_is_still_being_finished() {
+    #[derive(Debug, PartialEq)]
+    enum Case {
+        On,
+        Beside,
+        SavedAtRelease,
+        FromClipList,
+        SpotFromClipList,
+        SpotBeside,
+    }
+    let dir = std::env::temp_dir().join(format!("soundcraft-drop-on-finishing-take-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    for case in [Case::On, Case::Beside, Case::SavedAtRelease, Case::FromClipList, Case::SpotFromClipList, Case::SpotBeside] {
+        let media = dir.join(format!("Stage {case:?}"));
+        let (mut h, track) = take_harness(&media);
+        h.state_mut().run("edit.tool", json!({"tool": "grabber"})).unwrap();
+        let spot = matches!(case, Case::SpotFromClipList | Case::SpotBeside);
+        let listed = spot || case == Case::FromClipList;
+        if spot {
+            h.state_mut().run("edit.mode", json!({"mode": "spot"})).unwrap();
+        }
+        h.step();
+        let lane = row(&h, 0);
+        let at = |h: &Harness<SoundApp>, sample| pos2(x_of(h.state().engine.session(), timeline(h), sample), lane.min.y + lane.height() * 0.75);
+        // A press on a clip drags it; the Clip List's file is dragged in from outside the lane.
+        let grab = at(
+            &h,
+            match case {
+                Case::SpotBeside => 5_000,
+                _ if listed => 90_000,
+                _ => 56_000,
+            },
+        );
+        let to = match case {
+            Case::Beside => grab + vec2(30.0, 0.0),
+            Case::FromClipList | Case::SpotFromClipList | Case::SpotBeside => grab,
+            Case::On | Case::SavedAtRelease => grab + vec2(160.0, 0.0),
+        };
+        let press = if listed { pos2(grab.x, lane.max.y + 40.0) } else { grab };
+        h.hover_at(press);
+        h.drag_at(press);
+        h.step();
+        let mut delta = 0;
+        if listed {
+            let source = h.state().engine.session().sources[0].id;
+            egui::DragAndDrop::set_payload(&h.ctx, crate::DragSource(source.0));
+            h.hover_at(grab);
+            h.step();
+        } else {
+            h.hover_at(grab + vec2(25.0, 0.0));
+            h.hover_at(to);
+            h.step();
+            let Some(Gesture::MoveClips(drag)) = &h.state().gesture else { panic!("expected a held clip drag") };
+            delta = drag.delta;
+        }
+        let frames = crate::app::playback::FINISH_IN_BACKGROUND / 4;
+        stop_a_take(h.state_mut(), &media, track, "Vox_02.wav", 80_000, frames);
+        assert!(h.state().finishing.is_some(), "the take is still being finished as the clip drops");
+        if case == Case::SavedAtRelease {
+            // One frame with both: Save runs before the Edit window sees the release.
+            let save = egui::Event::Key { key: egui::Key::S, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::COMMAND };
+            let release =
+                egui::Event::PointerButton { pos: to, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE };
+            h.input_mut().events.extend([save, release]);
+        } else {
+            h.drop_at(to);
+        }
+        h.step();
+        let moves = case == Case::Beside;
+        let clip = 40_000 + if moves { delta } else { 0 };
+        assert_eq!(clips_of(&h, track), [(clip, 32_000), (80_000, frames as i64)], "{case:?}: the take is whole");
+        let goes_ahead = moves || case == Case::SpotBeside;
+        assert_eq!(h.state().ui.status.contains("cancelled"), !goes_ahead, "{case:?}: {}", h.state().ui.status);
+        assert_eq!(matches!(h.state().dialogs.open, Some(Dialog::Spot(_))), case == Case::SpotBeside, "{case:?}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The Edit window isn't drawn while the Mix window is shown, so a drag let go there is over: it
+/// doesn't hold back the take.
+#[test]
+fn a_drag_released_in_the_mix_window_does_not_hold_back_a_take() {
+    let dir = std::env::temp_dir().join(format!("soundcraft-mix-release-finishing-take-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let (mut h, track) = take_harness(&dir);
+    h.state_mut().run("edit.tool", json!({"tool": "selector"})).unwrap();
+    h.step();
+    let a = lane_point(&h, 0);
+    let frames = crate::app::playback::FINISH_IN_BACKGROUND / 4;
+    stop_a_take(h.state_mut(), &dir, track, "Vox_02.wav", 80_000, frames);
+    start_drag(&mut h, a);
+    assert!(h.state().gesture.is_some(), "a selection drag");
+    h.state_mut().run("window.mix", json!({})).unwrap();
+    h.step();
+    h.drop_at(a);
+    for _ in 0..6_000 {
+        h.step();
+        if h.state().finishing.is_none() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert_eq!(h.state().ui.window, crate::MainWindow::Mix);
+    assert_eq!(clips_of(&h, track), [(40_000, 32_000), (80_000, frames as i64)]);
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -5028,6 +5468,14 @@ fn collapsed_folder_previews_keep_separate_tracks_visible_and_accessible() {
     for (child, folder) in [(nested, parent), (first, parent), (deep, nested), (last, parent), (extra, parent), (beyond, offscreen)] {
         session.track_mut(child).unwrap().folder = Some(folder);
     }
+    // The header is as wide as the deepest nested track shown needs, so these keep the timeline in place while the others fold.
+    let mut inner = None;
+    for name in ["Open", "Open inside", "Open innermost"] {
+        let folder = session.add_track(TrackKind::Folder, channel, Some(name));
+        let track = session.track_mut(folder).unwrap();
+        (track.folder, track.folder_open) = (inner, true);
+        inner = Some(folder);
+    }
     let colors = [[177, 23, 111], [22, 137, 191], [184, 141, 31], [125, 51, 187]];
     for (track, color) in [first, deep, last, extra].into_iter().zip(colors) {
         session.track_mut(track).unwrap().color = color;
@@ -5655,14 +6103,41 @@ fn a_selection_made_while_recording_leaves_the_live_take_where_it_records() {
             rate: 48_000,
             takes: Vec::new(),
             new_playlists: false,
+            placed: Vec::new(),
         });
-        let before = super::clips::live_take_span(&app, 1_500);
+        let before = super::clips::live_take_span(&app, 1_500, false);
         assert!(before.is_some_and(|(_, shown)| shown.start == 2_000), "pass: {pass:?}");
         let edit = &mut app.engine.session_mut().edit;
         edit.loop_record = true;
         edit.selection = Range::new(9_000, 9_700);
-        assert_eq!(super::clips::live_take_span(&app, 1_500), before, "pass: {pass:?}");
+        assert_eq!(super::clips::live_take_span(&app, 1_500, false), before, "pass: {pass:?}");
     }
+}
+
+/// An aligned loop take with pre-roll is captured from before the loop: its live take shows what
+/// placement keeps. The take of a bus is not moved by the input's measured delay.
+#[test]
+fn an_aligned_live_loop_take_skips_the_pre_roll_and_leaves_busses_unshifted() {
+    let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+    let punch = Some(Range::new(2_000, 2_400));
+    app.record_start = 1_000;
+    app.punch = punch;
+    app.record_alignment_pending = true;
+    app.take_plan = Some(soundcraft_engine::io::Recording {
+        start: 1_000,
+        pass: Some(400),
+        punch,
+        placement_offset: 128,
+        record_offset: 0,
+        rate: 48_000,
+        takes: Vec::new(),
+        new_playlists: false,
+        placed: Vec::new(),
+    });
+    let shown = |len, bus| super::clips::live_take_span(&app, len, bus).map(|(_, span)| span);
+    assert_eq!(shown(500, false), None, "still in the pre-roll");
+    assert_eq!(shown(1_500, false), Some(Range::new(2_000, 2_372)));
+    assert_eq!(shown(1_500, true), Some(Range::new(2_000, 2_100)));
 }
 
 /// WCAG contrast ratio between two colours (1 = identical, 21 = black on white).
@@ -5892,8 +6367,7 @@ fn with_transparency_a_selected_clips_waveform_reads_on_what_shows() {
     h.run_steps(2);
     let (s, tl) = (h.state().engine.session(), timeline(&h));
     let r = Rect::from_x_y_ranges(x_of(s, tl, clip.start)..=x_of(s, tl, clip.end()), lane.y_range());
-    let track = s.track(tid).unwrap();
-    let (_, lane_bg) = crate::theme::track_backgrounds(track.color, true, h.state().ui.track_tint);
+    let lane_bg = Tokens::current().playlist_bg;
     let wave = clip_colors([0, 0, 0], true).2;
     let near = |a: Rect, b: Rect| (a.min - b.min).length() < 1.5 && (a.max - b.max).length() < 1.5;
     let body = h.output().shapes.iter().find_map(|c| match &c.shape {
@@ -6305,6 +6779,88 @@ fn a_click_or_enter_on_a_take_uses_the_selection_there_or_else_the_clip() {
     }
 }
 
+/// A stereo audio lane has a line across its middle, where the waveforms of its two channels meet; a mono lane has none,
+/// and neither does a stereo one that shows automation instead.
+#[test]
+fn a_stereo_lane_is_divided_between_its_channels_while_it_shows_waveforms() {
+    // Empty tracks: a clip draws over the lane.
+    let mut engine = soundcraft_engine::Engine::default();
+    let [stereo, mono] = ["stereo", "mono"].map(|format| {
+        let made = engine.execute("track.new", &json!({"kind": "audio", "format": format, "count": 1})).unwrap();
+        TrackId(made["tracks"][0].as_u64().unwrap())
+    });
+    let mut h = harness_with(engine);
+    let divided = |h: &Harness<SoundApp>, id: TrackId| {
+        let s = h.state().engine.session_arc();
+        let i = row_ids(h).iter().position(|row| *row == id).unwrap();
+        let tl = timeline(h);
+        let middle = lane_rect(&s, s.track(id).unwrap(), row(h, i), tl).center().y;
+        h.output().shapes.iter().any(|c| match &c.shape {
+            Shape::LineSegment { points: [a, b], .. } => a.y == b.y && (a.y - middle).abs() < 1.0 && a.x <= tl.min.x && b.x >= tl.max.x,
+            _ => false,
+        })
+    };
+    assert!(divided(&h, stereo), "a stereo lane is divided");
+    assert!(!divided(&h, mono), "a mono lane is not");
+    h.state_mut().run("track.view", json!({"track": stereo.0, "view": "volume"})).unwrap();
+    h.run_steps(2);
+    assert!(!divided(&h, stereo), "nor is an automation lane");
+}
+
+/// The lane's channel lines stop at a clip, which may have fewer channels than its track and be see-through.
+#[test]
+fn a_lanes_channel_lines_stay_beside_its_clips() {
+    let mut engine = soundcraft_engine::Engine::default();
+    let session = engine.session_mut();
+    let id = session.add_track(TrackKind::Audio, soundcraft_model::ChannelFormat::Stereo, None);
+    let clip = test_clip(session.new_clip_id().0, 48_000, 48_000);
+    session.track_mut(id).unwrap().playlist_mut().unwrap().clips.push(clip);
+    let h = harness_with(engine);
+    let s = h.state().engine.session_arc();
+    let track = s.track(id).unwrap();
+    let (tl, r) = (timeline(&h), row(&h, 0));
+    let lane = lane_rect(&s, track, r, tl);
+    let clip = clips::clip_rect(&s, tl, lane, &track.clips()[0]);
+    let line = crate::widgets::shade(Tokens::current().playlist_bg, -0.4);
+    let lines: Vec<(f32, f32)> = (h.output().shapes.iter())
+        .filter_map(|c| match &c.shape {
+            Shape::LineSegment { points: [a, b], stroke } if a.y == b.y && lane.contains(pos2(lane.center().x, a.y)) && stroke.color == line => {
+                Some((a.x, b.x))
+            }
+            _ => None,
+        })
+        .collect();
+    assert!(!lines.is_empty(), "the empty part of the lane is divided");
+    assert!(lines.iter().all(|&(a, b)| b <= clip.min.x || a >= clip.max.x), "{lines:?} run under the clip {clip:?}");
+}
+
+/// An alternate playlist's name starts right of its track's colour strip, however deep the track is nested.
+#[test]
+fn a_nested_tracks_alternate_playlist_names_stay_clear_of_its_strip() {
+    let mut h = harness(1);
+    let id = row_ids(&h)[0];
+    h.state_mut().run("track.playlist_new", json!({"track": id.0})).unwrap();
+    h.state_mut().run("track.view", json!({"track": id.0, "view": "playlists"})).unwrap();
+    let mut inner = id;
+    for _ in 0..2 {
+        let made = h.state_mut().engine.execute("track.move_to_new_folder", &json!({"tracks": [inner.0]})).unwrap();
+        inner = TrackId(made["folder"].as_u64().unwrap());
+    }
+    h.run_steps(2);
+    let s = h.state().engine.session_arc();
+    let track = s.track(id).unwrap();
+    let alternate = track.playlists.iter().enumerate().find(|(i, _)| *i != track.active_playlist).unwrap().1;
+    let r = row(&h, row_ids(&h).iter().position(|t| *t == id).unwrap());
+    let main_bottom = lane_rect(&s, track, r, timeline(&h)).max.y;
+    let x = (h.output().shapes.iter())
+        .find_map(|c| match &c.shape {
+            Shape::Text(t) if t.galley.text() == alternate.name && t.pos.y >= main_bottom && t.pos.x < timeline(&h).min.x => Some(t.pos.x),
+            _ => None,
+        })
+        .expect("the alternate playlist's name");
+    assert!(x >= tracks::strip_rect(&s, track, r).max.x, "the name at {x} is on the strip or the folder lines");
+}
+
 /// The edit cursor stands still beside the moving playback line while playing: in both themes
 /// they must be two clearly different greys, and the line must still read on the lanes.
 #[test]
@@ -6319,6 +6875,11 @@ fn the_playback_line_is_set_apart_from_the_insertion_point_in_both_themes() {
 
 /// The colour `overlay` gives the full-height playback line (width 1.5) in this transport state.
 fn playback_line_colour(recording: bool) -> Option<Color32> {
+    line_colours(recording).into_iter().find(|(width, _)| *width == 1.5).map(|(_, colour)| colour)
+}
+
+/// The width and colour of each line `overlay` draws where playback is, in this transport state.
+fn line_colours(recording: bool) -> Vec<(f32, Color32)> {
     use egui::{Rect, pos2};
     let _palette = crate::theme::lock_test_palette();
     let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
@@ -6331,10 +6892,11 @@ fn playback_line_colour(recording: bool) -> Option<Color32> {
     let ctx = egui::Context::default();
     let mut output = ctx.run_ui(egui::RawInput::default(), |ui| overlay(&mut app, ui, tl, area));
     output.textures_delta.clear();
-    output.shapes.iter().find_map(|s| match &s.shape {
-        Shape::LineSegment { points, stroke } if points[0].x == 180.0 && stroke.width == 1.5 => Some(stroke.color),
+    let lines = output.shapes.iter().filter_map(|s| match &s.shape {
+        Shape::LineSegment { points, stroke } if points[0].x == 180.0 => Some((stroke.width, stroke.color)),
         _ => None,
-    })
+    });
+    lines.collect()
 }
 
 #[test]
@@ -6343,6 +6905,74 @@ fn overlay_draws_the_playback_line_neutral_and_the_record_line_red() {
     let t = Tokens::current();
     assert_eq!(playback_line_colour(false), Some(t.playback));
     assert_eq!(playback_line_colour(true), Some(t.playhead));
+}
+
+/// The red record line has an edge that reads on the lanes in both themes, and the red reads on that edge.
+#[test]
+fn the_record_line_reads_on_the_lanes_in_both_themes() {
+    let _palette = crate::theme::lock_test_palette();
+    for (name, light) in [("dark", false), ("light", true)] {
+        crate::theme::apply(&egui::Context::default(), light);
+        let lane = Tokens::current().playlist_bg;
+        let mut lines = line_colours(true);
+        lines.sort_by(|a, b| b.0.total_cmp(&a.0));
+        let [(_, edge), (_, red)] = lines[..] else { panic!("{name}: the line and its edge, not {lines:?}") };
+        let reads = contrast(edge, lane);
+        assert!(reads >= 3.0, "{name}: the record line's edge is only {reads:.2}:1 on the lanes");
+        assert!(contrast(red, edge) >= 3.0, "{name}: the red doesn't show on its edge");
+    }
+    crate::theme::apply(&egui::Context::default(), false);
+}
+
+/// The outline of the lane a file from the Clip List lands on, and the line where a dragged track lands.
+#[test]
+fn drop_marks_read_on_the_headers_and_the_lanes() {
+    let _palette = crate::theme::lock_test_palette();
+    for theme in [crate::theme::ThemeMode::Dark, crate::theme::ThemeMode::Light] {
+        let mut h = harness_with(soundcraft_engine::demo::demo_engine());
+        h.state_mut().ui.theme = theme;
+        h.run_steps(2);
+        let marks = |h: &Harness<SoundApp>| -> Vec<Color32> {
+            let wide = |s: &Shape| match s {
+                Shape::Rect(r) if r.stroke.width == 2.0 && r.rect.width() > 300.0 => Some(r.stroke.color),
+                Shape::LineSegment { points: [a, b], stroke } if stroke.width == 2.0 && b.x - a.x > 300.0 => Some(stroke.color),
+                _ => None,
+            };
+            h.output().shapes.iter().filter_map(|c| wide(&c.shape)).collect()
+        };
+        assert!(marks(&h).is_empty(), "{theme:?}: nothing is dragged yet");
+        let t = Tokens::current();
+
+        let over = lane_point(&h, 0);
+        let name = pos2(row(&h, 0).min.x + 40.0, row(&h, 0).min.y + 8.0);
+        h.hover_at(over);
+        h.drag_at(over);
+        h.step();
+        let track = row_ids(&h)[0];
+        let s = h.state().engine.session();
+        let source = s.sources.iter().find(|f| ops::source_refusal(s, f.id, track).is_none()).unwrap().id;
+        egui::DragAndDrop::set_payload(&h.ctx, crate::DragSource(source.0));
+        h.step();
+        let lane = marks(&h);
+        assert_eq!(lane.len(), 1, "{theme:?}: the lane is outlined");
+        egui::DragAndDrop::clear_payload(&h.ctx);
+        h.drop_at(over);
+        h.run_steps(2);
+
+        h.hover_at(name);
+        h.drag_at(name);
+        h.hover_at(name + vec2(0.0, 30.0));
+        h.hover_at(name + vec2(0.0, 90.0));
+        h.step();
+        let gap = marks(&h);
+        assert_eq!(gap.len(), 1, "{theme:?}: a line marks the gap");
+        for (what, mark, bg) in
+            [("lane outline", lane[0], t.playlist_bg), ("track line", gap[0], t.playlist_bg), ("track line", gap[0], t.track_head)]
+        {
+            let reads = contrast(mark, bg);
+            assert!(reads >= 3.0, "{theme:?}: the {what} is only {reads:.2}:1 on {bg:?}");
+        }
+    }
 }
 
 /// The demo session with `ruler` as its only ruler.
@@ -7362,6 +7992,23 @@ fn the_members_of_a_hidden_folder_get_wide_gutters_on_both_sides() {
 }
 
 #[test]
+fn only_an_outermost_folder_is_set_apart_from_the_rows_around_it() {
+    let mut h = harness(3);
+    let (before, child, after) = (row_ids(&h)[0], row_ids(&h)[1], row_ids(&h)[2]);
+    let e = &mut h.state_mut().engine;
+    let mut inner = child;
+    for _ in 0..2 {
+        inner = TrackId(e.execute("track.move_to_new_folder", &json!({"tracks": [inner.0]})).unwrap()["folder"].as_u64().unwrap());
+    }
+    h.run_steps(2);
+    let ids = row_ids(&h);
+    assert_eq!((ids.len(), ids[0], ids[3], ids[4]), (5, before, child, after));
+    let gap = |i: usize| row(&h, i + 1).min.y - row(&h, i).max.y;
+    assert_eq!(gap(1), gap(2), "a folder in a folder sits as close as any track in it");
+    assert!(gap(0) > gap(1) && gap(3) > gap(1), "the outer folder is set apart");
+}
+
+#[test]
 fn a_folder_at_the_top_or_bottom_still_gets_its_wide_gutters() {
     let mut h = harness(3);
     let ids: Vec<TrackId> = h.state().engine.session().tracks.iter().map(|t| t.id).collect();
@@ -7808,7 +8455,7 @@ fn the_folder_icon_outline_and_focus_rings_read_on_any_track_colour_in_both_them
         let greys = (0..=255u8).map(|v| Color32::from_rgb(v, v, v));
         let colours =
             [[255, 255, 255], [255, 255, 0], [0, 0, 255], [255, 0, 0], [0, 255, 0], [64, 132, 196]].map(|[r, g, b]| Color32::from_rgb(r, g, b));
-        for bg in greys.chain(colours).chain([t.panel_bg2, t.header_selected, t.accent]) {
+        for bg in greys.chain(colours).chain([t.panel_bg2, t.track_head, t.accent]) {
             // A folder button's icon and ring cross the header and the lighter tab painted on it.
             let tab = crate::widgets::shade(bg, super::tracks::FOLDER_TAB_LIGHTEN);
             let outline = super::header::outline_on(&[bg, tab], &t);
@@ -9555,6 +10202,35 @@ fn a_moving_video_clips_preview_is_painted_over_its_original_thumbnails() {
     assert!(preview > notice, "the preview is painted after the original's thumbnails, over them");
 }
 
+/// The notice that a clip's movie is missing is written on a label of its own, so it reads on any clip colour.
+#[test]
+fn a_missing_movies_notice_stands_on_its_own_label() {
+    let (mut h, a, _) = move_harness("slip");
+    let pl = h.state_mut().engine.session_mut().tracks[0].playlist_mut().unwrap();
+    pl.clips.iter_mut().find(|k| k.id == a).unwrap().content = ClipContent::Video { source: soundcraft_model::SourceId(777), offset: 0 };
+    h.step();
+    let shapes = &h.output().shapes;
+    let (at, notice) = shapes
+        .iter()
+        .enumerate()
+        .find_map(|(i, c)| match &c.shape {
+            Shape::Text(t) if t.galley.text().contains("movie missing") => Some((i, t)),
+            _ => None,
+        })
+        .expect("the notice is painted");
+    let text = notice.galley.rect.translate(notice.pos.to_vec2());
+    // The last thing painted under the whole text, before it.
+    let under = shapes[..at].iter().rev().find_map(|c| match &c.shape {
+        Shape::Rect(r) if r.fill.a() > 0 && r.rect.contains_rect(text) => Some((r.rect, r.fill)),
+        _ => None,
+    });
+    let label = under.expect("something is painted under the notice");
+    assert!(label.0.height() < 2.0 * text.height(), "the notice has a label of its own, not just the clip under it");
+    assert!(label.1.is_opaque(), "the label hides the clip's colour behind the text");
+    let ratio = contrast(notice.galley.job.sections[0].format.color, label.1);
+    assert!(ratio >= 4.5, "the notice on its label is only {ratio:.2}:1");
+}
+
 /// #2018: a folder track's header takes the folder-tab outline and is named as a folder track;
 /// the track inside it keeps a plain header and its own name.
 #[test]
@@ -9613,7 +10289,10 @@ fn context_menu_delete_opens_the_delete_track_dialog() {
     let kick = app.engine.session().track_by_name("Kick").unwrap().id;
     let tracks = app.engine.session().tracks.len();
     let mut h = Harness::builder()
-        .with_context_setup(|ctx| crate::fonts::install(ctx, true))
+        .with_context_setup(|ctx| {
+            crate::framework::install_headless(ctx);
+            crate::fonts::install(ctx, true);
+        })
         .build_ui_state(|ui, app: &mut SoundApp| tracks::track_context_menu(app, ui, kick, egui::Id::unique("context-menu-delete")), app);
     h.run();
     h.get_by_role_and_label(Role::Button, "Delete").click();
@@ -9966,7 +10645,7 @@ fn a_stereo_file_dragged_from_the_clip_list_lands_only_where_it_fits() {
         let is_file = |n: &egui_kittest::Node<'_>| n.accesskit_node().label().is_some_and(|l| l == "Door (2ch)");
         let from = h.get_all_by_role(Role::ListBoxOption).find(is_file).expect("the file's row").rect().center();
         let outlined = |h: &Harness<SoundApp>, i: usize| {
-            let lane = Stroke::new(2.0, Tokens::current().accent);
+            let lane = Stroke::new(2.0, drop_mark(&Tokens::current()));
             h.output().shapes.iter().any(|c| matches!(&c.shape, Shape::Rect(r) if r.stroke == lane && row(h, i).contains(r.rect.center())))
         };
         let over = |h: &Harness<SoundApp>, i: usize| pos2(timeline(h).min.x + 60.0, row(h, i).center().y);
@@ -10981,6 +11660,35 @@ fn undo_while_a_tempo_change_is_held_ends_the_drag() {
     h.step();
     assert_eq!(tempos(&h.state().engine), before, "the drag is over");
     assert!(!h.state().ui.status.contains("tempo_move"), "{}", h.state().ui.status);
+}
+
+/// A picked grid line color keeps its hue and covers at most half of a clip, the built-in ones look as they are set, and
+/// a more translucent pick is fainter.
+#[test]
+fn grid_lines_show_the_color_that_was_picked() {
+    use super::clips::grid_veil;
+    use crate::theme::Tokens;
+    for t in [Tokens::DARK, Tokens::LIGHT] {
+        let bg = t.playlist_bg;
+        let shown = |line: Color32| bg.blend(grid_veil(line, bg));
+        let shift = |line: Color32| {
+            let c = shown(line);
+            [(c.r(), bg.r()), (c.g(), bg.g()), (c.b(), bg.b())].map(|(c, b)| i32::from(c) - i32::from(b))
+        };
+        for line in [t.grid_line, t.bar_line] {
+            let (c, w) = (shown(line), line);
+            assert!([(c.r(), w.r()), (c.g(), w.g()), (c.b(), w.b())].iter().all(|(a, b)| a.abs_diff(*b) <= 2), "{line:?} is drawn as {c:?}");
+        }
+        let [r, g, b] = shift(Color32::from_rgb(255, 0, 0));
+        assert!(r > g && r > b, "red stays red: {r} {g} {b}");
+        let [r, g, b] = shift(Color32::from_rgb(0, 60, 255));
+        assert!(b > r && b > g, "blue stays blue: {r} {g} {b}");
+        for line in [Color32::from_rgb(255, 0, 0), Color32::from_rgb(0, 60, 255), Color32::WHITE, Color32::BLACK] {
+            let (full, faint) = (grid_veil(line, bg), grid_veil(line.gamma_multiply(0.4), bg));
+            assert!(full.a() <= 128, "clips show through {line:?}");
+            assert!(faint.a() < full.a(), "the opacity of the pick counts for {line:?}");
+        }
+    }
 }
 
 /// AppKit may keep the mouse-up of a press that became a window move. The framework, installed as the app installs it,
