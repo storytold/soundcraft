@@ -308,3 +308,89 @@ fn f6_chooses_the_trim_tool_from_the_keyboard_and_from_the_control_channel() {
     r.send("ui.key", json!({"key": "F6"}));
     assert_eq!(tool(&r), "trim", "F6 from the control channel");
 }
+
+#[test]
+fn alt_shift_scroll_zooms_waveforms_vertically_without_scrolling_or_panning() {
+    use egui::{MouseWheelSource::Wheel, TouchPhase::Move};
+    let (mut r, at, scroll_y) = zoomable();
+    let view = r.view();
+    r.send("ui.scroll", json!({"x": at.x, "y": at.y, "dy": 100.0, "alt": true, "shift": true}));
+    let wf_in = r.app.engine.session().edit.zoom.waveform_zoom;
+    assert!(wf_in > 1.2, "Alt+Shift+scroll up should zoom waveforms in: {wf_in}");
+    assert_eq!(r.view(), view, "Alt+Shift+scroll must not zoom or pan horizontally");
+    assert_eq!(r.app.edit_layout.scroll_y, scroll_y, "Alt+Shift+scroll must not scroll tracks vertically");
+
+    r.send("ui.scroll", json!({"x": at.x, "y": at.y, "dy": -100.0, "alt": true, "shift": true}));
+    let wf_out = r.app.engine.session().edit.zoom.waveform_zoom;
+    assert!((wf_out - 1.0).abs() < 0.05, "Alt+Shift+scroll down should return near 1.0: {wf_out}");
+    assert_eq!(r.view(), view);
+    assert_eq!(r.app.edit_layout.scroll_y, scroll_y);
+
+    // Physical Shift+wheel on macOS may transpose vertical wheel deltas onto X.
+    let mods = Modifiers::ALT | Modifiers::SHIFT;
+    r.frame(vec![
+        Event::ModifiersChanged(mods),
+        Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: vec2(80.0, 0.0), phase: Move, source: Wheel, modifiers: mods },
+    ]);
+    let wf_x = r.app.engine.session().edit.zoom.waveform_zoom;
+    assert!(wf_x > 1.15, "Alt+Shift+scroll X-transposed delta should zoom waveforms in: {wf_x}");
+    assert_eq!(r.view(), view);
+    assert_eq!(r.app.edit_layout.scroll_y, scroll_y);
+
+    // Trackpad inertia after releasing Alt+Shift keeps zooming waveforms without scrolling tracks.
+    let wf_before_swipe = r.app.engine.session().edit.zoom.waveform_zoom;
+    swipe_with_inertia(&mut r, mods, Modifiers::NONE, Modifiers::NONE);
+    assert!(r.app.engine.session().edit.zoom.waveform_zoom > wf_before_swipe, "inertia should keep zooming waveforms");
+    assert_eq!(r.view(), view);
+    assert_eq!(r.app.edit_layout.scroll_y, scroll_y);
+}
+
+#[test]
+fn alt_ctrl_scroll_zooms_midi_vertically_on_mac_and_pc_modifiers() {
+    use egui::{MouseWheelSource::Wheel, TouchPhase::Move};
+    for (name, mods) in [
+        ("mac", Modifiers { alt: true, ctrl: true, ..Modifiers::NONE }),
+        ("pc", Modifiers { alt: true, ctrl: true, command: true, ..Modifiers::NONE }),
+    ] {
+        let (mut r, _at, scroll_y) = zoomable();
+        let view = r.view();
+        r.frame(vec![
+            Event::ModifiersChanged(mods),
+            Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: vec2(0.0, 100.0), phase: Move, source: Wheel, modifiers: mods },
+        ]);
+        let m_in = soundcraft_engine::midi_zoom(&r.app.engine.session().edit);
+        assert!(m_in > 1.2, "{name}: Alt+Ctrl+scroll up should zoom MIDI notes in: {m_in}");
+        assert_eq!(r.view(), view, "{name}: Alt+Ctrl+scroll must not zoom or pan horizontally");
+        assert_eq!(r.app.edit_layout.scroll_y, scroll_y, "{name}: Alt+Ctrl+scroll must not scroll tracks vertically");
+
+        r.frame(vec![
+            Event::ModifiersChanged(mods),
+            Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: vec2(0.0, -100.0), phase: Move, source: Wheel, modifiers: mods },
+        ]);
+        let m_out = soundcraft_engine::midi_zoom(&r.app.engine.session().edit);
+        assert!((m_out - 1.0).abs() < 0.05, "{name}: Alt+Ctrl+scroll down should return near 1.0: {m_out}");
+        assert_eq!(r.view(), view, "{name}: horizontal view must stay unchanged");
+        assert_eq!(r.app.edit_layout.scroll_y, scroll_y, "{name}: vertical scroll must stay unchanged");
+    }
+}
+
+/// egui smooths a mouse wheel's notch out over the frames after it, which have no wheel event of their own.
+#[test]
+fn a_midi_zoom_notch_of_a_mouse_wheel_never_reaches_the_timeline() {
+    use egui::{MouseWheelSource::Wheel, MouseWheelUnit::Line, TouchPhase::Move};
+    for (name, command) in [("mac", false), ("pc", true)] {
+        let mods = Modifiers { alt: true, ctrl: true, command, ..Modifiers::NONE };
+        let (mut r, _, scroll_y) = zoomable();
+        let view = r.view();
+        r.frame(vec![
+            Event::ModifiersChanged(mods),
+            Event::MouseWheel { unit: Line, delta: vec2(0.0, 1.0), phase: Move, source: Wheel, modifiers: mods },
+        ]);
+        let first = soundcraft_engine::midi_zoom(&r.app.engine.session().edit);
+        r.frames(20);
+        assert_eq!(r.view(), view, "{name}: the notch zoomed the timeline");
+        assert_eq!(r.app.edit_layout.scroll_y, scroll_y, "{name}: the notch scrolled the tracks");
+        let all = soundcraft_engine::midi_zoom(&r.app.engine.session().edit);
+        assert!(first > 1.0 && all > first, "{name}: the rest of the notch zooms the notes too: {first} -> {all}");
+    }
+}

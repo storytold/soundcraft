@@ -7,7 +7,7 @@ use std::ffi::{CStr, c_char, c_void};
 use std::sync::Arc;
 
 pub use wayland::{Key, Objects, Parent};
-pub use x11::{PLATFORM_TYPE, on_main_thread};
+pub use x11::{PLATFORM_TYPE, capture, on_main_thread};
 
 /// The Wayland window type.
 pub const WAYLAND_TYPE: *const c_char = vst3::Steinberg::kPlatformTypeWaylandSurfaceID;
@@ -112,13 +112,6 @@ impl HostWindow {
         }
     }
 
-    /// Per-frame service (#1447): only Windows starves editor timers/paints while repaints run.
-    pub fn service(&self) {
-        if let HostWindow::X11(w) = self {
-            w.service();
-        }
-    }
-
     /// A Wayland client can't put its window behind another, so a Wayland window stays as it is.
     pub fn set_aside(&self, aside: bool) {
         if let HostWindow::X11(w) = self {
@@ -152,6 +145,11 @@ impl HostWindow {
 /// Resizes an X11 host window (`window` from [`HostWindow::raw`]; null is ignored).
 pub fn resize(window: *mut c_void, w: f64, h: f64) {
     x11::resize(window, w, h);
+}
+
+/// Regular service (#1447): only Windows starves editor timers and paints while repaints run.
+pub fn service(window: *mut c_void) {
+    x11::service(window);
 }
 
 /// The connection handed to plugins (`IWaylandHost::openWaylandConnection`); null without a

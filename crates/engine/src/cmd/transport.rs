@@ -8,7 +8,8 @@ use soundcraft_time::{MAX_POSITION, TempoMap, TimeFormat};
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
-        cmd!(noundo "transport.play", "Play", [], Some("Space"), "{from?: position} — with `from`, playback starts over there, so a recording has to be stopped first", always, |e, p| {
+        cmd!(noundo "transport.play", "Play", [], Some("Space"), "{from?: position, seconds?: number} — with `from`, playback starts over there, so a recording has to be stopped first. Without the window (`soundcraft-cli`, headless MCP) `seconds` is required: it plays that long, or to the end of the timeline selection (the edit selection while linked), and returns when it has stopped", always, |e, p| {
+            only_without_window("transport.play", p)?;
             if let Some(at) = position_param(e, "transport.play", p, "from")? {
                 if e.records_on() {
                     return Err(EngineError::Disabled("transport.play".into(), "stop recording first".into()));
@@ -21,7 +22,7 @@ pub fn specs() -> Vec<CommandSpec> {
         }),
         cmd!(noundo "transport.stop", "Stop", [], Some("Space"), "{}", always, |e, _| { e.transport_requests.push(TransportRequest::Stop); Ok(json!({})) }),
         cmd!(noundo "transport.toggle", "Play/Stop", [], Some("Space"), "{}", always, |e, _| { e.transport_requests.push(TransportRequest::TogglePlay); Ok(json!({})) }),
-        cmd!(noundo "transport.record", "Record", [], Some("Cmd+Space"), "{} — the reply's `warnings` name the armed audio tracks that can't be recorded, and say when a Record during playback leaves the audio tracks out because no punch mode is on", always, |e, _| record(e)),
+        cmd!(noundo "transport.record", "Record", [], Some("Cmd+Space"), "{seconds?: number} — without the window (`soundcraft-cli`, headless MCP) `seconds` is required: MIDI from the connected devices is recorded that long, or to the end of the timeline selection (the edit selection while linked), onto the record-enabled MIDI and instrument tracks. The default audio input is recorded onto record-enabled audio tracks the same way, in a saved session, without Loop Record or pre- and post-roll. The reply's `warnings` name the armed audio tracks that can't be recorded, and say when a Record during playback leaves the audio tracks out because no punch mode is on", always, |e, p| { only_without_window("transport.record", p)?; record(e) }),
         cmd!(noundo "transport.cancel_take", "Cancel Record Take", [], Some("Cmd+."), "{} — while recording, stops and discards the take (Loop Record: every pass); while only playing, stops; stopped, does nothing. Only the person may send it", always, |e, _| cancel_take(e)),
         cmd!(noundo "transport.pause", "Pause", [], None, "{}", always, |e, _| { e.transport_requests.push(TransportRequest::Pause); Ok(json!({})) }),
         cmd!(noundo "transport.half_speed", "Half-Speed Playback", [], Some("Shift+Space"), "{}", always, |e, _| { e.transport_requests.push(TransportRequest::HalfSpeed); Ok(json!({})) }),
@@ -56,6 +57,15 @@ fn record(e: &mut Engine) -> Result<Value> {
         }
     }
     Ok(reply)
+}
+
+/// `seconds` of Play and Record is for a caller without the window, which runs the devices itself
+/// and never comes here with it. The window goes on until Stop, and says so.
+fn only_without_window(id: &str, p: &Value) -> Result<()> {
+    if p.get("seconds").is_some() {
+        return Err(bad(id, "`seconds` is for playing or recording without the window; here `transport.stop` ends it"));
+    }
+    Ok(())
 }
 
 /// A cancelled take is gone for good, and its files may lie outside the folders an agent may write to: only the person

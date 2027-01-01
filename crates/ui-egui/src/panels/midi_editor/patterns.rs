@@ -4,6 +4,7 @@
 //! Both run the `midi.pattern_*` commands; [`report`] says what they did, whoever ran them.
 use super::{HEADER_H, SWITCH_GAP, announce, target_clip};
 use crate::SoundApp;
+use crate::controls::EditorUi as _;
 use crate::localization::text;
 use crate::theme::{Tokens, bold, regular};
 use egui::{Align, Color32, Event, EventFilter, Id, Key, Popup, Rangef, Rect, Role, Sense, Stroke, StrokeKind, Ui, WidgetInfo, pos2, vec2};
@@ -210,7 +211,7 @@ fn rows(app: &mut SoundApp, ui: &mut Ui, shown: &Shown) -> Option<(Pick, bool)> 
             }
         }
     });
-    ui.separator();
+    ui.rule();
     for (label, action) in [(text("New"), Pick::New), (text("Duplicate"), Pick::Duplicate), (text("Rename..."), Pick::Rename)] {
         let resp = row(ui, None, label, "", label);
         if resp.clicked() {

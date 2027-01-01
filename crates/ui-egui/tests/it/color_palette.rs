@@ -239,7 +239,7 @@ fn shift_clicks_with_no_clips_leave_the_hold_alone() {
 fn choose(h: &mut Harness<'_, SoundApp>, combo: &str, option: &str) {
     h.get_by_role_and_label(Role::ComboBox, combo).click();
     h.run_steps(2);
-    h.get_by_role_and_label(Role::Button, option).click();
+    h.get_by_role_and_label(Role::ListBoxOption, option).click();
     h.run_steps(2);
 }
 
@@ -544,4 +544,70 @@ fn each_swatch_describes_its_colour() {
         let description = h.get_by_role_and_label(Role::Button, label).accesskit_node().description();
         assert_eq!(description.as_deref(), Some(format!("#{r:02X}{g:02X}{b:02X}").as_str()), "{label}");
     }
+}
+
+#[test]
+fn space_plays_after_picking_a_color_target_with_the_mouse() {
+    let (mut h, _) = palette_open_on("Keys");
+    choose(&mut h, "Apply to", "Markers");
+    assert!(!egui::Popup::is_any_open(&h.ctx));
+    press(&mut h, Key::Space);
+    assert!(!egui::Popup::is_any_open(&h.ctx), "Space reopened Apply to");
+    assert!(h.state().is_playing());
+}
+
+#[test]
+fn escape_returns_focus_to_a_list_opened_with_the_mouse_while_outside_click_leaves_space_for_playback() {
+    let (mut h, _) = palette_open_on("Keys");
+    h.get_by_role_and_label(Role::ComboBox, "Apply to").click();
+    h.run_steps(3);
+    assert!(egui::Popup::is_any_open(&h.ctx));
+    press(&mut h, Key::Escape);
+    assert!(!egui::Popup::is_any_open(&h.ctx));
+    assert!(h.get_by_role_and_label(Role::ComboBox, "Apply to").is_focused(), "Escape returns focus to the picker");
+
+    // Reopening with the mouse and clicking outside leaves Space free for playback.
+    h.get_by_role_and_label(Role::ComboBox, "Apply to").click();
+    h.run_steps(3);
+    assert!(egui::Popup::is_any_open(&h.ctx));
+    let outside = h.get_by_role_and_label(Role::ComboBox, "Apply to").rect().left_top() - egui::vec2(20.0, 20.0);
+    h.event(egui::Event::PointerMoved(outside));
+    h.step();
+    for pressed in [true, false] {
+        h.event(egui::Event::PointerButton { pos: outside, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE });
+        h.step();
+    }
+    h.run_steps(3);
+    assert!(!egui::Popup::is_any_open(&h.ctx));
+    press(&mut h, Key::Space);
+    assert!(!egui::Popup::is_any_open(&h.ctx), "Space reopened Apply to");
+    assert!(h.state().is_playing());
+}
+
+#[test]
+fn color_code_can_be_selected_and_copied_while_chip_keeps_its_live_region() {
+    let (mut h, keys) = palette_open_on("Keys");
+    let [r, g, b] = h.state().engine.session().track(keys).unwrap().color;
+    let hex = format!("#{r:02X}{g:02X}{b:02X}");
+    let chip_name = format!("Current color {hex}");
+    let chip = h.get_by_role_and_label(Role::Image, &chip_name);
+    assert_eq!(chip.accesskit_node().live(), Live::Polite, "current-color chip keeps its polite live region");
+
+    let rect = h.get_by_role_and_label(Role::Label, &hex).rect();
+    let start = egui::pos2(rect.left() + 1.0, rect.center().y);
+    let end = egui::pos2(rect.right() - 1.0, rect.center().y);
+    h.event(Event::PointerMoved(start));
+    h.event(Event::PointerButton { pos: start, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE });
+    h.step();
+    h.event(Event::PointerMoved(end));
+    h.step();
+    h.event(Event::PointerButton { pos: end, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE });
+    h.step();
+    h.event(Event::Copy);
+    h.step();
+    let copied = h.output().platform_output.commands.iter().find_map(|c| match c {
+        egui::OutputCommand::CopyText(text) => Some(text.as_str()),
+        _ => None,
+    });
+    assert!(copied.is_some_and(|t| !t.is_empty() && hex.contains(t)), "color code should copy selected text, got {copied:?}");
 }

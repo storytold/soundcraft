@@ -237,6 +237,81 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// Issue #550: the damage in a soundtrack is a message, as a missing picture is, and not only in the result.
+    #[test]
+    fn import_video_tells_of_a_damaged_soundtrack() {
+        let mut buf = craft_audio::AudioBuffer::new(48_000, 1, 48_000);
+        for (i, s) in buf.channels[0].iter_mut().enumerate() {
+            *s = (i as f32 * 0.05).sin() * 0.25;
+        }
+        let intact = craft_audio::encode(&buf, &craft_audio::EncodeOptions::new(craft_audio::EncodeFormat::Flac)).unwrap();
+        let mut damaged = intact.clone();
+        damaged[intact.len() / 2] ^= 0xFF;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("take.flac");
+        for (bytes, warns) in [(intact, false), (damaged, true)] {
+            std::fs::write(&path, bytes).unwrap();
+            let mut e = Engine::default();
+            let r = e.execute("file.import_video", &json!({"path": path.to_string_lossy()})).unwrap();
+            assert_eq!(r["audio"]["warning"].is_string(), warns, "{r}");
+            assert_eq!(e.messages.iter().any(|m| m.contains("take audio.flac") && m.contains("damaged")), warns, "{:?}", e.messages);
+        }
+    }
+
+    /// A missing movie is found again beside the session by its name, but never replaced by another movie of that name.
+    #[test]
+    fn another_movie_of_the_same_name_never_takes_a_missing_ones_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let (movie, session) = (dir.path().join("Shoot/picture.mp4"), dir.path().join("Song/s.scraft"));
+        let filed = dir.path().join("Song/Video Files");
+        std::fs::create_dir_all(movie.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(&filed).unwrap();
+        let original = soundcraft_video::synth::h264_mp4(30, 10).unwrap();
+        std::fs::write(&movie, &original).unwrap();
+        let mut e = Engine::default();
+        e.execute("file.import_video", &json!({"path": movie.to_string_lossy()})).unwrap();
+        e.execute("session.save_as", &json!({"path": session.to_string_lossy()})).unwrap();
+        let stored = e.session().videos[0].path.clone();
+        std::fs::remove_file(&movie).unwrap();
+
+        let color = |i: usize, _: usize, _: usize| soundcraft_video::synth::frame_color(i);
+        let with = |n, w, h, fps| soundcraft_video::synth::h264_mp4_with(n, 10, w, h, fps, &color).unwrap();
+        let near = session.with_file_name("picture.mp4");
+        for (what, other) in [
+            ("one frame longer", with(31, 4, 3, 24)),
+            ("wider", with(30, 5, 3, 24)),
+            ("another frame rate", with(30, 4, 3, 25)),
+            ("no movie", b"not a movie at all".to_vec()),
+        ] {
+            std::fs::write(&near, other).unwrap();
+            let mut e = Engine::default();
+            let missing = crate::io::open_session(&mut e, &session).unwrap();
+            let v = &e.session().videos[0];
+            assert!(missing.iter().any(|m| m.contains("doesn't match this movie")), "{what}: {missing:?}");
+            assert!(v.offline.as_deref().is_some_and(|why| why.contains("doesn't match")), "{what}: {:?}", v.offline);
+            // Saved, the session still names the movie it was made with, and finds it once it is back.
+            e.execute("session.save", &json!({})).unwrap();
+            std::fs::write(&movie, &original).unwrap();
+            let mut e = Engine::default();
+            assert!(crate::io::open_session(&mut e, &session).unwrap().is_empty(), "{what}");
+            assert_eq!((&e.session().videos[0].path, &e.session().videos[0].offline), (&stored, &None), "{what}");
+            std::fs::remove_file(&movie).unwrap();
+        }
+
+        // A stored path that is refused says so, and names the file beside the session too.
+        let mut refused = e.session().clone();
+        refused.videos[0].path = "file://192.0.2.1/s/picture.mp4".into();
+        let missing = crate::io::relink_videos(&mut refused, &session);
+        assert!(missing[0].contains("not opened:") && missing[0].contains("doesn't match this movie"), "{missing:?}");
+        assert_eq!(refused.videos[0].path, "file://192.0.2.1/s/picture.mp4");
+
+        // The movie itself is found in Video Files, though another one of its name lies beside the session.
+        std::fs::write(filed.join("picture.mp4"), &original).unwrap();
+        let mut e = Engine::default();
+        assert!(crate::io::open_session(&mut e, &session).unwrap().is_empty());
+        assert!(e.session().videos[0].path.contains("Video Files") && e.session().videos[0].offline.is_none());
+    }
+
     #[test]
     fn import_video_adds_a_video_track_and_survives_save_and_open() {
         let dir = std::env::temp_dir().join(format!("sc-video-import-{}", std::process::id()));
