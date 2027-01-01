@@ -526,6 +526,7 @@ fn info_reads_a_session_whatever_the_extension_case() {
     let got = invoke(&dir, &["info", "S.SCRAFT"]);
     assert_eq!((got.code, got.stderr.as_str()), (0, ""));
     assert!(got.stdout.starts_with("SESSION NAME:"), "{}", got.stdout);
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]

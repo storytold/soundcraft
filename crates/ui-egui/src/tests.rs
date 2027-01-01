@@ -5817,8 +5817,10 @@ fn an_autosave_during_a_freeze_does_not_stop_it() {
         h.step();
     }
     let app = h.state();
-    let _ = std::fs::remove_dir_all(&dir);
     assert!(app.engine.session().track(kick).unwrap().frozen, "{}", app.ui.status);
+    // The app first: it can still write an autosave.
+    drop(h);
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// What a plugin on another track changes by itself during a freeze is stored as soon as the freeze is over.
