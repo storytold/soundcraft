@@ -189,22 +189,6 @@ fn note_text(note: &str) -> String {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use crate::localization::{Language, enter};
-
-    #[test]
-    fn a_note_is_translated_and_its_names_are_kept() {
-        let note = "Plugins were left out: Vocal: lead, Plugins were left out";
-        assert_eq!(super::note_text(note), note);
-        let _ru = enter(Language::Russian);
-        assert_eq!(super::note_text(note), "Плагины не перенесены: Vocal: lead, Plugins were left out");
-        assert_eq!(super::note_text("The session comments were left out"), "Комментарии сессии не перенесены");
-        let note = "“My ” takes” keeps its own permissions, which let fewer people in than the AAF does";
-        assert!(super::note_text(note).starts_with("«My ” takes» сохраняет"), "{}", super::note_text(note));
-    }
-}
-
 /// Show the summary on success or leave the user's choices intact for a retry.
 pub(super) fn finish(app: &mut SoundApp, dialog: &mut Dialog, result: Result<Value, String>) -> bool {
     match result {
@@ -220,5 +204,21 @@ pub(super) fn finish(app: &mut SoundApp, dialog: &mut Dialog, result: Result<Val
             form.error = Some(app.ui.status.clone());
             true
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::localization::{Language, enter};
+
+    #[test]
+    fn a_note_is_translated_and_its_names_are_kept() {
+        let note = "Plugins were left out: Vocal: lead, Plugins were left out";
+        assert_eq!(super::note_text(note), note);
+        let _ru = enter(Language::Russian);
+        assert_eq!(super::note_text(note), "Плагины не перенесены: Vocal: lead, Plugins were left out");
+        assert_eq!(super::note_text("The session comments were left out"), "Комментарии сессии не перенесены");
+        let note = "“My ” takes” keeps its own permissions, which let fewer people in than the AAF does";
+        assert!(super::note_text(note).starts_with("«My ” takes» сохраняет"), "{}", super::note_text(note));
     }
 }
