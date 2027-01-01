@@ -33,7 +33,7 @@ pub(crate) struct Values {
     unselected: ClipColors,
     timeline_mix: u8,
     folder_timeline_tint: bool,
-    timeline_base: [u8; 3],
+    timeline_base: Option<[u8; 3]>,
     timeline_hex: String,
     timeline_brightness: i8,
     grid_opacity: GridOpacity,
@@ -108,8 +108,8 @@ impl Default for Values {
             },
             timeline_mix: 50,
             folder_timeline_tint: false,
-            timeline_base: [0x24, 0x24, 0x25],
-            timeline_hex: "#242425".into(),
+            timeline_base: None,
+            timeline_hex: String::new(),
             timeline_brightness: 0,
             grid_opacity: GridOpacity::Automatic,
             bar_opacity: GridOpacity::Automatic,
@@ -172,6 +172,9 @@ impl GridOpacity {
     }
 }
 
+const PEAK_WINDOW: std::ops::RangeInclusive<f32> = 1.0..=6.0;
+const PEAK_WINDOW_STEP: f32 = 0.25;
+
 impl WaveformAppearance {
     pub(crate) fn appearance(&self) -> Option<&Values> {
         self.custom_appearance.unwrap_or(!self.original).then_some(&self.values)
@@ -189,7 +192,13 @@ impl WaveformAppearance {
         }
     }
 
-    pub(crate) fn adjust(&mut self, setting: &str, value: Option<&serde_json::Value>, preset_grid: bool) -> Result<serde_json::Value, String> {
+    pub(crate) fn adjust(
+        &mut self,
+        setting: &str,
+        value: Option<&serde_json::Value>,
+        preset_grid: bool,
+        mode: craft_theme::Mode,
+    ) -> Result<serde_json::Value, String> {
         use crate::look::adjust_percent;
         static DEFAULTS: std::sync::LazyLock<Values> = std::sync::LazyLock::new(Values::default);
         let defaults = &*DEFAULTS;
@@ -206,10 +215,33 @@ impl WaveformAppearance {
             let on = self.appearance().is_some();
             return Ok(serde_json::json!({"value": on, "custom": on}));
         }
+        if matches!(setting, "zoom_granularity" | "scroll_granularity") {
+            return self.zoom.adjust(setting, value);
+        }
         let v = &mut self.values;
         match setting {
             "grid_opacity" => v.grid_opacity.adjust(GRID_OPACITY, preset_grid, value),
             "bar_opacity" => v.bar_opacity.adjust(BAR_OPACITY, preset_grid, value),
+            "pixel_coverage" => adjust_toggle(&mut v.pixel_coverage, defaults.pixel_coverage, value),
+            "gpu_pixel_coverage" => adjust_toggle(&mut v.gpu_coverage, defaults.gpu_coverage, value),
+            "smooth_envelope" => adjust_toggle(&mut v.smooth_envelope, defaults.smooth_envelope, value),
+            "peak_window" => {
+                if let Some(value) = value {
+                    v.peak_window_pixels = if value.is_null() {
+                        defaults.peak_window_pixels
+                    } else {
+                        let peak = value
+                            .as_f64()
+                            .filter(|peak| (f64::from(*PEAK_WINDOW.start())..=f64::from(*PEAK_WINDOW.end())).contains(peak))
+                            .ok_or("value must be from 1 to 6 pixels, or null")?;
+                        peak as f32
+                    };
+                }
+                Ok(serde_json::json!({
+                    "value": v.peak_window_pixels, "custom": v.peak_window_pixels != defaults.peak_window_pixels,
+                    "min": PEAK_WINDOW.start(), "max": PEAK_WINDOW.end()
+                }))
+            }
             "waveform_thickness" => adjust_percent(&mut v.thickness_percent, defaults.thickness_percent, 50..=250, value),
             "hide_grid_over_waveform" => {
                 if let Some(on) = toggle_value(value, defaults.hide_grid_over_waveform)? {
@@ -241,13 +273,27 @@ impl WaveformAppearance {
             "selected_clip_brightness" => {
                 adjust_percent(&mut v.selected.background_brightness, defaults.selected.background_brightness, -100..=100, value)
             }
-            "timeline_color" => adjust_color(&mut v.timeline_base, &mut v.timeline_hex, defaults.timeline_base, value),
+            "timeline_color" => {
+                let default = timeline_default(mode);
+                let mut current = v.timeline_base.unwrap_or(default);
+                adjust_color(&mut current, &mut v.timeline_hex, default, value)?;
+                if let Some(value) = value {
+                    v.timeline_base = (!value.is_null()).then_some(current);
+                }
+                Ok(serde_json::json!({"value": hex(current), "custom": v.timeline_base.is_some()}))
+            }
             _ => Err(format!("unknown appearance setting `{setting}`")),
         }
     }
 
-    pub(crate) fn controls(&mut self, ui: &mut Ui, preset_grid: bool) {
-        self.render_controls(ui, true);
+    pub(crate) fn controls(app: &mut crate::SoundApp, ui: &mut Ui, preset_grid: bool) {
+        Self::render_controls(app, ui, true);
+        let mode = crate::look::chosen(app);
+        let appearance = &mut app.ui.waveform_appearance;
+        appearance.color_controls(ui, preset_grid, mode);
+    }
+
+    fn color_controls(&mut self, ui: &mut Ui, preset_grid: bool, mode: craft_theme::Mode) {
         ui.separator();
         let mut custom = self.appearance().is_some();
         if ui.checkbox(&mut custom, text("Customize timeline and clips")).changed() {
@@ -256,7 +302,7 @@ impl WaveformAppearance {
         ui.add_enabled_ui(custom, |ui| {
             egui::CollapsingHeader::new(text("Selected Clips")).show(ui, |ui| self.values.selected.controls(ui));
             egui::CollapsingHeader::new(text("Unselected Clips")).show(ui, |ui| self.values.unselected.controls(ui));
-            egui::CollapsingHeader::new(text("Timeline Background")).show(ui, |ui| self.values.timeline_controls(ui));
+            egui::CollapsingHeader::new(text("Timeline Background")).show(ui, |ui| self.values.timeline_controls(ui, mode));
             egui::CollapsingHeader::new(text("Timeline Grid")).default_open(true).show(ui, |ui| self.values.grid_controls(ui, preset_grid));
         });
         ui.separator();
@@ -265,45 +311,86 @@ impl WaveformAppearance {
                 *self = Self::default();
             }
             if ui.button(text("Copy Values")).clicked() {
-                ui.ctx().copy_text(self.values.export(self.original, self.appearance().is_some(), preset_grid));
+                ui.ctx().copy_text(self.values.export(self.original, self.appearance().is_some(), preset_grid, mode));
             }
         });
     }
 
-    pub(crate) fn render_controls(&mut self, ui: &mut Ui, renderer_toggle: bool) {
-        let mut original = self.original;
+    pub(crate) fn render_controls(app: &mut crate::SoundApp, ui: &mut Ui, renderer_toggle: bool) {
+        use serde_json::json;
+        let mut original = app.ui.waveform_appearance.original;
         if renderer_toggle && ui.checkbox(&mut original, text("Use Original Rendering")).changed() {
-            self.set_original(original);
+            let _ = app.run("ui.theme.adjust", json!({"setting": "original_rendering", "value": original}));
         }
         ui.add_enabled_ui(!original, |ui| {
-            ui.checkbox(&mut self.values.pixel_coverage, text("Pixel Coverage"))
-                .on_hover_text(text("Rasterize the waveform by its coverage of each screen pixel."));
+            let values = &app.ui.waveform_appearance.values;
+            let (mut pixel, mut smooth, mut thickness, mut peak) =
+                (values.pixel_coverage, values.smooth_envelope, values.thickness_percent, values.peak_window_pixels);
+            #[cfg(all(feature = "waveform-gpu", not(target_arch = "wasm32")))]
+            let mut gpu = values.gpu_coverage;
+            if ui
+                .checkbox(&mut pixel, text("Pixel Coverage"))
+                .on_hover_text(text("Rasterize the waveform by its coverage of each screen pixel."))
+                .changed()
+            {
+                let _ = app.run("ui.theme.adjust", json!({"setting": "pixel_coverage", "value": pixel}));
+            }
             #[cfg(all(feature = "waveform-gpu", not(target_arch = "wasm32")))]
             {
                 let available = gpu_coverage::available(ui.ctx());
-                ui.add_enabled(
-                    self.values.pixel_coverage && available,
-                    egui::Checkbox::new(&mut self.values.gpu_coverage, text("Use GPU for pixel coverage")),
-                )
-                .on_disabled_hover_text(text("Pixel Coverage must be on and the renderer must support GPU coverage."));
-                if self.values.pixel_coverage && self.values.gpu_coverage && !available {
+                if ui
+                    .add_enabled(pixel && available, egui::Checkbox::new(&mut gpu, text("Use GPU for pixel coverage")))
+                    .on_disabled_hover_text(text("Pixel Coverage must be on and the renderer must support GPU coverage."))
+                    .changed()
+                {
+                    let _ = app.run("ui.theme.adjust", json!({"setting": "gpu_pixel_coverage", "value": gpu}));
+                }
+                if pixel && gpu && !available {
                     ui.label(text("GPU coverage unavailable. Using CPU coverage."));
                 }
             }
-            ui.checkbox(&mut self.values.smooth_envelope, text("Smooth waveform envelope"))
-                .on_hover_text(text("Soften peaks at intermediate zoom levels while keeping gaps in the waveform."));
+            if ui
+                .checkbox(&mut smooth, text("Smooth waveform envelope"))
+                .on_hover_text(text("Soften peaks at intermediate zoom levels while keeping gaps in the waveform."))
+                .changed()
+            {
+                let _ = app.run("ui.theme.adjust", json!({"setting": "smooth_envelope", "value": smooth}));
+            }
             ui.horizontal(|ui| {
                 let label = ui.label(text("Waveform thickness"));
-                ui.add(egui::Slider::new(&mut self.values.thickness_percent, 50..=250).suffix("%")).labelled_by(label.id);
+                if ui.add(egui::Slider::new(&mut thickness, 50..=250).suffix("%")).labelled_by(label.id).changed() {
+                    let _ = app.run("ui.theme.adjust", json!({"setting": "waveform_thickness", "value": thickness}));
+                }
             });
             ui.horizontal(|ui| {
                 let label = ui.label(text("Wide Peak Window"));
-                ui.add(egui::Slider::new(&mut self.values.peak_window_pixels, 1.0..=6.0).step_by(0.25).suffix(" px"))
+                if ui
+                    .add(egui::Slider::new(&mut peak, PEAK_WINDOW).step_by(f64::from(PEAK_WINDOW_STEP)).suffix(" px"))
                     .labelled_by(label.id)
-                    .on_hover_text(text("Increase the window to keep unresolved cycles in the peak envelope at middle zoom."));
+                    .on_hover_text(text("Increase the window to keep unresolved cycles in the peak envelope at middle zoom."))
+                    .changed()
+                {
+                    let _ = app.run("ui.theme.adjust", json!({"setting": "peak_window", "value": peak}));
+                }
             });
         });
-        self.zoom.show(ui);
+        zoom_granularity::ZoomGranularity::show(app, ui);
+    }
+}
+
+fn adjust_toggle(current: &mut bool, default: bool, value: Option<&serde_json::Value>) -> Result<serde_json::Value, String> {
+    if let Some(on) = toggle_value(value, default)? {
+        *current = on;
+    }
+    Ok(serde_json::json!({"value": current, "custom": *current != default}))
+}
+
+fn timeline_default(mode: craft_theme::Mode) -> [u8; 3] {
+    if mode == craft_theme::Mode::Dark {
+        [0x24, 0x24, 0x25]
+    } else {
+        let color = crate::theme::builtin_tokens(mode).window_bg;
+        [color.r(), color.g(), color.b()]
     }
 }
 
@@ -314,13 +401,25 @@ fn toggle_value(value: Option<&serde_json::Value>, default: bool) -> Result<Opti
 }
 
 impl Values {
-    fn timeline_controls(&mut self, ui: &mut Ui) {
+    fn timeline_controls(&mut self, ui: &mut Ui, mode: craft_theme::Mode) {
         egui::Grid::new("timeline_background_values").show(ui, |ui| {
-            if !self.folder_timeline_tint
-                && color(ui, "Timeline Background Color", &mut self.timeline_base, &mut self.timeline_hex)
-                && self.timeline_mix == 0
-            {
-                self.timeline_mix = 75;
+            let base = self.timeline_base.unwrap_or_else(|| timeline_default(mode));
+            let mut picked = base;
+            if !self.folder_timeline_tint {
+                if self.timeline_hex.is_empty()
+                    || self.timeline_base.is_none()
+                        && [craft_theme::Mode::Dark, craft_theme::Mode::Light]
+                            .into_iter()
+                            .any(|mode| self.timeline_hex == hex(timeline_default(mode)))
+                {
+                    self.timeline_hex = hex(base);
+                }
+                if color(ui, "Timeline Background Color", &mut picked, &mut self.timeline_hex) {
+                    self.timeline_base = Some(picked);
+                    if self.timeline_mix == 0 {
+                        self.timeline_mix = 75;
+                    }
+                }
             }
             percent(ui, "Timeline Background Mix", &mut self.timeline_mix, 0..=100);
             percent(ui, "Timeline Background Brightness", &mut self.timeline_brightness, -100..=100);
@@ -349,25 +448,25 @@ impl Values {
         if selected { &self.selected } else { &self.unselected }
     }
 
-    pub(crate) fn timeline_background(&self, original: Color32) -> Color32 {
-        self.track_timeline_background(original, None)
+    pub(crate) fn timeline_background(&self, original: Color32, mode: craft_theme::Mode) -> Color32 {
+        self.track_timeline_background(original, None, mode)
     }
 
     pub(crate) fn folder_tint_only(&self) -> bool {
         self.folder_timeline_tint
     }
 
-    pub(crate) fn track_timeline_background(&self, original: Color32, folder_color: Option<[u8; 3]>) -> Color32 {
-        let tint = if self.folder_timeline_tint { folder_color } else { Some(self.timeline_base) };
+    pub(crate) fn track_timeline_background(&self, original: Color32, folder_color: Option<[u8; 3]>, mode: craft_theme::Mode) -> Color32 {
+        let tint = if self.folder_timeline_tint { folder_color } else { Some(self.timeline_base.unwrap_or_else(|| timeline_default(mode))) };
         let color = tint.map_or(original, |tint| original.lerp_to_gamma(rgb(tint), f32::from(self.timeline_mix.min(100)) / 100.0));
         brightness(color, self.timeline_brightness)
     }
 
-    fn export(&self, original: bool, custom_appearance: bool, preset_grid: bool) -> String {
+    fn export(&self, original: bool, custom_appearance: bool, preset_grid: bool, mode: craft_theme::Mode) -> String {
         serde_json::json!({
             "selected_clips": self.selected.export(),
             "unselected_clips": self.unselected.export(),
-            "timeline_background_color": hex(self.timeline_base),
+            "timeline_background_color": hex(self.timeline_base.unwrap_or_else(|| timeline_default(mode))),
             "timeline_background_mix_percent": self.timeline_mix,
             "folder_timeline_tint": self.folder_timeline_tint,
             "timeline_background_brightness_percent": self.timeline_brightness,
@@ -646,25 +745,25 @@ mod tests {
         let mut settings = WaveformAppearance::default();
         assert!(settings.render_style().is_none() && settings.appearance().is_none());
         for (setting, value) in [("custom_appearance", json!(true)), ("grid_opacity", json!(19)), ("clip_brightness", json!(-30))] {
-            settings.adjust(setting, Some(&value), false).unwrap();
+            settings.adjust(setting, Some(&value), false, craft_theme::Mode::Dark).unwrap();
         }
-        settings.adjust("original_rendering", Some(&json!(false)), false).unwrap();
+        settings.adjust("original_rendering", Some(&json!(false)), false, craft_theme::Mode::Dark).unwrap();
         assert!(settings.render_style().is_some());
-        settings.adjust("original_rendering", Some(&json!(true)), false).unwrap();
+        settings.adjust("original_rendering", Some(&json!(true)), false, craft_theme::Mode::Dark).unwrap();
         assert!(settings.render_style().is_none());
         let stored = serde_json::to_value(settings).unwrap();
         let mut settings: WaveformAppearance = serde_json::from_value(stored).unwrap();
         let appearance = settings.appearance().unwrap();
         assert!(appearance.grid(false).subdivisions < Values::default().grid(false).subdivisions);
-        assert_eq!(settings.adjust("clip_brightness", None, false).unwrap()["value"], -30);
+        assert_eq!(settings.adjust("clip_brightness", None, false, craft_theme::Mode::Dark).unwrap()["value"], -30);
 
         let mut legacy: WaveformAppearance = serde_json::from_value(json!({"original": false})).unwrap();
         assert!(legacy.appearance().is_some());
-        legacy.adjust("original_rendering", Some(&json!(true)), false).unwrap();
+        legacy.adjust("original_rendering", Some(&json!(true)), false, craft_theme::Mode::Dark).unwrap();
         assert!(legacy.appearance().is_some() && legacy.render_style().is_none());
 
         let mut renderer_only = WaveformAppearance::default();
-        renderer_only.adjust("original_rendering", Some(&json!(false)), false).unwrap();
+        renderer_only.adjust("original_rendering", Some(&json!(false)), false, craft_theme::Mode::Dark).unwrap();
         assert!(renderer_only.render_style().is_some() && renderer_only.appearance().is_none());
     }
 
@@ -673,12 +772,15 @@ mod tests {
         let base = Color32::from_gray(64);
         let folder = [120, 60, 210];
         let mut values = Values { folder_timeline_tint: true, ..Values::default() };
-        assert_eq!(values.track_timeline_background(base, None), base);
-        assert_ne!(values.track_timeline_background(base, Some(folder)), base);
+        assert_eq!(values.track_timeline_background(base, None, craft_theme::Mode::Dark), base);
+        assert_ne!(values.track_timeline_background(base, Some(folder), craft_theme::Mode::Dark), base);
         values.timeline_brightness = -20;
-        assert!(relative_luminance(values.track_timeline_background(base, None)) < relative_luminance(base));
+        assert!(relative_luminance(values.track_timeline_background(base, None, craft_theme::Mode::Dark)) < relative_luminance(base));
         values.timeline_mix = 0;
-        assert_eq!(values.track_timeline_background(base, Some(folder)), values.track_timeline_background(base, None));
+        assert_eq!(
+            values.track_timeline_background(base, Some(folder), craft_theme::Mode::Dark),
+            values.track_timeline_background(base, None, craft_theme::Mode::Dark)
+        );
     }
 
     #[test]
@@ -745,14 +847,14 @@ mod tests {
     fn the_timeline_background_and_clip_profiles_are_independent() {
         let mut values = Values::default();
         let background = Color32::from_rgb(25, 30, 35);
-        assert_eq!(values.timeline_background(background), background.lerp_to_gamma(Color32::from_rgb(36, 36, 37), 0.5));
+        assert_eq!(values.timeline_background(background, craft_theme::Mode::Dark), background.lerp_to_gamma(Color32::from_rgb(36, 36, 37), 0.5));
         values.timeline_mix = 0;
-        assert_eq!(values.timeline_background(background), background);
+        assert_eq!(values.timeline_background(background, craft_theme::Mode::Dark), background);
         assert_eq!(values.clip(false).wave(Color32::WHITE, [90; 3], background, Color32::BLACK), Color32::WHITE);
         let before = values.clip(true).body(background);
         values.timeline_mix = 100;
         values.unselected.background_brightness = 50;
-        assert_ne!(values.timeline_background(background), background);
+        assert_ne!(values.timeline_background(background, craft_theme::Mode::Dark), background);
         assert_ne!(values.clip(false).body(background), background);
         assert_eq!(values.clip(true).body(background), before);
     }

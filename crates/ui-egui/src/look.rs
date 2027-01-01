@@ -181,6 +181,7 @@ impl ThemeAdjustments {
 
 pub(crate) fn adjustment(app: &mut SoundApp, setting: &str, value: Option<&Value>) -> Result<Value, String> {
     let preset_grid = uses_preset_grid(app);
+    let mode = chosen(app);
     let adjustments = &mut app.ui.theme_adjustments;
     let defaults = ThemeAdjustments::default();
     match setting {
@@ -220,7 +221,7 @@ pub(crate) fn adjustment(app: &mut SoundApp, setting: &str, value: Option<&Value
             }
             Ok(result)
         }
-        _ => app.ui.waveform_appearance.adjust(setting, value, preset_grid),
+        _ => app.ui.waveform_appearance.adjust(setting, value, preset_grid, mode),
     }
 }
 
@@ -602,7 +603,7 @@ pub(crate) fn showing() -> Mode {
 
 /// The mode a command means when it names none: the one chosen in Appearance, which a `ui.theme` just before it may
 /// have changed without a frame in between. Follow System is the mode on screen.
-fn chosen(app: &SoundApp) -> Mode {
+pub(crate) fn chosen(app: &SoundApp) -> Mode {
     match app.ui.theme {
         crate::theme::ThemeMode::Dark => Mode::Dark,
         crate::theme::ThemeMode::Light => Mode::Light,
@@ -651,7 +652,9 @@ pub(crate) fn params_doc(id: &str) -> Option<&'static str> {
             "\"toolbar_contrast\"|\"tcp_hue\"|\"tcp_saturation\"|\"tcp_lightness\"|\"tcp_contrast\"|",
             "\"inserts_brightness\"|\"active_slot_brightness\"|\"ruler_brightness\"|\"tcp_background_brightness\"|\"toolbar_background_brightness\", ",
             "Additional settings: custom_appearance, hide_grid_over_waveform, original_rendering, waveform_thickness. ",
-            "value?: integer|boolean|\"#rrggbb\"|null} — read, set, or reset one appearance setting. Reply: {value, custom, min?, max?}"
+            "Renderer and navigation: pixel_coverage, gpu_pixel_coverage, smooth_envelope (bool), peak_window (1..6 px), ",
+            "zoom_granularity and scroll_granularity (smooth or stepped). ",
+            "value?: number|boolean|string|null} — read, set, or reset one appearance setting. Reply: {value, custom, min?, max?}"
         ),
         "ui.insert_slots" => concat!(
             "{layout?: \"sections\"|\"list\"} — show each track's insert slots in sections of five, or in one list that ",

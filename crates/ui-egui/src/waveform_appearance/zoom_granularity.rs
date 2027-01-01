@@ -23,6 +23,9 @@ impl Mode {
 #[derive(Default, Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) struct ZoomGranularity {
     mode: Mode,
+    // Older preferences used the same mode for zooming and scrolling.
+    #[serde(default)]
+    scroll_mode: Option<Mode>,
     #[serde(skip)]
     remainder: f64,
     #[serde(skip)]
@@ -32,15 +35,55 @@ pub(crate) struct ZoomGranularity {
 }
 
 impl ZoomGranularity {
-    pub(super) fn show(&mut self, ui: &mut Ui) {
-        ui.label(text("Zoom and Scroll"));
-        let previous = self.mode;
-        ui.horizontal_wrapped(|ui| {
-            ui.selectable_value(&mut self.mode, Mode::Original, text("Smooth"));
-            ui.selectable_value(&mut self.mode, Mode::Coarse, text("Stepped Coarse")).on_hover_text(text("20% zoom, 24 pt scroll"));
-        });
-        if self.mode != previous {
+    fn scroll_mode(&self) -> Mode {
+        self.scroll_mode.unwrap_or(self.mode)
+    }
+
+    pub(super) fn adjust(&mut self, setting: &str, value: Option<&Value>) -> Result<Value, String> {
+        let zoom = setting == "zoom_granularity";
+        let current = if zoom { self.mode } else { self.scroll_mode() };
+        let next = match value {
+            None => current,
+            Some(Value::Null) => Mode::Original,
+            Some(value) => match value.as_str() {
+                Some("smooth") => Mode::Original,
+                Some("stepped") => Mode::Coarse,
+                _ => return Err("value must be smooth, stepped, or null".into()),
+            },
+        };
+        if next != current {
+            if zoom {
+                self.scroll_mode = Some(self.scroll_mode());
+                self.mode = next;
+            } else {
+                self.scroll_mode = Some(next);
+            }
             self.clear_motion();
+        }
+        let value = if next == Mode::Original { "smooth" } else { "stepped" };
+        Ok(json!({"value": value, "custom": next != Mode::Original}))
+    }
+
+    pub(super) fn show(app: &mut SoundApp, ui: &mut Ui) {
+        ui.label(text("Zoom and Scroll"));
+        for (setting, label, tooltip) in
+            [("zoom_granularity", "Zoom", "Zoom by 20% per step"), ("scroll_granularity", "Scrolling", "Scroll by 24 points per step")]
+        {
+            let zoom = &app.ui.waveform_appearance.zoom;
+            let mut mode = if setting == "zoom_granularity" { zoom.mode } else { zoom.scroll_mode() };
+            let previous = mode;
+            ui.horizontal_wrapped(|ui| {
+                ui.label(text(label));
+                for (value, name) in [(Mode::Original, "Smooth"), (Mode::Coarse, "Stepped Coarse")] {
+                    let response = ui.selectable_value(&mut mode, value, text(name)).on_hover_text(text(tooltip));
+                    let accessible = crate::localized_format!("{state}, {setting}", state = text(name), setting = text(label));
+                    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, ui.is_enabled(), mode == value, accessible));
+                }
+            });
+            if mode != previous {
+                let id = if mode == Mode::Original { "smooth" } else { "stepped" };
+                let _ = app.run("ui.theme.adjust", json!({"setting": setting, "value": id}));
+            }
         }
     }
 
@@ -51,7 +94,7 @@ impl ZoomGranularity {
     }
 
     fn pan_delta(&mut self, vertical: bool, delta: f64) -> f64 {
-        let step = match self.mode {
+        let step = match self.scroll_mode() {
             Mode::Original => return delta,
             Mode::Coarse => 24.0,
         };

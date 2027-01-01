@@ -104,7 +104,8 @@ pub(super) fn marker_lane(app: &mut SoundApp, ui: &mut Ui, track: &Track, lane: 
     if !values.is_some_and(|values| values.folder_tint_only()) && s.edit.flag("view.marker.track_lane_color") {
         bg = bg.lerp_to_gamma(rgb(track.color), 0.3);
     }
-    let bg = values.map_or(bg, |values| values.track_timeline_background(bg, super::tracks::timeline_folder_color(&s, track)));
+    let bg =
+        values.map_or(bg, |values| values.track_timeline_background(bg, super::tracks::timeline_folder_color(&s, track), crate::look::chosen(app)));
     painter.rect_filled(lane, 0.0, bg);
     if let Some(values) = values {
         grid.draw(&painter, lane, &[], Some(values.grid(crate::look::uses_preset_grid(app))));

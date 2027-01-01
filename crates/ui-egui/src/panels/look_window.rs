@@ -18,6 +18,7 @@ use std::collections::BTreeMap;
 pub struct LookWindowState {
     section: Option<usize>,
     raise: bool,
+    reset_all_focus: Option<(egui::Id, bool)>,
     /// Hex text typed into a colour's field and not yet applied, by the mode it was typed for and token path, so a
     /// draft applies to the mode whose field took it even after the mode on show changes.
     drafts: BTreeMap<(DraftMode, &'static str), String>,
@@ -71,6 +72,7 @@ pub(crate) fn command(app: &mut SoundApp, p: &serde_json::Value) -> Result<serde
 pub(crate) fn show(app: &mut SoundApp, ctx: &egui::Context) -> bool {
     let mut open = app.extra.show_ui_customization;
     if !open {
+        app.extra.look.reset_all_focus = None;
         return false;
     }
     let mut held = false;
@@ -102,6 +104,32 @@ pub(crate) fn show(app: &mut SoundApp, ctx: &egui::Context) -> bool {
 
 fn body(app: &mut SoundApp, ui: &mut egui::Ui) {
     let mut section = app.extra.look.section;
+    if let Some((focus, first_frame)) = app.extra.look.reset_all_focus {
+        app.extra.look.reset_all_focus = Some((focus, false));
+        let modal = egui::Modal::new(ui.scope_id().with("reset_appearance")).show(ui.ctx(), |ui| {
+            *ui.visuals_mut() = crate::theme::builtin_visuals(crate::look::showing());
+            ui.heading(text("Reset all appearance settings?"));
+            ui.label(text("This clears the saved custom colors and resets the Dark and Light looks and appearance settings."));
+            ui.horizontal(|ui| {
+                let cancel = ui.button(text("Cancel"));
+                if first_frame {
+                    cancel.request_focus();
+                }
+                let reset = ui.button(text("Reset appearance"));
+                (cancel.clicked(), reset.clicked())
+            })
+            .inner
+        });
+        let (cancel, reset) = modal.inner;
+        if reset || cancel || modal.should_close() {
+            app.extra.look.reset_all_focus = None;
+            ui.memory_mut(|m| m.request_focus(focus));
+        }
+        if reset {
+            let result = app.run("ui.theme.reset", json!({"settings": true}));
+            report(app, ui.ctx(), result, "Every section reset");
+        }
+    }
     // The sidebar, the footer and the colour rows are the way back from a look that is hard to read, so they keep
     // SoundCraft's own colours; the preview, General's settings and the rest of the app show the look.
     let own = crate::theme::builtin_visuals(crate::look::showing());
@@ -186,7 +214,7 @@ fn basic_settings(app: &mut SoundApp, ui: &mut egui::Ui) {
     egui::Grid::new("basic_waveform").num_columns(3).max_col_width(184.0).spacing(vec2(12.0, 6.0)).show(ui, |ui| {
         adjustment_row(app, ui, "original_rendering", "Use Original Rendering");
     });
-    app.ui.waveform_appearance.render_controls(ui, false);
+    crate::waveform_appearance::WaveformAppearance::render_controls(app, ui, false);
     ui.separator();
     ui.heading(text("Mixer"));
     egui::Grid::new("basic_mixer").num_columns(3).spacing(vec2(12.0, 6.0)).show(ui, |ui| {
@@ -307,9 +335,10 @@ fn footer(app: &mut SoundApp, ui: &mut egui::Ui, section: Option<&LookSection>) 
             report(app, ui.ctx(), result, "Look exported");
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if ui.add(recovery_action(ui, text("Reset all"))).on_hover_text(&reset_all_tip).clicked() && commit_drafts(app, ui.ctx()) {
-                let result = app.run("ui.theme.reset", json!({"settings": true}));
-                report(app, ui.ctx(), result, "Every section reset");
+            let reset_all = ui.add(recovery_action(ui, text("Reset all"))).on_hover_text(&reset_all_tip);
+            if reset_all.clicked() {
+                app.extra.look.reset_all_focus = Some((reset_all.id, true));
+                ui.ctx().request_repaint();
             }
             if let Some(section) = section {
                 let section_tip = if section.id == "general" { &settings_tip } else { text(reset_tip) };
@@ -397,7 +426,7 @@ fn section_body(app: &mut SoundApp, ui: &mut egui::Ui, section: &LookSection) {
     preview(ui, section, &t);
     if section.id == "edit" {
         let preset_grid = crate::look::uses_preset_grid(app);
-        ui.collapsing(text("Waveform Appearance"), |ui| app.ui.waveform_appearance.controls(ui, preset_grid));
+        ui.collapsing(text("Waveform Appearance"), |ui| crate::waveform_appearance::WaveformAppearance::controls(app, ui, preset_grid));
     }
     ui.add_space(6.0);
     if section.id == "general" {
@@ -461,7 +490,7 @@ fn color_row(app: &mut SoundApp, ui: &mut egui::Ui, t: &Tokens, mode: Mode, toke
     if field.changed() {
         app.extra.look.drafts.insert(key, typed);
     }
-    if field.lost_focus() {
+    if field.lost_focus() && app.extra.look.reset_all_focus.is_none() {
         let cancelled = ui.input(|i| i.key_pressed(egui::Key::Escape));
         if let Some(draft) = app.extra.look.drafts.remove(&key)
             && !cancelled
@@ -848,6 +877,12 @@ mod tests {
         h
     }
 
+    fn confirm_reset(h: &mut Harness<'_, SoundApp>) {
+        h.run_steps(3);
+        h.get_by_role_and_label(Role::Button, "Reset appearance").click();
+        h.run_steps(3);
+    }
+
     /// An app whose Dark and Light looks each have their own Panels and Track lanes colors.
     fn both_modes_customized() -> SoundApp {
         let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
@@ -884,8 +919,17 @@ mod tests {
         app.run("ui.theme.adjust", json!({"setting": "insert_tint", "value": 72})).unwrap();
         app.ui.waveform_appearance = serde_json::from_value(json!({"original": true, "zoom": {"mode": "Coarse"}})).unwrap();
         h.run_steps(2);
+        let before = serde_json::to_value(&h.state().ui).unwrap();
         h.get_by_role_and_label(Role::Button, "Reset all").click();
         h.run_steps(3);
+        h.get_by_role_and_label(Role::Button, "Cancel").click();
+        h.run_steps(3);
+        let after = serde_json::to_value(&h.state().ui).unwrap();
+        for key in ["custom_look", "theme_adjustments", "waveform_appearance", "kept_look"] {
+            assert_eq!(before[key], after[key], "{key} survives Cancel");
+        }
+        h.get_by_role_and_label(Role::Button, "Reset all").click();
+        confirm_reset(&mut h);
         let app = h.state_mut();
         assert_eq!(app.ui.custom_look, Default::default());
         assert_eq!(app.run("ui.theme.adjust", json!({"setting": "insert_tint"})).unwrap()["custom"], false);
@@ -940,7 +984,11 @@ mod tests {
                 // Repeating either reset does not change its scope.
                 for _ in 0..2 {
                     h.get_by_role_and_label(Role::Button, button).click();
-                    h.run_steps(3);
+                    if button == "Reset all" {
+                        confirm_reset(&mut h);
+                    } else {
+                        h.run_steps(3);
+                    }
                 }
                 let look = &h.state().ui.custom_look;
                 let (cleared, kept, kept_before) =
@@ -1010,7 +1058,11 @@ mod tests {
                 let says = ["Reduce visual effects", "Insert slots"]
                     .map(|name| h.query_all_by_role(Role::Tooltip).any(|tip| tip.query_all_by_label_contains(name).count() > 0));
                 h.get_by_role_and_label(Role::Button, button).click();
-                h.run_steps(3);
+                if button == "Reset all" {
+                    confirm_reset(&mut h);
+                } else {
+                    h.run_steps(3);
+                }
                 let resets = h.state().ui.reduce_visual_effects != before;
                 assert_eq!(h.state().ui.insert_slots == crate::mix_window::InsertLayout::Sections, resets, "{button} in {section}: both settings");
                 assert_eq!(says, [resets; 2], "{button} in {section}: the tooltip must say whether it resets settings too");

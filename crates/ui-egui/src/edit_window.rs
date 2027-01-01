@@ -321,7 +321,7 @@ fn main_area_content(app: &mut SoundApp, ui: &mut Ui) {
     let grid_revision = app.engine.revision;
     if let Some(values) = app.ui.waveform_appearance.appearance() {
         let painter = ui.painter().with_clip_rect(tl);
-        painter.rect_filled(tl, 0.0, values.timeline_background(t.window_bg));
+        painter.rect_filled(tl, 0.0, values.timeline_background(t.window_bg, crate::look::chosen(app)));
         // Track lanes draw their own grid over this background.
         let empty = Rect::from_min_max(pos2(tl.min.x, y.max(tl.min.y)), tl.max);
         if empty.is_positive() {

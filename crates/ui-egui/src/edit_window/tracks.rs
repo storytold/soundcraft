@@ -374,7 +374,7 @@ pub(super) fn track_row(app: &mut SoundApp, ui: &mut Ui, id: TrackId, row: Rect,
     let values = app.ui.waveform_appearance.appearance();
     let lane_bg = values.map_or(lane_bg, |values| {
         let base = if values.folder_tint_only() { if selected { t.playlist_alt } else { t.playlist_bg } } else { lane_bg };
-        values.track_timeline_background(base, timeline_folder_color(&s, track))
+        values.track_timeline_background(base, timeline_folder_color(&s, track), crate::look::chosen(app))
     });
     let grid_style = values.map(|values| values.grid(crate::look::uses_preset_grid(app)));
     let mut x = head.max.x;
@@ -653,7 +653,9 @@ fn playlist_lanes(app: &mut SoundApp, ui: &mut Ui, track: &Track, row: Rect, mai
         }
         let lane = Rect::from_min_max(pos2(tl.min.x, y), pos2(tl.max.x, y + LANE_H));
         let values = app.ui.waveform_appearance.appearance();
-        let backdrop = values.map_or(t.playlist_lane, |values| values.track_timeline_background(t.playlist_lane, timeline_folder_color(&s, track)));
+        let backdrop = values.map_or(t.playlist_lane, |values| {
+            values.track_timeline_background(t.playlist_lane, timeline_folder_color(&s, track), crate::look::chosen(app))
+        });
         let grid_style = values.map(|values| values.grid(crate::look::uses_preset_grid(app)));
         ui.painter().rect_filled(lane, 0.0, backdrop);
         // A file dragged in from outside and released on an alternate lane lands on its track's active playlist.
