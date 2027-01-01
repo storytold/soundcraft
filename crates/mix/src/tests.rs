@@ -5477,6 +5477,54 @@ fn offline_renders_follow_a_latency_reported_after_the_first_block() {
     }
 }
 
+/// The Compressor's lookahead goes up from nothing halfway, by its automation: from there on every track is held back
+/// by 240 samples, and the last click of the other one is still in the render, which goes on that much longer.
+#[test]
+fn a_render_goes_on_for_a_delay_that_goes_up_on_the_way() {
+    let mut s = Session::default();
+    s.edit.delay_compensation = true;
+    let n = 8192;
+    let mut clicks = vec![0.0f32; n];
+    for at in [100, 8000] {
+        clicks[at] = 0.25;
+    }
+    s.pool.insert(SourceId(902), Arc::new(SourceAudio::new(AudioBuffer { sample_rate: 48_000, channels: vec![clicks.clone(), clicks] })));
+    let other = s.add_track(TrackKind::Audio, ChannelFormat::Stereo, None);
+    let cid = s.new_clip_id();
+    s.track_mut(other).unwrap().playlist_mut().unwrap().clips.push(Clip::audio(cid, "clicks", SourceId(902), 0, 0, n as i64));
+    let slow = s.add_track(TrackKind::Audio, ChannelFormat::Stereo, None);
+    let track = s.track_mut(slow).unwrap();
+    track.mixer.inserts[0] = Some(Insert::new("compressor"));
+    let mut lane = soundcraft_model::AutomationLane::new(AutoParam::Plugin { slot: 0, param: "lookahead".into() });
+    lane.set_point(4095, 0.0);
+    lane.set_point(4096, 5.0);
+    track.automation.push(lane);
+    for block in [512, 1000] {
+        let out = render_range(&s, Range::new(0, n as i64), block);
+        assert_eq!((out[0].len(), impulse_at(&out[0])), (n + 240, vec![100, 8240]), "blocks of {block}");
+    }
+    // Down again before the end of the range, also in its last block: the click after the range stays out.
+    for down in [5000, 7000] {
+        let lane = &mut s.track_mut(slow).unwrap().automation[0];
+        lane.points.truncate(2);
+        lane.set_point(down - 1, 5.0);
+        lane.set_point(down, 0.0);
+        for block in [512, 1000] {
+            let out = render_range(&s, Range::new(0, 7_900), block);
+            assert_eq!((out[0].len(), impulse_at(&out[0])), (7_900, vec![100]), "down at {down}, blocks of {block}");
+        }
+    }
+    // Down where the range ends, or one block later: what went out by then stays, and nothing follows.
+    for (down, len) in [(7900, 7900), (8000, 8000)] {
+        let lane = &mut s.track_mut(slow).unwrap().automation[0];
+        lane.points.truncate(2);
+        lane.set_point(down - 1, 5.0);
+        lane.set_point(down, 0.0);
+        let out = render_range(&s, Range::new(0, 7_900), 100);
+        assert_eq!((out[0].len(), impulse_at(&out[0])), (len, vec![100]), "down at {down}");
+    }
+}
+
 /// A fader that opens only after the range ends doesn't make its track heard in the range, even when another
 /// track's latency makes the render run on past the range's end.
 #[test]
@@ -6404,7 +6452,8 @@ fn a_latency_that_never_settles_does_not_wait_the_longest_time_again_and_again()
     while let Some((_, k)) = r.next_block(&s) {
         n += k;
     }
-    assert_eq!(n, 4096);
+    // The latency goes up once more behind the first block, and the render goes on for that.
+    assert_eq!((n, r.grown()), (4096 + 64, 64));
     let again = seen.prepares.load(std::sync::atomic::Ordering::Relaxed);
     assert!(again > 1, "it started over {again} times");
     assert!(started.elapsed() < limit * 2, "it waited {:?} with a limit of {limit:?}, over {again} new starts", started.elapsed());
