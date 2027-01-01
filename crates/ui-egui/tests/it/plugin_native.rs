@@ -1,7 +1,7 @@
 //! Window › Plugins in Separate Windows: a plugin window is a native window, which works as one inside the main window.
 use std::cell::{Cell, RefCell};
 
-use egui::accesskit::Role;
+use egui::accesskit::{Role, TreeUpdate};
 use egui::{Event, Key, Modifiers, Pos2, RawInput, Rect, ViewportEvent, ViewportId, ViewportInfo, vec2};
 use serde_json::json;
 use soundcraft_dsp::plugin_activity::{Action, Note};
@@ -13,6 +13,8 @@ thread_local! {
     static DRAWN: RefCell<Vec<(ViewportId, String, Vec<String>)>> = const { RefCell::new(Vec::new()) };
     /// The bounds of the controls the last native window drew, with their roles and names.
     static NODES: RefCell<Vec<(Role, String, Rect)>> = const { RefCell::new(Vec::new()) };
+    /// The last native window's accessibility tree, with the controls' IDs and focus.
+    static ACCESSKIT: RefCell<Option<TreeUpdate>> = const { RefCell::new(None) };
     /// The next frame's events in the native windows, and whether their close button was pressed.
     static EVENTS: RefCell<Vec<Event>> = const { RefCell::new(Vec::new()) };
     static CLOSE: Cell<bool> = const { Cell::new(false) };
@@ -96,7 +98,8 @@ impl Windows {
                     RESTORED.set(true);
                 }
             }
-            let nodes = output.platform_output.accesskit_update.map(|update| update.nodes).unwrap_or_default();
+            let accesskit = output.platform_output.accesskit_update;
+            let nodes = accesskit.as_ref().map(|tree| tree.nodes.as_slice()).unwrap_or_default();
             let bounds = nodes.iter().filter_map(|(_, node)| {
                 let r = node.bounds()?;
                 Some((
@@ -107,6 +110,7 @@ impl Windows {
             });
             NODES.set(bounds.collect());
             let names = nodes.iter().filter_map(|(_, node)| node.label().or(node.value()).map(str::to_owned)).collect();
+            ACCESSKIT.set(accesskit);
             DRAWN.with_borrow_mut(|drawn| drawn.push((viewport.ids.this, viewport.builder.title.clone().unwrap_or_default(), names)));
         });
         let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, services);
@@ -196,10 +200,23 @@ fn a_native_plugin_window_takes_the_transport_keys_and_closes() {
 fn arrow_keys_on_a_slider_in_a_native_window_make_one_undo_step() {
     let mut w = Windows::new();
     w.open(4);
-    // From "Keep this window" over Bypass and Presets to the first slider.
-    for _ in 0..3 {
+    // The parameter list labels its slider with a caption. The compressor panel names its knob directly.
+    let tree = ACCESSKIT.take().expect("the native plugin window's accessibility tree");
+    let name = Some("Threshold");
+    let caption = tree.nodes.iter().find(|(_, node)| node.role() == Role::Label && node.value() == name).map(|(id, _)| id);
+    let &(target_node, _) = tree
+        .nodes
+        .iter()
+        .find(|(_, node)| node.role() == Role::Slider && (node.label() == name || caption.is_some_and(|id| node.labelled_by().contains(id))))
+        .expect("the compressor's Threshold slider");
+    let focused = || ACCESSKIT.with_borrow(|tree| tree.as_ref().map(|tree| tree.focus));
+    for _ in 0..tree.nodes.len() {
         w.press(Key::Tab);
+        if focused() == Some(target_node) {
+            break;
+        }
     }
+    assert_eq!(focused(), Some(target_node), "Tab reaches the Threshold slider");
     let threshold = |w: &Windows| w.app.engine.session().track(w.track).unwrap().mixer.inserts[4].as_ref().unwrap().params.get("threshold").copied();
     let (before, steps) = (threshold(&w), w.app.engine.undo_history().len());
     for _ in 0..5 {
