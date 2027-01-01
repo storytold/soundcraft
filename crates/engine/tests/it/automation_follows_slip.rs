@@ -106,6 +106,31 @@ fn a_slip_clear_leaves_a_line_between_the_clip_edges() {
     }
 }
 
+#[test]
+fn a_slip_insert_silence_keeps_the_curve_around_the_range() {
+    let (mut e, t, _) = setup(true);
+    let silence = (72_000, 96_000);
+    let edges = (value(&e, t, silence.0), value(&e, t, silence.1));
+    let outside = [54_000, 66_000, 71_999, 100_000, 150_000].map(|at| (at, value(&e, t, at)));
+    run(&mut e, "edit.insert_silence", json!({"tracks": [t.0], "start": silence.0, "end": silence.1}));
+    assert_flat(&e, t, silence, edges, "insert silence");
+    for (at, v) in outside {
+        assert!(close(value(&e, t, at), v), "the curve at {at} changed from {v} to {}", value(&e, t, at));
+    }
+}
+
+/// The locked clip stays whole, so the curve it hears does too.
+#[test]
+fn a_slip_insert_silence_over_a_locked_clip_leaves_the_curve_under_it_alone() {
+    let (mut e, t, id) = setup(true);
+    run(&mut e, "clip.edit_lock", json!({"clips": [id.0]}));
+    let heard = OFFSETS.map(|o| value(&e, t, CLIP.0 + o));
+    run(&mut e, "edit.insert_silence", json!({"tracks": [t.0], "start": 72_000, "end": 130_000}));
+    for (o, h) in OFFSETS.iter().zip(heard) {
+        assert!(close(value(&e, t, CLIP.0 + o), h), "the locked clip hears {} at offset {o}, it heard {h}", value(&e, t, CLIP.0 + o));
+    }
+}
+
 /// Cut of a clip by its id carries the curve under it as a cut of its range does.
 #[test]
 fn a_slip_cut_of_a_clip_by_id_carries_its_curve() {

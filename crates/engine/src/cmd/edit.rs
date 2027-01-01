@@ -1167,18 +1167,14 @@ fn insert_silence(e: &mut Engine, p: &Value) -> Result<Value> {
     let tracks = tracks_required(e, "edit.insert_silence", p)?;
     let range = range_param(e, "edit.insert_silence", p)?;
     let sh = shuffle(e.session());
-    let follow = e.session().edit.automation_follows_edit;
     let s = e.session_mut();
     for t in &tracks {
         if sh {
             ops::make_room(s, *t, range.start, range.len()).map_err(|why| bad("edit.insert_silence", why))?;
         } else {
+            // As in `clear`: the curve around the range and under a locked clip plays as it did.
+            ops::flatten_unlocked(s, *t, range.start, range.end);
             ops::clear_range(s, *t, range, false);
-            if follow && let Some(tr) = s.track_mut(*t) {
-                for l in &mut tr.automation {
-                    l.clear_range(range.start, range.end);
-                }
-            }
         }
     }
     Ok(json!({"inserted": range.len()}))
