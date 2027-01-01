@@ -110,8 +110,8 @@ use automation::{
 };
 pub use clips::{clip_gain_bypassed, without_bypassed_gain};
 pub use freeze::{
-    FreezeError, FreezeRender, can_freeze, feeds as freeze_feeds, frozen_source, has_render, plays_render, same_freeze, set_frozen_late,
-    set_frozen_source,
+    FreezeError, FreezeRender, MAX_TAIL_SECS, can_freeze, feeds as freeze_feeds, frozen_source, has_render, plays_render, same_freeze,
+    set_frozen_late, set_frozen_source,
 };
 pub use instances::{
     INSTRUMENT_SLOT, InstanceSpec, NewInstance, PluginFailures, PreparedInstance, TryWaiting, create_instance, create_spec_instance,
