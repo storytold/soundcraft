@@ -27,7 +27,7 @@ pub(super) fn window_view(ins: &soundcraft_model::Insert) -> soundcraft_model::I
 /// Where a plugin window that would stand at `window` goes instead if it covers the Insert Plugin panel there: beside the
 /// panel, so the search and the list stay in reach for the next plugin. Without room on either side, where it covers
 /// the least of it.
-fn clear_of_slot_panel(ctx: &egui::Context, window: egui::Rect) -> egui::Pos2 {
+pub(super) fn clear_of_slot_panel(ctx: &egui::Context, window: egui::Rect) -> egui::Pos2 {
     const GAP: f32 = 24.0;
     let Some(panel) = crate::plugin_slot::shown_at(ctx).filter(|panel| panel.intersects(window)) else { return window.min };
     let screen = ctx.content_rect();
@@ -93,7 +93,7 @@ fn pin(ui: &mut Ui, kept: &mut bool) -> egui::Response {
 /// the list. Each window has the same two rows on top ([`super::plugin_header`]); their first control says whether it is
 /// the reusable or a kept window (#2242), and switches that.
 pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
-    use crate::plugin_windows::{Role, slot_value, window_id};
+    use crate::plugin_windows::{Role, window_id};
     if app.ui.plugin_windows.is_empty() {
         return;
     }
@@ -120,6 +120,13 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
             gone.push(at);
             continue;
         };
+        // A hosted plugin's own editor has these rows on top in one window with it.
+        if super::plugin_dock::shows(app, at) {
+            if super::plugin_dock::window(app, ctx, &plugin_header::Header { at, info, ins: &ins, skins: false }) {
+                closed.push(at);
+            }
+            continue;
+        }
         let place = app.slot_place(at);
         let role = if reusable == Some(at) { Role::Reusable } else { Role::Kept };
         let focus_into = app.ui.plugin_window_focus.into == Some(at);
@@ -208,38 +215,7 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
             ui.spacing_mut().item_spacing.y = 0.0;
             let head = plugin_header::Header { at, info, ins: &ins, skins: drawn.is_some() };
             close = plugin_header::title_row(app, ui, &head, &mut popups, |app, ui| {
-                let mut kept = role == Role::Kept;
-                // With a plug-in control focused, Space is still the session's.
-                // Use the host controls here so they see the events remaining
-                // after shortcut dispatch. Open popups keep their own keys.
-                let toggle = pin(ui, &mut kept);
-                // Every plugin window has this toggle: its name also says which window it is.
-                let name = format!("{}, {place}", crate::localization::text("Keep this window"));
-                toggle.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, true, kept, &name));
-                if toggle.changed() {
-                    let _ = app.run("window.plugin_keep", json!({"track": tid.0, "slot": slot_value(slot), "kept": kept}));
-                }
-                if focus_into {
-                    toggle.request_focus();
-                }
-                // A role another window took from this toggle, said where focus is.
-                // It is said once and then goes: the words describe a change, not a state.
-                // As the toggle's tooltip it takes no room in the window, so nothing moves when it comes or goes.
-                let now = app.last_frame.unwrap_or_default();
-                let note = app.ui.plugin_window_focus.announce.as_ref().filter(|(s, ..)| *s == at).and_then(|(_, words, made)| {
-                    let left = crate::plugin_windows::ANNOUNCEMENT_SECS - (now - made);
-                    (left > 0.0).then_some((words, left))
-                });
-                if let Some((words, left)) = note {
-                    // In place of the toggle's hover text, and a click on what it covers still lands there.
-                    egui::Popup::from_response(&toggle).kind(egui::PopupKind::Tooltip).interactable(false).show(|ui| {
-                        let said = ui.caption(words.as_str());
-                        ui.ctx().accesskit_node_builder(said.id, |node| node.set_live(egui::accesskit::Live::Polite));
-                    });
-                    ui.ctx().request_repaint_after_secs(left as f32);
-                } else {
-                    toggle.on_hover_text(crate::localization::text("A kept window stays open; the reusable one shows the next insert you click"));
-                }
+                keep_toggle(app, ui, at, focus_into);
             });
             if !instrument {
                 plugin_header::tool_row(app, ui, &head, &mut popups);
@@ -299,6 +275,44 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
     app.ui.plugin_window_focus.holder = holder.filter(|at| app.ui.plugin_windows.contains(at));
 }
 
+/// The control in a plugin window's title row that says whether it is the reusable or a kept window, and switches that.
+/// It also says in that window what changed about another one.
+pub(super) fn keep_toggle(app: &mut SoundApp, ui: &mut Ui, at: (TrackId, usize), focus: bool) {
+    let place = app.slot_place(at);
+    let mut kept = app.plugin_window_role(at) == Some(crate::plugin_windows::Role::Kept);
+    // With a plug-in control focused, Space is still the session's.
+    // Use the host controls here so they see the events remaining
+    // after shortcut dispatch. Open popups keep their own keys.
+    let toggle = pin(ui, &mut kept);
+    // Every plugin window has this toggle: its name also says which window it is.
+    let name = format!("{}, {place}", crate::localization::text("Keep this window"));
+    toggle.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, true, kept, &name));
+    if toggle.changed() {
+        let _ = app.run("window.plugin_keep", json!({"track": at.0.0, "slot": crate::plugin_windows::slot_value(at.1), "kept": kept}));
+    }
+    if focus {
+        toggle.request_focus();
+    }
+    // A role another window took from this toggle, said where focus is.
+    // It is said once and then goes: the words describe a change, not a state.
+    // As the toggle's tooltip it takes no room in the window, so nothing moves when it comes or goes.
+    let now = app.last_frame.unwrap_or_default();
+    let note = app.ui.plugin_window_focus.announce.as_ref().filter(|(s, ..)| *s == at).and_then(|(_, words, made)| {
+        let left = crate::plugin_windows::ANNOUNCEMENT_SECS - (now - made);
+        (left > 0.0).then_some((words, left))
+    });
+    if let Some((words, left)) = note {
+        // In place of the toggle's hover text, and a click on what it covers still lands there.
+        egui::Popup::from_response(&toggle).kind(egui::PopupKind::Tooltip).interactable(false).show(|ui| {
+            let said = ui.caption(words.as_str());
+            ui.ctx().accesskit_node_builder(said.id, |node| node.set_live(egui::accesskit::Live::Polite));
+        });
+        ui.ctx().request_repaint_after_secs(left as f32);
+    } else {
+        toggle.on_hover_text(crate::localization::text("A kept window stays open; the reusable one shows the next insert you click"));
+    }
+}
+
 /// What a plugin's window shows under its rows.
 struct Body<'a> {
     at: (TrackId, usize),
@@ -335,7 +349,7 @@ fn plugin_body(app: &mut SoundApp, ui: &mut Ui, body: &Body<'_>, popups: &mut Ve
                 {
                     if open {
                         p.close_editor(tid, slot);
-                    } else if let Err(e) = p.open_editor(tid, slot) {
+                    } else if let Err(e) = app.open_own_editor(at) {
                         app.ui.say(format!("{}: {}", info.name, crate::localization::error_text(&e.to_string())));
                     }
                 }
@@ -524,6 +538,9 @@ pub(crate) fn plugin_window_has_keyboard(app: &SoundApp, ctx: &egui::Context) ->
     // A text field types the space; an open menu or choice list keeps its keys.
     if ctx.text_edit_focused() || crate::framework::any_popup_open(ctx) {
         return false;
+    }
+    if super::plugin_dock::is_window(app, ctx.viewport_id()) {
+        return true;
     }
     let Some(layer) = ctx.memory(|m| m.focused()).and_then(|id| ctx.read_response(id)).map(|r| r.layer_id) else {
         return false;

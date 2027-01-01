@@ -14,7 +14,7 @@ use soundcraft_dsp::PluginInfo;
 use soundcraft_model::{Insert, TrackId};
 use std::collections::HashMap;
 
-const ROW: f32 = 30.0;
+pub(super) const ROW: f32 = 30.0;
 /// The height of the rows' buttons.
 const BUTTON: f32 = 21.0;
 /// How far the first and last button stand from the window's edge, and the space between two groups of buttons.
@@ -689,6 +689,19 @@ fn more_entries(app: &mut SoundApp, ui: &mut Ui, head: &Header<'_>, narrow: bool
     }
     if head.skins {
         ui.menu_button(text("Skin"), |ui| crate::skin::entries(app, ui, &ins.plugin));
+        ui.rule();
+    }
+    if hosted && super::plugin_dock::shows(app, at) {
+        if ui.action(text("Show as List of Controls")).clicked() {
+            if let Some(p) = app.player() {
+                p.close_editor(at.0, at.1);
+            }
+            ui.close();
+        }
+        if crate::plugin_thumbnails::CAN_CAPTURE && ui.action(text("Capture Thumbnail")).clicked() {
+            run_on(app, "ui.plugin_thumbnail", at);
+            ui.close();
+        }
         ui.rule();
     }
     let active = if ins.active { "Make Inactive" } else { "Make Active" };

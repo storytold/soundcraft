@@ -1567,6 +1567,25 @@ impl Player {
         self.side().open_editor((track, slot))
     }
 
+    /// Where the plugin's own editor goes (see `PluginEditor::dock`). Main thread only.
+    pub fn dock_editor(&self, track: TrackId, slot: usize, dock: Option<&soundcraft_dsp::Dock>) {
+        if let Some(e) = self.side().editors.get_mut(&(track, slot)) {
+            e.dock(dock);
+        }
+    }
+
+    /// The open editor's size inside SoundCraft's window (see `PluginEditor::docked`). Main thread only.
+    pub fn docked_editor(&self, track: TrackId, slot: usize) -> Option<soundcraft_dsp::Docked> {
+        self.side().editors.get(&(track, slot)).filter(|e| e.is_open())?.docked()
+    }
+
+    /// Offers the docked editor another size. Main thread only.
+    pub fn resize_docked_editor(&self, track: TrackId, slot: usize, width: u32, height: u32) {
+        if let Some(e) = self.side().editors.get_mut(&(track, slot)) {
+            e.resize_docked(width, height);
+        }
+    }
+
     /// Why the plugin's own editor didn't open when last asked to; `None` once it opens.
     pub fn editor_error(&self, track: TrackId, slot: usize) -> Option<String> {
         self.side().editor_errors.get(&(track, slot)).cloned()

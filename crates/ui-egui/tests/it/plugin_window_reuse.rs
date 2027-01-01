@@ -319,6 +319,64 @@ fn showing_a_plugin_window_opens_its_own_editor() {
     assert!(is_open(0), "a kept window opened A's editor");
 }
 
+/// An editor that can stand in another window, and the window it was in when it opened.
+#[derive(Default)]
+struct Hosted {
+    dock: Option<usize>,
+    opened_in: Vec<Option<usize>>,
+    open: bool,
+}
+
+struct HostedEditor(std::sync::Arc<std::sync::Mutex<Hosted>>);
+
+impl soundcraft_dsp::PluginEditor for HostedEditor {
+    fn open(&mut self) -> Result<(), String> {
+        let mut editor = self.0.lock().unwrap();
+        editor.open = true;
+        let dock = editor.dock;
+        editor.opened_in.push(dock);
+        Ok(())
+    }
+    fn close(&mut self) {
+        self.0.lock().unwrap().open = false;
+    }
+    fn is_open(&self) -> bool {
+        self.0.lock().unwrap().open
+    }
+    fn idle(&mut self) -> Vec<(String, f32)> {
+        Vec::new()
+    }
+    fn dock(&mut self, dock: Option<&soundcraft_dsp::Dock>) {
+        self.0.lock().unwrap().dock = dock.map(|d| d.window);
+    }
+    fn docked(&self) -> Option<soundcraft_dsp::Docked> {
+        let editor = self.0.lock().unwrap();
+        (editor.open && editor.dock.is_some()).then_some(soundcraft_dsp::Docked { width: 400, height: 200, resizable: false })
+    }
+}
+
+/// A plugin's own editor opens inside the slot's window, never in one beside it (#2689). Without a window to go in, it
+/// opens in its own rather than not at all.
+#[test]
+fn a_plugins_own_editor_opens_inside_its_window() {
+    for (window, wanted) in [(Some(7), Some(7)), (None, None)] {
+        let mut h = harness();
+        let vox = track(&h, "Vox");
+        let player = soundcraft_playback::Player::new(std::sync::Arc::new(h.state().engine.session().clone()));
+        let editor = std::sync::Arc::new(std::sync::Mutex::new(Hosted::default()));
+        player.set_editor(vox, 0, Box::new(HostedEditor(editor.clone())));
+        h.state_mut().set_player(Some(player));
+        h.state_mut().services.native_window = Some(Box::new(move |_| window));
+        click(&mut h, "Insert A for Vox", Modifiers::NONE);
+        h.run_steps(40);
+        assert_eq!(editor.lock().unwrap().opened_in, [wanted]);
+        assert_eq!(open(&h), vec![(vox, 0)]);
+        h.state_mut().run("window.plugin_close", json!({"track": "Vox", "slot": 0})).unwrap();
+        h.run_steps(4);
+        assert!(!editor.lock().unwrap().open, "it closes with the window");
+    }
+}
+
 /// A plugin that can't read its stored settings runs with its defaults. Looking at it is no reason to save those over
 /// the settings, which another version of the plugin may read (#3034).
 #[test]

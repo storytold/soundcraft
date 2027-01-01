@@ -1107,7 +1107,7 @@ impl SoundApp {
             if let Some(p) = &self.player
                 && p.has_editor(track, slot)
                 && !p.editor_open(track, slot)
-                && let Err(e) = p.open_editor(track, slot)
+                && let Err(e) = self.open_own_editor((track, slot))
             {
                 self.ui.say(crate::localization::error_text(&e));
             }

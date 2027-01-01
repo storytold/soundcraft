@@ -248,13 +248,27 @@ impl SoundApp {
         !p.holds_instance(at.0, at.1, spec)
     }
 
+    /// Opens the plugin's own editor in `at` because the user asks for it: inside the slot's window, which opens with
+    /// it, or where one window can't go inside another, in a window of its own.
+    pub(crate) fn open_own_editor(&mut self, at: Slot) -> Result<(), String> {
+        let Some(p) = &self.player else { return Err("there is no audio engine to run the plugin".into()) };
+        if self.services.native_window.is_none() || p.editor_open(at.0, at.1) {
+            return p.open_editor(at.0, at.1);
+        }
+        if !self.ui.plugin_windows.contains(&at) {
+            self.ui.plugin_windows.push(at);
+        }
+        self.plugin_docks.wants(at);
+        Ok(())
+    }
+
     fn open_editor_now(&mut self, at: Slot) {
         let Some(p) = &self.player else { return };
         // A change in it would let a save replace a stored state the plugin refused: that waits for the user to ask.
         if !p.has_editor(at.0, at.1) || p.state_refused(at.0, at.1) {
             return;
         }
-        let Err(e) = p.open_editor(at.0, at.1) else { return };
+        let Err(e) = self.open_own_editor(at) else { return };
         let reason = crate::localization::error_text(&e.to_string());
         let plugin = slot_plugin(self, at).unwrap_or_default();
         let name = crate::mix_window::plugin_info(&plugin).map_or(plugin.as_str(), |info| info.name);
@@ -268,6 +282,9 @@ impl SoundApp {
     pub(crate) fn editor_report(&self, at: Slot) -> (&'static str, Option<String>) {
         let Some(p) = &self.player else { return ("unavailable", Some("there is no audio engine to run the plugin".into())) };
         let hosted = slot_plugin(self, at).is_some_and(|plugin| soundcraft_mix::is_third_party(&plugin));
+        if self.plugin_docks.waits(at) {
+            return ("pending", Some("its window is opening; ask again in a moment".into()));
+        }
         if self.pending_editors.contains(&at) {
             // Until then the player may still hold the replaced plugin's editor.
             return if hosted {
@@ -374,6 +391,7 @@ impl SoundApp {
     /// editor, which belongs to that window.
     fn slot_left_window(&mut self, at: Slot) {
         self.reopening.retain(|d| d.key != at);
+        self.plugin_docks.left(at);
         let focus = &mut self.ui.plugin_window_focus;
         focus.openers.retain(|(s, _)| *s != at);
         if focus.announce.as_ref().is_some_and(|(s, ..)| *s == at) {

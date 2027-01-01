@@ -6316,6 +6316,59 @@ fn a_press_in_the_separate_mix_window_ends_a_turn_in_a_plugins() {
     }
 }
 
+/// Space plays from a plugin's window with the plugin's own editor in it while a button of its rows has the keyboard,
+/// as the pin does when the window opens (#2689). The button doesn't take it as a press.
+#[test]
+fn space_plays_from_a_button_over_a_plugins_own_editor() {
+    use egui::{Event, Key, Modifiers, RawInput, Rect, vec2};
+    use std::cell::{Cell, RefCell};
+    thread_local! {
+        static KEY: RefCell<Option<Key>> = const { RefCell::new(None) };
+        static FOCUSED: Cell<bool> = const { Cell::new(false) };
+    }
+    fn render(ctx: &egui::Context, mut viewport: egui::ImmediateViewport<'_>) {
+        let key = KEY.take();
+        let press = |pressed| key.map(|key| Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE });
+        let raw = RawInput {
+            viewport_id: viewport.ids.this,
+            viewports: [(viewport.ids.this, egui::ViewportInfo::default())].into_iter().collect(),
+            screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(560.0, 360.0))),
+            events: [press(true), press(false)].into_iter().flatten().collect(),
+            ..Default::default()
+        };
+        ctx.run_ui(raw, |ui| {
+            if !FOCUSED.get() {
+                ui.memory_mut(|m| m.move_focus(egui::FocusDirection::Next));
+            }
+            (viewport.viewport_ui_cb)(ui);
+            FOCUSED.set(ui.memory(|m| m.focused()).is_some());
+        })
+        .textures_delta
+        .clear();
+    }
+    let ctx = egui::Context::default();
+    crate::framework::install_headless(&ctx);
+    ctx.set_embed_viewports(false);
+    egui::Context::set_immediate_viewport_renderer(render);
+    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    app.services.native_window = Some(Box::new(|_| None));
+    app.run("mix.insert", json!({"track": "Kick", "slot": 0, "plugin": "gain"})).unwrap();
+    let at = (app.engine.session().track_by_name("Kick").unwrap().id, 0);
+    app.ui.plugin_windows.push(at);
+    app.plugin_docks.wants(at);
+    for key in [None, None, Some(Key::Space), None] {
+        assert!(key.is_none() || FOCUSED.get());
+        KEY.set(key);
+        ctx.run_ui(RawInput::default(), |ui| {
+            app.logic(&ui.ctx().clone());
+            app.ui(ui);
+        })
+        .textures_delta
+        .clear();
+    }
+    assert!(app.engine.transport.playing);
+}
+
 /// Picking a step in the Undo History window goes back to that step, also with a full history and an edit in a plugin's
 /// window that wasn't stored yet, which is one more step.
 #[test]

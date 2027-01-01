@@ -1258,6 +1258,8 @@ pub struct SoundApp {
     doc_epoch: u64,
     /// What the plugin windows' top rows keep between frames.
     pub(crate) plugin_header: panels::plugin_header::HeaderState,
+    /// Hosted plugins' own editors inside a plugin window.
+    pub(crate) plugin_docks: panels::plugin_dock::Docks,
     /// Fresh viewport geometry from the host's raw input, including hidden logic-only ticks.
     host_geometry: Option<control::CaptureGeometry>,
     /// Monotonic host clock for transport simulation and frame pacing (never the UI input time).

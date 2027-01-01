@@ -231,6 +231,7 @@ impl SoundApp {
             pending_shots: Vec::new(),
             doc_epoch: 0,
             plugin_header: Default::default(),
+            plugin_docks: Default::default(),
             host_geometry: None,
             last_tick: None,
             clock_offset: std::time::Duration::ZERO,

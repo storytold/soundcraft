@@ -317,13 +317,13 @@ the open SoundCraft window. (`transport.play` and `transport.record` work there 
 refuses it. A plugin's own editor belongs to its slot's window: picking a hosted plugin for an
 insert opens both, and so does every click or `window.plugin` that puts its slot into a window; the
 editor closes when the slot leaves the window (Hide All Floating
-Windows included) and comes forward with it. `window.plugin` says what became of that editor in
+Windows included) and comes forward with it. On Windows and X11 it stands inside that window, under the header. `window.plugin` says what became of that editor in
 `editor`, with the reason in `editor_reason` (null when there is nothing to explain): `"open"`,
 `"none"` (the plugin has no editor of its own), `"failed"` (it has one that couldn't open),
 `"closed"` (the slot's window was already open and its editor isn't: the user closed it, or the
 plugin was loaded again since, as after a change of audio device or track width; close the window
-and open it again to get it back), `"pending"` (the session just changed, so the editor opens in a
-moment: send the command again to see), `"held"` (the plugin refused its saved settings, and its
+and open it again to get it back), `"pending"` (the editor opens in a moment, as its window
+does, or after the change the session just had: send the command again to see), `"held"` (the plugin refused its saved settings, and its
 editor waits for the user to ask) or `"unavailable"` (no audio engine, or the plugin isn't loaded).
 The slot's SoundCraft window opens in every case.
 

@@ -7,7 +7,7 @@ use std::ffi::{CStr, c_char, c_void};
 use std::sync::Arc;
 
 pub use wayland::{Key, Objects, Parent};
-pub use x11::{PLATFORM_TYPE, capture, on_main_thread};
+pub use x11::{PLATFORM_TYPE, capture, offer_size, on_main_thread};
 
 /// The Wayland window type.
 pub const WAYLAND_TYPE: *const c_char = vst3::Steinberg::kPlatformTypeWaylandSurfaceID;
@@ -131,6 +131,27 @@ impl HostWindow {
         match self {
             HostWindow::X11(_) => Vec::new(),
             HostWindow::Wayland(w) => w.take_keys(),
+        }
+    }
+
+    /// A Wayland window can't go inside another client's.
+    pub fn dock(&self, dock: &soundcraft_dsp::Dock) -> bool {
+        match self {
+            HostWindow::X11(w) => w.dock(dock),
+            HostWindow::Wayland(_) => false,
+        }
+    }
+
+    pub fn docked(&self) -> Option<(u32, u32)> {
+        match self {
+            HostWindow::X11(w) => w.docked(),
+            HostWindow::Wayland(_) => None,
+        }
+    }
+
+    pub fn undock(&self) {
+        if let HostWindow::X11(w) = self {
+            w.undock();
         }
     }
 
