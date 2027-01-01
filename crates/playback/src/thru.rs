@@ -3,8 +3,8 @@
 //! A message from an input port reaches every active MIDI or instrument track that plays live
 //! input ([`soundcraft_mix::midi_thru`]: Options › MIDI Thru on, record-enabled or
 //! input-monitored), whose MIDI input selector takes its port and channel, that has a MIDI output
-//! and is not muted there ([`midi_output_muted`]: a MIDI track's mute and solo; an instrument
-//! track's mute is for its audio). It goes out on the track's output port and channel, whatever
+//! and is not muted there ([`midi_output_muted`] applies to live output on MIDI tracks).
+//! It goes out on the track's output port and channel, whatever
 //! channel it came in on. No MIDI Track Offset and no delay compensation apply. One message reaches a port and channel once,
 //! however many tracks route it there.
 //!
@@ -27,7 +27,7 @@
 //! down records its destination by name, so these allocate per message.
 use crate::Session;
 use soundcraft_mix::{LiveMidi, MidiPorts, midi_output_muted, midi_port_bit, midi_thru};
-use soundcraft_model::{MidiInput, MidiOutput};
+use soundcraft_model::{MidiInput, MidiOutput, Track, TrackKind};
 
 /// A note Thru started on a destination.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -79,13 +79,20 @@ pub(crate) struct Thru {
     targets: Vec<(String, u8)>,
 }
 
+/// A MIDI track's mute gates its live output. An instrument track's mute leaves its live output playing.
+fn takes_input(s: &Session, t: &Track, at: i64, name: Option<&str>, channel: u8) -> bool {
+    t.kind.is_midi()
+        && midi_thru(s, t)
+        && (t.kind != TrackKind::Midi || !midi_output_muted(s, t, at))
+        && MidiInput::of(&t.mixer.input).accepts(name, channel)
+}
+
 /// Every destination (port label and channel) that input from `port` on `channel` reaches now.
 fn destinations(s: &Session, names: &MidiPorts, at: i64, port: u8, channel: u8, out: &mut Vec<(String, u8)>) {
     out.clear();
     let name = names.name(port);
     for (id, o) in MidiOutput::all(&s.edit) {
-        let Some(t) = s.track(id).filter(|t| t.kind.is_midi() && midi_thru(s, t)) else { continue };
-        if midi_output_muted(s, t, at) || !MidiInput::of(&t.mixer.input).accepts(name, channel) {
+        if !s.track(id).is_some_and(|t| takes_input(s, t, at, name, channel)) {
             continue;
         }
         if !out.iter().any(|(d, c)| d == o.device && *c == o.channel) {
@@ -97,13 +104,7 @@ fn destinations(s: &Session, names: &MidiPorts, at: i64, port: u8, channel: u8, 
 /// Whether input from `port` on `channel` reaches `dest` on `out` now.
 fn reaches(s: &Session, names: &MidiPorts, at: i64, port: u8, channel: u8, dest: &str, out: u8) -> bool {
     let name = names.name(port);
-    MidiOutput::all(&s.edit).any(|(id, o)| {
-        o.device == dest
-            && o.channel == out
-            && s.track(id).is_some_and(|t| {
-                t.kind.is_midi() && midi_thru(s, t) && !midi_output_muted(s, t, at) && MidiInput::of(&t.mixer.input).accepts(name, channel)
-            })
-    })
+    MidiOutput::all(&s.edit).any(|(id, o)| o.device == dest && o.channel == out && s.track(id).is_some_and(|t| takes_input(s, t, at, name, channel)))
 }
 
 impl Thru {

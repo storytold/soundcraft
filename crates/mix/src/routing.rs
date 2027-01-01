@@ -1,3 +1,4 @@
+use super::parts::swap_larger_vec;
 use super::{AutoParam, BusId, Range, Route, Session, Track, TrackId, TrackKind, send_automation, strip};
 use crate::automation::{Level, ever_opens, trim_level, volume_level};
 use soundcraft_model::SendSlot;
@@ -421,6 +422,17 @@ impl FolderSolo {
         self.reach.reserve(tracks);
     }
 
+    /// Room for a session of `tracks` tracks, and nothing in it.
+    pub(crate) fn with_room(tracks: usize) -> Self {
+        FolderSolo { places: Vec::with_capacity(tracks), reach: Vec::with_capacity(tracks) }
+    }
+
+    /// Goes on in `larger`, which holds nothing yet, when that has more room.
+    pub(crate) fn swap_larger(&mut self, larger: &mut FolderSolo) {
+        swap_larger_vec(&mut self.places, &mut larger.places);
+        swap_larger_vec(&mut self.reach, &mut larger.reach);
+    }
+
     /// Works out which tracks of `s` a soloed folder holds.
     pub(crate) fn update(&mut self, s: &Session) {
         self.places.clear();
@@ -440,6 +452,11 @@ impl FolderSolo {
 
     fn holds(&self, i: usize) -> bool {
         matches!(self.reach.get(i), Some(Reach::Known(true)))
+    }
+
+    /// [`FolderSolo::holds`] for the track with `id`.
+    pub(crate) fn holds_id(&self, id: TrackId) -> bool {
+        self.place(id).is_some_and(|i| self.holds(i))
     }
 
     /// Index of the track with `id`.
@@ -495,6 +512,13 @@ impl FolderSolo {
 /// basic folder pass no audio, so neither is a source, whatever a session file says.
 fn solo_source(s: &Session, i: usize, t: &Track, folders: &FolderSolo) -> bool {
     !t.inactive && !matches!(t.kind, TrackKind::Vca | TrackKind::BasicFolder) && soloed(s, i, t, folders)
+}
+
+/// `t` makes the solo for AFL/PFL listening ([`super::listen`]): by its own solo or its VCA's, or
+/// as a track a soloed folder holds, however deep ([`FolderSolo`], worked out for this session). A VCA
+/// passes no audio, so it is no source.
+pub(crate) fn own_solo_source(s: &Session, t: &Track, folders: &FolderSolo) -> bool {
+    !t.inactive && !matches!(t.kind, TrackKind::Vca | TrackKind::BasicFolder) && (own_or_vca_solo(s, t) || folders.holds_id(t.id))
 }
 
 /// The solo is on: a track makes it ([`solo_source`]). A soloed VCA with no members solos nothing.
@@ -572,23 +596,29 @@ fn muted_with_feeders(s: &Session, i: usize, t: &Track, any_solo: bool, folders:
     })
 }
 
-/// Whether `t`'s external MIDI output is silent at `at`. On a MIDI track that is its Mute, the
-/// solo of other tracks (not when Solo Safe) and its mute automation, as for the audio. An
-/// instrument track's Mute and solo act on its audio only, so its MIDI output keeps playing.
-/// An inactive track sends nothing.
+/// Whether `t`'s external MIDI output is silent at `at`: by its Mute, the solo of other tracks (not
+/// when Solo Safe; never in AFL or PFL, where a solo mutes nothing), its mute automation, and the
+/// Mute and mute automation of its VCA Master, as for its audio. An inactive track sends nothing.
 pub fn midi_output_muted(s: &Session, t: &Track, at: soundcraft_time::Samples) -> bool {
-    midi_output_muted_fixed(s, t)
-        || (t.kind == TrackKind::Midi
-            && t.mixer.automation_mode.reads()
-            && t.lane(&soundcraft_model::AutoParam::Mute).is_some_and(|lane| !lane.points.is_empty() && lane.value_at(at, 0.0) >= 0.5))
+    midi_output_muted_at(s, t, Some(at))
 }
 
-/// [`midi_output_muted`] without the mute automation: what the track's state alone silences (it
-/// is inactive; on a MIDI track, its Mute or another track's solo). It does not change with the
-/// play position, so a track that stops being muted this way came from a change of the session,
-/// while one that is unmuted by its automation was routed and playing all along.
+/// [`midi_output_muted`] without the mute automation. It does not change with the play position,
+/// so a track that stops being muted this way came from a change of the session, while one that
+/// is unmuted by its automation was routed and playing all along.
 pub fn midi_output_muted_fixed(s: &Session, t: &Track) -> bool {
-    t.inactive || (t.kind == TrackKind::Midi && (t.mixer.mute || solo_mutes(s, t)))
+    midi_output_muted_at(s, t, None)
+}
+
+fn midi_output_muted_at(s: &Session, t: &Track, at: Option<soundcraft_time::Samples>) -> bool {
+    if t.inactive {
+        return true;
+    }
+    let vca = active_vca(s, t);
+    t.mixer.mute
+        || vca.is_some_and(|v| v.mixer.mute)
+        || super::listen::solo_shades(s, t)
+        || at.is_some_and(|at| crate::strip::mute_automation_at(t, vca).is_some_and(|muted| muted(at)))
 }
 
 #[cfg(test)]

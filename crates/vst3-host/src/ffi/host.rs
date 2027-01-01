@@ -15,13 +15,21 @@ pub(crate) struct HostContext {
     /// The latency the plugin last gave. The audio thread takes it from here instead of asking.
     pub latency: AtomicU32,
     pub restart_requested: AtomicBool,
+    /// The plugin said the parameter Program Change drives, or its step count, may have changed
+    /// (`kMidiCCAssignmentChanged`, or `kParamTitlesChanged`, which covers step counts).
+    pub program_params_changed: AtomicBool,
     /// `performEdit` values (normalized), bounded by `EDIT_CAP`.
     pub edits: Mutex<Vec<(u32, f64)>>,
 }
 
 impl Default for HostContext {
     fn default() -> Self {
-        HostContext { latency: AtomicU32::new(0), restart_requested: AtomicBool::new(false), edits: Mutex::new(Vec::with_capacity(EDIT_CAP)) }
+        HostContext {
+            latency: AtomicU32::new(0),
+            restart_requested: AtomicBool::new(false),
+            program_params_changed: AtomicBool::new(false),
+            edits: Mutex::new(Vec::with_capacity(EDIT_CAP)),
+        }
     }
 }
 
@@ -161,7 +169,11 @@ impl IComponentHandlerTrait for HostContext {
     }
     /// `kLatencyChanged` needs nothing here: every `idle` asks for the latency, since some plugins
     /// announce a new one late or never.
-    unsafe fn restartComponent(&self, _flags: sb::int32) -> sb::tresult {
+    unsafe fn restartComponent(&self, flags: sb::int32) -> sb::tresult {
+        let programs = sv::RestartFlags_::kMidiCCAssignmentChanged as u32 | sv::RestartFlags_::kParamTitlesChanged as u32;
+        if flags as u32 & programs != 0 {
+            self.program_params_changed.store(true, Ordering::Relaxed);
+        }
         self.restart_requested.store(true, Ordering::Relaxed);
         sb::kResultOk
     }
@@ -575,8 +587,8 @@ impl Class for ConnProxy {
 }
 
 impl ConnProxy {
-    /// Delivers every queued message to the connected peer. Called on the main thread under
-    /// the link lock that keeps the plugin's objects alive, apart from the one connect-time
+    /// Delivers every queued message to the connected peer. Called on the main thread,
+    /// counted in the link's `calls`, which keeps the plugin's objects alive, apart from the one connect-time
     /// round before a new instance is visible anywhere else.
     pub(super) fn deliver(&self) {
         // Refusals are raised in the sender's `notify` (often the audio thread) but logged here,
@@ -605,7 +617,7 @@ impl ConnProxy {
             let as_sent = contents.and_then(|c| HostMessage::with(c).into_com());
             let m = as_sent.as_ref().unwrap_or(&message);
             // SAFETY: the peer's connection point lives while the instance does; the caller
-            // holds the link lock that guards that lifetime.
+            // counts this delivery with the link, which guards that lifetime.
             let r = unsafe { t.notify(m.as_ptr()) };
             // The sender cannot see this result — it already got its `kResultOk` for accepted-
             // for-dispatch back in `notify` — so a peer's refusal is at least diagnosable here.
