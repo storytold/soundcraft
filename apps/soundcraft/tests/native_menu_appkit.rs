@@ -5,7 +5,7 @@
 //! as the input its key-down would have been, and a click (`-[NSMenu
 //! performActionForItemAtIndex:]`) must run as a click, also when the click is Return inside the
 //! open menu. In a focused text field, ⌘C, ⌘X, ⌘V and ⌘Z edit the text, and the session's own
-//! Undo doesn't run.
+//! Undo doesn't run. A language switch relabels the menu bar in place.
 
 // The app's own module, built into this test. Its unit tests are in `native_menu_tests.rs`, which
 // this test doesn't build.
@@ -689,6 +689,56 @@ fn main() {
         assert_eq!(frame(app, menu, vec![]), ["Take 7"], "a click on Copy copies the label's text");
     }
 
+    /// A language switch relabels the items the bar already has: menu titles, items and the
+    /// application menu's rows, and back again. A row with a live label keeps it rather than
+    /// taking the translation of its static one.
+    fn language_switch(nsapp: &NSApplication, app: &mut SoundApp, menu: &mut NativeMenu, frame: &Frame) {
+        use soundcraft_ui_egui::localization::Language;
+        let bar = nsapp.mainMenu().expect("a main menu");
+        let find =
+            |menu: &NSMenu, title: &str| (0..menu.numberOfItems()).filter_map(|i| menu.itemAtIndex(i)).find(|it| it.title().to_string() == title);
+        let item = |menu: &NSMenu, title: &str| find(menu, title).unwrap_or_else(|| panic!("no {title}"));
+        let app_menu = bar.itemAtIndex(0).and_then(|it| it.submenu()).expect("the application menu");
+        let edit_title = item(&bar, "Edit");
+        let edit = edit_title.submenu().expect("the Edit menu");
+        let track = item(&bar, "Track").submenu().expect("the Track menu");
+
+        // With only inactive tracks targeted, the row offers to make them active.
+        let id = app.engine.session().tracks.first().expect("a demo track").id.0;
+        app.engine.execute("edit.select", &json!({"tracks": [id]})).expect("a selected track");
+        app.engine.execute("track.make_inactive", &json!({"inactive": true})).expect("an inactive track");
+        frames_until(
+            || {
+                frame(app, menu);
+            },
+            || find(&track, "Make Active").is_some(),
+            "no Make Active row",
+        );
+        let activate = item(&track, "Make Active");
+
+        let mut rows = vec![(item(&edit, "Copy"), "Copy")];
+        for title in ["Settings...", "Services", "Hide SoundCraft", "Hide Others", "Show All", "Quit SoundCraft"] {
+            rows.push((item(&app_menu, title), title));
+        }
+        rows.push((edit_title.clone(), "Edit"));
+        for language in [Language::German, Language::English] {
+            app.ui.language = language;
+            frames_until(
+                || {
+                    frame(app, menu);
+                },
+                || edit_title.title().to_string() == language.text("Edit"),
+                &format!("the bar was never relabelled in {language:?}"),
+            );
+            for (row, source) in &rows {
+                assert_eq!(row.title().to_string(), language.text(source), "{source} in {language:?}");
+            }
+            // Read in the frame that relabelled: a later sync would repair a wrong label.
+            let title = activate.title().to_string();
+            assert_ne!(title, language.text("Make Inactive"), "the row still makes the track active in {language:?}");
+        }
+    }
+
     let shown = check_bar(&bar);
     assert!(shown > 50, "only {shown} items show a shortcut");
 
@@ -807,6 +857,7 @@ fn main() {
     clip_keys(&nsapp, &mut app, &mut menu, &edit, &frame);
     text_field_keys(&nsapp, &ctx, &mut app, &mut menu, &edit);
     label_text_copy(&nsapp, &ctx, &mut app, &mut menu, &edit);
+    language_switch(&nsapp, &mut app, &mut menu, &frame);
 
     println!("native_menu_appkit: ok");
 }

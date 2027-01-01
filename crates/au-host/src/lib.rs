@@ -231,6 +231,9 @@ mod api {
     pub fn preset_codes(data: &[u8]) -> Option<[u32; 3]> {
         crate::ffi::preset_codes(data)
     }
+    pub fn held_name(id: &str) -> Option<String> {
+        registry::held_name(id)
+    }
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -253,6 +256,9 @@ mod api {
         None
     }
     pub fn preset_codes(_data: &[u8]) -> Option<[u32; 3]> {
+        None
+    }
+    pub fn held_name(_id: &str) -> Option<String> {
         None
     }
 }
@@ -301,6 +307,12 @@ pub fn create(id: &str) -> Option<Box<dyn Plugin>> {
             None
         }
     }
+}
+
+/// The name of this plugin while it is kept switched off because an earlier run ended inside it
+/// (`soundcraft_dsp::plugin_activity::hold`).
+pub fn held_name(id: &str) -> Option<String> {
+    api::held_name(id)
 }
 
 /// The value of a metadata lookup's instantiation. A missing Audio Unit (`NotFound`, e.g. a

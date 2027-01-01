@@ -12,6 +12,8 @@ use soundcraft_ui_egui::{Services, SoundApp, menus};
 /// Selects the whole Kick track and opens Edit > Strip Silence from the menu.
 fn strip_silence_dialog() -> (Harness<'static, SoundApp>, TrackId, Vec<(i64, i64)>) {
     let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    // (the command is done when the click is handled, however busy the computer is)
+    app.work.wait = std::time::Duration::from_secs(60);
     let track = app.engine.session().track_by_name("Kick").unwrap().id;
     let end = app.engine.session().content_end();
     app.run("edit.select", json!({"tracks": [track.0], "start": 0, "end": end})).unwrap();
@@ -46,6 +48,26 @@ fn stripped(track: TrackId) -> Vec<(i64, i64)> {
     app.run("edit.select", json!({"tracks": [track.0], "start": 0, "end": end})).unwrap();
     app.run("edit.strip_silence", json!({})).unwrap();
     app.engine.session().track(track).unwrap().clips().iter().map(|c| (c.start, c.end())).collect()
+}
+
+/// Transport Space must never press a focused edit button as a side effect.
+#[test]
+fn space_only_runs_transport_with_a_strip_silence_action_focused() {
+    let (mut h, track, before) = strip_silence_dialog();
+    let history = h.state().engine.undo_history();
+    for label in ["Extract", "Separate", "Rename…", "Cancel", "Strip Silence"] {
+        h.get_by_role_and_label(Role::Button, label).focus();
+        h.run_steps(2);
+        assert!(h.get_by_role_and_label(Role::Button, label).is_focused());
+        for playing in [true, false] {
+            h.key_press(Key::Space);
+            h.run_steps(2);
+            assert_eq!(clips(&h, track), before, "Space on {label} changed the clips");
+            assert_eq!(h.state().engine.undo_history(), history, "{label}");
+            assert_eq!(h.state().dialogs.open_name(), Some("strip_silence"), "{label}");
+            assert_eq!(h.state().is_playing(), playing, "{label}");
+        }
+    }
 }
 
 #[test]
