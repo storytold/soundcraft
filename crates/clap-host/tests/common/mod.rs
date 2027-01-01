@@ -12,7 +12,12 @@ pub fn fixture_dir() -> &'static Path {
         let manifest = Path::new(env!("CARGO_MANIFEST_DIR")).join("../clap-host/tests/fixture/Cargo.toml");
         let target = Path::new(env!("CARGO_TARGET_TMPDIR")).join("clap-fixture-target");
         let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
+        // The fixture publishes its call counters into this folder of the build's private target
+        // area (not the shared system temp folder); it takes the path at compile time.
+        let counters = Path::new(env!("CARGO_TARGET_TMPDIR")).join("clap-fixture-counters");
+        std::fs::create_dir_all(&counters).expect("create the counters folder");
         let st = Command::new(cargo)
+            .env("SOUNDCRAFT_FIXTURE_COUNTERS_DIR", &counters)
             .args(["build", "--quiet", "--manifest-path"])
             .arg(&manifest)
             .arg("--target-dir")

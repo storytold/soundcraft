@@ -305,12 +305,14 @@ impl MixEngine {
         }
     }
 
-    /// Sends each insert's stored parameter values to its plugin where they changed since the last
-    /// send. `render` does that only for the inserts it processes; a host calls this after it swaps
-    /// sessions so that the others follow an Undo or a control too, as their own editor may have
-    /// moved them since (see [`MixEngine::flush_requested`]). `pos` is where automation is read.
-    /// Call it after [`MixEngine::ensure_synced`] with the same session. Instruments are left out:
-    /// edits in their editors are not written back to their stored values.
+    /// Sends each hosted (third-party) insert's stored parameter values to its plugin where they
+    /// changed since the last send. `render` does that only for the inserts it processes; a host
+    /// calls this after it swaps sessions so that the others follow an Undo or a control too, as
+    /// their own editor may have moved them since (see [`MixEngine::flush_requested`]). `pos` is
+    /// where automation is read. Call it after [`MixEngine::ensure_synced`] with the same session.
+    /// Instruments are left out: edits in their editors are not written back to their stored
+    /// values. Built-in inserts are left out too: they have no editor to reconcile and get their
+    /// values from `render`, at the position it plays from.
     pub fn apply_insert_params(&mut self, s: &Session, pos: Samples) {
         for t in &s.tracks {
             if let Some(strip) = self.strips.get_mut(&t.id) {

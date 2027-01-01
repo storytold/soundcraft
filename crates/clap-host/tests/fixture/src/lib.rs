@@ -16,9 +16,10 @@
 //! floating-only `clap.gui` without a real window: showing it "edits" the gain to 0.25 in the GUI,
 //! reported as an output parameter event by the next `process` or, when the host answers the
 //! `params.request_flush` it makes from `gui.show` first, by `params.flush`. The gain plugin counts
-//! its `process` and `params.flush` calls into `<tmp>/clap-fixture-counters-<pid>` ("process
-//! flush", decimal) so a test in the same process can read them, and `params.flush` asserts that
-//! it never overlaps a `process` call.
+//! its `process` and `params.flush` calls into `<dir>/<pid>` ("process flush", decimal), where
+//! `<dir>` is the folder named by `SOUNDCRAFT_FIXTURE_COUNTERS_DIR` when the fixture was built (a
+//! private folder of the test harness; nothing is written without it), so a test in the same
+//! process can read them, and `params.flush` asserts that it never overlaps a `process` call.
 #![allow(clippy::missing_safety_doc, non_upper_case_globals)]
 
 use clap_sys::audio_buffer::clap_audio_buffer;
@@ -48,10 +49,30 @@ static IN_PROCESS: AtomicBool = AtomicBool::new(false);
 static PROCESS_CALLS: AtomicU64 = AtomicU64::new(0);
 static FLUSH_CALLS: AtomicU64 = AtomicU64::new(0);
 
+/// The counters file of this process: `<SOUNDCRAFT_FIXTURE_COUNTERS_DIR>/<pid>`, where the folder is
+/// the private one the test harness passes at build time. Created once, exclusively (an existing
+/// file or link of that name is removed first, never followed); `None` without the folder.
+static COUNTERS_FILE: Mutex<Option<std::fs::File>> = Mutex::new(None);
+
+fn open_counters() -> Option<std::fs::File> {
+    let dir = option_env!("SOUNDCRAFT_FIXTURE_COUNTERS_DIR")?;
+    let path = std::path::Path::new(dir).join(std::process::id().to_string());
+    let _ = std::fs::remove_file(&path);
+    std::fs::OpenOptions::new().write(true).create_new(true).open(path).ok()
+}
+
 /// Publishes the call counters for the test that loaded this library (same process, same pid).
 fn publish_counters() {
-    let path = std::env::temp_dir().join(format!("clap-fixture-counters-{}", std::process::id()));
-    let _ = std::fs::write(path, format!("{} {}", PROCESS_CALLS.load(Ordering::Relaxed), FLUSH_CALLS.load(Ordering::Relaxed)));
+    use std::io::{Seek, SeekFrom, Write};
+    let Ok(mut guard) = COUNTERS_FILE.lock() else { return };
+    if guard.is_none() {
+        *guard = open_counters();
+    }
+    if let Some(f) = guard.as_mut() {
+        let text = format!("{} {}", PROCESS_CALLS.load(Ordering::Relaxed), FLUSH_CALLS.load(Ordering::Relaxed));
+        // The counters only grow, so the text never gets shorter and needs no truncation.
+        let _ = f.seek(SeekFrom::Start(0)).and_then(|_| f.write_all(text.as_bytes()));
+    }
 }
 
 struct Features<const N: usize>([*const c_char; N]);

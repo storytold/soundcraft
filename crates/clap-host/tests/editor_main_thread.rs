@@ -34,9 +34,10 @@ impl log::Log for Warnings {
 }
 
 /// `(process calls, params.flush calls)` of every gain fixture so far in this process, as the
-/// fixture publishes them (it shares our process, so the file is named after our pid).
+/// fixture publishes them (it shares our process, so the file is named after our pid, in the
+/// folder `common::fixture_dir` made for the fixture build).
 fn counters() -> (u64, u64) {
-    let path = std::env::temp_dir().join(format!("clap-fixture-counters-{}", std::process::id()));
+    let path = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("clap-fixture-counters").join(std::process::id().to_string());
     let text = std::fs::read_to_string(path).unwrap_or_default();
     let mut it = text.split_whitespace().map(|w| w.parse::<u64>().expect("counter"));
     (it.next().unwrap_or(0), it.next().unwrap_or(0))

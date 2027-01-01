@@ -164,12 +164,16 @@ impl Strip {
         }
     }
 
-    /// Sends the stored parameter values of `t`'s inserts, as automation has them at `pos`, to
-    /// their plugins where they changed since the last send, processed or not.
+    /// Sends the stored parameter values of `t`'s hosted (third-party) inserts, as automation has
+    /// them at `pos`, to their plugins where they changed since the last send, processed or not.
+    /// Built-in inserts are left out: they have no editor of their own to reconcile and get their
+    /// values when they render, at the position they play from (a reset in between snaps their
+    /// smoothers to the last value sent).
     pub(crate) fn apply_insert_params(&mut self, t: &Track, pos: Samples) {
         for (i, (ins, slot)) in t.mixer.inserts.iter().zip(self.plugins.iter_mut()).enumerate() {
             if let (Some(ins), Some(slot)) = (ins, slot)
                 && !slot.failed
+                && is_third_party(&slot.id)
             {
                 apply_params(slot, ins, t, i, pos);
             }
