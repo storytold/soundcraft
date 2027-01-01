@@ -1681,8 +1681,15 @@ impl Engine {
     pub(crate) fn renew_state_generations(&mut self) {
         self.state_gens = Arc::default();
         self.parted_gens.clear();
+        let tracks: Vec<TrackId> = self.doc.tracks.iter().map(|t| t.id).collect();
+        self.new_plugin_instances(&tracks);
+    }
+
+    /// Gives each plugin slot of `tracks`, just made as copies, a generation not used before: Undo gives their numbers
+    /// free, and the next track made can get the same.
+    pub(crate) fn new_plugin_instances(&mut self, tracks: &[TrackId]) {
         let doc = Arc::clone(&self.doc);
-        for t in &doc.tracks {
+        for t in doc.tracks.iter().filter(|t| tracks.contains(&t.id)) {
             let inserts = t.mixer.inserts.iter().enumerate().filter_map(|(slot, ins)| ins.is_some().then_some(slot));
             for slot in inserts.chain(t.instrument.is_some().then_some(soundcraft_mix::INSTRUMENT_SLOT)) {
                 self.replace_plugin_state(t.id, slot);
@@ -1986,7 +1993,14 @@ impl Engine {
     /// A state read from the live instance of a slot is also what that instance held in the steps taken back since with
     /// the same parameters. They get it too, or Redo would make the plugin again from what they had stored before. A freeze
     /// in one of them only stays when its settings are the document's and `same_sound` says that `state` sounds like those.
-    pub(crate) fn store_state_in_undone_steps(&mut self, at: (TrackId, usize), state: Option<&[u8]>, same_sound: bool) {
+    /// `settled` gives the note about what the state holds, for a session that has it stored.
+    pub(crate) fn store_state_in_undone_steps(
+        &mut self,
+        at: (TrackId, usize),
+        state: Option<&[u8]>,
+        same_sound: bool,
+        settled: impl Fn(&Session) -> Option<String>,
+    ) {
         let doc = Arc::clone(&self.doc);
         let Some(now) = plugin_at(&doc, at) else { return };
         let state = state.filter(|b| !b.is_empty()).map(soundcraft_model::b64::encode);
@@ -1998,6 +2012,9 @@ impl Engine {
             let was = Arc::clone(&h.doc);
             if let Some(ins) = plugin_at_mut(Arc::make_mut(&mut h.doc), at) {
                 ins.state.clone_from(&state);
+            }
+            if let Some(flag) = settled(&h.doc) {
+                soundcraft_mix::note_settled(Arc::make_mut(&mut h.doc), &flag);
             }
             if !as_rendered {
                 freeze::settle(Some(&was), &mut h.doc);

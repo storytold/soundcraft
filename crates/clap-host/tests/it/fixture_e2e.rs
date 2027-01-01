@@ -107,6 +107,22 @@ fn gain_processes_audio_and_follows_params() {
     p.process(&mut io, 8);
 }
 
+/// A value counts as the plugin's once a block took it there, not while it waits for one, also when
+/// playback starts elsewhere meanwhile.
+#[test]
+fn a_value_is_set_once_a_block_took_it_to_the_plugin() {
+    fixture_dir();
+    let mut p = soundcraft_clap_host::create(GAIN).unwrap();
+    assert!(p.has_params_set(), "none was given");
+    p.prepare(44_100.0, 256, 2);
+    let mut io = vec![vec![0.5f32; 64], vec![0.5f32; 64]];
+    p.set_param("7", 2.0);
+    p.reset();
+    assert!(!p.has_params_set());
+    p.process(&mut io, 64);
+    assert!(p.has_params_set() && io[0][63] == 1.0, "{}", io[0][63]);
+}
+
 #[test]
 fn a_new_latency_counts_after_the_restart_the_plugin_asks_for() {
     fixture_dir();
@@ -155,6 +171,25 @@ fn synth_plays_notes_at_their_offsets() {
     p.midi(20, [0xB0, 7, 64]);
     p.process(&mut io, 64);
     assert!(io[0][19].abs() < 1e-6 && (io[0][20] - 64.0 / 127.0).abs() < 1e-6, "controllers arrive as MIDI at their offset");
+}
+
+/// The plugin gets controllers and program changes itself, and either can move its volume. What
+/// every start and stop sends moves nothing by itself.
+#[test]
+fn a_controller_or_program_change_can_move_any_parameter() {
+    fixture_dir();
+    let mut p = soundcraft_clap_host::create(SYNTH).unwrap();
+    p.prepare(48_000.0, 64, 2);
+    let volume = p.info().params.iter().position(|i| i.id == "12").unwrap();
+    p.midi(0, [0xB0, 121, 0]);
+    p.midi(0, [0xB0, 64, 0]);
+    assert!(!p.moved_by_midi(volume));
+    for msg in [[0xB0, 7, 64], [0xC0, 5, 0]] {
+        p.midi(0, msg);
+        assert!(p.moved_by_midi(volume), "{msg:?}");
+        assert!(p.set_param("12", 1.0));
+        assert!(!p.moved_by_midi(volume), "the host set it since");
+    }
 }
 
 /// Renders one 64-frame stereo block of `p` and returns its left channel.

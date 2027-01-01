@@ -106,7 +106,7 @@ const INSTRUMENT_WARM_UP_SECONDS: f64 = 0.25;
 /// milliseconds after its first block.
 const INSTRUMENT_SETTLE: std::time::Duration = std::time::Duration::from_millis(250);
 
-/// How long it waits instead without another read once the process has read a file: loading pauses for
+/// How long it waits instead without another sign of loading once the process has read a file, and always on macOS: loading pauses for
 /// longer than [`INSTRUMENT_SETTLE`] on a busy machine, and a render that starts then lacks sounds.
 const INSTRUMENT_QUIET: std::time::Duration = std::time::Duration::from_secs(1);
 

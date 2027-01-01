@@ -100,6 +100,7 @@ fn processed_insert_age_is_uncapped_while_pdc_stays_capped_and_overflow_falls_ba
         audition_lost: false,
         monitor_only: false,
         recording: false,
+        midi_only: false,
         armed_input: ArmedInput::Clips,
         bus_pos: 0,
     };
@@ -153,6 +154,7 @@ fn clips_around_a_punch_do_not_rest_while_the_bus_is_silent() {
         audition_lost: false,
         monitor_only: false,
         recording: true,
+        midi_only: false,
         armed_input: ArmedInput::Punch { from: 4, to: 8 },
         bus_pos: 0,
     };
