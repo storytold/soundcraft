@@ -2671,6 +2671,80 @@ fn a_separate_wav_that_is_cut_short_keeps_out_only_its_own_tracks() {
     assert!(s.pool.contains(s.tracks[0].clips()[0].source().unwrap()));
 }
 
+/// An RF64 or BW64 file beside audio inside the AAF is a WAV like any other: it comes in, and one that is cut short keeps
+/// out only its own tracks.
+#[test]
+fn rf64_and_bw64_files_come_in_beside_the_audio_inside_the_aaf() {
+    use craft_aaf::model::{CKind, CTrack, Document};
+    use craft_aaf::time::FrameRate;
+    let f = DocAaf::new();
+    let names = ["Plain.wav", "Rf64.wav", "Bw64.wav"];
+    let mut sources = vec![f.source("Inside", 48_000, true)];
+    sources.extend(names.map(|name| f.source(name, 48_000, false)));
+    let audio = AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.25; 48_000]] };
+    let options = EncodeOptions::new(craft_audio::EncodeFormat::Wav).with_bit_depth(BitDepth::Int16).with_force_rf64(true);
+    let mut long = craft_audio::encode(&audio, &options).unwrap();
+    for (form, name) in [(b"RF64", names[1]), (b"BW64", names[2])] {
+        long[..4].copy_from_slice(form);
+        std::fs::write(f.dir.join(name), &long).unwrap();
+    }
+    let mut c = sound_composition("Song", FrameRate::FPS_25, (0..4).map(|n| cut(n, 9600, 5)).collect());
+    for (n, name) in (1..).zip(names) {
+        c.tracks.push(CTrack { kind: CKind::Sound, name: name.into(), number: n + 1, channels: 1, items: vec![cut(n as usize, 0, 10)] });
+    }
+    f.write(&Document { compositions: vec![c], sources, ..Default::default() });
+    let preview = || Engine::default().execute("file.preview_aaf", &json!({"path": f.path(), "media_dir": f.dir})).unwrap();
+
+    let p = preview();
+    assert_eq!(p["tracks"][0]["storage"], json!({"embedded": 1, "wav": 3, "mxf": 0, "offline": 0}), "{p}");
+    let mut e = Engine::default();
+    e.execute("file.import_aaf", &json!({"plan": p["plan"], "media_dir": f.dir, "selected": [0, 1, 2, 3]})).unwrap();
+    let s = e.session();
+    for clip in s.tracks[0].clips().iter().skip(1).chain(s.tracks[1..].iter().flat_map(|t| t.clips())) {
+        let audio = &s.pool.get(clip.source().unwrap()).unwrap().buffer.channels[0];
+        assert!(audio.len() == 48_000 && audio.iter().all(|&x| x == 0.25), "{}", clip.name);
+    }
+
+    std::fs::write(f.dir.join(names[1]), &long[..long.len() / 2]).unwrap();
+    let p = preview();
+    let short = |t: &Value| t["problem"].as_str().is_some_and(|why| why.contains("Rf64.wav") && why.contains("of the 96000 bytes"));
+    let tracks: Vec<_> = p["tracks"].as_array().unwrap().iter().map(|t| (t["importable"] == json!(true), short(t))).collect();
+    assert_eq!(tracks, [(false, true), (true, false), (false, true), (true, false)], "{p}");
+}
+
+/// An RF64 file with more samples than an import may hold in memory plays from disk, so it takes little of that, also
+/// beside audio inside the AAF.
+#[cfg(any(unix, windows))]
+#[test]
+fn a_very_long_rf64_file_takes_little_of_the_memory_of_an_import() {
+    use craft_aaf::model::Document;
+    use craft_aaf::time::{FrameRate, Tick};
+    use std::io::Write;
+    let f = DocAaf::new();
+    let frames = (1u64 << 30) + 48_000;
+    let mut long = f.source("Long.wav", 1, false);
+    long.length = Tick::from_units(frames as i64, 48_000);
+    // 8-bit, silent, and without its samples on the disk.
+    let mut header = b"RF64\xff\xff\xff\xffWAVEds64\x1c\0\0\0".to_vec();
+    header.extend([(72 + frames).to_le_bytes(), frames.to_le_bytes(), frames.to_le_bytes()].concat());
+    header.extend([0; 4]);
+    header.extend(&craft_audio::pcm_wav_header(u32::MAX, 1, 48_000, 8)[12..]);
+    let mut file = std::fs::File::create(f.dir.join(&long.name)).unwrap();
+    file.write_all(&header).unwrap();
+    file.set_len(header.len() as u64 + frames).unwrap();
+    for inside in [false, true] {
+        let sources = vec![long.clone(), f.source("Voice.wav", 48_000, inside)];
+        let song = sound_composition("Song", FrameRate::FPS_25, vec![cut(0, 0, 25), cut(1, 0, 25)]);
+        f.write(&Document { compositions: vec![song], sources, ..Default::default() });
+        let e = Engine::default();
+        let p = soundcraft_engine::aaf::preview(&e, f.path().to_str().unwrap(), f.dir.to_str().unwrap(), None).unwrap();
+        assert_eq!(p["plan"].get("embedded_aaf").is_some(), inside, "{p}");
+        // The checks before anything is read.
+        let checked = soundcraft_engine::aaf::AafImport::new(&e, &json!({"plan": p["plan"], "media_dir": f.dir, "selected": [0]}));
+        assert!(checked.is_ok(), "{:?}", checked.err());
+    }
+}
+
 /// Files that aren't there take no memory, so many long ones don't refuse a song with audio inside the AAF.
 #[test]
 fn long_missing_files_do_not_hold_back_the_audio_inside_the_aaf() {
