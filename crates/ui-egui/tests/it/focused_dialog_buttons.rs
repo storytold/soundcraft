@@ -151,17 +151,11 @@ fn duplicate_tracks_uses_english_for_untranslated_group_membership() {
         app.run("edit.select", json!({"tracks": ["Kick", "Snare"]})).unwrap();
         let mut h = harness(app);
         if language == Language::SimplifiedChinese {
-            let families = h.ctx.fonts(|fonts| {
-                fonts
-                    .definitions()
-                    .families
-                    .keys()
-                    .cloned()
-                    .map(|family| egui::InsertFontFamily { family, priority: egui::FontPriority::Lowest })
-                    .collect()
-            });
-            let han = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../assets/fonts/NotoSansSC-SoundCraftSubset.ttf"));
-            h.ctx.add_font(egui::FontInsert::new("test-bundled-han", egui::FontData::from_static(han), families));
+            // A font provider, because the language switch below installs the app's fonts again.
+            h.ctx.add_font_provider(std::sync::Arc::new(|_: &egui::FallbackRequest<'_>| {
+                let han = egui::FontData::from_static(include_bytes!("../../../../assets/fonts/NotoSansSC-SoundCraftSubset.ttf"));
+                Some(egui::FontInsert::new("test-bundled-han", han, Vec::new()))
+            }));
         }
         h.state_mut().ui.language = language;
         menus::invoke_menu(h.state_mut(), "track.duplicate", "Track > Duplicate...");
