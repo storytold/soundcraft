@@ -345,6 +345,28 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "AAF written, but its directory could not be synced. A power failure could lose the export ({error})." => {
             "Файл AAF записан, но его папку не удалось синхронизировать с диском. При сбое питания экспорт может пропасть ({error})."
         }
+        "Original recording time stamps were rounded to the nearest timecode frame in the AAF" => {
+            "Исходные метки времени записи округлены в AAF до ближайшего кадра тайм-кода"
+        }
+        "Fades cut by the file's end or the timeline start were shortened and now reach silence" => {
+            "Фейды, обрезанные концом файла или началом шкалы времени, укорочены и теперь доходят до тишины"
+        }
+        "Fades longer than their clip were shortened" => "Фейды длиннее своего клипа укорочены",
+        "Fade curves AAF cannot describe became plain dissolves" => "Кривые фейдов, которые AAF не может описать, стали обычными наплывами",
+        "Time-stretched clips were rendered into new audio, exactly the clip's length (no handles) and without the original time stamp" => {
+            "Клипы с растяжением по времени сведены в новое аудио точно по длине клипа (без запаса по краям) и без исходной метки времени"
+        }
+        "Clip names can come back as their recording's name when the audio is in separate files" => {
+            "Если аудио лежит в отдельных файлах, вместо имён клипов могут вернуться имена их записей"
+        }
+        "Fade curves are kept for ArtCraft apps; other apps may play their own default curve" => {
+            "Кривые фейдов сохранены для приложений ArtCraft; другие приложения могут воспроизводить свою кривую по умолчанию"
+        }
+        "Muted tracks were exported unmuted" => "Заглушённые дорожки экспортированы незаглушёнными",
+        "Overlapping clips were spread over extra tracks" => "Перекрывающиеся клипы разнесены по дополнительным дорожкам",
+        "Track markers were moved to the timeline" => "Маркеры дорожек перенесены на шкалу времени",
+        "Markers before the timeline start were moved to the start" => "Маркеры до начала шкалы времени перенесены в её начало",
+        "Markers were rounded to the nearest timecode frame" => "Маркеры округлены до ближайшего кадра тайм-кода",
         "Plugins were left out" => "Плагины не перенесены",
         "Sends were left out" => "Посылы не перенесены",
         "Automation was left out" => "Автоматизация не перенесена",
@@ -4133,6 +4155,7 @@ macro_rules! error_templates {
 
 error_templates! {
     "AAF import needs the desktop app: its media files are read from a local folder" => "Для импорта AAF нужно настольное приложение: медиафайлы читаются из локальной папки",
+    "the session reaches past what AAF can place (about 3.3 days): export a shorter range of tracks or move the clips" => "сессия выходит за предел, который AAF может разместить (около 3,3 суток): экспортируйте дорожки с меньшим диапазоном или передвиньте клипы",
     "AAF reader stopped unexpectedly" => "Чтение AAF неожиданно прервалось",
     "{path} is not valid Unicode" => "{path} не является допустимой строкой Юникода",
     "unknown command `{c}`" => "неизвестная команда `{c}`",

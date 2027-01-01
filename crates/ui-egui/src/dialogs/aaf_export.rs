@@ -243,6 +243,8 @@ mod tests {
         let _ru = enter(Language::Russian);
         assert_eq!(super::note_text(note), "Плагины не перенесены: Vocal: lead, Plugins were left out");
         assert_eq!(super::note_text("The session comments were left out"), "Комментарии сессии не перенесены");
+        let moved = "Markers before the timeline start were moved to the start: Intro";
+        assert_eq!(super::note_text(moved), "Маркеры до начала шкалы времени перенесены в её начало: Intro");
         let solo = "Solo was left out: these tracks are silent here and heard in the AAF: Bass: DI";
         assert_eq!(super::note_text(solo), "Соло не перенесено: эти дорожки здесь не звучат, а в AAF слышны: Bass: DI");
         let unsynced = "AAF written, but its directory could not be synced. A power failure could lose the export (Input/output error (os error 5)).";
