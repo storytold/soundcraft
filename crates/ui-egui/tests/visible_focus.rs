@@ -150,11 +150,30 @@ fn every_control_tab_reaches_in_the_edit_window_shows_the_focus() {
     h.state_mut().run("edit.mode", json!({"mode": "slip", "snap_to_grid": true})).unwrap();
     h.state_mut().run("edit.select", json!({"tracks": all, "exact": true})).unwrap();
     h.run_steps(3);
-    assert_shown(&mut h, &[("File", 40, 100), ("Track options for Kick", 40, 60), ("Show Kick", 20, 40), ("Kick (subset) (1)", 8, 16)]);
+    assert_shown(&mut h, &[("File", 40, 100), ("Track options for Kick", 40, 60), ("Show Kick", 20, 40)]);
     // The key of an open Output window has an outline too. The window itself covers other headers.
     h.state_mut().ui.output_window = h.state().engine.session().tracks.first().map(|t| t.id);
     h.run_steps(3);
     assert_eq!(walk(&mut h, "Output window for Kick", 1), (1, vec![]));
+}
+
+/// The list is craft-ui's. It takes the mode in the app's input hook, which the harness doesn't have, and it shows the focus
+/// once a key moved it there: so the walk starts on the switch before it.
+#[test]
+fn the_clip_list_and_the_controls_around_it_show_the_focus() {
+    let _turn = PALETTE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut h = harness(MainWindow::Edit);
+    for mode in ["light", "dark"] {
+        h.state_mut().run("ui.theme", json!({"mode": mode})).unwrap();
+        for _ in 0..4 {
+            let ctx = h.ctx.clone();
+            h.state_mut().before_input(&ctx, &egui::RawInput::default());
+            h.run_steps(1);
+        }
+        let (walked, silent) = walk(&mut h, "Clips: show the clips on tracks in the Clip List", 16);
+        assert!(walked > 8, "{mode}: Tab from the switch only went through {walked} controls");
+        assert!(silent.is_empty(), "{mode}: {silent:#?} don't show the focus");
+    }
 }
 
 #[test]

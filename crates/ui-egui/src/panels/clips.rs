@@ -1,5 +1,13 @@
-use super::{ClipId, Rect, Sense, SoundApp, SourceId, Tokens, Ui, bold, json, panel_header, pos2, regular, rgb, vec2, with_pending_offset};
+use super::{ClipId, Rect, SoundApp, SourceId, Tokens, Ui, json, panel_header, pos2, rgb, vec2};
 use crate::controls::EditorUi as _;
+use craft_behavior::{DisplayOrder, ItemSource, Selection, SizeHint};
+use craft_ui::contract::{Bind, CollectionEvent, Props as _, ShowCollection as _, Sizing};
+use craft_ui::list::{List, ListRow, RowInk};
+use std::collections::HashMap;
+use std::sync::Arc;
+
+/// The height of a row, in points: as far apart as the rows of the Tracks list.
+const ROW_HEIGHT: f32 = 21.0;
 
 /// One row of the clip list: a whole file, or a clip on a track (positions in the session).
 #[derive(Clone, Copy)]
@@ -29,8 +37,69 @@ struct ClipRows {
     kinds: Kinds,
     /// The subset marker and duplicate numbers depend on the language.
     language: crate::localization::Language,
-    rows: std::sync::Arc<Vec<ClipRow>>,
-    labels: std::sync::Arc<std::collections::HashMap<u64, Label>>,
+    rows: Arc<Vec<ClipRow>>,
+    labels: Arc<HashMap<u64, Label>>,
+    keys: Arc<RowKeys>,
+}
+
+/// A row by what it shows, which stays the same while the list is filtered or rebuilt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum RowKey {
+    Source(u64),
+    Clip(u64),
+}
+
+/// The keys of the rows in list order, and where each one is.
+#[derive(Default)]
+struct RowKeys {
+    order: Vec<RowKey>,
+    at: HashMap<RowKey, usize>,
+}
+
+impl RowKeys {
+    /// The keys of `rows`. A row whose key an earlier row has is taken out of `rows`: the list needs each key once.
+    fn of(s: &soundcraft_model::Session, rows: &mut Vec<ClipRow>) -> RowKeys {
+        let mut keys = RowKeys::default();
+        rows.retain(|row| {
+            let Some(key) = row.key(s) else { return false };
+            if keys.at.contains_key(&key) {
+                return false;
+            }
+            keys.at.insert(key, keys.order.len());
+            keys.order.push(key);
+            true
+        });
+        keys
+    }
+}
+
+impl ClipRow {
+    fn key(self, s: &soundcraft_model::Session) -> Option<RowKey> {
+        match self {
+            ClipRow::Source(at) => s.sources.get(at).map(|x| RowKey::Source(x.id.0)),
+            ClipRow::Clip { track, clip } => s.tracks.get(track)?.clips().get(clip).map(|c| RowKey::Clip(c.id.0)),
+        }
+    }
+}
+
+impl DisplayOrder<RowKey> for RowKeys {
+    fn len(&self) -> usize {
+        self.order.len()
+    }
+
+    fn key(&self, at: usize) -> RowKey {
+        self.order[at]
+    }
+
+    fn index_of(&self, key: &RowKey) -> Option<usize> {
+        self.at.get(key).copied()
+    }
+}
+
+impl ItemSource<RowKey> for RowKeys {
+    fn size_hint(&self, _at: usize) -> SizeHint {
+        SizeHint::Height(ROW_HEIGHT)
+    }
 }
 
 #[derive(Clone, Copy, Default)]
@@ -143,9 +212,9 @@ pub(super) fn select_by_name(app: &mut SoundApp, ctx: &egui::Context, text: &str
     let rows = clip_rows(s, &filter.to_lowercase(), Kinds::of(&app.ui), &clip_labels(s));
     let (target, name, params) = rows.iter().find_map(|row| {
         let (name, params, target) = match *row {
-            ClipRow::Source(at) => s.sources.get(at).map(|x| (&x.name, json!({"sources": [x.id.0]}), ScrollTarget::Source(x.id.0)))?,
+            ClipRow::Source(at) => s.sources.get(at).map(|x| (&x.name, json!({"sources": [x.id.0]}), RowKey::Source(x.id.0)))?,
             ClipRow::Clip { track, clip } => {
-                s.tracks.get(track)?.clips().get(clip).map(|c| (&c.name, json!({"clips": [c.id.0]}), ScrollTarget::Clip(c.id.0)))?
+                s.tracks.get(track)?.clips().get(clip).map(|c| (&c.name, json!({"clips": [c.id.0]}), RowKey::Clip(c.id.0)))?
             }
         };
         name.to_lowercase().chars().filter(|c| c.is_alphanumeric()).collect::<String>().starts_with(text).then(|| (target, name.clone(), params))
@@ -155,27 +224,8 @@ pub(super) fn select_by_name(app: &mut SoundApp, ctx: &egui::Context, text: &str
     Some(name)
 }
 
-/// The row a name key selected, kept by identity: the list may be rebuilt (a switch, the search) before it is drawn.
-#[derive(Clone, Copy)]
-enum ScrollTarget {
-    Source(u64),
-    Clip(u64),
-}
-
-/// The position of `target` among `rows`, as the list is now; `None` when its row is no longer listed.
-fn row_of(s: &soundcraft_model::Session, rows: &[ClipRow], target: ScrollTarget) -> Option<usize> {
-    rows.iter().position(|row| match (*row, target) {
-        (ClipRow::Source(at), ScrollTarget::Source(id)) => s.sources.get(at).is_some_and(|x| x.id.0 == id),
-        (ClipRow::Clip { track, clip }, ScrollTarget::Clip(id)) => {
-            s.tracks.get(track).and_then(|tr| tr.clips().get(clip)).is_some_and(|c| c.id.0 == id)
-        }
-        _ => false,
-    })
-}
-
 /// Clips panel with a filter and a revision-cached list of audio sources and clips.
 pub fn clip_list(app: &mut SoundApp, ui: &mut Ui) {
-    let t = Tokens::current();
     let header = Rect::from_min_size(ui.cursor().min, vec2(ui.available_width(), 22.0));
     panel_header(ui, "CLIPS");
     let focus = Rect::from_center_size(pos2(header.max.x - 18.0, header.center().y), vec2(28.0, 18.0));
@@ -195,114 +245,156 @@ pub fn clip_list(app: &mut SoundApp, ui: &mut Ui) {
     let revision = app.engine.revision;
     let language = crate::localization::current_language();
     let cached = ui.ctx().memory(|m| m.data.get_temp::<ClipRows>(rkey)).filter(|c| c.fresh(revision, &needle, kinds, language));
-    let (rows, labels) = match cached {
-        Some(c) => (c.rows, c.labels),
+    let (rows, labels, keys) = match cached {
+        Some(c) => (c.rows, c.labels, c.keys),
         None => {
-            let labels = std::sync::Arc::new(clip_labels(app.engine.session()));
-            let rows = std::sync::Arc::new(clip_rows(app.engine.session(), &needle, kinds, &labels));
-            let cache = ClipRows { revision, filter: needle, kinds, language, rows: rows.clone(), labels: labels.clone() };
+            let s = app.engine.session();
+            let labels = Arc::new(clip_labels(s));
+            let mut rows = clip_rows(s, &needle, kinds, &labels);
+            let keys = Arc::new(RowKeys::of(s, &mut rows));
+            let rows = Arc::new(rows);
+            let cache = ClipRows { revision, filter: needle, kinds, language, rows: rows.clone(), labels: labels.clone(), keys: keys.clone() };
             ui.ctx().memory_mut(|m| m.data.insert_temp(rkey, cache));
-            (rows, labels)
+            (rows, labels, keys)
         }
     };
     let session = app.engine.session();
     if rows.is_empty() && (!session.sources.is_empty() || session.tracks.iter().any(|t| !t.clips().is_empty())) {
         ui.label(crate::localization::text("Nothing to show with this search and these switches."));
     }
-    let row_h = 17.0;
-    let mut clips_area = with_pending_offset(egui::ScrollArea::vertical().id_salt("clips_scroll"), ui, "clips_scroll");
-    if let Some(target) = ui.data_mut(|d| d.remove_temp::<Option<ScrollTarget>>(egui::Id::unique("clip_scroll_to")).flatten())
-        && let Some(row) = row_of(app.engine.session(), &rows, target)
-    {
-        clips_area = clips_area.vertical_scroll_offset(row as f32 * (row_h + ui.spacing().item_spacing.y));
-    }
-    clips_area.auto_shrink([false, false]).show_rows(ui, row_h, rows.len(), |ui, shown| {
-        // Only the rows in view: what they show is read now, before any of them acts on the session.
-        // (id, shown name, the clip's own name, whole file, colour, selected)
-        let items: Vec<(u64, String, String, bool, [u8; 3], bool)> = {
-            let s = app.engine.session();
-            rows.get(shown)
-                .unwrap_or_default()
-                .iter()
-                .filter_map(|row| match *row {
-                    ClipRow::Source(i) => s.sources.get(i).map(|src| {
-                        let name = format!("{} ({}ch)", src.name, src.channels);
-                        (src.id.0, name.clone(), name, true, [150, 150, 150], s.edit.selected_sources.contains(&src.id))
-                    }),
-                    ClipRow::Clip { track, clip } => {
-                        let tr = s.tracks.get(track)?;
-                        let c = tr.clips().get(clip)?;
-                        let name = labels.get(&c.id.0).copied().unwrap_or_default().shown(&c.name);
-                        Some((c.id.0, name, c.name.clone(), false, c.color.unwrap_or(tr.color), s.edit.selected_clips.contains(&c.id)))
-                    }
-                })
-                .collect()
-        };
-        for (id, name, own, whole, color, selected) in items {
-            let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), row_h), if whole { Sense::click_and_drag() } else { Sense::click() });
-            // A painted row: screen readers get its shown name and whether it is selected (a list option is
-            // selected, not toggled, so the state is set on the node itself).
-            resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::ListBoxOption, true, &name));
-            ui.ctx().accesskit_node_builder(resp.id, |node| node.set_selected(selected));
-            resp.context_menu(|ui| {
-                if whole {
-                    if ui.action(crate::localization::text("Place on New Track")).clicked() {
-                        let _ = app.run("clip.place_source", json!({"source": id}));
-                        ui.close();
-                    }
-                    let sel_track = app.engine.session().edit.selected_tracks.first().map(|t| t.0);
-                    if let Some(t) = sel_track
-                        && ui.action(crate::localization::text("Place on Selected Track")).clicked()
-                    {
-                        let _ = app.run("clip.place_source", json!({"source": id, "track": t}));
-                        ui.close();
-                    }
-                    ui.rule();
-                }
-                if !whole && ui.action(crate::localization::text("Auto Rename…")).clicked() {
-                    // The selected clips when the row is one of them, otherwise the row's clip.
-                    let clips = if selected { app.engine.session().edit.selected_clips.clone() } else { vec![ClipId(id)] };
-                    app.dialogs.open_auto_rename(&app.engine, clips);
-                    ui.close();
-                }
-                if ui.action(crate::localization::text("Clear…")).clicked() {
-                    let (clips, sources) = if whole { (vec![], vec![SourceId(id)]) } else { (vec![ClipId(id)], vec![]) };
-                    app.dialogs.open_clear(&app.engine, clips, sources);
-                    ui.close();
-                }
-            });
-            if whole {
-                // Whole files drag onto tracks.
-                resp.dnd_set_drag_payload(crate::DragSource(id));
-                if resp.dragged() {
-                    ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
-                }
-            }
-            if selected {
-                ui.painter().rect_filled(r, 0.0, t.row_selected);
-            }
-            ui.painter().rect_filled(Rect::from_min_size(pos2(r.min.x + 6.0, r.min.y + 4.0), vec2(9.0, 9.0)), 1.0, rgb(color));
-            let left = r.min.x + 22.0;
-            let font = if whole { bold(11.0) } else { regular(11.0) };
-            let subset = !whole && labels.get(&id).is_some_and(|label| label.subset);
-            let bg = if selected { t.row_selected } else { t.panel_bg };
-            let ink = if subset && crate::theme::contrast_ratio(t.text_dim, bg) >= 4.5 { t.text_dim } else { t.text };
-            let ink = if selected { t.on_row(ink, 4.5) } else { ink };
-            let (head, tail) = row_galleys(ui.painter(), &name, &own, font, ink, r.max.x - left - 4.0);
-            let painter = ui.painter().with_clip_rect(r);
-            painter.galley(pos2(left, r.center().y - head.size().y / 2.0), head.clone(), ink);
-            painter.galley(pos2(left + head.size().x, r.center().y - tail.size().y / 2.0), tail, ink);
-            crate::widgets::show_focus(ui.painter(), r, &resp);
-            if resp.clicked() {
-                let _ = app.run("edit.select", if whole { json!({"sources": [id]}) } else { json!({"clips": [id]}) });
-            }
-        }
-        // The rows are the options of one list, named for screen readers (a widget's node hangs under its Ui's unique id).
-        ui.ctx().accesskit_node_builder(ui.unique_id(), |node| {
-            node.set_role(egui::accesskit::Role::ListBox);
-            node.set_label(crate::localization::text("Clips"));
+    let edit = &session.edit;
+    let selected: Vec<RowKey> =
+        edit.selected_sources.iter().map(|id| RowKey::Source(id.0)).chain(edit.selected_clips.iter().map(|id| RowKey::Clip(id.0))).collect();
+    // The list's own selection is kept while the session still has those rows selected: it knows where a Shift range starts.
+    let skey = egui::Id::unique("clip_list_selection");
+    let kept = ui.data(|d| d.get_temp::<Selection<RowKey>>(skey)).filter(|kept| kept.items == selected);
+    let mut selection = kept.unwrap_or_else(|| Selection::new(selected, None, None));
+    let reveal = ui.data_mut(|d| d.remove_temp::<Option<RowKey>>(egui::Id::unique("clip_scroll_to")).flatten());
+    let mut list = List::<RowKey>::new(crate::localization::text("Clips"))
+        .id_salt("clips_list")
+        .sizing(Sizing::Fill)
+        .listbox()
+        // A click leaves the keyboard with the session, so Space still plays and Delete still clears the selection.
+        .focus_on_press(false)
+        .selection(Bind::bound(&mut selection))
+        // Whole files drag onto tracks.
+        .can_drag(|key| matches!(key, RowKey::Source(_)))
+        .drag_payload(|drag| match drag.grabbed {
+            RowKey::Source(id) => Some(crate::DragSource(id)),
+            RowKey::Clip(_) => None,
         });
-    });
+    if let Some(key) = reveal {
+        list = list.reveal(key);
+    }
+    let out = list.show_items(ui, &*keys, &mut |key, _| clip_row(session, &rows, &labels, &keys, *key));
+    // The Edit window's tracks read egui's drag payload; craft-ui keeps the one of its lists in its own drag session.
+    if let Some(source) = craft_ui::runtime::drag::active::<crate::DragSource>(ui.ctx()) {
+        egui::DragAndDrop::set_payload(ui.ctx(), *source);
+    }
+    let mut menu = None;
+    for event in out.events {
+        match event {
+            CollectionEvent::Selection { .. } => {
+                ui.data_mut(|d| d.insert_temp(skey, selection.clone()));
+                select_rows(app, &selection.items);
+            }
+            // The one selected row clicked again: its clip takes the tracks and the range back.
+            CollectionEvent::Picked { key, .. } => select_rows(app, &[key]),
+            CollectionEvent::ContextMenu(request) => menu = Some((request.key, request.pointer.unwrap_or(request.at), request.pointer.is_none())),
+            _ => {}
+        }
+    }
+    row_menu(app, &out.response, menu);
+}
+
+/// The row of `key`: its colour, its name and, after the name, what tells it from other rows of that name. The name gives
+/// way in a narrow panel; the rest stays whole.
+fn clip_row(s: &soundcraft_model::Session, rows: &[ClipRow], labels: &HashMap<u64, Label>, keys: &RowKeys, key: RowKey) -> ListRow<'static> {
+    let row = match keys.index_of(&key).and_then(|at| rows.get(at)) {
+        Some(ClipRow::Source(i)) => s.sources.get(*i).map(|src| {
+            let name = format!("{} ({}ch)", src.name, src.channels);
+            ListRow::new(name).strong(true).label_chip(rgb([150, 150, 150]).into(), "")
+        }),
+        Some(ClipRow::Clip { track, clip }) => s.tracks.get(*track).and_then(|tr| {
+            let c = tr.clips().get(*clip)?;
+            let label = labels.get(&c.id.0).copied().unwrap_or_default();
+            let shown = label.shown(&c.name);
+            // craft-ui paints the text after a name in the dim colour, on a selected row too. Where that does not read, it
+            // joins the name and takes its colour; a name too long is then cut in the middle, so its number still shows.
+            let t = Tokens::current();
+            let dim_reads = if s.edit.selected_clips.contains(&c.id) {
+                t.on_row(t.text_dim, 4.5) == t.text_dim
+            } else {
+                crate::theme::contrast_ratio(t.text_dim, t.panel_bg) >= 4.5
+            };
+            let (name, mark) = if dim_reads { name_and_mark(&shown, &c.name) } else { (shown.as_str(), "") };
+            let mut row = ListRow::new(name.to_owned()).label_chip(rgb(c.color.unwrap_or(tr.color)).into(), "").elide_middle(!dim_reads);
+            if !mark.is_empty() {
+                row = row.trailing(mark.trim_start().to_owned()).trailing_after_label(true);
+            }
+            Some(row.accessible_name(shown.clone()).ink(if label.subset && dim_reads { RowInk::Muted } else { RowInk::Normal }))
+        }),
+        None => None,
+    };
+    row.unwrap_or_else(ListRow::spacer).option()
+}
+
+/// Selects the files and clips of these rows.
+fn select_rows(app: &mut SoundApp, keys: &[RowKey]) {
+    let (mut sources, mut clips) = (Vec::new(), Vec::new());
+    for key in keys {
+        match key {
+            RowKey::Source(id) => sources.push(*id),
+            RowKey::Clip(id) => clips.push(*id),
+        }
+    }
+    let _ = app.run("edit.select", json!({"sources": sources, "clips": clips}));
+}
+
+/// The menu of the row `asked` for, and of the row it is open on: the row, where the menu opens, and whether the keyboard
+/// asked for it.
+fn row_menu(app: &mut SoundApp, list: &egui::Response, asked: Option<(RowKey, egui::Pos2, bool)>) {
+    let on = list.id.with("menu_row");
+    if let Some((key, ..)) = asked {
+        list.ctx.data_mut(|d| d.insert_temp(on, key));
+    }
+    let Some(key) = list.ctx.data(|d| d.get_temp::<RowKey>(on)) else { return };
+    let give_back = app.dialogs.open.is_none();
+    crate::widgets::context_menu_at(list, asked.map(|(_, at, by_key)| (at, by_key)), give_back, |ui| row_menu_items(app, ui, key));
+}
+
+fn row_menu_items(app: &mut SoundApp, ui: &mut Ui, key: RowKey) {
+    if let RowKey::Source(id) = key {
+        if ui.action(crate::localization::text("Place on New Track")).clicked() {
+            let _ = app.run("clip.place_source", json!({"source": id}));
+            ui.close();
+        }
+        let sel_track = app.engine.session().edit.selected_tracks.first().map(|t| t.0);
+        if let Some(t) = sel_track
+            && ui.action(crate::localization::text("Place on Selected Track")).clicked()
+        {
+            let _ = app.run("clip.place_source", json!({"source": id, "track": t}));
+            ui.close();
+        }
+        ui.rule();
+    }
+    if let RowKey::Clip(id) = key
+        && ui.action(crate::localization::text("Auto Rename…")).clicked()
+    {
+        // The selected clips when the row is one of them, otherwise the row's clip.
+        let selected = &app.engine.session().edit.selected_clips;
+        let clips = if selected.contains(&ClipId(id)) { selected.clone() } else { vec![ClipId(id)] };
+        app.dialogs.open_auto_rename(&app.engine, clips);
+        ui.close();
+    }
+    if ui.action(crate::localization::text("Clear…")).clicked() {
+        let (clips, sources) = match key {
+            RowKey::Source(id) => (vec![], vec![SourceId(id)]),
+            RowKey::Clip(id) => (vec![ClipId(id)], vec![]),
+        };
+        app.dialogs.open_clear(&app.engine, clips, sources);
+        ui.close();
+    }
 }
 
 fn kind_switches(app: &mut SoundApp, ui: &mut Ui) {
@@ -352,24 +444,13 @@ pub(crate) fn switch_clip_list_kind(app: &mut SoundApp, id: &str, p: &serde_json
     Ok(json!({"value": on}))
 }
 
-/// A row's text laid out in `room` points: the clip's own name, shortened with "…" when it doesn't fit, then what the
-/// shown name adds after it (the subset marker and duplicate number), which always stays whole so rows of one name never look
-/// the same. A shown name that doesn't start with the clip's name (a translation that puts the number first) is
-/// shortened as one piece.
-fn row_galleys(
-    painter: &egui::Painter,
-    shown: &str,
-    own: &str,
-    font: egui::FontId,
-    color: egui::Color32,
-    room: f32,
-) -> (std::sync::Arc<egui::Galley>, std::sync::Arc<egui::Galley>) {
-    let (head, tail) = match shown.strip_prefix(own) {
-        Some(tail) if !own.is_empty() => (own, tail),
+/// A shown name as the clip's own name and what the list adds after it (the subset marker and the duplicate number). A
+/// shown name that doesn't start with the clip's name (a translation that puts the number first) stays in one piece.
+fn name_and_mark<'a>(shown: &'a str, own: &str) -> (&'a str, &'a str) {
+    match shown.strip_prefix(own) {
+        Some(_) if !own.is_empty() => shown.split_at(own.len()),
         _ => (shown, ""),
-    };
-    let tail = painter.layout_no_wrap(tail.to_owned(), font.clone(), color);
-    (crate::widgets::elided(painter, head, font, color, room - tail.size().x), tail)
+    }
 }
 
 #[cfg(test)]
@@ -533,20 +614,13 @@ mod tests {
     }
 
     #[test]
-    fn a_long_name_is_shortened_but_its_number_stays_whole() {
-        let ctx = egui::Context::default();
-        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
-            let own = "A very long take name recorded late at night";
-            let shown = row_name(own, Some(12));
-            let fit = |room| row_galleys(ui.painter(), &shown, own, regular(11.0), egui::Color32::WHITE, room);
-            let (head, tail) = fit(80.0);
-            assert_eq!(tail.text(), &shown[own.len()..], "the number is laid out whole");
-            assert!(head.size().x + tail.size().x <= 80.0 + 0.5, "name and number fit the row together");
-            assert!(head.elided, "the name gives way to the number");
-            let (head, _) = fit(1000.0);
-            assert!(!head.elided, "a name that fits is not shortened");
-        });
-        output.textures_delta.clear();
+    fn the_number_is_kept_apart_from_the_name_it_follows() {
+        let shown = row_name("Take", Some(12));
+        let (name, mark) = name_and_mark(&shown, "Take");
+        assert_eq!(name, "Take");
+        assert_eq!(format!("{name}{mark}"), shown, "nothing of the shown name is lost");
+        assert_eq!(name_and_mark("12. Take", "Take"), ("12. Take", ""), "a number before the name stays with it");
+        assert_eq!(name_and_mark("", ""), ("", ""));
     }
 
     #[test]
@@ -569,6 +643,7 @@ mod tests {
             language: Language::default(),
             rows: Default::default(),
             labels: Default::default(),
+            keys: Default::default(),
         };
         assert!(rows.fresh(3, "kick", ALL, Language::default()));
         assert!(!rows.fresh(3, "kick", ALL, Language::SimplifiedChinese), "a new language can need other labels");
