@@ -108,7 +108,7 @@ pub(super) fn marker_lane(app: &mut SoundApp, ui: &mut Ui, track: &Track, lane: 
         values.map_or(bg, |values| values.track_timeline_background(bg, super::tracks::timeline_folder_color(&s, track), crate::look::chosen(app)));
     painter.rect_filled(lane, 0.0, bg);
     if let Some(values) = values {
-        grid.draw(&painter, lane, &[], Some(values.grid(crate::look::uses_preset_grid(app))));
+        grid.draw(&painter, lane, &[], Some(values.grid(crate::look::uses_preset_grid(app))), bg);
     }
     painter.hline(lane.x_range(), lane.min.y + 0.5, Stroke::new(1.0, t.border));
     // The ruler markers' lines cross this lane too, under its own marker bands.

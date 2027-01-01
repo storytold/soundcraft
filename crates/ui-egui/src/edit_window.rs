@@ -84,7 +84,7 @@ use universe::universe;
 pub fn show(app: &mut SoundApp, ui: &mut Ui) {
     let t = Tokens::current();
     drive_drag(app, ui.ctx());
-    let toolbar_fill = crate::look::shade_surface(t.toolbar_bg, app.ui.theme_adjustments.surfaces().toolbar);
+    let toolbar_fill = crate::look::shade_surface(t.toolbar_bg, app.surface_brightness().toolbar);
     egui::Panel::top("edit_toolbar").exact_size(toolbar::HEIGHT).frame(egui::Frame::NONE.fill(toolbar_fill)).show(ui, |ui| toolbar::show(app, ui));
     crate::panels::lost_output::show(app, ui, crate::MainWindow::Edit);
     status_bar(app, ui);
@@ -321,11 +321,12 @@ fn main_area_content(app: &mut SoundApp, ui: &mut Ui) {
     let grid_revision = app.engine.revision;
     if let Some(values) = app.ui.waveform_appearance.appearance() {
         let painter = ui.painter().with_clip_rect(tl);
-        painter.rect_filled(tl, 0.0, values.timeline_background(t.window_bg, crate::look::chosen(app)));
+        let backdrop = values.timeline_background(t.window_bg, crate::look::chosen(app));
+        painter.rect_filled(tl, 0.0, backdrop);
         // Track lanes draw their own grid over this background.
         let empty = Rect::from_min_max(pos2(tl.min.x, y.max(tl.min.y)), tl.max);
         if empty.is_positive() {
-            grid.draw(&painter, empty, &[], Some(values.grid(crate::look::uses_preset_grid(app))));
+            grid.draw(&painter, empty, &[], Some(values.grid(crate::look::uses_preset_grid(app))), backdrop);
         }
     }
     app.edit_layout.marker_lines = overlay::MarkerLines::new(app.engine.session(), tl);

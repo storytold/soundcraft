@@ -35,14 +35,14 @@ pub fn ruler_height(id: &str) -> f32 {
     if id == "tempo_editor" { 56.0 } else { RULER_H }
 }
 
-fn ruler_ink(ink: Color32, fill: Color32, brightness: i8) -> Color32 {
+pub(super) fn ruler_ink(ink: Color32, fill: Color32, brightness: i8) -> Color32 {
     if brightness == 0 { ink } else { crate::waveform_appearance::ensure_contrast(ink, fill) }
 }
 
 /// The tempo editor: a graph of tempo over time. Click adds a change, Alt-click removes the nearest.
 fn tempo_editor(app: &mut SoundApp, ui: &mut Ui, painter: &egui::Painter, s: &Session, tl: Rect, row: Rect) {
     let (colours, sr) = (Tokens::current().rulers, s.sample_rate);
-    let brightness = app.ui.theme_adjustments.surfaces().ruler;
+    let brightness = app.surface_brightness().ruler;
     let fill = crate::look::shade_surface(colours.tempo_graph, brightness);
     let line = ruler_ink(colours.tempo_graph_line, fill, brightness);
     let ink = ruler_ink(colours.tempo_graph_text, fill, brightness);
@@ -87,7 +87,7 @@ fn tempo_editor(app: &mut SoundApp, ui: &mut Ui, painter: &egui::Painter, s: &Se
 /// dialog, dragging a flag moves its change, Alt-click removes it.
 fn tempo_ruler(app: &mut SoundApp, ui: &mut Ui, painter: &egui::Painter, s: &Session, tl: Rect, row: Rect) {
     let t = Tokens::current();
-    let brightness = app.ui.theme_adjustments.surfaces().ruler;
+    let brightness = app.surface_brightness().ruler;
     let fill = crate::look::shade_surface(t.tempo_ruler, brightness);
     let ink = ruler_ink(t.text, fill, brightness);
     let sr = s.sample_rate;
@@ -882,7 +882,7 @@ fn label_controls(app: &mut SoundApp, ui: &Ui, s: &Session, id: &str, lab: Rect,
 /// Draw each enabled ruler and handle its clicks and double-clicks against the visible sample range.
 pub(super) fn draw_rulers(app: &mut SoundApp, ui: &mut Ui, area: Rect, tl: Rect, rulers: &[String]) {
     let t = Tokens::current();
-    let brightness = app.ui.theme_adjustments.surfaces().ruler;
+    let brightness = app.surface_brightness().ruler;
     let s = app.engine.session_arc();
     ui.painter().rect_filled(area, 0.0, crate::look::shade_surface(t.ruler_bg, brightness));
     let view = Range::new(sample_at(&s, tl, tl.min.x), sample_at(&s, tl, tl.max.x));
@@ -1100,7 +1100,7 @@ fn marker_ruler(app: &mut SoundApp, ui: &mut Ui, painter: &egui::Painter, s: &Se
     let t = Tokens::current();
     let lane = marker_lane(id).unwrap_or(1);
     let fill = if id == "chords" { t.rulers.chords } else { t.marker_ruler };
-    painter.rect_filled(row, 0.0, crate::look::shade_surface(fill, app.ui.theme_adjustments.surfaces().ruler));
+    painter.rect_filled(row, 0.0, crate::look::shade_surface(fill, app.surface_brightness().ruler));
     let session_end = super::universe::content_end(app, ui.ctx());
     let stops = marker_stops(&s.markers, lane, session_end);
     let xs: Vec<f32> = stops.iter().map(|stop| x_of(s, tl, stop.markers[0].start)).collect();

@@ -169,13 +169,20 @@ impl ThemeAdjustments {
         if mode == Mode::Light { &mut self.light_surfaces } else { &mut self.dark_surfaces }
     }
 
-    pub(crate) fn surfaces(&self) -> SurfaceBrightness {
-        if showing() == Mode::Light { self.light_surfaces } else { self.dark_surfaces }
+    fn surfaces(&self, mode: Mode) -> SurfaceBrightness {
+        if mode == Mode::Light { self.light_surfaces } else { self.dark_surfaces }
+    }
+}
+
+impl SoundApp {
+    pub(crate) fn surface_brightness(&self) -> SurfaceBrightness {
+        self.ui.theme_adjustments.surfaces(chosen(self))
     }
 
     pub(crate) fn insert_send_background(&self, base: Color32, tint: Color32) -> Color32 {
-        let fill = if self.insert_tint == 0 { base } else { base.lerp_to_gamma(tint, f32::from(self.insert_tint.min(100)) * 0.006) };
-        shade_surface(fill, self.surfaces().inserts)
+        let tint_strength = self.ui.theme_adjustments.insert_tint;
+        let fill = if tint_strength == 0 { base } else { base.lerp_to_gamma(tint, f32::from(tint_strength.min(100)) * 0.006) };
+        shade_surface(fill, self.surface_brightness().inserts)
     }
 }
 
@@ -204,11 +211,11 @@ pub(crate) fn adjustment(app: &mut SoundApp, setting: &str, value: Option<&Value
         }
         "waveform_tint" => adjust_percent(&mut adjustments.waveform_tint, defaults.waveform_tint, 0..=100, value),
         "insert_tint" => adjust_percent(&mut adjustments.insert_tint, defaults.insert_tint, 0..=100, value),
-        "inserts_brightness" => adjust_percent(&mut adjustments.surfaces_mut(showing()).inserts, 0, -100..=100, value),
-        "active_slot_brightness" => adjust_percent(&mut adjustments.surfaces_mut(showing()).active_slots, 0, -100..=100, value),
-        "ruler_brightness" => adjust_percent(&mut adjustments.surfaces_mut(showing()).ruler, 0, -100..=100, value),
-        "tcp_background_brightness" => adjust_percent(&mut adjustments.surfaces_mut(showing()).tcp, 0, -100..=100, value),
-        "toolbar_background_brightness" => adjust_percent(&mut adjustments.surfaces_mut(showing()).toolbar, 0, -100..=100, value),
+        "inserts_brightness" => adjust_percent(&mut adjustments.surfaces_mut(mode).inserts, 0, -100..=100, value),
+        "active_slot_brightness" => adjust_percent(&mut adjustments.surfaces_mut(mode).active_slots, 0, -100..=100, value),
+        "ruler_brightness" => adjust_percent(&mut adjustments.surfaces_mut(mode).ruler, 0, -100..=100, value),
+        "tcp_background_brightness" => adjust_percent(&mut adjustments.surfaces_mut(mode).tcp, 0, -100..=100, value),
+        "toolbar_background_brightness" => adjust_percent(&mut adjustments.surfaces_mut(mode).toolbar, 0, -100..=100, value),
         _ if setting.starts_with("toolbar_") || setting.starts_with("tcp_") => {
             let (mut palette, saved, name) = if let Some(name) = setting.strip_prefix("toolbar_") {
                 (adjustments.toolbar_palette(), &mut adjustments.transport_palette, name)

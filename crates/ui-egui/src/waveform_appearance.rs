@@ -189,7 +189,8 @@ impl GridOpacity {
     }
 }
 
-const PEAK_WINDOW: std::ops::RangeInclusive<f32> = 1.0..=6.0;
+pub(crate) const MAX_PEAK_WINDOW_PIXELS: u32 = 6;
+const PEAK_WINDOW: std::ops::RangeInclusive<f32> = 1.0..=MAX_PEAK_WINDOW_PIXELS as f32;
 const PEAK_WINDOW_STEP: f32 = 0.25;
 
 impl WaveformAppearance {
@@ -823,6 +824,20 @@ mod tests {
     }
 
     #[test]
+    fn imported_grid_opacity_uses_the_same_minimum_as_the_command() {
+        use serde_json::json;
+
+        let mut settings: WaveformAppearance = serde_json::from_value(json!({"values": {"grid_opacity": 0, "bar_opacity": {"percent": 3}}})).unwrap();
+        let mode = craft_theme::Mode::Dark;
+        for name in ["grid_opacity", "bar_opacity"] {
+            let read = settings.adjust(name, None, false, mode).unwrap();
+            assert_eq!(read["value"], read["min"]);
+            assert!(settings.adjust(name, Some(&json!(9)), false, mode).is_err());
+            assert_eq!(settings.adjust(name, Some(&json!(10)), false, mode).unwrap()["value"], 10);
+        }
+    }
+
+    #[test]
     fn waveform_preferences_round_trip() {
         let mut ui = crate::UiState::default();
         assert_eq!(ui.waveform_appearance.values.peak_window_pixels, 2.0);
@@ -841,23 +856,22 @@ mod tests {
             "values": {"antialias": true, "adaptive_thickness": true, "adaptive_softness": true, "pixel_coverage": false}
         }))
         .unwrap();
-        let mut harness = Harness::builder().with_size(egui::vec2(720.0, 540.0)).build_ui_state(
-            |ui, state: &mut WaveformAppearance| {
-                state.controls(ui, false);
-            },
-            state,
-        );
+        let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        app.ui.waveform_appearance = state;
+        let mut harness = Harness::builder()
+            .with_size(egui::vec2(720.0, 540.0))
+            .build_ui_state(|ui, app: &mut crate::SoundApp| WaveformAppearance::controls(app, ui, false), app);
         harness.run_steps(3);
 
         assert!(harness.query_by_role_and_label(Role::ComboBox, "Peak Smoothing").is_none());
         for label in ["Waveform Anti-Aliasing", "Adaptive Thickness", "Adaptive Edge Softness"] {
             assert!(harness.query_by_role_and_label(Role::CheckBox, label).is_none());
         }
-        assert!(!harness.state().values.waveform().pixel_coverage);
+        assert!(!harness.state().ui.waveform_appearance.values.waveform().pixel_coverage);
 
         harness.get_by_role_and_label(Role::CheckBox, "Pixel Coverage").click();
         harness.run_steps(2);
-        assert!(harness.state().values.waveform().pixel_coverage);
+        assert!(harness.state().ui.waveform_appearance.values.waveform().pixel_coverage);
     }
 
     #[test]

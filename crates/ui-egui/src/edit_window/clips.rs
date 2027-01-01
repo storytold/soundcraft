@@ -49,12 +49,13 @@ impl GridLines {
         // Bar lines always; grid lines when enabled and dense enough.
         let bar = GridValue::Note { value: NoteValue::Bar, dotted: false, triplet: false };
         let bar_px = bar.step_samples(view.start, sr, &s.tempo, s.frame_rate) as f64 / s.edit.zoom.samples_per_px;
-        if bar_px > 6.0 {
-            lines.bars = bar.lines(view.start, view.end, sr, &s.tempo, s.frame_rate, 600).into_iter().map(|at| x_of(s, tl, at)).collect();
-        }
+        let mut bars = if bar_px > 6.0 { bar.lines(view.start, view.end, sr, &s.tempo, s.frame_rate, 600) } else { Vec::new() };
+        bars.sort_unstable();
+        lines.bars = bars.iter().map(|&at| x_of(s, tl, at)).collect();
         if s.edit.grid_lines {
             let visible_columns = tl.width().ceil().clamp(1.0, 16_384.0) as usize;
-            lines.grid = visible_grid(s, view, visible_columns).into_iter().map(|at| x_of(s, tl, at)).collect();
+            lines.grid =
+                visible_grid(s, view, visible_columns).into_iter().filter(|at| bars.binary_search(at).is_err()).map(|at| x_of(s, tl, at)).collect();
         }
         lines.positions.extend(lines.bars.iter().chain(&lines.grid).copied());
         lines.positions.sort_unstable_by(f32::total_cmp);
@@ -63,7 +64,7 @@ impl GridLines {
     }
 
     /// Draw the grid, cutting gaps where the topmost clip paints a waveform.
-    pub(super) fn draw(&self, painter: &egui::Painter, lane: Rect, clips: &[GridCoverage], style: Option<GridStyle>) {
+    pub(super) fn draw(&self, painter: &egui::Painter, lane: Rect, clips: &[GridCoverage], style: Option<GridStyle>, backdrop: Color32) {
         let t = Tokens::current();
         let layers = [(&self.bars, t.bar_line, true), (&self.grid, t.grid_line, false)];
         for (positions, color, bar) in layers {
@@ -75,7 +76,17 @@ impl GridLines {
                     (style.subdivision_color, style.subdivisions, style.subdivision_width)
                 };
                 let ink = color.map_or(veil, |c| Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), veil.a()));
-                Stroke::new(width, ink.gamma_multiply(opacity))
+                let scaled = ink.gamma_multiply(opacity);
+                // If the timeline tint and line nearly match, use the stronger neutral at the chosen opacity.
+                let visible = crate::theme::composite(scaled, backdrop);
+                let strongest = if crate::theme::contrast_ratio(Color32::BLACK, backdrop) >= crate::theme::contrast_ratio(Color32::WHITE, backdrop) {
+                    Color32::BLACK
+                } else {
+                    Color32::WHITE
+                };
+                let minimum = strongest.gamma_multiply(0.5 * opacity);
+                let ink = if crate::theme::contrast_ratio(visible, backdrop) < 1.04 { minimum } else { scaled };
+                Stroke::new(width, ink)
             });
             if stroke.is_empty() {
                 continue;
@@ -866,8 +877,8 @@ fn draw_midi_notes(
         }
         let strength = f32::from(n.velocity) / 127.0;
         let vcol = if let Some(body) = customized_body {
-            let alpha = if selected { 0.8 + 0.2 * strength } else { 0.65 + 0.35 * strength };
-            crate::waveform_appearance::ensure_contrast(body.lerp_to_gamma(wave, alpha), body)
+            let opacity = if selected { 0.9 + 0.1 * strength } else { 0.7 + 0.3 * strength };
+            crate::waveform_appearance::ensure_contrast(wave, body).gamma_multiply(opacity)
         } else if selected {
             Color32::from_rgb(16, 16, 16)
         } else if crate::theme::is_light() {

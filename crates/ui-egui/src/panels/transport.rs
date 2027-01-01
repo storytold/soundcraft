@@ -18,17 +18,19 @@ pub(super) fn transport_window(app: &mut SoundApp, ctx: &egui::Context) {
     }
     let t = Tokens::current();
     let palette = app.ui.theme_adjustments.toolbar_palette();
-    let window = egui::Window::new(crate::localization::text("Transport"))
+    let brightness = app.surface_brightness().toolbar;
+    let style = ctx.style();
+    let window_fill = crate::look::shade_surface(style.visuals.window_fill(), brightness);
+    let window_ink = crate::waveform_appearance::ensure_contrast(style.visuals.text_color(), window_fill);
+    let title = egui::RichText::new(crate::localization::text("Transport"));
+    let title = if brightness == 0 { title } else { title.color(window_ink) };
+    let window = egui::Window::new(title)
         .id(egui::Id::unique("Transport"))
         .open(&mut open)
         .resizable(false)
         .default_pos(pos2(400.0, 500.0))
         // The bars fill the window's width: room for the options on one line in English.
         .default_width(364.0);
-    let brightness = app.ui.theme_adjustments.surfaces().toolbar;
-    let theme = if crate::theme::is_light() { egui::Theme::Light } else { egui::Theme::Dark };
-    let style = ctx.style_of(theme);
-    let window_fill = crate::look::shade_surface(style.visuals.window_fill(), brightness);
     let window = if brightness == 0 { window } else { window.frame(egui::Frame::window(&style).fill(window_fill)) };
     let shown = window.show(ctx, |ui| {
         let display_ink = if brightness == 0 {
@@ -37,8 +39,7 @@ pub(super) fn transport_window(app: &mut SoundApp, ctx: &egui::Context) {
             crate::waveform_appearance::ensure_contrast(palette.ink_on(t.counter_text, window_fill), window_fill)
         };
         if brightness != 0 {
-            let ink = crate::waveform_appearance::ensure_contrast(ui.visuals().text_color(), window_fill);
-            ui.visuals_mut().override_text_color = Some(ink);
+            ui.visuals_mut().override_text_color = Some(window_ink);
         }
         let flags = &app.engine.session().edit.flags;
         let flags: std::collections::BTreeSet<String> = flags.iter().filter(|f| !f.starts_with(soundcraft_mix::SETTLED_FLAG)).cloned().collect();
@@ -209,8 +210,10 @@ fn roll_field(app: &mut SoundApp, ui: &mut Ui, roll: Roll) {
     let mut text = entry.text.clone();
     let mut field = egui::TextEdit::singleline(&mut text).id(id).font(mono(11.0)).desired_width(96.0);
     let palette = app.ui.theme_adjustments.toolbar_palette();
-    if palette != crate::look::DisplayPalette::default() {
-        field = field.text_color(palette.ink_on(Tokens::current().counter_text, ui.visuals().extreme_bg_color));
+    if palette != crate::look::DisplayPalette::default() || app.surface_brightness().toolbar != 0 {
+        let fill = ui.visuals().text_edit_bg_color();
+        let ink = palette.ink_on(Tokens::current().counter_text, fill);
+        field = field.text_color(crate::waveform_appearance::ensure_contrast(ink, fill));
     }
     let mut out = field.show(ui);
     let resp = crate::widgets::named_text_field(out.response.response.clone(), crate::localization::text(roll.label()));

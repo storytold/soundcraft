@@ -128,13 +128,16 @@ fn stop_at(stops: &[Stop], p: egui::Pos2) -> Option<&Stop> {
 
 pub(super) fn key_ruler(app: &mut SoundApp, ui: &mut Ui, painter: &egui::Painter, s: &Session, place: &RulerRow) {
     let RulerRow { tl, row, .. } = *place;
-    painter.rect_filled(row, 0.0, crate::look::shade_surface(ROW, app.ui.theme_adjustments.surfaces().ruler));
+    let brightness = app.surface_brightness().ruler;
+    let fill = crate::look::shade_surface(ROW, brightness);
+    let ink_on_row = |ink| super::rulers::ruler_ink(ink, fill, brightness);
+    painter.rect_filled(row, 0.0, fill);
     let stops = stops(painter, s, place);
     for stop in &stops {
         let Some(area) = stop.area else { continue };
         let x = x_of(s, tl, stop.at);
         if stop.stored {
-            painter.line_segment([pos2(x, row.min.y + 2.0), pos2(x, row.max.y - 2.0)], Stroke::new(2.0, LINE));
+            painter.line_segment([pos2(x, row.min.y + 2.0), pos2(x, row.max.y - 2.0)], Stroke::new(2.0, ink_on_row(LINE)));
         }
         let ink = if stop.stored { INK } else { START_INK };
         painter.with_clip_rect(area).text(
@@ -142,7 +145,7 @@ pub(super) fn key_ruler(app: &mut SoundApp, ui: &mut Ui, painter: &egui::Painter
             Align2::LEFT_CENTER,
             &stop.name,
             bold(super::rulers::RULER_FONT),
-            ink,
+            ink_on_row(ink),
         );
     }
     // The pointer only: the keyboard stops at each key below, not at the bare ruler.

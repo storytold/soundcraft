@@ -1009,7 +1009,7 @@ fn insert_list_section(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, y: f3
     let rows = cx.list.rows;
     let sec = Rect::from_min_size(pos2(cx.x0, y), vec2(cx.inner_w, 16.0 + rows as f32 * SLOT_PITCH));
     let t = Tokens::current();
-    let fill = app.ui.theme_adjustments.insert_send_background(t.strip_section, crate::theme::rgb(cx.track.color));
+    let fill = app.insert_send_background(t.strip_section, crate::theme::rgb(cx.track.color));
     let background = (fill != t.strip_section).then_some(fill);
     inset(ui.painter(), sec, fill);
     let top = sec.min.y + 15.0;
@@ -1033,7 +1033,7 @@ fn insert_list_section(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, y: f3
 fn slot_sections(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, mut y: f32) -> f32 {
     let StripCtx { track, narrow, x0, inner_w, .. } = *cx;
     let t = Tokens::current();
-    let fill = app.ui.theme_adjustments.insert_send_background(t.strip_section, crate::theme::rgb(track.color));
+    let fill = app.insert_send_background(t.strip_section, crate::theme::rgb(track.color));
     let background = (fill != t.strip_section).then_some(fill);
     let ink = if fill == t.strip_section { t.section_label } else { t.text_on(fill) };
     if cx.list.rows > 0 {

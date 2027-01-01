@@ -270,7 +270,7 @@ pub(crate) fn insert_list(app: &mut SoundApp, ui: &mut Ui, track: &Track, place:
         ui.painter().rect_filled(
             thumb.intersect(place.bar),
             1.0,
-            t.scroll_thumb(if super::slots::in_edit_column(&ui) { t.column_bg } else { t.strip_section }, false),
+            t.scroll_thumb(place.background.unwrap_or_else(|| if super::slots::in_edit_column(&ui) { t.column_bg } else { t.strip_section }), false),
         );
     }
     let drawn = Drawn { first, scrolls: scrolls && ui.input(|i| i.modifiers.is_none()) };

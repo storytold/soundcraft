@@ -279,16 +279,18 @@ pub(crate) fn insert_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, slot: 
         });
         w
     });
+    let mut dot_face = t.slot_face;
     match &ins {
         None => empty_slot(ui, r, enabled && resp.hovered(), Mark::Dot, background),
         Some(i) => {
             let faces = if i.bypass || held.is_some() { t.slot_bypassed } else { t.slot_face }.map(|f| dimmed(f, t.slot_empty, enabled));
             let color = if enabled { t.text } else { t.text_dim };
             let (faces, color) = if enabled && i.active && !i.bypass {
-                brighten_active_slot(faces, color, app.ui.theme_adjustments.surfaces().active_slots)
+                brighten_active_slot(faces, color, app.surface_brightness().active_slots)
             } else {
                 (faces, color)
             };
+            dot_face = faces;
             slot_face(ui.painter(), r, faces, Mark::Dot, (name, !i.active), color, None);
         }
     }
@@ -410,6 +412,10 @@ pub(crate) fn insert_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, slot: 
     crate::plugin_browser::drop_target(app, ui, &resp, crate::plugin_browser::DropTarget::Insert(id, slot));
     if let Some(dot) = dot {
         // Keys let go of before the button still make a press a bypass gesture's, not the dot's.
+        if dot.has_focus() {
+            let ink = dot_focus_colour(t.text, dot_face);
+            ui.painter().rect_stroke(dot.rect.shrink(0.5), 1.0, Stroke::new(1.5, ink), egui::StrokeKind::Inside);
+        }
         dot_list(app, ui, id, slot, &dot, dot_clicked && !command && !bypass_owns_click && !mouse_gesture_owns_press(ui.ctx()));
     }
 }
@@ -452,9 +458,6 @@ fn insert_dot(ui: &mut Ui, track: &Track, slot: usize, r: Rect, enabled: bool) -
 /// The dot's focus ring, its hover text and its plugin list, which `open` toggles.
 fn dot_list(app: &mut SoundApp, ui: &mut Ui, id: soundcraft_model::TrackId, slot: usize, dot: &egui::Response, open: bool) {
     crate::plugin_windows::slot_drawn(app, (id, slot), dot);
-    if dot.has_focus() {
-        ui.painter().rect_stroke(dot.rect.shrink(0.5), 1.0, Stroke::new(1.5, dot_focus_colour(&Tokens::current())), egui::StrokeKind::Inside);
-    }
     let dot = dot.clone().on_hover_text(crate::localization::text("Click to replace the plugin"));
     let popup = egui::Popup::menu(&dot).open_memory(open.then_some(egui::SetOpenCommand::Toggle));
     let popup = popup.close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
@@ -466,8 +469,15 @@ fn dot_list(app: &mut SoundApp, ui: &mut Ui, id: soundcraft_model::TrackId, slot
 
 /// The dot's focus ring: the slot name's colour, which stands out from a used slot's face, active
 /// or bypassed, in either theme (the accent doesn't on the dark theme's grey and blue faces).
-fn dot_focus_colour(t: &Tokens) -> Color32 {
-    t.text
+fn dot_focus_colour(ink: Color32, faces: [Color32; 2]) -> Color32 {
+    let contrast = |ink| faces.map(|face| crate::theme::contrast_ratio(ink, face)).into_iter().fold(f32::INFINITY, f32::min);
+    if contrast(ink) >= 3.0 {
+        ink
+    } else if contrast(Color32::BLACK) >= contrast(Color32::WHITE) {
+        Color32::BLACK
+    } else {
+        Color32::WHITE
+    }
 }
 
 /// The tooltip of a used insert slot: every way to open it, change it and bypass it, and inserting
@@ -866,10 +876,15 @@ mod tests {
     #[test]
     fn the_dots_focus_ring_stands_out_on_every_used_slot_face() {
         for (name, t) in [("dark", Tokens::DARK), ("light", Tokens::LIGHT)] {
-            let ring = dot_focus_colour(&t);
-            for face in t.slot_face.iter().chain(&t.slot_bypassed) {
-                let ratio = contrast(ring, *face);
-                assert!(ratio >= 3.0, "{name}: focus ring {ring:?} on {face:?} is only {ratio:.2}:1");
+            for faces in [t.slot_face, t.slot_bypassed] {
+                for brightness in [-100, 0, 100] {
+                    let (faces, _) = super::brighten_active_slot(faces, t.text, brightness);
+                    let ring = dot_focus_colour(t.text, faces);
+                    for face in faces {
+                        let ratio = contrast(ring, face);
+                        assert!(ratio >= 3.0, "{name}: focus ring {ring:?} on {face:?} is only {ratio:.2}:1");
+                    }
+                }
             }
         }
     }

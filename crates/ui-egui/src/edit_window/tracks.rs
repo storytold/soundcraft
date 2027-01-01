@@ -370,7 +370,7 @@ pub(super) fn track_row(app: &mut SoundApp, ui: &mut Ui, id: TrackId, row: Rect,
     } else {
         (t.track_head, t.playlist_bg)
     };
-    let head_bg = crate::look::shade_surface(head_bg, app.ui.theme_adjustments.surfaces().tcp);
+    let head_bg = crate::look::shade_surface(head_bg, app.surface_brightness().tcp);
     let values = app.ui.waveform_appearance.appearance();
     let lane_bg = values.map_or(lane_bg, |values| {
         let base = if values.folder_tint_only() { if selected { t.playlist_alt } else { t.playlist_bg } } else { lane_bg };
@@ -459,7 +459,7 @@ pub(super) fn track_row(app: &mut SoundApp, ui: &mut Ui, id: TrackId, row: Rect,
     }
     // Shown grid lines go over the clips; otherwise the bar lines stay behind them.
     if !s.edit.grid_lines {
-        grid.draw(&painter, lane, &[], grid_style);
+        grid.draw(&painter, lane, &[], grid_style, lane_bg);
     }
     let view = Range::new(sample_at(&s, tl, tl.min.x), sample_at(&s, tl, tl.max.x));
     if let Some((preview, preview_view)) = &folder {
@@ -519,7 +519,7 @@ pub(super) fn track_row(app: &mut SoundApp, ui: &mut Ui, id: TrackId, row: Rect,
         }
     }
     if s.edit.grid_lines {
-        grid.draw(&painter, lane, &grid_coverage, grid_style);
+        grid.draw(&painter, lane, &grid_coverage, grid_style, lane_bg);
     }
     if let Some(p) = super::automation::shown_automation(track) {
         let stroke = match &app.gesture {
@@ -697,7 +697,7 @@ fn playlist_lanes(app: &mut SoundApp, ui: &mut Ui, track: &Track, row: Rect, mai
             super::clips::describe_settled_clip(&clip_lane, ui, clip_list, Some(&pl.name), c);
         }
         if s.edit.grid_lines && grid_style.is_some() {
-            grid.draw(&painter, lane, &coverage, grid_style);
+            grid.draw(&painter, lane, &coverage, grid_style, backdrop);
         }
         if let Some(span) = span {
             draw_selection_edge(&painter, &t, lane, span);

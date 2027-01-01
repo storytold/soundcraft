@@ -138,7 +138,7 @@ pub use strip_silence::strip_silence_scan;
 pub use tab::tab_stop_ahead;
 pub use track::{can_merge_to_stereo, duplicate_group_name, group_show_only_available, group_show_only_changes, groups_suspended};
 pub use track_bounce::{TrackBounceJob, track_bounce_job};
-pub use view::shows_sub_counter;
+pub use view::{MAX_SPP, MIN_SPP, shows_sub_counter};
 
 pub type Run = fn(&mut Engine, &Value) -> Result<Value>;
 /// How a registered command executes: immediately, or split into prepare + background write for native clip exports.

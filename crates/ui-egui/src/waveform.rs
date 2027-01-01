@@ -253,9 +253,15 @@ fn streamed(canvas: Canvas<'_>, clip: &Clip, st: &Arc<soundcraft_mix::StreamedAu
     let Canvas { painter, s, tl } = canvas;
     let Some(g) = Grid::for_wave(painter, s, tl, body, paint.style) else { return };
     let timing = Timing::of(clip);
-    // A sample more each way, for the line at the sample level.
     let (start, cols) = peak_columns(timing, &g, paint.style, s.edit.flag("waveform.power"));
-    let (from, to) = (start - 1.0, start + cols.count as f64 * cols.step + cols.overlap + 2.0);
+    let (from, to) = (start.floor(), (start + cols.count as f64 * cols.step + cols.overlap).ceil());
+    // The sample-level line also draws one neighbour past each visible edge.
+    let (from, to) = if cols.step <= 1.0 {
+        let (first, last) = timing.on_screen(&g);
+        (from.min(first as f64), to.max(last as f64))
+    } else {
+        (from, to)
+    };
     let detail = detail::Detail::gather(painter.ctx(), st, g.spp / timing.stretch, from, to);
     let overviews = st.overview().iter().zip(st.power());
     for (ch, ((ranges, power), band)) in overviews.zip(bands(body, channels.min(st.channels()).max(1))).enumerate() {

@@ -25,14 +25,17 @@ pub(crate) fn smooth_columns(spans: &mut [Span], samples_per_pixel: f64) {
     }
 }
 
+/// The highest sample density at which a custom peak window can be wider than the original.
+pub(crate) const WIDE_WINDOW_END: u32 = 512;
+
 fn middle_zoom(step: f64) -> f32 {
-    smoothstep(1.0, 3.0, step) * (1.0 - smoothstep(128.0, 512.0, step))
+    smoothstep(1.0, 3.0, step) * (1.0 - smoothstep(128.0, f64::from(WIDE_WINDOW_END), step))
 }
 
 /// Widen the source interval, keeping the peak values and the one-column output resolution.
 /// This suppresses false amplitude beats from cycles that barely fit in a few screen pixels.
 pub(crate) fn peak_window(step: f64, ordinary: f64, pixels: f32) -> f64 {
-    ordinary + (f64::from(pixels) * step - ordinary).max(0.0) * f64::from(middle_zoom(step))
+    ordinary + (f64::from(pixels.clamp(1.0, super::MAX_PEAK_WINDOW_PIXELS as f32)) * step - ordinary).max(0.0) * f64::from(middle_zoom(step))
 }
 
 fn mix((lo, hi): (f32, f32), (other_lo, other_hi): (f32, f32), fraction: f32) -> (f32, f32) {

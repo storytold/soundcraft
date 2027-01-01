@@ -476,7 +476,7 @@ fn every_track_comments_field_is_named_for_its_track() {
         move |ui, app: &mut SoundApp| {
             for (i, track) in tracks.iter().enumerate() {
                 let r = Rect::from_min_size(pos2(i as f32 * 200.0, 0.0), vec2(180.0, 80.0));
-                header_column(app, ui, track, "comments", r);
+                header_column(app, ui, track, "comments", r, Tokens::current().track_head);
             }
         },
         app,
@@ -495,7 +495,7 @@ fn the_comments_box_shows_only_while_it_is_edited() {
     let mut h = Harness::new_ui_state(
         move |ui, app: &mut SoundApp| {
             let track = app.engine.session().tracks[0].clone();
-            header_column(app, ui, &track, "comments", r);
+            header_column(app, ui, &track, "comments", r, Tokens::current().track_head);
         },
         app,
     );
@@ -517,7 +517,7 @@ fn a_text_pasted_into_the_comments_column_ends_where_a_comment_does() {
     let mut h = Harness::new_ui_state(
         |ui, app: &mut SoundApp| {
             let track = app.engine.session().tracks[0].clone();
-            header_column(app, ui, &track, "comments", Rect::from_min_size(pos2(0.0, 0.0), vec2(180.0, 80.0)));
+            header_column(app, ui, &track, "comments", Rect::from_min_size(pos2(0.0, 0.0), vec2(180.0, 80.0)), Tokens::current().track_head);
         },
         app,
     );

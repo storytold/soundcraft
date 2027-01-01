@@ -447,7 +447,7 @@ fn name_plate(app: &mut SoundApp, ui: &mut Ui, track: &Track, head: Rect, cells:
         (false, true) => t.text_dim,
         _ => name_color,
     };
-    let name_color = if !selected && app.ui.theme_adjustments.surfaces().tcp != 0 {
+    let name_color = if !selected && app.surface_brightness().tcp != 0 {
         let background = if track.is_folder() { shade(head_bg, FOLDER_TAB_LIGHTEN) } else { head_bg };
         crate::waveform_appearance::ensure_contrast(name_color, background)
     } else {
@@ -1100,7 +1100,7 @@ fn comments_column(app: &mut SoundApp, ui: &mut Ui, track: &Track, r: Rect) {
 fn io_column(app: &mut SoundApp, ui: &mut Ui, track: &Track, r: Rect) {
     let t = Tokens::current();
     let id = track.id;
-    let fill = crate::look::shade_surface(t.column_bg, app.ui.theme_adjustments.surfaces().tcp);
+    let fill = crate::look::shade_surface(t.column_bg, app.surface_brightness().tcp);
     ui.painter().rect_filled(r, 0.0, fill);
     let ui = column_ui(ui, "io", r);
     // Screen coordinates can measure slightly short during fractional scrolling.
@@ -1219,6 +1219,7 @@ fn io_column(app: &mut SoundApp, ui: &mut Ui, track: &Track, r: Rect) {
             &format!("{} volume", track.name),
             &vol_text,
             crate::localization::text("Volume: hold for a fader, drag to adjust, double-click for the value popup, Alt-click for 0 dB"),
+            palette.color(t.readouts.hover),
         );
         let pan_resp = pannable.then(|| {
             readout_button(
@@ -1228,13 +1229,14 @@ fn io_column(app: &mut SoundApp, ui: &mut Ui, track: &Track, r: Rect) {
                 &format!("{} pan", track.name),
                 &pan,
                 "Pan: click for sliders, Alt-click to reset",
+                palette.color(t.readouts.hover),
             )
         });
         let alt = ui.input(|i| i.modifiers.alt);
-        if vol.clicked() && alt && (display_db.abs() > f32::EPSILON || m.volume_db.abs() > f32::EPSILON) {
+        if vol.0.clicked() && alt && (display_db.abs() > f32::EPSILON || m.volume_db.abs() > f32::EPSILON) {
             crate::mix_window::commit_volume(app, id, 0.0);
         }
-        if let Some(resp) = &pan_resp
+        if let Some((resp, _)) = &pan_resp
             && resp.clicked()
             && alt
         {
@@ -1247,13 +1249,24 @@ fn io_column(app: &mut SoundApp, ui: &mut Ui, track: &Track, r: Rect) {
         } else {
             ("pan", pan.as_str())
         };
-        for (y, (left, right)) in [(7.5, ("vol", vol_text.as_str())), (22.0_f32.min(vr.height() - 6.0), pan_texts)] {
+        let readout_ink = |highlighted| {
+            if highlighted && palette != crate::look::DisplayPalette::default() {
+                palette.ink_on(t.readouts.text, palette.color(t.readouts.hover))
+            } else {
+                ink
+            }
+        };
+        for (y, (left, right), highlighted) in [
+            (7.5, ("vol", vol_text.as_str()), vol.1),
+            (22.0_f32.min(vr.height() - 6.0), pan_texts, pan_resp.as_ref().is_some_and(|(_, highlighted)| *highlighted)),
+        ] {
+            let ink = readout_ink(highlighted);
             ui.painter().text(pos2(vr.min.x + 7.0, vr.min.y + y), Align2::LEFT_CENTER, left, bold(10.0), ink);
             ui.painter().text(pos2(vr.max.x - 6.5, vr.min.y + y), Align2::RIGHT_CENTER, right, bold(10.0), ink);
         }
         ui.painter().hline(vr.min.x + 7.0..=vr.max.x - 6.0, vr.min.y + 14.5, Stroke::new(1.0, t.readouts.rule));
-        volume_readout_fader(app, &ui, &vol, track, alt);
-        if let Some(resp) = &pan_resp {
+        volume_readout_fader(app, &ui, &vol.0, track, alt);
+        if let Some((resp, _)) = &pan_resp {
             readout_popup(resp, !alt).show(|ui| pan_sliders(app, ui, track));
         }
     }
@@ -1333,14 +1346,18 @@ fn a_route_name_that_fits_its_box_is_painted_whole() {
 
 /// A readout row of the I/O column as a button, named `name` (the track's, so two tracks showing the same value differ) and its value. It lights up under the pointer, with the keyboard focus or while its popup is open,
 /// and paints nothing otherwise, so an untouched column looks the same as before.
-fn readout_button(ui: &Ui, r: Rect, id: egui::Id, name: &str, value: &str, tip: &str) -> egui::Response {
+fn readout_button(ui: &Ui, r: Rect, id: egui::Id, name: &str, value: &str, tip: &str, hover: Color32) -> (egui::Response, bool) {
     let resp = ui.interact(r, id, Sense::click()).on_hover_text(tip).on_hover_cursor(egui::CursorIcon::PointingHand);
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, format!("{name} {value}")));
-    if resp.hovered() || resp.has_focus() || egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&resp)) {
-        ui.painter().rect_filled(r, 1.5, Tokens::current().readouts.hover);
+    let highlighted = resp.hovered()
+        || resp.has_focus()
+        || resp.is_pointer_button_down_on()
+        || egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&resp));
+    if highlighted {
+        ui.painter().rect_filled(r, 1.5, hover);
     }
     show_focus(ui.painter(), r, &resp);
-    resp
+    (resp, highlighted)
 }
 
 /// The popup of a readout button, to its right so it doesn't hide the tracks below. An Alt-click
@@ -1613,7 +1630,7 @@ fn slot_rows(height: f32) -> usize {
 pub(super) fn insert_list_columns(app: &mut SoundApp, ui: &mut Ui, track: &Track, cols: usize, r: Rect, head_bg: Color32) {
     let t = Tokens::current();
     let tint = head_bg.lerp_to_gamma(crate::theme::rgb(track.color), 0.65);
-    let fill = app.ui.theme_adjustments.insert_send_background(t.column_bg, tint);
+    let fill = app.insert_send_background(t.column_bg, tint);
     let background = (fill != t.column_bg).then_some(fill);
     ui.painter().rect_filled(r, 0.0, fill);
     // What the height allows decides between cells and squares; the cap on the rows comes after.
@@ -1642,10 +1659,10 @@ pub(super) fn insert_list_columns(app: &mut SoundApp, ui: &mut Ui, track: &Track
 fn plugin_column(app: &mut SoundApp, ui: &mut Ui, track: &Track, col: &str, r: Rect, head_bg: Color32) {
     let t = Tokens::current();
     let fill = if col == "instruments" {
-        crate::look::shade_surface(t.column_bg, app.ui.theme_adjustments.surfaces().tcp)
+        crate::look::shade_surface(t.column_bg, app.surface_brightness().tcp)
     } else {
         let tint = head_bg.lerp_to_gamma(crate::theme::rgb(track.color), 0.65);
-        app.ui.theme_adjustments.insert_send_background(t.column_bg, tint)
+        app.insert_send_background(t.column_bg, tint)
     };
     ui.painter().rect_filled(r, 0.0, fill);
     let rows = slot_rows(r.height());

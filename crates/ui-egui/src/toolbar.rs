@@ -107,7 +107,7 @@ fn paint_label(p: &Painter, at: egui::Pos2, text: &str, size: f32, room: f32, in
 pub fn show(app: &mut SoundApp, ui: &mut Ui) {
     let t = Tokens::current();
     let full = ui.max_rect();
-    ui.painter().rect_filled(full, 0.0, crate::look::shade_surface(t.toolbar_bg, app.ui.theme_adjustments.surfaces().toolbar));
+    ui.painter().rect_filled(full, 0.0, crate::look::shade_surface(t.toolbar_bg, app.surface_brightness().toolbar));
     // craft-ui's tool bar: the toolbar role and name, and a row too long for the window scrolls under an overlay bar.
     use craft_ui::bars::{Bar, BarKind};
     use craft_ui::contract::ShowContainer as _;

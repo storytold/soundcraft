@@ -121,7 +121,7 @@ fn body(app: &mut SoundApp, ui: &mut egui::Ui) {
             .inner
         });
         let (cancel, reset) = modal.inner;
-        if reset || cancel || modal.should_close() {
+        if reset || cancel || crate::framework::take_escape(ui.ctx()) || modal.should_close() {
             app.extra.look.reset_all_focus = None;
             ui.memory_mut(|m| m.request_focus(focus));
         }

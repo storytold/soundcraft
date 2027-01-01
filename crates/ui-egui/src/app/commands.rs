@@ -809,7 +809,12 @@ impl SoundApp {
         let tool_before = (id == "midi.editor_tool").then(|| soundcraft_engine::cmd::MidiEditorTool::current(self.engine.session()));
         #[cfg(any(unix, windows))]
         let sources_before = self.engine.session().sources.len();
-        match self.execute_with_zoom_granularity(id, &params) {
+        let result = if self.remote_request && id == "view.zoom_by" {
+            self.engine.execute(id, &params)
+        } else {
+            self.execute_with_zoom_granularity(id, &params)
+        };
+        match result {
             Ok(mut v) => {
                 self.clear_command_error(id);
                 self.hand_off_audition(id, &mut v);

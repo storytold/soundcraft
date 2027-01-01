@@ -23,9 +23,19 @@ const POINTER_END: f32 = 136.5;
 /// The joined keys, with the line around them.
 const KEYS: Rect = Rect::from_min_max(pos2(252.0, 53.0), pos2(331.0, 69.0));
 
+fn counter_tokens(app: &SoundApp) -> Tokens {
+    let mut t = Tokens::current();
+    let palette = app.ui.theme_adjustments.toolbar_palette();
+    (t.counter_text, t.counter_bg) = palette.pair(t.counter_text, t.counter_bg);
+    t.counter_label = palette.ink_on(t.counter_label, t.counter_bg);
+    t.counter_rule = palette.ink_on(t.counter_rule, t.counter_bg);
+    t.counter_border = palette.ink_on(t.counter_border, t.counter_bg);
+    t
+}
+
 /// Main and sub position counters with their format menus, the selection, and what is under the pointer.
 pub(super) fn counters(app: &mut SoundApp, ui: &mut Ui) {
-    let t = Tokens::current();
+    let t = counter_tokens(app);
     let (main_fmt, sub_fmt, sel) = {
         let e = &app.engine.session().edit;
         (e.main_counter, e.sub_counter.filter(|_| shows_sub_counter(e)), e.selection)
@@ -80,7 +90,7 @@ pub(super) fn counters(app: &mut SoundApp, ui: &mut Ui) {
 /// The bottom row up to the keys: where the pointer is over the tracks, or the sub counter, and how loud the clip under
 /// the pointer is there.
 fn pointer_row(app: &mut SoundApp, ui: &mut Ui, r: Rect, sub: Option<(TimeFormat, String)>, main_fmt: TimeFormat) {
-    let t = Tokens::current();
+    let t = counter_tokens(app);
     let y = r.min.y + BOTTOM;
     let under = under_pointer(app, ui);
     const NOTHING: &str = "–";

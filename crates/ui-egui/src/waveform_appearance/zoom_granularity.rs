@@ -117,6 +117,11 @@ impl ZoomGranularity {
             self.remainder = 0.0;
         }
         self.last_scale = Some(current);
+        use soundcraft_engine::cmd::{MAX_SPP, MIN_SPP};
+        if (current <= MIN_SPP && input > 1.0) || (current >= MAX_SPP && input < 1.0) {
+            self.remainder = 0.0;
+            return None;
+        }
         // Multiplicative input and its inverse cancel. Retain the fractional part of a step.
         self.remainder += input.ln() / step.ln();
         let whole = self.remainder.trunc();
@@ -166,6 +171,17 @@ impl SoundApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn outward_input_at_zoom_limits_does_not_consume_the_reverse_step() {
+        use soundcraft_engine::cmd::{MAX_SPP, MIN_SPP};
+        for (limit, direction) in [(MIN_SPP, 1.0), (MAX_SPP, -1.0)] {
+            let mut zoom = ZoomGranularity::default();
+            let step: f64 = 1.2;
+            assert!(zoom.stepped_factor(limit, step.powf(direction * 0.5), step).is_none());
+            assert!(zoom.stepped_factor(limit, step.powf(-direction * 1.1), step).is_some());
+        }
+    }
+
     #[test]
     fn navigation_steps_keep_axes_independent() {
         let mut z = ZoomGranularity::default();

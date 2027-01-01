@@ -102,7 +102,7 @@ pub(crate) fn send_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, slot: us
             let faces = t.slot_face.map(|f| dimmed(f, t.slot_empty, enabled));
             let color = dimmed(if muted { t.muted_send } else { t.text }, t.text_dim, enabled);
             let (faces, color) =
-                if enabled && !muted { brighten_active_slot(faces, color, app.ui.theme_adjustments.surfaces().active_slots) } else { (faces, color) };
+                if enabled && !muted { brighten_active_slot(faces, color, app.surface_brightness().active_slots) } else { (faces, color) };
             used_slot(ui.painter(), r, faces, mark, &name, color, Some(level));
             let shown = app.ui.send_window == Some((id, slot));
             let level_sense = if enabled { Sense::click_and_drag() } else { Sense::hover() };
