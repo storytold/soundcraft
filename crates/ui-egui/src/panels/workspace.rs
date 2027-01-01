@@ -12,6 +12,7 @@ mod thumbs;
 
 use super::windows::WorkspaceListing;
 use crate::SoundApp;
+#[cfg(not(target_arch = "wasm32"))]
 use crate::controls::EditorUi as _;
 use crate::localization::text;
 use crate::theme::Tokens;
