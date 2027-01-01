@@ -10915,8 +10915,8 @@ fn an_applied_base_the_copy_cannot_serialize_is_unread() {
     let mut reader = callback::capture_reader(plugin, 48_000., 2).unwrap();
     let mode = plugin.info().params.iter().position(|p| p.id == "3").unwrap();
     plugin.publish_automation_base(mode, Some(1.0));
-    let mut expected = data.clone();
-    expected[8..].copy_from_slice(&1.0_f64.to_le_bytes());
+    // The fixture's Mode B saves half the gain it plays.
+    let expected: Vec<u8> = [0.75, 1.0].into_iter().flat_map(f64::to_le_bytes).collect();
     assert_eq!(reader.save_base_state(), Some(expected), "Mode B can be applied and serialized");
     plugin.publish_automation_base(mode, Some(2.0));
     assert_eq!(reader.save_base_state(), None, "the copy accepts Mode C but refuses to save it");
