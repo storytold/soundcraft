@@ -84,7 +84,7 @@ pub fn enable_for_cli(exe: PathBuf, cache: Option<PathBuf>) {
     let _ = CONFIG.set(Config { exe, confirm_first_load: cache.is_some(), cache });
 }
 
-pub(crate) fn enabled() -> bool {
+pub fn enabled() -> bool {
     CONFIG.get().is_some()
 }
 
@@ -158,7 +158,7 @@ pub(crate) fn stop_helpers() {
 static DONE: AtomicUsize = AtomicUsize::new(0);
 static TOTAL: AtomicUsize = AtomicUsize::new(0);
 
-pub(crate) fn progress() -> (usize, usize) {
+pub fn progress() -> (usize, usize) {
     (DONE.load(Ordering::Relaxed), TOTAL.load(Ordering::Relaxed))
 }
 

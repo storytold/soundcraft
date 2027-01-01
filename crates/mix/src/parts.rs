@@ -16,6 +16,7 @@ use super::lfe::LfeFeeds;
 use super::midi::sample_source;
 use super::routing::{FolderSolo, processing_order, structure_fingerprint};
 use super::send_automation::SignalAge;
+use super::settled::LiveValues;
 use super::strip::{AheadLine, BusBuf, DelayLine, PluginSlot, SendLines, SlotRoom, Strip, strip_channels};
 use super::{MAX_CHANNELS, MixEngine, Overlaps, SampleSource, StripMeter, main_channels, send_room};
 use soundcraft_model::{Bus, BusId, Insert, Session, SourceAudio, Track, TrackId};
@@ -150,8 +151,10 @@ impl Offered {
         self.take(|p| &mut p.slots, |(track, i, slot)| (*track, *i, slot.ch) == (t, idx, ch) && slot.id == id).map(|(_, _, slot)| slot)
     }
 
-    pub(crate) fn room(&mut self, t: TrackId, idx: usize, id: &str) -> Option<SlotRoom> {
-        self.take(|p| &mut p.rooms, |(track, i, room)| (*track, *i) == (t, idx) && room.id == id).map(|(_, _, room)| room)
+    /// The room made for the instance with these `values`: it knows what that one has.
+    pub(crate) fn room(&mut self, t: TrackId, idx: usize, id: &str, values: Option<&Arc<LiveValues>>) -> Option<SlotRoom> {
+        let same = |room: &SlotRoom| room.id == id && room.values.as_ref().map(Arc::as_ptr) == values.map(Arc::as_ptr);
+        self.take(|p| &mut p.rooms, |(track, i, room)| (*track, *i) == (t, idx) && same(room)).map(|(_, _, room)| room)
     }
 
     pub(crate) fn strip(&mut self, t: TrackId) -> Option<(Strip, StripMeter)> {
@@ -616,7 +619,10 @@ impl PartsMaker {
             strips,
             busses,
             slots,
-            rooms: hosted.iter().filter_map(|p| Some((p.track, p.slot, SlotRoom::new(insert_for(s, p)?, p.plugin.as_ref())))).collect(),
+            rooms: hosted
+                .iter()
+                .filter_map(|p| Some((p.track, p.slot, SlotRoom::new(insert_for(s, p)?, p.plugin.as_ref(), p.values.clone()))))
+                .collect(),
             widths,
             clip_fx: new_clip_fx,
             clip_fx_placed: false,
