@@ -7421,6 +7421,29 @@ fn short_track_name_is_centered_and_long_name_is_shortened_and_centered() {
     assert!((first_center_x - (r0.min.x + 64.5)).abs() <= 0.1, "short name should be centered (center was at {first_center_x})");
 }
 
+/// #1969: the L and R boxes stay inside the ruler row and apart, beside their own lines, also at the
+/// row's edges and with inverted locators (L after R). A locator outside the row has none.
+#[test]
+fn locator_boxes_stay_in_the_ruler_and_apart() {
+    let row = Rect::from_min_max(pos2(0.0, 0.0), pos2(400.0, 17.0));
+    for (l, r) in [(100.0, 200.0), (150.0, 150.0), (200.0, 190.0), (0.0, 3.0), (400.0, 397.0), (0.0, 0.0), (400.0, 400.0)] {
+        let [Some(lb), Some(rb)] = locator_boxes(l, r, row) else { panic!("two boxes for L {l}, R {r}") };
+        assert!(row.contains_rect(lb) && row.contains_rect(rb), "boxes inside the row for L {l}, R {r}");
+        assert!(!lb.intersects(rb), "boxes apart for L {l}, R {r}");
+    }
+    let [Some(lb), Some(rb)] = locator_boxes(100.0, 200.0, row) else { panic!("two boxes in order") };
+    assert!(lb.max.x <= 100.0 && rb.min.x >= 200.0, "in order, L's box is left of L and R's right of R");
+    let [Some(lb), Some(rb)] = locator_boxes(200.0, 190.0, row) else { panic!("two boxes inverted") };
+    assert!(lb.min.x >= 200.0 && rb.max.x <= 190.0, "inverted, each box goes on its outer side");
+    for x in [-3.0, 403.0] {
+        let [lb, rb] = locator_boxes(x, 100.0, row);
+        assert!(lb.is_none() && rb.is_some(), "no L box for L out of view at {x}");
+        let [lb, rb] = locator_boxes(100.0, x, row);
+        assert!(lb.is_some() && rb.is_none(), "no R box for R out of view at {x}");
+    }
+    assert_eq!(locator_boxes(-3.0, 0.0, row)[1], locator_boxes(-100.0, 0.0, row)[1], "a hidden L takes no room from R");
+}
+
 /// On macOS a drag on the status bar moves the window, as the title bar does; a drag that starts on
 /// the dock tabs just above it does not.
 #[cfg(target_os = "macos")]

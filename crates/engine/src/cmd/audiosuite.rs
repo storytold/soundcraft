@@ -432,6 +432,10 @@ struct PluginJob<'a> {
 fn apply(job: &PluginJob<'_>, input: impl FnOnce(&mut RenderOut) -> Result<()>, out: &mut RenderOut) -> Result<()> {
     let Some(mut pl) = soundcraft_dsp::create(job.id) else { return Err(bad("audiosuite.process", format!("cannot create `{}`", job.id))) };
     pl.prepare(job.srf, 1024, job.channels);
+    let info = pl.info();
+    for p in info.params {
+        pl.set_param(p.id, info.start(p));
+    }
     for (k, v) in job.params {
         pl.set_param(k, *v);
     }

@@ -888,7 +888,6 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
             "Verbinde es erneut und nutze dann „Audiogerät neu verbinden“ unter Setup › Wiedergabe-Engine."
         }
         "Record" => "Aufnahme",
-        "Record (F12 or Cmd+Space)" => "Aufnahme (F12 oder Cmd+Leertaste)",
         "Record Enable" => "Aufnahmebereitschaft",
         "Record enable" => "Aufnahmebereitschaft",
         "Recorded {} clip(s)" => "{} Clip(s) aufgenommen",
