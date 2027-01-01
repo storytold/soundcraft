@@ -336,6 +336,8 @@ enum Cmd {
     /// Recording on or off. Switching it off carries the number of the pass that ends
     /// (`MidiFeed::end_pass`; 0: nobody waits for it), which the callback acknowledges.
     Recording(bool, u64),
+    /// The next `Recording(true, _)` starts a MIDI-only pass ([`Player::set_recording_midi_only`]).
+    MidiOnlyPass,
     /// The range a recording punches into ([`Player::set_punch`]).
     Punch(Option<Range>),
     /// The takes of busses a record pass fills ([`Player::record_busses`]).
@@ -1902,6 +1904,16 @@ impl Player {
         let mut side = self.side();
         side.seal_publication();
         let _ = self.tx.send(Cmd::Recording(on, 0));
+    }
+
+    /// Switch recording on for a pass that records MIDI only: the record-enabled audio tracks are
+    /// not recorded, so they keep playing their clips instead of hearing their input.
+    pub fn set_recording_midi_only(&self) {
+        self.shared.heard.begin_record();
+        let mut side = self.side();
+        side.seal_publication();
+        let _ = self.tx.send(Cmd::MidiOnlyPass);
+        let _ = self.tx.send(Cmd::Recording(true, 0));
     }
 
     /// Switch recording off at the end of record pass `pass` ([`midi::MidiFeed::end_pass`]). The

@@ -454,6 +454,10 @@ pub(crate) struct AudioState {
     /// ([`record::InputRing::clear`]).
     input_unread: bool,
     recording: bool,
+    /// The record pass records MIDI only ([`soundcraft_mix::MixEngine::midi_only`]).
+    midi_only: bool,
+    /// [`Cmd::MidiOnlyPass`] came: the next pass that starts is MIDI only.
+    next_midi_only: bool,
     /// The range the recording punches into ([`crate::Player::set_punch`]).
     punch: Option<Range>,
     /// The takes of busses the recording fills ([`crate::Player::record_busses`]).
@@ -693,6 +697,8 @@ impl AudioState {
             one_interface: false,
             input_unread: false,
             recording: false,
+            midi_only: false,
+            next_midi_only: false,
             punch: None,
             taps: None,
             tapped: (vec![vec![0.0; BLOCK]; MAX_CHANNELS], vec![0.0; BLOCK * MAX_CHANNELS]),
@@ -751,6 +757,7 @@ impl AudioState {
                     self.input = Some(r);
                     self.one_interface = direct;
                 }
+                Cmd::MidiOnlyPass => self.next_midi_only = true,
                 Cmd::Midi(f) => {
                     self.mix.midi_ports = Some(Arc::clone(f.ports()));
                     self.midi = Some(f);
@@ -802,6 +809,8 @@ impl AudioState {
                 }
                 Cmd::Recording(r, pass) => {
                     self.recording = r;
+                    // Only the pass `MidiOnlyPass` announced is MIDI only.
+                    self.midi_only = r && std::mem::take(&mut self.next_midi_only);
                     // A new pass, or none: the last pass's punch range no longer applies.
                     self.punch = None;
                     // The heard moment of the record start is latched as the pass begins: once
@@ -1674,6 +1683,7 @@ impl AudioState {
         self.due_midi(n);
         self.mix.monitor_only = !self.playing;
         self.mix.recording = self.recording;
+        self.mix.midi_only = self.midi_only;
         self.mix.direct_monitor_available = self.one_interface && self.shared.one_device.load(Ordering::Relaxed);
         // Loop Record needs the punch only for pre-roll. After a wrap a late bus still holds the end of the last round.
         self.mix.punch = self.punch.filter(|p| !self.wrapped || self.looped != Some(*p));

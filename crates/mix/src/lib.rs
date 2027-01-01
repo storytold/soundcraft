@@ -430,7 +430,8 @@ pub struct MixEngine {
     pub monitor_only: bool,
     /// Recording: plug-ins see a recording transport. Input-monitored tracks hear their input;
     /// record-armed tracks do too with Options > Monitor Input on Record-Enabled Tracks, and are
-    /// silent where they record with it off (see `punch`).
+    /// silent where they record with it off (see `punch`), except the audio tracks of a
+    /// [`Self::midi_only`] pass.
     pub recording: bool,
     /// Recording into this range (a punch with pre/post-roll). Record-armed tracks play their clips
     /// before and after it and never the take it replaces inside it: with Options > Monitor Input
@@ -440,6 +441,9 @@ pub struct MixEngine {
     /// naturally into the punch. `None`: they hear their input for the whole
     /// recording with the option on, and are silent with it off (input captured, never the old take).
     pub punch: Option<Range>,
+    /// The record pass records MIDI only (no audio track is punched in): record-armed audio tracks
+    /// play their clips as during playback instead of hearing their input.
+    pub midi_only: bool,
     /// Mix the metronome (Options > Click) into the output. Playback turns this on; offline renders
     /// (bounces, stems, exports) leave it off so the click is never printed into a file.
     pub metronome: bool,
@@ -637,6 +641,7 @@ impl MixEngine {
             audition_lost: false,
             monitor_only: false,
             recording: false,
+            midi_only: false,
             punch: None,
             metronome: false,
             external: false,
@@ -1475,7 +1480,7 @@ impl MixEngine {
 
     /// Where record-armed tracks hear their input in the block of `frames` at `pos`.
     fn armed_input(&self, pos: Samples, frames: usize) -> ArmedInput {
-        ArmedInput::of_block(self.recording, self.punch, pos, frames)
+        ArmedInput::of_block(self.recording && !self.midi_only, self.punch, pos, frames)
     }
 
     /// Render `frames` (≤ max_block) samples starting at `pos` into `out` (≥ 2 channels).
@@ -1504,7 +1509,7 @@ impl MixEngine {
             self.solo_muted.iter_mut().for_each(|muted| *muted = false);
         }
         let main_device = self.main_device_outputs(self.device_channels);
-        self.listen.armed_hear = self.monitor_only || self.recording;
+        self.listen.armed_hear = self.monitor_only || (self.recording && !self.midi_only);
         self.listen.begin(s, &self.folder_solo, frames, (self.device_channels, main_device), self.lfe_lowpass_hz);
         // In AFL and PFL (and while what was listened fades out) the strips keep their pre-fader
         // signal lined up, so PFL, or a switch to it, finds it ready.
@@ -1550,7 +1555,7 @@ impl MixEngine {
             for (i, st) in &work {
                 if let Some(t) = s.tracks.get(*i)
                     && st.listening
-                    && !strip::listens(s, t, live_in.monitor_only || live_in.recording)
+                    && !strip::listens(s, t, live_in.armed_listens())
                 {
                     p.forget_track(t.id);
                 }
@@ -1684,6 +1689,7 @@ impl MixEngine {
             audition_lost: self.audition_lost,
             monitor_only: self.monitor_only,
             recording: self.recording,
+            midi_only: self.midi_only,
             armed_input,
             bus_pos,
         }
