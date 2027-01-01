@@ -757,7 +757,21 @@ fn check_kept_folder(how: &str) {
 /// A recovery copy takes what plugin windows reported right after Undo or a linked edit by the rules the session does.
 #[test]
 fn a_recovery_copy_tells_echoes_from_edits_as_the_session_does() {
-    use crate::tests::{gain_report, linked_gain, linked_gain_pair};
+    use crate::tests::{gain_report, linked_gain};
+    // Two bare tracks: a copy of the demo's audio takes seconds to write, far more than a loaded machine gives a copy.
+    let linked_gain_pair = || {
+        let mut session = Session::default();
+        let [kick, snare] = [(); 2].map(|()| session.add_track(TrackKind::Audio, ChannelFormat::Stereo, None));
+        let mut app = SoundApp::new(Engine::new(session), None, Services::default());
+        app.advance_test_clock(std::time::Duration::ZERO);
+        for t in [kick, snare] {
+            app.run("mix.insert", json!({"track": t.0, "slot": 1, "plugin": "gain"})).unwrap();
+        }
+        app.run("track.group", json!({"tracks": [kick.0, snare.0], "attributes": ["insert_b_controls"]})).unwrap();
+        // Editors that show the values they are given, as VST3 editors do.
+        app.editor_corrections = Some(Vec::new());
+        (app, kick, snare)
+    };
     for (shows, undo, wait, reports) in [
         (false, true, 0, vec![-9.0]),
         (true, true, 0, vec![-9.0]),
