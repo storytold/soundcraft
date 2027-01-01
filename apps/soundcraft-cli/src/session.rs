@@ -43,7 +43,7 @@ fn warn_messages(e: &Engine, before: u64, err: &mut dyn Write) {
         outln!(err, "warning: {} earlier warnings not shown", all - kept.len());
     }
     for m in kept {
-        outln!(err, "warning: {m}");
+        let _ = err.write_all(crate::logger::line(log::Level::Warn, m).as_bytes());
     }
 }
 

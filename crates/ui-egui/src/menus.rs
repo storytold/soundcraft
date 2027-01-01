@@ -141,6 +141,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, Option<&str>)] = &[
     ("ui.theme.import", "Import Look", "", None),
     ("ui.theme.look", "Choose Look", "", None),
     ("ui.plugin_skin", "Plugin Skin", "", None),
+    ("ui.plugin_display", "Plugin Meter or Graph", "", None),
     ("ui.reduce_visual_effects", "Reduce Visual Effects", "", None),
     ("ui.midi_output_compensation", "Delay Compensation for External MIDI Notes", "", None),
     ("ui.insert_slots", "Insert Slots Layout", "", None),
@@ -1421,6 +1422,7 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
             }
             let mut snap = app.ui.clone();
             snap.configurations.clear();
+            snap.loopback_profile = None;
             snap.docking_version = crate::docking::LAYOUT_VERSION;
             let v = serde_json::to_value(&snap).unwrap_or_default();
             if id == "window.config_update" && !app.ui.configurations.is_empty() {
@@ -1524,6 +1526,7 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
             json!({"mode": mode.id()})
         }
         "ui.plugin_skin" => return Some(crate::skin::command(app, p)),
+        "ui.plugin_display" => return Some(crate::skin::display_command(app, p)),
         "ui.reduce_visual_effects" => {
             let Some(mode) = p.get("mode").and_then(Value::as_str) else {
                 return Some(Ok(json!({"mode": app.ui.reduce_visual_effects.id()})));
@@ -1576,6 +1579,9 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
                 Some(other) => return Some(Err(format!("`value` must be true or false, not {other}"))),
             }
             json!({"value": app.ui.loop_record_new_playlists})
+        }
+        "ui.set" if p.get("loopback_profile").is_some() => {
+            return Some(Err("Save a measured loopback profile through ui.audio_device.".into()));
         }
         "ui.set" => match serde_json::to_value(&app.ui) {
             Ok(mut cur) => {

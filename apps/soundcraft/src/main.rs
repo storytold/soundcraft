@@ -194,11 +194,7 @@ impl eframe::App for App {
         }
         // Files dropped on the window: audio on an instrument track or a Sampler window loads
         // the sampler; otherwise sessions open and audio/MIDI import.
-        for f in self.0.take_dropped_files() {
-            if !f.path().as_os_str().is_empty() {
-                dialogs::open_path(&mut self.0, f.path());
-            }
-        }
+        dialogs::open_dropped_files(&mut self.0);
         // Files opened from Finder and the Dock's Quit (see `apple_events`).
         #[cfg(target_os = "macos")]
         apple_events::apply(&mut self.0, ctx, self.5.pending());
@@ -599,6 +595,7 @@ fn main() -> eframe::Result {
     // First, so every start-up record (and the engine's panic hook, installed with the first
     // Engine) is captured; see `logging`.
     let logger = logging::install(env::rust_log().as_deref());
+    soundcraft_engine::open_files::allow_many();
     // Help, version and usage errors print and exit here, before a window or a log file exists.
     let launch = launch_args::parse(launch_args::command_for_profile(launch_profile::current().is_nightly()), arguments).unwrap_or_else(|e| e.exit());
     // After the arguments and the logger: reading resolves the settings folder, which creates it,

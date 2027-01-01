@@ -63,6 +63,7 @@ impl SoundApp {
             recorder: None,
             bus_recorders: Vec::new(),
             tuner: Default::default(),
+            loopback: Default::default(),
             tuner_opened_input: false,
             tuner_only_input: false,
             window_hidden: false,
@@ -129,6 +130,7 @@ impl SoundApp {
             playback_engine_section: super::PlaybackEngineSection::default(),
             playback_engine_section_request: None,
             document_command_status: None,
+            separate_status: None,
             status_seen: (String::new(), 0),
             copy_to_send_status: None,
             save_note: None,
@@ -297,6 +299,8 @@ impl SoundApp {
             editor_instrument_params: Vec::new(),
             #[cfg(test)]
             editor_corrections: None,
+            #[cfg(test)]
+            given_own: Vec::new(),
             frame_ms: 0.0,
             last_frame: None,
             menu_scans: Default::default(),
@@ -583,6 +587,7 @@ impl SoundApp {
         }
         self.watch_output();
         self.watch_input();
+        crate::panels::loopback::tick(self, ctx);
         self.watch_signal();
         // Stop the old playback before sending a replacement session to the audio thread.
         self.handle_transport(dt);

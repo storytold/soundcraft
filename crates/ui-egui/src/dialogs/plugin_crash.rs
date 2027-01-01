@@ -2,6 +2,7 @@
 //! nobody knows which one it was, offers to go on with every installed plugin switched off.
 
 use crate::SoundApp;
+use crate::controls::EditorUi as _;
 use crate::theme::{Tokens, bold};
 use egui::{Align2, vec2};
 use serde_json::json;
@@ -39,7 +40,7 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context, esc_taken: bool) {
             } else {
                 "The plugin may be the cause. If it happens again, check for an update to the plugin."
             }));
-            ui.separator();
+            ui.rule();
             let ok = ui
                 .horizontal(|ui| {
                     if !held {

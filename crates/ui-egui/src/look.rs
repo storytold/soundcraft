@@ -448,6 +448,11 @@ pub(crate) fn params_doc(id: &str) -> Option<&'static str> {
             "`plugin` look, or without it those of every built-in plugin without a skin of its own; \"preferences\" takes a ",
             "plugin's own away. Without `skin` it reads. Reply: {plugin, skin, same_as_preferences}, or {skin}"
         ),
+        "ui.plugin_display" => concat!(
+            "{plugin: \"compressor\", display?: \"meter\"|\"graph\"|\"skin\"} — set what the display in the windows of `plugin` shows in ",
+            "every skin; \"skin\" goes back to what each skin shows. Without `display` it reads. ",
+            "Reply: {plugin, display, same_as_skin}"
+        ),
         "ui.interface_scale" => "{scale?: 0.75..1.5} — set the interface scale (1 is 100 %); without `scale` it reads. Reply: {scale}",
         "window.ui_customization" => concat!(
             "{value?: bool, section?: \"general\"|\"edit\"} — open (true) or close (false) the window; `section` shows that section, ",

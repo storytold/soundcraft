@@ -24,7 +24,7 @@ mod strip_silence;
 use audiosuite::SPEED_RAMP_CHOICES;
 use audiosuite::audiosuite_window;
 pub(crate) use audiosuite::title as audiosuite_title;
-pub use files::{NotUnicode, ask_to_save, open_path, open_session_bytes, opens_session, run_or_ask, takes_path, unicode};
+pub use files::{NotUnicode, ask_to_save, open_dropped_files, open_path, open_session_bytes, opens_session, run_or_ask, takes_path, unicode};
 use files::{OPEN_PENDING, open_pending_session, path_dialog, templates_folder};
 pub(crate) use files::{default_dir, opened};
 use strip_silence::{AUTO_NAME_LABELS, STRIP_NAME_LABELS, StripRectangles, StripValues, auto_rename_action, strip_name_fields, strip_silence_action};
@@ -3355,6 +3355,8 @@ mod tests {
         std::fs::write(&file, &bytes).unwrap();
         save_and_close(&mut app);
         assert!(app.engine.session().sources.is_empty(), "nothing was left out, so it closes: {}", app.ui.status);
+        // The saved copy plays from disk, and its overview is written beside it on another thread.
+        assert!(soundcraft_engine::io::finish_overviews(std::time::Duration::from_secs(60)));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

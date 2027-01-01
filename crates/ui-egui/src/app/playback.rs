@@ -970,6 +970,7 @@ impl SoundApp {
             }
         }
         if let Some(r) = self.recorder.as_mut().filter(|_| !inputs.is_empty()) {
+            r.follow(self.player.as_ref().and_then(|p| p.output_clock(r)));
             r.arm(inputs, files(r.take_rate()))?;
             self.signal.new_take();
         }
