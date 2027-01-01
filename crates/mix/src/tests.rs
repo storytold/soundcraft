@@ -1026,7 +1026,7 @@ fn plugins_get_the_session_transport() {
     let clock = Clock { inner: soundcraft_dsp::create("gain").unwrap(), seen: Arc::clone(&seen) };
     let mut eng = MixEngine::new(48_000.0, 512);
     eng.set_external_instances(true);
-    eng.adopt(vec![PreparedInstance { track: t, slot: 0, id: "clap:test.clock".into(), ch: 1, plugin: Box::new(clock) }]);
+    eng.adopt(vec![PreparedInstance { track: t, slot: 0, id: "clap:test.clock".into(), ch: 1, plugin: Box::new(clock), values: None }]);
     render_block(&mut eng, &s, 96_000);
     eng.monitor_only = true;
     render_block(&mut eng, &s, 96_000);
@@ -1117,7 +1117,7 @@ fn heard_in_block(seqs: Vec<soundcraft_midi::Sequence>, start: i64) -> Vec<(usiz
     let order = Order { inner: soundcraft_dsp::create("gain").unwrap(), seen: Arc::clone(&seen) };
     let mut eng = MixEngine::new(48_000.0, 512);
     eng.set_external_instances(true);
-    eng.adopt(vec![PreparedInstance { track: t, slot: INSTRUMENT_SLOT, id: "clap:test.order".into(), ch: 2, plugin: Box::new(order) }]);
+    eng.adopt(vec![PreparedInstance { track: t, slot: INSTRUMENT_SLOT, id: "clap:test.order".into(), ch: 2, plugin: Box::new(order), values: None }]);
     render_block(&mut eng, &s, start);
     let heard = seen.lock().unwrap();
     heard.clone()
@@ -1195,7 +1195,7 @@ fn a_note_whose_ends_round_to_one_sample_is_not_struck_and_left_held() {
     let order = Order { inner: soundcraft_dsp::create("gain").unwrap(), seen: Arc::clone(&seen) };
     let mut eng = MixEngine::new(8_000.0, 512);
     eng.set_external_instances(true);
-    eng.adopt(vec![PreparedInstance { track: t, slot: INSTRUMENT_SLOT, id: "clap:test.order".into(), ch: 2, plugin: Box::new(order) }]);
+    eng.adopt(vec![PreparedInstance { track: t, slot: INSTRUMENT_SLOT, id: "clap:test.order".into(), ch: 2, plugin: Box::new(order), values: None }]);
     render_block(&mut eng, &s, 0);
     let heard = seen.lock().unwrap();
     // The hit sounds, and its release follows it on the same sample, so nothing stays held.
@@ -1223,7 +1223,7 @@ fn a_pedal_down_on_the_end_tick_of_a_one_sample_note_does_not_sustain_it() {
     let order = Order { inner: soundcraft_dsp::create("gain").unwrap(), seen: Arc::clone(&seen) };
     let mut eng = MixEngine::new(8_000.0, 512);
     eng.set_external_instances(true);
-    eng.adopt(vec![PreparedInstance { track: t, slot: INSTRUMENT_SLOT, id: "clap:test.order".into(), ch: 2, plugin: Box::new(order) }]);
+    eng.adopt(vec![PreparedInstance { track: t, slot: INSTRUMENT_SLOT, id: "clap:test.order".into(), ch: 2, plugin: Box::new(order), values: None }]);
     render_block(&mut eng, &s, 0);
     let heard: Vec<String> = seen.lock().unwrap().iter().map(|(_, what)| what.clone()).collect();
     let (program, on, off, pedal) =
@@ -1265,7 +1265,14 @@ fn a_note_ringing_past_its_clip_ends_before_the_controllers_and_notes_of_the_sam
         let order = Order { inner: soundcraft_dsp::create("gain").unwrap(), seen: Arc::clone(&seen) };
         let mut eng = MixEngine::new(48_000.0, 512);
         eng.set_external_instances(true);
-        eng.adopt(vec![PreparedInstance { track: t, slot: INSTRUMENT_SLOT, id: "clap:test.order".into(), ch: 2, plugin: Box::new(order) }]);
+        eng.adopt(vec![PreparedInstance {
+            track: t,
+            slot: INSTRUMENT_SLOT,
+            id: "clap:test.order".into(),
+            ch: 2,
+            plugin: Box::new(order),
+            values: None,
+        }]);
         // Tick 960 of the session is sample 24 000, 192 samples into this block.
         render_block(&mut eng, &s, 23_808);
         let heard: Vec<String> = seen.lock().unwrap().iter().filter(|(offset, _)| *offset == 192).map(|(_, what)| what.clone()).collect();
@@ -1293,6 +1300,7 @@ fn a_replaced_instrument_takes_up_the_notes_held() {
         id: "clap:test.keys".into(),
         ch: 2,
         plugin: Box::new(Keys { inner: soundcraft_dsp::create("gain").unwrap(), heard: Arc::clone(heard) }),
+        values: None,
     };
     let (old, new) = (Arc::new(std::sync::Mutex::new(Vec::new())), Arc::new(std::sync::Mutex::new(Vec::new())));
     let mut eng = MixEngine::new(48_000.0, 512);
@@ -1323,7 +1331,7 @@ fn notes_held_across_a_seek_are_struck_again() {
     let keys = Keys { inner: soundcraft_dsp::create("gain").unwrap(), heard: Arc::clone(&heard) };
     let mut eng = MixEngine::new(48_000.0, 512);
     eng.set_external_instances(true);
-    eng.adopt(vec![PreparedInstance { track: t, slot: INSTRUMENT_SLOT, id: "clap:test.keys".into(), ch: 2, plugin: Box::new(keys) }]);
+    eng.adopt(vec![PreparedInstance { track: t, slot: INSTRUMENT_SLOT, id: "clap:test.keys".into(), ch: 2, plugin: Box::new(keys), values: None }]);
     render_block(&mut eng, &s, 0);
     assert_eq!(std::mem::take(&mut *heard.lock().unwrap()), vec![(60, 90), (64, 90)]);
     render_block(&mut eng, &s, 512);
@@ -1350,7 +1358,7 @@ fn controllers_play_at_their_offsets_and_are_chased_after_a_seek() {
     let ears = Ears { inner: soundcraft_dsp::create("gain").unwrap(), heard: Arc::clone(&heard) };
     let mut eng = MixEngine::new(48_000.0, 512);
     eng.set_external_instances(true);
-    eng.adopt(vec![PreparedInstance { track: t, slot: INSTRUMENT_SLOT, id: "clap:test.ears".into(), ch: 2, plugin: Box::new(ears) }]);
+    eng.adopt(vec![PreparedInstance { track: t, slot: INSTRUMENT_SLOT, id: "clap:test.ears".into(), ch: 2, plugin: Box::new(ears), values: None }]);
     render_block(&mut eng, &s, 0);
     let resets: Vec<_> = (0..16u8).map(|channel| (0, [0xB0 | channel, 121, 0])).collect();
     let mut first = resets.clone();
@@ -1430,6 +1438,7 @@ fn midi_channels_reach_notes_controllers_and_seek_chase() {
         id: "clap:test.channels".into(),
         ch: 2,
         plugin: Box::new(ChannelEars(Arc::clone(&heard))),
+        values: None,
     }]);
     render_block(&mut eng, &s, 0);
     let first = std::mem::take(&mut *heard.lock().unwrap());
@@ -1469,6 +1478,7 @@ fn a_ringing_note_goes_on_while_another_channel_plays_its_pitch() {
                 id: "clap:test.channels".into(),
                 ch: 2,
                 plugin: Box::new(ChannelEars(Arc::clone(&heard))),
+                values: None,
             }]);
             let mut notes = Vec::new();
             for block in 0..5 {
@@ -1509,6 +1519,7 @@ fn live_channel_one_does_not_hold_a_hosted_clip_note_on_channel_ten() {
         id: "clap:test.channels".into(),
         ch: 2,
         plugin: Box::new(ChannelEars(Arc::clone(&heard))),
+        values: None,
     }]);
     live_block(&mut eng, &s, 0, &[(0, 0x91, 60, 100)]);
     let first = std::mem::take(&mut *heard.lock().unwrap());
@@ -1556,6 +1567,7 @@ fn seek_chase_replays_controllers_around_the_recorded_reset() {
         id: "clap:test.channels".into(),
         ch: 2,
         plugin: Box::new(ChannelEars(Arc::clone(&heard))),
+        values: None,
     }]);
     render_block(&mut eng, &s, 0);
     heard.lock().unwrap().clear();
@@ -1601,6 +1613,7 @@ fn clip_note_last_in_sample_order_is_released_when_playback_ends() {
         id: "clap:test.channels".into(),
         ch: 2,
         plugin: Box::new(ChannelEars(Arc::clone(&heard))),
+        values: None,
     }]);
     render_block(&mut eng, &s, 0);
     let first = std::mem::take(&mut *heard.lock().unwrap());
@@ -1647,6 +1660,7 @@ fn seek_chase_restores_the_program_bank_before_later_bank_selects() {
         id: "clap:test.channels".into(),
         ch: 2,
         plugin: Box::new(ChannelEars(Arc::clone(&heard))),
+        values: None,
     }]);
     render_block(&mut eng, &s, 100);
     let events = heard.lock().unwrap();
@@ -1697,6 +1711,7 @@ fn restoring_after_live_input_ends_on_the_clips_values_of_other_channels() {
             id: "clap:test.channels".into(),
             ch: 2,
             plugin: Box::new(ChannelEars(Arc::clone(&heard))),
+            values: None,
         }]);
         live_block(&mut eng, &s, 0, &[(0, 0xB0, 7, 60), (0, 0xE0, 0, 0x7F)]);
         heard.lock().unwrap().clear();
@@ -1755,6 +1770,7 @@ fn seek_chase_respects_same_tick_reset_order() {
             id: "clap:test.channels".into(),
             ch: 2,
             plugin: Box::new(ChannelEars(Arc::clone(&heard))),
+            values: None,
         }]);
         render_block(&mut eng, &s, 0);
         heard.lock().unwrap().clear();
@@ -1805,7 +1821,7 @@ fn real_time_properties_reach_the_instrument() {
     let keys = Keys { inner: soundcraft_dsp::create("gain").unwrap(), heard: Arc::clone(&heard) };
     let mut eng = MixEngine::new(48_000.0, 512);
     eng.set_external_instances(true);
-    eng.adopt(vec![PreparedInstance { track: t, slot: INSTRUMENT_SLOT, id: "clap:test.keys".into(), ch: 2, plugin: Box::new(keys) }]);
+    eng.adopt(vec![PreparedInstance { track: t, slot: INSTRUMENT_SLOT, id: "clap:test.keys".into(), ch: 2, plugin: Box::new(keys), values: None }]);
     render_block(&mut eng, &s, 0);
     assert_eq!(*heard.lock().unwrap(), vec![(72, 80)]);
 }
@@ -1887,7 +1903,14 @@ fn the_shared_clip_walk_matches_what_the_instrument_plays_block_by_block() {
         let wire = Wire { inner: soundcraft_dsp::create("gain").unwrap(), block: Arc::clone(&block), heard: Arc::clone(&heard) };
         let mut eng = MixEngine::new(48_000.0, 512);
         eng.set_external_instances(true);
-        eng.adopt(vec![PreparedInstance { track: t, slot: INSTRUMENT_SLOT, id: "clap:test.wire".into(), ch: 2, plugin: Box::new(wire) }]);
+        eng.adopt(vec![PreparedInstance {
+            track: t,
+            slot: INSTRUMENT_SLOT,
+            id: "clap:test.wire".into(),
+            ch: 2,
+            plugin: Box::new(wire),
+            values: None,
+        }]);
         for b in 0..24 {
             block.store(b * 512, std::sync::atomic::Ordering::Relaxed);
             render_block(&mut eng, &s, b * 512);
@@ -1959,10 +1982,10 @@ fn external_instances_are_adopted_and_retired() {
     let fake = Stateful { inner: gain, blob: Vec::new(), sets: Arc::clone(&sets) };
     // An instance for the wrong channel count is retired, not used.
     let wrong = Stateful { inner: soundcraft_dsp::create("gain").unwrap(), blob: Vec::new(), sets: Arc::clone(&sets) };
-    eng.adopt(vec![PreparedInstance { track: t, slot: 0, id: "clap:test.fake".into(), ch: 2, plugin: Box::new(wrong) }]);
+    eng.adopt(vec![PreparedInstance { track: t, slot: 0, id: "clap:test.fake".into(), ch: 2, plugin: Box::new(wrong), values: None }]);
     assert!(render_block(&mut eng, &s, 512) > 0.3);
     assert_eq!(eng.take_retired().len(), 1);
-    eng.adopt(vec![PreparedInstance { track: t, slot: 0, id: "clap:test.fake".into(), ch: 1, plugin: Box::new(fake) }]);
+    eng.adopt(vec![PreparedInstance { track: t, slot: 0, id: "clap:test.fake".into(), ch: 1, plugin: Box::new(fake), values: None }]);
     let mut wet = 0.0;
     for b in 2..20 {
         wet = render_block(&mut eng, &s, b * 512);
@@ -1975,7 +1998,14 @@ fn external_instances_are_adopted_and_retired() {
     render_block(&mut eng, &s, 20 * 512);
     assert_eq!(eng.take_retired().len(), 1);
     // Instances nobody claims are retired too; drain_plugins empties the engine.
-    eng.adopt(vec![PreparedInstance { track: t, slot: 3, id: "clap:x".into(), ch: 1, plugin: soundcraft_dsp::create("gain").unwrap() }]);
+    eng.adopt(vec![PreparedInstance {
+        track: t,
+        slot: 3,
+        id: "clap:x".into(),
+        ch: 1,
+        plugin: soundcraft_dsp::create("gain").unwrap(),
+        values: None,
+    }]);
     render_block(&mut eng, &s, 21 * 512);
     assert_eq!(eng.take_retired().len(), 1);
     assert!(eng.drain_plugins().is_empty());
@@ -2036,6 +2066,7 @@ fn a_realtime_engine_is_handed_a_reverb_with_its_response_worked_out() {
             id: spec.id,
             ch: spec.ch,
             plugin: Box::new(Handed { inner: made.plugin, loads: Arc::clone(&loads) }),
+            values: None,
         }]
     };
     let settled = |eng: &mut MixEngine, s: &Session, from: i64| (from..from + 20).map(|b| render_block(eng, s, b * 512)).last().unwrap();
@@ -2094,7 +2125,7 @@ fn a_reverb_handed_over_while_the_track_plays_starts_at_its_mix() {
         s.track_mut(t).unwrap().mixer.inserts[0].as_mut().unwrap().sample = Some(id);
         let spec = instance_specs(&s).remove(0);
         let plugin = create_spec_instance(&spec, &s, 48_000.0, 512).unwrap().plugin;
-        eng.adopt(vec![PreparedInstance { track: t, slot: 0, id: spec.id, ch: spec.ch, plugin }]);
+        eng.adopt(vec![PreparedInstance { track: t, slot: 0, id: spec.id, ch: spec.ch, plugin, values: None }]);
         let mut peaks = Vec::new();
         for _ in 0..20 {
             eng.render(&s, pos, 512, &mut out);
@@ -2133,7 +2164,14 @@ impl Plugin for Nan {
 }
 
 fn nan(track: TrackId, slot: usize, ch: usize) -> Vec<PreparedInstance> {
-    vec![PreparedInstance { track, slot, id: "clap:test.nan".into(), ch, plugin: Box::new(Nan(soundcraft_dsp::create("gain").unwrap())) }]
+    vec![PreparedInstance {
+        track,
+        slot,
+        id: "clap:test.nan".into(),
+        ch,
+        plugin: Box::new(Nan(soundcraft_dsp::create("gain").unwrap())),
+        values: None,
+    }]
 }
 
 #[test]
@@ -2352,7 +2390,14 @@ fn failed_inserts_stop_contributing_latency_until_reset() {
             plugin.prepare(48_000.0, block, 2);
             let mut eng = MixEngine::new(48_000.0, block);
             eng.set_external_instances(true);
-            eng.adopt(vec![PreparedInstance { track: target, slot: 0, id: "clap:test.nan".into(), ch: 2, plugin: Box::new(Nan(plugin)) }]);
+            eng.adopt(vec![PreparedInstance {
+                track: target,
+                slot: 0,
+                id: "clap:test.nan".into(),
+                ch: 2,
+                plugin: Box::new(Nan(plugin)),
+                values: None,
+            }]);
             let mut out = vec![vec![0.0; block]; 2];
             eng.render(&s, 0, block, &mut out);
             assert!(out.iter().flatten().all(|x| *x == 0.0));
@@ -2393,10 +2438,10 @@ fn a_new_instance_replaces_a_matching_one_in_its_slot() {
         gain.prepare(48_000.0, 512, 1);
         Box::new(Stateful { inner: gain, blob: blob.to_vec(), sets: Arc::clone(&sets) })
     };
-    eng.adopt(vec![PreparedInstance { track: t, slot: 0, id: "clap:test.fake".into(), ch: 1, plugin: make(b"old") }]);
+    eng.adopt(vec![PreparedInstance { track: t, slot: 0, id: "clap:test.fake".into(), ch: 1, plugin: make(b"old"), values: None }]);
     render_block(&mut eng, &s, 0);
     assert!(eng.take_retired().is_empty());
-    eng.adopt(vec![PreparedInstance { track: t, slot: 0, id: "clap:test.fake".into(), ch: 1, plugin: make(b"new") }]);
+    eng.adopt(vec![PreparedInstance { track: t, slot: 0, id: "clap:test.fake".into(), ch: 1, plugin: make(b"new"), values: None }]);
     render_block(&mut eng, &s, 512);
     let mut retired = eng.take_retired();
     assert_eq!(retired.len(), 1, "the old instance is retired");
@@ -2415,7 +2460,7 @@ fn a_slot_whose_new_instance_could_not_be_made_stops_playing_the_old_one() {
     let mut gain = soundcraft_dsp::create("gain").unwrap();
     gain.prepare(48_000.0, 512, 1);
     let old = Box::new(Stateful { inner: gain, blob: b"old".to_vec(), sets });
-    eng.adopt(vec![PreparedInstance { track: t, slot: 0, id: "clap:test.fake".into(), ch: 1, plugin: old }]);
+    eng.adopt(vec![PreparedInstance { track: t, slot: 0, id: "clap:test.fake".into(), ch: 1, plugin: old, values: None }]);
     render_block(&mut eng, &s, 0);
     assert!(eng.take_retired().is_empty());
     eng.unload(vec![(t, 0)]);
@@ -2443,6 +2488,7 @@ fn a_failed_replacement_also_drops_an_earlier_one_still_waiting() {
             id: "clap:test.fake".into(),
             ch: 1,
             plugin: Box::new(Stateful { inner: gain, blob: blob.to_vec(), sets }),
+            values: None,
         }
     };
     eng.adopt(vec![instance(b"live")]);
@@ -2467,7 +2513,14 @@ fn stored_state_comes_first_then_session_params() {
     eng.set_external_instances(true);
     let sets = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let fake = Stateful { inner: soundcraft_dsp::create("gain").unwrap(), blob: Vec::new(), sets: Arc::clone(&sets) };
-    eng.adopt(vec![PreparedInstance { track: t, slot: 0, id: "vst3:00000000000000000000000000000001".into(), ch: 1, plugin: Box::new(fake) }]);
+    eng.adopt(vec![PreparedInstance {
+        track: t,
+        slot: 0,
+        id: "vst3:00000000000000000000000000000001".into(),
+        ch: 1,
+        plugin: Box::new(fake),
+        values: None,
+    }]);
     render_block(&mut eng, &s, 0);
     assert_eq!(sets.load(std::sync::atomic::Ordering::Relaxed), 1, "session params apply once");
     render_block(&mut eng, &s, 512);
@@ -3206,7 +3259,7 @@ fn a_plugins_bogus_latency_is_capped() {
         s.track_mut(track).unwrap().mixer.inserts[0] = Some(Insert::new("clap:test.latent"));
         let mut gain = soundcraft_dsp::create("gain").unwrap();
         gain.prepare(48_000.0, 512, 1);
-        eng.adopt(vec![PreparedInstance { track, slot: 0, id: "clap:test.latent".into(), ch: 1, plugin: Box::new(Latent(gain)) }]);
+        eng.adopt(vec![PreparedInstance { track, slot: 0, id: "clap:test.latent".into(), ch: 1, plugin: Box::new(Latent(gain)), values: None }]);
     }
     render_block(&mut eng, &s, 0);
     // The two capped inserts reach Main in parallel. Their latencies do not add.
@@ -3283,6 +3336,7 @@ fn a_hosted_instruments_latency_is_compensated() {
         id: "clap:test.latent".into(),
         ch: 2,
         plugin: Box::new(LatentSynth { inner: soundcraft_dsp::create("gain").unwrap(), n, t: 0, pending: None }),
+        values: None,
     }]);
     let mut out = vec![vec![0.0; 1024]; 2];
     let mut rendered = Vec::new();
@@ -5017,6 +5071,7 @@ fn offline_renders_follow_a_latency_reported_after_the_first_block() {
                 id: "clap:test.late".into(),
                 ch: 2,
                 plugin: Box::new(LateLatency::new(240)),
+                values: None,
             }]);
             let mut out = vec![Vec::new(); 2];
             while let Some((chunk, k)) = r.next_block(s) {
@@ -5058,7 +5113,14 @@ fn a_fader_that_opens_in_the_latency_flush_is_not_heard() {
     s.track_mut(shut).unwrap().lane_mut(&AutoParam::Volume).points = vec![point(0, -144.0), point(n as i64 - 1, -144.0), point(n as i64, 0.0)];
     let mut r = RangeRender::new(&s, None, Range::new(0, n as i64), 512);
     r.engine().set_external_instances(true);
-    r.engine().adopt(vec![PreparedInstance { track: late, slot: 0, id: "clap:test.late".into(), ch: 2, plugin: Box::new(LateLatency::new(240)) }]);
+    r.engine().adopt(vec![PreparedInstance {
+        track: late,
+        slot: 0,
+        id: "clap:test.late".into(),
+        ch: 2,
+        plugin: Box::new(LateLatency::new(240)),
+        values: None,
+    }]);
     while r.next_block(&s).is_some() {}
     assert!(r.rendered().end > n as i64, "the render runs on past the range");
     let heard = r.tracks_heard(&s);
@@ -5177,7 +5239,7 @@ fn a_latency_that_changes_while_playing_stays_lined_up() {
         plugin.prepare(48_000.0, 512, 2);
         let mut eng = MixEngine::new(48_000.0, 512);
         eng.set_external_instances(true);
-        eng.adopt(vec![PreparedInstance { track: target, slot: 0, id: "clap:test.moving".into(), ch: 2, plugin: Box::new(plugin) }]);
+        eng.adopt(vec![PreparedInstance { track: target, slot: 0, id: "clap:test.moving".into(), ch: 2, plugin: Box::new(plugin), values: None }]);
         let rings = |eng: &MixEngine| -> Vec<*const f32> {
             tracks
                 .iter()
@@ -5283,7 +5345,7 @@ fn a_delay_that_comes_up_does_not_replay_audio_from_before_a_break() {
         plugin.prepare(48_000.0, 512, 2);
         let mut eng = MixEngine::new(48_000.0, 512);
         eng.set_external_instances(true);
-        eng.adopt(vec![PreparedInstance { track: slow, slot: 0, id: "clap:test.moving".into(), ch: 2, plugin: Box::new(plugin) }]);
+        eng.adopt(vec![PreparedInstance { track: slow, slot: 0, id: "clap:test.moving".into(), ch: 2, plugin: Box::new(plugin), values: None }]);
         let take_part = |s: &mut Session, on: bool| {
             let track = s.track_mut(t).unwrap();
             match way {
@@ -5373,8 +5435,8 @@ fn a_first_block_rendered_again_carries_nothing_from_the_discarded_pass() {
     let mut r = RangeRender::new(&s, None, Range::new(0, n as i64), 512);
     r.engine().set_external_instances(true);
     r.engine().adopt(vec![
-        PreparedInstance { track: tracks[0], slot: 0, id: "clap:test.late".into(), ch: 2, plugin: Box::new(LateLatency::new(240)) },
-        PreparedInstance { track: tracks[1], slot: 0, id: "clap:test.tail".into(), ch: 2, plugin: Box::new(KeepsTail::new()) },
+        PreparedInstance { track: tracks[0], slot: 0, id: "clap:test.late".into(), ch: 2, plugin: Box::new(LateLatency::new(240)), values: None },
+        PreparedInstance { track: tracks[1], slot: 0, id: "clap:test.tail".into(), ch: 2, plugin: Box::new(KeepsTail::new()), values: None },
     ]);
     let mut out = vec![Vec::new(); 2];
     while let Some((chunk, k)) = r.next_block(&s) {
@@ -5402,7 +5464,7 @@ fn clicks_through(plugin: LateLatency) -> Vec<usize> {
     s.track_mut(t).unwrap().mixer.inserts[0] = Some(Insert::new("clap:test.late"));
     let mut r = RangeRender::new(&s, None, Range::new(0, n as i64), 512);
     r.engine().set_external_instances(true);
-    r.engine().adopt(vec![PreparedInstance { track: t, slot: 0, id: "clap:test.late".into(), ch: 2, plugin: Box::new(plugin) }]);
+    r.engine().adopt(vec![PreparedInstance { track: t, slot: 0, id: "clap:test.late".into(), ch: 2, plugin: Box::new(plugin), values: None }]);
     let mut out = Vec::new();
     while let Some((chunk, k)) = r.next_block(&s) {
         out.extend_from_slice(&chunk[0][..k]);
@@ -5466,10 +5528,18 @@ fn an_insert_or_instrument_latency_reported_late_renders_the_first_block_again()
         s.track_mut(inst).unwrap().instrument = Some(Insert::new("clap:test.inst"));
         let synth = LateLatency::new(64);
         let prepares = Arc::clone(&synth.prepares);
-        let mut adopt = vec![PreparedInstance { track: inst, slot: INSTRUMENT_SLOT, id: "clap:test.inst".into(), ch: 2, plugin: Box::new(synth) }];
+        let mut adopt =
+            vec![PreparedInstance { track: inst, slot: INSTRUMENT_SLOT, id: "clap:test.inst".into(), ch: 2, plugin: Box::new(synth), values: None }];
         if insert_too {
             s.track_mut(a).unwrap().mixer.inserts[0] = Some(Insert::new("clap:test.late"));
-            adopt.push(PreparedInstance { track: a, slot: 0, id: "clap:test.late".into(), ch: 1, plugin: Box::new(LateLatency::new(240)) });
+            adopt.push(PreparedInstance {
+                track: a,
+                slot: 0,
+                id: "clap:test.late".into(),
+                ch: 1,
+                plugin: Box::new(LateLatency::new(240)),
+                values: None,
+            });
         }
         let mut r = RangeRender::new(&s, None, Range::new(0, 4096), 512);
         r.engine().set_external_instances(true);
@@ -5556,7 +5626,14 @@ fn a_note_at_the_start_of_a_render_waits_for_no_instrument() {
         let plugin = SlowStart { inner: LateLatency::new(latency), need: 6144, ran: 0, first: None, note: false };
         let mut r = RangeRender::new(&s, None, Range::new(0, 9600), 512);
         r.engine().set_external_instances(true);
-        r.engine().adopt(vec![PreparedInstance { track: inst, slot: INSTRUMENT_SLOT, id: "clap:test.slow".into(), ch: 2, plugin: Box::new(plugin) }]);
+        r.engine().adopt(vec![PreparedInstance {
+            track: inst,
+            slot: INSTRUMENT_SLOT,
+            id: "clap:test.slow".into(),
+            ch: 2,
+            plugin: Box::new(plugin),
+            values: None,
+        }]);
         let mut out = Vec::new();
         while let Some((chunk, k)) = r.next_block(&s) {
             out.extend_from_slice(&chunk[0][..k]);
@@ -5638,6 +5715,7 @@ fn a_restart_an_instrument_asks_for_does_not_cut_off_the_first_note() {
             id: "clap:test.restarts".into(),
             ch: 2,
             plugin: Box::new(plugin),
+            values: None,
         }]);
         let mut out = Vec::new();
         while let Some((chunk, k)) = r.next_block(&s) {
@@ -5729,6 +5807,7 @@ fn a_latency_reported_during_the_warm_up_keeps_a_note_in_its_place() {
             id: "clap:test.latency".into(),
             ch: 2,
             plugin: Box::new(plugin),
+            values: None,
         }]);
         let mut out = Vec::new();
         while let Some((chunk, k)) = r.next_block(&s) {
@@ -5771,8 +5850,8 @@ struct Reloads {
 }
 
 impl Reloads {
-    /// Longer than a render waits for an instrument that reads no file, where it can tell (Windows).
-    const LOADS: std::time::Duration = std::time::Duration::from_millis(if cfg!(windows) { 400 } else { 100 });
+    /// Longer than a render waits for an instrument that reads no file, where it can tell.
+    const LOADS: std::time::Duration = std::time::Duration::from_millis(if cfg!(any(windows, target_os = "macos")) { 400 } else { 100 });
 
     fn new(changes: usize, loads: std::time::Duration) -> Self {
         Reloads {
@@ -5884,7 +5963,14 @@ fn render_of(plugin: Reloads) -> (Session, RangeRender, Arc<Reloading>) {
     let seen = plugin.seen.clone();
     let mut r = RangeRender::new(&s, None, Range::new(0, 4096), 512);
     r.engine().set_external_instances(true);
-    r.engine().adopt(vec![PreparedInstance { track: inst, slot: INSTRUMENT_SLOT, id: "clap:test.reloads".into(), ch: 2, plugin: Box::new(plugin) }]);
+    r.engine().adopt(vec![PreparedInstance {
+        track: inst,
+        slot: INSTRUMENT_SLOT,
+        id: "clap:test.reloads".into(),
+        ch: 2,
+        plugin: Box::new(plugin),
+        values: None,
+    }]);
     (s, r, seen)
 }
 
@@ -6549,6 +6635,7 @@ fn idle_plugins_services_inserts_and_instruments() {
             id: "clap:test.serviced".into(),
             ch: 1,
             plugin: Box::new(Serviced { inner: soundcraft_dsp::create("gain").unwrap(), calls: Arc::clone(&ins_calls) }),
+            values: None,
         },
         PreparedInstance {
             track: vi,
@@ -6556,6 +6643,7 @@ fn idle_plugins_services_inserts_and_instruments() {
             id: "clap:test.serviced".into(),
             ch: 2,
             plugin: Box::new(Serviced { inner: soundcraft_dsp::create("gain").unwrap(), calls: Arc::clone(&vi_calls) }),
+            values: None,
         },
     ]);
     render_block(&mut eng, &s, 0);
@@ -7100,7 +7188,14 @@ fn ringer_session(armed: bool) -> (Session, TrackId, MixEngine, Arc<std::sync::M
     let ringer = Ringer { inner: soundcraft_dsp::create("gain").unwrap(), held: false, ring: 0, log: Arc::clone(&log) };
     let mut eng = MixEngine::new(48_000.0, 512);
     eng.set_external_instances(true);
-    eng.adopt(vec![PreparedInstance { track: t, slot: INSTRUMENT_SLOT, id: "clap:test.ringer".into(), ch: 2, plugin: Box::new(ringer) }]);
+    eng.adopt(vec![PreparedInstance {
+        track: t,
+        slot: INSTRUMENT_SLOT,
+        id: "clap:test.ringer".into(),
+        ch: 2,
+        plugin: Box::new(ringer),
+        values: None,
+    }]);
     (s, t, eng, log)
 }
 
@@ -7411,7 +7506,7 @@ fn ears_session() -> (Session, TrackId, MixEngine, Arc<std::sync::Mutex<Vec<(usi
     let ears = Ears { inner: soundcraft_dsp::create("gain").unwrap(), heard: Arc::clone(&heard) };
     let mut eng = MixEngine::new(48_000.0, 512);
     eng.set_external_instances(true);
-    eng.adopt(vec![PreparedInstance { track: t, slot: INSTRUMENT_SLOT, id: "clap:test.ears".into(), ch: 2, plugin: Box::new(ears) }]);
+    eng.adopt(vec![PreparedInstance { track: t, slot: INSTRUMENT_SLOT, id: "clap:test.ears".into(), ch: 2, plugin: Box::new(ears), values: None }]);
     (s, t, eng, heard)
 }
 
@@ -9788,7 +9883,7 @@ fn a_value_is_sent_again_on_request_only() {
     let sets = Sets::default();
     let mut eng = MixEngine::new(48_000.0, 256);
     eng.set_external_instances(true);
-    eng.adopt(vec![PreparedInstance { track: t, slot: 0, id: "clap:test.sets".into(), ch: 1, plugin: Box::new(sets.clone()) }]);
+    eng.adopt(vec![PreparedInstance { track: t, slot: 0, id: "clap:test.sets".into(), ch: 1, plugin: Box::new(sets.clone()), values: None }]);
     let mut out = vec![vec![0.0; 256]; 2];
     eng.render(&s, 0, 256, &mut out);
     sets.0.lock().unwrap().clear();

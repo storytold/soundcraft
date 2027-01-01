@@ -1356,7 +1356,13 @@ fn path_prompt_form(
             file.file_name().unwrap_or_default().to_string_lossy()
         )));
     }
-    if buttons(ui, crate::localization::text(if replaces { "Replace" } else { "OK" }), enter && !replaces) {
+    #[cfg(target_arch = "wasm32")]
+    let ready = true;
+    #[cfg(not(target_arch = "wasm32"))]
+    let ready = cmd != "file.export_clips" || !app.clip_export.busy();
+    // Leave default focus in the path while a busy export disables OK.
+    let focus_ok = ready && !focus_is_in_dialog(ui.ctx(), ui.layer_id());
+    if dialog_buttons(ui, if replaces { "Replace" } else { "OK" }, enter && !replaces, ready, focus_ok, ConfirmKeys::Fresh) {
         params[key] = json!(path);
         if replaces {
             params["replace"] = json!(true);
@@ -1689,6 +1695,8 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
     crate::bounce::show(app, ctx);
     crate::freeze::show(app, ctx);
     crate::import::show(app, ctx);
+    #[cfg(not(target_arch = "wasm32"))]
+    crate::clip_export::show(app, ctx);
     let working = crate::work::show(app, ctx);
     // Whichever window shows, closing Strip Silence drops its rectangles and stops their scan.
     if !matches!(app.dialogs.open, Some(Dialog::StripSilence { .. } | Dialog::StripSilenceRename { .. })) {
@@ -2139,6 +2147,7 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
         _ => {}
     }
     if esc || ctx.memory(|m| m.data.get_temp::<bool>(egui::Id::unique("dlg_cancel")).unwrap_or(false)) {
+        cancel_deferred_quit_for_dialog(app, &d);
         keep = false;
         action = None;
         bounce_params = None;
@@ -2244,6 +2253,16 @@ fn forget_refusal(app: &mut SoundApp, ctx: &egui::Context) {
     }
 }
 
+/// Withdrawing Quit on Cancel or Escape stops a close waiting for a running clip export.
+fn cancel_deferred_quit_for_dialog(app: &mut SoundApp, d: &Dialog) {
+    #[cfg(not(target_arch = "wasm32"))]
+    if matches!(d, Dialog::SaveChanges { then } if then.0 == "app.quit") || app.dialogs.after_save.as_ref().is_some_and(|(id, _)| id == "app.quit") {
+        app.clip_export.cancel_deferred_quit();
+    }
+    #[cfg(target_arch = "wasm32")]
+    let _ = (app, d);
+}
+
 /// Quitting without saving: the session still being read isn't opened. (Save can still be backed out of.)
 fn cancel_opening_for_quit(app: &mut SoundApp, d: &Dialog, answered: bool) {
     if answered && matches!(d, Dialog::SaveChanges { then } if then.0 == "app.quit") {
@@ -2345,6 +2364,11 @@ fn save_beside(e: &Engine, cmd: &str) -> Dialog {
 }
 
 fn submit_dialog(app: &mut SoundApp, ctx: &egui::Context, d: &mut Dialog, cmd: &str, params: Value) -> (bool, bool) {
+    #[cfg(not(target_arch = "wasm32"))]
+    if cmd == "file.export_clips" {
+        crate::clip_export::start(app, ctx, &params);
+        return (d.floats(), true);
+    }
     let Dialog::TrackBounce(request) = d else {
         return run_dialog_action(app, d, cmd, params);
     };
@@ -3353,6 +3377,8 @@ mod tests {
         std::fs::write(&file, &bytes).unwrap();
         save_and_close(&mut app);
         assert!(app.engine.session().sources.is_empty(), "nothing was left out, so it closes: {}", app.ui.status);
+        // The saved copy plays from disk, and its overview is written beside it on another thread.
+        assert!(soundcraft_engine::io::finish_overviews(std::time::Duration::from_secs(60)));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

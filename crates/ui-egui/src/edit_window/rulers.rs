@@ -1693,7 +1693,7 @@ fn rulers_button(app: &mut SoundApp, ui: &Ui, lab: Rect, rulers: &[String], ink:
     selector_menu(&resp, |ui| {
         for (k, group) in RULER_GROUPS.iter().enumerate() {
             if k > 0 {
-                ui.separator();
+                ui.rule();
             }
             for &id in *group {
                 let mut on = rulers.iter().any(|shown| shown == id);

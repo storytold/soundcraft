@@ -925,6 +925,45 @@ fn split_at_points(s: &mut Session, track: TrackId, points: &[Samples], skip: im
     n_split
 }
 
+thread_local! {
+    static PREVIEW_VISITS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// How many clips [`separate_preview`] has looked at on this thread, for tests that bound its work.
+#[doc(hidden)]
+pub fn separate_preview_visits() -> u64 {
+    PREVIEW_VISITS.with(std::cell::Cell::get)
+}
+
+/// What [`separate_at_each`], or [`separate_at`] at each point, would do on `track` at `points`,
+/// without changing anything: the time- or edit-locked clips it leaves whole although a point falls
+/// strictly inside them, and whether it cuts any clip. Like [`split_at_points`], it sorts the points
+/// once (not at all when they are already in order, as grid lines are) and visits each clip once.
+pub fn separate_preview(s: &Session, track: TrackId, points: &[Samples]) -> (Vec<ClipId>, bool) {
+    let clips = s.track(track).map_or(&[][..], |t| t.clips());
+    let pts: std::borrow::Cow<[Samples]> = if points.is_sorted_by(|a, b| a < b) {
+        points.into()
+    } else {
+        let mut v = points.to_vec();
+        v.sort_unstable();
+        v.dedup();
+        v.into()
+    };
+    let (mut left, mut cuts) = (Vec::new(), false);
+    for c in clips {
+        PREVIEW_VISITS.with(|v| v.set(v.get() + 1));
+        let (lo, hi) = (pts.partition_point(|p| *p <= c.start), pts.partition_point(|p| *p < c.end()));
+        if hi > lo {
+            if locked(c) {
+                left.push(c.id);
+            } else {
+                cuts = true;
+            }
+        }
+    }
+    (left, cuts)
+}
+
 /// Gives `c` the next name of its Auto Rename scheme, when it has one, and counts the scheme up.
 fn take_auto_name(schemes: &mut std::collections::BTreeMap<u64, soundcraft_model::AutoName>, c: &mut Clip) {
     if let Some(scheme) = c.auto_name.and_then(|k| schemes.get_mut(&k)) {
@@ -3555,18 +3594,17 @@ struct CrossfadeReach {
 
 /// The crossfade over `range` at the boundary between `a` and the clip `b` that starts where it ends, held to the
 /// audio in their files (`frames`: their lengths, if they have one).
-fn crossfade_reach(a: &Clip, b: &Clip, range: Range, frames: (Option<Samples>, Option<Samples>)) -> CrossfadeReach {
+fn crossfade_reach(a: &Clip, b: &Clip, range: Range, frames: (Option<Samples>, Option<Samples>), crossed: bool) -> CrossfadeReach {
     // Whether `c`, extended from `was`, still plays every sample from inside its file. Extending
     // a stretched clip's start rounds its offset, so a whole handle can shift the end past the
     // file by a frame; a clip that already read past it may not read further.
     let inside = |c: &Clip, was: &Clip, frames: Option<Samples>| {
         frames.is_none_or(|n| c.source_offset() >= was.source_offset().min(0) && last_frame(c) <= last_frame(was).max(n - 1))
     };
-    let boundary = a.end();
     // `b` keeps starting after `a`: clips with the same start have no order between them, and
     // the crossfade could then be taken for its reverse.
-    let before = boundary - range.start.max(a.start + 1);
-    let after = range.end.min(b.end()) - boundary;
+    let before = if crossed && range.start <= a.start { 0 } else { b.start - range.start.max(a.start + 1) };
+    let after = if crossed && range.end >= b.end() { 0 } else { range.end.min(b.end()) - a.end() };
     // Handles in timeline samples: the mixer plays a stretched clip from `offset + rel / stretch`,
     // so each file sample spans `stretch` timeline samples.
     let a_handle = frames.0.map_or(0, |n| playable_len(n.saturating_sub(a.source_offset()), a.stretch).saturating_sub(a.length)).max(0);
@@ -3599,7 +3637,7 @@ pub fn crossfade_span(s: &Session, a: &Clip, b: &Clip, range: Range) -> Option<R
     if b.start != boundary || range.start >= boundary || range.end <= boundary {
         return None;
     }
-    let reach = crossfade_reach(a, b, range, (material_len(s, a), material_len(s, b)));
+    let reach = crossfade_reach(a, b, range, (material_len(s, a), material_len(s, b)), false);
     let span = Range::new(boundary - reach.ext_b, boundary + reach.ext_a);
     (!span.is_empty()).then_some(span)
 }
@@ -3611,6 +3649,9 @@ pub fn crossfade_span(s: &Session, a: &Clip, b: &Clip, range: Range) -> Option<R
 /// beyond the clip edge (its handle) allows. The crossfade covers the part of the selection both
 /// clips can play: it is shortened on a side whose clip has too little audio, and both clips fade
 /// over that one span. A boundary where neither clip has any is skipped and left as it is.
+/// Two clips that overlap already, as after a first run, keep their overlap when the selection covers it, and it
+/// grows towards an end of the selection that lies inside a clip, as far as the handles allow. A selection of whole
+/// clips changes only the shape.
 pub fn create_fades(s: &mut Session, track: TrackId, range: Range, shape: FadeShape) -> FadesMade {
     let mut out = FadesMade::default();
     if range.is_empty() {
@@ -3630,20 +3671,26 @@ pub fn create_fades(s: &mut Session, track: TrackId, range: Range, shape: FadeSh
     // Crossfades between adjacent clips whose boundary is inside the range.
     for i in 0..n.saturating_sub(1) {
         let (Some(a), Some(b)) = (pl.clips.get(i).cloned(), pl.clips.get(i + 1).cloned()) else { continue };
-        let boundary = a.end();
-        if b.start == boundary && range.start < boundary && range.end > boundary {
-            let CrossfadeReach { ext_a, ext_b, before, after } = crossfade_reach(&a, &b, range, (frames(&a), frames(&b)));
+        let butted = b.start == a.end() && range.start < b.start && range.end > b.start;
+        // A clip that lies inside the other is no neighbour. One that ends with it can be, which the fades tell: both
+        // span the overlap, give or take the rounding of another sample rate.
+        let overlap = a.end() - b.start;
+        let shorter = a.fade_out.len.min(b.fade_in.len);
+        let neighbours = a.start < b.start && (a.end() < b.end() || a.end() == b.end() && shorter > 0 && shorter + 2 >= overlap);
+        let crossed = overlap > 0 && neighbours && range.start <= b.start && range.end >= a.end();
+        if butted || crossed {
+            let CrossfadeReach { ext_a, ext_b, before, after } = crossfade_reach(&a, &b, range, (frames(&a), frames(&b)), crossed);
             // Neither clip gets a plain fade at this boundary either: that would dip there.
             xfaded.push(a.id);
             xfaded.push(b.id);
-            if ext_a + ext_b == 0 {
+            let len = overlap + ext_a + ext_b;
+            if len == 0 {
                 out.skipped += 1;
                 continue;
             }
             if ext_a < after || ext_b < before {
                 out.shortened += 1;
             }
-            let len = ext_a + ext_b;
             if let Some(ca) = pl.clips.get_mut(i) {
                 ca.length += ext_a;
                 ca.fade_out = Fade { len: len.min(ca.length), shape, curvature: 0.0 };
@@ -3656,16 +3703,24 @@ pub fn create_fades(s: &mut Session, track: TrackId, range: Range, shape: FadeSh
             out.made += 1;
         }
     }
-    for c in pl.clips.iter_mut().filter(|c| !xfaded.contains(&c.id)) {
+    out.made += fade_edges(&mut pl.clips, range, shape, &xfaded);
+    out
+}
+
+/// A fade-in on each clip whose start is in `range`, a fade-out on each whose end is, but none on a clip that lies
+/// inside it or is in `except`. The number of fades made.
+pub(crate) fn fade_edges(clips: &mut [Clip], range: Range, shape: FadeShape, except: &[ClipId]) -> usize {
+    let mut made = 0;
+    for c in clips.iter_mut().filter(|c| !except.contains(&c.id)) {
         if range.start <= c.start && range.end > c.start && range.end < c.end() {
             c.fade_in = Fade { len: range.end - c.start, shape, curvature: 0.0 };
-            out.made += 1;
+            made += 1;
         } else if range.end >= c.end() && range.start > c.start && range.start < c.end() {
             c.fade_out = Fade { len: c.end() - range.start, shape, curvature: 0.0 };
-            out.made += 1;
+            made += 1;
         }
     }
-    out
+    made
 }
 
 /// Remove fades on clips touching `range`.

@@ -12,12 +12,12 @@ use egui::{Align2, Color32, ColorImage, CornerRadius, FontId, Mesh, Painter, Pos
 use image::imageops::FilterType;
 use image::{DynamicImage, ImageFormat, RgbImage};
 
-use crate::theme::{Tokens, bold, is_light, mono};
+use crate::theme::{Tokens, bold, is_light, legible, mono};
 use crate::widgets::rounded_vgradient;
 
 mod choice;
-pub use choice::{Look, PluginSkins};
-pub(crate) use choice::{command, menu};
+pub use choice::{Display, Look, PluginSkins};
+pub(crate) use choice::{command, display_command, display_menu, menu};
 
 /// The window a look's wear was drawn for: it leaves the words and boxes there free.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -41,10 +41,13 @@ impl Window {
         match self {
             Self::Dynamics => &[(14.0, false), (20.0, false), (25.0, false), (25.0, true)],
             Self::Equalizer => &[(18.0, false), (20.0, false), (22.0, true), (12.0, true), (22.0, false), (12.0, false)],
-            Self::SingleBand => &[(25.0, true), (25.0, false), (13.0, true), (15.0, false)],
+            Self::SingleBand => &[(25.0, true), (25.0, false), (13.0, true), (18.0, false)],
         }
     }
 }
+
+/// How wide the frame round a dark display is.
+pub(crate) const GLASS_FRAME: f32 = 3.0;
 
 /// How far a wear picture reaches past the panels it is drawn for, on each side.
 const WEAR_MARGIN: f32 = 8.0;
@@ -626,79 +629,109 @@ impl Skin {
         }
         p.add(mesh);
     }
+}
 
-    /// The needle meter of `window` in `rect`, 190 points high and 262 wide: `db` taken off, and its number.
-    pub fn needle(&self, p: &Painter, window: Window, rect: Rect, db: f32, [caption, number]: [&str; 2]) {
-        let Some(scale) = window.meter() else { return };
-        let Scale { full, power, hot: from, .. } = *scale;
-        let [Some(face), Some(glass)] = [Art::Meter, Art::Glass].map(|a| self.picture(a)) else { return };
-        if self.hardware {
-            let shadow = egui::Shadow { offset: [0, 4], blur: 10, spread: 0, color: Color32::from_black_alpha(110) };
-            p.add(shadow.as_shape(rect.shrink(1.0), 10.0));
-        }
+/// The needle meter of `window` in `rect`, 190 points high and 262 wide: `db` taken off, and its number. In a look without
+/// pictures it is drawn in the theme's colours.
+pub(crate) fn needle(p: &Painter, skin: Option<&Skin>, window: Window, rect: Rect, db: f32, [caption, number]: [&str; 2]) {
+    let pictured = skin.filter(|skin| !skin.flat);
+    let hardware = pictured.is_some_and(|skin| skin.hardware);
+    let t = Tokens::current();
+    let Some(scale) = window.meter() else { return };
+    let Scale { full, power, hot: from, .. } = *scale;
+    if hardware {
+        let shadow = egui::Shadow { offset: [0, 4], blur: 10, spread: 0, color: Color32::from_black_alpha(110) };
+        p.add(shadow.as_shape(rect.shrink(1.0), 10.0));
+    }
+    if let Some(skin) = pictured {
+        let Some(face) = skin.picture(Art::Meter) else { return };
         p.image(face.id, rect, face.uv(), Color32::WHITE);
-        let (radius, top, frame) = if self.hardware { (124.0, 58.0, 11.0) } else { (134.0, 50.0, 3.0) };
-        let (ink, hot, needle) = if self.hardware { (0x221a10ff, 0xa0180aff, 0x17110aff) } else { (0xe6e9eaff, 0xffa08aff, 0xffb938ff) };
-        let (ink, hot, needle) = (hex(ink), hex(hot), hex(needle));
-        let band = if self.hardware { hot } else { Tokens::DARK.eq_bands[5] };
-        let base = rect.bottom() - frame;
-        let axle = pos2(rect.center().x, rect.top() + top + radius);
-        let angle = |db: f32| (-48.0 - 84.0 * (db.clamp(0.0, full) / full).powf(power)).to_radians();
-        let at = |r: f32, db: f32| axle + r * Vec2::angled(angle(db));
-        let arc = |r: f32, from: f32| -> Vec<Pos2> {
-            let (a, b) = (angle(from), angle(full));
-            (0..=40).map(|i| axle + r * Vec2::angled(egui::lerp(a..=b, i as f32 / 40.0))).collect()
-        };
-        p.add(Shape::line(arc(radius, 0.0), Stroke::new(1.8, ink)));
-        p.add(Shape::line(arc(radius + 3.0, from), Stroke::new(5.0, band)));
-        for (marks, length, thick) in [(scale.short, 5.0, 1.2), (scale.long, 9.0, 2.0)] {
-            for db in marks {
-                p.line_segment([at(radius, *db), at(radius + length, *db)], Stroke::new(thick, ink));
-            }
+    } else {
+        let edge = if skin.is_some() { Stroke::NONE } else { Stroke::new(1.0, t.border) };
+        p.rect(rect, 4.0, t.slot_bg, edge, egui::StrokeKind::Inside);
+    }
+    let (radius, top, frame) = if hardware { (124.0, 58.0, 11.0) } else { (134.0, 50.0, 3.0) };
+    // The theme's red and amber are for shapes: on a light theme, small words need them darker to read.
+    let reads = |ink: Color32| legible(ink, &[t.slot_bg], 4.5);
+    // The scale, its red numbers and band, and the needle.
+    let [ink, hot, band, needle] = match pictured {
+        Some(skin) if skin.hardware => [0x221a10ff, 0xa0180aff, 0xa0180aff, 0x17110aff].map(hex),
+        Some(_) => [hex(0xe6e9eaff), hex(0xffa08aff), Tokens::DARK.eq_bands[5], hex(0xffb938ff)],
+        None => [t.text, reads(t.eq_bands[5]), t.eq_bands[5], t.eq_bands[4]],
+    };
+    let base = rect.bottom() - frame;
+    let axle = pos2(rect.center().x, rect.top() + top + radius);
+    let angle = |db: f32| (-48.0 - 84.0 * (db.clamp(0.0, full) / full).powf(power)).to_radians();
+    let at = |r: f32, db: f32| axle + r * Vec2::angled(angle(db));
+    let arc = |r: f32, from: f32| -> Vec<Pos2> {
+        let (a, b) = (angle(from), angle(full));
+        (0..=40).map(|i| axle + r * Vec2::angled(egui::lerp(a..=b, i as f32 / 40.0))).collect()
+    };
+    p.add(Shape::line(arc(radius, 0.0), Stroke::new(1.8, ink)));
+    p.add(Shape::line(arc(radius + 3.0, from), Stroke::new(5.0, band)));
+    for (marks, length, thick) in [(scale.short, 5.0, 1.2), (scale.long, 9.0, 2.0)] {
+        for db in marks {
+            p.line_segment([at(radius, *db), at(radius + length, *db)], Stroke::new(thick, ink));
         }
-        for db in scale.numbers.iter().copied() {
-            let color = if db >= from { hot } else { ink };
-            let words = if db == 0.0 { "0".to_owned() } else { format!("−{db}") };
-            p.text(at(radius + 18.0, db) + vec2(0.0, 1.0), Align2::CENTER_CENTER, words, bold(11.0), color);
+    }
+    for db in scale.numbers.iter().copied() {
+        let color = if db >= from { hot } else { ink };
+        let words = if db == 0.0 { "0".to_owned() } else { format!("−{db}") };
+        p.text(at(radius + 18.0, db) + vec2(0.0, 1.0), Align2::CENTER_CENTER, words, bold(11.0), color);
+    }
+    let aside = if hardware { 20.0 } else { 14.0 };
+    p.text(pos2(rect.left() + aside, base - 15.0), Align2::LEFT_CENTER, caption, bold(10.5), ink);
+    if hardware {
+        let field = Rect::from_min_size(pos2(rect.right() - 82.0, base - 25.0), vec2(62.0, 20.0));
+        p.rect_filled(field.translate(vec2(0.0, 1.0)), 4.0, hex(0xffffff66));
+        p.rect_filled(field, 4.0, hex(0x0d0b08ff));
+        p.text(field.center(), Align2::CENTER_CENTER, number, mono(11.0), hex(0xffb454ff));
+    } else {
+        p.text(
+            pos2(rect.right() - 14.0, base - 15.0),
+            Align2::RIGHT_CENTER,
+            number,
+            mono(13.0),
+            if pictured.is_some() { Tokens::DARK.eq_bands[4] } else { reads(needle) },
+        );
+    }
+    // The needle comes up from under the lower edge.
+    let way = Vec2::angled(angle(db));
+    let foot = axle + way * ((base - axle.y) / way.y);
+    let tip = at(radius + 4.0, db);
+    // The cap over its axle.
+    let dome = |r: f32, dx: f32| -> Vec<Pos2> {
+        (0..=24).map(|i| pos2(axle.x + dx, base) + vec2(r, r * 0.92) * Vec2::angled(std::f32::consts::PI * (1.0 + i as f32 / 24.0))).collect()
+    };
+    let Some(skin) = pictured else {
+        let flat = skin.is_some();
+        p.line_segment([foot, tip], Stroke::new(if flat { 3.4 } else { 2.6 }, needle));
+        let (cap, edge) = if flat { (t.knob_ring, Stroke::NONE) } else { (t.button, Stroke::new(1.0, t.border)) };
+        p.add(Shape::convex_polygon(dome(22.0, 0.0), cap, edge));
+        return;
+    };
+    // Its shadow falls on the scale.
+    let shadow = if hardware { hex(0x4a2f0047) } else { Color32::from_black_alpha(153) };
+    p.line_segment([foot + vec2(4.0, 0.0), tip + vec2(4.0, 5.0)], Stroke::new(3.2, shadow));
+    p.line_segment([foot, tip], Stroke::new(2.4, needle));
+    for (r, dx, alpha) in [(26.0, 4.0, 41), (25.0, 2.0, 56)] {
+        p.add(Shape::convex_polygon(dome(r, dx), Color32::from_black_alpha(alpha), Stroke::NONE));
+    }
+    let mut cap = Mesh::default();
+    let shade =
+        |at: Pos2| hex(0x4a4c50ff).lerp_to_gamma(hex(0x08080aff), (((at.y - base) / 22.0 + 1.0) * 0.8 + (at.x - axle.x) / 120.0).clamp(0.0, 1.0));
+    cap.colored_vertex(pos2(axle.x, base), hex(0x08080aff));
+    for (i, at) in (0u32..).zip(dome(24.0, 0.0)) {
+        cap.colored_vertex(at, shade(at));
+        if i > 0 {
+            cap.add_triangle(0, i, i + 1);
         }
-        let aside = if self.hardware { 20.0 } else { 14.0 };
-        p.text(pos2(rect.left() + aside, base - 15.0), Align2::LEFT_CENTER, caption, bold(10.5), ink);
-        if self.hardware {
-            let field = Rect::from_min_size(pos2(rect.right() - 82.0, base - 25.0), vec2(62.0, 20.0));
-            p.rect_filled(field.translate(vec2(0.0, 1.0)), 4.0, hex(0xffffff66));
-            p.rect_filled(field, 4.0, hex(0x0d0b08ff));
-            p.text(field.center(), Align2::CENTER_CENTER, number, mono(11.0), hex(0xffb454ff));
-        } else {
-            p.text(pos2(rect.right() - 14.0, base - 15.0), Align2::RIGHT_CENTER, number, mono(13.0), Tokens::DARK.eq_bands[4]);
-        }
-        // The needle comes up from under the lower edge, its shadow on the scale.
-        let way = Vec2::angled(angle(db));
-        let foot = axle + way * ((base - axle.y) / way.y);
-        let tip = at(radius + 4.0, db);
-        let shadow = if self.hardware { hex(0x4a2f0047) } else { Color32::from_black_alpha(153) };
-        p.line_segment([foot + vec2(4.0, 0.0), tip + vec2(4.0, 5.0)], Stroke::new(3.2, shadow));
-        p.line_segment([foot, tip], Stroke::new(2.4, needle));
-        // The black cap over its axle.
-        let dome = |r: f32, dx: f32| -> Vec<Pos2> {
-            (0..=24).map(|i| pos2(axle.x + dx, base) + vec2(r, r * 0.92) * Vec2::angled(std::f32::consts::PI * (1.0 + i as f32 / 24.0))).collect()
-        };
-        for (r, dx, alpha) in [(26.0, 4.0, 41), (25.0, 2.0, 56)] {
-            p.add(Shape::convex_polygon(dome(r, dx), Color32::from_black_alpha(alpha), Stroke::NONE));
-        }
-        let mut cap = Mesh::default();
-        let shade =
-            |at: Pos2| hex(0x4a4c50ff).lerp_to_gamma(hex(0x08080aff), (((at.y - base) / 22.0 + 1.0) * 0.8 + (at.x - axle.x) / 120.0).clamp(0.0, 1.0));
-        cap.colored_vertex(pos2(axle.x, base), hex(0x08080aff));
-        for (i, at) in (0u32..).zip(dome(24.0, 0.0)) {
-            cap.colored_vertex(at, shade(at));
-            if i > 0 {
-                cap.add_triangle(0, i, i + 1);
-            }
-        }
-        p.add(cap);
-        p.add(Shape::line(dome(24.0, 0.0), Stroke::new(1.0, Color32::BLACK)));
-        let shine = (0..=12).map(|i| pos2(axle.x, base) + vec2(20.0, 18.4) * Vec2::angled(egui::lerp(3.78..=5.0, i as f32 / 12.0)));
-        p.add(Shape::line(shine.collect(), Stroke::new(1.4, Color32::from_white_alpha(110))));
+    }
+    p.add(cap);
+    p.add(Shape::line(dome(24.0, 0.0), Stroke::new(1.0, Color32::BLACK)));
+    let shine = (0..=12).map(|i| pos2(axle.x, base) + vec2(20.0, 18.4) * Vec2::angled(egui::lerp(3.78..=5.0, i as f32 / 12.0)));
+    p.add(Shape::line(shine.collect(), Stroke::new(1.4, Color32::from_white_alpha(110))));
+    if let Some(glass) = skin.picture(Art::Glass) {
         p.image(glass.id, rect, glass.uv(), Color32::WHITE);
     }
 }

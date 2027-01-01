@@ -159,6 +159,7 @@ mod shared_controls;
 mod shortcuts;
 mod side_lists_access;
 mod side_lists_text;
+mod slot_copy_keys;
 mod small_screens;
 mod solo_mute_clicks;
 mod split_left_out;
