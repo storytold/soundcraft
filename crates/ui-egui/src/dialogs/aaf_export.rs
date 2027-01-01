@@ -183,10 +183,15 @@ fn note_text(note: &str) -> String {
     if let Some((folder, rest)) = note.strip_prefix('“').and_then(|note| note.rsplit_once("” ")) {
         return text(&format!("“{{folder}}” {rest}")).replace("{folder}", folder);
     }
-    match note.split_once(": ") {
-        Some((reason, names)) => format!("{}: {names}", text(reason)),
-        None => text(note).to_owned(),
+    // A reason or a name may hold ": " itself: the reason is the first part the catalog has.
+    let reasons = note.match_indices(": ").map(|(at, _)| note.split_at(at));
+    for (reason, names) in reasons {
+        let shown = text(reason);
+        if shown != reason {
+            return format!("{shown}{names}");
+        }
     }
+    text(note).to_owned()
 }
 
 /// Show the summary on success or leave the user's choices intact for a retry.
@@ -218,6 +223,8 @@ mod tests {
         let _ru = enter(Language::Russian);
         assert_eq!(super::note_text(note), "Плагины не перенесены: Vocal: lead, Plugins were left out");
         assert_eq!(super::note_text("The session comments were left out"), "Комментарии сессии не перенесены");
+        let solo = "Solo was left out: these tracks are silent here and heard in the AAF: Bass: DI";
+        assert_eq!(super::note_text(solo), "Соло не перенесено: эти дорожки здесь не звучат, а в AAF слышны: Bass: DI");
         let note = "“My ” takes” keeps its own permissions, which let fewer people in than the AAF does";
         assert!(super::note_text(note).starts_with("«My ” takes» сохраняет"), "{}", super::note_text(note));
     }
