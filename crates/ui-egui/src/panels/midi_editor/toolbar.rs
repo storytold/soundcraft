@@ -1,5 +1,5 @@
 //! The MIDI Editor's toolbar, under its title strip (#2443): the view switch and the tools, the
-//! Actions menu and Humanize, the menus for note color, grid and note length, the scale pickers,
+//! Actions menu and Humanize, the menus for note color, grid and note length, the scale pickers with Snap to Scale,
 //! Quantize with its strength and swing, Fit, and the switch that keeps the editor on the selected
 //! track. Everything it changes goes through a registered command.
 //!
@@ -18,10 +18,11 @@ use crate::localization::text;
 use crate::theme::{Tokens, bold, regular};
 use crate::toolbar::{note_value_id, note_value_name};
 use crate::widgets::{SelectorLabels, selector_box_named};
-use egui::{Align2, Color32, FontId, Id, Key, Popup, Rect, Role, Sense, Stroke, StrokeKind, Ui, WidgetInfo, pos2, vec2};
+use egui::{Align2, Color32, FontId, Id, Key, PointerButton, Popup, Rect, Role, Sense, Stroke, StrokeKind, Ui, WidgetInfo, pos2, vec2};
 use serde_json::{Value, json};
 use soundcraft_engine::cmd::{
-    MidiEditorTool, MidiEditorView, MidiNoteColor, MidiNoteLength, MidiQuantize, ScaleChoice, midi_editor_scale, midi_follows_track, session_key_at,
+    MidiEditorTool, MidiEditorView, MidiNoteColor, MidiNoteLength, MidiQuantize, ScaleChoice, midi_editor_scale, midi_editor_scale_snap,
+    midi_follows_track, session_key_at,
 };
 use soundcraft_midi::{Note, Scale, pitch_class_name};
 use soundcraft_model::ClipId;
@@ -94,6 +95,7 @@ enum Item {
     Length,
     ScaleRoot,
     Scale,
+    SnapToScale,
     Quantize,
     Strength,
     Swing,
@@ -113,7 +115,7 @@ fn groups(view: MidiEditorView, has_clip: bool) -> Vec<Vec<Item>> {
             let color = (view == MidiEditorView::PianoRoll).then_some(Item::Color);
             groups.push(color.into_iter().chain([Item::Grid, Item::Length]).collect());
             if view == MidiEditorView::PianoRoll {
-                groups.push(vec![Item::ScaleRoot, Item::Scale]);
+                groups.push(vec![Item::ScaleRoot, Item::Scale, Item::SnapToScale]);
             }
             groups.push(vec![Item::Quantize, Item::Strength, Item::Swing]);
         }
@@ -274,6 +276,7 @@ fn width(app: &SoundApp, ui: &Ui, item: Item, size: Size, clip: Option<ClipId>) 
         Item::Actions => text_width(ui, text("Actions"), font()) + PAD + 4.0 + CARET_W,
         Item::Humanize => text_width(ui, text("Humanize…"), font()) + 2.0 * PAD,
         Item::Fit => (text_width(ui, text("Fit"), font()) + 2.0 * PAD).max(size.icon_w),
+        Item::SnapToScale => (text_width(ui, text("Snap to Scale"), font()) + 2.0 * PAD).max(size.icon_w),
         Item::ScaleRoot | Item::Scale => {
             let Some(cid) = clip else { return 0.0 };
             let (label, value) = scale_labelled(app, item, cid);
@@ -450,6 +453,7 @@ fn control(app: &SoundApp, ui: &mut Ui, item: Item, r: Rect, size: Size, clip: O
         }
         Item::Fit => text_button(ui, r, "midi_fit", text("Fit"), text("Show the whole clip")).clicked().then_some(Run::Fit),
         Item::ScaleRoot | Item::Scale => scale_picker(app, ui, item, r, size, clip?),
+        Item::SnapToScale => snap_to_scale(app, ui, r, clip?),
         Item::Color => {
             let current = MidiNoteColor::current(s);
             labelled_menu(app, ui, item, r, size, |ui| {
@@ -538,6 +542,26 @@ fn text_button(ui: &mut Ui, r: Rect, key: &str, label: &str, tip: &str) -> egui:
     let color = paint_button(ui, r, false, resp.hovered(), resp.has_focus());
     ui.painter().text(r.center(), Align2::CENTER_CENTER, label, font(), color);
     resp.on_hover_text(tip)
+}
+
+/// The Snap to Scale toggle, which new and moved notes follow. It is off-limits while no scale is
+/// shown, and says why.
+fn snap_to_scale(app: &SoundApp, ui: &mut Ui, r: Rect, cid: ClipId) -> Option<Run> {
+    let s = app.engine.session();
+    let enabled = midi_editor_scale(s).resolve(s, s.find_clip(cid).map_or(0, |(_, c)| c.start)).is_some();
+    let (name, on) = (text("Snap to Scale"), midi_editor_scale_snap(s));
+    let resp = ui.interact(r, ui.scope_id().with("midi_snap_to_scale"), if enabled { Sense::click() } else { Sense::hover() });
+    resp.widget_info(|| WidgetInfo::selected(Role::Button, enabled, on, name));
+    let color = paint_button(ui, r, on, enabled && resp.hovered(), enabled && resp.has_focus());
+    let color = if enabled { color } else { color.gamma_multiply(0.5) };
+    ui.painter().text(r.center(), Align2::CENTER_CENTER, name, font(), color);
+    let tip = if enabled { name } else { text("Choose a scale, or add a session key, to snap to it") };
+    let resp = resp.on_hover_text(tip);
+    // As with the pickers, the mouse leaves the keyboard to the roll; Enter keeps it on the toggle.
+    if resp.clicked_by(PointerButton::Primary) {
+        resp.surrender_focus();
+    }
+    resp.clicked().then(|| Run::Set("midi.scale_snap", json!({"on": !on})))
 }
 
 /// The scale pickers: a root, and a scale or follow the session key or none.

@@ -3,7 +3,7 @@ use super::clips::{ClipFx, clip_fx_params, render_clip, within_lookahead};
 use super::instances::{INSTRUMENT_SLOT, PluginFailures, PreparedInstance, create_instance_for, has_state, is_third_party, made_outside};
 use super::live_midi::{AUDITION_QUIET_SECS, AUDITION_RING_CAP_SECS, AUDITION_TAIL_SECS, Audition, LiveMidi, LiveNotes, MidiPorts, midi_thru};
 use super::meter::{InsertLevels, InsertReadings, insert_peaks};
-use super::midi::{ChaseEvent, ClipNotes, chase_controllers, chase_scratch, schedule_notes};
+use super::midi::{Chase, ChaseEvent, ClipNotes, chase_controllers, chase_scratch, midi_offset, release_moved, schedule_notes, tell_clip_notes};
 use super::pan::{PanSpec, apply_matrix_span, build_matrix};
 use super::param_steps::{run_plugin, step_at};
 use super::parts::Offered;
@@ -384,6 +384,8 @@ pub(crate) struct Strip {
     pub(crate) restore_controllers: bool,
     /// The last block played the clips: stopped monitoring has their sustain pedal to let go of.
     pub(crate) clips_played: bool,
+    /// How late the clips' MIDI played in the last block that played them ([`midi_offset`]).
+    clips_offset: i64,
     pub(crate) bounce_skip_source: bool,
     pub(crate) bounce_skip_fader: bool,
     pub(crate) muted: bool,
@@ -1084,6 +1086,7 @@ impl Strip {
             chase: true,
             restore_controllers: false,
             clips_played: false,
+            clips_offset: 0,
             bounce_skip_source: false,
             bounce_skip_fader: false,
             muted: false,
@@ -1488,12 +1491,29 @@ fn render_instrument(s: &Session, t: &Track, strip: &mut Strip, live: &LiveInput
         // A seek sends every channel's controllers again; live controllers that were let go only
         // moved the first channel, where live input plays.
         let restore = std::mem::take(&mut strip.restore_controllers);
-        let channels = if chase { u16::MAX } else { u16::from(restore) };
-        let mut chased = channels != 0;
+        let mut chased = chase || restore;
+        // An offset changed while playing moves the clips under the playhead. The notes whose end that skips end before
+        // any controllers are sent: a pedal that is down at the new place would hold them.
+        let mut moved_from = None;
+        if !live.monitor_only {
+            let offset = midi_offset(s, t);
+            let before = std::mem::replace(&mut strip.clips_offset, offset);
+            if before != offset && !chase && strip.clips_played {
+                release_moved(s, t, pos, inst, &mut strip.held, &mut strip.live);
+                moved_from = Some(pos.saturating_sub(before));
+            }
+        }
+        let restore_live = || if moved_from.is_some() { Chase::RestoreAfterMove } else { Chase::Reset(1) };
         if chased {
-            chase_controllers(s, t, pos, inst, &mut strip.chase_events, channels, &mut strip.live);
+            let why = if chase { Chase::Reset(u16::MAX) } else { restore_live() };
+            chase_controllers(s, t, pos, inst, &mut strip.chase_events, why, &mut strip.live);
             // What a device still holds (a bend, the mod wheel) goes on top; it won't send it again.
             strip.live.resend_controllers(inst.plugin.as_mut());
+        }
+        // Apply skipped pedal releases and reconcile the controllers at the new clip position.
+        if let Some(from) = moved_from {
+            chase_controllers(s, t, pos, inst, &mut strip.chase_events, Chase::Moved(from), &mut strip.live);
+            strip.live.resend_after_move(inst.plugin.as_mut());
         }
         // Live sources that went away (a port that lost input, an input the track no longer
         // listens to) let go first, before anything of this block reaches the instrument. The
@@ -1505,7 +1525,7 @@ fn render_instrument(s: &Session, t: &Track, strip: &mut Strip, live: &LiveInput
         // start of the block keeps its new value.
         strip.live.begin_block();
         if midi_thru(t) && strip.live.reconcile(t, live.midi_lost, live.ports, inst.plugin.as_mut()) {
-            chase_controllers(s, t, pos, inst, &mut strip.chase_events, 1, &mut strip.live);
+            chase_controllers(s, t, pos, inst, &mut strip.chase_events, restore_live(), &mut strip.live);
             strip.live.resend_controllers(inst.plugin.as_mut());
             chased = true;
         }
@@ -1542,8 +1562,7 @@ fn render_instrument(s: &Session, t: &Track, strip: &mut Strip, live: &LiveInput
                 }
             }
         }
-        let first_channel_notes = strip.held.held().first().copied().unwrap_or(0);
-        strip.live.set_clip_notes((0..128u8).filter(|note| first_channel_notes & (1u128 << note) != 0));
+        tell_clip_notes(&strip.held, &mut strip.live);
         if midi_thru(t) {
             strip.live.play(t, inst.plugin.as_mut(), live.midi, live.ports, frames);
         } else if strip.live.touched() && strip.live.release(inst.plugin.as_mut()) {
@@ -1596,7 +1615,7 @@ fn render_instrument(s: &Session, t: &Track, strip: &mut Strip, live: &LiveInput
                 // mod wheel), and not by a chase in a later block, whose controller reset would
                 // undo live input's. Stopped, the clips' pedal is not held (as above).
                 // The reset took every channel's controllers, so every channel gets them back.
-                chase_controllers(s, t, pos, inst, &mut strip.chase_events, u16::MAX, &mut strip.live);
+                chase_controllers(s, t, pos, inst, &mut strip.chase_events, Chase::Reset(u16::MAX), &mut strip.live);
                 for channel in 0..if is_third_party(&inst.id) { 16 } else { 1 } {
                     inst.plugin.midi(0, [0xB0 | channel, 64, 0]);
                 }

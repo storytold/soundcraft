@@ -686,8 +686,9 @@ fn decode_for(e: &Engine, path: &str, to: ImportTo<'_>) -> Result<crate::io::Dec
     let (rate, quality) = (e.session().sample_rate.hz(), e.src_quality());
     let room = crate::io::remaining_decoded_audio(e.session());
     match to {
-        // A file too long to hold in memory is converted into the saved session's folder; a
-        // session never saved has none here, so such a file is refused as before.
+        // A long file that can't play from disk as it is gets converted into the saved session's
+        // folder. A session never saved has none here: the file is held in memory, or refused when
+        // it is too long for that.
         ImportTo::Session => crate::io::decode_import_into(path, rate, quality, room, crate::io::LargeImport::for_session(e, None).as_ref()),
         #[cfg(any(unix, windows))]
         ImportTo::Link => crate::io::decode_link(path, rate, quality, room, &e.media_catalog),
@@ -878,16 +879,16 @@ fn bounce_range(e: &Engine, id: &str, p: &Value) -> Result<soundcraft_time::Rang
 fn bounce(e: &mut Engine, p: &Value) -> Result<Value> {
     let job = bounce_job(e, p)?;
     let path = job.path().to_string_lossy().into_owned();
-    let (sample_rate, frames) = (job.sample_rate(), job.frames());
-    let seconds = frames as f64 / sample_rate.as_f64();
+    let sample_rate = job.sample_rate();
     let target = loudness_target(p)?;
     let done = job.run()?;
+    let seconds = done.frames as f64 / sample_rate.as_f64();
     let mut out = json!({
         "path": path,
         "bytes": done.bytes,
         "seconds": seconds,
         "sample_rate": sample_rate.hz(),
-        "frames": frames,
+        "frames": done.frames,
         "peak_db": done.peak_db,
         "lufs": done.lufs,
         "true_peak_db": done.true_peak_db,

@@ -20,7 +20,7 @@ When you close a gap, delete its entry (or shrink it) in the same PR, and bump t
 | G-03 | **Alpha blocker.** Session exchange remains incomplete (AAF import of external WAV, linked MXF and embedded PCM; OMF import of embedded PCM; a first AAF export, not yet tried in another DAW; no OMF export or `.ptx`) | File formats | [file-format-parity.md](file-format-parity.md) | 50–90 |
 | G-04 | Open correctness bugs in features counted as done (~25 issues) | Stability | this file | 25–40 |
 | G-05 | Embedded CLAP editors missing on macOS | Ecosystem | [plugin-parity.md](plugin-parity.md) | 4–9 |
-| G-06 | Compressed, converted and short sources decoded whole into RAM (recording to disk is done: #84, #888; long WAV and AIFF files play from disk) | Performance | [hardware-parity.md](hardware-parity.md) | 15–25 |
+| G-06 | Short sources, and long ones that can't play as they are when linked, copied into a Media Folder, part of a movie, or imported by command into a session never saved, decoded whole into RAM (recording to disk is done: #84, #888; long files play from disk) | Performance | [hardware-parity.md](hardware-parity.md) | 15–25 |
 | G-07 | Pro Tools comparison and wider fidelity cases (phase-1 harness in) | Features | this file | 15–25 |
 | G-08 | Built-in plugin catalogue thin and unverified | Features | [plugin-parity.md](plugin-parity.md) | 80–120 |
 | G-09 | English-first UI with pt-BR and zh-Hans catalogs (neither native-reviewed); all fixed UI strings covered, CJK fallback ships, no other Pro Tools languages and no RTL/complex-script shaping | Localization | [localization-parity.md](localization-parity.md) | 55–90 |
@@ -370,9 +370,16 @@ launch #142; Linux #45, #107.
   and as soon as they are imported. An import into a saved session is copied into it at once; one
   into a session never saved (or whose folder can't be written) plays the original until a save
   copies it. If the original can't be read by then, the session is saved with a link to it.
-- **Missing:** playing compressed files, and files at another sample rate, from disk before the
-  session has been saved and opened again. A copy into a Media Folder is still decoded whole.
-- **Impact:** a session of many long compressed or converted imports can exhaust memory.
+  Long compressed files, and files at another sample rate, are converted to a WAV file on disk as
+  they are imported, and play from it.
+- **Missing:** a session never saved has a folder to convert into only when the import is made in
+  the app; by command (command line, automation) those are held in memory. The converted file of a
+  session never saved stays in the autosave folder after the session is saved or discarded, and in a
+  saved session it stays in `Audio Files` after an undo or closing without saving. A movie's
+  soundtrack is still decoded whole. A copy
+  into a Media Folder is still decoded whole, and so is a link to a compressed file or one at
+  another rate, each time it is opened.
+- **Impact:** a session of many long compressed or converted links can exhaust memory.
 - **Estimate:** ≈ 15–25 h.
 
 ### G-07. Fidelity harness against Pro Tools
@@ -513,6 +520,7 @@ missing. Out of scope unless the owner decides otherwise.
 | 2026-12-25 | minor | G-01: further output devices on WASAPI, for interfaces that Windows shows as one device per pair of outputs; outputs past the main mix's width remain on ASIO, ALSA and the web; estimates unchanged |
 | 2026-12-24 | minor | G-02 shrunk: MIDI and instrument tracks play to external MIDI ports (macOS and Windows checked, Linux to an ALSA sequencer client); thru, note chasing, default programs, clock and loop/merge recording remain; estimate 8–15 h |
 | 2026-12-23 | minor | G-01: with delay compensation on, takes line up with what was heard whatever latent plug-ins the session has; estimates unchanged |
+| 2026-12-23 | minor | G-06: long imports play from disk at once, compressed and other-rate files from a WAV they are converted into; links to such files remain. Estimate not remeasured |
 | 2026-12-23 | minor | G-06: long WAV and AIFF imports play from disk at once; compressed and converted files remain. Estimate not remeasured |
 | 2026-12-23 | trivial | G-03 shrunk: embedded AAF import keeps clip gain lines, linear fades and markers; marker colours, other transition curves and everything for AAFs with external media remain; estimates unchanged |
 | 2026-12-23 | trivial | G-01: Window › System Usage also shows the dropouts the audio device reported (xruns), or says the audio system does not report them (WASAPI playback); `ui.audio_load` returns them as `xruns`; estimates unchanged |

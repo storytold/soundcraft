@@ -687,6 +687,7 @@ pub(super) fn analyze(engine: &Engine, path: &str, dir: &str, id: Option<&str>) 
     let mut stored = Vec::new();
     let mut imported = Vec::new();
     let mut lines = LineNotes::default();
+    let mut levels = Levels::default();
     let tracks: Vec<_> = c
         .tracks
         .iter()
@@ -700,7 +701,7 @@ pub(super) fn analyze(engine: &Engine, path: &str, dir: &str, id: Option<&str>) 
             // The checks the import makes, from the file's metadata: no audio is read here.
             let mut name = track_name(t);
             let long_name = shorten_name(&mut name);
-            match check_track(&opened.preview, s.sample_rate.hz(), t) {
+            match check_track(&opened.preview, s.sample_rate.hz(), t, &mut levels) {
                 Ok(checked) => {
                     imported.extend(checked.edits.iter().map(|e| e.leaf.index));
                     lines.add(&checked);
@@ -719,6 +720,10 @@ pub(super) fn analyze(engine: &Engine, path: &str, dir: &str, id: Option<&str>) 
                 }
                 Err(e) => {
                     let problem = e.to_string();
+                    if levels.preview_incomplete {
+                        refused.push(format!("Track {} ({name}) was not fully checked: {problem}", index + 1));
+                        return json!({"index":index,"name":name,"channels":channels,"clips":clips.count(),"importable":false,"preview_incomplete":true,"problem":problem});
+                    }
                     refused.push(format!("Track {} ({name}) cannot be imported: {problem}", index + 1));
                     json!({"index":index,"name":name,"channels":channels,"clips":clips.count(),"importable":false,"problem":problem})
                 }
@@ -726,6 +731,9 @@ pub(super) fn analyze(engine: &Engine, path: &str, dir: &str, id: Option<&str>) 
         })
         .collect();
     unnamed(c.tracks.iter().filter(|t| t.kind == CKind::Sound), &mut opened.warnings);
+    if tracks.iter().any(|track| track["preview_incomplete"] == true) {
+        opened.warnings.push("Separate imports can copy shared audio again. Import composition markers only once.".to_owned());
+    }
     opened.warnings.extend(refused);
     opened.warnings.append(&mut stored);
     // With no rate tag and sound slots clocked at the picture rate, the reader assumes 48 kHz for
@@ -995,8 +1003,9 @@ pub(super) fn import(engine: &Engine, token: &Value, params: &Value) -> Result<(
         lines: LineNotes::default(),
         stored: mixed.then(Vec::new),
     };
+    let mut levels = Levels::default();
     for (i, t) in tracks.into_iter().enumerate().filter(|(i, _)| selected.contains(i)) {
-        builder.track(t).map_err(|e| bad(format!("track {} ({}): {e}", i + 1, track_name(t))))?;
+        builder.track(t, &mut levels).map_err(|e| bad(format!("track {} ({}): {e}", i + 1, track_name(t))))?;
     }
     builder.lines.warn(&mut opened.warnings);
     if builder.limited > 0 {
@@ -1076,13 +1085,13 @@ impl CheckedTrack<'_> {
 /// channel layout, embedded PCM, the source window and rate, gain and transitions. The preview flags
 /// a track this refuses, and the import checks each selected track with it before reading audio, so
 /// the two agree.
-fn check_track<'a>(reader: &'a Media, sr: u32, t: &'a CTrack) -> Result<CheckedTrack<'a>> {
+fn check_track<'a>(reader: &'a Media, sr: u32, t: &'a CTrack, levels: &mut Levels) -> Result<CheckedTrack<'a>> {
     let doc = reader.document();
     let mut edits = Vec::new();
     let mut layout = None;
     // The layout of a clip left out, for a track that has no other.
     let mut left_out = None;
-    let mut levels = Levels::default();
+    levels.begin_track();
     // What each source keeps in memory, counted once however many of the track's edits use it.
     let mut full_sources: HashMap<usize, u64> = HashMap::new();
     let places = arrange(&t.items, sr);
@@ -1205,8 +1214,8 @@ fn add_held(held: u64, cost: Option<u64>) -> Result<u64> {
         .ok_or_else(|| bad("selected full sources exceed the decoded import limit; select fewer tracks"))
 }
 impl Builder<'_> {
-    fn track(&mut self, t: &CTrack) -> Result<()> {
-        let checked = check_track(self.reader, self.session.sample_rate.hz(), t)?;
+    fn track(&mut self, t: &CTrack, levels: &mut Levels) -> Result<()> {
+        let checked = check_track(self.reader, self.session.sample_rate.hz(), t, levels)?;
         self.lines.add(&checked);
         if let Some(stored) = &mut self.stored {
             stored.push((track_name(t), checked.edits.iter().map(|e| e.leaf.index).collect()));

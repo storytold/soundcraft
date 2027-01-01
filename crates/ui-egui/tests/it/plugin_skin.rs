@@ -46,7 +46,10 @@ fn harness_of(plugin: &str, look: Look) -> (Harness<'static, SoundApp>, TrackId)
 }
 
 fn knobs(h: &Harness<'_, SoundApp>) -> Vec<(String, Rect)> {
-    let title = h.get_by(|n| n.role() == Role::Window && n.label().is_some_and(|l| l.contains("EQ 7-Band") || l.contains("Compressor")));
+    let title = h.get_by(|n| {
+        n.role() == Role::Window
+            && n.label().is_some_and(|l| ["EQ 7-Band", "Compressor", "Expander/Gate", "De-Esser"].iter().any(|title| l.contains(title)))
+    });
     title.get_all_by_role(Role::Slider).map(|n| (n.accesskit_node().label().unwrap_or_default(), n.rect())).collect()
 }
 
@@ -100,6 +103,20 @@ fn a_look_keeps_the_compressors_controls_and_shows_its_reduction() {
 }
 
 #[test]
+fn a_look_keeps_the_gates_and_the_de_essers_controls() {
+    for plugin in ["expander_gate", "de_esser"] {
+        let (stock, _) = harness_of(plugin, Look::Stock);
+        let before = knobs(&stock);
+        assert!(before.len() > 2);
+        for look in [Look::Flat, Look::Metal, Look::Hardware] {
+            let (h, _) = harness_of(plugin, look);
+            assert_eq!(knobs(&h), before, "{plugin}: {look:?}");
+            assert_eq!(h.query_by_role_and_label(Role::Image, "Gain reduction").is_some(), look != Look::Flat, "{plugin}: {look:?}");
+        }
+    }
+}
+
+#[test]
 fn a_click_on_the_lever_flips_it_from_either_end() {
     let (mut h, track) = harness(Look::Hardware);
     // The lever stands across both halves of the switch, left of their words.
@@ -128,19 +145,21 @@ fn shown(h: &Harness<'_, SoundApp>) -> Vec<Display> {
 
 #[test]
 fn every_look_can_show_the_meter_and_the_graph_in_the_same_place() {
-    let mut places = Vec::new();
-    for look in Look::ALL {
-        let (mut h, _) = harness_of("compressor", look);
-        assert_eq!(shown(&h), [look.display()], "{look:?} by itself");
-        for display in Display::ALL {
-            h.state_mut().run("ui.plugin_display", json!({"plugin": "compressor", "display": display.id()})).unwrap();
-            h.run_steps(3);
-            assert_eq!(shown(&h), [display], "{look:?}");
-            let label = if display == Display::Meter { "Gain reduction" } else { "Output level by input level" };
-            places.push((h.get_by_role_and_label(Role::Image, label).rect(), knobs(&h)));
+    for plugin in ["compressor", "expander_gate"] {
+        let mut places = Vec::new();
+        for look in Look::ALL {
+            let (mut h, _) = harness_of(plugin, look);
+            assert_eq!(shown(&h), [look.display()], "{plugin}: {look:?} by itself");
+            for display in Display::ALL {
+                h.state_mut().run("ui.plugin_display", json!({"plugin": plugin, "display": display.id()})).unwrap();
+                h.run_steps(3);
+                assert_eq!(shown(&h), [display], "{plugin}: {look:?}");
+                let label = if display == Display::Meter { "Gain reduction" } else { "Output level by input level" };
+                places.push((h.get_by_role_and_label(Role::Image, label).rect(), knobs(&h)));
+            }
         }
+        assert!(places.windows(2).all(|two| two[0] == two[1]), "{plugin}: something moved");
     }
-    assert!(places.windows(2).all(|two| two[0] == two[1]), "something moved");
 }
 
 #[test]
@@ -198,8 +217,12 @@ fn enter_and_a_screen_readers_press_open_the_displays_menu() {
 #[test]
 fn a_display_is_refused_where_there_is_none_to_pick() {
     let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
-    for wrong in [json!({"plugin": "eq_7band", "display": "graph"}), json!({"plugin": "compressor", "display": "dial"}), json!({"display": "meter"})]
-    {
+    for wrong in [
+        json!({"plugin": "eq_7band", "display": "graph"}),
+        json!({"plugin": "de_esser", "display": "graph"}),
+        json!({"plugin": "compressor", "display": "dial"}),
+        json!({"display": "meter"}),
+    ] {
         assert!(app.run("ui.plugin_display", wrong.clone()).is_err(), "{wrong}");
     }
     assert_eq!(app.ui.plugin_skins, Default::default());
