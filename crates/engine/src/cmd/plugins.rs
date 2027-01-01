@@ -198,8 +198,9 @@ fn load_again(e: &Engine, p: &Value) -> Result<Value> {
     if !plugin_activity::release(format, plugin) {
         return Err(bad(CMD, format!("`{plugin}` ({format}) isn't switched off")));
     }
-    // With the session's last one back, the plugins it doesn't use have no reason to stay off.
-    let all = !super::clap::holds_any(e.session()) && plugin_activity::end_hold_all();
+    // With the session's last one back, the plugins it doesn't use have no reason to stay off. A session without any,
+    // like the empty one while the question after a crash is up, says nothing about the others.
+    let all = super::clap::has_all_back(e.session()) && plugin_activity::end_hold_all();
     let mut reply = json!({"plugin": plugin, "format": format});
     if all {
         reply["all"] = json!(true);

@@ -1852,9 +1852,10 @@ impl Engine {
     }
 
     /// Whether audio would run through an installed plugin of the session now: one that isn't inactive or kept
-    /// switched off. A plugin that isn't installed counts too, nothing is loaded to find out.
+    /// switched off, on a track that isn't heard by its frozen render. A plugin that isn't installed counts too, nothing
+    /// is loaded to find out.
     pub fn plays_installed_plugins(&self) -> bool {
-        self.doc.tracks.iter().filter(|t| !t.inactive).any(|t| {
+        self.doc.tracks.iter().filter(|t| !t.inactive && !soundcraft_mix::plays_render(&self.doc, t)).any(|t| {
             let mut plugins = t.instrument.iter().chain(t.mixer.inserts.iter().flatten().filter(|i| i.active));
             plugins.any(|i| soundcraft_mix::is_third_party(&i.plugin) && cmd::clap::held_name(&i.plugin).is_none())
         })

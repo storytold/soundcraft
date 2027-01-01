@@ -1216,6 +1216,77 @@ fn after_a_crash_during_playback_the_session_can_open_with_every_installed_plugi
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A script can turn plugins on while the question after a crash during playback is up. One of them leaves the others off;
+/// all of them answer the question, so the waiting session opens and no button that says "Off" is left.
+#[test]
+fn plugins_turned_on_over_the_control_port_while_the_question_is_up() {
+    use soundcraft_dsp::plugin_activity::{all_held, hold_all};
+    let _one = one_at_a_time();
+    clap_fixture::fixture_dir();
+    let dir = folder("recovery-question-script");
+    let song = dir.join("Night Drive.scraft");
+    let mut first = launch(&dir.join("Autosave"));
+    first.run("track.new", json!({"name": "Vocal"})).unwrap();
+    first.run("track.new", json!({"kind": "instrument", "name": "Keys"})).unwrap();
+    first.engine.session_mut().tracks[0].mixer.inserts[0] = Some(soundcraft_model::Insert::new("clap:org.soundcraft.test.gain"));
+    first.engine.session_mut().tracks[1].instrument = Some(soundcraft_model::Insert::new("clap:org.soundcraft.test.synth"));
+    first.run("session.save_as", json!({"path": song})).unwrap();
+    drop(first);
+    hold_all();
+    let mut h = window(&dir.join("Autosave"));
+    h.state_mut().playback_crash = Some("Night Drive".to_owned());
+    soundcraft_ui_egui::dialogs::open_path(h.state_mut(), &song);
+    h.run_steps(3);
+
+    let one = h.state_mut().run("plugins.load_again", json!({"plugin": "Fixture Synth", "format": "CLAP"})).unwrap();
+    h.run_steps(3);
+    assert!(one.get("all").is_none() && all_held(), "the empty session says nothing about the others: {one}");
+    assert!(h.query_by_label("Open With Plugins Off").is_some() && h.state().engine.path.is_none(), "still a question");
+
+    h.state_mut().run("plugins.load_again", json!({})).unwrap();
+    h.run_steps(4);
+    assert!(h.query_by_label("Open With Plugins Off").is_none() && !all_held());
+    assert!(h.state().engine.path.is_some() && h.state().engine.switched_off_plugins().is_empty());
+    drop(h);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A track heard by its frozen render runs no audio through its plugins, so they aren't put on record.
+#[test]
+fn a_frozen_tracks_plugins_are_not_on_record_while_it_plays() {
+    use soundcraft_dsp::plugin_activity::{finish, start};
+    use soundcraft_model::{Clip, Insert, SourceAudio, SourceId};
+    let _one = one_at_a_time();
+    clap_fixture::fixture_dir();
+    let dir = folder("recovery-frozen");
+    let notes = dir.join("notes");
+    let player = soundcraft_playback::Player::new(soundcraft_engine::Engine::default().session_arc());
+    let mut app = SoundApp::new(soundcraft_engine::Engine::default(), Some(player), Services::default());
+    app.run("track.new", json!({"name": "Vocal"})).unwrap();
+    let s = app.engine.session_mut();
+    let audio = craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.25; 96_000]] };
+    s.pool.insert(SourceId(77), std::sync::Arc::new(SourceAudio::new(audio)));
+    let clip = Clip::audio(s.new_clip_id(), "dc", SourceId(77), 0, 0, 96_000);
+    s.tracks[0].playlist_mut().unwrap().clips.push(clip);
+    s.tracks[0].mixer.inserts[0] = Some(Insert::new("clap:org.soundcraft.test.gain"));
+    let ctx = egui::Context::default();
+    start(&notes).unwrap();
+    for frozen in [true, false] {
+        app.run("track.freeze", json!({"tracks": ["Vocal"], "value": frozen})).unwrap();
+        app.logic(&ctx);
+        app.run("transport.play", json!({})).unwrap();
+        app.logic(&ctx);
+        assert!(app.is_playing());
+        let noted = std::fs::read_dir(&notes).unwrap().flatten().any(|f| f.metadata().unwrap().len() > 0);
+        assert_eq!(noted, !frozen, "frozen {frozen}");
+        app.run("transport.stop", json!({})).unwrap();
+        app.logic(&ctx);
+    }
+    finish();
+    drop(app);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// With an instrument switched off after a crash, Commit asks first, since the new track is silent, and Write to
 /// All Enabled leaves the instrument's automation alone: the value it stands at isn't known.
 #[test]

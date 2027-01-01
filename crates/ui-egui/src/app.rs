@@ -604,6 +604,10 @@ impl SoundApp {
             || self.engine.state_generation_count() != self.last_gen_count
             || releases != self.last_releases
         {
+            // Turned on over the control port: that answers the question after a crash during playback.
+            if releases != self.last_releases && !soundcraft_dsp::plugin_activity::all_held() {
+                self.playback_crash = None;
+            }
             self.last_releases = releases;
             self.update_player_session();
         }
