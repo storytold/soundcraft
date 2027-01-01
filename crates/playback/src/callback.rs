@@ -465,6 +465,8 @@ pub(crate) struct AudioState {
     next_midi_only: bool,
     /// The range the recording punches into ([`crate::Player::set_punch`]).
     punch: Option<Range>,
+    /// Whether this selected pass has MIDI to monitor beyond a short post-roll.
+    midi_drain: bool,
     /// The takes of busses the recording fills ([`crate::Player::record_busses`]).
     taps: Option<Arc<[record::BusTap]>>,
     /// Scratch for them: a block of the widest bus, planar and interleaved.
@@ -706,6 +708,7 @@ impl AudioState {
             midi_only: false,
             next_midi_only: false,
             punch: None,
+            midi_drain: false,
             taps: None,
             tapped: (vec![vec![0.0; BLOCK]; MAX_CHANNELS], vec![0.0; BLOCK * MAX_CHANNELS]),
             midi: None,
@@ -756,7 +759,11 @@ impl AudioState {
         let mut answered = 0;
         while self.install_pending_publication() {
             let Ok(c) = self.rx.try_recv() else { break };
-            answered += u64::from(matches!(c, Cmd::Play { .. } | Cmd::Stop | Cmd::Locate(_)));
+            let transport = matches!(c, Cmd::Play { .. } | Cmd::Stop | Cmd::Locate(_));
+            answered += u64::from(transport);
+            if transport || matches!(c, Cmd::Recording(..) | Cmd::Punch(..)) {
+                self.shared.heard.midi_punch_read.store(false, Ordering::Relaxed);
+            }
             match c {
                 Cmd::Input(r, direct) => {
                     r.swap_block(&mut self.mix.input);
@@ -819,6 +826,7 @@ impl AudioState {
                     self.midi_only = r && std::mem::take(&mut self.next_midi_only);
                     // A new pass, or none: the last pass's punch range no longer applies.
                     self.punch = None;
+                    self.midi_drain = false;
                     // The heard moment of the record start is latched as the pass begins: once
                     // the loop has gone round, the record start is heard again in later rounds.
                     self.record_begun = r.then(|| self.shared.heard.latest_record());
@@ -850,7 +858,10 @@ impl AudioState {
                         self.midi_ended = Some(self.midi_ended.map_or(pass, |p| p.max(pass)));
                     }
                 }
-                Cmd::Punch(p) => self.punch = p,
+                Cmd::Punch(p, midi) => {
+                    self.punch = p;
+                    self.midi_drain = midi;
+                }
                 // `Side` holds the ones that go, so that they are freed on the UI thread.
                 Cmd::Busses(taps) => self.taps = Some(taps),
                 #[cfg(test)]
@@ -1509,19 +1520,26 @@ impl AudioState {
         self.end.filter(|_| self.looped.is_none())
     }
 
+    /// On a selected pass the bus owes audio through punch-out, not the post-roll.
+    /// An open-ended pass or a loop still records every frame.
+    fn bus_take_end(&self) -> Option<Samples> {
+        self.pass_end().map(|end| self.punch.map_or(end, |p| p.end.min(end)))
+    }
+
     /// A pass that stops by itself plays on until even the latest bus holds the end of the take.
     fn render_end(&self) -> Option<Samples> {
         let end = self.end?;
         let taps = self.taps.as_ref().filter(|_| self.playing && self.recording);
         let behind = taps.map_or(0, |taps| taps.iter().map(|tap| tap.behind(&self.mix)).max().unwrap_or(0));
-        Some(end.saturating_add(behind))
+        Some(end.max(self.bus_take_end().unwrap_or(end).saturating_add(behind)))
     }
 
     /// Give each take the frames just rendered.
     fn record_busses(&mut self, n: usize) {
         if let Some(taps) = self.taps.as_ref().filter(|_| self.playing && self.recording) {
+            let end = self.bus_take_end();
             for tap in taps.iter() {
-                tap.capture(&self.mix, self.next, self.pass_end(), self.looped, n, &mut self.tapped);
+                tap.capture(&self.mix, self.next, end, self.looped, n, &mut self.tapped);
             }
         }
     }
@@ -1623,16 +1641,31 @@ impl AudioState {
         self.shared.position.store(self.shown(), Ordering::Relaxed);
     }
 
-    /// The playhead for the app. What a pass plays past its end for a late bus ([`Self::render_end`]) doesn't move it on:
+    /// The playhead for the app. Waiting for a late bus or for MIDI after a short post-roll does not move it on:
     /// a MIDI take of the pass ends where it stands.
     fn shown(&self) -> Samples {
         self.pass_end().map_or(self.pos, |end| self.pos.min(end.max(self.heard_from)))
+    }
+
+    // MIDI arrives once per callback. Keep monitoring until a callback begins
+    // past the heard punch-out, even if this buffer straddles that boundary.
+    fn draining_midi(&self, end: Samples) -> bool {
+        self.recording && self.midi_drain && self.punch.is_some_and(|p| p.end < end) && !self.shared.heard.midi_punch_read.load(Ordering::Relaxed)
+    }
+
+    fn queue_silence(&mut self, n: usize) {
+        for channel in &mut self.pending {
+            channel.iter_mut().for_each(|x| *x = 0.0);
+        }
+        self.mix.clear_hardware_output(n);
+        self.queue(n);
     }
 
     /// Render the next block at the session rate, of `quantum` frames at most, for `line`. The whole
     /// device callback takes `demand` frames.
     fn render_next(&mut self, quantum: usize, demand: usize) {
         let mut n = quantum.clamp(1, BLOCK);
+        let mut draining = false;
         if let Some(l) = self.looped
             && self.next >= l.end
         {
@@ -1643,7 +1676,9 @@ impl AudioState {
         if let Some(l) = self.looped {
             n = n.min(usize::try_from((l.end - self.next).max(1)).unwrap_or(BLOCK));
         } else if let Some(e) = self.render_end() {
-            if self.next >= e {
+            if self.next >= e && self.end.is_some_and(|end| self.draining_midi(end)) {
+                draining = true;
+            } else if self.next >= e {
                 // A record pass is not over yet: the UI ends it. What was played up to here
                 // still belongs to it.
                 if self.playing && self.recording {
@@ -1668,11 +1703,7 @@ impl AudioState {
             }
         }
         if n == 0 {
-            for c in &mut self.pending {
-                c.iter_mut().for_each(|x| *x = 0.0);
-            }
-            self.mix.clear_hardware_output(BLOCK);
-            self.queue(BLOCK);
+            self.queue_silence(BLOCK);
             return;
         }
         if let Some(ring) = &self.input {
@@ -1688,7 +1719,7 @@ impl AudioState {
             }
         }
         self.due_midi(n);
-        self.mix.monitor_only = !self.playing;
+        self.mix.monitor_only = !self.playing || draining;
         self.mix.recording = self.recording;
         self.mix.midi_only = self.midi_only;
         self.mix.direct_monitor_available = self.one_interface && self.shared.one_device.load(Ordering::Relaxed);
@@ -1925,7 +1956,12 @@ impl AudioState {
         if let Some(hook) = &mut self.before_capture {
             hook();
         }
-        let _ = self.capture_midi(callback, age_speed, pass);
+        let heard = self.capture_midi(callback, age_speed, pass);
+        // Output latency is measured from the first frame. A later part of the same device
+        // buffer can reach punch-out on the timeline before the performer has heard it.
+        if self.chunk_offset == 0 && pass.playing && pass.running && self.punch.is_some_and(|p| heard >= p.end) {
+            self.shared.heard.midi_punch_read.store(true, Ordering::Release);
+        }
         self.retro_read = (pass.playing && !pass.record).then_some((pass, callback, age_speed));
         let (owed, reach) = (self.midi_wraps, self.midi_reach);
         #[cfg(test)]
@@ -2124,7 +2160,8 @@ impl AudioState {
             Some(l) if self.next > l.end && waiting <= 0.0 => l.end,
             _ => self.next,
         };
-        whole((next + rounds) as f64 - waiting)
+        let at = whole((next + rounds) as f64 - waiting);
+        self.end.filter(|_| self.midi_drain).map_or(at, |end| at.min(end as f64))
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]

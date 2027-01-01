@@ -442,7 +442,7 @@ pub(crate) fn params_doc(id: &str) -> Option<&'static str> {
             "plugin's own away. Without `skin` it reads. Reply: {plugin, skin, same_as_preferences}, or {skin}"
         ),
         "ui.plugin_display" => concat!(
-            "{plugin: \"compressor\", display?: \"meter\"|\"graph\"|\"skin\"} — set what the display in the windows of `plugin` shows in ",
+            "{plugin: \"compressor\"|\"expander_gate\", display?: \"meter\"|\"graph\"|\"skin\"} — set what the display in the windows of `plugin` shows in ",
             "every skin; \"skin\" goes back to what each skin shows. Without `display` it reads. ",
             "Reply: {plugin, display, same_as_skin}"
         ),

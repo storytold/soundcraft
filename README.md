@@ -135,8 +135,8 @@ where things are.
   and Audio-to-MIDI from a sung or played melody. MIDI keyboards play the instruments live and
   are recorded into MIDI clips ([how](docs/midi-input.md)).
 - **Recording:** punch in on a selection or on the fly, pre/post-roll, loop recording with a
-  playlist per take, Cmd+. (Ctrl+.) to cancel a take while it records, input monitoring through
-  the full channel strip, and autosave with recovery.
+  playlist per take, Cmd+. (Ctrl+.) to cancel a take while it records or its post-roll plays,
+  input monitoring through the full channel strip, and autosave with recovery.
 - **Time and tempo:** Bars|Beats, Min:Secs, Timecode (every rate, drop-frame included),
   Feet+Frames and Samples; tempo and meter maps with a tempo editor; linear, parabolic and
   S-curve tempo ramps; key signatures and detected chords; Beat Analysis and Identify Beat;
@@ -298,10 +298,11 @@ SoundCraft is **pre-alpha**: it covers 94 % of the incumbent's menu items (measu
 its features by presence, and is roughly 40 % of the way to replacing it for real work: record,
 edit, mix and bounce work end to end, but choosing an audio interface and buffer size,
 recording MIDI from a controller and broader session interchange remain on the alpha checklist.
-[Desktop-only AAF audio import](docs/file-format-parity.md) supports external PCM WAV,
-linked mono OP-Atom MXF recordings and embedded packed PCM, also in one composition. AAF export
-writes audio tracks, clips, fades, clip gain and markers; no other audio program has opened one yet. OMF import/export and native Pro Tools session (.ptx)
-exchange are unavailable.
+[Desktop AAF import](docs/file-format-parity.md) supports linked mono or stereo PCM WAV and AIFF
+files, mono OP-Atom MXF recordings and embedded packed PCM. A track can combine those sources.
+AAF export writes audio tracks, clips, fades, clip gain and markers. Testing those exports in
+another audio program remains open. OMF import supports embedded PCM. OMF export and native
+Pro Tools session (.ptx) exchange are unavailable.
 
 Czech (`cs`) is available under `Setup › Appearance › Language` or through `ui.language` with `{"language":"cs"}`, with the same catalog coverage as pt-BR and its own catalog tests (AI-assisted, skimmed by a native speaker, not reviewed line by line).
 

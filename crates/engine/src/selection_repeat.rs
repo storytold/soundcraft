@@ -128,7 +128,8 @@ fn clip_flag_keys(s: &Session, id: ClipId) -> Vec<&String> {
     out
 }
 
-fn metadata_owner(key: &str) -> Option<u64> {
+/// Which clip owns a setting copied by Repeat or checked by Cancel Take.
+pub(super) fn metadata_owner(key: &str) -> Option<u64> {
     for prefix in ["clip_fx.bypass.", "clip_gain.bypass.", "clip.bpm.", "clip.len0.", "clip.conformed_len.", "clip.pitch.", "midi.step_swing."] {
         if let Some(rest) = key.strip_prefix(prefix) {
             return rest.parse().ok();

@@ -362,7 +362,7 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
                         ui.caption(RichText::new("Source Properties").strong());
                         if let Some(p)=&preview {
                             ui.add(crate::controls::report_text(format!("Name: {}",p["name"].as_str().unwrap_or(""))));
-                            ui.add(crate::controls::report_text(crate::localization::text(if embedded&&p["format"]=="omf" {"OMF with embedded audio"} else if embedded {"AAF with embedded audio"} else if linked>0 {"Type: AAF • external MXF recordings"} else {"Type: AAF • external PCM WAV"})));
+                            ui.add(crate::controls::report_text(crate::localization::text(if embedded&&p["format"]=="omf" {"OMF with embedded audio"} else if embedded {"AAF with embedded audio"} else if linked>0 {"Type: AAF • external MXF recordings"} else {"Type: AAF • external PCM WAV or AIFF"})));
                             ui.add(crate::controls::report_text(format!("Start: {}",p["start_timecode"].as_str().unwrap_or(""))));
                             ui.add(crate::controls::report_text(format!("Frame rate: {} fps",p["frame_rate"].as_str().unwrap_or(""))));
                             ui.add(crate::controls::report_text(format!("Sample rate: {} Hz",p["sample_rate"])));
@@ -373,7 +373,7 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
                     ui.group(|ui| {
                         ui.caption(RichText::new("Media Options").strong());
                         if has_files {
-                        let label=ui.caption(if linked>0 {crate::localization::text("Locate source files in:")} else {"Locate source WAV files in:"});
+                        let label=ui.caption(crate::localization::text("Locate source files in:"));
                         if ui.add_enabled_control(state.idle(),crate::controls::Input::new(&mut state.media_dir).desired_width(275.0)).labelled_by(label.id).changed(){state.preview=None;}
                         if ui.add_enabled_control(state.idle(),crate::controls::Action::new("Choose media folder…")).clicked()
                             && let Some(dir)=app.services.pick_folder.as_ref().and_then(|pick|pick(std::path::Path::new(&state.media_dir))){
@@ -416,11 +416,12 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
                                     let name=t["name"].as_str().unwrap_or("");
                                     if !name.to_lowercase().contains(&state.filter.to_lowercase()){continue;}
                                     let label=format!("{} ({})",name,match t["channels"].as_u64(){Some(1)=>crate::localization::text("Mono"),Some(2)=>crate::localization::text("Stereo"),Some(_)=>crate::localization::text("Multichannel"),None=>crate::localization::text("Unspecified")});
-                                    // A track the import would refuse is listed but cannot be selected.
-                                    let ok=t["importable"].as_bool().unwrap_or(true);
+                                    // Unchecked tracks stay off by default but can be tried in a smaller selection.
+                                    let retry=t["preview_incomplete"].as_bool().unwrap_or(false);
+                                    let ok=retry || t["importable"].as_bool().unwrap_or(true);
                                     if let Some(on)=state.selected.get_mut(i){ *on&=ok; crate::widgets::checkbox_enabled(ui,ok,on,&label); }else{ui.caption(label);}
                                     ui.caption(t["clips"].to_string());
-                                    if ok {ui.caption("New Track");} else {
+                                    if retry {ui.caption(crate::localization::text("Preview incomplete. Try fewer tracks."));} else if ok {ui.caption("New Track");} else {
                                         let reason=crate::localization::error_text(t["problem"].as_str().unwrap_or(""));
                                         ui.add(crate::controls::report_text(egui::RichText::new(crate::localized_format!("Cannot import: {}",reason)).color(ui.visuals().warn_fg_color)));
                                     }
@@ -638,12 +639,12 @@ mod tests {
         app.aaf_import.open = true;
         app.aaf_import.busy = Some(rx);
         let track = |name: &str, importable: bool| json!({"name": name, "channels": 1, "clips": 1, "importable": importable, "problem": "nested sequence needs multiple edits or gaps"});
-        tx.send(Ok(json!({"plan": {"embedded_aaf": {}}, "tracks": [track("A1", true), track("A2", false), track("A3", true)]}))).unwrap();
+        tx.send(Ok(json!({"plan": {"embedded_aaf": {}}, "tracks": [track("A1", true), track("A2", false), track("A3", true), {"name":"A4","importable":false,"preview_incomplete":true,"clips":1}]}))).unwrap();
         frame(&mut app);
-        assert_eq!(app.aaf_import.selected, [true, false, true]);
-        app.aaf_import.selected = vec![true; 3];
+        assert_eq!(app.aaf_import.selected, [true, false, true, false]);
+        app.aaf_import.selected = vec![true; 4];
         frame(&mut app);
-        assert_eq!(app.aaf_import.selected, [true, false, true]);
+        assert_eq!(app.aaf_import.selected, [true, false, true, true]);
     }
     /// The window offers the markers only when the AAF has some, and imports them unless told not to.
     #[test]

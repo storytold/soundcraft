@@ -1623,7 +1623,9 @@ pub(super) fn column_titles(ui: &Ui, s: &Session, rulers: Rect, cols: &[Column],
     let mut x = rulers.min.x + track_header_width(s);
     let end = x + cols.iter().map(|c| c.3).sum::<f32>();
     let row = strip(rulers).with_max_x(end);
+    // The view selector's ink is for a panel; only the titles stand on the columns' ground.
     ui.painter().rect_filled(row, 0.0, t.panel_bg2);
+    ui.painter().rect_filled(row.with_min_x(x), 0.0, t.column_title_bg);
     ui.painter().hline(strip(rulers).x_range(), row.min.y + 0.5, line);
     ui.painter().hline(strip(rulers).x_range(), row.max.y - 0.5, line);
     ui.painter().vline(end - 0.5, row.y_range(), line);
@@ -1631,7 +1633,13 @@ pub(super) fn column_titles(ui: &Ui, s: &Session, rulers: Rect, cols: &[Column],
         // The lists under it scroll per track, so the title can't name their slots.
         let title = if list && is_insert_column(id) { "INSERTS" } else { title };
         ui.painter().vline(x + 0.5, row.y_range(), line);
-        ui.painter().text(pos2(x + w / 2.0, row.center().y), Align2::CENTER_CENTER, crate::localization::text(title), bold(10.0), t.section_label);
+        ui.painter().text(
+            pos2(x + w / 2.0, row.center().y),
+            Align2::CENTER_CENTER,
+            crate::localization::text(title),
+            bold(10.0),
+            t.column_title_text,
+        );
         x += w;
     }
 }
