@@ -1,6 +1,7 @@
 //! Batch track and clip naming controls; all planning and mutation live in engine commands.
 
 use crate::SoundApp;
+use crate::controls::EditorUi as _;
 use crate::dialogs::Dialog;
 use crate::localization::{error_text, text};
 use crate::theme::Tokens;
@@ -305,7 +306,7 @@ impl BatchRename {
                     count(ui, "Increment", &mut self.increment, u64::MAX);
                     ui.horizontal(|ui| {
                         let label = ui.label(text("Places"));
-                        ui.add(egui::DragValue::new(&mut self.places).range(1..=20)).labelled_by(label.id);
+                        ui.add(crate::widgets::value_box(egui::DragValue::new(&mut self.places)).range(1..=20)).labelled_by(label.id);
                     });
                     field(ui, "Separator", &mut self.separator);
                 });
@@ -371,7 +372,7 @@ fn count(ui: &mut egui::Ui, label: &str, value: &mut u64, max: u64) {
     ui.horizontal(|ui| {
         let label = text(label);
         let lbl = ui.label(label);
-        ui.add(egui::DragValue::new(value).range(0..=max)).labelled_by(lbl.id);
+        ui.add(crate::widgets::value_box(egui::DragValue::new(value)).range(0..=max)).labelled_by(lbl.id);
     });
 }
 
@@ -392,7 +393,7 @@ pub fn open_for_track(app: &mut SoundApp, id: TrackId, selected: &[TrackId]) -> 
 }
 
 pub fn context_menu(app: &mut SoundApp, ui: &mut egui::Ui, id: TrackId, opener: egui::Id, selected: &[TrackId]) {
-    if ui.button(text("Batch Rename Tracks…")).clicked() {
+    if ui.action(text("Batch Rename Tracks…")).clicked() {
         if open_for_track(app, id, selected) {
             app.dialogs.return_focus_to(opener);
         }
@@ -403,7 +404,7 @@ pub fn context_menu(app: &mut SoundApp, ui: &mut egui::Ui, id: TrackId, opener: 
 /// A clip's menu item, for `clips`: the selected ones when the clicked clip is one of them, otherwise that clip.
 /// `opener` takes the keyboard focus back when the window closes.
 pub fn clip_menu_item(app: &mut SoundApp, ui: &mut egui::Ui, opener: Option<egui::Id>, clips: impl FnOnce(&Engine) -> Vec<ClipId>) {
-    if ui.button(text("Batch Rename Clips…")).clicked() {
+    if ui.action(text("Batch Rename Clips…")).clicked() {
         let clips = clips(&app.engine);
         if app.dialogs.open_batch_rename_clips(&app.engine, &clips)
             && let Some(opener) = opener
