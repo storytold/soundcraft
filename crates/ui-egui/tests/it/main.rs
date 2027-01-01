@@ -50,6 +50,7 @@ mod header_meters;
 mod headphone_mix_menu;
 mod hide_floating;
 mod hosted_commit;
+mod hosted_instrument_window;
 mod idle;
 mod import_browse;
 mod impulse_window;

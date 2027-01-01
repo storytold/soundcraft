@@ -380,8 +380,8 @@ fn plugin_body(app: &mut SoundApp, ui: &mut Ui, body: &Body<'_>, popups: &mut Ve
                         }
                     });
         }
-        if instrument && soundcraft_mix::is_third_party(&ins.plugin) {
-            // A hosted instrument keeps its sounds and settings in its own editor.
+        if instrument && soundcraft_mix::is_third_party(&ins.plugin) && app.editor_report(at).0 != "none" {
+            // A hosted instrument keeps its sounds and settings in its own editor; one without an editor gets the list below.
             ui.caption(
                 egui::RichText::new(crate::localization::text("Load and edit sounds in the plugin's own editor.")).color(Tokens::current().text_dim),
             );
@@ -515,7 +515,7 @@ fn plugin_body(app: &mut SoundApp, ui: &mut Ui, body: &Body<'_>, popups: &mut Ve
                         let decimal = craft_ui::runtime::env::Env::of(ui).units().reader(None).decimal_separator();
                         crate::widgets::say_value(&resp, || p.format(x).replace('.', decimal.encode_utf8(&mut [0; 4])));
                     } else {
-                        let shown = if instrument {
+                        let shown = if instrument && localize_params {
                             crate::sampler_window::format_param(&ins.plugin, p, x)
                         } else {
                             app.player().and_then(|pl| pl.editor_value_text(tid, slot, p.id, x)).unwrap_or_else(|| p.format(x))
