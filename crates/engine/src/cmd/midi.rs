@@ -535,6 +535,11 @@ fn set_scale_snap(e: &mut Engine, p: &Value) -> Result<Value> {
     out["on"] = json!(on);
     if on && choice == ScaleChoice::Off {
         out["note"] = json!("no scale is highlighted, so notes are not snapped until one is chosen");
+    } else if on && choice == ScaleChoice::Follow && !e.session().key_signatures.iter().any(|(_, k)| KeyScale::parse(k).is_some()) {
+        // The command takes no clip, so a key that starts after a given clip can't be told here.
+        out["note"] = json!(
+            "the scale follows the session key, but the session has no key, so notes are not snapped until a key is added or a scale is chosen"
+        );
     }
     Ok(out)
 }
@@ -1718,6 +1723,23 @@ mod tests {
         let r = e.execute("midi.scale_snap", &json!({"on": true})).unwrap();
         assert!(r["note"].is_string(), "turning it on with no scale says it has no effect");
         assert!(e.execute("midi.scale_snap", &json!({"on": "yes"})).is_err());
+    }
+
+    #[test]
+    fn snap_to_scale_warns_when_following_a_session_with_no_key() {
+        let (mut e, _) = c_major_chord();
+        e.execute("midi.scale", &json!({"scale": "follow"})).unwrap();
+        let r = e.execute("midi.scale_snap", &json!({"on": true})).unwrap();
+        assert!(r["note"].is_string(), "following with no session key snaps nothing");
+        let r = e.execute("midi.scale_snap", &json!({"on": false})).unwrap();
+        assert!(r.get("note").is_none(), "turning it off needs no warning");
+        e.execute("event.add_key_change", &json!({"key": "D major", "at": 0})).unwrap();
+        let r = e.execute("midi.scale_snap", &json!({"on": true})).unwrap();
+        assert!(r.get("note").is_none(), "a session key gives a scale to follow");
+        e.execute("midi.scale", &json!({"scale": "major", "root": "C"})).unwrap();
+        e.session_mut().key_signatures.clear();
+        let r = e.execute("midi.scale_snap", &json!({"on": true})).unwrap();
+        assert!(r.get("note").is_none(), "a chosen scale needs no key");
     }
 
     #[test]
