@@ -2336,7 +2336,7 @@ fn two_fingers_zoom_while_another_one_holds_something_else() {
             } else {
                 h.state_mut().run("view.edit_io", json!({})).unwrap();
                 h.run_steps(3);
-                h.get_by_role_and_label(Role::Button, "Kick volume -3.0").click();
+                h.get_by_role_and_label(Role::Button, "Kick volume -3.0").click_accesskit();
                 h.run_steps(3);
                 (h.get_by_label("Kick level").rect().center(), vec2(0.0, -12.0))
             };

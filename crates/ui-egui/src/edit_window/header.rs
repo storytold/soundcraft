@@ -983,7 +983,7 @@ fn io_column(app: &mut SoundApp, ui: &mut Ui, track: &Track, r: Rect) {
         let has_pan = !m.pan.is_empty() && soundcraft_mix::has_pan_and_sends(track.kind);
         let pan = m.pan.first().filter(|_| has_pan).map_or("-".into(), |p| crate::widgets::pan_text(*p));
         let ink = t.readouts.text;
-        // The two rows are buttons: a click opens a fader or pan sliders, an Alt-click resets.
+        // Hold volume for a fader, drag to adjust, or double-click for the editable popup. Click pan for sliders. Alt-click resets either.
         // The Mix window's strip has no stereo pan for a master, a VCA or a track on a multichannel output (it shows a surround panner), so the pan stays text.
         // ponytail: surround-panned tracks are placed in the Mix window. Upgrade: `widgets::surround_panner` in the pan popup.
         let pannable = has_pan && !crate::mix_window::surround_panned(app, track);
@@ -997,7 +997,7 @@ fn io_column(app: &mut SoundApp, ui: &mut Ui, track: &Track, r: Rect) {
             ui.scope_id().with(("vol", id.0)),
             &format!("{} volume", track.name),
             &vol_text,
-            "Volume: click for a fader, Alt-click for 0 dB",
+            crate::localization::text("Volume: hold for a fader, drag to adjust, double-click for the value popup, Alt-click for 0 dB"),
         );
         let pan_resp = pannable.then(|| {
             readout_button(
@@ -1132,10 +1132,11 @@ fn reset_pan(app: &mut SoundApp, track: &Track) {
     }
 }
 
-/// A press owns the readout until release. Document and frame checks prevent an old
-/// pointer from editing a replacement document or a control that disappeared.
+/// A press owns the readout until release. It becomes a drag once it leaves click tolerance.
+/// Document and frame checks prevent an old pointer from editing a replacement document or a control that disappeared.
 #[derive(Clone, Copy)]
 struct VolumePress {
+    click_origin: Option<Pos2>,
     y: f32,
     document: u64,
     frame: u64,
@@ -1147,21 +1148,17 @@ fn volume_readout_fader(app: &mut SoundApp, ui: &Ui, resp: &egui::Response, trac
     let frame = ui.ctx().cumulative_frame_nr();
     let (focused, down, pressed, pos, fine, lost, released) = ui.input(|i| {
         let lost = i.events.iter().any(|event| matches!(event, egui::Event::PointerGone | egui::Event::WindowFocused(false)));
-        // The release position belongs to this press. Later moves in the same
-        // input batch do not, even if egui's final pointer position includes them.
-        let released = i.events.iter().find_map(|event| match event {
-            egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, .. } => Some(*pos),
+        let pressed = i.events.iter().enumerate().rev().find_map(|(index, event)| match event {
+            egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, .. } => Some((index, *pos)),
             _ => None,
         });
-        (
-            i.focused,
-            i.pointer.primary_down(),
-            i.pointer.primary_pressed(),
-            i.pointer.latest_pos(),
-            i.modifiers.command || i.modifiers.ctrl,
-            lost,
-            released,
-        )
+        // The release position belongs to this press. Later moves in the same
+        // input batch do not, even if egui's final pointer position includes them.
+        let released = i.events.iter().enumerate().find_map(|(index, event)| match event {
+            egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, .. } => Some((index, *pos)),
+            _ => None,
+        });
+        (i.focused, i.pointer.primary_down(), pressed, i.pointer.latest_pos(), i.modifiers.command || i.modifiers.ctrl, lost, released)
     });
     let mut press: Option<VolumePress> = ui.data(|d| d.get_temp(key)).flatten();
     if lost
@@ -1175,19 +1172,40 @@ fn volume_readout_fader(app: &mut SoundApp, ui: &Ui, resp: &egui::Response, trac
         }
         press = None;
     }
-    if !lost && focused && down && pressed && released.is_none() && !alt && resp.is_pointer_button_down_on() {
-        if let Some(pos) = pos {
-            egui::Popup::close_id(ui.ctx(), egui::Popup::default_response_id(resp));
-            press = Some(VolumePress {
-                y: pos.y,
-                document: app.doc_epoch,
-                frame,
-                start_db: crate::mix_window::mixer_display_volume_db(app, track, track.id),
-            });
+    let mut first_move = 0;
+    if !lost
+        && focused
+        && down
+        && released.is_none()
+        && !alt
+        && resp.is_pointer_button_down_on()
+        && let Some((index, origin)) = pressed
+    {
+        egui::Popup::close_id(ui.ctx(), egui::Popup::default_response_id(resp));
+        press = Some(VolumePress {
+            click_origin: Some(origin),
+            y: origin.y,
+            document: app.doc_epoch,
+            frame,
+            start_db: crate::mix_window::mixer_display_volume_db(app, track, track.id),
+        });
+        first_move = index + 1;
+    }
+    if let (Some(mut p), Some(pos)) = (press, released.map(|(_, pos)| pos).or(pos)) {
+        if let Some(origin) = p.click_origin {
+            let click_dist = ui.ctx().options(|o| o.input_options.max_click_dist);
+            let outside = |pos| origin.distance(pos) > click_dist;
+            if outside(pos)
+                || ui.input(|i| {
+                    let end = released.map_or(i.events.len(), |(index, _)| index);
+                    i.events[first_move..end].iter().any(|e| matches!(e, egui::Event::PointerMoved(pos) if outside(*pos)))
+                })
+            {
+                p.click_origin = None;
+            }
         }
-    } else if let (Some(mut p), Some(pos)) = (press, released.or(pos)) {
         let dy = pos.y - p.y;
-        if dy != 0.0 {
+        if p.click_origin.is_none() && dy != 0.0 {
             let height = crate::widgets::fader_slot(Rect::from_min_size(pos2(0.0, 0.0), vec2(56.0, 170.0))).height();
             let current = crate::mix_window::mixer_display_volume_db(app, track, track.id);
             let value = soundcraft_model::fader_pos_to_db(
@@ -1202,6 +1220,7 @@ fn volume_readout_fader(app: &mut SoundApp, ui: &Ui, resp: &egui::Response, trac
         p.frame = frame;
         press = Some(p);
     }
+    let dragged = press.is_some_and(|p| p.click_origin.is_none());
     if released.is_some() && press.is_some() {
         if matches!(app.gesture, Some(crate::Gesture::Fader { track: id, .. }) if id == track.id) {
             app.gesture = None;
@@ -1210,7 +1229,7 @@ fn volume_readout_fader(app: &mut SoundApp, ui: &Ui, resp: &egui::Response, trac
     }
     ui.data_mut(|d| d.insert_temp(key, press));
     // Keyboard, accessibility and double-click activation retain the editable popup.
-    let double = resp.double_clicked() && !alt;
+    let double = resp.double_clicked() && !alt && !dragged;
     let activate = resp.clicked() && !resp.clicked_by(egui::PointerButton::Primary) && !alt;
     if press.is_some() {
         egui::Popup::from_response(resp)
@@ -1218,7 +1237,13 @@ fn volume_readout_fader(app: &mut SoundApp, ui: &Ui, resp: &egui::Response, trac
             .close_behavior(egui::PopupCloseBehavior::IgnoreClicks)
             .align(egui::RectAlign::RIGHT_START)
             .gap(2.0)
-            .show(|ui| volume_fader(app, ui, track, false));
+            .show(|ui| {
+                // Finish measuring in this frame so the fader is visible on the press.
+                if ui.is_sizing_pass() {
+                    ui.ctx().request_discard("measure the held volume fader");
+                }
+                volume_fader(app, ui, track, false);
+            });
     } else {
         let popup = if double {
             readout_popup(resp, false).open_memory(Some(egui::SetOpenCommand::Bool(true))).close_behavior(egui::PopupCloseBehavior::IgnoreClicks)

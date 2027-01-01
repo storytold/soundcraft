@@ -999,6 +999,38 @@ fn holding_the_volume_readout_moves_a_temporary_fader_in_one_undo_step() {
 }
 
 #[test]
+fn motion_within_click_tolerance_does_not_move_the_volume() {
+    let (mut h, _, row) = harness("Kick", "medium", "view.edit_io");
+    let db = kick(&h).mixer.volume_db;
+    let before = undo_steps(&h);
+    let from = vol_at(row);
+    let tolerance = h.ctx.options(|o| o.input_options.max_click_dist);
+    let held = from - vec2(0.0, tolerance / 2.0);
+    let release = from - vec2(0.0, tolerance);
+    let modifiers = Modifiers::NONE;
+    h.input_mut().events.extend([
+        Event::PointerMoved(from),
+        Event::PointerButton { pos: from, button: PointerButton::Primary, pressed: true, modifiers },
+        Event::PointerMoved(held),
+    ]);
+    step(&mut h);
+    h.input_mut().events.push(Event::PointerMoved(from));
+    step(&mut h);
+    h.input_mut().events.push(Event::PointerMoved(held));
+    step(&mut h);
+    assert_eq!(kick(&h).mixer.volume_db, db);
+    assert!(h.state().gesture.is_none());
+    h.input_mut().events.extend([
+        Event::PointerButton { pos: release, button: PointerButton::Primary, pressed: false, modifiers },
+        Event::PointerMoved(from - vec2(0.0, tolerance * 10.0)),
+    ]);
+    step(&mut h);
+    assert_eq!(kick(&h).mixer.volume_db, db);
+    assert_eq!(undo_steps(&h), before);
+    assert!(h.query_by_role_and_label(Role::Slider, "Kick level").is_none());
+}
+
+#[test]
 fn queued_release_uses_its_final_position_and_ignores_later_motion() {
     let (mut h, _, row) = harness("Kick", "medium", "view.edit_io");
     let db = kick(&h).mixer.volume_db;
@@ -1102,12 +1134,16 @@ fn double_clicking_volume_opens_the_editable_popup() {
     let pos = vol_at(row);
     let modifiers = Modifiers::NONE;
     h.input_mut().events.push(Event::PointerMoved(pos));
-    for _ in 0..2 {
-        h.input_mut().events.push(Event::PointerButton { pos, button: PointerButton::Primary, pressed: true, modifiers });
+    // Model four consecutive input frames at 60 Hz so the releases are within the double-click interval.
+    for pressed in [true, false, true, false] {
+        h.input_mut().time = Some(h.ctx.input(|i| i.time) + 1.0 / 60.0);
+        h.input_mut().events.push(Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers });
         step(&mut h);
-        h.input_mut().events.push(Event::PointerButton { pos, button: PointerButton::Primary, pressed: false, modifiers });
-        step(&mut h);
+        if pressed {
+            assert!(h.query_by_role_and_label(Role::Slider, "Kick level").is_some());
+        }
     }
+    h.input_mut().time = None;
     for _ in 0..3 {
         step(&mut h);
     }
