@@ -290,6 +290,43 @@ fn recovering_says_that_a_file_may_be_cut_off() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A movie that is away is called a movie, so nobody looks for an audio file that is fine (#4688).
+#[test]
+fn recovering_tells_missing_movies_from_audio_files() {
+    let _one = one_at_a_time();
+    let dir = folder("recovery-movie-away");
+    let root = dir.join("Autosave");
+    let mut first = launch(&root);
+    first.engine = soundcraft_engine::demo::demo_engine();
+    let path = dir.join("Song").join("Song.scraft");
+    first.run("session.save_as", json!({"path": path})).unwrap();
+    let movie = dir.join("Away.mp4").to_string_lossy().into_owned();
+    first.engine.session_mut().videos.push(soundcraft_model::VideoSource {
+        id: soundcraft_model::SourceId(9_999),
+        name: "Away.mp4".into(),
+        path: movie,
+        width: 64,
+        height: 48,
+        frame_rate: 24.0,
+        duration: 2.0,
+        codec: "h264".into(),
+        offline: None,
+    });
+    first.run("track.new", json!({"name": "Vocal"})).unwrap();
+    first.close_autosave();
+    let status = || {
+        let mut next = launch(&root);
+        next.recover(&leftovers(&root)[0]);
+        next.ui.status.clone()
+    };
+    let only = status();
+    assert!(only.contains("1 movie(s)") && !only.contains("audio file"), "{only}");
+    std::fs::remove_file(dir.join("Song").join(&first.engine.session().sources[0].path)).unwrap();
+    let both = status();
+    assert!(both.contains("1 audio file(s)") && both.contains("1 movie(s)"), "{both}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn closing_the_session_or_quitting_drops_its_autosave() {
     let _one = one_at_a_time();
