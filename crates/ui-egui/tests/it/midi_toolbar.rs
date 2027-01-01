@@ -49,7 +49,7 @@ fn controls(view: &str) -> Vec<&'static str> {
         names.extend(["Select", "Draw", "Erase", "Actions", "Humanize…", "Grid: ", "Length: ", "Quantize", "Strength", "Swing"]);
     }
     if view == "piano_roll" {
-        names.extend(["Note color: ", "Scale root", "Scale", "Fit"]);
+        names.extend(["Select…", "Note color: ", "Scale root", "Scale", "Fit"]);
     }
     names
 }
