@@ -23,7 +23,8 @@ pub struct MidiTakeEvent {
     /// What SoundCraft's own clip output sent to this device came back on its input
     /// ([`soundcraft_mix::LiveMidi::echo`]): not recorded on a track whose MIDI output was that
     /// device and channel when the pass started (it is that track's own playback), recorded on
-    /// the others.
+    /// the others. A release that ends a key or the sustain pedal the take holds down is
+    /// recorded there too: it may be the player's own, taken for the echo of the clips'.
     pub echo: bool,
 }
 
@@ -174,6 +175,9 @@ pub struct MidiTakeBuilder {
     /// few samples apart may share a tick, and a press in the last samples of the range starts
     /// its note a tick earlier so that it plays.
     down: HashMap<(u8, u8, u8), (i64, u8, u32, Samples)>,
+    /// Sustain pedals recorded down: (device, channel). A release the track's own output echoes
+    /// is recorded when it lifts one of these, and not otherwise.
+    pedals: HashSet<(u8, u8)>,
     /// The notes that ended so far (in no particular order) and the controllers.
     seq: Sequence,
     /// Entries read so far, also those past [`MAX_MIDI_TAKE_EVENTS`], which are left out.
@@ -205,6 +209,7 @@ impl MidiTakeBuilder {
             round: 0,
             wrapped: false,
             down: HashMap::new(),
+            pedals: HashSet::new(),
             seq: Sequence::default(),
             entries: 0,
         }
@@ -294,10 +299,21 @@ impl MidiTakeBuilder {
             // Loss, close and wrap markers belong to the pass regardless of channel or filter.
             let channel = e.status & 0x0F;
             let device = devices.get(usize::from(e.device)).map(String::as_str);
+            // What this track's own playback sent is not recorded, except a release that ends a
+            // key or the pedal the take holds down: a release of the player's that was taken for
+            // the echo of the clips' identical one must not leave the note to run to the end of
+            // the take.
+            let ends_held = e.echo
+                && match e.status & 0xF0 {
+                    0x80 => self.down.contains_key(&(e.device, channel, e.data1 & 0x7F)),
+                    0x90 => e.data2 & 0x7F == 0 && self.down.contains_key(&(e.device, channel, e.data1 & 0x7F)),
+                    0xB0 => e.data1 & 0x7F == 64 && e.data2 & 0x7F < 64 && self.pedals.contains(&(e.device, channel)),
+                    _ => false,
+                };
             if !e.ends_notes()
                 && (filter[usize::from(e.status >> 4)]
                     || !input.accepts(device, channel)
-                    || (e.echo && soundcraft_mix::own_echo(own, device, channel)))
+                    || (e.echo && !ends_held && soundcraft_mix::own_echo(own, device, channel)))
             {
                 continue;
             }
@@ -343,7 +359,16 @@ impl MidiTakeBuilder {
                     }
                 }
                 0xA0 => self.seq.ctrls.push(ctrl(CtrlKind::PolyPressure(d1), i32::from(d2))),
-                0xB0 => self.seq.ctrls.push(ctrl(CtrlKind::Cc(d1), i32::from(d2))),
+                0xB0 => {
+                    if d1 == 64 {
+                        if d2 >= 64 {
+                            self.pedals.insert((e.device, channel));
+                        } else {
+                            self.pedals.remove(&(e.device, channel));
+                        }
+                    }
+                    self.seq.ctrls.push(ctrl(CtrlKind::Cc(d1), i32::from(d2)));
+                }
                 0xC0 => self.seq.ctrls.push(ctrl(CtrlKind::Program, i32::from(d1))),
                 0xD0 => self.seq.ctrls.push(ctrl(CtrlKind::ChannelPressure, i32::from(d1))),
                 0xE0 => self.seq.ctrls.push(ctrl(CtrlKind::PitchBend, (i32::from(d2) << 7 | i32::from(d1)) - 8192)),
@@ -1099,6 +1124,38 @@ mod tests {
         let pitches = |t| sequence(&e, t, range).notes.iter().map(|n| (n.channel, n.pitch)).collect::<Vec<_>>();
         assert_eq!(pitches(keys), [(0, 60), (0, 67)], "its own playback is not recorded over its clips again");
         assert_eq!(pitches(copy), [(2, 64), (0, 67)], "another track records the loop back");
+    }
+
+    #[test]
+    fn a_release_taken_for_the_echo_of_the_own_output_still_ends_the_key_and_pedal_the_take_holds() {
+        // A keyboard "SYN" is the input of "Keys" and its output (channel 3). The player's release
+        // matched a clip release sent to it within the echo window, so it carries the echo flag.
+        let devices = ["KB".to_string(), "SYN".to_string()];
+        let range = Range::new(48_000, 96_000);
+        let take = |echoed: bool| {
+            let mut e = Engine::default();
+            let keys = armed(&mut e, "Keys", "MIDI:*:*");
+            e.execute("track.midi_output", &json!({"tracks": [keys.0], "output": "MIDI:3:SYN"})).unwrap();
+            let release = |at, status, data1, data2| MidiTakeEvent { echo: echoed, ..ev(at, 1, status, data1, data2) };
+            let events = [
+                ev(50_000, 1, 0x92, 64, 90),
+                ev(50_000, 1, 0xB2, 64, 127),
+                release(60_000, 0x82, 64, 0),
+                release(60_000, 0xB2, 64, 0),
+                // The clips' own press and its unmatched release are still left out.
+                MidiTakeEvent { echo: true, ..ev(70_000, 1, 0x92, 67, 90) },
+                MidiTakeEvent { echo: true, ..ev(80_000, 1, 0xB2, 64, 0) },
+                MidiTakeEvent { echo: true, ..ev(80_000, 1, 0x82, 72, 0) },
+            ];
+            add_midi_recording(&mut e, range, &events, &devices, false);
+            let s = sequence(&e, keys, range);
+            (s.notes.iter().map(|n| (n.pitch, n.length)).collect::<Vec<_>>(), s.ctrls.len())
+        };
+        let (plain, plain_ctrls) = take(false);
+        let (echoed, echoed_ctrls) = take(true);
+        assert_eq!(plain.len(), 1);
+        assert_eq!((echoed, echoed_ctrls), (plain, plain_ctrls), "the note ends where the player let go, as does the pedal");
+        assert_eq!(plain_ctrls, 2);
     }
 
     #[test]

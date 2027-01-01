@@ -20,7 +20,7 @@
 //! there), and a track that arrives is chased and plays from the play position. A track that
 //! mute automation unmutes was there all along: it keeps the events since the last update (each
 //! one checked against the automation at its own position), and its controllers are chased at
-//! the start of that window.
+//! the position the automation unmuted it at.
 use crate::Session;
 use crate::sync_clock::{Presentation, SyncEncoder};
 use soundcraft_mix::{ClipEvent, chase_events, clip_events, midi_offset, midi_output_muted, midi_output_muted_fixed};
@@ -305,8 +305,9 @@ impl TrackMidi {
     ///
     /// A track that is unmuted again by its mute automation is not new: it was routed all along,
     /// and its notes between the update before (`from`) and now still play, each if it is
-    /// unmuted at its own position ([`TrackMidi::collect`]). Its controllers are chased at `from`,
-    /// so that the ones in the window follow.
+    /// unmuted at its own position ([`TrackMidi::collect`]). Its controllers are chased at the
+    /// position its automation unmuted it at ([`Self::unmuted_since`]), so that what was set in
+    /// the muted part of the window reaches the notes after it, and the rest follows in order.
     fn follow_routing(&mut self, s: &Session, from: i64, at: i64, send: &mut dyn FnMut(&[u8])) {
         self.arrived.clear();
         let mut here = std::mem::take(&mut self.arriving);
@@ -328,12 +329,27 @@ impl TrackMidi {
         if !self.arrived.is_empty() {
             self.chase(s, &here, changed, at, send);
         }
-        if here.iter().any(automated) {
-            self.chase(s, &here, automated, from.min(at), send);
+        // Each is chased through the position its mute automation let go of it: what was set
+        // while it was muted is not played, and what comes after plays in order.
+        for routed in here.iter().filter(|routed| automated(routed)) {
+            let since = self.unmuted_since(s, routed.0, from.min(at), at);
+            self.chase(s, &here, |r| r == routed, since, send);
         }
         self.fixed_spare = before;
         self.present = present;
         self.arriving = std::mem::replace(&mut self.present, here);
+    }
+
+    /// The first sample in `[from, at]` from which `track` is unmuted right through to `at`
+    /// (`from` when it is not muted anywhere in the window): where its mute automation let go of
+    /// it. The track is unmuted at `at`.
+    fn unmuted_since(&self, s: &Session, track: TrackId, from: i64, at: i64) -> i64 {
+        let Some(t) = s.track(track) else { return from };
+        let mut since = at;
+        while since > from && !midi_output_muted(s, t, since - 1) {
+            since -= 1;
+        }
+        since
     }
 
     /// Collect the events of `[from, to)` (presentation samples) of every routed, unmuted track.

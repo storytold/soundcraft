@@ -654,6 +654,18 @@ fn stopping_an_already_stopped_presentation_does_not_expect_another_transition()
 }
 
 #[test]
+fn the_worker_gets_the_session_when_the_audio_output_cannot_take_it() {
+    let mut output = Output::default();
+    let (tx, requests) = channel();
+    let worker = std::thread::spawn(|| {});
+    output.worker.replace((WorkerSender { tx, worker: worker.thread().clone() }, worker));
+    let s = Arc::new(Session::default());
+    output.follow_session(&s);
+    assert!(matches!(requests.try_recv(), Ok(Update::Session(got)) if Arc::ptr_eq(&got, &s)));
+    assert!(output.session.as_ref().is_some_and(|kept| Arc::ptr_eq(kept, &s)));
+}
+
+#[test]
 fn parked_worker_shuts_down_without_a_new_audio_block() {
     let mut output = Output::default();
     let (tx, rx) = channel();
@@ -2100,7 +2112,12 @@ fn the_release_a_shared_key_or_pedal_ends_with_reaches_loopback_listeners_in_eit
                 |e: &&soundcraft_mix::LiveMidi| if sustain { e.status == 0xb1 && e.data1 == 64 && e.data2 == 0 } else { e.status & 0xf0 == 0x80 };
             let last = heard.iter().rev().find(released).unwrap_or_else(|| panic!("sustain {sustain}, clips last {clips_last}: {heard:?}"));
             assert!(last.echo, "the listeners get the release as the clips' own: sustain {sustain}, clips last {clips_last}");
-            assert!(feed.next_thru().is_none(), "and none of it is thru'd again");
+            // Only its releases reach the worker, marked as the clips', to let go of what the
+            // input holds; nothing that could sound again.
+            for (_, e) in std::iter::from_fn(|| feed.next_thru()) {
+                let up = e.status & 0xf0 == 0x80 || (e.status & 0xf0 == 0xb0 && e.data1 == 64 && e.data2 == 0);
+                assert!(e.echo && up, "only the clips' releases are queued: sustain {sustain}, clips last {clips_last}: {e:?}");
+            }
         }
     }
 }
@@ -2193,6 +2210,22 @@ fn a_stop_is_served_once_and_the_transport_ending_by_itself_still_ends_what_thru
     view.lock().unwrap().push(Presentation { pass: 2, playing: false, ..block(base, 480., 480., Duration::ZERO) });
     live.service(&mut ports, &stats, &s, &view, base);
     assert_eq!(wire_of(&ports).last(), Some(&vec![0x83, 61, 0]));
+}
+
+#[test]
+fn a_stop_the_callback_already_acknowledged_does_not_cut_off_the_next_key() {
+    let (feed, mut live, mut ports, s, stats, view) = live_rig();
+    let base = Instant::now();
+    view.lock().unwrap().push(block(base, 0., 480., Duration::ZERO));
+    feed.receive(0, &[0x90, 60, 100]);
+    live.service(&mut ports, &stats, &s, &view, base);
+    // The callback published the stopped state before the worker handled the Stop.
+    view.lock().unwrap().push(Presentation { playing: false, ..block(base, 480., 480., Duration::ZERO) });
+    live.stop(Some(feed.thru_mark()), &mut ports, &stats, &view);
+    feed.receive(0, &[0x90, 61, 100]);
+    live.service(&mut ports, &stats, &s, &view, base);
+    live.service(&mut ports, &stats, &s, &view, base);
+    assert_eq!(wire_of(&ports), [vec![0x93, 60, 100], vec![0x83, 60, 0], vec![0x93, 61, 100]], "key 61 is not cut by the Stop that ended 60");
 }
 
 #[test]

@@ -1114,8 +1114,10 @@ fn with_unconfirmed_stop(status: String, confirmed: bool) -> String {
 /// it is released where it was first pressed. Without them, a key released earlier on the
 /// timeline than it was pressed was held over the loop end. The marks are not in what it returns.
 fn unroll(round: &[RetroMidi], l: Range, marked: bool) -> Vec<RetroMidi> {
-    // Keys down: where each was pressed, its velocity, and the rounds it was held over.
-    let mut down: std::collections::HashMap<(u8, u8, u8), (Samples, u8, u32)> = std::collections::HashMap::new();
+    // Keys down: where each was pressed, its velocity, the rounds it was held over, and whether
+    // its press was the echo of the track's own clip output. The notes made of it at the loop
+    // start and end are that press's, and keep its provenance, whatever the event that ends it is.
+    let mut down: std::collections::HashMap<(u8, u8, u8), (Samples, u8, u32, bool)> = std::collections::HashMap::new();
     let mut out = Vec::with_capacity(round.len());
     for e in round {
         if e.is_wrap() {
@@ -1128,22 +1130,22 @@ fn unroll(round: &[RetroMidi], l: Range, marked: bool) -> Vec<RetroMidi> {
         if matches!(e.status & 0xF0, 0x80 | 0x90) {
             let key = (e.port, channel, e.data1 & 0x7F);
             let press = e.status & 0xF0 == 0x90 && e.data2 & 0x7F != 0;
-            if let Some((pressed, velocity, rounds)) = down.remove(&key)
+            if let Some((pressed, velocity, rounds, echo)) = down.remove(&key)
                 && (if marked { rounds > 0 } else { e.at < pressed })
             {
-                out.push(RetroMidi { at: l.end, status: 0x80 | channel, data2: 64, ..*e });
-                out.push(RetroMidi { at: l.start, status: 0x90 | channel, data2: velocity, ..*e });
+                out.push(RetroMidi { at: l.end, status: 0x80 | channel, data2: 64, echo, ..*e });
+                out.push(RetroMidi { at: l.start, status: 0x90 | channel, data2: velocity, echo, ..*e });
                 // Held for a whole round or more: the second note ends where the first began.
                 if marked && (rounds > 1 || e.at >= pressed) {
                     let release = if e.status & 0xF0 == 0x80 { e.data2 } else { 64 };
-                    out.push(RetroMidi { at: pressed, status: 0x80 | channel, data2: release, ..*e });
+                    out.push(RetroMidi { at: pressed, status: 0x80 | channel, data2: release, echo, ..*e });
                     if !press {
                         continue;
                     }
                 }
             }
             if press {
-                down.insert(key, (e.at, e.data2 & 0x7F, 0));
+                down.insert(key, (e.at, e.data2 & 0x7F, 0, e.echo));
             }
         }
         out.push(*e);
@@ -1552,6 +1554,33 @@ mod tests {
         let l = Some(Range::new(0, 96_000));
         assert_eq!(heard_at(25_000, 4_800, l, 0, Some(24_000)), (24_000, 0));
         assert_eq!(heard_at(25_000, 4_800, None, 0, Some(24_000)), (24_000, 0));
+    }
+
+    #[test]
+    fn flattening_a_loop_keeps_the_echo_of_the_press_in_the_notes_made_at_the_wrap() {
+        use super::unroll;
+        use soundcraft_playback::midi::RetroMidi;
+        let l = Range::new(0, 1_000);
+        let ev = |at, status, data2, echo| RetroMidi { at, port: 0, status, data1: 60, data2, echo };
+        for marked in [true, false] {
+            for (press_echo, release_echo) in [(true, false), (false, true), (true, true), (false, false)] {
+                // Pressed late in the round, released early in the next: in a line, released
+                // before it was pressed. Marked rounds say so by the mark between.
+                let mut round = vec![ev(900, 0x90, 100, press_echo)];
+                if marked {
+                    round.push(RetroMidi { at: 1_000, port: u8::MAX, status: RetroMidi::WRAP, data1: 0, data2: 0, echo: false });
+                }
+                round.push(ev(100, 0x80, 0, release_echo));
+                let out = unroll(&round, l, marked);
+                // The end of the first note and the press at the loop start are the press's.
+                for e in out.iter().filter(|e| e.at == l.end || e.at == l.start) {
+                    assert_eq!(e.echo, press_echo, "marked {marked}, press {press_echo}, release {release_echo}: {e:?}");
+                }
+                // The events as played keep their own flag.
+                assert_eq!(out.first().map(|e| e.echo), Some(press_echo));
+                assert_eq!(out.last().map(|e| e.echo), Some(release_echo));
+            }
+        }
     }
 
     /// An app with two MIDI devices, "Keys" and "Pad", and two record-enabled instrument tracks:

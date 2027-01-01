@@ -82,10 +82,14 @@ use soundcraft_dsp::Plugin;
 use soundcraft_model::{MidiInput, MidiOutput, Session, Track, TrackId, same_midi_device};
 use std::sync::OnceLock;
 
-/// Most input ports one engine tells apart; later ones still reach tracks that listen to all,
-/// except control ports ([`soundcraft_model::is_control_port`]), which the host does
-/// not pass on.
-pub const MAX_MIDI_PORTS: usize = 32;
+/// Most input ports one engine tells apart, by an index below `u8::MAX` (which stands for a port
+/// with none); later ones still reach tracks that listen to all, except control ports
+/// ([`soundcraft_model::is_control_port`]), which the host does not pass on. A port that has a
+/// name here is known by it to the tracks that take their input from one device, and to the
+/// check that leaves a track's own clip output out of what it plays and records, whichever
+/// index it got. Ports from the 64th on share one bit where the engine tells what was lost
+/// ([`midi_port_bit`]).
+pub const MAX_MIDI_PORTS: usize = 255;
 
 /// A MIDI channel message from a device, for the next block.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -307,6 +311,11 @@ impl Owner {
     /// Whether `input` takes every owner that may hold something in this place. A shared place
     /// does not know which of its ports played on which of its channels, so each pairing counts.
     fn accepted(&self, input: &MidiInput<'_>, ports: Option<&MidiPorts>) -> bool {
+        if !self.shared {
+            // One port and channel: asked by name, whatever its index (the bits of
+            // [`midi_port_bit`] stop telling ports apart at the 64th).
+            return input.accepts(ports.and_then(|p| p.name(self.port)), self.channel);
+        }
         all_accepted(self.ports, self.channels, input, ports)
     }
 
@@ -1051,6 +1060,33 @@ mod tests {
         assert_eq!(heard(Some(MidiOutput { device: "Synth", channel: 2 }), &[echo(0x92)]), [(true, 60)], "another device's output");
         assert_eq!(heard(None, &[echo(0x92)]), [(true, 60)]);
         assert_eq!(heard(Some(own), &[ev(syn, 0x92, 60, 100)]), [(true, 60)], "input that is no echo plays");
+    }
+
+    #[test]
+    fn a_port_past_the_first_slots_is_told_from_the_own_output_and_keeps_its_held_note() {
+        // Ports 0..=69 are taken before "SYN" (index 70): past the bits of `midi_port_bit`.
+        let ports = MidiPorts::default();
+        for i in 0..70 {
+            ports.assign(&format!("port {i}"));
+        }
+        let syn = ports.assign("SYN");
+        assert_eq!(syn, 70);
+        let mut s = soundcraft_model::Session::default();
+        let id = s.add_track(soundcraft_model::TrackKind::Instrument, soundcraft_model::ChannelFormat::Stereo, None);
+        s.track_mut(id).unwrap().mixer.input = MidiInput { device: Some("SYN"), channel: None }.route();
+        let t = s.track(id).unwrap();
+        let mut live = LiveNotes::default();
+        let mut heard = |own: Option<MidiOutput<'_>>, events: &[LiveMidi]| {
+            let mut log = Log::default();
+            live.play(t, own, &mut log, events, Some(&ports), 512);
+            log.0
+        };
+        let own = MidiOutput { device: "SYN", channel: 2 };
+        assert!(heard(Some(own), &[LiveMidi { echo: true, ..ev(syn, 0x92, 60, 100) }]).is_empty(), "its own playback");
+        // A key of the device the track listens to keeps sounding on the next block.
+        assert_eq!(heard(None, &[ev(syn, 0x90, 64, 100)]), [(true, 64)]);
+        assert!(heard(None, &[]).is_empty(), "not let go of by the next block");
+        assert_eq!(heard(None, &[ev(syn, 0x80, 64, 0)]), [(false, 64)]);
     }
 
     #[test]

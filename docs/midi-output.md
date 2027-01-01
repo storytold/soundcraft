@@ -199,12 +199,17 @@ you play it. This is MIDI Thru (Options › MIDI Thru, on by default), as in an 
   again; another track that takes that input records it as usual, so you can still record one
   track's output onto another through a loopback. A release that ends a clip's key or pedal
   counts as the clips' even when your own key or pedal release is the message that goes out,
-  so a track listening to the loopback gets it. `ui.inspect` counts these echoes
+  so a track listening to the loopback gets it. A release taken for an echo (yours, at the
+  moment a clip sent the same one) still ends the key or pedal that same input holds through
+  MIDI Thru, and the note or pedal the take recorded from that input, so neither is left held.
+  `ui.inspect` counts these echoes
   (`midi_output_status.thru.echoes_dropped`). Every message sent in the last 20 ms is kept, up
   to a few thousand; when a burst is bigger than that, what comes back from the device without a
   record is not sent on either. A message the port refuses leaves no record. An input that has
-  no place in the audio thread's table of 32 port names is known by its own name for this;
-  one whose name cannot be kept is played and recorded, but not played through.
+  no place in the audio thread's table of 255 port names (every port of a normal setup has
+  one, and is told apart from a track's own output by its name there, in what a track plays and
+  in what it records) is known by its own name for this; one whose name cannot be kept is
+  played and recorded, but not played through.
 - Input from another device is never taken for an echo: a keyboard on the same channel as the
   synth it plays can repeat a key, a pad or a controller value as fast as it likes. SoundCraft
   tells devices apart by name: an input and an output with the same name (apart from a number

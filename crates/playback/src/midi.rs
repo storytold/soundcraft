@@ -77,12 +77,18 @@
 //! plays and records every strike.
 //!
 //! - The echo of thru is dropped before it is played, sent on or recorded.
-//! - The echo of the clips is never thru'd, and is marked ([`LiveMidi::echo`]): the track whose
+//! - The echo of the clips is never sent on by thru, except that a release in it (Note-Off,
+//!   Note-On with velocity 0, sustain pedal up) is queued for the worker, marked, to let go of
+//!   what the same input holds through thru: it may be the player's own release, taken for the
+//!   echo of an identical one of the clips. It is never played or used to start anything. It
+//!   is marked ([`LiveMidi::echo`]): the track whose
 //!   MIDI output is that device and channel neither plays nor records it (it is its own
 //!   playback), while another track that takes that input records it as any input.
 //!
 //! The check does not depend on the audio thread's port table ([`MidiPorts`], room for
-//! [`MAX_MIDI_PORTS`] names for good): an input that got no slot is known by its own name
+//! [`MAX_MIDI_PORTS`] names for good, enough for any setup: a port that has one is told apart
+//! from a track's own output by it, in what the track plays and in what it records): an input
+//! that got no slot is known by its own name
 //! ([`MidiFeed::input_device`]), so its echo is told as any other's. One that has no name at all
 //! is played and recorded as before but not thru'd. Each record of a send is kept for the
 //! window, up to `SENT_KEPT` of them; past that the oldest goes and what comes back from its
@@ -227,6 +233,17 @@ fn pack(e: &LiveMidi) -> u32 {
         e.data1 & !ECHO_BIT
     };
     u32::from_be_bytes([e.port, e.status, data1, e.data2])
+}
+
+/// Whether a channel message ends something a key or a pedal holds: a Note-Off, a Note-On with
+/// velocity 0, or a sustain pedal up.
+fn ends_hold(status: u8, data1: u8, data2: u8) -> bool {
+    match status & 0xF0 {
+        0x80 => true,
+        0x90 => data2 == 0,
+        0xB0 => data1 == 64 && data2 < 64,
+        _ => false,
+    }
 }
 
 fn unpack(v: u32) -> LiveMidi {
@@ -790,12 +807,15 @@ impl MidiFeed {
             let e = pack(&LiveMidi { offset: 0, port, status, data1: data(1), data2: data(2), echo: clip_echo });
             let now = self.now();
             self.enqueue(&mut owed, port, e, now, None);
-            // The clips' echo never goes through Thru, where it could loop. Nor does input of a
-            // port with no index and no name: what it gets sent on could come back as itself,
+            // The clips' echo is never sent on by Thru, where it could loop. Only a release
+            // (Note-Off, Note-On with velocity 0, pedal up) of it is queued, marked as the clips':
+            // it may be the player's own release, taken for the echo, and the worker lets go of
+            // what that input holds with it, and never plays it. Nor does input of a port with no
+            // index and no name go through Thru: what it gets sent on could come back as itself,
             // with nothing to tell it from a keyboard. It is still played and recorded.
             let unidentified = identity.is_none() && port == u8::MAX;
             let mut wake = false;
-            if !clip_echo && !unidentified && self.thru.attached.load(Ordering::Acquire) {
+            if (!clip_echo || ends_hold(status, data(1), data(2))) && !unidentified && self.thru.attached.load(Ordering::Acquire) {
                 wake = self.thru.events.push(now, e);
                 if !wake {
                     self.thru.port_lost(port, now);
@@ -4184,6 +4204,28 @@ mod tests {
         // Used up: a second copy is input.
         feed.receive(syn, &[0x92, 64, 90]);
         assert!(!feed.next().unwrap().1.echo && feed.next_thru().is_some());
+    }
+
+    #[test]
+    fn a_release_taken_for_the_clips_echo_still_reaches_thru_as_an_ownership_release() {
+        let feed = MidiFeed::default();
+        let syn = feed.ports().assign("SYN");
+        feed.attach_thru(std::thread::current());
+        feed.set_clock(1_000_000);
+        for msg in [[0x82u8, 64, 0], [0x92, 64, 0], [0xb2, 64, 0]] {
+            feed.sent("SYN", &msg, SentBy::Clips);
+            feed.receive(syn, &msg);
+            let (_, played) = feed.next().unwrap();
+            let (_, thru) = feed.next_thru().unwrap_or_else(|| panic!("{msg:?}: the release is queued"));
+            assert!(played.echo && thru.echo, "{msg:?}: marked as the clips'");
+            assert_eq!((thru.status, thru.data1, thru.data2), (msg[0], 64, 0));
+        }
+        // What starts or moves something is not.
+        for msg in [[0x92u8, 64, 90], [0xb2, 64, 127], [0xb2, 1, 5]] {
+            feed.sent("SYN", &msg, SentBy::Clips);
+            feed.receive(syn, &msg);
+            assert!(feed.next().unwrap().1.echo && feed.next_thru().is_none(), "{msg:?}");
+        }
     }
 
     #[test]

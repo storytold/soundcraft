@@ -1352,6 +1352,12 @@ impl Player {
             let mut side = self.side();
             side.forget_removed(&s);
             side.name_tracks(&s);
+            drop(side);
+            // The MIDI output worker goes on serving live input (MIDI Thru to external gear)
+            // without the audio output: it takes the current session all the same, so that a
+            // disarmed track or Options › MIDI Thru switched off ends what is played through.
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+            self.sync_output.lock().unwrap_or_else(PoisonError::into_inner).follow_session(&s);
             return false;
         }
         let mut side = self.side();

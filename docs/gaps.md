@@ -233,7 +233,8 @@ When you close a gap, delete its entry (or shrink it) in the same PR, and bump t
   input or mute changes, MIDI Thru off, a lost input port, Stop and All MIDI Notes Off; one
   message reaches a port and channel once; an echo from a MIDI loop (the same bytes back on an
   input of the device they were sent to) is dropped before it is played or recorded, and the
-  clips' own echo is neither thru'd nor recorded on the track that played it; a reopened port
+  clips' own echo is neither thru'd nor recorded on the track that played it (a release in it
+  still lets go of a key or pedal the same input holds); a reopened port
   is quieted on every channel played on since it was opened (`crates/playback/src/thru.rs`). User guide:
   [midi-output.md](midi-output.md) section 5. Measured on macOS from the IAC bus to a virtual
   CoreMIDI port, and tried on Windows 11 between two virtual ports (the fixes that test called

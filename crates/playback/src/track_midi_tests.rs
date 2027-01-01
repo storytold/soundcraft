@@ -548,6 +548,29 @@ fn a_note_after_mute_automation_unmutes_a_track_between_two_updates_still_plays(
 }
 
 #[test]
+fn a_controller_changed_while_mute_automation_held_a_track_in_the_same_interval_reaches_its_next_note() {
+    // As above, with the volume changed at tick 78 (sample 1950), after the update at sample 1920
+    // and before the unmute at sample 2001. The note at tick 100 plays with that volume.
+    let mut s = session();
+    let ctrls = vec![cc(0, CtrlKind::Cc(7), 70), cc(78, CtrlKind::Cc(7), 99), cc(90, CtrlKind::Cc(10), 5)];
+    let t = add_track(&mut s, TrackKind::Midi, vec![note(60, 100, 100, 960)], ctrls, "DIN", 0);
+    let track = s.track_mut(t).unwrap();
+    track.mixer.automation_mode = soundcraft_model::AutomationMode::Read;
+    track.lane_mut(&AutoParam::Mute).points =
+        vec![AutomationPoint { at: 0, value: 1.0 }, AutomationPoint { at: 2000, value: 1.0 }, AutomationPoint { at: 2001, value: 0.0 }];
+    let base = Instant::now();
+    let b = rolling(base, 1, 0);
+    let mut enc = TrackMidi::new("DIN");
+    let mut wire = Wire::new();
+    enc.update(b, base + Duration::from_millis(40), &s, &mut |at, m| wire.push((at, m.to_vec())));
+    assert!(wire.is_empty(), "muted: {wire:?}");
+    enc.update(b, base + Duration::from_millis(100), &s, &mut |at, m| wire.push((at, m.to_vec())));
+    // The volume of the muted part is chased, the pan after the unmute plays in order, both
+    // before the note.
+    assert_eq!(bytes(&wire), [vec![0xb0, 7, 99], vec![0xb0, 10, 5], vec![0x90, 60, 100]]);
+}
+
+#[test]
 fn a_timing_loss_before_a_stop_does_not_restart_the_next_pass() {
     // The timing was lost while playing, then the transport stopped before the next update. The
     // next pass starts once: its notes are not cut by a second start one update later.

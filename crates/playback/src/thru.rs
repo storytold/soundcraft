@@ -17,7 +17,8 @@
 //! elsewhere, its input changed, MIDI Thru switched off), when their input port lost events
 //! ([`Thru::release_ports`]), when their output port loses its last route and closes, or is
 //! closed as no longer listed or bound to another port now ([`Thru::release_dest`]), and on Stop and All MIDI Notes Off ([`Thru::release_all`]); a key
-//! released after that sends nothing more. A port that loses input lets go of what its input
+//! released after that sends nothing more. The clips' echo is not sent on, but a release in it
+//! lets go of what its input holds, as the player's own release would ([`Thru::route`]). A port that loses input lets go of what its input
 //! started before the loss only, with the key stamps ([`Thru::release_ports`]). Channel mode
 //! messages are not sent on: All Sound Off and All Notes Off let go of what the sending input
 //! port and channel hold, and Reset All Controllers lifts its pedal ([`Thru::route`]).
@@ -111,6 +112,11 @@ impl Thru {
     /// Send `e`, arrived from an input at `stamp` (the feed's clock), to its destinations:
     /// `send(port label, bytes)`. `at` is the play position (for mute automation).
     ///
+    /// An echo of the clips' output ([`LiveMidi::echo`]) is never sent on or started: a release
+    /// in it (Note-Off, Note-On with velocity 0, pedal up) ends what the sending input port and
+    /// channel hold, as the player's own release would, for a release of the player's taken for
+    /// the clips' echo must not leave a key or the pedal held.
+    ///
     /// Channel mode messages (controllers 120 to 127) are the input's own and are not sent on:
     /// they reach every note on the destination channel, those of other inputs and of the clips
     /// too. All Sound Off and All Notes Off end what the sending input port and channel hold, key
@@ -119,6 +125,16 @@ impl Thru {
     pub(crate) fn route(&mut self, s: &Session, names: &MidiPorts, at: i64, e: &LiveMidi, stamp: i64, send: &mut dyn FnMut(&str, &[u8])) {
         let (kind, channel) = (e.status & 0xF0, e.status & 0x0F);
         let (data1, data2) = (e.data1 & 0x7F, e.data2 & 0x7F);
+        if e.echo {
+            // The clips' echo (or a real release taken for one): it only lets go of what this
+            // input holds. Nothing else of it is sent on or started.
+            if kind == 0x80 || (kind == 0x90 && data2 == 0) {
+                self.release_where(|h| h.port == e.port && h.channel == channel && h.key == data1, data2, send);
+            } else if kind == 0xB0 && data1 == 64 && data2 < 64 {
+                self.lift_where(|p| p.port == e.port && p.channel == channel, send);
+            }
+            return;
+        }
         if kind == 0x80 || (kind == 0x90 && data2 == 0) {
             // A release ends the note where it was started, wherever the track points now.
             self.release_where(|h| h.port == e.port && h.channel == channel && h.key == data1, data2, send);

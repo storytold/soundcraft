@@ -290,3 +290,51 @@ fn a_loss_lets_go_only_of_what_the_port_started_before_it() {
     thru.route(&s, &names, 0, &ev(0, 0x80, 62, 0), 400, &mut |d, m| wire.push((d.to_owned(), m.to_vec())));
     assert_eq!(wire, [w("PC1X", &[0x80, 62, 0])], "and its release ends it");
 }
+
+#[test]
+fn a_release_marked_as_the_clips_echo_ends_what_its_input_holds_and_starts_nothing() {
+    let (mut s, names) = (session(), names());
+    track(&mut s, TrackKind::Midi, "PC1X", 0);
+    track(&mut s, TrackKind::Midi, "SYN2", 5);
+    let echo = |mut e: LiveMidi| {
+        e.echo = true;
+        e
+    };
+    let mut thru = Thru::default();
+    play(&mut thru, &s, &names, &[ev(0, 0x90, 60, 100), ev(0, 0x90, 61, 100), ev(0, 0xB0, 64, 127), ev(1, 0x90, 60, 100)]);
+    // A Note-Off, a Note-On with velocity 0 and a pedal up, each taken for the clips' echo.
+    let mut wire = play(&mut thru, &s, &names, &[echo(ev(0, 0x80, 60, 0)), echo(ev(0, 0x90, 61, 0)), echo(ev(0, 0xB0, 64, 0))]);
+    wire.sort();
+    // Key 60 is held by input 1 as well: its Note-Off waits for the last holder.
+    assert_eq!(wire, [w("PC1X", &[0x80, 61, 0]), w("PC1X", &[0xB0, 64, 0]), w("SYN2", &[0x85, 61, 0]), w("SYN2", &[0xB5, 64, 0])]);
+    assert!(thru.holds(), "input 1's key is not that input's");
+    // Unmatched echoes send nothing, and no echo starts a note or a pedal.
+    let wire = play(
+        &mut thru,
+        &s,
+        &names,
+        &[echo(ev(0, 0x80, 70, 0)), echo(ev(0, 0xB0, 64, 0)), echo(ev(0, 0x90, 62, 100)), echo(ev(0, 0xB0, 64, 127)), echo(ev(0, 0xB0, 1, 9))],
+    );
+    assert!(wire.is_empty(), "{wire:?}");
+    let wire = play(&mut thru, &s, &names, &[ev(1, 0x80, 60, 0)]);
+    assert_eq!(wire.len(), 2, "only input 1's own key is left: {wire:?}");
+    assert!(!thru.holds());
+}
+
+#[test]
+fn looking_up_outputs_allocates_nothing_whatever_the_flags_say() {
+    let mut s = session();
+    let t = track(&mut s, TrackKind::Midi, "PC1X", 4);
+    // Flags as a session file or a hand edit can have them: the audio callback reads them too.
+    for bad in ["midi.out.90=17:PC1X", "midi.out.91=PC1X", "midi.out.92=1:*", "midi.out.93=0:PC1X", "midi.out.94=x:PC1X", "midi.out.95=1: "] {
+        s.edit.flags.insert(bad.to_string());
+    }
+    let memory = allocation_counter::measure(|| {
+        for track in [t, TrackId(90), TrackId(91), TrackId(92), TrackId(93), TrackId(94), TrackId(95), TrackId(96)] {
+            std::hint::black_box(MidiOutput::of(&s.edit, track));
+        }
+        std::hint::black_box(MidiOutput::all(&s.edit).count());
+    });
+    assert_eq!((memory.count_total, memory.count_current), (0, 0));
+    assert_eq!(MidiOutput::all(&s.edit).count(), 1);
+}

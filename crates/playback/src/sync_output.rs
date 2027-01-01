@@ -210,6 +210,15 @@ impl Output {
         }
         self.generation
     }
+    /// The audio output is gone, so no callback takes `s` ([`Self::configure`]): the MIDI output
+    /// worker takes it alone. Live input keeps going through to the tracks' outputs until the
+    /// player is given up, and follows the tracks as they are now.
+    pub(crate) fn follow_session(&mut self, s: &Arc<Session>) {
+        self.session = Some(s.clone());
+        if let Some((tx, _)) = &self.worker {
+            let _ = tx.send(Update::Session(s.clone()));
+        }
+    }
     fn send(&mut self, u: Update) -> bool {
         if self.worker.is_none() {
             let Some(s) = self.session.clone() else { return false };
@@ -940,8 +949,17 @@ impl LiveThru {
     fn stop<C: SyncPort>(&mut self, mark: Option<usize>, ports: &mut BTreeMap<String, Port<C>>, stats: &Stats, view: &View) {
         self.discard(mark);
         self.release_all(ports, stats);
-        self.stopped =
-            view.lock().unwrap_or_else(std::sync::PoisonError::into_inner).transport_state().filter(|&(_, playing)| playing).map(|(pass, _)| pass);
+        let state = view.lock().unwrap_or_else(std::sync::PoisonError::into_inner).transport_state();
+        match state {
+            // Still playing: the step to stopped is yet to come, and is this Stop's.
+            Some((pass, true)) => self.stopped = Some(pass),
+            // Already stopped, and the step to it not seen by [`Self::service`] yet: this Stop
+            // served it. It must not read as a second Stop that cuts off what is played next.
+            _ => {
+                self.stopped = None;
+                self.was_playing = false;
+            }
+        }
     }
     /// Drop the live input queued before `mark` ([`MidiFeed::thru_mark`]): a Stop or All MIDI
     /// Notes Off that came after it let go of what it would start.

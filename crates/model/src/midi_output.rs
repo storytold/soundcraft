@@ -16,6 +16,13 @@ pub struct MidiOutput<'a> {
     pub channel: u8,
 }
 
+/// What is wrong with the value of an output flag, naming the part of it that is.
+enum Malformed<'a> {
+    Separator,
+    Channel(&'a str),
+    Device(&'a str),
+}
+
 impl<'a> MidiOutput<'a> {
     /// The output of `track`. Does not allocate (the MIDI output worker calls it).
     pub fn of(edit: &'a EditState, track: TrackId) -> Option<MidiOutput<'a>> {
@@ -27,7 +34,7 @@ impl<'a> MidiOutput<'a> {
         edit.flags.range::<str, _>((std::ops::Bound::Included(PREFIX), std::ops::Bound::Unbounded)).take_while(|f| f.starts_with(PREFIX)).filter_map(
             |f| {
                 let (id, value) = f.get(PREFIX.len()..)?.split_once('=')?;
-                Some((TrackId(id.parse().ok()?), Self::parse(value).ok()?))
+                Some((TrackId(id.parse().ok()?), Self::check(value).ok()?))
             },
         )
     }
@@ -35,17 +42,23 @@ impl<'a> MidiOutput<'a> {
     /// Reads `<channel 1-16>:<device>`, the form `track.midi_output` takes after `MIDI:`.
     /// Anything else is an error that names what is wrong.
     pub fn parse(value: &'a str) -> Result<MidiOutput<'a>, String> {
-        let (channel, device) = value.split_once(':').ok_or_else(|| format!("`{value}` is not <channel 1-16>:<device>"))?;
-        let channel = channel
-            .parse::<u8>()
-            .ok()
-            .filter(|c| (1..=16).contains(c))
-            .ok_or_else(|| format!("MIDI output channel `{channel}` is not 1-16 (an output names one channel)"))?;
+        Self::check(value).map_err(|bad| match bad {
+            Malformed::Separator => format!("`{value}` is not <channel 1-16>:<device>"),
+            Malformed::Channel(channel) => format!("MIDI output channel `{channel}` is not 1-16 (an output names one channel)"),
+            Malformed::Device(device) => format!("MIDI output device `{device}` must name one port"),
+        })
+    }
+
+    /// [`Self::parse`] without the text of the error, so that reading a flag that is not valid
+    /// (it is stored as written) does not allocate: the audio callback reads them.
+    fn check(value: &'a str) -> Result<MidiOutput<'a>, Malformed<'a>> {
+        let (channel, device) = value.split_once(':').ok_or(Malformed::Separator)?;
+        let channel = channel.parse::<u8>().ok().filter(|c| (1..=16).contains(c)).ok_or(Malformed::Channel(channel))?;
         // Listed port names are trimmed (`tidy_port_name`), so a name is matched without the
         // spaces around it.
         let device = device.trim();
         if device.is_empty() || device == "*" {
-            return Err(format!("MIDI output device `{device}` must name one port"));
+            return Err(Malformed::Device(device));
         }
         Ok(MidiOutput { device, channel: channel - 1 })
     }
@@ -159,6 +172,25 @@ mod tests {
         for bad in ["0:Pad", "17:Pad", "*:Pad", "x:Pad", "1:", "1:*", "Pad", "1: ", "1: * "] {
             assert!(MidiOutput::parse(bad).is_err(), "{bad}");
         }
+        // Each error still names what is wrong.
+        assert!(MidiOutput::parse("Pad").unwrap_err().contains("<channel 1-16>:<device>"));
+        assert!(MidiOutput::parse("17:Pad").unwrap_err().contains("`17`"));
+        assert!(MidiOutput::parse("1: * ").unwrap_err().contains("must name one port"));
+    }
+
+    #[test]
+    fn a_flag_that_is_not_valid_is_left_out_when_the_outputs_are_listed() {
+        let mut edit = EditState::default();
+        MidiOutput::store(&mut edit, TrackId(3), Some(MidiOutput { device: "DIN", channel: 2 }));
+        // A flag can be stored as written (a session file, a hand edit, `store` with a bad channel).
+        for bad in ["midi.out.4=17:DIN", "midi.out.5=DIN", "midi.out.6=1:*", "midi.out.7=0:DIN", "midi.out.x=1:DIN"] {
+            edit.flags.insert(bad.to_string());
+        }
+        MidiOutput::store(&mut edit, TrackId(8), Some(MidiOutput { device: "SYN", channel: 20 }));
+        let all: Vec<_> = MidiOutput::all(&edit).map(|(id, _)| id.0).collect();
+        assert_eq!(all, [3]);
+        assert_eq!(MidiOutput::of(&edit, TrackId(4)), None);
+        assert_eq!(MidiOutput::of(&edit, TrackId(8)), None);
     }
 
     #[test]
