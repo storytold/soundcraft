@@ -3880,6 +3880,58 @@ fn side_makes_a_reverb_again_for_each_response_it_is_given() {
     assert!(side.shadow.is_empty());
 }
 
+/// Saving what a live plugin already holds keeps it running. Copying another state onto it
+/// or undoing the copy makes the same plugin take the replacement state.
+#[test]
+fn a_slot_keeps_its_instance_until_the_stored_state_is_a_different_one() {
+    use soundcraft_model::{ChannelFormat, Insert, TrackKind};
+    let mut side = Side::new(48_000.0, channel().1);
+    let mut s = soundcraft_model::Session::default();
+    let t = s.add_track(TrackKind::Audio, ChannelFormat::Stereo, None);
+    let k = (t, 0);
+    let id = soundcraft_dsp::plugins::captured_amp::INFO.id;
+    s.track_mut(t).unwrap().mixer.inserts[0] = Some(Insert::new(id));
+    let set_state = |s: &mut soundcraft_model::Session, state: &[u8]| {
+        s.track_mut(t).unwrap().mixer.inserts[0].as_mut().unwrap().set_state_bytes(state);
+    };
+
+    let mut gens = StateGenerations::new();
+    assert_eq!(side.prepare(&s, &gens).len(), 1);
+    assert!(side.prepare(&s, &gens).is_empty(), "a slot that still has no state keeps its instance");
+    set_state(&mut s, &[]);
+    assert!(side.prepare(&s, &gens).is_empty(), "no bytes and no state are the same thing");
+    side.states.insert(k, Box::new(|| Some(b"live".to_vec())));
+    let captured = side.capture_states();
+    set_state(&mut s, &captured[0].2);
+    assert!(side.prepare(&s, &gens).is_empty(), "saving the live state keeps the instance");
+    assert!(!side.holds(k, Some((id, 1, 0))), "another channel count needs a new instance");
+
+    set_state(&mut s, b"copied");
+    gens.insert(k, 1);
+    assert_eq!(side.prepare(&s, &gens).len(), 1, "a copied state needs a new instance");
+    assert_eq!(side.generation(k), Some(1));
+
+    set_state(&mut s, &captured[0].2);
+    gens.clear();
+    assert_eq!(side.prepare(&s, &gens).len(), 1, "undo reloads the earlier instance state");
+    assert_eq!(side.generation(k), Some(0));
+}
+
+/// A plugin that could not be made records no state: saying the slot has one would stop the next
+/// attempt from ever applying it.
+#[test]
+fn a_slot_whose_plugin_could_not_be_made_records_no_state() {
+    use soundcraft_model::{ChannelFormat, Insert, TrackKind};
+    let mut side = Side::new(48_000.0, channel().1);
+    let mut s = soundcraft_model::Session::default();
+    let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+    let mut ins = Insert::new("clap:does.not.exist");
+    ins.set_state_bytes(b"first");
+    s.track_mut(t).unwrap().mixer.inserts[0] = Some(ins);
+    assert!(side.prepare(&s, &StateGenerations::from([((t, 0), 1)])).is_empty());
+    assert_eq!(side.generation((t, 0)), None, "nothing was made, so nothing has this state");
+}
+
 #[test]
 fn replaced_sessions_are_freed_on_the_ui_thread() {
     let shared = Arc::new(Shared {
