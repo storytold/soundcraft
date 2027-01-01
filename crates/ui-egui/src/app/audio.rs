@@ -124,7 +124,7 @@ impl SoundApp {
         let s = self.engine.session();
         self.engine.transport.playing
             || soundcraft_mix::monitors_audio_input(s, self.recorder.is_some())
-            || (self.midi_connected() && self.engine.session().tracks.iter().any(|t| t.kind.is_midi() && soundcraft_mix::midi_thru(t)))
+            || (self.midi_connected() && s.tracks.iter().any(|t| t.kind.is_midi() && soundcraft_mix::midi_thru(s, t)))
     }
 
     /// Puts on record whether audio runs through installed plugins, for the next launch in case one of them ends this
