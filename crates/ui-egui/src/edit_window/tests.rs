@@ -2761,6 +2761,38 @@ fn wheel(right: f32) -> egui::Event {
     egui::Event::MouseWheel { unit, delta, phase, source: egui::MouseWheelSource::Wheel, modifiers: egui::Modifiers::NONE }
 }
 
+#[test]
+fn stepped_horizontal_scroll_uses_the_end_delta_and_drops_momentum() {
+    let mut h = harness_with(soundcraft_engine::demo::demo_engine());
+    h.state_mut().run("ui.theme.adjust", json!({"setting": "scroll_granularity", "value": "stepped"})).unwrap();
+    let pointer = timeline(&h).center();
+    h.hover_at(pointer);
+    h.step();
+    let position = |h: &Harness<SoundApp>| h.state().engine.session().edit.zoom.scroll;
+    let emit = |h: &mut Harness<SoundApp>, phase, source, x| {
+        h.input_mut().events.push(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: vec2(x, 0.0),
+            modifiers: egui::Modifiers::NONE,
+            phase,
+            source,
+        });
+        h.step();
+    };
+    let real = egui::MouseWheelSource::Wheel;
+    let start = position(&h);
+    emit(&mut h, egui::TouchPhase::Start, real, -18.0);
+    assert_eq!(position(&h), start);
+    emit(&mut h, egui::TouchPhase::End, real, -11.0);
+    let end = position(&h);
+    assert!(end > start, "the real delta on End completed the step");
+    emit(&mut h, egui::TouchPhase::Move, egui::MouseWheelSource::Momentum, -100.0);
+    h.run_steps(3);
+    assert_eq!(position(&h), end);
+    emit(&mut h, egui::TouchPhase::Start, real, -20.0);
+    assert_eq!(position(&h), end, "the remainder of the last gesture was dropped");
+}
+
 /// The view may change with the press or before the pointer has gone far enough for a drag.
 #[test]
 fn a_drag_is_of_what_was_pressed_when_the_view_changes_before_it_begins() {

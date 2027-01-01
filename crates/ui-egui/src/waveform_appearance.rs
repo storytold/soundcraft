@@ -413,13 +413,6 @@ impl WaveformAppearance {
                     ui.label(text("GPU coverage unavailable. Using CPU coverage."));
                 }
             }
-            if ui
-                .checkbox(&mut smooth, text("Smooth waveform envelope"))
-                .on_hover_text(text("Soften peaks at intermediate zoom levels while keeping gaps in the waveform."))
-                .changed()
-            {
-                let _ = app.run("ui.theme.adjust", json!({"setting": "smooth_envelope", "value": smooth}));
-            }
             ui.horizontal(|ui| {
                 let label = ui.label(text("Waveform thickness"));
                 if ui.add(egui::Slider::new(&mut thickness, 50..=250).suffix("%")).labelled_by(label.id).changed() {
@@ -435,6 +428,21 @@ impl WaveformAppearance {
                     .changed()
                 {
                     let _ = app.run("ui.theme.adjust", json!({"setting": "peak_window", "value": peak}));
+                }
+                let reset = ui.button(text("Reset"));
+                let name = crate::localized_format!("Reset, {}", text("Wide Peak Window"));
+                reset.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), name.as_str()));
+                if reset.clicked() {
+                    let _ = app.run("ui.theme.adjust", json!({"setting": "peak_window", "value": null}));
+                }
+            });
+            egui::CollapsingHeader::new(text("Experimental")).show(ui, |ui| {
+                if ui
+                    .checkbox(&mut smooth, text("Smooth waveform envelope"))
+                    .on_hover_text(text("Smooth the outline at intermediate zoom levels. The effect fades out at close and distant zoom levels."))
+                    .changed()
+                {
+                    let _ = app.run("ui.theme.adjust", json!({"setting": "smooth_envelope", "value": smooth}));
                 }
             });
         });

@@ -270,6 +270,8 @@ struct WheelFrame {
     in_touch: bool,
     /// The frame belongs to a gesture that has a `Start`, its `End` frame included.
     in_gesture: bool,
+    /// The real, normalized wheel deltas, in order, without the OS momentum or egui smoothing.
+    coarse_events: Vec<(egui::TouchPhase, egui::Vec2)>,
 }
 
 fn wheel_zoom_mods(m: egui::Modifiers) -> WheelZoom {
@@ -290,14 +292,29 @@ fn wheel_zoom_mods(m: egui::Modifiers) -> WheelZoom {
 pub(super) fn scroll_and_zoom(app: &mut SoundApp, ui: &Ui, area: Rect, tl: Rect) {
     middle_pan(app, ui, tl);
     pinch(app, ui, Rect::from_min_max(pos2(tl.min.x, area.min.y), tl.max), tl);
-    let zoom_speed = ui.ctx().options(|o| o.input_options.scroll_zoom_speed);
+    let (zoom_speed, line_speed) = ui.ctx().options(|o| (o.input_options.scroll_zoom_speed, o.input_options.line_scroll_speed));
+    let coarse = app.stepped_scrolling();
+    let page = ui.ctx().viewport_rect().size();
     let was_in_touch = app.edit_layout.in_touch;
     let (mut delta, zoom, pointer, scrolling, wheel) = ui.input(|i| {
         let zoom = if i.multi_touch().is_some() { 1.0 } else { i.zoom_delta() };
         let mut wheel = WheelFrame::default();
         let mut in_touch = was_in_touch;
         for e in &i.events {
-            if let egui::Event::MouseWheel { phase, modifiers, source, .. } = e {
+            if let egui::Event::MouseWheel { phase, modifiers, source, unit, delta } = e {
+                if coarse && *source != egui::MouseWheelSource::Momentum {
+                    let points = if modifiers.alt || modifiers.ctrl || modifiers.command {
+                        egui::Vec2::ZERO
+                    } else {
+                        match unit {
+                            egui::MouseWheelUnit::Point => *delta,
+                            egui::MouseWheelUnit::Line if *source == egui::MouseWheelSource::Wheel => (*delta * line_speed).clamp(-page, page),
+                            egui::MouseWheelUnit::Line => *delta * line_speed,
+                            egui::MouseWheelUnit::Page => *delta * page.y,
+                        }
+                    };
+                    wheel.coarse_events.push((*phase, points));
+                }
                 let mode = wheel_zoom_mods(*modifiers);
                 match phase {
                     egui::TouchPhase::Start => {
@@ -375,15 +392,24 @@ pub(super) fn scroll_and_zoom(app: &mut SoundApp, ui: &Ui, area: Rect, tl: Rect)
     }
     let mut swipe = if scrolling && !alt_zoom { app.edit_layout.swipe } else { egui::Vec2::ZERO };
     if !alt_zoom && swipe.max_elem() < 6.0 {
-        swipe += delta.abs();
+        let raw = wheel.coarse_events.iter().fold(egui::Vec2::ZERO, |total, (_, delta)| total + delta.abs());
+        swipe += if coarse && raw.x > 0.0 { raw } else { delta.abs() };
     }
     app.edit_layout.swipe = swipe;
     // Asked in every pass, so a swipe that began on the tracks is known to be theirs.
     let list_takes = crate::mix_window::list_takes_wheel(ui);
     // The view stands still in the frame of a press, so what was seen under the pointer is what gets pressed.
     let still = ui.input(|i| i.pointer.any_pressed());
-    let Some(p) = pointer.filter(|_| !still && tl.is_positive() && ui.rect_contains_pointer(area)) else { return };
+    let Some(p) = pointer.filter(|_| !still && tl.is_positive() && ui.rect_contains_pointer(area)) else {
+        if coarse && (wheel.started || wheel.ended) {
+            app.finish_horizontal_scroll();
+        }
+        return;
+    };
     if wheel_zoom != WheelZoom::None {
+        if coarse && (wheel.started || wheel.ended) {
+            app.finish_horizontal_scroll();
+        }
         // The zoom owns this frame's wheel movement: the insert list under the pointer, drawn after this, moves with
         // every key-less wheel event, and so would scroll once Option is let go mid-swipe or during the inertia.
         ui.input_mut(|i| {
@@ -425,7 +451,33 @@ pub(super) fn scroll_and_zoom(app: &mut SoundApp, ui: &Ui, area: Rect, tl: Rect)
     }
     // A Shift pan latched mid-gesture turns the movement sideways, whatever axis the swipe settled on.
     let horizontal = shift_pan || swipe.x > swipe.y;
-    if horizontal && delta.x != 0.0 {
+    if coarse {
+        if !wheel.coarse_events.is_empty() {
+            let id = ui.scope_id().with("coarse_scroll_frame");
+            let frame = ui.ctx().cumulative_frame_nr();
+            let first_pass = ui.data_mut(|data| {
+                let previous = data.get_temp::<u64>(id);
+                data.insert_temp(id, frame);
+                previous != Some(frame)
+            });
+            if first_pass {
+                for (phase, delta) in wheel.coarse_events {
+                    if phase == egui::TouchPhase::Start {
+                        app.finish_horizontal_scroll();
+                    }
+                    if horizontal && zoom == 1.0 && phase != egui::TouchPhase::Cancel {
+                        let x = if shift_pan { delta.x + delta.y } else { delta.x };
+                        if x.is_finite() && x != 0.0 {
+                            pan(app, -f64::from(x));
+                        }
+                    }
+                    if matches!(phase, egui::TouchPhase::End | egui::TouchPhase::Cancel) {
+                        app.finish_horizontal_scroll();
+                    }
+                }
+            }
+        }
+    } else if horizontal && delta.x != 0.0 {
         pan(app, -f64::from(delta.x));
     }
     if !horizontal && delta.y != 0.0 {
