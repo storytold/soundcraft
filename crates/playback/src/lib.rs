@@ -54,8 +54,10 @@ pub mod sync_clock;
 mod sync_output;
 mod sync_status;
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+mod thru;
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 mod track_midi;
-pub use sync_status::{MidiSyncStatus, OutputLeadSource, OutputTimingIssue};
+pub use sync_status::{MidiSyncStatus, OutputLeadSource, OutputTimingIssue, ThruStatus};
 
 /// Bound per-device compensation in time when a session changes sample rate.
 pub fn max_sync_offset_samples(sr: soundcraft_time::SampleRate) -> i64 {
@@ -393,6 +395,9 @@ struct Shared {
     preview: Arc<preview::PreviewRing>,
     /// The hardware outputs no device can play now, for the mix ([`Player::refresh_unplayable_outputs`]).
     unplayable: [AtomicU64; soundcraft_mix::MAX_HARDWARE_CHANNELS / 64],
+    /// While set, the callback leaves what is queued for it unread, and plays silence: it ends
+    /// when [`Player::stop`] has sent its Stop ([`Player::hold_callbacks_until_stop_for_tests`]).
+    held: Arc<AtomicBool>,
 }
 
 impl Shared {
@@ -409,6 +414,7 @@ impl Shared {
             audition: audition::AuditionQueue::default(),
             preview: Arc::default(),
             unplayable: Default::default(),
+            held: Arc::default(),
         })
     }
 }
@@ -1440,6 +1446,12 @@ impl Player {
             let mut side = self.side();
             side.forget_removed(&s);
             side.name_tracks(&s);
+            drop(side);
+            // The MIDI output worker goes on serving live input (MIDI Thru to external gear)
+            // without the audio output: it takes the current session all the same, so that a
+            // disarmed track or Options › MIDI Thru switched off ends what is played through.
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+            self.sync_output.lock().unwrap_or_else(PoisonError::into_inner).follow_session(&s);
             return false;
         }
         let mut side = self.side();
@@ -1949,7 +1961,10 @@ impl Player {
     }
 
     /// Play MIDI devices through record-enabled and input-monitored MIDI and instrument tracks.
+    /// Its input also goes out on the MIDI output of those tracks (MIDI Thru).
     pub fn set_midi(&self, feed: Arc<midi::MidiFeed>) {
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+        self.sync_output.lock().unwrap_or_else(PoisonError::into_inner).set_feed(feed.clone());
         self.side().send_midi(&self.tx, feed);
     }
 
@@ -2056,6 +2071,16 @@ impl Player {
         side.seal_publication();
         let _ = self.tx.send(Cmd::CutAuditions(self.shared.audition.cut()));
         self.send_transport(true, || self.asked.ask(&self.tx, Some(false), None, Cmd::Stop));
+        // Held callbacks read the Play and the Stop together, whatever the time between them.
+        self.shared.held.store(false, Ordering::Release);
+    }
+
+    /// For tests of a Stop that reaches the audio thread in the callback that reads the Play
+    /// before it: a flag that, once set, keeps the callbacks from reading anything until
+    /// [`Player::stop`] has sent its Stop. Not for use outside tests.
+    #[doc(hidden)]
+    pub fn hold_callbacks_until_stop_for_tests(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.shared.held)
     }
 
     /// Hold `a` over the instances it names (see [`soundcraft_mix::BandAudition`]) until the next

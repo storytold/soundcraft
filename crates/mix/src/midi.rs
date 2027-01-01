@@ -1005,6 +1005,8 @@ fn play_piece(s: &Session, t: &Track, piece: Piece, inst: &mut PluginSlot, notes
             release_note(inst, notes, live, voice, usize::try_from(off - pos).unwrap_or(0), e.tick);
         }
     }
+    // Before the controllers on its sample: a SysEx message can reset them.
+    schedule_sysex(s, t, piece, props.delay, inst);
     // The controllers, then the notes that start. A pedal down on the tick where a note of this very
     // sample ends waits for that note's note-off, so that it doesn't sustain it.
     let crowded = round != Round::Only;
@@ -1063,6 +1065,46 @@ fn play_piece(s: &Session, t: &Track, piece: Piece, inst: &mut PluginSlot, notes
         }
     }
     notes.strikes.clear();
+}
+
+/// Send the SysEx messages of the clips in the clip-time window of `piece`, by the rules of the controllers. A message
+/// that its file split into packets is sent as one, where the last packet is. Only a hosted instrument takes any. One
+/// from before the place playback starts at is not sent again.
+fn schedule_sysex(s: &Session, t: &Track, piece: Piece, delay: i64, inst: &mut PluginSlot) {
+    if !matches!(piece.round, Round::Only | Round::First) || !is_third_party(&inst.id) {
+        return;
+    }
+    let Piece { from, to, block, .. } = piece;
+    let pos = block.start;
+    for clip in t.clips().iter().filter(|c| !c.muted && c.range().overlaps(&Range { start: from, end: to })) {
+        let ClipContent::Midi { sequence } = &clip.content else { continue };
+        if sequence.sysex.is_empty() {
+            continue;
+        }
+        let base = s.tempo.samples_to_ticks(clip.start, s.sample_rate);
+        // The window in clip ticks, one tick wider on each side so rounding never drops a message.
+        let near = s.tempo.samples_to_ticks(from, s.sample_rate).saturating_sub(base).saturating_sub(1)
+            ..=s.tempo.samples_to_ticks(to, s.sample_rate).saturating_sub(base).saturating_add(1);
+        let mut rest = sequence.sysex.as_slice();
+        while let Some((first, after)) = rest.split_first() {
+            // F0 starts a message, and F7 packets go on with it until one ends in F7. An F7 packet on its own is no SysEx.
+            let more = after.iter().take_while(|p| p.status == 0xF7).count();
+            let packets = rest.get(..=more).unwrap_or(rest);
+            rest = after.get(more..).unwrap_or(&[]);
+            // A start trim hid what is before tick 0.
+            if first.status != 0xF0 || first.tick < 0 {
+                continue;
+            }
+            let Some(last) = packets.iter().position(|p| p.data.last() == Some(&0xF7)) else { continue };
+            let Some(packets) = packets.get(..=last) else { continue };
+            let Some(tick) = packets.last().map(|p| delayed_tick(p.tick, delay)).filter(|tick| near.contains(tick)) else { continue };
+            let at = event_sample(s, clip, base.saturating_add(tick));
+            if at >= from && at < to && at < clip.end() {
+                let mut parts = std::iter::once(&[0xF0][..]).chain(packets.iter().map(|p| p.data.as_slice()));
+                inst.plugin.sysex(usize::try_from(at - pos).unwrap_or(0), &mut parts);
+            }
+        }
+    }
 }
 
 /// The track's offset moved the clips under the playhead: end what no clip has sounding at the new place, before
@@ -1478,7 +1520,7 @@ impl SampleSource for PoolSample {
     }
 }
 
-/// Hands an insert that plays an impulse response (the IR Reverb) the audio of its
+/// Hands an insert that plays an impulse response (the Convolution Reverb) the audio of its
 /// insert's source when it changed: a new response, a cleared one, or a new instance. The plugin
 /// works the response out here, so this belongs to [`MixEngine::sync`](crate::MixEngine::sync),
 /// which may allocate, and never to a render. Missing media plays no reverb.

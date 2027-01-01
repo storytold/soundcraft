@@ -105,7 +105,7 @@ pub(crate) fn has_state(id: &str) -> bool {
 }
 
 /// Whether an insert's instance is made off the audio thread in realtime use: a hosted third-party
-/// plugin, or the IR Reverb, which plans its transforms when it is made and works a response out
+/// plugin, or the Convolution Reverb, which plans its transforms when it is made and works a response out
 /// when it is given one (far longer than an audio block), and frees all of that when it goes, or the
 /// Captured Amp, which builds a network from its file.
 pub fn made_outside(ins: &Insert) -> bool {

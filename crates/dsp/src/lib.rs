@@ -26,6 +26,7 @@ pub mod pitch_detect;
 pub mod plugin_activity;
 pub mod plugins;
 pub mod spectrum;
+mod sysex;
 mod util;
 pub mod view;
 
@@ -36,6 +37,7 @@ pub use plugins::cleanq::{cleanq_band_response, cleanq_response};
 pub use plugins::dynamics::{compressed_level_db, de_essed_db, gated_level_db};
 pub use plugins::eq::{eq1_response, eq7_response};
 pub use plugins::modulation::{linked_side_pairs, linked_sides, mod_delay_times};
+pub use sysex::{SysExQueue, SysExSpan};
 pub use view::{ChoiceIs, EqBand, EqView, PluginView};
 
 use std::sync::Arc;
@@ -430,8 +432,16 @@ pub trait Plugin: Send {
     fn gain_reduction_db(&self) -> f32 {
         0.0
     }
+    /// The least of it within the last block: a gate that opened for less than a block says so only here.
+    fn least_gain_reduction_db(&self) -> f32 {
+        self.gain_reduction_db()
+    }
     /// The transport for the next block, given before `process`.
     fn set_transport(&mut self, _transport: &Transport) {}
+    /// Instruments: a SysEx message at a sample offset within the next block, in order with the notes and controllers
+    /// given at that offset. `message` gives its bytes in one or more parts, F0 and F7 included. The built-in
+    /// instruments know none.
+    fn sysex(&mut self, _offset: usize, _message: &mut dyn Iterator<Item = &[u8]>) {}
     /// Instruments: note events at sample offsets within the next block.
     fn note_on(&mut self, _offset: usize, _note: u8, _velocity: u8) {}
     fn note_off(&mut self, _offset: usize, _note: u8) {}
@@ -458,7 +468,7 @@ pub trait Plugin: Send {
     fn set_sample(&mut self, _sample: Option<Arc<dyn SampleSource>>) -> bool {
         false
     }
-    /// Effects that play an impulse response (the IR Reverb): the recorded response to
+    /// Effects that play an impulse response (the Convolution Reverb): the recorded response to
     /// play, `None` to play none. `false` when the plugin plays no impulse response. Allocates and
     /// transforms the response, so it is for the thread that makes and prepares plugins, never for
     /// steady-state audio processing. The response is copied: the caller's stays its own.

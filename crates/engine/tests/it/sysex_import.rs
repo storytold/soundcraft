@@ -40,7 +40,7 @@ fn import_command_reports_retention_and_the_remaining_playback_limit() {
     let mut e = Engine::default();
     let result = e.execute("file.import_midi", &serde_json::json!({"path":path})).unwrap();
     assert_eq!(result["sysex_packets"], 3);
-    assert!(result["warnings"][0].as_str().unwrap().contains("playback is not supported"));
+    assert!(result["warnings"][0].as_str().unwrap().contains("plug-in instrument only"));
     std::fs::remove_file(path).unwrap();
 }
 

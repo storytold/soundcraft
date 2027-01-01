@@ -3850,7 +3850,7 @@ fn a_mono_aux_becomes_stereo_with_a_mono_in_stereo_out_plugin() {
     assert_eq!((format(&e, other), &r["widened"]), (ChannelFormat::Stereo, &json!(true)), "one dragged onto a mono aux too");
 }
 
-/// The IR Reverb is a reverb like the others: on a mono aux a room recorded in stereo comes out in stereo.
+/// The Convolution Reverb is a reverb like the others: on a mono aux a room recorded in stereo comes out in stereo.
 #[test]
 fn a_mono_aux_becomes_stereo_with_the_ir_reverb() {
     let mut e = Engine::new(Session::default());

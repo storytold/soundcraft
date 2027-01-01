@@ -53,6 +53,9 @@ pub fn source_channels(s: &Session, bus: Option<BusId>) -> usize {
 pub struct Alignment {
     pub(crate) tracks: usize,
     pub(crate) auxes: usize,
+    // Only for an isolated Commit render. The difference between the wait on
+    // the track's output and the wait at its earliest downstream consumer.
+    pub(crate) commit_wait: usize,
     // The independent-path solver needs omitted strip latencies and solved join clocks.
     // Shared by the stems and by the measurement and render passes; never made on the audio thread.
     pub(crate) path: Option<std::sync::Arc<super::path_pdc::PathTiming>>,
@@ -61,12 +64,17 @@ pub struct Alignment {
 impl Alignment {
     /// Of the main mix of `s` where `range` starts. Makes every plugin of `s` once and renders one block.
     pub fn of(s: &Session, range: Range) -> Self {
+        let eng = Self::measure(s, range);
+        let path = eng.path_pdc.as_ref().filter(|_| eng.path_pdc_active).map(|p| std::sync::Arc::new(p.timing()));
+        Self { tracks: eng.track_latency, auxes: eng.aux_latency, path, commit_wait: 0 }
+    }
+
+    fn measure(s: &Session, range: Range) -> MixEngine {
         let mut render = RangeRender::new(s, None, range, 1024);
         // Nobody hears this block, so no instrument has to have its sounds.
         render.wait.for_files = false;
         while render.done == 0 && render.next_block(s).is_some() {}
-        let path = render.eng.path_pdc.as_ref().filter(|_| render.eng.path_pdc_active).map(|p| std::sync::Arc::new(p.timing()));
-        Self { tracks: render.eng.track_latency, auxes: render.eng.aux_latency, path }
+        render.eng
     }
 
     /// A stem keeps soloed-out strips in its graph, with their plugins and sends removed. Their
@@ -614,6 +622,51 @@ pub struct PreFader {
     pub rung_out: bool,
 }
 
+/// A slower parallel path still sets the wait after Commit. The track can use only
+/// the part of that wait left after its returns. Measure their delays at the start,
+/// then let the isolated track's own inserts change delay as it renders.
+fn commit_alignment(s: &Session, track: TrackId, range: Range) -> Alignment {
+    let mut alignment = Alignment::default();
+    use soundcraft_model::TrackPlugins;
+    let changes_delay = |t: &soundcraft_model::Track| {
+        t.automation.iter().any(|lane| {
+            let AutoParam::Plugin { slot, param } = &lane.param else { return false };
+            if !lane.points.windows(2).any(|p| p[0].value != p[1].value) {
+                return false;
+            }
+            t.plugin_at(*slot).is_some_and(|i| {
+                i.active
+                    && !i.bypass
+                    && (super::is_third_party(&i.plugin)
+                        || soundcraft_dsp::create(&i.plugin).is_some_and(|p| p.latency_params().contains(&param.as_str())))
+            })
+        })
+    };
+    if s.edit.delay_compensation
+        && let Some(source) = s.track(track)
+        && source.mixer.automation_mode.reads()
+        && changes_delay(source)
+    {
+        let has_plugins = |t: &soundcraft_model::Track| t.instrument.is_some() || t.mixer.inserts.iter().any(Option::is_some);
+        let mut others = s.clone();
+        for t in &mut others.tracks {
+            // An empty return or an audio track monitoring its bus can carry another strip's delay.
+            t.inactive |= t.id == track || t.kind == soundcraft_model::TrackKind::Master || (!super::plays_its_bus(t) && !has_plugins(t));
+        }
+        if others.tracks.iter().any(|t| !t.inactive && has_plugins(t)) {
+            let mut eng = Alignment::measure(&others, range);
+            if let Some(plan) = &mut eng.path_pdc
+                && eng.path_pdc_active
+            {
+                (alignment.tracks, alignment.commit_wait) = plan.commit_wait(s, source);
+            } else {
+                alignment.tracks = eng.track_latency;
+            }
+        }
+    }
+    alignment
+}
+
 /// How much more power a tail has than the steady sound it ends in, or than itself ten seconds later. The Mod Delay's
 /// slowest echo, 99 % of itself every five seconds, comes to 1.041; white noise stays below 1.02.
 const LOUDER: f64 = 1.03;
@@ -735,10 +788,12 @@ pub struct PreFaderRender {
 impl PreFaderRender {
     /// `least` and `range` are those of [`render_track_pre_fader`].
     pub fn new(s: &Session, track: TrackId, range: Range, least: Samples) -> Self {
+        let alignment = commit_alignment(s, track, range);
         let (solo, bus) = pre_fader_session(s, track);
         let nch = source_channels(&solo, bus);
         let len = usize::try_from(range.len().max(0)).unwrap_or(0).min(MAX_RENDER_SAMPLES / nch.max(1));
-        let render = RangeRender::new(&solo, bus, Range::new(range.start, range.start + len as i64), 1024);
+        let mut render = RangeRender::new(&solo, bus, Range::new(range.start, range.start + len as i64), 1024);
+        render.set_alignment(alignment);
         let prepared = (len > 1024).then(|| prepare_validity(&solo, MAX_VALIDITY_BYTES)).flatten();
         let mono = s.track(track).is_some_and(|t| strip_channels(t, 2) == 1);
         let least = usize::try_from(least).unwrap_or(0).min(len);

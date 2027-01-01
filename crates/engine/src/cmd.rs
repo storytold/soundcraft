@@ -1,6 +1,7 @@
 //! The command registry. One module per menu area; each exposes `specs()`.
 
 use crate::{Engine, EngineError, Result};
+pub(crate) use event::forget_stale_scale_spans;
 pub(crate) use midi::NoteSteps;
 use serde_json::Value;
 use soundcraft_model::{ClipId, Session, TrackId};
@@ -110,6 +111,7 @@ pub use clap::{hosted_plugin_name, plugin_info};
 pub use clip::{elastic_ratio, selected_gain_is_bypassed};
 pub use clip_more::is_looped;
 pub use event::humanize_preview;
+pub use event::{notes_past_end, notes_past_end_in};
 pub use event_more::{BEAT_ANALYSIS_MAX_MINUTES, MIDI_OFFSET_SECONDS, identify_start_tick, note_value_name, note_value_ticks, select_split_preview};
 pub use file::{bounce_job, stems_job};
 pub(crate) use impulse_library::Run as ImpulseRun;
@@ -131,6 +133,8 @@ pub use patterns::{Pattern, edited_midi_clip, open_midi_clip, patterns, selected
 pub use query::name_holds;
 
 pub(crate) use edit::remember_selection;
+pub(crate) use edit::set_locator_values;
+pub use edit::{locator_values, locators};
 pub(crate) use mix::{LinkedMoves, current_value, linked_inserts};
 pub use mix::{output_routes_to_track, route_to_track_destinations, route_to_track_refusal};
 pub(crate) use plugin_state::insert_mut;
@@ -296,8 +300,15 @@ pub const WINDOW_ONLY: &[&str] = &[
 
 /// Commands that start playback or recording. This registry has them, but all they do is ask the open
 /// window's audio engine to start.
-const STARTS_TRANSPORT: &[&str] =
-    &["transport.play", "transport.toggle", "transport.record", "transport.half_speed", "transport.play_selection", "edit.play_timeline"];
+const STARTS_TRANSPORT: &[&str] = &[
+    "transport.play",
+    "transport.toggle",
+    "transport.record",
+    "transport.record_ready",
+    "transport.half_speed",
+    "transport.play_selection",
+    "edit.play_timeline",
+];
 
 /// Whether `id` does nothing without the open window: one of [`WINDOW_ONLY`], or a command that starts
 /// playback or recording. A caller without the window (the CLI, headless MCP) says so instead of calling

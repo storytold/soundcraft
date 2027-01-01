@@ -277,6 +277,7 @@ impl SoundApp {
             framework_host: crate::framework::host(),
             sim: None,
             record_hint: None,
+            record_ready_lost: None,
             quit_requested: false,
             take_at_quit: false,
             quit_keeps_work: false,
