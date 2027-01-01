@@ -6903,6 +6903,7 @@ dependencies = [
  "blake3",
  "cfb",
  "craft-aaf",
+ "craft-atomic",
  "craft-audio",
  "craft-docpath",
  "craft-media",
@@ -7033,6 +7034,7 @@ version = "0.21.0"
 dependencies = [
  "chrono",
  "craft-aaf",
+ "craft-atomic",
  "craft-audio",
  "craft-automation",
  "craft-behavior",

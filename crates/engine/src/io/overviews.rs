@@ -312,7 +312,8 @@ fn write(file: &OverviewFile, built: &BuiltOverview) -> Result<()> {
     for tmp in super::temp_names(path) {
         let Some(part) = super::create_new_file(&tmp)? else { continue };
         let mut out = std::io::BufWriter::new(part);
-        let written = built.write_to(&mut out).and_then(|()| out.into_inner().map_err(std::io::IntoInnerError::into_error)?.sync_all());
+        let written =
+            built.write_to(&mut out).and_then(|()| craft_atomic::sync_file(&out.into_inner().map_err(std::io::IntoInnerError::into_error)?));
         // Writing a long take's takes a while: a Media Folder may have been set meanwhile.
         let written = written.and_then(|()| refused());
         return super::replace_with(&tmp, path, written);

@@ -38,6 +38,10 @@ pub(super) fn plugin_menu_with_search(app: &mut SoundApp, ui: &mut Ui, id: Track
         ui.close();
     }
     if occupied {
+        let plugin = app.engine.session().track(id).and_then(|t| t.mixer.inserts.get(slot)?.as_ref().map(|i| i.plugin.clone()));
+        if let Some(plugin) = plugin {
+            turn_on_row(app, ui, &plugin);
+        }
         if ui.action(crate::localization::text("Bypass")).clicked() {
             run_pick(app, ui, "mix.insert_bypass", json!({"track": id.0, "slot": slot}));
         }
@@ -345,6 +349,9 @@ pub fn instrument_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId) {
         }
         return;
     }
+    if let Some(i) = &current {
+        turn_on_row(app, ui, &i.plugin);
+    }
     if let Some(info) = current.as_ref().and_then(|i| plugin_info(&i.plugin)) {
         ui.caption(egui::RichText::new(info.name).strong());
         if current.as_ref().is_some_and(|i| !soundcraft_mix::is_third_party(&i.plugin))
@@ -363,7 +370,7 @@ pub fn instrument_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId) {
                 }
                 capture_item(app, ui, id, json!("instrument"), slot);
             } else if ui.action(crate::localization::text("Open Plugin Editor")).clicked() {
-                if let Err(e) = p.open_editor(id, slot) {
+                if let Err(e) = app.open_own_editor((id, slot)) {
                     app.ui.say(format!("{}: {}", info.name, crate::localization::error_text(&e.to_string())));
                 }
                 ui.close();
@@ -1084,10 +1091,30 @@ pub(crate) fn held_name(id: &str) -> Option<String> {
 
 /// Why the plugin `name` ([`held_name`]) doesn't play, and what brings it back.
 pub(crate) fn held_text(name: &str) -> String {
-    crate::localized_format!(
-        "{name} is switched off because SoundCraft closed unexpectedly while using it. Restart SoundCraft to load it again.",
-        name = name
-    )
+    if soundcraft_dsp::plugin_activity::all_held() {
+        crate::localized_format!(
+            "{name} is switched off because SoundCraft closed unexpectedly during playback. To turn on only this one, right-click it and choose Turn On This Plugin.",
+            name = name
+        )
+    } else {
+        crate::localized_format!(
+            "{name} is switched off because SoundCraft closed unexpectedly while using it. Restart SoundCraft to load it again, or right-click it and choose Turn On This Plugin.",
+            name = name
+        )
+    }
+}
+
+/// The menu row that loads the switched-off plugin `id` again, alone. Nothing when it isn't switched off.
+fn turn_on_row(app: &mut SoundApp, ui: &mut Ui, id: &str) {
+    let hosts = [
+        (soundcraft_clap_host::FORMAT, soundcraft_clap_host::held_name(id)),
+        (soundcraft_vst3_host::FORMAT, soundcraft_vst3_host::held_name(id)),
+        (soundcraft_au_host::FORMAT, soundcraft_au_host::held_name(id)),
+    ];
+    let Some((format, name)) = hosts.into_iter().find_map(|(format, name)| Some((format, name?))) else { return };
+    if ui.action(crate::localization::text("Turn On This Plugin")).clicked() {
+        run_pick(app, ui, "plugins.load_again", json!({"plugin": name, "format": format}));
+    }
 }
 
 /// Why [`plugin_info`] has nothing for an installed plugin that was tried and failed.

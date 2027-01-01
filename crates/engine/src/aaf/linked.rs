@@ -123,6 +123,7 @@ mod tests {
         let identity = MediaIdentity::Mxf { file_package_umid: [1; 32], aaf_source_slot: None, mxf_track_id: None, material_package_umid: None };
         let media = Media {
             file_reference: Some(identity),
+            aiff: false,
             key: "k".into(),
             name: "Dialogue".into(),
             path: "/Audio/A:take.mxf".into(),
@@ -158,6 +159,7 @@ mod tests {
         let path = link.join("take.mxf").to_str().unwrap().to_owned();
         let media = Media {
             file_reference: Some(identity),
+            aiff: false,
             key: "k".into(),
             name: "Dialogue".into(),
             path,
@@ -192,6 +194,7 @@ mod tests {
         let path = "/elsewhere/take.mxf".to_owned();
         let media = Media {
             file_reference: Some(identity),
+            aiff: false,
             key: "k".into(),
             name: "Dialogue".into(),
             path,

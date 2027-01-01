@@ -2,6 +2,7 @@ use super::modifiers::{self, BypassClick, BypassDrag, OPEN_EXTRA_WINDOW};
 use super::plugin_menu::{
     held_name, held_text, hosts_instrument, instrument_menu, plugin_info, plugin_menu, plugin_menu_with_search, quick_menu_many_tracks_hint,
 };
+use super::slot_copy::{SlotKind, keyboard};
 use super::{Align2, Color32, Rect, Sense, SoundApp, Stroke, StrokeKind, Tokens, Track, Ui, bold, groove, json, pos2, raised_key, shade, vec2};
 use crate::controls::EditorUi as _;
 use crate::widgets::show_focus;
@@ -32,7 +33,7 @@ pub(crate) fn instrument_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, r:
     let color = if enabled { t.text } else { t.text_dim };
     match held.as_deref().or(shown) {
         Some(name) => used_slot(ui.painter(), r, faces, Mark::Dot, name, color, None),
-        None => empty_slot(ui.painter(), r, enabled && resp.hovered(), Mark::Dot),
+        None => empty_slot(ui, r, enabled && resp.hovered(), Mark::Dot),
     }
     if !enabled {
         egui::Popup::close_id(ui.ctx(), egui::Popup::default_response_id(&resp));
@@ -120,7 +121,7 @@ pub(crate) fn full_name(plugin: &soundcraft_model::Insert) -> &str {
 #[derive(Clone, Copy)]
 pub(super) enum Mark {
     Dot,
-    Send { letter: Option<char>, pre_fader: bool, muted: bool },
+    Send { letter: Option<char>, pre_fader: bool, muted: bool, enabled: bool },
 }
 
 /// Slots narrower than this are a short track's squares: a mark, no name.
@@ -129,7 +130,7 @@ pub(super) const COMPACT_SLOT: f32 = 30.0;
 const NAME_SIZE: f32 = 9.5;
 
 /// A used slot's colour: a slot that cannot be used keeps its look, dimmed toward `to`.
-pub(super) fn dimmed(c: Color32, to: Color32, enabled: bool) -> Color32 {
+pub(crate) fn dimmed(c: Color32, to: Color32, enabled: bool) -> Color32 {
     if enabled { c } else { c.lerp_to_gamma(to, 0.55) }
 }
 
@@ -142,7 +143,7 @@ fn draw_mark(p: &egui::Painter, r: Rect, mark: Mark, color: Color32) {
         Mark::Dot => {
             p.circle_filled(at, 2.0, color);
         }
-        Mark::Send { letter, pre_fader, muted } => {
+        Mark::Send { letter, pre_fader, muted, enabled } => {
             let t = Tokens::current();
             if pre_fader {
                 // The compact arrow keeps its mute colour above a separate pre-fader stripe.
@@ -159,7 +160,7 @@ fn draw_mark(p: &egui::Painter, r: Rect, mark: Mark, color: Color32) {
                 // A muted pre-fader letter stands on black, whatever the slot under it.
                 let ink = match (pre_fader, muted) {
                     (true, false) => t.text_dark,
-                    (true, true) => t.mute,
+                    (true, true) => crate::theme::mute_on_black(&t, enabled),
                     _ => color,
                 };
                 p.text(pos2(r.min.x + 2.5, r.center().y), Align2::LEFT_CENTER, letter, bold(NAME_SIZE), ink);
@@ -172,11 +173,28 @@ fn draw_mark(p: &egui::Painter, r: Rect, mark: Mark, color: Color32) {
     }
 }
 
-pub(super) fn empty_slot(p: &egui::Painter, r: Rect, hovered: bool, mark: Mark) {
+/// Marks a Ui whose slots sit on the Edit window's track columns, which have a ground of their own.
+const EDIT_COLUMN: &str = "soundcraft_edit_column";
+
+/// The stack info of an Edit window track column; see [`empty_slot`].
+pub(crate) fn edit_column_info() -> egui::UiStackInfo {
+    egui::UiStackInfo::default().with_tag(EDIT_COLUMN)
+}
+
+/// Whether `ui` is in an Edit window track column.
+pub(super) fn in_edit_column(ui: &Ui) -> bool {
+    ui.stack().iter().any(|s| s.tags().contains(EDIT_COLUMN))
+}
+
+pub(super) fn empty_slot(ui: &Ui, r: Rect, hovered: bool, mark: Mark) {
     let t = Tokens::current();
-    p.rect_filled(r, 2.0, if hovered { shade(t.slot_empty, 0.06) } else { t.slot_empty });
-    let color = if matches!(mark, Mark::Send { letter: Some(_), .. }) { t.slot_mark.lerp_to_gamma(t.text, 0.55) } else { t.slot_mark };
-    draw_mark(p, r, mark, color);
+    let (fill, plain, letter) = if in_edit_column(ui) {
+        (t.column_slot, t.column_mark, t.column_text)
+    } else {
+        (t.slot_empty, t.slot_mark, t.slot_mark.lerp_to_gamma(t.text, 0.55))
+    };
+    ui.painter().rect_filled(r, 2.0, if hovered { shade(fill, 0.06) } else { fill });
+    draw_mark(ui.painter(), r, mark, if matches!(mark, Mark::Send { letter: Some(_), .. }) { letter } else { plain });
 }
 
 /// A used slot, a button a point bigger than the empty cell: the mark, a groove, the name
@@ -243,7 +261,7 @@ pub(crate) fn insert_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, slot: 
         w
     });
     match &ins {
-        None => empty_slot(ui.painter(), r, enabled && resp.hovered(), Mark::Dot),
+        None => empty_slot(ui, r, enabled && resp.hovered(), Mark::Dot),
         Some(i) => {
             let faces = if i.bypass || held.is_some() { t.slot_bypassed } else { t.slot_face }.map(|f| dimmed(f, t.slot_empty, enabled));
             let color = if enabled { t.text } else { t.text_dim };
@@ -259,11 +277,15 @@ pub(crate) fn insert_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, slot: 
     }
     show_focus(ui.painter(), r, &resp);
     let used = ins.is_some();
+    keyboard(app, ui, &resp, SlotKind::Insert, id, slot, used.then_some(name));
+    if let Some(dot) = &dot {
+        keyboard(app, ui, dot, SlotKind::Insert, id, slot, Some(name));
+    }
     if used {
         crate::plugin_windows::slot_drawn(app, (id, slot), &resp);
     }
     note_slot(ui, id, slot, r, used);
-    super::insert_drag::drag_and_drop(app, ui, &resp, r, crate::InsertDrag { track: id, slot }, used);
+    super::insert_drag::drag_and_drop(app, ui, &resp, r, crate::InsertDrag { track: id, slot }, used.then_some(name));
     super::instrument_drag::refuse_on_insert_slot(app, ui, &resp, r, id, slot);
     let command = ui.input(|i| i.modifiers.command);
     // Only a plain click is the dot's own: with Cmd/Ctrl, or a right-click, it acts as the rest of the slot.
@@ -432,6 +454,8 @@ fn slot_tip(name: &str, mac: bool, many: &str) -> String {
     // the bypass gesture's (see `insert_drag`).
     tip.push('\n');
     tip.push_str(&crate::localized_format!("drag to move · {alt}drag to copy", alt = if mac { "⌥" } else { "Alt+" }));
+    tip.push('\n');
+    tip.push_str(crate::localization::text("Alt+C copies · Alt+V pastes"));
     for g in &modifiers::BYPASS {
         tip.push('\n');
         tip.push_str(&crate::localization::text(g.help).replace("{keys}", &g.keys.label(mac)));
