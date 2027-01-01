@@ -370,16 +370,18 @@ impl Panel<'_> {
         }
         p.extend(Shape::dashed_line(&[plot.left_bottom(), plot.right_top()], Stroke::new(1.0, t.text_dim), 3.0, 4.0));
         let steps = 120u8;
-        let threshold = self.value(layout.threshold).clamp(FLOOR, 0.0);
+        // One below the scale has no line.
+        let threshold = Some(self.value(layout.threshold).min(0.0)).filter(|db| *db >= FLOOR);
         // The bend stands exactly at the threshold.
-        let mut levels: Vec<f32> = (0..=steps).map(|i| egui::lerp(FLOOR..=0.0, f32::from(i) / f32::from(steps))).chain([threshold]).collect();
+        let mut levels: Vec<f32> = (0..=steps).map(|i| egui::lerp(FLOOR..=0.0, f32::from(i) / f32::from(steps))).chain(threshold).collect();
         levels.sort_by(f32::total_cmp);
         // What leaves below the scale isn't drawn.
         let silent = levels.iter().take_while(|db| out(**db, &value) <= FLOOR).count().saturating_sub(1);
         let line = levels.into_iter().skip(silent).map(|db| pos2(x(db), y(out(db, &value))));
-        let threshold = x(threshold);
-        let blue = Stroke::new(1.6, t.eq_bands[THRESHOLD]);
-        p.extend(Shape::dashed_line(&[pos2(threshold, plot.top()), pos2(threshold, plot.bottom())], blue, 5.0, 3.0));
+        if let Some(x) = threshold.map(x) {
+            let blue = Stroke::new(1.6, t.eq_bands[THRESHOLD]);
+            p.extend(Shape::dashed_line(&[pos2(x, plot.top()), pos2(x, plot.bottom())], blue, 5.0, 3.0));
+        }
         p.add(Shape::line(line.collect(), Stroke::new(2.4, t.text)));
     }
 
