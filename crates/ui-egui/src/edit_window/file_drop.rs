@@ -395,10 +395,10 @@ pub(crate) fn show(app: &mut SoundApp, ctx: &egui::Context) {
     let ghost = Rect::from_min_max(pos2(x0, row.min.y), pos2(x1.max(x0 + 2.0), row.max.y)).intersect(tl);
     let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("file_drop_ghost"))).with_clip_rect(tl);
     if land.track.is_some() {
-        painter.rect_stroke(row.intersect(tl), 0.0, Stroke::new(2.0, t.accent), StrokeKind::Inside);
+        painter.rect_stroke(row.intersect(tl), 0.0, Stroke::new(2.0, super::drop_mark(&t)), StrokeKind::Inside);
     }
     painter.rect_filled(ghost, 3.0, t.accent.gamma_multiply(0.35));
-    painter.rect_stroke(ghost, 3.0, Stroke::new(1.0, t.accent), StrokeKind::Inside);
+    painter.rect_stroke(ghost, 3.0, Stroke::new(1.0, super::drop_mark(&t)), StrokeKind::Inside);
     if let Some(name) = path.file_stem().and_then(std::ffi::OsStr::to_str) {
         painter.with_clip_rect(ghost).text(pos2(ghost.min.x + 4.0, ghost.min.y + 3.0), Align2::LEFT_TOP, name, regular(10.0), t.text);
     }

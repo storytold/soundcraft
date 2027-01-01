@@ -559,8 +559,8 @@ fn preview_general(p: &egui::Painter, r: Rect, t: &Tokens) {
     p.text(card.center(), Align2::CENTER_CENTER, text("Raised panel"), regular(11.0), t.text);
 }
 
-/// The Tracks list, where Selected rows shows, beside the track headers and lanes, which have selected colours of
-/// their own (`theme::track_backgrounds`).
+/// The Tracks list, where Selected rows shows, beside the track headers, where the selected
+/// track has its name plate lit.
 fn preview_edit(p: &egui::Painter, r: Rect, t: &Tokens) {
     let track = |i: usize| crate::localized_format!("Track {}", i + 1);
     let list = Rect::from_min_size(r.min, vec2(74.0, r.height()));
@@ -587,9 +587,19 @@ fn preview_edit(p: &egui::Painter, r: Rect, t: &Tokens) {
         let selected = i == 1;
         let header = Rect::from_min_size(row.min, vec2(header_w, row_h - 1.0));
         let lane = Rect::from_min_max(pos2(header.max.x + 1.0, row.min.y), pos2(row.max.x, row.max.y - 1.0));
-        p.rect_filled(header, 0.0, if selected { t.header_selected } else { t.panel_bg2 });
-        p.rect_filled(lane, 0.0, if selected { t.playlist_alt } else { t.playlist_bg });
-        p.text(pos2(header.min.x + 6.0, header.center().y), Align2::LEFT_CENTER, track(i), regular(10.0), t.text);
+        p.rect_filled(header, 0.0, t.track_head);
+        p.rect_filled(lane, 0.0, t.playlist_bg);
+        if selected {
+            let plate = Rect::from_center_size(header.center(), vec2(header_w - 6.0, 15.0));
+            p.rect(plate, CornerRadius::ZERO, t.name_field_sel, Stroke::new(1.0, t.border), StrokeKind::Inside);
+        }
+        p.text(
+            pos2(header.min.x + 6.0, header.center().y),
+            Align2::LEFT_CENTER,
+            track(i),
+            regular(10.0),
+            if selected { t.name_sel_text } else { t.text },
+        );
         p.line_segment([pos2(r.min.x, row.max.y - 0.5), pos2(r.max.x, row.max.y - 0.5)], Stroke::new(1.0, t.border));
     }
     let lanes = Rect::from_min_max(pos2(r.min.x + header_w + 1.0, r.min.y), r.max);

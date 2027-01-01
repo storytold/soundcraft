@@ -33,7 +33,7 @@ pub(crate) fn instrument_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, r:
     let color = if enabled { t.text } else { t.text_dim };
     match held.as_deref().or(shown) {
         Some(name) => used_slot(ui.painter(), r, faces, Mark::Dot, name, color, None),
-        None => empty_slot(ui.painter(), r, enabled && resp.hovered(), Mark::Dot),
+        None => empty_slot(ui, r, enabled && resp.hovered(), Mark::Dot),
     }
     if !enabled {
         egui::Popup::close_id(ui.ctx(), egui::Popup::default_response_id(&resp));
@@ -173,11 +173,28 @@ fn draw_mark(p: &egui::Painter, r: Rect, mark: Mark, color: Color32) {
     }
 }
 
-pub(super) fn empty_slot(p: &egui::Painter, r: Rect, hovered: bool, mark: Mark) {
+/// Marks a Ui whose slots sit on the Edit window's track columns, which have a ground of their own.
+const EDIT_COLUMN: &str = "soundcraft_edit_column";
+
+/// The stack info of an Edit window track column; see [`empty_slot`].
+pub(crate) fn edit_column_info() -> egui::UiStackInfo {
+    egui::UiStackInfo::default().with_tag(EDIT_COLUMN)
+}
+
+/// Whether `ui` is in an Edit window track column.
+pub(super) fn in_edit_column(ui: &Ui) -> bool {
+    ui.stack().iter().any(|s| s.tags().contains(EDIT_COLUMN))
+}
+
+pub(super) fn empty_slot(ui: &Ui, r: Rect, hovered: bool, mark: Mark) {
     let t = Tokens::current();
-    p.rect_filled(r, 2.0, if hovered { shade(t.slot_empty, 0.06) } else { t.slot_empty });
-    let color = if matches!(mark, Mark::Send { letter: Some(_), .. }) { t.slot_mark.lerp_to_gamma(t.text, 0.55) } else { t.slot_mark };
-    draw_mark(p, r, mark, color);
+    let (fill, plain, letter) = if in_edit_column(ui) {
+        (t.column_slot, t.column_mark, t.column_text)
+    } else {
+        (t.slot_empty, t.slot_mark, t.slot_mark.lerp_to_gamma(t.text, 0.55))
+    };
+    ui.painter().rect_filled(r, 2.0, if hovered { shade(fill, 0.06) } else { fill });
+    draw_mark(ui.painter(), r, mark, if matches!(mark, Mark::Send { letter: Some(_), .. }) { letter } else { plain });
 }
 
 /// A used slot, a button a point bigger than the empty cell: the mark, a groove, the name
@@ -244,7 +261,7 @@ pub(crate) fn insert_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, slot: 
         w
     });
     match &ins {
-        None => empty_slot(ui.painter(), r, enabled && resp.hovered(), Mark::Dot),
+        None => empty_slot(ui, r, enabled && resp.hovered(), Mark::Dot),
         Some(i) => {
             let faces = if i.bypass || held.is_some() { t.slot_bypassed } else { t.slot_face }.map(|f| dimmed(f, t.slot_empty, enabled));
             let color = if enabled { t.text } else { t.text_dim };
