@@ -112,7 +112,10 @@ pub use clip::{elastic_ratio, selected_gain_is_bypassed};
 pub use clip_more::is_looped;
 pub use event::humanize_preview;
 pub use event::{notes_past_end, notes_past_end_in};
-pub use event_more::{BEAT_ANALYSIS_MAX_MINUTES, MIDI_OFFSET_SECONDS, identify_start_tick, note_value_name, note_value_ticks, select_split_preview};
+pub use event_more::{
+    BEAT_ANALYSIS_MAX_MINUTES, BEAT_ANALYSIS_PREVIEW_LIMIT, MIDI_OFFSET_SECONDS, identify_start_tick, note_value_name, note_value_ticks,
+    select_split_preview,
+};
 pub use file::{bounce_job, stems_job};
 pub use impulse::impulse_files;
 pub(crate) use impulse_library::Run as ImpulseRun;
@@ -914,7 +917,14 @@ mod tests {
                     if null {
                         params[key] = Value::Null;
                     }
-                    let answer = e.execute(c.id, &params).map_err(|e| e.to_string());
+                    let mut answer = e.execute(c.id, &params).map_err(|e| e.to_string());
+                    if c.id == "event.beat_detective_apply"
+                        && let Ok(preview) = &mut answer
+                    {
+                        // The comparison runs in two engines. Each preview must identify its own session.
+                        assert_eq!(preview["preview_context"]["session_serial"], json!(e.session_serial()));
+                        preview["preview_context"]["session_serial"] = Value::Null;
+                    }
                     let _ = std::fs::remove_dir_all(&dir);
                     let clips = |t: &soundcraft_model::Track| t.clips().iter().map(soundcraft_model::Clip::range).collect::<Vec<_>>();
                     (answer, e.session().tracks.iter().map(clips).collect::<Vec<_>>())
