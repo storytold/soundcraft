@@ -12,6 +12,8 @@ mod thumbs;
 
 use super::windows::WorkspaceListing;
 use crate::SoundApp;
+#[cfg(not(target_arch = "wasm32"))]
+use crate::controls::EditorUi as _;
 use crate::localization::text;
 use crate::theme::Tokens;
 use details::Details;
@@ -323,7 +325,7 @@ pub(super) fn content(app: &mut SoundApp, ui: &mut Ui, dir: &str, listing: Optio
                 ui.set_max_width(places::WIDTH);
                 to = places::show(app, ui, dir);
             });
-            ui.separator();
+            ui.rule();
             ui.vertical(|ui| files(app, ui, listing.as_ref(), 0.0));
         });
         // Only now: the list drawn here is still that of the folder before.

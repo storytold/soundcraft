@@ -30,6 +30,7 @@ mod live;
 #[cfg(any(unix, windows))]
 pub use io::managed;
 pub mod no_input;
+pub mod open_files;
 pub mod plugin_catalog;
 pub mod plugin_scan;
 pub mod plugin_thumbnails;

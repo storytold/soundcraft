@@ -123,9 +123,12 @@ impl AafExport {
             ui.caption(crate::localization::text("Replacing an existing AAF is not available on Windows yet. Choose a new file name."));
         }
         if let Some(error) = &self.error {
-            // Announced when it appears: focus stays on the button that failed.
-            let resp = ui.add(crate::controls::report_text(error.as_str()));
-            let _ = resp.ctx.accesskit_node_builder(resp.id, |node| node.set_live(egui::accesskit::Live::Assertive));
+            // It can name hundreds of tracks and recordings, so it scrolls and the buttons stay in the window.
+            egui::ScrollArea::vertical().id_salt("aaf-export-error").max_height(120.0).show(ui, |ui| {
+                // Announced when it appears: focus stays on the button that failed.
+                let resp = ui.add(crate::controls::report_text(error.as_str()));
+                let _ = resp.ctx.accesskit_node_builder(resp.id, |node| node.set_live(egui::accesskit::Live::Assertive));
+            });
         }
         let ready = !self.path.trim().is_empty() && !nothing_selected && !refused;
         // Enter exports to a new file only. Replacing takes a click, an assistive-technology click or a fresh Enter or
@@ -164,13 +167,41 @@ impl AafExported {
             ui.caption(crate::localization::text("Not carried over, or only approximately:"));
             egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
                 for note in &self.notes {
-                    ui.add(crate::controls::report_text(format!("• {note}")));
+                    ui.add(crate::controls::report_text(format!("• {}", note_text(note))));
                 }
             });
         }
         ui.rule();
         // Nothing to cancel: the files are written.
         ui.add(crate::widgets::primary_button(crate::localization::text("OK"))).clicked() || enter
+    }
+}
+
+/// An export's note for display: the reason translated, the names after it as they are.
+fn note_text(note: &str) -> String {
+    let text = crate::localization::text;
+    if let Some((folder, rest)) = note.strip_prefix('“').and_then(|note| note.rsplit_once("” ")) {
+        return text(&format!("“{{folder}}” {rest}")).replace("{folder}", folder);
+    }
+    match note.split_once(": ") {
+        Some((reason, names)) => format!("{}: {names}", text(reason)),
+        None => text(note).to_owned(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::localization::{Language, enter};
+
+    #[test]
+    fn a_note_is_translated_and_its_names_are_kept() {
+        let note = "Plugins were left out: Vocal: lead, Plugins were left out";
+        assert_eq!(super::note_text(note), note);
+        let _ru = enter(Language::Russian);
+        assert_eq!(super::note_text(note), "Плагины не перенесены: Vocal: lead, Plugins were left out");
+        assert_eq!(super::note_text("The session comments were left out"), "Комментарии сессии не перенесены");
+        let note = "“My ” takes” keeps its own permissions, which let fewer people in than the AAF does";
+        assert!(super::note_text(note).starts_with("«My ” takes» сохраняет"), "{}", super::note_text(note));
     }
 }
 

@@ -2208,6 +2208,8 @@ mod tests {
         let (_audio, st) = mono_streams(1, 40).remove(0);
         let _paused = lock(&st.gate);
         assert!(st.load(5).is_some() && st.load(9).is_some());
+        // The clock goes in steps: an eviction chosen in the step of the load would spare block 9 too.
+        std::thread::sleep(WORKER_PERIOD);
         assert!(st.cue(5 * STREAM_BLOCK as u64));
         assert!(st.evict(&[5, 9], std::time::Instant::now()));
         assert!(st.cached(5).is_some() && st.cached(9).is_none());

@@ -304,6 +304,67 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "front" => "фронт",
         "Sub" => "Sub",
         "Nudge" => "Сдвиг",
+        "32-bit float audio was written as 24-bit" => "Аудио 32 бита с плавающей точкой записано как 24 бита",
+        "Audio above full scale was clipped to fit integer samples" => "Аудио выше полной шкалы обрезано, чтобы уместиться в целочисленные сэмплы",
+        "“{folder}” keeps its own permissions, which let fewer people in than the AAF does" => {
+            "«{folder}» сохраняет свои права доступа: они открывают папку меньшему числу людей, чем файл AAF"
+        }
+        "“{folder}” already held files; they were kept, and this export's audio was written beside them" => {
+            "В папке «{folder}» уже были файлы; они сохранены, а аудио этого экспорта записано рядом с ними"
+        }
+        "Solo was left out: these tracks are silent here and heard in the AAF" => "Соло не перенесено: эти дорожки здесь не звучат, а в AAF слышны",
+        "Meter display" => "Индикатор",
+        "Graph" => "График",
+        "Plugin Meter or Graph" => "Индикатор или график плагина",
+        "Separate left 1 locked clip whole: unlock it first to cut it." => {
+            "1 заблокированный клип не разделён: чтобы его разрезать, сначала разблокируйте его."
+        }
+        "Separate left {count} locked clips whole: unlock them first to cut them." => {
+            "Не разделено заблокированных клипов: {count}. Чтобы их разрезать, сначала разблокируйте их."
+        }
+        "Clips that are not audio were left out" => "Клипы без аудио не перенесены",
+        "Muted clips were left out" => "Заглушённые клипы не перенесены",
+        "Clips whose audio is offline were left out" => "Клипы с недоступным аудио не перенесены",
+        "Clips with no audio inside their file were left out" => "Клипы, для которых в файле нет аудио, не перенесены",
+        "Clip effects that are switched off were left out" => "Выключенные эффекты клипов не перенесены",
+        "Clip effects were not applied" => "Эффекты клипов не применены",
+        "Clip groups were taken apart" => "Группы клипов разобраны",
+        "Clip loops became separate clips" => "Циклы клипов превращены в отдельные клипы",
+        "Sync points were left out" => "Точки синхронизации не перенесены",
+        "Clip locks were left out" => "Блокировки клипов не перенесены",
+        "Clip colours and ratings were left out" => "Цвета и оценки клипов не перенесены",
+        "Only the active playlist was exported" => "Экспортирован только активный плейлист",
+        "Stereo and surround tracks became one mono track per channel; pan .L left and .R right" => {
+            "Стерео- и объёмные дорожки превращены в моно, по одной на канал; сместите панораму .L влево, а .R вправо"
+        }
+        "Volume and trim were left out" => "Громкость и подстройка уровня не перенесены",
+        "Pan was left out" => "Панорама не перенесена",
+        "Inverted phase was left out" => "Инверсия полярности не перенесена",
+        "VCA links and VCA levels were left out" => "Связи с VCA и уровни VCA не перенесены",
+        "Output routing was left out" => "Маршрутизация выходов не перенесена",
+        "Plugins were left out" => "Плагины не перенесены",
+        "Sends were left out" => "Посылы не перенесены",
+        "Automation was left out" => "Автоматизация не перенесена",
+        "Track comments were left out" => "Комментарии дорожек не перенесены",
+        "Track groups were left out" => "Группы дорожек не перенесены",
+        "Recordings that are on no track were left out" => "Записи, которых нет ни на одной дорожке, не перенесены",
+        "Memory locations without a position were left out" => "Ячейки памяти без позиции не перенесены",
+        "Marker colours were left out" => "Цвета маркеров не перенесены",
+        "Track markers of tracks not exported were left out" => "Маркеры неэкспортированных дорожек не перенесены",
+        "Inactive tracks were left out" => "Неактивные дорожки не перенесены",
+        "MIDI, instrument and video tracks were left out" => "Дорожки MIDI, инструментов и видео не перенесены",
+        "Aux, master and VCA tracks were left out" => "Дорожки Aux, мастера и VCA не перенесены",
+        "Folder tracks were left out" => "Дорожки-папки не перенесены",
+        "The tempo map and key signatures were left out; clips and markers keep their places in time" => {
+            "Карта темпа и тональности не перенесены; клипы и маркеры остаются на своих местах по времени"
+        }
+        "The session comments were left out" => "Комментарии сессии не перенесены",
+        "The timeline starts before timecode 00:00:00:00; the AAF starts at 00:00:00:00" => {
+            "Шкала времени начинается раньше тайм-кода 00:00:00:00; AAF начинается с 00:00:00:00"
+        }
+        "The session start was rounded to the nearest timecode frame, which moves every clip by less than half a frame against picture" => {
+            "Начало сессии округлено до ближайшего кадра тайм-кода, поэтому каждый клип смещён относительно изображения меньше чем на полкадра"
+        }
         "Count Off" => "Отсчёт",
         "Meter" => "Размер",
         "Tempo" => "Темп",

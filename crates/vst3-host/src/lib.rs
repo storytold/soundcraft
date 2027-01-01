@@ -1,8 +1,9 @@
 //! SoundCraft's VST3 plugin host.
 //!
-//! Scans the standard VST3 folders (plus `VST3_PATH`), loads `.vst3` bundles in-process and
-//! exposes each "Audio Module Class" as a [`soundcraft_dsp::Plugin`], so the mix engine treats
-//! third-party plugins exactly like the built-in ones. Plugin ids are `vst3:<class id hex>` (32
+//! Scans the standard VST3 folders (plus `VST3_PATH`), in helper processes when the app turns that
+//! on (`isolated`), loads the `.vst3` bundles of inserted plugins in-process and exposes each
+//! "Audio Module Class" as a [`soundcraft_dsp::Plugin`], so the mix engine treats third-party
+//! plugins exactly like the built-in ones. Plugin ids are `vst3:<class id hex>` (32
 //! upper-case hex digits of the component's class id); parameter ids are VST3 `ParamID`s as
 //! decimal strings, with titles, units and plain ranges from the edit controller in
 //! [`PluginInfo::params`]. Values are plain (display) values; the host converts to and from the
@@ -10,8 +11,9 @@
 //!
 //! Like `soundcraft-clap-host`, this is an isolated `unsafe` crate:
 //! `unsafe` is denied crate-wide and allowed only in the private `ffi` module. The public API is
-//! safe, returns `Result`/`Option` and never panics. Limits of in-process hosting: a plugin that
-//! itself crashes (segfault) takes the process down with it; we cannot sandbox native code.
+//! safe, returns `Result`/`Option` and never panics. Limits of in-process hosting: an inserted plugin
+//! that itself crashes (segfault) takes the process down with it, and without helper processes so
+//! does a plugin that crashes while it is scanned; we cannot sandbox native code.
 //!
 //! `PluginInfo` must be `&'static`: the registry leaks exactly one `PluginInfo` (with its param
 //! table) per plugin *type* the first time that type is instantiated, and caches it. The leak is
