@@ -393,6 +393,9 @@ struct Shared {
     preview: Arc<preview::PreviewRing>,
     /// The hardware outputs no device can play now, for the mix ([`Player::refresh_unplayable_outputs`]).
     unplayable: [AtomicU64; soundcraft_mix::MAX_HARDWARE_CHANNELS / 64],
+    /// While set, the callback leaves what is queued for it unread, and plays silence: it ends
+    /// when [`Player::stop`] has sent its Stop ([`Player::hold_callbacks_until_stop_for_tests`]).
+    held: Arc<AtomicBool>,
 }
 
 impl Shared {
@@ -409,6 +412,7 @@ impl Shared {
             audition: audition::AuditionQueue::default(),
             preview: Arc::default(),
             unplayable: Default::default(),
+            held: Arc::default(),
         })
     }
 }
@@ -1972,6 +1976,16 @@ impl Player {
         side.seal_publication();
         let _ = self.tx.send(Cmd::CutAuditions(self.shared.audition.cut()));
         self.send_transport(true, || self.asked.ask(&self.tx, Some(false), None, Cmd::Stop));
+        // Held callbacks read the Play and the Stop together, whatever the time between them.
+        self.shared.held.store(false, Ordering::Release);
+    }
+
+    /// For tests of a Stop that reaches the audio thread in the callback that reads the Play
+    /// before it: a flag that, once set, keeps the callbacks from reading anything until
+    /// [`Player::stop`] has sent its Stop. Not for use outside tests.
+    #[doc(hidden)]
+    pub fn hold_callbacks_until_stop_for_tests(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.shared.held)
     }
 
     /// Hold `a` over the instances it names (see [`soundcraft_mix::BandAudition`]) until the next
