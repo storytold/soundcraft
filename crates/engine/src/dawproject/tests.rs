@@ -247,7 +247,7 @@ fn clips_that_overlap_without_a_fade_are_cut_at_the_next_one() {
     let report = f.import(&mut e);
     let places: Vec<_> = e.session().tracks[0].clips().iter().map(|c| (c.start, c.length)).collect();
     assert_eq!(places, [(0, 48_000), (48_000, 96_000)]);
-    assert!(warnings(&report)[0].starts_with("Clips that lie under the next one"), "{report}");
+    assert!(warnings(&report)[0].starts_with("Clips that lie under another one"), "{report}");
 }
 
 #[test]
@@ -282,17 +282,26 @@ fn a_song_read_ahead_is_placed_without_its_file() {
     assert!(e.execute("file.import_dawproject", &f.params()).is_err(), "it reads the file, which is gone");
 }
 
-/// A crossfade between two clips doesn't save them from a third that starts without one.
+/// A crossfade between two clips doesn't save them from a third that starts without one. It goes on after the third.
 #[test]
 fn a_clip_without_a_fade_cuts_every_clip_under_it() {
-    let clips = clip(0.0, 10.0, "a.wav", r#"fadeTimeUnit="beats" fadeOutTime="5""#)
-        + &clip(5.0, 10.0, "a.wav", r#"fadeTimeUnit="beats" fadeInTime="5""#)
-        + &clip(6.0, 2.0, "a.wav", "");
-    let f = Fixture::new(&xml(r#"<Track contentType="audio" id="v" name="Vox"/>"#, &lane("v", &clips), ""), &[("a.wav", &wav(48_000, 1, 10.0, 0.5))]);
-    let mut e = empty();
-    f.import(&mut e);
-    let places: Vec<_> = e.session().tracks[0].clips().iter().map(|c| (c.start, c.end())).collect();
-    assert_eq!(places, [(0, 144_000), (120_000, 144_000), (144_000, 192_000)]);
+    let pair =
+        clip(0.0, 10.0, "a.wav", r#"fadeTimeUnit="beats" fadeOutTime="5""#) + &clip(5.0, 10.0, "a.wav", r#"fadeTimeUnit="beats" fadeInTime="5""#);
+    let render = |clips: &str| {
+        let f = Fixture::new(&xml(VOX, &lane("v", clips), ""), &[("a.wav", &wav(48_000, 1, 10.0, 0.5))]);
+        let mut e = empty();
+        f.import(&mut e);
+        let s = e.session();
+        let places: Vec<_> = s.tracks[0].clips().iter().map(|c| (c.start, c.end())).collect();
+        (places, soundcraft_mix::render_clips(s, s.tracks[0].id, soundcraft_time::Range { start: 0, end: 384_000 }).swap_remove(0))
+    };
+    let (places, cut) = render(&(pair.clone() + &clip(6.0, 2.0, "a.wav", "")));
+    assert_eq!(places, [(0, 144_000), (120_000, 144_000), (144_000, 192_000), (192_000, 240_000), (192_000, 360_000)]);
+    let (_, whole) = render(&pair);
+    let outside = |i: &usize| !(144_000..192_000).contains(i);
+    let most = (0..384_000).filter(outside).map(|i| (whole[i] - cut[i]).abs()).fold(0.0, f32::max);
+    assert!(most < 0.006, "{most}");
+    assert!((cut[170_000] - 0.5).abs() < 1e-3);
 }
 
 /// A file whose header is good and whose audio isn't costs its own clips, not the song.
@@ -322,4 +331,82 @@ fn endless_clips_over_each_other_are_refused() {
     let mut e = empty();
     let why = e.execute("file.import_dawproject", &f.params()).unwrap_err().to_string();
     assert!(why.contains("over each other") && e.session().tracks.is_empty(), "{why}");
+}
+
+const VOX: &str = r#"<Track contentType="audio" id="v" name="Vox"/>"#;
+
+/// Start, length and place in the file of the clips that `clips` become, and whether each is muted.
+fn placed(clips: &str) -> Vec<(i64, i64, i64, bool)> {
+    let f = Fixture::new(&xml(VOX, &lane("v", clips), ""), &[("a.wav", &wav(48_000, 1, 10.0, 0.5))]);
+    let mut e = empty();
+    f.import(&mut e);
+    e.session().tracks[0].clips().iter().map(|c| (c.start, c.length, c.source_offset(), c.muted)).collect()
+}
+
+#[test]
+fn a_clip_plays_on_where_the_one_over_it_ends() {
+    let long = clip(0.0, 16.0, "a.wav", "");
+    // Two over it, which also lie over each other.
+    let over = clip(4.0, 4.0, "a.wav", "") + &clip(6.0, 4.0, "a.wav", "");
+    assert_eq!(
+        placed(&(long.clone() + &over)),
+        [(0, 96_000, 0, false), (96_000, 48_000, 0, false), (144_000, 96_000, 0, false), (240_000, 144_000, 240_000, false)]
+    );
+    // A muted one is silent: the one under it is heard.
+    assert_eq!(placed(&(long + &clip(4.0, 4.0, "a.wav", r#"enable="false""#))), [(0, 384_000, 0, false), (96_000, 96_000, 0, true)]);
+}
+
+#[test]
+fn a_track_that_is_not_loaded_comes_in_inactive() {
+    let tracks = r#"<Track contentType="audio" id="v" name="Old" loaded="false"/><Track contentType="audio" id="w" name="Vox" loaded="true"/>"#;
+    let f = Fixture::new(&xml(tracks, "", ""), &[]);
+    let mut e = empty();
+    f.import(&mut e);
+    assert_eq!(e.session().tracks.iter().map(|t| t.inactive).collect::<Vec<_>>(), [true, false]);
+}
+
+/// A loop under long fades sounds as one clip with the same fades does.
+#[test]
+fn a_fade_over_a_loop_sounds_as_it_does_over_one_clip() {
+    let render = |clips: &str| {
+        let f = Fixture::new(&xml(VOX, &lane("v", clips), ""), &[("a.wav", &wav(48_000, 1, 10.0, 0.5))]);
+        let mut e = empty();
+        f.import(&mut e);
+        let s = e.session();
+        soundcraft_mix::render_clips(s, s.tracks[0].id, soundcraft_time::Range { start: 0, end: 384_000 })
+    };
+    let fades = r#"fadeTimeUnit="beats" fadeInTime="5" fadeOutTime="7""#;
+    let whole = render(&clip(0.0, 16.0, "a.wav", fades));
+    let looped =
+        render(&format!(r#"<Clip time="0" duration="16" loopStart="0" loopEnd="2" {fades}><Clips>{}</Clips></Clip>"#, clip(0.0, 2.0, "a.wav", "")));
+    let most = whole[0].iter().zip(&looped[0]).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
+    assert!(most < 0.005 && whole[0][200_000] > 0.49, "{most}");
+}
+
+#[test]
+fn a_track_comes_out_where_its_channel_goes() {
+    let tracks = r#"<Track contentType="tracks" id="f" name="Group"><Channel role="submix" id="cf" destination="cm"/>
+        <Track contentType="audio" id="b" name="In"><Channel id="cb" destination="cm"/></Track></Track>
+        <Track contentType="audio" id="c" name="Out"><Channel id="cc" destination="cf"/></Track>
+        <Track contentType="audio" id="m" name="Main"><Channel role="master" id="cm"/></Track>"#;
+    let f = Fixture::new(&xml(tracks, "", ""), &[]);
+    let mut e = empty();
+    f.import(&mut e);
+    let t = &e.session().tracks;
+    assert_eq!((&t[1].mixer.output, t[1].folder), (&Route::Main, Some(t[0].id)));
+    assert_eq!((&t[2].mixer.output, t[2].folder), (&t[0].mixer.input, None));
+    // Without the folder, the track goes where the folder would have.
+    let (mut e, mut params) = (empty(), f.params());
+    params["selected"] = json!([2]);
+    e.execute("file.import_dawproject", &params).unwrap();
+    assert_eq!(e.session().tracks[0].mixer.output, Route::Main);
+}
+
+#[test]
+fn a_song_larger_than_the_session_has_room_for_is_refused() {
+    let f = band();
+    let _limit = crate::io::SessionAudioLimit::set(1_000_000);
+    let mut e = empty();
+    let why = e.execute("file.import_dawproject", &f.params()).unwrap_err().to_string();
+    assert!(why.contains("too large to hold in memory") && e.session().tracks.is_empty(), "{why}");
 }

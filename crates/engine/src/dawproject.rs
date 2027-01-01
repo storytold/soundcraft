@@ -5,10 +5,10 @@ use crate::{Engine, EngineError, Result};
 use craft_zip::{SeekableArchive, SeekableLimits};
 use serde_json::{Value, json};
 use soundcraft_dsp::offline::SrcQuality;
-use soundcraft_interchange::dawproject::{Song, SongClip, SongFile, SongTrack, SongTrackKind, read};
+use soundcraft_interchange::dawproject::{Song, SongClip, SongFile, SongOutput, SongTrack, SongTrackKind, add_lines, fade_line, read};
 use soundcraft_model::{
-    ChannelFormat, Clip, ClipId, Fade, FadeShape, FileFormat, MAX_COMMENT_CHARS, MAX_NAME_CHARS, MarkerKind, Route, Session, Source, SourceAudio,
-    SourceId, Track, TrackId, TrackKind, truncate_chars,
+    ChannelFormat, Clip, ClipId, Fade, FadeShape, FileFormat, MAX_COMMENT_CHARS, MAX_NAME_CHARS, MarkerKind, Route, Session, SourceAudio, SourceId,
+    Track, TrackId, TrackKind, truncate_chars,
 };
 use soundcraft_time::{MAX_POSITION, SampleRate};
 use std::{
@@ -27,6 +27,10 @@ const LIMITS: SeekableLimits = SeekableLimits { max_entries: 100_000, max_metada
 const GAIN_DB: (f32, f32) = (-144.0, 36.0);
 /// How often a clip may be compared with one it lies over, all together: far more than any song asks.
 const MAX_OVERLAPS: usize = 10_000_000;
+/// The most clips a track may come to have: a clip over another can leave two parts of it.
+const MAX_PARTS: usize = 200_000;
+/// How many channels are followed to find where a track comes out.
+const MAX_HOPS: usize = 1_000;
 const FADER_DB: (f32, f32) = (-144.0, 12.0);
 
 fn bad(message: impl Into<String>) -> EngineError {
@@ -111,7 +115,8 @@ impl Project {
     }
 }
 
-const MISSING: &str = "Audio files that can't be read, with their clips";
+/// The warning about audio files that are missing or damaged, which goes on with their names.
+pub const MISSING: &str = "Audio files that can't be read, with their clips";
 
 /// The files the clips of these tracks play, in order, each as often as it is used.
 fn files(song: &Song, tracks: &[usize]) -> Vec<SongFile> {
@@ -283,12 +288,17 @@ pub fn import_into(engine: &Engine, params: &Value, offered: Option<DawprojectRe
     let mut sources = HashMap::new();
     for (file, format, audio) in audio {
         let name = file.path.rsplit(['/', '\\']).next().unwrap_or(&file.path);
+        let (frames, channels) = (audio.buffer.frames() as u64, audio.buffer.channels.len());
         let id = crate::io::add_source_audio(&mut target, name, audio, None, format);
-        sources.insert(file, id);
+        sources.insert(file, Played { id, frames, channels });
     }
-    let mut add = Adding { song: &song, sources, session: target, new_session, ids: HashMap::new(), overlaps: 0, notes };
+    let wide = sources.values().any(|s| s.channels > 2);
+    let mut add = Adding { song: &song, sources, session: target, new_session, ids: HashMap::new(), wide, overlaps: 0, notes };
     for index in &picked {
         add.track(*index)?;
+    }
+    for index in &picked {
+        add.output(*index);
     }
     if with_markers {
         add.markers();
@@ -361,14 +371,24 @@ fn read_audio(
     Ok(audio)
 }
 
+/// An audio file of the song that is in the session now.
+#[derive(Clone, Copy)]
+struct Played {
+    id: SourceId,
+    frames: u64,
+    channels: usize,
+}
+
 struct Adding<'a> {
     song: &'a Song,
-    sources: HashMap<SongFile, SourceId>,
+    sources: HashMap<SongFile, Played>,
     session: Session,
     /// The session was empty, so it takes the song's main fader and solos.
     new_session: bool,
     /// The tracks made so far, by their place in the song.
     ids: HashMap<usize, TrackId>,
+    /// Whether a file it plays has more than two channels.
+    wide: bool,
     /// See [`MAX_OVERLAPS`].
     overlaps: usize,
     notes: Notes,
@@ -391,7 +411,7 @@ impl Adding<'_> {
         let mut name = t.name.clone();
         truncate_chars(&mut name, MAX_NAME_CHARS - 8);
         let clips = self.clips(t)?;
-        let (parent, output) = self.parent(t);
+        let parent = self.parent(t);
         let s = &mut self.session;
         let id = s.add_track(kind, format, Some(&name));
         self.ids.insert(index, id);
@@ -403,7 +423,11 @@ impl Adding<'_> {
         if t.solo && !solo {
             self.notes.add("Solo is not taken over, as it would silence the session's own tracks", &*t.name);
         }
+        if t.volume_db > FADER_DB.1 {
+            self.notes.add("Faders that go higher here than +12 dB are at +12 dB", &*t.name);
+        }
         let Some(track) = s.track_mut(id) else { return Ok(()) };
+        track.inactive = !t.active && kind != TrackKind::Master;
         track.color = t.color.unwrap_or(track.color);
         track.comments.clone_from(&t.comment);
         truncate_chars(&mut track.comments, MAX_COMMENT_CHARS);
@@ -412,11 +436,6 @@ impl Adding<'_> {
         }
         if kind != TrackKind::BasicFolder {
             mix(track, t, solo);
-        }
-        if kind != TrackKind::Master
-            && let Some(bus) = output
-        {
-            track.mixer.output = bus;
         }
         if let Some(input) = input {
             track.mixer.input = input;
@@ -430,33 +449,37 @@ impl Adding<'_> {
     /// As wide as the widest file it plays, or as its channel when it plays none. Folders and the main fader are stereo,
     /// or as wide as the main output when a track in the song is wider.
     fn format(&self, t: &SongTrack) -> ChannelFormat {
-        let of = |t: &SongTrack| {
-            let files = t.clips.iter().filter_map(|c| self.sources.get(&c.file)).filter_map(|id| source(&self.session, *id));
-            files.map(|s| s.channels).max()
-        };
         if t.kind == SongTrackKind::Audio {
-            let told = || t.channels.and_then(|n| u16::try_from(n).ok()).filter(|n| (1..=64).contains(n));
-            return crate::io::new_track_format(of(t).map_or_else(|| told().map_or(2, usize::from), usize::from));
+            let widest = t.clips.iter().filter_map(|c| self.sources.get(&c.file)).map(|s| s.channels).max();
+            let told = || t.channels.and_then(|n| usize::try_from(n).ok()).filter(|n| (1..=64).contains(n));
+            return crate::io::new_track_format(widest.or_else(told).unwrap_or(2));
         }
-        let wide = self.song.tracks.iter().filter_map(of).any(|n| usize::from(n) > 2);
-        if wide { self.session.main_format() } else { ChannelFormat::Stereo }
+        if self.wide { self.session.main_format() } else { ChannelFormat::Stereo }
     }
 
-    /// The nearest folder around `t` that is imported, and the bus of the nearest one that sums its tracks.
-    fn parent(&self, t: &SongTrack) -> (Option<TrackId>, Option<Route>) {
-        let (mut folder, mut parent, mut bus) = (t.folder, None, None);
+    /// The nearest folder around `t` that is imported.
+    fn parent(&self, t: &SongTrack) -> Option<TrackId> {
         // A folder comes before its tracks, so each step goes back in the list.
-        while let Some(i) = folder {
-            if let Some(track) = self.ids.get(&i).and_then(|id| self.session.track(*id)) {
-                parent = parent.or(Some(track.id));
-                if track.kind == TrackKind::Folder {
-                    bus = Some(track.mixer.input.clone());
-                    break;
-                }
+        let outer = |i: &usize| self.song.tracks.get(*i).and_then(|t| t.folder).filter(|next| next < i);
+        std::iter::successors(t.folder, outer).find_map(|i| self.ids.get(&i).copied())
+    }
+
+    /// Sends a track where its channel goes: into the bus of the first folder on the way that is imported, or to the main mix.
+    fn output(&mut self, index: usize) {
+        let next = |i: &usize| {
+            let t = self.song.tracks.get(*i)?;
+            match t.output {
+                SongOutput::Folder => t.folder,
+                SongOutput::Main => None,
+                SongOutput::Track(to) => Some(to),
             }
-            folder = self.song.tracks.get(i).and_then(|t| t.folder).filter(|next| *next < i);
+        };
+        let bus = |i: usize| self.session.track(*self.ids.get(&i)?).filter(|t| t.kind == TrackKind::Folder).map(|t| t.mixer.input.clone());
+        let Some(bus) = std::iter::successors(next(&index), next).take(MAX_HOPS).find_map(bus) else { return };
+        let track = self.ids.get(&index).and_then(|id| self.session.track_mut(*id));
+        if let Some(track) = track.filter(|t| t.kind != TrackKind::Master) {
+            track.mixer.output = bus;
         }
-        (parent, bus)
     }
 
     /// The track's clips whose files were read, from left to right.
@@ -465,36 +488,49 @@ impl Adding<'_> {
         // Those that still play where the next one starts.
         let mut sounding: Vec<usize> = Vec::new();
         for c in &t.clips {
-            let Some(id) = self.sources.get(&c.file).copied() else { continue };
-            let Some(frames) = source(&self.session, id).map(|s| s.frames) else { continue };
+            let Some(Played { id, frames, .. }) = self.sources.get(&c.file).copied() else { continue };
             let rate = self.session.sample_rate.hz();
             let clip_id = ClipId(self.session.alloc());
             let Some(clip) = place(c, clip_id, id, frames, rate)? else {
                 self.notes.add("Left out: Clips that lie outside their file or are shorter than a sample", &*c.name);
                 continue;
             };
+            // A muted clip is silent: what lies under it is heard.
+            if clip.muted {
+                clips.push(clip);
+                continue;
+            }
             self.overlaps += sounding.len();
-            if self.overlaps > MAX_OVERLAPS {
+            if self.overlaps > MAX_OVERLAPS || clips.len() > MAX_PARTS {
                 return Err(bad("too many clips lie over each other"));
             }
             sounding.retain(|i| clips.get(*i).is_some_and(|before| before.end() > clip.start));
+            let mut rests = Vec::new();
             for i in &sounding {
                 let Some(before) = clips.get_mut(*i) else { continue };
                 let over = before.end() - clip.start;
                 // Two clips that overlap play together here, which is right only for a crossfade.
                 if clip.fade_in.len + 1 < over {
-                    self.notes.add("Clips that lie under the next one are cut where it starts", &*before.name);
+                    self.notes.add("Clips that lie under another one are cut where it plays", &*before.name);
+                    bend_fades(before, clip.start, clip.end(), rate);
+                    if before.end() > clip.end() {
+                        rests.push(rest(before, clip.end(), ClipId(self.session.alloc())));
+                    }
                     before.length -= over;
                     before.fade_out.len = 0;
-                    before.fade_in.len = before.fade_in.len.min(before.length.max(0));
                     let length = before.length;
                     cut_line(&mut before.gain_env, length);
                 }
             }
             sounding.push(clips.len());
             clips.push(clip);
+            for rest in rests {
+                sounding.push(clips.len());
+                clips.push(rest);
+            }
         }
         clips.retain(|c| c.length > 0);
+        clips.sort_by_key(|c| c.start);
         Ok(clips)
     }
 
@@ -512,8 +548,33 @@ impl Adding<'_> {
     }
 }
 
-fn source(s: &Session, id: SourceId) -> Option<&Source> {
-    s.sources.iter().find(|x| x.id == id)
+/// Moves the fades of `clip` that a cut from `from` to `to` goes through into its gain line, so what is left plays as loud as it did.
+fn bend_fades(clip: &mut Clip, from: i64, to: i64, rate: u32) {
+    let seconds = |samples: i64| samples as f64 / f64::from(rate);
+    let (length, fade_in, fade_out) = (clip.length, clip.fade_in.len, clip.fade_out.len);
+    let mut line: Vec<_> = clip.gain_env.iter().map(|(at, db)| (seconds(*at), *db)).collect();
+    if fade_in > 0 && from < clip.start + fade_in {
+        line = add_lines(&line, fade_line(0.0, seconds(fade_in)));
+        clip.fade_in.len = 0;
+    }
+    if fade_out > 0 && to > clip.end() - fade_out {
+        line = add_lines(&line, fade_line(seconds(length), seconds(length - fade_out)));
+        clip.fade_out.len = 0;
+    }
+    if (clip.fade_in.len, clip.fade_out.len) != (fade_in, fade_out) {
+        clip.gain_env = gain_line(&line, rate);
+    }
+}
+
+/// What is left of `clip` from `at` on, as a clip of its own.
+fn rest(clip: &Clip, at: i64, id: ClipId) -> Clip {
+    let (mut rest, by) = (clip.clone(), at - clip.start);
+    rest.id = id;
+    rest.fade_in.len = 0;
+    rest.trim_start_to(at);
+    let line: Vec<_> = clip.gain_env.iter().map(|(at, db)| ((at - by) as f64, *db)).collect();
+    rest.gain_env = gain_line(&line, 1);
+    rest
 }
 
 /// Seconds as samples, within the session's range.

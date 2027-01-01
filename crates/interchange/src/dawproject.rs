@@ -26,6 +26,14 @@ const MAX_WORK: usize = 10_000_000;
 const MAX_TIME: f64 = 1e8;
 /// How far from its own speed a file may play and still count as not stretched.
 const SAME_SPEED: f64 = 1e-4;
+/// Times this near to each other, in seconds, are one: less than a sample at any rate.
+const SAME_TIME: f64 = 1e-6;
+/// The level a gain line that rises from silence, or falls to it, has next to it: -100 dB.
+const QUIET: f64 = 1e-5;
+/// Lines in dB between levels this much apart stay within 0.1 dB of a straight line between them.
+const LEVEL_STEP: f64 = 1.25;
+/// The least time, in seconds, between the points that bend a gain line.
+const BEND: f64 = 0.0005;
 
 /// A song as a DAWproject file describes it.
 #[derive(Debug)]
@@ -48,6 +56,17 @@ pub enum SongTrackKind {
     Master,
 }
 
+/// Where a track's channel goes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SongOutput {
+    /// Into the nearest folder around it that sums its tracks, or the main mix when there is none.
+    Folder,
+    /// To the main mix, whatever folder it is in.
+    Main,
+    /// Into this folder, by its place in [`Song::tracks`]. Outputs never go round in a circle.
+    Track(usize),
+}
+
 #[derive(Debug)]
 pub struct SongTrack {
     pub name: String,
@@ -65,6 +84,9 @@ pub struct SongTrack {
     pub pan: f32,
     pub mute: bool,
     pub solo: bool,
+    /// Whether it plays: a program can keep a track without loading it.
+    pub active: bool,
+    pub output: SongOutput,
     /// By start.
     pub clips: Vec<SongClip>,
 }
@@ -120,7 +142,17 @@ pub fn read(xml: &[u8]) -> Result<Song> {
     let mut left_out = LeftOut::default();
     let arrangement = root.child("Arrangement");
     let clock = Clock::read(root.child("Transport"), arrangement, &mut left_out)?;
-    let mut reader = Reader { clock, timelines: HashMap::new(), track_of: HashMap::new(), tracks: Vec::new(), clips: 0, work: 0, left_out };
+    let mut reader = Reader {
+        clock,
+        timelines: HashMap::new(),
+        track_of: HashMap::new(),
+        channels: HashMap::new(),
+        destinations: Vec::new(),
+        tracks: Vec::new(),
+        clips: 0,
+        work: 0,
+        left_out,
+    };
     for el in root.descendants() {
         if let Some(id) = el.attr("id") {
             reader.timelines.insert(id, el);
@@ -128,6 +160,7 @@ pub fn read(xml: &[u8]) -> Result<Song> {
     }
     if let Some(structure) = root.child("Structure") {
         reader.structure(structure, None, 0)?;
+        reader.outputs()?;
     }
     let mut markers = Vec::new();
     if let Some(arrangement) = arrangement {
@@ -219,6 +252,9 @@ impl Clock {
                 let (Some((n, d)), Some(at)) = (meter(p), time(p, "time")?) else { continue };
                 let tick = (clock.beats(scope, at) * TICKS_PER_QUARTER as f64).round() as i64;
                 clock.tempo.set_meter(tick, n, d).map_err(|e| ImportError(e.to_string()))?;
+                if clock.tempo.meters().binary_search_by_key(&tick.max(0), |m| m.tick).is_err() {
+                    left_out.note("Time signature changes inside a bar: they are at its start", "");
+                }
             }
         }
         Ok(clock)
@@ -318,8 +354,9 @@ struct Window {
     name: String,
     from: f64,
     to: f64,
-    fade_in: f64,
-    fade_out: f64,
+    /// The fades of the clips around it that reach into it, each from its start to its end.
+    fades_in: Vec<(f64, f64)>,
+    fades_out: Vec<(f64, f64)>,
     gain: Rc<Vec<(f64, f32)>>,
     muted: bool,
     color: Option<[u8; 3]>,
@@ -331,6 +368,10 @@ struct Reader<'a> {
     timelines: HashMap<&'a str, &'a El>,
     /// Tracks by id: their place in `tracks`, or `None` for one that is left out.
     track_of: HashMap<&'a str, Option<usize>>,
+    /// Mixer channels by id: where what goes to them goes here, or `None` for one that is left out.
+    channels: HashMap<&'a str, Option<SongOutput>>,
+    /// The channels the tracks go to, by id, for the tracks that say.
+    destinations: Vec<(usize, &'a str)>,
     tracks: Vec<SongTrack>,
     clips: usize,
     /// See [`MAX_WORK`].
@@ -376,6 +417,8 @@ impl<'a> Reader<'a> {
                     self.left_out.note("MIDI and instrument tracks", &*name);
                 } else if holds("video") {
                     self.left_out.note("Video tracks", &*name);
+                } else {
+                    self.left_out.note("Marker tracks", &*name);
                 }
                 None
             };
@@ -396,6 +439,8 @@ impl<'a> Reader<'a> {
                     pan: value("Pan").and_then(pan).unwrap_or(0.0),
                     mute: value("Mute").and_then(|m| m.attr_bool("value")).unwrap_or(false),
                     solo: channel.and_then(|c| c.attr_bool("solo")).unwrap_or(false),
+                    active: el.attr_bool("loaded").unwrap_or(true),
+                    output: SongOutput::Folder,
                     clips: Vec::new(),
                 });
                 self.tracks.len() - 1
@@ -403,9 +448,53 @@ impl<'a> Reader<'a> {
             if let Some(id) = el.attr("id") {
                 self.track_of.insert(id, place);
             }
+            if let Some(id) = channel.and_then(|c| c.attr("id")) {
+                let output = match kind {
+                    Some(SongTrackKind::Master) => Some(SongOutput::Main),
+                    Some(SongTrackKind::Folder) => place.map(SongOutput::Track),
+                    _ => None,
+                };
+                self.channels.insert(id, output);
+            }
+            if let Some((place, to)) = place.zip(channel.and_then(|c| c.attr("destination"))).filter(|_| kind != Some(SongTrackKind::Master)) {
+                self.destinations.push((place, to));
+            }
             self.structure(el, place, depth + 1)?;
         }
         Ok(())
+    }
+
+    /// Sends each track where its channel goes, once all channels are known.
+    fn outputs(&mut self) -> Result<()> {
+        for (track, to) in std::mem::take(&mut self.destinations) {
+            let output = match self.channels.get(to).copied().flatten() {
+                Some(SongOutput::Track(folder)) if self.goes_to(folder, track)? => None,
+                output => output,
+            };
+            if let (Some(output), Some(t)) = (output, self.tracks.get_mut(track)) {
+                t.output = output;
+            } else {
+                self.left_out.note("Outputs to a channel that isn't a folder's or the main fader's", self.name_of(Some(track)));
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether what `from` plays comes to `to`.
+    fn goes_to(&mut self, from: usize, to: usize) -> Result<bool> {
+        let mut at = Some(from);
+        while let Some(t) = at.and_then(|i| self.tracks.get(i)) {
+            if at == Some(to) {
+                return Ok(true);
+            }
+            at = match t.output {
+                SongOutput::Folder => t.folder,
+                SongOutput::Main => None,
+                SongOutput::Track(next) => Some(next),
+            };
+            self.work(1)?;
+        }
+        Ok(false)
     }
 
     fn channel_left_out(&mut self, channel: &El, track: &str) {
@@ -428,7 +517,11 @@ impl<'a> Reader<'a> {
             // A track that is left out is named already, so its clips are skipped.
             Some(id) => match self.track_of.get(id) {
                 Some(Some(place)) => Some(*place),
-                _ => return Ok(()),
+                Some(None) => return Ok(()),
+                None => {
+                    self.left_out.note("Lanes of a track the file doesn't have", id);
+                    return Ok(());
+                }
             },
             None => track,
         };
@@ -439,13 +532,23 @@ impl<'a> Reader<'a> {
                 }
             }
             "Clips" => {
-                let Some(track) = track else { return Ok(()) };
+                if el.child("Clip").is_none() {
+                    return Ok(());
+                }
+                let Some(track) = track else {
+                    self.left_out.note("Clips that are on no track", "");
+                    return Ok(());
+                };
+                if self.tracks.get(track).is_some_and(|t| t.kind != SongTrackKind::Audio) {
+                    self.left_out.note("Clips on a folder or the main fader", self.name_of(Some(track)));
+                    return Ok(());
+                }
                 let all = Window {
                     name: String::new(),
                     from: 0.0,
                     to: f64::INFINITY,
-                    fade_in: 0.0,
-                    fade_out: 0.0,
+                    fades_in: Vec::new(),
+                    fades_out: Vec::new(),
                     gain: Rc::default(),
                     muted: false,
                     color: None,
@@ -453,6 +556,7 @@ impl<'a> Reader<'a> {
                 self.clips(el, scope, &all, track, depth + 1)?;
             }
             "Points" => self.left_out.note("Automation", self.name_of(track)),
+            "Markers" => self.left_out.note("Markers on a track", self.name_of(track)),
             _ => {}
         }
         Ok(())
@@ -497,8 +601,8 @@ impl<'a> Reader<'a> {
             name: el.attr("name").filter(|n| !n.is_empty()).map_or_else(|| window.name.clone(), str::to_owned),
             from: from.max(window.from),
             to: to.min(window.to),
-            fade_in: if fade_in > 0.0 && from >= window.from { fade_in } else { window.fade_in_at(from.max(window.from)) },
-            fade_out: if fade_out > 0.0 && to <= window.to { fade_out } else { window.fade_out_at(to.min(window.to)) },
+            fades_in: window.fades_in.clone(),
+            fades_out: window.fades_out.clone(),
             gain: Rc::clone(&window.gain),
             muted: window.muted || el.attr_bool("enable") == Some(false),
             color: color(el).or(window.color),
@@ -506,6 +610,14 @@ impl<'a> Reader<'a> {
         if inner.to <= inner.from {
             return Ok(());
         }
+        if fade_in > 0.0 {
+            inner.fades_in.push((from, from + fade_in));
+        }
+        if fade_out > 0.0 {
+            inner.fades_out.push((to - fade_out, to));
+        }
+        inner.fades_in.retain(|fade| fade.1 > inner.from);
+        inner.fades_out.retain(|fade| fade.0 < inner.to);
         let loops = time(el, "loopStart")?.zip(time(el, "loopEnd")?).filter(|(a, b)| b > a && *b > play);
         // Each pass: where in the song it starts, and what of the content it plays.
         let (mut pass_at, mut pass_from) = (origin(&self.clock, start), play);
@@ -518,7 +630,7 @@ impl<'a> Reader<'a> {
             let whole = pass_end >= inner.to;
             let mut pass = inner.clone();
             if !whole {
-                (pass.to, pass.fade_out) = (pass_end, 0.0);
+                pass.to = pass_end;
             }
             if pass.to > pass.from {
                 self.content(content, scope, &pass, track, depth + 1)?;
@@ -529,7 +641,6 @@ impl<'a> Reader<'a> {
             }
             self.count()?;
             inner.from = pass_end.max(inner.from);
-            inner.fade_in = 0.0;
             (pass_at, pass_from) = (loop_end + scope.shift, loop_start);
         }
     }
@@ -592,9 +703,21 @@ impl<'a> Reader<'a> {
         let scope = self.scope_of(points, outer);
         self.work(points.elements().count() + window.gain.len())?;
         let mut line = Vec::new();
+        let bends = points.attr("unit") != Some("decibel");
         let mut held: Option<f32> = None;
+        // Where the point before this one is, when a line runs from it to this one.
+        let mut from: Option<(f64, f32)> = None;
         for p in points.children("RealPoint").take(MAX_ITEMS) {
             let (Some(at), Some(db)) = (time(p, "time")?, level_db(points, p.attr("value"))) else { continue };
+            // Straight in the file's unit, and so not in dB, which the line here is in.
+            if let Some((start, level)) = from.filter(|_| bends) {
+                let (a, b) = (factor(level), factor(db));
+                let bend = levels_between(a.min(b), a.max(b)).into_iter().map(|v| (start + (at - start) * (v - a) / (b - a), v));
+                let bend = spread(bend.map(|(t, v)| (self.clock.seconds(scope, t), v)).collect());
+                self.work(bend.len())?;
+                line.extend(bend);
+            }
+            from = (p.attr("interpolation") == Some("linear")).then_some((at, db));
             let at = self.clock.seconds(scope, at);
             // A value that is held until this point goes there in one step.
             if let Some(before) = held {
@@ -668,9 +791,30 @@ impl<'a> Reader<'a> {
         }
         self.count()?;
         self.work(window.gain.len())?;
-        let fade_in = (window.fade_in - (start - window.from)).clamp(0.0, end - start);
-        let fade_out = (window.fade_out - (window.to - end).max(0.0)).clamp(0.0, end - start);
-        let gain = window.gain.iter().map(|(at, db)| (at - start, *db)).collect();
+        // A clip has one fade at each end. What else there is, such as a fade over several clips, goes into its gain line.
+        let (mut fade_in, mut fade_out, mut line) = (0.0, 0.0, Rc::clone(&window.gain));
+        let whole_fades =
+            |(from, to): (f64, f64), at: f64, edge: f64, other: f64| (at - edge).abs() < SAME_TIME && to - from + other <= end - start + SAME_TIME;
+        let mut bent = Vec::new();
+        for &fade in window.fades_in.iter().filter(|fade| fade.1 > start + SAME_TIME) {
+            if fade_in == 0.0 && whole_fades(fade, fade.0, start, 0.0) {
+                fade_in = fade.1 - fade.0;
+            } else {
+                bent.push(fade_line(fade.0, fade.1));
+            }
+        }
+        for &fade in window.fades_out.iter().filter(|fade| fade.0 < end - SAME_TIME) {
+            if fade_out == 0.0 && whole_fades(fade, fade.1, end, fade_in) {
+                fade_out = fade.1 - fade.0;
+            } else {
+                bent.push(fade_line(fade.1, fade.0));
+            }
+        }
+        for fade in bent {
+            self.work(line.len() + fade.len())?;
+            line = Rc::new(add_lines(&line, fade));
+        }
+        let gain = line.iter().map(|(at, db)| (at - start, *db)).collect();
         let clip = SongClip {
             name,
             file: SongFile { path, external },
@@ -691,19 +835,49 @@ impl<'a> Reader<'a> {
     }
 }
 
-impl Window {
-    /// What is left at `from` of the fade-in.
-    fn fade_in_at(&self, from: f64) -> f64 {
-        (self.fade_in - (from - self.from)).max(0.0)
+/// The gain line of a fade from silence at `silent` to full level at `full`, which can be before it. It curves as the fades
+/// of clips do here, at equal power. Times are in seconds.
+pub fn fade_line(silent: f64, full: f64) -> Vec<(f64, f32)> {
+    let quarter = std::f64::consts::FRAC_PI_2;
+    // Evenly spaced where the curve is round, and by level where it is steep.
+    let mut along: Vec<f64> = (1..16).map(|i| f64::from(i) / 16.0).collect();
+    along.extend(levels_between(0.0, 1.0).into_iter().map(|level| level.asin() / quarter));
+    let mut line = spread(along.into_iter().map(|x| (silent + (full - silent) * x, (x * quarter).sin())).collect());
+    line.extend([(silent, -144.0), (full, 0.0)]);
+    line.sort_by(|a, b| a.0.total_cmp(&b.0));
+    line
+}
+
+/// A level in dB as a factor.
+fn factor(db: f32) -> f64 {
+    if db <= -144.0 { 0.0 } else { 10f64.powf(f64::from(db) / 20.0) }
+}
+
+/// The factors between `low` and `high` where a straight line from one to the other needs a point in dB.
+fn levels_between(low: f64, high: f64) -> Vec<f64> {
+    let first = low.max(QUIET);
+    if high <= first {
+        return Vec::new();
     }
-    /// What is left at `to` of the fade-out.
-    fn fade_out_at(&self, to: f64) -> f64 {
-        if self.to.is_finite() { (self.fade_out - (self.to - to)).max(0.0) } else { 0.0 }
+    let steps = ((high / first).ln() / LEVEL_STEP.ln()).ceil();
+    let start = if low < QUIET { 0 } else { 1 };
+    (start..steps as i32).map(|i| first * (high / first).powf(f64::from(i) / steps)).collect()
+}
+
+/// These points, a time and a factor each, in order and in dB, without those too near to the one before.
+fn spread(mut points: Vec<(f64, f64)>) -> Vec<(f64, f32)> {
+    points.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut out: Vec<(f64, f32)> = Vec::with_capacity(points.len());
+    for (at, level) in points {
+        if out.last().is_none_or(|before| at - before.0 >= BEND) {
+            out.push((at, (20.0 * level.log10()) as f32));
+        }
     }
+    out
 }
 
 /// Two gain lines in one: both apply, so their dB add up. A line keeps its first level before it and its last after it.
-fn add_lines(a: &[(f64, f32)], b: Vec<(f64, f32)>) -> Vec<(f64, f32)> {
+pub fn add_lines(a: &[(f64, f32)], b: Vec<(f64, f32)>) -> Vec<(f64, f32)> {
     if a.is_empty() || b.is_empty() {
         return if b.is_empty() { a.to_vec() } else { b };
     }
@@ -778,7 +952,10 @@ fn level_db(el: &El, value: Option<&str>) -> Option<f32> {
 fn pan(el: &El) -> Option<f32> {
     let value = el.attr_f64("value").filter(|v| v.is_finite())?;
     let pan = match el.attr("unit") {
-        Some("linear") => value,
+        Some("linear") => match el.attr_f64("min").zip(el.attr_f64("max")).filter(|(min, max)| max > min) {
+            Some((min, max)) => (value - min) / (max - min) * 2.0 - 1.0,
+            None => value,
+        },
         Some("percent") => value / 50.0 - 1.0,
         _ => value * 2.0 - 1.0,
     };

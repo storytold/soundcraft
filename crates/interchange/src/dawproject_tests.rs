@@ -119,6 +119,9 @@ fn time_signatures_change_on_their_bar() {
     let s = with("", "", list);
     let meters: Vec<_> = s.tempo.meters().iter().map(|m| (m.tick / TICKS_PER_QUARTER, m.numerator, m.denominator)).collect();
     assert_eq!(meters, [(0, 4, 4), (8, 6, 8)]);
+    assert!(s.left_out.is_empty());
+    let inside = with("", "", &list.replace(r#"time="8""#, r#"time="6""#));
+    assert_eq!(inside.left_out, ["Left out: Time signature changes inside a bar: they are at its start"]);
 }
 
 #[test]
@@ -142,8 +145,53 @@ fn a_clips_gain_line_is_in_db_from_its_start() {
     let gain = r#"<Points unit="linear"><Target expression="gain"/><RealPoint time="0" value="0.5" interpolation="linear"/><RealPoint time="2" value="1"/></Points>"#;
     let s = song(&format!(r#"<Clips><Clip time="4" duration="4" contentTimeUnit="seconds"><Lanes>{gain}{}</Lanes></Clip></Clips>"#, audio(10.0)));
     let line = &s.tracks[0].clips[0].gain;
-    assert_eq!(line.len(), 2);
-    assert!(near(line[0].0, 0.0) && (line[0].1 + 6.0206).abs() < 1e-3 && near(line[1].0, 2.0) && line[1].1 == 0.0, "{line:?}");
+    let (first, last) = (line[0], line[line.len() - 1]);
+    assert!(near(first.0, 0.0) && (first.1 + 6.0206).abs() < 1e-3 && near(last.0, 2.0) && last.1 == 0.0, "{line:?}");
+}
+
+/// The level of a gain line at `at` seconds, as a factor.
+fn level(line: &[(f64, f32)], at: f64) -> f64 {
+    let (a, b) = line.windows(2).map(|w| (w[0], w[1])).find(|(a, b)| a.0 <= at && at < b.0).unwrap();
+    10f64.powf((f64::from(a.1) + f64::from(b.1 - a.1) * (at - a.0) / (b.0 - a.0)) / 20.0)
+}
+
+/// A ramp is straight in the unit the file gives it in.
+#[test]
+fn a_ramp_is_straight_in_its_own_unit() {
+    let gain = |unit: &str, to: &str| {
+        let points = format!(
+            r#"<Points unit="{unit}"><Target expression="gain"/><RealPoint time="0" value="1" interpolation="linear"/><RealPoint time="8" value="{to}"/></Points>"#
+        );
+        let s = song(&format!(r#"<Clips><Clip time="0" duration="8" contentTimeUnit="beats"><Lanes>{points}{}</Lanes></Clip></Clips>"#, audio(10.0)));
+        s.tracks[0].clips[0].gain.clone()
+    };
+    for to in [0.0, 0.25, 2.0] {
+        let line = gain("linear", &to.to_string());
+        for at in [0.1, 1.0, 2.0, 3.0, 3.9] {
+            let (got, wanted) = (level(&line, at), 1.0 + (to - 1.0) * at / 4.0);
+            assert!((got / wanted - 1.0).abs() < 0.012, "to {to} at {at}: {got}, not {wanted}");
+        }
+    }
+    assert_eq!(gain("decibel", "-60"), [(0.0, 1.0), (4.0, -60.0)]);
+}
+
+/// A fade reaches over all the clips in the clip that has it.
+#[test]
+fn a_fade_over_several_clips_goes_through_them_all() {
+    let inner = format!(r#"<Clip time="0" duration="2" contentTimeUnit="seconds">{}</Clip>"#, audio(10.0));
+    let s = song(&format!(
+        r#"<Clips><Clip time="0" duration="16" loopStart="0" loopEnd="2" fadeTimeUnit="beats" fadeInTime="5" fadeOutTime="2"><Clips>{inner}</Clips></Clip></Clips>"#
+    ));
+    let clips = &s.tracks[0].clips;
+    assert_eq!(clips.len(), 8);
+    // 2.5 seconds of fade-in: two clips and a half. The fade-out is just the last one's.
+    for at in [0.5, 1.0, 1.9, 2.25] {
+        let clip = &clips[at as usize];
+        let (got, wanted) = (level(&clip.gain, at - clip.start), (at / 2.5 * std::f64::consts::FRAC_PI_2).sin());
+        assert!((got / wanted - 1.0).abs() < 0.012, "at {at}: {got}, not {wanted}");
+    }
+    assert!(clips[3..].iter().all(|c| c.gain.is_empty()) && clips.iter().all(|c| c.fade_in == 0.0));
+    assert!(near(clips[7].fade_out, 1.0) && clips[..7].iter().all(|c| c.fade_out == 0.0));
 }
 
 #[test]
@@ -286,4 +334,47 @@ fn a_small_file_that_asks_for_endless_work_is_refused() {
         r#"<Clip time="0" duration="4"><Lanes><Points unit="decibel"><Target expression="gain"/>{points}</Points><Clips>{clips}</Clips></Lanes></Clip>"#
     );
     assert!(refused(&long).contains("too often"));
+}
+
+/// Markers in a lane, and clips on a folder, the main fader or a track the file doesn't have.
+#[test]
+fn what_lies_on_no_audio_track_is_named() {
+    let tracks = r#"<Track contentType="tracks audio" id="f" name="Band"/><Track id="m" name="Main"><Channel role="master"/></Track>
+        <Track contentType="markers" id="k" name="Cues"/>"#;
+    let lane = |id: &str| format!(r#"<Lanes track="{id}"><Clips><Clip time="0" duration="4">{}</Clip></Clips></Lanes>"#, audio(4.0));
+    let markers = r#"<Lanes track="k"><Markers><Marker time="4" name="Verse"/></Markers></Lanes><Markers><Marker time="8"/></Markers>"#;
+    let s = with(tracks, &[lane("f"), lane("m"), lane("gone"), markers.to_owned()].concat(), "");
+    assert_eq!(
+        s.left_out,
+        [
+            "Left out: Clips on a folder or the main fader: Band, Main",
+            "Left out: Lanes of a track the file doesn't have: gone",
+            "Left out: Marker tracks: Cues",
+            "Left out: Markers on a track"
+        ]
+    );
+}
+
+/// Folder 0 holds folder 1, which holds `Inner`. Two folders that go to each other would never come out.
+#[test]
+fn a_track_goes_where_its_channel_does() {
+    let outputs = |outer: &str, inner: &str, track: &str| {
+        let s = with(
+            &format!(
+                r#"<Track contentType="tracks" id="a" name="Outer"><Channel id="ca" destination="{outer}"/>
+                <Track contentType="tracks" id="b" name="Middle"><Channel id="cb" destination="{inner}"/>
+                <Track contentType="audio" id="c" name="Inner"><Channel id="cc" destination="{track}"/></Track></Track></Track>
+                <Track id="m" name="Main"><Channel id="cm" role="master"/></Track><Track id="e" name="Echo"><Channel id="ce" role="effect"/></Track>"#
+            ),
+            "",
+            "",
+        );
+        let to: Vec<_> = s.tracks[..3].iter().map(|t| t.output).collect();
+        (to, s.left_out.into_iter().filter(|l| l.contains("Outputs")).collect::<Vec<_>>())
+    };
+    use SongOutput::{Folder, Main, Track};
+    assert_eq!(outputs("cm", "ca", "cm"), (vec![Main, Track(0), Main], vec![]));
+    assert_eq!(outputs("cm", "cm", "ca"), (vec![Main, Main, Track(0)], vec![]));
+    let named = |name: &str| vec![format!("Left out: Outputs to a channel that isn't a folder's or the main fader's: {name}")];
+    assert_eq!(outputs("cb", "ca", "ce"), (vec![Folder, Track(0), Folder], named("Outer, Inner")));
 }

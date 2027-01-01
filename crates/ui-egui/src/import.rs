@@ -180,6 +180,8 @@ struct Running {
     /// ([`soundcraft_engine::io::remaining_decoded_audio`]); 0 for a hover decode, which [`needs_reading`] judges.
     room: u64,
     rx: Worker,
+    /// A song that is read and waits for its place ([`finish`]).
+    ready: Option<Ready>,
     /// Stops a conversion ([`soundcraft_engine::io::LargeImport::cancel`]).
     cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
@@ -400,8 +402,18 @@ pub(crate) fn place(app: &mut SoundApp, params: Value, prepared: Prepared) {
             // stop early, is waited for before the next file is read.
             let name = file_name(job.params.get("path").and_then(Value::as_str).unwrap_or_default());
             let (session, cancel) = (app.engine.session_serial(), Default::default());
-            app.imports.running =
-                Some(Running { job, name, rate, session, converts_into: None, room: 0, rx: Worker::Hover(rx), cancel, cancelled: false });
+            app.imports.running = Some(Running {
+                job,
+                name,
+                rate,
+                session,
+                converts_into: None,
+                room: 0,
+                rx: Worker::Hover(rx),
+                cancel,
+                cancelled: false,
+                ready: None,
+            });
         }
         _ if cfg!(target_arch = "wasm32") || !has_path => {
             file_access::confine(job.roots.as_ref(), || run_now(app, job.kind, job.params));
@@ -583,7 +595,8 @@ fn spawn(app: &mut SoundApp, job: Queued, ctx: &egui::Context) {
     match worker(work) {
         // No status line here: it may hold the previous file's failure, and the progress note names this file.
         Ok(_) => {
-            app.imports.running = Some(Running { job, name, rate, session, converts_into, room, rx: Worker::Queue(rx), cancel, cancelled: false })
+            app.imports.running =
+                Some(Running { job, name, rate, session, converts_into, room, rx: Worker::Queue(rx), cancel, cancelled: false, ready: None })
         }
         // No thread to spare. A movie is read on a worker or not at all: decoding its soundtrack here would hold
         // the window up. The same goes for a song.
@@ -638,12 +651,19 @@ fn finish(app: &mut SoundApp) {
     if app.work.busy() {
         return;
     }
-    let Some(r) = &app.imports.running else { return };
     // Its tracks are added once playback has stopped and a drag has ended, which holds the session for Undo.
-    if r.job.kind == Kind::Dawproject && (app.engine.transport.playing || app.engine.transport.recording || app.gesture.is_some()) {
+    let held = app.engine.transport.playing || app.engine.transport.recording || app.gesture.is_some();
+    let Some(r) = &mut app.imports.running else { return };
+    let held = held && r.job.kind == Kind::Dawproject;
+    if held && r.ready.is_some() {
         return;
     }
-    let done = match r.rx.try_recv() {
+    let done = match r.ready.take().map_or_else(|| r.rx.try_recv(), |ready| Ok(Ok(ready))) {
+        // What could not be read is told at once.
+        Ok(Ok(ready)) if held => {
+            r.ready = Some(ready);
+            return;
+        }
         Ok(done) => done,
         Err(std::sync::mpsc::TryRecvError::Empty) => return,
         Err(std::sync::mpsc::TryRecvError::Disconnected) => Err(format!("{}: the import stopped", r.name)),
@@ -844,7 +864,9 @@ fn dawproject_status(name: &str, result: &Value) -> String {
     if !left_out.is_empty() {
         said.push(crate::localized_format!("Left out: {what}", what = left_out.join(", ")));
     }
-    said.extend(warnings().filter(|w| !w.starts_with("Left out: ")).map(kind));
+    // The files that are missing are named: without them the song is not whole.
+    let told = |w: &str| if w.starts_with(soundcraft_engine::dawproject::MISSING) { w.to_owned() } else { kind(w) };
+    said.extend(warnings().filter(|w| !w.starts_with("Left out: ")).map(told));
     said.join(". ")
 }
 
@@ -962,6 +984,7 @@ mod tests {
             rx: Worker::Queue(rx),
             cancel: Default::default(),
             cancelled: false,
+            ready: None,
         });
         app.run("session.new", json!({"sample_rate":96000})).unwrap();
         let wav = tone_wav("next.wav");
@@ -1495,6 +1518,7 @@ mod tests {
             rx: Worker::Queue(rx),
             cancel: Default::default(),
             cancelled: false,
+            ready: None,
         });
         assert!(app.imports.uses(&folder.join("long.wav")));
         assert!(!app.imports.uses(&folder.join("long.mp3")));
@@ -1741,6 +1765,7 @@ mod tests {
                 rx: Worker::Queue(rx),
                 cancel: Default::default(),
                 cancelled: false,
+                ready: None,
             });
             tx.send(Ok(Ready::Movie(Box::new(read.clone())))).unwrap();
             // The handoff alone: no worker is started here, so anything placed was read on this thread.
@@ -1794,6 +1819,7 @@ mod tests {
             rx: Worker::Queue(rx),
             cancel: Default::default(),
             cancelled: false,
+            ready: None,
         });
         tx.send(Ok(Ready::Movie(Box::new(read)))).unwrap();
         // The handoff alone: no worker is started here, so anything placed was read on this thread.
@@ -1996,5 +2022,12 @@ mod tests {
         settle(&mut app, &ctx);
         assert!(app.engine.session().tracks.iter().any(|t| t.name == "Vox"));
         assert!(app.ui.status.contains("Left out: MIDI and instrument tracks"), "{}", app.ui.status);
+
+        // A file that can't be read is told while playback goes on, and doesn't keep the next one waiting.
+        std::fs::write(&path, b"not a song").unwrap();
+        app.engine.transport.playing = true;
+        assert!(crate::dialogs::open_path(&mut app, &path));
+        settle(&mut app, &ctx);
+        assert!(!app.imports.busy() && app.ui.status.contains("not a DAWproject file"), "{}", app.ui.status);
     }
 }
