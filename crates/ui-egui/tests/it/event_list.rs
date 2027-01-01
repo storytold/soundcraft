@@ -177,6 +177,8 @@ fn text_selected_with_the_mouse_does_not_split_the_undo_step_of_a_typed_velocity
 fn a_velocity_dragged_in_the_event_list_during_an_automation_pass_joins_its_undo_step() {
     let mut h = event_list();
     h.state_mut().run("mix.automation_mode", json!({"tracks": ["Keys"], "mode": "write"})).unwrap();
+    // Playback stops at the end of a selected range, which a slow machine reaches during the drag.
+    h.state_mut().run("edit.select", json!({"start": 0, "keep_clips": true})).unwrap();
     let steps = h.state().engine.undo_history().len();
     h.state_mut().run("transport.play", json!({})).unwrap();
     h.run_steps(5);
