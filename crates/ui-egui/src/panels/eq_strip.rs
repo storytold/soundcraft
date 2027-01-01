@@ -1,10 +1,11 @@
-//! EQ 1-Band's controls below its graph: a strip like one band of the EQ 7-Band, with a key per filter type, over the
-//! level out. Every control edits its parameter as a row of the parameter list does.
+//! EQ 1-Band's controls below its graph, as a small EQ 7-Band: the levels in and out beside one band, which has a key per
+//! filter type. Every control edits its parameter as a row of the parameter list does.
 
 use egui::epaint::CubicBezierShape;
 use egui::{Align2, Color32, CornerRadius, Painter, Pos2, Rect, Sense, Shape, Stroke, Vec2, pos2, vec2};
 use soundcraft_dsp::{EqBand, ParamInfo, PluginInfo, PluginView};
 
+use super::eq_panel::LEVELS;
 use super::plugin_controls::{Panel, Values};
 use super::plugins::ParamAt;
 use super::{SoundApp, Tokens, Ui, bold};
@@ -15,17 +16,16 @@ use crate::widgets::focus_ring;
 /// The plugin whose window has these controls in place of the parameter list.
 pub(super) const PLUGIN: &str = "eq_1band";
 /// The window that shows all of it: two rows of buttons, the graph and the panels.
-pub(super) const WINDOW: Vec2 = vec2(206.0, 566.0);
+pub(super) const WINDOW: Vec2 = vec2(WIDTH + 14.0, 514.0);
 /// The least and most height of the graph, which takes what the window has over the panels.
 const GRAPH: std::ops::RangeInclusive<f32> = 108.0..=520.0;
-/// The one of the bands' colours that this band has: the middle one's.
-pub(super) const COLOR: usize = 3;
+/// The one of the bands' colours that this band has: the low mid's.
+pub(super) const COLOR: usize = 2;
 
-const WIDTH: f32 = 192.0;
-const BAND: f32 = 272.0;
-const OUTPUT: f32 = 62.0;
+const BAND: f32 = 192.0;
 const GAP: f32 = 6.0;
-const HEIGHT: f32 = BAND + GAP + OUTPUT;
+const WIDTH: f32 = LEVELS + GAP + BAND;
+const HEIGHT: f32 = 272.0;
 const HEADER: f32 = 25.0;
 const KEY: f32 = 26.0;
 
@@ -78,22 +78,22 @@ pub(super) fn eq_strip(app: &mut SoundApp, ui: &mut Ui, at: &ParamAt<'_>, info: 
     let Some(band) = view.bands.first() else { return };
     egui::ScrollArea::both().show(ui, |ui| {
         let (all, _) = ui.allocate_exact_size(vec2(WIDTH, HEIGHT), Sense::hover());
-        let upper = all.with_max_y(all.top() + BAND);
-        let lower = all.with_min_y(all.bottom() - OUTPUT);
+        let levels = all.with_max_x(all.left() + LEVELS);
+        let single = all.with_min_x(all.right() - BAND);
         let t = Tokens::current();
         if let Some(skin) = skin {
             let p = ui.painter();
-            skin.face(p, upper, Some(t.eq_bands[COLOR]));
-            skin.face(p, lower, None);
-            let y = lower.top() - GAP / 2.0;
-            skin.groove(p, pos2(all.left() + 8.0, y), pos2(all.right() - 8.0, y));
+            skin.face(p, levels, None);
+            skin.face(p, single, Some(t.eq_bands[COLOR]));
+            let x = single.left() - GAP / 2.0;
+            skin.groove(p, pos2(x, all.top() + 6.0), pos2(x, all.bottom() - 6.0));
             skin.wear(p, skin::Window::SingleBand, all);
             skin.screws(p, all);
         }
-        let mut panel = Panel { app, at, info, params, rect: upper, color: t.eq_bands[COLOR], lit: true, skin, left: false };
+        let mut panel = Panel { app, at, info, params, rect: levels, color: t.text, lit: true, skin, left: false };
+        panel.levels(ui);
+        (panel.rect, panel.color) = (single, t.eq_bands[COLOR]);
         panel.single_band(ui, band);
-        (panel.rect, panel.color) = (lower, t.text);
-        panel.output(ui);
     });
 }
 
@@ -203,17 +203,5 @@ impl Panel<'_> {
         if let Some(x) = picked {
             self.set(ui, kind, x);
         }
-    }
-
-    /// The level out.
-    fn output(&mut self, ui: &mut Ui) {
-        let Some(p) = self.info.param("output_gain") else { return };
-        self.face(ui);
-        let left = self.rect.left() + 14.0;
-        self.words(ui, (pos2(left, self.rect.top() + 20.0), Align2::LEFT_CENTER), text(p.name), bold(12.5), Tokens::current().text, 90.0);
-        // Without a box round it, the Flat look's value starts under the name.
-        let (from, width) = if self.skin.is_some_and(|skin| skin.flat) { (left - 8.0, 56.0) } else { (left, 72.0) };
-        let field = Rect::from_min_size(pos2(from, self.rect.top() + 32.0), vec2(width, 20.0));
-        self.knob(ui, p.id, self.spot(self.rect.width() / 2.0 - 42.0, 32.0), 15.0, |k| k.ticks(), field);
     }
 }

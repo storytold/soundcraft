@@ -212,12 +212,14 @@ pub struct Target {
     /// Nothing is in it yet, so it takes the song's sample rate, tempo, main fader and solos.
     empty: bool,
     quality: SrcQuality,
+    /// How many samples it can still hold in memory.
+    room: u64,
 }
 
 impl Target {
     pub fn of(engine: &Engine) -> Self {
         let s = engine.session();
-        Self { rate: s.sample_rate, empty: crate::aaf::is_empty(s), quality: engine.src_quality() }
+        Self { rate: s.sample_rate, empty: crate::aaf::is_empty(s), quality: engine.src_quality(), room: crate::io::remaining_decoded_audio(s) }
     }
 }
 
@@ -246,7 +248,7 @@ impl DawprojectRead {
         let mut notes = Notes::default();
         let found = project.look(&picked, &mut notes, stopped)?;
         let rate = if target.empty { song_rate(&found).unwrap_or(target.rate) } else { target.rate };
-        let audio = read_audio(&mut project, &picked, &found, (rate, target.quality), &mut notes, stopped)?;
+        let audio = read_audio(&mut project, &picked, &found, (rate, target.quality, target.room), &mut notes, stopped)?;
         let Project { name, song, .. } = project;
         Ok(Self { params: params.clone(), target, name, song, picked, rate, audio, notes })
     }
@@ -302,35 +304,37 @@ pub fn import_into(engine: &Engine, params: &Value, offered: Option<DawprojectRe
     Ok((session, report))
 }
 
-/// Reads the found files, at the sample rate and conversion quality given. One that can't be read after all is named in `notes`.
+/// Reads the found files, at the sample rate and conversion quality given, for a session with this much room left. One that can't be read after all is named in `notes`.
 fn read_audio(
     project: &mut Project,
     picked: &[usize],
     found: &HashMap<SongFile, Found>,
-    (rate, quality): (SampleRate, SrcQuality),
+    (rate, quality, room): (SampleRate, SrcQuality, u64),
     notes: &mut Notes,
     stopped: &dyn Fn() -> bool,
 ) -> Result<Vec<Audio>> {
     let rate = rate.hz();
     let mut held = 0u64;
-    let too_much = || bad("the song's audio exceeds the import memory limit; select fewer tracks");
+    let too_much = || bad("the song's audio is too large to hold in memory, with what the session holds already");
     for f in found.values() {
         let samples = (u128::from(f.frames) * u128::from(rate)).div_ceil(u128::from(f.rate)) * u128::from(f.channels);
         held = held.saturating_add(u64::try_from(samples).unwrap_or(u64::MAX));
     }
-    if held > crate::io::MAX_IMPORT_SAMPLES as u64 {
+    if held > room {
         return Err(too_much());
     }
     // Counted again as it comes in: a file beside the project can have grown since.
-    let mut held = 0;
+    let mut held = 0u64;
     let (mut audio, mut read) = (Vec::new(), HashSet::new());
     for file in files(&project.song, picked) {
         let Some(f) = found.get(&file).filter(|_| read.insert(file.clone())) else { continue };
         if stopped() {
             return Err(stop());
         }
-        let decoded =
-            project.bytes(&file).and_then(|bytes| crate::io::decode_import_bytes(&file.path, &bytes, rate, quality).map_err(|e| e.to_string()));
+        let limit = crate::io::limit_within(room - held, crate::io::MAX_IMPORT_SAMPLES, "");
+        let decoded = project
+            .bytes(&file)
+            .and_then(|bytes| crate::io::decode_import_bytes(&file.path, &bytes, rate, quality, limit).map_err(|e| e.to_string()));
         let (info, decoded) = match decoded {
             Ok((info, _)) if (info.sample_rate, info.channels) != (f.rate, f.channels) => {
                 notes.add(MISSING, format!("{} (it changed while it was read)", file.path));
@@ -342,8 +346,8 @@ fn read_audio(
                 continue;
             }
         };
-        held += decoded.buffer.channels.iter().map(|c| c.len()).sum::<usize>();
-        if held > crate::io::MAX_IMPORT_SAMPLES {
+        held += decoded.buffer.channels.iter().map(|c| c.len() as u64).sum::<u64>();
+        if held > room {
             return Err(too_much());
         }
         if info.damaged > 0 {

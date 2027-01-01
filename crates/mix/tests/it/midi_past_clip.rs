@@ -90,7 +90,7 @@ impl Rig {
         let log = Log { inner: soundcraft_dsp::create("gain").unwrap(), at: 0, heard: Arc::clone(&heard) };
         let mut eng = MixEngine::new(48_000.0, BLOCK);
         eng.set_external_instances(true);
-        eng.adopt(vec![PreparedInstance { track: t, slot: INSTRUMENT_SLOT, id: "clap:test.log".into(), ch: 2, plugin: Box::new(log) }]);
+        eng.adopt(vec![PreparedInstance { track: t, slot: INSTRUMENT_SLOT, id: "clap:test.log".into(), ch: 2, plugin: Box::new(log), values: None }]);
         Self { s, t, eng, heard, ran: 0 }
     }
 

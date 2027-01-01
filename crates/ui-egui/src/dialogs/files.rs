@@ -37,6 +37,12 @@ pub fn ask_to_save(app: &mut SoundApp, id: &str, params: &Value) -> bool {
             return false;
         }
     }
+    // A Quit waiting for a running clip export was answered before: asking again takes that answer back, so the
+    // export finishing can't close the window while this question is open. Its answer quits anew.
+    #[cfg(not(target_arch = "wasm32"))]
+    if id == "app.quit" {
+        app.clip_export.cancel_deferred_quit();
+    }
     app.dialogs.set(Dialog::SaveChanges { then: (id.into(), params.clone()) });
     true
 }

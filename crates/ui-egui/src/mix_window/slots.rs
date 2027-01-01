@@ -2,6 +2,7 @@ use super::modifiers::{self, BypassClick, BypassDrag, OPEN_EXTRA_WINDOW};
 use super::plugin_menu::{
     held_name, held_text, hosts_instrument, instrument_menu, plugin_info, plugin_menu, plugin_menu_with_search, quick_menu_many_tracks_hint,
 };
+use super::slot_copy::{SlotKind, keyboard};
 use super::{Align2, Color32, Rect, Sense, SoundApp, Stroke, StrokeKind, Tokens, Track, Ui, bold, groove, json, pos2, raised_key, shade, vec2};
 use crate::controls::EditorUi as _;
 use crate::widgets::show_focus;
@@ -259,11 +260,15 @@ pub(crate) fn insert_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, slot: 
     }
     show_focus(ui.painter(), r, &resp);
     let used = ins.is_some();
+    keyboard(app, ui, &resp, SlotKind::Insert, id, slot, used.then_some(name));
+    if let Some(dot) = &dot {
+        keyboard(app, ui, dot, SlotKind::Insert, id, slot, Some(name));
+    }
     if used {
         crate::plugin_windows::slot_drawn(app, (id, slot), &resp);
     }
     note_slot(ui, id, slot, r, used);
-    super::insert_drag::drag_and_drop(app, ui, &resp, r, crate::InsertDrag { track: id, slot }, used);
+    super::insert_drag::drag_and_drop(app, ui, &resp, r, crate::InsertDrag { track: id, slot }, used.then_some(name));
     super::instrument_drag::refuse_on_insert_slot(app, ui, &resp, r, id, slot);
     let command = ui.input(|i| i.modifiers.command);
     // Only a plain click is the dot's own: with Cmd/Ctrl, or a right-click, it acts as the rest of the slot.
@@ -432,6 +437,8 @@ fn slot_tip(name: &str, mac: bool, many: &str) -> String {
     // the bypass gesture's (see `insert_drag`).
     tip.push('\n');
     tip.push_str(&crate::localized_format!("drag to move · {alt}drag to copy", alt = if mac { "⌥" } else { "Alt+" }));
+    tip.push('\n');
+    tip.push_str(crate::localization::text("Alt+C copies · Alt+V pastes"));
     for g in &modifiers::BYPASS {
         tip.push('\n');
         tip.push_str(&crate::localization::text(g.help).replace("{keys}", &g.keys.label(mac)));

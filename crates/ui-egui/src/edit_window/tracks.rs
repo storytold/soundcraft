@@ -868,7 +868,7 @@ fn headphone_mix_menu(app: &mut SoundApp, ui: &mut Ui, selection: &[u64]) {
     let outputs: Vec<String> = s.outputs.iter().skip(1).map(|path| path.name.clone()).collect();
     let label = crate::localization::text("Headphone Mix");
     if outputs.is_empty() {
-        ui.add_enabled(false, egui::Button::new(label))
+        ui.add_enabled(false, crate::controls::Action::new(label))
             .on_disabled_hover_text(crate::localization::text("Make an output path for the headphones first, in Setup > I/O"));
         return;
     }
@@ -876,7 +876,7 @@ fn headphone_mix_menu(app: &mut SoundApp, ui: &mut Ui, selection: &[u64]) {
         egui::ScrollArea::vertical().id_salt("headphone-mix-outputs").max_height(420.0).show(ui, |ui| {
             for output in &outputs {
                 let shown = crate::mix_window::output_name(app, &soundcraft_model::Route::Hardware(output.clone()));
-                if ui.button(shown).clicked() {
+                if ui.action(shown).clicked() {
                     let _ = app.run("mix.headphone_mix", json!({"tracks": selection, "output": output}));
                     ui.close();
                 }

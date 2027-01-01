@@ -5833,13 +5833,39 @@ fn a_selection_made_while_recording_leaves_the_live_take_where_it_records() {
             new_playlists: false,
             placed: Vec::new(),
         });
-        let before = super::clips::live_take_span(&app, 1_500);
+        let before = super::clips::live_take_span(&app, 1_500, false);
         assert!(before.is_some_and(|(_, shown)| shown.start == 2_000), "pass: {pass:?}");
         let edit = &mut app.engine.session_mut().edit;
         edit.loop_record = true;
         edit.selection = Range::new(9_000, 9_700);
-        assert_eq!(super::clips::live_take_span(&app, 1_500), before, "pass: {pass:?}");
+        assert_eq!(super::clips::live_take_span(&app, 1_500, false), before, "pass: {pass:?}");
     }
+}
+
+/// An aligned loop take with pre-roll is captured from before the loop: its live take shows what
+/// placement keeps. The take of a bus is not moved by the input's measured delay.
+#[test]
+fn an_aligned_live_loop_take_skips_the_pre_roll_and_leaves_busses_unshifted() {
+    let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+    let punch = Some(Range::new(2_000, 2_400));
+    app.record_start = 1_000;
+    app.punch = punch;
+    app.record_alignment_pending = true;
+    app.take_plan = Some(soundcraft_engine::io::Recording {
+        start: 1_000,
+        pass: Some(400),
+        punch,
+        placement_offset: 128,
+        record_offset: 0,
+        rate: 48_000,
+        takes: Vec::new(),
+        new_playlists: false,
+        placed: Vec::new(),
+    });
+    let shown = |len, bus| super::clips::live_take_span(&app, len, bus).map(|(_, span)| span);
+    assert_eq!(shown(500, false), None, "still in the pre-roll");
+    assert_eq!(shown(1_500, false), Some(Range::new(2_000, 2_372)));
+    assert_eq!(shown(1_500, true), Some(Range::new(2_000, 2_100)));
 }
 
 /// WCAG contrast ratio between two colours (1 = identical, 21 = black on white).

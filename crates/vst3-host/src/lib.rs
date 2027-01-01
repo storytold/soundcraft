@@ -1,8 +1,9 @@
 //! SoundCraft's VST3 plugin host.
 //!
-//! Scans the standard VST3 folders (plus `VST3_PATH`), loads `.vst3` bundles in-process and
-//! exposes each "Audio Module Class" as a [`soundcraft_dsp::Plugin`], so the mix engine treats
-//! third-party plugins exactly like the built-in ones. Plugin ids are `vst3:<class id hex>` (32
+//! Scans the standard VST3 folders (plus `VST3_PATH`), in helper processes when the app turns that
+//! on (`isolated`), loads the `.vst3` bundles of inserted plugins in-process and exposes each
+//! "Audio Module Class" as a [`soundcraft_dsp::Plugin`], so the mix engine treats third-party
+//! plugins exactly like the built-in ones. Plugin ids are `vst3:<class id hex>` (32
 //! upper-case hex digits of the component's class id); parameter ids are VST3 `ParamID`s as
 //! decimal strings, with titles, units and plain ranges from the edit controller in
 //! [`PluginInfo::params`]. Values are plain (display) values; the host converts to and from the
@@ -10,8 +11,9 @@
 //!
 //! Like `soundcraft-clap-host`, this is an isolated `unsafe` crate:
 //! `unsafe` is denied crate-wide and allowed only in the private `ffi` module. The public API is
-//! safe, returns `Result`/`Option` and never panics. Limits of in-process hosting: a plugin that
-//! itself crashes (segfault) takes the process down with it; we cannot sandbox native code.
+//! safe, returns `Result`/`Option` and never panics. Limits of in-process hosting: an inserted plugin
+//! that itself crashes (segfault) takes the process down with it, and without helper processes so
+//! does a plugin that crashes while it is scanned; we cannot sandbox native code.
 //!
 //! `PluginInfo` must be `&'static`: the registry leaks exactly one `PluginInfo` (with its param
 //! table) per plugin *type* the first time that type is instantiated, and caches it. The leak is
@@ -59,6 +61,8 @@
 
 pub mod scan;
 
+#[cfg(not(target_arch = "wasm32"))]
+mod editor_keys;
 #[cfg(not(target_arch = "wasm32"))]
 #[allow(unsafe_code)]
 mod ffi;
@@ -157,6 +161,9 @@ mod api {
     pub fn rescan() -> Vec<Vst3Descriptor> {
         registry::rescan()
     }
+    pub fn take_editor_transport_key() -> Option<super::EditorTransportKey> {
+        super::editor_keys::take().map(|(shift, command)| super::EditorTransportKey { shift, command })
+    }
     pub fn scan_new() -> Vec<Vst3Descriptor> {
         registry::scan_new()
     }
@@ -246,18 +253,30 @@ mod api {
         ffi::release_dropped(ffi::Release::All);
         ffi::exit_modules();
     }
+    pub fn hide_windows_for_exit() {
+        #[cfg(windows)]
+        ffi::hide_thread_windows();
+    }
     pub fn component_state(state: &[u8]) -> &[u8] {
         ffi::split_state(state).map_or(state, |(component, _)| component)
     }
     pub fn register_ui_thread() {
         ffi::register_ui_thread();
     }
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     pub fn reads_of_process() -> Option<u64> {
         ffi::window::reads_of_process()
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "macos")))]
     pub fn reads_of_process() -> Option<u64> {
+        None
+    }
+    #[cfg(target_os = "macos")]
+    pub fn memory_of_process() -> Option<u64> {
+        ffi::window::memory_of_process()
+    }
+    #[cfg(not(target_os = "macos"))]
+    pub fn memory_of_process() -> Option<u64> {
         None
     }
 }
@@ -277,6 +296,9 @@ mod api {
     }
     pub fn rescan() -> Vec<Vst3Descriptor> {
         Vec::new()
+    }
+    pub fn take_editor_transport_key() -> Option<super::EditorTransportKey> {
+        None
     }
     pub fn scan_new() -> Vec<Vst3Descriptor> {
         Vec::new()
@@ -353,11 +375,15 @@ mod api {
     }
     pub fn release_dropped() {}
     pub fn shutdown() {}
+    pub fn hide_windows_for_exit() {}
     pub fn component_state(state: &[u8]) -> &[u8] {
         state
     }
     pub fn register_ui_thread() {}
     pub fn reads_of_process() -> Option<u64> {
+        None
+    }
+    pub fn memory_of_process() -> Option<u64> {
         None
     }
 }
@@ -369,9 +395,32 @@ pub fn scan() -> Vec<Vst3Descriptor> {
     api::scan()
 }
 
-/// Forgets the cached scan (and remembered failures) and scans again.
+/// Forgets the cached scan (and remembered failures) and scans again. The scan runs without
+/// holding the registry lock, so [`scan`] and [`cached`] answer from the previous list meanwhile.
 pub fn rescan() -> Vec<Vst3Descriptor> {
     api::rescan()
+}
+
+/// A Space press made while a plugin's editor window had the keyboard.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EditorTransportKey {
+    pub shift: bool,
+    /// Ctrl (Windows, Linux) or Cmd (macOS).
+    pub command: bool,
+}
+
+/// The Space press waiting from a plugin editor window, if any; each press is returned once. The
+/// app maps it to the same transport command as Space in its own window. Only Windows editors
+/// report keys so far; elsewhere this is always `None`.
+pub fn take_editor_transport_key() -> Option<EditorTransportKey> {
+    api::take_editor_transport_key()
+}
+
+/// Hides the app's windows (Windows only; elsewhere nothing happens). Called at exit before plugins
+/// are unloaded, which can take seconds: the window disappears at once instead of showing "Not
+/// responding" until the process ends. Call it on the thread that owns the windows.
+pub fn hide_windows_for_exit() {
+    api::hide_windows_for_exit()
 }
 
 /// Scans for new and changed plugin files only: a file already read whose modified time hasn't changed is not read
@@ -440,6 +489,12 @@ pub enum ScanState {
     Ready(Vec<Vst3Descriptor>),
     /// Still scanning: `done` of `total` files so far (`total` is 0 until the files are listed).
     Scanning { done: usize, total: usize },
+}
+
+/// Whether the plugin list is ready. Copies nothing and starts nothing, so a UI can ask every
+/// frame while it draws the scan's progress ([`scan_progress`]).
+pub fn scan_done() -> bool {
+    is_scanned()
 }
 
 /// For the UI thread: the plugins if the scan is done, otherwise how far it got, never waiting
@@ -521,10 +576,17 @@ pub fn register_ui_thread() {
     api::register_ui_thread()
 }
 
-/// How many times this process has read from files and devices so far, plugins included (Windows; `None` elsewhere). No
-/// plugin says when it has loaded its sounds, but while one does, this goes up.
+/// How much this process has read from files so far, plugins included: how many times on Windows, how many bytes that
+/// came from a disk on macOS, `None` elsewhere. No plugin says when it has loaded its sounds, but while one does, this
+/// goes up.
 pub fn reads_of_process() -> Option<u64> {
     api::reads_of_process()
+}
+
+/// How many bytes of memory this process takes up now (macOS; `None` elsewhere). It grows while a plugin loads sounds
+/// that the system still had in memory, which [`reads_of_process`] doesn't show there.
+pub fn memory_of_process() -> Option<u64> {
+    api::memory_of_process()
 }
 
 /// Paints the app's window from a helper thread. Windows sends a paint only once no other message
