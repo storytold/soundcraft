@@ -564,7 +564,7 @@ pub fn dispatch(app: &mut SoundApp, command: &CommandRef) {
                 let slot = soundcraft_mix::INSTRUMENT_SLOT;
                 if p["row"] == "editor_close" {
                     player.close_editor(track, slot);
-                } else if let Err(e) = player.open_editor(track, slot) {
+                } else if let Err(e) = app.open_own_editor((track, slot)) {
                     app.ui.status = crate::localization::error_text(&e.to_string()).to_string();
                 }
             }

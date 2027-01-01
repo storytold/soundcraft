@@ -228,16 +228,14 @@ fn a_display_is_refused_where_there_is_none_to_pick() {
     assert_eq!(app.ui.plugin_skins, Default::default());
 }
 
-/// Picks `entry` in the open Skin menu, with the keyboard.
-fn pick(h: &mut Harness<'_, SoundApp>, button: &str, entry: &str) {
-    h.get_by_label(button).focus();
-    h.run_steps(2);
-    h.key_press(Key::Enter);
-    h.run_steps(3);
-    h.get_by_label(entry).focus();
-    h.run_steps(2);
-    h.key_press(Key::Enter);
-    h.run_steps(3);
+/// Works `controls` one after the other with the keyboard: a menu's button, then its entries.
+fn press(h: &mut Harness<'_, SoundApp>, controls: &[&str]) {
+    for control in controls {
+        h.get_by_label(control).focus();
+        h.run_steps(2);
+        h.key_press(Key::Enter);
+        h.run_steps(4);
+    }
 }
 
 #[test]
@@ -248,7 +246,7 @@ fn the_skin_menu_picks_a_look_for_every_plugin_of_the_kind() {
     h.run_steps(2);
 
     let before = knobs(&h);
-    pick(&mut h, "Skin: Metal", "Stock");
+    press(&mut h, &["More", "Skin", "Stock"]);
     let skins = |h: &Harness<'_, SoundApp>| ["eq_7band", "compressor"].map(|kind| h.state().ui.plugin_skins.of(kind));
     assert_eq!(skins(&h), [Look::Stock, Look::Metal]);
     // The menu and the names beside it leave the window as wide as it was.
@@ -259,14 +257,12 @@ fn the_skin_menu_picks_a_look_for_every_plugin_of_the_kind() {
     h.state_mut().run("mix.insert", json!({"track": other.0, "slot": SLOT, "plugin": "eq_7band"})).unwrap();
     h.state_mut().ui.plugin_windows = vec![(other, SLOT)];
     h.run_steps(3);
-    let button = h.get_by_label("Skin: Stock");
-    assert!(button.accesskit_node().role() == Role::Button);
 
     // The look for all kinds shows again once the kind has none of its own.
     h.state_mut().run("ui.plugin_skin", json!({"skin": "flat"})).unwrap();
     h.run_steps(2);
     assert_eq!(skins(&h), [Look::Stock, Look::Flat]);
-    pick(&mut h, "Skin: Stock", "Same as Preferences (Flat)");
+    press(&mut h, &["More", "Skin", "Same as Preferences (Flat)"]);
     assert_eq!(skins(&h), [Look::Flat, Look::Flat]);
     assert_eq!(session.tracks[0].mixer.inserts, h.state().engine.session().tracks[0].mixer.inserts);
 }
@@ -363,8 +359,10 @@ fn the_top_rows_buttons_stay_inside_a_window_that_keeps_its_size() {
         h.state_mut().engine.session_mut().track_mut(track).unwrap().mixer.inserts[SLOT].as_mut().unwrap().preset = preset.into();
         h.run_steps(20);
         assert_eq!(window(&h).size().round(), first.size().round(), "{preset}");
-        let presets = h.get_by_role_and_label(Role::Button, "Presets").rect();
-        assert!(presets.right() < first.right() && presets.left() > first.center().x, "{preset}: {presets} in {first}");
+        for name in [", Presets", "Save", "More"] {
+            let button = h.get_by(|n| n.role() == Role::Button && n.label().is_some_and(|l| l.ends_with(name))).rect();
+            assert!(first.contains_rect(button), "{preset}: {name} at {button} in {first}");
+        }
     }
 }
 
@@ -407,33 +405,30 @@ fn preferences_save_the_look_they_already_show() {
 }
 
 #[test]
-fn escape_closes_the_skin_menu_and_gives_its_button_the_focus() {
+fn escape_closes_the_skin_menu_and_gives_the_more_button_the_focus() {
     let (mut h, _) = harness(Look::Stock);
-    h.get_by_label("Skin: Stock").focus();
-    h.run_steps(2);
-    h.key_press(Key::Enter);
-    h.run_steps(3);
+    press(&mut h, &["More", "Skin"]);
     h.get_by_label("Hardware").focus();
     h.run_steps(2);
     h.key_press(Key::Escape);
     h.run_steps(3);
     assert!(h.query_by_label("Hardware").is_none());
-    assert!(h.get_by_label("Skin: Stock").is_focused());
+    assert!(h.get_by_label("More").is_focused());
 }
 
 #[test]
-fn the_skin_button_says_it_opens_a_menu() {
+fn the_more_button_says_it_opens_a_menu() {
     let (mut h, _) = harness(Look::Stock);
-    let open = |h: &Harness<'_, SoundApp>| h.get_by_role_and_label(Role::Button, "Skin: Stock").accesskit_node().data().is_expanded();
+    let open = |h: &Harness<'_, SoundApp>| h.get_by_role_and_label(Role::Button, "More").accesskit_node().data().is_expanded();
     assert_eq!(open(&h), Some(false));
-    h.get_by_label("Skin: Stock").click();
+    h.get_by_label("More").click();
     h.run_steps(3);
     assert_eq!(open(&h), Some(true));
 }
 
-/// The Skin button is as wide in every look, and the window as wide in every language and after it.
+/// The header is the same in every look, and the window as wide in every language and after it.
 #[test]
-fn the_top_row_keeps_its_widths_in_every_look_and_language() {
+fn the_header_stays_as_it_is_in_every_look_and_language() {
     let (mut h, track) = harness(Look::Stock);
     let window = |h: &Harness<'_, SoundApp>| h.ctx.memory(|m| m.area_rect(soundcraft_ui_egui::plugin_windows::window_id((track, SLOT)))).unwrap();
     let first = window(&h).width().round();
@@ -442,12 +437,12 @@ fn the_top_row_keeps_its_widths_in_every_look_and_language() {
         h.run_steps(12);
         assert_eq!(window(&h).width().round(), first, "{language}");
     }
-    let widths = Look::ALL.map(|look| {
+    let places = Look::ALL.map(|look| {
         h.state_mut().run("ui.plugin_skin", json!({"plugin": "eq_7band", "skin": look.id()})).unwrap();
         h.run_steps(6);
-        h.get_by_label(&format!("Skin: {}", look.label())).rect().width().round()
+        ["Bypass", "Save", "Copy", "More", "Close window"].map(|name| h.get_by_role_and_label(Role::Button, name).rect().round())
     });
-    assert!(widths.iter().all(|width| *width == widths[0]), "{widths:?}");
+    assert!(places.iter().all(|place| *place == places[0]), "{places:?}");
 }
 
 /// The pictures come in while the window is in use: a band's disc on the graph stays under the pointer then.

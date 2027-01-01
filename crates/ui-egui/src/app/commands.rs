@@ -245,7 +245,7 @@ impl SoundApp {
             "edit.heal" => self.announce_heal(v),
             "track.playlist_promote" => self.announce_promotion(v),
             "file.send_to_sibelius" => self.report_sent_score(v),
-            "mix.load_plugin_preset" => self.reopen_loaded_editors(id, params),
+            "mix.load_plugin_preset" | "mix.set_plugin_settings" => self.reopen_loaded_editors(id, params),
             "edit.invert_clip_mute" => self.announce_clip_mute_inversion(v),
             "markers.recall" => self.show_marker_gone_to(v),
             "markers.next" | "markers.previous" => {
@@ -475,9 +475,11 @@ impl SoundApp {
         // code, doesn't take this list for a way to run them.)
         let moves_plugins =
             id.strip_prefix("mix.").is_some_and(|c| matches!(c, "insert_transfer" | "insert_move" | "instrument_transfer" | "load_plugin_preset"));
+        // A/B switches often, and what the other plugins hold doesn't matter to it: only its own are asked.
+        let settings_only = id.ends_with(".set_plugin_settings");
         // An insert that makes its track stereo has the track's other plugins made again too.
         let widens = id.strip_prefix("mix.") == Some("insert") && !self.engine.plugin_slots_moved(id, params).is_empty();
-        if !moves_plugins && !widens {
+        if !moves_plugins && !widens && !settings_only {
             return Ok(false);
         }
         // A moved plugin takes its stored parameters and state with it: store the edits made in
@@ -489,8 +491,12 @@ impl SoundApp {
         } else {
             Default::default()
         };
-        self.apply_last_editor_edits();
-        let failed = self.capture_plugin_states_checked();
+        let failed = if settings_only {
+            self.capture_plugin_states_of(&self.engine.plugin_slots_moved(id, params), false)
+        } else {
+            self.apply_last_editor_edits();
+            self.capture_plugin_states_checked()
+        };
         self.keep_replaced_states(before);
         // (One that isn't asked any more goes with its last known settings if nobody touched it, and the reply says so.)
         let mut unread = self.engine.plugin_slots_moved(id, params);
@@ -502,6 +508,8 @@ impl SoundApp {
         if !unread.is_empty() {
             let why = if widens {
                 "couldn't read the current settings of the track's plugins, so nothing was inserted"
+            } else if settings_only {
+                "couldn't read the plugin's current settings, so they weren't changed"
             } else if id.ends_with("_preset") {
                 "couldn't read the plugin's current settings, so the preset wasn't loaded"
             } else {

@@ -59,6 +59,8 @@ pub(super) struct GuiInner {
     pub(super) visible: bool,
     /// The host window of an embedded editor (`None` for floating editors).
     pub(super) window: Option<hostwin::HostWindow>,
+    /// The place in a window of SoundCraft's the next editor opens in (see `PluginEditor::dock`).
+    pub(super) dock: Option<soundcraft_dsp::Dock>,
     /// Negotiates user resizes of `window` (`None` for floating editors).
     pub(super) sizer: Option<Arc<GuiSizer>>,
     /// The editor is closed, but its GUI is still there, or on its way out: it was closed from inside
@@ -118,6 +120,7 @@ impl Default for GuiLink {
                 created: false,
                 visible: false,
                 window: None,
+                dock: None,
                 sizer: None,
                 closing: false,
                 close_asked: false,
@@ -368,7 +371,13 @@ impl GuiLink {
     fn build(&self, plugin: *const clap_plugin, vt: clap_plugin_gui, title: &str, built: &mut Built) -> Result<(), String> {
         let api = window_api().ok_or_else(|| "plugin editors are not supported on this platform".to_string())?;
         let (Some(supported), Some(create)) = (vt.is_api_supported, vt.create) else { return Err("incomplete clap.gui extension".into()) };
+        // Only an embedded editor goes inside SoundCraft's window: where one is asked for, it comes first.
+        let docks = hostwin::SUPPORTED && self.lock().dock.is_some();
         // SAFETY: live plugin (the call is counted); `api` is a static NUL-terminated string; main thread.
+        if docks && unsafe { supported(plugin, api.as_ptr(), false) } {
+            return self.build_embedded(plugin, vt, api, title, built);
+        }
+        // SAFETY: as above.
         if !unsafe { supported(plugin, api.as_ptr(), true) } {
             // SAFETY: as above.
             if hostwin::SUPPORTED && unsafe { supported(plugin, api.as_ptr(), false) } {
@@ -429,6 +438,9 @@ impl GuiLink {
             }
         }
         let win = built.window.insert(hostwin::HostWindow::new(title, f64::from(w), f64::from(h))?);
+        if let Some(dock) = self.lock().dock.clone() {
+            win.dock(&dock);
+        }
         let parent = clap_window { api: api.as_ptr(), specific: win.handle() };
         // SAFETY: live plugin with a created embedded GUI; `parent` names our live window and
         // outlives the call.
@@ -479,6 +491,9 @@ impl GuiLink {
             if let Some(s) = &g.sizer {
                 s.set_target(None, false);
             }
+            if let Some(w) = &g.window {
+                w.undock();
+            }
             g.closing = true;
             g.visible = false;
             return g;
@@ -515,6 +530,7 @@ impl GuiLink {
         let mut kept = None;
         if let Some(w) = window {
             if in_use {
+                w.undock();
                 kept = Some(w);
             } else {
                 w.close();
@@ -635,6 +651,46 @@ impl GuiLink {
 
     fn shows(g: &GuiInner) -> bool {
         g.alive && g.created && g.visible && !g.closing && g.window.as_ref().is_none_or(hostwin::HostWindow::is_open)
+    }
+
+    /// Where the editor goes, see `PluginEditor::dock`. Main thread only.
+    pub fn dock(&self, dock: Option<&soundcraft_dsp::Dock>) {
+        let mut g = self.lock();
+        if g.dock.as_ref() == dock {
+            return;
+        }
+        g.dock = dock.cloned();
+        if !g.closing
+            && let (Some(w), Some(dock)) = (&g.window, &g.dock)
+            && w.docked().is_some()
+        {
+            w.dock(dock);
+        }
+    }
+
+    /// The size of the open editor's window inside SoundCraft's.
+    pub fn docked(&self) -> Option<soundcraft_dsp::Docked> {
+        let g = self.lock();
+        let (width, height) = g.window.as_ref().filter(|_| !g.closing)?.docked()?;
+        // Only the Windows host window takes user resizes.
+        #[cfg(windows)]
+        let resizable = g.sizer.as_ref().is_some_and(|s| s.resizable());
+        #[cfg(not(windows))]
+        let resizable = false;
+        Some(soundcraft_dsp::Docked { width, height, resizable })
+    }
+
+    /// Offers the docked editor another size: its window settles on one the plugin takes, as for a drag
+    /// of a window's border. The plugin is called without the lock.
+    pub fn resize_docked(&self, width: u32, height: u32) {
+        let raw = {
+            let mut g = self.lock();
+            let Some(raw) = g.window.as_ref().filter(|w| !g.closing && w.docked().is_some()).map(hostwin::HostWindow::raw) else { return };
+            g.calls += 1;
+            raw
+        };
+        hostwin::offer_size(raw, f64::from(width), f64::from(height));
+        self.call_returned(self.lock());
     }
 
     /// Hides the host window of an embedded editor while SoundCraft asks something, or shows it
