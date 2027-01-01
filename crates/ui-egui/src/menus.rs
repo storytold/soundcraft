@@ -126,6 +126,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, Option<&str>)] = &[
     ("window.io_setup", "I/O Setup", "", None),
     ("window.shortcuts", "Keyboard Shortcuts", "", None),
     ("ui.shortcut", "Set Keyboard Shortcut", "", None),
+    ("ui.shortcut_set", "Use Keyboard Shortcut Set", "", None),
     ("view.mix_section", "Mix Window View", "", None),
     ("view.scroll_into_view", "Scroll Into View", "", None),
     ("view.clip_list_files", "Show Files in Clip List", "", None),
@@ -1131,7 +1132,7 @@ fn plugin_slot_command(app: &mut SoundApp, p: &Value) -> Result<Value, String> {
 }
 
 /// The commands that are kept beside the window they act on: a plugin's window and thumbnail, the Video window, and Keyboard
-/// Shortcuts with `ui.shortcut`; and `ui.src_quality`. `None` for any other id.
+/// Shortcuts with what it changes; and `ui.src_quality`. `None` for any other id.
 fn window_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<Value, String>> {
     if id == "ui.plugin_thumbnail" {
         return Some(crate::plugin_thumbnails::command(app, p));
@@ -1139,7 +1140,6 @@ fn window_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<Valu
     crate::plugin_windows::command(app, id, p)
         .or_else(|| crate::video_window::command(app, id, p))
         .or_else(|| crate::panels::keyboard_shortcuts::command(app, id, p))
-        .or_else(|| (id == "ui.shortcut").then(|| crate::keymap::command(app, p)))
         .or_else(|| (id == "ui.src_quality").then(|| src_quality_command(app, p)))
 }
 
@@ -1614,7 +1614,7 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
                 match serde_json::from_value::<crate::UiState>(cur) {
                     Ok(mut ns) => {
                         if let Err(error) = validate_ui(&ns)
-                            .and_then(|()| crate::panels::keyboard_shortcuts::check_state(app, &mut ns, p.get("shortcuts").is_some()))
+                            .and_then(|()| crate::panels::keyboard_shortcuts::check_state(app, &mut ns, p))
                             .and_then(|()| check_src_quality(&ns, p))
                         {
                             return Some(Err(error));
@@ -1642,7 +1642,7 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
                         let palette = (app.ui.color_palette_hold, app.ui.color_palette_held, app.ui.color_palette_target, app.ui.color_palette_item);
                         // Not a setting, so not in `cur`: the command whose error the status line shows.
                         let status_error = app.ui.status_error.take();
-                        crate::panels::keyboard_shortcuts::put_state(app, ns, p.get("shortcuts").is_some());
+                        crate::panels::keyboard_shortcuts::put_state(app, ns, p);
                         app.ui.status_error = status_error;
                         #[cfg(any(unix, windows))]
                         {

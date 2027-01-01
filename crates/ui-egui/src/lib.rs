@@ -135,9 +135,11 @@ pub struct UiState {
     pub recent_sessions: Vec<String>,
     /// The shortcuts the person changed, by command id (see `keymap`).
     pub shortcuts: keymap::Rebinds,
+    /// The named sets of shortcuts the person keeps, and the one in use (see `keymap::sets`).
+    pub shortcut_sets: keymap::Sets,
     /// While the Keyboard Shortcuts dialog is open: what Cancel there goes back to. Not saved.
     #[serde(skip)]
-    pub shortcut_edit: Option<keymap::Rebinds>,
+    pub shortcut_edit: Option<keymap::Before>,
     pub docking: docking::Workspace,
     #[serde(default = "docking::mix_default")]
     pub mix_docking: docking::Workspace,
@@ -382,6 +384,7 @@ impl Default for UiState {
         UiState {
             recent_sessions: Vec::new(),
             shortcuts: keymap::Rebinds::default(),
+            shortcut_sets: keymap::Sets::default(),
             shortcut_edit: None,
             docking: docking::edit_default(),
             mix_docking: docking::mix_default(),
