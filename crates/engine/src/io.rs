@@ -2807,8 +2807,9 @@ fn may_send_while_muted(s: &Session, t: &soundcraft_model::Track, start: Samples
 
 /// Whether the main mix of `s`, in time with `alignment`, plays anything at all over `r`. Renders it up to the first
 /// sound. A part that can't be read plays as silence, so silence with a failed read is an error, which names `stem`.
-/// Silence for want of a missing file or of a plugin that could not be loaded or dropped out is noted in `out`, as there is no stem to name
-/// them with.
+/// Silence for want of a missing file or of a plugin that could not be loaded, dropped out or made no sound of its
+/// notes is noted in `out`, as there is no stem to name them with. Such an instrument gets a second try, as in
+/// [`Bounce::again`].
 fn plays_sound(
     s: &Session,
     r: Range,
@@ -2818,10 +2819,24 @@ fn plays_sound(
     out: &mut Stems,
 ) -> Result<bool> {
     let before = soundcraft_mix::read_failures_by_source(s);
+    let sounds = |render: &mut soundcraft_mix::RangeRender| {
+        render.set_alignment(alignment.clone());
+        while let Some((block, n)) = render.next_block(s) {
+            if block.iter().any(|c| c.iter().take(n).any(|v| *v != 0.0)) {
+                return true;
+            }
+        }
+        false
+    };
     let mut render = soundcraft_mix::RangeRender::new(s, None, r, 1024);
-    render.set_alignment(alignment);
-    while let Some((block, n)) = render.next_block(s) {
-        if block.iter().any(|c| c.iter().take(n).any(|v| *v != 0.0)) {
+    if sounds(&mut render) {
+        return Ok(true);
+    }
+    let silent = render.silent_instruments(s);
+    if !silent.is_empty() && soundcraft_vst3_host::main_loop_stands_still() {
+        let mut again = soundcraft_mix::RangeRender::new(s, None, r, 1024);
+        again.run_main_loop();
+        if sounds(&mut again) {
             return Ok(true);
         }
     }
@@ -2830,6 +2845,7 @@ fn plays_sound(
     }
     note_failed_plugins(&mut out.failed_plugins, s, &render.failed_plugins(s));
     note_missing_plugins(&mut out.missing_plugins, s, &render.missing_plugins(s));
+    out.silent_instruments.extend(silent_instruments(s, &silent));
     let heard = render.tracks_heard(s);
     out.note_missing_audio(missing_audio(s, &heard, r));
     out.left_out.extend(switched_off.iter().filter(|(track, _)| heard.contains(track)).map(|(_, name)| name.clone()));

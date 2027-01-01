@@ -6,7 +6,7 @@ mod common;
 
 use serde_json::{Value, json};
 use soundcraft_engine::Engine;
-use soundcraft_model::{ChannelFormat, Clip, Insert, TrackKind};
+use soundcraft_model::{ChannelFormat, Clip, Insert, Route, SendSlot, TrackKind};
 
 /// A session with a track for each of the instruments, with a note from the start on.
 fn session(instruments: &[&str]) -> Engine {
@@ -74,6 +74,23 @@ fn main() {
     let files = reply["files"].as_array().unwrap();
     assert!(silent(&reply).is_empty() && files.len() == 2, "{reply}");
     assert!(files.iter().all(|f| plays_throughout(f.as_str().unwrap().as_ref())), "{reply}");
+
+    // So is that of a muted track, which has one only when its send is heard.
+    for one in ["Late", "Shy"] {
+        let mut sends = session(&[one]);
+        let s = sends.session_mut();
+        let bus = s.add_bus("Verb", ChannelFormat::Stereo);
+        let aux = s.add_track(TrackKind::Aux, ChannelFormat::Stereo, Some("Verb"));
+        s.track_mut(aux).unwrap().mixer.input = Route::Bus(bus);
+        let t = s.tracks[0].id;
+        let mixer = &mut s.track_mut(t).unwrap().mixer;
+        mixer.mute = true;
+        mixer.sends[0] = Some(SendSlot { level_db: 0.0, pre_fader: true, ..SendSlot::new(Route::Bus(bus)) });
+        let reply = sends.execute("file.bounce_stems", &json!({"dir": dir.path().join(one), "end": 48_000})).unwrap();
+        let files = reply["files"].as_array().unwrap();
+        assert!(silent(&reply).is_empty() && files.len() == 1, "{one}: {reply}");
+        assert!(plays_throughout(files[0].as_str().unwrap().as_ref()), "{one}: {reply}");
+    }
 
     // A plugin that is switched off is named also when the second try is the one that is kept.
     use soundcraft_dsp::plugin_activity::{Action, Note, hold};
