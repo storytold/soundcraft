@@ -23,4 +23,4 @@ placeholder (and its format spec) exactly, keep a trailing `…` in menu items, 
 
 The Polish (`pl`) locale in `crates/ui-egui/locales/pl/mod.rs` is likewise original wording
 from SoundCraft's English source and reference menus, AI-assisted (OpenAI ChatGPT), licensed MIT
-OR Apache-2.0, reviewed by the contributor, a native Polish speaker. It is intentionally a partial UI catalog.
+OR Apache-2.0, with the original 1,662 entries reviewed by the contributor, a native Polish speaker. The later Russian language-selector label in the Polish catalog was AI-assisted and has not been separately reviewed by a native speaker. It is intentionally a partial UI catalog.
