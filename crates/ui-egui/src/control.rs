@@ -735,6 +735,7 @@ fn handle(app: &mut SoundApp, ctx: &egui::Context, req: &ControlRequest) -> Opti
                 Some(id) if let Some(why) = crate::menus::unavailable(&id, path) => err(why),
                 // Refused while a take records: the caller is told, not given the receipt of a dispatch.
                 Some(id) if let Some(why) = crate::menus::refuse_while_recording(app, &id) => err(why),
+                Some(id) if crate::work::refuses(app, &id) => err(app.ui.status.clone()),
                 Some(id) => {
                     if let Some(result) = crate::bounce::publication_command(app, &id) {
                         return Some(match result {
@@ -751,7 +752,8 @@ fn handle(app: &mut SoundApp, ctx: &egui::Context, req: &ControlRequest) -> Opti
                             return Some(err(message));
                         }
                     } else {
-                        crate::menus::invoke_menu(app, &id, path);
+                        // The answer comes when the command is done, as every other control call's does.
+                        crate::work::at_once(app, |app| crate::menus::invoke_menu(app, &id, path));
                     }
                     ok(json!({"invoked": id, "dialog": app.dialogs.open_name()}))
                 }
@@ -849,6 +851,7 @@ fn handle(app: &mut SoundApp, ctx: &egui::Context, req: &ControlRequest) -> Opti
             if crate::bounce::refuse_during_publication(app) {
                 err(app.ui.status.clone())
             } else {
+                crate::work::cancel(app);
                 app.request_quit();
                 ok(quit_unasked(app, p, json!({})))
             }
@@ -863,6 +866,10 @@ fn handle(app: &mut SoundApp, ctx: &egui::Context, req: &ControlRequest) -> Opti
 fn quit_unasked(app: &mut SoundApp, params: &Value, mut reply: Value) -> Value {
     let discard = params.get("discard").and_then(Value::as_bool) == Some(true);
     app.quit_keeps_work = !discard;
+    if !discard || app.recovery_retention == crate::RecoveryRetention::UnsavedCommand {
+        // A plugin's change that couldn't be read may be readable by now, so the reply counts it.
+        app.retry_unstored_plugins();
+    }
     // A take, and work a command recovered, stay whatever the request says (`close_autosave`).
     let take = app.take_at_quit || app.engine.transport.recording || app.take_plan.is_some();
     let keep = take || ((!discard || app.recovery_retention == crate::RecoveryRetention::UnsavedCommand) && app.has_unsaved_changes());

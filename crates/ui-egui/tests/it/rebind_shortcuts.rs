@@ -5,7 +5,7 @@ use egui::accesskit::Role;
 use egui::os::OperatingSystem;
 use egui::{Key, Modifiers, vec2};
 use egui_kittest::Harness;
-use egui_kittest::kittest::Queryable as _;
+use egui_kittest::kittest::{NodeT as _, Queryable as _};
 use serde_json::json;
 use soundcraft_engine::file_access::AutomationRoots;
 use soundcraft_ui_egui::control::AgentScope;
@@ -888,14 +888,8 @@ fn tooltips_name_the_keys_a_command_has_now() {
     let mut h = harness(demo());
     h.ctx.set_os(OperatingSystem::Mac);
     h.run_steps(3);
-    for name in [
-        "New Tracks… (Cmd+Shift+N)",
-        "New Group… (Cmd+G)",
-        "Zoom in (Cmd+])",
-        "Zoom Toggle (E)",
-        "Loop Playback (Cmd+Shift+L)",
-        "Return to Zero (Home)",
-    ] {
+    for name in ["New Tracks… (Cmd+Shift+N)", "New Group… (Cmd+G)", "Zoom in (Cmd+])", "Zoom Toggle (E)", "Go to End (End)", "Return to Zero (Home)"]
+    {
         assert!(has(&h, name), "{name}");
     }
 
@@ -904,14 +898,13 @@ fn tooltips_name_the_keys_a_command_has_now() {
         ("track.new", json!("Cmd+G")),
         ("view.zoom_in", json!("Cmd+Alt+K")),
         ("view.zoom_toggle", json!("Cmd+Alt+J")),
-        ("options.loop_playback", json!(null)),
+        ("transport.go_to_end", json!(null)),
         ("transport.rtz", json!("Shift+Home")),
     ] {
         h.state_mut().run("ui.shortcut", json!({"command": command, "shortcut": shortcut})).unwrap();
     }
     h.run_steps(3);
-    for name in
-        ["New Tracks… (Cmd+G)", "New Group…", "Zoom in (Cmd+Alt+K)", "Zoom Toggle (Cmd+Alt+J)", "Loop Playback", "Return to Zero (Shift+Home)"]
+    for name in ["New Tracks… (Cmd+G)", "New Group…", "Zoom in (Cmd+Alt+K)", "Zoom Toggle (Cmd+Alt+J)", "Go to End", "Return to Zero (Shift+Home)"]
     {
         assert!(has(&h, name), "{name}");
     }
@@ -931,9 +924,12 @@ fn the_tooltip_of_a_tool_does_not_name_a_key_that_was_given_away() {
         h.state_mut().run("ui.shortcut", json!({"command": command, "shortcut": key})).unwrap();
     }
     h.run_steps(3);
-    for name in ["Grabber", "Selector (F7)", "Smart Tool", "Waveform zoom in"] {
+    for name in ["Grabber", "Selector (F7)", "Waveform zoom in"] {
         assert!(has(&h, name), "{name}");
     }
+    // Smart Tool's name never has keys: its tooltip is its description.
+    let smart = h.get_by_role_and_label(Role::Button, "Smart Tool").accesskit_node().description();
+    assert_eq!(smart.as_deref(), Some("Smart Tool"));
 }
 
 /// F12 records as well as Cmd+Space, and is named with it until it is given to another command.

@@ -1,6 +1,7 @@
 #[cfg(test)]
 use super::import::add_source;
 use super::{Arc, AtomicBool, Clip, EngineError, Ordering, Range, Result, Samples, Session, TrackId};
+use soundcraft_dsp::follow::part;
 
 /// Limit a range used for rendering to the track's material (plus a second), so a huge
 /// selection never renders hours of silence.
@@ -17,8 +18,10 @@ pub fn transients_in(s: &Session, t: TrackId, r: Range, sens: f32) -> Result<Vec
     let r = if r.is_empty() { Range::new(0, s.content_end()) } else { r };
     let r = bounded_to_track(s, t, r);
     let label = s.track(t).map_or("", |x| x.name.as_str());
-    let audio = super::render_track_checked(s, t, r, label, soundcraft_mix::render_clips)?;
-    Ok(soundcraft_dsp::offline::detect_transients(&audio, s.sample_rate.as_f64() as f32, sens).into_iter().map(|i| r.start + i as i64).collect())
+    let audio = part(0.0, 0.4, || super::render_clips_whole(s, t, r, label))?;
+    let hits = part(0.4, 1.0, || soundcraft_dsp::offline::detect_transients(&audio, s.sample_rate.as_f64() as f32, sens));
+    super::go_on(1, 1)?;
+    Ok(hits.into_iter().map(|i| r.start + i as i64).collect())
 }
 
 /// What Strip Silence does with the clips inside the selection once it has found the silence.
@@ -283,7 +286,8 @@ fn non_silent(
             }
             let end = at.saturating_add(window).min(x.end);
             // An unreadable streamed source would scan as silence and have its audio stripped.
-            scan.push(&super::render_track_checked(s, t, Range::new(at, end), &tr.name, soundcraft_mix::render_clips)?);
+            let place = |at: Samples| (at - r.start) as f32 / r.len() as f32;
+            scan.push(&part(place(at), place(end), || super::render_clips_whole(s, t, Range::new(at, end), &tr.name))?);
             at = end;
         }
         // Unpadded: the pad is added below, over the whole selection.
@@ -344,6 +348,27 @@ mod strip_tests {
         let id = s.new_clip_id();
         crate::edit::place_clip(s, t, Clip::audio(id, "tone gap tone", src, 0, 0, 144_000));
         (e, t)
+    }
+
+    /// Separate At Transients leaves a time- or edit-locked clip whole and counts it once, however
+    /// many transients fall inside it.
+    #[test]
+    fn separate_at_transients_reports_a_locked_clip_it_leaves_whole() {
+        for lock in [None, Some("clip.time_lock"), Some("clip.edit_lock")] {
+            let (mut e, t) = tone_gap_tone();
+            let clip = e.session().track(t).unwrap().clips()[0].id.0;
+            if let Some(lock) = lock {
+                e.execute(lock, &json!({"clips": [clip]})).unwrap();
+            }
+            let r = e.execute("edit.separate_at_transients", &json!({"tracks": [t.0], "start": 0, "end": 144_000})).unwrap();
+            let n = e.session().track(t).unwrap().clips().len();
+            if lock.is_some() {
+                assert_eq!((r["separated"].as_u64(), r["skipped_locked"].as_u64(), n), (Some(0), Some(1), 1), "{lock:?}: {r}");
+            } else {
+                assert!(r["separated"].as_u64().unwrap() >= 1 && n > 1, "unlocked control: {r}");
+                assert_eq!(r["skipped_locked"].as_u64(), Some(0), "{r}");
+            }
+        }
     }
 
     fn strip_mode(mode: &str) -> (Value, Vec<(Samples, Samples)>) {

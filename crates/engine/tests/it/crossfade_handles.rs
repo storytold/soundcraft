@@ -3,7 +3,8 @@
 
 use serde_json::json;
 use soundcraft_engine::Engine;
-use soundcraft_model::{Clip, ClipId, Source, SourceId, TrackId};
+use soundcraft_midi::{CtrlEvent, CtrlKind, Note, Sequence};
+use soundcraft_model::{Clip, ClipContent, ClipId, Source, SourceId, TrackId};
 
 fn source(id: u64, frames: u64) -> Source {
     Source {
@@ -228,6 +229,95 @@ fn a_fast_clip_whose_file_ends_inside_a_sample_s_span_counts_that_sample_as_hand
     assert!(last_frame(&ca) < 1001, "A reads past its file: {ca:?}");
 }
 
+/// #3777: Create Fades once more, with another shape or another selection, keeps both clips fading over one span.
+#[test]
+fn creating_a_crossfade_again_keeps_both_fades_on_one_span() {
+    for (a_after, b_before, first) in [(500, 0, (1000, 1100)), (0, 500, (900, 1000)), (500, 500, (900, 1100))] {
+        let (mut e, t, ids) = butted(a_after, b_before);
+        let mut create = |start: i64, end: i64, shape: &str| {
+            let r = e.execute("edit.fades_create", &json!({"tracks": [t.0], "start": start, "end": end, "shape": shape})).unwrap();
+            let clip = |id| e.session().find_clip(id).unwrap().1;
+            assert_eq!(clip(ids[0]).fade_out.shape, clip(ids[1]).fade_in.shape);
+            assert_eq!(r["fades"], 1, "one crossfade: {r}");
+            (fade_spans(&e, ids), r["shortened"].as_u64().unwrap())
+        };
+        let short = u64::from(a_after == 0 || b_before == 0);
+        assert_eq!(create(900, 1100, "linear"), ((first, first), short));
+        assert_eq!(create(900, 1100, "s-curve"), ((first, first), short), "the same selection");
+        assert_eq!(create(first.0, first.1, "linear"), ((first, first), 0), "just the crossfade");
+        // A wider selection makes it longer where there is audio.
+        let wide = (if b_before > 0 { 800 } else { 1000 }, if a_after > 0 { 1300 } else { 1000 });
+        assert_eq!(create(800, 1300, "linear"), ((wide, wide), short), "a wider selection");
+        for id in ids {
+            let c = e.session().find_clip(id).unwrap().1;
+            assert!(c.source_offset() >= 0 && last_frame(c) < 2000, "inside its file: {c:?}");
+        }
+        assert_eq!((span(&e, ids[0]).0, span(&e, ids[1]).1), (0, 2000), "the outer edges stay");
+    }
+}
+
+/// Also where the crossfade takes up the whole of the second clip, so both end together.
+#[test]
+fn a_crossfade_over_the_whole_second_clip_can_be_made_again() {
+    let (mut e, t, ids) = butted(1000, 0);
+    for shape in ["linear", "s-curve"] {
+        e.execute("edit.fades_create", &json!({"tracks": [t.0], "start": 900, "end": 2000, "shape": shape})).unwrap();
+        assert_eq!(fade_spans(&e, ids), ((1000, 2000), (1000, 2000)), "{shape}");
+    }
+}
+
+/// Whole clips selected in a row, to give their crossfades another shape: each keeps its length.
+#[test]
+fn a_selection_of_whole_clips_changes_only_the_shape_of_their_crossfades() {
+    let (mut e, t, ids) = row(&[(0, 1000), (1000, 2000), (2000, 3000)]);
+    let mut create = |start: i64, end: i64, shape: &str| {
+        e.execute("edit.fades_create", &json!({"tracks": [t.0], "start": start, "end": end, "shape": shape})).unwrap();
+        let clip = |id| e.session().find_clip(id).unwrap().1;
+        assert_eq!(clip(ids[0]).fade_out.shape, clip(ids[1]).fade_in.shape);
+        ([fade_spans(&e, [ids[0], ids[1]]), fade_spans(&e, [ids[1], ids[2]])], clip(ids[2]).fade_in.shape)
+    };
+    create(990, 1010, "linear");
+    let (made, linear) = create(1990, 2010, "linear");
+    let (again, curved) = create(0, 3000, "s-curve");
+    assert_eq!(again, made);
+    assert_ne!(curved, linear);
+    // One that begins inside the first clip makes the first crossfade longer, and leaves the second.
+    let (longer, _) = create(900, 3000, "linear");
+    assert!(longer[0].0.0 < made[0].0.0 && longer[0].0.1 == made[0].0.1, "{longer:?}");
+    assert_eq!(longer[1], made[1]);
+}
+
+/// Fade to Start is about one clip: the crossfade at its start isn't made longer.
+#[test]
+fn fade_to_start_does_not_extend_the_clip_before() {
+    let (mut e, t, [a, b]) = butted(500, 0);
+    e.execute("edit.fades_create", &json!({"tracks": [t.0], "start": 900, "end": 1100})).unwrap();
+    let s = e.session_mut();
+    s.edit.selected_tracks = vec![t];
+    s.edit.selection = soundcraft_time::Range::new(1300, 1400);
+    e.execute("edit.fade_to_start", &json!({})).unwrap();
+    assert_eq!((span(&e, a), span(&e, b)), ((0, 1100), (1000, 2000)));
+    assert_eq!(e.session().find_clip(b).unwrap().1.fade_in.len, 300);
+}
+
+/// A clip that lies on top of a longer one is no neighbour to crossfade with.
+#[test]
+fn a_clip_inside_another_gets_no_crossfade() {
+    let (mut e, t, ids) = row(&[(0, 10_000), (4_000, 6_000)]);
+    let before = ids.iter().map(|id| span(&e, *id)).collect::<Vec<_>>();
+    let _ = e.execute("edit.fades_create", &json!({"tracks": [t.0], "start": 3_000, "end": 10_000}));
+    assert_eq!(ids.iter().map(|id| span(&e, *id)).collect::<Vec<_>>(), before);
+    // Both end together, each with a short fade of its own: no crossfade either.
+    let (mut e, t, ids) = row(&[(0, 10_000), (4_000, 10_000)]);
+    for (id, out) in [(ids[0], true), (ids[1], false)] {
+        let c = e.session_mut().track_mut(t).and_then(|t| t.playlist_mut()).unwrap().clips.iter_mut().find(|c| c.id == id).unwrap();
+        if out { c.fade_out.len = 500 } else { c.fade_in.len = 500 }
+    }
+    let _ = e.execute("edit.fades_create", &json!({"tracks": [t.0], "start": 0, "end": 10_000}));
+    let clip = |id| e.session().find_clip(id).unwrap().1;
+    assert_eq!((clip(ids[0]).fade_out.len, clip(ids[1]).fade_in.len), (500, 500));
+}
+
 /// The later clip has the lower id, as when a clip is pasted in front of one that was there.
 fn pasted_in_front() -> (Engine, TrackId, [ClipId; 2]) {
     let (mut e, t, [low, high]) = butted(1000, 1000);
@@ -380,4 +470,35 @@ fn a_crossfade_whose_clips_end_together_can_be_deleted() {
     assert_eq!((span(&e, ids[0]), span(&e, ids[1])), ((0, 20_000), (8_000, 20_000)));
     delete_all_fades(&mut e, t);
     assert_eq!((span(&e, ids[0]), span(&e, ids[1])), ((0, 14_000), (14_000, 20_000)));
+}
+
+/// Two MIDI clips that overlap: the later one gives up its first half of the overlap, and what it still plays stays put.
+#[test]
+fn deleting_fades_leaves_midi_notes_where_they_play() {
+    let mut e = Engine::default();
+    let t = TrackId(e.execute("track.new", &json!({"count": 1, "kind": "midi"})).unwrap()["tracks"][0].as_u64().unwrap());
+    let note = |start| Note { pitch: 60, velocity: 90, release_velocity: 64, channel: 0, start, length: 100 };
+    let pedal = |tick| CtrlEvent { tick, channel: 0, kind: CtrlKind::Cc(64), value: 127 };
+    let s = e.session_mut();
+    // A tick is 25 samples at 48 kHz and 120 BPM.
+    let samples = |ticks: i64| ticks * 25;
+    let (start, middle, end, last) = (samples(960), samples(1920), samples(2880), samples(7680));
+    let sequence = Sequence { notes: vec![note(480), note(1440), note(3840)], ctrls: vec![pedal(1440)], ..Default::default() };
+    let (a, b) = (s.new_clip_id(), s.new_clip_id());
+    s.track_mut(t).and_then(|t| t.playlist_mut()).unwrap().clips =
+        vec![Clip::midi(a, "a", 0, end, Sequence::default()), Clip::midi(b, "b", start, last - start, sequence)];
+    // Where the later clip's notes and pedal play in the session.
+    let plays = |e: &Engine| {
+        let s = e.session();
+        let clip = s.find_clip(b).unwrap().1;
+        let from = s.tempo.samples_to_ticks(clip.start, s.sample_rate);
+        let ClipContent::Midi { sequence } = &clip.content else { panic!("not MIDI") };
+        (sequence.notes.iter().map(|n| from + n.start).collect::<Vec<_>>(), sequence.ctrls.iter().map(|c| from + c.tick).collect::<Vec<_>>())
+    };
+    let before = plays(&e);
+    delete_all_fades(&mut e, t);
+    assert_eq!((span(&e, a), span(&e, b)), ((0, middle), (middle, last)));
+    assert_eq!(plays(&e), (before.0[1..].to_vec(), before.1.clone()));
+    e.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(plays(&e), before);
 }

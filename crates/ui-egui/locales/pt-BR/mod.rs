@@ -105,6 +105,8 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Columns beside the track headers: inserts, sends, I/O…" => "Colunas ao lado dos cabeçalhos das faixas: inserts, envios, E/S…",
         "Composer" => "Compositor",
         "Create" => "Criar",
+        "Create 1 new" => "Criar 1 nova",
+        "Create next to current track" => "Criar ao lado da faixa atual",
         "Curve" => "Curva",
         "Delay (ticks)" => "Atraso (ticks)",
         "Delay compensation" => "Compensação de atraso",
@@ -184,6 +186,7 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "new" => "novo",
         "New Bus" => "Novo bus",
         "new bus..." => "novo bus...",
+        "new track..." => "nova faixa...",
         "new mono bus" => "novo bus mono",
         "new stereo bus" => "novo bus estéreo",
         "New Configuration…" => "Nova configuração…",
@@ -1259,6 +1262,7 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         "New Memory Location" => "Nova localização de memória",
         "New Session" => "Nova sessão",
         "New Tracks" => "Novas faixas",
+        "New Track" => "Nova faixa",
         "New Tracks…" => "Novas faixas…",
         "Nudge Clip Gain Down" => "Reduzir ganho do clipe por deslocamento",
         "Nudge Clip Gain Up" => "Aumentar ganho do clipe por deslocamento",
@@ -1421,6 +1425,12 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         "GRID" => "GRADE",
         "GROUPS" => "GRUPOS",
         "Hide" => "Ocultar",
+        "Hide Others" => "Ocultar outros",
+        "Hide SoundCraft" => "Ocultar SoundCraft",
+        "Quit SoundCraft" => "Sair do SoundCraft",
+        "Services" => "Serviços",
+        "Settings..." => "Configurações...",
+        "Show All" => "Mostrar tudo",
         "INSERTS A-E" => "INSERÇÕES A-E",
         "INSERTS F-J" => "INSERÇÕES F-J",
         "INSTRUMENT" => "INSTRUMENTO",
@@ -2219,6 +2229,12 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         "HPF Slope" => "Inclinação do HPF",
         "LPF Slope" => "Inclinação do LPF",
         "Punch Recording" => "Gravação punch",
+        "Punch Recording is off: Record during playback does not punch in audio tracks. Turn on Options › Punch Recording, or record from a selection." => {
+            "Gravação punch desligada: Gravar durante a reprodução não faz punch nas faixas de áudio. Ative Opções › Gravação punch ou grave a partir de uma seleção."
+        }
+        "Punch Recording is off: only the MIDI tracks punch in. Turn on Options › Punch Recording to punch in audio tracks too." => {
+            "Gravação punch desligada: só as faixas MIDI entram em punch. Ative Opções › Gravação punch para fazer punch também nas faixas de áudio."
+        }
         "Shift (seconds)" => "Deslocamento (segundos)",
         "Store Plugin State" => "Armazenar estado do plugin",
         "Tempo Sync" => "Sincronia de andamento",
