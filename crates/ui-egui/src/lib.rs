@@ -1031,7 +1031,7 @@ pub struct SoundApp {
     midi_take_lost: u64,
     /// What the current pass has recorded so far, as the Edit window draws it.
     midi_preview: app::MidiPreview,
-    /// Per-track routes and the recording filter captured when this pass started.
+    /// Per-track routes, MIDI outputs and the recording filter captured when this pass started.
     midi_take_inputs: Vec<soundcraft_engine::io::MidiRecordInput>,
     /// The MIDI takes of the current pass that start or end during it: a track put in or taken
     /// out of record, or given another input.
@@ -1378,6 +1378,10 @@ pub struct SoundApp {
     sim: Option<(Samples, Option<Samples>, Option<Range>)>,
     /// When Record last found nothing to record on, and why: the Record buttons show it for a moment.
     record_hint: Option<(f64, &'static str)>,
+    /// When a lost device last cancelled Record Ready (uptime), and what was lost: the other side of
+    /// the same device, lost a moment later, adds itself to that message instead of replacing it.
+    /// Cleared when the transport starts or the devices reopen.
+    record_ready_lost: Option<(f64, String)>,
     pub quit_requested: bool,
     /// A take was still recording, or in its punch tail, when Quit was asked for: it stays in the
     /// autosave also when its tail ends, and the take is placed, before the window closes.

@@ -306,10 +306,15 @@ pub(crate) fn publication_command(app: &mut SoundApp, id: &str) -> Option<Result
     // Refuse a new recording request while rendering, before it can enter the transport queue.
     // A request already in the queue is still protected by the check in `step`.
     if id == "transport.record" && under_way(app) {
-        app.ui.say(crate::localization::text("Finish or cancel the bounce before recording").to_owned());
+        app.ui.say(before_recording().to_owned());
         return Some(Err(app.ui.status.clone()));
     }
     None
+}
+
+/// Why nothing records while a bounce is under way.
+pub(crate) fn before_recording() -> &'static str {
+    crate::localization::text("Finish or cancel the bounce before recording")
 }
 
 /// The name of the plugin a bounce that hasn't begun to render waits for.

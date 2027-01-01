@@ -6,8 +6,8 @@ MIDI clips.
 **Where it works.** Linux (ALSA sequencer), macOS (CoreMIDI) and Windows (WinMM).
 See [MIDI input verification](#midi-input-verification) for which paths were tested.
 There is no MIDI input on FreeBSD or in the web version. To play external synths from MIDI
-and instrument tracks, see [midi-output.md](midi-output.md). MIDI Thru to external gear, MIDI
-clock, and loop or merge recording are not there yet (see [gaps.md](gaps.md), G-02).
+and instrument tracks, or live from a keyboard (MIDI Thru), see [midi-output.md](midi-output.md).
+MIDI clock and loop or merge recording are not there yet (see [gaps.md](gaps.md), G-02).
 
 ## 1. Switch a device on
 
@@ -77,7 +77,10 @@ input it is plugged into on an audio track and switch that track's input monitor
 ## 3. Play
 
 Record-enable the track (its **R** button) or switch its input monitor on. The keyboard now plays
-the track's instrument, with the transport stopped or running.
+the track's instrument, and its MIDI output if it has one (MIDI Thru, see
+[midi-output.md](midi-output.md#5-midi-thru-playing-the-synth-from-a-keyboard)), with the
+transport stopped or running. **Options › MIDI Thru** (on by default) switches this off for every
+track; recording goes on regardless.
 
 - Notes, the sustain pedal, the other controllers, pitch bend, aftertouch and program changes
   reach the instrument.
@@ -102,8 +105,12 @@ stays a separate input; the track input menu then lists the window as *MIDI Keyb
 
 ## 4. Record
 
-Record-enable one or more MIDI or instrument tracks and record as usual (**Record**, then
-**Play**). No audio input is needed for a pass that records MIDI only.
+Record-enable one or more MIDI or instrument tracks and record as usual: **Record** arms the
+transport (Record Ready: the button flashes and nothing moves), then **Play** or Space starts the
+pass; Record again or Stop disarms. Play Edit and Play Timeline turn Record Ready off and only
+play. Half-Speed is refused in Record Ready, since a pass cannot record at half speed yet: Record
+Ready stays on and the status line says so. F12 or Cmd+Space (Ctrl+Space on Windows and Linux)
+record at once. No audio input is needed for a pass that records MIDI only.
 
 When the pass stops, each track that was record-enabled and active when it started gets a MIDI
 clip with what its input received: notes with their velocities, controllers, pitch bend, aftertouch and

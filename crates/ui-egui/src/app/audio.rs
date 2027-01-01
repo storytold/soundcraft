@@ -227,7 +227,7 @@ impl SoundApp {
         let s = self.engine.session();
         self.engine.transport.playing
             || soundcraft_mix::monitors_audio_input(s, self.recorder.is_some())
-            || (self.midi_connected() && self.engine.session().tracks.iter().any(|t| t.kind.is_midi() && soundcraft_mix::midi_thru(t)))
+            || (self.midi_connected() && s.tracks.iter().any(|t| t.kind.is_midi() && soundcraft_mix::midi_thru(s, t)))
     }
 
     /// Puts on record whether audio runs through installed plugins, for the next launch in case one of them ends this
@@ -263,6 +263,8 @@ impl SoundApp {
         // The input reopens on the next record or monitor with the new choice.
         self.recorder = None;
         self.recorder_failed = false;
+        // A loss that cancelled Record Ready was of the devices before.
+        self.record_ready_lost = None;
         self.signal_measured_anew();
         let player = self.reopen_player(false);
         player.locate(at);
@@ -593,6 +595,17 @@ impl SoundApp {
             self.loss_said = (trouble != OutputTrouble::ClockTooSlow).then(|| lost.clone());
             self.with_shown_stop_note(if note_playing { lost } else { self.after_take_notice(lost) })
         };
+        // An armed transport is told apart: Record Ready ends with it. Not for a reset or a slow
+        // clock, which SoundCraft recovers from by itself (a Play meanwhile is refused and says why).
+        let gone = matches!(trouble, OutputTrouble::Gone | OutputTrouble::Stalled | OutputTrouble::Bug);
+        let said = match gone.then(|| self.record_ready_cancelled(true, &cause, then)).flatten() {
+            // What the line says goes once the output runs again, as the loss's own line does.
+            Some(cancelled) => {
+                self.loss_said = Some(cancelled.clone());
+                cancelled
+            }
+            None => said,
+        };
         self.say_audio_problem(said, note_recording);
         if recording {
             self.say_again_once_placed(&cause, Some(then));
@@ -730,6 +743,9 @@ impl SoundApp {
             self.after_take_notice(input_status(false, false, &what, then))
         };
         if device {
+            // As for the output: a lost input ends Record Ready for a pass that takes it in.
+            let gone = reconnect.is_some();
+            let said = gone.then(|| self.record_ready_cancelled(false, &what, then)).flatten().unwrap_or(said);
             self.say_audio_problem(said, recording);
         } else {
             // A disk or writer problem has nothing to do with the devices: it is said as any other line.
@@ -835,6 +851,8 @@ impl SoundApp {
         self.settle_take_tail();
         self.recorder = None;
         self.recorder_failed = false;
+        // A loss that cancelled Record Ready was of the devices before.
+        self.record_ready_lost = None;
         self.signal_measured_anew();
         let player = self.reopen_player(after_reset);
         self.set_player(Some(player));
