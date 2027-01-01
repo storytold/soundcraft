@@ -231,6 +231,7 @@ fn a_built_in_instruments_menu_opens_its_parameters() {
     let keys = engine.session().tracks.iter().find(|t| t.name == "Keys").unwrap().id;
     let app = SoundApp::new(engine, None, Services::default());
     let mut h = Harness::builder()
+        .with_context_setup(soundcraft_ui_egui::framework::install_headless)
         .with_size(vec2(400.0, 400.0))
         .build_ui_state(move |ui, app: &mut SoundApp| soundcraft_ui_egui::mix_window::instrument_menu(app, ui, keys), app);
     h.step();
@@ -263,4 +264,53 @@ fn a_dropped_file_is_announced_in_the_same_pass() {
     assert!(status.contains("loaded into the sampler"), "{status}");
     assert!(h.query_by_role_and_label(Role::Status, &status).is_some(), "{status}");
     std::fs::remove_file(&path).unwrap();
+}
+
+/// Space plays from a focused Load Sample… button without opening the file chooser.
+#[test]
+fn space_with_load_focused_plays_without_opening_the_file_chooser() {
+    let engine = soundcraft_engine::demo::demo_engine();
+    let keys = engine.session().tracks.iter().find(|t| t.name == "Keys").unwrap().id;
+    let services = Services { pick_open: Some(Box::new(|_, _| panic!("Space opened the file chooser"))), ..Services::default() };
+    let mut app = SoundApp::new(engine, None, services);
+    app.run("mix.instrument", json!({"track": keys.0, "plugin": "sampler"})).unwrap();
+    app.ui.plugin_windows.push((keys, soundcraft_mix::INSTRUMENT_SLOT));
+    let mut h =
+        Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(vec2(1600.0, 1000.0)).build_ui_state(
+            |ui, app: &mut SoundApp| {
+                let ctx = ui.ctx().clone();
+                app.logic(&ctx);
+                app.ui(ui);
+            },
+            app,
+        );
+    for _ in 0..6 {
+        step(&mut h);
+    }
+    h.get_by_label("Load Sample…").focus();
+    h.run_steps(2);
+    h.key_press(egui::Key::Space);
+    h.run_steps(3);
+    assert!(h.state().is_playing());
+}
+
+/// Space plays from a focused Clear button without clearing the loaded sample.
+#[test]
+fn space_with_clear_focused_plays_without_clearing_the_sample() {
+    let (mut h, keys) = harness();
+    drop_on_window(&mut h, keys, Dropped { path: PathBuf::from("web drop.wav"), bytes: wav(0.25) });
+    for r in h.state_mut().take_sample_reads() {
+        h.state_mut().load_sample_bytes(&r, r.file.bytes());
+    }
+    for _ in 0..4 {
+        step(&mut h);
+    }
+    let before = instrument(&h, keys).sample;
+    assert!(before.is_some());
+    h.get_by_role_and_label(Role::Button, "Clear").focus();
+    h.run_steps(2);
+    h.key_press(egui::Key::Space);
+    h.run_steps(3);
+    assert!(h.state().is_playing());
+    assert_eq!(instrument(&h, keys).sample, before, "Space must not clear the loaded sample");
 }

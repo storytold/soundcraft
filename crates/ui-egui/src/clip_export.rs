@@ -84,6 +84,7 @@ pub(crate) fn start(app: &mut SoundApp, ctx: &egui::Context, params: &Value) {
     // A punch still in its tail is placed first, so the export holds it (the dialog comes here without
     // `run`, which does the same for the command).
     app.settle_take_tail();
+    app.finish_waiting_pass();
     let export = match app.engine.prepare_clip_export(params) {
         Ok(export) => export,
         Err(e) => {
@@ -220,6 +221,7 @@ mod tests {
         session.edit.tool = Tool::Selector;
         let ctx = egui::Context::default();
         crate::fonts::install(&ctx, false);
+        crate::framework::install_headless(&ctx);
         (ctx, SoundApp::new(Engine::new(session), None, crate::Services::default()), selected, other)
     }
 
@@ -502,7 +504,6 @@ mod tests {
     #[test]
     fn cancel_stops_a_deferred_quit_so_export_completion_leaves_app_open() {
         let (ctx, mut app, selected, _) = test_app();
-        crate::framework::install_headless(&ctx);
         ctx.enable_accesskit();
         let root = scratch("quit-cancel");
         let dir = root.join("export");
@@ -554,7 +555,6 @@ mod tests {
     #[test]
     fn cancel_on_save_path_prompt_stops_a_deferred_quit() {
         let (ctx, mut app, selected, _) = test_app();
-        crate::framework::install_headless(&ctx);
         let root = scratch("quit-cancel-save-as");
         let dir = root.join("export");
         app.run("clip.rename", json!({"clip": selected.0, "name": "Unsaved"})).unwrap();
@@ -591,7 +591,6 @@ mod tests {
         use std::rc::Rc;
 
         let (ctx, mut app, selected, _) = test_app();
-        crate::framework::install_headless(&ctx);
         let root = scratch("quit-no-state");
         let session = app.engine.session_mut();
         let track = session.add_track(TrackKind::Instrument, ChannelFormat::Stereo, Some("Keys"));
@@ -622,7 +621,6 @@ mod tests {
     #[test]
     fn deferred_quit_prompts_for_an_edit_before_the_first_close_callback() {
         let (ctx, mut app, selected, _) = test_app();
-        crate::framework::install_headless(&ctx);
         let root = scratch("quit-edited");
         let dir = root.join("export");
         let (release, gate) = mpsc::channel();
@@ -664,7 +662,6 @@ mod tests {
     fn failed_or_disconnected_export_cancels_deferred_quit() {
         for (disconnect, message) in [(false, "write authority is absent"), (true, "worker stopped unexpectedly")] {
             let (ctx, mut app, selected, _) = test_app();
-            crate::framework::install_headless(&ctx);
             let root = scratch(&format!("quit-failed-{disconnect}"));
             let dir = root.join("export");
             let (release, gate) = mpsc::channel();
@@ -723,7 +720,6 @@ mod tests {
     #[test]
     fn deferred_quit_keeps_an_unchanged_dirty_documents_discard_approval() {
         let (ctx, mut app, selected, _) = test_app();
-        crate::framework::install_headless(&ctx);
         let root = scratch("quit-unchanged");
         let dir = root.join("export");
         app.run("clip.rename", json!({"clip": selected.0, "name": "Unsaved"})).unwrap();
@@ -754,7 +750,6 @@ mod tests {
     #[test]
     fn deferred_quit_prompts_for_an_edited_replacement_with_identical_contents() {
         let (ctx, mut app, selected, _) = test_app();
-        crate::framework::install_headless(&ctx);
         let root = scratch("quit-replaced");
         let dir = root.join("export");
         let replacement = app.engine.session().clone();
@@ -794,7 +789,6 @@ mod tests {
     #[test]
     fn deferred_quit_finishes_a_new_take_before_checking_for_unsaved_changes() {
         let (ctx, mut app, selected, _) = test_app();
-        crate::framework::install_headless(&ctx);
         let root = scratch("quit-recording");
         let dir = root.join("export");
         let (release, gate) = mpsc::channel();
@@ -819,6 +813,7 @@ mod tests {
             rate: 48_000,
             takes: vec![io::Take { track, path: take, channels: 1, bus: false }],
             new_playlists: false,
+            placed: Vec::new(),
         });
         app.engine.transport.position = start + 480;
         app.engine.transport.recording = true;
