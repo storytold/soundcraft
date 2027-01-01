@@ -90,7 +90,7 @@ pub(super) fn eq_strip(app: &mut SoundApp, ui: &mut Ui, at: &ParamAt<'_>, info: 
             skin.wear(p, skin::Window::SingleBand, all);
             skin.screws(p, all);
         }
-        let mut panel = Panel { app, at, info, params, rect: levels, color: t.text, lit: true, skin, left: false };
+        let mut panel = Panel { app, at, info, params, rect: levels, color: t.text, lit: true, skin, left: false, instead: None };
         panel.levels(ui);
         (panel.rect, panel.color) = (single, t.eq_bands[COLOR]);
         panel.single_band(ui, band);
@@ -176,7 +176,7 @@ impl Panel<'_> {
             let face = cell.shrink2(vec2(0.5, 0.0));
             let p = ui.painter();
             let ink = if let Some(skin) = self.skin.filter(|_| hardware) {
-                skin.key(p, face, [on, true], t.text)
+                skin.key(p, (face, CornerRadius::same(2)), [on, true], t.text)
             } else {
                 let fill = match (on, resp.hovered()) {
                     (true, _) => self.color,

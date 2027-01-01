@@ -4,7 +4,7 @@
 //! not wander. Gain computers work in the log domain with smoothed gain reduction.
 
 use crate::biquad::{Biquad, Coeffs, FilterType};
-use crate::params::{Params, lin, log, param_plumbing, toggle};
+use crate::params::{Params, choice, lin, log, param_plumbing, toggle};
 use crate::util::{DelayLine, Smoother, Switch, frames_in, is_silent, ms_to_samples, sane_channels, sane_sr, time_coef};
 use crate::{Category, ParamInfo, Plugin, PluginInfo, Unit, db_to_gain, gain_to_db};
 
@@ -262,14 +262,37 @@ impl Plugin for Compressor {
 
 // ---------------------------------------------------------------------------------------------
 
-static GATE_PARAMS: [ParamInfo; 6] = [
+static GATE_PARAMS: [ParamInfo; 14] = [
     lin("threshold", "Threshold", -80.0, 0.0, -40.0, Unit::Db),
     log("ratio", "Ratio", 1.0, 100.0, 100.0, Unit::Ratio),
     lin("range", "Range", 0.0, 80.0, 80.0, Unit::Db),
     log("attack", "Attack", 0.01, 100.0, 0.5, Unit::Ms),
     lin("hold", "Hold", 0.0, 2000.0, 50.0, Unit::Ms),
     log("release", "Release", 1.0, 4000.0, 100.0, Unit::Ms),
+    toggle("lookahead", "Look-ahead", false),
+    toggle("sc_hf_on", "SC HF", false),
+    choice("sc_hf_type", "SC HF Type", &["Cut", "Band"], 0),
+    log("sc_hf_freq", "SC HF Freq", 20.0, 20000.0, 8000.0, Unit::Hz),
+    toggle("sc_lf_on", "SC LF", false),
+    choice("sc_lf_type", "SC LF Type", &["Cut", "Band"], 0),
+    log("sc_lf_freq", "SC LF Freq", 20.0, 20000.0, 100.0, Unit::Hz),
+    toggle("sc_listen", "SC Listen", false),
 ];
+
+const GATE_LOOKAHEAD_MS: f32 = 5.0;
+const LOOKAHEAD: usize = 6;
+const HF_ON: usize = 7;
+const HF_TYPE: usize = 8;
+const HF_FREQ: usize = 9;
+const LF_ON: usize = 10;
+const LF_TYPE: usize = 11;
+const LF_FREQ: usize = 12;
+const SC_LISTEN: usize = 13;
+/// Width of a side-chain filter set to Band.
+const KEY_BAND_Q: f32 = 1.0;
+/// How long a side-chain filter takes to a new frequency, and how many samples it keeps its shape on the way.
+const KEY_GLIDE_MS: f32 = 20.0;
+const KEY_GLIDE_STEP: usize = 16;
 
 pub static GATE_INFO: PluginInfo = PluginInfo {
     id: "expander_gate",
@@ -281,11 +304,122 @@ pub static GATE_INFO: PluginInfo = PluginInfo {
     audiosuite: true,
 };
 
-/// Downward expander / gate with hold.
+/// How much of a level under its threshold the [`ExpanderGate`] takes away, dB.
+#[inline]
+fn expand_gr(level_db: f32, threshold: f32, ratio: f32, range: f32) -> f32 {
+    if level_db < threshold { ((threshold - level_db) * (ratio - 1.0)).min(range) } else { 0.0 }
+}
+
+/// The level, dB, at which a steady sound of `level_db` leaves the [`ExpanderGate`]. `value` gives the plugin's
+/// parameters by id.
+pub fn gated_level_db(level_db: f32, value: impl Fn(&str) -> f32) -> f32 {
+    level_db - expand_gr(level_db, value("threshold"), value("ratio"), value("range"))
+}
+
+/// One side-chain filter of the gate: off, a cut, or only the band around its frequency. A change of
+/// way is faded and the frequency glides, so it can be listened to: a filter set to a far lower frequency
+/// in one step rings many times louder than the sound.
+struct KeyFilter {
+    cut: FilterType,
+    sr: f32,
+    /// The logarithm of the frequency.
+    freq: Smoother,
+    /// Samples until the filters follow the glide again.
+    keep: usize,
+    /// Nothing played yet: the next frequency counts at once.
+    fresh: bool,
+    /// 0 is off, 1 the cut, 2 the band.
+    way: Switch,
+    /// The cut and the band of every channel.
+    filters: Vec<[Biquad; 2]>,
+}
+
+impl KeyFilter {
+    fn new(cut: FilterType) -> Self {
+        Self { cut, sr: 48_000.0, freq: Smoother::new(0.0), keep: 0, fresh: true, way: Switch::new(), filters: Vec::new() }
+    }
+
+    fn prepare(&mut self, sr: f32, ch: usize) {
+        self.sr = sr;
+        self.way.prepare(sr);
+        self.freq.set_time(KEY_GLIDE_MS, sr);
+        self.filters = vec![[Biquad::default(); 2]; ch];
+    }
+
+    fn set(&mut self, freq: f32) {
+        self.freq.set(freq.ln());
+    }
+
+    fn design(&mut self) {
+        let freq = self.freq.value().exp();
+        let cut = Coeffs::design(self.cut, freq, std::f32::consts::FRAC_1_SQRT_2, 0.0, self.sr);
+        let band = Coeffs::design(FilterType::BandPass, freq, KEY_BAND_Q, 0.0, self.sr);
+        for [a, b] in &mut self.filters {
+            a.coeffs = cut;
+            b.coeffs = band;
+        }
+    }
+
+    fn reset(&mut self) {
+        self.way.reset();
+        self.fresh = true;
+        self.filters.iter_mut().flatten().for_each(Biquad::reset);
+    }
+
+    /// Follows the setting for the next sample of all channels.
+    #[inline]
+    fn follow(&mut self, wanted: usize) {
+        if std::mem::take(&mut self.fresh) || (!self.way.fading() && self.way.to == 0 && self.freq.settling()) {
+            // Unheard, it goes there at once.
+            self.freq.snap();
+            self.design();
+            self.keep = 0;
+        } else if self.freq.settling() {
+            if self.keep == 0 {
+                self.keep = KEY_GLIDE_STEP;
+                if self.freq.is_still_for(KEY_GLIDE_STEP) {
+                    self.freq.snap();
+                } else {
+                    self.freq.advance(KEY_GLIDE_STEP);
+                }
+                self.design();
+            }
+            self.keep -= 1;
+        }
+        if self.way.follow(wanted) && self.way.to > 0 {
+            let entered = self.way.to - 1;
+            self.filters.iter_mut().filter_map(|f| f.get_mut(entered)).for_each(Biquad::reset);
+        }
+    }
+
+    #[inline]
+    fn next(&mut self, c: usize, x: f32) -> f32 {
+        let way = self.way;
+        if !way.fading() && way.to == 0 {
+            return x;
+        }
+        let mut play = |way: usize| match way.checked_sub(1) {
+            Some(i) => self.filters.get_mut(c).and_then(|f| f.get_mut(i)).map_or(0.0, |f| f.process_sample(x)),
+            None => x,
+        };
+        if way.fading() { way.mix(play(way.from), play(way.to)) } else { play(way.to) }
+    }
+}
+
+/// Downward expander / gate with hold, look-ahead and a filtered side-chain.
 pub struct ExpanderGate {
     p: Params,
     sr: f32,
     ch: usize,
+    hf: KeyFilter,
+    lf: KeyFilter,
+    /// The sound, and what the gate listens to, on their way through the look-ahead.
+    delay: Vec<[DelayLine; 2]>,
+    /// The look-ahead when it is on, in samples.
+    look: usize,
+    ahead: Switch,
+    /// Whether Listen is on, faded.
+    listen: Switch,
     env: f32,
     env_rel: f32,
     gr: f32,
@@ -308,6 +442,12 @@ impl ExpanderGate {
             p: Params::new(&GATE_PARAMS),
             sr: 48_000.0,
             ch: 0,
+            hf: KeyFilter::new(FilterType::LowPass),
+            lf: KeyFilter::new(FilterType::HighPass),
+            delay: Vec::new(),
+            look: 0,
+            ahead: Switch::new(),
+            listen: Switch::new(),
             env: 0.0,
             env_rel: 0.0,
             gr: 0.0,
@@ -324,8 +464,16 @@ impl ExpanderGate {
     fn update(&mut self) {
         self.att = time_coef(self.p.v(3), self.sr);
         self.rel = time_coef(self.p.v(5), self.sr);
-        self.hold = ms_to_samples(self.p.v(4), self.sr) as usize;
+        // With look-ahead the sound is late: held that much longer, the gate shuts where it would without.
+        self.hold = ms_to_samples(self.p.v(4), self.sr) as usize + if self.p.on(LOOKAHEAD) { self.look } else { 0 };
         self.env_rel = time_coef(5.0, self.sr);
+        self.hf.set(self.p.v(HF_FREQ));
+        self.lf.set(self.p.v(LF_FREQ));
+    }
+
+    /// The way a side-chain filter is set to: see [`KeyFilter::way`].
+    fn key_way(&self, on: usize, kind: usize) -> usize {
+        if self.p.on(on) { 1 + self.p.choice(kind).min(1) } else { 0 }
     }
 
     /// Returns the gain reduction (dB ≥ 0) for one frame given the linked peak level.
@@ -335,7 +483,7 @@ impl ExpanderGate {
         self.env = level.max(self.env * self.env_rel);
         let ldb = gain_to_db(self.env);
         let thr = self.p.v(0);
-        let mut target = if ldb < thr { ((thr - ldb) * (self.p.v(1) - 1.0)).min(self.p.v(2)) } else { 0.0 };
+        let mut target = expand_gr(ldb, thr, self.p.v(1), self.p.v(2));
         if target <= 0.0 {
             self.hold_left = self.hold;
         } else if target > self.gr && self.hold_left > 0 {
@@ -358,6 +506,18 @@ impl Plugin for ExpanderGate {
     fn prepare(&mut self, sample_rate: f32, _max_block: usize, channels: usize) {
         self.sr = sane_sr(sample_rate);
         self.ch = sane_channels(channels);
+        self.hf.prepare(self.sr, self.ch);
+        self.lf.prepare(self.sr, self.ch);
+        self.look = ms_to_samples(GATE_LOOKAHEAD_MS, self.sr).round() as usize;
+        self.delay = (0..self.ch)
+            .map(|_| {
+                let mut lines = [DelayLine::default(), DelayLine::default()];
+                lines.iter_mut().for_each(|d| d.allocate(self.look + 2));
+                lines
+            })
+            .collect();
+        self.ahead.prepare(self.sr);
+        self.listen.prepare(self.sr);
         self.update();
         self.reset();
     }
@@ -367,27 +527,64 @@ impl Plugin for ExpanderGate {
         self.gr = 0.0;
         self.hold_left = 0;
         self.gr_meter = 0.0;
+        self.resume();
     }
 
-    /// It holds no sound, only its gain.
-    fn resume(&mut self) {}
+    /// It keeps its gain, and drops the sound it holds.
+    fn resume(&mut self) {
+        self.hf.reset();
+        self.lf.reset();
+        self.delay.iter_mut().flatten().for_each(DelayLine::clear);
+        self.ahead.reset();
+        self.listen.reset();
+    }
 
     fn process(&mut self, io: &mut [Vec<f32>], frames: usize) {
         let ch = self.ch.min(io.len());
         let frames = frames_in(io, frames, ch);
+        let (hf, lf) = (self.key_way(HF_ON, HF_TYPE), self.key_way(LF_ON, LF_TYPE));
+        let (ahead, listen) = (usize::from(self.p.on(LOOKAHEAD)), usize::from(self.p.on(SC_LISTEN)));
+        let look = self.look;
         let mut max_gr = 0.0f32;
         for n in 0..frames {
-            let level = io.iter().take(ch).filter_map(|b| b.get(n)).fold(0.0f32, |m, v| m.max(v.abs()));
+            self.hf.follow(hf);
+            self.lf.follow(lf);
+            self.ahead.follow(ahead);
+            self.listen.follow(listen);
+            let mut level = 0.0f32;
+            for (c, b) in io.iter().take(ch).enumerate() {
+                let Some(x) = b.get(n) else { continue };
+                let key = self.lf.next(c, self.hf.next(c, *x));
+                level = level.max(key.abs());
+                if let Some([sound, heard]) = self.delay.get_mut(c) {
+                    sound.push(*x);
+                    heard.push(key);
+                }
+            }
             let gr = self.tick(level);
             max_gr = max_gr.max(gr);
             let g = db_to_gain(-gr);
-            for b in io.iter_mut().take(ch) {
-                if let Some(x) = b.get_mut(n) {
-                    *x *= g;
-                }
+            let (ahead, listen) = (self.ahead, self.listen);
+            for (b, [sound, heard]) in io.iter_mut().zip(&self.delay).take(ch) {
+                let Some(x) = b.get_mut(n) else { continue };
+                // Look-ahead delays what Listen plays too, so it stays in time with the other tracks.
+                let late = |line: &DelayLine| {
+                    let at = |on: usize| line.tap(1 + on * look);
+                    if ahead.fading() { ahead.mix(at(ahead.from), at(ahead.to)) } else { at(ahead.to) }
+                };
+                let pick = |on: usize| if on == 1 { late(heard) } else { late(sound) * g };
+                *x = if listen.fading() { listen.mix(pick(listen.from), pick(listen.to)) } else { pick(listen.to) };
             }
         }
         self.gr_meter = max_gr;
+    }
+
+    fn latency(&self) -> usize {
+        if self.p.on(LOOKAHEAD) { self.look } else { 0 }
+    }
+
+    fn latency_params(&self) -> &'static [&'static str] {
+        &["lookahead"]
     }
 
     fn gain_reduction_db(&self) -> f32 {
@@ -940,6 +1137,41 @@ mod tests {
                 }
                 let drawn = compressed_level_db(level, |id| c.param(id).unwrap());
                 assert!((out - drawn).abs() < 0.2, "limiter {limiter}, {level} dB: {out} against {drawn}");
+            }
+        }
+    }
+
+    /// Rounding can keep the glide short of its end for good: the filters would then be designed anew all the time.
+    #[test]
+    fn a_side_chain_filters_glide_ends() {
+        for (sr, to) in [(44_100.0, 20.0), (48_000.0, 20.0), (48_000.0, 12_345.0), (192_000.0, 300.0)] {
+            let mut f = KeyFilter::new(FilterType::LowPass);
+            f.prepare(sr, 1);
+            f.set(8_000.0);
+            f.follow(1);
+            f.set(to);
+            for _ in 0..sr as usize {
+                f.follow(1);
+            }
+            assert!(!f.freq.settling(), "to {to} Hz at {sr} Hz");
+        }
+    }
+
+    #[test]
+    fn the_gates_drawn_curve_is_what_a_steady_level_comes_out_at() {
+        for (range, ratio) in [(80.0, 2.0), (15.0, 4.0)] {
+            for level in [-55.0f32, -45.0, -40.5, -12.0] {
+                let mut g = ExpanderGate::new();
+                g.prepare(48_000.0, 512, 1);
+                assert!(g.set_param("range", range) && g.set_param("ratio", ratio) && g.set_param("release", 5.0));
+                let mut out = 0.0;
+                for _ in 0..200 {
+                    let mut io = [vec![db_to_gain(level); 512]];
+                    g.process(&mut io, 512);
+                    out = gain_to_db(io[0][511]);
+                }
+                let drawn = gated_level_db(level, |id| g.param(id).unwrap());
+                assert!((out - drawn).abs() < 0.2, "range {range}, {level} dB: {out} against {drawn}");
             }
         }
     }

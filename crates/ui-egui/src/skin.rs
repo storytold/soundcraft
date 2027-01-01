@@ -8,7 +8,7 @@ use craft_theme::Mode;
 use craft_ui::primitives::textures::{
     CachedTexture, LoadFailure, LoaderOptions, Priority, Revision, TextureBudget, TextureLoader, TextureState, TextureStoreOptions,
 };
-use egui::{Align2, Color32, ColorImage, CornerRadius, FontId, Mesh, Painter, Pos2, Rangef, Rect, Shape, Stroke, Ui, Vec2, pos2, vec2};
+use egui::{Align2, Color32, ColorImage, CornerRadius, FontId, Mesh, Painter, Pos2, Rangef, Rect, Shape, Stroke, StrokeKind, Ui, Vec2, pos2, vec2};
 use image::imageops::FilterType;
 use image::{DynamicImage, ImageFormat, RgbImage};
 
@@ -24,7 +24,9 @@ pub(crate) use choice::{command, display_command, display_menu, menu};
 pub(crate) enum Window {
     Dynamics,
     Equalizer,
+    Gate,
     SingleBand,
+    Reverb,
 }
 
 impl Window {
@@ -32,7 +34,8 @@ impl Window {
     fn meter(self) -> Option<&'static Scale> {
         match self {
             Self::Dynamics => Some(&COMPRESSOR),
-            Self::Equalizer | Self::SingleBand => None,
+            Self::Gate => Some(&GATE),
+            Self::Equalizer | Self::SingleBand | Self::Reverb => None,
         }
     }
 
@@ -40,8 +43,10 @@ impl Window {
     fn knobs(self) -> &'static [(f32, bool)] {
         match self {
             Self::Dynamics => &[(14.0, false), (20.0, false), (25.0, false), (25.0, true)],
+            Self::Gate => &[(14.0, false), (25.0, false), (25.0, true)],
             Self::Equalizer => &[(18.0, false), (20.0, false), (22.0, true), (12.0, true), (22.0, false), (12.0, false)],
             Self::SingleBand => &[(25.0, true), (25.0, false), (13.0, true), (18.0, false)],
+            Self::Reverb => &[(15.0, false), (29.0, true)],
         }
     }
 }
@@ -130,16 +135,24 @@ impl Picture {
             (Art::Wear(Window::Equalizer), false, true) => art!("wear-eq-metal-light"),
             (Art::Wear(Window::Equalizer), true, false) => art!("wear-eq-hardware-dark"),
             (Art::Wear(Window::Equalizer), true, true) => art!("wear-eq-hardware-light"),
+            (Art::Wear(Window::Gate), false, false) => art!("wear-gate-metal-dark"),
+            (Art::Wear(Window::Gate), false, true) => art!("wear-gate-metal-light"),
+            (Art::Wear(Window::Gate), true, false) => art!("wear-gate-hardware-dark"),
+            (Art::Wear(Window::Gate), true, true) => art!("wear-gate-hardware-light"),
+            (Art::Wear(Window::SingleBand), false, false) => art!("wear-eq1-metal-dark"),
+            (Art::Wear(Window::SingleBand), false, true) => art!("wear-eq1-metal-light"),
+            (Art::Wear(Window::SingleBand), true, false) => art!("wear-eq1-hardware-dark"),
+            (Art::Wear(Window::SingleBand), true, true) => art!("wear-eq1-hardware-light"),
             (Art::Meter, false, false) => art!("meter-metal-dark"),
             (Art::Meter, false, true) => art!("meter-metal-light"),
             (Art::Meter, true, false) => art!("meter-hardware-dark"),
             (Art::Meter, true, true) => art!("meter-hardware-light"),
             (Art::Glass, false, _) => art!("glass-metal"),
             (Art::Glass, true, _) => art!("glass-hardware"),
-            (Art::Wear(Window::SingleBand), false, false) => art!("wear-eq1-metal-dark"),
-            (Art::Wear(Window::SingleBand), false, true) => art!("wear-eq1-metal-light"),
-            (Art::Wear(Window::SingleBand), true, false) => art!("wear-eq1-hardware-dark"),
-            (Art::Wear(Window::SingleBand), true, true) => art!("wear-eq1-hardware-light"),
+            (Art::Wear(Window::Reverb), false, false) => art!("wear-reverb-metal-dark"),
+            (Art::Wear(Window::Reverb), false, true) => art!("wear-reverb-metal-light"),
+            (Art::Wear(Window::Reverb), true, false) => art!("wear-reverb-hardware-dark"),
+            (Art::Wear(Window::Reverb), true, true) => art!("wear-reverb-hardware-light"),
             (Art::Parts, _, false) => art!("parts-dark"),
             (Art::Parts, _, true) => art!("parts-light"),
             (Art::Knob { cap: true, .. }, false, false) => art!("metal-dark-knob-capped"),
@@ -229,7 +242,7 @@ pub(crate) struct Skin {
     pictures: Vec<(Art, CachedTexture)>,
 }
 
-/// The room for pictures on the graphics card: the window at double scale, with room for a second look.
+/// The room for pictures on the graphics card: two windows at double scale, in one theme.
 const BUDGET: usize = 128 * 1024 * 1024;
 
 /// How many seconds the pictures stay that no window shows any more, for someone who goes back and forth.
@@ -272,7 +285,7 @@ const AMBER: u32 = 0xffc876ff;
 const READING: u32 = 0xeef3f5ff;
 
 /// `color` for the large shapes of the Flat look, where white would glare on the dark panels.
-fn soft(color: Color32) -> Color32 {
+pub(crate) fn soft(color: Color32) -> Color32 {
     if color == Tokens::current().text && !is_light() { hex(0xe2e2e2ff) } else { color }
 }
 
@@ -396,7 +409,7 @@ impl Skin {
     }
 
     /// The light on a painted key or bar: brighter at the top.
-    pub fn sheen(&self, p: &Painter, rect: Rect, radius: f32) {
+    pub fn sheen(&self, p: &Painter, rect: Rect, radius: impl Into<CornerRadius>) {
         if !self.hardware && !self.flat {
             rounded_vgradient(p, rect, radius, Color32::from_white_alpha(44), Color32::from_black_alpha(34));
         }
@@ -468,6 +481,78 @@ impl Skin {
         p.line_segment([spot(at, radius * 0.28), spot(at, radius * 0.94)], Stroke::new(if big { 3.4 } else { 2.6 }, pointer));
     }
 
+    /// The slot of a fader, and the part of it between its start and its cap, lit in `color`.
+    pub fn slot(&self, p: &Painter, slot: Rect, lit: Rect, color: Color32) {
+        p.rect_filled(slot.translate(vec2(0.0, 1.0)), 4.0, self.pick(0xffffff30, 0xffffffd0));
+        rounded_vgradient(p, slot, 3.5, hex(0x020202ff), hex(0x101112ff));
+        if !self.hardware && lit.width().max(lit.height()) > 3.5 {
+            p.rect_filled(lit.expand(1.5), 3.0, color.gamma_multiply(0.3));
+            p.rect_filled(lit, 1.5, color);
+        }
+    }
+
+    /// The cap of a fader in `cap`: metal, or ribbed plastic, with a mark across it. An `upright` fader's is lit from above,
+    /// one that lies down from the left. `raised` while the pointer is on it.
+    pub fn cap(&self, p: &Painter, cap: Rect, upright: bool, raised: bool, color: Color32) {
+        const STOPS: [f32; 7] = [0.0, 0.14, 0.42, 0.5, 0.58, 0.86, 1.0];
+        let tones: [u32; 7] = match (self.hardware, self.light) {
+            (false, false) => [0x8d9094ff, 0xd3d5d8ff, 0xa4a7abff, 0x5e6165ff, 0x8a8d91ff, 0xa9acb0ff, 0x4a4c4fff],
+            (false, true) => [0xc9ccd0ff, 0xffffffff, 0xe0e2e5ff, 0xa0a3a8ff, 0xcfd2d6ff, 0xeceef0ff, 0x8d9095ff],
+            (true, false) => [0x3a3b3dff, 0x55575aff, 0x37383aff, 0x0d0d0eff, 0x2b2c2eff, 0x3c3d40ff, 0x0c0c0dff],
+            (true, true) => [0xe9e6deff, 0xfffdf6ff, 0xe8e4daff, 0xa9a598ff, 0xd7d3c8ff, 0xece8deff, 0x9b978bff],
+        };
+        for (down, blur, alpha) in [(5, 7, if self.light { 112 } else { 176 }), (1, 1, 160)] {
+            p.add(egui::Shadow { offset: [0, down], blur, spread: 0, color: Color32::from_black_alpha(alpha) }.as_shape(cap, 3.0));
+        }
+        p.rect_filled(cap, 3.0, self.pick(0x050505ff, 0x6b6d71ff));
+        let face = cap.shrink(1.0);
+        // A line across the cap, `along` its travel.
+        let across = |along: f32, inset: f32| {
+            if upright {
+                [pos2(face.left() + inset, along), pos2(face.right() - inset, along)]
+            } else {
+                [pos2(along, face.top() + inset), pos2(along, face.bottom() - inset)]
+            }
+        };
+        let travel = if upright { face.y_range() } else { face.x_range() };
+        let mut metal = Mesh::default();
+        for (i, (stop, tone)) in (0u32..).zip(STOPS.into_iter().zip(tones)) {
+            for at in across(egui::lerp(travel.min..=travel.max, stop), 0.0) {
+                metal.colored_vertex(at, crate::widgets::shade(hex(tone), if raised { 0.08 } else { 0.0 }));
+            }
+            if let Some(before) = (2 * i).checked_sub(2) {
+                metal.add_triangle(before, before + 1, before + 2);
+                metal.add_triangle(before + 1, before + 2, before + 3);
+            }
+        }
+        p.add(metal);
+        p.rect_stroke(face, 2.0, Stroke::new(1.0, self.pick(0xffffff1c, 0xffffff66)), StrokeKind::Inside);
+        let line = if self.hardware { self.pick(0x00000090, 0x00000040) } else { hex(0x00000038) };
+        let middle = travel.center();
+        for aside in [-6.0, -4.0, 5.0, 7.0] {
+            p.line_segment(across(middle + aside, 2.0), Stroke::new(1.0, line));
+        }
+        let mark = match (self.hardware, self.light) {
+            (true, false) => Color32::WHITE,
+            (true, true) => hex(0x1a1a1aff),
+            (false, false) => color.lerp_to_gamma(Color32::WHITE, 0.15),
+            (false, true) => color,
+        };
+        p.line_segment(across(middle, 3.0), Stroke::new(2.0, mark));
+    }
+
+    /// The colours of a wedge that shows how much there is of something, in `color`: all of it, and the part up to the value.
+    pub fn wedge(&self, color: Color32) -> [Color32; 2] {
+        let t = Tokens::current();
+        if self.flat {
+            [t.knob_ring, color]
+        } else if self.hardware {
+            [t.text.gamma_multiply(0.35), self.pick(0xff9a3cff, 0xb85a00ff)]
+        } else {
+            [self.pick(0x0c0c0de6, 0x8b8f97e6), color]
+        }
+    }
+
     /// The font for words that are in `font` in the other looks: larger and heavier in the Flat one.
     pub fn font(&self, font: FontId) -> FontId {
         if self.flat { bold(font.size * 1.1) } else { font }
@@ -514,18 +599,19 @@ impl Skin {
         p.rect_filled(rect, 4.0, hex(0x07090aff));
     }
 
-    /// A key of a row of choices, and the ink on it. One that is `on` is grey while what it belongs to isn't `lit`.
-    pub fn key(&self, p: &Painter, rect: Rect, [on, lit]: [bool; 2], text: Color32) -> Color32 {
+    /// A key of a row of choices with `corners`, and the ink on it. One that is `on` is grey while what it belongs to isn't
+    /// `lit`.
+    pub fn key(&self, p: &Painter, (rect, corners): (Rect, CornerRadius), [on, lit]: [bool; 2], text: Color32) -> Color32 {
         if on && !lit {
             let fill = Tokens::current().text_dim;
-            p.rect_filled(rect, 2.0, fill);
+            p.rect_filled(rect, corners, fill);
             return Tokens::current().text_on(fill);
         }
         if on {
-            rounded_vgradient(p, rect, 2.0, hex(0xffd79aff), hex(0xff9d3cff));
+            rounded_vgradient(p, rect, corners, hex(0xffd79aff), hex(0xff9d3cff));
             return hex(0x1a0d00ff);
         }
-        rounded_vgradient(p, rect, 2.0, self.pick(0x4a4c50ff, 0xf5f6f7ff), self.pick(0x2b2c2fff, 0xbfc1c6ff));
+        rounded_vgradient(p, rect, corners, self.pick(0x4a4c50ff, 0xf5f6f7ff), self.pick(0x2b2c2fff, 0xbfc1c6ff));
         text
     }
 
@@ -668,14 +754,16 @@ pub(crate) fn needle(p: &Painter, skin: Option<&Skin>, window: Window, rect: Rec
         (0..=40).map(|i| axle + r * Vec2::angled(egui::lerp(a..=b, i as f32 / 40.0))).collect()
     };
     p.add(Shape::line(arc(radius, 0.0), Stroke::new(1.8, ink)));
-    p.add(Shape::line(arc(radius + 3.0, from), Stroke::new(5.0, band)));
+    if from < full {
+        p.add(Shape::line(arc(radius + 3.0, from), Stroke::new(5.0, band)));
+    }
     for (marks, length, thick) in [(scale.short, 5.0, 1.2), (scale.long, 9.0, 2.0)] {
         for db in marks {
             p.line_segment([at(radius, *db), at(radius + length, *db)], Stroke::new(thick, ink));
         }
     }
     for db in scale.numbers.iter().copied() {
-        let color = if db >= from { hot } else { ink };
+        let color = if from < full && db >= from { hot } else { ink };
         let words = if db == 0.0 { "0".to_owned() } else { format!("−{db}") };
         p.text(at(radius + 18.0, db) + vec2(0.0, 1.0), Align2::CENTER_CENTER, words, bold(11.0), color);
     }
@@ -741,7 +829,7 @@ struct Scale {
     /// The far end, and how the way there is shared out: the smaller the power, the more room the first dB get.
     full: f32,
     power: f32,
-    /// Where the red band starts.
+    /// Where the red band starts. At the end there is none.
     hot: f32,
     long: &'static [f32],
     short: &'static [f32],
@@ -755,6 +843,15 @@ static COMPRESSOR: Scale = Scale {
     long: &[0.0, 1.0, 2.0, 3.0, 5.0, 7.0, 10.0, 15.0, 20.0],
     short: &[0.5, 1.5, 4.0, 6.0, 8.0, 9.0, 12.0, 14.0, 16.0, 18.0],
     numbers: &[0.0, 1.0, 3.0, 5.0, 7.0, 10.0, 15.0, 20.0],
+};
+/// Without a red band: taking everything off is what a gate is for.
+static GATE: Scale = Scale {
+    full: 80.0,
+    power: 0.5,
+    hot: 80.0,
+    long: &[0.0, 3.0, 10.0, 20.0, 40.0, 60.0, 80.0],
+    short: &[1.0, 2.0, 4.0, 6.0, 8.0, 15.0, 25.0, 30.0, 35.0, 50.0, 70.0],
+    numbers: &[0.0, 3.0, 10.0, 20.0, 40.0, 60.0, 80.0],
 };
 
 /// The side in pixels of a knob's picture on a display of `scale`; past the file's own size the display enlarges it.
@@ -855,9 +952,11 @@ mod tests {
                 Art::Edge,
                 Art::Wear(Window::Dynamics),
                 Art::Wear(Window::Equalizer),
+                Art::Wear(Window::Gate),
+                Art::Wear(Window::SingleBand),
                 Art::Meter,
                 Art::Glass,
-                Art::Wear(Window::SingleBand),
+                Art::Wear(Window::Reverb),
                 Art::Parts,
                 Art::Knob { side: 48, cap: false },
                 Art::Knob { side: 48, cap: true },

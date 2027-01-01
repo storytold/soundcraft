@@ -42,9 +42,9 @@ fn clear_of_slot_panel(ctx: &egui::Context, window: egui::Rect) -> egui::Pos2 {
 fn drawn_window(plugin: &str) -> Option<(egui::Vec2, crate::skin::Window)> {
     match plugin {
         super::eq_panel::PLUGIN => Some((super::eq_panel::WINDOW, crate::skin::Window::Equalizer)),
-        super::dynamics_panel::PLUGIN => Some((super::dynamics_panel::WINDOW, crate::skin::Window::Dynamics)),
         super::eq_strip::PLUGIN => Some((super::eq_strip::WINDOW, crate::skin::Window::SingleBand)),
-        _ => None,
+        super::reverb_panel::PLUGIN => Some((super::reverb_panel::WINDOW, crate::skin::Window::Reverb)),
+        _ => super::dynamics_panel::window(plugin),
     }
 }
 
@@ -55,7 +55,7 @@ pub(crate) fn has_skins(plugin: &str) -> bool {
 
 /// Whether the display in the windows of `plugin` shows a meter or a graph, as the person picks.
 pub(crate) fn has_displays(plugin: &str) -> bool {
-    plugin == super::dynamics_panel::PLUGIN
+    super::dynamics_panel::window(plugin).is_some()
 }
 
 /// The height of the top row's controls in a window with a drawing of its own.
@@ -265,7 +265,7 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
                     ui.horizontal(|ui| skin_and_bypass(app, ui, at, &ins, &mut popups, true));
                 }
                 ui.horizontal(|ui| {
-                    if matches!(drawn, Some((_, crate::skin::Window::Dynamics))) {
+                    if matches!(drawn, Some((_, crate::skin::Window::Dynamics | crate::skin::Window::Gate | crate::skin::Window::Reverb))) {
                         // Buttons have the body's font. The EQ 7-Band's still have its own size.
                         let font = if look == crate::skin::Look::Flat { bold(12.5) } else { regular(11.5) };
                         ui.style_mut().text_styles.insert(egui::TextStyle::Body, font);
@@ -467,6 +467,10 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
                 }
                 if super::eq_strip::shows(&at_param) {
                     super::eq_strip::eq_strip(app, ui, &at_param, info, &ins.params, skin.as_ref());
+                    return;
+                }
+                if super::reverb_panel::shows(&at_param) {
+                    super::reverb_panel::reverb_panel(app, ui, &at_param, info, &ins.params, skin.as_ref());
                     return;
                 }
                 egui::ScrollArea::vertical().show(ui, |ui| {
@@ -808,8 +812,8 @@ fn value_codec(ui: &Ui, p: &soundcraft_dsp::ParamInfo) -> (Option<&'static str>,
     (unit, most, codec)
 }
 
-/// The value `x` of `p` to read at a glance: a high frequency in kHz, a long time in whole milliseconds and a very short
-/// one to the hundredth. The field typed into has every digit.
+/// The value `x` of `p` to read at a glance: a high frequency in kHz, a long time in whole milliseconds or tenths of a
+/// second and a very short one to the hundredth. The field typed into has every digit.
 pub(super) fn value_text(ui: &Ui, p: &soundcraft_dsp::ParamInfo, x: f32) -> String {
     use craft_behavior::Codec as _;
     use soundcraft_dsp::Unit;
@@ -821,8 +825,10 @@ pub(super) fn value_text(ui: &Ui, p: &soundcraft_dsp::ParamInfo, x: f32) -> Stri
     let (unit, number) = match p.unit {
         Unit::Hz if x >= 9_995.0 => (Some("kHz"), places(x / 1000.0, 1, 1)),
         Unit::Hz if x >= 999.95 => (Some("kHz"), places(x / 1000.0, 2, 1)),
-        Unit::Ms if x >= 99.95 => (unit, places(x, 0, 0)),
+        // Also a shorter one that stands at a whole number, where the control goes far past it.
+        Unit::Ms if x >= 99.95 || p.min == 0.0 && p.max >= 200.0 && x.fract() == 0.0 => (unit, places(x, 0, 0)),
         Unit::Ms if x > 0.0 && x < 0.995 && p.min < 0.1 => (unit, places(x, 2, 2)),
+        Unit::Seconds if x >= 0.995 => (unit, places(x, 1, 1)),
         Unit::Ratio => (Some(": 1"), codec.format(&Some(f64::from(x)))),
         _ => (unit, codec.format(&Some(f64::from(x)))),
     };
@@ -846,7 +852,8 @@ fn value_field(ui: &mut Ui, name: &str, p: &soundcraft_dsp::ParamInfo, x: f32, r
         .submits()
         .cancel_rejected_submit()
         .select_on_focus();
-    if let Some(unit) = unit {
+    // A field too narrow for the unit leaves it to the words beside it.
+    if let Some(unit) = unit.filter(|_| rect.is_none_or(|r| r.width() >= super::plugin_controls::NARROW)) {
         field = field.unit(unit);
     }
     let out = match rect {

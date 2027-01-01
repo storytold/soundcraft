@@ -62,7 +62,7 @@ pub(crate) fn frames_in(io: &[Vec<f32>], frames: usize, channels: usize) -> usiz
 }
 
 /// One-pole exponential parameter smoother (no zipper noise).
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct Smoother {
     cur: f32,
     target: f32,
@@ -156,7 +156,12 @@ impl Switch {
     }
 
     pub(crate) fn prepare(&mut self, sr: f32) {
-        self.step = 1.0 / ms_to_samples(SWITCH_MS, sr).max(1.0);
+        self.prepare_ms(SWITCH_MS, sr);
+    }
+
+    /// Like [`Self::prepare`], for a fade of `ms`.
+    pub(crate) fn prepare_ms(&mut self, ms: f32, sr: f32) {
+        self.step = 1.0 / ms_to_samples(ms, sr).max(1.0);
     }
 
     /// Nothing plays yet: the next setting counts at once.
