@@ -2038,7 +2038,7 @@ impl MixEngine {
                                 *levels = InsertLevels { before, after: meter::insert_peaks(&strip.buf, frames) };
                             }
                             age = age.delayed(ran.latency);
-                            strip.readings.note_reduction(i, ran.gain_reduction_db);
+                            strip.readings.note_reduction(i, ran.gain_reduction_db, ran.least_reduction_db);
                         }
                     }
                 }
