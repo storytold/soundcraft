@@ -649,6 +649,7 @@ fn checked_state(app: &SoundApp, path: &str, id: Option<&str>) -> bool {
         Some("options.delay_compensation") => e.delay_compensation,
         Some("options.low_latency_monitoring") => e.flag("options.low_latency_monitoring"),
         Some("options.pre_fader_metering") => e.pre_fader_metering,
+        Some("options.midi_thru") => soundcraft_mix::midi_thru_enabled(app.engine.session()),
         Some("options.monitor_record_enabled_input") => soundcraft_mix::monitors_armed_input(app.engine.session()),
         Some("options.solo_mode_afl") => soundcraft_mix::listen_mode(app.engine.session()) == Some(soundcraft_mix::ListenMode::Afl),
         Some("options.solo_mode_pfl") => soundcraft_mix::listen_mode(app.engine.session()) == Some(soundcraft_mix::ListenMode::Pfl),
@@ -1793,6 +1794,15 @@ mod tests {
         assert!(!item_state(&app, "Setup > Preferences...", Some("setup.preferences")).0);
         assert!(!item_state(&app, "Window > About", Some("window.about")).0);
         assert!(!item_state(&app, "File > Save Session", Some("session.save")).0);
+    }
+
+    /// Options › MIDI Thru is on by default and its check mark follows the option.
+    #[test]
+    fn the_midi_thru_menu_item_shows_whether_thru_is_on() {
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+        assert!(item_state(&app, "Options > MIDI Thru", Some("options.midi_thru")).1);
+        app.run("options.midi_thru", json!({})).unwrap();
+        assert!(!item_state(&app, "Options > MIDI Thru", Some("options.midi_thru")).1);
     }
 
     /// A Nightly launch has no in-app updater: the command says where its updates come from instead

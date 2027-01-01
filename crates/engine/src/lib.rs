@@ -2246,6 +2246,7 @@ impl Engine {
         let past = self.history_doc(Arc::clone(&cur));
         self.keep_recording_inputs(&cur);
         self.keep_armed_input_monitoring(&cur);
+        self.keep_locators(&cur);
         self.follow_auditions(&cur, false);
         self.retake_changed_inserts(&cur);
         self.settled = Some(Arc::clone(&self.doc));
@@ -2283,6 +2284,7 @@ impl Engine {
         let past = self.history_doc(Arc::clone(&cur));
         self.keep_recording_inputs(&cur);
         self.keep_armed_input_monitoring(&cur);
+        self.keep_locators(&cur);
         self.follow_auditions(&cur, false);
         self.retake_changed_inserts(&cur);
         self.settled = Some(Arc::clone(&self.doc));
@@ -2410,10 +2412,10 @@ impl Engine {
     }
 
     /// Undo and Redo never change the Edit tool, the Edit mode or its settings (Shuffle Lock above all),
-    /// nor the MIDI Editor's view, tool, scale, Snap to Scale, settings and the other tracks it shows, nor how Input Quantize is set.
+    /// nor the MIDI Editor's view, tool, scale, Snap to Scale, settings and the other tracks it shows, nor the settings of Input Quantize and Options › MIDI Thru.
     fn keep_edit_mode(&mut self, from: &Session) {
         use edit::{RELATIVE_GRID, SHUFFLE_LOCK, SNAP_TO_GRID};
-        let flags = [SNAP_TO_GRID, SHUFFLE_LOCK, RELATIVE_GRID, "midi.input_quantize", cmd::SCALE_SNAP];
+        let flags = [SNAP_TO_GRID, SHUFFLE_LOCK, RELATIVE_GRID, "midi.input_quantize", soundcraft_mix::NO_MIDI_THRU, cmd::SCALE_SNAP];
         let values = [&cmd::MIDI_EDITOR_KEPT_BY_UNDO[..], &cmd::MIDI_OPTIONS_KEPT_BY_UNDO[..]].concat();
         let scale = cmd::scale_setting(&from.edit);
         let reference = cmd::midi_reference_kept_by_undo(from, &self.doc);
@@ -2544,6 +2546,14 @@ impl Engine {
         // Copy only when some setting has to change, so shared snapshots stay shared.
         if want != *then {
             Arc::make_mut(&mut self.doc).edit = want;
+        }
+    }
+
+    /// Undo and Redo of other edits leave the left and right locators where they are: setting one is
+    /// no undo step, so a snapshot taken before it must not move it back (#1969).
+    fn keep_locators(&mut self, from: &Session) {
+        if cmd::locator_values(&self.doc.edit) != cmd::locator_values(&from.edit) {
+            cmd::set_locator_values(&mut Arc::make_mut(&mut self.doc).edit, cmd::locator_values(&from.edit));
         }
     }
 
@@ -3243,7 +3253,7 @@ impl Engine {
     }
 
     /// Cancel the gesture `key`: the document goes back to how it was before the gesture, as Undo
-    /// does (the view, the Edit mode and live input states stay as they are now), and the history
+    /// does (the view, the Edit mode, the locators and live input states stay as they are now), and the history
     /// as it was, the gesture's step gone and what it displaced (the Redo list, entries past the
     /// history limit) back. False, changing nothing, when `key` is not the gesture going on, it
     /// pushed no step, or it is joined into a held step (see `hold_merge`); the caller then puts the
@@ -3265,6 +3275,7 @@ impl Engine {
         self.keep_edit_mode(&cur);
         self.keep_view(&cur);
         self.keep_runtime_track_states(&cur);
+        self.keep_locators(&cur);
         // As Undo: an insert the gesture changed is taken back.
         self.follow_auditions(&cur, false);
         self.retake_changed_inserts(&cur);

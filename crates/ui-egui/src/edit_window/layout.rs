@@ -121,6 +121,11 @@ pub struct EditLayout {
     /// After Playback: where the view and the playhead were at a stop, until the view shows the playhead.
     #[serde(skip)]
     pub(crate) stopped: Option<(Samples, Samples)>,
+    /// The locator Left/Right Arrow last brought to the middle of the view, with the edit selection's start and end at
+    /// that moment: zoom holds it there only while that selection is unchanged. None once an arrow has centred the
+    /// selection instead, for a locator never set.
+    #[serde(skip)]
+    pub(crate) centred_locator: Option<(Samples, Samples, Samples)>,
     /// The current swipe's movement per axis until either passes 6 points; it scrolls only along the larger.
     #[serde(skip)]
     pub(super) swipe: egui::Vec2,
