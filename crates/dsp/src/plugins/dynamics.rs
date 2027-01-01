@@ -615,10 +615,10 @@ pub static DEESS_INFO: PluginInfo = PluginInfo {
 /// Samples between two looks at the de-esser's level.
 const DEESS_CHUNK: usize = 16;
 
-/// What the [`DeEsser`] does to the frequency `hz` while it takes off `gr` dB. `value` gives the plugin's parameters by id.
-pub fn de_essed_db(hz: f32, gr: f32, value: impl Fn(&str) -> f32) -> f32 {
-    const RATE: f32 = 96_000.0;
-    if value("hf_only") >= 0.5 { deess_shelf(value("freq"), gr, RATE).magnitude_db(hz, RATE) } else { -gr }
+/// What the [`DeEsser`] does to the frequency `hz` while it takes off `gr` dB, at the sample rate `sr`. `value` gives the
+/// plugin's parameters by id.
+pub fn de_essed_db(hz: f32, gr: f32, sr: f32, value: impl Fn(&str) -> f32) -> f32 {
+    if value("hf_only") >= 0.5 { deess_shelf(value("freq"), gr, sr).magnitude_db(hz, sr) } else { -gr }
 }
 
 /// The filter that takes `gr` dB off the highs in the [`DeEsser`].
@@ -1213,15 +1213,18 @@ mod tests {
         }
     }
 
-    /// The de-esser's drawn curve at a tone is what it takes off that tone, with the highs alone turned down and with all.
+    /// The de-esser's drawn curve at a tone is what it takes off that tone, with the highs alone turned down and with all. A
+    /// high shelf bends with the sample rate, so the curve has to know it.
     #[test]
     fn the_de_essers_drawn_curve_is_what_it_takes_off_a_tone() {
-        for hf_only in [0.0, 1.0] {
-            for hz in [1000.0f32, 5000.0, 9000.0] {
+        for (hf_only, freq, sr) in [(0.0, 6_000.0, 48_000.0), (1.0, 6_000.0, 48_000.0), (1.0, 16_000.0, 44_100.0), (1.0, 16_000.0, 96_000.0)] {
+            for hz in [1000.0f32, 5000.0, 9000.0, 14_000.0] {
                 let mut d = DeEsser::new();
-                d.prepare(48_000.0, 512, 1);
-                assert!(d.set_param("hf_only", hf_only) && d.set_param("threshold", -60.0) && d.set_param("range", 12.0));
-                let tone = |n: usize| 0.5 * (std::f32::consts::TAU * hz * n as f32 / 48_000.0).sin();
+                d.prepare(sr, 512, 1);
+                assert!(
+                    d.set_param("hf_only", hf_only) && d.set_param("freq", freq) && d.set_param("threshold", -60.0) && d.set_param("range", 12.0)
+                );
+                let tone = |n: usize| 0.5 * (std::f64::consts::TAU * f64::from(hz) * n as f64 / f64::from(sr)).sin() as f32;
                 let (mut before, mut after) = (0.0, 0.0);
                 for block in 0..200 {
                     let mut io = [(0..512).map(|i| tone(block * 512 + i)).collect::<Vec<f32>>()];
@@ -1233,8 +1236,8 @@ mod tests {
                     }
                 }
                 let taken = 10.0 * (after / before).log10();
-                let drawn = de_essed_db(hz, d.gain_reduction_db(), |id| d.param(id).unwrap());
-                assert!((taken - drawn).abs() < 0.3, "HF Only {hf_only}, {hz} Hz: {taken} against {drawn}");
+                let drawn = de_essed_db(hz, d.gain_reduction_db(), sr, |id| d.param(id).unwrap());
+                assert!((taken - drawn).abs() < 0.3, "HF Only {hf_only}, Freq {freq}, {hz} Hz at {sr}: {taken} against {drawn}");
             }
         }
     }

@@ -57,6 +57,8 @@ enum Options {
 /// A plugin's parameter values by id.
 type Value<'a> = &'a dyn Fn(&str) -> f32;
 
+type Change = fn(f32, f32, f32, Value<'_>) -> f32;
+
 /// What the plugin does to the sound, as a drawing.
 enum Drawing {
     /// The level a steady sound of a level leaves at, dB.
@@ -65,8 +67,8 @@ enum Drawing {
         /// What assistive technology hears.
         says: fn(Value<'_>) -> String,
     },
-    /// How much each frequency loses: at a frequency, in Hz, while the plugin takes off some dB.
-    Frequencies { change: fn(f32, f32, Value<'_>) -> f32, freq: &'static str, range: &'static str },
+    /// How much each frequency loses: at a frequency, in Hz, while the plugin takes off some dB, at a sample rate.
+    Frequencies { change: Change, freq: &'static str, range: &'static str },
 }
 
 enum SideChain {
@@ -177,7 +179,7 @@ const DE_ESSER: Layout = Layout {
     reduction: &[0.0, -10.0, -20.0, -30.0, -40.0],
     threshold: "threshold",
     options: Options::Switches(&[("hf_only", 70.0), ("listen", 134.0)]),
-    display: Drawing::Frequencies { change: |hz, gr, value| soundcraft_dsp::de_essed_db(hz, gr, value), freq: "freq", range: "range" },
+    display: Drawing::Frequencies { change: |hz, gr, rate, value| soundcraft_dsp::de_essed_db(hz, gr, rate, value), freq: "freq", range: "range" },
     side_chain: None,
     title: "De-Esser",
     knobs: &[[capped("freq", GREEN), plain("range"), capped("threshold", THRESHOLD)]],
@@ -446,7 +448,7 @@ impl Panel<'_> {
     }
 
     /// What each frequency loses now, and at most.
-    fn frequencies(&self, ui: &Ui, resp: &Response, change: fn(f32, f32, Value<'_>) -> f32, [freq, range]: [&str; 2]) {
+    fn frequencies(&self, ui: &Ui, resp: &Response, change: Change, [freq, range]: [&str; 2]) {
         const DEEPEST: f32 = -40.0;
         const MARKS: [(f32, &str); 6] = [(500.0, "500"), (1e3, "1 k"), (2e3, "2 k"), (5e3, "5 k"), (1e4, "10 k"), (2e4, "20 k")];
         let t = Tokens::current();
@@ -470,8 +472,10 @@ impl Panel<'_> {
             p.vline(p.round_to_pixel_center(x(hz)), plot.y_range(), grid);
             p.text(pos2(x(hz), plot.bottom() + 13.0), Align2::CENTER_CENTER, name, self.font(regular(10.5)), t.text);
         }
+        let rate = self.app.engine.session().sample_rate.as_f64() as f32;
         let line = |gr: f32| -> Vec<Pos2> {
-            (0..=90u8).map(|i| 500.0 * 40f32.powf(f32::from(i) / 90.0)).map(|hz| pos2(x(hz), y(change(hz, gr, &value)))).collect()
+            let heard = (0..=90u8).map(|i| 500.0 * 40f32.powf(f32::from(i) / 90.0)).filter(|hz| *hz <= rate / 2.0);
+            heard.map(|hz| pos2(x(hz), y(change(hz, gr, rate, &value)))).collect()
         };
         let edge = line(most);
         let tint = t.eq_bands[4];
