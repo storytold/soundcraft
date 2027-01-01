@@ -40,10 +40,10 @@ use clips::{
     marks_pill_left, name_pill_width,
 };
 pub(crate) use clips::{draw_clip_labels, missing_pill, text_pill};
-pub use drag::ClipDrag;
 use drag::drive_drag;
 #[cfg(test)]
 use drag::fade_drag_range;
+pub use drag::{ClipDrag, TrimSource};
 pub use folder_block::BlockDrag;
 pub(crate) use header::{arrow, drop_mark};
 #[cfg(test)]

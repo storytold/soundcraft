@@ -664,6 +664,17 @@ pub enum Gesture {
         fade_in: bool,
         to: Samples,
     },
+    /// The Smart Tool moving a lane's automation up or down, all of it or what is selected.
+    TrimAutomation {
+        track: TrackId,
+        param: soundcraft_model::AutoParam,
+        range: Option<soundcraft_time::Range>,
+        /// What was pressed: the drag ends when something else is in its place.
+        was: Option<edit_window::TrimSource>,
+        /// Where the press was, down the window.
+        from: f32,
+        delta: f32,
+    },
     /// A crossfade pulled out from the boundary between two clips that touch.
     Crossfade {
         track: TrackId,

@@ -1,10 +1,11 @@
-use super::automation::{auto_value, automation_id, dragged_value, lane_range};
+use super::automation::{auto_value, automation_id, dragged_value, lane_range, trim_delta};
 use super::gain_line::SLIDE;
 use super::input::{new_midi_clip, snap};
 use super::layout::{lane_rect, rect, sample_at, x_of};
 use super::{
     Arc, Clip, ClipId, Dialog, EditMode, Gesture, HashSet, Pos2, Range, Rect, Samples, Session, SoundApp, Spot, Tool, Track, TrackId, json, ops, pos2,
 };
+use soundcraft_model::{AutoParam, INSTRUMENT_AUTO_SLOT, TrackPlugins};
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 
@@ -162,6 +163,37 @@ fn steer_released_clips(drag: &mut ClipDrag, ctx: &egui::Context, s: &Session, r
     }
 }
 
+/// What an automation trim was begun on: the lane as it is, in its document, and what it drives.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TrimSource {
+    document: u64,
+    lane: Option<soundcraft_model::AutomationLane>,
+    /// Which send the slot holds and where it plays, or which plugin instance a parameter is of: one set alike that
+    /// takes its place is another.
+    drives: Option<(u64, String)>,
+    /// What the control is set to, which is the line as long as it has no breakpoints.
+    set_to: Option<f32>,
+}
+
+/// The [`TrimSource`] of `param` on `track` now, or `None` without the track.
+pub(super) fn trim_source(app: &SoundApp, track: TrackId, param: &AutoParam) -> Option<TrimSource> {
+    let t = app.engine.session().track(track)?;
+    let drives = match param {
+        AutoParam::SendLevel(slot) | AutoParam::SendPan(slot) | AutoParam::SendMute(slot) => {
+            let slot = usize::from(*slot);
+            t.mixer.sends.get(slot).and_then(Option::as_ref).map(|send| (app.engine.send_generation(track, slot), format!("{:?}", send.target)))
+        }
+        AutoParam::Plugin { slot, .. } => t.plugin_at(*slot).map(|insert| {
+            let at = if *slot == INSTRUMENT_AUTO_SLOT { soundcraft_mix::INSTRUMENT_SLOT } else { usize::from(*slot) };
+            (app.engine.state_generation(track, at), insert.plugin.clone())
+        }),
+        AutoParam::Volume | AutoParam::Pan(_) | AutoParam::Mute => None,
+    };
+    let lane = t.lane(param).filter(|lane| !lane.points.is_empty()).cloned();
+    let set_to = lane.is_none().then(|| soundcraft_engine::cmd::current_value(t, param));
+    Some(TrimSource { document: app.doc_epoch, lane, drives, set_to })
+}
+
 /// Runs before anything is painted, against the last frame's layout.
 pub(super) fn drive_drag(app: &mut SoundApp, ctx: &egui::Context) {
     if app.gesture.is_none() || matches!(app.gesture, Some(Gesture::Fader { .. } | Gesture::SendFader { .. })) {
@@ -180,6 +212,19 @@ pub(super) fn drive_drag(app: &mut SoundApp, ctx: &egui::Context) {
             return;
         }
     }
+    // An undo, a command or another document may put something else in the place of the lane that was pressed. Other
+    // tracks change all the time while they write automation.
+    // The line may also be gone from the window, with another view on the track or the track itself hidden.
+    if let Some(Gesture::TrimAutomation { track, param, was, .. }) = &app.gesture
+        && (was.is_none()
+            || trim_source(app, *track, param) != *was
+            || s.track(*track).and_then(super::automation::shown_automation).as_ref() != Some(param)
+            || !app.edit_layout.rows.iter().any(|(id, _)| *id == track.0))
+    {
+        app.gesture = None;
+        ctx.stop_dragging();
+        return;
+    }
     let p = ctx.pointer_latest_pos();
     // A button may be down again since the release, pressed in the same input.
     let released = released_at(ctx);
@@ -187,9 +232,11 @@ pub(super) fn drive_drag(app: &mut SoundApp, ctx: &egui::Context) {
         return;
     }
     let held = ctx.input(|i| i.pointer.any_down());
-    // A Pencil stroke is only a preview until a real release. Escape, even
+    // A Pencil stroke or an automation trim is only a preview until a real release. Escape, even
     // alongside that release, and losing the gesture without a release discard it.
-    if matches!(app.gesture, Some(Gesture::Pencil { .. })) && (crate::framework::take_escape(ctx) || released.is_none() && !held) {
+    if matches!(app.gesture, Some(Gesture::Pencil { .. } | Gesture::TrimAutomation { .. }))
+        && (crate::framework::take_escape(ctx) || released.is_none() && !held)
+    {
         app.gesture = None;
         ctx.stop_dragging();
         ctx.request_repaint();
@@ -339,6 +386,13 @@ fn follow_pointer(app: &mut SoundApp, ctx: &egui::Context, p: Pos2, held: bool) 
                 }
             }
         }
+        Some(Gesture::TrimAutomation { track, param, from, delta, .. }) => {
+            if let Some(t) = s.track(*track)
+                && let Some((_, row)) = rows.iter().find(|(i, _)| *i == t.id.0)
+            {
+                *delta = trim_delta(lane_rect(&s, t, rect(*row), tl), lane_range(t, param), *from - p.y);
+            }
+        }
         Some(Gesture::Pencil { track, points }) => {
             if let Some(t) = s.track(*track)
                 && let Some(param) = super::automation::shown_automation(t)
@@ -441,6 +495,13 @@ fn finish_drag(app: &mut SoundApp, s: &Session, tl: Rect, p: Option<Pos2>) {
         Some(Gesture::TrimStart { clip, to, .. }) => trim_clip(app, clip, to, true),
         Some(Gesture::TrimEnd { clip, to, .. }) => trim_clip(app, clip, to, false),
         Some(Gesture::MidiClip { track, from, to }) => new_midi_clip(app, s, track, from, to),
+        Some(Gesture::TrimAutomation { track, param, range, delta, .. }) if delta != 0.0 => {
+            let mut p = json!({"track": track.0, "param": automation_id(&param), "delta": delta});
+            if let Some(r) = range {
+                (p["start"], p["end"]) = (json!(r.start), json!(r.end));
+            }
+            let _ = app.run("automation.trim", p);
+        }
         Some(Gesture::Pencil { track, points }) => {
             if let Some(param) = s.track(track).and_then(super::automation::shown_automation) {
                 write_stroke(app, track, &automation_id(&param), &points);

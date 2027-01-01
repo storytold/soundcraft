@@ -498,11 +498,16 @@ pub(super) fn track_row(app: &mut SoundApp, ui: &mut Ui, id: TrackId, row: Rect,
         grid.draw(&painter, lane);
     }
     if let Some(p) = super::automation::shown_automation(track) {
-        let stroke = match &app.gesture {
-            Some(crate::Gesture::Pencil { track: id, points }) if *id == track.id => Some(points.as_slice()),
+        let preview = match &app.gesture {
+            Some(crate::Gesture::Pencil { track: id, points }) if *id == track.id && !points.is_empty() => {
+                Some(super::automation::preview_stroke(track, &p, points))
+            }
+            Some(crate::Gesture::TrimAutomation { track: id, param, range, delta, .. }) if *id == track.id && *param == p => {
+                soundcraft_engine::cmd::trimmed_automation(track, param, *range, *delta)
+            }
             _ => None,
         };
-        draw_automation(&painter, &s, track, &p, tl, lane, stroke);
+        draw_automation(&painter, &s, track, &p, tl, lane, preview.as_ref());
     }
     // The time selection's edge on this track, over the clips (see `draw_clip` for their colours).
     if let Some(span) = selection_span(app, &s, track, tl, lane) {

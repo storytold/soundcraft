@@ -294,6 +294,15 @@ pub fn specs() -> Vec<CommandSpec> {
             has_selection,
             clear_lane
         ),
+        cmd!(
+            "automation.trim",
+            "Trim Automation",
+            [],
+            None,
+            "{track?, param: as for automation.write_range, not mute, delta, start?, end?} — moves the values up or down by delta (dB, or the parameter's own unit), within the parameter's range. With start and end only between them, with breakpoints at both ends so that the rest stays; without, the whole lane, whatever is selected",
+            has_selection,
+            trim_lane
+        ),
         cmd!("automation.thin", "Thin", ["Edit", "Automation"], Some("Cmd+Alt+T"), "{tracks?, tolerance?: 0.1}", has_selection, |e, p| thin(
             e, p, false
         )),
@@ -2744,6 +2753,96 @@ fn write_range(e: &mut Engine, p: &Value) -> Result<Value> {
     Ok(json!({}))
 }
 
+/// The automation `param` of `tr` has once its values move by `delta`, between `range`'s ends or everywhere. A lane
+/// without breakpoints gets them from what its control is set to. None for a switch, which has no levels to move, and
+/// where a hosted plugin has not told what that control is set to.
+pub fn trimmed_automation(
+    tr: &soundcraft_model::Track,
+    param: &AutoParam,
+    range: Option<soundcraft_time::Range>,
+    delta: f32,
+) -> Option<soundcraft_model::AutomationLane> {
+    if matches!(param, AutoParam::Mute | AutoParam::SendMute(_)) {
+        return None;
+    }
+    let (mut lo, mut hi, _) = param.range();
+    if let AutoParam::Plugin { slot, param } = param
+        && let Some(info) = tr.plugin_at(*slot).and_then(|i| super::clap::plugin_info(&i.plugin)?.param(param).map(|p| (p.min, p.max)))
+    {
+        (lo, hi) = info;
+    }
+    let mut lane = tr.lane(param).cloned().unwrap_or_else(|| soundcraft_model::AutomationLane::new(param.clone()));
+    let default = if lane.points.is_empty() { stored_current(tr, param)? } else { current_value(tr, param) };
+    // A value that is outside the range already doesn't jump into it on the way.
+    let moved = |v: f32| (v + delta).clamp(lo.min(v), hi.max(v));
+    let Some(r) = range else {
+        if lane.points.is_empty() {
+            lane.set_point(0, default);
+        }
+        for p in &mut lane.points {
+            p.value = moved(p.value);
+        }
+        return Some(lane);
+    };
+    let past = r.end.saturating_add(1);
+    let edge = |at| lane.value_at(at, default);
+    let (before, start, end, after) = (edge(r.start.saturating_sub(1)), edge(r.start), edge(r.end), edge(past));
+    if r.start > 0 {
+        lane.set_point(r.start - 1, before);
+    }
+    lane.set_point(past, after);
+    lane.set_point(r.start, start);
+    lane.set_point(r.end, end);
+    for p in lane.points.iter_mut().filter(|p| (r.start..=r.end).contains(&p.at)) {
+        p.value = moved(p.value);
+    }
+    Some(lane)
+}
+
+/// Whether `automation.trim` writes the lane `param` of `track` under that very name. It doesn't for a switch, for a
+/// parameter the plugin there doesn't have or doesn't offer for automation, for an instrument's lane on a track
+/// without one, or for a hosted plugin's parameter that has no breakpoints and whose value the session doesn't know. A host asks before it shows a trim.
+pub fn trimmable(e: &Engine, track: TrackId, param: &AutoParam) -> bool {
+    let cmd = "automation.trim";
+    let Some(tr) = e.session().track(track) else { return false };
+    !matches!(param, AutoParam::Mute | AutoParam::SendMute(_))
+        && check_instrument_lane(e, cmd, &[track], param).is_ok()
+        && resolve_automation_lane(tr, param, cmd).is_ok_and(|lane| lane == *param)
+        && validate_automation_target(e, cmd, &[track], param).is_ok()
+        && (tr.lane(param).is_some_and(|lane| !lane.points.is_empty()) || stored_current(tr, param).is_some())
+}
+
+fn trim_lane(e: &mut Engine, p: &Value) -> Result<Value> {
+    let cmd = "automation.trim";
+    let tracks = tracks_required(e, cmd, p)?;
+    let parsed = parsed_lane(p, cmd)?;
+    let delta = p.get("delta").and_then(Value::as_f64).filter(|v| v.is_finite()).ok_or_else(|| bad(cmd, "`delta` required"))? as f32;
+    let range = match (position_param(e, cmd, p, "start")?, position_param(e, cmd, p, "end")?) {
+        (None, None) => None,
+        (Some(a), Some(b)) if a.max(0) < b => Some(soundcraft_time::Range::new(a.max(0), b)),
+        _ => return Err(bad(cmd, "pass both `start` and `end`, start first and the end after the song's start, or neither")),
+    };
+    check_instrument_lane(e, cmd, &tracks, &parsed)?;
+    let lanes = resolve_automation_lanes(e.session(), &tracks, &parsed, cmd)?;
+    validate_automation_lanes(e, cmd, &lanes)?;
+    let mut trimmed = Vec::with_capacity(lanes.len());
+    for (t, param) in &lanes {
+        let tr = e.session().track(*t).ok_or_else(|| bad(cmd, "no track"))?;
+        let why = match param {
+            AutoParam::Mute | AutoParam::SendMute(_) => "mute automation has no levels to trim",
+            _ => "the plugin has not told what this parameter is set to: write automation for it first",
+        };
+        trimmed.push(trimmed_automation(tr, param, range, delta).ok_or_else(|| bad(cmd, why))?);
+    }
+    let s = e.session_mut();
+    for ((t, param), lane) in lanes.iter().zip(trimmed) {
+        if let Some(tr) = s.track_mut(*t) {
+            *tr.lane_mut(param) = lane;
+        }
+    }
+    Ok(json!({"tracks": lanes.len()}))
+}
+
 /// An error while [`current_value`] would only guess: the session doesn't hold the value, so it is the plugin's default,
 /// and that isn't known before the plugin has been tried.
 fn current_value_known(tr: &soundcraft_model::Track, param: &AutoParam, cmd: &str) -> Result<()> {
@@ -2758,7 +2857,7 @@ fn current_value_known(tr: &soundcraft_model::Track, param: &AutoParam, cmd: &st
 /// The static (non-automated) value of a parameter on a track. A plugin parameter the insert
 /// does not store uses the default the plugin reports. That default is not written onto the plugin. Not to be written for
 /// a plugin that is switched off after a crash, whose value isn't known ([`super::clap::held_lane`]).
-pub(crate) fn current_value(tr: &soundcraft_model::Track, param: &AutoParam) -> f32 {
+pub fn current_value(tr: &soundcraft_model::Track, param: &AutoParam) -> f32 {
     match param {
         AutoParam::Volume => tr.mixer.volume_db,
         AutoParam::Pan(i) => tr.mixer.pan.get(usize::from(*i)).copied().unwrap_or(0.0),
