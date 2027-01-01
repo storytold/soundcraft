@@ -194,6 +194,8 @@ fn a_failing_autosave_is_heard_once() {
         assert!(saying(&h, "Autosave failed").is_empty(), "edit {edit}: {}", h.state().ui.status);
         assert_eq!(h.state().ui.announcements, before + 1, "edit {edit}");
     }
+    // The app first: without this file its next autosave makes a folder here.
+    drop(h);
     std::fs::remove_file(&blocked).unwrap();
 }
 

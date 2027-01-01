@@ -422,10 +422,12 @@ fn a_freeze_from_the_menu_says_at_its_end_which_plugins_were_not_asked() {
     let (root, mut h) = with_one_not_asked("not-asked-menu");
     freeze_from_menu(&mut h);
     finish(&mut h);
-    let _ = std::fs::remove_dir_all(&root);
     let said = &h.state().ui.status;
     assert_eq!(frozen(&h), ["Kick"], "{said}");
     assert!(said.starts_with("Frozen tracks: 1") && said.contains("on Kick"), "{said}");
+    // The app first: it can still write an autosave.
+    drop(h);
+    let _ = std::fs::remove_dir_all(&root);
 }
 
 /// A width change refused for another plugin made nothing again, so nothing is as last saved.
