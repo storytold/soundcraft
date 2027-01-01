@@ -164,7 +164,8 @@ When you close a gap, delete its entry (or shrink it) in the same PR, and bump t
   loopback, ASIO takes moved from 557 samples late to the digital loopback's own 50-sample lead,
   also with a 3 ms render load (2026-11-24); on ASIO4ALL (2026-11-29) placement failed because the
   input did not open once the output held the driver; with the input-first open (2026-12-29,
-  before the merge with `main` of 2026-12-31) takes landed 0 samples off there. WASAPI reports no output latency (above), so there takes are placed
+  before the merge with `main` of 2026-12-31) takes landed 0 samples off there, and after that merge
+  the input opened first and recorded at 10 of 10 launches. WASAPI reports no output latency (above), so there takes are placed
   by the record offset less the delay compensation: with compensation on a take lands where the
   session without latent plug-ins puts it. On Core Audio (macOS 26.1, the same UFX, a cable through the converters) takes land 1
   sample early at 64, 256 and 1024 frames.
@@ -502,7 +503,7 @@ missing. Out of scope unless the owner decides otherwise.
 
 | Date | Change | Summary |
 |---|---|---|
-| 2026-12-31 | minor | G-01: on one Core Audio or ASIO device the input opens before the output (by device id), so the monitor round trip is one buffer shorter (RME UFX, Core Audio); ASIO4ALL placement not yet re-measured; estimates unchanged |
+| 2026-12-31 | minor | G-01: on one Core Audio or ASIO device the input opens before the output (by device id), so the monitor round trip is one buffer shorter (RME UFX, Core Audio); on ASIO4ALL the input opened first and recorded at 10 of 10 launches; estimates unchanged |
 | 2026-12-31 | minor | G-01: a take from a second device keeps time with the output's clock (simulated, and steady over one ten-minute take on Windows); estimates unchanged |
 | 2026-12-30 | minor | G-01: a directly chosen ALSA `hw:` interface (not the loopback card) opens every output, unverified on hardware; outputs past the main mix's width remain on ASIO, ALSA devices behind a sound server and the web; estimates unchanged |
 | 2026-12-25 | minor | G-01: further output devices on WASAPI, for interfaces that Windows shows as one device per pair of outputs; outputs past the main mix's width remain on ASIO, ALSA and the web; estimates unchanged |
