@@ -40,7 +40,7 @@ pub(crate) use history::undo_history;
 pub(crate) use memory::memory_locations;
 pub(crate) use midi_editor::{fret_has_keyboard, roll_has_keyboard};
 use plugins::plugin_windows;
-pub(crate) use plugins::{has_skins, plugin_window_has_keyboard};
+pub(crate) use plugins::{has_displays, has_skins, plugin_window_has_keyboard};
 pub use tracks::tracks_and_groups;
 use transport::{big_counter, transport_window};
 pub(crate) use workspace::has_keyboard as workspace_list_has_keyboard;

@@ -741,6 +741,7 @@ impl SoundApp {
         let polled = self.stored_plugin_states();
         self.capture_plugin_states();
         let captured = self.stored_plugin_states();
+        let own = self.player.as_ref().map(Player::own_values).unwrap_or_default();
         self.retire_player();
         // The device opened here replaces one a device reset would have reopened, and answers the
         // stop a clock failure noted.
@@ -753,7 +754,7 @@ impl SoundApp {
             drop(self.player.take());
         }
         let player = reopen(&mut self.player, &self.ui.audio, || {
-            open_player(self.engine.session_arc(), self.engine.state_generations(), &self.ui.audio, after_reset)
+            Player::in_place_of(own, self.engine.session_arc(), self.engine.state_generations(), &self.ui.audio, after_reset)
         });
         self.restore_refused_plugin_states(&player, &before, &polled, &captured);
         self.attach_midi(&player);
@@ -978,17 +979,6 @@ impl SoundApp {
             log::warn!("restoring plugin state (mix.insert_state): {e}");
         }
     }
-}
-
-/// A new player for `cfg`, for a session whose plugin slots are at `gens`. `after_reset`: it
-/// replaces one that a device reset asked to be reopened (`Player::reopened_after_reset`).
-fn open_player(
-    session: std::sync::Arc<soundcraft_model::Session>,
-    gens: &soundcraft_playback::StateGenerations,
-    cfg: &soundcraft_playback::AudioConfig,
-    after_reset: bool,
-) -> Player {
-    if after_reset { Player::reopened_after_reset_with_generations(session, gens, cfg) } else { Player::with_generations(session, gens, cfg) }
 }
 
 /// The shortest time between two automatic reopens after a device reset (see
@@ -1633,6 +1623,32 @@ mod tests {
             assert!(said.contains(NOT_LOADED), "{said}");
             assert_eq!(app.ui.status, said.replace(NOT_LOADED, "").replace("  ", " ").trim_start());
         }
+    }
+
+    /// The message of a Separate that left a locked clip whole goes once a later Separate leaves nothing whole, also
+    /// when Low Latency Monitoring's note was put behind it; the note stays.
+    #[test]
+    fn the_locked_clip_message_of_separate_goes_from_in_front_of_the_low_latency_note() {
+        use soundcraft_model::{ChannelFormat, Clip, SourceId, TrackKind};
+        let mut s = soundcraft_model::Session::default();
+        let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+        let mut c = Clip::audio(s.new_clip_id(), "c", SourceId(1), 0, 0, 48_000);
+        c.time_locked = true;
+        let id = c.id;
+        s.track_mut(t).and_then(soundcraft_model::Track::playlist_mut).unwrap().clips.push(c);
+        s.edit.selected_tracks = vec![t];
+        s.edit.selection = soundcraft_time::Range::point(24_000);
+        let mut app = crate::SoundApp::new(soundcraft_engine::Engine::new(s), None, crate::Services::default());
+        app.run("edit.separate", serde_json::json!({})).unwrap();
+        let said = app.ui.status.clone();
+        assert!(said.starts_with("Separate left 1 locked clip whole"), "{said}");
+        app.show_low_latency_monitoring(Some(LowLatency { direct: true, output: "UFX".into(), input: "UFX".into() }));
+        let note = LowLatency { direct: true, output: "UFX".into(), input: "UFX".into() }.note();
+        assert_eq!(app.ui.status, format!("{said} {note}"));
+        app.run("clip.time_lock", serde_json::json!({"clips": [id.0]})).unwrap();
+        assert_eq!(app.run("edit.separate", serde_json::json!({})).unwrap()["separated"], 1);
+        assert_eq!(app.ui.status, note);
+        assert!(app.document_command_status.is_none());
     }
 
     /// A save can leave out something of its own too, such as an import whose file is gone.

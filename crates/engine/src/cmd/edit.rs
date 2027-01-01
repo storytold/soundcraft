@@ -147,9 +147,33 @@ pub fn specs() -> Vec<CommandSpec> {
         ),
         cmd!("edit.shift", "Shift...", ["Edit"], Some("Alt+H"), "{by: samples|{seconds}, later?: bool}", has_range, shift),
         cmd!("edit.insert_silence", "Insert Silence", ["Edit"], Some("Cmd+Shift+E"), "{tracks?, start?, end?}", has_range, insert_silence),
-        cmd!("edit.separate", "At Selection", ["Edit", "Separate"], Some("Cmd+E"), "{tracks?, at?|start/end}", has_selection, separate),
-        cmd!("edit.separate_on_grid", "On Grid", ["Edit", "Separate"], None, "{tracks?, start?, end?}", has_range, separate_on_grid),
-        cmd!("edit.separate_at_transients", "At Transients", ["Edit", "Separate"], None, "{sensitivity?: 0..1}", has_range, separate_at_transients),
+        cmd!(
+            "edit.separate",
+            "At Selection",
+            ["Edit", "Separate"],
+            Some("Cmd+E"),
+            "{tracks?, at?|start/end} — returns separated count and skipped_locked (locked clips left whole)",
+            has_selection,
+            separate
+        ),
+        cmd!(
+            "edit.separate_on_grid",
+            "On Grid",
+            ["Edit", "Separate"],
+            None,
+            "{tracks?, start?, end?} — returns separated count and skipped_locked",
+            has_range,
+            separate_on_grid
+        ),
+        cmd!(
+            "edit.separate_at_transients",
+            "At Transients",
+            ["Edit", "Separate"],
+            None,
+            "{sensitivity?: 0..1} — returns separated count and skipped_locked",
+            has_range,
+            separate_at_transients
+        ),
         cmd!(
             "edit.heal",
             "Heal Separation",
@@ -1102,31 +1126,45 @@ fn separate(e: &mut Engine, p: &Value) -> Result<Value> {
         let r = range_param(e, "edit.separate", p)?;
         if r.is_empty() { vec![r.start] } else { vec![r.start, r.end] }
     };
+    let cut = |s: &mut Session, t: TrackId, ats: &[Samples]| ats.iter().map(|&at| ops::separate_at(s, t, at)).sum();
+    Ok(separate_tracks(e, tracks.into_iter().map(|t| (t, points.as_slice())).collect(), cut))
+}
+
+/// Separates each track at its points. A time- or edit-locked clip stays whole and counts once in
+/// `skipped_locked`, however many points fall inside it. When nothing would be cut, the session is
+/// left as it was, so no undo step is made. `cut` separates one track at its points. The check visits
+/// each clip once per track, not once per point.
+fn separate_tracks<P: AsRef<[Samples]>>(e: &mut Engine, cuts: Vec<(TrackId, P)>, cut: impl Fn(&mut Session, TrackId, &[Samples]) -> usize) -> Value {
+    let s = e.session();
+    let mut left = std::collections::HashSet::new();
+    let mut any = false;
+    for (t, ats) in &cuts {
+        let (locked, would_cut) = ops::separate_preview(s, *t, ats.as_ref());
+        left.extend(locked);
+        any |= would_cut;
+    }
+    if !any {
+        return json!({"separated": 0, "skipped_locked": left.len()});
+    }
     let s = e.session_mut();
     let mut n = 0;
-    for t in &tracks {
-        for at in &points {
-            n += ops::separate_at(s, *t, *at);
-        }
+    for (t, ats) in &cuts {
+        n += cut(s, *t, ats.as_ref());
     }
-    Ok(json!({"separated": n}))
+    json!({"separated": n, "skipped_locked": left.len()})
 }
 
 /// Separates selected clips at every active Grid boundary in the requested range.
 fn separate_on_grid(e: &mut Engine, p: &Value) -> Result<Value> {
     let tracks = tracks_required(e, "edit.separate_on_grid", p)?;
     let r = range_param(e, "edit.separate_on_grid", p)?;
-    let s = e.session_mut();
+    let s = e.session();
     let max = if s.edit.grid_clips_markers { usize::MAX } else { 10_001 };
     let lines = s.grid_lines(r.start, r.end, max);
     if lines.len() > 10_000 {
         return Err(bad("edit.separate_on_grid", "the range contains more than 10,000 grid boundaries"));
     }
-    let mut n = 0;
-    for t in &tracks {
-        n += ops::separate_at_each(s, *t, &lines);
-    }
-    Ok(json!({"separated": n}))
+    Ok(separate_tracks(e, tracks.into_iter().map(|t| (t, lines.as_slice())).collect(), ops::separate_at_each))
 }
 
 fn separate_at_transients(e: &mut Engine, p: &Value) -> Result<Value> {
@@ -1137,12 +1175,7 @@ fn separate_at_transients(e: &mut Engine, p: &Value) -> Result<Value> {
     let all = tracks.len().max(1) as f32;
     let find = |(i, t): (usize, &TrackId)| part(i as f32 / all, (i + 1) as f32 / all, || crate::io::transients_in(e.session(), *t, r, sens));
     let hits = tracks.iter().enumerate().map(find).collect::<Result<Vec<_>>>()?;
-    let s = e.session_mut();
-    let mut n = 0;
-    for (t, hits) in tracks.iter().zip(hits) {
-        n += ops::separate_at_each(s, *t, &hits);
-    }
-    Ok(json!({"separated": n}))
+    Ok(separate_tracks(e, tracks.into_iter().zip(hits).collect(), ops::separate_at_each))
 }
 
 fn heal(e: &mut Engine, p: &Value) -> Result<Value> {
@@ -1455,8 +1488,9 @@ fn fade_to(e: &mut Engine, p: &Value, to_start: bool) -> Result<Value> {
                 .find(|c| c.range().contains(at))
                 .map(|c| if to_start { soundcraft_time::Range::new(c.start, at) } else { soundcraft_time::Range::new(at, c.end()) })
         });
-        if let Some(r) = range {
-            n += ops::create_fades(s, *t, r, FadeShape::EqualPower).made;
+        // Up to one edge of a clip: a crossfade there keeps its length.
+        if let (Some(r), Some(pl)) = (range, s.track_mut(*t).and_then(|t| t.playlist_mut())) {
+            n += ops::fade_edges(&mut pl.clips, r, FadeShape::EqualPower, &[]);
         }
     }
     Ok(json!({"fades": n}))

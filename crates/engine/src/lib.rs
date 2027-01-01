@@ -30,6 +30,7 @@ mod live;
 #[cfg(any(unix, windows))]
 pub use io::managed;
 pub mod no_input;
+pub mod open_files;
 pub mod plugin_catalog;
 pub mod plugin_scan;
 pub mod plugin_thumbnails;
@@ -783,6 +784,13 @@ struct MergeStart {
 /// Most decoded imports [`Engine::offer_import`] holds at once (each can be gigabytes).
 const MAX_OFFERED_IMPORTS: usize = 4;
 
+/// A deferred command owns the token until its write succeeds or the job is dropped.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) struct DeferredJournalEntry {
+    token: Arc<()>,
+    params: Value,
+}
+
 /// What the history has where Undo or Redo during a record pass left the current document
 /// otherwise ([`Engine::keep_recording_inputs`]).
 #[derive(Default)]
@@ -927,6 +935,13 @@ pub struct Engine {
     /// Command journal (id, params) for macro recording / agents. Ring buffer: capped at
     /// [`MAX_JOURNAL_ENTRIES`] entries of up to [`MAX_JOURNAL_ENTRY_BYTES`] params each.
     pub journal: std::collections::VecDeque<(String, Value)>,
+    /// Sequence number of each entry in `journal` (`None` for a deferred entry inserted in place),
+    /// so cancelling a merged gesture removes only that gesture's ticks even after an export lands.
+    journal_seqs: std::collections::VecDeque<Option<u64>>,
+    /// Invocation-ordered positions between completed entries. Weak tokens let abandoned jobs
+    /// release their reservation without a callback or a placeholder in the public journal.
+    #[cfg(not(target_arch = "wasm32"))]
+    deferred_journal: Vec<(std::sync::Weak<()>, usize)>,
     /// Path of the session file, if saved.
     pub path: Option<String>,
     /// Autosave without a window, and where unsaved work is recovered from.
@@ -1267,6 +1282,9 @@ impl Engine {
             preview: None,
             stopped_step_revision: None,
             journal: std::collections::VecDeque::new(),
+            journal_seqs: std::collections::VecDeque::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            deferred_journal: Vec::new(),
             device_inputs: None,
             path: None,
             recovery: Default::default(),
@@ -1680,8 +1698,15 @@ impl Engine {
     pub(crate) fn renew_state_generations(&mut self) {
         self.state_gens = Arc::default();
         self.parted_gens.clear();
+        let tracks: Vec<TrackId> = self.doc.tracks.iter().map(|t| t.id).collect();
+        self.new_plugin_instances(&tracks);
+    }
+
+    /// Gives each plugin slot of `tracks`, just made as copies, a generation not used before: Undo gives their numbers
+    /// free, and the next track made can get the same.
+    pub(crate) fn new_plugin_instances(&mut self, tracks: &[TrackId]) {
         let doc = Arc::clone(&self.doc);
-        for t in &doc.tracks {
+        for t in doc.tracks.iter().filter(|t| tracks.contains(&t.id)) {
             let inserts = t.mixer.inserts.iter().enumerate().filter_map(|(slot, ins)| ins.is_some().then_some(slot));
             for slot in inserts.chain(t.instrument.is_some().then_some(soundcraft_mix::INSTRUMENT_SLOT)) {
                 self.replace_plugin_state(t.id, slot);
@@ -1985,7 +2010,14 @@ impl Engine {
     /// A state read from the live instance of a slot is also what that instance held in the steps taken back since with
     /// the same parameters. They get it too, or Redo would make the plugin again from what they had stored before. A freeze
     /// in one of them only stays when its settings are the document's and `same_sound` says that `state` sounds like those.
-    pub(crate) fn store_state_in_undone_steps(&mut self, at: (TrackId, usize), state: Option<&[u8]>, same_sound: bool) {
+    /// `settled` gives the note about what the state holds, for a session that has it stored.
+    pub(crate) fn store_state_in_undone_steps(
+        &mut self,
+        at: (TrackId, usize),
+        state: Option<&[u8]>,
+        same_sound: bool,
+        settled: impl Fn(&Session) -> Option<String>,
+    ) {
         let doc = Arc::clone(&self.doc);
         let Some(now) = plugin_at(&doc, at) else { return };
         let state = state.filter(|b| !b.is_empty()).map(soundcraft_model::b64::encode);
@@ -1997,6 +2029,9 @@ impl Engine {
             let was = Arc::clone(&h.doc);
             if let Some(ins) = plugin_at_mut(Arc::make_mut(&mut h.doc), at) {
                 ins.state.clone_from(&state);
+            }
+            if let Some(flag) = settled(&h.doc) {
+                soundcraft_mix::note_settled(Arc::make_mut(&mut h.doc), &flag);
             }
             if !as_rendered {
                 freeze::settle(Some(&was), &mut h.doc);
@@ -2227,10 +2262,10 @@ impl Engine {
     }
 
     /// Undo and Redo never change the Edit tool, the Edit mode or its settings (Shuffle Lock above all),
-    /// nor the MIDI Editor's view, tool, scale, settings and the other tracks it shows, nor how Input Quantize is set.
+    /// nor the MIDI Editor's view, tool, scale, Snap to Scale, settings and the other tracks it shows, nor how Input Quantize is set.
     fn keep_edit_mode(&mut self, from: &Session) {
         use edit::{RELATIVE_GRID, SHUFFLE_LOCK, SNAP_TO_GRID};
-        let flags = [SNAP_TO_GRID, SHUFFLE_LOCK, RELATIVE_GRID, "midi.input_quantize"];
+        let flags = [SNAP_TO_GRID, SHUFFLE_LOCK, RELATIVE_GRID, "midi.input_quantize", cmd::SCALE_SNAP];
         let values = [&cmd::MIDI_EDITOR_KEPT_BY_UNDO[..], &cmd::MIDI_OPTIONS_KEPT_BY_UNDO[..]].concat();
         let scale = cmd::scale_setting(&from.edit);
         let reference = cmd::midi_reference_kept_by_undo(from, &self.doc);
@@ -2725,6 +2760,41 @@ impl Engine {
     /// Run a command by id. Never panics: escaped panics become `EngineError::Internal` and the
     /// document is restored.
     pub fn execute(&mut self, id: &str, params: &Value) -> Result<Value> {
+        self.execute_registered(id, params, true, |engine, spec, params, offered| {
+            if let Some(made) = offered {
+                return Ok(made.place(engine));
+            }
+            match spec.run {
+                cmd::CommandRun::Immediate(run) => run(engine, params),
+                cmd::CommandRun::ClipExport(prepare) => {
+                    let export = prepare(engine, params)?;
+                    let (written, clipped) = export.run()?;
+                    Ok(json!({"written": written, "clipped": clipped, "dir": export.dir()}))
+                }
+            }
+        })
+    }
+
+    /// Dispatch the registered native dialog export, leaving render and write for the worker.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn prepare_clip_export(&mut self, params: &Value) -> Result<io::PendingClipExport> {
+        let id = io::ClipExport::COMMAND;
+        self.execute_registered(id, params, false, |engine, spec, params, _| {
+            let cmd::CommandRun::ClipExport(prepare) = spec.run else {
+                return Err(EngineError::Internal(id.into(), "expected a clip export command".into()));
+            };
+            let export = prepare(engine, params)?;
+            Ok(io::PendingClipExport { export, roots: file_access::current(), journal: spec.journal.then(|| engine.journal_reserve(params)) })
+        })
+    }
+
+    fn execute_registered<T>(
+        &mut self,
+        id: &str,
+        params: &Value,
+        journal_on_success: bool,
+        run: impl FnOnce(&mut Self, &CommandSpec, &Value, Option<work::Offered>) -> Result<T>,
+    ) -> Result<T> {
         let same_sound = self.same_sound.take();
         self.maybe_changed = None;
         let params = &*cmd::without_null_targets(params);
@@ -2735,8 +2805,9 @@ impl Engine {
         if offered.is_none() {
             self.check_available(spec, params)?;
         }
+        let run = |engine: &mut Self, params: &Value| run(engine, spec, params, offered);
         if spec.view {
-            return self.execute_view(spec, params);
+            return self.execute_view(spec, params, run);
         }
         let before = Arc::clone(&self.doc);
         let gens = Arc::clone(&self.state_gens);
@@ -2749,10 +2820,7 @@ impl Engine {
         self.same_sound = same_sound;
         self.settled = None;
         let rendered = io::begin_rendered();
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match offered {
-            Some(made) => Ok(made.place(self)),
-            None => (spec.run)(self, params),
-        }));
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(self, params)));
         // Asking for the document copies it, so a command that then finds nothing to do leaves an equal copy. That is no
         // change: its step would undo nothing, and making it would drop Redo. A plug-in given its state anew is one.
         // A drag that goes on drops the step of each tick itself, so its many ticks are spared the comparison. A new
@@ -2845,7 +2913,7 @@ impl Engine {
                     let label = self.undo_name.take().unwrap_or(spec.label);
                     self.push_history(label, before, gens);
                 }
-                if spec.journal {
+                if journal_on_success && spec.journal {
                     self.journal_append(id, params);
                 }
                 Ok(v)
@@ -2867,9 +2935,9 @@ impl Engine {
         }
     }
 
-    fn execute_view(&mut self, spec: &CommandSpec, params: &Value) -> Result<Value> {
+    fn execute_view<T>(&mut self, spec: &CommandSpec, params: &Value, run: impl FnOnce(&mut Self, &Value) -> Result<T>) -> Result<T> {
         let zoom = self.doc.edit.zoom;
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (spec.run)(self, params)))
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(self, params)))
             .unwrap_or_else(|p| Err(EngineError::Internal(spec.id.to_string(), panic_message(&*p))));
         if result.is_err() && self.doc.edit.zoom != zoom {
             Arc::make_mut(&mut self.doc).edit.zoom = zoom;
@@ -3058,11 +3126,15 @@ impl Engine {
         self.redo = start.redo;
         // A replay of the journal ends where the cancel left the value: the gesture's own ticks go,
         // newest first so the places of the older ones stay put.
-        let len = self.journal.len();
         for seq in start.ticks.iter().rev() {
-            let back = usize::try_from(self.journaled.saturating_sub(*seq)).unwrap_or(usize::MAX);
-            if let Some(i) = len.checked_sub(back) {
-                self.journal.remove(i);
+            let Some(i) = self.journal_seqs.iter().rposition(|s| *s == Some(*seq)) else { continue };
+            self.journal.remove(i);
+            self.journal_seqs.remove(i);
+            #[cfg(not(target_arch = "wasm32"))]
+            for (_, position) in &mut self.deferred_journal {
+                if *position > i {
+                    *position -= 1;
+                }
             }
         }
         self.merge_key = None;
@@ -3129,15 +3201,56 @@ impl Engine {
         }
     }
 
+    /// Reserve a position in the engine's command stream. A session replacement keeps that stream,
+    /// so a successful export from the outgoing document belongs before its replacement command.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn journal_reserve(&mut self, params: &Value) -> DeferredJournalEntry {
+        self.deferred_journal.retain(|(token, _)| token.strong_count() > 0);
+        let token = Arc::new(());
+        self.deferred_journal.push((Arc::downgrade(&token), self.journal.len()));
+        DeferredJournalEntry { token, params: journal_params(params) }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn journal_finish(&mut self, id: &str, entry: DeferredJournalEntry) {
+        let token = Arc::downgrade(&entry.token);
+        let Some(reservation) = self.deferred_journal.iter().position(|(held, _)| held.ptr_eq(&token)) else { return };
+        let (_, position) = self.deferred_journal.remove(reservation);
+        if position > self.journal.len() || (position == 0 && self.journal.len() >= MAX_JOURNAL_ENTRIES) {
+            return;
+        }
+        self.journal.insert(position, (id.into(), entry.params));
+        self.journal_seqs.insert(position, None);
+        // Later reservations follow this entry even if they originally shared its position.
+        for (_, pos) in &mut self.deferred_journal[reservation..] {
+            *pos += 1;
+        }
+        self.journal_trim();
+    }
+
     /// Append a journaled command, clamping its params to [`MAX_JOURNAL_ENTRY_BYTES`] and the
     /// buffer to [`MAX_JOURNAL_ENTRIES`] entries (oldest are dropped).
     fn journal_append(&mut self, id: &str, params: &Value) {
         let clamped = (id.to_string(), journal_params(params));
         self.journal.push_back(clamped);
+        self.journal_seqs.push_back(Some(self.journaled));
         self.journaled = self.journaled.wrapping_add(1);
-        if self.journal.len() > MAX_JOURNAL_ENTRIES {
-            self.journal.pop_front();
-        }
+        self.journal_trim();
+    }
+
+    fn journal_trim(&mut self) {
+        let excess = self.journal.len().saturating_sub(MAX_JOURNAL_ENTRIES);
+        drop(self.journal.drain(..excess));
+        drop(self.journal_seqs.drain(..excess));
+        #[cfg(not(target_arch = "wasm32"))]
+        self.deferred_journal.retain_mut(|(token, position)| {
+            if let Some(remaining) = position.checked_sub(excess) {
+                *position = remaining;
+                token.strong_count() > 0
+            } else {
+                false
+            }
+        });
     }
 
     /// Convenience: execute with `{}` params.
@@ -3306,6 +3419,80 @@ mod journal_tests {
         let last_name = format!("t{}", MAX_JOURNAL_ENTRIES + 499);
         assert_eq!(last, Some(last_name.as_str()));
         assert_eq!(e.journal.back().map(|(id, _)| id.as_str()), Some("track.new"));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn deferred_journal_entries_follow_invocation_order_across_session_replacement() {
+        for completions in [[2, 1, 0], [0, 2, 1]] {
+            let mut e = Engine::default();
+            let first = e.journal_reserve(&json!({"dir": "first"}));
+            let second = e.journal_reserve(&json!({"dir": "second"}));
+            let canceled = e.journal_reserve(&json!({"dir": "canceled"}));
+            assert!(e.journal.is_empty());
+            e.execute("session.new", &json!({"name": "Replacement"})).unwrap();
+            let third = e.journal_reserve(&json!({"dir": "third"}));
+            drop(canceled);
+
+            let mut jobs = [Some(first), Some(second), Some(third)];
+            for at in completions {
+                e.journal_finish(io::ClipExport::COMMAND, jobs[at].take().unwrap());
+            }
+            let order: Vec<_> = e.journal.iter().map(|(id, args)| args["dir"].as_str().unwrap_or(id.as_str())).collect();
+            assert_eq!(order, ["first", "second", "session.new", "third"]);
+            assert_eq!(e.session().name, "Replacement");
+            assert!(e.deferred_journal.is_empty());
+            assert_eq!(e.journal.len(), e.journal_seqs.len());
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn deferred_journal_entries_cannot_displace_newer_entries_or_join_another_engine() {
+        let mut e = Engine::default();
+        let expired = e.journal_reserve(&json!({"dir": "expired"}));
+        for _ in 0..MAX_JOURNAL_ENTRIES {
+            e.journal_append("track.new", &json!({}));
+        }
+        let kept = e.journal_reserve(&json!({"dir": "kept"}));
+        e.journal_append("track.rename", &json!({}));
+        e.journal_finish(io::ClipExport::COMMAND, expired);
+        e.journal_finish(io::ClipExport::COMMAND, kept);
+        assert_eq!(e.journal.len(), MAX_JOURNAL_ENTRIES);
+        assert_eq!(e.journal.len(), e.journal_seqs.len());
+        let exports: Vec<_> = e.journal.iter().filter(|(id, _)| id == io::ClipExport::COMMAND).collect();
+        assert_eq!(exports.len(), 1);
+        assert_eq!(exports[0].1["dir"], "kept");
+        assert_eq!(e.journal.back().map(|(id, _)| id.as_str()), Some("track.rename"));
+
+        let foreign = e.journal_reserve(&json!({"dir": "foreign"}));
+        let mut other = Engine::default();
+        other.journal_finish(io::ClipExport::COMMAND, foreign);
+        assert!(other.journal.is_empty());
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn deferred_journal_entries_survive_cancelled_drag_in_order() {
+        let mut e = Engine::default();
+        let t = e.session_mut().add_track(soundcraft_model::TrackKind::Audio, soundcraft_model::ChannelFormat::Mono, None);
+        let before = e.journal_reserve(&json!({"dir": "before-drag"}));
+        e.execute_merged("mix.volume", &json!({"track": t.0, "db": -1.0}), "fader").unwrap();
+        let between = e.journal_reserve(&json!({"dir": "mid-drag"}));
+        e.execute_merged("mix.volume", &json!({"track": t.0, "db": -3.0}), "fader").unwrap();
+        let after = e.journal_reserve(&json!({"dir": "after-drag"}));
+
+        // Finish both exports while the drag is still active, then cancel the drag.
+        e.journal_finish(io::ClipExport::COMMAND, between);
+        e.journal_finish(io::ClipExport::COMMAND, before);
+        assert!(e.cancel_merge("fader"));
+        assert_eq!(e.session().track(t).unwrap().mixer.volume_db, 0.0);
+
+        // A third reservation made before cancelling must still land after both earlier exports.
+        e.journal_finish(io::ClipExport::COMMAND, after);
+        let order: Vec<_> = e.journal.iter().map(|(id, args)| args["dir"].as_str().unwrap_or(id.as_str())).collect();
+        assert_eq!(order, ["before-drag", "mid-drag", "after-drag"]);
+        assert_eq!(e.journal.len(), e.journal_seqs.len());
     }
 
     #[test]
