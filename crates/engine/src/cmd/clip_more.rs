@@ -5,6 +5,8 @@ use super::{CommandSpec, bad, clip_ids_param, has_selection, str_param};
 use super::more_util::{render_stretched, replace_clip};
 use crate::{Engine, Result, cmd};
 use serde_json::{Value, json};
+use soundcraft_dsp::follow::part;
+use soundcraft_midi::Note;
 use soundcraft_model::{Clip, ClipContent, ClipId, Session, TrackId};
 use soundcraft_time::{Range, Samples};
 use std::collections::{HashMap, HashSet};
@@ -78,7 +80,7 @@ pub fn specs() -> Vec<CommandSpec> {
 }
 
 fn regroup(e: &mut Engine, p: &Value) -> Result<Value> {
-    let ids = clip_ids_param(e, p);
+    let ids = clip_ids_param(e, "clip.regroup", p)?;
     if ids.len() < 2 {
         return Err(bad("clip.regroup", "select two or more clips"));
     }
@@ -109,22 +111,159 @@ fn same_content(a: &Clip, b: &Clip) -> bool {
     }
 }
 
+/// How long `c` is: MIDI in ticks, as its notes are timed, anything else in samples.
+fn size(s: &Session, c: &Clip) -> f64 {
+    match c.content {
+        ClipContent::Midi { .. } => s.tempo.samples_to_ticks_f(c.end(), s.sample_rate) - s.tempo.samples_to_ticks_f(c.start, s.sample_rate),
+        _ => c.length as f64,
+    }
+}
+
+/// The most ticks that two copies of a MIDI loop differ by because their ends are on whole samples: two samples are less
+/// at any usual tempo.
+const ROUNDED_TICKS: f64 = 0.25;
+
+/// How much longer clip `a` is than clip `b`, 0 when they are the same. Copies of a MIDI loop at two tempos differ in
+/// samples, and so by one can copies at one tempo where a bar is no whole number of them, but not in ticks.
+fn longer(s: &Session, a: &Clip, b: &Clip) -> f64 {
+    let by = size(s, a) - size(s, b);
+    if a.length == b.length || by.abs() < ROUNDED_TICKS { 0.0 } else { by }
+}
+
 /// Whether `a` and `b`, which follow each other, are copies of the same material.
-fn same_material(clips: &[Clip], a: &Clip, b: &Clip) -> bool {
+fn same_material(s: &Session, clips: &[Clip], a: &Clip, b: &Clip) -> bool {
     let same_loop = a.loop_id.is_some() && a.loop_id == b.loop_id;
+    if same_loop && (split_by_notes(s, clips, a) || split_by_notes(s, clips, b)) {
+        return false;
+    }
     match a.length.abs_diff(b.length) {
-        0 if same_loop => !pieces(clips, a, b),
-        0 => same_content(a, b),
+        _ if longer(s, a, b) == 0.0 => {
+            if same_loop {
+                // As long in samples, but not in beats: the tempo changed after the loop was made, or one is a piece of a copy.
+                let same_beats = (size(s, a) - size(s, b)).abs() < ROUNDED_TICKS;
+                if same_beats || same_content(a, b) { !pieces(s, clips, a, b) } else { !piece_beside_whole(s, clips, a, b) }
+            } else {
+                same_content(a, b)
+            }
+        }
         // Copies that an import brought to another tempo or sample rate can differ by a sample or two.
-        1 | 2 => same_loop && same_content(a, b) && !pieces(clips, a, b),
+        1 | 2 => same_loop && same_content(a, b) && !pieces(s, clips, a, b),
         _ => false,
     }
+}
+
+/// Whether MIDI clip `c` has notes that start at tick `from` or later.
+fn has_notes(c: &Clip, from: f64) -> bool {
+    matches!(&c.content, ClipContent::Midi { sequence } if sequence.notes.iter().any(|n| n.start as f64 >= from))
+}
+
+/// Whether MIDI clip `c` has notes past its end. A cut takes the notes behind it out of the first piece, so `c` was not cut
+/// there: it is a whole copy that is too short for its notes since the tempo got slower.
+fn not_cut_at_end(s: &Session, c: &Clip) -> bool {
+    has_notes(c, size(s, c))
+}
+
+/// Whether MIDI clips `first` and `second`, which are equally long in samples, can be the two pieces of a copy as long as `x`:
+/// `x` is as long as both in samples, and in ticks too, unless the tempo changed since the loop was made. When it got slower at
+/// `x`, that has notes past its end. When it got faster at `second`, that counts as no longer than `first`.
+fn as_long_as_both(s: &Session, x: &Clip, first: &Clip, second: &Clip) -> bool {
+    x.loop_id == first.loop_id
+        && x.length.saturating_add(2) >= first.length.saturating_add(second.length)
+        && (size(s, x) >= size(s, first) + size(s, second).min(size(s, first)) - ROUNDED_TICKS || not_cut_at_end(s, x))
+}
+
+/// Whether `long` is only a copy at a faster tempo of what `clip` is a copy of too, not a whole one with `clip` as its part
+/// from tick `from` on: `clip` has notes, and `long` has none there.
+fn only_faster(long: &Clip, clip: &Clip, from: f64) -> bool {
+    has_notes(clip, 0.0) && !has_notes(long, from)
+}
+
+/// Whether the MIDI clip `short` plays the notes that `long` has from tick `from` on, as a piece of a split copy does.
+fn plays_part_of(s: &Session, long: &Clip, short: &Clip, from: f64) -> bool {
+    let (ClipContent::Midi { sequence: whole }, ClipContent::Midi { sequence: part }) = (&long.content, &short.content) else { return false };
+    let (from, len) = (from.round() as i64, size(s, short).round() as i64);
+    let there = whole.notes.iter().filter(|n| (from..from.saturating_add(len)).contains(&n.start));
+    // A split is on a whole tick, so it can be one off.
+    there.clone().count() == part.notes.len()
+        && there.zip(&part.notes).all(|(n, m)| n.pitch == m.pitch && n.start.saturating_sub(from).abs_diff(m.start) <= 1)
+}
+
+/// The ticks, in order, from which `whole` has the notes of `part`, whatever else it has there.
+fn places_in(whole: &[Note], part: &[Note]) -> Vec<i64> {
+    let Some(first) = part.first() else { return Vec::new() };
+    let there = |by: i64| {
+        let mut rest = whole.iter();
+        part.iter().all(|n| rest.any(|w| w.pitch == n.pitch && w.start == n.start.saturating_add(by)))
+    };
+    let starts = whole.iter().filter(|w| w.pitch == first.pitch).map(|w| w.start.saturating_sub(first.start));
+    starts.filter(|&by| by >= 0 && there(by)).collect()
+}
+
+/// Whether MIDI clip `c` is a piece of a split copy by its notes: a clip of the loop has those of `c` and of the clip that
+/// touches it, one behind the other. This holds at any tempo, also when it changed after the split. A clip that got the notes
+/// of its copies a second time has them like that too, but those copies are the same and as long as it is.
+fn split_by_notes(s: &Session, clips: &[Clip], c: &Clip) -> bool {
+    fn notes(c: &Clip) -> &[Note] {
+        if let ClipContent::Midi { sequence } = &c.content { &sequence.notes } else { &[] }
+    }
+    let in_loop = |x: &&Clip| x.loop_id.is_some() && x.loop_id == c.loop_id && x.id != c.id;
+    // In a loop whose clips are all equally long, one with some of the notes of another in their places was only edited.
+    let equally_long = clips.iter().filter(in_loop).all(|x| x.length.abs_diff(c.length) <= 2 && (size(s, x) - size(s, c)).abs() < ROUNDED_TICKS);
+    clips.iter().filter(in_loop).filter(|x| x.end() == c.start || x.start == c.end()).any(|x| {
+        let (one, two) = if x.start < c.start { (x, c) } else { (c, x) };
+        let (first, second) = (notes(one), notes(two));
+        // The two are whole copies when they are as long as `w` in beats. Pieces can be that too, when the tempo changed after
+        // the split: then `second` starts in `w` where `first` ends, or is half of `w` behind it and `w` is longer in samples.
+        let whole_copies = |w: &Clip, behind: i64| {
+            let as_long = |p: &Clip| (size(s, p) - size(s, w)).abs() < ROUNDED_TICKS;
+            let at_end = (behind as f64 - size(s, one)).abs() <= 1.0;
+            let half = (2.0 * behind as f64 - size(s, w)).abs() <= 2.0 && (one.length != w.length || two.length != w.length);
+            same_content(one, two) && as_long(one) && as_long(two) && !at_end && !half
+        };
+        clips.iter().filter(in_loop).filter(|w| w.id != x.id && notes(w).len() >= first.len() + second.len()).any(|w| {
+            let behind = places_in(notes(w), second);
+            if equally_long && behind.first() == Some(&0) {
+                return false;
+            }
+            let mut behind = behind.into_iter();
+            match first.iter().map(|n| n.start).max() {
+                Some(last) => places_in(notes(w), first)
+                    .first()
+                    .is_some_and(|from| behind.any(|by| by > from.saturating_add(last) && !whole_copies(w, by - from))),
+                // Nothing plays in the first piece: the second one's notes come later in the whole copy.
+                None => behind.next().is_some_and(|by| by > 0),
+            }
+        })
+    })
+}
+
+/// Whether one of `a` and `b`, which follow each other in one loop at two tempos and are equally long in samples, can be only
+/// a piece of a copy.
+fn piece_beside_whole(s: &Session, clips: &[Clip], a: &Clip, b: &Clip) -> bool {
+    let (first, second) = if a.start <= b.start { (a, b) } else { (b, a) };
+    if clips.iter().any(|x| as_long_as_both(s, x, first, second)) {
+        return true;
+    }
+    let by = size(s, first) - size(s, second);
+    if by > 0.0 {
+        // The first piece of a copy lost the notes that the whole one still has behind it.
+        return !not_cut_at_end(s, second) && has_notes(first, size(s, second));
+    }
+    // The last piece plays the end of a whole copy, or the rest of its own copy is before it.
+    let rest = |x: &Clip| {
+        x.end() == first.start
+            && x.loop_id == first.loop_id
+            && size(s, x) + size(s, first) <= size(s, second) + ROUNDED_TICKS
+            && !same_content(x, second)
+            && !not_cut_at_end(s, x)
+    };
+    plays_part_of(s, second, first, -by) || !only_faster(second, first, -by) && clips.iter().any(rest)
 }
 
 /// Whether `a` and `b`, two clips of one loop, are pieces of copies that were split. Pieces can hold the same when a phrase
 /// repeats, but then a whole copy is longer. Pieces of audio also show it themselves: they start one or more of their
 /// lengths apart in the recording.
-fn pieces(clips: &[Clip], a: &Clip, b: &Clip) -> bool {
+fn pieces(s: &Session, clips: &[Clip], a: &Clip, b: &Clip) -> bool {
     if let (ClipContent::Audio { offset: o1, .. }, ClipContent::Audio { offset: o2, .. }) = (&a.content, &b.content)
         && o1 != o2
     {
@@ -138,22 +277,32 @@ fn pieces(clips: &[Clip], a: &Clip, b: &Clip) -> bool {
             return true;
         }
     }
+    let (first, second) = if a.start <= b.start { (a, b) } else { (b, a) };
+    // (a piece has notes past its end too when the tempo got slower after the split)
+    let as_long = |x: &Clip| as_long_as_both(s, x, first, second);
+    if not_cut_at_end(s, first) && !clips.iter().any(as_long) {
+        return false;
+    }
     // A split copy leaves pieces that start at different places in it, so a longer clip with the very same material is no whole
     // copy of theirs: it is a copy that was pulled out longer, or one that an import brought to a slower part of the song.
-    let whole = a.length.saturating_add(b.length).saturating_sub(2);
-    clips.iter().any(|x| x.loop_id == a.loop_id && x.length >= whole && !(same_content(a, b) && same_content(a, x)))
+    let rounded = if matches!(a.content, ClipContent::Midi { .. }) { ROUNDED_TICKS } else { 2.0 };
+    let whole = size(s, a) + size(s, b) - rounded;
+    let faster = |x: &Clip| x.length == a.length && only_faster(x, second, size(s, first));
+    let long_enough = |x: &Clip| x.loop_id == a.loop_id && size(s, x) >= whole || as_long(x);
+    clips.iter().any(|x| long_enough(x) && !(same_content(a, b) && same_content(a, x) || faster(x)))
 }
 
 /// Whether `short` is the last iteration of `full`'s loop, cut short at its end. It shares the loop,
 /// it is shorter, and no clip of the loop starts where it ends, as the other half of a split clip
 /// does. When `full` is a whole copy (an iteration of the same length ends where it starts), that is
 /// enough. When `full` is the loop's origin alone, `short` also has to hold `full`'s material.
-fn cut_short(clips: &[Clip], full: &Clip, short: &Clip) -> bool {
-    let whole_copy = || clips.iter().any(|x| x.id != full.id && x.end() == full.start && same_material(clips, x, full));
+fn cut_short(s: &Session, clips: &[Clip], full: &Clip, short: &Clip) -> bool {
+    let whole_copy = || clips.iter().any(|x| x.id != full.id && x.end() == full.start && same_material(s, clips, x, full));
     full.loop_id.is_some()
         && full.loop_id == short.loop_id
-        && short.length < full.length
+        && longer(s, full, short) > 0.0
         && !clips.iter().any(|x| x.loop_id == short.loop_id && x.start == short.end())
+        && !split_by_notes(s, clips, full)
         && (whole_copy() || same_content(full, short))
 }
 
@@ -164,7 +313,8 @@ fn loop_chain(s: &Session, t: TrackId, id: ClipId) -> Vec<ClipId> {
     let clips = tr.clips();
     let Some(mut cur) = clips.iter().find(|c| c.id == id) else { return Vec::new() };
     let mut guard = 0;
-    while let Some(prev) = clips.iter().find(|x| x.id != cur.id && x.end() == cur.start && (same_material(clips, x, cur) || cut_short(clips, x, cur)))
+    while let Some(prev) =
+        clips.iter().find(|x| x.id != cur.id && x.end() == cur.start && (same_material(s, clips, x, cur) || cut_short(s, clips, x, cur)))
     {
         cur = prev;
         guard += 1;
@@ -173,11 +323,11 @@ fn loop_chain(s: &Session, t: TrackId, id: ClipId) -> Vec<ClipId> {
         }
     }
     let mut chain = vec![cur.id];
-    while let Some(next) = clips.iter().find(|x| !chain.contains(&x.id) && x.start == cur.end() && same_material(clips, x, cur)) {
+    while let Some(next) = clips.iter().find(|x| !chain.contains(&x.id) && x.start == cur.end() && same_material(s, clips, x, cur)) {
         chain.push(next.id);
         cur = next;
     }
-    if let Some(last) = clips.iter().find(|x| !chain.contains(&x.id) && x.start == cur.end() && cut_short(clips, cur, x)) {
+    if let Some(last) = clips.iter().find(|x| !chain.contains(&x.id) && x.start == cur.end() && cut_short(s, clips, cur, x)) {
         chain.push(last.id);
     }
     chain
@@ -195,7 +345,7 @@ fn unloop(e: &mut Engine, p: &Value) -> Result<Value> {
         Some("flatten") => false,
         Some(m) => return Err(bad(id, format!("unknown mode `{m}`"))),
     };
-    let ids = clip_ids_param(e, p);
+    let ids = clip_ids_param(e, id, p)?;
     let s = e.session_mut();
     // All the loops are found before any is changed: what a loop is made of depends on the other clips of the track, and
     // taking the copies of one away must not change what another one is.
@@ -233,12 +383,13 @@ fn unloop(e: &mut Engine, p: &Value) -> Result<Value> {
     if affected == 0 {
         return Err(bad(id, "the selection is not a looped clip"));
     }
+    crate::edit::forget_performances(s, &gone);
     s.edit.selected_clips.retain(|c| !gone.contains(c));
     Ok(json!({"copies": affected, "removed": remove}))
 }
 
 fn effects_set(e: &mut Engine, p: &Value) -> Result<Value> {
-    let ids = clip_ids_param(e, p);
+    let ids = clip_ids_param(e, "clip.effects_set", p)?;
     let params = p.get("params").and_then(Value::as_object).ok_or_else(|| bad("clip.effects_set", "`params` must be an object of numbers"))?;
     let vals: Vec<(String, f64)> = params
         .iter()
@@ -258,7 +409,7 @@ fn effects_set(e: &mut Engine, p: &Value) -> Result<Value> {
 }
 
 fn effects_bypass(e: &mut Engine, p: &Value) -> Result<Value> {
-    let ids = clip_ids_param(e, p);
+    let ids = clip_ids_param(e, "clip.effects_bypass", p)?;
     if ids.is_empty() {
         return Err(bad("clip.effects_bypass", "select a clip"));
     }
@@ -272,10 +423,11 @@ fn effects_bypass(e: &mut Engine, p: &Value) -> Result<Value> {
 }
 
 fn effects_render(e: &mut Engine, p: &Value) -> Result<Value> {
-    let ids = clip_ids_param(e, p);
+    let ids = clip_ids_param(e, "clip.effects_render", p)?;
+    let all = ids.len().max(1) as f32;
     let mut n = 0;
-    for id in &ids {
-        if crate::io::render_clip_gain(e, "clip.effects_render", *id, true)? {
+    for (i, id) in ids.iter().enumerate() {
+        if part(i as f32 / all, (i + 1) as f32 / all, || crate::io::render_clip_gain(e, "clip.effects_render", *id, true))? {
             n += 1;
         }
         let s = e.session_mut();
@@ -300,7 +452,7 @@ struct Conformed {
 
 fn conform(e: &mut Engine, p: &Value) -> Result<Value> {
     let id = "clip.conform_to_tempo";
-    let ids = clip_ids_param(e, p);
+    let ids = clip_ids_param(e, id, p)?;
     let given = p.get("source_bpm").and_then(Value::as_f64).filter(|b| b.is_finite());
     if let Some(b) = given
         && !(5.0..=1000.0).contains(&b)
@@ -330,6 +482,10 @@ fn conform(e: &mut Engine, p: &Value) -> Result<Value> {
         let whole = ((len0 * ratio).round() as Samples).max(1);
         let same_speed = (ratio - c.stretch).abs() <= 1e-9;
         clip.length = if same_speed { c.length } else { whole };
+        if !same_speed {
+            let by = ratio / speed(&c);
+            crate::edit::move_marks(&mut clip, |at| soundcraft_time::to_samples(at as f64 * by));
+        }
         out.push(json!({"clip": cid, "source_bpm": src_bpm, "bpm": now, "stretch": ratio}));
         if let Some(out) = out.last_mut().filter(|_| clip.length < whole) {
             out["shortened"] = json!(true);
@@ -362,10 +518,15 @@ fn conform(e: &mut Engine, p: &Value) -> Result<Value> {
     Ok(json!({"clips": out}))
 }
 
+/// The stretch the mixer plays a clip at.
+pub(super) fn speed(c: &Clip) -> f64 {
+    if c.stretch.is_finite() && c.stretch > 0.0 { c.stretch } else { 1.0 }
+}
+
 /// How long a clip is at the speed of its file. The length that the first conform recorded is exact, however often the
 /// clip was conformed since, but only counts while nothing has cut or trimmed the clip.
 fn unstretched_len(s: &Session, c: &Clip) -> f64 {
-    let stretch = if c.stretch.is_finite() && c.stretch > 0.0 { c.stretch } else { 1.0 };
+    let stretch = speed(c);
     let value = |key: &str| s.edit.values.get(&format!("clip.{key}.{}", c.id.0)).copied();
     // Sessions saved before `conformed_len` was recorded have only `len0`.
     let whole = |len0: &f64| value("conformed_len").unwrap_or_else(|| (len0 * stretch).round()) == c.length as f64;
@@ -472,7 +633,7 @@ fn overwrite(s: &mut Session, track: TrackId, range: Range, layers: &mut HashMap
 
 fn remove_pitch_shift(e: &mut Engine, p: &Value) -> Result<Value> {
     let id = "clip.remove_pitch_shift";
-    let ids = clip_ids_param(e, p);
+    let ids = clip_ids_param(e, id, p)?;
     let folder = crate::io::RenderFolder::for_session(e);
     let s = e.session_mut();
     let mut n = 0;
@@ -488,6 +649,8 @@ fn remove_pitch_shift(e: &mut Engine, p: &Value) -> Result<Value> {
         nc.stretch = 1.0;
         replace_clip(s, t, cid, nc);
         super::more_util::audio_rendered(s, &c, c.length);
+        // A warped clip's points stay on its sound, which is now in the new file.
+        super::clip::rendered_anew(s, &c, 1.0);
         n += 1;
     }
     Ok(json!({"clips": n}))
@@ -1122,6 +1285,55 @@ mod tests {
         e.execute("event.tempo", &json!({"bpm": 100.0})).unwrap();
         e.execute("clip.conform_to_tempo", &json!({"clips": clips})).unwrap();
         assert_eq!(spans(&e, t)[0], (0, 96_000));
+    }
+
+    /// Clip gain and the sync point are set on a place in the sound, and stay there.
+    #[test]
+    fn clip_gain_and_the_sync_point_stay_on_the_sound() {
+        let (mut e, t, id) = steady(96_000);
+        let line = vec![(0, 0.0), (48_000, 0.0), (48_001, -60.0), (96_000, -60.0)];
+        let c = e.session_mut().find_clip_mut(id).unwrap();
+        (c.gain_env, c.sync_point) = (line.clone(), 48_000);
+        e.execute("clip.conform_to_tempo", &json!({"clip": id.0})).unwrap();
+        for (bpm, half) in [(240.0, 24_000), (60.0, 96_000), (120.0, 48_000)] {
+            e.execute("event.tempo", &json!({"bpm": bpm})).unwrap();
+            e.execute("clip.conform_to_tempo", &json!({"clip": id.0})).unwrap();
+            let c = e.session().find_clip(id).unwrap().1;
+            assert_eq!((c.length, c.sync_point), (half * 2, half), "at {bpm}");
+            assert!(c.env_db_at(half - half / 10) > -1.0 && c.env_db_at(half + half / 10) < -59.0, "at {bpm}: {:?}", c.gain_env);
+            assert_eq!(c.gain_env.len(), line.len(), "at {bpm}: no point is lost");
+        }
+        // And in what is heard: the second half is the quiet one.
+        e.execute("event.tempo", &json!({"bpm": 240.0})).unwrap();
+        e.execute("clip.conform_to_tempo", &json!({"clip": id.0})).unwrap();
+        let heard = |r| soundcraft_mix::render_clips(e.session(), t, r).iter().flatten().fold(0.0f32, |m, x| m.max(x.abs()));
+        assert!(heard(Range::new(1_000, 20_000)) > 0.1);
+        assert!(heard(Range::new(28_000, 47_000)) < 0.01);
+    }
+
+    /// A slower tempo stops a clip short at the next one. A sync point past that place is kept for a faster one.
+    #[test]
+    fn a_sync_point_past_where_the_next_clip_stops_a_clip_comes_back() {
+        let (mut e, t, id) = steady(96_000);
+        let s = e.session_mut();
+        let source = s.find_clip(id).unwrap().1.source().unwrap();
+        let next = s.new_clip_id();
+        crate::edit::place_clip(s, t, Clip::audio(next, "next", source, 0, 96_000, 96_000));
+        s.find_clip_mut(id).unwrap().sync_point = 60_000;
+        let conform = |e: &mut Engine, bpm: f64| {
+            e.execute("event.tempo", &json!({"bpm": bpm})).unwrap();
+            e.execute("clip.conform_to_tempo", &json!({"clips": [id.0, next.0]})).unwrap();
+            let c = e.session().find_clip(id).unwrap().1;
+            (c.length, c.sync_point)
+        };
+        assert_eq!(conform(&mut e, 120.0), (96_000, 60_000));
+        assert_eq!(conform(&mut e, 60.0), (96_000, 120_000));
+        assert_eq!(conform(&mut e, 120.0), (96_000, 60_000));
+        // Such a clip can still be duplicated.
+        conform(&mut e, 60.0);
+        e.execute("edit.duplicate", &json!({"tracks": [t.0], "start": 0, "end": 96_000})).unwrap();
+        let clips = e.session().track(t).unwrap().clips();
+        assert!(clips.iter().any(|c| c.start == 96_000 && c.sync_point == 120_000), "{clips:?}");
     }
 
     /// Three pieces of a clip that was conformed first; the first one still has the clip's own id.

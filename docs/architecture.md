@@ -54,7 +54,8 @@ report.
 fades, clip effects) → trim → inserts → pre-fader sends → fader/mute (automation, VCA, trim
 automation) → post-fader sends → pan → busses → aux inputs → master faders. Independent strips
 process in parallel (in a bounce, a strip whose hosted plugin gets knob changes stays on the calling thread, as some plugins take them only there); plugin delay compensation aligns every path, the master faders' inserts included, except a monitored input,
-which is heard without waiting for the slowest track (as Pro Tools suspends compensation on it). The same engine renders
+which is heard without waiting for the slowest track (as Pro Tools suspends compensation on it), though heard once on a
+path that shares the main mix's channels; the return of an aux it feeds comes later by the slowest aux return's latency. The same engine renders
 bounces offline (`RangeRender`, streamed to the file block by block) and realtime playback
 (`soundcraft_playback::Player`, which owns it on the audio thread and receives new session
 snapshots through a channel).
@@ -64,8 +65,10 @@ then), opened as two separate cpal streams. A mix block is as long as the device
 samples at most (a longer callback takes several), and the mix resamples to the device rate when they
 differ. ASIO is an opt-in build feature (see [`hardware-parity.md`](hardware-parity.md)).
 Long PCM WAV and AIFF sources at the session's
-rate play from disk, a few blocks at a time in memory; other sources are decoded whole into the
-`SourcePool`. Recordings are written to disk as they record, a long take going on in a new file.
+rate play from disk, a few blocks at a time in memory, and other long files are converted to one
+as they are imported; other sources (short ones, movie soundtracks, links to files that can't
+play as they are) are decoded whole into the `SourcePool`. Recordings are
+written to disk as they record, a long take going on in a new file.
 
 Files played from disk (`crates/mix/src/stream.rs`) share one memory limit for the whole app:
 about an eighth of the computer's memory (2 GB with 16 GB) unless `setup.disk_cache` or

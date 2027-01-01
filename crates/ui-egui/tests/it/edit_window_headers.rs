@@ -101,6 +101,178 @@ fn header_keys_freeze_silence_and_show_automation() {
     assert_eq!(h.state().ui.window, MainWindow::Edit);
 }
 
+#[test]
+fn inactive_tracks_disable_mixer_buttons_and_slots_until_reactivated() {
+    let (mut h, id, _) = harness("Kick", "medium", "view.edit_inserts_ae");
+    let mut run = |command, params| h.state_mut().run(command, params).unwrap();
+    run("view.edit_sends_ae", json!({}));
+    run("mix.send", json!({"track": id.0, "slot": 0, "bus": "Verb", "level_db": -12.0, "pre_fader": true}));
+    run("mix.mute", json!({"track": id.0, "value": true}));
+    let before = serde_json::to_value(kick(&h).mixer).unwrap();
+    let labels = [
+        "Mute for Kick",
+        "Solo for Kick",
+        "Record enable for Kick",
+        "Input monitoring for Kick",
+        "Insert A for Kick",
+        "Insert C for Kick",
+        "a, Send A for Kick",
+        "Verb, Send A level for Kick",
+        "b, Send B for Kick",
+    ];
+
+    for window in [MainWindow::Edit, MainWindow::Mix] {
+        h.state_mut().ui.window = window;
+        h.state_mut().ui.plugin_windows.push((id, 0));
+        h.state_mut().ui.send_window = Some((id, 0));
+        h.state_mut().run("track.make_inactive", json!({"tracks": [id.0], "inactive": true})).unwrap();
+        h.run_steps(4);
+        assert!(kick(&h).inactive);
+        assert!(h.state().ui.plugin_windows.is_empty());
+        assert!(h.state().ui.send_window.is_none());
+        for label in labels {
+            let node = h.get_by_label(label);
+            assert!(node.accesskit_node().is_disabled(), "{window:?}: {label}");
+            let at = node.rect().center();
+            click(&mut h, at);
+        }
+        assert!(h.query_by_label("DESTINATION").is_none());
+        assert!(h.state().ui.plugin_windows.is_empty());
+        assert!(h.state().ui.send_window.is_none());
+        assert_eq!(serde_json::to_value(kick(&h).mixer).unwrap(), before);
+        assert!(!h.get_by_label("Mute for Snare").accesskit_node().is_disabled());
+
+        h.state_mut().run("track.make_inactive", json!({"tracks": [id.0], "inactive": false})).unwrap();
+        h.run_steps(4);
+        for label in labels {
+            assert!(!h.get_by_label(label).accesskit_node().is_disabled(), "{window:?}: {label}");
+        }
+        assert!(!kick(&h).inactive);
+        assert_eq!(serde_json::to_value(kick(&h).mixer).unwrap(), before);
+    }
+    let mute = h.get_by_label("Mute for Kick").rect().center();
+    click(&mut h, mute);
+    assert!(!kick(&h).mixer.mute);
+}
+
+/// The colours painted inside the control named `label`: its faces, marks and text.
+fn painted(h: &Harness<'_, SoundApp>, label: &str) -> Vec<egui::Color32> {
+    let area = h.get_by_label(label).rect().expand(2.0);
+    let mut colors = Vec::new();
+    for clipped in &h.output().shapes {
+        if !area.contains_rect(clipped.shape.visual_bounding_rect()) {
+            continue;
+        }
+        match &clipped.shape {
+            egui::Shape::Mesh(mesh) => colors.extend(mesh.vertices.iter().map(|v| v.color)),
+            egui::Shape::Text(text) => colors.extend(text.galley.job.sections.iter().map(|s| s.format.color)),
+            egui::Shape::Circle(circle) => colors.push(circle.fill),
+            _ => {}
+        }
+    }
+    assert!(!colors.is_empty(), "{label} painted nothing");
+    colors
+}
+
+#[test]
+fn inactive_tracks_still_show_bypassed_inserts_and_muted_sends() {
+    let (mut h, id, _) = harness("Kick", "medium", "view.edit_inserts_ae");
+    let mut run = |command, params| h.state_mut().run(command, params).unwrap();
+    run("view.edit_sends_ae", json!({}));
+    run("mix.send", json!({"track": id.0, "slot": 0, "bus": "Verb"}));
+    run("track.make_inactive", json!({"tracks": [id.0], "inactive": true}));
+
+    for window in [MainWindow::Edit, MainWindow::Mix] {
+        h.state_mut().ui.window = window;
+        h.run_steps(4);
+        let (insert, send) = (painted(&h, "Insert A for Kick"), painted(&h, "a, Send A for Kick"));
+        h.state_mut().run("mix.insert_bypass", json!({"track": id.0, "slot": 0, "value": true})).unwrap();
+        h.state_mut().run("mix.send_level", json!({"track": id.0, "slot": 0, "mute": true})).unwrap();
+        h.run_steps(4);
+        assert_ne!(painted(&h, "Insert A for Kick"), insert, "{window:?}: the bypassed insert looks active");
+        assert_ne!(painted(&h, "a, Send A for Kick"), send, "{window:?}: the muted send looks unmuted");
+        h.state_mut().run("mix.insert_bypass", json!({"track": id.0, "slot": 0, "value": false})).unwrap();
+        h.state_mut().run("mix.send_level", json!({"track": id.0, "slot": 0, "mute": false})).unwrap();
+        h.run_steps(4);
+        assert_eq!(painted(&h, "Insert A for Kick"), insert, "{window:?}");
+        assert_eq!(painted(&h, "a, Send A for Kick"), send, "{window:?}");
+    }
+}
+
+#[test]
+fn inactive_edit_instrument_field_closes_and_cannot_reopen_the_picker() {
+    let (mut h, id, _) = harness("Keys", "large", "view.edit_io");
+    let field = "Instrument for Keys";
+    let before = track(&h, "Keys").instrument.unwrap().plugin;
+    let active = h.get_by_label(field);
+    assert!(!active.accesskit_node().is_disabled());
+    let at = active.rect().center();
+    click(&mut h, at);
+    assert!(h.query_by_label("Built-in").is_some());
+
+    h.state_mut().run("track.make_inactive", json!({"tracks": [id.0], "inactive": true})).unwrap();
+    h.run_steps(4);
+    assert!(!egui::Popup::is_any_open(&h.ctx));
+    assert!(h.get_by_label(field).accesskit_node().is_disabled());
+    click(&mut h, at);
+    assert!(h.query_by_label("Built-in").is_none());
+    assert_eq!(track(&h, "Keys").instrument.unwrap().plugin, before);
+
+    h.state_mut().run("track.make_inactive", json!({"tracks": [id.0], "inactive": false})).unwrap();
+    h.run_steps(4);
+    assert!(!h.get_by_label(field).accesskit_node().is_disabled());
+    click(&mut h, at);
+    assert!(h.query_by_label("Built-in").is_some());
+}
+
+#[test]
+fn track_menu_offers_instrument_actions_only_for_active_tracks() {
+    let (mut h, id, _) = harness("Keys", "large", "view.edit_io");
+    h.state_mut().engine.session_mut().edit.selected_tracks = vec![id];
+    let before = track(&h, "Keys").instrument.unwrap().plugin;
+    // Track > Instrument, in the in-window menu bar.
+    let open_picker = |h: &mut Harness<'_, SoundApp>| {
+        let track_menu = h.get_by_label("Track").rect().center();
+        click(h, track_menu);
+        let instrument_menu = h.get_by_label("Instrument").rect().center();
+        click(h, instrument_menu);
+    };
+
+    h.state_mut().run("track.make_inactive", json!({"tracks": [id.0], "inactive": true})).unwrap();
+    h.run_steps(4);
+    open_picker(&mut h);
+    assert!(h.get_by_label("Instrument").accesskit_node().is_disabled(), "the Track menu stays open with Instrument disabled");
+    assert!(h.query_by_label("Search instruments…").is_none());
+    assert!(h.query_by_label("Edit Parameters…").is_none());
+    assert!(h.state().ui.plugin_windows.is_empty());
+    assert_eq!(track(&h, "Keys").instrument.unwrap().plugin, before);
+    click(&mut h, pos2(800.0, 990.0));
+
+    h.state_mut().run("track.make_inactive", json!({"tracks": [id.0], "inactive": false})).unwrap();
+    h.run_steps(4);
+    open_picker(&mut h);
+    let plugin = soundcraft_dsp::plugins().iter().find(|p| p.is_instrument && p.id != before).unwrap();
+    let pick = h.get_by_label_contains(plugin.name).rect().center();
+    // A picked row reaches the app in the host's `before_input` of the next frame, as the menu bar's tests drive it.
+    let host_step = |h: &mut Harness<'_, SoundApp>, event: Option<Event>| {
+        h.input_mut().events.extend(event);
+        let mut raw = std::mem::take(h.input_mut());
+        let ctx = h.ctx.clone();
+        h.state_mut().raw_input_hook(&ctx, &mut raw);
+        h.state_mut().before_input(&ctx, &raw);
+        *h.input_mut() = raw;
+        h.step();
+    };
+    let button = |pressed| Event::PointerButton { pos: pick, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+    for event in [Event::PointerMoved(pick), button(true), button(false)] {
+        host_step(&mut h, Some(event));
+    }
+    for _ in 0..4 {
+        host_step(&mut h, None);
+    }
+    assert_eq!(track(&h, "Keys").instrument.unwrap().plugin, plugin.id);
+}
+
 /// A stereo track pans each channel, and each panner has an automation lane of its own to pick (#2850).
 #[test]
 fn the_track_view_menu_offers_a_lane_for_each_panner() {
@@ -466,6 +638,118 @@ fn the_io_columns_route_menus_stay_open_while_searching() {
         .center();
     click(&mut h, search);
     assert!(h.query_by_label("no output").is_some(), "a click in the menu's search closed the Output menu");
+}
+
+/// A shorter header folds its controls together instead of dropping them: the keys move beside the name on the
+/// shortest tracks, and the view and automation mode stay for as long as there is a second row.
+#[test]
+fn a_shorter_track_header_folds_its_controls_together() {
+    const KEYS: [&str; 4] = ["Record enable for Kick", "Input monitoring for Kick", "Solo for Kick", "Mute for Kick"];
+    const SELECTORS: [&str; 2] = ["Track view for Kick", "Automation mode for Kick"];
+    for (height, selectors) in [(json!("micro"), false), (json!("mini"), false), (json!("small"), true), (json!(75), true), (json!("medium"), true)] {
+        let (mut h, id, _) = harness("Kick", "medium", "view.edit_io");
+        h.state_mut().run("track.height", json!({"tracks": [id.0], "height": height})).unwrap();
+        for _ in 0..4 {
+            step(&mut h);
+        }
+        let row = h.state().edit_layout.rows.iter().find(|(t, _)| *t == id.0).unwrap().1;
+        let header = Rect::from_min_max(pos2(row[0], row[1]), pos2(row[0] + HEADER_W, row[3]));
+        let name = h.get_by_label("Kick track name").rect();
+        let mut shown: Vec<Rect> = KEYS.iter().map(|key| h.get_by_label(key).rect()).collect();
+        assert_eq!(shown[0].min.y < name.max.y, !selectors, "{height}: the keys sit beside the name only without a second row");
+        for label in SELECTORS {
+            let selector = h.query_by_label(label);
+            assert_eq!(selector.is_some(), selectors, "{height}: {label}");
+            shown.extend(selector.map(|s| s.rect()));
+        }
+        shown.push(name);
+        for (i, a) in shown.iter().enumerate() {
+            assert!(header.expand(0.1).contains_rect(*a), "{height}: {a:?} leaves {header:?}");
+            assert!(shown[..i].iter().all(|b| !a.shrink(0.1).intersects(*b)), "{height}: {a:?} covers another control");
+        }
+
+        click(&mut h, shown[3].center());
+        assert!(kick(&h).mixer.mute, "{height}: the mute key works");
+        if selectors {
+            click(&mut h, shown[5].center());
+            let write = h.get_by_label("write").rect().center();
+            click(&mut h, write);
+            assert_eq!(kick(&h).mixer.automation_mode.label(), "write", "{height}");
+        }
+    }
+}
+
+/// The playlists stay in reach where a short track's keys take the place of the Playlists button.
+#[test]
+fn a_tracks_playlists_can_be_picked_at_every_height() {
+    for height in ["micro", "mini", "small", "medium"] {
+        let (mut h, id, _) = harness("Kick", height, "view.edit_io");
+        for (command, params) in [("playlist_new", json!({"track": id.0})), ("playlist_select", json!({"track": id.0, "index": 0}))] {
+            h.state_mut().run(&format!("track.{command}"), params).unwrap();
+        }
+        for _ in 0..4 {
+            step(&mut h);
+        }
+        let options = h.get_by_label("Track options for Kick").rect().center();
+        click(&mut h, options);
+        let playlists = h.get_by_role_and_label(Role::Button, "Playlists").rect().center();
+        click(&mut h, playlists);
+        assert_eq!(kick(&h).active_playlist, 0, "{height}");
+        let second = kick(&h).playlists[1].name.clone();
+        let choice = h.get_by_label(&second).rect().center();
+        click(&mut h, choice);
+        assert_eq!(kick(&h).active_playlist, 1, "{height}");
+    }
+}
+
+/// The view and the timebase stay in reach where a short track has no room for their controls.
+#[test]
+fn a_short_tracks_view_and_timebase_are_in_its_options() {
+    for height in ["micro", "mini"] {
+        let (mut h, _, _) = harness("Kick", height, "view.edit_io");
+        let ticks = kick(&h).ticks_timebase;
+        for (menu, item) in [("Track View", "volume"), ("Timebase", if ticks { "Samples" } else { "Ticks" })] {
+            for label in ["Track options for Kick", menu, item] {
+                let at = h.get_by_label(label).rect().center();
+                click(&mut h, at);
+            }
+        }
+        assert_eq!(kick(&h).view, "volume", "{height}");
+        assert_ne!(kick(&h).ticks_timebase, ticks, "{height}");
+    }
+}
+
+/// Tab goes through a header's controls as they sit on the screen: row by row, left to right.
+#[test]
+fn tab_follows_a_headers_controls_as_they_sit() {
+    for height in [json!("mini"), json!("small"), json!(75), json!("medium"), json!("large")] {
+        let (mut h, id, _) = harness("Kick", "medium", "view.edit_io");
+        h.state_mut().run("track.height", json!({"tracks": [id.0], "height": height})).unwrap();
+        for _ in 0..4 {
+            step(&mut h);
+        }
+        let row = h.state().edit_layout.rows.iter().find(|(t, _)| *t == id.0).unwrap().1;
+        let header = Rect::from_min_max(pos2(row[0], row[1]), pos2(row[0] + HEADER_W, row[3]));
+        h.get_by_label("Kick track name").focus();
+        let mut stops: Vec<Rect> = Vec::new();
+        loop {
+            step(&mut h);
+            step(&mut h);
+            let focused = h.ctx.memory(|m| m.focused()).expect("a focused control");
+            let rect = h.ctx.read_response(focused).expect("the focused control").rect;
+            if !header.contains(rect.center()) || stops.contains(&rect) {
+                break;
+            }
+            stops.push(rect);
+            h.key_press(egui::Key::Tab);
+        }
+        assert!(stops.len() > 4, "{height}: {stops:?}");
+        for pair in stops.windows(2) {
+            let (a, b) = (pair[0], pair[1]);
+            let same_row = a.y_range().contains(b.center().y);
+            assert!(if same_row { b.min.x > a.min.x } else { b.min.y > a.min.y }, "{height}: Tab goes back from {a:?} to {b:?}");
+        }
+    }
 }
 
 #[test]
