@@ -380,7 +380,8 @@ impl Panel<'_> {
             ink,
             cell.width() - 4.0,
         );
-        if on {
+        // EQ 1-Band's keys go without: there the lit key and its bold words are enough.
+        if on && self.at.plugin != super::eq_strip::PLUGIN {
             // A line under the words: the choice is told by more than its colour.
             let under = cell.center().x - 6.0..=cell.center().x + 6.0;
             ui.painter().hline(under, cell.bottom() - 3.0, Stroke::new(1.5, ink));

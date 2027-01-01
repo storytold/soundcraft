@@ -117,7 +117,15 @@ impl Panel<'_> {
         }
         // The stock look keeps its small knobs plain.
         let caps = self.skin.is_some();
-        for (id, x, width) in [(Some(band.freq), -46.0, 74.0), (band.q, 46.0, 60.0)] {
+        // A cut has a slope in the place of its Q, unless it is one of an older session's.
+        let slope = band.slope.filter(|_| band.has_slope_for_q(self.info, &values)).and_then(|id| self.info.param(id));
+        if let Some(slope) = slope {
+            self.caption(ui, self.spot(46.0, 198.0), "Slope", 84.0);
+            self.segments(ui, slope, Rect::from_center_size(self.spot(46.0, 220.0), vec2(88.0, 20.0)));
+            self.caption(ui, self.spot(46.0, 243.0), "dB/oct", 84.0);
+        }
+        let q = band.q.filter(|_| slope.is_none());
+        for (id, x, width) in [(Some(band.freq), -46.0, 74.0), (q, 46.0, 60.0)] {
             let Some(p) = id.and_then(|id| self.info.param(id)) else { continue };
             let field = Rect::from_center_size(self.spot(x, 255.0), vec2(width, 20.0));
             self.knob(ui, p.id, self.spot(x, 209.0), 13.0, |k| if caps { k.cap() } else { k }, field);
@@ -190,11 +198,8 @@ impl Panel<'_> {
                 }
                 if on { t.text_on(fill) } else { t.text }
             };
-            // The chosen key is told by more than its colour: a thicker curve over a line.
-            curve.paint(p, cell.center() - vec2(0.0, if on { 2.0 } else { 0.5 }), Stroke::new(if on { 2.2 } else { 1.6 }, ink));
-            if on {
-                p.hline(cell.center().x - 5.0..=cell.center().x + 5.0, cell.bottom() - 3.7, Stroke::new(1.5, ink));
-            }
+            // The chosen key is told by more than its colour: its curve is thicker.
+            curve.paint(p, cell.center() - vec2(0.0, 0.5), Stroke::new(if on { 2.2 } else { 1.6 }, ink));
             if resp.has_focus() {
                 focus_ring(p, cell);
             }

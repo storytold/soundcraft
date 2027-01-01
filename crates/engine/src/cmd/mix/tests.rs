@@ -4613,3 +4613,21 @@ fn opening_a_legacy_mod_delay_fills_in_missing_right_settings() {
     check(&target, imported);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A new EQ 1-Band has the newer filters. One from a session saved before them has no `shape`, and keeps the sound it had.
+#[test]
+fn a_new_eq_1_band_has_the_analog_filters_and_an_older_sessions_keeps_its_own() {
+    let mut e = Engine::default();
+    let t = e.execute("track.new", &json!({"kind": "audio"})).unwrap()["tracks"][0].as_u64().unwrap();
+    e.execute("mix.insert", &json!({"track": t, "slot": 0, "plugin": "eq_1band", "params": {"type": "Low Pass", "freq": 12000.0}})).unwrap();
+    let shape = |e: &Engine| {
+        let ins = e.session().track(soundcraft_model::TrackId(t)).unwrap().mixer.inserts[0].clone().unwrap();
+        let curve = |params: &[(&str, f32)]| soundcraft_dsp::eq1_response(params, &[19_000.0], 48_000.0)[0];
+        curve(&ins.params.iter().map(|(k, v)| (k.as_str(), *v)).collect::<Vec<_>>())
+    };
+    let new = shape(&e);
+    let ins = e.session_mut().track_mut(soundcraft_model::TrackId(t)).unwrap().mixer.inserts[0].as_mut().unwrap();
+    ins.params.remove("shape");
+    ins.params.remove("slope");
+    assert!(shape(&e) < new - 3.0, "squeezed: {} against {new}", shape(&e));
+}
