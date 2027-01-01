@@ -54,6 +54,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, Option<&str>)] = &[
     ("window.plugin", "Show Plugin Window", "", None),
     ("window.plugin_close", "Close Plugin Window", "", None),
     ("window.plugin_keep", "Keep Plugin Window", "", None),
+    ("window.plugin_ask_again", "Ask Plugin for Its Settings Again", "", None),
     ("window.midi_editor", "MIDI Editor", "Window > MIDI Editor", None),
     // The MIDI Editor's view. With the pointer over the piano roll, the keys of the Edit window's zoom commands run
     // these instead (`shortcuts::roll_zoom`), so they have none of their own.
@@ -224,13 +225,14 @@ const DIALOG_COMMANDS: &[&str] = &[
     "clip.clear",
     "clip.unloop",
     "track.delete",
+    "track.commit",
+    "track.bounce",
     "track.scroll_to",
     "track.playlist_delete_unused",
     "markers.add",
     "track.new",
     "track.batch_rename",
     "file.bounce_mix",
-    "track.bounce",
     "session.new",
     "file.import_audio",
     "file.import_midi",
@@ -785,6 +787,7 @@ fn agent_settings(_: &mut SoundApp, _: &Value) -> Result<Value, String> {
 pub(crate) const MENU_WINDOWS: &[(&str, &str)] = &[
     ("Setup > Appearance", "window.ui_customization"),
     ("File > Import > Session Data...", "file.import_aaf"),
+    ("File > Export > Selected Tracks as New AAF/OMF...", "file.export_aaf"),
     ("Setup > Hardware...", "window.playback_engine"),
     ("Setup > Playback Engine...", "window.playback_engine"),
     ("Setup > MIDI > MIDI Input Devices...", "window.playback_engine"),
@@ -1418,6 +1421,7 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
             }
             let mut snap = app.ui.clone();
             snap.configurations.clear();
+            snap.loopback_profile = None;
             snap.docking_version = crate::docking::LAYOUT_VERSION;
             let v = serde_json::to_value(&snap).unwrap_or_default();
             if id == "window.config_update" && !app.ui.configurations.is_empty() {
@@ -1573,6 +1577,9 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
                 Some(other) => return Some(Err(format!("`value` must be true or false, not {other}"))),
             }
             json!({"value": app.ui.loop_record_new_playlists})
+        }
+        "ui.set" if p.get("loopback_profile").is_some() => {
+            return Some(Err("Save a measured loopback profile through ui.audio_device.".into()));
         }
         "ui.set" => match serde_json::to_value(&app.ui) {
             Ok(mut cur) => {

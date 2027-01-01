@@ -24,6 +24,10 @@ The CLI test `run_imports_a_midi_file_and_bounces_audible_wav` in
 runtime. The SoundCraft contributors encoded a single quarter-note middle C by hand in format 0
 (MIT OR Apache-2.0).
 
+The loopback measurement and its tests use three original binary sequences generated
+by the SoundCraft contributors in `crates/playback/src/loopback/measure.rs` from a
+fixed seed (MIT OR Apache-2.0). No recording is bundled.
+
 ## Fonts
 
 Interface text draws in Inter Regular and SemiBold (The Inter Project Authors, OFL-1.1), subsets that
@@ -70,7 +74,7 @@ here. The subset uses default_fonts; the parent face uses monochrome_emoji_fonts
 | `assets/fonts/NotoSansSC-SoundCraftSubset.ttf` | Google LLC / Noto Project Authors | Noto Sans SC variable font, subset to the UI glyph set and pinned at weight 400 (generated with fontTools by `docs/i18n/tools/subset_web_font.py`) | SIL Open Font License 1.1 (`assets/fonts/OFL.txt`) |
 | `assets/fonts/OFL.txt` | Noto Project Authors / SIL | SIL Open Font License 1.1 text | OFL-1.1 |
 | `assets/app-icon/icon.svg` | SoundCraft contributors | original (hand-placed SVG paths; placeholder app icon) | MIT OR Apache-2.0 |
-| `assets/skins/` (all files) | SoundCraft contributors | original (knobs, faceplates, wear, lever, lamps and screws of the EQ 7-Band and EQ 1-Band windows' looks; 3D knobs and textures made by our own scripts, no photos) | MIT OR Apache-2.0 |
+| `assets/skins/` (all files) | SoundCraft contributors | original (knobs, faceplates, wear, needle meter, lever, lamps and screws of the EQ 7-Band, EQ 1-Band and Compressor windows' looks; 3D knobs and textures made by our own scripts, no photos) | MIT OR Apache-2.0 |
 | `packaging/macos/dmg/` (all files) | @XusBadia | original (macOS DMG window background and layout, from the app icon; see `packaging/macos/dmg/README.md`) | MIT OR Apache-2.0 |
 | `assets/app-icon/soundcraft-1024.png` | SoundCraft contributors | original, rendered from `icon.svg` | MIT OR Apache-2.0 |
 | `assets/app-icon/soundcraft-macos-512.png` | SoundCraft contributors | original, rendered from `icon.svg` | MIT OR Apache-2.0 |
@@ -89,6 +93,11 @@ CleanQ, the 24-band dynamic EQ (`crates/dsp/src/plugins/cleanq.rs`, `crates/dsp/
 `crates/ui-egui/src/panels/cleanq_editor.rs` and `crates/ui-egui/src/panels/cleanq_editor/`), is
 @s0lidr0ck's own work. They wrote it in their own repository, s0lidr0ck/FreeDAWm (at `fbe3471`), and
 contribute it here under Apache-2.0 OR MIT. It is not taken from another product.
+
+Drum Kit (`crates/dsp/src/plugins/drum_kit.rs`) is ported, with changes, from the drum machine
+instrument by @s0lidr0ck in https://github.com/s0lidr0ck/FreeDAWm (at `63d967bd`), MIT OR
+Apache-2.0. Copyright (c) 2026 FireStation (the FreeDAWm owner) and the FreeDAWm contributors. No
+samples are included.
 
 ## FreeBSD audio
 

@@ -1,4 +1,5 @@
 use super::{SoundApp, Value, json};
+use crate::controls::EditorUi as _;
 
 /// The speed ramp's choices in the AudioSuite window: param id, label, default, and (value, name) pairs.
 pub(super) const SPEED_RAMP_CHOICES: [(&str, &str, f32, &[(f32, &str)]); 3] = [
@@ -65,15 +66,18 @@ pub(super) fn audiosuite_window(app: &mut SoundApp, ctx: &egui::Context) {
                     for (id, label, default, choices) in SPEED_RAMP_CHOICES {
                         let v = params.entry(id.to_string()).or_insert(default);
                         ui.horizontal(|ui| {
-                            ui.label(crate::localization::text(label));
-                            for &(value, name) in choices {
-                                crate::widgets::radio_value(ui, v, value, crate::localization::text(name));
-                            }
+                            ui.caption(crate::localization::text(label));
+                            crate::controls::options(
+                                ui,
+                                crate::localization::text(label),
+                                v,
+                                choices.iter().map(|&(value, name)| (value, crate::localization::text(name))),
+                            );
                         });
                     }
                 }
                 _ => {
-                    ui.label(crate::localization::text("No parameters."));
+                    ui.caption(crate::localization::text("No parameters."));
                 }
             }
         }
@@ -83,8 +87,8 @@ pub(super) fn audiosuite_window(app: &mut SoundApp, ctx: &egui::Context) {
         } else {
             crate::localization::text("Processes the selected clips and replaces them with rendered audio.")
         };
-        ui.label(egui::RichText::new(hint).small());
-        if ui.button(egui::RichText::new(crate::localization::text("Render")).strong()).clicked() {
+        ui.caption(egui::RichText::new(hint).small());
+        if ui.action(egui::RichText::new(crate::localization::text("Render")).strong()).clicked() {
             let p: serde_json::Map<String, Value> = params.iter().map(|(k, v)| (k.clone(), json!(v))).collect();
             let _ = crate::work::run(app, "audiosuite.process", json!({"process": process, "params": p}));
         }

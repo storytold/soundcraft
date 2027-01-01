@@ -1,6 +1,7 @@
 //! The offer to recover unsaved work an earlier run left in the autosave folder.
 
 use crate::SoundApp;
+use crate::controls::EditorUi as _;
 use crate::theme::bold;
 use egui::{Align2, vec2};
 
@@ -64,25 +65,30 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
         }
         let age = saved_age(left.saved);
         let what = crate::localization::text(if left.recording { "unsaved changes and an unfinished recording" } else { "unsaved changes" });
-        ui.label(crate::localized_format!("“{name}” has {what} from an earlier run, autosaved {age}.", name = left.name, what = what, age = age));
+        ui.add(crate::controls::report_text(crate::localized_format!(
+            "“{name}” has {what} from an earlier run, autosaved {age}.",
+            name = left.name,
+            what = what,
+            age = age
+        )));
         if let Some(u) = left.unanswered() {
-            ui.label(crate::app::unanswered_note(u));
+            ui.add(crate::controls::report_text(crate::app::unanswered_note(u)));
         }
         // Warn before the user chooses the latest or an earlier version.
         if newer {
-            ui.label(crate::localization::text(
+            ui.caption(crate::localization::text(
                 "Its session file was saved after this autosave and may hold newer work. Recovering opens this older copy as a new session: save it under another name to keep both.",
             ));
         } else if left.is_copy() {
-            ui.label(crate::localization::text("Recovery will open a copy to protect the original."));
+            ui.caption(crate::localization::text("Recovery will open a copy to protect the original."));
         }
         if !left.earlier().is_empty() {
-            ui.label(crate::localized_format!("Latest usable version {n}", n = left.number()));
+            ui.caption(crate::localized_format!("Latest usable version {n}", n = left.number()));
             ui.collapsing(crate::localization::text("Earlier versions"), |ui| {
-                ui.label(crate::localization::text("Earlier versions open as copies."));
+                ui.caption(crate::localization::text("Earlier versions open as copies."));
                 for version in left.earlier() {
                     let label = crate::localized_format!("Open version {n} · {age}", n = version.number(), age = saved_age(version.saved));
-                    let version_button = ui.add_enabled(ready && !app.engine.transport.recording, egui::Button::new(label));
+                    let version_button = ui.add_enabled_control(ready && !app.engine.transport.recording, crate::controls::Action::new(label));
                     if answers(ui, &version_button) {
                         selected = version;
                         recover = Some(true);
@@ -90,7 +96,7 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
                 }
             });
         }
-        ui.separator();
+        ui.rule();
         ui.horizontal(|ui| {
             if !ready {
                 ui.disable();
@@ -110,7 +116,7 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
             }
             let recover_button = crate::widgets::primary_button(crate::localization::text("Recover"));
             let recording = app.engine.transport.recording;
-            let mut recover_resp = ui.add_enabled(!recording, recover_button);
+            let mut recover_resp = ui.add_enabled_control(!recording, recover_button);
             if recording {
                 recover_resp = recover_resp.on_disabled_hover_text(crate::localization::text("Stop recording first"));
             }
@@ -225,7 +231,7 @@ fn set_aside(ctx: &egui::Context, aside_id: egui::Id, layer: egui::LayerId) {
 }
 
 fn answer_button(ui: &mut egui::Ui, label: &'static str) -> bool {
-    let button = ui.button(crate::localization::text(label));
+    let button = ui.action(crate::localization::text(label));
     answers(ui, &button)
 }
 
@@ -233,11 +239,12 @@ fn answer_button(ui: &mut egui::Ui, label: &'static str) -> bool {
 /// question doesn't answer this one.
 fn answers(ui: &egui::Ui, button: &egui::Response) -> bool {
     let assistive = ui.input(|i| i.has_accesskit_action_request(button.id, egui::accesskit::Action::Click));
-    // Focus decides which button receives a fresh key, even after the question stops being modal.
+    // Craft can deliver a key from the start of the pass after a drop moved focus to the session.
+    // Check focus again here. Tab can still return to the question once it is set aside.
     button.clicked()
         && (button.clicked_by(egui::PointerButton::Primary)
             || assistive
-            || (ui.input(|i| i.raw.hovered_files.is_empty()) && !crate::dialogs::only_key_repeats(ui)))
+            || (button.has_focus() && ui.input(|i| i.raw.hovered_files.is_empty()) && !crate::dialogs::only_key_repeats(ui)))
 }
 
 fn ago(secs: u64) -> String {

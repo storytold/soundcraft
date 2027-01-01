@@ -126,8 +126,11 @@ pub use live_midi::{
     AUDITION_QUIET_SECS, AUDITION_RING_CAP_SECS, AUDITION_SILENT, AUDITION_TAIL_SECS, Audition, AuditionEvent, LiveMidi, MAX_MIDI_PORTS, MAX_OWNERS,
     MONITOR_ARMED_INPUT, MidiPorts, midi_port_bit, midi_thru, monitors_armed_input,
 };
-pub use meter::{Late, Loudness, StripMeter};
-pub use midi::{ClipEvent, chase_events, clip_events, delayed_tick, midi_offset, rtp_delay};
+pub use meter::{InsertLevels, Late, Loudness, StripMeter};
+pub use midi::{
+    ClipEvent, MOST_RING_SECS, chase_events, clip_events, delayed_tick, end_note_at, midi_offset, notes_end, notes_ringing_at, notes_ringing_up_to,
+    rtp_delay,
+};
 use midi::{sync_impulse, sync_sample};
 pub use offline::{
     Alignment, ClipsRender, MAX_RENDER_SAMPLES, PreFader, PreFaderRender, RangeRender, fold_down_stereo, render_bus, render_clips, render_one_clip,
@@ -149,7 +152,7 @@ pub use routing::{
 pub use stream::disk_trouble;
 pub use stream::playback_reading;
 #[cfg(not(target_arch = "wasm32"))]
-pub use stream::{MAX_STREAM_CHANNELS, Scan, can_stream, open_streamed_audio, open_streamed_kept, open_streamed_mono};
+pub use stream::{MAX_STREAM_CHANNELS, Scan, can_stream, open_streamed_audio, open_streamed_kept, open_streamed_mono, open_streamed_mono_until};
 pub use stream::{
     OVERVIEW_FRAMES, STREAM_BLOCK, STREAM_CACHE_BLOCKS, STREAM_CACHE_MAX, STREAM_CACHE_MIN, StreamedAudio, cue_streams, hand_over, open_streamed,
     open_streamed_until, prime_streams, read_failures, read_failures_by_source, read_failures_in, read_failures_since, registry_misses,
@@ -303,6 +306,9 @@ pub const AUDITION_PARAM: &str = "solo";
 /// How many auditions play at once.
 pub const MAX_AUDITIONS: usize = 4;
 
+/// How many tracks can have watched inserts at once ([`MixEngine::watch_inserts`]).
+pub const MAX_WATCHED_TRACKS: usize = 64;
+
 /// The auditions in force.
 pub type Auditions = [Option<BandAudition>; MAX_AUDITIONS];
 
@@ -316,6 +322,8 @@ pub fn strip_processing_format(t: &Track, main_ch: usize) -> ChannelFormat {
 pub struct MixEngine {
     /// Bands held soloed for listening (see [`BandAudition`]).
     auditions: Auditions,
+    /// The tracks with watched inserts, and which slots, one bit each ([`Self::watch_inserts`]).
+    watched: Box<[Option<(TrackId, u32)>]>,
     sample_rate: f32,
     max_block: usize,
     strips: HashMap<TrackId, Strip>,
@@ -579,6 +587,7 @@ impl MixEngine {
         let max_block = max_block.clamp(16, 16_384);
         MixEngine {
             auditions: [None; MAX_AUDITIONS],
+            watched: vec![None; MAX_WATCHED_TRACKS].into_boxed_slice(),
             sample_rate: if sample_rate.is_finite() && sample_rate > 0.0 { sample_rate } else { 48_000.0 },
             max_block,
             strips: HashMap::new(),
@@ -862,7 +871,7 @@ impl MixEngine {
                     i.retried = true;
                 }
             }
-            s.held.fill(0);
+            s.held.clear();
             s.chase = true;
             s.forget_faders();
             s.live.clear();
@@ -1182,6 +1191,10 @@ impl MixEngine {
             // well, not in the first block that filters.
             if t.inactive {
                 strip.lfe.reset();
+                // Nothing measures it now: its last reading would stay on the strip.
+                if let Some(m) = self.meters.get_mut(&t.id) {
+                    m.reset_levels();
+                }
                 strip.clip_fx.values_mut().for_each(clips::ClipFx::end_block);
                 strip.forget_faders();
                 // Nor is it on the listen bus: once active again it starts there from nothing.
@@ -1234,7 +1247,7 @@ impl MixEngine {
                 cx.offered.hand_back_sample(strip.sample_source.take());
                 // The notes sounding went with the old instance: the new one is struck with the
                 // clip notes held where it starts, and given their controllers, as after a seek.
-                strip.held.fill(0);
+                strip.held.clear();
                 strip.chase = true;
             }
             sync_sample(t.id, strip, want, s, cx.offered);
@@ -1260,6 +1273,18 @@ impl MixEngine {
         if !self.external {
             self.retired.clear();
         }
+        self.sync_busses(s, mb);
+        // The listen bus's lookup tables, sized with the strips: the first solo heard finds their room.
+        if self.external && !self.listen.tables_fit(s.tracks.len()) {
+            self.offered.made_here();
+        }
+        self.listen.fit_tables(s.tracks.len());
+        self.place_auditions();
+        self.place_watched();
+    }
+
+    /// Gives each bus of the session its buffers, `mb` frames long, and hands back those of the busses gone.
+    fn sync_busses(&mut self, s: &Session, mb: usize) {
         for b in &s.busses {
             if self.busses.get(&b.id).is_none_or(|bus| bus.buf.len() != bus_channels(b)) {
                 let made = self.offered.bus(b.id).filter(|bus| bus.buf.len() == bus_channels(b)).unwrap_or_else(|| {
@@ -1277,12 +1302,41 @@ impl MixEngine {
         for (_, bus) in self.busses.extract_if(|id, _| s.bus(*id).is_none()) {
             self.offered.hand_back_bus(bus);
         }
-        // The listen bus's lookup tables, sized with the strips: the first solo heard finds their room.
-        if self.external && !self.listen.tables_fit(s.tracks.len()) {
-            self.offered.made_here();
+    }
+
+    /// Measure the level before and after these inserts of `track` ([`StripMeter::insert_levels`]), one bit per slot;
+    /// 0 stops it. It holds while the track comes and goes. Past [`MAX_WATCHED_TRACKS`] tracks, another one isn't
+    /// measured. No allocation, and no change to the sound.
+    pub fn watch_inserts(&mut self, track: TrackId, slots: u32) {
+        for entry in self.watched.iter_mut() {
+            if entry.is_some_and(|(id, _)| id == track) {
+                *entry = None;
+            }
         }
-        self.listen.fit_tables(s.tracks.len());
-        self.place_auditions();
+        if slots != 0
+            && let Some(free) = self.watched.iter_mut().find(|entry| entry.is_none())
+        {
+            *free = Some((track, slots));
+        }
+        if let Some(strip) = self.strips.get_mut(&track) {
+            strip.watched = 0;
+        }
+        self.place_watched();
+    }
+
+    /// Watch the inserts `old` watched: this engine takes its place.
+    pub fn watch_as(&mut self, old: &MixEngine) {
+        self.watched.copy_from_slice(&old.watched);
+        self.place_watched();
+    }
+
+    /// Tells each strip which of its inserts are watched.
+    fn place_watched(&mut self) {
+        for (track, slots) in self.watched.iter().flatten() {
+            if let Some(strip) = self.strips.get_mut(track) {
+                strip.watched = *slots;
+            }
+        }
     }
 
     /// The hosted plugins of `s` this engine could not make, each as its track and slot (an insert index or
@@ -1634,7 +1688,7 @@ impl MixEngine {
                     if let Some(i) = &mut st.instrument {
                         i.plugin.all_notes_off();
                     }
-                    st.held.fill(0);
+                    st.held.clear();
                     st.chase = true;
                     st.live.clear();
                     st.forget_faders();
@@ -1930,22 +1984,28 @@ impl MixEngine {
                         d.copy_from_slice(sr);
                     }
                 }
-                strip.gr = 0.0;
+                strip.readings = meter::InsertReadings::default();
                 for (i, ins) in t.mixer.inserts.iter().enumerate() {
-                    if let (Some(ins), Some(Some(slot))) = (ins, strip.plugins.get_mut(i))
-                        && slot.plays(ins)
-                    {
+                    if let (Some(ins), Some(Some(slot))) = (ins, strip.plugins.get_mut(i)) {
+                        if !slot.plays(ins) {
+                            if strip::is_watched(strip.watched, i) && slot.is_bypassed(ins) {
+                                strip.readings.note_passed(i, meter::insert_peaks(&strip.buf, frames));
+                            }
+                            continue;
+                        }
                         let clock = blk.clock(age);
                         apply_params(slot, ins, t, i, clock.at(0));
                         slot.plugin.set_transport(&transport);
+                        let before = strip::is_watched(strip.watched, i).then(|| meter::insert_peaks(&strip.buf, frames));
                         let ran = run_plugin(slot, ins, t, i, (clock, frames, transport.playing), &mut strip.buf, &mut strip.steps);
                         if contain_failure(slot, &mut strip.buf, frames) {
                             strip.failures.record(i);
                         } else {
-                            age = age.delayed(ran.latency);
-                            if strip.gr == 0.0 {
-                                strip.gr = ran.gain_reduction_db;
+                            if let (Some(before), Some(levels)) = (before, strip.readings.levels.get_mut(i)) {
+                                *levels = InsertLevels { before, after: meter::insert_peaks(&strip.buf, frames) };
                             }
+                            age = age.delayed(ran.latency);
+                            strip.readings.note_reduction(i, ran.gain_reduction_db);
                         }
                     }
                 }
@@ -1955,7 +2015,7 @@ impl MixEngine {
                 let ramp = fader_ramp(&mut strip.fader_db, [level, Level::Fixed(0.0)], clock, frames);
                 copy_with_gain(&[level, ramp], clock, 0..frames, f32::INFINITY, &strip.buf, &mut self.main);
                 let m = self.meters.entry(t.id).or_default();
-                m.measure(&self.main, frames, strip.gr);
+                m.measure(&self.main, frames, &strip.readings);
                 m.plugin_failures = strip.failures;
                 m.late = Late { fader: clock.late(), ..Late::default() };
             }
@@ -2001,7 +2061,7 @@ impl MixEngine {
             click::render(s, pos, frames, out.get_mut(..width).unwrap_or_default());
             click::render(s, pos, frames, &mut self.main);
         }
-        self.main_meter.measure(&self.main, frames, 0.0);
+        self.main_meter.measure(&self.main, frames, &meter::InsertReadings::default());
     }
 
     /// How long the master faders' working inserts delay the main mix now, whether or not delay
@@ -2447,7 +2507,7 @@ impl MixEngine {
     ) {
         let frames = blk.frames;
         let m = self.meters.entry(t.id).or_default();
-        m.measure(&strip.buf, frames, strip.gr);
+        m.measure(&strip.buf, frames, &strip.readings);
         m.raise(&strip.input_level);
         m.plugin_failures = strip.failures;
         if strip.direct_monitor {

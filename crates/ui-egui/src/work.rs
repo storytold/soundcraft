@@ -4,11 +4,15 @@
 //! it always does ([`soundcraft_engine::Engine::offer_work`]), only putting the result in place: until
 //! then the session is untouched, so Cancel, an error, Quit or a crash leaves it as it was. A command
 //! that is done at once shows no window, and calls from the control channel return when it is done.
+//! Hosted plugins stay on this thread: a Commit through one is rendered here, a slice per frame as
+//! Bounce Mix is, while the worker writes the file ([`HostedRender`]).
 
 use crate::SoundApp;
+use crate::controls::EditorUi as _;
 use crate::theme::{Tokens, bold};
 use serde_json::Value;
 use soundcraft_dsp::follow::Follow;
+use soundcraft_engine::hosted::HostedRender;
 use soundcraft_engine::work::Done;
 use soundcraft_engine::{TransportRequest, file_access};
 use std::sync::{Arc, mpsc};
@@ -25,7 +29,8 @@ type Worker = mpsc::Receiver<Result<Done, String>>;
 
 /// The command running in the background.
 pub struct Works {
-    running: Option<Running>,
+    /// (boxed: a render of hosted plugins is large, and the app's state lies on the stack)
+    running: Option<Box<Running>>,
     /// Cancelled commands whose workers are still stopping: closing the app waits for them, so they
     /// remove the files they were writing.
     stopping: Vec<Worker>,
@@ -42,7 +47,26 @@ struct Running {
     /// The folders in force when it was asked for: an agent's command stays inside the agent's folders.
     roots: Option<Arc<file_access::AutomationRoots>>,
     follow: Arc<Follow>,
+    /// Renders its hosted plugins, on this thread.
+    hosted: Option<HostedRender>,
     rx: Worker,
+}
+
+impl Running {
+    /// Waits for the command to be done, for `wait` at most, and renders its hosted plugins meanwhile.
+    fn wait(&mut self, wait: Duration) -> Result<Result<Done, String>, mpsc::RecvTimeoutError> {
+        let Some(hosted) = &mut self.hosted else { return self.rx.recv_timeout(wait) };
+        let until = Instant::now() + wait;
+        loop {
+            hosted.step(|| Instant::now() < until);
+            // (in short waits: the worker may ask for the next track)
+            let left = until.saturating_duration_since(Instant::now());
+            match self.rx.recv_timeout(left.min(Duration::from_millis(1))) {
+                Err(mpsc::RecvTimeoutError::Timeout) if !left.is_zero() => {}
+                done => return done,
+            }
+        }
+    }
 }
 
 impl Default for Works {
@@ -78,6 +102,8 @@ impl Works {
     fn stop(&mut self) {
         if let Some(r) = self.running.take() {
             r.follow.cancel();
+            // (its worker may be waiting for audio that no longer comes)
+            drop(r.hosted);
             self.stopping.push(r.rx);
         }
     }
@@ -104,9 +130,13 @@ pub(crate) fn run(app: &mut SoundApp, id: &str, params: Value) -> Result<Value, 
     }
     // The take of a punch still in its tail is placed first: placed later, it would cost the command its result.
     app.settle_take_tail();
+    if crate::app::commands::stores_plugin_settings(id) {
+        app.apply_last_editor_edits();
+        app.capture_plugin_states();
+    }
     // (when the command isn't available, running it says why)
-    let Ok(work) = app.engine.work(id, &params) else { return app.run(id, params) };
-    let (roots, follow) = (file_access::current(), work.follow());
+    let Ok(mut work) = app.engine.work(id, &params) else { return app.run(id, params) };
+    let (roots, follow, hosted) = (file_access::current(), work.follow(), work.hosted());
     let (tx, rx) = mpsc::channel();
     let confined = roots.clone();
     let job = move || {
@@ -116,13 +146,13 @@ pub(crate) fn run(app: &mut SoundApp, id: &str, params: Value) -> Result<Value, 
         return app.run(id, params);
     }
     let name = name(id, &params);
-    let running = Running { id: id.into(), params, name, roots, follow, rx };
-    match running.rx.recv_timeout(app.work.wait) {
+    let mut running = Box::new(Running { id: id.into(), params, name, roots, follow, hosted, rx });
+    match running.wait(app.work.wait) {
         Err(mpsc::RecvTimeoutError::Timeout) => {
             app.work.running = Some(running);
             Ok(Value::Null)
         }
-        done => finish(app, running, done.unwrap_or_else(|_| Err(STOPPED.into()))),
+        done => finish(app, *running, done.unwrap_or_else(|_| Err(STOPPED.into()))),
     }
 }
 
@@ -132,6 +162,9 @@ const STOPPED: &str = "the command stopped";
 fn name(id: &str, params: &Value) -> String {
     match params.get("process").and_then(Value::as_str) {
         Some(process) if id == "audiosuite.process" => crate::dialogs::audiosuite_title(process),
+        // (two menus have an item that is called just Render)
+        _ if id == "clip.effects_render" => crate::localization::text("Render Clip Effects").to_owned(),
+        _ if id == "clip.gain_render" => crate::localization::text("Render Clip Gain").to_owned(),
         // (without the dots that say a menu item opens a window)
         _ => crate::localization::text(soundcraft_engine::find_command(id).map_or("", |c| c.label)).trim_end_matches(['.', '…']).to_owned(),
     }
@@ -151,22 +184,26 @@ fn finish(app: &mut SoundApp, r: Running, done: Result<Done, String>) -> Result<
 /// Finishes the running command once it is done. Called every frame from `logic`.
 pub(crate) fn step(app: &mut SoundApp, ctx: &egui::Context) {
     app.work.stopping.retain(|rx| matches!(rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
-    let Some(r) = &app.work.running else { return };
+    if !app.work.busy() {
+        return;
+    }
     // No command runs while a bounce publishes its file: the result waits for that, or it would be lost.
     if crate::bounce::publishing(app) {
         ctx.request_repaint_after(Duration::from_millis(50));
         return;
     }
+    let Some(r) = &mut app.work.running else { return };
+    let rendering = r.hosted.as_mut().is_some_and(|h| h.step(crate::bounce::slice()));
     let done = match r.rx.try_recv() {
         Ok(done) => done,
         Err(mpsc::TryRecvError::Empty) => {
             // The worker is looked at once a frame.
-            ctx.request_repaint_after(Duration::from_millis(50));
+            ctx.request_repaint_after(if rendering { Duration::ZERO } else { Duration::from_millis(50) });
             return;
         }
         Err(mpsc::TryRecvError::Disconnected) => Err(STOPPED.into()),
     };
-    let Some(r) = app.work.running.take() else { return };
+    let Some(r) = app.work.running.take().map(|r| *r) else { return };
     let (name, before) = (r.name.clone(), app.ui.announcements);
     // (a command with something of its own to say has said it)
     if finish(app, r, done).is_ok() && app.ui.announcements == before {
@@ -218,11 +255,11 @@ pub(crate) fn show(app: &mut SoundApp, ctx: &egui::Context) -> bool {
     egui::Modal::new(egui::Id::unique("work_progress")).show(ctx, |ui| {
         ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
         ui.set_width(320.0);
-        ui.label(egui::RichText::new(name).font(bold(13.0)));
-        ui.add(egui::ProgressBar::new(progress));
+        let title = ui.caption(egui::RichText::new(name).font(bold(13.0)));
+        ui.progress(progress).labelled_by(title.id);
         ui.horizontal(|ui| {
-            stop |= ui.button(crate::localization::text("Cancel")).clicked();
-            ui.label(egui::RichText::new(format!("{:.0}%", progress * 100.0)).color(Tokens::current().text_dim));
+            stop |= ui.action(crate::localization::text("Cancel")).clicked();
+            ui.caption(egui::RichText::new(format!("{:.0}%", progress * 100.0)).color(Tokens::current().text_dim));
         });
     });
     if stop {
@@ -431,6 +468,16 @@ mod tests {
         assert!(app.engine.can_undo());
     }
 
+    /// macOS can end the app without Quit, and the plugin hosts shut down right after.
+    #[test]
+    fn the_app_ending_without_quit_stops_what_runs() {
+        let mut app = app_with_a_clip();
+        let before = app.engine.session_arc();
+        start(&mut app);
+        app.stop_background_work();
+        assert!(!app.work.busy() && app.bounce.is_none() && Arc::ptr_eq(&before, &app.engine.session_arc()));
+    }
+
     #[test]
     fn a_short_command_and_one_asked_for_at_once_are_done_when_they_return() {
         let mut app = app_with_a_clip();
@@ -446,22 +493,43 @@ mod tests {
         assert_eq!(run(&mut app, "edit.consolidate", json!({})), Err(why));
     }
 
+    fn window(app: SoundApp) -> egui_kittest::Harness<'static, SoundApp> {
+        egui_kittest::Harness::builder().with_context_setup(crate::framework::install_headless).with_size(egui::vec2(1400.0, 900.0)).build_ui_state(
+            |ui, app: &mut SoundApp| {
+                app.logic(ui.ctx());
+                app.ui(ui);
+            },
+            app,
+        )
+    }
+
+    /// The Clip Effects window's own button renders in the background too, and the progress window
+    /// says what is rendered.
+    #[test]
+    fn the_clip_effects_window_renders_in_the_background() {
+        let mut app = app_with_a_clip_of(48_000 * 120);
+        app.ui.show_clip_effects = true;
+        let clip = app.engine.session().edit.selected_clips[0].0;
+        let effects = json!({"clips": [clip], "params": {"eq.b1_gain": 6.0, "comp.threshold": -30.0}});
+        app.engine.execute("clip.effects_set", &effects).unwrap();
+        let mut h = window(app);
+        h.run_steps(4);
+        h.get_by_label("Render").click();
+        h.run_steps(3);
+        assert!(h.state().work.busy(), "{}", h.state().ui.status);
+        assert!(h.query_by_label("Render Clip Effects").is_some());
+        wait(h.state_mut());
+        let e = &h.state().engine;
+        assert_eq!(e.undo_history().last().map(AsRef::as_ref), Some("Render"));
+        assert!(!e.session().edit.values.keys().any(|k| k.starts_with("clip_fx.")), "{:?}", e.session().edit.values);
+    }
+
     /// The window names the command, and both its button and Esc stop it. Strip Silence behind it stays open.
     #[test]
     fn the_progress_window_cancels_by_mouse_and_keyboard() {
         for escape in [false, true] {
             // (long enough not to be done before it is cancelled)
-            let app = app_with_a_clip_of(48_000 * 120);
-            let mut h = egui_kittest::Harness::builder()
-                .with_context_setup(crate::framework::install_headless)
-                .with_size(egui::vec2(1400.0, 900.0))
-                .build_ui_state(
-                    |ui, app: &mut SoundApp| {
-                        app.logic(ui.ctx());
-                        app.ui(ui);
-                    },
-                    app,
-                );
+            let mut h = window(app_with_a_clip_of(48_000 * 120));
             let state = h.state_mut();
             assert!(!escape || state.dialogs.open_for_command(&state.engine, "edit.strip_silence"));
             h.run_steps(4);
