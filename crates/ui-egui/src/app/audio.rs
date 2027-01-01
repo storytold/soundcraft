@@ -8,18 +8,36 @@ pub(super) fn install_live_plugins(engine: &mut Engine, player: &Player) {
     engine.set_live_plugins(Some(player.live_plugins()));
 }
 
-/// Cached hardware input channel count for `track.new`, probed off the UI thread only when an
-/// audio track is being created (or the New Tracks dialog has an audio row) with no recorder open.
+/// What reads the audio input for [`InputWidth`]. A test stands in another.
+#[derive(Clone, Copy)]
+pub(crate) struct InputDriver {
+    /// The width of the input the recorder would open and the names of its channels. This asks
+    /// the driver, which may never answer: run it through [`InputWidth`] only.
+    pub(crate) layout: fn(&soundcraft_playback::AudioConfig) -> (usize, Vec<String>),
+    /// Whether the audio system names channels at all. No device is asked.
+    pub(crate) names_channels: fn(&soundcraft_playback::AudioConfig) -> bool,
+}
+
+impl Default for InputDriver {
+    fn default() -> Self {
+        Self { layout: soundcraft_playback::input_layout, names_channels: soundcraft_playback::names_channels }
+    }
+}
+
+/// Cached hardware input width and channel names, read off the UI thread with no recorder open:
+/// for `track.new` (and the New Tracks dialog with an audio row), the input menu, the input
+/// selectors' tooltips and `ui.audio_device`.
 #[derive(Default)]
 pub(crate) struct InputWidth {
     generation: u64,
-    known: Option<usize>,
+    known: Option<(usize, Vec<String>)>,
     #[cfg(not(target_arch = "wasm32"))]
-    in_flight: Option<(u64, std::sync::mpsc::Receiver<usize>)>,
+    in_flight: Option<(u64, std::sync::mpsc::Receiver<(usize, Vec<String>)>)>,
+    pub(crate) driver: InputDriver,
 }
 
 impl InputWidth {
-    /// Clears the cached width for a new player or device; any in-flight answer from the previous
+    /// Clears the cached answer for a new player or device; any in-flight answer from the previous
     /// generation is discarded when it finishes.
     pub(crate) fn reset(&mut self) {
         self.generation = self.generation.wrapping_add(1);
@@ -32,11 +50,11 @@ impl InputWidth {
         #[cfg(not(target_arch = "wasm32"))]
         if let Some((probe_gen, rx)) = &self.in_flight {
             match rx.try_recv() {
-                Ok(channels) => {
+                Ok(layout) => {
                     let probe_gen = *probe_gen;
                     self.in_flight = None;
                     if probe_gen == self.generation {
-                        self.known = Some(channels);
+                        self.known = Some(layout);
                     }
                 }
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
@@ -44,13 +62,29 @@ impl InputWidth {
                     self.in_flight = None;
                     if probe_gen == self.generation {
                         // The probe thread died without answering; don't respawn in a tight loop.
-                        self.known = Some(0);
+                        // An earlier answer stays.
+                        self.known.get_or_insert_default();
                     }
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => {}
             }
         }
-        self.known
+        self.known.as_ref().map(|(channels, _)| *channels)
+    }
+
+    /// The width and channel names last read for the current generation: 0 and none when nothing
+    /// has answered yet. Starts no probe.
+    pub(crate) fn layout(&mut self) -> (usize, Vec<String>) {
+        self.poll();
+        self.known.clone().unwrap_or_default()
+    }
+
+    /// Whether a probe has yet to answer.
+    pub(crate) fn reading(&self) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        return self.in_flight.is_some();
+        #[cfg(target_arch = "wasm32")]
+        false
     }
 
     /// Returns the cached width if ready, otherwise starts at most one background probe (so a
@@ -58,43 +92,112 @@ impl InputWidth {
     pub(crate) fn get_or_probe(
         &mut self,
         cfg: &soundcraft_playback::AudioConfig,
-        probe: impl FnOnce(&soundcraft_playback::AudioConfig) -> usize + Send + 'static,
+        probe: impl FnOnce(&soundcraft_playback::AudioConfig) -> (usize, Vec<String>) + Send + 'static,
     ) -> Option<usize> {
         if let Some(known) = self.poll() {
             return Some(known);
         }
+        self.start(cfg, probe);
+        // In the browser the probe has answered by now.
+        self.known.as_ref().map(|(channels, _)| *channels)
+    }
+
+    /// Reads again although an answer is cached (the system's default input may be another by
+    /// now): the cached one stays until the new one arrives. As [`Self::get_or_probe`], starts no
+    /// second probe beside one still running.
+    pub(crate) fn refresh(
+        &mut self,
+        cfg: &soundcraft_playback::AudioConfig,
+        probe: impl FnOnce(&soundcraft_playback::AudioConfig) -> (usize, Vec<String>) + Send + 'static,
+    ) {
+        self.poll();
+        self.start(cfg, probe);
+    }
+
+    fn start(
+        &mut self,
+        cfg: &soundcraft_playback::AudioConfig,
+        probe: impl FnOnce(&soundcraft_playback::AudioConfig) -> (usize, Vec<String>) + Send + 'static,
+    ) {
         #[cfg(not(target_arch = "wasm32"))]
-        {
-            if self.in_flight.is_none() {
-                let probe_gen = self.generation;
-                let cfg = cfg.clone();
-                let (tx, rx) = std::sync::mpsc::channel();
-                match std::thread::Builder::new().name("soundcraft-input-width".into()).spawn(move || {
-                    let _ = tx.send(probe(&cfg));
-                }) {
-                    Ok(_) => self.in_flight = Some((probe_gen, rx)),
-                    Err(_) => self.known = Some(0),
+        if self.in_flight.is_none() {
+            let probe_gen = self.generation;
+            let cfg = cfg.clone();
+            let (tx, rx) = std::sync::mpsc::channel();
+            match std::thread::Builder::new().name("soundcraft-input-width".into()).spawn(move || {
+                let _ = tx.send(probe(&cfg));
+            }) {
+                Ok(_) => self.in_flight = Some((probe_gen, rx)),
+                Err(_) => {
+                    self.known.get_or_insert_default();
                 }
             }
-            None
         }
         #[cfg(target_arch = "wasm32")]
         {
             self.known = Some(probe(cfg));
-            self.known
         }
     }
 }
 
 impl SoundApp {
-    /// How many channels the audio input has, for the input menus; 0 when that isn't known.
-    pub(crate) fn available_input_channels(&self) -> usize {
-        if let Some(recorder) = &self.recorder {
-            return recorder.channels;
+    /// Whether the audio input can be asked about now: one is open, or the output device has
+    /// answered.
+    pub(crate) fn input_answers(&self) -> bool {
+        self.recorder.is_some() || self.player.as_ref().is_some_and(|player| !player.output_pending())
+    }
+
+    /// Changes when the audio devices are replaced or lost, so that what was read of the input
+    /// before is read again.
+    pub(crate) fn input_generation(&self) -> u64 {
+        self.input_width.generation
+    }
+
+    /// Has the input read on a thread of its own, when no input is open and the output device has
+    /// answered: if nothing is known of it yet, or anew with `again`. Never waits for the driver.
+    /// Returns whether an answer is still to come.
+    pub(crate) fn read_input(&mut self, again: bool) -> bool {
+        if self.recorder.is_some() || !self.input_answers() {
+            return false;
         }
-        // Not while the output device has not answered: the audio system may be stuck, and this
-        // asks it on the UI thread (#2222).
-        self.player.as_ref().filter(|player| !player.output_pending()).map_or(0, |player| player.input_channels(&self.ui.audio))
+        let probe = self.input_width.driver.layout;
+        if again {
+            self.input_width.refresh(&self.ui.audio, probe);
+        } else {
+            self.input_width.get_or_probe(&self.ui.audio, probe);
+        }
+        self.input_width.reading()
+    }
+
+    /// [`Self::read_input`] for the channels' names alone: no device is asked where the audio
+    /// system names none.
+    pub(crate) fn read_input_names(&mut self, again: bool) -> bool {
+        (self.input_width.driver.names_channels)(&self.ui.audio) && self.read_input(again)
+    }
+
+    /// How many channels the audio input has (0 when that isn't known) and their names, for the
+    /// input menu: those of the open input, else those last read of the device it would open
+    /// ([`Self::read_input`]). Never asks the driver.
+    pub(crate) fn available_input_layout(&mut self) -> (usize, Vec<String>) {
+        if let Some(recorder) = &self.recorder {
+            return (recorder.channels, recorder.channel_names.clone());
+        }
+        // Nothing while the output device has not answered: nothing is read then (#2222).
+        if !self.input_answers() {
+            return (0, Vec::new());
+        }
+        // An input on the open ASIO device is read from that driver: listing the drivers finds none
+        // while one is loaded. That audio system names no channels.
+        if let Some(channels) = self.player.as_ref().and_then(|player| player.shared_input_channels(&self.ui.audio)) {
+            return (channels, Vec::new());
+        }
+        self.input_width.layout()
+    }
+
+    /// The names of the input's channels, as [`Self::available_input_layout`] gives them (read
+    /// only on Core Audio on macOS; empty elsewhere).
+    pub(crate) fn available_input_channel_names(&mut self) -> Vec<String> {
+        self.available_input_layout().1
     }
 
     /// Returns the open recorder's width or a cached width probed off the UI thread, starting one
@@ -113,10 +216,10 @@ impl SoundApp {
             return known;
         }
         if let Some(channels) = player.shared_input_channels(&self.ui.audio) {
-            self.input_width.known = Some(channels);
+            self.input_width.known = Some((channels, Vec::new()));
             return channels;
         }
-        self.input_width.get_or_probe(&self.ui.audio, soundcraft_playback::input_channels).unwrap_or(0)
+        self.input_width.get_or_probe(&self.ui.audio, self.input_width.driver.layout).unwrap_or(0)
     }
 
     /// Whether the meters are live: while playing, and while inputs are heard ([`soundcraft_mix::monitors_audio_input`]).
@@ -2700,7 +2803,7 @@ mod audio_input_tests {
             width.get_or_probe(&cfg, move |_| {
                 calls_first.fetch_add(1, Ordering::SeqCst);
                 let _ = started_tx.send(());
-                release_rx.recv().unwrap()
+                (release_rx.recv().unwrap(), Vec::new())
             }),
             None
         );
@@ -2710,7 +2813,7 @@ mod audio_input_tests {
         assert_eq!(
             width.get_or_probe(&cfg, move |_| {
                 calls_second.fetch_add(1, Ordering::SeqCst);
-                9
+                (9, Vec::new())
             }),
             None
         );
@@ -2721,7 +2824,7 @@ mod audio_input_tests {
         assert_eq!(
             width.get_or_probe(&cfg, move |_| {
                 calls_third.fetch_add(1, Ordering::SeqCst);
-                4
+                (4, Vec::new())
             }),
             Some(1)
         );
@@ -2741,7 +2844,7 @@ mod audio_input_tests {
         assert_eq!(
             width.get_or_probe(&cfg, move |_| {
                 let _ = started_tx.send(());
-                old_rx.recv().unwrap()
+                (old_rx.recv().unwrap(), Vec::new())
             }),
             None
         );
@@ -2757,7 +2860,7 @@ mod audio_input_tests {
         assert!(width.in_flight.is_none());
         assert_eq!(width.poll(), None);
         // The next request probes the new device and keeps its answer.
-        assert_eq!(width.get_or_probe(&cfg, |_| 1), None);
+        assert_eq!(width.get_or_probe(&cfg, |_| (1, Vec::new())), None);
         wait_for_width(&mut width, Some(1));
     }
 

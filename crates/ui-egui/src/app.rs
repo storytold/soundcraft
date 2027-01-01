@@ -18,6 +18,8 @@ pub(crate) mod playback;
 pub(crate) mod plugin_watch;
 mod plugins;
 
+#[cfg(test)]
+pub(crate) use audio::InputDriver;
 pub(crate) use audio::{InputWidth, LowLatency, PendingReopen, SignalWatch, Stall, save_left_audio_out};
 pub(crate) use commands::shown_section_text;
 pub(crate) use input::{HeldPress, mix_raw_input};
