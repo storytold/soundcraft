@@ -114,6 +114,7 @@ pub use event::humanize_preview;
 pub use event::{notes_past_end, notes_past_end_in};
 pub use event_more::{BEAT_ANALYSIS_MAX_MINUTES, MIDI_OFFSET_SECONDS, identify_start_tick, note_value_name, note_value_ticks, select_split_preview};
 pub use file::{bounce_job, stems_job};
+pub use impulse::impulse_files;
 pub(crate) use impulse_library::Run as ImpulseRun;
 pub use insert_sections::{INSERT_SECTIONS, InsertSection, SECTION_SLOTS};
 pub use key_names::midi_key_names;

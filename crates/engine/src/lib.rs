@@ -2364,7 +2364,7 @@ impl Engine {
                 && after.edit.flags.iter().filter(|k| would_go(k)).eq(doc.edit.flags.iter().filter(|k| would_go(k)))
         };
         let untouched = |doc: &Session| {
-            // The room tone and a plugin's sample (a Sampler, an IR Reverb) play a source with no clip on it.
+            // The room tone and a plugin's sample (a Sampler, a Convolution Reverb) play a source with no clip on it.
             let played = |source: &SourceId| {
                 doc.room_tone.is_some_and(|tone| tone.source == *source) || doc.tracks.iter().any(|t| plugin_sources(t).any(|used| used == *source))
             };
