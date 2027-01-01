@@ -54,7 +54,7 @@ pub(crate) fn has_skins(plugin: &str) -> bool {
 
 /// Whether the display in the windows of `plugin` shows a meter or a graph, as the person picks.
 pub(crate) fn has_displays(plugin: &str) -> bool {
-    super::dynamics_panel::window(plugin).is_some()
+    super::dynamics_panel::has_display(plugin)
 }
 
 /// The height of the top row's controls in a window with a drawing of its own.
@@ -142,6 +142,7 @@ fn pin(ui: &mut Ui, kept: &mut bool) -> egui::Response {
 /// window (#2242), and its first control switches that.
 pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
     use crate::plugin_windows::{Role, slot_value, window_id};
+    use crate::skin::Window;
     if app.ui.plugin_windows.is_empty() {
         return;
     }
@@ -264,7 +265,7 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
                     ui.horizontal(|ui| skin_and_bypass(app, ui, at, &ins, &mut popups, true));
                 }
                 ui.horizontal(|ui| {
-                    if matches!(drawn, Some((_, crate::skin::Window::Dynamics | crate::skin::Window::Gate))) {
+                    if matches!(drawn, Some((_, Window::Dynamics | Window::Gate | Window::DeEsser))) {
                         // Buttons have the body's font. The EQ 7-Band's still have its own size.
                         let font = if look == crate::skin::Look::Flat { bold(12.5) } else { regular(11.5) };
                         ui.style_mut().text_styles.insert(egui::TextStyle::Body, font);
