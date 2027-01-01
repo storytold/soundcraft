@@ -90,6 +90,13 @@ fn main() {
         let files = reply["files"].as_array().unwrap();
         assert!(silent(&reply).is_empty() && files.len() == 1, "{one}: {reply}");
         assert!(plays_throughout(files[0].as_str().unwrap().as_ref()), "{one}: {reply}");
+
+        // With its insert turned all the way down there is no stem, but the instrument did play.
+        let mut down = Insert::new("gain");
+        down.params.insert("gain".into(), -144.0);
+        sends.session_mut().track_mut(t).unwrap().mixer.inserts[0] = Some(down);
+        let reply = sends.execute("file.bounce_stems", &json!({"dir": dir.path().join("down"), "end": 48_000})).unwrap();
+        assert!(silent(&reply).is_empty() && reply["files"] == json!([]), "{one}: {reply}");
     }
 
     // A plugin that is switched off is named also when the second try is the one that is kept.

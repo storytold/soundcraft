@@ -2832,13 +2832,16 @@ fn plays_sound(
     if sounds(&mut render) {
         return Ok(true);
     }
-    let silent = render.silent_instruments(s);
+    let mut silent = render.silent_instruments(s);
     if !silent.is_empty() && soundcraft_vst3_host::main_loop_stands_still() {
         let mut again = soundcraft_mix::RangeRender::new(s, None, r, 1024);
         again.run_main_loop();
         if sounds(&mut again) {
             return Ok(true);
         }
+        // One that played this time may still be silenced further on.
+        let still = again.silent_instruments(s);
+        silent.retain(|t| still.contains(t));
     }
     if soundcraft_mix::read_failures_since(s, render.rendered(), &before) > 0 {
         return Err(EngineError::Io(format!("{stem}: a streamed source could not be read")));
