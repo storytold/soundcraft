@@ -5127,6 +5127,98 @@ fn a_fader_that_opens_in_the_latency_flush_is_not_heard() {
     assert!(heard.contains(&late) && !heard.contains(&shut), "{heard:?}");
 }
 
+/// A session with one instrument track (`plugin` in its slot) that holds a note over `range`, and its render.
+fn instrument_render(id: &str, plugin: Box<dyn Plugin>, range: Range) -> (Session, TrackId, RangeRender) {
+    let mut s = Session::default();
+    s.edit.delay_compensation = true;
+    let t = s.add_track(TrackKind::Instrument, ChannelFormat::Stereo, None);
+    let clip = s.new_clip_id();
+    let mut notes = soundcraft_midi::Sequence::default();
+    notes.notes.push(soundcraft_midi::Note { pitch: 60, velocity: 100, release_velocity: 64, channel: 0, start: 0, length: 9600 });
+    let track = s.track_mut(t).unwrap();
+    track.instrument = Some(Insert::new(id));
+    track.playlist_mut().unwrap().clips.push(Clip::midi(clip, "note", 0, 96_000, notes));
+    let mut r = RangeRender::new(&s, None, range, 512);
+    r.engine().set_external_instances(true);
+    r.engine().adopt(vec![PreparedInstance { track: t, slot: INSTRUMENT_SLOT, id: id.into(), ch: 2, plugin, values: None }]);
+    (s, t, r)
+}
+
+/// An instrument that makes no sound is named, but not when its fader only opens in the latency flush after the range.
+#[test]
+fn a_silent_instrument_is_named_when_its_track_is_in_the_delivered_range() {
+    let n = 4096;
+    for opens_at in [n, 0] {
+        let plugin = SlowStart { inner: LateLatency::new(240), need: usize::MAX, ran: 0, first: None, note: false };
+        let (mut s, t, mut r) = instrument_render("clap:test.slow", Box::new(plugin), Range::new(0, n));
+        let point = |at: i64, value: f32| soundcraft_model::AutomationPoint { at, value };
+        if opens_at > 0 {
+            s.track_mut(t).unwrap().lane_mut(&AutoParam::Volume).points = vec![point(0, -144.0), point(n - 1, -144.0), point(n, 0.0)];
+        }
+        while r.next_block(&s).is_some() {}
+        assert!(r.rendered().end > n, "the render runs on past the range");
+        assert_eq!(r.silent_instruments(&s).contains(&t), opens_at == 0, "opens at {opens_at}");
+    }
+}
+
+/// Plays until it is reset after it was heard, and reports a latency at the first `idle` after that.
+struct SoundsOnce {
+    inner: Box<dyn Plugin>,
+    note: bool,
+    heard: Arc<std::sync::atomic::AtomicBool>,
+    lost: bool,
+    reported: usize,
+}
+
+impl Plugin for SoundsOnce {
+    fn info(&self) -> &'static soundcraft_dsp::PluginInfo {
+        self.inner.info()
+    }
+    fn prepare(&mut self, _: f32, _: usize, _: usize) {}
+    fn reset(&mut self) {
+        self.note = false;
+        self.lost = self.heard.load(std::sync::atomic::Ordering::Relaxed);
+    }
+    fn set_param(&mut self, id: &str, v: f32) -> bool {
+        self.inner.set_param(id, v)
+    }
+    fn param(&self, id: &str) -> Option<f32> {
+        self.inner.param(id)
+    }
+    fn note_on(&mut self, _: usize, _: u8, _: u8) {
+        self.note = true;
+    }
+    fn process(&mut self, io: &mut [Vec<f32>], frames: usize) {
+        let sounds = self.note && !self.lost;
+        if sounds {
+            self.heard.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        io.iter_mut().for_each(|c| c[..frames].fill(if sounds { 1.0 } else { 0.0 }));
+    }
+    fn latency(&self) -> usize {
+        self.reported
+    }
+    fn idle(&mut self) {
+        if self.heard.load(std::sync::atomic::Ordering::Relaxed) {
+            self.reported = 64;
+        }
+    }
+}
+
+/// A first block that is rendered again, since a latency changed, doesn't count as sound of the instrument.
+#[test]
+fn an_instrument_heard_only_in_a_discarded_block_is_silent() {
+    let heard = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let plugin = SoundsOnce { inner: soundcraft_dsp::create("gain").unwrap(), note: false, heard: Arc::clone(&heard), lost: false, reported: 0 };
+    let (s, t, mut r) = instrument_render("clap:test.once", Box::new(plugin), Range::new(0, 4096));
+    let mut sounds = false;
+    while let Some((chunk, k)) = r.next_block(&s) {
+        sounds |= chunk[0][..k].iter().any(|x| *x != 0.0);
+    }
+    assert!(heard.load(std::sync::atomic::Ordering::Relaxed) && !sounds, "only the discarded block had sound");
+    assert_eq!(r.silent_instruments(&s), [t]);
+}
+
 /// A track that gets into a bounce of the main mix only by a send, or by the main path's name, is heard in it, so its
 /// missing file is named. One that goes to another output path is neither.
 #[test]

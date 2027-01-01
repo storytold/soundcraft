@@ -1893,8 +1893,7 @@ impl Bounce {
     /// only kept if it has all the first has, and more.
     fn try_again(&mut self) -> bool {
         if let Some(first) = self.first.take() {
-            let more = self.silent.len() < first.silent.len() && self.silent.iter().all(|t| first.silent.contains(t));
-            if !more {
+            if !self.has_more_than(&first) {
                 *self = *first;
             }
             return false;
@@ -1928,6 +1927,14 @@ impl Bounce {
         std::mem::swap(self, &mut again);
         self.first = Some(Box::new(again));
         true
+    }
+
+    /// Whether an instrument is heard here that made no sound in `first`, and nothing is lost for it.
+    fn has_more_than(&self, first: &Self) -> bool {
+        let more = self.silent.len() < first.silent.len() && self.silent.iter().all(|t| first.silent.contains(t));
+        // A plugin that failed or could not be made is missing too, but isn't counted as silent.
+        let failed = self.failed_plugins.iter().any(|f| !first.failed_plugins.iter().any(|known| known.place == f.place));
+        more && !failed && self.missing_slots.iter().all(|slot| first.missing_slots.contains(slot))
     }
 
     /// What the first pass sees of one delivered block: its peak and, for a loudness target, the
@@ -2521,6 +2528,30 @@ mod bounce_publication_tests {
         copy_new_bounce(&mut bytes.as_slice(), &path, bytes.len() as u64).unwrap();
         assert!(copy_new_bounce(&mut &b"second"[..], &path, 6).is_err());
         assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    }
+
+    /// The second try of a bounce is kept when an instrument more is heard in it, but not when another plugin
+    /// failed or could not be made in it: that one isn't silent, it is gone.
+    #[test]
+    fn a_second_try_that_loses_a_plugin_is_not_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let opts = EncodeOptions::new(craft_audio::EncodeFormat::Wav);
+        let (a, b) = (TrackId(1), TrackId(2));
+        let job = |silent: &[TrackId]| {
+            let session = Arc::new(crate::Engine::default().session().clone());
+            let mut job = Bounce::new(session, &dir.path().join("Mix.wav"), Range::new(0, 1024), &opts, None, false, false).unwrap();
+            job.silent = silent.to_vec();
+            job
+        };
+        let failed = |place| FailedPlugin { plugin: "A".into(), track: "A".into(), files: Vec::new(), place };
+        let (mut first, mut again) = (job(&[b]), job(&[]));
+        assert!(again.has_more_than(&first));
+        again.failed_plugins = vec![failed((a, 0))];
+        assert!(!again.has_more_than(&first), "A failed");
+        first.failed_plugins = vec![failed((a, 0))];
+        assert!(again.has_more_than(&first), "A failed both times");
+        again.missing_slots = vec![(a, 1)];
+        assert!(!again.has_more_than(&first), "an insert of A could not be made");
     }
 
     #[test]

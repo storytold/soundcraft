@@ -1005,6 +1005,8 @@ impl MixEngine {
                 if is_third_party(&p.id) {
                     p.plugin.prepare(sr, mb, p.ch);
                 }
+                // What it played so far is thrown away.
+                (p.asked, p.sounded) = (false, false);
             }
         }
     }

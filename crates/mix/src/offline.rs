@@ -165,11 +165,13 @@ impl RangeRender {
     /// The tracks heard in the render so far ([`MixEngine::tracks_heard`]). The latency flush past the
     /// range's end is no part of what is delivered, so it doesn't count.
     pub fn tracks_heard(&self, s: &Session) -> std::collections::HashSet<TrackId> {
-        let delivered = Range::new(
-            self.start,
-            self.start.saturating_add(i64::try_from(self.done.min(self.total.saturating_sub(self.latency))).unwrap_or(i64::MAX)),
-        );
-        self.eng.tracks_heard(s, self.bus(), delivered)
+        self.eng.tracks_heard(s, self.bus(), self.delivered())
+    }
+
+    /// The timeline span of what is delivered so far: [`RangeRender::rendered`] without the latency flush.
+    fn delivered(&self) -> Range {
+        let n = self.done.min(self.total.saturating_sub(self.latency));
+        Range::new(self.start, self.start.saturating_add(i64::try_from(n).unwrap_or(i64::MAX)))
     }
 
     /// Renders the main mix over `range`, or `bus` when one is named.
@@ -215,7 +217,7 @@ impl RangeRender {
     /// The tracks whose hosted instrument was given notes and was never heard so far (see
     /// [`MixEngine::silent_instruments`]).
     pub fn silent_instruments(&self, s: &Session) -> Vec<TrackId> {
-        self.eng.silent_instruments(s, self.bus(), self.rendered())
+        self.eng.silent_instruments(s, self.bus(), self.delivered())
     }
 
     /// Does what plugins left for the main thread between blocks ([`soundcraft_vst3_host::run_main_loop`]). Some
