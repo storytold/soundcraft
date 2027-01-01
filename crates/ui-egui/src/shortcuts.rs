@@ -276,9 +276,10 @@ pub(crate) fn shortcuts_held(app: &SoundApp) -> bool {
 }
 
 /// Whether Tab, or with `shift` Shift+Tab, has something to do in the focused session view: the shortcuts run and
-/// `edit.tab` has a stop ahead.
+/// `edit.tab` has a stop ahead, or may have one on a selected track once it has placed the take still being finished.
 pub(crate) fn tab_has_work(app: &SoundApp, shift: bool) -> bool {
-    !dialog_open(app) && soundcraft_engine::cmd::tab_stop_ahead(app.engine.session(), shift)
+    let s = app.engine.session();
+    !dialog_open(app) && (soundcraft_engine::cmd::tab_stop_ahead(s, shift) || app.finishing.is_some() && !s.edit.selected_tracks.is_empty())
 }
 
 #[derive(Clone, Default)]
@@ -296,7 +297,7 @@ fn keys_from_tool_windows_id() -> egui::Id {
 /// the window's controls run, as [`handle`] asks. A text field or a menu there keeps every key, any other focused
 /// control the keys it acts on itself ([`passes_focus`]); Escape closes the window and Tab moves the focus in it.
 pub(crate) fn leave_keys_to_session(ctx: &egui::Context) {
-    if text_has_keyboard(ctx) || egui::Popup::is_any_open(ctx) {
+    if text_has_keyboard(ctx) || crate::framework::any_popup_open(ctx) {
         return;
     }
     let focused = crate::framework::widget_has_keyboard(ctx);
@@ -418,7 +419,7 @@ pub fn handle(app: &mut SoundApp, ctx: &egui::Context) {
     // Cmd and Ctrl are separate keys only on macOS (asked at runtime so the web build in a Mac browser agrees).
     let mac = ctx.os() == egui::os::OperatingSystem::Mac;
     let windows = ctx.os() == egui::os::OperatingSystem::Windows;
-    let popup_open = egui::Popup::is_any_open(ctx);
+    let popup_open = crate::framework::any_popup_open(ctx);
     // Read here, not while the input is changed below, which holds the context.
     let text = text_has_keyboard(ctx);
     if transport {

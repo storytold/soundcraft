@@ -217,9 +217,9 @@ fn a_plugin_window_says_whether_the_plugin_is_bypassed() {
 #[test]
 fn the_presets_button_says_it_opens_a_menu() {
     let (mut h, ..) = with_plugin_window("compressor");
-    let open = |h: &Harness<'_, SoundApp>| h.get_by_role_and_label(Role::Button, "Presets v").accesskit_node().data().is_expanded();
+    let open = |h: &Harness<'_, SoundApp>| h.get_by_role_and_label(Role::Button, "Presets").accesskit_node().data().is_expanded();
     assert_eq!(open(&h), Some(false));
-    press(&mut h, Role::Button, "Presets v");
+    press(&mut h, Role::Button, "Presets");
     assert_eq!(open(&h), Some(true));
 }
 

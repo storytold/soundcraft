@@ -1,5 +1,5 @@
 //! Bounce Mix renders across frames behind a progress window instead of freezing the app.
-use egui::vec2;
+use egui::{accesskit::Role, vec2};
 use egui_kittest::{
     Harness,
     kittest::{NodeT, Queryable},
@@ -820,4 +820,47 @@ fn space_stops_playback_while_the_mix_is_being_written() {
     finish_bounce(&mut h);
     assert!(path.exists(), "{}", h.state().ui.status);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn enter_in_the_file_field_starts_the_bounce() {
+    let dir = scratch("bounce-file-enter");
+    let file = dir.join("Mix.wav");
+    let mut h = harness();
+    let app = h.state_mut();
+    assert!(app.dialogs.open_for_command(&app.engine, "file.bounce_mix"));
+    if let Some(Dialog::Bounce { path, .. }) = &mut app.dialogs.open {
+        *path = file.to_string_lossy().into_owned();
+    }
+    h.run_steps(3);
+    h.get_by_role_and_label(Role::TextInput, "File").focus();
+    h.run_steps(2);
+    h.key_press(egui::Key::Enter);
+    h.run_steps(3);
+    assert!(h.state().dialogs.open.is_none());
+    assert!(h.state().bounce.is_some(), "{}", h.state().ui.status);
+    h.key_press(egui::Key::Escape);
+    finish_bounce(&mut h);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn escape_from_the_keyboard_sample_rate_list_keeps_a_custom_rate() {
+    let mut h = harness();
+    let app = h.state_mut();
+    assert!(app.dialogs.open_for_command(&app.engine, "file.bounce_mix"));
+    if let Some(Dialog::Bounce { sample_rate, .. }) = &mut app.dialogs.open {
+        *sample_rate = 50_001;
+    }
+    h.run_steps(3);
+    h.get_by_role_and_label(Role::ComboBox, "Sample Rate").focus();
+    h.run_steps(2);
+    h.key_press(egui::Key::Enter);
+    h.run_steps(3);
+    assert!(h.query_by_label("48000 Hz").is_some(), "the rate list opened");
+    h.key_press(egui::Key::Escape);
+    h.run_steps(3);
+    assert!(h.query_by_label("48000 Hz").is_none());
+    assert!(matches!(h.state().dialogs.open, Some(Dialog::Bounce { sample_rate: 50_001, .. })));
+    assert!(h.state().bounce.is_none());
 }

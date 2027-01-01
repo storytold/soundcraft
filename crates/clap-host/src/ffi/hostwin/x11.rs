@@ -158,23 +158,24 @@ impl HostWindow {
         let _ = x.conn.flush();
     }
 
-    /// Per-frame service (#1447): only Windows starves editor timers/paints while repaints run.
-    pub fn service(&self) {}
-
     /// The window manager puts the window behind SoundCraft's when that is clicked, so it covers no
     /// question asked there.
     pub fn set_aside(&self, _aside: bool) {}
 
     pub fn is_open(&self) -> bool {
+        #[cfg(test)]
+        if self.id == 0 {
+            return self.shown.load(Ordering::Relaxed);
+        }
         let Some(x) = x().filter(|_| on_main_thread()) else { return false };
         x.pump();
         self.shown.load(Ordering::Relaxed) && !x.closed().contains(&self.id)
     }
 
-    /// A window value that names no window, for tests of the editor link.
+    /// A window value that names no window and says it is `open`, for tests of the editor link.
     #[cfg(test)]
-    pub fn stand_in() -> HostWindow {
-        HostWindow { id: 0, shown: AtomicBool::new(false) }
+    pub fn stand_in(open: bool) -> HostWindow {
+        HostWindow { id: 0, shown: AtomicBool::new(open) }
     }
 
     pub fn close(self) {
@@ -184,6 +185,9 @@ impl HostWindow {
         let _ = x.conn.flush();
     }
 }
+
+/// Per-frame service (#1447): only Windows starves editor timers/paints while repaints run.
+pub fn service(_window: *mut c_void) {}
 
 /// Resizes a host window (`window` from [`HostWindow::raw`]); main thread only.
 pub fn resize(window: *mut c_void, w: f64, h: f64) {

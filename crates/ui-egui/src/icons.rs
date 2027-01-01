@@ -176,7 +176,8 @@ pub fn draw(painter: &Painter, r: Rect, name: &str, c: Color32) {
         }
         "pencil" => {
             // On a slant: the point, the shaft, and the end cap apart from it.
-            solid(painter, &[p(r, PENCIL_TIP.x, PENCIL_TIP.y), p(r, 0.18, 0.64), p(r, 0.36, 0.82)], r.width() * 0.04, c);
+            // This point is also the automation cursor's hotspot. Rounding it cuts the tip off at the sample being drawn.
+            painter.add(Shape::convex_polygon(vec![p(r, PENCIL_TIP.x, PENCIL_TIP.y), p(r, 0.18, 0.64), p(r, 0.36, 0.82)], c, Stroke::NONE));
             solid(painter, &[p(r, 0.22, 0.6), p(r, 0.58, 0.24), p(r, 0.76, 0.42), p(r, 0.4, 0.78)], r.width() * 0.02, c);
             solid(painter, &[p(r, 0.64, 0.18), p(r, 0.71, 0.11), p(r, 0.89, 0.29), p(r, 0.82, 0.36)], r.width() * 0.04, c);
         }
@@ -188,8 +189,34 @@ pub fn draw(painter: &Painter, r: Rect, name: &str, c: Color32) {
             ));
         }
         "click" => {
-            painter.add(Shape::convex_polygon(vec![p(r, 0.5, 0.15), p(r, 0.78, 0.85), p(r, 0.22, 0.85)], Color32::TRANSPARENT, s));
-            painter.line_segment([p(r, 0.5, 0.7), p(r, 0.7, 0.25)], s);
+            // A metronome: its case, the bar over its foot, and the arm swung to the right.
+            let case = [(0.38, 0.12), (0.62, 0.12), (0.84, 0.88), (0.16, 0.88)].map(|(x, y)| p(r, x, y));
+            painter.add(Shape::closed_line(case.to_vec(), s));
+            painter.line_segment([p(r, 0.23, 0.66), p(r, 0.77, 0.66)], s);
+            painter.line_segment([p(r, 0.48, 0.66), p(r, 0.76, 0.2)], s);
+        }
+        "clock" => {
+            painter.circle_stroke(r.center(), r.width() * 0.34, s);
+            line(painter, vec![p(r, 0.5, 0.29), p(r, 0.5, 0.5), p(r, 0.66, 0.6)], s);
+        }
+        "snowflake" => {
+            // Three crossing arms, each end with its two twigs.
+            for i in 0..6 {
+                let arm = egui::Vec2::angled(FRAC_PI_2 / 3.0 * (2 * i) as f32 + FRAC_PI_2) * r.width();
+                let o = r.center();
+                painter.line_segment([o, o + arm * 0.46], s);
+                for turn in [-1.0, 1.0] {
+                    let twig = egui::emath::Rot2::from_angle(turn * FRAC_PI_2 / 2.0) * (arm * 0.17);
+                    painter.line_segment([o + arm * 0.26, o + arm * 0.26 + twig], s);
+                }
+            }
+        }
+        "level" => {
+            // The bars of a small waveform.
+            for (i, h) in [0.12, 0.3, 0.44, 0.22, 0.38, 0.14].into_iter().enumerate() {
+                let x = 0.1 + 0.16 * i as f32;
+                painter.line_segment([p(r, x, 0.5 - h), p(r, x, 0.5 + h)], s);
+            }
         }
         "link" => {
             chain(painter, r, 0.5, s);

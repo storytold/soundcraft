@@ -2095,6 +2095,7 @@ fn a_held_loop_pass_is_placed_on_the_playlist_it_was_recorded_on() {
         rate: 48_000,
         takes: Vec::new(),
         new_playlists: true,
+        placed: Vec::new(),
     };
     let placed = soundcraft_engine::io::place_recording(&mut e, &plan, vec![(t, take)]);
     assert_eq!(placed.clips.len(), 1, "the first take, on its new playlist");
@@ -3287,4 +3288,30 @@ fn a_held_take_keeps_its_file_when_a_gesture_around_its_pass_is_canceled() {
     let placed = e.execute("transport.place_held_takes", &json!({})).unwrap();
     assert_eq!((placed["placed"].as_u64(), placed["left_out"].as_u64()), (Some(1), Some(0)), "{placed}");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The Sub counter can be put away and shown again in the format it had.
+#[test]
+fn the_sub_counter_is_shown_and_hidden() {
+    let mut e = Engine::default();
+    let mut run = |p| {
+        let r = e.execute("view.sub_counter", &p).unwrap();
+        (r["visible"] == true, r["format"].clone())
+    };
+    let (shown, timecode) = run(json!({"format": "timecode"}));
+    assert!(shown && !timecode.is_null(), "choosing a format shows it");
+    assert_eq!(run(json!({"visible": false})), (false, timecode.clone()));
+    assert_eq!(run(json!({"visible": true})), (true, timecode));
+}
+
+/// A session saved before the Sub counter could be put away keeps the one that was chosen there.
+#[test]
+fn an_older_session_still_shows_the_sub_counter_chosen_in_it() {
+    let mut e = Engine::default();
+    let shown = |e: &Engine| soundcraft_engine::cmd::shows_sub_counter(&e.session().edit);
+    assert!(!shown(&e), "nothing was chosen");
+    e.session_mut().edit.sub_counter = Some(soundcraft_time::TimeFormat::FeetFrames);
+    assert!(shown(&e));
+    e.execute("view.sub_counter", &json!({"visible": false})).unwrap();
+    assert!(!shown(&e));
 }

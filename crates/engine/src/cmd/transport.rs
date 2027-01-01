@@ -9,7 +9,8 @@ use soundcraft_time::{MAX_POSITION, TempoMap, TimeFormat};
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
-        cmd!(noundo "transport.play", "Play", [], Some("Space"), "{from?: position} — with `from`, playback starts over there, so a recording has to be stopped first", always, |e, p| {
+        cmd!(noundo "transport.play", "Play", [], Some("Space"), "{from?: position, seconds?: number} — with `from`, playback starts over there, so a recording has to be stopped first. Without the window (`soundcraft-cli`, headless MCP) `seconds` is required: it plays that long, or to the end of the timeline selection (the edit selection while linked), and returns when it has stopped", always, |e, p| {
+            only_without_window("transport.play", p)?;
             if let Some(at) = position_param(e, "transport.play", p, "from")? {
                 if e.records_on() {
                     return Err(EngineError::Disabled("transport.play".into(), "stop recording first".into()));
@@ -22,7 +23,7 @@ pub fn specs() -> Vec<CommandSpec> {
         }),
         cmd!(noundo "transport.stop", "Stop", [], Some("Space"), "{}", always, |e, _| { e.transport_requests.push(TransportRequest::Stop); Ok(json!({})) }),
         cmd!(noundo "transport.toggle", "Play/Stop", [], Some("Space"), "{}", always, |e, _| { e.transport_requests.push(TransportRequest::TogglePlay); Ok(json!({})) }),
-        cmd!(noundo "transport.record", "Record", [], Some("Cmd+Space"), "{over_edit_locked?: \"keep\"|\"place\"|\"ask\"} — what the pass does with an audio take that would change an edit-locked clip: keep (default) holds it off the timeline (its file stays in the Clip List; see transport.held_takes), place cuts the clip around the take (the pieces stay edit-locked), ask holds it and the window asks at the end of the pass, once no other dialog is open. The call that starts the pass chooses: during a pass the choice is kept and the param only checked; a call queued behind a Stop starts the next pass with its own choice. A MIDI take is recorded into an edit-locked MIDI clip whatever the choice: the clip keeps its place and lock, and its notes over the recorded range give way, as does any other clip over that range (one laid over the locked clip), which is cut around the take. A muted edit-locked MIDI clip does not play, so it is left whole and the take goes over it. A clip with both locks counts as edit-locked; a time-locked clip that is not edit-locked is always cut around the take. Returns the choice in effect for the pass the call starts or ends", always, record),
+        cmd!(noundo "transport.record", "Record", [], Some("Cmd+Space"), "{seconds?: number, over_edit_locked?: \"keep\"|\"place\"|\"ask\"} — without the window (`soundcraft-cli`, headless MCP) `seconds` is required: MIDI from the connected devices is recorded that long, or to the end of the timeline selection (the edit selection while linked), onto the record-enabled MIDI and instrument tracks. The default audio input is recorded onto record-enabled audio tracks the same way, in a saved session, without Loop Record or pre- and post-roll. `over_edit_locked` is what the pass does with an audio take that would change an edit-locked clip: keep (default) holds it off the timeline (its file stays in the Clip List; see transport.held_takes), place cuts the clip around the take (the pieces stay edit-locked), ask holds it and the window asks at the end of the pass, once no other dialog is open. The call that starts the pass chooses: during a pass the choice is kept and the param only checked; a call queued behind a Stop starts the next pass with its own choice. A MIDI take is recorded into an edit-locked MIDI clip whatever the choice: the clip keeps its place and lock, and its notes over the recorded range give way, as does any other clip over that range (one laid over the locked clip), which is cut around the take. A muted edit-locked MIDI clip does not play, so it is left whole and the take goes over it. A clip with both locks counts as edit-locked; a time-locked clip that is not edit-locked is always cut around the take. Returns the choice in effect for the pass the call starts or ends", always, record),
         cmd!(noundo "transport.cancel_take", "Cancel Record Take", [], Some("Cmd+."), "{} — while recording, stops and discards the take (Loop Record: every pass); while only playing, stops; stopped, does nothing. Only the person may send it", always, |e, _| cancel_take(e)),
         cmd!(query "transport.held_takes", "Held Takes", [], None, "{} — the takes the last record pass held because they would change an edit-locked clip: track, start, end, kind (audio: a MIDI take is never held) and the edit-locked clips placing them would cut now (none for a take that would be left out). A take is held until it is placed, the next record pass ends or the session is replaced; once held, its file stays in the Clip List through Undo and Redo until the session is replaced (Clip List › Clear ends that for a take no longer held); Undo or Redo that takes a held take's track away lets that take and its file go", always, held_takes),
         cmd!(
@@ -49,7 +50,17 @@ pub fn specs() -> Vec<CommandSpec> {
     ]
 }
 
+/// `seconds` of Play and Record is for a caller without the window, which runs the devices itself
+/// and never comes here with it. The window goes on until Stop, and says so.
+fn only_without_window(id: &str, p: &Value) -> Result<()> {
+    if p.get("seconds").is_some() {
+        return Err(bad(id, "`seconds` is for playing or recording without the window; here `transport.stop` ends it"));
+    }
+    Ok(())
+}
+
 fn record(e: &mut Engine, p: &Value) -> Result<Value> {
+    only_without_window("transport.record", p)?;
     let over = match p.get("over_edit_locked") {
         None => OverEditLocked::default(),
         Some(v) => v
