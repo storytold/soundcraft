@@ -1275,18 +1275,20 @@ fn path_prompt_form(
         && let Some(pick) = &app.services.pick_open_many
         && ui.action(crate::localization::text("Browse…")).clicked()
     {
-        let mut files = pick(cmd);
-        if files.len() > 1 {
-            let texts: Result<Vec<&str>, _> = files.iter().map(|f| unicode(f)).collect();
-            match texts {
-                Ok(texts) => {
-                    params["paths"] = json!(texts);
-                    return Some((cmd.to_string(), params));
-                }
-                Err(e) => app.ui.say(crate::localization::error_text(&e.to_string())),
+        // Choosing them is the go-ahead: they come in at once, with the choices made here.
+        let files = pick(cmd);
+        let texts: Result<Vec<&str>, _> = files.iter().map(|f| unicode(f)).collect();
+        match texts.as_deref() {
+            Ok([]) => {}
+            Ok([one]) => {
+                params[key] = json!(one);
+                return Some((cmd.to_string(), params));
             }
-        } else {
-            picked = files.pop();
+            Ok(several) => {
+                params["paths"] = json!(several);
+                return Some((cmd.to_string(), params));
+            }
+            Err(e) => app.ui.say(crate::localization::error_text(&e.to_string())),
         }
     }
     // These write the file, which need not exist yet, so their Browse asks where to save.
