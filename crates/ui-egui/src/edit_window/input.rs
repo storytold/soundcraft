@@ -185,8 +185,9 @@ fn lane_menu_and_drops(app: &mut SoundApp, ui: &mut Ui, track: &Track, lane: Rec
             let at = drag_snap(s, sample_at(s, tl, p.x).max(0), ui.input(|i| i.modifiers.command));
             let spot = Spot::source(s, source, track.id, at);
             let length = s.source(source).map_or(0, |f| i64::try_from(f.frames).unwrap_or(i64::MAX)).max(1);
-            // Shuffle makes room for the file and Spot asks first; the other modes put it over what lies there.
-            let covers = !matches!(s.edit.edit_mode, EditMode::Shuffle | EditMode::Spot);
+            // Shuffle makes room for the file; the other modes put it over what lies there. Spot asks where first, but its
+            // dialog says nothing about a take that isn't drawn yet.
+            let covers = s.edit.edit_mode != EditMode::Shuffle;
             if covers && app.would_cover_unshown_take(&[(track.id, Range::new(at, at.saturating_add(length)))]) {
                 super::drag::refuse_changed_drop(app);
             } else {
@@ -198,7 +199,7 @@ fn lane_menu_and_drops(app: &mut SoundApp, ui: &mut Ui, track: &Track, lane: Rec
     if let Some(src) = resp.dnd_hover_payload::<crate::DragSource>()
         && ops::source_refusal(app.engine.session(), soundcraft_model::SourceId(src.0), track.id).is_none()
     {
-        ui.painter().rect_stroke(lane, 0.0, Stroke::new(2.0, Tokens::current().accent), StrokeKind::Inside);
+        ui.painter().rect_stroke(lane, 0.0, Stroke::new(2.0, super::drop_mark(&Tokens::current())), StrokeKind::Inside);
     }
     // Audio files dropped from outside onto an instrument track load its sampler.
     if track.kind == soundcraft_model::TrackKind::Instrument {
@@ -454,7 +455,11 @@ fn start_gesture(app: &mut SoundApp, ui: &mut Ui, c: &LaneCtx<'_>, resp: &egui::
                     super::automation::auto_value(lane, super::automation::lane_range(track, &param), origin.y),
                 )],
             }),
-            Tool::Zoom => Some(Gesture::ZoomBox { start: x_of(app.engine.session(), inp.tl, at_origin) }),
+            Tool::Zoom => {
+                let start = x_of(app.engine.session(), inp.tl, at_origin);
+                app.zoom_drag = crate::ZoomDrag { out: mods.alt, current: start, lane_y: [lane.min.y, lane.max.y] };
+                Some(Gesture::ZoomBox { start })
+            }
         };
     }
 }
@@ -534,6 +539,7 @@ fn lane_click(app: &mut SoundApp, ui: &mut Ui, c: &LaneCtx<'_>, resp: &egui::Res
                 // The clicked spot stays under the pointer, as with wheel and pinch zoom.
                 let x = p.x.clamp(c.inp.tl.min.x, c.inp.tl.max.x) - c.inp.tl.min.x;
                 let _ = app.run("view.zoom_by", json!({"factor": if mods.alt { 0.5 } else { 2.0 }, "x": x}));
+                let _ = app.run("edit.zoom_complete", json!({}));
             }
             Tool::Pencil => {
                 if let Some(param) = auto_view {
@@ -672,7 +678,13 @@ pub(super) fn lane_interaction(app: &mut SoundApp, ui: &mut Ui, track: &Track, l
             Tool::Trim => trim.map_or(egui::CursorIcon::ResizeHorizontal, |(icon, _)| icon),
             Tool::Grabber => egui::CursorIcon::Grab,
             Tool::Selector => egui::CursorIcon::Text,
-            Tool::Zoom => egui::CursorIcon::ZoomIn,
+            // A running Zoom gesture keeps the cursor of the gesture chosen when the drag started.
+            Tool::Zoom => match app.gesture {
+                Some(Gesture::ZoomBox { .. }) if app.zoom_drag.out => egui::CursorIcon::ZoomOut,
+                Some(Gesture::ZoomBox { .. }) => egui::CursorIcon::ZoomIn,
+                _ if mods.alt => egui::CursorIcon::ZoomOut,
+                _ => egui::CursorIcon::ZoomIn,
+            },
             Tool::Pencil => egui::CursorIcon::Crosshair,
             _ => egui::CursorIcon::Default,
         };

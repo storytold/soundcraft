@@ -95,7 +95,14 @@ fn hosting(track: TrackId, id: &str, plugin: &str, params: &[(&str, f32)], categ
     let info = Box::leak(Box::new(soundcraft_dsp::PluginInfo { category, ..plugin.info().clone() }));
     let mut engine = MixEngine::new(48_000.0, BLOCK);
     engine.set_external_instances(true);
-    engine.adopt(vec![soundcraft_mix::PreparedInstance { track, slot: 0, id: id.into(), ch: 2, plugin: Box::new(Hosted(plugin, info)) }]);
+    engine.adopt(vec![soundcraft_mix::PreparedInstance {
+        track,
+        slot: 0,
+        id: id.into(),
+        ch: 2,
+        plugin: Box::new(Hosted(plugin, info)),
+        values: None,
+    }]);
     engine
 }
 

@@ -299,11 +299,12 @@ impl Rig {
     }
 
     fn assert_drop_marker_inside(&self, view: Rect) {
-        let accent = soundcraft_ui_egui::theme::Tokens::current().accent;
+        // The accent, or in the Edit window the text colour where the accent doesn't stand out.
+        let t = soundcraft_ui_egui::theme::Tokens::current();
         assert!(
             self.shapes.iter().any(|c| match &c.shape {
                 Shape::LineSegment { points: [a, b], stroke } => {
-                    stroke.color == accent
+                    [t.accent, t.text].contains(&stroke.color)
                         && stroke.width == soundcraft_ui_egui::DROP_MARKER_WIDTH
                         && b.x - a.x > 100.0
                         && (a.x - view.min.x).abs() < 2.0

@@ -3,6 +3,7 @@
 
 use crate::io::{Recording, followed_from, name_part, open_session_linked, sanitize_name, take_file, take_header, take_part, with_ending};
 use crate::{Engine, EngineError, Result};
+#[cfg(test)]
 use craft_audio::{BitDepth, EncodeOptions};
 use folder::Folder;
 use soundcraft_model::{Session, Source, SourceAudio, SourceId, TrackId};
@@ -208,7 +209,7 @@ mod history {
 
     pub(super) fn sync(dir: &Path) -> Result<()> {
         #[cfg(unix)]
-        fs::File::open(dir).and_then(|f| f.sync_all()).map_err(|e| io_error(dir, e))?;
+        fs::File::open(dir).and_then(|f| craft_atomic::sync_file(&f)).map_err(|e| io_error(dir, e))?;
         #[cfg(not(unix))]
         let _ = dir;
         Ok(())
@@ -2065,7 +2066,7 @@ impl Autosave {
         let file = lock.as_file();
         #[cfg(not(any(unix, windows)))]
         let file = &lock;
-        file.sync_all().map_err(|err| io_error(&dir, err))?;
+        craft_atomic::sync_file(file).map_err(|err| io_error(&dir, err))?;
         history::sync(root)?;
         Ok(Autosave {
             active: Arc::new(ActiveFolder::register(&dir)?),
@@ -2397,10 +2398,9 @@ impl Autosave {
                 crate::io::note_autosaved(audio, path);
                 return Ok(stamp);
             }
-            let opts = EncodeOptions::new(craft_audio::EncodeFormat::Wav).with_bit_depth(BitDepth::Float32);
             let audio = soundcraft_mix::whole(audio).map_err(EngineError::Io)?;
-            let bytes = craft_audio::encode(&audio.buffer, &opts).map_err(|err| EngineError::Io(err.to_string()))?;
-            create_folder(&audio_dir).and_then(|()| write_new_copy(&audio_dir.join(name), &bytes)).map_err(|err| io_error(&audio_dir, err))
+            let write = |file: &mut std::fs::File| crate::io::write_wav(file.try_clone()?, &audio.buffer);
+            create_folder(&audio_dir).and_then(|()| write_copy_with(&audio_dir.join(name), write)).map_err(|err| io_error(&audio_dir, err))
         };
         // The copies of a failed autosave are tracked nowhere, so no later cleanup would find them:
         // they are removed at once.
@@ -2630,7 +2630,7 @@ impl DestinationNotes {
                 match std::fs::File::create_new(&path) {
                     Ok(mut file) => {
                         // Never unlink by name on a write failure. A retry can use the partial note.
-                        file.write_all(Self::CONTENTS).and_then(|()| file.sync_all()).map_err(|e| io_error(&path, e))?;
+                        file.write_all(Self::CONTENTS).and_then(|()| craft_atomic::sync_file(&file)).map_err(|e| io_error(&path, e))?;
                     }
                     Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
                     Err(err) => return Err(io_error(&path, err)),
@@ -3723,7 +3723,7 @@ fn repair_take(path: &Path, file: &Path, folders: &[PathBuf], channels: usize, r
     // Without the start of a frame it ends in.
     f.set_len(expected.len() as u64 + frames * block)?;
     if sync {
-        f.sync_all()?;
+        craft_atomic::sync_file(&f)?;
     }
     Ok(frames)
 }
@@ -4248,12 +4248,13 @@ pub fn create_unique_folder(parent: &Path, prefix: &str) -> std::io::Result<Path
     Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "no unused folder name"))
 }
 
-/// Write a new recovery WAV and remember the metadata of the file actually written,
-/// not that of a replacement opened later. Never truncate a file at this name.
+#[cfg(test)]
 fn write_new_copy(path: &Path, bytes: &[u8]) -> std::io::Result<CopyStamp> {
-    write_copy_with(path, |file| file.write_all(bytes).and_then(|()| file.sync_all()))
+    write_copy_with(path, |file| file.write_all(bytes).and_then(|()| craft_atomic::sync_file(file)))
 }
 
+/// Write a new recovery WAV and remember the metadata of the file actually written,
+/// not that of a replacement opened later. Never truncate a file at this name.
 fn write_copy_with(path: &Path, write: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>) -> std::io::Result<CopyStamp> {
     let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(path)?;
     if let Err(err) = write(&mut f) {
@@ -4285,7 +4286,7 @@ fn finish_copy(_path: &Path, file: std::fs::File, stamp: impl FnOnce(&std::fs::F
 
 fn write_synced(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let mut f = std::fs::File::create_new(path)?;
-    let result = f.write_all(bytes).and_then(|()| f.sync_all());
+    let result = f.write_all(bytes).and_then(|()| craft_atomic::sync_file(&f));
     if result.is_err() {
         drop(f);
         let _ = std::fs::remove_file(path);

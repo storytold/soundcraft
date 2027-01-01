@@ -117,12 +117,14 @@ pub static EQ7_VIEW: EqView = EqView { bands: &EQ7_BANDS, response: eq7_response
 
 const EQ1_TYPES: &[&str] = &["Peak", "Low Shelf", "High Shelf", "High Pass", "Low Pass", "Notch", "Band Pass"];
 
-static EQ1_PARAMS: [ParamInfo; 5] = [
+static EQ1_PARAMS: [ParamInfo; 7] = [
     choice("type", "Type", EQ1_TYPES, 0),
     log("freq", "Freq", 20.0, 20000.0, 1000.0, Unit::Hz),
     lin("gain", "Gain", -24.0, 24.0, 0.0, Unit::Db),
     log("q", "Q", 0.1, 10.0, 1.0, Unit::None),
     lin("output_gain", "Output", -24.0, 24.0, 0.0, Unit::Db),
+    lin("input_gain", "Input", -24.0, 24.0, 0.0, Unit::Db),
+    toggle("invert", "Phase Invert", false),
 ];
 
 pub static EQ1_INFO: PluginInfo = PluginInfo {
@@ -281,7 +283,7 @@ impl Default for Eq7 {
 
 impl Eq1 {
     pub fn new() -> Self {
-        Eq::build(&EQ1_INFO, design_eq1, &[4], None)
+        Eq::build(&EQ1_INFO, design_eq1, &[4, 5], Some(6))
     }
 }
 
@@ -519,7 +521,7 @@ pub fn eq7_response(params: &[(&str, f32)], freqs: &[f32], sr: f32) -> Vec<f32> 
 
 /// EQ 1-Band magnitude response in dB at `freqs`.
 pub fn eq1_response(params: &[(&str, f32)], freqs: &[f32], sr: f32) -> Vec<f32> {
-    response_from(&EQ1_INFO, &|v, sr| design_eq1(v, sr).to_vec(), &[4], params, freqs, sr)
+    response_from(&EQ1_INFO, &|v, sr| design_eq1(v, sr).to_vec(), &[4, 5], params, freqs, sr)
 }
 
 #[cfg(test)]

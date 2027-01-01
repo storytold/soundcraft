@@ -26,6 +26,7 @@ mod route_context;
 mod routing;
 mod send_drag;
 mod sends;
+mod slot_copy;
 mod slots;
 
 pub(crate) use find::{MixFind, command as find_command, heading as find_heading};
@@ -33,6 +34,7 @@ pub use insert_list::{InsertLayout, Reveals};
 pub(crate) use insert_list::{ListPlace, insert_list, list_takes_wheel};
 pub(crate) use output::{output_window, toggle_output_window};
 pub(crate) use plugin_menu::{Kept, SCAN_REFRESH, in_process_scan_note, keep_held, pick_instrument, scanning_text};
+pub(crate) use plugin_menu::{held_name, held_text};
 pub use plugin_menu::{instrument_menu, plugin_failure, plugin_info, plugin_menu};
 pub(crate) use route_context::path_context_menu;
 pub(crate) use routing::{
@@ -44,7 +46,9 @@ use sends::dragged_send_db;
 pub(crate) use sends::move_send_fader;
 pub(crate) use sends::{Readout, editable_readout, parse_db, parse_pan};
 pub(crate) use sends::{announce_send_pre_fader_changes, send_slot, send_window, sync_rename_draft};
-pub(crate) use slots::{dimmed, finish_bypass_gesture, full_name, gesture_holds_merge, gesture_under_way, insert_slot, instrument_slot, shown_name};
+pub(crate) use slots::{
+    dimmed, edit_column_info, finish_bypass_gesture, full_name, gesture_holds_merge, gesture_under_way, insert_slot, instrument_slot, shown_name,
+};
 
 pub fn strip_width(narrow: bool) -> f32 {
     if narrow { 64.0 } else { 98.0 }
@@ -239,6 +243,18 @@ pub(crate) fn in_mix(s: &Session, t: &Track) -> bool {
 pub(crate) const BODY_SHADE: f32 = 0.06;
 /// The least height of a strip's body before its controls are measured.
 const MIN_STRIP_H: f32 = 560.0;
+
+/// How tall a strip's body is: what the last frame measured, never under [`MIN_STRIP_H`].
+fn body_height(measured: Option<f32>, around: f32) -> f32 {
+    measured.map_or(MIN_STRIP_H, |m| m + around).max(MIN_STRIP_H)
+}
+
+/// Whether the strips are taller than the window, so the Mix scrolls down rather than cutting the
+/// bottom of a strip (or the lowest folder band) off.
+fn scrolls_down(view_h: f32, body: f32) -> bool {
+    view_h < body
+}
+
 /// How far in from the strips' edges the outermost frame's line runs, and how much further in each nested frame's
 /// line runs: the lines stay in the margin round a strip's controls, never across them. A frame's side line steps
 /// in only for the lines of other frames down the same strip edge, see [`placed_runs`]. With Track Color shown, the
@@ -315,13 +331,13 @@ pub(crate) fn content(app: &mut SoundApp, ui: &mut Ui) {
     let body_id = ui.scope_id().with("mix_strip_body");
     let measured = ui.ctx().data(|d| d.get_temp::<f32>(body_id));
     let around = 2.0 * deep_top + if color { 2.0 * COLOR_BAND_H - OLD_FOOT_BAND_H } else { 0.0 };
-    let body = measured.map_or(MIN_STRIP_H, |m| m + around).max(MIN_STRIP_H);
+    let body = body_height(measured, around);
     // The scrolling insert list takes half of the height the strips have to spare, in whole rows; the fader gets the
     // rest. Not counted in what a strip needs, or the strips would never shrink back.
     let list_rows = least_list_rows(app);
     let spare = if measured.is_some() { ((ui.available_height() - body) / 2.0 / SLOT_PITCH).max(0.0) as usize } else { 0 };
     let list = ListRows { rows: (list_rows + if list_rows > 0 { spare } else { 0 }).min(INSERT_SLOTS), least: list_rows };
-    let tall = ui.available_height() < body;
+    let tall = scrolls_down(ui.available_height(), body);
     let scroll = egui::ScrollArea::new([true, tall]).auto_shrink([false, false]).vertical_scroll_bar_label(crate::localization::text("Mix"));
     scroll.show(ui, |ui| {
         // Every strip is the window's height when that leaves room for its measured body.
@@ -652,7 +668,7 @@ fn section_label(ui: &Ui, r: Rect, text: &str, narrow: bool) {
 /// [`section_label`] with the full and the short name already in the user's language.
 fn caption(ui: &Ui, r: Rect, text: &str, short: &str, narrow: bool) {
     let p = ui.painter();
-    let color = Tokens::current().strip_label;
+    let color = Tokens::current().section_label;
     let label = if narrow { short } else { text };
     let mut galley = p.layout_no_wrap(label.to_owned(), bold(10.0), color);
     if galley.size().x > r.width() - 8.0 {
@@ -665,8 +681,9 @@ fn caption(ui: &Ui, r: Rect, text: &str, short: &str, narrow: bool) {
 /// meters, with its interactions.
 /// The height of the strip's footer: volume readout and name plate.
 const STRIP_FOOT_H: f32 = 64.0;
-/// The least height of a strip's fader.
-const MIN_FADER_H: f32 = 120.0;
+/// The least height of a strip's fader. Raising it makes the faders taller in a short window:
+/// the strip then needs more room than the window has, and the Mix scrolls down to it.
+const MIN_FADER_H: f32 = 200.0;
 /// How many lines of a track's comments the box at the foot of its strip shows.
 const COMMENTS_ROWS: usize = 6;
 /// The comments box's padding around its text.
@@ -1879,7 +1896,7 @@ fn strip_fill(track: &Track, selected: bool) -> Color32 {
     let reads = |fill: Color32| {
         [(fill, base), (shade(fill, BODY_SHADE), shade(base, BODY_SHADE))]
             .iter()
-            .all(|(bg, plain)| [t.text, t.text_dim, t.strip_label].iter().all(|ink| contrast(*ink, *bg) >= contrast(*ink, *plain).min(4.5)))
+            .all(|(bg, plain)| [t.text, t.text_dim, t.section_label].iter().all(|ink| contrast(*ink, *bg) >= contrast(*ink, *plain).min(4.5)))
     };
     // The furthest tint toward either side that still reads.
     let tint = |target: Color32| (0..5).map(|k| base.lerp_to_gamma(target, FOLDER_TINT * (5 - k) as f32 / 5.0)).find(|fill| reads(*fill));
@@ -2457,5 +2474,24 @@ mod tests {
                 assert_eq!(*h.state(), typed.iter().map(|text| text.parse().unwrap()).collect::<Vec<f32>>(), "typed {typed:?}, Enter {enter}");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod strip_height_tests {
+    use super::*;
+
+    /// A strip's body never goes under the least height, and the area scrolls down exactly when
+    /// the window is shorter than the body and its folder bands together.
+    #[test]
+    fn strips_keep_their_least_height_and_the_area_scrolls_when_the_window_is_shorter() {
+        assert_eq!(body_height(None, 0.0), MIN_STRIP_H, "nothing measured yet");
+        assert_eq!(body_height(Some(MIN_STRIP_H - 200.0), 0.0), MIN_STRIP_H, "a short measurement does not shrink a strip");
+        assert_eq!(body_height(Some(MIN_STRIP_H + 140.0), 0.0), MIN_STRIP_H + 140.0, "taller sections make a taller strip");
+        assert!(!scrolls_down(900.0, body_height(Some(600.0), 0.0)), "a window with room for the strips does not scroll down");
+        assert!(scrolls_down(700.0, body_height(Some(760.0), 0.0)), "strips taller than the window scroll");
+        assert!(!scrolls_down(700.0, body_height(Some(690.0), 0.0)), "strips that just fit do not scroll");
+        let bands = 2.0 * COLOR_BAND_H - OLD_FOOT_BAND_H;
+        assert!(scrolls_down(700.0, body_height(Some(690.0), bands)), "color bands take height from the strips");
     }
 }
