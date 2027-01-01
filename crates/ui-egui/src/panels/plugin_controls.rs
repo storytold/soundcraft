@@ -11,7 +11,7 @@ use crate::knob::Knob;
 use crate::localization::text;
 use crate::skin::{self, Skin};
 use crate::theme::{is_light, mono};
-use crate::widgets::{focus_ring, shade, show_focus_round};
+use crate::widgets::{focus_ring, shade};
 
 /// The parameter values a window shows.
 pub(super) type Values = std::collections::BTreeMap<String, f32>;
@@ -33,8 +33,6 @@ fn value_box(p: &egui::Painter, rect: Rect, value: &str, skin: Option<&Skin>, le
 pub(super) const INSET: f32 = 12.0;
 /// A value's box narrower than this leaves out the unit.
 pub(super) const NARROW: f32 = 44.0;
-/// How round the outer ends of a strip of choices are.
-const STRIP: u8 = 8;
 /// How many segments a level's bar has.
 const SEGMENTS: u8 = 60;
 
@@ -198,6 +196,10 @@ impl Panel<'_> {
         ui.memory(|m| m.focused()).and_then(|id| ui.ctx().read_response(id)).is_some_and(|r| field.contains(r.rect.center()))
     }
 
+    pub(super) fn show_value(&self, ui: &Ui, field: Rect, value: &str) {
+        value_box(ui.painter(), field, value, self.skin, self.left);
+    }
+
     /// The insert's levels, left and right, going in (`which` 0) or coming out (1).
     pub(super) fn side_levels(&self, which: usize) -> [f32; 2] {
         let meter = self.app.meters.get(&self.at.tid);
@@ -215,30 +217,15 @@ impl Panel<'_> {
         for (((x, level), name), word) in [left, right].into_iter().zip(levels).zip(&names).zip(["L", "R"]) {
             let (db, number) = level_text(level);
             let lit = 1.0 - level_place(db);
-            // The colours change at other shares of this scale than of an even one.
-            let [hot, warm] = [-3.0, -12.0].map(|db| 1.0 - level_place(db));
-            let color = |share: f32| {
-                level_color(
-                    if share > hot {
-                        1.0
-                    } else if share > warm {
-                        0.9
-                    } else {
-                        0.0
-                    },
-                    self.skin,
-                )
-            };
-            level_bar(ui.painter(), x, bars, lit, color, false, self.skin);
+            level_bar(ui.painter(), x, bars, lit, |share| level_color(even(share), self.skin), false, self.skin);
             self.words(ui, (pos2(x, self.rect.bottom() - 16.0), Align2::CENTER_CENTER), text(word), bold(11.5), t.text, 20.0);
             level_node(ui, Rect::from_x_y_ranges(x - 9.0..=x + 9.0, bars.expand(4.0)), name, &number, db.max(LEVELS[LEVELS.len() - 1]));
         }
         for db in LEVELS {
             let (y, mark) = (egui::lerp(bars.min..=bars.max, level_place(db)), Stroke::new(1.0, t.text));
-            ui.painter().hline(left + 9.5..=left + 12.0, y, mark);
-            ui.painter().hline(right - 12.0..=right - 9.5, y, mark);
-            // A little to the right, so the mark and the minus stay apart.
-            ui.painter().text(pos2((left + right) / 2.0 + 1.0, y), Align2::CENTER_CENTER, minus(db), self.font(regular(10.0)), t.text);
+            ui.painter().hline(left + 10.0..=left + 13.0, y, mark);
+            ui.painter().hline(right - 13.0..=right - 10.0, y, mark);
+            ui.painter().text(pos2((left + right) / 2.0, y), Align2::CENTER_CENTER, minus(db), self.font(regular(10.0)), t.text);
         }
     }
 
@@ -260,7 +247,7 @@ impl Panel<'_> {
         let shown = edit_param(self.app, &mut own, self.at, p, name, [v, x], Some(Some(field)));
         if !typing {
             let words = instead.unwrap_or_else(|| value_box_words(ui, p, shown, field));
-            value_box(ui.painter(), field, &words, self.skin, self.left);
+            self.show_value(ui, field, &words);
         }
     }
 
@@ -377,7 +364,7 @@ impl Panel<'_> {
         }
         let number = choice.split(' ').next().filter(|n| n.parse::<u8>().is_ok());
         let ink = match self.skin {
-            Some(skin) if skin.hardware => skin.key(ui.painter(), (face, CornerRadius::same(2)), [on, self.lit], t.text),
+            Some(skin) if skin.hardware => skin.key(ui.painter(), face, [on, self.lit], t.text),
             Some(skin) if skin.flat && !on => t.text,
             Some(skin) => {
                 skin.sheen(ui.painter(), face, 2.0);
@@ -400,17 +387,8 @@ impl Panel<'_> {
         }
     }
 
-    /// A key with `corners` in `rect`, a part of a strip, lit in the panel's colour while it is `on`; `mark` draws what is on
-    /// it in the ink it is given.
-    fn key(
-        &self,
-        ui: &Ui,
-        (id, role): (egui::Id, egui::Role),
-        (rect, corners): (Rect, CornerRadius),
-        name: &str,
-        on: bool,
-        mark: impl FnOnce(&Ui, Color32),
-    ) -> egui::Response {
+    /// A key in `rect`, lit in the panel's colour while it is `on`; `mark` draws what is on it in the ink it is given.
+    fn key(&self, ui: &Ui, (id, role): (egui::Id, egui::Role), rect: Rect, name: &str, on: bool, mark: impl FnOnce(&Ui, Color32)) -> egui::Response {
         let t = Tokens::current();
         let resp = ui.interact(rect, id, Sense::click());
         resp.widget_info(|| egui::WidgetInfo::selected(role, ui.is_enabled(), on, name));
@@ -425,79 +403,73 @@ impl Panel<'_> {
             _ => t.button,
         };
         let p = ui.painter();
+        // The Flat look has plain keys without an edge.
+        let edge = if self.skin.is_some_and(|skin| skin.flat) { Stroke::NONE } else { Stroke::new(1.0, t.border) };
+        p.rect(rect, 4.0, fill, edge, StrokeKind::Inside);
         let ink = match self.skin {
-            Some(skin) if skin.hardware => skin.key(p, (rect, corners), [on, self.lit], t.text),
+            Some(skin) if skin.hardware => {
+                // A gap round the key, in the metal.
+                p.rect_filled(rect.expand(1.5), 4.0, Color32::from_gray(7));
+                skin.key(p, rect, [on, self.lit], t.text)
+            }
             Some(skin) => {
-                p.rect_filled(rect, corners, fill);
-                skin.sheen(p, rect, corners);
+                skin.sheen(p, rect, 4.0);
                 t.text_on(fill)
             }
-            None => {
-                p.rect_filled(rect, corners, fill);
-                t.text_on(fill)
-            }
+            None => t.text_on(fill),
         };
         mark(ui, ink);
         if on {
             // A line under the mark: that it is on is told by more than its colour.
             p.hline(rect.center().x - 6.0..=rect.center().x + 6.0, rect.bottom() - 3.5, Stroke::new(1.5, ink));
         }
-        show_focus_round(p, rect, corners, &resp);
+        if resp.has_focus() {
+            focus_ring(p, rect);
+        }
         resp.on_hover_text(name)
+    }
+
+    /// A key that stays lit while `on`. Returns whether it was pressed.
+    pub(super) fn lit_button(
+        &self,
+        ui: &Ui,
+        salt: impl std::hash::Hash + std::fmt::Debug,
+        rect: Rect,
+        name: &str,
+        on: bool,
+        mark: impl FnOnce(&Ui, Color32),
+    ) -> bool {
+        self.key(ui, (ui.scope_id().with(("lit button", salt)), egui::Role::CheckBox), rect, name, on, mark).clicked()
     }
 
     /// The toggle `p` as a key in `rect` that says `word`; `name` starts with the word.
     pub(super) fn toggle_key(&mut self, ui: &mut Ui, p: &ParamInfo, rect: Rect, [word, name]: [&str; 2]) {
         let on = self.value(p.id) >= 0.5;
-        let id = ui.scope_id().with(("key", p.id));
-        let t = Tokens::current();
-        match self.skin {
-            Some(skin) if skin.flat => {}
-            Some(skin) if skin.hardware => _ = ui.painter().rect_filled(rect.expand(1.5), STRIP + 1, Color32::from_gray(7)),
-            _ => _ = ui.painter().rect_filled(rect.expand(1.0), STRIP + 1, t.border),
-        }
-        let mark = |ui: &Ui, ink: Color32| key_word(ui, rect, word, on, ink, self.skin);
-        if self.key(ui, (id, egui::Role::CheckBox), (rect, CornerRadius::same(STRIP)), name, on, mark).clicked() {
-            // An Alt-click returns it to its default, as on the knobs.
+        let skin = self.skin;
+        self.lit_toggle(ui, p, rect, name, |ui, ink| key_word(ui, rect, word, on, ink, skin));
+    }
+
+    /// [`Self::lit_button`] for the toggle `p`; an Alt-click returns it to its default, as on the knobs.
+    pub(super) fn lit_toggle(&mut self, ui: &mut Ui, p: &ParamInfo, rect: Rect, name: &str, mark: impl FnOnce(&Ui, Color32)) {
+        let on = self.value(p.id) >= 0.5;
+        // Where it stands tells apart two buttons of one switch.
+        let place = (p.id, rect.min.x.to_bits());
+        if self.lit_button(ui, place, rect, name, on, mark) {
             let next = if on { 0.0 } else { 1.0 };
             self.set(ui, p, if ui.input(|i| i.modifiers.alt) { p.default } else { next });
         }
     }
 
-    /// The choices of `p`, which belongs to `of`, as one strip in `rect`, since one of them is on at a time: keys joined side
-    /// by side, only its outer ends round. A longer word gets a wider key.
-    pub(super) fn choice_strip(&mut self, ui: &mut Ui, p: &ParamInfo, of: &str, rect: Rect) {
-        let t = Tokens::current();
-        // The Flat look has plain keys without an edge.
-        match self.skin {
-            Some(skin) if skin.flat => {}
-            Some(skin) if skin.hardware => _ = ui.painter().rect_filled(rect.expand(1.5), STRIP + 1, Color32::from_gray(7)),
-            _ => _ = ui.painter().rect_filled(rect.expand(1.0), STRIP + 1, t.border),
-        }
-        let wide = |word: &str| ui.painter().layout_no_wrap(text(word).to_owned(), bold(11.0), t.text).size().x;
-        let words: Vec<f32> = p.choices.iter().map(|word| wide(word)).collect();
-        let spare = (rect.width() - words.iter().sum::<f32>()) / words.len().max(1) as f32;
-        let mut left = rect.left();
-        let last = words.len().saturating_sub(1);
-        let cells: Vec<(Rect, CornerRadius)> = words
-            .iter()
-            .enumerate()
-            .map(|(i, word)| {
-                let from = left;
-                left += (word + spare).max(1.0);
-                // A line of what is under the strip shows between two keys.
-                let to = if i < last { left - 1.0 } else { rect.right() };
-                let [west, east] = [i == 0, i == last].map(|end| if end { STRIP } else { 0 });
-                (Rect::from_x_y_ranges(from..=to, rect.y_range()), CornerRadius { nw: west, sw: west, ne: east, se: east })
-            })
-            .collect();
+    /// The choices of `p`, which belongs to `of`, each a key in its own one of `cells`.
+    pub(super) fn choice_keys(&mut self, ui: &mut Ui, p: &ParamInfo, of: &str, cells: &[Rect]) {
         let now = self.value(p.id).round().max(0.0) as usize;
         let mut picked = None;
-        for (i, (choice, cell)) in p.choices.iter().zip(&cells).enumerate() {
+        for (i, (choice, cell)) in p.choices.iter().zip(cells).enumerate() {
             let id = ui.scope_id().with(("segment", p.id, i));
             let name = format!("{}, {of}", text(choice));
-            let word = |ui: &Ui, ink: Color32| key_word(ui, cell.0, text(choice), i == now, ink, self.skin);
-            if self.key(ui, (id, egui::Role::RadioButton), *cell, &name, i == now, word).clicked() {
+            let (on, skin) = (i == now, self.skin);
+            let mark = |ui: &Ui, ink| key_word(ui, *cell, text(choice), on, ink, skin);
+            if self.key(ui, (id, egui::Role::RadioButton), *cell, &name, on, mark).clicked() {
                 picked = Some(if ui.input(|i| i.modifiers.alt) { p.default } else { i as f32 });
             }
         }
@@ -596,6 +568,13 @@ fn level_place(db: f32) -> f32 {
     let steps = (LEVELS.len() - 1) as f32;
     let step = LEVELS.windows(2).enumerate().find(|(_, pair)| db >= pair[1]);
     step.map_or(1.0, |(i, pair)| ((i as f32 + (pair[0] - db) / (pair[0] - pair[1])) / steps).max(0.0))
+}
+
+/// How far up the even scale of [`level_color`], 60 dB high, the level stands that is `share` of the way up that one.
+fn even(share: f32) -> f32 {
+    let down = (1.0 - share.clamp(0.0, 1.0)) * (LEVELS.len() - 1) as f32;
+    let step = LEVELS.windows(2).nth(down as usize);
+    step.map_or(0.0, |pair| 1.0 + egui::lerp(pair[0]..=pair[1], down.fract()) / 60.0)
 }
 
 /// The colour of a level's bar at `share` of its height. A skin's bars stand in dark wells in every theme.

@@ -1,7 +1,7 @@
 //! The window of a dynamics plugin: its levels in and out and its gain reduction beside what it does to them. Each
 //! plugin gives the layout its own controls ([`Layout`]); the places and the drawing are the same for all.
 
-use egui::{Align2, FontId, Rect, Response, Sense, Shape, Stroke, Vec2, pos2, vec2};
+use egui::{Align2, FontId, Pos2, Rect, Response, Sense, Shape, Stroke, Vec2, pos2, vec2};
 use soundcraft_dsp::PluginInfo;
 
 use super::plugin_controls::{INSET, Panel, Row, Values, level_bar, level_color, level_node, level_text, minus};
@@ -11,9 +11,8 @@ use crate::localization::text;
 use crate::skin::{self, Display, Skin};
 use crate::widgets::focus_ring;
 
-/// The room the panels need.
+/// The width the panels need.
 const WIDTH: f32 = 780.0;
-const HEIGHT: f32 = 422.0;
 const GAP: f32 = 6.0;
 /// The widths of the levels, the options and the side-chain; the display takes what is left.
 const LEVELS: f32 = 150.0;
@@ -34,13 +33,18 @@ struct Layout {
     reduction: &'static [f32],
     threshold: &'static str,
     options: Options,
-    /// The level a steady sound of a level leaves at, dB, and what assistive technology hears of the curve.
-    out: fn(f32, Value<'_>) -> f32,
-    says: fn(Value<'_>) -> String,
-    side_chain: SideChain,
+    display: Drawing,
+    /// Without one the display reaches to the window's edge.
+    side_chain: Option<SideChain>,
     title: &'static str,
     /// The main knobs, three in a row.
-    knobs: [[Main; 3]; 2],
+    knobs: &'static [[Main; 3]],
+}
+
+impl Layout {
+    fn size(&self) -> Vec2 {
+        vec2(WIDTH, if self.knobs.len() > 1 { 422.0 } else { 334.0 })
+    }
 }
 
 enum Options {
@@ -52,6 +56,20 @@ enum Options {
 
 /// A plugin's parameter values by id.
 type Value<'a> = &'a dyn Fn(&str) -> f32;
+
+type Change = fn(f32, f32, f32, Value<'_>) -> f32;
+
+/// What the plugin does to the sound, as a drawing.
+enum Drawing {
+    /// The level a steady sound of a level leaves at, dB.
+    Levels {
+        out: fn(f32, Value<'_>) -> f32,
+        /// What assistive technology hears.
+        says: fn(Value<'_>) -> String,
+    },
+    /// How much each frequency loses: at a frequency, in Hz, while the plugin takes off some dB, at a sample rate.
+    Frequencies { change: Change, freq: &'static str, range: &'static str },
+}
 
 enum SideChain {
     LowCut(LowCut),
@@ -94,11 +112,11 @@ const fn capped(id: &'static str, band: usize) -> Main {
     Main { id, cap: Some(band), unless: None }
 }
 
-/// The colours, by equalizer band, of the threshold everywhere it shows, and of makeup.
+/// The colours, by equalizer band, of the threshold everywhere it shows, and of makeup and the de-esser's frequency.
 const THRESHOLD: usize = 2;
-const MAKEUP: usize = 3;
+const GREEN: usize = 3;
 
-static LAYOUTS: [Layout; 2] = [COMPRESSOR, GATE];
+static LAYOUTS: [Layout; 3] = [COMPRESSOR, GATE, DE_ESSER];
 
 const COMPRESSOR: Layout = Layout {
     plugin: "compressor",
@@ -106,23 +124,25 @@ const COMPRESSOR: Layout = Layout {
     reduction: &[0.0, -5.0, -10.0, -15.0, -20.0],
     threshold: "threshold",
     options: Options::Knobs(["lookahead", "mix"], "limiter"),
-    out: |level, value| soundcraft_dsp::compressed_level_db(level, value),
-    says: |value| {
-        let level = soundcraft_dsp::compressed_level_db(0.0, value);
-        // As the numbers show it, without a minus before a zero.
-        let level = if level > -0.05 { 0.0 } else { level };
-        crate::localized_format!("0 dB comes out at {level} dB, before makeup and mix", level = format!("{level:.1}"))
+    display: Drawing::Levels {
+        out: |level, value| soundcraft_dsp::compressed_level_db(level, value),
+        says: |value| {
+            let level = soundcraft_dsp::compressed_level_db(0.0, value);
+            // As the numbers show it, without a minus before a zero.
+            let level = if level > -0.05 { 0.0 } else { level };
+            crate::localized_format!("0 dB comes out at {level} dB, before makeup and mix", level = format!("{level:.1}"))
+        },
     },
-    side_chain: SideChain::LowCut(LowCut {
+    side_chain: Some(SideChain::LowCut(LowCut {
         on: "sc_hpf_on",
         freq: "sc_hpf_freq",
         label: "Low cut",
         switch: "Side-chain low cut",
         says: "Keeps the low end from working the compressor",
-    }),
+    })),
     title: "Compressor",
-    knobs: [
-        [plain("knee"), plain("attack"), capped("makeup", MAKEUP)],
+    knobs: &[
+        [plain("knee"), plain("attack"), capped("makeup", GREEN)],
         [Main { id: "ratio", cap: None, unless: Some("limiter") }, plain("release"), capped("threshold", THRESHOLD)],
     ],
 };
@@ -133,22 +153,36 @@ const GATE: Layout = Layout {
     reduction: &[0.0, -20.0, -40.0, -60.0, -80.0],
     threshold: "threshold",
     options: Options::Switches(&[("lookahead", 98.0)]),
-    out: |level, value| soundcraft_dsp::gated_level_db(level, value),
-    says: |value| {
-        // A level the gate turns down, whatever the threshold is.
-        let from = value("threshold") - 10.0;
-        let level = soundcraft_dsp::gated_level_db(from, value);
-        crate::localized_format!("{from} dB comes out at {level} dB", from = format!("{from:.1}"), level = format!("{level:.1}"))
+    display: Drawing::Levels {
+        out: |level, value| soundcraft_dsp::gated_level_db(level, value),
+        says: |value| {
+            // A level the gate turns down, whatever the threshold is.
+            let from = value("threshold") - 10.0;
+            let level = soundcraft_dsp::gated_level_db(from, value);
+            crate::localized_format!("{from} dB comes out at {level} dB", from = format!("{from:.1}"), level = format!("{level:.1}"))
+        },
     },
-    side_chain: SideChain::Filters {
+    side_chain: Some(SideChain::Filters {
         listen: "sc_listen",
         filters: [
             KeyFilter { label: "HF", name: "Side-chain HF", on: "sc_hf_on", kind: "sc_hf_type", freq: "sc_hf_freq" },
             KeyFilter { label: "LF", name: "Side-chain LF", on: "sc_lf_on", kind: "sc_lf_type", freq: "sc_lf_freq" },
         ],
-    },
+    }),
     title: "Expander/Gate",
-    knobs: [[plain("range"), plain("attack"), plain("hold")], [plain("ratio"), plain("release"), capped("threshold", THRESHOLD)]],
+    knobs: &[[plain("range"), plain("attack"), plain("hold")], [plain("ratio"), plain("release"), capped("threshold", THRESHOLD)]],
+};
+
+const DE_ESSER: Layout = Layout {
+    plugin: "de_esser",
+    skin: skin::Window::DeEsser,
+    reduction: &[0.0, -10.0, -20.0, -30.0, -40.0],
+    threshold: "threshold",
+    options: Options::Switches(&[("hf_only", 70.0), ("listen", 134.0)]),
+    display: Drawing::Frequencies { change: |hz, gr, rate, value| soundcraft_dsp::de_essed_db(hz, gr, rate, value), freq: "freq", range: "range" },
+    side_chain: None,
+    title: "De-Esser",
+    knobs: &[[capped("freq", GREEN), plain("range"), capped("threshold", THRESHOLD)]],
 };
 
 fn layout(plugin: &str) -> Option<&'static Layout> {
@@ -158,7 +192,12 @@ fn layout(plugin: &str) -> Option<&'static Layout> {
 /// The room of the window that shows all of insert `plugin`'s controls, if it has this layout, and which of the skins'
 /// windows it is.
 pub(super) fn window(plugin: &str) -> Option<(Vec2, skin::Window)> {
-    layout(plugin).map(|l| (vec2(WIDTH + 18.0, HEIGHT + 84.0), l.skin))
+    layout(plugin).map(|l| (l.size() + vec2(18.0, 84.0), l.skin))
+}
+
+/// Whether the display of `plugin` shows a meter or a graph of its levels, as its menu picks.
+pub(super) fn has_display(plugin: &str) -> bool {
+    layout(plugin).is_some_and(|l| matches!(l.display, Drawing::Levels { .. }))
 }
 
 /// Whether the window of the plugin at `at` shows these controls.
@@ -178,19 +217,20 @@ pub(super) fn dynamics_panel(
 ) -> Option<egui::LayerId> {
     let layout = layout(at.plugin)?;
     let shown = egui::ScrollArea::both().show(ui, |ui| {
-        let (all, _) = ui.allocate_exact_size(vec2(ui.available_width().max(WIDTH), HEIGHT), Sense::hover());
+        let (all, _) = ui.allocate_exact_size(vec2(ui.available_width().max(WIDTH), layout.size().y), Sense::hover());
         let part = |left: f32, top: f32, right: f32, bottom: f32| Rect::from_min_max(pos2(left, top), pos2(right, bottom));
         let options = all.left() + LEVELS + GAP;
         let display = options + OPTIONS + GAP;
-        let chain = all.right() - SIDE_CHAIN;
+        let chain = layout.side_chain.as_ref().map(|chain| (chain, all.right() - SIDE_CHAIN));
+        let display_end = chain.map_or(all.right(), |(_, left)| left - GAP);
         let below = all.top() + TOP;
         let levels = part(all.left(), all.top(), options - GAP, all.bottom());
-        let [options, display, chain] =
-            [(options, display - GAP), (display, chain - GAP), (chain, all.right())].map(|(l, r)| part(l, all.top(), r, below));
+        let [options, display] = [(options, display - GAP), (display, display_end)].map(|(l, r)| part(l, all.top(), r, below));
+        let chain = chain.map(|(chain, left)| (chain, part(left, all.top(), all.right(), below)));
         let main = part(options.left(), below + GAP, all.right(), all.bottom());
         if let Some(skin) = skin {
             let p = ui.painter();
-            for rect in [levels, options, chain, main] {
+            for rect in [levels, options, main].into_iter().chain(chain.map(|(_, rect)| rect)) {
                 skin.face(p, rect, None);
             }
             let (x, y) = (options.left() - GAP / 2.0, below + GAP / 2.0);
@@ -205,11 +245,13 @@ pub(super) fn dynamics_panel(
         panel.options(ui, layout);
         panel.rect = display;
         let menu = panel.display(ui, layout);
-        panel.rect = chain;
-        panel.titled(ui, "Side-chain");
-        match &layout.side_chain {
-            SideChain::LowCut(cut) => panel.low_cut(ui, cut),
-            SideChain::Filters { listen, filters } => panel.key_filters(ui, listen, filters),
+        if let Some((chain, rect)) = chain {
+            panel.rect = rect;
+            panel.titled(ui, "Side-chain");
+            match chain {
+                SideChain::LowCut(cut) => panel.low_cut(ui, cut),
+                SideChain::Filters { listen, filters } => panel.key_filters(ui, listen, filters),
+            }
         }
         panel.rect = main;
         panel.main(ui, layout);
@@ -287,9 +329,9 @@ impl Panel<'_> {
             }
             self.words(ui, (self.inside(36.0, y), Align2::LEFT_CENTER), text(filter.label), bold(11.5), t.text, 24.0);
             if let Some(p) = self.info.param(filter.kind) {
-                let cells = Rect::from_center_size(self.inside(99.0, y), vec2(78.0, 22.0));
+                let cells = [(78.0, 36.0), (118.0, 40.0)].map(|(x, width)| Rect::from_center_size(self.inside(x, y), vec2(width, 22.0)));
                 self.color = t.eq_bands[THRESHOLD];
-                self.choice_strip(ui, p, name, cells);
+                self.choice_keys(ui, p, name, &cells);
                 self.color = t.text;
             }
             if let Some(p) = self.info.param(filter.freq) {
@@ -305,7 +347,7 @@ impl Panel<'_> {
         self.titled(ui, layout.title);
         let t = Tokens::current();
         let column = self.rect.width() / 3.0;
-        for (row, y) in layout.knobs.iter().zip([80.0, 172.0]) {
+        for (row, y) in layout.knobs.iter().zip(if layout.knobs.len() > 1 { [80.0, 172.0] } else { [77.0, 0.0] }) {
             for (n, knob) in row.iter().enumerate() {
                 let label = self.info.param(knob.id).map_or("", |p| text(p.name));
                 let left = column * n as f32;
@@ -321,6 +363,10 @@ impl Panel<'_> {
 
     /// The meter or the graph, as picked in its menu. Gives the layer the menu is on while it is open.
     fn display(&mut self, ui: &mut Ui, layout: &Layout) -> Option<egui::LayerId> {
+        let Drawing::Levels { out, says } = &layout.display else {
+            self.frequencies_or_needle(ui, layout);
+            return None;
+        };
         // One control whatever it shows, so the focus stays on it when that changes.
         let resp = ui.interact(self.rect, ui.scope_id().with("display"), Sense::click());
         if resp.gained_focus() {
@@ -332,10 +378,10 @@ impl Panel<'_> {
                 Some(skin) => {
                     skin.frame(ui.painter(), self.rect);
                     let glass = self.rect.shrink(skin::GLASS_FRAME);
-                    skin.display(|| self.level_curve(ui, &resp, glass, layout));
+                    skin.display(|| self.level_curve(ui, &resp, glass, layout.threshold, *out, *says));
                     skin.glare(ui.painter(), glass, true);
                 }
-                None => self.level_curve(ui, &resp, self.rect, layout),
+                None => self.level_curve(ui, &resp, self.rect, layout.threshold, *out, *says),
             },
         }
         if resp.has_focus() {
@@ -344,16 +390,32 @@ impl Panel<'_> {
         skin::display_menu(self.app, &resp, self.at.plugin)
     }
 
+    /// What is taken off by frequency, or in the looks with pictures the needle.
+    fn frequencies_or_needle(&self, ui: &mut Ui, layout: &Layout) {
+        let resp = ui.interact(self.rect, ui.scope_id().with("display"), Sense::hover());
+        match &layout.display {
+            Drawing::Frequencies { change, freq, range } if self.skin.is_none_or(|skin| skin.flat) => {
+                self.frequencies(ui, &resp, *change, [freq, range]);
+            }
+            _ => self.needle(ui, &resp, layout),
+        }
+    }
+
+    /// The ground of a drawing in `area`.
+    fn ground(&self, p: &egui::Painter, area: Rect) {
+        let t = Tokens::current();
+        let edge = if self.skin.is_some() { Stroke::NONE } else { Stroke::new(1.0, t.border) };
+        p.rect(area, 4.0, t.slot_bg, edge, egui::StrokeKind::Inside);
+    }
+
     /// What the plugin does to a level: across what goes in, up what comes out.
-    fn level_curve(&self, ui: &Ui, resp: &Response, area: Rect, layout: &Layout) {
-        let out = layout.out;
+    fn level_curve(&self, ui: &Ui, resp: &Response, area: Rect, threshold: &str, out: fn(f32, Value<'_>) -> f32, says: fn(Value<'_>) -> String) {
         let t = Tokens::current();
         let value = |id: &str| self.value(id);
         resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Image, true, text("Output level by input level")));
-        ui.ctx().accesskit_node_builder(resp.id, |node| node.set_value((layout.says)(&value)));
+        ui.ctx().accesskit_node_builder(resp.id, |node| node.set_value(says(&value)));
         let p = ui.painter();
-        let edge = if self.skin.is_some() { Stroke::NONE } else { Stroke::new(1.0, t.border) };
-        p.rect(area, 4.0, t.slot_bg, edge, egui::StrokeKind::Inside);
+        self.ground(p, area);
         if let Some(skin) = self.skin {
             skin.glare(p, area, false);
         }
@@ -371,7 +433,7 @@ impl Panel<'_> {
         p.extend(Shape::dashed_line(&[plot.left_bottom(), plot.right_top()], Stroke::new(1.0, t.text_dim), 3.0, 4.0));
         let steps = 120u8;
         // One below the scale has no line.
-        let threshold = Some(self.value(layout.threshold).min(0.0)).filter(|db| *db >= FLOOR);
+        let threshold = Some(self.value(threshold).min(0.0)).filter(|db| *db >= FLOOR);
         // The bend stands exactly at the threshold.
         let mut levels: Vec<f32> = (0..=steps).map(|i| egui::lerp(FLOOR..=0.0, f32::from(i) / f32::from(steps))).chain(threshold).collect();
         levels.sort_by(f32::total_cmp);
@@ -383,6 +445,55 @@ impl Panel<'_> {
             p.extend(Shape::dashed_line(&[pos2(x, plot.top()), pos2(x, plot.bottom())], blue, 5.0, 3.0));
         }
         p.add(Shape::line(line.collect(), Stroke::new(2.4, t.text)));
+    }
+
+    /// What each frequency loses now, and at most.
+    fn frequencies(&self, ui: &Ui, resp: &Response, change: Change, [freq, range]: [&str; 2]) {
+        const DEEPEST: f32 = -40.0;
+        const MARKS: [(f32, &str); 6] = [(500.0, "500"), (1e3, "1 k"), (2e3, "2 k"), (5e3, "5 k"), (1e4, "10 k"), (2e4, "20 k")];
+        let t = Tokens::current();
+        let value = |id: &str| self.value(id);
+        let (now, most) = (self.reduction(), value(range));
+        resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Image, true, text("Level taken off by frequency")));
+        ui.ctx().accesskit_node_builder(resp.id, |node| {
+            node.set_value(crate::localized_format!("{now} dB now, {most} dB at most", now = format!("{now:.1}"), most = format!("{most:.1}")))
+        });
+        let p = ui.painter();
+        self.ground(p, self.rect);
+        let plot = Rect::from_min_max(self.rect.min + vec2(36.0, 18.0), self.rect.max - vec2(18.0, 26.0));
+        let x = |hz: f32| egui::remap((hz / 500.0).log(40.0), 0.0..=1.0, plot.x_range());
+        let y = |db: f32| egui::remap_clamp(db, DEEPEST..=0.0, plot.bottom()..=plot.top());
+        let grid = Stroke::new(1.0, t.text_dim.gamma_multiply(0.4));
+        for db in [0.0, -10.0, -20.0, -30.0, DEEPEST] {
+            p.hline(plot.x_range(), p.round_to_pixel_center(y(db)), grid);
+            p.text(pos2(plot.left() - 6.0, y(db)), Align2::RIGHT_CENTER, minus(db), self.font(regular(10.5)), t.text);
+        }
+        for (hz, name) in MARKS {
+            p.vline(p.round_to_pixel_center(x(hz)), plot.y_range(), grid);
+            p.text(pos2(x(hz), plot.bottom() + 13.0), Align2::CENTER_CENTER, name, self.font(regular(10.5)), t.text);
+        }
+        let rate = self.app.engine.session().sample_rate.as_f64() as f32;
+        let line = |gr: f32| -> Vec<Pos2> {
+            let heard = (0..=90u8).map(|i| 500.0 * 40f32.powf(f32::from(i) / 90.0)).filter(|hz| *hz <= rate / 2.0);
+            heard.map(|hz| pos2(x(hz), y(change(hz, gr, rate, &value)))).collect()
+        };
+        let edge = line(most);
+        let tint = t.eq_bands[4];
+        // Columns, since the shape under the line is not a convex one.
+        let mut area = egui::Mesh::default();
+        for (i, at) in (0u32..).zip(&edge) {
+            area.colored_vertex(pos2(at.x, plot.top()), tint.gamma_multiply(0.22));
+            area.colored_vertex(*at, tint.gamma_multiply(0.22));
+            if i > 0 {
+                area.add_triangle(2 * i - 2, 2 * i - 1, 2 * i);
+                area.add_triangle(2 * i - 1, 2 * i, 2 * i + 1);
+            }
+        }
+        p.add(area);
+        p.extend(Shape::dashed_line(&edge, Stroke::new(1.4, tint), 4.0, 3.0));
+        p.add(Shape::line(line(now), Stroke::new(2.4, t.text)));
+        let at = x(value(freq));
+        p.extend(Shape::dashed_line(&[pos2(at, plot.top()), pos2(at, plot.bottom())], Stroke::new(1.6, t.eq_bands[GREEN]), 5.0, 3.0));
     }
 
     /// How much is taken off, as a needle on a scale.

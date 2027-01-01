@@ -44,7 +44,7 @@ fn drawn_window(plugin: &str) -> Option<(egui::Vec2, crate::skin::Window)> {
     match plugin {
         super::eq_panel::PLUGIN => Some((super::eq_panel::WINDOW, crate::skin::Window::Equalizer)),
         super::eq_strip::PLUGIN => Some((super::eq_strip::WINDOW, crate::skin::Window::SingleBand)),
-        super::reverb_panel::PLUGIN => Some((super::reverb_panel::WINDOW, crate::skin::Window::Reverb)),
+        super::delay_panel::PLUGIN => Some((super::delay_panel::WINDOW, crate::skin::Window::ModDelay)),
         _ => super::dynamics_panel::window(plugin),
     }
 }
@@ -56,7 +56,7 @@ pub(crate) fn has_skins(plugin: &str) -> bool {
 
 /// Whether the display in the windows of `plugin` shows a meter or a graph, as the person picks.
 pub(crate) fn has_displays(plugin: &str) -> bool {
-    super::dynamics_panel::window(plugin).is_some()
+    super::dynamics_panel::has_display(plugin)
 }
 
 /// The height of the pin in the window's top row.
@@ -417,7 +417,7 @@ fn plugin_body(app: &mut SoundApp, ui: &mut Ui, body: &Body<'_>, popups: &mut Ve
         // scrolled to, until a value applies (typed, stepped or dragged). It belongs to this window
         // while it stays open on this plugin: one left from a closed window, or from the plugin
         // that was in the slot before, is dropped.
-        let at_param = ParamAt { tid, slot, instrument, plugin: &ins.plugin };
+        let at_param = ParamAt { tid, slot, instrument, plugin: &ins.plugin, also: &[] };
         let refusal_id = at_param.refusal_id();
         let pass = ui.ctx().cumulative_pass_nr();
         let refusal = ui.data_mut(|d| match d.get_temp::<Refusal>(refusal_id) {
@@ -449,8 +449,8 @@ fn plugin_body(app: &mut SoundApp, ui: &mut Ui, body: &Body<'_>, popups: &mut Ve
             super::eq_strip::eq_strip(app, ui, &at_param, info, &ins.params, skin.as_ref());
             return;
         }
-        if super::reverb_panel::shows(&at_param) {
-            super::reverb_panel::reverb_panel(app, ui, &at_param, info, &ins.params, skin.as_ref());
+        if super::delay_panel::shows(&at_param) {
+            super::delay_panel::delay_panel(app, ui, &at_param, info, &ins.params, skin.as_ref());
             return;
         }
         egui::ScrollArea::vertical().show(ui, |ui| {
@@ -554,6 +554,8 @@ pub(super) struct ParamAt<'a> {
     pub slot: usize,
     pub instrument: bool,
     pub plugin: &'a str,
+    /// Settings that every edit made here sets too, in the same undo step.
+    pub also: &'a [(&'static str, f32)],
 }
 
 impl ParamAt<'_> {
@@ -575,7 +577,7 @@ pub(super) fn edit_param(
     [v, mut x]: [f32; 2],
     field: Option<Option<egui::Rect>>,
 ) -> f32 {
-    let ParamAt { tid, slot, instrument, plugin } = *at;
+    let ParamAt { tid, slot, instrument, plugin, also } = *at;
     let refusal_id = at.refusal_id();
     let pass = ui.ctx().cumulative_pass_nr();
     // A typed value is an undo step of its own, apart from a drag before or after it;
@@ -673,7 +675,11 @@ pub(super) fn edit_param(
             // Others the instrument moves along with this one are edits, not its own reports.
             done.inspect(|_| app.instrument_value_set(tid))
         } else {
-            app.edit_insert_param(tid, slot, p.id, x, &merge(), true)
+            let applied = app.edit_insert_param(tid, slot, p.id, x, &merge(), true);
+            for (id, value) in also.iter().filter(|_| applied.is_some()) {
+                app.edit_insert_param(tid, slot, id, *value, &merge(), true);
+            }
+            applied
         };
         if scrubbing && let Some((value, siblings)) = applied {
             ui.data_mut(|d| {
@@ -728,6 +734,8 @@ fn value_codec(ui: &Ui, p: &soundcraft_dsp::ParamInfo) -> (Option<&'static str>,
     use soundcraft_dsp::Unit;
     let (unit, most, least) = match p.unit {
         Unit::Db => (Some("dB"), 1, 1),
+        // The rate of a slow movement, not a pitch.
+        Unit::Hz if p.max <= 100.0 => (Some("Hz"), 2, 2),
         Unit::Hz => (Some("Hz"), 1, 0),
         Unit::Ms => (Some("ms"), 1, 1),
         Unit::Percent => (Some("%"), 0, 0),
@@ -746,8 +754,8 @@ fn value_codec(ui: &Ui, p: &soundcraft_dsp::ParamInfo) -> (Option<&'static str>,
     (unit, most, codec)
 }
 
-/// The value `x` of `p` to read at a glance: a high frequency in kHz, a long time in whole milliseconds or tenths of a
-/// second and a very short one to the hundredth. The field typed into has every digit.
+/// The value `x` of `p` to read at a glance: a high frequency in kHz, a long time in whole milliseconds and a very short
+/// one to the hundredth. The field typed into has every digit.
 pub(super) fn value_text(ui: &Ui, p: &soundcraft_dsp::ParamInfo, x: f32) -> String {
     use craft_behavior::Codec as _;
     use soundcraft_dsp::Unit;
@@ -759,10 +767,10 @@ pub(super) fn value_text(ui: &Ui, p: &soundcraft_dsp::ParamInfo, x: f32) -> Stri
     let (unit, number) = match p.unit {
         Unit::Hz if x >= 9_995.0 => (Some("kHz"), places(x / 1000.0, 1, 1)),
         Unit::Hz if x >= 999.95 => (Some("kHz"), places(x / 1000.0, 2, 1)),
-        // Also a shorter one that stands at a whole number, where the control goes far past it.
-        Unit::Ms if x >= 99.95 || p.min == 0.0 && p.max >= 200.0 && x.fract() == 0.0 => (unit, places(x, 0, 0)),
+        Unit::Ms if x >= 99.95 => (unit, places(x, 0, 0)),
+        // A long time that stands at a whole number of milliseconds.
+        Unit::Ms if p.min == 0.0 && p.max >= 200.0 && x.fract() == 0.0 => (unit, places(x, 0, 0)),
         Unit::Ms if x > 0.0 && x < 0.995 && p.min < 0.1 => (unit, places(x, 2, 2)),
-        Unit::Seconds if x >= 0.995 => (unit, places(x, 1, 1)),
         Unit::Ratio => (Some(": 1"), codec.format(&Some(f64::from(x)))),
         _ => (unit, codec.format(&Some(f64::from(x)))),
     };

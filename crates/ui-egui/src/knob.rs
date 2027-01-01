@@ -241,3 +241,40 @@ fn scalloped(painter: &Painter, c: Pos2, r: f32, lobes: u16, [top, bottom]: [Col
     painter.add(mesh);
     painter.add(Shape::closed_line(edge, Stroke::new(1.0, rim)));
 }
+
+#[cfg(test)]
+mod tests {
+    use crate::{Services, SoundApp};
+    use egui_kittest::Harness;
+    use egui_kittest::kittest::{NodeT, Queryable};
+    use serde_json::json;
+    use std::sync::Arc;
+
+    /// Where numbers have a decimal comma, a plugin's knob says one, as the field beside it shows one.
+    #[test]
+    fn a_plugin_knob_says_the_regions_decimal_mark() {
+        let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+        // The region is the app's own here, not the computer's.
+        let (words, _) = craft_i18n::I18n::from_owned(std::iter::empty(), &["en"]);
+        words.set_region(&craft_i18n::Region::from_tag("de-DE"), craft_i18n::Digits::Locale);
+        let info = craft_host::AppInfo { id: "soundcraft", name: "SoundCraft", version: "0" };
+        app.framework_host = Arc::new(craft_host::Host::builder(info).i18n(Arc::new(words)).build());
+        let track = app.engine.session().tracks.iter().find(|t| t.clips().iter().any(soundcraft_model::Clip::is_audio)).unwrap();
+        let (track, slot) = (track.id.0, track.mixer.inserts.iter().position(Option::is_none).expect("a free insert slot"));
+        app.run("mix.insert", json!({"track": track, "slot": slot, "plugin": "compressor"})).unwrap();
+        app.run("window.plugin", json!({"track": track, "slot": slot})).unwrap();
+        let mut h = Harness::builder().with_context_setup(crate::framework::install_headless).with_size(egui::vec2(1600.0, 1000.0)).build_ui_state(
+            |ui, app: &mut SoundApp| {
+                app.logic(&ui.ctx().clone());
+                app.ui(ui);
+            },
+            app,
+        );
+        let ctx = h.ctx.clone();
+        h.state_mut().before_input(&ctx, &egui::RawInput::default());
+        h.run_steps(6);
+        let threshold = soundcraft_dsp::plugin_info("compressor").unwrap().params.iter().find(|p| p.unit == soundcraft_dsp::Unit::Db).unwrap();
+        let said = h.get_by_role_and_label(egui::accesskit::Role::Slider, threshold.name).accesskit_node().value().unwrap();
+        assert!(said.contains(',') && !said.contains('.'), "{said}");
+    }
+}

@@ -11,7 +11,6 @@ pub mod eq;
 pub mod freq_shifter;
 pub mod harmonic;
 pub mod modulation;
-pub mod multi_reverb;
 pub mod pitch;
 pub mod reverb;
 pub mod sampler;
@@ -32,7 +31,6 @@ pub(crate) static REGISTRY: &[&PluginInfo] = &[
     &dynamics::DEESS_INFO,
     &dynamics::MAX_INFO,
     &strip::STRIP_INFO,
-    &multi_reverb::INFO,
     &reverb::ROOM_INFO,
     &reverb::PLATE_INFO,
     &convolution::INFO,
@@ -73,7 +71,6 @@ pub(crate) fn instantiate(id: &str) -> Option<Box<dyn Plugin>> {
         "de_esser" => Box::new(dynamics::DeEsser::new()),
         "maximizer" => Box::new(dynamics::Maximizer::new()),
         "channel_strip" => Box::new(strip::ChannelStrip::new()),
-        "reverb" => Box::new(multi_reverb::MultiReverb::new()),
         "room_reverb" => Box::new(reverb::Reverb::room()),
         "plate_reverb" => Box::new(reverb::Reverb::plate()),
         "ir_reverb" => Box::new(convolution::ConvolutionReverb::new()),

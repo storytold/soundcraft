@@ -240,9 +240,10 @@ craft-ui's widgets from the next frame.
 
 `ui.plugin_skin {"plugin":"eq_7band","skin":"metal"}` sets how every window of that built-in plugin looks: `flat`,
 `stock`, `metal` or `hardware`, or `preferences` to take the plugin's own skin away. EQ 7-Band (`eq_7band`), the
-Compressor (`compressor`), the Expander/Gate (`expander_gate`) and Reverb (`reverb`) have skins. Without `plugin` it sets the skin of the
-plugins without one of their own, and without `skin` it only reads. It returns `{"plugin","skin","same_as_preferences"}`,
-or `{"skin"}` without `plugin`. The choice is saved with the settings, not in the session.
+Compressor (`compressor`), the Expander/Gate (`expander_gate`), the De-Esser (`de_esser`) and Mod Delay (`mod_delay`)
+have skins. Without `plugin` it sets the skin of the plugins without one of their own, and without `skin` it only reads.
+It returns `{"plugin","skin","same_as_preferences"}`, or `{"skin"}` without `plugin`. The choice is saved with the
+settings, not in the session.
 
 `ui.plugin_display {"plugin":"compressor","display":"graph"}` sets what the display in every window of the Compressor
 (or the `expander_gate`) shows, in every skin: a `meter` of its gain reduction or a `graph` of level in against level out. `skin` goes back to what

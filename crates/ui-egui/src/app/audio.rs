@@ -127,6 +127,17 @@ impl SoundApp {
             || (self.midi_connected() && self.engine.session().tracks.iter().any(|t| t.kind.is_midi() && soundcraft_mix::midi_thru(t)))
     }
 
+    /// Puts on record whether audio runs through installed plugins, for the next launch in case one of them ends this
+    /// run. Called before what starts the audio reaches the player: `starting` when that is a Play.
+    pub(crate) fn note_playback(&mut self, starting: bool) {
+        let live = self.player.is_some() && (starting || self.meters_live());
+        let now = (live, self.engine.revision, soundcraft_dsp::plugin_activity::releases());
+        if std::mem::replace(&mut self.playback_noted, now) != now {
+            let through = live && self.engine.plays_installed_plugins();
+            soundcraft_dsp::plugin_activity::set_playing(through.then(|| self.engine.session().name.as_str()));
+        }
+    }
+
     /// Reopens the audio devices with `cfg` (Setup › Playback Engine › Apply), keeping the
     /// transport position, and keeps it as `ui.audio`. Plugin instances and their editors are
     /// recreated with the new player. Refused while recording, which would lose the take; `ui.audio`
@@ -526,7 +537,10 @@ impl SoundApp {
     /// Whether the pass being recorded takes in audio. A pass that records only MIDI doesn't need
     /// the audio input, which can still be open from an earlier take or for monitoring.
     fn recording_audio(&self) -> bool {
-        self.engine.transport.recording && self.take_plan.as_ref().is_none_or(|plan| !plan.takes.is_empty())
+        // Automatic punch-out clears the transport flag while a recording
+        // can still depend on the input or writer through post-roll.
+        let pending = self.pass_ended && self.play_end.is_some() && self.take_tail.is_some();
+        (self.engine.transport.recording || pending) && self.take_plan.as_ref().is_none_or(|plan| !plan.takes.is_empty())
     }
 
     /// Stop recording, keeping the take, when the input device, the disk or the take writer fails,
