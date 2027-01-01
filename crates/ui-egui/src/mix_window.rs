@@ -652,7 +652,7 @@ fn section_label(ui: &Ui, r: Rect, text: &str, narrow: bool) {
 /// [`section_label`] with the full and the short name already in the user's language.
 fn caption(ui: &Ui, r: Rect, text: &str, short: &str, narrow: bool) {
     let p = ui.painter();
-    let color = Tokens::current().section_label;
+    let color = Tokens::current().strip_label;
     let label = if narrow { short } else { text };
     let mut galley = p.layout_no_wrap(label.to_owned(), bold(10.0), color);
     if galley.size().x > r.width() - 8.0 {
@@ -1879,7 +1879,7 @@ fn strip_fill(track: &Track, selected: bool) -> Color32 {
     let reads = |fill: Color32| {
         [(fill, base), (shade(fill, BODY_SHADE), shade(base, BODY_SHADE))]
             .iter()
-            .all(|(bg, plain)| [t.text, t.text_dim, t.section_label].iter().all(|ink| contrast(*ink, *bg) >= contrast(*ink, *plain).min(4.5)))
+            .all(|(bg, plain)| [t.text, t.text_dim, t.strip_label].iter().all(|ink| contrast(*ink, *bg) >= contrast(*ink, *plain).min(4.5)))
     };
     // The furthest tint toward either side that still reads.
     let tint = |target: Color32| (0..5).map(|k| base.lerp_to_gamma(target, FOLDER_TINT * (5 - k) as f32 / 5.0)).find(|fill| reads(*fill));

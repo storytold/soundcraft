@@ -1081,8 +1081,10 @@ fn tempo_value(app: &mut SoundApp, ui: &mut Ui, [left, right]: [f32; 2], y: f32,
     v.override_text_color = Some(t.group_text);
     let field = crate::theme::group_field(&t);
     v.text_edit_bg_color = Some(field);
-    // The caret too, or it can vanish against the box's colour.
-    if field != t.slot_bg {
+    // The outline only has to show on the field, not on the panels, whose colour is picked apart from the toolbars'.
+    [v.panel_fill, v.window_fill, v.extreme_bg_color] = [field; 3];
+    // The caret can vanish there too.
+    if crate::theme::contrast_ratio(v.text_cursor.stroke.color, field) < 3.0 {
         v.text_cursor.stroke.color = t.group_text;
     }
     for w in [&mut v.widgets.inactive, &mut v.widgets.hovered, &mut v.widgets.active] {
@@ -1203,15 +1205,17 @@ mod tests {
         output.textures_delta.clear();
     }
 
-    /// The tempo reads while it is typed too, when a colour is picked for only the toolbars or only the panels.
+    /// The tempo reads while it is typed too, when a colour is picked for the toolbars, the panels or both. The caret
+    /// and the field's outline show as well.
     #[test]
     fn a_tempo_being_typed_reads_with_custom_colours() {
         use craft_theme::{ColorToken, Mode};
         let _palette = crate::theme::lock_test_palette();
-        for (mode, far) in [(Mode::Dark, 255), (Mode::Light, 0)] {
+        for (mode, far, strong) in [(Mode::Dark, 255, Color32::from_rgb(255, 128, 255)), (Mode::Light, 0, Color32::from_rgb(0, 0, 255))] {
             let (far, ink) = (Color32::from_gray(far), Color32::from_gray(255 - far));
             let panels = [(ColorToken::SurfacePanel, far), (ColorToken::TextNormal, ink), (ColorToken::TextMuted, ink)];
-            for picks in [&panels[..], &[(ColorToken::SurfaceChrome, far)]] {
+            let both = |c| [(ColorToken::SurfacePanel, c), (ColorToken::SurfaceChrome, c)];
+            for picks in [&panels[..], &[(ColorToken::SurfaceChrome, far)], &both(strong), &both(far)] {
                 let mut look = crate::look::CustomLook::default();
                 for (token, color) in picks {
                     look.set(mode, *token, Some(*color));
@@ -1247,6 +1251,12 @@ mod tests {
                     egui::Shape::LineSegment { stroke, .. } if stroke.width == caret => Some(stroke.color),
                     _ => None,
                 });
+                let edge = shapes[..typed].iter().rev().find_map(|s| match &s.shape {
+                    egui::Shape::Rect(r) if r.stroke.width > 0.0 && r.rect.contains(middle) => Some(r.stroke.color),
+                    _ => None,
+                });
+                let ratio = crate::theme::contrast_ratio(edge.expect("the field's outline"), field);
+                assert!(ratio >= 3.0, "{mode:?} {picks:?}: the outline of {field:?} is {ratio:.2} to 1");
                 let ratio = crate::theme::contrast_ratio(caret.expect("the caret"), field);
                 assert!(ratio >= 3.0, "{mode:?} {picks:?}: the caret on {field:?} is {ratio:.2} to 1");
                 let ratio = crate::theme::contrast_ratio(value, field);

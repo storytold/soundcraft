@@ -272,6 +272,8 @@ pub struct Tokens {
     pub knob_pointer: Color32,
     /// Mix-window section captions (INSERTS A-E, I/O…).
     pub section_label: Color32,
+    /// The same on a mixer strip, whose colour is picked apart from the raised panels.
+    pub strip_label: Color32,
     /// Plugin slots, as Pro Tools draws them: the well they sit in, an empty slot, a used slot's
     /// face (top, bottom), a bypassed one's, and the dots, letters and arrows on them.
     pub slot_well: Color32,
@@ -854,6 +856,7 @@ impl Tokens {
         knob_ring: Color32::from_rgb(150, 150, 154),
         knob_pointer: Color32::from_rgb(230, 230, 230),
         section_label: Color32::from_rgb(200, 200, 200),
+        strip_label: Color32::from_rgb(200, 200, 200),
         slot_well: Color32::from_rgb(43, 43, 43),
         slot_empty: Color32::from_rgb(39, 39, 39),
         slot_face: [Color32::from_rgb(74, 74, 74), Color32::from_rgb(58, 58, 58)],
@@ -1013,6 +1016,7 @@ impl Tokens {
         knob_ring: Color32::from_rgb(116, 120, 128),
         knob_pointer: Color32::from_rgb(30, 32, 38),
         section_label: Color32::from_rgb(56, 58, 64),
+        strip_label: Color32::from_rgb(56, 58, 64),
         slot_well: Color32::from_rgb(212, 214, 218),
         slot_empty: Color32::from_rgb(198, 200, 205),
         slot_face: [Color32::from_rgb(244, 245, 247), Color32::from_rgb(214, 216, 220)],
@@ -1542,9 +1546,9 @@ fn resolve_palette(theme: &ThemeDef, mode: Mode) -> (Tokens, Vec<craft_theme::Co
     // The captions have no token the look sets either: they take the text's colour where a picked surface hides them.
     if [t.panel_bg, t.panel_bg2] != [table.panel_bg, table.panel_bg2] {
         t.header_text = caption(t.header_text, t.text, &[t.panel_bg2]);
-        let on = [t.panel_bg2, t.strip_section];
         // On a mid-tone panel the strips move away from the dim text, so that one can read where normal text doesn't.
-        t.section_label = caption(caption(t.section_label, t.text, &on), t.text_dim, &on);
+        let label = |on| caption(caption(t.section_label, t.text, &[on]), t.text_dim, &[on]);
+        [t.section_label, t.strip_label] = [label(t.panel_bg2), label(t.strip_section)];
     }
     let failing = crate::look::failing_pairs(&resolved);
     (t, failing)
@@ -2054,7 +2058,7 @@ mod tests {
                 let apart = |a: Color32, b: Color32| (0..3).map(|i| a[i].abs_diff(b[i])).max().unwrap_or(0);
                 let (step, own) = (apart(t.strip_bg, t.strip_selected), apart(own.strip_bg, own.strip_selected));
                 assert!(3 * step >= own, "{mode:?}, {panel:?}: the selected strip is {step} away, not {own}");
-                let (on_panel, on_strip) = (contrast_ratio(t.section_label, panel), contrast_ratio(t.section_label, t.strip_section));
+                let (on_panel, on_strip) = (contrast_ratio(t.strip_label, panel), contrast_ratio(t.strip_label, t.strip_section));
                 assert!(on_strip >= on_panel.min(4.5) - 0.1, "{mode:?}, {panel:?}: captions fall from {on_panel:.2} to {on_strip:.2}");
             }
         }
@@ -2246,7 +2250,7 @@ mod tests {
                 let top = |c| crate::widgets::shade(c, crate::mix_window::BODY_SHADE);
                 let pairs = [
                     ("panel title", t.header_text, t.panel_bg2),
-                    ("strip caption", t.section_label, t.strip_section),
+                    ("strip caption", t.strip_label, t.strip_section),
                     ("column title", t.section_label, t.panel_bg2),
                     ("strip number", t.text_dim, top(t.strip_bg)),
                     ("selected strip number", t.text_dim, top(t.strip_selected)),
@@ -2279,6 +2283,19 @@ mod tests {
         assert_eq!(quiet_caption(&own, own.panel_bg), own.text_dim);
     }
 
+    /// Raised panels keep their colour when only the panels are picked, so one ink can't do for a strip and a column title.
+    #[test]
+    fn strip_captions_and_column_titles_read_when_only_the_panels_are_picked() {
+        for (mode, far) in [(Mode::Dark, 255), (Mode::Light, 0)] {
+            let (far, ink) = (Color32::from_gray(far), Color32::from_gray(255 - far));
+            let t = picked(mode, &[(ColorToken::SurfacePanel, far), (ColorToken::TextNormal, ink), (ColorToken::TextMuted, ink)]).0;
+            for (what, ink, on) in [("strip caption", t.strip_label, t.strip_section), ("column title", t.section_label, t.panel_bg2)] {
+                let ratio = contrast_ratio(ink, on);
+                assert!(ratio >= 4.5, "{mode:?}, {what}: {ink:?} on {on:?} is {ratio:.2}");
+            }
+        }
+    }
+
     #[test]
     fn a_strip_caption_reads_where_only_the_dim_text_does() {
         let gray = rgb([117; 3]);
@@ -2291,8 +2308,8 @@ mod tests {
                     (ColorToken::TextMuted, dim),
                 ];
                 let t = picked(mode, &picks).0;
-                let ratio = contrast_ratio(t.section_label, t.strip_section);
-                assert!(ratio >= 4.5, "{mode:?}: {:?} on {:?} is {ratio:.2}", t.section_label, t.strip_section);
+                let ratio = contrast_ratio(t.strip_label, t.strip_section);
+                assert!(ratio >= 4.5, "{mode:?}: {:?} on {:?} is {ratio:.2}", t.strip_label, t.strip_section);
             }
         }
     }
