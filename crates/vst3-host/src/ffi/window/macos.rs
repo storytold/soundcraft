@@ -206,8 +206,11 @@ impl HostWindow {
         }
     }
 
-    /// Per-frame service (#1447): only Windows starves editor timers/paints while repaints run.
-    pub fn service(&self) {}
+    pub fn set_title(&self, title: &str) {
+        if let Some(w) = self.get() {
+            w.setTitle(&NSString::from_str(title));
+        }
+    }
 
     /// The window exists and the user has not closed it (AppKit may have hidden it while the
     /// app is inactive). Before the delegate is set, the window's own visibility.
@@ -231,6 +234,15 @@ impl HostWindow {
         }
     }
 
+    /// Only Windows and X11 put one window inside another here.
+    pub fn dock(&self, _dock: &soundcraft_dsp::Dock) -> bool {
+        false
+    }
+    pub fn docked(&self) -> Option<(u32, u32)> {
+        None
+    }
+    pub fn undock(&self) {}
+
     pub fn close(self) {
         if let Some(w) = self.get() {
             w.setDelegate(None);
@@ -251,6 +263,12 @@ impl HostWindow {
     }
 }
 
+/// User resizes aren't negotiated on this system yet (see `set_resizable`).
+pub fn offer_size(_window: *mut c_void, _w: f64, _h: f64) {}
+
+/// Per-frame service (#1447): only Windows starves editor timers/paints while repaints run.
+pub fn service(_window: *mut c_void) {}
+
 /// Resizes a host window's content (`window` from [`HostWindow::raw`]); main thread only.
 pub fn resize(window: *mut c_void, w: f64, h: f64) {
     if MainThreadMarker::new().is_none() {
@@ -260,4 +278,29 @@ pub fn resize(window: *mut c_void, w: f64, h: f64) {
     if let Some(win) = unsafe { window.cast::<NSWindow>().as_ref() } {
         win.setContentSize(NSSize::new(w, h));
     }
+}
+
+/// What the system says this process has used so far.
+fn usage() -> Option<libc::rusage_info_v4> {
+    // SAFETY: a plain C struct of integers, for which all zeros is a value.
+    let mut usage: libc::rusage_info_v4 = unsafe { std::mem::zeroed() };
+    // SAFETY: `usage` is writable and of the type that `RUSAGE_INFO_V4` names.
+    let failed = unsafe { libc::proc_pid_rusage(libc::getpid(), libc::RUSAGE_INFO_V4, (&raw mut usage).cast()) };
+    (failed == 0).then_some(usage)
+}
+
+/// How many bytes this process has read from disks, on any thread. What the system still had in memory isn't counted.
+pub fn reads_of_process() -> Option<u64> {
+    usage().map(|usage| usage.ri_diskio_bytesread)
+}
+
+/// How many bytes of memory this process takes up now.
+pub fn memory_of_process() -> Option<u64> {
+    usage().map(|usage| usage.ri_phys_footprint)
+}
+
+/// Capturing a host window (`window` from [`HostWindow::raw`]) isn't built on this system yet
+/// (see `PluginEditor::capture`).
+pub fn capture(_window: *mut c_void) -> Result<(u32, u32, Vec<u8>), String> {
+    Err(soundcraft_dsp::CAPTURE_UNSUPPORTED.into())
 }
