@@ -1020,6 +1020,10 @@ pub struct SoundApp {
     /// Where the takes being recorded go, autosaved with the session so a crash can't lose them.
     /// After Stop, the plan of the takes in a Media Folder it couldn't read, for recovery to place.
     take_plan: Option<soundcraft_engine::io::Recording>,
+    /// The take on the pass in `take_plan` is placed by the ASIO output's callback clock the input shares, once measured.
+    record_alignment_pending: bool,
+    /// When a punch aligned by it stops waiting for the rest of its capture after playback ended.
+    punch_tail_deadline: Option<f64>,
     /// The output's dropout count ([`soundcraft_playback::Player::dropouts`]) when the record
     /// pass began, and whether the audio device skipped during the pass that ended last.
     pass_dropouts: u64,

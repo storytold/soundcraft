@@ -110,6 +110,7 @@ mod load;
 pub mod loopback;
 pub mod midi;
 pub mod record;
+mod record_clock;
 
 #[cfg(not(target_arch = "wasm32"))]
 pub mod headless;
@@ -825,7 +826,7 @@ impl Player {
             // The size the output runs at: one opened at the device's own size by number reports
             // `Default`, and asking the driver for its default could then ask for another size.
             let buffer = self.device_buffer.or(self.device_buffer_running).map_or(cpal::BufferSize::Default, cpal::BufferSize::Fixed);
-            return record::Recorder::open_on_device(device, cfg, (self.device_rate, buffer));
+            return record::Recorder::open_synced(device, cfg, (self.device_rate, buffer), Arc::clone(&self.fault.record_clock));
         }
         record::Recorder::open_with(cfg).map_err(Into::into)
     }

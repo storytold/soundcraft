@@ -216,6 +216,47 @@ struct Shared {
     tuned: Mutex<std::collections::VecDeque<f32>>,
     /// Times the backend moved the running stream to another device (see [`Recorder::reroutes`]).
     reroutes: AtomicU64,
+    /// The ASIO output's callback clock, when the input shares its driver (see [`Recorder::placement_offset`]).
+    clock: Option<Arc<crate::record_clock::OutputClock>>,
+    /// The output clock's cycle and the input latency at the take's first captured block, on a shared ASIO clock.
+    first_block: crate::record_clock::Stamp,
+    frames_captured: TakeCount,
+}
+
+/// Frames captured for the current take, tagged with the take, so that an input callback still
+/// running for the previous take cannot add to the next one's count.
+#[derive(Default)]
+struct TakeCount(AtomicU64);
+
+impl TakeCount {
+    const FRAMES: u64 = (1 << 48) - 1;
+
+    /// Start a new take's count at zero.
+    fn restart(&self) {
+        let take = (self.0.load(Ordering::Relaxed) >> 48).wrapping_add(1) & 0xffff;
+        self.0.store(take << 48, Ordering::Release);
+    }
+
+    /// The take counting now, to pass to [`TakeCount::add`].
+    fn take(&self) -> u64 {
+        self.0.load(Ordering::Acquire) >> 48
+    }
+
+    /// Count `frames` for `take`, unless another take started since.
+    fn add(&self, take: u64, frames: u64) {
+        let mut v = self.0.load(Ordering::Acquire);
+        while v >> 48 == take {
+            let next = (v & !Self::FRAMES) | (v & Self::FRAMES).saturating_add(frames).min(Self::FRAMES);
+            match self.0.compare_exchange_weak(v, next, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => return,
+                Err(now) => v = now,
+            }
+        }
+    }
+
+    fn frames(&self) -> u64 {
+        self.0.load(Ordering::Acquire) & Self::FRAMES
+    }
 }
 
 impl Shared {
@@ -231,6 +272,9 @@ impl Shared {
             beats,
             fault,
             failed,
+            clock: None,
+            first_block: Default::default(),
+            frames_captured: TakeCount::default(),
             input_latency: Default::default(),
             probe: Arc::default(),
             first_capture: crate::latency::InstantCell::new(),
@@ -588,9 +632,14 @@ fn receive_input<T>(
         }
         sh.listen(s, frame);
         mon.push(s);
+        // Read before `armed`: a take armed after this read has a new tag.
+        let take = sh.clock.as_ref().map(|_| sh.frames_captured.take());
         if sh.armed.load(Ordering::Acquire) {
             first(index * chunk / frame);
             sh.take_in(s, frame, owed);
+            if let Some(take) = take {
+                sh.frames_captured.add(take, (s.len() / frame) as u64);
+            }
         } else {
             *owed = 0;
         }
@@ -649,6 +698,12 @@ where
             // The take's first sample: a part's first frame, captured the reported input latency
             // before the callback, and so on the stream clock.
             let first = |frames: usize| {
+                if let Some(clock) = &sh.clock
+                    && sh.first_block.read().is_none()
+                {
+                    let time = info.timestamp();
+                    sh.first_block.write(clock.cycle.load(Ordering::Relaxed), time.callback.duration_since(time.capture), data.len() / frame);
+                }
                 let latency = sh.capture_latency();
                 let into = frames as f64 / rate;
                 let back = latency.unwrap_or_default().as_secs_f64();
@@ -972,6 +1027,28 @@ impl Recorder {
     /// (see [`InputOpenError::rebuild_output`]).
     #[cfg(not(target_os = "freebsd"))]
     pub fn open_on_device(device: &cpal::Device, audio: &crate::AudioConfig, output: (u32, cpal::BufferSize)) -> Result<Recorder, InputOpenError> {
+        Self::open_timed(device, audio, output, None)
+    }
+
+    /// [`Recorder::open_on_device`] with the output's callback `clock`, which stamps the first block of each take and
+    /// the first one played to it (see [`Recorder::placement_offset`]).
+    #[cfg(all(windows, feature = "asio"))]
+    pub(crate) fn open_synced(
+        device: &cpal::Device,
+        audio: &crate::AudioConfig,
+        output: (u32, cpal::BufferSize),
+        clock: Arc<crate::record_clock::OutputClock>,
+    ) -> Result<Recorder, InputOpenError> {
+        Self::open_timed(device, audio, output, Some(clock))
+    }
+
+    #[cfg(not(target_os = "freebsd"))]
+    fn open_timed(
+        device: &cpal::Device,
+        audio: &crate::AudioConfig,
+        output: (u32, cpal::BufferSize),
+        clock: Option<Arc<crate::record_clock::OutputClock>>,
+    ) -> Result<Recorder, InputOpenError> {
         use cpal::traits::{DeviceTrait, StreamTrait};
         let (rate, buffer) = output;
         let name = crate::devices::device_name(device).unwrap_or_else(|| "Input".into());
@@ -986,7 +1063,7 @@ impl Recorder {
         config.buffer_size = buffer;
         let channels = usize::from(config.channels).max(1);
         let ring = ring_for(config.sample_rate, channels);
-        let shared = Arc::new(Shared::new(ring, channels, config.sample_rate));
+        let shared = Arc::new(Shared { clock, ..Shared::new(ring, channels, config.sample_rate) });
         let callback = match buffer {
             cpal::BufferSize::Fixed(n) => n as usize,
             cpal::BufferSize::Default => InputRing::LARGEST_CALLBACK,
@@ -1124,6 +1201,11 @@ impl Recorder {
         self.shared.skipped.store(false, Ordering::Relaxed);
         self.shared.clear_first_capture();
         self.shared.taken.store(0, Ordering::Release);
+        self.shared.first_block.clear();
+        self.shared.frames_captured.restart();
+        if let Some(clock) = &self.shared.clock {
+            clock.first_play.clear();
+        }
         self.shared.left_out.store(0, Ordering::Release);
         self.shared.followed.store(0, Ordering::Release);
         let output = self.output.clone().filter(|(_, rate)| *rate > 0 && self.sample_rate > 0);
@@ -1397,6 +1479,42 @@ impl Recorder {
         let slow =
             (lost > 0).then(|| format!("{} ms of input lost: the disk was too slow", lost.saturating_mul(1000) / self.sample_rate.max(1) as usize));
         (takes, problem.or(slow))
+    }
+
+    /// Number of samples to place a take earlier when it started on one shared ASIO clock; a
+    /// negative offset places it later.
+    pub fn placement_offset(&self) -> Option<i64> {
+        let clock = self.shared.clock.as_ref()?;
+        let input = self.shared.first_block.read()?;
+        let output = clock.first_play.read()?;
+        crate::record_clock::placement_offset(input, output, self.sample_rate)
+    }
+
+    /// Log what [`Recorder::placement_offset`] measured and from which callbacks, when it could.
+    pub fn log_placement_offset(&self) {
+        let Some(clock) = &self.shared.clock else { return };
+        if let (Some(input), Some(output), Some(offset)) = (self.shared.first_block.read(), clock.first_play.read(), self.placement_offset()) {
+            log::debug!("ASIO take timing: rate={} input={input:?} output={output:?} correction={offset}", self.sample_rate);
+        }
+    }
+
+    /// Give a [`Recorder::without_device`] an output callback clock, as one that shares the ASIO
+    /// output's driver has. For tests of which passes are aligned by it.
+    #[doc(hidden)]
+    pub fn share_output_clock_for_test(&mut self) {
+        if let Some(shared) = Arc::get_mut(&mut self.shared) {
+            shared.clock = Some(Arc::default());
+        }
+    }
+
+    /// Frames captured since the take was armed, counted only on a shared ASIO clock.
+    pub fn captured_frames(&self) -> u64 {
+        self.shared.frames_captured.frames()
+    }
+
+    /// Whether capture runs on the ASIO output's callback clock, so a take can be aligned to it.
+    pub fn on_output_clock(&self) -> bool {
+        self.shared.clock.is_some()
     }
 }
 
@@ -3281,6 +3399,26 @@ impl InputRing {
             }
         }
         self.tail.store(tail, Ordering::Release);
+    }
+}
+
+#[cfg(test)]
+mod take_count_tests {
+    use super::TakeCount;
+
+    /// A callback that read the previous take's tag before the next take was armed adds nothing to it.
+    #[test]
+    fn a_late_callback_does_not_count_for_the_next_take() {
+        let count = TakeCount::default();
+        count.restart();
+        let old = count.take();
+        count.add(old, 512);
+        assert_eq!(count.frames(), 512);
+        count.restart();
+        count.add(old, 8192);
+        assert_eq!(count.frames(), 0);
+        count.add(count.take(), 256);
+        assert_eq!(count.frames(), 256);
     }
 }
 

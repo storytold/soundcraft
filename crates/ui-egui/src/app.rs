@@ -115,6 +115,8 @@ impl SoundApp {
             play_loop: None,
             lost_shown: 0,
             take_plan: None,
+            record_alignment_pending: false,
+            punch_tail_deadline: None,
             pass_dropouts: 0,
             take_skipped: false,
             #[cfg(test)]
