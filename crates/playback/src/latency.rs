@@ -42,6 +42,8 @@ const KEPT: usize = 128;
 /// What one stream's audio callback reports, read by the UI and by timing.
 #[derive(Debug)]
 pub struct ReportedLatency {
+    /// How far the device has counted, by its callbacks.
+    pub(crate) clock: std::sync::Arc<crate::drift::FrameClock>,
     /// The last plausible report, nanoseconds + 1 (0: nothing reported, so a zero-latency report
     /// stays visible). Kept after the stream is marked lost: see [`ReportedLatency::last_report`].
     last: AtomicU64,
@@ -65,6 +67,7 @@ pub struct ReportedLatency {
 impl Default for ReportedLatency {
     fn default() -> ReportedLatency {
         ReportedLatency {
+            clock: Default::default(),
             last: AtomicU64::new(0),
             lost: AtomicBool::new(false),
             kept: std::array::from_fn(|_| AtomicU64::new(0)),
