@@ -25,7 +25,16 @@ pub fn specs() -> Vec<CommandSpec> {
         cmd!(noundo "transport.record", "Record", [], Some("Cmd+Space"), "{seconds?: number} — without the window (`soundcraft-cli`, headless MCP) `seconds` is required: MIDI from the connected devices is recorded that long, or to the end of the timeline selection (the edit selection while linked), onto the record-enabled MIDI and instrument tracks. The default audio input is recorded onto record-enabled audio tracks the same way, in a saved session, without Loop Record or pre- and post-roll. The reply's `warnings` name the armed audio tracks that can't be recorded, and say when a Record during playback leaves the audio tracks out because no punch mode is on", always, |e, p| { only_without_window("transport.record", p)?; record(e) }),
         cmd!(noundo "transport.cancel_take", "Cancel Record Take", [], Some("Cmd+."), "{} — while recording or in the post-roll after a punch-out, stops and discards the take (Loop Record: every pass); while only playing, stops; stopped, does nothing. Only the person may send it", always, |e, _| cancel_take(e)),
         cmd!(noundo "transport.pause", "Pause", [], None, "{}", always, |e, _| { e.transport_requests.push(TransportRequest::Pause); Ok(json!({})) }),
-        cmd!(noundo "transport.half_speed", "Half-Speed Playback", [], Some("Shift+Space"), "{}", always, |e, _| { e.transport_requests.push(TransportRequest::HalfSpeed); Ok(json!({})) }),
+        // The Record buttons: from stop they arm (Record Ready); `transport.record` records now.
+        cmd!(noundo "transport.record_ready", "Record Ready", [], None, "{} — from stop, arms or disarms the transport (Play starts the pass); while playing or recording, as transport.record", always, |e, _| record_ready(e)),
+        cmd!(noundo "transport.half_speed", "Half-Speed Playback", [], Some("Shift+Space"), "{} — refused in Record Ready (half-speed recording is not available yet)", always, |e, _| {
+            // Armed, it would be a half-speed pass: refused, so scripts see it too.
+            if e.record_ready_on() {
+                return Err(crate::EngineError::Unsupported(crate::HALF_SPEED_RECORD_REFUSED.into()));
+            }
+            e.transport_requests.push(TransportRequest::HalfSpeed);
+            Ok(json!({}))
+        }),
         cmd!(noundo "transport.play_selection", "Play Edit", ["Edit", "Selection"], Some("Alt+["), "{}", always, |e, _| { e.transport_requests.push(TransportRequest::PlaySelection); Ok(json!({})) }),
         cmd!(noundo "transport.rtz", "Return to Zero", [], Some("Home"), "{}", always, |e, _| return_to_zero(e)),
         cmd!(noundo "transport.go_to_end", "Go to End", [], Some("End"), "{}", always, |e, _| { let end = e.session().content_end(); move_to(e, end, TransportRequest::GoToEnd(end)) }),
@@ -71,6 +80,12 @@ fn only_without_window(id: &str, p: &Value) -> Result<()> {
         return Err(bad(id, "`seconds` is for playing or recording without the window; here `transport.stop` ends it"));
     }
     Ok(())
+}
+
+/// The Record buttons: they name the tracks that can't be recorded, as Record does, unless they only disarm.
+fn record_ready(e: &mut Engine) -> Result<Value> {
+    e.transport_requests.push(TransportRequest::RecordReady);
+    if e.records_on() || e.record_ready_on() { Ok(super::mix::with_refused_takes(e, json!({}))) } else { Ok(json!({})) }
 }
 
 /// A cancelled take is gone for good, and its files may lie outside the folders an agent may write to: only the person

@@ -6,7 +6,8 @@ use soundcraft_time::Range;
 #[test]
 fn replacing_session_resets_status_and_discards_old_transport_requests() {
     let mut engine = Engine::default();
-    engine.transport = TransportStatus { playing: true, recording: true, position: 48_000, paused: false, paused_selection: None };
+    engine.transport =
+        TransportStatus { playing: true, recording: true, record_ready: true, position: 48_000, paused: false, paused_selection: None };
     engine.execute("transport.play", &json!({})).unwrap();
     engine.execute("transport.record", &json!({})).unwrap();
     let mut session = Session::default();
@@ -99,4 +100,57 @@ fn selecting_again_where_the_selection_already_is_ends_the_pause() {
     let mut engine = paused_at(1_440_000);
     engine.execute("edit.select", &json!({"tracks": []})).unwrap();
     assert!(engine.is_paused());
+}
+
+/// #1969: Down/Up put the left and right locators at the playhead, the play position while playing
+/// and where Play starts while stopped (the insertion point while linked). Each moves on its own, even past the other. They are not
+/// the timeline selection: with the timeline linked to the edit selection (the default), selecting
+/// moves neither, and setting them moves no selection.
+#[test]
+fn locators_go_to_the_playhead_one_at_a_time_apart_from_the_selections() {
+    let mut engine = Engine::default();
+    assert!(engine.session().edit.link_timeline_edit);
+    let locators = |e: &Engine| soundcraft_engine::cmd::locators(&e.session().edit);
+    engine.transport = TransportStatus { playing: true, position: 48_000, ..TransportStatus::default() };
+    engine.execute("edit.left_locator_at_playhead", &json!({})).unwrap();
+    assert_eq!(locators(&engine), (48_000, 0), "setting L past R leaves R where it was");
+    engine.transport.position = 144_000;
+    engine.execute("edit.right_locator_at_playhead", &json!({})).unwrap();
+    engine.transport.position = 200_000;
+    engine.execute("edit.left_locator_at_playhead", &json!({})).unwrap();
+    assert_eq!(locators(&engine), (200_000, 144_000), "L moves past R on its own");
+
+    engine.transport.playing = false;
+    engine.execute("edit.select", &json!({"start": 10_000, "end": 20_000})).unwrap();
+    assert_eq!(locators(&engine), (200_000, 144_000), "a linked edit selection leaves the locators");
+    let (edit, timeline) = (engine.session().edit.selection, engine.session().edit.timeline_selection);
+    engine.execute("edit.left_locator_at_playhead", &json!({})).unwrap();
+    assert_eq!(locators(&engine), (10_000, 144_000), "stopped, L goes to the insertion point");
+    assert_eq!((engine.session().edit.selection, engine.session().edit.timeline_selection), (edit, timeline), "and moves no selection");
+}
+
+/// #1969: with the timeline unlinked, Play starts at the timeline selection, so a stopped playhead's
+/// locator goes there, not to the edit insertion point.
+#[test]
+fn stopped_and_unlinked_a_locator_goes_where_play_starts() {
+    let mut engine = Engine::default();
+    engine.execute("options.link_timeline_edit", &json!({"value": false})).unwrap();
+    engine.execute("edit.select", &json!({"start": 48_000, "timeline": true})).unwrap();
+    engine.execute("edit.select", &json!({"start": 10_000})).unwrap();
+    engine.execute("edit.left_locator_at_playhead", &json!({})).unwrap();
+    assert_eq!(soundcraft_engine::cmd::locators(&engine.session().edit), (48_000, 0));
+}
+
+/// #1969: setting a locator is no undo step, so Undo and Redo of an earlier edit leave it where it is.
+#[test]
+fn undo_and_redo_of_other_edits_keep_the_locators() {
+    let mut engine = Engine::default();
+    engine.execute("track.new", &json!({"count": 1})).unwrap();
+    engine.execute("edit.select", &json!({"start": 48_000})).unwrap();
+    engine.execute("edit.left_locator_at_playhead", &json!({})).unwrap();
+    let set = soundcraft_engine::cmd::locators(&engine.session().edit);
+    assert!(engine.undo(), "the new track is undone");
+    assert_eq!(soundcraft_engine::cmd::locators(&engine.session().edit), set, "Undo keeps L");
+    assert!(engine.redo(), "the new track is redone");
+    assert_eq!(soundcraft_engine::cmd::locators(&engine.session().edit), set, "Redo keeps L");
 }

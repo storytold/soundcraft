@@ -531,6 +531,58 @@ mod tests {
         assert!(app.opening.inspect().is_null());
     }
 
+    /// Record is refused while a session is read: so are the Record button, and Play in Record Ready.
+    #[test]
+    fn no_pass_starts_from_record_ready_while_a_session_is_read() {
+        let saved = Saved::new("record-ready");
+        let mut app = app();
+        app.midi_inputs = Some(soundcraft_playback::midi::MidiInputs::with_port_names(Vec::new(), vec!["Keys".into()]));
+        app.run("track.new", json!({"name": "Mine", "kind": "instrument"})).unwrap();
+        app.run("mix.record_arm", json!({"value": true})).unwrap();
+        let send = |app: &mut SoundApp, id: &str| {
+            app.run(id, json!({})).unwrap();
+            app.handle_transport(0.0);
+        };
+        send(&mut app, "transport.record_ready");
+        assert!(app.record_ready(), "{}", app.ui.status);
+        let tx = start(&mut app, &saved.song());
+        step(&mut app);
+        assert!(app.opening.busy());
+        send(&mut app, "transport.play");
+        assert!(app.record_ready() && !app.is_playing() && !app.engine.transport.recording);
+        assert_eq!(app.ui.status, wait_for_it());
+        send(&mut app, "transport.record_ready");
+        assert!(!app.record_ready(), "Record again still leaves Record Ready");
+        send(&mut app, "transport.record_ready");
+        assert!(!app.record_ready(), "not armed for a pass that can't start");
+        tx.send(saved.read()).unwrap();
+        step(&mut app);
+        assert_eq!(app.ui.status, "Opened Song");
+    }
+
+    /// Nor does the Record button punch in while playing: `transport.record` is refused then too.
+    #[test]
+    fn the_record_button_does_not_punch_in_while_a_session_is_read() {
+        let saved = Saved::new("record-button-playing");
+        let mut app = app();
+        app.midi_inputs = Some(soundcraft_playback::midi::MidiInputs::with_port_names(Vec::new(), vec!["Keys".into()]));
+        app.run("track.new", json!({"name": "Mine", "kind": "instrument"})).unwrap();
+        app.run("mix.record_arm", json!({"value": true})).unwrap();
+        app.run("transport.play", json!({})).unwrap();
+        app.handle_transport(0.0);
+        assert!(app.is_playing(), "{}", app.ui.status);
+        let tx = start(&mut app, &saved.song());
+        step(&mut app);
+        assert!(app.opening.busy());
+        app.run("transport.record_ready", json!({})).unwrap();
+        app.handle_transport(0.0);
+        assert!(!app.engine.transport.recording && app.is_playing(), "{}", app.ui.status);
+        assert_eq!(app.ui.status, wait_for_it());
+        tx.send(saved.read()).unwrap();
+        step(&mut app);
+        assert_eq!(app.ui.status, "Opened Song");
+    }
+
     #[test]
     fn a_session_that_cannot_be_read_says_so_and_changes_nothing() {
         let saved = Saved::new("broken");
@@ -628,9 +680,15 @@ mod tests {
         let mut app = asked(&saved);
         assert_eq!(app.opening.inspect()["phase"], "save_question");
         app.remote_request = true;
-        for edit in ["track.new", "edit.undo", "session.new", "transport.record"] {
+        for edit in ["track.new", "edit.undo", "session.new", "transport.record", "transport.record_ready"] {
             assert!(app.run(edit, json!({})).unwrap_err().contains("being opened"), "{edit}");
         }
+        // Play in Record Ready starts a take as Record does.
+        app.engine.transport.record_ready = true;
+        for play in ["transport.play", "transport.toggle"] {
+            assert!(app.run(play, json!({})).unwrap_err().contains("being opened"), "{play}");
+        }
+        app.engine.transport.record_ready = false;
         app.remote_request = false;
         // Nor by the input it queued, which runs in a later pass.
         app.synthetic_batch = Some(Vec::new());
