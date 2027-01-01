@@ -11,8 +11,8 @@ use super::more_util::{store_value, track_key, values_with_prefix};
 use crate::{Engine, Result, cmd};
 use serde_json::{Value, json};
 use soundcraft_midi::Note;
-use soundcraft_midi::ops::QuantizeOptions;
-use soundcraft_model::{ChannelFormat, Clip, ClipContent, ClipId, MarkerKind, Session, TrackId, TrackKind};
+use soundcraft_midi::ops::{NoteFilter, QuantizeOptions};
+use soundcraft_model::{Clip, ClipContent, ClipId, MarkerKind, Session, TrackId};
 use soundcraft_time::{FrameRate, GridValue, MAX_POSITION, MeterEvent, Range, SampleRate, Samples, TICKS_PER_QUARTER, TempoMap};
 
 /// Most tempo events one curve may write.
@@ -83,7 +83,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Select/Split Notes...",
             ["Event", "MIDI Operations"],
             None,
-            "{clips?, pitch_from?: 0, pitch_to?: 127, action?: select|split} — split moves the matching notes to a new MIDI track",
+            "{clips?, pitch_from?: 0, pitch_to?: 127, velocity_from?: 0, velocity_to?: 127, length_from?: 0, length_to?: ticks | '1/16', '1/8t'…, invert?: false, action?: select|delete|split|copy} — the notes inside every range, or with invert, every other note. Every action returns, per clip, the indices those notes had before it ran; split moves them, and copy copies them, to a new instrument track under each source track. A bound that isn't a number (or, for length, a note value), or an invert that isn't true or false, is refused",
             has_selection,
             select_split
         ),
@@ -166,23 +166,39 @@ fn time_state(s: &Session) -> Value {
     })
 }
 
+/// The note values a length can be given as, longest first, with their ticks.
+const NOTE_VALUES: [(&str, i64); 10] = [
+    ("1/1", TICKS_PER_QUARTER * 4),
+    ("1/2", TICKS_PER_QUARTER * 2),
+    ("1/4", TICKS_PER_QUARTER),
+    ("1/4t", TICKS_PER_QUARTER * 2 / 3),
+    ("1/8", TICKS_PER_QUARTER / 2),
+    ("1/8t", TICKS_PER_QUARTER / 3),
+    ("1/16", TICKS_PER_QUARTER / 4),
+    ("1/16t", TICKS_PER_QUARTER / 6),
+    ("1/32", TICKS_PER_QUARTER / 8),
+    ("1/64", TICKS_PER_QUARTER / 16),
+];
+
+/// Ticks in a note value: '1/16', '1/8t', 'bar' and so on.
+pub fn note_value_ticks(s: &str) -> Option<i64> {
+    let s = match s.trim() {
+        "1" | "bar" => "1/1",
+        s => s,
+    };
+    NOTE_VALUES.iter().find(|(name, _)| *name == s).map(|(_, ticks)| *ticks)
+}
+
+/// The note value that is exactly `ticks` long, as `note_value_ticks` reads it: "1/4" for 960.
+pub fn note_value_name(ticks: i64) -> Option<&'static str> {
+    NOTE_VALUES.iter().find(|(_, t)| *t == ticks).map(|(name, _)| *name)
+}
+
 /// Duration in ticks from a note-value string or a number of ticks.
 fn note_ticks(v: Option<&Value>, default: i64) -> i64 {
     match v {
         Some(Value::Number(n)) => n.as_i64().unwrap_or(default).clamp(1, TICKS_PER_QUARTER * 64),
-        Some(Value::String(s)) => match s.trim() {
-            "1/1" | "1" | "bar" => TICKS_PER_QUARTER * 4,
-            "1/2" => TICKS_PER_QUARTER * 2,
-            "1/4" => TICKS_PER_QUARTER,
-            "1/4t" => TICKS_PER_QUARTER * 2 / 3,
-            "1/8" => TICKS_PER_QUARTER / 2,
-            "1/8t" => TICKS_PER_QUARTER / 3,
-            "1/16" => TICKS_PER_QUARTER / 4,
-            "1/16t" => TICKS_PER_QUARTER / 6,
-            "1/32" => TICKS_PER_QUARTER / 8,
-            "1/64" => TICKS_PER_QUARTER / 16,
-            _ => default,
-        },
+        Some(Value::String(s)) => note_value_ticks(s).unwrap_or(default),
         _ => default,
     }
 }
@@ -371,55 +387,133 @@ fn midi_clip_ids(e: &Engine, cmd: &str, p: &Value) -> Result<Vec<(TrackId, ClipI
         .collect())
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SplitAction {
+    Select,
+    Delete,
+    Split,
+    Copy,
+}
+
+/// A number, rounded to a whole one.
+fn whole(v: &Value) -> Option<i64> {
+    v.as_i64().or_else(|| v.as_f64().filter(|f| f.is_finite()).map(|f| f.round() as i64))
+}
+
+/// The Select/Split Notes bound under `key`, read by `read`; `None` when it is absent or null. A
+/// value it can't read is an error, not a default: a wrong bound would pick the wrong notes, and
+/// delete or move them.
+fn bound(p: &Value, key: &str, id: &str, read: impl Fn(&Value) -> Option<i64>, what: &str) -> Result<Option<i64>> {
+    match p.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => read(v).map(Some).ok_or_else(|| bad(id, format!("`{key}` must be {what}"))),
+    }
+}
+
+fn note_filter(p: &Value, id: &str) -> Result<NoteFilter> {
+    let byte = |key: &str, d: u8| -> Result<u8> { Ok(bound(p, key, id, whole, "a number")?.map_or(d, |v| v.clamp(0, 127) as u8)) };
+    let length = |key: &str, d: i64| -> Result<i64> {
+        let ticks = |v: &Value| whole(v).or_else(|| note_value_ticks(v.as_str()?));
+        Ok(bound(p, key, id, ticks, "ticks or a note value such as '1/16'")?.map_or(d, |t| t.max(0)))
+    };
+    Ok(NoteFilter {
+        pitch: (byte("pitch_from", 0)?, byte("pitch_to", 127)?),
+        velocity: (byte("velocity_from", 0)?, byte("velocity_to", 127)?),
+        length: (length("length_from", 0)?, length("length_to", i64::MAX)?),
+        // Read wrongly, it would pick the very notes the caller meant to keep.
+        invert: match p.get("invert") {
+            None | Some(Value::Null) => false,
+            Some(v) => v.as_bool().ok_or_else(|| bad(id, "`invert` must be true or false"))?,
+        },
+    })
+}
+
+const SELECT_SPLIT: &str = "event.select_split_notes";
+
+/// The indices of the notes `filter` picks, in order.
+fn picked(notes: &[Note], filter: &NoteFilter) -> Vec<usize> {
+    notes.iter().enumerate().filter(|(_, n)| filter.matches(n)).map(|(i, _)| i).collect()
+}
+
+/// The notes of `clip` that `event.select_split_notes` with `p` picks, by index, without running
+/// it: what its select action returns for that clip. `p`'s `clips` and `action` are ignored. The
+/// MIDI Editor's preview uses this, so it shows what the command does.
+pub fn select_split_preview(s: &Session, clip: ClipId, p: &Value) -> Result<Vec<usize>> {
+    let filter = note_filter(p, SELECT_SPLIT)?;
+    match s.find_clip(clip).map(|(_, c)| &c.content) {
+        Some(ClipContent::Midi { sequence }) => Ok(picked(&sequence.notes, &filter)),
+        _ => Err(bad(SELECT_SPLIT, "not a MIDI clip")),
+    }
+}
+
 fn select_split(e: &mut Engine, p: &Value) -> Result<Value> {
-    let id = "event.select_split_notes";
-    let from = i64_or(p, "pitch_from", 0).clamp(0, 127) as u8;
-    let to = i64_or(p, "pitch_to", 127).clamp(0, 127) as u8;
-    let split = match str_param(p, "action") {
-        None | Some("select") => false,
-        Some("split") => true,
+    let id = SELECT_SPLIT;
+    let filter = note_filter(p, id)?;
+    let action = match str_param(p, "action") {
+        None | Some("select") => SplitAction::Select,
+        Some("delete") => SplitAction::Delete,
+        Some("split") => SplitAction::Split,
+        Some("copy") => SplitAction::Copy,
         Some(a) => return Err(bad(id, format!("unknown action `{a}`"))),
     };
     let clips = midi_clip_ids(e, id, p)?;
     if clips.is_empty() {
         return Err(bad(id, "select MIDI clips"));
     }
-    let s = e.session_mut();
+    // Find the notes before changing anything: Select, and any action that matches nothing,
+    // leave the session as it was, so they add no undo step.
+    let s = e.session();
+    let mut found: Vec<Value> = Vec::new();
     let mut matched = 0;
+    for (_, cid) in &clips {
+        let Some((_, c)) = s.find_clip(*cid) else { continue };
+        let ClipContent::Midi { sequence } = &c.content else { continue };
+        let indices = picked(&sequence.notes, &filter);
+        matched += indices.len();
+        found.push(json!({"clip": cid, "indices": indices}));
+    }
+    // Every reply keeps `split` and `tracks`, which scripts read.
+    let split = action == SplitAction::Split;
+    if action == SplitAction::Select {
+        return Ok(json!({"matched": matched, "action": "select", "split": split, "clips": found, "tracks": []}));
+    }
+    let name = match action {
+        SplitAction::Delete => "delete",
+        SplitAction::Copy => "copy",
+        _ => "split",
+    };
+    if matched == 0 {
+        return Ok(json!({"matched": 0, "action": name, "split": split, "clips": found, "tracks": []}));
+    }
+    let s = e.session_mut();
     let mut new_tracks: std::collections::BTreeMap<u64, TrackId> = Default::default();
     for (t, cid) in clips {
         let Some(c) = s.find_clip(cid).map(|(_, c)| c.clone()) else { continue };
         let ClipContent::Midi { sequence } = &c.content else { continue };
-        let (hit, rest) = soundcraft_midi::ops::split_notes(&sequence.notes, from, to);
-        matched += hit.len();
-        if !split || hit.is_empty() {
+        let (hit, rest) = soundcraft_midi::ops::split_notes_by(&sequence.notes, &filter);
+        if hit.is_empty() {
             continue;
         }
-        if let Some(cl) = s.find_clip_mut(cid)
+        if action != SplitAction::Copy
+            && let Some(cl) = s.find_clip_mut(cid)
             && let ClipContent::Midi { sequence } = &mut cl.content
         {
             sequence.notes = rest;
         }
+        if action == SplitAction::Delete {
+            continue;
+        }
         let nt = match new_tracks.get(&t.0) {
             Some(x) => *x,
             None => {
-                let name = s.track(t).map_or_else(|| "MIDI".to_string(), |x| format!("{} Split", x.name));
-                let nt = s.add_track(TrackKind::Midi, ChannelFormat::Mono, Some(&name));
-                let key_names = super::key_names::key_names_of_copy(&s.edit, t, nt);
-                s.edit.flags.extend(key_names);
+                let nt = super::midi::new_note_track(s, t, if action == SplitAction::Copy { "Copy" } else { "Split" });
                 new_tracks.insert(t.0, nt);
                 nt
             }
         };
-        let mut nc = c.clone();
-        nc.id = crate::clip_effects::id_for_copy(s, c.id);
-        // Note-split copies only the matching notes, not controllers or SysEx: packets stay on the
-        // source clip. (Split, trim, Merge MIDI and consolidate re-anchor packets to the new clip
-        // start.)
-        nc.content = ClipContent::Midi { sequence: soundcraft_midi::Sequence { notes: hit, ctrls: Vec::new(), sysex: Vec::new() } };
-        crate::edit::place_clip(s, nt, nc);
+        super::midi::place_notes(s, nt, &c, hit);
     }
-    Ok(json!({"matched": matched, "split": split, "tracks": new_tracks.values().collect::<Vec<_>>()}))
+    Ok(json!({"matched": matched, "action": name, "split": split, "clips": found, "tracks": new_tracks.values().collect::<Vec<_>>()}))
 }
 
 fn input_quantize_state(s: &Session) -> Value {
@@ -1020,6 +1114,7 @@ fn retro_record(e: &mut Engine, p: &Value) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use soundcraft_model::{ChannelFormat, TrackKind};
     fn midi_engine() -> (Engine, TrackId) {
         let mut e = Engine::default();
         e.execute("track.new", &json!({"kind": "midi"})).unwrap();
@@ -1410,6 +1505,169 @@ mod tests {
             }
             _ => panic!(),
         }
+    }
+
+    /// A one-bar clip: a soft legato line (pitch 48) under a loud staccato one (pitch 72).
+    fn legato_and_staccato() -> (Engine, TrackId, ClipId) {
+        let (mut e, t) = midi_engine();
+        let clip = e.execute("midi.new_clip", &json!({"track": t.0, "start": 0, "end": 96_000})).unwrap()["clip"].as_u64().unwrap();
+        for (pitch, start, length, velocity) in [(48, 0, 1900, 40), (72, 0, 120, 115), (72, 480, 120, 110), (72, 960, 120, 120), (48, 1920, 1900, 45)]
+        {
+            e.execute("midi.note_add", &json!({"clip": clip, "pitch": pitch, "start_ticks": start, "length_ticks": length, "velocity": velocity}))
+                .unwrap();
+        }
+        e.execute("edit.select", &json!({"clips": [clip]})).unwrap();
+        (e, t, ClipId(clip))
+    }
+
+    fn notes_of(e: &Engine, clip: ClipId) -> Vec<Note> {
+        match e.session().find_clip(clip).map(|(_, c)| &c.content) {
+            Some(ClipContent::Midi { sequence }) => sequence.notes.clone(),
+            _ => Vec::new(),
+        }
+    }
+
+    fn only_clip_on(e: &Engine, t: TrackId) -> ClipId {
+        let clips = e.session().track(t).unwrap().clips();
+        assert_eq!(clips.len(), 1);
+        clips[0].id
+    }
+
+    #[test]
+    fn select_finds_the_loud_staccato_notes_and_changes_nothing() {
+        let (mut e, _, clip) = legato_and_staccato();
+        let undo = e.undo_history().len();
+        let r = e.execute("event.select_split_notes", &json!({"velocity_from": 100, "length_to": "1/16"})).unwrap();
+        let notes = notes_of(&e, clip);
+        let picked: Vec<usize> = serde_json::from_value(r["clips"][0]["indices"].clone()).unwrap();
+        assert_eq!(picked.len(), 3, "{r}");
+        assert!(picked.iter().all(|i| notes[*i].pitch == 72), "{r}");
+        assert_eq!(notes.len(), 5);
+        assert_eq!((&r["split"], &r["tracks"]), (&json!(false), &json!([])), "{r}");
+        assert_eq!(e.undo_history().len(), undo, "selecting is not an edit");
+    }
+
+    #[test]
+    fn delete_removes_only_the_loud_staccato_notes() {
+        let (mut e, _, clip) = legato_and_staccato();
+        let r = e.execute("event.select_split_notes", &json!({"velocity_from": 100, "length_to": 240, "action": "delete"})).unwrap();
+        assert_eq!(r["matched"], 3);
+        let notes = notes_of(&e, clip);
+        assert_eq!(notes.len(), 2);
+        assert!(notes.iter().all(|n| n.pitch == 48), "{notes:?}");
+    }
+
+    /// The quiet notes go to a new track that plays them (it has an instrument), sits under the
+    /// source and keeps its timebase.
+    #[test]
+    fn split_moves_the_quiet_notes_to_an_instrument_track_under_the_source() {
+        let (mut e, t, clip) = legato_and_staccato();
+        e.session_mut().track_mut(t).unwrap().ticks_timebase = false;
+        let r = e.execute("event.select_split_notes", &json!({"velocity_to": 50, "action": "split"})).unwrap();
+        assert_eq!(r["split"], true, "{r}");
+        let nt = TrackId(r["tracks"][0].as_u64().unwrap());
+        let s = e.session();
+        let new = s.track(nt).unwrap();
+        assert!(new.instrument.is_some(), "the moved notes can be heard");
+        assert_eq!(s.track_index(nt), s.track_index(t).map(|i| i + 1), "under the source");
+        assert!(!new.ticks_timebase, "the source's timebase");
+        let moved = notes_of(&e, only_clip_on(&e, nt));
+        assert_eq!(moved.len(), 2);
+        assert!(moved.iter().all(|n| n.velocity <= 50), "{moved:?}");
+        assert!(notes_of(&e, clip).iter().all(|n| n.velocity > 50), "the source keeps the rest");
+    }
+
+    /// Inverted, the ranges pick every other note: Delete keeps the loud staccato line.
+    #[test]
+    fn inverted_delete_keeps_only_the_notes_inside_the_ranges() {
+        let (mut e, _, clip) = legato_and_staccato();
+        let p = json!({"velocity_from": 100, "length_to": 240, "invert": true, "action": "delete"});
+        let r = e.execute("event.select_split_notes", &p).unwrap();
+        assert_eq!(r["matched"], 2, "{r}");
+        let notes = notes_of(&e, clip);
+        assert_eq!(notes.len(), 3);
+        assert!(notes.iter().all(|n| n.velocity >= 100 && n.length <= 240), "{notes:?}");
+    }
+
+    #[test]
+    fn copy_leaves_the_source_notes_in_place() {
+        let (mut e, _, clip) = legato_and_staccato();
+        let r = e.execute("event.select_split_notes", &json!({"velocity_to": 50, "action": "copy"})).unwrap();
+        let nt = TrackId(r["tracks"][0].as_u64().unwrap());
+        assert_eq!(notes_of(&e, only_clip_on(&e, nt)).len(), 2);
+        assert_eq!(notes_of(&e, clip).len(), 5);
+    }
+
+    /// Clips that overlap on the source, such as a crossfaded pair, keep each other on the new
+    /// track: every matched note gets there, whichever clip goes first.
+    #[test]
+    fn overlapping_clips_bring_every_matched_note_to_the_new_track() {
+        let (mut e, t, clip) = legato_and_staccato();
+        // The same clip again, half a beat later: the first clip's loud notes after its start lie
+        // under it.
+        let s = e.session_mut();
+        let mut other = s.find_clip(clip).unwrap().1.clone();
+        other.id = s.new_clip_id();
+        other.start += 12_000;
+        let pl = s.track_mut(t).unwrap().playlist_mut().unwrap();
+        pl.clips.push(other.clone());
+        pl.sort();
+        for action in ["copy", "split"] {
+            let r = e.execute("event.select_split_notes", &json!({"clips": [clip.0, other.id.0], "velocity_from": 100, "action": action})).unwrap();
+            let nt = TrackId(r["tracks"][0].as_u64().unwrap());
+            let arrived: usize = e.session().track(nt).unwrap().clips().iter().map(|c| notes_of(&e, c.id).len()).sum();
+            assert_eq!(Some(arrived as u64), r["matched"].as_u64(), "{action}: {r}");
+        }
+    }
+
+    /// A bound or an invert it can't read is refused, not read as its default: a pitch range given
+    /// as note names would otherwise delete every note, and a misread invert the wrong ones.
+    #[test]
+    fn an_unreadable_bound_is_refused() {
+        let (mut e, _, clip) = legato_and_staccato();
+        for (key, value) in [("length_to", "short"), ("pitch_from", "C3"), ("velocity_to", "loud"), ("invert", "yes")] {
+            assert!(e.execute("event.select_split_notes", &json!({key: value, "action": "delete"})).is_err(), "{key}: {value}");
+        }
+        assert_eq!(notes_of(&e, clip).len(), 5);
+    }
+
+    /// A target that is given but can't be read is refused, not taken for none: the notes of the
+    /// selected clip, which the caller never named, would be deleted or moved.
+    #[test]
+    fn an_unreadable_target_is_refused_not_replaced_by_the_selection() {
+        let (mut e, _, clip) = legato_and_staccato();
+        let bad_targets = [json!({"clips": 7}), json!({"clips": "all"}), json!({"clips": [clip.0, "x"]}), json!({"clip": "x"}), json!({"clip": 1.5})];
+        for target in bad_targets {
+            for action in ["select", "delete", "split", "copy"] {
+                let mut p = json!({"velocity_from": 100, "action": action});
+                p.as_object_mut().unwrap().extend(target.as_object().unwrap().clone());
+                assert!(e.execute("event.select_split_notes", &p).is_err(), "{p}");
+            }
+        }
+        assert_eq!(notes_of(&e, clip).len(), 5);
+        assert_eq!(e.session().tracks.len(), 1);
+        // Null, like absent, means the selection.
+        let r = e.execute("event.select_split_notes", &json!({"velocity_from": 100, "clips": null, "clip": null, "action": "delete"})).unwrap();
+        assert_eq!(r["matched"], 3, "{r}");
+    }
+
+    /// The preview picks what Select does, and refuses what it refuses.
+    #[test]
+    fn the_preview_picks_what_select_does() {
+        let (mut e, _, clip) = legato_and_staccato();
+        let cases = [
+            json!({"velocity_from": 100, "length_to": "1/16"}),
+            json!({"pitch_from": 40, "pitch_to": 50}),
+            json!({"velocity_to": 10}),
+            json!({"velocity_from": 100, "invert": true}),
+        ];
+        for p in cases {
+            let preview = super::select_split_preview(e.session(), clip, &p).unwrap();
+            let r = e.execute("event.select_split_notes", &p).unwrap();
+            let selected: Vec<usize> = serde_json::from_value(r["clips"][0]["indices"].clone()).unwrap();
+            assert_eq!(preview, selected, "{p}");
+        }
+        assert!(super::select_split_preview(e.session(), clip, &json!({"length_to": "short"})).is_err());
     }
 
     #[test]

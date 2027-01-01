@@ -8,6 +8,12 @@ use std::cell::{OnceCell, RefCell};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
+/// The transport command for a Space press made in a plugin's editor: the one these keys run in the main window, if any
+/// (see [`crate::shortcuts::editor_space_command`]).
+pub(crate) fn editor_key_command(key: soundcraft_vst3_host::EditorTransportKey) -> Option<&'static str> {
+    crate::shortcuts::editor_space_command(key.shift, key.command)
+}
+
 /// The plugins whose state the session takes this frame, out of those changed in their editors
 /// (`pending`, kept across frames). A plugin editor doesn't say when a gesture ends: a plugin's
 /// gesture lasts while its editor reports a change every frame, and its state is read on the first
@@ -507,6 +513,10 @@ impl SoundApp {
             let slot = if instrument { json!("instrument") } else { json!(slot) };
             let mut params =
                 json!({"track": t.0, "slot": slot, "state": soundcraft_model::b64::encode(&data), "generation": generation, "edited": changed});
+            if let Some(p) = &self.player {
+                params["values"] =
+                    p.captured_values(key.0, key.1).into_iter().map(|(id, v)| (id.to_string(), json!(v))).collect::<serde_json::Map<_, _>>().into();
+            }
             let mut edited = Vec::new();
             if instrument && !before_opening {
                 edited = self.take_track_instrument_params(t);
@@ -1103,7 +1113,7 @@ impl SoundApp {
             if let Some(p) = &self.player
                 && p.has_editor(track, slot)
                 && !p.editor_open(track, slot)
-                && let Err(e) = p.open_editor(track, slot)
+                && let Err(e) = self.open_own_editor((track, slot))
             {
                 self.ui.say(crate::localization::error_text(&e));
             }
@@ -1152,6 +1162,17 @@ impl SoundApp {
             self.status_seen.0.clone_from(&self.ui.status);
         }
         self.status_seen.1 = self.ui.announcements;
+    }
+
+    /// Space typed in a plugin's editor, which has the keyboard to itself, plays or stops just as it does in this window:
+    /// for VST3 and CLAP, and for an editor in a window of its own or in SoundCraft's plugin window.
+    pub(super) fn apply_editor_keys(&mut self) {
+        if self.player.as_ref().is_some_and(soundcraft_playback::Player::any_editor_open) {
+            soundcraft_vst3_host::watch_editor_keys();
+        }
+        if let Some(id) = soundcraft_vst3_host::take_editor_transport_key().and_then(editor_key_command) {
+            let _ = self.run(id, json!({}));
+        }
     }
 
     /// Parameter edits made in plugin editors go into the session (one undo step per gesture).
@@ -1444,10 +1465,10 @@ impl SoundApp {
         self.history_moves.retain(|m| at.saturating_duration_since(m.at) < HISTORY_ECHO);
         for (key, left) in moved {
             for id in left.keys() {
-                if let Some(held) = self.held_param(key, id)
-                    && !self.show_restored_param(key, id, held)
-                {
-                    self.resend_param(key, id);
+                match self.held_param(key, id) {
+                    Some(held) if self.show_restored_param(key, id, held) => {}
+                    Some(_) => self.resend_param(key, id),
+                    None => self.give_own_param(key, id),
                 }
             }
             self.history_moves.push(HistoryMove { plugin: key, at, left });
@@ -1466,15 +1487,30 @@ impl SoundApp {
     /// Gives a plugin the session's value again: one turned in its own window and undone before the
     /// player heard of it has another value than the session, which didn't change for the player.
     fn resend_param(&mut self, (t, slot): (TrackId, usize), param: &str) {
-        let Some(track) = self.engine.session().track(t) else { return };
-        let insert =
-            if slot == soundcraft_mix::INSTRUMENT_SLOT { track.instrument.as_ref() } else { track.mixer.inserts.get(slot).and_then(Option::as_ref) };
-        let Some(id) = insert.and_then(|i| crate::mix_window::plugin_info(&i.plugin)?.param(param)).map(|p| p.id) else { return };
+        let Some(id) = self.param_id((t, slot), param) else { return };
         #[cfg(test)]
         self.resent_params.push((t, slot, id));
         if let Some(p) = &self.player {
             p.resend_param(t, slot, id);
         }
+    }
+
+    /// The first move of a knob was undone, so no value is stored any more: the plugin, which may have
+    /// the undone one from its own window, gets the value it had itself.
+    fn give_own_param(&mut self, (t, slot): (TrackId, usize), param: &str) {
+        let Some(id) = self.param_id((t, slot), param) else { return };
+        #[cfg(test)]
+        self.given_own.push((t, slot, id));
+        if let Some(p) = &self.player {
+            p.give_own_param(t, slot, id);
+        }
+    }
+
+    fn param_id(&self, (t, slot): (TrackId, usize), param: &str) -> Option<&'static str> {
+        let track = self.engine.session().track(t)?;
+        let insert =
+            if slot == soundcraft_mix::INSTRUMENT_SLOT { track.instrument.as_ref() } else { track.mixer.inserts.get(slot).and_then(Option::as_ref) };
+        insert.and_then(|i| crate::mix_window::plugin_info(&i.plugin)?.param(param)).map(|p| p.id)
     }
 
     fn held_param(&self, (t, slot): (TrackId, usize), param: &str) -> Option<f32> {
@@ -1778,6 +1814,43 @@ pub(crate) fn failed_plugin_status(s: &soundcraft_model::Session, track: TrackId
         name = name,
         track = track
     ))
+}
+
+#[cfg(test)]
+mod editor_key_tests {
+    use super::editor_key_command;
+    use crate::{Services, SoundApp};
+    use soundcraft_vst3_host::EditorTransportKey;
+
+    /// Space, Shift+Space and Ctrl+Space in an editor window each run their own transport command,
+    /// and every one of them is a command the app knows.
+    #[test]
+    fn each_editor_space_press_runs_its_own_registered_transport_command() {
+        let keys = [(false, false), (true, false), (false, true)]
+            .map(|(shift, command)| editor_key_command(EditorTransportKey { shift, command }).expect("a command"));
+        assert!(keys[0] != keys[1] && keys[1] != keys[2] && keys[0] != keys[2], "{keys:?}");
+        let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+        for id in keys {
+            let result = app.run(id, serde_json::json!({}));
+            assert!(result.as_ref().is_ok_and(|_| true) || !format!("{result:?}").to_lowercase().contains("unknown"), "{id}: {result:?}");
+        }
+    }
+
+    /// Keys the person gave to another transport command run that one from an editor too, and keys taken away run nothing.
+    #[test]
+    fn editor_space_presses_follow_the_keys_the_person_set() {
+        use crate::keymap::{Rebinds, sync};
+        let key = |shift| editor_key_command(EditorTransportKey { shift, command: false });
+        let mut mine = Rebinds::default();
+        mine.set("transport.half_speed", None).expect("half speed without keys");
+        sync(&mine);
+        assert_eq!(key(true), None);
+        mine.set("transport.record", Some("Shift+Space")).expect("record on Shift+Space");
+        sync(&mine);
+        let after = (key(true), key(false));
+        sync(&Rebinds::default());
+        assert_eq!(after, (Some("transport.record"), Some("transport.toggle")));
+    }
 }
 
 /// The status line naming the plugins that didn't start as the session has them.
@@ -2527,5 +2600,148 @@ mod tests {
         assert_eq!(app.editor_report((track, 2)).0, "unavailable", "a hosted plugin that didn't load");
         app.player = None;
         assert_eq!(ask(&mut app, 0).0, "unavailable");
+    }
+
+    /// A drag in SoundCraft's own sliders and a knob in an instrument's window both reach the plugin
+    /// before the next block, so Undo and Redo have to as well.
+    #[test]
+    fn undo_and_redo_show_the_value_that_is_back_to_the_plugin() {
+        let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        app.run("track.new", json!({"name": "Keys", "kind": "instrument", "instrument": "subtractive_synth"})).unwrap();
+        app.run("mix.insert", json!({"track": "Keys", "slot": 0, "plugin": "gain", "params": {"gain": -3.0}})).unwrap();
+        app.run("mix.instrument_param", json!({"track": "Keys", "param": "cutoff", "value": 40.0})).unwrap();
+        let (track, instrument) = (app.engine.session().tracks[0].id, soundcraft_mix::INSTRUMENT_SLOT);
+        app.edit_insert_param(track, 0, "gain", -9.0, "drag", true).unwrap();
+        app.engine.end_merge();
+        app.run("mix.instrument_param", json!({"track": "Keys", "param": "cutoff", "value": 60.0})).unwrap();
+        for (command, slot, param, back) in [
+            ("edit.undo", instrument, "cutoff", 40.0),
+            ("edit.undo", 0, "gain", -3.0),
+            ("edit.redo", 0, "gain", -9.0),
+            ("edit.redo", instrument, "cutoff", 60.0),
+        ] {
+            app.editor_corrections = Some(Vec::new());
+            app.run(command, json!({})).unwrap();
+            assert_eq!(app.editor_corrections.as_deref(), Some(&[(track, slot, param.to_string(), back)][..]), "{command}: only {param}");
+        }
+    }
+
+    /// Undo of the first move of a knob leaves no value to show: the plugin is given its own again, and
+    /// only for that parameter.
+    #[test]
+    fn undo_of_a_first_move_gives_the_plugin_its_own_value() {
+        let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        app.run("track.new", json!({"name": "A"})).unwrap();
+        app.run("mix.insert", json!({"track": "A", "slot": 0, "plugin": "gain"})).unwrap();
+        let track = app.engine.session().tracks[0].id;
+        let stored = |app: &crate::SoundApp| app.engine.session().tracks[0].mixer.inserts[0].as_ref().unwrap().params.contains_key("gain");
+        // A built-in plugin stores all its values from the start; one of someone else's stores none.
+        app.engine.session_mut().tracks[0].mixer.inserts[0].as_mut().unwrap().params.clear();
+        app.edit_insert_param(track, 0, "gain", -9.0, "drag", true).unwrap();
+        app.engine.end_merge();
+        assert!(stored(&app) && app.given_own.is_empty());
+        app.run("edit.undo", json!({})).unwrap();
+        assert!(!stored(&app));
+        assert_eq!(app.given_own, [(track, 0, "gain")]);
+        app.run("edit.redo", json!({})).unwrap();
+        assert_eq!(app.given_own.len(), 1, "Redo has a value to show");
+    }
+
+    /// An instrument whose editor reports back the value Undo gave it (rounded, maybe) made no edit:
+    /// stored as one, it would be a new undo step and take Redo away. A later move of the knob is an edit.
+    #[test]
+    fn an_instrument_reporting_what_undo_gave_it_keeps_redo() {
+        for (reported, with_state) in [(40.0, false), (40.000_01, false), (40.0, true), (40.000_01, true)] {
+            let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+            app.run("track.new", json!({"name": "Keys", "kind": "instrument", "instrument": "subtractive_synth"})).unwrap();
+            for cutoff in [40.0, 60.0] {
+                app.run("mix.instrument_param", json!({"track": "Keys", "param": "cutoff", "value": cutoff})).unwrap();
+            }
+            let (track, slot) = (app.engine.session().tracks[0].id, soundcraft_mix::INSTRUMENT_SLOT);
+            app.editor_corrections = Some(Vec::new());
+            app.run("edit.undo", json!({})).unwrap();
+            let report = |app: &mut crate::SoundApp, value: f32| {
+                let states = if with_state { vec![(track, slot, value.to_le_bytes().to_vec())] } else { Vec::new() };
+                app.store_editor_changes(vec![(track, slot, "cutoff".to_string(), value)], states);
+                app.persist_queued_instrument_params(&[track]);
+                app.engine.session().tracks[0].instrument.as_ref().unwrap().params["cutoff"]
+            };
+            assert_eq!(report(&mut app, reported), 40.0);
+            assert!(app.engine.redo_label().is_some(), "{reported} reported, state {with_state}: Redo is still there");
+            app.advance_test_clock(std::time::Duration::from_secs(1));
+            assert_eq!(report(&mut app, 50.0), 50.0, "the user's own move is stored");
+        }
+    }
+
+    /// A saved and reopened song with Apple's unit `id` in insert A, which played with `value` stored for `param`.
+    #[cfg(target_os = "macos")]
+    fn reopened_with_apple_unit(dir: &std::path::Path, id: &str, param: &str, value: f32) -> crate::SoundApp {
+        let mut e = soundcraft_engine::Engine::default();
+        e.execute("track.new", &json!({"name": "A", "format": "stereo"})).unwrap();
+        e.execute("mix.insert", &json!({"track": "A", "slot": "a", "plugin": id, "params": {param: value}})).unwrap();
+        e.execute("session.save_as", &json!({"path": dir.join("song.scraft").to_string_lossy()})).unwrap();
+        let player = soundcraft_playback::Player::with_generations(e.session_arc(), e.state_generations(), &Default::default());
+        let mut app = crate::SoundApp::new(e, Some(player), crate::Services::default());
+        play_save_reopen(&mut app, dir);
+        app
+    }
+
+    #[cfg(target_os = "macos")]
+    fn play_a_moment(app: &crate::SoundApp) {
+        let p = app.player.as_ref().unwrap();
+        p.update_session(app.engine.session_arc(), app.engine.state_generations());
+        p.play(0, None, None);
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        p.stop();
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+
+    #[cfg(target_os = "macos")]
+    fn play_save_reopen(app: &mut crate::SoundApp, dir: &std::path::Path) {
+        play_a_moment(app);
+        app.run("session.save", json!({})).unwrap();
+        app.run("session.open", json!({"path": dir.join("song.scraft").to_string_lossy()})).unwrap();
+        app.player.as_ref().unwrap().update_session(app.engine.session_arc(), app.engine.state_generations());
+    }
+
+    /// The value the playing unit has, read from its settings.
+    #[cfg(target_os = "macos")]
+    fn unit_has(app: &crate::SoundApp, id: &str, param: &str) -> f32 {
+        let mut unit = soundcraft_au_host::create(id).unwrap();
+        assert!(unit.load_state(&app.player.as_ref().unwrap().capture_states()[0].2));
+        unit.editor().unwrap().param(param).unwrap().round()
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_value_an_apple_unit_resets_is_back_after_opening() {
+        let (id, param, dir) = ("au:aufx:tmpt:appl", "24", tempfile::tempdir().unwrap());
+        let app = reopened_with_apple_unit(dir.path(), id, param, 0.0);
+        play_a_moment(&app);
+        assert_eq!(unit_has(&app, id, param), 0.0);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn undo_while_stopped_reaches_an_apple_unit() {
+        let (id, param) = ("au:aufx:lpas:appl", "0");
+        let seen = [false, true].map(|played_first| {
+            let dir = tempfile::tempdir().unwrap();
+            let mut app = reopened_with_apple_unit(dir.path(), id, param, 500.0);
+            if played_first {
+                play_a_moment(&app);
+            }
+            let track = app.engine.session().tracks[0].id;
+            app.edit_insert_param(track, 0, param, 5000.0, "drag", true).unwrap();
+            app.engine.end_merge();
+            app.run("edit.undo", json!({})).unwrap();
+            play_a_moment(&app);
+            let after_undo = unit_has(&app, id, param);
+            play_save_reopen(&mut app, dir.path());
+            play_a_moment(&app);
+            assert_eq!(app.engine.session().tracks[0].mixer.inserts[0].as_ref().unwrap().params[param], 500.0);
+            (played_first, after_undo, unit_has(&app, id, param))
+        });
+        assert_eq!(seen, [(false, 500.0, 500.0), (true, 500.0, 500.0)], "(played first, after Undo and Play, after opening again)");
     }
 }

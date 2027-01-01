@@ -15,7 +15,7 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
         app.leftovers.remove(0);
     }
     // Recovering loads the session's plugins again: first say which one was running at the crash.
-    if !app.plugin_crash_notices.is_empty() {
+    if super::plugin_crash::asking(app) {
         return;
     }
     let Some(left) = app.leftovers.first().cloned() else { return };

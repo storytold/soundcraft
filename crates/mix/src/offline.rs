@@ -1,5 +1,6 @@
 use super::PreparedSendSession;
 use super::clips::{ClipFx, Part, clip_fx_params, render_clip_part};
+use super::freeze::{QUIET, SILENT, is_over};
 use super::pan::itu_stereo_fold;
 use super::send_automation::{MAX_VALIDITY_BYTES, SignalAge, TrackValidity, prepare_validity};
 use super::strip::strip_channels;
@@ -7,7 +8,7 @@ use super::{AutoParam, BusId, ChannelFormat, MAX_MAIN_CHANNELS, MixEngine, Range
 
 /// Ceiling on one in-memory offline render (samples summed over channels): 2^29 f32 = 2 GiB, about
 /// 93 minutes of stereo at 48 kHz. Longer requests are truncated rather than exhausting memory;
-/// [`RangeRender`] streams any length.
+/// [`RangeRender`] streams any length. A latency that goes up on the way adds its own few samples to that.
 pub const MAX_RENDER_SAMPLES: usize = 1 << 29;
 
 /// Offline render of the main mix over `range` (planar, [`main_channels`] channels in SMPTE/WAV
@@ -52,6 +53,9 @@ pub fn source_channels(s: &Session, bus: Option<BusId>) -> usize {
 pub struct Alignment {
     pub(crate) tracks: usize,
     pub(crate) auxes: usize,
+    // Only for an isolated Commit render. The difference between the wait on
+    // the track's output and the wait at its earliest downstream consumer.
+    pub(crate) commit_wait: usize,
     // The independent-path solver needs omitted strip latencies and solved join clocks.
     // Shared by the stems and by the measurement and render passes; never made on the audio thread.
     pub(crate) path: Option<std::sync::Arc<super::path_pdc::PathTiming>>,
@@ -60,12 +64,17 @@ pub struct Alignment {
 impl Alignment {
     /// Of the main mix of `s` where `range` starts. Makes every plugin of `s` once and renders one block.
     pub fn of(s: &Session, range: Range) -> Self {
+        let eng = Self::measure(s, range);
+        let path = eng.path_pdc.as_ref().filter(|_| eng.path_pdc_active).map(|p| std::sync::Arc::new(p.timing()));
+        Self { tracks: eng.track_latency, auxes: eng.aux_latency, path, commit_wait: 0 }
+    }
+
+    fn measure(s: &Session, range: Range) -> MixEngine {
         let mut render = RangeRender::new(s, None, range, 1024);
         // Nobody hears this block, so no instrument has to have its sounds.
         render.wait.for_files = false;
         while render.done == 0 && render.next_block(s).is_some() {}
-        let path = render.eng.path_pdc.as_ref().filter(|_| render.eng.path_pdc_active).map(|p| std::sync::Arc::new(p.timing()));
-        Self { tracks: render.eng.track_latency, auxes: render.eng.aux_latency, path }
+        render.eng
     }
 
     /// A stem keeps soloed-out strips in its graph, with their plugins and sends removed. Their
@@ -106,7 +115,7 @@ const INSTRUMENT_WARM_UP_SECONDS: f64 = 0.25;
 /// milliseconds after its first block.
 const INSTRUMENT_SETTLE: std::time::Duration = std::time::Duration::from_millis(250);
 
-/// How long it waits instead without another read once the process has read a file: loading pauses for
+/// How long it waits instead without another sign of loading once the process has read a file, and always on macOS: loading pauses for
 /// longer than [`INSTRUMENT_SETTLE`] on a busy machine, and a render that starts then lacks sounds.
 const INSTRUMENT_QUIET: std::time::Duration = std::time::Duration::from_secs(1);
 
@@ -126,8 +135,12 @@ pub struct RangeRender {
     tmp: Vec<Vec<f32>>,
     start: Samples,
     done: usize,
+    /// The range, and the flush of the latency as it is now.
     total: usize,
+    /// The first block's latency, which is trimmed off the head.
     latency: usize,
+    /// How much longer than that the latency is now, or what went out past the range and that already.
+    grown: usize,
     /// The start of the render while it goes on, see [`RangeRender::render_first`].
     starting: Option<Starting>,
     wait: Wait,
@@ -167,7 +180,7 @@ impl RangeRender {
     pub fn tracks_heard(&self, s: &Session) -> std::collections::HashSet<TrackId> {
         let delivered = Range::new(
             self.start,
-            self.start.saturating_add(i64::try_from(self.done.min(self.total.saturating_sub(self.latency))).unwrap_or(i64::MAX)),
+            self.start.saturating_add(i64::try_from(self.done.min(self.total.saturating_sub(self.latency + self.grown))).unwrap_or(i64::MAX)),
         );
         self.eng.tracks_heard(s, self.bus(), delivered)
     }
@@ -195,6 +208,7 @@ impl RangeRender {
             done: 0,
             total: len,
             latency: 0,
+            grown: 0,
             starting: None,
             wait: Wait::new(INSTRUMENT_SETTLE, INSTRUMENT_QUIET, INSTRUMENT_WAIT_LIMIT),
         }
@@ -210,6 +224,12 @@ impl RangeRender {
     /// [`MixEngine::missing_plugins`]). Known after the first block.
     pub fn missing_plugins(&self, s: &Session) -> Vec<(TrackId, usize)> {
         self.eng.missing_plugins(s, self.bus(), self.rendered())
+    }
+
+    /// How many samples the render delivers past the range's length, so far: what tracks held back for a latency that
+    /// went up on the way still have to play.
+    pub fn grown(&self) -> usize {
+        self.grown
     }
 
     /// The engine, for tests that hand it fake hosted plugins.
@@ -332,15 +352,26 @@ impl RangeRender {
         } else if !self.render_first(s, n, prepared) {
             return Some((&self.tmp, 0));
         }
+        let latency = match self.tap {
+            Tap::Bus(b) => self.eng.bus_latency(b),
+            Tap::PreFader(t) => self.eng.pre_fader_latency(s, t),
+            Tap::Main => self.eng.latency,
+        };
         if self.done == 0 {
             // The first block tells the mix's latency: render that much more and drop the head.
-            self.latency = match self.tap {
-                Tap::Bus(b) => self.eng.bus_latency(b),
-                Tap::PreFader(t) => self.eng.pre_fader_latency(s, t),
-                Tap::Main => self.eng.latency,
-            };
-            self.total = self.total.saturating_add(self.latency);
+            self.latency = latency;
+            self.total = self.total.saturating_add(latency);
+        } else {
+            // Every track is held back that much further than at the start: go on until the end of the range is through,
+            // and no longer, as what comes after the range would be heard. The latency counts until then: one that goes
+            // up holds that end back further, and one that goes down has let it through. What went out stays.
+            let more = latency.saturating_sub(self.latency);
+            let range = self.total - self.latency - self.grown;
+            self.grown = more.max(self.done.saturating_sub(range + self.latency));
+            self.total = range.saturating_add(self.latency).saturating_add(self.grown);
         }
+        // The latency can have gone down in a block that reaches past the range.
+        let n = n.min(self.total.saturating_sub(self.done));
         let skip = self.latency.saturating_sub(self.done).min(n);
         self.done += n;
         if skip > 0 && skip < n {
@@ -587,12 +618,95 @@ pub struct PreFader {
     pub failed: Vec<(TrackId, usize)>,
     /// The plugins missing from the audio ([`RangeRender::missing_plugins`]).
     pub missing: Vec<(TrackId, usize)>,
+    /// The track had rung out before the end of the range, or only a steady sound was left of it.
+    pub rung_out: bool,
 }
 
-/// Render one track through its inserts (pre-fader) — Commit / Freeze.
-pub fn render_track_pre_fader(s: &Session, track: TrackId, range: Range) -> PreFader {
-    let mut render = PreFaderRender::new(s, track, range);
-    let mut audio = vec![Vec::with_capacity(render.len); render.channels()];
+/// A slower parallel path still sets the wait after Commit. The track can use only
+/// the part of that wait left after its returns. Measure their delays at the start,
+/// then let the isolated track's own inserts change delay as it renders.
+fn commit_alignment(s: &Session, track: TrackId, range: Range) -> Alignment {
+    let mut alignment = Alignment::default();
+    use soundcraft_model::TrackPlugins;
+    let changes_delay = |t: &soundcraft_model::Track| {
+        t.automation.iter().any(|lane| {
+            let AutoParam::Plugin { slot, param } = &lane.param else { return false };
+            if !lane.points.windows(2).any(|p| p[0].value != p[1].value) {
+                return false;
+            }
+            t.plugin_at(*slot).is_some_and(|i| {
+                i.active
+                    && !i.bypass
+                    && (super::is_third_party(&i.plugin)
+                        || soundcraft_dsp::create(&i.plugin).is_some_and(|p| p.latency_params().contains(&param.as_str())))
+            })
+        })
+    };
+    if s.edit.delay_compensation
+        && let Some(source) = s.track(track)
+        && source.mixer.automation_mode.reads()
+        && changes_delay(source)
+    {
+        let has_plugins = |t: &soundcraft_model::Track| t.instrument.is_some() || t.mixer.inserts.iter().any(Option::is_some);
+        let mut others = s.clone();
+        for t in &mut others.tracks {
+            // An empty return or an audio track monitoring its bus can carry another strip's delay.
+            t.inactive |= t.id == track || t.kind == soundcraft_model::TrackKind::Master || (!super::plays_its_bus(t) && !has_plugins(t));
+        }
+        if others.tracks.iter().any(|t| !t.inactive && has_plugins(t)) {
+            let mut eng = Alignment::measure(&others, range);
+            if let Some(plan) = &mut eng.path_pdc
+                && eng.path_pdc_active
+            {
+                (alignment.tracks, alignment.commit_wait) = plan.commit_wait(s, source);
+            } else {
+                alignment.tracks = eng.track_latency;
+            }
+        }
+    }
+    alignment
+}
+
+/// How much more power a tail has than the steady sound it ends in, or than itself ten seconds later. The Mod Delay's
+/// slowest echo, 99 % of itself every five seconds, comes to 1.041; white noise stays below 1.02.
+const LOUDER: f64 = 1.03;
+
+/// Where a tail that starts at `from` ends in a steady sound, such as the noise of a plugin, if it does so twenty seconds
+/// before the end of `audio`. The loudest second of a tail gets quieter from one ten seconds to the next, that of a steady
+/// sound doesn't. The whole power would not tell them apart: of a slow echo, more repeats can fall in the later part.
+fn steady_from(audio: &[Vec<f32>], from: usize, second: usize) -> Option<usize> {
+    let len = audio.first().map_or(0, Vec::len);
+    let power = |start: usize, end: usize| {
+        let samples = audio.iter().filter_map(|c| c.get(start..end)).flatten();
+        samples.map(|x| f64::from(*x).powi(2)).sum::<f64>() / (end - start).max(1) as f64
+    };
+    // In steps of half a second, so that a short echo is whole in one of them.
+    let loudest = |start: usize, end: usize| {
+        let seconds = (start..=end.saturating_sub(second)).step_by((second / 2).max(1));
+        seconds.map(|at| power(at, at + second)).fold(0.0, f64::max)
+    };
+    let last = len.checked_sub(second.saturating_mul(10))?;
+    let before = last.checked_sub(second.saturating_mul(10)).filter(|before| *before >= from)?;
+    let steady = LOUDER * loudest(last, len);
+    if loudest(before, last) > steady {
+        return None;
+    }
+    // Back to the last second that is louder.
+    let mut at = before;
+    while at >= from + second {
+        if power(at - second, at) > steady {
+            return Some(at);
+        }
+        at -= second;
+    }
+    Some(from)
+}
+
+/// Render one track through its inserts (pre-fader) — Commit. It is as long as `least`, and longer while the track still
+/// rings (a reverb, a delay, a synth's release), up to the end of `range`. A steady sound is no tail and makes it no longer.
+pub fn render_track_pre_fader(s: &Session, track: TrackId, range: Range, least: Samples) -> PreFader {
+    let mut render = PreFaderRender::new(s, track, range, least);
+    let mut audio = vec![Vec::with_capacity(render.least); render.channels()];
     while let Some((block, n)) = render.next_block() {
         for (o, c) in audio.iter_mut().zip(block) {
             o.extend_from_slice(c.get(..n).unwrap_or_default());
@@ -600,7 +714,8 @@ pub fn render_track_pre_fader(s: &Session, track: TrackId, range: Range) -> PreF
     }
     let failed = render.failed_plugins();
     let missing = render.missing_plugins();
-    PreFader { audio, late: render.into_late(), failed, missing }
+    let rung_out = render.rung_out();
+    PreFader { audio, late: render.into_late(), failed, missing, rung_out }
 }
 
 /// The session in which only `track` plays, and only up to its fader, with the bus it comes out on when it is too
@@ -658,17 +773,48 @@ pub struct PreFaderRender {
     block: Vec<Vec<f32>>,
     /// See [`PreFader::late`].
     late: Vec<(Samples, Samples)>,
+    /// The samples that are part of the audio in any case.
+    least: usize,
+    /// Samples rendered, and up to and including the last one heard.
+    made: usize,
+    heard: usize,
+    /// What was rendered behind `least`: it waits here until it is known where the tail ends.
+    tail: Vec<Vec<f32>>,
+    /// How much of the tail is handed over, once the render is over.
+    given: Option<usize>,
+    rung_out: bool,
 }
 
 impl PreFaderRender {
-    pub fn new(s: &Session, track: TrackId, range: Range) -> Self {
+    /// `least` and `range` are those of [`render_track_pre_fader`].
+    pub fn new(s: &Session, track: TrackId, range: Range, least: Samples) -> Self {
+        let alignment = commit_alignment(s, track, range);
         let (solo, bus) = pre_fader_session(s, track);
         let nch = source_channels(&solo, bus);
         let len = usize::try_from(range.len().max(0)).unwrap_or(0).min(MAX_RENDER_SAMPLES / nch.max(1));
-        let render = RangeRender::new(&solo, bus, Range::new(range.start, range.start + len as i64), 1024);
+        let mut render = RangeRender::new(&solo, bus, Range::new(range.start, range.start + len as i64), 1024);
+        render.set_alignment(alignment);
         let prepared = (len > 1024).then(|| prepare_validity(&solo, MAX_VALIDITY_BYTES)).flatten();
         let mono = s.track(track).is_some_and(|t| strip_channels(t, 2) == 1);
-        PreFaderRender { solo, bus, prepared, render, track, mono, len, block: vec![Vec::new()], late: Vec::new() }
+        let least = usize::try_from(least).unwrap_or(0).min(len);
+        let empty = vec![Vec::new(); if mono { 1 } else { nch }];
+        PreFaderRender {
+            solo,
+            bus,
+            prepared,
+            render,
+            track,
+            mono,
+            len,
+            block: empty.clone(),
+            late: Vec::new(),
+            least,
+            made: 0,
+            heard: 0,
+            tail: empty,
+            given: None,
+            rung_out: false,
+        }
     }
 
     /// See [`PreFader::failed`], of the render so far.
@@ -681,6 +827,11 @@ impl PreFaderRender {
         self.render.missing_plugins(&self.solo)
     }
 
+    /// See [`PreFader::rung_out`], once every block is out.
+    pub fn rung_out(&self) -> bool {
+        self.rung_out
+    }
+
     fn channels(&self) -> usize {
         if self.mono { 1 } else { source_channels(&self.solo, self.bus) }
     }
@@ -691,21 +842,72 @@ impl PreFaderRender {
         self.render.eng.strips.values().map(|s| s.plugins.iter().flatten().count() + usize::from(s.instrument.is_some())).sum()
     }
 
-    /// The next samples of the range, as [`RangeRender::next_block`] gives them.
+    /// The next samples of the audio, as [`RangeRender::next_block`] gives them. While a tail is rendered there are none:
+    /// they come once it is known where it ends.
     pub fn next_block(&mut self) -> Option<(&[Vec<f32>], usize)> {
-        let before = self.render.done;
-        let (_, n) = self.render.next_block_inner(&self.solo, self.prepared.as_deref())?;
-        self.note_delay(before);
-        let block = &self.render.tmp;
-        if !self.mono {
-            return Some((block, n));
+        if self.given.is_some() {
+            return self.next_of_tail();
         }
+        let before = self.render.done;
+        // Not past the range: a latency that went up on the way makes the render longer than what was asked for.
+        if self.made >= self.len {
+            self.end_tail();
+            return self.next_of_tail();
+        }
+        let Some(n) = self.render.next_block_inner(&self.solo, self.prepared.as_deref()).map(|(_, n)| n) else {
+            self.end_tail();
+            return self.next_of_tail();
+        };
+        let n = n.min(self.len - self.made);
+        self.note_delay(before);
+        let last = self.render.tmp.iter().filter_map(|c| c.iter().take(n).rposition(|x| x.abs() > QUIET)).max();
+        self.heard = last.map_or(self.heard, |last| self.made + last + 1);
         // Mono strips: fold back to one channel (undo the centre pan law).
         let g = std::f32::consts::SQRT_2;
-        if let (Some(out), Some(l)) = (self.block.first_mut(), block.first()) {
+        if self.mono
+            && let (Some(out), Some(l)) = (self.block.first_mut(), self.render.tmp.first())
+        {
             out.clear();
             out.extend(l.iter().take(n).map(|x| x * g));
         }
+        let block = if self.mono { &self.block } else { &self.render.tmp };
+        let now = n.min(self.least.saturating_sub(self.made));
+        for (tail, c) in self.tail.iter_mut().zip(block) {
+            tail.extend_from_slice(c.get(now..n).unwrap_or_default());
+        }
+        self.made += n;
+        self.rung_out = self.made >= self.least && is_over(&self.solo, &self.render.eng, self.made - self.heard);
+        if self.rung_out {
+            self.end_tail();
+        }
+        Some((if self.mono { &self.block } else { &self.render.tmp }, now))
+    }
+
+    /// The render is over, so it is known how much of the tail is kept.
+    fn end_tail(&mut self) {
+        // As with Freeze, more is kept than what counts as heard.
+        let mut kept = self.tail.iter().filter_map(|c| c.iter().rposition(|x| x.abs() > SILENT)).max().map_or(0, |last| last + 1);
+        let second = usize::try_from(self.solo.sample_rate.samples(1.0)).map_or(1, |second| second.max(1));
+        if !self.rung_out
+            && let Some(steady) = steady_from(&self.tail, 0, second)
+        {
+            (kept, self.rung_out) = (steady, true);
+        }
+        self.tail.iter_mut().for_each(|c| c.truncate(kept));
+        self.given = Some(0);
+    }
+
+    fn next_of_tail(&mut self) -> Option<(&[Vec<f32>], usize)> {
+        let given = self.given?;
+        let n = self.tail.first().map_or(0, Vec::len).saturating_sub(given).min(self.render.eng.max_block());
+        if n == 0 {
+            return None;
+        }
+        for (out, c) in self.block.iter_mut().zip(&self.tail) {
+            out.clear();
+            out.extend_from_slice(c.get(given..given + n).unwrap_or_default());
+        }
+        self.given = Some(given + n);
         Some((&self.block, n))
     }
 
@@ -729,6 +931,44 @@ impl PreFaderRender {
         let by = age.saturating_sub(head);
         if self.late.last().is_none_or(|&(_, last)| last != by) {
             self.late.push((Samples::try_from(before.saturating_sub(render.latency)).unwrap_or(Samples::MAX), by));
+        }
+    }
+}
+
+#[cfg(test)]
+mod steady_tests {
+    use super::steady_from;
+
+    /// 32 seconds of 100 samples each: a tail that gets 60 dB quieter in `fall` seconds, and noise.
+    fn sound(fall: f32, noise: f32) -> Vec<Vec<f32>> {
+        let tail = |i: usize| 0.1 * 10f32.powf(-3.0 * i as f32 / 100.0 / fall);
+        vec![(0..3_200).map(|i| (tail(i) + noise * ((i * 7) % 11) as f32 / 10.0) * if i % 2 == 0 { 1.0 } else { -1.0 }).collect()]
+    }
+
+    #[test]
+    fn a_tail_ends_where_it_sinks_into_a_steady_sound() {
+        // What only gets quieter doesn't end in one.
+        assert_eq!(steady_from(&sound(20.0, 0.0), 200, 100), None);
+        // After six seconds this tail is as quiet as the noise.
+        let end = steady_from(&sound(6.0, 1e-4), 200, 100).unwrap();
+        assert!((600..1_400).contains(&end), "{end}");
+        // A tail that is over by then leaves the shortest length.
+        assert_eq!(steady_from(&sound(0.1, 1e-4), 200, 100), Some(200));
+    }
+
+    #[test]
+    fn a_slow_echo_is_a_tail_wherever_its_repeats_fall() {
+        for feedback in [0.8_f32, 0.9, 0.95, 0.98, 0.99] {
+            for delay in [25, 70, 100, 130, 170, 200, 250, 300, 400, 500] {
+                for first in (0..delay).step_by(13) {
+                    let mut echo = vec![0.0_f32; 3_200];
+                    for (n, at) in (first..3_200).step_by(delay).enumerate() {
+                        let end = (at + 20).min(echo.len());
+                        echo[at..end].fill(feedback.powi(n as i32));
+                    }
+                    assert_eq!(steady_from(&[echo], 200, 100), None, "{feedback} every {delay}, from {first}");
+                }
+            }
         }
     }
 }

@@ -267,7 +267,7 @@ fn status(app: &SoundApp, ui: &mut egui::Ui, p: &Picture, slot: Rect, row_reason
     // A window of its own is painted like a panel, the one inside SoundCraft like a raised panel.
     let t = crate::theme::Tokens::current();
     let behind = if app.ui.video_separate { t.panel_bg } else { t.panel_bg2 };
-    let color = crate::theme::caption(t.text_dim, t.text, &[behind]);
+    let color = crate::theme::quiet_caption(&t, behind);
     let mut slot = ui.new_child(egui::UiBuilder::new().max_rect(slot).layout(egui::Layout::left_to_right(egui::Align::Center)));
     slot.add(egui::Label::new(egui::RichText::new(text).font(font).color(color)).truncate());
 }

@@ -382,7 +382,7 @@ fn position(app: &SoundApp, path: &Path) -> Option<f64> {
 fn waveform(app: &mut SoundApp, ui: &mut Ui, audio: Option<&Path>) {
     let t = Tokens::current();
     let (rect, r) = ui.allocate_exact_size(vec2(ui.available_width(), WAVEFORM), Sense::click());
-    ui.painter().rect(rect, 3.0, t.playlist_bg, egui::Stroke::new(1.0, t.border_light), egui::StrokeKind::Inside);
+    ui.painter().rect(rect, 3.0, t.waveform_ground, egui::Stroke::new(1.0, t.border_light), egui::StrokeKind::Inside);
     let Some(path) = audio else {
         // The last file, which may be long and on a slow drive, isn't read on.
         app.workspace.overview.leave();

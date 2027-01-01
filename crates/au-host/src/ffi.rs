@@ -161,6 +161,7 @@ type MusicalTimeProc = unsafe extern "C" fn(*mut c_void, *mut u32, *mut f32, *mu
 type TransportStateProc = unsafe extern "C" fn(*mut c_void, *mut u8, *mut u8, *mut f64, *mut u8, *mut f64, *mut f64) -> OSStatus;
 type TransportState2Proc = unsafe extern "C" fn(*mut c_void, *mut u8, *mut u8, *mut u8, *mut f64, *mut u8, *mut f64, *mut f64) -> OSStatus;
 
+#[derive(Clone, Copy)]
 #[repr(C)]
 struct HostCallbackInfo {
     host_user_data: *mut c_void,
@@ -212,6 +213,23 @@ impl HostTime {
         self.bar_start.store(t.bar_start.to_bits(), Ordering::Relaxed);
         self.numerator.store(t.numerator, Ordering::Relaxed);
         self.denominator.store(t.denominator, Ordering::Relaxed);
+    }
+
+    /// Moves on by `frames` of a block that is rendered in parts.
+    fn advance(&self, frames: usize) {
+        let rate = load_f64(&self.sample_rate);
+        if !self.playing.load(Ordering::Relaxed) || rate <= 0.0 {
+            return;
+        }
+        let quarters = load_f64(&self.quarters) + frames as f64 / rate * load_f64(&self.tempo) / 60.0;
+        let bar = f64::from(self.numerator.load(Ordering::Relaxed)) * 4.0 / f64::from(self.denominator.load(Ordering::Relaxed).max(1));
+        let bar_start = load_f64(&self.bar_start);
+        if bar > 0.0 && quarters >= bar_start + bar {
+            let bars = ((quarters - bar_start) / bar).floor();
+            self.bar_start.store((bar_start + bars * bar).to_bits(), Ordering::Relaxed);
+        }
+        self.samples.fetch_add(i64::try_from(frames).unwrap_or(0), Ordering::Relaxed);
+        self.quarters.store(quarters.to_bits(), Ordering::Relaxed);
     }
 }
 
@@ -482,6 +500,7 @@ unsafe extern "C" {
     ) -> OSStatus;
     fn AudioUnitReset(unit: AudioUnit, scope: u32, element: u32) -> OSStatus;
     fn MusicDeviceMIDIEvent(unit: AudioUnit, status: u32, data1: u32, data2: u32, offset: u32) -> OSStatus;
+    fn MusicDeviceSysEx(unit: AudioUnit, data: *const u8, length: u32) -> OSStatus;
     fn AUListenerCreate(
         proc_: ParamListenerProc,
         user: *mut c_void,
@@ -765,6 +784,11 @@ impl Instance {
         self.time().set(t);
     }
 
+    /// Moves that transport on by `frames`, for the next part of the same block.
+    pub fn advance_transport(&self, frames: usize) {
+        self.time().advance(frames);
+    }
+
     fn set_property<T>(&self, id: u32, scope: u32, element: u32, value: &T) -> OSStatus {
         // SAFETY: `value` points at a live `T` of `size_of::<T>()` bytes, matching what the
         // property expects (callers pass the documented type).
@@ -1023,6 +1047,13 @@ impl Instance {
     pub fn midi(&self, status: u8, data1: u8, data2: u8, offset: u32) -> bool {
         // SAFETY: the unit is live; the call only takes integers.
         unsafe { MusicDeviceMIDIEvent(self.unit, u32::from(status), u32::from(data1), u32::from(data2), offset) == 0 }
+    }
+
+    /// A SysEx message, from F0 to F7, at the start of the next render: the call takes no offset.
+    pub fn sysex(&self, message: &[u8]) -> bool {
+        let Ok(length) = u32::try_from(message.len()) else { return false };
+        // SAFETY: the unit is live, and `message` is `length` readable bytes for the duration of the call.
+        unsafe { MusicDeviceSysEx(self.unit, message.as_ptr(), length) == 0 }
     }
 
     pub fn get_param(&self, id: u32) -> Option<f32> {
@@ -1973,6 +2004,9 @@ mod window {
         pub fn leak(self) {}
     }
 }
+
+#[cfg(test)]
+pub(crate) mod test_unit;
 
 #[cfg(test)]
 mod tests {
