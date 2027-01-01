@@ -11314,11 +11314,19 @@ fn knob_rig(
 
 /// An edit made in the plugin's editor, stored in the session and then undone, is undone in the
 /// plugin too: with the transport stopped, and for a bypassed insert during playback, neither of
-/// which `render` sends values to.
+/// which `render` sends values to. Sessions arrive as a publication (`Cmd::Publish`, as in the
+/// app) or as `Cmd::Session`.
 #[test]
 fn undoing_an_editor_edit_reaches_a_plugin_that_is_not_processed() {
     use soundcraft_model::{ChannelFormat, Insert, TrackKind};
-    for bypass in [false, true] {
+    for (bypass, published) in [(false, false), (true, false), (false, true), (true, true)] {
+        let new_session = |s: soundcraft_model::Session| {
+            if published {
+                Cmd::Publish(Arc::new(Mutex::new(callback::Publication::bringing(Arc::new(s), Vec::new()))))
+            } else {
+                Cmd::Session(Arc::new(s), Vec::new(), None)
+            }
+        };
         let mut a = soundcraft_model::Session::default();
         let t = a.add_track(TrackKind::Audio, ChannelFormat::Stereo, None);
         let mut ins = Insert::new("clap:test.knob");
@@ -11341,7 +11349,7 @@ fn undoing_an_editor_edit_reaches_a_plugin_that_is_not_processed() {
         let mut idle = a.clone();
         idle.track_mut(t).unwrap().mixer.inserts[0].as_mut().unwrap().bypass = bypass;
         if bypass {
-            callback(Some(Cmd::Session(Arc::new(idle.clone()), Vec::new(), None)));
+            callback(Some(new_session(idle.clone())));
         } else {
             callback(Some(Cmd::Stop));
         }
@@ -11350,11 +11358,11 @@ fn undoing_an_editor_edit_reaches_a_plugin_that_is_not_processed() {
         *edit.lock().unwrap() = Some(-24.0);
         // The flush, then the session with the edit (the UI stores it), then Undo.
         callback(None);
-        assert!(edit.lock().unwrap().is_none(), "bypass {bypass}: the flush took the edit");
-        callback(Some(Cmd::Session(Arc::new(edited), Vec::new(), None)));
-        callback(Some(Cmd::Session(Arc::new(idle), Vec::new(), None)));
-        callback(Some(if bypass { Cmd::Session(Arc::new(a.clone()), Vec::new(), None) } else { play() }));
-        assert_eq!(ran(), -6.0, "bypass {bypass}: the plugin runs at the undone value");
+        assert!(edit.lock().unwrap().is_none(), "bypass {bypass}, published {published}: the flush took the edit");
+        callback(Some(new_session(edited)));
+        callback(Some(new_session(idle)));
+        callback(Some(if bypass { new_session(a.clone()) } else { play() }));
+        assert_eq!(ran(), -6.0, "bypass {bypass}, published {published}: the plugin runs at the undone value");
     }
 }
 

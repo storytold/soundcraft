@@ -1145,6 +1145,11 @@ impl AudioState {
             hook();
         }
         self.mix.ensure_synced(&self.session);
+        // `render` sends an insert's values only when it processes it. With the transport stopped,
+        // or for a bypassed or inactive insert, an Undo (or a control) reaches a hosted plugin
+        // here; else a value its own editor moved would stay. Built-ins are not sent here: they
+        // take their values at the playback position when they render.
+        self.mix.apply_insert_params(&self.session, self.pos);
         // The UI can briefly hold this slot while discovering it was consumed.
         // Leave retirement storage with the mix and keep the slot owned until next time.
         if let Ok(mut publication) = slot.try_lock() {
