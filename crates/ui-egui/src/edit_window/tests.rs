@@ -1143,6 +1143,37 @@ fn alt_click_and_alt_drag_zoom_out_without_drawing_a_box() {
     }
 }
 
+/// With the insertion point far off screen, an Alt-drag keeps the audio under the press where it was, as an Alt-click does.
+#[test]
+fn alt_drag_keeps_the_pressed_audio_under_the_pointer_with_the_insertion_point_off_screen() {
+    let alt = egui::Modifiers::ALT;
+    let mut h = zoom_demo("normal");
+    let tl = timeline(&h);
+    let spp = h.state().engine.session().edit.zoom.samples_per_px;
+    h.state_mut().engine.execute("edit.select", &json!({"start": 0, "end": 0})).unwrap();
+    h.state_mut().engine.execute("view.scroll", &json!({"to": (f64::from(tl.width()) * spp * 20.0) as i64})).unwrap();
+    h.run_steps(2);
+    assert!(x_of(h.state().engine.session(), tl, 0) < tl.min.x, "the insertion point is off screen");
+
+    let from = lane_point(&h, 0);
+    let to = from + vec2(180.0, 30.0);
+    let under = sample_at(h.state().engine.session(), tl, from.x);
+    let before = h.state().engine.session().edit.zoom;
+    h.event(egui::Event::ModifiersChanged(alt));
+    h.hover_at(from);
+    h.drag_at(from);
+    h.hover_at(to);
+    h.step();
+    h.drop_at(to);
+    h.step();
+    h.event(egui::Event::ModifiersChanged(egui::Modifiers::NONE));
+
+    let after = h.state().engine.session().edit.zoom;
+    assert!(after.samples_per_px > before.samples_per_px, "zoomed out");
+    let now = sample_at(h.state().engine.session(), tl, from.x);
+    assert!((now - under).abs() as f64 <= after.samples_per_px, "the audio under the press moved from {under} to {now}");
+}
+
 #[test]
 fn zoom_drag_draws_its_box_and_single_zoom_returns_to_the_previous_tool() {
     let mut h = zoom_demo("single");

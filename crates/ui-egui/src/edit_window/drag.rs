@@ -449,7 +449,9 @@ fn finish_drag(app: &mut SoundApp, s: &Session, tl: Rect, p: Option<Pos2>) {
         Some(Gesture::ZoomBox { start }) => {
             let crate::ZoomDrag { out, current, .. } = std::mem::take(&mut app.zoom_drag);
             if out {
-                let _ = app.run("view.zoom_out", json!({}));
+                // The pressed spot stays under the pointer, as for an Alt-click.
+                let x = start.clamp(tl.min.x, tl.max.x) - tl.min.x;
+                let _ = app.run("view.zoom_by", json!({"factor": 0.5, "x": x}));
             } else {
                 let release_x = p.map_or(current, |point| point.x.clamp(tl.min.x, tl.max.x));
                 let (a, b) = zoom_drag_samples(s, tl, start, release_x);

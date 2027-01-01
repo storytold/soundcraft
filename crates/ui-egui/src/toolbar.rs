@@ -497,11 +497,17 @@ fn zoom_tool_selector(app: &mut SoundApp, ui: &mut Ui, size: egui::Vec2, selecte
         ui.ctx().request_repaint_after_secs(remaining as f32);
     }
     let long_press_id = combined.id.with("long_press");
+    let (primary_down, primary_pressed, primary_released) =
+        ui.input(|i| (i.pointer.primary_down(), i.pointer.button_pressed(PointerButton::Primary), i.pointer.primary_released()));
+    // A press that ends without a release (the system cancelled the touch) or a new press forgets the old hold.
+    if primary_pressed || (!primary_down && !primary_released) {
+        ui.ctx().data_mut(|d| d.remove::<bool>(long_press_id));
+    }
     if held {
         ui.ctx().data_mut(|d| d.insert_temp(long_press_id, true));
     }
-    let released_after_hold = ui.input(|i| i.pointer.primary_released()) && ui.ctx().data(|d| d.get_temp::<bool>(long_press_id)).unwrap_or(false);
-    if ui.input(|i| i.pointer.primary_released()) {
+    let released_after_hold = primary_released && ui.ctx().data(|d| d.get_temp::<bool>(long_press_id)).unwrap_or(false);
+    if primary_released {
         ui.ctx().data_mut(|d| d.remove::<bool>(long_press_id));
     }
     let secondary_pressed = combined.hovered() && ui.input(|i| i.pointer.button_pressed(PointerButton::Secondary));
@@ -1468,6 +1474,28 @@ mod tests {
         pointer_button(&mut h, at, PointerButton::Primary, false);
         h.run_steps(2);
         assert!(h.query_by_label("Single Zoom").is_some());
+
+        let outside = pos2(200.0, 130.0);
+        h.hover_at(outside);
+        pointer_button(&mut h, outside, PointerButton::Primary, true);
+        pointer_button(&mut h, outside, PointerButton::Primary, false);
+        h.run_steps(2);
+        assert!(h.query_by_label("Single Zoom").is_none());
+    }
+
+    /// A touch the system cancels ends with no release: the hold it started must not decide the next tap.
+    #[test]
+    fn a_cancelled_long_press_does_not_keep_the_zoom_menu_open_for_the_next_tap() {
+        let mut h = zoom_selector();
+        let at = h.get_by_label("Zoom tool").rect().center();
+        h.hover_at(at);
+        pointer_button(&mut h, at, PointerButton::Primary, true);
+        h.run_steps(20);
+        assert!(h.query_by_label("Single Zoom").is_some());
+
+        // What the app does when it takes a touch back: the pointer is reset, no release arrives.
+        h.ctx.input_mut(|i| i.pointer = Default::default());
+        h.run_steps(2);
 
         let outside = pos2(200.0, 130.0);
         h.hover_at(outside);
