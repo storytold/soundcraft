@@ -58,11 +58,7 @@ pub(crate) struct SurfaceBrightness {
 }
 
 pub(crate) fn shade_surface(base: Color32, brightness: i8) -> Color32 {
-    if brightness == 0 {
-        return base;
-    }
-    let target = if brightness < 0 { Color32::BLACK } else { Color32::WHITE };
-    base.lerp_to_gamma(target, f32::from(brightness.clamp(-100, 100)).abs() / 100.0)
+    crate::theme::surface_color(base, None, 0, brightness)
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -191,8 +187,8 @@ impl SoundApp {
 
     pub(crate) fn insert_send_background(&self, base: Color32, tint: Color32) -> Color32 {
         let tint_strength = self.ui.theme_adjustments.insert_tint;
-        let fill = if tint_strength == 0 { base } else { base.lerp_to_gamma(tint, f32::from(tint_strength.min(100)) * 0.006) };
-        shade_surface(fill, self.surface_brightness().inserts)
+        let mix = f32::from(tint_strength.min(100)) / 100.0;
+        crate::theme::surface_color(base, Some((tint, mix)), 0, self.surface_brightness().inserts)
     }
 }
 
@@ -686,7 +682,7 @@ pub(crate) fn params_doc(id: &str) -> Option<&'static str> {
             "\"light_clip_inversion\"|\"selection_strength\"|\"insert_tint\"|\"toolbar_hue\"|\"toolbar_saturation\"|\"toolbar_lightness\"|",
             "\"toolbar_contrast\"|\"tcp_hue\"|\"tcp_saturation\"|\"tcp_lightness\"|\"tcp_contrast\"|",
             "\"inserts_brightness\"|\"active_slot_brightness\"|\"ruler_brightness\"|\"tcp_background_brightness\"|\"toolbar_background_brightness\", ",
-            "Additional settings: custom_appearance, grid_color, grid_layer (above_clips, behind_waveforms, behind_clips), ",
+            "Additional settings: custom_appearance, timeline_saturation, grid_color, grid_layer (above_clips, behind_waveforms, behind_clips), ",
             "hide_grid_over_waveform (legacy), original_rendering, waveform_thickness. ",
             "Renderer and navigation: pixel_coverage, gpu_pixel_coverage, smooth_envelope (bool), peak_window (1..6 px), ",
             "zoom_granularity and scroll_granularity (smooth or stepped). ",

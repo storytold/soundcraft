@@ -36,6 +36,7 @@ pub(crate) struct Values {
     timeline_base: Option<[u8; 3]>,
     timeline_hex: String,
     timeline_brightness: i8,
+    timeline_saturation: i8,
     #[serde(deserialize_with = "GridOpacity::deserialize_bounded")]
     grid_opacity: GridOpacity,
     #[serde(deserialize_with = "GridOpacity::deserialize_bounded")]
@@ -112,6 +113,7 @@ impl Default for Values {
             timeline_base: None,
             timeline_hex: String::new(),
             timeline_brightness: 0,
+            timeline_saturation: 0,
             grid_opacity: GridOpacity::Automatic,
             bar_opacity: GridOpacity::Automatic,
             bar_width: 1.0,
@@ -309,6 +311,7 @@ impl WaveformAppearance {
                 }
                 Ok(serde_json::json!({"value": v.folder_timeline_tint, "custom": v.folder_timeline_tint != defaults.folder_timeline_tint}))
             }
+            "timeline_saturation" => adjust_percent(&mut v.timeline_saturation, defaults.timeline_saturation, -100..=100, value),
             "timeline_brightness" => adjust_percent(&mut v.timeline_brightness, defaults.timeline_brightness, -100..=100, value),
             "clip_tint" => adjust_percent(&mut v.unselected.background_tint, defaults.unselected.background_tint, 0..=100, value),
             "selected_clip_tint" => adjust_percent(&mut v.selected.background_tint, defaults.selected.background_tint, 0..=100, value),
@@ -475,14 +478,12 @@ impl Values {
                 {
                     self.timeline_hex = hex(base);
                 }
-                if color(ui, "Timeline Background Color", &mut picked, &mut self.timeline_hex) {
+                if color(ui, "Timeline tint color", &mut picked, &mut self.timeline_hex) {
                     self.timeline_base = Some(picked);
-                    if self.timeline_mix == 0 {
-                        self.timeline_mix = 75;
-                    }
                 }
             }
-            percent(ui, "Timeline Background Mix", &mut self.timeline_mix, 0..=100);
+            percent(ui, "Timeline tint strength", &mut self.timeline_mix, 0..=100);
+            percent(ui, "Timeline saturation", &mut self.timeline_saturation, -100..=100);
             percent(ui, "Timeline Background Brightness", &mut self.timeline_brightness, -100..=100);
         });
         ui.checkbox(&mut self.folder_timeline_tint, text("Use folder colors only"));
@@ -511,8 +512,8 @@ impl Values {
 
     pub(crate) fn track_timeline_background(&self, original: Color32, folder_color: Option<[u8; 3]>, mode: craft_theme::Mode) -> Color32 {
         let tint = if self.folder_timeline_tint { folder_color } else { Some(self.timeline_base.unwrap_or_else(|| timeline_default(mode))) };
-        let color = tint.map_or(original, |tint| original.lerp_to_gamma(rgb(tint), f32::from(self.timeline_mix.min(100)) / 100.0));
-        brightness(color, self.timeline_brightness)
+        let tint = tint.map(|tint| (rgb(tint), f32::from(self.timeline_mix.min(100)) / 100.0));
+        crate::theme::surface_color(original, tint, self.timeline_saturation, self.timeline_brightness)
     }
 
     fn export(&self, original: bool, custom_appearance: bool, preset_grid: bool, mode: craft_theme::Mode, grid_color: Color32) -> String {
@@ -523,6 +524,7 @@ impl Values {
             "timeline_background_mix_percent": self.timeline_mix,
             "folder_timeline_tint": self.folder_timeline_tint,
             "timeline_background_brightness_percent": self.timeline_brightness,
+            "timeline_saturation_percent": self.timeline_saturation,
             "grid_line_color": crate::look::hex(grid_color),
             "grid_opacity_percent": self.grid_opacity.effective(GRID_OPACITY, preset_grid).0,
             "bar_line_opacity_percent": self.bar_opacity.effective(BAR_OPACITY, preset_grid).0,
@@ -909,10 +911,27 @@ mod tests {
     }
 
     #[test]
+    fn timeline_tint_saturation_and_lightness_are_independent_in_both_modes() {
+        let values = Values { timeline_mix: 100, timeline_base: Some([220, 30, 60]), ..Values::default() };
+        for mode in [craft_theme::Mode::Dark, craft_theme::Mode::Light] {
+            let base = crate::theme::builtin_tokens(mode).playlist_bg;
+            let color = values.timeline_background(base, mode);
+            assert!(color.r() > color.g());
+            assert!((relative_luminance(color) - relative_luminance(base)).abs() < 0.005);
+            let gray = Values { timeline_saturation: -100, ..values.clone() }.timeline_background(base, mode);
+            assert_eq!([gray.r(), gray.g()], [gray.b(); 2]);
+            let lighter = Values { timeline_brightness: 20, ..values.clone() }.timeline_background(base, mode);
+            assert!(lighter.r() > lighter.g());
+            assert!(relative_luminance(lighter) > relative_luminance(color));
+        }
+    }
+
+    #[test]
     fn the_timeline_background_and_clip_profiles_are_independent() {
         let mut values = Values::default();
         let background = Color32::from_rgb(25, 30, 35);
-        assert_eq!(values.timeline_background(background, craft_theme::Mode::Dark), background.lerp_to_gamma(Color32::from_rgb(36, 36, 37), 0.5));
+        let tinted = values.timeline_background(background, craft_theme::Mode::Dark);
+        assert!((relative_luminance(tinted) - relative_luminance(background)).abs() < 0.003);
         values.timeline_mix = 0;
         assert_eq!(values.timeline_background(background, craft_theme::Mode::Dark), background);
         assert_eq!(values.clip(false).wave(Color32::WHITE, [90; 3], background, Color32::BLACK), Color32::WHITE);

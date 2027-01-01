@@ -1776,13 +1776,63 @@ const SELECTED_WAVE: Color32 = Color32::from_rgb(16, 16, 18);
 /// The least relative luminance a selected clip body has, so `SELECTED_WAVE` keeps 4.5:1 on it.
 const SELECTED_BODY_LUMINANCE: f32 = 0.2;
 
+fn linear_srgb(v: u8) -> f32 {
+    let v = f32::from(v) / 255.0;
+    if v <= 0.040_45 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+}
+
+fn srgb_byte(v: f32) -> u8 {
+    let v = v.clamp(0.0, 1.0);
+    let gamma = if v <= 0.003_130_8 { v * 12.92 } else { 1.055 * v.powf(1.0 / 2.4) - 0.055 };
+    (255.0 * gamma).round() as u8
+}
+
+fn linear_luminance([r, g, b]: [f32; 3]) -> f32 {
+    0.2126 * r + 0.7152 * g + 0.0722 * b
+}
+
 /// WCAG relative luminance of an sRGB colour (0 black, 1 white).
 pub(crate) fn relative_luminance(c: Color32) -> f32 {
-    let lin = |v: u8| {
-        let v = f32::from(v) / 255.0;
-        if v <= 0.040_45 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
-    };
-    0.2126 * lin(c.r()) + 0.7152 * lin(c.g()) + 0.0722 * lin(c.b())
+    linear_luminance([c.r(), c.g(), c.b()].map(linear_srgb))
+}
+
+/// Mixes the source and tint's chroma in linear sRGB and adjusts CIE L* independently.
+pub(crate) fn surface_color(base: Color32, tint: Option<(Color32, f32)>, saturation: i8, brightness: i8) -> Color32 {
+    if (tint.is_none_or(|(_, mix)| mix == 0.0) && saturation == 0 && brightness == 0) || base.a() == 0 {
+        return base;
+    }
+    let [r, g, b, alpha] = base.to_srgba_unmultiplied();
+    let rgb = [r, g, b].map(linear_srgb);
+    let luminance = linear_luminance(rgb);
+    let mut chroma = rgb.map(|channel| channel - luminance);
+    if let Some((color, mix)) = tint {
+        let tint = [color.r(), color.g(), color.b()].map(linear_srgb);
+        let tint_luminance = linear_luminance(tint);
+        let mix = mix.clamp(0.0, 1.0);
+        for (channel, tint) in chroma.iter_mut().zip(tint) {
+            *channel = *channel * (1.0 - mix) + (tint - tint_luminance) * mix;
+        }
+    }
+    chroma = chroma.map(|channel| channel * (1.0 + f32::from(saturation.clamp(-100, 100)) / 100.0));
+
+    const EPSILON: f32 = 216.0 / 24_389.0;
+    const KAPPA: f32 = 24_389.0 / 27.0;
+    let lightness = if luminance > EPSILON { 116.0 * luminance.cbrt() - 16.0 } else { KAPPA * luminance };
+    let amount = f32::from(brightness.clamp(-100, 100)) / 100.0;
+    let lightness = if amount < 0.0 { lightness * (1.0 + amount) } else { lightness + (100.0 - lightness) * amount };
+    let y = if lightness > 8.0 { ((lightness + 16.0) / 116.0).powi(3) } else { lightness / KAPPA };
+    // Reduce all channels' chroma equally when one channel would leave the gamut.
+    let scale = chroma.into_iter().fold(1.0_f32, |scale, channel| {
+        if channel < 0.0 {
+            scale.min(y / -channel)
+        } else if channel > 0.0 {
+            scale.min((1.0 - y) / channel)
+        } else {
+            scale
+        }
+    });
+    let [r, g, b] = chroma.map(|channel| srgb_byte(y + channel * scale));
+    Color32::from_rgba_unmultiplied(r, g, b, alpha)
 }
 
 /// `rgb`, mixed toward white just enough that `shown` of it reaches `floor` relative luminance;
