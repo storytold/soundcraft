@@ -906,15 +906,18 @@ fn gain_reduction_keeps_its_maximum_until_taken() {
     for gr in [1.0, 9.0, 2.0, f32::NAN] {
         let mut block = StripMeter { peak: [0.1, 0.1], peaks: vec![0.1], gain_reduction_db: gr, ..StripMeter::default() };
         block.insert_gain_reduction_db[2] = gr / 2.0;
+        block.insert_least_reduction_db = Some(block.insert_gain_reduction_db);
         block.insert_levels[2].after[1] = gr / 4.0;
         acc.accumulate(&block);
     }
     assert_eq!((acc.gain_reduction_db, acc.insert_gain_reduction_db[2], acc.insert_levels[2].after), (9.0, 4.5, [0.0, 2.25]));
+    assert_eq!(acc.insert_least_reduction_db.map(|least| least[2]), Some(0.5), "a gate that opened for one block");
     let mut taken = StripMeter::default();
     taken.copy_from(&acc);
     assert_eq!(taken, acc);
     acc.reset_levels();
     let empty = StripMeter::default();
+    assert_eq!(acc.insert_least_reduction_db, None);
     assert_eq!((acc.insert_gain_reduction_db, acc.insert_levels), (empty.insert_gain_reduction_db, empty.insert_levels));
     assert_eq!((acc.gain_reduction_db, acc.peak, acc.peaks.len()), (0.0, [0.0; 2], 1));
 }
