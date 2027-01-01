@@ -94,6 +94,7 @@ mod midi_quantize;
 mod midi_reference;
 mod midi_roll_focus;
 mod midi_scale;
+mod midi_scale_snap;
 mod midi_studio;
 mod midi_toolbar;
 mod midi_tools;
