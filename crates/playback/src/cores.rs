@@ -77,6 +77,8 @@ pub(crate) fn helpers_for(threads: usize, cores: usize) -> usize {
 
 /// Helper threads for a Mac with efficiency cores and `cores` others. With the audio thread they fill those: on 6 and 6,
 /// 200 tracks had no late block with 4 or 5 helpers and many with 6 to 10. The efficiency cores are left to the system.
+/// A Mac with 10 and 4 did not show that gain: 9 helpers were late about as often as 12, and no number was best for
+/// every song.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn helpers_beside_efficiency(cores: usize) -> usize {
     cores.saturating_sub(1).clamp(1, MOST_HELPERS)
