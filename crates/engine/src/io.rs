@@ -502,13 +502,16 @@ use bundle::BundleLimits;
 pub use bundle::{BUNDLE_EXTENSION, open_session_bytes, session_bundle};
 pub(crate) use import::RenderFolder;
 use import::soundtrack_name;
+pub(crate) use import::{
+    DecodedAudioUse, MAX_IMPORT_SAMPLES, Placed, at_rate, decode_whole, fits_whole, limit_within, new_track_format, place_decoded, response_at_rate,
+    stamp_at_rate, why_unconverted,
+};
 pub use import::{
     DecodedImport, ImportTo, LargeImport, PreparedMovie, add_source, decode_import, decode_import_into, frames_on_disk, import_audio_bytes,
-    load_sampler_bytes, prepare_movie, relink_videos,
+    load_sampler_bytes, prepare_movie, relink_videos, remaining_beside_disk, remaining_decoded_audio,
 };
 #[cfg(test)]
-pub(crate) use import::{ImportLimit, WHOLE_READS};
-pub(crate) use import::{MAX_IMPORT_SAMPLES, Placed, at_rate, fits_whole, new_track_format, place_decoded, response_at_rate, stamp_at_rate};
+pub(crate) use import::{ImportLimit, SessionAudioLimit, WHOLE_READS};
 #[cfg(any(unix, windows))]
 pub use import::{decode_into, decode_link};
 pub(crate) use in_memory::{InMemory, is_short, noted};
@@ -539,7 +542,8 @@ pub(crate) use render::{
 #[cfg(test)]
 pub(crate) use session::StreamThreshold;
 pub(crate) use session::{
-    SourceReader, backup_original, cut_short, followed_from, frames_to_save, linked, open_session_linked, save_session_warned, still_write_again,
+    Hold, SourceReader, backup_original, cut_short, followed_from, frames_to_save, linked, may_stream, open_session_linked, save_session_warned,
+    still_write_again,
 };
 pub use session::{changed_on_disk, follow_saved_copy, open_session, save_copy, save_session, save_session_copy, session_copy_preview};
 pub(crate) use session::{held_by, save_session_copy_to};
@@ -1390,10 +1394,13 @@ pub(crate) fn place_movie(e: &mut Engine, path: &str, movie: PreparedMovie, at: 
         return Err(EngineError::Io(format!("{path}: {verr}; no usable audio stream ({aerr})")));
     }
     // Nothing after this fails, so a file the soundtrack was converted to is kept as soon as its clip is placed.
-    let audio = movie.audio.and_then(|d| place_decoded(e, &soundtrack_name(path), d, Some(path), None, at)).map(|(placed, file)| {
-        file.keep();
-        placed
-    });
+    // The session may hold more by now than it did when the soundtrack was read: then it is left out, with the reason.
+    let audio = movie.audio.and_then(|d| d.fit_in(e.session()).and_then(|()| place_decoded(e, &soundtrack_name(path), d, Some(path), None, at))).map(
+        |(placed, file)| {
+            file.keep();
+            placed
+        },
+    );
     let info = match (movie.picture, &audio) {
         (Ok(info), _) => info,
         (Err(verr), Ok(a)) => {
