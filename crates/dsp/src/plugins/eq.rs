@@ -1,5 +1,6 @@
 //! Parametric equalizers: EQ 1-Band and EQ 7-Band (low cut, low shelf, three peaks, high shelf, high cut).
 
+use crate::analog_shape;
 use crate::biquad::{Biquad, Coeffs, FilterType, butterworth_qs};
 use crate::params::{Params, choice, lin, log, toggle};
 use crate::util::{Smoother, frames_in, is_silent, sane_channels, sane_sr};
@@ -117,7 +118,15 @@ pub static EQ7_VIEW: EqView = EqView { bands: &EQ7_BANDS, response: eq7_response
 
 const EQ1_TYPES: &[&str] = &["Peak", "Low Shelf", "High Shelf", "High Pass", "Low Pass", "Notch", "Band Pass"];
 
-static EQ1_PARAMS: [ParamInfo; 7] = [
+/// How the filters of EQ 1-Band are made: as in its first version, which a song saved with that one keeps, or with the
+/// shape of an analog filter up to 20 kHz and a slope for the cuts.
+const EQ1_SHAPES: &[&str] = &["Original", "Analog"];
+/// A notch with a Q is this much narrower than the filter of that Q.
+const NOTCH_Q: f32 = 1.558;
+
+/// The parameters from `input_gain` on came later: a session saved without them gets their defaults, which leave its sound
+/// as it was. What a new EQ starts with instead is in [`EQ1_START`].
+static EQ1_PARAMS: [ParamInfo; 9] = [
     choice("type", "Type", EQ1_TYPES, 0),
     log("freq", "Freq", 20.0, 20000.0, 1000.0, Unit::Hz),
     lin("gain", "Gain", -24.0, 24.0, 0.0, Unit::Db),
@@ -125,7 +134,16 @@ static EQ1_PARAMS: [ParamInfo; 7] = [
     lin("output_gain", "Output", -24.0, 24.0, 0.0, Unit::Db),
     lin("input_gain", "Input", -24.0, 24.0, 0.0, Unit::Db),
     toggle("invert", "Phase Invert", false),
+    choice("slope", "Slope", SLOPES, 1),
+    // Automation would only switch between two sounds of one setting.
+    ParamInfo { automatable: false, ..choice("shape", "Filter Shape", EQ1_SHAPES, 0) },
 ];
+
+/// The filters EQ 1-Band runs one after the other at most.
+const EQ1_SECTIONS: usize = 2 * 2;
+
+/// What a new EQ 1-Band starts with where that isn't the default.
+pub(crate) const EQ1_START: &[(&str, f32)] = &[("shape", 1.0)];
 
 pub static EQ1_INFO: PluginInfo = PluginInfo {
     id: "eq_1band",
@@ -144,6 +162,8 @@ static EQ1_BANDS: [EqBand; 1] = [EqBand {
     gain: Some("gain"),
     q: Some("q"),
     gain_when: Some(ChoiceIs { param: "type", any_of: &[0, 1, 2] }),
+    slope: Some("slope"),
+    slope_for_q: &[ChoiceIs { param: "type", any_of: &[3, 4] }, ChoiceIs { param: "shape", any_of: &[1] }],
     ..EqBand::NONE
 }];
 
@@ -202,7 +222,7 @@ fn design_eq7(v: &[f32], sr: f32) -> [Coeffs; 9] {
     c
 }
 
-fn design_eq1(v: &[f32], sr: f32) -> [Coeffs; 1] {
+fn design_eq1(v: &[f32], sr: f32) -> [Coeffs; EQ1_SECTIONS] {
     let kind = match val(v, 0).round() as usize {
         1 => FilterType::LowShelf,
         2 => FilterType::HighShelf,
@@ -213,10 +233,52 @@ fn design_eq1(v: &[f32], sr: f32) -> [Coeffs; 1] {
         _ => FilterType::Peak,
     };
     let g = val(v, 2);
+    let mut c = [Coeffs::IDENTITY; EQ1_SECTIONS];
     if kind == FilterType::Peak && g.abs() < 1e-4 {
-        return [Coeffs::IDENTITY];
+        return c;
     }
-    [Coeffs::design(kind, val(v, 1), val(v, 3), g, sr)]
+    if val(v, 8) >= 0.5 {
+        return analog_eq1(kind, v, sr);
+    }
+    c[0] = Coeffs::design(kind, val(v, 1), val(v, 3), g, sr);
+    c
+}
+
+/// The Q a peak of this gain gets for the Q it is set to: past 6 dB it widens with the gain, less so the narrower it is set,
+/// so a strong boost or cut stays broad and the highest Q stays as narrow as it is.
+fn peak_q(q: f32, gain_db: f32) -> f32 {
+    let g = gain_db.abs();
+    if g <= 6.0 {
+        return q;
+    }
+    let wider = 10f32.powf(-g / 40.0).max(10f32.powf(-0.092 * (g - 6.0)));
+    (q * wider.max(q / 10.0)).max(0.1)
+}
+
+/// EQ 1-Band's filter of this kind with the shape of an analog one.
+fn analog_eq1(kind: FilterType, v: &[f32], sr: f32) -> [Coeffs; EQ1_SECTIONS] {
+    let (freq, gain, q) = (val(v, 1), val(v, 2), val(v, 3));
+    let none = [Coeffs::IDENTITY; 2];
+    let one = |kind, q| analog_shape::design(kind, freq, q, gain, sr);
+    let [[a, b], [c, d]] = match kind {
+        FilterType::HighPass | FilterType::LowPass => {
+            let first = if kind == FilterType::HighPass { FilterType::HighPass1 } else { FilterType::LowPass1 };
+            match val(v, 7).round() as usize {
+                0 => [one(first, 1.0), none],
+                2 => [one(first, 1.0), one(kind, 1.0)],
+                3 => {
+                    let [q1, q2] = [0.541_196_1, 1.306_563];
+                    [one(kind, q1), one(kind, q2)]
+                }
+                _ => [one(kind, std::f32::consts::FRAC_1_SQRT_2), none],
+            }
+        }
+        FilterType::Notch => [one(kind, q * NOTCH_Q), none],
+        FilterType::LowShelf | FilterType::HighShelf if gain.abs() < 1e-4 => [none; 2],
+        FilterType::Peak => [one(kind, peak_q(q, gain)), none],
+        _ => [one(kind, q), none],
+    };
+    [a, b, c, d]
 }
 
 /// Frames between two looks at the settings that are on their way.
@@ -267,7 +329,7 @@ pub struct Eq<const S: usize> {
 /// EQ 7-Band.
 pub type Eq7 = Eq<9>;
 /// EQ 1-Band.
-pub type Eq1 = Eq<1>;
+pub type Eq1 = Eq<EQ1_SECTIONS>;
 
 impl Eq7 {
     pub fn new() -> Self {
@@ -529,6 +591,50 @@ mod tests {
     use super::*;
     use crate::plugins::rest_tests::rests_like_the_full_render;
     use crate::util::Rng;
+
+    /// A session saved before `slope` and `shape` has neither: its EQ is the one filter it was, to the last bit.
+    #[test]
+    fn an_eq_1_band_saved_without_a_shape_keeps_its_sound() {
+        let kinds = [
+            FilterType::Peak,
+            FilterType::LowShelf,
+            FilterType::HighShelf,
+            FilterType::HighPass,
+            FilterType::LowPass,
+            FilterType::Notch,
+            FilterType::BandPass,
+        ];
+        let mut rng = Rng::new(7);
+        let x: Vec<f32> = (0..4800).map(|_| rng.bipolar() * 0.5).collect();
+        for (choice, kind) in kinds.into_iter().enumerate() {
+            let mut eq = Eq1::new();
+            for (id, v) in [("type", choice as f32), ("freq", 7000.0), ("gain", 9.0), ("q", 3.0)] {
+                assert!(eq.set_param(id, v));
+            }
+            eq.prepare(48_000.0, 512, 1);
+            let mut io = [x.clone()];
+            eq.process(&mut io, x.len());
+            let mut want = x.clone();
+            Biquad::design(kind, 7000.0, 3.0, 9.0, 48_000.0).process_block(&mut want);
+            assert!(io[0] == want, "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn a_strong_peak_is_wider_than_its_q_and_its_cut_mirrors_it() {
+        // An octave below the peak, where a wider one reaches further.
+        let side = |shape: f32, gain: f32, q: f32| eq1_response(&[("shape", shape), ("gain", gain), ("q", q)], &[500.0], 48_000.0)[0];
+        assert!((side(1.0, 6.0, 1.0) - side(0.0, 6.0, 1.0)).abs() < 0.1, "up to 6 dB the Q is as set");
+        assert!(side(1.0, 12.0, 1.0) > side(0.0, 12.0, 1.0) + 1.0);
+        assert!((side(1.0, 12.0, 1.0) + side(1.0, -12.0, 1.0)).abs() < 0.01);
+        assert!((side(1.0, 12.0, 10.0) - side(0.0, 12.0, 10.0)).abs() < 0.1, "the highest Q stays as narrow");
+        // Turning either knob never makes the filter jump or turn back.
+        for g in 0..240 {
+            let g = g as f32 * 0.1;
+            assert!((peak_q(1.0, g + 0.1) - peak_q(1.0, g)).abs() < 0.05, "{g} dB");
+            assert!((1..100).all(|q| peak_q(q as f32 * 0.1 + 0.1, g) >= peak_q(q as f32 * 0.1, g)), "{g} dB");
+        }
+    }
 
     /// The render as first written: every section for every sample.
     fn every_section<const S: usize>(eq: &mut Eq<S>, io: &mut [Vec<f32>], frames: usize) {
