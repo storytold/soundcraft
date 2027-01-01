@@ -34,7 +34,7 @@ fn install_fixture_now() {
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("engine-clap-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    install::build_and_copy(&manifest, &target, lib, &dir.join("Fixture.clap"));
+    install::build_and_copy(&manifest, &target, lib, &dir.join("Fixture.clap"), &[]);
     assert_eq!(soundcraft_clap_host::add_search_dir(&dir), 12);
 }
 

@@ -26,6 +26,10 @@ pub fn fixture_dir() -> &'static Path {
             PathBuf::from,
         );
         let target = tmp.join("clap-fixture-target");
+        // The fixture publishes its call counters into this folder of the build's private target
+        // area (not the shared system temp folder); it takes the path at compile time.
+        let counters = tmp.join("clap-fixture-counters");
+        std::fs::create_dir_all(&counters).expect("create the counters folder");
         let lib = if cfg!(target_os = "macos") {
             "libclap_fixture.dylib"
         } else if cfg!(windows) {
@@ -44,7 +48,7 @@ pub fn fixture_dir() -> &'static Path {
             std::fs::create_dir_all(dir.join("vendor")).unwrap();
             dir.join("vendor/Fixture.clap")
         };
-        install::build_and_copy(&manifest, &target, lib, &destination);
+        install::build_and_copy(&manifest, &target, lib, &destination, &[("SOUNDCRAFT_FIXTURE_COUNTERS_DIR", &counters)]);
         assert_eq!(soundcraft_clap_host::add_search_dir(&dir), 12);
         dir
     })
