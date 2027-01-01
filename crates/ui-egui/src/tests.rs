@@ -323,6 +323,31 @@ fn resuming_after_the_insertion_followed_the_pause_still_loops() {
 }
 
 #[test]
+fn locating_inside_a_new_selection_resumes_that_selection() {
+    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    app.run("options.loop_playback", json!({"value": true})).unwrap();
+    app.run("edit.select", json!({"start": 0, "end": 96_000})).unwrap();
+    app.run("transport.play", json!({})).unwrap();
+    app.handle_transport(0.25);
+    app.run("transport.toggle", json!({})).unwrap();
+    app.handle_transport(0.0);
+    assert!(app.engine.is_paused());
+    // Select All changes the selection without ending the pause; a locate inside it keeps it.
+    app.run("edit.select_all", json!({})).unwrap();
+    let all = app.engine.session().edit.selection;
+    assert!(all.end > 480_000, "the demo session is longer than the locate point");
+    app.run("transport.locate", json!({"at": 480_000})).unwrap();
+    app.handle_transport(0.0);
+    assert!(app.engine.is_paused());
+    assert_eq!(app.engine.session().edit.selection, all);
+    app.run("transport.toggle", json!({})).unwrap();
+    app.handle_transport(0.0);
+    assert!(app.is_playing());
+    assert_eq!(app.play_loop, Some(all), "the resume loops the selection, not the range kept at Pause");
+    assert_eq!(app.position(), 480_000);
+}
+
+#[test]
 fn resuming_past_the_loop_end_keeps_the_paused_position() {
     let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
     app.run("options.loop_playback", json!({"value": true})).unwrap();

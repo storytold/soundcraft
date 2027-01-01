@@ -561,6 +561,9 @@ impl SoundApp {
                             self.paused_play_range = None;
                         } else {
                             self.engine.transport.paused_selection = Some(sel);
+                            // The pause now belongs to this selection, so a resume plays it, not
+                            // the range kept at the earlier Pause.
+                            self.paused_play_range = Some(sel);
                         }
                     }
                 }
