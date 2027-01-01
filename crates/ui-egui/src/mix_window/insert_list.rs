@@ -245,7 +245,7 @@ pub(crate) fn insert_list(app: &mut SoundApp, ui: &mut Ui, track: &Track, place:
         let in_view = (0..per * place.cols as isize).contains(&at);
         // Empty but finite: a menu opened from a hidden slot is placed by this.
         ui.set_clip_rect(if in_view { clip } else { Rect::from_min_max(clip.min, clip.min - vec2(1.0, 1.0)) });
-        insert_slot(app, &mut ui, track, slot, cell(at), place.background);
+        insert_slot(app, &mut ui, track, slot, cell(at));
         let ids = [("ins", track.id.0, slot), ("ins-dot", track.id.0, slot)].map(|id| ui.scope_id().with(id));
         if let Some(id) = ui.memory(|m| m.focused()).filter(|id| ids.contains(id)) {
             focus = Some((id, slot));

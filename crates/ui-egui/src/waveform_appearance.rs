@@ -442,7 +442,7 @@ impl WaveformAppearance {
     }
 }
 
-fn adjust_toggle(current: &mut bool, default: bool, value: Option<&serde_json::Value>) -> Result<serde_json::Value, String> {
+pub(crate) fn adjust_toggle(current: &mut bool, default: bool, value: Option<&serde_json::Value>) -> Result<serde_json::Value, String> {
     if let Some(on) = toggle_value(value, default)? {
         *current = on;
     }

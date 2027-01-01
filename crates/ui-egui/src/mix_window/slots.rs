@@ -33,7 +33,7 @@ pub(crate) fn instrument_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, r:
     let color = if enabled { t.text } else { t.text_dim };
     match held.as_deref().or(shown) {
         Some(name) => used_slot(ui.painter(), r, faces, Mark::Dot, name, color, None),
-        None => empty_slot(ui, r, enabled && resp.hovered(), Mark::Dot, None),
+        None => empty_slot(ui, r, enabled && resp.hovered(), Mark::Dot, app.surface_brightness().empty_slots),
     }
     if !enabled {
         egui::Popup::close_id(ui.ctx(), egui::Popup::default_response_id(&resp));
@@ -184,8 +184,8 @@ fn draw_mark(p: &egui::Painter, r: Rect, mark: Mark, color: Color32) {
     }
 }
 
-pub(crate) fn empty_slot_fill(base: Color32, background: Option<Color32>) -> Color32 {
-    background.map_or(base, |background| base.lerp_to_gamma(background, 0.65))
+pub(crate) fn empty_slot_fill(base: Color32, brightness: i8) -> Color32 {
+    crate::look::shade_surface(base, brightness)
 }
 
 /// Marks a Ui whose slots sit on the Edit window's track columns, which have a ground of their own.
@@ -201,17 +201,17 @@ pub(super) fn in_edit_column(ui: &Ui) -> bool {
     ui.stack().iter().any(|s| s.tags().contains(EDIT_COLUMN))
 }
 
-pub(super) fn empty_slot(ui: &Ui, r: Rect, hovered: bool, mark: Mark, background: Option<Color32>) {
+pub(super) fn empty_slot(ui: &Ui, r: Rect, hovered: bool, mark: Mark, brightness: i8) {
     let t = Tokens::current();
     let (fill, plain, letter) = if in_edit_column(ui) {
         (t.column_slot, t.column_mark, t.column_text)
     } else {
         (t.slot_empty, t.slot_mark, t.slot_mark.lerp_to_gamma(t.text, 0.55))
     };
-    let fill = empty_slot_fill(fill, background);
+    let fill = empty_slot_fill(fill, brightness);
     let fill = if hovered { shade(fill, 0.06) } else { fill };
     let ink = if matches!(mark, Mark::Send { letter: Some(_), .. }) { letter } else { plain };
-    let ink = if background.is_some() { crate::waveform_appearance::ensure_contrast(ink, fill) } else { ink };
+    let ink = if brightness != 0 { crate::waveform_appearance::ensure_contrast(ink, fill) } else { ink };
     ui.painter().rect_filled(r, 2.0, fill);
     draw_mark(ui.painter(), r, mark, ink);
 }
@@ -259,7 +259,7 @@ pub(super) fn level_icon(r: Rect) -> Rect {
 /// that window when it shows this slot; Shift-click keeps an extra window. With the keys in
 /// [modifiers::BYPASS] a click, a drag or Enter bypasses plugins instead. A plain click on its dot or
 /// a right-click opens the plugin list.
-pub(crate) fn insert_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, slot: usize, r: Rect, background: Option<Color32>) {
+pub(crate) fn insert_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, slot: usize, r: Rect) {
     let t = Tokens::current();
     let id = track.id;
     let ins = track.mixer.inserts.get(slot).cloned().flatten();
@@ -281,11 +281,11 @@ pub(crate) fn insert_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, slot: 
     });
     let mut dot_face = t.slot_face;
     match &ins {
-        None => empty_slot(ui, r, enabled && resp.hovered(), Mark::Dot, background),
+        None => empty_slot(ui, r, enabled && resp.hovered(), Mark::Dot, app.surface_brightness().empty_slots),
         Some(i) => {
             let faces = if i.bypass || held.is_some() { t.slot_bypassed } else { t.slot_face }.map(|f| dimmed(f, t.slot_empty, enabled));
             let color = if enabled { t.text } else { t.text_dim };
-            let (faces, color) = if enabled && i.active && !i.bypass {
+            let (faces, color) = if enabled && i.active && !i.bypass && held.is_none() {
                 brighten_active_slot(faces, color, app.surface_brightness().active_slots)
             } else {
                 (faces, color)

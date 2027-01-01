@@ -43,6 +43,7 @@ pub struct ThemeAdjustments {
     transport_display: Option<[u8; 3]>,
     track_palette: Option<DisplayPalette>,
     transport_palette: Option<DisplayPalette>,
+    apply_active_brightness_to_tcp: bool,
     dark_surfaces: SurfaceBrightness,
     light_surfaces: SurfaceBrightness,
 }
@@ -52,6 +53,7 @@ pub struct ThemeAdjustments {
 pub(crate) struct SurfaceBrightness {
     pub(crate) inserts: i8,
     pub(crate) active_slots: i8,
+    pub(crate) empty_slots: i8,
     pub(crate) ruler: i8,
     pub(crate) tcp: i8,
     pub(crate) toolbar: i8,
@@ -151,6 +153,7 @@ impl Default for ThemeAdjustments {
             transport_display: None,
             track_palette: None,
             transport_palette: None,
+            apply_active_brightness_to_tcp: false,
             dark_surfaces: SurfaceBrightness::default(),
             light_surfaces: SurfaceBrightness::default(),
         }
@@ -183,6 +186,10 @@ impl ThemeAdjustments {
 impl SoundApp {
     pub(crate) fn surface_brightness(&self) -> SurfaceBrightness {
         self.ui.theme_adjustments.surfaces(chosen(self))
+    }
+
+    pub(crate) fn tcp_control_brightness(&self) -> i8 {
+        if self.ui.theme_adjustments.apply_active_brightness_to_tcp { self.surface_brightness().active_slots } else { 0 }
     }
 
     pub(crate) fn insert_send_background(&self, base: Color32, tint: Color32) -> Color32 {
@@ -237,6 +244,8 @@ pub(crate) fn adjustment(app: &mut SoundApp, setting: &str, value: Option<&Value
         "insert_tint" => adjust_percent(&mut adjustments.insert_tint, defaults.insert_tint, 0..=100, value),
         "inserts_brightness" => adjust_percent(&mut adjustments.surfaces_mut(mode).inserts, 0, -100..=100, value),
         "active_slot_brightness" => adjust_percent(&mut adjustments.surfaces_mut(mode).active_slots, 0, -100..=100, value),
+        "empty_slot_brightness" => adjust_percent(&mut adjustments.surfaces_mut(mode).empty_slots, 0, -100..=100, value),
+        "apply_active_brightness_to_tcp" => crate::waveform_appearance::adjust_toggle(&mut adjustments.apply_active_brightness_to_tcp, false, value),
         "ruler_brightness" => adjust_percent(&mut adjustments.surfaces_mut(mode).ruler, 0, -100..=100, value),
         "tcp_background_brightness" => adjust_percent(&mut adjustments.surfaces_mut(mode).tcp, 0, -100..=100, value),
         "toolbar_background_brightness" => adjust_percent(&mut adjustments.surfaces_mut(mode).toolbar, 0, -100..=100, value),
@@ -682,7 +691,7 @@ pub(crate) fn params_doc(id: &str) -> Option<&'static str> {
             "\"light_clip_inversion\"|\"selection_strength\"|\"insert_tint\"|\"toolbar_hue\"|\"toolbar_saturation\"|\"toolbar_lightness\"|",
             "\"toolbar_contrast\"|\"tcp_hue\"|\"tcp_saturation\"|\"tcp_lightness\"|\"tcp_contrast\"|",
             "\"inserts_brightness\"|\"active_slot_brightness\"|\"ruler_brightness\"|\"tcp_background_brightness\"|\"toolbar_background_brightness\", ",
-            "Additional settings: custom_appearance, timeline_saturation, grid_color, grid_layer (above_clips, behind_waveforms, behind_clips), ",
+            "Additional settings: empty_slot_brightness, apply_active_brightness_to_tcp, custom_appearance, timeline_saturation, grid_color, grid_layer (above_clips, behind_waveforms, behind_clips), ",
             "hide_grid_over_waveform (legacy), original_rendering, waveform_thickness. ",
             "Renderer and navigation: pixel_coverage, gpu_pixel_coverage, smooth_envelope (bool), peak_window (1..6 px), ",
             "zoom_granularity and scroll_granularity (smooth or stepped). ",

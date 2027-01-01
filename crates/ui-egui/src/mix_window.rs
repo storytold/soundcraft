@@ -976,7 +976,7 @@ pub(crate) fn instrument_row(app: &mut SoundApp, ui: &mut Ui, track: &Track, r: 
         Some(k) => {
             // `new_child` doesn't advance the parent's cursor, unlike `push_id`.
             let mut child = ui.new_child(egui::UiBuilder::new().id_salt("instrument-row").max_rect(r));
-            insert_slot(app, &mut child, track, k, r, None);
+            insert_slot(app, &mut child, track, k, r);
         }
         None => return false,
     }
@@ -1034,7 +1034,6 @@ fn slot_sections(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, mut y: f32)
     let StripCtx { track, narrow, x0, inner_w, .. } = *cx;
     let t = Tokens::current();
     let fill = app.insert_send_background(t.strip_section, crate::theme::rgb(track.color));
-    let background = (fill != t.strip_section).then_some(fill);
     let ink = if fill == t.strip_section { t.section_label } else { t.text_on(fill) };
     if cx.list.rows > 0 {
         y = insert_list_section(app, ui, cx, y);
@@ -1055,9 +1054,9 @@ fn slot_sections(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, mut y: f32)
         for k in 0..5 {
             let sr = Rect::from_min_size(pos2(x0 + 2.0, sec.min.y + 15.0 + k as f32 * 17.0), vec2(inner_w - 4.0, 15.0));
             if is_send {
-                send_slot(app, ui, track, off + k, sr, background);
+                send_slot(app, ui, track, off + k, sr);
             } else {
-                insert_slot(app, ui, track, off + k, sr, background);
+                insert_slot(app, ui, track, off + k, sr);
             }
         }
     }

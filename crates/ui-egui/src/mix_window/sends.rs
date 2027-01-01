@@ -55,7 +55,7 @@ const LETTER_WIDTH: f32 = 10.5;
 /// Draw one send slot: the letter picks a destination or removes the send, while the name and
 /// level icon open or edit the send level. Cmd-click (Mac) or Ctrl-click (Windows) anywhere on a
 /// used slot toggles that send's mute.
-pub(crate) fn send_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, slot: usize, r: Rect, background: Option<Color32>) {
+pub(crate) fn send_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, slot: usize, r: Rect) {
     let t = Tokens::current();
     let id = track.id;
     let enabled = ui.is_enabled() && !track.inactive;
@@ -101,8 +101,8 @@ pub(crate) fn send_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, slot: us
             // A send that cannot be used keeps its mute colour, dimmed.
             let faces = t.slot_face.map(|f| dimmed(f, t.slot_empty, enabled));
             let color = dimmed(if muted { t.muted_send } else { t.text }, t.text_dim, enabled);
-            let (faces, color) =
-                if enabled && !muted { brighten_active_slot(faces, color, app.surface_brightness().active_slots) } else { (faces, color) };
+            // Mute has its own mark and ink. Keep them while letting the common slot face follow brightness.
+            let (faces, color) = if enabled { brighten_active_slot(faces, color, app.surface_brightness().active_slots) } else { (faces, color) };
             used_slot(ui.painter(), r, faces, mark, &name, color, Some(level));
             let shown = app.ui.send_window == Some((id, slot));
             let level_sense = if enabled { Sense::click_and_drag() } else { Sense::hover() };
@@ -164,7 +164,7 @@ pub(crate) fn send_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, slot: us
                 level_resp.context_menu(|ui| send_options_menu(app, ui, id, slot, s, shown_db));
             }
         }
-        None => empty_slot(ui, r, enabled && ui.rect_contains_pointer(r), mark, background),
+        None => empty_slot(ui, r, enabled && ui.rect_contains_pointer(r), mark, app.surface_brightness().empty_slots),
     }
     if !enabled {
         return;
@@ -1448,7 +1448,7 @@ mod tests {
                 }
                 let track = app.engine.session().track(*kick).cloned().unwrap();
                 let r = Rect::from_min_size(ui.max_rect().min + vec2(20.0, 20.0), vec2(120.0, 24.0));
-                send_slot(app, ui, &track, 0, r, None);
+                send_slot(app, ui, &track, 0, r);
             },
             (app, kick),
         );
@@ -1496,7 +1496,7 @@ mod tests {
                 }
                 let track = app.engine.session().track(*kick).cloned().unwrap();
                 let r = Rect::from_min_size(ui.max_rect().min + vec2(20.0, 20.0), vec2(120.0, 24.0));
-                send_slot(app, ui, &track, 0, r, None);
+                send_slot(app, ui, &track, 0, r);
             },
             (app, kick),
         );
@@ -1715,7 +1715,7 @@ mod tests {
                     }
                     let track = app.engine.session().track(*id).cloned().unwrap();
                     let r = Rect::from_min_size(ui.max_rect().min + vec2(20.0, 20.0), vec2(120.0, 24.0));
-                    send_slot(app, ui, &track, 0, r, None);
+                    send_slot(app, ui, &track, 0, r);
                 },
                 (app, id),
             );

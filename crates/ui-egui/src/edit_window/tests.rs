@@ -362,9 +362,9 @@ fn a_lane_without_automation_runs_at_the_value_of_its_control() {
 fn track_header_selectors_have_accessible_names() {
     let mut h = Harness::builder().with_context_setup(|ctx| crate::fonts::install(ctx, true)).build_ui(|ui| {
         let view = Rect::from_min_size(Pos2::ZERO, vec2(60.0, 17.0));
-        super::header_selector(ui, view, egui::Id::unique("test-view"), "Waveform", Color32::WHITE, true, "Track view");
+        super::header_selector(ui, view, egui::Id::unique("test-view"), "Waveform", Color32::WHITE, true, "Track view", 0);
         let mode = Rect::from_min_size(pos2(0.0, 20.0), vec2(60.0, 17.0));
-        super::header_selector(ui, mode, egui::Id::unique("test-mode"), "Read", Color32::WHITE, true, "Automation mode");
+        super::header_selector(ui, mode, egui::Id::unique("test-mode"), "Read", Color32::WHITE, true, "Automation mode", 0);
     });
     h.run();
     assert!(h.query_by_role_and_label(Role::ComboBox, "Track view").is_some());

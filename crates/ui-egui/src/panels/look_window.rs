@@ -220,12 +220,14 @@ fn basic_settings(app: &mut SoundApp, ui: &mut egui::Ui) {
     ui.heading(text("Mixer"));
     egui::Grid::new("basic_mixer").num_columns(3).spacing(vec2(12.0, 6.0)).show(ui, |ui| {
         adjustment_row(app, ui, "insert_tint", "Inserts and Sends background tint");
+        adjustment_row(app, ui, "inserts_brightness", "Inserts and Sends background brightness");
         adjustment_row(app, ui, "active_slot_brightness", "Active insert and send brightness");
+        adjustment_row(app, ui, "apply_active_brightness_to_tcp", "Apply active slot brightness to TCP controls");
+        adjustment_row(app, ui, "empty_slot_brightness", "Empty insert and send brightness");
     });
     ui.separator();
     ui.heading(text("Backgrounds"));
     egui::Grid::new("basic_backgrounds").num_columns(3).max_col_width(184.0).spacing(vec2(12.0, 6.0)).show(ui, |ui| {
-        adjustment_row(app, ui, "inserts_brightness", "Inserts and Sends brightness");
         adjustment_row(app, ui, "ruler_brightness", "Ruler brightness");
         adjustment_row(app, ui, "tcp_background_brightness", "Track panel brightness");
         adjustment_row(app, ui, "toolbar_background_brightness", "Transport and toolbar brightness");
