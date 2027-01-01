@@ -311,15 +311,23 @@ fn selection(params: &Value, count: usize) -> Result<HashSet<usize>> {
 
 /// How many f32 samples an imported file keeps in memory; `None` for one too long to import. One
 /// `converted` to the song's rate is held whole.
-fn held_cost(src: &soundcraft_model::Source, converted: bool) -> Option<u64> {
+fn held_cost(frames: u64, channels: u16, converted: bool) -> Option<u64> {
+    #[cfg(any(unix, windows))]
+    if !converted {
+        return crate::io::managed::linked_cost(frames, channels);
+    }
+    #[cfg(not(any(unix, windows)))]
+    let _ = converted;
+    frames.checked_mul(u64::from(channels))
+}
+
+fn held_source_cost(src: &soundcraft_model::Source, converted: bool) -> Option<u64> {
     #[cfg(any(unix, windows))]
     if !converted {
         let cost = if src.media_identity.is_some() { crate::io::managed::linked_cost } else { crate::io::managed::wav_cost };
         return cost(src.frames, src.channels);
     }
-    #[cfg(not(any(unix, windows)))]
-    let _ = converted;
-    src.frames.checked_mul(u64::from(src.channels))
+    held_cost(src.frames, src.channels, converted)
 }
 
 /// Builds and checks the selected tracks of a plan and returns them with the step that reads the
@@ -368,7 +376,7 @@ fn external(engine: &Engine, plan_value: &Value, params: &Value) -> Result<(Impo
         }
         // A WAV that isn't there takes no memory.
         let away = missing.contains(&src.path) && !crate::io::is_there(Path::new(&src.path));
-        let cost = if away { Some(0) } else { held_cost(src, converted) };
+        let cost = if away { Some(0) } else { held_source_cost(src, converted) };
         held_samples = cost
             .and_then(|cost| held_samples.checked_add(cost))
             .filter(|n| *n <= crate::io::MAX_IMPORT_SAMPLES as u64)
