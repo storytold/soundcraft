@@ -868,6 +868,20 @@ mod tests {
     }
 
     #[test]
+    fn grid_layer_migrates_legacy_hide_flag_and_round_trips_new_modes() {
+        use serde_json::json;
+
+        for (hide, expected) in [(true, GridLayer::BehindWaveforms), (false, GridLayer::AboveClips)] {
+            let mut appearance: WaveformAppearance = serde_json::from_value(json!({"values": {"hide_grid_over_waveform": hide}})).unwrap();
+            assert_eq!(appearance.values.grid_layer(), expected);
+            appearance.adjust("grid_layer", Some(&json!("behind_clips")), false, craft_theme::Mode::Dark).unwrap();
+            let saved = serde_json::to_value(appearance).unwrap();
+            let reloaded: WaveformAppearance = serde_json::from_value(saved).unwrap();
+            assert_eq!(reloaded.values.grid_layer(), GridLayer::BehindClips);
+        }
+    }
+
+    #[test]
     fn imported_grid_opacity_uses_the_same_minimum_as_the_command() {
         use serde_json::json;
 

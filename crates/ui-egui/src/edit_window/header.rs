@@ -1071,7 +1071,7 @@ fn column_ui(ui: &mut Ui, col: &str, r: Rect) -> Ui {
 }
 
 /// One optional Edit-window column for a track (I/O, inserts, sends, comments).
-pub(super) fn header_column(app: &mut SoundApp, ui: &mut Ui, track: &Track, col: &str, r: Rect, head_bg: Color32) {
+pub(super) fn header_column(app: &mut SoundApp, ui: &mut Ui, track: &Track, col: &str, r: Rect) {
     match col {
         // A basic folder has no audio path yet: no I/O, instrument, inserts or sends to show.
         "io" | "instruments" | "inserts_ae" | "inserts_fj" | "sends_ae" | "sends_fj" if track.kind == TrackKind::BasicFolder => {
@@ -1079,7 +1079,7 @@ pub(super) fn header_column(app: &mut SoundApp, ui: &mut Ui, track: &Track, col:
         }
         "io" => io_column(app, ui, track, r),
         "comments" => comments_column(app, ui, track, r),
-        _ => plugin_column(app, ui, track, col, r, head_bg),
+        _ => plugin_column(app, ui, track, col, r),
     }
 }
 
@@ -1661,9 +1661,9 @@ fn slot_rows(height: f32) -> usize {
 /// A track's inserts as one scrolling list over its `cols` insert columns, `r`: as many rows as the track is tall, but
 /// no more than the columns need together to show every slot, or on tracks too short for three rows, rows of five
 /// squares, again no more than the columns need.
-pub(super) fn insert_list_columns(app: &mut SoundApp, ui: &mut Ui, track: &Track, cols: usize, r: Rect, head_bg: Color32) {
+pub(super) fn insert_list_columns(app: &mut SoundApp, ui: &mut Ui, track: &Track, cols: usize, r: Rect) {
     let t = Tokens::current();
-    let tint = head_bg.lerp_to_gamma(crate::theme::rgb(track.color), 0.65);
+    let tint = crate::theme::rgb(track.color);
     let fill = app.insert_send_background(t.column_bg, tint);
     let background = (fill != t.column_bg).then_some(fill);
     ui.painter().rect_filled(r, 0.0, fill);
@@ -1690,12 +1690,12 @@ pub(super) fn insert_list_columns(app: &mut SoundApp, ui: &mut Ui, track: &Track
 
 /// Inserts, sends or the instrument, laid out as Pro Tools does: 15-point cells every 18 points
 /// on a neutral well, or on tracks too short for three of them, a row of squares.
-fn plugin_column(app: &mut SoundApp, ui: &mut Ui, track: &Track, col: &str, r: Rect, head_bg: Color32) {
+fn plugin_column(app: &mut SoundApp, ui: &mut Ui, track: &Track, col: &str, r: Rect) {
     let t = Tokens::current();
     let fill = if col == "instruments" {
         crate::look::shade_surface(t.column_bg, app.surface_brightness().tcp)
     } else {
-        let tint = head_bg.lerp_to_gamma(crate::theme::rgb(track.color), 0.65);
+        let tint = crate::theme::rgb(track.color);
         app.insert_send_background(t.column_bg, tint)
     };
     ui.painter().rect_filled(r, 0.0, fill);

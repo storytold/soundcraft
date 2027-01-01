@@ -301,7 +301,7 @@ pub(super) fn scroll_and_zoom(app: &mut SoundApp, ui: &Ui, area: Rect, tl: Rect)
         let mut wheel = WheelFrame::default();
         let mut in_touch = was_in_touch;
         for e in &i.events {
-            if let egui::Event::MouseWheel { phase, modifiers, source, unit, delta } = e {
+            if let egui::Event::MouseWheel { phase, modifiers, source, unit, delta, .. } = e {
                 if coarse && *source != egui::MouseWheelSource::Momentum {
                     let points = if modifiers.alt || modifiers.ctrl || modifiers.command {
                         egui::Vec2::ZERO

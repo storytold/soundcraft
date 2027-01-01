@@ -682,7 +682,7 @@ pub(super) fn draw_clip(cl: &ClipLane<'_>, clip: &Clip, cut: ClipCut, dim: bool,
                 body = values.clip(false).body(normal_body).lerp_to_gamma(body, mix);
             }
             let selection_polarity = selected && (!clip.muted || strength < 100 || wave_tint > 0.0);
-            let fixed_polarity = light_inversion || selection_polarity || colors.minimum_contrast();
+            let fixed_polarity = light_inversion || selection_polarity || (!clip.muted && colors.minimum_contrast());
             let light_ink = if light_inversion { selected } else { !selected && !crate::theme::is_light() };
             wave = if light_inversion || clip.muted { colors.preset_wave(wave) } else { colors.raw_wave(wave, color) };
             if wave_tint > 0.0 {

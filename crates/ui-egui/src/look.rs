@@ -794,12 +794,20 @@ fn colors(app: &SoundApp) -> Value {
     json!({"mode": mode_id(chosen(app)), "sections": sections})
 }
 
+/// The manual grid override is shared by both editors. A preset's own palette stays the reset baseline.
+pub(crate) fn grid_color_override(app: &SoundApp, mode: Mode) -> Option<Color32> {
+    let original = taken_from(app).and_then(|preset| preset.look.color(mode, ColorToken::OverlayGrid));
+    app.ui.custom_look.color(mode, ColorToken::OverlayGrid).filter(|color| Some(*color) != original)
+}
+
 fn set_color(app: &mut SoundApp, p: &Value) -> Result<Value, String> {
     let path = p.get("token").and_then(Value::as_str).ok_or("ui.theme.color needs a `token`, such as \"surface.panel\"")?;
     let token = editable_token(path).ok_or_else(|| format!("`{path}` is not a colour the look can change; ui.theme.colors lists them"))?;
     let mode = mode_param(p)?.unwrap_or_else(|| chosen(app));
+    let grid = token == ColorToken::OverlayGrid;
     if let Some(value) = p.get("color") {
         let color = match value {
+            Value::Null if grid => taken_from(app).and_then(|preset| preset.look.color(mode, token)),
             Value::Null => None,
             Value::String(s) => Some(parse_color(s).ok_or_else(|| format!("`{s}` is not a colour; use #rrggbb"))?),
             _ => return Err("`color` is a string such as \"#2b2d31\", or null to go back to SoundCraft's colour".into()),
@@ -810,7 +818,7 @@ fn set_color(app: &mut SoundApp, p: &Value) -> Result<Value, String> {
         if app.ui.custom_look.color(mode, token) != color {
             app.ui.custom_look.set(mode, token, color);
             // What a reset leaves of a look is still that look, as in `reset`.
-            if color.is_some() {
+            if color.is_some() && !grid {
                 app.ui.look_id = None;
             }
         }
@@ -826,7 +834,7 @@ fn set_color(app: &mut SoundApp, p: &Value) -> Result<Value, String> {
         "token": token.path(),
         "mode": mode_id(mode),
         "color": hex(effective(look, mode, token)),
-        "custom": look.color(mode, token).is_some(),
+        "custom": if grid { grid_color_override(app, mode).is_some() } else { look.color(mode, token).is_some() },
         "warnings": warnings,
     }))
 }
@@ -1053,6 +1061,21 @@ mod tests {
 
     fn app() -> SoundApp {
         SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default())
+    }
+
+    #[test]
+    fn grid_color_from_either_editor_preserves_grid_settings_and_resets_to_the_preset() {
+        let mut app = app();
+        let preset = PRESETS.iter().find(|preset| preset.id != "soundcraft").unwrap();
+        choose_look(&mut app, &json!({"id": preset.id})).unwrap();
+        let before = adjustment(&mut app, "grid_color", None).unwrap();
+        let opacity = adjustment(&mut app, "bar_opacity", None).unwrap();
+        let token = ColorToken::OverlayGrid.path();
+        set_color(&mut app, &json!({"token": token, "color": "#1294c0"})).unwrap();
+        assert_eq!(adjustment(&mut app, "grid_color", None).unwrap()["value"], "#1294c0");
+        assert_eq!(adjustment(&mut app, "bar_opacity", None).unwrap(), opacity);
+        assert_eq!(adjustment(&mut app, "grid_color", Some(&Value::Null)).unwrap(), before);
+        assert_eq!(adjustment(&mut app, "bar_opacity", None).unwrap(), opacity);
     }
 
     #[test]

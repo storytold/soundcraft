@@ -515,7 +515,12 @@ fn color_row(app: &mut SoundApp, ui: &mut egui::Ui, t: &Tokens, mode: Mode, toke
         }
     }
     ui.horizontal(|ui| {
-        if app.ui.custom_look.color(mode, token).is_some() {
+        let custom = if token == ColorToken::OverlayGrid {
+            crate::look::grid_color_override(app, mode).is_some()
+        } else {
+            app.ui.custom_look.color(mode, token).is_some()
+        };
+        if custom {
             ui.caption(RichText::new(text("Custom")).font(regular(11.0)).color(own.text_dim));
             let reset = ui.scope_builder(egui::UiBuilder::new().scope_id(row.with("reset")), |ui| ui.add(recovery_action(ui, text("Reset")))).inner;
             let reset = reset.on_hover_text(text("Go back to SoundCraft's color"));

@@ -381,13 +381,13 @@ pub(super) fn track_row(app: &mut SoundApp, ui: &mut Ui, id: TrackId, row: Rect,
             // One list over all the insert columns, drawn with the first.
             if inserts > 0 {
                 let columns = Rect::from_min_size(pos2(x, row.min.y), vec2(w * inserts as f32, row.height()));
-                insert_list_columns(app, ui, track, inserts, columns, head_bg);
+                insert_list_columns(app, ui, track, inserts, columns);
             }
             inserts = 0;
             x += w;
             continue;
         }
-        header_column(app, ui, track, col, Rect::from_min_size(pos2(x, row.min.y), vec2(w, row.height())), head_bg);
+        header_column(app, ui, track, col, Rect::from_min_size(pos2(x, row.min.y), vec2(w, row.height())));
         x += w;
     }
     // A line at the left of each column, under its title's.
