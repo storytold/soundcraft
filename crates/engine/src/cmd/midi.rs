@@ -424,7 +424,7 @@ fn reference_flag(t: TrackId) -> String {
 }
 
 /// The MIDI tracks whose notes the MIDI Editor shows behind the edited clip, in track order.
-/// A flag left by a deleted track is ignored, and no later track gets its id: only Undo rewinds the
+/// A flag an older build left for a deleted track is ignored, and no later track gets its id: only Undo rewinds the
 /// ID counter, and [`reference_kept_by_undo`] leaves out the tracks it removes.
 pub fn midi_reference_tracks(s: &Session) -> Vec<TrackId> {
     s.tracks.iter().filter(|t| t.kind.is_midi() && s.edit.flag(&reference_flag(t.id))).map(|t| t.id).collect()
@@ -582,6 +582,19 @@ pub(super) fn seq_mut<'a>(e: &'a mut Engine, id: ClipId, cmd: &str) -> Result<&'
         Some(_) => Err(bad(cmd, "not a MIDI clip")),
         None => Err(bad(cmd, "no such clip")),
     }
+}
+
+/// Runs `edit` on a copy of MIDI clip `id`'s sequence and stores the copy only if it changed, so
+/// an edit that changes nothing leaves no undo step and keeps Redo. `None` if `id` is not a MIDI clip.
+pub(super) fn edit_seq<R>(e: &mut Engine, id: ClipId, edit: impl FnOnce(&mut Sequence) -> R) -> Option<R> {
+    let mut next = seq_ref(e, id, "").ok()?.clone();
+    let r = edit(&mut next);
+    if seq_ref(e, id, "").is_ok_and(|now| next != *now)
+        && let Ok(seq) = seq_mut(e, id, "")
+    {
+        *seq = next;
+    }
+    Some(r)
 }
 
 fn notes(e: &mut Engine, p: &Value) -> Result<Value> {
@@ -1257,7 +1270,7 @@ fn replace_notes(seq: &mut Sequence, kept: Vec<(usize, Note)>, new: Vec<(usize, 
 const MAX_SPLIT_PIECES: usize = 10_000;
 
 /// The note numbers in `indices`. A missing list or an entry that is not one is refused, never read as "none".
-fn note_set(p: &Value, cmd: &str) -> Result<BTreeSet<usize>> {
+pub(super) fn note_set(p: &Value, cmd: &str) -> Result<BTreeSet<usize>> {
     p.get("indices")
         .and_then(Value::as_array)
         .and_then(|a| a.iter().map(|x| x.as_u64().and_then(|x| usize::try_from(x).ok())).collect())

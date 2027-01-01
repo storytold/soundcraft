@@ -3,7 +3,8 @@
 
 use serde_json::json;
 use soundcraft_engine::Engine;
-use soundcraft_model::{Clip, ClipId, Source, SourceId, TrackId};
+use soundcraft_midi::{CtrlEvent, CtrlKind, Note, Sequence};
+use soundcraft_model::{Clip, ClipContent, ClipId, Source, SourceId, TrackId};
 
 fn source(id: u64, frames: u64) -> Source {
     Source {
@@ -380,4 +381,35 @@ fn a_crossfade_whose_clips_end_together_can_be_deleted() {
     assert_eq!((span(&e, ids[0]), span(&e, ids[1])), ((0, 20_000), (8_000, 20_000)));
     delete_all_fades(&mut e, t);
     assert_eq!((span(&e, ids[0]), span(&e, ids[1])), ((0, 14_000), (14_000, 20_000)));
+}
+
+/// Two MIDI clips that overlap: the later one gives up its first half of the overlap, and what it still plays stays put.
+#[test]
+fn deleting_fades_leaves_midi_notes_where_they_play() {
+    let mut e = Engine::default();
+    let t = TrackId(e.execute("track.new", &json!({"count": 1, "kind": "midi"})).unwrap()["tracks"][0].as_u64().unwrap());
+    let note = |start| Note { pitch: 60, velocity: 90, release_velocity: 64, channel: 0, start, length: 100 };
+    let pedal = |tick| CtrlEvent { tick, channel: 0, kind: CtrlKind::Cc(64), value: 127 };
+    let s = e.session_mut();
+    // A tick is 25 samples at 48 kHz and 120 BPM.
+    let samples = |ticks: i64| ticks * 25;
+    let (start, middle, end, last) = (samples(960), samples(1920), samples(2880), samples(7680));
+    let sequence = Sequence { notes: vec![note(480), note(1440), note(3840)], ctrls: vec![pedal(1440)], ..Default::default() };
+    let (a, b) = (s.new_clip_id(), s.new_clip_id());
+    s.track_mut(t).and_then(|t| t.playlist_mut()).unwrap().clips =
+        vec![Clip::midi(a, "a", 0, end, Sequence::default()), Clip::midi(b, "b", start, last - start, sequence)];
+    // Where the later clip's notes and pedal play in the session.
+    let plays = |e: &Engine| {
+        let s = e.session();
+        let clip = s.find_clip(b).unwrap().1;
+        let from = s.tempo.samples_to_ticks(clip.start, s.sample_rate);
+        let ClipContent::Midi { sequence } = &clip.content else { panic!("not MIDI") };
+        (sequence.notes.iter().map(|n| from + n.start).collect::<Vec<_>>(), sequence.ctrls.iter().map(|c| from + c.tick).collect::<Vec<_>>())
+    };
+    let before = plays(&e);
+    delete_all_fades(&mut e, t);
+    assert_eq!((span(&e, a), span(&e, b)), ((0, middle), (middle, last)));
+    assert_eq!(plays(&e), (before.0[1..].to_vec(), before.1.clone()));
+    e.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(plays(&e), before);
 }
