@@ -39,6 +39,26 @@ pub(crate) fn automation_step_due(pos: Samples, last: Samples, step: Samples) ->
     last == i64::MIN || pos.saturating_sub(last) >= step || last.saturating_sub(pos) >= step
 }
 
+/// Whether a punch take aligned by a measured device delay still waits for input after playback
+/// ended: until the frames the punch range needs are captured, or a fixed deadline set the first
+/// time it is asked (the remaining time plus two seconds) passes.
+fn punch_tail_pending(plan: &soundcraft_engine::io::Recording, captured: u64, now: f64, deadline: &mut Option<f64>) -> bool {
+    let Some(selection) = plan.punch.filter(|_| plan.pass.is_none() && plan.placement_offset > 0 && plan.rate > 0) else { return false };
+    let required = u64::try_from(selection.end.saturating_sub(plan.origin())).unwrap_or(0);
+    let remaining = required.saturating_sub(captured);
+    remaining > 0 && now < *deadline.get_or_insert_with(|| now + remaining as f64 / f64::from(plan.rate) + 2.0)
+}
+
+/// The status line when Record during playback finds only audio tracks to punch in and no punch
+/// mode is on (Normal, Loop or Destructive Record).
+const PUNCH_RECORDING_OFF: &str =
+    "Punch Recording is off: Record during playback does not punch in audio tracks. Turn on Options › Punch Recording, or record from a selection.";
+
+/// The status line when Record during playback punches in the MIDI tracks only, because no punch
+/// mode is on (Normal, Loop or Destructive Record).
+const PUNCH_RECORDING_MIDI_ONLY: &str =
+    "Punch Recording is off: only the MIDI tracks punch in. Turn on Options › Punch Recording to punch in audio tracks too.";
+
 /// The clips of `s` that lie where `landings` are.
 fn clips_in(s: &soundcraft_model::Session, landings: &[(TrackId, Range)]) -> Vec<soundcraft_model::ClipId> {
     landings
@@ -652,6 +672,14 @@ impl SoundApp {
             soundcraft_engine::io::refused_takes(self.engine.session()).iter().map(|why| crate::localization::error_text(why)).collect();
         let midi_tracks = soundcraft_engine::io::records_midi(&self.engine);
         let midi_ready = midi_tracks && self.midi_connected();
+        // While playing, audio punches in only in the punch modes, while MIDI punches in during
+        // playback in any mode.
+        let skipped_audio = self.skips_audio_punch();
+        if skipped_audio && !midi_ready {
+            self.ui.say(crate::localization::text(PUNCH_RECORDING_OFF).into());
+            return;
+        }
+        let audio_tracks = audio_tracks && !skipped_audio;
         if midi_tracks && self.midi_pass_pending() {
             self.ui.status = crate::localization::text(
                 "Cannot record: the audio engine has not finished the previous record pass yet (is the audio device running?)",
@@ -659,7 +687,8 @@ impl SoundApp {
             .into();
             return;
         }
-        let from_input = soundcraft_engine::io::take_inputs(self.engine.session(), 0).any(|(t, _)| super::audio::takes_audio_input(t));
+        let from_input =
+            audio_tracks && soundcraft_engine::io::take_inputs(self.engine.session(), 0).any(|(t, _)| super::audio::takes_audio_input(t));
         if from_input && self.player.as_ref().is_some_and(soundcraft_playback::Player::output_pending) {
             // The input would be opened here, on the UI thread, through the audio system the
             // output is still waiting on (#2222).
@@ -721,10 +750,30 @@ impl SoundApp {
                 self.ui.say(why);
             }
         }
+        // What was said about the tracks left out stays on the status line beside the MIDI-only message.
+        let refused_said = if refused.is_empty() { None } else { Some(self.ui.status.clone()) };
         if already_playing {
             self.begin_midi_take(None);
         }
         self.begin_recording(takes, asked);
+        if skipped_audio {
+            // The pass records MIDI only: the audio tracks were not punched in.
+            let midi_only = crate::localization::text(PUNCH_RECORDING_MIDI_ONLY);
+            self.ui.say(match refused_said {
+                Some(said) => format!("{said} {midi_only}"),
+                None => midi_only.into(),
+            });
+        }
+    }
+
+    /// Whether a Record now leaves the record-enabled audio tracks out: audio punches in on the
+    /// fly only in the punch modes, QuickPunch (Options › Punch Recording), TrackPunch and
+    /// DestructivePunch. In Normal, Loop and Destructive Record an audio punch is a record range
+    /// set before recording.
+    fn skips_audio_punch(&self) -> bool {
+        self.is_playing()
+            && soundcraft_engine::io::records_audio(&self.engine)
+            && !soundcraft_engine::cmd::punches_audio_on_the_fly(&self.engine.session().edit)
     }
 
     /// Read what plays where a record pass from stop starts. A take is placed where the transport
@@ -757,11 +806,15 @@ impl SoundApp {
         self.punch_reached = false;
         // Punch in on the fly at the current playhead.
         let punched_in = self.is_playing().then(|| self.position());
+        // No take while the audio tracks are left out: the pass records MIDI only.
+        let skipped_audio = takes.is_empty() && self.skips_audio_punch();
         if let Some(p) = &self.player {
             if !self.bus_recorders.is_empty() {
                 p.record_busses(&self.bus_recorders, punched_in);
             }
-            p.set_recording(true);
+            // A pass whose audio tracks were not punched in records MIDI only: the armed audio
+            // tracks keep playing their clips instead of switching to their input.
+            if skipped_audio { p.set_recording_midi_only() } else { p.set_recording(true) }
         }
         self.engine.transport.recording = true;
         // A pass started: an audio device problem said before it no longer holds the status line,
@@ -794,6 +847,10 @@ impl SoundApp {
         // The plan goes in first: a start refused on a lost output stops the pass, and
         // `finish_recording` then consumes the plan instead of it outliving the pass.
         self.plan_recording(takes, looped.map(|l| l.len()));
+        // Only a pass that armed the input has stamps and a frame count of its own: in a MIDI-only
+        // or bus-only pass, the recorder still holds those of an earlier take.
+        let records_input = self.take_plan.as_ref().is_some_and(|p| p.takes.iter().any(|t| !t.bus));
+        self.record_alignment_pending = records_input && self.recorder_on_output_clock();
         self.start_cued(from, end, looped);
         // The start of the pass is no jump within it, for the punch range a Stop inside it ends.
         self.pass_moved = false;
@@ -830,6 +887,8 @@ impl SoundApp {
         let placement_offset = Samples::default().saturating_sub(record_offset);
         self.pass_moved = false;
         self.pass_ended = false;
+        self.record_alignment_pending = false;
+        self.punch_tail_deadline = None;
         self.take_plan = Some(soundcraft_engine::io::Recording {
             start: self.record_start,
             pass,
@@ -847,13 +906,20 @@ impl SoundApp {
         }
     }
 
+    /// Once playback ends, a punch aligned by the output clock's measure waits for the remaining
+    /// capture, with a fixed deadline.
+    fn waiting_for_punch_tail(&mut self, now: f64) -> bool {
+        let (Some(plan), Some(recorder)) = (&self.take_plan, &self.recorder) else { return false };
+        self.record_alignment_pending && punch_tail_pending(plan, recorder.captured_frames(), now, &mut self.punch_tail_deadline)
+    }
+
     /// While a pass records, its plan follows the record offset, which places the take at the
     /// punch-out, and is autosaved again: a take recovered after a crash is placed by the same
     /// offset as on finishing. It follows once more at the punch-out, for an offset changed on
     /// that frame; a take in its punch tail keeps the offset of its punch-out.
     pub(crate) fn follow_record_offset(&mut self) {
         let record_offset = self.take_record_offset();
-        let offset = Samples::default().saturating_sub(record_offset);
+        let offset = self.output_clock_offset().unwrap_or_default().saturating_sub(record_offset);
         let recording = self.engine.transport.recording;
         let Some(plan) = self.take_plan.as_mut().filter(|p| recording && p.placement_offset != offset) else { return };
         plan.placement_offset = offset;
@@ -1024,6 +1090,29 @@ impl SoundApp {
         self.placement_offset_logged(start, looped, record_offset, true)
     }
 
+    /// Whether a take started from stop can be placed by the ASIO output's callback clock it shares
+    /// with the recorder: the recorder and the output run at the session's rate, at normal speed.
+    fn recorder_on_output_clock(&self) -> bool {
+        let rate = self.engine.session().sample_rate.hz();
+        self.recorder.as_ref().is_some_and(|r| r.on_output_clock() && r.sample_rate == rate && r.take_rate() == rate)
+            && self.player.as_ref().is_some_and(|p| p.device_rate == rate)
+    }
+
+    /// Session samples the take's first sample precedes the record start by, as measured on the ASIO
+    /// output's callback clock the input shares (see [`Recorder::placement_offset`]), plus the main mix's
+    /// delay compensation, which that clock does not see; `None` for a take that isn't on it, or before
+    /// both its first captured and first played block are known. It stands in for the timing of the
+    /// devices' reported moments; the record offset still applies.
+    fn output_clock_offset(&self) -> Option<Samples> {
+        if !self.record_alignment_pending {
+            return None;
+        }
+        let measured = self.recorder.as_ref()?.placement_offset()?;
+        let rate = self.engine.session().sample_rate.as_f64();
+        let compensation = self.player.as_ref().map_or(0, |p| p.take_start_compensation(self.record_start, rate));
+        Some(measured.saturating_add(compensation))
+    }
+
     /// How fast the timeline ran while the take was recorded: 0.5 at half speed.
     fn take_speed(&self) -> f64 {
         self.recorder.as_ref().map_or(1.0, |r| f64::from(r.speed()))
@@ -1038,6 +1127,10 @@ impl SoundApp {
     /// [`Self::placement_offset`], saying in the log why the device timing was not used only with
     /// `log`.
     fn placement_offset_logged(&self, start: Samples, looped: Option<Range>, record_offset: Samples, log: bool) -> Samples {
+        // A take on the output's callback clock is placed by it, not by the devices' reported moments.
+        if let Some(offset) = self.output_clock_offset() {
+            return offset.saturating_sub(record_offset);
+        }
         let rate = self.engine.session().sample_rate.as_f64();
         let captured = self.recorder.as_ref().and_then(|r| r.first_capture());
         let player = self.player.as_ref();
@@ -1382,6 +1475,12 @@ impl SoundApp {
         let looped = if plan.pass.is_none() { play_loop } else { None };
         plan.placement_offset = self.placement_offset(plan.start, looped, record_offset);
         plan.record_offset = record_offset;
+        // Here, once per take: the offset itself is asked for on every frame.
+        if let Some(r) = self.recorder.as_ref().filter(|_| self.record_alignment_pending) {
+            r.log_placement_offset();
+        }
+        self.record_alignment_pending = false;
+        self.punch_tail_deadline = None;
         // A pass in a line that a locate ended keeps the record start to the press, inside the
         // punch range when there is one. An empty span keeps nothing: the pass ended before its
         // punch range began. A pass that went round a loop is laid out as Stop lays it out.
@@ -2835,6 +2934,8 @@ impl SoundApp {
                     self.retro.clear();
                     self.recorder_failed = false;
                     self.bus_recorders.clear();
+                    self.record_alignment_pending = false;
+                    self.punch_tail_deadline = None;
                     self.punch = None;
                     self.selection_cued = false;
                     self.record_selection = None;
@@ -2972,6 +3073,8 @@ impl SoundApp {
         auditions.append(&mut self.engine.transport_requests);
         self.engine.transport_requests = auditions;
         self.follow_preview();
+        // The take's measured place goes into its autosaved plan as soon as it is known.
+        self.follow_record_offset();
         // Read back the position.
         if let Some(p) = &self.player {
             let playing = p.is_playing();
@@ -3007,7 +3110,7 @@ impl SoundApp {
             feed_meter(&mut self.main_meter, snap.main.peak, &snap.main.peaks, 0.0, dt);
             let listen = snap.listen.0;
             feed_meter(&mut self.listen_meter, [listen[0], listen[1]], &listen, 0.0, dt);
-            if ended {
+            if ended && !self.waiting_for_punch_tail(now) {
                 self.pass_ended |= self.engine.transport.recording;
                 self.stop_play_unasked();
             }
@@ -3209,7 +3312,9 @@ mod tests {
         app.finish_recording(None);
         assert!(app.ui.status.starts_with("Recorded 2 clip(s)"), "{}", app.ui.status);
         assert!(!app.ui.status.contains("only silence"), "In 5 delivered into the take: {}", app.ui.status);
-        // A take In 5 delivered only exact zeros into, from its first frame to its last.
+        // A take In 5 delivered only exact zeros into, from its first frame to its last. From stop:
+        // without Punch Recording, Record while playing does not punch audio in.
+        app.stop_play();
         app.start_recording(None);
         assert!(app.engine.transport.recording, "{}", app.ui.status);
         model12(app.recorder.as_ref().unwrap(), 0.0, 12);
@@ -5181,6 +5286,20 @@ mod tests {
         assert!(app.take_tail.is_none() && app.take_plan.is_none(), "finished before the bounce started");
     }
 
+    /// Export Clips as Files confirmed from its dialog during a punch tail (not through `run`) holds the punch
+    /// too: the take is placed before the export takes its copy of the session.
+    #[test]
+    fn a_clip_export_started_from_its_dialog_during_a_punch_tail_places_the_take_first() {
+        let mut app = app_punching(-480);
+        app.stop_play();
+        assert!(app.take_tail.is_some());
+        let dir = std::env::temp_dir().join(format!("soundcraft-dialog-clip-export-tail-{}", std::process::id()));
+        crate::clip_export::start(&mut app, &egui::Context::default(), &json!({"dir": dir.to_string_lossy()}));
+        app.clip_export.wait_for_export();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(app.take_tail.is_none() && app.take_plan.is_none(), "finished before the export started");
+    }
+
     /// Half-Speed Playback during a punch's tail finishes the take before the pass slows down:
     /// the input would otherwise take in the output at half speed for the end of the punch.
     #[test]
@@ -5364,6 +5483,54 @@ mod tests {
         assert!(!all, "a dropped note is reported");
         assert_eq!(pushed, [Some(60)], "nothing is sent after the failed push, so nothing gets in after the release");
         assert_eq!(reqs, [TransportRequest::Stop], "the dropped auditions are gone, the other requests stay");
+    }
+
+    /// The recorder stays open between passes with the last take's stamps and frame count, so a
+    /// pass that doesn't record the input must neither be aligned by them nor wait on them.
+    #[test]
+    fn only_a_pass_that_records_the_input_is_aligned_and_waited_for() {
+        for (case, bus) in [("MIDI only", None), ("bus only", Some(true)), ("input", Some(false))] {
+            let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+            let rate = app.engine.session().sample_rate.hz();
+            let mut player = soundcraft_playback::Player::new(app.engine.session_arc());
+            player.device_rate = rate;
+            app.player = Some(player);
+            let mut recorder = Recorder::without_device(rate, 1);
+            recorder.share_output_clock_for_test();
+            app.recorder = Some(recorder);
+            // Places a take earlier, so a punch has input to wait for.
+            app.ui.record_offset = -480;
+            app.run("edit.select", json!({"start": 0, "end": 48_000})).unwrap();
+            let take = |bus| soundcraft_engine::io::Take { track: TrackId(1), path: std::path::PathBuf::from("take.wav"), channels: 1, bus };
+            app.begin_recording(bus.map(take).into_iter().collect(), None);
+            let input = bus == Some(false);
+            assert_eq!(app.record_alignment_pending, input, "{case}");
+            assert_eq!(app.waiting_for_punch_tail(0.0), input, "{case}");
+        }
+    }
+
+    #[test]
+    fn punch_tail_wait_ends_after_capture_or_a_stall() {
+        let mut plan = soundcraft_engine::io::Recording {
+            start: 0,
+            pass: None,
+            punch: Some(Range::new(0, 400)),
+            placement_offset: 128,
+            record_offset: 0,
+            rate: 48_000,
+            takes: vec![],
+            new_playlists: false,
+            placed: Vec::new(),
+        };
+        let mut deadline = None;
+        assert!(punch_tail_pending(&plan, 400, 1.0, &mut deadline));
+        assert!(!punch_tail_pending(&plan, 528, 1.5, &mut deadline));
+        assert!(!punch_tail_pending(&plan, 400, 3.1, &mut deadline));
+        plan.pass = Some(400);
+        assert!(!punch_tail_pending(&plan, 400, 1.0, &mut None));
+        plan.pass = None;
+        plan.placement_offset = 0;
+        assert!(!punch_tail_pending(&plan, 1, 1.0, &mut None));
     }
 
     #[test]
@@ -8763,6 +8930,108 @@ mod tests {
         assert!(!app.engine.transport.recording);
         assert!(!app.is_playing());
         assert_eq!(app.engine.transport.position, 96_000, "the playhead stays where it stopped");
+    }
+
+    /// A session playing with one record-enabled track of `kind` (`mono` audio or `midi`), and a
+    /// MIDI keyboard connected.
+    fn playing_with_armed(kind: &str) -> SoundApp {
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        let new = if kind == "midi" { json!({"kind": "midi"}) } else { json!({"count": 1, "format": kind}) };
+        app.run("track.new", new).unwrap();
+        let track = app.engine.session().tracks[0].id;
+        app.run("mix.record_arm", json!({"tracks": [track.0], "value": true})).unwrap();
+        app.midi_inputs = Some(soundcraft_playback::midi::MidiInputs::with_port_names(Vec::new(), vec!["Keys".into()]));
+        app.start_play(48_000, None, None);
+        app
+    }
+
+    /// Normal, Loop and Destructive Record: Record during playback does not punch audio in. Audio
+    /// punches on the fly only in QuickPunch, TrackPunch and DestructivePunch; in the other modes a
+    /// punch is set up as a record range before recording. The status line says how to punch
+    /// instead of the press doing nothing silently.
+    #[test]
+    fn record_while_playing_does_not_punch_audio_in_without_punch_recording() {
+        for mode in [None, Some("options.loop_record"), Some("options.destructive_record")] {
+            let mut app = playing_with_armed("mono");
+            if let Some(id) = mode {
+                app.run(id, json!({"value": true})).unwrap();
+            }
+            app.engine.transport_requests.push(TransportRequest::Record);
+            app.handle_transport(1.0 / 60.0);
+            assert!(!app.engine.transport.recording, "{mode:?}: no punch-in");
+            assert!(app.take_plan.is_none(), "{mode:?}: nothing armed for a take");
+            assert!(app.is_playing(), "{mode:?}: playback goes on");
+            assert!(app.ui.status.contains("Punch Recording"), "{mode:?}: {}", app.ui.status);
+            assert_eq!(app.ui.announcement, app.ui.status, "{mode:?}: screen readers hear it");
+        }
+    }
+
+    /// In the punch modes, Options › Punch Recording (QuickPunch), TrackPunch and DestructivePunch,
+    /// Record during playback punches in, as before: the press goes on to arm the input (here
+    /// there is no input device, so that is what the status line reports, not the Punch Recording
+    /// hint).
+    #[test]
+    fn record_while_playing_punches_audio_in_with_punch_recording() {
+        for id in ["options.quickpunch", "options.trackpunch", "options.destructive_punch"] {
+            let mut app = playing_with_armed("mono");
+            app.run(id, json!({"value": true})).unwrap();
+            app.engine.transport_requests.push(TransportRequest::Record);
+            app.handle_transport(1.0 / 60.0);
+            assert!(!app.ui.status.contains("Punch Recording"), "{id}: {}", app.ui.status);
+            assert!(app.ui.status.contains("no audio input device"), "{id}: {}", app.ui.status);
+        }
+    }
+
+    /// MIDI is punched on the fly in Normal Record mode too: a MIDI track punches in during
+    /// playback with Punch Recording off.
+    #[test]
+    fn record_while_playing_punches_midi_in_without_punch_recording() {
+        let mut app = playing_with_armed("midi");
+        app.engine.transport_requests.push(TransportRequest::Record);
+        app.handle_transport(1.0 / 60.0);
+        assert!(app.engine.transport.recording, "{}", app.ui.status);
+        assert!(app.is_playing());
+        assert_eq!(app.record_start, 48_000, "the punch starts at the playhead");
+    }
+
+    /// Audio and MIDI tracks armed, Punch Recording off: the MIDI tracks punch in and the status
+    /// line says the audio tracks did not, so the pass is never quietly MIDI-only.
+    #[test]
+    fn record_while_playing_punches_only_midi_in_and_says_so() {
+        let mut app = playing_with_armed("midi");
+        app.run("track.new", json!({"count": 1, "format": "mono"})).unwrap();
+        let audio = app.engine.session().tracks[1].id;
+        app.run("mix.record_arm", json!({"tracks": [audio.0], "value": true})).unwrap();
+        app.engine.transport_requests.push(TransportRequest::Record);
+        app.handle_transport(1.0 / 60.0);
+        assert!(app.engine.transport.recording);
+        assert!(app.take_plan.as_ref().is_some_and(|p| p.takes.is_empty()), "no audio take is armed");
+        assert!(app.ui.status.contains("only the MIDI tracks"), "{}", app.ui.status);
+        assert_eq!(app.ui.announcement, app.ui.status, "screen readers hear it");
+    }
+
+    /// A track that would record its own output is named when the pass is MIDI-only too: the
+    /// MIDI-only message comes beside the warning and does not replace it.
+    #[test]
+    fn the_midi_only_message_keeps_the_warning_about_a_track_that_cannot_be_recorded() {
+        let mut app = playing_with_armed("midi");
+        let mut armed_audio = |name: &str, looped: bool| {
+            let id = app.run("track.new", json!({"name": name, "format": "mono"})).unwrap()["tracks"][0].clone();
+            if looped {
+                app.run("track.input", json!({"tracks": [id], "input": "Mix", "create_bus": true})).unwrap();
+                app.run("track.output", json!({"tracks": [id], "output": "Mix"})).unwrap();
+            }
+            app.run("mix.record_arm", json!({"tracks": [id], "value": true})).unwrap();
+        };
+        armed_audio("Own", true);
+        armed_audio("Plain", false);
+        app.engine.transport_requests.push(TransportRequest::Record);
+        app.handle_transport(1.0 / 60.0);
+        assert!(app.engine.transport.recording, "{}", app.ui.status);
+        assert!(app.take_plan.as_ref().is_some_and(|p| p.takes.is_empty()), "no audio take is armed");
+        assert!(app.ui.status.contains("“Own” can't record “Mix”"), "{}", app.ui.status);
+        assert!(app.ui.status.contains("only the MIDI tracks"), "{}", app.ui.status);
+        assert_eq!(app.ui.announcement, app.ui.status, "screen readers hear both");
     }
 
     /// Record Safe takes the track out of record at once, but an audio take under way is placed whole.

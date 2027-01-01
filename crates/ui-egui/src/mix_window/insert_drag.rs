@@ -8,6 +8,7 @@
 //! plugin, which gets no MIDI in an insert slot) changes nothing and says why in a notice under the slot. Without a pointer, the
 //! insert's menu has the same moves (`Move to` and `Copy to`, see `plugin_menu`).
 
+use super::slot_copy::{drag_copies, note_drag_copy, show_copy_label};
 use super::{SoundApp, Stroke, Tokens, TrackId, Ui, json};
 use crate::InsertDrag;
 use egui::{Rect, Response, Sense, StrokeKind};
@@ -19,15 +20,20 @@ pub(super) fn sense(used: bool) -> Sense {
 
 /// Starts a drag from a used slot, marks the slot under a dragged insert, and moves or copies the
 /// insert dropped on it.
-pub(super) fn drag_and_drop(app: &mut SoundApp, ui: &Ui, resp: &Response, r: Rect, here: InsertDrag, used: bool) {
+pub(super) fn drag_and_drop(app: &mut SoundApp, ui: &Ui, resp: &Response, r: Rect, here: InsertDrag, name: Option<&str>) {
     let mods = ui.input(|i| i.modifiers);
-    if used && !mods.command && !mods.shift {
+    if let Some(name) = name.filter(|_| !mods.command && !mods.shift) {
+        note_drag_copy(ui, resp);
         if resp.drag_started_by(egui::PointerButton::Primary) {
             resp.dnd_set_drag_payload(here);
             app.drag_origin = Some((app.doc_epoch, picked_up(app, here)));
         }
         if resp.dragged_by(egui::PointerButton::Primary) {
-            ui.ctx().set_cursor_icon(if mods.alt { egui::CursorIcon::Copy } else { egui::CursorIcon::Grabbing });
+            if drag_copies(ui) {
+                show_copy_label(ui, name);
+            } else {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+            }
         }
     }
     if resp.dnd_hover_payload::<InsertDrag>().is_some_and(|from| *from != here) {
@@ -38,7 +44,7 @@ pub(super) fn drag_and_drop(app: &mut SoundApp, ui: &Ui, resp: &Response, r: Rec
         && *from != here
     {
         let unchanged = app.drag_origin.take() == Some((app.doc_epoch, picked_up(app, *from)));
-        let done = if unchanged { drop_insert(app, *from, here, mods.alt) } else { Err(changed_under_drag(app)) };
+        let done = if unchanged { drop_insert(app, *from, here, drag_copies(ui)) } else { Err(changed_under_drag(app)) };
         if let Err(e) = done {
             super::drop_notice::refuse(ui, notice_at(here), super::drop_notice::reason(&e));
         }

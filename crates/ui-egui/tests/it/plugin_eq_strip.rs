@@ -1,4 +1,4 @@
-//! The EQ 1-Band window: a narrow strip with a key per filter type.
+//! The EQ 1-Band window: the levels in and out beside a band with a key per filter type.
 
 use egui::accesskit::Role;
 use egui::{Key, Rect, vec2};
@@ -43,7 +43,7 @@ fn kind(h: &Harness<'_, SoundApp>, track: TrackId) -> f32 {
 fn controls(h: &Harness<'_, SoundApp>) -> Vec<(String, Rect)> {
     let window = h.get_by(|n| n.role() == Role::Window && n.label().is_some_and(|l| l.contains("EQ 1-Band")));
     let of = |role| window.get_all_by_role(role).map(|n| (n.accesskit_node().label().unwrap_or_default(), n.rect())).collect::<Vec<_>>();
-    [of(Role::Slider), of(Role::RadioButton)].concat()
+    [of(Role::Slider), of(Role::RadioButton), of(Role::CheckBox)].concat()
 }
 
 /// The strip's title has no room for the track, so its name for screen readers says it.
@@ -134,7 +134,7 @@ fn the_next_plugin_in_the_slot_gets_a_size_of_its_own() {
     for plugin in ["saturator", "eq_7band"] {
         h.state_mut().run("mix.insert", json!({"track": track.0, "slot": SLOT, "plugin": plugin})).unwrap();
         h.run_steps(12);
-        assert!(window(&h, track).width() > strip.x * 1.4, "{plugin}: {}", window(&h, track));
+        assert!(window(&h, track).width() > strip.x * 1.1, "{plugin}: {}", window(&h, track));
         h.state_mut().run("mix.insert", json!({"track": track.0, "slot": SLOT, "plugin": "eq_1band"})).unwrap();
         h.run_steps(12);
         assert_eq!(window(&h, track).size().round(), strip, "after {plugin}");

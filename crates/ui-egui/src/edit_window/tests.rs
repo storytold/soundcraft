@@ -1014,6 +1014,14 @@ fn smart_demo() -> Harness<'static, SoundApp> {
     harness_with(engine)
 }
 
+fn zoom_demo(mode: &str) -> Harness<'static, SoundApp> {
+    let mut engine = soundcraft_engine::demo::demo_engine();
+    engine.execute("edit.tool", &json!({"tool": "smart"})).unwrap();
+    engine.execute("edit.zoom_mode", &json!({"mode": mode})).unwrap();
+    engine.execute("edit.tool", &json!({"tool": "zoom"})).unwrap();
+    harness_with(engine)
+}
+
 fn row(h: &Harness<SoundApp>, i: usize) -> Rect {
     rect(h.state().edit_layout.rows[i].1)
 }
@@ -1081,6 +1089,238 @@ fn click_with(h: &mut Harness<SoundApp>, at: Pos2, mods: egui::Modifiers) {
     h.event(egui::Event::ModifiersChanged(mods));
     click(h, at);
     h.event(egui::Event::ModifiersChanged(egui::Modifiers::NONE));
+}
+
+#[test]
+fn zoom_cursor_follows_alt_and_shift_alt_without_pointer_movement() {
+    let mut h = zoom_demo("normal");
+    let at = lane_point(&h, 0);
+    h.hover_at(at);
+    h.step();
+    assert_eq!(h.output().platform_output.cursor_icon, egui::CursorIcon::ZoomIn);
+
+    h.event(egui::Event::ModifiersChanged(egui::Modifiers::ALT));
+    h.step();
+    assert_eq!(h.output().platform_output.cursor_icon, egui::CursorIcon::ZoomOut);
+
+    let shift_alt = egui::Modifiers { alt: true, shift: true, ..egui::Modifiers::NONE };
+    h.event(egui::Event::ModifiersChanged(shift_alt));
+    h.step();
+    assert_eq!(h.output().platform_output.cursor_icon, egui::CursorIcon::ZoomOut);
+
+    h.event(egui::Event::ModifiersChanged(egui::Modifiers::NONE));
+    h.step();
+    assert_eq!(h.output().platform_output.cursor_icon, egui::CursorIcon::ZoomIn);
+}
+
+#[test]
+fn alt_click_and_alt_drag_zoom_out_without_drawing_a_box() {
+    let alt = egui::Modifiers::ALT;
+    let shift_alt = egui::Modifiers { alt: true, shift: true, ..egui::Modifiers::NONE };
+
+    let mut clicked = zoom_demo("normal");
+    let at = lane_point(&clicked, 0);
+    let before = clicked.state().engine.session().edit.zoom.samples_per_px;
+    click_with(&mut clicked, at, alt);
+    assert!(clicked.state().engine.session().edit.zoom.samples_per_px > before);
+
+    for mods in [alt, shift_alt] {
+        let mut dragged = zoom_demo("normal");
+        let from = lane_point(&dragged, 0);
+        let to = from + vec2(180.0, 30.0);
+        let before = dragged.state().engine.session().edit.zoom;
+        dragged.event(egui::Event::ModifiersChanged(mods));
+        dragged.hover_at(from);
+        dragged.drag_at(from);
+        dragged.hover_at(to);
+        dragged.step();
+        assert!(matches!(dragged.state().gesture, Some(Gesture::ZoomBox { .. })) && dragged.state().zoom_drag.out);
+        dragged.drop_at(to);
+        dragged.step();
+        dragged.event(egui::Event::ModifiersChanged(egui::Modifiers::NONE));
+        assert!(dragged.state().gesture.is_none());
+        assert!(dragged.state().engine.session().edit.zoom.samples_per_px > before.samples_per_px);
+    }
+}
+
+/// With the insertion point far off screen, an Alt-drag keeps the audio under the press where it was, as an Alt-click does.
+#[test]
+fn alt_drag_keeps_the_pressed_audio_under_the_pointer_with_the_insertion_point_off_screen() {
+    let alt = egui::Modifiers::ALT;
+    let mut h = zoom_demo("normal");
+    let tl = timeline(&h);
+    let spp = h.state().engine.session().edit.zoom.samples_per_px;
+    h.state_mut().engine.execute("edit.select", &json!({"start": 0, "end": 0})).unwrap();
+    h.state_mut().engine.execute("view.scroll", &json!({"to": (f64::from(tl.width()) * spp * 20.0) as i64})).unwrap();
+    h.run_steps(2);
+    assert!(x_of(h.state().engine.session(), tl, 0) < tl.min.x, "the insertion point is off screen");
+
+    let from = lane_point(&h, 0);
+    let to = from + vec2(180.0, 30.0);
+    let under = sample_at(h.state().engine.session(), tl, from.x);
+    let before = h.state().engine.session().edit.zoom;
+    h.event(egui::Event::ModifiersChanged(alt));
+    h.hover_at(from);
+    h.drag_at(from);
+    h.hover_at(to);
+    h.step();
+    h.drop_at(to);
+    h.step();
+    h.event(egui::Event::ModifiersChanged(egui::Modifiers::NONE));
+
+    let after = h.state().engine.session().edit.zoom;
+    assert!(after.samples_per_px > before.samples_per_px, "zoomed out");
+    let now = sample_at(h.state().engine.session(), tl, from.x);
+    assert!((now - under).abs() as f64 <= after.samples_per_px, "the audio under the press moved from {under} to {now}");
+}
+
+#[test]
+fn zoom_drag_draws_its_box_and_single_zoom_returns_to_the_previous_tool() {
+    let mut h = zoom_demo("single");
+    let from = lane_point(&h, 0);
+    let to = from + vec2(180.0, 45.0);
+    let before = h.state().engine.session().edit.zoom.samples_per_px;
+
+    h.hover_at(from);
+    h.drag_at(from);
+    h.hover_at(to);
+    h.step();
+    h.step();
+    assert!(matches!(h.state().gesture, Some(Gesture::ZoomBox { .. })));
+    let zoom_rects: Vec<Rect> = h
+        .output()
+        .shapes
+        .iter()
+        .filter_map(|shape| match &shape.shape {
+            Shape::Rect(rect) if rect.stroke.color == Color32::WHITE && rect.stroke.width == 1.0 => Some(rect.rect),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        zoom_rects.iter().any(|rect| {
+            (rect.min.x - from.x).abs() < 0.1
+                && (rect.max.x - to.x).abs() < 0.1
+                && (rect.min.y - row(&h, 0).min.y).abs() < 0.1
+                && (rect.max.y - row(&h, 0).max.y).abs() < 0.1
+        }),
+        "zoom rectangles: {zoom_rects:?}, expected {from:?} to {to:?}"
+    );
+
+    h.drop_at(to);
+    h.step();
+    assert!(h.state().gesture.is_none());
+    assert!(h.state().engine.session().edit.zoom.samples_per_px < before);
+    assert_eq!(h.state().engine.session().edit.tool, Tool::Smart);
+}
+
+/// Releasing beyond an edge commits the same edge-clamped range shown by the preview.
+#[test]
+fn zoom_drag_release_outside_timeline_matches_the_preview() {
+    let mut h = zoom_demo("normal");
+    let tl = timeline(&h);
+    let from = lane_point(&h, 0);
+    let outside = pos2(tl.max.x + 240.0, from.y);
+    let session = h.state().engine.session_arc();
+    let (want_start, want_end) = super::drag::zoom_drag_samples(&session, tl, from.x, tl.max.x);
+    let want_spp = ((want_end - want_start) as f64 / f64::from(tl.width())).max(0.25);
+
+    h.hover_at(from);
+    h.drag_at(from);
+    h.hover_at(outside);
+    h.step();
+    h.step();
+    assert!(matches!(h.state().gesture, Some(Gesture::ZoomBox { .. })), "zoom box was not active");
+    assert_eq!(h.state().zoom_drag.current, tl.max.x);
+    h.drop_at(outside);
+    h.step();
+
+    let zoom = h.state().engine.session().edit.zoom;
+    assert_eq!(zoom.scroll, want_start);
+    assert!((zoom.samples_per_px - want_spp).abs() < f64::EPSILON, "{} vs {want_spp}", zoom.samples_per_px);
+}
+
+#[test]
+fn escape_cancels_a_zoom_drag_without_consuming_single_zoom() {
+    let mut h = zoom_demo("single");
+    let from = lane_point(&h, 0);
+    let before = h.state().engine.session().edit.zoom;
+    start_drag(&mut h, from);
+    assert!(matches!(h.state().gesture, Some(Gesture::ZoomBox { .. })));
+
+    h.event(egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE });
+    h.step();
+    assert!(h.state().gesture.is_none());
+    assert_eq!(h.state().engine.session().edit.zoom, before);
+    assert_eq!(h.state().engine.session().edit.tool, Tool::Zoom);
+}
+
+/// With a framework control such as a panel tab focused, Escape is the window's cancel, not an egui key.
+#[test]
+fn escape_cancels_a_zoom_drag_with_a_framework_tab_focused() {
+    let mut h = zoom_demo("single");
+    let from = lane_point(&h, 0);
+    let before = h.state().engine.session().edit.zoom;
+    start_drag(&mut h, from);
+    assert!(matches!(h.state().gesture, Some(Gesture::ZoomBox { .. })));
+
+    h.get_by_role_and_label(egui::accesskit::Role::Tab, "Clips").focus();
+    h.step();
+    assert_ne!(h.ctx.memory(|m| m.focused()), Some(crate::framework::session_view_id(true)), "the tab took the focus");
+    h.event(egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE });
+    h.step();
+    assert!(h.state().gesture.is_none());
+    h.drop_at(from + vec2(180.0, 0.0));
+    h.step();
+    assert_eq!(h.state().engine.session().edit.zoom, before);
+    assert_eq!(h.state().engine.session().edit.tool, Tool::Zoom);
+}
+
+#[test]
+fn zoom_cursor_stays_with_the_gesture_chosen_when_the_drag_started() {
+    let from_zoom_in = |alt_at_start: bool| {
+        let mut h = zoom_demo("normal");
+        let from = lane_point(&h, 0);
+        if alt_at_start {
+            h.event(egui::Event::ModifiersChanged(egui::Modifiers::ALT));
+        }
+        start_drag(&mut h, from);
+        let box_drag = matches!(h.state().gesture, Some(Gesture::ZoomBox { .. })) && !h.state().zoom_drag.out;
+        assert_eq!(box_drag, !alt_at_start);
+        h.event(egui::Event::ModifiersChanged(if alt_at_start { egui::Modifiers::NONE } else { egui::Modifiers::ALT }));
+        h.hover_at(from + vec2(40.0, 0.0));
+        h.step();
+        h.output().platform_output.cursor_icon
+    };
+    assert_eq!(from_zoom_in(false), egui::CursorIcon::ZoomIn);
+    assert_eq!(from_zoom_in(true), egui::CursorIcon::ZoomOut);
+}
+
+#[test]
+fn an_empty_zoom_box_still_completes_single_zoom() {
+    let mut h = zoom_demo("single");
+    let from = lane_point(&h, 0);
+    let before = h.state().engine.session().edit.zoom;
+    h.hover_at(from);
+    h.drag_at(from);
+    h.hover_at(from + vec2(0.0, 12.0));
+    h.step();
+    assert!(matches!(h.state().gesture, Some(Gesture::ZoomBox { .. })));
+    h.drop_at(from + vec2(0.0, 12.0));
+    h.step();
+    assert!(h.state().gesture.is_none());
+    assert_eq!(h.state().engine.session().edit.zoom, before);
+    assert_eq!(h.state().engine.session().edit.tool, Tool::Smart);
+}
+
+#[test]
+fn zoom_drag_start_is_clamped_like_the_preview() {
+    let h = zoom_demo("normal");
+    let tl = timeline(&h);
+    let session = h.state().engine.session_arc();
+    assert_eq!(
+        super::drag::zoom_drag_samples(&session, tl, tl.min.x - 50.0, tl.max.x),
+        super::drag::zoom_drag_samples(&session, tl, tl.min.x, tl.max.x)
+    );
 }
 
 fn painted_rows(h: &Harness<SoundApp>, y_of: impl Fn(&Shape) -> Option<f32>) -> Vec<usize> {
@@ -5833,13 +6073,39 @@ fn a_selection_made_while_recording_leaves_the_live_take_where_it_records() {
             new_playlists: false,
             placed: Vec::new(),
         });
-        let before = super::clips::live_take_span(&app, 1_500);
+        let before = super::clips::live_take_span(&app, 1_500, false);
         assert!(before.is_some_and(|(_, shown)| shown.start == 2_000), "pass: {pass:?}");
         let edit = &mut app.engine.session_mut().edit;
         edit.loop_record = true;
         edit.selection = Range::new(9_000, 9_700);
-        assert_eq!(super::clips::live_take_span(&app, 1_500), before, "pass: {pass:?}");
+        assert_eq!(super::clips::live_take_span(&app, 1_500, false), before, "pass: {pass:?}");
     }
+}
+
+/// An aligned loop take with pre-roll is captured from before the loop: its live take shows what
+/// placement keeps. The take of a bus is not moved by the input's measured delay.
+#[test]
+fn an_aligned_live_loop_take_skips_the_pre_roll_and_leaves_busses_unshifted() {
+    let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+    let punch = Some(Range::new(2_000, 2_400));
+    app.record_start = 1_000;
+    app.punch = punch;
+    app.record_alignment_pending = true;
+    app.take_plan = Some(soundcraft_engine::io::Recording {
+        start: 1_000,
+        pass: Some(400),
+        punch,
+        placement_offset: 128,
+        record_offset: 0,
+        rate: 48_000,
+        takes: Vec::new(),
+        new_playlists: false,
+        placed: Vec::new(),
+    });
+    let shown = |len, bus| super::clips::live_take_span(&app, len, bus).map(|(_, span)| span);
+    assert_eq!(shown(500, false), None, "still in the pre-roll");
+    assert_eq!(shown(1_500, false), Some(Range::new(2_000, 2_372)));
+    assert_eq!(shown(1_500, true), Some(Range::new(2_000, 2_100)));
 }
 
 /// WCAG contrast ratio between two colours (1 = identical, 21 = black on white).

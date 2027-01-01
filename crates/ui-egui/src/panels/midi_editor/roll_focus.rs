@@ -490,9 +490,9 @@ pub(super) fn keys(app: &mut SoundApp, ui: &Ui, g: &Roll<'_>, clip: ClipId, base
     if app.midi.drag.is_some() {
         return;
     }
-    if let Some((ticks, semitones)) = super::nudge_pressed(ui, g.grid_ticks) {
+    if let Some((ticks, by)) = super::nudge_pressed(ui, g) {
         let edited = app.midi.edited_notes(notes.len());
-        let reply = match super::move_notes(app, clip, &edited, ticks, semitones) {
+        let reply = match super::move_notes(app, clip, &edited, ticks, by) {
             Ok(reply) => reply,
             Err(e) => {
                 announce(app, e);

@@ -115,6 +115,8 @@ impl SoundApp {
             play_loop: None,
             lost_shown: 0,
             take_plan: None,
+            record_alignment_pending: false,
+            punch_tail_deadline: None,
             pass_dropouts: 0,
             take_skipped: false,
             #[cfg(test)]
@@ -176,6 +178,7 @@ impl SoundApp {
             focus_listen_level: false,
             meter_snapshot: soundcraft_playback::MeterSnapshot::default(),
             gesture: None,
+            zoom_drag: Default::default(),
             fader_gesture_in_mix: false,
             stopped_volume_overrides: Default::default(),
             stopped_send_overrides: Default::default(),
@@ -297,6 +300,8 @@ impl SoundApp {
             editor_instrument_params: Vec::new(),
             #[cfg(test)]
             editor_corrections: None,
+            #[cfg(test)]
+            given_own: Vec::new(),
             frame_ms: 0.0,
             last_frame: None,
             menu_scans: Default::default(),
@@ -311,6 +316,8 @@ impl SoundApp {
             freeze_unasked: None,
             stems: None,
             imports: import::Imports::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            clip_export: crate::clip_export::ClipExportState::default(),
             work: crate::work::Works::default(),
             opening: opening::Opening::default(),
             #[cfg(any(unix, windows))]
@@ -550,6 +557,7 @@ impl SoundApp {
         crate::plugin_browser::follow_scan(self, ctx);
         self.follow_tries(ctx);
         self.note_recent_session();
+        self.apply_editor_keys();
         self.apply_editor_edits();
         self.watch_plugin_windows();
         // A multi-pass frame runs this logic once per pass; bounce slices and background-import
@@ -559,6 +567,8 @@ impl SoundApp {
             opening::step(self);
             crate::freeze::step(self, ctx);
             import::step(self, ctx);
+            #[cfg(not(target_arch = "wasm32"))]
+            crate::clip_export::step(self, ctx);
             crate::work::step(self, ctx);
             #[cfg(any(unix, windows))]
             crate::media_catalog::step(self, ctx);
@@ -850,6 +860,7 @@ impl SoundApp {
         aaf_import::show(self, &ctx);
         opening::show(self, &ctx, window_open);
         updates_ui::show(self, &ctx);
+        crate::scan_overlay::show(&ctx);
         self.run_framework_dialogs(ui);
         crate::panels::midi_editor::patterns::keep_hidden_name(self);
         mix_window::announce_send_pre_fader_changes(self, &ctx);

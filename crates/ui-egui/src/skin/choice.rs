@@ -250,7 +250,7 @@ pub(crate) fn display_menu(app: &mut SoundApp, display: &egui::Response, plugin:
 const ARROW: f32 = 18.0;
 
 /// The Skin menu of a window of `plugin`: a button that says its look and lists the others. Draws nothing for a plugin
-/// without looks. The button is as wide as `room`, or as the longest look's words need. While the menu is open, gives
+/// without looks. The button is as wide as the longest look's words need, at most `room`. While the menu is open, gives
 /// the layer it is on.
 pub(crate) fn menu(app: &mut SoundApp, ui: &mut Ui, plugin: &str, room: Option<f32>) -> Option<LayerId> {
     let info = crate::mix_window::plugin_info(plugin).filter(|_| crate::panels::has_skins(plugin))?;
@@ -266,7 +266,7 @@ pub(crate) fn menu(app: &mut SoundApp, ui: &mut Ui, plugin: &str, room: Option<f
         fonts.iter().map(width).fold(0.0, f32::max)
     };
     let wide = Look::ALL.map(long).into_iter().fold(0.0, f32::max);
-    let wide = room.unwrap_or_else(|| (wide + 2.0 * ui.spacing().button_padding.x + ARROW).ceil().max(120.0));
+    let wide = (wide + 2.0 * ui.spacing().button_padding.x + ARROW).ceil().max(120.0).min(room.unwrap_or(f32::INFINITY));
     let says = says(now);
     let mut chosen = None;
     let words = egui::AtomExt::atom_align(egui::RichText::new(&says), egui::Align2::LEFT_CENTER);

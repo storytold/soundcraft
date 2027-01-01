@@ -287,6 +287,7 @@ pub fn clip_list(app: &mut SoundApp, ui: &mut Ui) {
             let subset = !whole && labels.get(&id).is_some_and(|label| label.subset);
             let bg = if selected { t.row_selected } else { t.panel_bg };
             let ink = if subset && crate::theme::contrast_ratio(t.text_dim, bg) >= 4.5 { t.text_dim } else { t.text };
+            let ink = if selected { t.on_row(ink, 4.5) } else { ink };
             let (head, tail) = row_galleys(ui.painter(), &name, &own, font, ink, r.max.x - left - 4.0);
             let painter = ui.painter().with_clip_rect(r);
             painter.galley(pos2(left, r.center().y - head.size().y / 2.0), head.clone(), ink);

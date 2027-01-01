@@ -26,6 +26,11 @@
 //! too: told the track info changed, it asks the host for it. It logs the track name it gets and
 //! the editor titles the host suggests as warnings through the host's `clap.log`, where the editor
 //! test reads them.
+//!
+//! In mode B it saves half the gain it
+//! plays, and plays gains twice as loud once it was restored: it sounds the same after its state
+//! alone, but not with the gain it was once set to on top (as a synth that saves its octave one
+//! lower than it takes it).
 #![allow(clippy::missing_safety_doc, non_upper_case_globals)]
 
 use clap_sys::audio_buffer::clap_audio_buffer;
@@ -148,6 +153,8 @@ struct Fx {
     /// `(ports per direction, channels per port)` for the wide fixtures.
     wide: Option<(u32, u32)>,
     gain: f64,
+    /// The gain plays this many times as loud: 2 after a state in mode B.
+    scale: f64,
     mode: f64,
     level: f64,
     note: Option<(i16, i16)>,
@@ -429,7 +436,7 @@ unsafe extern "C" fn process(p: *const clap_plugin, pr: *const clap_process) -> 
             let v = match input {
                 Some(inp) => {
                     let x = unsafe { *(*inp.data32.add(c.min(inp.channel_count as usize - 1))).add(i) };
-                    x * f.gain as f32
+                    x * (f.gain * f.scale) as f32
                 }
                 None => (f.level * f.gain) as f32,
             };
@@ -617,7 +624,8 @@ unsafe extern "C" fn state_save(p: *const clap_plugin, stream: *const clap_ostre
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
     let mut bytes = [0u8; 16];
-    bytes[..8].copy_from_slice(&f.gain.to_le_bytes());
+    let saved = if f.mode == 1.0 { f.gain * f.scale / 2.0 } else { f.gain };
+    bytes[..8].copy_from_slice(&saved.to_le_bytes());
     bytes[8..].copy_from_slice(&f.mode.to_le_bytes());
     let s = unsafe { &*stream };
     // Write in two pieces to exercise appending.
@@ -652,6 +660,7 @@ unsafe extern "C" fn state_load(p: *const clap_plugin, stream: *const clap_istre
     }
     f.gain = gain;
     f.mode = mode;
+    f.scale = if mode == 1.0 { 2.0 } else { 1.0 };
     true
 }
 
@@ -937,6 +946,7 @@ unsafe extern "C" fn factory_create(_f: *const clap_plugin_factory, host: *const
         mono_in: id == c"org.soundcraft.test.mono_in",
         wide,
         gain: 1.0,
+        scale: 1.0,
         mode: 0.0,
         level: 0.0,
         note: None,

@@ -99,7 +99,7 @@ fn captured_insert_and_instrument_bytes_reach_saved_copy_without_editing_origina
     let dir = Folder::new();
     let (app, track) = fixture();
     let before = Before::new(&app);
-    let (mut copy, _) = detached_engine(&app.engine, capture(track), |_, _, _| false);
+    let (mut copy, _) = detached_engine(&app.engine, capture(track), |_, _, _| false, |_, _| Vec::new());
     check_states(&copy, track);
     let path = dir.path("Copy.scraft");
     copy.execute("session.save_copy", &json!({"path":path})).unwrap();
@@ -115,7 +115,7 @@ fn skipped_captures_keep_saved_state_and_apply_valid_overlays() {
     let mut states = vec![(track, 0, vec![0; soundcraft_model::b64::MAX_DECODED_BYTES + 1])];
     states.push((TrackId(u64::MAX), 0, b"stale".to_vec()));
     states.push((track, soundcraft_mix::INSTRUMENT_SLOT, b"live instrument".to_vec()));
-    let (copy, refused) = detached_engine(&app.engine, states, |_, _, _| false);
+    let (copy, refused) = detached_engine(&app.engine, states, |_, _, _| false, |_, _| Vec::new());
     assert!(refused.contains(&(track, 0)), "a state too large to store is told");
     assert!(!refused.contains(&(track, soundcraft_mix::INSTRUMENT_SLOT)));
     let tr = copy.session().track(track).unwrap();
@@ -757,7 +757,21 @@ fn check_kept_folder(how: &str) {
 /// A recovery copy takes what plugin windows reported right after Undo or a linked edit by the rules the session does.
 #[test]
 fn a_recovery_copy_tells_echoes_from_edits_as_the_session_does() {
-    use crate::tests::{gain_report, linked_gain, linked_gain_pair};
+    use crate::tests::{gain_report, linked_gain};
+    // Two bare tracks: a copy of the demo's audio takes seconds to write, far more than a loaded machine gives a copy.
+    let linked_gain_pair = || {
+        let mut session = Session::default();
+        let [kick, snare] = [(); 2].map(|()| session.add_track(TrackKind::Audio, ChannelFormat::Stereo, None));
+        let mut app = SoundApp::new(Engine::new(session), None, Services::default());
+        app.advance_test_clock(std::time::Duration::ZERO);
+        for t in [kick, snare] {
+            app.run("mix.insert", json!({"track": t.0, "slot": 1, "plugin": "gain"})).unwrap();
+        }
+        app.run("track.group", json!({"tracks": [kick.0, snare.0], "attributes": ["insert_b_controls"]})).unwrap();
+        // Editors that show the values they are given, as VST3 editors do.
+        app.editor_corrections = Some(Vec::new());
+        (app, kick, snare)
+    };
     for (shows, undo, wait, reports) in [
         (false, true, 0, vec![-9.0]),
         (true, true, 0, vec![-9.0]),
