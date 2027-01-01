@@ -1,4 +1,4 @@
-//! A hosted plugin's window loads a preset file from its Presets menu, by keyboard.
+//! A hosted plugin's window loads a preset file from its More menu, by keyboard.
 
 #[path = "../../../vst3-host/tests/common/fixture.rs"]
 mod fixture;
@@ -27,8 +27,15 @@ fn preset_file(dir: &std::path::Path) -> (String, std::path::PathBuf) {
     (class, file)
 }
 
+/// Opens the plugin window's Save menu, or closes it: the topmost Save, as the menu has one of its own.
+fn press_save(h: &mut Harness<'_, SoundApp>) {
+    let saves = h.query_all_by_role_and_label(Role::Button, "Save");
+    saves.min_by(|a, b| a.rect().top().total_cmp(&b.rect().top())).unwrap().click();
+    h.run_steps(3);
+}
+
 #[test]
-fn the_presets_menu_loads_a_preset_file_and_says_so() {
+fn the_more_menu_loads_a_preset_file_and_says_so() {
     let dir = tempfile::tempdir().unwrap();
     let (class, file) = preset_file(dir.path());
     let mut engine = soundcraft_engine::Engine::default();
@@ -49,7 +56,7 @@ fn the_presets_menu_loads_a_preset_file_and_says_so() {
     h.run_steps(4);
     h.get_by_label("Insert A for Vox").click();
     h.run_steps(4);
-    for control in ["Presets v", "Load Preset File…"] {
+    for control in ["More", "Load Preset File…"] {
         h.get_by_label(control).focus();
         h.run_steps(3);
         h.key_press_modifiers(Modifiers::NONE, Key::Enter);
@@ -58,7 +65,7 @@ fn the_presets_menu_loads_a_preset_file_and_says_so() {
     let insert = h.state().engine.session().tracks[0].mixer.inserts[0].clone().unwrap();
     assert_eq!((insert.preset.as_str(), insert.params["7"]), ("Quiet", 0.25));
     assert!(h.query_by_role_and_label(Role::Status, "Loaded preset Quiet").is_some(), "a screen reader hears it");
-    assert!(h.get_by_label("Presets v").is_focused(), "focus goes back to the menu's button");
+    assert!(h.get_by_label("More").is_focused(), "focus goes back to the menu's button");
 }
 
 /// A plugin's own editor, faked: open or not.
@@ -172,24 +179,25 @@ fn a_preset_can_be_named_with_the_mouse() {
     h.get_by_label("Insert A for Vox").click();
     h.run_steps(4);
     for name in ["Soft", "Loud"] {
-        h.get_by_label("Presets v").click();
-        h.run_steps(3);
+        press_save(&mut h);
         h.get_by_label("Preset name").click();
         h.run_steps(3);
         h.key_press_modifiers(Modifiers::COMMAND, Key::A);
         h.event(egui::Event::Text(name.into()));
         h.run_steps(2);
-        h.get_by_role_and_label(Role::Button, "Save").click();
+        let saves = h.query_all_by_role_and_label(Role::Button, "Save");
+        saves.max_by(|a, b| a.rect().top().total_cmp(&b.rect().top())).unwrap().click();
         h.run_steps(4);
         assert_eq!(h.state().engine.session().tracks[0].mixer.inserts[0].as_ref().unwrap().preset, name);
         assert!(h.query_by_label("Preset name").is_none(), "saving closes the menu");
     }
-    h.get_by_label("Presets v").click();
+    h.get_by_label("Loud, Presets").click();
     h.run_steps(3);
     assert!(h.query_by_role_and_label(Role::Button, "Soft").is_some());
-    h.get_by_role_and_label(Role::Button, "Loud").click();
+    h.get_by_role_and_label(Role::Button, "Soft").click();
     h.run_steps(3);
-    assert!(h.query_by_label("Preset name").is_none(), "so does picking one");
+    assert!(h.query_by_role_and_label(Role::Button, "Soft").is_none(), "so does picking one");
+    assert_eq!(h.state().engine.session().tracks[0].mixer.inserts[0].as_ref().unwrap().preset, "Soft");
 }
 
 /// Selects a clip in the Edit window, with Trim in the first insert, and presets kept in `dir`.
@@ -229,8 +237,7 @@ fn enter_saves_a_presets_name_and_delete_stays_with_a_refused_one() {
     assert!(clips > 0);
     let preset = |h: &Harness<'_, SoundApp>| h.state().engine.session().track(track).unwrap().mixer.inserts[0].as_ref().unwrap().preset.clone();
     let named = |h: &mut Harness<'_, SoundApp>, name: &str| {
-        h.get_by_label("Presets v").click();
-        h.run_steps(3);
+        press_save(h);
         h.get_by_label("Preset name").click();
         h.run_steps(3);
         retype(h, name);
@@ -385,8 +392,7 @@ fn clicking_select_all_in_a_preset_fields_menu_keeps_the_popup_open() {
     let track = h.state().engine.session().track_by_name("Kick").unwrap().id;
     h.state_mut().ui.plugin_windows.push((track, 0));
     h.run_steps(4);
-    h.get_by_label("Presets v").click();
-    h.run_steps(3);
+    press_save(&mut h);
     right_click_select_all(&mut h, "Preset name", "Crisp");
     h.key_press(Key::Escape);
     h.run_steps(3);
@@ -473,8 +479,7 @@ fn down_and_enter_in_a_preset_fields_edit_menu_runs_select_all_and_keeps_popup_o
     let track = h.state().engine.session().track_by_name("Kick").unwrap().id;
     h.state_mut().ui.plugin_windows.push((track, 0));
     h.run_steps(4);
-    h.get_by_label("Presets v").click();
-    h.run_steps(3);
+    press_save(&mut h);
     down_enter_select_all(&mut h, "Preset name", "Crisp");
     h.key_press(Key::Escape);
     h.run_steps(3);
@@ -532,8 +537,7 @@ fn escape_closes_only_the_edit_menu_and_keeps_typed_preset_name() {
     let track = h.state().engine.session().track_by_name("Kick").unwrap().id;
     h.state_mut().ui.plugin_windows.push((track, 0));
     h.run_steps(4);
-    h.get_by_label("Presets v").click();
-    h.run_steps(3);
+    press_save(&mut h);
     check_two_escapes(&mut h, "Preset name", "DraftWindowSave");
 
     // 4) Plugin Manager "Add folder…" menu ("Folder to scan").
@@ -627,10 +631,10 @@ fn the_browsers_preset_names_start_over_and_take_enter() {
 /// saves nothing.
 #[test]
 fn a_name_can_be_typed_at_once_in_a_menu_opened_with_enter() {
-    for button in ["Presets v", "Save current"] {
+    for button in ["Save", "Save current"] {
         let dir = tempfile::tempdir().unwrap();
         let mut app = app_with_a_selected_clip(dir.path());
-        if button == "Presets v" {
+        if button == "Save" {
             let track = app.engine.session().track_by_name("Kick").unwrap().id;
             app.ui.plugin_windows.push((track, 0));
         } else {
@@ -733,14 +737,14 @@ fn a_plugin_windows_given_up_name_does_not_come_back() {
         h.run_steps(3);
     };
     let name = |h: &Harness<'_, SoundApp>| h.get_by_label("Preset name").value().unwrap_or_default();
-    press(&mut h, "Presets v");
+    press_save(&mut h);
     let offered = name(&h);
     press(&mut h, "Preset name");
     retype(&mut h, "Given up");
     assert_eq!(name(&h), "Given up");
-    press(&mut h, "Presets v");
+    press_save(&mut h);
     assert!(h.query_by_label("Preset name").is_none());
-    press(&mut h, "Presets v");
+    press_save(&mut h);
     assert_eq!(name(&h), offered);
 
     press(&mut h, "Preset name");
@@ -749,7 +753,7 @@ fn a_plugin_windows_given_up_name_does_not_come_back() {
     h.run_steps(4);
     h.state_mut().run("mix.insert", json!({"track": "Kick", "slot": 0, "plugin": "eq_7band"})).unwrap();
     h.run_steps(4);
-    press(&mut h, "Presets");
+    press_save(&mut h);
     assert!(name(&h) != "Mine" && name(&h) != offered, "another plugin offers its own: {}", name(&h));
 }
 
@@ -839,19 +843,26 @@ fn the_captured_amps_window_loads_an_amp_file() {
 #[test]
 fn shift_tab_leaves_preset_name_for_the_row_above() {
     let dir = tempfile::tempdir().unwrap();
+    // A window too narrow for Save on its header has the name in the menu of presets.
+    let folder = dir.path().join(soundcraft_ui_egui::preset_folder_name("eq_1band"));
+    std::fs::create_dir_all(&folder).unwrap();
+    for name in ["Quiet", "Warm"] {
+        std::fs::write(folder.join(format!("{name}.json")), br#"{"params":{}}"#).unwrap();
+    }
     let mut h = preset_list(dir.path());
     let track = h.state().engine.session().track_by_name("Kick").unwrap().id;
-    h.state_mut().ui.plugin_windows.push((track, 0));
+    h.state_mut().run("mix.insert", json!({"track": "Kick", "slot": 1, "plugin": "eq_1band"})).unwrap();
+    h.state_mut().ui.plugin_windows = vec![(track, 1)];
     h.run_steps(4);
 
     // Open Presets with Enter: focus starts in `Preset name`, right below `Warm` (the last user preset row).
-    h.get_by_label("Presets v").focus();
+    h.get_by_label("Factory Default, Presets").focus();
     h.run_steps(2);
     h.key_press(Key::Enter);
     h.run_steps(4);
     assert!(h.get_by_role_and_label(Role::TextInput, "Preset name").is_focused(), "focus starts in Preset name");
 
-    // Shift+Tab moves focus to the row directly above `Preset name` (`Warm`), then up to `Quiet`, then `<factory default>`.
+    // Shift+Tab moves focus to the row directly above `Preset name` (`Warm`), then up to `Quiet`, then `Factory Default`.
     h.key_press_modifiers(Modifiers::SHIFT, Key::Tab);
     h.run_steps(3);
     assert!(h.get_by_role_and_label(Role::Button, "Warm").is_focused(), "Shift+Tab leaves Preset name for the row above it");
@@ -880,6 +891,8 @@ fn shift_tab_leaves_preset_name_for_the_row_above() {
     assert!(h.query_by_role_and_label(Role::TextInput, "Preset name").is_none());
 
     // Also verify Shift+Tab / Tab in Plugin Browser's Rename popup ("New name" -> "Rename" / "Delete").
+    h.state_mut().ui.plugin_windows.clear();
+    h.run_steps(4);
     h.get_by_label("Quiet, preset").click_secondary();
     h.run_steps(3);
     assert!(h.get_by_role_and_label(Role::TextInput, "New name").is_focused());

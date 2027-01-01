@@ -13,7 +13,7 @@ use std::sync::Arc;
 #[path = "../../../clap-host/tests/common/install.rs"]
 mod install;
 
-fn install_fixture() {
+pub(crate) fn install_fixture() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(install_fixture_now);
 }

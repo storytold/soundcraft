@@ -329,6 +329,8 @@ pub struct UiState {
     pub kept_look: Option<look::CustomLook>,
     /// How the windows of the built-in plugins look (`ui.plugin_skin`).
     pub plugin_skins: skin::PluginSkins,
+    /// The presets with a star in the plugin windows' lists, by plugin id.
+    pub preset_favorites: std::collections::BTreeMap<String, std::collections::BTreeSet<String>>,
     /// The main window's size (logical points) and maximized state, and the interface scale, as
     /// the desktop app last saw them; it restores them at launch.
     pub window_size: [f32; 2],
@@ -487,6 +489,7 @@ impl Default for UiState {
             look_id: None,
             kept_look: None,
             plugin_skins: skin::PluginSkins::default(),
+            preset_favorites: std::collections::BTreeMap::new(),
             window_size: [1600.0, 1000.0],
             window_maximized: false,
             ui_scale: 1.0,
@@ -1252,6 +1255,9 @@ pub struct SoundApp {
     /// The pointer/keyboard state of the last known UI phase. A hidden logic-only tick must not act
     /// on the previous pass's stale input.
     pointer_down: bool,
+    /// An Edit track's volume readout held a press at the end of the last pass. A release and a press in one pass then leave the
+    /// undo step open for that readout, which commits the release position into it before ending it.
+    edit_volume_press: bool,
     wants_keyboard: bool,
     /// Where a dropped audio file becomes an IR Reverb's response: its window, track and slot (last frame's rects).
     pub impulse_drop_targets: Vec<(egui::Rect, TrackId, usize)>,
@@ -1290,6 +1296,10 @@ pub struct SoundApp {
     pending_shots: Vec<control::PendingShot>,
     /// Session identity for screenshot/request binding; changes when the open session is replaced.
     doc_epoch: u64,
+    /// What the plugin windows' top rows keep between frames.
+    pub(crate) plugin_header: panels::plugin_header::HeaderState,
+    /// Hosted plugins' own editors inside a plugin window.
+    pub(crate) plugin_docks: panels::plugin_dock::Docks,
     /// Fresh viewport geometry from the host's raw input, including hidden logic-only ticks.
     host_geometry: Option<control::CaptureGeometry>,
     /// Monotonic host clock for transport simulation and frame pacing (never the UI input time).
