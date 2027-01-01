@@ -1638,7 +1638,7 @@ fn shared_free_slot<'a>(tracks: impl Iterator<Item = &'a soundcraft_model::Track
     free.iter().position(|n| *n == best)
 }
 
-/// The plugin with any `params` given, checked before anything changes, on top of its default
+/// The plugin with any `params` given, checked before anything changes, on top of its starting
 /// parameters for a built-in one. A hosted plugin keeps its own initial state for the rest: the
 /// defaults it reports need not be what it loads with (#2681).
 /// `at` is the one track and slot it goes to; parameter text is then parsed by the live instance
@@ -1647,7 +1647,7 @@ fn new_insert(e: &mut Engine, p: &Value, info: &soundcraft_dsp::PluginInfo, rate
     let mut ins = Insert::new(info.id);
     if !soundcraft_mix::is_third_party(info.id) {
         for pi in info.params {
-            ins.params.insert(pi.id.to_string(), pi.default);
+            ins.params.insert(pi.id.to_string(), info.start(pi));
         }
     }
     if let Some(params) = p.get("params") {

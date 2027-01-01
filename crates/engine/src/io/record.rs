@@ -3797,7 +3797,7 @@ mod record_tests {
         e.execute("mix.record_arm", &json!({"tracks": [vox.0], "value": false})).unwrap();
         let keys = e.execute("track.new", &json!({"kind": "instrument", "name": "Keys"})).unwrap()["tracks"][0].as_u64().unwrap();
         e.execute("mix.record_arm", &json!({"tracks": [keys], "value": true})).unwrap();
-        let ev = |at, status, data1| MidiTakeEvent { at, device: 0, status, data1, data2: 100 };
+        let ev = |at, status, data1| MidiTakeEvent { at, device: 0, status, data1, data2: 100, echo: false };
         // One note on each sixteenth of a bar.
         let notes: Vec<_> = (0..16).flat_map(|i| [ev(i * 6_000, 0x90, 60), ev(i * 6_000 + 3_000, 0x80, 60)]).collect();
         let part = add_midi_recording(&mut e, Range::new(0, 96_000), &notes, &[], false).clips[0];

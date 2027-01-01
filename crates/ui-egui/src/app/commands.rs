@@ -462,7 +462,10 @@ impl SoundApp {
         let agent = self.remote_request || crate::control::gesture_pending(self);
         let writes =
             ["session.", "track.", "clip.", "mix.", "midi.", "event.", "setup.", "options.", "video."].iter().any(|group| id.starts_with(group));
+        // (the Record buttons, and Play in Record Ready, start a take as Record does)
+        let records = id == "transport.record_ready" || (matches!(id, "transport.play" | "transport.toggle") && self.engine.record_ready_on());
         let edits = matches!(id, "edit.undo" | "edit.redo" | "mix.insert_state" | "transport.record")
+            || records
             || soundcraft_engine::find_command(id).is_some_and(|c| c.undoable || (c.journal && writes && !save));
         (agent && edits).then(|| "a session is being opened: wait until `ui.inspect` reports `opening` as null, or run `session.open.cancel`".into())
     }
@@ -1016,8 +1019,16 @@ impl SoundApp {
         self.ui.announce_status();
     }
 
-    /// The zoom commands centre the playhead while playing, else the insertion point, on the timeline, whose width
-    /// only the window knows.
+    /// The locator Left/Right Arrow last brought to the middle of the view, while the edit selection is still the one
+    /// it was brought there with: what the zoom commands keep in the middle (`locator_at`). A click elsewhere ends it.
+    pub(crate) fn centred_locator(&self) -> Option<i64> {
+        let selection = self.engine.session().edit.selection;
+        self.edit_layout.centred_locator.filter(|&(_, start, end)| (start, end) == (selection.start, selection.end)).map(|(at, _, _)| at)
+    }
+
+    /// The zoom commands centre the playhead while playing, else the insertion point (or keep in the middle what
+    /// `view.zoom_in` says stays there), on the timeline, whose width only the window knows. The locator a Left or
+    /// Right Arrow centred goes with them while the edit selection is unchanged.
     fn add_timeline_width(&self, id: &str, params: &mut Value) {
         let [x0, _, x1, _] = self.edit_layout.timeline;
         if matches!(id, "view.zoom_in" | "view.zoom_out" | "view.zoom_by")
@@ -1025,6 +1036,9 @@ impl SoundApp {
             && let Some(p) = params.as_object_mut()
         {
             p.entry("width_px").or_insert(serde_json::json!(x1 - x0));
+            if let Some(at) = self.centred_locator() {
+                p.entry("locator_at").or_insert(serde_json::json!(at));
+            }
         }
     }
 

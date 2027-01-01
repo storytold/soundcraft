@@ -1444,7 +1444,10 @@ fn control_ui(ui: &mut egui::Ui, page: PreferencesPage, section: &str, index: us
                 &mut draft.midi_note_compensation,
                 crate::localization::text("MIDI Notes and Controllers"),
                 match_color,
-            );
+            )
+            .on_hover_text(crate::localization::text(
+                "Delay what the clips of MIDI and instrument tracks play to external MIDI outputs by the audio output latency and the mixer's plug-in delay, so it sounds with the audio. MIDI Thru is never delayed.",
+            ));
         }
         Control::SendsDefault => {
             crate::controls::Picker::labelled(id, label("Sends Default to"))
