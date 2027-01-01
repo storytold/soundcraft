@@ -1101,6 +1101,9 @@ impl Plugin for Order {
     fn midi(&mut self, offset: usize, msg: [u8; 3]) {
         self.seen.lock().unwrap().push((offset, format!("midi {:02X} {}", msg[0], msg[1])));
     }
+    fn sysex(&mut self, offset: usize, message: &mut dyn Iterator<Item = &[u8]>) {
+        self.seen.lock().unwrap().push((offset, format!("sysex {:02X?}", message.collect::<Vec<_>>().concat())));
+    }
 }
 
 /// What the instrument gets, in call order with its offset, for the block starting at `start` of
@@ -1121,6 +1124,34 @@ fn heard_in_block(seqs: Vec<soundcraft_midi::Sequence>, start: i64) -> Vec<(usiz
     render_block(&mut eng, &s, start);
     let heard = seen.lock().unwrap();
     heard.clone()
+}
+
+fn packet(tick: i64, status: u8, data: &[u8]) -> soundcraft_midi::SysExEvent {
+    soundcraft_midi::SysExEvent { tick, status, data: data.to_vec() }
+}
+
+/// SysEx comes after the note-offs of its sample, and before the controllers, which it can reset, and the note-ons.
+#[test]
+fn sysex_plays_between_the_note_offs_and_the_controllers_of_its_sample() {
+    let note = |pitch, start| soundcraft_midi::Note { pitch, velocity: 90, release_velocity: 64, channel: 0, start, length: 480 };
+    let seq = soundcraft_midi::Sequence {
+        notes: vec![note(60, 480), note(62, 960)],
+        ctrls: vec![soundcraft_midi::CtrlEvent { tick: 960, channel: 0, kind: CtrlKind::Cc(7), value: 80 }],
+        sysex: vec![packet(960, 0xF0, &[0x7E, 0x7F, 0x09, 0x01, 0xF7])],
+    };
+    assert_eq!(heard_at_tick_960(seq), ["off 60", "sysex [F0, 7E, 7F, 09, 01, F7]", "midi B0 7", "on 62"]);
+}
+
+/// A message in several packets is one message, where its last packet is. One without an end, one whose start was trimmed
+/// off and an F7 packet that belongs to no message are not sent.
+#[test]
+fn sysex_in_packets_plays_as_one_message() {
+    let split = vec![packet(100, 0xF0, &[0x43]), packet(960, 0xF7, &[0x10]), packet(962, 0xF7, &[0x4C, 0xF7]), packet(963, 0xF7, &[0xF8])];
+    let unfinished = vec![packet(960, 0xF0, &[1]), packet(961, 0xF0, &[2, 0xF7]), packet(-1, 0xF0, &[3]), packet(964, 0xF7, &[4, 0xF7])];
+    let sysex = |sysex| soundcraft_midi::Sequence { sysex, ..Default::default() };
+    let heard = heard_in_block(vec![sysex(split), sysex(unfinished)], 23_808);
+    let heard: Vec<_> = heard.into_iter().filter(|(_, what)| what.starts_with("sysex")).collect();
+    assert_eq!(heard, [(192 + 50, "sysex [F0, 43, 10, 4C, F7]".to_string()), (192 + 25, "sysex [F0, 02, F7]".to_string())]);
 }
 
 /// What the instrument gets, in order, for the sample at tick 960 (sample 24 000) of a clip.
