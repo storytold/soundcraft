@@ -2602,11 +2602,11 @@ pub(crate) fn play_stored_params(plugin: &mut dyn Plugin, s: &Session, spec: &so
     }
 }
 
-/// Reads a hosted plugin's state. [`PluginStateReader::save_state`] is the plain read of the live instance. For a
-/// deliberate save, [`PluginStateReader::save_base_state`] also puts back the values the mixer holds under lanes
-/// the insert doesn't store, on another instance made from the bytes, so the playing one never moves. That costs
-/// the time of making an instance (a second or more for a big plugin), which is why routine reads (autosave, the
-/// window watch, moving a plugin, freezing) use the plain one.
+/// Reads a hosted plugin's state. [`PluginStateReader::save_state`] is the plain read of the live instance; every read
+/// the app makes (saves, autosave, the window watch, moving a plugin, freezing) uses it. [`PluginStateReader::save_base_state`]
+/// also puts back the values the mixer holds under lanes the insert doesn't store, on another instance made from the
+/// bytes, so the playing one never moves. That costs the time of making an instance (a second or more for a big
+/// plugin), so no command of the app calls it on the window's thread.
 struct BaseReader {
     reader: Box<dyn PluginStateReader>,
     bases: soundcraft_dsp::AutomationBases,
@@ -3073,8 +3073,8 @@ impl Side {
         self.read_states(|_| true, false)
     }
 
-    /// As [`Self::capture_states_checked`] for a deliberate save, where each state has the value its parameter returns
-    /// to under such a lane (see [`BaseReader`]): it can take long for each such instance.
+    /// As [`Self::capture_states_checked`], where each state has the value its parameter returns to under such a lane
+    /// (see [`BaseReader`]): it can take long for each such instance, so the app's saves don't use it.
     pub(crate) fn capture_base_states_checked(&mut self) -> (PluginStates, Vec<(TrackId, usize)>) {
         self.read_states(|_| true, true)
     }

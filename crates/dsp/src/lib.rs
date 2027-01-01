@@ -627,11 +627,10 @@ pub fn editor_title(plugin: &str, track: Option<&str>) -> String {
 pub trait PluginStateReader: Send {
     /// What [`Plugin::save_state`] would return; `None` once the instance is gone.
     fn save_state(&mut self) -> Option<Vec<u8>>;
-    /// As [`Self::save_state`] for a deliberate save of the session: where the mixer holds a
-    /// parameter under a lane the insert doesn't store, the state holds the value to return to, not the lane's.
-    /// A reader that can't tell, or can't make that, gives what [`Self::save_state`] gives. It can take long (it
-    /// may make another instance), so a routine read doesn't use it. `None` when the instance is gone or a hold
-    /// began or ended while it read.
+    /// As [`Self::save_state`]: where the mixer holds a parameter under a lane the insert doesn't store, the state
+    /// holds the value to return to, not the lane's. A reader that can't tell, or can't make that, gives what
+    /// [`Self::save_state`] gives. It can take long (it may make another instance), so it doesn't belong on the
+    /// window's thread. `None` when the instance is gone or a hold began or ended while it read.
     fn save_base_state(&mut self) -> Option<Vec<u8>> {
         self.save_state()
     }

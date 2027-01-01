@@ -693,9 +693,10 @@ impl SoundApp {
             // Third-party plugins keep state the session can't see: store it first, so it is
             // saved and heard however the command was reached. An edit made in a plugin's editor
             // since the last poll is taken first, or a queued older value would be stored beside
-            // the newer state. A deliberate save: a parameter held under an unstored lane is stored at the value it returns to.
+            // the newer state. A plain read of the live instances, as autosave makes: a save never builds another
+            // instance on the window's thread.
             self.apply_last_editor_edits();
-            Some(self.capture_plugin_states_for_save())
+            Some(self.capture_plugin_states_checked())
         } else {
             self.store_taken_plugin_states(id, &params)?;
             None
