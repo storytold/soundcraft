@@ -44,9 +44,8 @@ pub(crate) struct Values {
     grid_width: f32,
     custom_grid_colors: bool,
     grid_base: [u8; 3],
-    grid_hex: String,
     bar_base: [u8; 3],
-    bar_hex: String,
+    grid_layer: Option<GridLayer>,
     hide_grid_over_waveform: bool,
     pixel_coverage: bool,
     gpu_coverage: bool,
@@ -119,9 +118,8 @@ impl Default for Values {
             grid_width: 1.0,
             custom_grid_colors: false,
             grid_base: [0x90; 3],
-            grid_hex: "#909090".into(),
             bar_base: [0xC0; 3],
-            bar_hex: "#C0C0C0".into(),
+            grid_layer: None,
             hide_grid_over_waveform: true,
             pixel_coverage: true,
             gpu_coverage: true,
@@ -193,7 +191,31 @@ pub(crate) const MAX_PEAK_WINDOW_PIXELS: u32 = 6;
 const PEAK_WINDOW: std::ops::RangeInclusive<f32> = 1.0..=MAX_PEAK_WINDOW_PIXELS as f32;
 const PEAK_WINDOW_STEP: f32 = 0.25;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum GridLayer {
+    AboveClips,
+    BehindWaveforms,
+    BehindClips,
+}
+
+impl GridLayer {
+    pub(crate) const OPTIONS: [(&str, &str); 3] =
+        [("above_clips", "Above clips"), ("behind_waveforms", "Behind waveforms"), ("behind_clips", "Behind clips")];
+}
+
 impl WaveformAppearance {
+    pub(crate) fn take_legacy_grid_color(&mut self) -> Option<Color32> {
+        if !std::mem::take(&mut self.values.custom_grid_colors) {
+            return None;
+        }
+        let v = &mut self.values;
+        let color = if v.grid_base == [0x90; 3] && v.bar_base != [0xC0; 3] { v.bar_base } else { v.grid_base };
+        v.grid_base = [0x90; 3];
+        v.bar_base = [0xC0; 3];
+        Some(rgb(color))
+    }
+
     pub(crate) fn appearance(&self) -> Option<&Values> {
         self.custom_appearance.unwrap_or(!self.original).then_some(&self.values)
     }
@@ -262,13 +284,22 @@ impl WaveformAppearance {
             }
             "waveform_thickness" => adjust_percent(&mut v.thickness_percent, defaults.thickness_percent, 50..=250, value),
             "hide_grid_over_waveform" => {
-                if let Some(on) = toggle_value(value, defaults.hide_grid_over_waveform)? {
-                    v.hide_grid_over_waveform = on;
+                if let Some(on) = toggle_value(value, true)? {
+                    v.grid_layer = Some(if on { GridLayer::BehindWaveforms } else { GridLayer::AboveClips });
                 }
-                Ok(serde_json::json!({
-                    "value": v.hide_grid_over_waveform,
-                    "custom": v.hide_grid_over_waveform != defaults.hide_grid_over_waveform
-                }))
+                let hidden = v.grid_layer() != GridLayer::AboveClips;
+                Ok(serde_json::json!({"value": hidden, "custom": !hidden}))
+            }
+            "grid_layer" => {
+                if let Some(value) = value {
+                    v.grid_layer = Some(if value.is_null() {
+                        GridLayer::BehindWaveforms
+                    } else {
+                        serde_json::from_value(value.clone()).map_err(|_| "value must be above_clips, behind_waveforms, behind_clips, or null")?
+                    });
+                }
+                let layer = v.grid_layer();
+                Ok(serde_json::json!({"value": layer, "custom": layer != GridLayer::BehindWaveforms}))
             }
             "timeline_mix" => adjust_percent(&mut v.timeline_mix, defaults.timeline_mix, 0..=100, value),
             "folder_timeline_tint" => {
@@ -307,29 +338,41 @@ impl WaveformAppearance {
     pub(crate) fn controls(app: &mut crate::SoundApp, ui: &mut Ui, preset_grid: bool) {
         Self::render_controls(app, ui, true);
         let mode = crate::look::chosen(app);
-        let appearance = &mut app.ui.waveform_appearance;
-        appearance.color_controls(ui, preset_grid, mode);
+        let grid_color = crate::look::effective(&app.ui.custom_look, mode, craft_theme::ColorToken::OverlayGrid);
+        Self::color_controls(app, ui, preset_grid, mode, grid_color);
     }
 
-    fn color_controls(&mut self, ui: &mut Ui, preset_grid: bool, mode: craft_theme::Mode) {
+    fn color_controls(app: &mut crate::SoundApp, ui: &mut Ui, preset_grid: bool, mode: craft_theme::Mode, grid_color: Color32) {
+        let appearance = &mut app.ui.waveform_appearance;
         ui.separator();
-        let mut custom = self.appearance().is_some();
+        let mut custom = appearance.appearance().is_some();
         if ui.checkbox(&mut custom, text("Customize timeline and clips")).changed() {
-            self.custom_appearance = Some(custom);
+            appearance.custom_appearance = Some(custom);
         }
         ui.add_enabled_ui(custom, |ui| {
-            egui::CollapsingHeader::new(text("Selected Clips")).show(ui, |ui| self.values.selected.controls(ui));
-            egui::CollapsingHeader::new(text("Unselected Clips")).show(ui, |ui| self.values.unselected.controls(ui));
-            egui::CollapsingHeader::new(text("Timeline Background")).show(ui, |ui| self.values.timeline_controls(ui, mode));
-            egui::CollapsingHeader::new(text("Timeline Grid")).default_open(true).show(ui, |ui| self.values.grid_controls(ui, preset_grid));
+            egui::CollapsingHeader::new(text("Selected Clips")).show(ui, |ui| appearance.values.selected.controls(ui));
+            egui::CollapsingHeader::new(text("Unselected Clips")).show(ui, |ui| appearance.values.unselected.controls(ui));
+            egui::CollapsingHeader::new(text("Timeline Background")).show(ui, |ui| appearance.values.timeline_controls(ui, mode));
         });
+        egui::CollapsingHeader::new(text("Timeline Grid")).default_open(true).show(ui, |ui| {
+            egui::Grid::new("shared_grid_color").show(ui, |ui| {
+                crate::panels::look_window::adjustment_row(app, ui, "grid_color", "Grid color");
+            });
+            ui.add_enabled_ui(custom, |ui| {
+                app.ui.waveform_appearance.values.grid_controls(ui, preset_grid);
+                egui::Grid::new("grid_layer").show(ui, |ui| {
+                    crate::panels::look_window::adjustment_row(app, ui, "grid_layer", "Grid layering");
+                });
+            });
+        });
+        let appearance = &mut app.ui.waveform_appearance;
         ui.separator();
         ui.horizontal(|ui| {
             if ui.button(text("Reset Waveform Settings")).clicked() {
-                *self = Self::default();
+                *appearance = Self::default();
             }
             if ui.button(text("Copy Values")).clicked() {
-                ui.ctx().copy_text(self.values.export(self.original, self.appearance().is_some(), preset_grid, mode));
+                ui.ctx().copy_text(appearance.values.export(appearance.original, appearance.appearance().is_some(), preset_grid, mode, grid_color));
             }
         });
     }
@@ -452,14 +495,6 @@ impl Values {
             self.grid_opacity.control(ui, "Grid Line Opacity", GRID_OPACITY, preset_grid);
             points(ui, "Grid Line Width", &mut self.grid_width, 0.25..=4.0);
         });
-        ui.checkbox(&mut self.custom_grid_colors, text("Custom Grid Colors"));
-        ui.add_enabled_ui(self.custom_grid_colors, |ui| {
-            egui::Grid::new("waveform_grid_colors").show(ui, |ui| {
-                color(ui, "Bar Line Color", &mut self.bar_base, &mut self.bar_hex);
-                color(ui, "Grid Line Color", &mut self.grid_base, &mut self.grid_hex);
-            });
-        });
-        ui.checkbox(&mut self.hide_grid_over_waveform, text("Hide Grid Over Waveform"));
     }
 
     pub(crate) fn clip(&self, selected: bool) -> &ClipColors {
@@ -480,7 +515,7 @@ impl Values {
         brightness(color, self.timeline_brightness)
     }
 
-    fn export(&self, original: bool, custom_appearance: bool, preset_grid: bool, mode: craft_theme::Mode) -> String {
+    fn export(&self, original: bool, custom_appearance: bool, preset_grid: bool, mode: craft_theme::Mode, grid_color: Color32) -> String {
         serde_json::json!({
             "selected_clips": self.selected.export(),
             "unselected_clips": self.unselected.export(),
@@ -488,12 +523,10 @@ impl Values {
             "timeline_background_mix_percent": self.timeline_mix,
             "folder_timeline_tint": self.folder_timeline_tint,
             "timeline_background_brightness_percent": self.timeline_brightness,
-            "custom_grid_colors": self.custom_grid_colors,
-            "bar_line_color": hex(self.bar_base),
-            "grid_line_color": hex(self.grid_base),
+            "grid_line_color": crate::look::hex(grid_color),
             "grid_opacity_percent": self.grid_opacity.effective(GRID_OPACITY, preset_grid).0,
             "bar_line_opacity_percent": self.bar_opacity.effective(BAR_OPACITY, preset_grid).0,
-            "hide_grid_over_waveform": self.hide_grid_over_waveform,
+            "grid_layer": self.grid_layer(),
             "experimental_pixel_coverage": self.pixel_coverage,
             "bar_line_width_points": self.bar_width,
             "grid_line_width_points": self.grid_width,
@@ -511,16 +544,14 @@ impl Values {
         GridStyle {
             bars: f32::from(self.bar_opacity.effective(BAR_OPACITY, preset_grid).0) / 100.0,
             subdivisions: f32::from(self.grid_opacity.effective(GRID_OPACITY, preset_grid).0) / 100.0,
-            hide_over_waveform: self.hide_grid_over_waveform,
-            bar_color: self.custom_grid_colors.then(|| rgb(self.bar_base)),
-            subdivision_color: self.custom_grid_colors.then(|| rgb(self.grid_base)),
+            layer: self.grid_layer(),
             bar_width: self.bar_width,
             subdivision_width: self.grid_width,
         }
     }
 
-    pub(crate) fn hide_grid_over_waveform(&self) -> bool {
-        self.hide_grid_over_waveform
+    pub(crate) fn grid_layer(&self) -> GridLayer {
+        self.grid_layer.unwrap_or(if self.hide_grid_over_waveform { GridLayer::BehindWaveforms } else { GridLayer::AboveClips })
     }
 
     pub(crate) fn grid_mask_half_width(&self, pixels_per_point: f32) -> f32 {
@@ -624,9 +655,7 @@ impl ClipColors {
 pub(crate) struct GridStyle {
     pub bars: f32,
     pub subdivisions: f32,
-    pub hide_over_waveform: bool,
-    pub bar_color: Option<Color32>,
-    pub subdivision_color: Option<Color32>,
+    pub layer: GridLayer,
     pub bar_width: f32,
     pub subdivision_width: f32,
 }

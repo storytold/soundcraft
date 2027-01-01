@@ -8,7 +8,7 @@ use super::{
 use crate::spot::recorded_at;
 use crate::theme::selected_body_over;
 use crate::waveform::{self, WavePaint};
-use crate::waveform_appearance::{GridStyle, WaveformStyle, grid_mask::GridMask};
+use crate::waveform_appearance::{GridLayer, GridStyle, WaveformStyle, grid_mask::GridMask};
 use soundcraft_time::{FrameRate, GridScale, SampleRate, Timecode};
 use std::borrow::Borrow;
 use std::sync::Arc;
@@ -38,12 +38,13 @@ pub(super) struct GridLines {
     bars: Vec<f32>,
     grid: Vec<f32>,
     pub(super) positions: Vec<f32>,
+    custom_color: Option<Color32>,
 }
 
 impl GridLines {
     /// Collect and project visible lines before drawing any lanes in this frame.
-    pub(super) fn new(s: &Session, tl: Rect) -> Self {
-        let mut lines = Self::default();
+    pub(super) fn new(s: &Session, tl: Rect, custom_color: Option<Color32>) -> Self {
+        let mut lines = Self { custom_color, ..Self::default() };
         let view = Range::new(sample_at(s, tl, tl.min.x).max(0), sample_at(s, tl, tl.max.x));
         let sr = s.sample_rate;
         // Bar lines always; grid lines when enabled and dense enough.
@@ -69,25 +70,27 @@ impl GridLines {
         let layers = [(&self.bars, t.bar_line, true), (&self.grid, t.grid_line, false)];
         for (positions, color, bar) in layers {
             let veil = grid_veil(color, t.playlist_bg);
-            let stroke = style.map_or(Stroke::new(1.0, veil), |style| {
-                let (color, opacity, width) = if bar {
-                    (style.bar_color, style.bars, style.bar_width)
-                } else {
-                    (style.subdivision_color, style.subdivisions, style.subdivision_width)
-                };
-                let ink = color.map_or(veil, |c| Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), veil.a()));
-                let scaled = ink.gamma_multiply(opacity);
-                // If the timeline tint and line nearly match, use the stronger neutral at the chosen opacity.
-                let visible = crate::theme::composite(scaled, backdrop);
-                let strongest = if crate::theme::contrast_ratio(Color32::BLACK, backdrop) >= crate::theme::contrast_ratio(Color32::WHITE, backdrop) {
-                    Color32::BLACK
-                } else {
-                    Color32::WHITE
-                };
-                let minimum = strongest.gamma_multiply(0.5 * opacity);
-                let ink = if crate::theme::contrast_ratio(visible, backdrop) < 1.04 { minimum } else { scaled };
-                Stroke::new(width, ink)
-            });
+            let stroke = if let Some(color) = self.custom_color {
+                let (opacity, width) =
+                    style.map_or((1.0, 1.0), |style| if bar { (style.bars, style.bar_width) } else { (style.subdivisions, style.subdivision_width) });
+                Stroke::new(width, color.gamma_multiply(0.5 * opacity))
+            } else {
+                style.map_or(Stroke::new(1.0, veil), |style| {
+                    let (opacity, width) = if bar { (style.bars, style.bar_width) } else { (style.subdivisions, style.subdivision_width) };
+                    let scaled = veil.gamma_multiply(opacity);
+                    // If the timeline tint and line nearly match, use the stronger neutral at the chosen opacity.
+                    let visible = crate::theme::composite(scaled, backdrop);
+                    let strongest =
+                        if crate::theme::contrast_ratio(Color32::BLACK, backdrop) >= crate::theme::contrast_ratio(Color32::WHITE, backdrop) {
+                            Color32::BLACK
+                        } else {
+                            Color32::WHITE
+                        };
+                    let minimum = strongest.gamma_multiply(0.5 * opacity);
+                    let ink = if crate::theme::contrast_ratio(visible, backdrop) < 1.04 { minimum } else { scaled };
+                    Stroke::new(width, ink)
+                })
+            };
             if stroke.is_empty() {
                 continue;
             }
@@ -725,7 +728,7 @@ pub(super) fn draw_clip(cl: &ClipLane<'_>, clip: &Clip, cut: ClipCut, dim: bool,
         _ if selected && show_selection => Some((x0, x1)),
         _ => None,
     };
-    let mut mask = appearance.filter(|values| values.hide_grid_over_waveform()).and_then(|values| {
+    let mut mask = appearance.filter(|values| values.grid_layer() == GridLayer::BehindWaveforms).and_then(|values| {
         let shown = r.intersect(painter.clip_rect());
         (!grid_positions.is_empty() && shown.is_positive()).then(|| {
             let half_width = values.grid_mask_half_width(painter.pixels_per_point());

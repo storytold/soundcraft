@@ -196,9 +196,27 @@ impl SoundApp {
     }
 }
 
+pub(crate) fn migrate_grid_color(ui: &mut crate::UiState) {
+    if let Some(color) = ui.waveform_appearance.take_legacy_grid_color() {
+        for mode in [Mode::Dark, Mode::Light] {
+            if ui.custom_look.color(mode, ColorToken::OverlayGrid).is_none() {
+                ui.custom_look.set(mode, ColorToken::OverlayGrid, Some(color));
+            }
+        }
+    }
+}
+
 pub(crate) fn adjustment(app: &mut SoundApp, setting: &str, value: Option<&Value>) -> Result<Value, String> {
     let preset_grid = uses_preset_grid(app);
     let mode = chosen(app);
+    if setting == "grid_color" {
+        let mut params = json!({"token": ColorToken::OverlayGrid.path()});
+        if let Some(value) = value {
+            params["color"] = value.clone();
+        }
+        let color = set_color(app, &params)?;
+        return Ok(json!({"value": color["color"], "custom": color["custom"]}));
+    }
     let adjustments = &mut app.ui.theme_adjustments;
     let defaults = ThemeAdjustments::default();
     match setting {
@@ -668,7 +686,8 @@ pub(crate) fn params_doc(id: &str) -> Option<&'static str> {
             "\"light_clip_inversion\"|\"selection_strength\"|\"insert_tint\"|\"toolbar_hue\"|\"toolbar_saturation\"|\"toolbar_lightness\"|",
             "\"toolbar_contrast\"|\"tcp_hue\"|\"tcp_saturation\"|\"tcp_lightness\"|\"tcp_contrast\"|",
             "\"inserts_brightness\"|\"active_slot_brightness\"|\"ruler_brightness\"|\"tcp_background_brightness\"|\"toolbar_background_brightness\", ",
-            "Additional settings: custom_appearance, hide_grid_over_waveform, original_rendering, waveform_thickness. ",
+            "Additional settings: custom_appearance, grid_color, grid_layer (above_clips, behind_waveforms, behind_clips), ",
+            "hide_grid_over_waveform (legacy), original_rendering, waveform_thickness. ",
             "Renderer and navigation: pixel_coverage, gpu_pixel_coverage, smooth_envelope (bool), peak_window (1..6 px), ",
             "zoom_granularity and scroll_granularity (smooth or stepped). ",
             "value?: number|boolean|string|null} — read, set, or reset one appearance setting. Reply: {value, custom, min?, max?}"
@@ -916,6 +935,7 @@ impl SkinFile {
         ui.theme = self.mode;
         ui.theme_adjustments = self.adjustments;
         ui.waveform_appearance = self.waveform;
+        migrate_grid_color(ui);
         ui.track_tint = self.track_tint.clamp(0.0, 1.0);
         ui.ui_scale = self.interface_scale.clamp(0.75, 1.5);
         ui.pin_appearance = self.pin_appearance;

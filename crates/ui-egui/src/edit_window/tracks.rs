@@ -454,7 +454,8 @@ pub(super) fn track_row(app: &mut SoundApp, ui: &mut Ui, id: TrackId, row: Rect,
         }
     }
     // Shown grid lines go over the clips; otherwise the bar lines stay behind them.
-    if !s.edit.grid_lines {
+    let behind_clips = grid_style.is_some_and(|style| style.layer == crate::waveform_appearance::GridLayer::BehindClips);
+    if !s.edit.grid_lines || behind_clips {
         grid.draw(&painter, lane, &[], grid_style, lane_bg);
     }
     let view = Range::new(sample_at(&s, tl, tl.min.x), sample_at(&s, tl, tl.max.x));
@@ -484,7 +485,9 @@ pub(super) fn track_row(app: &mut SoundApp, ui: &mut Ui, id: TrackId, row: Rect,
     let clip_list = ui.scope_id().with(("timeline_clips", id.0));
     let show_playlists = track.view == "playlists";
     let playlist_name = if show_playlists { track.playlist().map(|playlist| playlist.name.as_str()) } else { None };
-    let mask_grid = s.edit.grid_lines && !track.is_folder() && grid_style.is_some_and(|style| style.hide_over_waveform);
+    let mask_grid = s.edit.grid_lines
+        && !track.is_folder()
+        && grid_style.is_some_and(|style| style.layer == crate::waveform_appearance::GridLayer::BehindWaveforms);
     let grid_positions = if mask_grid { &grid.positions[..] } else { &[] };
     let mut grid_coverage = Vec::new();
     for clip in &drawn {
@@ -514,7 +517,7 @@ pub(super) fn track_row(app: &mut SoundApp, ui: &mut Ui, id: TrackId, row: Rect,
             draw_clip(&ghost_lane, clip, ClipCut::default(), auto_view.is_some(), &[]);
         }
     }
-    if s.edit.grid_lines {
+    if s.edit.grid_lines && !behind_clips {
         grid.draw(&painter, lane, &grid_coverage, grid_style, lane_bg);
     }
     if let Some(p) = super::automation::shown_automation(track) {
@@ -653,6 +656,7 @@ fn playlist_lanes(app: &mut SoundApp, ui: &mut Ui, track: &Track, row: Rect, mai
             values.track_timeline_background(t.playlist_lane, timeline_folder_color(&s, track), crate::look::chosen(app))
         });
         let grid_style = values.map(|values| values.grid(crate::look::uses_preset_grid(app)));
+        let behind_clips = grid_style.is_some_and(|style| style.layer == crate::waveform_appearance::GridLayer::BehindClips);
         ui.painter().rect_filled(lane, 0.0, backdrop);
         // A file dragged in from outside and released on an alternate lane lands on its track's active playlist.
         app.file_drops.alternate_lane(track, lane);
@@ -662,6 +666,9 @@ fn playlist_lanes(app: &mut SoundApp, ui: &mut Ui, track: &Track, row: Rect, mai
         app.edit_layout.marker_lines.draw(&painter, lane);
         let sorted = pl.clips.is_sorted_by_key(|c| c.start);
         let view = Range::new(sample_at(&s, tl, tl.min.x), sample_at(&s, tl, tl.max.x));
+        if s.edit.grid_lines && behind_clips {
+            grid.draw(&painter, lane, &[], grid_style, backdrop);
+        }
         let cut_of = clip_cuts(&pl.clips);
         // The selection shows on every lane of a selected track: clicking inside it here promotes
         // that range of this take. During a drag, the other takes are greyed out.
@@ -684,7 +691,12 @@ fn playlist_lanes(app: &mut SoundApp, ui: &mut Ui, track: &Track, row: Rect, mai
         // Alternate lanes use their existing playlist slots; the main lane keeps its track ID.
         let clip_list = ui.scope_id().with(("timeline_clips", track.id.0, i));
         let mut coverage = Vec::new();
-        let positions = if s.edit.grid_lines && grid_style.is_some_and(|style| style.hide_over_waveform) { &grid.positions[..] } else { &[] };
+        let positions = if s.edit.grid_lines && grid_style.is_some_and(|style| style.layer == crate::waveform_appearance::GridLayer::BehindWaveforms)
+        {
+            &grid.positions[..]
+        } else {
+            &[]
+        };
         for c in pl.clips.iter().filter(|c| c.range().overlaps(&view)) {
             let mask = draw_clip(&clip_lane, c, cut_of(c), other, positions);
             if !positions.is_empty() {
@@ -692,7 +704,7 @@ fn playlist_lanes(app: &mut SoundApp, ui: &mut Ui, track: &Track, row: Rect, mai
             }
             super::clips::describe_settled_clip(&clip_lane, ui, clip_list, Some(&pl.name), c);
         }
-        if s.edit.grid_lines && grid_style.is_some() {
+        if s.edit.grid_lines && grid_style.is_some() && !behind_clips {
             grid.draw(&painter, lane, &coverage, grid_style, backdrop);
         }
         if let Some(span) = span {

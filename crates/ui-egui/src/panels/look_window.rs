@@ -187,7 +187,7 @@ fn basic_settings(app: &mut SoundApp, ui: &mut egui::Ui) {
         egui::Grid::new("basic_timeline").num_columns(3).max_col_width(184.0).spacing(vec2(12.0, 6.0)).show(ui, |ui| {
             adjustment_row(app, ui, "grid_opacity", "Grid line visibility");
             adjustment_row(app, ui, "bar_opacity", "Bar line visibility");
-            adjustment_row(app, ui, "hide_grid_over_waveform", "Hide Grid Over Waveform");
+            adjustment_row(app, ui, "grid_layer", "Grid layering");
             if !app.ui.waveform_appearance.appearance().is_some_and(|values| values.folder_tint_only()) {
                 adjustment_row(app, ui, "timeline_color", "Timeline tint color");
             }
@@ -243,7 +243,7 @@ fn basic_settings(app: &mut SoundApp, ui: &mut egui::Ui) {
     }
 }
 
-fn adjustment_row(app: &mut SoundApp, ui: &mut egui::Ui, setting: &str, label: &'static str) {
+pub(crate) fn adjustment_row(app: &mut SoundApp, ui: &mut egui::Ui, setting: &str, label: &'static str) {
     let name = text(label);
     let label = ui.label(name);
     let state = match crate::look::adjustment(app, setting, None) {
@@ -261,6 +261,18 @@ fn adjustment_row(app: &mut SoundApp, ui: &mut egui::Ui, setting: &str, label: &
         response.changed().then(|| json!(number))
     } else if let Some(mut on) = current.as_bool() {
         ui.checkbox(&mut on, "").labelled_by(label.id).changed().then(|| json!(on))
+    } else if setting == "grid_layer" {
+        let options = crate::waveform_appearance::GridLayer::OPTIONS;
+        let shown = options.iter().find(|(id, _)| current.as_str() == Some(*id)).map_or("", |(_, label)| text(label));
+        let mut selected = None;
+        crate::controls::Picker::from_label(name).selected_text(shown).show_ui(ui, |ui| {
+            for (id, label) in options {
+                if ui.choice(current.as_str() == Some(id), text(label)).clicked() {
+                    selected = Some(json!(id));
+                }
+            }
+        });
+        selected
     } else if let Some(original) = current.as_str().and_then(crate::look::parse_color) {
         let mut color = original;
         let swatch = color_swatch(ui, &mut color, egui::color_picker::Alpha::Opaque).labelled_by(label.id);

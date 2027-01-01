@@ -317,7 +317,8 @@ fn main_area_content(app: &mut SoundApp, ui: &mut Ui) {
     }
     app.edit_layout.content_h = content_h;
     let clip_rect = Rect::from_min_max(pos2(full.min.x, tl.min.y), pos2(full.max.x, tl.max.y));
-    let grid = clips::GridLines::new(app.engine.session(), tl);
+    let grid_color = app.ui.custom_look.color(crate::look::chosen(app), craft_theme::ColorToken::OverlayGrid);
+    let grid = clips::GridLines::new(app.engine.session(), tl, grid_color);
     let grid_revision = app.engine.revision;
     if let Some(values) = app.ui.waveform_appearance.appearance() {
         let painter = ui.painter().with_clip_rect(tl);

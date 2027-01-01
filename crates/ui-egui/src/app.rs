@@ -453,7 +453,8 @@ impl SoundApp {
 
     /// Takes the saved preferences (`ui.json`) at start, and gives the engine the ones it keeps
     /// itself: the Sample Rate Conversion Quality.
-    pub fn set_ui_state(&mut self, ui: UiState) {
+    pub fn set_ui_state(&mut self, mut ui: UiState) {
+        crate::look::migrate_grid_color(&mut ui);
         self.ui = ui;
         self.sync_src_quality();
     }
