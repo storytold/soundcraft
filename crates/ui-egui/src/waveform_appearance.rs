@@ -36,7 +36,9 @@ pub(crate) struct Values {
     timeline_base: Option<[u8; 3]>,
     timeline_hex: String,
     timeline_brightness: i8,
+    #[serde(deserialize_with = "GridOpacity::deserialize_bounded")]
     grid_opacity: GridOpacity,
+    #[serde(deserialize_with = "GridOpacity::deserialize_bounded")]
     bar_opacity: GridOpacity,
     bar_width: f32,
     grid_width: f32,
@@ -143,19 +145,34 @@ enum GridOpacity {
 }
 
 impl GridOpacity {
+    const RANGE: std::ops::RangeInclusive<u8> = 10..=100;
+
+    fn bounded(percent: u8) -> u8 {
+        percent.clamp(*Self::RANGE.start(), *Self::RANGE.end())
+    }
+
+    fn deserialize_bounded<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use serde::Deserialize as _;
+        Ok(match Self::deserialize(deserializer)? {
+            Self::Legacy(percent) => Self::Legacy(Self::bounded(percent)),
+            Self::Override { percent } => Self::Override { percent: Self::bounded(percent) },
+            Self::Automatic => Self::Automatic,
+        })
+    }
+
     fn effective(self, defaults: (u8, u8), preset: bool) -> (u8, u8) {
         let default = if preset { defaults.1 } else { defaults.0 };
         let percent = match self {
             Self::Automatic => default,
             Self::Legacy(percent) if percent == defaults.0 => default,
-            Self::Legacy(percent) | Self::Override { percent } => percent.min(100),
+            Self::Legacy(percent) | Self::Override { percent } => Self::bounded(percent),
         };
         (percent, default)
     }
 
     fn adjust(&mut self, defaults: (u8, u8), preset: bool, value: Option<&serde_json::Value>) -> Result<serde_json::Value, String> {
         let (mut percent, default) = self.effective(defaults, preset);
-        let result = crate::look::adjust_percent(&mut percent, default, 0..=100, value)?;
+        let result = crate::look::adjust_percent(&mut percent, default, i64::from(*Self::RANGE.start())..=i64::from(*Self::RANGE.end()), value)?;
         if let Some(value) = value {
             *self = if value.is_null() { Self::Automatic } else { Self::Override { percent } };
         }
@@ -165,7 +182,7 @@ impl GridOpacity {
     fn control(&mut self, ui: &mut Ui, label: &'static str, defaults: (u8, u8), preset: bool) {
         let (mut percent, _) = self.effective(defaults, preset);
         let label = ui.label(text(label));
-        if ui.add(egui::Slider::new(&mut percent, 0..=100).suffix("%")).labelled_by(label.id).changed() {
+        if ui.add(egui::Slider::new(&mut percent, Self::RANGE).suffix("%")).labelled_by(label.id).changed() {
             *self = Self::Override { percent };
         }
         ui.end_row();
