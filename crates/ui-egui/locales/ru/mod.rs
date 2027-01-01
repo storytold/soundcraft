@@ -342,6 +342,9 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Inverted phase was left out" => "Инверсия полярности не перенесена",
         "VCA links and VCA levels were left out" => "Связи с VCA и уровни VCA не перенесены",
         "Output routing was left out" => "Маршрутизация выходов не перенесена",
+        "AAF written, but its directory could not be synced. A power failure could lose the export ({error})." => {
+            "Файл AAF записан, но его папку не удалось синхронизировать с диском. При сбое питания экспорт может пропасть ({error})."
+        }
         "Plugins were left out" => "Плагины не перенесены",
         "Sends were left out" => "Посылы не перенесены",
         "Automation was left out" => "Автоматизация не перенесена",
