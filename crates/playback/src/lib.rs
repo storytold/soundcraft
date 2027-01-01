@@ -2187,31 +2187,90 @@ impl LivePlugins for PlayerLive {
     }
 }
 
+/// What [`open_input_first`] found: the output device to open on, the input opened on it (if it
+/// opened), and what the output's open need not do again.
+struct InputFirst {
+    device: cpal::Device,
+    input: Option<record::Recorder>,
+    /// The output's configuration as read before the device was switched to its rate (see
+    /// [`settle_output_rate`]), with the buffer size a throwaway stream of that switch read: read
+    /// again afterwards it would list the device's new default rate as the fallback, and the
+    /// output's open would wait for the switch a second time. `None` when it was not read.
+    configured: Option<Configured>,
+}
+
+/// An output device's configuration ([`output_config`]) and the buffer size a rate switch's
+/// throwaway stream read (see [`settle_output_rate`]).
+type Configured = (Vec<stream::OutputConfig>, Option<stream::OutputConfig>, String, Option<Option<u32>>);
+
+/// On Core Audio, switch `device` to the rate of the first configuration `picked` before any
+/// stream that stays open is built on it, and wait for the device's late report of the switch (see
+/// [`settle_rate_switch`]): a stream built before that report ends on it. `read` gets the buffer
+/// size the throwaway read. Other audio systems build nothing.
+fn settle_output_rate(device: &cpal::Device, picked: &[stream::OutputConfig], name: &str, read: &std::cell::Cell<Option<Option<u32>>>) {
+    use cpal::traits::DeviceTrait;
+    let Some((config, format, _)) = picked.first().copied() else { return };
+    let current = || device.default_output_config().ok().map(|c| c.sample_rate());
+    let target = config.sample_rate;
+    let build = |device_buffer: bool, report| {
+        let buffer_size = if device_buffer { cpal::BufferSize::Default } else { config.buffer_size };
+        let stream = throwaway_output(device, cpal::StreamConfig { buffer_size, ..config }, format, report)?;
+        Some(Throwaway { stream, sets_no_size: buffer_size == cpal::BufferSize::Default, read })
+    };
+    if settle_rate_switch(std::env::consts::OS, current, target, build, RATE_SETTLE) {
+        log::info!("audio device: {name} switched to {target} Hz before opening");
+    }
+}
+
+/// Open an input first at the rate the output opens at (`at`), where the input `offers` it, after
+/// `settle` ran: on Core Audio a stream built on a device that is still to switch to that rate ends
+/// on the device's late report of the switch, so the switch and its wait come first. `open` gets
+/// the rate. Nothing is settled or opened when the input does not offer the rate.
+fn open_first_input<I>(at: u32, offers: impl Fn(u32) -> bool, settle: impl FnOnce(), open: impl FnOnce(u32) -> Option<I>) -> Option<I> {
+    let Some(rate) = input_first_rate(at, offers) else {
+        log::info!("audio input not opened with the output: it does not offer {at} Hz, the rate the output opens at");
+        return None;
+    };
+    settle();
+    open(rate)
+}
+
 /// Look up the output and input `cfg` chooses on `host` and, where they are one device the input
 /// opens first on (see [`devices::open_in_order`]), open the input at the rate the output is about
-/// to open at (`want`: the session's, `want_ch`: the main mix's width). `Some` with the output
-/// device and the input when the two are one device, else `None`.
-fn open_input_first(host: &cpal::Host, cfg: &AudioConfig, want: u32, want_ch: u16) -> Option<(cpal::Device, Option<record::Recorder>)> {
+/// to open at (`want`: the session's, `want_ch`: the main mix's width), after the device has been
+/// switched to that rate ([`settle_output_rate`]). An input left at Default under ASIO is the
+/// output's device ([`devices::input_follows_output`]). `Some` when the two are one device, else
+/// `None`.
+fn open_input_first(host: &cpal::Host, cfg: &AudioConfig, want: u32, want_ch: u16) -> Option<InputFirst> {
     let name = host.id().name();
     let find = |output| devices::chosen_or_default(host, cfg, output);
     // The rates the output tries: the chosen one, then the session's.
     let rates: Vec<u32> = cfg.sample_rate.into_iter().chain(Some(want)).collect();
     let set_rate = |d: &cpal::Device| name == "ASIO" && stream::set_driver_rate(d, &rates);
+    let configured = std::cell::RefCell::new(None);
     let open = |output: &cpal::Device, input: &cpal::Device| {
         // The rate the output opens at first: the first configuration picked for the chosen
         // rate, else the device's default (see `output_attempts`).
-        let (picked, default, _) = output_config(output, want, want_ch, cfg).ok()?;
+        let (picked, default, device_name) = output_config(output, want, want_ch, cfg).ok()?;
         let at = first_output_rate(&picked, default.as_ref())?;
-        let Some(rate) = input_first_rate(at, |rate| record::offers_input_rate(input, rate)) else {
-            log::info!("audio input not opened with the output: it does not offer {at} Hz, the rate the output opens at");
-            return None;
-        };
-        record::Recorder::open_first(cfg, input, rate)
-            .inspect(|r| log::info!("audio input opened first with the output: {} @ {rate} Hz", r.device_name))
-            .inspect_err(|e| log::info!("audio input not opened with the output: {e}"))
-            .ok()
+        let read = std::cell::Cell::new(None);
+        let opened = open_first_input(
+            at,
+            |rate| record::offers_input_rate(input, rate),
+            || settle_output_rate(output, &picked, &device_name, &read),
+            |rate| {
+                record::Recorder::open_first(cfg, input, rate)
+                    .inspect(|r| log::info!("audio input opened first with the output: {} @ {rate} Hz", r.device_name))
+                    .inspect_err(|e| log::info!("audio input not opened with the output: {e}"))
+                    .ok()
+            },
+        );
+        // Kept as read here, switched or not: the output's open goes on from it.
+        *configured.borrow_mut() = Some((picked, default, device_name, read.get()));
+        opened
     };
-    devices::open_in_order(name, find, set_rate, open)
+    let (device, input) = devices::open_in_order(name, find, set_rate, open)?;
+    Some(InputFirst { device, input, configured: configured.into_inner() })
 }
 
 /// What the output asks for: `cfg` at the session's rate `want`, or, on a reopen after a reset
@@ -2277,7 +2336,8 @@ fn input_first_dropped(host: &str, retried: bool, input_rate: u32, output_rate: 
 /// only after `UnsupportedConfig`) before the device's default configuration, each at the requested
 /// buffer size, then the device default by size when it is known, then cpal's default
 /// (`output_attempts`, `devices::buffer_attempts`). On Core Audio, a device at another rate than
-/// the first picked configuration is switched first (`settle_rate_switch`). When the system default
+/// the first picked configuration is switched first (`settle_rate_switch`), before an input opened
+/// first on it too (see `settle_output_rate`), and not again for the output. When the system default
 /// device cannot open or start, the fallback outputs are tried (see [`devices::fallback_devices`]).
 ///
 /// `keep_device_rate` (a reopen after a device reset, [`Player::reopened_after_reset`]): the devices
@@ -2301,28 +2361,36 @@ fn try_output(session: &Arc<Session>, cfg: &AudioConfig, keep_device_rate: bool,
     // rate the output opens at, also on a reopen after a reset.
     let (asked, rate, opens_first) = open_requests(cfg, want, present, input_first);
     let first = if opens_first { open_input_first(&host, &asked, rate, want_ch) } else { None };
+    let (first_device, mut input, mut configured) = match first {
+        Some(InputFirst { device, input, configured }) => (Some(device), input, configured),
+        None => (None, None, None),
+    };
     // The output streams built: one built after another failed (or would not start) is not the
     // first stream tried, which an input opened first on ASIO does not survive.
     let builds = std::cell::Cell::new(0usize);
     // The output device the input opened on is the one to open: looked up again now, an ASIO
     // device could be missing while the input holds its driver. On ASIO and Core Audio the list
     // `devices::candidates` gives is that one device too (the chosen one, else the default).
-    let (candidates, is_default, expected): (Box<dyn Iterator<Item = cpal::Device>>, bool, usize) = match &first {
-        Some((device, _)) => (Box::new(std::iter::once(device.clone())), cfg.output.is_none(), 1),
+    let (candidates, is_default, expected): (Box<dyn Iterator<Item = cpal::Device>>, bool, usize) = match first_device {
+        Some(device) => (Box::new(std::iter::once(device)), cfg.output.is_none(), 1),
         None => {
             let (candidates, is_default, expected) = devices::candidates(cfg, true);
             (Box::new(candidates), is_default, expected)
         }
     };
-    let mut input = first.and_then(|(_, input)| input);
     let opened = first_working(
         candidates,
         |device| {
-            output_config(device, rate, want_ch, &asked).inspect_err(|e| {
+            // The device the input opened first on was configured, and switched to its rate, before
+            // that input opened: what was read then is what the open goes on from.
+            if let Some(carried) = configured.take() {
+                return Ok(carried);
+            }
+            output_config(device, rate, want_ch, &asked).map(|(picked, default, name)| (picked, default, name, None)).inspect_err(|e| {
                 log::warn!("cannot open audio output {}: {e}", devices::device_name(device).unwrap_or_default());
             })
         },
-        |device, (picked, default, name)| {
+        |device, (picked, default, name, switched_read)| {
             // On Core Audio, a device at another rate switches on a throwaway stream first,
             // so the stream that plays does not end on the device's late report of its own
             // switch. `settle_rate_switch` does nothing on other hosts, which open as before.
@@ -2331,20 +2399,10 @@ fn try_output(session: &Arc<Session>, cfg: &AudioConfig, keep_device_rate: bool,
             // the open's time limit (see `Throwaway`).
             // A reopen after a reset asks for the first device's present rate, so that device,
             // already at it, is not switched; a fallback device at another rate is switched to it.
-            let read = std::cell::Cell::new(None);
-            if let Some((config, format, _)) = picked.first().copied() {
-                use cpal::traits::DeviceTrait;
-                let current = || device.default_output_config().ok().map(|c| c.sample_rate());
-                let target = config.sample_rate;
-                let build = |device_buffer: bool, report| {
-                    let buffer_size = if device_buffer { cpal::BufferSize::Default } else { config.buffer_size };
-                    let stream = throwaway_output(device, cpal::StreamConfig { buffer_size, ..config }, format, report)?;
-                    Some(Throwaway { stream, sets_no_size: buffer_size == cpal::BufferSize::Default, read: &read })
-                };
-                if settle_rate_switch(std::env::consts::OS, current, target, build, RATE_SETTLE) {
-                    log::info!("audio device: {name} switched to {target} Hz before opening");
-                }
-            }
+            // A device an input opened first on was switched before that input opened: it is at
+            // the rate now, and nothing is waited for again.
+            let read = std::cell::Cell::new(*switched_read);
+            settle_output_rate(device, picked, name, &read);
             // The device's own buffer by size (`devices::default_buffer`; Core Audio only), read
             // at the picked rate, which a settle that built a throwaway has switched it to.
             let (probe, format, want) = probe_config(picked.first().copied(), *default)?;
@@ -2412,7 +2470,7 @@ fn try_output(session: &Arc<Session>, cfg: &AudioConfig, keep_device_rate: bool,
             )
         },
     );
-    let (i, device, (_, _, name), (attempt, (opened, mut extras))) = match opened {
+    let (i, device, (_, _, name, _), (attempt, (opened, mut extras))) = match opened {
         Ok(found) => found,
         Err(none) => {
             if let Some(e) = &none.first_error {
@@ -2555,7 +2613,9 @@ mod tests;
 
 #[cfg(test)]
 mod input_first_tests {
-    use super::{first_output_rate, input_first_dropped, input_first_rate, input_survives_output_open, open_requests, output_request};
+    use super::{
+        first_output_rate, input_first_dropped, input_first_rate, input_survives_output_open, open_first_input, open_requests, output_request,
+    };
     use crate::AudioConfig;
 
     /// A reopen after a reset asks for the rate the device runs at now and no chosen rate, for the
@@ -2599,6 +2659,66 @@ mod input_first_tests {
         assert!(input_survives_output_open("ASIO", false));
         assert!(!input_survives_output_open("ASIO", true), "the failed build took the input's buffers");
         assert!(input_survives_output_open("CoreAudio", true), "Core Audio streams have buffers of their own");
+    }
+
+    /// Core Audio reports a rate switch late and ends the stream built before the report. The input
+    /// opened first is built after the switch and its report, and the output's own settle then
+    /// finds the device at the rate: no stream of the input is built on a device still to switch,
+    /// and nothing is waited for twice.
+    #[test]
+    fn a_delayed_rate_report_reaches_the_throwaway_before_the_input_opens() {
+        use crate::stream::settle_rate_switch;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::Duration;
+        let rate = std::cell::Cell::new(44_100);
+        let reported = Arc::new(AtomicBool::new(false));
+        // The device switches as the throwaway builds and reports it 50 ms later.
+        let settle = |wait: Duration, built: &std::cell::Cell<u32>| {
+            settle_rate_switch(
+                "macos",
+                || Some(rate.get()),
+                48_000,
+                |_, report| {
+                    built.set(built.get() + 1);
+                    rate.set(48_000);
+                    let reported = Arc::clone(&reported);
+                    std::thread::spawn(move || {
+                        std::thread::sleep(Duration::from_millis(50));
+                        reported.store(true, Ordering::SeqCst);
+                        let _ = report.send(());
+                    });
+                    Some(())
+                },
+                wait,
+            )
+        };
+        let built = std::cell::Cell::new(0);
+        let opened = open_first_input(
+            48_000,
+            |_| true,
+            || {
+                assert!(settle(Duration::from_secs(5), &built));
+            },
+            |_| Some((rate.get(), reported.load(Ordering::SeqCst))),
+        );
+        assert_eq!(opened, Some((48_000, true)), "the input opened at the new rate, after the report");
+        assert_eq!(built.get(), 1);
+        // The output's open: the device is at the rate, so nothing is built and nothing waited for.
+        let start = std::time::Instant::now();
+        assert!(!settle(Duration::from_secs(5), &built));
+        assert_eq!(built.get(), 1, "the output builds no second throwaway");
+        assert!(start.elapsed() < Duration::from_secs(1));
+    }
+
+    /// An input that lacks the output's rate is not opened first, and the device is not switched
+    /// for it: the output's own open does that.
+    #[test]
+    fn an_input_that_lacks_the_outputs_rate_switches_nothing() {
+        let switched = std::cell::Cell::new(false);
+        let opened = open_first_input(48_000, |_| false, || switched.set(true), |_| Some(()));
+        assert_eq!(opened, None);
+        assert!(!switched.get());
     }
 
     #[test]

@@ -780,9 +780,20 @@ pub(crate) fn in_open_order(host: &str) -> bool {
     matches!(host, "ASIO" | "CoreAudio")
 }
 
-/// The device `cfg` chooses for output (or input), else the system default when it chooses none.
-/// A chosen device that is not there gives `None`: the input does not open first in its place.
+/// Whether an input `cfg` leaves unchosen (`chosen`: it names one) is the output's own device
+/// under audio system `system`, not the system default input: under ASIO only one driver loads at
+/// a time, so the input left at Default opens on the driver that plays (`Player::open_input`), and
+/// the Playback Engine picker says so. On Core Audio it is the system default input, which can be
+/// another device than the output.
+pub(crate) fn input_follows_output(system: &str, chosen: bool) -> bool {
+    system == "ASIO" && !chosen
+}
+
+/// The device `cfg` chooses for output (or input), else the system default when it chooses none;
+/// an ASIO input left at Default is the output's device ([`input_follows_output`]). A chosen
+/// device that is not there gives `None`: the input does not open first in its place.
 pub(crate) fn chosen_or_default(host: &cpal::Host, cfg: &AudioConfig, output: bool) -> Option<cpal::Device> {
+    let output = output || input_follows_output(host.id().name(), cfg.input.is_some());
     match choice(cfg, output) {
         Some(name) => chosen_device(host, Some(name), output),
         None => default_device(host, output),
@@ -1232,6 +1243,17 @@ mod tests {
         };
         let got = open_in_order("ASIO", find, |_| true, |_, d: &&str| Some(*d));
         assert_eq!(got, Some(("ASIO Fireface USB", None)));
+    }
+
+    /// An ASIO input left at Default is the output's driver, as the picker says, not the host's
+    /// default input, which can be another installed driver; on Core Audio it is the system
+    /// default input.
+    #[test]
+    fn an_unchosen_asio_input_is_the_outputs_device() {
+        assert!(input_follows_output("ASIO", false));
+        assert!(!input_follows_output("ASIO", true), "an input chosen by name is looked up by name");
+        assert!(!input_follows_output("CoreAudio", false), "Core Audio has its own default input");
+        assert!(!input_follows_output("WASAPI", false));
     }
 
     /// The default input moved only when both identities are known and differ, and is asked only

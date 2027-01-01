@@ -937,6 +937,10 @@ pub struct SoundApp {
     /// or monitor reopens the input when the default is another device now (see
     /// `SoundApp::recheck_default_input`).
     default_input_unchecked: bool,
+    /// The tuner, shown with no track or take asking, has looked at that default for itself: it
+    /// does not ask again while it is shown, and the record's check stays due
+    /// (`default_input_unchecked`).
+    default_input_tuner_checked: bool,
     /// What the status line said for want of an audio input, to go once an input opens (see
     /// `SoundApp::input_back`).
     input_problem: Option<String>,

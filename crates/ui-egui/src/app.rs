@@ -82,6 +82,7 @@ impl SoundApp {
             punch_reached: false,
             recorder_failed: false,
             default_input_unchecked: false,
+            default_input_tuner_checked: false,
             input_problem: None,
             auto_reopened: None,
             reopen_pending: None,
