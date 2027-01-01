@@ -693,12 +693,17 @@ impl Tokens {
         best
     }
 
-    /// `ink` for something drawn on a selected list row, or black or white where a look's row colour hides `ink`:
+    /// `ink` for something drawn on a selected list row, or the text colour, black or white where the row colour hides `ink`:
     /// below `least` to 1 on the row, over a panel or in a window.
     pub fn on_row(&self, ink: Color32, least: f32) -> Color32 {
         let rows = [self.panel_bg, self.panel_bg2].map(|under| composite(self.row_selected, under));
-        let reads = |c: &Color32| rows.iter().all(|row| contrast_ratio(*c, *row) >= least);
-        [ink, Color32::BLACK, Color32::WHITE].into_iter().find(reads).unwrap_or(ink)
+        // A translucent colour counts as it looks on the row.
+        let worst = |c: Color32| rows.map(|row| contrast_ratio(composite(c, row), row)).into_iter().fold(f32::INFINITY, f32::min);
+        // The text colour comes first: dim text must not stand out more than normal text.
+        let inks = [ink, self.text, Color32::BLACK, Color32::WHITE];
+        // On a translucent row over panels far apart none may reach `least` on both: then the one that reads best.
+        let best = || inks.into_iter().max_by(|a, b| worst(*a).total_cmp(&worst(*b)));
+        inks.into_iter().find(|c| worst(*c) >= least).or_else(best).unwrap_or(ink)
     }
 
     /// The thumb of a scroll bar drawn on `bg`: `bg` mixed toward the text colour just far enough to read as a
@@ -2156,8 +2161,20 @@ mod tests {
                     let ratio = contrast_ratio(t.on_row(ink, least), row);
                     assert!(ratio >= least, "{}, {mode:?}: {ink:?} on {row:?} is {ratio:.2}", look.id);
                 }
+                let [dim, text] = [t.text_dim, t.text].map(|ink| contrast_ratio(t.on_row(ink, 4.5), row));
+                assert!(dim <= text, "{}, {mode:?}: dim text stands out more ({dim:.2}) than normal text ({text:.2})", look.id);
             }
         }
+    }
+
+    #[test]
+    fn a_translucent_text_or_row_color_still_reads_on_a_selected_row() {
+        let half = Color32::from_black_alpha(128);
+        let faint = Tokens { text: half, ..Tokens::LIGHT };
+        assert_eq!(faint.on_row(faint.text, 4.5), Color32::BLACK, "half black is 3.5:1 on the row");
+        // The row is grey over one panel and black over the other: nothing reads at 4.5:1 on both.
+        let apart = Tokens { panel_bg: Color32::WHITE, panel_bg2: Color32::BLACK, row_selected: half, ..Tokens::LIGHT };
+        assert_eq!(apart.on_row(apart.text, 4.5), Color32::WHITE, "the one that reads best");
     }
 
     #[test]
