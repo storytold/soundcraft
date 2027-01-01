@@ -9631,9 +9631,13 @@ mod tests {
     #[test]
     fn a_pass_stopped_before_the_transport_started_makes_no_clip() {
         for (end, looped) in [(48_000, false), (96_000, false), (96_000, true)] {
-            // The audio engine runs on its own thread: now and then it is quicker than the Stop.
+            // The audio engine runs on its own thread: now and then it is quicker than the Stop. With a block every 70 ms,
+            // the next one is about 60 ms away after `let_the_engine_run`, so a busy computer gets the Stop in as well.
             let in_time = (0..50).any(|_| {
                 let (mut app, track) = app_with_a_keyboard();
+                let player = soundcraft_playback::Player::slow_clock_for_tests(app.engine.session_arc(), std::time::Duration::from_millis(70));
+                app.attach_midi(&player);
+                app.player = Some(player);
                 app.run("edit.select", json!({"start": 48_000, "end": end})).unwrap();
                 app.engine.session_mut().edit.loop_record = looped;
                 let feed = std::sync::Arc::clone(app.midi_inputs.as_ref().unwrap().feed());
@@ -9644,7 +9648,12 @@ mod tests {
                     Ok(Vec::new())
                 }));
                 app.start_recording(None);
+                let asked = std::time::Instant::now();
                 app.stop_play();
+                // The Stop waits this long for the engine (`await_captured`). Without its answer, this try says nothing.
+                if asked.elapsed() >= std::time::Duration::from_millis(100) {
+                    return false;
+                }
                 let stopped = feed.stopped_before_it_ran();
                 assert_eq!(app.engine.session().track(track).unwrap().clips().is_empty(), stopped, "to {end}, looped: {looped}");
                 stopped

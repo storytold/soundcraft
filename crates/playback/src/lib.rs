@@ -623,6 +623,9 @@ enum Late {
     Here(Tried),
 }
 
+/// How often the silent clock asks for audio.
+const CLOCK_BLOCK: std::time::Duration = std::time::Duration::from_millis(10);
+
 /// What opening the output device came to.
 enum Tried {
     Opened(Box<OpenOutput>),
@@ -1198,7 +1201,7 @@ impl Player {
             Tried::NoDevice => {
                 let (tx, rx) = channel();
                 let (gtx, grx) = channel();
-                Player::silent_clock_with(Shared::new(), tx, rx, Arc::clone(session), shared_side(grx), gtx)
+                Player::silent_clock_with(Shared::new(), tx, rx, Arc::clone(session), shared_side(grx), gtx, CLOCK_BLOCK)
             }
         }
     }
@@ -1212,7 +1215,7 @@ impl Player {
         gtx: Sender<Vec<Box<dyn Plugin>>>,
     ) -> Player {
         let s = Arc::new(Session::new("Untitled", soundcraft_time::SampleRate::new(rate).unwrap_or_default()));
-        Player::silent_clock_with(shared, tx, rx, s, side, gtx)
+        Player::silent_clock_with(shared, tx, rx, s, side, gtx, CLOCK_BLOCK)
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -1223,6 +1226,7 @@ impl Player {
         session: Arc<Session>,
         side: Arc<Mutex<Side>>,
         gtx: Sender<Vec<Box<dyn Plugin>>>,
+        block: std::time::Duration,
     ) -> Player {
         let rate = session.sample_rate.hz();
         // Handed back when the clock stops, like a stream's callback ([`ReturnedOnDrop`]).
@@ -1237,7 +1241,7 @@ impl Player {
             let mut last = std::time::Instant::now();
             while !stopped.load(Ordering::Relaxed) {
                 let Some(state) = state.state() else { break };
-                std::thread::sleep(std::time::Duration::from_millis(10));
+                std::thread::sleep(block);
                 let now = std::time::Instant::now();
                 let frames = ((now - last).as_secs_f64() * state.device_rate) as usize;
                 last = now;
@@ -1303,6 +1307,7 @@ impl Player {
         session: Arc<Session>,
         side: Arc<Mutex<Side>>,
         _gtx: Sender<Vec<Box<dyn Plugin>>>,
+        _block: std::time::Duration,
     ) -> Player {
         Player {
             keeps_device_rate: false,
@@ -1838,7 +1843,17 @@ impl Player {
         let side = Arc::new(Mutex::new(Side::new(session.sample_rate.as_f64() as f32, grx)));
         let shared = Shared::new();
         shared.output_latency.observe(Some(latency), 480, session.sample_rate.hz());
-        Player::silent_clock_with(shared, tx, rx, session, side, gtx)
+        Player::silent_clock_with(shared, tx, rx, session, side, gtx, CLOCK_BLOCK)
+    }
+
+    /// Silent callback clock that runs only once every `block`, for tests that have to act before the next callback.
+    #[doc(hidden)]
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn slow_clock_for_tests(session: Arc<Session>, block: std::time::Duration) -> Player {
+        let (tx, rx) = channel();
+        let (gtx, grx) = channel();
+        let side = Arc::new(Mutex::new(Side::new(session.sample_rate.as_f64() as f32, grx)));
+        Player::silent_clock_with(Shared::new(), tx, rx, session, side, gtx, block)
     }
 
     /// A player on the silent clock whose output `name` is already lost (or, with `stalled`, has
@@ -1850,7 +1865,7 @@ impl Player {
         let (tx, rx) = channel();
         let (gtx, grx) = channel();
         let side = Arc::new(Mutex::new(Side::new(session.sample_rate.as_f64() as f32, grx)));
-        let mut p = Player::silent_clock_with(Shared::new(), tx, rx, session, side, gtx);
+        let mut p = Player::silent_clock_with(Shared::new(), tx, rx, session, side, gtx, CLOCK_BLOCK);
         p.device_name = name.into();
         p.silent = false;
         if stalled {
