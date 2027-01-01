@@ -1765,7 +1765,7 @@ impl SoundApp {
             followed,
         } = ended;
         // What Cancel Take in the post-roll deletes, and how it knows the step this take makes.
-        let files = plan.takes.iter().map(|t| t.path.clone()).chain(takes.iter().map(|(_, path)| path.clone())).collect();
+        let files = takes.iter().map(|(_, path)| path.clone()).collect();
         let step_before = self.engine.undo_step();
         let prior = self.engine.recorded_take_numbers().next();
         self.autosaved_rev = 0;
@@ -1904,6 +1904,11 @@ impl SoundApp {
                 self.ui.status = format!("{} {note}", self.ui.status);
             } else {
                 unused.extend(empty.iter().filter_map(|take| take.created_path()));
+                // A name released at punch-out may belong to another session by the time Cancel Take runs.
+                if let Some(take) = &mut self.post_roll_take {
+                    let released: std::collections::HashSet<_> = unused.iter().collect();
+                    take.files.retain(|path| !released.contains(path));
+                }
                 for err in soundcraft_engine::io::delete_takes(&self.engine, &unused) {
                     log::warn!("recording: couldn't remove the unused take: {err}");
                 }
@@ -2036,6 +2041,10 @@ impl SoundApp {
         self.dialogs.session_changed(self.engine.session());
         // Before a file goes, as in `discard_recording`.
         let plan_cleared = self.clear_plan_from_autosave();
+        // As during capture, a recovery plan can still claim this allocated name after a failed write.
+        if !plan_cleared && soundcraft_engine::io::has_allocated_takes(&self.engine) {
+            return Some((files.iter().map(|path| path.display().to_string()).collect(), false));
+        }
         Some((soundcraft_engine::io::delete_takes(&self.engine, &files), plan_cleared))
     }
 
@@ -7448,6 +7457,121 @@ mod tests {
             let clips = app.engine.session().track(track).unwrap().clips();
             assert_eq!(clips.len(), 1);
             assert_eq!((clips[0].start, clips[0].end()), (4800, 9600));
+        }
+    }
+
+    fn allocated_punch(name: &str, folder: &std::path::Path) -> (SoundApp, TrackId, std::path::PathBuf) {
+        let (mut app, track, raw) = app_punched_to_60_000(name);
+        let path = folder.join("Vox_01.wav");
+        std::fs::rename(&raw, &path).unwrap();
+        app.engine.execute("setup.disk_allocation", &json!({"path":folder})).unwrap();
+        let plan = app.take_plan.as_mut().unwrap();
+        plan.takes[0].path = path.clone();
+        soundcraft_engine::io::bind_take_destinations(&mut app.engine, &plan.takes, folder);
+        assert!(soundcraft_engine::io::has_allocated_takes(&app.engine));
+        (app, track, path)
+    }
+
+    /// The input never arrived. Empty-file cleanup rejects the replacement, and Cancel Take must respect that too.
+    #[test]
+    fn cancel_take_in_post_roll_leaves_a_replaced_empty_recording_alone() {
+        let folder = tempfile::tempdir().unwrap();
+        let (mut app, track, path) = allocated_punch("allocated-empty-after-punch", folder.path());
+        std::fs::remove_file(&path).unwrap();
+        let mut recorder = soundcraft_playback::record::Recorder::without_device(48_000, 1);
+        let files = soundcraft_playback::record::TakeFiles {
+            create_parent: false,
+            samples: soundcraft_engine::io::take_file_samples(48_000, 48_000),
+            part: soundcraft_engine::io::take_part,
+            header: soundcraft_engine::io::take_header,
+        };
+        recorder.arm(vec![(track, vec![0], path.clone())], files).unwrap();
+        app.recorder = Some(recorder);
+        std::fs::rename(&path, folder.path().join("original.wav")).unwrap();
+        let other = b"another session's take";
+        std::fs::write(&path, other).unwrap();
+
+        app.play_end = Some(102_000);
+        app.sim = Some((96_000, app.play_end, None));
+        app.handle_transport(0.0);
+        app.end_take_tail();
+        assert!(app.is_playing() && app.post_roll_take.is_some());
+        assert!(app.engine.session().track(track).unwrap().clips().is_empty());
+        assert_eq!(std::fs::read(&path).unwrap(), other);
+        app.remote_request = true;
+        let reply = app.run("transport.cancel_take", json!({})).unwrap();
+        assert_eq!(reply["result"], "cancelled", "{reply}");
+        assert!(path.is_file(), "Cancel Take removed a replacement for an empty file");
+        assert_eq!(std::fs::read(path).unwrap(), other);
+    }
+
+    /// No input reached the punch. Another session can claim the released name while playback continues.
+    #[test]
+    fn cancel_take_in_post_roll_leaves_a_reused_allocated_name_alone() {
+        let folder = tempfile::tempdir().unwrap();
+        let (mut app, track, path) = allocated_punch("allocated-reused-after-punch", folder.path());
+        app.punch = Some(Range { start: 72_000, end: 96_000 });
+        app.take_plan.as_mut().unwrap().punch = app.punch;
+        app.play_end = Some(102_000);
+        app.sim = Some((96_000, app.play_end, None));
+        app.handle_transport(0.0);
+        assert!(app.is_playing() && app.post_roll_take.is_some());
+        assert!(app.engine.session().track(track).unwrap().clips().is_empty());
+        assert!(!path.exists(), "the take ended before the punch and was discarded");
+        let other = b"another session's take";
+        std::fs::write(&path, other).unwrap();
+
+        app.remote_request = true;
+        let reply = app.run("transport.cancel_take", json!({})).unwrap();
+        assert_eq!(reply["result"], "cancelled", "{reply}");
+        assert!(!app.is_playing());
+        assert!(path.is_file(), "Cancel Take removed a file created after punch-out");
+        assert_eq!(std::fs::read(path).unwrap(), other);
+    }
+
+    /// An autosave that still names an allocated take must not claim a later recording under the same name.
+    #[test]
+    fn cancelling_a_placed_punch_keeps_the_allocated_name_until_the_plan_retires() {
+        for fail in [false, true] {
+            let folder = tempfile::tempdir().unwrap();
+            let (mut app, track, path) = allocated_punch(&format!("allocated-cancel-after-punch-{fail}"), folder.path());
+            let wav = std::fs::read(&path).unwrap();
+            let root = folder.path().join("Autosave");
+            app.autosave_dir = Some(root.clone());
+            app.queue_autosave(root.clone());
+            app.autosaver.as_ref().unwrap().flush().unwrap();
+            let saved = std::fs::read_dir(&root).unwrap().next().unwrap().unwrap().path();
+            let previous = std::fs::read(saved.join("recording.json")).unwrap();
+            if fail {
+                // Prevent a checkpoint at placement, at cancellation and at any immediate retry.
+                for n in 2..=10 {
+                    std::fs::create_dir(saved.join(format!(".pending-{n}"))).unwrap();
+                }
+            }
+
+            app.play_end = Some(102_000);
+            app.sim = Some((96_000, app.play_end, None));
+            app.handle_transport(0.0);
+            assert!(app.is_playing() && app.take_tail.is_none() && app.post_roll_take.is_some());
+            assert_eq!(app.engine.session().track(track).unwrap().clips().len(), 1);
+            assert!(path.is_file());
+            app.remote_request = true;
+            let reply = app.run("transport.cancel_take", json!({})).unwrap();
+            assert_eq!(reply["result"], "cancelled", "{reply}");
+            assert!(!app.is_playing());
+            assert!(app.engine.session().track(track).unwrap().clips().is_empty());
+            assert!(app.engine.session().sources.is_empty());
+            assert_eq!(saved.join("recording.json").is_file(), fail, "{reply}");
+            if fail {
+                assert_eq!(std::fs::read(saved.join("recording.json")).unwrap(), previous);
+                assert!(reply["problems"].as_str().unwrap().contains("autosave"), "{reply}");
+                assert!(path.is_file(), "a published plan still names the allocated file after Cancel Take: {reply}");
+                assert!(std::fs::read(&path).unwrap() == wav);
+                assert_eq!(std::fs::File::create_new(&path).unwrap_err().kind(), std::io::ErrorKind::AlreadyExists);
+            } else {
+                assert!(reply["problems"].is_null(), "{reply}");
+                assert!(!path.exists());
+            }
         }
     }
 
