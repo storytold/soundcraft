@@ -375,7 +375,7 @@ mod tests {
         let path = movie.to_string_lossy().into_owned();
         let mut e = Engine::default();
         let rate = e.session().sample_rate.hz();
-        let prepared = crate::io::prepare_movie(&path, rate, crate::SrcQuality::Better, None).unwrap();
+        let prepared = crate::io::prepare_movie(&path, rate, crate::SrcQuality::Better, u64::MAX, None).unwrap();
         assert!(!prepared.is_empty());
         // What is on disk now is no movie, at the length and time of the one that was read: only the offer can
         // import a picture.
@@ -416,6 +416,70 @@ mod tests {
         e.execute("file.import_video", &json!({"path": path})).unwrap();
         assert_eq!(e.session().videos.len(), videos + 1);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A movie's sound counts toward what a session holds in memory, also when the session filled up after the
+    /// movie was read for it: the picture comes in, and the result says why the sound didn't.
+    #[test]
+    fn a_movies_sound_is_left_out_of_a_session_with_no_room_for_it() {
+        let dir = std::env::temp_dir().join(format!("sc-video-no-room-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let movie = dir.join("sound.mp4");
+        std::fs::write(&movie, soundcraft_video::synth::h264_mp4_with_sound(30, 10, &[[8_000, -8_000]; 48_000]).unwrap()).unwrap();
+        let path = movie.to_string_lossy().into_owned();
+        let read = crate::io::prepare_movie(&path, 48_000, crate::SrcQuality::Better, u64::MAX, None).unwrap();
+        assert!(read.audio.is_ok());
+        assert!(crate::io::prepare_movie(&path, 48_000, crate::SrcQuality::Better, 100, None).unwrap().audio.is_err());
+        let _room = crate::io::SessionAudioLimit::set(100);
+        for offered in [None, Some(read)] {
+            let mut e = Engine::default();
+            if let Some(read) = offered {
+                e.offer_movie(read);
+            }
+            let r = e.execute("file.import_video", &json!({"path": path})).unwrap();
+            assert!(r["audio_error"].as_str().is_some_and(|why| why.contains("already in the session")), "{r}");
+            assert_eq!((e.session().videos.len(), e.session().sources.len()), (1, 0));
+        }
+        // With no folder to convert into, the refusal says why, whether it comes from reading or from placing.
+        let why = "the disk is full";
+        let prepare = |room| crate::io::prepare_movie(&path, 48_000, crate::SrcQuality::Better, room, None).unwrap().without_a_folder(why);
+        let refused = prepare(100).audio.unwrap_err().to_string();
+        assert!(refused.contains("already in the session") && refused.contains(why), "{refused}");
+        let mut e = Engine::default();
+        e.offer_movie(prepare(u64::MAX));
+        let r = e.execute("file.import_video", &json!({"path": path})).unwrap();
+        assert!(r["audio_error"].as_str().is_some_and(|said| said.contains(why)), "{r}");
+        // So does audio read for an import of its own that no longer fits when it is placed.
+        let read = crate::io::decode_import(&path, 48_000, crate::SrcQuality::Better, u64::MAX).unwrap();
+        let mut e = Engine::default();
+        e.offer_import(read.without_a_folder(why));
+        let refused = e.execute("file.import_audio", &json!({"path": path})).unwrap_err().to_string();
+        assert!(refused.contains(why), "{refused}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A soundtrack that a nearly full session has no room for is converted to a file, as an audio import is. One
+    /// read into memory before the session filled up says that it no longer fits, for the app to read it again: also
+    /// when it would still fit in the memory kept for what can't play from disk.
+    #[test]
+    fn a_nearly_full_session_converts_a_movies_sound() {
+        let dir = tempfile::tempdir().unwrap();
+        let (movie, _) = movie_and_talk(dir.path());
+        let mut e = Engine::default();
+        e.execute("session.save_as", &json!({"path": dir.path().join("song.scraft").to_string_lossy()})).unwrap();
+        let read = crate::io::prepare_movie(&movie, 48_000, crate::SrcQuality::Better, u64::MAX, None).unwrap();
+        {
+            // (the second of stereo sound fits this limit, but not the three quarters of it beside what is kept)
+            let _room = crate::io::SessionAudioLimit::set(120_000);
+            assert!(!read.fits_beside_disk(e.session()));
+        }
+        let _room = crate::io::SessionAudioLimit::set(100);
+        assert!(!read.fits_beside_disk(e.session()));
+        let r = e.execute("file.import_video", &json!({"path": movie})).unwrap();
+        assert!(r["audio"].is_object() && r["audio_error"].is_null(), "{r}");
+        let src = e.session().sources.last().unwrap();
+        assert_eq!(std::path::Path::new(&src.path).parent(), Some(dir.path().join("Audio Files").as_path()));
     }
 
     /// A movie with a second of stereo sound, and the same file with its picture track marked as something else, so
@@ -475,7 +539,7 @@ mod tests {
         assert!(r["audio_error"].as_str().is_some_and(|why| why.contains("too large")), "{r}");
         assert!(e.execute("file.import_video", &json!({"path": talk})).is_err());
         let why = |path: &str| {
-            crate::io::prepare_movie(path, 48_000, crate::SrcQuality::Better, None)
+            crate::io::prepare_movie(path, 48_000, crate::SrcQuality::Better, u64::MAX, None)
                 .unwrap()
                 .without_a_folder("the disk is full")
                 .audio
@@ -507,7 +571,7 @@ mod tests {
         std::fs::write(&path, bytes).unwrap();
 
         let before = read_so_far();
-        let movie = crate::io::prepare_movie(&path.to_string_lossy(), 48_000, crate::SrcQuality::Better, None).unwrap();
+        let movie = crate::io::prepare_movie(&path.to_string_lossy(), 48_000, crate::SrcQuality::Better, u64::MAX, None).unwrap();
         let read = read_so_far() - before;
         assert!(movie.picture.is_ok() && movie.audio.is_err());
         assert!(read < u64::from(EXTRA), "{read} bytes were read to find no soundtrack");
@@ -522,7 +586,7 @@ mod tests {
         let audio = dir.path().join("Audio Files");
         let large = crate::io::LargeImport { dir: audio.clone(), owner_only: false, cancel: Default::default(), named: Default::default() };
         let files = || std::fs::read_dir(&audio).map_or(0, |d| d.flatten().count());
-        let prepared = crate::io::prepare_movie(&movie, 48_000, crate::SrcQuality::Better, Some(&large)).unwrap();
+        let prepared = crate::io::prepare_movie(&movie, 48_000, crate::SrcQuality::Better, u64::MAX, Some(&large)).unwrap();
         assert_eq!(files(), 1);
         let mut e = Engine::default();
         std::fs::write(&movie, b"another file by now").unwrap();
@@ -533,7 +597,7 @@ mod tests {
 
         let (movie, _) = movie_and_talk(dir.path());
         large.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
-        assert!(crate::io::prepare_movie(&movie, 48_000, crate::SrcQuality::Better, Some(&large)).is_err());
+        assert!(crate::io::prepare_movie(&movie, 48_000, crate::SrcQuality::Better, u64::MAX, Some(&large)).is_err());
         assert_eq!(files(), 0);
     }
 
@@ -553,7 +617,7 @@ mod tests {
         let (read, named_now) = (movie("read.mp4", 30), movie("named-now.mp4", 60));
         let mut e = Engine::default();
         let rate = e.session().sample_rate.hz();
-        e.offer_movie(crate::io::prepare_movie(&read, rate, crate::SrcQuality::Better, None).unwrap());
+        e.offer_movie(crate::io::prepare_movie(&read, rate, crate::SrcQuality::Better, u64::MAX, None).unwrap());
         let err = e.execute("file.import_video", &json!({"path": named_now})).unwrap_err().to_string();
         assert!(err.contains("changed while it was being imported"), "{err}");
         assert!(e.session().videos.is_empty() && e.session().tracks.is_empty(), "the other movie was read in the command");

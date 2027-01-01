@@ -423,7 +423,7 @@ proptest! {
             // The mix silences a plugin that fails, so the amp's own track is asked too, where it has sound.
             let bass = e.session().track_by_name("Bass").unwrap();
             let start = bass.clips().first().unwrap().start;
-            let alone = soundcraft_mix::render_track_pre_fader(e.session(), bass.id, soundcraft_time::Range::new(start, start + 24_000));
+            let alone = soundcraft_mix::render_track_pre_fader(e.session(), bass.id, soundcraft_time::Range::new(start, start + 24_000), 24_000);
             prop_assert!(alone.failed.is_empty(), "the amp dropped out: {loaded:?}");
         } else {
             prop_assert!(serde_json::to_value(e.session()).unwrap() == session, "refused, but the session changed");

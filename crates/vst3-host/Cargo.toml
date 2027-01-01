@@ -21,6 +21,7 @@ libloading = "0.9"
 
 # The macOS editor host window (an NSWindow whose content view the plugin's IPlugView attaches to).
 [target.'cfg(target_os = "macos")'.dependencies]
+libc = "0.2"
 objc2 = "0.6"
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSGeometry", "NSNotification", "NSObject", "NSString"] }
 objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSResponder", "NSView", "NSWindow", "NSGraphics"] }
@@ -37,7 +38,7 @@ windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_Graphi
 # The X11 editor host window on Linux and the BSDs (a top-level window the plugin view embeds
 # into) and the view's run loop (polling the descriptors plugins register).
 [target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]
-x11rb = "0.14"
+x11rb = { version = "0.14", features = ["shape"] }
 libc = "0.2"
 
 # The Wayland editor host window on Linux (VST3 3.8 `kPlatformTypeWaylandSurfaceID`): an xdg

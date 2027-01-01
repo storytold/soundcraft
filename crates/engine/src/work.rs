@@ -112,12 +112,14 @@ impl Work {
             return Err(EngineError::Unsupported("hosted plugins run only on the thread that made them".into()));
         }
         let spec = find_command(&call.id).ok_or_else(|| EngineError::UnknownCommand(call.id.clone()))?;
+        let crate::cmd::CommandRun::Immediate(run) = spec.run else {
+            return Err(EngineError::Unsupported(format!("`{}` can't run in the background", call.id)));
+        };
         let mut e = Engine { path, kept_elsewhere: kept, ..Engine::default() };
         e.doc = Arc::clone(&call.start);
         e.saved = Arc::clone(&call.start);
         let mark = io::begin_rendered();
-        let result =
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| follow.watch(|| hosted::asking(asks, || (spec.run)(&mut e, &call.params)))));
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| follow.watch(|| hosted::asking(asks, || run(&mut e, &call.params)))));
         let files = io::take_rendered(mark);
         let value = match result {
             Ok(Ok(value)) if !follow.is_cancelled() => value,
