@@ -276,7 +276,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Move Clips",
             [],
             None,
-            "{clips?: [id], by?: samples, to?: position for the first clip that can move (Grid modes snap its sync point), anchor?: one of the clips, which `by` or `to` then places instead of the first, the others keeping their distance from it (not in Shuffle), track?: where the first clip's track goes; the others keep their distance, and none may play fewer channels of its clips, copy?: true or false} — with `copy` the clips are not lifted and copies (same audio, gain, fades and settings) land as a move would outside Shuffle, are selected with their range and tracks, and are returned as `clips`. Outside Shuffle a copy that lands over a clip, its own original included, overwrites it as any landing does. In Shuffle the originals keep their slots: the copies land on the slot nearest `by` away and are inserted there, pushing later clips right; a track whose copies would land back on their own clips gets none. `skipped_lanes` counts the automation left out, as for `edit.paste`",
+            "{clips?: [id], by?: samples, to?: position for the first clip that can move (Grid modes snap its sync point), anchor?: one of the clips, which `by` or `to` then places instead of the first, the others keeping their distance from it (not in Shuffle), track?: where the first clip's track goes; the others keep their distance, and none may play fewer channels of its clips, copy?: true or false, exact?: bool to bypass Shuffle slot search} — with `copy` the clips are not lifted and copies (same audio, gain, fades and settings) land as a move would outside Shuffle, are selected with their range and tracks, and are returned as `clips`. Outside Shuffle a copy that lands over a clip, its own original included, overwrites it as any landing does. In Shuffle the originals keep their slots: the copies land on the slot nearest `by` away and are inserted there, pushing later clips right; a track whose copies would land back on their own clips gets none. `skipped_lanes` counts the automation left out, as for `edit.paste`",
             has_selection,
             move_clips
         ),
@@ -1814,6 +1814,7 @@ pub(super) fn move_clips(e: &mut Engine, p: &Value) -> Result<Value> {
         _ => 0,
     };
     let mode = s.edit.edit_mode;
+    let exact = bool_or(p, "exact", false);
     let delta = match first {
         Some(_) if mode.is_grid() && p.get("to").is_some() && delta == 0 && dest.iter().all(|(from, to)| from == to) => 0,
         Some(c) if mode.is_grid() && p.get("to").is_some() => ops::grid_delta(s, c, delta, mode == EditMode::GridRelative, excluded),
@@ -1850,7 +1851,7 @@ pub(super) fn move_clips(e: &mut Engine, p: &Value) -> Result<Value> {
         return Ok(json!({"moved": copies.len(), "by": by, "copy": true, "clips": clips, "skipped_lanes": skipped_lanes}));
     }
     let s = e.session_mut();
-    let (n, skipped_lanes) = if mode == EditMode::Shuffle {
+    let (n, skipped_lanes) = if mode == EditMode::Shuffle && !exact {
         ops::shuffle_clips(s, &ids, delta, &dest).map_err(|why| bad("edit.move_clips", why))?
     } else if effective_delta == 0 && stays {
         (0, 0)
@@ -1858,7 +1859,11 @@ pub(super) fn move_clips(e: &mut Engine, p: &Value) -> Result<Value> {
         ops::move_clips_counted(s, &ids, effective_delta, &dest, anchor)
     };
     s.edit.selected_clips = ids;
+<<<<<<< ours
     Ok(json!({"moved": n, "by": if mode == EditMode::Shuffle { delta } else { effective_delta }, "skipped_lanes": skipped_lanes}))
+=======
+    Ok(json!({"moved": n, "by": if mode == EditMode::Shuffle && !exact { delta } else { effective_delta }}))
+>>>>>>> theirs
 }
 
 /// [`trim_clip`], then the clips of edit group partners whose trimmed edge was at the same place
