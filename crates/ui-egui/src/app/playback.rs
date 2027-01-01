@@ -1131,7 +1131,9 @@ impl SoundApp {
                     output,
                     input,
                     self.player.as_ref().map(|p| p.punch_compensation(self.record_start, rate)).unwrap_or_default(),
-                    self.ui.record_offset.saturating_add(self.take_plan.as_ref().map_or(0, earliest_input_offset)),
+                    self.ui
+                        .record_offset
+                        .saturating_add(input_offset_time(self.take_plan.as_ref().map_or(0, earliest_input_offset), self.take_speed())),
                     rate,
                 )
             })
@@ -3077,6 +3079,14 @@ fn take_input_offset(offsets: &[crate::input_offsets::InputOffset], inputs: &[us
 /// The smallest input offset among `plan`'s takes: the one that places a take earliest.
 fn earliest_input_offset(plan: &soundcraft_engine::io::Recording) -> Samples {
     plan.takes.iter().map(|t| t.input_offset).min().unwrap_or(0)
+}
+
+/// An input offset stored in a take (`Take::input_offset`), which [`SoundApp::placed_input_offset`]
+/// scaled by the take `speed` (`placed_input_offset`), as the time it stands for again: session
+/// samples at normal speed, as the record offset is kept. The inverse of that scaling; a speed of
+/// 0 or less leaves it as is.
+fn input_offset_time(placed: Samples, speed: f64) -> Samples {
+    if speed > 0.0 { soundcraft_time::to_samples(placed as f64 / speed) } else { placed }
 }
 
 /// How long the input's callbacks are taken to be before it has run one: 10 ms, WASAPI's shared
@@ -5045,6 +5055,19 @@ mod tests {
             app.stop_play();
             assert_eq!(app.poll_take_tail(), tail, "input offset {input_offset}");
         }
+    }
+
+    /// A take's input offset is stored scaled by the take speed; the punch tail counts it as the
+    /// time it stands for, like the record offset: at half speed −48 000 placed is −96 000 of
+    /// time, which waits twice as long.
+    #[test]
+    fn the_punch_tail_counts_a_scaled_input_offset_as_time() {
+        assert_eq!(input_offset_time(-48_000, 0.5), -96_000);
+        assert_eq!(input_offset_time(-48_000, 1.0), -48_000);
+        assert_eq!(input_offset_time(-48_000, 0.0), -48_000);
+        let wait = |input_offset| punch_tail(None, None, std::time::Duration::ZERO, input_offset, 48_000.0);
+        assert!(wait(input_offset_time(-48_000, 0.5)) > wait(-48_000));
+        assert_eq!(wait(input_offset_time(-48_000, 0.5)), Some(std::time::Duration::from_secs(2)));
     }
 
     /// A Stop among a frame's transport requests starts the punch's tail after that frame polled

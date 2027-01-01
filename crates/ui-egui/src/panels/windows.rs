@@ -2141,7 +2141,9 @@ fn input_offsets(app: &mut SoundApp, ui: &mut egui::Ui) {
                     samples.accessible_name(crate::localized_format!("Input offset {}: samples", i + 1));
                     ui.label(crate::localization::text("samples"));
                 });
-                if ui.small_button(crate::localization::text("Remove")).clicked() {
+                let button =
+                    ui.small_button(crate::localization::text("Remove")).accessible_name(crate::localized_format!("Remove input offset {}", i + 1));
+                if button.clicked() {
                     remove = Some(i);
                 }
                 ui.end_row();

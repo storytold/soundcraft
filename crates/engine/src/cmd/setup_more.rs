@@ -54,7 +54,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Hardware...",
             ["Setup"],
             None,
-            "{device?: output name, buffer_size?: 16..=8192 or null, record_offset?: whole samples within ±96000, input_offsets?: [{first, last?, samples}]} — output device and buffer, the record offset, and per-input offsets for inputs first..=last (from 1) whose takes are placed samples later, replacing every range (desktop app only; no reopen). Applied only in the desktop app (Playback Engine window / ui.audio_device), which returns the open device, its latency and both offsets, and `pending: true` while an output that has not answered yet may still be taken up. Headless checks record_offset and input_offsets as the desktop app does (refusing a bad one before changing anything) but keeps only the device and buffer size (not the offsets), and returns applied: false and record_offset: null, with a note saying so when an offset was given; buffer_size is null and buffer_default true when unset. Any integer in range, not rounded to the window's power-of-two sizes. Sample rate is the session's",
+            "{device?: output name, buffer_size?: 16..=8192 or null, record_offset?: whole samples within ±96000, input_offsets?: [{first, last?, samples}]} — output device and buffer, the record offset, and per-input offsets for inputs first..=last (from 1) whose takes are placed samples later, replacing every range (desktop app only; no reopen). Applied only in the desktop app (Playback Engine window / ui.audio_device), which returns the open device, its latency and both offsets, and `pending: true` while an output that has not answered yet may still be taken up. Headless checks record_offset and input_offsets as the desktop app does (refusing a bad one before changing anything) but keeps only the device and buffer size (not the offsets), and returns applied: false and record_offset and input_offsets: null, with a note saying so when an offset was given; buffer_size is null and buffer_default true when unset. Any integer in range, not rounded to the window's power-of-two sizes. Sample rate is the session's",
             always,
             |e, p| engine_settings(e, p, "setup.hardware")
         ),
@@ -295,6 +295,7 @@ fn engine_settings(e: &mut Engine, p: &Value, id: &str) -> Result<Value> {
         "bit_depth": s.bit_depth,
         "delay_compensation": s.edit.delay_compensation,
         "record_offset": Value::Null,
+        "input_offsets": Value::Null,
     });
     // Offsets that were asked for: say in so many words that they were not kept.
     let given: Vec<&str> = ["record_offset", "input_offsets"].into_iter().filter(|k| p.get(*k).is_some()).collect();
@@ -304,9 +305,6 @@ fn engine_settings(e: &mut Engine, p: &Value, id: &str) -> Result<Value> {
             "{} {verb} not stored headless: only the desktop app records, so it is the only one that places takes with {them}",
             given.join(" and ")
         ));
-    }
-    if p.get("input_offsets").is_some() {
-        r["input_offsets"] = Value::Null;
     }
     Ok(r)
 }
@@ -1991,6 +1989,7 @@ mod tests {
             assert!(r["note"].as_str().is_some_and(|n| n.contains("record_offset is not stored")), "{id}: the result says it wasn't kept: {r}");
             let r = Engine::default().execute(id, &json!({"buffer_size": 256})).unwrap();
             assert!(r.get("note").is_none(), "{id}: no note without a record offset: {r}");
+            assert!(r.get("input_offsets").is_some_and(Value::is_null), "{id}: input_offsets is always reported: {r}");
             let r = e.execute(id, &json!({"input_offsets": [{"first": 1, "samples": 42}]})).unwrap();
             assert!(r["input_offsets"].is_null(), "{id}: {r}");
             assert!(r["note"].as_str().is_some_and(|n| n.starts_with("input_offsets is not stored")), "{id}: {r}");

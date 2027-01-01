@@ -16,11 +16,30 @@ pub const MAX_RANGES: usize = 64;
 
 /// Inputs `first..=last` (numbered from 1, as `In 1`) place their takes `samples` later
 /// (earlier when negative), in session samples.
+///
+/// Read as the command parameter is ([`parse`]): `last` defaults to `first`, and a key other than
+/// `first`, `last` and `samples` is refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(from = "InputOffsetRow")]
 pub struct InputOffset {
     pub first: u32,
     pub last: u32,
     pub samples: i64,
+}
+
+/// What [`InputOffset`] is read from: the same, with `last` optional.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct InputOffsetRow {
+    first: u32,
+    last: Option<u32>,
+    samples: i64,
+}
+
+impl From<InputOffsetRow> for InputOffset {
+    fn from(row: InputOffsetRow) -> Self {
+        Self { first: row.first, last: row.last.unwrap_or(row.first), samples: row.samples }
+    }
 }
 
 impl InputOffset {
@@ -82,6 +101,16 @@ mod tests {
     use serde_json::json;
 
     const ADAT: InputOffset = InputOffset { first: 15, last: 22, samples: 42 };
+
+    /// `ui.set` and saved preferences read a range through serde: it takes what the commands take.
+    #[test]
+    fn a_range_read_by_serde_defaults_last_and_refuses_unknown_keys() {
+        let read = |v: Value| serde_json::from_value::<InputOffset>(v);
+        assert_eq!(read(json!({"first": 3, "samples": -7})).unwrap(), InputOffset { first: 3, last: 3, samples: -7 });
+        assert_eq!(read(json!({"first": 15, "last": 22, "samples": 42})).unwrap(), ADAT);
+        assert!(read(json!({"first": 3, "samples": 1, "inputs": "1-2"})).is_err());
+        assert!(read(json!({"samples": 1})).is_err());
+    }
 
     #[test]
     fn the_command_parameter_replaces_the_ranges_and_refuses_bad_ones() {
