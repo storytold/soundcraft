@@ -47,6 +47,9 @@ fn every_input_of_every_window_has_a_name() {
             | "ui.agent_settings"
             | "ui.shortcut" => continue,
             "ui.theme.color" | "ui.theme.export" | "ui.theme.import" => continue,
+            "ui.theme.adjust" => {
+                assert_eq!(h.state_mut().run(id, json!({"setting": "timeline_mix", "value": 35})).err(), None, "{id}");
+            }
             // Only the menu opens these dialogs.
             "ui.clip_gain_dialog" | "ui.new_tracks_dialog" | "ui.bounce_dialog" => {
                 menus::invoke_menu(h.state_mut(), id, "");

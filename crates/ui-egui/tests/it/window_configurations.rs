@@ -45,3 +45,23 @@ fn enter_on_a_focused_remove_button_removes_that_configuration() {
     assert_eq!(names(&h), ["A", "C"], "Enter removes the focused configuration only");
     assert_eq!(h.get_all_by_role_and_label(Role::Button, "Remove configuration").count(), 2);
 }
+
+#[test]
+fn recalling_a_window_configuration_keeps_appearance_preferences() {
+    let mut h = harness();
+    h.get_by_role_and_label(Role::Button, "New Configuration…").click();
+    h.run_steps(2);
+    let saved = h.state().ui.configurations.last().unwrap().1.clone();
+    let app = h.state_mut();
+    app.run("ui.theme.adjust", serde_json::json!({"setting": "custom_appearance", "value": true})).unwrap();
+    app.run("ui.theme.adjust", serde_json::json!({"setting": "selection_strength", "value": 42})).unwrap();
+    app.ui.pin_appearance = true;
+    app.ui.track_tint = 0.25;
+    let current = serde_json::to_value(&app.ui).unwrap();
+    soundcraft_ui_egui::panels::windows::recall_configuration(app, &saved).unwrap();
+    let restored = serde_json::to_value(&app.ui).unwrap();
+    for key in ["waveform_appearance", "theme_adjustments", "pin_appearance", "track_tint"] {
+        assert_ne!(saved[key], current[key], "{key} changed after saving");
+        assert_eq!(restored[key], current[key], "{key} survives recall");
+    }
+}

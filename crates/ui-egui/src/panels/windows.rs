@@ -947,6 +947,10 @@ pub fn recall_configuration(app: &mut SoundApp, saved: &Value) -> Result<(), Str
     crate::docking::validate(&st.docking).and_then(|()| crate::docking::validate_mix(&st.mix_docking))?;
     st.configurations = app.ui.configurations.clone();
     st.theme = app.ui.theme;
+    st.waveform_appearance = app.ui.waveform_appearance.clone();
+    st.theme_adjustments = app.ui.theme_adjustments.clone();
+    st.pin_appearance = app.ui.pin_appearance;
+    st.track_tint = app.ui.track_tint;
     st.custom_look = app.ui.custom_look.clone();
     st.look_id = app.ui.look_id.clone();
     st.kept_look = app.ui.kept_look.clone();

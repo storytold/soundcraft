@@ -27,7 +27,7 @@ fn frame(h: &mut Harness<'_, SoundApp>, px: Pos2, pressed: Option<bool>) {
 #[test]
 fn interface_scale_slider_follows_the_pointer() {
     let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
-    app.extra.show_ui_customization = true;
+    app.run("window.ui_customization", serde_json::json!({"section": "general"})).unwrap();
     let mut h = Harness::builder()
         .with_context_setup(soundcraft_ui_egui::framework::install_headless)
         .with_size(WINDOW_PX)
@@ -41,7 +41,7 @@ fn interface_scale_slider_follows_the_pointer() {
             app,
         );
     h.run_steps(6);
-    let rail = h.get_by_role(Role::Slider).rect();
+    let rail = h.get_by_role_and_label(Role::Slider, "Interface scale").rect();
     let start = pos2(rail.left() + rail.width() / 3.0, rail.center().y);
     let end = pos2(rail.right() + 40.0, rail.center().y);
     frame(&mut h, start, Some(true));
@@ -92,7 +92,9 @@ fn export_takes_a_color_still_being_typed() {
     let file = std::env::temp_dir().join(format!("soundcraft-look-draft-{}.json", std::process::id()));
     let target = file.clone();
     let services = Services { pick_save: Some(Box::new(move |_, _| Some(target.clone()))), ..Services::default() };
-    let mut h = customization_window(SoundApp::new(soundcraft_engine::demo::demo_engine(), None, services));
+    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, services);
+    app.run("window.ui_customization", serde_json::json!({"section": "general"})).unwrap();
+    let mut h = customization_window(app);
     type_color(&mut h, "Panels, hex color", "#203040");
     h.get_by_role_and_label(Role::Button, "Export…").click();
     h.run_steps(3);
@@ -114,6 +116,7 @@ fn a_color_being_typed_stays_in_its_own_mode_when_the_mode_changes() {
     let services = Services { pick_save: Some(Box::new(move |_, _| Some(target.clone()))), ..Services::default() };
     let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, services);
     app.run("ui.theme", serde_json::json!({"mode": "dark"})).unwrap();
+    app.run("window.ui_customization", serde_json::json!({"section": "general"})).unwrap();
     let mut h = customization_window(app);
     type_color(&mut h, "Panels, hex color", "#203040");
     // The mode changes while the Dark field still holds the typed color, then a footer action commits drafts.
@@ -137,6 +140,7 @@ fn a_hard_to_read_pair_is_said_next_to_the_color() {
     for token in ["surface.panel", "text.normal"] {
         app.run("ui.theme.color", serde_json::json!({"token": token, "color": "#202020", "mode": "dark"})).unwrap();
     }
+    app.run("window.ui_customization", serde_json::json!({"section": "general"})).unwrap();
     let mut h = customization_window(app);
     assert!(h.query_by_label_contains("Low contrast with Panels").is_some(), "the warning is in words next to Text");
     let _ = h.state_mut().run("ui.theme.reset", serde_json::json!({}));
@@ -151,6 +155,7 @@ fn each_reset_button_says_which_color_it_is_for() {
     for token in ["surface.panel", "surface.raised"] {
         app.run("ui.theme.color", serde_json::json!({"token": token, "color": "#203040", "mode": "dark"})).unwrap();
     }
+    app.run("window.ui_customization", serde_json::json!({"section": "general"})).unwrap();
     let mut h = customization_window(app);
     let names: Vec<String> = h
         .get_all_by_role(Role::Button)
