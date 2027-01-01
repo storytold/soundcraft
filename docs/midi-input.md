@@ -277,8 +277,9 @@ server is asked to end, Play and Record stop at once. A take that was not saved,
 earlier, is kept as unsaved work by the engine's recovery: the window offers it when it starts. In a
 confined session (plain `mcp` using the agent folders, or `--automation-write-root`), it is in
 `SoundCraft Autosave` in the agent write folder instead, a session file with its audio. When it
-cannot be written, `problems` says so. It refuses to record while an audio track is record-enabled:
-recording audio needs the window.
+cannot be written, `problems` says so. A record-enabled audio track records the default audio input
+instead ([cli.md](cli.md#play-and-record-without-the-window)); audio and MIDI tracks together need
+the window.
 
 ## If something is lost
 

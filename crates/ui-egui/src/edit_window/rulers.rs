@@ -1467,6 +1467,29 @@ fn marker_menu(app: &mut SoundApp, ui: &mut Ui, s: &Session, m: &MemoryLocation,
     }
 }
 
+/// Keeps labels for visible ticks inside the row; off-screen labels scroll out naturally. A label
+/// that would have to move onto the one before it, which ends at `prev_right`, stays at its tick
+/// and is cut off by the row.
+fn ruler_label_left(mark_x: f32, row: Rect, label_width: f32, prev_right: f32) -> f32 {
+    let at_tick = mark_x + 4.0;
+    if mark_x < row.min.x || mark_x > row.max.x {
+        return at_tick;
+    }
+    let left = row.min.x + 3.0;
+    let right = (row.max.x - label_width - 3.0).max(left);
+    let inside = at_tick.clamp(left, right);
+    if inside < prev_right + 3.0 { at_tick } else { inside }
+}
+
+/// Keeps a single readable ruler label inside the row, shortening it when necessary.
+fn ruler_label_galley(painter: &egui::Painter, row: Rect, label: String, color: Color32) -> std::sync::Arc<egui::Galley> {
+    let mut job = egui::text::LayoutJob::simple(label, bold(RULER_FONT), color, (row.width() - 6.0).max(1.0));
+    job.wrap.max_rows = 1;
+    job.wrap.break_anywhere = true;
+    job.wrap.overflow_character = Some('…');
+    painter.layout_job(job)
+}
+
 /// Where a timebase ruler sits: the timeline, its row and the visible range, and whether it is the bottom ruler
 /// and the main one.
 #[derive(Clone, Copy)]
@@ -1561,6 +1584,8 @@ fn timebase_ruler(painter: &egui::Painter, s: &Session, place: &RulerRow, f: Tim
             }
         }
     }
+    // Where the last label painted ends, so the next one is not moved onto it.
+    let mut prev_right = f32::NEG_INFINITY;
     for (at, major) in marks {
         let x = x_of(s, tl, at);
         if major {
@@ -1577,7 +1602,10 @@ fn timebase_ruler(painter: &egui::Painter, s: &Session, place: &RulerRow, f: Tim
                 }
                 _ => format_position(at, f, sr, &s.tempo, rate, s.timecode_start, s.feet_frames_start()),
             };
-            painter.text(pos2(x + 4.0, row.center().y), Align2::LEFT_CENTER, label, bold(RULER_FONT), ink);
+            let galley = ruler_label_galley(painter, row, label, ink);
+            let left = ruler_label_left(x, row, galley.size().x, prev_right);
+            prev_right = left + galley.size().x;
+            painter.galley(pos2(left, row.center().y - galley.size().y * 0.5), galley, ink);
         } else {
             painter.line_segment([pos2(x, row.max.y - 4.0), pos2(x, row.max.y)], Stroke::new(1.0, t.ruler_tick));
         }
@@ -1714,4 +1742,69 @@ pub(super) fn views_button(app: &mut SoundApp, ui: &Ui, area: Rect) {
             let _ = app.run("view.edit_minimal", json!({}));
         }
     });
+}
+
+#[cfg(test)]
+mod ruler_label_tests {
+    use super::*;
+
+    /// A long sample position is elided instead of extending beyond a narrow ruler.
+    #[test]
+    fn long_labels_are_shortened_to_the_visible_ruler_width() {
+        let ctx = egui::Context::default();
+        crate::fonts::install(&ctx, false);
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let row = Rect::from_min_size(pos2(100.0, 0.0), vec2(40.0, RULER_H));
+            let galley = ruler_label_galley(ui.painter(), row, "3001976512".into(), Color32::WHITE);
+            assert!(galley.elided);
+            let bounds = Rect::from_min_size(pos2(ruler_label_left(row.min.x, row, galley.size().x, f32::NEG_INFINITY), row.min.y), galley.size());
+            assert!(row.contains_rect(bounds));
+        });
+        output.textures_delta.clear();
+    }
+
+    /// Visible ticks keep their labels inside the row, unless that would put one on the label before
+    /// it, while off-screen ticks scroll away.
+    #[test]
+    fn first_ruler_label_stays_inside_the_visible_row() {
+        let row = Rect::from_min_max(pos2(100.0, 0.0), pos2(300.0, 20.0));
+        let alone = f32::NEG_INFINITY;
+        assert!(ruler_label_left(80.0, row, 70.0, alone) < row.min.x);
+        assert!(ruler_label_left(310.0, row, 70.0, alone) > row.max.x);
+        assert_eq!(ruler_label_left(290.0, row, 70.0, alone), 227.0);
+        assert_eq!(ruler_label_left(150.0, row, 70.0, alone), 154.0);
+        // The label of the tick at 220 ends at 293.
+        assert!(ruler_label_left(290.0, row, 70.0, 293.0) > 290.0);
+    }
+
+    /// Scrolling does not pin a label over its neighbor at either edge in any time format.
+    #[test]
+    fn scrolled_ruler_labels_do_not_overlap_at_the_left_edge() {
+        let ctx = egui::Context::default();
+        crate::fonts::install(&ctx, false);
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let row = Rect::from_min_size(pos2(100.0, 0.0), vec2(400.0, RULER_H));
+            for (format, first, second, spacing) in [
+                ("BarsBeats", "123456", "123457", 60.0),
+                ("Timecode", "01:23:45:12", "01:23:46:12", 70.0),
+                ("Samples", "3001976500", "3001976600", 100.0),
+                ("MinSecs", "123:45.000", "123:46.000", 70.0),
+                ("FeetFrames", "123456+00", "123457+00", 70.0),
+            ] {
+                let first = ruler_label_galley(ui.painter(), row, first.into(), Color32::WHITE);
+                let second = ruler_label_galley(ui.painter(), row, second.into(), Color32::WHITE);
+                for position in 0..200 {
+                    let scroll = spacing * position as f32 / 200.0;
+                    // The first two ticks at the left edge, then the last two visible ones at the right.
+                    for (edge, first_x) in [("left", row.min.x - scroll), ("right", row.max.x - spacing - scroll)] {
+                        let second_x = first_x + spacing;
+                        let first_right = ruler_label_left(first_x, row, first.size().x, f32::NEG_INFINITY) + first.size().x;
+                        let second_left = ruler_label_left(second_x, row, second.size().x, first_right);
+                        assert!(first_right <= second_left, "{format} labels overlap at the {edge} edge at scroll position {position}");
+                    }
+                }
+            }
+        });
+        output.textures_delta.clear();
+    }
 }

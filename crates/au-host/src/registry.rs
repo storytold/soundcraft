@@ -3,7 +3,7 @@
 use crate::ffi::{self, Instance, PARAM_FLAG_DISPLAY_LOG, PARAM_FLAG_METER_READ_ONLY, PARAM_FLAG_NON_REAL_TIME, PARAM_FLAG_WRITABLE, RawParam};
 use crate::plugin::AuPlugin;
 use crate::{AuDescriptor, AuError, SUPPORTED_TYPES, TYPE_EFFECT, TYPE_INSTRUMENT, TYPE_MUSIC_EFFECT, parse_id};
-use soundcraft_dsp::plugin_activity::{Action, note};
+use soundcraft_dsp::plugin_activity::{self, Action, note};
 use soundcraft_dsp::{ParamInfo, Plugin, PluginInfo, Taper, Unit};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -175,6 +175,17 @@ fn build_info(d: &AuDescriptor, inst: &Instance) -> &'static PluginInfo {
     }))
 }
 
+/// The name of `id` while it is kept switched off after a crash ([`plugin_activity::hold`]).
+pub fn held_name(id: &str) -> Option<String> {
+    parse_id(id)?;
+    if !plugin_activity::any_held(crate::FORMAT) {
+        return None;
+    }
+    let mut r = registry().lock().unwrap_or_else(PoisonError::into_inner);
+    let name = ensure_scanned(&mut r).iter().find(|d| d.id == id)?.name.clone();
+    plugin_activity::is_held(crate::FORMAT, &name).then_some(name)
+}
+
 /// Finds the descriptor and creates an instance plus its (cached) info.
 fn instantiate_raw(id: &str) -> Result<(Instance, &'static PluginInfo, u32), AuError> {
     let (ty, sub, manu) = parse_id(id).ok_or_else(|| AuError::NotFound(id.to_string()))?;
@@ -185,6 +196,9 @@ fn instantiate_raw(id: &str) -> Result<(Instance, &'static PluginInfo, u32), AuE
         }
         ensure_scanned(&mut r).iter().find(|d| d.id == id).cloned().ok_or_else(|| AuError::NotFound(id.to_string()))?
     };
+    if plugin_activity::is_held(crate::FORMAT, &desc.name) {
+        return Err(AuError::Instantiate(id.to_string(), plugin_activity::HELD_REASON.into()));
+    }
     let has_input = ty == TYPE_EFFECT || ty == TYPE_MUSIC_EFFECT;
     let activity = note(crate::FORMAT, &desc.name, Action::Load);
     let made = Instance::new(ty, sub, manu, has_input);
@@ -235,6 +249,9 @@ pub fn plugin_info(id: &str) -> Option<&'static PluginInfo> {
         if r.failed.contains(id) {
             return None;
         }
+    }
+    if held_name(id).is_some() {
+        return None;
     }
     // Instantiate once to learn the parameters.
     crate::metadata_or_warn(id, instantiate_raw(id)).map(|(_, info, _)| info)

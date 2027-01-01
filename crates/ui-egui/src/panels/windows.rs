@@ -914,6 +914,7 @@ fn configurations(app: &mut SoundApp, ctx: &egui::Context) {
             let n = app.ui.configurations.len() + 1;
             let mut snap = app.ui.clone();
             snap.configurations.clear();
+            snap.loopback_profile = None;
             snap.docking_version = crate::docking::LAYOUT_VERSION;
             if let Ok(v) = serde_json::to_value(&snap) {
                 app.ui.configurations.push((format!("Configuration {n}"), v));
@@ -954,6 +955,7 @@ pub fn recall_configuration(app: &mut SoundApp, saved: &Value) -> Result<(), Str
     // What was opened or said since, and the devices in use now, are not part of a window layout.
     st.recent_sessions = app.ui.recent_sessions.clone();
     st.audio = app.ui.audio.clone();
+    st.loopback_profile = app.ui.loopback_profile.clone();
     st.midi_inputs_off = app.ui.midi_inputs_off.clone();
     st.workspace_dir = app.ui.workspace_dir.clone();
     st.status = app.ui.status.clone();
@@ -1534,6 +1536,7 @@ fn playback_engine_with_systems(app: &mut SoundApp, ctx: &egui::Context, systems
             let _ = app.run("options.delay_compensation", json!({"value": dc}));
         }
         if cfg!(not(target_arch = "wasm32")) {
+            super::loopback::show(app, ui);
             disk_cache_row(app, ui);
         }
         if ui.action(crate::localization::text("Reconnect audio device")).clicked() {
@@ -1609,6 +1612,12 @@ pub fn audio_load_command(app: &mut SoundApp, p: &serde_json::Value) -> Result<s
 /// `record_offset`.
 pub fn audio_device_command(app: &mut SoundApp, p: &serde_json::Value) -> Result<serde_json::Value, String> {
     use serde_json::Value;
+    if let Some(request) = p.get("loopback") {
+        if p.as_object().is_none_or(|params| params.len() != 1) {
+            return Err("Measure loopback separately from changing audio settings.".into());
+        }
+        return super::loopback::command(app, request);
+    }
     let record_offset = match p.get("record_offset") {
         None => None,
         Some(v) => Some(
