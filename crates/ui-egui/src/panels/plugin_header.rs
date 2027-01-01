@@ -31,6 +31,11 @@ pub(crate) struct Settings {
     plugin: String,
     preset: String,
     params: Map<String, Value>,
+    /// What a hosted plugin saves of itself, in base64: it can hold settings that aren't among its parameters.
+    state: Option<String>,
+    /// The parameters whose value that state already holds. Sent on top of it, one that the plugin saves another way
+    /// than it takes it would sound different.
+    held: Vec<String>,
 }
 
 /// The other one of an insert's two sets of settings, A and B.
@@ -42,8 +47,24 @@ struct Compare {
     other: Settings,
 }
 
-/// What a preset's file held when it was last read, and when that was.
-type Read = (f64, Option<Map<String, Value>>);
+/// A preset's file.
+struct Preset {
+    params: Map<String, Value>,
+    /// The hosted plugin's own state, `Some(None)` from one that saves none. A preset from before SoundCraft kept it
+    /// has only the parameters.
+    state: Option<Option<String>>,
+    held: Vec<String>,
+}
+
+/// What a preset's file held when it was last read.
+struct Read {
+    looked: f64,
+    /// When the file was written, and its size: a large one isn't read again while they stay the same.
+    stamp: Option<(std::time::SystemTime, u64)>,
+    params: Option<Map<String, Value>>,
+    /// The preset sets everything there is to set.
+    whole: bool,
+}
 
 /// What the plugin windows keep between frames, never saved.
 #[derive(Default)]
@@ -86,19 +107,49 @@ fn insert(app: &SoundApp, at: Slot) -> Result<Insert, String> {
     ins.map(super::plugins::window_view).ok_or_else(|| "no plugin in that insert".to_owned())
 }
 
-/// All of an insert's settings, also those it never moved from their default. A hosted plugin can hold settings that
-/// aren't among its parameters, so copying these alone would pass on only a part of its sound.
-fn settings(ins: &Insert) -> Result<Settings, String> {
-    let info = crate::mix_window::plugin_info(&ins.plugin).ok_or("the plugin is not installed")?;
-    if soundcraft_mix::is_third_party(&ins.plugin) {
-        return Err("only built-in plugins' settings can be copied or compared so far".into());
+/// All of an insert's settings, as they are now: a built-in plugin's also where they never moved from their default, a
+/// hosted one's state and the parameters set over it.
+fn settings(app: &mut SoundApp, at: Slot) -> Result<Settings, String> {
+    let plugin = insert(app, at)?.plugin;
+    let info = crate::mix_window::plugin_info(&plugin).ok_or("the plugin is not installed")?;
+    let hosted = soundcraft_mix::is_third_party(&plugin);
+    if hosted && !app.capture_plugin_states_of(&[at], true).is_empty() {
+        return Err("couldn't read the plugin's current settings".into());
     }
-    let params = info.params.iter().map(|p| (p.id.to_owned(), json!(ins.params.get(p.id).copied().unwrap_or(p.default)))).collect();
-    Ok(Settings { plugin: ins.plugin.clone(), preset: ins.preset.clone(), params })
+    let ins = insert(app, at)?;
+    let params = if hosted {
+        ins.params.iter().map(|(id, value)| (id.clone(), json!(value))).collect()
+    } else {
+        info.params.iter().map(|p| (p.id.to_owned(), json!(ins.params.get(p.id).copied().unwrap_or(p.default)))).collect()
+    };
+    let stored = app.engine.session().track(at.0).and_then(|t| t.mixer.inserts.get(at.1)?.as_ref()?.state_bytes());
+    let state = stored.filter(|_| hosted).map(|bytes| soundcraft_model::b64::encode(&bytes));
+    let held = if hosted { soundcraft_mix::settled_values(app.engine.session(), at.0, at.1) } else { Vec::new() };
+    Ok(Settings { plugin, preset: ins.preset, params, state, held: held.into_iter().map(|(id, _)| id).collect() })
 }
 
 fn apply(app: &mut SoundApp, at: Slot, to: &Settings) -> Result<(), String> {
-    app.run("mix.insert_params", json!({"track": at.0.0, "slot": at.1, "params": to.params, "preset": to.preset})).map(drop)
+    let mut params = json!({"track": at.0.0, "slot": at.1, "params": to.params, "preset": to.preset});
+    if !soundcraft_mix::is_third_party(&to.plugin) {
+        return app.run("mix.insert_params", params).map(drop);
+    }
+    params["plugin"] = json!(to.plugin);
+    params["state"] = json!(to.state);
+    params["held"] = json!(to.held);
+    app.run("mix.set_plugin_settings", params).map(drop)
+}
+
+/// The file of a preset with the settings `at` has now.
+pub(crate) fn preset_body(app: &mut SoundApp, at: Slot) -> Result<Value, String> {
+    let ins = insert(app, at)?;
+    let mut body = json!({"format": "soundcraft-plugin-preset", "plugin": ins.plugin, "params": ins.params});
+    if soundcraft_mix::is_third_party(&ins.plugin) {
+        let now = settings(app, at)?;
+        body["params"] = json!(now.params);
+        body["state"] = json!(now.state);
+        body["held"] = json!(now.held);
+    }
+    Ok(body)
 }
 
 /// Whether B is the set that sounds in `at`.
@@ -108,7 +159,7 @@ fn on_b(app: &SoundApp, at: Slot, plugin: &str) -> bool {
 
 /// `window.plugin_compare`: switches `at` to its set A or B, or to the other one. B starts out as a copy of A.
 pub(crate) fn compare(app: &mut SoundApp, at: Slot, to_b: Option<bool>) -> Result<bool, String> {
-    let now = settings(&insert(app, at)?)?;
+    let now = settings(app, at)?;
     let was = on_b(app, at, &now.plugin);
     let to_b = to_b.unwrap_or(!was);
     if to_b != was {
@@ -124,7 +175,7 @@ pub(crate) fn compare(app: &mut SoundApp, at: Slot, to_b: Option<bool>) -> Resul
 
 /// `window.plugin_copy_settings`.
 pub(crate) fn copy(app: &mut SoundApp, at: Slot) -> Result<String, String> {
-    let copied = settings(&insert(app, at)?)?;
+    let copied = settings(app, at)?;
     let plugin = copied.plugin.clone();
     app.plugin_header.copied = Some(copied);
     Ok(plugin)
@@ -169,10 +220,20 @@ fn presets(app: &mut SoundApp, plugin: &str) -> Vec<String> {
 pub(crate) fn load(app: &mut SoundApp, at: Slot, name: &str) -> Result<(), String> {
     let plugin = insert(app, at)?.plugin;
     let info = crate::mix_window::plugin_info(&plugin).ok_or("the plugin is not installed")?;
+    let hosted = soundcraft_mix::is_third_party(&plugin);
     let params = if name == FACTORY_DEFAULT {
+        if hosted {
+            // The defaults a plugin reports aren't always what it starts with.
+            return apply(app, at, &Settings { plugin, preset: name.to_owned(), params: Map::new(), state: None, held: Vec::new() });
+        }
         info.params.iter().map(|p| (p.id.to_owned(), json!(p.default))).collect()
     } else {
-        recallable(info, &read(app, &plugin, name).ok_or_else(|| format!("no preset `{name}` that can be read"))?)
+        let saved = read(app, &plugin, name)?;
+        let params = recallable(info, &saved.params);
+        if let (true, Some(state)) = (hosted, saved.state) {
+            return apply(app, at, &Settings { plugin, preset: name.to_owned(), params, state, held: saved.held });
+        }
+        params
     };
     app.run("mix.insert_params", json!({"track": at.0.0, "slot": at.1, "params": params, "preset": name})).map(drop)
 }
@@ -193,10 +254,24 @@ pub(crate) fn step(app: &mut SoundApp, at: Slot, forward: bool) -> Result<String
     Ok(name)
 }
 
-fn read(app: &SoundApp, plugin: &str, name: &str) -> Option<Map<String, Value>> {
-    let file = preset_file(&preset_dir(app, plugin)?, name, false).ok()?;
-    let saved: Value = serde_json::from_str(&std::fs::read_to_string(file).ok()?).ok()?;
-    saved.get("params").and_then(Value::as_object).cloned()
+fn file(app: &SoundApp, plugin: &str, name: &str) -> Option<std::path::PathBuf> {
+    preset_file(&preset_dir(app, plugin)?, name, false).ok()
+}
+
+fn read(app: &SoundApp, plugin: &str, name: &str) -> Result<Preset, String> {
+    let saved = file(app, plugin, name).and_then(|file| serde_json::from_str::<Value>(&std::fs::read_to_string(file).ok()?).ok());
+    let params = saved.as_ref().and_then(|s| s.get("params")?.as_object().cloned());
+    let (Some(saved), Some(params)) = (saved, params) else { return Err(format!("no preset `{name}` that can be read")) };
+    let state = match saved.get("state") {
+        None => None,
+        Some(Value::Null) => Some(None),
+        // Another plugin's state is bytes this one was never meant to read.
+        Some(Value::String(_)) if saved["plugin"] != plugin => return Err(format!("the preset `{name}` is of another plugin")),
+        Some(Value::String(state)) => Some(Some(state.clone())),
+        Some(_) => return Err(format!("the preset `{name}` is damaged")),
+    };
+    let held = saved["held"].as_array().into_iter().flatten().filter_map(|id| Some(id.as_str()?.to_owned())).collect();
+    Ok(Preset { params, state, held })
 }
 
 /// Whether the insert no longer sounds as the preset it goes by. A preset that can't be read can't tell.
@@ -212,12 +287,22 @@ fn edited(app: &mut SoundApp, info: &PluginInfo, ins: &Insert) -> bool {
     }
     let now = app.last_frame.unwrap_or_default();
     let key = (ins.plugin.clone(), ins.preset.clone());
-    if app.plugin_header.read.get(&key).is_none_or(|(at, _)| (now - at).abs() >= FRESH_SECS) {
-        let saved = read(app, &ins.plugin, &ins.preset);
-        app.plugin_header.read.insert(key.clone(), (now, saved));
+    if app.plugin_header.read.get(&key).is_none_or(|r| (now - r.looked).abs() >= FRESH_SECS) {
+        let found = file(app, &ins.plugin, &ins.preset).and_then(|file| std::fs::metadata(file).ok());
+        let stamp = found.and_then(|m| Some((m.modified().ok()?, m.len())));
+        match app.plugin_header.read.get_mut(&key).filter(|r| r.stamp.is_some() && r.stamp == stamp) {
+            Some(r) => r.looked = now,
+            None => {
+                let saved = read(app, &ins.plugin, &ins.preset).ok();
+                let whole = saved.as_ref().is_some_and(|s| s.state.is_some());
+                app.plugin_header.read.insert(key.clone(), Read { looked: now, stamp, params: saved.map(|s| s.params), whole });
+            }
+        }
     }
-    let Some((_, Some(saved))) = app.plugin_header.read.get(&key) else { return false };
-    recallable(info, saved).iter().any(|(id, value)| value.as_f64().is_some_and(|v| differs(id, v as f32)))
+    let Some(Read { params: Some(saved), whole, .. }) = app.plugin_header.read.get(&key) else { return false };
+    // A hosted plugin's other settings can't be told apart: it may write the same ones differently each time.
+    let more = *whole && ins.params.keys().any(|id| !saved.contains_key(id));
+    more || recallable(info, saved).iter().any(|(id, value)| value.as_f64().is_some_and(|v| differs(id, v as f32)))
 }
 
 fn shown_name(preset: &str) -> &str {
@@ -502,8 +587,6 @@ pub(super) fn tool_row(app: &mut SoundApp, ui: &mut Ui, head: &Header<'_>, popup
     let part = |from: f32, to: f32| Rect::from_x_y_ranges(from..=to, row.center().y - BUTTON / 2.0..=row.center().y + BUTTON / 2.0);
     let plain = Face::default();
     let narrow = narrow(row.width());
-    // Copying takes all of a plugin's sound, which only a built-in one keeps in its parameters.
-    let hosted = soundcraft_mix::is_third_party(&ins.plugin);
     let mut x = row.left() + EDGE;
 
     let label = text("Bypass");
@@ -536,11 +619,7 @@ pub(super) fn tool_row(app: &mut SoundApp, ui: &mut Ui, head: &Header<'_>, popup
     let more = part(row.right() - EDGE - 24.0, row.right() - EDGE);
     let [save, copy_word, paste_word] = [text("Save"), text("Copy"), text("Paste")];
     let [save_wide, copy_wide, paste_wide] = [save, copy_word, paste_word].map(|word| wide(ui, word, plain));
-    let tools = match (narrow, hosted) {
-        (true, _) => 0.0,
-        (false, true) => save_wide + GAP,
-        (false, false) => save_wide + 48.0 + copy_wide + paste_wide + 3.0 * GAP,
-    };
+    let tools = if narrow { 0.0 } else { save_wide + 48.0 + copy_wide + paste_wide + 3.0 * GAP };
     let mut to = more.left() - GAP - tools;
 
     // The preset, between the arrows that step through them.
@@ -575,7 +654,7 @@ pub(super) fn tool_row(app: &mut SoundApp, ui: &mut Ui, head: &Header<'_>, popup
         }
         if narrow {
             ui.rule();
-            save_row(app, ui, at, info, ins);
+            save_row(app, ui, at, info);
         }
     });
 
@@ -583,33 +662,31 @@ pub(super) fn tool_row(app: &mut SoundApp, ui: &mut Ui, head: &Header<'_>, popup
         to += GAP;
         let r = part(to, to + save_wide);
         let resp = button(ui, r, save, save, plain).on_hover_text(text("Save these settings as a preset"));
-        menu(at, popups, &resp, true, |ui| save_row(app, ui, at, info, ins));
+        menu(at, popups, &resp, true, |ui| save_row(app, ui, at, info));
         to = r.right() + GAP;
-        if !hosted {
-            let b = on_b(app, at, &ins.plugin);
-            for (n, (word, is)) in [("A", !b), ("B", b)].into_iter().enumerate() {
-                let r = part(to, to + 24.0);
-                let face = Face { lit: is.then_some(blue), joined: if n == 0 { JOIN_RIGHT } else { JOIN_LEFT }, ..plain };
-                let name = crate::localized_format!("{set}, Compare settings", set = word);
-                let resp = toggled(button(ui, r, word, &name, face), is, &name);
-                if resp.on_hover_text(text("Two sets of settings to switch between")).clicked() && !is {
-                    let done = app.run("window.plugin_compare", json!({"track": at.0.0, "slot": at.1, "side": word.to_lowercase()}));
-                    told(app, done);
-                }
-                to = r.right();
+        let b = on_b(app, at, &ins.plugin);
+        for (n, (word, is)) in [("A", !b), ("B", b)].into_iter().enumerate() {
+            let r = part(to, to + 24.0);
+            let face = Face { lit: is.then_some(blue), joined: if n == 0 { JOIN_RIGHT } else { JOIN_LEFT }, ..plain };
+            let name = crate::localized_format!("{set}, Compare settings", set = word);
+            let resp = toggled(button(ui, r, word, &name, face), is, &name);
+            if resp.on_hover_text(text("Two sets of settings to switch between")).clicked() && !is {
+                let done = app.run("window.plugin_compare", json!({"track": at.0.0, "slot": at.1, "side": word.to_lowercase()}));
+                told(app, done);
             }
-            to += GAP;
-            let r = part(to, to + copy_wide);
-            let hint = text("Copy this plugin's settings");
-            if button(ui, r, copy_word, copy_word, Face { joined: JOIN_RIGHT, ..plain }).on_hover_text(hint).clicked() {
-                run_on(app, "window.plugin_copy_settings", at);
-            }
-            let r = part(r.right() - 1.0, r.right() - 1.0 + paste_wide);
-            let fits = pastes(app, &ins.plugin);
-            let hint = text(if fits { "Paste the copied settings" } else { "Copy the settings of a plugin of this kind first" });
-            if button(ui, r, paste_word, paste_word, Face { joined: JOIN_LEFT, off: !fits, ..plain }).on_hover_text(hint).clicked() {
-                run_on(app, "window.plugin_paste_settings", at);
-            }
+            to = r.right();
+        }
+        to += GAP;
+        let r = part(to, to + copy_wide);
+        let hint = text("Copy this plugin's settings");
+        if button(ui, r, copy_word, copy_word, Face { joined: JOIN_RIGHT, ..plain }).on_hover_text(hint).clicked() {
+            run_on(app, "window.plugin_copy_settings", at);
+        }
+        let r = part(r.right() - 1.0, r.right() - 1.0 + paste_wide);
+        let fits = pastes(app, &ins.plugin);
+        let hint = text(if fits { "Paste the copied settings" } else { "Copy the settings of a plugin of this kind first" });
+        if button(ui, r, paste_word, paste_word, Face { joined: JOIN_LEFT, off: !fits, ..plain }).on_hover_text(hint).clicked() {
+            run_on(app, "window.plugin_paste_settings", at);
         }
     }
 
@@ -617,7 +694,7 @@ pub(super) fn tool_row(app: &mut SoundApp, ui: &mut Ui, head: &Header<'_>, popup
     for n in [-1.0, 0.0, 1.0] {
         ui.painter().circle_filled(more.center() + vec2(5.0 * n, 0.0), 1.4, t.text);
     }
-    menu(at, popups, &resp, false, |ui| more_entries(app, ui, head, narrow, hosted));
+    menu(at, popups, &resp, false, |ui| more_entries(app, ui, head, narrow));
 }
 
 fn pastes(app: &SoundApp, plugin: &str) -> bool {
@@ -653,7 +730,7 @@ fn preset_button(ui: &mut Ui, rect: Rect, preset: &str, changed: bool, said: &st
     resp
 }
 
-fn more_entries(app: &mut SoundApp, ui: &mut Ui, head: &Header<'_>, narrow: bool, hosted: bool) {
+fn more_entries(app: &mut SoundApp, ui: &mut Ui, head: &Header<'_>, narrow: bool) {
     let (at, ins) = (head.at, head.ins);
     if narrow {
         ui.menu_button(text("Track"), |ui| track_entries(app, ui, at));
@@ -666,21 +743,19 @@ fn more_entries(app: &mut SoundApp, ui: &mut Ui, head: &Header<'_>, narrow: bool
             show_list(app, at, None);
             ui.close();
         }
-        if !hosted {
-            let to = if on_b(app, at, &ins.plugin) { "A" } else { "B" };
-            if ui.action(crate::localized_format!("Switch to settings {set}", set = to)).clicked() {
-                run_on(app, "window.plugin_compare", at);
-                ui.close();
-            }
-            if ui.action(text("Copy Settings")).clicked() {
-                run_on(app, "window.plugin_copy_settings", at);
-                ui.close();
-            }
-            let fits = pastes(app, &ins.plugin);
-            if ui.add_enabled(fits, crate::controls::Action::new(text("Paste Settings"))).clicked() {
-                run_on(app, "window.plugin_paste_settings", at);
-                ui.close();
-            }
+        let to = if on_b(app, at, &ins.plugin) { "A" } else { "B" };
+        if ui.action(crate::localized_format!("Switch to settings {set}", set = to)).clicked() {
+            run_on(app, "window.plugin_compare", at);
+            ui.close();
+        }
+        if ui.action(text("Copy Settings")).clicked() {
+            run_on(app, "window.plugin_copy_settings", at);
+            ui.close();
+        }
+        let fits = pastes(app, &ins.plugin);
+        if ui.add_enabled(fits, crate::controls::Action::new(text("Paste Settings"))).clicked() {
+            run_on(app, "window.plugin_paste_settings", at);
+            ui.close();
         }
         ui.rule();
     }
@@ -691,7 +766,7 @@ fn more_entries(app: &mut SoundApp, ui: &mut Ui, head: &Header<'_>, narrow: bool
         ui.menu_button(text("Skin"), |ui| crate::skin::entries(app, ui, &ins.plugin));
         ui.rule();
     }
-    if hosted && super::plugin_dock::shows(app, at) {
+    if soundcraft_mix::is_third_party(&ins.plugin) && super::plugin_dock::shows(app, at) {
         if ui.action(text("Show as List of Controls")).clicked() {
             if let Some(p) = app.player() {
                 p.close_editor(at.0, at.1);

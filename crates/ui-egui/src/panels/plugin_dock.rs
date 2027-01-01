@@ -33,6 +33,9 @@ struct Window {
     /// Where it is, and the size it had when the editor was last offered one.
     outer: Option<Rect>,
     inner: egui::Vec2,
+    /// The plugin whose editor was last in it, that editor's size in pixels, and whether it takes others. The window
+    /// stays like that while the plugin gets a new instance, for A/B or a preset.
+    last: Option<(&'static str, egui::Vec2, bool)>,
     /// What covered the editor, in the window's points.
     covered: Vec<Rect>,
 }
@@ -66,7 +69,8 @@ pub(super) fn is_window(app: &SoundApp, id: ViewportId) -> bool {
 
 /// Whether `at`'s window has the plugin's own editor in it, or is about to.
 pub(super) fn shows(app: &SoundApp, at: Slot) -> bool {
-    app.services.native_window.is_some() && (app.plugin_docks.waits(at) || app.player().is_some_and(|p| p.docked_editor(at.0, at.1).is_some()))
+    app.services.native_window.is_some()
+        && (app.plugin_docks.waits(at) || app.reopens(at) || app.player().is_some_and(|p| p.docked_editor(at.0, at.1).is_some()))
 }
 
 /// Draws the window of `head`'s plugin. Whether it was closed.
@@ -78,10 +82,14 @@ pub(super) fn window(app: &mut SoundApp, ctx: &egui::Context, head: &Header<'_>)
     let rows = if at.1 == soundcraft_mix::INSTRUMENT_SLOT { ROW } else { 2.0 * ROW };
     let list = if rows > ROW && app.plugin_header.shows_list(at) { LIST } else { 0.0 };
     let docked = app.player().and_then(|p| p.docked_editor(at.0, at.1));
-    let border = if docked.is_some_and(|d| d.resizable) { BORDER } else { 0.0 };
+    if let Some(d) = docked {
+        state.last = Some((head.info.id, vec2(d.width as f32, d.height as f32), d.resizable));
+    }
+    let last = state.last.filter(|(plugin, ..)| *plugin == head.info.id);
+    let border = if last.is_some_and(|(.., resizable)| resizable) { BORDER } else { 0.0 };
     // The window can be on a screen with another scale than the main one's.
     let scale = ctx.input_for(id, |i| i.pixels_per_point());
-    let editor = docked.map_or(OPENING, |d| vec2(d.width as f32, d.height as f32) / scale);
+    let editor = last.map_or(OPENING, |(_, size, _)| size / scale);
     let size = vec2(list + editor.x.max(MIN_WIDTH) + border, rows + editor.y + border);
     let replaced = app.ui.plugin_window_focus.replaced.take_if(|(new, _)| *new == at).map(|(_, old)| old);
     let start = *state.start.get_or_insert_with(|| {
@@ -101,7 +109,7 @@ pub(super) fn window(app: &mut SoundApp, ctx: &egui::Context, head: &Header<'_>)
         .with_inner_size(size)
         // It stays in front of the main window, where SoundCraft asks its questions. Nor is there anything to see
         // before the editor is in.
-        .with_visible(docked.is_some() && !crate::framework::question_open(app, ctx));
+        .with_visible(last.is_some() && !crate::framework::question_open(app, ctx));
     let focus = docked.is_some() && app.ui.plugin_window_focus.into == Some(at);
     let mut closed = false;
     ctx.show_viewport_immediate(id, builder, |ui, _| {

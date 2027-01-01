@@ -305,7 +305,9 @@ track, insert and plugin menus on top of each plugin window do. The rest of that
 the one beside it; `window.plugin_presets {"track","slot","show"}` shows the list of presets in the window;
 `window.plugin_compare {"track","slot","side"}` switches between two sets of settings, `"a"` and `"b"`; and
 `window.plugin_copy_settings` and `window.plugin_paste_settings` carry settings to another plugin of the same kind.
-Comparing and copying work with built-in plugins so far, and say so for a hosted one.
+For a hosted plugin they take its own state too, and so does a preset saved in its window; `mix.set_plugin_settings
+{"track","slot","plugin","state","params","held","preset"}` gives it such settings directly, as one undo step;
+`held` lists the parameters whose value the state already holds, which aren't sent on top of it.
 `window.plugin_ask_again {"track","slot"}` asks a plugin for its settings again after SoundCraft
 once stopped responding on it; until then a command that saves, renders or moves it uses the last
 ones known and names it in the reply's `unread_plugin_settings`. Once its window was opened, a move or

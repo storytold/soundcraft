@@ -1073,13 +1073,7 @@ struct NameDraft {
 }
 
 /// Saves an insert's settings as a preset, under the name in the field; that needs a desktop preset directory.
-pub(super) fn save_row(
-    app: &mut SoundApp,
-    ui: &mut Ui,
-    (tid, slot): (TrackId, usize),
-    info: &soundcraft_dsp::PluginInfo,
-    ins: &soundcraft_model::Insert,
-) {
+pub(super) fn save_row(app: &mut SoundApp, ui: &mut Ui, (tid, slot): (TrackId, usize), info: &soundcraft_dsp::PluginInfo) {
     let Some(dir) = preset_dir(app, info.id) else {
         ui.caption(crate::localization::text("User presets need the desktop app."));
         return;
@@ -1097,8 +1091,7 @@ pub(super) fn save_row(
         let enter = crate::widgets::entered(&field);
         crate::widgets::menu_field_has_keys(&field);
         if ui.action(crate::localization::text("Save")).clicked() || enter {
-            let body = json!({"format": "soundcraft-plugin-preset", "plugin": info.id, "params": ins.params});
-            let saved = save_preset_as(&dir, &name, &body);
+            let saved = plugin_header::preset_body(app, (tid, slot)).and_then(|body| save_preset_as(&dir, &name, &body));
             app.ui.say(match &saved {
                 Ok(clean) => crate::localized_format!("Saved preset {clean}", clean = clean),
                 Err(e) => crate::localized_format!("Could not save the preset: {e}", e = e),

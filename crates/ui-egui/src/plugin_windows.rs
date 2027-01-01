@@ -204,6 +204,11 @@ impl SoundApp {
         }
     }
 
+    /// Whether `at`'s editor opens again once its new instance is there.
+    pub(crate) fn reopens(&self, at: Slot) -> bool {
+        self.reopening.iter().any(|d| d.key == at)
+    }
+
     pub(crate) fn reopen_editors(&mut self) {
         for d in std::mem::take(&mut self.reopening) {
             if self.still_holds(&d) {
@@ -481,12 +486,12 @@ pub(crate) fn params_doc(id: &str) -> Option<&'static str> {
             "{track: id|name, slot} — close the slot's plugin window. Needs the open window. Reply: {track, slot, closed: bool, windows}"
         }
         "window.plugin_compare" => concat!(
-            "{track: id|name, slot, side?: \"a\"|\"b\"} — switch a built-in plugin between two sets of settings, A and B; B starts as a copy ",
+            "{track: id|name, slot, side?: \"a\"|\"b\"} — switch a plugin between two sets of settings, A and B; B starts as a copy ",
             "of A, and without side it goes to the other one. The set that doesn't sound is kept until the session closes, not saved. ",
             "Needs the open window. Reply: {track, slot, side, windows}"
         ),
         "window.plugin_copy_settings" => {
-            "{track: id|name, slot} — copy a built-in plugin's settings. Needs the open window. Reply: {track, slot, plugin, windows}"
+            "{track: id|name, slot} — copy a plugin's settings. Needs the open window. Reply: {track, slot, plugin, windows}"
         }
         "window.plugin_paste_settings" => concat!(
             "{track: id|name, slot} — give a plugin the settings copied with window.plugin_copy_settings from one of its kind. ",
