@@ -131,6 +131,8 @@ pub use patterns::{Pattern, edited_midi_clip, open_midi_clip, patterns, selected
 pub use query::name_holds;
 
 pub(crate) use edit::remember_selection;
+pub(crate) use edit::set_locator_values;
+pub use edit::{locator_values, locators};
 pub(crate) use mix::{LinkedMoves, current_value, linked_inserts};
 pub use mix::{output_routes_to_track, route_to_track_destinations, route_to_track_refusal};
 pub(crate) use plugin_state::insert_mut;

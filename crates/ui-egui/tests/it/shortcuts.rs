@@ -142,6 +142,7 @@ fn x_and_middle(app: &SoundApp, at: i64) -> (f32, f32) {
     (soundcraft_ui_egui::edit_window::x_of(app.engine.session(), tl, at), tl.center().x)
 }
 
+/// With locators never set, Left/Right centre the Edit window on the edit selection's edges.
 #[test]
 fn left_and_right_arrows_centre_the_edit_window_on_the_selected_clip() {
     let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
@@ -171,6 +172,42 @@ fn left_and_right_arrows_centre_the_edit_window_on_the_selected_clip() {
     assert_eq!(app.engine.session().edit.zoom.scroll, scroll);
 }
 
+/// #1969: Left/Right centre the Edit window on the left/right locator, wherever the edit selection is.
+#[test]
+fn left_and_right_arrows_centre_the_edit_window_on_the_locators() {
+    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let ctx = egui::Context::default();
+    soundcraft_ui_egui::framework::install_headless(&ctx);
+    let clip = app.engine.session().tracks.iter().flat_map(|t| t.clips()).find(|c| c.start > 100_000).map(|c| c.range()).unwrap();
+    app.run("view.zoom_set", json!({"samples_per_px": 10.0})).unwrap();
+    app.run("view.scroll", json!({"to": 0})).unwrap();
+    for _ in 0..3 {
+        app_frame(&ctx, &mut app, vec![]);
+    }
+    for (at, id) in [(clip.start, "edit.left_locator_at_playhead"), (clip.end, "edit.right_locator_at_playhead")] {
+        app.run("edit.select", json!({"start": at})).unwrap();
+        app.run(id, json!({})).unwrap();
+    }
+    app.run("edit.select", json!({"start": 0})).unwrap();
+    assert!(x_and_middle(&app, clip.start).0 > app.edit_layout.timeline[2], "L starts off-screen");
+
+    app_frame(&ctx, &mut app, arrow(Key::ArrowLeft));
+    let (x, middle) = x_and_middle(&app, clip.start);
+    assert!((x - middle).abs() < 1.0, "Left: L at {x}, the middle at {middle}");
+    app_frame(&ctx, &mut app, arrow(Key::ArrowRight));
+    let (x, middle) = x_and_middle(&app, clip.end);
+    assert!((x - middle).abs() < 1.0, "Right: R at {x}, the middle at {middle}");
+}
+
+/// Selects `start` to `end` with the left and right locators on its edges, where Left/Right then centre (#1969).
+fn select_between_locators(app: &mut SoundApp, start: i64, end: i64) {
+    for (at, id) in [(start, "edit.left_locator_at_playhead"), (end, "edit.right_locator_at_playhead")] {
+        app.run("edit.select", json!({"start": at})).unwrap();
+        app.run(id, json!({})).unwrap();
+    }
+    app.run("edit.select", json!({"start": start, "end": end})).unwrap();
+}
+
 #[test]
 fn keyboard_zoom_keeps_the_centred_selection_edge_in_place() {
     let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
@@ -181,7 +218,7 @@ fn keyboard_zoom_keeps_the_centred_selection_edge_in_place() {
     }
 
     let (start, end) = (100_000, 200_000);
-    app.run("edit.select", json!({"start": start, "end": end})).unwrap();
+    select_between_locators(&mut app, start, end);
     for (edge, endpoint) in [(Key::ArrowRight, end), (Key::ArrowLeft, start)] {
         let cmd = Modifiers::COMMAND;
         for (zoom_key, modifiers, zoom_in) in
@@ -215,6 +252,67 @@ fn keyboard_zoom_keeps_the_centred_selection_edge_in_place() {
     }
 }
 
+/// #1969: keyboard zoom keeps the locator that Left/Right brought to the middle there, also when the
+/// edit selection is somewhere else.
+#[test]
+fn keyboard_zoom_keeps_a_centred_locator_away_from_the_selection_in_place() {
+    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let ctx = egui::Context::default();
+    soundcraft_ui_egui::framework::install_headless(&ctx);
+    for _ in 0..3 {
+        app_frame(&ctx, &mut app, vec![]);
+    }
+    let (l, r) = (100_000, 200_000);
+    for (at, id) in [(l, "edit.left_locator_at_playhead"), (r, "edit.right_locator_at_playhead")] {
+        app.run("edit.select", json!({"start": at})).unwrap();
+        app.run(id, json!({})).unwrap();
+    }
+    app.run("edit.select", json!({"start": 0})).unwrap();
+
+    for (arrow_key, locator) in [(Key::ArrowLeft, l), (Key::ArrowRight, r)] {
+        for zoom_key in [Key::T, Key::R] {
+            app.run("view.zoom_set", json!({"samples_per_px": 10.0})).unwrap();
+            app_frame(&ctx, &mut app, arrow(arrow_key));
+            let (before_x, middle) = x_and_middle(&app, locator);
+            assert!((before_x - middle).abs() < 1.0, "{arrow_key:?}: locator at {before_x}, middle at {middle}");
+            app_frame(&ctx, &mut app, arrow(zoom_key));
+            assert_ne!(app.engine.session().edit.zoom.samples_per_px, 10.0, "{zoom_key:?} zooms");
+            let (after_x, _) = x_and_middle(&app, locator);
+            assert!((after_x - before_x).abs() < 1.0, "{arrow_key:?} then {zoom_key:?}: locator moved from {before_x} to {after_x}");
+        }
+    }
+}
+
+/// A locator that is only still in the middle (Down set it at the centred insertion point, or Left/Right centred it
+/// before a click) does not hold the view once another insertion point is placed in view: zoom brings that to the middle.
+#[test]
+fn keyboard_zoom_centres_a_newly_placed_insertion_point_beside_a_locator_in_the_middle() {
+    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let ctx = egui::Context::default();
+    soundcraft_ui_egui::framework::install_headless(&ctx);
+    for _ in 0..3 {
+        app_frame(&ctx, &mut app, vec![]);
+    }
+    let (at, clicked) = (100_000, 102_000);
+    for (zoom_key, via_arrow) in [(Key::T, false), (Key::R, false), (Key::T, true), (Key::R, true)] {
+        app.run("view.zoom_set", json!({"samples_per_px": 10.0})).unwrap();
+        app.run("edit.select", json!({"start": at})).unwrap();
+        app.run("edit.left_locator_at_playhead", json!({})).unwrap();
+        if via_arrow {
+            app_frame(&ctx, &mut app, arrow(Key::ArrowLeft));
+        } else {
+            app.run("view.zoom_in", json!({"width_px": app.edit_layout.timeline[2] - app.edit_layout.timeline[0]})).unwrap();
+        }
+        let (x, middle) = x_and_middle(&app, at);
+        assert!((x - middle).abs() < 1.0, "the locator starts in the middle");
+        // Another spot in view, picked without scrolling.
+        app.run("edit.select", json!({"start": clicked})).unwrap();
+        app_frame(&ctx, &mut app, arrow(zoom_key));
+        let (x, middle) = x_and_middle(&app, clicked);
+        assert!((x - middle).abs() < 1.0, "{zoom_key:?}, Left pressed: {via_arrow}: the new insertion point at {x}, the middle at {middle}");
+    }
+}
+
 #[test]
 fn held_r_keeps_the_selection_end_centred_with_a_fractional_timeline_width() {
     let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
@@ -222,7 +320,7 @@ fn held_r_keeps_the_selection_end_centred_with_a_fractional_timeline_width() {
     app.edit_layout.timeline = [0.0, 0.0, 2680.45, 100.0];
     let ctx = egui::Context::default();
     let (start, end) = (100_000, 1_000_000);
-    app.run("edit.select", json!({"start": start, "end": end})).unwrap();
+    select_between_locators(&mut app, start, end);
     app.run("view.zoom_set", json!({"samples_per_px": 10.0})).unwrap();
     press(&ctx, &mut app, Key::ArrowRight, Modifiers::NONE);
     let before_zoom = app.engine.session().edit.zoom.samples_per_px;
@@ -275,7 +373,7 @@ fn the_piano_roll_keeps_the_plain_arrows() {
 }
 
 /// The MIDI editor open behind another tab has no piano roll on screen: the panel in front of it takes no
-/// arrows, so they centre the Edit window there as anywhere else.
+/// arrows, so they centre the Edit window on the locators there as anywhere else.
 #[test]
 fn a_midi_editor_behind_another_tab_leaves_the_arrows_to_the_edit_window() {
     let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
@@ -297,11 +395,14 @@ fn a_midi_editor_behind_another_tab_leaves_the_arrows_to_the_edit_window() {
     assert!(app.ui.show_midi_editor, "the MIDI editor is still open");
     assert_ne!(app.ui.docking.layout().panel_state(&soundcraft_ui_egui::docking::Panel::Midi), craft_behavior::dock::PanelState::Front);
     app_frame(&ctx, &mut app, vec![egui::Event::PointerMoved(body.center())]);
+    // L at the clip's start (#1969: Left centres on L), and the clip selected as before.
+    app.run("edit.select", json!({"start": clip.start})).unwrap();
+    app.run("edit.left_locator_at_playhead", json!({})).unwrap();
     app.run("edit.select", json!({"clips": [clip_id.0]})).unwrap();
 
     app_frame(&ctx, &mut app, arrow(Key::ArrowLeft));
     let (x, middle) = x_and_middle(&app, clip.start);
-    assert!((x - middle).abs() < 1.0, "Left: the clip start at {x}, the middle at {middle}");
+    assert!((x - middle).abs() < 1.0, "Left: L at {x}, the middle at {middle}");
 }
 
 /// #1627: the MIDI editor open behind another tab isn't drawn, so its key handler doesn't run and
