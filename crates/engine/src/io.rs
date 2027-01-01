@@ -305,7 +305,7 @@ mod aaf_output {
         write(staged.as_file_mut())?;
         check_owner(&meta, staged.as_file())?;
         access.apply_to_file(staged.as_file())?;
-        staged.as_file().sync_all()?;
+        craft_atomic::sync_file(staged.as_file())?;
         let current = std::fs::symlink_metadata(target)?;
         if !current.is_file()
             || current.permissions() != meta.permissions()
@@ -2185,7 +2185,7 @@ impl Out {
             Out::File(out, _dir) => (|| -> std::io::Result<u64> {
                 let file = out.into_inner().map_err(|err| err.into_error())?;
                 crate::file_access::check_write(file.path()).map_err(std::io::Error::other)?;
-                file.as_file().sync_all()?;
+                craft_atomic::sync_file(file.as_file())?;
                 let len = file.as_file().metadata()?.len();
                 if replace {
                     readonly_target(path)?;
@@ -2256,7 +2256,7 @@ fn copy_new_bounce(source: &mut impl std::io::Read, path: &Path, len: u64) -> st
         if written != len {
             return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "staged bounce length changed"));
         }
-        output.sync_all()
+        craft_atomic::sync_file(&output)
     })();
     copied.map_err(|err| std::io::Error::new(err.kind(), format!("bounce copy failed; the new destination may be incomplete: {err}")))
 }
@@ -3268,7 +3268,7 @@ fn publish_session_copy(path: &Path, bytes: &[u8]) -> Result<()> {
     use std::io::Write;
     for tmp in temp_names(path) {
         if let Some(mut file) = create_new_file(&tmp)? {
-            let written = file.write_all(bytes).and_then(|()| file.sync_all());
+            let written = file.write_all(bytes).and_then(|()| craft_atomic::sync_file(&file));
             drop(file);
             return replace_with(&tmp, path, written);
         }
@@ -3620,7 +3620,7 @@ fn publish_written(
         std::fs::OpenOptions::new()
             .write(true)
             .open(file)
-            .and_then(|f| f.sync_all())
+            .and_then(|f| craft_atomic::sync_file(&f))
             .map_err(|err| EngineError::Io(format!("{}: {err}", file.display())))?;
         sync(dir)?;
     } else {
@@ -3631,7 +3631,7 @@ fn publish_written(
 
 fn confirm_directory(dir: &Path) -> Result<()> {
     #[cfg(unix)]
-    std::fs::File::open(dir).and_then(|d| d.sync_all()).map_err(|err| EngineError::Io(format!("{}: {err}", dir.display())))?;
+    std::fs::File::open(dir).and_then(|d| craft_atomic::sync_file(&d)).map_err(|err| EngineError::Io(format!("{}: {err}", dir.display())))?;
     #[cfg(not(unix))]
     let _ = dir;
     Ok(())
@@ -3642,7 +3642,7 @@ fn confirm_directory(dir: &Path) -> Result<()> {
 fn sync_export_dir(dir: &Path, created: bool) -> Result<()> {
     let sync = |path: &Path| {
         crate::file_access::check_write(path).map_err(EngineError::Io)?;
-        std::fs::File::open(path).and_then(|d| d.sync_all()).map_err(|e| EngineError::Io(format!("{}: {e}", path.display())))
+        std::fs::File::open(path).and_then(|d| craft_atomic::sync_file(&d)).map_err(|e| EngineError::Io(format!("{}: {e}", path.display())))
     };
     sync(dir)?;
     if created {
@@ -3669,14 +3669,14 @@ fn check_replaceable(file: &Path) -> Result<()> {
 
 fn sync_dir(dir: &Path) {
     let dir = if dir.as_os_str().is_empty() { Path::new(".") } else { dir };
-    let _ = std::fs::File::open(dir).and_then(|d| d.sync_all());
+    let _ = std::fs::File::open(dir).and_then(|d| craft_atomic::sync_file(&d));
 }
 
 fn write_synced(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
     let mut f = create_new(path)?;
     f.write_all(bytes)?;
-    f.sync_all()
+    craft_atomic::sync_file(&f)
 }
 
 /// Creates `path` as a new file. A leftover of that name (a part file from an interrupted write)
@@ -4435,7 +4435,7 @@ impl std::io::Seek for SameBytes {
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn write_streamed(f: OpenFile, st: &soundcraft_mix::StreamedAudio, rate: u32) -> std::result::Result<(), CopyError> {
     let w = encode_streamed(std::io::BufWriter::new(f), st, rate)?;
-    w.get_ref().sync_all().map_err(|e| CopyError { why: e.to_string(), writing: true })
+    craft_atomic::sync_file(w.get_ref()).map_err(|e| CopyError { why: e.to_string(), writing: true })
 }
 
 /// Copies the autosave made of audio that plays from disk, by that audio.
@@ -4716,7 +4716,7 @@ fn encode_wav<W: std::io::Write + std::io::Seek>(out: W, audio: &craft_audio::Au
 /// [`encode_wav`] to `file`, made sure of on the disk.
 pub(crate) fn write_wav(file: std::fs::File, audio: &craft_audio::AudioBuffer) -> std::io::Result<()> {
     let out = encode_wav(std::io::BufWriter::new(file), audio)?;
-    out.into_inner().map_err(std::io::IntoInnerError::into_error)?.sync_all()
+    craft_atomic::sync_file(&out.into_inner().map_err(std::io::IntoInnerError::into_error)?)
 }
 
 /// Audio files decoded so far, by path: a session may name one file thousands of times.
@@ -4787,7 +4787,7 @@ pub(crate) fn write_new_file(path: &str, bytes: &[u8], prepare: impl FnOnce(&std
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, PRIVATE_FILE_MODE);
     let mut file = options.open(path).map_err(err)?;
-    if let Err(error) = prepare(&file).and_then(|()| std::io::Write::write_all(&mut file, bytes)).and_then(|()| file.sync_all()) {
+    if let Err(error) = prepare(&file).and_then(|()| std::io::Write::write_all(&mut file, bytes)).and_then(|()| craft_atomic::sync_file(&file)) {
         drop(file);
         let _ = std::fs::remove_file(path);
         return Err(err(error));
@@ -4985,7 +4985,7 @@ fn replace_resolved(
     let (tmp, mut f) = new_beside(file)?;
     // If the old file's permissions can't be given to the new one, the old file is kept.
     let kept = keep_permissions(&f, file, held.as_ref());
-    let written = kept.and_then(|()| write(&mut f, bytes)).and_then(|()| f.sync_all());
+    let written = kept.and_then(|()| write(&mut f, bytes)).and_then(|()| craft_atomic::sync_file(&f));
     drop(f);
     let written = written.and_then(|()| held.as_ref().map_or_else(|| still_free(file), |held| held.unchanged(file)));
     swap_in(&tmp, file, written, held.as_ref(), |file| write(file, bytes))?;
@@ -5249,7 +5249,7 @@ fn write_over(file: &Path, held: &Held, backup: &Path, write: impl Fn(&mut std::
         std::fs::remove_file(backup)
             .map_err(|err| format!("the copy of the old contents could not be removed ({err}) and stays in {}", backup.display()))
     };
-    if let Err(err) = copy.write_all(&old).and_then(|()| copy.sync_all()) {
+    if let Err(err) = copy.write_all(&old).and_then(|()| craft_atomic::sync_file(&copy)) {
         return Err(match drop_copy(copy) {
             Ok(()) => failed(&err),
             Err(kept) => failed(&format!("{err}; {kept}")),
@@ -5260,7 +5260,7 @@ fn write_over(file: &Path, held: &Held, backup: &Path, write: impl Fn(&mut std::
         write(target)?;
         let end = target.stream_position()?;
         target.set_len(end)?;
-        target.sync_all()
+        craft_atomic::sync_file(target)
     };
     let Err(err) = rewrite(&mut target, &write) else {
         // The new contents are in place; a copy that stays is reported rather than left unsaid.
@@ -5618,7 +5618,7 @@ fn write_in_place_unread(file: &Path, bytes: &[u8], write: impl Fn(&mut std::fs:
                 // rename works on every file system a save can write to, unlike a hard link; a copy
                 // that was there was put back or dropped above, or belongs to a file that holds
                 // something else now, and this one takes its place.
-                let kept = copy.write_all(&record).and_then(|()| copy.sync_all()).and_then(|()| std::fs::rename(&name, &backup));
+                let kept = copy.write_all(&record).and_then(|()| craft_atomic::sync_file(&copy)).and_then(|()| std::fs::rename(&name, &backup));
                 if kept.is_err() {
                     let _ = std::fs::remove_file(&name);
                 }
@@ -5646,7 +5646,7 @@ fn write_in_place_unread(file: &Path, bytes: &[u8], write: impl Fn(&mut std::fs:
         // Ends the file where these bytes end, whatever else was written into it meanwhile.
         let end = target.stream_position()?;
         target.set_len(end)?;
-        target.sync_all()
+        craft_atomic::sync_file(target)
     };
     let Err(err) = rewrite(target, bytes, &write) else {
         return drop_backup(Ok(()));
@@ -5864,7 +5864,7 @@ fn restore_saving_backup(target: &mut std::fs::File, file: &Path) -> Result<()> 
         target.set_len(0)?;
         target.rewind()?;
         target.write_all(old)?;
-        target.sync_all()
+        craft_atomic::sync_file(target)
     })();
     restored.map_err(|err| {
         EngineError::Io(format!("{}: putting back the contents an interrupted save kept in {} failed: {err}", file.display(), backup.display()))
