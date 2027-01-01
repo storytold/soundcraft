@@ -2949,58 +2949,52 @@ fn copy_sources(s: &Session, ids: &[ClipId], dest: &[(TrackId, TrackId)]) -> Vec
 /// Copy clips to where [`move_clips`] would move them, leaving the originals in place: each copy
 /// keeps its clip's gain, fades and other settings and plays the same material, and overwrites
 /// what it lands on (an original included) but not the other copies. With Automation Follows
-/// Edit the automation under each clip is copied too, replacing what was under the copy, as a
-/// paste does. Returns the copies' ids, none when they would land on the originals, and how many
-/// automation lanes didn't come along (see `leave_out`).
+/// Edit the curves over each clip are copied too, replacing what was under the copy and nothing
+/// around it, as a paste does. Returns the copies' ids, none when they would land on the originals,
+/// and how many automation lanes didn't come along (see `leave_out`).
 pub fn copy_clips(s: &mut Session, ids: &[ClipId], delta: Samples, dest: &[(TrackId, TrackId)], anchor: Option<ClipId>) -> (Vec<ClipId>, usize) {
     let mut placed = copy_sources(s, ids, dest);
     let (origin, delta) = limited_move(s, ids, delta, dest, anchor);
     if delta == 0 && dest.iter().all(|(from, to)| from == to) {
         return (Vec::new(), 0);
     }
-    // On a track with a locked clip each copy gets its curve with the edges, as after a move: what the locked clip plays at
-    // stays, also behind the copies.
-    let held: HashSet<TrackId> = s.tracks.iter().filter(|t| t.clips().iter().any(locked)).map(|t| t.id).collect();
-    // Read every point before any lands, so one copy's automation never picks up another's.
-    let mut points: Vec<Vec<(AutoParam, AutomationPoint)>> =
-        placed.iter().map(|(t, d, c)| if held.contains(d) { copy_curves(s, *t, c.range()) } else { copy_automation(s, *t, c.range()) }).collect();
+    // Read every curve before any lands, so one copy's automation never picks up another's.
+    let mut curves: Vec<Vec<(AutoParam, AutomationPoint)>> = placed.iter().map(|(t, _, c)| copy_curves(s, *t, c.range())).collect();
     let mut out = Vec::with_capacity(placed.len());
-    for ((_, d, c), points) in placed.iter_mut().zip(&mut points) {
+    // Only a lane with a point under its clip counts as left out, as in a move: the others had nothing to carry.
+    let mut carried: HashSet<(TrackId, AutoParam)> = HashSet::new();
+    for ((t, d, c), curve) in placed.iter_mut().zip(&mut curves) {
+        carried.extend(copy_automation(s, *t, c.range()).into_iter().map(|(param, _)| (*t, param)));
         c.id = crate::clip_effects::id_for_copy(s, c.id);
         let place = TickSpan::of(s, c.range(), origin);
         let was = c.start;
         c.start = c.start.saturating_add(delta);
         place.fit(s, *d, c, origin.saturating_add(delta));
-        automation_with_notes(s, c, was, points);
+        automation_with_notes(s, c, was, curve);
         out.push(c.id);
     }
     let mut left_out = LeftOut::new();
-    for ((t, d, c), pts) in placed.iter().zip(&mut points) {
-        leave_out(s, (*t, *d), pts, &mut left_out);
-        if held.contains(d) {
-            for lane in pts.chunk_by(|a, b| a.0 == b.0) {
-                let curve: Vec<_> = lane.iter().map(|(_, p)| *p).collect();
-                write_curve_unlocked(s, *d, &lane[0].0, c.start, c.length, &curve, &HashSet::new());
-            }
-            continue;
+    for ((t, d, c), lanes) in placed.iter().zip(&mut curves) {
+        leave_out(s, (*t, *d), lanes, &mut left_out);
+        // Each curve with its edges, as after a move: what is around the copy plays as it did, a locked clip included.
+        for lane in lanes.chunk_by(|a, b| a.0 == b.0) {
+            let curve: Vec<_> = lane.iter().map(|(_, p)| *p).collect();
+            write_curve_unlocked(s, *d, &lane[0].0, c.start, c.length, &curve, &HashSet::new());
         }
-        if let Some(t) = s.track_mut(*d).filter(|_| !pts.is_empty()) {
-            let params: HashSet<&AutoParam> = pts.iter().map(|(param, _)| param).collect();
-            for param in params {
-                t.lane_mut(param).clear_range(c.start, c.end());
-            }
-        }
-        put_automation(s, *d, c.start, pts);
     }
+    left_out.retain(|lane| carried.contains(lane));
     put_clips(s, placed.into_iter().map(|(_, d, c)| (d, c)).collect());
     (out, left_out.len())
 }
 
-/// [`copy_automation`] with the values the same lanes have at the edges of `range`.
+/// With Automation Follows Edit, the curves of a track's lanes with points over `range`, timed from its start, as
+/// [`move_clips`] takes them along.
 fn copy_curves(s: &Session, track: TrackId, range: Range) -> Vec<(AutoParam, AutomationPoint)> {
-    let points = copy_automation(s, track, range);
+    if !s.edit.automation_follows_edit || range.is_empty() {
+        return Vec::new();
+    }
     let lanes = s.track(track).map(|t| t.automation.as_slice()).unwrap_or_default();
-    let curves = lanes.iter().filter(|l| points.iter().any(|(param, _)| *param == l.param));
+    let curves = lanes.iter().filter(|l| !l.points.is_empty());
     curves.flat_map(|l| curve_over(l, range.start, range.end).into_iter().map(|p| (l.param.clone(), p))).collect()
 }
 
