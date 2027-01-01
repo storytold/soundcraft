@@ -247,7 +247,7 @@ choice is saved with the settings, not in the session.
 `ui.plugin_display {"plugin":"compressor","display":"graph"}` sets what the display in every window of the Compressor
 shows, in every skin: a `meter` of its gain reduction or a `graph` of level in against level out. `skin` goes back to what
 each skin shows by itself: the graph in Flat and Stock, the meter in Metal and Hardware. Without `display` it only reads.
-It returns `{"plugin","display","same_as_skin"}`. A right-click on the display, or Shift+F10 on it, offers the same. The
+It returns `{"plugin","display","same_as_skin"}`. A right-click on the display, or Shift+F10 or Enter on it, offers the same. The
 choice is saved with the settings, not in the session, and never changes the sound.
 
 `view.scroll_into_view {"track":"Bass"}` (a track id or name; without it, the first selected

@@ -215,11 +215,17 @@ pub(crate) fn display_command(app: &mut SoundApp, p: &Value) -> Result<Value, St
     Ok(json!({"plugin": plugin, "display": skins.display(plugin).id(), "same_as_skin": skins.picked_display(plugin).is_none()}))
 }
 
-/// The menu a right-click or Shift+F10 opens on `display`, the display of a window of `plugin`: a meter or a graph. While
-/// it is open, gives the layer it is on.
+/// The menu a right-click, Shift+F10 or Enter opens on `display`, the display of a window of `plugin`: a meter or a graph.
+/// While it is open, gives the layer it is on.
 pub(crate) fn display_menu(app: &mut SoundApp, display: &egui::Response, plugin: &str) -> Option<LayerId> {
     let now = app.ui.plugin_skins.display(plugin);
     let (mut chosen, mut layer) = (None, None);
+    // Enter and a screen reader's press, which have nothing else to do here.
+    if display.clicked() && !display.clicked_by(egui::PointerButton::Primary) {
+        let popup = egui::Popup::default_response_id(display);
+        egui::Popup::open_id(&display.ctx, popup);
+        display.ctx.data_mut(|d| d.insert_temp(popup.with("focus_first"), true));
+    }
     crate::widgets::context_menu(display, app.dialogs.open.is_none(), |ui| {
         layer = Some(ui.layer_id());
         for pick in Display::ALL {

@@ -655,7 +655,8 @@ pub(crate) fn needle(p: &Painter, skin: Option<&Skin>, window: Window, rect: Rec
     let [ink, hot, band, needle] = match pictured {
         Some(skin) if skin.hardware => [0x221a10ff, 0xa0180aff, 0xa0180aff, 0x17110aff].map(hex),
         Some(_) => [hex(0xe6e9eaff), hex(0xffa08aff), Tokens::DARK.eq_bands[5], hex(0xffb938ff)],
-        None => [t.text, t.eq_bands[5], t.eq_bands[5], t.eq_bands[4]],
+        // In the theme's colours the red and the amber are for shapes: small words in them don't read on a light theme.
+        None => [t.text, t.text, t.eq_bands[5], t.eq_bands[4]],
     };
     let base = rect.bottom() - frame;
     let axle = pos2(rect.center().x, rect.top() + top + radius);
@@ -690,7 +691,7 @@ pub(crate) fn needle(p: &Painter, skin: Option<&Skin>, window: Window, rect: Rec
             Align2::RIGHT_CENTER,
             number,
             mono(13.0),
-            if pictured.is_some() { Tokens::DARK.eq_bands[4] } else { needle },
+            if pictured.is_some() { Tokens::DARK.eq_bands[4] } else { ink },
         );
     }
     // The needle comes up from under the lower edge.

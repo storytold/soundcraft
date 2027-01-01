@@ -172,6 +172,29 @@ fn the_displays_menu_opens_by_pointer_and_keyboard_and_its_pick_stays() {
     assert!(h.get_by_role_and_label(Role::Image, "Gain reduction").is_focused());
 }
 
+/// A display says that it has a menu, so a press opens it.
+#[test]
+fn enter_and_a_screen_readers_press_open_the_displays_menu() {
+    let (mut h, _) = harness_of("compressor", Look::Stock);
+    for by_enter in [true, false] {
+        let display = h.get_by_role_and_label(Role::Image, "Output level by input level");
+        if by_enter {
+            display.focus();
+            h.run_steps(2);
+            h.key_press(Key::Enter);
+        } else {
+            display.click_accesskit();
+        }
+        h.run_steps(4);
+        assert!(h.get_by_role_and_label(Role::RadioButton, "Meter").is_focused(), "by Enter: {by_enter}");
+        h.key_press(Key::Escape);
+        h.run_steps(4);
+        assert!(h.query_by_role_and_label(Role::RadioButton, "Meter").is_none());
+        assert!(h.get_by_role_and_label(Role::Image, "Output level by input level").is_focused());
+    }
+    assert_eq!(shown(&h), [Display::Graph]);
+}
+
 #[test]
 fn a_display_is_refused_where_there_is_none_to_pick() {
     let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
