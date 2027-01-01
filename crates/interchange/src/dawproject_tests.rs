@@ -186,6 +186,36 @@ fn a_ramp_is_straight_in_its_own_unit() {
     assert_eq!(gain("decibel", "-60"), [(0.0, 1.0), (4.0, -60.0)]);
 }
 
+/// 60 bpm for four beats, then 180. The line is halfway after four of its eight beats, not after half of its time.
+#[test]
+fn a_ramp_in_beats_is_straight_through_a_tempo_change() {
+    for (unit, to, half) in [("decibel", "-60", 10f64.powf(-1.5)), ("linear", "0.5", 0.75)] {
+        let from = if unit == "decibel" { "0" } else { "1" };
+        let line = format!(
+            r#"<Points unit="{unit}"><Target expression="gain"/><RealPoint time="0" value="{from}" interpolation="linear"/><RealPoint time="8" value="{to}"/></Points>"#
+        );
+        let clips = format!(r#"<Clips><Clip time="0" duration="8" contentTimeUnit="beats"><Lanes>{line}{}</Lanes></Clip></Clips>"#, audio(10.0));
+        let tempo = r#"<TempoAutomation timeUnit="beats"><RealPoint time="0" value="60"/><RealPoint time="4" value="180"/></TempoAutomation>"#;
+        let s = with(r#"<Track contentType="audio" id="t1" name="Vox"/>"#, &format!(r#"<Lanes track="t1">{clips}</Lanes>"#), tempo);
+        let got = level(&s.tracks[0].clips[0].gain, 4.0);
+        assert!((got / half - 1.0).abs() < 0.001, "{unit}: {got}, not {half}");
+    }
+}
+
+#[test]
+fn a_pan_goes_by_its_own_range() {
+    for (pan, place) in [
+        (r#"unit="percent" min="-100" max="100" value="0""#, 0.0),
+        (r#"unit="percent" value="75""#, 0.5),
+        (r#"unit="linear" min="0" max="1" value="0.5""#, 0.0),
+        (r#"unit="linear" value="0.5""#, 0.5),
+        (r#"unit="normalized" min="0" max="1" value="0.25""#, -0.5),
+    ] {
+        let s = with(&format!(r#"<Track contentType="audio" name="Vox"><Channel><Pan {pan}/></Channel></Track>"#), "", "");
+        assert_eq!(s.tracks[0].pan, place, "{pan}");
+    }
+}
+
 /// A fade reaches over all the clips in the clip that has it.
 #[test]
 fn a_fade_over_several_clips_goes_through_them_all() {

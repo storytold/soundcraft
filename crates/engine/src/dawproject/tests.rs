@@ -407,6 +407,54 @@ fn a_fade_over_a_loop_sounds_as_it_does_over_one_clip() {
     assert!(most < 0.005 && whole[0][200_000] > 0.49, "{most}");
 }
 
+/// The passes of a loop lie over another clip, under it, and fade into it as one clip does.
+#[test]
+fn a_loop_and_other_clips_lie_over_each_other_as_plain_clips_do() {
+    let files = [("a.wav", wav(48_000, 1, 10.0, 0.5)), ("b.wav", wav(48_000, 1, 10.0, 0.25))];
+    let files: Vec<_> = files.iter().map(|(n, b)| (*n, b.as_slice())).collect();
+    let render = |clips: &str| {
+        let f = Fixture::new(&xml(VOX, &lane("v", clips), ""), &files);
+        let mut e = empty();
+        f.import(&mut e);
+        let s = e.session();
+        soundcraft_mix::render_clips(s, s.tracks[0].id, soundcraft_time::Range { start: 0, end: 480_000 }).swap_remove(0)
+    };
+    // Passes of half a second.
+    let looped = |time: f64, beats: f64, file: &str, more: &str| {
+        let inner = clip(0.0, 1.0, file, "");
+        format!(r#"<Clip time="{time}" duration="{beats}" loopStart="0" loopEnd="1" fadeTimeUnit="beats" {more}><Clips>{inner}</Clips></Clip>"#)
+    };
+    let plain = |time: f64, beats: f64, file: &str, more: &str| clip(time, beats, file, &format!(r#"fadeTimeUnit="beats" {more}"#));
+    let (fade_in, fade_out) = (r#"fadeInTime="3""#, r#"fadeOutTime="3""#);
+    for (what, got, wanted) in [
+        (
+            "a clip over a loop",
+            looped(0.0, 16.0, "a.wav", "") + &plain(5.0, 7.0, "b.wav", ""),
+            plain(0.0, 16.0, "a.wav", "") + &plain(5.0, 7.0, "b.wav", ""),
+        ),
+        (
+            "a loop over a clip",
+            plain(0.0, 16.0, "a.wav", "") + &looped(5.0, 7.0, "b.wav", ""),
+            plain(0.0, 16.0, "a.wav", "") + &plain(5.0, 7.0, "b.wav", ""),
+        ),
+        (
+            "a loop fading into a clip",
+            looped(0.0, 8.0, "a.wav", fade_out) + &plain(5.0, 11.0, "b.wav", fade_in),
+            plain(0.0, 8.0, "a.wav", fade_out) + &plain(5.0, 11.0, "b.wav", fade_in),
+        ),
+        (
+            "a clip fading into a loop",
+            plain(0.0, 8.0, "a.wav", fade_out) + &looped(5.0, 11.0, "b.wav", fade_in),
+            plain(0.0, 8.0, "a.wav", fade_out) + &plain(5.0, 11.0, "b.wav", fade_in),
+        ),
+    ] {
+        let (got, wanted) = (render(&got), render(&wanted));
+        let (at, off) =
+            got.iter().zip(&wanted).map(|(a, b)| (a - b).abs()).enumerate().fold((0, 0.0), |most, (i, d)| if d > most.1 { (i, d) } else { most });
+        assert!(off < 0.006, "{what}: {} at sample {at}, not {}", got[at], wanted[at]);
+    }
+}
+
 #[test]
 fn a_track_comes_out_where_its_channel_goes() {
     let tracks = r#"<Track contentType="tracks" id="f" name="Group"><Channel role="submix" id="cf" destination="cm"/>

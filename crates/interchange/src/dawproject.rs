@@ -87,7 +87,7 @@ pub struct SongTrack {
     /// Whether it plays: a program can keep a track without loading it.
     pub active: bool,
     pub output: SongOutput,
-    /// By start.
+    /// By the start of the clip on the track that each is, or is part of.
     pub clips: Vec<SongClip>,
 }
 
@@ -98,9 +98,22 @@ pub struct SongFile {
     pub external: bool,
 }
 
+/// A clip on a track. What it holds can come as several [`SongClip`]s, such as the passes of a loop, which lie over other
+/// clips, and fade into them, as one.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SongPlace {
+    /// Its own in the song.
+    pub number: usize,
+    pub start: f64,
+    /// When its fade-in is over.
+    pub full: f64,
+}
+
 /// Times are in seconds.
 #[derive(Debug, Clone)]
 pub struct SongClip {
+    /// The clip on the track it is, or is part of.
+    pub of: SongPlace,
     pub name: String,
     pub file: SongFile,
     pub start: f64,
@@ -150,6 +163,7 @@ pub fn read(xml: &[u8]) -> Result<Song> {
         destinations: Vec::new(),
         tracks: Vec::new(),
         clips: 0,
+        places: 0,
         work: 0,
         left_out,
     };
@@ -184,7 +198,11 @@ pub fn read(xml: &[u8]) -> Result<Song> {
     }
     markers.sort_by(|a, b| a.at.total_cmp(&b.at));
     for t in &mut reader.tracks {
-        t.clips.sort_by(|a, b| a.start.total_cmp(&b.start));
+        let place = |c: &SongClip| (c.of.start, c.of.number, c.start);
+        t.clips.sort_by(|a, b| {
+            let (a, b) = (place(a), place(b));
+            a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)).then(a.2.total_cmp(&b.2))
+        });
     }
     Ok(Song { application, tempo: reader.clock.tempo, tracks: reader.tracks, markers, left_out: reader.left_out.lines() })
 }
@@ -342,6 +360,13 @@ impl Clock {
         elapsed + (at - from) * 60.0 / bpm
     }
 
+    /// The tempo changes between two times in `scope` when it counts in beats. In seconds they don't matter.
+    fn changes(&self, scope: Scope, from: f64, to: f64) -> impl Iterator<Item = f64> {
+        let (from, to) = if scope.unit == Unit::Beats { (from + scope.shift, to + scope.shift) } else { (0.0, 0.0) };
+        let first = self.steps.partition_point(|s| s.0 <= from);
+        self.steps.iter().skip(first).map(|s| s.0).take_while(move |beat| *beat < to).map(move |beat| beat - scope.shift)
+    }
+
     /// The song's time in beats of `t` in `scope`.
     fn beats(&self, scope: Scope, t: f64) -> f64 {
         let at = t + scope.shift;
@@ -365,6 +390,8 @@ impl Clock {
 /// What a clip lets through of what is in it. Times are the song's, in seconds.
 #[derive(Clone)]
 struct Window {
+    /// The clip on the track this is, or is in.
+    of: Option<SongPlace>,
     name: String,
     from: f64,
     to: f64,
@@ -390,6 +417,8 @@ struct Reader<'a> {
     destinations: Vec<(usize, &'a str)>,
     tracks: Vec<SongTrack>,
     clips: usize,
+    /// How many clips on tracks were read.
+    places: usize,
     /// See [`MAX_WORK`].
     work: usize,
     left_out: LeftOut,
@@ -576,6 +605,7 @@ impl<'a> Reader<'a> {
                     return Ok(());
                 }
                 let all = Window {
+                    of: None,
                     name: String::new(),
                     from: 0.0,
                     to: f64::INFINITY,
@@ -629,8 +659,10 @@ impl<'a> Reader<'a> {
         let fade_in = if fade_in < 0.0 { early } else { self.clock.seconds(fade, self.clock.within(fade, start) + fade_in) - start };
         let fade_out = if end.is_finite() { end - self.clock.seconds(fade, self.clock.within(fade, end) - fade_length.abs()) } else { 0.0 };
         let (from, to) = (start - early, end);
+        self.places += 1;
         // The part of it the clips around it let through.
         let mut inner = Window {
+            of: window.of.or(Some(SongPlace { number: self.places, start: from, full: from + fade_in })),
             name: el.attr("name").filter(|n| !n.is_empty()).map_or_else(|| window.name.clone(), str::to_owned),
             from: from.max(window.from),
             to: to.min(window.to),
@@ -747,11 +779,17 @@ impl<'a> Reader<'a> {
         let mut from: Option<(f64, f32)> = None;
         for p in points.children("RealPoint").take(MAX_ITEMS) {
             let (Some(at), Some(db)) = (time(p, "time")?, level_db(points, p.attr("value"))) else { continue };
-            // Straight in the file's unit, and so not in dB, which the line here is in.
-            if let Some((start, level)) = from.filter(|_| bends) {
+            // Straight in the file's unit, and so not in dB, which the line here is in, and straight on its own timeline, which
+            // goes on at another speed after a tempo change.
+            if let Some((start, level)) = from.filter(|from| from.1 != db) {
                 let (a, b) = (factor(level), factor(db));
-                let bend = levels_between(a.min(b), a.max(b)).into_iter().map(|v| (start + (at - start) * (v - a) / (b - a), v));
-                let bend = spread(bend.map(|(t, v)| (self.clock.seconds(scope, t), v)).collect());
+                let levels = if bends { levels_between(a.min(b), a.max(b)) } else { Vec::new() };
+                let mut bend: Vec<_> = levels.into_iter().map(|v| (start + (at - start) * (v - a) / (b - a), v)).collect();
+                bend.extend(self.clock.changes(scope, start, at).map(|t| {
+                    let along = (t - start) / (at - start);
+                    (t, if bends { a + (b - a) * along } else { factor(level + (db - level) * along as f32) })
+                }));
+                let bend = spread(bend.into_iter().map(|(t, v)| (self.clock.seconds(scope, t), v)).collect());
                 self.work(bend.len())?;
                 line.extend(bend);
             }
@@ -859,6 +897,7 @@ impl<'a> Reader<'a> {
         }
         let gain = line.iter().map(|(at, db)| (at - start, *db)).collect();
         let clip = SongClip {
+            of: window.of.unwrap_or(SongPlace { number: 0, start, full: start + fade_in }),
             name,
             file: SongFile { path, external },
             start,
@@ -994,13 +1033,11 @@ fn level_db(el: &El, value: Option<&str>) -> Option<f32> {
 /// From -1 (left) to 1 (right).
 fn pan(el: &El) -> Option<f32> {
     let value = el.attr_f64("value").filter(|v| v.is_finite())?;
-    let pan = match el.attr("unit") {
-        Some("linear") => match el.attr_f64("min").zip(el.attr_f64("max")).filter(|(min, max)| max > min) {
-            Some((min, max)) => (value - min) / (max - min) * 2.0 - 1.0,
-            None => value,
-        },
-        Some("percent") => value / 50.0 - 1.0,
-        _ => value * 2.0 - 1.0,
+    let pan = match (el.attr_f64("min").zip(el.attr_f64("max")).filter(|(min, max)| max > min), el.attr("unit")) {
+        (Some((min, max)), _) => (value - min) / (max - min) * 2.0 - 1.0,
+        (None, Some("linear")) => value,
+        (None, Some("percent")) => value / 50.0 - 1.0,
+        (None, _) => value * 2.0 - 1.0,
     };
     Some(pan.clamp(-1.0, 1.0) as f32)
 }

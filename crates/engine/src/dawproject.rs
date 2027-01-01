@@ -514,11 +514,15 @@ impl Adding<'_> {
         }
     }
 
-    /// The track's clips whose files were read, from left to right.
+    /// The track's clips whose files were read, from left to right. One that comes as several here, such as the passes of a loop,
+    /// lies over the others as one.
     fn clips(&mut self, t: &SongTrack) -> Result<Vec<Clip>> {
         let mut clips: Vec<Clip> = Vec::with_capacity(t.clips.len());
-        // Those that still play where the next one starts.
-        let mut sounding: Vec<usize> = Vec::new();
+        // What is left of the clips under this one, by start, each with the end of the clip it is part of, and what this one cut off.
+        let (mut under, mut aside): (Vec<(usize, i64)>, Vec<_>) = (Vec::new(), Vec::new());
+        // All parts of this one, and those that still play where the next one starts.
+        let (mut own, mut sounding): (Vec<usize>, Vec<usize>) = (Vec::new(), Vec::new());
+        let mut number = None;
         for c in &t.clips {
             let Some(Played { id, frames, .. }) = self.sources.get(&c.file).copied() else { continue };
             let rate = self.session.sample_rate.hz();
@@ -532,39 +536,63 @@ impl Adding<'_> {
                 clips.push(clip);
                 continue;
             }
+            if number != Some(c.of.number) {
+                number = Some(c.of.number);
+                let (from, end) = (samples(c.of.start, rate), own.iter().filter_map(|i| clips.get(*i)).map(Clip::end).max().unwrap_or(0));
+                under.extend(own.drain(..).map(|i| (i, end)));
+                under.append(&mut aside);
+                under.retain(|(i, _)| clips.get(*i).is_some_and(|before| before.end() > from));
+                under.sort_by_key(|(i, _)| clips.get(*i).map_or(0, |before| before.start));
+                self.overlaps += under.len();
+                sounding.clear();
+            }
             self.overlaps += sounding.len();
             if self.overlaps > MAX_OVERLAPS || clips.len() > MAX_PARTS {
                 return Err(bad("too many clips lie over each other"));
+            }
+            // Two clips that overlap play together here, which is right only for a crossfade: the fade-in covers the end of the other.
+            let full = samples(c.of.full, rate);
+            for (i, end) in &mut under {
+                let Some(before) = clips.get_mut(*i).filter(|before| before.start < clip.end()) else { break };
+                self.overlaps += 1;
+                if before.end() <= clip.start || *end <= full + 1 {
+                    continue;
+                }
+                if let Some(rest) = self.cut(before, &clip) {
+                    aside.push((*i, *end));
+                    *i = clips.len();
+                    clips.push(rest);
+                }
             }
             sounding.retain(|i| clips.get(*i).is_some_and(|before| before.end() > clip.start));
             let mut rests = Vec::new();
             for i in &sounding {
                 // What is left of a clip after another one can start later than this clip ends.
                 let Some(before) = clips.get_mut(*i).filter(|before| before.start < clip.end()) else { continue };
-                let over = before.end() - clip.start;
-                // Two clips that overlap play together here, which is right only for a crossfade.
-                if before.start > clip.start || clip.fade_in.len + 1 < over {
-                    self.notes.add("Clips that lie under another one are cut where it plays", &*before.name);
-                    bend_fades(before, clip.start, clip.end(), rate);
-                    if before.end() > clip.end() {
-                        rests.push(rest(before, clip.end(), ClipId(self.session.alloc())));
-                    }
-                    before.length = (before.length - over).max(0);
-                    before.fade_out.len = 0;
-                    let length = before.length;
-                    cut_line(&mut before.gain_env, length);
+                if before.start > clip.start || clip.fade_in.len + 1 < before.end() - clip.start {
+                    rests.extend(self.cut(before, &clip));
                 }
             }
-            sounding.push(clips.len());
-            clips.push(clip);
-            for rest in rests {
+            for part in std::iter::once(clip).chain(rests) {
+                own.push(clips.len());
                 sounding.push(clips.len());
-                clips.push(rest);
+                clips.push(part);
             }
         }
         clips.retain(|c| c.length > 0);
         clips.sort_by_key(|c| c.start);
         Ok(clips)
+    }
+
+    /// Takes the part under `over` out of `before`, and gives what goes on after it.
+    fn cut(&mut self, before: &mut Clip, over: &Clip) -> Option<Clip> {
+        self.notes.add("Clips that lie under another one are cut where it plays", &*before.name);
+        bend_fades(before, over.start, over.end(), self.session.sample_rate.hz());
+        let rest = (before.end() > over.end()).then(|| rest(before, over.end(), ClipId(self.session.alloc())));
+        before.length = (over.start - before.start).max(0);
+        before.fade_out.len = 0;
+        cut_line(&mut before.gain_env, before.length);
+        rest
     }
 
     fn markers(&mut self) {
