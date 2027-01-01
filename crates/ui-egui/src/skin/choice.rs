@@ -3,7 +3,7 @@
 
 use std::collections::BTreeMap;
 
-use egui::{LayerId, Stroke, Ui, pos2};
+use egui::{LayerId, Ui};
 use serde_json::{Value, json};
 
 use crate::SoundApp;
@@ -246,66 +246,18 @@ pub(crate) fn display_menu(app: &mut SoundApp, display: &egui::Response, plugin:
     layer
 }
 
-/// The arrow's room after the words of the Skin menu's button. It also holds the gap egui leaves there.
-const ARROW: f32 = 18.0;
-
-/// The Skin menu of a window of `plugin`: a button that says its look and lists the others. Draws nothing for a plugin
-/// without looks. The button is as wide as the longest look's words need, at most `room`. While the menu is open, gives
-/// the layer it is on.
-pub(crate) fn menu(app: &mut SoundApp, ui: &mut Ui, plugin: &str, room: Option<f32>) -> Option<LayerId> {
-    let info = crate::mix_window::plugin_info(plugin).filter(|_| crate::panels::has_skins(plugin))?;
+/// The entries of the Skin menu of a window of `plugin`.
+pub(crate) fn entries(app: &mut SoundApp, ui: &mut Ui, plugin: &str) {
+    let Some(info) = crate::mix_window::plugin_info(plugin) else { return };
     let skins = &app.ui.plugin_skins;
-    let (now, picked) = (skins.of(plugin), skins.picked(plugin));
-    let same = crate::localized_format!("Same as Preferences ({skin})", skin = text(skins.preferred().label()));
-    let says = |look: Look| crate::localized_format!("Skin: {skin}", skin = text(look.label()));
-    // The longest look's words make the button as wide in every look: bold as in the Flat look, or as in the others.
-    let size = egui::TextStyle::Button.resolve(ui.style()).size;
-    let fonts = [crate::theme::bold(size), crate::theme::regular(size)];
-    let long = |look: Look| {
-        let width = |font: &egui::FontId| ui.painter().layout_no_wrap(says(look), font.clone(), egui::Color32::PLACEHOLDER).size().x;
-        fonts.iter().map(width).fold(0.0, f32::max)
-    };
-    let wide = Look::ALL.map(long).into_iter().fold(0.0, f32::max);
-    let wide = (wide + 2.0 * ui.spacing().button_padding.x + ARROW).ceil().max(120.0).min(room.unwrap_or(f32::INFINITY));
-    let says = says(now);
-    let mut chosen = None;
-    let words = egui::AtomExt::atom_align(egui::RichText::new(&says), egui::Align2::LEFT_CENTER);
-    let mut button = egui::Button::new((words, egui::Atom::grow())).min_size(egui::vec2(wide, 0.0));
-    if room.is_some() {
-        button = button.truncate();
-    }
-    let (response, shown) = egui::containers::menu::MenuButton::from_button(button).ui(ui, |ui| {
-        ui.weak(crate::localized_format!("For every {plugin}", plugin = text(info.name)));
-        let entries = std::iter::once((None, same.as_str())).chain(Look::ALL.map(|look| (Some(look), text(look.label()))));
-        for (pick, name) in entries {
-            if crate::widgets::radio(ui, pick == picked, name).clicked() {
-                chosen = Some(pick);
-                ui.close();
-            }
+    let (picked, preferred) = (skins.picked(plugin), skins.preferred());
+    ui.weak(crate::localized_format!("For every {plugin}", plugin = text(info.name)));
+    let same = crate::localized_format!("Same as Preferences ({skin})", skin = text(preferred.label()));
+    let all = std::iter::once((None, same.as_str())).chain(Look::ALL.map(|look| (Some(look), text(look.label()))));
+    for (pick, name) in all {
+        if crate::widgets::radio(ui, pick == picked, name).clicked() {
+            let _ = app.run("ui.plugin_skin", json!({"plugin": plugin, "skin": pick.map_or(PREFERENCES, Look::id)}));
+            ui.close();
         }
-        (ui.layer_id(), ui.will_parent_close())
-    });
-    let button = &response;
-    button.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &says));
-    // Read after the menu was shown: a pick that closed it this frame has already said so.
-    let open = egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(button));
-    ui.ctx().accesskit_node_builder(button.id, |node| {
-        node.set_has_popup(egui::accesskit::HasPopup::Menu);
-        node.set_expanded(open);
-    });
-    let tip = pos2(button.rect.right() - 12.0, button.rect.center().y + 2.0);
-    let ink = ui.style().interact(button).fg_stroke.color;
-    ui.painter().line(vec![tip + egui::vec2(-4.0, -4.0), tip, tip + egui::vec2(4.0, -4.0)], Stroke::new(1.4, ink));
-    if let Some(pick) = chosen {
-        let _ = app.run("ui.plugin_skin", json!({"plugin": plugin, "skin": pick.map_or(PREFERENCES, Look::id)}));
     }
-    let shown = shown?;
-    let (layer, picked) = shown.inner;
-    // The menu takes Escape only after its entries are drawn.
-    let escaped = shown.response.should_close() && ui.input(|i| i.key_pressed(egui::Key::Escape));
-    if picked || escaped {
-        // The entry had the focus: it goes back to the menu's button. A click elsewhere keeps what it focused.
-        response.request_focus();
-    }
-    Some(layer)
 }

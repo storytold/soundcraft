@@ -8,16 +8,10 @@ use std::cell::{OnceCell, RefCell};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
-/// The transport command for a Space press made in a plugin's editor window: the same ones Space
-/// runs in the main window (see `shortcuts`).
-pub(crate) fn editor_key_command(key: soundcraft_vst3_host::EditorTransportKey) -> &'static str {
-    if key.command {
-        "transport.record"
-    } else if key.shift {
-        "transport.half_speed"
-    } else {
-        "transport.toggle"
-    }
+/// The transport command for a Space press made in a plugin's editor: the one these keys run in the main window, if any
+/// (see [`crate::shortcuts::editor_space_command`]).
+pub(crate) fn editor_key_command(key: soundcraft_vst3_host::EditorTransportKey) -> Option<&'static str> {
+    crate::shortcuts::editor_space_command(key.shift, key.command)
 }
 
 /// The plugins whose state the session takes this frame, out of those changed in their editors
@@ -1119,7 +1113,7 @@ impl SoundApp {
             if let Some(p) = &self.player
                 && p.has_editor(track, slot)
                 && !p.editor_open(track, slot)
-                && let Err(e) = p.open_editor(track, slot)
+                && let Err(e) = self.open_own_editor((track, slot))
             {
                 self.ui.say(crate::localization::error_text(&e));
             }
@@ -1170,11 +1164,14 @@ impl SoundApp {
         self.status_seen.1 = self.ui.announcements;
     }
 
-    /// Space typed in a plugin's editor window, which has the keyboard to itself, plays or stops
-    /// just as it does in this window.
+    /// Space typed in a plugin's editor, which has the keyboard to itself, plays or stops just as it does in this window:
+    /// for VST3 and CLAP, and for an editor in a window of its own or in SoundCraft's plugin window.
     pub(super) fn apply_editor_keys(&mut self) {
-        if let Some(key) = soundcraft_vst3_host::take_editor_transport_key() {
-            let _ = self.run(editor_key_command(key), json!({}));
+        if self.player.as_ref().is_some_and(soundcraft_playback::Player::any_editor_open) {
+            soundcraft_vst3_host::watch_editor_keys();
+        }
+        if let Some(id) = soundcraft_vst3_host::take_editor_transport_key().and_then(editor_key_command) {
+            let _ = self.run(id, json!({}));
         }
     }
 
@@ -1829,13 +1826,30 @@ mod editor_key_tests {
     /// and every one of them is a command the app knows.
     #[test]
     fn each_editor_space_press_runs_its_own_registered_transport_command() {
-        let keys = [(false, false), (true, false), (false, true)].map(|(shift, command)| editor_key_command(EditorTransportKey { shift, command }));
+        let keys = [(false, false), (true, false), (false, true)]
+            .map(|(shift, command)| editor_key_command(EditorTransportKey { shift, command }).expect("a command"));
         assert!(keys[0] != keys[1] && keys[1] != keys[2] && keys[0] != keys[2], "{keys:?}");
         let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
         for id in keys {
             let result = app.run(id, serde_json::json!({}));
             assert!(result.as_ref().is_ok_and(|_| true) || !format!("{result:?}").to_lowercase().contains("unknown"), "{id}: {result:?}");
         }
+    }
+
+    /// Keys the person gave to another transport command run that one from an editor too, and keys taken away run nothing.
+    #[test]
+    fn editor_space_presses_follow_the_keys_the_person_set() {
+        use crate::keymap::{Rebinds, sync};
+        let key = |shift| editor_key_command(EditorTransportKey { shift, command: false });
+        let mut mine = Rebinds::default();
+        mine.set("transport.half_speed", None).expect("half speed without keys");
+        sync(&mine);
+        assert_eq!(key(true), None);
+        mine.set("transport.record", Some("Shift+Space")).expect("record on Shift+Space");
+        sync(&mine);
+        let after = (key(true), key(false));
+        sync(&Rebinds::default());
+        assert_eq!(after, (Some("transport.record"), Some("transport.toggle")));
     }
 }
 
