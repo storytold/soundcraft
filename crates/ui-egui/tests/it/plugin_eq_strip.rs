@@ -1,4 +1,4 @@
-//! The EQ 1-Band window: a narrow strip with a key per filter type.
+//! The EQ 1-Band window: the levels in and out beside a band with a key per filter type.
 
 use egui::accesskit::Role;
 use egui::{Key, Rect, vec2};
@@ -43,10 +43,10 @@ fn kind(h: &Harness<'_, SoundApp>, track: TrackId) -> f32 {
 fn controls(h: &Harness<'_, SoundApp>) -> Vec<(String, Rect)> {
     let window = h.get_by(|n| n.role() == Role::Window && n.label().is_some_and(|l| l.contains("EQ 1-Band")));
     let of = |role| window.get_all_by_role(role).map(|n| (n.accesskit_node().label().unwrap_or_default(), n.rect())).collect::<Vec<_>>();
-    [of(Role::Slider), of(Role::RadioButton)].concat()
+    [of(Role::Slider), of(Role::RadioButton), of(Role::CheckBox)].concat()
 }
 
-/// The strip's title has no room for the track, so its name for screen readers says it.
+/// The strip's header has no room for the track: its name for screen readers and the plugin's hint say it.
 #[test]
 fn the_window_still_says_its_track() {
     let (mut h, track) = harness();
@@ -55,10 +55,9 @@ fn the_window_still_says_its_track() {
     let whole = window.accesskit_node().label().unwrap();
     assert!(whole.contains(&name));
 
-    let hint = |h: &Harness<'_, SoundApp>| h.query_all_by_role(Role::Tooltip).any(|tooltip| tooltip.query_by_label(&whole).is_some());
+    let hint = |h: &Harness<'_, SoundApp>| h.query_all_by_role(Role::Tooltip).any(|tooltip| tooltip.query_by_label_contains(&name).is_some());
     assert!(!hint(&h));
-    let title = self::window(&h, track);
-    h.event(egui::Event::PointerMoved(egui::pos2(title.center().x, title.top() + 12.0)));
+    h.get_by_label("EQ 1-Band, Plugin").hover();
     h.run_steps(40);
     assert!(hint(&h), "the title's hint");
 }
@@ -114,8 +113,8 @@ fn the_strip_keeps_its_size() {
     h.state_mut().engine.session_mut().track_mut(track).unwrap().mixer.inserts[SLOT].as_mut().unwrap().preset =
         "A preset with a name that is far too long for a window this narrow".into();
     check(&mut h, "a long preset name");
-    for name in ["Bypass", "Presets", "Skin: Stock"] {
-        let button = h.get_by_role_and_label(Role::Button, name).rect();
+    for name in ["Bypass", ", Presets", "More", "Close window"] {
+        let button = h.get_by(|n| n.role() == Role::Button && n.label().is_some_and(|l| l.ends_with(name))).rect();
         assert!(first.contains_rect(button), "{name}: {button} in {first}");
     }
     h.state_mut().run("mix.insert_bypass", json!({"track": track.0, "slot": SLOT})).unwrap();
@@ -134,7 +133,7 @@ fn the_next_plugin_in_the_slot_gets_a_size_of_its_own() {
     for plugin in ["saturator", "eq_7band"] {
         h.state_mut().run("mix.insert", json!({"track": track.0, "slot": SLOT, "plugin": plugin})).unwrap();
         h.run_steps(12);
-        assert!(window(&h, track).width() > strip.x * 1.4, "{plugin}: {}", window(&h, track));
+        assert!(window(&h, track).width() > strip.x * 1.1, "{plugin}: {}", window(&h, track));
         h.state_mut().run("mix.insert", json!({"track": track.0, "slot": SLOT, "plugin": "eq_1band"})).unwrap();
         h.run_steps(12);
         assert_eq!(window(&h, track).size().round(), strip, "after {plugin}");

@@ -110,6 +110,7 @@ mod load;
 pub mod loopback;
 pub mod midi;
 pub mod record;
+mod record_clock;
 
 #[cfg(not(target_arch = "wasm32"))]
 pub mod headless;
@@ -139,7 +140,7 @@ const BLOCK: usize = 512;
 #[cfg(test)]
 const OLD_SESSIONS: usize = 16;
 
-pub use callback::AudioHealth;
+pub use callback::{AudioHealth, OwnValues};
 /// The realtime audio thread marker lives in the mix engine, which renders every strip on the
 /// marked thread itself; the cpal callbacks here set it.
 pub use soundcraft_mix::{mark_audio_thread, on_audio_thread};
@@ -336,8 +337,10 @@ enum Cmd {
     /// Recording on or off. Switching it off carries the number of the pass that ends
     /// (`MidiFeed::end_pass`; 0: nobody waits for it), which the callback acknowledges.
     Recording(bool, u64),
+    /// The next `Recording(true, _)` starts a MIDI-only pass ([`Player::set_recording_midi_only`]).
+    MidiOnlyPass,
     /// The range a recording punches into ([`Player::set_punch`]).
-    Punch(Option<Range>),
+    Punch(Option<Range>, bool),
     /// The takes of busses a record pass fills ([`Player::record_busses`]).
     Busses(Arc<[record::BusTap]>),
     Play {
@@ -360,6 +363,8 @@ enum Cmd {
     WatchInserts(TrackId, u32),
     /// Start the loudness measurement of the main mix again from nothing.
     ResetLoudness,
+    /// The session no longer stores this parameter: its plugin gets its own value again.
+    GiveOwn(TrackId, usize, &'static str),
     /// A plugin may have left the session's value of this parameter: it gets that value again.
     ResendParam(TrackId, usize, &'static str),
 }
@@ -388,6 +393,9 @@ struct Shared {
     preview: Arc<preview::PreviewRing>,
     /// The hardware outputs no device can play now, for the mix ([`Player::refresh_unplayable_outputs`]).
     unplayable: [AtomicU64; soundcraft_mix::MAX_HARDWARE_CHANNELS / 64],
+    /// While set, the callback leaves what is queued for it unread, and plays silence: it ends
+    /// when [`Player::stop`] has sent its Stop ([`Player::hold_callbacks_until_stop_for_tests`]).
+    held: Arc<AtomicBool>,
 }
 
 impl Shared {
@@ -404,6 +412,7 @@ impl Shared {
             audition: audition::AuditionQueue::default(),
             preview: Arc::default(),
             unplayable: Default::default(),
+            held: Arc::default(),
         })
     }
 }
@@ -641,7 +650,13 @@ impl Player {
     /// [`Player::with_config`] for a session whose plugin slots have state generations already
     /// (see [`Player::update_session`]), so its instances aren't made again on the next update.
     pub fn with_generations(session: Arc<Session>, gens: &StateGenerations, cfg: &AudioConfig) -> Player {
-        Player::start(session, gens, cfg, false)
+        Player::start(OwnValues::default(), session, gens, cfg, false)
+    }
+
+    /// [`Player::with_generations`], for a player that replaces the one `before` is from
+    /// ([`Player::own_values`]); with `after_reset` as [`Player::reopened_after_reset`].
+    pub fn in_place_of(before: OwnValues, session: Arc<Session>, gens: &StateGenerations, cfg: &AudioConfig, after_reset: bool) -> Player {
+        Player::start(before, session, gens, cfg, after_reset)
     }
 
     /// [`Player::with_config`] for a reopen after the device asked for it (a reset). It asks the
@@ -658,20 +673,34 @@ impl Player {
     /// [`Player::reopened_after_reset`] for a session whose plugin slots have state generations
     /// already (see [`Player::with_generations`]).
     pub fn reopened_after_reset_with_generations(session: Arc<Session>, gens: &StateGenerations, cfg: &AudioConfig) -> Player {
-        Player::start(session, gens, cfg, true)
+        Player::start(OwnValues::default(), session, gens, cfg, true)
     }
 
-    fn start(session: Arc<Session>, gens: &StateGenerations, cfg: &AudioConfig, keep_device_rate: bool) -> Player {
+    fn start(before: OwnValues, session: Arc<Session>, gens: &StateGenerations, cfg: &AudioConfig, keep_device_rate: bool) -> Player {
         let mut p = Player::open(Arc::clone(&session), cfg, keep_device_rate);
         p.keeps_device_rate = keep_device_rate;
-        p.started(session, gens)
+        p.started_after(before, session, gens)
     }
 
     /// Hand the player the session it starts with, whose plugin slots are at `gens`.
     fn started(self, session: Arc<Session>, gens: &StateGenerations) -> Player {
+        self.started_after(OwnValues::default(), session, gens)
+    }
+
+    /// [`Player::started`], for a player that replaces the one `before` is from.
+    fn started_after(self, before: OwnValues, session: Arc<Session>, gens: &StateGenerations) -> Player {
+        self.side().own_before = before;
         // Hand the initial session's third-party plugins over.
         self.update_session(session, gens);
+        self.side().own_before.owed.clear();
         self
+    }
+
+    /// The values the plugins had of their own before any stored one was sent to them. The plugins of
+    /// the next player are made from settings that hold the stored ones, so they can't tell, and
+    /// Undo of a knob's first move goes back to them.
+    pub fn own_values(&self) -> OwnValues {
+        self.side().own_values()
     }
 
     /// Input width at the selected rate without opening a recording stream: the width the
@@ -801,7 +830,7 @@ impl Player {
             // The size the output runs at: one opened at the device's own size by number reports
             // `Default`, and asking the driver for its default could then ask for another size.
             let buffer = self.device_buffer.or(self.device_buffer_running).map_or(cpal::BufferSize::Default, cpal::BufferSize::Fixed);
-            return record::Recorder::open_on_device(device, cfg, (self.device_rate, buffer));
+            return record::Recorder::open_synced(device, cfg, (self.device_rate, buffer), Arc::clone(&self.fault.record_clock));
         }
         record::Recorder::open_with(cfg).map_err(Into::into)
     }
@@ -1081,7 +1110,7 @@ impl Player {
                 Some(Late::Here(tried @ Tried::Opened(_))) => {
                     let mut late = Player::on(tried, &session);
                     late.keeps_device_rate = self.keeps_device_rate;
-                    Some(late.started(session, gens))
+                    Some(late.started_after(self.own_values(), session, gens))
                 }
                 _ => None,
             }
@@ -1427,6 +1456,12 @@ impl Player {
         self.side().capture_states_checked()
     }
 
+    /// The stored values this slot's instance had played with when its state was last read, which
+    /// that state then holds (`mix.insert_state`'s `values`).
+    pub fn captured_values(&self, track: TrackId, slot: usize) -> Vec<(&'static str, f32)> {
+        self.side().captured_values((track, slot))
+    }
+
     /// The plugins that said their state changed since the last call, so the session can keep
     /// changes made only in plugin editors.
     pub fn changed_states(&self) -> Vec<(TrackId, usize)> {
@@ -1553,6 +1588,25 @@ impl Player {
         self.side().open_editor((track, slot))
     }
 
+    /// Where the plugin's own editor goes (see `PluginEditor::dock`). Main thread only.
+    pub fn dock_editor(&self, track: TrackId, slot: usize, dock: Option<&soundcraft_dsp::Dock>) {
+        if let Some(e) = self.side().editors.get_mut(&(track, slot)) {
+            e.dock(dock);
+        }
+    }
+
+    /// The open editor's size inside SoundCraft's window (see `PluginEditor::docked`). Main thread only.
+    pub fn docked_editor(&self, track: TrackId, slot: usize) -> Option<soundcraft_dsp::Docked> {
+        self.side().editors.get(&(track, slot)).filter(|e| e.is_open())?.docked()
+    }
+
+    /// Offers the docked editor another size. Main thread only.
+    pub fn resize_docked_editor(&self, track: TrackId, slot: usize, width: u32, height: u32) {
+        if let Some(e) = self.side().editors.get_mut(&(track, slot)) {
+            e.resize_docked(width, height);
+        }
+    }
+
     /// Why the plugin's own editor didn't open when last asked to; `None` once it opens.
     pub fn editor_error(&self, track: TrackId, slot: usize) -> Option<String> {
         self.side().editor_errors.get(&(track, slot)).cloned()
@@ -1603,6 +1657,21 @@ impl Player {
     /// no editor, or it can't show a value the host gives it (`PluginEditor::shows_host_values`).
     pub fn editor_set_param(&self, track: TrackId, slot: usize, id: &str, value: f32) -> bool {
         self.side().editor_set_param((track, slot), id, value)
+    }
+
+    /// Gives the plugin in this slot its own value of a parameter back, once Undo or Redo took the
+    /// stored one out of the session: the plugin may have it from its window or our sliders already,
+    /// while the audio thread never saw it stored.
+    pub fn give_own_param(&self, track: TrackId, slot: usize, id: &'static str) {
+        let gone = self.output_released() || self.fault.gone.load(Ordering::Relaxed) || self.fault.failed.load(Ordering::Relaxed);
+        let mut side = self.side();
+        if gone && let Some(generation) = side.generation((track, slot)) {
+            // Nothing takes it any more: the plugin of the next player gets it.
+            side.own_before.owed.push((track, slot, generation, id));
+            return;
+        }
+        side.seal_publication();
+        let _ = self.tx.send(Cmd::GiveOwn(track, slot, id));
     }
 
     /// As [`Player::editor_set_param`], for a value Undo or Redo brought back: other values the plugin
@@ -1784,6 +1853,18 @@ impl Player {
         Some(id)
     }
 
+    /// Silent callback clock with a known device latency for recording tests.
+    #[doc(hidden)]
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn latent_for_tests(session: Arc<Session>, latency: std::time::Duration) -> Player {
+        let (tx, rx) = channel();
+        let (gtx, grx) = channel();
+        let side = Arc::new(Mutex::new(Side::new(session.sample_rate.as_f64() as f32, grx)));
+        let shared = Shared::new();
+        shared.output_latency.observe(Some(latency), 480, session.sample_rate.hz());
+        Player::silent_clock_with(shared, tx, rx, session, side, gtx)
+    }
+
     /// A player on the silent clock whose output `name` is already lost (or, with `stalled`, has
     /// reported that it stopped asking for audio), for tests of what the UI refuses on such an
     /// output. Not for use outside tests.
@@ -1881,6 +1962,16 @@ impl Player {
         let _ = self.tx.send(Cmd::Recording(on, 0));
     }
 
+    /// Switch recording on for a pass that records MIDI only: the record-enabled audio tracks are
+    /// not recorded, so they keep playing their clips instead of hearing their input.
+    pub fn set_recording_midi_only(&self) {
+        self.shared.heard.begin_record();
+        let mut side = self.side();
+        side.seal_publication();
+        let _ = self.tx.send(Cmd::MidiOnlyPass);
+        let _ = self.tx.send(Cmd::Recording(true, 0));
+    }
+
     /// Switch recording off at the end of record pass `pass` ([`midi::MidiFeed::end_pass`]). The
     /// audio thread answers on the feed once the MIDI played up to here is written down
     /// ([`midi::MidiFeed::captured`]).
@@ -1893,11 +1984,17 @@ impl Player {
     /// The range the recording under way punches into (after [`Player::set_recording`], which
     /// clears it, and before Play): record-armed tracks play their clips through the pre- and
     /// post-roll and, inside it, hear their input with Options > Monitor Input on Record-Enabled
-    /// Tracks on, or nothing with it off. The whole pass is still captured.
+    /// Tracks on, or nothing with it off. A selected bus take keeps the pre-roll and ends
+    /// at punch-out. An open-ended pass or a loop keeps recording.
     pub fn set_punch(&self, punch: Option<Range>) {
+        self.set_recording_punch(punch, false);
+    }
+
+    /// A selected MIDI pass also waits for the last punched frames to reach the output.
+    pub fn set_recording_punch(&self, punch: Option<Range>, midi: bool) {
         let mut side = self.side();
         side.seal_publication();
-        let _ = self.tx.send(Cmd::Punch(punch));
+        let _ = self.tx.send(Cmd::Punch(punch, midi));
     }
 
     /// The takes of busses ([`record::Recorder::of_bus`]) that the next record pass fills, armed; none
@@ -1918,6 +2015,16 @@ impl Player {
         side.seal_publication();
         let _ = self.tx.send(Cmd::CutAuditions(self.shared.audition.cut()));
         self.send_transport(true, || self.asked.ask(&self.tx, Some(false), None, Cmd::Stop));
+        // Held callbacks read the Play and the Stop together, whatever the time between them.
+        self.shared.held.store(false, Ordering::Release);
+    }
+
+    /// For tests of a Stop that reaches the audio thread in the callback that reads the Play
+    /// before it: a flag that, once set, keeps the callbacks from reading anything until
+    /// [`Player::stop`] has sent its Stop. Not for use outside tests.
+    #[doc(hidden)]
+    pub fn hold_callbacks_until_stop_for_tests(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.shared.held)
     }
 
     /// Hold `a` over the instances it names (see [`soundcraft_mix::BandAudition`]) until the next
@@ -2074,6 +2181,12 @@ impl Player {
     /// reported. A record pass places MIDI by the heard playhead (see `AudioState::capture_midi`).
     pub fn heard_lag(&self, rate: u32) -> Samples {
         self.shared.output_latency.last_report().map_or(0, |l| (l.as_secs_f64() * f64::from(rate) * f64::from(self.speed())).round() as Samples)
+    }
+
+    /// Whether a device callback has read MIDI through the heard end of the selected punch.
+    /// The published position is already at the next buffer, whose input has yet to arrive.
+    pub fn midi_punch_read(&self) -> bool {
+        self.asked.position().is_none() && self.shared.heard.midi_punch_read.load(Ordering::Acquire)
     }
 
     /// A copy of the meters accumulated since the last [`Player::take_meters`], leaving them in

@@ -421,6 +421,26 @@ fn an_edit_by_key_is_announced() {
     assert!(said(&h).contains(&name), "the moved note was not announced: {:?}", said(&h));
 }
 
+/// Snap to Scale holds for the keys of a focused note too, wherever the pointer is, and the new pitch is what is read.
+#[test]
+fn with_snap_to_scale_up_moves_a_focused_note_or_chord_by_a_scale_step() {
+    let (mut h, clip) = harness(&[60, 64, 67]);
+    h.state_mut().run("midi.scale", json!({"scale": "major", "root": "C"})).unwrap();
+    h.state_mut().run("midi.scale_snap", json!({"on": true})).unwrap();
+    focus_roll(&mut h);
+    let pitches = |h: &Harness<'_, SoundApp>| -> Vec<u8> { notes(h, clip).iter().map(|n| n.pitch).collect() };
+    press(&mut h, Key::ArrowUp);
+    assert_eq!(pitches(&h), [62, 64, 67], "C goes to D, past C sharp");
+    let read = focused(&h).unwrap();
+    assert!(read.starts_with(&format!("{},", soundcraft_midi::note_name(62))), "the focus is on {read}");
+    press(&mut h, Key::ArrowDown);
+    press_with(&mut h, Key::A, Modifiers::COMMAND);
+    press(&mut h, Key::ArrowUp);
+    assert_eq!(pitches(&h), [62, 65, 69], "C-E-G goes to D-F-A");
+    press_with(&mut h, Key::ArrowUp, Modifiers::SHIFT);
+    assert_eq!(pitches(&h), [74, 77, 81], "Shift still goes by an octave");
+}
+
 /// Space plays and Undo works from a focused note, as from a fret or a step.
 #[test]
 fn space_and_undo_reach_the_session_from_a_focused_note() {

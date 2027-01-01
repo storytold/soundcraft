@@ -255,6 +255,7 @@ impl Bundle {
                 created: false,
                 visible: false,
                 window: None,
+                dock: None,
                 sizer: None,
                 closing: false,
                 close_asked: false,

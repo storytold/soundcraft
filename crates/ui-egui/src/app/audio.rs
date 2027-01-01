@@ -1,4 +1,4 @@
-use super::{Engine, METER_BARS, MeterDisplay, OutputTrouble, Player, SoundApp, Trouble};
+use super::{Engine, METER_BARS, MeterDisplay, OutputTrouble, Player, SoundApp, TrackId, Trouble};
 use soundcraft_playback::record::Recorder;
 
 /// The state each plugin slot of a session holds (`None` for a slot with none).
@@ -125,6 +125,17 @@ impl SoundApp {
         self.engine.transport.playing
             || soundcraft_mix::monitors_audio_input(s, self.recorder.is_some())
             || (self.midi_connected() && self.engine.session().tracks.iter().any(|t| t.kind.is_midi() && soundcraft_mix::midi_thru(t)))
+    }
+
+    /// Puts on record whether audio runs through installed plugins, for the next launch in case one of them ends this
+    /// run. Called before what starts the audio reaches the player: `starting` when that is a Play.
+    pub(crate) fn note_playback(&mut self, starting: bool) {
+        let live = self.player.is_some() && (starting || self.meters_live());
+        let now = (live, self.engine.revision, soundcraft_dsp::plugin_activity::releases());
+        if std::mem::replace(&mut self.playback_noted, now) != now {
+            let through = live && self.engine.plays_installed_plugins();
+            soundcraft_dsp::plugin_activity::set_playing(through.then(|| self.engine.session().name.as_str()));
+        }
     }
 
     /// Reopens the audio devices with `cfg` (Setup › Playback Engine › Apply), keeping the
@@ -526,7 +537,10 @@ impl SoundApp {
     /// Whether the pass being recorded takes in audio. A pass that records only MIDI doesn't need
     /// the audio input, which can still be open from an earlier take or for monitoring.
     fn recording_audio(&self) -> bool {
-        self.engine.transport.recording && self.take_plan.as_ref().is_none_or(|plan| !plan.takes.is_empty())
+        // Automatic punch-out clears the transport flag while a recording
+        // can still depend on the input or writer through post-roll.
+        let pending = self.pass_ended && self.play_end.is_some() && self.take_tail.is_some();
+        (self.engine.transport.recording || pending) && self.take_plan.as_ref().is_none_or(|plan| !plan.takes.is_empty())
     }
 
     /// Stop recording, keeping the take, when the input device, the disk or the take writer fails,
@@ -741,6 +755,7 @@ impl SoundApp {
         let polled = self.stored_plugin_states();
         self.capture_plugin_states();
         let captured = self.stored_plugin_states();
+        let own = self.player.as_ref().map(Player::own_values).unwrap_or_default();
         self.retire_player();
         // The device opened here replaces one a device reset would have reopened, and answers the
         // stop a clock failure noted.
@@ -753,7 +768,7 @@ impl SoundApp {
             drop(self.player.take());
         }
         let player = reopen(&mut self.player, &self.ui.audio, || {
-            open_player(self.engine.session_arc(), self.engine.state_generations(), &self.ui.audio, after_reset)
+            Player::in_place_of(own, self.engine.session_arc(), self.engine.state_generations(), &self.ui.audio, after_reset)
         });
         self.restore_refused_plugin_states(&player, &before, &polled, &captured);
         self.attach_midi(&player);
@@ -978,17 +993,6 @@ impl SoundApp {
             log::warn!("restoring plugin state (mix.insert_state): {e}");
         }
     }
-}
-
-/// A new player for `cfg`, for a session whose plugin slots are at `gens`. `after_reset`: it
-/// replaces one that a device reset asked to be reopened (`Player::reopened_after_reset`).
-fn open_player(
-    session: std::sync::Arc<soundcraft_model::Session>,
-    gens: &soundcraft_playback::StateGenerations,
-    cfg: &soundcraft_playback::AudioConfig,
-    after_reset: bool,
-) -> Player {
-    if after_reset { Player::reopened_after_reset_with_generations(session, gens, cfg) } else { Player::with_generations(session, gens, cfg) }
 }
 
 /// The shortest time between two automatic reopens after a device reset (see
@@ -1520,19 +1524,34 @@ fn release(dt: f32) -> f32 {
     10f32.powf(-26.0 * dt / 20.0)
 }
 
-/// Fold one reading of each insert into a strip's meter, falling as the strip's own does; `None` is silence.
-pub(super) fn feed_inserts(d: &mut MeterDisplay, reading: Option<&soundcraft_mix::StripMeter>, dt: f32) {
-    let fall = release(dt);
+/// The inserts of `track` with an open window that are gates, one bit per slot.
+pub(super) fn open_gates(s: &soundcraft_model::Session, windows: &[(TrackId, usize)], track: TrackId) -> u32 {
+    let is_gate = |slot: usize| {
+        let insert = s.track(track).and_then(|t| t.mixer.inserts.get(slot)?.as_ref());
+        insert.is_some_and(|i| i.plugin == "expander_gate")
+    };
+    let slots = windows.iter().filter(|(t, slot)| *t == track && is_gate(*slot)).filter_map(|(_, slot)| u32::try_from(*slot).ok());
+    slots.filter_map(|slot| 1u32.checked_shl(slot)).fold(0, |bits, bit| bits | bit)
+}
+
+/// Fold one reading of each insert into a strip's meter, falling as the strip's own does; `None` is silence. The
+/// reduction of `gates` (one bit per slot) is the least since the last reading, and falls ten times as fast: a gate takes
+/// off the most at rest, and the highest reading or a slow fall would hide that it opened for a short sound.
+pub(super) fn feed_inserts(d: &mut MeterDisplay, reading: Option<&soundcraft_mix::StripMeter>, gates: u32, dt: f32) {
+    let (fall, gate_fall) = (release(dt), release(10.0 * dt));
     // Below `least`, less than what a window shows, a value is at rest.
-    let feed = |shown: &mut f32, now: f32, least: f32| {
+    let feed = |shown: &mut f32, now: f32, least: f32, fall: f32| {
         let next = if now.is_finite() { now } else { 0.0 }.max(*shown * fall);
         *shown = if next < least { 0.0 } else { next };
     };
     for (slot, (gr, levels)) in d.insert_gr.iter_mut().zip(&mut d.insert_levels).enumerate() {
-        feed(gr, reading.and_then(|m| m.insert_gain_reduction_db.get(slot)).copied().unwrap_or(0.0), 0.05);
+        let is_gate = gates.checked_shr(u32::try_from(slot).unwrap_or(u32::MAX)).is_some_and(|bits| bits & 1 == 1);
+        let least = reading.filter(|_| is_gate).and_then(|m| m.insert_least_reduction_db.as_ref());
+        let now = least.or(reading.map(|m| &m.insert_gain_reduction_db)).and_then(|taken| taken.get(slot)).copied().unwrap_or(0.0);
+        feed(gr, now, 0.05, if is_gate { gate_fall } else { fall });
         let now = reading.and_then(|m| m.insert_levels.get(slot)).copied().unwrap_or_default();
         for (shown, now) in levels.as_flattened_mut().iter_mut().zip(now.before.into_iter().chain(now.after)) {
-            feed(shown, now, 1e-5);
+            feed(shown, now, 1e-5, fall);
         }
     }
 }
@@ -1571,7 +1590,7 @@ pub(super) fn feed_meter(d: &mut MeterDisplay, peak: [f32; 2], peaks: &[f32], gr
 
 #[cfg(test)]
 mod tests {
-    use super::{LowLatency, MeterDisplay, OutputTrouble, Trouble, feed_meter};
+    use super::{LowLatency, MeterDisplay, OutputTrouble, Trouble, feed_inserts, feed_meter};
     use soundcraft_model::{ChannelFormat, Insert, TrackKind};
 
     /// Puts a plugin that isn't installed on a track, with a player that can't start it.
@@ -1635,6 +1654,32 @@ mod tests {
         }
     }
 
+    /// The message of a Separate that left a locked clip whole goes once a later Separate leaves nothing whole, also
+    /// when Low Latency Monitoring's note was put behind it; the note stays.
+    #[test]
+    fn the_locked_clip_message_of_separate_goes_from_in_front_of_the_low_latency_note() {
+        use soundcraft_model::{ChannelFormat, Clip, SourceId, TrackKind};
+        let mut s = soundcraft_model::Session::default();
+        let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+        let mut c = Clip::audio(s.new_clip_id(), "c", SourceId(1), 0, 0, 48_000);
+        c.time_locked = true;
+        let id = c.id;
+        s.track_mut(t).and_then(soundcraft_model::Track::playlist_mut).unwrap().clips.push(c);
+        s.edit.selected_tracks = vec![t];
+        s.edit.selection = soundcraft_time::Range::point(24_000);
+        let mut app = crate::SoundApp::new(soundcraft_engine::Engine::new(s), None, crate::Services::default());
+        app.run("edit.separate", serde_json::json!({})).unwrap();
+        let said = app.ui.status.clone();
+        assert!(said.starts_with("Separate left 1 locked clip whole"), "{said}");
+        app.show_low_latency_monitoring(Some(LowLatency { direct: true, output: "UFX".into(), input: "UFX".into() }));
+        let note = LowLatency { direct: true, output: "UFX".into(), input: "UFX".into() }.note();
+        assert_eq!(app.ui.status, format!("{said} {note}"));
+        app.run("clip.time_lock", serde_json::json!({"clips": [id.0]})).unwrap();
+        assert_eq!(app.run("edit.separate", serde_json::json!({})).unwrap()["separated"], 1);
+        assert_eq!(app.ui.status, note);
+        assert!(app.document_command_status.is_none());
+    }
+
     /// A save can leave out something of its own too, such as an import whose file is gone.
     #[test]
     fn a_save_that_already_has_a_warning_keeps_it_beside_the_plugins() {
@@ -1647,6 +1692,22 @@ mod tests {
         for said in [&app.ui.status, reply["warning"].as_str().unwrap()] {
             assert!(said.starts_with("take.wav is gone") && said.contains("on Vox"), "{said}");
         }
+    }
+
+    /// A drum hit can open a gate and be over between two readings, which then hold both states.
+    #[test]
+    fn a_gate_shows_that_it_opened_between_two_readings() {
+        let mut d = MeterDisplay::default();
+        let (mut reading, mut open) = (soundcraft_mix::StripMeter::default(), soundcraft_mix::StripMeter::default());
+        reading.insert_gain_reduction_db = [40.0; soundcraft_model::INSERT_SLOTS];
+        reading.insert_least_reduction_db = Some(reading.insert_gain_reduction_db);
+        feed_inserts(&mut d, Some(&reading), 0b10, 0.05);
+        let closed = d.insert_gr;
+        open.insert_least_reduction_db = Some(open.insert_gain_reduction_db);
+        reading.accumulate(&open);
+        feed_inserts(&mut d, Some(&reading), 0b10, 0.05);
+        assert!(d.insert_gr[1] < closed[1], "the gate opened");
+        assert_eq!(d.insert_gr[0], closed[0], "a compressor shows the most it took off");
     }
 
     #[test]
