@@ -113,6 +113,7 @@ impl SoundApp {
             midi_take_inputs: Vec::new(),
             midi_take_changes: Default::default(),
             play_loop: None,
+            auditioning: false,
             lost_shown: 0,
             take_plan: None,
             record_alignment_pending: false,
