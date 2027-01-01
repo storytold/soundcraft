@@ -4,6 +4,7 @@
 //! open; the pitch is found here, a few times a second.
 
 use crate::SoundApp;
+use crate::controls::EditorUi as _;
 use crate::localization::text;
 use crate::theme::{Tokens, bold, contrast_ratio};
 use egui::{Align2, Rect, Sense, Stroke, Ui, pos2, vec2};
@@ -259,12 +260,12 @@ fn body(app: &mut SoundApp, ui: &mut Ui) {
         let channels = app.recorder.as_ref().map_or(0, |r| r.channels).max(1);
         let shown = app.ui.tuner_input.min(channels - 1);
         let label = ui.label(text("Input"));
-        egui::ComboBox::from_id_salt("tuner-input")
+        crate::controls::Picker::new("tuner-input")
             .width(70.0)
             .selected_text(crate::localized_format!("In {}", shown + 1))
             .show_ui(ui, |ui| {
                 for c in 0..channels {
-                    if ui.selectable_label(c == shown, crate::localized_format!("In {}", c + 1)).clicked() {
+                    if ui.choice(c == shown, crate::localized_format!("In {}", c + 1)).clicked() {
                         app.ui.tuner_input = c;
                     }
                 }

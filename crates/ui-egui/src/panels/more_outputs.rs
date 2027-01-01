@@ -1,5 +1,6 @@
 //! Further output devices in Setup › Playback Engine, for an interface that the system shows as one
 //! device per pair of outputs (WASAPI).
+use crate::controls::EditorUi as _;
 use soundcraft_playback::AudioConfig;
 use soundcraft_playback::devices::{AudioSystem, DeviceInfo, saved_device};
 use soundcraft_playback::extra::{self, ExtraOutput, ExtraState, ExtraStatus};
@@ -79,10 +80,10 @@ pub(super) fn choice(app: &SoundApp, ui: &mut egui::Ui, draft: &mut AudioConfig,
     let main = open.or_else(|| main_device(draft, sys).map(|d| d.opened_outputs(mix))).unwrap_or(2);
     ui.label(crate::localization::text("More outputs"));
     let combo =
-        egui::ComboBox::from_id_salt("pe-more").width(300.0).selected_text(crate::localization::text("Add an output device…")).show_ui(ui, |ui| {
+        crate::controls::Picker::new("pe-more").width(300.0).selected_text(crate::localization::text("Add an output device…")).show_ui(ui, |ui| {
             let mut add = None;
             for d in free {
-                if ui.selectable_label(false, format!("{} ({} ch)", d.name, d.max_channels)).clicked() {
+                if ui.choice(false, format!("{} ({} ch)", d.name, d.max_channels)).clicked() {
                     add = next(draft, main, d);
                 }
             }

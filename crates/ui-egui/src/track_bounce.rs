@@ -1,5 +1,6 @@
 //! Selected-track bounce UI; desktop rendering is detached from the open document.
 
+use crate::controls::EditorUi as _;
 use crate::{SoundApp, localization::text};
 use serde_json::{Value, json};
 use soundcraft_engine::Engine;
@@ -57,9 +58,9 @@ impl Request {
             destination.request_focus();
         }
         let old_format = self.format;
-        egui::ComboBox::from_label(text("Format")).selected_text(self.format).show_ui(ui, |ui| {
+        crate::controls::Picker::from_label(text("Format")).selected_text(self.format).show_ui(ui, |ui| {
             for (format, label) in [("wav", "WAV"), ("aiff", "AIFF"), ("flac", "FLAC")] {
-                ui.selectable_value(&mut self.format, format, label);
+                ui.choose(&mut self.format, format, label);
             }
         });
         if self.format != old_format && self.tracks.len() == 1 {
@@ -71,9 +72,9 @@ impl Request {
         if self.format == "flac" && self.bits == "32f" {
             self.bits = "24";
         }
-        egui::ComboBox::from_label(text("Bit Depth")).selected_text(self.bits).show_ui(ui, |ui| {
+        crate::controls::Picker::from_label(text("Bit Depth")).selected_text(self.bits).show_ui(ui, |ui| {
             for bits in ["16", "24", "32f"].into_iter().filter(|b| *b != "32f" || self.format != "flac") {
-                ui.selectable_value(&mut self.bits, bits, bits);
+                ui.choose(&mut self.bits, bits, bits);
             }
         });
         ui.checkbox(&mut self.volume, text("Render Volume"));

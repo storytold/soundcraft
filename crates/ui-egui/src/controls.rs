@@ -430,15 +430,40 @@ impl MenuChoices {
 
 /// The theme's disabled text colour, matching Craft's own disabled buttons and fields.
 fn disabled_text_color(ui: &Ui) -> Color32 {
+    if ui.visuals().dark_mode && crate::theme::is_light() {
+        // A drop-down list, dark in the light theme too.
+        return ui.visuals().text_color().gamma_multiply(0.5);
+    }
     let [r, g, b, a] = craft_ui::runtime::env::Env::of(ui).tokens.color.text.disabled.0;
     Color32::from_rgba_unmultiplied(r, g, b, a)
+}
+
+/// The check mark before the current choice of a drop-down list, and the column every row leaves for it.
+const CHECK_WIDTH: f32 = 8.0;
+const CHECK_COLUMN: f32 = CHECK_WIDTH + 6.0;
+
+fn picker_rows(ui: &Ui) -> Option<&PickerRows> {
+    ui.stack().iter().find_map(|s| s.info.tags.get_downcast::<PickerRows>("picker_rows"))
+}
+
+/// Tells the drop-down list around `ui`, if any, where its current choice is.
+fn note_current_choice(ui: &Ui, selected: Option<bool>, rect: egui::Rect) {
+    if selected == Some(true)
+        && let Some(rows) = picker_rows(ui)
+    {
+        rows.lock().unwrap_or_else(std::sync::PoisonError::into_inner).current.get_or_insert(rect);
+    }
+}
+
+fn in_picker_list(ui: &Ui) -> bool {
+    ui.stack().iter().any(|s| s.info.tags.contains("picker_rows"))
 }
 
 /// Whether `ui` is a menu or picker list whose rows draw without a button frame until pointed at or focused.
 /// Plain popups keep their normal button visuals and draw framed Craft buttons even though egui's `is_in_menu`
 /// returns `true` for every popup.
 fn is_menu_list(ui: &Ui) -> bool {
-    ui.stack().iter().any(|s| s.info.tags.contains("picker_rows"))
+    in_picker_list(ui)
         || (egui::containers::menu::is_in_menu(ui)
             && ui.visuals().widgets.inactive.weak_bg_fill == Color32::TRANSPARENT
             && ui.visuals().widgets.inactive.bg_stroke == egui::Stroke::NONE)
@@ -547,7 +572,7 @@ impl Action {
         selected: Option<bool>,
     ) -> Response {
         let response = ui.interact(rect, id, egui::Sense::click());
-        let picker_rows = ui.stack().iter().find_map(|s| s.info.tags.get_downcast::<PickerRows>("picker_rows"));
+        let picker_rows = picker_rows(ui);
         if response.enabled()
             && let Some(rows) = &picker_rows
         {
@@ -563,15 +588,28 @@ impl Action {
             });
         }
         if ui.is_rect_visible(rect) {
-            let style = ui.style().interact_selectable(&response, selected.unwrap_or(false));
+            // A drop-down list marks its current choice with a check mark, and fills only the row pointed at.
+            let filled = selected == Some(true) && picker_rows.is_none();
+            let quiet = picker_rows.as_ref().is_some_and(|rows| rows.lock().unwrap_or_else(std::sync::PoisonError::into_inner).by_pointer);
+            let focused = response.has_focus() && !quiet;
+            let style = ui.style().interact_selectable(&response, filled);
             let ink = style.fg_stroke.color;
-            if response.hovered() || response.has_focus() || selected == Some(true) {
+            if response.hovered() || focused || filled {
                 ui.painter().rect_filled(rect, style.corner_radius, style.weak_bg_fill);
             }
+            let mut left = rect.left() + pad.x;
             if picker_rows.is_some() {
-                crate::widgets::show_focus(ui.painter(), rect, &response);
+                if focused {
+                    crate::widgets::show_focus(ui.painter(), rect, &response);
+                }
+                if selected == Some(true) {
+                    let c = egui::pos2(left + 0.5 * CHECK_WIDTH, rect.center().y);
+                    let mark = [c + egui::vec2(-3.5, 0.5), c + egui::vec2(-1.0, 3.0), c + egui::vec2(3.5, -3.5)];
+                    ui.painter().line(mark.to_vec(), egui::Stroke::new(1.5, ink));
+                }
+                left += CHECK_COLUMN;
             }
-            let start = egui::pos2(rect.left() + pad.x, rect.center().y - text.size().y / 2.);
+            let start = egui::pos2(left, rect.center().y - text.size().y / 2.);
             // The row owns the accessible name and the focus stop. Reuse
             // its measured line breaks even when the hit box is wider.
             ui.painter().galley(start, text, ink);
@@ -608,6 +646,9 @@ impl Action {
         let formatted = formatted || text.rows.len() > 1 || text.elided;
         let mut size = text.size() + 2. * pad;
         size.x += shortcut;
+        if in_picker_list(ui) {
+            size.x += CHECK_COLUMN;
+        }
         if !self.small {
             size.y = size.y.max(ui.spacing().interact_size.y);
         }
@@ -616,6 +657,7 @@ impl Action {
         }
         let (auto, rect) = ui.allocate_space(size.max(self.minimum));
         let id = auto.with("action");
+        note_current_choice(ui, self.selected, rect);
         let text_start = |ui: &Ui, size: Vec2| {
             let pad_x = ((rect.width() - size.x) * 0.5).clamp(0., pad.x);
             let align = egui::Align2([ui.layout().horizontal_align(), egui::Align::Center]);
@@ -734,6 +776,19 @@ struct PickerFocus {
     gained: bool,
     clicked: bool,
     clicked_by_pointer: bool,
+    /// The list was opened with the pointer and no key was pressed since: the row with the focus isn't marked.
+    by_pointer: bool,
+    /// Where the current choice is, also while the list is measured and its rows aren't drawn.
+    current: Option<egui::Rect>,
+}
+
+/// How a list opens over its field, measured in its first, invisible pass.
+#[derive(Clone, Copy)]
+struct ListPlace {
+    /// From the top of the list to the middle of its current choice, with the list scrolled by `scroll`.
+    current: f32,
+    scroll: f32,
+    height: f32,
 }
 
 #[derive(Clone, Copy)]
@@ -779,7 +834,39 @@ impl PickerFocus {
     }
 }
 
-/// Craft draws the picker. The host popup shares the dialog's input pass,
+/// The colours of an open drop-down list: the dark theme's, in the light theme too. The field keeps the theme's own.
+fn list_visuals(ui: &Ui) -> egui::Visuals {
+    if ui.visuals().dark_mode { ui.visuals().clone() } else { crate::theme::builtin_visuals(craft_theme::Mode::Dark) }
+}
+
+/// The look of a drop-down list opened in `ui`: the window's ground with a thin edge, and text as large as the
+/// field's. Plugin windows that draw a field of their own give it to egui's list, with [`list_rows`] inside.
+pub(crate) fn list_style(ui: &Ui) -> egui::style::StyleModifier {
+    let text_size = TextStyle::Button.resolve(ui.style()).size;
+    let mut visuals = list_visuals(ui);
+    visuals.window_fill = if ui.visuals().dark_mode { crate::theme::Tokens::current() } else { crate::theme::Tokens::DARK }.window_bg;
+    (move |style: &mut egui::Style| {
+        style.visuals = visuals.clone();
+        let v = &mut style.visuals;
+        v.window_stroke = egui::Stroke::new(1.0, v.window_fill.lerp_to_gamma(v.text_color(), 0.3));
+        style.spacing.item_spacing.y = 0.;
+        if let Some(font) = style.text_styles.get_mut(&TextStyle::Button) {
+            font.size = text_size;
+        }
+    })
+    .into()
+}
+
+/// Shows choices as the rows of a drop-down list, in a list that isn't a [`Picker`]'s.
+pub(crate) fn list_rows<R>(ui: &mut Ui, contents: impl FnOnce(&mut Ui) -> R) -> R {
+    let scope = egui::UiStackInfo::default().with_tag_value("picker_rows", PickerRows::default());
+    ui.scope_builder(egui::UiBuilder::new().ui_stack_info(scope), contents).inner
+}
+
+/// The arrow of a closed drop-down list.
+const ARROW: Vec2 = Vec2::new(7.0, 4.0);
+
+/// Every drop-down list in the app. Craft handles the field, which is painted here. The host popup shares the dialog's input pass,
 /// so the dialog can also handle the Escape that dismisses the list.
 pub struct Picker {
     label: Option<WidgetText>,
@@ -841,13 +928,16 @@ impl Picker {
         let list = id.with("popup");
         let value = self.value.text().to_owned();
         let mut width = self.width.unwrap_or(ui.spacing().combo_width);
+        let face = self.value.clone();
         if !self.truncate {
             let text = self.value.into_galley(ui, Some(TextWrapMode::Extend), f32::INFINITY, TextStyle::Button);
             width = width.max(text.size().x + ui.spacing().icon_width + ui.spacing().icon_spacing + 2. * ui.spacing().button_padding.x);
         }
         let size = egui::vec2(width.min(limit), ui.spacing().interact_size.y);
         if craft_ui::runtime::measure::active(ui.ctx()) || !ui.is_visible() {
-            return egui::InnerResponse { inner: None, response: ui.allocate_response(size, egui::Sense::hover()) };
+            // Under its own id, so that focus asked for while the window is measured reaches the field.
+            let (_, rect) = ui.allocate_space(size);
+            return egui::InnerResponse { inner: None, response: ui.interact(rect, id, egui::Sense::hover()) };
         }
         let (_, rect) = ui.allocate_space(size);
         let open = egui::Popup::is_id_open(ui.ctx(), list);
@@ -875,50 +965,92 @@ impl Picker {
             response.scroll_to_me(None);
             (response, true)
         } else {
-            Self::button(ui, id, rect, &value, open)
+            Self::button(ui, id, rect, &value, face, open)
         };
+        // The list opens with its current choice over the field, and stays there while it is open.
+        let place_id = list.with("place");
         if activated && !egui::Popup::is_id_open(ui.ctx(), list) {
-            ui.data_mut(|d| d.insert_temp(focus_pending, true));
+            ui.data_mut(|d| {
+                d.insert_temp(focus_pending, true);
+                d.remove_temp::<Option<ListPlace>>(place_id);
+            });
         }
+        let measured = ui.data(|d| d.get_temp::<Option<ListPlace>>(place_id));
+        let mut place = None;
+        // Marking the focused row is for the keyboard: it starts with the first key in a list opened with the pointer.
+        let opened_by_pointer = list.with("by_pointer");
+        if activated {
+            let by_pointer = response.clicked_by(egui::PointerButton::Primary) && ui.input(|i| i.pointer.any_released());
+            ui.data_mut(|d| d.insert_temp(opened_by_pointer, by_pointer));
+        } else if ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Key { pressed: true, .. }))) {
+            ui.data_mut(|d| d.remove_temp::<bool>(opened_by_pointer));
+        }
+        let by_pointer = ui.data(|d| d.get_temp::<bool>(opened_by_pointer)).unwrap_or(false);
         let height = ui.spacing().combo_height;
-        let inner = egui::Popup::menu(&response)
+        let mut popup = egui::Popup::menu(&response);
+        if let Some(Some(at)) = measured {
+            let screen = ui.ctx().content_rect();
+            let top = (rect.center().y - at.current).min(screen.bottom() - at.height).max(screen.top());
+            popup = popup.anchor(egui::Rect::from_min_size(egui::pos2(rect.left(), top), egui::vec2(rect.width(), 0.))).align_alternatives(&[]);
+        }
+        let shown = popup
             .open_memory(activated.then_some(egui::SetOpenCommand::Toggle))
             .id(list)
             .width(rect.width())
             .max_height_from_constrain(true)
-            .style(egui::style::StyleModifier::default())
+            .style(list_style(ui))
             .show(|ui| {
                 ui.set_min_width(ui.available_width());
-                egui::ScrollArea::vertical()
-                    .max_height(height)
-                    .show(ui, |ui| {
-                        ui.style_mut().wrap_mode = Some(TextWrapMode::Extend);
-                        let rows = PickerRows::default();
-                        let scope = egui::UiStackInfo::default().with_tag_value("picker_rows", rows.clone());
-                        let result = ui.scope_builder(egui::UiBuilder::new().ui_stack_info(scope), contents).inner;
-                        let rows = rows.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                        let escape = ui.input(|input| input.key_pressed(egui::Key::Escape));
-                        // The popup handles outside clicks. Return focus to the picker after
-                        // Enter, Space or Escape; leave focus alone after a pointer click so
-                        // Space stays free for playback and Enter stays free for the dialog.
-                        if rows.clicked || escape {
-                            ui.close();
-                            if escape || !rows.clicked_by_pointer {
-                                response.request_focus();
-                            } else if let Some(focused) = rows.focused {
-                                ui.memory_mut(|m| m.surrender_focus(focused.id));
-                            }
-                            return result;
+                let mut area = egui::ScrollArea::vertical().max_height(height);
+                // Until the focus is on a row, the scroll is the one the list was placed with.
+                if let Some(Some(at)) = measured
+                    && ui.data(|d| d.get_temp::<bool>(focus_pending)).unwrap_or(false)
+                {
+                    area = area.vertical_scroll_offset(at.scroll);
+                }
+                let mut current = None;
+                let area = area.show(ui, |ui| {
+                    let top = ui.min_rect().top();
+                    ui.style_mut().wrap_mode = Some(TextWrapMode::Extend);
+                    let rows: PickerRows = std::sync::Arc::new(std::sync::Mutex::new(PickerFocus { by_pointer, ..Default::default() }));
+                    let scope = egui::UiStackInfo::default().with_tag_value("picker_rows", rows.clone());
+                    let result = ui.scope_builder(egui::UiBuilder::new().ui_stack_info(scope), contents).inner;
+                    let rows = rows.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    current = rows.current.map(|row| row.center().y - top);
+                    let escape = ui.input(|input| input.key_pressed(egui::Key::Escape));
+                    // The popup handles outside clicks. Return focus to the picker after
+                    // Enter, Space or Escape; leave focus alone after a pointer click so
+                    // Space stays free for playback and Enter stays free for the dialog.
+                    if rows.clicked || escape {
+                        ui.close();
+                        if escape || !rows.clicked_by_pointer {
+                            response.request_focus();
+                        } else if let Some(focused) = rows.focused {
+                            ui.memory_mut(|m| m.surrender_focus(focused.id));
                         }
-                        if let Some(row) = rows.target(ui, focus_pending) {
-                            ui.memory_mut(|m| m.request_focus_with_filter(row.id, egui::EventFilter { vertical_arrows: true, ..Default::default() }));
-                            ui.scroll_to_rect(row.rect, None);
-                        }
-                        result
-                    })
-                    .inner
-            })
-            .map(|outer| outer.inner);
+                        return result;
+                    }
+                    if let Some(row) = rows.target(ui, focus_pending) {
+                        ui.memory_mut(|m| m.request_focus_with_filter(row.id, egui::EventFilter { vertical_arrows: true, ..Default::default() }));
+                        ui.scroll_to_rect(row.rect, None);
+                    }
+                    result
+                });
+                place = current.map(|y| {
+                    let room = area.inner_rect.height();
+                    let scroll = (y - 0.5 * room).clamp(0., (area.content_size.y - room).max(0.));
+                    ListPlace { current: area.inner_rect.top() + y - scroll, scroll, height: 0. }
+                });
+                area.inner
+            });
+        if let Some(shown) = &shown
+            && measured.is_none()
+        {
+            let list = shown.response.rect;
+            let place = place.map(|at| ListPlace { current: at.current - list.top(), height: list.height(), ..at });
+            ui.data_mut(|d| d.insert_temp(place_id, place));
+        }
+        let inner = shown.map(|shown| shown.inner);
         if inner.is_some() {
             ui.ctx().accesskit_node_builder(list, |node| node.set_role(egui::accesskit::Role::ListBox));
         }
@@ -933,16 +1065,16 @@ impl Picker {
         egui::InnerResponse { response, inner }
     }
 
-    fn button(ui: &mut Ui, id: egui::Id, rect: egui::Rect, value: &str, open: bool) -> (Response, bool) {
+    fn button(ui: &mut Ui, id: egui::Id, rect: egui::Rect, value: &str, face: WidgetText, open: bool) -> (Response, bool) {
         let button = Button::new(value.to_owned())
             .id(id)
             .frame(craft_ui::buttons::ButtonFrame::Dropdown)
             .tight()
-            .align(craft_ui::primitives::HAlign::Start)
-            .trailing_icon(craft_ui::controls::disclosure::DisclosureGlyph::dropdown_of(craft_ui::controls::disclosure::DropdownArrow::Triangle))
+            .painted("")
             .popup(craft_ui::contract::PopupKind::Listbox)
             .expanded(open)
             .show_at(ui, rect);
+        Self::paint_field(ui, rect, face, &button.response);
         let keyed = button.response.enabled()
             && button.response.has_focus()
             && ui.input_mut(|input| {
@@ -958,6 +1090,29 @@ impl Picker {
             });
         let activated = button.clicked() || button.response.clicked() || keyed;
         (button.response, activated)
+    }
+
+    /// Paints the closed field over Craft's button: a flat well like a text field's, the value, and a small arrow in
+    /// the upper right.
+    fn paint_field(ui: &Ui, rect: egui::Rect, value: WidgetText, response: &Response) {
+        let v = ui.visuals();
+        let enabled = ui.is_enabled();
+        let fade = |c: Color32| if enabled { c } else { c.gamma_multiply(0.5) };
+        let lit = enabled && response.hovered();
+        let well = if lit { v.extreme_bg_color.lerp_to_gamma(v.text_color(), 0.08) } else { v.extreme_bg_color };
+        let edge = if crate::theme::well_stands_out(v) { egui::Stroke::NONE } else { egui::Stroke::new(1.0, fade(crate::theme::control_edge(v))) };
+        ui.painter().rect(rect, 2.0, well, edge, egui::StrokeKind::Inside);
+        let pad = ui.spacing().button_padding.x;
+        let arrow = egui::pos2(rect.right() - pad - 0.5 * ARROW.x, rect.top() + 0.4 * rect.height());
+        let ink = if enabled { v.text_color() } else { disabled_text_color(ui) };
+        let half = 0.5 * ARROW;
+        let corners = vec![arrow - half, arrow + egui::vec2(half.x, -half.y), arrow + egui::vec2(0., half.y)];
+        let arrow_ink = if enabled { v.weak_text_color() } else { ink };
+        ui.painter().add(egui::Shape::convex_polygon(corners, arrow_ink, egui::Stroke::NONE));
+        let room = (arrow.x - half.x - 4. - rect.left() - pad).max(0.);
+        let text = value.into_galley(ui, Some(TextWrapMode::Truncate), room, TextStyle::Button);
+        ui.painter().galley(egui::pos2(rect.left() + pad, rect.center().y - 0.5 * text.size().y), text, ink);
+        crate::widgets::show_focus(ui.painter(), rect, response);
     }
 }
 

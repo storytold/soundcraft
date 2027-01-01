@@ -430,7 +430,7 @@ fn look_picker(app: &mut SoundApp, ui: &mut egui::Ui) {
     let left_of = || crate::look::taken_from(app).map_or(text("Custom"), |preset| preset.name);
     let selected = choices.iter().find(|(id, ..)| Some(*id) == current).map_or_else(left_of, |&(id, name, _)| shown(id, name));
     let mut chosen = None;
-    let list = egui::ComboBox::from_label(text("Look")).width(230.0).selected_text(selected).show_ui(ui, |ui| {
+    let list = crate::controls::Picker::from_label(text("Look")).width(230.0).selected_text(selected).show_ui(ui, |ui| {
         // Room for the longest name beside the colours.
         let name_width = |&(id, name, _): &(&str, &'static str, _)| {
             let name = egui::WidgetText::from(shown(id, name));
@@ -439,7 +439,7 @@ fn look_picker(app: &mut SoundApp, ui: &mut egui::Ui) {
         let widest = choices.iter().map(name_width).fold(0.0, f32::max);
         ui.set_min_width(widest + SHOWN.len() as f32 * (SWATCH + 4.0) + 24.0);
         for &(id, name, look) in &choices {
-            let row = ui.selectable_label(current == Some(id), shown(id, name));
+            let row = ui.choice(current == Some(id), shown(id, name));
             for (i, token) in SHOWN.into_iter().rev().enumerate() {
                 let at = row.rect.right_center() - vec2(4.0 + SWATCH / 2.0 + i as f32 * (SWATCH + 4.0), 0.0);
                 let swatch = Rect::from_center_size(at, egui::Vec2::splat(SWATCH));
@@ -511,9 +511,9 @@ fn general_settings(app: &mut SoundApp, ui: &mut egui::Ui) {
         let _ = app.run("ui.theme", json!({"mode": mode.id()}));
     }
     let mut layout = None;
-    let choice = egui::ComboBox::from_label(text("Insert slots")).selected_text(text(app.ui.insert_slots.label())).show_ui(ui, |ui| {
+    let choice = crate::controls::Picker::from_label(text("Insert slots")).selected_text(text(app.ui.insert_slots.label())).show_ui(ui, |ui| {
         for choice in crate::mix_window::InsertLayout::ALL {
-            if ui.selectable_label(app.ui.insert_slots == choice, text(choice.label())).clicked() {
+            if ui.choice(app.ui.insert_slots == choice, text(choice.label())).clicked() {
                 layout = Some(choice);
             }
         }
@@ -751,9 +751,9 @@ mod tests {
             h.run_steps(3);
             // The menu bar has a "SoundCraft" of its own, left of the window.
             let left = h.get_by_role_and_label(Role::ComboBox, "Look").rect().left() - 20.0;
-            h.query_all_by_role_and_label(Role::Button, name).find(|n| n.rect().left() >= left).unwrap().scroll_to_me();
+            h.query_all_by_role_and_label(Role::ListBoxOption, name).find(|n| n.rect().left() >= left).unwrap().scroll_to_me();
             h.run_steps(3);
-            h.query_all_by_role_and_label(Role::Button, name).find(|n| n.rect().left() >= left).unwrap().click();
+            h.query_all_by_role_and_label(Role::ListBoxOption, name).find(|n| n.rect().left() >= left).unwrap().click();
             h.run_steps(3);
         };
         choose(&mut h, "Nord");
