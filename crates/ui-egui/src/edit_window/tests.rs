@@ -11201,13 +11201,14 @@ fn memory_locations_name_a_track_markers_track() {
     h.state_mut().ui.show_memory_locations = true;
     h.run_steps(3);
     assert!(h.query_all_by_label("Track").count() > headers, "Memory Locations has a Track column");
-    assert!(h.query_by_label(&format!("{cue} Cue, {track}")).is_some(), "a track marker's row names its track");
-    assert!(h.query_by_label(&format!("{song} Song")).is_some(), "a ruler marker's row names no track");
+    let row = |h: &Harness<SoundApp>, label: &str| h.query_by_role_and_label(egui::accesskit::Role::ListItem, label).is_some();
+    assert!(row(&h, &format!("{cue} Cue, {track}")), "a track marker's row names its track");
+    assert!(row(&h, &format!("{song} Song")), "a ruler marker's row names no track");
     assert!(h.query_by_label(&format!("Delete marker #{cue} Cue")).is_some(), "each Delete button names its marker");
 }
 
-/// Memory Locations is the keyboard route to the full memory-location dialog: Tab reaches the
-/// second track marker's Edit, and Enter opens the dialog for that marker, not the first.
+/// Memory Locations is the keyboard route to the full memory-location dialog: Tab reaches the list, the
+/// arrows the second track marker's Edit, and Enter opens the dialog for that marker, not the first.
 #[test]
 fn the_memory_location_dialog_opens_for_a_track_marker_from_the_keyboard() {
     use egui_kittest::kittest::NodeT;
@@ -11219,15 +11220,40 @@ fn the_memory_location_dialog_opens_for_a_track_marker_from_the_keyboard() {
     let label = format!("Edit #{} Two", two.number);
     h.state_mut().ui.show_memory_locations = true;
     h.run_steps(3);
-    let focused = |h: &Harness<SoundApp>| h.get_by_label(&label).accesskit_node().is_focused();
+    let focused = |h: &Harness<SoundApp>, label: &str| h.query_all_by_label(label).any(|n| n.accesskit_node().is_focused());
+    let press_until = |h: &mut Harness<SoundApp>, key: egui::Key, most: usize, label: &str| {
+        for _ in 0..most {
+            if focused(h, label) {
+                break;
+            }
+            h.key_press(key);
+            h.run_steps(2);
+        }
+        assert!(focused(h, label), "{key:?} reaches {label:?}");
+    };
+    let row = |name: &str, track: usize| {
+        let s = h.state().engine.session();
+        format!("{} {name}, {}", marker_named(&h, name).unwrap().number, s.tracks[track].name)
+    };
+    let (first, second) = (row("One", 0), row("Two", 1));
+    let in_list = |h: &Harness<SoundApp>| h.get_by_role_and_label(egui::accesskit::Role::Table, "Memory Locations").accesskit_node().is_focused();
     for _ in 0..300 {
-        if focused(&h) {
+        if in_list(&h) {
             break;
         }
         h.key_press(egui::Key::Tab);
         h.run_steps(2);
     }
-    assert!(focused(&h), "Tab reaches the second row's Edit");
+    assert!(in_list(&h), "Tab reaches the list");
+    press_until(&mut h, egui::Key::ArrowDown, 1, &first);
+    press_until(&mut h, egui::Key::ArrowDown, 1, &second);
+    press_until(&mut h, egui::Key::ArrowRight, 1, &format!("Recall #{} Two", two.number));
+    // The name field keeps the arrows; Tab goes on to the buttons after it.
+    h.key_press(egui::Key::ArrowRight);
+    h.run_steps(2);
+    press_until(&mut h, egui::Key::Tab, 1, &label);
+    press_until(&mut h, egui::Key::ArrowRight, 1, &format!("Delete marker #{} Two", two.number));
+    press_until(&mut h, egui::Key::ArrowLeft, 1, &label);
     assert!(h.state().dialogs.open.is_none());
     h.key_press(egui::Key::Enter);
     h.run_steps(2);
