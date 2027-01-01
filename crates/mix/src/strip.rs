@@ -1217,12 +1217,22 @@ pub(crate) struct LiveInput<'a> {
     pub(crate) audition_lost: bool,
     pub(crate) monitor_only: bool,
     pub(crate) recording: bool,
+    /// See [`crate::MixEngine::midi_only`].
+    pub(crate) midi_only: bool,
     pub(crate) direct_monitor_available: bool,
     /// Where in the block record-armed tracks hear their input while recording.
     pub(crate) armed_input: ArmedInput,
     /// The position whose audio the track's bus holds in this block, for an audio track that hears one: behind the
     /// block's by the bus's delay compensation. `armed_input` is worked out there too.
     pub(crate) bus_pos: Samples,
+}
+
+impl LiveInput<'_> {
+    /// Whether record-armed audio tracks may hear their input: while stopped, or in a record pass that records
+    /// their audio ([`crate::MixEngine::midi_only`] records none).
+    pub(crate) fn armed_listens(&self) -> bool {
+        self.monitor_only || (self.recording && !self.midi_only)
+    }
 }
 
 /// Where in a block record-armed audio tracks hear their input instead of their clips.
@@ -1735,7 +1745,7 @@ pub(crate) fn listens(s: &Session, t: &Track, armed: bool) -> bool {
 
 /// Whether an audio track plays a bus in this block: its input is one, and it hears its input ([`listens`]).
 pub(crate) fn hears_bus(s: &Session, t: &Track, live: &LiveInput<'_>) -> bool {
-    matches!(t.mixer.input, Route::Bus(_)) && listens(s, t, live.monitor_only || live.recording)
+    matches!(t.mixer.input, Route::Bus(_)) && listens(s, t, live.armed_listens())
 }
 
 /// Whether `t` may hear its live input at all, whatever the transport: [`listens`] for some block.
@@ -1771,7 +1781,7 @@ pub(crate) fn process_strip(s: &Session, t: &Track, strip: &mut Strip, busses: &
     // compensation still holds, instead of playing it out after the switch. Only when the last block
     // ended on that input: after a pre-roll, post-roll or punch-out the lines hold clip audio, which
     // plays out.
-    if strip.listening && (direct_input || !listens(s, t, live.monitor_only || live.recording)) {
+    if strip.listening && (direct_input || !listens(s, t, live.armed_listens())) {
         strip.forget_all_delay();
     }
     if direct_monitor && !strip.direct_monitor {
