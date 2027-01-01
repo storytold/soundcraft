@@ -29,6 +29,10 @@ pub(crate) fn note_missing_plugins(missing: &mut Vec<MissingPlugin>, s: &Session
         let Some(t) = s.track(*track) else { continue };
         let insert = if *slot == soundcraft_mix::INSTRUMENT_SLOT { &t.instrument } else { t.mixer.inserts.get(*slot).unwrap_or(&None) };
         let Some(insert) = insert else { continue };
+        // One that is switched off after a crash is named in `left_out` instead.
+        if crate::cmd::clap::held_name(&insert.plugin).is_some() {
+            continue;
+        }
         let one = MissingPlugin {
             plugin: crate::cmd::hosted_plugin_name(&insert.plugin),
             track: t.name.clone(),
@@ -161,7 +165,9 @@ pub(crate) fn missing_audio(s: &Session, heard: &HashSet<TrackId>, range: Range)
         let on_bus = soundcraft_mix::can_play_bus(t) && t.mixer.input_monitor;
         // A plugin's sample is heard only while its track plays something; a track without a playlist, or one on a bus, is
         // fed by others.
-        let sounding = on_bus || !t.kind.has_playlist() || t.clips().iter().any(|c| plays(&c));
+        // A note can ring on into the range from a clip that ends before it.
+        let rings = || !soundcraft_mix::notes_ringing_at(s, t, shifted.start).is_empty();
+        let sounding = on_bus || !t.kind.has_playlist() || t.clips().iter().any(|c| plays(&c)) || rings();
         let samples = crate::track_plugins(t).filter(|plugin| sounding && plugin.active && !plugin.bypass).filter_map(|plugin| plugin.sample);
         let clips = t.clips().iter().filter(|c| !on_bus && plays(c)).filter_map(Clip::source);
         for source in clips.chain(samples).filter(|source| s.pool.get(*source).is_none()) {
@@ -195,7 +201,7 @@ pub(crate) fn report_missing_audio(reply: &mut serde_json::Value, missing: &[Mis
 }
 
 /// Adds `text` to the `warning` of a command's answer, after one already there.
-fn add_warning(reply: &mut serde_json::Value, text: String) {
+pub(super) fn add_warning(reply: &mut serde_json::Value, text: String) {
     reply["warning"] = match reply["warning"].as_str() {
         Some(other) => format!("{other}; {text}").into(),
         None => text.into(),
@@ -372,6 +378,32 @@ pub fn render_clip_gain(e: &mut Engine, cmd: &str, id: soundcraft_model::ClipId,
     Ok(true)
 }
 
+/// The last tick a note of `clip` can reach (see [`soundcraft_mix::MOST_RING_SECS`]).
+pub(crate) fn last_ring_tick(s: &Session, clip: &Clip) -> i64 {
+    s.tempo.samples_to_ticks(clip.end().saturating_add(s.sample_rate.samples(soundcraft_mix::MOST_RING_SECS)), s.sample_rate)
+}
+
+/// The end of the last clip of `t`, or of its last note if that is later. 0 without clips.
+fn track_end(s: &Session, t: &soundcraft_model::Track) -> Samples {
+    let end = t.clips().iter().map(Clip::end).max().unwrap_or(0);
+    end.max(soundcraft_mix::notes_end(s, t, s.sample_rate.samples(soundcraft_mix::MOST_RING_SECS)))
+}
+
+/// Whether anything of `t` can reach the mix: it isn't muted, or it has a send before the fader that
+/// goes somewhere, which plays on under a mute.
+fn may_be_heard(t: &soundcraft_model::Track) -> bool {
+    !t.mixer.mute || t.mixer.sends.iter().flatten().any(|send| send.pre_fader && send.target != soundcraft_model::Route::None)
+}
+
+/// Where the session stops sounding: the end of the last clip, or of the last note, which can be
+/// longer than its clip. What a bounce without a range covers, so a note alone never makes that
+/// longer than a bounce can be.
+pub fn sounding_end(s: &Session) -> Samples {
+    let end = s.content_end();
+    let notes = s.tracks.iter().filter(|t| t.instrument.is_some() && !t.inactive && may_be_heard(t)).map(|t| track_end(s, t)).max().unwrap_or(0);
+    end.max(notes.min(s.sample_rate.samples(super::MAX_BOUNCE_SECS)))
+}
+
 /// Move the curve of `lane` along with the sound it acts on. Each `(from, by)` holds from sample `from` to the next one's:
 /// there the lane takes the value that it had `by` samples earlier. The first is at 0. What ends up before 0 or past
 /// the end of the timeline is cut off there, so that no two points come to the same time.
@@ -446,7 +478,7 @@ pub fn commit_track(e: &mut Engine, t: TrackId, failed: &mut Vec<FailedPlugin>, 
     if !sounds || tr.kind == TrackKind::Master || tr.inactive {
         return Ok(None);
     }
-    let end = tr.clips().iter().map(Clip::end).max().unwrap_or(0);
+    let end = track_end(s, tr);
     if end <= 0 {
         return Ok(None);
     }

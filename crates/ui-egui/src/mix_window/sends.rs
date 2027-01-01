@@ -1,5 +1,6 @@
 use super::plugin_menu::{MenuSearch, menu_row};
 use super::routing::{free_bus_name, output_name, output_path_choices, route_name};
+use super::slot_copy::{SlotKind, keyboard};
 use super::slots::{COMPACT_SLOT, Mark, dimmed, empty_slot, level_icon, used_slot};
 use super::{
     Align2, Rect, Route, Sense, SoundApp, Stroke, StrokeKind, Tokens, Track, TrackId, Ui, db_text, fader, json, pan_knob, pan_text, pos2, regular,
@@ -121,6 +122,9 @@ pub(crate) fn send_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, slot: us
                 ui.painter().rect_stroke(mark_r.shrink(0.5), 1.0, Stroke::new(1.5, t.accent), StrokeKind::Inside);
             }
             show_focus(ui.painter(), level_r, &level_resp);
+            if compact {
+                keyboard(app, ui, &level_resp, SlotKind::Send, id, slot, Some(&name));
+            }
             let level_mute = mute_click(&level_resp);
             if level_mute {
                 let _ = app.run("track.mute_send", json!({"track": id.0, "slot": slot}));
@@ -164,10 +168,13 @@ pub(crate) fn send_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, slot: us
         return;
     }
     show_focus(ui.painter(), route_resp.rect, &route_resp);
-    super::send_drag::drag_and_drop(app, ui, &route_resp, r, crate::SendDrag { track: id, slot }, snd.is_some() && !compact);
+    let name = snd.as_ref().map(|send| output_name(app, &send.target));
+    keyboard(app, ui, &route_resp, SlotKind::Send, id, slot, name.as_deref());
+    super::send_drag::drag_and_drop(app, ui, &route_resp, r, crate::SendDrag { track: id, slot }, name.as_deref().filter(|_| !compact));
     let route_resp = if snd.is_some() && !compact {
         let alt = if ui.ctx().os().is_mac() { "⌥" } else { "Alt+" };
         let tip = crate::localized_format!("Click to change or remove the send · drag to move it · {alt}drag to copy it", alt = alt);
+        let tip = format!("{tip}\n{}", crate::localization::text("Alt+C copies · Alt+V pastes"));
         match pre_fader_description {
             Some(description) => route_resp.on_hover_text(format!("{description}\n{tip}")),
             None => route_resp.on_hover_text(tip),

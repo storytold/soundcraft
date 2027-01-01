@@ -72,7 +72,7 @@ fn set_instrument(e: &mut Engine, p: &Value) -> Result<Value> {
         ));
     }
     let plugin = str_param(p, "plugin").ok_or_else(|| bad("mix.instrument", "`plugin` required"))?;
-    let info = super::clap::plugin_info(plugin).ok_or_else(|| bad("mix.instrument", super::clap::no_plugin(plugin)))?;
+    let info = super::clap::plugin_info(plugin).ok_or_else(|| super::clap::unknown_plugin("mix.instrument", plugin))?;
     if !info.is_instrument {
         return Err(bad("mix.instrument", format!("`{plugin}` is not an instrument")));
     }
@@ -171,7 +171,7 @@ fn set_instrument_param(e: &mut Engine, p: &Value) -> Result<Value> {
     }
     let plugin_name = instrument(e, t, id)?.plugin.clone();
     let Some(info) = super::clap::plugin_info(&plugin_name) else {
-        return Err(bad(id, super::clap::no_plugin(&plugin_name)));
+        return Err(super::clap::unknown_plugin(id, &plugin_name));
     };
     let pi = lookup_param(id, info, &param)?;
     // A number (every editor drag tick) is stored without copying the instrument and its state.

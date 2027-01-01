@@ -76,15 +76,17 @@ pub(crate) fn attach(e: &mut Engine, t: TrackId, name: &str, bytes: &[u8], path:
     }
     let info = soundcraft_dsp::plugin_info(SAMPLER).ok_or_else(|| bad(id, "the sampler is not available"))?;
     let ext = Path::new(name).extension().and_then(std::ffi::OsStr::to_str).map(str::to_ascii_lowercase);
-    let (file, buf) = craft_audio::decode(bytes, ext.as_deref()).map_err(|err| EngineError::Io(format!("{name}: {err}")))?;
+    let room = crate::io::remaining_decoded_audio(e.session());
+    let (file, buf) = crate::io::decode_whole(bytes, ext.as_deref(), room).map_err(|err| EngineError::Io(format!("{name}: {err}")))?;
     if buf.frames() == 0 || buf.num_channels() == 0 {
         return Err(EngineError::Io(format!("{name}: no audio")));
     }
     // The file's audio before resampling, which a track preset finds the same file by in a session
     // at another rate (`track_more::file_fingerprint`): kept now, so saving one needn't decode it again.
     let own = super::track_more::file_identity(&buf.channels, buf.sample_rate);
-    let buf = crate::io::at_rate(buf, e.session().sample_rate.hz(), e.src_quality(), MAX_SAMPLE_VALUES)
-        .map_err(|r| EngineError::Io(format!("{name}: {}", r.message("too long for a sample (ten minutes of 192 kHz stereo at most)"))))?;
+    let (limit, why) = crate::io::limit_within(room, MAX_SAMPLE_VALUES, "too long for a sample (ten minutes of 192 kHz stereo at most)");
+    let buf = crate::io::at_rate(buf, e.session().sample_rate.hz(), e.src_quality(), limit)
+        .map_err(|r| EngineError::Io(format!("{name}: {}", r.message(why))))?;
     let channels = buf.num_channels();
     let s = e.session_mut();
     let src = crate::io::add_source(s, name, buf, path, soundcraft_model::FileFormat::of(&file));
@@ -632,6 +634,30 @@ mod tests {
         let r = b.execute("track.load_preset", &json!({"path": preset, "tracks": [fresh.0]})).unwrap();
         let sample = |e: &Engine, t: TrackId| e.session().track(t).unwrap().instrument.as_ref().and_then(|i| i.sample);
         assert!(sample(&b, fresh).is_some() && sample(&b, fresh) == sample(&b, u), "the same file at another rate is found: {r}");
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    /// An opened backup has no file of its own, but its sampler's audio is still known by its file.
+    #[test]
+    fn a_preset_from_a_backup_keeps_the_file_identity() {
+        let d = dir("preset-backup");
+        let (wav, song) = (d.join("tone.wav"), d.join("Song.scraft"));
+        tone_wav(&wav, 440.0, 44_100, 0.5, 1);
+        let mut e = Engine::default();
+        e.execute("track.new", &json!({"kind": "midi"})).unwrap();
+        let t = e.session().tracks[0].id;
+        e.execute("mix.sampler_load", &json!({"track": t.0, "path": wav})).unwrap();
+        for _ in 0..2 {
+            e.execute("session.save_as", &json!({"path": song, "replace": true})).unwrap();
+            e.execute("track.new", &json!({})).unwrap();
+        }
+        let mut b = Engine::default();
+        b.execute("session.open", &json!({"path": d.join("Backups/Song backup 1.scraft")})).unwrap();
+        assert!(b.path.is_none());
+        let preset = d.join("seq.json");
+        b.execute("track.save_preset", &json!({"path": preset, "track": t.0})).unwrap();
+        let saved: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&preset).unwrap()).unwrap();
+        assert!(saved["sample"].get("file").is_some(), "{saved}");
         let _ = std::fs::remove_dir_all(d);
     }
 

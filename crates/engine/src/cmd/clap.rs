@@ -36,10 +36,61 @@ pub fn plugin_info(id: &str) -> Option<&'static PluginInfo> {
         .or_else(|| soundcraft_au_host::plugin_info(id))
 }
 
+/// The name of a hosted plugin that is kept switched off because an earlier run ended inside it.
+pub(crate) fn held_name(id: &str) -> Option<String> {
+    soundcraft_clap_host::held_name(id).or_else(|| soundcraft_vst3_host::held_name(id)).or_else(|| soundcraft_au_host::held_name(id))
+}
+
+/// The error for a plugin [`plugin_info`] doesn't know: kept switched off, else what [`no_plugin`] says.
+pub(super) fn unknown_plugin(cmd: &str, id: &str) -> crate::EngineError {
+    held_error(cmd, id).unwrap_or_else(|| super::bad(cmd, no_plugin(id)))
+}
+
+pub(super) fn held_error(cmd: &str, id: &str) -> Option<crate::EngineError> {
+    let name = held_name(id)?;
+    let why = soundcraft_dsp::plugin_activity::HELD_REASON;
+    Some(super::bad(cmd, format!("`{name}` isn't loaded: {why} (plugins.load_again loads it)")))
+}
+
+/// The names of the plugins in `s` that are kept switched off, each with its track, so that whoever renders it can say
+/// what is missing.
+pub(crate) fn held_by_track(s: &soundcraft_model::Session) -> Vec<(soundcraft_model::TrackId, String)> {
+    s.tracks.iter().flat_map(|t| held_heard(t).into_iter().map(|(name, _)| (t.id, name))).collect()
+}
+
+/// `s` without the plugins that are switched off now, each slot left empty.
+pub(crate) fn without_held(mut s: std::sync::Arc<soundcraft_model::Session>) -> std::sync::Arc<soundcraft_model::Session> {
+    let held = |i: &Option<soundcraft_model::Insert>| i.as_ref().is_some_and(|i| held_name(&i.plugin).is_some());
+    if s.tracks.iter().any(|t| held(&t.instrument) || t.mixer.inserts.iter().any(held)) {
+        for t in &mut std::sync::Arc::make_mut(&mut s).tracks {
+            for slot in t.mixer.inserts.iter_mut().chain([&mut t.instrument]).filter(|i| held(i)) {
+                *slot = None;
+            }
+        }
+    }
+    s
+}
+
+/// The switched-off plugins `t` would be heard through, and whether each is its instrument. Not those of an inactive
+/// track, or an insert that is bypassed or inactive itself: they would add nothing if they were loaded.
+pub(crate) fn held_heard(t: &soundcraft_model::Track) -> Vec<(String, bool)> {
+    let inserts = t.mixer.inserts.iter().flatten().filter(|i| i.active && !i.bypass).map(|i| (i, false));
+    let all = t.instrument.iter().map(|i| (i, true)).chain(inserts).filter(|_| !t.inactive);
+    all.filter_map(|(i, instrument)| Some((held_name(&i.plugin)?, instrument))).collect()
+}
+
+/// The name of the switched-off plugin whose setting `param` automates on `t`. The value it stands at isn't known,
+/// so a command that writes current values leaves its lanes as they are.
+pub(crate) fn held_lane(t: &soundcraft_model::Track, param: &soundcraft_model::AutoParam) -> Option<String> {
+    use soundcraft_model::TrackPlugins as _;
+    let soundcraft_model::AutoParam::Plugin { slot, .. } = param else { return None };
+    held_name(&t.plugin_at(*slot)?.plugin)
+}
+
 /// Whether the plugin makes stereo from a mono input: the built-in reverbs, or a hosted CLAP or
 /// VST3 plugin that takes mono in with stereo out. Audio Units aren't asked.
 pub fn mono_to_stereo(id: &str) -> bool {
-    matches!(id, "room_reverb" | "plate_reverb") || soundcraft_clap_host::mono_to_stereo(id) || soundcraft_vst3_host::mono_to_stereo(id)
+    matches!(id, "room_reverb" | "plate_reverb" | "ir_reverb") || soundcraft_clap_host::mono_to_stereo(id) || soundcraft_vst3_host::mono_to_stereo(id)
 }
 
 /// Test harness: hosted-plugin scans read only `CLAP_PATH`/`VST3_PATH` and added folders, never
