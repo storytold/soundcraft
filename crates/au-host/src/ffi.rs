@@ -12,6 +12,8 @@ use std::ffi::{CStr, OsStr, c_char, c_void};
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
+mod extension;
+
 type OSStatus = i32;
 type AudioComponent = *mut c_void;
 type AudioUnit = *mut c_void;
@@ -585,7 +587,7 @@ fn component_query(ty: u32, apple_only: Option<&OsStr>) -> AudioComponentDescrip
     AudioComponentDescription { component_type: ty, component_manufacturer: manufacturer, ..Default::default() }
 }
 
-/// Every synchronous component of type `ty` admitted by the process's discovery policy.
+/// Every component of type `ty` admitted by the process's discovery policy.
 pub fn components(ty: u32) -> Vec<RawComponent> {
     let apple_only = std::env::var_os("SOUNDCRAFT_AU_APPLE_ONLY");
     let desc = component_query(ty, apple_only.as_deref());
@@ -610,11 +612,7 @@ pub fn components(ty: u32) -> Vec<RawComponent> {
         };
         let full = if ns == 0 { cf_string(name) } else { String::new() };
         release(name);
-        if ds != 0
-            || d.component_type != ty
-            || (desc.component_manufacturer != 0 && d.component_manufacturer != desc.component_manufacturer)
-            || d.component_flags & K_AUDIO_COMPONENT_FLAG_REQUIRES_ASYNC != 0
-        {
+        if ds != 0 || d.component_type != ty || (desc.component_manufacturer != 0 && d.component_manufacturer != desc.component_manufacturer) {
             continue;
         }
         out.push(RawComponent { ty, subtype: d.component_sub_type, manufacturer: d.component_manufacturer, name: full, version });
@@ -735,15 +733,18 @@ impl Instance {
         }
         let mut d = AudioComponentDescription::default();
         // SAFETY: `comp` is a live component; `d` is a local of the right type.
-        if unsafe { AudioComponentGetDescription(comp, &mut d) } == 0 && d.component_flags & K_AUDIO_COMPONENT_FLAG_REQUIRES_ASYNC != 0 {
-            return Err("requires asynchronous instantiation (not supported)".into());
-        }
-        let mut unit: AudioUnit = ptr::null_mut();
-        // SAFETY: `comp` is a live component; `unit` receives the new instance.
-        let st = unsafe { AudioComponentInstanceNew(comp, &mut unit) };
-        if st != 0 || unit.is_null() {
-            return Err(format!("AudioComponentInstanceNew failed ({st})"));
-        }
+        let extension = unsafe { AudioComponentGetDescription(comp, &mut d) } == 0 && d.component_flags & K_AUDIO_COMPONENT_FLAG_REQUIRES_ASYNC != 0;
+        let unit = if extension {
+            extension::load(comp, extension::PATIENCE)?
+        } else {
+            let mut unit: AudioUnit = ptr::null_mut();
+            // SAFETY: `comp` is a live component; `unit` receives the new instance.
+            let st = unsafe { AudioComponentInstanceNew(comp, &mut unit) };
+            if st != 0 || unit.is_null() {
+                return Err(format!("AudioComponentInstanceNew failed ({st})"));
+            }
+            unit
+        };
         let input = Box::into_raw(Box::new(InputState { bufs: Vec::new(), frames: 0 }));
         let time = Box::into_raw(Box::new(HostTime::new()));
         let empty = AudioBuffer { number_channels: 1, data_byte_size: 0, data: ptr::null_mut() };

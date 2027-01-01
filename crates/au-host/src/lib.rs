@@ -1,4 +1,4 @@
-//! SoundCraft's Audio Unit (AUv2, macOS) plugin host.
+//! SoundCraft's Audio Unit (macOS) plugin host.
 //!
 //! Lists the effect (`aufx`), music effect (`aumf`) and instrument (`aumu`) Audio Units
 //! registered with the system's component manager and exposes each one as a
@@ -13,8 +13,12 @@
 //! `unsafe` is denied crate-wide and allowed only in the private `ffi` module (hand-written
 //! AudioToolbox / CoreFoundation declarations). The public API is safe, returns
 //! `Result`/`Option` and never panics. Limits of in-process hosting: an Audio Unit that itself
-//! crashes takes the process down with it. Components that require asynchronous instantiation
-//! (out-of-process AUv3 extensions) are not listed.
+//! crashes takes the process down with it.
+//!
+//! AUv3 app extensions, as the Mac App Store has them, run in a process of their own and are loaded
+//! asynchronously; creating one here waits for it, for a limited time. macOS hands it over on the main
+//! thread: that thread runs its run loop while it waits, and another thread only gets the unit while
+//! the main thread's run loop is running.
 //!
 //! `PluginInfo` must be `&'static`: the registry leaks exactly one `PluginInfo` (with its param
 //! table) per plugin *type* the first time that type is instantiated, and caches it.
@@ -37,7 +41,7 @@
 //! without a view has no editor (the host shows its generic controls). An Objective-C exception
 //! thrown by a view aborts the process, like a crash inside any hosted plugin.
 //!
-//! Not hosted yet: AUv3 view controllers (AUv3 extensions are not loaded), sidechain/extra
+//! Not hosted yet: AUv3 view controllers (such a unit has the generic controls), sidechain/extra
 //! buses, and parameters outside the global scope.
 //!
 //! Off macOS (and on `wasm32`) the crate compiles to stubs: scans are empty and nothing can be

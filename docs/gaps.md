@@ -361,7 +361,7 @@ launch #142; Linux #45, #107.
 - **Not checked:** macOS on Intel, and plugin windows.
 - **Missing:** Embedded CLAP
   GUIs on macOS (#485). VST3 and embedded CLAP editors are hosted on Windows and Linux/X11. (AU
-  Cocoa views are hosted since #501; AUv3 view controllers wait for AUv3 loading.)
+  Cocoa views are hosted since #501; AUv3 extensions load, without their own view controllers.)
 - **Estimate:** ≈ 4–9 h (embedded CLAP on macOS).
 
 ### G-06. Memory-bound media

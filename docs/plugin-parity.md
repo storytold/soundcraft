@@ -48,7 +48,7 @@ User report #152: a saved instrument level does not reach the bounce.
 | Create/destroy off the audio thread | ✅ | ✅ | |
 | Editors: CLAP | — | 🟡 floating windows; embedded editors on Windows and Linux/X11 (verified with Graillon and Surge XT Effects); on Windows the window is resizable when the plugin `can_resize` (`adjust_size`/`set_size`; unit-tested, not yet resized by hand) | Embedded on macOS missing (#485) |
 | Editors: VST3 | — | ✅ macOS (verified with a commercial pitch editor), Windows (verified with a free JUCE compressor) and Linux/X11 through XWayland on Wayland (verified with Graillon and Surge XT Effects); on macOS and Windows, resizable views (`canResize`) get a resizable window, user resizes negotiated through `checkSizeConstraint`/`onSize` (fixture-tested; not yet resized by hand with a commercial plugin) | Resizing on Linux/X11; content scaling (`IPlugViewContentScaleSupport`) |
-| Editors: AU | — | 🟡 Cocoa views (AUv2) in a host window, verified with the Apple units that have one | AUv3 view controllers not hosted (AUv3 extensions are not loaded yet) |
+| Editors: AU | — | 🟡 Cocoa views (AUv2) in a host window, verified with the Apple units that have one | AUv3 view controllers not hosted (AUv3 extensions show the generic controls) |
 | Multiple editor pages | ✅ | 🟡 | #6 |
 | macOS hardened-runtime entitlement for third-party code | ✅ | ✅ since 0.21.0 (third-party VST3, AU and CLAP checked in the signed build) | [Check](gaps.md#g-05-plugin-hosting-on-macos) (#153, #149) |
 | Sidechain / key input | ✅ | ❌ | All three hosts |
