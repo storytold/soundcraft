@@ -125,23 +125,24 @@ fn tab_reaches_the_tap_key_and_its_focus_ring_shows() {
     let mut r = Rig::new();
     let at = r.tap_key();
     let focus_rects = |r: &Rig| {
-        fn walk(shape: &Shape, ink: egui::Color32, at: Pos2, out: &mut Vec<Rect>) {
+        fn walk(shape: &Shape, at: Pos2, out: &mut Vec<Rect>) {
             match shape {
                 Shape::Vec(shapes) => {
                     for s in shapes {
-                        walk(s, ink, at, out);
+                        walk(s, at, out);
                     }
                 }
-                Shape::Rect(rect) if rect.stroke.color == ink && rect.stroke.width > 0.0 && rect.rect.contains(at) && rect.rect.width() < 80.0 => {
+                Shape::Rect(rect)
+                    if rect.fill == egui::Color32::TRANSPARENT && rect.stroke.width > 0.0 && rect.rect.contains(at) && rect.rect.width() < 80.0 =>
+                {
                     out.push(rect.rect);
                 }
                 _ => {}
             }
         }
-        let ink = soundcraft_ui_egui::theme::Tokens::current().accent;
         let mut out = Vec::new();
         for c in &r.shapes {
-            walk(&c.shape, ink, at, &mut out);
+            walk(&c.shape, at, &mut out);
         }
         out
     };
@@ -157,11 +158,9 @@ fn tab_reaches_the_tap_key_and_its_focus_ring_shows() {
     }
     assert!(focused_on_tap(&r), "Tab never reached the Tap key");
     let rings = focus_rects(&r);
-    assert_eq!(rings.len(), 1, "expected only one focus ring on Tap, got {rings:?}");
-    assert!(
-        (rings[0].width() - 33.0).abs() <= 1.0 && (rings[0].height() - 21.0).abs() <= 1.0,
-        "focus ring should wrap the 31x19 Tap face, got {rings:?}"
-    );
+    // One ring of two strokes, on the 29x14 face and not around the larger area that takes a press.
+    assert_eq!(rings.len(), 2, "expected only one focus ring on Tap, got {rings:?}");
+    assert!(rings.iter().all(|ring| ring.width() <= 29.5 && ring.height() <= 14.5), "stray focus ring outside the Tap face: {rings:?}");
 }
 
 #[test]

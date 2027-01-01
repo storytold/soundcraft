@@ -313,6 +313,9 @@ fn first_attached<P: Copy, V>(
     Err(last)
 }
 
+/// An editor that was built: the attached view, its frame, its host window, and whether that window is still open.
+type BuiltEditor = (ComPtr<sb::IPlugView>, ComWrapper<PlugFrame>, window::HostWindow, bool);
+
 #[derive(Default)]
 pub(super) struct EditorInner {
     /// `None` once the instance is gone.
@@ -328,11 +331,29 @@ pub(super) struct EditorInner {
     /// Queued `component ↔ controller` messages (`IConnectionPoint` proxies, drained per frame
     /// on the main thread so a sender never runs its peer's `notify` on its own thread — #1358).
     pub(super) conn: Option<(ComWrapper<ConnProxy>, ComWrapper<ConnProxy>)>,
-    /// The editor was closed while the view was inside a call negotiating a user resize: it is
-    /// torn down once that call returns (by the next `idle`).
+    /// The editor is closed, but its view is still there, or on its way out: it was closed from
+    /// inside a call into the plugin (see `calls`, `ViewSizer::negotiating_here`), and is torn down
+    /// once that returned, or it is being torn down right now.
     pub(super) closing: bool,
+    /// `close` was called since the last teardown began: from inside that, `closing` doesn't tell.
+    pub(super) close_asked: bool,
     /// The controller gave no view when the editor was last asked to open: the plugin has none.
     pub(super) viewless: bool,
+    /// Calls into the plugin that run on the main thread without the lock, possibly nested: opening
+    /// the editor, what `idle` serves, queued messages, a capture drawing the window, the view's `removed`. Meanwhile
+    /// a close is deferred, a dropped instance waits ([`EditorLink::busy`]) and a window let go of is
+    /// kept in `retired`, so the plugin, its view and the window's handle stay valid for them.
+    pub(super) calls: u32,
+    /// `open` is building the editor, which isn't in `view`, `frame` and `window` yet: a close
+    /// meanwhile is noted in `closing`, and nothing opens a second one.
+    pub(super) opening: bool,
+    /// `idle` is serving the plugin: one from inside that does nothing.
+    pub(super) idling: bool,
+    /// Queued messages are being delivered: a delivery from inside that leaves them queued, or the
+    /// newer ones would overtake those not delivered yet.
+    pub(super) delivering: bool,
+    /// Host windows let go of during such a call: closed once the last one returned.
+    pub(super) retired: Vec<window::HostWindow>,
     /// The plugin's name, for the note that its view is being taken away.
     pub(super) name: String,
 }
@@ -340,17 +361,51 @@ pub(super) struct EditorInner {
 /// The link between an instance and its editor and state handles. The instance may process on
 /// the audio thread while the editor (the edit controller's `IPlugView`) is driven and the state
 /// read from the main thread, which is VST3's own threading model (controller, views and
-/// `getState` on the UI thread). All such calls happen under this lock, and the instance closes
-/// the view and drops its references to the plugin under the same lock before it
-/// terminates, so a handle never calls into a dead plugin.
+/// `getState` on the UI thread). All such calls happen under this lock or are counted in `calls`,
+/// and the instance closes the view and drops its references to the plugin under the same lock, with no such call going on, before it terminates, so a handle never calls into a dead
+/// plugin. Calls in which a plugin may run an event loop of its own (a dialog it opens, say) are
+/// counted rather than made under the lock: that loop can get back here on the same thread, which
+/// would then wait for itself for ever.
 #[derive(Default)]
 pub(crate) struct EditorLink {
     pub(super) inner: Mutex<EditorInner>,
+    /// Signalled when the last call without the lock returned (`calls` back to 0).
+    pub(super) returned: std::sync::Condvar,
 }
 
 impl EditorLink {
     fn lock(&self) -> std::sync::MutexGuard<'_, EditorInner> {
         self.inner.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The lock, once no call into the plugin is going on without it: for other threads, whose own
+    /// calls must not run beside those. The main thread is inside such a call when there is one.
+    fn lock_between_calls(&self) -> std::sync::MutexGuard<'_, EditorInner> {
+        let mut g = self.lock();
+        if !window::on_main_thread() {
+            while g.calls > 0 {
+                g = self.returned.wait(g).unwrap_or_else(PoisonError::into_inner);
+            }
+        }
+        g
+    }
+
+    /// Ends a call counted in `calls`: after the last one, what had to wait for it is done.
+    fn call_returned<'a>(&'a self, mut g: std::sync::MutexGuard<'a, EditorInner>) {
+        g.calls -= 1;
+        if g.calls > 0 {
+            return;
+        }
+        let retired = std::mem::take(&mut g.retired);
+        if g.closing {
+            // (tears it down now, unless this is also inside a user resize)
+            g = self.close_view(g);
+        }
+        drop(g);
+        for w in retired {
+            w.close();
+        }
+        self.returned.notify_all();
     }
 
     pub(super) fn has_controller(&self) -> bool {
@@ -420,14 +475,20 @@ impl EditorLink {
         Ok(out)
     }
 
-    /// Opens (or raises) the editor in a host window. `plugin` is the plugin's own name, for the crash
+    /// Opens (or raises) the editor in a host window. `name` is the plugin's own name, for the crash
     /// note: `title` can name a track, which that note may not keep. Main thread only.
-    pub fn open(&self, plugin: &str, title: &str) -> Result<(), String> {
+    ///
+    /// The plugin builds its editor without the lock: it may run a nested event loop meanwhile (a
+    /// licence dialog, say) that closes the editor, drops the instance or serves the link.
+    pub fn open(&self, name: &str, title: &str) -> Result<(), String> {
         if !window::on_main_thread() {
             return Err("plugin editors must be opened on the main thread".into());
         }
         let mut g = self.lock();
-        g.name = plugin.to_owned();
+        if g.opening {
+            return Err("the editor is still opening".into());
+        }
+        g.name = name.to_owned();
         if g.window.as_ref().is_some_and(|w| w.is_open()) && !g.closing {
             if let Some(w) = &g.window {
                 w.raise();
@@ -436,23 +497,63 @@ impl EditorLink {
         }
         // A close still pending, or the user closed the window: start over.
         if g.closing || g.window.is_some() {
-            EditorLink::close_view(&mut g);
-            if g.closing {
+            g = self.close_view(g);
+            // (`opening`: the close may have run an event loop that got here)
+            if g.closing || g.opening || g.window.is_some() {
                 return Err("the editor is still closing".into());
             }
+            if g.close_asked {
+                return Err("the editor was closed while it opened".into());
+            }
         }
-        let view = EditorLink::create_view(g.controller.as_ref());
-        g.viewless = view.is_err() && g.controller.is_some();
+        let controller = g.controller.clone();
+        g.opening = true;
+        g.calls += 1;
+        drop(g);
+        let built = self.build(controller.as_ref(), title);
+        drop(controller);
+        let mut g = self.lock();
+        g.opening = false;
+        let result = match built {
+            Ok((view, frame, win, opened)) => {
+                // Closed or dropped while it opened: torn down now, the plugin's calls having returned.
+                if !opened || g.controller.is_none() {
+                    g.closing = true;
+                }
+                if g.closing {
+                    frame.sizer.set_view(None, false);
+                }
+                g.view = Some(view);
+                g.frame = Some(frame);
+                g.window = Some(win);
+                if g.closing { Err("the editor was closed while it opened".into()) } else { Ok(()) }
+            }
+            Err(e) => {
+                // There is nothing to close.
+                g.closing = false;
+                Err(e)
+            }
+        };
+        self.call_returned(g);
+        result
+    }
+
+    /// Creates the view and attaches it to a new host window, which it shows: of the first type the
+    /// view attaches to, in the order `platform_types` gives. Part of `open`, which counts it in `calls`.
+    fn build(&self, controller: Option<&ComPtr<sv::IEditController>>, title: &str) -> Result<BuiltEditor, String> {
+        let view = EditorLink::create_view(controller);
+        {
+            let mut g = self.lock();
+            g.viewless = view.is_err() && g.controller.is_some();
+        }
         let view = view?;
         let platforms = EditorLink::supported_platforms(&view, true)?;
-        let controller = g.controller.clone();
-        let g = &mut *g;
-        // The first window type the view attaches to, in the order `platform_types` gives.
+        let mut built = None;
         first_attached(
             &platforms,
             view,
             |p| {
-                let v = EditorLink::create_view(controller.as_ref())?;
+                let v = EditorLink::create_view(controller)?;
                 // SAFETY: valid view; `p` is a static NUL-terminated string.
                 if unsafe { v.isPlatformTypeSupported(p) } != sb::kResultTrue {
                     return Err("the editor does not support this platform's windows".into());
@@ -460,19 +561,28 @@ impl EditorLink {
                 Ok(v)
             },
             // Another type to try after this one: a Wayland window without a title bar gives way.
-            |view, p| EditorLink::attach(g, view, p, title, platforms.last().is_some_and(|&l| l != p)),
-        )
+            |view, p| match self.attach(view, p, title, platforms.last().is_some_and(|&l| l != p), &mut built) {
+                // Closed or dropped while the plugin refused: no other window for it.
+                Attempt::Refused(_) if self.lock().closing => Attempt::Stop("the editor was closed while it opened".into()),
+                a => a,
+            },
+        )?;
+        built.ok_or_else(|| "the editor could not attach to its window".into())
     }
 
     /// Opens a host window of type `platform`, at the size `view` asks for, and attaches `view`
     /// to it. The size is read from each view, since a fresh one may want another.
     /// `fallback`: another window type follows, so a window without a title bar is refused.
+    /// The editor goes to `built`. Its last value tells whether the window is still open: the user may
+    /// have closed it while `attached` ran (a plugin pumping a nested event loop), and then the view
+    /// stays away from resizes.
     fn attach(
-        g: &mut EditorInner,
+        &self,
         view: ComPtr<sb::IPlugView>,
         platform: *const std::ffi::c_char,
         title: &str,
         fallback: bool,
+        built: &mut Option<BuiltEditor>,
     ) -> Attempt<ComPtr<sb::IPlugView>> {
         let mut r = sb::ViewRect { left: 0, top: 0, right: 400, bottom: 300 };
         // SAFETY: valid view; `r` is writable. On failure the default size stays.
@@ -515,45 +625,44 @@ impl EditorLink {
         // The resize border first: the frame change it causes is not a user resize (the sizer
         // negotiates only once it has the view).
         win.set_resizable(resizable);
-        // The user may have closed the window while `attached` ran (a plugin pumping a nested
-        // event loop): the view stays away from resizes and the editor is torn down now, the
-        // plugin's call having returned.
         let opened = sizer.attach_view(view.clone(), resizable);
-        g.view = Some(view);
-        g.frame = Some(frame);
-        g.window = Some(win);
-        if !opened {
-            EditorLink::teardown(g);
-            return Attempt::Stop("the editor was closed while it opened".into());
-        }
         // Shows the window; on Wayland, its commit places the view's new subsurface.
-        if let Some(w) = &g.window {
-            w.raise();
+        if opened && !self.lock().closing {
+            win.raise();
         }
+        *built = Some((view, frame, win, opened));
         Attempt::Open
     }
 
-    /// Closes the editor: tears the view down, or, when this thread is inside a call into the
-    /// view negotiating a user resize (a plugin pumping a nested event loop in
-    /// `checkSizeConstraint`), takes the view away from resizes now and leaves `removed` to
-    /// `idle`, once that call returned.
-    fn close_view(g: &mut EditorInner) {
-        if let Some(f) = g.frame.as_ref().filter(|f| f.sizer.negotiating_here()) {
-            f.sizer.set_view(None, false);
+    /// Closes the editor: tears the view down, or, when this thread is inside a call into the plugin
+    /// (a plugin running a nested event loop there), takes the view away from resizes now and leaves
+    /// `removed` until that call returned: to `call_returned`, or after a user resize to `idle`.
+    fn close_view<'a>(&'a self, mut g: std::sync::MutexGuard<'a, EditorInner>) -> std::sync::MutexGuard<'a, EditorInner> {
+        if g.calls > 0 || g.frame.as_ref().is_some_and(|f| f.sizer.negotiating_here()) {
+            if let Some(f) = &g.frame {
+                f.sizer.set_view(None, false);
+            }
             g.closing = true;
-            return;
+            return g;
         }
-        EditorLink::teardown(g);
+        self.teardown(g)
     }
 
-    fn teardown(g: &mut EditorInner) {
+    /// Removes the view and closes its host window, without the lock (see `EditorInner::calls`).
+    /// Until that is done the editor counts as closing, so nothing opens another one meanwhile.
+    fn teardown<'a>(&'a self, mut g: std::sync::MutexGuard<'a, EditorInner>) -> std::sync::MutexGuard<'a, EditorInner> {
         let _activity = g.view.is_some().then(|| note(crate::FORMAT, &g.name, Action::CloseWindow));
-        g.closing = false;
+        let (view, frame, window) = (g.view.take(), g.frame.take(), g.window.take());
+        g.closing = true;
+        g.close_asked = false;
+        let in_use = g.calls > 0;
+        g.calls += 1;
+        drop(g);
         // No more user resizes reach the view once it is being removed.
-        if let Some(f) = &g.frame {
+        if let Some(f) = &frame {
             f.sizer.set_view(None, false);
         }
-        if let Some(view) = g.view.take() {
+        if let Some(view) = view {
             // SAFETY: valid, attached view; main thread (callers check). `removed` before the
             // window goes, and the frame is detached before it is released.
             unsafe {
@@ -564,15 +673,29 @@ impl EditorLink {
         // Release the view's run-loop handlers even if the plugin still holds the frame, and cut
         // it off from the window that goes next.
         #[cfg(all(unix, not(target_os = "macos")))]
-        if let Some(f) = &g.frame {
+        if let Some(f) = &frame {
             f.run_loop.clear();
             #[cfg(target_os = "linux")]
             f.set_wayland(None, (0, 0));
         }
-        g.frame = None;
-        if let Some(w) = g.window.take() {
-            w.close();
+        drop(frame);
+        // Unless a call that is still going on uses the window: then it goes once that returned.
+        let mut kept = None;
+        if let Some(w) = window {
+            if in_use {
+                kept = Some(w);
+            } else {
+                w.close();
+            }
         }
+        let mut g = self.lock();
+        g.retired.extend(kept);
+        g.closing = false;
+        g.calls -= 1;
+        if g.calls == 0 {
+            self.returned.notify_all();
+        }
+        g
     }
 
     /// Hands a host-set value to the controller before a state save (`setParamNormalized`,
@@ -581,7 +704,7 @@ impl EditorLink {
         if !n.is_finite() {
             return;
         }
-        let g = self.lock();
+        let g = self.lock_between_calls();
         if let Some(c) = &g.controller {
             // SAFETY: valid controller (the instance clears it under this lock before it terminates).
             unsafe { c.setParamNormalized(id, n.clamp(0.0, 1.0)) };
@@ -591,7 +714,7 @@ impl EditorLink {
     /// The component state plus the controller state, in SoundCraft's container (see
     /// `STATE_MAGIC`). `None` when the component refuses `getState` or the instance is gone.
     pub fn save_state(&self) -> Option<Vec<u8>> {
-        let g = self.lock();
+        let g = self.lock_between_calls();
         let component = g.component.as_ref()?;
         // SAFETY: valid component (the instance clears it under this lock before it terminates);
         // the stream lives in `read_state` for the whole call.
@@ -615,7 +738,8 @@ impl EditorLink {
         if window::on_main_thread() {
             let mut g = self.lock();
             g.viewless = false;
-            EditorLink::close_view(&mut g);
+            g.close_asked = true;
+            drop(self.close_view(g));
         }
     }
 
@@ -631,6 +755,40 @@ impl EditorLink {
         }
     }
 
+    /// The open editor window's pixels (RGBA, top row first). Main thread only.
+    pub fn capture(&self) -> Result<(u32, u32, Vec<u8>), String> {
+        self.capture_with(window::capture)
+    }
+
+    /// [`EditorLink::capture`], drawing the window's handle with `draw`.
+    fn capture_with(&self, draw: impl FnOnce(*mut c_void) -> Result<(u32, u32, Vec<u8>), String>) -> Result<(u32, u32, Vec<u8>), String> {
+        if !window::on_main_thread() {
+            return Err("plugin windows are captured on the main thread".into());
+        }
+        let raw = {
+            let mut g = self.lock();
+            let Some(raw) = g.window.as_ref().filter(|w| !g.closing && w.is_open()).map(window::HostWindow::raw) else {
+                return Err("the plugin's window is not open".into());
+            };
+            g.calls += 1;
+            raw
+        };
+        // Not under the link's lock: drawing the window runs its window procedure and the view's
+        // drawing synchronously, and a nested call into the link from there (`close`, `idle`)
+        // would wait for ours. Meanwhile a close is deferred and the host window kept
+        // (`calls`), so `raw` stays our live window, and the plugin isn't terminated.
+        let shot = draw(raw);
+        let g = self.lock();
+        // Open as `is_open` sees it (a close from the title bar meanwhile only hid the window),
+        // with the view attached.
+        let open = !g.closing && g.view.is_some() && g.window.as_ref().is_some_and(window::HostWindow::is_open);
+        self.call_returned(g);
+        if !open {
+            return Err("the plugin's window was closed while it was captured".into());
+        }
+        shot
+    }
+
     /// Hides the editor's window while SoundCraft asks something, or shows it again. Main thread only.
     pub fn set_aside(&self, aside: bool) {
         let g = self.lock();
@@ -643,29 +801,61 @@ impl EditorLink {
 
     /// Main-thread housekeeping: delivers queued `component ↔ controller` messages (#1358)
     /// and tears the view down when the user closed its window.
+    ///
+    /// The plugin is called without the lock, and may run a nested event loop (a dialog it opens)
+    /// that closes the editor, drops the instance or gets here again: the first two wait until this
+    /// returns, and a nested `idle` does nothing.
     pub fn idle(&self) {
         if !window::on_main_thread() {
             return;
         }
-        self.deliver_conn();
-        let mut g = self.lock();
-        if g.closing || g.window.as_ref().is_some_and(|w| !w.is_open()) {
-            EditorLink::close_view(&mut g);
-        } else {
-            if let Some(f) = &g.frame {
-                f.dispatch();
+        {
+            let mut g = self.lock();
+            if g.idling {
+                return;
             }
-            #[cfg(target_os = "linux")]
-            EditorLink::wayland_turn(&g);
+            g.idling = true;
+            g.calls += 1;
         }
+        self.deliver_conn();
+        self.serve();
+        let mut g = self.lock();
+        g.idling = false;
+        self.call_returned(g);
+    }
+
+    /// Serves the open editor, or closes one whose window the user closed. Part of `idle`, which
+    /// counts it in `calls`.
+    fn serve(&self) {
+        let g = self.lock();
+        if g.closing || g.window.as_ref().is_some_and(|w| !w.is_open()) {
+            drop(self.close_view(g));
+            return;
+        }
+        let frame = g.frame.clone();
+        drop(g);
+        if let Some(f) = frame {
+            f.dispatch();
+        }
+        #[cfg(target_os = "linux")]
+        self.wayland_turn();
     }
 
     /// A Wayland window's share of `idle`: passes on keys typed in the window (and the repeats of
     /// a held one).
     #[cfg(target_os = "linux")]
-    fn wayland_turn(g: &EditorInner) {
-        let (Some(win), Some(view)) = (&g.window, &g.view) else { return };
-        for k in win.take_keys() {
+    fn wayland_turn(&self) {
+        // Taken under the lock, but handed over without it: a key can open a dialog of the plugin's.
+        let (keys, view) = {
+            let g = self.lock();
+            let (Some(win), Some(view)) = (&g.window, g.view.clone().filter(|_| !g.closing)) else { return };
+            (win.take_keys(), view)
+        };
+        for k in keys {
+            // (one before it may have closed the editor)
+            if self.lock().closing {
+                return;
+            }
             // SAFETY: valid, attached view; main thread.
             unsafe {
                 if k.down {
@@ -677,15 +867,42 @@ impl EditorLink {
         }
     }
 
+    /// What Program Change drives on each MIDI channel, read again from the controller. `None`
+    /// off the main thread and once the instance is gone.
+    pub fn program_params(&self) -> Option<super::instance::ProgramParams> {
+        if !window::on_main_thread() {
+            return None;
+        }
+        let g = self.lock();
+        // The instance clears the controller under this lock before it terminates.
+        g.controller.as_ref().map(super::instance::program_params_of)
+    }
+
     /// A timer-driven editor's timers, and the paints they ask for, are starved while the transport
     /// keeps the message queue busy (#1447). Main thread only.
+    ///
+    /// Like `idle` without the lock: what is served runs the plugin's code. One from inside `idle`, or
+    /// from inside itself, does nothing.
     pub fn service_window(&self) {
-        let g = self.lock();
-        if !g.closing
-            && let Some(w) = &g.window
-        {
-            w.service();
+        self.service_window_with(window::service);
+    }
+
+    /// [`EditorLink::service_window`], serving the window's handle with `service`.
+    fn service_window_with(&self, service: impl FnOnce(*mut c_void)) {
+        if !window::on_main_thread() {
+            return;
         }
+        let raw = {
+            let mut g = self.lock();
+            let Some(raw) = g.window.as_ref().filter(|_| !g.closing && !g.idling).map(window::HostWindow::raw) else { return };
+            g.idling = true;
+            g.calls += 1;
+            raw
+        };
+        service(raw);
+        let mut g = self.lock();
+        g.idling = false;
+        self.call_returned(g);
     }
 
     /// Gives the handles the processor of a plugin that is set up, or takes it back.
@@ -716,10 +933,22 @@ impl EditorLink {
         if !window::on_main_thread() {
             return;
         }
-        let g = self.lock();
-        if let Some((to_ctrl, to_comp)) = &g.conn {
-            EditorLink::deliver_conn_pair(to_ctrl, to_comp);
-        }
+        let Some((to_ctrl, to_comp)) = ({
+            let mut g = self.lock();
+            let conn = if g.delivering { None } else { g.conn.clone() };
+            if conn.is_some() {
+                g.delivering = true;
+                g.calls += 1;
+            }
+            conn
+        }) else {
+            return;
+        };
+        // Not under the lock: `notify` is plugin code, like all that `idle` serves.
+        EditorLink::deliver_conn_pair(&to_ctrl, &to_comp);
+        let mut g = self.lock();
+        g.delivering = false;
+        self.call_returned(g);
     }
 
     /// One delivery round over a pair of connection proxies.
@@ -734,7 +963,7 @@ impl EditorLink {
 
     /// Normalized → plain through the controller (main thread).
     pub fn to_plain(&self, id: u32, n: f64) -> Option<f64> {
-        let g = self.lock();
+        let g = self.lock_between_calls();
         let c = g.controller.as_ref()?;
         // SAFETY: valid controller.
         let v = unsafe { c.normalizedParamToPlain(id, n.clamp(0.0, 1.0)) };
@@ -743,7 +972,7 @@ impl EditorLink {
 
     /// Plain → normalized through the controller (main thread).
     pub fn to_normalized(&self, id: u32, plain: f64) -> Option<f64> {
-        let g = self.lock();
+        let g = self.lock_between_calls();
         let c = g.controller.as_ref()?;
         if !plain.is_finite() {
             return None;
@@ -823,17 +1052,17 @@ impl EditorLink {
         g.view.is_some() || g.window.is_some()
     }
 
-    /// The instance was dropped, and may have to wait. Whether it must wait for the UI thread to be
-    /// terminated: it was made there, or has its editor there. If so, its handles find it gone from
-    /// now on.
+    /// The instance was dropped on another thread. Whether it must wait for the UI thread to be
+    /// terminated: it was made there, or has its editor there. Either way its handles find it gone
+    /// from now on, so nothing opens an editor of one that is about to be terminated off the UI thread.
     pub(super) fn leave_for_main(&self, made_on_ui: bool) -> bool {
         let mut g = self.lock();
-        let open = g.view.is_some() || g.window.is_some();
+        let open = g.opening || g.view.is_some() || g.window.is_some();
         let wait = made_on_ui || open;
+        g.component = None;
+        g.processor = None;
+        g.controller = None;
         if wait {
-            g.component = None;
-            g.processor = None;
-            g.controller = None;
             g.closing = open;
             if let Some(f) = &g.frame {
                 f.sizer.revoke();
@@ -842,13 +1071,23 @@ impl EditorLink {
         wait
     }
 
-    /// Whether a call into the plugin is still going, so it can't be terminated yet: this thread negotiates
-    /// a resize with its view, or its editor is in use (the plugin can run a nested event loop while its
-    /// view is removed, and that can get here: waiting for the lock would never end).
+    /// The instance was dropped on the main thread. Whether it must wait to be terminated, as the
+    /// drop came from inside a call into the plugin. If so, its handles find it gone from now on.
+    pub(super) fn leave_until_returned(&self) -> bool {
+        // One called under the lock is only found gone once that call returned: marking it now would
+        // wait for that.
+        let locked = matches!(self.inner.try_lock(), Err(std::sync::TryLockError::WouldBlock));
+        locked || (self.busy() && self.leave_for_main(true))
+    }
+
+    /// Whether a call into the plugin is still going, so it can't be terminated yet: one counted in
+    /// `calls`, this thread negotiating a resize with its view, or one under the lock (the plugin can
+    /// run a nested event loop there, and that can get here: waiting for the lock would never end).
     pub(super) fn busy(&self) -> bool {
+        let in_use = |g: &EditorInner| g.calls > 0 || g.frame.as_ref().is_some_and(|f| f.sizer.negotiating_here());
         match self.inner.try_lock() {
-            Ok(g) => g.frame.as_ref().is_some_and(|f| f.sizer.negotiating_here()),
-            Err(std::sync::TryLockError::Poisoned(g)) => g.into_inner().frame.as_ref().is_some_and(|f| f.sizer.negotiating_here()),
+            Ok(g) => in_use(&g),
+            Err(std::sync::TryLockError::Poisoned(g)) => in_use(&g.into_inner()),
             Err(std::sync::TryLockError::WouldBlock) => true,
         }
     }
@@ -893,12 +1132,13 @@ impl EditorLink {
     /// Called by the instance before it terminates: closes the editor and cuts the handles off.
     /// Returns whether plugin objects had to be leaked.
     pub(super) fn kill(&self) -> bool {
-        let mut g = self.lock();
+        // Not under a call into the plugin. (On the main thread such an instance waits: `busy`.)
+        let mut g = self.lock_between_calls();
         let mut leaked = false;
         let mut cut_off = None;
         if g.view.is_some() || g.window.is_some() {
             if window::on_main_thread() {
-                EditorLink::teardown(&mut g);
+                g = self.teardown(g);
             } else {
                 // Window calls are main-thread only; leak the view and window rather than crash.
                 log::warn!("vst3: editor still open while its plugin is destroyed off the main thread");
@@ -1163,5 +1403,634 @@ mod tests {
                 }
             }
         }
+    }
+}
+
+/// The plugin runs an event loop of its own (a dialog, say) in a call from the host, which gets back
+/// into the editor link. Not on macOS, where a unit test never runs on the main thread.
+#[cfg(all(test, not(target_os = "macos")))]
+mod nested_tests {
+    use super::super::{IConnectionPointTrait, IEditControllerTrait};
+    use super::super::{Interface, host::HostContext, tests::create};
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    /// What a plugin does in one of its calls: one step of a nested event loop, once.
+    #[derive(Default)]
+    pub(super) struct Nested(Mutex<Option<Box<dyn FnOnce() + Send>>>);
+
+    impl Nested {
+        fn set(&self, f: impl FnOnce() + Send + 'static) {
+            *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Some(Box::new(f));
+        }
+        fn run(&self) {
+            let f = self.0.lock().unwrap_or_else(PoisonError::into_inner).take();
+            if let Some(f) = f {
+                f();
+            }
+        }
+    }
+
+    /// A plugin view that counts its `removed` calls.
+    #[derive(Default)]
+    pub(super) struct CountingView {
+        pub(super) removed: AtomicUsize,
+        in_attached: Nested,
+        in_removed: Nested,
+        in_check: Nested,
+    }
+
+    impl Class for CountingView {
+        type Interfaces = (sb::IPlugView,);
+    }
+
+    impl IPlugViewTrait for CountingView {
+        unsafe fn isPlatformTypeSupported(&self, _t: sb::FIDString) -> sb::tresult {
+            sb::kResultTrue
+        }
+        unsafe fn attached(&self, _p: *mut c_void, _t: sb::FIDString) -> sb::tresult {
+            self.in_attached.run();
+            sb::kResultOk
+        }
+        unsafe fn removed(&self) -> sb::tresult {
+            self.removed.fetch_add(1, Ordering::Relaxed);
+            self.in_removed.run();
+            sb::kResultOk
+        }
+        unsafe fn onWheel(&self, _d: f32) -> sb::tresult {
+            sb::kResultFalse
+        }
+        unsafe fn onKeyDown(&self, _k: sb::char16, _c: i16, _m: i16) -> sb::tresult {
+            sb::kResultFalse
+        }
+        unsafe fn onKeyUp(&self, _k: sb::char16, _c: i16, _m: i16) -> sb::tresult {
+            sb::kResultFalse
+        }
+        unsafe fn getSize(&self, _s: *mut sb::ViewRect) -> sb::tresult {
+            sb::kResultOk
+        }
+        unsafe fn onSize(&self, _s: *mut sb::ViewRect) -> sb::tresult {
+            sb::kResultOk
+        }
+        unsafe fn onFocus(&self, _s: sb::TBool) -> sb::tresult {
+            sb::kResultOk
+        }
+        unsafe fn setFrame(&self, _f: *mut sb::IPlugFrame) -> sb::tresult {
+            sb::kResultOk
+        }
+        unsafe fn canResize(&self) -> sb::tresult {
+            sb::kResultFalse
+        }
+        unsafe fn checkSizeConstraint(&self, _r: *mut sb::ViewRect) -> sb::tresult {
+            self.in_check.run();
+            sb::kResultOk
+        }
+    }
+
+    /// Runs `f` on a thread named "main" (editor calls are main-thread only, and the link
+    /// checks): `Err` if it doesn't finish in time, rather than hanging the run; a panic in it
+    /// (a failed assertion) carries on as this thread's.
+    pub(super) fn on_main_within(f: impl FnOnce() + Send + 'static) -> Result<(), &'static str> {
+        let (done_tx, done) = std::sync::mpsc::channel();
+        let t = std::thread::Builder::new().name("main".into()).spawn(move || {
+            let _ui = crate::ffi::claim_test_ui_thread();
+            f();
+            let _ = done_tx.send(());
+        });
+        let Ok(t) = t else { return Err("no test thread") };
+        if let Err(std::sync::mpsc::RecvTimeoutError::Timeout) = done.recv_timeout(std::time::Duration::from_secs(10)) {
+            return Err("a call into the plugin deadlocked with a nested one into the editor link");
+        }
+        if let Err(panic) = t.join() {
+            std::panic::resume_unwind(panic);
+        }
+        Ok(())
+    }
+
+    /// A plugin object that runs a nested event loop when it gets a message or its timer.
+    #[derive(Default)]
+    struct Peer {
+        nested: Nested,
+        got: AtomicUsize,
+    }
+
+    #[cfg(windows)]
+    impl Class for Peer {
+        type Interfaces = (sv::IConnectionPoint,);
+    }
+
+    #[cfg(not(windows))]
+    impl Class for Peer {
+        type Interfaces = (sv::IConnectionPoint, sb::Linux::ITimerHandler);
+    }
+
+    #[cfg(not(windows))]
+    impl sb::Linux::ITimerHandlerTrait for Peer {
+        unsafe fn onTimer(&self) {
+            self.nested.run();
+        }
+    }
+
+    impl IConnectionPointTrait for Peer {
+        unsafe fn connect(&self, _other: *mut sv::IConnectionPoint) -> sb::tresult {
+            sb::kResultOk
+        }
+        unsafe fn disconnect(&self, _other: *mut sv::IConnectionPoint) -> sb::tresult {
+            sb::kResultOk
+        }
+        unsafe fn notify(&self, _message: *mut sv::IMessage) -> sb::tresult {
+            self.nested.run();
+            self.got.fetch_add(1, Ordering::Relaxed);
+            sb::kResultOk
+        }
+    }
+
+    /// A link whose view is attached, with a frame but no window (which the tests that need one
+    /// have for real, on Windows).
+    fn link_with(view: &ComWrapper<CountingView>) -> Arc<EditorLink> {
+        let link = Arc::new(EditorLink::default());
+        let sizer = Arc::new(ViewSizer::new(400.0, 300.0));
+        sizer.set_view(view.to_com_ptr::<sb::IPlugView>(), true);
+        {
+            let mut g = link.lock();
+            g.view = view.to_com_ptr::<sb::IPlugView>();
+            g.frame = Some(ComWrapper::new(PlugFrame::new(std::ptr::null_mut(), sizer)));
+        }
+        link
+    }
+
+    /// Closes the editor, serves the link and drops the instance, as a nested event loop may.
+    /// Answers whether the instance waits, and the view's `removed` calls until then.
+    fn close_and_drop(link: &EditorLink, view: &CountingView) -> (bool, usize) {
+        link.close();
+        link.idle();
+        link.deliver_conn();
+        (link.leave_until_returned() && link.busy(), view.removed.load(Ordering::Relaxed))
+    }
+
+    type Found = Arc<Mutex<Option<(bool, usize)>>>;
+
+    fn found(f: &Found) -> Option<(bool, usize)> {
+        *f.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The step above, for a plugin object to run.
+    fn step(link: &Arc<EditorLink>, view: &ComWrapper<CountingView>) -> (Found, impl FnOnce() + Send + 'static) {
+        let seen = Found::default();
+        let (link, view, seeing) = (link.clone(), view.clone(), seen.clone());
+        (seen, move || {
+            let now = close_and_drop(&link, &view);
+            *seeing.lock().unwrap_or_else(PoisonError::into_inner) = Some(now);
+        })
+    }
+
+    /// The editor is gone, its view removed once, and the instance can go.
+    fn assert_gone(link: &EditorLink, view: &CountingView) {
+        assert!(link.lock().view.is_none() && !link.busy(), "the editor isn't gone");
+        link.kill();
+        assert_eq!(view.removed.load(Ordering::Relaxed), 1, "the view wasn't removed exactly once");
+    }
+
+    /// A message between the plugin's two halves may open a dialog: nothing in there waits for the
+    /// delivery, the view goes once it returned, and the messages still arrive one after the other.
+    #[test]
+    fn a_delivered_message_may_close_and_drop_the_plugin() {
+        on_main_within(|| {
+            let view = ComWrapper::new(CountingView::default());
+            let link = link_with(&view);
+            let (to_ctrl, to_comp) = (ComWrapper::new(ConnProxy::default()), ComWrapper::new(ConnProxy::default()));
+            let peer = ComWrapper::new(Peer::default());
+            let host = ComWrapper::new(HostContext::default());
+            let msg = create::<sv::IMessage>(&host, sv::IMessage::IID).expect("IMessage");
+            let to = to_ctrl.to_com_ptr::<sv::IConnectionPoint>().expect("proxy");
+            let end = peer.to_com_ptr::<sv::IConnectionPoint>().expect("peer");
+            // SAFETY: both connection points and the message are valid for the rest of the test.
+            unsafe {
+                assert_eq!(to.connect(end.as_ptr()), sb::kResultOk);
+                assert_eq!(to.notify(msg.as_ptr()), sb::kResultOk);
+                assert_eq!(to.notify(msg.as_ptr()), sb::kResultOk);
+            }
+            link.lock().conn = Some((to_ctrl, to_comp));
+            let (seen, nested) = step(&link, &view);
+            let (during, receiver) = (Arc::new(AtomicUsize::new(usize::MAX)), peer.clone());
+            let counted = during.clone();
+            peer.nested.set(move || {
+                // One sent meanwhile stays behind the second.
+                // SAFETY: as above; the test keeps both.
+                unsafe { to.notify(msg.as_ptr()) };
+                nested();
+                counted.store(receiver.got.load(Ordering::Relaxed), Ordering::Relaxed);
+            });
+            link.idle();
+            assert_eq!(found(&seen), Some((true, 0)), "(the instance waits, views removed meanwhile)");
+            assert_eq!(during.load(Ordering::Relaxed), 0, "a nested delivery overtook the first message");
+            assert_eq!(peer.got.load(Ordering::Relaxed), 3, "messages were lost");
+            // SAFETY: as above.
+            unsafe { end.disconnect(std::ptr::null_mut()) };
+            assert_gone(&link, &view);
+        })
+        .unwrap();
+    }
+
+    /// The same from a timer of the view.
+    #[cfg(not(windows))]
+    #[test]
+    fn a_timer_may_close_and_drop_the_plugin() {
+        on_main_within(|| {
+            let view = ComWrapper::new(CountingView::default());
+            let link = link_with(&view);
+            let peer = ComWrapper::new(Peer::default());
+            let frame = link.lock().frame.clone().expect("frame");
+            assert!(frame.run_loop.add_timer(peer.to_com_ptr::<sb::Linux::ITimerHandler>().expect("timer"), 1));
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            let (seen, nested) = step(&link, &view);
+            peer.nested.set(nested);
+            link.idle();
+            assert_eq!(found(&seen), Some((true, 0)), "(the instance waits, views removed meanwhile)");
+            assert_gone(&link, &view);
+        })
+        .unwrap();
+    }
+
+    /// The same from the view's own `removed`, which isn't called again.
+    #[test]
+    fn a_view_being_removed_may_close_and_drop_the_plugin() {
+        on_main_within(|| {
+            let view = ComWrapper::new(CountingView::default());
+            let link = link_with(&view);
+            let (seen, nested) = step(&link, &view);
+            view.in_removed.set(nested);
+            link.close();
+            assert_eq!(found(&seen), Some((true, 1)), "(the instance waits, `removed` calls)");
+            assert_gone(&link, &view);
+        })
+        .unwrap();
+    }
+
+    /// An edit controller that only makes a view.
+    struct ViewMaker {
+        view: ComWrapper<CountingView>,
+        made: AtomicUsize,
+        in_create: Nested,
+    }
+
+    impl Class for ViewMaker {
+        type Interfaces = (sv::IEditController,);
+    }
+
+    impl sb::IPluginBaseTrait for ViewMaker {
+        unsafe fn initialize(&self, _c: *mut sb::FUnknown) -> sb::tresult {
+            sb::kResultOk
+        }
+        unsafe fn terminate(&self) -> sb::tresult {
+            sb::kResultOk
+        }
+    }
+
+    impl IEditControllerTrait for ViewMaker {
+        unsafe fn setComponentState(&self, _s: *mut sb::IBStream) -> sb::tresult {
+            sb::kNotImplemented
+        }
+        unsafe fn setState(&self, _s: *mut sb::IBStream) -> sb::tresult {
+            sb::kNotImplemented
+        }
+        unsafe fn getState(&self, _s: *mut sb::IBStream) -> sb::tresult {
+            sb::kNotImplemented
+        }
+        unsafe fn getParameterCount(&self) -> sb::int32 {
+            0
+        }
+        unsafe fn getParameterInfo(&self, _i: sb::int32, _info: *mut sv::ParameterInfo) -> sb::tresult {
+            sb::kInvalidArgument
+        }
+        unsafe fn getParamStringByValue(&self, _id: sv::ParamID, _v: sv::ParamValue, _s: *mut sv::String128) -> sb::tresult {
+            sb::kNotImplemented
+        }
+        unsafe fn getParamValueByString(&self, _id: sv::ParamID, _s: *mut sv::TChar, _v: *mut sv::ParamValue) -> sb::tresult {
+            sb::kNotImplemented
+        }
+        unsafe fn normalizedParamToPlain(&self, _id: sv::ParamID, v: sv::ParamValue) -> sv::ParamValue {
+            v
+        }
+        unsafe fn plainParamToNormalized(&self, _id: sv::ParamID, v: sv::ParamValue) -> sv::ParamValue {
+            v
+        }
+        unsafe fn getParamNormalized(&self, _id: sv::ParamID) -> sv::ParamValue {
+            0.0
+        }
+        unsafe fn setParamNormalized(&self, _id: sv::ParamID, _v: sv::ParamValue) -> sb::tresult {
+            sb::kResultOk
+        }
+        unsafe fn setComponentHandler(&self, _h: *mut sv::IComponentHandler) -> sb::tresult {
+            sb::kResultOk
+        }
+        unsafe fn createView(&self, _name: sb::FIDString) -> *mut sb::IPlugView {
+            self.made.fetch_add(1, Ordering::Relaxed);
+            self.in_create.run();
+            self.view.to_com_ptr::<sb::IPlugView>().map_or(std::ptr::null_mut(), ComPtr::into_raw)
+        }
+    }
+
+    /// A plugin may show a dialog while its editor opens, whose event loop closes the editor, serves
+    /// the link, opens it again and drops the instance. None of it waits, no second view is made, and
+    /// one that was attached is removed once, after `open`'s calls returned. (`attached` is only
+    /// reached where the test has a display.)
+    #[test]
+    fn opening_may_close_and_drop_the_plugin() {
+        on_main_within(|| {
+            for while_attaching in [false, true] {
+                let view = ComWrapper::new(CountingView::default());
+                let maker = ComWrapper::new(ViewMaker { view: view.clone(), made: AtomicUsize::new(0), in_create: Nested::default() });
+                let link = Arc::new(EditorLink::default());
+                link.lock().controller = maker.to_com_ptr::<sv::IEditController>();
+                let (seen, nested) = step(&link, &view);
+                let (again, inner) = (Arc::new(AtomicUsize::new(usize::MAX)), link.clone());
+                let opened_again = again.clone();
+                let nested = move || {
+                    opened_again.store(usize::from(inner.open("plugin", "again").is_ok()), Ordering::Relaxed);
+                    nested();
+                };
+                if while_attaching {
+                    view.in_attached.set(nested)
+                } else {
+                    maker.in_create.set(nested)
+                }
+                assert!(link.open("plugin", "editor").is_err(), "a closed editor says it opened");
+                if !while_attaching || found(&seen).is_some() {
+                    assert_eq!(found(&seen), Some((true, 0)), "(the instance waits, views removed meanwhile)");
+                    assert_eq!(again.load(Ordering::Relaxed), 0, "a second editor opened inside the first");
+                }
+                assert_eq!(maker.made.load(Ordering::Relaxed), 1, "views made");
+                let removed = view.removed.load(Ordering::Relaxed);
+                if while_attaching && found(&seen).is_some() {
+                    assert_eq!(removed, 1, "`removed` calls of an attached view");
+                } else {
+                    assert!(removed <= 1, "the view was removed {removed} times");
+                }
+                let g = link.lock();
+                assert!(g.view.is_none() && g.window.is_none() && !g.closing && !g.opening && g.calls == 0, "the editor isn't gone");
+                drop(g);
+                link.kill();
+                assert_eq!(view.removed.load(Ordering::Relaxed), removed, "removed again");
+            }
+        })
+        .unwrap();
+    }
+
+    /// `open` may have to remove the old view first: closed from an event loop inside that, no new one is made.
+    #[test]
+    fn a_close_while_the_old_editor_goes_is_not_lost() {
+        on_main_within(|| {
+            for close in [true, false] {
+                let view = ComWrapper::new(CountingView::default());
+                let maker = ComWrapper::new(ViewMaker { view: view.clone(), made: AtomicUsize::new(0), in_create: Nested::default() });
+                let link = link_with(&view);
+                {
+                    let mut g = link.lock();
+                    g.controller = maker.to_com_ptr::<sv::IEditController>();
+                    g.closing = true;
+                }
+                let nested = link.clone();
+                view.in_removed.set(move || {
+                    if close {
+                        nested.close();
+                    }
+                });
+                let opened = link.open("plugin", "editor").is_ok();
+                assert!(!(close && opened), "a closed editor says it opened");
+                assert_eq!(maker.made.load(Ordering::Relaxed), usize::from(!close), "views made, closed meanwhile {close}");
+                link.close();
+                link.kill();
+            }
+        })
+        .unwrap();
+    }
+
+    /// An instance another thread is letting go of, without an editor, opens none any more: it would
+    /// be left behind when the plugin is terminated there.
+    #[test]
+    fn a_plugin_dropped_on_another_thread_opens_no_editor() {
+        on_main_within(|| {
+            let view = ComWrapper::new(CountingView::default());
+            let maker = ComWrapper::new(ViewMaker { view, made: AtomicUsize::new(0), in_create: Nested::default() });
+            let link = Arc::new(EditorLink::default());
+            link.lock().controller = maker.to_com_ptr::<sv::IEditController>();
+            let other = link.clone();
+            let waits = std::thread::spawn(move || other.leave_for_main(false)).join();
+            assert!(matches!(waits, Ok(false)), "an instance without an editor waits for the UI thread");
+            assert!(link.open("plugin", "editor").is_err(), "a dropped plugin's editor opened");
+            assert_eq!(maker.made.load(Ordering::Relaxed), 0, "views made");
+        })
+        .unwrap();
+    }
+
+    /// Closing and dropping while the view negotiates a user resize, which holds no link call of its own.
+    #[test]
+    fn a_user_resize_may_close_and_drop_the_plugin() {
+        on_main_within(|| {
+            let view = ComWrapper::new(CountingView::default());
+            let link = link_with(&view);
+            let sizer = link.lock().frame.as_ref().map(|f| f.sizer.clone()).expect("frame");
+            let (seen, nested) = step(&link, &view);
+            view.in_check.set(nested);
+            sizer.user_resized(500.0, 350.0, |_, _| {});
+            assert_eq!(found(&seen), Some((true, 0)), "(the instance waits, views removed meanwhile)");
+            assert!(!link.busy(), "the instance still waits after the resize");
+            link.kill();
+            assert_gone(&link, &view);
+        })
+        .unwrap();
+    }
+}
+
+/// The capture's lock handling (Windows: the host window here is a real one, whose visibility
+/// the capture checks).
+#[cfg(all(test, windows))]
+mod capture_tests {
+    use super::nested_tests::{CountingView, on_main_within};
+    use super::*;
+    use windows_sys::Win32::UI::WindowsAndMessaging::IsWindow;
+
+    /// A link with an open editor: `view` attached in a shown host window. (The first
+    /// `ShowWindow` of a process may follow how its launcher started it, hidden: shown twice.)
+    /// Main thread only.
+    fn open_link(view: &ComWrapper<CountingView>) -> Result<Arc<EditorLink>, String> {
+        let window = window::HostWindow::new("capture test", 160.0, 100.0)?;
+        window.raise();
+        window.raise();
+        let link = Arc::new(EditorLink::default());
+        {
+            let mut g = link.lock();
+            g.view = Some(view.to_com_ptr::<sb::IPlugView>().ok_or("no view interface")?);
+            g.window = Some(window);
+        }
+        if !link.is_open() {
+            return Err("the editor isn't open to start with".into());
+        }
+        Ok(link)
+    }
+
+    fn picture(_raw: *mut c_void) -> Result<(u32, u32, Vec<u8>), String> {
+        Ok((1, 1, vec![0; 4]))
+    }
+
+    /// A capture draws the window without the link's lock: the view's drawing may run a nested
+    /// event loop in which the editor is closed and the link served. Neither waits for the
+    /// capture, the view and window outlive the drawing and go once the capture is done, and the
+    /// capture says the editor closed rather than handing back its picture.
+    #[test]
+    fn a_close_from_inside_a_capture_is_finished_after_it() {
+        on_main_within(|| {
+            let view = ComWrapper::new(CountingView::default());
+            let link = open_link(&view).unwrap();
+            let host = link.lock().window.as_ref().map(window::HostWindow::raw).unwrap();
+            assert!(link.capture_with(picture).is_ok(), "an open editor's picture was refused");
+            let shot = link.capture_with(|raw| {
+                assert!(link.busy(), "a plugin let go of on another thread would be destroyed while its window is drawn");
+                link.close();
+                link.idle();
+                assert!(!link.is_open(), "a closed editor still reads as open");
+                assert_eq!(view.removed.load(Ordering::Relaxed), 0, "the view was removed while it was drawn");
+                // SAFETY: `IsWindow` accepts any value.
+                assert_ne!(unsafe { IsWindow(raw) }, 0, "the window was destroyed while it was drawn");
+                picture(raw)
+            });
+            assert!(shot.is_err(), "a capture of an editor closed meanwhile returned a picture");
+            assert_eq!(view.removed.load(Ordering::Relaxed), 1, "the deferred close never removed the view");
+            assert!(link.lock().window.is_none(), "the deferred close never tore the editor down");
+            // SAFETY: as above.
+            assert_eq!(unsafe { IsWindow(host) }, 0, "the host window outlived the close");
+        })
+        .unwrap();
+    }
+
+    /// The instance dropped from inside a capture (the view's nested event loop while it draws)
+    /// waits, with its view and plugin, until the capture is done: the drawing never returns into a
+    /// dead plugin. Outside a capture it doesn't wait.
+    #[test]
+    fn an_instance_dropped_inside_a_capture_goes_after_it() {
+        on_main_within(|| {
+            let view = ComWrapper::new(CountingView::default());
+            let link = open_link(&view).unwrap();
+            assert!(!link.leave_until_returned(), "an instance dropped outside a capture was kept");
+            let shot = link.capture_with(|raw| {
+                assert!(link.leave_until_returned() && link.busy(), "the instance was dropped inside the capture");
+                assert_eq!(view.removed.load(Ordering::Relaxed), 0, "the view was removed inside the capture");
+                picture(raw)
+            });
+            assert!(shot.is_err(), "a capture of a dropped plugin returned a picture");
+            assert!(!link.busy(), "the instance still waits after the capture");
+            link.kill();
+            assert_eq!(view.removed.load(Ordering::Relaxed), 1, "the kept instance's view wasn't removed exactly once");
+        })
+        .unwrap();
+    }
+
+    /// Serving the window's messages may close the editor and drop the instance, as a dialog the
+    /// plugin opens from a timer lets the app do: neither waits for `idle`, and both come after it.
+    #[test]
+    fn the_windows_messages_may_close_and_drop_the_plugin() {
+        on_main_within(|| {
+            let view = ComWrapper::new(CountingView::default());
+            let link = open_link(&view).unwrap();
+            let host = link.lock().window.as_ref().map(window::HostWindow::raw).unwrap();
+            let mut served = false;
+            link.service_window_with(|raw| {
+                served = true;
+                link.close();
+                link.idle();
+                assert!(link.leave_until_returned(), "the instance was dropped while it was served");
+                assert_eq!(view.removed.load(Ordering::Relaxed), 0, "the view was removed while it was served");
+                // SAFETY: `IsWindow` accepts any value.
+                assert_ne!(unsafe { IsWindow(raw) }, 0, "the window was destroyed while it was served");
+            });
+            assert!(served, "the open window wasn't served");
+            assert_eq!(view.removed.load(Ordering::Relaxed), 1, "the deferred close never removed the view");
+            // SAFETY: as above.
+            assert_eq!(unsafe { IsWindow(host) }, 0, "the host window outlived the close");
+            assert!(!link.busy());
+        })
+        .unwrap();
+    }
+
+    /// The instance dropped off the main thread while a capture draws the editor (closed from
+    /// inside the drawing) waits for the capture: the plugin is cut off only after the drawing
+    /// returned, and the view and window are torn down once, on the main thread, by the capture's
+    /// deferred close, with nothing left for the drop to leak.
+    #[test]
+    fn an_off_thread_drop_during_a_capture_waits_for_it() {
+        use std::sync::mpsc::channel;
+        use std::time::Duration;
+        on_main_within(|| {
+            let view = ComWrapper::new(CountingView::default());
+            let link = open_link(&view).unwrap();
+            let host = link.lock().window.as_ref().map(window::HostWindow::raw).unwrap();
+            let order = Arc::new(Mutex::new(Vec::new()));
+            let (entering_tx, entering) = channel();
+            let (killed_tx, killed) = channel();
+            let mut worker = None;
+            // Nothing in the drawing panics: a capture left running would leave a waiting kill
+            // blocked for ever. What it saw is checked once the capture is done.
+            let mut entered = false;
+            let mut killed_early = false;
+            let mut attached_while_drawn = false;
+            let shot = link.capture_with(|raw| {
+                link.close();
+                let (dying, log) = (link.clone(), order.clone());
+                worker = Some(std::thread::spawn(move || {
+                    let _ = entering_tx.send(());
+                    let leaked = dying.kill();
+                    log.lock().unwrap_or_else(PoisonError::into_inner).push("killed");
+                    let _ = killed_tx.send(leaked);
+                }));
+                // The drop is under way while the window is still drawn...
+                entered = entering.recv_timeout(Duration::from_secs(4)).is_ok();
+                // ...and given time to finish, which a kill that doesn't wait would.
+                killed_early = killed.recv_timeout(Duration::from_millis(250)).is_ok();
+                attached_while_drawn = link.lock().view.is_some();
+                order.lock().unwrap_or_else(PoisonError::into_inner).push("released");
+                picture(raw)
+            });
+            assert!(entered, "the drop never started while the window was drawn");
+            assert!(!killed_early && attached_while_drawn, "the view was taken while it was drawn");
+            assert!(shot.is_err(), "a capture of an editor closed meanwhile returned a picture");
+            // A kill still waiting once the capture is done (never woken) fails here, not hangs.
+            let leaked = killed.recv_timeout(Duration::from_secs(4));
+            assert!(leaked.is_ok(), "the drop was never woken after the capture");
+            if let Some(w) = worker {
+                w.join().expect("drop thread");
+            }
+            assert_eq!(
+                *order.lock().unwrap_or_else(PoisonError::into_inner),
+                ["released", "killed"],
+                "the off-thread drop didn't wait for the capture"
+            );
+            assert_eq!(leaked, Ok(false), "the drop leaked an editor the capture had torn down");
+            assert_eq!(view.removed.load(Ordering::Relaxed), 1, "the view wasn't removed exactly once");
+            // SAFETY: `IsWindow` accepts any value.
+            assert_eq!(unsafe { IsWindow(host) }, 0, "the host window outlived the close");
+        })
+        .unwrap();
+    }
+
+    /// A close from the title bar handled inside a capture (a nested event loop), with no `idle`
+    /// after it, hides the window: the capture reports the closed editor, as `is_open` does,
+    /// rather than its picture.
+    #[test]
+    fn a_title_bar_close_inside_a_capture_is_reported() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{SendMessageW, WM_CLOSE};
+        on_main_within(|| {
+            let view = ComWrapper::new(CountingView::default());
+            let link = open_link(&view).unwrap();
+            let shot = link.capture_with(|raw| {
+                // SAFETY: WM_CLOSE to our own live window, on its thread.
+                unsafe { SendMessageW(raw, WM_CLOSE, 0, 0) };
+                picture(raw)
+            });
+            assert!(!link.is_open(), "the title-bar close didn't close the editor");
+            assert!(shot.is_err(), "a capture of an editor closed meanwhile returned a picture");
+            link.close();
+        })
+        .unwrap();
     }
 }

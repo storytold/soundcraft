@@ -154,6 +154,7 @@ pub fn sample_strip(app: &mut SoundApp, ui: &mut Ui, tid: TrackId, ins: &Insert)
     let audio = ins.sample.and_then(|id| s.pool.get(id)).cloned();
     ui.horizontal(|ui| {
         let can_pick = app.services.pick_open.is_some();
+        // Like Bypass and Impulse Response, leave Space for the transport before the focused button can act.
         let load = ui.add_enabled(can_pick, egui::Button::new(crate::localization::text("Load Sample…")));
         let load = if can_pick { load } else { load.on_disabled_hover_text(crate::localization::text("Drop an audio file on this window")) };
         if load.clicked()
@@ -185,7 +186,7 @@ pub fn sample_strip(app: &mut SoundApp, ui: &mut Ui, tid: TrackId, ins: &Insert)
         (Some(src), None) => format!("{}: missing", src.name),
         _ => "No sample".to_string(),
     };
-    ui.label(egui::RichText::new(info).font(mono(11.0)).color(t.text_dim));
+    ui.add(crate::controls::report_text(egui::RichText::new(info).font(mono(11.0)).color(t.text_dim)));
     let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width().max(300.0), 96.0), Sense::click_and_drag());
     let p = ui.painter_at(r);
     p.rect_filled(r, 4.0, t.playlist_bg);

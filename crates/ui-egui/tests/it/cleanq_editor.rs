@@ -1106,3 +1106,54 @@ fn dragging_a_node_in_touch_writes_the_lane_of_what_moved() {
     h.run_steps(4);
     assert_eq!(plugin_lanes(&h, track), vec!["b01_freq".to_string()]);
 }
+
+/// Space with the CleanQ band card's Slope list focused plays without opening the slope list.
+#[test]
+fn space_with_slope_focused_plays_without_opening_the_slope_list() {
+    let (mut h, track) = harness();
+    let at = node(&h, 1).center();
+    click_at(&mut h, at, PointerButton::Primary);
+    h.get_by_role_and_label(Role::RadioButton, "High Cut").click();
+    h.run_steps(3);
+    let before = params(&h, track);
+    let slope = h.get_by_role_and_label(Role::ComboBox, "Slope");
+    assert_eq!(slope.rect().height(), h.get_by_label("Freq").rect().height());
+    assert!(
+        h.output()
+            .shapes
+            .iter()
+            .any(|s| { matches!(&s.shape, Shape::Text(t) if t.galley.text() == "12 dB/oct" && !t.galley.elided && t.galley.rows.len() == 1) }),
+        "the cut slope fits in a single line"
+    );
+    slope.focus();
+    h.run_steps(2);
+    h.key_press(Key::Space);
+    h.run_steps(3);
+    assert!(h.state().is_playing(), "Space starts playback from the focused Slope list");
+    assert!(!egui::Popup::is_any_open(&h.ctx), "Space must not open the Slope list");
+    assert_eq!(params(&h, track), before);
+    h.get_by_label("Slope").click();
+    h.run_steps(2);
+    assert!(h.ctx.any_popup_open());
+    let trigger = h.get_by_label("Slope").rect();
+    let choices = soundcraft_dsp::plugin_info("cleanq").unwrap().param("b01_slope").unwrap().choices;
+    let left: Vec<_> = choices
+        .iter()
+        .map(|&label| {
+            h.output()
+                .shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    Shape::Text(t) if t.galley.text() == label && !trigger.contains(t.visual_bounding_rect().center()) => {
+                        Some(t.pos.x + t.galley.rect.left())
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("missing slope row {label}"))
+        })
+        .collect();
+    assert!(left.iter().all(|x| (x - left[0]).abs() < 0.5), "slope rows share their left edge: {left:?}");
+    h.get_by_label("24 dB/oct").click();
+    h.run_steps(2);
+    assert_eq!(params(&h, track)["b01_slope"], 3.0);
+}

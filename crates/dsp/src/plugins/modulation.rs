@@ -1,8 +1,8 @@
 //! Delay and modulation effects: Mod Delay, Chorus, Flanger, Phaser, Ring Modulator.
 
-use crate::params::{Params, choice, lin, log, param_plumbing};
+use crate::params::{Params, choice, lin, log, param_plumbing, toggle};
 use crate::util::{DelayLine, GONE, Lfo, Rng, Smoother, Switch, flush, frames_in, is_silent, ms_to_samples, sane_channels, sane_sr, time_coef};
-use crate::{Category, ParamInfo, Plugin, PluginInfo, Unit};
+use crate::{Category, ParamInfo, Plugin, PluginInfo, Transport, Unit, db_to_gain};
 
 /// Per-channel LFO phase offset for stereo movement (channel 1 is offset by `spread` cycles).
 #[inline]
@@ -14,16 +14,58 @@ fn channel_phase(phase: f32, c: usize, spread: f32) -> f32 {
 // ---------------------------------------------------------------------------------------------
 
 const MAX_DELAY_MS: f32 = 2000.0;
+/// The longest a note can last: a whole note at 48 bpm. A longer one plays at half its length, or a
+/// quarter, so its repeats stay on the beat.
+const MAX_NOTE_MS: f64 = 5000.0;
+const MIN_DELAY_MS: f32 = 1.0;
 const MOD_DELAY_DEPTH_MS: f32 = 5.0;
+/// How long the right side's modulation takes to fall back in step when the sides are linked again.
+const RELINK_MS: f32 = 100.0;
 
-static DELAY_PARAMS: [ParamInfo; 6] = [
-    log("time", "Time", 1.0, MAX_DELAY_MS, 250.0, Unit::Ms),
+const DELAY_NOTES: &[&str] = &["None", "Whole", "Half", "Quarter", "Eighth", "Sixteenth"];
+const DELAY_NOTE_TYPES: &[&str] = &["Straight", "Triplet", "Dotted"];
+const DELAY_METERS: &[&str] = &["2/2", "3/2", "2/4", "3/4", "4/4", "5/4", "6/4", "7/4", "3/8", "5/8", "6/8", "7/8", "9/8", "12/8", "5/16", "7/16"];
+/// The lower number of each of `DELAY_METERS`.
+const DELAY_METER_UNITS: [u32; 16] = [2, 2, 4, 4, 4, 4, 4, 4, 8, 8, 8, 8, 8, 8, 16, 16];
+
+// The first six came first and keep their ids: while the sides are linked, they are both sides'.
+static DELAY_PARAMS: [ParamInfo; 26] = [
+    log("time", "Time", MIN_DELAY_MS, MAX_DELAY_MS, 250.0, Unit::Ms),
     lin("feedback", "Feedback", -99.0, 99.0, 30.0, Unit::Percent),
     lin("mix", "Mix", 0.0, 100.0, 30.0, Unit::Percent),
     log("mod_rate", "Mod Rate", 0.01, 10.0, 0.5, Unit::Hz),
     lin("mod_depth", "Mod Depth", 0.0, 100.0, 0.0, Unit::Percent),
     log("lpf", "LPF", 500.0, 20000.0, 12000.0, Unit::Hz),
+    choice("note", "Note", DELAY_NOTES, 0),
+    choice("note_type", "Note Type", DELAY_NOTE_TYPES, 0),
+    lin("groove", "Groove", -100.0, 100.0, 0.0, Unit::Percent),
+    toggle("link", "Link", true),
+    toggle("sync", "Sync", false),
+    lin("tempo", "Tempo", 30.0, 300.0, 120.0, Unit::None),
+    choice("meter", "Meter", DELAY_METERS, 4),
+    log("right_time", "Right Time", MIN_DELAY_MS, MAX_DELAY_MS, 250.0, Unit::Ms),
+    lin("right_feedback", "Right Feedback", -99.0, 99.0, 30.0, Unit::Percent),
+    lin("right_mix", "Right Mix", 0.0, 100.0, 30.0, Unit::Percent),
+    log("right_mod_rate", "Right Mod Rate", 0.01, 10.0, 0.5, Unit::Hz),
+    lin("right_mod_depth", "Right Mod Depth", 0.0, 100.0, 0.0, Unit::Percent),
+    log("right_lpf", "Right LPF", 500.0, 20000.0, 12000.0, Unit::Hz),
+    choice("right_note", "Right Note", DELAY_NOTES, 0),
+    choice("right_note_type", "Right Note Type", DELAY_NOTE_TYPES, 0),
+    lin("right_groove", "Right Groove", -100.0, 100.0, 0.0, Unit::Percent),
+    toggle("polarity_left", "Invert Left", false),
+    toggle("polarity_right", "Invert Right", false),
+    lin("gain_left", "Left Gain", -24.0, 12.0, 0.0, Unit::Db),
+    lin("gain_right", "Right Gain", -24.0, 12.0, 0.0, Unit::Db),
 ];
+const DELAY_LINK: usize = 9;
+const DELAY_SYNC: usize = 10;
+const DELAY_TEMPO: usize = 11;
+const DELAY_METER: usize = 12;
+const DELAY_POLARITY: usize = 22;
+const DELAY_GAIN: usize = 24;
+/// How many settings each side has of its own, and where each side's start in the table, in the same order.
+const DELAY_SIDE_PARAMS: usize = 9;
+const DELAY_SIDES: [usize; 2] = [0, 13];
 
 pub static DELAY_INFO: PluginInfo = PluginInfo {
     id: "mod_delay",
@@ -35,18 +77,154 @@ pub static DELAY_INFO: PluginInfo = PluginInfo {
     audiosuite: true,
 };
 
-/// Feedback delay with modulation and a low-pass in the feedback path.
+/// The delay times Mod Delay plays, left and right, in milliseconds, for the settings `value` reads
+/// from its table and the song's tempo (quarter notes per minute) and lower meter number.
+fn delay_times(value: impl Fn(usize) -> f32, tempo: f64, unit: u32) -> [f32; 2] {
+    let choice = |i: usize| value(i).max(0.0).round() as usize;
+    // Without a tempo from a song (a file processed on its own), Sync has nothing to follow.
+    let synced = value(DELAY_SYNC) >= 0.5 && tempo.is_finite() && tempo > 0.0;
+    let (tempo, unit) =
+        if synced { (tempo, unit) } else { (f64::from(value(DELAY_TEMPO)), DELAY_METER_UNITS.get(choice(DELAY_METER)).copied().unwrap_or(4)) };
+    let beat = if unit == 0 { 1.0 } else { 4.0 / f64::from(unit) };
+    let linked = value(DELAY_LINK) >= 0.5;
+    DELAY_SIDES.map(|side| {
+        let side = if linked { DELAY_SIDES[0] } else { side };
+        let straight = match choice(side + 6) {
+            1 => 4.0,
+            2 => 2.0,
+            3 => 1.0,
+            4 => 0.5,
+            5 => 0.25,
+            _ => return value(side),
+        };
+        let note = straight
+            * match choice(side + 7) {
+                1 => 2.0 / 3.0,
+                2 => 1.5,
+                _ => 1.0,
+            };
+        let ms_per_quarter = 60_000.0 / tempo.max(1.0);
+        let mut note_ms = note * ms_per_quarter;
+        let mut scale = 1.0;
+        while note_ms > MAX_NOTE_MS {
+            note_ms *= 0.5;
+            scale *= 0.5;
+        }
+        // Groove moves the repeat by up to a quarter of a beat either way, scaled with the note.
+        let groove_ms = f64::from(value(side + 8)) / 100.0 * beat / 4.0 * ms_per_quarter * scale;
+        ((note_ms + groove_ms) as f32).clamp(MIN_DELAY_MS, MAX_NOTE_MS as f32)
+    })
+}
+
+/// The delay times Mod Delay plays, left and right, in milliseconds: a note's length where one is
+/// chosen, otherwise Time. `tempo` is the song's, in quarter notes per minute, and `denominator` the
+/// lower number of its meter; they count while Sync is on. Settings missing from `params` take their defaults.
+pub fn mod_delay_times(params: &[(&str, f32)], tempo: f64, denominator: u32) -> [f32; 2] {
+    let value =
+        |i: usize| DELAY_PARAMS.get(i).map_or(0.0, |info| params.iter().find(|(id, _)| *id == info.id).map_or(info.default, |(_, v)| info.clamp(*v)));
+    delay_times(value, tempo, denominator)
+}
+
+/// Matching left and right parameter definitions for a built-in plugin with linkable sides
+/// (Mod Delay). Empty for other plugins.
+fn side_param_pairs(plugin: &str) -> impl Iterator<Item = (&'static ParamInfo, &'static ParamInfo)> {
+    let (left, right, len) = if plugin == DELAY_INFO.id { (DELAY_SIDES[0], DELAY_SIDES[1], DELAY_SIDE_PARAMS) } else { (0, 0, 0) };
+    DELAY_PARAMS.iter().skip(left).take(len).zip(DELAY_PARAMS.iter().skip(right).take(len))
+}
+
+/// Matching `(left_id, right_id)` parameter pairs for a built-in plugin with linkable sides
+/// (Mod Delay). Empty for other plugins.
+pub fn linked_side_pairs(plugin: &str) -> impl Iterator<Item = (&'static str, &'static str)> {
+    side_param_pairs(plugin).map(|(left, right)| (left.id, right.id))
+}
+
+/// What else changes when the settings `set` are stored in the built-in plugin `plugin`, which holds
+/// `held` until then: Mod Delay's Link moves the other side along, and gives both sides the left one's
+/// settings when it is switched on or off, so switching it off changes nothing you hear.
+pub fn linked_sides(plugin: &str, set: &[(String, f32)], held: impl Fn(&str) -> Option<f32>) -> Vec<(String, f32)> {
+    if plugin != DELAY_INFO.id {
+        return Vec::new();
+    }
+    let new = |id: &str| set.iter().rev().find(|(k, _)| k == id).map(|(_, v)| *v);
+    let was = held("link").unwrap_or(1.0) >= 0.5;
+    let linked = new("link").map_or(was, |v| v >= 0.5);
+    let mut also = Vec::new();
+    if !was && !linked {
+        return also;
+    }
+    for (left, right) in side_param_pairs(plugin) {
+        let stored = held(left.id).unwrap_or(left.default);
+        match (linked, new(left.id), new(right.id)) {
+            (true, Some(v), _) => also.push((right.id.to_string(), v)),
+            (true, None, Some(v)) if was => also.push((left.id.to_string(), v)),
+            (true, None, None) if was => {}
+            (true, None, _) => also.push((right.id.to_string(), stored)),
+            (false, v, None) => also.push((right.id.to_string(), v.unwrap_or(stored))),
+            (false, _, Some(_)) => {}
+        }
+    }
+    also
+}
+
+/// One side of Mod Delay: its settings, smoothed.
+#[derive(Clone, Copy)]
+struct DelaySide {
+    time: Smoother,
+    fb: Smoother,
+    mix: Smoother,
+    depth: Smoother,
+    /// 1, or -1 with the input's polarity inverted; it goes through 0 on its way, so a change doesn't click.
+    polarity: Smoother,
+    gain: Smoother,
+    /// Modulation in cycles per second.
+    rate: f32,
+    lp_coef: f32,
+}
+
+impl DelaySide {
+    fn new() -> Self {
+        Self {
+            time: Smoother::new(250.0),
+            fb: Smoother::new(0.0),
+            mix: Smoother::new(0.0),
+            depth: Smoother::new(0.0),
+            polarity: Smoother::new(1.0),
+            gain: Smoother::new(1.0),
+            rate: 0.0,
+            lp_coef: 0.0,
+        }
+    }
+
+    fn snap(&mut self) {
+        for s in [&mut self.time, &mut self.fb, &mut self.mix, &mut self.depth, &mut self.polarity, &mut self.gain] {
+            s.snap();
+        }
+    }
+
+    fn is_still(&self) -> bool {
+        [&self.time, &self.fb, &self.mix, &self.depth, &self.polarity, &self.gain].into_iter().all(|s| s.is_still())
+    }
+}
+
+/// Feedback delay with modulation and a low-pass in the feedback path, for each side on its own or
+/// both together (Link). A side's delay is a time, or a note at the song's tempo (Sync) or its own.
+///
+/// The second channel is the right side. Every other channel, also a mono track's only one and those
+/// past the second of a wider track, is the left side.
 pub struct ModDelay {
     p: Params,
     sr: f32,
     lines: Vec<DelayLine>,
     lp: Vec<f32>,
     lfo: Lfo,
-    time: Smoother,
-    fb: Smoother,
-    mix: Smoother,
-    depth: Smoother,
-    lp_coef: f32,
+    /// How far the right side's modulation is ahead of the left side's, in cycles (-0.5 to 0.5).
+    drift: f64,
+    sides: [DelaySide; 2],
+    /// The song's tempo and lower meter number, for Sync. No tempo (0) until the host gives one.
+    song: (f64, u32),
+    /// Nothing has played since the last reset, so a note's time starts at its length at the tempo
+    /// there, and doesn't glide to it.
+    fresh: bool,
     /// Frames in a row in which only silence came in and nothing that can be heard went round.
     quiet: usize,
 }
@@ -65,53 +243,106 @@ impl ModDelay {
             lines: Vec::new(),
             lp: Vec::new(),
             lfo: Lfo::new(),
-            time: Smoother::new(250.0),
-            fb: Smoother::new(0.0),
-            mix: Smoother::new(0.0),
-            depth: Smoother::new(0.0),
-            lp_coef: 0.0,
+            drift: 0.0,
+            sides: [DelaySide::new(); 2],
+            song: (0.0, 4),
+            fresh: true,
             quiet: 0,
         };
         d.update();
         d
     }
 
+    /// Where the settings side `n` plays with start in the table.
+    fn side_params(&self, n: usize) -> usize {
+        if n == 1 && !self.p.on(DELAY_LINK) { DELAY_SIDES[1] } else { DELAY_SIDES[0] }
+    }
+
+    fn times(&self) -> [f32; 2] {
+        delay_times(|i| self.p.v(i), self.song.0, self.song.1)
+    }
+
+    fn update_times(&mut self) {
+        let times = self.times();
+        for (side, ms) in self.sides.iter_mut().zip(times) {
+            side.time.set(ms);
+        }
+    }
+
     fn update(&mut self) {
-        self.time.set(self.p.v(0));
-        self.fb.set(self.p.v(1) / 100.0);
-        self.mix.set(self.p.v(2) / 100.0);
-        self.depth.set(self.p.v(4) / 100.0 * MOD_DELAY_DEPTH_MS);
-        self.lp_coef = (-std::f32::consts::TAU * self.p.v(5) / self.sr).exp();
+        self.update_times();
+        let from = [self.side_params(0), self.side_params(1)];
+        for (n, (side, at)) in self.sides.iter_mut().zip(from).enumerate() {
+            side.fb.set(self.p.v(at + 1) / 100.0);
+            side.mix.set(self.p.v(at + 2) / 100.0);
+            side.rate = self.p.v(at + 3);
+            side.depth.set(self.p.v(at + 4) / 100.0 * MOD_DELAY_DEPTH_MS);
+            side.lp_coef = (-std::f32::consts::TAU * self.p.v(at + 5) / self.sr).exp();
+            side.polarity.set(if self.p.on(DELAY_POLARITY + n) { -1.0 } else { 1.0 });
+            side.gain.set(db_to_gain(self.p.v(DELAY_GAIN + n)));
+        }
+    }
+
+    /// On the first non-empty block after a reset, snap any side following a note to its target time.
+    fn snap_fresh_notes(&mut self, frames: usize) {
+        if frames > 0 && std::mem::take(&mut self.fresh) {
+            let has_note = [0, 1].map(|n| self.p.choice(self.side_params(n) + 6) > 0);
+            for (side, note) in self.sides.iter_mut().zip(has_note) {
+                if note {
+                    side.time.snap();
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn tick_drift(&mut self, linked: bool, apart: f64, back: f64) {
+        if !linked {
+            self.drift += apart;
+            self.drift -= self.drift.round();
+        } else if self.drift != 0.0 {
+            self.drift *= back;
+            if self.drift.abs() < 1.0e-6 {
+                self.drift = 0.0;
+            }
+        }
     }
 
     /// Whether the echoes have ended and no setting is on its way: silence then only moves the modulation.
     fn at_rest(&self) -> bool {
-        self.quiet >= self.lines.iter().map(DelayLine::room).max().unwrap_or(0)
-            && [&self.time, &self.fb, &self.mix, &self.depth].into_iter().all(|s| s.is_still())
+        self.quiet >= self.lines.iter().map(DelayLine::room).max().unwrap_or(0) && self.sides.iter().all(DelaySide::is_still)
     }
 
     fn render(&mut self, io: &mut [Vec<f32>], frames: usize) {
         let ch = self.lines.len().min(io.len());
         let frames = frames_in(io, frames, ch);
-        let inc = self.p.v(3) / self.sr;
-        let a = self.lp_coef;
+        self.snap_fresh_notes(frames);
+        let linked = self.p.on(DELAY_LINK);
+        let [left_rate, right_rate] = self.sides.map(|s| s.rate);
+        let inc = left_rate / self.sr;
+        let apart = f64::from(right_rate - left_rate) / f64::from(self.sr);
+        let back = f64::from(time_coef(RELINK_MS, self.sr));
         for n in 0..frames {
             let phase = self.lfo.tick(inc);
-            let t = self.time.next();
-            let fb = self.fb.next();
-            let m = self.mix.next();
-            let depth = self.depth.next();
+            self.tick_drift(linked, apart, back);
+            let right_phase = if self.drift == 0.0 { phase } else { (f64::from(phase) + self.drift).rem_euclid(1.0) as f32 };
+            let now = self
+                .sides
+                .each_mut()
+                .map(|s| (s.time.next(), s.fb.next(), s.mix.next(), s.depth.next(), s.polarity.next(), s.gain.next(), s.lp_coef));
             for c in 0..ch {
                 let (Some(buf), Some(line), Some(lp)) = (io.get_mut(c), self.lines.get_mut(c), self.lp.get_mut(c)) else { continue };
                 let Some(x) = buf.get_mut(n) else { continue };
-                let dry = if x.is_finite() { *x } else { 0.0 };
+                let [left, right] = now;
+                let ((t, fb, m, depth, polarity, gain, a), phase) = if c == 1 { (right, right_phase) } else { (left, phase) };
+                let dry = if x.is_finite() { *x * polarity } else { 0.0 };
                 // Without depth there is no sine to work out: most delays stand still.
                 let modv = if depth == 0.0 { 0.0 } else { depth * 0.5 * (1.0 + Lfo::sin_at(channel_phase(phase, c, 0.25))) };
                 let d = ms_to_samples(t + modv, self.sr);
                 let y = line.read_cubic(d);
                 *lp = flush(y + (*lp - y) * a);
                 line.push(flush(dry + fb * *lp));
-                *x = dry * (1.0 - m) + *lp * m;
+                *x = (dry * (1.0 - m) + *lp * m) * gain;
             }
         }
     }
@@ -122,7 +353,7 @@ impl Plugin for ModDelay {
 
     fn prepare(&mut self, sample_rate: f32, _max_block: usize, channels: usize) {
         self.sr = sane_sr(sample_rate);
-        let max = ms_to_samples(MAX_DELAY_MS + 2.0 * MOD_DELAY_DEPTH_MS, self.sr) as usize + 8;
+        let max = ms_to_samples(MAX_NOTE_MS as f32 + 2.0 * MOD_DELAY_DEPTH_MS, self.sr) as usize + 8;
         self.lines = (0..sane_channels(channels))
             .map(|_| {
                 let mut d = DelayLine::default();
@@ -131,9 +362,11 @@ impl Plugin for ModDelay {
             })
             .collect();
         self.lp = vec![0.0; self.lines.len()];
-        self.time.set_time(120.0, self.sr);
-        for s in [&mut self.fb, &mut self.mix, &mut self.depth] {
-            s.set_time(20.0, self.sr);
+        for side in &mut self.sides {
+            side.time.set_time(120.0, self.sr);
+            for s in [&mut side.fb, &mut side.mix, &mut side.depth, &mut side.polarity, &mut side.gain] {
+                s.set_time(20.0, self.sr);
+            }
         }
         self.update();
         self.reset();
@@ -143,22 +376,36 @@ impl Plugin for ModDelay {
         self.lines.iter_mut().for_each(DelayLine::clear);
         self.lp.iter_mut().for_each(|v| *v = 0.0);
         self.lfo.reset();
-        for s in [&mut self.time, &mut self.fb, &mut self.mix, &mut self.depth] {
-            s.snap();
-        }
+        self.drift = 0.0;
+        self.sides.iter_mut().for_each(DelaySide::snap);
+        self.fresh = true;
         self.quiet = usize::MAX;
+    }
+
+    fn set_transport(&mut self, transport: &Transport) {
+        let song = (transport.tempo, transport.denominator);
+        if song != self.song {
+            self.song = song;
+            self.update_times();
+        }
     }
 
     fn process(&mut self, io: &mut [Vec<f32>], frames: usize) {
         let ch = self.lines.len().min(io.len());
         let silent = is_silent(io, frames, ch);
         let frames = frames_in(io, frames, ch);
+        self.snap_fresh_notes(frames);
         if silent && self.at_rest() {
             // Silence stays silent, but the modulation goes on for the sound after it.
-            let inc = self.p.v(3) / self.sr;
-            (0..frames).for_each(|_| {
+            let linked = self.p.on(DELAY_LINK);
+            let [left_rate, right_rate] = self.sides.map(|s| s.rate);
+            let inc = left_rate / self.sr;
+            let apart = f64::from(right_rate - left_rate) / f64::from(self.sr);
+            let back = f64::from(time_coef(RELINK_MS, self.sr));
+            for _ in 0..frames {
                 self.lfo.tick(inc);
-            });
+                self.tick_drift(linked, apart, back);
+            }
             return;
         }
         self.render(io, frames);
@@ -167,10 +414,14 @@ impl Plugin for ModDelay {
     }
 
     fn tail_samples(&self) -> usize {
-        // Time for feedback to fall by 60 dB.
-        let fb = (self.p.v(1).abs() / 100.0).clamp(0.0, 0.99);
-        let repeats = if fb < 1e-3 { 1.0 } else { (-60.0 / (20.0 * fb.log10())).min(500.0) + 1.0 };
-        ms_to_samples(self.p.v(0) * repeats, self.sr) as usize
+        // Time for feedback to fall by 60 dB, on the side where that takes longer.
+        let heard = if self.lines.len() == 1 { 1 } else { 2 };
+        let tail = |(n, ms): (usize, f32)| {
+            let fb = (self.p.v(self.side_params(n) + 1).abs() / 100.0).clamp(0.0, 0.99);
+            let repeats = if fb < 1e-3 { 1.0 } else { (-60.0 / (20.0 * fb.log10())).min(500.0) + 1.0 };
+            ms_to_samples(ms * repeats, self.sr) as usize
+        };
+        self.times().into_iter().enumerate().take(heard).map(tail).max().unwrap_or(0)
     }
 }
 
@@ -838,7 +1089,8 @@ mod tests {
 
     #[test]
     fn a_delay_resting_after_its_echoes_does_not_change_the_sound() {
-        rests_once_the_tail_has_ended(ModDelay::new, ModDelay::render, ModDelay::at_rest, &[("time", 20.0), ("feedback", 30.0)]);
+        let short = [("time", 20.0), ("feedback", 30.0), ("note", 0.0), ("right_time", 20.0), ("right_feedback", 30.0), ("right_note", 0.0)];
+        rests_once_the_tail_has_ended(ModDelay::new, ModDelay::render, ModDelay::at_rest, &short);
     }
 
     #[test]
@@ -873,7 +1125,9 @@ mod tests {
             d.prepare(48_000.0, 256, 2);
             d.set_param("time", 20.0);
         }
-        b.depth = Smoother::new(1.0e-30);
+        for side in &mut b.sides {
+            side.depth = Smoother::new(1.0e-30);
+        }
         for k in 0..200usize {
             let mut x: Vec<Vec<f32>> =
                 (0..2).map(|c| (0..256).map(|n| ((k * 256 + n) as f32 * (0.03 + 0.1 * c as f32)).sin() * 0.5).collect()).collect();
