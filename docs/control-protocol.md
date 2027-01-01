@@ -412,12 +412,20 @@ the selector reads "(unavailable)". Port names are the labels `ui.inspect` lists
 - `event.all_notes_off` also releases every sounding note on the MIDI output ports, then sends
   sustain pedal up, All Notes Off and All Sound Off on all 16 channels.
 - `event.midi_track_offsets` moves the external output as it moves the instrument.
-- `ui.inspect` adds `midi_output_ports` (`{"Ok": [labels]}`, or `{"Err": why}` where there is no
-  MIDI output), `midi_outputs` (each routed track: `track`, `name`, `output`, `connected`, null
+- `options.midi_thru {value?: bool}` sets Options › MIDI Thru (on by default), or toggles it
+  without `value`; the answer is the new state. See [midi-output.md](midi-output.md).
+- `ui.inspect` adds `midi_output_ports` (`{"Ok": [labels]}`, `{"Err": why}` where there is no
+  MIDI output, or null while the port list is not known yet), `midi_outputs` (each routed track: `track`, `name`, `output`, `connected`, null
   while the port list is unknown), `midi_output_error` (every failing port, joined with "; ") and
   `midi_output_status` (the output worker's diagnostics: messages `sent`, lateness percentiles in
   microseconds, the output lead and, per port, `connected`, `notes_enabled` and
-  `notes_total_us`, the delay applied).
+  `notes_total_us`, the delay applied; `thru` is MIDI Thru's: `sent`, the messages it handed to a
+  port for input that arrived, once per port (the Note-Offs and pedal-ups it sends itself to end
+  what it holds, on Stop, disarm, a routing change, a lost port, All MIDI Notes Off or a key
+  struck again while it still sounds, are not counted), `echoes_dropped`, the messages that came back from a MIDI loop as the echo of what
+  MIDI Thru or the clips sent there, and the
+  time from a message's arrival to its hand-off to the port, `latency_p50_us`, `latency_p95_us`
+  and `latency_max_us`, the percentiles estimated within the fixed buckets of `latency_buckets`).
 
 Note audition: `midi.audition {"track":"Keys","note":60,"on":true}` plays one note on a MIDI or
 instrument track's instrument, as pressing a piano key, a fret or a note in the MIDI Editor does; the

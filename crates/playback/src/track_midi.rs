@@ -121,6 +121,11 @@ pub(crate) struct TrackMidi {
     present: Vec<(TrackId, u8)>,
     /// Reused for the next update's [`TrackMidi::present`].
     arriving: Vec<(TrackId, u8)>,
+    /// The tracks that arrived in this update and the play position they were chased at: their
+    /// events start there, not at the cursor.
+    arrived: Vec<(TrackId, i64)>,
+    /// Reused for the notes of tracks that left, each update.
+    leaving: Vec<Held>,
     events: Vec<Pending>,
 }
 
@@ -168,6 +173,8 @@ impl TrackMidi {
             quieting: 0,
             present: Vec::new(),
             arriving: Vec::new(),
+            arrived: Vec::new(),
+            leaving: Vec::new(),
             events: Vec::new(),
         }
     }
@@ -276,8 +283,9 @@ impl TrackMidi {
     /// the last routed, unmuted track left gets its sustain pedal up, since the pedal holds notes
     /// over their Note-Offs (MIDI 1.0 p A-5) and no track there will lift it. A track that newly
     /// plays here (routed, unmuted or made active) gets its controllers and program at the play
-    /// position, as a locate does.
+    /// position, as a locate does, and plays from there ([`TrackMidi::arrived`]).
     fn follow_routing(&mut self, s: &Session, at: i64, send: &mut dyn FnMut(&[u8])) {
+        self.arrived.clear();
         let mut here = std::mem::take(&mut self.arriving);
         unmuted(s, &self.port, at, &mut here);
         for channel in 0..16u8 {
@@ -286,7 +294,14 @@ impl TrackMidi {
             }
         }
         let present = std::mem::take(&mut self.present);
-        if here.iter().any(|routed| !present.contains(routed)) {
+        let mut newcomers = false;
+        for &(id, channel) in &here {
+            if !present.contains(&(id, channel)) {
+                self.arrived.push((id, at));
+                newcomers = true;
+            }
+        }
+        if newcomers {
             self.chase(s, &here, |routed| !present.contains(routed), at, send);
         }
         self.present = present;
@@ -298,6 +313,12 @@ impl TrackMidi {
         self.events.clear();
         for (t, channel) in routed(s, &self.port) {
             let offset = midi_offset(s, t);
+            // A track that arrived in this update was chased at that position (the controllers
+            // before it): its events start there.
+            let from = self.arrived.iter().find(|(id, _)| *id == t.id).map_or(from, |&(_, at)| from.max(at));
+            if from >= to {
+                continue;
+            }
             let events = &mut self.events;
             clip_events(s, t, from.saturating_sub(offset), to.saturating_sub(offset), |event| match event {
                 ClipEvent::Note { on, off, pitch, velocity } => {
@@ -337,34 +358,35 @@ impl TrackMidi {
         let from = self.cursor.unwrap_or(at);
         let to = at.saturating_add(1);
         // Tracks no longer routed here on the same channel, or now muted, let go of their notes.
-        let mut gone = std::mem::take(&mut self.held);
-        let mut stay = Vec::with_capacity(gone.len());
-        gone.retain(|h| {
+        let mut gone = std::mem::take(&mut self.leaving);
+        let port = &self.port;
+        self.held.retain(|h| {
             let keep = s
                 .track(h.track)
                 .filter(|t| t.kind.is_midi())
                 .and_then(|t| MidiOutput::of(&s.edit, t.id).map(|out| (t, out)))
-                .is_some_and(|(t, out)| out.device == self.port && out.channel == h.channel && !midi_output_muted(s, t, at));
-            if keep {
-                stay.push(*h);
+                .is_some_and(|(t, out)| out.device == *port && out.channel == h.channel && !midi_output_muted(s, t, at));
+            if !keep {
+                gone.push(*h);
             }
-            !keep
+            keep
         });
-        self.held = stay;
         let deadline = |sample: i64| b.instant_for(sample as f64).min(now);
         {
             // Before this window's events, so with the deadline of its first position (see
             // `lead_in` in `update`).
             let lead_in = deadline(from);
             let mut out = |m: &[u8]| send(lead_in, m);
-            for h in gone {
+            for h in gone.drain(..) {
                 self.release(h.channel, h.pitch, &mut out);
             }
             self.follow_routing(s, at, &mut out);
         }
-        if from < to {
+        self.leaving = gone;
+        if from < to || !self.arrived.is_empty() {
             self.collect(s, from, to);
         }
+        self.arrived.clear();
         // The ends that fall in this window: held notes, then notes that start and end in it.
         for h in self.held.iter().filter(|h| h.off < to) {
             self.events.push(Pending { at: h.off, rank: RELEASE, track: h.track, message: [0x80 | h.channel, h.pitch, 0], off: h.off });
@@ -435,17 +457,7 @@ impl SyncEncoder for TrackMidi {
             (true, true) => b.instant_for(start as f64).min(now),
             (true, false) => b.instant_for(self.cursor.unwrap_or(at) as f64).min(now),
         };
-        if self.reconnected != 0 {
-            for channel in 0..16u8 {
-                if self.reconnected & (1 << channel) != 0 {
-                    // Pedal up first: All Notes Off leaves notes the pedal holds sounding
-                    // (MIDI 1.0 p.A-5).
-                    send(lead_in, &[0xb0 | channel, 64, 0]);
-                    send(lead_in, &[0xb0 | channel, 123, 0]);
-                }
-            }
-            self.quieting |= std::mem::take(&mut self.reconnected);
-        }
+        self.quiet(&mut |m| send(lead_in, m));
         if !b.playing {
             if self.playing {
                 let mut out = |m: &[u8]| send(now, m);
@@ -502,6 +514,18 @@ impl SyncEncoder for TrackMidi {
         self.relocate = true;
     }
 
+    /// The quieting after a reopen, sent when the port opens (by the worker) or else at the next
+    /// update: pedal up, then All Notes Off, on each channel to quiet. It counts as sent once
+    /// the worker reports a delivery ([`Self::delivered`]); until then a reset keeps it.
+    fn quiet(&mut self, send: &mut dyn FnMut(&[u8])) {
+        for channel in (0..16u8).filter(|c| self.reconnected & (1 << c) != 0) {
+            // Pedal up first: All Notes Off leaves notes the pedal holds sounding (MIDI 1.0 p.A-5).
+            send(&[0xb0 | channel, 64, 0]);
+            send(&[0xb0 | channel, 123, 0]);
+        }
+        self.quieting |= std::mem::take(&mut self.reconnected);
+    }
+
     /// The quieting after a reopen went out.
     fn delivered(&mut self) {
         self.quieting = 0;
@@ -517,6 +541,14 @@ impl SyncEncoder for TrackMidi {
     fn panic(&mut self, send: &mut dyn FnMut(&[u8])) {
         self.release_all(send);
         self.used = 0;
+    }
+
+    fn holds(&self, channel: u8, key: u8) -> bool {
+        self.count.get(usize::from(channel)).and_then(|keys| keys.get(usize::from(key))).is_some_and(|n| *n > 0)
+    }
+
+    fn holds_pedal(&self, channel: u8) -> bool {
+        self.pedal & (1 << (channel & 0x0f)) != 0
     }
 
     /// As All MIDI Notes Off, and stopped: a new block restarts from its position with the chase.

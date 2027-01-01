@@ -1003,7 +1003,9 @@ pub struct SoundApp {
     midi_take_lost: u64,
     /// What the current pass has recorded so far, as the Edit window draws it.
     midi_preview: app::MidiPreview,
-    /// Per-track routes and the recording filter captured when this pass started.
+    /// The MIDI input and output each record-enabled track had, and the recording filter, when
+    /// the current pass started: the pass records from that input with that filter even if the
+    /// track is switched to another device meanwhile, and leaves out the echoes of that output.
     midi_take_inputs: Vec<soundcraft_engine::io::MidiRecordInput>,
     /// The MIDI takes of the current pass that start or end during it: a track put in or taken
     /// out of record, or given another input.

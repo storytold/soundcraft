@@ -54,8 +54,10 @@ pub mod sync_clock;
 mod sync_output;
 mod sync_status;
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+mod thru;
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 mod track_midi;
-pub use sync_status::{MidiSyncStatus, OutputLeadSource, OutputTimingIssue};
+pub use sync_status::{MidiSyncStatus, OutputLeadSource, OutputTimingIssue, ThruStatus};
 
 /// Bound per-device compensation in time when a session changes sample rate.
 pub fn max_sync_offset_samples(sr: soundcraft_time::SampleRate) -> i64 {
@@ -1350,6 +1352,9 @@ impl Player {
             let mut side = self.side();
             side.forget_removed(&s);
             side.name_tracks(&s);
+            // MIDI Thru goes on without the audio: it still hears of a track taken out of record.
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+            self.sync_output.lock().unwrap_or_else(PoisonError::into_inner).follow_session(&s);
             return false;
         }
         let mut side = self.side();
@@ -1807,7 +1812,10 @@ impl Player {
     }
 
     /// Play MIDI devices through record-enabled and input-monitored MIDI and instrument tracks.
+    /// Its input also goes out on the MIDI output of those tracks (MIDI Thru).
     pub fn set_midi(&self, feed: Arc<midi::MidiFeed>) {
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+        self.sync_output.lock().unwrap_or_else(PoisonError::into_inner).set_feed(feed.clone());
         self.side().send_midi(&self.tx, feed);
     }
 
@@ -1888,6 +1896,15 @@ impl Player {
     pub fn record_busses(&self, takes: &[record::Recorder], start: Option<Samples>) {
         let taps = takes.iter().filter_map(|take| take.tap(start)).collect();
         self.side().give_busses(&self.tx, taps);
+    }
+
+    /// The user pressed Stop (after [`Self::stop`]): MIDI Thru lets go of the notes and pedals it
+    /// holds on the MIDI outputs at once, whether or not the transport was playing. A stop the
+    /// user did not ask for (the end of the playback, a refused start) leaves them to the
+    /// transport's own stop.
+    pub fn release_thru(&self) {
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+        self.sync_output.lock().unwrap_or_else(PoisonError::into_inner).release_thru();
     }
 
     /// Stop. Auditions sent before this never sound after it, even when they reach the audio
