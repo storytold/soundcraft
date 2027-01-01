@@ -55,10 +55,11 @@ Chinese, Japanese and Korean, and in Han shapes for every other language; the Ha
 answers the Simplified-only characters (页, 选). Traditional Chinese would need its own Han face,
 since the Han list is Simplified-first.
 
-A first-pass Polish (`pl`) catalog adds all distinct labels in the current reference-menu list,
+The Polish (`pl`) catalog includes 1,663 distinct UI keys, covering all 511 distinct labels in the reference-menu list,
 plus selected Appearance, session setup, dialogs, file recovery, preferences and transport controls.
-It does not translate every UI string or any engine error template. The added Polish wording was
-reviewed by the contributor, a native Polish speaker. This does not change the target-language coverage estimate above.
+It does not translate every UI string or any engine error template. The original 1,662 Polish entries were
+reviewed by the contributor, a native Polish speaker; the Russian language selector label was added during integration.
+This does not change the target-language coverage estimate above.
 
 ## Usage
 

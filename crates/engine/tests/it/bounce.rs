@@ -1637,6 +1637,33 @@ fn a_plugin_sample_is_heard_where_the_midi_track_offset_puts_the_notes() {
     assert_eq!(bounce(&mut e, 0)["missing_audio"], named, "earlier: the notes play before the clip");
 }
 
+/// A note rings on after its clip ends, and with it the plugin's sample: a bounce that starts there names it.
+#[test]
+fn a_plugin_sample_is_heard_while_a_note_rings_past_its_clip() {
+    use serde_json::json;
+    let dir = tempfile::tempdir().unwrap();
+    let mut e = with_missing_audio(dir.path(), &["Vox"]);
+    let s = e.session_mut();
+    s.tracks[0].mixer.mute = true;
+    let source = s.sources[0].id;
+    let keys = s.add_track(soundcraft_model::TrackKind::Instrument, soundcraft_model::ChannelFormat::Stereo, Some("Keys"));
+    let mut sequence = soundcraft_midi::Sequence::default();
+    // From the start of the clip to 3 s, and the clip is 1 s long.
+    let length = s.tempo.samples_to_ticks(144_000, s.sample_rate);
+    sequence.notes.push(soundcraft_midi::Note { pitch: 60, velocity: 100, release_velocity: 64, channel: 0, start: 0, length });
+    let clip = soundcraft_model::Clip::midi(s.new_clip_id(), "Keys", 0, 48_000, sequence);
+    soundcraft_engine::edit::place_clip(s, keys, clip);
+    let mut sampler = soundcraft_model::Insert::new("ir_reverb");
+    sampler.sample = Some(source);
+    s.track_mut(keys).unwrap().instrument = Some(sampler);
+    let path = dir.path().join("Mix.wav");
+    let mut bounce =
+        |start: i64| e.execute("file.bounce_mix", &json!({"path": path, "replace": true, "start": start, "end": start + 48_000})).unwrap();
+
+    assert_eq!(bounce(96_000)["missing_audio"], json!([{"audio": "Vox take", "track": "Keys"}]), "the note still sounds");
+    assert!(bounce(192_000).get("missing_audio").is_none(), "the note is over");
+}
+
 /// A muted track whose pre-fader send is in the mix gets no stem while its file is missing, so the answer names it.
 #[test]
 fn stems_name_the_missing_audio_of_a_muted_track_that_still_sends() {
@@ -1682,7 +1709,6 @@ fn stems_name_the_missing_sample_of_a_return_once_for_all_muted_tracks() {
     assert_eq!(named.iter().filter(|t| **t == "Verb").count(), 1, "{named:?}");
     assert!(named.contains(&"Vox") && named.contains(&"Bass"), "{named:?}");
 }
-
 /// A session copied without its audio can miss hundreds of files: the sentence stays short, the list doesn't.
 #[test]
 fn a_bounce_without_many_files_lists_them_all_in_a_short_warning() {
@@ -1916,4 +1942,42 @@ fn stem_job_checks_the_combined_start_and_length_before_creating_the_folder() {
     let valid = serde_json::json!({"dir": destination,"start": MAX_POSITION - 1,"length":1});
     assert!(soundcraft_engine::cmd::stems_job(&e, &valid).is_ok());
     assert!(destination.is_dir());
+}
+
+/// A delay that goes up on the way makes the file longer by as much, at the session's rate and at another, also when
+/// the bounce is normalized and so renders twice.
+#[test]
+fn a_bounce_goes_on_for_a_delay_that_goes_up_on_the_way() {
+    let mut e = soundcraft_engine::Engine::default();
+    let frames = 9_600usize;
+    let mut click = vec![0.0f32; frames];
+    click[9_500] = 0.5;
+    let audio = craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![click.clone(), click] };
+    let s = e.session_mut();
+    let track = s.add_track(soundcraft_model::TrackKind::Audio, soundcraft_model::ChannelFormat::Stereo, Some("Click"));
+    s.add_track(soundcraft_model::TrackKind::Audio, soundcraft_model::ChannelFormat::Stereo, Some("Slow"));
+    let source = soundcraft_engine::io::add_source(s, "click", audio, None, FileFormat::Wav);
+    let clip = soundcraft_model::Clip::audio(s.new_clip_id(), "click", source, 0, 0, frames as i64);
+    soundcraft_engine::edit::place_clip(s, track, clip);
+    e.execute("mix.insert", &serde_json::json!({"track": "Slow", "slot": 0, "plugin": "compressor"})).unwrap();
+    for (at, value) in [(4_799, 0.0), (4_800, 5.0)] {
+        let point = serde_json::json!({"track": "Slow", "param": "plugin:a:lookahead", "at": at, "value": value});
+        e.execute("automation.set_point", &point).unwrap();
+    }
+    let dir = scratch("bounce-growing-delay");
+    for (rate, long, at) in [(48_000, 9_840, 9_740), (96_000, 19_680, 19_480)] {
+        for normalize in [false, true] {
+            let path = dir.join(format!("Mix-{rate}-{normalize}.wav"));
+            let params = serde_json::json!({
+                "path": path, "bit_depth": "32f", "dither": false, "normalize": normalize, "sample_rate": rate, "start": 0, "end": frames,
+            });
+            let told = e.execute("file.bounce_mix", &params).unwrap();
+            assert_eq!((&told["frames"], &told["seconds"]), (&serde_json::json!(long), &serde_json::json!(0.205)));
+            let (_, file) = craft_audio::decode(&std::fs::read(&path).unwrap(), None).unwrap();
+            let left = &file.channels[0];
+            let loudest = (0..left.len()).max_by(|a, b| left[*a].abs().total_cmp(&left[*b].abs())).unwrap();
+            assert_eq!((left.len(), loudest), (long, at), "{rate} Hz, normalize={normalize}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
 }

@@ -505,6 +505,7 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Playback Engine..." => "Silnik odtwarzania...",
         "Plugin Automation" => "Automatyka wtyczek",
         "Polish" => "Polski",
+        "Russian" => "Rosyjski",
         "Portuguese (Brazil)" => "Portugalski (Brazylia)",
         "Power" => "Moc",
         "Pre-Fader Metering" => "Pomiar przed tłumikiem",
@@ -893,18 +894,14 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "All instruments" => "Wszystkie instrumenty",
         "All plugins" => "Wszystkie wtyczki",
         "Also showing: {names}" => "Widoczne również: {names}",
-        "An import is using that file: wait for it to finish, or cancel it" => {
-            "Import używa tego pliku: zaczekaj na jego zakończenie lub anuluj go"
-        }
+        "An import is using that file: wait for it to finish, or cancel it" => "Import używa tego pliku: zaczekaj na jego zakończenie lub anuluj go",
         "An insert can't go in the instrument slot: drop it on an insert slot" => {
             "Insert nie może trafić do gniazda instrumentu: upuść go w gnieździe insertu"
         }
         "An instrument goes only in another instrument or MIDI track's instrument slot" => {
             "Instrument może trafić tylko do gniazda instrumentu innej ścieżki instrumentu lub MIDI"
         }
-        "An open-source digital audio workstation from the ArtCraft team." => {
-            "Otwartoźródłowa cyfrowa stacja robocza audio zespołu ArtCraft."
-        }
+        "An open-source digital audio workstation from the ArtCraft team." => "Otwartoźródłowa cyfrowa stacja robocza audio zespołu ArtCraft.",
         "Analyses the captured range on the selected tracks." => "Analizuje przechwycony zakres na zaznaczonych ścieżkach.",
         "Analyze" => "Analizuj",
         "Analyze at most {minutes} minutes at a time." => "Analizuj nie więcej niż {minutes} min jednocześnie.",
@@ -949,9 +946,7 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Cannot play: “{name}” is not running. Use Reconnect audio device in Setup › Playback Engine." => {
             "Nie można odtwarzać: „{name}” nie działa. Użyj polecenia Połącz ponownie urządzenie audio w Ustawienia › Silnik odtwarzania."
         }
-        "Cannot record: a take is already being recorded. Stop it first." => {
-            "Nie można nagrywać: trwa nagrywanie ujęcia. Najpierw je zatrzymaj."
-        }
+        "Cannot record: a take is already being recorded. Stop it first." => "Nie można nagrywać: trwa nagrywanie ujęcia. Najpierw je zatrzymaj.",
         "Cannot record: no MIDI input device is connected (Setup > Playback Engine lists them)" => {
             "Nie można nagrywać: nie podłączono urządzenia wejściowego MIDI (lista urządzeń znajduje się w Ustawienia > Silnik odtwarzania)"
         }
@@ -961,9 +956,7 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Cannot record: the audio engine has not finished the previous record pass yet (is the audio device running?)" => {
             "Nie można nagrywać: silnik audio nie zakończył jeszcze poprzedniego przebiegu nagrywania (czy urządzenie audio działa?)"
         }
-        "Cannot record: the audio output device has not answered yet." => {
-            "Nie można nagrywać: urządzenie wyjściowe audio jeszcze nie odpowiada."
-        }
+        "Cannot record: the audio output device has not answered yet." => "Nie można nagrywać: urządzenie wyjściowe audio jeszcze nie odpowiada.",
         "Cannot record: the last take couldn't be read from its Media Folder and is still waiting to be placed." => {
             "Nie można nagrywać: ostatniego ujęcia nie udało się odczytać z jego folderu mediów i nadal czeka na umieszczenie."
         }
@@ -1001,9 +994,7 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
             "Kliknij, aby wybrać wtyczkę. Kliknij prawym przyciskiem, aby otworzyć szybkie menu. {many}"
         }
         "Click to replace the plugin" => "Kliknij, aby zastąpić wtyczkę",
-        "Click to select, double-click to insert with this preset" => {
-            "Kliknij, aby zaznaczyć; kliknij dwukrotnie, aby wstawić z tym presetem"
-        }
+        "Click to select, double-click to insert with this preset" => "Kliknij, aby zaznaczyć; kliknij dwukrotnie, aby wstawić z tym presetem",
         "Click: open instrument · right-click: change · drag to another instrument or MIDI track to move it · {alt}drag to copy it" => {
             "Kliknij: otwórz instrument · kliknij prawym przyciskiem: zmień · przeciągnij na inną ścieżkę instrumentu lub MIDI, aby przenieść · {alt}przeciągnij, aby skopiować"
         }
@@ -1016,9 +1007,7 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Clipped: click to clear the clip lights" => "Przesterowanie: kliknij, aby wyczyścić wskaźniki przesterowania",
         "Clips" => "Klipy",
         "Clips cannot be set to no color yet; they are unchanged" => "Nie można jeszcze ustawić klipów bez koloru; pozostają bez zmian",
-        "Clips retain all available audio before and after each edit." => {
-            "Klipy zachowują cały dostępny materiał audio przed i po każdym cięciu."
-        }
+        "Clips retain all available audio before and after each edit." => "Klipy zachowują cały dostępny materiał audio przed i po każdym cięciu.",
         "Close" => "Zamknij",
         "Close Plugin Editor" => "Zamknij edytor wtyczki",
         "Collapsed folder. Clips in view are on hidden preview rows." => {
@@ -1076,18 +1065,14 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Density" => "Gęstość",
         "Device default" => "Domyślne ustawienie urządzenia",
         "Device default ({} samples)" => "Domyślne ustawienie urządzenia ({} próbek)",
-        "Device dropouts (xruns): not reported by this audio system" => {
-            "Przerwy w pracy urządzenia (xruns): ten system audio ich nie zgłasza"
-        }
+        "Device dropouts (xruns): not reported by this audio system" => "Przerwy w pracy urządzenia (xruns): ten system audio ich nie zgłasza",
         "Device dropouts (xruns): {}" => "Przerwy w pracy urządzenia (xruns): {}",
         "Disk: {} files played from disk; {} samples read late, {} reads failed" => {
             "Dysk: {} plików odtwarzanych z dysku; {} próbek odczytanych z opóźnieniem, {} nieudanych odczytów"
         }
         "Divergence, {track}" => "Dywergencja, {track}",
         "Done: {action}" => "Zakończono: {action}",
-        "Drag across a take to use that part in the main playlist" => {
-            "Przeciągnij po ujęciu, aby użyć tego fragmentu na głównej liście ujęć"
-        }
+        "Drag across a take to use that part in the main playlist" => "Przeciągnij po ujęciu, aby użyć tego fragmentu na głównej liście ujęć",
         "Drag to set the length. Alt-drag sets pre- and post-roll to the same length." => {
             "Przeciągnij, aby ustawić długość. Alt+przeciąganie ustawia taką samą długość odtwarzania przed i po zakresie."
         }
@@ -1128,16 +1113,12 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Failed: {reason}" => "Błąd: {reason}",
         "Favorite" => "Ulubione",
         "Favorites" => "Ulubione",
-        "Favorites and hidden plugins are kept for this run only." => {
-            "Ulubione i ukryte wtyczki zostaną zapamiętane tylko do zamknięcia programu."
-        }
+        "Favorites and hidden plugins are kept for this run only." => "Ulubione i ukryte wtyczki zostaną zapamiętane tylko do zamknięcia programu.",
         "Feeding {}" => "Kierowane do {}",
         "Files" => "Pliki",
         "Fill" => "Wypełnij",
         "Fill {row} with a pattern" => "Wypełnij {row} wzorcem",
-        "Fills the selection on the selected tracks with a new clip." => {
-            "Wypełnia zaznaczony zakres na zaznaczonych ścieżkach nowym klipem."
-        }
+        "Fills the selection on the selected tracks with a new clip." => "Wypełnia zaznaczony zakres na zaznaczonych ścieżkach nowym klipem.",
         "Find groups" => "Znajdź grupy",
         "Find tracks" => "Znajdź ścieżki",
         "Finish or cancel the bounce before recording" => "Zakończ lub anuluj eksport przed nagrywaniem",
@@ -1152,9 +1133,7 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Folder to scan" => "Folder do skanowania",
         "For every {plugin}" => "Dla wszystkich instancji {plugin}",
         "Format off" => "Format wyłączony",
-        "Formats, extra folders and the files that couldn't be loaded" => {
-            "Formaty, dodatkowe foldery i pliki, których nie udało się wczytać"
-        }
+        "Formats, extra folders and the files that couldn't be loaded" => "Formaty, dodatkowe foldery i pliki, których nie udało się wczytać",
         "Found {n} recording(s) in the Media Folders." => "Nagrania znalezione w folderach mediów: {n}.",
         "Freeze cancelled" => "Anulowano zamrażanie",
         "Freezing {name}" => "Zamrażanie: {name}",
@@ -1219,9 +1198,7 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         }
         "In {}" => "Wej. {}",
         "In {}-{}" => "Wej. {}–{}",
-        "Includes alternate takes and muted clips. Refresh after editing." => {
-            "Uwzględnia alternatywne ujęcia i wyciszone klipy. Odśwież po edycji."
-        }
+        "Includes alternate takes and muted clips. Refresh after editing." => "Uwzględnia alternatywne ujęcia i wyciszone klipy. Odśwież po edycji.",
         "Input" => "Wejście",
         "Input Quantize" => "Kwantyzacja wejścia",
         "Input Quantize settings" => "Ustawienia kwantyzacji wejścia",
@@ -1268,9 +1245,7 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Link {name}" => "Połącz {name}",
         "Linked Media ({n} offline)" => "Połączone media (niedostępne: {n})",
         "List view" => "Widok listy",
-        "Listening to “{name}”: the default audio input did not open." => {
-            "Odsłuch „{name}”: nie udało się otworzyć domyślnego wejścia audio."
-        }
+        "Listening to “{name}”: the default audio input did not open." => "Odsłuch „{name}”: nie udało się otworzyć domyślnego wejścia audio.",
         "Listening to “{name}”: “{chosen}” is not connected." => "Odsłuch „{name}”: „{chosen}” nie jest podłączone.",
         "Load Impulse Response…" => "Wczytaj odpowiedź impulsową…",
         "Load Sample…" => "Wczytaj próbkę…",
@@ -1278,9 +1253,7 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Loaded preset {name}" => "Wczytano preset {name}",
         "Loaded preset {name}, also on linked tracks: {n}" => "Wczytano preset {name}, również na powiązanych ścieżkach (liczba: {n})",
         "Locate source files in:" => "Znajdź pliki źródłowe w:",
-        "Loop record cancelled: every take of the pass was discarded" => {
-            "Anulowano nagrywanie w pętli: odrzucono wszystkie ujęcia z tego przebiegu"
-        }
+        "Loop record cancelled: every take of the pass was discarded" => "Anulowano nagrywanie w pętli: odrzucono wszystkie ujęcia z tego przebiegu",
         "Loop take discarded: recording stopped before the loop start" => {
             "Odrzucono ujęcie w pętli: nagrywanie zatrzymało się przed początkiem pętli"
         }
@@ -1288,15 +1261,11 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
             "Odrzucono ujęcie w pętli: nagrywanie zatrzymało się przed połową pierwszego przebiegu"
         }
         "Loop take not placed" => "Nie umieszczono ujęcia w pętli",
-        "Loop take not placed: its recorded file could not be read" => {
-            "Nie umieszczono ujęcia w pętli: nie udało się odczytać jego nagranego pliku"
-        }
+        "Loop take not placed: its recorded file could not be read" => "Nie umieszczono ujęcia w pętli: nie udało się odczytać jego nagranego pliku",
         "Loop-recorded {} take(s)" => "Ujęcia nagrane w pętli: {}",
         "Loop-recorded {} take(s) and {} MIDI clip(s)" => "Ujęcia nagrane w pętli: {} i klipy MIDI: {}",
         "Loudness" => "Głośność odczuwalna",
-        "Low-passes what surround panners send to the LFE" => {
-            "Filtruje dolnoprzepustowo sygnał kierowany do LFE przez panoramowanie przestrzenne"
-        }
+        "Low-passes what surround panners send to the LFE" => "Filtruje dolnoprzepustowo sygnał kierowany do LFE przez panoramowanie przestrzenne",
         "MIDI EDITOR" => "EDYTOR MIDI",
         "MIDI Editor: {clip}" => "Edytor MIDI: {clip}",
         "MIDI Editor: {clip}, also showing: {names}" => "Edytor MIDI: {clip}, widoczne również: {names}",
@@ -1398,12 +1367,8 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "No object tracks. Object routing isn't available yet." => "Brak ścieżek obiektowych. Routing obiektów nie jest jeszcze dostępny.",
         "No parameters." => "Brak parametrów.",
         "No plugins match." => "Brak pasujących wtyczek.",
-        "No slot picked: inserts on {track}'s first free slot" => {
-            "Nie wybrano gniazda: wstawianie do pierwszego wolnego gniazda na {track}"
-        }
-        "No slot picked: select a track, or click an empty insert slot" => {
-            "Nie wybrano gniazda: zaznacz ścieżkę lub kliknij puste gniazdo insertu"
-        }
+        "No slot picked: inserts on {track}'s first free slot" => "Nie wybrano gniazda: wstawianie do pierwszego wolnego gniazda na {track}",
+        "No slot picked: select a track, or click an empty insert slot" => "Nie wybrano gniazda: zaznacz ścieżkę lub kliknij puste gniazdo insertu",
         "No sound on {outputs}. See Setup › Playback Engine." => "Brak dźwięku na {outputs}. Sprawdź Ustawienia › Silnik odtwarzania.",
         "No sound: no audio output is open." => "Brak dźwięku: żadne wyjście audio nie jest otwarte.",
         "No sound: the audio output “{name}” is not running." => "Brak dźwięku: wyjście audio „{name}” nie działa.",
@@ -1413,9 +1378,7 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         }
         "No track matches." => "Brak pasującej ścieżki.",
         "No tracks match" => "Brak pasujących ścieżek",
-        "Non-destructive, applied at playback to the selected MIDI tracks." => {
-            "Niedestrukcyjnie, podczas odtwarzania zaznaczonych ścieżek MIDI."
-        }
+        "Non-destructive, applied at playback to the selected MIDI tracks." => "Niedestrukcyjnie, podczas odtwarzania zaznaczonych ścieżek MIDI.",
         "None yet" => "Jeszcze brak",
         "Not a value for this parameter" => "To nie jest prawidłowa wartość tego parametru",
         "Not connected: {folder}" => "Niepodłączony folder: {folder}",
@@ -1515,9 +1478,7 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Record offset" => "Przesunięcie nagrania",
         "Record on a New Track" => "Nagrywaj na nowej ścieżce",
         "Record take cancelled: nothing was kept" => "Anulowano nagrywanie ujęcia: niczego nie zachowano",
-        "Recording at 24-bit uses {per_min:.1} MB per mono track-minute" => {
-            "Nagrywanie 24-bitowe zajmuje {per_min:.1} MB na minutę ścieżki mono"
-        }
+        "Recording at 24-bit uses {per_min:.1} MB per mono track-minute" => "Nagrywanie 24-bitowe zajmuje {per_min:.1} MB na minutę ścieżki mono",
         "Recover" => "Odzyskaj",
         "Recover Unsaved Work" => "Odzyskaj niezapisane zmiany",
         "Recovery will open a copy to protect the original." => "Odzyskiwanie otworzy kopię, aby chronić oryginał.",
@@ -1605,9 +1566,7 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Session comments" => "Komentarze sesji",
         "Session file: {p}" => "Plik sesji: {p}",
         "Session key: {key}" => "Tonacja sesji: {key}",
-        "Session media: {} files, {:.1} MB in memory (32-bit float)" => {
-            "Media sesji: {} plików, {:.1} MB w pamięci (32-bit zmiennoprzecinkowo)"
-        }
+        "Session media: {} files, {:.1} MB in memory (32-bit float)" => "Media sesji: {} plików, {:.1} MB w pamięci (32-bit zmiennoprzecinkowo)",
         "Session rate" => "Częstotliwość próbkowania sesji",
         "Set Tempo" => "Ustaw tempo",
         "Set the input of 1 track" => "Ustawiono wejście 1 ścieżki",
@@ -1702,9 +1661,7 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "The device runs at {} samples, not {}." => "Urządzenie działa z buforem o rozmiarze {}, a nie {} próbek.",
         "The device runs only at {} samples." => "Urządzenie działa tylko z buforem o rozmiarze {} próbek.",
         "The device was opened with {} samples, not {}." => "Urządzenie otwarto z buforem o rozmiarze {}, a nie {} próbek.",
-        "The drop was cancelled: the clips changed while you dragged them." => {
-            "Anulowano upuszczenie: klipy zmieniły się podczas przeciągania."
-        }
+        "The drop was cancelled: the clips changed while you dragged them." => "Anulowano upuszczenie: klipy zmieniły się podczas przeciągania.",
         "The end cannot be beyond {max} samples." => "Koniec nie może przekraczać {max} próbek.",
         "The keys of {command} are fixed: one shortcut cannot say which of its choices to run." => {
             "Klawisze polecenia {command} są stałe: jeden skrót nie może określić, którą z jego opcji uruchomić."
