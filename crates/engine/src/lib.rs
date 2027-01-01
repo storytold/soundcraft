@@ -2189,6 +2189,7 @@ impl Engine {
         let played_to = self.keep_timeline_selection(&cur, h.played_to);
         self.keep_runtime_track_states(&cur);
         self.locked_takes.follow_history(&cur, &self.doc, true);
+        self.locked_takes.restore_cleared(&self.doc, Some(h.step));
         self.locked_takes.keep_files(&cur, &mut self.doc);
         let past = self.history_doc(Arc::clone(&cur));
         self.keep_recording_inputs(&cur);
@@ -2228,6 +2229,9 @@ impl Engine {
         let played_to = self.keep_timeline_selection(&cur, h.played_to);
         self.keep_runtime_track_states(&cur);
         self.locked_takes.follow_history(&cur, &self.doc, false);
+        // Redo of a Clear clears again the takes whose files Undo of it brought back.
+        self.locked_takes.redo_clear(h.step);
+        self.locked_takes.restore_cleared(&self.doc, None);
         self.locked_takes.keep_files(&cur, &mut self.doc);
         let past = self.history_doc(Arc::clone(&cur));
         self.keep_recording_inputs(&cur);

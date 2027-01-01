@@ -51,6 +51,7 @@ impl OverEditLocked {
 /// session (the Clip List) all the same; the clip is kept here until it is placed, the next record
 /// pass ends or the session is replaced. From then on its file stays in the Clip List through Undo,
 /// Redo and a canceled gesture ([`LockedTakes::keep_files`]), after it is no longer held too, until the session is replaced.
+/// Clip List › Clear of a take no longer held ends that, and Undo of the Clear restores it.
 /// Undo or Redo that takes its track away while it is held lets it and its file go: a track made
 /// afterwards can take the same id.
 #[derive(Debug, Clone, PartialEq)]
@@ -91,6 +92,9 @@ struct History {
     /// The audio the take's file has had in the session: which recording it is, whatever Save
     /// names the file (Save As opens a new stream for a take that plays from its file).
     audios: Vec<Arc<SourceAudio>>,
+    /// The step of Clip List › Clear that Undo took back while the take was looked after again:
+    /// Redo of that step clears it once more ([`LockedTakes::redo_clear`]).
+    cleared_by: Option<u64>,
 }
 
 impl History {
@@ -126,6 +130,9 @@ pub struct LockedTakes {
     /// Takes held before that no longer are (a later pass ended, or they were placed): only their
     /// files are still looked after.
     earlier: Vec<HeldTake>,
+    /// Takes of `earlier` whose file Clip List › Clear took out of the session: Undo of the Clear
+    /// brings them back ([`Self::restore_cleared`]).
+    cleared: Vec<HeldTake>,
 }
 
 impl LockedTakes {
@@ -143,9 +150,42 @@ impl LockedTakes {
     }
 
     /// Clip List › Clear took `sources` out of the session: the files of takes no longer held are
-    /// ordinary entries again, so Redo of the Clear takes them out.
+    /// ordinary entries again, so Redo of the Clear takes them out. They are kept apart until Undo
+    /// of the Clear brings the files back ([`Self::restore_cleared`]).
     pub(crate) fn files_cleared(&mut self, sources: &BTreeSet<SourceId>) {
-        self.earlier.retain(|h| h.clip.source().is_none_or(|id| !sources.contains(&id)));
+        let (gone, kept): (Vec<HeldTake>, Vec<HeldTake>) =
+            std::mem::take(&mut self.earlier).into_iter().partition(|h| h.clip.source().is_some_and(|id| sources.contains(&id)));
+        self.earlier = kept;
+        for mut h in gone {
+            h.history.cleared_by = None;
+            self.cleared.push(h);
+        }
+    }
+
+    /// Undo or Redo of the step `step` (an Undo's; None for a Redo) made `after` the document:
+    /// the takes whose files a Clear took out and `after` names again are looked after once more,
+    /// so the next Undo keeps their files.
+    pub(crate) fn restore_cleared(&mut self, after: &Session, step: Option<u64>) {
+        let (back, still): (Vec<HeldTake>, Vec<HeldTake>) = std::mem::take(&mut self.cleared)
+            .into_iter()
+            .partition(|h| h.clip.source().zip(h.file.as_deref()).is_some_and(|(id, file)| names_file(after, id, file)));
+        self.cleared = still;
+        for mut h in back {
+            h.history.cleared_by = step;
+            self.earlier.push(h);
+        }
+    }
+
+    /// Redo of the step `step` is about to make the document: the takes that Undo of that step,
+    /// a Clip List › Clear, brought back are cleared again, and their files go with it.
+    pub(crate) fn redo_clear(&mut self, step: u64) {
+        let (again, kept): (Vec<HeldTake>, Vec<HeldTake>) =
+            std::mem::take(&mut self.earlier).into_iter().partition(|h| h.history.cleared_by == Some(step));
+        self.earlier = kept;
+        for mut h in again {
+            h.history.cleared_by = None;
+            self.cleared.push(h);
+        }
     }
 
     /// Undo or Redo replaced `before` with `after`: let go of the takes whose track it takes away

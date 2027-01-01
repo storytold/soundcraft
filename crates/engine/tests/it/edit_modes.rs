@@ -2569,6 +2569,40 @@ fn a_take_held_before_keeps_its_file_in_the_clip_list_through_undo() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Clip List › Clear of a take held by an earlier pass ends the care for its file, and Undo of the Clear
+/// restores it: an Undo past the lock keeps the file, Redo of the Clear takes it out again, and so on round again.
+#[test]
+fn undo_of_a_clear_restores_the_care_for_an_earlier_takes_file() {
+    let dir = std::env::temp_dir().join(format!("soundcraft-held-clear-undo-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (first, second) = (dir.join("Take_01.wav"), dir.join("Take_02.wav"));
+    std::fs::write(&first, wav_24k()).unwrap();
+    std::fs::write(&second, wav_24k()).unwrap();
+    let (mut e, t, ids) = long("slip", &[(0, 96_000, 0)]);
+    run(&mut e, "clip.edit_lock", json!({"clips": [ids[0].0]}));
+    assert!(soundcraft_engine::io::add_recording(&mut e, 12_000, vec![(t, first)], None).is_empty());
+    let s = e.session_arc();
+    e.locked_takes.next_pass(&s);
+    assert!(soundcraft_engine::io::add_recording(&mut e, 12_000, vec![(t, second)], None).is_empty());
+    let file = entries(&e, "Take_01")[0].0;
+    run(&mut e, "clip.clear", json!({"sources": [file]}));
+    assert!(entries(&e, "Take_01").is_empty());
+    for round in 0..2 {
+        assert!(e.undo(), "undo the Clear");
+        assert_eq!(entries(&e, "Take_01").len(), 1, "{round}: the Clear is undone");
+        assert!(e.undo(), "undo the lock");
+        assert_eq!((entries(&e, "Take_01").len(), entries(&e, "Take_02").len()), (1, 1), "{round}: both files stay past the lock");
+        assert!(e.redo() && e.redo(), "redo the lock and the Clear");
+        assert_eq!((entries(&e, "Take_01").len(), entries(&e, "Take_02").len()), (0, 1), "{round}: the Clear is redone");
+    }
+    // A new edit ends the Redo list: the file is still there after an Undo past the lock.
+    assert!(e.undo(), "undo the Clear");
+    run(&mut e, "clip.rename", json!({"clip": ids[0].0, "name": "Renamed"}));
+    assert!(e.undo() && e.undo(), "undo the rename and the lock");
+    assert_eq!(entries(&e, "Take_01").len(), 1, "the file stays once the Redo list is gone");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Undo takes away the playlist a take is held on (Duplicate, New Playlist), and Redo brings it back: the take
 /// goes to it again. While it is away the take is left out, and it never goes to a playlist made instead of it.
 #[test]
