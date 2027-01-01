@@ -7,7 +7,7 @@ use super::{AutoParam, BusId, ChannelFormat, MAX_MAIN_CHANNELS, MixEngine, Range
 
 /// Ceiling on one in-memory offline render (samples summed over channels): 2^29 f32 = 2 GiB, about
 /// 93 minutes of stereo at 48 kHz. Longer requests are truncated rather than exhausting memory;
-/// [`RangeRender`] streams any length.
+/// [`RangeRender`] streams any length. A latency that goes up on the way adds its own few samples to that.
 pub const MAX_RENDER_SAMPLES: usize = 1 << 29;
 
 /// Offline render of the main mix over `range` (planar, [`main_channels`] channels in SMPTE/WAV
@@ -106,7 +106,7 @@ const INSTRUMENT_WARM_UP_SECONDS: f64 = 0.25;
 /// milliseconds after its first block.
 const INSTRUMENT_SETTLE: std::time::Duration = std::time::Duration::from_millis(250);
 
-/// How long it waits instead without another read once the process has read a file: loading pauses for
+/// How long it waits instead without another sign of loading once the process has read a file, and always on macOS: loading pauses for
 /// longer than [`INSTRUMENT_SETTLE`] on a busy machine, and a render that starts then lacks sounds.
 const INSTRUMENT_QUIET: std::time::Duration = std::time::Duration::from_secs(1);
 
@@ -126,8 +126,12 @@ pub struct RangeRender {
     tmp: Vec<Vec<f32>>,
     start: Samples,
     done: usize,
+    /// The range, and the flush of the latency as it is now.
     total: usize,
+    /// The first block's latency, which is trimmed off the head.
     latency: usize,
+    /// How much longer than that the latency is now, or what went out past the range and that already.
+    grown: usize,
     /// The start of the render while it goes on, see [`RangeRender::render_first`].
     starting: Option<Starting>,
     wait: Wait,
@@ -167,7 +171,7 @@ impl RangeRender {
     pub fn tracks_heard(&self, s: &Session) -> std::collections::HashSet<TrackId> {
         let delivered = Range::new(
             self.start,
-            self.start.saturating_add(i64::try_from(self.done.min(self.total.saturating_sub(self.latency))).unwrap_or(i64::MAX)),
+            self.start.saturating_add(i64::try_from(self.done.min(self.total.saturating_sub(self.latency + self.grown))).unwrap_or(i64::MAX)),
         );
         self.eng.tracks_heard(s, self.bus(), delivered)
     }
@@ -195,6 +199,7 @@ impl RangeRender {
             done: 0,
             total: len,
             latency: 0,
+            grown: 0,
             starting: None,
             wait: Wait::new(INSTRUMENT_SETTLE, INSTRUMENT_QUIET, INSTRUMENT_WAIT_LIMIT),
         }
@@ -210,6 +215,12 @@ impl RangeRender {
     /// [`MixEngine::missing_plugins`]). Known after the first block.
     pub fn missing_plugins(&self, s: &Session) -> Vec<(TrackId, usize)> {
         self.eng.missing_plugins(s, self.bus(), self.rendered())
+    }
+
+    /// How many samples the render delivers past the range's length, so far: what tracks held back for a latency that
+    /// went up on the way still have to play.
+    pub fn grown(&self) -> usize {
+        self.grown
     }
 
     /// The engine, for tests that hand it fake hosted plugins.
@@ -332,15 +343,26 @@ impl RangeRender {
         } else if !self.render_first(s, n, prepared) {
             return Some((&self.tmp, 0));
         }
+        let latency = match self.tap {
+            Tap::Bus(b) => self.eng.bus_latency(b),
+            Tap::PreFader(t) => self.eng.pre_fader_latency(s, t),
+            Tap::Main => self.eng.latency,
+        };
         if self.done == 0 {
             // The first block tells the mix's latency: render that much more and drop the head.
-            self.latency = match self.tap {
-                Tap::Bus(b) => self.eng.bus_latency(b),
-                Tap::PreFader(t) => self.eng.pre_fader_latency(s, t),
-                Tap::Main => self.eng.latency,
-            };
-            self.total = self.total.saturating_add(self.latency);
+            self.latency = latency;
+            self.total = self.total.saturating_add(latency);
+        } else {
+            // Every track is held back that much further than at the start: go on until the end of the range is through,
+            // and no longer, as what comes after the range would be heard. The latency counts until then: one that goes
+            // up holds that end back further, and one that goes down has let it through. What went out stays.
+            let more = latency.saturating_sub(self.latency);
+            let range = self.total - self.latency - self.grown;
+            self.grown = more.max(self.done.saturating_sub(range + self.latency));
+            self.total = range.saturating_add(self.latency).saturating_add(self.grown);
         }
+        // The latency can have gone down in a block that reaches past the range.
+        let n = n.min(self.total.saturating_sub(self.done));
         let skip = self.latency.saturating_sub(self.done).min(n);
         self.done += n;
         if skip > 0 && skip < n {
@@ -694,7 +716,13 @@ impl PreFaderRender {
     /// The next samples of the range, as [`RangeRender::next_block`] gives them.
     pub fn next_block(&mut self) -> Option<(&[Vec<f32>], usize)> {
         let before = self.render.done;
+        // Not past the range: a latency that went up on the way makes the render longer than what was asked for.
+        let given = before.saturating_sub(self.render.latency);
+        if given >= self.len {
+            return None;
+        }
         let (_, n) = self.render.next_block_inner(&self.solo, self.prepared.as_deref())?;
+        let n = n.min(self.len - given);
         self.note_delay(before);
         let block = &self.render.tmp;
         if !self.mono {

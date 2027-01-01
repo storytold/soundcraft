@@ -440,6 +440,7 @@ impl SoundApp {
             Some(p) => (p.position(), p.heard_lag(self.engine.session().sample_rate.hz())),
             None => (self.engine.transport.position, 0),
         };
+        let was_taking_midi = self.punch.is_some() && self.player.is_some() && self.taking_midi();
         let changes = &mut self.midi_take_changes;
         // The playhead going back in a loop pass: the loop went round. The take marks a round
         // only with the next entry it writes, so it may not have the mark yet.
@@ -506,6 +507,19 @@ impl SoundApp {
                 changes.spans.push(MidiTakeSpan { track, input, from: Some(now), to: None, sounding, heard });
             }
         }
+        // On a short post-roll the player must stay open until the last
+        // punched MIDI has been heard, even if it was armed during the pass.
+        if let (Some(punch), Some(player)) = (self.punch, &self.player) {
+            let taking = self.taking_midi();
+            if taking != was_taking_midi {
+                player.set_recording_punch(Some(punch), taking);
+            }
+        }
+    }
+
+    /// A track can have started its take at Record or later in the pass.
+    pub(super) fn taking_midi(&self) -> bool {
+        !self.midi_take_inputs.is_empty() || self.midi_take_changes.spans.iter().rev().any(|span| span.to.is_none())
     }
 
     /// The transport was moved to `at` (nothing to do outside a record pass). The audio engine
@@ -2132,12 +2146,25 @@ mod tests {
 
         #[test]
         fn what_is_played_after_a_punch_out_is_kept() {
+            check_after_punch_out(false);
+        }
+
+        #[test]
+        fn what_is_played_in_automatic_post_roll_is_kept() {
+            check_after_punch_out(true);
+        }
+
+        fn check_after_punch_out(automatic: bool) {
             let (mut app, keys, _) = app();
-            // Record again while recording and playing: the take ends, the playback goes on.
             app.engine.transport.playing = true;
             app.engine.transport.recording = true;
             app.engine.transport.position = 48_000;
-            app.engine.transport_requests.push(soundcraft_engine::TransportRequest::Record);
+            if automatic {
+                app.punch = Some(soundcraft_time::Range::new(0, 48_000));
+                app.play_end = Some(144_000);
+            } else {
+                app.engine.transport_requests.push(soundcraft_engine::TransportRequest::Record);
+            }
             app.handle_transport(0.0);
             assert!(app.is_playing() && !app.engine.transport.recording);
             app.retro.keep(&[ev(72_000, 0x90, 60, 100), ev(84_000, 0x80, 60, 0)]);

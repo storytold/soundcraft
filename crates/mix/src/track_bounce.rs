@@ -381,6 +381,7 @@ pub fn render_with_cancel(s: &Session, p: &Plan, canceled: impl Fn() -> bool) ->
         mb: BLOCK,
         external: false,
         offline: true,
+        session: s,
         unload: &[],
         offered: &mut super::parts::Offered::default(),
         adopt: &mut adopt,
@@ -421,6 +422,7 @@ pub fn render_with_cancel(s: &Session, p: &Plan, canceled: impl Fn() -> bool) ->
         armed_input: super::ArmedInput::Clips,
         monitor_only: false,
         recording: false,
+        midi_only: false,
     };
     let mut routed = planar(p.format.channels(), BLOCK)?;
     let processing_start = if t.kind == TrackKind::Instrument { checked_midi_offset(s, t)?.min(0) } else { p.range.start };

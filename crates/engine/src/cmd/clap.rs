@@ -48,7 +48,7 @@ pub(super) fn unknown_plugin(cmd: &str, id: &str) -> crate::EngineError {
 
 pub(super) fn held_error(cmd: &str, id: &str) -> Option<crate::EngineError> {
     let name = held_name(id)?;
-    let why = soundcraft_dsp::plugin_activity::HELD_REASON;
+    let why = soundcraft_dsp::plugin_activity::held_reason();
     Some(super::bad(cmd, format!("`{name}` isn't loaded: {why} (plugins.load_again loads it)")))
 }
 
@@ -56,6 +56,13 @@ pub(super) fn held_error(cmd: &str, id: &str) -> Option<crate::EngineError> {
 /// what is missing.
 pub(crate) fn held_by_track(s: &soundcraft_model::Session) -> Vec<(soundcraft_model::TrackId, String)> {
     s.tracks.iter().flat_map(|t| held_heard(t).into_iter().map(|(name, _)| (t.id, name))).collect()
+}
+
+/// Whether `s` uses installed plugins and none of them, heard or not, is kept switched off.
+pub(super) fn has_all_back(s: &soundcraft_model::Session) -> bool {
+    let used = s.tracks.iter().flat_map(|t| t.instrument.iter().chain(t.mixer.inserts.iter().flatten()));
+    let mut installed = used.filter(|i| soundcraft_mix::is_third_party(&i.plugin)).peekable();
+    installed.peek().is_some() && installed.all(|i| held_name(&i.plugin).is_none())
 }
 
 /// `s` without the plugins that are switched off now, each slot left empty.

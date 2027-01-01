@@ -105,6 +105,11 @@ impl Scale {
     }
 }
 
+/// `n` held to the range of an `i64`.
+fn saturate(n: i128) -> i64 {
+    i64::try_from(n).unwrap_or(if n < 0 { i64::MIN } else { i64::MAX })
+}
+
 /// A pitch class 0–11 (C = 0) from a note name such as `C`, `F#`, `Bb`, `E♭` or `B#`, ignoring case.
 pub fn parse_pitch_class(name: &str) -> Option<u8> {
     let mut chars = name.trim().chars();
@@ -150,13 +155,94 @@ impl KeyScale {
 
     /// Whether MIDI pitch `pitch` belongs to the key.
     pub fn contains(&self, pitch: i32) -> bool {
-        let step = (pitch - i32::from(self.root)).rem_euclid(12);
-        self.scale.intervals().iter().any(|i| i32::from(*i) == step)
+        self.contains_wide(pitch.into())
     }
 
     /// Whether MIDI pitch `pitch` is the key's root, in any octave.
     pub fn is_root(&self, pitch: i32) -> bool {
         pitch.rem_euclid(12) == i32::from(self.root)
+    }
+
+    /// The scale degree of the highest in-scale pitch at or below `pitch`, counted across octaves:
+    /// degree 0 is MIDI pitch `root`, and each octave adds as many degrees as the scale has notes.
+    /// A degree past either end of `i64` is held at that end.
+    pub fn degree_floor(&self, pitch: i64) -> i64 {
+        saturate(self.degree_wide(pitch.into()))
+    }
+
+    /// The in-scale pitch with index `degree` (the inverse of [`KeyScale::degree_floor`]); past
+    /// either end of `i64`, the last in-scale pitch inside it.
+    pub fn pitch_of_degree(&self, degree: i64) -> i64 {
+        self.pitch_within(degree.into())
+    }
+
+    /// `pitch` moved by `steps` scale degrees. From a pitch outside the scale, the first step goes
+    /// to the next in-scale pitch in that direction. It stops at the last in-scale pitch of `i64`.
+    pub fn step(&self, pitch: i64, steps: i64) -> i64 {
+        if steps == 0 {
+            return pitch;
+        }
+        let d = self.degree_wide(pitch.into());
+        let from = if self.contains_wide(pitch.into()) || steps > 0 { d } else { d + 1 };
+        self.pitch_within(from + i128::from(steps))
+    }
+
+    /// The in-scale pitch nearest `pitch`; halfway between two, the lower one. At an end of `i64`,
+    /// the nearest one an `i64` can name.
+    pub fn nearest(&self, pitch: i64) -> i64 {
+        let p = i128::from(pitch);
+        if self.contains_wide(p) {
+            return pitch;
+        }
+        let d = self.degree_wide(p);
+        let lower = p - self.pitch_wide(d) <= self.pitch_wide(d + 1) - p;
+        self.pitch_within(if lower { d } else { d + 1 })
+    }
+
+    /// The in-scale MIDI pitch (0–127) nearest `pitch`: beyond either end, the last in-scale pitch
+    /// inside the range.
+    pub fn clamp_midi(&self, pitch: i64) -> u8 {
+        let top = self.pitch_of_degree(self.degree_floor(127));
+        let bottom = self.pitch_of_degree(self.degree_floor(-1).saturating_add(1));
+        let p = self.nearest(pitch.clamp(0, 127)).clamp(bottom, top);
+        u8::try_from(p).unwrap_or(0)
+    }
+
+    /// MIDI `pitch` moved by `steps` scale degrees and kept within 0–127. Zero steps leave the
+    /// pitch as it is, in the scale or not.
+    pub fn step_midi(&self, pitch: u8, steps: i64) -> u8 {
+        if steps == 0 { pitch } else { self.clamp_midi(self.step(i64::from(pitch), steps)) }
+    }
+
+    // The arithmetic below is in `i128`: saturating in `i64` before taking a pitch class would
+    // change the class near either end.
+
+    fn contains_wide(&self, pitch: i128) -> bool {
+        let step = (pitch - i128::from(self.root)).rem_euclid(12);
+        self.scale.intervals().iter().any(|i| i128::from(*i) == step)
+    }
+
+    fn degree_wide(&self, pitch: i128) -> i128 {
+        let iv = self.scale.intervals();
+        let rel = pitch - i128::from(self.root);
+        let (octave, pc) = (rel.div_euclid(12), rel.rem_euclid(12));
+        // Intervals start at 0, so at least one is at or below `pc`.
+        let pos = iv.iter().filter(|i| i128::from(**i) <= pc).count() as i128 - 1;
+        octave * iv.len() as i128 + pos
+    }
+
+    fn pitch_wide(&self, degree: i128) -> i128 {
+        let iv = self.scale.intervals();
+        let n = iv.len() as i128;
+        let step = iv.get(degree.rem_euclid(n) as usize).copied().unwrap_or(0);
+        degree.div_euclid(n) * 12 + i128::from(self.root) + i128::from(step)
+    }
+
+    /// The pitch of `degree`, held to the in-scale pitches an `i64` can name.
+    fn pitch_within(&self, degree: i128) -> i64 {
+        let lowest = self.degree_wide(i128::from(i64::MIN) - 1) + 1;
+        let highest = self.degree_wide(i64::MAX.into());
+        saturate(self.pitch_wide(degree.clamp(lowest, highest)))
     }
 
     /// Read key text such as `D minor`, `Db major`, `f# Dorian` or `A harmonic_minor`. Text that is
