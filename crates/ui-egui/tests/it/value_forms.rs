@@ -105,8 +105,15 @@ fn tempo_change_opens_on_its_value_and_keeps_it_within_the_engine_limits() {
     h.key_press_modifiers(Modifiers::COMMAND, Key::A);
     h.event(Event::Text("5000".into()));
     h.run_steps(2);
+    let before = h.state().engine.session().tempo.tempo_at_tick(0);
     press(&mut h, Key::Enter);
-    // The field clamps what it is given, so the dialog never sends a tempo the engine refuses.
+    // The field clamps what it is given and the Enter that clamped it shows the range alert, so the dialog stays open
+    // and sends nothing yet.
+    assert!(h.state().dialogs.open_name().is_some(), "the Enter that clamped the tempo keeps the dialog open");
+    assert_eq!(h.state().engine.session().tempo.tempo_at_tick(0), before, "nothing is sent while the alert shows");
+    // The next Enter sends the clamped value, so the dialog never sends a tempo the engine refuses.
+    press(&mut h, Key::Enter);
+    assert_eq!(h.state().dialogs.open_name(), None, "Enter on the clamped value closes the dialog");
     let bpm = h.state().engine.session().tempo.tempo_at_tick(0);
     assert!(bpm <= 1000.0 && bpm > 120.0, "the typed tempo is kept within the limit: {bpm}");
 }
@@ -349,6 +356,23 @@ fn add_key_change_at_an_occupied_position_still_adds() {
     let keys = &h.state().engine.session().key_signatures;
     assert_eq!(keys.len(), 1, "{keys:?}");
     assert!(keys[0].1.ends_with("minor"), "{keys:?}");
+}
+
+/// The + beside the Key ruler's name adds as the menu item does, also where a change sits at the insertion point.
+#[test]
+fn the_key_rulers_add_key_still_adds_at_an_occupied_position() {
+    let mut h = harness(|app| {
+        app.run("view.ruler", json!({"ruler": "key", "visible": true})).unwrap();
+        app.run("event.add_key_change", json!({"key": "Db major", "at": 96_000})).unwrap();
+        app.run("edit.select", json!({"start": 96_000})).unwrap();
+    });
+    h.get_by_role_and_label(Role::Button, "Add Key Change").click();
+    h.run_steps(3);
+    h.state_mut().run("event.key_change_remove", json!({"at": 96_000})).unwrap();
+    h.run_steps(3);
+    h.get_by_role_and_label(Role::Button, "OK").click();
+    h.run_steps(3);
+    assert_eq!(h.state().engine.session().key_signatures, [(96_000, "Db major".to_owned())]);
 }
 
 /// Opens Elastic Properties from its menu item for the first clips of the demo's `tracks`, once `before` has run on them.

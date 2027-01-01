@@ -39,13 +39,9 @@ time on large files.
 Relink refuses a file in the directory left behind by a disconnected Media
 Folder drive.
 
-**Save As** and **Save Session Copy In** may refuse a save to a different
-folder if the new session cannot reopen an existing loaded external audio link
-that has a saved digest and no Media Folder identity. This also applies to a
-first save into a new location, and to links that existed before you used
-Relink Audio. For example, a link on one network share may not be valid from a
-session saved to another share. The check rejects the save rather than writing
-a link that cannot be resolved from the new location. It checks the stored
-path, not whether the recording drive is online. Choose a destination where
-the link can be reopened, or replace the link with a local copy of the audio
-before saving.
+**Save As** and **Save Session Copy In** copy a loaded external audio link
+without a Media Folder identity into the saved session's `Audio Files/` folder
+when the new session cannot reopen it (for example, a link on one network share
+when saving to another share). If a streamed file can no longer be read to copy
+it, the link is kept and the save reports a warning so the rest of the session
+is still saved.

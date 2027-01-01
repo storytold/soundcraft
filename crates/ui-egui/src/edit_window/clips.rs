@@ -307,18 +307,31 @@ pub(super) fn trim_lane_preview(app: &SoundApp, s: &Session, track: &Track) -> O
 }
 
 /// Where the pass's plan will place `len` recorded samples; the selection and Loop Record can change while it runs.
-pub(super) fn live_take_span(app: &SoundApp, len: Samples) -> Option<(Samples, Range)> {
+/// `bus` is for the take of a bus, which the mix has lined up already: no measured delay moves it.
+pub(super) fn live_take_span(app: &SoundApp, len: Samples, bus: bool) -> Option<(Samples, Range)> {
+    // A take the ASIO output's callback clock places is shown where its measured delay puts it.
+    if !bus
+        && app.record_alignment_pending
+        && let Some(plan) = app.take_plan.as_ref().filter(|plan| plan.placement_offset != 0)
+    {
+        let start = plan.pass.and(plan.punch).map_or(plan.start, |loop_range| loop_range.start);
+        // Measured from where the passes start: a loop take's pre-roll is skipped, as placement
+        // skips it.
+        let lead = plan.placement_offset.saturating_add(start.saturating_sub(plan.start));
+        return soundcraft_engine::io::live_span_placed(start, lead, plan.pass, plan.crop(), len);
+    }
     let (start, pass) = app.take_plan.as_ref().map_or((app.record_start, None), |plan| (plan.start, plan.pass));
     soundcraft_engine::io::live_span(start, pass, app.punch, len)
 }
 
 /// The take `track` is recording, drawn in red as it grows, as in Pro Tools.
 pub(super) fn draw_live_take(app: &SoundApp, painter: &egui::Painter, s: &Session, track: &Track, tl: Rect, lane: Rect) {
-    let Some(rec) = &app.recorder else { return };
-    let Some(take) = rec.live_take(track.id) else { return };
-    let block_len = soundcraft_playback::record::LIVE_BLOCK as f64 * s.sample_rate.as_f64() / f64::from(rec.sample_rate.max(1));
+    let recorders = app.recorder.iter().map(|rec| (false, rec)).chain(app.bus_recorders.iter().map(|rec| (true, rec)));
+    let recording = recorders.into_iter().find_map(|(bus, rec)| Some((bus, rec.take_rate(), rec.live_take(track.id)?)));
+    let Some((bus, rate, take)) = recording else { return };
+    let block_len = soundcraft_playback::record::LIVE_BLOCK as f64 * s.sample_rate.as_f64() / f64::from(rate.max(1));
     let len = soundcraft_time::to_samples(take.first().map_or(0, Vec::len) as f64 * block_len);
-    let Some((origin, span)) = live_take_span(app, len) else { return };
+    let Some((origin, span)) = live_take_span(app, len, bus) else { return };
     let r = Rect::from_min_max(pos2(x_of(s, tl, span.start), lane.min.y + 1.0), pos2(x_of(s, tl, span.end), lane.max.y - 1.0));
     let t = Tokens::current();
     let (body, _, wave) = clip_colors([t.rec.r(), t.rec.g(), t.rec.b()], false);
@@ -366,15 +379,19 @@ pub(super) fn draw_live_midi_take(app: &SoundApp, painter: &egui::Painter, s: &S
     }
 }
 
-/// The translucent white or black that turns `bg` into `line`, so grid lines also show over clips.
-fn grid_veil(line: Color32, bg: Color32) -> Color32 {
-    let level = |c: Color32| (f32::from(c.r()) + f32::from(c.g()) + f32::from(c.b())) / 3.0;
-    let (l, b) = (level(line), level(bg));
-    if l > b {
-        Color32::from_white_alpha(((l - b) / (255.0 - b) * 255.0).round() as u8)
-    } else {
-        Color32::from_black_alpha(((b - l) / b.max(1.0) * 255.0).round() as u8)
-    }
+/// The color that draws `line` over `bg` and lets clips under it show through: near white or black for a gray line, the
+/// line's own hue for a colored one. It never covers more than half of what is under it, so a strong picked color stays
+/// readable over clips, and a line that is itself translucent is fainter still.
+pub(crate) fn grid_veil(line: Color32, bg: Color32) -> Color32 {
+    let [r, g, b, opacity] = line.to_srgba_unmultiplied();
+    let channels = [(r, bg.r()), (g, bg.g()), (b, bg.b())].map(|(l, b)| (f32::from(l), f32::from(b)));
+    let needed = |(l, b): (f32, f32)| if l > b { (l - b) / (255.0 - b) } else { (b - l) / b.max(1.0) };
+    // The most translucent color that turns `bg` into the line.
+    let alpha = channels.map(needed).into_iter().fold(0.0, f32::max);
+    let strength = f32::from(opacity) / 255.0 * (0.5 / alpha.max(0.5));
+    // Premultiplied: what is missing after `bg` shows through.
+    let [r, g, b] = channels.map(|(l, b)| ((l - b * (1.0 - alpha)) * strength).round() as u8);
+    Color32::from_rgba_premultiplied(r, g, b, (alpha * strength * 255.0).round() as u8)
 }
 
 /// What `draw_clip` draws into: the app, painter and session, and the track lane the clips sit on.
@@ -415,7 +432,7 @@ struct ClipGeom<'a> {
     /// How the clip meets its neighbours in its playlist (see [`clip_cuts`]).
     cut: ClipCut,
     /// The pitch range a MIDI clip's notes are drawn across (see [`midi_pitch_span`]).
-    pitches: (u8, u8),
+    pitches: (i16, i16),
     /// The x span drawn in the selected colours: the whole clip when it is selected, the part the
     /// time selection covers when it covers only part, else none. Muted and dimmed clips keep
     /// their own look, so it is none for them.
@@ -476,9 +493,76 @@ pub(super) const GAIN_LINE_ALPHA: u8 = 170;
 
 /// The lowest and highest pitch the lane shows for `notes`, worked out once per clip and frame: theirs
 /// with a little room, or two octaves around middle C when there are none.
-fn midi_pitch_span<'a>(notes: impl Iterator<Item = &'a soundcraft_midi::Note>) -> (u8, u8) {
+fn midi_pitch_span<'a>(notes: impl Iterator<Item = &'a soundcraft_midi::Note>) -> (i16, i16) {
     let (lo, hi) = notes.fold((127u8, 0u8), |(lo, hi), n| (lo.min(n.pitch), hi.max(n.pitch)));
-    if lo > hi { (48, 72) } else { (lo.saturating_sub(2), hi.saturating_add(2)) }
+    if lo > hi { (48, 72) } else { (i16::from(lo) - 2, i16::from(hi) + 2) }
+}
+
+/// Publish a settled clip under its lane's passive list without adding a pointer or focus target.
+pub(super) fn describe_settled_clip(cl: &ClipLane<'_>, ui: &egui::Ui, list: egui::Id, list_name: Option<&str>, clip: &Clip) {
+    let lane = cl.painter.clip_rect();
+    let bounds = clip_rect(cl.s, cl.tl, cl.lane, clip).intersect(lane);
+    if !ui.is_visible() || !bounds.is_positive() {
+        return;
+    }
+    use crate::localization::text;
+    use egui::accesskit::{Rect as AccessRect, Role};
+    let kind = match &clip.content {
+        ClipContent::Audio { .. } => text("Audio"),
+        ClipContent::Midi { .. } => text("MIDI"),
+        ClipContent::Video { .. } => text("Video"),
+    };
+    let access_bounds = |r: Rect| AccessRect::new(f64::from(r.min.x), f64::from(r.min.y), f64::from(r.max.x), f64::from(r.max.y));
+    let ctx = ui.ctx();
+    if !ctx.has_accesskit_node(list) {
+        ctx.register_accesskit_parent(list, ui.unique_id());
+        if ctx
+            .accesskit_node_builder(list, |node| {
+                node.set_role(Role::List);
+                if let Some(name) = list_name.filter(|name| !name.trim().is_empty()) {
+                    node.set_label(name);
+                }
+                node.set_bounds(access_bounds(lane));
+            })
+            .is_none()
+        {
+            return;
+        }
+    }
+    let id = ui.scope_id().with(("timeline_clip", clip.id.0));
+    ctx.register_accesskit_parent(id, list);
+    let _ = ctx.accesskit_node_builder(id, |node| {
+        let s = cl.s;
+        let format = s.edit.main_counter;
+        let start = s.format_position(clip.start, format);
+        let length = soundcraft_time::format_length(clip.start, clip.length, format, s.sample_rate, &s.tempo, s.frame_rate);
+        let name = if clip.name.trim().is_empty() { text("Clip") } else { &clip.name };
+        node.set_role(Role::ListItem);
+        node.set_label(format!("{name}, {kind}, {}: {start}, {}: {length}", text("Start"), text("Length")));
+        let mut states =
+            [clip.muted.then(|| text("Mute")), clip.edit_locked.then(|| text("Edit locked")), clip.time_locked.then(|| text("Time locked"))]
+                .into_iter()
+                .flatten();
+        if let Some(state) = states.next() {
+            let mut description = state.to_owned();
+            for state in states {
+                description.push_str(", ");
+                description.push_str(state);
+            }
+            node.set_description(description);
+        }
+        node.set_read_only();
+        node.set_selected(clip_selected(s, cl.track, clip));
+        node.set_bounds(access_bounds(bounds));
+    });
+}
+
+fn clip_selected(s: &Session, track: &Track, clip: &Clip) -> bool {
+    s.edit.selected_clips.contains(&clip.id)
+        || (s.edit.selected_tracks.contains(&track.id)
+            && !s.edit.selection.is_empty()
+            && s.edit.selection.start <= clip.start
+            && s.edit.selection.end >= clip.end())
 }
 
 /// `cut`: how the clip meets its neighbours in its playlist (see [`clip_cuts`]).
@@ -611,13 +695,10 @@ fn draw_clip_content(cl: &ClipLane<'_>, clip: &Clip, g: &ClipGeom<'_>) {
                     }
                 }
             } else {
-                text_pill(
+                missing_pill(
                     &painter.with_clip_rect(painter.clip_rect().intersect(body_r)),
-                    body_r.center(),
-                    Align2::CENTER_CENTER,
+                    body_r,
                     crate::localization::text("media offline").to_owned(),
-                    regular(10.0),
-                    Color32::WHITE,
                 );
             }
         }
@@ -637,13 +718,19 @@ fn draw_midi_notes(
     body_r: Rect,
     span: Range,
     notes: &[&[soundcraft_midi::Note]],
-    (lo, hi): (u8, u8),
+    (lo, hi): (i16, i16),
     wave: Color32,
     selected: bool,
 ) {
     let crate::waveform::Canvas { painter: p, s, tl } = canvas;
     let vis = p.clip_rect();
-    let range = f32::from(hi.saturating_sub(lo).max(1));
+    let base_range = f32::from((hi - lo).max(1));
+    let mid = f32::from(lo) + base_range * 0.5;
+    let zoom = soundcraft_engine::midi_zoom(&s.edit);
+    let eff_range = (base_range / zoom).max(1.0);
+    let eff_lo = mid - eff_range * 0.5;
+    let max_nh = (6.0 * zoom).clamp(6.0, 12.0);
+    let nh = ((body_r.height() - 6.0) / eff_range).clamp(1.5, max_nh);
     let base = s.tempo.samples_to_ticks(span.start, s.sample_rate);
     // A note is drawn at least 2 points wide, so one ending up to 2 points before `vis` may still reach
     // into it. A note's ends round to the nearest sample, so the window reaches one sample further each
@@ -661,8 +748,10 @@ fn draw_midi_notes(
         if nx1 < vis.min.x || nx0 > vis.max.x {
             continue;
         }
-        let y = body_r.max.y - 3.0 - (f32::from(n.pitch.saturating_sub(lo)) / range) * (body_r.height() - 6.0);
-        let nh = ((body_r.height() - 6.0) / range).clamp(1.5, 6.0);
+        let y = body_r.max.y - 3.0 - ((f32::from(n.pitch) - eff_lo) / eff_range) * (body_r.height() - 6.0);
+        if y + nh * 0.5 < vis.min.y || y - nh * 0.5 > vis.max.y {
+            continue;
+        }
         let vcol = if crate::theme::is_light() {
             Color32::from_rgb(20, 20 + n.velocity, 40)
         } else {
@@ -817,8 +906,7 @@ fn draw_fades(cl: &ClipLane<'_>, clip: &Clip, g: &ClipGeom<'_>) {
         let midpoint = fade_control_position(fade, a, b, body_r);
         let active = matches!(app.gesture, Some(Gesture::FadeCurve { clip: id, fade_in, .. }) if id == clip.id && fade_in == side);
         let hovered = painter.ctx().input(|i| i.pointer.hover_pos()).is_some_and(|p| near_fade_midpoint(p, midpoint));
-        if !dim && s.edit.tool == Tool::Smart && soundcraft_model::parse_auto_param(&track.view).is_none() && b - a >= 32.0 && vis.contains(midpoint)
-        {
+        if !dim && s.edit.tool == Tool::Smart && super::automation::lane_automation(track).is_none() && b - a >= 32.0 && vis.contains(midpoint) {
             // Filled and ringed like the part of the clip it sits in. Hovered or dragged, a white
             // ring brightens; the dark ring on a selected body grows and thickens instead.
             let covered = in_covered(midpoint.x);
@@ -844,7 +932,7 @@ fn draw_clip_overlays(cl: &ClipLane<'_>, clip: &Clip, g: &ClipGeom<'_>) {
     let ClipGeom { r, cut, dim, .. } = *g;
     // Optional clip overlays (View › Clip).
     let ov = Color32::from_rgb(16, 16, 16);
-    if s.edit.flag("view.clip.sync_point") && clip.sync_point > 0 {
+    if s.edit.flag("view.clip.sync_point") && clip.sync_point > 0 && clip.sync_point <= clip.length {
         let x = x_of(s, tl, clip.start + clip.sync_point);
         painter.add(Shape::convex_polygon(
             vec![pos2(x - 4.0, r.max.y - 1.0), pos2(x + 4.0, r.max.y - 1.0), pos2(x, r.max.y - 7.0)],
@@ -974,12 +1062,22 @@ pub(super) const PILL_BG: Color32 = Color32::from_black_alpha(150);
 /// The FX mark's pale yellow, light enough for 4.5:1 on the pill.
 pub(super) const FX_MARK: Color32 = Color32::from_rgb(255, 240, 150);
 
+/// Says in the middle of `body` that a clip's file is missing, on the theme's red so it stands out from the clip.
+pub(crate) fn missing_pill(painter: &egui::Painter, body: Rect, text: String) {
+    let t = Tokens::current();
+    pill(painter, body.center(), Align2::CENTER_CENTER, text, regular(10.0), t.missing_text, t.missing);
+}
+
 /// `text` in `ink` on a dark pill like the name's, placed by `align` at `at`, so it reads on any
 /// clip body.
-fn text_pill(painter: &egui::Painter, at: Pos2, align: Align2, text: String, font: egui::FontId, ink: Color32) {
+pub(crate) fn text_pill(painter: &egui::Painter, at: Pos2, align: Align2, text: String, font: egui::FontId, ink: Color32) {
+    pill(painter, at, align, text, font, ink, PILL_BG);
+}
+
+fn pill(painter: &egui::Painter, at: Pos2, align: Align2, text: String, font: egui::FontId, ink: Color32, ground: Color32) {
     let galley = painter.layout_no_wrap(text, font, ink);
     let rect = align.anchor_size(at, galley.size() + vec2(2.0 * PILL_PAD, 2.0));
-    painter.rect_filled(rect, CornerRadius::same(3), PILL_BG);
+    painter.rect_filled(rect, CornerRadius::same(3), ground);
     painter.galley(rect.center() - galley.size() * 0.5, galley, ink);
 }
 
