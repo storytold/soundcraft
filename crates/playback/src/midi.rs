@@ -2668,6 +2668,20 @@ mod backend {
             false
         }
 
+        /// A connection whose port goes away is closed when the port leaves the list.
+        pub(super) fn lost(_connection: &Connection) -> Option<super::Gone> {
+            None
+        }
+
+        /// Nothing to close: the inputs are never all opened again here (`REOPEN_ALL_FOR_NEW`).
+        pub(super) fn hold_outputs() {}
+
+        pub(super) fn let_outputs_open(_held: Option<()>) {}
+
+        pub(super) fn outputs_settled_late() -> bool {
+            false
+        }
+
         pub(super) fn connect(port: &Port, mut on_message: impl FnMut(&[u8]) + Send + 'static) -> Result<Connection, String> {
             let client = Client::new(CLIENT).map_err(|e| failed("no client", e))?;
             let input = client
