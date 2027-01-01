@@ -128,6 +128,7 @@ mod plugin_eq_strip;
 mod plugin_eq_view;
 mod plugin_fine_sliders;
 mod plugin_gate_view;
+mod plugin_header;
 mod plugin_manager;
 mod plugin_never_answers;
 mod plugin_preset_file;

@@ -362,7 +362,7 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
                         ui.caption(RichText::new("Source Properties").strong());
                         if let Some(p)=&preview {
                             ui.add(crate::controls::report_text(format!("Name: {}",p["name"].as_str().unwrap_or(""))));
-                            ui.add(crate::controls::report_text(crate::localization::text(if embedded&&p["format"]=="omf" {"OMF with embedded audio"} else if embedded {"AAF with embedded audio"} else if linked>0 {"Type: AAF • external MXF recordings"} else {"Type: AAF • external PCM WAV"})));
+                            ui.add(crate::controls::report_text(crate::localization::text(if embedded&&p["format"]=="omf" {"OMF with embedded audio"} else if embedded {"AAF with embedded audio"} else if linked>0 {"Type: AAF • external MXF recordings"} else {"Type: AAF • external PCM WAV or AIFF"})));
                             ui.add(crate::controls::report_text(format!("Start: {}",p["start_timecode"].as_str().unwrap_or(""))));
                             ui.add(crate::controls::report_text(format!("Frame rate: {} fps",p["frame_rate"].as_str().unwrap_or(""))));
                             ui.add(crate::controls::report_text(format!("Sample rate: {} Hz",p["sample_rate"])));
@@ -373,7 +373,7 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
                     ui.group(|ui| {
                         ui.caption(RichText::new("Media Options").strong());
                         if has_files {
-                        let label=ui.caption(if linked>0 {crate::localization::text("Locate source files in:")} else {"Locate source WAV files in:"});
+                        let label=ui.caption(crate::localization::text("Locate source files in:"));
                         if ui.add_enabled_control(state.idle(),crate::controls::Input::new(&mut state.media_dir).desired_width(275.0)).labelled_by(label.id).changed(){state.preview=None;}
                         if ui.add_enabled_control(state.idle(),crate::controls::Action::new("Choose media folder…")).clicked()
                             && let Some(dir)=app.services.pick_folder.as_ref().and_then(|pick|pick(std::path::Path::new(&state.media_dir))){

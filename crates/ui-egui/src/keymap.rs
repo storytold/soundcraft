@@ -156,6 +156,11 @@ fn needs_value(id: &str) -> bool {
                     | "window.plugin"
                     | "window.plugin_close"
                     | "window.plugin_keep"
+                    | "window.plugin_compare"
+                    | "window.plugin_copy_settings"
+                    | "window.plugin_paste_settings"
+                    | "window.plugin_presets"
+                    | "window.plugin_preset"
                     | "window.plugin_ask_again"
             )
         }

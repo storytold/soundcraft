@@ -2158,9 +2158,9 @@ fn insert_audition(e: &mut Engine, p: &Value) -> Result<Value> {
 /// track's plugins. A move the command would refuse names none.
 pub(super) fn plugin_slots_moved(e: &Engine, id: &str, p: &Value) -> Vec<(TrackId, usize)> {
     let mut slots = match id {
-        "mix.load_plugin_preset" => match track_plugin_slot(e, p, id) {
+        "mix.load_plugin_preset" | "mix.set_plugin_settings" => match track_plugin_slot(e, p, id) {
             Ok((t, slot)) => match (plugin_ref(e.session(), t, slot, id), slot) {
-                (Ok(ins), _) if !super::plugin_presets::can_load(&ins.plugin, p) => Vec::new(),
+                (Ok(ins), _) if !super::plugin_presets::can_replace(id, &ins.plugin, p) => Vec::new(),
                 (Ok(ins), PluginSlot::Insert(slot)) => {
                     std::iter::once(t).chain(linked_plugin_tracks(e.session(), t, slot, &ins.plugin).0).map(|t| (t, slot)).collect()
                 }

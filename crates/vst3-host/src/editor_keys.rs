@@ -27,12 +27,19 @@ pub(crate) fn take() -> Option<(bool, bool)> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+    use std::sync::{Mutex, MutexGuard, PoisonError};
 
-    /// One test, as the mailbox is process-wide.
+    /// Held by each test that uses the mailbox, which is process-wide.
+    pub(crate) fn alone() -> MutexGuard<'static, ()> {
+        static LOCK: Mutex<()> = Mutex::new(());
+        LOCK.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     #[test]
     fn a_posted_key_is_taken_once_with_its_modifiers_and_a_newer_one_replaces_it() {
+        let _keys = alone();
         let _ = take();
         assert_eq!(take(), None, "nothing was pressed");
         post(false, false);

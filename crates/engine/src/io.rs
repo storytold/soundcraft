@@ -525,9 +525,9 @@ pub use open::{LoadedSession, OpenProgress, OpenRequest};
 #[cfg(test)]
 pub(crate) use record::{FAIL_TAKE_READ_OF, FAIL_TAKE_READS, REFUSE_PUBLICATION, take_names};
 pub use record::{
-    PlacedRecording, PublishedTakes, Recording, Take, TakePlan, add_loop_playlists, add_recording, bytes_to_publish, delete_takes, finish_recording,
-    finish_recording_cut_off, finish_recording_keeping, finish_recording_published, live_span, live_span_placed, place_recording, publish_takes,
-    record_folder, refused_takes, take_file_samples, take_header, take_inputs, take_into, take_part,
+    PlacedFile, PlacedRecording, PublishedTakes, Recording, Take, TakePlan, add_loop_playlists, add_recording, bytes_to_publish, delete_takes,
+    finish_recording, finish_recording_cut_off, finish_recording_keeping, finish_recording_published, live_span, live_span_placed, place_recording,
+    publish_takes, record_folder, refused_takes, take_file_samples, take_header, take_inputs, take_into, take_part,
 };
 pub(crate) use record::{deleted_from_connected_folder, is_take, place_recording_reporting, take_file};
 pub use render::{
@@ -6320,7 +6320,7 @@ fn aaf_audio_folder(dir: &Path, name: &OsStr) -> Option<PathBuf> {
     std::fs::canonicalize(&folder).ok().filter(|folder| is_aaf_audio_folder(folder, dir))
 }
 
-/// Checks that `path` is a file directly inside the media folder `media_dir`, or, with `audio_folders` (a WAV),
+/// Checks that `path` is a file directly inside the media folder `media_dir`, or, with `audio_folders` (WAV or AIFF),
 /// inside an AAF's audio folder in it, once both are canonical (symlinks resolved), so a plan handed to an import
 /// cannot name media elsewhere. A link to another computer is refused from its text, before it is followed.
 pub(crate) fn check_in_media_dir(path: &Path, media_dir: &Path, audio_folders: bool) -> Result<()> {
@@ -6339,7 +6339,7 @@ pub(crate) fn check_in_media_dir(path: &Path, media_dir: &Path, audio_folders: b
     Ok(())
 }
 
-/// Whether the WAV at `path` in the media folder is there. A name that can't be a file, or a link that
+/// Whether the linked PCM file at `path` in the media folder is there. A name that can't be a file, or a link that
 /// leads off this computer, isn't looked up.
 pub(crate) fn is_there(path: &Path) -> bool {
     let (Some(folder), Some(name)) = (path.parent(), path.file_name()) else { return false };
@@ -6491,7 +6491,7 @@ impl AafStamp {
 }
 
 /// Reads an AAF with the pure-Rust interchange reader. Only the user-chosen AAF and media folder
-/// are opened; every referenced WAV must be named in that folder (exact name, no search), or, when it
+/// are opened; every referenced PCM file must be named in that folder (exact name, no search), or, when it
 /// is the AAF's own folder, in the AAF's audio folder there ([`BesideAaf`]). MXF recordings are only
 /// named, not looked for.
 #[cfg(not(target_arch = "wasm32"))]
@@ -6580,11 +6580,24 @@ impl soundcraft_interchange::aaf::MediaResolver for BesideAaf {
     }
 }
 
-/// Resolves AAF locators to local WAV files, optionally relinking by exact file name.
+/// Resolves AAF locators to local WAV and AIFF files, optionally relinking by exact file name.
 #[cfg(not(target_arch = "wasm32"))]
 pub struct LocalMedia {
     /// Canonical relink folder. `None` keeps the locator's own path.
     pub media_dir: Option<PathBuf>,
+}
+
+/// Check the container after resolving the locator and checking access. Also used for a file
+/// that was missing at Analyze and has returned before Import.
+pub(crate) fn open_aaf_pcm(path: &Path) -> Result<(std::fs::File, bool)> {
+    use std::io::{Read as _, Seek as _};
+    let mut file = open_regular(path)?;
+    let mut header = [0; 12];
+    file.read_exact(&mut header).and_then(|()| file.rewind()).map_err(|e| EngineError::Io(format!("{}: {e}", path.display())))?;
+    if header.starts_with(b"FORM") && &header[8..] == b"AIFC" {
+        return Err(EngineError::Io(format!("{}: AAF import does not support AIFF-C. Convert this file to PCM AIFF or WAV.", path.display())));
+    }
+    Ok((file, crate::aaf::is_pcm_aiff(&header)))
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -6648,9 +6661,17 @@ impl soundcraft_interchange::aaf::MediaResolver for LocalMedia {
         }
         // Its real path (on a mapped drive, the share).
         crate::file_access::check_read_canonical(&path).map_err(MediaError::Invalid)?;
-        let file = std::fs::File::open(&path).map_err(|e| MediaError::Invalid(format!("{}: {e}", path.display())))?;
-        let info = wav_info(std::io::BufReader::new(file)).map_err(|e| MediaError::Invalid(format!("{}: {e}", path.display())))?;
-        Ok(MediaInfo { path: path.display().to_string(), relinked_from, channels: info.channels, frames: info.frames, sample_rate: info.sample_rate })
+        let (file, aiff) = open_aaf_pcm(&path).map_err(|e| MediaError::Invalid(e.to_string()))?;
+        let invalid = |why: String| MediaError::Invalid(format!("{}: {why}", path.display()));
+        let (channels, frames, sample_rate) = if aiff {
+            let decoder = craft_audio::Decoder::open(file, None, &Default::default()).map_err(|e| invalid(e.to_string()))?;
+            let info = decoder.info();
+            (info.channels, info.frames, info.sample_rate)
+        } else {
+            let info = wav_info(std::io::BufReader::new(file)).map_err(invalid)?;
+            (info.channels, info.frames, info.sample_rate)
+        };
+        Ok(MediaInfo { path: path.display().to_string(), relinked_from, channels, frames, sample_rate, aiff })
     }
 }
 
