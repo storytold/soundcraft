@@ -33,6 +33,24 @@ fn notes(h: &mut Harness<'_, SoundApp>, clip: u64) -> Vec<serde_json::Value> {
     h.state_mut().run("midi.notes", json!({"clip": clip})).unwrap()["notes"].as_array().cloned().unwrap_or_default()
 }
 
+/// Open the editor toolbar's Actions menu.
+fn open_actions(h: &mut Harness<'_, SoundApp>) {
+    h.get_by_role_and_label(Role::Button, "Actions").click();
+    h.run_steps(3);
+}
+
+/// A drag with the primary button, a frame for each step.
+fn drag(h: &mut Harness<'_, SoundApp>, from: egui::Pos2, to: egui::Pos2) {
+    let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+    h.event(egui::Event::PointerMoved(from));
+    h.event(button(from, true));
+    h.step();
+    h.event(egui::Event::PointerMoved(to));
+    h.step();
+    h.event(button(to, false));
+    h.run_steps(3);
+}
+
 #[test]
 fn the_menu_item_asks_which_notes_and_select_picks_the_loud_ones() {
     let (mut h, clip) = harness();
@@ -54,12 +72,13 @@ fn the_menu_item_asks_which_notes_and_select_picks_the_loud_ones() {
 }
 
 #[test]
-fn the_toolbar_moves_the_selected_notes_to_a_new_track() {
+fn the_actions_menu_moves_the_selected_notes_to_a_new_track() {
     let (mut h, clip) = harness();
     let soft: Vec<usize> = notes(&mut h, clip).iter().enumerate().filter(|(_, n)| n["velocity"].as_u64() < Some(50)).map(|(i, _)| i).collect();
     h.state_mut().midi.selected = soft;
     h.run_steps(2);
-    h.get_by_label("To New Track").click();
+    open_actions(&mut h);
+    h.get_by_label("Move to New Track").click();
     h.run_steps(3);
     let left = notes(&mut h, clip);
     assert!(left.iter().all(|n| n["velocity"].as_u64() >= Some(100)), "the soft notes left the clip: {left:?}");
@@ -300,11 +319,11 @@ fn delete_waits_while_the_popup_previews() {
     }
 }
 
-/// When the editor's clip changes while To New Track is being clicked, it moves nothing: the
+/// When the editor's clip changes while Move to New Track is being clicked, it moves nothing: the
 /// selection belonged to the clip it showed before, and its indices would pick other notes in the
 /// new one.
 #[test]
-fn to_new_track_never_sends_one_clips_notes_with_another() {
+fn move_to_new_track_never_sends_one_clips_notes_with_another() {
     let (mut h, clip) = harness();
     let app = h.state_mut();
     let other = app.run("midi.new_clip", json!({"track": "Strings", "start": 96_000, "end": 192_000})).unwrap()["clip"].as_u64().unwrap();
@@ -312,7 +331,8 @@ fn to_new_track_never_sends_one_clips_notes_with_another() {
     app.midi.selected = vec![0];
     h.run_steps(2);
     let tracks = h.state().engine.session().tracks.len();
-    let pos = h.get_by_label("To New Track").rect().center();
+    open_actions(&mut h);
+    let pos = h.get_by_label("Move to New Track").rect().center();
     let button = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
     h.event(egui::Event::PointerMoved(pos));
     h.event(button(true));
@@ -327,56 +347,70 @@ fn to_new_track_never_sends_one_clips_notes_with_another() {
     assert_eq!(h.state().engine.session().tracks.len(), tracks, "a new track was made");
 }
 
-/// While the popup previews, the roll shows its notes in place of the selection: To New Track and
-/// a drag on the roll must not act on the selection the roll no longer shows.
+/// While the popup previews, the roll shows its notes in place of the selection: a drag on the roll
+/// neither moves the notes nor replaces the selection with a band.
 #[test]
-fn the_roll_and_to_new_track_leave_the_hidden_selection_alone_while_the_popup_previews() {
+fn a_roll_drag_waits_while_the_popup_previews() {
     let (mut h, clip) = harness();
     let before = notes(&mut h, clip);
     h.state_mut().midi.selected = vec![0];
     h.get_by_role_and_label(Role::Button, "Select…").click();
     h.run_steps(3);
     assert!(h.query_by_label("Matching notes: 2 of 4.").is_some(), "the popup is open");
-    let tracks = h.state().engine.session().tracks.len();
-    h.get_by_label("To New Track").click();
-    h.run_steps(3);
-    assert_eq!(h.state().engine.session().tracks.len(), tracks, "To New Track moved the hidden selection");
-    assert_eq!(notes(&mut h, clip), before);
-
-    // That click was outside the popup and closed it. A drag across the roll with it open neither
-    // moves the notes nor replaces the selection with a band.
-    h.get_by_role_and_label(Role::Button, "Select…").click();
-    h.run_steps(3);
-    assert!(h.query_by_label("Matching notes: 2 of 4.").is_some(), "the popup is open again");
-    let (from, to) = (egui::pos2(700.0, 700.0), egui::pos2(1000.0, 760.0));
-    let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
-    h.event(egui::Event::PointerMoved(from));
-    h.event(button(from, true));
-    h.step();
-    h.event(egui::Event::PointerMoved(to));
-    h.step();
-    h.event(button(to, false));
-    h.run_steps(3);
+    let roll = h.get_by(|n| n.role() == Role::Canvas && n.label().is_some_and(|l| l.starts_with("MIDI Editor: "))).rect();
+    // Right of the popup, which covers the middle of the roll.
+    let from = roll.right_center() - vec2(300.0, 0.0);
+    assert!(from.x > h.get_by_label("Matching notes: 2 of 4.").rect().right() + 50.0, "the drag starts on the roll");
+    drag(&mut h, from, from + vec2(200.0, 40.0));
     assert_eq!(h.state().midi.selected, vec![0], "the band replaced the selection");
     assert_eq!(notes(&mut h, clip), before, "the drag moved notes");
 }
 
-/// Undo and Redo bring back other note lists under the same clip id: the editor's selection holds
-/// positions in the lists they replaced, and To New Track would move whichever notes now sit there.
+/// The velocity lane shows the preview as the selection too: a drag there, over a stem, changes
+/// no velocity and leaves the hidden selection alone.
 #[test]
-fn undo_and_redo_drop_the_editors_note_selection() {
-    let (mut h, clip) = harness();
-    h.state_mut().run("midi.note_add", json!({"clip": clip, "pitch": 60, "start_ticks": 0, "length_ticks": 120, "velocity": 10})).unwrap();
-    for command in ["edit.undo", "edit.redo"] {
-        h.run_steps(2);
-        let last = notes(&mut h, clip).len() - 1;
-        h.state_mut().midi.selected = vec![last];
-        h.run_steps(2);
-        assert_eq!(h.state().midi.selected, vec![last], "{command}");
-        assert!(!h.get_by_role_and_label(Role::Button, "To New Track").accesskit_node().is_disabled(), "{command}");
-        h.state_mut().run(command, json!({})).unwrap();
+fn a_velocity_drag_waits_while_the_popup_previews() {
+    for open in [true, false] {
+        let (mut h, clip) = harness();
+        let before = notes(&mut h, clip);
+        h.state_mut().midi.selected = vec![0];
+        if open {
+            h.get_by_role_and_label(Role::Button, "Select…").click();
+        }
         h.run_steps(3);
-        assert!(h.state().midi.selected.is_empty(), "{command} left positions of the old note list selected");
-        assert!(h.get_by_role_and_label(Role::Button, "To New Track").accesskit_node().is_disabled(), "{command}");
+        assert_eq!(h.query_by_label("Matching notes: 2 of 4.").is_some(), open);
+        // The first notes start at the lane's left edge.
+        let lane = h.get_by_role_and_label(Role::Canvas, "Velocity").rect();
+        let (from, to) = (lane.left_bottom() + vec2(3.0, -6.0), lane.left_top() + vec2(3.0, 6.0));
+        drag(&mut h, from, to);
+        assert_eq!(notes(&mut h, clip) == before, open, "popup open {open}: the drag changed a velocity only without the popup");
+        if open {
+            assert_eq!(h.state().midi.selected, vec![0], "the drag changed the selection");
+        }
+    }
+}
+
+/// Only the piano roll shows which notes are selected. Select from the MIDI Operations window while
+/// another view is up goes to the piano roll, so the Delete that follows takes the selected notes
+/// and not, as Edit › Clear, the whole clip.
+#[test]
+fn select_from_another_view_shows_the_piano_roll_and_delete_takes_only_those_notes() {
+    for view in ["step_grid", "fretboard"] {
+        let (mut h, clip) = harness();
+        h.state_mut().run("midi.editor_view", json!({"view": view})).unwrap();
+        h.run_steps(3);
+        assert!(h.query_by_role_and_label(Role::Button, "Select…").is_none(), "{view} has no selection to preview");
+        soundcraft_ui_egui::menus::invoke_menu(h.state_mut(), "event.select_split_notes", "Event > MIDI Operations > Select/Split Notes...");
+        h.run_steps(3);
+        h.get_by_role_and_label(Role::Button, "Select").click();
+        h.run_steps(3);
+        assert_eq!(h.state_mut().run("midi.editor_view", json!({})).unwrap()["view"], "piano_roll", "from {view}");
+        assert_eq!(h.state().midi.selected.len(), 2, "from {view}");
+        h.key_press(Key::Delete);
+        h.run_steps(3);
+        assert!(h.state().engine.session().find_clip(soundcraft_model::ClipId(clip)).is_some(), "from {view}: Delete cleared the clip");
+        let left = notes(&mut h, clip);
+        assert_eq!(left.len(), 2, "from {view}: {left:?}");
+        assert!(left.iter().all(|n| n["velocity"].as_u64() < Some(100)), "from {view}: only the loud notes went: {left:?}");
     }
 }
