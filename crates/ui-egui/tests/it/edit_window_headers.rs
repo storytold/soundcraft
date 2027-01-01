@@ -665,6 +665,118 @@ fn assert_io_readout_interactions(h: &mut Harness<'_, SoundApp>, height: &str, v
     assert!(!egui::Popup::is_any_open(&h.ctx));
 }
 
+/// A shorter header folds its controls together instead of dropping them: the keys move beside the name on the
+/// shortest tracks, and the view and automation mode stay for as long as there is a second row.
+#[test]
+fn a_shorter_track_header_folds_its_controls_together() {
+    const KEYS: [&str; 4] = ["Record enable for Kick", "Input monitoring for Kick", "Solo for Kick", "Mute for Kick"];
+    const SELECTORS: [&str; 2] = ["Track view for Kick", "Automation mode for Kick"];
+    for (height, selectors) in [(json!("micro"), false), (json!("mini"), false), (json!("small"), true), (json!(75), true), (json!("medium"), true)] {
+        let (mut h, id, _) = harness("Kick", "medium", "view.edit_io");
+        h.state_mut().run("track.height", json!({"tracks": [id.0], "height": height})).unwrap();
+        for _ in 0..4 {
+            step(&mut h);
+        }
+        let row = h.state().edit_layout.rows.iter().find(|(t, _)| *t == id.0).unwrap().1;
+        let header = Rect::from_min_max(pos2(row[0], row[1]), pos2(row[0] + HEADER_W, row[3]));
+        let name = h.get_by_label("Kick track name").rect();
+        let mut shown: Vec<Rect> = KEYS.iter().map(|key| h.get_by_label(key).rect()).collect();
+        assert_eq!(shown[0].min.y < name.max.y, !selectors, "{height}: the keys sit beside the name only without a second row");
+        for label in SELECTORS {
+            let selector = h.query_by_label(label);
+            assert_eq!(selector.is_some(), selectors, "{height}: {label}");
+            shown.extend(selector.map(|s| s.rect()));
+        }
+        shown.push(name);
+        for (i, a) in shown.iter().enumerate() {
+            assert!(header.expand(0.1).contains_rect(*a), "{height}: {a:?} leaves {header:?}");
+            assert!(shown[..i].iter().all(|b| !a.shrink(0.1).intersects(*b)), "{height}: {a:?} covers another control");
+        }
+
+        click(&mut h, shown[3].center());
+        assert!(kick(&h).mixer.mute, "{height}: the mute key works");
+        if selectors {
+            click(&mut h, shown[5].center());
+            let write = h.get_by_label("write").rect().center();
+            click(&mut h, write);
+            assert_eq!(kick(&h).mixer.automation_mode.label(), "write", "{height}");
+        }
+    }
+}
+
+/// The playlists stay in reach where a short track's keys take the place of the Playlists button.
+#[test]
+fn a_tracks_playlists_can_be_picked_at_every_height() {
+    for height in ["micro", "mini", "small", "medium"] {
+        let (mut h, id, _) = harness("Kick", height, "view.edit_io");
+        for (command, params) in [("playlist_new", json!({"track": id.0})), ("playlist_select", json!({"track": id.0, "index": 0}))] {
+            h.state_mut().run(&format!("track.{command}"), params).unwrap();
+        }
+        for _ in 0..4 {
+            step(&mut h);
+        }
+        let options = h.get_by_label("Track options for Kick").rect().center();
+        click(&mut h, options);
+        let playlists = h.get_by_role_and_label(Role::Button, "Playlists").rect().center();
+        click(&mut h, playlists);
+        assert_eq!(kick(&h).active_playlist, 0, "{height}");
+        let second = kick(&h).playlists[1].name.clone();
+        let choice = h.get_by_label(&second).rect().center();
+        click(&mut h, choice);
+        assert_eq!(kick(&h).active_playlist, 1, "{height}");
+    }
+}
+
+/// The view and the timebase stay in reach where a short track has no room for their controls.
+#[test]
+fn a_short_tracks_view_and_timebase_are_in_its_options() {
+    for height in ["micro", "mini"] {
+        let (mut h, _, _) = harness("Kick", height, "view.edit_io");
+        let ticks = kick(&h).ticks_timebase;
+        for (menu, item) in [("Track View", "volume"), ("Timebase", if ticks { "Samples" } else { "Ticks" })] {
+            for label in ["Track options for Kick", menu, item] {
+                let at = h.get_by_label(label).rect().center();
+                click(&mut h, at);
+            }
+        }
+        assert_eq!(kick(&h).view, "volume", "{height}");
+        assert_ne!(kick(&h).ticks_timebase, ticks, "{height}");
+    }
+}
+
+/// Tab goes through a header's controls as they sit on the screen: row by row, left to right.
+#[test]
+fn tab_follows_a_headers_controls_as_they_sit() {
+    for height in [json!("mini"), json!("small"), json!(75), json!("medium"), json!("large")] {
+        let (mut h, id, _) = harness("Kick", "medium", "view.edit_io");
+        h.state_mut().run("track.height", json!({"tracks": [id.0], "height": height})).unwrap();
+        for _ in 0..4 {
+            step(&mut h);
+        }
+        let row = h.state().edit_layout.rows.iter().find(|(t, _)| *t == id.0).unwrap().1;
+        let header = Rect::from_min_max(pos2(row[0], row[1]), pos2(row[0] + HEADER_W, row[3]));
+        h.get_by_label("Kick track name").focus();
+        let mut stops: Vec<Rect> = Vec::new();
+        loop {
+            step(&mut h);
+            step(&mut h);
+            let focused = h.ctx.memory(|m| m.focused()).expect("a focused control");
+            let rect = h.ctx.read_response(focused).expect("the focused control").rect;
+            if !header.contains(rect.center()) || stops.contains(&rect) {
+                break;
+            }
+            stops.push(rect);
+            h.key_press(egui::Key::Tab);
+        }
+        assert!(stops.len() > 4, "{height}: {stops:?}");
+        for pair in stops.windows(2) {
+            let (a, b) = (pair[0], pair[1]);
+            let same_row = a.y_range().contains(b.center().y);
+            assert!(if same_row { b.min.x > a.min.x } else { b.min.y > a.min.y }, "{height}: Tab goes back from {a:?} to {b:?}");
+        }
+    }
+}
+
 #[test]
 fn small_edit_io_keeps_routes_and_readouts_usable() {
     for height in ["small", "medium"] {

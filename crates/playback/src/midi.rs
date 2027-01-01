@@ -592,7 +592,7 @@ impl MidiFeed {
         }
         // Any other status byte ends a message the port left open: it is incomplete. Not one from
         // a connection that was shut off: the port's next connection may be sending a message.
-        if first < 0xF8 && !shut_off(open) {
+        if first < 0xF8 && !self.silent(open, port) {
             self.sysex_arriving.fetch_and(!midi_port_bit(port), Ordering::Relaxed);
         }
         if sysex_open && first < 0xF8 {
@@ -611,6 +611,12 @@ impl MidiFeed {
         }
     }
 
+    /// Whether nothing of `port` is heard through `open`: its connection was closed
+    /// ([`Self::close_port`]), or the port is shut off ([`Self::shut_off`]).
+    fn silent(&self, open: Option<&AtomicBool>, port: u8) -> bool {
+        shut_off(open) || self.shut.load(Ordering::Acquire) & midi_port_bit(port) != 0
+    }
+
     /// One more message arrived, `e` the last, for the readout ([`Self::activity`]).
     fn count_activity(&self, e: u32) {
         let count = (self.activity.load(Ordering::Relaxed) >> 32).wrapping_add(1) & 0xFFFF_FFFF;
@@ -627,7 +633,7 @@ impl MidiFeed {
         // Real-time bytes leading a piece are not part of the message: the piece is what follows.
         let bytes = &bytes[bytes.iter().take_while(|b| **b >= 0xF8).count()..];
         let Some(&first) = bytes.first() else { return };
-        if shut_off(open) {
+        if self.silent(open, port) {
             return;
         }
         if first != RecordedMidi::SYSEX && self.sysex_arriving.load(Ordering::Relaxed) & bit == 0 {
@@ -652,7 +658,7 @@ impl MidiFeed {
         let mut st = self.sysex.lock().unwrap_or_else(PoisonError::into_inner);
         // From a connection that was shut off ([`Self::close_port`]): a late piece must not
         // become part of a message the port's next connection is sending.
-        if shut_off(open) {
+        if self.silent(open, port) {
             return;
         }
         self.sysex_piece(&mut st, open, port, bytes);
@@ -663,7 +669,7 @@ impl MidiFeed {
     /// Not by one from a connection that was shut off.
     fn end_open_sysex(&self, open: Option<&AtomicBool>, port: u8) {
         let mut st = self.sysex.lock().unwrap_or_else(PoisonError::into_inner);
-        if shut_off(open) {
+        if self.silent(open, port) {
             return;
         }
         let from = connection(open);
@@ -751,7 +757,7 @@ impl MidiFeed {
             }
             st.next = n;
             st.kept -= 1;
-            if !shut_off(open) {
+            if !self.silent(open, port) {
                 st.dropped = st.dropped.saturating_add(1);
             }
         }
@@ -772,11 +778,13 @@ impl MidiFeed {
             let mut owed = self.writers.lock().unwrap_or_else(PoisonError::into_inner);
             // Shut off under the same lock that `close_port` holds: a message is either in the
             // queue before the port's loss is marked, or it is discarded here.
-            let shut = || self.shut.load(Ordering::Acquire) & midi_port_bit(port) != 0;
-            if shut() || open.is_some_and(|o| !o.load(Ordering::Acquire)) {
+            if self.silent(open, port) {
                 return None;
             }
-            self.heard.fetch_or(midi_port_bit(port), Ordering::Release);
+            // A SysEx holds nothing that would need a release.
+            if stamp.is_none() {
+                self.heard.fetch_or(midi_port_bit(port), Ordering::Release);
+            }
             let now = self.now();
             // Losses from a full queue go into the queue first, where they happened: ahead of
             // the first event that fits again. Each mark carries the time its port's events
@@ -847,7 +855,18 @@ impl MidiFeed {
     /// step: what they hold has no release coming. One that never delivered holds nothing and is not marked, as a take
     /// would be reported incomplete for it.
     fn shut_off(&self, ports: u64) {
+        // The store first, as in `close_port`.
+        let mut st = self.sysex.lock().unwrap_or_else(PoisonError::into_inner);
         let _writers = self.writers.lock().unwrap_or_else(PoisonError::into_inner);
+        // The rest of a SysEx message these ports have begun is not heard, so none of it is kept.
+        let (cut, open): (Vec<_>, Vec<_>) = std::mem::take(&mut st.open).into_iter().partition(|o| ports & midi_port_bit(o.port) != 0);
+        st.open = open;
+        for o in cut {
+            st.bytes = st.bytes.saturating_sub(o.msg.len());
+            st.dropped = st.dropped.saturating_add(1);
+        }
+        self.sysex_open.store(open_ports(&st.open), Ordering::Release);
+        self.sysex_arriving.fetch_and(!ports, Ordering::Relaxed);
         let new = ports & !self.shut.swap(ports, Ordering::AcqRel) & self.heard.load(Ordering::Acquire);
         let now = self.now();
         for bit in (0..64u8).filter(|b| new & (1u64 << b) != 0) {
@@ -3100,6 +3119,29 @@ mod tests {
         assert_eq!(sysex.messages, [vec![0xF0, 0x41, 0x33, 0xF7]]);
         assert_eq!(out.iter().filter(|e| e.status == RecordedMidi::SYSEX).count(), 1);
         assert_eq!(f.take_sysex_dropped(), 0);
+    }
+
+    /// A port that is shut off while its connection is still open sends no SysEx into the take either, and what it
+    /// had begun is not finished by what comes once it is on again.
+    #[test]
+    fn a_port_that_is_shut_off_sends_no_sysex() {
+        let f = MidiFeed::default();
+        f.begin_pass();
+        let open = AtomicBool::new(true);
+        f.receive_while_open(&open, 0, &[0xF0, 0x01]);
+        f.receive_while_open(&open, 1, &[0xF0, 0x11]);
+        f.shut_off(midi_port_bit(0));
+        assert_eq!(f.take_sysex_dropped(), 1, "the message it had begun");
+        let before = f.activity().0;
+        f.receive_while_open(&open, 0, &[0x02, 0xF7]);
+        f.receive_while_open(&open, 0, &[0xF0, 0x03, 0xF7]);
+        assert_eq!((f.activity().0, f.take_sysex_dropped()), (before, 0));
+        f.receive_while_open(&open, 1, &[0x12, 0xF7]);
+        f.shut_off(0);
+        f.receive_while_open(&open, 0, &[0x04, 0xF7]);
+        f.receive_while_open(&open, 0, &[0xF0, 0x05, 0xF7]);
+        assert_eq!(record_all(&f).1.messages, [vec![0xF0, 0x11, 0x12, 0xF7], vec![0xF0, 0x05, 0xF7]]);
+        assert_eq!((f.take_sysex_dropped(), f.take_lost()), (0, 0), "a SysEx holds no note");
     }
 
     #[test]

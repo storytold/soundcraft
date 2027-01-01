@@ -37,6 +37,12 @@ pub fn ask_to_save(app: &mut SoundApp, id: &str, params: &Value) -> bool {
             return false;
         }
     }
+    // A Quit waiting for a running clip export was answered before: asking again takes that answer back, so the
+    // export finishing can't close the window while this question is open. Its answer quits anew.
+    #[cfg(not(target_arch = "wasm32"))]
+    if id == "app.quit" {
+        app.clip_export.cancel_deferred_quit();
+    }
     app.dialogs.set(Dialog::SaveChanges { then: (id.into(), params.clone()) });
     true
 }
@@ -128,6 +134,21 @@ pub fn open_path(app: &mut SoundApp, path: &std::path::Path) -> bool {
 /// Whether `open_path` opens `path` as a session (by its extension), rather than importing it.
 pub fn opens_session(path: &std::path::Path) -> bool {
     path.to_str().is_some_and(|p| p.to_ascii_lowercase().ends_with(".scraft"))
+}
+
+/// Opens the dropped files the window did not take ([`SoundApp::take_dropped_files`]), each as [`open_path`] does. For
+/// the desktop shell, after [`SoundApp::logic`].
+pub fn open_dropped_files(app: &mut SoundApp) {
+    let files = app.take_dropped_files();
+    if files.is_empty() {
+        return;
+    }
+    for f in files {
+        if !f.path().as_os_str().is_empty() {
+            open_path(app, f.path());
+        }
+    }
+    crate::import::drop_opened(app);
 }
 
 /// What `SaveChanges` carries on with to open the session the browser read.

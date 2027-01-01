@@ -120,10 +120,12 @@ pub(crate) fn update(
     ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
     let painter = ctx.layer_painter(LayerId::new(Order::Foreground, egui::Id::unique("track_reorder_marker"))).with_clip_rect(viewport);
     if !invalid_folder {
+        let t = Tokens::current();
+        let mark = Stroke::new(DROP_MARKER_WIDTH, if view == View::Edit { crate::edit_window::drop_mark(&t) } else { t.accent });
         if let Some((_, rect)) = folder_target {
-            painter.rect_stroke(rect, 0.0, Stroke::new(DROP_MARKER_WIDTH, Tokens::current().accent), egui::StrokeKind::Inside);
+            painter.rect_stroke(rect, 0.0, mark, egui::StrokeKind::Inside);
         } else {
-            painter.line_segment([pos2(viewport.min.x, line), pos2(viewport.max.x, line)], Stroke::new(DROP_MARKER_WIDTH, Tokens::current().accent));
+            painter.line_segment([pos2(viewport.min.x, line), pos2(viewport.max.x, line)], mark);
         }
     }
 

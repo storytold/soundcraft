@@ -55,6 +55,18 @@ impl Recording {
     }
 }
 
+impl Recording {
+    /// Where the take's first sample belongs on the timeline, after the measured delay.
+    pub fn origin(&self) -> Samples {
+        self.start.saturating_sub(self.placement_offset)
+    }
+
+    /// Keep leading capture from replacing material before the requested start.
+    pub fn crop(&self) -> Option<Range> {
+        self.punch.or_else(|| (self.placement_offset > 0).then(|| Range::new(self.start, soundcraft_time::MAX_POSITION)))
+    }
+}
+
 /// One track's take file.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Take {
@@ -884,7 +896,7 @@ fn load_take(path: &Path, hz: u32, load: TakeLoad) -> Result<(Arc<SourceAudio>, 
     // (a file that can't be streamed, or opened, is decoded: that reports what is wrong with it)
     if load.stream
         && crate::file_access::check_read(path).is_ok()
-        && let Ok(Some(audio)) = super::session::stream_file(path, hz, None)
+        && let Ok(Some(audio)) = super::session::stream_file(path, hz, super::session::stream_min_samples(), None)
     {
         return Ok((audio, false));
     }
@@ -1417,7 +1429,7 @@ fn place_loop_takes(
 /// stream and may be read.
 fn streamed_take(path: &Path, hz: u32) -> Option<Arc<SourceAudio>> {
     crate::file_access::check_read(path).ok()?;
-    super::session::stream_file(path, hz, None).ok().flatten()
+    super::session::stream_file(path, hz, super::session::stream_min_samples(), None).ok().flatten()
 }
 
 /// What [`publish_loop_take`] writes: file `part` of take `number` of the one recorded as `wave`, named `name`.
@@ -1533,6 +1545,23 @@ pub fn live_span(start: Samples, pass: Option<Samples>, punch: Option<Range>, le
     let span = Range::new(origin, origin.saturating_add(len));
     let range = punch.unwrap_or_else(|| Range::new(if pass.is_some() { loop_start.max(0) } else { 0 }, span.end.max(0)));
     Some((origin, span.intersect(&range)?))
+}
+
+/// [`live_span`] for a take placed with a measured `lead` (the take's first sample precedes `start` by
+/// that much, or follows it when negative): just the pass under way when loop recording in passes of
+/// `pass` that start at `start`, within the `punch` range. `lead` is [`Recording::placement_offset`],
+/// plus any pre-roll when `start` is a loop's start rather than the record start.
+/// Returns the timeline position of its first captured sample and the span it covers.
+pub fn live_span_placed(start: Samples, lead: Samples, pass: Option<Samples>, punch: Option<Range>, len: Samples) -> Option<(Samples, Range)> {
+    let pass = pass.filter(|p| *p > 0);
+    let skip = lead.clamp(0, len.max(0));
+    let delay = lead.saturating_neg().max(0);
+    let delay = pass.map_or(delay, |p| delay % p);
+    // How far the placed frames reach from `start`, counting the late start of the first pass.
+    let reach = len.saturating_sub(skip).saturating_add(delay);
+    let pass_start = start.saturating_sub(pass.map_or(0, |p| reach / p * p));
+    let span = Range::new(start.max(pass_start.saturating_add(delay)), pass_start.saturating_add(reach));
+    Some((pass_start.saturating_add(delay).saturating_sub(skip), span.intersect(&punch.unwrap_or(span))?))
 }
 
 #[cfg(test)]
@@ -3572,6 +3601,68 @@ mod record_tests {
         let punch = Some(Range::new(1_200, 1_400));
         assert_eq!(live_span(1_000, None, punch, 150), None);
         assert_eq!(live_span(1_000, None, punch, 500), Some((1_000, Range::new(1_200, 1_400))));
+    }
+
+    #[test]
+    fn compensated_origin_is_used_before_punch_crop_and_can_precede_session_zero() {
+        let dir = std::env::temp_dir().join(format!("soundcraft-compensated-{}", std::process::id()));
+        let path = dir.join("Take.wav");
+        write_take(&path, 1_500);
+        let mut e = Engine::default();
+        let track = armed(&mut e, "Take", "mono", "In 1");
+        let mut plan = Recording {
+            start: 0,
+            pass: None,
+            punch: Some(Range::new(400, 1000)),
+            placement_offset: 128,
+            record_offset: 0,
+            rate: 48_000,
+            takes: vec![],
+            new_playlists: false,
+            placed: Vec::new(),
+        };
+        place_recording(&mut e, &plan, vec![(track, path.clone())]);
+        let clip = &e.session().track(track).unwrap().clips()[0];
+        assert_eq!((clip.start, clip.source_offset(), clip.length), (400, 528, 600));
+        e.execute("edit.undo", &json!({})).unwrap();
+        plan.punch = None;
+        place_recording(&mut e, &plan, vec![(track, path)]);
+        let clip = &e.session().track(track).unwrap().clips()[0];
+        assert_eq!((clip.start, clip.source_offset(), clip.length), (0, 128, 1372));
+        assert_eq!(live_span_placed(plan.start, plan.placement_offset, None, plan.crop(), 1500), Some((-128, Range::new(0, 1372))));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Loop recording with a measured delay: the delay is taken off the head once, and every pass
+    /// after it is whole.
+    #[test]
+    fn compensated_loop_passes_stay_whole() {
+        let passes = kept_spans(1_000, 128, 128 + 3 * 400 + 40, Some(400), None, Ended::Stopped);
+        let kept: Vec<_> = passes.iter().map(|(_, span, at)| (*at, span.start, span.len())).collect();
+        assert_eq!(kept, [(1_000, 128, 400), (1_000, 528, 400), (1_000, 928, 400)], "the 40-frame tail is under half a pass");
+    }
+
+    /// Loop recording whose take starts late (a negative correction): the first pass starts late
+    /// and ends at the loop end; every pass after it starts at the loop start.
+    #[test]
+    fn a_late_loop_take_keeps_its_passes_on_the_loop() {
+        let passes = kept_spans(1_000, -128, 272 + 2 * 400 + 40, Some(400), None, Ended::Stopped);
+        let kept: Vec<_> = passes.iter().map(|(_, span, at)| (*at, span.start, span.len())).collect();
+        assert_eq!(kept, [(1_128, 0, 272), (1_000, 272, 400), (1_000, 672, 400)], "the 40-frame tail is under half a pass");
+    }
+
+    /// The live take shows what placement keeps when the correction moves a loop take.
+    #[test]
+    fn a_compensated_loop_take_shows_the_pass_placement_keeps() {
+        // 128 frames early: the first 128 are dropped, so 500 captured frames fill [1000, 1372).
+        let crop = Some(Range::new(1_000, soundcraft_time::MAX_POSITION));
+        assert_eq!(live_span_placed(1_000, 128, Some(400), crop, 500), Some((872, Range::new(1_000, 1_372))));
+        assert_eq!(live_span_placed(1_000, 128, Some(400), crop, 600), Some((472, Range::new(1_000, 1_072))));
+        // 128 frames late: the first pass holds 272 frames from 1128, then the loop starts over.
+        assert_eq!(live_span_placed(1_000, -128, Some(400), None, 200), Some((1_128, Range::new(1_128, 1_328))));
+        assert_eq!(live_span_placed(1_000, -128, Some(400), None, 500), Some((728, Range::new(1_000, 1_228))));
+        // Without a loop a late take just starts late.
+        assert_eq!(live_span_placed(1_000, -128, None, None, 500), Some((1_128, Range::new(1_128, 1_628))));
     }
 
     /// A loop take long enough to stream plays from its own file once it is placed with the

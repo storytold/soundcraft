@@ -20,6 +20,8 @@ pub mod appearance;
 mod batch_rename;
 pub mod bounce;
 pub mod channel_titles;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod clip_export;
 pub mod control;
 mod controls;
 pub mod credits;
@@ -92,6 +94,7 @@ pub use panels::windows;
 
 mod app;
 mod capture;
+mod scan_overlay;
 mod services;
 mod solo_mute;
 mod state;
@@ -165,8 +168,6 @@ pub struct UiState {
     pub mix_views: Vec<String>,
     /// Edit window track-header columns: io, inserts_ae, sends_ae, comments, color.
     pub edit_views: Vec<String>,
-    /// How strongly Edit window tracks take on their colour, 0..1 (0: only the colour strip).
-    pub track_tint: f32,
     /// Open plugin windows (track, slot), kept and reusable alike.
     pub plugin_windows: Vec<(TrackId, usize)>,
     /// Which of `plugin_windows` is the reusable one: a plain click on another insert shows that
@@ -271,6 +272,9 @@ pub struct UiState {
     /// is placed, for a driver whose reported latency is off. Positive places takes later.
     /// Within ±[`RECORD_OFFSET_LIMIT`].
     pub record_offset: i64,
+    /// Last explicitly saved measurement, in ui.json on this machine only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub loopback_profile: Option<soundcraft_playback::loopback::Profile>,
     /// The Mix window lives in its own native window (Window › Mix in Separate Window); the main
     /// window then always shows Edit.
     pub mix_separate: bool,
@@ -336,7 +340,8 @@ pub struct UiState {
     pub src_quality: String,
 }
 
-/// An announcement of [`UiState::say_for_sure`].
+/// An announcement of [`UiState::say_for_sure`], or of an import's warning, which another file of the same frame must
+/// not silence.
 #[derive(Clone, Debug)]
 pub struct KeptAnnouncement {
     /// Its count in `UiState::announcements`.
@@ -398,7 +403,6 @@ impl Default for UiState {
             narrow_mix: false,
             mix_views: vec!["inserts_ae".into(), "sends_ae".into(), "io".into(), "color".into()],
             edit_views: vec!["color".into()],
-            track_tint: 0.5,
             plugin_windows: Vec::new(),
             reusable_plugin_window: None,
             plugin_window_focus: plugin_windows::FocusRequests::default(),
@@ -446,6 +450,7 @@ impl Default for UiState {
             audio: soundcraft_playback::AudioConfig::default(),
             midi_sync: Default::default(),
             record_offset: 0,
+            loopback_profile: None,
             mix_separate: false,
             show_io_setup: false,
             show_listen_level: false,
@@ -721,6 +726,18 @@ pub enum Gesture {
     },
 }
 
+/// What a Zoom drag (a [`Gesture::ZoomBox`]) keeps besides where it started: kept here, not in the public
+/// [`Gesture`], so that enum keeps its shape. Only read while the gesture is a `ZoomBox`, and set when one begins.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct ZoomDrag {
+    /// A zoom-out drag (chosen by Alt at the press): it draws no box and zooms out on release.
+    pub(crate) out: bool,
+    /// The pointer's latest x, clamped to the timeline.
+    pub(crate) current: f32,
+    /// The top and bottom of the track the box is drawn over.
+    pub(crate) lane_y: [f32; 2],
+}
+
 /// One instrument parameter edited in the plugin's own editor, held until the gesture ends.
 ///
 /// `session_at_queue` is the value in the instrument's `params` map when this parameter was
@@ -884,6 +901,7 @@ pub struct SoundApp {
     /// The takes of busses in the record pass under way.
     bus_recorders: Vec<soundcraft_playback::record::Recorder>,
     pub tuner: panels::tuner::Tuner,
+    pub(crate) loopback: panels::loopback::Panel,
     /// The open input was opened for the tuner alone: it closes with the tuner, once nothing else uses it.
     tuner_opened_input: bool,
     /// No track or take has asked for the input since the tuner did, whether it opened or not.
@@ -1011,6 +1029,10 @@ pub struct SoundApp {
     /// Where the takes being recorded go, autosaved with the session so a crash can't lose them.
     /// After Stop, the plan of the takes in a Media Folder it couldn't read, for recovery to place.
     take_plan: Option<soundcraft_engine::io::Recording>,
+    /// The take on the pass in `take_plan` is placed by the ASIO output's callback clock the input shares, once measured.
+    record_alignment_pending: bool,
+    /// When a punch aligned by it stops waiting for the rest of its capture after playback ended.
+    punch_tail_deadline: Option<f64>,
     /// The output's dropout count ([`soundcraft_playback::Player::dropouts`]) when the record
     /// pass began, and whether the audio device skipped during the pass that ended last.
     pass_dropouts: u64,
@@ -1044,6 +1066,9 @@ pub struct SoundApp {
     /// the session's plugins, or both, which a session replacement should clear. A later command
     /// error, an explicit status or a replacement resets it.
     document_command_status: Option<String>,
+    /// The status text of the last Separate that left locked clips whole, so a later Separate that
+    /// leaves none can take it back while it is still shown.
+    separate_status: Option<String>,
     /// The status line at the last frame's [`Self::tell_plugin_trouble`], which puts what it says behind anything newer,
     /// and [`UiState::announcements`] then: a warning announced again in the same words is newer, too.
     status_seen: (String, u64),
@@ -1119,6 +1144,8 @@ pub struct SoundApp {
     /// peaks since the previous take. The only reader of the player's meters; windows read this.
     pub(crate) meter_snapshot: soundcraft_playback::MeterSnapshot,
     pub gesture: Option<Gesture>,
+    /// The live state of a Zoom drag, read only while `gesture` is a [`Gesture::ZoomBox`].
+    pub(crate) zoom_drag: ZoomDrag,
     /// Whether a fader gesture was last set in the separate Mix window's pass, not in the main window's. A touch that the
     /// system takes back there ends only a gesture of its own window.
     pub(crate) fader_gesture_in_mix: bool,
@@ -1295,6 +1322,8 @@ pub struct SoundApp {
     shown_plugin_windows: Vec<(TrackId, usize)>,
     /// `Engine::state_generation_count` as of the last session handed to the player.
     last_gen_count: u64,
+    /// The player was last given the session with this many crashed plugins switched on again.
+    last_releases: u64,
     fonts_ready: bool,
     fonts_installed: bool,
     /// The interface language the fonts were installed for; a switch reorders the CJK fallbacks
@@ -1389,6 +1418,9 @@ pub struct SoundApp {
     /// Tests stand in for an editor that shows host values: the corrections it was given.
     #[cfg(test)]
     editor_corrections: Option<Vec<(TrackId, usize, String, f32)>>,
+    /// The plugin parameters given their own value back, for tests.
+    #[cfg(test)]
+    given_own: Vec<(TrackId, usize, &'static str)>,
     pub frame_ms: f32,
     last_frame: Option<f64>,
     /// Plugin scans started from the native menu bar that have not finished (#2632).
@@ -1412,6 +1444,8 @@ pub struct SoundApp {
     pub(crate) stems: Option<bounce::StemsExport>,
     /// Audio files importing in the background (issue #597).
     pub imports: import::Imports,
+    #[cfg(not(target_arch = "wasm32"))]
+    clip_export: clip_export::ClipExportState,
     /// The command rendering audio in the background.
     pub work: work::Works,
     /// The session being read in the background, to open next.
