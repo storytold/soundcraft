@@ -1,6 +1,7 @@
 use super::modifiers::{ALL_TRACKS, COUNT_UP, SELECTED_TRACKS};
 use super::plugin_menu::{MenuSearch, Reach, styled_menu_row, track_reach};
 use super::{Route, SoundApp, Track, TrackId, TrackKind, Ui, json};
+use crate::controls::EditorUi as _;
 use soundcraft_model::{BusId, Session};
 use std::collections::HashSet;
 
@@ -117,29 +118,29 @@ pub(crate) fn midi_input_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId) {
     let (device, channel) = (now.device.map(str::to_string), now.channel);
     let mut pick: Option<(Option<String>, Option<u8>)> = None;
     let devices = midi_input_devices(app, device.as_deref());
-    ui.strong(crate::localization::text("MIDI input"));
-    if ui.selectable_label(device.is_none(), crate::localization::text("All devices")).clicked() {
+    ui.caption(egui::RichText::new(crate::localization::text("MIDI input")).strong());
+    if ui.choice(device.is_none(), crate::localization::text("All devices")).clicked() {
         pick = Some((None, channel));
     }
     for (name, open) in &devices {
         let label = midi_device_label(app, name);
         let text = if *open { label } else { crate::localized_format!("{name} (not connected)", name = label) };
-        if ui.selectable_label(device.as_deref() == Some(name.as_str()), text).clicked() {
+        if ui.choice(device.as_deref() == Some(name.as_str()), text).clicked() {
             pick = Some((Some(name.clone()), channel));
         }
     }
     if no_device_found(&devices) {
-        ui.weak(crate::localization::text("No MIDI input device found"));
+        ui.caption(egui::RichText::new(crate::localization::text("No MIDI input device found")).weak());
     }
-    ui.separator();
-    ui.strong(crate::localization::text("Channel"));
+    ui.rule();
+    ui.caption(egui::RichText::new(crate::localization::text("Channel")).strong());
     egui::Grid::new(("midi-channel", id.0)).spacing(egui::vec2(2.0, 2.0)).show(ui, |ui| {
-        if ui.selectable_label(channel.is_none(), crate::localization::text("All")).clicked() {
+        if ui.choice(channel.is_none(), crate::localization::text("All")).clicked() {
             pick = Some((device.clone(), None));
         }
         ui.end_row();
         for ch in 0..16u8 {
-            if ui.selectable_label(channel == Some(ch), format!("{:>2}", ch + 1)).clicked() {
+            if ui.choice(channel == Some(ch), format!("{:>2}", ch + 1)).clicked() {
                 pick = Some((device.clone(), Some(ch)));
             }
             if ch % 8 == 7 {
@@ -209,7 +210,7 @@ fn midi_output_submenu(app: &mut SoundApp, ui: &mut Ui, id: TrackId) {
     let config = egui::containers::menu::MenuConfig::new().close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
     let (button, open) = egui::containers::menu::SubMenuButton::new(label).config(config).ui(ui, |ui| midi_output_menu(app, ui, id));
     ui.ctx().accesskit_node_builder(button.id, |node| node.set_expanded(open.is_some()));
-    ui.separator();
+    ui.rule();
 }
 
 /// The MIDI output menu of a MIDI or instrument track: no output, or one port and one of its 16
@@ -233,13 +234,14 @@ pub(crate) fn midi_output_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId) {
     {
         ports.push((d.clone(), false));
     }
+    let choices = crate::controls::MenuChoices::new(ui);
     ui.strong(crate::localization::text("MIDI output"));
-    if ui.selectable_label(device.is_none(), crate::localization::text("No MIDI output")).clicked() {
+    if choices.choice(ui, device.is_none(), crate::localization::text("No MIDI output")).clicked() {
         pick = Some(None);
     }
     for (name, open) in &ports {
         let text = if *open { name.clone() } else { crate::localized_format!("{name} (unavailable)", name = name) };
-        if ui.selectable_label(device.as_deref() == Some(name.as_str()), text).clicked() {
+        if choices.choice(ui, device.as_deref() == Some(name.as_str()), &text).clicked() {
             pick = Some(Some((name.clone(), channel.unwrap_or(0))));
         }
     }
@@ -252,7 +254,7 @@ pub(crate) fn midi_output_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId) {
         }
         _ => {}
     }
-    ui.separator();
+    ui.rule();
     ui.strong(crate::localization::text("Channel"));
     // Channels other tracks already play to on this port.
     let used: Vec<u8> = soundcraft_model::MidiOutput::all(&session.edit)
@@ -263,7 +265,7 @@ pub(crate) fn midi_output_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId) {
         egui::Grid::new(("midi-output-channel", id.0)).spacing(egui::vec2(2.0, 2.0)).show(ui, |ui| {
             for ch in 0..16u8 {
                 let text = if used.contains(&ch) { crate::localized_format!("{n} (in use)", n = ch + 1) } else { format!("{:>2}", ch + 1) };
-                if ui.selectable_label(channel == Some(ch), text).clicked()
+                if choices.choice(ui, channel == Some(ch), &text).clicked()
                     && let Some(d) = &device
                 {
                     pick = Some(Some((d.clone(), ch)));
@@ -302,7 +304,7 @@ pub(crate) fn track_submenu(app: &SoundApp, ui: &mut Ui, source: TrackId) -> Opt
     let destinations = track_destinations(app.engine.session(), source);
     let label = crate::localization::text("Track");
     if destinations.is_empty() {
-        ui.add_enabled(false, egui::Button::new(label)).on_disabled_hover_text(crate::localization::text(
+        ui.add_enabled(false, crate::controls::Action::new(label)).on_disabled_hover_text(crate::localization::text(
             "No Aux Input or Routing Folder track on a bus or no input that can take this track without a loop",
         ));
         return None;
@@ -312,7 +314,7 @@ pub(crate) fn track_submenu(app: &SoundApp, ui: &mut Ui, source: TrackId) -> Opt
     let track = ui.menu_button(label, |ui| {
         egui::ScrollArea::vertical().id_salt(("track-destinations", source.0)).max_height(420.0).show(ui, |ui| {
             for (d, name) in &destinations {
-                if ui.button(name).clicked() {
+                if ui.action(name).clicked() {
                     picked = Some(*d);
                     ui.close();
                 }
@@ -489,8 +491,8 @@ fn route_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId, input: bool, channel
             assign_to_track(app, ui, id, *destination);
             ui.close();
         }
-        ui.separator();
-        ui.small(egui::RichText::new(many).weak());
+        ui.rule();
+        ui.caption(egui::RichText::new(many).small().weak());
         return;
     }
     if !input {
@@ -503,12 +505,12 @@ fn route_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId, input: bool, channel
         // One list for all of it, so the inputs of a wide interface and the buses below them can both be reached.
         egui::ScrollArea::vertical().id_salt("route_paths").max_height(list_height).show(ui, |ui| {
             for (label, value) in &fixed {
-                if path_row(ui, label, path_used(value), |ui, text| ui.button(text)) {
+                if path_row(ui, label, path_used(value), |ui, text| ui.action(text)) {
                     picked = Some(value);
                 }
             }
-            ui.separator();
-            ui.strong(bus_label);
+            ui.rule();
+            ui.caption(egui::RichText::new(bus_label).strong());
             for bus in &busses {
                 if row(ui, false, bus, used_busses.contains(bus)) {
                     picked = Some(bus);
@@ -519,14 +521,14 @@ fn route_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId, input: bool, channel
     } else {
         let (no_output, paths) = fixed.split_at(1);
         for (label, value) in no_output {
-            if path_row(ui, label, false, |ui, text| ui.button(text)) {
+            if path_row(ui, label, false, |ui, text| ui.action(text)) {
                 picked = Some(value);
             }
         }
         let output = ui.menu_button(crate::localization::text("Output"), |ui| {
             egui::ScrollArea::vertical().id_salt("route_paths").max_height(list_height).show(ui, |ui| {
                 for (label, value) in paths {
-                    if path_row(ui, label, path_used(value), |ui, text| ui.button(text)) {
+                    if path_row(ui, label, path_used(value), |ui, text| ui.action(text)) {
                         picked = Some(value);
                     }
                 }
@@ -535,7 +537,7 @@ fn route_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId, input: bool, channel
         ui.ctx().accesskit_node_builder(output.response.id, |node| {
             node.set_expanded(output.inner.is_some());
         });
-        ui.separator();
+        ui.rule();
         if !busses.is_empty() {
             let bus = ui.menu_button(bus_label, |ui| {
                 if let Some(bus) = search
@@ -564,13 +566,13 @@ fn route_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId, input: bool, channel
         assign_to_track(app, ui, id, destination);
         ui.close();
     }
-    if ui.button(crate::localization::text("new bus...")).clicked() {
+    if ui.action(crate::localization::text("new bus...")).clicked() {
         let name = free_bus_name(app.engine.session());
         assign_route(app, ui, id, input, &name, false, true);
         ui.close();
     }
-    ui.separator();
-    ui.small(egui::RichText::new(many).weak());
+    ui.rule();
+    ui.caption(egui::RichText::new(many).small().weak());
 }
 
 /// How to route more tracks than the clicked one, as the menu and its search field say it.

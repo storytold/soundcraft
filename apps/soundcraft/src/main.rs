@@ -194,11 +194,7 @@ impl eframe::App for App {
         }
         // Files dropped on the window: audio on an instrument track or a Sampler window loads
         // the sampler; otherwise sessions open and audio/MIDI import.
-        for f in self.0.take_dropped_files() {
-            if !f.path().as_os_str().is_empty() {
-                dialogs::open_path(&mut self.0, f.path());
-            }
-        }
+        dialogs::open_dropped_files(&mut self.0);
         // Files opened from Finder and the Dock's Quit (see `apple_events`).
         #[cfg(target_os = "macos")]
         apple_events::apply(&mut self.0, ctx, self.5.pending());
@@ -280,8 +276,9 @@ impl eframe::App for App {
             logger.report_audio_thread();
         }
         // The system Quit (⌘Q) ends the process from inside the event loop, so `run_native` never
-        // returns: release the player's plugin instances and shut plugin hosting down here, and
-        // start the helper of an update that waits for the app to close.
+        // returns: release the plugin instances of a running render and of the player, shut plugin
+        // hosting down here, and start the helper of an update that waits for the app to close.
+        self.0.stop_background_work();
         self.0.set_player(None);
         soundcraft_engine::shutdown_plugin_hosts();
         self.0.start_pending_update();
@@ -418,6 +415,7 @@ fn save_filter(purpose: &str) -> Option<(&'static str, &'static [&'static str])>
         "file.print_score" => Some(("SVG", &["svg"])),
         "file.export_session_text" => Some(("Text", &["txt"])),
         "file.export_clip_groups" => Some(("Clip Groups", &[soundcraft_engine::clip_group_file::EXTENSION])),
+        "file.export_aaf" => Some(("AAF", &["aaf"])),
         "track.save_preset" => None,
         "ui.theme.export" => Some(("Theme", &["json"])),
         _ => Some(("SoundCraft Session", &["scraft"])),
@@ -597,6 +595,7 @@ fn main() -> eframe::Result {
     // First, so every start-up record (and the engine's panic hook, installed with the first
     // Engine) is captured; see `logging`.
     let logger = logging::install(env::rust_log().as_deref());
+    soundcraft_engine::open_files::allow_many();
     // Help, version and usage errors print and exit here, before a window or a log file exists.
     let launch = launch_args::parse(launch_args::command_for_profile(launch_profile::current().is_nightly()), arguments).unwrap_or_else(|e| e.exit());
     // After the arguments and the logger: reading resolves the settings folder, which creates it,
@@ -744,6 +743,7 @@ fn main() -> eframe::Result {
                 log::warn!("a plugin that crashes SoundCraft won't be named at the next launch: {e}");
             }
         }
+        plugin_activity::hold(&engine.plugin_crashes);
         for n in &engine.plugin_crashes {
             log::warn!("the last run ended inside plugin {} ({}): {:?}", n.plugin, n.format, n.action);
         }
@@ -793,6 +793,7 @@ fn main() -> eframe::Result {
         {
             app.services.at_exit = Some(Box::new(finish_at_exit));
         }
+        // While a crash notice is up they wait until it is closed.
         for f in &files {
             dialogs::open_path(&mut app, f);
         }

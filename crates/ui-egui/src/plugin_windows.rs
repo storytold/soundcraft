@@ -206,7 +206,10 @@ impl SoundApp {
     /// replace the instance (a track's width, another document), so only the player being up to
     /// date, not the generations alone, tells that the instance is the session's.
     fn player_behind(&self) -> bool {
-        self.player.is_some() && (self.engine.revision != self.last_rev || self.engine.state_generation_count() != self.last_gen_count)
+        self.player.is_some()
+            && (self.engine.revision != self.last_rev
+                || self.engine.state_generation_count() != self.last_gen_count
+                || soundcraft_dsp::plugin_activity::releases() != self.last_releases)
     }
 
     /// Whether the player's instance in `at` is one it drops or replaces when it takes the
@@ -369,6 +372,10 @@ impl SoundApp {
 /// shows it in the reusable window, or closes that window when it already shows this slot. A
 /// kept window comes to the front. `opener` is the slot's widget, which focus returns to.
 pub(crate) fn slot_click(app: &mut SoundApp, at: Slot, keep: bool, opener: egui::Id) {
+    if let Some(name) = slot_plugin(app, at).and_then(|p| crate::mix_window::held_name(&p)) {
+        app.ui.say(crate::mix_window::held_text(&name));
+        return;
+    }
     let p = json!({"track": at.0.0, "slot": slot_value(at.1), "keep": keep});
     let r = if !keep && app.plugin_window_role(at) == Some(Role::Reusable) {
         app.run("window.plugin_close", p)
@@ -420,7 +427,7 @@ pub(crate) fn slot_value(slot: usize) -> Value {
     if slot == soundcraft_mix::INSTRUMENT_SLOT { json!("instrument") } else { json!(slot) }
 }
 
-/// The params doc of `window.plugin`, `window.plugin_close`, `window.plugin_keep` and `ui.plugin_thumbnail`.
+/// The params doc of the `window.plugin` commands and `ui.plugin_thumbnail`.
 pub(crate) fn params_doc(id: &str) -> Option<&'static str> {
     Some(match id {
         "window.plugin" => concat!(
@@ -438,6 +445,11 @@ pub(crate) fn params_doc(id: &str) -> Option<&'static str> {
             "{track: id|name, slot, kept: bool} — make an open plugin window kept, or the reusable one (the old reusable window ",
             "becomes kept). Needs the open window. Reply: {track, slot, window, windows}"
         ),
+        "window.plugin_ask_again" => concat!(
+            "{track: id|name, slot} — ask a plugin for its settings again after it once never came back from that. Until then a save, ",
+            "bounce or move keeps the last ones known. It can hold SoundCraft up again. Needs the open window. ",
+            "Reply: {track, slot, answered: bool, windows}"
+        ),
         "ui.plugin_thumbnail" => concat!(
             "{track?: id|name, slot: 0..|\"instrument\"} — keep a picture of the slot's open plugin editor as that plugin's tile ",
             "(Windows only so far; track defaults to the selected one). Needs the open window. Reply: {plugin, thumbnail: path}"
@@ -446,9 +458,9 @@ pub(crate) fn params_doc(id: &str) -> Option<&'static str> {
     })
 }
 
-/// `window.plugin`, `window.plugin_close` and `window.plugin_keep`; `None` for other ids.
+/// The `window.plugin` commands; `None` for other ids.
 pub(crate) fn command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<Value, String>> {
-    if !matches!(id, "window.plugin" | "window.plugin_close" | "window.plugin_keep") {
+    if !matches!(id, "window.plugin" | "window.plugin_close" | "window.plugin_keep" | "window.plugin_ask_again") {
         return None;
     }
     Some(run(app, id, p))
@@ -468,6 +480,9 @@ fn run(app: &mut SoundApp, id: &str, p: &Value) -> Result<Value, String> {
             // Asked twice, as its try can end between the first answer and the reason for it.
             let mut again = true;
             while soundcraft_engine::cmd::plugin_info(&plugin).is_none() {
+                if let Some(name) = crate::mix_window::held_name(&plugin) {
+                    return Err(format!("{id}: `{name}` is switched off after a crash, so it has no window to show (plugins.load_again loads it)"));
+                }
                 if soundcraft_mix::plugin_trying(&plugin) {
                     return Err(format!("{id}: `{plugin}` has no window yet: it is still being tried or loaded before its first use"));
                 }
@@ -490,6 +505,19 @@ fn run(app: &mut SoundApp, id: &str, p: &Value) -> Result<Value, String> {
             let closed = app.close_plugin_window(at);
             let mut v = reply(app, at, None);
             v["closed"] = json!(closed);
+            Ok(v)
+        }
+        "window.plugin_ask_again" => {
+            let plugin = slot_plugin(app, at).ok_or_else(|| format!("{id}: no plugin in that slot"))?;
+            let answered = app.ask_plugin_again(at);
+            let name = crate::mix_window::plugin_info(&plugin).map_or(plugin.as_str(), |p| p.name);
+            app.ui.say(if answered {
+                crate::localized_format!("{plugin} gave its settings", plugin = name)
+            } else {
+                crate::localized_format!("{plugin} has no settings to give now", plugin = name)
+            });
+            let mut v = reply(app, at, app.plugin_window_role(at));
+            v["answered"] = json!(answered);
             Ok(v)
         }
         _ => {

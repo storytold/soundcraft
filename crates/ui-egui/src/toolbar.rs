@@ -1,5 +1,6 @@
 //! The Edit window toolbar.
 
+use crate::controls::EditorUi as _;
 use crate::keymap::{given_away, tip, tip_of_keys, tip_with};
 use crate::theme::{Tokens, bold, numerals, regular};
 use crate::widgets::{expose_menu_button, expose_toggle, show_focus, show_focus_round};
@@ -470,7 +471,7 @@ fn fmt_pos(app: &SoundApp, at: i64, f: TimeFormat) -> String {
 /// The time formats of a counter's menu: picking one runs `command` (`view.main_counter` or `view.sub_counter`) with it.
 fn format_menu_items(app: &mut SoundApp, ui: &mut Ui, current: Option<TimeFormat>, command: &str) {
     for f in TimeFormat::ALL {
-        if ui.selectable_label(current == Some(f), crate::localization::text(f.label())).clicked() {
+        if ui.choice(current == Some(f), crate::localization::text(f.label())).clicked() {
             let _ = app.run(command, json!({"format": f.id()}));
         }
     }
@@ -481,7 +482,7 @@ fn solo_mode_items(app: &mut SoundApp, ui: &mut Ui) {
     const LEAVES: [&str; 5] = ["SIP (Solo In Place)", "AFL (After Fader Listen)", "PFL (Pre Fader Listen)", "X-OR (Cancels Previous Solo)", "Latch"];
     for (i, leaf) in LEAVES.iter().enumerate() {
         if i == 3 {
-            ui.separator();
+            ui.rule();
         }
         let path = format!("Options > Solo Mode > {leaf}");
         let Some(id) = crate::menus::command_for_path(&path, &crate::menus::ui_aliases()) else { continue };
@@ -692,7 +693,7 @@ fn value_menu(app: &mut SoundApp, resp: &egui::Response, cmd: &str, current: Gri
                     let id = note_value_id(value);
                     menu_note_value(ui, app, cmd, selected == value, value, json!(format!("{id}{suffix}")));
                 }
-                ui.separator();
+                ui.rule();
                 let (value, dotted, triplet) = match current {
                     GridValue::Note { value, dotted, triplet } => (value, dotted, triplet),
                     _ => (NoteValue::Sixteenth, false, false),
@@ -730,20 +731,20 @@ fn value_menu(app: &mut SoundApp, resp: &egui::Response, cmd: &str, current: Gri
             }
             GridScale::ClipsMarkers => {}
         }
-        ui.separator();
+        ui.rule();
         for scale in GridScale::TIME {
             let selected = !clips_markers && current.scale() == scale;
-            if ui.selectable_label(selected, crate::localization::text(scale.label())).clicked() {
+            if ui.choice(selected, crate::localization::text(scale.label())).clicked() {
                 let _ = app.run(cmd, json!({"format": scale.id(), "follow_main": false}));
                 ui.close();
             }
         }
-        if allow_clips && ui.selectable_label(clips_markers, crate::localization::text(GridScale::ClipsMarkers.label())).clicked() {
+        if allow_clips && ui.choice(clips_markers, crate::localization::text(GridScale::ClipsMarkers.label())).clicked() {
             let _ = app.run(cmd, json!({"format": GridScale::ClipsMarkers.id(), "follow_main": false}));
             ui.close();
         }
-        ui.separator();
-        if ui.selectable_label(follow_main, crate::localization::text("Follow Main Time Scale")).clicked() {
+        ui.rule();
+        if ui.choice(follow_main, crate::localization::text("Follow Main Time Scale")).clicked() {
             let _ = app.run(cmd, json!({"follow_main": !follow_main}));
             ui.close();
         }
@@ -752,7 +753,7 @@ fn value_menu(app: &mut SoundApp, resp: &egui::Response, cmd: &str, current: Gri
 
 /// Adds one text menu value and dispatches its command when selected.
 fn menu_value(ui: &mut Ui, app: &mut SoundApp, cmd: &str, selected: bool, label: &str, value: serde_json::Value) {
-    if ui.selectable_label(selected, crate::localization::text(label)).clicked() {
+    if ui.choice(selected, crate::localization::text(label)).clicked() {
         let _ = app.run(cmd, json!({"value": value}));
         ui.close();
     }
@@ -809,10 +810,15 @@ pub(crate) fn play_button(app: &mut SoundApp, ui: &mut Ui, size: egui::Vec2, fac
     let playing = app.is_playing();
     let mut looped = app.engine.session().edit.loop_playback;
     let (r, resp) = ui.allocate_exact_size(size, Sense::click());
+    // A bar can measure its contents more than once. Opening a popup there
+    // would mount its rows twice with the same identities.
+    if !ui.is_visible() || craft_ui::runtime::measure::active(ui.ctx()) {
+        return;
+    }
     let name = crate::localization::text(if looped { "Play (Loop Playback)" } else { "Play" });
     resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), playing, name));
-    (face.paint)(ui.painter(), r, &resp, if playing { Color32::from_rgb(40, 90, 50) } else { (face.off)(&resp) });
-    let ink = if playing { Color32::from_rgb(120, 255, 140) } else { t.counter_text };
+    (face.paint)(ui.painter(), r, &resp, if playing { t.play_on } else { (face.off)(&resp) });
+    let ink = if playing { t.play_on_mark } else { t.counter_text };
     if looped {
         icons::draw(ui.painter(), r, "loop", ink);
         icons::draw(ui.painter(), Rect::from_center_size(r.center(), vec2(12.0, 10.0)), "play", ink);
@@ -824,12 +830,12 @@ pub(crate) fn play_button(app: &mut SoundApp, ui: &mut Ui, size: egui::Vec2, fac
     }
     let mac = ui.ctx().os().is_mac();
     let resp = resp.on_hover_ui(|ui| {
-        ui.label(&*tip("Play (Space)", "transport.play", mac));
-        ui.label(crate::localization::text("Shift-click for Half-Speed Playback when stopped"));
+        ui.caption(&*tip("Play (Space)", "transport.play", mac));
+        ui.caption(crate::localization::text("Shift-click for Half-Speed Playback when stopped"));
         if mac {
-            ui.label(crate::localization::text("Control-click to toggle Loop Playback when stopped"));
+            ui.caption(crate::localization::text("Control-click to toggle Loop Playback when stopped"));
         }
-        ui.label(crate::localization::text("Right-click or press Shift+F10 for playback options"));
+        ui.caption(crate::localization::text("Right-click or press Shift+F10 for playback options"));
     });
     // Half-Speed starts from the selection. Don't restart a running pass or
     // race a transport request that the host hasn't applied yet.
@@ -857,14 +863,12 @@ pub(crate) fn play_button(app: &mut SoundApp, ui: &mut Ui, size: egui::Vec2, fac
     }
     crate::widgets::context_menu(&resp, app.dialogs.open.is_none(), |ui| {
         // Also while it plays: the toolbar has no other switch for it.
-        ui.add_enabled_ui(!app.engine.transport.recording, |ui| {
-            if ui.checkbox(&mut looped, crate::localization::text("Loop Playback")).changed() {
-                let _ = app.run("options.loop_playback", json!({"value": looped}));
-                ui.close();
-            }
-        });
+        if crate::widgets::checkbox_enabled(ui, !app.engine.transport.recording, &mut looped, crate::localization::text("Loop Playback")).changed() {
+            let _ = app.run("options.loop_playback", json!({"value": looped}));
+            ui.close();
+        }
         ui.add_enabled_ui(stopped, |ui| {
-            if ui.button(crate::localization::text("Half-Speed Playback")).clicked() {
+            if ui.action(crate::localization::text("Half-Speed Playback")).clicked() {
                 let _ = app.run("transport.half_speed", json!({}));
                 ui.close();
             }
@@ -898,13 +902,13 @@ fn transport(app: &mut SoundApp, ui: &mut Ui) {
         // macOS gives Cmd+Space to Spotlight unless the user frees it, so name F12 first.
         let name = tip_with("Record (F12 or Cmd+Space)", "transport.record", Some("F12"), mac);
         let resp = keys::button(id, &name).selected(recording).show_at(&mut top, r).response;
-        face(ui.painter(), r, &resp, if recording { Color32::from_rgb(110, 30, 30) } else { off_fill(&t, resp.hovered()) }, corners);
+        face(ui.painter(), r, &resp, if recording { t.record_on } else { off_fill(&t, resp.hovered()) }, corners);
         show_focus_round(ui.painter(), r, corners, &resp);
         icons::draw(ui.painter(), r.shrink(3.0), "record", t.rec);
         if let Some(why) = app.record_hint() {
             // Below the whole group, so the hint covers none of its buttons.
             let below = Rect::from_min_max(r.min, pos2(r.max.x, g.max.y));
-            egui::Tooltip::always_open(ui.ctx().clone(), resp.layer_id, resp.id, below).show(|ui| ui.label(why));
+            egui::Tooltip::always_open(ui.ctx().clone(), resp.layer_id, resp.id, below).show(|ui| ui.caption(why));
         }
         if resp.clicked() {
             let _ = app.run("transport.record", json!({}));
@@ -942,8 +946,8 @@ fn later_key(ui: &mut Ui, size: egui::Vec2, corner: u8, name: &str, why: &str, i
         face(ui.painter(), r, &resp, off_fill(&t, false), corner.into());
         icon(ui.painter(), r, t.text);
         resp.on_disabled_hover_ui(|ui| {
-            ui.label(name);
-            ui.label(why);
+            ui.caption(name);
+            ui.caption(why);
         });
     });
 }
@@ -1041,7 +1045,7 @@ fn countoff_bars(app: &mut SoundApp, ui: &Ui, r: Rect, right: f32, bars: u32) {
     resp.ctx.accesskit_node_builder(resp.id, |node| node.set_description(text));
     egui::Popup::menu(&resp).show(|ui| {
         for n in [1, 2, 3, 4, 8] {
-            if ui.selectable_label(n == bars, label(n)).clicked() {
+            if ui.choice(n == bars, label(n)).clicked() {
                 let _ = app.run("setup.click_countoff", json!({"countoff_bars": n}));
             }
         }
@@ -1196,7 +1200,7 @@ mod tests {
     /// Builds a compact Grid/Nudge toolbar test harness.
     fn harness() -> Harness<'static, SoundApp> {
         let app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
-        let mut harness = Harness::builder().with_size(vec2(700.0, 700.0)).build_ui_state(
+        let mut harness = Harness::builder().with_context_setup(crate::framework::install_headless).with_size(vec2(700.0, 700.0)).build_ui_state(
             |ui, app: &mut SoundApp| {
                 let edit = &app.engine.session().edit;
                 let (grid, grid_follow, clips, nudge, nudge_follow) =
@@ -1216,6 +1220,38 @@ mod tests {
     fn open(harness: &mut Harness<SoundApp>, label: &str) {
         harness.get_by_label(label).click();
         harness.run_steps(3);
+    }
+
+    /// A short selection value keeps its full size in its field.
+    #[test]
+    fn short_selection_values_are_not_shrunk() {
+        let ctx = egui::Context::default();
+        crate::fonts::install(&ctx, false);
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            // The room right of the widest label ("Length") in the counters' box, as the counters lay it out.
+            let room = 77.0;
+            for text in ["0", "0:00.000", "1|1|000"] {
+                let galley = fitted(ui.painter(), text, &SMALL_VALUE, room, Color32::WHITE);
+                assert_eq!(galley.size(), numerals(ui.painter(), text, SMALL_VALUE[0], Color32::WHITE).size(), "{text}");
+            }
+        });
+        output.textures_delta.clear();
+    }
+
+    /// Long counter values stay inside their own fields.
+    #[test]
+    fn counter_values_fit_their_complete_field() {
+        let ctx = egui::Context::default();
+        crate::fonts::install(&ctx, false);
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            for text in ["1042:21.177", "17:22:21:05", "3001976512", "−3001976512", "9223372036854775807"] {
+                for room in [156.0, 84.0, 118.0] {
+                    let painted = fitted(ui.painter(), text, &[26.0, 24.0, 20.0, 16.0], room, Color32::WHITE).size();
+                    assert!(painted.x <= room, "{text}: {painted:?} outside {room}");
+                }
+            }
+        });
+        output.textures_delta.clear();
     }
 
     /// Compact values use their corresponding counter formats and symbols.

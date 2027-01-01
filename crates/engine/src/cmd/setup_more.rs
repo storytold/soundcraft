@@ -950,10 +950,13 @@ fn import_session_data_here(e: &mut Engine, p: &Value) -> Result<Value> {
     // What a plugin plays (a Sampler's sample, an IR Reverb's impulse response) is session audio too.
     let samples: Vec<SourceId> = picked.iter().flat_map(crate::plugin_sources).collect();
     needed.extend(samples.iter().copied());
-    needed.sort_by_key(|x| (!samples.contains(x), x.0));
-    needed.dedup();
     let sr = e.session().sample_rate.hz();
-    let mut reader = crate::io::SourceReader::new(e, sr);
+    // What can't play from disk goes before what can, as when a session opens.
+    let may_stream = |x: SourceId| other.source(x).is_some_and(|src| crate::io::may_stream(src, sr));
+    needed.sort_by_key(|x| (!samples.contains(x), may_stream(*x), x.0));
+    needed.dedup();
+    let original = crate::io::backup_original(Path::new(&path), &other).unwrap_or_else(|| Path::new(&path).to_path_buf());
+    let mut reader = crate::io::SourceReader::new(e, sr, crate::io::DecodedAudioUse::from_session(e.session()));
     let s = e.session_mut();
     let mut map: std::collections::BTreeMap<u64, SourceId> = Default::default();
     let mut missing = Vec::new();
@@ -964,8 +967,8 @@ fn import_session_data_here(e: &mut Engine, p: &Value) -> Result<Value> {
         ns.id = SourceId(s.alloc());
         // (a time stamp counts samples at the session's rate, as the clips' times do)
         ns.time_reference = crate::io::stamp_at_rate(src.time_reference, other.sample_rate.hz(), sr);
-        let read = reader.read(&mut ns, Path::new(&path), samples.contains(&src.id));
-        if let Ok(abs) = crate::io::stored_path(&src.path, Path::new(&path)) {
+        let read = reader.read(&mut ns, &original, samples.contains(&src.id));
+        if let Ok(abs) = crate::io::stored_path(&src.path, &original) {
             ns.path = abs.to_string_lossy().into_owned();
         }
         match read {
@@ -1005,9 +1008,18 @@ fn import_session_data_here(e: &mut Engine, p: &Value) -> Result<Value> {
         tr.name = s.unique_track_name(&tr.name);
         tr.folder = None;
         tr.mixer.vca = None;
-        tr.automation.iter_mut().for_each(|lane| crate::edit::curve_at_rate(&mut lane.points, |p| &mut p.at, from, sr));
+        // The clips and automation of a ticks-based MIDI track stay on their beats at another tempo. Those of other tracks
+        // keep their time, also of a samples-based MIDI track, though its notes play at the tempo of this session.
+        let on_beats = tr.kind.is_midi() && tr.ticks_timebase && other.tempo.tempos() != s.tempo.tempos();
+        if on_beats {
+            crate::edit::midi_track_at_same_beats(&mut tr, crate::edit::TimeCtx::of(&other), crate::edit::TimeCtx::of(s));
+        } else {
+            tr.automation.iter_mut().for_each(|lane| crate::edit::curve_at_rate(&mut lane.points, |p| &mut p.at, from, sr));
+        }
         for pl in &mut tr.playlists {
-            crate::edit::drop_collapsed_at_rate(&mut pl.clips, from, sr);
+            if !on_beats {
+                crate::edit::drop_collapsed_at_rate(&mut pl.clips, from, sr);
+            }
             for c in &mut pl.clips {
                 // Stretch can round the donor length down before the two ends change rate.
                 // Once converted, a short whole recording looks exactly like an end trim.
@@ -1030,7 +1042,9 @@ fn import_session_data_here(e: &mut Engine, p: &Value) -> Result<Value> {
                     // A movie that the donor doesn't list gets a new id too: the old one can be that of a movie here.
                     *source = movies.get(&source.0).copied().unwrap_or_else(|| SourceId(s.alloc()));
                 }
-                crate::edit::clip_at_rate(c, from, s);
+                if !on_beats {
+                    crate::edit::clip_at_rate(c, from, s);
+                }
                 if let Some(frames) = whole
                     && c.length != crate::edit::whole_audio_length(s, c, frames)
                 {

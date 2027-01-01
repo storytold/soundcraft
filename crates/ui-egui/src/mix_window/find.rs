@@ -3,6 +3,7 @@
 //! shows: nothing here is saved, undone or heard.
 
 use super::{SoundApp, Tokens, in_mix};
+use crate::controls::EditorUi as _;
 use crate::localization::text;
 use egui::{Rect, Ui, vec2};
 use serde_json::{Value, json};
@@ -337,12 +338,12 @@ pub(super) fn spill_item(app: &mut SoundApp, ui: &mut Ui, id: TrackId) {
     }
     let on = app.mix_find.spill == Some(id);
     let label = text(if on { "Stop Spilling" } else { "Spill" });
-    if ui.button(label).on_hover_text(text("Show only this strip, the tracks that go into it and the master")).clicked() {
+    if ui.action(label).on_hover_text(text("Show only this strip, the tracks that go into it and the master")).clicked() {
         app.mix_find.spill = (!on).then_some(id);
         if !on {
             reveal(app);
         }
         ui.close();
     }
-    ui.separator();
+    ui.rule();
 }

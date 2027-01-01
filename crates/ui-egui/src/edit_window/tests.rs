@@ -2997,6 +2997,7 @@ fn stop_a_take(app: &mut SoundApp, media: &std::path::Path, track: TrackId, name
         rate: 48_000,
         takes: vec![Take { track, path, channels: 1, bus: false }],
         new_playlists: false,
+        placed: Vec::new(),
     });
     app.engine.transport.recording = true;
     app.stop_play();
@@ -3028,7 +3029,8 @@ fn clips_of(h: &Harness<SoundApp>, track: TrackId) -> Vec<(Samples, Samples)> {
 
 /// A long take that is still being finished isn't drawn yet, so a clip dropped where it goes would
 /// cover it unseen: that drop is cancelled, also when Save placed the take in the input the clip is
-/// let go in, and so is a file dragged there from the Clip List. A drop beside it goes ahead.
+/// let go in, and so is a file dragged there from the Clip List, before Spot mode asks where. A drop beside it goes ahead;
+/// in Spot mode the take is there by the time the dialog asks.
 #[test]
 fn a_clip_drop_never_covers_a_take_that_is_still_being_finished() {
     #[derive(Debug, PartialEq)]
@@ -3037,30 +3039,46 @@ fn a_clip_drop_never_covers_a_take_that_is_still_being_finished() {
         Beside,
         SavedAtRelease,
         FromClipList,
+        SpotFromClipList,
+        SpotBeside,
     }
     let dir = std::env::temp_dir().join(format!("soundcraft-drop-on-finishing-take-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
-    for case in [Case::On, Case::Beside, Case::SavedAtRelease, Case::FromClipList] {
+    for case in [Case::On, Case::Beside, Case::SavedAtRelease, Case::FromClipList, Case::SpotFromClipList, Case::SpotBeside] {
         let media = dir.join(format!("Stage {case:?}"));
         let (mut h, track) = take_harness(&media);
         h.state_mut().run("edit.tool", json!({"tool": "grabber"})).unwrap();
+        let spot = matches!(case, Case::SpotFromClipList | Case::SpotBeside);
+        let listed = spot || case == Case::FromClipList;
+        if spot {
+            h.state_mut().run("edit.mode", json!({"mode": "spot"})).unwrap();
+        }
         h.step();
         let lane = row(&h, 0);
         let at = |h: &Harness<SoundApp>, sample| pos2(x_of(h.state().engine.session(), timeline(h), sample), lane.min.y + lane.height() * 0.75);
-        // A press on a clip drags it; the Clip List's file is dragged in from empty room.
-        let grab = at(&h, if case == Case::FromClipList { 90_000 } else { 56_000 });
+        // A press on a clip drags it; the Clip List's file is dragged in from outside the lane.
+        let grab = at(
+            &h,
+            match case {
+                Case::SpotBeside => 5_000,
+                _ if listed => 90_000,
+                _ => 56_000,
+            },
+        );
         let to = match case {
             Case::Beside => grab + vec2(30.0, 0.0),
-            Case::FromClipList => grab,
+            Case::FromClipList | Case::SpotFromClipList | Case::SpotBeside => grab,
             Case::On | Case::SavedAtRelease => grab + vec2(160.0, 0.0),
         };
-        h.hover_at(grab);
-        h.drag_at(grab);
+        let press = if listed { pos2(grab.x, lane.max.y + 40.0) } else { grab };
+        h.hover_at(press);
+        h.drag_at(press);
         h.step();
         let mut delta = 0;
-        if case == Case::FromClipList {
+        if listed {
             let source = h.state().engine.session().sources[0].id;
             egui::DragAndDrop::set_payload(&h.ctx, crate::DragSource(source.0));
+            h.hover_at(grab);
             h.step();
         } else {
             h.hover_at(grab + vec2(25.0, 0.0));
@@ -3085,7 +3103,9 @@ fn a_clip_drop_never_covers_a_take_that_is_still_being_finished() {
         let moves = case == Case::Beside;
         let clip = 40_000 + if moves { delta } else { 0 };
         assert_eq!(clips_of(&h, track), [(clip, 32_000), (80_000, frames as i64)], "{case:?}: the take is whole");
-        assert_eq!(h.state().ui.status.contains("cancelled"), !moves, "{case:?}: {}", h.state().ui.status);
+        let goes_ahead = moves || case == Case::SpotBeside;
+        assert_eq!(h.state().ui.status.contains("cancelled"), !goes_ahead, "{case:?}: {}", h.state().ui.status);
+        assert_eq!(matches!(h.state().dialogs.open, Some(Dialog::Spot(_))), case == Case::SpotBeside, "{case:?}");
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -5811,6 +5831,7 @@ fn a_selection_made_while_recording_leaves_the_live_take_where_it_records() {
             rate: 48_000,
             takes: Vec::new(),
             new_playlists: false,
+            placed: Vec::new(),
         });
         let before = super::clips::live_take_span(&app, 1_500);
         assert!(before.is_some_and(|(_, shown)| shown.start == 2_000), "pass: {pass:?}");
@@ -9711,6 +9732,35 @@ fn a_moving_video_clips_preview_is_painted_over_its_original_thumbnails() {
     assert!(preview > notice, "the preview is painted after the original's thumbnails, over them");
 }
 
+/// The notice that a clip's movie is missing is written on a label of its own, so it reads on any clip colour.
+#[test]
+fn a_missing_movies_notice_stands_on_its_own_label() {
+    let (mut h, a, _) = move_harness("slip");
+    let pl = h.state_mut().engine.session_mut().tracks[0].playlist_mut().unwrap();
+    pl.clips.iter_mut().find(|k| k.id == a).unwrap().content = ClipContent::Video { source: soundcraft_model::SourceId(777), offset: 0 };
+    h.step();
+    let shapes = &h.output().shapes;
+    let (at, notice) = shapes
+        .iter()
+        .enumerate()
+        .find_map(|(i, c)| match &c.shape {
+            Shape::Text(t) if t.galley.text().contains("movie missing") => Some((i, t)),
+            _ => None,
+        })
+        .expect("the notice is painted");
+    let text = notice.galley.rect.translate(notice.pos.to_vec2());
+    // The last thing painted under the whole text, before it.
+    let under = shapes[..at].iter().rev().find_map(|c| match &c.shape {
+        Shape::Rect(r) if r.fill.a() > 0 && r.rect.contains_rect(text) => Some((r.rect, r.fill)),
+        _ => None,
+    });
+    let label = under.expect("something is painted under the notice");
+    assert!(label.0.height() < 2.0 * text.height(), "the notice has a label of its own, not just the clip under it");
+    assert!(label.1.is_opaque(), "the label hides the clip's colour behind the text");
+    let ratio = contrast(notice.galley.job.sections[0].format.color, label.1);
+    assert!(ratio >= 4.5, "the notice on its label is only {ratio:.2}:1");
+}
+
 /// #2018: a folder track's header takes the folder-tab outline and is named as a folder track;
 /// the track inside it keeps a plain header and its own name.
 #[test]
@@ -9769,7 +9819,10 @@ fn context_menu_delete_opens_the_delete_track_dialog() {
     let kick = app.engine.session().track_by_name("Kick").unwrap().id;
     let tracks = app.engine.session().tracks.len();
     let mut h = Harness::builder()
-        .with_context_setup(|ctx| crate::fonts::install(ctx, true))
+        .with_context_setup(|ctx| {
+            crate::framework::install_headless(ctx);
+            crate::fonts::install(ctx, true);
+        })
         .build_ui_state(|ui, app: &mut SoundApp| tracks::track_context_menu(app, ui, kick, egui::Id::unique("context-menu-delete")), app);
     h.run();
     h.get_by_role_and_label(Role::Button, "Delete").click();
@@ -11137,6 +11190,35 @@ fn undo_while_a_tempo_change_is_held_ends_the_drag() {
     h.step();
     assert_eq!(tempos(&h.state().engine), before, "the drag is over");
     assert!(!h.state().ui.status.contains("tempo_move"), "{}", h.state().ui.status);
+}
+
+/// A picked grid line color keeps its hue and covers at most half of a clip, the built-in ones look as they are set, and
+/// a more translucent pick is fainter.
+#[test]
+fn grid_lines_show_the_color_that_was_picked() {
+    use super::clips::grid_veil;
+    use crate::theme::Tokens;
+    for t in [Tokens::DARK, Tokens::LIGHT] {
+        let bg = t.playlist_bg;
+        let shown = |line: Color32| bg.blend(grid_veil(line, bg));
+        let shift = |line: Color32| {
+            let c = shown(line);
+            [(c.r(), bg.r()), (c.g(), bg.g()), (c.b(), bg.b())].map(|(c, b)| i32::from(c) - i32::from(b))
+        };
+        for line in [t.grid_line, t.bar_line] {
+            let (c, w) = (shown(line), line);
+            assert!([(c.r(), w.r()), (c.g(), w.g()), (c.b(), w.b())].iter().all(|(a, b)| a.abs_diff(*b) <= 2), "{line:?} is drawn as {c:?}");
+        }
+        let [r, g, b] = shift(Color32::from_rgb(255, 0, 0));
+        assert!(r > g && r > b, "red stays red: {r} {g} {b}");
+        let [r, g, b] = shift(Color32::from_rgb(0, 60, 255));
+        assert!(b > r && b > g, "blue stays blue: {r} {g} {b}");
+        for line in [Color32::from_rgb(255, 0, 0), Color32::from_rgb(0, 60, 255), Color32::WHITE, Color32::BLACK] {
+            let (full, faint) = (grid_veil(line, bg), grid_veil(line.gamma_multiply(0.4), bg));
+            assert!(full.a() <= 128, "clips show through {line:?}");
+            assert!(faint.a() < full.a(), "the opacity of the pick counts for {line:?}");
+        }
+    }
 }
 
 /// AppKit may keep the mouse-up of a press that became a window move. The framework, installed as the app installs it,

@@ -103,9 +103,11 @@ impl MidiOutputScanner {
     }
 }
 pub mod devices;
+pub mod drift;
 pub mod extra;
 pub mod latency;
 mod load;
+pub mod loopback;
 pub mod midi;
 pub mod record;
 
@@ -296,6 +298,10 @@ impl MeterSnapshot {
 /// Plugin states read from the live instances: `(track, slot or INSTRUMENT_SLOT, state)`.
 pub type PluginStates = Vec<(TrackId, usize, Vec<u8>)>;
 
+/// How [`Player::update_session_with`] reads the settings of the live plugin in a slot: given the slot and the read
+/// itself, which the plugin can hold up for good. `None` keeps those the session has.
+pub type ReadState<'a> = &'a mut dyn FnMut((TrackId, usize), &mut dyn FnMut() -> Option<Vec<u8>>) -> Option<Vec<u8>>;
+
 /// Per plugin slot `(track, slot or INSTRUMENT_SLOT)`, the generation of the state the session
 /// holds for it (absent = 0), as the engine keeps them: a slot whose generation is not the one its
 /// live instance was made for gets a new instance from the stored state.
@@ -350,6 +356,8 @@ enum Cmd {
     Forget(Vec<TrackId>),
     /// Bands held soloed for listening, outside the session (see [`soundcraft_mix::BandAudition`]).
     Auditions(Auditions),
+    /// Measure the level before and after these inserts (see [`MixEngine::watch_inserts`]).
+    WatchInserts(TrackId, u32),
     /// Start the loudness measurement of the main mix again from nothing.
     ResetLoudness,
     /// A plugin may have left the session's value of this parameter: it gets that value again.
@@ -367,6 +375,7 @@ struct Shared {
     /// What the output stream's callbacks report (see [`Player::output_latency`] and
     /// [`latency::report_of`]).
     output_latency: latency::ReportedLatency,
+    probe: Arc<loopback::Port<loopback::Emitted>>,
     /// The output still plays on the device it opened on, and that is one interface as far as is known: not once
     /// Core Audio has moved the stream to a new default output, which leaves [`Player::device_id`] as it was, and
     /// not where one id stands for several devices ([`devices::one_device`]).
@@ -389,6 +398,7 @@ impl Shared {
             speed: AtomicU32::new(1000),
             meters: Mutex::new(MeterSnapshot::with_room()),
             output_latency: latency::ReportedLatency::default(),
+            probe: Arc::default(),
             one_device: AtomicBool::new(true),
             heard: latency::HeardStamps::default(),
             audition: audition::AuditionQueue::default(),
@@ -1301,7 +1311,7 @@ impl Player {
     /// given to its slot on purpose, which `gens` (the engine's) tells from a live instance's own
     /// state read back. Call on the UI thread.
     pub fn update_session(&self, s: Arc<Session>, gens: &StateGenerations) {
-        let _ = self.send_session(s, gens, None, false);
+        let _ = self.send_session(s, gens, None, false, &mut |_, read| read());
     }
 
     /// [`Player::update_session`], with the auditions that changed with it (`Some`). The callback
@@ -1309,9 +1319,10 @@ impl Player {
     /// moved while it is auditioned). False when the output is gone or failed: the player then keeps the instances it
     /// has, so what it says about them ([`Player::state_refused`]) isn't about `s`. On a thread that takes turns
     /// ([`soundcraft_dsp::load_turn`]) it makes one third-party plugin of several, and the next calls make the others
-    /// ([`Player::waiting_plugins`]).
-    pub fn update_session_with(&self, s: Arc<Session>, gens: &StateGenerations, auditions: Option<Auditions>) -> bool {
-        self.send_session(s, gens, auditions, true)
+    /// ([`Player::waiting_plugins`]). A plugin made again for a track's new width goes on from its settings of now, which
+    /// are read through `read`.
+    pub fn update_session_with(&self, s: Arc<Session>, gens: &StateGenerations, auditions: Option<Auditions>, read: ReadState<'_>) -> bool {
+        self.send_session(s, gens, auditions, true, read)
     }
 
     /// Another document is open now: its plugins take over from none of those here.
@@ -1330,7 +1341,7 @@ impl Player {
         side.waiting.iter().filter_map(|k| side.shadow.get(k)).map(|(id, ..)| id.clone()).collect()
     }
 
-    fn send_session(&self, s: Arc<Session>, gens: &StateGenerations, auditions: Option<Auditions>, by_turns: bool) -> bool {
+    fn send_session(&self, s: Arc<Session>, gens: &StateGenerations, auditions: Option<Auditions>, by_turns: bool, read: ReadState<'_>) -> bool {
         if self.output_released() || self.fault.gone.load(Ordering::Relaxed) || self.fault.failed.load(Ordering::Relaxed) {
             // Nothing would take the snapshot or its instances; they would pile up until the
             // player goes. A reconnect makes a new player for the current session. The editors
@@ -1347,7 +1358,7 @@ impl Player {
         {
             side.revision = self.sync_output.lock().unwrap_or_else(PoisonError::into_inner).configure(&s, &self.tx);
         }
-        side.publish_session(&self.tx, s, gens, auditions)
+        side.publish_session(&self.tx, s, gens, auditions, read)
     }
 
     /// The third-party plugins that didn't start as the session has them, of those the player was to start since the
@@ -1396,6 +1407,18 @@ impl Player {
     /// Reads the state of every live third-party plugin, for saving the session.
     pub fn capture_states(&self) -> PluginStates {
         self.side().capture_states()
+    }
+
+    /// The id of the plugin whose instance is live in this slot, which can be another than the session's until the player
+    /// has that session.
+    pub fn live_plugin(&self, track: TrackId, slot: usize) -> Option<String> {
+        self.side().shadow.get(&(track, slot)).map(|(id, ..)| id.clone())
+    }
+
+    /// The plugins with these ids never came back from giving their state: the player doesn't ask them for it by itself
+    /// when one is touched on a frozen track. [`Player::capture_states_of`] still does.
+    pub fn leave_alone(&self, ids: std::collections::BTreeSet<String>) {
+        self.side().left_alone = ids;
     }
 
     /// As [`Player::capture_states`], also naming the slots whose live instance failed to give
@@ -1885,6 +1908,13 @@ impl Player {
         let _ = self.tx.send(Cmd::Auditions(a));
     }
 
+    /// Measure the level before and after these inserts of `track`, one bit per slot, until the next call for it;
+    /// 0 stops it (see [`MixEngine::watch_inserts`]). The readings come with the meters
+    /// ([`soundcraft_mix::StripMeter::insert_levels`]).
+    pub fn watch_inserts(&self, track: TrackId, slots: u32) {
+        let _ = self.tx.send(Cmd::WatchInserts(track, slots));
+    }
+
     /// Start the loudness measurement of the main mix ([`MeterSnapshot::loudness`]) again from
     /// nothing: the integrated loudness, the highest momentary loudness and the true peak
     /// otherwise build up across stops and locates.
@@ -1931,6 +1961,15 @@ impl Player {
     pub fn is_playing(&self) -> bool {
         // A failed engine takes no command any more.
         !self.fault.failed.load(Ordering::Relaxed) && self.asked.playing().unwrap_or_else(|| self.shared.playing.load(Ordering::Relaxed))
+    }
+
+    /// The output device's clock and rate, for takes to keep in time with
+    /// ([`record::Recorder::follow`]). `None` without an output device, and when the input
+    /// is known to run on the same clock: there is no drift then, and the take stays as it came.
+    /// Where that can't be told, a take is followed: late callbacks can move it by a few ms for a
+    /// while, but left alone it could slide away without end.
+    pub fn output_clock(&self, input: &record::Recorder) -> Option<(Arc<drift::FrameClock>, u32)> {
+        (!self.silent && !self.shares_interface(input)).then(|| (Arc::clone(&self.shared.output_latency.clock), self.device_rate))
     }
 
     /// The output latency the audio backend reports: from an output callback to when its first
@@ -2235,6 +2274,10 @@ fn try_output(session: &Arc<Session>, cfg: &AudioConfig, keep_device_rate: bool)
     if i >= expected && is_default {
         log::warn!("the default audio output did not open; playing through {name} instead");
     }
+    if record::fell_back(is_default, cfg.output.is_some(), i, expected) {
+        // Playback may continue on a substitute. Never send a test pulse to it.
+        shared.probe.interrupt(true);
+    }
     // The default stays reported as the default when it was asked for by size.
     let OutputAttempt { format, default, buffer_range, .. } = attempt;
     let config = attempt.reported();
@@ -2315,6 +2358,7 @@ impl Drop for Player {
     /// drop here the state it hands back, rather than on cpal's thread. A state handed back
     /// earlier (the device went away) has waited here until now, with its editors still usable.
     fn drop(&mut self) {
+        self.shared.probe.interrupt(true);
         self.close_editors();
         // Its thread ends by itself, once it sees this.
         self.stop_preview();

@@ -21,6 +21,7 @@ pub mod feature_names;
 pub mod file_access;
 pub mod folders;
 pub mod freeze;
+pub mod hosted;
 pub mod inspect;
 pub mod io;
 pub mod keys;
@@ -29,6 +30,7 @@ mod live;
 #[cfg(any(unix, windows))]
 pub use io::managed;
 pub mod no_input;
+pub mod open_files;
 pub mod plugin_catalog;
 pub mod plugin_scan;
 pub mod plugin_thumbnails;
@@ -273,7 +275,7 @@ pub struct Clipboard {
     /// Visible duration at copy time. An ordinary paste keeps the underlying clip's trim handles,
     /// whereas merging materializes only its selected MIDI events, even after a tempo change.
     pub midi_tick_lengths: std::collections::BTreeMap<soundcraft_model::ClipId, i64>,
-    /// The Clip Effects of the copied clips that have any, as they were at the copy.
+    /// The Clip Effects and recorded tempos of the copied clips that have any, as they were at the copy.
     pub effects: std::collections::BTreeMap<soundcraft_model::ClipId, ClipEffects>,
     /// Where the copied MIDI clips were in musical time, from the start of the copied range: a paste where the tempo is
     /// another one fits them to it.
@@ -397,7 +399,7 @@ impl Clipboard {
     /// Store one track of range-relative clips and capture the source tempo before a paste.
     pub(crate) fn push_clips(&mut self, session: &Session, range_start: Samples, clips: Vec<Clip>) {
         for clip in &clips {
-            let effects = ClipEffects::of_copy(session, clip.id, range_start);
+            let effects = ClipEffects::of_copy(session, clip, range_start);
             if effects != ClipEffects::default() {
                 self.effects.insert(clip.id, effects);
             }
@@ -412,7 +414,7 @@ impl Clipboard {
         self.tracks.push(clips);
     }
 
-    /// Give each clip of `s` pasted from one of `copied` the Clip Effects that one was copied with.
+    /// Give each clip of `s` pasted from one of `copied` the Clip Effects and tempo that one was copied with.
     pub(crate) fn give_effects(&self, s: &mut Session, copied: &[Clip], pasted: &[soundcraft_model::ClipId]) {
         for (clip, new) in copied.iter().zip(pasted) {
             if let Some(effects) = self.effects.get(&clip.id) {
@@ -953,6 +955,8 @@ pub struct Engine {
     /// file has: a track ID from here up may no longer be the saved file's track of that ID. Undo and
     /// Redo alone change nothing here. Recovered work starts at 0: its file is an older session.
     id_floor: u64,
+    /// Something of the session changed that the document can't hold ([`Self::changed_outside`]).
+    changed_outside: bool,
     /// What the session's file held when this session was last opened from it or saved to it, for
     /// [`io::changed_on_disk`].
     pub(crate) file_seen: Option<blake3::Hash>,
@@ -1069,6 +1073,9 @@ pub struct Engine {
     /// A finished search of the Media Folders ([`Engine::offer_refresh`]).
     #[cfg(any(unix, windows))]
     refreshed: Option<managed::Refreshed>,
+    /// An AAF import whose audio is read ([`Engine::offer_aaf`]). Boxed: it holds the whole song, and engines are
+    /// built on the stack.
+    aaf: Option<Box<aaf::AafRead>>,
     /// What a command run on another thread made ([`Engine::offer_work`]).
     offered: Option<work::Offered>,
     /// Versions of the session the engine this one works for holds ([`work::Work`]).
@@ -1268,6 +1275,7 @@ impl Engine {
             dirty: false,
             file_replaced: false,
             id_floor: u64::MAX,
+            changed_outside: false,
             file_seen: None,
             dirty_at: Cell::new((0, false)),
             merge_key: None,
@@ -1320,6 +1328,7 @@ impl Engine {
             streamed_audio: Default::default(),
             #[cfg(any(unix, windows))]
             refreshed: None,
+            aaf: None,
             offered: None,
             kept_elsewhere: Vec::new(),
         }
@@ -1442,10 +1451,21 @@ impl Engine {
         self.refreshed.take()
     }
 
+    /// Hands over an AAF import whose audio was read off the UI thread: the next `file.import_aaf`
+    /// places it, if its parameters are the same, instead of reading the audio again.
+    pub fn offer_aaf(&mut self, read: aaf::AafRead) {
+        self.aaf = Some(Box::new(read));
+    }
+
+    pub(crate) fn take_aaf(&mut self) -> Option<aaf::AafRead> {
+        self.aaf.take().map(|read| *read)
+    }
+
     /// Drops what was offered for imports that never ran (the command failed or was not sent).
     pub fn drop_offered_imports(&mut self) {
         self.imports.clear();
         self.movie = None;
+        self.aaf = None;
     }
 
     /// Hands over a movie [`io::prepare_movie`] read off the UI thread. Until it is placed or dropped
@@ -1643,6 +1663,7 @@ impl Engine {
         self.dirty = false;
         self.file_replaced = false;
         self.id_floor = u64::MAX;
+        self.changed_outside = false;
         self.file_seen = None;
         self.serial = next_session_serial();
         self.disk_trouble_at_open = soundcraft_mix::disk_trouble();
@@ -1680,7 +1701,7 @@ impl Engine {
     /// don't count, and undoing back to the saved state makes it clean again, unless its file was
     /// replaced since ([`Self::wrote_other_session`]).
     pub fn is_dirty(&self) -> bool {
-        if self.file_replaced {
+        if self.file_replaced || self.changed_outside {
             return true;
         }
         if !self.dirty {
@@ -1757,6 +1778,16 @@ impl Engine {
             self.revision = self.revision.wrapping_add(1);
         }
     }
+
+    /// Call when a plugin's settings changed and can't be read into the document: until it is saved it counts as
+    /// changed, so closing it asks first.
+    pub fn changed_outside(&mut self) {
+        if !std::mem::replace(&mut self.changed_outside, true) {
+            // (the app autosaves on a new revision)
+            self.revision = self.revision.wrapping_add(1);
+        }
+    }
+
     /// Call after a command wrote `file`: when that is this session's own file, the next save doesn't
     /// take that for a change made elsewhere. Returns whether it is.
     pub(crate) fn saw_own_file(&mut self, file: &std::path::Path) -> bool {
@@ -1773,6 +1804,7 @@ impl Engine {
         // A list of its own, so a document from before this save is known by its older one.
         self.takes = Arc::new(self.takes.to_vec());
         self.saved_takes = Arc::clone(&self.takes);
+        self.changed_outside = false;
         self.saved = Arc::clone(&self.doc);
     }
 
@@ -1800,6 +1832,19 @@ impl Engine {
 
     pub fn undo_history(&self) -> Vec<String> {
         self.undo.iter().map(|h| h.label.clone()).collect()
+    }
+
+    /// The names of the session's plugins that are kept switched off after a crash.
+    pub fn switched_off_plugins(&self) -> Vec<String> {
+        let names: std::collections::BTreeSet<String> = cmd::clap::held_by_track(&self.doc).into_iter().map(|(_, name)| name).collect();
+        names.into_iter().collect()
+    }
+
+    /// Those of [`Engine::switched_off_plugins`] on one track, and whether each is its instrument. None for a track
+    /// heard by its frozen render, which has their sound.
+    pub fn switched_off_on(&self, track: TrackId) -> Vec<(String, bool)> {
+        let live = self.doc.track(track).filter(|t| !soundcraft_mix::plays_render(&self.doc, t));
+        live.map(cmd::clap::held_heard).unwrap_or_default()
     }
 
     /// Rebase a cancelled Zoom Toggle height over nearby history that didn't change that track's

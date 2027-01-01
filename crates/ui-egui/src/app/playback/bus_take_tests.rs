@@ -179,3 +179,30 @@ fn a_bus_is_not_recorded_without_an_audio_output() {
     assert_eq!((t.record(), t.recorded()), ("Cannot record: no audio output device".to_string(), vec![]));
     assert_eq!(t.app.fallback_take_dir, None);
 }
+
+/// `soundcraft-cli` places a take without the window, by a rule of its own until the window uses
+/// it too (#4357): both give the same offset for the same timing.
+#[test]
+fn a_take_recorded_without_the_window_is_placed_as_the_window_places_it() {
+    use soundcraft_playback::latency::Moment;
+    use std::time::{Duration, Instant};
+    let (at, rate, compensation) = (Instant::now(), 48_000.0, 77);
+    let moment = |ms: u64, clock: Option<f64>| Moment { at: at + Duration::from_millis(ms), clock };
+    let latencies = [None, Some(Duration::from_millis(3)), Some(Duration::from_millis(40)), Some(Duration::from_millis(990))];
+    let mut timed = 0;
+    for (heard, captured) in [(500, 480), (480, 500), (500, 500), (1_800, 500), (500, 1_499)] {
+        for clocks in [(None, None), (Some(1.0), Some(0.981)), (Some(1.0), None), (Some(9.0), Some(1.0))] {
+            for output in latencies {
+                for input in latencies {
+                    let (heard, captured) = (moment(heard, clocks.0), moment(captured, clocks.1));
+                    let round_trip = super::device_round_trip(output, input);
+                    let window = round_trip.and_then(|_| super::timed_offset(heard, captured, rate, 1.0, round_trip));
+                    timed += usize::from(window.is_some());
+                    let headless = soundcraft_playback::headless::audio::placement(Some((heard, output)), Some(captured), input, compensation, rate);
+                    assert_eq!(headless, window.unwrap_or(compensation), "{heard:?} {captured:?} {output:?} {input:?}");
+                }
+            }
+        }
+    }
+    assert!(timed > 20, "{timed}");
+}

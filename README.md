@@ -126,8 +126,8 @@ where things are.
   audio file), mod delay, auto pan, chorus, flanger, phaser, ring modulator, frequency shifter,
   saturator, lo-fi, rectifier, subharmonic, a captured amp that plays `.nam` files
   ([how](docs/captured-amp.md)), pitch shifter, time shift, gain, trim, invert, DC
-  removal, signal generator, dither, a subtractive synth, a drum synth and a sampler (plays any
-  WAV, AIFF, FLAC, MP3 or OGG across the keyboard), all original.
+  removal, signal generator, dither, a subtractive synth, a drum synth, a 16-pad drum kit and a
+  sampler (plays any WAV, AIFF, FLAC, MP3 or OGG across the keyboard), all original.
   **CLAP plugins** load too. Any processor but the IR reverb and the captured amp runs offline as
   AudioSuite, and user presets save per plugin.
 - **MIDI:** instrument and MIDI tracks, a piano-roll MIDI editor with a velocity lane, an event
@@ -189,7 +189,8 @@ field you click. A new row starts with its count focused and selected; Enter cre
    SoundCraft creates instrument tracks with built-in synths. Play the session to check the sound.
 2. To capture a synth's release or an effect tail, use the **Selector** tool in the Edit window to
    drag a time selection from the start to a point past the last note, leaving enough time for the
-   sound to decay. Without a time selection, the bounce ends with the session content.
+   sound to decay. Without a time selection, the bounce ends with the last clip or, if it is later,
+   the last note.
 3. Choose **File › Bounce Mix…**, choose the output file with **Browse…**, then check that the format
    is **WAV** and click **Bounce**.
 
@@ -297,9 +298,9 @@ SoundCraft is **pre-alpha**: it covers 94 % of the incumbent's menu items (measu
 its features by presence, and is roughly 40 % of the way to replacing it for real work: record,
 edit, mix and bounce work end to end, but choosing an audio interface and buffer size,
 recording MIDI from a controller and broader session interchange remain on the alpha checklist.
-[Desktop-only AAF audio import](docs/file-format-parity.md) supports external PCM WAV or selected
-tracks with embedded packed PCM. When a composition uses embedded audio, its external WAV tracks
-are unavailable for import. AAF export, OMF import/export and native Pro Tools session (.ptx)
+[Desktop-only AAF audio import](docs/file-format-parity.md) supports external PCM WAV,
+linked mono OP-Atom MXF recordings and embedded packed PCM, also in one composition. AAF export
+writes audio tracks, clips, fades, clip gain and markers; no other audio program has opened one yet. OMF import/export and native Pro Tools session (.ptx)
 exchange are unavailable.
 
 Czech (`cs`) is available under `Setup › Appearance › Language` or through `ui.language` with `{"language":"cs"}`, with the same catalog coverage as pt-BR and its own catalog tests (AI-assisted, skimmed by a native speaker, not reviewed line by line).

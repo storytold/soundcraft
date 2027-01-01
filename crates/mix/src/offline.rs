@@ -536,6 +536,10 @@ impl<'a> ClipsRender<'a> {
     /// Adds the next `n` samples to `out`, clip after clip: a sum of floats depends on its order.
     fn add_next(&mut self, out: &mut [Vec<f32>], n: usize) {
         let (from, to) = (self.done, self.done + n);
+        if !super::on_audio_thread() {
+            // What each clip reads from disk stays for the next block, as in the mixer.
+            super::stream::next_render_round();
+        }
         for ClipRender { clip, how } in &mut self.clips {
             if let ClipState::Plain(step) = how {
                 *step = render_clip_part(self.s, clip, self.start, self.len, Part { samples: from..to, step: *step, hint: true }, out);

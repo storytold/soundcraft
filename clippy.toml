@@ -3,3 +3,6 @@ allow-expect-in-tests = true
 allow-panic-in-tests = true
 allow-indexing-slicing-in-tests = true
 cognitive-complexity-threshold = 30
+disallowed-methods = [
+    { path = "std::fs::File::sync_all", reason = "macOS refuses it on a plain network drive; use craft_atomic::sync_file, which falls back to an ordinary sync there" },
+]
