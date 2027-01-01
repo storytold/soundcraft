@@ -77,7 +77,7 @@ fn zoom_presets_are_told_apart_by_number() {
 #[test]
 fn readouts_that_open_a_menu_say_so_and_option_switches_report_their_state() {
     let mut h = harness();
-    for name in ["Main Counter", "Sub Counter", "Grid Value", "Nudge Value"] {
+    for name in ["Main Counter", "Cursor", "Grid Value", "Nudge Value", "Count Off Length"] {
         assert_eq!(h.get_by_role_and_label(Role::Button, name).accesskit_node().has_popup(), Some(HasPopup::Menu), "{name}");
     }
     let before = toggled(&h, "Count Off");

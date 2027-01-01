@@ -58,7 +58,8 @@ fn relink(e: &mut Engine, p: &Value) -> Result<Value> {
         return Err(invalid("the recording drive is disconnected; reconnect it or choose another file"));
     }
     use crate::io::managed::{Want, load_source};
-    let loaded = load_source(src, &file, Want { rate, quality: e.src_quality(), whole, overviews: None })?;
+    let hold = crate::io::Hold { whole, room: crate::io::remaining_decoded_audio(e.session()) };
+    let loaded = load_source(src, &file, Want { rate, quality: e.src_quality(), hold, overviews: None })?;
     let s = e.session_mut();
     for x in s.sources.iter_mut().filter(|x| ids.contains(&x.id)) {
         x.path = stored.to_owned();

@@ -5,6 +5,7 @@ use super::input::snap;
 use super::layout::{sample_at, x_of};
 use super::rulers::RulerRow;
 use super::{Align2, Color32, Rect, Samples, Sense, Session, SoundApp, Stroke, Tokens, Ui, bold, json, pos2};
+use crate::controls::EditorUi as _;
 use soundcraft_engine::keys::Key;
 
 /// What [`SoundApp::drag_origin`] holds while a key change is dragged.
@@ -52,7 +53,7 @@ fn stops(painter: &egui::Painter, s: &Session, place: &RulerRow) -> Vec<Stop> {
         if next < row.min.x || xs[i] > row.max.x {
             continue;
         }
-        let width = painter.layout_no_wrap(stop.name.clone(), bold(11.0), INK).size().x;
+        let width = painter.layout_no_wrap(stop.name.clone(), bold(super::rulers::RULER_FONT), INK).size().x;
         // The key in force at the left edge of the view keeps its name there.
         let left = xs[i].max(row.min.x);
         let area = Rect::from_x_y_ranges(left - 2.0..=(left + width + 10.0).min(next - 2.0), row.y_range()).intersect(row);
@@ -136,7 +137,13 @@ pub(super) fn key_ruler(app: &mut SoundApp, ui: &mut Ui, painter: &egui::Painter
             painter.line_segment([pos2(x, row.min.y + 2.0), pos2(x, row.max.y - 2.0)], Stroke::new(2.0, LINE));
         }
         let ink = if stop.stored { INK } else { START_INK };
-        painter.with_clip_rect(area).text(pos2(x.max(row.min.x) + 5.0, row.center().y), Align2::LEFT_CENTER, &stop.name, bold(11.0), ink);
+        painter.with_clip_rect(area).text(
+            pos2(x.max(row.min.x) + 5.0, row.center().y),
+            Align2::LEFT_CENTER,
+            &stop.name,
+            bold(super::rulers::RULER_FONT),
+            ink,
+        );
     }
     // The pointer only: the keyboard stops at each key below, not at the bare ruler.
     let resp = ui.interact(row, ui.scope_id().with("key_ruler"), Sense::CLICK | Sense::DRAG);
@@ -244,7 +251,7 @@ fn menu(app: &mut SoundApp, ui: &mut Ui, s: &Session, stop: &Stop, control: egui
     let by_key = |resp: &egui::Response| !resp.clicked_by(egui::PointerButton::Primary);
     ui.set_max_width(200.0);
     ui.add(egui::Label::new(egui::RichText::new(&stop.name).strong()).truncate());
-    let edit = ui.button(crate::localization::text("Edit…"));
+    let edit = ui.action(crate::localization::text("Edit…"));
     if edit.clicked() {
         app.dialogs.open_key_change(&app.engine, stop.at);
         if by_key(&edit) {
@@ -255,14 +262,14 @@ fn menu(app: &mut SoundApp, ui: &mut Ui, s: &Session, stop: &Stop, control: egui
     // The way to move a change without the pointer.
     let to = s.edit.selection.start.max(0);
     let free = stop.stored && !s.key_signatures.iter().any(|(at, _)| *at == to);
-    let go = ui.add_enabled(free, egui::Button::new(crate::localization::text("Move to Insertion Point")));
+    let go = ui.add_enabled(free, crate::controls::Action::new(crate::localization::text("Move to Insertion Point")));
     if go.clicked() {
         if move_change(app, s, &stop.name, stop.at, to) && by_key(&go) {
             focus(ui, landed);
         }
         ui.close();
     }
-    let delete = ui.add_enabled(stop.stored, egui::Button::new(crate::localization::text("Delete")));
+    let delete = ui.add_enabled(stop.stored, crate::controls::Action::new(crate::localization::text("Delete")));
     if delete.clicked() {
         if delete_change(app, stop) && by_key(&delete) {
             focus(ui, beside);

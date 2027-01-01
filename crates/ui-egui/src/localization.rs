@@ -405,6 +405,7 @@ pub(crate) fn has_entry(language: Language, source: &str) -> bool {
         Language::Czech => cs::translate(source).is_some(),
         Language::German => de::translate(source).is_some(),
         Language::Finnish => fi::translate(source).is_some(),
+        Language::Russian => ru::translate(source).is_some(),
     }
 }
 

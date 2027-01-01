@@ -1,5 +1,5 @@
 //! Track menu commands.
-use super::more_util::{activate_playlist, midi_settings_of_copy, new_playlist_name};
+use super::more_util::{activate_playlist, drop_settings_without_a_track, midi_settings_of_copy, new_playlist_name};
 use super::{
     CommandSpec, always, bad, bool_or, comments_param, has_selection, has_tracks, i64_or, range_param, str_param, track_param, tracks_param,
     tracks_required, validate_automation_target,
@@ -8,8 +8,9 @@ use super::{
 use crate::no_input::NewTrackInputs;
 use crate::{Engine, Result, cmd};
 use serde_json::{Value, json};
+use soundcraft_dsp::follow::part;
 use soundcraft_model::{
-    AutoParam, AutomationLane, ChannelFormat, ClipContent, Group, GroupId, Playlist, Route, Session, Track, TrackHeight, TrackId, TrackKind,
+    AutoParam, AutomationLane, ChannelFormat, ClipContent, ClipId, Group, GroupId, Playlist, Route, Session, Track, TrackHeight, TrackId, TrackKind,
 };
 
 /// Returns the track command specifications exposed to UI and automation clients.
@@ -20,7 +21,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "New...",
             ["Track"],
             Some("Cmd+Shift+N"),
-            "{count?: 1, format?: mono|stereo|5.1…, kind?: audio|aux|master|midi|instrument|vca|folder, name?, timebase?: samples|ticks, instrument?: plugin id, rows?: [objects with the same fields] (1–128 tracks total)}",
+            "{count?: 1, format?: mono|stereo|5.1…, kind?: audio|aux|master|midi|instrument|vca|folder (sums its members through a bus)|basic_folder (only groups them), name?, timebase?: samples|ticks, instrument?: plugin id, rows?: [objects with the same fields] (1–128 tracks total)}",
             always,
             new_track
         ),
@@ -35,7 +36,15 @@ pub fn specs() -> Vec<CommandSpec> {
         ),
         cmd!("track.ungroup", "Delete Group", [], None, "{group: id|name}", always, delete_group),
         cmd!("track.groups_delete_active", "Delete Active Groups", [], None, "{} — inactive groups stay", has_active_groups, delete_active_groups),
-        cmd!("track.group_toggle", "Toggle Group Active", [], None, "{group: id|name}", always, toggle_group),
+        cmd!(
+            "track.group_toggle",
+            "Toggle Group Active",
+            [],
+            None,
+            "{group: id|name, resume?: false} (`resume`: when this turns the group off while all groups are suspended, resuming them brings it back)",
+            always,
+            toggle_group
+        ),
         cmd!(
             "track.group_modify",
             "Modify Group",
@@ -214,7 +223,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Commit...",
             ["Track"],
             Some("Alt+Shift+C"),
-            "{tracks?} → tracks; a warning, failed_plugins and missing_plugins as file.bounce_mix gives them",
+            "{tracks?} → tracks; a warning, failed_plugins, missing_plugins and left_out as file.bounce_mix gives them",
             has_selection,
             commit
         ),
@@ -332,14 +341,22 @@ pub fn specs() -> Vec<CommandSpec> {
                     tr.active_playlist = idx;
                 }
                 let clips = crate::edit::copy_range(s, t, r);
+                let performances = crate::edit::copied_performances(s, t, r, &clips);
                 if let Some(tr) = s.track_mut(t) {
                     tr.active_playlist = active;
                 }
                 // From the first clip copied to the last, the main playlist takes what the source holds,
                 // its gaps included. The empty edges of the range, before the first clip and after the
                 // last, leave the main playlist's material where it is.
+                let first = clips.iter().map(|c| c.start).min().unwrap_or(0);
+                let last = clips.iter().map(|c| c.end()).max().unwrap_or(0);
+                let part = soundcraft_time::Range::new(r.start + first, r.start + last);
+                // Neither playlist's held notes ring into the other's material.
+                crate::edit::end_held_notes(s, t, part.start, true);
                 let ids = crate::edit::paste(s, t, r.start, &clips, r.len(), false).unwrap_or_default();
-                crate::clip_effects::share_copy(s, clips.iter().map(|c| c.id).zip(ids.iter().copied()), r.start);
+                crate::clip_effects::share_copy(s, clips.iter().zip(ids.iter().copied()), r.start);
+                crate::edit::keep_performances(s, &ids, performances);
+                crate::edit::end_held_notes(s, t, part.end, true);
                 Ok(json!({"clips": ids}))
             }
         ),
@@ -439,13 +456,6 @@ fn new_track(e: &mut Engine, p: &Value) -> Result<Value> {
     Ok(json!({"tracks": ids}))
 }
 
-/// Whether `track.new` (and so the New Tracks dialog) can make a track of this kind. A basic
-/// folder loads, plays its members and saves, but creating one waits for the rest of the
-/// basic-folder feature.
-pub fn can_create_track(kind: TrackKind) -> bool {
-    kind != TrackKind::BasicFolder
-}
-
 /// All rows run inside one command, so failures roll back and Undo covers the whole creation.
 pub(super) fn new_track_row(e: &mut Engine, p: &Value, inputs: &mut NewTrackInputs) -> Result<Vec<TrackId>> {
     let count = i64_or(p, "count", 1).clamp(1, 128) as usize;
@@ -453,10 +463,7 @@ pub(super) fn new_track_row(e: &mut Engine, p: &Value, inputs: &mut NewTrackInpu
         Some(k) => TrackKind::from_id(k).ok_or_else(|| bad("track.new", format!("unknown kind `{k}`")))?,
         None => TrackKind::Audio,
     };
-    if !can_create_track(kind) {
-        return Err(bad("track.new", format!("creating a {} is not supported yet", kind.label())));
-    }
-    let default_fmt = if matches!(kind, TrackKind::Master | TrackKind::Aux | TrackKind::Instrument | TrackKind::Folder) {
+    let default_fmt = if matches!(kind, TrackKind::Master | TrackKind::Aux | TrackKind::Instrument) || kind.is_folder() {
         ChannelFormat::Stereo
     } else {
         ChannelFormat::Mono
@@ -474,7 +481,7 @@ pub(super) fn new_track_row(e: &mut Engine, p: &Value, inputs: &mut NewTrackInpu
         Some(value) => {
             let id = value.as_str().ok_or_else(|| bad("track.new", "`instrument` must be a plugin id string"))?;
             if kind == TrackKind::Instrument {
-                let info = super::clap::plugin_info(id).ok_or_else(|| bad("track.new", super::clap::no_plugin(id)))?;
+                let info = super::clap::plugin_info(id).ok_or_else(|| super::clap::unknown_plugin("track.new", id))?;
                 if !info.is_instrument {
                     return Err(bad("track.new", format!("`{id}` is not an instrument")));
                 }
@@ -515,6 +522,7 @@ pub(super) fn new_track_row(e: &mut Engine, p: &Value, inputs: &mut NewTrackInpu
         }
         ids.push(id);
     }
+    e.new_plugin_instances(&ids);
     Ok(ids)
 }
 
@@ -571,13 +579,21 @@ fn delete_active_groups(e: &mut Engine, _: &Value) -> Result<Value> {
 }
 
 fn toggle_group(e: &mut Engine, p: &Value) -> Result<Value> {
-    let g = find_group(e, p, "track.group_toggle")?;
+    const CMD: &str = "track.group_toggle";
+    let g = find_group(e, p, CMD)?;
+    let resume = match p.get("resume") {
+        None => false,
+        Some(v) => v.as_bool().ok_or_else(|| bad(CMD, "`resume` must be a bool"))?,
+    };
     let s = e.session_mut();
     let mut active = false;
     if let Some(gr) = s.groups.iter_mut().find(|x| x.id == g) {
         gr.active = !gr.active;
         active = gr.active;
     }
+    // Chosen by hand during a suspension: resuming leaves the group as it is now, unless it is asked to bring it back.
+    let back = resume && !active && groups_suspended(s);
+    s.edit.set_flag(&suspended_flag(g), back);
     Ok(json!({"active": active}))
 }
 
@@ -593,6 +609,13 @@ pub(super) fn suspended_flag(group: soundcraft_model::GroupId) -> String {
 /// Whether Suspend All Groups is on. A group turned on since then is active all the same.
 pub fn groups_suspended(s: &Session) -> bool {
     s.edit.flag(GROUPS_SUSPENDED)
+}
+
+impl Engine {
+    /// Whether resuming the suspended groups turns `group` on.
+    pub fn group_resumes(&self, group: soundcraft_model::GroupId) -> bool {
+        self.session().edit.flag(&suspended_flag(group))
+    }
 }
 
 /// Suspend All Groups (#1991), as in Pro Tools: every group goes inactive at once, and the next press
@@ -1164,6 +1187,7 @@ fn duplicate(e: &mut Engine, p: &Value) -> Result<Value> {
     }
     separate_copied_folders(s, &folders, &copies);
     s.edit.selected_tracks = out.clone();
+    e.new_plugin_instances(&out);
     Ok(json!({"tracks": out}))
 }
 
@@ -1261,7 +1285,8 @@ impl Drop for SplitBudget {
         TEST_SPLIT_BUDGET.with(|l| l.set(None));
     }
 }
-fn split_preflight(s: &Session, tracks: &[TrackId]) -> Result<()> {
+/// Refuses a split that would copy too much audio. Returns how many channels it copies.
+fn split_preflight(s: &Session, tracks: &[TrackId]) -> Result<usize> {
     let id = "track.split_into_mono";
     let budget = split_budget();
     let mut seen = std::collections::BTreeSet::new();
@@ -1289,8 +1314,30 @@ fn split_preflight(s: &Session, tracks: &[TrackId]) -> Result<()> {
             }
         }
     }
-    Ok(())
+    Ok(seen.len())
 }
+
+/// Hands channel `ch` of `audio` to `out` a block at a time.
+fn one_channel(audio: &soundcraft_model::SourceAudio, ch: usize, out: &mut crate::io::RenderOut) -> Result<()> {
+    let missing = || bad("track.split_into_mono", "source channel unavailable");
+    let Some(st) = soundcraft_mix::streamed(audio) else {
+        return crate::io::copy_blocks(std::slice::from_ref(audio.buffer.channels.get(ch).ok_or_else(missing)?), out);
+    };
+    let mut stopped = None;
+    let read = st.for_each_block(&mut |block| {
+        let one = block.get(ch).ok_or_else(|| "source channel unavailable".to_string())?;
+        out(std::slice::from_ref(one), one.len()).map_err(|err| {
+            let why = err.to_string();
+            stopped = Some(err);
+            why
+        })
+    });
+    match stopped {
+        Some(err) => Err(err),
+        None => read.map_err(|err| bad("track.split_into_mono", err)),
+    }
+}
+
 /// The two mono audio tracks to merge out of `tracks`, upper one first; at least one has a clip that sounds.
 fn mono_pair(s: &Session, tracks: &[TrackId]) -> std::result::Result<(TrackId, TrackId), String> {
     let mut found = s.tracks.iter().filter(|t| tracks.contains(&t.id));
@@ -1408,7 +1455,7 @@ fn keep_strip_of_channel(new: &mut Track, src: &Track, ch: usize) {
 
 fn split_mono(e: &mut Engine, p: &Value) -> Result<Value> {
     let tracks = tracks_required(e, "track.split_into_mono", p)?;
-    split_preflight(e.session(), &tracks)?;
+    let copies = split_preflight(e.session(), &tracks)?.max(1) as f32;
     let folder = crate::io::RenderFolder::for_session(e);
     let s = e.session_mut();
     let mut out = Vec::new();
@@ -1446,20 +1493,23 @@ fn split_mono(e: &mut Engine, p: &Value) -> Result<Value> {
                         let mono = if let Some(&id) = mono_sources.get(&key) {
                             id
                         } else {
-                            let full = soundcraft_mix::whole(audio).map_err(|err| bad("track.split_into_mono", err))?;
-                            let samples =
-                                full.buffer.channels.get(key.1).ok_or_else(|| bad("track.split_into_mono", "source channel unavailable"))?;
+                            // (the channels of audio held in memory needn't be equally long)
+                            let frames = audio.buffer.channels.get(key.1).map(Vec::len).filter(|&n| n > 0);
+                            let frames = frames.unwrap_or_else(|| soundcraft_mix::source_frames(audio));
                             copied_samples = copied_samples
-                                .checked_add(samples.len())
+                                .checked_add(frames)
                                 .filter(|&n| n <= split_budget())
                                 .ok_or_else(|| bad("track.split_into_mono", "split would copy too much audio"))?;
                             // Keep the full channel: the cloned clips retain their offsets, stretch,
                             // gain and fades, and every reader sees genuine mono media (including saves).
-                            let buf = craft_audio::AudioBuffer { sample_rate: s.sample_rate.hz(), channels: vec![samples.clone()] };
+                            let run = |out: &mut crate::io::RenderOut| one_channel(audio, key.1, out);
                             let original = s.source(*source);
                             let name = format!("{}.{suffix}.wav", original.map_or(c.name.as_str(), |source| source.name.as_str()));
                             let time_reference = original.map_or(0, |source| source.time_reference);
-                            let id = crate::io::add_rendered(s, folder.as_ref(), &name, buf);
+                            let render = crate::io::Render { name: &name, channels: 1, frames, run: &run };
+                            let done = mono_sources.len() as f32;
+                            let mono = part(done / copies, (done + 1.0) / copies, || crate::io::render_audio(s, folder.as_ref(), &render))?;
+                            let id = crate::io::add_rendered(s, &name, mono);
                             if let Some(source) = s.sources.iter_mut().find(|source| source.id == id) {
                                 source.time_reference = time_reference;
                             }
@@ -1874,17 +1924,17 @@ fn delete(e: &mut Engine, p: &Value) -> Result<Value> {
             }
         }
     }
+    let deleted = s.tracks.iter().filter(|t| tracks.contains(&t.id));
+    let clips: Vec<ClipId> = deleted.flat_map(|t| &t.playlists).flat_map(|p| &p.clips).map(|c| c.id).collect();
     s.tracks.retain(|t| !tracks.contains(&t.id));
+    crate::edit::forget_performances(s, &clips);
     s.edit.selected_tracks.retain(|t| !tracks.contains(t));
-    for t in &tracks {
-        soundcraft_model::MidiOutput::store(&mut s.edit, *t, None);
-    }
+    drop_settings_without_a_track(s);
     for g in &mut s.groups {
         g.members.retain(|t| !tracks.contains(t));
     }
     // A track's own markers go with it.
     s.markers.retain(|m| m.track.is_none_or(|t| !tracks.contains(&t)));
-    super::key_names::drop_key_names_without_a_track(s);
     for (bus, replacement) in removed_busses {
         s.busses.retain(|candidate| candidate.id != bus);
         reroute_deleted_bus(s, bus, &replacement);
@@ -2181,17 +2231,31 @@ fn move_track(e: &mut Engine, p: &Value) -> Result<Value> {
     Ok(json!({"moved": true, "index": index, "folder": folder.map(|f| f.0)}))
 }
 
+/// Whether `track.commit` would play one of the tracks through a hosted plugin.
+pub(crate) fn commit_runs_hosted_plugins(e: &Engine, p: &Value) -> bool {
+    tracks_required(e, "track.commit", p).is_ok_and(|tracks| tracks.iter().filter_map(|t| e.session().track(*t)).any(has_hosted_plugins))
+}
+
+pub(crate) fn has_hosted_plugins(t: &Track) -> bool {
+    t.mixer.inserts.iter().flatten().chain(&t.instrument).any(|i| soundcraft_mix::is_third_party(&i.plugin))
+}
+
 fn commit(e: &mut Engine, p: &Value) -> Result<Value> {
     let tracks = tracks_required(e, "track.commit", p)?;
-    let (mut out, mut failed, mut missing) = (Vec::new(), Vec::new(), Vec::new());
-    for t in tracks {
-        if let Some(id) = crate::io::commit_track(e, t, &mut failed, &mut missing)? {
+    let all = tracks.len().max(1) as f32;
+    let (mut out, mut held, mut failed, mut missing) = (Vec::new(), std::collections::BTreeSet::new(), Vec::new(), Vec::new());
+    for (i, t) in tracks.into_iter().enumerate() {
+        // Asked first: committing leaves the track inactive.
+        let without = e.switched_off_on(t);
+        if let Some(id) = part(i as f32 / all, (i + 1) as f32 / all, || crate::io::commit_track(e, t, &mut failed, &mut missing))? {
             out.push(id);
+            held.extend(without.into_iter().map(|(name, _)| name));
         }
     }
     let mut reply = json!({"tracks": out});
     crate::io::report_failed_plugins(&mut reply, &failed);
     crate::io::report_missing_plugins(&mut reply, &missing);
+    crate::io::name_left_out(&mut reply, &held);
     Ok(reply)
 }
 
@@ -2231,9 +2295,7 @@ fn new_playlist(e: &mut Engine, p: &Value, dup: bool) -> Result<Value> {
         if dup && let Some(tr) = s.track(*t) {
             clips = tr.clips().to_vec();
         }
-        for c in &mut clips {
-            c.id = crate::clip_effects::id_for_copy(s, c.id);
-        }
+        crate::edit::renew_ids(s, &mut clips);
         if let Some(tr) = s.track_mut(*t) {
             let n = name.clone().unwrap_or_else(|| new_playlist_name(tr));
             tr.playlists.push(Playlist { name: n, clips });
@@ -2278,9 +2340,10 @@ fn delete_unused_playlists(e: &mut Engine, p: &Value) -> Result<Value> {
     doomed.dedup();
     if !doomed.is_empty() {
         let s = e.session_mut();
+        let mut clips: Vec<ClipId> = Vec::new();
         for (t, i) in &doomed {
             if let Some(tr) = s.track_mut(*t).filter(|tr| *i < tr.playlists.len()) {
-                tr.playlists.remove(*i);
+                clips.extend(tr.playlists.remove(*i).clips.iter().map(|c| c.id));
                 if *i < tr.active_playlist {
                     tr.active_playlist -= 1;
                 }
@@ -2294,6 +2357,7 @@ fn delete_unused_playlists(e: &mut Engine, p: &Value) -> Result<Value> {
                 }
             }
         }
+        crate::edit::forget_performances(s, &clips);
     }
     Ok(json!({"deleted": doomed.len()}))
 }
@@ -3514,6 +3578,29 @@ mod tests {
         assert_eq!(e.session().groups.iter().map(|g| g.active).collect::<Vec<_>>(), [true, true]);
     }
 
+    /// #4020: a group the suspension turned off, and the user then switched on and off again, stays off. One undo brings
+    /// back both the group and what resuming does with it.
+    #[test]
+    fn resuming_leaves_a_group_off_that_was_switched_on_and_off_during_the_suspension() {
+        let mut e = crate::demo::demo_engine();
+        let drums = e.execute("track.group", &json!({"tracks": ["Kick", "Snare"], "name": "Drums"})).unwrap()["group"].clone();
+        e.execute("track.group", &json!({"tracks": ["Bass", "Pad"], "name": "Low"})).unwrap();
+        let active = |e: &Engine| e.session().groups.iter().map(|g| g.active).collect::<Vec<_>>();
+        e.execute("track.group_suspend_all", &json!({})).unwrap();
+        for on in [true, false] {
+            assert_eq!(e.execute("track.group_toggle", &json!({"group": drums})).unwrap()["active"], on);
+        }
+        e.execute("track.group_suspend_all", &json!({})).unwrap();
+        assert_eq!(active(&e), [false, true]);
+        // Back to before the group was touched: the resume, the click off and the click on.
+        for _ in 0..3 {
+            assert!(e.undo());
+        }
+        assert_eq!(active(&e), [false, false]);
+        e.execute("track.group_suspend_all", &json!({})).unwrap();
+        assert_eq!(active(&e), [true, true]);
+    }
+
     /// Chosen playlists go from any tracks in one undo step, the active ones stay active, and a list that no longer
     /// matches the session deletes nothing (#1974).
     #[test]
@@ -3555,6 +3642,48 @@ mod tests {
         assert_eq!(e.execute("track.playlist_delete_unused", &json!({"track": "A"})).unwrap()["deleted"], 3);
         assert_eq!(target(&e), None, "a deleted playlist is no target");
         assert_eq!((names(&e, "A").len(), names(&e, "B").len()), (1, 4), "without a list, the track's own");
+    }
+
+    /// Undo gives the number of a copied or imported track free, and the next one gets it. The player tells their
+    /// plugins apart by the generation.
+    #[test]
+    fn the_plugins_of_a_copied_track_are_not_those_of_a_copy_that_was_undone() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("donor.scraft").to_string_lossy().into_owned();
+        let mut e = Engine::default();
+        for name in ["X", "Y"] {
+            e.execute("track.new", &json!({"name": name, "format": "stereo"})).unwrap();
+            e.execute("mix.insert", &json!({"track": name, "slot": "a", "plugin": "gain"})).unwrap();
+        }
+        e.execute("session.save_as", &json!({"path": path})).unwrap();
+        for (command, x, y) in [
+            ("track.duplicate", json!({"tracks": ["X"]}), json!({"tracks": ["Y"]})),
+            ("file.import_session_data", json!({"path": path, "tracks": ["X"]}), json!({"path": path, "tracks": ["Y"]})),
+        ] {
+            let [first, second] = [x, y].map(|p| {
+                let track = TrackId(e.execute(command, &p).unwrap()["tracks"][0].as_u64().unwrap());
+                let generation = e.state_generation(track, 0);
+                e.execute("edit.undo", &json!({})).unwrap();
+                (track, generation)
+            });
+            assert_eq!(first.0, second.0, "{command}: the same number");
+            assert_ne!(first.1, second.1, "{command}: another plugin");
+        }
+    }
+
+    /// The same for the instrument a new track comes with.
+    #[test]
+    fn the_instrument_of_a_new_track_is_not_that_of_a_track_that_was_undone() {
+        let mut e = Engine::default();
+        let [first, second] = [(); 2].map(|()| {
+            let made = e.execute("track.new", &json!({"kind": "instrument"})).unwrap();
+            let track = TrackId(made["tracks"][0].as_u64().unwrap());
+            let generation = e.state_generation(track, soundcraft_mix::INSTRUMENT_SLOT);
+            e.execute("edit.undo", &json!({})).unwrap();
+            (track, generation)
+        });
+        assert_eq!(first.0, second.0, "the same number");
+        assert_ne!(first.1, second.1, "another instrument");
     }
 
     #[test]

@@ -10,6 +10,8 @@ use soundcraft_ui_egui::{Services, SoundApp, menus};
 /// Selects the whole Kick track and opens Edit > Strip Silence from the menu.
 fn strip_silence_dialog() -> (Harness<'static, SoundApp>, TrackId) {
     let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    // (the command is done when the click is handled, however busy the computer is)
+    app.work.wait = std::time::Duration::from_secs(60);
     let track = app.engine.session().track_by_name("Kick").unwrap().id;
     let end = app.engine.session().content_end();
     app.run("edit.select", json!({"tracks": [track.0], "start": 0, "end": end})).unwrap();
@@ -129,4 +131,22 @@ fn enter_on_a_focused_rename_opens_it_and_does_not_strip() {
     h.run_steps(2);
     assert_eq!(h.state().dialogs.open_name(), Some("strip_silence_rename"));
     assert_eq!(h.state().engine.session().track(track).unwrap().clips().len(), before);
+}
+
+/// One Escape closes Rename Selected Clips from either of its Craft number fields (Number and Zeros),
+/// returning to Strip Silence without applying the edited naming scheme.
+#[test]
+fn escape_closes_rename_selected_clips_from_its_number_and_zeros_fields() {
+    for field in ["Number", "Zeros"] {
+        let (mut h, _) = strip_silence_dialog();
+        click(&mut h, "Rename…");
+        assert_eq!(h.state().dialogs.open_name(), Some("strip_silence_rename"));
+        type_names(&mut h, sfx());
+        h.get_by_role_and_label(Role::SpinButton, field).focus();
+        h.run_steps(3);
+        h.key_press(Key::Escape);
+        h.run_steps(3);
+        assert_eq!(h.state().dialogs.open_name(), Some("strip_silence"), "Escape closes Rename Selected Clips from {field}");
+        assert_eq!(h.state().dialogs.strip_names, StripNames::default(), "Escape discards changes from {field}");
+    }
 }

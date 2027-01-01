@@ -6,9 +6,7 @@ use egui_kittest::{
 use serde_json::json;
 use soundcraft_ui_egui::{Services, SoundApp, menus};
 
-/// Setup › I/O shows a bus's whole name in its name field, as wide as an output path's.
-#[test]
-fn a_bus_name_field_is_wide_enough_for_its_name() {
+fn bus_setup() -> Harness<'static, SoundApp> {
     let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
     app.run("mix.new_bus", json!({"name": "Verb Bus"})).unwrap();
     menus::invoke_menu(&mut app, "window.io_setup", "Setup > I/O...");
@@ -24,6 +22,30 @@ fn a_bus_name_field_is_wide_enough_for_its_name() {
     for _ in 0..3 {
         h.step();
     }
+    h
+}
+
+#[test]
+fn leaving_a_renamed_bus_commits_its_new_name() {
+    for key in [egui::Key::Enter, egui::Key::Tab, egui::Key::Escape] {
+        let mut h = bus_setup();
+        h.get_by_label("Bus name: Verb Bus").click();
+        h.run_steps(2);
+        h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+        h.run_steps(1);
+        h.event(egui::Event::Text("Hall".into()));
+        h.run_steps(2);
+        assert_eq!(h.get_by_label("Bus name: Verb Bus").value().as_deref(), Some("Hall"));
+        h.key_press(key);
+        h.run_steps(3);
+        assert_eq!(h.state().engine.session().busses[0].name, "Hall", "{key:?}");
+    }
+}
+
+/// Setup › I/O shows a bus's whole name in its name field, as wide as an output path's.
+#[test]
+fn a_bus_name_field_is_wide_enough_for_its_name() {
+    let h = bus_setup();
     let bus = h.get_by_label("Bus name: Verb Bus").rect();
     let output = h.get_by_label("Output path name: Out 1-2").rect();
     assert!(bus.width() >= output.width() - 0.5, "bus name field {:.0} pt, output path name field {:.0} pt", bus.width(), output.width());
