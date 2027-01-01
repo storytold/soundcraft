@@ -19,7 +19,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Set Volume",
             [],
             None,
-            "{tracks?, db: -144..12 | delta_db, group_from_db?: displayed level for one absolute target, group_levels?: [{track, db: the level a member of its group moves from}] (one target only)}",
+            "{tracks?, db: -144..12 | delta_db, level?: fader|play|record (default fader: the record level of a record-enabled audio track unless Link Record and Play Faders is on; record on a MIDI, instrument, aux or other non-audio track, or with Link on, moves its play level), group_from_db?: displayed level for one absolute target, group_levels?: [{track, db: the level a member of its group moves from}] (one target only)}",
             has_selection,
             volume
         ),
@@ -214,7 +214,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Headphone Mix",
             [],
             None,
-            "{tracks?, output: output path, reset?: false}: a mix of its own on that output, for a performer's headphones. Each track gets a pre-fader send there at the level, pan and mute it has in the main mix at the playhead, so the main faders don't change it afterwards. A solo isn't counted, a mono instrument track starts in the middle, a track that plays only on other outputs starts as it is on the one where it is loudest, and a track that plays nowhere starts at its own fader and mute. A submix's pan and inserts aren't copied. A send that is already there keeps its level unless `reset` → {output, sends: [{track, slot, kept}], left_out: [{track, name, why}]}, and with the window open `available`: whether the audio device in use has that output",
+            "{tracks?, output: output path, reset?: false}: a mix of its own on that output, for a performer's headphones. Each track gets a pre-fader send there at the level, pan and mute it has in the main mix at the playhead, so the main faders don't change it afterwards. A record-enabled audio track starts at its record level, without its volume automation, unless Link Record and Play Faders is on. A solo isn't counted, a mono instrument track starts in the middle, a track that plays only on other outputs starts as it is on the one where it is loudest, and a track that plays nowhere starts at its own fader and mute. A submix's pan and inserts aren't copied. A send that is already there keeps its level unless `reset` → {output, sends: [{track, slot, kept}], left_out: [{track, name, why}]}, and with the window open `available`: whether the audio device in use has that output",
             has_selection,
             headphone_mix::headphone_mix
         ),
@@ -738,6 +738,34 @@ fn volume(e: &mut Engine, p: &Value) -> Result<Value> {
         return Err(bad("mix.volume", "`group_levels` requires one target"));
     }
     let from = group_origin(p, "mix.volume", tracks.len(), abs.is_some())?;
+    // Which of an audio track's two levels moves: by default the one its fader shows, the record
+    // level while it is record-enabled. Linked faders have one level.
+    let link_faders = e.link_record_play_faders();
+    let level = match p.get("level") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(l)) if l == "fader" => None,
+        Some(Value::String(l)) if l == "play" => Some(false),
+        Some(Value::String(l)) if l == "record" => Some(true),
+        Some(other) => return Err(bad("mix.volume", format!("`level` must be \"fader\", \"play\" or \"record\", not {other}"))),
+    };
+    let on_record = |tr: &soundcraft_model::Track| match level {
+        None => crate::record_level::uses_record_level(tr, link_faders),
+        Some(record) => record && !link_faders && tr.kind == soundcraft_model::TrackKind::Audio,
+    };
+    // A track's level in this move and whether it is the record level. Every read and write below,
+    // of a target or of a group sibling, goes through these two.
+    let get = |s: &Session, t: TrackId| {
+        s.track(t).map(|tr| if on_record(tr) { (crate::record_level::record_volume_db(s, tr), true) } else { (tr.mixer.volume_db, false) })
+    };
+    let set = |s: &mut Session, t: TrackId, db: f32| match get(s, t) {
+        Some((_, true)) => crate::record_level::set_record_volume_db(s, t, db),
+        Some((_, false)) => {
+            if let Some(tr) = s.track_mut(t) {
+                tr.mixer.volume_db = db;
+            }
+        }
+        None => {}
+    };
     let mut linked = e.linked_moves();
     let s = e.session_mut();
     // The fader stops at -144 and +12 dB. The reply says when a value was held there: +15 dB used
@@ -752,22 +780,20 @@ fn volume(e: &mut Engine, p: &Value) -> Result<Value> {
     if let [target] = tracks.as_slice() {
         let members = grouped_ids(s, *target, "volume");
         for (id, db) in levels.into_iter().filter(|(id, _)| id != target && members.contains(id)) {
-            if let Some(tr) = s.track_mut(id) {
-                tr.mixer.volume_db = db;
-            }
+            set(s, id, db);
         }
     }
     // Each target moves its group siblings by its own move, so offsets inside a group are kept.
     // A track moves once: a target already moved as an earlier target's sibling keeps that move,
     // but its own siblings in other groups still follow it ({A, B} and {B, C}: targets A and B
-    // move C too, in either order).
-    let starts: Vec<(TrackId, f32)> = s.tracks.iter().map(|tr| (tr.id, tr.mixer.volume_db)).collect();
+    // move C too, in either order). Each sibling moves the level its own fader shows.
+    let starts: Vec<(TrackId, f32)> = s.tracks.iter().filter_map(|tr| get(s, tr.id).map(|(db, _)| (tr.id, db))).collect();
     let start = |id: TrackId| starts.iter().find(|(t, _)| *t == id).map(|(_, v)| *v);
     let mut done: Vec<TrackId> = Vec::new();
     for t in &tracks {
         let Some(cur) = start(*t) else { continue };
         let new = if done.contains(t) {
-            s.track(*t).map_or(cur, |tr| tr.mixer.volume_db)
+            get(s, *t).map_or(cur, |(db, _)| db)
         } else {
             let new = match (abs, delta) {
                 (Some(a), _) => a as f32,
@@ -775,9 +801,7 @@ fn volume(e: &mut Engine, p: &Value) -> Result<Value> {
                 _ => cur,
             };
             let new = if new.is_finite() { fader(new) } else { cur };
-            if let Some(tr) = s.track_mut(*t) {
-                tr.mixer.volume_db = new;
-            }
+            set(s, *t, new);
             done.push(*t);
             new
         };
@@ -786,10 +810,12 @@ fn volume(e: &mut Engine, p: &Value) -> Result<Value> {
             if done.contains(&id) {
                 continue;
             }
-            if let Some(tr) = s.track_mut(id)
-                && linked.shift(id, Control::Volume, &mut tr.mixer.volume_db, d, (-144.0, 12.0))
-            {
-                clamped.set(true);
+            if let Some((mut db, record)) = get(s, id) {
+                let control = if record { Control::RecordVolume } else { Control::Volume };
+                if linked.shift(id, control, &mut db, d, (-144.0, 12.0)) {
+                    clamped.set(true);
+                }
+                set(s, id, db);
             }
             done.push(id);
         }
@@ -797,7 +823,10 @@ fn volume(e: &mut Engine, p: &Value) -> Result<Value> {
     // Every requested track at its final volume, also one that moved as a group sibling of an
     // earlier target and was skipped above.
     let s = e.keep_linked_moves(linked);
-    let volumes: Vec<Value> = tracks.iter().filter_map(|t| s.track(*t)).map(|tr| json!({"track": tr.id.0, "db": tr.mixer.volume_db})).collect();
+    let volumes: Vec<Value> = tracks
+        .iter()
+        .filter_map(|t| get(s, *t).map(|(db, record)| json!({"track": t.0, "db": db, "level": if record { "record" } else { "play" }})))
+        .collect();
     Ok(json!({"tracks": tracks.len(), "volumes": volumes, "clamped": clamped.get()}))
 }
 

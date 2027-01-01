@@ -579,7 +579,7 @@ fn the_tap_that_comes_with_the_cancel_of_a_finger_the_system_takes_back_still_mu
 fn a_finger_the_system_takes_back_in_the_mix_window_leaves_a_fader_held_in_edit() {
     use TouchPhase::{Cancel, Start};
     let kick = soundcraft_model::TrackId(0);
-    let held = |app: &mut SoundApp| app.gesture = Some(soundcraft_ui_egui::Gesture::Fader { track: kick, start_db: 0.0 });
+    let held = |app: &mut SoundApp| app.gesture = Some(soundcraft_ui_egui::Gesture::Fader { track: kick, start_db: 0.0, record: false });
     let (_, gestures) = passes(&[], &held, &|at| {
         let (mute, beside) = (at(MainWindow::Mix, "Mute for Snare"), at(MainWindow::Edit, "Hats track name"));
         let mouse = (MainWindow::Edit, vec![Event::PointerMoved(beside), button(beside, true)]);

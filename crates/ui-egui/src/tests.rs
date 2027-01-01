@@ -924,7 +924,7 @@ fn a_fader_ride_behind_plugins_that_are_late_comes_back_with_the_same_sound() {
             let mut heard: Vec<f32> = Vec::new();
             app.engine.transport.playing = ride;
             app.pointer_down = ride;
-            app.gesture = ride.then_some(super::Gesture::Fader { track: vox, start_db: 0.0 });
+            app.gesture = ride.then_some(super::Gesture::Fader { track: vox, start_db: 0.0, record: false });
             for block in 0..60 {
                 if ride && block == 20 {
                     app.run("mix.volume", json!({"track": vox.0, "db": -60.0})).unwrap();
@@ -2611,7 +2611,7 @@ fn a_hidden_tick_does_not_write_automation_from_the_last_pass_pointer() {
     out.textures_delta.clear();
     assert!(ctx.input(|i| i.pointer.any_down()), "the visible pass left the pointer down");
     let start_db = app.engine.session().track(kick).unwrap().mixer.volume_db;
-    app.gesture = Some(super::Gesture::Fader { track: kick, start_db });
+    app.gesture = Some(super::Gesture::Fader { track: kick, start_db, record: false });
     app.last_write_at = i64::MIN;
     let points = |app: &super::SoundApp| {
         app.engine.session().track(kick).and_then(|t| t.lane(&soundcraft_model::AutoParam::Volume)).map_or(0, |l| l.points.len())
@@ -3773,7 +3773,7 @@ fn play_frames(app: &mut SoundApp, frames: usize) {
 /// What the Mix window does when its fader is grabbed and moved to `db`.
 fn grab_fader(app: &mut SoundApp, kick: TrackId, db: f32) {
     app.pointer_down = true;
-    app.gesture = Some(super::Gesture::Fader { track: kick, start_db: db });
+    app.gesture = Some(super::Gesture::Fader { track: kick, start_db: db, record: false });
     app.engine.execute_merged("mix.volume", &json!({"track": kick.0, "db": db}), &format!("fader:{}", kick.0)).unwrap();
 }
 
@@ -3876,8 +3876,8 @@ fn earlier_ride(fader: &str, mode: &str) -> (SoundApp, super::Gesture) {
     }
     let (ridden, param, gesture) = match fader {
         "send" => (steady, AutoParam::SendLevel(0), super::Gesture::SendFader { track: steady, slot: 0 }),
-        "vca" => (vca, AutoParam::Volume, super::Gesture::Fader { track: vca, start_db: -3.0 }),
-        _ => (steady, AutoParam::Volume, super::Gesture::Fader { track: steady, start_db: -3.0 }),
+        "vca" => (vca, AutoParam::Volume, super::Gesture::Fader { track: vca, start_db: -3.0, record: false }),
+        _ => (steady, AutoParam::Volume, super::Gesture::Fader { track: steady, start_db: -3.0, record: false }),
     };
     s.track_mut(ridden).unwrap().lane_mut(&param).points = (0..500).map(|i| AutomationPoint { at: i * 960, value: -3.0 }).collect();
     app.run("mix.automation_mode", json!({"tracks": [ridden.0], "mode": mode})).unwrap();
@@ -7065,7 +7065,7 @@ fn undo_of_only_the_segment_after_a_locate_keeps_the_latched_member_in_the_ride(
     play_frames(&mut app, 2);
     let first_segment = curve(&app);
     app.pointer_down = true;
-    app.gesture = Some(super::Gesture::Fader { track: kick, start_db: -18.0 });
+    app.gesture = Some(super::Gesture::Fader { track: kick, start_db: -18.0, record: false });
     // Undo of the second segment only.
     app.run("edit.undo", json!({})).unwrap();
     let key = (snare, "volume".to_string());

@@ -2319,7 +2319,8 @@ impl SoundApp {
     /// which the document keeps until the ride gets there. The curve before that point stays, for playback to read from
     /// the moment it comes round a loop.
     pub(crate) fn session_to_play(&mut self) -> std::sync::Arc<soundcraft_model::Session> {
-        let mut session = self.engine.session_arc();
+        // A record-enabled audio track plays at its record level, without its volume lane.
+        let mut session = self.engine.audio_session_arc();
         // Nothing is written yet since the start or a jump.
         if self.last_write_at == i64::MIN {
             return session;
@@ -2534,8 +2535,13 @@ impl SoundApp {
         use soundcraft_model::AutomationMode as M;
         // The gesture state cached from the known UI phase, never hidden-tick stale input.
         let dragging = self.pointer_down && !self.write_pass.held_over_wrap;
-        let fader_track = match &self.gesture {
+        // A group rides with the held fader on either level; only the play level of the lead itself is a touch.
+        let fader_lead = match &self.gesture {
             Some(Gesture::Fader { track, .. }) => Some(*track),
+            _ => None,
+        };
+        let fader_track = match &self.gesture {
+            Some(Gesture::Fader { track, record: false, .. }) => Some(*track),
             _ => None,
         };
         let send_fader = match &self.gesture {
@@ -2546,12 +2552,12 @@ impl SoundApp {
         let members = |t: Option<TrackId>, send| {
             t.map_or_else(Vec::new, |t| crate::mix_window::carried_members(self, t, send).map(|m| m.id).collect::<Vec<_>>())
         };
-        let fader_group = members(fader_track, None);
+        let fader_group = members(fader_lead, None);
         let send_group = members(send_fader.map(|(t, _)| t), send_fader.map(|(_, slot)| slot));
         // One that stopped following (left the group, set to Read) needs a new move to follow again. While the held send
         // or the member's own is removed or replaced, the member isn't written but stays listed: Undo can bring that send
         // back, and it then goes on with the ride.
-        if let Some((lead, send)) = fader_track.map(|t| (t, None)).or(send_fader.map(|(t, slot)| (t, Some(slot)))) {
+        if let Some((lead, send)) = fader_lead.map(|t| (t, None)).or(send_fader.map(|(t, slot)| (t, Some(slot)))) {
             let riding: Vec<TrackId> = crate::mix_window::ridden_members(self, lead, send).map(|m| m.id).collect();
             self.carried.retain(|t, _| riding.contains(t) || send.is_some() && *t == lead);
         }
@@ -2566,7 +2572,8 @@ impl SoundApp {
         for t in &self.engine.session().tracks {
             let m = t.mixer.automation_mode;
             let member = fader_group.contains(&t.id);
-            if writes(m, dragging && (fader_track == Some(t.id) || member), self.touched.contains(&t.id)) {
+            // A fader on its record level sets the monitor level, not the automated play level.
+            if !self.engine.on_record_level(t) && writes(m, dragging && (fader_track == Some(t.id) || member), self.touched.contains(&t.id)) {
                 points.push((t.id, "volume".to_string(), t.mixer.volume_db, m));
                 self.touched.insert(t.id);
                 if member {
@@ -7320,7 +7327,7 @@ mod tests {
             app.start_play(0, None, None);
             app.engine.transport.recording = true;
             app.pointer_down = true;
-            app.gesture = Some(crate::Gesture::Fader { track: ride, start_db: 0.0 });
+            app.gesture = Some(crate::Gesture::Fader { track: ride, start_db: 0.0, record: false });
             for frame in 0..10 {
                 app.handle_transport(0.1);
                 let db = -10.0 + frame as f32;

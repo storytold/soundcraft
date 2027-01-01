@@ -977,6 +977,7 @@ pub fn recall_configuration(app: &mut SoundApp, saved: &Value) -> Result<(), Str
     // The record offset calibrates this machine's interface, not a window layout.
     st.record_offset = app.ui.record_offset;
     st.sends_default = app.ui.sends_default;
+    st.link_record_play_faders = app.ui.link_record_play_faders;
     st.src_quality = app.ui.src_quality.clone();
     // The audio device choice is a per-machine preference, and the device open now stays open.
     st.audio = app.ui.audio.clone();

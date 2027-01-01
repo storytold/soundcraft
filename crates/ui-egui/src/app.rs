@@ -305,6 +305,8 @@ impl SoundApp {
             resent_params: Vec::new(),
             #[cfg(test)]
             live_generation_fixture: None,
+            #[cfg(test)]
+            opened_player_session: None,
             editor_instrument_params: Vec::new(),
             #[cfg(test)]
             editor_corrections: None,
@@ -482,6 +484,7 @@ impl SoundApp {
         soundcraft_dsp::load_turn::begin();
         self.ui.undo_levels = self.ui.undo_levels.clamp(1, 64);
         self.engine.set_history_limit(self.ui.undo_levels);
+        self.engine.set_link_record_play_faders(self.ui.link_record_play_faders);
         // Saved preferences are read as they are: a record offset out of range would place every
         // take that far off, and a punch would wait that long for it.
         self.ui.record_offset = self.ui.record_offset.clamp(-crate::RECORD_OFFSET_LIMIT, crate::RECORD_OFFSET_LIMIT);
