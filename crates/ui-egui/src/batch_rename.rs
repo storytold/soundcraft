@@ -1,6 +1,7 @@
 //! Batch track naming controls; all planning and mutation live in engine commands.
 
 use crate::SoundApp;
+use crate::controls::EditorUi as _;
 use crate::dialogs::Dialog;
 use crate::localization::{error_text, text};
 use crate::theme::Tokens;
@@ -222,7 +223,7 @@ impl BatchRename {
                     count(ui, "Increment", &mut self.increment, u64::MAX);
                     ui.horizontal(|ui| {
                         let label = ui.label(text("Places"));
-                        ui.add(egui::DragValue::new(&mut self.places).range(1..=20)).labelled_by(label.id);
+                        ui.add(crate::widgets::value_box(egui::DragValue::new(&mut self.places)).range(1..=20)).labelled_by(label.id);
                     });
                     field(ui, "Separator", &mut self.separator);
                 });
@@ -272,7 +273,7 @@ fn count(ui: &mut egui::Ui, label: &str, value: &mut u64, max: u64) {
     ui.horizontal(|ui| {
         let label = text(label);
         let lbl = ui.label(label);
-        ui.add(egui::DragValue::new(value).range(0..=max)).labelled_by(lbl.id);
+        ui.add(crate::widgets::value_box(egui::DragValue::new(value)).range(0..=max)).labelled_by(lbl.id);
     });
 }
 
@@ -293,7 +294,7 @@ pub fn open_for_track(app: &mut SoundApp, id: TrackId, selected: &[TrackId]) -> 
 }
 
 pub fn context_menu(app: &mut SoundApp, ui: &mut egui::Ui, id: TrackId, opener: egui::Id, selected: &[TrackId]) {
-    if ui.button(text("Batch Rename Tracks…")).clicked() {
+    if ui.action(text("Batch Rename Tracks…")).clicked() {
         if open_for_track(app, id, selected) {
             app.dialogs.return_focus_to(opener);
         }

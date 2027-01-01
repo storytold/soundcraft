@@ -506,14 +506,15 @@ pub(crate) struct Hosted {
     made_on_main: bool,
 }
 
-/// Let go of on another thread, until the main thread comes by ([`release_dropped`]).
+/// Let go of on another thread, or on the main thread from inside a call into the plugin, until the
+/// main thread comes by with no such call going on ([`release_dropped`]).
 static DROPPED: Mutex<Vec<Instance>> = Mutex::new(Vec::new());
 
 fn dropped() -> std::sync::MutexGuard<'static, Vec<Instance>> {
     DROPPED.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Lets go of the plugins that were dropped on other threads. Main thread only (no-op elsewhere).
+/// Lets go of the dropped plugins that had to wait. Main thread only (no-op elsewhere).
 pub(crate) fn release_dropped() {
     if super::gui::on_main_thread() {
         // Not under the lock: a plugin may take its time.
@@ -549,9 +550,11 @@ impl Drop for Hosted {
         // SAFETY: taken once, here, and `self.inst` is not used again.
         let inst = unsafe { ManuallyDrop::take(&mut self.inst) };
         // (else it goes here and now)
-        if !super::gui::on_main_thread() && inst.gui.leave_for_main(self.made_on_main) {
+        let waits = if super::gui::on_main_thread() { inst.gui.leave_until_returned() } else { inst.gui.leave_for_main(self.made_on_main) };
+        if waits {
             dropped().push(inst);
         }
+        // (else it goes here and now)
     }
 }
 

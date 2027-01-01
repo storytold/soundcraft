@@ -12,6 +12,7 @@ use crate::plugin_catalog::{self, Format, Kind, Known, Mark, PluginEntry, SetOut
 use crate::plugin_scan::{PluginScanResult, ScanMode};
 use crate::{Engine, Result, cmd};
 use serde_json::{Value, json};
+use soundcraft_dsp::plugin_activity;
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
@@ -20,7 +21,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "List Plugin Catalog",
             [],
             None,
-            "{search?, format?: builtin|clap|vst3|au, kind?: effect|instrument, category?, vendor?, favorites?: bool, hidden?: bool, recent?: bool, all?: bool, scan?: bool} → {plugins: [{id, name, vendor, format, kind, category, version, path?, status: new|scanned|disabled, favorite, hidden}], total, failures: [{format, path, reason}], saved: bool} — favorites first (recent: true lists the plugins mix.insert / mix.instrument put in lately, newest first, at most 20); hidden plugins only with hidden: true, every plugin (hidden and switched-off formats too) with all: true; total counts every plugin known; scan: true has each switched-on host scan for new and changed files (every file on its first scan), and reads the system's list of Audio Units again (refused while a scan runs in the background). Audio Units are macOS only, so format: au lists nothing on other systems. Every plugins.* reply may add warnings: [text] (a settings file that couldn't be read or saved) and warnings_dropped: count",
+            "{search?, format?: builtin|clap|vst3|au, kind?: effect|instrument, category?, vendor?, favorites?: bool, hidden?: bool, recent?: bool, all?: bool, scan?: bool} → {plugins: [{id, name, vendor, format, kind, category, version, path?, status: new|scanned|disabled, favorite, hidden, thumbnail?: path}], total, failures: [{format, path, reason}], saved: bool} — favorites first (recent: true lists the plugins mix.insert / mix.instrument put in lately, newest first, at most 20); hidden plugins only with hidden: true, every plugin (hidden and switched-off formats too) with all: true; total counts every plugin known; scan: true has each switched-on host scan for new and changed files (every file on its first scan), and reads the system's list of Audio Units again (refused while a scan runs in the background). Audio Units are macOS only, so format: au lists nothing on other systems. Every plugins.* reply may add warnings: [text] (a settings file that couldn't be read or saved) and warnings_dropped: count",
             always,
             |e, p| warned(e, p, list)
         ),
@@ -106,6 +107,24 @@ pub fn specs() -> Vec<CommandSpec> {
             |e, _| Ok(scan_status(e))
         ),
         cmd!(
+            query "plugins.set_thumbnail",
+            "Set Plugin Thumbnail",
+            [],
+            None,
+            "{plugin, file} — the picture the Plugin Browser and slot panel grids show for the plugin: reads the PNG at file (a capture of the plugin's window, or any picture), scales it to fit 320x200 and keeps it in the settings folder, replacing the old one; kept per user and on this machine only → {plugin, thumbnail: path}",
+            always,
+            |e, p| warned(e, p, |e, p| thumbnail(e, p, true))
+        ),
+        cmd!(
+            query "plugins.clear_thumbnail",
+            "Clear Plugin Thumbnail",
+            [],
+            None,
+            "{plugin} — the grids go back to the plugin's coloured tile → {plugin, cleared: bool}",
+            always,
+            |e, p| warned(e, p, |e, p| thumbnail(e, p, false))
+        ),
+        cmd!(
             query "plugins.mark_seen",
             "Mark Plugins Seen",
             [],
@@ -119,24 +138,74 @@ pub fn specs() -> Vec<CommandSpec> {
             "Plugins Active At Last Crash",
             [],
             None,
-            "{} → {plugins: [{plugin, format, action: load|set_up|restore_state|save_state|open_window|close_window}]} — what plugins were being asked to do when an earlier run of the desktop app ended without quitting, found when this one started; empty after a normal exit, in the command-line tools, when the app runs without saved settings, and for a crash in between those actions, which is not noted: while a plugin was only processing audio, or while its window was open and being used; refused under automation roots, since an earlier run may have been on a session outside them",
+            "{} → {plugins: [{plugin, format, action: load|set_up|restore_state|save_state|open_window|close_window|callback, switched_off}], playing, all_switched_off} — what plugins were being asked to do when an earlier run of the desktop app ended without quitting, found when this one started; empty after a normal exit, in the command-line tools, when the app runs without saved settings, and for a crash in between those actions; playing is the name of the session whose audio ran through installed plugins then, null when none did (which plugin it was isn't known, and closing the app by force leaves it too); all_switched_off says that every installed plugin is kept off because of that; what is switched off isn't loaded in this run (plugins.load_again loads it); refused under automation roots, since an earlier run may have been on a session outside them",
             always,
             last_crash
         ),
+        cmd!(
+            query "plugins.load_again",
+            "Load Plugin Again After Crash",
+            [],
+            None,
+            "{plugin?, format?} (as plugins.last_crash gives them; both or neither) — loads a plugin that is switched off in this run because an earlier one ended inside it or during playback, or without them every plugin that is; the open session gets them back with their settings, and they may end the app again → {plugin, format}, or {all: true}; after a crash during playback the session's last one brings every other installed plugin back too, and the reply has both; an error when it isn't switched off; refused under automation roots, since it may end the app with unsaved work",
+            always,
+            |e, p| load_again(e, p)
+        ),
     ]
+}
+
+/// Whether the caller is an agent held to folders, not the person (whose own control channel only refuses network paths).
+fn held_to_folders() -> bool {
+    crate::file_access::current().is_some_and(|roots| !roots.is_local())
 }
 
 /// What plugins were active at an earlier run's crash. That run may have been on a session outside a caller's roots, so
 /// only a caller held to no folders (the person at the keyboard, or on their own `--control` channel) is told; the list
 /// is the whole profile's, not the open session's.
 fn last_crash(e: &mut Engine, _p: &Value) -> Result<Value> {
-    if crate::file_access::current().is_some_and(|roots| !roots.is_local()) {
+    if held_to_folders() {
         return Err(bad(
             "plugins.last_crash",
             "not available under automation roots: it tells what an earlier run was doing, which may have been on a session outside them",
         ));
     }
-    Ok(json!({"plugins": e.plugin_crashes}))
+    let one = |n: &plugin_activity::Note| {
+        let off = plugin_activity::is_held(&n.format, &n.plugin);
+        json!({"plugin": n.plugin, "format": n.format, "action": n.action, "switched_off": off})
+    };
+    Ok(json!({
+        "plugins": e.plugin_crashes.iter().map(one).collect::<Vec<_>>(),
+        "playing": e.crashed_playing,
+        "all_switched_off": plugin_activity::all_held()
+    }))
+}
+
+/// Loads a switched-off plugin again. It may end the app once more, with the person's unsaved work, so an agent held to
+/// folders can't.
+fn load_again(e: &Engine, p: &Value) -> Result<Value> {
+    const CMD: &str = "plugins.load_again";
+    if held_to_folders() {
+        return Err(bad(
+            CMD,
+            "not available under automation roots: a plugin that may have ended SoundCraft is only loaded again by the person, with Load It Anyway",
+        ));
+    }
+    if ["plugin", "format"].iter().all(|k| p.get(k).is_none_or(Value::is_null)) {
+        return if plugin_activity::release_all() { Ok(json!({"all": true})) } else { Err(bad(CMD, "no plugin is switched off")) };
+    }
+    let plugin = str_param(p, "plugin").ok_or_else(|| bad(CMD, "`plugin` required"))?;
+    let format = str_param(p, "format").ok_or_else(|| bad(CMD, "`format` required"))?;
+    if !plugin_activity::release(format, plugin) {
+        return Err(bad(CMD, format!("`{plugin}` ({format}) isn't switched off")));
+    }
+    // With the session's last one back, the plugins it doesn't use have no reason to stay off. A session without any,
+    // like the empty one while the question after a crash is up, says nothing about the others.
+    let all = super::clap::has_all_back(e.session()) && plugin_activity::end_hold_all();
+    let mut reply = json!({"plugin": plugin, "format": format});
+    if all {
+        reply["all"] = json!(true);
+    }
+    Ok(reply)
 }
 
 const FORMATS: [Format; 3] = [Format::Clap, Format::Vst3, Format::Au];
@@ -649,6 +718,12 @@ fn list(e: &mut Engine, p: &Value) -> Result<Value> {
         // Favorites first, then by name; the id breaks ties so the order never changes between calls.
         found.sort_by(|(fa, a), (fb, b)| fb.cmp(fa).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())).then_with(|| a.id.cmp(&b.id)));
     }
+    // Thumbnails are looked up only when the settings folder may be read here.
+    let thumbs = e
+        .plugin_marks
+        .dir()
+        .filter(|d| crate::file_access::check_read(crate::plugin_thumbnails::folder(d)).is_ok())
+        .map(std::path::Path::to_path_buf);
     let plugins: Vec<Value> = found
         .into_iter()
         .map(|(favorite, x)| {
@@ -666,10 +741,67 @@ fn list(e: &mut Engine, p: &Value) -> Result<Value> {
             v["status"] = json!(status);
             v["favorite"] = json!(favorite);
             v["hidden"] = json!(hidden);
+            if let Some(t) = thumbs.as_deref().and_then(|dir| crate::plugin_thumbnails::existing(dir, &x.id)) {
+                v["thumbnail"] = json!(t.display().to_string());
+            }
             v
         })
         .collect();
     Ok(json!({"plugins": plugins, "total": total, "failures": failures(marks, &hidden_folders), "saved": saved}))
+}
+
+/// Sets (`set`, from a picture file) or clears a plugin's thumbnail in the settings folder.
+fn thumbnail(e: &mut Engine, p: &Value, set: bool) -> Result<Value> {
+    let id = if set { "plugins.set_thumbnail" } else { "plugins.clear_thumbnail" };
+    let plugin = str_param(p, "plugin").filter(|s| !s.is_empty()).ok_or_else(|| bad(id, "`plugin` required"))?.to_string();
+    let dir = e
+        .plugin_marks
+        .dir()
+        .map(std::path::Path::to_path_buf)
+        .ok_or_else(|| bad(id, "there is no settings folder to keep thumbnails in (this run keeps no settings)"))?;
+    if !set {
+        let cleared = crate::plugin_thumbnails::clear(&dir, &plugin).map_err(|why| bad(id, why))?;
+        if cleared {
+            e.plugin_marks.touch();
+        }
+        return Ok(json!({"plugin": plugin, "cleared": cleared}));
+    }
+    let file = str_param(p, "file").filter(|s| !s.is_empty()).ok_or_else(|| bad(id, "`file` required"))?;
+    known_plugin(id, &plugin)?;
+    let picture = crate::plugin_thumbnails::import(std::path::Path::new(file)).map_err(|why| bad(id, why))?;
+    let stored = keep_thumbnail(e, &dir, &plugin, &picture).map_err(|why| bad(id, why))?;
+    Ok(json!({"plugin": plugin, "thumbnail": stored.display().to_string()}))
+}
+
+/// Only a plugin the catalog knows gets a picture; never scans or loads one.
+fn known_plugin(id: &str, plugin: &str) -> Result<()> {
+    if plugin_catalog::known(plugin) == Known::Unknown {
+        return Err(bad(id, format!("unknown plugin `{plugin}` (plugins.list)")));
+    }
+    Ok(())
+}
+
+fn keep_thumbnail(
+    e: &mut Engine,
+    dir: &std::path::Path,
+    plugin: &str,
+    picture: &image::RgbaImage,
+) -> std::result::Result<std::path::PathBuf, String> {
+    let stored = crate::plugin_thumbnails::store(dir, plugin, picture)?;
+    e.plugin_marks.touch();
+    Ok(stored)
+}
+
+impl Engine {
+    /// Keeps a picture already in memory (a capture of the plugin's window) as `plugin`'s thumbnail, as
+    /// `plugins.set_thumbnail` does with a file: scaled to fit, written once, under the same write checks. The window's
+    /// `ui.plugin_thumbnail` uses it, so a capture is never written anywhere but here.
+    pub fn set_plugin_thumbnail(&mut self, plugin: &str, picture: &image::RgbaImage) -> std::result::Result<std::path::PathBuf, String> {
+        const ID: &str = "plugins.set_thumbnail";
+        known_plugin(ID, plugin).map_err(|e| e.to_string())?;
+        let dir = self.plugin_marks.dir().map(std::path::Path::to_path_buf).ok_or("there is no settings folder to keep thumbnails in")?;
+        keep_thumbnail(self, &dir, plugin, picture)
+    }
 }
 
 /// Sets or toggles one mark and saves the marks when there is a settings folder. Marking needs a
@@ -1719,6 +1851,48 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A picture set for a plugin is listed with it, scaled to fit; clearing it takes it away; a file that is no
+    /// picture is refused and leaves the one there.
+    #[test]
+    fn a_thumbnail_is_kept_listed_and_cleared_and_a_bad_file_changes_nothing() {
+        let dir = settings_dir("thumbs");
+        let mut e = Engine::default();
+        e.set_settings_dir(&dir);
+        let plugin = soundcraft_dsp::plugins()[0].id;
+        let picture = dir.join("grab.png");
+        image::RgbaImage::from_pixel(1200, 600, image::Rgba([200, 40, 40, 255])).save(&picture).unwrap();
+        let before = e.plugin_changes();
+        let r = e.execute("plugins.set_thumbnail", &json!({"plugin": plugin, "file": picture})).unwrap();
+        assert!(e.plugin_changes() > before, "a window showing the grid reads it again");
+        let kept = PathBuf::from(r["thumbnail"].as_str().unwrap());
+        let (w, h) = image::image_dimensions(&kept).unwrap();
+        assert!(w <= crate::plugin_thumbnails::MAX_WIDTH && h <= crate::plugin_thumbnails::MAX_HEIGHT && w > h, "{w}x{h}");
+        let listed = |e: &mut Engine| {
+            let v = e.execute("plugins.list", &json!({"search": soundcraft_dsp::plugins()[0].name})).unwrap();
+            v["plugins"].as_array().unwrap().iter().find(|p| p["id"] == plugin).unwrap()["thumbnail"].clone()
+        };
+        assert_eq!(listed(&mut e), json!(kept.display().to_string()));
+        let junk = dir.join("junk.png");
+        std::fs::write(&junk, b"not a picture at all").unwrap();
+        assert!(e.execute("plugins.set_thumbnail", &json!({"plugin": plugin, "file": junk})).is_err());
+        assert_eq!(image::image_dimensions(&kept).unwrap(), (w, h), "the picture there stays");
+        assert!(e.execute("plugins.set_thumbnail", &json!({"plugin": "no.such.plugin", "file": picture})).is_err());
+        let r = e.execute("plugins.clear_thumbnail", &json!({"plugin": plugin})).unwrap();
+        assert_eq!(r["cleared"], true);
+        assert!(!kept.exists());
+        assert_eq!(listed(&mut e), Value::Null);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Without a settings folder there is nowhere to keep a picture: refused, not pretended.
+    #[test]
+    fn without_a_settings_folder_a_thumbnail_is_refused() {
+        let mut e = Engine::default();
+        let plugin = soundcraft_dsp::plugins()[0].id;
+        let err = e.execute("plugins.set_thumbnail", &json!({"plugin": plugin, "file": "x.png"})).unwrap_err();
+        assert!(err.to_string().contains("settings folder"), "{err}");
+    }
+
     /// An insert that couldn't put its plugin in the saved Recent list still stands, and says why (here the broken
     /// settings file it found, and where it was kept).
     #[test]
@@ -1822,7 +1996,7 @@ mod tests {
         let mut e =
             Engine { plugin_crashes: vec![Note { plugin: "Bad Reverb".into(), format: "VST3".into(), action: Action::Load }], ..Default::default() };
         let told = e.execute("plugins.last_crash", &json!({})).unwrap();
-        assert_eq!(told["plugins"], json!([{"plugin": "Bad Reverb", "format": "VST3", "action": "load"}]));
+        assert_eq!(told["plugins"], json!([{"plugin": "Bad Reverb", "format": "VST3", "action": "load", "switched_off": false}]));
         let own_channel = confine(Some(&AutomationRoots::local()), || e.execute("plugins.last_crash", &json!({})));
         assert_eq!(own_channel.unwrap(), told, "the person's own control channel is told too");
         // Also an agent nobody has given a folder yet.
@@ -1830,6 +2004,11 @@ mod tests {
             let refused = confine(Some(&held), || e.execute("plugins.last_crash", &json!({})));
             let why = refused.expect_err("an agent held to roots isn't told").to_string();
             assert!(why.contains("automation roots") && !why.contains("Bad Reverb"), "{why}");
+            for which in [json!({}), json!({"plugin": "Bad Reverb", "format": "VST3"})] {
+                let refused = confine(Some(&held), || e.execute("plugins.load_again", &which));
+                let why = refused.expect_err("an agent held to roots can't load it again").to_string();
+                assert!(why.contains("automation roots"), "{why}");
+            }
         }
         let _ = std::fs::remove_dir_all(&agent);
     }

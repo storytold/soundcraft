@@ -14,8 +14,10 @@
 //! Audio is planar `f32`: `io[channel][frame]`.
 
 pub mod biquad;
+pub mod follow;
 pub mod load_turn;
 pub mod meter;
+mod midi_moved;
 pub mod offline;
 mod osc;
 pub mod pan;
@@ -27,10 +29,13 @@ pub mod spectrum;
 mod util;
 pub mod view;
 
+pub use midi_moved::MidiMoved;
 pub use offline::FadeShape;
 pub use osc::Waveform;
 pub use plugins::cleanq::{cleanq_band_response, cleanq_response};
+pub use plugins::dynamics::{compressed_level_db, de_essed_db, gated_level_db};
 pub use plugins::eq::{eq1_response, eq7_response};
+pub use plugins::modulation::{linked_side_pairs, linked_sides, mod_delay_times};
 pub use view::{ChoiceIs, EqBand, EqView, PluginView};
 
 use std::sync::Arc;
@@ -198,7 +203,7 @@ impl ParamInfo {
     }
 
     /// Reads a typed value the way [`format`](Self::format) writes it: a number with this parameter's
-    /// unit or none ("-6 dB", "-6", "2.5 kHz", "2.5k", "120 ms", "50%", "4:1"), seconds and
+    /// unit or none ("-6 dB", "-6", "2.5 kHz", "2.5k", "120 ms", "50%", "4:1", "4 : 1"), seconds and
     /// milliseconds for each other, "-inf" for the bottom of a decibel range, and a choice's label or
     /// On/Off. The value is not held to the range; [`clamp`](Self::clamp) does that. Text that is no
     /// number, names a unit that doesn't fit, or is a number too large for an `f32` ("1e40 Hz") is
@@ -232,7 +237,7 @@ impl ParamInfo {
         let n: f64 = number.parse().ok()?;
         let scale = match (self.unit, unit.trim()) {
             (_, "") => 1.0,
-            (Unit::Db, "db") | (Unit::Hz, "hz") | (Unit::Ms, "ms") | (Unit::Percent, "%") | (Unit::Ratio, ":1") => 1.0,
+            (Unit::Db, "db") | (Unit::Hz, "hz") | (Unit::Ms, "ms") | (Unit::Percent, "%") | (Unit::Ratio, ":1" | ": 1") => 1.0,
             (Unit::Hz, "k" | "khz") => 1000.0,
             (Unit::Ms, "s") => 1000.0,
             (Unit::Seconds, "s") => 1.0,
@@ -349,6 +354,17 @@ pub trait Plugin: Send {
     fn admit_param(&mut self, id: &str, value: f32) -> ParamAdmission {
         if self.set_param(id, value) { ParamAdmission::Accepted } else { ParamAdmission::Rejected }
     }
+    /// Whether the plugin has every value given to `set_param`: a hosted one gets them with the
+    /// next block it processes. Called on the audio thread.
+    fn has_params_set(&self) -> bool {
+        true
+    }
+    /// Whether MIDI can have moved the parameter at `index` of [`PluginInfo::params`] since
+    /// `set_param` or a state last gave it a value. Called on the audio thread.
+    fn moved_by_midi(&self, _index: usize) -> bool {
+        false
+    }
+
     /// [`Plugin::admit_param`] for the value the session stored for the parameter, when the plugin
     /// is first given its stored parameters. A plugin may skip a value that is its own untouched
     /// default: a stored value is not a choice. Values that are chosen now (an edit, a reset or
@@ -543,6 +559,11 @@ pub trait PluginEditor: Send {
     fn value_text(&mut self, _id: &str, _value: f32) -> Option<String> {
         None
     }
+    /// The open editor window's pixels, for the plugin's thumbnail. Main thread only. An error
+    /// says why not: no window open, or capturing isn't supported on this system yet.
+    fn capture(&mut self) -> Result<EditorImage, String> {
+        Err(CAPTURE_UNSUPPORTED.into())
+    }
     /// Parses the plugin's own text for a parameter into a value in SoundCraft units. Main thread
     /// only; `None` means the text is not a value of that parameter (or the instance is gone).
     fn value_from_text(&mut self, _id: &str, _text: &str) -> Option<f32> {
@@ -574,6 +595,17 @@ pub fn editor_title(plugin: &str, track: Option<&str>) -> String {
         "" => plugin.to_string(),
         t => format!("{t} — {plugin}"),
     }
+}
+
+/// Why [`PluginEditor::capture`] gives no picture on a system that can't capture plugin windows.
+pub const CAPTURE_UNSUPPORTED: &str = "capturing a plugin window isn't supported on this system yet";
+
+/// A plugin editor window's pixels: `width` × `height` RGBA, top row first, opaque.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EditorImage {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
 }
 
 /// Reads a plugin's state on the main (UI) thread while the instance processes on the audio

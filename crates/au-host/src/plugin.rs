@@ -2,7 +2,7 @@
 
 use crate::ffi::{Instance, StateLink};
 use soundcraft_dsp::plugin_activity::{Action, note};
-use soundcraft_dsp::{Plugin, PluginEditor, PluginInfo, Transport};
+use soundcraft_dsp::{MidiMoved, Plugin, PluginEditor, PluginInfo, Transport};
 use std::sync::Arc;
 
 /// Most MIDI events queued between two blocks (extra events are dropped).
@@ -31,6 +31,12 @@ pub struct AuPlugin {
     /// set by us). One the plugin could not report holds the reported default for display, and
     /// `param` does not pass it off as the plugin's own value.
     known: Vec<bool>,
+    /// Whether each of `values` was set by the host since the unit was made or its state was last
+    /// loaded. The others are the unit's own, and what it shows is not always what it plays, so
+    /// they are never sent back to it, unless the unit itself changed one in `prepare`.
+    host_set: Vec<bool>,
+    /// Whether MIDI can have moved each param (same order as `ids`) since the host last set it.
+    midi_moved: MidiMoved,
     /// Pending MIDI, sorted once before processing. Never grows past `EVENT_CAP`.
     events: Vec<MidiEvent>,
     event_order: Vec<(u32, usize)>,
@@ -61,6 +67,8 @@ impl AuPlugin {
         AuPlugin {
             inst,
             info,
+            host_set: vec![false; ids.len()],
+            midi_moved: MidiMoved::new(ids.len()),
             ids,
             values,
             known,
@@ -109,13 +117,14 @@ impl AuPlugin {
             }
             *k = read.is_some();
         }
+        self.host_set.fill(false);
+        self.midi_moved.state_loaded();
     }
 
-    /// What `prepare` sends again, so a re-initialized unit matches the session: every value but
-    /// those the unit could never report. For these there is only the reported default, and
-    /// sending it would overwrite the unit's own value.
-    fn known_values(&self) -> impl Iterator<Item = (u32, f32)> + '_ {
-        self.ids.iter().zip(&self.values).zip(&self.known).filter(|&(_, &known)| known).map(|((&id, &v), _)| (id, v))
+    /// What `prepare` sends again, so a re-initialized unit matches the session: every value the
+    /// host set (see `host_set`).
+    fn host_values(&self) -> impl Iterator<Item = (u32, f32)> + '_ {
+        self.ids.iter().zip(&self.values).zip(&self.host_set).filter(|&(_, &set)| set).map(|((&id, &v), _)| (id, v))
     }
 
     /// Appends in arrival order; drops the event when the queue is full (never
@@ -140,18 +149,27 @@ impl Plugin for AuPlugin {
         let _activity = note(crate::FORMAT, self.info.name, Action::SetUp);
         let sr = if sample_rate.is_finite() && sample_rate > 0.0 { f64::from(sample_rate) } else { 48_000.0 };
         self.channels = channels.clamp(1, MAX_CHANNELS);
+        let had: Vec<Option<f32>> = self.ids.iter().map(|&id| self.inst.get_param(id)).collect();
         if let Err(e) = self.inst.configure(sr, max_block, self.channels) {
             log::warn!("{}: {e}", self.info.id);
         }
         // A unit may only report its values once initialized: read the ones it could not report
-        // at creation, so the re-send below does not push reported defaults onto it.
+        // at creation.
         for (((slot, k), p), &id) in self.values.iter_mut().zip(self.known.iter_mut()).zip(self.info.params).zip(&self.ids) {
             if !*k && let Some(v) = self.inst.get_param(id) {
                 *slot = p.clamp(v);
                 *k = true;
             }
         }
-        for (id, v) in self.known_values() {
+        // A unit may lose a value of its state while it is initialized: AUPitch turns its Full
+        // Frequency switch on again. Its own readings are compared, so one that shows another value
+        // than it plays is left alone.
+        for (&id, had) in self.ids.iter().zip(had) {
+            if let Some(v) = had.filter(|_| self.inst.get_param(id) != had) {
+                self.inst.set_param(id, v);
+            }
+        }
+        for (id, v) in self.host_values() {
             self.inst.set_param(id, v);
         }
         // Asked after that: the values may set the latency and the tail.
@@ -187,7 +205,15 @@ impl Plugin for AuPlugin {
         if let Some(k) = self.known.get_mut(i) {
             *k = true;
         }
+        if let Some(h) = self.host_set.get_mut(i) {
+            *h = true;
+        }
+        self.midi_moved.host_set(i);
         true
+    }
+
+    fn moved_by_midi(&self, index: usize) -> bool {
+        self.midi_moved.get(index)
     }
 
     fn param(&self, id: &str) -> Option<f32> {
@@ -333,7 +359,10 @@ impl Plugin for AuPlugin {
     fn midi(&mut self, offset: usize, msg: [u8; 3]) {
         let [status, data1, data2] = msg;
         if status & 0xF0 >= 0xA0 && status & 0xF0 < 0xF0 {
-            self.push_event(MidiEvent { time: u32::try_from(offset).unwrap_or(u32::MAX), status, data1: data1 & 0x7F, data2: data2 & 0x7F });
+            let time = u32::try_from(offset).unwrap_or(u32::MAX);
+            if self.push_event(MidiEvent { time, status, data1: data1 & 0x7F, data2: data2 & 0x7F }) {
+                self.midi_moved.message(msg);
+            }
         }
     }
 
@@ -488,10 +517,10 @@ mod tests {
     use super::*;
     use soundcraft_dsp::{Category, ParamInfo, Taper, Unit};
 
-    /// A parameter the unit can't report, also once initialized, is not sent its reported default
-    /// by `prepare`; once the session sets it, it is.
+    /// `prepare` sends the values the session set, and none the unit has of its own: not one it
+    /// reports, nor the reported default of one it can't, nor one from a state it loaded.
     #[test]
-    fn prepare_sends_no_default_for_a_parameter_the_unit_cannot_report() {
+    fn prepare_sends_only_the_values_the_session_set() {
         let four = |c: &[u8; 4]| u32::from_be_bytes(*c);
         let Ok(inst) = Instance::new(four(b"aufx"), four(b"lpas"), four(b"appl"), true) else {
             eprintln!("AULowpass not installed; skipping");
@@ -523,17 +552,14 @@ mod tests {
         };
         let mut p = AuPlugin::new(inst, &INFO, true, false);
         p.prepare(48_000.0, 512, 2);
-        let sent = |p: &AuPlugin| p.known_values().map(|(id, _)| id).collect::<Vec<_>>();
-        assert_eq!(sent(&p), [0], "only the parameter the unit reports");
+        let sent = |p: &AuPlugin| p.host_values().map(|(id, _)| id).collect::<Vec<_>>();
+        assert!(sent(&p).is_empty(), "{:?}", sent(&p));
         assert!(!p.set_param("4242", 700.0));
-        assert_eq!(sent(&p), [0], "a value the unit refused is not sent again");
-        // As after a value a unit took for a parameter it doesn't report.
-        p.known = vec![true, true];
-        assert_eq!(sent(&p), [0, 4242], "a value the session set is sent again");
-        let state = p.save_state().expect("the unit saves its state");
+        assert!(sent(&p).is_empty(), "the unit doesn't take it");
+        assert!(p.set_param("0", 700.0));
+        assert_eq!(sent(&p), [0], "a value the session set is sent again");
+        let state = p.save_state().unwrap();
         assert!(p.load_state(&state));
-        assert_eq!(p.param("4242"), None, "the unit doesn't report it after the load");
-        p.prepare(48_000.0, 512, 2);
-        assert_eq!(sent(&p), [0], "the value from before a state load is not sent over the state");
+        assert!(sent(&p).is_empty(), "a loaded state replaces what was set before");
     }
 }
