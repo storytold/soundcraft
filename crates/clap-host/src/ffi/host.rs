@@ -38,6 +38,8 @@ pub(crate) struct HostState {
     /// Parameter changes and gestures the plugin reported (output events: typically edits in its
     /// GUI), waiting for the UI. Bounded by `EDIT_CAP`; the audio thread only `try_lock`s it.
     pub edits: Mutex<Vec<super::events::Report>>,
+    /// Whether the editor's window is being opened, which the audio thread reads when the plugin reports a grab.
+    pub opening: super::events::Opening,
     /// How many blocks the plugin has processed.
     pub blocks: AtomicU64,
     /// The name of the track the plugin sits on, for `clap.track-info` (`None` until it is known).
@@ -64,6 +66,7 @@ impl Default for HostState {
             gui_hide: AtomicBool::new(false),
             gui_resize: AtomicU64::new(0),
             edits: Mutex::new(Vec::with_capacity(EDIT_CAP)),
+            opening: super::events::Opening::default(),
             blocks: AtomicU64::new(0),
             track_name: Mutex::new(None),
             #[cfg(all(unix, not(target_os = "macos")))]

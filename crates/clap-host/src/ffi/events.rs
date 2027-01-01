@@ -1,11 +1,13 @@
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use super::{
-    CLAP_BEATTIME_FACTOR, CLAP_CORE_EVENT_SPACE_ID, CLAP_EVENT_MIDI, CLAP_EVENT_NOTE_OFF, CLAP_EVENT_NOTE_ON, CLAP_EVENT_PARAM_GESTURE_BEGIN,
-    CLAP_EVENT_PARAM_GESTURE_END, CLAP_EVENT_PARAM_VALUE, CLAP_EVENT_TRANSPORT, CLAP_SECTIME_FACTOR, CLAP_TRANSPORT_HAS_BEATS_TIMELINE,
-    CLAP_TRANSPORT_HAS_SECONDS_TIMELINE, CLAP_TRANSPORT_HAS_TEMPO, CLAP_TRANSPORT_HAS_TIME_SIGNATURE, CLAP_TRANSPORT_IS_PLAYING,
-    CLAP_TRANSPORT_IS_RECORDING, MAX_STATE_BYTES, Transport, c_void, clap_event_header, clap_event_midi, clap_event_note, clap_event_param_gesture,
-    clap_event_param_value, clap_event_transport, clap_input_events, clap_istream, clap_ostream, clap_output_events,
+    CLAP_BEATTIME_FACTOR, CLAP_CORE_EVENT_SPACE_ID, CLAP_EVENT_DONT_RECORD, CLAP_EVENT_MIDI, CLAP_EVENT_NOTE_OFF, CLAP_EVENT_NOTE_ON,
+    CLAP_EVENT_PARAM_GESTURE_BEGIN, CLAP_EVENT_PARAM_GESTURE_END, CLAP_EVENT_PARAM_VALUE, CLAP_EVENT_TRANSPORT, CLAP_SECTIME_FACTOR,
+    CLAP_TRANSPORT_HAS_BEATS_TIMELINE, CLAP_TRANSPORT_HAS_SECONDS_TIMELINE, CLAP_TRANSPORT_HAS_TEMPO, CLAP_TRANSPORT_HAS_TIME_SIGNATURE,
+    CLAP_TRANSPORT_IS_PLAYING, CLAP_TRANSPORT_IS_RECORDING, MAX_STATE_BYTES, Transport, c_void, clap_event_header, clap_event_midi, clap_event_note,
+    clap_event_param_gesture, clap_event_param_value, clap_event_transport, clap_input_events, clap_istream, clap_ostream, clap_output_events,
 };
 
 // ---- events --------------------------------------------------------------------------------
@@ -14,11 +16,54 @@ use super::{
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) enum Report {
     Value(u32, f64),
+    /// A value the plugin marked `CLAP_EVENT_DONT_RECORD`: the session follows it like any other, but no
+    /// gesture records it.
+    Unrecorded(u32, f64),
     /// Someone took hold of the parameter's control in the plugin's GUI. With the value the host had
     /// given it by then, if it gave it one since the last look (see [`HostSet`]).
     Begin(u32, Option<f64>),
+    /// A grab that is not to be recorded: the plugin marked it `CLAP_EVENT_DONT_RECORD`, or made it while its
+    /// window was still opening (see [`Opening`]). Decided when the plugin reported it, and kept until its [`Report::End`].
+    Aside(u32),
     /// They let it go.
     End(u32),
+}
+
+impl Report {
+    /// A report of a parameter's value, which the session follows.
+    fn is_value(&self) -> bool {
+        matches!(self, Report::Value(..) | Report::Unrecorded(..))
+    }
+}
+
+/// Whether the editor's window is opening, for the audio thread to read: a grab the plugin reports in that time is not a
+/// hand. Decided there, when the plugin reports it, not when the UI reads the report, which can be much later.
+#[derive(Default)]
+pub(crate) struct Opening(AtomicU64);
+
+/// Nanoseconds since the first call, on a clock the audio thread can read.
+fn clock_ns() -> u64 {
+    static START: OnceLock<Instant> = OnceLock::new();
+    u64::try_from(START.get_or_init(Instant::now).elapsed().as_nanos()).map_or(u64::MAX - 1, |ns| ns.min(u64::MAX - 1))
+}
+
+impl Opening {
+    /// No end is known: the window is being made.
+    pub fn begin(&self) {
+        self.0.store(u64::MAX, Ordering::Relaxed);
+    }
+
+    /// The window is made; what the plugin reports for `window` more is still part of opening it.
+    pub fn end_in(&self, window: Duration) {
+        let until = clock_ns().saturating_add(u64::try_from(window.as_nanos()).unwrap_or(u64::MAX));
+        self.0.store(until.min(u64::MAX - 1), Ordering::Relaxed);
+    }
+
+    /// Whether it is opening now. Never blocks or allocates.
+    fn covers_now(&self) -> bool {
+        let until = self.0.load(Ordering::Relaxed);
+        until == u64::MAX || clock_ns() < until
+    }
 }
 
 /// The value the host last gave each parameter (by id; as `f64` bits, NaN for none) since the editor
@@ -56,11 +101,11 @@ impl HostSet {
     fn note(&self, report: Report) -> Report {
         match report {
             Report::Begin(id, _) => Report::Begin(id, self.take(id)),
-            Report::Value(id, _) => {
+            Report::Value(id, _) | Report::Unrecorded(id, _) => {
                 self.take(id);
                 report
             }
-            Report::End(_) => report,
+            Report::Aside(_) | Report::End(_) => report,
         }
     }
 }
@@ -69,25 +114,50 @@ impl HostSet {
 pub(super) struct ReportSink<'a> {
     pub(super) queue: &'a mut Vec<Report>,
     pub(super) host_set: &'a HostSet,
+    pub(super) opening: &'a Opening,
 }
 
-/// Room values leave in a queue of reports, so a begin or end still fits: a lost end would leave
-/// the control held.
-const GESTURE_ROOM: usize = 64;
+/// Most parameter values a queue of reports holds, whatever gestures are queued among them: a large preset reports
+/// each of its parameters' values with a begin and an end around it.
+pub(super) const VALUE_CAP: usize = 256;
 
-/// Queues a report, never growing the queue. False when there was no room for it. An end in a queue
-/// full of begins and ends (a large preset) takes the place of a begin whose end is queued too.
+/// Most begins, asides and ends a queue of reports holds, whatever values are queued among them: room for both ends of
+/// a gesture on every parameter that can have a value queued. A lost end would leave the control held.
+pub(super) const GESTURE_CAP: usize = 2 * VALUE_CAP;
+
+/// How many begins are looked through for one whose end is queued too.
+const BEGINS_SEARCHED: usize = 64;
+
+/// Whether a value (or else a begin, aside or end) fits in the queue without growing it, and without taking
+/// the room of the other kind.
+fn has_room(queue: &[Report], value: bool, capacity: usize) -> bool {
+    let cap = if value { VALUE_CAP } else { GESTURE_CAP };
+    if queue.len() >= capacity {
+        return false;
+    }
+    // Fewer entries than the limit fit whatever they are. Only a fuller queue is counted: at most `VALUE_CAP +
+    // GESTURE_CAP` entries, so this is bounded on the audio thread.
+    if queue.len() < cap {
+        return true;
+    }
+    let values = queue.iter().filter(|r| r.is_value()).count();
+    if value { values < VALUE_CAP } else { queue.len() - values < GESTURE_CAP }
+}
+
+/// Queues a report, never growing the queue. False when there was no room for it. Values and gestures have room of
+/// their own ([`VALUE_CAP`], [`GESTURE_CAP`]). An end in a queue full of begins and ends (a large preset) takes the
+/// place of a begin whose end is queued too.
 pub(super) fn queue_report(queue: &mut Vec<Report>, report: Report) -> bool {
-    let room = if matches!(report, Report::Value(..)) { GESTURE_ROOM } else { 0 };
-    if matches!(report, Report::End(_)) && queue.len() >= queue.capacity() {
+    let value = report.is_value();
+    if matches!(report, Report::End(_)) && !has_room(queue, false, queue.capacity()) {
         let ended = |&(i, r): &(usize, &Report)| matches!(*r, Report::Begin(id, _) if queue.iter().skip(i).any(|e| *e == Report::End(id)));
         // Bounded, as this runs on the audio thread: the first of them have ended if any has.
-        let begins = queue.iter().enumerate().filter(|(_, r)| matches!(r, Report::Begin(..))).take(GESTURE_ROOM);
+        let begins = queue.iter().enumerate().filter(|(_, r)| matches!(r, Report::Begin(..))).take(BEGINS_SEARCHED);
         if let Some((i, _)) = begins.into_iter().find(ended) {
             queue.remove(i);
         }
     }
-    let fits = queue.len().saturating_add(room) < queue.capacity();
+    let fits = has_room(queue, value, queue.capacity());
     if fits {
         queue.push(report);
     }
@@ -99,23 +169,27 @@ pub(super) fn queue_report(queue: &mut Vec<Report>, report: Report) -> bool {
 fn take_report(queue: &mut Vec<Report>, report: Report) {
     if !queue_report(queue, report)
         && matches!(report, Report::End(_))
-        && let Some(i) = queue.iter().position(|r| matches!(r, Report::Begin(..)))
+        && let Some(i) = queue.iter().position(|r| matches!(r, Report::Begin(..) | Report::Aside(_)))
     {
         queue.remove(i);
         queue.push(report);
     }
 }
 
-/// Moves the reports to the queue the UI reads. Values that don't fit are dropped. Begins and ends wait
-/// for the next block, with all that came after them: an end before its begin would leave it held.
+/// Moves the reports to the queue the UI reads, in the order they came. Values that don't fit are dropped. Begins
+/// and ends wait for the next block, with all that came after them: an end before its begin would leave it held, and
+/// a value before it would not be in the gesture.
 pub(super) fn hand_over(reports: &mut Vec<Report>, queue: &mut Vec<Report>) {
     let mut wait = false;
     reports.retain(|&r| {
-        if matches!(r, Report::Value(..)) {
+        if wait {
+            return true;
+        }
+        if r.is_value() {
             queue_report(queue, r);
             return false;
         }
-        wait = wait || !queue_report(queue, r);
+        wait = !queue_report(queue, r);
         wait
     });
 }
@@ -274,7 +348,8 @@ pub(super) unsafe extern "C" fn in_events_get(list: *const clap_input_events, in
 pub(super) unsafe extern "C" fn out_events_try_push(list: *const clap_output_events, event: *const clap_event_header) -> bool {
     // Plugin → host events are accepted. Parameter values (typically edits in the plugin's GUI)
     // and the gestures around them are kept, while there is room, so the UI can write them into
-    // the session; the rest is ignored.
+    // the session; the rest is ignored. An event marked `CLAP_EVENT_DONT_RECORD` still reaches the session,
+    // but is never recorded as automation.
     if list.is_null() || event.is_null() {
         return true;
     }
@@ -283,6 +358,7 @@ pub(super) unsafe extern "C" fn out_events_try_push(list: *const clap_output_eve
     if h.space_id != CLAP_CORE_EVENT_SPACE_ID {
         return true;
     }
+    let recorded = h.flags & CLAP_EVENT_DONT_RECORD == 0;
     let report = match h.type_ {
         CLAP_EVENT_PARAM_VALUE if h.size as usize >= size_of::<clap_event_param_value>() => {
             // SAFETY: the header says this is a complete `clap_event_param_value` (type and size checked).
@@ -290,18 +366,28 @@ pub(super) unsafe extern "C" fn out_events_try_push(list: *const clap_output_eve
             if !e.value.is_finite() {
                 return true;
             }
-            Report::Value(e.param_id, e.value)
+            if recorded { Report::Value(e.param_id, e.value) } else { Report::Unrecorded(e.param_id, e.value) }
         }
         CLAP_EVENT_PARAM_GESTURE_BEGIN | CLAP_EVENT_PARAM_GESTURE_END if h.size as usize >= size_of::<clap_event_param_gesture>() => {
             // SAFETY: the header says this is a complete `clap_event_param_gesture` (type and size checked).
             let id = unsafe { &*event.cast::<clap_event_param_gesture>() }.param_id;
-            if h.type_ == CLAP_EVENT_PARAM_GESTURE_BEGIN { Report::Begin(id, None) } else { Report::End(id) }
+            // An end always counts, whatever its flags: a control is never left held.
+            match (h.type_ == CLAP_EVENT_PARAM_GESTURE_BEGIN, recorded) {
+                (true, true) => Report::Begin(id, None),
+                (true, false) => Report::Aside(id),
+                (false, _) => Report::End(id),
+            }
         }
         _ => return true,
     };
     // SAFETY: `ctx` is null or the `ReportSink` on `process`'s stack frame, alive and borrowed by
     // nobody else for the duration of the plugin call.
     if let Some(sink) = unsafe { ((*list).ctx as *mut ReportSink<'_>).as_mut() } {
+        // A grab while the window opens is not a hand, whenever the UI reads it.
+        let report = match report {
+            Report::Begin(id, _) if sink.opening.covers_now() => Report::Aside(id),
+            r => r,
+        };
         take_report(sink.queue, sink.host_set.note(report));
     }
     true
@@ -350,7 +436,155 @@ pub(super) unsafe extern "C" fn ostream_write(stream: *const clap_ostream, buffe
 
 #[cfg(test)]
 mod tests {
-    use super::{HostSet, Report, hand_over, queue_report, take_report};
+    use super::{
+        CLAP_CORE_EVENT_SPACE_ID, CLAP_EVENT_DONT_RECORD, CLAP_EVENT_PARAM_GESTURE_BEGIN, CLAP_EVENT_PARAM_GESTURE_END, CLAP_EVENT_PARAM_VALUE,
+        GESTURE_CAP, HostSet, Opening, Report, ReportSink, VALUE_CAP, clap_event_header, clap_event_param_gesture, clap_event_param_value,
+        clap_output_events, hand_over, out_events_try_push, queue_report, take_report,
+    };
+    use soundcraft_dsp::GestureTracker;
+    use std::time::Duration;
+
+    /// What a plugin's `try_push` does with each of `events` (type, parameter, value, flags), in one block.
+    fn pushed(opening: &Opening, events: &[(u16, u32, f64, u32)]) -> Vec<Report> {
+        let host_set = HostSet::new(&[]);
+        let mut queue = Vec::with_capacity(64);
+        let mut sink = ReportSink { queue: &mut queue, host_set: &host_set, opening };
+        let list = clap_output_events { ctx: (&mut sink as *mut ReportSink<'_>).cast(), try_push: Some(out_events_try_push) };
+        for &(type_, param_id, value, flags) in events {
+            let header = |size: usize| clap_event_header { size: size as u32, time: 0, space_id: CLAP_CORE_EVENT_SPACE_ID, type_, flags };
+            // SAFETY: `list` and the events live through the call, and `ctx` is the sink above.
+            let took = unsafe {
+                if type_ == CLAP_EVENT_PARAM_VALUE {
+                    let e = clap_event_param_value {
+                        header: header(size_of::<clap_event_param_value>()),
+                        param_id,
+                        cookie: std::ptr::null_mut(),
+                        note_id: -1,
+                        port_index: -1,
+                        channel: -1,
+                        key: -1,
+                        value,
+                    };
+                    out_events_try_push(&list, &e.header)
+                } else {
+                    let e = clap_event_param_gesture { header: header(size_of::<clap_event_param_gesture>()), param_id };
+                    out_events_try_push(&list, &e.header)
+                }
+            };
+            assert!(took);
+        }
+        queue
+    }
+
+    const PAST: Duration = Duration::ZERO;
+
+    #[test]
+    fn a_value_marked_not_to_be_recorded_reaches_the_session_but_no_gesture() {
+        const FLAGGED: u32 = CLAP_EVENT_DONT_RECORD;
+        let opening = Opening::default();
+        let events = [
+            (CLAP_EVENT_PARAM_GESTURE_BEGIN, 1, 0.0, 0),
+            (CLAP_EVENT_PARAM_VALUE, 1, 0.25, FLAGGED),
+            (CLAP_EVENT_PARAM_VALUE, 1, 0.5, 0),
+            (CLAP_EVENT_PARAM_GESTURE_BEGIN, 2, 0.0, FLAGGED),
+            (CLAP_EVENT_PARAM_VALUE, 2, 0.75, 0),
+            (CLAP_EVENT_PARAM_GESTURE_END, 2, 0.0, FLAGGED),
+            (CLAP_EVENT_PARAM_GESTURE_END, 1, 0.0, FLAGGED),
+        ];
+        let seen = pushed(&opening, &events);
+        assert_eq!(
+            seen,
+            [
+                Report::Begin(1, None),
+                Report::Unrecorded(1, 0.25),
+                Report::Value(1, 0.5),
+                Report::Aside(2),
+                Report::Value(2, 0.75),
+                Report::End(2),
+                Report::End(1),
+            ],
+            "an end counts whatever its flags, so a control is never left held"
+        );
+        let mut t = GestureTracker::default();
+        for r in seen {
+            match r {
+                Report::Value(id, v) => t.change(id, v),
+                Report::Unrecorded(id, v) => t.change_unrecorded(id, v),
+                Report::Begin(id, _) => t.begin(id, true),
+                Report::Aside(id) => t.begin_aside(id),
+                Report::End(id) => t.end(id),
+            }
+        }
+        let got = t.take(|_| 1.0);
+        assert_eq!(
+            got.iter().map(|g| (g.id, g.value, g.held)).collect::<Vec<_>>(),
+            [(1, 0.5, false)],
+            "only what was not flagged; nothing left held"
+        );
+        assert!(t.take(|_| 1.0).is_empty());
+    }
+
+    #[test]
+    fn a_grab_made_while_the_window_opened_stays_aside_when_the_ui_reads_it_late() {
+        let opening = Opening::default();
+        opening.begin();
+        let events = [(CLAP_EVENT_PARAM_GESTURE_BEGIN, 1, 0.0, 0), (CLAP_EVENT_PARAM_VALUE, 1, 0.5, 0), (CLAP_EVENT_PARAM_GESTURE_END, 1, 0.0, 0)];
+        let seen = pushed(&opening, &events);
+        assert_eq!(seen.first(), Some(&Report::Aside(1)));
+        // Read after the opening time ran out.
+        opening.end_in(PAST);
+        let mut t = GestureTracker::default();
+        for r in seen {
+            match r {
+                Report::Value(id, v) => t.change(id, v),
+                Report::Aside(id) => t.begin_aside(id),
+                Report::End(id) => t.end(id),
+                other => panic!("{other:?}"),
+            }
+        }
+        assert!(t.take(|_| 1.0).is_empty(), "the opening gesture is not recorded");
+        let later = pushed(&opening, &events[..1]);
+        assert_eq!(later, [Report::Begin(1, None)], "a grab after it is a hand");
+    }
+
+    #[test]
+    fn a_large_preset_keeps_every_value_and_records_nothing() {
+        let (mut reports, mut queue) = (Vec::with_capacity(super::super::EVENT_CAP), Vec::with_capacity(super::super::EDIT_CAP));
+        for id in 0..65 {
+            for r in [Report::Begin(id, None), Report::Value(id, 0.5), Report::End(id)] {
+                take_report(&mut reports, r);
+            }
+        }
+        hand_over(&mut reports, &mut queue);
+        assert!(reports.is_empty());
+        let values: Vec<u32> = queue.iter().filter_map(|r| if let Report::Value(id, _) = r { Some(*id) } else { None }).collect();
+        assert_eq!(values, (0..65).collect::<Vec<_>>(), "all of them, in order");
+        let mut t = GestureTracker::default();
+        for r in queue {
+            match r {
+                Report::Value(id, v) => t.change(id, v),
+                Report::Begin(id, _) => t.begin(id, true),
+                Report::End(id) => t.end(id),
+                other => panic!("{other:?}"),
+            }
+        }
+        assert!(t.take(|_| 1.0).is_empty(), "a preset is no hand");
+    }
+
+    #[test]
+    fn values_and_gestures_each_have_room_of_their_own() {
+        let mut queue = Vec::with_capacity(super::super::EDIT_CAP);
+        for id in 0..u32::try_from(GESTURE_CAP).unwrap() {
+            assert!(queue_report(&mut queue, Report::Begin(id, None)));
+        }
+        assert!(!queue_report(&mut queue, Report::Begin(9_999, None)), "gestures are full");
+        for id in 0..u32::try_from(VALUE_CAP).unwrap() {
+            assert!(queue_report(&mut queue, Report::Value(id, 0.5)), "value {id}");
+        }
+        assert!(!queue_report(&mut queue, Report::Value(9_999, 0.5)), "values are full");
+        assert_eq!(queue.len(), super::super::EDIT_CAP);
+        assert_eq!(queue.capacity(), super::super::EDIT_CAP, "never grows");
+    }
 
     #[test]
     fn a_begin_has_the_hosts_value_unless_the_plugin_gave_one_since() {

@@ -588,6 +588,9 @@ pub(crate) struct WritePass {
     /// The pass has written a point: the pass and what is dragged during it stay one undo step
     /// until Stop, through rounds where nothing is touched.
     pub(crate) wrote: bool,
+    /// The transport was playing at some write of this pass: a gesture made in it but not written yet still has Stop to
+    /// finish it. One made while stopped is no pass.
+    pub(crate) running: bool,
 }
 
 /// What an automation pass holds for one send: its entries in [`WritePass`] and whether Latch has it touched.

@@ -43,6 +43,8 @@ struct Open {
     pressed: bool,
     /// Grabbed since the last [`GestureTracker::take`].
     fresh: bool,
+    /// Not to be recorded, whatever happens to it until it is let go (see [`GestureTracker::begin_aside`]).
+    aside: bool,
 }
 
 /// Follows a plugin's begin, change and end calls for the plugin hosts, by the format's own
@@ -93,14 +95,26 @@ impl GestureTracker {
     /// A control is grabbed; `pressed`: with a mouse button down. One that isn't, as from a screen
     /// reader or a control surface, counts once it moves.
     pub fn begin(&mut self, id: u32, pressed: bool) {
+        self.grab(id, pressed, false);
+    }
+
+    /// A control is grabbed that the host is not to record: the plugin marked it so, or it was grabbed while the
+    /// window opened, which the host knew when it happened. Its values, up to the release, move nothing in a lane.
+    /// One already held by a hand stays a hand's.
+    pub fn begin_aside(&mut self, id: u32) {
+        self.grab(id, false, true);
+    }
+
+    fn grab(&mut self, id: u32, pressed: bool, aside: bool) {
         if self.opening_until.is_some_and(|until| Instant::now() < until) {
             return;
         }
         self.opening_until = None;
-        let grabbed = Open { id, before: self.known.get(&id).copied(), value: None, held: true, hand: pressed, pressed, fresh: true };
+        let grabbed = Open { id, before: self.known.get(&id).copied(), value: None, held: true, hand: pressed, pressed, fresh: true, aside };
         let room = self.open.len() < Self::MAX;
         match self.open.iter_mut().find(|g| g.id == id) {
-            Some(g) if g.held => (g.hand, g.pressed) = (g.hand || pressed, pressed),
+            Some(g) if g.held && aside => {}
+            Some(g) if g.held => (g.hand, g.pressed, g.aside) = (g.hand || pressed, pressed, false),
             Some(g) => {
                 let last = std::mem::replace(g, grabbed);
                 // Clicked more than once between two calls: one gesture, up to the last release.
@@ -121,8 +135,15 @@ impl GestureTracker {
         if let Some(known) = self.known.get_mut(&id) {
             *known = value;
         }
-        if let Some(g) = self.open.iter_mut().find(|g| g.id == id && g.held) {
+        if let Some(g) = self.open.iter_mut().find(|g| g.id == id && g.held && !g.aside) {
             g.value = Some(value);
+        }
+    }
+
+    /// A value the plugin marked not to be recorded: known from now on, but no gesture takes it.
+    pub fn change_unrecorded(&mut self, id: u32, value: f64) {
+        if let (true, Some(known)) = (value.is_finite(), self.known.get_mut(&id)) {
+            *known = value;
         }
     }
 
@@ -167,7 +188,7 @@ impl GestureTracker {
         }
         if self.replaced > 0 {
             self.replaced -= 1;
-            let one = parameters(&all, |g| g.fresh) == 1;
+            let one = parameters(&all, |g| g.fresh && !g.aside) == 1;
             all.retain(|g| !g.fresh || (one && g.held && g.pressed));
         }
         let instant = |g: &Open| g.fresh && !g.held && g.value.is_some();
@@ -311,6 +332,48 @@ mod tests {
         }
         t.values_replaced();
         assert!(t.take(|_| 1.0).is_empty());
+    }
+
+    /// A grab the host was told not to record stays unrecorded until it is let go, and its release leaves nothing held.
+    #[test]
+    fn a_grab_aside_records_nothing_until_it_is_let_go() {
+        let mut t = GestureTracker::default();
+        t.know(1, 0.1);
+        t.begin_aside(1);
+        t.change(1, 0.5);
+        t.change_unrecorded(1, 0.6);
+        assert!(t.take(|_| 1.0).is_empty());
+        t.end(1);
+        t.change(1, 0.7);
+        assert!(t.take(|_| 1.0).is_empty());
+        assert!(t.take(|_| 1.0).is_empty(), "not held any more");
+        // What the plugin did meanwhile is what the next gesture starts from.
+        t.begin(1, true);
+        t.change(1, 0.9);
+        assert_eq!(t.take(|_| 1.0), vec![raw(1, 0.9, Some(0.7), true)]);
+    }
+
+    #[test]
+    fn a_hand_on_a_control_held_aside_makes_it_a_hand_again() {
+        let mut t = GestureTracker::default();
+        t.begin_aside(1);
+        t.begin(1, true);
+        t.change(1, 0.5);
+        assert_eq!(t.take(|_| 1.0), vec![raw(1, 0.5, None, true)]);
+        // And a plugin's grab aside does not take a hand's control from it.
+        t.begin_aside(1);
+        t.change(1, 0.6);
+        assert_eq!(t.take(|_| 1.0), vec![raw(1, 0.6, None, true)]);
+    }
+
+    #[test]
+    fn a_value_not_to_be_recorded_leaves_a_held_controls_gesture_as_it_was() {
+        let mut t = GestureTracker::default();
+        t.know(1, 0.1);
+        t.begin(1, true);
+        t.change(1, 0.5);
+        t.change_unrecorded(1, 0.9);
+        assert_eq!(t.take(|_| 1.0), vec![raw(1, 0.5, Some(0.1), true)]);
     }
 
     #[test]

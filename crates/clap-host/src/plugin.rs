@@ -652,7 +652,15 @@ impl Plugin for ClapPlugin {
     fn open_editor(&mut self) -> Result<(), String> {
         let _activity = note(crate::FORMAT, self.info.name, Action::OpenWindow);
         let link = self.inst.gui().ok_or_else(|| "this plugin has no editor".to_string())?;
-        link.open(self.info.name, self.info.name)
+        // Just brought to the front: a control in it may be grabbed at once.
+        if link.is_open() {
+            return link.open(self.info.name, self.info.name);
+        }
+        // What it grabs while its window is made is not a hand, as when the editor handle opens it.
+        link.host().opening.begin();
+        let opened = link.open(self.info.name, self.info.name);
+        link.host().opening.end_in(GestureTracker::OPENING);
+        opened
     }
 
     fn close_editor(&mut self) {
@@ -744,9 +752,14 @@ impl PluginEditor for ClapEditor {
         // Edits reported before the editor opened are stale.
         let _ = self.link.idle(self.info.name);
         self.gestures.clear();
+        // Any grab it reports from now on, until the window has settled, is not a hand: the audio thread decides as it
+        // reports it, which the UI may read much later.
+        let host = self.link.host();
+        host.opening.begin();
         let opened = self.link.open(self.info.name, &title);
         // What it reported while its window was made; the edits in it still reach the session.
         self.gestures.opened();
+        host.opening.end_in(GestureTracker::OPENING);
         self.know_values();
         opened
     }
@@ -782,7 +795,15 @@ impl PluginEditor for ClapEditor {
         let mut out: Vec<(String, f32)> = Vec::new();
         for report in raw {
             let (cid, v) = match report {
-                Report::Value(id, v) => (id, v),
+                Report::Value(id, v) => {
+                    self.gestures.change(id, v);
+                    (id, v)
+                }
+                // The session follows it, but no gesture takes it.
+                Report::Unrecorded(id, v) => {
+                    self.gestures.change_unrecorded(id, v);
+                    (id, v)
+                }
                 Report::Begin(id, host) => {
                     if let Some(v) = host {
                         self.gestures.know(id, v);
@@ -790,12 +811,15 @@ impl PluginEditor for ClapEditor {
                     self.gestures.begin(id, mouse_down());
                     continue;
                 }
+                Report::Aside(id) => {
+                    self.gestures.begin_aside(id);
+                    continue;
+                }
                 Report::End(id) => {
                     self.gestures.end(id);
                     continue;
                 }
             };
-            self.gestures.change(cid, v);
             let Some(i) = self.ids.iter().position(|&x| x == cid) else { continue };
             let Some(p) = self.info.params.get(i) else { continue };
             let v = p.clamp(v as f32);

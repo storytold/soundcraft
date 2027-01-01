@@ -455,7 +455,7 @@ impl Instance {
             size: Some(in_events_size),
             get: Some(in_events_get),
         };
-        let mut sink = ReportSink { queue: &mut self.out_params, host_set: &self.host_set };
+        let mut sink = ReportSink { queue: &mut self.out_params, host_set: &self.host_set, opening: &self.state.opening };
         let out_events = clap_output_events { ctx: (&mut sink as *mut ReportSink<'_>).cast::<c_void>(), try_push: Some(out_events_try_push) };
         let transport = transport.map(transport_event);
         let p = clap_process {

@@ -1854,6 +1854,9 @@ impl SoundApp {
     /// Behind plugins that make the sound late, all of this happens where that sound is on the
     /// timeline, not where the playhead is (see [`Self::heard`]).
     ///
+    /// A switch or a list of choices of a plugin is written as steps, never as a glide through the values between two of
+    /// them (see [`Self::put_written`]); in Touch it goes straight back when let go.
+    ///
     /// How writing ends: a lane let go of in Touch returns to the curve it had before the pass over
     /// [`TOUCH_RETURN`]; at Stop a Touch or Latch lane steps straight back to that curve just after
     /// the stop point (a glide back still running is cut there too); a Write track switches to
@@ -1873,7 +1876,17 @@ impl SoundApp {
             self.write_pass.held_over_wrap = false;
         }
         self.release_panel_params();
-        if !playing && self.touched.is_empty() && self.touched_sends.is_empty() && !self.params_written() && !self.write_pass.wrote {
+        self.write_pass.running |= playing;
+        // A knob grabbed in the running pass and not written yet (its first write step not due, or its poll in the
+        // frame of the Stop) is written now, not dropped.
+        let grabbed_in_pass = self.write_pass.running && self.params_pending();
+        if !playing
+            && self.touched.is_empty()
+            && self.touched_sends.is_empty()
+            && !self.params_written()
+            && !grabbed_in_pass
+            && !self.write_pass.wrote
+        {
             self.settle_params();
             self.last_write_at = i64::MIN;
             self.write_pass = crate::WritePass::default();
@@ -1907,8 +1920,9 @@ impl SoundApp {
         for (t, param, v, _) in &points {
             let at = self.heard(*t, param, pos);
             // A lane that starts here has nothing of this pass to erase before its first point.
-            let since = if self.begin_lane(*t, param, at) { i64::MIN } else { self.heard(*t, param, from) };
-            self.put_point(*t, param, at, *v, since);
+            let began = self.begin_lane(*t, param, at);
+            let since = if began { i64::MIN } else { self.heard(*t, param, from) };
+            self.put_written(*t, param, at, *v, since, began);
             self.write_pass.newest.insert((*t, param.clone()), at);
         }
         if !playing {
@@ -2062,6 +2076,7 @@ impl SoundApp {
                 self.carried.remove(&key.0);
             }
         }
+        self.end_undone_param_rides();
     }
 
     /// A level for each send the pass has none for yet (one put into a slot during the pass, or into the slot of one
@@ -2356,6 +2371,39 @@ impl SoundApp {
         self.write_in_pass("automation.set_point", &point);
     }
 
+    /// Writes the point of a write step. A switch or a list of choices has steps, not a range to pass through: where
+    /// its value changed from the last write, the last value holds up to the sample before, and the new one starts at
+    /// `at`, so no value in between plays (see [`Self::is_discrete`]). A lane that starts here has that step in its pin.
+    fn put_written(&mut self, t: TrackId, param: &str, at: Samples, value: f32, since: Samples, began: bool) {
+        let key = (t, param.to_string());
+        let before = self.write_pass.newest.get(&key).copied().filter(|last| !began && *last < at.saturating_sub(1));
+        let held = before.and_then(|last| {
+            let lane = self.engine.session().track(t)?.lane(&soundcraft_model::parse_auto_param(param)?)?;
+            lane.points.iter().find(|p| p.at == last).map(|p| p.value)
+        });
+        match held {
+            Some(held) if held != value && self.is_discrete(t, param) => {
+                self.put_point(t, param, at - 1, held, since);
+                self.put_point(t, param, at, value, i64::MIN);
+            }
+            _ => self.put_point(t, param, at, value, since),
+        }
+    }
+
+    /// A Write lane ends at `at` without stepping back to the curve it had: what it holds plays up to the next point. For a
+    /// switch or a choice, that would be a glide through every value between, so it holds up to the sample before.
+    fn hold_discrete(&mut self, t: TrackId, param: &str, at: Samples) {
+        if !self.is_discrete(t, param) {
+            return;
+        }
+        let lane = soundcraft_model::parse_auto_param(param).and_then(|p| self.engine.session().track(t)?.lane(&p));
+        let Some(lane) = lane else { return };
+        let held = lane.value_at(at, 0.0);
+        if let Some(next) = lane.points.iter().find(|pt| pt.at > at).filter(|pt| pt.value != held && pt.at - 1 > at) {
+            self.put_point(t, param, next.at - 1, held, i64::MIN);
+        }
+    }
+
     /// A plugin's delay changed since the last write, at `from`: the sound a lane acts on jumped on the timeline. The
     /// part it jumped over keeps the last value written; after a jump back, the part not heard yet gets the curve from
     /// before the pass again, for the ride to replace as it goes.
@@ -2406,7 +2454,8 @@ impl SoundApp {
         let glide = self.engine.session().sample_rate.samples(TOUCH_RETURN);
         for (t, param) in released {
             let at = self.heard(t, &param, pos);
-            let back = at.saturating_add(glide);
+            // A switch or a choice steps back at once: no glide through the values between.
+            let back = at.saturating_add(if self.is_discrete(t, &param) { 1 } else { glide });
             if let (Some(held), Some(curve)) = (self.level_now(t, &param), self.curve_before(t, &param, back)) {
                 self.put_point(t, &param, at, held, self.heard(t, &param, from));
                 self.put_point(t, &param, back, curve, at);
@@ -2487,9 +2536,9 @@ impl SoundApp {
             if let Some(held) = self.level_now(t, &param) {
                 self.put_point(t, &param, end.saturating_sub(1).max(from), held, from);
             }
-            if mode(self.engine.session(), t) != Some(M::Write)
-                && let Some(curve) = self.curve_before(t, &param, end)
-            {
+            if mode(self.engine.session(), t) == Some(M::Write) {
+                self.hold_discrete(t, &param, end.saturating_sub(1).max(from));
+            } else if let Some(curve) = self.curve_before(t, &param, end) {
                 self.put_point(t, &param, end, curve, i64::MIN);
             }
             self.write_pass.writing.remove(&(t, param));
@@ -2531,6 +2580,9 @@ impl SoundApp {
                     // A Write lane doesn't step back here; one that started on this very write has the
                     // sample before as its pin to the old curve.
                     self.put_point(t, &param, last.max(from), held, from);
+                    if writes_on {
+                        self.hold_discrete(t, &param, last.max(from));
+                    }
                 } else {
                     // The held value goes in the sample before `at`, which the step back keeps; a
                     // last write at `at` or `last` leaves nothing before it to erase.
@@ -2562,6 +2614,7 @@ impl SoundApp {
         for (t, param, _, m) in points {
             let after = self.heard(*t, param, pos).saturating_add(1);
             if *m == M::Write {
+                self.hold_discrete(*t, param, after - 1);
                 if !written.contains(t) {
                     written.push(*t);
                 }

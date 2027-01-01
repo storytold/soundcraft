@@ -130,6 +130,86 @@ impl SoundApp {
         }
     }
 
+    /// A command that moves a plugin takes its automation lanes with it (`mix.insert_transfer`, `mix.insert_move`,
+    /// `mix.instrument_transfer`, unless it copies): a ride on that plugin ends here, at the playhead, before its lanes
+    /// leave the slot they are written in. Afterwards the pass could not find them to close, and the last value written
+    /// would go on to the next point of the lane in its new place. Call before the command runs.
+    pub(crate) fn end_rides_of_moved_plugins(&mut self, id: &str, params: &serde_json::Value) {
+        let copies = params.get("copy").and_then(serde_json::Value::as_bool) == Some(true);
+        // A slot is given as an index or a letter.
+        let slot = |key: &str| {
+            let v = params.get(key)?;
+            match v.as_u64() {
+                Some(n) => usize::try_from(n).ok(),
+                None => {
+                    let s = v.as_str()?.trim().to_ascii_lowercase();
+                    match s.as_bytes() {
+                        [c @ b'a'..=b'z'] => Some(usize::from(c - b'a')),
+                        _ => s.parse().ok(),
+                    }
+                }
+            }
+        };
+        let moved = self.engine.plugin_slots_moved(id, params);
+        let leaving: Vec<(TrackId, usize)> = match id {
+            // The plugin at each end moves to the other.
+            "mix.insert_move" => {
+                let (from, to) = (slot("from"), slot("to"));
+                moved.into_iter().filter(|(_, s)| Some(*s) == from || Some(*s) == to).collect()
+            }
+            // The source first; what it replaces loses its lanes with it, and is not moved.
+            "mix.insert_transfer" | "mix.instrument_transfer" if !copies => moved.into_iter().take(1).collect(),
+            _ => Vec::new(),
+        };
+        let at = self.engine.transport.position;
+        let rides: Vec<(TrackId, String)> =
+            self.touched_params.keys().filter(|(t, lane)| slot_of(lane).is_some_and(|s| leaving.contains(&(*t, s)))).cloned().collect();
+        for key in rides {
+            self.touched_params.remove(&key);
+            self.end_lane(&key, at);
+        }
+    }
+
+    /// After an Undo or a Redo: a plugin ride whose every segment went with it is over. Its latch, the glide back it was
+    /// waiting to write and the lane the pass was writing are let go, so the next write does not carry on as if the
+    /// ride were still in the song, with no pin to the curve before it (and, with a new step, no Redo). A ride with an
+    /// earlier segment still in the song goes on, as does a knob that is still held: it starts again from the curve as it
+    /// is now. What a replaced plugin had is left to [`Self::drop_replaced_params`].
+    pub(crate) fn end_undone_param_rides(&mut self) {
+        let pass = &self.write_pass;
+        let keys: Vec<(TrackId, String)> = self
+            .touched_params
+            .iter()
+            .filter(|(key, touch)| {
+                touch.latched || pass.writing.contains_key(*key) || pass.first.contains_key(*key) || pass.returning.iter().any(|r| r.0 == **key)
+            })
+            .map(|(key, _)| key.clone())
+            .filter(|key| self.rides_own_plugin(key))
+            .collect();
+        for key in keys {
+            let Some(param) = AutoParam::parse(&key.1) else { continue };
+            let pass = &mut self.write_pass;
+            let now = self.engine.session().track(key.0).and_then(|t| t.lane(&param)).map_or(&[][..], |l| &l.points);
+            let before = pass.writing.get(&key).or_else(|| pass.returning.iter().find(|r| r.0 == key).map(|r| &r.1));
+            // Everything the pass wrote is gone from the lane, or there is no ride in the pass to speak of.
+            let untouched = pass.first.get(&key).is_some_and(|lane| lane.points == now);
+            // Some of it is not: an earlier round of a loop, or a segment before a locate.
+            let ridden = pass.first.contains_key(&key) || before.is_some_and(|lane| lane.points != now);
+            if !untouched && ridden {
+                continue;
+            }
+            pass.writing.remove(&key);
+            pass.first.remove(&key);
+            pass.began.remove(&key);
+            pass.newest.remove(&key);
+            pass.returning.retain(|r| r.0 != key);
+            if let Some(touch) = self.touched_params.get_mut(&key).filter(|touch| !touch.held) {
+                touch.latched = false;
+                touch.fresh = false;
+            }
+        }
+    }
+
     /// Whether the slot of a plugin lane still has the plugin whose parameter was touched. True for any other lane.
     pub(super) fn rides_own_plugin(&self, key: &(TrackId, String)) -> bool {
         let Some(slot) = slot_of(&key.1) else { return true };
@@ -143,6 +223,14 @@ impl SoundApp {
         let AutoParam::Plugin { slot, param } = lane else { return None };
         let plugin = self.engine.session().track(t)?.plugin_at(*slot)?;
         plugin.params.get(param).copied().or_else(|| Some(soundcraft_dsp::plugin_info(&plugin.plugin)?.param(param)?.default))
+    }
+
+    /// Whether a lane is of a plugin parameter that is a switch or a list of choices, by the plugin's own description of
+    /// it. Its values are steps: the lane must not pass through those between two of them.
+    pub(super) fn is_discrete(&self, t: TrackId, lane: &str) -> bool {
+        let Some(AutoParam::Plugin { slot, param }) = soundcraft_model::parse_auto_param(lane) else { return false };
+        let info = self.engine.session().track(t).and_then(|track| track.plugin_at(slot)).and_then(|i| crate::mix_window::plugin_info(&i.plugin));
+        info.and_then(|info| info.param(&param)).is_some_and(|p| matches!(p.unit, soundcraft_dsp::Unit::Toggle | soundcraft_dsp::Unit::Choice))
     }
 
     /// The value the pass has for a plugin lane now.
@@ -194,6 +282,12 @@ impl SoundApp {
         for p in self.touched_params.values_mut() {
             (p.before, p.fresh, p.grabbed, p.latched, p.muted) = (p.value, false, false, false, false);
         }
+    }
+
+    /// Whether a plugin control was grabbed or moved since the pass last wrote, so that a pass ending now still has
+    /// its first point to write.
+    pub(crate) fn params_pending(&self) -> bool {
+        self.touched_params.values().any(|p| p.fresh && !p.muted)
     }
 
     /// Whether the pass wrote a plugin lane, so Stop has it to finish.
@@ -369,6 +463,115 @@ mod tests {
         assert_eq!(at(&app, kick, replaced - late + sec / 10), OLD, "nobody touched the new plugin");
     }
 
+    /// The first click of a pass, polled in the frame of Stop or before its first write step, is still written.
+    #[test]
+    fn a_first_click_followed_at_once_by_stop_is_written() {
+        for mode in ["touch", "latch"] {
+            for held in [false, true] {
+                let (mut app, kick, _) = playing(mode);
+                let before = lane(&app, kick, THRESHOLD);
+                turn(&mut app, kick, -20.0, held);
+                let end = stop(&mut app);
+                assert_ne!(lane(&app, kick, THRESHOLD), before, "{mode}, held {held}: the click wrote its point");
+                assert_eq!(at(&app, kick, end), -20.0, "{mode}, held {held}");
+                assert_eq!(at(&app, kick, end - 1), OLD, "{mode}, held {held}: the old curve up to it");
+                assert_eq!(at(&app, kick, end + 1), OLD, "{mode}, held {held}: and from it on");
+                assert!(!app.params_written() && app.touched_params.values().all(|p| !p.fresh), "{mode}: the pass is over");
+            }
+        }
+    }
+
+    /// One poll of a plugin's editor for a parameter of the plugin in `slot`.
+    fn turn_in(app: &mut SoundApp, t: TrackId, slot: usize, id: &str, value: f32, held: bool) {
+        app.note_editor_gestures(vec![(t, slot, ParamGesture { id: id.into(), value, before: None, held })]);
+        app.store_editor_changes(vec![(t, slot, id.into(), value)], Vec::new());
+    }
+
+    /// A list of choices and a switch have steps: a lane never plays a position between two of them, while a hand
+    /// sets them, or when it lets go in Touch.
+    #[test]
+    fn a_choice_or_switch_steps_and_never_passes_through_the_values_between() {
+        // The 7-band EQ's Low Cut Slope has four choices, its Low Cut is a switch.
+        for (id, from, to) in [("hpf_slope", 1.0, 3.0), ("hpf_slope", 3.0, 1.0), ("hpf_on", 0.0, 1.0)] {
+            for mode in ["touch", "latch", "write"] {
+                let (mut app, kick, sec) = playing(mode);
+                app.run("mix.insert", json!({"track": kick.0, "slot": 2, "plugin": "eq_7band", "params": {id: from}})).unwrap();
+                let lane_id = format!("plugin:c:{id}");
+                for at in [0, 16 * sec] {
+                    app.run("automation.set_point", json!({"track": kick.0, "param": lane_id, "at": at, "value": from})).unwrap();
+                }
+                let grabbed = app.engine.transport.position;
+                for _ in 0..3 {
+                    turn_in(&mut app, kick, 2, id, to, true);
+                    frames(&mut app, 4);
+                    turn_in(&mut app, kick, 2, id, from, true);
+                    frames(&mut app, 4);
+                }
+                turn_in(&mut app, kick, 2, id, to, true);
+                frames(&mut app, 4);
+                turn_in(&mut app, kick, 2, id, to, false);
+                frames(&mut app, 20);
+                let end = stop(&mut app);
+                let written = lane(&app, kick, &lane_id).unwrap();
+                let mut seen = Vec::new();
+                for pos in (grabbed - sec / 10..end + sec).step_by(11) {
+                    let v = written.value_at(pos, 0.0);
+                    assert!(v == from || v == to, "{id} {mode}: {v} at {} after the grab", pos - grabbed);
+                    seen.push(v);
+                }
+                assert!(seen.contains(&to) && seen.contains(&from), "{id} {mode}: both ends are played");
+            }
+        }
+    }
+
+    /// Undo takes the whole ride back: the knob writes nothing more of it, and the lane stays as it was before the
+    /// ride, with nothing of it left to recreate the first point or to cost the Redo.
+    #[test]
+    fn undoing_the_whole_ride_ends_it() {
+        for mode in ["touch", "latch", "write"] {
+            for empty in [false, true] {
+                let (mut app, kick, sec) = playing(mode);
+                if empty {
+                    app.run("automation.clear", json!({"track": kick.0, "param": THRESHOLD, "start": 0, "end": 40 * sec})).unwrap();
+                }
+                let before = lane(&app, kick, THRESHOLD);
+                turn(&mut app, kick, -20.0, true);
+                frames(&mut app, 10);
+                turn(&mut app, kick, -20.0, false);
+                frames(&mut app, 2);
+                assert_ne!(lane(&app, kick, THRESHOLD), before, "{mode}: there was a ride to take back");
+                app.run("edit.undo", json!({})).unwrap();
+                assert_eq!(lane(&app, kick, THRESHOLD), before, "{mode}, empty: {empty}");
+                frames(&mut app, 6);
+                assert_eq!(lane(&app, kick, THRESHOLD), before, "{mode}, empty: {empty}: nothing of the ride is written again");
+                stop(&mut app);
+                assert_eq!(lane(&app, kick, THRESHOLD), before, "{mode}, empty: {empty}: nor at Stop");
+                // A Write track's faders go on writing, which is a new step.
+                if mode != "write" {
+                    assert!(app.engine.can_redo(), "{mode}, empty: {empty}: Redo is still there");
+                    app.run("edit.redo", json!({})).unwrap();
+                    assert_ne!(lane(&app, kick, THRESHOLD), before, "{mode}, empty: {empty}: and brings the ride back");
+                }
+            }
+        }
+    }
+
+    /// Only the newest segment of a ride that a locate split is taken back: the earlier one stays, and the ride goes on.
+    #[test]
+    fn undoing_the_newest_segment_of_a_ride_leaves_it_going_on() {
+        let (mut app, kick, sec) = playing("latch");
+        turn(&mut app, kick, -20.0, true);
+        frames(&mut app, 10);
+        let first = app.engine.transport.position;
+        app.run("transport.locate", json!({"at": 3 * sec})).unwrap();
+        frames(&mut app, 10);
+        app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(at(&app, kick, first - sec / 20), -20.0, "the earlier segment stays");
+        assert!(app.touched_params[&(kick, THRESHOLD.to_string())].latched, "and the ride with it");
+        frames(&mut app, 6);
+        assert_eq!(at(&app, kick, app.engine.transport.position), -20.0, "it is written again");
+    }
+
     #[test]
     fn latch_and_write_go_on_from_the_first_move() {
         for mode in ["latch", "write"] {
@@ -541,6 +744,54 @@ mod tests {
         }
     }
 
+    /// A plugin moved while its knob is ridden takes its lane along: the ride is finished there, and what was written
+    /// last does not play on to the next point of the lane, or for the rest of the song.
+    #[test]
+    fn a_plugin_moved_during_its_ride_leaves_its_lane_finished() {
+        for mode in ["touch", "latch", "write"] {
+            for command in ["mix.insert_transfer", "mix.insert_move"] {
+                let (mut app, kick, sec) = playing(mode);
+                // Nothing after the ride to end it.
+                app.run("automation.clear", json!({"track": kick.0, "param": THRESHOLD, "start": 0, "end": 40 * sec})).unwrap();
+                turn(&mut app, kick, -20.0, true);
+                frames(&mut app, 10);
+                let params = if command == "mix.insert_move" {
+                    json!({"track": kick.0, "from": 1, "to": 3})
+                } else {
+                    json!({"track": kick.0, "slot": 1, "to_track": kick.0, "to_slot": 3})
+                };
+                app.run(command, params).unwrap();
+                let moved = app.engine.transport.position;
+                let now = app.engine.session().track(kick).unwrap().mixer.inserts[3].as_ref().map(|i| i.plugin.clone());
+                assert_eq!(now.as_deref(), Some("compressor"), "{mode}, {command}: it is in slot D now");
+                frames(&mut app, 10);
+                let end = stop(&mut app);
+                let there = |app: &SoundApp, pos| lane(app, kick, "plugin:d:threshold").unwrap().value_at(pos, f32::NAN);
+                assert_eq!(there(&app, moved - sec / 20), -20.0, "{mode}, {command}: the ride up to the move");
+                for pos in [moved + sec / 10, end, end + sec, 30 * sec] {
+                    assert_eq!(there(&app, pos), OLD, "{mode}, {command}: back on what it had, {} after the move", pos - moved);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_plugin_moved_to_a_track_during_its_ride_leaves_its_lane_finished() {
+        let (mut app, kick, sec) = playing("latch");
+        let snare = app.engine.session().track_by_name("Snare").unwrap().id;
+        app.run("mix.automation_mode", json!({"tracks": ["Snare"], "mode": "latch"})).unwrap();
+        app.run("automation.clear", json!({"track": kick.0, "param": THRESHOLD, "start": 0, "end": 40 * sec})).unwrap();
+        turn(&mut app, kick, -20.0, true);
+        frames(&mut app, 10);
+        app.run("mix.insert_transfer", json!({"track": kick.0, "slot": 1, "to_track": snare.0, "to_slot": 3})).unwrap();
+        let moved = app.engine.transport.position;
+        frames(&mut app, 10);
+        let end = stop(&mut app);
+        let there = |pos| lane(&app, snare, "plugin:d:threshold").unwrap().value_at(pos, f32::NAN);
+        assert_eq!(there(moved - sec / 20), -20.0);
+        assert_eq!((there(moved + sec), there(end + sec)), (OLD, OLD));
+    }
+
     /// An instrument on its own track in Touch, and its first knob: its id, its lane's id, its default
     /// and another value.
     fn synth(app: &mut SoundApp, name: &str) -> (TrackId, String, String, f32, f32) {
@@ -586,6 +837,24 @@ mod tests {
         frames(&mut app, 4);
         stop(&mut app);
         assert_eq!(lane(&app, t, &id), brought);
+    }
+
+    #[test]
+    fn an_instrument_moved_during_its_ride_leaves_its_lane_finished() {
+        let (mut app, _, sec) = playing("touch");
+        let (t, knob, id, default, moved_to) = synth(&mut app, "Synth");
+        let (other, ..) = synth(&mut app, "Other");
+        turn_synth(&mut app, t, &knob, moved_to, 10);
+        app.run("mix.instrument_transfer", json!({"track": t.0, "to_track": other.0})).unwrap();
+        let moved = app.engine.transport.position;
+        app.pointer_down = false;
+        frames(&mut app, 10);
+        let end = stop(&mut app);
+        let there = |pos| lane(&app, other, &id).unwrap().value_at(pos, f32::NAN);
+        assert_eq!(there(moved - sec / 20), moved_to, "the ride up to the move");
+        for pos in [moved + sec / 10, end, end + sec, 30 * sec] {
+            assert_eq!(there(pos), default, "back on what it had, {} after the move", pos - moved);
+        }
     }
 
     /// The plugin is replaced and the loop wraps, or the playhead is moved, before the pass writes again.
