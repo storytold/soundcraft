@@ -554,6 +554,7 @@ impl SoundApp {
             _ => None,
         };
         let light = theme::wants_light(self.ui.theme, os);
+        theme::dress_windows(ctx, self.ui.theme);
         let want = (light, theme::look_generation());
         if self.theme_applied != Some(want) || theme::is_light() != light {
             theme::apply(ctx, light);
