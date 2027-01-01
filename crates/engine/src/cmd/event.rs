@@ -645,14 +645,14 @@ fn transpose(e: &mut Engine, p: &Value) -> Result<Value> {
 
 /// Runs `f` on the notes of the clips that play, or with `indices` on those of `clip` that are named and play; `f` also
 /// gets the tick where the clip ends. The notes a trim hid past that end stay as they are. Polyphonic aftertouch goes
-/// with its note; `f` gets the controllers too when it works on a whole clip. The result gives a `note_map` for each MIDI
-/// clip and, with `indices`, the new index of every note named, as `midi.notes_move` does; an index past the last note
-/// is ignored, as there.
+/// with its note; `f` gets the controllers too when it works on a whole clip, with the first tick the clip no longer
+/// plays. The result gives a `note_map` for each MIDI clip and, with `indices`, the new index of every note named, as
+/// `midi.notes_move` does; an index past the last note is ignored, as there.
 fn note_op(
     e: &mut Engine,
     p: &Value,
     cmd: &str,
-    f: impl Fn(&mut [soundcraft_midi::Note], Option<&mut Vec<soundcraft_midi::CtrlEvent>>, i64),
+    f: impl Fn(&mut [soundcraft_midi::Note], Option<(&mut Vec<soundcraft_midi::CtrlEvent>, i64)>, i64),
 ) -> Result<Value> {
     let named = p.get("indices").map(|_| super::midi::note_set(p, cmd)).transpose()?;
     let clips = if named.is_some() { vec![clip_id(p, cmd)?] } else { clip_ids_param(e, cmd, p)? };
@@ -666,7 +666,10 @@ fn note_op(
         let before = seq.notes.clone();
         let takes = |i: usize, n: &soundcraft_midi::Note| named.as_ref().is_none_or(|named| named.contains(&i)) && clip.plays(n.start, &tempo, sr);
         let (at, mut picked): (Vec<usize>, Vec<_>) = before.iter().copied().enumerate().filter(|(i, n)| takes(*i, n)).unzip();
-        f(&mut picked, named.is_none().then_some(&mut seq.ctrls), clip.end_tick(&tempo, sr));
+        let end = clip.end_tick(&tempo, sr);
+        // A clip that ends inside a tick plays what is on that tick.
+        let silent = end.saturating_add(i64::from(clip.plays(end, &tempo, sr)));
+        f(&mut picked, named.is_none().then_some((&mut seq.ctrls, silent)), end);
         done += picked.len();
         for (i, n) in at.into_iter().zip(picked) {
             if let Some(slot) = seq.notes.get_mut(i) {
@@ -715,15 +718,15 @@ fn invert_pitches(e: &mut Engine, p: &Value) -> Result<Value> {
 
 /// Reverses the notes as they are heard: one held over the clip's `end` counts up to it, and is that long where it goes.
 /// The controllers of a whole clip are reversed over the time the notes cover.
-fn reverse_up_to(notes: &mut [soundcraft_midi::Note], ctrls: Option<&mut Vec<soundcraft_midi::CtrlEvent>>, end: i64) {
+fn reverse_up_to(notes: &mut [soundcraft_midi::Note], ctrls: Option<(&mut Vec<soundcraft_midi::CtrlEvent>, i64)>, end: i64) {
     let before = notes.to_vec();
     for n in notes.iter_mut().filter(|n| n.end() > end) {
         n.length = end.saturating_sub(n.start).max(1);
     }
-    if let Some(ctrls) = ctrls
+    if let Some((ctrls, silent)) = ctrls
         && let (Some(first), Some(last)) = (notes.iter().map(|n| n.start).min(), notes.iter().map(soundcraft_midi::Note::end).max())
     {
-        soundcraft_midi::ops::reverse_ctrls(ctrls, first..last, end);
+        soundcraft_midi::ops::reverse_ctrls(ctrls, first..last, silent);
     }
     soundcraft_midi::ops::reverse(notes);
     for (n, old) in notes.iter_mut().zip(&before) {
@@ -2069,6 +2072,10 @@ mod tests {
             assert_eq!(ctrls(&e), [pedal(0, 0), pedal(1440, 127), pedal(1919, 0), pedal(2400, 127)], "{notes:?}");
             assert!(e.undo());
             assert_eq!(ctrls(&e), before, "one Undo takes it back");
+            // A clip that ends inside a tick still plays what is on that tick.
+            e.execute("edit.trim_clip", &json!({"clip": clip, "end": 48_010})).unwrap();
+            e.execute("event.reverse_notes", &json!({"clips": [clip]})).unwrap();
+            assert!(ctrls(&e).contains(&pedal(1920, 0)), "{notes:?}: {:?}", ctrls(&e));
         }
     }
 

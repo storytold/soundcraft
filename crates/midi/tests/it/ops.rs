@@ -145,24 +145,32 @@ fn held(ctrls: &[CtrlEvent], like: &CtrlEvent, tick: i64) -> Option<i32> {
     lane.filter(|c| c.tick <= tick).max_by_key(|c| c.tick).map(|c| c.value)
 }
 
-/// A bank selects nothing until the program change after it, so it still comes first. The messages that set a registered
-/// parameter only work in their order, and All Notes Off is no value: they stay put.
+/// The patch that plays at `tick`: the last program change by then, in the bank selected when it came.
+fn patch(ctrls: &[CtrlEvent], tick: i64) -> Option<(i32, i32, i32)> {
+    let (mut bank, mut patch) = ([0, 0], None);
+    for c in ctrls.iter().filter(|c| c.tick <= tick) {
+        match c.kind {
+            CtrlKind::Cc(0) => bank[0] = c.value,
+            CtrlKind::Cc(32) => bank[1] = c.value,
+            CtrlKind::Program => patch = Some((bank[0], bank[1], c.value)),
+            _ => {}
+        }
+    }
+    patch
+}
+
+/// The messages that set a registered parameter only work in their order, and All Notes Off is no value: they stay put.
 #[test]
-fn reversed_controllers_keep_a_bank_before_its_program_and_leave_sequences_alone() {
-    use CtrlKind::{Cc, Program};
+fn reversing_controllers_leaves_parameter_messages_and_note_offs_alone() {
+    use CtrlKind::Cc;
     let stay = [ctrl(10, Cc(101), 0), ctrl(10, Cc(100), 0), ctrl(10, Cc(6), 12), ctrl(20, Cc(123), 0)];
-    let mut ctrls = vec![ctrl(0, Cc(0), 1), ctrl(0, Program, 5), ctrl(480, Program, 6), ctrl(960, Cc(0), 2), ctrl(960, Program, 7)];
+    let mut ctrls = vec![ctrl(0, Cc(64), 127), ctrl(480, Cc(64), 0)];
     ctrls.extend(stay);
     reverse_ctrls(&mut ctrls, 0..1920, 3840);
     ctrls.sort_by_key(|c| c.tick);
-    let (stayed, patches): (Vec<_>, Vec<_>) = ctrls.iter().copied().partition(|c| stay.contains(c));
+    let (pedal, stayed): (Vec<_>, Vec<_>) = ctrls.iter().copied().partition(|c| c.kind == Cc(64));
     assert_eq!(stayed, stay);
-    let mut bank = None;
-    let mut heard = Vec::new();
-    for c in patches.iter().filter(|c| c.tick < 1920) {
-        if c.kind == Program { heard.push((bank, c.value)) } else { bank = Some(c.value) }
-    }
-    assert_eq!(heard, [(Some(2), 7), (Some(1), 6), (Some(1), 5)], "{patches:?}");
+    assert_ne!(pedal, [ctrl(0, Cc(64), 127), ctrl(480, Cc(64), 0)], "the pedal is reversed");
 }
 
 #[test]
@@ -220,6 +228,25 @@ proptest! {
                 let from = if (start..end).contains(&tick) { start + end - 1 - tick } else { tick };
                 prop_assert_eq!(held(&after, lane, tick), held(&before, lane, from), "{:?} at {}: {:?} became {:?}", lane, tick, before, after);
             }
+        }
+    }
+
+    /// The same for the patch, however far a bank select is ahead of its program change, whatever is on one tick and
+    /// whichever bank waits for a program change after the span.
+    #[test]
+    fn reversed_program_changes_keep_their_banks(moves in proptest::collection::vec((0i64..40, 0u8..3, 0i32..3), 0..16)) {
+        use CtrlKind::{Cc, Program};
+        let kinds = [Cc(0), Cc(32), Program];
+        let moved = moves.into_iter().map(|(tick, kind, value)| ctrl(tick, kinds[usize::from(kind)], value));
+        let mut before: Vec<_> = [ctrl(0, Cc(0), 1), ctrl(0, Program, 1)].into_iter().chain(moved).collect();
+        before.sort_by_key(|c| c.tick);
+        let (start, end) = (10, 30);
+        let mut after = before.clone();
+        reverse_ctrls(&mut after, start..end, 40);
+        after.sort_by_key(|c| c.tick);
+        for tick in 0..40 {
+            let from = if (start..end).contains(&tick) { start + end - 1 - tick } else { tick };
+            prop_assert_eq!(patch(&after, tick), patch(&before, from), "at {}: {:?} became {:?}", tick, before, after);
         }
     }
 

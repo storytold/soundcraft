@@ -144,67 +144,133 @@ pub fn reverse(notes: &mut [Note]) {
 
 /// The lane `kind` belongs to when controllers are reversed in time, `None` for what stays put: polyphonic aftertouch
 /// goes with its note, data entry and parameter selection (CC 6, 38, 96 to 101) only mean something in their order, and
-/// the channel mode messages (CC 120 and up) hold no value.
+/// the channel mode messages (CC 120 and up) hold no value. Bank select and program change are one lane, the patch.
 fn reversed_lane(kind: CtrlKind) -> Option<u8> {
     match kind {
         CtrlKind::Cc(6 | 38 | 96..=101 | 120..) | CtrlKind::PolyPressure(_) => None,
+        CtrlKind::Cc(0 | 32) | CtrlKind::Program => Some(PATCH),
         CtrlKind::Cc(n) => Some(n),
         CtrlKind::PitchBend => Some(128),
         CtrlKind::ChannelPressure => Some(129),
-        CtrlKind::Program => Some(130),
     }
 }
 
+const PATCH: u8 = 130;
+
+/// The values of a lane in `span`, each from its tick up to the next one's, played backwards: where each begins now. The
+/// value before the span, when there is one in `steps` (in tick order), goes to the end; otherwise the first one in the
+/// span lasts until there. At `back` the lane gets the last value again, unless it has it. Empty when nothing in the span
+/// sets a value.
+fn backwards<T: Copy + PartialEq>(steps: &[(i64, T)], span: &std::ops::Range<i64>, back: i64) -> Vec<(i64, T)> {
+    let before = steps.iter().rev().find(|(tick, _)| *tick < span.start).map(|(_, value)| *value);
+    let mut inside: Vec<(i64, T)> = Vec::new();
+    for step in steps.iter().filter(|(tick, _)| span.contains(tick)) {
+        // Of the events on one tick only the last one's value is held.
+        match inside.last_mut().filter(|held| held.0 == step.0) {
+            Some(held) => *held = *step,
+            None => inside.push(*step),
+        }
+    }
+    let (Some(&(first, mut left)), Some(&(_, last))) = (inside.first(), inside.last()) else { return Vec::new() };
+    let mirrored = |tick: i64| span.start.saturating_add(span.end.saturating_sub(tick));
+    // Each value begins where the one after it did, and the last one at the start.
+    let mut end = span.end;
+    let mut reversed = Vec::with_capacity(inside.len() + 2);
+    for (tick, value) in inside.into_iter().rev() {
+        reversed.push((mirrored(end), value));
+        end = tick;
+    }
+    if let Some(before) = before.filter(|_| first > span.start) {
+        reversed.push((mirrored(first), before));
+        left = before;
+    }
+    if left != last && back > span.start {
+        reversed.push((back, last));
+    }
+    reversed
+}
+
+/// [`backwards`] for the patch of one channel, whose bank selects and program changes are `events` in tick order. A bank
+/// only counts from the next program change on, so each patch is written out as both, together. Without a program change
+/// in the span nothing sounds different there and the banks stay: `None`.
+fn patches_backwards(events: &[CtrlEvent], span: &std::ops::Range<i64>, back: i64) -> Option<Vec<CtrlEvent>> {
+    const BANKS: [u8; 2] = [0, 32];
+    let mut bank = [None; 2];
+    let mut steps = Vec::new();
+    for c in events.iter().filter(|c| c.tick < span.end) {
+        match BANKS.iter().position(|n| c.kind == CtrlKind::Cc(*n)) {
+            Some(part) => bank.iter_mut().skip(part).take(1).for_each(|b| *b = Some(c.value)),
+            None => steps.push((c.tick, (bank, c.value))),
+        }
+    }
+    let channel = events.first()?.channel;
+    let patches = backwards(&steps, span, back);
+    let selected = patches.last()?.1.0;
+    let mut reversed = Vec::new();
+    // A part of the bank that only some patches select is 0 for the others, as it is when nothing selects one.
+    let used = [0, 1].map(|part| bank.get(part).is_some_and(Option::is_some));
+    let select = |tick: i64, bank: [Option<i32>; 2]| {
+        let parts = BANKS.into_iter().zip(bank).zip(used).filter(|(_, used)| *used);
+        parts.map(move |((n, value), _)| CtrlEvent { tick, channel, kind: CtrlKind::Cc(n), value: value.unwrap_or(0) })
+    };
+    for (tick, (bank, value)) in patches {
+        reversed.extend(select(tick, bank));
+        reversed.push(CtrlEvent { tick, channel, kind: CtrlKind::Program, value });
+    }
+    // A bank that waits for a program change after the span.
+    if bank != selected {
+        reversed.extend(select(back, bank));
+    }
+    Some(reversed)
+}
+
 /// Plays each controller lane (one controller on one channel) backwards within `span`, the ticks its notes cover, in a
-/// clip that plays up to the tick `end`. An event holds its value up to the next one, so the values keep the time they
+/// clip that plays the ticks before `end`. An event holds its value up to the next one, so the values keep the time they
 /// are held for. A lane with no event before the span keeps its first value until the span ends, as the one before that
 /// is not known. After the span, or on the last tick the clip plays, each lane gets back the value it had there: what
 /// follows sounds as before, and no pedal stays down.
 ///
-/// The events keep the places of `ctrls` they take up between them and new ones go to the end: sort by tick afterwards.
+/// The events of polyphonic aftertouch keep their order, and the new events come before the others of their tick: sort by
+/// tick (stably) afterwards.
 pub fn reverse_ctrls(ctrls: &mut Vec<CtrlEvent>, span: std::ops::Range<i64>, end: i64) {
     let mut lanes = std::collections::BTreeMap::<(u8, u8), Vec<CtrlEvent>>::new();
-    let mut places = Vec::new();
-    for (i, c) in ctrls.iter().enumerate().filter(|(_, c)| span.contains(&c.tick)) {
+    for c in ctrls.iter().filter(|c| c.tick >= 0 || span.contains(&c.tick)) {
         if let Some(lane) = reversed_lane(c.kind) {
             lanes.entry((c.channel, lane)).or_default().push(*c);
-            places.push(i);
         }
     }
-    let mirrored = |tick: i64| span.start.saturating_add(span.end.saturating_sub(tick));
     let back = span.end.min(end.saturating_sub(1));
-    let mut reversed = Vec::with_capacity(places.len());
-    for (key, mut lane) in lanes {
-        lane.sort_by_key(|c| c.tick);
-        let others = || ctrls.iter().filter(|c| reversed_lane(c.kind).map(|lane| (c.channel, lane)) == Some(key));
-        let (Some(first), Some(last)) = (lane.first().copied(), lane.last().copied()) else { continue };
-        // Each value begins where the one after it did, and the last one at the start.
-        let mut ends = span.end;
-        for c in lane.iter().rev() {
-            reversed.push(CtrlEvent { tick: mirrored(ends), ..*c });
-            ends = c.tick;
+    let mut reversed = Vec::new();
+    lanes.retain(|(channel, lane), events| {
+        events.sort_by_key(|c| c.tick);
+        if *lane == PATCH {
+            return patches_backwards(events, &span, back).map(|patches| reversed.extend(patches)).is_some();
         }
-        let mut left = first.value;
-        if first.tick > span.start
-            && let Some(before) = others().filter(|c| (0..span.start).contains(&c.tick)).max_by_key(|c| c.tick)
-        {
-            reversed.push(CtrlEvent { tick: mirrored(first.tick), ..*before });
-            left = before.value;
-        }
-        let follows = span.end < end && others().any(|c| c.tick == span.end);
-        if left != last.value && !follows && back > span.start {
-            reversed.push(CtrlEvent { tick: back, ..last });
-        }
+        let Some(kind) = events.first().map(|c| c.kind) else { return false };
+        let steps: Vec<_> = events.iter().map(|c| (c.tick, c.value)).collect();
+        let values = backwards(&steps, &span, back);
+        // The value the lane gets back is not needed where an event sets the next one.
+        let follows = back == span.end && steps.iter().any(|(tick, _)| *tick == back);
+        let channel = *channel;
+        reversed.extend(values.into_iter().filter(|(tick, _)| !follows || *tick < back).map(|(tick, value)| CtrlEvent {
+            tick,
+            channel,
+            kind,
+            value,
+        }));
+        true
+    });
+    let moves = |c: &CtrlEvent| span.contains(&c.tick) && reversed_lane(c.kind).is_some_and(|lane| lanes.contains_key(&(c.channel, lane)));
+    // Values that are the same backwards leave the list as it is.
+    let sorted = |mut events: Vec<CtrlEvent>| {
+        events.sort_by_key(|c| (c.channel, reversed_lane(c.kind), c.tick));
+        events
+    };
+    if sorted(reversed.clone()) == sorted(ctrls.iter().copied().filter(|c| moves(c)).collect()) {
+        return;
     }
-    // A bank goes before the program change that selects from it.
-    reversed.sort_by_key(|c| (c.tick, !matches!(c.kind, CtrlKind::Cc(0 | 32))));
-    let mut reversed = reversed.into_iter();
-    for (i, c) in places.into_iter().zip(reversed.by_ref()) {
-        if let Some(place) = ctrls.get_mut(i) {
-            *place = c;
-        }
-    }
-    ctrls.extend(reversed);
+    reversed.extend(ctrls.iter().filter(|c| !moves(c)));
+    *ctrls = reversed;
 }
 
 /// Mirrors the pitches between the highest and the lowest: those two swap and the rest follow,
