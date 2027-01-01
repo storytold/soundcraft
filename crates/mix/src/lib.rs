@@ -93,6 +93,7 @@ pub use path_pdc::PreparedPathPdc;
 mod priority;
 mod routing;
 mod send_automation;
+mod settled;
 pub use send_automation::PreparedSendSession;
 #[cfg(not(target_arch = "wasm32"))]
 mod stream;
@@ -149,6 +150,7 @@ use routing::{FolderSolo, active_vca, any_solo, processing_order, solo_muted_tra
 pub use routing::{
     can_play_bus, feeds_itself, hears_audio_input, midi_output_muted, plays_its_bus, plays_live_input, reads_bus, returns_behind, solo_mutes,
 };
+pub use settled::{LiveValues, SETTLED_FLAG, note_settled, settled_flag, settled_flags, settled_values};
 pub use stream::disk_trouble;
 pub use stream::playback_reading;
 #[cfg(not(target_arch = "wasm32"))]
@@ -708,6 +710,17 @@ impl MixEngine {
         self.synced = (usize::MAX, usize::MAX, usize::MAX);
     }
 
+    /// Sends a plugin its own value of a parameter the session no longer stores. A plugin whose
+    /// window shares its values with this instance can have one that was set and undone before the
+    /// next block, so no session this engine rendered held it. Does not allocate.
+    pub fn give_own(&mut self, track: TrackId, slot: usize, id: &str) {
+        let Some(strip) = self.strips.get_mut(&track) else { return };
+        let live = if slot == INSTRUMENT_SLOT { strip.instrument.as_mut() } else { strip.plugins.get_mut(slot).and_then(Option::as_mut) };
+        if let Some(live) = live {
+            strip::give_own(live, id);
+        }
+    }
+
     /// Sends the value `s` stores for a parameter to its plugin again in the next block. A plugin that
     /// changed it by itself may not have it any more, though the session didn't change. Does not
     /// allocate.
@@ -1142,6 +1155,7 @@ impl MixEngine {
             mb,
             external: self.external,
             offline: self.offline,
+            session: s,
             adopt: &mut self.adopt,
             unload: &self.unload,
             retired: &mut self.retired,

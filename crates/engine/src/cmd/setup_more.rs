@@ -998,6 +998,7 @@ fn import_session_data_here(e: &mut Engine, p: &Value) -> Result<Value> {
     for mut tr in picked {
         let donor_id = std::mem::replace(&mut tr.id, TrackId(s.alloc()));
         s.edit.values.extend(midi_settings_of_copy(&other.edit, donor_id, tr.id, rate));
+        s.edit.flags.extend(soundcraft_mix::settled_flags(&other, donor_id));
         s.edit.flags.extend(super::key_names::key_names_of_copy(&other.edit, donor_id, tr.id));
         // The MIDI output lives in the donor's edit flags under its track id, not in the track.
         let midi_output = soundcraft_model::MidiOutput::of(&other.edit, donor_id);
@@ -1102,6 +1103,7 @@ fn import_session_data_here(e: &mut Engine, p: &Value) -> Result<Value> {
     }
     import_groups(s, &other, links.iter().zip(&out).map(|((donor, ..), id)| (donor.0, *id)));
     s.edit.selected_tracks = out.clone();
+    e.new_plugin_instances(&out);
     Ok(json!({"tracks": out, "sources": map.len() + movies.len(), "missing": missing}))
 }
 

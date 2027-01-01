@@ -381,6 +381,7 @@ pub fn render_with_cancel(s: &Session, p: &Plan, canceled: impl Fn() -> bool) ->
         mb: BLOCK,
         external: false,
         offline: true,
+        session: s,
         unload: &[],
         offered: &mut super::parts::Offered::default(),
         adopt: &mut adopt,
