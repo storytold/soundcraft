@@ -97,6 +97,13 @@ impl DisplayPalette {
         (self.ink_on(ink, fill), fill)
     }
 
+    /// Decorative rules follow the display tint while keeping their original visual weight.
+    pub(crate) fn detail(self, color: Color32) -> Color32 {
+        let adjusted = Self { lightness: 0, contrast: 0, ..self }.color(color);
+        // A restrained response keeps rules distinct from the foreground and the display edge.
+        adjusted.lerp_to_gamma(self.color(color), 0.25)
+    }
+
     /// Use a real surface colour when a display shares a surface with regular controls.
     pub(crate) fn ink_on(self, ink: Color32, fill: Color32) -> Color32 {
         if self == Self::default() {
@@ -109,7 +116,10 @@ impl DisplayPalette {
         let contrast = f32::from(self.contrast.clamp(-100, 100)) / 100.0;
         let target = if contrast < 0.0 { fill } else { limit };
         let adjusted = ink.lerp_to_gamma(target, contrast.abs());
-        crate::waveform_appearance::ensure_contrast(adjusted, fill)
+        let correction = self.hue.unsigned_abs() as f32 / 180.0;
+        let correction =
+            correction.max(f32::from(self.saturation.unsigned_abs().max(self.lightness.unsigned_abs()).max(self.contrast.unsigned_abs())) / 100.0);
+        adjusted.lerp_to_gamma(crate::waveform_appearance::ensure_contrast(adjusted, fill), (correction * 8.0).min(1.0))
     }
 
     fn from_legacy(base: Color32, tint: [u8; 3]) -> Self {

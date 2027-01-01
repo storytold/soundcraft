@@ -65,8 +65,8 @@ fn group_readout_tokens(palette: DisplayPalette) -> Tokens {
     t.toolbar_group = fill;
     t.group_text = ink;
     t.group_label = palette.ink_on(t.group_label, fill);
-    t.counter_rule = palette.ink_on(t.counter_rule, fill);
-    t.group_border = palette.ink_on(t.group_border, fill);
+    t.counter_rule = palette.detail(t.counter_rule);
+    t.group_border = palette.detail(t.group_border);
     t
 }
 

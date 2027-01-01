@@ -447,7 +447,7 @@ fn name_plate(app: &mut SoundApp, ui: &mut Ui, track: &Track, head: Rect, cells:
         (false, true) => t.text_dim,
         _ => name_color,
     };
-    let name_color = if !selected && app.surface_brightness().tcp != 0 {
+    let name_color = if !selected && !bar && app.surface_brightness().tcp != 0 {
         let background = if track.is_folder() { shade(head_bg, FOLDER_TAB_LIGHTEN) } else { head_bg };
         crate::waveform_appearance::ensure_contrast(name_color, background)
     } else {

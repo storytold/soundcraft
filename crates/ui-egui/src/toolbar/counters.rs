@@ -28,8 +28,8 @@ fn counter_tokens(app: &SoundApp) -> Tokens {
     let palette = app.ui.theme_adjustments.toolbar_palette();
     (t.counter_text, t.counter_bg) = palette.pair(t.counter_text, t.counter_bg);
     t.counter_label = palette.ink_on(t.counter_label, t.counter_bg);
-    t.counter_rule = palette.ink_on(t.counter_rule, t.counter_bg);
-    t.counter_border = palette.ink_on(t.counter_border, t.counter_bg);
+    t.counter_rule = palette.detail(t.counter_rule);
+    t.counter_border = palette.detail(t.counter_border);
     t
 }
 

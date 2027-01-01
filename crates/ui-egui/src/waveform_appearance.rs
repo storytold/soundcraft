@@ -600,6 +600,11 @@ impl ClipColors {
         Stroke::new(self.border_width, rgb(self.border_color).gamma_multiply(f32::from(self.border_opacity) / 100.0))
     }
 
+    pub(crate) fn minimum_contrast(&self) -> bool {
+        self.minimum_contrast
+    }
+
+    #[cfg(test)]
     pub(crate) fn wave(&self, original: Color32, clip_color: [u8; 3], body: Color32, backdrop: Color32) -> Color32 {
         let wave = self.raw_wave(original, clip_color);
         if self.minimum_contrast { ensure_contrast(wave, composite(body, backdrop)) } else { wave }
@@ -735,7 +740,7 @@ pub(crate) fn wave_with_polarity(wave: Color32, background: Color32, light_ink: 
     mix_to_contrast(wave, target, |ink| polarity_contrast(relative_luminance(ink), luminance, light_ink))
 }
 
-/// Keep the selected clip's waveform polarity across track colors. If even black or white would be
+/// Keep the waveform polarity across track colors. If even black or white would be
 /// unreadable, move the clip fill just enough to make room for that polarity.
 pub(crate) fn clip_with_wave_polarity(body: Color32, wave: Color32, backdrop: Color32, light_ink: bool) -> (Color32, Color32) {
     let ink_limit = if light_ink { 1.0 } else { 0.0 };

@@ -678,22 +678,16 @@ pub(super) fn draw_clip(cl: &ClipLane<'_>, clip: &Clip, cut: ClipCut, dim: bool,
                 let mix = f32::from(strength) / 100.0;
                 body = values.clip(false).body(normal_body).lerp_to_gamma(body, mix);
             }
-            let fixed_polarity = light_inversion || (selected && (!clip.muted || strength < 100 || wave_tint > 0.0));
-            wave = if light_inversion || clip.muted {
-                colors.preset_wave(wave)
-            } else if fixed_polarity || wave_tint > 0.0 {
-                colors.raw_wave(wave, color)
-            } else {
-                colors.wave(wave, color, body, backdrop)
-            };
+            let selection_polarity = selected && (!clip.muted || strength < 100 || wave_tint > 0.0);
+            let fixed_polarity = light_inversion || selection_polarity || colors.minimum_contrast();
+            let light_ink = if light_inversion { selected } else { !selected && !crate::theme::is_light() };
+            wave = if light_inversion || clip.muted { colors.preset_wave(wave) } else { colors.raw_wave(wave, color) };
             if wave_tint > 0.0 {
                 let mix = if clip.muted { wave_tint * 0.35 } else { wave_tint };
                 wave = wave.lerp_to_gamma(crate::theme::rgb(color), mix);
             }
             if fixed_polarity {
-                (body, wave) = crate::waveform_appearance::clip_with_wave_polarity(body, wave, backdrop, light_inversion && selected);
-            } else if wave_tint > 0.0 {
-                wave = crate::waveform_appearance::ensure_contrast(wave, crate::theme::composite(body, backdrop));
+                (body, wave) = crate::waveform_appearance::clip_with_wave_polarity(body, wave, backdrop, light_ink);
             }
             (body, wave, if !greyed && appearance.is_some() { colors.border() } else { outline })
         } else {
