@@ -238,6 +238,7 @@ const DIALOG_COMMANDS: &[&str] = &[
     "track.playlist_delete_unused",
     "markers.add",
     "track.new",
+    "track.duplicate",
     "track.batch_rename",
     "file.bounce_mix",
     "session.new",
