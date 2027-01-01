@@ -6,6 +6,7 @@
 
 use crate::midi::{MidiFeed, MidiInputs, MidiPort};
 use crate::midi_pass::{self, PassTake};
+use crate::record::Recorder;
 use crate::{AudioConfig, OutputTrouble, Player};
 use serde_json::{Value, json};
 use soundcraft_engine::cmd::{bad, position_param};
@@ -14,6 +15,8 @@ use soundcraft_time::{Range, Samples};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::time::{Duration, Instant};
+
+pub mod audio;
 
 /// The longest a command plays or records.
 const MAX_SECONDS: f64 = 86_400.0;
@@ -79,6 +82,7 @@ pub struct Devices {
     disabled: Vec<String>,
     open_midi: Box<dyn Fn(Vec<String>) -> MidiInputs>,
     open_output: fn(&Engine) -> Player,
+    open_input: Box<dyn Fn() -> Result<Recorder, String>>,
     stop: StopSwitch,
     /// The most `seconds` a command takes.
     longest: f64,
@@ -112,7 +116,14 @@ struct Ran {
 impl Devices {
     /// Devices whose MIDI inputs are opened by `open` (given the names switched off).
     pub fn with_midi(open: impl Fn(Vec<String>) -> MidiInputs + 'static) -> Devices {
-        Devices { disabled: Vec::new(), open_midi: Box::new(open), open_output: default_output, stop: StopSwitch::default(), longest: MAX_SECONDS }
+        Devices {
+            disabled: Vec::new(),
+            open_midi: Box::new(open),
+            open_output: default_output,
+            open_input: Box::new(Recorder::open),
+            stop: StopSwitch::default(),
+            longest: MAX_SECONDS,
+        }
     }
 
     /// Devices whose commands `stop` ends.
@@ -204,12 +215,10 @@ impl Devices {
         let seconds = seconds(id, p, self.longest)?;
         let refused = |why: &str| Err(EngineError::Disabled(id.into(), why.into()));
         if e.session().tracks.iter().any(|t| t.mixer.record_arm && !t.inactive && t.kind == soundcraft_model::TrackKind::Audio) {
-            return refused(
-                "an audio track is record-enabled, and recording audio needs the open SoundCraft window: without it only MIDI and instrument tracks record",
-            );
+            return audio::record(self, e, id, seconds);
         }
         if !soundcraft_engine::io::records_midi(e) {
-            return refused("no MIDI or instrument track is record-enabled (`mix.record_arm`)");
+            return refused("no audio, MIDI or instrument track is record-enabled (`mix.record_arm`)");
         }
         let _running = self.stop.start();
         let mut inputs = (self.open_midi)(self.disabled.clone());
@@ -460,16 +469,32 @@ mod tests {
 
     #[test]
     fn a_loop_goes_round_and_keeps_every_round() {
-        let (mut e, mut d) = keyboard(|feed| {
+        // The third note ends the recording: on a busy machine a fixed time would end it before that.
+        let stop = StopSwitch::default();
+        let press = stop.clone();
+        let (mut e, d) = keyboard(move |feed| {
+            // The output can open late too: the first note waits until the pass runs.
+            while feed.pass_start().is_none() || feed.begin_pending() {
+                std::thread::sleep(Duration::from_millis(1));
+            }
             for _ in 0..3 {
                 one_note(Arc::clone(&feed));
             }
+            assert!(press.stop());
         });
+        let mut d = d.stopped_by(stop);
         e.execute("options.loop_record", &json!({"value": true})).unwrap();
         e.execute("edit.select", &json!({"start": 0, "end": 28_800})).unwrap();
-        let r = d.execute(&mut e, "transport.record", &json!({"seconds": 1.7})).unwrap().unwrap();
-        assert!(notes(&e).len() >= 3, "{r}");
+        let r = d.execute(&mut e, "transport.record", &json!({"seconds": 60})).unwrap().unwrap();
+        assert!(notes(&e).len() >= 3, "{r}: {:?}", notes(&e));
         assert_eq!(e.session().tracks[0].clips()[0].range().end, 28_800);
+        // Its `seconds` end a loop too.
+        let r = keyboard(|_| {}).1.execute(&mut e, "transport.record", &json!({"seconds": 0.1})).unwrap().unwrap();
+        let problems = r["problems"].to_string();
+        // (not because the output never started, or failed)
+        for other in ["did not start", "stopped", "disconnected", "reopened"] {
+            assert!(!problems.contains(other), "{r}");
+        }
     }
 
     #[test]
@@ -493,7 +518,7 @@ mod tests {
         }
         e.execute("track.new", &json!({"name": "Voice", "kind": "audio", "format": "mono"})).unwrap();
         e.execute("mix.record_arm", &json!({"track": "Voice", "value": true})).unwrap();
-        assert!(record(&mut e, json!({"seconds": 1})).contains("audio track"));
+        assert!(record(&mut e, json!({"seconds": 1})).contains("audio and MIDI tracks"));
         let short = keyboard(|_| {}).1.at_most(5.0).execute(&mut e, "transport.record", &json!({"seconds": 6}));
         assert!(short.unwrap().unwrap_err().to_string().contains("at most 5"));
         assert!(record(&mut Engine::default(), json!({"seconds": 1})).contains("record-enabled"));
@@ -609,6 +634,12 @@ mod tests {
         assert!(r["problems"].to_string().contains("no ALSA sequencer"), "{r}");
     }
 
+    /// Whether the audio thread answers for `pass`. On a busy computer it can start late, so this
+    /// waits up to ten seconds, where Stop gives up after a tenth of one.
+    fn answers(feed: &MidiFeed, pass: u64) -> bool {
+        (0..100).any(|_| midi_pass::await_captured(feed, pass))
+    }
+
     #[test]
     fn notes_played_before_the_transport_starts_go_to_the_start_of_the_take() {
         let (mut e, _) = keyboard(|_| {});
@@ -625,11 +656,14 @@ mod tests {
         feed.receive(0, &[0x90, 60, 100]);
         feed.receive(0, &[0x80, 60, 0]);
         player.play(start, Some(end), None);
-        std::thread::sleep(Duration::from_millis(500));
+        let asked = Instant::now();
+        while player.position() == start && asked.elapsed() < START_LIMIT {
+            std::thread::sleep(TICK);
+        }
         player.stop();
         let ended = feed.end_pass();
         player.end_recording(ended);
-        assert!(midi_pass::await_captured(&feed, ended));
+        assert!(answers(&feed, ended));
         let (range, kind) = midi_pass::midi_take_span(None, Some(Range::new(start, end)), start, end, midi_pass::stopped(&feed, ended));
         let (made, _, _) = take.finish(&mut e, &feed, range, Some(end), kind, false);
         assert_eq!(made.clips.len(), 1);
@@ -647,7 +681,7 @@ mod tests {
         feed.receive(0, &[0x80, 60, 0]);
         let ended = feed.end_pass();
         player.end_recording(ended);
-        assert!(midi_pass::await_captured(&feed, ended));
+        assert!(answers(&feed, ended));
         assert!(feed.stopped_before_it_ran());
         let (made, _, _) = take.finish(&mut e, &feed, Range::new(start, end), Some(end), soundcraft_engine::io::MidiPass::Linear, false);
         assert!(made.clips.is_empty());

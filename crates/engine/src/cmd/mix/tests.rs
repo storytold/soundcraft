@@ -3775,6 +3775,21 @@ fn a_mono_aux_becomes_stereo_with_a_mono_in_stereo_out_plugin() {
     assert_eq!((format(&e, other), &r["widened"]), (ChannelFormat::Stereo, &json!(true)), "one dragged onto a mono aux too");
 }
 
+/// The IR Reverb is a reverb like the others: on a mono aux a room recorded in stereo comes out in stereo.
+#[test]
+fn a_mono_aux_becomes_stereo_with_the_ir_reverb() {
+    let mut e = Engine::new(Session::default());
+    let aux = e.session_mut().add_track(TrackKind::Aux, ChannelFormat::Mono, Some("Verb"));
+    let audio = e.session_mut().add_track(TrackKind::Audio, ChannelFormat::Mono, Some("Vox"));
+    let format = |e: &Engine, t: TrackId| e.session().track(t).unwrap().format;
+    let r = e.execute("mix.insert", &json!({"track": aux, "slot": 0, "plugin": "ir_reverb"})).unwrap();
+    assert_eq!((format(&e, aux), &r["widened"]), (ChannelFormat::Stereo, &json!(true)));
+    assert!(e.undo());
+    assert_eq!(format(&e, aux), ChannelFormat::Mono, "one undo takes back the width too");
+    let r = e.execute("mix.insert", &json!({"track": audio, "slot": 0, "plugin": "ir_reverb"})).unwrap();
+    assert_eq!((format(&e, audio), &r["widened"]), (ChannelFormat::Mono, &json!(false)), "an audio track keeps its width");
+}
+
 /// Making a mono aux stereo makes its other plugins again from their stored state, so a host must hear of them first.
 #[test]
 fn widening_a_mono_aux_names_the_plugins_made_again() {

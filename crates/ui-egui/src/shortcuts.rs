@@ -297,7 +297,7 @@ fn keys_from_tool_windows_id() -> egui::Id {
 /// the window's controls run, as [`handle`] asks. A text field or a menu there keeps every key, any other focused
 /// control the keys it acts on itself ([`passes_focus`]); Escape closes the window and Tab moves the focus in it.
 pub(crate) fn leave_keys_to_session(ctx: &egui::Context) {
-    if text_has_keyboard(ctx) || egui::Popup::is_any_open(ctx) {
+    if text_has_keyboard(ctx) || crate::framework::any_popup_open(ctx) {
         return;
     }
     let focused = crate::framework::widget_has_keyboard(ctx);
@@ -419,7 +419,7 @@ pub fn handle(app: &mut SoundApp, ctx: &egui::Context) {
     // Cmd and Ctrl are separate keys only on macOS (asked at runtime so the web build in a Mac browser agrees).
     let mac = ctx.os() == egui::os::OperatingSystem::Mac;
     let windows = ctx.os() == egui::os::OperatingSystem::Windows;
-    let popup_open = egui::Popup::is_any_open(ctx);
+    let popup_open = crate::framework::any_popup_open(ctx);
     // Read here, not while the input is changed below, which holds the context.
     let text = text_has_keyboard(ctx);
     if transport {

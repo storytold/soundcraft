@@ -2,7 +2,8 @@ use super::automation::{FaderEnd, Level, SendEnd, apply_gain, fader_ramp, transp
 use super::clips::{ClipFx, clip_fx_params, render_clip, within_lookahead};
 use super::instances::{INSTRUMENT_SLOT, PluginFailures, PreparedInstance, create_instance_for, has_state, is_third_party, made_outside};
 use super::live_midi::{AUDITION_QUIET_SECS, AUDITION_RING_CAP_SECS, AUDITION_TAIL_SECS, Audition, LiveMidi, LiveNotes, MidiPorts, midi_thru};
-use super::midi::{ChaseEvent, chase_controllers, chase_scratch, schedule_notes};
+use super::meter::{InsertLevels, InsertReadings, insert_peaks};
+use super::midi::{ChaseEvent, ClipNotes, chase_controllers, chase_scratch, schedule_notes};
 use super::pan::{PanSpec, apply_matrix_span, build_matrix};
 use super::param_steps::{run_plugin, step_at};
 use super::parts::Offered;
@@ -283,6 +284,11 @@ impl PluginSlot {
         plays
     }
 
+    /// Whether Bypass alone keeps the plugin from playing: the sound goes past it.
+    pub(crate) fn is_bypassed(&self, ins: &soundcraft_model::Insert) -> bool {
+        ins.bypass && ins.active && !self.failed
+    }
+
     /// The plugin, and what the slot kept next to it. Frees nothing.
     fn take_apart(self) -> (Box<dyn Plugin>, SlotRoom) {
         let PluginSlot { id, plugin, applied, params, lanes, holds, by_id, impulse, .. } = self;
@@ -324,7 +330,7 @@ pub(crate) struct Strip {
     /// Preallocated scratch for controller chase.
     chase_events: Vec<ChaseEvent>,
     /// MIDI notes currently sounding on the instrument (channel and pitch), for note-offs at stops/seek.
-    pub(crate) held: [u128; 16],
+    pub(crate) held: ClipNotes,
     /// Notes held by live MIDI input.
     pub(crate) live: LiveNotes,
     /// The instrument's next block starts somewhere new: send it the controllers in effect there.
@@ -343,7 +349,9 @@ pub(crate) struct Strip {
     pub(crate) input_level: [f32; MAX_CHANNELS],
     /// Reads the track's lanes at the time of the sound its fader gets in this block.
     pub(crate) clock: Clock,
-    pub(crate) gr: f32,
+    pub(crate) readings: InsertReadings,
+    /// The inserts whose level is measured before and after them, one bit per slot ([`MixEngine::watch_inserts`]).
+    pub(crate) watched: u32,
     /// The level the faders ended the previous block on, so a fader move between blocks ramps
     /// across the next block instead of stepping. `None` before the first block.
     pub(crate) fader_db: Option<FaderEnd>,
@@ -883,7 +891,7 @@ impl Strip {
             p.plugin.reset();
         }
         self.clip_fx.values_mut().for_each(ClipFx::reset);
-        self.held.fill(0);
+        self.held.clear();
         self.live.clear();
         self.chase = true;
     }
@@ -1027,7 +1035,7 @@ impl Strip {
             sample: None,
             sample_source: None,
             chase_events: chase_scratch(),
-            held: [0; 16],
+            held: ClipNotes::new(),
             live: LiveNotes::default(),
             chase: true,
             restore_controllers: false,
@@ -1038,7 +1046,8 @@ impl Strip {
             direct_monitor: false,
             input_level: [0.0; MAX_CHANNELS],
             clock: Clock::from(0),
-            gr: 0.0,
+            readings: InsertReadings::default(),
+            watched: 0,
             fader_db: None,
             send_faders: [None; SEND_SLOTS],
             clip_fx: HashMap::new(),
@@ -1118,6 +1127,7 @@ impl Strip {
         let planar = [&self.buf, &self.pre, &self.clipbuf, &self.outbuf, &self.listen_buf, &self.steps].into_iter().chain(lines);
         let slots = self.plugins.iter().flatten().chain(&self.instrument);
         let mut out = vec![place(&self.scratch), place(&self.plugins)];
+        out.extend(self.held.places());
         out.extend(planar.flat_map(|b| std::iter::once(place(b)).chain(b.iter().map(place))));
         out.extend(slots.flat_map(|p| [place(&p.applied), place(&p.lanes), place(&p.holds)]));
         out
@@ -1452,14 +1462,14 @@ fn render_instrument(s: &Session, t: &Track, strip: &mut Strip, live: &LiveInput
             // Stopped: the clips are silent, only live MIDI input plays. Playback that ran to its
             // end left the clips' notes without their note-offs: end them here, except a pitch a
             // live key still holds.
-            for (channel, notes) in strip.held.iter_mut().enumerate() {
-                let notes = std::mem::take(notes);
+            for (channel, notes) in strip.held.held().iter().enumerate() {
                 for note in (0..128u8).filter(|note| notes & (1u128 << note) != 0) {
                     if channel != 0 || !strip.live.holds(note) {
                         inst.plugin.note_off_channel(0, channel as u8, note);
                     }
                 }
             }
+            strip.held.clear();
             // The clips' sustain pedal goes up too (its own pedal-up will not be played), or the
             // instrument would hold those notes for good. Live input keeps its pedal in
             // `strip.live`, not on the instrument, so keys held live are not released by this.
@@ -1472,7 +1482,7 @@ fn render_instrument(s: &Session, t: &Track, strip: &mut Strip, live: &LiveInput
                 }
             }
         }
-        let first_channel_notes = strip.held.first().copied().unwrap_or(0);
+        let first_channel_notes = strip.held.held().first().copied().unwrap_or(0);
         strip.live.set_clip_notes((0..128u8).filter(|note| first_channel_notes & (1u128 << note) != 0));
         if midi_thru(t) {
             strip.live.play(t, inst.plugin.as_mut(), live.midi, live.ports, frames);
@@ -1608,33 +1618,43 @@ pub(crate) fn loudest(buf: &[Vec<f32>], frames: usize) -> f32 {
     buf.iter().flat_map(|c| c.iter().take(frames)).fold(0.0f32, |m, x| m.max(x.abs()))
 }
 
-/// Run the active inserts in order; records their latency and the first gain reduction.
+/// Whether bit `slot` of a strip's `watched` is set.
+pub(crate) fn is_watched(watched: u32, slot: usize) -> bool {
+    u32::try_from(slot).ok().and_then(|slot| watched.checked_shr(slot)).is_some_and(|bits| bits & 1 == 1)
+}
+
+/// Run the active inserts in order; records their latency, gain reduction and watched levels.
 fn run_inserts(t: &Track, strip: &mut Strip, blk: Block, transport: &Transport, input_age: SignalAge) {
     let frames = blk.frames;
-    let mut gr = 0.0f32;
+    let mut readings = InsertReadings::default();
     let inst_latency = strip.instrument.as_ref().filter(|i| !i.failed).map_or(0, |i| i.plugin.latency());
     let mut latency = inst_latency;
     let mut send_age = input_age.delayed(inst_latency);
     for (i, ins) in t.mixer.inserts.iter().enumerate() {
         let (Some(ins), Some(Some(slot))) = (ins, strip.plugins.get_mut(i)) else { continue };
         if !slot.plays(ins) {
+            if is_watched(strip.watched, i) && slot.is_bypassed(ins) {
+                readings.note_passed(i, insert_peaks(&strip.buf, frames));
+            }
             continue;
         }
         let clock = blk.clock(send_age);
         apply_params(slot, ins, t, i, clock.at(0));
         slot.plugin.set_transport(transport);
+        let before = is_watched(strip.watched, i).then(|| insert_peaks(&strip.buf, frames));
         let ran = run_plugin(slot, ins, t, i, (clock, frames, transport.playing), &mut strip.buf, &mut strip.steps);
         if contain_failure(slot, &mut strip.buf, frames) {
             strip.failures.record(i);
             continue;
         }
+        if let (Some(before), Some(levels)) = (before, readings.levels.get_mut(i)) {
+            *levels = InsertLevels { before, after: insert_peaks(&strip.buf, frames) };
+        }
         latency = latency.saturating_add(ran.latency);
         send_age = send_age.delayed(ran.latency);
-        if gr == 0.0 {
-            gr = ran.gain_reduction_db;
-        }
+        readings.note_reduction(i, ran.gain_reduction_db);
     }
-    strip.gr = gr;
+    strip.readings = readings;
     strip.latency = latency.min(MAX_LATENCY);
     strip.input_age = input_age;
     strip.send_pre_age = send_age;
@@ -1782,7 +1802,7 @@ pub(crate) fn process_strip(s: &Session, t: &Track, strip: &mut Strip, busses: &
         }
         strip.clip_fx.values_mut().for_each(ClipFx::end_block);
         monitor_input(t, strip, live, frames);
-        strip.gr = 0.0;
+        strip.readings = InsertReadings::default();
         strip.listening = false;
         strip.heard = 0..0;
         note_insert_latency(t, strip, blk, SignalAge::Known(0));
@@ -1909,7 +1929,7 @@ fn play_frozen(t: &Track, strip: &mut Strip, pos: Samples, frames: usize) {
     }
     strip.listening = false;
     strip.heard = 0..0;
-    strip.gr = 0.0;
+    strip.readings = InsertReadings::default();
     strip.latency = 0;
     strip.input_age = strip.frozen_age.delayed(late);
     strip.send_pre_age = strip.input_age;

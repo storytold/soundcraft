@@ -683,7 +683,9 @@ impl GuiLink {
     /// The plugin is called without the lock, and may run a nested event loop (a dialog it opens)
     /// that closes the editor, drops the instance or gets here again: the first two wait until this
     /// returns, and a nested `idle` only hands over the edits.
-    pub fn idle(&self) -> Vec<(u32, f64)> {
+    ///
+    /// `plugin` is the name a crash in it is noted under.
+    pub fn idle(&self, plugin: &str) -> Vec<(u32, f64)> {
         if !on_main_thread() {
             return Vec::new();
         }
@@ -695,7 +697,7 @@ impl GuiLink {
             g.idling = true;
             g.calls += 1;
             drop(g);
-            self.serve();
+            self.serve(plugin);
             let mut g = self.lock();
             g.idling = false;
             self.call_returned(g);
@@ -710,7 +712,8 @@ impl GuiLink {
 
     /// The calls of one `idle`, which counts them as one in `calls`. What each needs is read under
     /// the lock just before it, as the call before may have closed the editor or dropped the instance.
-    fn serve(&self) {
+    /// A crash in one is noted under `name`.
+    fn serve(&self, name: &str) {
         let (plugin, ports, latency) = {
             let g = self.lock();
             (g.plugin, g.ports, g.latency)
@@ -718,6 +721,7 @@ impl GuiLink {
         if self.host.callback.swap(false, Ordering::Relaxed) {
             // SAFETY: `plugin` is valid while the call is counted; we copy its vtable struct.
             if let Some(f) = unsafe { (*plugin).on_main_thread } {
+                let _activity = note(crate::FORMAT, name, Action::Callback);
                 // SAFETY: live plugin, main thread, requested via `request_callback`.
                 unsafe { f(plugin) };
             }
@@ -729,7 +733,7 @@ impl GuiLink {
         // main thread.
         unsafe { super::activation::service_restart(plugin, ports, latency, &self.host) };
         #[cfg(all(unix, not(target_os = "macos")))]
-        self.dispatch(plugin);
+        self.dispatch(plugin, name);
         self.apply_requested_size(plugin);
         let mut g = self.lock();
         if !g.created || g.closing {
@@ -944,15 +948,19 @@ impl GuiLink {
     /// `calls`). One unregistered earlier in the same pass is skipped, and so is the rest once the
     /// instance was dropped.
     #[cfg(all(unix, not(target_os = "macos")))]
-    fn dispatch(&self, plugin: *const clap_plugin) {
+    fn dispatch(&self, plugin: *const clap_plugin, name: &str) {
         let rl = &self.host.run_loop;
-        let (timer, fd) = {
+        let (timer, fd, created) = {
             let g = self.lock();
             // SAFETY: null or the plugin's static extension vtables, valid while the plugin exists.
-            unsafe { (g.timer.as_ref().and_then(|t| t.on_timer), g.fd.as_ref().and_then(|f| f.on_fd)) }
+            unsafe { (g.timer.as_ref().and_then(|t| t.on_timer), g.fd.as_ref().and_then(|f| f.on_fd), g.created) }
         };
+        // With its window open these mostly drive the window, which opens only when somebody opens it.
+        let activity = |due: bool| (due && !created).then(|| note(crate::FORMAT, name, Action::Callback));
         if let Some(on_fd) = fd {
-            for (d, flags) in rl.ready() {
+            let ready = rl.ready();
+            let _activity = activity(!ready.is_empty());
+            for (d, flags) in ready {
                 if rl.has_fd(d) && self.alive() {
                     // SAFETY: live plugin, main thread, a descriptor it registered.
                     unsafe { on_fd(plugin, d, flags) };
@@ -960,7 +968,9 @@ impl GuiLink {
             }
         }
         if let Some(on_timer) = timer {
-            for id in rl.due(std::time::Instant::now()) {
+            let due = rl.due(std::time::Instant::now());
+            let _activity = activity(!due.is_empty());
+            for id in due {
                 if rl.has_timer(id) && self.alive() {
                     // SAFETY: live plugin, main thread, a timer it registered.
                     unsafe { on_timer(plugin, id) };
@@ -1034,7 +1044,7 @@ mod tests {
             // The drop let go of the link's lock and waits for the sizer's, which this thread holds.
             let _ = reached.recv();
             link.close();
-            let _ = link.idle();
+            let _ = link.idle("Fake");
         }
         true
     }
@@ -1156,7 +1166,7 @@ mod tests {
             let shot = link.capture_with(|_| {
                 assert!(link.busy(), "a plugin let go of on another thread would be destroyed while its window is drawn");
                 link.close();
-                let _ = link.idle();
+                let _ = link.idle("Fake");
                 assert!(!link.is_open(), "a closed editor still reads as open");
                 assert_eq!(PORTABLE_DESTROYS.load(Ordering::Relaxed), 0, "the GUI was destroyed while its window was drawn");
                 Ok((1, 1, vec![0; 4]))
@@ -1164,7 +1174,7 @@ mod tests {
             assert!(shot.is_err(), "a capture of a window closed meanwhile returned a picture");
             assert_eq!(PORTABLE_DESTROYS.load(Ordering::Relaxed), 1, "the deferred close never destroyed the GUI");
             assert!(link.lock().window.is_none(), "the host window outlived the close");
-            let _ = link.idle();
+            let _ = link.idle("Fake");
             assert_eq!(PORTABLE_DESTROYS.load(Ordering::Relaxed), 1, "the GUI was destroyed twice");
         })
         .unwrap();
@@ -1290,12 +1300,12 @@ mod tests {
                 let (nested, seen) = (link.clone(), found.clone());
                 NESTED.set(Some(Box::new(move || {
                     nested.close();
-                    let _ = nested.idle();
+                    let _ = nested.idle("Fake");
                     let waits = nested.leave_until_returned();
                     *seen.lock().unwrap_or_else(PoisonError::into_inner) =
                         Found { ran: true, destroys: NESTED_DESTROYS.get(), open: nested.is_open(), destroyed: !waits };
                 })));
-                let _ = link.idle();
+                let _ = link.idle("Fake");
                 link.service_window_with(|_| {
                     if name == "the window's messages" {
                         run_nested();
@@ -1400,7 +1410,7 @@ mod tests {
                 NESTED.set(Some(Box::new(move || {
                     let again = nested.open("plugin", "again").is_ok();
                     nested.close();
-                    let _ = nested.idle();
+                    let _ = nested.idle("Fake");
                     let waits = nested.leave_until_returned() && nested.busy();
                     *seen.lock().unwrap_or_else(PoisonError::into_inner) = Some((again, nested.is_open(), waits, NESTED_DESTROYS.get()));
                 })));
@@ -1457,11 +1467,11 @@ mod tests {
                 ("open, on screen", true, |l| assert!(l.open("plugin", "editor").is_ok())),
                 ("a show it asked for", false, |l| {
                     l.host.gui_show.store(true, Ordering::Relaxed);
-                    let _ = l.idle();
+                    let _ = l.idle("Fake");
                 }),
                 ("a hide it asked for", true, |l| {
                     l.host.gui_hide.store(true, Ordering::Relaxed);
-                    let _ = l.idle();
+                    let _ = l.idle("Fake");
                 }),
             ];
             for (name, visible, step) in steps {
@@ -1477,14 +1487,14 @@ mod tests {
                 let (nested, seen) = (link.clone(), ran.clone());
                 NESTED.set(Some(Box::new(move || {
                     nested.host.gui_show.store(true, Ordering::Relaxed);
-                    let _ = nested.idle();
+                    let _ = nested.idle("Fake");
                     let _ = nested.open("plugin", "again");
                     seen.store(1, Ordering::Relaxed);
                 })));
                 step(&link);
                 NESTED.set(None);
                 assert_eq!(ran.load(Ordering::Relaxed), 1, "{name}: the plugin wasn't called");
-                let _ = link.idle();
+                let _ = link.idle("Fake");
                 assert_eq!(SHOWN.get().1, 1, "{name}: `show` calls at once");
                 assert_eq!(link.is_open(), SHOWN.get().0 == 1, "{name}: whether it is on screen");
                 assert!(!link.lock().opening && !link.busy(), "{name}: still opening");
@@ -1577,7 +1587,7 @@ mod tests {
             let (nested, seen) = (link.clone(), found.clone());
             NESTED.set(Some(Box::new(move || {
                 nested.close();
-                let _ = nested.idle();
+                let _ = nested.idle("Fake");
                 let opened = nested.open("plugin", "again").is_ok();
                 let waits = nested.leave_until_returned();
                 *seen.lock().unwrap_or_else(PoisonError::into_inner) = Some((opened, waits));
@@ -1646,7 +1656,7 @@ mod tests {
             );
             assert!(!link.lock().alive, "the drop never killed the link");
             assert!(link.lock().window.is_none(), "the host window outlived the close");
-            let _ = link.idle();
+            let _ = link.idle("Fake");
             assert_eq!(AWAITED_DESTROYS.load(Ordering::Relaxed), 1, "the GUI wasn't destroyed exactly once");
         })
         .unwrap();
@@ -1714,7 +1724,7 @@ mod tests {
         {
             DRAWS.fetch_add(1, Ordering::Relaxed);
             link.close();
-            let _ = link.idle();
+            let _ = link.idle("Fake");
         }
         // SAFETY: default handling of a message for the window it was sent to.
         unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
@@ -1820,9 +1830,9 @@ mod tests {
                 sizer.user_resized(500.0, 350.0, |_, _| {});
                 assert_eq!(DESTROYS_IN_ADJUST.load(Ordering::Relaxed), 0, "the GUI was destroyed under adjust_size");
                 assert!(!link.is_open(), "a closed editor still reads as open");
-                link.idle();
+                link.idle("Fake");
                 assert_eq!(DESTROYS.load(Ordering::Relaxed), 1, "the deferred close never destroyed the GUI");
-                link.idle();
+                link.idle("Fake");
                 assert_eq!(DESTROYS.load(Ordering::Relaxed), 1, "the GUI was destroyed twice");
             })
             .expect("spawn")

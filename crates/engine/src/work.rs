@@ -6,16 +6,20 @@
 //! Until that moment the session is untouched, so a cancel, an error or a crash leaves it as it was.
 
 use crate::dirty::same_document;
+use crate::hosted::{self, Ask, HostedRender};
 use crate::{Clipboard, Engine, EngineError, Result, find_command, io, panic_message};
 use serde_json::Value;
 use soundcraft_dsp::follow::Follow;
 use soundcraft_model::{AutoParam, AutomationLane, Session, Track, TrackId};
 use std::sync::Arc;
+use std::sync::mpsc::Sender;
 
 /// The commands that can run this way. They only change the document and the
 /// clipboard.
-const COMMANDS: [&str; 7] = [
+const COMMANDS: [&str; 9] = [
     "audiosuite.process",
+    "clip.effects_render",
+    "clip.gain_render",
     "edit.consolidate",
     "edit.copy_audio_as_midi",
     "edit.separate_at_transients",
@@ -39,6 +43,9 @@ pub struct Work {
     /// name of one they use.
     kept: Vec<Arc<Session>>,
     follow: Arc<Follow>,
+    /// Whether it plays a track through a hosted plugin, and who renders that.
+    hosted: bool,
+    asks: Option<Sender<Ask>>,
 }
 
 /// Which command ran, and on what.
@@ -87,16 +94,30 @@ impl Work {
         Arc::clone(&self.follow)
     }
 
+    /// What renders its hosted plugins, for this thread to [step](HostedRender::step) while the command
+    /// runs on another. Dropping it stops the command. `None` when it has no such plugins.
+    pub fn hosted(&mut self) -> Option<HostedRender> {
+        self.hosted.then(|| {
+            let (asks, render) = hosted::pair();
+            self.asks = Some(asks);
+            render
+        })
+    }
+
     /// Runs the command. Slow: call it off the UI thread, with the automation roots of whoever
     /// asked for it in force.
     pub fn run(self) -> Result<Done> {
-        let Work { call, path, kept, follow } = self;
+        let Work { call, path, kept, follow, hosted, asks } = self;
+        if hosted && asks.is_none() {
+            return Err(EngineError::Unsupported("hosted plugins run only on the thread that made them".into()));
+        }
         let spec = find_command(&call.id).ok_or_else(|| EngineError::UnknownCommand(call.id.clone()))?;
         let mut e = Engine { path, kept_elsewhere: kept, ..Engine::default() };
         e.doc = Arc::clone(&call.start);
         e.saved = Arc::clone(&call.start);
         let mark = io::begin_rendered();
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| follow.watch(|| (spec.run)(&mut e, &call.params))));
+        let result =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| follow.watch(|| hosted::asking(asks, || (spec.run)(&mut e, &call.params)))));
         let files = io::take_rendered(mark);
         let value = match result {
             Ok(Ok(value)) if !follow.is_cancelled() => value,
@@ -106,6 +127,8 @@ impl Work {
                 drop(files);
                 return Err(match other {
                     Ok(Ok(_)) => EngineError::Io("cancelled".into()),
+                    // (from the thread that renders its hosted plugins)
+                    Ok(Err(EngineError::Internal(_, why))) => EngineError::Internal(call.id, why),
                     Ok(Err(err)) => err,
                     Err(p) => EngineError::Internal(call.id, panic_message(&*p)),
                 });
@@ -152,9 +175,7 @@ impl Engine {
             return Err(EngineError::Unsupported(format!("`{id}` can't run in the background")));
         }
         self.check_available(spec, params)?;
-        if id == "track.commit" && crate::cmd::track::commit_runs_hosted_plugins(self, params) {
-            return Err(EngineError::Unsupported("hosted plugins run only on the thread that made them".into()));
-        }
+        let hosted = id == "track.commit" && crate::cmd::track::commit_runs_hosted_plugins(self, params);
         let copied = match id {
             "track.commit" | "track.split_into_mono" => {
                 Copied { tracks: crate::cmd::tracks_required(self, id, params)?, with_plugins: id == "track.commit" }
@@ -166,6 +187,8 @@ impl Engine {
             path: self.path.clone(),
             kept: self.kept_doc_arcs().map(Arc::clone).collect(),
             follow: Arc::default(),
+            hosted,
+            asks: None,
         })
     }
 

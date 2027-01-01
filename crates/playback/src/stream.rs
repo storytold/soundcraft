@@ -420,6 +420,7 @@ where
             if devices::stream_lost(&e) {
                 lost.output_latency.lose();
             }
+            lost.probe.interrupt(devices::stream_lost(&e) || crate::latency::rerouted(&e));
             note_reroute(&lost, &e);
             if crate::latency::rerouted(&e) {
                 moved_by.store(true, std::sync::atomic::Ordering::Relaxed);

@@ -5,6 +5,7 @@ use super::{CommandSpec, bad, clip_ids_param, has_selection, str_param};
 use super::more_util::{render_stretched, replace_clip};
 use crate::{Engine, Result, cmd};
 use serde_json::{Value, json};
+use soundcraft_dsp::follow::part;
 use soundcraft_midi::Note;
 use soundcraft_model::{Clip, ClipContent, ClipId, Session, TrackId};
 use soundcraft_time::{Range, Samples};
@@ -132,7 +133,7 @@ fn longer(s: &Session, a: &Clip, b: &Clip) -> f64 {
 /// Whether `a` and `b`, which follow each other, are copies of the same material.
 fn same_material(s: &Session, clips: &[Clip], a: &Clip, b: &Clip) -> bool {
     let same_loop = a.loop_id.is_some() && a.loop_id == b.loop_id;
-    if same_loop && (split_by_notes(clips, a) || split_by_notes(clips, b)) {
+    if same_loop && (split_by_notes(s, clips, a) || split_by_notes(s, clips, b)) {
         return false;
     }
     match a.length.abs_diff(b.length) {
@@ -199,21 +200,38 @@ fn places_in(whole: &[Note], part: &[Note]) -> Vec<i64> {
 }
 
 /// Whether MIDI clip `c` is a piece of a split copy by its notes: a clip of the loop has those of `c` and of the clip that
-/// touches it, one behind the other. A whole copy never is one, since its notes are in no other copy twice. This holds at any
-/// tempo, also when it changed after the split.
-fn split_by_notes(clips: &[Clip], c: &Clip) -> bool {
+/// touches it, one behind the other. This holds at any tempo, also when it changed after the split. A clip that got the notes
+/// of its copies a second time has them like that too, but those copies are the same and as long as it is.
+fn split_by_notes(s: &Session, clips: &[Clip], c: &Clip) -> bool {
     fn notes(c: &Clip) -> &[Note] {
         if let ClipContent::Midi { sequence } = &c.content { &sequence.notes } else { &[] }
     }
     let in_loop = |x: &&Clip| x.loop_id.is_some() && x.loop_id == c.loop_id && x.id != c.id;
+    // In a loop whose clips are all equally long, one with some of the notes of another in their places was only edited.
+    let equally_long = clips.iter().filter(in_loop).all(|x| x.length.abs_diff(c.length) <= 2 && (size(s, x) - size(s, c)).abs() < ROUNDED_TICKS);
     clips.iter().filter(in_loop).filter(|x| x.end() == c.start || x.start == c.end()).any(|x| {
-        let (first, second) = if x.start < c.start { (notes(x), notes(c)) } else { (notes(c), notes(x)) };
+        let (one, two) = if x.start < c.start { (x, c) } else { (c, x) };
+        let (first, second) = (notes(one), notes(two));
+        // The two are whole copies when they are as long as `w` in beats. Pieces can be that too, when the tempo changed after
+        // the split: then `second` starts in `w` where `first` ends, or is half of `w` behind it and `w` is longer in samples.
+        let whole_copies = |w: &Clip, behind: i64| {
+            let as_long = |p: &Clip| (size(s, p) - size(s, w)).abs() < ROUNDED_TICKS;
+            let at_end = (behind as f64 - size(s, one)).abs() <= 1.0;
+            let half = (2.0 * behind as f64 - size(s, w)).abs() <= 2.0 && (one.length != w.length || two.length != w.length);
+            same_content(one, two) && as_long(one) && as_long(two) && !at_end && !half
+        };
         clips.iter().filter(in_loop).filter(|w| w.id != x.id && notes(w).len() >= first.len() + second.len()).any(|w| {
             let behind = places_in(notes(w), second);
+            if equally_long && behind.first() == Some(&0) {
+                return false;
+            }
+            let mut behind = behind.into_iter();
             match first.iter().map(|n| n.start).max() {
-                Some(last) => places_in(notes(w), first).first().is_some_and(|from| behind.iter().any(|by| *by > from.saturating_add(last))),
+                Some(last) => places_in(notes(w), first)
+                    .first()
+                    .is_some_and(|from| behind.any(|by| by > from.saturating_add(last) && !whole_copies(w, by - from))),
                 // Nothing plays in the first piece: the second one's notes come later in the whole copy.
-                None => behind.first().is_some_and(|by| *by > 0),
+                None => behind.next().is_some_and(|by| by > 0),
             }
         })
     })
@@ -284,7 +302,7 @@ fn cut_short(s: &Session, clips: &[Clip], full: &Clip, short: &Clip) -> bool {
         && full.loop_id == short.loop_id
         && longer(s, full, short) > 0.0
         && !clips.iter().any(|x| x.loop_id == short.loop_id && x.start == short.end())
-        && !split_by_notes(clips, full)
+        && !split_by_notes(s, clips, full)
         && (whole_copy() || same_content(full, short))
 }
 
@@ -365,6 +383,7 @@ fn unloop(e: &mut Engine, p: &Value) -> Result<Value> {
     if affected == 0 {
         return Err(bad(id, "the selection is not a looped clip"));
     }
+    crate::edit::forget_performances(s, &gone);
     s.edit.selected_clips.retain(|c| !gone.contains(c));
     Ok(json!({"copies": affected, "removed": remove}))
 }
@@ -405,9 +424,10 @@ fn effects_bypass(e: &mut Engine, p: &Value) -> Result<Value> {
 
 fn effects_render(e: &mut Engine, p: &Value) -> Result<Value> {
     let ids = clip_ids_param(e, "clip.effects_render", p)?;
+    let all = ids.len().max(1) as f32;
     let mut n = 0;
-    for id in &ids {
-        if crate::io::render_clip_gain(e, "clip.effects_render", *id, true)? {
+    for (i, id) in ids.iter().enumerate() {
+        if part(i as f32 / all, (i + 1) as f32 / all, || crate::io::render_clip_gain(e, "clip.effects_render", *id, true))? {
             n += 1;
         }
         let s = e.session_mut();
