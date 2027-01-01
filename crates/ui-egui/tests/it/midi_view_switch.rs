@@ -8,7 +8,8 @@ use egui_kittest::{
     kittest::{NodeT, Queryable},
 };
 use serde_json::json;
-use soundcraft_engine::cmd::MidiEditorView;
+use soundcraft_engine::cmd::{MidiEditorView, fret_pitch};
+use soundcraft_model::{ClipContent, ClipId};
 use soundcraft_ui_egui::{Services, SoundApp};
 
 fn harness() -> Harness<'static, SoundApp> {
@@ -100,4 +101,83 @@ fn a_refused_choice_is_announced_every_time() {
 fn live_node(h: &Harness<'_, SoundApp>) -> String {
     let node = h.query_all_by_role(Role::Label).find(|n| n.accesskit_node().live() == Live::Polite).expect("the editor's live region");
     format!("{:?}", node.accesskit_node().id())
+}
+
+/// The pitch and start of each note of `clip`, in order.
+fn notes(h: &Harness<'_, SoundApp>, clip: u64) -> Vec<(u8, i64)> {
+    match h.state().engine.session().find_clip(ClipId(clip)).map(|(_, c)| &c.content) {
+        Some(ClipContent::Midi { sequence }) => sequence.notes.iter().map(|n| (n.pitch, n.start)).collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// Shows the view named `name` with its button in the header.
+fn show(h: &mut Harness<'_, SoundApp>, name: &str) {
+    h.get_by_role_and_label(Role::RadioButton, name).click();
+    h.run_steps(3);
+}
+
+/// The button for `fret` on string 6. Its label says "written" when the clip has a note there.
+fn fret<'a>(h: &'a Harness<'_, SoundApp>, fret: u8) -> egui_kittest::Node<'a> {
+    let (end, more) = (format!("fret {fret}"), format!("fret {fret},"));
+    h.query_all_by_role(Role::Button)
+        .find(|n| n.accesskit_node().label().is_some_and(|l| l.contains("string 6 ") && (l.ends_with(&end) || l.contains(&more))))
+        .unwrap_or_else(|| panic!("no fret {fret} on string 6"))
+}
+
+fn written(node: &egui_kittest::Node<'_>) -> bool {
+    node.accesskit_node().label().is_some_and(|l| l.contains("written"))
+}
+
+/// The step grid's cell for `step` in the row of `pitch`. A row can name a drum before its note.
+fn cell<'a>(h: &'a Harness<'_, SoundApp>, pitch: u8, step: usize) -> egui_kittest::Node<'a> {
+    let end = format!("({}), step {step}", soundcraft_midi::note_name(pitch));
+    h.query_all_by_role(Role::Cell).find(|n| n.accesskit_node().label().is_some_and(|l| l.ends_with(&end))).unwrap_or_else(|| panic!("no cell {end}"))
+}
+
+/// The three views are three ways to look at one clip: a note written in one is there in the others, and
+/// can be changed there.
+#[test]
+fn a_note_written_in_one_view_shows_and_changes_in_the_others() {
+    let mut h = harness();
+    let clip = h.state_mut().run("midi.new_clip", json!({"track": "Keys", "start": 0, "length": 192_000})).unwrap()["clip"].as_u64().unwrap();
+    h.state_mut().run("edit.select", json!({"clips": [clip]})).unwrap();
+    h.state_mut().run("transport.locate", json!({"at": 0})).unwrap();
+    h.run_steps(3);
+
+    // The fretboard writes the open string.
+    show(&mut h, FRETS);
+    assert!(!written(&fret(&h, 0)), "the clip starts empty");
+    fret(&h, 0).click();
+    h.run_steps(3);
+    let open = fret_pitch(6, 0).unwrap();
+    assert_eq!(notes(&h, clip), [(open, 0)]);
+
+    // The step grid shows it and adds another on the same row.
+    show(&mut h, STEPS);
+    assert_eq!(cell(&h, open, 1).accesskit_node().toggled(), Some(Toggled::True), "the fretboard's note");
+    assert_eq!(cell(&h, open, 5).accesskit_node().toggled(), Some(Toggled::False));
+    // The row can be scrolled out below, behind the velocity lane.
+    cell(&h, open, 5).scroll_to_me();
+    h.run_steps(3);
+    cell(&h, open, 5).click();
+    h.run_steps(3);
+    let both = notes(&h, clip);
+    assert!(both.len() == 2 && both.iter().all(|n| n.0 == open), "{both:?}");
+
+    // The piano roll edits both: up a semitone.
+    show(&mut h, PIANO);
+    let body = h.ctx.data(|d| d.get_temp::<egui::Rect>(egui::Id::unique("soundcraft-midi-body"))).unwrap();
+    h.hover_at(body.center());
+    h.run_steps(2);
+    h.key_press_modifiers(Modifiers::COMMAND, Key::A);
+    h.run_steps(2);
+    press(&mut h, Key::ArrowUp);
+    let moved: Vec<_> = both.iter().map(|&(pitch, start)| (pitch + 1, start)).collect();
+    assert_eq!(notes(&h, clip), moved);
+
+    // And the fretboard shows the change, in the same clip.
+    show(&mut h, FRETS);
+    assert!(written(&fret(&h, 1)) && !written(&fret(&h, 0)), "the notes are one fret up");
+    assert_eq!(soundcraft_ui_egui::midi_editor::target_clip(h.state()), Some(ClipId(clip)));
 }

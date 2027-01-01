@@ -155,7 +155,7 @@ pub(crate) fn theme_with(mut theme: ThemeDef, look: &CustomLook) -> ThemeDef {
     theme
 }
 
-fn pinned(theme: &ThemeDef, mode: Mode, token: ColorToken, color: Color32) -> Result<ThemeDef, String> {
+pub(crate) fn pinned(theme: &ThemeDef, mode: Mode, token: ColorToken, color: Color32) -> Result<ThemeDef, String> {
     craft_theme::edit::apply(theme, &Edit::SetPin { slot: PinSlot::theme(), mode, token, color: to_rgba(color) }).map_err(|e| e.to_string())
 }
 
@@ -175,17 +175,10 @@ static BUILTIN_WARNINGS: std::sync::LazyLock<[Vec<ContrastCheck>; 2]> = std::syn
     [Mode::Dark, Mode::Light].map(|mode| failing_pairs(&resolve(&builtin, mode)))
 });
 
-/// The pairs below their minimum in `resolved`: the ones craft-theme checks, and the names in the Tracks, Groups and
-/// Clips lists on a selected row. craft-theme only checks its own text for selected rows there; SoundCraft's lists
-/// keep the ordinary text colours.
+/// The pairs below their minimum in `resolved`, of those craft-theme checks. Ordinary text on a selected row is not one:
+/// the lists change its colour where it would not read (`Tokens::on_row`).
 pub(crate) fn failing_pairs(resolved: &craft_theme::Resolved) -> Vec<ContrastCheck> {
-    let color = |token| to_color32(resolved.tokens.color.get(token));
-    let row = crate::theme::composite(color(ColorToken::StateSelected), color(ColorToken::SurfacePanel));
-    let on_row = [ColorToken::TextNormal, ColorToken::TextMuted].map(|fg| {
-        let ratio = crate::theme::contrast_ratio(crate::theme::composite(color(fg), row), row);
-        ContrastCheck { fg, bg: ColorToken::StateSelected, ratio: f64::from(ratio), minimum: 4.5 }
-    });
-    resolved.warnings.iter().copied().chain(on_row).filter(|w| !w.passes()).collect()
+    resolved.warnings.iter().copied().filter(|w| !w.passes()).collect()
 }
 
 /// The share of the built-in ratio a pair SoundCraft's own theme fails has to drop below before a custom look is told
@@ -416,7 +409,7 @@ pub(crate) fn token_color(t: &crate::theme::Tokens, token: ColorToken) -> Option
 
 /// The colour `token` shows in `mode` with `look` in force.
 pub(crate) fn effective(look: &CustomLook, mode: Mode, token: ColorToken) -> Color32 {
-    look.color(mode, token).unwrap_or_else(|| to_color32(resolved(&crate::theme::builtin_theme(), mode).get(token)))
+    look.color(mode, token).unwrap_or_else(|| to_color32(resolved(&crate::theme::theme_in_force(look), mode).get(token)))
 }
 
 /// The parameters of the look commands and `window.ui_customization`, as `engine.commands` lists them; `None` for
@@ -444,9 +437,14 @@ pub(crate) fn params_doc(id: &str) -> Option<&'static str> {
             " and `id` is null for what a reset leaves of a look, and \"soundcraft\" once no custom colour is left"
         ),
         "ui.plugin_skin" => concat!(
-            "{plugin?: \"eq_7band\", skin?: \"flat\"|\"stock\"|\"metal\"|\"hardware\"|\"preferences\"} — set how the windows of ",
+            "{plugin?: \"eq_7band\"|\"compressor\", skin?: \"flat\"|\"stock\"|\"metal\"|\"hardware\"|\"preferences\"} — set how the windows of ",
             "`plugin` look, or without it those of every built-in plugin without a skin of its own; \"preferences\" takes a ",
             "plugin's own away. Without `skin` it reads. Reply: {plugin, skin, same_as_preferences}, or {skin}"
+        ),
+        "ui.plugin_display" => concat!(
+            "{plugin: \"compressor\"|\"expander_gate\", display?: \"meter\"|\"graph\"|\"skin\"} — set what the display in the windows of `plugin` shows in ",
+            "every skin; \"skin\" goes back to what each skin shows. Without `display` it reads. ",
+            "Reply: {plugin, display, same_as_skin}"
         ),
         "ui.interface_scale" => "{scale?: 0.75..1.5} — set the interface scale (1 is 100 %); without `scale` it reads. Reply: {scale}",
         "window.ui_customization" => concat!(
@@ -482,7 +480,8 @@ pub fn command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<Value, 
 
 fn colors(app: &SoundApp) -> Value {
     let look = &app.ui.custom_look;
-    let builtin = [resolved(&crate::theme::builtin_theme(), Mode::Dark), resolved(&crate::theme::builtin_theme(), Mode::Light)];
+    let theme = crate::theme::theme_in_force(look);
+    let shown = [resolved(&theme, Mode::Dark), resolved(&theme, Mode::Light)];
     let sections: Vec<Value> = SECTIONS
         .iter()
         .map(|s| {
@@ -490,7 +489,7 @@ fn colors(app: &SoundApp) -> Value {
                 .colors
                 .iter()
                 .map(|(token, label)| {
-                    let value = |mode: Mode, i: usize| hex(look.color(mode, *token).unwrap_or_else(|| to_color32(builtin[i].get(*token))));
+                    let value = |mode: Mode, i: usize| hex(look.color(mode, *token).unwrap_or_else(|| to_color32(shown[i].get(*token))));
                     json!({
                         "token": token.path(),
                         "label": label,
@@ -530,7 +529,7 @@ fn set_color(app: &mut SoundApp, p: &Value) -> Result<Value, String> {
     }
     let look = &app.ui.custom_look;
     // Not refused: a pair below its minimum is the user's call. Said, so an agent can tell the user too.
-    let theme = theme_with(crate::theme::builtin_theme(), look);
+    let theme = crate::theme::theme_in_force(look);
     let warnings = new_warnings(mode, failing_pairs(&resolve(&theme, mode)));
     let warnings: Vec<Value> = warnings_for(token, &warnings)
         .map(|(other, w)| json!({"with": other.path(), "ratio": (w.ratio * 100.0).round() / 100.0, "minimum": w.minimum}))
@@ -652,6 +651,24 @@ mod tests {
 
     fn app() -> SoundApp {
         SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default())
+    }
+
+    /// A selected row's shade follows a light panel in Dark; the commands name the shade on show, not SoundCraft's own.
+    #[test]
+    fn a_shade_that_follows_the_panel_is_the_one_reported() {
+        let mut app = app();
+        let read = json!({"token": "state.selected", "mode": "dark"});
+        let own = app.run("ui.theme.color", read.clone()).unwrap();
+        for (token, color) in [("surface.panel", "#f3e3c3"), ("text.normal", "#33220f"), ("text.muted", "#4a3a22")] {
+            app.run("ui.theme.color", json!({"token": token, "color": color, "mode": "dark"})).unwrap();
+        }
+        let followed = app.run("ui.theme.color", read).unwrap();
+        assert_ne!(followed["color"], own["color"]);
+        assert_eq!((&followed["custom"], &followed["warnings"]), (&json!(false), &json!([])), "{followed}");
+        let listed = app.run("ui.theme.colors", json!({})).unwrap();
+        let row =
+            listed["sections"].as_array().unwrap().iter().flat_map(|s| s["colors"].as_array().unwrap()).find(|c| c["token"] == "state.selected");
+        assert_eq!(row.unwrap()["dark"], followed["color"]);
     }
 
     /// An export writes every colour, so a file from before Dim text changed in Dark holds the old one.
@@ -985,20 +1002,14 @@ mod tests {
     }
 
     #[test]
-    fn a_selected_row_the_list_names_do_not_read_on_is_said() {
+    fn a_selected_row_the_list_names_change_colour_on_brings_no_warning_about_them() {
         let _palette = lock_test_palette();
         let _builtin = BuiltinAfter;
         let mut app = app();
         for (mode, row) in [("dark", "#e0e0e0"), ("light", "#202020")] {
             let reply = app.run("ui.theme.color", json!({"token": "state.selected", "color": row, "mode": mode})).unwrap();
             let with: Vec<&str> = reply["warnings"].as_array().unwrap().iter().filter_map(|w| w["with"].as_str()).collect();
-            assert!(with.contains(&"text.normal") && with.contains(&"text.muted"), "{mode}: {with:?}");
-        }
-        // The window shows it under the text as well.
-        app.sync_look();
-        for mode in [Mode::Dark, Mode::Light] {
-            let in_force = crate::theme::look_warnings(mode);
-            assert!(warnings_for(ColorToken::TextNormal, &in_force).any(|(other, _)| other == ColorToken::StateSelected), "{mode:?}");
+            assert!(!with.contains(&"text.normal") && !with.contains(&"text.muted"), "{mode}: {with:?}");
         }
     }
 

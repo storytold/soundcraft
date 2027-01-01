@@ -12,7 +12,8 @@ use soundcraft_ui_egui::{MainWindow, Services, SoundApp};
 
 /// Vox and Gtr, each with a built-in effect in inserts A and B.
 fn engine() -> soundcraft_engine::Engine {
-    let fx = soundcraft_dsp::plugins().iter().find(|p| !p.is_instrument).unwrap().id;
+    // Its window is a plain parameter list, under a title that says which window it is.
+    let fx = "saturator";
     let mut engine = soundcraft_engine::Engine::default();
     for name in ["Vox", "Gtr"] {
         engine.execute("track.new", &json!({"name": name})).unwrap();
@@ -96,8 +97,9 @@ fn a_click_shows_the_plugin_in_the_one_reusable_window() {
     let mut h = harness();
     let (vox, gtr) = (track(&h, "Vox"), track(&h, "Gtr"));
     // Gtr's A gets the built-in effect with the most parameters in its list, so its window is the
-    // tallest. An equalizer shows its own wide view instead of a list.
-    let big = soundcraft_dsp::plugins().iter().filter(|p| !p.is_instrument && p.view().is_none()).max_by_key(|p| p.params.len()).unwrap().id;
+    // tallest. An equalizer and Mod Delay show their own wide view instead of a list.
+    let listed = |p: &&&soundcraft_dsp::PluginInfo| !p.is_instrument && p.view().is_none() && p.id != "mod_delay";
+    let big = soundcraft_dsp::plugins().iter().filter(listed).max_by_key(|p| p.params.len()).unwrap().id;
     h.state_mut().engine.execute("mix.insert", &json!({"track": "Gtr", "slot": 0, "plugin": big})).unwrap();
     click(&mut h, "Insert A for Vox", Modifiers::NONE);
     assert_eq!(open(&h), vec![(vox, 0)]);
@@ -117,6 +119,19 @@ fn a_click_shows_the_plugin_in_the_one_reusable_window() {
     click(&mut h, "Insert B for Gtr", Modifiers::NONE);
     let small = window_rect(&h, gtr, 1);
     assert!(small.height() < now.height(), "and a smaller plugin's window is smaller again: {now:?} → {small:?}");
+}
+
+#[test]
+fn space_after_opening_an_insert_plays_without_keeping_the_window() {
+    let mut h = harness();
+    click(&mut h, "Insert A for Vox", Modifiers::NONE);
+    for playing in [true, false] {
+        assert!(h.get_by_label("Keep this window, Vox · Insert A").is_focused());
+        h.key_press(egui::Key::Space);
+        h.run_steps(2);
+        assert!(title(&h, "Vox · Insert A").unwrap().contains("reusable"), "Space toggled Keep");
+        assert_eq!(h.state().is_playing(), playing);
+    }
 }
 
 /// Clicking the insert the reusable window shows closes it, and focus is back on that insert.

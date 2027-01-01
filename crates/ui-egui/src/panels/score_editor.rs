@@ -5,8 +5,9 @@
 //! meter map, and the clef split at middle C.
 
 use crate::SoundApp;
+use crate::controls::EditorUi as _;
 use crate::theme::{bold, regular};
-use egui::{Align2, Color32, Pos2, Rect, Sense, Shape, Stroke, pos2, vec2};
+use egui::{Align2, Pos2, Rect, Sense, Shape, Stroke, pos2, vec2};
 use soundcraft_model::ClipContent;
 use soundcraft_time::TICKS_PER_QUARTER;
 
@@ -45,23 +46,24 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
         .open(&mut open)
         .default_size(vec2(900.0, 340.0))
         .show(ctx, |ui| {
-            let Some(cid) = crate::midi_editor::target_clip(app) else {
-                ui.label(crate::localization::text("Select a MIDI clip or MIDI track."));
+            let Some(cid) = crate::midi_editor::show_selected_clip(app) else {
+                ui.caption(crate::localization::text("Select a MIDI clip or MIDI track."));
                 return;
             };
             let s = app.engine.session();
             let Some((tid, clip)) = s.find_clip(cid).map(|(t, c)| (t, c.clone())) else { return };
             let ClipContent::Midi { sequence } = &clip.content else { return };
             let title = s.track(tid).map_or(String::new(), |t| t.name.clone());
-            ui.label(egui::RichText::new(format!("{title} — {}", clip.name)).font(bold(13.0)));
+            ui.caption(egui::RichText::new(format!("{title} — {}", clip.name)).font(bold(13.0)));
             let len_ticks = (s.tempo.samples_to_ticks(clip.end(), s.sample_rate) - s.tempo.samples_to_ticks(clip.start, s.sample_rate)).max(1);
             let px_per_tick = 0.07f32;
             let width = (len_ticks as f32 * px_per_tick + 120.0).max(ui.available_width());
             egui::ScrollArea::horizontal().show(ui, |ui| {
                 let (r, _) = ui.allocate_exact_size(vec2(width, 230.0), Sense::hover());
                 let p = ui.painter_at(r);
-                p.rect_filled(r, 4.0, Color32::from_rgb(246, 243, 236));
-                let ink = Color32::from_rgb(20, 20, 24);
+                let colours = crate::theme::Tokens::current().score;
+                p.rect_filled(r, 4.0, colours.paper);
+                let ink = colours.ink;
                 let left = r.min.x + 70.0;
                 // Treble staff: E4..F5 (steps 2..10 above C4); bass: G2..A3 (steps -10..-2).
                 let c4_y = r.min.y + 115.0;
@@ -94,7 +96,7 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
                     p.line_segment([pos2(x - 8.0, y_of(10)), pos2(x - 8.0, y_of(-10))], Stroke::new(1.0, ink));
                     let m = s.tempo.meter_at_tick(base + bar_tick);
                     let bb = s.tempo.bar_beat_at_tick(base + bar_tick);
-                    p.text(pos2(x - 6.0, y_of(12)), Align2::LEFT_BOTTOM, bb.bar.to_string(), regular(9.0), Color32::from_rgb(120, 110, 100));
+                    p.text(pos2(x - 6.0, y_of(12)), Align2::LEFT_BOTTOM, bb.bar.to_string(), regular(9.0), colours.bar_number);
                     bar_tick += m.ticks_per_bar().max(1);
                     guard += 1;
                 }
@@ -154,7 +156,7 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
                     }
                 }
             });
-            ui.label(
+            ui.caption(
                 egui::RichText::new(crate::localization::text("Notation view of the MIDI clip; edit notes in the MIDI Editor or Event List."))
                     .small(),
             );

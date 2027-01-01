@@ -48,6 +48,10 @@ impl StreamedAudio {
         match self.0 {}
     }
 
+    pub fn playback_error(&self) -> bool {
+        match self.0 {}
+    }
+
     pub fn whole_reads(&self) -> u64 {
         match self.0 {}
     }
@@ -114,6 +118,8 @@ pub fn whole(audio: &Arc<SourceAudio>) -> Result<Arc<SourceAudio>, String> {
 pub fn source_span(audio: &SourceAudio, start: usize, len: usize) -> Result<Vec<Vec<f32>>, String> {
     Ok(audio.buffer.channels.iter().map(|c| c.iter().skip(start).take(len).copied().collect()).collect())
 }
+
+pub fn hand_over(_: &SourceAudio, _: &SourceAudio) {}
 
 pub fn cue_streams(_: &soundcraft_model::Session, _: &[soundcraft_time::Samples]) {}
 
