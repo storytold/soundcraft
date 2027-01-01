@@ -482,7 +482,7 @@ fn solo_mode_items(app: &mut SoundApp, ui: &mut Ui) {
     const LEAVES: [&str; 5] = ["SIP (Solo In Place)", "AFL (After Fader Listen)", "PFL (Pre Fader Listen)", "X-OR (Cancels Previous Solo)", "Latch"];
     for (i, leaf) in LEAVES.iter().enumerate() {
         if i == 3 {
-            ui.separator();
+            ui.rule();
         }
         let path = format!("Options > Solo Mode > {leaf}");
         let Some(id) = crate::menus::command_for_path(&path, &crate::menus::ui_aliases()) else { continue };

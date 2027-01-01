@@ -4,6 +4,8 @@
 //! A piece or a copy of a clip has an id of its own, so whatever makes one gives it these as well, and with them
 //! the tempo that Conform to Tempo recorded for the clip, `clip.bpm.<clip>`.
 //! The Step Sequencer's swing of a clip is kept beside it in the same way, as `midi.step_swing.<clip>`, and goes along.
+//! So do its row settings, `midi.step_row.<clip>.<pitch>.<setting>`, but not to a piece that starts in the middle of the
+//! clip, nor do they stay on a clip trimmed at the front: there the pattern no longer begins where it did.
 
 use serde::{Deserialize, Serialize};
 use soundcraft_midi::{CtrlEvent, CtrlKind, Note};
@@ -187,12 +189,13 @@ impl SwingState {
     }
 }
 
-/// The Clip Effects of one clip, whether its clip gain is bypassed, its step swing, and the tempo recorded for its audio.
+/// The Clip Effects of one clip, whether its clip gain is bypassed, its step settings, and the tempo recorded for its audio.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct ClipEffects {
     settings: Vec<(String, f64)>,
     bypassed: bool,
     step_swing: Option<f64>,
+    pub(crate) step_rows: Vec<(String, f64)>,
     step_swing_state: Option<String>,
     gain_bypassed: bool,
     /// Not for a warped clip: its audio was rendered at another speed, and only the clip itself can go back to the original.
@@ -268,22 +271,15 @@ impl ClipEffects {
 
     /// Those of `clip` in `s`.
     pub(crate) fn of(s: &Session, clip: ClipId) -> ClipEffects {
-        let prefix = prefix(clip);
-        let settings = params(s, &prefix).map(|(key, value)| (key.to_owned(), value)).collect();
-        let swing_prefix = step_swing_state_prefix(clip);
-        let step_swing_state = s
-            .edit
-            .flags
-            .range(swing_prefix.clone()..)
-            .take_while(|key| key.starts_with(&swing_prefix))
-            .find_map(|key| key.strip_prefix(&swing_prefix).map(str::to_string));
+        let under = |prefix: String| params(s, &prefix).map(|(key, value)| (key.to_owned(), value)).collect();
         let warped = s.edit.values.contains_key(&format!("elastic.{}.src", clip.0));
         let tempo = s.edit.values.get(&tempo(clip)).copied().filter(|_| !warped);
         ClipEffects {
-            settings,
+            settings: under(prefix(clip)),
             bypassed: s.edit.flag(&bypass(clip)),
             step_swing: s.edit.values.get(&step_swing_key(clip)).copied(),
-            step_swing_state,
+            step_rows: under(step_row_prefix(clip)),
+            step_swing_state: raw_swing_state(s, clip),
             gain_bypassed: soundcraft_mix::clip_gain_bypassed(s, clip),
             tempo,
             lengths: None,
@@ -291,7 +287,7 @@ impl ClipEffects {
     }
 
     /// Those of the part of `clip` from `from` on, as a copy of that range has them: a MIDI clip whose start the copy cuts
-    /// off counts its notes from the new start, and so does its swing state.
+    /// off counts its notes from the new start, and so does its swing state. Its step rows are ordinary ones.
     pub(crate) fn of_copy(s: &Session, clip: &Clip, from: Samples) -> ClipEffects {
         let mut effects = ClipEffects::of(s, clip.id);
         effects.lengths = conformed_lengths(s, clip.id, clip.length, effects.tempo);
@@ -301,6 +297,7 @@ impl ClipEffects {
             let delta = ticks(from).saturating_sub(ticks(c.start));
             effects.step_swing_state =
                 effects.step_swing_state.as_deref().and_then(SwingState::decode).and_then(|state| state.cut_start(delta).encode());
+            effects.step_rows.clear();
         }
         effects
     }
@@ -315,6 +312,8 @@ impl ClipEffects {
         if let Some(swing) = self.step_swing {
             s.edit.values.insert(step_swing_key(clip), swing);
         }
+        let rows = step_row_prefix(clip);
+        s.edit.values.extend(self.step_rows.iter().map(|(setting, value)| (format!("{rows}{setting}"), *value)));
         if let Some(state) = &self.step_swing_state {
             s.edit.flags.insert(format!("{}{state}", step_swing_state_prefix(clip)));
         }
@@ -355,6 +354,69 @@ pub(crate) const STEP_SWING_STATE: &str = "step_swing_state.";
 
 pub(crate) fn step_swing_key(clip: ClipId) -> String {
     format!("{STEP_SWING}{}", clip.0)
+}
+
+pub(crate) const STEP_ROW: &str = "midi.step_row.";
+
+pub(crate) fn step_row_prefix(clip: ClipId) -> String {
+    format!("{STEP_ROW}{}.", clip.0)
+}
+
+/// Whether `clip` has rows with steps of their own.
+pub(crate) fn has_step_rows(s: &Session, clip: ClipId) -> bool {
+    let prefix = step_row_prefix(clip);
+    s.edit.values.range(prefix.clone()..).next().is_some_and(|(key, _)| key.starts_with(&prefix))
+}
+
+/// Makes the step rows of `clip` ordinary ones; their notes stay.
+pub(crate) fn drop_step_rows(s: &mut Session, clip: ClipId) {
+    let prefix = step_row_prefix(clip);
+    let keys: Vec<String> = s.edit.values.range(prefix.clone()..).map(|(key, _)| key).take_while(|key| key.starts_with(&prefix)).cloned().collect();
+    for key in keys {
+        s.edit.values.remove(&key);
+    }
+}
+
+/// Moves the step rows of `clip` with its notes before all of them are transposed. A row whose pitch would leave the key
+/// range has its notes pressed onto the last key: they are an ordinary row there, and so is a row that shares that key
+/// with other notes pressed onto it, which would otherwise count as its own.
+pub(crate) fn transpose_step_rows(s: &mut Session, clip: ClipId, semitones: i64) {
+    let rows = ClipEffects::of(s, clip).step_rows;
+    if rows.is_empty() {
+        return;
+    }
+    let pitches: std::collections::BTreeSet<i64> = match s.find_clip(clip).map(|(_, c)| &c.content) {
+        Some(ClipContent::Midi { sequence }) => sequence.notes.iter().map(|n| i64::from(n.pitch)).collect(),
+        _ => return,
+    };
+    // Whether notes from further out than `from` are pressed onto the key that its row moves to.
+    let shared = |from: i64| match from + semitones {
+        0 if semitones < 0 => pitches.range(..from).next().is_some(),
+        127 if semitones > 0 => pitches.range(from + 1..).next().is_some(),
+        _ => false,
+    };
+    move_step_rows(s, clip, rows, |pitch| (!shared(pitch)).then_some(pitch + semitones));
+}
+
+/// Moves the step rows of `clip` with its notes after all that play were inverted; `sum` is their lowest and highest
+/// pitch together, so a note goes from `pitch` to `sum - pitch`. The notes that don't play keep their pitch: a row that
+/// would come to one of these `hidden` pitches becomes an ordinary one, as its next edit would take their notes along.
+pub(crate) fn invert_step_rows(s: &mut Session, clip: ClipId, sum: i64, hidden: &BTreeSet<i64>) {
+    let rows = ClipEffects::of(s, clip).step_rows;
+    move_step_rows(s, clip, rows, |pitch| Some(sum - pitch).filter(|to| *to == pitch || !hidden.contains(to)));
+}
+
+/// Puts each of `rows` at the pitch `to` gives for its own; one without a pitch there becomes an ordinary row.
+fn move_step_rows(s: &mut Session, clip: ClipId, rows: Vec<(String, f64)>, to: impl Fn(i64) -> Option<i64>) {
+    drop_step_rows(s, clip);
+    let prefix = step_row_prefix(clip);
+    for (setting, value) in rows {
+        let Some((pitch, name)) = setting.split_once('.') else { continue };
+        let Some(moved) = pitch.parse().ok().and_then(&to) else { continue };
+        if (0..=127).contains(&moved) {
+            s.edit.values.insert(format!("{prefix}{moved}.{name}"), value);
+        }
+    }
 }
 
 pub(crate) fn step_swing_state_prefix(clip: ClipId) -> String {
@@ -423,6 +485,9 @@ fn owner(key: &str) -> Option<ClipId> {
     }
     if let Some(id) = key.strip_prefix(GAIN_BYPASS).or_else(|| key.strip_prefix(STEP_SWING)) {
         return id.parse().ok().map(ClipId);
+    }
+    if let Some(key) = key.strip_prefix(STEP_ROW) {
+        return key.split_once('.')?.0.parse().ok().map(ClipId);
     }
     if let Some(rest) = key.strip_prefix(STEP_SWING_STATE) {
         return rest.split_once('.').and_then(|(id, _)| id.parse().ok()).map(ClipId);
@@ -546,11 +611,13 @@ pub(crate) fn follow_swing(s: &mut Session, clip: ClipId, before: (&[Note], &[No
     set_swing_state(s, clip, &state);
 }
 
-/// Counts the swing state of a MIDI clip from its new start after a trim cut `delta` ticks off it.
-pub(crate) fn cut_swing_start(s: &mut Session, clip: ClipId, delta: i64) {
+/// Counts the swing state of a MIDI clip from its new start after a trim cut `delta` ticks off it, and makes its step
+/// rows ordinary ones.
+pub(crate) fn cut_step_start(s: &mut Session, clip: ClipId, delta: i64) {
     if delta == 0 {
         return;
     }
+    drop_step_rows(s, clip);
     if let Some(state) = swing_state(s, clip) {
         set_swing_state(s, clip, &state.cut_start(delta));
     }

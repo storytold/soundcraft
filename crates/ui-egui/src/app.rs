@@ -130,6 +130,7 @@ impl SoundApp {
             playback_engine_section: super::PlaybackEngineSection::default(),
             playback_engine_section_request: None,
             document_command_status: None,
+            separate_status: None,
             status_seen: (String::new(), 0),
             copy_to_send_status: None,
             save_note: None,
@@ -250,6 +251,7 @@ impl SoundApp {
             held_auditions: Vec::new(),
             shown_plugin_windows: Vec::new(),
             last_gen_count: 0,
+            last_releases: soundcraft_dsp::plugin_activity::releases(),
             fonts_ready: false,
             fonts_installed: false,
             font_language: crate::localization::Language::default(),
@@ -591,10 +593,13 @@ impl SoundApp {
             ctx.request_repaint_after(left);
         }
         // A state given again unchanged moves only the generations, which the player must have too.
+        let releases = soundcraft_dsp::plugin_activity::releases();
         if std::mem::take(&mut self.player_due)
             || self.engine.revision != self.last_rev
             || self.engine.state_generation_count() != self.last_gen_count
+            || releases != self.last_releases
         {
+            self.last_releases = releases;
             self.update_player_session();
         }
         self.note_loading_plugins(ctx);

@@ -141,6 +141,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, Option<&str>)] = &[
     ("ui.theme.import", "Import Look", "", None),
     ("ui.theme.look", "Choose Look", "", None),
     ("ui.plugin_skin", "Plugin Skin", "", None),
+    ("ui.plugin_display", "Plugin Meter or Graph", "", None),
     ("ui.reduce_visual_effects", "Reduce Visual Effects", "", None),
     ("ui.midi_output_compensation", "Delay Compensation for External MIDI Notes", "", None),
     ("ui.insert_slots", "Insert Slots Layout", "", None),
@@ -225,13 +226,14 @@ const DIALOG_COMMANDS: &[&str] = &[
     "clip.clear",
     "clip.unloop",
     "track.delete",
+    "track.commit",
+    "track.bounce",
     "track.scroll_to",
     "track.playlist_delete_unused",
     "markers.add",
     "track.new",
     "track.batch_rename",
     "file.bounce_mix",
-    "track.bounce",
     "session.new",
     "file.import_audio",
     "file.import_midi",
@@ -1524,6 +1526,7 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
             json!({"mode": mode.id()})
         }
         "ui.plugin_skin" => return Some(crate::skin::command(app, p)),
+        "ui.plugin_display" => return Some(crate::skin::display_command(app, p)),
         "ui.reduce_visual_effects" => {
             let Some(mode) = p.get("mode").and_then(Value::as_str) else {
                 return Some(Ok(json!({"mode": app.ui.reduce_visual_effects.id()})));

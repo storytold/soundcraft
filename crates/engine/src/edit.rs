@@ -519,7 +519,7 @@ pub fn split_clip(clip: &Clip, at: Samples, new_id: ClipId, t: TimeCtx<'_>) -> O
 
 /// Trim a MIDI clip's start: drop notes before the new start and re-anchor the rest. Returns the ticks the notes moved
 /// earlier by (0 for a clip without notes), for what the session keeps by their ticks: the swing state of the clip, which
-/// [`crate::clip_effects::cut_swing_start`] counts from the new start.
+/// [`crate::clip_effects::cut_step_start`] counts from the new start.
 pub(crate) fn rebase_midi_start(clip: &mut Clip, old_start: Samples, t: TimeCtx<'_>) -> i64 {
     let delta = t.ticks(clip.start) - t.ticks(old_start);
     if let ClipContent::Midi { sequence } = &mut clip.content {
@@ -738,7 +738,7 @@ fn trim_performance(performances: &mut Performances, clip: &Clip, start: Samples
     }
 }
 
-/// Counts the swing state of MIDI clip `id` of the session from the new start of a trim that cuts its start at `cut`,
+/// [`crate::clip_effects::cut_step_start`] for MIDI clip `id` of the session and a trim that cuts its start at `cut`,
 /// before that trim is put in place.
 pub(crate) fn trim_kept_swing(s: &mut Session, id: ClipId, cut: Samples) {
     let t = TimeCtx::of(s);
@@ -746,7 +746,7 @@ pub(crate) fn trim_kept_swing(s: &mut Session, id: ClipId, cut: Samples) {
     else {
         return;
     };
-    crate::clip_effects::cut_swing_start(s, id, delta);
+    crate::clip_effects::cut_step_start(s, id, delta);
 }
 
 /// [`trim_performance`] for clip `id` of the session, before the trim that cuts its start at `cut` is put in place.
@@ -829,11 +829,19 @@ fn split_at(s: &mut Session, track: TrackId, at: Samples, auto_name: impl Fn(&Cl
         }
     }
     let count = pieces.len();
-    crate::clip_effects::share(s, pieces);
+    share_with_pieces(s, pieces);
     for (clip, state) in swing_updates {
         crate::clip_effects::set_swing_state(s, clip, &state);
     }
     count
+}
+
+/// Gives each new piece of a split the Clip Effects and swing of its clip. It starts mid-clip, so no step rows.
+fn share_with_pieces(s: &mut Session, pieces: Vec<(ClipId, ClipId)>) {
+    crate::clip_effects::share(s, pieces.iter().copied());
+    for (_, piece) in pieces {
+        crate::clip_effects::drop_step_rows(s, piece);
+    }
 }
 
 /// Split every audio clip on a track's active playlist at each of `points`, except time- or
@@ -910,11 +918,50 @@ fn split_at_points(s: &mut Session, track: TrackId, points: &[Samples], skip: im
     pl.clips = out;
     pl.sort();
     s.midi_originals = performances;
-    crate::clip_effects::share(s, pieces);
+    share_with_pieces(s, pieces);
     for (clip, state) in swing_states {
         crate::clip_effects::set_swing_state(s, clip, &state);
     }
     n_split
+}
+
+thread_local! {
+    static PREVIEW_VISITS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// How many clips [`separate_preview`] has looked at on this thread, for tests that bound its work.
+#[doc(hidden)]
+pub fn separate_preview_visits() -> u64 {
+    PREVIEW_VISITS.with(std::cell::Cell::get)
+}
+
+/// What [`separate_at_each`], or [`separate_at`] at each point, would do on `track` at `points`,
+/// without changing anything: the time- or edit-locked clips it leaves whole although a point falls
+/// strictly inside them, and whether it cuts any clip. Like [`split_at_points`], it sorts the points
+/// once (not at all when they are already in order, as grid lines are) and visits each clip once.
+pub fn separate_preview(s: &Session, track: TrackId, points: &[Samples]) -> (Vec<ClipId>, bool) {
+    let clips = s.track(track).map_or(&[][..], |t| t.clips());
+    let pts: std::borrow::Cow<[Samples]> = if points.is_sorted_by(|a, b| a < b) {
+        points.into()
+    } else {
+        let mut v = points.to_vec();
+        v.sort_unstable();
+        v.dedup();
+        v.into()
+    };
+    let (mut left, mut cuts) = (Vec::new(), false);
+    for c in clips {
+        PREVIEW_VISITS.with(|v| v.set(v.get() + 1));
+        let (lo, hi) = (pts.partition_point(|p| *p <= c.start), pts.partition_point(|p| *p < c.end()));
+        if hi > lo {
+            if locked(c) {
+                left.push(c.id);
+            } else {
+                cuts = true;
+            }
+        }
+    }
+    (left, cuts)
 }
 
 /// Gives `c` the next name of its Auto Rename scheme, when it has one, and counts the scheme up.
@@ -1896,15 +1943,16 @@ type LeftOut = HashSet<(TrackId, AutoParam)>;
 fn refused_lanes(s: &Session, (from, to): (TrackId, TrackId)) -> HashSet<AutoParam> {
     let (Some(f), Some(t)) = (s.track(from), s.track(to)) else { return HashSet::new() };
     let used = f.automation.iter().filter(|l| !l.points.is_empty());
-    used.map(|l| &l.param).filter(|param| crate::cmd::not_automatable(t, param).is_some()).cloned().collect()
+    used.map(|l| &l.param).filter(|param| crate::cmd::takes_no_automation(t, param)).cloned().collect()
 }
 
 /// Takes out of the `points` of a clip that goes from one track to another those that can't come along. The plug-in there
-/// can have another parameter under the same id: none go on one that it marks as not automatable.
+/// can have another parameter under the same id: none go on one that it marks as not automatable, or on an empty lane while
+/// it is switched off after a crash.
 fn leave_out(s: &Session, (from, to): (TrackId, TrackId), points: &mut Vec<(AutoParam, AutomationPoint)>, left_out: &mut LeftOut) {
     let Some(t) = s.track(to) else { return };
     let params: HashSet<&AutoParam> = points.iter().map(|(param, _)| param).collect();
-    let refused: HashSet<AutoParam> = params.into_iter().filter(|param| crate::cmd::not_automatable(t, param).is_some()).cloned().collect();
+    let refused: HashSet<AutoParam> = params.into_iter().filter(|param| crate::cmd::takes_no_automation(t, param)).cloned().collect();
     points.retain(|(param, _)| !refused.contains(param));
     left_out.extend(refused.into_iter().map(|param| (from, param)));
 }
@@ -2168,7 +2216,7 @@ pub fn trim_to(s: &mut Session, track: TrackId, range: Range) -> usize {
     pl.sort();
     s.midi_originals = performances;
     for (id, delta) in cut {
-        crate::clip_effects::cut_swing_start(s, id, delta);
+        crate::clip_effects::cut_step_start(s, id, delta);
     }
     n
 }
@@ -2198,7 +2246,7 @@ pub fn trim_start_to(s: &mut Session, track: TrackId, at: Samples) -> usize {
     }
     s.midi_originals = performances;
     for (id, delta) in cut {
-        crate::clip_effects::cut_swing_start(s, id, delta);
+        crate::clip_effects::cut_step_start(s, id, delta);
     }
     n
 }
@@ -3362,13 +3410,23 @@ pub fn shuffle_clips(s: &mut Session, ids: &[ClipId], delta: Samples, dest: &[(T
         .map(|t| (t.id, places(t), t.automation.clone()))
         .collect();
     let mut lifted = Vec::new();
+    let mut left_out = LeftOut::new();
     for t in sources {
         let d = lands(dest, t);
         // What the other track can't take isn't lifted off this one. Nothing is looked up unless automation follows.
+        // Settled here for the landing too: the other track's own clips may take its automation away in between.
         let stay = if d != t && s.edit.automation_follows_edit { refused_lanes(s, (t, d)) } else { HashSet::new() };
-        lifted.extend(lift_all(s, t, &moving, Lifted::Moved(&stay)).into_iter().map(|(c, points)| (t, d, c, points)));
+        for (c, mut points) in lift_all(s, t, &moving, Lifted::Moved(&stay)) {
+            points.retain(|(param, _)| {
+                let comes = !stay.contains(param);
+                if !comes {
+                    left_out.insert((t, param.clone()));
+                }
+                comes
+            });
+            lifted.push((t, d, c, points));
+        }
     }
-    let mut left_out = LeftOut::new();
     for (d, first, at) in groups {
         let block: Vec<&mut (TrackId, TrackId, Clip, Vec<(AutoParam, AutomationPoint)>)> = lifted.iter_mut().filter(|l| l.1 == d).collect();
         let clips: Vec<Clip> = block.iter().map(|l| landed(s, d, &l.2, first, at)).collect();
@@ -3377,11 +3435,7 @@ pub fn shuffle_clips(s: &mut Session, ids: &[ClipId], delta: Samples, dest: &[(T
         let mut placed = Vec::new();
         let room = Range::new(at, at.saturating_add(len));
         keep_shuffle_insert_levels(s, d, room, |s| {
-            for ((t, _, from, points), c) in block.into_iter().zip(clips) {
-                // On its own track a clip keeps the automation that is there already.
-                if *t != d {
-                    leave_out(s, (*t, d), points, &mut left_out);
-                }
+            for ((_, _, from, points), c) in block.into_iter().zip(clips) {
                 automation_with_notes(s, &c, from.start, points);
                 put_automation(s, d, c.start, points);
                 placed.push(c);
@@ -3713,7 +3767,7 @@ pub fn delete_fades(s: &mut Session, track: TrackId, range: Range) -> usize {
     pl.sort();
     s.midi_originals = performances;
     for (id, delta) in cut {
-        crate::clip_effects::cut_swing_start(s, id, delta);
+        crate::clip_effects::cut_step_start(s, id, delta);
     }
     n
 }

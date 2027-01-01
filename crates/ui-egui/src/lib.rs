@@ -339,7 +339,8 @@ pub struct UiState {
     pub src_quality: String,
 }
 
-/// An announcement of [`UiState::say_for_sure`].
+/// An announcement of [`UiState::say_for_sure`], or of an import's warning, which another file of the same frame must
+/// not silence.
 #[derive(Clone, Debug)]
 pub struct KeptAnnouncement {
     /// Its count in `UiState::announcements`.
@@ -1049,6 +1050,9 @@ pub struct SoundApp {
     /// the session's plugins, or both, which a session replacement should clear. A later command
     /// error, an explicit status or a replacement resets it.
     document_command_status: Option<String>,
+    /// The status text of the last Separate that left locked clips whole, so a later Separate that
+    /// leaves none can take it back while it is still shown.
+    separate_status: Option<String>,
     /// The status line at the last frame's [`Self::tell_plugin_trouble`], which puts what it says behind anything newer,
     /// and [`UiState::announcements`] then: a warning announced again in the same words is newer, too.
     status_seen: (String, u64),
@@ -1297,6 +1301,8 @@ pub struct SoundApp {
     shown_plugin_windows: Vec<(TrackId, usize)>,
     /// `Engine::state_generation_count` as of the last session handed to the player.
     last_gen_count: u64,
+    /// The player was last given the session with this many crashed plugins switched on again.
+    last_releases: u64,
     fonts_ready: bool,
     fonts_installed: bool,
     /// The interface language the fonts were installed for; a switch reorders the CJK fallbacks

@@ -1635,6 +1635,32 @@ mod tests {
         }
     }
 
+    /// The message of a Separate that left a locked clip whole goes once a later Separate leaves nothing whole, also
+    /// when Low Latency Monitoring's note was put behind it; the note stays.
+    #[test]
+    fn the_locked_clip_message_of_separate_goes_from_in_front_of_the_low_latency_note() {
+        use soundcraft_model::{ChannelFormat, Clip, SourceId, TrackKind};
+        let mut s = soundcraft_model::Session::default();
+        let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+        let mut c = Clip::audio(s.new_clip_id(), "c", SourceId(1), 0, 0, 48_000);
+        c.time_locked = true;
+        let id = c.id;
+        s.track_mut(t).and_then(soundcraft_model::Track::playlist_mut).unwrap().clips.push(c);
+        s.edit.selected_tracks = vec![t];
+        s.edit.selection = soundcraft_time::Range::point(24_000);
+        let mut app = crate::SoundApp::new(soundcraft_engine::Engine::new(s), None, crate::Services::default());
+        app.run("edit.separate", serde_json::json!({})).unwrap();
+        let said = app.ui.status.clone();
+        assert!(said.starts_with("Separate left 1 locked clip whole"), "{said}");
+        app.show_low_latency_monitoring(Some(LowLatency { direct: true, output: "UFX".into(), input: "UFX".into() }));
+        let note = LowLatency { direct: true, output: "UFX".into(), input: "UFX".into() }.note();
+        assert_eq!(app.ui.status, format!("{said} {note}"));
+        app.run("clip.time_lock", serde_json::json!({"clips": [id.0]})).unwrap();
+        assert_eq!(app.run("edit.separate", serde_json::json!({})).unwrap()["separated"], 1);
+        assert_eq!(app.ui.status, note);
+        assert!(app.document_command_status.is_none());
+    }
+
     /// A save can leave out something of its own too, such as an import whose file is gone.
     #[test]
     fn a_save_that_already_has_a_warning_keeps_it_beside_the_plugins() {

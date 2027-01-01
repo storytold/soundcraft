@@ -53,6 +53,11 @@ pub(crate) fn has_skins(plugin: &str) -> bool {
     drawn_window(plugin).is_some()
 }
 
+/// Whether the display in the windows of `plugin` shows a meter or a graph, as the person picks.
+pub(crate) fn has_displays(plugin: &str) -> bool {
+    plugin == super::dynamics_panel::PLUGIN
+}
+
 /// The height of the top row's controls in a window with a drawing of its own.
 const TOP_ROW: f32 = 22.0;
 
@@ -144,7 +149,7 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
     let reusable = app.reusable_plugin_window();
     let mut gone = Vec::new();
     let mut closed = Vec::new();
-    // Each window's open Skin or Presets menu: its popup layer, which isn't the window's.
+    // Each window's open menu (Skin, Presets, or its display's): its popup layer, which isn't the window's.
     let mut popups: Vec<(egui::LayerId, (soundcraft_model::TrackId, usize))> = Vec::new();
     // By index: a window's controls may open another window, which joins the end of the list.
     let mut i = 0;
@@ -455,7 +460,9 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
                     return;
                 }
                 if super::dynamics_panel::shows(&at_param) {
-                    super::dynamics_panel::dynamics_panel(app, ui, &at_param, info, &ins.params, skin.as_ref());
+                    if let Some(layer) = super::dynamics_panel::dynamics_panel(app, ui, &at_param, info, &ins.params, skin.as_ref()) {
+                        popups.push((layer, at));
+                    }
                     return;
                 }
                 if super::eq_strip::shows(&at_param) {
@@ -968,7 +975,7 @@ fn save_preset(dir: &std::path::Path, name: &str, body: &serde_json::Value, repl
     let staged = dir.join(format!("{}{ending}", soundcraft_engine::io::fit_name(&format!(".{name}"), &ending)));
     let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&staged)?;
     // On the disk before it takes the old preset's place, so a power cut can't leave an empty one.
-    if let Err(error) = file.write_all(body.to_string().as_bytes()).and_then(|()| file.sync_all()) {
+    if let Err(error) = file.write_all(body.to_string().as_bytes()).and_then(|()| craft_atomic::sync_file(&file)) {
         drop(file);
         let _ = std::fs::remove_file(&staged);
         return Err(error);
@@ -1044,7 +1051,7 @@ fn copy_to_new(
         }
     };
     let mut out = std::fs::File::create_new(to)?;
-    if let Err(error) = write(&mut out, &bytes).and_then(|()| out.sync_all()) {
+    if let Err(error) = write(&mut out, &bytes).and_then(|()| craft_atomic::sync_file(&out)) {
         drop(out);
         undo();
         return Err(error);

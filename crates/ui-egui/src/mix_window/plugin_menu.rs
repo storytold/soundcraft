@@ -1076,6 +1076,20 @@ pub fn plugin_info(id: &str) -> Option<&'static soundcraft_dsp::PluginInfo> {
         .or_else(|| soundcraft_au_host::plugin_info(id))
 }
 
+/// The name of a hosted plugin that is kept switched off because an earlier run ended inside it;
+/// [`plugin_info`] doesn't know it then.
+pub(crate) fn held_name(id: &str) -> Option<String> {
+    soundcraft_clap_host::held_name(id).or_else(|| soundcraft_vst3_host::held_name(id)).or_else(|| soundcraft_au_host::held_name(id))
+}
+
+/// Why the plugin `name` ([`held_name`]) doesn't play, and what brings it back.
+pub(crate) fn held_text(name: &str) -> String {
+    crate::localized_format!(
+        "{name} is switched off because SoundCraft closed unexpectedly while using it. Restart SoundCraft to load it again.",
+        name = name
+    )
+}
+
 /// Why [`plugin_info`] has nothing for an installed plugin that was tried and failed.
 pub fn plugin_failure(id: &str) -> Option<String> {
     soundcraft_clap_host::failure_reason(id).or_else(|| soundcraft_vst3_host::failure_reason(id))
