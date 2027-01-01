@@ -121,7 +121,7 @@ pub(crate) fn full_name(plugin: &soundcraft_model::Insert) -> &str {
 #[derive(Clone, Copy)]
 pub(super) enum Mark {
     Dot,
-    Send { letter: Option<char>, pre_fader: bool, muted: bool },
+    Send { letter: Option<char>, pre_fader: bool, muted: bool, enabled: bool },
 }
 
 /// Slots narrower than this are a short track's squares: a mark, no name.
@@ -130,7 +130,7 @@ pub(super) const COMPACT_SLOT: f32 = 30.0;
 const NAME_SIZE: f32 = 9.5;
 
 /// A used slot's colour: a slot that cannot be used keeps its look, dimmed toward `to`.
-pub(super) fn dimmed(c: Color32, to: Color32, enabled: bool) -> Color32 {
+pub(crate) fn dimmed(c: Color32, to: Color32, enabled: bool) -> Color32 {
     if enabled { c } else { c.lerp_to_gamma(to, 0.55) }
 }
 
@@ -143,7 +143,7 @@ fn draw_mark(p: &egui::Painter, r: Rect, mark: Mark, color: Color32) {
         Mark::Dot => {
             p.circle_filled(at, 2.0, color);
         }
-        Mark::Send { letter, pre_fader, muted } => {
+        Mark::Send { letter, pre_fader, muted, enabled } => {
             let t = Tokens::current();
             if pre_fader {
                 // The compact arrow keeps its mute colour above a separate pre-fader stripe.
@@ -160,7 +160,7 @@ fn draw_mark(p: &egui::Painter, r: Rect, mark: Mark, color: Color32) {
                 // A muted pre-fader letter stands on black, whatever the slot under it.
                 let ink = match (pre_fader, muted) {
                     (true, false) => t.text_dark,
-                    (true, true) => t.mute,
+                    (true, true) => crate::theme::mute_on_black(&t, enabled),
                     _ => color,
                 };
                 p.text(pos2(r.min.x + 2.5, r.center().y), Align2::LEFT_CENTER, letter, bold(NAME_SIZE), ink);

@@ -370,7 +370,7 @@ pub fn instrument_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId) {
                 }
                 capture_item(app, ui, id, json!("instrument"), slot);
             } else if ui.action(crate::localization::text("Open Plugin Editor")).clicked() {
-                if let Err(e) = p.open_editor(id, slot) {
+                if let Err(e) = app.open_own_editor((id, slot)) {
                     app.ui.say(format!("{}: {}", info.name, crate::localization::error_text(&e.to_string())));
                 }
                 ui.close();

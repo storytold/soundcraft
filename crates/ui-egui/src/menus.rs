@@ -54,6 +54,11 @@ pub const UI_COMMANDS: &[(&str, &str, &str, Option<&str>)] = &[
     ("window.plugin", "Show Plugin Window", "", None),
     ("window.plugin_close", "Close Plugin Window", "", None),
     ("window.plugin_keep", "Keep Plugin Window", "", None),
+    ("window.plugin_compare", "Compare Plugin Settings", "", None),
+    ("window.plugin_copy_settings", "Copy Plugin Settings", "", None),
+    ("window.plugin_paste_settings", "Paste Plugin Settings", "", None),
+    ("window.plugin_presets", "Show Plugin Preset List", "", None),
+    ("window.plugin_preset", "Load Plugin Preset", "", None),
     ("window.plugin_ask_again", "Ask Plugin for Its Settings Again", "", None),
     ("window.midi_editor", "MIDI Editor", "Window > MIDI Editor", None),
     // The MIDI Editor's view. With the pointer over the piano roll, the keys of the Edit window's zoom commands run
