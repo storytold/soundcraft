@@ -223,7 +223,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Commit...",
             ["Track"],
             Some("Alt+Shift+C"),
-            "{tracks?} → tracks; a warning, failed_plugins and missing_plugins as file.bounce_mix gives them",
+            "{tracks?} → tracks; a warning, failed_plugins, missing_plugins and left_out as file.bounce_mix gives them",
             has_selection,
             commit
         ),
@@ -354,7 +354,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 // Neither playlist's held notes ring into the other's material.
                 crate::edit::end_held_notes(s, t, part.start, true);
                 let ids = crate::edit::paste(s, t, r.start, &clips, r.len(), false).unwrap_or_default();
-                crate::clip_effects::share_copy(s, clips.iter().map(|c| c.id).zip(ids.iter().copied()), r.start);
+                crate::clip_effects::share_copy(s, clips.iter().zip(ids.iter().copied()), r.start);
                 crate::edit::keep_performances(s, &ids, performances);
                 crate::edit::end_held_notes(s, t, part.end, true);
                 Ok(json!({"clips": ids}))
@@ -481,7 +481,7 @@ pub(super) fn new_track_row(e: &mut Engine, p: &Value, inputs: &mut NewTrackInpu
         Some(value) => {
             let id = value.as_str().ok_or_else(|| bad("track.new", "`instrument` must be a plugin id string"))?;
             if kind == TrackKind::Instrument {
-                let info = super::clap::plugin_info(id).ok_or_else(|| bad("track.new", super::clap::no_plugin(id)))?;
+                let info = super::clap::plugin_info(id).ok_or_else(|| super::clap::unknown_plugin("track.new", id))?;
                 if !info.is_instrument {
                     return Err(bad("track.new", format!("`{id}` is not an instrument")));
                 }
@@ -522,6 +522,7 @@ pub(super) fn new_track_row(e: &mut Engine, p: &Value, inputs: &mut NewTrackInpu
         }
         ids.push(id);
     }
+    e.new_plugin_instances(&ids);
     Ok(ids)
 }
 
@@ -1186,6 +1187,7 @@ fn duplicate(e: &mut Engine, p: &Value) -> Result<Value> {
     }
     separate_copied_folders(s, &folders, &copies);
     s.edit.selected_tracks = out.clone();
+    e.new_plugin_instances(&out);
     Ok(json!({"tracks": out}))
 }
 
@@ -2241,15 +2243,19 @@ pub(crate) fn has_hosted_plugins(t: &Track) -> bool {
 fn commit(e: &mut Engine, p: &Value) -> Result<Value> {
     let tracks = tracks_required(e, "track.commit", p)?;
     let all = tracks.len().max(1) as f32;
-    let (mut out, mut failed, mut missing) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut out, mut held, mut failed, mut missing) = (Vec::new(), std::collections::BTreeSet::new(), Vec::new(), Vec::new());
     for (i, t) in tracks.into_iter().enumerate() {
+        // Asked first: committing leaves the track inactive.
+        let without = e.switched_off_on(t);
         if let Some(id) = part(i as f32 / all, (i + 1) as f32 / all, || crate::io::commit_track(e, t, &mut failed, &mut missing))? {
             out.push(id);
+            held.extend(without.into_iter().map(|(name, _)| name));
         }
     }
     let mut reply = json!({"tracks": out});
     crate::io::report_failed_plugins(&mut reply, &failed);
     crate::io::report_missing_plugins(&mut reply, &missing);
+    crate::io::name_left_out(&mut reply, &held);
     Ok(reply)
 }
 
@@ -3636,6 +3642,48 @@ mod tests {
         assert_eq!(e.execute("track.playlist_delete_unused", &json!({"track": "A"})).unwrap()["deleted"], 3);
         assert_eq!(target(&e), None, "a deleted playlist is no target");
         assert_eq!((names(&e, "A").len(), names(&e, "B").len()), (1, 4), "without a list, the track's own");
+    }
+
+    /// Undo gives the number of a copied or imported track free, and the next one gets it. The player tells their
+    /// plugins apart by the generation.
+    #[test]
+    fn the_plugins_of_a_copied_track_are_not_those_of_a_copy_that_was_undone() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("donor.scraft").to_string_lossy().into_owned();
+        let mut e = Engine::default();
+        for name in ["X", "Y"] {
+            e.execute("track.new", &json!({"name": name, "format": "stereo"})).unwrap();
+            e.execute("mix.insert", &json!({"track": name, "slot": "a", "plugin": "gain"})).unwrap();
+        }
+        e.execute("session.save_as", &json!({"path": path})).unwrap();
+        for (command, x, y) in [
+            ("track.duplicate", json!({"tracks": ["X"]}), json!({"tracks": ["Y"]})),
+            ("file.import_session_data", json!({"path": path, "tracks": ["X"]}), json!({"path": path, "tracks": ["Y"]})),
+        ] {
+            let [first, second] = [x, y].map(|p| {
+                let track = TrackId(e.execute(command, &p).unwrap()["tracks"][0].as_u64().unwrap());
+                let generation = e.state_generation(track, 0);
+                e.execute("edit.undo", &json!({})).unwrap();
+                (track, generation)
+            });
+            assert_eq!(first.0, second.0, "{command}: the same number");
+            assert_ne!(first.1, second.1, "{command}: another plugin");
+        }
+    }
+
+    /// The same for the instrument a new track comes with.
+    #[test]
+    fn the_instrument_of_a_new_track_is_not_that_of_a_track_that_was_undone() {
+        let mut e = Engine::default();
+        let [first, second] = [(); 2].map(|()| {
+            let made = e.execute("track.new", &json!({"kind": "instrument"})).unwrap();
+            let track = TrackId(made["tracks"][0].as_u64().unwrap());
+            let generation = e.state_generation(track, soundcraft_mix::INSTRUMENT_SLOT);
+            e.execute("edit.undo", &json!({})).unwrap();
+            (track, generation)
+        });
+        assert_eq!(first.0, second.0, "the same number");
+        assert_ne!(first.1, second.1, "another instrument");
     }
 
     #[test]

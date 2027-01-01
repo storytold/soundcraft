@@ -2,6 +2,7 @@
 //! the drives.
 
 use crate::SoundApp;
+use crate::controls::EditorUi as _;
 use crate::localization::text;
 use crate::theme::Tokens;
 use craft_browse::places::{Directories, StandardFolder, SystemDirectories, folder_within, same_folder};
@@ -145,7 +146,7 @@ pub(super) fn show(app: &mut SoundApp, ui: &mut Ui, dir: &str) -> Option<PathBuf
                 r.widget_info(|| WidgetInfo::selected(Role::Button, true, on, name));
                 if title == "Favorites" {
                     r.context_menu(|ui| {
-                        if ui.button(text("Remove from Favorites")).clicked() {
+                        if ui.action(text("Remove from Favorites")).clicked() {
                             away = Some(path.clone());
                             ui.close();
                         }

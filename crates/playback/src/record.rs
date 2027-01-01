@@ -19,6 +19,8 @@ use soundcraft_mix::{MAX_CHANNELS, MixEngine, RecordedOverview};
 use soundcraft_model::{BusId, ChannelFormat, TrackId};
 use soundcraft_time::{Range, Samples};
 
+use crate::drift::{Follower, FrameClock};
+
 /// What [`Recorder::finish`] returns: the files of the takes that hold audio, a take's files in
 /// order, and the first problem met.
 pub type Takes = (Vec<(TrackId, PathBuf)>, Option<String>);
@@ -198,8 +200,15 @@ struct Shared {
     /// The input latency the take's first sample was latched with, in nanoseconds + 1; 0 when
     /// the input had reported none (see [`Recorder::first_capture_latency`]).
     first_capture_latency: AtomicU64,
-    /// Frames the input has delivered into the armed take (see [`Recorder::taken`]).
+    /// Frames the input or bus has delivered into the armed take (see [`Recorder::taken`]).
     taken: AtomicU64,
+    /// How many of them the take writer has left out so far to keep the take in time with the output
+    /// (negative: added; see [`crate::drift`]).
+    left_out: AtomicI64,
+    /// How many of `taken` that is about: what the take writer has read by now.
+    followed: AtomicU64,
+    /// Whether the take is kept in time at all.
+    following: AtomicBool,
     /// Frames in the input's latest callback (see [`Recorder::input_period`]).
     period: AtomicU64,
     /// The device channel the tuner hears, [`NOT_TUNING`] for none, and its sound not yet taken.
@@ -207,6 +216,47 @@ struct Shared {
     tuned: Mutex<std::collections::VecDeque<f32>>,
     /// Times the backend moved the running stream to another device (see [`Recorder::reroutes`]).
     reroutes: AtomicU64,
+    /// The ASIO output's callback clock, when the input shares its driver (see [`Recorder::placement_offset`]).
+    clock: Option<Arc<crate::record_clock::OutputClock>>,
+    /// The output clock's cycle and the input latency at the take's first captured block, on a shared ASIO clock.
+    first_block: crate::record_clock::Stamp,
+    frames_captured: TakeCount,
+}
+
+/// Frames captured for the current take, tagged with the take, so that an input callback still
+/// running for the previous take cannot add to the next one's count.
+#[derive(Default)]
+struct TakeCount(AtomicU64);
+
+impl TakeCount {
+    const FRAMES: u64 = (1 << 48) - 1;
+
+    /// Start a new take's count at zero.
+    fn restart(&self) {
+        let take = (self.0.load(Ordering::Relaxed) >> 48).wrapping_add(1) & 0xffff;
+        self.0.store(take << 48, Ordering::Release);
+    }
+
+    /// The take counting now, to pass to [`TakeCount::add`].
+    fn take(&self) -> u64 {
+        self.0.load(Ordering::Acquire) >> 48
+    }
+
+    /// Count `frames` for `take`, unless another take started since.
+    fn add(&self, take: u64, frames: u64) {
+        let mut v = self.0.load(Ordering::Acquire);
+        while v >> 48 == take {
+            let next = (v & !Self::FRAMES) | (v & Self::FRAMES).saturating_add(frames).min(Self::FRAMES);
+            match self.0.compare_exchange_weak(v, next, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => return,
+                Err(now) => v = now,
+            }
+        }
+    }
+
+    fn frames(&self) -> u64 {
+        self.0.load(Ordering::Acquire) & Self::FRAMES
+    }
 }
 
 impl Shared {
@@ -222,12 +272,18 @@ impl Shared {
             beats,
             fault,
             failed,
+            clock: None,
+            first_block: Default::default(),
+            frames_captured: TakeCount::default(),
             input_latency: Default::default(),
             probe: Arc::default(),
             first_capture: crate::latency::InstantCell::new(),
             first_capture_clock: Default::default(),
             first_capture_latency: AtomicU64::new(0),
             taken: AtomicU64::new(0),
+            left_out: AtomicI64::new(0),
+            followed: AtomicU64::new(0),
+            following: AtomicBool::new(false),
             period: AtomicU64::new(0),
             tuning: AtomicUsize::new(NOT_TUNING),
             tuned: Mutex::new(std::collections::VecDeque::with_capacity(rate as usize / 2)),
@@ -431,8 +487,6 @@ pub(crate) struct BusTap {
     shared: Arc<Shared>,
     /// Frames the pass has played since the start of the take ([`BusTap::UNSET`] before the first block).
     played: AtomicI64,
-    /// Frames the take holds, silence that is due included.
-    held: AtomicI64,
     /// Samples due as silence (see [`Shared::capture`]).
     owed: AtomicUsize,
 }
@@ -475,11 +529,12 @@ impl BusTap {
         // changes when the delay does.
         let from = played.saturating_sub(self.behind(mix));
         let length = end.map_or(i64::MAX, |end| played.saturating_add(end.saturating_sub(pos)));
-        let held = self.held.load(Ordering::Relaxed);
+        // Only the output callback writes this recorder. As with an input, publish how much
+        // it holds (including silence owed) only once that block has been handed over.
+        let held = self.shared.taken.load(Ordering::Relaxed) as i64;
         let within = |at: i64| usize::try_from(at.saturating_sub(from)).unwrap_or(0).min(n);
         let (skip, kept) = (within(held), within(length).saturating_sub(within(held)));
         let missing = usize::try_from(from.min(length).saturating_sub(held)).unwrap_or(0);
-        self.held.fetch_add((missing + kept) as i64, Ordering::Relaxed);
         let mut owed = self.owed.load(Ordering::Relaxed).saturating_add(missing.saturating_mul(channels));
         let (heard, frames) = scratch;
         if let (Some(heard), Some(frames)) = (heard.get_mut(..channels), frames.get_mut(..kept * channels)) {
@@ -490,6 +545,7 @@ impl BusTap {
             self.shared.capture(frames, &mut owed);
         }
         self.owed.store(owed, Ordering::Relaxed);
+        self.shared.taken.fetch_add((missing + kept) as u64, Ordering::Release);
     }
 }
 
@@ -534,6 +590,8 @@ pub struct Recorder {
     buffer_running: Option<u32>,
     /// The take writer, and each track's take: the files made for it and what it holds so far.
     writer: Option<(std::thread::JoinHandle<(Takes, Vec<usize>)>, Vec<(TrackId, MadeFiles, Arc<Mutex<LiveTake>>)>)>,
+    /// The clock of the output the next takes are played to, and its rate ([`Recorder::follow`]).
+    output: Option<(Arc<FrameClock>, u32)>,
     /// The callback count last seen, and since when.
     seen: (u64, Instant),
     /// The device channels the last take recorded only exact zeros from (see
@@ -543,10 +601,10 @@ pub struct Recorder {
     take_inputs: Vec<(TrackId, Vec<usize>)>,
 }
 
-/// One input callback's samples (`data`, interleaved, in the device's sample type): converted to
-/// f32 in `scratch` (allocated with the stream, so nothing allocates here), fed to the monitor, and
-/// captured while armed: before each part of it (`frame` samples to a frame), `first` hears how many
-/// frames into the callback that part starts.
+/// One input callback's samples (`data`, interleaved, in the device's sample type), which came at
+/// `called`: noted on the input's clock, converted to f32 in `scratch` (allocated with the stream, so
+/// nothing allocates here), fed to the monitor, and captured while armed: before each part of it
+/// (`frame` samples to a frame), `first` hears how many frames into the callback that part starts.
 fn receive_input<T>(
     (data, called): (&[T], Instant),
     frame: usize,
@@ -561,10 +619,11 @@ fn receive_input<T>(
 {
     use cpal::Sample;
     let (chunk, frame) = (scratch.len().max(1), frame.max(1));
-    // The monitor sizes its reserve by the whole delivery. The probe also needs one
+    // The monitor sizes its reserve by the whole delivery. The probe and clock also need one
     // timestamp per device buffer, even if the recorder processes it in pieces.
     let frames = data.len() / frame;
     mon.delivery(frames);
+    sh.input_latency.clock.brought(frames, called);
     sh.probe.receive(called, frames, data, sh.armed.load(Ordering::Acquire));
     for (index, part) in data.chunks(chunk).enumerate() {
         let Some(s) = scratch.get_mut(..part.len()) else { return };
@@ -573,9 +632,14 @@ fn receive_input<T>(
         }
         sh.listen(s, frame);
         mon.push(s);
+        // Read before `armed`: a take armed after this read has a new tag.
+        let take = sh.clock.as_ref().map(|_| sh.frames_captured.take());
         if sh.armed.load(Ordering::Acquire) {
             first(index * chunk / frame);
             sh.take_in(s, frame, owed);
+            if let Some(take) = take {
+                sh.frames_captured.add(take, (s.len() / frame) as u64);
+            }
         } else {
             *owed = 0;
         }
@@ -634,6 +698,12 @@ where
             // The take's first sample: a part's first frame, captured the reported input latency
             // before the callback, and so on the stream clock.
             let first = |frames: usize| {
+                if let Some(clock) = &sh.clock
+                    && sh.first_block.read().is_none()
+                {
+                    let time = info.timestamp();
+                    sh.first_block.write(clock.cycle.load(Ordering::Relaxed), time.callback.duration_since(time.capture), data.len() / frame);
+                }
                 let latency = sh.capture_latency();
                 let into = frames as f64 / rate;
                 let back = latency.unwrap_or_default().as_secs_f64();
@@ -741,6 +811,18 @@ impl TestInput {
     /// One input callback with this interleaved block, as [`Recorder::feed`].
     pub fn send(&self, block: &[f32]) {
         self.shared.deliver(block, self.channels);
+    }
+
+    /// The input stream's own callback, come at `called` with this block, once the take writer is
+    /// less than half a second behind.
+    #[cfg(test)]
+    pub(crate) fn call(&self, block: &[f32], called: Instant) {
+        let sh = &self.shared;
+        while sh.ring.head.load(Ordering::Acquire) - sh.ring.tail.load(Ordering::Acquire) > 24_000 * self.channels {
+            std::thread::sleep(Duration::from_micros(200));
+        }
+        let monitor = InputRing::new(self.channels, 48_000);
+        receive_input((block, called), self.channels, &mut vec![0.0; block.len()], &monitor, sh, &mut 0, |_| ());
     }
 }
 
@@ -896,6 +978,7 @@ impl Recorder {
             sample_rate: config.sample_rate,
             channels,
             writer: None,
+            output: None,
             seen,
             silent_in_take: Vec::new(),
             take_inputs: Vec::new(),
@@ -920,6 +1003,7 @@ impl Recorder {
             channels,
             // The mix makes a bus on the timeline: half speed only slows what is heard down.
             speed: 1.0,
+            output: None,
             buffer: None,
             buffer_range: None,
             buffer_running: None,
@@ -934,7 +1018,7 @@ impl Recorder {
     pub(crate) fn tap(&self, start: Option<Samples>) -> Option<BusTap> {
         let (bus, format) = self.bus?;
         let (shared, played) = (Arc::clone(&self.shared), AtomicI64::new(BusTap::UNSET));
-        Some(BusTap { bus, format, start, shared, played, held: AtomicI64::new(0), owed: AtomicUsize::new(0) })
+        Some(BusTap { bus, format, start, shared, played, owed: AtomicUsize::new(0) })
     }
 
     /// Open the input on `device`, the ASIO output's device, whose shared driver clock runs at
@@ -943,6 +1027,28 @@ impl Recorder {
     /// (see [`InputOpenError::rebuild_output`]).
     #[cfg(not(target_os = "freebsd"))]
     pub fn open_on_device(device: &cpal::Device, audio: &crate::AudioConfig, output: (u32, cpal::BufferSize)) -> Result<Recorder, InputOpenError> {
+        Self::open_timed(device, audio, output, None)
+    }
+
+    /// [`Recorder::open_on_device`] with the output's callback `clock`, which stamps the first block of each take and
+    /// the first one played to it (see [`Recorder::placement_offset`]).
+    #[cfg(all(windows, feature = "asio"))]
+    pub(crate) fn open_synced(
+        device: &cpal::Device,
+        audio: &crate::AudioConfig,
+        output: (u32, cpal::BufferSize),
+        clock: Arc<crate::record_clock::OutputClock>,
+    ) -> Result<Recorder, InputOpenError> {
+        Self::open_timed(device, audio, output, Some(clock))
+    }
+
+    #[cfg(not(target_os = "freebsd"))]
+    fn open_timed(
+        device: &cpal::Device,
+        audio: &crate::AudioConfig,
+        output: (u32, cpal::BufferSize),
+        clock: Option<Arc<crate::record_clock::OutputClock>>,
+    ) -> Result<Recorder, InputOpenError> {
         use cpal::traits::{DeviceTrait, StreamTrait};
         let (rate, buffer) = output;
         let name = crate::devices::device_name(device).unwrap_or_else(|| "Input".into());
@@ -957,7 +1063,7 @@ impl Recorder {
         config.buffer_size = buffer;
         let channels = usize::from(config.channels).max(1);
         let ring = ring_for(config.sample_rate, channels);
-        let shared = Arc::new(Shared::new(ring, channels, config.sample_rate));
+        let shared = Arc::new(Shared { clock, ..Shared::new(ring, channels, config.sample_rate) });
         let callback = match buffer {
             cpal::BufferSize::Fixed(n) => n as usize,
             cpal::BufferSize::Default => InputRing::LARGEST_CALLBACK,
@@ -995,6 +1101,7 @@ impl Recorder {
             silent_in_take: Vec::new(),
             take_inputs: Vec::new(),
             speed: 1.0,
+            output: None,
         })
     }
 
@@ -1066,6 +1173,13 @@ impl Recorder {
         (f64::from(self.sample_rate) / f64::from(self.speed)).round() as u32
     }
 
+    /// Keep the next takes in time with this output ([`crate::Player::output_clock`]): when the
+    /// input is another device, whose clock runs a little faster or slower, a take is written at
+    /// the output's pace. `None`: as the input delivers it.
+    pub fn follow(&mut self, output: Option<(Arc<FrameClock>, u32)>) {
+        self.output = output;
+    }
+
     /// Create each take's file and start recording into them: a track's take records the given
     /// input channels into a new file, and into further files as `files` says.
     pub fn arm(&mut self, takes: Vec<(TrackId, Vec<usize>, PathBuf)>, files: TakeFiles) -> Result<(), String> {
@@ -1087,9 +1201,22 @@ impl Recorder {
         self.shared.skipped.store(false, Ordering::Relaxed);
         self.shared.clear_first_capture();
         self.shared.taken.store(0, Ordering::Release);
+        self.shared.first_block.clear();
+        self.shared.frames_captured.restart();
+        if let Some(clock) = &self.shared.clock {
+            clock.first_play.clear();
+        }
+        self.shared.left_out.store(0, Ordering::Release);
+        self.shared.followed.store(0, Ordering::Release);
+        let output = self.output.clone().filter(|(_, rate)| *rate > 0 && self.sample_rate > 0);
+        self.shared.following.store(output.is_some(), Ordering::Release);
         self.shared.armed.store(true, Ordering::Release);
         let (shared, channels) = (Arc::clone(&self.shared), self.channels);
-        match std::thread::Builder::new().name("take writer".into()).spawn(move || write_takes(&shared, takes, channels)) {
+        let follower = output.map(|output| {
+            let used = (0..channels).filter(|c| takes.iter().any(|t| t.inputs.contains(c))).collect();
+            Follower::new((Arc::clone(&shared.input_latency.clock), self.sample_rate), output, channels, used)
+        });
+        match std::thread::Builder::new().name("take writer".into()).spawn(move || write_takes(&shared, takes, channels, follower)) {
             Ok(w) => self.writer = Some((w, live)),
             Err(e) => {
                 self.shared.armed.store(false, Ordering::Release);
@@ -1200,6 +1327,7 @@ impl Recorder {
             channels,
             writer: None,
             speed: 1.0,
+            output: None,
             seen: (0, Instant::now()),
             silent_in_take: Vec::new(),
             take_inputs: Vec::new(),
@@ -1217,11 +1345,15 @@ impl Recorder {
         }
     }
 
-    /// Frames the input has delivered into the take since [`Recorder::arm`]: what the take holds
+    /// Frames the input or bus has delivered into the take since [`Recorder::arm`]: what the take holds
     /// once [`Recorder::finish`] has written it out. Input still on its way from the device (a
-    /// callback not yet run) is not counted.
+    /// callback not yet run) is not counted. Of a take kept in time with the output only as many
+    /// frames count as its file is sure to hold.
     pub fn taken(&self) -> u64 {
-        self.shared.taken.load(Ordering::Acquire)
+        let followed = self.shared.followed.load(Ordering::Acquire);
+        let left_out = self.shared.left_out.load(Ordering::Acquire);
+        let delivered = self.shared.taken.load(Ordering::Acquire);
+        if self.shared.following.load(Ordering::Acquire) { crate::drift::surely_written(delivered, followed, left_out) } else { delivered }
     }
 
     /// Keep the sound of a device `channel` for [`Recorder::take_tuned`] from now on; `None` keeps nothing.
@@ -1285,6 +1417,7 @@ impl Recorder {
             sample_rate,
             channels,
             writer: None,
+            output: None,
             silent_in_take: Vec::new(),
             take_inputs: Vec::new(),
             speed: 1.0,
@@ -1347,6 +1480,42 @@ impl Recorder {
             (lost > 0).then(|| format!("{} ms of input lost: the disk was too slow", lost.saturating_mul(1000) / self.sample_rate.max(1) as usize));
         (takes, problem.or(slow))
     }
+
+    /// Number of samples to place a take earlier when it started on one shared ASIO clock; a
+    /// negative offset places it later.
+    pub fn placement_offset(&self) -> Option<i64> {
+        let clock = self.shared.clock.as_ref()?;
+        let input = self.shared.first_block.read()?;
+        let output = clock.first_play.read()?;
+        crate::record_clock::placement_offset(input, output, self.sample_rate)
+    }
+
+    /// Log what [`Recorder::placement_offset`] measured and from which callbacks, when it could.
+    pub fn log_placement_offset(&self) {
+        let Some(clock) = &self.shared.clock else { return };
+        if let (Some(input), Some(output), Some(offset)) = (self.shared.first_block.read(), clock.first_play.read(), self.placement_offset()) {
+            log::debug!("ASIO take timing: rate={} input={input:?} output={output:?} correction={offset}", self.sample_rate);
+        }
+    }
+
+    /// Give a [`Recorder::without_device`] an output callback clock, as one that shares the ASIO
+    /// output's driver has. For tests of which passes are aligned by it.
+    #[doc(hidden)]
+    pub fn share_output_clock_for_test(&mut self) {
+        if let Some(shared) = Arc::get_mut(&mut self.shared) {
+            shared.clock = Some(Arc::default());
+        }
+    }
+
+    /// Frames captured since the take was armed, counted only on a shared ASIO clock.
+    pub fn captured_frames(&self) -> u64 {
+        self.shared.frames_captured.frames()
+    }
+
+    /// Whether capture runs on the ASIO output's callback clock, so a take can be aligned to it.
+    pub fn on_output_clock(&self) -> bool {
+        self.shared.clock.is_some()
+    }
 }
 
 impl Drop for Recorder {
@@ -1362,7 +1531,7 @@ impl Drop for Recorder {
 /// Write the armed takes until the recording stops. Returns them, and the device channels that
 /// recorded only exact zeros into every take that records them and holds frames (sorted, each
 /// once).
-fn write_takes(shared: &Shared, mut takes: Vec<TakeWriter>, channels: usize) -> (Takes, Vec<usize>) {
+fn write_takes(shared: &Shared, mut takes: Vec<TakeWriter>, channels: usize, mut follower: Option<Follower>) -> (Takes, Vec<usize>) {
     let (mut block, mut header_written, mut reported) = (Vec::new(), Instant::now(), false);
     loop {
         let stopping = !shared.armed.load(Ordering::Acquire);
@@ -1370,7 +1539,14 @@ fn write_takes(shared: &Shared, mut takes: Vec<TakeWriter>, channels: usize) -> 
         // keep the remainder for the next pop, so channels never shift.
         shared.ring.pop_all(&mut block);
         let whole = block.len() - block.len() % channels.max(1);
-        takes.iter_mut().for_each(|t| t.guarded(|t| t.write(&block[..whole], channels)));
+        let came = &block[..whole];
+        let in_time = follower.as_mut().map_or(came, |f| f.follow(came));
+        takes.iter_mut().for_each(|t| t.guarded(|t| t.write(in_time, channels)));
+        if let Some(f) = &follower {
+            // In this order: `Recorder::taken` may count a frame as left out twice, never not at all.
+            shared.left_out.store(f.left_out(), Ordering::Release);
+            shared.followed.fetch_add((whole / channels.max(1)) as u64, Ordering::Release);
+        }
         block.drain(..whole);
         if !reported && let Some(trouble) = takes.iter().find_map(TakeWriter::trouble) {
             *shared.failed.lock().unwrap_or_else(PoisonError::into_inner) = Some(trouble);
@@ -1384,6 +1560,10 @@ fn write_takes(shared: &Shared, mut takes: Vec<TakeWriter>, channels: usize) -> 
             takes.iter_mut().for_each(|t| t.guarded(TakeWriter::write_header));
         }
         std::thread::sleep(Duration::from_millis(10));
+    }
+    if let Some(f) = &mut follower {
+        let rest = f.finish();
+        takes.iter_mut().for_each(|t| t.guarded(|t| t.write(rest, channels)));
     }
     let (mut done, mut problem, mut silent, mut heard) = (Vec::new(), None, Vec::new(), Vec::new());
     // The files whose overviews are kept, until `done` is returned: a writer that panics before
@@ -1751,7 +1931,7 @@ mod tests {
             let replacement = vec![0x55; std::fs::read(&path).unwrap().len()];
             std::fs::rename(&path, dir.join("aside.wav")).unwrap();
             std::fs::write(&path, &replacement).unwrap();
-            let ((done, problem), _) = write_takes(&Shared::new(CaptureRing::new(64), 1, 0), vec![moved], 1);
+            let ((done, problem), _) = write_takes(&Shared::new(CaptureRing::new(64), 1, 0), vec![moved], 1, None);
             assert_eq!((done, problem), (Vec::new(), None));
             assert_eq!(std::fs::read(&path).unwrap(), replacement);
         }
@@ -2039,6 +2219,7 @@ mod tests {
             buffer_running: None,
             writer: None,
             speed: 1.0,
+            output: None,
             seen: (0, Instant::now()),
             silent_in_take: Vec::new(),
             take_inputs: Vec::new(),
@@ -2059,6 +2240,12 @@ mod tests {
         r.feed(&[0.0; 480]);
         r.feed(&[0.0; 240]);
         assert_eq!(r.taken(), 720);
+        shared.following.store(true, Ordering::Release);
+        shared.followed.store(720, Ordering::Release);
+        shared.left_out.store(20, Ordering::Release);
+        assert!((690..=700).contains(&r.taken()), "the take holds fewer frames than a fast input delivers");
+        shared.left_out.store(-20, Ordering::Release);
+        assert!((730..=740).contains(&r.taken()), "and more than a slow one does");
         assert_eq!(r.input_period(), Some(std::time::Duration::from_millis(5)));
     }
 
@@ -2258,7 +2445,7 @@ mod tests {
         shared.armed.store(true, Ordering::Release);
         let mut r = recorder(&shared);
         let sh = Arc::clone(&shared);
-        let writer = std::thread::spawn(move || write_takes(&sh, vec![take], 1));
+        let writer = std::thread::spawn(move || write_takes(&sh, vec![take], 1, None));
         shared.capture(&[0.5; 480], &mut 0);
         let trouble = (0..300).find_map(|_| {
             std::thread::sleep(Duration::from_millis(10));
@@ -2307,7 +2494,7 @@ mod tests {
         let shared = Arc::new(Shared::new(CaptureRing::new(1 << 16), 2, 0));
         shared.armed.store(true, Ordering::Release);
         let sh = Arc::clone(&shared);
-        let writer = std::thread::spawn(move || write_takes(&sh, vec![gtr, vox], 3));
+        let writer = std::thread::spawn(move || write_takes(&sh, vec![gtr, vox], 3, None));
         let input: Vec<f32> = (0..3 * 4_800).map(|i| i as f32 / 20_000.0).collect();
         let mut owed = 0;
         input.chunks(3 * 480).for_each(|block| shared.capture(block, &mut owed));
@@ -2437,7 +2624,7 @@ mod tests {
         let shared = Arc::new(Shared::new(CaptureRing::new(1 << 20), 3, 0));
         shared.armed.store(true, Ordering::Release);
         let sh = Arc::clone(&shared);
-        let writer = std::thread::spawn(move || write_takes(&sh, vec![gtr, vox], 3));
+        let writer = std::thread::spawn(move || write_takes(&sh, vec![gtr, vox], 3, None));
         let input: Vec<f32> = (0..3 * 140_777).map(|i| ((i * 7 + i / 700) % 2_001) as f32 / 700.0 - 1.4).collect();
         for block in input.chunks(3 * 4_801) {
             shared.capture(block, &mut 0);
@@ -2481,7 +2668,7 @@ mod tests {
         changed.write_all(&9.0f32.to_le_bytes()).unwrap();
         drop(changed);
         let shared = Arc::new(Shared::new(CaptureRing::new(1 << 12), 1, 0));
-        let ((done, problem), _) = write_takes(&shared, vec![take], 1);
+        let ((done, problem), _) = write_takes(&shared, vec![take], 1, None);
         assert_eq!((done.len(), problem), (2, None));
         assert!(waveform(&done[0].1).1, "the file changed before Stop is read");
         assert!(!waveform(&done[1].1).1, "the one after it is not");
@@ -2511,7 +2698,7 @@ mod tests {
         take.write(&input[1_000..], 1);
         overwrite(&take.path);
         let shared = Arc::new(Shared::new(CaptureRing::new(1 << 12), 1, 0));
-        let ((done, problem), _) = write_takes(&shared, vec![take], 1);
+        let ((done, problem), _) = write_takes(&shared, vec![take], 1, None);
         assert_eq!((done.len(), problem), (2, None));
         for (_, path) in &done {
             assert!(waveform(path).1, "{} was changed, so it is read", path.display());
@@ -2530,7 +2717,7 @@ mod tests {
         let shared = Arc::new(Shared::new(CaptureRing::new(1 << 20), 1, 0));
         shared.armed.store(true, Ordering::Release);
         let sh = Arc::clone(&shared);
-        let writer = std::thread::spawn(move || write_takes(&sh, vec![take], 1));
+        let writer = std::thread::spawn(move || write_takes(&sh, vec![take], 1, None));
         let mut owed = 0;
         for block in (0..140_777).map(|i| ((i * 7) % 2_001) as f32 / 700.0 - 1.4).collect::<Vec<f32>>().chunks(4_801) {
             shared.capture(block, &mut owed);
@@ -2576,7 +2763,7 @@ mod tests {
         let shared = Arc::new(Shared::new(CaptureRing::new(1 << 12), 2, 0));
         shared.armed.store(true, Ordering::Release);
         let sh = Arc::clone(&shared);
-        let writer = std::thread::spawn(move || write_takes(&sh, vec![gtr, vox], 3));
+        let writer = std::thread::spawn(move || write_takes(&sh, vec![gtr, vox], 3, None));
         let input: Vec<f32> = (0..3 * 250).map(|i| i as f32).collect();
         input.chunks(3 * 45).for_each(|block| shared.capture(block, &mut 0));
         shared.armed.store(false, Ordering::Release);
@@ -2614,7 +2801,7 @@ mod tests {
         let shared = Arc::new(Shared::new(CaptureRing::new(1 << 12), 2, 0));
         shared.armed.store(true, Ordering::Release);
         let sh = Arc::clone(&shared);
-        let writer = std::thread::spawn(move || write_takes(&sh, vec![vox], 1));
+        let writer = std::thread::spawn(move || write_takes(&sh, vec![vox], 1, None));
         [[0.25; 150].as_slice(), &[0.5; 10]].into_iter().for_each(|block| shared.capture(block, &mut 0));
         shared.armed.store(false, Ordering::Release);
         let ((done, problem), _) = writer.join().unwrap();
@@ -2749,11 +2936,48 @@ mod tests {
         shared.armed.store(true, Ordering::Release);
         shared.capture(&[0.25; 480], &mut 0);
         shared.armed.store(false, Ordering::Release);
-        let ((done, problem), _) = write_takes(&shared, vec![take], 1);
+        let ((done, problem), _) = write_takes(&shared, vec![take], 1, None);
         assert!(problem.as_deref().is_some_and(|e| e.contains("internal error")), "{problem:?}");
         assert_eq!(done, [(TrackId(1), path.clone())]);
         assert!(std::fs::read(&path).unwrap().starts_with(&header(&path, 48_000, 1, 480).unwrap()));
         assert_eq!(decode(&path), [vec![0.25; 480]]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// With a second device's clock to follow, a take is written between the input's frames. An
+    /// input of exact zeros is still told from the one beside it, also when that one's sound comes
+    /// only at the very end, and every channel is written to its end.
+    #[test]
+    fn a_silent_input_is_named_when_the_take_follows_another_device() {
+        const FRAMES: usize = 48_000;
+        let dir = std::env::temp_dir().join(format!("soundcraft-silent-two-devices-{}", std::process::id()));
+        for (n, per_frame) in [9e-4, -9e-4].into_iter().enumerate() {
+            // Inputs 1 and 3 are recorded side by side, 2 on a track of its own, 4 by none.
+            for (sound_from, silent) in [(0, vec![0]), (FRAMES - 4, vec![0]), (FRAMES, vec![0, 1, 2])] {
+                let _ = std::fs::remove_dir_all(&dir);
+                let (pair, single) = (dir.join(format!("Pair_{n}.wav")), dir.join(format!("Vox_{n}.wav")));
+                let takes = vec![
+                    TakeWriter::create(TrackId(1), vec![0, 2], pair.clone(), 48_000, ONE_FILE).unwrap(),
+                    TakeWriter::create(TrackId(2), vec![1], single.clone(), 48_000, ONE_FILE).unwrap(),
+                ];
+                let shared = Shared::new(CaptureRing::new(1 << 18), 4, 0);
+                shared.armed.store(true, Ordering::Release);
+                let input: Vec<f32> = (0..FRAMES).flat_map(|f| if f < sound_from { [0.0; 4] } else { [0.0, 0.25, -0.5, 0.0] }).collect();
+                let mut owed = 0;
+                input.chunks(4 * 480).for_each(|block| shared.capture(block, &mut owed));
+                shared.armed.store(false, Ordering::Release);
+                let follower = Follower::drifting(per_frame, 4, vec![0, 1, 2]);
+                let ((done, problem), named) = write_takes(&shared, takes, 4, Some(follower));
+                let case = format!("{per_frame}, sound from {sound_from}");
+                assert_eq!((done.len(), problem), (2, None), "{case}");
+                assert_eq!(named, silent, "{case}");
+                let (pair, single) = (decode(&pair), decode(&single));
+                assert!(pair[0].iter().all(|x| *x == 0.0), "{case}: nothing leaks into the silent input");
+                assert!(pair[0].len() == pair[1].len() && pair[1].len() == single[0].len(), "{case}");
+                let whole = FRAMES as f64 / (1.0 + per_frame);
+                assert!((single[0].len() as f64 - whole).abs() < 2.0, "{case}: {} frames, not {whole}", single[0].len());
+            }
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -3175,6 +3399,26 @@ impl InputRing {
             }
         }
         self.tail.store(tail, Ordering::Release);
+    }
+}
+
+#[cfg(test)]
+mod take_count_tests {
+    use super::TakeCount;
+
+    /// A callback that read the previous take's tag before the next take was armed adds nothing to it.
+    #[test]
+    fn a_late_callback_does_not_count_for_the_next_take() {
+        let count = TakeCount::default();
+        count.restart();
+        let old = count.take();
+        count.add(old, 512);
+        assert_eq!(count.frames(), 512);
+        count.restart();
+        count.add(old, 8192);
+        assert_eq!(count.frames(), 0);
+        count.add(count.take(), 256);
+        assert_eq!(count.frames(), 256);
     }
 }
 

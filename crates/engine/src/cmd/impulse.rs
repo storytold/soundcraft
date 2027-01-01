@@ -76,11 +76,11 @@ struct Response {
 }
 
 /// Reads the audio file at `path`.
-fn read(path: &Path) -> Result<Response> {
+fn read(path: &Path, room: usize) -> Result<Response> {
     let bytes = crate::io::read_file(path)?;
     let name = path.file_name().and_then(std::ffi::OsStr::to_str).unwrap_or("Impulse Response").to_string();
     let ext = Path::new(&name).extension().and_then(std::ffi::OsStr::to_str).map(str::to_ascii_lowercase);
-    let (file, audio) = craft_audio::decode(&bytes, ext.as_deref()).map_err(|err| EngineError::Io(format!("{name}: {err}")))?;
+    let (file, audio) = crate::io::decode_whole(&bytes, ext.as_deref(), room).map_err(|err| EngineError::Io(format!("{name}: {err}")))?;
     if audio.frames() == 0 || audio.num_channels() == 0 {
         return Err(EngineError::Io(format!("{name}: no audio")));
     }
@@ -131,11 +131,17 @@ pub(super) fn unfit(files: &[PathBuf; 4]) -> Option<String> {
 }
 
 /// Reads the four files of a set as one response of four channels, as long as the longest of them.
-fn read_set(name: String, files: &[PathBuf; 4]) -> Result<Response> {
+fn read_set(name: String, files: &[PathBuf; 4], room: usize) -> Result<Response> {
     if let Some(why) = incomplete(files) {
         return Err(EngineError::Io(why));
     }
-    let parts = files.iter().map(|f| read(f)).collect::<Result<Vec<Response>>>()?;
+    let mut left = room;
+    let mut parts = Vec::with_capacity(files.len());
+    for f in files {
+        let part = read(f, left)?;
+        left = left.saturating_sub(part.audio.frames().saturating_mul(usize::from(part.audio.num_channels())));
+        parts.push(part);
+    }
     let (format, rate) = parts.first().map_or((FileFormat::Wav, 0), |p| (p.format, p.audio.sample_rate));
     if let Some(odd) = parts.iter().find(|p| p.audio.num_channels() != 1 || p.audio.sample_rate != rate) {
         let (n, hz) = (odd.audio.num_channels(), odd.audio.sample_rate);
@@ -160,10 +166,11 @@ fn load(e: &mut Engine, p: &Value) -> Result<Value> {
 /// in this track and slot, called `called` in the session (without one, the file's or the set's own name).
 pub(super) fn load_file(e: &mut Engine, (t, slot): (TrackId, usize), path: &str, set: Option<&Set>, called: Option<&str>) -> Result<Value> {
     // Everything that can fail comes before the session is touched.
+    let room = crate::io::remaining_decoded_audio(e.session());
     let (Response { name, format, audio: buf }, files, origin) = match set {
         // No one file holds this audio, so the source names none until the session is saved.
-        Some((name, files)) => (read_set(name.clone(), files)?, files.iter().map(|f| f.to_string_lossy().into_owned()).collect(), None),
-        None => (read(Path::new(path))?, vec![path.to_string()], Some(path)),
+        Some((name, files)) => (read_set(name.clone(), files, room)?, files.iter().map(|f| f.to_string_lossy().into_owned()).collect(), None),
+        None => (read(Path::new(path), room)?, vec![path.to_string()], Some(path)),
     };
     let channels = buf.num_channels();
     check_channels(&name, channels)?;
@@ -175,12 +182,13 @@ pub(super) fn load_file(e: &mut Engine, (t, slot): (TrackId, usize), path: &str,
     // As for a sampler's sample: a track preset finds the same response by this in a session at another
     // rate. For a set, which no one file holds, it is that of the four files put together.
     let own = super::track_more::file_identity(&buf.channels, buf.sample_rate);
-    let buf = crate::io::response_at_rate(buf, e.session().sample_rate.hz(), MAX_IMPULSE_VALUES).map_err(|r| {
-        EngineError::Io(format!(
-            "{name}: {}",
-            r.message("too long for an impulse response (at 192 kHz, two minutes of stereo or one of true stereo at most)")
-        ))
-    })?;
+    let (limit, why) = crate::io::limit_within(
+        room,
+        MAX_IMPULSE_VALUES,
+        "too long for an impulse response (at 192 kHz, two minutes of stereo or one of true stereo at most)",
+    );
+    let buf =
+        crate::io::response_at_rate(buf, e.session().sample_rate.hz(), limit).map_err(|r| EngineError::Io(format!("{name}: {}", r.message(why))))?;
     let s = e.session_mut();
     let src = crate::io::add_source(s, &name, buf, origin, format);
     if let (Some(called), Some(new)) = (called, s.sources.last_mut()) {
