@@ -2,6 +2,7 @@
 //! panel's list of what was found.
 
 use crate::SoundApp;
+use crate::controls::EditorUi as _;
 use crate::localization::text;
 use crate::theme::Tokens;
 use serde_json::json;
@@ -113,7 +114,7 @@ pub fn start(app: &mut SoundApp, ctx: &egui::Context) {
 
 /// Takes in a finished search. Called once a frame from `logic`.
 pub(crate) fn step(app: &mut SoundApp, ctx: &egui::Context) {
-    if app.bounce.is_some() {
+    if crate::bounce::under_way(app) {
         return;
     }
     // A search that began before the session was opened didn't look for what it is missing.
@@ -125,7 +126,8 @@ pub(crate) fn step(app: &mut SoundApp, ctx: &egui::Context) {
         file_access::confine(search.roots.as_ref(), || start(app, ctx));
     }
     // A drag holds the session as it was when it began, for Undo: let it end first.
-    if app.gesture.is_some() {
+    // So does a command rendering in the background.
+    if app.gesture.is_some() || app.work.busy() {
         return;
     }
     let Some(scan) = &app.media.scan else { return };
@@ -174,10 +176,10 @@ pub(crate) fn preferences(app: &mut SoundApp, ui: &mut egui::Ui) {
     let mut explicit = app.media.draft.as_ref().map(|(_, _, explicit)| explicit.clone()).unwrap_or_default();
     let mut media = app.media.draft.as_ref().map(|(_, edited, _)| edited.clone()).unwrap_or_else(|| app.engine.media_catalog.clone());
     let before = media.clone();
-    ui.checkbox(&mut media.enabled, text("Enable Media Catalog"))
+    crate::widgets::checkbox(ui, &mut media.enabled, text("Enable Media Catalog"))
         .on_hover_text(text("Find identified recordings in folders on this computer when they aren't where a session saved them."));
-    ui.add_enabled_ui(media.enabled, |ui| {
-        ui.label(text("Media Folders"));
+    crate::controls::enabled_ui(ui, media.enabled, |ui| {
+        ui.caption(text("Media Folders"));
         let mut remove = None;
         egui::ScrollArea::vertical().id_salt("preferences_media_folders").max_height(120.0).show(ui, |ui| {
             for (i, folder) in media.folders.iter().enumerate() {
@@ -185,8 +187,7 @@ pub(crate) fn preferences(app: &mut SoundApp, ui: &mut egui::Ui) {
                 ui.horizontal(|ui| {
                     let mut preferred = media.preferred.as_ref() == Some(folder);
                     let label = crate::localized_format!("Prefer {folder}", folder = shown);
-                    let check = ui
-                        .checkbox(&mut preferred, text("Prefer"))
+                    let check = crate::widgets::checkbox(ui, &mut preferred, text("Prefer"))
                         .on_hover_text(text("Play from this folder when several hold the same recording."));
                     if named(check, &label).changed() {
                         explicit.preferred = true;
@@ -194,17 +195,17 @@ pub(crate) fn preferences(app: &mut SoundApp, ui: &mut egui::Ui) {
                     }
                     let mut record = media.record_to.as_ref() == Some(folder);
                     let label = crate::localized_format!("Record into {folder}", folder = shown);
-                    let check = ui.checkbox(&mut record, text("Record")).on_hover_text(text(
+                    let check = crate::widgets::checkbox(ui, &mut record, text("Record")).on_hover_text(text(
                         "Make new recordings in this folder instead of the session's. While it isn't connected, Record says so and doesn't start.",
                     ));
                     if named(check, &label).changed() {
                         explicit.record = true;
                         media.record_to = record.then(|| folder.clone());
                     }
-                    if named(ui.small_button(text("Remove")), &crate::localized_format!("Remove {folder}", folder = shown)).clicked() {
+                    if named(ui.compact_action(text("Remove")), &crate::localized_format!("Remove {folder}", folder = shown)).clicked() {
                         remove = Some(i);
                     }
-                    ui.add(egui::Label::new(&shown).truncate()).on_hover_text(&shown);
+                    ui.add(crate::controls::report_text(&shown).truncate()).on_hover_text(&shown);
                 });
             }
         });
@@ -224,7 +225,7 @@ pub(crate) fn preferences(app: &mut SoundApp, ui: &mut egui::Ui) {
             }
         }
         if let Some(pick) = &app.services.pick_folder
-            && ui.button(text("Add Media Folder…")).clicked()
+            && ui.action(text("Add Media Folder…")).clicked()
             && let Some(folder) = pick(Path::new(""))
             && !media.folders.contains(&folder)
         {
@@ -292,14 +293,14 @@ pub(crate) fn panel(app: &mut SoundApp, ui: &mut egui::Ui, needle: &str) {
     egui::CollapsingHeader::new(title).id_salt("clips_linked_media").show(ui, |ui| {
         if app.media.scanning() {
             ui.horizontal(|ui| {
-                ui.add(egui::Spinner::new());
-                ui.label(text("Scanning Media Folders…"));
-                if ui.button(text("Stop")).clicked() {
+                ui.busy();
+                ui.caption(text("Scanning Media Folders…"));
+                if ui.action(text("Stop")).clicked() {
                     app.media.scan = None;
                 }
             });
             ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
-        } else if enabled && ui.button(text("Scan Media Folders")).clicked() {
+        } else if enabled && ui.action(text("Scan Media Folders")).clicked() {
             let ctx = ui.ctx().clone();
             start(app, &ctx);
         }
@@ -321,11 +322,11 @@ pub(crate) fn panel(app: &mut SoundApp, ui: &mut egui::Ui, needle: &str) {
         *page = (*page).min(last);
         if last > 0 {
             ui.horizontal_wrapped(|ui| {
-                if ui.add_enabled(*page > 0, egui::Button::new(text("Previous page"))).clicked() {
+                if ui.add_enabled_control(*page > 0, crate::controls::Action::new(text("Previous page"))).clicked() {
                     *page -= 1;
                 }
-                ui.label(format!("{} / {}", *page + 1, last + 1));
-                if ui.add_enabled(*page < last, egui::Button::new(text("Next page"))).clicked() {
+                ui.caption(format!("{} / {}", *page + 1, last + 1));
+                if ui.add_enabled_control(*page < last, crate::controls::Action::new(text("Next page"))).clicked() {
                     *page += 1;
                 }
             });
@@ -338,14 +339,14 @@ pub(crate) fn panel(app: &mut SoundApp, ui: &mut egui::Ui, needle: &str) {
                     if let Some(&i) = linked.get(row) {
                         source_row(app, ui, i);
                     } else if let Some(problem) = app.media.problems.get(row - heard) {
-                        ui.add(egui::Label::new(problem).truncate()).on_hover_text(problem);
+                        ui.add(crate::controls::report_text(problem).truncate()).on_hover_text(problem);
                     } else if let Some(file) = files.get(row - heard - problems).and_then(|&i| app.media.files.get(i)) {
                         let name = file_name(&file.path);
                         let label = crate::localized_format!("Link {name}", name = name);
-                        if named(ui.small_button(text("Link")), &label).clicked() {
+                        if named(ui.compact_action(text("Link")), &label).clicked() {
                             link = Some(file.path.clone());
                         }
-                        ui.add(egui::Label::new(name.as_str()).truncate()).on_hover_text(file.path.display().to_string());
+                        ui.add(crate::controls::report_text(name.as_str()).truncate()).on_hover_text(file.path.display().to_string());
                     }
                 });
             }
@@ -364,17 +365,17 @@ fn source_row(app: &SoundApp, ui: &mut egui::Ui, index: usize) {
     match &src.reference.location {
         Some(Err(why)) => {
             let label = crate::localized_format!("{name}: offline", name = src.name);
-            let shown = ui.add(egui::Label::new(egui::RichText::new(&label).color(Tokens::current().text)).truncate()).on_hover_text(why);
+            let shown = ui.add(crate::controls::report_text(egui::RichText::new(&label).color(Tokens::current().text)).truncate()).on_hover_text(why);
             named(shown, &format!("{label}. {why}"));
         }
         Some(Ok(path))
             if app.engine.session().pool.get(src.id).and_then(|audio| soundcraft_mix::streamed(audio)).is_some_and(|s| s.playback_error()) =>
         {
             let label = crate::localized_format!("{name}: playback read failed", name = src.name);
-            ui.add(egui::Label::new(label).truncate()).on_hover_text(path.display().to_string());
+            ui.add(crate::controls::report_text(label).truncate()).on_hover_text(path.display().to_string());
         }
         Some(Ok(path)) => {
-            ui.add(egui::Label::new(&src.name).truncate()).on_hover_text(path.display().to_string());
+            ui.add(crate::controls::report_text(&src.name).truncate()).on_hover_text(path.display().to_string());
         }
         None => {}
     }

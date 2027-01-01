@@ -1,8 +1,9 @@
 //! SoundCraft's VST3 plugin host.
 //!
-//! Scans the standard VST3 folders (plus `VST3_PATH`), loads `.vst3` bundles in-process and
-//! exposes each "Audio Module Class" as a [`soundcraft_dsp::Plugin`], so the mix engine treats
-//! third-party plugins exactly like the built-in ones. Plugin ids are `vst3:<class id hex>` (32
+//! Scans the standard VST3 folders (plus `VST3_PATH`), in helper processes when the app turns that
+//! on (`isolated`), loads the `.vst3` bundles of inserted plugins in-process and exposes each
+//! "Audio Module Class" as a [`soundcraft_dsp::Plugin`], so the mix engine treats third-party
+//! plugins exactly like the built-in ones. Plugin ids are `vst3:<class id hex>` (32
 //! upper-case hex digits of the component's class id); parameter ids are VST3 `ParamID`s as
 //! decimal strings, with titles, units and plain ranges from the edit controller in
 //! [`PluginInfo::params`]. Values are plain (display) values; the host converts to and from the
@@ -10,8 +11,9 @@
 //!
 //! Like `soundcraft-clap-host`, this is an isolated `unsafe` crate:
 //! `unsafe` is denied crate-wide and allowed only in the private `ffi` module. The public API is
-//! safe, returns `Result`/`Option` and never panics. Limits of in-process hosting: a plugin that
-//! itself crashes (segfault) takes the process down with it; we cannot sandbox native code.
+//! safe, returns `Result`/`Option` and never panics. Limits of in-process hosting: an inserted plugin
+//! that itself crashes (segfault) takes the process down with it, and without helper processes so
+//! does a plugin that crashes while it is scanned; we cannot sandbox native code.
 //!
 //! `PluginInfo` must be `&'static`: the registry leaks exactly one `PluginInfo` (with its param
 //! table) per plugin *type* the first time that type is instantiated, and caches it. The leak is
@@ -59,6 +61,8 @@
 
 pub mod scan;
 
+#[cfg(not(target_arch = "wasm32"))]
+mod editor_keys;
 #[cfg(not(target_arch = "wasm32"))]
 #[allow(unsafe_code)]
 mod ffi;
@@ -133,6 +137,8 @@ pub enum Vst3Error {
     NotFound(String),
     #[error("cannot create VST3 plugin `{0}`: {1}")]
     Instantiate(String, String),
+    #[error("VST3 plugin `{0}` is still being tried in a separate process, before its first use")]
+    Trying(String),
     #[error("VST3 processing: {0}")]
     Process(String),
     #[error("VST3 plugins are not supported on this platform")]
@@ -154,6 +160,9 @@ mod api {
     }
     pub fn rescan() -> Vec<Vst3Descriptor> {
         registry::rescan()
+    }
+    pub fn take_editor_transport_key() -> Option<super::EditorTransportKey> {
+        super::editor_keys::take().map(|(shift, command)| super::EditorTransportKey { shift, command })
     }
     pub fn scan_new() -> Vec<Vst3Descriptor> {
         registry::scan_new()
@@ -218,8 +227,23 @@ mod api {
     pub fn plugin_info(id: &str) -> Option<&'static PluginInfo> {
         registry::plugin_info(id)
     }
+    pub fn held_name(id: &str) -> Option<String> {
+        registry::held_name(id)
+    }
     pub fn mono_to_stereo(id: &str) -> bool {
         registry::mono_to_stereo(id)
+    }
+    pub fn failure_reason(id: &str) -> Option<String> {
+        registry::failure_reason(id)
+    }
+    pub fn trying(id: &str) -> bool {
+        crate::isolated::trying(id)
+    }
+    pub fn tries() -> (usize, u64) {
+        crate::isolated::tries()
+    }
+    pub fn set_waiting(on: bool) -> bool {
+        crate::isolated::set_waiting(on)
     }
     pub fn release_dropped() {
         ffi::release_dropped(ffi::Release::Frame);
@@ -229,11 +253,31 @@ mod api {
         ffi::release_dropped(ffi::Release::All);
         ffi::exit_modules();
     }
+    pub fn hide_windows_for_exit() {
+        #[cfg(windows)]
+        ffi::hide_thread_windows();
+    }
     pub fn component_state(state: &[u8]) -> &[u8] {
         ffi::split_state(state).map_or(state, |(component, _)| component)
     }
     pub fn register_ui_thread() {
         ffi::register_ui_thread();
+    }
+    #[cfg(any(windows, target_os = "macos"))]
+    pub fn reads_of_process() -> Option<u64> {
+        ffi::window::reads_of_process()
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    pub fn reads_of_process() -> Option<u64> {
+        None
+    }
+    #[cfg(target_os = "macos")]
+    pub fn memory_of_process() -> Option<u64> {
+        ffi::window::memory_of_process()
+    }
+    #[cfg(not(target_os = "macos"))]
+    pub fn memory_of_process() -> Option<u64> {
+        None
     }
 }
 
@@ -252,6 +296,9 @@ mod api {
     }
     pub fn rescan() -> Vec<Vst3Descriptor> {
         Vec::new()
+    }
+    pub fn take_editor_transport_key() -> Option<super::EditorTransportKey> {
+        None
     }
     pub fn scan_new() -> Vec<Vst3Descriptor> {
         Vec::new()
@@ -308,15 +355,37 @@ mod api {
     pub fn plugin_info(_id: &str) -> Option<&'static PluginInfo> {
         None
     }
+    pub fn held_name(_id: &str) -> Option<String> {
+        None
+    }
     pub fn mono_to_stereo(_id: &str) -> bool {
         false
     }
+    pub fn failure_reason(_id: &str) -> Option<String> {
+        None
+    }
+    pub fn trying(_id: &str) -> bool {
+        false
+    }
+    pub fn tries() -> (usize, u64) {
+        (0, 0)
+    }
+    pub fn set_waiting(_on: bool) -> bool {
+        true
+    }
     pub fn release_dropped() {}
     pub fn shutdown() {}
+    pub fn hide_windows_for_exit() {}
     pub fn component_state(state: &[u8]) -> &[u8] {
         state
     }
     pub fn register_ui_thread() {}
+    pub fn reads_of_process() -> Option<u64> {
+        None
+    }
+    pub fn memory_of_process() -> Option<u64> {
+        None
+    }
 }
 
 /// Every plugin in the standard VST3 folders, `VST3_PATH` and folders added with
@@ -326,9 +395,32 @@ pub fn scan() -> Vec<Vst3Descriptor> {
     api::scan()
 }
 
-/// Forgets the cached scan (and remembered failures) and scans again.
+/// Forgets the cached scan (and remembered failures) and scans again. The scan runs without
+/// holding the registry lock, so [`scan`] and [`cached`] answer from the previous list meanwhile.
 pub fn rescan() -> Vec<Vst3Descriptor> {
     api::rescan()
+}
+
+/// A Space press made while a plugin's editor window had the keyboard.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EditorTransportKey {
+    pub shift: bool,
+    /// Ctrl (Windows, Linux) or Cmd (macOS).
+    pub command: bool,
+}
+
+/// The Space press waiting from a plugin editor window, if any; each press is returned once. The
+/// app maps it to the same transport command as Space in its own window. Only Windows editors
+/// report keys so far; elsewhere this is always `None`.
+pub fn take_editor_transport_key() -> Option<EditorTransportKey> {
+    api::take_editor_transport_key()
+}
+
+/// Hides the app's windows (Windows only; elsewhere nothing happens). Called at exit before plugins
+/// are unloaded, which can take seconds: the window disappears at once instead of showing "Not
+/// responding" until the process ends. Call it on the thread that owns the windows.
+pub fn hide_windows_for_exit() {
+    api::hide_windows_for_exit()
 }
 
 /// Scans for new and changed plugin files only: a file already read whose modified time hasn't changed is not read
@@ -397,6 +489,12 @@ pub enum ScanState {
     Ready(Vec<Vst3Descriptor>),
     /// Still scanning: `done` of `total` files so far (`total` is 0 until the files are listed).
     Scanning { done: usize, total: usize },
+}
+
+/// Whether the plugin list is ready. Copies nothing and starts nothing, so a UI can ask every
+/// frame while it draws the scan's progress ([`scan_progress`]).
+pub fn scan_done() -> bool {
+    is_scanned()
 }
 
 /// For the UI thread: the plugins if the scan is done, otherwise how far it got, never waiting
@@ -478,6 +576,19 @@ pub fn register_ui_thread() {
     api::register_ui_thread()
 }
 
+/// How much this process has read from files so far, plugins included: how many times on Windows, how many bytes that
+/// came from a disk on macOS, `None` elsewhere. No plugin says when it has loaded its sounds, but while one does, this
+/// goes up.
+pub fn reads_of_process() -> Option<u64> {
+    api::reads_of_process()
+}
+
+/// How many bytes of memory this process takes up now (macOS; `None` elsewhere). It grows while a plugin loads sounds
+/// that the system still had in memory, which [`reads_of_process`] doesn't show there.
+pub fn memory_of_process() -> Option<u64> {
+    api::memory_of_process()
+}
+
 /// Paints the app's window from a helper thread. Windows sends a paint only once no other message
 /// waits, which plugin windows can keep up for good; one asked for here waits its turn among them.
 /// It is not sent directly: that would start a frame inside whatever call of a plugin looks for
@@ -540,6 +651,7 @@ pub fn create(id: &str) -> Option<Box<dyn Plugin>> {
     parse_id(id)?;
     match api::instantiate(id) {
         Ok(p) => Some(p),
+        Err(Vst3Error::Trying(_)) => None,
         Err(e) => {
             log::warn!("{e}");
             None
@@ -553,10 +665,38 @@ pub fn plugin_info(id: &str) -> Option<&'static PluginInfo> {
     api::plugin_info(id)
 }
 
+/// The name of this plugin while it is kept switched off because an earlier run ended inside it
+/// (`soundcraft_dsp::plugin_activity::hold`).
+pub fn held_name(id: &str) -> Option<String> {
+    api::held_name(id)
+}
+
 /// Whether a `vst3:<class id>` plugin turns a mono input into a stereo output. Learned with its
 /// [`plugin_info`]; false for one that can't be loaded.
 pub fn mono_to_stereo(id: &str) -> bool {
     api::mono_to_stereo(id)
+}
+
+/// Why [`plugin_info`] has nothing for `id`, a listed plugin that was tried and failed to start (or that crashed the
+/// helper process it was tried in). `None` when it wasn't tried or isn't known.
+pub fn failure_reason(id: &str) -> Option<String> {
+    api::failure_reason(id)
+}
+
+/// Whether plugin `id` is being tried in a separate process now, before its first use here.
+pub fn trying(id: &str) -> bool {
+    api::trying(id)
+}
+
+/// How many plugins are being tried now, and how many tries ended since the program started.
+pub fn tries() -> (usize, u64) {
+    api::tries()
+}
+
+/// Whether this thread waits for a plugin that is being tried (`true` until told otherwise); returns what it was. With
+/// `false`, [`plugin_info`] and [`create`] start the try and have nothing for that plugin until it ends.
+pub fn set_waiting(on: bool) -> bool {
+    api::set_waiting(on)
 }
 
 /// Whether this thread may ask a VST3 plugin to turn text into a value. The plugin's parser is

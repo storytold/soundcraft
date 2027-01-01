@@ -32,12 +32,33 @@ fn every_input_of_every_window_has_a_name() {
         *h.state_mut() = demo_app();
         match *id {
             // They need a plugin on a track, or a value.
-            "window.plugin" | "window.plugin_close" | "window.plugin_keep" | "ui.dock" | "ui.agent_settings" | "ui.shortcut" => continue,
+            "window.plugin"
+            | "window.plugin_close"
+            | "window.plugin_keep"
+            | "window.plugin_ask_again"
+            | "ui.plugin_thumbnail"
+            | "ui.plugin_display"
+            | "ui.dock"
+            | "ui.agent_settings"
+            | "ui.shortcut" => continue,
             "ui.theme.color" | "ui.theme.export" | "ui.theme.import" => continue,
             // Only the menu opens these dialogs.
             "ui.clip_gain_dialog" | "ui.new_tracks_dialog" | "ui.bounce_dialog" => {
                 menus::invoke_menu(h.state_mut(), id, "");
                 assert!(h.state().dialogs.open_name().is_some(), "{id} opened no dialog: {}", h.state().ui.status);
+            }
+            // They act on the clip the MIDI Editor shows.
+            "ui.midi_view"
+            | "ui.midi_zoom"
+            | "ui.midi_fit"
+            | "ui.midi_zoom_in"
+            | "ui.midi_zoom_out"
+            | "ui.midi_zoom_in_vertical"
+            | "ui.midi_zoom_out_vertical" => {
+                let app = h.state_mut();
+                app.ui.show_midi_editor = true;
+                app.run("edit.select", json!({"tracks": ["Keys"]})).unwrap();
+                assert_eq!(app.run(id, json!({})).err(), None, "{id}");
             }
             _ => assert_eq!(h.state_mut().run(id, json!({})).err(), None, "{id}"),
         }

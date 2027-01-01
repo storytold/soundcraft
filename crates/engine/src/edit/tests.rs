@@ -29,6 +29,29 @@ fn clips(s: &Session, t: TrackId) -> Vec<(Samples, Samples, Samples)> {
     s.track(t).unwrap().clips().iter().map(|c| (c.start, c.length, c.source_offset())).collect()
 }
 
+#[test]
+fn the_imported_whole_length_follows_a_copy_and_leaves_with_it() {
+    let (mut s, t) = session_with_clip();
+    let mut c = s.track(t).unwrap().clips()[0].clone();
+    c.content = ClipContent::Audio { source: SourceId(500), offset: 0 };
+    c.length = 9_999;
+    remember_whole(&mut s, &c);
+    let mut copy = c.clone();
+    copy.id = crate::clip_effects::id_for_copy(&mut s, c.id);
+    assert_eq!(whole_audio_length(&s, &copy, 10_000), 9_999);
+    copy.stretch = 2.0;
+    assert_eq!(whole_audio_length(&s, &copy, 10_000), 20_000);
+    copy.stretch = 1.0;
+    copy.content = ClipContent::Audio { source: SourceId(501), offset: 0 };
+    assert_eq!(whole_audio_length(&s, &copy, 10_000), 10_000);
+
+    let mut after = std::sync::Arc::new(s.clone());
+    std::sync::Arc::make_mut(&mut after).track_mut(t).unwrap().playlist_mut().unwrap().clips.clear();
+    crate::clip_effects::forget_gone(&s, &mut after);
+    assert_eq!(whole_audio_length(&after, &c, 10_000), 10_000);
+    assert_eq!(whole_audio_length(&s, &c, 10_000), 9_999);
+}
+
 /// Sessions at `to` Hz, each with a file of `frames` samples at `from` Hz that was converted for it, and `from`.
 fn converted_files(frames: usize) -> impl Iterator<Item = (Session, SourceId, u32)> {
     [(44_100, 48_000), (48_000, 44_100), (96_000, 44_100), (22_050, 96_000)].into_iter().map(move |(from, to)| {
@@ -741,6 +764,69 @@ fn trimmed_clip_scales_a_stretched_clips_offset() {
     let c = trimmed_clip(&s, id, Some(0), None, false).unwrap();
     assert_eq!((c.start, c.source_offset()), (8000, 0));
 }
+#[test]
+fn only_a_note_that_can_be_heard_ends_a_ringing_one() {
+    let length_before = |at: i64, other: u64, muted: bool| {
+        let note = |start, length| soundcraft_midi::Note { pitch: 60, velocity: 100, release_velocity: 64, channel: 0, start, length };
+        let mut notes = [
+            ClipNote { note: note(0, 3840), clip: ClipId(1), clip_end: 960, muted: false },
+            ClipNote { note: note(at, 240), clip: ClipId(other), clip_end: 2880, muted },
+        ];
+        end_overlong_notes(&mut notes);
+        notes[0].note.length
+    };
+    assert_eq!(length_before(1920, 2, false), 1920);
+    assert_eq!(length_before(1920, 2, true), 3840);
+    assert_eq!(length_before(1920, 1, false), 3840, "in one clip they overlap");
+    assert_eq!(length_before(480, 1, false), 720, "one its own clip plays takes it over: both end together");
+    assert_eq!(length_before(0, 2, false), 240, "of two that start together, the later clip's goes on to its own end");
+}
+
+/// Shuffle's other moves that open room before a locked clip (a move in from past the lock, a
+/// longer trim) never push the gap's automation into the locked clip either.
+#[test]
+fn shuffle_room_keeps_gap_points_out_of_a_locked_clip() {
+    let setup = || {
+        let (mut s, t, [_, b, c]) = three_clips();
+        s.edit.automation_follows_edit = true;
+        s.find_clip_mut(c).unwrap().time_locked = true;
+        let d = s.new_clip_id();
+        s.track_mut(t).and_then(|t| t.playlist_mut()).unwrap().clips.push(Clip::audio(d, "d", SourceId(500), 0, 7000, 500));
+        for (at, v) in [(4600, 0.2), (5000, 0.9), (5500, 0.9)] {
+            s.track_mut(t).unwrap().lane_mut(&AutoParam::Volume).set_point(at, v);
+        }
+        (s, t, b, d)
+    };
+    let points = |s: &Session, t: TrackId| s.track(t).unwrap().automation[0].points.iter().map(|p| (p.at, p.value)).collect::<Vec<_>>();
+    let (mut s, t, _, d) = setup();
+    assert_eq!(shuffle_clips(&mut s, &[d], -4000, &[]), Ok((1, 0)));
+    assert_eq!(clips(&s, t)[2..], [(3000, 500, 0), (5000, 1000, 3000)]);
+    // The point before the lock keeps the level before the room that was made.
+    assert_eq!(points(&s, t), [(2999, 0.2), (5000, 0.9), (5500, 0.9)], "a move in from past the lock");
+    let (mut s, t, b, _) = setup();
+    trim_clip(&mut s, b, None, Some(3500), true);
+    // The trim keeps the level the gap had up to the lock, so points may be added before the lock, but none lands in it.
+    let (gap, locked): (Vec<_>, Vec<_>) = points(&s, t).into_iter().partition(|p| p.0 < 5000);
+    assert_eq!(locked, [(5000, 0.9), (5500, 0.9)], "a longer trim");
+    assert!(gap.iter().all(|p| p.0 < 5000 && p.1 == 0.2), "{gap:?}");
+}
+
+/// A locked clip inside the clip being trimmed isn't in the way of its end: the trim leaves the
+/// trimmed clip's own points alone.
+#[test]
+fn shuffle_trim_past_a_locked_clip_inside_keeps_its_points() {
+    let (mut s, t, [_, b, _]) = three_clips();
+    s.edit.automation_follows_edit = true;
+    let l = s.new_clip_id();
+    s.track_mut(t).and_then(|t| t.playlist_mut()).unwrap().clips.push(Clip::audio(l, "l", SourceId(500), 0, 1500, 300));
+    s.find_clip_mut(l).unwrap().time_locked = true;
+    for (at, v) in [(1200, 0.3), (4000, 0.5)] {
+        s.track_mut(t).unwrap().lane_mut(&AutoParam::Volume).set_point(at, v);
+    }
+    trim_clip(&mut s, b, None, Some(3500), true);
+    let points: Vec<_> = s.track(t).unwrap().automation[0].points.iter().map(|p| (p.at, p.value)).collect();
+    assert_eq!(points[0], (1200, 0.3));
+}
 
 /// Clip b (1000..3000) of [`three_clips`] with its second half turned down, and a point 500 into clip c (3000..4000).
 fn turned_down_b() -> (Session, TrackId, ClipId) {
@@ -772,7 +858,11 @@ fn shuffle_start_trim_moves_the_automation_with_the_audio() {
     assert!(lane.value_at(1700, 0.0) < -10.0, "file sample 2200 of b, now at 1700, was turned down: {:?}", lane.points);
     assert!(lane.points.iter().any(|p| p.at == c.end() - 1 && p.value < -10.0), "the curve at b's end stays: {:?}", lane.points);
     assert!(lane.points.iter().any(|p| p.at == 3000 && p.value < -3.0), "clip c's point is still 500 into it: {:?}", lane.points);
-    assert_eq!(volume(&s, t), volume(&cut, t), "the same as a Shuffle cut of the trimmed head");
+    // A cut keeps a point at each edge of what goes; the trim only where the level would change otherwise.
+    let level = |s: &Session, at| s.track(t).unwrap().lane(&AutoParam::Volume).unwrap().value_at(at, 0.0);
+    for at in (0..4_000).step_by(10).chain([1499, 2499]) {
+        assert_eq!(level(&s, at), level(&cut, at), "the same as a Shuffle cut of the trimmed head, at {at}");
+    }
 
     // Extending the start back out puts the curve back under the audio it was on.
     trim_clip(&mut s, b, Some(500), None, true);

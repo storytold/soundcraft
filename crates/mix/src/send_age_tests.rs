@@ -100,9 +100,11 @@ fn processed_insert_age_is_uncapped_while_pdc_stays_capped_and_overflow_falls_ba
         audition_lost: false,
         monitor_only: false,
         recording: false,
+        midi_only: false,
         armed_input: ArmedInput::Clips,
+        bus_pos: 0,
     };
-    let blk = Block { pos: 0, start: Some(0), frames: 16, soloed_out: false };
+    let blk = Block { pos: 0, start: Some(0), frames: 16, soloed_out: false, pre_tap: false, solo_ramp: None };
     process_strip(&source, source.track(audio).unwrap(), &mut strip, &busses, &live, blk);
     let declared_sum = 2 * MAX_LATENCY as u64 + 14;
     assert_eq!(strip.latency, MAX_LATENCY, "the existing PDC cap remains unchanged");
@@ -133,6 +135,44 @@ fn processed_insert_age_is_uncapped_while_pdc_stays_capped_and_overflow_falls_ba
     assert_eq!(aux_strip.buf, vec![vec![0.25; 16]], "overflow preserves the output instead of silencing it");
 }
 
+/// An aux that nothing goes into rests, and has little say in how late its bus is. Not so an audio track that plays its
+/// clips around a punch, also when the bus it records is silent.
+#[test]
+fn clips_around_a_punch_do_not_rest_while_the_bus_is_silent() {
+    let mut s = Session::default();
+    s.edit.set_flag(MONITOR_ARMED_INPUT, true);
+    let bus = s.add_bus("Silent", ChannelFormat::Mono);
+    let silent = BusBuf { fmt: ChannelFormat::Mono, buf: vec![vec![0.0; 16]], age: SignalAge::Empty, resting_age: SignalAge::Empty, fed: false };
+    let busses = HashMap::from([(bus, silent)]);
+    let live = LiveInput {
+        direct_monitor_available: false,
+        input: &[],
+        midi: &[],
+        ports: None,
+        midi_lost: 0,
+        audition: &[],
+        audition_lost: false,
+        monitor_only: false,
+        recording: true,
+        midi_only: false,
+        armed_input: ArmedInput::Punch { from: 4, to: 8 },
+        bus_pos: 0,
+    };
+    let blk = Block { pos: 0, start: Some(0), frames: 16, soloed_out: false, pre_tap: false, solo_ramp: None };
+    let mut rests = |kind: TrackKind| {
+        let id = s.add_track(kind, ChannelFormat::Mono, None);
+        let t = s.track_mut(id).unwrap();
+        t.mixer.input = Route::Bus(bus);
+        t.mixer.record_arm = kind == TrackKind::Audio;
+        let mut strip = Strip::new();
+        strip.buf = vec![vec![0.0; 16]];
+        process_strip(&s, s.track(id).unwrap(), &mut strip, &busses, &live, blk);
+        strip.resting
+    };
+    assert!(rests(TrackKind::Aux));
+    assert!(!rests(TrackKind::Audio));
+}
+
 /// After a jump the clock stands still until the sound from there arrives. Those frames share one pan, also when the jump
 /// is to just before the grid the pan is read on; a pan matrix for every frame would keep the audio thread busy.
 #[test]
@@ -143,7 +183,7 @@ fn frames_that_wait_for_the_sound_after_a_jump_share_one_pan() {
     t.lane_mut(&AutoParam::Pan(0)).set_point(0, -1.0);
     let (to, frames) = (64_063, 512);
     let segments = |start: Option<i64>, late: u64| {
-        let clock = Block { pos: to, start, frames, soloed_out: false }.clock(SignalAge::Known(late));
+        let clock = Block { pos: to, start, frames, soloed_out: false, pre_tap: false, solo_ramp: None }.clock(SignalAge::Known(late));
         let mut starts = vec![0];
         while let Some(end) = starts.last().map(|start| pan_segment(t, clock, *start, frames).1).filter(|end| *end < frames) {
             starts.push(end);

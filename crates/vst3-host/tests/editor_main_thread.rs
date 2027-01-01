@@ -1,9 +1,9 @@
 //! VST3 editors on the process main thread (`harness = false`: the standard harness never runs
 //! tests there). Opening a real window would flash on screen, so this only checks what the
-//! main thread changes without one: the view probe and the parameter round trip through the
-//! controller. On macOS one real window opens briefly to check that a hidden editor (as AppKit
-//! hides it while the app is inactive) stays open and a closed one doesn't; set
-//! `SOUNDCRAFT_SKIP_GUI_TESTS=1` to skip that (it is skipped anyway without a screen). The window
+//! main thread changes without one: the view probe, the parameter round trip through the
+//! controller and the track name it is told. On macOS one real window opens briefly to check that a
+//! hidden editor (as AppKit hides it while the app is inactive) stays open and a closed one doesn't;
+//! set `SOUNDCRAFT_SKIP_GUI_TESTS=1` to skip that (it is skipped anyway without a screen). The window
 //! is otherwise exercised manually (see `installed_plugins_smoke`).
 
 mod common;
@@ -18,6 +18,7 @@ fn main() {
     let dir = common::fixture_dir();
     let gain = soundcraft_vst3_host::scan_paths(&[dir.to_path_buf()]).into_iter().find(|d| d.name == "Fixture Gain").expect("fixture").id;
     choice_labels_off_the_main_thread_are_replaced(&gain);
+    a_controller_without_a_view_has_no_window(dir);
     let mut p = soundcraft_vst3_host::instantiate_plugin(&gain).expect("instantiate");
     the_view_is_probed_and_resizes_within_its_constraints(&mut p);
     let mut ed = soundcraft_dsp::Plugin::editor(&mut p).expect("editor handle");
@@ -55,6 +56,13 @@ fn main() {
     assert!((ed.param("7").unwrap_or(-1.0) - 1.5).abs() < 1e-6);
     #[cfg(target_os = "macos")]
     hidden_is_not_closed(&mut *ed);
+    // The controller's `IInfoListener` learns the name of the plugin's track, and a new one on a
+    // rename (the fixture keeps the last one at the end of its controller state).
+    for name in ["Kick", "Überkick 2"] {
+        ed.set_track_name(name);
+        let state = soundcraft_dsp::Plugin::save_state(&mut p).expect("state");
+        assert!(state.ends_with(name.as_bytes()), "{name}: {:?}", String::from_utf8_lossy(&state));
+    }
     drop(p);
     assert_eq!(ed.value_text("13", 0.375), None, "the plugin is gone");
     assert_eq!(ed.param("7"), None, "the plugin is gone");
@@ -74,6 +82,23 @@ fn main() {
     // Stays last: it shuts the host down, and no plugin starts after that.
     a_plugin_dropped_on_another_thread_goes_on_this_one(&gain);
     println!("editor_main_thread: ok");
+}
+
+/// A plugin says that it has no view only when asked for one. No window opens for it; closing
+/// forgets that so reopening asks again.
+fn a_controller_without_a_view_has_no_window(dir: &std::path::Path) {
+    let synth = soundcraft_vst3_host::scan_paths(&[dir.to_path_buf()]).into_iter().find(|d| d.name == "Fixture Synth").expect("fixture").id;
+    let mut p = soundcraft_vst3_host::instantiate_plugin(&synth).expect("instantiate");
+    let mut ed = soundcraft_dsp::Plugin::editor(&mut p).expect("editor handle");
+    assert!(ed.has_window(), "not known yet");
+    assert!(ed.open().is_err());
+    if cfg!(any(target_os = "macos", windows, unix)) {
+        assert!(!ed.has_window(), "the plugin has no view");
+        ed.close();
+        assert!(ed.has_window(), "closing forgets that it had no view");
+        assert!(ed.open().is_err());
+        assert!(!ed.has_window(), "asked again, it still has no view");
+    }
 }
 
 /// The fixture posts to a window its objects share, when it starts and when it stops. None of it may
