@@ -110,8 +110,8 @@ use automation::{
 };
 pub use clips::{clip_gain_bypassed, without_bypassed_gain};
 pub use freeze::{
-    FreezeError, FreezeRender, can_freeze, feeds as freeze_feeds, frozen_source, has_render, plays_render, same_freeze, set_frozen_late,
-    set_frozen_source,
+    FreezeError, FreezeRender, MAX_TAIL_SECS, can_freeze, feeds as freeze_feeds, frozen_source, has_render, plays_render, same_freeze,
+    set_frozen_late, set_frozen_source,
 };
 pub use instances::{
     INSTRUMENT_SLOT, InstanceSpec, NewInstance, PluginFailures, PreparedInstance, TryWaiting, create_instance, create_spec_instance,
@@ -2306,7 +2306,8 @@ impl MixEngine {
     /// aux, the earliest of those. Each aux on the way adds the aux's alignment with the other
     /// auxes for what it plays after its fader (its output and post-fader sends), but only its own
     /// latency for a pre-fader send, which is tapped before the alignment. A way through an aux
-    /// returns a different (wet) signal later, so it never moves the dry copy. Passes until
+    /// returns a different (wet) signal later, so it never moves the dry copy. A track that can't
+    /// hear its input has no time: nothing asks for it, and only auxes are on the way. Passes until
     /// nothing changes, at most one per track; no allocation.
     fn find_on_main(&mut self, s: &Session) {
         let mut at = std::mem::take(&mut self.on_main);
@@ -2347,15 +2348,15 @@ impl MixEngine {
         let silenced = |i: usize, t: &Track| {
             heed_silence && (t.mixer.mute || self.solo_muted.get(i).copied().unwrap_or(false) || active_vca(s, t).is_some_and(|vca| vca.mixer.mute))
         };
+        let counts = |t: &Track| is_live(t) && (is_aux(t) || strip::may_hear_input(s, t));
         for (i, (at, t)) in at.iter_mut().zip(&s.tracks).enumerate() {
-            *at =
-                if is_live(t) { audible_routes(s, t, silenced(i, t)).filter(|(r, _)| main_like(r)).map(|(_, pre)| own(t, pre)).min() } else { None };
+            *at = if counts(t) { audible_routes(s, t, silenced(i, t)).filter(|(r, _)| main_like(r)).map(|(_, pre)| own(t, pre)).min() } else { None };
         }
         for _ in 0..s.tracks.len() {
             let mut changed = false;
             for i in 0..at.len().min(s.tracks.len()) {
                 // A track that plays on the main mix directly keeps its own time.
-                let Some(t) = s.tracks.get(i).filter(|t| is_live(t) && !audible_routes(s, t, silenced(i, t)).any(|(r, _)| main_like(r))) else {
+                let Some(t) = s.tracks.get(i).filter(|t| counts(t) && !audible_routes(s, t, silenced(i, t)).any(|(r, _)| main_like(r))) else {
                     continue;
                 };
                 let via = audible_routes(s, t, silenced(i, t))

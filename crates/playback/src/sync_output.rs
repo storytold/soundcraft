@@ -150,7 +150,131 @@ enum Update {
     /// The callback was sent a transport command: what it had published last before that, and
     /// whether the command is a Stop.
     Wake(Option<(u64, bool)>, bool),
+    /// Release what the open ports hold, close them and keep every port closed until
+    /// [`Update::Release`]; then say so on the sender ([`hold_outputs`]).
+    // Sent only on Windows, where the MIDI inputs ask for it.
+    #[cfg_attr(not(any(windows, test)), allow(dead_code))]
+    Hold(Sender<()>),
+    /// Open the ports again after [`Update::Hold`].
+    #[cfg_attr(not(any(windows, test)), allow(dead_code))]
+    Release,
 }
+
+/// The output workers of the process, for [`hold_outputs`], each with whether it is held, and
+/// whether a hold is under way (a worker started meanwhile is held from its start).
+#[derive(Default)]
+struct Workers {
+    list: Vec<(WorkerSender, bool)>,
+    /// The holds under way: the workers are let go of when the last one is dropped.
+    holds: usize,
+}
+
+impl Workers {
+    const fn new() -> Workers {
+        Workers { list: Vec::new(), holds: 0 }
+    }
+
+    /// A worker was started: held at once while a hold is under way.
+    fn register(&mut self, worker: WorkerSender) {
+        let held = self.holds > 0 && {
+            // Its answer is not waited for: it has no port open yet.
+            let (ack, _) = channel();
+            worker.send(Update::Hold(ack)).is_ok()
+        };
+        self.list.push((worker, held));
+    }
+
+    /// The worker of a dropped `Output`: its sender goes, so the worker ends.
+    fn forget(&mut self, id: std::thread::ThreadId) {
+        self.list.retain(|(w, _)| w.worker.id() != id);
+    }
+}
+
+static WORKERS: Mutex<Workers> = Mutex::new(Workers::new());
+
+fn lock(list: &Mutex<Workers>) -> std::sync::MutexGuard<'_, Workers> {
+    list.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+#[cfg(any(windows, test))]
+/// Every MIDI output connection of the process closed ([`hold_outputs`]) until this is dropped,
+/// which lets the workers open them again. It keeps no worker's sender: an `Output` dropped
+/// meanwhile ends its worker at once.
+pub(crate) struct OutputHold {
+    list: &'static Mutex<Workers>,
+    /// How many workers were asked to close their connections.
+    #[cfg(test)]
+    asked: usize,
+}
+
+#[cfg(any(windows, test))]
+impl OutputHold {
+    #[cfg(test)]
+    fn workers(&self) -> usize {
+        self.asked
+    }
+}
+
+#[cfg(any(windows, test))]
+impl Drop for OutputHold {
+    fn drop(&mut self) {
+        let mut workers = lock(self.list);
+        workers.holds = workers.holds.saturating_sub(1);
+        // Another hold still needs the ports closed.
+        if workers.holds > 0 {
+            return;
+        }
+        for (worker, held) in workers.list.iter_mut().filter(|(_, held)| *held) {
+            let _ = worker.send(Update::Release);
+            *held = false;
+        }
+    }
+}
+
+#[cfg(windows)]
+/// Close every MIDI output connection of the process, and keep them closed until the returned
+/// hold is dropped. Waits up to `wait` for each worker to say its connections are closed; returns
+/// with the hold and whether they all did.
+///
+/// On Windows, a MIDI input port that was removed and created again is heard by a new
+/// connection only while no other handle the process opened before it is open, an output's
+/// included (#1890): the MIDI inputs close their connections and these before they open again.
+/// A worker with a port being opened on an opener thread answers once that open has ended and
+/// its connection is closed; when that is after `wait`, the caller takes its ports as not closed.
+/// A worker started while the hold is under way is held from its start.
+pub(crate) fn hold_outputs(wait: Duration) -> (OutputHold, bool) {
+    hold(&WORKERS, wait)
+}
+
+/// [`hold_outputs`] with the workers in `list`, forgetting those that went away.
+#[cfg(any(windows, test))]
+fn hold(list: &'static Mutex<Workers>, wait: Duration) -> (OutputHold, bool) {
+    let (ack, acks) = channel();
+    let asked = {
+        let mut workers = lock(list);
+        workers.holds += 1;
+        workers.list.retain_mut(|(worker, held)| {
+            *held = worker.send(Update::Hold(ack.clone())).is_ok();
+            *held
+        });
+        workers.list.len()
+    };
+    drop(ack);
+    // Not under the list's lock while waiting: an `Output` made or dropped meanwhile does not wait.
+    let deadline = Instant::now() + wait;
+    let all = (0..asked).all(|_| acks.recv_timeout(deadline.saturating_duration_since(Instant::now())).is_ok());
+    #[cfg(not(test))]
+    let _ = asked;
+    (
+        OutputHold {
+            list,
+            #[cfg(test)]
+            asked,
+        },
+        all,
+    )
+}
+
 impl Output {
     pub(crate) fn restore_port_ids(&self, ids: &BTreeMap<String, String>) {
         self.port_registry.restore(ids);
@@ -191,6 +315,7 @@ impl Output {
             {
                 Ok(thread) => {
                     let tx = WorkerSender { tx, worker: thread.thread().clone() };
+                    lock(&WORKERS).register(tx.clone());
                     self.worker = Some((tx, thread));
                 }
                 Err(e) => {
@@ -334,6 +459,8 @@ impl Output {
 impl Drop for Output {
     fn drop(&mut self) {
         if let Some((tx, worker)) = self.worker.take() {
+            let id = worker.thread().id();
+            lock(&WORKERS).forget(id);
             drop(tx);
             worker.thread().unpark();
             let _ = worker.join();
@@ -715,10 +842,11 @@ fn keep_open<C: SyncPort>(
 }
 
 /// Drop the ports no route uses any more, and close what was opened for a port no longer routed
-/// (or already open). Asks to be woken (`soon`) to look again while such an open is in progress,
-/// even with no port left to time.
+/// (or already open), or for any port while they are `held` closed. Asks to be woken (`soon`) to
+/// look again while such an open is in progress, even with no port left to time.
 fn drop_unrouted<C: SyncPort>(
     ports: &mut BTreeMap<String, Port<C>>,
+    held: bool,
     stats: &Stats,
     open: &mut impl ports::Connect<C>,
     now: Instant,
@@ -731,7 +859,7 @@ fn drop_unrouted<C: SyncPort>(
         }
         keep
     });
-    if let Some(at) = open.reap(now, |label| ports.get(label).is_some_and(|p| p.link.is_none())) {
+    if let Some(at) = open.reap(now, |label| !held && ports.get(label).is_some_and(|p| p.link.is_none())) {
         soon(at);
     }
 }
@@ -747,6 +875,140 @@ fn drive<C: SyncPort>(
     open: impl FnMut(&str) -> Result<(C, Option<String>), String>,
 ) {
     drive_ports(view, session, rx, trouble, stats, open);
+}
+
+/// Whether a worker keeps every port closed ([`Update::Hold`]), and the answer to a hold that came
+/// while a port was being opened elsewhere: given once that open has ended and what it opened is
+/// closed (the reap wants nothing while held).
+#[derive(Default)]
+struct Held {
+    on: bool,
+    answer: Option<Sender<()>>,
+    /// Released before a port being opened when the hold came had settled (the hold's wait ran
+    /// out): the worker stays held until that open has ended and what it opened is closed, so
+    /// that it is never taken, then says so ([`outputs_settled_late`]).
+    draining: bool,
+    /// Answered after the hold had stopped waiting, before its release: it said so
+    /// ([`outputs_settled_late`]), and its release parks the worker as one that settled late.
+    late: bool,
+    /// After that: still held, until the hold of the inputs that open again because of it comes
+    /// and goes (so a slow open does not race them again), or until this time at the latest.
+    parked_until: Option<Instant>,
+}
+
+/// How long a worker that settled a hold late stays held at most, waiting for the inputs' next
+/// hold ([`Held::parked_until`]).
+const PARKED: Duration = Duration::from_secs(2);
+
+/// Set when an output worker let go of a hold only after the MIDI inputs had stopped waiting for
+/// it ([`Held`]): an output handle may have been open while they opened again.
+static SETTLED_LATE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether an output worker settled a hold late since the last call: the MIDI inputs are then to
+/// be opened again, now that no output handle older than them is open.
+#[cfg(any(windows, test))]
+pub(crate) fn outputs_settled_late() -> bool {
+    SETTLED_LATE.swap(false, std::sync::atomic::Ordering::AcqRel)
+}
+
+impl Held {
+    fn start<C: SyncPort>(
+        &mut self,
+        ack: Sender<()>,
+        ports: &mut BTreeMap<String, Port<C>>,
+        stats: &Stats,
+        open: &mut impl ports::Connect<C>,
+        now: Instant,
+    ) {
+        self.on = true;
+        // A hold of its own covers what an earlier one left: its answer waits for an open under
+        // way, and its release lets go.
+        self.draining = false;
+        self.late = false;
+        self.parked_until = None;
+        close_for_hold(ports, stats, open, now);
+        if open.opening() {
+            self.answer = Some(ack);
+        } else {
+            let _ = ack.send(());
+        }
+    }
+
+    fn end<C>(&mut self, ports: &mut BTreeMap<String, Port<C>>, now: Instant) {
+        if self.answer.take().is_some() {
+            // Still waiting for a port being opened: what it opens is closed when it comes,
+            // never taken (the reap wants nothing while held).
+            self.draining = true;
+            return;
+        }
+        if std::mem::take(&mut self.late) {
+            self.parked_until = Some(now + PARKED);
+            return;
+        }
+        self.let_go(ports, now);
+    }
+
+    fn let_go<C>(&mut self, ports: &mut BTreeMap<String, Port<C>>, now: Instant) {
+        self.on = false;
+        self.draining = false;
+        self.late = false;
+        self.parked_until = None;
+        for p in ports.values_mut().filter(|p| p.link.is_none()) {
+            p.retry = now;
+        }
+    }
+
+    /// Answer the hold once no port is being opened any more; until then, look again shortly
+    /// (`soon`): the open's end does not wake the worker.
+    fn settle<C>(&mut self, ports: &mut BTreeMap<String, Port<C>>, open: &impl ports::Connect<C>, now: Instant, soon: &mut impl FnMut(Instant)) {
+        if let Some(until) = self.parked_until {
+            if now >= until {
+                self.let_go(ports, now);
+                soon(now);
+            } else {
+                soon(until);
+            }
+            return;
+        }
+        if !self.on || (self.answer.is_none() && !self.draining) {
+            return;
+        }
+        if open.opening() {
+            soon(now + OPENING_POLL);
+        } else if let Some(answer) = self.answer.take() {
+            if answer.send(()).is_err() {
+                // The hold stopped waiting before this, and is not let go of yet: the inputs may
+                // have opened again beside what the open had open.
+                log::info!("MIDI output: a port being opened settled after the MIDI inputs stopped waiting; they are opened again");
+                SETTLED_LATE.store(true, std::sync::atomic::Ordering::Release);
+                self.late = true;
+            }
+        } else if self.draining {
+            self.draining = false;
+            log::info!("MIDI output: a port being opened settled after the MIDI inputs opened again; they are opened again");
+            SETTLED_LATE.store(true, std::sync::atomic::Ordering::Release);
+            // Held on until the inputs, told so, have opened again under a hold of their own.
+            self.parked_until = Some(now + PARKED);
+            soon(now + PARKED);
+        }
+    }
+}
+
+/// [`Update::Hold`]: end what the open ports hold and close them, and close what was opened and
+/// not taken yet. They are opened again after [`Update::Release`].
+fn close_for_hold<C: SyncPort>(ports: &mut BTreeMap<String, Port<C>>, stats: &Stats, open: &mut impl ports::Connect<C>, now: Instant) {
+    for (name, p) in ports.iter_mut() {
+        if p.link.is_some() {
+            // What sounds on the device ends now: the connection that would end it is closed.
+            // Reopening resets the encoders, which go on from where the playback is.
+            release_held(name, p, stats);
+            p.link = None;
+            p.future.clear();
+            stats.connected().remove(name);
+            log::info!("MIDI output {name}: closed while the MIDI inputs are opened again");
+        }
+    }
+    open.reap(now, |_| false);
 }
 
 /// End what `p` holds on its device now, and drop what was to come but for the releases.
@@ -783,6 +1045,8 @@ fn drive_ports<C: SyncPort>(
     let mut update = None;
     let mut pending = Vec::<Event>::new();
     let mut failures = String::new();
+    // Every port is kept closed ([`Update::Hold`]).
+    let mut hold = Held::default();
     loop {
         #[cfg(test)]
         stats.iterations.fetch_add(1, Relaxed);
@@ -817,6 +1081,8 @@ fn drive_ports<C: SyncPort>(
                         messages(&mut |msg| send_now(name, p, msg, &stats));
                     }
                 }
+                Update::Hold(ack) => hold.start(ack, &mut ports, &stats, &mut open, now),
+                Update::Release => hold.end(&mut ports, now),
                 Update::Wake(before, stop) => {
                     // A Stop the callback has not answered yet still ends the notes, by its own
                     // deadline, when another command follows it.
@@ -840,12 +1106,18 @@ fn drive_ports<C: SyncPort>(
         let due: BTreeSet<String> = ports.iter().filter(|(_, p)| p.link.is_some() && now >= p.retry).map(|(name, _)| name.clone()).collect();
         let listed = if due.is_empty() { None } else { open.listed(&due) };
         for (name, p) in &mut ports {
-            keep_open(name, p, listed.as_ref(), now, &stats, &mut open);
+            if !hold.on {
+                keep_open(name, p, listed.as_ref(), now, &stats, &mut open);
+            }
             if p.link.is_some() && open.lists() {
                 soon(p.retry);
             }
             if let Some(at) = p.poll(name, now, &session, &view, &stats, &mut pending) {
-                soon(at);
+                // A closed port's retry does not wake a held worker: nothing opens before the
+                // release, which comes on the channel.
+                if !(hold.on && p.link.is_none()) {
+                    soon(at);
+                }
             }
         }
         if let Some(generation) = ports
@@ -864,7 +1136,8 @@ fn drive_ports<C: SyncPort>(
                 *old = err.map(str::to_owned);
             }
         }
-        drop_unrouted(&mut ports, &stats, &mut open, now, &mut soon);
+        drop_unrouted(&mut ports, hold.on, &stats, &mut open, now, &mut soon);
+        hold.settle(&mut ports, &open, now, &mut soon);
         let connected = ports.values().any(|p| p.link.is_some());
         if let Some((previous, deadline, stop)) = transition {
             if !connected || observed_state != previous {
@@ -905,6 +1178,23 @@ fn drive_ports<C: SyncPort>(
             clear_route(name, p, index, &stats);
         }
     }
+    drop(ports);
+    // Ended while a hold waits for an open under way, or after it stopped waiting (the `Output`
+    // was dropped): the opening thread closes what it opens, and only then is the hold answered,
+    // or, when it stopped waiting, the inputs told to open again. The worker does not wait for it.
+    // An open under way while no hold is under way is closed the same way, and nobody is told: a hold that
+    // comes before it has ended does not know of it.
+    let (answer, draining) = (hold.answer.take(), hold.draining);
+    open.end(Box::new(move || {
+        let late = match answer {
+            // A hold that stopped waiting cannot let go of a worker that has ended.
+            Some(answer) => answer.send(()).is_err(),
+            None => draining,
+        };
+        if late {
+            SETTLED_LATE.store(true, std::sync::atomic::Ordering::Release);
+        }
+    }));
 }
 
 #[cfg(test)]

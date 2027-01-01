@@ -11,7 +11,9 @@ The shared pre-fader renderer returns audio in the format of the track's strip, 
 track's own layout but for that one kind of track. Commit gives the new audio track that format
 and checks the returned channel count and frame count before adding the source or hiding the
 original track. The renderer carries every declared format, up to 7th-order Ambisonics with 64
-channels. The fixed two-second tail uses checked arithmetic; overflowing ranges or requests beyond the renderer’s sample limit return
+channels. The render goes on for two seconds after the last clip, or after its last note if that ends later, and then until the track has rung out (30 s at most), so the tail
+of a reverb or delay is whole. A steady sound that is still there then, such as the noise of a tape or dither plugin, is not a tail: the render ends
+where the tail has sunk into it, after those two seconds at the earliest. Its length uses checked arithmetic; overflowing ranges or requests beyond the renderer’s sample limit return
 an error. A command committing several tracks rolls back all of them if any selected track
 fails.
 
@@ -64,7 +66,7 @@ mono renderer’s -3 dB center-pan gain followed by `SQRT_2` compensation produc
 +0.0103 dB gain; the signal fixture accounts for that existing processing behavior.
 
 Session track metadata retains the exact layout. Generic source WAV saving still infers its
-channel mask from channel count. This change preserves the shared renderer, the fixed tail
+channel mask from channel count. This change preserves the shared renderer
 and the existing commit options.
 
 Implementation: `crates/engine/src/io/render.rs::commit_track` and
