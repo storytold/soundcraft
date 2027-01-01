@@ -2,7 +2,7 @@
 
 **Stage: pre-alpha** · next: alpha, ~5% and ~110–180 h away (the alpha gate's three failing workflows)
 
-> **Last reviewed:** 2026-11-14 · **Last updated:** 2026-12-28 · **Change:** trivial (why pre-alpha and the first Upcoming item: devices, rate and buffer can be chosen; previously trivial: macOS menu bar shortcuts; previously trivial: progress log: mix-engine verification harness, G-07 phase 1; previously trivial: AU editors hosted (#501); previously trivial: docking runs on craft-ui's `DockArea`; previously trivial: Languages table: Spanish full; previously trivial: French and Spanish partial; previously minor: long takes kept whole; previously minor: room tone fill, strict external-WAV AAF import and MIDI input in the progress log; previously trivial: Frequency Shifter plugin, Command-click target priority and cursor, Command-click automation points, plugin editors on Linux/X11, Cancel Zoom Toggle, side panels in dock columns, Auto Pan stereo balance, Alt-click returns a plugin parameter to its default, Clip List Auto Rename, Strip Silence rectangles, Strip Silence Rename, Strip Silence Extract and Separate, Clip Looping dialog, AudioSuite Vari-Fi speed ramps, Auto Pan plugin, Subharmonic plugin, Ring Modulator plugin, Float32 file headroom) · **Target:** Avid Pro Tools Ultimate 2026.4.1
+> **Last reviewed:** 2026-11-14 · **Last updated:** 2026-12-28 · **Change:** trivial (macOS signed-build plugin check recorded, #153; previously trivial: why pre-alpha and the first Upcoming item: devices, rate and buffer can be chosen; previously trivial: macOS menu bar shortcuts; previously trivial: progress log: mix-engine verification harness, G-07 phase 1; previously trivial: AU editors hosted (#501); previously trivial: docking runs on craft-ui's `DockArea`; previously trivial: Languages table: Spanish full; previously trivial: French and Spanish partial; previously minor: long takes kept whole; previously minor: room tone fill, strict external-WAV AAF import and MIDI input in the progress log; previously trivial: Frequency Shifter plugin, Command-click target priority and cursor, Command-click automation points, plugin editors on Linux/X11, Cancel Zoom Toggle, side panels in dock columns, Auto Pan stereo balance, Alt-click returns a plugin parameter to its default, Clip List Auto Rename, Strip Silence rectangles, Strip Silence Rename, Strip Silence Extract and Separate, Clip Looping dialog, AudioSuite Vari-Fi speed ramps, Auto Pan plugin, Subharmonic plugin, Ring Modulator plugin, Float32 file headroom) · **Target:** Avid Pro Tools Ultimate 2026.4.1
 
 SoundCraft is a clean-room, pure-Rust digital audio workstation that aims at full parity with
 Avid Pro Tools, and then beyond it: faster, open, scriptable and agent-controllable. This page is
@@ -42,7 +42,7 @@ been checked; macOS virtual recording and saved-clip playback passed on main, an
 Windows virtual recording was measured. Current physical checks and a Windows record-and-playback
 check are still needed; see [MIDI input verification](docs/midi-input.md#midi-input-verification).
 There is no MIDI input on FreeBSD or the web. Session interchange is still incomplete: a strict
-external-WAV AAF import subset works, but AAF export, OMF and `.ptx` do not.
+external-WAV AAF import subset and a first AAF export (not yet tried in another program) work, but OMF and `.ptx` do not.
 Readiness (~40 %) sits right at the alpha bar, but a gate failure keeps the app pre-alpha. The
 2026-10-07 estimate ("~65 % overall, 110–150 h to 100 %") counted feature presence. This one
 measures readiness and adds hardware, localization and field bug reports.
@@ -109,8 +109,8 @@ Ranked; the alpha gate, the alpha checklist and the beta plan are in [docs/roadm
 
 1. **Alpha blocker:** audio interfaces: duplex stream on one clock, hardware input mapping, ASIO in official builds (G-01); device, rate and buffer choice is in. 35–55 h.
 2. **Alpha blocker:** MIDI devices: input and recording are in (see [verification](docs/midi-input.md#midi-input-verification)); tracks play to external MIDI ports (checked on macOS with a hardware synth, and on Windows with virtual ports and a TASCAM Model 12 over USB); current physical checks, Windows record-and-playback verification, thru to gear, clock and loop/merge recording remain (G-02). 8–15 h.
-3. **Alpha blocker:** complete AAF/OMF interchange (G-03): strict external-WAV AAF import works; AAF export and OMF import/export remain. 50–90 h.
-4. macOS plugin entitlement (#153), then embedded CLAP editors on macOS (G-05). 1 h for the entitlement (needed for the mix row), then 5–10 h; AU editors are hosted (#501).
+3. **Alpha blocker:** complete AAF/OMF interchange (G-03): strict external-WAV AAF import and a first AAF export work; trying that export in other programs and OMF import/export remain. 50–90 h.
+4. Embedded CLAP editors on macOS (G-05). 4–9 h; the signed build loads third-party plugins (#153) and AU editors are hosted (#501).
 5. Land the open bug-fix PRs and clear the correctness backlog (G-04). 15–25 h.
 6. PR CI running `cargo xtask ci` on three OSes (G-14). 5–10 h.
 7. Pro Tools reference and wider fidelity cases (G-07). 15–25 h; the phase-1 verification harness is in.
@@ -200,6 +200,7 @@ mutated and truncated movies. Field reports from the first public week are track
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-12-28 | trivial | The macOS plugin entitlement is released and checked in the signed 0.21.0 build (#153); readiness estimates unchanged |
 | 2026-12-12 | trivial | Progress log: mix-engine verification harness, G-07 phase 1; estimate 20–30 → 15–25 h remaining. Readiness unchanged |
 | 2026-12-10 | trivial | AU editors hosted (#501); G-05 estimate down to 5–10 h; readiness estimates unchanged |
 | 2026-12-08 | trivial | Progress log, 2026-10-10 docking entry: the panels dock through craft-ui's shared `DockArea`. Estimates unchanged |

@@ -1,5 +1,6 @@
 //! Immutable, bounded arrangement duplication. General clipboard editing is independent.
 
+use crate::clip_effects::STEP_ROW;
 use crate::edit::keep_cut_crossfades;
 use crate::{Engine, EngineError, Result, cmd};
 use serde_json::{Value, json};
@@ -113,7 +114,7 @@ fn metadata_parts(key: &str) -> Option<(&'static str, &str, &str)> {
             return Some((prefix, id, ""));
         }
     }
-    for prefix in ["clip_fx.", "elastic.", "step_swing_state."] {
+    for prefix in ["clip_fx.", "elastic.", STEP_ROW, "step_swing_state."] {
         if let Some(rest) = key.strip_prefix(prefix) {
             let (id, _) = rest.split_once('.')?;
             return Some((prefix, id, &rest[id.len()..]));
@@ -123,7 +124,7 @@ fn metadata_parts(key: &str) -> Option<(&'static str, &str, &str)> {
 }
 
 /// The families of per-clip metadata whose keys are `<family>.<clip>.<setting>`.
-const PREFIXED_FAMILIES: [&str; 3] = ["clip_fx", "elastic", "step_swing_state"];
+const PREFIXED_FAMILIES: [&str; 4] = ["clip_fx", "elastic", "midi.step_row", "step_swing_state"];
 /// The families whose key is `<family>.<clip>`.
 const EXACT_FAMILIES: [&str; 7] =
     ["clip.bpm", "clip.len0", "clip.conformed_len", "clip.pitch", "clip_fx.bypass", "clip_gain.bypass", "midi.step_swing"];
@@ -286,8 +287,8 @@ fn check_fragment(s: &Session, c: &Clip, range: Range) -> Result<()> {
     // Per-clip effect and elastic settings describe the whole clip, so a piece can't carry them. The
     // tempo of its audio and a bypassed clip gain are the same for every piece, and the lengths that
     // Conform to Tempo recorded only count for a clip that is still that long. The swing of its steps
-    // counts from the bar.
-    let of_pieces = ["clip.bpm.", "clip.len0.", "clip.conformed_len.", "clip_gain.bypass.", "midi.step_swing.", "step_swing_state."];
+    // counts from the bar, and [`fragment`] says which pieces go without the step rows.
+    let of_pieces = ["clip.bpm.", "clip.len0.", "clip.conformed_len.", "clip_gain.bypass.", "midi.step_swing.", "step_swing_state.", STEP_ROW];
     let whole_only = |key: &String| !of_pieces.iter().any(|c| key.starts_with(c));
     let keys = clip_value_keys(s, c.id).into_iter().map(|(key, _)| key).chain(clip_flag_keys(s, c.id));
     if keys.into_iter().any(whole_only) {
@@ -308,6 +309,7 @@ fn fragment(s: &Session, c: &Clip, range: Range, start: i64, id: ClipId, delay: 
     let mut out = c.clone();
     out.id = id;
     if range.start > out.start {
+        plan.cut.insert(id);
         crate::edit::trim_start(&mut out, range.start);
         out.fade_in = soundcraft_model::Fade::default();
     }
@@ -451,6 +453,8 @@ struct Plan {
     /// Each new clip identity, the clip it came from, and whether it is all of that clip (not a piece of it).
     mappings: Vec<(ClipId, ClipId, bool)>,
     removed: BTreeSet<ClipId>,
+    /// The identities of the pieces that start mid-clip: they have ordinary step rows.
+    cut: BTreeSet<ClipId>,
     metadata: CopiedClipMetadata,
     rebased_swing: BTreeSet<u64>,
     next_id: u64,
@@ -913,17 +917,26 @@ struct CopiedClipMetadata {
     performances: Vec<(u64, soundcraft_midi::Sequence)>,
 }
 
+/// The new identities that are pieces of a clip, and what they keep of its settings.
+struct PieceIds<'a> {
+    /// The identities whose swing state was rebased (see [`fragment`]).
+    rebased_swing: &'a BTreeSet<u64>,
+    /// The identities of the pieces that start mid-clip: they have ordinary step rows.
+    cut: &'a BTreeSet<ClipId>,
+}
+
 impl CopiedClipMetadata {
     /// Gives every new clip identity the per-clip settings and saved performance of the clip it came from. Each mapping
     /// holds that clip, the new identity, and whether the new clip is all of it. A piece keeps the tempo of the clip's
     /// audio, but not the lengths that Conform to Tempo recorded for the whole clip, and it already has its part of the
-    /// performance and, for an identity in `rebased_swing`, of the swing state (see [`fragment`]). Refuses with
+    /// performance and, for an identity in `pieces.rebased_swing`, of the swing state (see [`fragment`]). A piece in
+    /// `pieces.cut` does not take the step rows. Refuses with
     /// `capacity_error` when the copies need more than `room` entries.
     fn collect(
         &mut self,
         s: &Session,
         mappings: &[(ClipId, ClipId, bool)],
-        rebased_swing: &BTreeSet<u64>,
+        pieces: PieceIds,
         parse: ParseKey,
         room: usize,
         capacity_error: impl Fn() -> EngineError,
@@ -947,7 +960,8 @@ impl CopiedClipMetadata {
         for (key, value) in &s.edit.values {
             if let Some((metadata_key, targets)) = metadata_targets(key, parse, &copies) {
                 let conformed = CONFORMED_LENGTHS.contains(&metadata_key.before_owner);
-                let takes = |(_, whole): &&(ClipId, bool)| *whole || !conformed;
+                let step_row = metadata_key.before_owner == STEP_ROW;
+                let takes = |(id, whole): &&(ClipId, bool)| (*whole || !conformed) && !(step_row && pieces.cut.contains(id));
                 check_capacity(self.values.len().saturating_add(self.flags.len()), targets.iter().filter(takes).count())?;
                 self.values.extend(targets.iter().filter(takes).map(|(id, _)| (metadata_key.for_clip(*id), *value)));
             }
@@ -955,15 +969,15 @@ impl CopiedClipMetadata {
         for key in &s.edit.flags {
             if let Some((metadata_key, targets)) = metadata_targets(key, parse, &copies) {
                 let swing = metadata_key.before_owner == crate::clip_effects::STEP_SWING_STATE;
-                let takes = |(id, _): &&(ClipId, bool)| !swing || !rebased_swing.contains(&id.0);
+                let takes = |(id, _): &&(ClipId, bool)| !swing || !pieces.rebased_swing.contains(&id.0);
                 check_capacity(self.values.len().saturating_add(self.flags.len()), targets.iter().filter(takes).count())?;
                 self.flags.extend(targets.iter().filter(takes).map(|(id, _)| metadata_key.for_clip(*id)));
             }
         }
-        let pieces: BTreeSet<u64> = self.performances.iter().map(|(id, _)| *id).collect();
+        let with_performance: BTreeSet<u64> = self.performances.iter().map(|(id, _)| *id).collect();
         for (old, targets) in copies {
             if let Some(performance) = s.midi_originals.get(&old) {
-                let others = targets.into_iter().filter(|(id, _)| !pieces.contains(&id.0));
+                let others = targets.into_iter().filter(|(id, _)| !with_performance.contains(&id.0));
                 self.performances.extend(others.map(|(id, _)| (id.0, performance.clone())));
             }
         }
@@ -981,7 +995,14 @@ impl CopiedClipMetadata {
 pub(crate) fn duplicate_whole_clip_metadata(s: &mut Session, mappings: &[(ClipId, ClipId)]) -> Result<()> {
     let mappings: Vec<_> = mappings.iter().map(|&(old, new)| (old, new, true)).collect();
     let mut metadata = CopiedClipMetadata::default();
-    metadata.collect(s, &mappings, &BTreeSet::new(), ClipMetadataKey::parse_for_track_copy, MAX_METADATA, duplicate_track_metadata_limit)?;
+    metadata.collect(
+        s,
+        &mappings,
+        PieceIds { rebased_swing: &BTreeSet::new(), cut: &BTreeSet::new() },
+        ClipMetadataKey::parse_for_track_copy,
+        MAX_METADATA,
+        duplicate_track_metadata_limit,
+    )?;
     metadata.install(s);
     Ok(())
 }
@@ -1042,6 +1063,7 @@ fn prepare(e: &Engine, p: &Value, kind: Kind) -> Result<Plan> {
         mappings: Vec::new(),
         removed: BTreeSet::new(),
         metadata: CopiedClipMetadata::default(),
+        cut: BTreeSet::new(),
         rebased_swing: BTreeSet::new(),
         next_id: first_id,
         selection: range,
@@ -1075,9 +1097,14 @@ fn prepare(e: &Engine, p: &Value, kind: Kind) -> Result<Plan> {
         };
         plan.tracks.push(TrackPlan { id, clips, automation });
     }
-    plan.metadata.collect(s, &plan.mappings, &plan.rebased_swing, ClipMetadataKey::parse, MAX_METADATA, || {
-        unsupported("copied clip metadata exceeds 65536 entries")
-    })?;
+    plan.metadata.collect(
+        s,
+        &plan.mappings,
+        PieceIds { rebased_swing: &plan.rebased_swing, cut: &plan.cut },
+        ClipMetadataKey::parse,
+        MAX_METADATA,
+        || unsupported("copied clip metadata exceeds 65536 entries"),
+    )?;
     plan.next_id = ids.next;
     plan.selection = match kind {
         Kind::Duplicate => destination,
@@ -1111,7 +1138,10 @@ pub(crate) fn run(e: &mut Engine, p: &Value, kind: Kind) -> Result<Value> {
             }
         }
     }
-    s.edit.values.retain(|key, _| !ClipMetadataKey::parse(key).is_some_and(|key| plan.removed.contains(&ClipId(key.owner))));
+    // A piece that keeps its clip's identity but not its start loses the step rows.
+    let cut_row = |key: &ClipMetadataKey| key.before_owner == STEP_ROW && plan.cut.contains(&ClipId(key.owner));
+    let removed_or_cut = |key: &ClipMetadataKey| plan.removed.contains(&ClipId(key.owner)) || cut_row(key);
+    s.edit.values.retain(|key, _| !ClipMetadataKey::parse(key).is_some_and(|key| removed_or_cut(&key)));
     s.edit.flags.retain(|key| !ClipMetadataKey::parse(key).is_some_and(|key| plan.removed.contains(&ClipId(key.owner))));
     s.midi_originals.retain(|id, _| !plan.removed.contains(&ClipId(*id)));
     // A clip that keeps its id has the swing state of its piece in place of the one it had.

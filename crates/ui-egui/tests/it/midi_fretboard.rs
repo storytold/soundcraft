@@ -392,7 +392,10 @@ fn a_short_editor_scrolls_the_body_up_to_a_fret_focused_above_it() {
     assert!(focused_fret(&h).contains("string 2 "), "Down reaches string 2: {}", focused_fret(&h));
     // The body's own scroll bar runs down its side: the body shows from its top.
     let body_top = |h: &Harness<'_, SoundApp>| {
-        h.query_all_by_role(Role::ScrollBar).map(|n| n.rect()).filter(|r| r.height() > r.width()).map(|r| r.top()).fold(f32::MIN, f32::max)
+        // The editor's own bars only: it floats over the Edit window, which has one too.
+        let editor = h.get_by_role_and_label(Role::TabPanel, "MIDI Editor").rect();
+        let bars = h.query_all_by_role(Role::ScrollBar).map(|n| n.rect());
+        bars.filter(|r| r.height() > r.width() && editor.contains_rect(*r)).map(|r| r.top()).fold(f32::MIN, f32::max)
     };
     // The wheel scrolls the body down, so string 1 goes above it.
     h.hover_at(fret_button(&h, 2, 1).rect().center());

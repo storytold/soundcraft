@@ -74,7 +74,7 @@ impl OpenRequest {
     pub fn new(e: &Engine, path: impl Into<PathBuf>) -> Self {
         // The rate is the session's, known once its file is read.
         let path = path.into();
-        let mut reader = SourceReader::new(e, 0);
+        let mut reader = SourceReader::new(e, 0, super::DecodedAudioUse::default());
         reader.overviews = Overviews::of_session(&path, e);
         Self { path, reader }
     }
@@ -90,7 +90,11 @@ impl OpenRequest {
 pub struct LoadedSession {
     pub(super) session: Session,
     pub(super) path: PathBuf,
+    /// It is a backup: once open, Save asks where to put it.
+    pub(super) backup: bool,
     pub(super) missing: Vec<String>,
+    /// The fingerprint of the file as it was read ([`super::changed_on_disk`]).
+    pub(super) seen: blake3::Hash,
 }
 
 impl Engine {
