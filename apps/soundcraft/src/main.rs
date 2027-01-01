@@ -271,6 +271,7 @@ impl eframe::App for App {
             log::warn!("bounce publication on exit: {error}");
         }
         self.0.close_autosave();
+        self.0.wait_for_clip_export();
         save_prefs(&self.2, &self.0.ui);
         if let Some(logger) = self.1 {
             logger.report_audio_thread();

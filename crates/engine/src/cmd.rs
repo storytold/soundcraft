@@ -22,7 +22,7 @@ mod edit;
 mod edit_more;
 pub(crate) mod event;
 pub(crate) mod event_more;
-mod file;
+pub(crate) mod file;
 pub mod folder_block;
 mod health;
 pub(crate) mod impulse;
@@ -141,6 +141,12 @@ pub use track_bounce::{TrackBounceJob, track_bounce_job};
 pub use view::shows_sub_counter;
 
 pub type Run = fn(&mut Engine, &Value) -> Result<Value>;
+/// How a registered command executes: immediately, or split into prepare + background write for native clip exports.
+#[derive(Clone, Copy)]
+pub enum CommandRun {
+    Immediate(Run),
+    ClipExport(fn(&Engine, &Value) -> Result<crate::io::ClipExport>),
+}
 /// `Err(reason)` = disabled.
 pub type Enabled = fn(&Engine) -> std::result::Result<(), String>;
 
@@ -154,7 +160,7 @@ pub struct CommandSpec {
     /// Human/agent parameter documentation.
     pub params: &'static str,
     pub enabled: Enabled,
-    pub run: Run,
+    pub run: CommandRun,
     pub journal: bool,
     pub undoable: bool,
     /// Only touches `edit.zoom`, through `Engine::zoom_mut`.
@@ -194,14 +200,15 @@ impl CommandSpec {
 /// neither journaled nor undone.
 #[macro_export]
 macro_rules! cmd {
-    (query $($t:tt)*) => { $crate::cmd!(@spec false, false, false; $($t)*) };
-    (noundo $($t:tt)*) => { $crate::cmd!(@spec true, false, false; $($t)*) };
-    (view $($t:tt)*) => { $crate::cmd!(@spec false, false, true; $($t)*) };
-    (live $($t:tt)*) => { $crate::cmd!(@spec false, false, false; $($t)*) };
-    (@spec $journal:literal, $undoable:literal, $view:literal; $id:literal, $label:literal, [$($m:literal),*], $sc:expr, $params:literal, $en:expr, $run:expr) => {
-        $crate::cmd::CommandSpec { id: $id, label: $label, menu: &[$($m),*], shortcut: $sc, params: $params, enabled: $en, run: $run, journal: $journal, undoable: $undoable, view: $view }
+    (query $($t:tt)*) => { $crate::cmd!(@spec Immediate, false, false, false; $($t)*) };
+    (noundo $($t:tt)*) => { $crate::cmd!(@spec Immediate, true, false, false; $($t)*) };
+    (view $($t:tt)*) => { $crate::cmd!(@spec Immediate, false, false, true; $($t)*) };
+    (live $($t:tt)*) => { $crate::cmd!(@spec Immediate, false, false, false; $($t)*) };
+    (clip_export $($t:tt)*) => { $crate::cmd!(@spec ClipExport, true, false, false; $($t)*) };
+    (@spec $kind:ident, $journal:literal, $undoable:literal, $view:literal; $id:literal, $label:literal, [$($m:literal),*], $sc:expr, $params:literal, $en:expr, $run:expr) => {
+        $crate::cmd::CommandSpec { id: $id, label: $label, menu: &[$($m),*], shortcut: $sc, params: $params, enabled: $en, run: $crate::cmd::CommandRun::$kind($run), journal: $journal, undoable: $undoable, view: $view }
     };
-    ($id:literal, $($t:tt)*) => { $crate::cmd!(@spec true, true, false; $id, $($t)*) };
+    ($id:literal, $($t:tt)*) => { $crate::cmd!(@spec Immediate, true, true, false; $id, $($t)*) };
 }
 
 pub fn command_specs() -> &'static [CommandSpec] {
