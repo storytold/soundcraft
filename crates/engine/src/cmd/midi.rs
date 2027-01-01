@@ -700,6 +700,25 @@ pub(super) fn edit_seq<R>(e: &mut Engine, id: ClipId, edit: impl FnOnce(&mut Seq
     Some(r)
 }
 
+/// [`edit_seq`] that also sorts the copy ([`sort_tracked`]) and gives where each note went in the
+/// sort. `edit` must leave the notes and controllers in the order it found them: they are compared
+/// with the old ones, by place in the list, to keep the clip's Step Swing history
+/// ([`crate::clip_effects::follow_swing`]). `None` if `id` is not a MIDI clip.
+pub(super) fn edit_seq_sorted<R>(e: &mut Engine, id: ClipId, edit: impl FnOnce(&mut Sequence) -> R) -> Option<(R, Vec<usize>)> {
+    let (r, new_of, before, after) = edit_seq(e, id, |sequence| {
+        let before = (sequence.notes.clone(), sequence.ctrls.clone());
+        let r = edit(sequence);
+        let after = (sequence.notes.clone(), sequence.ctrls.clone());
+        let new_of = sort_tracked(sequence);
+        (r, new_of, before, after)
+    })?;
+    // The notes Step Swing moved are known by what they are now: the edit may change that too.
+    if before.0 != after.0 {
+        crate::clip_effects::follow_swing(e.session_mut(), id, (&before.0, &after.0), (&before.1, &after.1));
+    }
+    Some((r, new_of))
+}
+
 fn notes(e: &mut Engine, p: &Value) -> Result<Value> {
     let id = clip_id(p, "midi.notes")?;
     match e.session().find_clip(id).map(|(_, c)| &c.content) {

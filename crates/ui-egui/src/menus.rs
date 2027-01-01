@@ -373,7 +373,7 @@ pub fn tree() -> Vec<MenuNode> {
     {
         let at = ops.children.iter().position(|n| n.path == "Event > MIDI Operations > Transpose...").map_or(ops.children.len(), |i| i + 1);
         let leaf = |label: &str| MenuNode { label: label.into(), path: format!("Event > MIDI Operations > {label}"), children: Vec::new() };
-        ops.children.splice(at..at, [leaf("Reverse Notes"), leaf("Invert Pitches")]);
+        ops.children.splice(at..at, [leaf("Reverse Notes"), leaf("Invert Pitches"), leaf("Double Length"), leaf("Halve Length")]);
     }
     // Not in the incumbent catalog, but the only UI path to an empty MIDI clip (#282).
     // It creates a clip rather than acting on the selected ones, so it leads the Clip menu.
@@ -1009,6 +1009,16 @@ fn menu_only(app: &mut SoundApp, id: &str) -> bool {
         "file.get_info" => app.ui.show_session_info = true,
         // Its dialog had no clip to show, and without one the command would reset the clips.
         "clip.elastic_properties" => app.ui.say(app.ui.language.text("Select an audio clip.").to_owned()),
+        // On the notes selected in the MIDI Editor while it shows them, otherwise on the selected clips. What they
+        // leave undone is said.
+        "event.double_length" | "event.halve_length" => {
+            let params = crate::panels::midi_editor::selected_notes(app).unwrap_or_else(|| json!({}));
+            if let Ok(reply) = app.run(id, params)
+                && let Some(said) = crate::panels::midi_editor::scale_result_words(&reply)
+            {
+                app.ui.say(said);
+            }
+        }
         // The amount is chosen in the MIDI Operations window.
         "event.change_velocity" => {
             app.ops.midi_op = "change velocity".into();

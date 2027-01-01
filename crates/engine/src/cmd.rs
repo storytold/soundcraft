@@ -1,6 +1,7 @@
 //! The command registry. One module per menu area; each exposes `specs()`.
 
 use crate::{Engine, EngineError, Result};
+pub(crate) use event::forget_stale_scale_spans;
 pub(crate) use midi::NoteSteps;
 use serde_json::Value;
 use soundcraft_model::{ClipId, Session, TrackId};
@@ -110,6 +111,7 @@ pub use clap::{hosted_plugin_name, plugin_info};
 pub use clip::{elastic_ratio, selected_gain_is_bypassed};
 pub use clip_more::is_looped;
 pub use event::humanize_preview;
+pub use event::{notes_past_end, notes_past_end_in};
 pub use event_more::{BEAT_ANALYSIS_MAX_MINUTES, MIDI_OFFSET_SECONDS, identify_start_tick, note_value_name, note_value_ticks, select_split_preview};
 pub use file::{bounce_job, stems_job};
 pub(crate) use impulse_library::Run as ImpulseRun;
