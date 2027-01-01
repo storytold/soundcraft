@@ -241,6 +241,14 @@ fn tracks_keep_their_folder_mix_and_order() {
 }
 
 #[test]
+fn a_long_list_of_what_is_not_read_names_the_first_and_counts_the_rest_once() {
+    let tracks: String = (0..30).map(|i| format!(r#"<Track contentType="notes" id="n{i}" name="Keys {}"/>"#, i % 15)).collect();
+    let s = with(&tracks, "", "");
+    let [line] = s.left_out.as_slice() else { panic!("{:?}", s.left_out) };
+    assert!(line.contains("Keys 0, Keys 1,") && line.ends_with("Keys 9 and 5 more"), "{line}");
+}
+
+#[test]
 fn what_is_not_read_is_named() {
     let tracks = r#"<Track contentType="notes" id="b" name="Bass"><Channel><Devices><Vst3Plugin deviceName="Synth" deviceRole="instrument"/></Devices><Sends><Send><Volume unit="linear" value="1"/></Send></Sends></Channel></Track>
         <Track contentType="audio" id="t1" name="Vox"/><Track id="e" name="Echo"><Channel role="effect"/></Track>"#;

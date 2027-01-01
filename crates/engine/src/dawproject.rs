@@ -29,8 +29,6 @@ const GAIN_DB: (f32, f32) = (-144.0, 36.0);
 const MAX_OVERLAPS: usize = 10_000_000;
 /// The most clips a track may come to have: a clip over another can leave two parts of it.
 const MAX_PARTS: usize = 200_000;
-/// How many channels are followed to find where a track comes out.
-const MAX_HOPS: usize = 1_000;
 const FADER_DB: (f32, f32) = (-144.0, 12.0);
 
 fn bad(message: impl Into<String>) -> EngineError {
@@ -129,22 +127,34 @@ fn extension(file: &SongFile) -> Option<String> {
 
 /// What an import leaves out or changes: each kind once, with the names it goes for.
 #[derive(Default)]
-struct Notes(BTreeMap<&'static str, Vec<String>>);
+struct Notes(BTreeMap<&'static str, Names>);
+
+#[derive(Default)]
+struct Names {
+    /// The first [`NAMED`] of them, as met.
+    first: Vec<String>,
+    seen: HashSet<String>,
+}
+
+/// How many names a line shows.
+const NAMED: usize = 20;
 
 impl Notes {
     fn add(&mut self, what: &'static str, name: impl Into<String>) {
         let (names, name) = (self.0.entry(what).or_default(), name.into());
-        if !names.contains(&name) {
-            names.push(name);
+        if name.is_empty() || names.seen.contains(&name) {
+            return;
         }
+        if names.first.len() < NAMED {
+            names.first.push(name.clone());
+        }
+        names.seen.insert(name);
     }
 
     fn lines(self) -> Vec<String> {
-        const SHOWN: usize = 20;
-        let line = |(what, names): (&str, Vec<String>)| {
-            let names: Vec<_> = names.into_iter().filter(|n| !n.is_empty()).collect();
-            let more = names.len().saturating_sub(SHOWN);
-            let shown = names.into_iter().take(SHOWN).collect::<Vec<_>>().join(", ");
+        let line = |(what, names): (&str, Names)| {
+            let more = names.seen.len().saturating_sub(names.first.len());
+            let shown = names.first.join(", ");
             match (shown.is_empty(), more) {
                 (true, _) => what.to_owned(),
                 (_, 0) => format!("{what}: {shown}"),
@@ -293,7 +303,7 @@ pub fn import_into(engine: &Engine, params: &Value, offered: Option<DawprojectRe
         sources.insert(file, Played { id, frames, channels });
     }
     let wide = sources.values().any(|s| s.channels > 2);
-    let mut add = Adding { song: &song, sources, session: target, new_session, ids: HashMap::new(), wide, overlaps: 0, notes };
+    let mut add = Adding { song: &song, sources, session: target, new_session, ids: HashMap::new(), ways: HashMap::new(), wide, overlaps: 0, notes };
     for index in &picked {
         add.track(*index)?;
     }
@@ -389,6 +399,8 @@ struct Adding<'a> {
     new_session: bool,
     /// The tracks made so far, by their place in the song.
     ids: HashMap<usize, TrackId>,
+    /// The bus that a channel sent to this track of the song ends up in; none for the main mix.
+    ways: HashMap<usize, Option<Route>>,
     /// Whether a file it plays has more than two channels.
     wide: bool,
     /// See [`MAX_OVERLAPS`].
@@ -477,7 +489,25 @@ impl Adding<'_> {
             }
         };
         let bus = |i: usize| self.session.track(*self.ids.get(&i)?).filter(|t| t.kind == TrackKind::Folder).map(|t| t.mixer.input.clone());
-        let Some(bus) = std::iter::successors(next(&index), next).take(MAX_HOPS).find_map(bus) else { return };
+        // Every step is kept, so that many channels on one long way take that way once.
+        let (mut passed, mut at) = (Vec::new(), next(&index));
+        let end = loop {
+            let Some(i) = at else { break None };
+            if let Some(known) = self.ways.get(&i) {
+                break known.clone();
+            }
+            // Until the end is known: a way that comes back here goes to the main mix.
+            self.ways.insert(i, None);
+            passed.push(i);
+            if let Some(bus) = bus(i) {
+                break Some(bus);
+            }
+            at = next(&i);
+        };
+        for i in passed {
+            self.ways.insert(i, end.clone());
+        }
+        let Some(bus) = end else { return };
         let track = self.ids.get(&index).and_then(|id| self.session.track_mut(*id));
         if let Some(track) = track.filter(|t| t.kind != TrackKind::Master) {
             track.mixer.output = bus;

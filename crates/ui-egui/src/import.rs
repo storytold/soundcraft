@@ -652,7 +652,8 @@ fn finish(app: &mut SoundApp) {
         return;
     }
     // Its tracks are added once playback has stopped, the take is written, and a drag has ended, which holds the session for Undo.
-    let held = app.engine.transport.playing || app.engine.transport.recording || app.finishing.is_some() || app.gesture.is_some();
+    let taking = app.engine.transport.recording || app.take_tail.is_some() || app.finishing.is_some();
+    let held = app.engine.transport.playing || taking || app.gesture.is_some();
     let Some(r) = &mut app.imports.running else { return };
     let held = held && r.job.kind == Kind::Dawproject;
     if held && r.ready.is_some() {
@@ -2007,6 +2008,12 @@ mod tests {
         step(&mut app, &ctx);
         assert!(app.imports.busy() && app.engine.session().tracks.is_empty(), "it waits for playback to stop");
         app.engine.transport.playing = false;
+        // A punch that still takes in its end: placing the song would wait for it and hold the window up.
+        let soon = app.clock_now() + std::time::Duration::from_secs(5);
+        app.take_tail = Some(crate::TakeTail { until: soon, frames: None, bound: soon, end: app.take_end(None, false) });
+        step(&mut app, &ctx);
+        assert!(app.take_tail.is_some() && app.imports.busy() && app.engine.session().tracks.is_empty(), "it waits for the take");
+        app.take_tail = None;
         settle(&mut app, &ctx);
         let s = app.engine.session();
         assert_eq!((s.tracks.len(), s.tracks[0].name.as_str(), s.tracks[0].clips().len()), (1, "Vox", 1));

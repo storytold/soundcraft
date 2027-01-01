@@ -427,6 +427,28 @@ fn a_track_comes_out_where_its_channel_goes() {
 }
 
 #[test]
+fn a_channel_reaches_its_folder_past_any_number_of_folders_left_out() {
+    const N: usize = 1_500;
+    let past: String = (0..N)
+        .map(|i| {
+            let to = if i + 1 < N { format!("c{}", i + 1) } else { "cg".into() };
+            format!(r#"<Track contentType="tracks" id="f{i}" name="F{i}"><Channel role="submix" id="c{i}" destination="{to}"/></Track>"#)
+        })
+        .collect();
+    let tracks = format!(
+        r#"{past}<Track contentType="tracks" id="g" name="Group"><Channel role="submix" id="cg" destination="cm"/></Track>
+        <Track contentType="audio" id="a" name="Vox"><Channel id="ca" destination="c0"/></Track>
+        <Track contentType="audio" id="m" name="Main"><Channel role="master" id="cm"/></Track>"#
+    );
+    let f = Fixture::new(&xml(&tracks, "", ""), &[]);
+    let (mut e, mut params) = (empty(), f.params());
+    params["selected"] = json!([N, N + 1]);
+    e.execute("file.import_dawproject", &params).unwrap();
+    let t = &e.session().tracks;
+    assert_eq!((t[1].name.as_str(), &t[1].mixer.output), ("Vox", &t[0].mixer.input));
+}
+
+#[test]
 fn a_song_larger_than_the_session_has_room_for_is_refused() {
     let f = band();
     let _limit = crate::io::SessionAudioLimit::set(1_000_000);

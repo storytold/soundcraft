@@ -10,7 +10,7 @@
 use crate::{ImportError, invalid};
 use craft_xml::El;
 use soundcraft_time::{TICKS_PER_QUARTER, TempoMap};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
 
 type Result<T> = std::result::Result<T, ImportError>;
@@ -191,20 +191,34 @@ pub fn read(xml: &[u8]) -> Result<Song> {
 
 /// What is left out, by kind, with where it was.
 #[derive(Default)]
-struct LeftOut(BTreeMap<&'static str, Vec<String>>);
+struct LeftOut(BTreeMap<&'static str, Places>);
+
+#[derive(Default)]
+struct Places {
+    /// The first [`NAMED`] of them, as met.
+    first: Vec<String>,
+    seen: HashSet<String>,
+}
+
+/// How many places a line names.
+const NAMED: usize = 10;
 
 impl LeftOut {
     fn note(&mut self, what: &'static str, place: impl Into<String>) {
         let (places, place) = (self.0.entry(what).or_default(), place.into());
-        if !place.is_empty() && !places.contains(&place) {
-            places.push(place);
+        if place.is_empty() || places.seen.contains(&place) {
+            return;
         }
+        if places.first.len() < NAMED {
+            places.first.push(place.clone());
+        }
+        places.seen.insert(place);
     }
-    /// One line for each kind, naming at most ten places.
+    /// One line for each kind, naming at most [`NAMED`] places.
     fn lines(self) -> Vec<String> {
-        let line = |(what, places): (&str, Vec<String>)| {
-            let more = places.len().saturating_sub(10);
-            let named = places.into_iter().take(10).collect::<Vec<_>>().join(", ");
+        let line = |(what, places): (&str, Places)| {
+            let more = places.seen.len().saturating_sub(places.first.len());
+            let named = places.first.join(", ");
             match (named.is_empty(), more) {
                 (true, _) => format!("Left out: {what}"),
                 (false, 0) => format!("Left out: {what}: {named}"),

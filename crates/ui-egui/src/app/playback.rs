@@ -1278,7 +1278,7 @@ impl SoundApp {
 
     /// How a record pass that ends now is finished (see [`TakeEnd`]). The player may run on while
     /// the take is finished: where it is now is where the pass ended, not where it is after that.
-    fn take_end(&self, midi_pass: Option<u64>, cut: bool) -> TakeEnd {
+    pub(crate) fn take_end(&self, midi_pass: Option<u64>, cut: bool) -> TakeEnd {
         let stopped_at = super::midi::pass_stop(self.player.as_ref().map(|p| p.position()), self.engine.transport.position);
         TakeEnd {
             midi_pass,
