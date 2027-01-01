@@ -2053,7 +2053,7 @@ impl AudioState {
         // at the rate that is there now, at the same speed.
         let step = self.step(speed);
         #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
-        let presentation = self.presentation(callback_frames, speed, step);
+        let (presentation, silence) = (self.presentation(callback_frames, speed, step), self.held);
         // At the session's own rate and normal speed frames go out as they were rendered. Else a
         // filter reads between them, up to `ahead` frames past the one that is played; also when another
         // speed has left the playhead between two frames.
@@ -2132,7 +2132,17 @@ impl AudioState {
             self.move_playhead();
         }
         #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
-        self.publish_presentation(presentation, callback_frames, step);
+        let next = {
+            self.publish_presentation(presentation, callback_frames, step);
+            let waited = self.held / step;
+            self.held = (self.held - callback_frames as f64 * step).max(0.0);
+            if waited >= callback_frames as f64 {
+                // Nothing of a start that waits is heard yet: a later callback stamps it.
+                self.break_heard();
+                return;
+            }
+            next.and_then(|h| Some(super::latency::Heard { sample: h.sample + silence, when: h.when.shifted(waited / self.device_rate)?, ..h }))
+        };
         self.stamp_heard(next, first_latency.unwrap_or(self.pending_latency));
     }
 
@@ -2203,7 +2213,6 @@ impl AudioState {
             self.old_tail = None;
             let at = (whole(self.held / step).ceil() as usize).min(frames);
             let into = at as f64 * step - self.held;
-            self.held = (self.held - frames as f64 * step).max(0.0);
             if at == frames {
                 return;
             }

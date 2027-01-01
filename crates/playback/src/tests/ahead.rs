@@ -515,3 +515,54 @@ fn a_midi_output_plays_with_the_audio_when_a_start_waits() {
     }
     assert!(waited > 0, "some starts waited");
 }
+
+/// The time a start was heard, which places what is recorded, is when its audio came out, also when it waited.
+#[test]
+fn a_start_that_waits_is_stamped_when_it_is_heard() {
+    use crate::latency::Moment;
+    let (from, input) = (RATE, Duration::from_millis(3));
+    let (mut s, ids) = song();
+    let audio = craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.5; 3 * RATE as usize]] };
+    s.pool.insert(SourceId(1000), Arc::new(SourceAudio::new(audio)));
+    s.tracks.retain(|t| t.id == ids[0]);
+    s.track_mut(ids[0]).unwrap().mixer.inserts.fill(None);
+    let mut waited = 0;
+    for (device, frames, punch) in [(48_000.0, 64, false), (48_000.0, 256, true), (44_100.0, 256, false), (44_100.0, 1_024, true)] {
+        let mut p = Pair::new(&s);
+        let one = &mut p.0[1];
+        one.st.device_rate = device;
+        // No time to get anything ready within a callback, so the start waits for the helpers.
+        one.st.ahead_patience = Some(Duration::ZERO);
+        one.shared.output_latency.observe(Some(Duration::ZERO), 480, 48_000);
+        let start = Instant::now() + Duration::from_secs(1);
+        let after = |n: usize| n as f64 / device;
+        let mut heard: Vec<f32> = Vec::new();
+        let mut fill = |one: &mut One| {
+            one.st.callback_at = Some(start + Duration::from_secs_f64(after(heard.len())));
+            one.st.playback_clock = Some(after(heard.len()));
+            let mut out = vec![0.0f32; 2 * frames];
+            one.st.fill(&mut out, 2);
+            heard.extend(out.iter().step_by(2));
+            heard.len()
+        };
+        one.tx.send(Cmd::Play { id: 0, from, end: None, looped: None }).unwrap();
+        fill(one);
+        if punch {
+            one.shared.heard.begin_record();
+            one.tx.send(Cmd::Recording(true, 0)).unwrap();
+        }
+        while fill(one) < (device * 0.3) as usize {
+            std::thread::sleep(Duration::from_micros(300));
+        }
+        let sounds = heard.iter().position(|x| x.abs() > 0.1).unwrap();
+        waited += usize::from(sounds > 8);
+        // A take whose first sample came in with the callback before the one that began the pass.
+        let first = Moment { at: start, clock: Some(-input.as_secs_f64()) };
+        let take = one.shared.heard.take_start_heard(from as f64, 48_000.0, None, Some(first), Some(input)).unwrap().0;
+        for stamp in [one.shared.heard.heard_at(from as f64, 48_000.0).unwrap().0, take] {
+            let off = stamp.at.saturating_duration_since(start).as_secs_f64() - after(sounds);
+            assert!(off.abs() < 0.0005, "{device} Hz, {frames} frames, punch {punch}: {off:.4} s from the first audio");
+        }
+    }
+    assert!(waited > 0, "some starts waited");
+}
