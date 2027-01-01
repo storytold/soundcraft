@@ -66,6 +66,12 @@ sending. A new track sends nothing until you choose.
   come back (one cable carried both, say), the reconnected port gets pedal up, All Notes Off and
   All Sound Off on all 16 channels at once. The log records each port opened, lost and
   reconnected.
+- On Windows, when a MIDI input port is plugged in, plugged back or switched on, every MIDI
+  output port is closed while the inputs open again, then reopened: an output port left open
+  would keep the input silent. The notes and sustain pedals they hold are released first, and
+  playing carries on from the play position once they are open again; the log says "closed while
+  the MIDI inputs are opened again". A virtual MIDI driver can also break an open output whenever
+  one of its ports is removed or created: the port is then reconnected as above.
 - When a name is bound to another physical port while it is open (a recalled window
   configuration can do that), the notes and sustain pedals the old port holds are released on it
   before it is closed, then the new port is opened and quieted as above.
@@ -122,10 +128,11 @@ available.
   clips left it down, then All Notes Off on each channel used.
 - **Locate and loop** while playing send the Note-Offs and pedal up, but no All Notes Off.
 - A note whose clip is edited or deleted while it sounds still ends when it was due to.
-- **Mute** on a MIDI track, a solo on another track (unless this one is Solo Safe) and mute
-  automation stop the track's output and end its sounding notes. On an instrument track, Mute and
-  solo act on the audio only, so its MIDI output keeps playing; set its output to **No MIDI
-  output** to silence it.
+- **Mute** on a MIDI or instrument track, a solo on another track (unless this one is Solo Safe) and
+  mute automation stop the track's MIDI output and end its sounding notes. So do Mute and mute
+  automation on the track's VCA Master.
+- To hear your synth through an audio or aux track and solo that track, make the track that plays the
+  synth Solo Safe, or solo it too.
 - **Changing a track's port or channel while playing**, and muting it, making it inactive or
   deleting it, ends its sounding notes on the old port and channel; if no other track plays
   there, the sustain pedal goes up there too. A track that starts playing to a port and channel

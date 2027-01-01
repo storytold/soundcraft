@@ -362,6 +362,8 @@ impl SoundApp {
                 self.sample_reads.push(sampler_window::SampleRead { track, file });
             }
         }
+        // The files placed at once were the whole batch, unless some wait in the queue or for the shell.
+        crate::import::end_batch(self);
     }
 
     /// Makes the dropped file at `path` the response of the IR Reverb in `slot` of `track`, as one

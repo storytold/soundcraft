@@ -2,6 +2,8 @@
 //! Updates, as craft-update's dialogs on the app's [`DialogHost`](craft_ui::dialog::DialogHost).
 
 use crate::SoundApp;
+#[cfg(target_arch = "wasm32")]
+use crate::controls::EditorUi as _;
 
 #[cfg(not(target_arch = "wasm32"))]
 use craft_ui::dialog::DialogResult;
@@ -128,7 +130,7 @@ pub(crate) fn show(app: &mut SoundApp, ctx: &egui::Context) {
     #[cfg(not(target_arch = "wasm32"))]
     {
         // The restart helper is scheduled before the app closes, so no update starts over unsaved work or a take being recorded.
-        let clean = !app.has_unsaved_changes() && !app.engine.transport.recording;
+        let clean = !app.has_unsaved_changes() && app.unstored_plugins.is_empty() && !app.engine.transport.recording;
         // Answered before the dialog is kept open below, so a dismissed result does not open again at once.
         match app.framework_dialogs.take::<UpdateCheckDialog>() {
             Some(DialogResult::Ok(CheckChoice::CheckNow | CheckChoice::CheckAgain)) => app.updates_rt.check_requested = true,
@@ -180,7 +182,7 @@ pub(crate) fn show(app: &mut SoundApp, ctx: &egui::Context) {
             .collapsible(false)
             .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
             .show(ctx, |ui| {
-                ui.label(crate::localization::text("Update check is not supported in the web browser."));
+                ui.caption(crate::localization::text("Update check is not supported in the web browser."));
             });
         crate::panels::escape_window(ctx, &shown, &mut open);
         app.updates_rt.manual_window_open = open;
