@@ -31,6 +31,11 @@ timeline without sound. Restore the exact filename in the same folder and reopen
 the session to hear them. A WAV with the same stem and another extension stays
 separate. AIFF-C and dedicated AIFCDescriptor support are outside this path.
 
+A composition with embedded audio can use those linked files on the same track.
+The preview counts identified AIFF clips in `storage.aiff` when present. A missing PCM
+file has no header to identify, so it contributes only to the offline count. Import
+rechecks the selected files against the containers identified in the preview.
+
 ## Untrusted input and provenance
 
 AAF files are treated as hostile input; the bounds (sector chains, directory size, stream

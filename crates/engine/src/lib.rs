@@ -30,6 +30,7 @@ mod live;
 #[cfg(any(unix, windows))]
 pub use io::managed;
 pub mod no_input;
+pub mod open_files;
 pub mod plugin_catalog;
 pub mod plugin_scan;
 pub mod plugin_thumbnails;
@@ -1831,6 +1832,19 @@ impl Engine {
 
     pub fn undo_history(&self) -> Vec<String> {
         self.undo.iter().map(|h| h.label.clone()).collect()
+    }
+
+    /// The names of the session's plugins that are kept switched off after a crash.
+    pub fn switched_off_plugins(&self) -> Vec<String> {
+        let names: std::collections::BTreeSet<String> = cmd::clap::held_by_track(&self.doc).into_iter().map(|(_, name)| name).collect();
+        names.into_iter().collect()
+    }
+
+    /// Those of [`Engine::switched_off_plugins`] on one track, and whether each is its instrument. None for a track
+    /// heard by its frozen render, which has their sound.
+    pub fn switched_off_on(&self, track: TrackId) -> Vec<(String, bool)> {
+        let live = self.doc.track(track).filter(|t| !soundcraft_mix::plays_render(&self.doc, t));
+        live.map(cmd::clap::held_heard).unwrap_or_default()
     }
 
     /// Rebase a cancelled Zoom Toggle height over nearby history that didn't change that track's

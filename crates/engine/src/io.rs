@@ -6,6 +6,7 @@ use serde_json::{Value, json};
 use soundcraft_model::FileFormat;
 use soundcraft_model::{BusId, ChannelFormat, Clip, ClipContent, Session, Source, SourceAudio, SourceId, TrackId, TrackKind};
 use soundcraft_time::{Range, SampleRate, Samples};
+use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -501,13 +502,16 @@ use bundle::BundleLimits;
 pub use bundle::{BUNDLE_EXTENSION, open_session_bytes, session_bundle};
 pub(crate) use import::RenderFolder;
 use import::soundtrack_name;
+pub(crate) use import::{
+    DecodedAudioUse, MAX_IMPORT_SAMPLES, Placed, at_rate, decode_whole, fits_whole, limit_within, new_track_format, place_decoded, response_at_rate,
+    stamp_at_rate, why_unconverted,
+};
 pub use import::{
     DecodedImport, ImportTo, LargeImport, PreparedMovie, add_source, decode_import, decode_import_into, frames_on_disk, import_audio_bytes,
-    load_sampler_bytes, prepare_movie, relink_videos,
+    load_sampler_bytes, prepare_movie, relink_videos, remaining_beside_disk, remaining_decoded_audio,
 };
 #[cfg(test)]
-pub(crate) use import::{ImportLimit, WHOLE_READS};
-pub(crate) use import::{MAX_IMPORT_SAMPLES, Placed, at_rate, fits_whole, new_track_format, place_decoded, response_at_rate, stamp_at_rate};
+pub(crate) use import::{ImportLimit, SessionAudioLimit, WHOLE_READS};
 #[cfg(any(unix, windows))]
 pub use import::{decode_into, decode_link};
 pub(crate) use in_memory::{InMemory, is_short, noted};
@@ -538,7 +542,8 @@ pub(crate) use render::{
 #[cfg(test)]
 pub(crate) use session::StreamThreshold;
 pub(crate) use session::{
-    SourceReader, backup_original, cut_short, followed_from, frames_to_save, linked, open_session_linked, save_session_warned, still_write_again,
+    Hold, SourceReader, backup_original, cut_short, followed_from, frames_to_save, linked, may_stream, open_session_linked, save_session_warned,
+    still_write_again,
 };
 pub use session::{changed_on_disk, follow_saved_copy, open_session, save_copy, save_session, save_session_copy, session_copy_preview};
 pub(crate) use session::{held_by, save_session_copy_to};
@@ -1389,10 +1394,13 @@ pub(crate) fn place_movie(e: &mut Engine, path: &str, movie: PreparedMovie, at: 
         return Err(EngineError::Io(format!("{path}: {verr}; no usable audio stream ({aerr})")));
     }
     // Nothing after this fails, so a file the soundtrack was converted to is kept as soon as its clip is placed.
-    let audio = movie.audio.and_then(|d| place_decoded(e, &soundtrack_name(path), d, Some(path), None, at)).map(|(placed, file)| {
-        file.keep();
-        placed
-    });
+    // The session may hold more by now than it did when the soundtrack was read: then it is left out, with the reason.
+    let audio = movie.audio.and_then(|d| d.fit_in(e.session()).and_then(|()| place_decoded(e, &soundtrack_name(path), d, Some(path), None, at))).map(
+        |(placed, file)| {
+            file.keep();
+            placed
+        },
+    );
     let info = match (movie.picture, &audio) {
         (Ok(info), _) => info,
         (Err(verr), Ok(a)) => {
@@ -1493,6 +1501,8 @@ pub struct Bounce {
     failed_plugins: Vec<FailedPlugin>,
     /// The audio that is missing from the passes already done.
     missing_audio: Vec<MissingAudio>,
+    /// The plugins that were switched off after a crash when the bounce began, by track.
+    switched_off: Vec<(TrackId, String)>,
     /// The error that stopped the bounce. A later `step` returns it again instead of finishing a file that is
     /// missing the block that failed.
     failed: Option<EngineError>,
@@ -1568,6 +1578,8 @@ pub struct Bounced {
     pub missing_plugins: Vec<MissingPlugin>,
     /// The audio it was rendered without, because the file is missing.
     pub missing_audio: Vec<MissingAudio>,
+    /// The names of the plugins it is without because they are switched off after a crash.
+    pub left_out: BTreeSet<String>,
 }
 
 /// Settings for the delivered mix; rendering and plugins stay at the session rate.
@@ -1630,6 +1642,10 @@ impl Bounce {
         })()
         .map_err(|err| EngineError::Io(format!("{}: {err}", path.display())))?;
         let render = soundcraft_mix::RangeRender::new(&s, bus, r, 1024);
+        // Plugins load with the first block of each pass, and one may be let go again before that: it stays out of the
+        // whole file, as the bounce says.
+        let switched_off = crate::cmd::clap::held_by_track(&s);
+        let s = crate::cmd::clap::without_held(s);
         let reads = soundcraft_mix::read_failures_by_source(&s);
         let mut meter = soundcraft_dsp::meter::LoudnessMeter::new(sample_rate.as_f64() as f32, channels);
         // The BS.1770 weights of the bounced format's speakers, the same rule the live meter uses. The
@@ -1668,6 +1684,7 @@ impl Bounce {
             reads,
             failed_plugins: Vec::new(),
             missing_audio: Vec::new(),
+            switched_off,
             failed: None,
             #[cfg(not(target_arch = "wasm32"))]
             background_publication: false,
@@ -1693,6 +1710,12 @@ impl Bounce {
     fn with_alignment(mut self, a: soundcraft_mix::Alignment) -> Self {
         self.alignment = a.clone();
         self.render.set_alignment(a);
+        self
+    }
+
+    /// Names these plugins, by track, as the ones the file is without, for a session they were already taken out of.
+    fn with_switched_off(mut self, plugins: Vec<(TrackId, String)>) -> Self {
+        self.switched_off = plugins;
         self
     }
 
@@ -1792,7 +1815,9 @@ impl Bounce {
                     // (without the latency flush past the end)
                     let start = self.render.rendered().start;
                     let range = Range::new(start, start.saturating_add(i64::try_from(self.source_frames).unwrap_or(i64::MAX)));
-                    self.missing_audio = missing_audio(&self.session, &self.render.tracks_heard(&self.session), range);
+                    let heard = self.render.tracks_heard(&self.session);
+                    self.missing_audio = missing_audio(&self.session, &heard, range);
+                    self.switched_off.retain(|(track, _)| heard.contains(track));
                     if !self.measuring {
                         return self.finish(live);
                     }
@@ -1988,6 +2013,7 @@ impl Bounce {
             failed_plugins: std::mem::take(&mut self.failed_plugins),
             missing_plugins,
             missing_audio: std::mem::take(&mut self.missing_audio),
+            left_out: std::mem::take(&mut self.switched_off).into_iter().map(|(_, name)| name).collect(),
         };
         let Some(enc) = self.enc.take() else { return Ok(Some(done)) };
         crate::file_access::check_write(&self.destination).map_err(EngineError::Io)?;
@@ -2441,6 +2467,7 @@ mod bounce_publication_tests {
                 failed_plugins: Vec::new(),
                 missing_plugins: Vec::new(),
                 missing_audio: Vec::new(),
+                left_out: BTreeSet::new(),
             })
         }));
         assert!(job.step(|| false).unwrap().is_none());
@@ -2663,7 +2690,14 @@ fn may_send_while_muted(s: &Session, t: &soundcraft_model::Track, start: Samples
 /// sound. A part that can't be read plays as silence, so silence with a failed read is an error, which names `stem`.
 /// Silence for want of a missing file or of a plugin that could not be loaded or dropped out is noted in `out`, as there is no stem to name
 /// them with.
-fn plays_sound(s: &Session, r: Range, alignment: soundcraft_mix::Alignment, stem: &str, out: &mut Stems) -> Result<bool> {
+fn plays_sound(
+    s: &Session,
+    r: Range,
+    alignment: soundcraft_mix::Alignment,
+    stem: &str,
+    switched_off: &[(TrackId, String)],
+    out: &mut Stems,
+) -> Result<bool> {
     let before = soundcraft_mix::read_failures_by_source(s);
     let mut render = soundcraft_mix::RangeRender::new(s, None, r, 1024);
     render.set_alignment(alignment);
@@ -2677,7 +2711,9 @@ fn plays_sound(s: &Session, r: Range, alignment: soundcraft_mix::Alignment, stem
     }
     note_failed_plugins(&mut out.failed_plugins, s, &render.failed_plugins(s));
     note_missing_plugins(&mut out.missing_plugins, s, &render.missing_plugins(s));
-    out.note_missing_audio(missing_audio(s, &render.tracks_heard(s), r));
+    let heard = render.tracks_heard(s);
+    out.note_missing_audio(missing_audio(s, &heard, r));
+    out.left_out.extend(switched_off.iter().filter(|(track, _)| heard.contains(track)).map(|(_, name)| name.clone()));
     Ok(false)
 }
 
@@ -2750,6 +2786,8 @@ pub struct Stems {
     pub failed_plugins: Vec<FailedPlugin>,
     /// The audio a stem was rendered without, because the file is missing.
     pub missing_audio: Vec<MissingAudio>,
+    /// The names of the plugins a stem is without because they are switched off after a crash.
+    pub left_out: BTreeSet<String>,
     /// The plugins that could not be loaded: a stem is without them.
     pub missing_plugins: Vec<MissingPlugin>,
 }
@@ -2763,6 +2801,16 @@ impl Stems {
             }
         }
     }
+}
+
+/// Adds the plugins a render went without because they are switched off after a crash, and says it in its `warning`.
+pub(crate) fn name_left_out(out: &mut Value, names: &BTreeSet<String>) {
+    if names.is_empty() {
+        return;
+    }
+    let all = names.iter().map(String::as_str).collect::<Vec<_>>().join(", ");
+    render::add_warning(out, format!("rendered without {all}, switched off after a crash (plugins.load_again loads a plugin again)"));
+    out["left_out"] = json!(names);
 }
 
 /// [`bounce_stems`] in the main format, or folded down to stereo when `fold_stereo`.
@@ -2792,6 +2840,9 @@ pub struct StemBounce {
     /// The timing of the whole session, measured for the first stem.
     alignment: Option<soundcraft_mix::Alignment>,
     written: Vec<PathBuf>,
+    /// The plugins that were switched off when it began, by track. `session` is without them: one let go again
+    /// between two stems is in none of them.
+    switched_off: Vec<(TrackId, String)>,
     out: Stems,
 }
 
@@ -2813,7 +2864,7 @@ impl StemBounce {
             .map(|t| (t.id, t.name.clone(), t.mixer.mute))
             .collect();
         Ok(Self {
-            session: e.session_arc(),
+            session: crate::cmd::clap::without_held(e.session_arc()),
             document: e.path.as_deref().map(PathBuf::from),
             dir: PathBuf::from(dir),
             range: r,
@@ -2823,6 +2874,7 @@ impl StemBounce {
             started: 0,
             alignment: None,
             written: Vec::new(),
+            switched_off: crate::cmd::clap::held_by_track(s),
             out: Stems::default(),
         })
     }
@@ -2840,7 +2892,7 @@ impl StemBounce {
             let solo = stem_session(&self.session, *id, self.range);
             if *muted {
                 let alignment = self.alignment.get_or_insert_with(|| soundcraft_mix::Alignment::of(&self.session, self.range)).clone();
-                if !plays_sound(&solo, self.range, alignment, name, &mut self.out)? {
+                if !plays_sound(&solo, self.range, alignment, name, &self.switched_off, &mut self.out)? {
                     continue;
                 }
             }
@@ -2856,7 +2908,7 @@ impl StemBounce {
         // it. Measuring that makes every plugin of the session, so it waits until there is a file to write.
         let alignment = self.alignment.get_or_insert_with(|| soundcraft_mix::Alignment::of(&self.session, self.range)).clone();
         let job = Bounce::new(Arc::new(solo), &path, self.range, &self.opts, None, false, self.fold_stereo)?;
-        Ok(Some(job.with_alignment(alignment).with_replace(replace)))
+        Ok(Some(job.with_alignment(alignment).with_switched_off(self.switched_off.clone()).with_replace(replace)))
     }
 
     /// Where the stem of the track called `track` goes.
@@ -2907,6 +2959,7 @@ impl StemBounce {
             }
         }
         self.out.note_missing_audio(done.missing_audio);
+        self.out.left_out.extend(done.left_out);
         self.out.files.push(path.to_string_lossy().into_owned());
         self.written.push(path);
     }
@@ -2922,6 +2975,7 @@ impl StemBounce {
         report_missing_audio(&mut reply, &self.out.missing_audio);
         report_failed_plugins(&mut reply, &self.out.failed_plugins);
         report_missing_plugins(&mut reply, &self.out.missing_plugins);
+        name_left_out(&mut reply, &self.out.left_out);
         reply
     }
 }
@@ -6254,6 +6308,26 @@ pub(crate) fn media_file_path(path: &str, media_dir: &MediaFolder) -> Result<Str
     Ok(given.join(name).to_string_lossy().into_owned())
 }
 
+/// Refuses a WAV that ends before its audio does, such as one that was copied only in part: its header still tells the
+/// whole length.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn check_whole_wav(path: &Path) -> Result<()> {
+    use std::io::{Read, Seek, SeekFrom};
+    let named = |e: &dyn std::fmt::Display| EngineError::Io(format!("{}: {e}", path.display()));
+    let mut file = std::io::BufReader::new(std::fs::File::open(path).map_err(|e| named(&e))?);
+    // It stops where the audio begins, right after the audio's size.
+    soundcraft_interchange::aaf::wav_info(&mut file).map_err(|e| named(&e))?;
+    let mut size = [0; 4];
+    file.seek(SeekFrom::Current(-4)).and_then(|_| file.read_exact(&mut size)).map_err(|e| named(&e))?;
+    let size = u64::from(u32::from_le_bytes(size));
+    let begins = file.stream_position().map_err(|e| named(&e))?;
+    let there = file.get_ref().metadata().map_err(|e| named(&e))?.len().saturating_sub(begins);
+    if there < size {
+        return Err(named(&format!("the file is cut short, with {there} of the {size} bytes of its audio")));
+    }
+    Ok(())
+}
+
 /// Bounded, root-checked media read for interchange imports.
 pub(crate) fn read_interchange_file(path: &Path, limit: u64) -> Result<Vec<u8>> {
     use std::io::Read;
@@ -6337,12 +6411,10 @@ pub(crate) fn read_aaf_plan(path: &str, media_dir: &str, composition: Option<&st
     if file.metadata().map_err(|e| EngineError::Io(e.to_string()))?.len() > 512 * 1024 * 1024 {
         return Err(EngineError::Io("choose an AAF file (at most 512 MiB) and its media folder".into()));
     }
-    let media_dir = std::fs::canonicalize(media_dir).map_err(|e| EngineError::Io(e.to_string()))?;
     let base = aaf.parent().map(Path::to_path_buf).unwrap_or_default();
     let stem = aaf.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
     let options = AafOptions { composition, base_dir: &base, default_name: &stem, session_rate };
-    let audio_folder = std::fs::canonicalize(&base).is_ok_and(|own| own == media_dir).then(|| format!("{stem}{AAF_AUDIO_FOLDER}"));
-    let mut media = BesideAaf { media_dir, audio_folder };
+    let mut media = BesideAaf::new(&aaf, media_dir)?;
     let reader = file.try_clone().map_err(|e| EngineError::Io(e.to_string()))?;
     let plan = match read_turnover_from(reader, &options, &mut media) {
         Ok(plan) => Ok(plan),
@@ -6361,7 +6433,7 @@ pub(crate) fn read_aaf_plan(path: &str, media_dir: &str, composition: Option<&st
 /// own folder, each file is also looked for in the audio folder beside the AAF: the one its locator
 /// names, which stays right when the AAF is renamed, or the one named after the AAF.
 #[cfg(not(target_arch = "wasm32"))]
-struct BesideAaf {
+pub(crate) struct BesideAaf {
     /// Canonical.
     media_dir: PathBuf,
     /// The name of the folder named after the AAF, when `media_dir` is where the AAF is.
@@ -6370,6 +6442,14 @@ struct BesideAaf {
 
 #[cfg(not(target_arch = "wasm32"))]
 impl BesideAaf {
+    /// For the AAF at `aaf` and the media folder chosen for it.
+    pub(crate) fn new(aaf: &Path, media_dir: &str) -> Result<Self> {
+        let media_dir = std::fs::canonicalize(media_dir).map_err(|e| EngineError::Io(e.to_string()))?;
+        let beside = std::fs::canonicalize(aaf.parent().unwrap_or(Path::new(""))).is_ok_and(|own| own == media_dir);
+        let audio_folder = beside.then(|| format!("{}{AAF_AUDIO_FOLDER}", aaf.file_stem().unwrap_or_default().to_string_lossy()));
+        Ok(Self { media_dir, audio_folder })
+    }
+
     /// The audio folder `name` in the media folder, unless it is a link or leads elsewhere.
     fn folder(&self, name: &str) -> Option<LocalMedia> {
         Some(LocalMedia { media_dir: Some(aaf_audio_folder(&self.media_dir, OsStr::new(name))?) })

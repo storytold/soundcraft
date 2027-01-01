@@ -299,11 +299,10 @@ its features by presence, and is roughly 40 % of the way to replacing it for rea
 edit, mix and bounce work end to end, but choosing an audio interface and buffer size,
 recording MIDI from a controller and broader session interchange remain on the alpha checklist.
 [Desktop AAF import](docs/file-format-parity.md) supports linked mono or stereo PCM WAV and AIFF
-files and mono OP-Atom MXF recordings. In a composition that uses embedded audio, you can import
-selected tracks with embedded packed PCM. Tracks that need external WAV, AIFF or MXF files are
-unavailable in that composition. AAF export writes audio tracks, clips, fades, clip gain and markers.
-Testing those exports in another audio program remains open. OMF import supports embedded PCM.
-OMF export and native Pro Tools session (.ptx) exchange are unavailable.
+files, mono OP-Atom MXF recordings and embedded packed PCM. A track can combine those sources.
+AAF export writes audio tracks, clips, fades, clip gain and markers. Testing those exports in
+another audio program remains open. OMF import supports embedded PCM. OMF export and native
+Pro Tools session (.ptx) exchange are unavailable.
 
 Czech (`cs`) is available under `Setup › Appearance › Language` or through `ui.language` with `{"language":"cs"}`, with the same catalog coverage as pt-BR and its own catalog tests (AI-assisted, skimmed by a native speaker, not reviewed line by line).
 

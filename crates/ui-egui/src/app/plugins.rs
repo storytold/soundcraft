@@ -1133,7 +1133,12 @@ impl SoundApp {
         if self.player.as_ref().is_some_and(|p| !p.waiting_plugins().is_empty()) {
             return;
         }
-        let trouble = self.player.as_ref().map(|p| p.take_plugin_trouble(self.engine.session())).unwrap_or_default();
+        let mut trouble = self.player.as_ref().map(|p| p.take_plugin_trouble(self.engine.session())).unwrap_or_default();
+        // The crash notice and the slot name a switched-off plugin: it isn't one that failed to load.
+        trouble.retain(|((track, slot), _)| {
+            let plugin = crate::plugin_windows::slot_plugin(self, (*track, *slot));
+            plugin.and_then(|id| crate::mix_window::held_name(&id)).is_none()
+        });
         if let Some(message) = plugin_trouble_status(self.engine.session(), &trouble) {
             let (line, announcements) = &self.status_seen;
             let new = !self.ui.status.is_empty() && (self.ui.status != *line || self.ui.announcements != *announcements);
