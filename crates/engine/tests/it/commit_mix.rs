@@ -65,7 +65,10 @@ fn far_apart(a: &Engine, b: &Engine) -> bool {
 
 fn far_apart_in_blocks(a: &Engine, b: &Engine, block: usize) -> bool {
     let mix = |e: &Engine| {
-        let mix = soundcraft_mix::render_range(e.session(), Range::new(0, FRAMES as i64), block).concat();
+        let mut mix = soundcraft_mix::render_range(e.session(), Range::new(0, FRAMES as i64), block);
+        // It goes on past the range for a delay that went up on the way.
+        mix.iter_mut().for_each(|channel| channel.truncate(FRAMES));
+        let mix = mix.concat();
         assert!(mix.iter().all(|x| x.is_finite()), "a sample that is no number differs from nothing");
         mix
     };
@@ -221,6 +224,9 @@ fn the_curves_follow_a_delay_that_changes_along_the_timeline() {
         let mut after = Engine::new(before.session().clone());
         run(&mut after, &[("track.commit", json!({"tracks": ["Vox"]}))]);
         assert!(!far_apart_in_blocks(&before, &after, 64), "compensation: {delay_compensation}");
+        // Two seconds past the source's end, whatever the delay does.
+        let clip = &after.session().tracks.iter().find(|t| t.name == "Vox.cm").unwrap().clips()[0];
+        assert_eq!(clip.length, FRAMES as i64 + 16_000, "compensation: {delay_compensation}");
     }
 }
 
@@ -312,4 +318,56 @@ fn a_committed_track_stays_in_its_group() {
     );
     let volume = |name: &str| e.session().tracks.iter().find(|t| t.name == name).unwrap().mixer.volume_db;
     assert_eq!((volume("Band"), volume("Vox.cm")), (-6.0, -6.0));
+}
+
+/// Two seconds after the last clip, a long reverb is far from over.
+#[test]
+fn a_long_tail_is_whole_after_commit() {
+    let mut before = session(ChannelFormat::Stereo);
+    run(
+        &mut before,
+        &[
+            ("mix.mute", json!({"tracks": ["Band"], "value": true})),
+            ("mix.insert", json!({"track": "Vox", "slot": 1, "plugin": "room_reverb", "params": {"decay": 8.0, "mix": 100.0}})),
+        ],
+    );
+    let mut after = Engine::new(before.session().clone());
+    run(&mut after, &[("track.commit", json!({"tracks": ["Vox"]}))]);
+    let end = FRAMES as i64;
+    let late = |e: &Engine| {
+        let audio = soundcraft_mix::render_range(e.session(), Range::new(0, end + 40_000), 1_024);
+        audio.into_iter().map(|c| c[FRAMES + 16_000..].to_vec()).collect::<Vec<_>>()
+    };
+    let (want, got) = (late(&before), late(&after));
+    let loudest = |audio: &[Vec<f32>]| audio.iter().flatten().fold(0.0f32, |most, x| most.max(x.abs()));
+    let apart: Vec<Vec<f32>> = want.iter().zip(&got).map(|(a, b)| a.iter().zip(b).map(|(a, b)| a - b).collect()).collect();
+    assert!(loudest(&want) > 1e-3 && loudest(&apart) < loudest(&want) * 0.01, "{} apart of {}", loudest(&apart), loudest(&want));
+    // A track that doesn't ring gets no longer than it was made before.
+    run(&mut before, &[("mix.insert_remove", json!({"track": "Vox", "slot": 1})), ("track.commit", json!({"tracks": ["Vox"]}))]);
+    let ends = |e: &Engine| e.session().track_by_name("Vox.cm").unwrap().clips()[0].end();
+    assert!(ends(&before) == end + 16_000 && ends(&after) > end + 40_000, "{} {}", ends(&before), ends(&after));
+}
+
+/// Commit ends where Freeze does, 30 seconds past the last clip, but only a tail makes it that long.
+#[test]
+fn a_tail_is_kept_for_30_seconds_and_a_steady_sound_for_two() {
+    for (plugin, params, seconds) in [("room_reverb", json!({"decay": 20.0, "mix": 100.0}), 30), ("signal_generator", json!({}), 2)] {
+        let mut e = session(ChannelFormat::Mono);
+        run(
+            &mut e,
+            &[("mix.insert", json!({"track": "Vox", "slot": 1, "plugin": plugin, "params": params})), ("track.commit", json!({"tracks": ["Vox"]}))],
+        );
+        assert_eq!(e.session().track_by_name("Vox.cm").unwrap().clips()[0].end(), FRAMES as i64 + seconds * 8_000, "{plugin}");
+    }
+}
+
+/// Another track's reverb is not in the render, so nothing waits for it. The two seconds after the clip count as quiet, too.
+#[test]
+fn a_track_has_rung_out_whatever_the_others_have_on_them() {
+    let mut e = session(ChannelFormat::Mono);
+    run(&mut e, &[("mix.insert", json!({"track": "Band", "slot": 0, "plugin": "room_reverb", "params": {"decay": 8.0}}))]);
+    let vox = e.session().track_by_name("Vox").unwrap().id;
+    let least = FRAMES as i64 + 16_000;
+    let render = soundcraft_mix::render_track_pre_fader(e.session(), vox, Range::new(0, least + 16_000), least);
+    assert!(render.rung_out);
 }

@@ -26,17 +26,7 @@ pub fn specs() -> Vec<CommandSpec> {
         cmd!("mix.pan", "Set Pan", [], None, "{tracks?, pan: -1..1, index?: 0|1 (stereo: required, 0 = left, 1 = right)}", has_selection, pan),
         cmd!("mix.mute", "Mute", [], Some("Shift+M"), "{tracks?, value?: bool}", has_selection, mute),
         cmd!("mix.solo", "Solo", [], Some("Shift+S"), "{tracks?, value?: bool, exclusive?: bool}", has_selection, solo),
-        cmd!("mix.solo_safe", "Solo Safe", [], None, "{tracks?, value?: bool}", has_selection, |e, p| toggle(
-            e,
-            p,
-            "mix.solo_safe",
-            |s, t, v| {
-                if let Some(tr) = s.track_mut(t) {
-                    tr.mixer.solo_safe = v
-                }
-            },
-            |tr| tr.mixer.solo_safe
-        )),
+        cmd!("mix.solo_safe", "Solo Safe", [], None, "{tracks?, value?: bool} — refused for a track soloed in AFL or PFL", has_selection, solo_safe),
         cmd!("mix.clear_solos", "Clear All Solos", [], None, "{}", always, |e, _| {
             // With nothing soloed there's nothing to undo: leave the document, and so Redo, alone.
             if !e.session().tracks.iter().any(|t| t.mixer.solo) {
@@ -175,6 +165,24 @@ pub fn specs() -> Vec<CommandSpec> {
         ),
         cmd!("mix.insert_move", "Move Insert", [], None, "{track?, from, to}", has_selection, insert_move),
         cmd!(
+            "mix.insert_copy",
+            "Copy Insert",
+            [],
+            None,
+            "{track?, from, to_track? (default: track), to? (default: first free slot)} copies the insert with its settings (parameters, bypass, preset and a hosted plugin's stored state); a plugin already in the target slot is replaced",
+            has_selection,
+            insert_copy
+        ),
+        cmd!(
+            "mix.send_copy",
+            "Copy Send",
+            [],
+            None,
+            "{track?, from, to_track? (default: track), to? (default: first free slot)} copies the send with its destination, level, pan, mute and pre/post setting; a send already in the target slot is replaced",
+            has_selection,
+            send_copy
+        ),
+        cmd!(
             "mix.insert_transfer",
             "Move or Copy Insert",
             [],
@@ -293,9 +301,15 @@ pub fn specs() -> Vec<CommandSpec> {
         cmd!("automation.write_to_current", "Write to Current", ["Edit", "Automation"], Some("Cmd+/"), "{tracks?}", has_range, |e, p| write_current(
             e, p, false
         )),
-        cmd!("automation.write_to_all", "Write to All Enabled", ["Edit", "Automation"], Some("Cmd+Alt+/"), "{tracks?}", has_range, |e, p| {
-            write_current(e, p, true)
-        }),
+        cmd!(
+            "automation.write_to_all",
+            "Write to All Enabled",
+            ["Edit", "Automation"],
+            Some("Cmd+Alt+/"),
+            "{tracks?} → {left_out?: [name] of plugins switched off after a crash (plugins.load_again loads them), whose lanes stay as they are}",
+            has_range,
+            |e, p| { write_current(e, p, true) }
+        ),
         cmd!(
             "automation.volume_to_clip_gain",
             "Convert Volume Automation to Clip Gain",
@@ -855,6 +869,32 @@ fn pan(e: &mut Engine, p: &Value) -> Result<Value> {
     let pans: Vec<Value> =
         tracks.iter().filter_map(|t| s.track(*t)).filter_map(|tr| tr.mixer.pan.get(idx).map(|p| json!({"track": tr.id.0, "pan": p}))).collect();
     Ok(json!({"pan": v, "pans": pans}))
+}
+
+/// Solo Safe keeps a track from the mute of other tracks' solos. A track listened in AFL or PFL
+/// can't be made Solo Safe; any other track can, for when the mode is SIP again.
+fn solo_safe(e: &mut Engine, p: &Value) -> Result<Value> {
+    let s = e.session();
+    // The tracks it acts on: a basic folder has no audio path, so neither a solo nor Solo Safe.
+    let tracks = audible_tracks(e, "mix.solo_safe", p)?;
+    let safe = |t: &TrackId| s.track(*t).is_some_and(|t| t.mixer.solo_safe);
+    let on = p.get("value").and_then(Value::as_bool).unwrap_or_else(|| !tracks.iter().all(safe));
+    let soloed = |t: &TrackId| s.track(*t).is_some_and(|t| t.mixer.solo);
+    // Taking Solo Safe off stays allowed.
+    if on && soundcraft_mix::listen_mode(s).is_some() && tracks.iter().any(soloed) {
+        return Err(bad("mix.solo_safe", "a track soloed in AFL or PFL can't be Solo Safe"));
+    }
+    toggle(
+        e,
+        p,
+        "mix.solo_safe",
+        |s, t, v| {
+            if let Some(tr) = s.track_mut(t) {
+                tr.mixer.solo_safe = v
+            }
+        },
+        |tr| tr.mixer.solo_safe,
+    )
 }
 
 fn solo(e: &mut Engine, p: &Value) -> Result<Value> {
@@ -1619,12 +1659,12 @@ fn new_insert(e: &mut Engine, p: &Value, info: &soundcraft_dsp::PluginInfo, rate
         if at.is_none() {
             sources.live = None;
         }
-        // `ins` takes each value as it resolves, so the resolver keeps its own copy of the defaults.
         let mut resolver = ParameterValueResolver::new("mix.insert", ins.clone(), rate, t, slot, sources);
+        let mut set = Vec::with_capacity(bound.len());
         for (pi, v) in bound {
-            let val = resolver.resolve(pi, v)?;
-            ins.params.insert(pi.id.to_string(), val);
+            set.push((pi.id.to_string(), resolver.resolve(pi, v)?));
         }
+        ins.params.extend(with_linked_sides(&ins, set));
     }
     Ok(ins)
 }
@@ -1657,7 +1697,7 @@ fn plan_many<'a>(
 /// reason; the whole call is one undo step. Each reply entry gives the width its strip processes.
 fn insert(e: &mut Engine, p: &Value) -> Result<Value> {
     let plugin = str_param(p, "plugin").ok_or_else(|| bad("mix.insert", "`plugin` required"))?.to_string();
-    let info = super::clap::plugin_info(&plugin).ok_or_else(|| bad("mix.insert", super::clap::no_plugin(&plugin)))?;
+    let info = super::clap::plugin_info(&plugin).ok_or_else(|| super::clap::unknown_plugin("mix.insert", &plugin))?;
     let targets = insert_targets(e, p)?;
     let explicit = optional_slot(p, "mix.insert", INSERT_SLOTS)?;
     let wide = super::clap::mono_to_stereo(info.id);
@@ -1934,7 +1974,7 @@ fn insert_param(e: &mut Engine, p: &Value) -> Result<Value> {
     let plugin = plugin_ref(e.session(), t, slot, "mix.insert_param")?.plugin.clone();
     let index = plugin_slot_index(slot);
     let Some(info) = super::clap::plugin_info(&plugin) else {
-        return Err(bad("mix.insert_param", super::clap::no_plugin(&plugin)));
+        return Err(super::clap::unknown_plugin("mix.insert_param", &plugin));
     };
     let pi = lookup_param("mix.insert_param", info, &param)?;
     // A knob drag sends a number on every tick: store it without copying the insert (and its
@@ -1949,20 +1989,15 @@ fn insert_param(e: &mut Engine, p: &Value) -> Result<Value> {
         resolver.resolve(pi, value)?
     };
     let ins = plugin_mut(e.session_mut(), t, slot, "mix.insert_param")?;
-    let changed = ins.params.insert(pi.id.to_string(), v) != Some(v);
+    let given = vec![(pi.id.to_string(), v)];
+    let mut edits = Vec::new();
+    store_params(ins, t, &given, &mut edits);
     let plugin = ins.plugin.clone();
     // Linked controls belong to an insert slot; an instrument has none.
     let (linked, skipped) = match slot {
         PluginSlot::Insert(i) => {
-            let mut edits = if changed { vec![(t, pi.id.to_string(), v)] } else { Vec::new() };
-            let (mut linked, skipped) = linked_plugin_tracks(e.session(), t, i, &plugin);
-            if e.keeps_freeze_of(t, i) {
-                // The plugin reported the value by itself. It must not reach a track a freeze holds
-                // the sound of, which it would unfreeze.
-                let held = crate::freeze::held(e.session(), |t| t.frozen);
-                linked.retain(|t| !held.contains(t));
-            }
-            link_plugin_controls(e.session_mut(), &linked, i, &[(pi.id.to_string(), v)], None, &mut edits);
+            let (linked, skipped) = linked_inserts(e.session(), t, i, &plugin, e.keeps_freeze_of(t, i));
+            link_plugin_controls(e.session_mut(), &linked, i, &given, None, &mut edits);
             for (id, k, v) in edits {
                 e.stage_insert_edit(id, i, k, v);
             }
@@ -1971,6 +2006,22 @@ fn insert_param(e: &mut Engine, p: &Value) -> Result<Value> {
         PluginSlot::Instrument => (Vec::new(), 0),
     };
     Ok(json!({"value": v, "param": pi.id, "id": pi.id, "name": pi.name, "linked": linked, "skipped": skipped}))
+}
+
+/// `set`, and after it the settings of `ins` that move along with those (Mod Delay's linked sides).
+fn with_linked_sides(ins: &Insert, mut set: Vec<(String, f32)>) -> Vec<(String, f32)> {
+    let also = soundcraft_dsp::linked_sides(&ins.plugin, &set, |id| ins.params.get(id).copied());
+    set.extend(also);
+    set
+}
+
+/// Stores `values` in `ins` on track `t`, with what moves along there. Each value that changes goes to `edits`.
+fn store_params(ins: &mut Insert, t: TrackId, values: &[(String, f32)], edits: &mut Vec<(TrackId, String, f32)>) {
+    for (k, v) in with_linked_sides(ins, values.to_vec()) {
+        if ins.params.insert(k.clone(), v) != Some(v) {
+            edits.push((t, k, v));
+        }
+    }
 }
 
 /// Linked plugin controls: the siblings in `linked` ([`linked_plugin_tracks`]) take the same values,
@@ -1987,11 +2038,7 @@ fn link_plugin_controls(
 ) {
     for &id in linked {
         if let Some(i) = s.track_mut(id).and_then(|tr| tr.mixer.inserts.get_mut(slot)).and_then(Option::as_mut) {
-            for (k, v) in values {
-                if i.params.insert(k.clone(), *v) != Some(*v) {
-                    edits.push((id, k.clone(), *v));
-                }
-            }
+            store_params(i, id, values, edits);
             if let Some(p) = preset {
                 name_settings(i, p);
             }
@@ -2017,6 +2064,17 @@ pub(super) fn linked_plugin_tracks(s: &Session, t: TrackId, slot: usize, plugin:
     (others, skipped)
 }
 
+/// As [`linked_plugin_tracks`], for one value. With `same_sound` the plugin reported it by itself: it must not reach a
+/// track a freeze holds the sound of, which it would unfreeze.
+pub(crate) fn linked_inserts(s: &Session, t: TrackId, slot: usize, plugin: &str, same_sound: bool) -> (Vec<TrackId>, usize) {
+    let (mut linked, skipped) = linked_plugin_tracks(s, t, slot, plugin);
+    if same_sound {
+        let held = crate::freeze::held(s, |t| t.frozen);
+        linked.retain(|t| !held.contains(t));
+    }
+    (linked, skipped)
+}
+
 /// Apply many parameters at once (preset recall); values are clamped. Unknown keys and
 /// invalid values are errors, not silent no-ops: a typo must not look like success.
 fn insert_params(e: &mut Engine, p: &Value) -> Result<Value> {
@@ -2024,7 +2082,7 @@ fn insert_params(e: &mut Engine, p: &Value) -> Result<Value> {
     let obj = p.get("params").and_then(Value::as_object).cloned().ok_or_else(|| bad("mix.insert_params", "`params` must be an object"))?;
     let ins = plugin_ref(e.session(), t, slot, "mix.insert_params")?.clone();
     let preset = str_param(p, "preset").map(str::to_string);
-    let info = super::clap::plugin_info(&ins.plugin).ok_or_else(|| bad("mix.insert_params", super::clap::no_plugin(&ins.plugin)))?;
+    let info = super::clap::plugin_info(&ins.plugin).ok_or_else(|| super::clap::unknown_plugin("mix.insert_params", &ins.plugin))?;
     // Keys first, including duplicates, so a later failure cannot store an earlier value.
     let bound = bind_param_values("mix.insert_params", info, &obj)?;
     let index = plugin_slot_index(slot);
@@ -2037,14 +2095,10 @@ fn insert_params(e: &mut Engine, p: &Value) -> Result<Value> {
             values.push((pi.id.to_string(), resolver.resolve(pi, value)?));
         }
     }
-    let set: Vec<(String, f32)> = values;
+    let set = values;
     let ins = plugin_mut(e.session_mut(), t, slot, "mix.insert_params")?;
     let mut edits = Vec::new();
-    for (k, value) in &set {
-        if ins.params.insert(k.clone(), *value) != Some(*value) {
-            edits.push((t, k.clone(), *value));
-        }
-    }
+    store_params(ins, t, &set, &mut edits);
     if let Some(name) = &preset {
         name_settings(ins, name);
     }
@@ -2104,9 +2158,9 @@ fn insert_audition(e: &mut Engine, p: &Value) -> Result<Value> {
 /// track's plugins. A move the command would refuse names none.
 pub(super) fn plugin_slots_moved(e: &Engine, id: &str, p: &Value) -> Vec<(TrackId, usize)> {
     let mut slots = match id {
-        "mix.load_plugin_preset" => match track_plugin_slot(e, p, id) {
+        "mix.load_plugin_preset" | "mix.set_plugin_settings" => match track_plugin_slot(e, p, id) {
             Ok((t, slot)) => match (plugin_ref(e.session(), t, slot, id), slot) {
-                (Ok(ins), _) if !super::plugin_presets::can_load(&ins.plugin, p) => Vec::new(),
+                (Ok(ins), _) if !super::plugin_presets::can_replace(id, &ins.plugin, p) => Vec::new(),
                 (Ok(ins), PluginSlot::Insert(slot)) => {
                     std::iter::once(t).chain(linked_plugin_tracks(e.session(), t, slot, &ins.plugin).0).map(|t| (t, slot)).collect()
                 }
@@ -2246,6 +2300,63 @@ fn insert_move(e: &mut Engine, p: &Value) -> Result<Value> {
     e.retake_insert(t, from);
     e.retake_insert(t, to);
     Ok(json!({}))
+}
+
+/// Where `mix.insert_copy` and `mix.send_copy` put the copy: the track (`to_track`, else the source
+/// track), and the slot (`to`, else the first free one). Copying a slot onto itself is an error.
+fn copy_target(
+    e: &Engine,
+    p: &Value,
+    cmd: &str,
+    max: usize,
+    from_track: TrackId,
+    from: usize,
+    free: impl Fn(&soundcraft_model::Track) -> Option<usize>,
+) -> Result<(TrackId, usize)> {
+    let to_track = cmd::track_param(e, cmd, p, "to_track")?.unwrap_or(from_track);
+    let tr = e.session().track(to_track).ok_or_else(|| bad(cmd, "no track"))?;
+    let to = match p.get("to") {
+        None | Some(Value::Null) => free(tr).ok_or_else(|| bad(cmd, "all slots on the target track are in use"))?,
+        Some(_) => slot_of(p, "to", max).ok_or_else(|| bad(cmd, format!("`to` must be 0..{} or a..{}", max - 1, (b'a' + max as u8 - 1) as char)))?,
+    };
+    if (to_track, to) == (from_track, from) {
+        return Err(bad(cmd, "the copy would land on the slot it is copied from"));
+    }
+    Ok((to_track, to))
+}
+
+fn insert_copy(e: &mut Engine, p: &Value) -> Result<Value> {
+    const CMD: &str = "mix.insert_copy";
+    let from_track = tracks_required(e, CMD, p)?.first().copied().ok_or_else(|| bad(CMD, "no track"))?;
+    let from = slot_of(p, "from", INSERT_SLOTS).ok_or_else(|| bad(CMD, "`from` must be an insert slot"))?;
+    let source = e
+        .session()
+        .track(from_track)
+        .and_then(|t| t.mixer.inserts.get(from).cloned().flatten())
+        .ok_or_else(|| bad(CMD, "the slot to copy from is empty"))?;
+    let (to_track, to) = copy_target(e, p, CMD, INSERT_SLOTS, from_track, from, |t| t.mixer.inserts.iter().position(Option::is_none))?;
+    let slot = e.session_mut().track_mut(to_track).and_then(|t| t.mixer.inserts.get_mut(to)).ok_or_else(|| bad(CMD, "no such slot"))?;
+    let plugin = source.plugin.clone();
+    *slot = Some(source);
+    e.replace_plugin_state(to_track, to);
+    e.retake_insert(to_track, to);
+    Ok(json!({"track": to_track, "slot": to, "plugin": plugin}))
+}
+
+fn send_copy(e: &mut Engine, p: &Value) -> Result<Value> {
+    const CMD: &str = "mix.send_copy";
+    let from_track = tracks_required(e, CMD, p)?.first().copied().ok_or_else(|| bad(CMD, "no track"))?;
+    let from = slot_of(p, "from", SEND_SLOTS).ok_or_else(|| bad(CMD, "`from` must be a send slot"))?;
+    let source = e
+        .session()
+        .track(from_track)
+        .and_then(|t| t.mixer.sends.get(from).cloned().flatten())
+        .ok_or_else(|| bad(CMD, "the slot to copy from is empty"))?;
+    let (to_track, to) = copy_target(e, p, CMD, SEND_SLOTS, from_track, from, |t| t.mixer.sends.iter().position(Option::is_none))?;
+    let slot = e.session_mut().track_mut(to_track).and_then(|t| t.mixer.sends.get_mut(to)).ok_or_else(|| bad(CMD, "no such slot"))?;
+    *slot = Some(source);
+    e.replace_send(to_track, to);
+    Ok(json!({"track": to_track, "slot": to}))
 }
 
 /// Drag (or Option-drag) of an insert onto another slot. Plugin automation lanes are keyed by
@@ -2488,6 +2599,10 @@ pub(super) fn resolve_automation_lane(tr: &soundcraft_model::Track, param: &Auto
     }
     let Some(insert) = tr.plugin_at(*slot) else { return Ok(param.clone()) };
     let Some(info) = super::clap::plugin_info(&insert.plugin) else {
+        // It is installed and comes back: values written without its parameter ids and ranges would be wrong then.
+        if let Some(held) = super::clap::held_error(cmd, &insert.plugin) {
+            return Err(held);
+        }
         // Still being tried: a lane it has goes on, a new one waits until its parameters are known.
         if tr.lane(param).is_none() && soundcraft_mix::plugin_trying(&insert.plugin) {
             return Err(bad(cmd, super::clap::no_plugin(&insert.plugin)));
@@ -2612,7 +2727,8 @@ fn current_value_known(tr: &soundcraft_model::Track, param: &AutoParam, cmd: &st
 }
 
 /// The static (non-automated) value of a parameter on a track. A plugin parameter the insert
-/// does not store uses the default the plugin reports. That default is not written onto the plugin.
+/// does not store uses the default the plugin reports. That default is not written onto the plugin. Not to be written for
+/// a plugin that is switched off after a crash, whose value isn't known ([`super::clap::held_lane`]).
 pub(crate) fn current_value(tr: &soundcraft_model::Track, param: &AutoParam) -> f32 {
     match param {
         AutoParam::Volume => tr.mixer.volume_db,
@@ -2746,6 +2862,7 @@ fn write_current(e: &mut Engine, p: &Value, all: bool) -> Result<Value> {
     // skips every lane leaves no undo step and keeps Redo.
     let (mut writes, mut skipped) = (Vec::new(), 0);
     // The shown lane may name a plugin parameter. Existing lanes are already stored keys.
+    let mut left_out = std::collections::BTreeSet::new();
     for t in &tracks {
         let tr = e.session().track(*t).ok_or_else(|| bad(cmd, "no track"))?;
         let params = if all {
@@ -2755,6 +2872,12 @@ fn write_current(e: &mut Engine, p: &Value, all: bool) -> Result<Value> {
                 v.push(AutoParam::Pan(1));
             }
             v.extend(tr.automation.iter().map(|l| l.param.clone()));
+            v.retain(|param| {
+                let off = super::clap::held_lane(tr, param);
+                let known = off.is_none();
+                left_out.extend(off);
+                known
+            });
             v.sort();
             v.dedup();
             v
@@ -2783,7 +2906,11 @@ fn write_current(e: &mut Engine, p: &Value, all: bool) -> Result<Value> {
             }
         }
     }
-    Ok(json!({"lanes": lanes, "skipped": skipped}))
+    let mut reply = json!({"lanes": lanes, "skipped": skipped});
+    if !left_out.is_empty() {
+        reply["left_out"] = json!(left_out);
+    }
+    Ok(reply)
 }
 
 /// Clip-gain envelope value in dB. An empty envelope contributes nothing, and the last point holds.

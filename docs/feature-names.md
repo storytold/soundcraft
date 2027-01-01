@@ -15,7 +15,7 @@ Event > MIDI Operations and the MIDI Editor's toolbar (`event.reverse_notes`, `e
 
 ## Double Length and Halve Length
 
-Event > MIDI Operations and the MIDI Editor's toolbar (`event.double_length`, `event.halve_length`).
+Event > MIDI Operations and the MIDI Editor's Actions menu (`event.double_length`, `event.halve_length`).
 
 - **Checked:** 2026-12-08, by web search.
 - **Descriptive use for the same operation in unrelated products:**

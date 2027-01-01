@@ -218,6 +218,43 @@ mod tests {
     }
 
     #[test]
+    fn a_buffer_queued_again_after_the_reset_keeps_the_handle_open() {
+        /// Gives every buffer back at the reset, but has one queued again right after, as a
+        /// requeue that was not stopped before closing would.
+        struct Requeued(Fake);
+        impl Handle for Requeued {
+            fn stop(&mut self) -> u32 {
+                self.0.stop()
+            }
+            fn reset(&mut self) -> u32 {
+                let r = self.0.reset();
+                self.0.queued.push(0);
+                r
+            }
+            fn returned(&self, index: usize) -> bool {
+                self.0.returned(index)
+            }
+            fn unprepare(&mut self, index: usize) -> u32 {
+                self.0.unprepare(index)
+            }
+            fn close(&mut self) -> u32 {
+                self.0.close()
+            }
+            fn close_seen(&self) -> bool {
+                self.0.close_seen()
+            }
+            fn pause(&mut self) {
+                self.0.pause();
+            }
+        }
+        // Why `Input`'s Drop stops and joins the requeue thread before closing: a buffer added
+        // after the reset holds the handle open (MIDIERR_STILLPLAYING) and its memory is kept.
+        let mut h = Requeued(Fake::well_behaved(4));
+        assert_eq!(close(&mut h, 4, &LIMITS), Closed::Keep(Stuck::Open(STILL_PLAYING)));
+        assert!(!h.0.closed);
+    }
+
+    #[test]
     fn a_closed_handle_is_kept_until_its_last_callback_has_come() {
         let mut h = Fake { notices_close: false, ..Fake::well_behaved(4) };
         assert_eq!(close(&mut h, 4, &LIMITS), Closed::Keep(Stuck::NoCloseNotice));

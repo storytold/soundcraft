@@ -24,7 +24,8 @@ window.
 - Next to it is the state: *connected*, *off*, or *could not be opened*.
 - **Test** shows the last message that arrived from the device, to check that a keyboard gets
   through. Press a key and it reads, for example, *note C3 on, velocity 100, channel 1*. A SysEx
-  message (a patch dump) reads *System Exclusive (SysEx)*.
+  message (a patch dump) reads *System Exclusive (SysEx)*; on Windows SysEx is not received for
+  now (see below).
 
 On Windows many MIDI drivers let only one program use a device at a time. While SoundCraft has
 a device open, another program may not be able to use it: untick the device here to give it up.
@@ -128,16 +129,24 @@ and Redo leave it as it is). A track that received nothing gets no clip. The cli
 stopped before its end (Stop, or Record pressed again) replaces only up to the stop: the notes after
 it stay, and a key held at the stop ends there. A key
 pressed before a punch range (during the pre-roll) and still held when it starts is recorded
-from the start of the range. Recording from an insertion point with pre-roll on starts at the
+from the start of the range. An earlier note that still sounds where the take begins ends there,
+unless its clip is locked. No note is deleted for this, and none is stored shorter than one tick.
+So when the track's Real-Time Properties lengthen its notes, one that starts right before the take
+can still sound a moment into it: at most 9 ticks (960 make a quarter note), at 1000 % duration.
+Recording from an insertion point with pre-roll on starts at the
 insertion point: the pre-roll only plays, like a punch range with no end. Stopped inside the
 pre-roll, the pass records nothing and leaves no take file.
-One **Undo** removes the take. To throw a take away while it records, press **Cmd+.** (**Ctrl+.**
-on Windows and Linux): the transport stops and nothing is kept, in loop record every pass of it.
+One **Undo** removes the take. To throw a take away while it records, or in the post-roll after an
+automatic punch-out has ended it, press **Cmd+.** (**Ctrl+.** on Windows and Linux): the transport stops
+and nothing is kept, in loop record every pass of it. Once the punch-out has placed the take, the key takes
+it back out of the session and its undo step; it is refused, with a message on the status bar, when an edit
+made since changed what the take put in (clips on its playlists, the stored timing of a MIDI clip it cut or
+added, settings on a clip it added, or the room tone or a plugin that plays its audio).
 A finished part of a long take that the session uses (linked into it while the take went on)
 stays on disk, as after Stop, and a file that can't be deleted is named on the status bar. With
 **Options › Destructive Record** on, the key is refused: recording goes on, the status bar says
-why, and the take is kept when you stop. While only playing the key is Stop, and while stopped it
-does nothing.
+why, and the take is kept when you stop. While only playing, outside a post-roll with a take, the key is
+Stop, and while stopped it does nothing.
 
 Each event goes where the player heard the music when it arrived. The audio engine renders ahead of
 what comes out of the speakers by the output latency the audio driver reports with each buffer (the
@@ -169,40 +178,41 @@ parameter change sent during the pass goes into the clip at the place it began, 
 as they came. A long message takes time to arrive (a 4 KiB dump over a 5-pin MIDI cable about
 1.3 s): it is placed where the player heard the music when its first byte arrived, not when its
 last one did, as in Pro Tools, where a dump recorded with Wait for Note starts at the insertion
-point (Reference Guide p.1057). In loop recording that is in the round it began in. On macOS
-(CoreMIDI) and Linux (ALSA) the MIDI library hands a message that arrives in several parts over
-only once it is whole, so there such a message is placed where its last part arrived; Windows
-hands over each part as it comes. A SysEx message has no channel, so a track
-takes the SysEx of the device its input listens to (of every device when the input is *All*),
-whatever channel it is set to. A pass that received only SysEx still makes a clip. As in Pro Tools, only what arrives while recording is
-recorded: SysEx sent while the transport is stopped is not kept. A message longer than one
-delivery (Windows hands SysEx over 1 KiB at a time) is put together again. Sending recorded SysEx
-back to an instrument or device on playback is not there yet.
+point (Reference Guide p.1057). In loop recording that is in the round it began in. On Linux
+(ALSA) the MIDI library hands a message that arrives in several parts over only once it is whole,
+so there such a message is placed where its last part arrived; macOS hands over each part as it
+comes. On Windows SysEx is not received for now: the buffers it needs are not given back by a driver
+whose device is unplugged, or, on some virtual MIDI drivers, whose other ports are removed or
+created, and every port of that driver could then not be heard again until SoundCraft restarts. A
+SysEx message has no channel, so a track takes the SysEx of the device its input listens to (of
+every device when the input is *All*), whatever channel it is set to. A pass that received only
+SysEx still makes a clip. As in Pro Tools, only what arrives while recording is recorded: SysEx sent
+while the transport is stopped is not kept. A message longer than one delivery is put together
+again. Sending recorded SysEx back to an instrument or device on playback is not there yet.
 
 **Setup › MIDI › MIDI Input Filter…** keeps kinds of messages (for example aftertouch, or System
 Exclusive) out of recordings. Choose **All** to record every recordable kind, **Only** to record only the checked
 kinds, or **All Except** to record every recordable kind except those checked. The choice is saved
 with the session. Real-time messages are not recorded, so their filter setting does not
 change a take. To record a SysEx dump alone, as in Pro Tools, choose **Only** and check System
-Exclusive. A filter change during recording applies to the next pass,
+Exclusive (not on Windows for now, see above). A filter change during recording applies to the next pass,
 so it cannot remove notes already played in this one.
 Opening the dialog and cancelling it leaves the current filter unchanged. MIDI Thru continues to
 play incoming messages independently of this recording filter.
 
 With **Input Quantize** on, the notes of a take go to the nearest line of its grid when the pass ends,
-or part of the way when its strength is under 100. The grid counts from the start of the session,
-wherever the recording starts. Controllers stay where they were played, and so do a key held into the
+or part of the way when its strength is under 100. The grid counts from the bar the recording
+starts in, as **Event › Event Operations › Quantize…** counts it for a clip. Controllers stay where they were played, and so do a key held into the
 recording and a note that would leave the clip. Repeats of one pitch played one after another stay
 apart: when several would go to the same line only the nearest does, and a note ends by the time the
 next one starts. Notes of one pitch that sounded together may still share a line. **Event › MIDI
-Operations › Restore Performance…** puts the notes of the take back as they were played; do that
-before you trim or split the clip or record over part of it. As with any clip that keeps its
-performance, Duplicate and Repeat refuse a selection that covers only part of it, and Heal Separation
-doesn't join its pieces again.
+Operations › Restore Performance…** puts the notes of the take back as they were played, in the
+pieces of a split or trimmed clip and in copies of a part of it too. Do that before you record over
+part of it. As with any clip that keeps its performance, Heal Separation doesn't join its pieces
+again.
 
-Switch it with the **Input Quantize** key in the Edit toolbar. The grid under the key opens the
-settings: Grid, Strength and Swing. Where the window is too narrow for the key it only shows while
-Input Quantize is on, after the transport buttons; **Event › MIDI Operations › Input Quantize…** opens the same settings
+Switch it with the **IQ** key in the Edit toolbar, beside the metronome. Right-click the key (or press
+Shift+F10 on it) for the settings: Grid, Strength and Swing. **Event › MIDI Operations › Input Quantize…** opens the same settings
 anywhere. Scripts and agents use
 `event.input_quantize {"enabled": true, "grid": "1/16", "strength": 100, "swing": 0}`. The settings
 are saved with the session, and a change during recording applies to the next pass.
@@ -240,6 +250,44 @@ Quantize applies, on the session's grid (a note it would move out of the clip st
 played), and Event › Restore Performance brings back the notes as played. One **Undo** removes the
 clip.
 
+## 5. Without the window
+
+`soundcraft-cli` and a headless MCP session reach the same devices. They open them only while a
+command runs, so nothing is taken from another program in between.
+
+- `setup.midi_input_devices {}` lists the devices, with `open` true for each one that could be opened.
+  `{"disable": ["Drum Pad"]}` leaves a device out for the rest of that run; the switches in the
+  window's Playback Engine are not read or changed. Give the whole name as listed; one that matches no
+  device comes back in `not_connected`.
+- `transport.record {"seconds": 30}` records onto the record-enabled MIDI and instrument tracks, from
+  the insertion point or into the timeline selection (the edit selection while the two are linked),
+  with pre- and post-roll and Loop Record as in the window (from an insertion point with pre-roll on,
+  the pre-roll only plays and recording punches in at the insertion point). It ends after `seconds`,
+  or at the end of the selection when that comes first. The reply gives the new `clips`, the range
+  they cover (`from`, `to`), and `problems`, which is empty when the take is complete.
+- `transport.play {"seconds": 30}` plays from the timeline selection (the edit selection while the
+  two are linked), with pre- and post-roll and Loop Playback as in the window (looped playback plays
+  the pre-roll once before the first round), or from `from`.
+
+The keyboard is heard through the track's instrument, on the default audio output. Without an audio
+output the take is still recorded, and `problems` says that nothing could be heard. A device that
+another program holds, a device that disconnects during the take (even if it comes back before the
+take ends), dropped SysEx messages, or a system MIDI error (during `transport.play` as well) are
+reported in `problems` too. The command returns when it is over; an MCP client can ask for at most
+600 seconds at a time. Ctrl+C ends it early and keeps the take, and `--save` still saves it; a second
+Ctrl+C ends the program at once. A request to end the program (SIGTERM, or SIGHUP when its terminal
+closes) does the same. A signal the parent ignored, as `nohup` does with SIGHUP, stays ignored, and the
+others still keep the take. In `run` and `script`, if a later
+command or `--bounce`/`--save` fails after `transport.record` made clips, the take is autosaved for
+recovery and the error names the recovery folder. When an MCP client closes its connection, or the
+server is asked to end, Play and Record stop at once. A take that was not saved, also one from
+earlier, is kept as unsaved work by the engine's recovery: the window offers it when it starts. In a
+confined session (plain `mcp` using the agent folders, or `--automation-write-root`), it is in
+`SoundCraft Autosave` in the agent write folder instead, a session file with its audio. When it
+cannot be written, `problems` says so. A record-enabled audio track records the default audio input
+instead ([cli.md](cli.md#play-and-record-without-the-window)); audio and MIDI tracks together need
+the window.
+
 ## If something is lost
 
 The path from a device to the engine has a fixed size. From all MIDI inputs together it plays about
@@ -258,6 +306,16 @@ goes only to the log, whichever device the news is about. This keeps what to do 
 screen, for example when an audio interface with MIDI ports is unplugged. The hold ends when
 anything else is said, and with Play, Record, Apply or Reconnect audio device. A disk problem
 doesn't hold the line.
+
+On Windows a device that is plugged back is heard only when no MIDI connection SoundCraft opened
+before it is still open. So when a device is plugged in or back, or switched on, SoundCraft closes
+every MIDI input and every MIDI output for a moment and opens them again (the log says "every input
+is opened again"). A device unplugged and plugged back faster than SoundCraft looks at the list
+(every two seconds) is noticed too: Windows reports its removal, and its old connection is replaced.
+Keys held on the other devices stay held when their inputs open again within 20 ms; when that takes
+longer, the notes they hold are released, a key released meanwhile would not be heard, and a take
+recording then says that input was dropped. Notes sounding on MIDI outputs end at that moment
+([MIDI output](midi-output.md)).
 
 If that happens during a record pass, the status line says the take is incomplete, and the notes
 that were held end at that point in the clip. The status line also says so when the audio engine
@@ -280,7 +338,8 @@ far; each delivery of a SysEx message counts, so the number keeps moving during 
 `midi_events_dropped`. See [control-protocol.md](control-protocol.md).
 
 `setup.midi_input_devices {"enable": [names], "disable": [names]}` switches devices as the
-checkboxes do; the reply lists each device's `name`, `enabled` and `open`.
+checkboxes do; the reply lists each device's `name`, `enabled` and `open`. Without the window it
+switches them for that run only (section 5).
 
 `setup.midi_studio` replies with the `devices` names kept in the session (a list it stores,
 nothing more). In the desktop app the reply also has `ports`, the MIDI input ports as the system

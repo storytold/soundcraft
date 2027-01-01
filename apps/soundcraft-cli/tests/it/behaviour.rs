@@ -375,6 +375,29 @@ fn a_saved_template_starts_a_new_session_headless() {
     assert!(missing.stderr.contains("cannot use the template"), "{}", missing.stderr);
 }
 
+#[test]
+fn a_damaged_import_with_a_multiline_name_prints_one_warning() {
+    let dir = sandbox("damage-warning");
+    let name = "priseé\u{2028}suite\u{2029}.flac";
+    let mut buf = AudioBuffer::new(48_000, 1, 48_000);
+    for (i, sample) in buf.channels[0].iter_mut().enumerate() {
+        *sample = (i as f32 * 0.05).sin() * 0.25;
+    }
+    let mut bytes = craft_audio::encode(&buf, &EncodeOptions::new(craft_audio::EncodeFormat::Flac)).unwrap();
+    let mid = bytes.len() / 2;
+    bytes[mid] ^= 0xFF;
+    std::fs::write(dir.join(name), bytes).unwrap();
+    let params = serde_json::json!({"path": name});
+    std::fs::write(dir.join("import.txt"), format!("file.import_audio {params}\n")).unwrap();
+    for got in [invoke(&dir, &["run", "--cmd", &format!("file.import_audio={params}")]), invoke(&dir, &["script", "import.txt"])] {
+        assert_eq!(got.code, 0, "{}", got.stderr);
+        assert_eq!(got.stderr.lines().count(), 1, "{:?}", got.stderr);
+        assert!(got.stderr.starts_with(r"warning: priseé\u{2028}suite\u{2029}.flac: damaged"), "{:?}", got.stderr);
+        let result: serde_json::Value = serde_json::from_str(got.stdout.strip_prefix("file.import_audio: ").unwrap()).unwrap();
+        assert!(result["imported"][0]["warning"].as_str().unwrap().starts_with(name), "{result}");
+    }
+}
+
 /// Opened by a relative path or by its bare name while its audio is away, and saved into another folder, a session still
 /// names the file it had, so it finds it once it is back.
 #[test]

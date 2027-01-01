@@ -109,6 +109,7 @@ Beat Analysis	The end cannot be beyond {max} samples.	终点不能超过 {max} �
 	Clear Special	特殊清除
 	Clear Trim Automation	清除微调自动化
 	Click	节拍器
+	Click on the beat to set the tempo	跟着节拍点击以设置速度
 	Click/Countoff...	节拍器/预备拍...
 	Clip	片段
 	Clip Effects	片段效果
@@ -237,6 +238,9 @@ Beat Analysis	The end cannot be beyond {max} samples.	终点不能超过 {max} �
 	Heal Separation	修复分离
 	Hide All Floating Windows	隐藏全部浮动窗口
 	Hide automation	隐藏自动化
+	Hide Others	隐藏其他
+	Hide SoundCraft	隐藏 SoundCraft
+	Quit SoundCraft	退出 SoundCraft
 	I/O	I/O
 	I/O...	I/O...
 	Identify Beat...	识别节拍...
@@ -250,7 +254,6 @@ Beat Analysis	The end cannot be beyond {max} samples.	终点不能超过 {max} �
 	Inserts F-J	插入 F-J
 	Instruments	乐器
 	Invert	反相
-	Invert Pitches	音高翻转
 	Key Signature	调号
 	Key Signature Staff	调号谱表
 	Keyboard Shortcuts...	键盘快捷键...
@@ -372,7 +375,6 @@ Beat Analysis	The end cannot be beyond {max} samples.	终点不能超过 {max} �
 	Pitch Shift	移调
 	Pitch Shift Legacy	旧版移调
 	Play Edit	播放编辑选区
-	Play the selected notes (or the whole clip) backwards	倒序播放所选音符（或整个片段）
 	Play Timeline	播放时间线
 	Playback Engine...	播放引擎...
 	Plugin Automation	插件自动化
@@ -416,14 +418,16 @@ Beat Analysis	The end cannot be beyond {max} samples.	终点不能超过 {max} �
 	Retrospective Record	追溯录音
 	Reverb	混响
 	Reverse	反转
-	Reverse Notes	音符倒序
 	Revert Session to Saved...	将会话恢复到已保存状态...
 	Ruler Lane Color	标尺道颜色
 	Ruler Lines	标尺线
 	Rulers	标尺
 	S-Curve...	S 曲线...
 	Scroll Into View	滚动到可见位置
+	Services	服务
 	Set Preferences	设置首选项
+	Settings...	设置...
+	Show All	全部显示
 	Show volume automation	显示音量自动化
 	SIP (Solo In Place)	就地独奏 (SIP)
 	Samples	采样
@@ -498,6 +502,8 @@ Beat Analysis	The end cannot be beyond {max} samples.	终点不能超过 {max} �
 	System Usage	系统使用情况
 	TCE Edit to Timeline Selection	TCE 编辑到时间线选区
 	Tab to Transient	Tab 至瞬态
+	Tap	敲击
+	Tap Tempo	敲击速度
 	Target Playlist	目标播放列表
 	Task Manager	任务管理器
 	Tempo	速度
@@ -544,7 +550,6 @@ Beat Analysis	The end cannot be beyond {max} samples.	终点不能超过 {max} �
 	Trim and Downmix	修剪并缩混
 	Trim to All Enabled	微调到全部已启用项
 	Trim to Current	微调到当前项
-	Turn the selected notes (or the whole clip) upside down: the highest and lowest pitches swap	上下翻转所选音符（或整个片段）：最高音与最低音对调
 	UI Customization	界面自定义
 	Undo History	撤销历史
 	Ungroup	取消编组
@@ -1206,6 +1211,9 @@ automation	trim	微调
 	Bounced {} (peak {:.1} dBFS, {:.1} LUFS, true peak {:.1} dBTP)	已导出 {}（峰值 {:.1} dBFS，{:.1} LUFS，真峰值 {:.1} dBTP）
 	Bouncing {name}	正在导出 {name}
 	Commands Keyboard Focus (single-key editing)	命令键盘焦点（单键编辑）
+	Tap	敲击
+	Tap Tempo	敲击速度
+	Click on the beat to set the tempo	跟着节拍点击以设置速度
 	Fill window with session (Alt+A)	让会话填满窗口 (Alt+A)
 	Finish or cancel the bounce first	请先完成或取消当前导出
 	Go to End (End)	到结尾 (End)
@@ -1452,6 +1460,7 @@ automation	trim	微调
 	German	德语
 	Spanish	西班牙语
 	Finnish	芬兰语
+	Russian	俄语
 	Report a problem	报告问题
 	Updated by ArtCraft Launcher.	由 ArtCraft Launcher 更新。
 	The device allows {}–{} samples; it runs at its default buffer, {} samples.	设备允许 {}–{} 个采样；它以默认缓冲区运行，{} 个采样。
@@ -1533,3 +1542,8 @@ automation	trim	微调
 	Groups resumed	已恢复编组
 	Groups suspended	已暂停编组
 	Suspend All Groups	暂停所有编组
+
+# Options › Punch Recording (QuickPunch) and Record during playback.
+	Punch Recording	穿插录音
+	Punch Recording is off: Record during playback does not punch in audio tracks. Turn on Options › Punch Recording, or record from a selection.	穿插录音已关闭：播放中按录音不会穿插录入音频轨道。请打开“选项 › 穿插录音”，或从选区开始录音。
+	Punch Recording is off: only the MIDI tracks punch in. Turn on Options › Punch Recording to punch in audio tracks too.	穿插录音已关闭：只有 MIDI 轨道穿插录入。打开“选项 › 穿插录音”即可同时穿插录入音频轨道。

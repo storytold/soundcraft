@@ -160,7 +160,6 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Input device" => "Dispositivo de entrada",
         "Instrument" => "Instrumento",
         "Interface scale" => "Escala da interface",
-        "Invert Pitches" => "Inverter alturas",
         "Language" => "Idioma",
         "Never" => "Nunca",
         "Only During Playback" => "Apenas durante a reprodução",
@@ -234,7 +233,6 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Place on New Track" => "Colocar em nova faixa",
         "Place on Selected Track" => "Colocar na faixa selecionada",
         "Play (Space)" => "Reproduzir (Espaço)",
-        "Play the selected notes (or the whole clip) backwards" => "Toca as notas selecionadas (ou o clipe inteiro) de trás para frente",
         "Playlists" => "Playlists",
         "Post-roll" => "Pós-roll",
         "Pre-fader" => "Pré-fader",
@@ -268,7 +266,6 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Report a problem" => "Relatar um problema",
         "Reset" => "Redefinir",
         "Reverse the order" => "Inverter a ordem",
-        "Reverse Notes" => "Retrogradar notas",
         "Revert" => "Reverter",
         "Route as an immersive object or to the bed" => "Rotear como objeto imersivo ou para a camada base",
         "Sample rate" => "Taxa de amostragem",
@@ -338,9 +335,6 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Tracks" => "Faixas",
         "Transport" => "Transporte",
         "Transpose" => "Transpor",
-        "Turn the selected notes (or the whole clip) upside down: the highest and lowest pitches swap" => {
-            "Vira as notas selecionadas (ou o clipe inteiro) de cabeça para baixo: a nota mais aguda e a mais grave trocam de lugar"
-        }
         "Unknown label" => "Rótulo desconhecido",
         "Update check is not supported in the web browser." => "A verificação de atualizações não é compatível com o navegador.",
         "Updated by ArtCraft Launcher." => "Atualizado pelo ArtCraft Launcher.",
@@ -1439,6 +1433,12 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         "GRID" => "GRADE",
         "GROUPS" => "GRUPOS",
         "Hide" => "Ocultar",
+        "Hide Others" => "Ocultar outros",
+        "Hide SoundCraft" => "Ocultar SoundCraft",
+        "Quit SoundCraft" => "Sair do SoundCraft",
+        "Services" => "Serviços",
+        "Settings..." => "Configurações...",
+        "Show All" => "Mostrar tudo",
         "INSERTS A-E" => "INSERÇÕES A-E",
         "INSERTS F-J" => "INSERÇÕES F-J",
         "INSTRUMENT" => "INSTRUMENTO",
@@ -2237,6 +2237,12 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         "HPF Slope" => "Inclinação do HPF",
         "LPF Slope" => "Inclinação do LPF",
         "Punch Recording" => "Gravação punch",
+        "Punch Recording is off: Record during playback does not punch in audio tracks. Turn on Options › Punch Recording, or record from a selection." => {
+            "Gravação punch desligada: Gravar durante a reprodução não faz punch nas faixas de áudio. Ative Opções › Gravação punch ou grave a partir de uma seleção."
+        }
+        "Punch Recording is off: only the MIDI tracks punch in. Turn on Options › Punch Recording to punch in audio tracks too." => {
+            "Gravação punch desligada: só as faixas MIDI entram em punch. Ative Opções › Gravação punch para fazer punch também nas faixas de áudio."
+        }
         "Shift (seconds)" => "Deslocamento (segundos)",
         "Store Plugin State" => "Armazenar estado do plugin",
         "Tempo Sync" => "Sincronia de andamento",

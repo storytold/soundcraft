@@ -140,8 +140,8 @@ mod during_a_trim {
             frame(&ctx, &mut app, vec![]);
         }
         let body = ctx.data(|d| d.get_temp::<Rect>(Id::unique("soundcraft-midi-body"))).unwrap();
-        // Below the header and the toolbar's row, which sits under the header when the editor is too narrow for it.
-        let rows = [(200.0, 120.0), (300.0, 140.0), (400.0, 160.0)];
+        // Below the header and the toolbar.
+        let rows = [(200.0, 90.0), (300.0, 110.0), (400.0, 130.0)];
         for (x, y) in rows {
             let at = pos2(body.left() + x, body.top() + y);
             frame(&ctx, &mut app, vec![Event::PointerMoved(at)]);
@@ -225,22 +225,14 @@ mod during_a_trim {
                 frame(&ctx, app, vec![event]);
             }
         };
-        let roll = ctx.data(|d| d.get_temp::<Rect>(Id::unique("soundcraft-midi-roll"))).unwrap();
-        let corner = pos2(body.x + 150.0, roll.bottom() - 10.0);
+        let corner = body + vec2(150.0, 170.0);
         drag(&mut app, corner, corner + vec2(100.0, -40.0));
         assert!(app.midi.band.is_some(), "a box is held");
         app.run("window.mix", json!({"value": true})).unwrap();
         frame(&ctx, &mut app, vec![button(corner, false)]);
         app.run("window.edit", json!({"value": true})).unwrap();
         frame(&ctx, &mut app, vec![]);
-        let roll = ctx.data(|d| d.get_temp::<Rect>(Id::unique("soundcraft-midi-roll"))).unwrap();
-        let ClipContent::Midi { sequence } = &app.engine.session().find_clip(ClipId(clip)).unwrap().1.content else { panic!("MIDI clip required") };
-        let (note, view) = (sequence.notes[0], app.midi.view);
-        let tick = note.start as f64 + note.length as f64 / 2.0;
-        let x = roll.left() + ((tick - view.left_tick) / view.len_ticks as f64) as f32 * roll.width() * view.x_zoom;
-        let y = roll.top() + (f32::from(127 - note.pitch) + 0.5) * view.row_h - view.scroll;
-        let first = pos2(x, y);
-        let to = first + vec2(250.0, 0.0);
+        let (first, to) = (body + vec2(170.0, 90.0), body + vec2(420.0, 90.0));
         drag(&mut app, first, to);
         assert!(app.midi.drag.as_ref().is_some_and(|d| d.trim.is_none() && d.index == 0), "the first note is held, not its end");
         frame(&ctx, &mut app, vec![button(to, false)]);

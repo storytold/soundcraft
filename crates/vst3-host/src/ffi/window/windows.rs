@@ -1,4 +1,5 @@
 use super::sizer::{ViewSizer, sizing_rect};
+use soundcraft_dsp::Dock;
 use std::cell::RefCell;
 use std::ffi::{c_char, c_void};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -7,25 +8,29 @@ use windows_sys::Win32::Foundation::{
     ERROR_INVALID_WINDOW_HANDLE, GetLastError, HANDLE, HMODULE, HWND, LPARAM, LRESULT, POINT, RECT, SetLastError, WPARAM,
 };
 use windows_sys::Win32::Graphics::Gdi::{
-    EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint, MonitorFromWindow, RDW_ALLCHILDREN,
-    RDW_INTERNALPAINT, RDW_UPDATENOW, RedrawWindow,
+    CombineRgn, CreateRectRgn, DeleteObject, EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITORINFO,
+    MonitorFromPoint, MonitorFromWindow, RDW_ALLCHILDREN, RDW_INTERNALPAINT, RDW_UPDATENOW, RGN_DIFF, RedrawWindow, SetWindowRgn,
 };
 use windows_sys::Win32::System::LibraryLoader::{
     GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, GetModuleFileNameW, GetModuleHandleExW, GetModuleHandleW,
 };
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetCurrentThreadId, GetProcessIoCounters, IO_COUNTERS};
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetActiveWindow, SetActiveWindow};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+    GetActiveWindow, GetFocus, GetKeyState, SetActiveWindow, SetFocus, VK_CONTROL, VK_SHIFT, VK_SPACE,
+};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    AdjustWindowRectEx, CS_GLOBALCLASS, CS_HREDRAW, CS_VREDRAW, CallWindowProcA, CallWindowProcW, CreateWindowExW, DefWindowProcA, DefWindowProcW,
-    DestroyWindow, DispatchMessageW, EnumChildWindows, EnumThreadWindows, FindWindowExW, GCLP_WNDPROC, GW_OWNER, GWL_EXSTYLE, GWL_STYLE,
-    GWLP_HINSTANCE, GWLP_USERDATA, GWLP_WNDPROC, GetClassInfoExW, GetClassLongPtrA, GetClassLongPtrW, GetClassNameW, GetClientRect, GetCursorPos,
-    GetPropW, GetWindow, GetWindowLongPtrA, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, HWND_MESSAGE, IDC_ARROW, IsIconic, IsWindow,
-    IsWindowUnicode, IsWindowVisible, LoadCursorW, MSG, PM_REMOVE, PeekMessageW, PostMessageW, PostQuitMessage, RegisterClassExW, RemovePropW,
-    SIZE_MINIMIZED, SW_HIDE, SW_SHOW, SW_SHOWNA, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow,
-    SetPropW, SetWindowLongPtrA, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, WM_APP, WM_CLOSE, WM_CREATE, WM_IME_COMPOSITION,
-    WM_IME_COMPOSITIONFULL, WM_IME_ENDCOMPOSITION, WM_IME_NOTIFY, WM_IME_SELECT, WM_IME_SETCONTEXT, WM_IME_STARTCOMPOSITION, WM_NCDESTROY,
-    WM_PARENTNOTIFY, WM_QUIT, WM_SIZE, WM_SIZING, WM_TIMER, WNDCLASSEXW, WNDPROC, WS_CAPTION, WS_CLIPCHILDREN, WS_OVERLAPPED, WS_SYSMENU,
-    WS_THICKFRAME,
+    AdjustWindowRectEx, CS_GLOBALCLASS, CS_HREDRAW, CS_VREDRAW, CallNextHookEx, CallWindowProcA, CallWindowProcW, CreateWindowExW, DefWindowProcA,
+    DefWindowProcW, DestroyWindow, DispatchMessageW, EnumChildWindows, EnumThreadWindows, FindWindowExW, GA_PARENT, GA_ROOT, GCLP_WNDPROC,
+    GUI_INMENUMODE, GUITHREADINFO, GW_OWNER, GWL_EXSTYLE, GWL_STYLE, GWLP_HINSTANCE, GWLP_HWNDPARENT, GWLP_USERDATA, GWLP_WNDPROC, GetAncestor,
+    GetClassInfoExW, GetClassLongPtrA, GetClassLongPtrW, GetClassNameW, GetClientRect, GetCursorPos, GetGUIThreadInfo, GetPropW, GetWindow,
+    GetWindowLongPtrA, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, HC_ACTION, HHOOK, HWND_MESSAGE, HWND_TOP, IDC_ARROW, IsChild,
+    IsIconic, IsWindow, IsWindowUnicode, IsWindowVisible, LoadCursorW, MSG, PM_REMOVE, PeekMessageW, PostMessageW, PostQuitMessage, RegisterClassExW,
+    RemovePropW, SIZE_MINIMIZED, SW_HIDE, SW_SHOW, SW_SHOWNA, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    SetForegroundWindow, SetParent, SetPropW, SetWindowLongPtrA, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, SetWindowsHookExW, ShowWindow,
+    UnhookWindowsHookEx, WH_GETMESSAGE, WH_KEYBOARD, WM_APP, WM_CLOSE, WM_CREATE, WM_IME_COMPOSITION, WM_IME_COMPOSITIONFULL, WM_IME_ENDCOMPOSITION,
+    WM_IME_NOTIFY, WM_IME_SELECT, WM_IME_SETCONTEXT, WM_IME_STARTCOMPOSITION, WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_NCDESTROY, WM_PARENTNOTIFY, WM_QUIT,
+    WM_RBUTTONDOWN, WM_SIZE, WM_SIZING, WM_TIMER, WNDCLASSEXW, WNDPROC, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_MAXIMIZEBOX, WS_MINIMIZEBOX,
+    WS_OVERLAPPED, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
 };
 use windows_sys::core::{PCWSTR, w};
 
@@ -42,6 +47,94 @@ fn wide(s: &str) -> Vec<u16> {
 }
 
 const STYLE: u32 = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN;
+
+/// The editor window class (see [`class_name`]).
+const CLASS_NAME: &str = "SoundCraftVst3Editor";
+/// The one of `soundcraft-clap-host`'s editor windows, which [`key_hook`] watches too.
+const CLAP_CLASS_NAME: &str = "SoundCraftClapEditor";
+
+/// The window class of `hwnd`, lossily decoded.
+fn class_of(hwnd: HWND) -> String {
+    let mut buf = [0u16; 64];
+    // SAFETY: `buf` is writable for the `buf.len()` characters passed; a bad handle only returns 0.
+    let n = unsafe { GetClassNameW(hwnd, buf.as_mut_ptr(), buf.len() as i32) };
+    String::from_utf16_lossy(&buf[..usize::try_from(n).unwrap_or(0).min(buf.len())])
+}
+
+/// Standard text-entry controls: a space typed there is text, not a transport key.
+fn is_text_class(class: &str) -> bool {
+    let c = class.to_ascii_lowercase();
+    c.starts_with("edit") || c.starts_with("richedit") || c.starts_with("combo")
+}
+
+/// Whether this thread shows a caret, as a text field does, or a menu.
+fn typing_or_in_menu() -> bool {
+    // SAFETY: plain data, for which zeroes are valid.
+    let mut gui: GUITHREADINFO = unsafe { std::mem::zeroed() };
+    gui.cbSize = std::mem::size_of::<GUITHREADINFO>() as u32;
+    // SAFETY: this thread's own state, written to `gui`, whose size is given.
+    let known = unsafe { GetGUIThreadInfo(GetCurrentThreadId(), &mut gui) } != 0;
+    known && (!gui.hwndCaret.is_null() || gui.flags & GUI_INMENUMODE != 0)
+}
+
+/// The editor window of a VST3 or CLAP plugin that has the keyboard, itself or in a plugin's window in it: one of its own,
+/// or one docked in SoundCraft's plugin window.
+fn editor_with_keyboard() -> Option<HWND> {
+    // SAFETY: `GetFocus` takes no arguments; it reports this thread's focused window (or null).
+    let mut h = unsafe { GetFocus() };
+    while !h.is_null() {
+        if matches!(class_of(h).as_str(), CLASS_NAME | CLAP_CLASS_NAME) {
+            return Some(h);
+        }
+        // SAFETY: a window of this thread; only reads the one it is in, which is null for a top-level window's desktop.
+        h = unsafe { GetAncestor(h, GA_PARENT) };
+    }
+    None
+}
+
+/// Keyboard hook of the main thread, for the editors of both plugin formats. The editor window and the plugin windows in
+/// it get their keys directly, so the app's own window never sees them: Space (alone, Shift or Ctrl, not held down) is
+/// noted for the UI, which runs the transport command (see `editor_keys`). An editor in a window of its own gets the key
+/// too, so a plugin that uses Space itself still works. One docked in SoundCraft's window doesn't: a plugin that hands on
+/// the keys it doesn't use would give it to SoundCraft a second time.
+unsafe extern "system" fn key_hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if code == HC_ACTION as i32 && wparam == usize::from(VK_SPACE) {
+        let flags = lparam as u32;
+        let released = flags & (1 << 31) != 0;
+        let repeat = flags & (1 << 30) != 0;
+        let alt = flags & (1 << 29) != 0;
+        // SAFETY: `GetFocus` takes no arguments; it reports this thread's focused window (or null).
+        let text = || is_text_class(&class_of(unsafe { GetFocus() })) || typing_or_in_menu();
+        if !released
+            && !alt
+            && let Some(editor) = editor_with_keyboard().filter(|_| !text())
+        {
+            if !repeat {
+                // SAFETY: `GetKeyState` takes a virtual-key code and only reads the key state.
+                let (shift, ctrl) = unsafe { (GetKeyState(i32::from(VK_SHIFT)) < 0, GetKeyState(i32::from(VK_CONTROL)) < 0) };
+                crate::editor_keys::post(shift, ctrl);
+            }
+            if is_docked(editor) {
+                return 1;
+            }
+        }
+    }
+    // SAFETY: passing the hook's own arguments on to the next hook; a null hook handle is allowed.
+    unsafe { CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam) }
+}
+
+/// Installs the keyboard hook on the calling (main) thread, once.
+pub(crate) fn install_key_hook() {
+    static INSTALLED: OnceLock<()> = OnceLock::new();
+    INSTALLED.get_or_init(|| {
+        // SAFETY: a thread-local hook (null module, this thread's id) whose procedure is a plain
+        // function that lives for the whole process.
+        let hook = unsafe { SetWindowsHookExW(WH_KEYBOARD, Some(key_hook), std::ptr::null_mut(), GetCurrentThreadId()) };
+        if hook.is_null() {
+            log::warn!("Plugin editors: cannot watch for Space, so it won't start or stop playback from an editor window");
+        }
+    });
+}
 
 /// What the window procedure shares with its `HostWindow`, kept in the window's user data
 /// (one `Arc` reference, stored by `new` and released on `WM_NCDESTROY`).
@@ -113,12 +206,94 @@ fn mark_aside(h: HWND, aside: bool) {
     unsafe { SetWindowLongPtrW(h, ASIDE, aside as _) };
 }
 
+/// Whether a host window is inside a window of SoundCraft's (see [`HostWindow::dock`]).
+fn is_docked(h: HWND) -> bool {
+    // SAFETY: a window of this thread (or a stale handle, which reads as 0); the style is only read.
+    (unsafe { GetWindowLongPtrW(h, GWL_STYLE) } as u32) & WS_CHILD != 0
+}
+
+/// The top-level window a host window is in: SoundCraft's when it is docked, or else itself.
+fn top_level(h: HWND) -> HWND {
+    // SAFETY: a live window of this thread; only walks its parents.
+    let root = unsafe { GetAncestor(h, GA_ROOT) };
+    if root.is_null() { h } else { root }
+}
+
+thread_local! {
+    /// The docked host windows, each with the hook that takes the keyboard back from them ([`hand_back_keyboard`]).
+    static DOCKED: RefCell<Vec<(HWND, HHOOK)>> = const { RefCell::new(Vec::new()) };
+}
+
+fn watch_clicks(h: HWND) {
+    // SAFETY: a hook on this thread's own messages, taken off by `stop_watching` before the window goes.
+    let hook = unsafe { SetWindowsHookExW(WH_GETMESSAGE, Some(hand_back_keyboard), std::ptr::null_mut(), GetCurrentThreadId()) };
+    if !hook.is_null() {
+        DOCKED.with_borrow_mut(|docked| docked.push((h, hook)));
+    }
+}
+
+fn stop_watching(h: HWND) {
+    let hooks: Vec<HHOOK> = DOCKED.with_borrow_mut(|docked| docked.extract_if(.., |(window, _)| *window == h).map(|(_, hook)| hook).collect());
+    for hook in hooks {
+        // SAFETY: a hook `watch_clicks` installed on this thread, taken out of the list, so removed once.
+        unsafe { UnhookWindowsHookEx(hook) };
+    }
+}
+
+/// Gives SoundCraft's window the keyboard back for a click on what is around a docked editor: Windows leaves it with the
+/// editor there, and the rows' text fields without.
+unsafe extern "system" fn hand_back_keyboard(code: i32, removed: WPARAM, message: LPARAM) -> LRESULT {
+    if code == HC_ACTION as i32 && removed == PM_REMOVE as usize {
+        // SAFETY: for `WH_GETMESSAGE`, `message` points to the message being returned.
+        let msg = unsafe { &*(message as *const MSG) };
+        if matches!(msg.message, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN) && around_docked(msg.hwnd) {
+            // SAFETY: a live window of this thread.
+            unsafe { SetFocus(msg.hwnd) };
+        }
+    }
+    // SAFETY: passes on what the hook was called with.
+    unsafe { CallNextHookEx(std::ptr::null_mut(), code, removed, message) }
+}
+
+/// Whether `h` is SoundCraft's window around a docked editor that has the keyboard.
+fn around_docked(h: HWND) -> bool {
+    // SAFETY: only asks which window of this thread has the keyboard.
+    let focus = unsafe { GetFocus() };
+    !focus.is_null() && in_docked(focus) && top_level(focus) == h
+}
+
+fn in_docked(h: HWND) -> bool {
+    // SAFETY: `IsChild` accepts any value.
+    DOCKED.with_borrow(|docked| docked.iter().any(|(window, _)| *window == h || unsafe { IsChild(*window, h) } != 0))
+}
+
+/// Shows all of a docked window but what is `covered`, or everything.
+fn cut_out(h: HWND, w: i32, height: i32, covered: &[[i32; 4]]) {
+    // SAFETY: a live window of this thread; every region is created here and freed, except the one
+    // `SetWindowRgn` took, which belongs to the system from then on.
+    unsafe {
+        if covered.is_empty() {
+            SetWindowRgn(h, std::ptr::null_mut(), 1);
+            return;
+        }
+        let shown = CreateRectRgn(0, 0, w, height);
+        for &[left, top, right, bottom] in covered {
+            let part = CreateRectRgn(left, top, right, bottom);
+            CombineRgn(shown, shown, part, RGN_DIFF);
+            DeleteObject(part);
+        }
+        if SetWindowRgn(h, shown, 1) == 0 {
+            DeleteObject(shown);
+        }
+    }
+}
+
 /// The app window: the last of a window's owners. An editor opened while another one was active
 /// belongs to that one.
 fn app_window(h: HWND) -> Option<HWND> {
     // SAFETY: only walks the owners of a live window of this thread, up to a null end.
     let owner = |h: &HWND| Some(unsafe { GetWindow(*h, GW_OWNER) }).filter(|o| !o.is_null());
-    std::iter::successors(owner(&h), owner).last()
+    std::iter::successors(owner(&top_level(h)), owner).last()
 }
 
 /// Whether the app window is minimized.
@@ -187,7 +362,7 @@ fn class_name() -> Option<&'static [u16]> {
     static CLASS: OnceLock<Option<Vec<u16>>> = OnceLock::new();
     CLASS
         .get_or_init(|| {
-            let name = wide("SoundCraftVst3Editor");
+            let name = wide(CLASS_NAME);
             // SAFETY: null asks for this process's module handle.
             let instance = unsafe { GetModuleHandleW(std::ptr::null()) };
             let wc = WNDCLASSEXW {
@@ -287,6 +462,7 @@ impl HostWindow {
         }
         // `AdjustWindowRectEx` assumed the system DPI; size the client area by the real frame.
         resize(hwnd, w, h);
+        install_key_hook();
         Ok(HostWindow { hwnd, state })
     }
 
@@ -304,7 +480,8 @@ impl HostWindow {
     /// Gives the window a sizing border (the view said `canResize`), or takes it away,
     /// keeping the client size.
     pub fn set_resizable(&self, resizable: bool) {
-        let Some(h) = self.live() else { return };
+        // A docked one is resized by the window it is in.
+        let Some(h) = self.live().filter(|h| !is_docked(*h)) else { return };
         // SAFETY: a live window of this thread; the style is only read.
         if ((unsafe { GetWindowLongPtrW(h, GWL_STYLE) } as u32 & WS_THICKFRAME) != 0) == resizable {
             return;
@@ -338,7 +515,7 @@ impl HostWindow {
             // SAFETY: a live window of this thread.
             unsafe {
                 ShowWindow(h, SW_SHOW);
-                SetForegroundWindow(h);
+                SetForegroundWindow(top_level(h));
             }
         }
     }
@@ -363,45 +540,220 @@ impl HostWindow {
     /// It comes back above its owner, and not while that is minimized.
     pub fn set_aside(&self, aside: bool) {
         let Some(h) = self.live() else { return };
+        // A docked one goes with the window it is in.
+        let top = top_level(h);
         // SAFETY: a live window of this thread, here and below.
         if aside && unsafe { IsWindowVisible(h) } != 0 {
             mark_aside(h, true);
             // SAFETY: as above; the app window is one of this thread too.
             unsafe {
-                if GetActiveWindow() == h
+                if GetActiveWindow() == top
                     && let Some(app) = app_window(h)
                 {
                     SetActiveWindow(app);
                 }
-                ShowWindow(h, SW_HIDE);
+                ShowWindow(top, SW_HIDE);
             }
         } else if !aside && is_aside(h) && !app_minimized(h) {
             mark_aside(h, false);
             // SAFETY: as above.
-            unsafe { ShowWindow(h, SW_SHOWNA) };
+            unsafe { ShowWindow(top, SW_SHOWNA) };
         }
     }
 
-    /// Regular service on the main thread (#1447): while the transport plays eframe always keeps a
-    /// repaint pending, and Win32 only synthesizes `WM_TIMER` and `WM_PAINT` when the queue runs dry —
-    /// so a timer-driven editor is starved until playback pauses. Dispatches the thread's pending
-    /// timers (thread-wide on purpose: nothing else on this thread uses Win32 timers, and a timer
-    /// with a `TIMERPROC` only runs through dispatch) and flushes the paint they invalidate.
-    pub fn service(&self) {
-        let Some(hwnd) = self.live() else { return };
-        // Also those the plugin made elsewhere and moved in.
-        guard_text_input(hwnd);
-        pump_timers();
-        // SAFETY: a live window of this thread; ALLCHILDREN reaches the plugin's child windows.
-        unsafe { RedrawWindow(hwnd, std::ptr::null(), std::ptr::null_mut(), RDW_UPDATENOW | RDW_ALLCHILDREN) };
+    /// Puts the window inside a window of SoundCraft's, without a frame of its own, or moves it there.
+    /// Its client size stays. False when that window is gone.
+    pub fn dock(&self, dock: &Dock) -> bool {
+        let parent = dock.window as HWND;
+        // SAFETY: `IsWindow` accepts any value.
+        let Some(h) = self.live().filter(|_| unsafe { IsWindow(parent) } != 0) else { return false };
+        let mut c = RECT::default();
+        // SAFETY: a live window of this thread; `c` is writable.
+        unsafe { GetClientRect(h, &mut c) };
+        let first = !is_docked(h);
+        if first {
+            const FRAME: u32 = WS_CAPTION | WS_SYSMENU | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_POPUP;
+            // SAFETY: two live windows, `h` of this thread. A window becomes a child by its style first,
+            // then by its parent. An owner keeps `parent` in front of the app's main window.
+            unsafe {
+                if IsWindow(dock.owner as HWND) != 0 && top_level(parent) == parent {
+                    SetWindowLongPtrW(parent, GWLP_HWNDPARENT, dock.owner as _);
+                    // Windows keeps an owned window in front from the next change of order on.
+                    SetWindowPos(parent, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                }
+                let style = GetWindowLongPtrW(h, GWL_STYLE) as u32;
+                SetWindowLongPtrW(h, GWL_STYLE, ((style & !FRAME) | WS_CHILD) as _);
+                SetParent(h, parent);
+            }
+            watch_clicks(h);
+        }
+        let flags = if first { SWP_FRAMECHANGED | SWP_NOACTIVATE } else { SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE };
+        // SAFETY: as above.
+        unsafe { SetWindowPos(h, HWND_TOP, dock.x, dock.y, c.right, c.bottom, flags) };
+        cut_out(h, c.right, c.bottom, &dock.covered);
+        true
+    }
+
+    /// The docked window's size.
+    pub fn docked(&self) -> Option<(u32, u32)> {
+        let h = self.live().filter(|h| is_docked(*h))?;
+        let mut c = RECT::default();
+        // SAFETY: a live window of this thread; `c` is writable.
+        unsafe { GetClientRect(h, &mut c) };
+        Some((c.right.max(0) as u32, c.bottom.max(0) as u32))
+    }
+
+    /// Takes a docked window out again, hidden: the window it is in may go away before the plugin let go
+    /// of this one, and would take it along.
+    pub fn undock(&self) {
+        let Some(h) = self.live().filter(|h| is_docked(*h)) else { return };
+        stop_watching(h);
+        // SAFETY: a live window of this thread, hidden before it becomes a top-level one.
+        unsafe {
+            ShowWindow(h, SW_HIDE);
+            SetParent(h, std::ptr::null_mut());
+            let style = GetWindowLongPtrW(h, GWL_STYLE) as u32;
+            SetWindowLongPtrW(h, GWL_STYLE, ((style & !WS_CHILD) | STYLE) as _);
+        }
     }
 
     pub fn close(self) {
         if let Some(h) = self.live() {
+            stop_watching(h);
             // SAFETY: our own live window; the view was detached before (see `teardown`).
             unsafe { DestroyWindow(h) };
         }
     }
+}
+
+/// A host window's client area (`window` from [`HostWindow::raw`]) as RGBA pixels (top row
+/// first, opaque), for the plugin's thumbnail; main thread only. Asks the window, and the
+/// plugin's child windows in it, to draw into a bitmap of our own (`PrintWindow` with full
+/// content, which also reads windows drawn with Direct3D or OpenGL and ones partly off screen or
+/// covered). By handle, so the editor link can draw without holding its lock; a handle whose
+/// window is gone, or goes while it draws, fails rather than being read.
+pub fn capture(window: *mut c_void) -> Result<(u32, u32, Vec<u8>), String> {
+    // SAFETY: `IsWindow` accepts any value.
+    if !on_main_thread() || window.is_null() || unsafe { IsWindow(window) } == 0 {
+        return Err("the plugin's window is not open".into());
+    }
+    capture_window(window)
+}
+
+/// Reads a live window's client area; see [`capture`]. Main thread only.
+fn capture_window(hwnd: HWND) -> Result<(u32, u32, Vec<u8>), String> {
+    use windows_sys::Win32::Graphics::Gdi::{
+        BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleBitmap, CreateCompatibleDC, DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, GetDIBits,
+        ReleaseDC, SelectObject,
+    };
+    use windows_sys::Win32::Storage::Xps::PrintWindow;
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetClientRect;
+    // Checked before the bitmap and the pixel buffer are made: an editor larger than this (64 MiB of pixels at
+    // most) is refused rather than allocated. A 4K screen is about half of it.
+    const MAX_SIDE: i32 = 8192;
+    const MAX_PIXELS: i64 = 16 * 1024 * 1024;
+    let mut r = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+    // SAFETY: a live window of this thread and a RECT to write into.
+    if unsafe { GetClientRect(hwnd, &mut r) } == 0 {
+        return Err("the plugin's window size can't be read".into());
+    }
+    let (w, h) = (r.right - r.left, r.bottom - r.top);
+    if w <= 0 || h <= 0 {
+        return Err("the plugin's window has no picture to capture".into());
+    }
+    if w > MAX_SIDE || h > MAX_SIDE || i64::from(w) * i64::from(h) > MAX_PIXELS {
+        return Err(format!("the plugin's window ({w}x{h}) is too large to capture"));
+    }
+    // SAFETY: the window's own device context, released below.
+    let screen = unsafe { GetDC(hwnd) };
+    if screen.is_null() {
+        return Err("the plugin's window can't be drawn".into());
+    }
+    // SAFETY: a memory DC and bitmap compatible with the window's DC; each is freed below,
+    // whatever happens in between.
+    let (dc, bitmap) = unsafe { (CreateCompatibleDC(screen), CreateCompatibleBitmap(screen, w, h)) };
+    let result = (|| {
+        if dc.is_null() || bitmap.is_null() {
+            return Err("there is not enough memory to capture the plugin's window".to_string());
+        }
+        // SAFETY: our DC and bitmap; the old object is put back before either is freed.
+        let old = unsafe { SelectObject(dc, bitmap) };
+        // SAFETY: a live window of this thread drawing into our DC.
+        let drawn = unsafe { PrintWindow(hwnd, dc, PW_CLIENTONLY_FULL) } != 0;
+        // SAFETY: restores the DC's original bitmap so ours can be read and freed.
+        unsafe { SelectObject(dc, old) };
+        if !drawn {
+            return Err("the plugin's window didn't draw itself".to_string());
+        }
+        let mut info: BITMAPINFO = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: w,
+                // Negative: rows top first.
+                biHeight: -h,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB,
+                biSizeImage: 0,
+                biXPelsPerMeter: 0,
+                biYPelsPerMeter: 0,
+                biClrUsed: 0,
+                biClrImportant: 0,
+            },
+            bmiColors: [windows_sys::Win32::Graphics::Gdi::RGBQUAD { rgbBlue: 0, rgbGreen: 0, rgbRed: 0, rgbReserved: 0 }],
+        };
+        let mut pixels = vec![0u8; w as usize * h as usize * 4];
+        // SAFETY: the buffer holds exactly `h` rows of `w` 32-bit pixels, the format `info` asks
+        // for; the bitmap is not selected into any DC.
+        let rows = unsafe { GetDIBits(dc, bitmap, 0, h as u32, pixels.as_mut_ptr().cast(), &mut info, DIB_RGB_COLORS) };
+        if rows != h {
+            return Err("the plugin's window picture can't be read".to_string());
+        }
+        // BGRA → RGBA; GDI leaves the alpha byte undefined, so the picture is made opaque.
+        for px in pixels.as_chunks_mut::<4>().0 {
+            px.swap(0, 2);
+            px[3] = 255;
+        }
+        Ok((w as u32, h as u32, pixels))
+    })();
+    // SAFETY: frees what was made above (null handles are skipped) and releases the window DC.
+    unsafe {
+        if !bitmap.is_null() {
+            DeleteObject(bitmap);
+        }
+        if !dc.is_null() {
+            DeleteDC(dc);
+        }
+        ReleaseDC(hwnd, screen);
+    }
+    result
+}
+
+/// `PrintWindow` flags: the client area only, drawn in full (`PW_CLIENTONLY | PW_RENDERFULLCONTENT`).
+const PW_CLIENTONLY_FULL: u32 = windows_sys::Win32::Storage::Xps::PW_CLIENTONLY | windows_sys::Win32::UI::WindowsAndMessaging::PW_RENDERFULLCONTENT;
+
+/// Regular service on the main thread (#1447): while the transport plays eframe always keeps a
+/// repaint pending, and Win32 only synthesizes `WM_TIMER` and `WM_PAINT` when the queue runs dry —
+/// so a timer-driven editor is starved until playback pauses. Dispatches the thread's pending
+/// timers (thread-wide on purpose: nothing else on this thread uses Win32 timers, and a timer
+/// with a `TIMERPROC` only runs through dispatch) and flushes the paint they invalidate.
+///
+/// By handle (`window` from [`HostWindow::raw`]), so the editor link can serve it without holding
+/// its lock: what is dispatched here runs the plugin's code.
+pub fn service(window: *mut c_void) {
+    if !on_main_thread() {
+        return;
+    }
+    // Also those the plugin made elsewhere and moved in.
+    guard_text_input(window);
+    pump_timers();
+    // One of the timers may have closed the window.
+    // SAFETY: `IsWindow` accepts any value.
+    if window.is_null() || unsafe { IsWindow(window) } == 0 {
+        return;
+    }
+    // SAFETY: a live window of this thread; ALLCHILDREN reaches the plugin's child windows.
+    unsafe { RedrawWindow(window, std::ptr::null(), std::ptr::null_mut(), RDW_UPDATENOW | RDW_ALLCHILDREN) };
 }
 
 /// Adds the work area of one monitor found by `EnumDisplayMonitors` to the vector in `data`.
@@ -564,8 +916,21 @@ fn corrected_position(work: RECT, ow: i32, oh: i32, rect: RECT) -> (i32, i32) {
 fn resize_window(window: *mut c_void, w: f64, h: f64, correct_position: bool) {
     let Some((ow, oh, rect)) = resize_geometry(window, w, h) else { return };
     let (x, y) = if correct_position { corrected_position(work_area_of(window), ow, oh, rect) } else { (rect.left, rect.top) };
+    // A docked window's place is in the window it is in, not on the screen.
+    let stays = if is_docked(window) { SWP_NOMOVE } else { 0 };
     // SAFETY: a live window of this thread; the window keeps its negotiated size.
-    unsafe { SetWindowPos(window, std::ptr::null_mut(), x, y, ow, oh, SWP_NOZORDER | SWP_NOACTIVATE) };
+    unsafe { SetWindowPos(window, std::ptr::null_mut(), x, y, ow, oh, SWP_NOZORDER | SWP_NOACTIVATE | stays) };
+}
+
+/// Offers a docked host window another client size, as a drag of a window's border does: what `WM_SIZE`
+/// settles on is what the plugin takes. Main thread only.
+pub fn offer_size(window: *mut c_void, w: f64, h: f64) {
+    // SAFETY: `IsWindow` accepts any value.
+    if !on_main_thread() || window.is_null() || unsafe { IsWindow(window) } == 0 || !is_docked(window) {
+        return;
+    }
+    // SAFETY: a live window of this thread; only its size changes.
+    unsafe { SetWindowPos(window, std::ptr::null_mut(), 0, 0, w as i32, h as i32, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE) };
 }
 
 /// Resizes a host window's client area (`window` from [`HostWindow::raw`]); main thread only.
@@ -597,7 +962,7 @@ pub fn work_area(window: *mut c_void) -> Option<RECT> {
 pub fn correct_resize_position(window: *mut c_void, w: f64, h: f64, work: RECT) {
     let Some((ow, oh, rect)) = resize_geometry(window, w, h) else { return };
     let (x, y) = corrected_position(work, ow, oh, rect);
-    if (x, y) == (rect.left, rect.top) {
+    if is_docked(window) || (x, y) == (rect.left, rect.top) {
         return;
     }
     // SAFETY: a live window of this thread; only its position changes.
@@ -1059,6 +1424,67 @@ mod tests {
         assert!(t.expect("spawn").join().is_ok());
     }
 
+    /// Space typed in an editor is noted once, with its modifiers left to the key state. A docked editor doesn't get the
+    /// key, so nothing in it can hand it to SoundCraft again; an editor in a window of its own does. A text field of the
+    /// plugin keeps it in both.
+    #[test]
+    fn an_editors_space_is_noted_once_and_kept_from_a_docked_editor() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::WS_VISIBLE;
+        let t = std::thread::Builder::new().name("main".into()).spawn(|| {
+            let _ui = crate::ffi::claim_test_ui_thread();
+            let _keys = crate::editor_keys::tests::alone();
+            let app = HostWindow::new("App", 300.0, 200.0).expect("app window");
+            let editor = HostWindow::new("Editor", 200.0, 100.0).expect("window");
+            editor.raise();
+            let child = |class: PCWSTR| {
+                // SAFETY: a system class; the child goes with our live window.
+                unsafe {
+                    CreateWindowExW(
+                        0,
+                        class,
+                        w!(""),
+                        WS_CHILD | WS_VISIBLE,
+                        0,
+                        0,
+                        50,
+                        20,
+                        editor.raw() as HWND,
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                        std::ptr::null(),
+                    )
+                }
+            };
+            let (view, text) = (child(w!("STATIC")), child(w!("EDIT")));
+            // Whether the press was noted, and whether the hook kept it from the plugin.
+            let press = |at: HWND, flags: u32| {
+                crate::editor_keys::take();
+                // SAFETY: a live window of this thread; the hook only reads its arguments and the focus.
+                let kept = unsafe {
+                    SetFocus(at);
+                    assert_eq!(GetFocus(), at, "the window has the keyboard");
+                    key_hook(HC_ACTION as i32, usize::from(VK_SPACE), flags as LPARAM)
+                };
+                (crate::editor_keys::take().is_some(), kept != 0)
+            };
+            const HELD: u32 = 1 << 30;
+            const RELEASED: u32 = 1 << 31;
+            assert_eq!(press(view, 0), (true, false), "in a window of its own");
+            assert_eq!(press(view, HELD), (false, false));
+            assert_eq!(press(text, 0), (false, false), "a text field");
+            let dock = Dock { window: app.raw() as _, owner: 0, x: 0, y: 0, covered: Vec::new() };
+            assert!(editor.dock(&dock));
+            assert_eq!(press(view, 0), (true, true), "docked");
+            assert_eq!(press(view, HELD), (false, true), "held down, it neither plays again nor reaches the plugin");
+            assert_eq!(press(view, RELEASED), (false, false));
+            assert_eq!(press(text, 0), (false, false), "a text field in a docked editor");
+            editor.undock();
+            editor.close();
+            app.close();
+        });
+        assert!(t.expect("spawn").join().is_ok());
+    }
+
     const WORK: RECT = RECT { left: -1920, top: 0, right: 0, bottom: 1040 };
     const RIGHT_WORK: RECT = RECT { left: 0, top: 0, right: 1920, bottom: 1040 };
 
@@ -1280,8 +1706,8 @@ mod tests {
                 let inside = control(later);
                 // SAFETY: both are live windows of this thread.
                 unsafe { SetParent(moved, window.raw()) };
-                window.service();
-                window.service();
+                service(window.raw());
+                service(window.raw());
                 for (h, which) in [(there, "there"), (later, "later"), (inside, "inside"), (moved, "moved")] {
                     assert_eq!(answers(h), [(1, 1); 2], "{which}");
                     assert_eq!(answers(h), [(1, 1); 2], "{which}, the next time");
@@ -1438,13 +1864,13 @@ mod tests {
                 // From a dialog template: it doesn't tell the editor that it was made, so a frame finds it later.
                 let quiet = field(w!("EDIT"), window.raw(), true);
                 take(quiet);
-                window.service();
+                service(window.raw());
                 take(field(w!("EDIT"), window.raw(), false));
                 assert_eq!(typed(quiet), (1, 1), "a field the editor learns about later, once there is another one");
                 // A plugin that looks whether its procedure is still the first, and puts it back if not.
                 let checked = field(w!("EDIT"), window.raw(), true);
                 take(checked);
-                window.service();
+                service(window.raw());
                 // SAFETY: a live window of this thread; only reads.
                 if unsafe { GetWindowLongPtrW(checked, GWLP_WNDPROC) } != plugin_field as *const () as isize {
                     take(checked);
@@ -1469,7 +1895,7 @@ mod tests {
                         unsafe { if unicode { SetWindowLongPtrW(other, GWLP_WNDPROC, first) } else { SetWindowLongPtrA(other, GWLP_WNDPROC, first) } }
                     };
                     KEPT.store(put(), Ordering::Relaxed);
-                    window.service();
+                    service(window.raw());
                     // SAFETY: as above; only reads.
                     let now = unsafe { if unicode { GetWindowLongPtrW(other, GWLP_WNDPROC) } else { GetWindowLongPtrA(other, GWLP_WNDPROC) } };
                     if now != first {
@@ -1570,7 +1996,7 @@ mod tests {
                 unsafe { SetTimer(h, 1, 10, Some(on_timer)) };
                 std::thread::sleep(std::time::Duration::from_millis(100));
                 assert_eq!(FIRED.load(Ordering::Relaxed), 0, "the timer fired without anyone pumping");
-                window.service();
+                service(window.raw());
                 assert!(FIRED.load(Ordering::Relaxed) > 0, "service() did not dispatch WM_TIMER");
                 // SAFETY: `GetUpdateRect` accepts any window; false means the paint was flushed.
                 assert_eq!(unsafe { GetUpdateRect(h, std::ptr::null_mut(), 0) }, 0, "the timer's paint is still pending");
@@ -1653,7 +2079,7 @@ mod tests {
                     unsafe { SetTimer(h, id, 10, Some(on_slow_timer)) };
                 }
                 std::thread::sleep(std::time::Duration::from_millis(100));
-                window.service();
+                service(window.raw());
                 let served = SLOW.load(Ordering::Relaxed);
                 assert!(served > 0 && served < 4, "served {served} of 4 slow timers at once");
                 for id in 1..=4 {
@@ -1691,4 +2117,147 @@ mod tests {
             .join()
             .expect("join");
     }
+
+    /// A thumbnail is the editor's own pixels: a child window painted one colour inside the host
+    /// window (as a plugin's GUI is) comes back in that colour, right side up, opaque.
+    #[test]
+    fn capture_reads_the_plugins_child_window_pixels() {
+        use windows_sys::Win32::Graphics::Gdi::CreateSolidBrush;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{WS_CHILD, WS_VISIBLE};
+        std::thread::Builder::new()
+            .name("main".into())
+            .spawn(|| {
+                let _ui = crate::ffi::claim_test_ui_thread();
+                let window = HostWindow::new("capture test", 160.0, 100.0).expect("host window");
+                window.raise();
+                let class = wide("SoundCraftVst3CaptureTest");
+                // SAFETY: a solid brush owned by the class for the rest of the process.
+                let brush = unsafe { CreateSolidBrush(0x0028_28C8) };
+                let wc = WNDCLASSEXW {
+                    cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+                    style: 0,
+                    lpfnWndProc: Some(DefWindowProcW),
+                    cbClsExtra: 0,
+                    cbWndExtra: 0,
+                    // SAFETY: null asks for this process's module handle.
+                    hInstance: unsafe { GetModuleHandleW(std::ptr::null()) },
+                    hIcon: std::ptr::null_mut(),
+                    hCursor: std::ptr::null_mut(),
+                    hbrBackground: brush,
+                    lpszMenuName: std::ptr::null(),
+                    lpszClassName: class.as_ptr(),
+                    hIconSm: std::ptr::null_mut(),
+                };
+                // SAFETY: a filled-in class whose strings outlive the call.
+                unsafe { RegisterClassExW(&wc) };
+                // SAFETY: the registered class, a child of our live host window.
+                let child = unsafe {
+                    CreateWindowExW(
+                        0,
+                        class.as_ptr(),
+                        std::ptr::null(),
+                        WS_CHILD | WS_VISIBLE,
+                        0,
+                        0,
+                        160,
+                        40,
+                        window.parent(),
+                        std::ptr::null_mut(),
+                        GetModuleHandleW(std::ptr::null()),
+                        std::ptr::null(),
+                    )
+                };
+                assert!(!child.is_null(), "child window");
+                // The compositor shows a new window's first paint a moment later (a real editor has
+                // been open for a while when it is captured): try for up to two seconds.
+                let red = |px: &[u8], w: u32, _h: u32| {
+                    let i = (20 * w as usize + (w / 2) as usize) * 4;
+                    px[i] > 150 && px[i + 1] < 90
+                };
+                let mut shot = capture(window.raw()).expect("capture");
+                for _ in 0..40 {
+                    if red(&shot.2, shot.0, shot.1) {
+                        break;
+                    }
+                    service(window.raw());
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                    shot = capture(window.raw()).expect("capture");
+                }
+                let (w, h, px) = shot;
+                assert!(w >= 100 && h >= 60, "{w}x{h}");
+                assert_eq!(px.len(), w as usize * h as usize * 4);
+                let at = |x: u32, y: u32| {
+                    let i = (y as usize * w as usize + x as usize) * 4;
+                    [px[i], px[i + 1], px[i + 2], px[i + 3]]
+                };
+                // The plugin's child fills the top 40 rows only: red there, not below, so an image upside down fails.
+                for (x, y) in [(w / 2, 20), (2, 2), (w - 3, 37)] {
+                    let [r, g, b, a] = at(x, y);
+                    assert!(r > 150 && g < 90 && b < 90 && a == 255, "pixel at {x},{y} is {r},{g},{b},{a}");
+                }
+                for (x, y) in [(w / 2, h - 3), (2, h - 3)] {
+                    let [r, g, b, a] = at(x, y);
+                    assert!(!(r > 150 && g < 90 && b < 90) && a == 255, "below the child, pixel at {x},{y} is {r},{g},{b},{a}");
+                }
+                window.close();
+            })
+            .expect("spawn")
+            .join()
+            .expect("join");
+    }
+
+    /// An editor window larger than the capture limit is refused before its pixels are allocated.
+    #[test]
+    fn a_window_too_large_to_capture_is_refused() {
+        std::thread::Builder::new()
+            .name("main".into())
+            .spawn(|| {
+                let _ui = crate::ffi::claim_test_ui_thread();
+                let window = HostWindow::new("capture limit test", 200.0, 100.0).expect("host window");
+                // A child window keeps the size it is given (a top-level one is kept to the screen), as a plugin's
+                // editor inside the host window does.
+                let class = wide("STATIC");
+                // SAFETY: a system class, as a child of our live host window.
+                let big = unsafe {
+                    CreateWindowExW(
+                        0,
+                        class.as_ptr(),
+                        std::ptr::null(),
+                        windows_sys::Win32::UI::WindowsAndMessaging::WS_CHILD,
+                        0,
+                        0,
+                        9000,
+                        2000,
+                        window.parent(),
+                        std::ptr::null_mut(),
+                        GetModuleHandleW(std::ptr::null()),
+                        std::ptr::null(),
+                    )
+                };
+                assert!(!big.is_null(), "child window");
+                let mut r = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+                // SAFETY: our live child window and a RECT to write into.
+                unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetClientRect(big, &mut r) };
+                let (w, h) = (r.right - r.left, r.bottom - r.top);
+                assert!(i64::from(w) * i64::from(h) > 16 * 1024 * 1024, "the window is larger than the limit: {w}x{h}");
+                let err = capture_window(big).expect_err("refused");
+                assert!(err.contains("too large"), "{err}");
+                window.close();
+            })
+            .expect("spawn")
+            .join()
+            .expect("join");
+    }
+}
+
+/// Hides every top-level window of the calling thread: the app's own window and any plugin editor
+/// windows. Used at exit, so the windows vanish at once while plugins are still being unloaded.
+pub(crate) fn hide_thread_windows() {
+    unsafe extern "system" fn hide(hwnd: HWND, _: LPARAM) -> i32 {
+        // SAFETY: `hwnd` is a window handle Windows just handed to this callback.
+        unsafe { ShowWindow(hwnd, SW_HIDE) };
+        1
+    }
+    // SAFETY: the callback only hides the windows it is given and does not outlive the call.
+    unsafe { EnumThreadWindows(GetCurrentThreadId(), Some(hide), 0) };
 }
