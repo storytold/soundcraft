@@ -1,4 +1,4 @@
-//! The built-in IR Reverb's impulse response: `mix.impulse_load` decodes an audio file
+//! The built-in Convolution Reverb's impulse response: `mix.impulse_load` decodes an audio file
 //! (anything `file.import_audio` reads) into a session source at the session rate and makes it the
 //! response the reverb in an insert slot plays; `mix.impulse_clear` takes it away. The source is
 //! saved in `Audio Files/` with the session like any other audio, so a session reopens with its
@@ -27,7 +27,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Load Impulse Response",
             [],
             None,
-            "{track?, slot, path}: the IR Reverb in that insert slot plays the audio file as its impulse response (mono or stereo; its first 30 s) → {track, slot, source, name, frames, channels, sample_rate}",
+            "{track?, slot, path}: the Convolution Reverb in that insert slot plays the audio file as its impulse response (mono or stereo; its first 30 s) → {track, slot, source, name, frames, channels, sample_rate}",
             has_selection,
             load
         ),
@@ -36,21 +36,21 @@ pub fn specs() -> Vec<CommandSpec> {
             "Clear Impulse Response",
             [],
             None,
-            "{track?, slot}: the IR Reverb in that insert slot plays no response",
+            "{track?, slot}: the Convolution Reverb in that insert slot plays no response",
             has_selection,
             clear
         ),
     ]
 }
 
-/// The track and slot a command names, which must hold the IR Reverb.
+/// The track and slot a command names, which must hold the Convolution Reverb.
 pub(super) fn reverb_slot(e: &Engine, cmd: &str, p: &Value) -> Result<(TrackId, usize)> {
     let (t, slot) = super::mix::track_slot(e, p, cmd, INSERT_SLOTS)?;
     let held = e.session().track(t).and_then(|tr| tr.mixer.inserts.get(slot)).and_then(Option::as_ref).map(|i| i.plugin.as_str());
     match held {
         Some(REVERB) => Ok((t, slot)),
-        Some(other) => Err(bad(cmd, format!("the slot holds `{other}`, not the IR Reverb"))),
-        None => Err(bad(cmd, "empty slot: insert the IR Reverb first (mix.insert, plugin `ir_reverb`)")),
+        Some(other) => Err(bad(cmd, format!("the slot holds `{other}`, not the Convolution Reverb"))),
+        None => Err(bad(cmd, "empty slot: insert the Convolution Reverb first (mix.insert, plugin `ir_reverb`)")),
     }
 }
 
@@ -64,14 +64,15 @@ fn load(e: &mut Engine, p: &Value) -> Result<Value> {
     load_file(e, at, &path, None)
 }
 
-/// Makes the audio file at `path` the response of the IR Reverb in this track and slot, called
+/// Makes the audio file at `path` the response of the Convolution Reverb in this track and slot, called
 /// `called` in the session (the file's own name without one).
 pub(super) fn load_file(e: &mut Engine, (t, slot): (TrackId, usize), path: &str, called: Option<&str>) -> Result<Value> {
     let bytes = crate::io::read_file(path)?;
     let name = Path::new(path).file_name().and_then(std::ffi::OsStr::to_str).unwrap_or("Impulse Response").to_string();
     // Everything that can fail comes before the session is touched.
     let ext = Path::new(&name).extension().and_then(std::ffi::OsStr::to_str).map(str::to_ascii_lowercase);
-    let (file, buf) = craft_audio::decode(&bytes, ext.as_deref()).map_err(|err| EngineError::Io(format!("{name}: {err}")))?;
+    let room = crate::io::remaining_decoded_audio(e.session());
+    let (file, buf) = crate::io::decode_whole(&bytes, ext.as_deref(), room).map_err(|err| EngineError::Io(format!("{name}: {err}")))?;
     if buf.frames() == 0 || buf.num_channels() == 0 {
         return Err(EngineError::Io(format!("{name}: no audio")));
     }
@@ -83,8 +84,9 @@ pub(super) fn load_file(e: &mut Engine, (t, slot): (TrackId, usize), path: &str,
     }
     // As for a sampler's sample: a track preset finds the same file by this in a session at another rate.
     let own = super::track_more::file_identity(&buf.channels, buf.sample_rate);
-    let buf = crate::io::response_at_rate(buf, e.session().sample_rate.hz(), MAX_IMPULSE_VALUES)
-        .map_err(|r| EngineError::Io(format!("{name}: {}", r.message("too long for an impulse response (two minutes of 192 kHz stereo at most)"))))?;
+    let (limit, why) = crate::io::limit_within(room, MAX_IMPULSE_VALUES, "too long for an impulse response (two minutes of 192 kHz stereo at most)");
+    let buf =
+        crate::io::response_at_rate(buf, e.session().sample_rate.hz(), limit).map_err(|r| EngineError::Io(format!("{name}: {}", r.message(why))))?;
     let channels = buf.num_channels();
     let s = e.session_mut();
     let src = crate::io::add_source(s, &name, buf, Some(path), soundcraft_model::FileFormat::of(&file));
@@ -103,7 +105,7 @@ pub(super) fn load_file(e: &mut Engine, (t, slot): (TrackId, usize), path: &str,
 /// Refuses a file with more channels than the reverb plays.
 pub(super) fn check_channels(name: &str, channels: u16) -> Result<()> {
     if channels > 2 {
-        return Err(EngineError::Io(format!("{name}: {channels} channels; the IR Reverb plays a mono or a stereo impulse response")));
+        return Err(EngineError::Io(format!("{name}: {channels} channels; the Convolution Reverb plays a mono or a stereo impulse response")));
     }
     Ok(())
 }
@@ -307,7 +309,7 @@ mod tests {
         assert!(load(&mut e, json!({"track": t, "slot": 0})).contains("`path` required"));
         assert!(load(&mut e, json!({"track": t, "slot": 1, "path": silent.to_string_lossy()})).contains("empty slot"));
         e.execute("mix.insert", &json!({"track": t, "plugin": "gain", "slot": 1})).unwrap();
-        assert!(load(&mut e, json!({"track": t, "slot": 1, "path": silent.to_string_lossy()})).contains("not the IR Reverb"));
+        assert!(load(&mut e, json!({"track": t, "slot": 1, "path": silent.to_string_lossy()})).contains("not the Convolution Reverb"));
         assert!(e.execute("mix.impulse_clear", &json!({"track": t, "slot": 1})).is_err());
         assert_eq!(e.session().sources.len(), sources, "no source was added by a refused load");
         std::fs::remove_dir_all(&d).unwrap();
@@ -495,6 +497,12 @@ mod tests {
         let reverb = e.session().tracks.last().unwrap().mixer.inserts[0].clone().unwrap();
         assert_eq!((reverb.sample, reverb.params["mix"]), (None, 100.0), "{r}");
         assert!(r["unverified_sample"] == true && r["warning"].is_string() && r["missing_samples"][0].is_string(), "{r}");
+        assert_eq!(r["session_sources"], json!([{"source": src, "name": "room"}]), "{r}");
+        let on = e.session().tracks.last().unwrap().id;
+        let r = e.execute("track.load_preset", &json!({"path": preset.to_string_lossy(), "tracks": [on.0], "use_sources": [src]})).unwrap();
+        assert_eq!(held(&e, on.0)[0], Some("room"), "the response the caller confirmed: {r}");
+        assert!(r.get("unverified_sample").is_none() && r.get("warning").is_none(), "{r}");
+        assert!(e.undo());
 
         assert!(e.undo());
         e.session_mut().pool.remove(serde_json::from_value(src).unwrap());
@@ -618,6 +626,39 @@ mod tests {
         assert!(file(&preset).is_object());
         assert_eq!(file(&next), file(&preset));
         std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// A confirmed response that the session streams is read into memory for the reverb. If its file is cut off, the
+    /// result names it as missing and doesn't offer it again.
+    #[test]
+    fn a_confirmed_response_is_read_from_its_file_or_named_as_missing() {
+        for cut in [false, true] {
+            let d = dir(&format!("preset-confirmed-{cut}"));
+            let room = d.join("room.wav");
+            wav(&room, 96_000, vec![click(48_000, 24_000, 0.8)]);
+            let (mut a, t) = clicked(&d);
+            a.execute("mix.impulse_load", &json!({"track": t, "slot": 0, "path": room.to_string_lossy()})).unwrap();
+            let preset = d.join("old.json");
+            a.execute("track.save_preset", &json!({"path": preset.to_string_lossy(), "track": t})).unwrap();
+            let (mut c, track, streamed) = streaming_room(&d, &room);
+            let id = c.session().sources.iter().find(|x| x.name == "room").unwrap().id.0;
+            let mut old: serde_json::Value = serde_json::from_slice(&std::fs::read(&preset).unwrap()).unwrap();
+            old.as_object_mut().unwrap().remove("insert_samples");
+            old["mixer"]["inserts"][0]["sample"] = json!(id);
+            std::fs::write(&preset, old.to_string()).unwrap();
+            if cut {
+                std::fs::write(streamed, []).unwrap();
+            }
+            let r = c.execute("track.load_preset", &json!({"path": preset.to_string_lossy(), "tracks": [track], "use_sources": [id]})).unwrap();
+            if cut {
+                assert_eq!((held(&c, track)[0], &r["missing_samples"]), (None, &json!(["room"])), "{r}");
+            } else {
+                assert_eq!(held(&c, track)[0], Some("room"), "{r}");
+                assert!(stream(&c, "room").is_none(), "the reverb plays from memory");
+            }
+            assert!(r.get("session_sources").is_none(), "{r}");
+            std::fs::remove_dir_all(&d).unwrap();
+        }
     }
 
     /// A file the session streams can be written again, with another sound of the same length, after a preset was compared

@@ -1,5 +1,5 @@
-//! MIDI editing operations (Event Operations): quantize, transpose, velocity, duration, humanize,
-//! split.
+//! MIDI editing operations (Event Operations): quantize, transpose, reverse, invert, velocity, duration,
+//! humanize, split.
 //!
 //! All operations work in place on a slice of notes and never change the slice length, so they
 //! can be applied to a selection. Randomised operations use a deterministic [`XorShift`] seeded
@@ -129,6 +129,26 @@ pub fn quantize_with_seed(notes: &mut [Note], opts: &QuantizeOptions, seed: u64)
 pub fn transpose(notes: &mut [Note], semitones: i32) {
     for n in notes.iter_mut() {
         n.pitch = i32::from(n.pitch).saturating_add(semitones).clamp(0, 127) as u8;
+    }
+}
+
+/// Plays the notes backwards within their own span, from the earliest start to the latest end:
+/// the last note to end becomes the first to start. Each note keeps its length, pitch and
+/// velocity, so reversing twice restores the notes. The caller re-sorts.
+pub fn reverse(notes: &mut [Note]) {
+    let (Some(first), Some(last)) = (notes.iter().map(|n| n.start).min(), notes.iter().map(Note::end).max()) else { return };
+    for n in notes.iter_mut() {
+        n.start = first.saturating_add(last.saturating_sub(n.end()));
+    }
+}
+
+/// Mirrors the pitches between the highest and the lowest: those two swap and the rest follow,
+/// so the notes keep their range (and stay within 0..=127). Inverting twice restores the notes.
+pub fn invert(notes: &mut [Note]) {
+    let (Some(low), Some(high)) = (notes.iter().map(|n| n.pitch).min(), notes.iter().map(|n| n.pitch).max()) else { return };
+    for n in notes.iter_mut() {
+        // `high - pitch` and the sum both stay within low..=high, so neither can overflow.
+        n.pitch = low + (high - n.pitch);
     }
 }
 
@@ -433,9 +453,43 @@ pub fn change_duration(notes: &mut [Note], op: DurationOp) {
     }
 }
 
+/// Which notes Select/Split Notes picks: those inside every range at once, or, inverted, every
+/// other note. Each range is inclusive, and its bounds are swapped if reversed. The default picks
+/// every note.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NoteFilter {
+    pub pitch: (u8, u8),
+    pub velocity: (u8, u8),
+    /// Note length in ticks.
+    pub length: (i64, i64),
+    /// Pick the notes outside the ranges instead.
+    pub invert: bool,
+}
+
+impl Default for NoteFilter {
+    fn default() -> Self {
+        NoteFilter { pitch: (0, 127), velocity: (0, 127), length: (0, i64::MAX), invert: false }
+    }
+}
+
+fn inside<T: PartialOrd>(x: T, (a, b): (T, T)) -> bool {
+    if a <= b { a <= x && x <= b } else { b <= x && x <= a }
+}
+
+impl NoteFilter {
+    pub fn matches(&self, n: &Note) -> bool {
+        let inside_all = inside(n.pitch, self.pitch) && inside(n.velocity, self.velocity) && inside(n.length, self.length);
+        inside_all != self.invert
+    }
+}
+
+/// Select/Split Notes: returns the notes `filter` picks and the rest, both in input order.
+pub fn split_notes_by(notes: &[Note], filter: &NoteFilter) -> (Vec<Note>, Vec<Note>) {
+    notes.iter().partition(|n| filter.matches(n))
+}
+
 /// Select/Split Notes by pitch: returns `(notes with pitch in pitch_from..=pitch_to, the rest)`,
 /// both in input order. The bounds are swapped if reversed.
 pub fn split_notes(notes: &[Note], pitch_from: u8, pitch_to: u8) -> (Vec<Note>, Vec<Note>) {
-    let (lo, hi) = if pitch_from <= pitch_to { (pitch_from, pitch_to) } else { (pitch_to, pitch_from) };
-    notes.iter().partition(|n| (lo..=hi).contains(&n.pitch))
+    split_notes_by(notes, &NoteFilter { pitch: (pitch_from, pitch_to), ..NoteFilter::default() })
 }

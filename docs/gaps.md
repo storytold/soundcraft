@@ -1,6 +1,6 @@
 # Where SoundCraft falls short of Pro Tools
 
-> **Last reviewed:** 2026-11-14 · **Last updated:** 2026-12-30 · **Change:** minor (G-01: the output opens at the chosen rate on interfaces that offer only their full width; previously minor: G-02: the MIDI Keyboard window plays and records through the live MIDI path, from the mouse (primary button), the computer keyboard and `midi.keyboard_send`; previously trivial: G-02: Setup › MIDI › MIDI Studio opens Audio MIDI Setup on macOS; previously trivial: mix blocks follow the device callback, up to 512 samples; previously minor: G-02 shrunk: MIDI and instrument tracks play to external MIDI ports; previously trivial: G-04: built-in plugin parameters follow their lanes in steps of at most 64 samples; previously minor: G-01: with delay compensation on, takes line up with what was heard whatever latent plug-ins the session has; previously minor: G-01: monitored inputs are kept out of delay compensation, as in Pro Tools; previously minor: G-01: Setup › I/O routes named output paths to hardware channels, sends go to output paths as well as busses, and I/O Setup's Default restores the default output paths; previously trivial: G-14: the tests run on Windows and macOS in CI; previously minor: G-06: long imports play from disk at once; previously trivial: G-03: embedded AAF import now keeps gain lines, linear fades and markers; previously trivial: G-01: the open input says when it does not run at the chosen buffer; previously trivial: G-01: Window › System Usage also shows the dropouts the audio device reported (xruns); previously trivial: G-19: what of the shared craft-libs UI layer is done, and the hours left per phase; previously trivial: G-01: record-enable no longer forces input monitoring; Options > Monitor Input on Record-Enabled Tracks turns it back on, #42; previously minor: G-07: phase-1 mix-engine verification harness; previously minor: G-05: AU editors (#501); previously minor: G-02: `setup.midi_input_devices` switches the devices in the app; previously minor: G-19: the shared craft-libs UI layer is listed, with its phases; previously minor: G-01: latency reporting; previously minor: G-09: the zh-Hans catalog now covers the fixed UI strings, with a Han fallback and a web subset; previously minor: G-05: the signed macOS app and CLI carry the plugin-loading entitlements; previously minor: G-01: the Playback Engine shows the current device choice after a command changes it, and a buffer size the driver does not take is reported; previously trivial: G-04: Number of Loops accepts up to 1,000; crossfade remains open; previously minor: G-06: recording to disk is done (#84, long takes #888); streaming sources remain; previously minor: G-02 shrunk: MIDI input devices work; G-03: strict external-WAV AAF import; previously minor: G-05: plugin editors on Linux/X11; previously trivial: G-09: the pt-BR catalog now covers helper-passed tooltips, the status bar, the remove-session prompt and engine error text; G-08: Frequency Shifter, 28 processors; G-04: volume automation read at every sample, #1354; G-01: `setup.playback_engine` applies the device buffer in the desktop app; G-04: Clip Looping crossfade and loop count) · **Target:** Avid Pro Tools Ultimate 2026.4.1
+> **Last reviewed:** 2026-11-14 · **Last updated:** 2026-12-31 · **Change:** minor (G-01: a take from a second device keeps time with the output, steady over one ten-minute take on Windows; previously minor: G-01: headless MCP records audio too; previously minor: G-01: `soundcraft-cli` records audio without the window; previously trivial: G-05: third-party plugins checked in the signed macOS 0.21.0 build, #153; previously minor: G-03: export selected audio tracks as AAF with linked or embedded audio; previously minor: G-03: AAF songs whose WAVs have several sample rates come in; previously minor: G-01: a directly chosen ALSA `hw:` interface opens every output; previously minor: G-01, opt-in `asio` build: takes on one ASIO device are placed by the shared callback cycle and driver latency; previously minor: G-01: the output opens at the chosen rate on interfaces that offer only their full width; previously minor: G-02: the MIDI Keyboard window plays and records through the live MIDI path, from the mouse (primary button), the computer keyboard and `midi.keyboard_send`; previously trivial: G-02: Setup › MIDI › MIDI Studio opens Audio MIDI Setup on macOS; previously trivial: mix blocks follow the device callback, up to 512 samples; previously minor: G-02 shrunk: MIDI and instrument tracks play to external MIDI ports; previously trivial: G-04: built-in and CLAP plugin parameters follow their lanes in steps of at most 64 samples; previously minor: G-01: with delay compensation on, takes line up with what was heard whatever latent plug-ins the session has; previously minor: G-01: monitored inputs are kept out of delay compensation, as in Pro Tools; previously minor: G-01: Setup › I/O routes named output paths to hardware channels, sends go to output paths as well as busses, and I/O Setup's Default restores the default output paths; previously trivial: G-14: the tests run on Windows and macOS in CI; previously minor: G-06: long imports play from disk at once; previously trivial: G-03: embedded AAF import now keeps gain lines, linear fades and markers; previously trivial: G-01: the open input says when it does not run at the chosen buffer; previously trivial: G-01: Window › System Usage also shows the dropouts the audio device reported (xruns); previously trivial: G-19: what of the shared craft-libs UI layer is done, and the hours left per phase; previously trivial: G-01: record-enable no longer forces input monitoring; Options > Monitor Input on Record-Enabled Tracks turns it back on, #42; previously minor: G-07: phase-1 mix-engine verification harness; previously minor: G-05: AU editors (#501); previously minor: G-02: `setup.midi_input_devices` switches the devices in the app; previously minor: G-19: the shared craft-libs UI layer is listed, with its phases; previously minor: G-01: latency reporting; previously minor: G-09: the zh-Hans catalog now covers the fixed UI strings, with a Han fallback and a web subset; previously minor: G-05: the signed macOS app and CLI carry the plugin-loading entitlements; previously minor: G-01: the Playback Engine shows the current device choice after a command changes it, and a buffer size the driver does not take is reported; previously trivial: G-04: Number of Loops accepts up to 1,000; crossfade remains open; previously minor: G-06: recording to disk is done (#84, long takes #888); streaming sources remain; previously minor: G-02 shrunk: MIDI input devices work; G-03: strict external-WAV AAF import; previously minor: G-05: plugin editors on Linux/X11; previously trivial: G-09: the pt-BR catalog now covers helper-passed tooltips, the status bar, the remove-session prompt and engine error text; G-08: Frequency Shifter, 28 processors; G-04: volume automation read at every sample, #1354; G-01: `setup.playback_engine` applies the device buffer in the desktop app; G-04: Clip Looping crossfade and loop count) · **Target:** Avid Pro Tools Ultimate 2026.4.1
 
 Every known shortfall, one entry each, ranked by how much it stops a Pro Tools user from doing
 real work in SoundCraft. This is the work list: pick from the top. Rows marked **alpha blocker**
@@ -15,12 +15,12 @@ When you close a gap, delete its entry (or shrink it) in the same PR, and bump t
 
 | # | Gap | Dimension | Doc | Est. (h) |
 |---|---|---|---|---:|
-| G-01 | **Alpha blocker.** Output routing to named paths within the main mix's width on every system, and to every interface output on Core Audio, and on WASAPI through further output devices; no input mapping or duplex low-latency path (device, rate and buffer choice done; ASIO opt-in) | Hardware | [hardware-parity.md](hardware-parity.md) | 15–25 |
+| G-01 | **Alpha blocker.** Output routing to named paths within the main mix's width on every system, and to every interface output on Core Audio, on a directly chosen ALSA interface, and on WASAPI through further output devices; no input mapping or duplex low-latency path (device, rate and buffer choice done; ASIO opt-in) | Hardware | [hardware-parity.md](hardware-parity.md) | 15–25 |
 | G-02 | **Alpha blocker.** MIDI devices: virtual input tested; physical record/playback checks on current macOS and Windows builds remain; tracks play to external MIDI ports (checked on macOS with a hardware synth, and on Windows with virtual ports and a TASCAM Model 12 over USB). No thru to gear, clock or loop/merge recording | Hardware / MIDI | [hardware-parity.md](hardware-parity.md) | 8–15 |
-| G-03 | **Alpha blocker.** Session exchange remains incomplete (AAF import of external WAV, linked MXF and embedded PCM; OMF import of embedded PCM; no AAF/OMF export or `.ptx`) | File formats | [file-format-parity.md](file-format-parity.md) | 50–90 |
+| G-03 | **Alpha blocker.** AAF import supports linked PCM WAV and AIFF files, mono OP-Atom MXF and embedded packed PCM on one track. AAF export awaits testing in another DAW. OMF import supports embedded PCM. OMF export and `.ptx` remain open. | File formats | [file-format-parity.md](file-format-parity.md) | 50–90 |
 | G-04 | Open correctness bugs in features counted as done (~25 issues) | Stability | this file | 25–40 |
-| G-05 | (Entitlement part: alpha blocker for the mix row) Third-party VST3s blocked in the signed macOS build | Ecosystem | [plugin-parity.md](plugin-parity.md) | 5–10 |
-| G-06 | Compressed, converted and short sources decoded whole into RAM (recording to disk is done: #84, #888; long WAV and AIFF files play from disk) | Performance | [hardware-parity.md](hardware-parity.md) | 15–25 |
+| G-05 | Embedded CLAP editors missing on macOS | Ecosystem | [plugin-parity.md](plugin-parity.md) | 4–9 |
+| G-06 | Short sources, and long ones that can't play as they are when linked, copied into a Media Folder, part of a movie, or imported by command into a session never saved, decoded whole into RAM (recording to disk is done: #84, #888; long files play from disk) | Performance | [hardware-parity.md](hardware-parity.md) | 15–25 |
 | G-07 | Pro Tools comparison and wider fidelity cases (phase-1 harness in) | Features | this file | 15–25 |
 | G-08 | Built-in plugin catalogue thin and unverified | Features | [plugin-parity.md](plugin-parity.md) | 80–120 |
 | G-09 | English-first UI with pt-BR and zh-Hans catalogs (neither native-reviewed); all fixed UI strings covered, CJK fallback ships, no other Pro Tools languages and no RTL/complex-script shaping | Localization | [localization-parity.md](localization-parity.md) | 55–90 |
@@ -60,8 +60,10 @@ When you close a gap, delete its entry (or shrink it) in the same PR, and bump t
   3–4; moving the path to channel 7 while it plays silences them, and moving it back restores
   them. Paths on ADAT outputs 17–18 and 21–22 (past the 16-channel main) play at the track's level.
   The assignment survives save and reopen. With a 2-channel output device, I/O Setup marks the
-  path Unavailable and playback goes on. Other hosts open only the main mix's width, so a path
-  there must fit within it.
+  path Unavailable and playback goes on. A directly chosen ALSA `hw:` interface (other than the
+  loopback card) also opens every output, though not yet verified on hardware. Other hosts and
+  ALSA devices behind a sound server (or the loopback card) open only the main mix's width, so a
+  path there must fit within it.
   A bounce of the main mix (File › Bounce Mix, `soundcraft-cli run --bounce`) renders what reaches
   the main path and nothing else: tracks and sends assigned to other paths are left out, even a
   path that shares the main path's channels, so such a bounce can differ from what playback
@@ -167,8 +169,20 @@ When you close a gap, delete its entry (or shrink it) in the same PR, and bump t
   sample early at 64, 256 and 1024 frames.
   cpal 0.18's Core Audio capture and playback times count the buffer and safety offset twice, so
   there the stream clock is the callback's host time moved by the device latency alone.
-- **Missing:** full hardware input mapping in I/O Setup, outputs past the main mix's width on ASIO, ALSA
-  and the web, one duplex stream on one clock (input and output are still separate cpal streams),
+- **Done (2026-11-25):** in the opt-in `asio` build, a take started from stop with input and output
+  on one ASIO device, at the session rate and normal speed, is placed by the callback cycle the two
+  share and the driver-reported latency, in place of the stream clock's moments: −42 samples on
+  10 of 10 TASCAM Model 12 loopback takes at 48 kHz (42–47 early over 76 takes at 44.1/48 kHz and
+  256–1024 frames on the earlier #1637 draft). The record offset and the delay compensation still
+  apply; a punch waits for the input that covers its range as for any take.
+- **Done (2026-12-31):** when the input is not known to be the output's device, a take is written at the
+  output's pace (`crates/playback/src/drift.rs`), so a long one does not slide away from the song as
+  the two devices' clocks run apart. Steady within about 2 ms over one ten-minute take on Windows,
+  otherwise only simulated. Not followed yet: takes recorded without the window (`soundcraft-cli` and
+  its headless MCP). An output latency that changes during a take without a report, as on WASAPI, looks
+  like a gap and moves the take by as much.
+- **Missing:** full hardware input mapping in I/O Setup, outputs past the main mix's width on ASIO,
+  ALSA devices behind a sound server and the web, one duplex stream on one clock (input and output are still separate cpal streams),
   ASIO in official builds (owner decision: Steinberg's SDK is proprietary or GPLv3), JACK, and
   verification on Linux. Mix blocks follow the device callback, up to 512 samples.
 - **Evidence:** code above; issue #42
@@ -193,8 +207,12 @@ When you close a gap, delete its entry (or shrink it) in the same PR, and bump t
   measured. See [MIDI input verification](midi-input.md#midi-input-verification). Current hardware checks and
   Windows record-and-playback verification are still needed.
 - **Done (2026-11-25):** in the app, `setup.midi_input_devices` switches the devices themselves, as
-  the Playback Engine's switches do, and replies with each device's state (#1753). Headless, it
-  still only stores the names in the session and replies `applied: false`.
+  the Playback Engine's switches do, and replies with each device's state (#1753).
+- **Done (2026-12-25):** without the window, `soundcraft-cli` and headless MCP list and switch the
+  devices with the same command, and play and record MIDI for a given time (`transport.play` and
+  `transport.record` with `seconds`, `crates/playback/src/headless.rs`).
+- **Done (2026-12-31):** `soundcraft-cli` records the default audio input the same way (#4357,
+  `crates/playback/src/headless/audio.rs`). So does headless MCP, inside the agent's folders.
 - **Done (2026-11-25):** the MIDI Keyboard window plays what is clicked through the live MIDI path,
   as an input listed as "MIDI Keyboard" (id `soundcraft:midi-keyboard`, which no device takes):
   record-enabled and monitored instruments play it and a MIDI pass records it, also with no MIDI
@@ -205,7 +223,7 @@ When you close a gap, delete its entry (or shrink it) in the same PR, and bump t
   the clip walk the instrument path uses, on the shared MIDI output worker
   (`crates/playback/src/sync_output.rs`, `track_midi.rs`). MIDI Track Offsets and delay
   compensation apply; start and locate chase controllers and programs; Stop sends Note-Offs,
-  pedal up and All Notes Off; MIDI-track mute, solo and mute automation silence the output;
+  pedal up and All Notes Off; mute, solo and mute automation, also of a VCA Master, silence the output;
   All MIDI Notes Off reaches the ports; routing changes while playing lift a pedal left behind
   and chase the arriving track; a missing port reads "unavailable" on the selector and in the
   status line, with its tracks named, and an unplugged port is noticed and reopened. User guide:
@@ -214,10 +232,11 @@ When you close a gap, delete its entry (or shrink it) in the same PR, and bump t
   software synth, and on Linux to an ALSA sequencer client (`aseqdump`); no hardware synth on
   Linux yet.
 - **Missing:** MIDI Thru to external gear, note chasing, a default program and bank per track,
-  several destinations per track, MIDI mute and solo on instrument tracks, the Global MIDI
+  several destinations per track, a separate MIDI mute and solo on instrument tracks, the Global MIDI
   Playback Offset, MIDI clock/MTC out, loop and merge recording (a MIDI take replaces what it covers; a loop pass piles every
   pass into one clip), audition from the MIDI editor (`midi_editor.rs:288`), MIDI
-  input on FreeBSD and the web. `setup.midi_input_devices` switches the devices in the app. Setup › MIDI › MIDI Studio opens Audio MIDI Setup
+  input on FreeBSD and the web. `setup.midi_input_devices` switches the devices in the app (and
+  without the window for that run). Setup › MIDI › MIDI Studio opens Audio MIDI Setup
   on macOS, whose device names SoundCraft lists, as in Pro Tools (Reference Guide p.196); Windows
   and Linux have no MIDI Studio Setup window (custom names for MIDI ports and instruments, p.201–203)
   and the item says so; `setup.midi_studio`'s `devices` list is still only names in the session.
@@ -232,18 +251,50 @@ When you close a gap, delete its entry (or shrink it) in the same PR, and bump t
   mono/stereo PCM WAV media. It creates editable clips with source handles, relink and absolute or
   relative timecode mapping. The reader bounds cached property data to 128 MiB and rejects duplicate
   local references before expanding objects.
-- Embedded packed PCM turnovers can be previewed from disk and imported by track. The session
+- Linked mono or stereo PCM AIFF files retain clip positions, source offsets and handles (#2470).
+  SoundCraft checks the file header even when the extension is missing or misleading.
+- **Done (2026-12-08):** AAF export (`file.export_aaf`) of audio tracks, clips, clip gain, fades,
+  crossfades and markers, with mono audio as WAV files beside the AAF or embedded in it. It names
+  what did not carry over, by track, clip, group and marker (up to 50 names for each reason). Left
+  out without a note: track colours, heights, timebase, Elastic Audio setting, inputs, solo safe and
+  automation mode, and marker numbers and rulers. Disk-backed audio is read in spans. Encoding needs one complete
+  mono channel at a time. Both modes preserve whole unstretched sources, including handles.
+  Even a short edit can reach the 134,217,728-frame limit (about 46.6 minutes at 48 kHz,
+  23.3 at 96 kHz or 11.7 at 192 kHz). Time-stretched clips are rendered from only the part they
+  play, so the limit applies to that part. Splitting a clip does not shorten its source: both
+  pieces still use the whole recording. Use shorter recordings, or consolidate the clip first;
+  that renders the selected audio to a new file, so it loses its handles and its link to the
+  original recording.
+  Embedded PCM is limited to 512 MiB on desktop and 64 MiB in the browser to allow for writer
+  copies. This is not a limit on total memory. Choose an existing destination folder in either mode.
+  On Windows, export writes only new AAF files: replacing one is refused until another export can
+  be kept out while the file is swapped.
+  File access: on macOS, Linux and FreeBSD the AAF and its linked WAV files get the same
+  permissions. A new export is private to its owner, and replacing an AAF keeps that AAF's mode and
+  group for the new WAV files too. An audio folder that already exists keeps its own permissions; a
+  note says so when it lets fewer people in than the AAF. On Windows, export sets no permissions: the
+  AAF and a new audio folder inherit those of the destination folder, and the WAV files inherit
+  the audio folder's. With ordinary inherited permissions they agree; an audio folder that already
+  exists with permissions of its own passes those to the new WAV files, without a note.
+  Checked by reading the files back with craft-aaf. Third-party DAW verification remains open.
+- A track can combine embedded packed PCM with linked WAV, AIFF and mono OP-Atom MXF recordings (#2599).
+  You can preview the AAF from disk and import selected tracks. The session
   copies each referenced source with all available handles, and brings in static clip gain, gain lines,
   transitions as fades (linear when the file names that curve, otherwise equal-power) and markers.
 - OMF 2.0 files with embedded PCM (up to 1 GiB, 16 MiB of audio per source) go through the same import (#1503).
 - Edits of mono OP-Atom MXF recordings are linked by file package (#1946). The recording is found in
   the chosen media folder or the Media Folders. One that isn't there keeps its edits and comes online later.
-- **Missing:** for AAFs with external media, clip gain, fades, transitions, markers and split channels
+- SoundCraft converts linked WAV and AIFF files and embedded audio to the song's sample rate.
+  The notes list conversions and name any files skipped along with their edits. SoundCraft skips
+  linked WAV and AIFF files at unsupported rates or too long to convert in memory (about 93 minutes
+  in a 48 kHz song). It also skips MXF recordings at a different rate.
+- A linked WAV may be an RF64 or BW64 file, and larger than 4 GiB. A long one at the song's rate plays from disk.
+- **Missing:** for AAFs with only external media, clip gain, fades, transitions, markers and split channels
   (one channel of a stereo file); for embedded media, compressed essence, nested compositions with
   more than one edit or with gaps, and marker colors; transition curves other than linear and
-  equal-power, plugin and pan automation, mixed-rate AAF import, AAF export; OMF import of external media files and OMF export; opening or saving `.ptx`/`.ptf`; Media
+  equal-power, plugin and pan automation, mixer settings and automation in AAF export; OMF import of external media files and OMF export; opening or saving `.ptx`/`.ptf`; Media
   Composer–compatible sessions (#40). Our session format is `.scraft` JSON.
-- **Impact:** a main-format requirement for beta. AAF support depends on media and edit types. Exporting a session back to editorial remains open.
+- **Impact:** a main-format requirement for beta. AAF support depends on media and edit types. Still open: OMF export, and checking AAF export in third-party DAWs.
 - **Estimate:** AAF/OMF import + export ≈ 50–90 h (FilmCraft already writes AAF/OMF; we can learn
   from it but not share code). `.ptx` is proprietary and undocumented: owner decision on whether
   black-box format study is in the clean-room rules; not included in the estimate.
@@ -259,10 +310,10 @@ render block, matching track faders. A breakpoint at the next block no longer ra
 block, and ramps reach their last-sample value. Regression tests cover nonzero render starts,
 one-sample callbacks and several block sizes. Since #1354, track and master volume automation is read at
 every sample, so its interior breakpoints no longer depend on the block. So is the automation of send levels.
-Built-in plugins follow their parameter lanes in steps of at most 64 samples of the timeline (reverb size,
-some EQ gains and the de-esser also smooth themselves call by call, so they still differ a little with the
-block). A parameter that moves the plugin's delay, such as the compressor's lookahead, is still read once
-per block, and so are the parameters of hosted plugins.
+Built-in and CLAP plugins follow their parameter lanes in steps of at most 64 samples of the timeline (reverb
+size, some EQ gains and the de-esser also smooth themselves call by call, so they still differ a little with
+the block). A built-in parameter that moves the plugin's delay, such as the compressor's lookahead, is still
+read once per block, and so are the parameters of VST3 plugins and Audio Units.
 
 disabled for producing NaN or infinity. Subsequent blocks compensate only for healthy inserts;
 regression tests verify rendered impulse timing, retained healthy latency and reset/retry at
@@ -290,10 +341,25 @@ launch #142; Linux #45, #107.
 
 ### G-05. Plugin hosting on macOS
 
-- **Fixed (pending release):** the `com.apple.security.cs.disable-library-validation` and
-  `com.apple.security.cs.allow-unsigned-executable-memory` entitlements are now in
-  `entitlements.plist` and applied to the app and the CLI (#153, #149); verify on a signed build
-  with `codesign -d --entitlements - SoundCraft.app` and a third-party VST3.
+- **Done:** signed builds load third-party plugins. The
+  `com.apple.security.cs.disable-library-validation` and
+  `com.apple.security.cs.allow-unsigned-executable-memory` entitlements are in the app and the CLI
+  since 0.21.0 (#153, #149).
+- **Checked (2026-12-27, macOS 27.2.1, Apple silicon):** the released 0.21.0 app and CLI are signed
+  with the hardened runtime and carry both entitlements; the app is notarized. A third-party
+  instrument and two third-party effects, from three developers, loaded and rendered as VST3 and as
+  AU (all in the CLI; in the app too, except the second effect's AU). The instrument played MIDI
+  notes, and each effect changed the audio. A copy of the CLI re-signed without the
+  entitlements refused the instrument and one of the effects in both formats.
+- **Checked, CLAP (same computer, signed 0.21.0 CLI only):** a free third-party instrument and
+  effect, signed by their developer, loaded and rendered; the re-signed copy refused both. The
+  instrument plays when `track.new` names it, but is silent when `mix.instrument` chooses it: that
+  is #2681, not signing, and it plays on `main`.
+- **Second tester (2026-12-28, macOS 27.2.1, Apple silicon, #4206):** an older version of the free
+  instrument plays as CLAP, VST3 and AU in the released 0.21.0 app and CLI, and its effect loads in
+  the app. The nightly of 2026-12-28 has the same signature and entitlements, and loads both in all
+  three formats; nothing was played in it.
+- **Not checked:** macOS on Intel, and plugin windows.
 - **Missing:** Embedded CLAP
   GUIs on macOS (#485). VST3 and embedded CLAP editors are hosted on Windows and Linux/X11. (AU
   Cocoa views are hosted since #501; AUv3 view controllers wait for AUv3 loading.)
@@ -308,9 +374,16 @@ launch #142; Linux #45, #107.
   and as soon as they are imported. An import into a saved session is copied into it at once; one
   into a session never saved (or whose folder can't be written) plays the original until a save
   copies it. If the original can't be read by then, the session is saved with a link to it.
-- **Missing:** playing compressed files, and files at another sample rate, from disk before the
-  session has been saved and opened again. A copy into a Media Folder is still decoded whole.
-- **Impact:** a session of many long compressed or converted imports can exhaust memory.
+  Long compressed files, and files at another sample rate, are converted to a WAV file on disk as
+  they are imported, and play from it.
+- **Missing:** a session never saved has a folder to convert into only when the import is made in
+  the app; by command (command line, automation) those are held in memory. The converted file of a
+  session never saved stays in the autosave folder after the session is saved or discarded, and in a
+  saved session it stays in `Audio Files` after an undo or closing without saving. A movie's
+  soundtrack is still decoded whole. A copy
+  into a Media Folder is still decoded whole, and so is a link to a compressed file or one at
+  another rate, each time it is opened.
+- **Impact:** a session of many long compressed or converted links can exhaust memory.
 - **Estimate:** ≈ 15–25 h.
 
 ### G-07. Fidelity harness against Pro Tools
@@ -444,9 +517,14 @@ missing. Out of scope unless the owner decides otherwise.
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-12-31 | minor | G-01: a take from a second device keeps time with the output's clock (simulated, and steady over one ten-minute take on Windows); estimates unchanged |
+| 2026-12-30 | minor | G-01: a directly chosen ALSA `hw:` interface (not the loopback card) opens every output, unverified on hardware; outputs past the main mix's width remain on ASIO, ALSA devices behind a sound server and the web; estimates unchanged |
+| 2026-12-30 | minor | G-01, opt-in `asio` build: a take started from stop on one ASIO device is placed by the shared callback cycle and the driver-reported latency; estimates unchanged |
+| 2026-12-28 | trivial | G-05: third-party VST3, AU and CLAP plugins checked in the signed macOS 0.21.0 build (#153); embedded CLAP editors remain; the table's estimate now matches the entry's ≈ 4–9 h |
 | 2026-12-25 | minor | G-01: further output devices on WASAPI, for interfaces that Windows shows as one device per pair of outputs; outputs past the main mix's width remain on ASIO, ALSA and the web; estimates unchanged |
 | 2026-12-24 | minor | G-02 shrunk: MIDI and instrument tracks play to external MIDI ports (macOS and Windows checked, Linux to an ALSA sequencer client); thru, note chasing, default programs, clock and loop/merge recording remain; estimate 8–15 h |
 | 2026-12-23 | minor | G-01: with delay compensation on, takes line up with what was heard whatever latent plug-ins the session has; estimates unchanged |
+| 2026-12-23 | minor | G-06: long imports play from disk at once, compressed and other-rate files from a WAV they are converted into; links to such files remain. Estimate not remeasured |
 | 2026-12-23 | minor | G-06: long WAV and AIFF imports play from disk at once; compressed and converted files remain. Estimate not remeasured |
 | 2026-12-23 | trivial | G-03 shrunk: embedded AAF import keeps clip gain lines, linear fades and markers; marker colours, other transition curves and everything for AAFs with external media remain; estimates unchanged |
 | 2026-12-23 | trivial | G-01: Window › System Usage also shows the dropouts the audio device reported (xruns), or says the audio system does not report them (WASAPI playback); `ui.audio_load` returns them as `xruns`; estimates unchanged |

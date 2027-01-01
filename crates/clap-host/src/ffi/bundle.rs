@@ -254,8 +254,14 @@ impl Bundle {
                 created: false,
                 visible: false,
                 window: None,
+                dock: None,
                 sizer: None,
                 closing: false,
+                close_asked: false,
+                calls: 0,
+                opening: false,
+                idling: false,
+                retired: Vec::new(),
                 name: String::new(),
                 #[cfg(all(unix, not(target_os = "macos")))]
                 timer: inst.extension::<clap_plugin_timer_support>(CLAP_EXT_TIMER_SUPPORT),
@@ -263,6 +269,7 @@ impl Bundle {
                 fd: inst.extension::<clap_plugin_posix_fd_support>(CLAP_EXT_POSIX_FD_SUPPORT),
             }),
             host: Arc::clone(&inst.state),
+            returned: std::sync::Condvar::new(),
         });
         Ok(inst)
     }

@@ -61,6 +61,67 @@ fn right_arrow(pressed: bool, repeat: bool) -> Event {
     Event::Key { key: Key::ArrowRight, physical_key: None, pressed, repeat, modifiers: Modifiers::NONE }
 }
 
+#[test]
+fn leaving_an_unchanged_live_field_keeps_results_received_after_typing() {
+    for key in [Key::Enter, Key::Tab] {
+        let app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+        let mut h = harness(app);
+        h.run_steps(3);
+        h.state_mut().ops.beat_result = "stale".into();
+        retype(&mut h, "Start", "200");
+        assert!(h.state().ops.beat_result.is_empty());
+        h.state_mut().ops.beat_result = "new result".into();
+        h.key_press(key);
+        h.run_steps(3);
+        assert_eq!(h.state().ops.beat_result, "new result", "{key:?} must leave a fresh result intact");
+    }
+}
+
+#[test]
+fn sensitivity_steps_in_hundredths_and_enter_returns_space_to_the_transport() {
+    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    app.ops.beat_sensitivity = 0.5;
+    let mut h = harness(app);
+    h.run_steps(3);
+    h.get_by_role_and_label(Role::SpinButton, "Sensitivity").focus();
+    h.run_steps(2);
+    h.key_press(Key::ArrowUp);
+    h.run_steps(2);
+    assert!((h.state().ops.beat_sensitivity - 0.51).abs() < 0.001);
+    h.key_press_modifiers(Modifiers::COMMAND, Key::A);
+    h.run_steps(1);
+    h.event(Event::Text("0.65".into()));
+    h.run_steps(2);
+    h.key_press(Key::Enter);
+    h.run_steps(2);
+    assert!((h.state().ops.beat_sensitivity - 0.65).abs() < 0.001);
+    h.key_press(Key::Space);
+    h.run_steps(2);
+    assert!(h.state().is_playing(), "Space after entering Sensitivity starts playback");
+}
+
+#[test]
+fn changing_sensitivity_or_subdivision_clears_old_beat_analysis_results() {
+    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    app.ops.beat_sensitivity = 0.5;
+    let mut h = harness(app);
+    h.run_steps(3);
+
+    h.state_mut().ops.beat_result = "previous analysis".into();
+    h.get_by_role_and_label(Role::SpinButton, "Sensitivity").focus();
+    h.run_steps(2);
+    h.key_press(Key::ArrowUp);
+    h.run_steps(2);
+    assert!(h.state().ops.beat_result.is_empty(), "changing Sensitivity clears stale results");
+
+    h.state_mut().ops.beat_result = "previous analysis".into();
+    h.get_by_role_and_label(Role::ComboBox, "Subdivision").click();
+    h.run_steps(3);
+    h.get_by_role_and_label(Role::ListBoxOption, "1/4 note").click();
+    h.run_steps(3);
+    assert!(h.state().ops.beat_result.is_empty(), "changing Subdivision clears stale results");
+}
+
 fn capture_with_keyboard(h: &mut Harness<'_, SoundApp>) {
     h.get_by_role_and_label(Role::Button, "Capture Selection").focus();
     h.step();
@@ -273,7 +334,6 @@ fn beat_analysis_refreshes_and_applies_the_edited_preview() {
     assert_eq!(clip_starts(&h, track), original, "analyzing and editing the preview do not cut audio");
 
     let old = h.state().ops.beat_sensitivity;
-    let previous_result = h.state().ops.beat_result.clone();
     h.get_by_role_and_label(Role::Slider, "Sensitivity").focus();
     // AccessKit gives the rail focus first. The next pass installs its horizontal-arrow focus lock.
     h.run_steps(2);
@@ -282,18 +342,18 @@ fn beat_analysis_refreshes_and_applies_the_edited_preview() {
     h.step();
     assert!(h.get_by_role_and_label(Role::Slider, "Sensitivity").is_focused());
     assert!(h.state().ops.beat_sensitivity > old);
-    assert_eq!(h.state().ops.beat_result, previous_result, "holding the slider key does not analyze");
+    assert!(h.state().ops.beat_result.is_empty(), "holding the slider key clears the old result and does not analyze");
     let first_step = h.state().ops.beat_sensitivity;
     h.event(right_arrow(true, true));
     h.step();
     assert!(h.get_by_role_and_label(Role::Slider, "Sensitivity").is_focused());
     assert!(h.state().ops.beat_sensitivity > first_step);
-    assert_eq!(h.state().ops.beat_result, previous_result, "a repeat does not analyze either");
+    assert!(h.state().ops.beat_result.is_empty(), "a repeat does not analyze either");
     assert!(h.get_by_role_and_label(Role::Button, "Apply").accesskit_node().data().is_disabled());
     h.event(right_arrow(false, false));
     h.run_steps(2);
     assert!(h.get_by_role_and_label(Role::Button, "Apply").accesskit_node().data().is_disabled());
-    assert_eq!(h.state().ops.beat_result, previous_result);
+    assert!(h.state().ops.beat_result.is_empty());
     h.run_steps(5);
     let sensitivity = h.state().ops.beat_sensitivity;
     let expected_detection = h
@@ -359,8 +419,8 @@ fn beat_analysis_coalesces_separate_sensitivity_taps() {
 
     tap(&mut h);
     assert!(blocked(&h));
-    h.run_steps(4);
-    // The Close action is the fifth frame after release, when the keyboard refresh is due.
+    h.run_steps(3);
+    // The Close action is the fifth frame after the change, when the keyboard refresh is due.
     h.get_by_role_and_label(Role::Button, "Close window").click_accesskit();
     h.step();
     assert!(!h.state().ui.show_beat_detective);
@@ -603,7 +663,6 @@ fn a_held_up_or_down_key_in_the_sensitivity_value_waits_for_its_release() {
     let mut h = beat_harness(app, Harness::builder().with_step_dt(1.0 / 32.0));
     h.run_steps(2);
     click(&mut h, "Analyze");
-    let analysed = h.state().ops.beat_result.clone();
     let value = h.get_by_role_and_label(Role::SpinButton, "Sensitivity");
     value.focus();
     h.run_steps(2);
@@ -613,7 +672,7 @@ fn a_held_up_or_down_key_in_the_sensitivity_value_waits_for_its_release() {
     // The first repeat of a held key can come well after the 150 ms quiet period.
     h.run_steps(16);
     assert_ne!(h.state().ops.beat_sensitivity, before);
-    assert_eq!(h.state().ops.beat_result, analysed, "no analysis while the key is down");
+    assert!(h.state().ops.beat_result.is_empty(), "no analysis while the key is down, only the old result is cleared");
     assert!(disabled(&h, "Apply"));
     h.event(key(false));
     h.run_steps(8);
