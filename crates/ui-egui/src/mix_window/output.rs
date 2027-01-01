@@ -31,7 +31,7 @@ fn output_window_contents(app: &mut SoundApp, ctx: &egui::Context) {
     // never reaches a track of the new one with the same id.
     let doc = app.doc_epoch;
     let mut open = true;
-    let shown = egui::Window::new(format!("{name} · Output"))
+    let shown = egui::Window::new(crate::localized_format!("{name} · Output", name = name))
         .id(egui::Id::unique("output_window"))
         .open(&mut open)
         .auto_sized()
@@ -45,7 +45,14 @@ fn output_window_contents(app: &mut SoundApp, ctx: &egui::Context) {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 4.0;
                         ui.add_space(((ui.available_width() - 48.0) / 2.0).max(0.0));
-                        let solo = text_toggle(ui, vec2(22.0, 18.0), "S", track.mixer.solo, t.solo, &format!("{name} output solo"));
+                        let solo = text_toggle(
+                            ui,
+                            vec2(22.0, 18.0),
+                            "S",
+                            track.mixer.solo,
+                            t.solo,
+                            &crate::localized_format!("{name} output solo", name = name),
+                        );
                         if crate::solo_mute::shows_solo_safe(app.engine.session(), &track) {
                             crate::solo_mute::mark_solo_safe(ui, &solo, track.mixer.solo);
                         }
@@ -53,7 +60,16 @@ fn output_window_contents(app: &mut SoundApp, ctx: &egui::Context) {
                         if solo.clicked() {
                             crate::solo_mute::solo_click(app, id, ui.input(|i| i.modifiers));
                         }
-                        if text_toggle(ui, vec2(22.0, 18.0), "M", track.mixer.mute, t.mute, &format!("{name} output mute")).clicked() {
+                        if text_toggle(
+                            ui,
+                            vec2(22.0, 18.0),
+                            "M",
+                            track.mixer.mute,
+                            t.mute,
+                            &crate::localized_format!("{name} output mute", name = name),
+                        )
+                        .clicked()
+                        {
                             crate::solo_mute::mute_click(app, id, ui.input(|i| i.modifiers));
                         }
                     });
@@ -67,7 +83,7 @@ fn output_window_contents(app: &mut SoundApp, ctx: &egui::Context) {
                             ui.vertical(|ui| {
                                 let mut v = track.mixer.pan.get(i).copied().unwrap_or(0.0);
                                 let before = v;
-                                pan_knob(ui, 32.0, &mut v, &format!("{name} output pan {} (drag; double-click centres)", i + 1));
+                                pan_knob(ui, 32.0, &mut v, &crate::localized_format!("{} output pan {} (drag; double-click centres)", name, i + 1));
                                 if (v - before).abs() > f32::EPSILON {
                                     let _ = app.engine.execute_merged(
                                         "mix.pan",
@@ -105,7 +121,9 @@ fn output_window_contents(app: &mut SoundApp, ctx: &egui::Context) {
                 let display_db = mixer_display_volume_db(app, &track, id);
                 // Distinct from the strip's "<track> level", so a label query while the Mix window
                 // is open still picks one node.
-                if let Some(db) = fader(ui, fr, display_db, ui.scope_id().with("output_fader"), &format!("{name} output level")) {
+                if let Some(db) =
+                    fader(ui, fr, display_db, ui.scope_id().with("output_fader"), &crate::localized_format!("{name} output level", name = name))
+                {
                     super::move_track_fader(app, id, display_db, db);
                 }
                 let (rr, _) = ui.allocate_exact_size(vec2(64.0, 15.0), egui::Sense::hover());

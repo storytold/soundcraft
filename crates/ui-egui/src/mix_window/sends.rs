@@ -339,7 +339,7 @@ fn send_window_contents(app: &mut SoundApp, ctx: &egui::Context) {
                 if destination_channels(app, &send.target) > 1 {
                     let mut pan = send.pan;
                     ui.add_enabled_ui(is_panned(app, id), |ui| {
-                        say_why_off(pan_knob(ui, 32.0, &mut pan, "Send pan (drag; double-click centres)"));
+                        say_why_off(pan_knob(ui, 32.0, &mut pan, crate::localization::text("Send pan (drag; double-click centres)")));
                     });
                     if (pan - send.pan).abs() > f32::EPSILON {
                         let _ = app.engine.execute_merged(

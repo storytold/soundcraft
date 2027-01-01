@@ -167,7 +167,7 @@ impl AafExported {
             ui.caption(crate::localization::text("Not carried over, or only approximately:"));
             egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
                 for note in &self.notes {
-                    ui.add(crate::controls::report_text(format!("• {note}")));
+                    ui.add(crate::controls::report_text(format!("• {}", note_text(note))));
                 }
             });
         }
@@ -175,6 +175,43 @@ impl AafExported {
         // Nothing to cancel: the files are written.
         ui.add(crate::widgets::primary_button(crate::localization::text("OK"))).clicked() || enter
     }
+}
+
+/// An export's note for display: the reason translated, the names after it as they are.
+fn note_text(note: &str) -> String {
+    let text = crate::localization::text;
+    if let Some((folder, rest)) = note.strip_prefix('“').and_then(|note| note.rsplit_once("” ")) {
+        return text(&format!("“{{folder}}” {rest}")).replace("{folder}", folder);
+    }
+    const UNSYNCED: &str = "AAF written, but its directory could not be synced. A power failure could lose the export ({error}).";
+    if let Some((before, after)) = UNSYNCED.split_once("{error}")
+        && let Some(error) = note.strip_prefix(before).and_then(|note| note.strip_suffix(after))
+    {
+        return text(UNSYNCED).replace("{error}", error);
+    }
+    // A reason or a name may hold ": " itself: the reason is the first part the catalog has.
+    let reasons = note.match_indices(": ").map(|(at, _)| note.split_at(at));
+    for (reason, names) in reasons {
+        let shown = text(reason);
+        if shown != reason {
+            return format!("{shown}{}", names_text(names));
+        }
+    }
+    text(note).to_owned()
+}
+
+/// The names of a note, with the count of those it leaves out translated. The exporter counts only past
+/// 50 names, so a shorter list that ends like a count ends with a name.
+fn names_text(names: &str) -> String {
+    const SHOWN: usize = 50;
+    if names.matches(", ").count() + 1 >= SHOWN
+        && let Some((listed, more)) = names.strip_suffix(" more").and_then(|names| names.rsplit_once(" and "))
+        && !more.is_empty()
+        && more.bytes().all(|b| b.is_ascii_digit())
+    {
+        return crate::localization::text("{names} and {n} more").replace("{n}", more).replace("{names}", listed);
+    }
+    names.to_owned()
 }
 
 /// Show the summary on success or leave the user's choices intact for a retry.
@@ -192,5 +229,33 @@ pub(super) fn finish(app: &mut SoundApp, dialog: &mut Dialog, result: Result<Val
             form.error = Some(app.ui.status.clone());
             true
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::localization::{Language, enter};
+
+    #[test]
+    fn a_note_is_translated_and_its_names_are_kept() {
+        let note = "Plugins were left out: Vocal: lead, Plugins were left out";
+        assert_eq!(super::note_text(note), note);
+        let _ru = enter(Language::Russian);
+        assert_eq!(super::note_text(note), "Плагины не перенесены: Vocal: lead, Plugins were left out");
+        assert_eq!(super::note_text("The session comments were left out"), "Комментарии сессии не перенесены");
+        let moved = "Markers before the timeline start were moved to the start: Intro";
+        assert_eq!(super::note_text(moved), "Маркеры до начала шкалы времени перенесены в её начало: Intro");
+        let solo = "Solo was left out: these tracks are silent here and heard in the AAF: Bass: DI";
+        assert_eq!(super::note_text(solo), "Соло не перенесено: эти дорожки здесь не звучат, а в AAF слышны: Bass: DI");
+        let unsynced = "AAF written, but its directory could not be synced. A power failure could lose the export (Input/output error (os error 5)).";
+        assert_eq!(
+            super::note_text(unsynced),
+            "Файл AAF записан, но его папку не удалось синхронизировать с диском. При сбое питания экспорт может пропасть (Input/output error (os error 5))."
+        );
+        let many = vec!["Take"; 50].join(", ");
+        assert_eq!(super::note_text(&format!("Plugins were left out: {many} and 7 more")), format!("Плагины не перенесены: {many} и ещё 7"));
+        assert_eq!(super::note_text("Plugins were left out: Bass and 7 more"), "Плагины не перенесены: Bass and 7 more");
+        let note = "“My ” takes” keeps its own permissions, which let fewer people in than the AAF does";
+        assert!(super::note_text(note).starts_with("«My ” takes» сохраняет"), "{}", super::note_text(note));
     }
 }

@@ -86,6 +86,16 @@ impl Display {
         }
     }
 
+    /// The label in the interface language. "Meter" alone is the time signature on the rulers, so the
+    /// display's has a key of its own for the languages that tell the two apart.
+    pub fn shown(self) -> &'static str {
+        const METER: &str = "Meter display";
+        match self {
+            Self::Meter if text(METER) != METER => text(METER),
+            _ => text(self.label()),
+        }
+    }
+
     /// The name it has in commands and in the settings.
     pub const fn id(self) -> &'static str {
         match self {
@@ -229,7 +239,7 @@ pub(crate) fn display_menu(app: &mut SoundApp, display: &egui::Response, plugin:
     crate::widgets::context_menu(display, app.dialogs.open.is_none(), |ui| {
         layer = Some(ui.layer_id());
         for pick in Display::ALL {
-            if crate::widgets::radio(ui, pick == now, text(pick.label())).clicked() {
+            if crate::widgets::radio(ui, pick == now, pick.shown()).clicked() {
                 chosen = Some(pick);
                 ui.close();
             }
