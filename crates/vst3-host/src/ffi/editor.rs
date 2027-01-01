@@ -328,6 +328,8 @@ pub(super) struct EditorInner {
     pub(super) view: Option<ComPtr<sb::IPlugView>>,
     pub(super) frame: Option<ComWrapper<PlugFrame>>,
     pub(super) window: Option<window::HostWindow>,
+    /// The place in a window of SoundCraft's the next editor opens in (see `PluginEditor::dock`).
+    pub(super) dock: Option<soundcraft_dsp::Dock>,
     /// Queued `component ↔ controller` messages (`IConnectionPoint` proxies, drained per frame
     /// on the main thread so a sender never runs its peer's `notify` on its own thread — #1358).
     pub(super) conn: Option<(ComWrapper<ConnProxy>, ComWrapper<ConnProxy>)>,
@@ -592,6 +594,10 @@ impl EditorLink {
             Ok(win) => win,
             Err(e) => return Attempt::NoWindow(e, view),
         };
+        // A view on Wayland can't go in, and opens in a window of its own.
+        if let Some(dock) = self.lock().dock.clone() {
+            win.dock(&dock);
+        }
         let sizer = Arc::new(ViewSizer::new(w, h));
         win.set_sizer(&sizer);
         let frame = ComWrapper::new(PlugFrame::new(win.raw(), sizer.clone()));
@@ -641,6 +647,9 @@ impl EditorLink {
         if g.calls > 0 || g.frame.as_ref().is_some_and(|f| f.sizer.negotiating_here()) {
             if let Some(f) = &g.frame {
                 f.sizer.set_view(None, false);
+            }
+            if let Some(w) = &g.window {
+                w.undock();
             }
             g.closing = true;
             return g;
@@ -787,6 +796,41 @@ impl EditorLink {
             return Err("the plugin's window was closed while it was captured".into());
         }
         shot
+    }
+
+    /// Where the editor goes, see `PluginEditor::dock`. Main thread only.
+    pub fn dock(&self, dock: Option<&soundcraft_dsp::Dock>) {
+        let mut g = self.lock();
+        if g.dock.as_ref() == dock {
+            return;
+        }
+        g.dock = dock.cloned();
+        if !g.closing
+            && let (Some(w), Some(dock)) = (&g.window, &g.dock)
+            && w.docked().is_some()
+        {
+            w.dock(dock);
+        }
+    }
+
+    /// The size of the open editor's window inside SoundCraft's.
+    pub fn docked(&self) -> Option<soundcraft_dsp::Docked> {
+        let g = self.lock();
+        let (width, height) = g.window.as_ref().filter(|_| !g.closing)?.docked()?;
+        Some(soundcraft_dsp::Docked { width, height, resizable: g.frame.as_ref().is_some_and(|f| f.sizer.resizable()) && cfg!(windows) })
+    }
+
+    /// Offers the docked editor another size: its window settles on one the plugin takes, as for a drag
+    /// of a window's border. The plugin is called without the lock.
+    pub fn resize_docked(&self, width: u32, height: u32) {
+        let raw = {
+            let mut g = self.lock();
+            let Some(raw) = g.window.as_ref().filter(|w| !g.closing && w.docked().is_some()).map(window::HostWindow::raw) else { return };
+            g.calls += 1;
+            raw
+        };
+        window::offer_size(raw, f64::from(width), f64::from(height));
+        self.call_returned(self.lock());
     }
 
     /// Hides the editor's window while SoundCraft asks something, or shows it again. Main thread only.

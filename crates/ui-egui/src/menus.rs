@@ -54,6 +54,11 @@ pub const UI_COMMANDS: &[(&str, &str, &str, Option<&str>)] = &[
     ("window.plugin", "Show Plugin Window", "", None),
     ("window.plugin_close", "Close Plugin Window", "", None),
     ("window.plugin_keep", "Keep Plugin Window", "", None),
+    ("window.plugin_compare", "Compare Plugin Settings", "", None),
+    ("window.plugin_copy_settings", "Copy Plugin Settings", "", None),
+    ("window.plugin_paste_settings", "Paste Plugin Settings", "", None),
+    ("window.plugin_presets", "Show Plugin Preset List", "", None),
+    ("window.plugin_preset", "Load Plugin Preset", "", None),
     ("window.plugin_ask_again", "Ask Plugin for Its Settings Again", "", None),
     ("window.midi_editor", "MIDI Editor", "Window > MIDI Editor", None),
     // The MIDI Editor's view. With the pointer over the piano roll, the keys of the Edit window's zoom commands run
@@ -141,6 +146,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, Option<&str>)] = &[
     ("ui.theme.import", "Import Look", "", None),
     ("ui.theme.look", "Choose Look", "", None),
     ("ui.plugin_skin", "Plugin Skin", "", None),
+    ("ui.plugin_display", "Plugin Meter or Graph", "", None),
     ("ui.reduce_visual_effects", "Reduce Visual Effects", "", None),
     ("ui.midi_output_compensation", "Delay Compensation for External MIDI Notes", "", None),
     ("ui.insert_slots", "Insert Slots Layout", "", None),
@@ -225,13 +231,14 @@ const DIALOG_COMMANDS: &[&str] = &[
     "clip.clear",
     "clip.unloop",
     "track.delete",
+    "track.commit",
+    "track.bounce",
     "track.scroll_to",
     "track.playlist_delete_unused",
     "markers.add",
     "track.new",
     "track.batch_rename",
     "file.bounce_mix",
-    "track.bounce",
     "session.new",
     "file.import_audio",
     "file.import_midi",
@@ -924,6 +931,11 @@ pub fn invoke_menu(app: &mut SoundApp, id: &str, path: &str) {
         }
         return;
     }
+    // The menu item asks which notes first; a programmatic call runs the command as given.
+    if id == "event.select_split_notes" {
+        crate::ops_windows::open_select_split(app);
+        return;
+    }
     if id == "audiosuite.process" {
         let p = params_for(path, id);
         app.ui.audiosuite = p.get("process").and_then(Value::as_str).map(str::to_string);
@@ -1420,6 +1432,7 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
             }
             let mut snap = app.ui.clone();
             snap.configurations.clear();
+            snap.loopback_profile = None;
             snap.docking_version = crate::docking::LAYOUT_VERSION;
             let v = serde_json::to_value(&snap).unwrap_or_default();
             if id == "window.config_update" && !app.ui.configurations.is_empty() {
@@ -1523,6 +1536,7 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
             json!({"mode": mode.id()})
         }
         "ui.plugin_skin" => return Some(crate::skin::command(app, p)),
+        "ui.plugin_display" => return Some(crate::skin::display_command(app, p)),
         "ui.reduce_visual_effects" => {
             let Some(mode) = p.get("mode").and_then(Value::as_str) else {
                 return Some(Ok(json!({"mode": app.ui.reduce_visual_effects.id()})));
@@ -1575,6 +1589,9 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
                 Some(other) => return Some(Err(format!("`value` must be true or false, not {other}"))),
             }
             json!({"value": app.ui.loop_record_new_playlists})
+        }
+        "ui.set" if p.get("loopback_profile").is_some() => {
+            return Some(Err("Save a measured loopback profile through ui.audio_device.".into()));
         }
         "ui.set" => match serde_json::to_value(&app.ui) {
             Ok(mut cur) => {
@@ -1655,6 +1672,29 @@ pub fn parity() -> Value {
 mod tests {
     use super::*;
     use crate::{Services, SoundApp};
+
+    /// One Record mode at a time: choosing Loop Record or Punch Recording from the Options menu
+    /// clears the other's check mark, and choosing Destructive Record, TrackPunch or
+    /// DestructivePunch clears both.
+    #[test]
+    fn record_mode_check_marks_are_exclusive() {
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+        let marks = |app: &SoundApp| {
+            [("Options > Loop Record", "options.loop_record"), ("Options > QuickPunch", "options.quickpunch")]
+                .map(|(path, id)| item_state(app, path, Some(id)).1)
+        };
+        app.run("options.loop_record", serde_json::json!({})).unwrap();
+        assert_eq!(marks(&app), [true, false]);
+        app.run("options.quickpunch", serde_json::json!({})).unwrap();
+        assert_eq!(marks(&app), [false, true]);
+        app.run("options.loop_record", serde_json::json!({})).unwrap();
+        assert_eq!(marks(&app), [true, false]);
+        for id in ["options.destructive_record", "options.trackpunch", "options.destructive_punch"] {
+            app.run("options.quickpunch", serde_json::json!({"value": true})).unwrap();
+            app.run(id, serde_json::json!({})).unwrap();
+            assert_eq!(marks(&app), [false, false], "{id}");
+        }
+    }
 
     #[test]
     fn settings_menu_follows_the_platform() {

@@ -11,6 +11,7 @@ use super::{
 };
 use super::{CLAP_RENDER_OFFLINE, CLAP_RENDER_REALTIME, clap_plugin_render};
 use clap_sys::id::CLAP_INVALID_ID;
+use soundcraft_dsp::SysExQueue;
 use std::mem::ManuallyDrop;
 
 // ---- audio buffers -------------------------------------------------------------------------
@@ -417,7 +418,7 @@ impl Instance {
     /// Runs one `clap_process` call over `frames` frames. Events must be sorted by time; their
     /// times are made relative to `offset`. Returns the CLAP process status.
     pub fn process(&mut self, _turn: &Turn, input: ProcessInput<'_>) -> Result<i32, ClapError> {
-        let ProcessInput { frames, steady_time, inputs, outputs, events, offset, transport } = input;
+        let ProcessInput { frames, steady_time, inputs, outputs, events, sysex, offset, transport } = input;
         if !self.is_active() {
             return Err(ClapError::Process("not active".into()));
         }
@@ -441,7 +442,7 @@ impl Instance {
         let process = self.vt().process.ok_or_else(|| ClapError::Process("plugin has no process".into()))?;
         self.raw.clear();
         for e in events.iter().take(self.raw.capacity()) {
-            self.raw.push(RawEvent::from_event(e, offset));
+            self.raw.push(RawEvent::from_event(e, sysex, offset));
         }
         inputs.refresh();
         outputs.refresh();
@@ -467,8 +468,8 @@ impl Instance {
         };
         // SAFETY: valid, processing instance. Every buffer pointer refers to `frames` (or more)
         // valid f32s owned by `inputs`/`outputs`, which are borrowed for the whole call; the event
-        // lists and their contexts and the transport live on this stack frame / in `self.raw`,
-        // untouched until the call returns.
+        // lists and their contexts and the transport live on this stack frame / in `self.raw`, and the
+        // SysEx bytes in `sysex`, borrowed for the whole call: untouched until the call returns.
         let status = unsafe { process(self.plugin, &p) };
         if !self.out_params.is_empty()
             && let Ok(mut edits) = self.state.edits.try_lock()
@@ -493,6 +494,8 @@ pub(crate) struct ProcessInput<'a> {
     pub inputs: &'a mut PortBuffers,
     pub outputs: &'a mut PortBuffers,
     pub events: &'a [Event],
+    /// The bytes of the SysEx messages among `events`.
+    pub sysex: &'a SysExQueue,
     pub offset: u32,
     pub transport: Option<&'a Transport>,
 }

@@ -96,13 +96,13 @@ fn find(finder: &mut Finder, src: &Source, rate: u32, stopped: &dyn Fn() -> bool
     let path = PathBuf::from(&src.path);
     match finder.load_aaf(src, &path, None, rate, stopped) {
         Ok(direct) => {
-            finder.agrees(identity, &path, direct.digest)?;
+            finder.agrees(identity, &path, direct.digest, stopped)?;
             Ok((path, direct.digest, direct.audio))
         }
         Err(why) if !finder.enabled() || stopped() => Err(why),
         Err(why) => {
             let found = finder
-                .find_instead_of(identity, &path)
+                .find_instead_of(identity, &path, stopped)
                 .and_then(|(path, digest)| Ok((finder.load_aaf(src, &path, Some(digest), rate, stopped)?, path)));
             let (loaded, path) = found.map_err(|err| bad(format!("{why}; {err}")))?;
             Ok((path, loaded.digest, loaded.audio))
@@ -123,6 +123,7 @@ mod tests {
         let identity = MediaIdentity::Mxf { file_package_umid: [1; 32], aaf_source_slot: None, mxf_track_id: None, material_package_umid: None };
         let media = Media {
             file_reference: Some(identity),
+            aiff: false,
             key: "k".into(),
             name: "Dialogue".into(),
             path: "/Audio/A:take.mxf".into(),
@@ -158,6 +159,7 @@ mod tests {
         let path = link.join("take.mxf").to_str().unwrap().to_owned();
         let media = Media {
             file_reference: Some(identity),
+            aiff: false,
             key: "k".into(),
             name: "Dialogue".into(),
             path,
@@ -192,6 +194,7 @@ mod tests {
         let path = "/elsewhere/take.mxf".to_owned();
         let media = Media {
             file_reference: Some(identity),
+            aiff: false,
             key: "k".into(),
             name: "Dialogue".into(),
             path,

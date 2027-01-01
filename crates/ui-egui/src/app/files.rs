@@ -14,6 +14,9 @@ impl SoundApp {
         self.recovery_retention = RecoveryRetention::Normal;
         self.audio_health_report = None;
         self.doc_epoch = self.doc_epoch.wrapping_add(1);
+        // Pending plug-in edits belong to the previous document, even when the new one reuses its track IDs.
+        self.editor_states.clear();
+        self.unstored_plugins.clear();
         self.settle_try_notes("");
         self.pending_send_pre_fader.clear();
         self.editor_instrument_params.clear();
@@ -22,8 +25,6 @@ impl SoundApp {
         self.replaced_states.clear();
         self.watched_plugins.clear();
         self.export_edits.clear();
-        self.editor_states.clear();
-        self.unstored_plugins.clear();
         // What Undo changed, and where the last edit went, was the old session's too.
         self.history_moves.clear();
         self.instrument_panel_step = None;
@@ -399,7 +400,17 @@ impl SoundApp {
     /// `close_autosave`) even when its tail ends before the window closes.
     pub(crate) fn request_quit(&mut self) {
         self.take_at_quit |= self.engine.transport.recording || self.take_tail.is_some() || self.finishing.is_some();
-        self.quit_requested = true;
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            if self.clip_export.needs_quit_snapshot() {
+                self.apply_last_editor_edits();
+            }
+            self.quit_requested = !self.clip_export.defer_approved_quit(&self.engine, self.doc_epoch);
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.quit_requested = true;
+        }
     }
 
     /// Done with the open session. Unsaved changes stay in its autosave folder for the next

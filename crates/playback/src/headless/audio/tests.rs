@@ -49,7 +49,7 @@ fn run(e: &mut Engine, id: &str, p: Value) {
 /// Devices on the silent clock, with an input of `channels` that delivers a sine in real time while
 /// `plays` is set.
 fn devices(channels: usize, plays: &Arc<AtomicBool>) -> Devices {
-    let mut d = Devices::with_midi(|off| MidiInputs::with_port_names(off, vec![])).with_audio_input();
+    let mut d = Devices::with_midi(|off| MidiInputs::with_port_names(off, vec![]));
     d.open_output = |e| Player::on(crate::Tried::NoDevice, &e.session_arc()).started(e.session_arc(), e.state_generations());
     let plays = Arc::clone(plays);
     d.open_input = Box::new(move || {
@@ -281,4 +281,38 @@ fn a_take_is_placed_by_the_devices_only_when_both_say_their_latency() {
     assert_eq!(placement(Some((moment(30), ms(10))), None, ms(5), 7, rate), 7);
     assert_eq!(placement(Some((moment(1_500), ms(10))), Some(moment(10)), ms(5), 7, rate), 7);
     assert_eq!(placement(Some((moment(30), ms(900))), Some(moment(10)), ms(200), 7, rate), 7);
+}
+
+/// An agent's folders hold for the thread that runs its command, and a take is written on another one.
+#[cfg(unix)]
+#[test]
+fn a_take_stays_inside_the_folders_an_agent_was_given() {
+    use soundcraft_engine::file_access::{AutomationRoots, confine};
+    let mut s = Setup::new("roots");
+    let plays = playing();
+    let mut d = devices(1, &plays);
+    let (outside, folder) = (s.dir.join("outside"), s.dir.join("given"));
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::create_dir_all(&folder).unwrap();
+    run(&mut s.e, "session.save_as", json!({"path": folder.join("s.scraft").to_str().unwrap()}));
+    let mut within = |read: &[&Path], s: &mut Setup| {
+        let roots = AutomationRoots::new(read, &[&folder]).unwrap();
+        confine(roots.as_ref(), || record(&mut d, &mut s.e, json!({"seconds": 0.1})))
+    };
+    let taken = |dir: &Path| std::fs::read_dir(dir).map_or(0, |files| files.count());
+    let files = folder.join("Audio Files");
+    let _ = std::fs::remove_dir_all(&files);
+
+    let why = within(&[], &mut s).unwrap_err();
+    assert!(why.contains("read"), "it could not be read back: {why}");
+    assert_eq!(taken(&files), 0);
+
+    std::os::unix::fs::symlink(&outside, &files).unwrap();
+    within(&[&folder], &mut s).unwrap_err();
+    assert_eq!(taken(&outside), 0, "the folder's link leads out of the roots");
+    std::fs::remove_file(&files).unwrap();
+
+    let r = within(&[&folder], &mut s).unwrap();
+    plays.store(false, Ordering::Relaxed);
+    assert_eq!((s.clips().len(), taken(&files)), (1, 1), "{r}");
 }

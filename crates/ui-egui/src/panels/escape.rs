@@ -37,7 +37,7 @@ pub(crate) fn begin(app: &SoundApp, ctx: &Context) {
     // A dialog's shared control may have taken the first press, so `held` alone doesn't tell.
     let repeat = (last.held || pressed(true)) && !pressed(false);
     // The notice of a crash closes on Escape too, and is drawn after these windows.
-    let on_top = !app.plugin_crash_notices.is_empty() || crate::framework::overlay_open(app, ctx) || crate::framework::any_popup_open(ctx);
+    let on_top = crate::dialogs::plugin_crash::asking(app) || crate::framework::overlay_open(app, ctx) || crate::framework::any_popup_open(ctx);
     let taken = last.busy || last.dragging || repeat || ctx.dragged_id().is_some() || on_top;
     let target = if !taken && crate::framework::escape_pressed(ctx) { topmost(ctx, &last.layers) } else { None };
     ctx.data_mut(|d| d.insert_temp(state_id(), State { target, ..State::default() }));
