@@ -412,6 +412,7 @@ impl SoundApp {
         let recording = self.engine.transport.recording;
         let midi_pass = if recording { self.end_capture() } else { None };
         self.write_automation();
+        self.end_key_hold();
         if recording {
             self.finish_recording_as(midi_pass, unasked);
         } else if was_playing {
@@ -2109,6 +2110,7 @@ impl SoundApp {
         let s = self.engine.session();
         self.touched.retain(|t| mode(s, *t) == Some(M::Write));
         self.touched_sends.retain(|(t, _)| mode(s, *t) == Some(M::Write));
+        self.end_key_rest();
         self.write_pass.held_over_wrap = self.fader_held() && matches!(self.gesture, Some(Gesture::Fader { .. } | Gesture::SendFader { .. }));
     }
 
@@ -2153,6 +2155,7 @@ impl SoundApp {
             }
             self.write_pass.writing.remove(&(t, param));
         }
+        self.end_key_rest();
     }
 
     /// Stop ended the pass at `pos`: Touch and Latch lanes step back to the curve they had just

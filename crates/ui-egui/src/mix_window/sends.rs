@@ -425,7 +425,9 @@ pub(crate) fn move_send_fader(app: &mut SoundApp, id: TrackId, slot: usize, db: 
         // The held send itself is listed too: the ride the others join is the one of this send, not of what takes its slot.
         .chain([(id, super::control_instance(app, id, Some(slot)))])
         .collect();
-    let params = send_level_params(app, id, slot, db, linked_levels(app, id, slot, true));
+    let lead = app.engine.session().track(id).and_then(|t| Some((t, t.mixer.sends.get(slot)?.as_ref()?.level_db)));
+    let back = lead.map_or(0.0, |(t, stored)| super::move_back_to_stored(t, stored, displayed_send_db(app, t, slot, stored), db));
+    let params = send_level_params(app, id, slot, db, linked_levels(app, id, slot, true, back));
     let before = app.engine.session_arc();
     let moved = app.engine.execute_merged("mix.send_level", &params, &format!("send:{}:{slot}", id.0)).is_ok();
     if moved {
@@ -437,8 +439,8 @@ pub(crate) fn move_send_fader(app: &mut SoundApp, id: TrackId, slot: usize, db: 
 }
 
 /// The levels the curves of the linked sends play, for those that a move takes on from there: not one that was set while
-/// stopped, nor one that the held send (`held`) already carries along.
-fn linked_levels(app: &SoundApp, id: TrackId, slot: usize, held: bool) -> Vec<serde_json::Value> {
+/// stopped, nor one that the held send (`held`) already carries along. `back` is added to each (see [`super::move_back_to_stored`]).
+fn linked_levels(app: &SoundApp, id: TrackId, slot: usize, held: bool, back: f32) -> Vec<serde_json::Value> {
     let position = app.position();
     let stopped = !app.is_playing();
     super::ridden_members(app, id, Some(slot))
@@ -448,7 +450,7 @@ fn linked_levels(app: &SoundApp, id: TrackId, slot: usize, held: bool) -> Vec<se
         .filter_map(|t| {
             let stored = t.mixer.sends.get(slot)?.as_ref()?.level_db;
             let lane = t.lane(&soundcraft_model::AutoParam::SendLevel(slot.try_into().ok()?)).filter(|l| !l.points.is_empty())?;
-            Some(json!({"track": t.id.0, "db": lane.value_at(position, stored).clamp(-144.0, 12.0)}))
+            Some(json!({"track": t.id.0, "db": (lane.value_at(position, stored) + back).clamp(-144.0, 12.0)}))
         })
         .collect()
 }
@@ -456,7 +458,7 @@ fn linked_levels(app: &SoundApp, id: TrackId, slot: usize, held: bool) -> Vec<se
 /// A send level that was typed or picked, not dragged. While stopped the linked sends move from the level their curves
 /// play, as in a drag; during playback nothing is written along, so they keep moving from their stored one.
 fn picked_send_level(app: &SoundApp, id: TrackId, slot: usize, db: f32) -> serde_json::Value {
-    let linked = if app.is_playing() { Vec::new() } else { linked_levels(app, id, slot, false) };
+    let linked = if app.is_playing() { Vec::new() } else { linked_levels(app, id, slot, false, 0.0) };
     send_level_params(app, id, slot, db, linked)
 }
 

@@ -1647,14 +1647,31 @@ pub(crate) fn mixer_display_volume_db(app: &SoundApp, track: &Track, id: TrackId
     )
 }
 
+/// How far a ride of `lead` to `db` moves it on screen when that is the level it has `stored`, as when a second ride in
+/// Touch ends where the first one did. The group counts that as no move, which is right for a member that stayed where the
+/// first ride left it; one that starts from its curve again takes this move along.
+fn move_back_to_stored(lead: &Track, stored: f32, shown: f32, db: f32) -> f32 {
+    use soundcraft_model::AutomationMode as M;
+    let rides = matches!(lead.mixer.automation_mode, M::Touch | M::Latch | M::TouchLatch);
+    if rides && stored == db { db - shown } else { 0.0 }
+}
+
 /// Sample the displayed level before grabbing the fader switches it to its stored value. The members of its group whose
 /// automation is written along move from the level they show too, also before Play: the fader may still be held then.
 pub(crate) fn move_track_fader(app: &mut SoundApp, id: TrackId, start_db: f32, db: f32) {
     if !matches!(app.gesture, Some(crate::Gesture::Fader { track, .. }) if track == id) {
         app.carried.clear();
     }
+    let lead = app.engine.session().track(id);
+    let back = lead.map_or(0.0, |t| move_back_to_stored(t, t.mixer.volume_db, mixer_display_volume_db(app, t, id), db));
     let (members, levels): (Vec<_>, Vec<_>) = ridden_members(app, id, None)
-        .map(|t| (t.id, json!({"track": t.id.0, "db": mixer_display_volume_db(app, t, t.id).clamp(-144.0, 12.0)})))
+        .map(|t| {
+            let set = fader_overrides_automation(false, t.mixer.automation_mode, app.touched.contains(&t.id))
+                || !app.is_playing() && app.stopped_volume_overrides.contains(&t.id);
+            let on_curve = !set && t.lane(&soundcraft_model::AutoParam::Volume).is_some_and(|lane| !lane.points.is_empty());
+            let level = mixer_display_volume_db(app, t, t.id) + if on_curve { back } else { 0.0 };
+            (t.id, json!({"track": t.id.0, "db": level.clamp(-144.0, 12.0)}))
+        })
         .unzip();
     let before = app.engine.session_arc();
     if commit_volume_with(app, id, db, levels) {
@@ -1682,6 +1699,8 @@ pub(crate) struct KeyHold {
     until: f64,
     /// An arrow key was down on it when it was last drawn.
     down: bool,
+    /// Its time was up with the key down: it stays held for the next frame, in which the fader looks again.
+    asked: bool,
 }
 
 impl SoundApp {
@@ -1701,11 +1720,23 @@ impl SoundApp {
         }
     }
 
+    /// The same unless a key is still down on it. The rest between two presses is for a ride under way: a pass that goes
+    /// on elsewhere finds the fader let go, as after a drag.
+    pub(crate) fn end_key_rest(&mut self) {
+        if self.key_hold.is_some_and(|hold| !hold.down) {
+            self.end_key_hold();
+        }
+    }
+
     /// The same once the keys have rested for [`KEY_REST`]. After a gap that long between two frames a key may still be
-    /// down: the fader then looks first, in the frame that follows.
+    /// down: the fader then looks first, in the frame that follows. While stopped no key holds a fader, also one that is
+    /// down: only a step made while playing starts a ride.
     pub(crate) fn expire_key_hold(&mut self, ctx: &egui::Context) {
+        if !self.is_playing() {
+            self.end_key_hold();
+        }
         let Some(hold) = self.key_hold.as_mut().filter(|hold| self.uptime >= hold.until) else { return };
-        if std::mem::take(&mut hold.down) {
+        if hold.down && !std::mem::replace(&mut hold.asked, true) {
             ctx.request_repaint();
         } else {
             self.end_key_hold();
@@ -1754,10 +1785,14 @@ pub(crate) fn fader_edit(app: &mut SoundApp, ui: &Ui, pass: &SliderPass, key: &s
             // Pressed again after a loop wrap, it is grabbed again.
             app.write_pass.held_over_wrap = false;
         }
-        app.key_hold = Some(KeyHold { control: pass.id, until: app.uptime + KEY_REST, down: pass.key_down });
+        app.key_hold = Some(KeyHold { control: pass.id, until: app.uptime + KEY_REST, down: pass.key_down, asked: false });
         ui.ctx().request_repaint_after_for(std::time::Duration::from_secs_f64(KEY_REST), egui::ViewportId::ROOT);
     } else if let Some(hold) = app.key_hold.as_mut().filter(|hold| hold.control == pass.id) {
         hold.down = false;
+        // Held over a loop wrap it writes nothing more: the next press grabs it again, at the level that plays then.
+        if app.write_pass.held_over_wrap {
+            app.end_key_hold();
+        }
     }
 }
 

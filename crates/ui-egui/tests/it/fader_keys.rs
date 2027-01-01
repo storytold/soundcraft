@@ -143,6 +143,18 @@ fn drag(h: &mut App, name: &str, dy: f32) {
     h.run_steps(2);
 }
 
+/// Resets a fader, and rests.
+fn alt_click(h: &mut App, name: &str) {
+    let at = h.get_by_role_and_label(Role::Slider, name).rect().center();
+    h.event(Event::PointerMoved(at));
+    h.event(Event::ModifiersChanged(Modifiers::ALT));
+    for pressed in [true, false] {
+        h.event(Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: Modifiers::ALT });
+    }
+    h.event(Event::ModifiersChanged(Modifiers::NONE));
+    rest(h);
+}
+
 /// Types `text` in the readout named `name`, from the keyboard.
 fn type_value(h: &mut App, name: &str, text: &str) {
     h.get_by_label(name).focus();
@@ -491,6 +503,142 @@ fn the_arrow_keys_move_linked_tracks_along() {
     assert_eq!(levels(&h), start);
 }
 
+/// A second ride in Touch starts from the curve again, and can end at the level the first one left: the linked track or
+/// send goes along all the same from its own curve in Touch. In Latch it stayed where the first ride left it.
+#[test]
+fn linked_controls_go_along_on_a_second_ride() {
+    let send = |h: &App, name: &str| track(h, name).mixer.sends[0].as_ref().unwrap().level_db;
+    for (sends, latch) in [(false, false), (false, true), (true, false), (true, true)] {
+        let (lead, other) = if sends { ("Snare", "Kick") } else { ("Kick", "Snare") };
+        let mut h = open(|app| {
+            let bus = app.engine.session().busses[0].name.clone();
+            app.run("mix.send", json!({"track": "Kick", "slot": 0, "bus": bus, "level_db": -10.0})).unwrap();
+            let attributes = if sends { "send_a_level" } else { "volume" };
+            app.run("track.group", json!({"tracks": [lead, other], "attributes": [attributes]})).unwrap();
+            if sends {
+                send_window(app);
+            }
+            app.run("mix.automation_mode", json!({"tracks": [lead], "mode": "touch"})).unwrap();
+            app.run("mix.automation_mode", json!({"tracks": [other], "mode": if latch { "latch" } else { "touch" }})).unwrap();
+            app.run("transport.play", json!({})).unwrap();
+        });
+        let levels = |h: &App| [lead, other].map(|t| if sends { send(h, t) } else { track(h, t).mixer.volume_db });
+        focus(&mut h, if sends { SEND } else { KICK });
+        let start = levels(&h);
+        for ride in 1..=2 {
+            press(&mut h, Key::ArrowDown);
+            let now = levels(&h);
+            assert!(near(now[0], start[0] - 1.0) && near(now[1], start[1] - 1.0), "sends {sends}, latch {latch}, ride {ride}: {start:?} -> {now:?}");
+            rest(&mut h);
+            h.run_steps(10);
+        }
+    }
+}
+
+/// Alt-click resets a fader. Playing in Read or Touch it goes back to its curve: a second reset moves a linked track that is
+/// not written along no further. One in Touch goes along with a ride, and stays on its curve when the fader is in Read.
+#[test]
+fn a_repeated_reset_moves_linked_controls_once() {
+    for (sends, mode) in [(false, "read"), (false, "touch"), (true, "read"), (true, "touch")] {
+        let (lead, other, touch) = if sends { ("Snare", "Kick", "Bass") } else { ("Kick", "Snare", "Bass") };
+        let mut h = open(|app| {
+            let bus = app.engine.session().busses[0].name.clone();
+            for t in ["Kick", "Bass"] {
+                app.run("mix.send", json!({"track": t, "slot": 0, "bus": bus, "level_db": -15.0})).unwrap();
+            }
+            for t in [lead, other, touch] {
+                app.run("mix.volume", json!({"tracks": [t], "db": -15.0})).unwrap();
+                app.run("mix.send_level", json!({"track": t, "slot": 0, "db": -15.0})).unwrap();
+                let param = if sends { "send_a_level" } else { "volume" };
+                if t != other {
+                    app.run("automation.set_point", json!({"track": t, "param": param, "at": 0, "value": -6.0})).unwrap();
+                }
+            }
+            let attributes = if sends { "send_a_level" } else { "volume" };
+            app.run("track.group", json!({"tracks": [lead, other, touch], "attributes": [attributes]})).unwrap();
+            app.run("mix.automation_mode", json!({"tracks": [lead], "mode": mode})).unwrap();
+            app.run("mix.automation_mode", json!({"tracks": [other], "mode": "off"})).unwrap();
+            app.run("mix.automation_mode", json!({"tracks": [touch], "mode": "touch"})).unwrap();
+            if sends {
+                send_window(app);
+            }
+            app.run("transport.play", json!({})).unwrap();
+        });
+        let level = |h: &App, name: &str| {
+            let mixer = track(h, name).mixer;
+            if sends { mixer.sends[0].as_ref().unwrap().level_db } else { mixer.volume_db }
+        };
+        let mut seen = vec![level(&h, other)];
+        for _ in 0..2 {
+            alt_click(&mut h, if sends { SEND } else { KICK });
+            seen.push(level(&h, other));
+        }
+        assert!(seen[1] > seen[0] && seen[2] == seen[1], "sends {sends}, {mode}: {seen:?}");
+        let along = level(&h, touch);
+        assert!(near(along, if mode == "read" { -6.0 } else { 0.0 }), "sends {sends}, {mode}: {along}");
+    }
+}
+
+/// A linked track or send in Touch that has no curve doesn't go back when playback starts, as the reset one does: a reset
+/// after that leaves it where the first one took it.
+#[test]
+fn a_repeated_reset_moves_a_linked_control_without_a_curve_once() {
+    for sends in [false, true] {
+        let (lead, other) = if sends { ("Snare", "Kick") } else { ("Kick", "Snare") };
+        let mut h = open(|app| {
+            let bus = app.engine.session().busses[0].name.clone();
+            app.run("mix.send", json!({"track": "Kick", "slot": 0, "bus": bus})).unwrap();
+            for t in [lead, other] {
+                app.run("mix.volume", json!({"tracks": [t], "db": -15.0})).unwrap();
+                app.run("mix.send_level", json!({"track": t, "slot": 0, "db": -15.0})).unwrap();
+            }
+            let attribute = if sends { "send_a_level" } else { "volume" };
+            app.run("automation.set_point", json!({"track": lead, "param": if sends { "send_a_level" } else { "volume" }, "at": 0, "value": -6.0}))
+                .unwrap();
+            app.run("track.group", json!({"tracks": [lead, other], "attributes": [attribute]})).unwrap();
+            app.run("mix.automation_mode", json!({"tracks": [lead, other], "mode": "touch"})).unwrap();
+            if sends {
+                send_window(app);
+            }
+        });
+        let mut seen = Vec::new();
+        for _ in 0..2 {
+            alt_click(&mut h, if sends { SEND } else { KICK });
+            let mixer = track(&h, other).mixer;
+            seen.push(if sends { mixer.sends[0].as_ref().unwrap().level_db } else { mixer.volume_db });
+            for command in ["transport.play", "transport.stop"] {
+                h.state_mut().run(command, json!({})).unwrap();
+                h.run_steps(3);
+            }
+        }
+        assert!(seen[0] > -15.0 && seen[1] == seen[0], "sends {sends}: {seen:?}");
+    }
+}
+
+/// A reset to the level a track has stored, with its curve elsewhere: in Touch and Latch the linked track goes along from its
+/// own curve; in Read while stopped it stays at its stored level.
+#[test]
+fn a_reset_to_the_stored_level_takes_linked_tracks_along_in_a_ride_only() {
+    for (mode, play) in [("touch", true), ("latch", true), ("touch_latch", true), ("touch", false), ("read", false)] {
+        let mut h = open(|app| {
+            for t in ["Kick", "Snare"] {
+                app.run("mix.volume", json!({"tracks": [t], "db": 0.0})).unwrap();
+                app.run("automation.set_point", json!({"track": t, "param": "volume", "at": 0, "value": -6.0})).unwrap();
+            }
+            app.run("track.group", json!({"tracks": ["Kick", "Snare"], "attributes": ["volume"]})).unwrap();
+            app.run("mix.automation_mode", json!({"tracks": ["Kick", "Snare"], "mode": mode})).unwrap();
+            if play {
+                app.run("transport.play", json!({})).unwrap();
+            }
+        });
+        for reset in 1..=2 {
+            alt_click(&mut h, KICK);
+            let levels = [kick_level(&h), track(&h, "Snare").mixer.volume_db];
+            assert!(near(levels[0], 0.0) && near(levels[1], 0.0), "{mode}, playing {play}, reset {reset}: {levels:?}");
+        }
+    }
+}
+
 /// Kick playing in `mode` with the focus on its fader.
 fn playing(mode: &str) -> App {
     let mut h = open(|app| {
@@ -540,6 +688,48 @@ fn a_run_of_presses_is_written_as_one_ride() {
     }
 }
 
+/// Between two presses the fader is held for the ride under way only: Play or a locate right after a press finds it let go,
+/// as after a drag, and Touch and Latch write nothing there. Nor do they when Stop and Play come in one frame, or for a key
+/// pressed before Play and still down: only its next step starts a ride.
+#[test]
+fn a_press_right_before_play_or_a_locate_is_no_ride_there() {
+    const THERE: i64 = 480_000;
+    for mode in ["touch", "latch"] {
+        let mut h = playing(mode);
+        h.state_mut().run("transport.stop", json!({})).unwrap();
+        h.run_steps(2);
+        press(&mut h, Key::ArrowDown);
+        h.state_mut().run("transport.play", json!({})).unwrap();
+        h.run_steps(20);
+        assert_eq!(points(&h), [], "{mode}: Play right after a press");
+        press(&mut h, Key::ArrowDown);
+        h.state_mut().run("transport.stop", json!({})).unwrap();
+        h.state_mut().run("transport.play", json!({})).unwrap();
+        h.run_steps(1);
+        let ride = points(&h);
+        assert!(!ride.is_empty(), "{mode}: the press before Stop is written");
+        h.run_steps(20);
+        assert_eq!(points(&h), ride, "{mode}: Stop and Play right after a press");
+        h.event(key(Key::ArrowDown, true, Modifiers::NONE));
+        h.run_steps(1);
+        h.state_mut().run("transport.stop", json!({})).unwrap();
+        h.state_mut().run("transport.play", json!({})).unwrap();
+        h.run_steps(1);
+        let ride = points(&h);
+        h.run_steps(5);
+        assert_eq!(points(&h), ride, "{mode}: Play with the key down");
+        h.event(key(Key::ArrowDown, true, Modifiers::NONE));
+        h.run_steps(3);
+        assert_ne!(points(&h), ride, "{mode}: its repeat is a step");
+    }
+    let mut h = playing("touch");
+    press(&mut h, Key::ArrowDown);
+    h.state_mut().run("transport.locate", json!({"at": THERE})).unwrap();
+    h.run_steps(20);
+    let ride = points(&h);
+    assert!(!ride.is_empty() && ride.iter().all(|p| p.0 < THERE), "a locate right after a press: {ride:?}");
+}
+
 /// A key held down holds the fader past the rest between two presses, also at the end of its range.
 #[test]
 fn a_held_key_goes_on_writing_until_it_is_let_go() {
@@ -569,6 +759,12 @@ fn a_held_key_holds_the_fader_over_a_long_frame() {
     h.run_steps(8);
     assert!(h.state().gesture.is_some(), "still held");
     assert!(points(&h).last().unwrap().1 < start, "and written where it is: {:?}", points(&h));
+    // Nor does a locate that comes in the first frame after it.
+    const THERE: i64 = 4_800_000;
+    h.state_mut().advance_test_clock(std::time::Duration::from_secs(2));
+    h.state_mut().run("transport.locate", json!({"at": THERE})).unwrap();
+    h.run_steps(8);
+    assert!(points(&h).last().unwrap().0 > THERE, "written on after a locate: {:?}", points(&h));
     // Let go during such a gap, it goes as usual.
     h.state_mut().advance_test_clock(std::time::Duration::from_secs(2));
     h.event(key(Key::ArrowDown, false, Modifiers::NONE));
@@ -655,37 +851,56 @@ fn a_mouse_press_lets_go_of_the_fader_the_keys_held() {
     assert_eq!(points(&h), after);
 }
 
-/// A press after a loop wrap is a new ride, though the fader was still held over the wrap.
+/// A press after a loop wrap is a new ride from the level that plays then, not from where the last round's ride was: with the
+/// key let go before the wrap or after it, and when the press comes in the frame of the wrap.
 #[test]
-fn a_press_after_a_loop_wrap_is_written() {
-    let mut h = playing("touch");
-    h.state_mut().run("transport.stop", json!({})).unwrap();
-    h.run_steps(2);
-    h.state_mut().run("edit.select", json!({"start": 0, "end": 96_000})).unwrap();
-    h.state_mut().run("options.loop_playback", json!({"value": true})).unwrap();
-    h.state_mut().run("transport.play", json!({})).unwrap();
-    let position = |h: &App| h.state().engine.transport.position;
-    h.run_steps(2);
-    let mut last = position(&h);
-    assert!(last < 48_000, "it starts in the loop: {last}");
-    // Up to just before the end of the round.
-    while position(&h) < 80_000 {
+fn a_press_after_a_loop_wrap_is_a_new_ride() {
+    for (over_wrap, at_wrap) in [(false, false), (true, false), (false, true)] {
+        let mut h = playing("touch");
+        h.state_mut().run("transport.stop", json!({})).unwrap();
+        h.run_steps(2);
+        h.state_mut().run("edit.select", json!({"start": 0, "end": 96_000})).unwrap();
+        h.state_mut().run("options.loop_playback", json!({"value": true})).unwrap();
+        h.state_mut().run("transport.play", json!({})).unwrap();
+        let position = |h: &App| h.state().engine.transport.position;
+        h.run_steps(2);
+        let mut last = position(&h);
+        assert!(last < 48_000, "it starts in the loop: {last}");
+        // Up to just before the end of the round.
+        while position(&h) < 80_000 {
+            h.run_steps(1);
+            assert!(position(&h) > last, "it plays");
+            last = position(&h);
+        }
+        let start = kick_level(&h);
+        if over_wrap {
+            h.event(key(Key::ArrowDown, true, Modifiers::NONE));
+            h.run_steps(1);
+        } else {
+            press(&mut h, Key::ArrowDown);
+        }
+        assert!(position(&h) > last, "pressed before the wrap");
+        // A frame is 2,400 samples.
+        while position(&h) + 2_400 < 96_000 {
+            h.run_steps(1);
+        }
+        if at_wrap {
+            h.event(key(Key::ArrowDown, true, Modifiers::NONE));
+        }
         h.run_steps(1);
-        assert!(position(&h) > last, "it plays");
-        last = position(&h);
+        assert!(position(&h) < 48_000, "round again");
+        h.event(key(Key::ArrowDown, false, Modifiers::NONE));
+        // The wrap itself is written first.
+        h.run_steps(3);
+        let round = position(&h);
+        let early = |h: &App| points(h).iter().filter(|p| p.0 >= round && p.0 < 60_000).count();
+        let before = early(&h);
+        if !at_wrap {
+            press(&mut h, Key::ArrowDown);
+        }
+        h.run_steps(2);
+        let case = format!("held over the wrap {over_wrap}, pressed at it {at_wrap}");
+        assert!(near(kick_level(&h), start - 1.0), "{case}: {start} -> {}", kick_level(&h));
+        assert!(early(&h) > before, "{case}: written after it: {:?}", points(&h));
     }
-    press(&mut h, Key::ArrowDown);
-    assert!(position(&h) > last, "pressed before the wrap");
-    while position(&h) > 48_000 {
-        h.run_steps(1);
-    }
-    // The wrap itself is written first.
-    h.run_steps(3);
-    assert!(h.state().gesture.is_some(), "held over the wrap");
-    let round = position(&h);
-    let early = |h: &App| points(h).iter().filter(|p| p.0 >= round && p.0 < 60_000).count();
-    let before = early(&h);
-    press(&mut h, Key::ArrowDown);
-    h.run_steps(2);
-    assert!(early(&h) > before, "written after the wrap: {:?}", points(&h));
 }
