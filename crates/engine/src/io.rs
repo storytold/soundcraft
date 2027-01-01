@@ -2839,9 +2839,10 @@ fn plays_sound(
         if sounds(&mut again) {
             return Ok(true);
         }
-        // One that played this time may still be silenced further on.
+        // One that played this time may still be silenced further on. One that failed or wasn't made did not play.
         let still = again.silent_instruments(s);
-        silent.retain(|t| still.contains(t));
+        let lost = [again.failed_plugins(s), again.missing_plugins(s)].concat();
+        silent.retain(|t| still.contains(t) || lost.contains(&(*t, soundcraft_mix::INSTRUMENT_SLOT)));
     }
     if soundcraft_mix::read_failures_since(s, render.rendered(), &before) > 0 {
         return Err(EngineError::Io(format!("{stem}: a streamed source could not be read")));
