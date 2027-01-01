@@ -82,3 +82,16 @@ fn picking_window_search_in_the_palette_still_closes_it() {
     press(&mut h, Modifiers::NONE, Key::Enter);
     assert!(!h.state().ui.show_search, "picking Window › Search closes the palette, not toggles it back on");
 }
+
+/// Search opens the Insert Plugin panel. It needs no slot: it then inserts on the selected track's first free one.
+#[test]
+fn search_opens_the_insert_plugin_panel() {
+    let mut h = harness();
+    open_by_key(&mut h);
+    h.event(Event::Text("Insert Plugin".into()));
+    h.run_steps(3);
+    let rows = palette_rows(&h);
+    assert_eq!(rows.iter().filter(|name| name.starts_with("Insert Plugin")).count(), 1, "one row, the one that works: {rows:?}");
+    press(&mut h, Modifiers::NONE, Key::Enter);
+    assert!(h.state().ui.show_plugin_slot, "no row opened the panel: {rows:?}");
+}

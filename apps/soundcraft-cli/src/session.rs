@@ -1,4 +1,5 @@
 use super::args::{CmdSpec, EngineArgs, RunArgs, ScriptArgs, TimeArg};
+use super::devices::Devices;
 use super::error::{CliError, unicode};
 use super::output::print_json;
 use serde_json::{Value, json};
@@ -9,9 +10,13 @@ use std::path::{Path, PathBuf};
 /// The app's autosave folder in its settings folder.
 const AUTOSAVE: &str = "Autosave";
 
-/// Runs one command. A command only the open window can carry out (`window.plugin` or
-/// `transport.record`, say) says it needs the window, rather than that it is unknown or `{}`.
-fn execute(e: &mut Engine, id: &str, params: &Value) -> Result<Value, EngineError> {
+/// Runs one command. Those that play, record or list devices go to `devices`. One only the open
+/// window can carry out (`window.plugin`, say) says it needs the window, rather than that it is
+/// unknown or `{}`.
+fn execute(e: &mut Engine, devices: &mut Devices, id: &str, params: &Value) -> Result<Value, EngineError> {
+    if let Some(done) = devices.execute(e, id, params) {
+        return done;
+    }
     if soundcraft_engine::cmd::needs_window(id) {
         return Err(EngineError::Disabled(
             id.to_owned(),
@@ -38,7 +43,7 @@ fn warn_messages(e: &Engine, before: u64, err: &mut dyn Write) {
         outln!(err, "warning: {} earlier warnings not shown", all - kept.len());
     }
     for m in kept {
-        outln!(err, "warning: {m}");
+        let _ = err.write_all(crate::logger::line(log::Level::Warn, m).as_bytes());
     }
 }
 
@@ -141,18 +146,62 @@ fn finish(e: &mut Engine, args: &EngineArgs, out: &mut dyn Write) -> Result<(), 
     Ok(())
 }
 
-pub(crate) fn run_cmds(args: &RunArgs, settings: Option<&Path>, out: &mut dyn Write, err: &mut dyn Write) -> Result<(), CliError> {
-    let mut e = load_engine(&args.engine, settings, err)?;
-    let ran = each_cmd(&mut e, args, out, err);
-    wait_for_scan(&mut e);
-    ran?;
-    finish(&mut e, &args.engine, out)
+fn enable_recovery_after_record(e: &mut Engine, id: &str, result: &Result<Value, EngineError>) {
+    if id == "transport.record"
+        && let Ok(v) = result
+        && v["clips"].as_array().is_some_and(|c| !c.is_empty())
+    {
+        e.recovery.keeper = soundcraft_engine::recovery::Keeper::Commands;
+    }
 }
 
-fn each_cmd(e: &mut Engine, args: &RunArgs, out: &mut dyn Write, err: &mut dyn Write) -> Result<(), CliError> {
+fn with_recovery(e: &mut Engine, source: CliError) -> CliError {
+    if e.recovery.keeper != soundcraft_engine::recovery::Keeper::Commands || !e.is_dirty() {
+        return source;
+    }
+    soundcraft_engine::recovery::keep_changes(e);
+    match e.recovery.flush() {
+        Ok(Some(recovery)) => CliError::WithRecovery { source: Box::new(source), recovery },
+        Ok(None) => source,
+        Err(reason) => CliError::RecoveryFailed { source: Box::new(source), reason },
+    }
+}
+
+pub(crate) fn run_cmds(args: &RunArgs, settings: Option<&Path>, out: &mut dyn Write, err: &mut dyn Write) -> Result<(), CliError> {
+    let mut devices = super::devices::new();
+    run_cmds_with(args, settings, &mut |e, id, p| execute(e, &mut devices, id, p), out, err)
+}
+
+fn run_cmds_with(
+    args: &RunArgs,
+    settings: Option<&Path>,
+    exec: &mut dyn FnMut(&mut Engine, &str, &Value) -> Result<Value, EngineError>,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> Result<(), CliError> {
+    let mut e = load_engine(&args.engine, settings, err)?;
+    let ran = each_cmd(&mut e, args, exec, out, err);
+    wait_for_scan(&mut e);
+    if let Err(source) = ran {
+        return Err(with_recovery(&mut e, source));
+    }
+    let finished = finish(&mut e, &args.engine, out);
+    soundcraft_engine::recovery::keep_changes(&mut e);
+    finished.map_err(|source| with_recovery(&mut e, source))
+}
+
+fn each_cmd(
+    e: &mut Engine,
+    args: &RunArgs,
+    exec: &mut dyn FnMut(&mut Engine, &str, &Value) -> Result<Value, EngineError>,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> Result<(), CliError> {
     for CmdSpec { id, params } in &args.cmd {
         let before = e.messages_total();
-        let result = execute(e, id, params);
+        let result = exec(e, id, params);
+        enable_recovery_after_record(e, id, &result);
+        soundcraft_engine::recovery::keep_changes(e);
         warn_messages(e, before, err);
         match result {
             Ok(v) => outln!(out, "{id}: {v}"),
@@ -163,19 +212,42 @@ fn each_cmd(e: &mut Engine, args: &RunArgs, out: &mut dyn Write, err: &mut dyn W
 }
 
 pub(crate) fn script(args: &ScriptArgs, settings: Option<&Path>, out: &mut dyn Write, err: &mut dyn Write) -> Result<(), CliError> {
+    let mut devices = super::devices::new();
+    script_with(args, settings, &mut |e, id, p| execute(e, &mut devices, id, p), out, err)
+}
+
+fn script_with(
+    args: &ScriptArgs,
+    settings: Option<&Path>,
+    exec: &mut dyn FnMut(&mut Engine, &str, &Value) -> Result<Value, EngineError>,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> Result<(), CliError> {
     let path = &args.file;
     let text = std::fs::read_to_string(path).map_err(|source| CliError::File { path: path.clone(), source })?;
     let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
     let mut e = load_engine(&args.engine, settings, err)?;
-    let ran = each_line(&mut e, args, text, out, err);
+    let ran = each_line(&mut e, args, text, exec, out, err);
     wait_for_scan(&mut e);
-    let failed = ran?;
-    finish(&mut e, &args.engine, out)?;
-    if failed { Err(CliError::ScriptFailed) } else { Ok(()) }
+    let failed = match ran {
+        Ok(failed) => failed,
+        Err(source) => return Err(with_recovery(&mut e, source)),
+    };
+    let finished = finish(&mut e, &args.engine, out);
+    soundcraft_engine::recovery::keep_changes(&mut e);
+    finished.map_err(|source| with_recovery(&mut e, source))?;
+    if failed { Err(with_recovery(&mut e, CliError::ScriptFailed)) } else { Ok(()) }
 }
 
 /// Whether a line failed that `--keep-going` went past.
-fn each_line(e: &mut Engine, args: &ScriptArgs, text: &str, out: &mut dyn Write, err: &mut dyn Write) -> Result<bool, CliError> {
+fn each_line(
+    e: &mut Engine,
+    args: &ScriptArgs,
+    text: &str,
+    exec: &mut dyn FnMut(&mut Engine, &str, &Value) -> Result<Value, EngineError>,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> Result<bool, CliError> {
     let path = &args.file;
     let keep = args.keep_going;
     let mut failed = false;
@@ -187,7 +259,9 @@ fn each_line(e: &mut Engine, args: &ScriptArgs, text: &str, out: &mut dyn Write,
         let (id, p) = line.split_once(char::is_whitespace).unwrap_or((line, "{}"));
         let params = serde_json::from_str::<Value>(p.trim()).map_err(|source| CliError::ScriptJson { path: path.clone(), line: n + 1, source })?;
         let before = e.messages_total();
-        let result = execute(e, id, &params);
+        let result = exec(e, id, &params);
+        enable_recovery_after_record(e, id, &result);
+        soundcraft_engine::recovery::keep_changes(e);
         warn_messages(e, before, err);
         match result {
             Ok(v) => outln!(out, "{id}: {v}"),
@@ -207,6 +281,104 @@ fn each_line(e: &mut Engine, args: &ScriptArgs, text: &str, out: &mut dyn Write,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn fake_record_exec(e: &mut Engine, id: &str, p: &Value) -> Result<Value, EngineError> {
+        if id == "transport.record" {
+            if p.get("empty").and_then(Value::as_bool) == Some(true) {
+                return Ok(json!({"clips": []}));
+            }
+            e.execute("track.new", &json!({"name": "Take", "kind": "midi"}))?;
+            return Ok(json!({"clips": [1]}));
+        }
+        e.execute(id, p)
+    }
+
+    fn engine_args(save: Option<PathBuf>) -> EngineArgs {
+        EngineArgs {
+            input: None,
+            demo: false,
+            bounce: None,
+            replace: false,
+            start: None,
+            end: None,
+            save,
+            inspect: false,
+            compact: false,
+            in_place: false,
+        }
+    }
+
+    #[test]
+    fn a_failed_run_or_script_autosaves_a_recorded_take_and_names_its_folder() {
+        let root = std::env::temp_dir().join(format!("sc-cli-run-recovery-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let settings = root.join("settings");
+        let autosaves = settings.join(AUTOSAVE);
+
+        // `run` with a later failing command preserves the recorded take.
+        let args = RunArgs {
+            engine: engine_args(Some(root.join("take.scraft"))),
+            cmd: vec![
+                CmdSpec { id: "transport.record".into(), params: json!({"seconds": 1}) },
+                CmdSpec { id: "nosuch.cmd".into(), params: json!({}) },
+            ],
+        };
+        let err = run_cmds_with(&args, Some(&settings), &mut fake_record_exec, &mut Vec::new(), &mut Vec::new()).unwrap_err().to_string();
+        assert!(err.contains(&autosaves.display().to_string()), "{err}");
+        let left = soundcraft_engine::autosave::leftovers(&autosaves);
+        assert_eq!(left.len(), 1);
+        let mut back = Engine::default();
+        soundcraft_engine::autosave::recover(&mut back, &left[0]).unwrap();
+        assert_eq!(back.session().tracks[0].name, "Take");
+
+        // `script` without --keep-going preserves the recorded take too.
+        let _ = std::fs::remove_dir_all(&autosaves);
+        let script_path = root.join("take.script");
+        std::fs::write(&script_path, "transport.record {\"seconds\": 1}\nnosuch.cmd {}\n").unwrap();
+        let sargs = ScriptArgs { file: script_path, keep_going: false, engine: engine_args(None) };
+        let err = script_with(&sargs, Some(&settings), &mut fake_record_exec, &mut Vec::new(), &mut Vec::new()).unwrap_err().to_string();
+        assert!(err.contains(&autosaves.display().to_string()), "{err}");
+        assert_eq!(soundcraft_engine::autosave::leftovers(&autosaves).len(), 1);
+
+        // Saved before a later command fails: clean, no recovery copy or recovery text.
+        let _ = std::fs::remove_dir_all(&autosaves);
+        let saved = root.join("saved.scraft");
+        let args = RunArgs {
+            engine: engine_args(None),
+            cmd: vec![
+                CmdSpec { id: "transport.record".into(), params: json!({"seconds": 1}) },
+                CmdSpec { id: "session.save".into(), params: json!({"path": saved}) },
+                CmdSpec { id: "nosuch.cmd".into(), params: json!({}) },
+            ],
+        };
+        let err = run_cmds_with(&args, Some(&settings), &mut fake_record_exec, &mut Vec::new(), &mut Vec::new()).unwrap_err().to_string();
+        assert!(!err.contains("autosaved"), "{err}");
+        assert!(soundcraft_engine::autosave::leftovers(&autosaves).is_empty());
+
+        // No settings folder: reports that the recorded take could not be autosaved.
+        let args = RunArgs {
+            engine: engine_args(None),
+            cmd: vec![
+                CmdSpec { id: "transport.record".into(), params: json!({"seconds": 1}) },
+                CmdSpec { id: "nosuch.cmd".into(), params: json!({}) },
+            ],
+        };
+        let err = run_cmds_with(&args, None, &mut fake_record_exec, &mut Vec::new(), &mut Vec::new()).unwrap_err().to_string();
+        assert!(err.contains("could not be autosaved"), "{err}");
+
+        // Record that produced no clips does not turn on recovery.
+        let args = RunArgs {
+            engine: engine_args(None),
+            cmd: vec![
+                CmdSpec { id: "transport.record".into(), params: json!({"seconds": 1, "empty": true}) },
+                CmdSpec { id: "nosuch.cmd".into(), params: json!({}) },
+            ],
+        };
+        let err = run_cmds_with(&args, Some(&settings), &mut fake_record_exec, &mut Vec::new(), &mut Vec::new()).unwrap_err().to_string();
+        assert!(!err.contains("autosaved"), "{err}");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn plugin_marks_stay_in_memory_without_preferences_or_for_nightly() {

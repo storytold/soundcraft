@@ -75,7 +75,7 @@ fn volume_popup() -> App {
         app.run("view.edit_io", json!({})).unwrap();
         app.run("track.height", json!({"tracks": ["Kick"], "height": "medium"})).unwrap();
     });
-    h.get_by_label_contains("Kick volume").click();
+    h.get_by_label_contains("Kick volume").click_accesskit();
     h.run_steps(3);
     h
 }
