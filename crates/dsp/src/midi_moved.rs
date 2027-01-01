@@ -34,6 +34,12 @@ impl MidiMoved {
         }
     }
 
+    /// The plugin gets a SysEx message. One can hold a whole patch, so it can move any parameter.
+    pub fn sysex(&mut self) {
+        self.played = true;
+        self.moved.fill(true);
+    }
+
     /// A controller drives the parameter at `index`, and no other.
     pub fn drive(&mut self, index: usize) {
         self.played = true;

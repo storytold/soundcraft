@@ -1075,6 +1075,16 @@ impl IAudioProcessorTrait for Synth {
                     }
                 } else if e.r#type == Event_::EventTypes_::kPolyPressureEvent as u16 {
                     level = unsafe { e.__field0.polyPressure.pressure };
+                } else if e.r#type == Event_::EventTypes_::kDataEvent as u16 {
+                    // The level that the test's own message gives.
+                    // SAFETY: `type` says that the union holds a `DataEvent`.
+                    let data = unsafe { e.__field0.data };
+                    assert_eq!(data.r#type, DataEvent_::DataTypes_::kMidiSysEx as u32);
+                    // SAFETY: the host keeps `size` bytes readable at `bytes` during `process`.
+                    let message = unsafe { std::slice::from_raw_parts(data.bytes, data.size as usize) };
+                    if let [0xF0, 0x7D, value, 0xF7] = message {
+                        level = f32::from(*value) / 127.0;
+                    }
                 }
             }
             while let Some((_, id, value)) = points.next_if(|&(at, _, _)| at == i) {

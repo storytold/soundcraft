@@ -3,7 +3,7 @@
 use crate::ffi::{EVENT_CAP, Event, GuiLink, Hosted, Instance, NotePort, PortBuffers, ProcessInput};
 use clap_sys::ext::note_ports::{CLAP_NOTE_DIALECT_CLAP, CLAP_NOTE_DIALECT_MIDI};
 use soundcraft_dsp::plugin_activity::{Action, note};
-use soundcraft_dsp::{MidiMoved, ParamAdmission, Plugin, PluginEditor, PluginInfo, Transport};
+use soundcraft_dsp::{MidiMoved, ParamAdmission, Plugin, PluginEditor, PluginInfo, SysExQueue, Transport};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
@@ -51,6 +51,8 @@ pub struct ClapPlugin {
     /// A parameter value did not reach the plugin: the queue was full, or it failed to process.
     param_lost: bool,
     event_order: Vec<(u32, usize)>,
+    /// The bytes of the SysEx messages in `queue`.
+    sysex: SysExQueue,
     inputs: PortBuffers,
     outputs: PortBuffers,
     in_main: Option<usize>,
@@ -99,6 +101,7 @@ impl ClapPlugin {
             queue: Vec::with_capacity(EVENT_CAP),
             param_lost: false,
             event_order: vec![(0, 0); EVENT_CAP],
+            sysex: SysExQueue::default(),
             inputs: PortBuffers::new(&[], 0),
             outputs: PortBuffers::new(&[], 0),
             in_main: None,
@@ -162,6 +165,13 @@ impl ClapPlugin {
         let param = matches!(e, Event::Param { .. });
         if !push_event(&mut self.queue, e, false) {
             self.param_lost |= param;
+        }
+    }
+
+    /// Makes room for new SysEx messages once none waits.
+    fn clear_sysex(&mut self) {
+        if !self.queue.iter().any(|e| matches!(e, Event::SysEx { .. })) {
+            self.sysex.clear();
         }
     }
 }
@@ -451,7 +461,7 @@ impl Plugin for ClapPlugin {
         // voices, but some plugins' doesn't (Surge XT's), and they would sound on with nothing
         // left to release them (#1464).
         soundcraft_dsp::sort_timed_events(&mut self.queue, &mut self.event_order, Event::time);
-        release_on_reset(&mut self.queue, &self.held, self.notes);
+        self.all_notes_off();
     }
 
     fn set_param(&mut self, id: &str, value: f32) -> bool {
@@ -551,6 +561,7 @@ impl Plugin for ClapPlugin {
                     inputs: &mut self.inputs,
                     outputs: &mut self.outputs,
                     events,
+                    sysex: &self.sysex,
                     offset,
                     transport: self.transport.as_ref(),
                 },
@@ -567,6 +578,7 @@ impl Plugin for ClapPlugin {
             }
             start += n;
         }
+        self.clear_sysex();
     }
 
     fn latency(&self) -> usize {
@@ -652,8 +664,20 @@ impl Plugin for ClapPlugin {
         }
     }
 
+    fn sysex(&mut self, offset: usize, message: &mut dyn Iterator<Item = &[u8]>) {
+        // As a note-on, it is dropped while the plugin is off.
+        if self.midi_in
+            && !self.inst.is_off()
+            && let Some(message) = self.sysex.push(message)
+        {
+            self.push(Event::SysEx { time: u32::try_from(offset).unwrap_or(u32::MAX), message });
+            self.midi_moved.sysex();
+        }
+    }
+
     fn all_notes_off(&mut self) {
         release_on_reset(&mut self.queue, &self.held, self.notes);
+        self.clear_sysex();
     }
 
     fn load_state(&mut self, data: &[u8]) -> bool {
@@ -750,6 +774,18 @@ impl PluginEditor for ClapEditor {
 
     fn set_aside(&mut self, aside: bool) {
         self.link.set_aside(aside);
+    }
+
+    fn dock(&mut self, dock: Option<&soundcraft_dsp::Dock>) {
+        self.link.dock(dock);
+    }
+
+    fn docked(&self) -> Option<soundcraft_dsp::Docked> {
+        self.link.docked()
+    }
+
+    fn resize_docked(&mut self, width: u32, height: u32) {
+        self.link.resize_docked(width, height);
     }
 
     fn service_window(&mut self) {

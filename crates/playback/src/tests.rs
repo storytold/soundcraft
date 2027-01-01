@@ -404,6 +404,7 @@ pub(crate) fn spike_session(spike_at: usize) -> (Arc<Shared>, AudioState, Sender
         audition: Default::default(),
         preview: Default::default(),
         unplayable: Default::default(),
+        held: Default::default(),
     });
     let (tx, rx) = channel();
     let st = AudioState::new(rx, Arc::clone(&shared), Arc::new(s), 48_000.0, channel().0);
@@ -703,6 +704,7 @@ fn tone_session() -> (Arc<Shared>, AudioState, Sender<Cmd>) {
         audition: Default::default(),
         preview: Default::default(),
         unplayable: Default::default(),
+        held: Default::default(),
     });
     let (tx, rx) = channel();
     let st = AudioState::new(rx, Arc::clone(&shared), Arc::new(s), 48_000.0, channel().0);
@@ -947,6 +949,7 @@ fn a_block_that_panics_goes_silent_and_is_reported_once() {
         audition: Default::default(),
         preview: Default::default(),
         unplayable: Default::default(),
+        held: Default::default(),
     };
     let fault = Fault::default();
     let mut out = [0.5f32; 8];
@@ -1248,6 +1251,7 @@ fn audio_state_plays_and_stops_at_end() {
         audition: Default::default(),
         preview: Default::default(),
         unplayable: Default::default(),
+        held: Default::default(),
     });
     let (tx, rx) = channel();
     let mut st = AudioState::new(rx, Arc::clone(&shared), s, 48_000.0, channel().0);
@@ -1274,6 +1278,7 @@ fn short_device_callbacks_render_short_mix_blocks() {
         audition: Default::default(),
         preview: Default::default(),
         unplayable: Default::default(),
+        held: Default::default(),
     });
     let (tx, rx) = channel();
     let mut st = AudioState::new(rx, Arc::clone(&shared), s, 48_000.0, channel().0);
@@ -1321,6 +1326,7 @@ fn audio_output_state_with(
         audition: Default::default(),
         preview: Default::default(),
         unplayable: Default::default(),
+        held: Default::default(),
     });
     let (tx, rx) = channel();
     let st = AudioState::new(rx, shared, Arc::new(s), 48_000.0, channel().0);
@@ -2073,6 +2079,7 @@ fn surround_main_maps_to_device_channels_or_folds_down() {
         audition: Default::default(),
         preview: Default::default(),
         unplayable: Default::default(),
+        held: Default::default(),
     });
     let (tx, rx) = channel();
     let mut st = AudioState::new(rx, Arc::clone(&shared), Arc::clone(&s), 48_000.0, channel().0);
@@ -2114,6 +2121,7 @@ fn instances_arrive_with_the_session_and_leave_through_the_return_channel() {
         audition: Default::default(),
         preview: Default::default(),
         unplayable: Default::default(),
+        held: Default::default(),
     });
     let (tx, rx) = channel();
     let (gtx, grx) = channel();
@@ -2446,6 +2454,7 @@ fn the_audio_state_comes_back_even_when_the_callback_is_released_late_on_another
         audition: Default::default(),
         preview: Default::default(),
         unplayable: Default::default(),
+        held: Default::default(),
     });
     let session = Arc::new(Session::new("t", soundcraft_time::SampleRate::new(48_000).unwrap()));
     let st = AudioState::new(channel().1, shared, session, 48_000.0, channel().0);
@@ -2478,6 +2487,7 @@ fn sessions_stop_going_out_once_the_audio_state_has_come_back_but_removed_editor
             audition: Default::default(),
             preview: Default::default(),
             unplayable: Default::default(),
+            held: Default::default(),
         })
     };
     let (tx, rx) = channel();
@@ -2559,6 +2569,7 @@ fn dropping_the_player_closes_its_editors_on_the_dropping_thread() {
         audition: Default::default(),
         preview: Default::default(),
         unplayable: Default::default(),
+        held: Default::default(),
     });
     let (tx, rx) = channel();
     let (gtx, grx) = channel();
@@ -3359,6 +3370,7 @@ fn the_silent_clock_hands_its_audio_state_back_when_stopped() {
         audition: Default::default(),
         preview: Default::default(),
         unplayable: Default::default(),
+        held: Default::default(),
     });
     let (tx, rx) = channel();
     let (gtx, grx) = channel();
@@ -3976,6 +3988,7 @@ fn replaced_sessions_are_freed_on_the_ui_thread() {
         audition: Default::default(),
         preview: Default::default(),
         unplayable: Default::default(),
+        held: Default::default(),
     });
     let (tx, rx) = channel();
     let (gtx, grx) = channel();
@@ -4013,6 +4026,7 @@ fn looping_wraps() {
         audition: Default::default(),
         preview: Default::default(),
         unplayable: Default::default(),
+        held: Default::default(),
     });
     let (tx, rx) = channel();
     let mut st = AudioState::new(rx, Arc::clone(&shared), s, 48_000.0, channel().0);
@@ -4042,6 +4056,7 @@ fn playing_from_before_a_loop_reaches_its_end_then_stays_inside_it() {
         audition: Default::default(),
         preview: Default::default(),
         unplayable: Default::default(),
+        held: Default::default(),
     });
     let (tx, rx) = channel();
     let mut st = AudioState::new(rx, Arc::clone(&shared), s, 48_000.0, channel().0);
@@ -4090,6 +4105,7 @@ fn locate_while_playing_drops_the_old_position_audio() {
             audition: Default::default(),
             preview: Default::default(),
             unplayable: Default::default(),
+            held: Default::default(),
         });
         let (tx, rx) = channel();
         let mut st = AudioState::new(rx, Arc::clone(&shared), Arc::new(s), 48_000.0, channel().0);
@@ -4140,6 +4156,7 @@ fn play_again_from_the_start_hears_nothing_of_the_last_pass() {
             audition: Default::default(),
             preview: Default::default(),
             unplayable: Default::default(),
+            held: Default::default(),
         });
         let (tx, rx) = channel();
         let mut st = AudioState::new(rx, Arc::clone(&shared), Arc::new(s), 48_000.0, channel().0);
@@ -4435,6 +4452,7 @@ fn only_input_monitored_tracks_are_heard_and_metered_after_playback_stops() {
         audition: Default::default(),
         preview: Default::default(),
         unplayable: Default::default(),
+        held: Default::default(),
     });
     let (tx, rx) = channel();
     let mut st = AudioState::new(rx, Arc::clone(&shared), Arc::new(s), 48_000.0, channel().0);
@@ -4483,6 +4501,7 @@ fn the_armed_input_option_keeps_a_stopped_armed_track_heard() {
         audition: Default::default(),
         preview: Default::default(),
         unplayable: Default::default(),
+        held: Default::default(),
     });
     let (tx, rx) = channel();
     let mut st = AudioState::new(rx, Arc::clone(&shared), Arc::new(s), 48_000.0, channel().0);
@@ -4530,6 +4549,7 @@ fn monitoring_turned_off_while_stopped_does_not_replay_rendered_input() {
         audition: Default::default(),
         preview: Default::default(),
         unplayable: Default::default(),
+        held: Default::default(),
     });
     let (tx, rx) = channel();
     let mut st = AudioState::new(rx, Arc::clone(&shared), Arc::new(s), 48_000.0, channel().0);
@@ -4570,6 +4590,7 @@ fn monitoring_turned_on_while_stopped_starts_with_the_newest_input() {
         audition: Default::default(),
         preview: Default::default(),
         unplayable: Default::default(),
+        held: Default::default(),
     });
     let (tx, rx) = channel();
     let mut st = AudioState::new(rx, Arc::clone(&shared), Arc::new(s), 48_000.0, channel().0);
@@ -4609,6 +4630,7 @@ fn monitor_session(session_rate: u32, device_rate: u32) -> (AudioState, Sender<C
         audition: Default::default(),
         preview: Default::default(),
         unplayable: Default::default(),
+        held: Default::default(),
     });
     let (tx, rx) = channel();
     let st = AudioState::new(rx, shared, Arc::new(s.clone()), f64::from(device_rate), channel().0);
@@ -4955,6 +4977,7 @@ fn keyboard_session() -> (AudioState, Sender<Cmd>, Arc<midi::MidiFeed>, soundcra
         audition: Default::default(),
         preview: Default::default(),
         unplayable: Default::default(),
+        held: Default::default(),
     });
     let (tx, rx) = channel();
     let st = AudioState::new(rx, shared, Arc::new(s.clone()), 48_000.0, channel().0);
@@ -4993,6 +5016,7 @@ fn a_punch_reaches_the_mix_and_ends_with_its_pass() {
         audition: Default::default(),
         preview: Default::default(),
         unplayable: Default::default(),
+        held: Default::default(),
     });
     let (tx, rx) = channel();
     let mut st = AudioState::new(rx, Arc::clone(&shared), Arc::new(s), 48_000.0, channel().0);
@@ -5830,6 +5854,34 @@ fn lost_midi_input_is_written_into_the_take() {
     assert!(feed.dropped() > 0);
 }
 
+/// The MIDI Keyboard window closing during a pass is written into the take as the close; a drop
+/// from a full queue on its port before that stays a loss.
+#[test]
+fn the_keyboard_window_closing_and_its_queue_overflowing_are_told_apart_in_the_take() {
+    let (mut st, tx, feed, ..) = keyboard_session();
+    feed.set_keyboard_open(true);
+    let kb = feed.ports().assign(midi::KEYBOARD_PORT);
+    tx.send(Cmd::Recording(true, 0)).unwrap();
+    tx.send(Cmd::Play { id: 0, from: 0, end: None, looped: None }).unwrap();
+    feed.receive(kb, &[0x90, 60, 100]);
+    heard(&mut st, 2);
+    // The window's queue overflows: a loss.
+    for _ in 0..midi::INCOMING {
+        feed.receive(kb, &[0xB0, 1, 0]);
+    }
+    feed.receive(kb, &[0x90, 61, 100]);
+    heard(&mut st, 2);
+    // The window closes: the close.
+    feed.receive(kb, &[0x90, 62, 100]);
+    heard(&mut st, 2);
+    feed.set_keyboard_open(false);
+    heard(&mut st, 2);
+    let mut rec = Vec::new();
+    feed.take_recorded(&mut rec);
+    let marks: Vec<u8> = rec.iter().filter(|e| e.is_lost() && e.port == kb).map(|e| e.data1).collect();
+    assert_eq!(marks, [0, midi::RecordedMidi::WINDOW_CLOSED], "the overflow is a loss, the close is the close");
+}
+
 #[test]
 fn live_midi_keeps_its_order_and_its_time_at_another_device_rate() {
     // The device runs at 96 kHz, the session at 48 kHz: a callback of 1024 device frames is 512
@@ -5849,6 +5901,7 @@ fn live_midi_keeps_its_order_and_its_time_at_another_device_rate() {
         audition: Default::default(),
         preview: Default::default(),
         unplayable: Default::default(),
+        held: Default::default(),
     });
     let (tx2, rx) = channel();
     drop(tx);
@@ -6019,6 +6072,7 @@ fn the_age_of_a_midi_event_is_counted_at_the_transport_speed() {
         audition: Default::default(),
         preview: Default::default(),
         unplayable: Default::default(),
+        held: Default::default(),
     });
     let (tx, rx) = channel();
     let mut st = AudioState::new(rx, shared, Arc::new(s), 48_000.0, channel().0);
@@ -8056,6 +8110,7 @@ fn a_disarmed_frozen_track_is_read_once_the_audio_thread_has_it() {
         audition: Default::default(),
         preview: Default::default(),
         unplayable: Default::default(),
+        held: Default::default(),
     });
     let mut audio = AudioState::new(rx, shared, Arc::new(Session::default()), 48_000.0, channel().0);
     let mut out = vec![0.0f32; 2 * 512];
@@ -8954,6 +9009,7 @@ pub(super) fn test_shared() -> Arc<Shared> {
         audition: Default::default(),
         preview: Default::default(),
         unplayable: Default::default(),
+        held: Default::default(),
     })
 }
 

@@ -17,7 +17,7 @@ When you close a gap, delete its entry (or shrink it) in the same PR, and bump t
 |---|---|---|---|---:|
 | G-01 | **Alpha blocker.** Output routing to named paths within the main mix's width on every system, and to every interface output on Core Audio, on a directly chosen ALSA interface, and on WASAPI through further output devices; no input mapping or duplex low-latency path (device, rate and buffer choice done; ASIO opt-in) | Hardware | [hardware-parity.md](hardware-parity.md) | 15–25 |
 | G-02 | **Alpha blocker.** MIDI devices: virtual input tested; physical record/playback checks on current macOS and Windows builds remain; tracks play to external MIDI ports (checked on macOS with a hardware synth, and on Windows with virtual ports and a TASCAM Model 12 over USB). No thru to gear, clock or loop/merge recording | Hardware / MIDI | [hardware-parity.md](hardware-parity.md) | 8–15 |
-| G-03 | **Alpha blocker.** Session exchange remains incomplete (AAF import of external WAV, linked MXF and embedded PCM; OMF import of embedded PCM; a first AAF export, not yet tried in another DAW; no OMF export or `.ptx`) | File formats | [file-format-parity.md](file-format-parity.md) | 50–90 |
+| G-03 | **Alpha blocker.** AAF import supports linked PCM WAV and AIFF files, mono OP-Atom MXF and embedded packed PCM on one track. AAF export awaits testing in another DAW. OMF import supports embedded PCM. OMF export and `.ptx` remain open. | File formats | [file-format-parity.md](file-format-parity.md) | 50–90 |
 | G-04 | Open correctness bugs in features counted as done (~25 issues) | Stability | this file | 25–40 |
 | G-05 | Embedded CLAP editors missing on macOS | Ecosystem | [plugin-parity.md](plugin-parity.md) | 4–9 |
 | G-06 | Short sources, and long ones that can't play as they are when linked, copied into a Media Folder, part of a movie, or imported by command into a session never saved, decoded whole into RAM (recording to disk is done: #84, #888; long files play from disk) | Performance | [hardware-parity.md](hardware-parity.md) | 15–25 |
@@ -251,6 +251,8 @@ When you close a gap, delete its entry (or shrink it) in the same PR, and bump t
   mono/stereo PCM WAV media. It creates editable clips with source handles, relink and absolute or
   relative timecode mapping. The reader bounds cached property data to 128 MiB and rejects duplicate
   local references before expanding objects.
+- Linked mono or stereo PCM AIFF files retain clip positions, source offsets and handles (#2470).
+  SoundCraft checks the file header even when the extension is missing or misleading.
 - **Done (2026-12-08):** AAF export (`file.export_aaf`) of audio tracks, clips, clip gain, fades,
   crossfades and markers, with mono audio as WAV files beside the AAF or embedded in it. It names
   what did not carry over, by track, clip, group and marker (up to 50 names for each reason). Left
@@ -275,17 +277,19 @@ When you close a gap, delete its entry (or shrink it) in the same PR, and bump t
   the audio folder's. With ordinary inherited permissions they agree; an audio folder that already
   exists with permissions of its own passes those to the new WAV files, without a note.
   Checked by reading the files back with craft-aaf. Third-party DAW verification remains open.
-- Embedded packed PCM turnovers can be previewed from disk and imported by track. The session
+- A track can combine embedded packed PCM with linked WAV, AIFF and mono OP-Atom MXF recordings (#2599).
+  You can preview the AAF from disk and import selected tracks. The session
   copies each referenced source with all available handles, and brings in static clip gain, gain lines,
   transitions as fades (linear when the file names that curve, otherwise equal-power) and markers.
 - OMF 2.0 files with embedded PCM (up to 1 GiB, 16 MiB of audio per source) go through the same import (#1503).
 - Edits of mono OP-Atom MXF recordings are linked by file package (#1946). The recording is found in
   the chosen media folder or the Media Folders. One that isn't there keeps its edits and comes online later.
-- Songs whose files have several sample rates come in: WAVs and embedded audio at another rate than
-  the song are converted and named in the notes. Left out with their edits, and named: a linked WAV too
-  long to convert in memory (about 93 minutes in a 48 kHz song) or at a rate SoundCraft doesn't support,
-  and an MXF recording at another rate.
-- **Missing:** for AAFs with external media, clip gain, fades, transitions, markers and split channels
+- SoundCraft converts linked WAV and AIFF files and embedded audio to the song's sample rate.
+  The notes list conversions and name any files skipped along with their edits. SoundCraft skips
+  linked WAV and AIFF files at unsupported rates or too long to convert in memory (about 93 minutes
+  in a 48 kHz song). It also skips MXF recordings at a different rate.
+- A linked WAV may be an RF64 or BW64 file, and larger than 4 GiB. A long one at the song's rate plays from disk.
+- **Missing:** for AAFs with only external media, clip gain, fades, transitions, markers and split channels
   (one channel of a stereo file); for embedded media, compressed essence, nested compositions with
   more than one edit or with gaps, and marker colors; transition curves other than linear and
   equal-power, plugin and pan automation, mixer settings and automation in AAF export; OMF import of external media files and OMF export; opening or saving `.ptx`/`.ptf`; Media

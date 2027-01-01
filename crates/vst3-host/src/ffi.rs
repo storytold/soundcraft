@@ -59,7 +59,7 @@ pub(crate) use process::{BusBuffers, NoteEvent};
 #[cfg(test)]
 pub(crate) use process::{EventList, MemoryStream, ParamChanges};
 #[cfg(windows)]
-pub(crate) use window::hide_thread_windows;
+pub(crate) use window::{hide_thread_windows, install_key_hook};
 
 /// Most classes one factory may report (hostile-input cap).
 const MAX_CLASSES: i32 = 1024;
@@ -541,7 +541,7 @@ mod tests {
             assert_ne!(q.getPoint(0, std::ptr::null_mut(), &mut v), sb::kResultOk);
         }
         let el = EventList::new(1);
-        let mut e = NoteEvent::On { channel: 9, time: 5, key: 60, velocity: 1.0 }.to_raw(2);
+        let mut e = NoteEvent::On { channel: 9, time: 5, key: 60, velocity: 1.0 }.to_raw(&soundcraft_dsp::SysExQueue::default(), 2);
         // SAFETY: as above.
         unsafe {
             assert_eq!(el.addEvent(&mut e), sb::kResultOk);

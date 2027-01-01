@@ -10,7 +10,7 @@ use crate::edit as ops;
 use crate::{Clipboard, Engine, Result, ZoomMode, cmd};
 use serde_json::{Value, json};
 use soundcraft_dsp::follow::part;
-use soundcraft_model::{Clip, ClipContent, ClipId, EditMode, Fade, FadeShape, Session, Tool, TrackId, TrackKind};
+use soundcraft_model::{Clip, ClipContent, ClipId, EditMode, EditState, Fade, FadeShape, Session, Tool, TrackId, TrackKind};
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
@@ -81,6 +81,8 @@ pub fn specs() -> Vec<CommandSpec> {
         ),
         cmd!(noundo "edit.select_all", "Select All", ["Edit"], Some("Cmd+A"), "{}", always, select_all),
         cmd!(noundo "edit.select", "Set Edit Selection", [], None, "{tracks?: [id|name], start?, end?, clips?: [id], sources?: [id] (Clip List files), exact?: bool (ignore edit groups, and with start, clips don't change the tracks and the range to their own), add?: bool (keep the selected clips as they are; only `clips` follow their edit groups), timeline?: bool (start and end set the timeline selection, and the edit selection only while they are linked), keep_clips?: bool (keep clips, files and tracks when setting the range)}", always, select),
+        cmd!(noundo "edit.left_locator_at_playhead", "Set Left Locator at Playhead", [], None, "{} — moves the left locator (L) to the playhead", always, |e, _| locator_at_playhead(e, false)),
+        cmd!(noundo "edit.right_locator_at_playhead", "Set Right Locator at Playhead", [], None, "{} — moves the right locator (R) to the playhead", always, |e, _| locator_at_playhead(e, true)),
         cmd!(noundo "edit.select_none", "Deselect All", [], None, "{}", always, |e, _| {
             let s = e.session_mut();
             s.edit.selected_tracks.clear();
@@ -1061,6 +1063,42 @@ pub(super) fn select(e: &mut Engine, p: &Value) -> Result<Value> {
         e.session_mut().edit = ed;
     }
     Ok(out)
+}
+
+/// `EditState::values` keys of the left and right locators, in samples.
+const LEFT_LOCATOR: &str = "locator.left";
+const RIGHT_LOCATOR: &str = "locator.right";
+
+/// The left and right locators (L, R): two session-wide positions of their own, saved with the
+/// session, which neither the edit selection, the timeline selection nor their link moves. L may
+/// lie after R. Both are at 0 until set.
+pub fn locators(edit: &EditState) -> (Samples, Samples) {
+    let at = |id| soundcraft_time::to_samples(edit.value(id, 0.0)).max(0);
+    (at(LEFT_LOCATOR), at(RIGHT_LOCATOR))
+}
+
+/// The stored values of L and R as they are, absent until set (which [`locators`] reads as 0).
+pub fn locator_values(edit: &EditState) -> [Option<f64>; 2] {
+    [LEFT_LOCATOR, RIGHT_LOCATOR].map(|id| edit.values.get(id).copied())
+}
+
+pub(crate) fn set_locator_values(edit: &mut EditState, values: [Option<f64>; 2]) {
+    for (id, v) in [LEFT_LOCATOR, RIGHT_LOCATOR].into_iter().zip(values) {
+        match v {
+            Some(v) => edit.values.insert(id.into(), v),
+            None => edit.values.remove(id),
+        };
+    }
+}
+
+/// Moves the left locator (or the `right` one) to the playhead: the play position while playing, where
+/// Play starts while stopped ([`crate::playback_range`]). Only that locator moves.
+fn locator_at_playhead(e: &mut Engine, right: bool) -> Result<Value> {
+    let at = if e.transport.playing { e.transport.position } else { crate::playback_range(e.session()).start }.max(0);
+    let edit = &mut e.session_mut().edit;
+    edit.values.insert((if right { RIGHT_LOCATOR } else { LEFT_LOCATOR }).into(), at as f64);
+    let (left, right) = locators(edit);
+    Ok(json!({"left": left, "right": right}))
 }
 
 fn shift_selection(e: &mut Engine, dir: i64) -> Result<Value> {
