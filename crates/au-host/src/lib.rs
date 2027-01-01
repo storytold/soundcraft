@@ -41,7 +41,7 @@
 //! without a view has no editor (the host shows its generic controls). An Objective-C exception
 //! thrown by a view aborts the process, like a crash inside any hosted plugin.
 //!
-//! Not hosted yet: AUv3 view controllers (such a unit has the generic controls), sidechain/extra
+//! Not hosted yet: AUv3 view controllers (such a unit loads without an editor), sidechain/extra
 //! buses, and parameters outside the global scope.
 //!
 //! Off macOS (and on `wasm32`) the crate compiles to stubs: scans are empty and nothing can be
