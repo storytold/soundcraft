@@ -61,6 +61,63 @@ fn video_only_consolidate_explains_the_zero_result_without_an_edit() {
     assert_eq!(app.engine.undo_history(), headless.undo_history());
 }
 
+/// Separate leaves time- and edit-locked clips whole; the status line and its live region say how many it
+/// left and how to cut them, also when it cut other clips, and say nothing when none was locked.
+#[test]
+fn separate_says_how_many_locked_clips_it_left_whole() {
+    use soundcraft_model::{ChannelFormat, Clip, SourceId, TrackKind};
+    let session = |locks: &[(bool, bool)]| {
+        let mut s = soundcraft_model::Session::default();
+        let mut tracks = Vec::new();
+        for &(time, edit) in locks {
+            let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+            let mut c = Clip::audio(s.new_clip_id(), "c", SourceId(1), 0, 0, 48_000);
+            (c.time_locked, c.edit_locked) = (time, edit);
+            s.track_mut(t).and_then(soundcraft_model::Track::playlist_mut).unwrap().clips.push(c);
+            tracks.push(t);
+        }
+        s.edit.selected_tracks = tracks;
+        s.edit.selection = soundcraft_time::Range::point(24_000);
+        SoundApp::new(soundcraft_engine::Engine::new(s), None, Services::default())
+    };
+    let one = "Separate left 1 locked clip whole: unlock it first to cut it.";
+    for (locks, want) in [
+        (&[(true, false)][..], one),
+        (&[(false, true)][..], one),
+        (&[(true, true)][..], one),
+        (&[(true, false), (false, true), (false, false)][..], "Separate left 2 locked clips whole: unlock them first to cut them."),
+    ] {
+        let mut app = session(locks);
+        let r = app.run("edit.separate", json!({})).unwrap();
+        assert_eq!(r["separated"], u64::from(locks.contains(&(false, false))), "{locks:?}");
+        assert_eq!(app.ui.status, want, "{locks:?}");
+        assert_eq!(app.ui.announcement, app.ui.status, "{locks:?}");
+    }
+    // Separate On Grid: grid lines every quarter second inside the locked clip, which counts once.
+    let mut app = session(&[(true, false)]);
+    app.engine.session_mut().edit.selection = soundcraft_time::Range::new(0, 48_000);
+    app.run("view.grid", json!({"value": {"samples": 12_000}, "follow_main": false})).unwrap();
+    app.run("edit.separate_on_grid", json!({})).unwrap();
+    assert_eq!(app.ui.status, one);
+    let mut app = session(&[(false, false)]);
+    app.run("edit.separate", json!({})).unwrap();
+    assert!(app.ui.status.is_empty(), "no locked clip, no message: {}", app.ui.status);
+    // Unlocked and separated again, the clip is cut and the old message goes.
+    let mut app = session(&[(true, false)]);
+    app.run("edit.separate", json!({})).unwrap();
+    assert_eq!(app.ui.status, one);
+    let clip = app.engine.session().tracks[0].clips()[0].id;
+    app.run("clip.time_lock", json!({"clips": [clip.0]})).unwrap();
+    assert_eq!(app.run("edit.separate", json!({})).unwrap()["separated"], 1);
+    assert!(app.ui.status.is_empty(), "the message no longer holds: {}", app.ui.status);
+    // A session switch clears it too.
+    let mut app = session(&[(false, true)]);
+    app.run("edit.separate", json!({})).unwrap();
+    assert_eq!(app.ui.status, one);
+    app.run("session.new", json!({"name": "Next", "sample_rate": 48_000})).unwrap();
+    assert_ne!(app.ui.status, one, "a new session drops the old session's message");
+}
+
 /// The status line says how many of the tracks have no send for the volume's curve, and screen readers hear it. When all
 /// have one, it says nothing, not even what an earlier copy left out, and leaves an unrelated message alone.
 #[test]
@@ -989,7 +1046,7 @@ fn plugin_states_read_during_a_drag_keep_it_one_undo_step() {
         // What a plugin editor reports each frame of a drag, and the state the plugin marked dirty.
         let gain = -10.0 + f32::from(frame) / 10.0;
         app.engine.execute_merged("mix.insert_param", &json!({"track": kick.0, "slot": 0, "param": "gain", "value": gain}), "param:drag").unwrap();
-        app.store_plugin_states(vec![(kick, 0, vec![frame, 1])]);
+        let _ = app.store_plugin_states(vec![(kick, 0, vec![frame, 1])]);
     }
     assert_eq!(app.engine.undo_history().len(), steps + 1);
     assert_eq!(app.engine.session().track(kick).unwrap().mixer.inserts[0].as_ref().unwrap().state_bytes(), Some(vec![59, 1]));
@@ -6257,6 +6314,59 @@ fn a_press_in_the_separate_mix_window_ends_a_turn_in_a_plugins() {
         app.engine.execute_merged("mix.pan", &json!({"track": snare.0, "pan": 0.5}), "pan").unwrap();
         assert_eq!(app.engine.undo_history().len(), before + steps, "pressed: {pressed}");
     }
+}
+
+/// Space plays from a plugin's window with the plugin's own editor in it while a button of its rows has the keyboard,
+/// as the pin does when the window opens (#2689). The button doesn't take it as a press.
+#[test]
+fn space_plays_from_a_button_over_a_plugins_own_editor() {
+    use egui::{Event, Key, Modifiers, RawInput, Rect, vec2};
+    use std::cell::{Cell, RefCell};
+    thread_local! {
+        static KEY: RefCell<Option<Key>> = const { RefCell::new(None) };
+        static FOCUSED: Cell<bool> = const { Cell::new(false) };
+    }
+    fn render(ctx: &egui::Context, mut viewport: egui::ImmediateViewport<'_>) {
+        let key = KEY.take();
+        let press = |pressed| key.map(|key| Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE });
+        let raw = RawInput {
+            viewport_id: viewport.ids.this,
+            viewports: [(viewport.ids.this, egui::ViewportInfo::default())].into_iter().collect(),
+            screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(560.0, 360.0))),
+            events: [press(true), press(false)].into_iter().flatten().collect(),
+            ..Default::default()
+        };
+        ctx.run_ui(raw, |ui| {
+            if !FOCUSED.get() {
+                ui.memory_mut(|m| m.move_focus(egui::FocusDirection::Next));
+            }
+            (viewport.viewport_ui_cb)(ui);
+            FOCUSED.set(ui.memory(|m| m.focused()).is_some());
+        })
+        .textures_delta
+        .clear();
+    }
+    let ctx = egui::Context::default();
+    crate::framework::install_headless(&ctx);
+    ctx.set_embed_viewports(false);
+    egui::Context::set_immediate_viewport_renderer(render);
+    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    app.services.native_window = Some(Box::new(|_| None));
+    app.run("mix.insert", json!({"track": "Kick", "slot": 0, "plugin": "gain"})).unwrap();
+    let at = (app.engine.session().track_by_name("Kick").unwrap().id, 0);
+    app.ui.plugin_windows.push(at);
+    app.plugin_docks.wants(at);
+    for key in [None, None, Some(Key::Space), None] {
+        assert!(key.is_none() || FOCUSED.get());
+        KEY.set(key);
+        ctx.run_ui(RawInput::default(), |ui| {
+            app.logic(&ui.ctx().clone());
+            app.ui(ui);
+        })
+        .textures_delta
+        .clear();
+    }
+    assert!(app.engine.transport.playing);
 }
 
 /// Picking a step in the Undo History window goes back to that step, also with a full history and an edit in a plugin's

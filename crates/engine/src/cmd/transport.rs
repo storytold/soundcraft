@@ -23,8 +23,8 @@ pub fn specs() -> Vec<CommandSpec> {
         }),
         cmd!(noundo "transport.stop", "Stop", [], Some("Space"), "{}", always, |e, _| { e.transport_requests.push(TransportRequest::Stop); Ok(json!({})) }),
         cmd!(noundo "transport.toggle", "Play/Stop", [], Some("Space"), "{}", always, |e, _| { e.transport_requests.push(TransportRequest::TogglePlay); Ok(json!({})) }),
-        cmd!(noundo "transport.record", "Record", [], Some("Cmd+Space"), "{seconds?: number, over_edit_locked?: \"keep\"|\"place\"|\"ask\"} — without the window (`soundcraft-cli`, headless MCP) `seconds` is required: MIDI from the connected devices is recorded that long, or to the end of the timeline selection (the edit selection while linked), onto the record-enabled MIDI and instrument tracks. The default audio input is recorded onto record-enabled audio tracks the same way, in a saved session, without Loop Record or pre- and post-roll. `over_edit_locked` is what the pass does with an audio take that would change an edit-locked clip: keep (default) holds it off the timeline (its file stays in the Clip List; see transport.held_takes), place cuts the clip around the take (the pieces stay edit-locked), ask holds it and the window asks at the end of the pass, once no other dialog is open. The call that starts the pass chooses: during a pass the choice is kept and the param only checked; a call queued behind a Stop starts the next pass with its own choice. A MIDI take is recorded into an edit-locked MIDI clip whatever the choice: the clip keeps its place and lock, and its notes over the recorded range give way, as does any other clip over that range (one laid over the locked clip), which is cut around the take. A muted edit-locked MIDI clip does not play, so it is left whole and the take goes over it. A clip with both locks counts as edit-locked; a time-locked clip that is not edit-locked is always cut around the take. Returns the choice in effect for the pass the call starts or ends", always, record),
-        cmd!(noundo "transport.cancel_take", "Cancel Record Take", [], Some("Cmd+."), "{} — while recording, stops and discards the take (Loop Record: every pass); while only playing, stops; stopped, does nothing. Only the person may send it", always, |e, _| cancel_take(e)),
+        cmd!(noundo "transport.record", "Record", [], Some("Cmd+Space"), "{seconds?: number, over_edit_locked?: \"keep\"|\"place\"|\"ask\"} — without the window (`soundcraft-cli`, headless MCP) `seconds` is required: MIDI from the connected devices is recorded that long, or to the end of the timeline selection (the edit selection while linked), onto the record-enabled MIDI and instrument tracks. The default audio input is recorded onto record-enabled audio tracks the same way, in a saved session, without Loop Record or pre- and post-roll. `over_edit_locked` is what the pass does with an audio take that would change an edit-locked clip: keep (default) holds it off the timeline (its file stays in the Clip List; see transport.held_takes), place cuts the clip around the take (the pieces stay edit-locked), ask holds it and the window asks at the end of the pass, once no other dialog is open. The call that starts the pass chooses: during a pass the choice is kept and the param only checked; a call queued behind a Stop starts the next pass with its own choice. A MIDI take is recorded into an edit-locked MIDI clip whatever the choice: the clip keeps its place and lock, and its notes over the recorded range give way, as does any other clip over that range (one laid over the locked clip), which is cut around the take. A muted edit-locked MIDI clip does not play, so it is left whole and the take goes over it. A clip with both locks counts as edit-locked; a time-locked clip that is not edit-locked is always cut around the take. The reply's `warnings` name the armed audio tracks that can't be recorded, and say when a Record during playback leaves the audio tracks out because no punch mode is on. Returns the choice in effect for the pass the call starts or ends", always, record),
+        cmd!(noundo "transport.cancel_take", "Cancel Record Take", [], Some("Cmd+."), "{} — while recording or in the post-roll after a punch-out, stops and discards the take (Loop Record: every pass); while only playing, stops; stopped, does nothing. Only the person may send it", always, |e, _| cancel_take(e)),
         cmd!(query "transport.held_takes", "Held Takes", [], None, "{} — the takes the last record pass held because they would change an edit-locked clip: track, start, end, kind (audio: a MIDI take is never held) and the edit-locked clips placing them would cut now (none for a take that would be left out). A take is held until it is placed, the next record pass ends or the session is replaced; once held, its file stays in the Clip List through Undo and Redo until the session is replaced (Clip List › Clear ends that for a take no longer held); Undo or Redo that takes a held take's track away lets that take and its file go", always, held_takes),
         cmd!(
             "transport.place_held_takes",
@@ -68,6 +68,8 @@ fn record(e: &mut Engine, p: &Value) -> Result<Value> {
             .and_then(OverEditLocked::parse)
             .ok_or_else(|| bad("transport.record", "`over_edit_locked` must be \"keep\", \"place\" or \"ask\""))?,
     };
+    let skips_audio =
+        super::midi::plays_on(e) && !e.records_on() && crate::io::records_audio(e) && !super::options::punches_audio_on_the_fly(&e.session().edit);
     // The call that starts the pass chooses; one that ends it (a punch-out) keeps that choice. The
     // request carries the choice, and the host gives it to the pass when the request starts one: a
     // Stop queued before it ends the running pass first, with that pass's choice.
@@ -76,7 +78,17 @@ fn record(e: &mut Engine, p: &Value) -> Result<Value> {
         e.over_edit_locked = over;
     }
     e.transport_requests.push(TransportRequest::Record(over));
-    Ok(super::mix::with_refused_takes(e, json!({"over_edit_locked": if running { choice } else { over }.name()})))
+    let mut reply = super::mix::with_refused_takes(e, json!({"over_edit_locked": if running { choice } else { over }.name()}));
+    if skips_audio {
+        let note = json!(
+            "Punch Recording is off: Record during playback does not punch in the audio tracks. Turn on Options › Punch Recording to punch them in."
+        );
+        match reply.get_mut("warnings").and_then(Value::as_array_mut) {
+            Some(warnings) => warnings.push(note),
+            None => reply["warnings"] = json!([note]),
+        }
+    }
+    Ok(reply)
 }
 
 /// Whether a record pass runs once the host has taken the requests queued so far, and the choice
@@ -258,6 +270,37 @@ mod tests {
         assert_eq!(e.session().edit.playhead, to);
         assert_eq!(e.session().edit.selection, selection);
         assert!(matches!(e.transport_requests.as_slice(), [TransportRequest::Step(at)] if *at == to));
+    }
+
+    /// Record during playback leaves the armed audio tracks out unless a punch mode is on, and the reply says so.
+    /// Judged after the requests already waiting: a Stop before it makes it a Record from stop.
+    #[test]
+    fn record_during_playback_warns_when_the_audio_tracks_are_not_punched_in() {
+        let mut e = Engine::default();
+        let tracks = json!([e.execute("track.new", &json!({"name": "Vox"})).unwrap()["tracks"][0]]);
+        e.execute("mix.record_arm", &json!({"tracks": tracks, "value": true})).unwrap();
+        let warns = |e: &mut Engine, queued: &[TransportRequest]| {
+            e.transport_requests = queued.to_vec();
+            let reply = e.execute("transport.record", &json!({})).unwrap();
+            reply["warnings"].as_array().is_some_and(|w| w.iter().any(|w| w.as_str().is_some_and(|w| w.contains("Punch Recording"))))
+        };
+        assert!(!warns(&mut e, &[]), "stopped: Record from stop records the audio");
+        e.transport.playing = true;
+        assert!(warns(&mut e, &[]), "playing, Normal");
+        assert!(!warns(&mut e, &[TransportRequest::Stop]), "a Stop first");
+        assert!(warns(&mut e, &[TransportRequest::Stop, TransportRequest::Play]), "stopped, then playing again");
+        assert!(!warns(&mut e, &[TransportRequest::Record(Default::default())]), "a Record first starts a take, this one ends it");
+        e.transport.recording = true;
+        assert!(!warns(&mut e, &[]), "recording: this one is the punch-out");
+        e.transport.recording = false;
+        for id in ["options.quickpunch", "options.trackpunch", "options.destructive_punch"] {
+            e.execute(id, &json!({"value": true})).unwrap();
+            assert!(!warns(&mut e, &[]), "{id} punches audio in");
+        }
+        e.execute("options.destructive_punch", &json!({"value": false})).unwrap();
+        assert!(warns(&mut e, &[]), "Normal again");
+        e.execute("mix.record_arm", &json!({"tracks": tracks, "value": false})).unwrap();
+        assert!(!warns(&mut e, &[]), "no audio track is armed");
     }
 
     fn quarter_bar_selection() -> Engine {

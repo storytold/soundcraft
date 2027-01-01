@@ -197,6 +197,8 @@ pub struct Heard {
 /// stamp waits for the next callback.
 #[derive(Debug, Default)]
 pub struct HeardStamps {
+    /// The output callback has read the MIDI queue through the heard punch-out.
+    pub(super) midi_punch_read: AtomicBool,
     /// The pass's first sample, with the number of the pass it belongs to.
     pass: Mutex<Option<(u64, Heard)>>,
     last: Mutex<Option<Heard>>,

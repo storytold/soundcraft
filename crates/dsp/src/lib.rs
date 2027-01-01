@@ -17,6 +17,7 @@ pub mod biquad;
 pub mod follow;
 pub mod load_turn;
 pub mod meter;
+mod midi_moved;
 pub mod offline;
 mod osc;
 pub mod pan;
@@ -25,15 +26,18 @@ pub mod pitch_detect;
 pub mod plugin_activity;
 pub mod plugins;
 pub mod spectrum;
+mod sysex;
 mod util;
 pub mod view;
 
+pub use midi_moved::MidiMoved;
 pub use offline::FadeShape;
 pub use osc::Waveform;
 pub use plugins::cleanq::{cleanq_band_response, cleanq_response};
-pub use plugins::dynamics::compressed_level_db;
+pub use plugins::dynamics::{compressed_level_db, de_essed_db, gated_level_db};
 pub use plugins::eq::{eq1_response, eq7_response};
 pub use plugins::modulation::{linked_side_pairs, linked_sides, mod_delay_times};
+pub use sysex::{SysExQueue, SysExSpan};
 pub use view::{ChoiceIs, EqBand, EqView, PluginView};
 
 use std::sync::Arc;
@@ -352,6 +356,17 @@ pub trait Plugin: Send {
     fn admit_param(&mut self, id: &str, value: f32) -> ParamAdmission {
         if self.set_param(id, value) { ParamAdmission::Accepted } else { ParamAdmission::Rejected }
     }
+    /// Whether the plugin has every value given to `set_param`: a hosted one gets them with the
+    /// next block it processes. Called on the audio thread.
+    fn has_params_set(&self) -> bool {
+        true
+    }
+    /// Whether MIDI can have moved the parameter at `index` of [`PluginInfo::params`] since
+    /// `set_param` or a state last gave it a value. Called on the audio thread.
+    fn moved_by_midi(&self, _index: usize) -> bool {
+        false
+    }
+
     /// [`Plugin::admit_param`] for the value the session stored for the parameter, when the plugin
     /// is first given its stored parameters. A plugin may skip a value that is its own untouched
     /// default: a stored value is not a choice. Values that are chosen now (an edit, a reset or
@@ -419,6 +434,10 @@ pub trait Plugin: Send {
     }
     /// The transport for the next block, given before `process`.
     fn set_transport(&mut self, _transport: &Transport) {}
+    /// Instruments: a SysEx message at a sample offset within the next block, in order with the notes and controllers
+    /// given at that offset. `message` gives its bytes in one or more parts, F0 and F7 included. The built-in
+    /// instruments know none.
+    fn sysex(&mut self, _offset: usize, _message: &mut dyn Iterator<Item = &[u8]>) {}
     /// Instruments: note events at sample offsets within the next block.
     fn note_on(&mut self, _offset: usize, _note: u8, _velocity: u8) {}
     fn note_off(&mut self, _offset: usize, _note: u8) {}
@@ -497,6 +516,17 @@ pub trait PluginEditor: Send {
     /// windows the system keeps above SoundCraft's, which would cover a question asked there; an
     /// editor whose window can go behind SoundCraft's ignores it. Main thread only.
     fn set_aside(&mut self, _aside: bool) {}
+    /// Where the editor goes: inside a window of SoundCraft's (`Some`), or in a window of its own. The next
+    /// [`PluginEditor::open`] opens it there; one that is open inside a window follows a changed place. An
+    /// editor that can't be inside another window ignores it, see [`PluginEditor::docked`]. Close the
+    /// editor before that window goes away. Main thread only.
+    fn dock(&mut self, _dock: Option<&Dock>) {}
+    /// The open editor's size inside SoundCraft's window; `None` while it is in a window of its own.
+    fn docked(&self) -> Option<Docked> {
+        None
+    }
+    /// Offers the docked editor another size, in pixels. It may settle on a different one.
+    fn resize_docked(&mut self, _width: u32, _height: u32) {}
     /// Call every UI frame while the handle exists, not only while [`PluginEditor::is_open`]:
     /// gives a playing plugin its main-thread time (the callbacks and restarts it asked for, after
     /// which [`Plugin::latency`] may differ), services the plugin's GUI requests, notices a window the user closed, finishes a close
@@ -571,6 +601,28 @@ pub trait PluginEditor: Send {
     /// `clap.track-info`), which some plugins show, and puts it in the editor window's title
     /// ([`editor_title`]). Main thread only; call it again when the track is renamed.
     fn set_track_name(&mut self, _name: &str) {}
+}
+
+/// A place for a plugin's editor inside a window of SoundCraft's, in that window's pixels.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Dock {
+    /// The window, as the system names it: an `HWND`, or an X11 window id.
+    pub window: usize,
+    /// The app's main window, which `window` stays in front of. 0 for none.
+    pub owner: usize,
+    pub x: i32,
+    pub y: i32,
+    /// Parts of the editor that something of SoundCraft's covers, such as an open menu: left, top, right and
+    /// bottom, from the editor's own corner. The editor isn't shown there.
+    pub covered: Vec<[i32; 4]>,
+}
+
+/// An editor inside a window of SoundCraft's: its size in pixels, and whether it takes another.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Docked {
+    pub width: u32,
+    pub height: u32,
+    pub resizable: bool,
 }
 
 /// The title of a plugin's editor window: the track's name, then the plugin's, so several open

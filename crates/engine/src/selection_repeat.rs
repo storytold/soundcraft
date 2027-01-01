@@ -128,7 +128,8 @@ fn clip_flag_keys(s: &Session, id: ClipId) -> Vec<&String> {
     out
 }
 
-fn metadata_owner(key: &str) -> Option<u64> {
+/// Which clip owns a setting copied by Repeat or checked by Cancel Take.
+pub(super) fn metadata_owner(key: &str) -> Option<u64> {
     for prefix in ["clip_fx.bypass.", "clip_gain.bypass.", "clip.bpm.", "clip.len0.", "clip.conformed_len.", "clip.pitch.", "midi.step_swing."] {
         if let Some(rest) = key.strip_prefix(prefix) {
             return rest.parse().ok();
@@ -383,8 +384,6 @@ fn keep_hidden(s: &Session, sequence: &mut soundcraft_midi::Sequence, source: Ra
     let (sr, tempo) = (s.sample_rate, &s.tempo);
     let (from, to) = (tempo.samples_to_ticks(source.start, sr), tempo.samples_to_ticks(start, sr));
     let end = start.saturating_add(source.len());
-    // Playback delays notes and controllers by the track's real-time delay; SysEx is not
-    // scheduled by playback, and export judges it on its plain tick, so it takes no delay.
     let hidden = |tick: i64, delay: i64| tempo.tick_to_samples(from.saturating_add(soundcraft_mix::delayed_tick(tick, delay)), sr) >= source.end;
     // The first tick at or past the copy's end, as playback places it.
     let mut first = tempo.samples_to_ticks(end, sr).saturating_sub(to);
@@ -401,7 +400,18 @@ fn keep_hidden(s: &Session, sequence: &mut soundcraft_midi::Sequence, source: Ra
     };
     sequence.notes.iter_mut().for_each(|n| fix(&mut n.start, delay));
     sequence.ctrls.iter_mut().for_each(|c| fix(&mut c.tick, delay));
-    sequence.sysex.iter_mut().for_each(|e| fix(&mut e.tick, 0));
+    // Playback delays SysEx too, but export judges it on its plain tick. Where rounding leaves no tick that suits
+    // both, export wins: a message sent at the very end does less harm than one lost from the file.
+    let last_exported = tempo.samples_to_ticks(end, sr).saturating_sub(to).saturating_sub(1);
+    sequence.sysex.iter_mut().for_each(|e| {
+        let tick = e.tick;
+        fix(&mut e.tick, delay);
+        if hidden(tick, 0) {
+            e.tick = e.tick.max(first);
+        } else {
+            e.tick = e.tick.min(last_exported).max(tick);
+        }
+    });
 }
 
 struct Ids {
