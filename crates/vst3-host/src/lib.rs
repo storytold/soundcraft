@@ -88,8 +88,7 @@ use std::sync::mpsc::Receiver;
 pub const ID_PREFIX: &str = "vst3:";
 
 /// The format's name in plugin activity notes.
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) const FORMAT: &str = "VST3";
+pub const FORMAT: &str = "VST3";
 
 /// The factory class category of audio processors (the only classes SoundCraft lists).
 pub const AUDIO_MODULE_CLASS: &str = "Audio Module Class";
@@ -163,6 +162,10 @@ mod api {
     }
     pub fn take_editor_transport_key() -> Option<super::EditorTransportKey> {
         super::editor_keys::take().map(|(shift, command)| super::EditorTransportKey { shift, command })
+    }
+    pub fn watch_editor_keys() {
+        #[cfg(windows)]
+        ffi::install_key_hook();
     }
     pub fn scan_new() -> Vec<Vst3Descriptor> {
         registry::scan_new()
@@ -300,6 +303,7 @@ mod api {
     pub fn take_editor_transport_key() -> Option<super::EditorTransportKey> {
         None
     }
+    pub fn watch_editor_keys() {}
     pub fn scan_new() -> Vec<Vst3Descriptor> {
         Vec::new()
     }
@@ -401,7 +405,7 @@ pub fn rescan() -> Vec<Vst3Descriptor> {
     api::rescan()
 }
 
-/// A Space press made while a plugin's editor window had the keyboard.
+/// A Space press made while the editor of a VST3 or CLAP plugin had the keyboard.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EditorTransportKey {
     pub shift: bool,
@@ -414,6 +418,13 @@ pub struct EditorTransportKey {
 /// report keys so far; elsewhere this is always `None`.
 pub fn take_editor_transport_key() -> Option<EditorTransportKey> {
     api::take_editor_transport_key()
+}
+
+/// Notes Space presses in plugin editors from here on, for [`take_editor_transport_key`]. Opening a VST3 editor does this
+/// by itself; the app calls it for CLAP editors, which the same hook serves so that one press counts once. Call it on the
+/// thread that owns the windows; again does nothing.
+pub fn watch_editor_keys() {
+    api::watch_editor_keys();
 }
 
 /// Hides the app's windows (Windows only; elsewhere nothing happens). Called at exit before plugins

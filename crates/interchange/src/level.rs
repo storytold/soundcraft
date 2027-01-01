@@ -38,10 +38,25 @@ pub fn decibels(amplitude: f64) -> (f64, bool) {
 /// Draws a gain line through `points` (samples in order, amplitudes), joined by straight lines when `linear`, otherwise each
 /// held until the next. `None` for one that moves too much to simplify. Adds to `work` for each point made on the way.
 pub fn draw(points: impl Iterator<Item = (i64, f64)> + Clone, linear: bool, work: &mut usize) -> Option<Drawn> {
-    draw_near(points.clone(), linear, NEAR_DB, work).or_else(|| Some(Drawn { coarse: true, ..draw_near(points, linear, COARSE_DB, work)? }))
+    draw_bounded(points, linear, work, usize::MAX)
 }
 
-fn draw_near(mut points: impl Iterator<Item = (i64, f64)>, linear: bool, near: f64, work: &mut usize) -> Option<Drawn> {
+/// Like [`draw`], stopping once `work` exceeds `limit`. Check the counter to distinguish
+/// exhaustion from a line that cannot be simplified. Both attempts spend the same budget.
+pub fn draw_bounded(points: impl Iterator<Item = (i64, f64)> + Clone, linear: bool, work: &mut usize, limit: usize) -> Option<Drawn> {
+    if *work > limit {
+        return None;
+    }
+    if let Some(line) = draw_near(points.clone(), linear, NEAR_DB, work, limit) {
+        return Some(line);
+    }
+    if *work > limit {
+        return None;
+    }
+    Some(Drawn { coarse: true, ..draw_near(points, linear, COARSE_DB, work, limit)? })
+}
+
+fn draw_near(mut points: impl Iterator<Item = (i64, f64)>, linear: bool, near: f64, work: &mut usize, limit: usize) -> Option<Drawn> {
     let mut limited = false;
     let mut db = |amplitude: f64| {
         let (db, outside) = decibels(amplitude);
@@ -51,10 +66,20 @@ fn draw_near(mut points: impl Iterator<Item = (i64, f64)>, linear: bool, near: f
     let mut out = Thinned::new(near);
     let mut from = None;
     for to in &mut points {
+        *work = work.saturating_add(1);
+        if *work > limit {
+            return None;
+        }
         match from {
             None => {}
             Some(from) if linear => {
-                for piece in pieces(from, to, work) {
+                // Reserve every subdivision attempt before the iterator filters out
+                // candidates that round to the same sample.
+                let candidates = pieces(from, to, work);
+                if *work > limit {
+                    return None;
+                }
+                for piece in candidates {
                     out.push((piece.0, db(piece.1)))?;
                 }
             }
@@ -72,7 +97,7 @@ fn draw_near(mut points: impl Iterator<Item = (i64, f64)>, linear: bool, near: f
 /// pieces at most [`PIECE_DB`] high. Outside the editor's range the line is flat, so the pieces only
 /// cover the part inside it, with a point where it enters or leaves. Adds to `work` for each piece it
 /// works out, also those too close together to be given.
-fn pieces(from: (i64, f64), to: (i64, f64), work: &mut usize) -> impl Iterator<Item = (i64, f64)> {
+fn pieces(from: (i64, f64), to: (i64, f64), work: &mut usize) -> impl Iterator<Item = (i64, f64)> + use<> {
     let edge = |db: f64| 10f64.powf(db / 20.0);
     let inside = |gain: f64| gain.clamp(edge(MIN_DB), edge(MAX_DB)).log10() * 20.0;
     let (low, high) = (inside(from.1), inside(to.1));
@@ -159,4 +184,10 @@ impl Thinned {
         }
         self.kept
     }
+}
+
+#[test]
+fn exhausted_work_refuses_even_an_empty_line() {
+    let mut work = 2;
+    assert!(draw_bounded(std::iter::empty(), false, &mut work, 1).is_none());
 }

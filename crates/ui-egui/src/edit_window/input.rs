@@ -199,7 +199,7 @@ fn lane_menu_and_drops(app: &mut SoundApp, ui: &mut Ui, track: &Track, lane: Rec
     if let Some(src) = resp.dnd_hover_payload::<crate::DragSource>()
         && ops::source_refusal(app.engine.session(), soundcraft_model::SourceId(src.0), track.id).is_none()
     {
-        ui.painter().rect_stroke(lane, 0.0, Stroke::new(2.0, Tokens::current().accent), StrokeKind::Inside);
+        ui.painter().rect_stroke(lane, 0.0, Stroke::new(2.0, super::drop_mark(&Tokens::current())), StrokeKind::Inside);
     }
     // Audio files dropped from outside onto an instrument track load its sampler.
     if track.kind == soundcraft_model::TrackKind::Instrument {

@@ -8,7 +8,7 @@ pub mod aaf_export;
 pub mod level;
 
 use serde::{Deserialize, Serialize};
-use soundcraft_model::{ChannelFormat, Clip, ClipId, MAX_NAME_CHARS, Session, Source, SourceId, Track, TrackId, TrackKind};
+use soundcraft_model::{ChannelFormat, Clip, ClipId, FileFormat, MAX_NAME_CHARS, Session, Source, SourceId, Track, TrackId, TrackKind};
 use soundcraft_time::{FrameRate, MAX_POSITION, SampleRate};
 use std::collections::HashMap;
 
@@ -75,6 +75,9 @@ pub struct Media {
     /// `path` is then only where to look first, and may be empty.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file_reference: Option<soundcraft_model::MediaIdentity>,
+    /// Remember the header seen at preview. Older plans without this field use WAV for copied audio.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub aiff: bool,
     pub key: String,
     pub name: String,
     pub path: String,
@@ -83,7 +86,7 @@ pub struct Media {
     /// then converts the audio.
     pub frames: u64,
     pub sample_rate: u32,
-    /// A WAV that isn't there: `path` is where it is looked for, and the rest is what the
+    /// A linked PCM file that isn't there: `path` is where it is looked for, and the rest is what the
     /// interchange file says of it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub missing: bool,
@@ -171,8 +174,8 @@ impl Plan {
         self.leave_out(&out);
     }
 
-    /// Leaves out the WAVs at another rate than the song's that the host can't convert to it: `converts`
-    /// tells. After [`Plan::settle_rate`]. A missing one too: the import would refuse the song for it.
+    /// After [`Plan::settle_rate`], omit linked WAV and AIFF files the host can't convert.
+    /// This includes missing files that would prevent import if they returned.
     fn leave_out_unconverted(&mut self, converts: impl Fn(&Media, u32) -> bool) {
         let rate = self.sample_rate;
         let out = self.sources.iter().filter(|m| m.file_reference.is_none() && m.sample_rate != rate && !converts(m, rate));
@@ -323,7 +326,7 @@ pub fn build_session(plan: Plan) -> Result<Imported> {
         layout(m.channels)?;
         let converted = m.sample_rate != sr.hz();
         if converted && (m.file_reference.is_some() || SampleRate::new(m.sample_rate).is_err()) {
-            return Err(invalid("only a WAV at a supported sample rate can be converted to the song's"));
+            return Err(invalid("only a WAV or AIFF at a supported sample rate can be converted to the song's"));
         }
         if m.frames == 0 || m.frames > MAX_POSITION as u64 || (m.path.is_empty() && m.file_reference.is_none()) {
             return Err(invalid("invalid media metadata"));
@@ -345,7 +348,12 @@ pub fn build_session(plan: Plan) -> Result<Imported> {
             channels: m.channels,
             frames,
             sample_rate: sr.hz(),
-            format: if m.file_reference.is_some() { soundcraft_model::FileFormat::Mxf } else { soundcraft_model::FileFormat::Wav },
+            format: match (m.file_reference.is_some(), m.aiff) {
+                (true, false) => FileFormat::Mxf,
+                (false, true) => FileFormat::Aiff,
+                (false, false) => FileFormat::Wav,
+                (true, true) => return Err(invalid("an MXF recording cannot also be an AIFF")),
+            },
             media_identity: m.file_reference.clone(),
             original_media_identity: None,
             reference: Default::default(),
@@ -458,6 +466,7 @@ mod tests {
             warnings: vec![],
             sources: vec![Media {
                 file_reference: None,
+                aiff: false,
                 key: "s".into(),
                 name: "src".into(),
                 path: "a.wav".into(),
@@ -479,6 +488,24 @@ mod tests {
                 }],
             }],
         }
+    }
+    #[test]
+    fn a_wav_plan_keeps_the_old_shape_and_an_mxf_cannot_claim_both_containers() {
+        let mut p = plan();
+        p.sources[0].path = "renamed.aif".into();
+        let wire = serde_json::to_value(&p).unwrap();
+        assert!(wire["sources"][0].get("aiff").is_none());
+        let built = build_session(serde_json::from_value(wire).unwrap()).unwrap();
+        assert_eq!(built.session.sources[0].format, FileFormat::Wav);
+
+        p.sources[0].aiff = true;
+        p.sources[0].file_reference = Some(soundcraft_model::MediaIdentity::Mxf {
+            file_package_umid: [1; 32],
+            aaf_source_slot: None,
+            mxf_track_id: None,
+            material_package_umid: None,
+        });
+        assert!(build_session(p).is_err());
     }
     #[test]
     fn positions_offsets_handles_and_roundtrip() {

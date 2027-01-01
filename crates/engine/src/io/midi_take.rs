@@ -1304,6 +1304,125 @@ mod tests {
         assert!(e.session().track(keys).unwrap().clips().is_empty() && e.session().midi_originals.is_empty());
     }
 
+    /// Restore Performance still has the original timing after Cancel Take, even in the history of later mix edits.
+    #[test]
+    fn discarding_a_quantized_punch_restores_the_performance_it_covered() {
+        let range = Range::new(0, 96_000);
+        for punch in [range, Range::new(48_000, 96_000), Range::new(48_000, 80_000)] {
+            let mut e = Engine::default();
+            let keys = armed(&mut e, "Keys", "none");
+            e.execute("event.input_quantize", &json!({"enabled": true, "grid": "1/4"})).unwrap();
+            let notes = [ev(22_000, 0, 0x90, 60, 100), ev(28_000, 0, 0x80, 60, 0), ev(70_000, 0, 0x90, 62, 100), ev(76_000, 0, 0x80, 62, 0)];
+            let old = add_midi_recording(&mut e, range, &notes, &[], false).clips[0];
+            let before = e.session_arc();
+            let played = &before.midi_originals[&old.0];
+            assert_ne!(&sequence(&e, keys, range), played);
+
+            let replacement = [ev(71_000, 0, 0x90, 64, 100), ev(75_000, 0, 0x80, 64, 0)];
+            let take = add_midi_recording(&mut e, punch, &replacement, &[], false).clips[0];
+            let step = e.undo_step().unwrap();
+            assert!(e.session().midi_originals.contains_key(&take.0));
+            e.execute("mix.mute", &json!({"tracks": [keys.0], "value": true})).unwrap();
+            e.execute("mix.volume", &json!({"track": keys.0, "db": -3.0})).unwrap();
+            assert!(e.undo());
+            assert!(e.discard_take(step));
+
+            let check = |e: &Engine, muted, db| {
+                assert_eq!(e.session().midi_originals, before.midi_originals);
+                let mix = &e.session().track(keys).unwrap().mixer;
+                assert_eq!((mix.mute, mix.volume_db), (muted, db));
+            };
+            check(&e, true, 0.0);
+            assert!(e.undo());
+            check(&e, false, 0.0);
+            assert!(e.redo() && e.redo());
+            check(&e, true, -3.0);
+            e.execute("event.restore_performance", &json!({"clips": [old.0]})).unwrap();
+            assert_eq!(&sequence(&e, keys, range), played);
+        }
+    }
+
+    /// Flatten changes what Restore Performance would play, even though the notes on the playlist stay put.
+    #[test]
+    fn cancel_take_protects_a_later_flatten_on_either_side_of_the_punch() {
+        for (punch, kept, on) in [(Range::new(48_000, 96_000), 0, 22_000), (Range::new(24_000, 48_000), 48_000, 70_000)] {
+            let mut e = Engine::default();
+            let keys = armed(&mut e, "Keys", "none");
+            e.execute("event.input_quantize", &json!({"enabled": true, "grid": "1/4"})).unwrap();
+            let notes = |at| [ev(at, 0, 0x90, 60, 100), ev(at + 6_000, 0, 0x80, 60, 0)];
+            let old = add_midi_recording(&mut e, Range::new(0, 96_000), &notes(on), &[], false).clips[0];
+            let other = add_midi_recording(&mut e, Range::new(96_000, 144_000), &notes(118_000), &[], false).clips[0];
+            let before = e.session_arc();
+            add_midi_recording(&mut e, punch, &notes(punch.start + 10_000), &[], false);
+            let step = e.undo_step().unwrap();
+            let placed = e.session_arc();
+            let piece = placed.track(keys).unwrap().clips().iter().find(|c| c.start == kept).unwrap().id;
+            assert_eq!(piece == old, kept == 0, "only the left piece keeps its id");
+
+            e.execute("event.flatten_performance", &json!({"clips": [piece.0]})).unwrap();
+            let flattened = e.session_arc();
+            let flatten = e.undo_step();
+            assert_eq!(placed.track(keys).unwrap().clips(), flattened.track(keys).unwrap().clips());
+            assert_ne!(placed.midi_originals[&piece.0], flattened.midi_originals[&piece.0]);
+            assert!(!e.discard_take(step));
+            assert_eq!(e.session().midi_originals, flattened.midi_originals);
+            assert!(e.undo());
+            assert_eq!(e.session().midi_originals, placed.midi_originals);
+            assert!(!e.discard_take(step), "Redo still holds the flatten");
+            assert_eq!(e.redo_step(), flatten);
+            assert!(e.redo());
+            assert_eq!(e.session().midi_originals, flattened.midi_originals);
+
+            // Branching from before Flatten leaves an edit to a different clip on the very same playlist.
+            assert!(e.undo());
+            e.execute("event.flatten_performance", &json!({"clips": [other.0]})).unwrap();
+            let changed = e.session_arc();
+            assert_ne!(changed.midi_originals[&other.0], before.midi_originals[&other.0]);
+            assert!(e.discard_take(step));
+            assert_eq!(e.session().track(keys).unwrap().clips(), before.track(keys).unwrap().clips());
+            assert_eq!(e.session().midi_originals[&other.0], changed.midi_originals[&other.0]);
+            assert!(e.undo());
+            assert_eq!(e.session().midi_originals, before.midi_originals);
+        }
+    }
+
+    /// With the only offbeat under the punch, clearing Step Swing changes no notes on the piece left over.
+    #[test]
+    fn cancel_take_does_not_put_swung_notes_back_after_swing_was_turned_off() {
+        let mut e = Engine::default();
+        let keys = armed(&mut e, "Keys", "none");
+        let notes = [ev(0, 0, 0x90, 60, 100), ev(3_000, 0, 0x80, 60, 0), ev(54_000, 0, 0x90, 62, 100), ev(57_000, 0, 0x80, 62, 0)];
+        let old = add_midi_recording(&mut e, Range::new(0, 96_000), &notes, &[], false).clips[0];
+        e.execute("midi.step_swing", &json!({"clip": old.0, "amount": 50})).unwrap();
+        assert!(crate::clip_effects::swing_state(e.session(), old).is_some());
+        e.execute("event.input_quantize", &json!({"enabled": true, "grid": "1/4"})).unwrap();
+        let before = e.session_arc();
+        let replacement = [ev(70_000, 0, 0x90, 64, 100), ev(76_000, 0, 0x80, 64, 0)];
+        let take = add_midi_recording(&mut e, Range::new(48_000, 96_000), &replacement, &[], false).clips[0];
+        let step = e.undo_step().unwrap();
+        let placed = e.session_arc();
+        assert!(placed.midi_originals.contains_key(&take.0));
+        e.execute("midi.step_swing", &json!({"clip": old.0, "amount": 0})).unwrap();
+        assert_eq!(placed.track(keys).unwrap().clips(), e.session().track(keys).unwrap().clips());
+        let key = crate::clip_effects::step_swing_key(old);
+        assert!(placed.edit.values.contains_key(&key) && !e.session().edit.values.contains_key(&key));
+        assert!(!e.discard_take(step));
+        assert!(e.undo());
+        assert!(!e.discard_take(step));
+        assert!(e.redo());
+        assert!(!e.session().edit.values.contains_key(&key));
+
+        // Deleting the track also clears the setting. No edit to the surviving notes would be lost here.
+        assert!(e.undo());
+        e.execute("track.delete", &json!({"tracks": [keys.0]})).unwrap();
+        assert!(e.discard_take(step));
+        assert!(e.session().track(keys).is_none() && !e.session().edit.values.contains_key(&key));
+        assert!(!e.session().midi_originals.contains_key(&take.0));
+        assert!(e.undo());
+        assert_eq!(e.session().track(keys).unwrap().clips(), before.track(keys).unwrap().clips());
+        assert_eq!(crate::clip_effects::swing_state(e.session(), old), crate::clip_effects::swing_state(&before, old));
+    }
+
     /// Quantized notes of `keys` (press, release) in ticks, all of one pitch, over `range` ticks.
     fn quantized(grid: &str, range: std::ops::Range<i64>, pass: MidiPass, keys: &[(i64, i64)]) -> Vec<(i64, i64)> {
         let mut e = Engine::default();

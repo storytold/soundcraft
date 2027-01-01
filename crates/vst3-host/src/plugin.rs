@@ -1265,6 +1265,18 @@ impl PluginEditor for Vst3Editor {
         self.window && !self.link.viewless()
     }
 
+    fn dock(&mut self, dock: Option<&soundcraft_dsp::Dock>) {
+        self.link.dock(dock);
+    }
+
+    fn docked(&self) -> Option<soundcraft_dsp::Docked> {
+        self.link.docked()
+    }
+
+    fn resize_docked(&mut self, width: u32, height: u32) {
+        self.link.resize_docked(width, height);
+    }
+
     fn service_window(&mut self) {
         self.link.service_window();
     }

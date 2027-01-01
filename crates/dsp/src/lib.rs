@@ -33,7 +33,7 @@ pub use midi_moved::MidiMoved;
 pub use offline::FadeShape;
 pub use osc::Waveform;
 pub use plugins::cleanq::{cleanq_band_response, cleanq_response};
-pub use plugins::dynamics::compressed_level_db;
+pub use plugins::dynamics::{compressed_level_db, de_essed_db, gated_level_db};
 pub use plugins::eq::{eq1_response, eq7_response};
 pub use plugins::modulation::{linked_side_pairs, linked_sides, mod_delay_times};
 pub use view::{ChoiceIs, EqBand, EqView, PluginView};
@@ -510,6 +510,17 @@ pub trait PluginEditor: Send {
     /// windows the system keeps above SoundCraft's, which would cover a question asked there; an
     /// editor whose window can go behind SoundCraft's ignores it. Main thread only.
     fn set_aside(&mut self, _aside: bool) {}
+    /// Where the editor goes: inside a window of SoundCraft's (`Some`), or in a window of its own. The next
+    /// [`PluginEditor::open`] opens it there; one that is open inside a window follows a changed place. An
+    /// editor that can't be inside another window ignores it, see [`PluginEditor::docked`]. Close the
+    /// editor before that window goes away. Main thread only.
+    fn dock(&mut self, _dock: Option<&Dock>) {}
+    /// The open editor's size inside SoundCraft's window; `None` while it is in a window of its own.
+    fn docked(&self) -> Option<Docked> {
+        None
+    }
+    /// Offers the docked editor another size, in pixels. It may settle on a different one.
+    fn resize_docked(&mut self, _width: u32, _height: u32) {}
     /// Call every UI frame while the handle exists, not only while [`PluginEditor::is_open`]:
     /// gives a playing plugin its main-thread time (the callbacks and restarts it asked for, after
     /// which [`Plugin::latency`] may differ), services the plugin's GUI requests, notices a window the user closed, finishes a close
@@ -584,6 +595,28 @@ pub trait PluginEditor: Send {
     /// `clap.track-info`), which some plugins show, and puts it in the editor window's title
     /// ([`editor_title`]). Main thread only; call it again when the track is renamed.
     fn set_track_name(&mut self, _name: &str) {}
+}
+
+/// A place for a plugin's editor inside a window of SoundCraft's, in that window's pixels.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Dock {
+    /// The window, as the system names it: an `HWND`, or an X11 window id.
+    pub window: usize,
+    /// The app's main window, which `window` stays in front of. 0 for none.
+    pub owner: usize,
+    pub x: i32,
+    pub y: i32,
+    /// Parts of the editor that something of SoundCraft's covers, such as an open menu: left, top, right and
+    /// bottom, from the editor's own corner. The editor isn't shown there.
+    pub covered: Vec<[i32; 4]>,
+}
+
+/// An editor inside a window of SoundCraft's: its size in pixels, and whether it takes another.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Docked {
+    pub width: u32,
+    pub height: u32,
+    pub resizable: bool,
 }
 
 /// The title of a plugin's editor window: the track's name, then the plugin's, so several open

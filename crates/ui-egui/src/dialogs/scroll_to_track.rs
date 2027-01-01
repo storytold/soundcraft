@@ -86,10 +86,11 @@ impl ScrollToTrack {
                 if row == at {
                     painter.rect_filled(r, 0.0, t.row_selected);
                 }
+                let ink = if row == at { t.on_row(t.text, 4.5) } else { t.text };
                 let (middle, bar) = (r.center().y, r.min.x + 32.0);
-                painter.text(pos2(bar - 8.0, middle), Align2::RIGHT_CENTER, number, regular(12.0), t.text);
+                painter.text(pos2(bar - 8.0, middle), Align2::RIGHT_CENTER, number, regular(12.0), ink);
                 painter.rect_filled(Rect::from_center_size(pos2(bar, middle), vec2(4.0, 12.0)), 0.0, rgb(*color));
-                painter.text(pos2(bar + 10.0, middle), Align2::LEFT_CENTER, name, regular(12.0), t.text);
+                painter.text(pos2(bar + 10.0, middle), Align2::LEFT_CENTER, name, regular(12.0), ink);
                 // Also when the live refresh moved the choice: another track is chosen (the chosen one was deleted or renamed away), or
                 // the chosen one sits at another row (a track was added, moved, deleted or renamed above it).
                 if row == at && (first_frame || step != 0 || field.changed() || moved) {

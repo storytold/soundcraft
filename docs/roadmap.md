@@ -27,7 +27,7 @@ main platform). Any **no** keeps SoundCraft **pre-alpha**, and those rows are th
 | Edit: select, trim, fade, comp playlists, Slip/Shuffle/Grid | yes (rough) | Every Edit menu command; property-tested with undo; open bugs #3, #5, #140 don't block the workflow | — |
 | Mix with built-in and third-party plugins, sends, busses, automation | yes (rough) | 29 built-in processors; third-party VST3, AU and CLAP plugins load and render in the signed macOS 0.21.0 app and CLI ([check](gaps.md#g-05-plugin-hosting-on-macos), #153). AU editors (Cocoa views) on macOS; VST3 windows on macOS, Windows and Linux/X11 | — |
 | Bounce mix and stems; save and reopen the session | yes (rough) | WAV/BWF/AIFF/FLAC bounce, stems, `.scraft` save/reopen with plugin state; bugs #59, #103 in bus bounce and aux latency (PRs open) | — |
-| Exchange a session with Pro Tools or a picture editor | **no** | Strict external-WAV AAF import and a first AAF export work, the export not yet tried in another program; OMF and `.ptx` do not (#40, G-03) | 50–90 |
+| Exchange a session with Pro Tools or a picture editor | **no** | AAF imports linked PCM WAV and AIFF files. AAF export awaits testing in another program. OMF export and `.ptx` remain open (#40, G-03) | 50–90 |
 
 **Result: pre-alpha.** Three workflows fail. Passing them is ~110–180 h, about 70 % of it
 parallelizable (interfaces, MIDI and AAF are independent crates).
@@ -47,7 +47,7 @@ Status: ✅ done · 🟡 in progress · ⬜ not started.
 | M10 | Public releases on all platforms | ✅ v0.3.0 (2026-10-08) and v0.4.0 (2026-10-10) released for every platform | — |
 | M11 | Third-party plugin hosting (CLAP, VST3, AU), video, surround | 🟡 mostly done | 40–60 |
 | M12 | **Hardware**: audio interfaces, MIDI devices, sync, control surfaces | ⬜ | 110–180 |
-| M13 | **Interchange**: AAF/OMF import/export, disk streaming | 🟡 external WAV and selected embedded PCM edits in AAF, first AAF export of audio edits. OMF missing; long WAV and AIFF files play from disk, compressed and converted ones not yet | 65–115 |
+| M13 | **Interchange**: AAF/OMF import/export, disk streaming | 🟡 AAF imports linked PCM WAV and AIFF files, mono OP-Atom MXF and embedded packed PCM on the same track. AAF exports audio edits. OMF imports embedded PCM. Long PCM WAV and AIFF files at the session rate stream from disk | 65–115 |
 | M14 | **Fidelity harness** against Pro Tools (null tests, plugin responses) | 🟡 phase-1 verification harness in; Pro Tools comparison and wider cases remain | 15–25 |
 | M15 | **Localization**: catalog, fonts/RTL, the 8 Pro Tools languages first | 🟡 partial (pt-BR and zh-Hans catalogs, zh-Hans with system CJK fallbacks and a web Han subset; Spanish complete; French partial; pt-BR and zh-Hans need native review; Devanagari/Arabic fallback and RTL shaping open, #141) | 45–80 |
 | M16 | Built-in plugin depth, sidechain, ARA | ⬜ | 110–170 |

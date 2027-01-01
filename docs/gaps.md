@@ -17,10 +17,10 @@ When you close a gap, delete its entry (or shrink it) in the same PR, and bump t
 |---|---|---|---|---:|
 | G-01 | **Alpha blocker.** Output routing to named paths within the main mix's width on every system, and to every interface output on Core Audio, on a directly chosen ALSA interface, and on WASAPI through further output devices; no input mapping or duplex low-latency path (device, rate and buffer choice done; ASIO opt-in) | Hardware | [hardware-parity.md](hardware-parity.md) | 15–25 |
 | G-02 | **Alpha blocker.** MIDI devices: virtual input tested; physical record/playback checks on current macOS and Windows builds remain; tracks play to external MIDI ports (checked on macOS with a hardware synth, and on Windows with virtual ports and a TASCAM Model 12 over USB). No thru to gear, clock or loop/merge recording | Hardware / MIDI | [hardware-parity.md](hardware-parity.md) | 8–15 |
-| G-03 | **Alpha blocker.** Session exchange remains incomplete (AAF import of external WAV, linked MXF and embedded PCM; OMF import of embedded PCM; a first AAF export, not yet tried in another DAW; no OMF export or `.ptx`) | File formats | [file-format-parity.md](file-format-parity.md) | 50–90 |
+| G-03 | **Alpha blocker.** AAF import supports linked PCM WAV and AIFF files, mono OP-Atom MXF and embedded packed PCM on one track. AAF export awaits testing in another DAW. OMF import supports embedded PCM. OMF export and `.ptx` remain open. | File formats | [file-format-parity.md](file-format-parity.md) | 50–90 |
 | G-04 | Open correctness bugs in features counted as done (~25 issues) | Stability | this file | 25–40 |
 | G-05 | Embedded CLAP editors missing on macOS | Ecosystem | [plugin-parity.md](plugin-parity.md) | 4–9 |
-| G-06 | Compressed, converted and short sources decoded whole into RAM (recording to disk is done: #84, #888; long WAV and AIFF files play from disk) | Performance | [hardware-parity.md](hardware-parity.md) | 15–25 |
+| G-06 | Short sources, and long ones that can't play as they are when linked, copied into a Media Folder, part of a movie, or imported by command into a session never saved, decoded whole into RAM (recording to disk is done: #84, #888; long files play from disk) | Performance | [hardware-parity.md](hardware-parity.md) | 15–25 |
 | G-07 | Pro Tools comparison and wider fidelity cases (phase-1 harness in) | Features | this file | 15–25 |
 | G-08 | Built-in plugin catalogue thin and unverified | Features | [plugin-parity.md](plugin-parity.md) | 80–120 |
 | G-09 | English-first UI with pt-BR and zh-Hans catalogs (neither native-reviewed); all fixed UI strings covered, CJK fallback ships, no other Pro Tools languages and no RTL/complex-script shaping | Localization | [localization-parity.md](localization-parity.md) | 55–90 |
@@ -251,6 +251,8 @@ When you close a gap, delete its entry (or shrink it) in the same PR, and bump t
   mono/stereo PCM WAV media. It creates editable clips with source handles, relink and absolute or
   relative timecode mapping. The reader bounds cached property data to 128 MiB and rejects duplicate
   local references before expanding objects.
+- Linked mono or stereo PCM AIFF files retain clip positions, source offsets and handles (#2470).
+  SoundCraft checks the file header even when the extension is missing or misleading.
 - **Done (2026-12-08):** AAF export (`file.export_aaf`) of audio tracks, clips, clip gain, fades,
   crossfades and markers, with mono audio as WAV files beside the AAF or embedded in it. It names
   what did not carry over, by track, clip, group and marker (up to 50 names for each reason). Left
@@ -278,17 +280,18 @@ When you close a gap, delete its entry (or shrink it) in the same PR, and bump t
 - **Done (2027-01-01):** OMF 2.0 export (`file.export_omf`) from the same mapping, with the same file access. OMF has
   no markers, so they are left out and named. A session or recording past 2³¹ samples (about 12 hours at 48 kHz), and a
   list of more than 65,535 entries, is refused. Checked by reading the files back; not yet opened in another program.
-- Embedded packed PCM turnovers can be previewed from disk and imported by track. The session
+- A track can combine embedded packed PCM with linked WAV, AIFF and mono OP-Atom MXF recordings (#2599).
+  You can preview the AAF from disk and import selected tracks. The session
   copies each referenced source with all available handles, and brings in static clip gain, gain lines,
   transitions as fades (linear when the file names that curve, otherwise equal-power) and markers.
 - OMF 2.0 files with embedded PCM (up to 1 GiB, 16 MiB of audio per source) go through the same import (#1503).
 - Edits of mono OP-Atom MXF recordings are linked by file package (#1946). The recording is found in
   the chosen media folder or the Media Folders. One that isn't there keeps its edits and comes online later.
-- Songs whose files have several sample rates come in: WAVs and embedded audio at another rate than
-  the song are converted and named in the notes. Left out with their edits, and named: a linked WAV too
-  long to convert in memory (about 93 minutes in a 48 kHz song) or at a rate SoundCraft doesn't support,
-  and an MXF recording at another rate.
-- **Missing:** for AAFs with external media, clip gain, fades, transitions, markers and split channels
+- SoundCraft converts linked WAV and AIFF files and embedded audio to the song's sample rate.
+  The notes list conversions and name any files skipped along with their edits. SoundCraft skips
+  linked WAV and AIFF files at unsupported rates or too long to convert in memory (about 93 minutes
+  in a 48 kHz song). It also skips MXF recordings at a different rate.
+- **Missing:** for AAFs with only external media, clip gain, fades, transitions, markers and split channels
   (one channel of a stereo file); for embedded media, compressed essence, nested compositions with
   more than one edit or with gaps, and marker colors; transition curves other than linear and
   equal-power, plugin and pan automation, mixer settings and automation in AAF and OMF export; OMF import of external media files; opening or saving `.ptx`/`.ptf`; Media
@@ -373,9 +376,16 @@ launch #142; Linux #45, #107.
   and as soon as they are imported. An import into a saved session is copied into it at once; one
   into a session never saved (or whose folder can't be written) plays the original until a save
   copies it. If the original can't be read by then, the session is saved with a link to it.
-- **Missing:** playing compressed files, and files at another sample rate, from disk before the
-  session has been saved and opened again. A copy into a Media Folder is still decoded whole.
-- **Impact:** a session of many long compressed or converted imports can exhaust memory.
+  Long compressed files, and files at another sample rate, are converted to a WAV file on disk as
+  they are imported, and play from it.
+- **Missing:** a session never saved has a folder to convert into only when the import is made in
+  the app; by command (command line, automation) those are held in memory. The converted file of a
+  session never saved stays in the autosave folder after the session is saved or discarded, and in a
+  saved session it stays in `Audio Files` after an undo or closing without saving. A movie's
+  soundtrack is still decoded whole. A copy
+  into a Media Folder is still decoded whole, and so is a link to a compressed file or one at
+  another rate, each time it is opened.
+- **Impact:** a session of many long compressed or converted links can exhaust memory.
 - **Estimate:** ≈ 15–25 h.
 
 ### G-07. Fidelity harness against Pro Tools
@@ -516,6 +526,7 @@ missing. Out of scope unless the owner decides otherwise.
 | 2026-12-25 | minor | G-01: further output devices on WASAPI, for interfaces that Windows shows as one device per pair of outputs; outputs past the main mix's width remain on ASIO, ALSA and the web; estimates unchanged |
 | 2026-12-24 | minor | G-02 shrunk: MIDI and instrument tracks play to external MIDI ports (macOS and Windows checked, Linux to an ALSA sequencer client); thru, note chasing, default programs, clock and loop/merge recording remain; estimate 8–15 h |
 | 2026-12-23 | minor | G-01: with delay compensation on, takes line up with what was heard whatever latent plug-ins the session has; estimates unchanged |
+| 2026-12-23 | minor | G-06: long imports play from disk at once, compressed and other-rate files from a WAV they are converted into; links to such files remain. Estimate not remeasured |
 | 2026-12-23 | minor | G-06: long WAV and AIFF imports play from disk at once; compressed and converted files remain. Estimate not remeasured |
 | 2026-12-23 | trivial | G-03 shrunk: embedded AAF import keeps clip gain lines, linear fades and markers; marker colours, other transition curves and everything for AAFs with external media remain; estimates unchanged |
 | 2026-12-23 | trivial | G-01: Window › System Usage also shows the dropouts the audio device reported (xruns), or says the audio system does not report them (WASAPI playback); `ui.audio_load` returns them as `xruns`; estimates unchanged |

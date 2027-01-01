@@ -1756,7 +1756,7 @@ fn switches_do_not_click() {
         }
         out
     };
-    let cases: [(&str, &[(&str, f32)], &str, [f32; 2]); 8] = [
+    let cases: [(&str, &[(&str, f32)], &str, [f32; 2]); 13] = [
         ("phaser", &[("mix", 100.0)], "stages", [0.0, 4.0]),
         ("ring_mod", &[("frequency", 30.0)], "effect", [0.0, 1.0]),
         ("ring_mod", &[("frequency", 200.0)], "effect", [0.0, 2.0]),
@@ -1765,6 +1765,11 @@ fn switches_do_not_click() {
         ("saturator", &[], "tone", [1000.0, 20_000.0]),
         ("chorus", &[("mix", 100.0), ("rate", 5.0), ("depth", 100.0)], "spread", [0.0, 100.0]),
         ("de_esser", &[("freq", 2000.0)], "listen", [0.0, 1.0]),
+        ("de_esser", &[("freq", 2000.0), ("threshold", -60.0)], "hf_only", [0.0, 1.0]),
+        ("expander_gate", &[], "lookahead", [0.0, 1.0]),
+        ("expander_gate", &[("sc_lf_on", 1.0), ("sc_lf_freq", 200.0)], "sc_listen", [0.0, 1.0]),
+        ("expander_gate", &[("sc_listen", 1.0), ("sc_lf_freq", 200.0)], "sc_lf_on", [0.0, 1.0]),
+        ("expander_gate", &[("sc_listen", 1.0), ("sc_hf_on", 1.0), ("sc_hf_freq", 50.0)], "sc_hf_type", [0.0, 1.0]),
     ];
     for (id, set, param, ends) in cases {
         for [before, after] in [ends, [ends[1], ends[0]]] {
