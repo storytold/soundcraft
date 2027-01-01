@@ -216,6 +216,7 @@ impl SoundApp {
             injected_at: 0,
             host_keys_down: None,
             pointer_down: false,
+            edit_volume_press: false,
             wants_keyboard: false,
             sample_drop_targets: Vec::new(),
             file_drops: Default::default(),
@@ -236,6 +237,8 @@ impl SoundApp {
             gesture_acks: VecDeque::new(),
             pending_shots: Vec::new(),
             doc_epoch: 0,
+            plugin_header: Default::default(),
+            plugin_docks: Default::default(),
             host_geometry: None,
             last_tick: None,
             clock_offset: std::time::Duration::ZERO,
@@ -1022,9 +1025,13 @@ impl SoundApp {
         // Keys and text that follow the release in the pass a drag ends in are applied by this pass's widgets: the drag's
         // step ends before them, and theirs stays open for what is typed next.
         let typed_after = drag_over && ctx.input(typed_after_release);
+        let volume_release_first = std::mem::take(&mut self.edit_volume_press) && ctx.input(release_then_press);
         // A drag that ended in this pass is over, also when the press after it is in the field. A bypass gesture ends
         // its own step at its release, after writing what the pointer crossed before it.
-        if (typed_after || (drag_over || !over_it) && ctx.input(starts_gesture)) && !crate::mix_window::gesture_holds_merge(&self.engine) {
+        if (typed_after || (drag_over || !over_it) && ctx.input(starts_gesture))
+            && !volume_release_first
+            && !crate::mix_window::gesture_holds_merge(&self.engine)
+        {
             self.end_idle_merge();
         }
         drag_over && !typed_after
@@ -1041,6 +1048,13 @@ pub(crate) fn starts_gesture(input: &egui::InputState) -> bool {
         all.into_iter().all(|other| other == pressed || !input.pointer.button_down(other))
     };
     input.events.iter().any(|e| matches!(*e, egui::Event::PointerButton { button, pressed: true, .. } if alone(button)))
+}
+
+/// Whether this pass lets go of the primary button and presses a button again after it.
+fn release_then_press(input: &egui::InputState) -> bool {
+    let mut after =
+        input.events.iter().skip_while(|e| !matches!(e, egui::Event::PointerButton { button: egui::PointerButton::Primary, pressed: false, .. }));
+    after.any(|e| matches!(e, egui::Event::PointerButton { pressed: true, .. }))
 }
 
 /// Whether this pass has input for a focused control after a mouse button is let go. Escape is not counted: it cancels a
