@@ -11,6 +11,15 @@ use soundcraft_mix::{LiveMidi, MAX_CHANNELS, Parts, PartsMaker, PreparedSendSess
 use soundcraft_model::{ChannelFormat, TrackKind, TrackPlugins};
 use std::sync::{Mutex, MutexGuard, TryLockError, Weak};
 
+impl Fault {
+    /// The state of an ASIO output that runs on `record_clock`, the callback clock an input opened
+    /// before it already shares.
+    #[cfg(all(windows, feature = "asio"))]
+    pub(crate) fn with_record_clock(record_clock: std::sync::Arc<crate::record_clock::OutputClock>) -> Fault {
+        Fault { record_clock, ..Fault::default() }
+    }
+}
+
 /// How the audio output is doing, for the UI.
 #[derive(Default)]
 pub(crate) struct Fault {
@@ -1854,8 +1863,13 @@ impl AudioState {
         let at = super::latency::shift(called, lead)?;
         let when = super::latency::Moment { at, clock: self.playback_clock.map(|p| p + into) };
         // The next output frame: `read` frames into the waiting ones, which end at `next`. That may be
-        // in a later round of the loop than the frame.
-        let mut sample = self.next as f64 - (self.pending_len as f64 - self.read).max(0.0);
+        // in a later round of the loop than the frame. Once they are all read at the loop end, the
+        // next block starts at the loop start (`render_next`), so that is where the frame is.
+        let waiting = (self.pending_len as f64 - self.read).max(0.0);
+        let mut sample = match self.looped {
+            Some(l) if waiting == 0.0 && self.next >= l.end => l.start as f64,
+            _ => self.next as f64 - waiting,
+        };
         if let Some(l) = self.looped {
             for _ in 0..self.rounds_ahead {
                 if sample < l.start as f64 {

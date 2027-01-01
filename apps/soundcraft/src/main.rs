@@ -819,7 +819,9 @@ fn main() -> eframe::Result {
         let player = if no_audio {
             None
         } else {
-            Some(soundcraft_playback::Player::with_generations(engine.session_arc(), engine.state_generations(), &prefs.audio))
+            // Where the input is the output's own device on ASIO or Core Audio, it opens before the
+            // output (see `Player::with_input`); otherwise on the first record or monitor.
+            Some(soundcraft_playback::Player::with_input(engine.session_arc(), engine.state_generations(), &prefs.audio))
         };
         let mut app = SoundApp::new(engine, player, services());
         app.plugin_crash_notices = plugin_crash_notices;
