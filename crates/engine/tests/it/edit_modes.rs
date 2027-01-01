@@ -2485,3 +2485,23 @@ fn a_trim_command_inside_a_crossfade_closes_the_gap_once_in_shuffle() {
         assert_eq!(clips(&e, t), want, "{command}");
     }
 }
+
+/// An empty range trims nothing, in Shuffle as in Slip.
+#[test]
+fn trim_to_an_empty_selection_changes_nothing_in_shuffle() {
+    let (mut e, t, _) = long("shuffle", &[(0, 1000, 0), (1000, 1000, 0), (2000, 1000, 0)]);
+    let out = e.execute("edit.trim_to_selection", &json!({"tracks": [t.0], "start": 1400, "end": 1400})).unwrap();
+    assert_eq!(out["trimmed"], 0);
+    assert_eq!(clips(&e, t), [(0, 1000), (1000, 1000), (2000, 1000)]);
+}
+
+/// A selection shorter than the crossfade behind it: trimming the end moves the next clip under the start of the
+/// selection, but that clip was not in the selection and keeps all its audio.
+#[test]
+fn trim_to_selection_before_a_long_crossfade_keeps_the_next_clip_whole_in_shuffle() {
+    let (mut e, t, ids) = long("shuffle", &[(0, 1250, 0), (750, 1250, 10_000), (2000, 1000, 20_000)]);
+    let out = e.execute("edit.trim_to_selection", &json!({"tracks": [t.0], "start": 500, "end": 700})).unwrap();
+    assert_eq!(out["trimmed"], 1);
+    assert_eq!(clips(&e, t), [(0, 200), (0, 1250), (1250, 1000)]);
+    assert_eq!(e.session().find_clip(ids[1]).unwrap().1.source_offset(), 10_000);
+}

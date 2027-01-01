@@ -2189,11 +2189,16 @@ pub(crate) fn keep_shuffle_insert_levels(s: &mut Session, track: TrackId, room: 
 /// Trim clips to keep only material inside `range`. Shuffle closes the gaps, as in [`trim_start_to`] and [`trim_end_to`].
 pub fn trim_to(s: &mut Session, track: TrackId, range: Range, shuffle: bool) -> usize {
     if shuffle {
+        if range.is_empty() {
+            return 0;
+        }
         let partly = |c: &&Clip| !locked(c) && c.range().intersect(&range).is_some_and(|i| i != c.range());
         let n = s.track(track).map_or(0, |t| t.clips().iter().filter(partly).count());
+        // Looked up before the end trim: behind a long crossfade that moves the next clip under the start.
+        let under: Vec<ClipId> = clips_across(s, track, range.start).map(|c| c.id).collect();
         // The end first: the start moves what comes after it.
         trim_end_to(s, track, range.end, true);
-        trim_start_to(s, track, range.start, true);
+        trim_starts(s, track, range.start, &under, true);
         return n;
     }
     let tempo = s.tempo.clone();
@@ -2237,8 +2242,15 @@ fn clips_across(s: &Session, track: TrackId, at: Samples) -> impl Iterator<Item 
 /// Trim the start of clips under `at` to `at` (Trim Start to Insertion). In Shuffle the earliest of them keeps its
 /// place and what comes after moves up, as in [`trim_clip`].
 pub fn trim_start_to(s: &mut Session, track: TrackId, at: Samples, shuffle: bool) -> usize {
+    let under: Vec<ClipId> = clips_across(s, track, at).map(|c| c.id).collect();
+    trim_starts(s, track, at, &under, shuffle)
+}
+
+/// [`trim_start_to`] for the clips `under` alone.
+fn trim_starts(s: &mut Session, track: TrackId, at: Samples, under: &[ClipId], shuffle: bool) -> usize {
     // One clip closes the gap for all: two that crossfade under `at` would close it twice.
-    let closes = if shuffle { clips_across(s, track, at).min_by_key(|c| c.start).map(|c| c.id) } else { None };
+    let first = clips_across(s, track, at).filter(|c| under.contains(&c.id)).min_by_key(|c| c.start);
+    let closes = first.filter(|_| shuffle).map(|c| c.id);
     let tempo = s.tempo.clone();
     let tc = TimeCtx { tempo: &tempo, sr: s.sample_rate };
     let mut performances = std::mem::take(&mut s.midi_originals);
@@ -2249,7 +2261,7 @@ pub fn trim_start_to(s: &mut Session, track: TrackId, at: Samples, shuffle: bool
     let mut n = 0;
     let mut cut = Vec::new();
     for c in &mut pl.clips {
-        if locked(c) || closes == Some(c.id) {
+        if !under.contains(&c.id) || closes == Some(c.id) {
             continue;
         }
         if c.range().contains(at) && at > c.start {
