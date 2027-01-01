@@ -2348,7 +2348,7 @@ fn a_raised_offset_leaves_the_program_that_live_input_chose() {
     let heard = heard_from(s, "clap:test.wire", 3 * 512, |pos, s, eng| {
         s.tracks[0].mixer.input_monitor = true;
         if pos == 2 * 512 {
-            eng.midi.push(LiveMidi { offset: 0, port: 0, status: 0xC0, data1: 7, data2: 0 });
+            eng.midi.push(LiveMidi { status: 0xC0, data1: 7, ..Default::default() });
         }
         if pos == 3 * 512 {
             set_offset(s, 1024.0);
