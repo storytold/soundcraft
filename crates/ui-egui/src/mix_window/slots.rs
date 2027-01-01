@@ -33,8 +33,8 @@ pub(crate) fn instrument_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, r:
     let color = if enabled { t.text } else { t.text_dim };
     match held.as_deref().or(shown) {
         Some(name) => used_slot(ui.painter(), r, faces, Mark::Dot, name, color, None),
-        // A step darker than the panel it sits on, which has the other empty slots' grey.
-        None => empty_slot_in(ui, r, enabled && resp.hovered(), Mark::Dot, t.slot_empty),
+        // A step away from the panel it sits on.
+        None => empty_slot_in(ui, r, enabled && resp.hovered(), Mark::Dot, t.rack().panel_slot),
     }
     if !enabled {
         egui::Popup::close_id(ui.ctx(), egui::Popup::default_response_id(&resp));
@@ -187,9 +187,9 @@ pub(super) fn in_edit_column(ui: &Ui) -> bool {
     ui.stack().iter().any(|s| s.tags().contains(EDIT_COLUMN))
 }
 
-/// An empty insert or send slot, in the grey of the strip's panels, such as the instrument's.
+/// An empty insert or send slot.
 pub(super) fn empty_slot(ui: &Ui, r: Rect, hovered: bool, mark: Mark) {
-    empty_slot_in(ui, r, hovered, mark, Tokens::current().strip_section);
+    empty_slot_in(ui, r, hovered, mark, Tokens::current().rack().slot);
 }
 
 /// [`empty_slot`], filled with `strip_fill` in a Mix strip.
@@ -198,7 +198,8 @@ fn empty_slot_in(ui: &Ui, r: Rect, hovered: bool, mark: Mark, strip_fill: Color3
     let (fill, plain, letter) = if in_edit_column(ui) {
         (t.column_slot, t.column_mark, t.column_text)
     } else {
-        (strip_fill, t.slot_mark, t.slot_mark.lerp_to_gamma(t.text, 0.55))
+        let rack = t.rack();
+        (strip_fill, rack.mark, rack.mark.lerp_to_gamma(rack.text, 0.55))
     };
     ui.painter().rect_filled(r, 2.0, if hovered { shade(fill, 0.06) } else { fill });
     draw_mark(ui.painter(), r, mark, if matches!(mark, Mark::Send { letter: Some(_), .. }) { letter } else { plain });

@@ -37,7 +37,8 @@ pub(crate) struct MixFind {
 }
 
 impl MixFind {
-    fn active(&self) -> bool {
+    /// Whether strips are left out.
+    pub(super) fn active(&self) -> bool {
         self.spill.is_some() || !words(&self.text).is_empty()
     }
 

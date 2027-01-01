@@ -154,7 +154,7 @@ fn populated_mix_instrument_uses_readable_palette_in_real_frames() {
         // The empty instrument track's slot sits beside the populated one, drawn as an empty cell.
         let row = ordinary.rect.center().y;
         let empty = harness.output().shapes.iter().any(|shape| {
-            matches!(&shape.shape, Shape::Rect(rect) if rect.fill == palette.slot_empty
+            matches!(&shape.shape, Shape::Rect(rect) if rect.fill == palette.rack().panel_slot
                 && rect.rect.y_range().contains(row)
                 && rect.rect.min.x > ordinary.rect.max.x)
         });

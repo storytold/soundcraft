@@ -1513,6 +1513,22 @@ fn set_player_installs_live_plugins_and_none_clears_them() {
     assert!(!app.engine.has_live_plugins(), "clearing the player clears the live source");
 }
 
+/// A new session's tracks can have the ids of the old one's, and do not show the peaks those reached.
+#[test]
+fn a_new_sessions_strips_do_not_show_the_old_ones_peaks() {
+    let engine = soundcraft_engine::demo::demo_engine();
+    let player = soundcraft_playback::Player::new(engine.session_arc());
+    let mut app = SoundApp::new(engine, Some(player), Services::default());
+    let kick = app.engine.session().track_by_name("Kick").unwrap().id;
+    app.meter_snapshot.tracks.insert(kick, soundcraft_mix::StripMeter { peak: [0.9; 2], ..Default::default() });
+    app.last_meter_poll = app.uptime;
+    app.handle_transport(0.01);
+    assert!(app.meters[&kick].peak > 0.8);
+    app.engine.transport_requests.push(soundcraft_engine::TransportRequest::ResetSession);
+    app.handle_transport(0.01);
+    assert!(app.meters.get(&kick).is_none_or(|m| m.peak < 0.1), "the old session's peak is shown");
+}
+
 #[test]
 fn playback_is_told_which_plugin_windows_opened_and_closed() {
     let (a, b) = (TrackId(1), TrackId(2));

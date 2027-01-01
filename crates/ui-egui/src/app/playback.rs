@@ -3332,7 +3332,11 @@ impl SoundApp {
                         p.locate(self.engine.transport.position);
                         // Another document is another programme.
                         p.reset_loudness();
+                        // Its tracks can have the ids of the old one's, so what those last read is taken and dropped.
+                        p.take_meters(&mut self.meter_snapshot);
+                        self.last_meter_poll = self.uptime;
                     }
+                    self.meter_snapshot.tracks.clear();
                     self.meter_snapshot.loudness = soundcraft_mix::Loudness::default();
                     self.sim = None;
                     self.play_end = None;

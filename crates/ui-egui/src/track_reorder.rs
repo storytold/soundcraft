@@ -1,5 +1,5 @@
 use crate::{MainWindow, SoundApp, theme::Tokens};
-use egui::{Context, DragAndDrop, Event, LayerId, Order, PointerButton, Rect, Response, Stroke, ViewportId, pos2};
+use egui::{Context, DragAndDrop, Event, LayerId, Order, PointerButton, Rect, Response, Stroke, ViewportId};
 use serde_json::json;
 use soundcraft_model::TrackId;
 
@@ -10,6 +10,8 @@ pub const DROP_MARKER_WIDTH: f32 = 2.0;
 pub(crate) enum View {
     Tracks(MainWindow),
     Edit,
+    /// The strips of the Mix window, which stand side by side.
+    Mix,
 }
 
 struct TrackDrag {
@@ -28,6 +30,7 @@ pub(crate) fn begin(app: &SoundApp, response: &Response, track: TrackId, view: V
 
 /// The view owns the drag after its source row scrolls away. Preview folder bodies and gap markers
 /// in their respective zones, and leave the document untouched until the primary button releases.
+/// `rows` have their top and bottom, or a Mix strip its left and right, and `scroll` is the offset that way and its most.
 pub(crate) fn update(
     app: &mut SoundApp,
     ctx: &Context,
@@ -57,8 +60,14 @@ pub(crate) fn update(
     // Motion later in the same pass can move the preview but must not retarget a completed drop.
     let p = release_pos.or_else(|| ctx.pointer_latest_pos())?;
 
-    let y = p.y.clamp(viewport.min.y, viewport.max.y);
-    let mut marker = viewport.min.y;
+    // The way the tracks follow one another: down, or to the right in the Mix.
+    let across = view == View::Mix;
+    let (along, shown) = if across { (p.x, viewport.x_range()) } else { (p.y, viewport.y_range()) };
+    let between = |from: f32, to: f32| {
+        if across { viewport.with_min_x(from).with_max_x(to) } else { viewport.with_min_y(from).with_max_y(to) }
+    };
+    let clamped = along.clamp(shown.min, shown.max);
+    let mut marker = shown.min;
     let mut rows = rows.peekable();
     rows.peek()?;
     let (folder_target, moving, end, gap_to, invalid_folder) = {
@@ -67,10 +76,10 @@ pub(crate) fn update(
         let mut folder_target = None;
         let before = rows.find_map(|(id, top, bottom)| {
             let quarter = (bottom - top) * 0.25;
-            if p.y >= top + quarter && p.y <= bottom - quarter && viewport.contains(p) && s.track(id).is_some_and(|track| track.is_folder()) {
-                folder_target = Some((id, Rect::from_min_max(pos2(viewport.min.x, top + quarter), pos2(viewport.max.x, bottom - quarter))));
+            if along >= top + quarter && along <= bottom - quarter && viewport.contains(p) && s.track(id).is_some_and(|track| track.is_folder()) {
+                folder_target = Some((id, between(top + quarter, bottom - quarter)));
             }
-            if y < (top + bottom) * 0.5 {
+            if clamped < (top + bottom) * 0.5 {
                 marker = top;
                 Some(id)
             } else {
@@ -112,27 +121,38 @@ pub(crate) fn update(
         return None;
     }
     // A pane this short has no room for a marker or an edge zone, but a release above still drops.
-    if viewport.height() <= 2.0 {
+    if shown.span() <= 2.0 {
         return None;
     }
 
-    let line = marker.clamp(viewport.min.y + 1.0, viewport.max.y - 1.0);
+    let line = marker.clamp(shown.min + 1.0, shown.max - 1.0);
     ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
     let painter = ctx.layer_painter(LayerId::new(Order::Foreground, egui::Id::unique("track_reorder_marker"))).with_clip_rect(viewport);
     if !invalid_folder {
         let t = Tokens::current();
-        let mark = Stroke::new(DROP_MARKER_WIDTH, if view == View::Edit { crate::edit_window::drop_mark(&t) } else { t.accent });
-        if let Some((_, rect)) = folder_target {
-            painter.rect_stroke(rect, 0.0, mark, egui::StrokeKind::Inside);
-        } else {
-            painter.line_segment([pos2(viewport.min.x, line), pos2(viewport.max.x, line)], mark);
+        let color = match view {
+            View::Edit => crate::edit_window::drop_mark(&t),
+            View::Tracks(_) => t.accent,
+            View::Mix => crate::widgets::focus_ring_colors(&t)[0],
+        };
+        let mark = Stroke::new(DROP_MARKER_WIDTH, color);
+        // A strip has light and dark parts, so there the mark has an edge that stands out where it doesn't.
+        let edge = across.then(|| Stroke::new(DROP_MARKER_WIDTH + 2.0, crate::widgets::focus_ring_colors(&t)[1]));
+        for stroke in edge.into_iter().chain([mark]) {
+            if let Some((_, rect)) = folder_target {
+                painter.rect_stroke(rect, 0.0, stroke, egui::StrokeKind::Inside);
+            } else if across {
+                painter.vline(line, viewport.y_range(), stroke);
+            } else {
+                painter.hline(viewport.x_range(), line, stroke);
+            }
         }
     }
 
-    let edge = 24.0_f32.min(viewport.height() * 0.25);
-    let up = ((viewport.min.y + edge - p.y) / edge).clamp(0.0, 1.0);
-    let down = ((p.y - viewport.max.y + edge) / edge).clamp(0.0, 1.0);
-    let delta = 720.0 * (down - up) * dt.clamp(0.0, 0.05);
+    let edge = 24.0_f32.min(shown.span() * 0.25);
+    let back = ((shown.min + edge - along) / edge).clamp(0.0, 1.0);
+    let on = ((along - shown.max + edge) / edge).clamp(0.0, 1.0);
+    let delta = 720.0 * (on - back) * dt.clamp(0.0, 0.05);
     let (offset, max) = scroll;
     let next = (offset + delta).clamp(0.0, max);
     if delta == 0.0 || next == offset {
@@ -145,7 +165,7 @@ pub(crate) fn update(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use egui::{Modifiers, Pos2, RawInput};
+    use egui::{Modifiers, Pos2, RawInput, pos2};
 
     fn release_then_move(app: &mut SoundApp, track: TrackId, release: Pos2, later: Pos2) {
         let ctx = Context::default();

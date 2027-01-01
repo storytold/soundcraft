@@ -207,7 +207,7 @@ fn a_folder_strips_painted_colours_read_in_both_themes_and_widths() {
                     if selected {
                         assert_eq!(under, Tokens::current().name_field_sel, "{what}: a selected folder's name has the selection plate");
                     } else {
-                        assert!(body(&h, folder).contains(&under), "{what}: an unselected name stands on the strip's grey, not {under:?}");
+                        assert_eq!(under, Tokens::current().rack().ground, "{what}: an unselected name stands on the grey of the strip's sections");
                     }
                 }
                 // The button's face and the open/closed mark on it.

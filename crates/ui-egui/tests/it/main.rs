@@ -113,6 +113,7 @@ mod mix_narrow_headers;
 mod mix_preamp;
 mod mix_scrolling;
 mod mix_separate;
+mod mix_strip_drag;
 mod name_plates;
 mod new_midi_clip;
 mod new_tracks;

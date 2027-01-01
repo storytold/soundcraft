@@ -525,12 +525,15 @@ pub(crate) fn centred_pan_text(text: &str) -> &str {
     if text == "0" { ">0<" } else { text }
 }
 
+/// The room of a pan arrow and the gap beside it, as a part of the font size.
+const PAN_ARROW_ROOM: f32 = 0.7;
+
 /// Paints a [`pan_text`] with a `<` or `>` at either end drawn as a filled triangle; other text as it is.
 pub(crate) fn paint_pan_text(p: &Painter, at: egui::Pos2, anchor: Align2, text: &str, font: egui::FontId, color: Color32) {
     let arrows = ['<', '>'];
     let (before, after) = (text.chars().next().filter(|c| arrows.contains(c)), text.chars().last().filter(|c| arrows.contains(c)));
     let arrow = vec2(font.size * 0.5, font.size * 0.66);
-    let aside = arrow.x + font.size * 0.2;
+    let aside = font.size * PAN_ARROW_ROOM;
     let room = |side: Option<char>| if side.is_some() { aside } else { 0.0 };
     let galley = p.layout_no_wrap(text.trim_matches(arrows).to_owned(), font, color);
     let r = anchor.anchor_size(at, galley.size() + vec2(room(before) + room(after), 0.0));
@@ -542,6 +545,12 @@ pub(crate) fn paint_pan_text(p: &Painter, at: egui::Pos2, anchor: Align2, text: 
             if side == '<' { vec![b.left_center(), b.right_top(), b.right_bottom()] } else { vec![b.right_center(), b.left_bottom(), b.left_top()] };
         p.add(egui::Shape::convex_polygon(points, color, Stroke::NONE));
     }
+}
+
+/// How wide [`paint_pan_text`] draws a `text` with an arrow at one end.
+pub(crate) fn pan_text_width(p: &Painter, text: &str, font: egui::FontId) -> f32 {
+    let arrow = font.size * PAN_ARROW_ROOM;
+    p.layout_no_wrap(text.trim_matches(['<', '>']).to_owned(), font, Color32::WHITE).size().x + arrow
 }
 
 /// Format a pan value like a console: "<45", "0", "45>".

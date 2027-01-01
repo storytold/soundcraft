@@ -218,6 +218,8 @@ pub struct Tokens {
     pub fader_track: Color32,
     pub strip_bg: Color32,
     pub strip_section: Color32,
+    /// The dark parts of a strip in Light. Without them those parts take the strip's own colours: see [`Tokens::rack`].
+    pub dark_rack: Option<RackColours>,
     pub slot_bg: Color32,
     pub automation_line: Color32,
     /// Menu bar background.
@@ -372,6 +374,37 @@ impl ReadoutColours {
 
     /// The same as Dark: they are dark in both modes.
     pub const LIGHT: ReadoutColours = Self::DARK;
+}
+
+/// The parts of a Mix strip over and under its fader and pan controls: the sections from the preamp down to the
+/// automation mode, and the name with the comments. They are dark in Light too, as the Edit window's track columns are.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RackColours {
+    /// What they stand on, and what is written on it: the name and the letters of empty slots.
+    pub ground: Color32,
+    pub text: Color32,
+    /// The panel of a section, and its caption.
+    pub panel: Color32,
+    pub caption: Color32,
+    /// An empty insert or send slot, an empty instrument slot on its panel, and the marks on them.
+    pub slot: Color32,
+    pub panel_slot: Color32,
+    pub mark: Color32,
+    /// The comments box.
+    pub comments: Color32,
+}
+
+impl RackColours {
+    pub const LIGHT: RackColours = RackColours {
+        ground: Color32::from_rgb(50, 50, 50),
+        text: Color32::from_rgb(236, 236, 236),
+        panel: Color32::from_rgb(40, 40, 40),
+        caption: Color32::from_rgb(226, 226, 226),
+        slot: Color32::from_rgb(70, 70, 70),
+        panel_slot: Color32::from_rgb(70, 70, 70),
+        mark: Color32::from_rgb(168, 168, 168),
+        comments: Color32::from_rgb(148, 148, 148),
+    };
 }
 
 /// The colours of the surround panner and of the Renderer window's room, which are dark in both modes.
@@ -856,6 +889,7 @@ impl Tokens {
         fader_track: Color32::from_rgb(12, 12, 12),
         strip_bg: Color32::from_rgb(47, 47, 49),
         strip_section: Color32::from_rgb(36, 36, 37),
+        dark_rack: None,
         slot_bg: Color32::from_rgb(28, 28, 29),
         automation_line: Color32::from_rgb(240, 240, 240),
         menu_bar: Color32::from_rgb(22, 22, 23),
@@ -1028,6 +1062,7 @@ impl Tokens {
         fader_track: Color32::from_rgb(120, 123, 129),
         strip_bg: Color32::from_rgb(198, 200, 204),
         strip_section: Color32::from_rgb(210, 212, 216),
+        dark_rack: Some(RackColours::LIGHT),
         slot_bg: Color32::from_rgb(194, 196, 201),
         automation_line: Color32::from_rgb(30, 32, 38),
         menu_bar: Color32::from_rgb(204, 206, 210),
@@ -1127,6 +1162,20 @@ impl Tokens {
     /// The active palette, resolved from SoundCraft's craft-theme definition with the user's custom look on top.
     pub fn current() -> Tokens {
         OWN.get().unwrap_or_else(|| active().resolved[usize::from(is_light())])
+    }
+
+    /// The colours of a Mix strip's sections, name and comments.
+    pub fn rack(&self) -> RackColours {
+        self.dark_rack.unwrap_or(RackColours {
+            ground: self.strip_bg,
+            text: self.text,
+            panel: self.strip_section,
+            caption: self.section_label,
+            slot: self.strip_section,
+            panel_slot: self.slot_empty,
+            mark: self.slot_mark,
+            comments: self.slot_bg,
+        })
     }
 
     /// Fill of the edit-mode key while `mode` is the active one.
@@ -1536,7 +1585,7 @@ fn surfaces_follow_panel(t: &mut Tokens) {
         readable([top, bottom, base.slot_empty, base.slot_well].map(step), &[dim, text], panel, 0.0);
     t.insert_face = readable(base.insert_face.map(step), &[dim, text], panel, 0.0);
     t.slot_bypassed = readable(base.slot_bypassed, &[text], panel, 0.0);
-    t.slot_mark = legible(base.slot_mark, &[t.insert_face[0], t.insert_face[1], t.slot_empty], 3.0);
+    t.slot_mark = legible(base.slot_mark, &[t.insert_face[0], t.insert_face[1], t.slot_empty, t.strip_section], 3.0);
     // The Edit window's track columns have grounds of their own only beside SoundCraft's own panels.
     (t.column_bg, t.comment_bg, t.column_line) = (t.slot_well, t.slot_well, t.border);
     (t.column_slot, t.column_mark, t.column_text) = (t.slot_empty, t.slot_mark, dim);
@@ -1618,6 +1667,8 @@ fn resolve_palette(theme: &ThemeDef, mode: Mode) -> (Tokens, Vec<craft_theme::Co
         let base = steps_for(t.text, t.panel_bg);
         let strips = strips_beside(t.panel_bg, base.panel_bg, [base.strip_bg, base.strip_selected, base.strip_section]);
         [t.strip_bg, t.strip_selected, t.strip_section] = readable_strips(strips, t.text_dim, t.panel_bg);
+        // Dark parts are made for SoundCraft's own strips: beside a picked panel a strip is of one piece.
+        t.dark_rack = None;
         surfaces_follow_panel(&mut t);
     }
     if t.text != table.text {
@@ -2259,6 +2310,10 @@ mod tests {
                 for (what, ink, on) in control_pairs(&t) {
                     let ratio = contrast_ratio(ink, on);
                     assert!(ratio >= 4.5, "{name} in {mode:?}, {what}: {ink:?} on {on:?} is {ratio:.2}");
+                }
+                for on in [t.rack().slot, t.rack().panel_slot] {
+                    let ratio = contrast_ratio(t.rack().mark, on);
+                    assert!(ratio >= 3.0, "{name} in {mode:?}, mark of an empty Mix slot on {on:?} is {ratio:.2}");
                 }
                 // One ink serves all three faces, and on a mid-grey panel none reaches 4.5 on each. Then the name reads as
                 // well as the picked text does there.
@@ -3058,11 +3113,17 @@ mod tests {
     #[test]
     fn small_text_reads_on_the_faces_it_is_painted_on() {
         for (name, t) in [("dark", Tokens::DARK), ("light", Tokens::LIGHT)] {
+            for empty in [t.rack().slot, t.rack().panel_slot] {
+                assert!(contrast_ratio(t.rack().mark, empty) >= 3.0, "{name}: the mark on an empty Mix slot, {empty:?}");
+            }
             let slot = t.slot_face[0].lerp_to_gamma(t.slot_face[1], 0.5);
             let track_marker = composite(crate::edit_window::marker_band(rgb(crate::edit_window::DEFAULT_MARKER_COLOR)), t.marker_ruler);
             let mut pairs = vec![
                 ("dimmed text on a panel", t.text_dim, t.panel_bg2),
                 ("dimmed text on a selected strip", t.text_dim, t.strip_selected),
+                ("a Mix strip's name", t.rack().text, t.rack().ground),
+                ("a Mix section's caption on its panel", t.rack().caption, t.rack().panel),
+                ("a Mix section's caption on the strip", t.rack().caption, t.rack().ground),
                 ("dimmed text on a selector", t.text_dim, slot),
                 ("an active counter key", t.mode_on_text, t.mode_on),
                 ("an idle counter key", t.mode_off_text, t.counter_off),

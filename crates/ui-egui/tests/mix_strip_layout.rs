@@ -121,3 +121,28 @@ fn narrow_strips_show_ticks_without_numbers() {
     let numbers = texts(harness.output(), |t| t.galley.job.sections[0].format.font_id.size == 8.0 && SCALE.contains(&t.galley.job.text.as_str()));
     assert_eq!(numbers.count(), 0);
 }
+
+/// A language with a long word for pan leaves the word out rather than cut the value.
+#[test]
+fn a_mono_strips_pan_value_is_whole_in_every_language() {
+    let _palette = PALETTE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut harness = mix(ThemeMode::Dark);
+    harness.state_mut().run("mix.pan", json!({"track": "Kick", "pan": -1.0})).unwrap();
+    for language in soundcraft_ui_egui::localization::Language::ALL {
+        for narrow in [false, true] {
+            harness.state_mut().ui.language = language;
+            harness.state_mut().ui.narrow_mix = narrow;
+            harness.run_steps(3);
+            let values: Vec<_> = (harness.output().shapes.iter())
+                .filter_map(|s| match &s.shape {
+                    Shape::Text(t) if t.galley.job.text == "100" => Some((s.clip_rect, t.visual_bounding_rect())),
+                    _ => None,
+                })
+                .collect();
+            assert!(!values.is_empty(), "no pan value in {language:?}");
+            for (clip, value) in values {
+                assert!(clip.contains_rect(value), "{language:?}, narrow {narrow}: {value:?} is cut by {clip:?}");
+            }
+        }
+    }
+}
