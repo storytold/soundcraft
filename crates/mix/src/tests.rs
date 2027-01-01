@@ -5850,8 +5850,8 @@ struct Reloads {
 }
 
 impl Reloads {
-    /// Longer than a render waits for an instrument that reads no file, where it can tell (Windows).
-    const LOADS: std::time::Duration = std::time::Duration::from_millis(if cfg!(windows) { 400 } else { 100 });
+    /// Longer than a render waits for an instrument that reads no file, where it can tell.
+    const LOADS: std::time::Duration = std::time::Duration::from_millis(if cfg!(any(windows, target_os = "macos")) { 400 } else { 100 });
 
     fn new(changes: usize, loads: std::time::Duration) -> Self {
         Reloads {

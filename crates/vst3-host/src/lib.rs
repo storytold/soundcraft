@@ -62,6 +62,8 @@
 pub mod scan;
 
 #[cfg(not(target_arch = "wasm32"))]
+mod editor_keys;
+#[cfg(not(target_arch = "wasm32"))]
 #[allow(unsafe_code)]
 mod ffi;
 #[cfg(not(target_arch = "wasm32"))]
@@ -159,6 +161,13 @@ mod api {
     pub fn rescan() -> Vec<Vst3Descriptor> {
         registry::rescan()
     }
+    pub fn take_editor_transport_key() -> Option<super::EditorTransportKey> {
+        super::editor_keys::take().map(|(shift, command)| super::EditorTransportKey { shift, command })
+    }
+    pub fn watch_editor_keys() {
+        #[cfg(windows)]
+        ffi::install_key_hook();
+    }
     pub fn scan_new() -> Vec<Vst3Descriptor> {
         registry::scan_new()
     }
@@ -248,18 +257,30 @@ mod api {
         ffi::release_dropped(ffi::Release::All);
         ffi::exit_modules();
     }
+    pub fn hide_windows_for_exit() {
+        #[cfg(windows)]
+        ffi::hide_thread_windows();
+    }
     pub fn component_state(state: &[u8]) -> &[u8] {
         ffi::split_state(state).map_or(state, |(component, _)| component)
     }
     pub fn register_ui_thread() {
         ffi::register_ui_thread();
     }
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     pub fn reads_of_process() -> Option<u64> {
         ffi::window::reads_of_process()
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "macos")))]
     pub fn reads_of_process() -> Option<u64> {
+        None
+    }
+    #[cfg(target_os = "macos")]
+    pub fn memory_of_process() -> Option<u64> {
+        ffi::window::memory_of_process()
+    }
+    #[cfg(not(target_os = "macos"))]
+    pub fn memory_of_process() -> Option<u64> {
         None
     }
 }
@@ -280,6 +301,10 @@ mod api {
     pub fn rescan() -> Vec<Vst3Descriptor> {
         Vec::new()
     }
+    pub fn take_editor_transport_key() -> Option<super::EditorTransportKey> {
+        None
+    }
+    pub fn watch_editor_keys() {}
     pub fn scan_new() -> Vec<Vst3Descriptor> {
         Vec::new()
     }
@@ -355,11 +380,15 @@ mod api {
     }
     pub fn release_dropped() {}
     pub fn shutdown() {}
+    pub fn hide_windows_for_exit() {}
     pub fn component_state(state: &[u8]) -> &[u8] {
         state
     }
     pub fn register_ui_thread() {}
     pub fn reads_of_process() -> Option<u64> {
+        None
+    }
+    pub fn memory_of_process() -> Option<u64> {
         None
     }
 }
@@ -371,9 +400,39 @@ pub fn scan() -> Vec<Vst3Descriptor> {
     api::scan()
 }
 
-/// Forgets the cached scan (and remembered failures) and scans again.
+/// Forgets the cached scan (and remembered failures) and scans again. The scan runs without
+/// holding the registry lock, so [`scan`] and [`cached`] answer from the previous list meanwhile.
 pub fn rescan() -> Vec<Vst3Descriptor> {
     api::rescan()
+}
+
+/// A Space press made while the editor of a VST3 or CLAP plugin had the keyboard.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EditorTransportKey {
+    pub shift: bool,
+    /// Ctrl (Windows, Linux) or Cmd (macOS).
+    pub command: bool,
+}
+
+/// The Space press waiting from a plugin editor window, if any; each press is returned once. The
+/// app maps it to the same transport command as Space in its own window. Only Windows editors
+/// report keys so far; elsewhere this is always `None`.
+pub fn take_editor_transport_key() -> Option<EditorTransportKey> {
+    api::take_editor_transport_key()
+}
+
+/// Notes Space presses in plugin editors from here on, for [`take_editor_transport_key`]. Opening a VST3 editor does this
+/// by itself; the app calls it for CLAP editors, which the same hook serves so that one press counts once. Call it on the
+/// thread that owns the windows; again does nothing.
+pub fn watch_editor_keys() {
+    api::watch_editor_keys();
+}
+
+/// Hides the app's windows (Windows only; elsewhere nothing happens). Called at exit before plugins
+/// are unloaded, which can take seconds: the window disappears at once instead of showing "Not
+/// responding" until the process ends. Call it on the thread that owns the windows.
+pub fn hide_windows_for_exit() {
+    api::hide_windows_for_exit()
 }
 
 /// Scans for new and changed plugin files only: a file already read whose modified time hasn't changed is not read
@@ -442,6 +501,12 @@ pub enum ScanState {
     Ready(Vec<Vst3Descriptor>),
     /// Still scanning: `done` of `total` files so far (`total` is 0 until the files are listed).
     Scanning { done: usize, total: usize },
+}
+
+/// Whether the plugin list is ready. Copies nothing and starts nothing, so a UI can ask every
+/// frame while it draws the scan's progress ([`scan_progress`]).
+pub fn scan_done() -> bool {
+    is_scanned()
 }
 
 /// For the UI thread: the plugins if the scan is done, otherwise how far it got, never waiting
@@ -523,10 +588,17 @@ pub fn register_ui_thread() {
     api::register_ui_thread()
 }
 
-/// How many times this process has read from files and devices so far, plugins included (Windows; `None` elsewhere). No
-/// plugin says when it has loaded its sounds, but while one does, this goes up.
+/// How much this process has read from files so far, plugins included: how many times on Windows, how many bytes that
+/// came from a disk on macOS, `None` elsewhere. No plugin says when it has loaded its sounds, but while one does, this
+/// goes up.
 pub fn reads_of_process() -> Option<u64> {
     api::reads_of_process()
+}
+
+/// How many bytes of memory this process takes up now (macOS; `None` elsewhere). It grows while a plugin loads sounds
+/// that the system still had in memory, which [`reads_of_process`] doesn't show there.
+pub fn memory_of_process() -> Option<u64> {
+    api::memory_of_process()
 }
 
 /// Paints the app's window from a helper thread. Windows sends a paint only once no other message

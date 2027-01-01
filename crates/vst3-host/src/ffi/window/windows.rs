@@ -16,21 +16,21 @@ use windows_sys::Win32::System::LibraryLoader::{
 };
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetCurrentThreadId, GetProcessIoCounters, IO_COUNTERS};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    GetActiveWindow, GetFocus, GetKeyState, SetActiveWindow, SetFocus, VK_CONTROL, VK_MENU, VK_SHIFT, VK_SPACE,
+    GetActiveWindow, GetFocus, GetKeyState, SetActiveWindow, SetFocus, VK_CONTROL, VK_SHIFT, VK_SPACE,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AdjustWindowRectEx, CS_GLOBALCLASS, CS_HREDRAW, CS_VREDRAW, CallNextHookEx, CallWindowProcA, CallWindowProcW, CreateWindowExW, DefWindowProcA,
-    DefWindowProcW, DestroyWindow, DispatchMessageW, EnumChildWindows, EnumThreadWindows, FindWindowExW, GA_ROOT, GCLP_WNDPROC, GUI_INMENUMODE,
-    GUITHREADINFO, GW_OWNER, GWL_EXSTYLE, GWL_STYLE, GWLP_HINSTANCE, GWLP_HWNDPARENT, GWLP_USERDATA, GWLP_WNDPROC, GetAncestor, GetClassInfoExW,
-    GetClassLongPtrA, GetClassLongPtrW, GetClassNameW, GetClientRect, GetCursorPos, GetGUIThreadInfo, GetPropW, GetWindow, GetWindowLongPtrA,
-    GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, HC_ACTION, HHOOK, HWND_MESSAGE, HWND_TOP, IDC_ARROW, IsChild, IsIconic, IsWindow,
-    IsWindowUnicode, IsWindowVisible, LoadCursorW, MSG, PM_REMOVE, PeekMessageW, PostMessageW, PostQuitMessage, RegisterClassExW, RemovePropW,
-    SIZE_MINIMIZED, SW_HIDE, SW_SHOW, SW_SHOWNA, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow,
-    SetParent, SetPropW, SetWindowLongPtrA, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, SetWindowsHookExW, ShowWindow, UnhookWindowsHookEx,
-    WH_GETMESSAGE, WM_APP, WM_CLOSE, WM_CREATE, WM_IME_COMPOSITION, WM_IME_COMPOSITIONFULL, WM_IME_ENDCOMPOSITION, WM_IME_NOTIFY, WM_IME_SELECT,
-    WM_IME_SETCONTEXT, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_NCDESTROY, WM_PARENTNOTIFY, WM_QUIT, WM_RBUTTONDOWN,
-    WM_SIZE, WM_SIZING, WM_TIMER, WNDCLASSEXW, WNDPROC, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_OVERLAPPED,
-    WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
+    DefWindowProcW, DestroyWindow, DispatchMessageW, EnumChildWindows, EnumThreadWindows, FindWindowExW, GA_PARENT, GA_ROOT, GCLP_WNDPROC,
+    GUI_INMENUMODE, GUITHREADINFO, GW_OWNER, GWL_EXSTYLE, GWL_STYLE, GWLP_HINSTANCE, GWLP_HWNDPARENT, GWLP_USERDATA, GWLP_WNDPROC, GetAncestor,
+    GetClassInfoExW, GetClassLongPtrA, GetClassLongPtrW, GetClassNameW, GetClientRect, GetCursorPos, GetGUIThreadInfo, GetPropW, GetWindow,
+    GetWindowLongPtrA, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, HC_ACTION, HHOOK, HWND_MESSAGE, HWND_TOP, IDC_ARROW, IsChild,
+    IsIconic, IsWindow, IsWindowUnicode, IsWindowVisible, LoadCursorW, MSG, PM_REMOVE, PeekMessageW, PostMessageW, PostQuitMessage, RegisterClassExW,
+    RemovePropW, SIZE_MINIMIZED, SW_HIDE, SW_SHOW, SW_SHOWNA, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    SetForegroundWindow, SetParent, SetPropW, SetWindowLongPtrA, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, SetWindowsHookExW, ShowWindow,
+    UnhookWindowsHookEx, WH_GETMESSAGE, WH_KEYBOARD, WM_APP, WM_CLOSE, WM_CREATE, WM_IME_COMPOSITION, WM_IME_COMPOSITIONFULL, WM_IME_ENDCOMPOSITION,
+    WM_IME_NOTIFY, WM_IME_SELECT, WM_IME_SETCONTEXT, WM_IME_STARTCOMPOSITION, WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_NCDESTROY, WM_PARENTNOTIFY, WM_QUIT,
+    WM_RBUTTONDOWN, WM_SIZE, WM_SIZING, WM_TIMER, WNDCLASSEXW, WNDPROC, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_MAXIMIZEBOX, WS_MINIMIZEBOX,
+    WS_OVERLAPPED, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
 };
 use windows_sys::core::{PCWSTR, w};
 
@@ -47,6 +47,94 @@ fn wide(s: &str) -> Vec<u16> {
 }
 
 const STYLE: u32 = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN;
+
+/// The editor window class (see [`class_name`]).
+const CLASS_NAME: &str = "SoundCraftVst3Editor";
+/// The one of `soundcraft-clap-host`'s editor windows, which [`key_hook`] watches too.
+const CLAP_CLASS_NAME: &str = "SoundCraftClapEditor";
+
+/// The window class of `hwnd`, lossily decoded.
+fn class_of(hwnd: HWND) -> String {
+    let mut buf = [0u16; 64];
+    // SAFETY: `buf` is writable for the `buf.len()` characters passed; a bad handle only returns 0.
+    let n = unsafe { GetClassNameW(hwnd, buf.as_mut_ptr(), buf.len() as i32) };
+    String::from_utf16_lossy(&buf[..usize::try_from(n).unwrap_or(0).min(buf.len())])
+}
+
+/// Standard text-entry controls: a space typed there is text, not a transport key.
+fn is_text_class(class: &str) -> bool {
+    let c = class.to_ascii_lowercase();
+    c.starts_with("edit") || c.starts_with("richedit") || c.starts_with("combo")
+}
+
+/// Whether this thread shows a caret, as a text field does, or a menu.
+fn typing_or_in_menu() -> bool {
+    // SAFETY: plain data, for which zeroes are valid.
+    let mut gui: GUITHREADINFO = unsafe { std::mem::zeroed() };
+    gui.cbSize = std::mem::size_of::<GUITHREADINFO>() as u32;
+    // SAFETY: this thread's own state, written to `gui`, whose size is given.
+    let known = unsafe { GetGUIThreadInfo(GetCurrentThreadId(), &mut gui) } != 0;
+    known && (!gui.hwndCaret.is_null() || gui.flags & GUI_INMENUMODE != 0)
+}
+
+/// The editor window of a VST3 or CLAP plugin that has the keyboard, itself or in a plugin's window in it: one of its own,
+/// or one docked in SoundCraft's plugin window.
+fn editor_with_keyboard() -> Option<HWND> {
+    // SAFETY: `GetFocus` takes no arguments; it reports this thread's focused window (or null).
+    let mut h = unsafe { GetFocus() };
+    while !h.is_null() {
+        if matches!(class_of(h).as_str(), CLASS_NAME | CLAP_CLASS_NAME) {
+            return Some(h);
+        }
+        // SAFETY: a window of this thread; only reads the one it is in, which is null for a top-level window's desktop.
+        h = unsafe { GetAncestor(h, GA_PARENT) };
+    }
+    None
+}
+
+/// Keyboard hook of the main thread, for the editors of both plugin formats. The editor window and the plugin windows in
+/// it get their keys directly, so the app's own window never sees them: Space (alone, Shift or Ctrl, not held down) is
+/// noted for the UI, which runs the transport command (see `editor_keys`). An editor in a window of its own gets the key
+/// too, so a plugin that uses Space itself still works. One docked in SoundCraft's window doesn't: a plugin that hands on
+/// the keys it doesn't use would give it to SoundCraft a second time.
+unsafe extern "system" fn key_hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if code == HC_ACTION as i32 && wparam == usize::from(VK_SPACE) {
+        let flags = lparam as u32;
+        let released = flags & (1 << 31) != 0;
+        let repeat = flags & (1 << 30) != 0;
+        let alt = flags & (1 << 29) != 0;
+        // SAFETY: `GetFocus` takes no arguments; it reports this thread's focused window (or null).
+        let text = || is_text_class(&class_of(unsafe { GetFocus() })) || typing_or_in_menu();
+        if !released
+            && !alt
+            && let Some(editor) = editor_with_keyboard().filter(|_| !text())
+        {
+            if !repeat {
+                // SAFETY: `GetKeyState` takes a virtual-key code and only reads the key state.
+                let (shift, ctrl) = unsafe { (GetKeyState(i32::from(VK_SHIFT)) < 0, GetKeyState(i32::from(VK_CONTROL)) < 0) };
+                crate::editor_keys::post(shift, ctrl);
+            }
+            if is_docked(editor) {
+                return 1;
+            }
+        }
+    }
+    // SAFETY: passing the hook's own arguments on to the next hook; a null hook handle is allowed.
+    unsafe { CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam) }
+}
+
+/// Installs the keyboard hook on the calling (main) thread, once.
+pub(crate) fn install_key_hook() {
+    static INSTALLED: OnceLock<()> = OnceLock::new();
+    INSTALLED.get_or_init(|| {
+        // SAFETY: a thread-local hook (null module, this thread's id) whose procedure is a plain
+        // function that lives for the whole process.
+        let hook = unsafe { SetWindowsHookExW(WH_KEYBOARD, Some(key_hook), std::ptr::null_mut(), GetCurrentThreadId()) };
+        if hook.is_null() {
+            log::warn!("Plugin editors: cannot watch for Space, so it won't start or stop playback from an editor window");
+        }
+    });
+}
 
 /// What the window procedure shares with its `HostWindow`, kept in the window's user data
 /// (one `Arc` reference, stored by `new` and released on `WM_NCDESTROY`).
@@ -132,14 +220,13 @@ fn top_level(h: HWND) -> HWND {
 }
 
 thread_local! {
-    /// The docked host windows, each with the hook that hands on their Space key ([`hand_on_space`]).
+    /// The docked host windows, each with the hook that takes the keyboard back from them ([`hand_back_keyboard`]).
     static DOCKED: RefCell<Vec<(HWND, HHOOK)>> = const { RefCell::new(Vec::new()) };
 }
 
-/// Space plays and stops SoundCraft from a docked editor too, whichever of its windows a click gave the keyboard.
-fn watch_space(h: HWND) {
+fn watch_clicks(h: HWND) {
     // SAFETY: a hook on this thread's own messages, taken off by `stop_watching` before the window goes.
-    let hook = unsafe { SetWindowsHookExW(WH_GETMESSAGE, Some(hand_on_space), std::ptr::null_mut(), GetCurrentThreadId()) };
+    let hook = unsafe { SetWindowsHookExW(WH_GETMESSAGE, Some(hand_back_keyboard), std::ptr::null_mut(), GetCurrentThreadId()) };
     if !hook.is_null() {
         DOCKED.with_borrow_mut(|docked| docked.push((h, hook)));
     }
@@ -148,22 +235,18 @@ fn watch_space(h: HWND) {
 fn stop_watching(h: HWND) {
     let hooks: Vec<HHOOK> = DOCKED.with_borrow_mut(|docked| docked.extract_if(.., |(window, _)| *window == h).map(|(_, hook)| hook).collect());
     for hook in hooks {
-        // SAFETY: a hook `watch_space` installed on this thread, taken out of the list, so removed once.
+        // SAFETY: a hook `watch_clicks` installed on this thread, taken out of the list, so removed once.
         unsafe { UnhookWindowsHookEx(hook) };
     }
 }
 
-/// Gives SoundCraft's window the keyboard back for a Space press in a docked editor, which it then gets, and for a click
-/// on what is around the editor: Windows leaves the keyboard with the editor there, and the rows' text fields without.
-unsafe extern "system" fn hand_on_space(code: i32, removed: WPARAM, message: LPARAM) -> LRESULT {
+/// Gives SoundCraft's window the keyboard back for a click on what is around a docked editor: Windows leaves it with the
+/// editor there, and the rows' text fields without.
+unsafe extern "system" fn hand_back_keyboard(code: i32, removed: WPARAM, message: LPARAM) -> LRESULT {
     if code == HC_ACTION as i32 && removed == PM_REMOVE as usize {
-        // SAFETY: for `WH_GETMESSAGE`, `message` points to the message being returned, which the hook may change.
-        let msg = unsafe { &mut *(message as *mut MSG) };
-        let space = msg.message == WM_KEYDOWN && msg.wParam == usize::from(VK_SPACE) && space_plays(msg.hwnd);
-        if space {
-            msg.hwnd = top_level(msg.hwnd);
-        }
-        if space || matches!(msg.message, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN) && around_docked(msg.hwnd) {
+        // SAFETY: for `WH_GETMESSAGE`, `message` points to the message being returned.
+        let msg = unsafe { &*(message as *const MSG) };
+        if matches!(msg.message, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN) && around_docked(msg.hwnd) {
             // SAFETY: a live window of this thread.
             unsafe { SetFocus(msg.hwnd) };
         }
@@ -182,22 +265,6 @@ fn around_docked(h: HWND) -> bool {
 fn in_docked(h: HWND) -> bool {
     // SAFETY: `IsChild` accepts any value.
     DOCKED.with_borrow(|docked| docked.iter().any(|(window, _)| *window == h || unsafe { IsChild(*window, h) } != 0))
-}
-
-/// Whether Space at `h` is meant for the transport: in a docked window, alone, and not typed into a text field, which
-/// shows a caret, or a menu.
-fn space_plays(h: HWND) -> bool {
-    // SAFETY: only reads the keyboard's state as of this message.
-    let held = |key: u16| unsafe { GetKeyState(i32::from(key)) } < 0;
-    if !in_docked(h) || held(VK_SHIFT) || held(VK_CONTROL) || held(VK_MENU) {
-        return false;
-    }
-    // SAFETY: plain data, for which zeroes are valid.
-    let mut gui: GUITHREADINFO = unsafe { std::mem::zeroed() };
-    gui.cbSize = std::mem::size_of::<GUITHREADINFO>() as u32;
-    // SAFETY: this thread's own state, written to `gui`, whose size is given.
-    let known = unsafe { GetGUIThreadInfo(GetCurrentThreadId(), &mut gui) } != 0;
-    !known || gui.hwndCaret.is_null() && gui.flags & GUI_INMENUMODE == 0
 }
 
 /// Shows all of a docked window but what is `covered`, or everything.
@@ -295,7 +362,7 @@ fn class_name() -> Option<&'static [u16]> {
     static CLASS: OnceLock<Option<Vec<u16>>> = OnceLock::new();
     CLASS
         .get_or_init(|| {
-            let name = wide("SoundCraftVst3Editor");
+            let name = wide(CLASS_NAME);
             // SAFETY: null asks for this process's module handle.
             let instance = unsafe { GetModuleHandleW(std::ptr::null()) };
             let wc = WNDCLASSEXW {
@@ -395,6 +462,7 @@ impl HostWindow {
         }
         // `AdjustWindowRectEx` assumed the system DPI; size the client area by the real frame.
         resize(hwnd, w, h);
+        install_key_hook();
         Ok(HostWindow { hwnd, state })
     }
 
@@ -517,7 +585,7 @@ impl HostWindow {
                 SetWindowLongPtrW(h, GWL_STYLE, ((style & !FRAME) | WS_CHILD) as _);
                 SetParent(h, parent);
             }
-            watch_space(h);
+            watch_clicks(h);
         }
         let flags = if first { SWP_FRAMECHANGED | SWP_NOACTIVATE } else { SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE };
         // SAFETY: as above.
@@ -1356,6 +1424,67 @@ mod tests {
         assert!(t.expect("spawn").join().is_ok());
     }
 
+    /// Space typed in an editor is noted once, with its modifiers left to the key state. A docked editor doesn't get the
+    /// key, so nothing in it can hand it to SoundCraft again; an editor in a window of its own does. A text field of the
+    /// plugin keeps it in both.
+    #[test]
+    fn an_editors_space_is_noted_once_and_kept_from_a_docked_editor() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::WS_VISIBLE;
+        let t = std::thread::Builder::new().name("main".into()).spawn(|| {
+            let _ui = crate::ffi::claim_test_ui_thread();
+            let _keys = crate::editor_keys::tests::alone();
+            let app = HostWindow::new("App", 300.0, 200.0).expect("app window");
+            let editor = HostWindow::new("Editor", 200.0, 100.0).expect("window");
+            editor.raise();
+            let child = |class: PCWSTR| {
+                // SAFETY: a system class; the child goes with our live window.
+                unsafe {
+                    CreateWindowExW(
+                        0,
+                        class,
+                        w!(""),
+                        WS_CHILD | WS_VISIBLE,
+                        0,
+                        0,
+                        50,
+                        20,
+                        editor.raw() as HWND,
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                        std::ptr::null(),
+                    )
+                }
+            };
+            let (view, text) = (child(w!("STATIC")), child(w!("EDIT")));
+            // Whether the press was noted, and whether the hook kept it from the plugin.
+            let press = |at: HWND, flags: u32| {
+                crate::editor_keys::take();
+                // SAFETY: a live window of this thread; the hook only reads its arguments and the focus.
+                let kept = unsafe {
+                    SetFocus(at);
+                    assert_eq!(GetFocus(), at, "the window has the keyboard");
+                    key_hook(HC_ACTION as i32, usize::from(VK_SPACE), flags as LPARAM)
+                };
+                (crate::editor_keys::take().is_some(), kept != 0)
+            };
+            const HELD: u32 = 1 << 30;
+            const RELEASED: u32 = 1 << 31;
+            assert_eq!(press(view, 0), (true, false), "in a window of its own");
+            assert_eq!(press(view, HELD), (false, false));
+            assert_eq!(press(text, 0), (false, false), "a text field");
+            let dock = Dock { window: app.raw() as _, owner: 0, x: 0, y: 0, covered: Vec::new() };
+            assert!(editor.dock(&dock));
+            assert_eq!(press(view, 0), (true, true), "docked");
+            assert_eq!(press(view, HELD), (false, true), "held down, it neither plays again nor reaches the plugin");
+            assert_eq!(press(view, RELEASED), (false, false));
+            assert_eq!(press(text, 0), (false, false), "a text field in a docked editor");
+            editor.undock();
+            editor.close();
+            app.close();
+        });
+        assert!(t.expect("spawn").join().is_ok());
+    }
+
     const WORK: RECT = RECT { left: -1920, top: 0, right: 0, bottom: 1040 };
     const RIGHT_WORK: RECT = RECT { left: 0, top: 0, right: 1920, bottom: 1040 };
 
@@ -2119,4 +2248,16 @@ mod tests {
             .join()
             .expect("join");
     }
+}
+
+/// Hides every top-level window of the calling thread: the app's own window and any plugin editor
+/// windows. Used at exit, so the windows vanish at once while plugins are still being unloaded.
+pub(crate) fn hide_thread_windows() {
+    unsafe extern "system" fn hide(hwnd: HWND, _: LPARAM) -> i32 {
+        // SAFETY: `hwnd` is a window handle Windows just handed to this callback.
+        unsafe { ShowWindow(hwnd, SW_HIDE) };
+        1
+    }
+    // SAFETY: the callback only hides the windows it is given and does not outlive the call.
+    unsafe { EnumThreadWindows(GetCurrentThreadId(), Some(hide), 0) };
 }

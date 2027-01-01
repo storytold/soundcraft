@@ -63,6 +63,7 @@ User report #152: a saved instrument level does not reach the bounce.
 | 2026-12-30 | minor | Dynamics: the Expander/Gate has its own window in four skins, look-ahead, and high and low filters with Listen on its side-chain |
 | 2026-12-30 | minor | Reverb: one Reverb (`reverb`) with seven types in three sizes and a window of its own; Room and Plate Reverb stay as they are; 32 processors + 4 instruments |
 | 2026-12-30 | minor | Dynamics: the Compressor has its own window, with levels in and out, gain reduction and four skins |
+| 2026-12-29 | minor | macOS: offline renders wait for hosted instruments until there was no sign of loading for 1 s (20 s at most per render). A sign is data read from a disk, or 16 MB more memory in use |
 | 2026-12-28 | trivial | macOS hardened-runtime entitlement: ✅, checked in the signed 0.21.0 build (#153) |
 | 2026-12-27 | minor | Windows: offline renders hand VST3 plugins the messages they post to their own windows, so EZdrummer 3 is no longer silent in a bounce. They wait 250 ms for hosted instruments, or once a file was read, until none was for 1 s (20 s at most per render). That is a guess at when an instrument has loaded: on a very busy machine a bounce can still lack sounds |
 | 2026-12-29 | minor | Instruments: Drum Kit (`drum_kit`), 16 pads with synthesized drum voices (#3761) |

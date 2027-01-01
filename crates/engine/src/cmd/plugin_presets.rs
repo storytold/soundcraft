@@ -46,7 +46,7 @@ pub fn specs() -> Vec<CommandSpec> {
             shortcut: None,
             params: "{track?, slot: 0..9 | a..j | \"instrument\", plugin: id, state: base64 | null, params: {id: number}, held?: [ids], preset?: name} → {track, slot, plugin, preset, linked: [tracks whose linked insert took them too], skipped: linked tracks with another plugin there}. Replaces all of a hosted plugin's settings: `state` is what the plugin itself saved, null for the settings it starts with, and `params` are the values set over it; one left out is no longer set. `held` names those of `params` that `state` already holds: they are shown, and not sent to the plugin on top of it. The plugin in the slot has to be `plugin`. `params` keys are exact parameter ids, and values are clamped as mix.insert_params does. The plugin is not tried first: one that refuses the state says so once it is loaded. One undo step; not journaled (states can be large).",
             enabled: has_selection,
-            run: set,
+            run: super::CommandRun::Immediate(set),
             journal: false,
             undoable: true,
             view: false,

@@ -20,6 +20,8 @@ pub mod appearance;
 mod batch_rename;
 pub mod bounce;
 pub mod channel_titles;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod clip_export;
 pub mod control;
 mod controls;
 pub mod credits;
@@ -93,6 +95,7 @@ pub use panels::windows;
 
 mod app;
 mod capture;
+mod scan_overlay;
 mod services;
 mod solo_mute;
 mod state;
@@ -1431,6 +1434,8 @@ pub struct SoundApp {
     pub(crate) stems: Option<bounce::StemsExport>,
     /// Audio files importing in the background (issue #597).
     pub imports: import::Imports,
+    #[cfg(not(target_arch = "wasm32"))]
+    clip_export: clip_export::ClipExportState,
     /// The command rendering audio in the background.
     pub work: work::Works,
     /// The session being read in the background, to open next.

@@ -18,22 +18,19 @@ use windows_sys::Win32::System::LibraryLoader::{
     GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, GetModuleFileNameW, GetModuleHandleExW, GetModuleHandleW,
 };
 use windows_sys::Win32::System::Threading::GetCurrentThreadId;
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    GetActiveWindow, GetFocus, GetKeyState, SetActiveWindow, SetFocus, VK_CONTROL, VK_MENU, VK_SHIFT, VK_SPACE,
-};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetActiveWindow, GetFocus, SetActiveWindow, SetFocus};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AdjustWindowRectEx, CS_GLOBALCLASS, CS_HREDRAW, CS_VREDRAW, CallNextHookEx, CallWindowProcA, CallWindowProcW, CreateWindowExW, DefWindowProcA,
-    DefWindowProcW, DestroyWindow, DispatchMessageW, EnumChildWindows, EnumThreadWindows, FindWindowExW, GA_ROOT, GCLP_WNDPROC, GUI_INMENUMODE,
-    GUITHREADINFO, GW_OWNER, GWL_EXSTYLE, GWL_STYLE, GWLP_HINSTANCE, GWLP_HWNDPARENT, GWLP_USERDATA, GWLP_WNDPROC, GetAncestor, GetClassInfoExW,
-    GetClassLongPtrA, GetClassLongPtrW, GetClassNameW, GetClientRect, GetCursorPos, GetGUIThreadInfo, GetPropW, GetWindow, GetWindowLongPtrA,
-    GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, HC_ACTION, HHOOK, HWND_MESSAGE, HWND_TOP, IDC_ARROW, IsChild, IsIconic, IsWindow,
-    IsWindowUnicode, IsWindowVisible, LoadCursorW, MSG, PM_REMOVE, PeekMessageW, PostQuitMessage, RegisterClassExW, RemovePropW, SIZE_MINIMIZED,
-    SW_HIDE, SW_SHOW, SW_SHOWNA, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow, SetParent, SetPropW,
-    SetWindowLongPtrA, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, SetWindowsHookExW, ShowWindow, UnhookWindowsHookEx, WH_GETMESSAGE, WM_CLOSE,
-    WM_CREATE, WM_IME_COMPOSITION, WM_IME_COMPOSITIONFULL, WM_IME_ENDCOMPOSITION, WM_IME_NOTIFY, WM_IME_SELECT, WM_IME_SETCONTEXT,
-    WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_NCDESTROY, WM_PARENTNOTIFY, WM_QUIT, WM_RBUTTONDOWN, WM_SIZE, WM_SIZING,
-    WM_TIMER, WNDCLASSEXW, WNDPROC, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_POPUP, WS_SYSMENU,
-    WS_THICKFRAME,
+    DefWindowProcW, DestroyWindow, DispatchMessageW, EnumChildWindows, EnumThreadWindows, FindWindowExW, GA_ROOT, GCLP_WNDPROC, GW_OWNER,
+    GWL_EXSTYLE, GWL_STYLE, GWLP_HINSTANCE, GWLP_HWNDPARENT, GWLP_USERDATA, GWLP_WNDPROC, GetAncestor, GetClassInfoExW, GetClassLongPtrA,
+    GetClassLongPtrW, GetClassNameW, GetClientRect, GetCursorPos, GetPropW, GetWindow, GetWindowLongPtrA, GetWindowLongPtrW, GetWindowRect,
+    GetWindowThreadProcessId, HC_ACTION, HHOOK, HWND_MESSAGE, HWND_TOP, IDC_ARROW, IsChild, IsIconic, IsWindow, IsWindowUnicode, IsWindowVisible,
+    LoadCursorW, MSG, PM_REMOVE, PeekMessageW, PostQuitMessage, RegisterClassExW, RemovePropW, SIZE_MINIMIZED, SW_HIDE, SW_SHOW, SW_SHOWNA,
+    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow, SetParent, SetPropW, SetWindowLongPtrA,
+    SetWindowLongPtrW, SetWindowPos, SetWindowTextW, SetWindowsHookExW, ShowWindow, UnhookWindowsHookEx, WH_GETMESSAGE, WM_CLOSE, WM_CREATE,
+    WM_IME_COMPOSITION, WM_IME_COMPOSITIONFULL, WM_IME_ENDCOMPOSITION, WM_IME_NOTIFY, WM_IME_SELECT, WM_IME_SETCONTEXT, WM_IME_STARTCOMPOSITION,
+    WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_NCDESTROY, WM_PARENTNOTIFY, WM_QUIT, WM_RBUTTONDOWN, WM_SIZE, WM_SIZING, WM_TIMER, WNDCLASSEXW, WNDPROC,
+    WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
 };
 use windows_sys::core::{PCWSTR, w};
 
@@ -134,14 +131,13 @@ fn top_level(h: HWND) -> HWND {
 }
 
 thread_local! {
-    /// The docked host windows, each with the hook that hands on their Space key ([`hand_on_space`]).
+    /// The docked host windows, each with the hook that takes the keyboard back from them ([`hand_back_keyboard`]).
     static DOCKED: RefCell<Vec<(HWND, HHOOK)>> = const { RefCell::new(Vec::new()) };
 }
 
-/// Space plays and stops SoundCraft from a docked editor too, whichever of its windows a click gave the keyboard.
-fn watch_space(h: HWND) {
+fn watch_clicks(h: HWND) {
     // SAFETY: a hook on this thread's own messages, taken off by `stop_watching` before the window goes.
-    let hook = unsafe { SetWindowsHookExW(WH_GETMESSAGE, Some(hand_on_space), std::ptr::null_mut(), GetCurrentThreadId()) };
+    let hook = unsafe { SetWindowsHookExW(WH_GETMESSAGE, Some(hand_back_keyboard), std::ptr::null_mut(), GetCurrentThreadId()) };
     if !hook.is_null() {
         DOCKED.with_borrow_mut(|docked| docked.push((h, hook)));
     }
@@ -150,22 +146,18 @@ fn watch_space(h: HWND) {
 fn stop_watching(h: HWND) {
     let hooks: Vec<HHOOK> = DOCKED.with_borrow_mut(|docked| docked.extract_if(.., |(window, _)| *window == h).map(|(_, hook)| hook).collect());
     for hook in hooks {
-        // SAFETY: a hook `watch_space` installed on this thread, taken out of the list, so removed once.
+        // SAFETY: a hook `watch_clicks` installed on this thread, taken out of the list, so removed once.
         unsafe { UnhookWindowsHookEx(hook) };
     }
 }
 
-/// Gives SoundCraft's window the keyboard back for a Space press in a docked editor, which it then gets, and for a click
-/// on what is around the editor: Windows leaves the keyboard with the editor there, and the rows' text fields without.
-unsafe extern "system" fn hand_on_space(code: i32, removed: WPARAM, message: LPARAM) -> LRESULT {
+/// Gives SoundCraft's window the keyboard back for a click on what is around a docked editor: Windows leaves it with the
+/// editor there, and the rows' text fields without.
+unsafe extern "system" fn hand_back_keyboard(code: i32, removed: WPARAM, message: LPARAM) -> LRESULT {
     if code == HC_ACTION as i32 && removed == PM_REMOVE as usize {
-        // SAFETY: for `WH_GETMESSAGE`, `message` points to the message being returned, which the hook may change.
-        let msg = unsafe { &mut *(message as *mut MSG) };
-        let space = msg.message == WM_KEYDOWN && msg.wParam == usize::from(VK_SPACE) && space_plays(msg.hwnd);
-        if space {
-            msg.hwnd = top_level(msg.hwnd);
-        }
-        if space || matches!(msg.message, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN) && around_docked(msg.hwnd) {
+        // SAFETY: for `WH_GETMESSAGE`, `message` points to the message being returned.
+        let msg = unsafe { &*(message as *const MSG) };
+        if matches!(msg.message, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN) && around_docked(msg.hwnd) {
             // SAFETY: a live window of this thread.
             unsafe { SetFocus(msg.hwnd) };
         }
@@ -184,22 +176,6 @@ fn around_docked(h: HWND) -> bool {
 fn in_docked(h: HWND) -> bool {
     // SAFETY: `IsChild` accepts any value.
     DOCKED.with_borrow(|docked| docked.iter().any(|(window, _)| *window == h || unsafe { IsChild(*window, h) } != 0))
-}
-
-/// Whether Space at `h` is meant for the transport: in a docked window, alone, and not typed into a text field, which
-/// shows a caret, or a menu.
-fn space_plays(h: HWND) -> bool {
-    // SAFETY: only reads the keyboard's state as of this message.
-    let held = |key: u16| unsafe { GetKeyState(i32::from(key)) } < 0;
-    if !in_docked(h) || held(VK_SHIFT) || held(VK_CONTROL) || held(VK_MENU) {
-        return false;
-    }
-    // SAFETY: plain data, for which zeroes are valid.
-    let mut gui: GUITHREADINFO = unsafe { std::mem::zeroed() };
-    gui.cbSize = std::mem::size_of::<GUITHREADINFO>() as u32;
-    // SAFETY: this thread's own state, written to `gui`, whose size is given.
-    let known = unsafe { GetGUIThreadInfo(GetCurrentThreadId(), &mut gui) } != 0;
-    !known || gui.hwndCaret.is_null() && gui.flags & GUI_INMENUMODE == 0
 }
 
 /// Shows all of a docked window but what is `covered`, or everything.
@@ -297,6 +273,7 @@ fn class_name() -> Option<&'static [u16]> {
     static CLASS: OnceLock<Option<Vec<u16>>> = OnceLock::new();
     CLASS
         .get_or_init(|| {
+            // The VST3 host's keyboard hook knows these windows by this name.
             let name = wide("SoundCraftClapEditor");
             // SAFETY: null asks for this process's module handle.
             let instance = unsafe { GetModuleHandleW(std::ptr::null()) };
@@ -527,7 +504,7 @@ impl HostWindow {
                 SetWindowLongPtrW(h, GWL_STYLE, ((style & !FRAME) | WS_CHILD) as _);
                 SetParent(h, parent);
             }
-            watch_space(h);
+            watch_clicks(h);
         }
         let flags = if first { SWP_FRAMECHANGED | SWP_NOACTIVATE } else { SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE };
         // SAFETY: as above.

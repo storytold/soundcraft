@@ -58,6 +58,8 @@ use process::QUEUE_POINTS;
 pub(crate) use process::{BusBuffers, NoteEvent};
 #[cfg(test)]
 pub(crate) use process::{EventList, MemoryStream, ParamChanges};
+#[cfg(windows)]
+pub(crate) use window::{hide_thread_windows, install_key_hook};
 
 /// Most classes one factory may report (hostile-input cap).
 const MAX_CLASSES: i32 = 1024;
@@ -179,7 +181,7 @@ pub(crate) const MIDI_CHANNELS: usize = 16;
 /// The platform host window for plugin views.
 #[cfg(target_os = "macos")]
 #[path = "ffi/window/macos.rs"]
-mod window;
+pub(crate) mod window;
 
 /// The Windows host window: a top-level window owned by the app's active window (so it stays
 /// above it and has no taskbar button) whose client area is the plugin view's `HWND` parent.

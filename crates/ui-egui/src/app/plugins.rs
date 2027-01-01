@@ -8,6 +8,12 @@ use std::cell::{OnceCell, RefCell};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
+/// The transport command for a Space press made in a plugin's editor: the one these keys run in the main window, if any
+/// (see [`crate::shortcuts::editor_space_command`]).
+pub(crate) fn editor_key_command(key: soundcraft_vst3_host::EditorTransportKey) -> Option<&'static str> {
+    crate::shortcuts::editor_space_command(key.shift, key.command)
+}
+
 /// The plugins whose state the session takes this frame, out of those changed in their editors
 /// (`pending`, kept across frames). A plugin editor doesn't say when a gesture ends: a plugin's
 /// gesture lasts while its editor reports a change every frame, and its state is read on the first
@@ -1158,6 +1164,17 @@ impl SoundApp {
         self.status_seen.1 = self.ui.announcements;
     }
 
+    /// Space typed in a plugin's editor, which has the keyboard to itself, plays or stops just as it does in this window:
+    /// for VST3 and CLAP, and for an editor in a window of its own or in SoundCraft's plugin window.
+    pub(super) fn apply_editor_keys(&mut self) {
+        if self.player.as_ref().is_some_and(soundcraft_playback::Player::any_editor_open) {
+            soundcraft_vst3_host::watch_editor_keys();
+        }
+        if let Some(id) = soundcraft_vst3_host::take_editor_transport_key().and_then(editor_key_command) {
+            let _ = self.run(id, json!({}));
+        }
+    }
+
     /// Parameter edits made in plugin editors go into the session (one undo step per gesture).
     /// Hosted instruments keep their parameters in their own state, which the session takes
     /// instead (a parameter the session also holds, set by command, is kept in step), as it does for plugins that said their state changed: either way the session is
@@ -1797,6 +1814,43 @@ pub(crate) fn failed_plugin_status(s: &soundcraft_model::Session, track: TrackId
         name = name,
         track = track
     ))
+}
+
+#[cfg(test)]
+mod editor_key_tests {
+    use super::editor_key_command;
+    use crate::{Services, SoundApp};
+    use soundcraft_vst3_host::EditorTransportKey;
+
+    /// Space, Shift+Space and Ctrl+Space in an editor window each run their own transport command,
+    /// and every one of them is a command the app knows.
+    #[test]
+    fn each_editor_space_press_runs_its_own_registered_transport_command() {
+        let keys = [(false, false), (true, false), (false, true)]
+            .map(|(shift, command)| editor_key_command(EditorTransportKey { shift, command }).expect("a command"));
+        assert!(keys[0] != keys[1] && keys[1] != keys[2] && keys[0] != keys[2], "{keys:?}");
+        let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+        for id in keys {
+            let result = app.run(id, serde_json::json!({}));
+            assert!(result.as_ref().is_ok_and(|_| true) || !format!("{result:?}").to_lowercase().contains("unknown"), "{id}: {result:?}");
+        }
+    }
+
+    /// Keys the person gave to another transport command run that one from an editor too, and keys taken away run nothing.
+    #[test]
+    fn editor_space_presses_follow_the_keys_the_person_set() {
+        use crate::keymap::{Rebinds, sync};
+        let key = |shift| editor_key_command(EditorTransportKey { shift, command: false });
+        let mut mine = Rebinds::default();
+        mine.set("transport.half_speed", None).expect("half speed without keys");
+        sync(&mine);
+        assert_eq!(key(true), None);
+        mine.set("transport.record", Some("Shift+Space")).expect("record on Shift+Space");
+        sync(&mine);
+        let after = (key(true), key(false));
+        sync(&Rebinds::default());
+        assert_eq!(after, (Some("transport.record"), Some("transport.toggle")));
+    }
 }
 
 /// The status line naming the plugins that didn't start as the session has them.

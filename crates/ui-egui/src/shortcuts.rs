@@ -946,6 +946,17 @@ fn space_command(m: Modifiers, mac: bool) -> Option<&'static str> {
     (!released(Key::Space, keys, mac)).then_some(id)
 }
 
+/// The transport command Space, with Shift or Ctrl (Cmd) or alone, runs from a plugin's editor: by the keys the person set,
+/// else by the defaults. Like a plugin window ([`transport_key`]), an editor passes on nothing but transport commands.
+pub(crate) fn editor_space_command(shift: bool, command: bool) -> Option<&'static str> {
+    let mac = cfg!(target_os = "macos");
+    let mods = Modifiers { shift, command, ctrl: command && !mac, mac_cmd: command && mac, alt: false };
+    match rebound_for(Key::Space, mods, mac) {
+        Some(id) => TRANSPORT.contains(&id).then_some(id),
+        None => space_command(mods, mac),
+    }
+}
+
 /// Whether a press of Space with these modifiers runs a command: the same match [`handle`] dispatches it by
 /// ([`fixed`], then the registry and UI shortcuts).
 fn space_runs_a_command(mods: Modifiers, mac: bool) -> bool {
