@@ -2,10 +2,11 @@ use super::gui::{GuiInner, GuiLink};
 use super::host::{HostState, host_get_extension, host_request_callback, host_request_process, host_request_restart};
 use super::instance::Instance;
 use super::{
-    Arc, CLAP_EXT_AUDIO_PORTS, CLAP_EXT_GUI, CLAP_EXT_LATENCY, CLAP_EXT_NOTE_PORTS, CLAP_EXT_PARAMS, CLAP_EXT_STATE, CLAP_PLUGIN_FACTORY_ID,
-    CLAP_VERSION, CString, ClapError, EVENT_CAP, HashMap, MAX_FEATURES, MAX_PLUGINS_PER_FACTORY, Mutex, OnceLock, Path, PathBuf, PoisonError, c_void,
-    clap_host, clap_plugin_audio_ports, clap_plugin_entry, clap_plugin_factory, clap_plugin_gui, clap_plugin_latency, clap_plugin_note_ports,
-    clap_plugin_params, clap_plugin_state, clap_version_is_compatible, read_cstr, scan,
+    Arc, CLAP_EXT_AUDIO_PORTS, CLAP_EXT_GUI, CLAP_EXT_LATENCY, CLAP_EXT_NOTE_PORTS, CLAP_EXT_PARAMS, CLAP_EXT_STATE, CLAP_EXT_TRACK_INFO,
+    CLAP_EXT_TRACK_INFO_COMPAT, CLAP_PLUGIN_FACTORY_ID, CLAP_VERSION, CString, ClapError, EVENT_CAP, HashMap, MAX_FEATURES, MAX_PLUGINS_PER_FACTORY,
+    Mutex, OnceLock, Path, PathBuf, PoisonError, c_void, clap_host, clap_plugin_audio_ports, clap_plugin_entry, clap_plugin_factory, clap_plugin_gui,
+    clap_plugin_latency, clap_plugin_note_ports, clap_plugin_params, clap_plugin_state, clap_plugin_track_info, clap_version_is_compatible,
+    read_cstr, scan,
 };
 #[cfg(all(unix, not(target_os = "macos")))]
 use super::{CLAP_EXT_POSIX_FD_SUPPORT, CLAP_EXT_TIMER_SUPPORT, clap_plugin_posix_fd_support, clap_plugin_timer_support};
@@ -47,15 +48,32 @@ fn loaded() -> &'static Mutex<HashMap<PathBuf, Arc<Bundle>>> {
 
 /// A libloading error with the system's reason. libloading's own text is only "dlopen failed"
 /// (or "dlsym failed", "LoadLibraryExW failed"); the reason (`dlerror`, the Windows error) is its
-/// source.
+/// source. On Windows, what that means comes first.
 fn with_reason(e: &libloading::Error) -> String {
     match std::error::Error::source(e) {
+        // (a loaded library without the plugin's entry isn't a plugin: its reason needs no advice)
+        Some(why) if matches!(e, libloading::Error::LoadLibraryExW { .. }) => crate::load_error::explained(format!("{e}: {why}")),
         Some(why) => format!("{e}: {why}"),
         None => e.to_string(),
     }
 }
 
 impl Bundle {
+    /// Lets the plugin handle what it posted to itself, before one of its instances goes (see
+    /// [`super::hostwin::deliver_waiting`]). A bounce can make, run and drop an instance without the
+    /// app's message loop running in between.
+    #[cfg(windows)]
+    pub fn deliver_waiting_messages(&self) {
+        if super::gui::on_main_thread() {
+            super::hostwin::deliver_waiting(self.entry.cast::<c_void>());
+        }
+    }
+
+    /// Whether `path` is loaded (and so kept loaded for the rest of the process).
+    pub fn is_loaded(path: &Path) -> bool {
+        loaded().lock().unwrap_or_else(PoisonError::into_inner).contains_key(path)
+    }
+
     /// Loads (once per path, then cached for the life of the process) and initialises a `.clap`.
     pub fn load(path: &Path) -> Result<Arc<Bundle>, ClapError> {
         let mut map = loaded().lock().unwrap_or_else(PoisonError::into_inner);
@@ -195,8 +213,6 @@ impl Bundle {
             gui: Arc::new(GuiLink::default()),
             raw: Vec::with_capacity(EVENT_CAP),
             out_params: Vec::with_capacity(EVENT_CAP),
-            active: false,
-            processing: false,
             max_frames: 0,
             created: true,
             _host: host,
@@ -221,21 +237,38 @@ impl Bundle {
         inst.state_ext = inst.extension::<clap_plugin_state>(CLAP_EXT_STATE);
         inst.render = inst.extension::<clap_plugin_render>(CLAP_EXT_RENDER);
         let gui = inst.extension::<clap_plugin_gui>(CLAP_EXT_GUI);
+        let mut track_info = inst.extension::<clap_plugin_track_info>(CLAP_EXT_TRACK_INFO);
+        if track_info.is_null() {
+            track_info = inst.extension::<clap_plugin_track_info>(CLAP_EXT_TRACK_INFO_COMPAT);
+        }
         inst.gui = Arc::new(GuiLink {
             inner: Mutex::new(GuiInner {
                 plugin,
                 gui,
+                params: inst.params,
+                ports: inst.ports,
+                latency: inst.latency,
                 state: inst.state_ext,
+                track_info,
                 alive: true,
                 created: false,
                 visible: false,
                 window: None,
+                sizer: None,
+                closing: false,
+                close_asked: false,
+                calls: 0,
+                opening: false,
+                idling: false,
+                retired: Vec::new(),
+                name: String::new(),
                 #[cfg(all(unix, not(target_os = "macos")))]
                 timer: inst.extension::<clap_plugin_timer_support>(CLAP_EXT_TIMER_SUPPORT),
                 #[cfg(all(unix, not(target_os = "macos")))]
                 fd: inst.extension::<clap_plugin_posix_fd_support>(CLAP_EXT_POSIX_FD_SUPPORT),
             }),
             host: Arc::clone(&inst.state),
+            returned: std::sync::Condvar::new(),
         });
         Ok(inst)
     }

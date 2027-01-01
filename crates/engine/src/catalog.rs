@@ -13,6 +13,7 @@ pub const MENUS: &str = include_str!("../catalog/menus.txt");
 /// Catalog path → command id, for entries whose label or menu differs from ours.
 pub const ALIASES: &[(&str, &str)] = &[
     ("File > Open > Session...", "session.open"),
+    ("File > Export > Selected Tracks as New AAF/OMF...", "file.export_aaf"),
     ("Edit > Can't Undo", "edit.undo"),
     ("Edit > Can't Redo", "edit.redo"),
     ("Edit > Selection > Play Edit", "transport.play_selection"),
@@ -20,12 +21,6 @@ pub const ALIASES: &[(&str, &str)] = &[
     ("Edit > Selection > Change Edit to Match Timeline", "edit.timeline_to_selection"),
     ("Edit > Copy Selection to... > New Playlist", "edit.copy_to_new_playlist"),
     ("Edit > Paste Special > Repeat to Fill Selection", "edit.paste_repeat_to_fill"),
-    ("Edit > Trim > Start to Fill Selection", "edit.trim_to_fill_selection"),
-    ("Edit > Trim > End to Fill Selection", "edit.trim_to_fill_selection"),
-    ("Edit > Trim > To File Start", "edit.trim_to_file_boundaries"),
-    ("Edit > Trim > To File End", "edit.trim_to_file_boundaries"),
-    ("Edit > Automation > Glide to Current", "automation.write_range"),
-    ("Edit > Automation > Trim to Current", "automation.write_to_current"),
     ("Track > Bypass Inserts > All", "track.bypass_inserts"),
     ("Track > Mute Sends > All", "track.mute_sends"),
     ("Clip > Rating > none", "clip.rating"),
@@ -40,8 +35,8 @@ pub const ALIASES: &[(&str, &str)] = &[
     ("Event > Tempo Operations > Constant...", "event.tempo_constant"),
     ("Event > Tempo Operations > Scale...", "event.tempo_scale"),
     ("Options > Solo Mode > SIP (Solo In Place)", "options.solo_mode"),
-    ("Options > Solo Mode > AFL (After Fader Listen)", "options.solo_mode"),
-    ("Options > Solo Mode > PFL (Pre Fader Listen)", "options.solo_mode"),
+    ("Options > Solo Mode > AFL (After Fader Listen)", "options.solo_mode_afl"),
+    ("Options > Solo Mode > PFL (Pre Fader Listen)", "options.solo_mode_pfl"),
     ("Options > Solo Mode > X-OR (Cancels Previous Solo)", "options.solo_mode"),
     ("Options > Solo Mode > Latch", "options.solo_mode"),
     ("Options > Solo Mode > Momentary", "options.solo_mode"),
@@ -63,13 +58,13 @@ pub const ALIASES: &[(&str, &str)] = &[
     ("View > Rulers > Meter", "view.ruler"),
     ("View > Rulers > Markers", "view.ruler"),
     ("View > Rulers > Chord Symbols", "view.ruler"),
-    ("File > Export > Selected Tracks as New AAF/OMF...", "file.export_aaf"),
 ];
 
 // Name migration fallbacks run after explicit UI mappings so opening a dialog
 // keeps its original command and enablement rather than becoming a direct edit.
 const LEGACY_LABEL_ALIASES: &[(&str, &str)] = &[
     // Historical catalog paths remain valid when their display names change.
+    ("Setup > Preferences...", "setup.preferences"),
     ("Clip > Elastic Properties", "clip.elastic_properties"),
     ("Options > QuickPunch", "options.quickpunch"),
     ("Options > TrackPunch", "options.trackpunch"),
@@ -117,6 +112,7 @@ pub const HEADLESS: &[(&str, &str, &str, &str)] = &[
     ("File > Sign In", "no", "os", "online account service"),
     ("Edit > Automation > ", "no", "engine-gap", "automation copies could be commands"),
     ("View > ", "no", "window", "shows or hides part of a desktop window"),
+    ("View > Mix Window Views > Object", "no", "engine-gap", "object routing isn't implemented: no immersive renderer yet"),
     ("Track > Change Track Width > Show / Hide...", "no", "window", "a desktop dialog"),
     ("Track > ARA Plugins > ", "no", "engine-gap", "no plug-in extension host in the engine yet"),
     ("Clip > ARA Plugins > ", "no", "engine-gap", "no plug-in extension host in the engine yet"),
@@ -189,6 +185,8 @@ pub fn catalog() -> Vec<&'static str> {
 
 /// Command id implementing a catalog entry, if any.
 pub fn implemented_by(entry: &str, extra: &[(&str, &str)]) -> Option<String> {
+    // The catalog retains the historical path; the visible menu uses Settings.
+    let entry = if entry == "Setup > Settings..." { "Setup > Preferences..." } else { entry };
     if let Some((_, id)) = ALIASES
         .iter()
         .chain(crate::catalog_more::ALIASES_MORE.iter())

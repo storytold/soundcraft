@@ -7,15 +7,21 @@
 
 use craft_aaf::model::{CClip, CItem, CKind, CMarker, CTrack, CTransition, Composition, Document, Gain, MAX_TIME, Source, units_to_ticks};
 use craft_aaf::time::{FrameRate, Tick};
-use soundcraft_model::{Clip, ClipContent, ClipId, Fade, FadeShape, MarkerKind, Session, SourceId, Track, TrackId, TrackKind};
+use soundcraft_model::{Clip, ClipContent, ClipId, Fade, FadeShape, MarkerKind, Mixer, Session, SourceAudio, SourceId, Track, TrackId, TrackKind};
 use std::cell::Cell;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ops::Bound;
+
+/// A gain line gets a point every this many decibels.
+const GAIN_STEP_DB: f32 = 2.0;
+/// More than the whole clip gain range needs, for a session with impossible gains.
+const MAX_GAIN_STEPS: f32 = 200.0;
 
 /// The file format an export is written in. Both take the same document.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Format {
     Aaf,
-    /// OMF Interchange 2.0: no markers, and positions must fit in 32 bits.
+    /// OMF Interchange 2.0: no markers, 32-bit positions and lists of at most 65,535 entries.
     Omf,
 }
 
@@ -33,7 +39,7 @@ impl Format {
 pub enum Media {
     /// One channel of a file in the session's audio pool.
     Pool { source: SourceId, channel: usize },
-    /// A time-stretched clip, rendered for this export by [`Media::render`] when it is written,
+    /// A time-stretched clip, rendered for this export by the caller when it is written,
     /// so building the document holds no rendered audio.
     Stretched {
         source: SourceId,
@@ -47,31 +53,19 @@ pub enum Media {
     },
 }
 
-impl Media {
-    /// The samples of a [`Media::Stretched`] item, with the same linear interpolation the mixer
-    /// plays; `None` for pool audio or audio that went offline.
-    pub fn render(&self, session: &Session) -> Option<Vec<f32>> {
-        let Media::Stretched { source, channel, offset, skip, stretch, frames } = *self else { return None };
-        let samples = session.pool.get(source)?.buffer.channels.get(channel)?;
-        let at = |i: i64| usize::try_from(i).ok().and_then(|i| samples.get(i)).copied().unwrap_or(0.0);
-        let rendered = (0..frames)
-            .map(|rel| {
-                let f = offset as f64 + skip.saturating_add(i64::try_from(rel).unwrap_or(i64::MAX)) as f64 / stretch;
-                let x = f.floor();
-                let (a, b) = (at(x as i64), at((x as i64).saturating_add(1)));
-                a + (b - a) * (f - x) as f32
-            })
-            .collect();
-        Some(rendered)
-    }
-}
-
 #[derive(Debug)]
 pub struct Export {
     pub document: Document,
     pub media: Vec<Media>,
     /// What did not carry over, or carried over only approximately.
     pub notes: Vec<String>,
+    /// The first of the notes: the tracks and clips that are not in the file at all.
+    pub missing: Vec<String>,
+    /// A further note when the audio is linked: the clips named otherwise than their recording.
+    /// The file has their names, but importers, ours included, show the recording's.
+    pub renamed: Vec<String>,
+    /// The exported tracks with at least one clip in the file. The others are silence there too.
+    pub heard: HashSet<TrackId>,
     /// Session tracks and clips exported. One stereo track is two AAF tracks, and overlapping
     /// clips add more, so these are not the document's counts.
     pub tracks: usize,
@@ -81,21 +75,29 @@ pub struct Export {
 
 /// Notes grouped by reason, so a session with a thousand muted clips gives one line.
 #[derive(Default)]
-struct Notes(BTreeMap<&'static str, Vec<String>>);
+struct Notes(BTreeMap<&'static str, Names>);
+
+/// Each name once, in the order they came.
+#[derive(Default)]
+struct Names {
+    list: Vec<String>,
+    seen: HashSet<String>,
+}
 
 impl Notes {
     fn add(&mut self, reason: &'static str, name: &str) {
         let names = self.0.entry(reason).or_default();
-        if !names.iter().any(|n| n == name) {
-            names.push(name.to_string());
+        if names.seen.insert(name.to_string()) {
+            names.list.push(name.to_string());
         }
     }
 
     fn lines(self) -> Vec<String> {
-        const SHOWN: usize = 5;
+        // Enough to name every track of a large song; a thousand clips still end in a count.
+        const SHOWN: usize = 50;
         self.0
             .into_iter()
-            .map(|(reason, names)| {
+            .map(|(reason, Names { list: names, .. })| {
                 let mut line = format!("{reason}: {}", names.iter().take(SHOWN).cloned().collect::<Vec<_>>().join(", "));
                 if names.len() > SHOWN {
                     line.push_str(&format!(" and {} more", names.len() - SHOWN));
@@ -142,6 +144,7 @@ impl Placed<'_> {
 struct Builder<'a> {
     session: &'a Session,
     format: Format,
+    source_frames: fn(&SourceAudio) -> usize,
     rate: i64,
     sources: Vec<Source>,
     media: Vec<Media>,
@@ -149,19 +152,30 @@ struct Builder<'a> {
     /// Stretched renders by clip and source channel: a mono clip on a stereo track is rendered once.
     rendered: HashMap<(ClipId, usize), usize>,
     notes: Notes,
+    /// Notes on what is not in the file at all.
+    missing: Notes,
+    renamed: Notes,
+    heard: HashSet<TrackId>,
     tracks: usize,
     clips: usize,
-    /// Set when a time reached the writer's limit, where it would be moved.
+    /// Set when a time reached the format's limit, where the writer would move it.
     too_far: Cell<bool>,
 }
 
 impl<'a> Builder<'a> {
     fn ticks(&self, samples: i64) -> Tick {
         let ticks = units_to_ticks(samples, self.rate, 1);
-        if ticks.0.abs() >= MAX_TIME.0 {
+        // OMF counts samples in 32 bits, and its writer clamps what does not fit.
+        if ticks.0.abs() >= MAX_TIME.0 || (self.format == Format::Omf && i32::try_from(samples).is_err()) {
             self.too_far.set(true);
         }
         ticks
+    }
+
+    /// Flags an absolute timeline position past the writer's limit, also when each gap and
+    /// length written to reach it fits on its own.
+    fn reach(&self, at: i64) {
+        let _ = self.ticks(at);
     }
 
     /// The recording's original time stamp (BWF time reference, samples since midnight) as
@@ -209,15 +223,15 @@ impl<'a> Builder<'a> {
     /// The clip as it can be placed, or `None` when it has no audio to write (and why is noted).
     fn place(&mut self, clip: &'a Clip) -> Option<Placed<'a>> {
         let ClipContent::Audio { source, offset } = clip.content else {
-            self.notes.add("Clips that are not audio were left out", &clip.name);
+            self.missing.add("Clips that are not audio were left out", &clip.name);
             return None;
         };
         if clip.muted {
-            self.notes.add("Muted clips were left out", &clip.name);
+            self.missing.add("Muted clips were left out", &clip.name);
             return None;
         }
-        let Some(frames) = self.session.pool.get(source).map(|a| i64::try_from(a.frames()).unwrap_or(i64::MAX)) else {
-            self.notes.add("Clips whose audio is offline were left out", &clip.name);
+        let Some(frames) = self.session.pool.get(source).map(|a| i64::try_from((self.source_frames)(a)).unwrap_or(i64::MAX)) else {
+            self.missing.add("Clips whose audio is offline were left out", &clip.name);
             return None;
         };
         let stretched = clip.stretch.is_finite() && clip.stretch > 0.0 && (clip.stretch - 1.0).abs() >= 1e-9;
@@ -241,7 +255,7 @@ impl<'a> Builder<'a> {
             start = 0;
         }
         if length <= 0 {
-            self.notes.add("Clips with no audio inside their file were left out", &clip.name);
+            self.missing.add("Clips with no audio inside their file were left out", &clip.name);
             return None;
         }
         // What was cut from either end takes its part of the fade along: a fade keeps its place on
@@ -270,16 +284,33 @@ impl<'a> Builder<'a> {
         if bent(clip.fade_in, fade_in) || bent(clip.fade_out, fade_out) {
             self.notes.add("Fade curves AAF and OMF cannot describe became plain dissolves", &clip.name);
         }
-        // OMF has one dissolve; only SoundCraft's own reader sees the curve's name.
-        let power = |f: Fade, len: i64| len > 0 && f.shape == FadeShape::EqualPower;
-        if self.format == Format::Omf && (power(clip.fade_in, fade_in) || power(clip.fade_out, fade_out)) {
-            self.notes.add("Equal-power fades are plain dissolves to other OMF readers", &clip.name);
-        }
         let fx = format!("clip_fx.{}.", clip.id.0);
-        if self.session.edit.values.keys().any(|k| k.starts_with(&fx)) {
-            self.notes.add("Clip effects were not applied", &clip.name);
+        let edit = &self.session.edit;
+        if edit.values.range::<str, _>((Bound::Included(fx.as_str()), Bound::Unbounded)).next().is_some_and(|(k, _)| k.starts_with(&fx)) {
+            let off = edit.flag(&format!("clip_fx.bypass.{}", clip.id.0));
+            self.notes.add(if off { "Clip effects that are switched off were left out" } else { "Clip effects were not applied" }, &clip.name);
+        }
+        // The clips keep their places; these only matter when editing them again.
+        if clip.group.is_some() {
+            self.notes.add("Clip groups were taken apart", &clip.name);
+        }
+        if clip.loop_id.is_some() {
+            self.notes.add("Clip loops became separate clips", &clip.name);
+        }
+        if clip.sync_point != 0 {
+            self.notes.add("Sync points were left out", &clip.name);
+        }
+        if clip.edit_locked || clip.time_locked {
+            self.notes.add("Clip locks were left out", &clip.name);
+        }
+        if clip.color.is_some() || clip.rating != 0 {
+            self.notes.add("Clip colours and ratings were left out", &clip.name);
         }
         Some(Placed { clip, start, length, offset, skip, fade_in, fade_out, stretched })
+    }
+
+    fn source_name(&self, source: SourceId) -> Option<&'a str> {
+        self.session.sources.iter().find(|s| s.id == source).map(|s| s.name.as_str())
     }
 
     /// The media index and the first sample to read for one channel of a placed clip.
@@ -289,7 +320,7 @@ impl<'a> Builder<'a> {
         let count = audio.buffer.channels.len();
         // The mixer feeds a track channel from the source channel of the same index, wrapping.
         let channel = channel.checked_rem(count)?;
-        let frames = audio.buffer.channels.get(channel)?.len();
+        let frames = (self.source_frames)(audio);
         if p.stretched {
             self.notes.add(
                 "Time-stretched clips were rendered into new audio, exactly the clip's length (no handles) and without the original time stamp",
@@ -306,10 +337,13 @@ impl<'a> Builder<'a> {
             self.rendered.insert((p.clip.id, channel), index);
             return Some((index, 0));
         }
+        if self.source_name(source).is_some_and(|name| name != p.clip.name) {
+            self.renamed.add("Clip names can come back as their recording's name when the audio is in separate files", &p.clip.name);
+        }
         if let Some(index) = self.by_channel.get(&(source, channel)) {
             return Some((*index, p.offset));
         }
-        let name = self.session.sources.iter().find(|s| s.id == source).map_or(p.clip.name.as_str(), |s| s.name.as_str());
+        let name = self.source_name(source).unwrap_or(&p.clip.name);
         let name = suffixed(name, channel, count);
         let start_tc = self.start_tc(source, &name);
         // Each channel is its own mono media item.
@@ -324,14 +358,27 @@ impl<'a> Builder<'a> {
         if clip.gain_env.is_empty() {
             return (clip.gain_db != 0.0).then(|| Gain::Constant(linear(clip.gain_db)));
         }
-        self.notes.add("Clip gain lines are joined in amplitude rather than decibels", &clip.name);
         // Envelope offsets count from the clip start, which placing may have moved.
         let lead = p.start.saturating_sub(clip.start);
         let mut at: Vec<i64> = vec![0, p.length];
         at.extend(clip.gain_env.iter().map(|(t, _)| t.saturating_sub(lead)).filter(|t| *t > 0 && *t < p.length));
         at.sort_unstable();
         at.dedup();
-        let points = at.into_iter().map(|t| (self.ticks(t), linear(clip.gain_db + clip.env_db_at(t.saturating_add(lead))))).collect();
+        let db = |t: i64| clip.gain_db + clip.env_db_at(t.saturating_add(lead));
+        // The line is straight in decibels, and AAF joins its points in amplitude: a point every
+        // GAIN_STEP_DB between them keeps the two within 0.1 dB.
+        let between: Vec<i64> = at
+            .iter()
+            .zip(at.iter().skip(1))
+            .flat_map(|(&from, &to)| {
+                let steps = ((db(to) - db(from)).abs() / GAIN_STEP_DB).ceil().min(MAX_GAIN_STEPS) as i64;
+                (1..steps).map(move |n| from + (to - from).saturating_mul(n) / steps)
+            })
+            .collect();
+        at.extend(between);
+        at.sort_unstable();
+        at.dedup();
+        let points = at.into_iter().map(|t| (self.ticks(t), linear(db(t)))).collect();
         Some(Gain::Varying { linear: true, points })
     }
 
@@ -347,9 +394,7 @@ impl<'a> Builder<'a> {
             let Some((source, offset)) = self.essence(p, channel) else { continue };
             let transition = |b: &mut Self, len: i64, cut: i64, fade: Fade| {
                 // The writer stores the curve in an ArtCraft tag; the AAF operation is a plain dissolve.
-                if b.format == Format::Aaf {
-                    b.notes.add("Fade curves are kept for ArtCraft apps; other apps may play their own default curve", &p.clip.name);
-                }
+                b.notes.add("Fade curves are kept for ArtCraft apps; other apps may play their own default curve", &p.clip.name);
                 let effect = if fade.shape == FadeShape::EqualPower { "constant_power" } else { "linear" };
                 CItem::Transition(CTransition { len: b.ticks(len), cut: b.ticks(cut), effect: effect.into() })
             };
@@ -369,6 +414,7 @@ impl<'a> Builder<'a> {
             let gain = self.gain(p);
             items.push(CItem::Clip(CClip { len: self.ticks(p.length), source, start: self.ticks(offset), gain, name: p.clip.name.clone() }));
             cursor = p.end();
+            self.reach(cursor);
             if p.fade_out > 0 && !rest.peek().is_some_and(|next| p.crossfades_into(next)) {
                 items.push(transition(self, p.fade_out, p.fade_out, p.clip.fade_out));
                 filler = p.fade_out;
@@ -383,7 +429,7 @@ impl<'a> Builder<'a> {
 
     fn track(&mut self, track: &'a Track, out: &mut Vec<CTrack>) {
         if track.playlists.iter().enumerate().any(|(i, p)| i != track.active_playlist && !p.clips.is_empty()) {
-            self.notes.add("Only the active playlist was exported", &track.name);
+            self.missing.add("Only the active playlist was exported", &track.name);
         }
         let mut clips: Vec<&Clip> = track.playlists.get(track.active_playlist).map(|p| p.clips.iter().collect()).unwrap_or_default();
         clips.sort_by_key(|c| (c.start, c.id.0));
@@ -400,10 +446,15 @@ impl<'a> Builder<'a> {
         }
         self.tracks += 1;
         self.clips += lanes.iter().map(Vec::len).sum::<usize>();
-        if track.mixer.mute {
+        let vca = track.mixer.vca.and_then(|id| self.session.tracks.iter().find(|t| t.id.0 == id && t.kind == TrackKind::Vca && !t.inactive));
+        if !lanes.is_empty() {
+            self.heard.insert(track.id);
+        }
+        if !lanes.is_empty() && (track.mixer.mute || vca.is_some_and(|v| v.mixer.mute)) {
             // AAF has no track mute; the clips are delivered so the receiving editor can choose.
             self.notes.add("Muted tracks were exported unmuted", &track.name);
         }
+        self.track_settings(track);
         if lanes.len() > 1 {
             self.notes.add("Overlapping clips were spread over extra tracks", &track.name);
         }
@@ -411,6 +462,9 @@ impl<'a> Builder<'a> {
             lanes.push(Vec::new());
         }
         let channels = track.format.channels().max(1);
+        if channels > 1 {
+            self.notes.add("Stereo and surround tracks became one mono track per channel; pan .L left and .R right", &track.name);
+        }
         for (n, lane) in lanes.iter().enumerate() {
             for channel in 0..channels {
                 let mut name = suffixed(&track.name, channel, channels);
@@ -424,19 +478,82 @@ impl<'a> Builder<'a> {
         }
     }
 
-    fn markers(&mut self, only: Option<&[TrackId]>) -> Vec<CMarker> {
+    /// Name what a track is set to that its clips do not say.
+    fn track_settings(&mut self, track: &Track) {
+        let mixer = &track.mixer;
+        let plain = Mixer::new(track.format);
+        if mixer.volume_db != 0.0 || mixer.trim_db != 0.0 {
+            self.notes.add("Volume and trim were left out", &track.name);
+        }
+        if mixer.pan != plain.pan || mixer.surround.is_some() {
+            self.notes.add("Pan was left out", &track.name);
+        }
+        if mixer.phase_invert {
+            self.notes.add("Inverted phase was left out", &track.name);
+        }
+        if mixer.vca.is_some() {
+            self.notes.add("VCA links and VCA levels were left out", &track.name);
+        }
+        if mixer.output != plain.output {
+            self.notes.add("Output routing was left out", &track.name);
+        }
+        if mixer.inserts.iter().flatten().next().is_some() {
+            self.notes.add("Plugins were left out", &track.name);
+        }
+        if mixer.sends.iter().flatten().next().is_some() {
+            self.notes.add("Sends were left out", &track.name);
+        }
+        if track.automation.iter().any(|lane| !lane.points.is_empty()) {
+            self.notes.add("Automation was left out", &track.name);
+        }
+        if !track.comments.is_empty() {
+            self.notes.add("Track comments were left out", &track.name);
+        }
+    }
+
+    /// Name what belongs to the session or to several of its tracks. `whole` when no choice of
+    /// tracks was made: only then is a recording on no track something the export dropped.
+    fn session_settings(&mut self, included: &HashSet<TrackId>, whole: bool) {
+        let session = self.session;
+        for group in session.groups.iter().filter(|g| g.members.iter().any(|t| included.contains(t))) {
+            self.notes.add("Track groups were left out", &group.name);
+        }
+        if !whole {
+            return;
+        }
+        let used: HashSet<SourceId> = session
+            .tracks
+            .iter()
+            .flat_map(|t| t.playlists.iter().flat_map(|p| p.clips.iter()))
+            .flat_map(|c| {
+                // A clip stretched by Elastic Audio plays a rendered copy; its original stays in use behind it.
+                let original = session.edit.values.get(&format!("elastic.{}.src", c.id.0)).map(|id| SourceId(*id as u64));
+                let played = if let ClipContent::Audio { source, .. } = c.content { Some(source) } else { None };
+                played.into_iter().chain(original)
+            })
+            .chain(session.tracks.iter().flat_map(|t| t.mixer.inserts.iter().flatten().chain(&t.instrument)).filter_map(|plugin| plugin.sample))
+            .collect();
+        for source in session.sources.iter().filter(|s| !used.contains(&s.id)) {
+            self.missing.add("Recordings that are on no track were left out", &source.name);
+        }
+    }
+
+    fn markers(&mut self, included: &HashSet<TrackId>) -> Vec<CMarker> {
         let session = self.session;
         let mut markers = Vec::new();
         for m in &session.markers {
-            if self.format == Format::Omf {
-                self.notes.add("OMF holds no markers, so these were left out", &m.name);
+            if self.format == Format::Omf && m.kind != MarkerKind::None {
+                // A track marker of a track not exported is not missed, as in AAF.
+                if m.track.is_none_or(|track| included.contains(&track)) {
+                    self.missing.add("OMF holds no markers, so these were left out", &m.name);
+                }
                 continue;
             }
             let duration = match m.kind {
                 MarkerKind::Marker => 0,
                 MarkerKind::Selection => m.end.saturating_sub(m.start).max(0),
                 MarkerKind::None => {
-                    self.notes.add("Memory locations without a position were left out", &m.name);
+                    self.missing.add("Memory locations without a position were left out", &m.name);
                     continue;
                 }
             };
@@ -445,9 +562,9 @@ impl<'a> Builder<'a> {
             }
             // A track marker belongs to its track: it goes out only with it.
             if let Some(track) = m.track
-                && only.is_some_and(|ids| !ids.contains(&track))
+                && !included.contains(&track)
             {
-                self.notes.add("Track markers of tracks not exported were left out", &m.name);
+                self.missing.add("Track markers of tracks not exported were left out", &m.name);
                 continue;
             }
             if m.track.is_some() {
@@ -463,6 +580,7 @@ impl<'a> Builder<'a> {
             if [m.start.max(0), duration].iter().any(|&t| (i128::from(t) * i128::from(num)) % frame != 0) {
                 self.notes.add("Markers were rounded to the nearest timecode frame", &m.name);
             }
+            self.reach(m.start.max(0).saturating_add(duration));
             markers.push(CMarker {
                 start: self.ticks(m.start.max(0)),
                 duration: self.ticks(duration),
@@ -473,6 +591,13 @@ impl<'a> Builder<'a> {
         }
         markers
     }
+}
+
+/// One note giving `names` after `reason`, for what only the caller can tell. `None` without names.
+pub fn note<'a>(reason: &'static str, names: impl Iterator<Item = &'a str>) -> Option<String> {
+    let mut notes = Notes::default();
+    names.for_each(|name| notes.add(reason, name));
+    notes.lines().pop()
 }
 
 /// `name` for one of `count` channels: unchanged for mono, `.L`/`.R` for stereo, else numbered.
@@ -491,37 +616,86 @@ fn frame_rate(session: &Session) -> FrameRate {
 }
 
 /// Map the session's audio tracks (all of them, or those in `only`), clips and markers onto a
-/// composition for `format`. Refused when a clip or marker lies past what AAF model times can
-/// hold (about 3.3 days), where the writer would move it.
+/// composition for `format`. Refused when a clip or marker lies past what the format's times can
+/// hold (about 3.3 days in AAF, 2³¹ samples in OMF), where the writer would move it.
 pub fn build(session: &Session, only: Option<&[TrackId]>, format: Format) -> Result<Export, String> {
+    build_with_frames(session, only, format, SourceAudio::frames)
+}
+
+/// Refuse a document with more entries in a list than OMF can count. It counts them in 16 bits.
+pub fn check_omf_lists(document: &Document) -> Result<(), String> {
+    const MOST: usize = u16::MAX as usize;
+    for track in document.compositions.iter().flat_map(|c| &c.tracks) {
+        let points = |item: &CItem| matches!(item, CItem::Clip(CClip { gain: Some(Gain::Varying { points, .. }), .. }) if points.len() > MOST);
+        if track.items.len() > MOST || track.items.iter().any(points) {
+            return Err(format!("“{}” has more clips, gaps and fades than an OMF can list (65,535): export AAF instead", track.name));
+        }
+    }
+    // Each recording is listed as a master and a file, and one with a time stamp as a tape too;
+    // the composition is in the same list.
+    let media = document.sources.iter().map(|s| 2 + usize::from(s.start_tc.is_some())).sum::<usize>();
+    if media + document.compositions.len() > MOST {
+        return Err("the session has more recordings than an OMF can list: export fewer tracks, or export AAF instead".into());
+    }
+    Ok(())
+}
+
+/// Map disk-backed recordings using their actual duration without loading samples.
+pub fn build_with_frames(
+    session: &Session,
+    only: Option<&[TrackId]>,
+    format: Format,
+    source_frames: fn(&SourceAudio) -> usize,
+) -> Result<Export, String> {
     let mut b = Builder {
         session,
         format,
+        source_frames,
         rate: i64::from(session.sample_rate.hz()).max(1),
         sources: Vec::new(),
         media: Vec::new(),
         by_channel: HashMap::new(),
         rendered: HashMap::new(),
         notes: Notes::default(),
+        missing: Notes::default(),
+        renamed: Notes::default(),
+        heard: HashSet::new(),
         tracks: 0,
         clips: 0,
         too_far: Cell::new(false),
     };
+    let mut included = HashSet::new();
     let mut tracks = Vec::new();
     for track in session.tracks.iter().filter(|t| only.is_none_or(|ids| ids.contains(&t.id))) {
         match track.kind {
             // Inactive tracks are not heard here, and AAF cannot mark a track inactive.
-            TrackKind::Audio if track.inactive => b.notes.add("Inactive tracks were left out", &track.name),
-            TrackKind::Audio => b.track(track, &mut tracks),
-            TrackKind::Midi | TrackKind::Instrument | TrackKind::Video => b.notes.add("MIDI, instrument and video tracks were left out", &track.name),
-            TrackKind::Aux | TrackKind::Master | TrackKind::Vca | TrackKind::Folder => {}
+            TrackKind::Audio if track.inactive => b.missing.add("Inactive tracks were left out", &track.name),
+            TrackKind::Audio => {
+                included.insert(track.id);
+                b.track(track, &mut tracks)
+            }
+            TrackKind::Midi | TrackKind::Instrument | TrackKind::Video => {
+                b.missing.add("MIDI, instrument and video tracks were left out", &track.name)
+            }
+            TrackKind::Aux | TrackKind::Master | TrackKind::Vca => b.missing.add("Aux, master and VCA tracks were left out", &track.name),
+            TrackKind::Folder | TrackKind::BasicFolder => b.missing.add("Folder tracks were left out", &track.name),
         }
     }
-    let markers = b.markers(only);
+    // An AAF sequence holds at least one segment: a track without clips is silence as long as the longest track.
+    let length = |t: &CTrack| t.items.iter().fold(Tick::ZERO, |at, i| if let CItem::Transition(x) = i { at - x.len } else { at + i.len() });
+    let longest = tracks.iter().map(length).max().unwrap_or(Tick::ZERO);
+    for track in tracks.iter_mut().filter(|t| t.items.is_empty()) {
+        track.items.push(CItem::Filler(longest));
+    }
+    let markers = b.markers(&included);
+    b.session_settings(&included, only.is_none());
     let rate = frame_rate(session);
     let (num, den) = session.frame_rate.rational();
     if b.too_far.get() {
-        return Err(format!("the session reaches past what {} can place: move the clips or export other tracks", format.name()));
+        return Err(match format {
+            Format::Aaf => "the session reaches past what AAF can place (about 3.3 days): export a shorter range of tracks or move the clips".into(),
+            Format::Omf => "the session, or a recording in it, is too long for OMF, which counts samples in 32 bits (about 12 hours at 48 kHz): export AAF instead".into(),
+        });
     }
     let start = i128::from(session.timecode_start.max(0));
     let scale = i128::from(den.max(1)) * i128::from(b.rate);
@@ -539,7 +713,13 @@ pub fn build(session: &Session, only: Option<&[TrackId]>, format: Format) -> Res
         tracks,
         markers,
     };
-    let mut notes = vec!["Mixer settings, plugins, sends, automation and the tempo map are not exported".to_string()];
+    let mut notes = Vec::new();
+    if session.tempo != Default::default() || !session.key_signatures.is_empty() {
+        notes.push("The tempo map and key signatures were left out; clips and markers keep their places in time".to_string());
+    }
+    if !session.comments.is_empty() {
+        notes.push("The session comments were left out".to_string());
+    }
     if session.timecode_start < 0 {
         // AAF readers differ on a start before zero; the clips keep their places from sample 0.
         notes.push(format!("The timeline starts before timecode 00:00:00:00; the {} starts at 00:00:00:00", format.name()));
@@ -548,11 +728,20 @@ pub fn build(session: &Session, only: Option<&[TrackId]>, format: Format) -> Res
             "The session start was rounded to the nearest timecode frame, which moves every clip by less than half a frame against picture".into(),
         );
     }
+    let missing = b.missing.lines();
+    notes.splice(0..0, missing.iter().cloned());
     notes.extend(b.notes.lines());
+    let document = Document { compositions: vec![composition], sources: b.sources, nested: Vec::new() };
+    if format == Format::Omf {
+        check_omf_lists(&document)?;
+    }
     Ok(Export {
-        document: Document { compositions: vec![composition], sources: b.sources, nested: Vec::new() },
+        document,
         media: b.media,
         notes,
+        missing,
+        renamed: b.renamed.lines(),
+        heard: b.heard,
         tracks: counts.0,
         clips: counts.1,
         markers: counts.2,
@@ -565,16 +754,10 @@ pub fn write(document: &Document, format: Format, version: &str, platform: &str)
     let identity = craft_aaf::Identity { company: "ArtCraft", product: "SoundCraft", version, platform, product_id: *b"ArtCraftSoundCr1" };
     let mut report = craft_aaf::Report::default();
     let bytes = match format {
-        Format::Aaf => {
-            let options = craft_aaf::aaf::WriteOptions { identity, small_sectors: false };
-            craft_aaf::aaf::write(document, &options, &mut report).map_err(|e| e.to_string())?
-        }
-        Format::Omf => craft_aaf::omf::write(document, &identity, &mut report).map_err(|e| e.to_string())?,
-    };
-    // A clamped position puts sound in the wrong place: refuse rather than write a wrong file.
-    if format == Format::Omf && report.entries.iter().any(|e| e.message.contains("32-bit")) {
-        return Err("the session is too long for OMF, which counts samples in 32 bits (about 12 hours at 48 kHz): export AAF instead".into());
+        Format::Aaf => craft_aaf::aaf::write(document, &craft_aaf::aaf::WriteOptions { identity, small_sectors: false }, &mut report),
+        Format::Omf => craft_aaf::omf::write(document, &identity, &mut report),
     }
+    .map_err(|e| e.to_string())?;
     // Sound is placed in whole samples. What either writer rounds is the length of its timecode
     // track, which says nothing about the audio, and markers, which `build` names itself.
     let changed = report.entries.into_iter().map(|e| e.message).filter(|m| !m.contains("not on whole")).collect();

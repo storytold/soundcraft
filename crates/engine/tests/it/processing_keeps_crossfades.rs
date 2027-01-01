@@ -16,6 +16,9 @@ fn source(id: u64, name: &str) -> Source {
         frames: 20_000,
         sample_rate: 48_000,
         format: soundcraft_model::FileFormat::Wav,
+        media_identity: None,
+        original_media_identity: None,
+        reference: Default::default(),
         time_reference: 0,
         unsaved: false,
     }
@@ -77,6 +80,22 @@ fn a_processed_clip_that_grows_away_from_the_crossfade_keeps_it() {
     let (mut e, t, _, b) = crossfade();
     run(&mut e, "edit.tce_to_timeline", b, json!({"start": 1000, "end": 5000}));
     assert_eq!(layout(&e, t), vec![(0, 1200, 0, 200), (1000, 5000, 400, 0)], "TCE of B to 1000..5000");
+}
+
+#[test]
+fn elastic_on_both_clips_of_a_crossfade_keeps_it_until_they_grow() {
+    let unchanged = vec![(0, 1200, 0, 200), (1000, 3000, 200, 0)];
+    for later_first in [false, true] {
+        let (mut e, t, a, b) = crossfade();
+        e.session_mut().track_mut(t).unwrap().elastic = Some("polyphonic".into());
+        let clips = if later_first { [b, a] } else { [a, b] };
+        let r = e.execute("clip.elastic_properties", &json!({"clips": clips, "ratio": 1.0})).unwrap();
+        assert_eq!((&r["rendered"], layout(&e, t)), (&json!(2), unchanged.clone()));
+        // A grows past its half of the crossfade, over B: refused, or B is cut.
+        let refused = e.execute("clip.elastic_properties", &json!({"clips": clips, "ratio": 1.1}));
+        assert_eq!(layout(&e, t), unchanged, "{refused:?}");
+        assert!(refused.is_err());
+    }
 }
 
 #[test]
