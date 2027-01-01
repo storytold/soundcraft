@@ -65,7 +65,7 @@ pub(crate) use overlay::playhead_colour;
 pub use rulers::ruler_height;
 pub(crate) use rulers::{DEFAULT_MARKER_COLOR, marker_has_keyboard};
 #[cfg(test)]
-use rulers::{arrow_half, selection_marker_colour, selection_markers};
+use rulers::{arrow_half, locator_boxes, selection_marker_colour, selection_markers};
 use rulers::{column_titles, draw_rulers, views_button};
 #[cfg(test)]
 use scroll::{FollowFrame, ScrollFollowMode, centered_scroll, follow_mode_update, follow_update};
