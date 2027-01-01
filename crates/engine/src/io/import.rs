@@ -1063,6 +1063,7 @@ fn read_movie(path: &str, rate: u32, quality: SrcQuality, _: Option<&LargeImport
         link: None,
         converted: None,
         in_place: None,
+        held: None,
     });
     Ok((soundcraft_video::Movie::open(bytes), audio))
 }
