@@ -175,17 +175,10 @@ static BUILTIN_WARNINGS: std::sync::LazyLock<[Vec<ContrastCheck>; 2]> = std::syn
     [Mode::Dark, Mode::Light].map(|mode| failing_pairs(&resolve(&builtin, mode)))
 });
 
-/// The pairs below their minimum in `resolved`: the ones craft-theme checks, and the names in the Tracks, Groups and
-/// Clips lists on a selected row. craft-theme only checks its own text for selected rows there; SoundCraft's lists
-/// keep the ordinary text colours.
+/// The pairs below their minimum in `resolved`, of those craft-theme checks. Ordinary text on a selected row is not one:
+/// the lists change its colour where it would not read (`Tokens::on_row`).
 pub(crate) fn failing_pairs(resolved: &craft_theme::Resolved) -> Vec<ContrastCheck> {
-    let color = |token| to_color32(resolved.tokens.color.get(token));
-    let row = crate::theme::composite(color(ColorToken::StateSelected), color(ColorToken::SurfacePanel));
-    let on_row = [ColorToken::TextNormal, ColorToken::TextMuted].map(|fg| {
-        let ratio = crate::theme::contrast_ratio(crate::theme::composite(color(fg), row), row);
-        ContrastCheck { fg, bg: ColorToken::StateSelected, ratio: f64::from(ratio), minimum: 4.5 }
-    });
-    resolved.warnings.iter().copied().chain(on_row).filter(|w| !w.passes()).collect()
+    resolved.warnings.iter().copied().filter(|w| !w.passes()).collect()
 }
 
 /// The share of the built-in ratio a pair SoundCraft's own theme fails has to drop below before a custom look is told
@@ -449,7 +442,7 @@ pub(crate) fn params_doc(id: &str) -> Option<&'static str> {
             "plugin's own away. Without `skin` it reads. Reply: {plugin, skin, same_as_preferences}, or {skin}"
         ),
         "ui.plugin_display" => concat!(
-            "{plugin: \"compressor\", display?: \"meter\"|\"graph\"|\"skin\"} — set what the display in the windows of `plugin` shows in ",
+            "{plugin: \"compressor\"|\"expander_gate\", display?: \"meter\"|\"graph\"|\"skin\"} — set what the display in the windows of `plugin` shows in ",
             "every skin; \"skin\" goes back to what each skin shows. Without `display` it reads. ",
             "Reply: {plugin, display, same_as_skin}"
         ),
@@ -1009,20 +1002,14 @@ mod tests {
     }
 
     #[test]
-    fn a_selected_row_the_list_names_do_not_read_on_is_said() {
+    fn a_selected_row_the_list_names_change_colour_on_brings_no_warning_about_them() {
         let _palette = lock_test_palette();
         let _builtin = BuiltinAfter;
         let mut app = app();
         for (mode, row) in [("dark", "#e0e0e0"), ("light", "#202020")] {
             let reply = app.run("ui.theme.color", json!({"token": "state.selected", "color": row, "mode": mode})).unwrap();
             let with: Vec<&str> = reply["warnings"].as_array().unwrap().iter().filter_map(|w| w["with"].as_str()).collect();
-            assert!(with.contains(&"text.normal") && with.contains(&"text.muted"), "{mode}: {with:?}");
-        }
-        // The window shows it under the text as well.
-        app.sync_look();
-        for mode in [Mode::Dark, Mode::Light] {
-            let in_force = crate::theme::look_warnings(mode);
-            assert!(warnings_for(ColorToken::TextNormal, &in_force).any(|(other, _)| other == ColorToken::StateSelected), "{mode:?}");
+            assert!(!with.contains(&"text.normal") && !with.contains(&"text.muted"), "{mode}: {with:?}");
         }
     }
 

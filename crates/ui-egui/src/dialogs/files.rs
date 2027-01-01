@@ -97,7 +97,7 @@ pub fn open_path(app: &mut SoundApp, path: &std::path::Path) -> bool {
     if app.opening.hold(path) {
         return true;
     }
-    if !app.plugin_crash_notices.is_empty() {
+    if super::plugin_crash::asking(app) {
         app.open_after_crash_notice.push((path.to_path_buf(), soundcraft_engine::file_access::current()));
         return true;
     }

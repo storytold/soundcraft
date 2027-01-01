@@ -28,7 +28,7 @@ fn in_closed_folder(s: &soundcraft_model::Session, track: &soundcraft_model::Tra
 /// The toggle at the right of a MIDI track's row that shows its notes, read-only, behind the clip
 /// in the MIDI Editor. A small note drawn filled when on and as an outline when off, so the state
 /// does not rest on colour alone. Returns the area it takes.
-fn reference_toggle(app: &mut SoundApp, ui: &Ui, row: Rect, id: u64, name: &str, on: bool) -> Rect {
+fn reference_toggle(app: &mut SoundApp, ui: &Ui, row: Rect, id: u64, name: &str, on: bool, selected: bool) -> Rect {
     let t = Tokens::current();
     let area = Rect::from_center_size(pos2(row.max.x - 10.0, row.center().y), vec2(16.0, row.height()));
     let label = crate::localized_format!("Show Notes in MIDI Editor: {name}", name = name);
@@ -36,6 +36,7 @@ fn reference_toggle(app: &mut SoundApp, ui: &Ui, row: Rect, id: u64, name: &str,
     resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, true, on, &label));
     let note = Rect::from_center_size(area.center(), vec2(10.0, 5.0));
     let ink = if on || resp.hovered() || resp.has_focus() { t.text } else { t.text_dim };
+    let ink = if selected { t.on_row(ink, 4.5) } else { ink };
     ui.painter().rect(note, 1.5, if on { ink } else { Color32::TRANSPARENT }, Stroke::new(1.0, ink), egui::StrokeKind::Inside);
     show_focus(ui.painter(), area, &resp);
     if resp.on_hover_text(&label).clicked() {
@@ -133,13 +134,15 @@ pub fn tracks_and_groups(app: &mut SoundApp, ui: &mut Ui, window: crate::MainWin
             if sel {
                 ui.painter().rect_filled(r, 0.0, t.row_selected);
             }
+            let on_row = |ink, least| if sel { t.on_row(ink, least) } else { ink };
             // The dot, colour bar and name shift together, one step per folder level, so a nested
             // row reads as nested. The indent stops growing at eight levels so a deep name keeps
             // room in the column.
             let x = r.min.x + depth.min(8) as f32 * 10.0;
             let dot = Rect::from_center_size(pos2(x + 10.0, r.center().y), vec2(8.0, 8.0));
             let dresp = ui.interact(dot.expand(3.0), ui.scope_id().with(("vis", id)), Sense::click());
-            ui.painter().circle(dot.center(), 3.5, if shown { t.visible_dot } else { Color32::TRANSPARENT }, Stroke::new(1.0, t.text_dim));
+            let fill = if shown { on_row(t.visible_dot, 3.0) } else { Color32::TRANSPARENT };
+            ui.painter().circle(dot.center(), 3.5, fill, Stroke::new(1.0, on_row(t.text_dim, 4.5)));
             dresp.widget_info(|| {
                 egui::WidgetInfo::selected(egui::Role::CheckBox, ui.is_enabled(), shown, crate::localized_format!("Show {name}", name = name))
             });
@@ -160,7 +163,7 @@ pub fn tracks_and_groups(app: &mut SoundApp, ui: &mut Ui, window: crate::MainWin
                     aresp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, open, what));
                     aresp.ctx.accesskit_node_builder(aresp.id, |node| node.set_description(name.clone()));
                     let ink = if aresp.hovered() || aresp.has_focus() { t.text } else { t.text_dim };
-                    crate::edit_window::arrow(ui.painter(), arrow.center(), open, ink);
+                    crate::edit_window::arrow(ui.painter(), arrow.center(), open, on_row(ink, 4.5));
                     show_focus(ui.painter(), arrow, &aresp);
                     if aresp.on_hover_text(what).clicked() {
                         let _ = app.run("track.folder_toggle", json!({"track": id}));
@@ -172,7 +175,7 @@ pub fn tracks_and_groups(app: &mut SoundApp, ui: &mut Ui, window: crate::MainWin
             ui.painter().rect_filled(Rect::from_min_size(pos2(bar_x, r.min.y + 3.0), vec2(4.0, 11.0)), 0.0, rgb(color));
             let name_clip = match reference {
                 Some(on) => {
-                    let toggle = reference_toggle(app, ui, r, id, &name, on);
+                    let toggle = reference_toggle(app, ui, r, id, &name, on, sel);
                     r.with_max_x(toggle.min.x - 2.0)
                 }
                 None => r,
@@ -182,7 +185,7 @@ pub fn tracks_and_groups(app: &mut SoundApp, ui: &mut Ui, window: crate::MainWin
                 Align2::LEFT_CENTER,
                 &name,
                 regular(11.5),
-                if shown { t.text } else { t.text_dim },
+                on_row(if shown { t.text } else { t.text_dim }, 4.5),
             );
             show_focus(ui.painter(), r, &resp);
             if resp.clicked() && !crate::widgets::context_menu_by_key(&resp) {
@@ -311,9 +314,10 @@ pub fn tracks_and_groups(app: &mut SoundApp, ui: &mut Ui, window: crate::MainWin
             if active {
                 ui.painter().rect_filled(r, 0.0, t.row_selected);
             }
+            let text = if active { t.on_row(t.text, 4.5) } else { t.text };
             // The focus ring is drawn in the text colour: the accent is too close to the highlight.
             if resp.has_focus() {
-                ui.painter().rect_stroke(r, 2.0, Stroke::new(1.0, t.text), egui::StrokeKind::Inside);
+                ui.painter().rect_stroke(r, 2.0, Stroke::new(1.0, text), egui::StrokeKind::Inside);
             }
             resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, true, active, &name));
             // The letter and the colour square are two marks side by side. The square is filled
@@ -330,9 +334,9 @@ pub fn tracks_and_groups(app: &mut SoundApp, ui: &mut Ui, window: crate::MainWin
                 Align2::CENTER_CENTER,
                 letter.to_string(),
                 bold(10.0),
-                if active { t.text } else { t.text_dim },
+                if active { text } else { t.text_dim },
             );
-            ui.painter().with_clip_rect(r).text(pos2(r.min.x + 30.0, r.center().y), Align2::LEFT_CENTER, &name, regular(11.5), t.text);
+            ui.painter().with_clip_rect(r).text(pos2(r.min.x + 30.0, r.center().y), Align2::LEFT_CENTER, &name, regular(11.5), text);
             // An Enter typed right behind Shift+F10 is for the menu, not the row. With the Color
             // Palette open on Groups a click picks the group to colour, and leaves it enabled.
             if resp.clicked()

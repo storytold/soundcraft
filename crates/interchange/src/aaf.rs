@@ -7,7 +7,7 @@
 //! Anything else in an audio slot aborts instead of producing a misleading montage.
 //!
 //! [`read_turnover_from`] is a second, more permissive reader (craft-libs' turnover reader) that
-//! the engine tries first. For linked WAV and OP-Atom MXF edits it bypasses clip gain, pan and
+//! the engine tries first. For linked PCM and OP-Atom MXF edits it bypasses clip gain, pan and
 //! inserts, turns dissolves into hard cuts at their cut points and keeps selected silence, and
 //! says so in a per-track warning; only when it refuses a file does [`read_aaf`] get a turn.
 //!
@@ -167,6 +167,8 @@ pub struct MediaInfo {
     pub channels: u16,
     pub frames: u64,
     pub sample_rate: u32,
+    /// True for a PCM AIFF header, regardless of the locator's extension.
+    pub aiff: bool,
 }
 
 #[derive(Debug)]
@@ -182,7 +184,7 @@ pub enum MediaError {
 pub trait MediaResolver {
     fn resolve(&mut self, locator: &Path) -> std::result::Result<MediaInfo, MediaError>;
 
-    /// Whether the host can convert this WAV to `rate`. One it can't is left out of the plan.
+    /// Whether the host can convert this linked WAV or AIFF to `rate`. Omit it if it can't.
     fn converts(&self, wav: &Media, rate: u32) -> bool {
         let _ = (wav, rate);
         true
@@ -996,7 +998,7 @@ impl<F: Read + Seek> Builder<'_, F> {
     }
 
     fn file_source(&mut self, mob: &Obj, slot: &Obj, desc: &Obj, key: String, offset: Q) -> Result<(String, Q)> {
-        // Full interleaved WAV only: selecting one physical channel needs a channel map. Track 1
+        // Full interleaved PCM only: selecting one physical channel needs a channel map. Track 1
         // of a mono file is the whole file (checked once the file is probed).
         let physical = slot.opt_u32(PID_SLOT_PHYSICAL, "PhysicalTrackNumber")?;
         if !matches!(physical, None | Some(0 | 1)) {
@@ -1016,7 +1018,7 @@ impl<F: Read + Seek> Builder<'_, F> {
         let locators = self.store.vector(desc, PID_DESCRIPTOR_LOCATORS, "locators", false)?;
         let urls: Vec<String> = locators.iter().map(|l| l.data(PID_URL_STRING).map(utf16).unwrap_or_default()).collect();
         let [url] = urls.as_slice() else {
-            return Err(fail(format!("Expected one unambiguous WAV locator: {}", name.unwrap_or_default())));
+            return Err(fail(format!("Expected one unambiguous audio locator: {}", name.unwrap_or_default())));
         };
         let locator = locator_path(url, self.options.base_dir)?;
         let info = match self.media.resolve(&locator) {
@@ -1032,7 +1034,7 @@ impl<F: Read + Seek> Builder<'_, F> {
             self.warnings.push(format!("Relinked {from} -> {}", info.path));
         }
         if !matches!(info.channels, 1 | 2) {
-            return Err(fail("Only mono/stereo PCM WAV supported"));
+            return Err(fail("Only mono/stereo PCM WAV or AIFF supported"));
         }
         let fields =
             desc.audio_descriptor().ok_or_else(|| fail(format!("Unsupported referenced mob/descriptor: {}", name.clone().unwrap_or_default())))?;
@@ -1060,6 +1062,7 @@ impl<F: Read + Seek> Builder<'_, F> {
             channels: info.channels,
             frames: info.frames,
             sample_rate: info.sample_rate,
+            aiff: info.aiff,
             missing: false,
         });
         Ok((key, offset))
@@ -1253,10 +1256,10 @@ pub fn read_aaf<F: Read + Seek>(file: F, options: &AafOptions, media: &mut dyn M
     Ok(plan)
 }
 
-/// Read linked WAV and OP-Atom edits from an open AAF. Leave the file handle and
+/// Read linked PCM and OP-Atom edits from an open AAF. Leave the file handle and
 /// media access policy to the host, which can retry older WAV files via [`read_aaf`].
 /// An OP-Atom recording (one mono MXF file, named by its file package) is not looked for here,
-/// so its edits are kept even when no drive that holds it is connected; the turnover's WAVs are
+/// so its edits are kept even when no drive that holds it is connected; its WAV and AIFF sources are
 /// found and checked as [`read_aaf`] does.
 pub fn read_turnover_from(reader: impl Read + Seek + Send + 'static, options: &AafOptions, media: &mut dyn MediaResolver) -> Result<Plan> {
     let cut = turnover::read_from(reader, options.composition).map_err(|e| fail(e.to_string()))?;
@@ -1270,7 +1273,7 @@ fn op_atom(src: &turnover::FileSource) -> bool {
     src.kind == DescriptorKind::Pcm && (src.mxf_container || named())
 }
 
-/// The channels of a WAV that isn't there, as far as its own entry tells: only a mono file can carry
+/// The channels of a linked PCM file that isn't there, as far as its own entry tells: only a mono file can carry
 /// a physical track number. `Some(0)` when the entry contradicts itself.
 fn missing_channels(src: &turnover::FileSource) -> Option<u32> {
     match (src.channels, src.physical_track.unwrap_or(0) > 0) {
@@ -1299,7 +1302,7 @@ enum Found {
     Missing { path: String, url: String },
 }
 
-/// The WAV or MXF recording that `src` names, checked against what the AAF says of it. A `wav_only` song
+/// The WAV, AIFF or MXF recording that `src` names, checked against what the AAF says of it. A `wav_only` song
 /// refuses a file that stands for one channel after the first, as numbers on mono recordings do elsewhere.
 fn find_file(src: &turnover::FileSource, key: String, wav_only: bool, base: &Path, media: &mut dyn MediaResolver) -> Result<Found> {
     let locator = src.locator.as_deref().map(|url| locator_path(url, base));
@@ -1317,7 +1320,7 @@ fn find_file(src: &turnover::FileSource, key: String, wav_only: bool, base: &Pat
         // A locator that can't be followed here is no loss: the file package names the recording.
         let path = locator.and_then(Result::ok).and_then(|p| p.to_str().map(str::to_owned)).unwrap_or_default();
         let (name, frames, sample_rate) = (named(&path), src.frames, src.sample_rate);
-        let media = Media { file_reference: Some(identity), key, name, path, channels: 1, frames, sample_rate, missing: false };
+        let media = Media { file_reference: Some(identity), aiff: false, key, name, path, channels: 1, frames, sample_rate, missing: false };
         return Ok(Found::Here { media, relinked_from: None });
     }
     let locator = locator.ok_or_else(|| fail(format!("{}: no file locator", src.name)))??;
@@ -1336,7 +1339,7 @@ fn find_file(src: &turnover::FileSource, key: String, wav_only: bool, base: &Pat
     // source's own name, when it has one, follows as context.
     let file = if src.name.is_empty() { info.path.clone() } else { format!("{} ({})", info.path, src.name) };
     if !matches!(info.channels, 1 | 2) {
-        return Err(fail(format!("Only mono/stereo PCM WAV supported: {file}")));
+        return Err(fail(format!("Only mono/stereo PCM WAV or AIFF supported: {file}")));
     }
     if info.sample_rate != src.sample_rate {
         return Err(fail(format!("Descriptor/file sample rates differ: {file}")));
@@ -1351,15 +1354,16 @@ fn find_file(src: &turnover::FileSource, key: String, wav_only: bool, base: &Pat
         return Err(fail(format!("Physical channel selection unsupported: {file}")));
     }
     let (name, frames, sample_rate) = (named(&info.path), src.frames, src.sample_rate);
-    let media = Media { file_reference: None, key, name, path: info.path, channels: info.channels, frames, sample_rate, missing: false };
+    let media =
+        Media { file_reference: None, aiff: info.aiff, key, name, path: info.path, channels: info.channels, frames, sample_rate, missing: false };
     Ok(Found::Here { media, relinked_from: info.relinked_from })
 }
 
-/// A WAV that isn't there, as the AAF describes it, for its clips to be kept; `None` when they can't be.
+/// A PCM file that isn't there, as the AAF describes it, for its clips to be kept; `None` when they can't be.
 fn missing_file(src: &turnover::FileSource, key: String, path: String, channels: u32) -> Option<Media> {
     let channels = u16::try_from(channels).ok().filter(|n| matches!(n, 1 | 2) && !path.is_empty())?;
     let name = if src.name.is_empty() { file_stem(&path) } else { src.name.clone() };
-    Some(Media { file_reference: None, key, name, path, channels, frames: src.frames, sample_rate: src.sample_rate, missing: true })
+    Some(Media { file_reference: None, aiff: false, key, name, path, channels, frames: src.frames, sample_rate: src.sample_rate, missing: true })
 }
 
 fn turnover_plan(cut: turnover::Turnover, options: &AafOptions, media: &mut dyn MediaResolver) -> Result<Plan> {
@@ -1369,7 +1373,7 @@ fn turnover_plan(cut: turnover::Turnover, options: &AafOptions, media: &mut dyn 
     let mut warnings = cut.warnings;
     warnings.push("AAF imports audio edits. Plugins, routing and automation are not transferred.".into());
     let mut sources: Vec<Media> = Vec::new();
-    // Each turnover file's place in `sources`; `None` for a missing WAV that can't be kept.
+    // Each turnover file's place in `sources`; `None` for a missing PCM file that can't be kept.
     let mut placed = Vec::new();
     let mut missing = Vec::new();
     for (i, src) in cut.sources.iter().enumerate() {
@@ -1502,12 +1506,12 @@ impl LinkedFiles {
         match by(path).or_else(|| by(Some(&percent_decode(path?)))) {
             Some(Some(file)) => Ok(file),
             Some(None) => Err(fail("which channel or file of its recording it means can't be told")),
-            None => Err(fail("its file is not a WAV or MXF recording that can be imported")),
+            None => Err(fail("its file is not a WAV, AIFF or MXF recording that can be imported")),
         }
     }
 
     /// Finds the file of the media item `item` that the AAF names `path`, as an import without audio in the
-    /// AAF does. A missing WAV is described with `channels` when the AAF doesn't say how many it has.
+    /// AAF does. A missing PCM file is described with `channels` when the AAF doesn't say how many it has.
     pub fn find(
         &self,
         item: &str,

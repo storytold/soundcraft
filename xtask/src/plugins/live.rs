@@ -127,6 +127,9 @@ impl<'a> Running<'a> {
         let failed = |e: String| Ended::Error(e, vec![]);
         // What an app that was stopped left there would be offered for recovery.
         let _ = std::fs::remove_dir_all(r.file(SETTINGS).join("Autosave"));
+        // And its notice about the plugin it was in, or the question after a crash during playback, would keep this
+        // session from opening.
+        let _ = std::fs::remove_dir_all(r.file(SETTINGS).join("plugin-activity"));
         let out = r.file("app-out.txt");
         let file = |path: &PathBuf| std::fs::File::create(path).map_err(|e| failed(e.to_string()));
         let mut c = r.command_for(exe).map_err(failed)?;

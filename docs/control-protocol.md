@@ -239,13 +239,14 @@ after a frame's drain paints SoundCraft's own painting and egui's widgets in tha
 craft-ui's widgets from the next frame.
 
 `ui.plugin_skin {"plugin":"eq_7band","skin":"metal"}` sets how every window of that built-in plugin looks: `flat`,
-`stock`, `metal` or `hardware`, or `preferences` to take the plugin's own skin away. EQ 7-Band (`eq_7band`) and the
-Compressor (`compressor`) have skins. Without `plugin` it sets the skin of the plugins without one of their own, and
-without `skin` it only reads. It returns `{"plugin","skin","same_as_preferences"}`, or `{"skin"}` without `plugin`. The
-choice is saved with the settings, not in the session.
+`stock`, `metal` or `hardware`, or `preferences` to take the plugin's own skin away. EQ 7-Band (`eq_7band`), the
+Compressor (`compressor`), the Expander/Gate (`expander_gate`), the De-Esser (`de_esser`) and Mod Delay (`mod_delay`)
+have skins. Without `plugin` it sets the skin of the plugins without one of their own, and without `skin` it only reads.
+It returns `{"plugin","skin","same_as_preferences"}`, or `{"skin"}` without `plugin`. The choice is saved with the
+settings, not in the session.
 
 `ui.plugin_display {"plugin":"compressor","display":"graph"}` sets what the display in every window of the Compressor
-shows, in every skin: a `meter` of its gain reduction or a `graph` of level in against level out. `skin` goes back to what
+(or the `expander_gate`) shows, in every skin: a `meter` of its gain reduction or a `graph` of level in against level out. `skin` goes back to what
 each skin shows by itself: the graph in Flat and Stock, the meter in Metal and Hardware. Without `display` it only reads.
 It returns `{"plugin","display","same_as_skin"}`. A right-click on the display, or Shift+F10 or Enter on it, offers the same. The
 choice is saved with the settings, not in the session, and never changes the sound.
@@ -299,6 +300,15 @@ is already open brings that window to the front. `slot` is the insert number fro
 or `"instrument"`. `window.plugin_close {"track","slot"}` closes a window. `window.plugin_keep
 {"track","slot","kept"}` switches an open window between kept and reusable, as the Keep this
 window toggle does; making one reusable makes the old reusable window kept.
+`window.plugin` with `"instead_of": {"track","slot"}` shows the plugin in that slot's open window, as the
+track, insert and plugin menus on top of each plugin window do. The rest of that header has commands too:
+`window.plugin_preset {"track","slot","preset"}` loads a preset by name, or with `"step": "next"` or `"previous"`
+the one beside it; `window.plugin_presets {"track","slot","show"}` shows the list of presets in the window;
+`window.plugin_compare {"track","slot","side"}` switches between two sets of settings, `"a"` and `"b"`; and
+`window.plugin_copy_settings` and `window.plugin_paste_settings` carry settings to another plugin of the same kind.
+For a hosted plugin they take its own state too, and so does a preset saved in its window; `mix.set_plugin_settings
+{"track","slot","plugin","state","params","held","preset"}` gives it such settings directly, as one undo step;
+`held` lists the parameters whose value the state already holds, which aren't sent on top of it.
 `window.plugin_ask_again {"track","slot"}` asks a plugin for its settings again after SoundCraft
 once stopped responding on it; until then a command that saves, renders or moves it uses the last
 ones known and names it in the reply's `unread_plugin_settings`. Once its window was opened, a move or
@@ -310,13 +320,13 @@ the open SoundCraft window. (`transport.play` and `transport.record` work there 
 refuses it. A plugin's own editor belongs to its slot's window: picking a hosted plugin for an
 insert opens both, and so does every click or `window.plugin` that puts its slot into a window; the
 editor closes when the slot leaves the window (Hide All Floating
-Windows included) and comes forward with it. `window.plugin` says what became of that editor in
+Windows included) and comes forward with it. On Windows and X11 it stands inside that window, under the header. `window.plugin` says what became of that editor in
 `editor`, with the reason in `editor_reason` (null when there is nothing to explain): `"open"`,
 `"none"` (the plugin has no editor of its own), `"failed"` (it has one that couldn't open),
 `"closed"` (the slot's window was already open and its editor isn't: the user closed it, or the
 plugin was loaded again since, as after a change of audio device or track width; close the window
-and open it again to get it back), `"pending"` (the session just changed, so the editor opens in a
-moment: send the command again to see), `"held"` (the plugin refused its saved settings, and its
+and open it again to get it back), `"pending"` (the editor opens in a moment, as its window
+does, or after the change the session just had: send the command again to see), `"held"` (the plugin refused its saved settings, and its
 editor waits for the user to ask) or `"unavailable"` (no audio engine, or the plugin isn't loaded).
 The slot's SoundCraft window opens in every case.
 
